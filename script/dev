@@ -6,7 +6,7 @@ BENCH_IMAGE="${VF_BENCH_IMAGE:-localhost/vf-bench:13.0.2}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CARGO_CACHE="${VF_CARGO_CACHE:-$ROOT/.cache/cargo}"
 MODELS_ROOT="${VF_MODELS_ROOT:-/data/nvme2/lvjf/models}"
-GID_INDEX="${VF_RDMA_GID_INDEX:-3}"
+GID_INDEX="${VERICACHE_RDMA_GID_INDEX:-${VF_RDMA_GID_INDEX:-3}}"
 ONLINE="${VF_ONLINE:-1}"
 PROXY="${VF_BUILD_PROXY:-${https_proxy:-${HTTPS_PROXY:-${http_proxy:-${HTTP_PROXY:-}}}}}"
 NO_PROXY_VAL="${no_proxy:-${NO_PROXY:-localhost,127.0.0.1,::1}}"
@@ -254,6 +254,7 @@ run_hw() {
     "${envs[@]}" \
     -w /workspace \
     -e VF_REQUIRE_HW=1 \
+    -e VERICACHE_REQUIRE_HW=1 \
     -e VERICACHE_RDMA_DEVICE="$rdma_dev" \
     -e VERICACHE_RDMA_GID_INDEX="$GID_INDEX" \
     "$image" "$@"

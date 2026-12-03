@@ -6,19 +6,19 @@ default:
 
 # Verify every proof across the entire workspace (Z3 — fast daily check).
 verify:
-    cargo verus verify --fwd-verus-args-to roots -p foundation -- -V spinoff-all
-    cargo verus verify --fwd-verus-args-to roots -p transfer-core -- -V spinoff-all
-    cargo verus verify --fwd-verus-args-to roots -p transfer -- -V spinoff-all
-    cargo verus verify --fwd-verus-args-to roots -p kernel -- -V spinoff-all --no-cheating
-    cargo verus verify --fwd-verus-args-to roots -p core -- -V spinoff-all --no-cheating
+    cargo verus verify --fwd-verus-args-to roots -p vericache-foundation -- -V spinoff-all
+    cargo verus verify --fwd-verus-args-to roots -p vericache-transfer-core -- -V spinoff-all
+    cargo verus verify --fwd-verus-args-to roots -p vericache-transfer -- -V spinoff-all
+    cargo verus verify --fwd-verus-args-to roots -p vericache-kernel -- -V spinoff-all --no-cheating
+    cargo verus verify --fwd-verus-args-to roots -p vericache-core -- -V spinoff-all --no-cheating
 
 # Verify every proof across the entire workspace using CVC5 (isolated target dir + spinoff-all multi-core parallelism).
 verify-cvc5:
-    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p foundation -- -V cvc5 -V spinoff-all
-    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p transfer-core -- -V cvc5 -V spinoff-all
-    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p transfer -- -V cvc5 -V spinoff-all
-    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p kernel -- -V cvc5 -V spinoff-all --rlimit 160 --no-cheating
-    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p core -- -V cvc5 -V spinoff-all --rlimit 160 --no-cheating
+    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p vericache-foundation -- -V cvc5 -V spinoff-all
+    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p vericache-transfer-core -- -V cvc5 -V spinoff-all
+    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p vericache-transfer -- -V cvc5 -V spinoff-all
+    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p vericache-kernel -- -V cvc5 -V spinoff-all --rlimit 160 --no-cheating
+    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p vericache-core -- -V cvc5 -V spinoff-all --rlimit 160 --no-cheating
 
 # Verify every proof with BOTH Z3 and CVC5 (AND cross-verification).
 verify-dual: verify verify-cvc5
