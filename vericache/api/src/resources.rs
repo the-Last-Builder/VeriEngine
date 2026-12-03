@@ -302,6 +302,32 @@ impl<T: ByteTransport> PeerLink<T> {
     }
 }
 
+/// Descriptor of the contiguous, page-aligned Host DRAM slab owned by a [`NodeStorage`] / [`VeriCache`].
+///
+/// Exposed for external runtimes (for example, runtime-`dlopen` CUDA drivers calling
+/// `cuMemHostRegister`) that pin Host DRAM for true 1-hop asynchronous DMA without linking
+/// `libcudart` into `vericache`. Any external registration MUST be unregistered before the
+/// owning [`NodeStorage`] is dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostSlabRegion {
+    pub base_addr: usize,
+    pub byte_len: usize,
+    pub alignment: usize,
+    pub frame_size: usize,
+    pub num_frames: u32,
+}
+
+pub(crate) fn host_slab_region_of(host: &HostBackend, frame_size: usize) -> HostSlabRegion {
+    let buf = host.buffer();
+    HostSlabRegion {
+        base_addr: buf.as_slice().addr(),
+        byte_len: buf.len(),
+        alignment: buf.alignment(),
+        frame_size,
+        num_frames: host.num_frames(),
+    }
+}
+
 /// Step 1 of zero-`unsafe` initialization: owns the base Host DRAM slab and
 /// optional RDMA `DeviceContext`.
 pub struct NodeStorage<RT: DeviceRuntime = DefaultDeviceRuntime> {
@@ -371,6 +397,14 @@ impl<RT: DeviceRuntime> NodeStorage<RT> {
 
     pub fn frame_size(&self) -> usize {
         self.config.frame_size
+    }
+
+    /// Returns the contiguous, page-aligned Host DRAM slab backing this storage node.
+    ///
+    /// External runtimes that register this range (e.g., via `cuMemHostRegister`) MUST unregister
+    /// it before this [`NodeStorage`] is dropped.
+    pub fn host_slab_region(&self) -> HostSlabRegion {
+        host_slab_region_of(&self.host, self.config.frame_size)
     }
 
     /// Attach the optional device tier, pinned Host DRAM, and RDMA protection domain.

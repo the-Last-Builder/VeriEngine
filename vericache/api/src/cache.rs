@@ -31,7 +31,9 @@ use crate::policy::NvmePromoFilter;
 use crate::policy::{
     DataDomain, EvictionPolicy, HitLocation, PeerMeta, PeerRoutingPolicy, PolicySet, TieringPolicy,
 };
-use crate::resources::{NodeStorage, PeerLink, ShardCaps, StorageConfig};
+use crate::resources::{
+    HostSlabRegion, NodeStorage, PeerLink, ShardCaps, StorageConfig, host_slab_region_of,
+};
 use crate::target::{ReadTarget, WriteSource};
 use crate::{CacheError, CacheStats, DefaultDeviceRuntime, GpuReadHit, PollSummary, ReadHit};
 
@@ -206,6 +208,7 @@ where
     cooperative_revoke_spin_budget: u32,
     #[cfg(feature = "nvme")]
     in_peer_nvme_warm: bool,
+    external_host_pinned: bool,
     stats: CacheStats,
 }
 
@@ -253,6 +256,7 @@ where
             cooperative_revoke_spin_budget: 256,
             #[cfg(feature = "nvme")]
             in_peer_nvme_warm: false,
+            external_host_pinned: false,
             stats: CacheStats::default(),
         }
     }
@@ -284,11 +288,30 @@ where
         self.frame_size
     }
 
-    /// Returns `true` when the `HostBackend` DRAM slab is pinned for device DMA.
+    /// Returns the contiguous, page-aligned Host DRAM slab backing this cache.
+    ///
+    /// External runtimes that register this range (e.g., via `cuMemHostRegister`) MUST unregister
+    /// it before the owning [`NodeStorage`] is dropped (for example, before returning from
+    /// [`VeriCache::with_runtime_session`]).
+    pub fn host_slab_region(&self) -> HostSlabRegion {
+        host_slab_region_of(self.engine.host(), self.frame_size)
+    }
+
+    /// Marks whether an external runtime (such as a runtime-`dlopen` CUDA driver) currently holds
+    /// a pinned DMA registration over [`VeriCache::host_slab_region`].
+    pub fn set_external_host_pinned(&mut self, pinned: bool) {
+        self.external_host_pinned = pinned;
+    }
+
+    /// Returns `true` when the `HostBackend` DRAM slab is pinned for device DMA (either by the
+    /// attached [`DeviceRuntime`] or by an external registration marked via
+    /// [`VeriCache::set_external_host_pinned`]).
     pub fn is_host_pinned(&self) -> bool {
-        self.engine
-            .device()
-            .is_some_and(DeviceBackend::has_pinned_host)
+        self.external_host_pinned
+            || self
+                .engine
+                .device()
+                .is_some_and(DeviceBackend::has_pinned_host)
     }
 
     pub fn stats(&self) -> &CacheStats {
@@ -3816,5 +3839,71 @@ mod tests {
             next_immediate.push((req_id, k));
         }
         assert_eq!(next_immediate, vec![(4, key(4)), (5, key(5))]);
+    }
+
+    #[test]
+    fn host_slab_region_covers_all_batch_write_and_read_frame_addresses() {
+        let cfg = StorageConfig::new(0, 4096, 8);
+        let mut storage = NodeStorage::<crate::CpuOnlyRuntime>::new_with_runtime(cfg).unwrap();
+        let node_region = storage.host_slab_region();
+        assert_ne!(node_region.base_addr, 0);
+        assert_eq!(node_region.frame_size, 4096);
+        assert_eq!(node_region.num_frames, 8);
+        assert_eq!(node_region.byte_len, 4096 * 8);
+        assert!(node_region.alignment >= 4096);
+        assert_eq!(node_region.base_addr % node_region.alignment, 0);
+
+        let mut attached = storage.attach_tiers().unwrap();
+        let mut cache = attached
+            .open_cache::<NoTransport, _, _, _>(Vec::new(), DefaultPolicy::default())
+            .unwrap();
+        assert_eq!(cache.host_slab_region(), node_region);
+        assert!(!cache.is_host_pinned());
+
+        cache.set_external_host_pinned(true);
+        assert!(cache.is_host_pinned());
+
+        let slab_start = node_region.base_addr;
+        let slab_end = slab_start + node_region.byte_len;
+        let keys = [key(10), key(11), key(12)];
+
+        let written = cache
+            .with_host_write_batch(
+                &keys,
+                |_idx, host_addr| {
+                    assert!(host_addr >= slab_start);
+                    assert!(host_addr + 4096 <= slab_end);
+                    assert_eq!((host_addr - slab_start) % 4096, 0);
+                    Ok(())
+                },
+                || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(written, keys.len());
+
+        let hits = cache
+            .with_gpu_read_batch_pipelined(
+                &keys,
+                |_slot, entries| {
+                    for &(_idx, src) in entries {
+                        match src {
+                            BatchReadSource::PinnedHost(addr) => {
+                                assert!(addr >= slab_start);
+                                assert!(addr + 4096 <= slab_end);
+                                assert_eq!((addr - slab_start) % 4096, 0);
+                            }
+                            BatchReadSource::GpuDevice(_) => panic!("unexpected GPU tier hit"),
+                        }
+                    }
+                    Ok(())
+                },
+                |_slot| Ok(()),
+            )
+            .unwrap();
+        assert!(hits.iter().all(|h| h.is_some()));
+
+        cache.set_external_host_pinned(false);
+        assert!(!cache.is_host_pinned());
+        cache.shutdown().unwrap();
     }
 }

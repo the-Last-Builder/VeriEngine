@@ -54,7 +54,8 @@ pub use policy::{
 };
 #[cfg(feature = "rdma")]
 pub use resources::{
-    AttachedStorage, GpuConfig, NodeStorage, NvmeConfig, PeerLink, RdmaConfig, StorageConfig,
+    AttachedStorage, GpuConfig, HostSlabRegion, NodeStorage, NvmeConfig, PeerLink, RdmaConfig,
+    StorageConfig,
 };
 #[cfg(feature = "rdma")]
 pub use target::{DeviceDst, DeviceSrc, GpuDst, GpuSrc, ReadTarget, WriteSource};
