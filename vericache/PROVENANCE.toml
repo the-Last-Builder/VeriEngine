@@ -1,0 +1,22 @@
+# Provenance for the VeriCache source snapshot absorbed into this monorepo.
+# The imported tree intentionally has no nested .git directory; use this metadata as the audit trail.
+
+source_path = "/data/nvme0/lvjf/workspace5"
+upstream_remote = "git@github.com:the-Last-Builder/vericache.git"
+upstream_branch = "main"
+upstream_base_commit = "08e7ca05e9265dc5bd184f4c0d00b14dafa28397"
+copied_at = "2026-12-01T04:31:52Z"
+copy_mode = "working-tree snapshot, including uncommitted source changes"
+status_sha256 = "5cdb969aa4d25057c98ae923eec2ab9e540d2fd2a03a7907bb68e1cf9019565c"
+exclude_patterns = [
+  ".git/",
+  ".clice/",
+  ".verus-solver-log/",
+  "target/",
+  "**/target/",
+  "__pycache__/",
+  "**/__pycache__/",
+  "*.pyc",
+  "experiments/results/",
+]
+notes = "workspace5 was ahead/behind origin and dirty when copied. The snapshot was first vendored as a frozen bootstrap snapshot and then mechanically absorbed into the workspace8 monorepo; it is no longer expected to track upstream automatically."

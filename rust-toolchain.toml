@@ -1,0 +1,4 @@
+[toolchain]
+# Keep in sync with image/artifacts.env RUST_CHANNEL.
+channel = "1.99.1"
+components = ["rustc", "rust-std", "cargo", "rustfmt", "clippy"]

@@ -1,0 +1,321 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+IMAGE="${VF_IMAGE:-localhost/vf-dev:13.0.2}"
+BENCH_IMAGE="${VF_BENCH_IMAGE:-localhost/vf-bench:13.0.2}"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CARGO_CACHE="${VF_CARGO_CACHE:-$ROOT/.cache/cargo}"
+MODELS_ROOT="${VF_MODELS_ROOT:-/data/nvme2/lvjf/models}"
+GID_INDEX="${VF_RDMA_GID_INDEX:-3}"
+ONLINE="${VF_ONLINE:-1}"
+PROXY="${VF_BUILD_PROXY:-${https_proxy:-${HTTPS_PROXY:-${http_proxy:-${HTTP_PROXY:-}}}}}"
+NO_PROXY_VAL="${no_proxy:-${NO_PROXY:-localhost,127.0.0.1,::1}}"
+NETWORK="${VF_BUILD_NETWORK:-}"
+# Rootless containers cannot reach a proxy bound only to the host loopback.
+# When online with a loopback host proxy, we temporarily relay it onto the
+# local bridge interface on an ephemeral port (no root requirement, safe for
+# concurrent containers) and tear it down on exit.
+LOOPBACK_PROXY=0
+if [[ "$PROXY" == *"127.0.0.1"* || "$PROXY" == *"localhost"* ]]; then
+  LOOPBACK_PROXY=1
+fi
+
+build_args=()
+FORWARD_PID=""
+PROXY_PORT_FILE=""
+cleanup_forward() {
+  if [[ -n "$FORWARD_PID" ]]; then
+    kill "$FORWARD_PID" 2>/dev/null || true
+    wait "$FORWARD_PID" 2>/dev/null || true
+    FORWARD_PID=""
+  fi
+  if [[ -n "$PROXY_PORT_FILE" ]]; then
+    rm -f "$PROXY_PORT_FILE" "${PROXY_PORT_FILE}.tmp" 2>/dev/null || true
+    PROXY_PORT_FILE=""
+  fi
+}
+trap cleanup_forward EXIT
+
+RELAY_PROXY_URL=""
+start_loopback_proxy_relay() {
+  local listen_host="${VF_PROXY_LISTEN_HOST:-172.17.0.1}"
+  local listen_port="${VF_PROXY_LISTEN_PORT:-0}"
+  local target_port="${PROXY##*:}"
+  target_port="${target_port%/}"
+  if [[ -z "$FORWARD_PID" ]]; then
+    PROXY_PORT_FILE="$(mktemp "${TMPDIR:-/tmp}/vf-proxy-port.XXXXXX")"
+    rm -f "$PROXY_PORT_FILE"
+    python3 "$ROOT/script/proxy-forward" \
+      --listen-host "$listen_host" --listen-port "$listen_port" \
+      --target-host 127.0.0.1 --target-port "$target_port" \
+      --port-file "$PROXY_PORT_FILE" >/dev/null 2>&1 &
+    FORWARD_PID=$!
+    local waited=0
+    while [[ ! -s "$PROXY_PORT_FILE" ]]; do
+      if ! kill -0 "$FORWARD_PID" 2>/dev/null; then
+        echo "error: loopback proxy relay failed to bind on $listen_host:$listen_port (override with VF_PROXY_LISTEN_HOST)" >&2
+        exit 1
+      fi
+      if (( waited >= 100 )); then
+        echo "error: timed out waiting for loopback proxy relay on $listen_host" >&2
+        exit 1
+      fi
+      sleep 0.02
+      waited=$((waited + 1))
+    done
+    local actual_port
+    actual_port="$(<"$PROXY_PORT_FILE")"
+    RELAY_PROXY_URL="http://$listen_host:$actual_port"
+  fi
+}
+
+prepare_build_args() {
+  build_args=()
+  if [[ -n "$NETWORK" ]]; then
+    build_args+=(--network="$NETWORK")
+  fi
+
+  local effective_proxy="$PROXY"
+  if [[ "$LOOPBACK_PROXY" == "1" ]]; then
+    start_loopback_proxy_relay
+    effective_proxy="$RELAY_PROXY_URL"
+  fi
+
+  if [[ -n "$effective_proxy" ]]; then
+    build_args+=(
+      --build-arg "http_proxy=$effective_proxy"
+      --build-arg "https_proxy=$effective_proxy"
+      --build-arg "HTTP_PROXY=$effective_proxy"
+      --build-arg "HTTPS_PROXY=$effective_proxy"
+    )
+  else
+    # podman build forwards host proxy variables by default; disable that when
+    # direct egress is intended so apt/curl do not see unusable loopback proxies.
+    build_args+=(--http-proxy=false)
+  fi
+}
+
+build_image() {
+  local tag="$1"
+  local containerfile="$2"
+  prepare_build_args
+  podman build -f "$containerfile" "${build_args[@]}" -t "$tag" "$ROOT"
+}
+
+usage() {
+  cat >&2 <<'USAGE'
+Usage:
+  script/dev build
+  script/dev shell
+  script/dev exec <cmd...>
+  script/dev gpu <gpus> <cmd...>
+  script/dev gpu-shell [gpus]
+  script/dev hw <gpus> <uverbs_dev> <rdma_dev> <cmd...>
+  script/dev bench-build
+  script/dev bench-shell
+  script/dev bench-exec <cmd...>
+  script/dev bench-gpu <gpus> <cmd...>
+  script/dev bench-gpu-shell [gpus]
+  script/dev bench-hw <gpus> <uverbs_dev> <rdma_dev> <cmd...>
+
+Environment:
+  VF_IMAGE / VF_BENCH_IMAGE override image tags.
+  VF_ONLINE=0 disables network access inside containers; default is online (1).
+  VF_MODELS_ROOT is mounted read-only at /models when present.
+  VF_EXTRA_MOUNTS=/host/a:/host/b adds explicit same-path mounts.
+  VF_PROXY_LISTEN_HOST / VF_PROXY_LISTEN_PORT (default 0 = ephemeral) control
+  the temporary relay used when the host proxy is bound to loopback.
+USAGE
+}
+
+ensure_cargo_cache() {
+  mkdir -p "$CARGO_CACHE/registry"
+  if [[ ! -f "$CARGO_CACHE/registry/.vf-seeded" ]]; then
+    podman run --rm \
+      --security-opt=label=disable \
+      -v "$CARGO_CACHE/registry:/vf-host-cargo-registry" \
+      "$IMAGE" bash -c 'cp -a /opt/vf/cargo/registry/. /vf-host-cargo-registry/ 2>/dev/null || true; touch /vf-host-cargo-registry/.vf-seeded'
+  fi
+}
+
+common_env() {
+  local -n _out=$1
+  # Never let podman implicitly forward the host loopback proxy. In online mode
+  # we either pass a usable non-loopback proxy or a temporary relay address.
+  _out+=(--http-proxy=false)
+  if [[ "$ONLINE" == "1" ]]; then
+    _out+=(-e CARGO_NET_OFFLINE=false -e HF_HUB_OFFLINE=0)
+    local effective_proxy="$PROXY"
+    if [[ "$LOOPBACK_PROXY" == "1" ]]; then
+      start_loopback_proxy_relay
+      effective_proxy="$RELAY_PROXY_URL"
+    fi
+    if [[ -n "$effective_proxy" ]]; then
+      _out+=(
+        -e "http_proxy=$effective_proxy"
+        -e "https_proxy=$effective_proxy"
+        -e "HTTP_PROXY=$effective_proxy"
+        -e "HTTPS_PROXY=$effective_proxy"
+        -e "no_proxy=$NO_PROXY_VAL"
+        -e "NO_PROXY=$NO_PROXY_VAL"
+      )
+    fi
+  else
+    _out+=(-e CARGO_NET_OFFLINE=true -e HF_HUB_OFFLINE=1)
+  fi
+  _out+=(
+    -e HF_HOME=/workspace/.cache/huggingface
+  )
+}
+
+common_mounts() {
+  local -n _out=$1
+  _out+=(
+    -v "$ROOT:/workspace"
+    -v "$CARGO_CACHE/registry:/opt/vf/cargo/registry"
+  )
+  if [[ -d "$MODELS_ROOT" ]]; then
+    _out+=(-v "$MODELS_ROOT:/models:ro")
+  fi
+  if [[ -n "${VF_EXTRA_MOUNTS:-}" ]]; then
+    IFS=':' read -ra mount_list <<< "$VF_EXTRA_MOUNTS"
+    for d in "${mount_list[@]}"; do
+      if [[ -n "$d" && -d "$d" ]]; then
+        _out+=(-v "$d:$d")
+      fi
+    done
+  fi
+}
+
+run_cpu() {
+  local image="$1" tty_flag="$2"; shift 2
+  ensure_cargo_cache
+  mounts=(); envs=()
+  common_mounts mounts
+  common_env envs
+  # CPU mode intentionally has no GPU devices, no host IPC, and no seccomp relaxation.
+  podman run --rm $tty_flag \
+    --security-opt=label=disable \
+    "${mounts[@]}" \
+    "${envs[@]}" \
+    -w /workspace \
+    "$image" "$@"
+}
+
+run_gpu() {
+  local image="$1" gpus="$2" tty_flag="$3"; shift 3
+  ensure_cargo_cache
+  dev_args=()
+  IFS=',' read -ra gpu_list <<< "$gpus"
+  for g in "${gpu_list[@]}"; do
+    dev_args+=(--device "nvidia.com/gpu=$g")
+  done
+  mounts=(); envs=()
+  common_mounts mounts
+  common_env envs
+  # GPU mode is explicit: no --privileged; host IPC/seccomp relaxation are scoped
+  # to CUDA/benchmark commands only because some CUDA/NCCL workloads require them.
+  podman run --rm $tty_flag \
+    --ipc=host \
+    "${dev_args[@]}" \
+    --ulimit memlock=-1 \
+    --security-opt seccomp=unconfined \
+    --security-opt=label=disable \
+    "${mounts[@]}" \
+    "${envs[@]}" \
+    -w /workspace \
+    "$image" "$@"
+}
+
+run_hw() {
+  local image="$1" gpus="$2" uverbs="$3" rdma_dev="$4" tty_flag="$5"; shift 5
+  ensure_cargo_cache
+  dev_args=()
+  IFS=',' read -ra gpu_list <<< "$gpus"
+  for g in "${gpu_list[@]}"; do
+    dev_args+=(--device "nvidia.com/gpu=$g")
+  done
+  IFS=',' read -ra uverbs_list <<< "$uverbs"
+  for u in "${uverbs_list[@]}"; do
+    dev_args+=(--device "/dev/infiniband/$u")
+  done
+  mounts=(); envs=()
+  common_mounts mounts
+  common_env envs
+  podman run --rm $tty_flag \
+    --net=host \
+    --ipc=host \
+    "${dev_args[@]}" \
+    --device /dev/infiniband/rdma_cm \
+    --ulimit memlock=-1 \
+    --security-opt seccomp=unconfined \
+    --security-opt=label=disable \
+    "${mounts[@]}" \
+    "${envs[@]}" \
+    -w /workspace \
+    -e VF_REQUIRE_HW=1 \
+    -e VERICACHE_RDMA_DEVICE="$rdma_dev" \
+    -e VERICACHE_RDMA_GID_INDEX="$GID_INDEX" \
+    "$image" "$@"
+}
+
+cmd="${1:-help}"
+if [[ $# -gt 0 ]]; then shift; fi
+
+case "$cmd" in
+  build)
+    build_image "$IMAGE" "$ROOT/image/Containerfile.dev"
+    ;;
+  shell)
+    run_cpu "$IMAGE" -it bash
+    ;;
+  exec)
+    [[ $# -gt 0 ]] || usage
+    run_cpu "$IMAGE" "" "$@"
+    ;;
+  gpu)
+    [[ $# -ge 2 ]] || usage
+    gpus="$1"; shift
+    run_gpu "$IMAGE" "$gpus" "" "$@"
+    ;;
+  gpu-shell)
+    gpus="${1:-0}"
+    run_gpu "$IMAGE" "$gpus" -it bash
+    ;;
+  hw)
+    [[ $# -ge 4 ]] || usage
+    gpus="$1"; uverbs="$2"; rdma_dev="$3"; shift 3
+    run_hw "$IMAGE" "$gpus" "$uverbs" "$rdma_dev" "" "$@"
+    ;;
+  bench-build)
+    build_image "$BENCH_IMAGE" "$ROOT/image/Containerfile.bench"
+    ;;
+  bench-shell)
+    run_cpu "$BENCH_IMAGE" -it bash
+    ;;
+  bench-exec)
+    [[ $# -gt 0 ]] || usage
+    run_cpu "$BENCH_IMAGE" "" "$@"
+    ;;
+  bench-gpu)
+    [[ $# -ge 2 ]] || usage
+    gpus="$1"; shift
+    run_gpu "$BENCH_IMAGE" "$gpus" "" "$@"
+    ;;
+  bench-gpu-shell)
+    gpus="${1:-0}"
+    run_gpu "$BENCH_IMAGE" "$gpus" -it bash
+    ;;
+  bench-hw)
+    [[ $# -ge 4 ]] || usage
+    gpus="$1"; uverbs="$2"; rdma_dev="$3"; shift 3
+    run_hw "$BENCH_IMAGE" "$gpus" "$uverbs" "$rdma_dev" "" "$@"
+    ;;
+  help|--help|-h)
+    usage
+    ;;
+  *)
+    usage
+    exit 2
+    ;;
+esac

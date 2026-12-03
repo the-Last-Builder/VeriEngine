@@ -1,0 +1,46 @@
+default:
+    @just --list
+
+# Build the pinned rootless-Podman development image.
+build:
+    script/dev build
+
+# Open a CPU-only shell in the dev container.
+shell:
+    script/dev shell
+
+# Run a command in the CPU-only dev container.
+exec +cmd:
+    script/dev exec bash -lc {{quote(cmd)}}
+
+# Open a GPU shell in the dev container (example: just gpu-shell 0).
+gpu-shell gpus="0":
+    script/dev gpu-shell {{gpus}}
+
+# Run a command with explicit GPU access (example: just gpu 0 nvidia-smi).
+gpu gpus +cmd:
+    script/dev gpu {{gpus}} bash -lc {{quote(cmd)}}
+
+# Build the heavyweight benchmark image (not part of the default dev loop).
+bench-build:
+    script/dev bench-build
+
+# Open a CPU-only shell in the benchmark container.
+bench-shell:
+    script/dev bench-shell
+
+# Run a benchmark-container command with explicit GPU access.
+bench-gpu gpus +cmd:
+    script/dev bench-gpu {{gpus}} bash -lc {{quote(cmd)}}
+
+# Fast image/toolchain smoke test.
+smoke:
+    script/dev exec bash -lc 'rustc --version && cargo --version && python3 --version && nvcc --version | tail -4 && verus --version && z3 --version && ast-grep --version && just --version && rg --version'
+
+# Compile the verified VeriCache core crates without running proofs.
+cache-check:
+    script/dev exec cargo check
+
+# Compile every monorepo workspace crate, including API, bench, and Python edges.
+workspace-check:
+    script/dev exec cargo check --workspace

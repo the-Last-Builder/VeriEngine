@@ -1,0 +1,27 @@
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+default: compile
+
+# Generate data-driven vector SVG figures from experiments/results/*/results.jsonl
+plots:
+    uv run scripts/gen_figures.py
+
+# Compile the Typst technical report to PDF (uses system TeX Gyre/Latin Modern fonts)
+compile:
+    typst compile main.typ vericache-tech-report.pdf
+
+# Regenerate all plots and compile PDF
+all: plots compile
+
+# Watch and incrementally recompile PDF on edits
+watch:
+    typst watch main.typ vericache-tech-report.pdf
+
+# Render PNG page previews for visual inspection
+preview ppi="150":
+    rm -f preview-page-*.png
+    typst compile main.typ "preview-page-{p}.png" --ppi {{ppi}}
+
+# Remove generated build artifacts
+clean:
+    rm -f vericache-tech-report.pdf preview-page-*.png

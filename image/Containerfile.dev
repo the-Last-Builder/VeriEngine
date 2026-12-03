@@ -1,0 +1,45 @@
+FROM nvcr.io/nvidia/cuda:13.0.2-devel-ubuntu24.04
+
+ARG http_proxy
+ARG https_proxy
+ARG HTTP_PROXY
+ARG HTTPS_PROXY
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    RUSTUP_HOME=/opt/vf/rustup \
+    CARGO_HOME=/opt/vf/cargo \
+    VERUS_Z3_PATH=/opt/vericache/z3/bin/z3 \
+    VERUS_CVC5_PATH=/opt/vericache/cvc5/bin/cvc5 \
+    CUDA_HOME=/usr/local/cuda \
+    PATH=/opt/vf/bin:/opt/vf/cargo/bin:/opt/vericache/verus/bin:/opt/vericache/z3/bin:/opt/vericache/cvc5/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+RUN nvcc --version \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates curl git pkg-config unzip xz-utils \
+        cmake ninja-build python3 python3-dev python3-venv python3-pip \
+        ibverbs-providers ibverbs-utils libibverbs-dev numactl libnuma-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY image/artifacts.env image/install-toolchains.sh /opt/vf/image/
+RUN chmod +x /opt/vf/image/install-toolchains.sh \
+    && bash /opt/vf/image/install-toolchains.sh
+
+# Prefetch exactly the monorepo lockfile. Edge crates are workspace members, so
+# even core-only cargo commands need the full dependency resolution available offline.
+COPY Cargo.toml Cargo.lock /opt/vf/prefetch-workspace/
+COPY vericache/foundation /opt/vf/prefetch-workspace/vericache/foundation
+COPY vericache/transfer-core /opt/vf/prefetch-workspace/vericache/transfer-core
+COPY vericache/transfer /opt/vf/prefetch-workspace/vericache/transfer
+COPY vericache/kernel /opt/vf/prefetch-workspace/vericache/kernel
+COPY vericache/core /opt/vf/prefetch-workspace/vericache/core
+COPY vericache/api /opt/vf/prefetch-workspace/vericache/api
+COPY vericache/bench /opt/vf/prefetch-workspace/vericache/bench
+COPY vericache/python /opt/vf/prefetch-workspace/vericache/python
+RUN cd /opt/vf/prefetch-workspace \
+    && cargo fetch --locked \
+    && chmod -R a+rwX /opt/vf/cargo \
+    && rm -rf /opt/vf/prefetch-workspace
+
+WORKDIR /workspace
+CMD ["bash"]

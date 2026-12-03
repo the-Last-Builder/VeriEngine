@@ -1,0 +1,28 @@
+{
+  "name": "VeriFlow Dev (CUDA 13.0.2, rootless Podman)",
+  "image": "localhost/vf-dev:13.0.2",
+  "workspaceFolder": "/workspace",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind,consistency=cached",
+  "remoteUser": "root",
+  "runArgs": [
+    "--security-opt=label=disable"
+  ],
+  "containerEnv": {
+    "CARGO_NET_OFFLINE": "true",
+    "HF_HUB_OFFLINE": "1",
+    "HF_HOME": "/workspace/.cache/huggingface"
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "rust-lang.rust-analyzer",
+        "ast-grep.ast-grep-vscode",
+        "ms-python.python"
+      ],
+      "settings": {
+        "rust-analyzer.check.command": "check",
+        "rust-analyzer.cargo.targetDir": true
+      }
+    }
+  }
+}

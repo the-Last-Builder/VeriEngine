@@ -1,0 +1,15 @@
+.git/
+.cache/
+archive/
+target/
+**/target/
+.verus-solver-log/
+.clice/
+
+# Local experiment/report outputs can be large and are never image build inputs.
+/results/
+/reports/
+/report/
+**/experiments/results/
+**/experiments/report/
+**/experiments/reports/

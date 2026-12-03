@@ -1,0 +1,41 @@
+# Local archives (excluded from git and agent search)
+/archive/
+
+# Build artifacts
+target/
+**/target/
+
+# Local tool/cache state
+.cache/
+.clice/
+.ruff_cache/
+.pytest_cache/
+.verus-solver-log/
+
+# Local experiment outputs
+# Use these for ad-hoc local runs; they are not source artifacts.
+/results/
+/reports/
+/report/
+**/experiments/results/
+**/experiments/report/
+**/experiments/reports/
+
+# Generated documentation/report artifacts
+vericache/docs/**/*.pdf
+vericache/docs/**/preview-*.png
+*.aux
+*.log
+*.out
+*.toc
+*.synctex.gz
+
+# Python caches
+__pycache__/
+**/__pycache__/
+*.py[cod]
+
+# Editor / OS clutter
+*.swp
+*~
+.DS_Store

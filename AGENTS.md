@@ -1,0 +1,109 @@
+# AGENTS.md — Repository Engineering Conventions & Coding Agent Rules
+
+This file is the authoritative engineering specification for all human developers and Coding Agents working in this repository. Read it before making any changes.
+
+---
+
+## 1. Repository Map & Read-Only Boundaries
+
+```text
+.
+├── vericache/            # Verus dual-SMT (Z3 ∧ CVC5) verified 4-tier cache (read-only for makos tasks by default)
+├── makos/                # Model-agnostic shared inference runtime core
+│   ├── pool/             # makos-pool     — Pure CPU byte-level state pool & VeriCache bridge
+│   ├── step/             # makos-step     — Pure CPU StepGraph, static verifier & candidate splicing
+│   ├── cuda/             # makos-cuda     — Sole CUDA crate in the repo (runtime dlopen only)
+│   ├── verify/           # makos-verify   — Pure CPU e2e-logits, 64B write-set diff & bench/workload solver
+│   ├── contract/         # makos-contract — Pure CPU northbound Step Contract & RequestLedger
+│   ├── cli/              # makos-cli      — Frontend-free CLI (run / record / test / diff / bench)
+│   ├── serve/            # makos-serve    — Optional edge server reusing upstream Rust frontend (excluded from default-members)
+│   └── rules/            # ast-grep architectural redline rules
+├── templates/            # Layered executable Agent templates (gated in main CI)
+│   ├── kernel/           # Single/fused kernel authoring & CUPTI mining template
+│   ├── step-graph/       # StepGraph splicing, when-tiling, multi-lane/PDL & Profile optimization template
+│   ├── model-package/    # One-Shot standalone model package scaffold (includes exact-oracle Toy model)
+│   ├── policy/           # Pure functional scheduling & VeriCache policy template (CPU simulation gated)
+│   └── topology/         # Multi-GPU parallelism (TP/EP/CP/PP) & P/D handoff topology template
+├── script/               # Container wrapper entrypoints (script/dev is the canonical interface)
+├── image/                # Pinned dev/bench container definitions (CUDA 13.0.2 + Rust 1.99.1 + Verus + ast-grep)
+└── archive/              # Local archived legacy code (.gitignored; NEVER read, cite, copy, or scan)
+```
+
+> **Important**: Every production `(model × hardware)` engine evolves in its own **independent git repository** and is **never merged into this main repository**. This repository maintains only the shared runtime core, the 5 standard templates above, and minimal reference samples (1 exact-oracle Toy model + 1 frontier reference model).
+
+---
+
+## 2. Non-Negotiable Architectural Redlines (Mechanically Enforced in CI)
+
+1. **`VeriCache` Facade Isolation**:
+   - `makos/*` tasks must NEVER edit `vericache/` source files. Any required storage capability must be reviewed and landed as a dedicated `vericache/api` facade task first.
+   - `makos/*` crates may depend ONLY on `vericache` (`vericache/api`) public exports. `Cargo.toml` and `ast-grep` rules forbid referencing `vericache-core`, `vericache-transfer`, `FrameId`, `Ticket`, `DistributedEngine`, `SlotLoc`, `HistoryToken`, or `io_uring`.
+2. **Sole CUDA & `unsafe` Boundary**:
+   - `makos-pool`, `makos-step`, `makos-verify`, and `makos-contract` MUST remain **zero-CUDA and zero-`unsafe`**.
+   - `makos-cuda` is the ONLY crate allowed to touch CUDA: it must **never link** `libcuda` or `libcudart` at build time (all Driver / cuBLASLt / NCCL / CUPTI symbols are loaded via runtime `dlopen`), ensuring CPU-only hosts can compile the full workspace and run all CPU tests.
+   - Every `unsafe` block in `makos-cuda` must have an immediately adjacent `// SAFETY:` comment enumerating the exact invariants it relies on.
+3. **Strict Model-Agnostic Shared Core**:
+   - `makos/*` source and tests must NEVER contain concrete model names (e.g., `qwen`, `llama`, `inkling`) or hardcoded buffer/program literals (e.g., `"token_ids"`, `"prefill"`, `"decode"`). The driver projects everything solely from roles declared in `StepGraph`.
+   - Target NVIDIA CUDA natively; do NOT introduce a cross-vendor GPU HAL.
+4. **Preserve All 5 Multi-GPU Anti-Rework Constraints From Day One**:
+   - Allocate state pools with CUDA VMM at permanent fixed device addresses (never VMM-remap at runtime);
+   - Keep group-sharded weight `bind` syntax (so single-GPU and TP/EP share one loader);
+   - Strictly split `enqueue` and `synchronize` in the runtime API;
+   - Enforce `EP Free-Running` fixed collective chains and restrict all cross-GPU collectives and `peer` accesses to `lane 0`;
+   - When ahead-of-time launch is active, monitoring threads must NEVER call any CUDA Driver API (including dropping objects that own CUDA handles).
+5. **Edge Dependency Isolation**:
+   - Keep `makos-serve` (and upstream HTTP/text frontend crates) outside Cargo `default-members` so core builds stay fast.
+
+---
+
+## 3. Language, Rust Style & Engineering Discipline
+
+- **English-Only Git Artifacts**:
+  - **Everything tracked in git** — source code, comments, docstrings, error messages, CLI output, documentation, `templates/`, `.agents/skills/`, `lessons.md`, and git commit messages — MUST be written in clear, concise **English**.
+- **Standard Domain Naming (No Planning Labels or Invented Jargon)**:
+  - Name modules, types, functions, files, and tests using standard, widely understood systems/ML domain terminology rather than invented metaphors or idiosyncratic labels.
+  - Never leak roadmap milestones, phase tags, or doc-numbering prefixes (e.g., `M0`–`M3`, `Phase 1`, `L0`–`L4`, `Step 1`, `P0`, `v1`/`v2`) into source code, comments, identifiers, filenames, directory names, error messages, or tests.
+- **Minimalism & Deletion First**:
+  - **Avoid speculative generality and premature optimization**: do not invent abstractions, traits, or wrappers for a single caller; optimize only when backed by real measurements (except the explicit invariants in §2).
+  - Delete obsolete code rather than keeping compatibility shims, dead flags, or unused branches. Keep modules single-purpose and files/functions short and focused.
+- **Strict Determinism**:
+  - `makos/*` bans `std::collections::HashMap` and `HashSet` via `clippy.toml`; always use `BTreeMap` / `BTreeSet` to eliminate hash-order nondeterminism.
+  - Pure host state machines (`makos-pool` and `policy`) must NEVER read wall-clock time (`SystemTime` / `Instant`) or unseeded randomness; consume caller-supplied logical steps and measured timings instead.
+- **Parse, Don't Validate**:
+  - Validate invariants once at construction and carry proof in types (`VerifiedStepGraph`, `Lease`, `FrozenNode`, `Hydrating`). Do not re-check on hot paths, do not look up by string on hot paths, and never pass raw page IDs across modules.
+  - Static verifiers must collect and report **all** errors in a single pass rather than stopping at the first error.
+- **Explicit Error Attribution & No Panics**:
+  - Production library code must avoid `.unwrap()` / `.expect()` (allowed only in tests or provably unreachable constant construction).
+  - Classify runtime errors into five explicit blame categories: `Verify` (graph/config error), `KernelArtifact` (missing cubin, hash mismatch, ABI mismatch, forbidden SASS), `WeightArtifact` (checkpoint vs `bind` mismatch), `CallerApi` (out-of-bounds/missing input), and `CudaDriver` (driver/hardware failure). Always name the offending object with expected vs actual values.
+
+---
+
+## 4. Container Builds, Verification Gates & GPU Rules
+
+Run all compilation, lints, audits, and tests inside the pinned development container (`script/dev` / `just`) rather than relying on ad-hoc host toolchains:
+
+| Task | Command | Notes |
+|---|---|---|
+| Full workspace compile check | `just workspace-check` | Checks compilation across all workspace crates |
+| `VeriCache` formal fast gate | `./script/dev exec just --justfile vericache/Justfile check` | Z3 verification + `--no-cheating` + AST/TCB audit |
+| `makos` CPU gate | `just makos-check` | `fmt --check` + `clippy -D warnings` + `ast-grep` redline audit + all CPU unit & property tests |
+| Single-GPU container command | `just gpu <id> <cmd>` | Pass the explicitly allocated GPU index |
+
+- **GPU Discipline**:
+  - For local lab GPUs, always query and allocate via the lab GPU scheduler before running GPU workloads; never grab unallocated GPUs.
+  - For Vast.AI cloud GPUs, use `script/vast`, **strictly require `reliability > 99%` (`> 0.99`)** verified offers, and always run `script/vast down` after finishing so zero billed instances linger.
+  - Hardware tests must NEVER silently skip when a GPU or prerequisite is missing — fail explicitly or gate via explicit CPU/GPU test filters.
+  - Primary target hardware is **NVIDIA RTX PRO 6000 Blackwell (`sm_120`, 96 GB)**: note that `sm_120` Tensor Core instructions differ from datacenter B200 (`sm_100a`, e.g. `tcgen05` / 2-CTA cluster). Always tag `.cubin` artifacts with exact `target_sm` and never deploy `sm_100a`-only kernels onto `sm_120`.
+
+---
+
+## 5. Coding Agent Workflow, CLI Output & Lessons Learned
+
+1. **Single-Layer Scope & Escalation**:
+   - Before editing, declare whether the task targets the shared core or one template layer (`kernel`, `step-graph`, `model-package`, `policy`, or `topology`) and stay strictly within that layer's allowed paths. Concurrent optimization agents must run in isolated `git worktree`s and emit only small structured artifacts — never race to edit the same main profile.
+   - If a task cannot be completed using public interfaces and templates alone, **do NOT hack around the contract** in a model package or upper layer; stop and report the contract gap to fix the core or template properly.
+   - Any shared-core API change must update affected `templates/` and `.agents/skills/` in the same change so template CI stays green.
+2. **Unified Machine-Friendly CLI Output**:
+   - All `makos-cli` verification and benchmark commands follow one output contract: `stderr` carries progress logs only; `stdout` emits one structured fact per line (`<section> · <fields> · <duration>`); the final line starts with a verdict token — `PASS` (exit `0`), `FAIL` (exit `1`), or `INCONCLUSIVE` (exit `2`) — with `--json` support.
+3. **Permanent Knowledge Capture (`lessons.md`)**:
+   - Whenever a real GPU driver bug, numerical drift, multi-GPU deadlock, or state-machine counterexample is resolved, record **"Symptom → Root Cause → Permanent Rule + Regression Gate"** in `lessons.md` and index it in the relevant layer's `.agents/skills/`.

@@ -1,0 +1,487 @@
+#!/usr/bin/env python3
+"""Automated Vast.AI GPU runner for makos.
+
+Enforces high-reliability (> 0.99) verified offers, tracks active instance state
+under `.cache/vast-state.json`, detects target `sm_xx`, syncs workspace code, runs
+remote commands, pulls artifacts back, and verifies zero lingering instances on down.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+STATE_PATH = ROOT / ".cache" / "vast-state.json"
+MIN_RELIABILITY_FLOOR = 0.99
+DEFAULT_IMAGE = "nvidia/cuda:13.0.2-devel-ubuntu24.04"
+DEFAULT_REMOTE_DIR = "/workspace"
+
+SSH_OPTS = [
+    "-4",
+    "-o",
+    "StrictHostKeyChecking=no",
+    "-o",
+    "UserKnownHostsFile=/dev/null",
+    "-o",
+    "ConnectTimeout=10",
+    "-o",
+    "ServerAliveInterval=30",
+    "-o",
+    "LogLevel=ERROR",
+]
+
+
+def run_vastai(args: list[str], *, raw: bool = True) -> object:
+    cmd = ["vastai", *args]
+    if raw and "--raw" not in cmd:
+        cmd.append("--raw")
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"vastai failed ({proc.returncode}): {' '.join(cmd)}\n"
+            f"stdout: {proc.stdout.strip()}\nstderr: {proc.stderr.strip()}"
+        )
+    out = proc.stdout.strip()
+    if not raw:
+        return out
+    if not out:
+        return None
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"failed to parse vastai JSON output:\n{out}") from exc
+
+
+def load_state() -> dict:
+    if not STATE_PATH.exists():
+        raise RuntimeError(
+            f"no active Vast.AI state at {STATE_PATH}; run `script/vast up` first"
+        )
+    return json.loads(STATE_PATH.read_text())
+
+
+def save_state(state: dict) -> None:
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    STATE_PATH.write_text(json.dumps(state, indent=2) + "\n")
+
+
+def search_offers(
+    *,
+    min_vram: int,
+    max_dph: float,
+    min_cuda: float,
+    min_cc: int,
+    disk: int,
+    min_reliability: float,
+    limit: int,
+) -> list[dict]:
+    if min_reliability < MIN_RELIABILITY_FLOOR:
+        raise ValueError(
+            f"--min-reliability must be >= {MIN_RELIABILITY_FLOOR:.2f} (strictly > 0.99 enforced), got {min_reliability}"
+        )
+    rel_expr = f"reliability>{min_reliability:.4f}" if min_reliability == MIN_RELIABILITY_FLOOR else f"reliability>={min_reliability:.4f}"
+    query = (
+        f"{rel_expr} "
+        f"verified=true rentable=true external=false "
+        f"num_gpus=1 gpu_ram>={min_vram} "
+        f"compute_cap>={min_cc} "
+        f"cuda_vers>={min_cuda} disk_space>={disk} "
+        f"dph_total<={max_dph}"
+    )
+    offers = run_vastai(
+        [
+            "search",
+            "offers",
+            "--type",
+            "on-demand",
+            "--storage",
+            str(disk),
+            "--order",
+            "dph_total+",
+            "--limit",
+            str(limit),
+            query,
+        ]
+    )
+    if not isinstance(offers, list):
+        raise RuntimeError(f"unexpected offers payload: {offers!r}")
+    filtered = [
+        o
+        for o in offers
+        if float(o.get("reliability") or 0.0) > MIN_RELIABILITY_FLOOR
+        and float(o.get("reliability") or 0.0) >= min_reliability
+        and float(o.get("dph_total") or 999.0) <= max_dph
+    ]
+    filtered.sort(key=lambda o: float(o.get("dph_total") or 999.0))
+    return filtered
+
+
+def ssh_target_and_port(instance: dict) -> tuple[str, int] | None:
+    direct_ip = instance.get("public_ipaddr")
+    ports = instance.get("ports") or {}
+    mapping = ports.get("22/tcp")
+    if direct_ip and isinstance(mapping, list) and mapping:
+        host_port = mapping[0].get("HostPort")
+        if host_port:
+            return str(direct_ip), int(host_port)
+    host = instance.get("ssh_host")
+    port = instance.get("ssh_port")
+    if host and port:
+        return str(host), int(port)
+    return None
+
+
+def ssh_exec(
+    host: str,
+    port: int,
+    command: str,
+    *,
+    capture: bool = False,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    cmd = ["ssh", *SSH_OPTS, "-p", str(port), f"root@{host}", command]
+    proc = subprocess.run(cmd, capture_output=capture, text=True)
+    if check and proc.returncode != 0:
+        detail = ""
+        if capture:
+            detail = f"\nstdout: {proc.stdout}\nstderr: {proc.stderr}"
+        raise RuntimeError(f"remote ssh command failed ({proc.returncode}){detail}")
+    return proc
+
+
+def probe_gpu(host: str, port: int) -> dict:
+    probe_cmd = (
+        "nvidia-smi --query-gpu=name,compute_cap,memory.total,driver_version "
+        "--format=csv,noheader | head -n 1"
+    )
+    proc = ssh_exec(host, port, probe_cmd, capture=True)
+    line = proc.stdout.strip()
+    parts = [p.strip() for p in line.split(",")]
+    if len(parts) < 4:
+        raise RuntimeError(f"unexpected nvidia-smi output: {line!r}")
+    gpu_name, compute_cap, mem_total, driver_version = parts[:4]
+    sm_digits = compute_cap.replace(".", "")
+    return {
+        "gpu_name": gpu_name,
+        "compute_cap": compute_cap,
+        "sm": f"sm_{sm_digits}",
+        "sm_num": sm_digits,
+        "memory_total": mem_total,
+        "driver_version": driver_version,
+    }
+
+
+def cmd_offers(args: argparse.Namespace) -> int:
+    offers = search_offers(
+        min_vram=args.min_vram,
+        max_dph=args.max_dph,
+        min_cuda=args.min_cuda,
+        min_cc=args.min_cc,
+        disk=args.disk,
+        min_reliability=args.min_reliability,
+        limit=args.limit,
+    )
+    if not offers:
+        print("No matching Vast.AI offers found.", file=sys.stderr)
+        return 1
+    print(
+        f"{'OFFER_ID':>10}  {'GPU':<22}  {'CC':>4}  {'VRAM_GB':>7}  {'CUDA':>5}  {'REL':>7}  {'$/HR':>7}"
+    )
+    for o in offers:
+        vram_gb = float(o.get("gpu_ram") or 0.0) / 1024.0
+        rel = float(o.get("reliability") or 0.0) * 100.0
+        cuda = float(o.get("cuda_max_good") or 0.0)
+        cc = int(o.get("compute_cap") or 0)
+        dph = float(o.get("dph_total") or 0.0)
+        print(
+            f"{o['id']:>10}  {str(o.get('gpu_name', '?')):<22}  "
+            f"{cc:>4}  {vram_gb:>7.1f}  {cuda:>5.1f}  {rel:>6.2f}%  ${dph:>6.3f}"
+        )
+    return 0
+
+
+def cmd_up(args: argparse.Namespace) -> int:
+    if STATE_PATH.exists():
+        existing = load_state()
+        raise RuntimeError(
+            f"active Vast.AI instance already recorded ({existing.get('instance_id')}); "
+            "run `script/vast down` first"
+        )
+
+    if args.offer_id is not None:
+        offer_id = args.offer_id
+        offer_meta: dict = {"id": offer_id}
+    else:
+        offers = search_offers(
+            min_vram=args.min_vram,
+            max_dph=args.max_dph,
+            min_cuda=args.min_cuda,
+            min_cc=args.min_cc,
+            disk=args.disk,
+            min_reliability=args.min_reliability,
+            limit=15,
+        )
+        if not offers:
+            raise RuntimeError(
+                "no Vast.AI offers satisfy reliability>0.99 and requested filters"
+            )
+        offer_meta = offers[0]
+        offer_id = int(offer_meta["id"])
+        print(
+            f"Selected offer {offer_id}: {offer_meta.get('gpu_name')} "
+            f"({float(offer_meta.get('gpu_ram', 0)) / 1024.0:.1f} GiB, "
+            f"rel={float(offer_meta.get('reliability', 0)) * 100:.2f}%, "
+            f"${float(offer_meta.get('dph_total', 0)):.3f}/hr)"
+        )
+
+    created = run_vastai(
+        [
+            "create",
+            "instance",
+            str(offer_id),
+            "--image",
+            args.image,
+            "--disk",
+            str(args.disk),
+            "--label",
+            args.label,
+            "--ssh",
+            "--direct",
+            "--cancel-unavail",
+        ]
+    )
+    if not isinstance(created, dict) or not created.get("new_contract"):
+        raise RuntimeError(f"failed to create instance: {created!r}")
+    instance_id = int(created["new_contract"])
+    print(f"Created instance {instance_id}; waiting for SSH readiness...")
+
+    deadline = time.monotonic() + args.wait_secs
+    ssh_info: tuple[str, int] | None = None
+    inst_data: dict = {}
+    while time.monotonic() < deadline:
+        raw_inst = run_vastai(["show", "instance", str(instance_id)])
+        if isinstance(raw_inst, list) and raw_inst:
+            inst_data = raw_inst[0]
+        elif isinstance(raw_inst, dict):
+            inst_data = raw_inst
+        status = str(inst_data.get("actual_status") or "")
+        ssh_info = ssh_target_and_port(inst_data)
+        if status == "running" and ssh_info is not None:
+            host, port = ssh_info
+            probe = ssh_exec(host, port, "echo ready", capture=True, check=False)
+            if probe.returncode == 0 and "ready" in probe.stdout:
+                break
+        time.sleep(5)
+    else:
+        print(
+            f"Timed out waiting for instance {instance_id}; destroying to prevent billing.",
+            file=sys.stderr,
+        )
+        run_vastai(["destroy", "instance", str(instance_id), "-y"], raw=False)
+        raise RuntimeError(f"instance {instance_id} failed to become SSH-ready")
+
+    assert ssh_info is not None
+    host, port = ssh_info
+    gpu = probe_gpu(host, port)
+    state = {
+        "instance_id": instance_id,
+        "offer_id": offer_id,
+        "ssh_host": host,
+        "ssh_port": port,
+        "image": args.image,
+        "remote_dir": args.remote_dir,
+        "reliability": offer_meta.get("reliability"),
+        "dph_total": offer_meta.get("dph_total"),
+        "gpu": gpu,
+    }
+    save_state(state)
+    print(
+        f"Instance {instance_id} ready at root@{host}:{port} — "
+        f"{gpu['gpu_name']} ({gpu['sm']}, {gpu['memory_total']}, driver {gpu['driver_version']})"
+    )
+    return 0
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    state = load_state()
+    host, port = state["ssh_host"], int(state["ssh_port"])
+    remote_dir = args.remote_dir or state.get("remote_dir", DEFAULT_REMOTE_DIR)
+    ssh_exec(host, port, f"mkdir -p {shlex.quote(remote_dir)}")
+    rsh = " ".join(["ssh", *SSH_OPTS, "-p", str(port)])
+    rsync_cmd = [
+        "rsync",
+        "-az",
+        "--delete",
+        "--exclude",
+        "target/",
+        "--exclude",
+        ".cache/",
+        "--exclude",
+        ".git/",
+        "--exclude",
+        ".clice/",
+        "--exclude",
+        "report/",
+        "--exclude",
+        "archive/",
+        "--exclude",
+        "**/__pycache__/",
+        "-e",
+        rsh,
+        f"{ROOT}/",
+        f"root@{host}:{remote_dir}/",
+    ]
+    proc = subprocess.run(rsync_cmd)
+    if proc.returncode != 0:
+        raise RuntimeError(f"rsync failed with exit code {proc.returncode}")
+    print(f"Synced {ROOT} -> root@{host}:{port}:{remote_dir}")
+    for spec in args.push:
+        if ":" not in spec:
+            raise ValueError(f"--push must be <local_path>:<remote_path>, got {spec!r}")
+        local_p, remote_p = spec.split(":", 1)
+        remote_parent = str(Path(remote_p).parent)
+        ssh_exec(host, port, f"mkdir -p {shlex.quote(remote_parent)}")
+        push_cmd = ["rsync", "-az", "-e", rsh, local_p, f"root@{host}:{remote_p}"]
+        subprocess.run(push_cmd, check=True)
+        print(f"Pushed {local_p} -> {remote_p}")
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    state = load_state()
+    host, port = state["ssh_host"], int(state["ssh_port"])
+    remote_dir = args.remote_dir or state.get("remote_dir", DEFAULT_REMOTE_DIR)
+    gpu = state["gpu"]
+    env_prefix = (
+        f"export MAKOS_TARGET_ARCH={shlex.quote(gpu['sm'])} "
+        f"MAKOS_CUDA_SM={shlex.quote(gpu['sm_num'])} "
+        f"CUDA_HOME=/usr/local/cuda "
+        f"PATH=$HOME/.cargo/bin:/usr/local/cuda/bin:$PATH"
+    )
+    remote_script = f"set -euo pipefail; cd {shlex.quote(remote_dir)}; {env_prefix}; {args.command}"
+    proc = ssh_exec(host, port, f"bash -lc {shlex.quote(remote_script)}", check=False)
+
+    rsh = " ".join(["ssh", *SSH_OPTS, "-p", str(port)])
+    for spec in args.pull:
+        if ":" not in spec:
+            raise ValueError(f"--pull must be <remote_path>:<local_path>, got {spec!r}")
+        remote_p, local_p = spec.split(":", 1)
+        Path(local_p).parent.mkdir(parents=True, exist_ok=True)
+        pull_cmd = ["rsync", "-az", "-e", rsh, f"root@{host}:{remote_p}", local_p]
+        subprocess.run(pull_cmd, check=True)
+        print(f"Pulled {remote_p} -> {local_p}")
+
+    return proc.returncode
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    if STATE_PATH.exists():
+        print("Local state:", STATE_PATH)
+        print(STATE_PATH.read_text().strip())
+    else:
+        print("Local state: none")
+    instances = run_vastai(["show", "instances"])
+    count = len(instances) if isinstance(instances, list) else 0
+    print(f"Live Vast.AI instances: {count}")
+    if count:
+        print(json.dumps(instances, indent=2))
+    return 0
+
+
+def cmd_down(args: argparse.Namespace) -> int:
+    ids_to_destroy: list[int] = []
+    if args.all:
+        instances = run_vastai(["show", "instances"])
+        if isinstance(instances, list):
+            for inst in instances:
+                if "id" in inst:
+                    ids_to_destroy.append(int(inst["id"]))
+    elif STATE_PATH.exists():
+        state = load_state()
+        ids_to_destroy.append(int(state["instance_id"]))
+
+    for inst_id in ids_to_destroy:
+        print(f"Destroying Vast.AI instance {inst_id}...")
+        run_vastai(["destroy", "instance", str(inst_id), "-y"], raw=False)
+
+    if STATE_PATH.exists():
+        STATE_PATH.unlink()
+
+    time.sleep(2)
+    remaining = run_vastai(["show", "instances"])
+    count = len(remaining) if isinstance(remaining, list) else 0
+    print(f"Total remaining instances: {count}")
+    if count != 0:
+        print(json.dumps(remaining, indent=2), file=sys.stderr)
+        return 1
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Vast.AI automation helper for makos")
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_offers = sub.add_parser("offers", help="List compliant Vast.AI offers (reliability > 0.99)")
+    p_offers.add_argument("--min-vram", type=int, default=16)
+    p_offers.add_argument("--max-dph", type=float, default=0.45)
+    p_offers.add_argument("--min-cuda", type=float, default=12.8)
+    p_offers.add_argument("--min-cc", type=int, default=800)
+    p_offers.add_argument("--disk", type=int, default=40)
+    p_offers.add_argument("--min-reliability", type=float, default=MIN_RELIABILITY_FLOOR)
+    p_offers.add_argument("--limit", type=int, default=10)
+    p_offers.set_defaults(func=cmd_offers)
+
+    p_up = sub.add_parser("up", help="Rent a compliant Vast.AI GPU instance (reliability > 0.99)")
+    p_up.add_argument("--min-vram", type=int, default=16)
+    p_up.add_argument("--max-dph", type=float, default=0.45)
+    p_up.add_argument("--min-cuda", type=float, default=12.8)
+    p_up.add_argument("--min-cc", type=int, default=800)
+    p_up.add_argument("--disk", type=int, default=40)
+    p_up.add_argument("--min-reliability", type=float, default=MIN_RELIABILITY_FLOOR)
+    p_up.add_argument("--image", default=DEFAULT_IMAGE)
+    p_up.add_argument("--label", default="makos-gpu")
+    p_up.add_argument("--remote-dir", default=DEFAULT_REMOTE_DIR)
+    p_up.add_argument("--offer-id", type=int, default=None)
+    p_up.add_argument("--wait-secs", type=int, default=300)
+    p_up.set_defaults(func=cmd_up)
+
+    p_sync = sub.add_parser("sync", help="Rsync workspace code to the active Vast.AI instance")
+    p_sync.add_argument("--remote-dir", default=None)
+    p_sync.add_argument("--push", action="append", default=[])
+    p_sync.set_defaults(func=cmd_sync)
+
+    p_run = sub.add_parser("run", help="Execute a command on the active Vast.AI instance")
+    p_run.add_argument("command")
+    p_run.add_argument("--remote-dir", default=None)
+    p_run.add_argument("--pull", action="append", default=[])
+    p_run.set_defaults(func=cmd_run)
+
+    p_status = sub.add_parser("status", help="Show local state and live Vast.AI instances")
+    p_status.set_defaults(func=cmd_status)
+
+    p_down = sub.add_parser("down", help="Destroy active Vast.AI instance and verify 0 remaining")
+    p_down.add_argument("--all", action="store_true")
+    p_down.set_defaults(func=cmd_down)
+
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        return int(args.func(args))
+    except Exception as exc:  # noqa: BLE001
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

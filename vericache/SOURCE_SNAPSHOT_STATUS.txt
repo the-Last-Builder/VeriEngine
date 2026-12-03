@@ -1,0 +1,66 @@
+## main...origin/main [ahead 2, behind 5]
+ M docs/tech-report/vericache-tech-report.pdf
+ M docs/tech-report/vericache-tech-report.tex
+ M experiments/e2e_vllm/run_e2e.py
+ M vericache-bench/src/main.rs
+ M vericache-bench/src/schema.rs
+ M vericache-bench/src/suites/mod.rs
+ M vericache-bench/src/suites/rdma_ablation.rs
+ M vericache-core/src/backends/cuda/device.rs
+ M vericache-core/src/backends/cuda/preserve.rs
+ M vericache-core/src/backends/cuda/put.rs
+ M vericache-core/src/backends/cuda/put_park.rs
+ M vericache-core/src/backends/cuda/put_proofs.rs
+ M vericache-core/src/backends/cuda/put_step.rs
+ M vericache-core/src/backends/cuda/timeline_ops.rs
+ M vericache-core/src/backends/cuda/timeline_proofs.rs
+ M vericache-core/src/backends/device.rs
+ M vericache-core/src/backends/nvme/mod.rs
+ M vericache-core/src/backends/nvme/proofs.rs
+ M vericache-core/src/backends/rdma/batch.rs
+ M vericache-core/src/backends/rdma/mod.rs
+ M vericache-core/src/backends/rdma/peer.rs
+ M vericache-core/src/backends/rdma/protocol.rs
+ M vericache-core/src/backends/rdma/pull.rs
+ M vericache-core/src/engine/boundary.rs
+ M vericache-core/src/engine/caller.rs
+ M vericache-core/src/engine/distributed.rs
+ M vericache-core/src/engine/gpu_routes.rs
+ M vericache-core/src/engine/inspect.rs
+ M vericache-core/src/engine/mod.rs
+ M vericache-core/src/engine/no_device_tests.rs
+ M vericache-core/src/engine/nvme_storage.rs
+ M vericache-core/src/engine/routes.rs
+ M vericache-core/tests/distributed_e2e.rs
+ M vericache-core/tests/layer2_kernel.rs
+ M vericache-core/tests/local_multitier_e2e.rs
+ M vericache-core/tests/production_stress_e2e.rs
+ M vericache-core/tests/rdma_batch_protocol.rs
+ M vericache-kernel/src/compose/caller.rs
+ M vericache-kernel/src/compose/mod.rs
+ M vericache-kernel/src/compose/preserve.rs
+ M vericache-kernel/src/frame/mod.rs
+ M vericache-kernel/src/kernel/mod.rs
+ M vericache-kernel/src/provenance/mod.rs
+ M vericache-kernel/src/provenance/proofs.rs
+ M vericache-kernel/src/provenance/replica.rs
+ M vericache-transfer-core/src/context/mod.rs
+ M vericache-transfer-core/src/domain.rs
+ M vericache-transfer/src/cuda/mod.rs
+ M vericache-transfer/src/host/ffi.rs
+ M vericache-transfer/src/host/mod.rs
+ M vericache-transfer/src/host/proofs.rs
+ M vericache-transfer/src/integration_proofs.rs
+ M vericache-transfer/src/nvme/ffi.rs
+ M vericache-transfer/src/rdma/mod.rs
+ M vericache-transfer/tests/nvme_e2e.rs
+ M vericache/src/cache.rs
+ M vericache/src/cuda_runtime.rs
+ M vericache/src/resources.rs
+ M vericache/tests/location_transparent_e2e.rs
+?? docs/frozen-core-v1.md
+?? docs/slides-xingda/
+?? docs/tech-report-typst/
+?? experiments/head_benchmarks/
+?? vericache-bench/src/suites/churn_pareto.rs
+?? vericache-bench/src/suites/elastic_recovery.rs

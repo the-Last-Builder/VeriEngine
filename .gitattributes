@@ -1,0 +1,5 @@
+*.sh text eol=lf
+script/dev text eol=lf
+script/proxy-forward text eol=lf
+*.toml text eol=lf
+*.json text eol=lf

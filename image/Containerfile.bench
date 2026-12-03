@@ -1,0 +1,56 @@
+FROM localhost/vf-dev:13.0.2
+
+ARG http_proxy
+ARG https_proxy
+ARG HTTP_PROXY
+ARG HTTPS_PROXY
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    VIRTUAL_ENV=/opt/vf/bench-venv \
+    PATH=/opt/vf/bench-venv/bin:/opt/vf/bin:/opt/vf/cargo/bin:/opt/vericache/verus/bin:/opt/vericache/z3/bin:/opt/vericache/cvc5/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        liburing2 rdma-core ibverbs-utils perftest iproute2 procps \
+        libgflags2.2 libgoogle-glog0v6t64 libssl3t64 libcurl4t64 \
+        libibverbs1 librdmacm1t64 librdmacm-dev patchelf \
+    && rm -rf /var/lib/apt/lists/*
+
+# Python 3.12 benchmark venv. Versions match the known-good CUDA 13.0/H20 stack
+# observed in the previous experiments; SGLang source-build integration is intentionally
+# left out until the new benchmark harness shape is decided.
+RUN python3 -m venv /opt/vf/bench-venv \
+    && /opt/vf/bench-venv/bin/pip install --no-cache-dir --upgrade pip uv \
+    && /opt/vf/bench-venv/bin/uv pip install --no-cache \
+        --python /opt/vf/bench-venv/bin/python \
+        "vllm==0.34.0" \
+        "torch==2.14.0" \
+        "triton==3.8.0" \
+        "transformers==5.22.2" \
+        "flashinfer-python==0.7.3" \
+        "mooncake-transfer-engine-cuda13" \
+        "lmcache" \
+        "numpy==2.2.6" \
+        "safetensors==0.8.0" \
+        "tokenizers==0.23.3" \
+        "pytest==9.2.0" \
+        "accelerate" \
+        "ruff" \
+        "nvtx" \
+        "tabulate" \
+        "pyzmq" \
+        "psutil" \
+        "aiohttp" \
+    && /opt/vf/bench-venv/bin/uv pip install --no-cache --no-deps \
+        --python /opt/vf/bench-venv/bin/python \
+        "lmcache==0.5.7.post1" \
+    && rm -f /opt/vf/bench-venv/bin/z3 \
+    && chmod -R a+rX /opt/vf/bench-venv
+
+RUN python3 -c "import torch, triton, vllm, transformers, safetensors, flashinfer, lmcache, pytest, accelerate, nvtx, tabulate; print('vf-bench OK:', 'torch', torch.__version__, 'triton', triton.__version__, 'vllm', vllm.__version__, 'transformers', transformers.__version__, 'flashinfer', flashinfer.__version__)" \
+    && rustc --version \
+    && cargo --version \
+    && z3 --version
+
+WORKDIR /workspace
+CMD ["bash"]
