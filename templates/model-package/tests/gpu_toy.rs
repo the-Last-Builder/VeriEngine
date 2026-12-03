@@ -394,12 +394,74 @@ fn toy_load_over_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifacts
         .expect_err("changed state spec must be rejected by load_over");
     assert_eq!(err_struct.category, ErrorCategory::Verify);
 
+    // Negative check 4: modified load-time Derive initialization (changing `derive_head_scale`)
+    // must be rejected by load_over so derived weights are never silently reused with stale values.
+    let mut bad_derive_cfg = cfg.clone();
+    bad_derive_cfg.derive_head_scale = 1.0;
+    let bad_derive_graph = verify(build_toy_step_graph(&bad_derive_cfg, &cubin_art)).unwrap();
+    let err_derive = engine
+        .load_over(bad_derive_graph, std::slice::from_ref(&dir))
+        .expect_err("modified Derive program must be rejected by load_over");
+    assert_eq!(err_derive.category, ErrorCategory::Verify);
+
+    // Atomicity check: after 4 rejected load_over attempts, the original profile must still run
+    // cleanly and match the exact oracle!
+    let b_mid = make_batch(
+        &cfg,
+        vec![14],
+        vec![6],
+        vec![0],
+        vec![7],
+        vec![1],
+        &[lease.page_table()],
+        vec![lease.slot_id().unwrap()],
+    );
+    let out_mid = run_engine_step(&pkg, &mut engine, &b_mid);
+    let ref_mid = oracle.forward_step(&b_mid);
+    assert!(max_abs_diff(&bytes_to_f32(&out_mid), &ref_mid) < 1e-5);
+    lease.advance_filled(7).unwrap();
+
+    // Capture gen-1 handles prior to valid load_over so we can verify stale handles are rejected.
+    let stale_prog = engine.program_handle(TOY_STEP_PROGRAM).unwrap();
+    let stale_buf = engine.buffer_handle(BUF_LOGITS_OUT).unwrap();
+    let stale_var = engine.var_handle("tokens").unwrap();
+
     // Valid step-boundary `load_over` with alternate residual_add kernel!
     let good_cand = build_alt_residual_candidate(&cfg, &alt_art);
     let spliced = splice_and_verify(&base_graph, &good_cand).unwrap();
     engine
         .load_over(spliced, std::slice::from_ref(&dir))
         .expect("valid load_over must succeed");
+
+    // Verify stale gen-1 ProgramHandle / BufferHandle / VarHandle are rejected after load_over.
+    let fresh_prog = engine.program_handle(TOY_STEP_PROGRAM).unwrap();
+    assert_eq!(
+        engine
+            .enqueue(
+                stale_prog,
+                &BTreeMap::from([("tokens".to_owned(), 1), ("seqs".to_owned(), 1)]),
+            )
+            .err()
+            .expect("stale ProgramHandle must be rejected")
+            .category,
+        ErrorCategory::CallerApi
+    );
+    let mut dummy = [0u8; 4];
+    assert_eq!(
+        engine
+            .read_output_handle(stale_buf, &mut dummy)
+            .expect_err("stale BufferHandle must be rejected")
+            .category,
+        ErrorCategory::CallerApi
+    );
+    assert_eq!(
+        engine
+            .enqueue_handles(fresh_prog, &[(stale_var, 1)])
+            .err()
+            .expect("stale VarHandle must be rejected")
+            .category,
+        ErrorCategory::CallerApi
+    );
 
     // Gate assertions: identical weight & VMM state addresses, and ZERO additional disk reads!
     assert_eq!(
@@ -422,9 +484,9 @@ fn toy_load_over_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifacts
     let b2 = make_batch(
         &cfg,
         vec![15],
-        vec![6],
-        vec![0],
         vec![7],
+        vec![0],
+        vec![8],
         vec![1],
         &[lease.page_table()],
         vec![lease.slot_id().unwrap()],

@@ -56,9 +56,18 @@ pub struct BufferHandle {
     index: usize,
 }
 
-/// In-flight GPU step handle returned by [`Engine::enqueue`] and consumed by [`Engine::synchronize`].
+/// Resolved flat dynamic-variable handle valid for the active [`LoadedProfile`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct VarHandle {
+    profile_gen: u64,
+    index: usize,
+}
+
+/// In-flight GPU step handle returned by [`Engine::enqueue`] / [`Engine::enqueue_handles`]
+/// and consumed by [`Engine::synchronize`].
 ///
 /// Strictly enforces separation of GPU launch submission from host synchronization.
+#[must_use = "PendingStep must be passed to Engine::synchronize"]
 pub struct PendingStep {
     profile_gen: u64,
     event_slot: usize,
@@ -172,10 +181,16 @@ impl CublasLtState {
 
         let mut lane_workspaces = Vec::with_capacity(num_lanes);
         for _ in 0..num_lanes {
-            lane_workspaces.push(DeviceBuffer::alloc_zeroed(
-                Arc::clone(&ctx),
-                CUBLASLT_WORKSPACE_BYTES_PER_LANE,
-            )?);
+            match DeviceBuffer::alloc_zeroed(Arc::clone(&ctx), CUBLASLT_WORKSPACE_BYTES_PER_LANE) {
+                Ok(ws) => lane_workspaces.push(ws),
+                Err(err) => {
+                    // SAFETY: Destroy `handle` before propagating workspace allocation failure.
+                    unsafe {
+                        let _ = (lib.cublasLtDestroy)(handle);
+                    }
+                    return Err(err);
+                }
+            }
         }
 
         Ok(Self {
@@ -343,6 +358,15 @@ impl CublasLtState {
                     "at least 1 viable GEMM algorithm",
                     format!("0 algorithms for {key:?}"),
                     "cuBLASLt found no heuristic algorithm for requested GEMM shape/dtypes",
+                ));
+            }
+            lib.check(heuristic.state, "cublasLtMatmulAlgoGetHeuristic.state")?;
+            if heuristic.workspaceSize > ws_limit {
+                return Err(CudaError::cuda_driver(
+                    "cublasLtMatmulAlgoGetHeuristic.workspaceSize",
+                    format!("<= {ws_limit} bytes"),
+                    format!("{} bytes", heuristic.workspaceSize),
+                    "cuBLASLt heuristic returned an algorithm exceeding lane workspace capacity",
                 ));
             }
             Ok(())
@@ -610,6 +634,8 @@ struct CompiledProgram {
     used_var_indices: Vec<usize>,
     /// All distinct `lane` IDs used by calls in this program.
     used_lanes: Vec<usize>,
+    /// Precomputed per-call flag indicating whether another lane depends on `calls[idx]` via `after`.
+    cross_lane_dep_targets: Vec<bool>,
     calls: Vec<CompiledCall>,
 }
 
@@ -1039,7 +1065,6 @@ impl LoadedProfile {
                             for arg in &launch.args {
                                 compiled_args.push(compile_launch_arg(
                                     &ctx,
-                                    graph,
                                     &call.op,
                                     &param_map,
                                     &call.args,
@@ -1152,12 +1177,21 @@ impl LoadedProfile {
                     ..
                 }
             );
+            let mut cross_lane_dep_targets = vec![false; compiled_calls.len()];
+            for call in &compiled_calls {
+                for &dep_idx in &call.after {
+                    if compiled_calls[dep_idx].lane != call.lane {
+                        cross_lane_dep_targets[dep_idx] = true;
+                    }
+                }
+            }
             programs.push(CompiledProgram {
                 name: prog_name.clone(),
                 kind: prog_decl.kind.clone(),
                 graph_capture,
                 used_var_indices: used_var_set.into_iter().collect(),
                 used_lanes: used_lane_set.into_iter().collect(),
+                cross_lane_dep_targets,
                 calls: compiled_calls,
             });
         }
@@ -1264,7 +1298,6 @@ impl LoadedProfile {
         derive_sources: &BTreeMap<String, u64>,
     ) -> Result<(), CudaError> {
         self.ctx.bind_current()?;
-        let driver = self.ctx.driver();
         let prog = &self.programs[prog_idx];
         let has_secondary_lanes = prog.used_lanes.iter().any(|&l| l != 0);
 
@@ -1278,16 +1311,6 @@ impl LoadedProfile {
             }
         }
 
-        // Track which calls are depended on by another lane so we only record needed events.
-        let mut cross_lane_dep_targets = vec![false; prog.calls.len()];
-        for call in &prog.calls {
-            for &dep_idx in &call.after {
-                if prog.calls[dep_idx].lane != call.lane {
-                    cross_lane_dep_targets[dep_idx] = true;
-                }
-            }
-        }
-
         for (call_idx, call) in prog.calls.iter().enumerate() {
             let stream = &self.lanes[call.lane];
             for &dep_idx in &call.after {
@@ -1296,156 +1319,17 @@ impl LoadedProfile {
                 }
             }
 
-            for launch in &call.launches {
-                if let Some(ref w) = launch.when {
-                    let v = var_vals[w.var_idx];
-                    if v < w.min || v > w.max {
-                        continue;
-                    }
-                }
+            self.emit_call_launches(
+                &prog.name,
+                call_idx,
+                call,
+                call.lane,
+                stream,
+                var_vals,
+                derive_sources,
+            )?;
 
-                match &launch.kind {
-                    CompiledLaunchKind::Kernel {
-                        func,
-                        grid,
-                        block,
-                        shared_mem,
-                        cluster,
-                        pdl,
-                        args,
-                    } => {
-                        let gx = grid[0].eval(var_vals) as c_uint;
-                        let gy = grid[1].eval(var_vals) as c_uint;
-                        let gz = grid[2].eval(var_vals) as c_uint;
-                        let smem = shared_mem.eval(var_vals) as c_uint;
-                        if gx == 0 || gy == 0 || gz == 0 {
-                            return Err(CudaError::caller_api(
-                                format!("programs.{}.calls[{call_idx}].grid", prog.name),
-                                "all grid dims >= 1",
-                                format!("[{gx}, {gy}, {gz}]"),
-                                "runtime launch grid evaluated to 0",
-                            ));
-                        }
-
-                        let mut arg_storage = ArgStorage::build(args, var_vals, derive_sources)?;
-                        let mut ptrs = arg_storage.kernel_param_ptrs();
-
-                        if cluster.is_some() || *pdl {
-                            let Some(launch_ex) = driver.cuLaunchKernelEx else {
-                                return Err(CudaError::cuda_driver(
-                                    "cuLaunchKernelEx",
-                                    "driver exporting cuLaunchKernelEx",
-                                    "unavailable",
-                                    "cuLaunchKernelEx missing",
-                                ));
-                            };
-                            let mut attrs: Vec<CUlaunchAttribute> = Vec::with_capacity(2);
-                            if let Some(cdims) = *cluster {
-                                attrs.push(CUlaunchAttribute::cluster_dim(cdims));
-                            }
-                            if *pdl {
-                                attrs.push(CUlaunchAttribute::programmatic_stream_serialization(
-                                    true,
-                                ));
-                            }
-                            let cfg = CUlaunchConfig {
-                                gridDimX: gx,
-                                gridDimY: gy,
-                                gridDimZ: gz,
-                                blockDimX: block[0],
-                                blockDimY: block[1],
-                                blockDimZ: block[2],
-                                sharedMemBytes: smem,
-                                hStream: stream.raw(),
-                                attrs: attrs.as_mut_ptr(),
-                                numAttrs: attrs.len() as c_uint,
-                            };
-                            // SAFETY: `func` was verified against `args` via `cuFuncGetParamInfo`,
-                            // `ptrs` points into `arg_storage` which outlives `cuLaunchKernelEx`,
-                            // and `cfg.attrs` points to valid `attrs` on the stack.
-                            let rc = unsafe {
-                                launch_ex(&cfg, *func, ptrs.as_mut_ptr(), std::ptr::null_mut())
-                            };
-                            driver.check(
-                                rc,
-                                &format!(
-                                    "cuLaunchKernelEx(programs.{}.calls[{call_idx}])",
-                                    prog.name
-                                ),
-                            )?;
-                        } else {
-                            // SAFETY: `func` was verified against `args` via `cuFuncGetParamInfo`,
-                            // `ptrs` points into `arg_storage` which outlives `cuLaunchKernel`,
-                            // and `stream` is live on `self.ctx`.
-                            let rc = unsafe {
-                                (driver.cuLaunchKernel)(
-                                    *func,
-                                    gx,
-                                    gy,
-                                    gz,
-                                    block[0],
-                                    block[1],
-                                    block[2],
-                                    smem,
-                                    stream.raw(),
-                                    ptrs.as_mut_ptr(),
-                                    std::ptr::null_mut(),
-                                )
-                            };
-                            driver.check(
-                                rc,
-                                &format!(
-                                    "cuLaunchKernel(programs.{}.calls[{call_idx}])",
-                                    prog.name
-                                ),
-                            )?;
-                        }
-                    }
-                    CompiledLaunchKind::CublasLtGemm {
-                        trans_a,
-                        trans_b,
-                        accumulate,
-                        a,
-                        b,
-                        d,
-                        m,
-                        n,
-                        k,
-                    } => {
-                        let blas = self.cublaslt.as_ref().ok_or_else(|| {
-                            CudaError::cuda_driver(
-                                "CublasLtState",
-                                "initialized cuBLASLt state",
-                                "None",
-                                "cuBLASLt state missing for CublasLtGemm launch",
-                            )
-                        })?;
-                        let a_ptr = resolve_base_ptr(&a.base, derive_sources)?
-                            + a.call_offset.eval(var_vals)
-                            + a.launch_offset.eval(var_vals);
-                        let b_ptr = resolve_base_ptr(&b.base, derive_sources)?
-                            + b.call_offset.eval(var_vals)
-                            + b.launch_offset.eval(var_vals);
-                        let d_ptr = resolve_base_ptr(&d.base, derive_sources)?
-                            + d.call_offset.eval(var_vals)
-                            + d.launch_offset.eval(var_vals);
-                        let key = GemmCacheKey {
-                            a_dtype: a.dtype,
-                            b_dtype: b.dtype,
-                            d_dtype: d.dtype,
-                            trans_a: *trans_a,
-                            trans_b: *trans_b,
-                            accumulate: *accumulate,
-                            m: m.eval(var_vals),
-                            n: n.eval(var_vals),
-                            k: k.eval(var_vals),
-                        };
-                        blas.enqueue_matmul(key, a_ptr, b_ptr, d_ptr, call.lane, stream)?;
-                    }
-                }
-            }
-
-            if cross_lane_dep_targets[call_idx] {
+            if prog.cross_lane_dep_targets[call_idx] {
                 self.call_events[call_idx].record(stream)?;
             }
         }
@@ -1463,6 +1347,206 @@ impl LoadedProfile {
 
         Ok(())
     }
+
+    /// Emits all active launches of a single compiled call onto `stream`.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_call_launches(
+        &self,
+        prog_name: &str,
+        call_idx: usize,
+        call: &CompiledCall,
+        lane_idx: usize,
+        stream: &CudaStream,
+        var_vals: &[u64],
+        derive_sources: &BTreeMap<String, u64>,
+    ) -> Result<(), CudaError> {
+        let driver = self.ctx.driver();
+        for launch in &call.launches {
+            if let Some(ref w) = launch.when {
+                let v = var_vals[w.var_idx];
+                if v < w.min || v > w.max {
+                    continue;
+                }
+            }
+
+            match &launch.kind {
+                CompiledLaunchKind::Kernel {
+                    func,
+                    grid,
+                    block,
+                    shared_mem,
+                    cluster,
+                    pdl,
+                    args,
+                } => {
+                    let gx_u64 = grid[0].eval(var_vals);
+                    let gy_u64 = grid[1].eval(var_vals);
+                    let gz_u64 = grid[2].eval(var_vals);
+                    let smem_u64 = shared_mem.eval(var_vals);
+                    let gx = c_uint::try_from(gx_u64).map_err(|_| {
+                        CudaError::caller_api(
+                            format!("programs.{prog_name}.calls[{call_idx}].grid[0]"),
+                            "u32 grid dim",
+                            gx_u64.to_string(),
+                            "runtime grid X dimension exceeds u32",
+                        )
+                    })?;
+                    let gy = c_uint::try_from(gy_u64).map_err(|_| {
+                        CudaError::caller_api(
+                            format!("programs.{prog_name}.calls[{call_idx}].grid[1]"),
+                            "u32 grid dim",
+                            gy_u64.to_string(),
+                            "runtime grid Y dimension exceeds u32",
+                        )
+                    })?;
+                    let gz = c_uint::try_from(gz_u64).map_err(|_| {
+                        CudaError::caller_api(
+                            format!("programs.{prog_name}.calls[{call_idx}].grid[2]"),
+                            "u32 grid dim",
+                            gz_u64.to_string(),
+                            "runtime grid Z dimension exceeds u32",
+                        )
+                    })?;
+                    let smem = c_uint::try_from(smem_u64).map_err(|_| {
+                        CudaError::caller_api(
+                            format!("programs.{prog_name}.calls[{call_idx}].shared_mem"),
+                            "u32 shared memory bytes",
+                            smem_u64.to_string(),
+                            "runtime dynamic shared memory exceeds u32",
+                        )
+                    })?;
+                    if smem > DEFAULT_SHARED_MEM_LIMIT && smem > self.ctx.max_optin_shared_mem() {
+                        return Err(CudaError::cuda_driver(
+                            format!("programs.{prog_name}.calls[{call_idx}].shared_mem"),
+                            format!(
+                                "<= {} bytes on {}",
+                                self.ctx.max_optin_shared_mem(),
+                                self.ctx.sm_tag()
+                            ),
+                            format!("{smem} bytes"),
+                            "runtime dynamic shared memory exceeds device opt-in limit",
+                        ));
+                    }
+                    if gx == 0 || gy == 0 || gz == 0 {
+                        return Err(CudaError::caller_api(
+                            format!("programs.{prog_name}.calls[{call_idx}].grid"),
+                            "all grid dims >= 1",
+                            format!("[{gx}, {gy}, {gz}]"),
+                            "runtime launch grid evaluated to 0",
+                        ));
+                    }
+
+                    let mut arg_storage = ArgStorage::build(args, var_vals, derive_sources)?;
+                    let mut ptrs = arg_storage.kernel_param_ptrs();
+
+                    if cluster.is_some() || *pdl {
+                        let Some(launch_ex) = driver.cuLaunchKernelEx else {
+                            return Err(CudaError::cuda_driver(
+                                "cuLaunchKernelEx",
+                                "driver exporting cuLaunchKernelEx",
+                                "unavailable",
+                                "cuLaunchKernelEx missing",
+                            ));
+                        };
+                        let mut attrs: Vec<CUlaunchAttribute> = Vec::with_capacity(2);
+                        if let Some(cdims) = *cluster {
+                            attrs.push(CUlaunchAttribute::cluster_dim(cdims));
+                        }
+                        if *pdl {
+                            attrs.push(CUlaunchAttribute::programmatic_stream_serialization(true));
+                        }
+                        let cfg = CUlaunchConfig {
+                            gridDimX: gx,
+                            gridDimY: gy,
+                            gridDimZ: gz,
+                            blockDimX: block[0],
+                            blockDimY: block[1],
+                            blockDimZ: block[2],
+                            sharedMemBytes: smem,
+                            hStream: stream.raw(),
+                            attrs: attrs.as_mut_ptr(),
+                            numAttrs: attrs.len() as c_uint,
+                        };
+                        // SAFETY: `func` was verified against `args` via `cuFuncGetParamInfo`,
+                        // `ptrs` points into `arg_storage` which outlives `cuLaunchKernelEx`,
+                        // and `cfg.attrs` points to valid `attrs` on the stack.
+                        let rc = unsafe {
+                            launch_ex(&cfg, *func, ptrs.as_mut_ptr(), std::ptr::null_mut())
+                        };
+                        driver.check(
+                            rc,
+                            &format!("cuLaunchKernelEx(programs.{prog_name}.calls[{call_idx}])"),
+                        )?;
+                    } else {
+                        // SAFETY: `func` was verified against `args` via `cuFuncGetParamInfo`,
+                        // `ptrs` points into `arg_storage` which outlives `cuLaunchKernel`,
+                        // and `stream` is live on `self.ctx`.
+                        let rc = unsafe {
+                            (driver.cuLaunchKernel)(
+                                *func,
+                                gx,
+                                gy,
+                                gz,
+                                block[0],
+                                block[1],
+                                block[2],
+                                smem,
+                                stream.raw(),
+                                ptrs.as_mut_ptr(),
+                                std::ptr::null_mut(),
+                            )
+                        };
+                        driver.check(
+                            rc,
+                            &format!("cuLaunchKernel(programs.{prog_name}.calls[{call_idx}])"),
+                        )?;
+                    }
+                }
+                CompiledLaunchKind::CublasLtGemm {
+                    trans_a,
+                    trans_b,
+                    accumulate,
+                    a,
+                    b,
+                    d,
+                    m,
+                    n,
+                    k,
+                } => {
+                    let blas = self.cublaslt.as_ref().ok_or_else(|| {
+                        CudaError::cuda_driver(
+                            "CublasLtState",
+                            "initialized cuBLASLt state",
+                            "None",
+                            "cuBLASLt state missing for CublasLtGemm launch",
+                        )
+                    })?;
+                    let a_ptr = resolve_base_ptr(&a.base, derive_sources)?
+                        + a.call_offset.eval(var_vals)
+                        + a.launch_offset.eval(var_vals);
+                    let b_ptr = resolve_base_ptr(&b.base, derive_sources)?
+                        + b.call_offset.eval(var_vals)
+                        + b.launch_offset.eval(var_vals);
+                    let d_ptr = resolve_base_ptr(&d.base, derive_sources)?
+                        + d.call_offset.eval(var_vals)
+                        + d.launch_offset.eval(var_vals);
+                    let key = GemmCacheKey {
+                        a_dtype: a.dtype,
+                        b_dtype: b.dtype,
+                        d_dtype: d.dtype,
+                        trans_a: *trans_a,
+                        trans_b: *trans_b,
+                        accumulate: *accumulate,
+                        m: m.eval(var_vals),
+                        n: n.eval(var_vals),
+                        k: k.eval(var_vals),
+                    };
+                    blas.enqueue_matmul(key, a_ptr, b_ptr, d_ptr, lane_idx, stream)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 // ============================================================================
@@ -1478,7 +1562,7 @@ enum ArgValue {
     U16(u16),
     U8(u8),
     Packed(Vec<u8>),
-    TensorMap(AlignedSlot),
+    TensorMap(Box<AlignedSlot>),
 }
 
 struct ArgStorage {
@@ -1541,7 +1625,7 @@ impl ArgStorage {
                     for (i, &word) in tm.opaque.iter().enumerate() {
                         raw[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
                     }
-                    values.push(ArgValue::TensorMap(AlignedSlot(raw)));
+                    values.push(ArgValue::TensorMap(Box::new(AlignedSlot(raw))));
                 }
             }
         }
@@ -1643,15 +1727,18 @@ pub struct Engine {
     profile: LoadedProfile,
     eager_mode: bool,
     next_generation: u64,
-    /// Cumulative number of temporary `Source` buffers freed after `Derive` programs.
+    /// Cumulative number of temporary `Source` buffers freed after `Derive` calls.
     freed_derive_sources: usize,
+    /// Peak simultaneously live temporary `Source` buffer bytes during `Derive`.
+    peak_live_derive_source_bytes: usize,
 }
 
 impl Engine {
     /// Loads a [`VerifiedStepGraph`] onto `ctx`:
     /// 1. Allocates permanent VMM state pools and streams bound weights via `Tensors`;
     /// 2. Verifies `.cubin`/`.nv_fatbin` SHA-256 digests, SM compatibility, and `cuFuncGetParamInfo` ABIs;
-    /// 3. Executes all `ProgramKind::Derive` programs (freeing temporary `Source` buffers immediately after);
+    /// 3. Executes all `ProgramKind::Derive` programs with per-call `Source` liveness (allocating
+    ///    each `Source` on first use and freeing it immediately after its last consuming call);
     /// 4. Executes all `ProgramKind::Once` initialization programs.
     pub fn load(
         ctx: Arc<CudaContext>,
@@ -1678,58 +1765,104 @@ impl Engine {
         let graph = verified.graph();
         let zero_vars = vec![0u64; profile.var_names.len()];
         let mut freed_derive_sources = 0usize;
+        let mut peak_live_derive_source_bytes = 0usize;
 
-        // Execute load-time `Derive` programs, allocating only each program's referenced `Source`
-        // buffers and immediately freeing them upon completion to avoid 2x VRAM peaks.
+        // Execute load-time `Derive` programs call-by-call in serial program order with strict
+        // per-call `Source` liveness so peak temporary VRAM stays bounded to the max live set
+        // (typically one layer's `Source`) instead of 2x full model weights.
         for prog_idx in 0..profile.programs.len() {
             if !matches!(profile.programs[prog_idx].kind, ProgramKind::Derive) {
                 continue;
             }
             let prog_name = profile.programs[prog_idx].name.clone();
-            let src_names = collect_program_source_buffers(graph, &prog_name);
-            let mut temp_source_bufs: Vec<DeviceBuffer> = Vec::with_capacity(src_names.len());
+            let liveness = compute_derive_source_liveness(graph, &prog_name);
+            profile.pre_resolve_gemms_for_program(prog_idx, &zero_vars)?;
+
+            let mut live_bufs: BTreeMap<String, DeviceBuffer> = BTreeMap::new();
             let mut derive_ptrs: BTreeMap<String, u64> = BTreeMap::new();
-            for s_name in &src_names {
-                let decl = &graph.buffers[s_name];
-                if let BufferKind::Source { ref bind } = decl.kind {
-                    let size_u64 = decl.size_bytes.max_bound(&graph.vars).map_err(|err| {
-                        CudaError::verify(
-                            format!("buffers.{s_name}.size_bytes"),
-                            "constant Source size",
-                            err.clone(),
-                            err,
-                        )
-                    })?;
-                    let size_usize = usize::try_from(size_u64).map_err(|_| {
-                        CudaError::verify(
-                            format!("buffers.{s_name}.size_bytes"),
-                            "size in usize",
-                            size_u64.to_string(),
-                            "Source buffer size overflow",
-                        )
-                    })?;
-                    let buf = DeviceBuffer::alloc_zeroed(Arc::clone(&ctx), size_usize)?;
-                    load_weight_bind_to_device(
-                        &ctx,
-                        resident.transfer_stream(),
-                        s_name,
-                        bind,
-                        decl.dtype,
-                        &buf,
-                        tensors,
-                        &config.ranks,
-                    )?;
-                    derive_ptrs.insert(s_name.clone(), buf.device_ptr());
-                    temp_source_bufs.push(buf);
+            let mut live_bytes = 0usize;
+            let num_calls = profile.programs[prog_idx].calls.len();
+
+            for call_idx in 0..num_calls {
+                // Allocate & stream any Source buffers entering liveness at `call_idx`.
+                for (s_name, &(first_use, _last_use)) in &liveness {
+                    if first_use != call_idx {
+                        continue;
+                    }
+                    let decl = &graph.buffers[s_name];
+                    if let BufferKind::Source { ref bind } = decl.kind {
+                        let size_u64 = decl.size_bytes.max_bound(&graph.vars).map_err(|err| {
+                            CudaError::verify(
+                                format!("buffers.{s_name}.size_bytes"),
+                                "constant Source size",
+                                err.clone(),
+                                err,
+                            )
+                        })?;
+                        let size_usize = usize::try_from(size_u64).map_err(|_| {
+                            CudaError::verify(
+                                format!("buffers.{s_name}.size_bytes"),
+                                "size in usize",
+                                size_u64.to_string(),
+                                "Source buffer size overflow",
+                            )
+                        })?;
+                        let buf = DeviceBuffer::alloc_zeroed(Arc::clone(&ctx), size_usize)?;
+                        load_weight_bind_to_device(
+                            &ctx,
+                            resident.transfer_stream(),
+                            s_name,
+                            bind,
+                            decl.dtype,
+                            &buf,
+                            tensors,
+                            &config.ranks,
+                        )?;
+                        derive_ptrs.insert(s_name.clone(), buf.device_ptr());
+                        live_bytes = live_bytes.saturating_add(buf.size_bytes());
+                        peak_live_derive_source_bytes =
+                            peak_live_derive_source_bytes.max(live_bytes);
+                        live_bufs.insert(s_name.clone(), buf);
+                    }
+                }
+
+                // Emit this Derive call on lane 0 (serial program order is always a legal order).
+                profile.ctx.bind_current()?;
+                let call = &profile.programs[prog_idx].calls[call_idx];
+                profile.emit_call_launches(
+                    &prog_name,
+                    call_idx,
+                    call,
+                    0,
+                    &profile.lanes[0],
+                    &zero_vars,
+                    &derive_ptrs,
+                )?;
+
+                // Release any Source buffers whose last consumer was `call_idx` immediately.
+                let expiring: Vec<String> = liveness
+                    .iter()
+                    .filter_map(|(name, &(_first, last))| {
+                        if last == call_idx {
+                            Some(name.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if !expiring.is_empty() {
+                    profile.lanes[0].synchronize()?;
+                    for s_name in expiring {
+                        derive_ptrs.remove(&s_name);
+                        if let Some(buf) = live_bufs.remove(&s_name) {
+                            live_bytes = live_bytes.saturating_sub(buf.size_bytes());
+                            freed_derive_sources += 1;
+                            drop(buf);
+                        }
+                    }
                 }
             }
-
-            profile.pre_resolve_gemms_for_program(prog_idx, &zero_vars)?;
-            profile.emit_program_calls(prog_idx, &zero_vars, &derive_ptrs)?;
             profile.lanes[0].synchronize()?;
-            freed_derive_sources += temp_source_bufs.len();
-            // Explicitly drop temporary Source buffers immediately after Derive synchronizes.
-            drop(temp_source_bufs);
         }
 
         // Execute load-time `Once` initialization programs.
@@ -1749,6 +1882,7 @@ impl Engine {
             eager_mode: config.eager_mode,
             next_generation: 2,
             freed_derive_sources,
+            peak_live_derive_source_bytes,
         })
     }
 
@@ -1772,8 +1906,11 @@ impl Engine {
             &self.resident,
             artifact_roots,
         )?;
-        // Synchronize current compute stream before swapping profiles cleanly at the step boundary.
-        self.profile.lanes[0].synchronize()?;
+        // Synchronize EVERY active compute lane before dropping the previous profile so no
+        // secondary lane can still reference unloaded modules or freed scratch buffers.
+        for lane in &self.profile.lanes {
+            lane.synchronize()?;
+        }
         self.profile = new_profile;
         self.next_generation = new_gen.saturating_add(1);
         Ok(())
@@ -1792,6 +1929,11 @@ impl Engine {
     /// Number of temporary `Source` buffers freed immediately after `Derive` at load time.
     pub fn freed_derive_source_count(&self) -> usize {
         self.freed_derive_sources
+    }
+
+    /// Peak simultaneously live temporary `Source` buffer bytes during load-time `Derive`.
+    pub fn peak_live_derive_source_bytes(&self) -> usize {
+        self.peak_live_derive_source_bytes
     }
 
     /// Toggles eager execution mode (`true` bypasses CUDA Graph capture/replay).
@@ -1849,7 +1991,25 @@ impl Engine {
         })
     }
 
-    /// Copies host input bytes into an `Input` or `InOut` buffer by flat [`BufferHandle`].
+    /// Resolves a declared dynamic variable name to a flat [`VarHandle`] for zero-string-lookup
+    /// hot-path submission via [`Engine::enqueue_handles`].
+    pub fn var_handle(&self, name: &str) -> Result<VarHandle, CudaError> {
+        let &index = self.profile.var_index_map.get(name).ok_or_else(|| {
+            CudaError::caller_api(
+                format!("var_handle({name})"),
+                "declared StepGraph var name",
+                name,
+                "variable not found in active profile",
+            )
+        })?;
+        Ok(VarHandle {
+            profile_gen: self.profile.generation,
+            index,
+        })
+    }
+
+    /// Copies host input bytes into an `Input` or `InOut` buffer by flat [`BufferHandle`],
+    /// strictly ordered on the compute stream (`lanes[0]`) to avoid legacy default-stream races.
     pub fn write_input_handle(&self, handle: BufferHandle, bytes: &[u8]) -> Result<(), CudaError> {
         let entry = self.resolve_buffer_entry(handle, "write_input_handle")?;
         if !matches!(entry.kind, BufferKind::Input { .. } | BufferKind::InOut) {
@@ -1860,7 +2020,9 @@ impl Engine {
                 "cannot write host input to non-input buffer",
             ));
         }
-        entry.buffer.copy_from_host(0, bytes)
+        entry
+            .buffer
+            .copy_from_host_on_stream(0, bytes, &self.profile.lanes[0])
     }
 
     /// Copies host input bytes into an `Input` or `InOut` buffer by name.
@@ -1869,7 +2031,8 @@ impl Engine {
         self.write_input_handle(handle, bytes)
     }
 
-    /// Reads device bytes back from an `Output` or `InOut` buffer by flat [`BufferHandle`].
+    /// Reads device bytes back from an `Output` or `InOut` buffer by flat [`BufferHandle`],
+    /// strictly ordered on the compute stream (`lanes[0]`).
     pub fn read_output_handle(
         &self,
         handle: BufferHandle,
@@ -1884,13 +2047,37 @@ impl Engine {
                 "cannot read host output from non-output buffer",
             ));
         }
-        entry.buffer.copy_to_host(0, dst)
+        entry
+            .buffer
+            .copy_to_host_on_stream(0, dst, &self.profile.lanes[0])
     }
 
     /// Reads device bytes back from an `Output` or `InOut` buffer by name.
     pub fn read_output(&self, name: &str, dst: &mut [u8]) -> Result<(), CudaError> {
         let handle = self.buffer_handle(name)?;
         self.read_output_handle(handle, dst)
+    }
+
+    /// Enqueues a single GPU step asynchronously using pre-resolved flat [`VarHandle`]s with
+    /// zero string lookups on the hot path.
+    pub fn enqueue_handles(
+        &mut self,
+        program: ProgramHandle,
+        vars: &[(VarHandle, u64)],
+    ) -> Result<PendingStep, CudaError> {
+        if program.profile_gen != self.profile.generation {
+            return Err(CudaError::caller_api(
+                "Engine::enqueue_handles",
+                format!(
+                    "ProgramHandle from active profile gen {}",
+                    self.profile.generation
+                ),
+                format!("stale handle from gen {}", program.profile_gen),
+                "stale ProgramHandle used after load_over",
+            ));
+        }
+        let var_vals = self.validate_and_pack_var_handles(program.index, vars)?;
+        self.enqueue_packed_vars(program.index, &var_vals)
     }
 
     /// Enqueues a single GPU step asynchronously without blocking the host thread.
@@ -1915,27 +2102,34 @@ impl Engine {
             ));
         }
         let var_vals = self.validate_and_pack_vars(program.index, vars)?;
-        let prog_graph_capture = self.profile.programs[program.index].graph_capture;
+        self.enqueue_packed_vars(program.index, &var_vals)
+    }
+
+    fn enqueue_packed_vars(
+        &mut self,
+        prog_idx: usize,
+        var_vals: &[u64],
+    ) -> Result<PendingStep, CudaError> {
+        let prog_graph_capture = self.profile.programs[prog_idx].graph_capture;
         let use_graph = !self.eager_mode && prog_graph_capture;
 
         self.profile
-            .pre_resolve_gemms_for_program(program.index, &var_vals)?;
+            .pre_resolve_gemms_for_program(prog_idx, var_vals)?;
 
         let empty_sources = BTreeMap::new();
         if use_graph {
-            let bucket_vars: Vec<u64> = self.profile.programs[program.index]
+            let bucket_vars: Vec<u64> = self.profile.programs[prog_idx]
                 .used_var_indices
                 .iter()
                 .map(|&idx| var_vals[idx])
                 .collect();
             let key = GraphKey {
-                program_idx: program.index,
+                program_idx: prog_idx,
                 var_values: bucket_vars,
             };
 
             if !self.profile.graphs.contains_key(&key) {
-                let captured =
-                    self.capture_graph_bucket(program.index, &var_vals, &empty_sources)?;
+                let captured = self.capture_graph_bucket(prog_idx, var_vals, &empty_sources)?;
                 self.profile.graphs.insert(key.clone(), captured);
             }
 
@@ -1949,7 +2143,7 @@ impl Engine {
             self.profile.ctx.driver().check(rc, "cuGraphLaunch")?;
         } else {
             self.profile
-                .emit_program_calls(program.index, &var_vals, &empty_sources)?;
+                .emit_program_calls(prog_idx, var_vals, &empty_sources)?;
         }
 
         let event_slot = self.profile.next_step_event;
@@ -2002,8 +2196,24 @@ impl Engine {
         // SAFETY: Always end stream capture even if `emit_program_calls` failed so the stream
         // never remains stuck in capturing state.
         let end_rc = unsafe { (driver.cuStreamEndCapture)(stream0.raw(), &mut graph) };
-        emit_res?;
-        driver.check(end_rc, "cuStreamEndCapture")?;
+        if let Err(err) = emit_res {
+            if !graph.is_null() {
+                // SAFETY: Release any partial `CUgraph` returned by `cuStreamEndCapture` on error.
+                unsafe {
+                    let _ = (driver.cuGraphDestroy)(graph);
+                }
+            }
+            return Err(err);
+        }
+        if let Err(err) = driver.check(end_rc, "cuStreamEndCapture") {
+            if !graph.is_null() {
+                // SAFETY: Release `CUgraph` handle if driver populated it alongside error status.
+                unsafe {
+                    let _ = (driver.cuGraphDestroy)(graph);
+                }
+            }
+            return Err(err);
+        }
 
         let mut exec: CUgraphExec = std::ptr::null_mut();
         // SAFETY: `graph` is a valid captured `CUgraph` returned by `cuStreamEndCapture`.
@@ -2018,6 +2228,62 @@ impl Engine {
             ctx: Arc::clone(ctx),
             exec,
         })
+    }
+
+    fn validate_and_pack_var_handles(
+        &self,
+        prog_idx: usize,
+        vars: &[(VarHandle, u64)],
+    ) -> Result<Vec<u64>, CudaError> {
+        let n = self.profile.var_names.len();
+        let mut out = vec![0u64; n];
+        let mut provided = vec![false; n];
+        for &(handle, val) in vars {
+            if handle.profile_gen != self.profile.generation {
+                return Err(CudaError::caller_api(
+                    "Engine::enqueue_handles",
+                    format!(
+                        "VarHandle from active profile gen {}",
+                        self.profile.generation
+                    ),
+                    format!("stale handle from gen {}", handle.profile_gen),
+                    "stale VarHandle used after load_over",
+                ));
+            }
+            if handle.index >= n {
+                return Err(CudaError::caller_api(
+                    "Engine::enqueue_handles",
+                    format!("var index < {n}"),
+                    handle.index.to_string(),
+                    "invalid VarHandle index",
+                ));
+            }
+            let max = self.profile.var_maxes[handle.index];
+            if val == 0 || val > max {
+                let name = &self.profile.var_names[handle.index];
+                return Err(CudaError::caller_api(
+                    format!("vars.{name}"),
+                    format!("1..={max}"),
+                    val.to_string(),
+                    "runtime var value out of declared bounds",
+                ));
+            }
+            out[handle.index] = val;
+            provided[handle.index] = true;
+        }
+        for &idx in &self.profile.programs[prog_idx].used_var_indices {
+            if !provided[idx] {
+                let name = &self.profile.var_names[idx];
+                let max = self.profile.var_maxes[idx];
+                return Err(CudaError::caller_api(
+                    format!("vars.{name}"),
+                    format!("value in 1..={max}"),
+                    "missing",
+                    "required runtime var not supplied to Engine::enqueue_handles",
+                ));
+            }
+        }
+        Ok(out)
     }
 
     fn validate_and_pack_vars(
@@ -2048,20 +2314,26 @@ impl Engine {
             }
             out[idx] = val;
         }
-        // Populate any additional declared vars passed by caller as well (checking bounds).
+        // Validate every supplied var name and bound (reject typos instead of silently ignoring).
         for (name, &val) in vars {
-            if let Some(&idx) = self.profile.var_index_map.get(name) {
-                let max = self.profile.var_maxes[idx];
-                if val == 0 || val > max {
-                    return Err(CudaError::caller_api(
-                        format!("vars.{name}"),
-                        format!("1..={max}"),
-                        val.to_string(),
-                        "runtime var value out of declared bounds",
-                    ));
-                }
-                out[idx] = val;
+            let Some(&idx) = self.profile.var_index_map.get(name) else {
+                return Err(CudaError::caller_api(
+                    format!("vars.{name}"),
+                    "declared StepGraph var name",
+                    name,
+                    "undeclared runtime var supplied to Engine::enqueue",
+                ));
+            };
+            let max = self.profile.var_maxes[idx];
+            if val == 0 || val > max {
+                return Err(CudaError::caller_api(
+                    format!("vars.{name}"),
+                    format!("1..={max}"),
+                    val.to_string(),
+                    "runtime var value out of declared bounds",
+                ));
             }
+            out[idx] = val;
         }
         Ok(out)
     }
@@ -2139,7 +2411,7 @@ fn expected_kernel_param_layout(
                         })? as usize;
                         ExpectedParamSpec {
                             size_bytes: w,
-                            require_align: 1,
+                            require_align: w,
                         }
                     }
                 }
@@ -2159,7 +2431,7 @@ fn expected_kernel_param_layout(
                 })? as usize;
                 ExpectedParamSpec {
                     size_bytes: w,
-                    require_align: 1,
+                    require_align: w,
                 }
             }
             LaunchArg::Pack(PackStruct { total_bytes, .. }) => ExpectedParamSpec {
@@ -2323,7 +2595,6 @@ fn collect_compiled_expr_vars(expr: &CompiledScalarExpr, out: &mut BTreeSet<usiz
 #[allow(clippy::too_many_arguments)]
 fn compile_launch_arg(
     ctx: &CudaContext,
-    graph: &StepGraph,
     op_name: &str,
     param_map: &BTreeMap<&str, &OpParam>,
     call_args: &BTreeMap<String, CallArg>,
@@ -2400,7 +2671,6 @@ fn compile_launch_arg(
             for f in &pack.fields {
                 let compiled_val = compile_launch_arg(
                     ctx,
-                    graph,
                     op_name,
                     param_map,
                     call_args,
@@ -2429,8 +2699,8 @@ fn compile_launch_arg(
                 tm,
                 call_args,
                 buffer_base_ptrs,
+                resident,
                 scratch_ptrs,
-                graph,
             )?;
             Ok(CompiledArg::TensorMap(Box::new(encoded)))
         }
@@ -2443,8 +2713,8 @@ fn encode_tensormap_at_load(
     tm: &TensorMapDecl,
     call_args: &BTreeMap<String, CallArg>,
     buffer_base_ptrs: &BTreeMap<String, BasePtrSource>,
+    resident: &ResidentResources,
     scratch_ptrs: &BTreeMap<(String, String), u64>,
-    graph: &StepGraph,
 ) -> Result<CUtensorMap, CudaError> {
     let (dev_major, _) = ctx.compute_capability();
     if dev_major < 9 {
@@ -2475,15 +2745,48 @@ fn encode_tensormap_at_load(
                         "TMA TensorMap cannot target temporary Derive Source buffers",
                     ));
                 };
-                let off = byte_offset.max_bound(&graph.vars).unwrap_or(0);
-                base + off
+                if !byte_offset.is_const() {
+                    return Err(CudaError::verify(
+                        format!("ops.{op_name}.tensormap({pname}).byte_offset"),
+                        "constant byte_offset for load-time TMA encoding",
+                        format!("{byte_offset:?}"),
+                        "load-time TMA TensorMap encoding requires a constant buffer byte_offset",
+                    ));
+                }
+                let off = byte_offset.eval(&BTreeMap::new()).map_err(|err| {
+                    CudaError::verify(
+                        format!("ops.{op_name}.tensormap({pname}).byte_offset"),
+                        "evaluatable constant byte_offset",
+                        err.clone(),
+                        err,
+                    )
+                })?;
+                base.checked_add(off).ok_or_else(|| {
+                    CudaError::verify(
+                        format!("ops.{op_name}.tensormap({pname})"),
+                        "valid device pointer",
+                        "overflow",
+                        "TMA base address + offset overflow",
+                    )
+                })?
+            }
+            CallArg::State { name } => {
+                let pool = resident.state(name).ok_or_else(|| {
+                    CudaError::verify(
+                        format!("ops.{op_name}.tensormap({pname})"),
+                        "present resident VMM state pool",
+                        name,
+                        "TMA TensorMap target state missing from ResidentResources",
+                    )
+                })?;
+                pool.base_ptr()
             }
             other => {
                 return Err(CudaError::verify(
                     format!("ops.{op_name}.tensormap({pname})"),
-                    "Buffer call argument",
+                    "Buffer or State call argument",
                     format!("{other:?}"),
-                    "TMA TensorMap base must be a Buffer",
+                    "TMA TensorMap base must be a Buffer or State",
                 ));
             }
         },
@@ -2599,10 +2902,16 @@ fn compile_gemm_dim_arg(
     }
 }
 
-fn collect_program_source_buffers(graph: &StepGraph, prog_name: &str) -> Vec<String> {
-    let mut set = BTreeSet::new();
+/// Computes `[first_use_call_idx, last_use_call_idx]` for every `BufferKind::Source` buffer
+/// referenced by a `ProgramKind::Derive` program so temporary source allocations are scoped to
+/// their exact liveness interval instead of doubling peak VRAM across all layers.
+fn compute_derive_source_liveness(
+    graph: &StepGraph,
+    prog_name: &str,
+) -> BTreeMap<String, (usize, usize)> {
+    let mut intervals: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     if let Some(prog) = graph.programs.get(prog_name) {
-        for call in &prog.calls {
+        for (call_idx, call) in prog.calls.iter().enumerate() {
             for arg in call.args.values() {
                 if let CallArg::Buffer { name, .. } = arg
                     && matches!(
@@ -2610,12 +2919,15 @@ fn collect_program_source_buffers(graph: &StepGraph, prog_name: &str) -> Vec<Str
                         Some(BufferKind::Source { .. })
                     )
                 {
-                    set.insert(name.clone());
+                    intervals
+                        .entry(name.clone())
+                        .and_modify(|(_, last)| *last = call_idx)
+                        .or_insert((call_idx, call_idx));
                 }
             }
         }
     }
-    set.into_iter().collect()
+    intervals
 }
 
 #[cfg(test)]
@@ -2633,7 +2945,7 @@ mod tests {
             },
             ExpectedParamSpec {
                 size_bytes: 4,
-                require_align: 1,
+                require_align: 4,
             },
             ExpectedParamSpec {
                 size_bytes: 128,
@@ -2656,6 +2968,12 @@ mod tests {
         assert!(err_width.subject.contains("param[1]"));
         assert!(err_width.expected.contains("4 bytes"));
         assert!(err_width.actual.contains("8 bytes"));
+
+        // Misaligned 4-byte scalar offset (offset 9) fails naming param[1].
+        let err_scalar_align =
+            check_param_abi_match("m::k", &expected, &[(0, 8), (9, 4), (64, 128)]).unwrap_err();
+        assert_eq!(err_scalar_align.category, ErrorCategory::KernelArtifact);
+        assert!(err_scalar_align.subject.contains("param[1]"));
 
         // Misaligned TensorMap offset (16 instead of 64-byte aligned) fails naming param[2].
         let err_align =

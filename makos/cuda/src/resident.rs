@@ -3,12 +3,16 @@
 //! 1-hop `VeriCache` H2D/D2H pipelined transfers.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::sync::Arc;
 
 use makos_pool::{CopyPlan, chunk_count, fetch_gpu_pipelined, publish_host_write_batch};
-use makos_step::{BufferKind, DType, StateDecl, VerifiedStepGraph, WeightBind};
+use makos_step::{
+    BufferKind, DType, LaunchTarget, ProgramKind, StateDecl, StepGraph, VerifiedStepGraph,
+    WeightBind,
+};
+use sha2::{Digest, Sha256};
 use vericache::transport::ByteTransport;
 use vericache::{
     BatchReadSource, CacheError, DeviceRuntime, EvictionPolicy, ObjectKey, PeerRoutingPolicy,
@@ -45,6 +49,7 @@ pub struct ResidentWeight {
     pub dtype: DType,
     pub size_bytes: u64,
     pub bind: Option<WeightBind>,
+    pub export: bool,
 }
 
 /// Long-lived resident GPU assets preserved untouched across `load_over` profile hot swaps.
@@ -53,7 +58,8 @@ pub struct ResidentResources {
     weights: BTreeMap<String, ResidentWeight>,
     states: BTreeMap<String, VmmStatePool>,
     state_decls: BTreeMap<String, StateDecl>,
-    carry: BTreeMap<String, (DeviceBuffer, DType, u64)>,
+    carry: BTreeMap<String, (DeviceBuffer, DType, u64, bool)>,
+    derive_once_digest: [u8; 32],
     transfer_stream: CudaStream,
     pipeline_events: [CudaEvent; 2],
 }
@@ -137,16 +143,19 @@ impl ResidentResources {
                             dtype: decl.dtype,
                             size_bytes: max_bytes,
                             bind: bind.clone(),
+                            export: decl.export,
                         },
                     );
                 }
                 BufferKind::Carry => {
                     let buffer = DeviceBuffer::alloc_zeroed(Arc::clone(&ctx), size_usize)?;
-                    carry.insert(name.clone(), (buffer, decl.dtype, max_bytes));
+                    carry.insert(name.clone(), (buffer, decl.dtype, max_bytes, decl.export));
                 }
                 _ => {}
             }
         }
+
+        let derive_once_digest = compute_derive_once_digest(graph)?;
 
         Ok(Self {
             ctx,
@@ -154,6 +163,7 @@ impl ResidentResources {
             states,
             state_decls,
             carry,
+            derive_once_digest,
             transfer_stream,
             pipeline_events,
         })
@@ -197,18 +207,19 @@ impl ResidentResources {
 
     /// Looks up a persistent carry buffer by name.
     pub fn carry_buffer(&self, name: &str) -> Option<&DeviceBuffer> {
-        self.carry.get(name).map(|(b, _, _)| b)
+        self.carry.get(name).map(|(b, _, _, _)| b)
     }
 
     /// Verifies that `new_verified` is structurally compatible for zero-copy `load_over` reuse
-    /// of resident weights, persistent carry buffers, and permanent VMM state pools.
+    /// of resident weights, persistent carry buffers, permanent VMM state pools, and load-time
+    /// `Derive`/`Once` initialization semantics.
     pub fn verify_load_over_compatible(
         &self,
         new_verified: &VerifiedStepGraph,
     ) -> Result<(), CudaError> {
         let graph = new_verified.graph();
 
-        // Check every state declaration matches exactly.
+        // Check every state declaration matches in full (kind, export, and shard).
         if graph.states.len() != self.state_decls.len() {
             return Err(CudaError::verify(
                 "load_over.states",
@@ -227,16 +238,28 @@ impl ResidentResources {
                         "new StepGraph declares a state absent from ResidentResources",
                     ));
                 }
-                Some(old_decl) if old_decl.kind != new_decl.kind => {
+                Some(old_decl) if old_decl != new_decl => {
                     return Err(CudaError::verify(
-                        format!("load_over.states.{name}.kind"),
-                        format!("{:?}", old_decl.kind),
-                        format!("{:?}", new_decl.kind),
-                        "state byte specification changed; load_over cannot remap VMM state pools",
+                        format!("load_over.states.{name}"),
+                        format!("{old_decl:?}"),
+                        format!("{new_decl:?}"),
+                        "state declaration (kind/export/shard) changed; load_over cannot remap VMM state pools",
                     ));
                 }
                 Some(_) => {}
             }
+        }
+
+        // Check load-time Derive / Once initialization semantics did not change (otherwise derived
+        // weights or Once-initialized tables would silently hold stale layout/contents).
+        let new_derive_once_digest = compute_derive_once_digest(graph)?;
+        if new_derive_once_digest != self.derive_once_digest {
+            return Err(CudaError::verify(
+                "load_over.derive_once",
+                "identical Derive/Once programs, ops, modules, and Source bindings",
+                "modified load-time Derive/Once initialization",
+                "load-time Derive or Once initialization changed; structural reload required instead of load_over",
+            ));
         }
 
         // Check every Weight and Carry buffer declared in `new_verified` matches resident layout.
@@ -263,18 +286,22 @@ impl ResidentResources {
                         if existing.dtype != decl.dtype
                             || existing.size_bytes != max_bytes
                             || &existing.bind != bind
+                            || existing.export != decl.export
                         {
                             return Err(CudaError::verify(
                                 format!("load_over.weights.{name}"),
                                 format!(
-                                    "dtype={:?}, size_bytes={}, bind={:?}",
-                                    existing.dtype, existing.size_bytes, existing.bind
+                                    "dtype={:?}, size_bytes={}, export={}, bind={:?}",
+                                    existing.dtype,
+                                    existing.size_bytes,
+                                    existing.export,
+                                    existing.bind
                                 ),
                                 format!(
-                                    "dtype={:?}, size_bytes={max_bytes}, bind={bind:?}",
-                                    decl.dtype
+                                    "dtype={:?}, size_bytes={max_bytes}, export={}, bind={bind:?}",
+                                    decl.dtype, decl.export
                                 ),
-                                "weight buffer layout or binding changed; load_over requires identical resident weight layout",
+                                "weight buffer layout, export flag, or binding changed; load_over requires identical resident weight layout",
                             ));
                         }
                     }
@@ -288,13 +315,21 @@ impl ResidentResources {
                             "new StepGraph introduces a carry buffer not present in ResidentResources",
                         ));
                     }
-                    Some((_, old_dt, old_bytes)) => {
-                        if *old_dt != decl.dtype || *old_bytes != max_bytes {
+                    Some((_, old_dt, old_bytes, old_export)) => {
+                        if *old_dt != decl.dtype
+                            || *old_bytes != max_bytes
+                            || *old_export != decl.export
+                        {
                             return Err(CudaError::verify(
                                 format!("load_over.carry.{name}"),
-                                format!("dtype={old_dt:?}, size_bytes={old_bytes}"),
-                                format!("dtype={:?}, size_bytes={max_bytes}", decl.dtype),
-                                "carry buffer layout changed; load_over requires identical carry layout",
+                                format!(
+                                    "dtype={old_dt:?}, size_bytes={old_bytes}, export={old_export}"
+                                ),
+                                format!(
+                                    "dtype={:?}, size_bytes={max_bytes}, export={}",
+                                    decl.dtype, decl.export
+                                ),
+                                "carry buffer layout or export flag changed; load_over requires identical carry layout",
                             ));
                         }
                     }
@@ -592,7 +627,9 @@ impl ResidentResources {
             },
             || {
                 if let Err(err) = stream.synchronize() {
-                    *cuda_err.borrow_mut() = Some(err);
+                    if cuda_err.borrow().is_none() {
+                        *cuda_err.borrow_mut() = Some(err);
+                    }
                     return Err(CacheError::Init(
                         "CUDA transfer stream sync failed".to_owned(),
                     ));
@@ -669,6 +706,10 @@ impl ResidentResources {
                         }
                     };
                     if let Err(err) = driver.check(rc, "cuMemcpyAsync(VeriCache::hydrate)") {
+                        // Drain any earlier async copies already queued on `stream` for this
+                        // chunk BEFORE returning `Err`, because `VeriCache` immediately releases
+                        // the current chunk's host leases without invoking `on_chunk_sync(slot)`.
+                        let _ = stream.synchronize();
                         *cuda_err.borrow_mut() = Some(err);
                         return Err(CacheError::Init(
                             "CUDA 1-hop hydrate copy failed".to_owned(),
@@ -676,6 +717,7 @@ impl ResidentResources {
                     }
                 }
                 if let Err(err) = slot_events[slot & 1].record(stream) {
+                    let _ = stream.synchronize();
                     *cuda_err.borrow_mut() = Some(err);
                     return Err(CacheError::Init("CUDA event record failed".to_owned()));
                 }
@@ -683,7 +725,9 @@ impl ResidentResources {
             },
             |slot| {
                 if let Err(err) = slot_events[slot & 1].synchronize() {
-                    *cuda_err.borrow_mut() = Some(err);
+                    if cuda_err.borrow().is_none() {
+                        *cuda_err.borrow_mut() = Some(err);
+                    }
                     return Err(CacheError::Init("CUDA event sync failed".to_owned()));
                 }
                 Ok(())
@@ -695,4 +739,57 @@ impl ResidentResources {
         }
         res.map_err(CudaError::from)
     }
+}
+
+/// Computes a deterministic SHA-256 digest over all load-time `Derive`/`Once` programs, their
+/// referenced ops and modules, and all `BufferKind::Source` declarations.
+fn compute_derive_once_digest(graph: &StepGraph) -> Result<[u8; 32], CudaError> {
+    let mut source_buffers = BTreeMap::new();
+    for (name, decl) in &graph.buffers {
+        if matches!(decl.kind, BufferKind::Source { .. }) {
+            source_buffers.insert(name, decl);
+        }
+    }
+
+    let mut init_programs = BTreeMap::new();
+    let mut used_op_names = BTreeSet::new();
+    for (name, prog) in &graph.programs {
+        if matches!(prog.kind, ProgramKind::Derive | ProgramKind::Once) {
+            init_programs.insert(name, prog);
+            for call in &prog.calls {
+                used_op_names.insert(call.op.as_str());
+            }
+        }
+    }
+
+    let mut used_ops = BTreeMap::new();
+    let mut used_mod_names = BTreeSet::new();
+    for op_name in used_op_names {
+        if let Some(op_decl) = graph.ops.get(op_name) {
+            used_ops.insert(op_name, op_decl);
+            for launch in &op_decl.implementation.launches {
+                if let LaunchTarget::Kernel { module, .. } = &launch.target {
+                    used_mod_names.insert(module.as_str());
+                }
+            }
+        }
+    }
+
+    let mut used_modules = BTreeMap::new();
+    for mod_name in used_mod_names {
+        if let Some(mod_decl) = graph.modules.get(mod_name) {
+            used_modules.insert(mod_name, mod_decl);
+        }
+    }
+
+    let payload = serde_json::to_vec(&(&source_buffers, &init_programs, &used_ops, &used_modules))
+        .map_err(|err| {
+            CudaError::verify(
+                "load_over.derive_once",
+                "serializable Derive/Once graph subset",
+                err.to_string(),
+                "failed to serialize load-time Derive/Once subset for compatibility digest",
+            )
+        })?;
+    Ok(Sha256::digest(&payload).into())
 }

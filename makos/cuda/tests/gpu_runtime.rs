@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use makos_cuda::{
-    CudaContext, DeviceTensors, Engine, EngineConfig, RankAssignment, SafetensorsDir,
-    StatePoolCapacity, Tensors, sha256_hex, write_safetensors,
+    CudaContext, DeviceTensors, Engine, EngineConfig, PinnedHostBuffer, RankAssignment,
+    SafetensorsDir, StatePoolCapacity, Tensors, scan_peer_sass_forbidden, sha256_hex,
+    write_safetensors,
 };
 use makos_pool::CopyPlan;
 use makos_step::{
@@ -70,6 +71,18 @@ extern "C" __global__ void fill_state_u32(
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < words_per_page) {
         state_base[page * words_per_page + i] = val + i;
+    }
+}
+
+extern "C" __global__ void copy_scale_f32(
+    const float* src,
+    float* dst,
+    uint32_t count,
+    float factor
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        dst[i] = src[i] * factor;
     }
 }
 "#;
@@ -1270,6 +1283,354 @@ fn vmm_copy_plan_and_device_tensors_in_place_weight_refresh() {
         .copy_to_host(0, &mut w_host)
         .unwrap();
     assert_eq!(bytes_to_f32(&w_host), vec![7.5; 8]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn derive_per_call_source_liveness_pinned_zero_init_var_handles_and_cuobjdump_sass() {
+    let ctx = CudaContext::new(0).expect("GPU 0 must be available for gpu_runtime tests");
+    let target_sm = ctx.sm_tag();
+    let dir = work_dir("derive_liveness_and_handles");
+    let (cubin_path, cubin_sha, _, _) = compile_cubin_and_fatbin(&dir, &target_sm);
+
+    // 1. Verify PinnedHostBuffer allocates cleanly (NUMA mmap+register or cuMemHostAlloc)
+    //    and is guaranteed zero-initialized before exposing `&mut [u8]`.
+    let mut pinned = PinnedHostBuffer::alloc(ctx.clone(), 8192).expect("alloc pinned host buffer");
+    assert!(
+        pinned.as_mut_slice().iter().all(|&b| b == 0),
+        "PinnedHostBuffer must be zero-initialized before exposing &mut [u8]"
+    );
+
+    // 2. Verify real `cuobjdump -sass` execution succeeds on a clean compiled `.cubin`.
+    let cubin_bytes = fs::read(&cubin_path).unwrap();
+    scan_peer_sass_forbidden("m0", "scale_add_f32", &cubin_bytes)
+        .expect("real cuobjdump -sass scan on non-multicast kernel must succeed");
+
+    // 3. Build a single Derive program with 3 sequential layers (3 distinct 1 KiB Source buffers ->
+    //    3 resident Weight buffers) and verify peak live Source VRAM stays capped at 1 KiB (1 layer),
+    //    never 3 KiB!
+    let layer_elems = 256usize; // 1024 bytes per layer
+    let layer_bytes = (layer_elems * 4) as u64;
+    let st_path = dir.join("layers.safetensors");
+    let mut st_map = BTreeMap::new();
+    for l in 0..3usize {
+        let vals: Vec<f32> = (0..layer_elems)
+            .map(|i| ((l + 1) as f32) + (i as f32) * 0.25)
+            .collect();
+        st_map.insert(
+            format!("layer{l}.raw"),
+            (DType::F32, vec![layer_elems as u64], f32_to_bytes(&vals)),
+        );
+    }
+    write_safetensors(&st_path, &st_map).unwrap();
+    let store = SafetensorsDir::open(&st_path).unwrap();
+
+    let mut builder = StepBuilder::new()
+        .var("elems", layer_elems as u64)
+        .buffer(
+            "in_x",
+            BufferDecl {
+                kind: BufferKind::Input { fill: None },
+                dtype: DType::F32,
+                size_bytes: ScalarExpr::mul_const(ScalarExpr::var("elems"), 4),
+                export: false,
+            },
+        )
+        .buffer(
+            "out_y",
+            BufferDecl {
+                kind: BufferKind::Output {
+                    role: Some(OutputRole::Logits),
+                },
+                dtype: DType::F32,
+                size_bytes: ScalarExpr::mul_const(ScalarExpr::var("elems"), 4),
+                export: false,
+            },
+        )
+        .module(
+            "m0",
+            ModuleDecl {
+                sha256: cubin_sha,
+                source: cubin_path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                kind: ModuleKind::Cubin,
+                target_sm,
+            },
+        )
+        .op(
+            "derive_copy",
+            OpDecl {
+                params: vec![
+                    OpParam {
+                        name: "src".to_owned(),
+                        kind: ParamKind::Buffer { dtype: DType::F32 },
+                        access: ParamAccess::In,
+                    },
+                    OpParam {
+                        name: "dst".to_owned(),
+                        kind: ParamKind::Buffer { dtype: DType::F32 },
+                        access: ParamAccess::Out,
+                    },
+                ],
+                implementation: OpImpl {
+                    scratch: BTreeMap::new(),
+                    launches: vec![LaunchDecl {
+                        target: LaunchTarget::Kernel {
+                            module: "m0".to_owned(),
+                            entry: "copy_scale_f32".to_owned(),
+                        },
+                        grid: [
+                            ScalarExpr::constant(2),
+                            ScalarExpr::constant(1),
+                            ScalarExpr::constant(1),
+                        ],
+                        block: [128, 1, 1],
+                        shared_mem: ScalarExpr::constant(0),
+                        cluster: None,
+                        pdl: false,
+                        when: None,
+                        args: vec![
+                            LaunchArg::Param {
+                                name: "src".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                            LaunchArg::Param {
+                                name: "dst".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                            LaunchArg::scalar_u32(ScalarExpr::constant(layer_elems as u64)),
+                            LaunchArg::const_f32(2.0),
+                        ],
+                    }],
+                },
+            },
+        )
+        .op(
+            "scale_add",
+            OpDecl {
+                params: vec![
+                    OpParam {
+                        name: "x".to_owned(),
+                        kind: ParamKind::Buffer { dtype: DType::F32 },
+                        access: ParamAccess::In,
+                    },
+                    OpParam {
+                        name: "w".to_owned(),
+                        kind: ParamKind::Buffer { dtype: DType::F32 },
+                        access: ParamAccess::In,
+                    },
+                    OpParam {
+                        name: "y".to_owned(),
+                        kind: ParamKind::Buffer { dtype: DType::F32 },
+                        access: ParamAccess::Out,
+                    },
+                ],
+                implementation: OpImpl {
+                    scratch: BTreeMap::new(),
+                    launches: vec![LaunchDecl {
+                        target: LaunchTarget::Kernel {
+                            module: "m0".to_owned(),
+                            entry: "scale_add_f32".to_owned(),
+                        },
+                        grid: [
+                            ScalarExpr::ceil_div(ScalarExpr::var("elems"), 128),
+                            ScalarExpr::constant(1),
+                            ScalarExpr::constant(1),
+                        ],
+                        block: [128, 1, 1],
+                        shared_mem: ScalarExpr::constant(0),
+                        cluster: None,
+                        pdl: false,
+                        when: None,
+                        args: vec![
+                            LaunchArg::Param {
+                                name: "x".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                            LaunchArg::Param {
+                                name: "w".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                            LaunchArg::Param {
+                                name: "y".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                            LaunchArg::scalar_u32(ScalarExpr::var("elems")),
+                            LaunchArg::const_f32(1.0),
+                        ],
+                    }],
+                },
+            },
+        );
+
+    let mut derive_calls = Vec::new();
+    for l in 0..3usize {
+        builder = builder
+            .buffer(
+                format!("src_{l}"),
+                BufferDecl {
+                    kind: BufferKind::Source {
+                        bind: WeightBind::Tensor {
+                            source_name: format!("layer{l}.raw"),
+                            shard: None,
+                        },
+                    },
+                    dtype: DType::F32,
+                    size_bytes: ScalarExpr::constant(layer_bytes),
+                    export: false,
+                },
+            )
+            .buffer(
+                format!("w_{l}"),
+                BufferDecl {
+                    kind: BufferKind::Weight { bind: None },
+                    dtype: DType::F32,
+                    size_bytes: ScalarExpr::constant(layer_bytes),
+                    export: false,
+                },
+            );
+        derive_calls.push(CallDecl {
+            op: "derive_copy".to_owned(),
+            args: BTreeMap::from([
+                (
+                    "src".to_owned(),
+                    CallArg::Buffer {
+                        name: format!("src_{l}"),
+                        byte_offset: ScalarExpr::constant(0),
+                    },
+                ),
+                (
+                    "dst".to_owned(),
+                    CallArg::Buffer {
+                        name: format!("w_{l}"),
+                        byte_offset: ScalarExpr::constant(0),
+                    },
+                ),
+            ]),
+            lane: 0,
+            after: vec![],
+        });
+    }
+
+    let verified = builder
+        .program(
+            "derive_all",
+            ProgramDecl {
+                kind: ProgramKind::Derive,
+                calls: derive_calls,
+            },
+        )
+        .program(
+            "run",
+            ProgramDecl {
+                kind: ProgramKind::Step {
+                    graph_capture: true,
+                    batch_role: Some(BatchRole {
+                        tokens_var: "elems".to_owned(),
+                        seqs_var: None,
+                    }),
+                },
+                calls: vec![CallDecl {
+                    op: "scale_add".to_owned(),
+                    args: BTreeMap::from([
+                        (
+                            "x".to_owned(),
+                            CallArg::Buffer {
+                                name: "in_x".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                        ),
+                        (
+                            "w".to_owned(),
+                            CallArg::Buffer {
+                                name: "w_2".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                        ),
+                        (
+                            "y".to_owned(),
+                            CallArg::Buffer {
+                                name: "out_y".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                        ),
+                    ]),
+                    lane: 0,
+                    after: vec![],
+                }],
+            },
+        )
+        .verify()
+        .expect("3-layer derive graph verifies");
+
+    let mut eng = Engine::load(
+        ctx,
+        verified,
+        &StatePoolCapacity::default(),
+        &store,
+        EngineConfig {
+            artifact_roots: vec![dir.clone()],
+            ranks: RankAssignment::single_gpu(),
+            eager_mode: false,
+        },
+    )
+    .expect("load 3-layer derive engine");
+
+    assert_eq!(eng.freed_derive_source_count(), 3);
+    assert_eq!(
+        eng.peak_live_derive_source_bytes(),
+        layer_bytes as usize,
+        "peak live Derive Source VRAM must equal a single layer, never 3x"
+    );
+
+    // Verify every derived weight buffer holds exact `src * 2.0`.
+    for l in 0..3usize {
+        let mut host = vec![0u8; layer_bytes as usize];
+        eng.resident()
+            .weight(&format!("w_{l}"))
+            .unwrap()
+            .buffer
+            .copy_to_host(0, &mut host)
+            .unwrap();
+        let got = bytes_to_f32(&host);
+        for (i, &v) in got.iter().enumerate() {
+            let expected = (((l + 1) as f32) + (i as f32) * 0.25) * 2.0;
+            assert!((v - expected).abs() < 1e-6);
+        }
+    }
+
+    // 4. Verify zero-string-lookup `enqueue_handles` and rejection of undeclared var typos.
+    let prog = eng.program_handle("run").unwrap();
+    let elems_h = eng.var_handle("elems").unwrap();
+    let in_h = eng.buffer_handle("in_x").unwrap();
+    let out_h = eng.buffer_handle("out_y").unwrap();
+    eng.write_input_handle(in_h, &f32_to_bytes(&[10.0; 16]))
+        .unwrap();
+
+    let typo_err = eng
+        .enqueue(
+            prog,
+            &BTreeMap::from([("elems".to_owned(), 16u64), ("typo_var".to_owned(), 1u64)]),
+        )
+        .err()
+        .expect("undeclared var typo must be rejected");
+    assert_eq!(typo_err.category, ErrorCategory::CallerApi);
+
+    let pending = eng
+        .enqueue_handles(prog, &[(elems_h, 16)])
+        .expect("enqueue_handles must succeed");
+    eng.synchronize(pending).unwrap();
+    let mut out_raw = vec![0u8; 16 * 4];
+    eng.read_output_handle(out_h, &mut out_raw).unwrap();
+    let out_vals = bytes_to_f32(&out_raw);
+    for (i, &v) in out_vals.iter().enumerate() {
+        let expected = 10.0 + (3.0 + (i as f32) * 0.25) * 2.0;
+        assert!((v - expected).abs() < 1e-5);
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

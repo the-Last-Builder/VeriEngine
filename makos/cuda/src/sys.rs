@@ -45,6 +45,7 @@ pub const CU_MEM_LOCATION_TYPE_DEVICE: c_uint = 1;
 pub const CU_MEM_ACCESS_FLAGS_PROT_READWRITE: c_uint = 3;
 pub const CU_MEM_ALLOC_GRANULARITY_MINIMUM: c_uint = 0;
 pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 1;
+pub const CU_MEMHOSTREGISTER_PORTABLE: c_uint = 1;
 
 pub const CU_STREAM_NON_BLOCKING: c_uint = 1;
 pub const CU_EVENT_DISABLE_TIMING: c_uint = 2;
@@ -396,6 +397,8 @@ pub struct CudaDriver {
     pub cuMemFree: unsafe extern "C" fn(CUdeviceptr) -> CUresult,
     pub cuMemHostAlloc: unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CUresult,
     pub cuMemFreeHost: unsafe extern "C" fn(*mut c_void) -> CUresult,
+    pub cuMemHostRegister: Option<unsafe extern "C" fn(*mut c_void, usize, c_uint) -> CUresult>,
+    pub cuMemHostUnregister: Option<unsafe extern "C" fn(*mut c_void) -> CUresult>,
     pub cuMemcpyHtoD: unsafe extern "C" fn(CUdeviceptr, *const c_void, usize) -> CUresult,
     pub cuMemcpyDtoH: unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize) -> CUresult,
     pub cuMemcpyDtoD: unsafe extern "C" fn(CUdeviceptr, CUdeviceptr, usize) -> CUresult,
@@ -507,6 +510,8 @@ impl CudaDriver {
             cuMemFree: lib.symbol("cuMemFree_v2")?,
             cuMemHostAlloc: lib.symbol("cuMemHostAlloc")?,
             cuMemFreeHost: lib.symbol("cuMemFreeHost")?,
+            cuMemHostRegister: lib.optional_symbol("cuMemHostRegister_v2"),
+            cuMemHostUnregister: lib.optional_symbol("cuMemHostUnregister"),
             cuMemcpyHtoD: lib.symbol("cuMemcpyHtoD_v2")?,
             cuMemcpyDtoH: lib.symbol("cuMemcpyDtoH_v2")?,
             cuMemcpyDtoD: lib.symbol("cuMemcpyDtoD_v2")?,

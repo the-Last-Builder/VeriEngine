@@ -4,11 +4,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use makos_step::{ModuleDecl, ModuleKind, target_sm_compatible_with_device};
 use sha2::{Digest, Sha256};
 
 use crate::error::CudaError;
+
+static SASS_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Standard NVIDIA fatbin header magic (`0xba55ed50` little-endian).
 const NV_FATBIN_MAGIC: u32 = 0xba55_ed50;
@@ -438,8 +441,9 @@ pub fn scan_peer_sass_forbidden(
     image_bytes: &[u8],
 ) -> Result<(), CudaError> {
     let pid = std::process::id();
+    let seq = SASS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let hash_prefix = &sha256_hex(image_bytes)[..16];
-    let tmp_path = std::env::temp_dir().join(format!("makos-sass-{pid}-{hash_prefix}.bin"));
+    let tmp_path = std::env::temp_dir().join(format!("makos-sass-{pid}-{seq}-{hash_prefix}.bin"));
     fs::write(&tmp_path, image_bytes).map_err(|err| {
         CudaError::kernel_artifact(
             format!("modules.{module_name}::{entry}"),
@@ -478,26 +482,48 @@ pub fn scan_peer_sass_forbidden(
     check_sass_text_for_peer_multicast(module_name, entry, &sass)
 }
 
-/// Pure-CPU check inspecting disassembled SASS text for forbidden peer multicast TMA ops.
+/// Pure-CPU check inspecting disassembled SASS text for forbidden peer multicast TMA / multimem ops.
+///
+/// When `cuobjdump -sass` `Function : <name>` headers are present, inspection is scoped strictly
+/// to `entry` so non-peer kernels bundled in the same `.cubin` / `.nv_fatbin` do not cause false
+/// positives. Raw SASS snippets without function headers are scanned in full.
 pub fn check_sass_text_for_peer_multicast(
     module_name: &str,
     entry: &str,
     sass: &str,
 ) -> Result<(), CudaError> {
+    let has_function_headers = sass.lines().any(|l| parse_cuobjdump_function(l).is_some());
+    let mut in_target_fn = !has_function_headers;
+
     for line in sass.lines() {
+        if has_function_headers && let Some(fn_name) = parse_cuobjdump_function(line) {
+            in_target_fn = fn_name == entry;
+            continue;
+        }
+        if !in_target_fn {
+            continue;
+        }
         let upper = line.to_ascii_uppercase();
-        if upper.contains("MULTICAST")
-            && (upper.contains("TMA") || upper.contains("UTMA") || upper.contains("LDGSTS"))
-        {
+        let forbidden_tma_multicast = upper.contains("MULTICAST")
+            && (upper.contains("TMA") || upper.contains("UTMA") || upper.contains("LDGSTS"));
+        let forbidden_multimem = upper.contains("MULTIMEM");
+        if forbidden_tma_multicast || forbidden_multimem {
             return Err(CudaError::kernel_artifact(
                 format!("modules.{module_name}::{entry}"),
-                "no peer multicast TMA instructions in SASS",
+                "no peer multicast TMA or MULTIMEM instructions in SASS",
                 line.trim().to_owned(),
-                "peer-accessing kernel contains forbidden multicast TMA SASS instruction",
+                "peer-accessing kernel contains forbidden multicast TMA/MULTIMEM SASS instruction",
             ));
         }
     }
     Ok(())
+}
+
+fn parse_cuobjdump_function(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("Function :")?;
+    let name = rest.split_whitespace().next()?;
+    if name.is_empty() { None } else { Some(name) }
 }
 
 fn read_u16_le(bytes: &[u8], off: usize, subject: &str) -> Result<u16, CudaError> {
@@ -660,5 +686,31 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(sass_err.category, ErrorCategory::KernelArtifact);
+
+        // Function-scoped SASS scan: a non-peer sibling kernel using multicast TMA must NOT
+        // falsely reject `peer_k`, whereas multicast/MULTIMEM inside `peer_k` IS rejected.
+        let multi_fn_sass = "\
+        \tcode for sm_120\n\
+        \t\tFunction : non_peer_tma_kernel\n\
+        \t/*0010*/ UTMALDG.2D.MULTICAST [R4], [R6] ;\n\
+        \t\tFunction : peer_k\n\
+        \t/*0010*/ LDG.E R0, [R2.64] ;\n";
+        assert!(check_sass_text_for_peer_multicast("m0", "peer_k", multi_fn_sass).is_ok());
+        assert_eq!(
+            check_sass_text_for_peer_multicast("m0", "non_peer_tma_kernel", multi_fn_sass)
+                .unwrap_err()
+                .category,
+            ErrorCategory::KernelArtifact
+        );
+
+        let multimem_sass = "\
+        \t\tFunction : peer_k\n\
+        \t/*0010*/ MULTIMEM.LD_REDUCE.SYS.ADD.F32 R0, [R2] ;\n";
+        assert_eq!(
+            check_sass_text_for_peer_multicast("m0", "peer_k", multimem_sass)
+                .unwrap_err()
+                .category,
+            ErrorCategory::KernelArtifact
+        );
     }
 }

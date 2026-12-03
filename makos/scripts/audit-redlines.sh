@@ -280,10 +280,17 @@ else:
         if banned not in ctext:
             failures.append(f"makos/cuda/clippy.toml: missing disallowed-types entry for `{banned}`")
 
-# Verify every `unsafe {` block and `unsafe impl` in `makos/cuda/src/` has an immediately adjacent `// SAFETY:` comment.
+# Verify no build-time CUDA/cuBLAS/NCCL/CUPTI #[link(...)] attributes appear in makos/cuda/src/,
+# and every `unsafe {` block / `unsafe impl` / `unsafe fn` has an immediately preceding `// SAFETY:` comment.
+forbidden_link_re = re.compile(r'#\[link\s*\([^)]*(?:cuda|cublas|nccl|cupti)[^)]*\)', re.I)
 unsafe_re = re.compile(r"\bunsafe\s*(\{|impl\b|fn\b)")
 for rs_file in sorted((cuda_dir / "src").rglob("*.rs")):
-    lines = rs_file.read_text(encoding="utf-8").splitlines()
+    text = rs_file.read_text(encoding="utf-8")
+    if forbidden_link_re.search(text):
+        failures.append(
+            f"{rs_file.relative_to(repo_root)}: forbidden build-time CUDA #[link(...)] attribute (runtime dlopen only)"
+        )
+    lines = text.splitlines()
     for idx, line in enumerate(lines):
         stripped = line.strip()
         if stripped.startswith("//"):
@@ -323,4 +330,11 @@ PY
     echo "MAKOS REDLINE AUDIT FAILED: makos-cuda resolves a vericache crate with feature 'cuda'" >&2
     exit 1
   fi
+fi
+
+# 6. Audit starter templates under templates/ (zero unsafe, zero HashMap/HashSet, zero VeriCache internals).
+if [[ -d "$REPO_ROOT/templates/model-package/src" ]]; then
+  for rule in no-unsafe no-hashmap-hashset no-vericache-internals; do
+    ast-grep scan -c sgconfig.yml -r "rules/${rule}.yml" "$REPO_ROOT/templates/model-package/src"
+  done
 fi

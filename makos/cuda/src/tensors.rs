@@ -1063,27 +1063,134 @@ fn resolve_node(
                         ));
                     }
                 }
-                out_shape[axis] += sp.shape[axis];
+                out_shape[axis] = out_shape[axis].checked_add(sp.shape[axis]).ok_or_else(|| {
+                    CudaError::weight_artifact(
+                        subject,
+                        "concat axis length fitting in u64",
+                        "overflow",
+                        "Concat output axis dimension overflow",
+                    )
+                })?;
             }
 
-            let elem_bytes = dtype.scalar_bytes().unwrap_or(1) as usize;
-            let outer = checked_shape_product(&out_shape[..axis]).unwrap_or(1) as usize;
-            let inner = checked_shape_product(&out_shape[axis + 1..]).unwrap_or(1) as usize;
-            let out_row_bytes = (out_shape[axis] as usize) * inner * elem_bytes;
-            let total_bytes = outer * out_row_bytes;
+            let elem_bytes = dtype.scalar_bytes().ok_or_else(|| {
+                CudaError::weight_artifact(
+                    subject,
+                    "byte-addressable dtype for Concat",
+                    format!("{dtype:?}"),
+                    "sub-byte dtype cannot be concatenated directly",
+                )
+            })? as usize;
+            let outer_u64 = checked_shape_product(&out_shape[..axis]).ok_or_else(|| {
+                CudaError::weight_artifact(
+                    subject,
+                    "outer product fitting in u64",
+                    format!("{out_shape:?}"),
+                    "Concat outer dimension product overflow",
+                )
+            })?;
+            let inner_u64 = checked_shape_product(&out_shape[axis + 1..]).ok_or_else(|| {
+                CudaError::weight_artifact(
+                    subject,
+                    "inner product fitting in u64",
+                    format!("{out_shape:?}"),
+                    "Concat inner dimension product overflow",
+                )
+            })?;
+            let outer = usize::try_from(outer_u64).map_err(|_| {
+                CudaError::weight_artifact(
+                    subject,
+                    "outer dims in usize",
+                    outer_u64.to_string(),
+                    "Concat outer dimension exceeds usize",
+                )
+            })?;
+            let inner = usize::try_from(inner_u64).map_err(|_| {
+                CudaError::weight_artifact(
+                    subject,
+                    "inner dims in usize",
+                    inner_u64.to_string(),
+                    "Concat inner dimension exceeds usize",
+                )
+            })?;
+            let out_axis_usize = usize::try_from(out_shape[axis]).map_err(|_| {
+                CudaError::weight_artifact(
+                    subject,
+                    "concat axis in usize",
+                    out_shape[axis].to_string(),
+                    "Concat axis length exceeds usize",
+                )
+            })?;
+            let out_row_bytes = out_axis_usize
+                .checked_mul(inner)
+                .and_then(|v| v.checked_mul(elem_bytes))
+                .ok_or_else(|| {
+                    CudaError::weight_artifact(
+                        subject,
+                        "row byte stride fitting in usize",
+                        "overflow",
+                        "Concat output row byte stride overflow",
+                    )
+                })?;
+            let total_bytes = outer.checked_mul(out_row_bytes).ok_or_else(|| {
+                CudaError::weight_artifact(
+                    subject,
+                    "total bytes fitting in usize",
+                    "overflow",
+                    "Concat total byte size overflow",
+                )
+            })?;
 
             let mut segments = Vec::new();
             let mut axis_byte_cursor = 0usize;
             for sp in &sub_plans {
-                let slice_row_bytes = (sp.shape[axis] as usize) * inner * elem_bytes;
+                let sp_axis = usize::try_from(sp.shape[axis]).map_err(|_| {
+                    CudaError::weight_artifact(
+                        subject,
+                        "source concat axis in usize",
+                        sp.shape[axis].to_string(),
+                        "Concat source axis exceeds usize",
+                    )
+                })?;
+                let slice_row_bytes = sp_axis
+                    .checked_mul(inner)
+                    .and_then(|v| v.checked_mul(elem_bytes))
+                    .ok_or_else(|| {
+                        CudaError::weight_artifact(
+                            subject,
+                            "slice row bytes fitting in usize",
+                            "overflow",
+                            "Concat source slice row byte stride overflow",
+                        )
+                    })?;
+                let dst_base = base_dst_offset
+                    .checked_add(axis_byte_cursor)
+                    .ok_or_else(|| {
+                        CudaError::weight_artifact(
+                            subject,
+                            "destination offset fitting in usize",
+                            "overflow",
+                            "Concat destination offset overflow",
+                        )
+                    })?;
                 remap_strided_segments(
                     &sp.segments,
                     slice_row_bytes,
                     out_row_bytes,
-                    base_dst_offset + axis_byte_cursor,
+                    dst_base,
                     &mut segments,
                 );
-                axis_byte_cursor += slice_row_bytes;
+                axis_byte_cursor =
+                    axis_byte_cursor
+                        .checked_add(slice_row_bytes)
+                        .ok_or_else(|| {
+                            CudaError::weight_artifact(
+                                subject,
+                                "axis byte cursor fitting in usize",
+                                "overflow",
+                                "Concat axis cursor overflow",
+                            )
+                        })?;
             }
 
             Ok(ResolvedWeightPlan {
@@ -1111,7 +1218,14 @@ fn resolve_node(
                 )
             })?;
             let dtype = first.dtype;
-            let elem_bytes = dtype.scalar_bytes().unwrap_or(1) as usize;
+            let elem_bytes = dtype.scalar_bytes().ok_or_else(|| {
+                CudaError::weight_artifact(
+                    subject,
+                    "byte-addressable dtype for Interleave",
+                    format!("{dtype:?}"),
+                    "sub-byte dtype cannot be interleaved directly",
+                )
+            })? as usize;
             if first.shape.is_empty() {
                 return Err(CudaError::weight_artifact(
                     subject,
@@ -1120,7 +1234,14 @@ fn resolve_node(
                     "Interleave requires rank >= 1 tensors",
                 ));
             }
-            let dim0 = first.shape[0] as usize;
+            let dim0 = usize::try_from(first.shape[0]).map_err(|_| {
+                CudaError::weight_artifact(
+                    subject,
+                    "dim[0] fitting in usize",
+                    first.shape[0].to_string(),
+                    "Interleave dim[0] exceeds usize",
+                )
+            })?;
             if group_size == 0 || !dim0.is_multiple_of(group_size) {
                 return Err(CudaError::weight_artifact(
                     subject,
@@ -1142,20 +1263,80 @@ fn resolve_node(
 
             let num_sources = sub_plans.len();
             let num_blocks = dim0 / group_size;
-            let inner_elems = checked_shape_product(&first.shape[1..]).unwrap_or(1) as usize;
-            let block_bytes = group_size * inner_elems * elem_bytes;
-            let out_stride_bytes = num_sources * block_bytes;
+            let inner_u64 = checked_shape_product(&first.shape[1..]).ok_or_else(|| {
+                CudaError::weight_artifact(
+                    subject,
+                    "inner product fitting in u64",
+                    format!("{:?}", first.shape),
+                    "Interleave inner dimension product overflow",
+                )
+            })?;
+            let inner_elems = usize::try_from(inner_u64).map_err(|_| {
+                CudaError::weight_artifact(
+                    subject,
+                    "inner elements fitting in usize",
+                    inner_u64.to_string(),
+                    "Interleave inner element count exceeds usize",
+                )
+            })?;
+            let block_bytes = group_size
+                .checked_mul(inner_elems)
+                .and_then(|v| v.checked_mul(elem_bytes))
+                .ok_or_else(|| {
+                    CudaError::weight_artifact(
+                        subject,
+                        "interleave block bytes fitting in usize",
+                        "overflow",
+                        "Interleave block byte size overflow",
+                    )
+                })?;
+            let out_stride_bytes = num_sources.checked_mul(block_bytes).ok_or_else(|| {
+                CudaError::weight_artifact(
+                    subject,
+                    "interleave stride fitting in usize",
+                    "overflow",
+                    "Interleave output stride overflow",
+                )
+            })?;
+            let out_dim0 = (dim0 as u64)
+                .checked_mul(num_sources as u64)
+                .ok_or_else(|| {
+                    CudaError::weight_artifact(
+                        subject,
+                        "interleave dim[0] fitting in u64",
+                        "overflow",
+                        "Interleave output dim[0] overflow",
+                    )
+                })?;
             let mut out_shape = first.shape.clone();
-            out_shape[0] = (dim0 * num_sources) as u64;
-            let total_bytes = num_blocks * out_stride_bytes;
+            out_shape[0] = out_dim0;
+            let total_bytes = num_blocks.checked_mul(out_stride_bytes).ok_or_else(|| {
+                CudaError::weight_artifact(
+                    subject,
+                    "total bytes fitting in usize",
+                    "overflow",
+                    "Interleave total byte size overflow",
+                )
+            })?;
 
             let mut segments = Vec::new();
             for (src_idx, sp) in sub_plans.iter().enumerate() {
+                let dst_base = src_idx
+                    .checked_mul(block_bytes)
+                    .and_then(|off| base_dst_offset.checked_add(off))
+                    .ok_or_else(|| {
+                        CudaError::weight_artifact(
+                            subject,
+                            "interleave dst offset fitting in usize",
+                            "overflow",
+                            "Interleave destination offset overflow",
+                        )
+                    })?;
                 remap_strided_segments(
                     &sp.segments,
                     block_bytes,
                     out_stride_bytes,
-                    base_dst_offset + src_idx * block_bytes,
+                    dst_base,
                     &mut segments,
                 );
             }
@@ -1179,8 +1360,14 @@ fn remap_strided_segments(
     dst_base: usize,
     out: &mut Vec<CopySegment>,
 ) {
+    if src_block_bytes == 0 {
+        return;
+    }
     if src_block_bytes == dst_stride_bytes {
         for seg in child_segments {
+            if seg.len == 0 {
+                continue;
+            }
             out.push(CopySegment {
                 source_name: seg.source_name.clone(),
                 src_offset: seg.src_offset,
@@ -1338,73 +1525,85 @@ pub fn load_weight_bind_to_device(
 
     let mut win_start = 0usize;
     let mut seg_cursor = 0usize;
-    while win_start < plan.total_bytes {
-        let win_end = (win_start + chunk_cap).min(plan.total_bytes);
-        let win_len = win_end - win_start;
+    let transfer_res: Result<(), CudaError> = (|| {
+        while win_start < plan.total_bytes {
+            let win_end = (win_start + chunk_cap).min(plan.total_bytes);
+            let win_len = win_end - win_start;
 
-        // Wait only for the staging slot we are about to refill (overlapping with the other slot's H2D!).
-        if slot_in_flight[slot] {
-            events[slot].synchronize()?;
-            slot_in_flight[slot] = false;
-        }
+            // Wait only for the staging slot we are about to refill (overlapping with the other slot's H2D!).
+            if slot_in_flight[slot] {
+                events[slot].synchronize()?;
+                slot_in_flight[slot] = false;
+            }
 
-        let buf_slice = &mut staging[slot].as_mut_slice()[..win_len];
-        // Collect sub-segments overlapping `[win_start, win_end)`.
-        let mut sub_ops: Vec<(&str, u64, usize, usize)> = Vec::new();
-        let mut idx = seg_cursor;
-        while idx < sorted_segs.len() {
-            let seg = &sorted_segs[idx];
-            let seg_end = seg.dst_offset + seg.len;
-            if seg_end <= win_start {
-                seg_cursor = idx + 1;
+            let buf_slice = &mut staging[slot].as_mut_slice()[..win_len];
+            // Collect sub-segments overlapping `[win_start, win_end)`.
+            let mut sub_ops: Vec<(&str, u64, usize, usize)> = Vec::new();
+            let mut idx = seg_cursor;
+            while idx < sorted_segs.len() {
+                let seg = &sorted_segs[idx];
+                let seg_end = seg.dst_offset + seg.len;
+                if seg_end <= win_start {
+                    seg_cursor = idx + 1;
+                    idx += 1;
+                    continue;
+                }
+                if seg.dst_offset >= win_end {
+                    break;
+                }
+                let ov_start = seg.dst_offset.max(win_start);
+                let ov_end = seg_end.min(win_end);
+                let src_delta = (ov_start - seg.dst_offset) as u64;
+                sub_ops.push((
+                    seg.source_name.as_str(),
+                    seg.src_offset + src_delta,
+                    ov_start - win_start,
+                    ov_end - ov_start,
+                ));
                 idx += 1;
-                continue;
             }
-            if seg.dst_offset >= win_end {
-                break;
-            }
-            let ov_start = seg.dst_offset.max(win_start);
-            let ov_end = seg_end.min(win_end);
-            let src_delta = (ov_start - seg.dst_offset) as u64;
-            sub_ops.push((
-                seg.source_name.as_str(),
-                seg.src_offset + src_delta,
-                ov_start - win_start,
-                ov_end - ov_start,
-            ));
-            idx += 1;
-        }
 
-        if sub_ops.len() == 1 && sub_ops[0].2 == 0 && sub_ops[0].3 == win_len {
-            parallel_pread_single_slice(tensors, sub_ops[0].0, sub_ops[0].1, buf_slice)?;
-        } else {
-            for (src_name, src_off, rel_dst, len) in sub_ops {
-                tensors.read_into_host(
-                    src_name,
-                    src_off,
-                    &mut buf_slice[rel_dst..rel_dst + len],
-                )?;
+            if sub_ops.len() == 1 && sub_ops[0].2 == 0 && sub_ops[0].3 == win_len {
+                parallel_pread_single_slice(tensors, sub_ops[0].0, sub_ops[0].1, buf_slice)?;
+            } else {
+                for (src_name, src_off, rel_dst, len) in sub_ops {
+                    tensors.read_into_host(
+                        src_name,
+                        src_off,
+                        &mut buf_slice[rel_dst..rel_dst + len],
+                    )?;
+                }
             }
-        }
 
-        ctx.bind_current()?;
-        // SAFETY: `dst.device_ptr() + win_start` is within `dst` (`win_end <= dst.size_bytes()`),
-        // `staging[slot]` is page-locked host memory kept alive until `events[slot].synchronize()`,
-        // and `stream` is live on `ctx`.
-        let rc = unsafe {
-            (ctx.driver().cuMemcpyHtoDAsync)(
-                dst.device_ptr() + win_start as u64,
-                staging[slot].as_ptr() as *const std::ffi::c_void,
-                win_len,
-                stream.raw(),
-            )
-        };
-        ctx.driver()
-            .check(rc, &format!("cuMemcpyHtoDAsync(weight `{buffer_name}`)"))?;
-        events[slot].record(stream)?;
-        slot_in_flight[slot] = true;
-        slot ^= 1;
-        win_start = win_end;
+            ctx.bind_current()?;
+            // SAFETY: `dst.device_ptr() + win_start` is within `dst` (`win_end <= dst.size_bytes()`),
+            // `staging[slot]` is page-locked host memory kept alive until `events[slot].synchronize()`
+            // (including on all error paths before `staging` drops), and `stream` is live on `ctx`.
+            let rc = unsafe {
+                (ctx.driver().cuMemcpyHtoDAsync)(
+                    dst.device_ptr() + win_start as u64,
+                    staging[slot].as_ptr() as *const std::ffi::c_void,
+                    win_len,
+                    stream.raw(),
+                )
+            };
+            ctx.driver()
+                .check(rc, &format!("cuMemcpyHtoDAsync(weight `{buffer_name}`)"))?;
+            // Mark slot in flight immediately after enqueuing DMA so even if `record` fails below,
+            // the post-loop cleanup synchronizes the stream before freeing `staging`.
+            slot_in_flight[slot] = true;
+            events[slot].record(stream)?;
+            slot ^= 1;
+            win_start = win_end;
+        }
+        Ok(())
+    })();
+
+    // Always drain every in-flight DMA before `staging` (`PinnedHostBuffer`s) can be dropped,
+    // preventing async DMA use-after-free on any error path.
+    if transfer_res.is_err() {
+        let _ = stream.synchronize();
+        return transfer_res;
     }
 
     for (s, in_flight) in slot_in_flight.iter().enumerate() {
@@ -1559,5 +1758,65 @@ mod tests {
         assert_eq!(err.category, ErrorCategory::WeightArtifact);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_dim_concat_and_interleave_do_not_panic_on_zero_stride() {
+        struct EmptyStore;
+        impl Tensors for EmptyStore {
+            fn meta(&self, name: &str) -> Result<TensorMeta, CudaError> {
+                match name {
+                    "empty_a" | "empty_b" => Ok(TensorMeta {
+                        dtype: DType::F32,
+                        shape: vec![2, 0],
+                        byte_len: 0,
+                    }),
+                    _ => Err(CudaError::weight_artifact(
+                        name, "present", "missing", "missing",
+                    )),
+                }
+            }
+            fn read_into_host(&self, _: &str, _: u64, _: &mut [u8]) -> Result<(), CudaError> {
+                Ok(())
+            }
+            fn bytes_read_from_disk(&self) -> u64 {
+                0
+            }
+        }
+
+        let ranks = RankAssignment::single_gpu();
+        let cat = WeightBind::Concat {
+            sources: vec![
+                WeightBind::Tensor {
+                    source_name: "empty_a".to_owned(),
+                    shard: None,
+                },
+                WeightBind::Tensor {
+                    source_name: "empty_b".to_owned(),
+                    shard: None,
+                },
+            ],
+            axis: 1,
+        };
+        let plan = resolve_weight_bind("cat0", &cat, DType::F32, 0, &EmptyStore, &ranks).unwrap();
+        assert_eq!(plan.total_bytes, 0);
+        assert!(plan.segments.is_empty());
+
+        let inter = WeightBind::Interleave {
+            sources: vec![
+                WeightBind::Tensor {
+                    source_name: "empty_a".to_owned(),
+                    shard: None,
+                },
+                WeightBind::Tensor {
+                    source_name: "empty_b".to_owned(),
+                    shard: None,
+                },
+            ],
+            group_size: 1,
+        };
+        let plan = resolve_weight_bind("int0", &inter, DType::F32, 0, &EmptyStore, &ranks).unwrap();
+        assert_eq!(plan.total_bytes, 0);
+        assert!(plan.segments.is_empty());
     }
 }

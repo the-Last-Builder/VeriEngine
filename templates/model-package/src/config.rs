@@ -37,6 +37,32 @@ impl ToyModelConfig {
         (self.max_context_tokens as u32).div_ceil(self.tokens_per_page)
     }
 
+    /// Validates configuration invariants required by the Toy `StepGraph` and kernels.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.vocab_size == 0 {
+            return Err("vocab_size must be >= 1".to_owned());
+        }
+        if self.hidden_size == 0 || self.hidden_size > 1024 {
+            return Err(format!(
+                "hidden_size must be in 1..=1024 (one thread per hidden dim), got {}",
+                self.hidden_size
+            ));
+        }
+        if self.tokens_per_page == 0 {
+            return Err("tokens_per_page must be >= 1".to_owned());
+        }
+        if self.max_context_tokens == 0 {
+            return Err("max_context_tokens must be >= 1".to_owned());
+        }
+        if self.max_batch_tokens == 0 || self.max_batch_seqs == 0 {
+            return Err("max_batch_tokens and max_batch_seqs must be >= 1".to_owned());
+        }
+        if !self.rec_decay.is_finite() || !self.derive_head_scale.is_finite() {
+            return Err("rec_decay and derive_head_scale must be finite".to_owned());
+        }
+        Ok(())
+    }
+
     /// Parses configuration from a JSON string (mirrors HuggingFace `config.json` loading).
     pub fn from_json_str(raw: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(raw)

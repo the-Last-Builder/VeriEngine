@@ -10,9 +10,9 @@ use makos_step::StateKind;
 use crate::error::CudaError;
 use crate::sys::{
     CU_EVENT_DISABLE_TIMING, CU_MEM_ACCESS_FLAGS_PROT_READWRITE, CU_MEM_ALLOC_GRANULARITY_MINIMUM,
-    CU_MEM_LOCATION_TYPE_DEVICE, CU_MEMHOSTALLOC_PORTABLE, CU_STREAM_NON_BLOCKING, CUdeviceptr,
-    CUevent, CUmemAccessDesc, CUmemAllocationProp, CUmemGenericAllocationHandle, CUmemLocation,
-    CUstream, CudaContext,
+    CU_MEM_LOCATION_TYPE_DEVICE, CU_MEMHOSTALLOC_PORTABLE, CU_MEMHOSTREGISTER_PORTABLE,
+    CU_STREAM_NON_BLOCKING, CUdeviceptr, CUevent, CUmemAccessDesc, CUmemAllocationProp,
+    CUmemGenericAllocationHandle, CUmemLocation, CUstream, CudaContext,
 };
 
 // Linux `mbind` constants for best-effort local-NUMA pinned staging binding.
@@ -269,6 +269,91 @@ impl DeviceBuffer {
             )
         };
         self.ctx.driver().check(rc, "cuMemcpyDtoH")
+    }
+
+    /// Uploads `src` into `[byte_offset..byte_offset + src.len())` ordered strictly on `stream`
+    /// and synchronizes `stream` before returning so the transfer is both safe for borrowed host
+    /// memory and ordered ahead of subsequent work on non-blocking `stream`.
+    pub fn copy_from_host_on_stream(
+        &self,
+        byte_offset: usize,
+        src: &[u8],
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        let end = byte_offset.checked_add(src.len()).ok_or_else(|| {
+            CudaError::caller_api(
+                "DeviceBuffer::copy_from_host_on_stream",
+                "in-bounds offset",
+                "overflow",
+                "offset overflow",
+            )
+        })?;
+        if end > self.size_bytes {
+            return Err(CudaError::caller_api(
+                "DeviceBuffer::copy_from_host_on_stream",
+                format!("<= {} bytes", self.size_bytes),
+                format!("{byte_offset} + {} bytes", src.len()),
+                "host-to-device copy exceeds device buffer capacity",
+            ));
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        self.ctx.bind_current()?;
+        // SAFETY: `self.ptr + byte_offset` is within `[self.ptr, self.ptr + self.size_bytes)`,
+        // `src` remains valid until `stream.synchronize()` completes below, and `stream` is live.
+        let rc = unsafe {
+            (self.ctx.driver().cuMemcpyHtoDAsync)(
+                self.ptr + byte_offset as u64,
+                src.as_ptr() as *const c_void,
+                src.len(),
+                stream.raw(),
+            )
+        };
+        self.ctx.driver().check(rc, "cuMemcpyHtoDAsync")?;
+        stream.synchronize()
+    }
+
+    /// Downloads `[byte_offset..byte_offset + dst.len())` into `dst` ordered strictly on `stream`
+    /// and synchronizes `stream` before returning.
+    pub fn copy_to_host_on_stream(
+        &self,
+        byte_offset: usize,
+        dst: &mut [u8],
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        let end = byte_offset.checked_add(dst.len()).ok_or_else(|| {
+            CudaError::caller_api(
+                "DeviceBuffer::copy_to_host_on_stream",
+                "in-bounds offset",
+                "overflow",
+                "offset overflow",
+            )
+        })?;
+        if end > self.size_bytes {
+            return Err(CudaError::caller_api(
+                "DeviceBuffer::copy_to_host_on_stream",
+                format!("<= {} bytes", self.size_bytes),
+                format!("{byte_offset} + {} bytes", dst.len()),
+                "device-to-host copy exceeds device buffer capacity",
+            ));
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        self.ctx.bind_current()?;
+        // SAFETY: `self.ptr + byte_offset` is within bounds, `dst` remains valid until
+        // `stream.synchronize()` completes below, and `stream` is live.
+        let rc = unsafe {
+            (self.ctx.driver().cuMemcpyDtoHAsync)(
+                dst.as_mut_ptr() as *mut c_void,
+                self.ptr + byte_offset as u64,
+                dst.len(),
+                stream.raw(),
+            )
+        };
+        self.ctx.driver().check(rc, "cuMemcpyDtoHAsync")?;
+        stream.synchronize()
     }
 }
 
@@ -694,7 +779,10 @@ impl VmmStatePool {
                 for &(src_page, dst_page) in &plan.page_copies {
                     let (src_ptr, len) = self.page_span(src_page)?;
                     let (dst_ptr, _) = self.page_span(dst_page)?;
-                    // SAFETY: `src_ptr` and `dst_ptr` are valid mapped pages of `len` bytes inside `self`.
+                    if src_page == dst_page {
+                        continue;
+                    }
+                    // SAFETY: `src_ptr` and `dst_ptr` are distinct valid mapped pages of `len` bytes inside `self`.
                     let rc =
                         unsafe { (driver.cuMemcpyDtoDAsync)(dst_ptr, src_ptr, len, stream.raw()) };
                     driver.check(rc, "cuMemcpyDtoDAsync(CopyPlan::page_copy)")?;
@@ -704,10 +792,13 @@ impl VmmStatePool {
                 if let Some((src_slot, dst_slot)) = plan.slot_copy {
                     let (src_ptr, len) = self.slot_span(src_slot)?;
                     let (dst_ptr, _) = self.slot_span(dst_slot)?;
-                    // SAFETY: `src_ptr` and `dst_ptr` are valid mapped slots of `len` bytes inside `self`.
-                    let rc =
-                        unsafe { (driver.cuMemcpyDtoDAsync)(dst_ptr, src_ptr, len, stream.raw()) };
-                    driver.check(rc, "cuMemcpyDtoDAsync(CopyPlan::slot_copy)")?;
+                    if src_slot != dst_slot {
+                        // SAFETY: `src_ptr` and `dst_ptr` are distinct valid mapped slots of `len` bytes inside `self`.
+                        let rc = unsafe {
+                            (driver.cuMemcpyDtoDAsync)(dst_ptr, src_ptr, len, stream.raw())
+                        };
+                        driver.check(rc, "cuMemcpyDtoDAsync(CopyPlan::slot_copy)")?;
+                    }
                 }
                 for &slot_id in &plan.zero_slots {
                     self.zero_slot_async(slot_id, stream)?;
@@ -737,19 +828,35 @@ impl Drop for VmmStatePool {
 // NUMA-Bound Pinned Host Staging Buffer
 // ============================================================================
 
-/// Page-locked host staging buffer bound best-effort to the GPU's local NUMA node.
+enum PinnedBacking {
+    /// Anonymous page-aligned `mmap` bound to the GPU's NUMA node before fault-in and registered
+    /// with `cuMemHostRegister_v2`.
+    RegisteredMmap { map_len: usize },
+    /// Standard CUDA driver pinned host allocation (`cuMemHostAlloc` / `cuMemFreeHost`).
+    CudaHostAlloc,
+}
+
+/// Page-locked host staging buffer bound best-effort to the GPU's local NUMA node and guaranteed
+/// fully zero-initialized before any byte slice view is exposed.
 pub struct PinnedHostBuffer {
     ctx: Arc<CudaContext>,
     ptr: *mut u8,
     size_bytes: usize,
+    backing: PinnedBacking,
 }
 
-// SAFETY: Pinned host memory allocated with `CU_MEMHOSTALLOC_PORTABLE` can be transferred across threads.
+// SAFETY: Pinned host memory allocated with `CU_MEMHOSTALLOC_PORTABLE` or registered with
+// `CU_MEMHOSTREGISTER_PORTABLE` can be transferred across threads.
 unsafe impl Send for PinnedHostBuffer {}
 
 impl PinnedHostBuffer {
-    /// Allocates `size_bytes` (`>= 1`) of page-locked host memory and binds it best-effort to
-    /// `ctx.numa_node()` when available on Linux.
+    /// Allocates `size_bytes` (`>= 1`) of zero-initialized page-locked host memory.
+    ///
+    /// When the GPU's Linux NUMA node is known and `cuMemHostRegister_v2` is exported, this
+    /// reserves anonymous page-aligned memory via `mmap`, applies `mbind` **before** faulting in
+    /// the physical pages, touches/zeros every page on the target node, and then pins the mapping
+    /// with `cuMemHostRegister_v2`. If registration is unavailable, it falls back cleanly to
+    /// `cuMemHostAlloc` followed by explicit zero-initialization.
     pub fn alloc(ctx: Arc<CudaContext>, size_bytes: usize) -> Result<Self, CudaError> {
         if size_bytes == 0 {
             return Err(CudaError::caller_api(
@@ -760,6 +867,16 @@ impl PinnedHostBuffer {
             ));
         }
         ctx.bind_current()?;
+
+        if let (Some(node), Some(reg_fn), Some(_unreg_fn)) = (
+            ctx.numa_node(),
+            ctx.driver().cuMemHostRegister,
+            ctx.driver().cuMemHostUnregister,
+        ) && let Some(buf) = try_alloc_numa_registered_mmap(&ctx, reg_fn, size_bytes, node)
+        {
+            return Ok(buf);
+        }
+
         let mut raw: *mut c_void = std::ptr::null_mut();
         // SAFETY: `raw` is a valid stack out-pointer and `size_bytes >= 1`.
         let rc = unsafe {
@@ -775,13 +892,16 @@ impl PinnedHostBuffer {
                 "cuMemHostAlloc returned null pointer",
             ));
         }
-        if let Some(node) = ctx.numa_node() {
-            bind_memory_numa_best_effort(raw, size_bytes, node);
+        // SAFETY: `raw` points to `size_bytes` exclusively owned writable host bytes returned by
+        // `cuMemHostAlloc`; zero-initializing here ensures `as_mut_slice` never exposes uninit bytes.
+        unsafe {
+            std::ptr::write_bytes(raw as *mut u8, 0, size_bytes);
         }
         Ok(Self {
             ctx,
             ptr: raw as *mut u8,
             size_bytes,
+            backing: PinnedBacking::CudaHostAlloc,
         })
     }
 
@@ -790,9 +910,9 @@ impl PinnedHostBuffer {
         self.ptr
     }
 
-    /// Mutable byte slice view over the full pinned buffer.
+    /// Mutable byte slice view over the full initialized pinned buffer.
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `self.ptr` points to `self.size_bytes` exclusively owned, initialized/valid
+        // SAFETY: `self.ptr` points to `self.size_bytes` exclusively owned, zero-initialized
         // pinned host bytes for the lifetime of `&mut self`.
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.size_bytes) }
     }
@@ -805,13 +925,85 @@ impl PinnedHostBuffer {
 
 impl Drop for PinnedHostBuffer {
     fn drop(&mut self) {
-        if self.ctx.bind_current().is_ok() {
-            // SAFETY: `self.ptr` was allocated by `cuMemHostAlloc` and is freed once here.
-            unsafe {
-                let _ = (self.ctx.driver().cuMemFreeHost)(self.ptr as *mut c_void);
+        match self.backing {
+            PinnedBacking::RegisteredMmap { map_len } => {
+                if self.ctx.bind_current().is_ok()
+                    && let Some(unreg_fn) = self.ctx.driver().cuMemHostUnregister
+                {
+                    // SAFETY: `self.ptr` was registered with `cuMemHostRegister_v2` and is
+                    // unregistered exactly once here before unmapping.
+                    unsafe {
+                        let _ = unreg_fn(self.ptr as *mut c_void);
+                    }
+                }
+                // SAFETY: `self.ptr` was returned by `libc::mmap` with length `map_len`.
+                unsafe {
+                    let _ = libc::munmap(self.ptr as *mut c_void, map_len);
+                }
+            }
+            PinnedBacking::CudaHostAlloc => {
+                if self.ctx.bind_current().is_ok() {
+                    // SAFETY: `self.ptr` was allocated by `cuMemHostAlloc` and is freed once here.
+                    unsafe {
+                        let _ = (self.ctx.driver().cuMemFreeHost)(self.ptr as *mut c_void);
+                    }
+                }
             }
         }
     }
+}
+
+fn try_alloc_numa_registered_mmap(
+    ctx: &Arc<CudaContext>,
+    reg_fn: unsafe extern "C" fn(*mut c_void, usize, libc::c_uint) -> crate::sys::CUresult,
+    size_bytes: usize,
+    numa_node: i32,
+) -> Option<PinnedHostBuffer> {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` is a thread-safe POSIX query taking no pointers.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page_size = usize::try_from(page_size).ok().filter(|&p| p > 0)?;
+    let map_len = size_bytes.checked_next_multiple_of(page_size)?;
+
+    // SAFETY: Anonymous private read-write mapping of `map_len` bytes, page-aligned.
+    let raw = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            map_len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if raw == libc::MAP_FAILED || raw.is_null() {
+        return None;
+    }
+
+    // Bind NUMA policy BEFORE faulting pages in so the kernel allocates physical frames on `numa_node`.
+    bind_memory_numa_best_effort(raw, map_len, numa_node);
+
+    // Fault and zero-initialize every page on the bound NUMA node prior to DMA pinning.
+    // SAFETY: `[raw, raw + map_len)` is an exclusively owned writable `mmap` region.
+    unsafe {
+        std::ptr::write_bytes(raw as *mut u8, 0, map_len);
+    }
+
+    // SAFETY: `[raw, raw + map_len)` is page-aligned, faulted-in writable host memory on active `ctx`.
+    let rc = unsafe { reg_fn(raw, map_len, CU_MEMHOSTREGISTER_PORTABLE) };
+    if rc != crate::sys::CUDA_SUCCESS {
+        // SAFETY: Registration failed; release the anonymous mapping cleanly.
+        unsafe {
+            let _ = libc::munmap(raw, map_len);
+        }
+        return None;
+    }
+
+    Some(PinnedHostBuffer {
+        ctx: Arc::clone(ctx),
+        ptr: raw as *mut u8,
+        size_bytes,
+        backing: PinnedBacking::RegisteredMmap { map_len },
+    })
 }
 
 fn bind_memory_numa_best_effort(ptr: *mut c_void, len: usize, numa_node: i32) {
@@ -819,10 +1011,12 @@ fn bind_memory_numa_best_effort(ptr: *mut c_void, len: usize, numa_node: i32) {
         return;
     }
     let nodemask: libc::c_ulong = 1u64.wrapping_shl(numa_node as u32) as libc::c_ulong;
-    let maxnode: libc::c_ulong = 64;
-    // SAFETY: Linux `SYS_mbind` syscall accepts an aligned host address, byte length, policy,
-    // pointer to a valid `c_ulong` bitmask of `maxnode` bits, and flags = 0 (best-effort;
-    // return code is intentionally ignored in containers without CAP_SYS_NICE/mbind permission).
+    // Linux `mbind` interprets `maxnode` as `highest_node_id + 1` (reading `maxnode - 1` bits),
+    // so `65` covers all 64 bits of a single 64-bit `c_ulong` mask (`0..64`).
+    let maxnode: libc::c_ulong = 65;
+    // SAFETY: Linux `SYS_mbind` syscall accepts a page-aligned host address, page-aligned length,
+    // policy, pointer to a valid 64-bit `c_ulong` bitmask covering `maxnode - 1 == 64` bits, and
+    // flags = 0 (best-effort; EPERM in restricted containers is intentionally ignored).
     unsafe {
         let _ = libc::syscall(
             libc::SYS_mbind,

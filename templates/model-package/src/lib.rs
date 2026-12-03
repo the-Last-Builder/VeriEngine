@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 //! Standalone Model Package starter template featuring a 2-layer exact-oracle Toy model
@@ -107,6 +108,10 @@ mod tests {
     #[test]
     fn toy_model_passes_cpu_static_verify_projection_splicing_pool_and_sim_gates() {
         let cfg = ToyModelConfig::default();
+        assert!(cfg.validate().is_ok());
+        let mut bad_cfg = cfg.clone();
+        bad_cfg.hidden_size = 2048;
+        assert!(bad_cfg.validate().is_err());
         let pkg = ToyModelPackage::new(cfg.clone(), ToyKernelArtifact::cpu_placeholder("sm_120"));
 
         // 1. Exhaustive static verification + ProjectedDriver role projection.
