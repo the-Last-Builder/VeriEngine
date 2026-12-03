@@ -1,0 +1,24 @@
+id: no-unsafe
+language: rust
+severity: error
+message: "`unsafe` blocks, items, attributes, and foreign ABI blocks are forbidden in pure-CPU makos crates."
+rule:
+  any:
+    - kind: unsafe_block
+    - kind: foreign_mod_item
+    - kind: function_item
+      has:
+        kind: function_modifiers
+        regex: '\bunsafe\b'
+    - kind: function_signature_item
+      has:
+        kind: function_modifiers
+        regex: '\bunsafe\b'
+    - kind: trait_item
+      regex: '(?s)\bunsafe\s+trait\b'
+    - kind: impl_item
+      regex: '(?s)\bunsafe\s+impl\b'
+    - kind: attribute_item
+      regex: '^\s*#\[\s*unsafe\s*\('
+    - kind: inner_attribute_item
+      regex: '^\s*#!\[\s*unsafe\s*\('

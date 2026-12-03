@@ -44,3 +44,15 @@ cache-check:
 # Compile every monorepo workspace crate, including API, bench, and Python edges.
 workspace-check:
     script/dev exec cargo check --workspace
+
+# Format all makos pure-CPU runtime crates.
+makos-fmt:
+    script/dev exec cargo fmt -p makos-pool -p makos-step -p makos-contract
+
+# Run ast-grep rule self-tests, redline scans, and Cargo dependency audits for makos.
+makos-audit:
+    script/dev exec bash -lc 'ast-grep test -c makos/sgconfig.yml --skip-snapshot-tests && ./makos/scripts/audit-redlines.sh'
+
+# Full makos pure-CPU gate: fmt + clippy + redline audits + all CPU unit and property tests.
+makos-check:
+    script/dev exec bash -lc 'cargo fmt -p makos-pool -p makos-step -p makos-contract -- --check && cargo clippy -p makos-pool -p makos-step -p makos-contract --all-targets --no-deps -- -D warnings && ast-grep test -c makos/sgconfig.yml --skip-snapshot-tests && ./makos/scripts/audit-redlines.sh && cargo test -p makos-pool -p makos-step -p makos-contract'

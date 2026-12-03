@@ -1,0 +1,18 @@
+id: no-wall-clock
+language: rust
+severity: error
+message: "Wall-clock reads (SystemTime / Instant) and unseeded randomness are forbidden in pure-CPU deterministic makos state machines."
+rule:
+  any:
+    - kind: use_declaration
+      regex: '\b(SystemTime|Instant|UNIX_EPOCH|thread_rng)\b'
+    - kind: type_identifier
+      regex: '^(SystemTime|Instant)$'
+    - kind: identifier
+      regex: '^(SystemTime|Instant|UNIX_EPOCH|thread_rng)$'
+    - pattern: fastrand::Rng::new()
+    - pattern: fastrand::Rng::default()
+    - pattern: Rng::new()
+    - pattern: Rng::default()
+    - kind: scoped_identifier
+      regex: '(^|::)fastrand::(u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize|f32|f64|bool|shuffle|choice|choose_multiple|fill|alphabetic|alphanumeric|lowercase|uppercase|digit|char|seed)$'

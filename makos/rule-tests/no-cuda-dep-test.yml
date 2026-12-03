@@ -1,0 +1,28 @@
+id: no-cuda-dep
+valid:
+  - |
+    pub enum ErrorCategory { Verify, CudaDriver }
+    pub enum ExternOp { CublasLtGemm, NcclAllReduce }
+invalid:
+  - |
+    use makos_cuda::Runtime;
+  - |
+    use cudarc::driver::CudaDevice;
+  - |
+    fn bad() { let _ = "libcuda.so.1"; }
+  - |
+    fn bad_raw() { let _ = r"libcuda.so"; }
+  - |
+    fn bad2() { let _ = cuLaunchKernelEx; }
+  - |
+    fn bad3() { let _ = cuMemAlloc; }
+  - |
+    fn bad4() { let _ = cuMemcpyHtoD; }
+  - |
+    fn bad5() { let _ = cuInit; }
+  - |
+    fn bad6() { let _ = cublasLtMatmul; }
+  - |
+    fn bad7() { let _ = ncclAllReduce; }
+  - |
+    fn bad_cu_types(ptr: CUdeviceptr, res: CUresult, tm: CUtensorMap) { let _ = (ptr, res, tm, CUDA_SUCCESS); }

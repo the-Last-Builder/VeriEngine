@@ -1,0 +1,33 @@
+id: no-vericache-internals
+valid:
+  - |
+    use vericache::{ObjectKey, VeriCache, HitLocation, StorageConfig};
+invalid:
+  - |
+    use vericache_core::spec::ObjectKey;
+  - |
+    use vericache::FrameId;
+  - |
+    use transfer::host::HostBuffer;
+  - |
+    fn bad(x: DistributedEngine, t: Ticket, s: SlotLoc, h: HistoryToken) {}
+  - |
+    fn bad_uring() { let _ = io_uring; }
+  - |
+    fn bad_engine_escape(cache: &VeriCache) { let _ = cache.engine(); }
+  - |
+    fn bad_ticket_field(hit: &GpuReadHit) { let _ = hit.ticket; }
+  - |
+    fn bad_ufcs_engine(cache: &vericache::VeriCache) { let _ = vericache::VeriCache::engine(cache); }
+  - |
+    fn bad_ticket_shorthand(hit: GpuReadHit) { let GpuReadHit { ticket, .. } = hit; let _ = ticket; }
+  - |
+    fn bad_lease_frame(lease: &HostLeaseGuard) { let _ = lease.frame(); }
+  - |
+    fn bad_set_ticket(lease: &mut GpuLeaseGuard, t: u64) { lease.set_release_ticket(t); }
+  - |
+    fn bad_ufcs_frame(lease: &HostLeaseGuard) { let _ = HostLeaseGuard::frame(lease); }
+  - |
+    fn bad_event_source(tok: EventSourceToken, kind: EventSourceKind) { let _ = (tok, kind); }
+  - |
+    fn bad_mint_host(alloc: &mut Foo) { let _ = alloc.mint_host(); }

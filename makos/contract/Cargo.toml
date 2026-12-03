@@ -1,0 +1,9 @@
+[package]
+name = "makos-contract"
+version.workspace = true
+edition.workspace = true
+description = "Pure-CPU token-level northbound serving contract, single-writer RequestLedger, and zero-GPU SimScheduler."
+
+[dependencies]
+makos-step.workspace = true
+serde.workspace = true

@@ -1,0 +1,18 @@
+id: no-model-or-buffer-literals
+language: rust
+severity: error
+message: "Concrete model names and hardcoded buffer/program literals are forbidden in model-agnostic makos crates."
+rule:
+  any:
+    - kind: string_literal
+      regex: '(?i)(^|[^a-zA-Z0-9])(token_ids|prefill|decode)([^a-zA-Z0-9]|$)'
+    - kind: raw_string_literal
+      regex: '(?i)(^|[^a-zA-Z0-9])(token_ids|prefill|decode)([^a-zA-Z0-9]|$)'
+    - kind: string_literal
+      regex: '(?i)(qwen|llama|inkling)'
+    - kind: raw_string_literal
+      regex: '(?i)(qwen|llama|inkling)'
+    - kind: identifier
+      regex: '(?i)(qwen|llama|inkling)'
+    - kind: type_identifier
+      regex: '(?i)(qwen|llama|inkling)'

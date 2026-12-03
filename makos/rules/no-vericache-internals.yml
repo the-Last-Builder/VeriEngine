@@ -1,0 +1,29 @@
+id: no-vericache-internals
+language: rust
+severity: error
+message: "makos crates may depend only on vericache public facade exports; internal VeriCache crates, types, and escape hatches are forbidden."
+rule:
+  any:
+    - kind: use_declaration
+      regex: '\b(vericache_core|vericache_transfer|vericache_kernel|vericache_foundation|FrameId|Ticket|DistributedEngine|SlotLoc|HistoryToken|EventSourceToken|EventSourceKind|io_uring)\b'
+    - kind: use_declaration
+      regex: '(?s)(^|\s|::)transfer(::|;|\s+as\b)'
+    - kind: extern_crate_declaration
+      regex: '\b(vericache_core|vericache_transfer|vericache_kernel|vericache_foundation|transfer)\b'
+    - kind: scoped_identifier
+      regex: '(^|::)(vericache_core|vericache_transfer|vericache_kernel|vericache_foundation|transfer)::'
+    - kind: type_identifier
+      regex: '^(FrameId|Ticket|DistributedEngine|SlotLoc|HistoryToken|EventSourceToken|EventSourceKind)$'
+    - kind: identifier
+      regex: '^(FrameId|Ticket|DistributedEngine|SlotLoc|HistoryToken|EventSourceToken|EventSourceKind|io_uring)$'
+    - kind: field_identifier
+      regex: '^ticket$'
+    - kind: shorthand_field_identifier
+      regex: '^ticket$'
+    - pattern: $OBJ.engine()
+    - pattern: $OBJ.frame()
+    - pattern: $OBJ.set_release_ticket($$$)
+    - pattern: $OBJ.mint_event($$$)
+    - pattern: $OBJ.mint_host()
+    - kind: scoped_identifier
+      regex: '(^|::)(VeriCache::engine|(HostLeaseGuard|GpuLeaseGuard|DeviceLeaseGuard)::(frame|set_release_ticket))$'

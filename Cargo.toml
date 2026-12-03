@@ -9,6 +9,9 @@ members = [
     "vericache/api",
     "vericache/bench",
     "vericache/python",
+    "makos/pool",
+    "makos/step",
+    "makos/contract",
 ]
 # Keep the verified core fast to check by default; use --workspace for edge crates.
 default-members = [
@@ -30,6 +33,13 @@ transfer = { package = "vericache-transfer", path = "vericache/transfer", defaul
 vericache_kernel = { package = "vericache-kernel", path = "vericache/kernel" }
 vericache-core = { path = "vericache/core", default-features = false }
 vericache = { path = "vericache/api", default-features = false }
+makos-pool = { path = "makos/pool" }
+makos-step = { path = "makos/step" }
+makos-contract = { path = "makos/contract" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+fastrand = "2"
 # Pinned Verus source baked into the development container image (/opt/vericache).
 vstd = { path = "/opt/vericache/verus/source/vstd" }
 verus_state_machines_macros = { path = "/opt/vericache/verus/source/state_machines_macros" }

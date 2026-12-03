@@ -1,0 +1,10 @@
+[package]
+name = "makos-step"
+version.workspace = true
+edition.workspace = true
+description = "Pure-CPU single-step GPU command buffer IR, exhaustive static verifier, and candidate splicing."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

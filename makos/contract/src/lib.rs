@@ -1,0 +1,22 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+//! Token-level northbound serving contract (`Scheduler`, `RequestLedger`, `StepOutputs`,
+//! `Capabilities`, `History::Boundary`), model-agnostic driver projection, and zero-GPU
+//! deterministic [`SimScheduler`].
+
+pub mod ledger;
+pub mod projection;
+pub mod scheduler;
+pub mod sim;
+pub mod types;
+
+pub use ledger::{LedgerError, RequestLedger};
+pub use projection::{ProjectedDriver, ProjectedProgram, ProjectionError, ProjectionErrors};
+pub use scheduler::{Scheduler, SchedulerDriver, SchedulerHandle, SubmitHandle, spawn_scheduler};
+pub use sim::{SimConfig, SimScheduler};
+pub use types::{
+    AbortFlag, Capabilities, FatalEngineError, FinishReason, History, QueuedRequest, RejectReason,
+    RequestId, RequestUpdate, SamplingParams, SchedulerMetrics, StepOutputs, TenantId,
+    TerminalState, TokenOutput,
+};

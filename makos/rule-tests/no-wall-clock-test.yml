@@ -1,0 +1,25 @@
+id: no-wall-clock
+valid:
+  - |
+    fn logical(step: u64) -> u64 { step + 1 }
+    fn seeded() { let _ = fastrand::Rng::with_seed(42); }
+invalid:
+  - |
+    use std::time::SystemTime;
+  - |
+    use std::time::Instant;
+  - |
+    fn bad() { let _ = std::time::Instant::now(); }
+  - |
+    fn bad_rng() { let _ = fastrand::Rng::new(); }
+  - |
+    fn bad_global_rng() { let _ = fastrand::u64(..); }
+  - |
+    fn bad_default_rng() { let _ = fastrand::Rng::default(); }
+  - |
+    use fastrand::Rng;
+    fn bad_short_rng() { let _ = Rng::new(); }
+  - |
+    fn bad_fill_rng() { let mut b = [0u8; 4]; fastrand::fill(&mut b); }
+  - |
+    fn bad_epoch() { let _ = std::time::UNIX_EPOCH; }

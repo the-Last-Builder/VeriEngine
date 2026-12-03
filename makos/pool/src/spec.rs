@@ -1,0 +1,302 @@
+//! Opaque byte-level state specifications and deterministic sharding arithmetic.
+
+use std::ops::Range;
+
+use serde::{Deserialize, Serialize};
+
+use crate::pool::PoolError;
+
+/// Opaque persistent state specification registered by a model package.
+///
+/// The pool tracks only byte sizes and page granularity; it has no knowledge of
+/// tensor ranks, head counts, attention variants, or element types.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum StateSpec {
+    /// Per-token page-allocated state (for example, paged attention or latent caches).
+    Paged {
+        name: String,
+        bytes_per_token: u64,
+        tokens_per_page: u32,
+    },
+    /// Fixed-size per-sequence state slot (for example, recurrent or convolutional state).
+    PerSeq { name: String, bytes_per_seq: u64 },
+    /// Model-global fixed-size persistent state.
+    Fixed { name: String, bytes: u64 },
+}
+
+impl StateSpec {
+    /// Returns the declared state identifier.
+    pub fn name(&self) -> &str {
+        match self {
+            StateSpec::Paged { name, .. }
+            | StateSpec::PerSeq { name, .. }
+            | StateSpec::Fixed { name, .. } => name,
+        }
+    }
+
+    /// Validates that dimensions are non-zero and do not overflow 64-bit byte counts.
+    pub fn validate(&self) -> Result<(), PoolError> {
+        if self.name().is_empty() {
+            return Err(PoolError::InvalidSpec {
+                name: String::new(),
+                detail: "state name must not be empty".to_owned(),
+            });
+        }
+        match self {
+            StateSpec::Paged {
+                name,
+                bytes_per_token,
+                tokens_per_page,
+            } => {
+                if *bytes_per_token == 0 {
+                    return Err(PoolError::InvalidSpec {
+                        name: name.clone(),
+                        detail: "bytes_per_token must be >= 1, got 0".to_owned(),
+                    });
+                }
+                if *tokens_per_page == 0 {
+                    return Err(PoolError::InvalidSpec {
+                        name: name.clone(),
+                        detail: "tokens_per_page must be >= 1, got 0".to_owned(),
+                    });
+                }
+                bytes_per_token
+                    .checked_mul(u64::from(*tokens_per_page))
+                    .ok_or_else(|| PoolError::InvalidSpec {
+                        name: name.clone(),
+                        detail: format!(
+                            "bytes_per_page overflow for bytes_per_token={bytes_per_token}, tokens_per_page={tokens_per_page}"
+                        ),
+                    })?;
+            }
+            StateSpec::PerSeq {
+                name,
+                bytes_per_seq,
+            } => {
+                if *bytes_per_seq == 0 {
+                    return Err(PoolError::InvalidSpec {
+                        name: name.clone(),
+                        detail: "bytes_per_seq must be >= 1, got 0".to_owned(),
+                    });
+                }
+            }
+            StateSpec::Fixed { name, bytes } => {
+                if *bytes == 0 {
+                    return Err(PoolError::InvalidSpec {
+                        name: name.clone(),
+                        detail: "bytes must be >= 1, got 0".to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns bytes per page for [`StateSpec::Paged`], or `None` for non-paged states.
+    pub fn bytes_per_page(&self) -> Result<Option<u64>, PoolError> {
+        self.validate()?;
+        match self {
+            StateSpec::Paged {
+                bytes_per_token,
+                tokens_per_page,
+                ..
+            } => Ok(Some(
+                bytes_per_token.saturating_mul(u64::from(*tokens_per_page)),
+            )),
+            StateSpec::PerSeq { .. } | StateSpec::Fixed { .. } => Ok(None),
+        }
+    }
+
+    /// Returns the unit payload byte size (one page for `Paged`, one slot for `PerSeq`,
+    /// or the full blob size for `Fixed`).
+    pub fn unit_bytes(&self) -> Result<u64, PoolError> {
+        self.validate()?;
+        match self {
+            StateSpec::Paged {
+                bytes_per_token,
+                tokens_per_page,
+                ..
+            } => Ok(bytes_per_token.saturating_mul(u64::from(*tokens_per_page))),
+            StateSpec::PerSeq { bytes_per_seq, .. } => Ok(*bytes_per_seq),
+            StateSpec::Fixed { bytes, .. } => Ok(*bytes),
+        }
+    }
+}
+
+/// Pure-CPU multi-rank sharding rule for distributed state pools.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum StateShard {
+    /// Interleave token positions across ranks: global position `p` resides on
+    /// rank `p % world_size` at local position `p / world_size`.
+    ByPosition { world_size: u32 },
+    /// Partition contiguous state segments evenly across ranks.
+    ByHeads { world_size: u32, segments: u32 },
+}
+
+impl StateShard {
+    /// Validates shard parameters.
+    pub fn validate(&self) -> Result<(), PoolError> {
+        match *self {
+            StateShard::ByPosition { world_size } => {
+                if world_size == 0 {
+                    return Err(PoolError::InvalidShard {
+                        detail: "ByPosition world_size must be >= 1, got 0".to_owned(),
+                    });
+                }
+            }
+            StateShard::ByHeads {
+                world_size,
+                segments,
+            } => {
+                if world_size == 0 {
+                    return Err(PoolError::InvalidShard {
+                        detail: "ByHeads world_size must be >= 1, got 0".to_owned(),
+                    });
+                }
+                if segments == 0 || !segments.is_multiple_of(world_size) {
+                    return Err(PoolError::InvalidShard {
+                        detail: format!(
+                            "ByHeads segments ({segments}) must be a positive multiple of world_size ({world_size})"
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Maps a global token position to `(owner_rank, local_position)` for `ByPosition` sharding.
+    pub fn position_owner_and_local(&self, global_pos: usize) -> Result<(u32, usize), PoolError> {
+        self.validate()?;
+        match *self {
+            StateShard::ByPosition { world_size } => {
+                let w = world_size as usize;
+                let rank = (global_pos % w) as u32;
+                let local = global_pos / w;
+                Ok((rank, local))
+            }
+            StateShard::ByHeads { .. } => Err(PoolError::InvalidShard {
+                detail: "position_owner_and_local requires StateShard::ByPosition".to_owned(),
+            }),
+        }
+    }
+
+    /// Inverse mapping from `(rank, local_position)` back to global token position.
+    pub fn local_to_global_position(
+        &self,
+        rank: u32,
+        local_pos: usize,
+    ) -> Result<usize, PoolError> {
+        self.validate()?;
+        match *self {
+            StateShard::ByPosition { world_size } => {
+                if rank >= world_size {
+                    return Err(PoolError::InvalidShard {
+                        detail: format!("rank {rank} out of bounds for world_size {world_size}"),
+                    });
+                }
+                local_pos
+                    .checked_mul(world_size as usize)
+                    .and_then(|base| base.checked_add(rank as usize))
+                    .ok_or_else(|| PoolError::InvalidShard {
+                        detail: format!(
+                            "global position overflow for rank={rank}, local_pos={local_pos}, world_size={world_size}"
+                        ),
+                    })
+            }
+            StateShard::ByHeads { .. } => Err(PoolError::InvalidShard {
+                detail: "local_to_global_position requires StateShard::ByPosition".to_owned(),
+            }),
+        }
+    }
+
+    /// Returns the half-open segment range owned by `rank` for `ByHeads` sharding.
+    pub fn head_segment_range(&self, rank: u32) -> Result<Range<u32>, PoolError> {
+        self.validate()?;
+        match *self {
+            StateShard::ByHeads {
+                world_size,
+                segments,
+            } => {
+                if rank >= world_size {
+                    return Err(PoolError::InvalidShard {
+                        detail: format!("rank {rank} out of bounds for world_size {world_size}"),
+                    });
+                }
+                let per_rank = segments / world_size;
+                let start = rank.saturating_mul(per_rank);
+                Ok(start..start.saturating_add(per_rank))
+            }
+            StateShard::ByPosition { .. } => Err(PoolError::InvalidShard {
+                detail: "head_segment_range requires StateShard::ByHeads".to_owned(),
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_spec_validation_rejects_zero_and_overflow() {
+        let bad_empty = StateSpec::Fixed {
+            name: String::new(),
+            bytes: 64,
+        };
+        assert!(bad_empty.validate().is_err());
+
+        let bad_zero_tpp = StateSpec::Paged {
+            name: "kv".to_owned(),
+            bytes_per_token: 128,
+            tokens_per_page: 0,
+        };
+        assert!(bad_zero_tpp.validate().is_err());
+
+        let bad_overflow = StateSpec::Paged {
+            name: "kv".to_owned(),
+            bytes_per_token: u64::MAX,
+            tokens_per_page: 2,
+        };
+        assert!(bad_overflow.validate().is_err());
+
+        let ok = StateSpec::Paged {
+            name: "kv".to_owned(),
+            bytes_per_token: 256,
+            tokens_per_page: 16,
+        };
+        assert_eq!(ok.bytes_per_page().unwrap(), Some(4096));
+    }
+
+    #[test]
+    fn shard_interleave_and_split_roundtrip() {
+        let interleave = StateShard::ByPosition { world_size: 4 };
+        for global in 0..128 {
+            let (rank, local) = interleave.position_owner_and_local(global).unwrap();
+            assert!(rank < 4);
+            let recovered = interleave.local_to_global_position(rank, local).unwrap();
+            assert_eq!(recovered, global);
+        }
+        assert!(interleave.local_to_global_position(4, 0).is_err());
+
+        let split = StateShard::ByHeads {
+            world_size: 4,
+            segments: 32,
+        };
+        let mut covered = Vec::new();
+        for rank in 0..4 {
+            let range = split.head_segment_range(rank).unwrap();
+            assert_eq!(range.len(), 8);
+            covered.extend(range);
+        }
+        assert_eq!(covered, (0..32).collect::<Vec<_>>());
+        assert!(
+            StateShard::ByHeads {
+                world_size: 4,
+                segments: 30,
+            }
+            .validate()
+            .is_err()
+        );
+    }
+}

@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(cd "$ROOT/.." && pwd)"
+cd "$ROOT"
+
+rules=(
+  no-unsafe
+  no-cuda-dep
+  no-vericache-internals
+  no-hashmap-hashset
+  no-wall-clock
+  no-model-or-buffer-literals
+)
+
+# 1. Resolve workspace metadata strictly with --locked and auto-discover all pure-CPU makos crates
+#    (every workspace member under makos/ except explicitly non-CPU crates `makos-cuda` / `makos-serve`).
+metadata_json="$(cd "$REPO_ROOT" && cargo metadata --format-version 1 --locked)"
+
+mapfile -t discovered < <(
+  python3 - "$REPO_ROOT" 3<<<"$metadata_json" <<'PY'
+import json
+import os
+import pathlib
+import sys
+
+repo_root = pathlib.Path(sys.argv[1]).resolve()
+makos_root = (repo_root / "makos").resolve()
+non_cpu_packages = {"makos-cuda", "makos-serve"}
+
+with os.fdopen(3, "r", encoding="utf-8") as meta_fd:
+    metadata = json.load(meta_fd)
+
+workspace_members = set(metadata["workspace_members"])
+found = []
+for pkg in metadata["packages"]:
+    if pkg["id"] not in workspace_members:
+        continue
+    manifest_dir = pathlib.Path(pkg["manifest_path"]).resolve().parent
+    try:
+        rel = manifest_dir.relative_to(makos_root)
+    except ValueError:
+        continue
+    if pkg["name"] in non_cpu_packages:
+        continue
+    found.append((pkg["name"], rel.as_posix()))
+
+if not found:
+    print("MAKOS REDLINE AUDIT FAILED: no pure-CPU makos crates discovered", file=sys.stderr)
+    sys.exit(1)
+
+for name, rel in sorted(found):
+    print(f"{name}\t{rel}")
+PY
+)
+
+cpu_packages=()
+cpu_crates=()
+for entry in "${discovered[@]}"; do
+  IFS=$'\t' read -r pkg_name rel_dir <<<"$entry"
+  cpu_packages+=("$pkg_name")
+  cpu_crates+=("$rel_dir")
+done
+
+# 2. Run all ast-grep redline rules across every discovered pure-CPU makos crate.
+for rule in "${rules[@]}"; do
+  ast-grep scan -c sgconfig.yml -r "rules/${rule}.yml" "${cpu_crates[@]}"
+done
+
+# 3. Audit resolved Cargo dependency graph, active features, build scripts, every Cargo target
+#    entry file (`#![forbid(unsafe_code)]`), and crate-local `clippy.toml` invariants.
+python3 - "$REPO_ROOT" "${cpu_crates[@]}" -- "${cpu_packages[@]}" 3<<<"$metadata_json" <<'PY'
+import json
+import os
+import pathlib
+import re
+import sys
+
+argv = sys.argv[1:]
+repo_root = pathlib.Path(argv[0])
+sep = argv.index("--")
+crate_dirs = argv[1:sep]
+pkg_names = argv[sep + 1 :]
+
+with os.fdopen(3, "r", encoding="utf-8") as meta_fd:
+    metadata = json.load(meta_fd)
+failures = []
+
+forbidden_direct_deps = {
+    "vericache-core",
+    "vericache-transfer",
+    "vericache-transfer-core",
+    "vericache-kernel",
+    "vericache-foundation",
+    "makos-cuda",
+    "cudarc",
+    "cuda-sys",
+    "cublas-sys",
+    "nccl-sys",
+    "cupti-sys",
+}
+
+forbidden_transitive_cuda_crates = {
+    "makos-cuda",
+    "cudarc",
+    "cuda-sys",
+    "cublas-sys",
+    "nccl-sys",
+    "cupti-sys",
+}
+
+packages_by_name = {p["name"]: p for p in metadata["packages"]}
+packages_by_id = {p["id"]: p for p in metadata["packages"]}
+resolve_nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
+
+# Verify root workspace declares vericache with default-features = false.
+root_cargo = (repo_root / "Cargo.toml").read_text()
+if not re.search(r'vericache\s*=\s*\{[^}]*default-features\s*=\s*false', root_cargo, re.S):
+    failures.append("root Cargo.toml must declare `vericache` with `default-features = false`")
+
+for pkg_name in pkg_names:
+    pkg = packages_by_name.get(pkg_name)
+    if pkg is None:
+        failures.append(f"cargo metadata missing expected package `{pkg_name}`")
+        continue
+
+    # Check direct dependencies (catches `[dependencies.foo]`, renamed crates, etc.).
+    for dep in pkg["dependencies"]:
+        dep_name = dep["name"]
+        if dep_name in forbidden_direct_deps:
+            failures.append(f"{pkg_name}: forbidden direct dependency `{dep_name}`")
+        if dep_name == "vericache":
+            if dep.get("uses_default_features", True):
+                failures.append(
+                    f"{pkg_name}: `vericache` dependency must have `default-features = false`"
+                )
+            if "cuda" in dep.get("features", []):
+                failures.append(f"{pkg_name}: must not enable `vericache/cuda` feature")
+
+    # Check build scripts and `#![forbid(unsafe_code)]` on every Cargo target entry file
+    # (including custom `[[bin]]`, `[[test]]`, `[[bench]]`, or `[[example]]` paths).
+    for target in pkg["targets"]:
+        kinds = set(target.get("kind", []))
+        src_path = pathlib.Path(target["src_path"])
+        if "custom-build" in kinds:
+            failures.append(f"{pkg_name}: custom build script `{src_path}` is forbidden")
+            continue
+        if src_path.suffix == ".rs" and src_path.exists():
+            src_text = src_path.read_text(encoding="utf-8")
+            if not re.search(r"(?m)^\s*#!\[forbid\(unsafe_code\)\]\s*$", src_text):
+                failures.append(
+                    f"{src_path}: missing active `#![forbid(unsafe_code)]` crate attribute"
+                )
+
+    # Walk resolved transitive dependency closure for this pure-CPU package.
+    visited = set()
+    stack = [pkg["id"]]
+    while stack:
+        nid = stack.pop()
+        if nid in visited:
+            continue
+        visited.add(nid)
+        node = resolve_nodes.get(nid)
+        if node is None:
+            continue
+        cur_pkg = packages_by_id.get(nid)
+        if cur_pkg is not None:
+            cname = cur_pkg["name"]
+            if cname in forbidden_transitive_cuda_crates:
+                failures.append(f"{pkg_name}: forbidden transitive CUDA dependency `{cname}`")
+        for dep_edge in node.get("deps", []):
+            stack.append(dep_edge["pkg"])
+
+# Static directory-level manifest & clippy.toml invariants per pure-CPU crate.
+for crate in crate_dirs:
+    crate_dir = repo_root / "makos" / crate
+    if (crate_dir / "build.rs").exists():
+        failures.append(f"{crate_dir}/build.rs: build scripts are forbidden in pure-CPU crates")
+
+    clippy_toml = crate_dir / "clippy.toml"
+    if not clippy_toml.exists():
+        failures.append(f"{clippy_toml}: missing crate-local clippy.toml")
+    else:
+        clippy_text = clippy_toml.read_text(encoding="utf-8")
+        for banned in (
+            "std::collections::HashMap",
+            "std::collections::HashSet",
+            "std::hash::RandomState",
+            "std::time::SystemTime",
+            "std::time::Instant",
+        ):
+            if banned not in clippy_text:
+                failures.append(f"{clippy_toml}: missing disallowed-types entry for `{banned}`")
+
+if failures:
+    print("MAKOS REDLINE AUDIT FAILED:", file=sys.stderr)
+    for item in failures:
+        print(f"  - {item}", file=sys.stderr)
+    sys.exit(1)
+
+print(
+    f"makos redline audit OK: {len(crate_dirs)} pure-CPU crates verified via ast-grep and cargo metadata ({', '.join(pkg_names)})"
+)
+PY
+
+# 4. Verify per-package resolved feature trees (normal + dev + build) have ZERO `cuda` features enabled on VeriCache crates.
+for pkg in "${cpu_packages[@]}"; do
+  tree_out="$(cd "$REPO_ROOT" && cargo tree -p "$pkg" --edges normal,dev,build --format '{p} [{f}]')"
+  if printf '%s\n' "$tree_out" | grep -Eq 'vericache(-core|-transfer)? v[^[]+\[[^]]*\bcuda\b'; then
+    echo "MAKOS REDLINE AUDIT FAILED: package $pkg resolves a vericache crate with feature 'cuda'" >&2
+    exit 1
+  fi
+done

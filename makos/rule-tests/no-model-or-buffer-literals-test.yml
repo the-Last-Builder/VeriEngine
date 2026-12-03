@@ -1,0 +1,30 @@
+id: no-model-or-buffer-literals
+valid:
+  - |
+    pub enum InputRole { TokenIds }
+    fn ok() -> &'static str { "forward" }
+invalid:
+  - |
+    fn bad_buf() -> &'static str { "token_ids" }
+  - |
+    fn bad_raw_buf() -> &'static str { r"token_ids" }
+  - |
+    fn bad_byte_prog() -> &'static [u8] { b"prefill" }
+  - |
+    fn bad_prog() -> &'static str { "prefill" }
+  - |
+    fn bad_prog2() -> &'static str { "decode" }
+  - |
+    fn bad_prefixed() -> &'static str { "decode_step" }
+  - |
+    fn bad_upper_prog() -> &'static str { "PREFILL" }
+  - |
+    fn bad_title_prog() -> &'static str { "Decode" }
+  - |
+    fn bad_model() -> &'static str { "Qwen3-0.6B" }
+  - |
+    fn bad_raw_model() -> &'static str { r#"qwen"# }
+  - |
+    fn llama_helper() {}
+  - |
+    struct InklingConfig;
