@@ -1,0 +1,1275 @@
+//! Explicit single-GPU integration tests for `makos-cuda`.
+//!
+//! These tests NEVER skip silently when a GPU or `nvcc` is absent; run them only on a host
+//! with an allocated NVIDIA GPU (for example, via `script/vast` or `just makos-gpu-check`).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use makos_cuda::{
+    CudaContext, DeviceTensors, Engine, EngineConfig, RankAssignment, SafetensorsDir,
+    StatePoolCapacity, Tensors, sha256_hex, write_safetensors,
+};
+use makos_pool::CopyPlan;
+use makos_step::{
+    BatchRole, BufferDecl, BufferKind, CallArg, CallDecl, DType, ErrorCategory, ExternOp,
+    InputRole, LaunchArg, LaunchDecl, LaunchTarget, ModuleDecl, ModuleKind, OpDecl, OpImpl,
+    OpParam, OutputRole, PackField, PackStruct, ParamAccess, ParamKind, ProgramDecl, ProgramKind,
+    ScalarExpr, StateDecl, StateKind, StepBuilder, WeightBind, WhenRange,
+};
+
+const TEST_KERNELS_CU: &str = r#"
+#include <stdint.h>
+
+struct AddPack {
+    const float* a;
+    const float* b;
+    float* out;
+    uint32_t n;
+    uint32_t _pad;
+};
+
+extern "C" __global__ void scale_add_f32(
+    const float* x,
+    const float* w,
+    float* out,
+    uint32_t n,
+    float scale
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        out[i] = x[i] * scale + w[i];
+    }
+}
+
+extern "C" __global__ void pack_add_f32(AddPack p) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < p.n) {
+        p.out[i] = p.a[i] + p.b[i];
+    }
+}
+
+extern "C" __global__ void pack_add_alt_f32(AddPack p) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < p.n) {
+        float lhs = p.a[i];
+        float rhs = p.b[i];
+        p.out[i] = rhs + lhs;
+    }
+}
+
+extern "C" __global__ void fill_state_u32(
+    uint32_t* state_base,
+    const uint32_t* page_ids,
+    uint32_t words_per_page,
+    uint32_t val
+) {
+    uint32_t page = page_ids[0];
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < words_per_page) {
+        state_base[page * words_per_page + i] = val + i;
+    }
+}
+"#;
+
+fn work_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("makos-cuda-gpu-{}-{tag}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn compile_cubin_and_fatbin(dir: &Path, target_sm: &str) -> (PathBuf, String, PathBuf, String) {
+    let cu_path = dir.join("kernels.cu");
+    let cubin_path = dir.join("kernels.cubin");
+    let so_path = dir.join("libkernels.so");
+    fs::write(&cu_path, TEST_KERNELS_CU).expect("write kernels.cu");
+
+    let arch_flag = format!("-arch={target_sm}");
+    let out_cubin = Command::new("nvcc")
+        .args(["-cubin", &arch_flag, "-o"])
+        .arg(&cubin_path)
+        .arg(&cu_path)
+        .output()
+        .expect("nvcc must be installed to run GPU tests");
+    assert!(
+        out_cubin.status.success(),
+        "nvcc -cubin failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out_cubin.stdout),
+        String::from_utf8_lossy(&out_cubin.stderr)
+    );
+
+    let out_so = Command::new("nvcc")
+        .args(["-shared", "-Xcompiler", "-fPIC", &arch_flag, "-o"])
+        .arg(&so_path)
+        .arg(&cu_path)
+        .output()
+        .expect("nvcc -shared must succeed");
+    assert!(
+        out_so.status.success(),
+        "nvcc -shared failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out_so.stdout),
+        String::from_utf8_lossy(&out_so.stderr)
+    );
+
+    let cubin_sha = sha256_hex(&fs::read(&cubin_path).expect("read cubin"));
+    let so_sha = sha256_hex(&fs::read(&so_path).expect("read so"));
+    (cubin_path, cubin_sha, so_path, so_sha)
+}
+
+fn f32_to_bytes(vals: &[f32]) -> Vec<u8> {
+    vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect()
+}
+
+fn f32_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
+    vals.iter()
+        .flat_map(|&v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+        .collect()
+}
+
+fn bf16_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| {
+            let bits = u16::from_le_bytes(c);
+            f32::from_bits(u32::from(bits) << 16)
+        })
+        .collect()
+}
+
+#[test]
+fn cubin_and_fatbin_parity_plus_sha256_abi_and_sm_rejections() {
+    let ctx = CudaContext::new(0).expect("GPU 0 must be available for gpu_runtime tests");
+    let target_sm = ctx.sm_tag();
+    let dir = work_dir("cubin_fatbin_abi");
+    let (cubin_path, cubin_sha, so_path, so_sha) = compile_cubin_and_fatbin(&dir, &target_sm);
+
+    // Create safetensors checkpoint with weight vector `w` of 16 f32s.
+    let w_vals: Vec<f32> = (0..16).map(|i| (i as f32) * 0.25 + 1.0).collect();
+    let st_path = dir.join("model.safetensors");
+    let mut st_map = BTreeMap::new();
+    st_map.insert(
+        "w.vec".to_owned(),
+        (DType::F32, vec![16], f32_to_bytes(&w_vals)),
+    );
+    write_safetensors(&st_path, &st_map).expect("write safetensors");
+    let store = SafetensorsDir::open(&st_path).expect("open safetensors");
+
+    let build_graph = |mod_path: &Path,
+                       mod_sha: &str,
+                       mod_kind: ModuleKind,
+                       mod_sm: &str,
+                       n_dtype: DType,
+                       drop_last_arg: bool| {
+        let mut args = vec![
+            LaunchArg::Param {
+                name: "x".to_owned(),
+                byte_offset: ScalarExpr::constant(0),
+            },
+            LaunchArg::Param {
+                name: "w".to_owned(),
+                byte_offset: ScalarExpr::constant(0),
+            },
+            LaunchArg::Param {
+                name: "y".to_owned(),
+                byte_offset: ScalarExpr::constant(0),
+            },
+            LaunchArg::Scalar {
+                expr: ScalarExpr::var("elems"),
+                dtype: n_dtype,
+            },
+            LaunchArg::const_f32(2.5),
+        ];
+        if drop_last_arg {
+            args.pop();
+        }
+        StepBuilder::new()
+            .var("elems", 16)
+            .buffer(
+                "in_x",
+                BufferDecl {
+                    kind: BufferKind::Input { fill: None },
+                    dtype: DType::F32,
+                    size_bytes: ScalarExpr::mul_const(ScalarExpr::var("elems"), 4),
+                    export: false,
+                },
+            )
+            .buffer(
+                "w_bias",
+                BufferDecl {
+                    kind: BufferKind::Weight {
+                        bind: Some(WeightBind::Tensor {
+                            source_name: "w.vec".to_owned(),
+                            shard: None,
+                        }),
+                    },
+                    dtype: DType::F32,
+                    size_bytes: ScalarExpr::constant(64),
+                    export: false,
+                },
+            )
+            .buffer(
+                "out_y",
+                BufferDecl {
+                    kind: BufferKind::Output {
+                        role: Some(OutputRole::Logits),
+                    },
+                    dtype: DType::F32,
+                    size_bytes: ScalarExpr::mul_const(ScalarExpr::var("elems"), 4),
+                    export: false,
+                },
+            )
+            .module(
+                "m0",
+                ModuleDecl {
+                    sha256: mod_sha.to_owned(),
+                    source: mod_path.file_name().unwrap().to_string_lossy().into_owned(),
+                    kind: mod_kind,
+                    target_sm: mod_sm.to_owned(),
+                },
+            )
+            .op(
+                "scale_add",
+                OpDecl {
+                    params: vec![
+                        OpParam {
+                            name: "x".to_owned(),
+                            kind: ParamKind::Buffer { dtype: DType::F32 },
+                            access: ParamAccess::In,
+                        },
+                        OpParam {
+                            name: "w".to_owned(),
+                            kind: ParamKind::Buffer { dtype: DType::F32 },
+                            access: ParamAccess::In,
+                        },
+                        OpParam {
+                            name: "y".to_owned(),
+                            kind: ParamKind::Buffer { dtype: DType::F32 },
+                            access: ParamAccess::Out,
+                        },
+                    ],
+                    implementation: OpImpl {
+                        scratch: BTreeMap::new(),
+                        launches: vec![LaunchDecl {
+                            target: LaunchTarget::Kernel {
+                                module: "m0".to_owned(),
+                                entry: "scale_add_f32".to_owned(),
+                            },
+                            grid: [
+                                ScalarExpr::constant(1),
+                                ScalarExpr::constant(1),
+                                ScalarExpr::constant(1),
+                            ],
+                            block: [32, 1, 1],
+                            shared_mem: ScalarExpr::constant(0),
+                            cluster: None,
+                            pdl: false,
+                            when: None,
+                            args,
+                        }],
+                    },
+                },
+            )
+            .program(
+                "run",
+                ProgramDecl {
+                    kind: ProgramKind::Step {
+                        graph_capture: true,
+                        batch_role: Some(BatchRole {
+                            tokens_var: "elems".to_owned(),
+                            seqs_var: None,
+                        }),
+                    },
+                    calls: vec![CallDecl {
+                        op: "scale_add".to_owned(),
+                        args: BTreeMap::from([
+                            (
+                                "x".to_owned(),
+                                CallArg::Buffer {
+                                    name: "in_x".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
+                                },
+                            ),
+                            (
+                                "w".to_owned(),
+                                CallArg::Buffer {
+                                    name: "w_bias".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
+                                },
+                            ),
+                            (
+                                "y".to_owned(),
+                                CallArg::Buffer {
+                                    name: "out_y".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
+                                },
+                            ),
+                        ]),
+                        lane: 0,
+                        after: vec![],
+                    }],
+                },
+            )
+            .verify()
+            .expect("graph verifies")
+    };
+
+    let x_vals: Vec<f32> = (0..16).map(|i| (i as f32) * 0.5 - 3.0).collect();
+    let x_bytes = f32_to_bytes(&x_vals);
+    let vars = BTreeMap::from([("elems".to_owned(), 16u64)]);
+    let cfg = EngineConfig {
+        artifact_roots: vec![dir.clone()],
+        ranks: RankAssignment::single_gpu(),
+        eager_mode: false,
+    };
+
+    // 1. Bare .cubin execution.
+    let g_cubin = build_graph(
+        &cubin_path,
+        &cubin_sha,
+        ModuleKind::Cubin,
+        &target_sm,
+        DType::U32,
+        false,
+    );
+    let mut eng_cubin = Engine::load(
+        ctx.clone(),
+        g_cubin,
+        &StatePoolCapacity::default(),
+        &store,
+        cfg.clone(),
+    )
+    .expect("load cubin engine");
+    eng_cubin.write_input("in_x", &x_bytes).unwrap();
+    let prog = eng_cubin.program_handle("run").unwrap();
+    let pending = eng_cubin.enqueue(prog, &vars).unwrap();
+    eng_cubin.synchronize(pending).unwrap();
+    let mut out_cubin = vec![0u8; 64];
+    eng_cubin.read_output("out_y", &mut out_cubin).unwrap();
+
+    // 2. ELF .nv_fatbin (.so) execution -> must match .cubin byte-for-byte.
+    let g_so = build_graph(
+        &so_path,
+        &so_sha,
+        ModuleKind::NvFatbin,
+        &target_sm,
+        DType::U32,
+        false,
+    );
+    let mut eng_so = Engine::load(
+        ctx.clone(),
+        g_so,
+        &StatePoolCapacity::default(),
+        &store,
+        cfg.clone(),
+    )
+    .expect("load .nv_fatbin engine");
+    eng_so.write_input("in_x", &x_bytes).unwrap();
+    let prog_so = eng_so.program_handle("run").unwrap();
+    let pending_so = eng_so.enqueue(prog_so, &vars).unwrap();
+    eng_so.synchronize(pending_so).unwrap();
+    let mut out_so = vec![0u8; 64];
+    eng_so.read_output("out_y", &mut out_so).unwrap();
+
+    assert_eq!(
+        out_cubin, out_so,
+        "raw .cubin and ELF .nv_fatbin outputs must be byte-identical"
+    );
+    let got_f32 = bytes_to_f32(&out_cubin);
+    for i in 0..16 {
+        let expected = x_vals[i] * 2.5 + w_vals[i];
+        assert!((got_f32[i] - expected).abs() < 1e-6);
+    }
+
+    // 3. Flip 1 hex digit of sha256 -> must fail at load time with ErrorCategory::KernelArtifact.
+    let mut bad_sha = cubin_sha.clone();
+    bad_sha.replace_range(0..1, if cubin_sha.starts_with('0') { "1" } else { "0" });
+    let g_bad_sha = build_graph(
+        &cubin_path,
+        &bad_sha,
+        ModuleKind::Cubin,
+        &target_sm,
+        DType::U32,
+        false,
+    );
+    let err_sha = Engine::load(
+        ctx.clone(),
+        g_bad_sha,
+        &StatePoolCapacity::default(),
+        &store,
+        cfg.clone(),
+    )
+    .err()
+    .expect("corrupted sha256 must fail");
+    assert_eq!(err_sha.category, ErrorCategory::KernelArtifact);
+    assert!(err_sha.to_string().contains(&cubin_sha));
+
+    // 4. Tamper 1 parameter width (U64 = 8B vs kernel uint32_t = 4B) -> cuFuncGetParamInfo rejects.
+    let g_bad_width = build_graph(
+        &cubin_path,
+        &cubin_sha,
+        ModuleKind::Cubin,
+        &target_sm,
+        DType::U64,
+        false,
+    );
+    let err_width = Engine::load(
+        ctx.clone(),
+        g_bad_width,
+        &StatePoolCapacity::default(),
+        &store,
+        cfg.clone(),
+    )
+    .err()
+    .expect("wrong param width must fail");
+    assert_eq!(err_width.category, ErrorCategory::KernelArtifact);
+    assert!(err_width.to_string().contains("param[3]"));
+    assert!(err_width.to_string().contains("8 bytes"));
+    assert!(err_width.to_string().contains("4 bytes"));
+
+    // 5. Wrong parameter count (4 args vs 5 kernel params) -> cuFuncGetParamInfo rejects.
+    let g_bad_cnt = build_graph(
+        &cubin_path,
+        &cubin_sha,
+        ModuleKind::Cubin,
+        &target_sm,
+        DType::U32,
+        true,
+    );
+    let err_cnt = Engine::load(
+        ctx.clone(),
+        g_bad_cnt,
+        &StatePoolCapacity::default(),
+        &store,
+        cfg.clone(),
+    )
+    .err()
+    .expect("wrong param count must fail");
+    assert_eq!(err_cnt.category, ErrorCategory::KernelArtifact);
+    assert!(err_cnt.to_string().contains("4 parameters"));
+    assert!(err_cnt.to_string().contains("5 parameters"));
+
+    // 6. Incompatible target_sm (e.g., sm_100a on sm_120, or sm_86 on sm_90/sm_120) -> rejected.
+    let wrong_sm = if target_sm == "sm_100" {
+        "sm_86"
+    } else {
+        "sm_100a"
+    };
+    let g_bad_sm = build_graph(
+        &cubin_path,
+        &cubin_sha,
+        ModuleKind::Cubin,
+        wrong_sm,
+        DType::U32,
+        false,
+    );
+    let err_sm = Engine::load(ctx, g_bad_sm, &StatePoolCapacity::default(), &store, cfg)
+        .err()
+        .expect("incompatible target_sm must fail");
+    assert_eq!(err_sm.category, ErrorCategory::KernelArtifact);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn eager_vs_cuda_graph_single_and_dual_lane_with_cublaslt_f32_bf16_pack_and_when() {
+    let ctx = CudaContext::new(0).expect("GPU 0 must be available for gpu_runtime tests");
+    let target_sm = ctx.sm_tag();
+    let dir = work_dir("multilane_graph_cublaslt");
+    let (cubin_path, cubin_sha, _, _) = compile_cubin_and_fatbin(&dir, &target_sm);
+
+    // Two matrices W1[8, 8] and W2[8, 8] (F32) + BF16 matrix W_bf16[8, 8] in safetensors.
+    let w1: Vec<f32> = (0..64).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
+    let w2: Vec<f32> = (0..64).map(|i| ((i % 5) as f32 - 2.0) * 0.25).collect();
+    let w_bf16: Vec<f32> = (0..64).map(|i| ((i % 4) as f32 - 1.5) * 0.5).collect();
+    let st_path = dir.join("model.safetensors");
+    let mut st_map = BTreeMap::new();
+    st_map.insert("w1".to_owned(), (DType::F32, vec![8, 8], f32_to_bytes(&w1)));
+    st_map.insert("w2".to_owned(), (DType::F32, vec![8, 8], f32_to_bytes(&w2)));
+    st_map.insert(
+        "w_bf16".to_owned(),
+        (DType::BF16, vec![8, 8], f32_to_bf16_bytes(&w_bf16)),
+    );
+    write_safetensors(&st_path, &st_map).unwrap();
+    let store = SafetensorsDir::open(&st_path).unwrap();
+
+    // Build a graph executing two independent cuBLASLt GEMMs on lane 0 and lane 1 (or both on lane 0),
+    // joining into a `PackStruct` + `when`-tiled `pack_add` kernel on lane 0!
+    let make_graph = |second_lane: u32| {
+        let pack_args = vec![LaunchArg::Pack(PackStruct {
+            total_bytes: 32,
+            fields: vec![
+                PackField {
+                    byte_offset: 0,
+                    width_bytes: 8,
+                    value: Box::new(LaunchArg::Param {
+                        name: "a".to_owned(),
+                        byte_offset: ScalarExpr::constant(0),
+                    }),
+                },
+                PackField {
+                    byte_offset: 8,
+                    width_bytes: 8,
+                    value: Box::new(LaunchArg::Param {
+                        name: "b".to_owned(),
+                        byte_offset: ScalarExpr::constant(0),
+                    }),
+                },
+                PackField {
+                    byte_offset: 16,
+                    width_bytes: 8,
+                    value: Box::new(LaunchArg::Param {
+                        name: "out".to_owned(),
+                        byte_offset: ScalarExpr::constant(0),
+                    }),
+                },
+                PackField {
+                    byte_offset: 24,
+                    width_bytes: 4,
+                    value: Box::new(LaunchArg::scalar_u32(ScalarExpr::mul_const(
+                        ScalarExpr::var("rows"),
+                        8,
+                    ))),
+                },
+            ],
+        })];
+
+        StepBuilder::new()
+            .var("rows", 8)
+            .buffer(
+                "in_a",
+                BufferDecl {
+                    kind: BufferKind::Input { fill: None },
+                    dtype: DType::F32,
+                    size_bytes: ScalarExpr::mul_const(ScalarExpr::var("rows"), 32),
+                    export: false,
+                },
+            )
+            .buffer(
+                "in_bf16",
+                BufferDecl {
+                    kind: BufferKind::Input { fill: None },
+                    dtype: DType::BF16,
+                    size_bytes: ScalarExpr::mul_const(ScalarExpr::var("rows"), 16),
+                    export: false,
+                },
+            )
+            .buffer(
+                "w1",
+                BufferDecl {
+                    kind: BufferKind::Weight {
+                        bind: Some(WeightBind::Tensor {
+                            source_name: "w1".to_owned(),
+                            shard: None,
+                        }),
+                    },
+                    dtype: DType::F32,
+                    size_bytes: ScalarExpr::constant(256),
+                    export: false,
+                },
+            )
+            .buffer(
+                "w2",
+                BufferDecl {
+                    kind: BufferKind::Weight {
+                        bind: Some(WeightBind::Tensor {
+                            source_name: "w2".to_owned(),
+                            shard: None,
+                        }),
+                    },
+                    dtype: DType::F32,
+                    size_bytes: ScalarExpr::constant(256),
+                    export: false,
+                },
+            )
+            .buffer(
+                "w_bf16",
+                BufferDecl {
+                    kind: BufferKind::Weight {
+                        bind: Some(WeightBind::Tensor {
+                            source_name: "w_bf16".to_owned(),
+                            shard: None,
+                        }),
+                    },
+                    dtype: DType::BF16,
+                    size_bytes: ScalarExpr::constant(128),
+                    export: false,
+                },
+            )
+            .buffer(
+                "ws1",
+                BufferDecl {
+                    kind: BufferKind::Workspace,
+                    dtype: DType::F32,
+                    size_bytes: ScalarExpr::mul_const(ScalarExpr::var("rows"), 32),
+                    export: false,
+                },
+            )
+            .buffer(
+                "ws2",
+                BufferDecl {
+                    kind: BufferKind::Workspace,
+                    dtype: DType::F32,
+                    size_bytes: ScalarExpr::mul_const(ScalarExpr::var("rows"), 32),
+                    export: false,
+                },
+            )
+            .buffer(
+                "out_f32",
+                BufferDecl {
+                    kind: BufferKind::Output {
+                        role: Some(OutputRole::Logits),
+                    },
+                    dtype: DType::F32,
+                    size_bytes: ScalarExpr::mul_const(ScalarExpr::var("rows"), 32),
+                    export: false,
+                },
+            )
+            .buffer(
+                "out_bf16",
+                BufferDecl {
+                    kind: BufferKind::Output { role: None },
+                    dtype: DType::BF16,
+                    size_bytes: ScalarExpr::mul_const(ScalarExpr::var("rows"), 16),
+                    export: false,
+                },
+            )
+            .module(
+                "m0",
+                ModuleDecl {
+                    sha256: cubin_sha.clone(),
+                    source: cubin_path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                    kind: ModuleKind::Cubin,
+                    target_sm: target_sm.clone(),
+                },
+            )
+            .op(
+                "gemm_f32",
+                OpDecl {
+                    params: vec![
+                        OpParam {
+                            name: "x".to_owned(),
+                            kind: ParamKind::Buffer { dtype: DType::F32 },
+                            access: ParamAccess::In,
+                        },
+                        OpParam {
+                            name: "w".to_owned(),
+                            kind: ParamKind::Buffer { dtype: DType::F32 },
+                            access: ParamAccess::In,
+                        },
+                        OpParam {
+                            name: "y".to_owned(),
+                            kind: ParamKind::Buffer { dtype: DType::F32 },
+                            access: ParamAccess::Out,
+                        },
+                    ],
+                    implementation: OpImpl {
+                        scratch: BTreeMap::new(),
+                        launches: vec![LaunchDecl {
+                            target: LaunchTarget::Extern(ExternOp::CublasLtGemm {
+                                trans_a: false,
+                                trans_b: true,
+                                accumulate: false,
+                            }),
+                            grid: [
+                                ScalarExpr::constant(1),
+                                ScalarExpr::constant(1),
+                                ScalarExpr::constant(1),
+                            ],
+                            block: [1, 1, 1],
+                            shared_mem: ScalarExpr::constant(0),
+                            cluster: None,
+                            pdl: false,
+                            when: None,
+                            args: vec![
+                                LaunchArg::Param {
+                                    name: "x".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
+                                },
+                                LaunchArg::Param {
+                                    name: "w".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
+                                },
+                                LaunchArg::Param {
+                                    name: "y".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
+                                },
+                                LaunchArg::scalar_u32(ScalarExpr::var("rows")),
+                                LaunchArg::scalar_u32(ScalarExpr::constant(8)),
+                                LaunchArg::scalar_u32(ScalarExpr::constant(8)),
+                            ],
+                        }],
+                    },
+                },
+            )
+            .op(
+                "gemm_bf16",
+                OpDecl {
+                    params: vec![
+                        OpParam {
+                            name: "x".to_owned(),
+                            kind: ParamKind::Buffer { dtype: DType::BF16 },
+                            access: ParamAccess::In,
+                        },
+                        OpParam {
+                            name: "w".to_owned(),
+                            kind: ParamKind::Buffer { dtype: DType::BF16 },
+                            access: ParamAccess::In,
+                        },
+                        OpParam {
+                            name: "y".to_owned(),
+                            kind: ParamKind::Buffer { dtype: DType::BF16 },
+                            access: ParamAccess::Out,
+                        },
+                    ],
+                    implementation: OpImpl {
+                        scratch: BTreeMap::new(),
+                        launches: vec![LaunchDecl {
+                            target: LaunchTarget::Extern(ExternOp::CublasLtGemm {
+                                trans_a: false,
+                                trans_b: true,
+                                accumulate: false,
+                            }),
+                            grid: [
+                                ScalarExpr::constant(1),
+                                ScalarExpr::constant(1),
+                                ScalarExpr::constant(1),
+                            ],
+                            block: [1, 1, 1],
+                            shared_mem: ScalarExpr::constant(0),
+                            cluster: None,
+                            pdl: false,
+                            when: None,
+                            args: vec![
+                                LaunchArg::Param {
+                                    name: "x".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
+                                },
+                                LaunchArg::Param {
+                                    name: "w".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
+                                },
+                                LaunchArg::Param {
+                                    name: "y".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
+                                },
+                                LaunchArg::scalar_u32(ScalarExpr::var("rows")),
+                                LaunchArg::scalar_u32(ScalarExpr::constant(8)),
+                                LaunchArg::scalar_u32(ScalarExpr::constant(8)),
+                            ],
+                        }],
+                    },
+                },
+            )
+            .op(
+                "add_packed",
+                OpDecl {
+                    params: vec![
+                        OpParam {
+                            name: "a".to_owned(),
+                            kind: ParamKind::Buffer { dtype: DType::F32 },
+                            access: ParamAccess::In,
+                        },
+                        OpParam {
+                            name: "b".to_owned(),
+                            kind: ParamKind::Buffer { dtype: DType::F32 },
+                            access: ParamAccess::In,
+                        },
+                        OpParam {
+                            name: "out".to_owned(),
+                            kind: ParamKind::Buffer { dtype: DType::F32 },
+                            access: ParamAccess::Out,
+                        },
+                    ],
+                    implementation: OpImpl {
+                        scratch: BTreeMap::new(),
+                        launches: vec![
+                            LaunchDecl {
+                                target: LaunchTarget::Kernel {
+                                    module: "m0".to_owned(),
+                                    entry: "pack_add_f32".to_owned(),
+                                },
+                                grid: [
+                                    ScalarExpr::constant(1),
+                                    ScalarExpr::constant(1),
+                                    ScalarExpr::constant(1),
+                                ],
+                                block: [64, 1, 1],
+                                shared_mem: ScalarExpr::constant(0),
+                                cluster: None,
+                                pdl: false,
+                                when: Some(WhenRange {
+                                    var: "rows".to_owned(),
+                                    min: 1,
+                                    max: 3,
+                                }),
+                                args: pack_args.clone(),
+                            },
+                            LaunchDecl {
+                                target: LaunchTarget::Kernel {
+                                    module: "m0".to_owned(),
+                                    entry: "pack_add_alt_f32".to_owned(),
+                                },
+                                grid: [
+                                    ScalarExpr::constant(1),
+                                    ScalarExpr::constant(1),
+                                    ScalarExpr::constant(1),
+                                ],
+                                block: [64, 1, 1],
+                                shared_mem: ScalarExpr::constant(0),
+                                cluster: None,
+                                pdl: false,
+                                when: Some(WhenRange {
+                                    var: "rows".to_owned(),
+                                    min: 4,
+                                    max: 8,
+                                }),
+                                args: pack_args,
+                            },
+                        ],
+                    },
+                },
+            )
+            .program(
+                "run",
+                ProgramDecl {
+                    kind: ProgramKind::Step {
+                        graph_capture: true,
+                        batch_role: Some(BatchRole {
+                            tokens_var: "rows".to_owned(),
+                            seqs_var: None,
+                        }),
+                    },
+                    calls: vec![
+                        CallDecl {
+                            op: "gemm_f32".to_owned(),
+                            args: BTreeMap::from([
+                                (
+                                    "x".to_owned(),
+                                    CallArg::Buffer {
+                                        name: "in_a".to_owned(),
+                                        byte_offset: ScalarExpr::constant(0),
+                                    },
+                                ),
+                                (
+                                    "w".to_owned(),
+                                    CallArg::Buffer {
+                                        name: "w1".to_owned(),
+                                        byte_offset: ScalarExpr::constant(0),
+                                    },
+                                ),
+                                (
+                                    "y".to_owned(),
+                                    CallArg::Buffer {
+                                        name: "ws1".to_owned(),
+                                        byte_offset: ScalarExpr::constant(0),
+                                    },
+                                ),
+                            ]),
+                            lane: 0,
+                            after: vec![],
+                        },
+                        CallDecl {
+                            op: "gemm_f32".to_owned(),
+                            args: BTreeMap::from([
+                                (
+                                    "x".to_owned(),
+                                    CallArg::Buffer {
+                                        name: "in_a".to_owned(),
+                                        byte_offset: ScalarExpr::constant(0),
+                                    },
+                                ),
+                                (
+                                    "w".to_owned(),
+                                    CallArg::Buffer {
+                                        name: "w2".to_owned(),
+                                        byte_offset: ScalarExpr::constant(0),
+                                    },
+                                ),
+                                (
+                                    "y".to_owned(),
+                                    CallArg::Buffer {
+                                        name: "ws2".to_owned(),
+                                        byte_offset: ScalarExpr::constant(0),
+                                    },
+                                ),
+                            ]),
+                            lane: second_lane,
+                            after: vec![],
+                        },
+                        CallDecl {
+                            op: "add_packed".to_owned(),
+                            args: BTreeMap::from([
+                                (
+                                    "a".to_owned(),
+                                    CallArg::Buffer {
+                                        name: "ws1".to_owned(),
+                                        byte_offset: ScalarExpr::constant(0),
+                                    },
+                                ),
+                                (
+                                    "b".to_owned(),
+                                    CallArg::Buffer {
+                                        name: "ws2".to_owned(),
+                                        byte_offset: ScalarExpr::constant(0),
+                                    },
+                                ),
+                                (
+                                    "out".to_owned(),
+                                    CallArg::Buffer {
+                                        name: "out_f32".to_owned(),
+                                        byte_offset: ScalarExpr::constant(0),
+                                    },
+                                ),
+                            ]),
+                            lane: 0,
+                            after: vec![0, 1],
+                        },
+                        CallDecl {
+                            op: "gemm_bf16".to_owned(),
+                            args: BTreeMap::from([
+                                (
+                                    "x".to_owned(),
+                                    CallArg::Buffer {
+                                        name: "in_bf16".to_owned(),
+                                        byte_offset: ScalarExpr::constant(0),
+                                    },
+                                ),
+                                (
+                                    "w".to_owned(),
+                                    CallArg::Buffer {
+                                        name: "w_bf16".to_owned(),
+                                        byte_offset: ScalarExpr::constant(0),
+                                    },
+                                ),
+                                (
+                                    "y".to_owned(),
+                                    CallArg::Buffer {
+                                        name: "out_bf16".to_owned(),
+                                        byte_offset: ScalarExpr::constant(0),
+                                    },
+                                ),
+                            ]),
+                            lane: second_lane,
+                            after: vec![2],
+                        },
+                    ],
+                },
+            )
+            .verify()
+            .expect("multilane graph verifies")
+    };
+
+    for rows in [2usize, 5usize] {
+        let x: Vec<f32> = (0..rows * 8)
+            .map(|i| ((i % 9) as f32 - 4.0) * 0.5)
+            .collect();
+        let x_bytes = f32_to_bytes(&x);
+        let x_bf16_bytes = f32_to_bf16_bytes(&x);
+        let vars = BTreeMap::from([("rows".to_owned(), rows as u64)]);
+
+        let mut results: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for second_lane in [0u32, 1u32] {
+            for eager in [true, false] {
+                let mut eng = Engine::load(
+                    ctx.clone(),
+                    make_graph(second_lane),
+                    &StatePoolCapacity::default(),
+                    &store,
+                    EngineConfig {
+                        artifact_roots: vec![dir.clone()],
+                        ranks: RankAssignment::single_gpu(),
+                        eager_mode: eager,
+                    },
+                )
+                .expect("load multilane engine");
+
+                let prog = eng.program_handle("run").unwrap();
+                eng.write_input("in_a", &x_bytes).unwrap();
+                eng.write_input("in_bf16", &x_bf16_bytes).unwrap();
+                let pending = eng.enqueue(prog, &vars).unwrap();
+                eng.synchronize(pending).unwrap();
+
+                if !eager {
+                    assert_eq!(eng.captured_graph_count(), 1);
+                    // Replay cached CUDA Graph a second time to verify graph bucket reuse.
+                    let pending2 = eng.enqueue(prog, &vars).unwrap();
+                    eng.synchronize(pending2).unwrap();
+                    assert_eq!(eng.captured_graph_count(), 1);
+                }
+
+                let mut out_f32 = vec![0u8; rows * 32];
+                let mut out_bf16 = vec![0u8; rows * 16];
+                eng.read_output("out_f32", &mut out_f32).unwrap();
+                eng.read_output("out_bf16", &mut out_bf16).unwrap();
+                results.push((out_f32, out_bf16));
+            }
+        }
+
+        // All 4 combinations (eager/graph x 1-lane/2-lane) must be byte-identical!
+        for combo in &results[1..] {
+            assert_eq!(
+                combo.0, results[0].0,
+                "F32 mismatch across eager/graph x lane combos (rows={rows})"
+            );
+            assert_eq!(
+                combo.1, results[0].1,
+                "BF16 mismatch across eager/graph x lane combos (rows={rows})"
+            );
+        }
+
+        // Check numerical accuracy against exact CPU matmul!
+        let got_f32 = bytes_to_f32(&results[0].0);
+        let got_bf16 = bf16_bytes_to_f32(&results[0].1);
+        for r in 0..rows {
+            for c in 0..8 {
+                let mut acc1 = 0.0f32;
+                let mut acc2 = 0.0f32;
+                let mut acc_bf = 0.0f32;
+                for k in 0..8 {
+                    acc1 += x[r * 8 + k] * w1[c * 8 + k];
+                    acc2 += x[r * 8 + k] * w2[c * 8 + k];
+                    acc_bf += x[r * 8 + k] * w_bf16[c * 8 + k];
+                }
+                assert!((got_f32[r * 8 + c] - (acc1 + acc2)).abs() < 1e-5);
+                assert!((got_bf16[r * 8 + c] - acc_bf).abs() < 0.05);
+            }
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vmm_copy_plan_and_device_tensors_in_place_weight_refresh() {
+    let ctx = CudaContext::new(0).expect("GPU 0 must be available for gpu_runtime tests");
+    let target_sm = ctx.sm_tag();
+    let dir = work_dir("vmm_refresh");
+    let (cubin_path, cubin_sha, _, _) = compile_cubin_and_fatbin(&dir, &target_sm);
+
+    let mut dev_tensors = DeviceTensors::new(ctx.clone());
+    dev_tensors
+        .insert_from_host("w.vec", DType::F32, vec![8], &f32_to_bytes(&[1.0; 8]))
+        .unwrap();
+    assert_eq!(dev_tensors.bytes_read_from_disk(), 0);
+
+    let graph = StepBuilder::new()
+        .var("n", 8)
+        .buffer(
+            "page_ids",
+            BufferDecl {
+                kind: BufferKind::Input {
+                    fill: Some(InputRole::PageTable {
+                        state: "kv_pool".to_owned(),
+                    }),
+                },
+                dtype: DType::U32,
+                size_bytes: ScalarExpr::constant(4),
+                export: false,
+            },
+        )
+        .buffer(
+            "w_vec",
+            BufferDecl {
+                kind: BufferKind::Weight {
+                    bind: Some(WeightBind::Tensor {
+                        source_name: "w.vec".to_owned(),
+                        shard: None,
+                    }),
+                },
+                dtype: DType::F32,
+                size_bytes: ScalarExpr::constant(32),
+                export: false,
+            },
+        )
+        .state(
+            "kv_pool",
+            StateDecl {
+                kind: StateKind::Paged {
+                    bytes_per_token: 16,
+                    tokens_per_page: 4,
+                },
+                export: false,
+                shard: None,
+            },
+        )
+        .module(
+            "m0",
+            ModuleDecl {
+                sha256: cubin_sha,
+                source: cubin_path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                kind: ModuleKind::Cubin,
+                target_sm,
+            },
+        )
+        .op(
+            "fill_page",
+            OpDecl {
+                params: vec![
+                    OpParam {
+                        name: "st".to_owned(),
+                        kind: ParamKind::State,
+                        access: ParamAccess::InOut,
+                    },
+                    OpParam {
+                        name: "pt".to_owned(),
+                        kind: ParamKind::Buffer { dtype: DType::U32 },
+                        access: ParamAccess::In,
+                    },
+                ],
+                implementation: OpImpl {
+                    scratch: BTreeMap::new(),
+                    launches: vec![LaunchDecl {
+                        target: LaunchTarget::Kernel {
+                            module: "m0".to_owned(),
+                            entry: "fill_state_u32".to_owned(),
+                        },
+                        grid: [
+                            ScalarExpr::constant(1),
+                            ScalarExpr::constant(1),
+                            ScalarExpr::constant(1),
+                        ],
+                        block: [32, 1, 1],
+                        shared_mem: ScalarExpr::constant(0),
+                        cluster: None,
+                        pdl: false,
+                        when: None,
+                        args: vec![
+                            LaunchArg::Param {
+                                name: "st".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                            LaunchArg::Param {
+                                name: "pt".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                            LaunchArg::scalar_u32(ScalarExpr::constant(16)),
+                            LaunchArg::scalar_u32(ScalarExpr::constant(42)),
+                        ],
+                    }],
+                },
+            },
+        )
+        .program(
+            "fill",
+            ProgramDecl {
+                kind: ProgramKind::Step {
+                    graph_capture: true,
+                    batch_role: Some(BatchRole {
+                        tokens_var: "n".to_owned(),
+                        seqs_var: None,
+                    }),
+                },
+                calls: vec![CallDecl {
+                    op: "fill_page".to_owned(),
+                    args: BTreeMap::from([
+                        (
+                            "st".to_owned(),
+                            CallArg::State {
+                                name: "kv_pool".to_owned(),
+                            },
+                        ),
+                        (
+                            "pt".to_owned(),
+                            CallArg::Buffer {
+                                name: "page_ids".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                        ),
+                    ]),
+                    lane: 0,
+                    after: vec![],
+                }],
+            },
+        )
+        .verify()
+        .unwrap();
+
+    let mut eng = Engine::load(
+        ctx.clone(),
+        graph,
+        &StatePoolCapacity::new(4, 0),
+        &dev_tensors,
+        EngineConfig {
+            artifact_roots: vec![dir.clone()],
+            ranks: RankAssignment::single_gpu(),
+            eager_mode: false,
+        },
+    )
+    .unwrap();
+
+    let orig_w_ptr = eng.resident().weight_device_ptrs()["w_vec"];
+    let orig_st_ptr = eng.resident().state_device_ptrs()["kv_pool"];
+    assert_ne!(orig_w_ptr, 0);
+    assert_ne!(orig_st_ptr, 0);
+
+    // Fill page 1 via kernel, then D2D copy page 1 -> page 3 via CopyPlan.
+    eng.write_input("page_ids", &1u32.to_le_bytes()).unwrap();
+    let prog = eng.program_handle("fill").unwrap();
+    let pending = eng
+        .enqueue(prog, &BTreeMap::from([("n".to_owned(), 1u64)]))
+        .unwrap();
+    eng.synchronize(pending).unwrap();
+
+    let plan = CopyPlan {
+        page_copies: vec![(1, 3)],
+        slot_copy: None,
+        zero_slots: vec![],
+    };
+    eng.resident().apply_copy_plan(&plan).unwrap();
+    let p1 = eng
+        .resident()
+        .state("kv_pool")
+        .unwrap()
+        .read_page_to_host(1)
+        .unwrap();
+    let p3 = eng
+        .resident()
+        .state("kv_pool")
+        .unwrap()
+        .read_page_to_host(3)
+        .unwrap();
+    assert_eq!(p1, p3);
+    assert_eq!(u32::from_le_bytes([p3[0], p3[1], p3[2], p3[3]]), 42);
+
+    // In-place weight refresh from DeviceTensors preserves device address & updates bytes.
+    let mut updated = DeviceTensors::new(ctx);
+    updated
+        .insert_from_host("w.vec", DType::F32, vec![8], &f32_to_bytes(&[7.5; 8]))
+        .unwrap();
+    eng.resident_mut()
+        .refresh_weights_in_place(&updated, &RankAssignment::single_gpu())
+        .unwrap();
+    assert_eq!(eng.resident().weight_device_ptrs()["w_vec"], orig_w_ptr);
+    let mut w_host = vec![0u8; 32];
+    eng.resident()
+        .weight("w_vec")
+        .unwrap()
+        .buffer
+        .copy_to_host(0, &mut w_host)
+        .unwrap();
+    assert_eq!(bytes_to_f32(&w_host), vec![7.5; 8]);
+
+    let _ = fs::remove_dir_all(&dir);
+}

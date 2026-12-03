@@ -287,8 +287,36 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 name = "makos-contract"
 version = "0.1.0"
 dependencies = [
+ "makos-pool",
  "makos-step",
  "serde",
+]
+
+[[package]]
+name = "makos-cuda"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "makos-pool",
+ "makos-step",
+ "serde",
+ "serde_json",
+ "sha2",
+ "vericache",
+]
+
+[[package]]
+name = "makos-model-package-template"
+version = "0.1.0"
+dependencies = [
+ "makos-contract",
+ "makos-cuda",
+ "makos-pool",
+ "makos-step",
+ "serde",
+ "serde_json",
+ "sha2",
+ "vericache",
 ]
 
 [[package]]

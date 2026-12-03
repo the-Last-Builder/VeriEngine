@@ -568,18 +568,37 @@ pub struct ScratchDecl {
 /// Built-in external library operations with no stable bare-cubin ABI.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExternOp {
-    CublasLtGemm,
-    NcclAllReduce { group: String },
-    NcclAllGather { group: String },
-    NcclReduceScatter { group: String },
-    NcclAllToAll { group: String },
+    /// Row-major matrix multiply `D = op(A) @ op(B)` (plus `D` when `accumulate` is `true`).
+    ///
+    /// Launch arguments must follow the exact 6-argument contract `[A, B, D, m, n, k]`:
+    /// - `A`: `[m, k]` when `!trans_a` else `[k, m]` (`F32`/`F16`/`BF16`)
+    /// - `B`: `[k, n]` when `!trans_b` else `[n, k]` (same dtype as `A`)
+    /// - `D`: `[m, n]` (same dtype as `A` or `F32`; `InOut` required when `accumulate`)
+    /// - `m`, `n`, `k`: positive integer dimensions
+    CublasLtGemm {
+        trans_a: bool,
+        trans_b: bool,
+        accumulate: bool,
+    },
+    NcclAllReduce {
+        group: String,
+    },
+    NcclAllGather {
+        group: String,
+    },
+    NcclReduceScatter {
+        group: String,
+    },
+    NcclAllToAll {
+        group: String,
+    },
 }
 
 impl ExternOp {
     /// Returns the topology group name if this external op is a cross-GPU collective.
     pub fn collective_group(&self) -> Option<&str> {
         match self {
-            ExternOp::CublasLtGemm => None,
+            ExternOp::CublasLtGemm { .. } => None,
             ExternOp::NcclAllReduce { group }
             | ExternOp::NcclAllGather { group }
             | ExternOp::NcclReduceScatter { group }
@@ -659,9 +678,46 @@ pub enum LaunchArg {
         name: String,
         byte_offset: ScalarExpr,
     },
-    Scalar(ScalarExpr),
+    Scalar {
+        expr: ScalarExpr,
+        dtype: DType,
+    },
     Pack(PackStruct),
     TensorMap(TensorMapDecl),
+}
+
+impl LaunchArg {
+    /// Convenience constructor for a 32-bit unsigned scalar launch argument.
+    pub fn scalar_u32(expr: ScalarExpr) -> Self {
+        Self::Scalar {
+            expr,
+            dtype: DType::U32,
+        }
+    }
+
+    /// Convenience constructor for a 32-bit signed scalar launch argument.
+    pub fn scalar_i32(expr: ScalarExpr) -> Self {
+        Self::Scalar {
+            expr,
+            dtype: DType::I32,
+        }
+    }
+
+    /// Convenience constructor for a 64-bit unsigned scalar launch argument.
+    pub fn scalar_u64(expr: ScalarExpr) -> Self {
+        Self::Scalar {
+            expr,
+            dtype: DType::U64,
+        }
+    }
+
+    /// Convenience constructor for a constant IEEE-754 `f32` scalar launch argument.
+    pub fn const_f32(value: f32) -> Self {
+        Self::Scalar {
+            expr: ScalarExpr::Const(u64::from(value.to_bits())),
+            dtype: DType::F32,
+        }
+    }
 }
 
 /// Single GPU launch inside an `OpImpl`.

@@ -12,6 +12,8 @@ members = [
     "makos/pool",
     "makos/step",
     "makos/contract",
+    "makos/cuda",
+    "templates/model-package",
 ]
 # Keep the verified core fast to check by default; use --workspace for edge crates.
 default-members = [
@@ -36,6 +38,8 @@ vericache = { path = "vericache/api", default-features = false }
 makos-pool = { path = "makos/pool" }
 makos-step = { path = "makos/step" }
 makos-contract = { path = "makos/contract" }
+makos-cuda = { path = "makos/cuda" }
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

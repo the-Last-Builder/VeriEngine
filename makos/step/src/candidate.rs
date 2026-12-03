@@ -514,7 +514,7 @@ fn rewrite_launch_arg_scratches(args: &mut [LaunchArg], renames: &BTreeMap<Strin
                     );
                 }
             }
-            LaunchArg::Param { .. } | LaunchArg::Scalar(_) => {}
+            LaunchArg::Param { .. } | LaunchArg::Scalar { .. } => {}
         }
     }
 }
@@ -739,7 +739,7 @@ fn collect_launch_arg_vars(args: &[LaunchArg], out: &mut BTreeSet<String>) {
             LaunchArg::Param { byte_offset, .. } | LaunchArg::Scratch { byte_offset, .. } => {
                 byte_offset.collect_vars(out);
             }
-            LaunchArg::Scalar(expr) => expr.collect_vars(out),
+            LaunchArg::Scalar { expr, .. } => expr.collect_vars(out),
             LaunchArg::Pack(pack) => {
                 for field in &pack.fields {
                     collect_launch_arg_vars(std::slice::from_ref(field.value.as_ref()), out);

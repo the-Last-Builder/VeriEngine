@@ -23,4 +23,7 @@ pub use ir::{
     StepGraph, SwizzleMode, TensorMapBase, TensorMapDecl, TopologyDecl, VarDecl, VerifyErrors,
     WeightBind, WeightShard, WhenRange,
 };
-pub use verify::{VerifiedStepGraph, verify};
+pub use verify::{
+    VerifiedStepGraph, parse_target_sm, target_sm_compatible_with_device,
+    tensormap_footprint_bytes, verify,
+};

@@ -1,0 +1,14 @@
+[package]
+name = "makos-cuda"
+version.workspace = true
+edition.workspace = true
+description = "Runtime-dlopen NVIDIA CUDA device runtime for VerifiedStepGraph execution, VMM state pools, weight loading, and VeriCache transfers."
+
+[dependencies]
+libc.workspace = true
+makos-pool.workspace = true
+makos-step.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+vericache = { workspace = true, features = ["rdma"] }

@@ -1,0 +1,837 @@
+//! RAII GPU device memory, permanent fixed-address CUDA VMM state pools,
+//! NUMA-bound pinned host buffers, streams, and events.
+
+use std::ffi::c_void;
+use std::sync::Arc;
+
+use makos_pool::CopyPlan;
+use makos_step::StateKind;
+
+use crate::error::CudaError;
+use crate::sys::{
+    CU_EVENT_DISABLE_TIMING, CU_MEM_ACCESS_FLAGS_PROT_READWRITE, CU_MEM_ALLOC_GRANULARITY_MINIMUM,
+    CU_MEM_LOCATION_TYPE_DEVICE, CU_MEMHOSTALLOC_PORTABLE, CU_STREAM_NON_BLOCKING, CUdeviceptr,
+    CUevent, CUmemAccessDesc, CUmemAllocationProp, CUmemGenericAllocationHandle, CUmemLocation,
+    CUstream, CudaContext,
+};
+
+// Linux `mbind` constants for best-effort local-NUMA pinned staging binding.
+const MPOL_PREFERRED: libc::c_int = 1;
+
+// ============================================================================
+// Streams & Events
+// ============================================================================
+
+/// Non-blocking CUDA stream owned by a [`CudaContext`].
+pub struct CudaStream {
+    ctx: Arc<CudaContext>,
+    raw: CUstream,
+}
+
+// SAFETY: `CUstream` handles may be transferred across threads; synchronization is explicitly
+// coordinated by the caller via events and `synchronize()`.
+unsafe impl Send for CudaStream {}
+
+impl CudaStream {
+    /// Creates a new `CU_STREAM_NON_BLOCKING` stream on `ctx`.
+    pub fn new(ctx: Arc<CudaContext>) -> Result<Self, CudaError> {
+        ctx.bind_current()?;
+        let mut raw: CUstream = std::ptr::null_mut();
+        // SAFETY: `raw` is a valid aligned out-pointer and `ctx` is current on this thread.
+        let rc = unsafe { (ctx.driver().cuStreamCreate)(&mut raw, CU_STREAM_NON_BLOCKING) };
+        ctx.driver().check(rc, "cuStreamCreate")?;
+        Ok(Self { ctx, raw })
+    }
+
+    /// Raw CUDA driver stream handle.
+    pub fn raw(&self) -> CUstream {
+        self.raw
+    }
+
+    /// Blocks the calling thread until all enqueued operations on this stream complete.
+    pub fn synchronize(&self) -> Result<(), CudaError> {
+        self.ctx.bind_current()?;
+        // SAFETY: `self.raw` is a valid non-null stream owned by `self`.
+        let rc = unsafe { (self.ctx.driver().cuStreamSynchronize)(self.raw) };
+        self.ctx.driver().check(rc, "cuStreamSynchronize")
+    }
+
+    /// Enqueues a stream-side wait on `event` without blocking the host thread.
+    pub fn wait_event(&self, event: &CudaEvent) -> Result<(), CudaError> {
+        self.ctx.bind_current()?;
+        // SAFETY: Both `self.raw` and `event.raw` are valid live CUDA handles on the same context.
+        let rc = unsafe { (self.ctx.driver().cuStreamWaitEvent)(self.raw, event.raw, 0) };
+        self.ctx.driver().check(rc, "cuStreamWaitEvent")
+    }
+}
+
+impl Drop for CudaStream {
+    fn drop(&mut self) {
+        if self.ctx.bind_current().is_ok() {
+            // SAFETY: `self.raw` was created by `cuStreamCreate` and is destroyed exactly once here.
+            unsafe {
+                let _ = (self.ctx.driver().cuStreamDestroy)(self.raw);
+            }
+        }
+    }
+}
+
+/// Lightweight CUDA event (`CU_EVENT_DISABLE_TIMING`) for cross-lane ordering and async sync.
+pub struct CudaEvent {
+    ctx: Arc<CudaContext>,
+    raw: CUevent,
+}
+
+// SAFETY: `CUevent` handles can be transferred across threads safely.
+unsafe impl Send for CudaEvent {}
+
+impl CudaEvent {
+    /// Creates a new lightweight event with timing disabled.
+    pub fn new(ctx: Arc<CudaContext>) -> Result<Self, CudaError> {
+        ctx.bind_current()?;
+        let mut raw: CUevent = std::ptr::null_mut();
+        // SAFETY: `raw` is a valid stack out-pointer and `ctx` is current.
+        let rc = unsafe { (ctx.driver().cuEventCreate)(&mut raw, CU_EVENT_DISABLE_TIMING) };
+        ctx.driver().check(rc, "cuEventCreate")?;
+        Ok(Self { ctx, raw })
+    }
+
+    /// Raw CUDA driver event handle.
+    pub fn raw(&self) -> CUevent {
+        self.raw
+    }
+
+    /// Records this event onto `stream`.
+    pub fn record(&self, stream: &CudaStream) -> Result<(), CudaError> {
+        self.ctx.bind_current()?;
+        // SAFETY: `self.raw` and `stream.raw` are valid live CUDA handles on `self.ctx`.
+        let rc = unsafe { (self.ctx.driver().cuEventRecord)(self.raw, stream.raw) };
+        self.ctx.driver().check(rc, "cuEventRecord")
+    }
+
+    /// Blocks the calling thread until this event completes on the GPU.
+    pub fn synchronize(&self) -> Result<(), CudaError> {
+        self.ctx.bind_current()?;
+        // SAFETY: `self.raw` is a valid live CUDA event owned by `self`.
+        let rc = unsafe { (self.ctx.driver().cuEventSynchronize)(self.raw) };
+        self.ctx.driver().check(rc, "cuEventSynchronize")
+    }
+}
+
+impl Drop for CudaEvent {
+    fn drop(&mut self) {
+        if self.ctx.bind_current().is_ok() {
+            // SAFETY: `self.raw` was created by `cuEventCreate` and is destroyed exactly once here.
+            unsafe {
+                let _ = (self.ctx.driver().cuEventDestroy)(self.raw);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Standard Device Buffer (`cuMemAlloc_v2`)
+// ============================================================================
+
+/// RAII fixed-size GPU device memory allocation (`cuMemAlloc_v2` / `cuMemFree_v2`).
+pub struct DeviceBuffer {
+    ctx: Arc<CudaContext>,
+    ptr: CUdeviceptr,
+    size_bytes: usize,
+}
+
+// SAFETY: `CUdeviceptr` is an opaque 64-bit GPU virtual address valid across threads bound to `ctx`.
+unsafe impl Send for DeviceBuffer {}
+// SAFETY: Shared references only inspect immutable address/size metadata or issue driver API calls.
+unsafe impl Sync for DeviceBuffer {}
+
+impl DeviceBuffer {
+    /// Allocates `size_bytes` bytes (`>= 1`) of zero-initialized device memory on `ctx`.
+    pub fn alloc_zeroed(ctx: Arc<CudaContext>, size_bytes: usize) -> Result<Self, CudaError> {
+        if size_bytes == 0 {
+            return Err(CudaError::caller_api(
+                "DeviceBuffer::alloc_zeroed",
+                "size_bytes >= 1",
+                "0",
+                "device buffer allocation size must be positive",
+            ));
+        }
+        ctx.bind_current()?;
+        let mut ptr: CUdeviceptr = 0;
+        // SAFETY: `ptr` is a valid aligned out-pointer and `size_bytes >= 1`.
+        let rc = unsafe { (ctx.driver().cuMemAlloc)(&mut ptr, size_bytes) };
+        ctx.driver()
+            .check(rc, &format!("cuMemAlloc({size_bytes} bytes)"))?;
+        // SAFETY: `ptr` is a freshly allocated valid device range of `size_bytes` bytes.
+        let rc =
+            unsafe { (ctx.driver().cuMemsetD8Async)(ptr, 0, size_bytes, std::ptr::null_mut()) };
+        if let Err(err) = ctx
+            .driver()
+            .check(rc, "cuMemsetD8Async(DeviceBuffer::alloc_zeroed)")
+        {
+            // SAFETY: Free the allocation we just created before propagating error.
+            unsafe {
+                let _ = (ctx.driver().cuMemFree)(ptr);
+            }
+            return Err(err);
+        }
+        // SAFETY: Synchronize default stream so zero-initialization completes before caller use.
+        let rc = unsafe { (ctx.driver().cuCtxSynchronize)() };
+        if let Err(err) = ctx
+            .driver()
+            .check(rc, "cuCtxSynchronize(DeviceBuffer::alloc_zeroed)")
+        {
+            // SAFETY: Free allocation on error.
+            unsafe {
+                let _ = (ctx.driver().cuMemFree)(ptr);
+            }
+            return Err(err);
+        }
+        Ok(Self {
+            ctx,
+            ptr,
+            size_bytes,
+        })
+    }
+
+    /// Permanent GPU device virtual address of this allocation.
+    pub fn device_ptr(&self) -> u64 {
+        self.ptr
+    }
+
+    /// Allocated capacity in bytes.
+    pub fn size_bytes(&self) -> usize {
+        self.size_bytes
+    }
+
+    /// Synchronously uploads `src` bytes into `[byte_offset..byte_offset + src.len())`.
+    pub fn copy_from_host(&self, byte_offset: usize, src: &[u8]) -> Result<(), CudaError> {
+        let end = byte_offset.checked_add(src.len()).ok_or_else(|| {
+            CudaError::caller_api(
+                "DeviceBuffer::copy_from_host",
+                "in-bounds offset",
+                "overflow",
+                "offset overflow",
+            )
+        })?;
+        if end > self.size_bytes {
+            return Err(CudaError::caller_api(
+                "DeviceBuffer::copy_from_host",
+                format!("<= {} bytes", self.size_bytes),
+                format!("{byte_offset} + {} bytes", src.len()),
+                "host-to-device copy exceeds device buffer capacity",
+            ));
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        self.ctx.bind_current()?;
+        // SAFETY: `self.ptr + byte_offset` is within `[self.ptr, self.ptr + self.size_bytes)`
+        // and `src` is a valid readable slice of `src.len()` bytes.
+        let rc = unsafe {
+            (self.ctx.driver().cuMemcpyHtoD)(
+                self.ptr + byte_offset as u64,
+                src.as_ptr() as *const c_void,
+                src.len(),
+            )
+        };
+        self.ctx.driver().check(rc, "cuMemcpyHtoD")
+    }
+
+    /// Synchronously downloads `[byte_offset..byte_offset + dst.len())` into `dst`.
+    pub fn copy_to_host(&self, byte_offset: usize, dst: &mut [u8]) -> Result<(), CudaError> {
+        let end = byte_offset.checked_add(dst.len()).ok_or_else(|| {
+            CudaError::caller_api(
+                "DeviceBuffer::copy_to_host",
+                "in-bounds offset",
+                "overflow",
+                "offset overflow",
+            )
+        })?;
+        if end > self.size_bytes {
+            return Err(CudaError::caller_api(
+                "DeviceBuffer::copy_to_host",
+                format!("<= {} bytes", self.size_bytes),
+                format!("{byte_offset} + {} bytes", dst.len()),
+                "device-to-host copy exceeds device buffer capacity",
+            ));
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        self.ctx.bind_current()?;
+        // SAFETY: `self.ptr + byte_offset` is within bounds and `dst` is a valid writable slice.
+        let rc = unsafe {
+            (self.ctx.driver().cuMemcpyDtoH)(
+                dst.as_mut_ptr() as *mut c_void,
+                self.ptr + byte_offset as u64,
+                dst.len(),
+            )
+        };
+        self.ctx.driver().check(rc, "cuMemcpyDtoH")
+    }
+}
+
+impl Drop for DeviceBuffer {
+    fn drop(&mut self) {
+        if self.ctx.bind_current().is_ok() {
+            // SAFETY: `self.ptr` was allocated by `cuMemAlloc_v2` and is freed exactly once here.
+            unsafe {
+                let _ = (self.ctx.driver().cuMemFree)(self.ptr);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Permanent Fixed-Address CUDA VMM State Pool
+// ============================================================================
+
+/// Layout metadata for one fixed-address persistent state pool allocated with CUDA VMM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VmmStateLayout {
+    Paged {
+        bytes_per_token: u64,
+        tokens_per_page: u32,
+        page_bytes: usize,
+        total_pages: u32,
+    },
+    PerSeq {
+        bytes_per_seq: usize,
+        total_slots: u32,
+    },
+    Fixed {
+        bytes: usize,
+    },
+}
+
+/// Persistent GPU state pool allocated via CUDA VMM (`cuMemAddressReserve` + `cuMemCreate` +
+/// `cuMemMap` + `cuMemSetAccess`) at a **permanent fixed device virtual address**.
+///
+/// The mapping is established once at load time and never remapped at runtime, preserving
+/// CUDA Graph, TMA descriptor, and future cross-process Fabric / RDMA address stability.
+pub struct VmmStatePool {
+    ctx: Arc<CudaContext>,
+    name: String,
+    kind: StateKind,
+    layout: VmmStateLayout,
+    base_ptr: CUdeviceptr,
+    reserved_bytes: usize,
+    logical_bytes: usize,
+    phys_handle: CUmemGenericAllocationHandle,
+}
+
+// SAFETY: Permanent VMM device pointer and handle are valid across threads bound to `ctx`.
+unsafe impl Send for VmmStatePool {}
+// SAFETY: Shared references read immutable layout/address fields or issue CUDA driver copies.
+unsafe impl Sync for VmmStatePool {}
+
+impl VmmStatePool {
+    /// Allocates a permanent fixed-address CUDA VMM state pool for `kind` with the requested
+    /// capacity (`total_pages` for `Paged`, `total_slots` for `PerSeq`, ignored for `Fixed`).
+    pub fn allocate(
+        ctx: Arc<CudaContext>,
+        name: impl Into<String>,
+        kind: StateKind,
+        total_pages: u32,
+        total_slots: u32,
+    ) -> Result<Self, CudaError> {
+        let name = name.into();
+        if !ctx.vmm_supported() {
+            return Err(CudaError::cuda_driver(
+                format!("VmmStatePool({name})"),
+                "CUDA Virtual Memory Management support",
+                "unsupported on active device",
+                "device does not support CUDA VMM fixed-address state pools",
+            ));
+        }
+
+        let (layout, logical_bytes) = match kind {
+            StateKind::Paged {
+                bytes_per_token,
+                tokens_per_page,
+            } => {
+                if total_pages == 0 {
+                    return Err(CudaError::caller_api(
+                        format!("states.{name}.total_pages"),
+                        ">= 1",
+                        "0",
+                        "paged VMM state pool requires at least 1 page",
+                    ));
+                }
+                let page_bytes_u64 = bytes_per_token
+                    .checked_mul(u64::from(tokens_per_page))
+                    .ok_or_else(|| {
+                        CudaError::verify(
+                            format!("states.{name}"),
+                            "page bytes fitting in u64",
+                            "overflow",
+                            "paged state page byte size overflow",
+                        )
+                    })?;
+                let page_bytes = usize::try_from(page_bytes_u64).map_err(|_| {
+                    CudaError::verify(
+                        format!("states.{name}"),
+                        "page bytes fitting in usize",
+                        page_bytes_u64.to_string(),
+                        "page bytes exceeds usize",
+                    )
+                })?;
+                let total = page_bytes
+                    .checked_mul(total_pages as usize)
+                    .ok_or_else(|| {
+                        CudaError::caller_api(
+                            format!("states.{name}"),
+                            "total state bytes fitting in usize",
+                            "overflow",
+                            "paged state pool total byte size overflow",
+                        )
+                    })?;
+                (
+                    VmmStateLayout::Paged {
+                        bytes_per_token,
+                        tokens_per_page,
+                        page_bytes,
+                        total_pages,
+                    },
+                    total,
+                )
+            }
+            StateKind::PerSeq { bytes_per_seq } => {
+                if total_slots < 2 {
+                    return Err(CudaError::caller_api(
+                        format!("states.{name}.total_slots"),
+                        ">= 2 (slot 0 permanently reserved)",
+                        total_slots.to_string(),
+                        "PerSeq VMM state pool requires total_slots >= 2",
+                    ));
+                }
+                let slot_bytes = usize::try_from(bytes_per_seq).map_err(|_| {
+                    CudaError::verify(
+                        format!("states.{name}"),
+                        "bytes_per_seq fitting in usize",
+                        bytes_per_seq.to_string(),
+                        "bytes_per_seq exceeds usize",
+                    )
+                })?;
+                let total = slot_bytes
+                    .checked_mul(total_slots as usize)
+                    .ok_or_else(|| {
+                        CudaError::caller_api(
+                            format!("states.{name}"),
+                            "total slot bytes fitting in usize",
+                            "overflow",
+                            "PerSeq state pool total byte size overflow",
+                        )
+                    })?;
+                (
+                    VmmStateLayout::PerSeq {
+                        bytes_per_seq: slot_bytes,
+                        total_slots,
+                    },
+                    total,
+                )
+            }
+            StateKind::Fixed { bytes } => {
+                let b = usize::try_from(bytes).map_err(|_| {
+                    CudaError::verify(
+                        format!("states.{name}"),
+                        "bytes fitting in usize",
+                        bytes.to_string(),
+                        "Fixed state bytes exceeds usize",
+                    )
+                })?;
+                (VmmStateLayout::Fixed { bytes: b }, b)
+            }
+        };
+
+        ctx.bind_current()?;
+        let driver = ctx.driver();
+        let prop = CUmemAllocationProp::pinned_device(ctx.device_ordinal());
+        let mut granularity: usize = 0;
+        // SAFETY: `granularity` and `prop` are valid stack values for `cuMemGetAllocationGranularity`.
+        let rc = unsafe {
+            (driver.cuMemGetAllocationGranularity)(
+                &mut granularity,
+                &prop,
+                CU_MEM_ALLOC_GRANULARITY_MINIMUM,
+            )
+        };
+        driver.check(rc, "cuMemGetAllocationGranularity")?;
+        if granularity == 0 {
+            return Err(CudaError::cuda_driver(
+                format!("VmmStatePool({name})"),
+                "granularity >= 1",
+                "0",
+                "CUDA VMM returned zero allocation granularity",
+            ));
+        }
+
+        let reserved_bytes = logical_bytes.max(1).next_multiple_of(granularity);
+        let mut base_ptr: CUdeviceptr = 0;
+        // SAFETY: Reserving an aligned virtual address range of `reserved_bytes` bytes.
+        let rc = unsafe {
+            (driver.cuMemAddressReserve)(&mut base_ptr, reserved_bytes, granularity, 0, 0)
+        };
+        driver.check(rc, &format!("cuMemAddressReserve({reserved_bytes})"))?;
+
+        let mut phys_handle: CUmemGenericAllocationHandle = 0;
+        // SAFETY: Allocating `reserved_bytes` of pinned device physical memory via VMM.
+        let rc = unsafe { (driver.cuMemCreate)(&mut phys_handle, reserved_bytes, &prop, 0) };
+        if let Err(err) = driver.check(rc, &format!("cuMemCreate({reserved_bytes})")) {
+            // SAFETY: Free reserved VA range on failure.
+            unsafe {
+                let _ = (driver.cuMemAddressFree)(base_ptr, reserved_bytes);
+            }
+            return Err(err);
+        }
+
+        // SAFETY: `base_ptr` and `phys_handle` are both `reserved_bytes` aligned to `granularity`.
+        let rc = unsafe { (driver.cuMemMap)(base_ptr, reserved_bytes, 0, phys_handle, 0) };
+        if let Err(err) = driver.check(rc, "cuMemMap") {
+            // SAFETY: Release physical allocation and VA reservation on map failure.
+            unsafe {
+                let _ = (driver.cuMemRelease)(phys_handle);
+                let _ = (driver.cuMemAddressFree)(base_ptr, reserved_bytes);
+            }
+            return Err(err);
+        }
+
+        let access = CUmemAccessDesc {
+            location: CUmemLocation {
+                r#type: CU_MEM_LOCATION_TYPE_DEVICE,
+                id: ctx.device_ordinal(),
+            },
+            flags: CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+        };
+        // SAFETY: Granting RW access to the mapped `[base_ptr, base_ptr + reserved_bytes)` range.
+        let rc = unsafe { (driver.cuMemSetAccess)(base_ptr, reserved_bytes, &access, 1) };
+        if let Err(err) = driver.check(rc, "cuMemSetAccess") {
+            // SAFETY: Unmap, release handle, and free VA range on failure.
+            unsafe {
+                let _ = (driver.cuMemUnmap)(base_ptr, reserved_bytes);
+                let _ = (driver.cuMemRelease)(phys_handle);
+                let _ = (driver.cuMemAddressFree)(base_ptr, reserved_bytes);
+            }
+            return Err(err);
+        }
+
+        // Zero-initialize the logical region (guaranteeing PerSeq reserved slot 0 starts zeroed).
+        // SAFETY: `[base_ptr, base_ptr + logical_bytes)` is mapped RW on the active device.
+        let rc =
+            unsafe { (driver.cuMemsetD8Async)(base_ptr, 0, logical_bytes, std::ptr::null_mut()) };
+        if let Err(err) = driver.check(rc, "cuMemsetD8Async(VmmStatePool)") {
+            // SAFETY: Tear down VMM mapping on failure.
+            unsafe {
+                let _ = (driver.cuMemUnmap)(base_ptr, reserved_bytes);
+                let _ = (driver.cuMemRelease)(phys_handle);
+                let _ = (driver.cuMemAddressFree)(base_ptr, reserved_bytes);
+            }
+            return Err(err);
+        }
+        // SAFETY: Synchronize default stream so zero-fill is visible before pool use.
+        let rc = unsafe { (driver.cuCtxSynchronize)() };
+        if let Err(err) = driver.check(rc, "cuCtxSynchronize(VmmStatePool)") {
+            // SAFETY: Tear down VMM mapping on failure.
+            unsafe {
+                let _ = (driver.cuMemUnmap)(base_ptr, reserved_bytes);
+                let _ = (driver.cuMemRelease)(phys_handle);
+                let _ = (driver.cuMemAddressFree)(base_ptr, reserved_bytes);
+            }
+            return Err(err);
+        }
+
+        Ok(Self {
+            ctx,
+            name,
+            kind,
+            layout,
+            base_ptr,
+            reserved_bytes,
+            logical_bytes,
+            phys_handle,
+        })
+    }
+
+    /// Declared state name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Declared state specification kind.
+    pub fn kind(&self) -> &StateKind {
+        &self.kind
+    }
+
+    /// Concrete VMM layout metadata.
+    pub fn layout(&self) -> &VmmStateLayout {
+        &self.layout
+    }
+
+    /// Permanent fixed GPU virtual base address (never changes for the lifetime of this pool).
+    pub fn base_ptr(&self) -> u64 {
+        self.base_ptr
+    }
+
+    /// Reserved VMM byte size (rounded up to hardware granularity).
+    pub fn reserved_bytes(&self) -> usize {
+        self.reserved_bytes
+    }
+
+    /// Logical state capacity in bytes.
+    pub fn logical_bytes(&self) -> usize {
+        self.logical_bytes
+    }
+
+    /// Returns `(device_ptr, page_bytes)` for `page_id` on a `Paged` state pool.
+    pub fn page_span(&self, page_id: u32) -> Result<(u64, usize), CudaError> {
+        match self.layout {
+            VmmStateLayout::Paged {
+                page_bytes,
+                total_pages,
+                ..
+            } => {
+                if page_id >= total_pages {
+                    return Err(CudaError::caller_api(
+                        format!("states.{}.page_id", self.name),
+                        format!("0..{total_pages}"),
+                        page_id.to_string(),
+                        "page_id out of bounds for VMM state pool",
+                    ));
+                }
+                let off = (page_id as u64).saturating_mul(page_bytes as u64);
+                Ok((self.base_ptr + off, page_bytes))
+            }
+            _ => Err(CudaError::caller_api(
+                format!("states.{}", self.name),
+                "StateKind::Paged",
+                format!("{:?}", self.kind),
+                "page_span is only valid for Paged state pools",
+            )),
+        }
+    }
+
+    /// Returns `(device_ptr, slot_bytes)` for `slot_id` on a `PerSeq` state pool.
+    pub fn slot_span(&self, slot_id: u32) -> Result<(u64, usize), CudaError> {
+        match self.layout {
+            VmmStateLayout::PerSeq {
+                bytes_per_seq,
+                total_slots,
+            } => {
+                if slot_id >= total_slots {
+                    return Err(CudaError::caller_api(
+                        format!("states.{}.slot_id", self.name),
+                        format!("0..{total_slots}"),
+                        slot_id.to_string(),
+                        "slot_id out of bounds for VMM state pool",
+                    ));
+                }
+                let off = (slot_id as u64).saturating_mul(bytes_per_seq as u64);
+                Ok((self.base_ptr + off, bytes_per_seq))
+            }
+            _ => Err(CudaError::caller_api(
+                format!("states.{}", self.name),
+                "StateKind::PerSeq",
+                format!("{:?}", self.kind),
+                "slot_span is only valid for PerSeq state pools",
+            )),
+        }
+    }
+
+    /// Synchronously reads one physical page from GPU memory into host bytes (e.g., for SHA-256 verification).
+    pub fn read_page_to_host(&self, page_id: u32) -> Result<Vec<u8>, CudaError> {
+        let (ptr, len) = self.page_span(page_id)?;
+        let mut out = vec![0u8; len];
+        self.ctx.bind_current()?;
+        // SAFETY: `[ptr, ptr + len)` is a valid mapped page inside this VMM pool and `out` has length `len`.
+        let rc =
+            unsafe { (self.ctx.driver().cuMemcpyDtoH)(out.as_mut_ptr() as *mut c_void, ptr, len) };
+        self.ctx
+            .driver()
+            .check(rc, "cuMemcpyDtoH(VmmStatePool::page)")?;
+        Ok(out)
+    }
+
+    /// Synchronously reads one physical per-sequence slot from GPU memory into host bytes.
+    pub fn read_slot_to_host(&self, slot_id: u32) -> Result<Vec<u8>, CudaError> {
+        let (ptr, len) = self.slot_span(slot_id)?;
+        let mut out = vec![0u8; len];
+        self.ctx.bind_current()?;
+        // SAFETY: `[ptr, ptr + len)` is a valid mapped slot inside this VMM pool and `out` has length `len`.
+        let rc =
+            unsafe { (self.ctx.driver().cuMemcpyDtoH)(out.as_mut_ptr() as *mut c_void, ptr, len) };
+        self.ctx
+            .driver()
+            .check(rc, "cuMemcpyDtoH(VmmStatePool::slot)")?;
+        Ok(out)
+    }
+
+    /// Zero-fills one physical page asynchronously on `stream`.
+    pub fn zero_page_async(&self, page_id: u32, stream: &CudaStream) -> Result<(), CudaError> {
+        let (ptr, len) = self.page_span(page_id)?;
+        self.ctx.bind_current()?;
+        // SAFETY: `[ptr, ptr + len)` is a valid mapped page and `stream` is live on `self.ctx`.
+        let rc = unsafe { (self.ctx.driver().cuMemsetD8Async)(ptr, 0, len, stream.raw()) };
+        self.ctx.driver().check(rc, "cuMemsetD8Async(page)")
+    }
+
+    /// Zero-fills one physical per-sequence slot asynchronously on `stream`.
+    pub fn zero_slot_async(&self, slot_id: u32, stream: &CudaStream) -> Result<(), CudaError> {
+        let (ptr, len) = self.slot_span(slot_id)?;
+        self.ctx.bind_current()?;
+        // SAFETY: `[ptr, ptr + len)` is a valid mapped slot and `stream` is live on `self.ctx`.
+        let rc = unsafe { (self.ctx.driver().cuMemsetD8Async)(ptr, 0, len, stream.raw()) };
+        self.ctx.driver().check(rc, "cuMemsetD8Async(slot)")
+    }
+
+    /// Enqueues all device-to-device copies and zero-fills from a [`CopyPlan`] applicable to
+    /// this state pool onto `stream` without blocking.
+    pub fn enqueue_copy_plan(&self, plan: &CopyPlan, stream: &CudaStream) -> Result<(), CudaError> {
+        self.ctx.bind_current()?;
+        let driver = self.ctx.driver();
+        match self.layout {
+            VmmStateLayout::Paged { .. } => {
+                for &(src_page, dst_page) in &plan.page_copies {
+                    let (src_ptr, len) = self.page_span(src_page)?;
+                    let (dst_ptr, _) = self.page_span(dst_page)?;
+                    // SAFETY: `src_ptr` and `dst_ptr` are valid mapped pages of `len` bytes inside `self`.
+                    let rc =
+                        unsafe { (driver.cuMemcpyDtoDAsync)(dst_ptr, src_ptr, len, stream.raw()) };
+                    driver.check(rc, "cuMemcpyDtoDAsync(CopyPlan::page_copy)")?;
+                }
+            }
+            VmmStateLayout::PerSeq { .. } => {
+                if let Some((src_slot, dst_slot)) = plan.slot_copy {
+                    let (src_ptr, len) = self.slot_span(src_slot)?;
+                    let (dst_ptr, _) = self.slot_span(dst_slot)?;
+                    // SAFETY: `src_ptr` and `dst_ptr` are valid mapped slots of `len` bytes inside `self`.
+                    let rc =
+                        unsafe { (driver.cuMemcpyDtoDAsync)(dst_ptr, src_ptr, len, stream.raw()) };
+                    driver.check(rc, "cuMemcpyDtoDAsync(CopyPlan::slot_copy)")?;
+                }
+                for &slot_id in &plan.zero_slots {
+                    self.zero_slot_async(slot_id, stream)?;
+                }
+            }
+            VmmStateLayout::Fixed { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+impl Drop for VmmStatePool {
+    fn drop(&mut self) {
+        if self.ctx.bind_current().is_ok() {
+            let driver = self.ctx.driver();
+            // SAFETY: Unmap, release physical handle, and free reserved VA range in exact reverse order.
+            unsafe {
+                let _ = (driver.cuMemUnmap)(self.base_ptr, self.reserved_bytes);
+                let _ = (driver.cuMemRelease)(self.phys_handle);
+                let _ = (driver.cuMemAddressFree)(self.base_ptr, self.reserved_bytes);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// NUMA-Bound Pinned Host Staging Buffer
+// ============================================================================
+
+/// Page-locked host staging buffer bound best-effort to the GPU's local NUMA node.
+pub struct PinnedHostBuffer {
+    ctx: Arc<CudaContext>,
+    ptr: *mut u8,
+    size_bytes: usize,
+}
+
+// SAFETY: Pinned host memory allocated with `CU_MEMHOSTALLOC_PORTABLE` can be transferred across threads.
+unsafe impl Send for PinnedHostBuffer {}
+
+impl PinnedHostBuffer {
+    /// Allocates `size_bytes` (`>= 1`) of page-locked host memory and binds it best-effort to
+    /// `ctx.numa_node()` when available on Linux.
+    pub fn alloc(ctx: Arc<CudaContext>, size_bytes: usize) -> Result<Self, CudaError> {
+        if size_bytes == 0 {
+            return Err(CudaError::caller_api(
+                "PinnedHostBuffer::alloc",
+                "size_bytes >= 1",
+                "0",
+                "pinned host buffer size must be positive",
+            ));
+        }
+        ctx.bind_current()?;
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `raw` is a valid stack out-pointer and `size_bytes >= 1`.
+        let rc = unsafe {
+            (ctx.driver().cuMemHostAlloc)(&mut raw, size_bytes, CU_MEMHOSTALLOC_PORTABLE)
+        };
+        ctx.driver()
+            .check(rc, &format!("cuMemHostAlloc({size_bytes})"))?;
+        if raw.is_null() {
+            return Err(CudaError::cuda_driver(
+                "cuMemHostAlloc",
+                "non-null pinned pointer",
+                "NULL",
+                "cuMemHostAlloc returned null pointer",
+            ));
+        }
+        if let Some(node) = ctx.numa_node() {
+            bind_memory_numa_best_effort(raw, size_bytes, node);
+        }
+        Ok(Self {
+            ctx,
+            ptr: raw as *mut u8,
+            size_bytes,
+        })
+    }
+
+    /// Raw host pointer.
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr
+    }
+
+    /// Mutable byte slice view over the full pinned buffer.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `self.ptr` points to `self.size_bytes` exclusively owned, initialized/valid
+        // pinned host bytes for the lifetime of `&mut self`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.size_bytes) }
+    }
+
+    /// Capacity in bytes.
+    pub fn size_bytes(&self) -> usize {
+        self.size_bytes
+    }
+}
+
+impl Drop for PinnedHostBuffer {
+    fn drop(&mut self) {
+        if self.ctx.bind_current().is_ok() {
+            // SAFETY: `self.ptr` was allocated by `cuMemHostAlloc` and is freed once here.
+            unsafe {
+                let _ = (self.ctx.driver().cuMemFreeHost)(self.ptr as *mut c_void);
+            }
+        }
+    }
+}
+
+fn bind_memory_numa_best_effort(ptr: *mut c_void, len: usize, numa_node: i32) {
+    if !(0..64).contains(&numa_node) {
+        return;
+    }
+    let nodemask: libc::c_ulong = 1u64.wrapping_shl(numa_node as u32) as libc::c_ulong;
+    let maxnode: libc::c_ulong = 64;
+    // SAFETY: Linux `SYS_mbind` syscall accepts an aligned host address, byte length, policy,
+    // pointer to a valid `c_ulong` bitmask of `maxnode` bits, and flags = 0 (best-effort;
+    // return code is intentionally ignored in containers without CAP_SYS_NICE/mbind permission).
+    unsafe {
+        let _ = libc::syscall(
+            libc::SYS_mbind,
+            ptr,
+            len,
+            MPOL_PREFERRED,
+            &nodemask as *const libc::c_ulong,
+            maxnode,
+            0 as libc::c_uint,
+        );
+    }
+}

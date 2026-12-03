@@ -6,12 +6,14 @@
 //! deterministic [`SimScheduler`].
 
 pub mod ledger;
+pub mod model;
 pub mod projection;
 pub mod scheduler;
 pub mod sim;
 pub mod types;
 
 pub use ledger::{LedgerError, RequestLedger};
+pub use model::{ModelPackage, StepBatch, StepDispatch, StepInputs, WeightPlan, WeightSpec};
 pub use projection::{ProjectedDriver, ProjectedProgram, ProjectionError, ProjectionErrors};
 pub use scheduler::{Scheduler, SchedulerDriver, SchedulerHandle, SubmitHandle, spawn_scheduler};
 pub use sim::{SimConfig, SimScheduler};

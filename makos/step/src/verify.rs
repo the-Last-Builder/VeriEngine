@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use sha2::{Digest, Sha256};
 
 use crate::ir::{
-    BatchRole, BufferDecl, BufferKind, CallArg, CallDecl, Diagnostic, InputRole, LaunchArg,
-    LaunchDecl, LaunchTarget, ModuleDecl, OpDecl, OpParam, PackStruct, ParamAccess, ParamKind,
-    ProgramDecl, ProgramKind, ScalarExpr, ScratchDecl, StateDecl, StateKind, StateShardDecl,
-    StepGraph, TensorMapBase, TensorMapDecl, VerifyErrors, WeightBind,
+    BatchRole, BufferDecl, BufferKind, CallArg, CallDecl, DType, Diagnostic, ExternOp, InputRole,
+    LaunchArg, LaunchDecl, LaunchTarget, ModuleDecl, OpDecl, OpParam, PackStruct, ParamAccess,
+    ParamKind, ProgramDecl, ProgramKind, ScalarExpr, ScratchDecl, StateDecl, StateKind,
+    StateShardDecl, StepGraph, TensorMapBase, TensorMapDecl, VerifyErrors, WeightBind,
 };
 
 const MAX_THREADS_PER_BLOCK: u64 = 1024;
@@ -1029,7 +1029,188 @@ impl<'a> VerifyCtx<'a> {
             );
         }
 
+        if let LaunchTarget::Extern(ExternOp::CublasLtGemm { accumulate, .. }) = launch.target {
+            self.check_cublaslt_gemm_launch(
+                subject,
+                accumulate,
+                &launch.args,
+                param_map,
+                scratches,
+                &var_mins,
+            );
+        }
+
         is_collective
+    }
+
+    fn check_cublaslt_gemm_launch(
+        &mut self,
+        subject: &str,
+        accumulate: bool,
+        args: &[LaunchArg],
+        param_map: &BTreeMap<&str, &OpParam>,
+        scratches: &BTreeMap<String, ScratchDecl>,
+        var_mins: &BTreeMap<String, u64>,
+    ) {
+        if args.len() != 6 {
+            self.errors.push(Diagnostic::verify(
+                format!("{subject}.args"),
+                "6 arguments [A, B, D, m, n, k] for ExternOp::CublasLtGemm",
+                format!("{} arguments", args.len()),
+                "ExternOp::CublasLtGemm requires exactly 6 launch arguments [A, B, D, m, n, k]",
+            ));
+            return;
+        }
+
+        let matrix_labels = ["A", "B", "D"];
+        let mut matrix_dtypes: [Option<DType>; 3] = [None, None, None];
+        for (idx, label) in matrix_labels.iter().enumerate() {
+            let a_subj = format!("{subject}.args[{idx}]({label})");
+            match &args[idx] {
+                LaunchArg::Param { name, .. } => {
+                    if let Some(param) = param_map.get(name.as_str()) {
+                        match param.kind {
+                            ParamKind::Buffer { dtype } => {
+                                if !matches!(dtype, DType::F32 | DType::F16 | DType::BF16) {
+                                    self.errors.push(Diagnostic::verify(
+                                        format!("{a_subj}.dtype"),
+                                        "F32, F16, or BF16",
+                                        format!("{dtype:?}"),
+                                        "CublasLtGemm matrix buffer must be F32, F16, or BF16",
+                                    ));
+                                } else {
+                                    matrix_dtypes[idx] = Some(dtype);
+                                }
+                                if idx < 2 && !param.access.is_read() {
+                                    self.errors.push(Diagnostic::verify(
+                                        format!("{a_subj}.access"),
+                                        "readable (In or InOut)",
+                                        format!("{:?}", param.access),
+                                        "CublasLtGemm input matrix parameter must be readable",
+                                    ));
+                                }
+                                if idx == 2 {
+                                    if accumulate && param.access != ParamAccess::InOut {
+                                        self.errors.push(Diagnostic::verify(
+                                            format!("{a_subj}.access"),
+                                            "ParamAccess::InOut when accumulate = true",
+                                            format!("{:?}", param.access),
+                                            "CublasLtGemm with accumulate = true requires D parameter to be InOut",
+                                        ));
+                                    } else if !param.access.is_write() {
+                                        self.errors.push(Diagnostic::verify(
+                                            format!("{a_subj}.access"),
+                                            "writable (Out or InOut)",
+                                            format!("{:?}", param.access),
+                                            "CublasLtGemm output matrix parameter must be writable",
+                                        ));
+                                    }
+                                }
+                            }
+                            _ => {
+                                self.errors.push(Diagnostic::verify(
+                                    a_subj,
+                                    "Buffer parameter or Scratch",
+                                    format!("{:?}", param.kind),
+                                    "CublasLtGemm matrix argument must reference a Buffer parameter",
+                                ));
+                            }
+                        }
+                    }
+                }
+                LaunchArg::Scratch { name, .. } => {
+                    if let Some(scratch) = scratches.get(name) {
+                        if !matches!(scratch.dtype, DType::F32 | DType::F16 | DType::BF16) {
+                            self.errors.push(Diagnostic::verify(
+                                format!("{a_subj}.dtype"),
+                                "F32, F16, or BF16",
+                                format!("{:?}", scratch.dtype),
+                                "CublasLtGemm scratch matrix must be F32, F16, or BF16",
+                            ));
+                        } else {
+                            matrix_dtypes[idx] = Some(scratch.dtype);
+                        }
+                    }
+                }
+                other => {
+                    self.errors.push(Diagnostic::verify(
+                        a_subj,
+                        "Buffer Param or Scratch",
+                        format!("{other:?}"),
+                        "CublasLtGemm matrix argument must be a Buffer Param or Scratch",
+                    ));
+                }
+            }
+        }
+
+        if let (Some(dt_a), Some(dt_b)) = (matrix_dtypes[0], matrix_dtypes[1])
+            && dt_a != dt_b
+        {
+            self.errors.push(Diagnostic::verify(
+                format!("{subject}.args[0,1]"),
+                format!("matching A and B dtypes ({dt_a:?})"),
+                format!("A={dt_a:?}, B={dt_b:?}"),
+                "CublasLtGemm A and B matrices must share the same dtype",
+            ));
+        }
+        if let (Some(dt_a), Some(dt_d)) = (matrix_dtypes[0], matrix_dtypes[2])
+            && dt_d != dt_a
+            && dt_d != DType::F32
+        {
+            self.errors.push(Diagnostic::verify(
+                format!("{subject}.args[2](D).dtype"),
+                format!("{dt_a:?} or F32"),
+                format!("{dt_d:?}"),
+                "CublasLtGemm output matrix D dtype must match A/B or be F32",
+            ));
+        }
+
+        for (dim_offset, dim_label) in [(3usize, "m"), (4usize, "n"), (5usize, "k")] {
+            let d_subj = format!("{subject}.args[{dim_offset}]({dim_label})");
+            match &args[dim_offset] {
+                LaunchArg::Scalar { expr, dtype } => {
+                    if dtype.max_int_value().is_none() {
+                        self.errors.push(Diagnostic::verify(
+                            format!("{d_subj}.dtype"),
+                            "integer scalar dtype",
+                            format!("{dtype:?}"),
+                            "CublasLtGemm dimension argument must have an integer dtype",
+                        ));
+                    }
+                    if matches!(expr.min_bound(&self.graph.vars, var_mins), Ok(0)) {
+                        self.errors.push(Diagnostic::verify(
+                            d_subj,
+                            "runtime minimum >= 1",
+                            "0",
+                            "CublasLtGemm dimension can evaluate to 0 at runtime",
+                        ));
+                    }
+                }
+                LaunchArg::Param { name, .. } => {
+                    if let Some(param) = param_map.get(name.as_str()) {
+                        match param.kind {
+                            ParamKind::Scalar { dtype } if dtype.max_int_value().is_some() => {}
+                            _ => {
+                                self.errors.push(Diagnostic::verify(
+                                    d_subj,
+                                    "integer Scalar op parameter",
+                                    format!("{:?}", param.kind),
+                                    "CublasLtGemm dimension parameter must be an integer scalar",
+                                ));
+                            }
+                        }
+                    }
+                }
+                other => {
+                    self.errors.push(Diagnostic::verify(
+                        d_subj,
+                        "integer Scalar or Scalar Param",
+                        format!("{other:?}"),
+                        "CublasLtGemm dimension argument must be an integer scalar",
+                    ));
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1115,9 +1296,53 @@ impl<'a> VerifyCtx<'a> {
                     }
                 }
             }
-            LaunchArg::Scalar(expr) => {
+            LaunchArg::Scalar { expr, dtype } => {
                 expr.collect_vars(op_vars);
-                let _ = self.check_expr(subject, expr);
+                let bound = self.check_expr(subject, expr);
+                if let Some(max_val) = dtype.max_int_value() {
+                    if let Some(b) = bound
+                        && b > max_val
+                    {
+                        self.errors.push(Diagnostic::verify(
+                            subject,
+                            format!("<= {max_val} for {dtype:?}"),
+                            b.to_string(),
+                            "scalar launch expression upper bound exceeds declared dtype range",
+                        ));
+                    }
+                } else if matches!(dtype, DType::F32 | DType::F16 | DType::BF16) {
+                    let bits_mask = if *dtype == DType::F32 {
+                        u64::from(u32::MAX)
+                    } else {
+                        u64::from(u16::MAX)
+                    };
+                    match expr {
+                        ScalarExpr::Const(bits) if *bits <= bits_mask => {}
+                        ScalarExpr::Const(bits) => {
+                            self.errors.push(Diagnostic::verify(
+                                subject,
+                                format!("raw IEEE-754 bit pattern <= {bits_mask:#x} for {dtype:?}"),
+                                format!("{bits:#x}"),
+                                "float constant scalar launch bits exceed dtype width",
+                            ));
+                        }
+                        _ => {
+                            self.errors.push(Diagnostic::verify(
+                                subject,
+                                format!("ScalarExpr::Const raw bits for float dtype {dtype:?}"),
+                                format!("{expr:?}"),
+                                "float scalar launch arguments must be constant raw IEEE-754 bit patterns",
+                            ));
+                        }
+                    }
+                } else {
+                    self.errors.push(Diagnostic::verify(
+                        format!("{subject}.dtype"),
+                        "integer scalar dtype or constant F32/F16/BF16",
+                        format!("{dtype:?}"),
+                        "unsupported scalar launch argument dtype",
+                    ));
+                }
             }
             LaunchArg::Pack(pack) => {
                 self.check_pack_struct(
@@ -1231,13 +1456,22 @@ impl<'a> VerifyCtx<'a> {
                         "packed scratch pointer field width must be 8 bytes",
                     ));
                 }
-                LaunchArg::Scalar(_) if !matches!(field.width_bytes, 1 | 2 | 4 | 8) => {
-                    self.errors.push(Diagnostic::verify(
-                        format!("{f_subj}.width_bytes"),
-                        "1, 2, 4, or 8 bytes for scalar",
-                        field.width_bytes.to_string(),
-                        "packed scalar expression field width must be 1, 2, 4, or 8 bytes",
-                    ));
+                LaunchArg::Scalar { dtype, .. } => {
+                    if !matches!(field.width_bytes, 1 | 2 | 4 | 8) {
+                        self.errors.push(Diagnostic::verify(
+                            format!("{f_subj}.width_bytes"),
+                            "1, 2, 4, or 8 bytes for scalar",
+                            field.width_bytes.to_string(),
+                            "packed scalar expression field width must be 1, 2, 4, or 8 bytes",
+                        ));
+                    } else if dtype.scalar_bytes() != Some(field.width_bytes) {
+                        self.errors.push(Diagnostic::verify(
+                            format!("{f_subj}.width_bytes"),
+                            format!("{:?} bytes for {dtype:?}", dtype.scalar_bytes()),
+                            field.width_bytes.to_string(),
+                            "packed scalar expression field width does not match scalar dtype",
+                        ));
+                    }
                 }
                 LaunchArg::TensorMap(_) => {
                     if field.width_bytes != TMA_DESCRIPTOR_BYTES {
@@ -1866,13 +2100,26 @@ impl<'a> VerifyCtx<'a> {
                 }
             }
 
-            // Call-site TMA footprint checks for TensorMaps targeting op parameters.
+            // Call-site TMA footprint checks and CublasLtGemm capacity checks.
             for (l_idx, launch) in op_decl.implementation.launches.iter().enumerate() {
+                let l_call_subj = format!("{c_subj} (op `{}` launch[{l_idx}])", call.op);
                 self.check_call_tensormap_bounds(
-                    &format!("{c_subj} (op `{}` launch[{l_idx}])", call.op),
+                    &l_call_subj,
                     &launch.args,
                     &param_bound_buf_bounds,
                 );
+                if matches!(
+                    launch.target,
+                    LaunchTarget::Extern(ExternOp::CublasLtGemm { .. })
+                ) {
+                    self.check_call_cublaslt_bounds(
+                        &l_call_subj,
+                        call,
+                        op_decl,
+                        launch,
+                        &param_bound_buf_bounds,
+                    );
+                }
             }
 
             // Record writes performed by this call for subsequent read-before-write checks.
@@ -2341,7 +2588,108 @@ impl<'a> VerifyCtx<'a> {
                         );
                     }
                 }
-                LaunchArg::Param { .. } | LaunchArg::Scratch { .. } | LaunchArg::Scalar(_) => {}
+                LaunchArg::Param { .. } | LaunchArg::Scratch { .. } | LaunchArg::Scalar { .. } => {}
+            }
+        }
+    }
+
+    fn check_call_cublaslt_bounds(
+        &mut self,
+        subject: &str,
+        call: &CallDecl,
+        op_decl: &OpDecl,
+        launch: &LaunchDecl,
+        bound_bufs: &BTreeMap<&str, (String, bool, u64, u64)>,
+    ) {
+        if launch.args.len() != 6 {
+            return;
+        }
+        let mut var_mins: BTreeMap<String, u64> = BTreeMap::new();
+        if let Some(ref when) = launch.when
+            && when.min >= 1
+            && when.min <= when.max
+        {
+            var_mins.insert(when.var.clone(), when.min);
+        }
+
+        let resolve_dim =
+            |arg: &LaunchArg, dim_label: &str, errors: &mut VerifyErrors| -> Option<u64> {
+                let expr = match arg {
+                    LaunchArg::Scalar { expr, .. } => expr,
+                    LaunchArg::Param { name, .. } => match call.args.get(name) {
+                        Some(CallArg::Scalar(e)) => e,
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                if matches!(expr.min_bound(&self.graph.vars, &var_mins), Ok(0)) {
+                    errors.push(Diagnostic::verify(
+                        format!("{subject}.{dim_label}"),
+                        "runtime minimum >= 1",
+                        "0",
+                        "CublasLtGemm call dimension can evaluate to 0 at runtime",
+                    ));
+                }
+                expr.max_bound(&self.graph.vars).ok()
+            };
+
+        let m_max = resolve_dim(&launch.args[3], "m", &mut self.errors);
+        let n_max = resolve_dim(&launch.args[4], "n", &mut self.errors);
+        let k_max = resolve_dim(&launch.args[5], "k", &mut self.errors);
+        let (Some(m), Some(n), Some(k)) = (m_max, n_max, k_max) else {
+            return;
+        };
+
+        let expected_elems = [
+            ("A", m.checked_mul(k)),
+            ("B", k.checked_mul(n)),
+            ("D", m.checked_mul(n)),
+        ];
+        for (idx, (label, elems_opt)) in expected_elems.into_iter().enumerate() {
+            let Some(elems) = elems_opt else {
+                self.errors.push(Diagnostic::verify(
+                    format!("{subject}.{label}"),
+                    "element count fitting in u64",
+                    "overflow",
+                    "CublasLtGemm matrix element count overflows u64",
+                ));
+                continue;
+            };
+            let mat_info: Option<(String, DType, u64, u64)> = (|| match &launch.args[idx] {
+                LaunchArg::Param { name, byte_offset } => {
+                    let launch_off = byte_offset.max_bound(&self.graph.vars).ok()?;
+                    let (buf_name, _, call_off, cap) = bound_bufs.get(name.as_str())?;
+                    let dt = self.graph.buffers.get(buf_name)?.dtype;
+                    Some((
+                        buf_name.clone(),
+                        dt,
+                        call_off.checked_add(launch_off)?,
+                        *cap,
+                    ))
+                }
+                LaunchArg::Scratch { name, byte_offset } => {
+                    let launch_off = byte_offset.max_bound(&self.graph.vars).ok()?;
+                    let scratch = op_decl.implementation.scratch.get(name)?;
+                    let cap = scratch.size_bytes.max_bound(&self.graph.vars).ok()?;
+                    Some((format!("scratch.{name}"), scratch.dtype, launch_off, cap))
+                }
+                _ => None,
+            })();
+            if let Some((buf_label, dt, total_off, cap)) = mat_info {
+                let needed = dt
+                    .bytes_for_elements(elems)
+                    .and_then(|b| total_off.checked_add(b));
+                if needed.is_none_or(|end| end > cap) {
+                    self.errors.push(Diagnostic::verify(
+                        format!("{subject}.{label}"),
+                        format!("offset + matrix bytes <= `{buf_label}` size ({cap} bytes)"),
+                        format!(
+                            "offset={total_off} + {elems} {:?} elements (end={needed:?})",
+                            dt
+                        ),
+                        "CublasLtGemm matrix footprint exceeds bound buffer capacity",
+                    ));
+                }
             }
         }
     }
@@ -2527,7 +2875,7 @@ fn launch_args_have_tensormap(args: &[LaunchArg]) -> bool {
             .fields
             .iter()
             .any(|f| launch_args_have_tensormap(std::slice::from_ref(f.value.as_ref()))),
-        LaunchArg::Param { .. } | LaunchArg::Scratch { .. } | LaunchArg::Scalar(_) => false,
+        LaunchArg::Param { .. } | LaunchArg::Scratch { .. } | LaunchArg::Scalar { .. } => false,
     })
 }
 
@@ -2560,7 +2908,8 @@ fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-pub(crate) fn parse_target_sm(s: &str) -> Option<(u32, Option<char>)> {
+/// Parses an NVIDIA SM architecture tag such as `"sm_86"`, `"sm_90a"`, `"sm_120"`, or `"sm_120f"`.
+pub fn parse_target_sm(s: &str) -> Option<(u32, Option<char>)> {
     let rest = s.strip_prefix("sm_")?;
     let (digits, suffix) = if let Some(d) = rest.strip_suffix('a') {
         (d, Some('a'))
@@ -2577,6 +2926,25 @@ pub(crate) fn parse_target_sm(s: &str) -> Option<(u32, Option<char>)> {
         return None;
     }
     Some((arch, suffix))
+}
+
+/// Checks whether a compiled module `target_sm` can execute on a GPU with compute capability
+/// `(device_major, device_minor)`.
+///
+/// Architecture-specific `sm_XXa` artifacts execute only on exact `sm_XX` (for example,
+/// `sm_100a` is rejected on `sm_120`); non-`a` tags require matching major SM family and
+/// `device_arch >= target_arch`.
+pub fn target_sm_compatible_with_device(tag: &str, device_major: u32, device_minor: u32) -> bool {
+    let Some((arch, suffix)) = parse_target_sm(tag) else {
+        return false;
+    };
+    let dev_arch = device_major.saturating_mul(10).saturating_add(device_minor);
+    if suffix == Some('a') {
+        dev_arch == arch
+    } else {
+        let mod_major = arch / 10;
+        device_major == mod_major && dev_arch >= arch
+    }
 }
 
 pub(crate) fn is_valid_target_sm(s: &str) -> bool {
@@ -2947,6 +3315,11 @@ mod tests {
                             access: ParamAccess::In,
                         },
                         OpParam {
+                            name: "w".to_owned(),
+                            kind: ParamKind::Buffer { dtype: DType::BF16 },
+                            access: ParamAccess::In,
+                        },
+                        OpParam {
                             name: "st".to_owned(),
                             kind: ParamKind::State,
                             access: ParamAccess::InOut,
@@ -2959,33 +3332,68 @@ mod tests {
                     ],
                     implementation: OpImpl {
                         scratch: BTreeMap::new(),
-                        launches: vec![LaunchDecl {
-                            target: LaunchTarget::Extern(ExternOp::CublasLtGemm),
-                            grid: [
-                                ScalarExpr::constant(1),
-                                ScalarExpr::constant(1),
-                                ScalarExpr::constant(1),
-                            ],
-                            block: [1, 1, 1],
-                            shared_mem: ScalarExpr::constant(0),
-                            cluster: None,
-                            pdl: false,
-                            when: None,
-                            args: vec![
-                                LaunchArg::Param {
-                                    name: "x".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
+                        launches: vec![
+                            LaunchDecl {
+                                target: LaunchTarget::Extern(ExternOp::CublasLtGemm {
+                                    trans_a: false,
+                                    trans_b: true,
+                                    accumulate: false,
+                                }),
+                                grid: [
+                                    ScalarExpr::constant(1),
+                                    ScalarExpr::constant(1),
+                                    ScalarExpr::constant(1),
+                                ],
+                                block: [1, 1, 1],
+                                shared_mem: ScalarExpr::constant(0),
+                                cluster: None,
+                                pdl: false,
+                                when: None,
+                                args: vec![
+                                    LaunchArg::Param {
+                                        name: "x".to_owned(),
+                                        byte_offset: ScalarExpr::constant(0),
+                                    },
+                                    LaunchArg::Param {
+                                        name: "w".to_owned(),
+                                        byte_offset: ScalarExpr::constant(0),
+                                    },
+                                    LaunchArg::Param {
+                                        name: "y".to_owned(),
+                                        byte_offset: ScalarExpr::constant(0),
+                                    },
+                                    LaunchArg::scalar_u32(ScalarExpr::var("tokens")),
+                                    LaunchArg::scalar_u32(ScalarExpr::constant(32)),
+                                    LaunchArg::scalar_u32(ScalarExpr::constant(32)),
+                                ],
+                            },
+                            LaunchDecl {
+                                target: LaunchTarget::Kernel {
+                                    module: "mod_core".to_owned(),
+                                    entry: "state_touch".to_owned(),
                                 },
-                                LaunchArg::Param {
-                                    name: "st".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                                LaunchArg::Param {
-                                    name: "y".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ],
-                        }],
+                                grid: [
+                                    ScalarExpr::var("tokens"),
+                                    ScalarExpr::constant(1),
+                                    ScalarExpr::constant(1),
+                                ],
+                                block: [32, 1, 1],
+                                shared_mem: ScalarExpr::constant(0),
+                                cluster: None,
+                                pdl: false,
+                                when: None,
+                                args: vec![
+                                    LaunchArg::Param {
+                                        name: "st".to_owned(),
+                                        byte_offset: ScalarExpr::constant(0),
+                                    },
+                                    LaunchArg::Param {
+                                        name: "y".to_owned(),
+                                        byte_offset: ScalarExpr::constant(0),
+                                    },
+                                ],
+                            },
+                        ],
                     },
                 },
             )
@@ -3117,6 +3525,13 @@ mod tests {
                                     "x".to_owned(),
                                     CallArg::Buffer {
                                         name: "ws_a".to_owned(),
+                                        byte_offset: ScalarExpr::constant(0),
+                                    },
+                                ),
+                                (
+                                    "w".to_owned(),
+                                    CallArg::Buffer {
+                                        name: "weight_proj".to_owned(),
                                         byte_offset: ScalarExpr::constant(0),
                                     },
                                 ),
@@ -3450,6 +3865,13 @@ mod tests {
                     },
                 ),
                 (
+                    "w".to_owned(),
+                    CallArg::Buffer {
+                        name: "weight_proj".to_owned(),
+                        byte_offset: ScalarExpr::constant(0),
+                    },
+                ),
+                (
                     "st".to_owned(),
                     CallArg::State {
                         name: "paged_cache".to_owned(),
@@ -3777,6 +4199,8 @@ mod tests {
 
         // Distinct constant offsets on the same buffer remain allowed for non-aliasing sub-slices.
         let mut g_ok = valid_multi_lane_graph();
+        g_ok.buffers.get_mut("ws_a").unwrap().size_bytes =
+            ScalarExpr::add_const(ScalarExpr::mul_const(ScalarExpr::var("tokens"), 64), 64);
         g_ok.programs
             .get_mut("forward")
             .unwrap()
@@ -3788,6 +4212,13 @@ mod tests {
                         "x".to_owned(),
                         CallArg::Buffer {
                             name: "ws_a".to_owned(),
+                            byte_offset: ScalarExpr::constant(0),
+                        },
+                    ),
+                    (
+                        "w".to_owned(),
+                        CallArg::Buffer {
+                            name: "weight_proj".to_owned(),
                             byte_offset: ScalarExpr::constant(0),
                         },
                     ),
@@ -4233,6 +4664,56 @@ mod tests {
             "invalid CUDA thread-block cluster dimensions",
             "TMA global dimension exceeds hardware limit",
             "TMA outer stride is smaller than innermost row byte width",
+        ] {
+            assert!(
+                err.contains(expected),
+                "missing expected diagnostic `{expected}` in:\n{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn cublaslt_gemm_and_typed_scalar_and_device_sm_compatibility_checks() {
+        // SM compatibility matrix (including sm_100a rejected on sm_120).
+        assert!(target_sm_compatible_with_device("sm_120", 12, 0));
+        assert!(target_sm_compatible_with_device("sm_120a", 12, 0));
+        assert!(target_sm_compatible_with_device("sm_120f", 12, 0));
+        assert!(!target_sm_compatible_with_device("sm_100a", 12, 0));
+        assert!(!target_sm_compatible_with_device("sm_100", 12, 0));
+        assert!(!target_sm_compatible_with_device("sm_90a", 12, 0));
+        assert!(target_sm_compatible_with_device("sm_90a", 9, 0));
+        assert!(target_sm_compatible_with_device("sm_90", 9, 0));
+        assert!(target_sm_compatible_with_device("sm_80", 8, 6));
+        assert!(!target_sm_compatible_with_device("sm_89", 8, 6));
+        assert!(!target_sm_compatible_with_device("sm_86", 9, 0));
+
+        // Negative CublasLtGemm checks: accumulate requires InOut, dimension overflow exceeds buffer cap,
+        // and non-const float scalar launch arg is rejected.
+        let mut g = valid_multi_lane_graph();
+        let proj = g.ops.get_mut("proj_op").unwrap();
+        let gemm = &mut proj.implementation.launches[0];
+        gemm.target = LaunchTarget::Extern(ExternOp::CublasLtGemm {
+            trans_a: false,
+            trans_b: true,
+            accumulate: true, // `y` is Out, not InOut!
+        });
+        gemm.args[4] = LaunchArg::scalar_u32(ScalarExpr::constant(1024)); // 128 * 1024 * 2 > ws_b cap!
+        let touch = &mut proj.implementation.launches[1];
+        touch.args.push(LaunchArg::Scalar {
+            expr: ScalarExpr::var("tokens"),
+            dtype: DType::F32, // non-const float scalar must be rejected!
+        });
+        touch.args.push(LaunchArg::Scalar {
+            expr: ScalarExpr::constant(300),
+            dtype: DType::U8, // exceeds u8::MAX (255)!
+        });
+
+        let err = verify(g).unwrap_err().to_string();
+        for expected in [
+            "CublasLtGemm with accumulate = true requires D parameter to be InOut",
+            "CublasLtGemm matrix footprint exceeds bound buffer capacity",
+            "float scalar launch arguments must be constant raw IEEE-754 bit patterns",
+            "scalar launch expression upper bound exceeds declared dtype range",
         ] {
             assert!(
                 err.contains(expected),

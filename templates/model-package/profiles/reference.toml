@@ -1,0 +1,6 @@
+[profile]
+name = "reference"
+graph = "reference"
+program = "forward_step"
+graph_capture = true
+target_sm = "sm_120"

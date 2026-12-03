@@ -1,0 +1,664 @@
+//! Content-addressed `.cubin` / ELF `.nv_fatbin` loading, SHA-256 verification,
+//! SM compatibility checking, and peer SASS safety scanning.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use makos_step::{ModuleDecl, ModuleKind, target_sm_compatible_with_device};
+use sha2::{Digest, Sha256};
+
+use crate::error::CudaError;
+
+/// Standard NVIDIA fatbin header magic (`0xba55ed50` little-endian).
+const NV_FATBIN_MAGIC: u32 = 0xba55_ed50;
+const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
+const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+const SHN_XINDEX: u16 = 0xffff;
+
+/// Computes a lowercase 64-character hex SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    encode_hex_32(&digest)
+}
+
+/// Decodes a validated 64-character lowercase hex SHA-256 string into 32 raw bytes.
+pub fn decode_sha256_hex(hex: &str, subject: &str) -> Result<[u8; 32], CudaError> {
+    if hex.len() != 64 {
+        return Err(CudaError::kernel_artifact(
+            subject,
+            "64 lowercase hex characters",
+            hex,
+            "invalid module SHA-256 digest length",
+        ));
+    }
+    let mut out = [0u8; 32];
+    let bytes = hex.as_bytes();
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let hi = hex_nibble(bytes[idx * 2]).ok_or_else(|| {
+            CudaError::kernel_artifact(
+                subject,
+                "lowercase hex SHA-256 digest",
+                hex,
+                "invalid hex character in SHA-256 digest",
+            )
+        })?;
+        let lo = hex_nibble(bytes[idx * 2 + 1]).ok_or_else(|| {
+            CudaError::kernel_artifact(
+                subject,
+                "lowercase hex SHA-256 digest",
+                hex,
+                "invalid hex character in SHA-256 digest",
+            )
+        })?;
+        *slot = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn encode_hex_32(digest: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &byte in digest {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Checks whether a module's declared `target_sm` is legal to load on the active GPU.
+pub fn check_device_sm_compatibility(
+    module_name: &str,
+    target_sm: &str,
+    device_major: u32,
+    device_minor: u32,
+) -> Result<(), CudaError> {
+    if !target_sm_compatible_with_device(target_sm, device_major, device_minor) {
+        return Err(CudaError::kernel_artifact(
+            format!("modules.{module_name}.target_sm"),
+            format!("target_sm compatible with active GPU sm_{device_major}{device_minor}"),
+            target_sm,
+            "module target_sm is incompatible with active GPU compute capability",
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves a module binary file on disk from `roots` (supporting direct path, relative
+/// `decl.source`, or content-addressed `blobs/<sha256>`), verifies exact SHA-256 digest,
+/// and returns the verified raw file bytes.
+pub fn load_verified_artifact_bytes(
+    module_name: &str,
+    decl: &ModuleDecl,
+    roots: &[PathBuf],
+) -> Result<(PathBuf, Vec<u8>), CudaError> {
+    let resolved = resolve_artifact_path(module_name, decl, roots)?;
+    let bytes = fs::read(&resolved).map_err(|err| {
+        CudaError::kernel_artifact(
+            format!("modules.{module_name}"),
+            format!("readable artifact at `{}`", resolved.display()),
+            err.to_string(),
+            "failed to read kernel module artifact from disk",
+        )
+    })?;
+    verify_artifact_sha256(module_name, decl, &bytes)?;
+    Ok((resolved, bytes))
+}
+
+/// Verifies that `bytes` matches `decl.sha256` exactly before passing data to the driver.
+pub fn verify_artifact_sha256(
+    module_name: &str,
+    decl: &ModuleDecl,
+    bytes: &[u8],
+) -> Result<(), CudaError> {
+    let actual = sha256_hex(bytes);
+    if actual != decl.sha256 {
+        return Err(CudaError::kernel_artifact(
+            format!("modules.{module_name}.sha256"),
+            &decl.sha256,
+            actual,
+            format!(
+                "SHA-256 digest mismatch for kernel artifact `{}`",
+                decl.source
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_artifact_path(
+    module_name: &str,
+    decl: &ModuleDecl,
+    roots: &[PathBuf],
+) -> Result<PathBuf, CudaError> {
+    let src_path = Path::new(&decl.source);
+    if src_path.is_absolute() && src_path.is_file() {
+        return Ok(src_path.to_path_buf());
+    }
+
+    let mut tried = Vec::new();
+    for root in roots {
+        let direct = root.join(src_path);
+        if direct.is_file() {
+            return Ok(direct);
+        }
+        tried.push(direct.display().to_string());
+
+        let blob = root.join("blobs").join(&decl.sha256);
+        if blob.is_file() {
+            return Ok(blob);
+        }
+        tried.push(blob.display().to_string());
+    }
+    if src_path.is_file() {
+        return Ok(src_path.to_path_buf());
+    }
+    tried.push(decl.source.clone());
+
+    Err(CudaError::kernel_artifact(
+        format!("modules.{module_name}"),
+        format!(
+            "existing file for `{}` (sha256 {})",
+            decl.source, decl.sha256
+        ),
+        format!("missing (searched: {})", tried.join(", ")),
+        "kernel module artifact file not found",
+    ))
+}
+
+/// Extracts one or more raw loadable images for `cuModuleLoadData` from verified artifact bytes.
+///
+/// - For `ModuleKind::Cubin`: validates the ELF magic and returns the raw `.cubin` bytes.
+/// - For `ModuleKind::NvFatbin`: parses ELF64 sections cleanly without loading host symbols,
+///   extracts `.nv_fatbin` (or `__nv_relfatbin`), and splits concatenated `0xba55ed50` fatbin
+///   containers so multi-translation-unit shared libraries load every embedded device image.
+pub fn extract_device_images(
+    module_name: &str,
+    decl: &ModuleDecl,
+    bytes: &[u8],
+) -> Result<Vec<Vec<u8>>, CudaError> {
+    match decl.kind {
+        ModuleKind::Cubin => {
+            if bytes.len() < 4 || &bytes[..4] != ELF_MAGIC {
+                return Err(CudaError::kernel_artifact(
+                    format!("modules.{module_name}"),
+                    "valid ELF .cubin binary starting with 0x7fELF",
+                    format!("{} bytes without ELF header", bytes.len()),
+                    "invalid raw .cubin artifact",
+                ));
+            }
+            Ok(vec![bytes.to_vec()])
+        }
+        ModuleKind::NvFatbin => extract_nv_fatbin_images(module_name, &decl.source, bytes),
+    }
+}
+
+/// Parses an ELF64 little-endian object (such as a `.so` shared library) and returns all
+/// standalone fatbin container slices found inside `.nv_fatbin` / `__nv_relfatbin`.
+pub fn extract_nv_fatbin_images(
+    module_name: &str,
+    source: &str,
+    elf: &[u8],
+) -> Result<Vec<Vec<u8>>, CudaError> {
+    let subject = format!("modules.{module_name}({source})");
+    if elf.len() < 64 || &elf[..4] != ELF_MAGIC {
+        return Err(CudaError::kernel_artifact(
+            subject,
+            "64-bit little-endian ELF shared object",
+            format!("{} bytes without ELF header", elf.len()),
+            "invalid ELF header while extracting .nv_fatbin",
+        ));
+    }
+    if elf[4] != ELFCLASS64 || elf[5] != ELFDATA2LSB {
+        return Err(CudaError::kernel_artifact(
+            subject,
+            "ELFCLASS64 (2) + ELFDATA2LSB (1)",
+            format!("class={}, data={}", elf[4], elf[5]),
+            "unsupported ELF class or endianness while extracting .nv_fatbin",
+        ));
+    }
+
+    let e_shoff = read_u64_le(elf, 40, &subject)? as usize;
+    let e_shentsize = read_u16_le(elf, 58, &subject)? as usize;
+    let raw_shnum = read_u16_le(elf, 60, &subject)?;
+    let raw_shstrndx = read_u16_le(elf, 62, &subject)?;
+
+    if e_shoff == 0 || e_shentsize < 64 {
+        return Err(CudaError::kernel_artifact(
+            subject,
+            "non-zero ELF64 section header table with entry size >= 64",
+            format!("e_shoff={e_shoff}, e_shentsize={e_shentsize}"),
+            "ELF binary lacks a valid section header table",
+        ));
+    }
+
+    let shnum = if raw_shnum == 0 {
+        read_u64_le(elf, e_shoff + 32, &subject)? as usize
+    } else {
+        usize::from(raw_shnum)
+    };
+    let shstrndx = if raw_shstrndx == SHN_XINDEX {
+        read_u32_le(elf, e_shoff + 44, &subject)? as usize
+    } else {
+        usize::from(raw_shstrndx)
+    };
+
+    if shnum == 0 || shstrndx >= shnum {
+        return Err(CudaError::kernel_artifact(
+            subject,
+            "valid ELF section count and .shstrtab index",
+            format!("shnum={shnum}, shstrndx={shstrndx}"),
+            "invalid ELF section header index",
+        ));
+    }
+
+    let shstr_off = e_shoff
+        .checked_add(shstrndx.checked_mul(e_shentsize).ok_or_else(|| {
+            CudaError::kernel_artifact(
+                &subject,
+                "valid offset",
+                "overflow",
+                "shstrtab offset overflow",
+            )
+        })?)
+        .ok_or_else(|| {
+            CudaError::kernel_artifact(
+                &subject,
+                "valid offset",
+                "overflow",
+                "shstrtab offset overflow",
+            )
+        })?;
+    let strtab_file_off = read_u64_le(elf, shstr_off + 24, &subject)? as usize;
+    let strtab_size = read_u64_le(elf, shstr_off + 32, &subject)? as usize;
+    let strtab_end = strtab_file_off.checked_add(strtab_size).ok_or_else(|| {
+        CudaError::kernel_artifact(
+            &subject,
+            "in-bounds .shstrtab",
+            "overflow",
+            "strtab overflow",
+        )
+    })?;
+    let strtab = elf.get(strtab_file_off..strtab_end).ok_or_else(|| {
+        CudaError::kernel_artifact(
+            &subject,
+            format!("file size >= {strtab_end}"),
+            format!("{} bytes", elf.len()),
+            "ELF .shstrtab section exceeds file size",
+        )
+    })?;
+
+    let mut fatbin_sections: Vec<&[u8]> = Vec::new();
+    for idx in 0..shnum {
+        let sh_off = e_shoff
+            .checked_add(idx.checked_mul(e_shentsize).ok_or_else(|| {
+                CudaError::kernel_artifact(
+                    &subject,
+                    "valid section offset",
+                    "overflow",
+                    "section offset overflow",
+                )
+            })?)
+            .ok_or_else(|| {
+                CudaError::kernel_artifact(
+                    &subject,
+                    "valid section offset",
+                    "overflow",
+                    "section offset overflow",
+                )
+            })?;
+        let name_idx = read_u32_le(elf, sh_off, &subject)? as usize;
+        let sec_name = read_cstr(strtab, name_idx).unwrap_or("");
+        if sec_name == ".nv_fatbin" || sec_name == "__nv_relfatbin" {
+            let sec_off = read_u64_le(elf, sh_off + 24, &subject)? as usize;
+            let sec_size = read_u64_le(elf, sh_off + 32, &subject)? as usize;
+            let sec_end = sec_off.checked_add(sec_size).ok_or_else(|| {
+                CudaError::kernel_artifact(
+                    &subject,
+                    "in-bounds fatbin section",
+                    "overflow",
+                    "section size overflow",
+                )
+            })?;
+            let sec_bytes = elf.get(sec_off..sec_end).ok_or_else(|| {
+                CudaError::kernel_artifact(
+                    &subject,
+                    format!("file size >= {sec_end}"),
+                    format!("{} bytes", elf.len()),
+                    "ELF .nv_fatbin section exceeds file size",
+                )
+            })?;
+            if !sec_bytes.is_empty() {
+                fatbin_sections.push(sec_bytes);
+            }
+        }
+    }
+
+    if fatbin_sections.is_empty() {
+        return Err(CudaError::kernel_artifact(
+            subject,
+            "ELF section `.nv_fatbin` or `__nv_relfatbin`",
+            "none found",
+            "shared object contains no embedded CUDA fatbin section",
+        ));
+    }
+
+    let mut images = Vec::new();
+    for sec in fatbin_sections {
+        split_fatbin_containers(&subject, sec, &mut images)?;
+    }
+
+    if images.is_empty() {
+        return Err(CudaError::kernel_artifact(
+            subject,
+            "at least one valid 0xba55ed50 fatbin container",
+            "0 containers",
+            "no valid NVIDIA fatbin containers found in .nv_fatbin section",
+        ));
+    }
+    Ok(images)
+}
+
+fn split_fatbin_containers(
+    subject: &str,
+    section: &[u8],
+    out: &mut Vec<Vec<u8>>,
+) -> Result<(), CudaError> {
+    let mut cursor = 0usize;
+    while cursor + 16 <= section.len() {
+        let magic = read_u32_le(section, cursor, subject)?;
+        if magic == 0 {
+            // Skip zero padding inserted between linked translation-unit fatbins.
+            cursor += 8;
+            continue;
+        }
+        if magic != NV_FATBIN_MAGIC {
+            return Err(CudaError::kernel_artifact(
+                subject,
+                format!("NVIDIA fatbin magic {NV_FATBIN_MAGIC:#010x}"),
+                format!("{magic:#010x} at section offset {cursor}"),
+                "corrupted or unrecognized fatbin container header inside .nv_fatbin",
+            ));
+        }
+        let header_size = usize::from(read_u16_le(section, cursor + 6, subject)?);
+        let payload_size = read_u64_le(section, cursor + 8, subject)? as usize;
+        if header_size < 16 {
+            return Err(CudaError::kernel_artifact(
+                subject,
+                "fatbin header_size >= 16",
+                header_size.to_string(),
+                "invalid fatbin header_size",
+            ));
+        }
+        let total = header_size.checked_add(payload_size).ok_or_else(|| {
+            CudaError::kernel_artifact(
+                subject,
+                "valid fatbin size",
+                "overflow",
+                "fatbin size overflow",
+            )
+        })?;
+        let end = cursor.checked_add(total).ok_or_else(|| {
+            CudaError::kernel_artifact(
+                subject,
+                "in-bounds fatbin",
+                "overflow",
+                "fatbin end overflow",
+            )
+        })?;
+        let slice = section.get(cursor..end).ok_or_else(|| {
+            CudaError::kernel_artifact(
+                subject,
+                format!("fatbin end <= section len {}", section.len()),
+                end.to_string(),
+                "truncated fatbin container inside .nv_fatbin section",
+            )
+        })?;
+        out.push(slice.to_vec());
+        // Fatbin records are 8-byte aligned when linked across object files.
+        cursor = end.next_multiple_of(8);
+    }
+    Ok(())
+}
+
+/// Scans compiled device binary SASS via `cuobjdump -sass` when a kernel takes a `Peer`
+/// address table, blocking multicast TMA global instructions that can hang NVLink Fabric.
+pub fn scan_peer_sass_forbidden(
+    module_name: &str,
+    entry: &str,
+    image_bytes: &[u8],
+) -> Result<(), CudaError> {
+    let pid = std::process::id();
+    let hash_prefix = &sha256_hex(image_bytes)[..16];
+    let tmp_path = std::env::temp_dir().join(format!("makos-sass-{pid}-{hash_prefix}.bin"));
+    fs::write(&tmp_path, image_bytes).map_err(|err| {
+        CudaError::kernel_artifact(
+            format!("modules.{module_name}::{entry}"),
+            "writable temporary file for SASS scan",
+            err.to_string(),
+            "failed to write temporary artifact for peer SASS verification",
+        )
+    })?;
+
+    let output = Command::new("cuobjdump")
+        .arg("-sass")
+        .arg(&tmp_path)
+        .output();
+    let _ = fs::remove_file(&tmp_path);
+
+    let output = output.map_err(|err| {
+        CudaError::kernel_artifact(
+            format!("modules.{module_name}::{entry}"),
+            "available `cuobjdump` tool for peer kernel SASS verification",
+            err.to_string(),
+            "failed to execute `cuobjdump -sass` for peer-accessing kernel",
+        )
+    })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(CudaError::kernel_artifact(
+            format!("modules.{module_name}::{entry}"),
+            "cuobjdump exit status 0",
+            format!("status {:?}: {}", output.status.code(), stderr.trim()),
+            "cuobjdump -sass failed while auditing peer-accessing kernel",
+        ));
+    }
+
+    let sass = String::from_utf8_lossy(&output.stdout);
+    check_sass_text_for_peer_multicast(module_name, entry, &sass)
+}
+
+/// Pure-CPU check inspecting disassembled SASS text for forbidden peer multicast TMA ops.
+pub fn check_sass_text_for_peer_multicast(
+    module_name: &str,
+    entry: &str,
+    sass: &str,
+) -> Result<(), CudaError> {
+    for line in sass.lines() {
+        let upper = line.to_ascii_uppercase();
+        if upper.contains("MULTICAST")
+            && (upper.contains("TMA") || upper.contains("UTMA") || upper.contains("LDGSTS"))
+        {
+            return Err(CudaError::kernel_artifact(
+                format!("modules.{module_name}::{entry}"),
+                "no peer multicast TMA instructions in SASS",
+                line.trim().to_owned(),
+                "peer-accessing kernel contains forbidden multicast TMA SASS instruction",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn read_u16_le(bytes: &[u8], off: usize, subject: &str) -> Result<u16, CudaError> {
+    let slice = bytes.get(off..off + 2).ok_or_else(|| {
+        CudaError::kernel_artifact(
+            subject,
+            format!("at least {} bytes", off + 2),
+            format!("{} bytes", bytes.len()),
+            "unexpected EOF reading u16 from ELF/fatbin",
+        )
+    })?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_le(bytes: &[u8], off: usize, subject: &str) -> Result<u32, CudaError> {
+    let slice = bytes.get(off..off + 4).ok_or_else(|| {
+        CudaError::kernel_artifact(
+            subject,
+            format!("at least {} bytes", off + 4),
+            format!("{} bytes", bytes.len()),
+            "unexpected EOF reading u32 from ELF/fatbin",
+        )
+    })?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u64_le(bytes: &[u8], off: usize, subject: &str) -> Result<u64, CudaError> {
+    let slice = bytes.get(off..off + 8).ok_or_else(|| {
+        CudaError::kernel_artifact(
+            subject,
+            format!("at least {} bytes", off + 8),
+            format!("{} bytes", bytes.len()),
+            "unexpected EOF reading u64 from ELF/fatbin",
+        )
+    })?;
+    Ok(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+fn read_cstr(table: &[u8], start: usize) -> Option<&str> {
+    let tail = table.get(start..)?;
+    let nul = tail.iter().position(|&b| b == 0)?;
+    std::str::from_utf8(&tail[..nul]).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use makos_step::ErrorCategory;
+
+    use super::*;
+
+    fn make_fatbin_container(payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + payload.len());
+        out.extend_from_slice(&NV_FATBIN_MAGIC.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // version
+        out.extend_from_slice(&16u16.to_le_bytes()); // header_size
+        out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn build_synthetic_elf_with_fatbin(section_name: &str, section_data: &[u8]) -> Vec<u8> {
+        // Layout:
+        //   [0..64): ELF64 header
+        //   [64..64+shstr_len): .shstrtab
+        //   [fat_off..fat_off+section_data.len()): fatbin section
+        //   [sh_off..): 3 section headers (NULL, .shstrtab, section_name)
+        let mut shstrtab = Vec::new();
+        shstrtab.push(0);
+        let shstr_name_off = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".shstrtab\0");
+        let fat_name_off = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(section_name.as_bytes());
+        shstrtab.push(0);
+
+        let shstr_file_off = 64usize;
+        let fat_file_off = (shstr_file_off + shstrtab.len()).next_multiple_of(8);
+        let sh_off = (fat_file_off + section_data.len()).next_multiple_of(8);
+
+        let mut elf = vec![0u8; sh_off + 3 * 64];
+        elf[0..4].copy_from_slice(ELF_MAGIC);
+        elf[4] = ELFCLASS64;
+        elf[5] = ELFDATA2LSB;
+        elf[6] = 1; // EV_CURRENT
+        elf[40..48].copy_from_slice(&(sh_off as u64).to_le_bytes());
+        elf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        elf[60..62].copy_from_slice(&3u16.to_le_bytes()); // e_shnum
+        elf[62..64].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx = 1
+
+        elf[shstr_file_off..shstr_file_off + shstrtab.len()].copy_from_slice(&shstrtab);
+        elf[fat_file_off..fat_file_off + section_data.len()].copy_from_slice(section_data);
+
+        // Section header 1: .shstrtab
+        let sh1 = sh_off + 64;
+        elf[sh1..sh1 + 4].copy_from_slice(&shstr_name_off.to_le_bytes());
+        elf[sh1 + 24..sh1 + 32].copy_from_slice(&(shstr_file_off as u64).to_le_bytes());
+        elf[sh1 + 32..sh1 + 40].copy_from_slice(&(shstrtab.len() as u64).to_le_bytes());
+
+        // Section header 2: fatbin section
+        let sh2 = sh_off + 128;
+        elf[sh2..sh2 + 4].copy_from_slice(&fat_name_off.to_le_bytes());
+        elf[sh2 + 24..sh2 + 32].copy_from_slice(&(fat_file_off as u64).to_le_bytes());
+        elf[sh2 + 32..sh2 + 40].copy_from_slice(&(section_data.len() as u64).to_le_bytes());
+
+        elf
+    }
+
+    #[test]
+    fn elf64_nv_fatbin_extracts_single_and_multi_tu_containers() {
+        let c1 = make_fatbin_container(b"payload_one_1234");
+        let c2 = make_fatbin_container(b"payload_two_56789012");
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&c1);
+        combined.extend_from_slice(&[0u8; 8]); // alignment zero pad
+        combined.extend_from_slice(&c2);
+
+        let elf = build_synthetic_elf_with_fatbin(".nv_fatbin", &combined);
+        let images = extract_nv_fatbin_images("test_mod", "libtest.so", &elf).unwrap();
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0], c1);
+        assert_eq!(images[1], c2);
+
+        // Missing .nv_fatbin section is cleanly rejected as KernelArtifact.
+        let no_fat = build_synthetic_elf_with_fatbin(".text", &[1, 2, 3, 4]);
+        let err = extract_nv_fatbin_images("test_mod", "libno.so", &no_fat).unwrap_err();
+        assert_eq!(err.category, ErrorCategory::KernelArtifact);
+    }
+
+    #[test]
+    fn sha256_mismatch_sm_incompat_and_peer_sass_are_rejected_as_kernel_artifact() {
+        let data = b"\x7fELFsample-cubin-bytes";
+        let good_sha = sha256_hex(data);
+        let mut bad_sha = good_sha.clone();
+        bad_sha.replace_range(0..1, if good_sha.starts_with('0') { "1" } else { "0" });
+
+        let decl_bad = ModuleDecl {
+            sha256: bad_sha,
+            source: "sample.cubin".to_owned(),
+            kind: ModuleKind::Cubin,
+            target_sm: "sm_120".to_owned(),
+        };
+        let err = verify_artifact_sha256("m0", &decl_bad, data).unwrap_err();
+        assert_eq!(err.category, ErrorCategory::KernelArtifact);
+        assert!(err.to_string().contains(&good_sha));
+
+        // sm_100a must be rejected on sm_120.
+        let sm_err = check_device_sm_compatibility("m0", "sm_100a", 12, 0).unwrap_err();
+        assert_eq!(sm_err.category, ErrorCategory::KernelArtifact);
+        assert!(check_device_sm_compatibility("m0", "sm_120", 12, 0).is_ok());
+
+        // Peer multicast TMA SASS rejected, normal SASS accepted.
+        assert!(
+            check_sass_text_for_peer_multicast("m0", "k0", "/*0010*/ LDG.E R0, [R2.64] ;").is_ok()
+        );
+        let sass_err = check_sass_text_for_peer_multicast(
+            "m0",
+            "k0",
+            "/*0020*/ UTMACCTL.MULTICAST.2D [R4], [R6] ;",
+        )
+        .unwrap_err();
+        assert_eq!(sass_err.category, ErrorCategory::KernelArtifact);
+    }
+}
