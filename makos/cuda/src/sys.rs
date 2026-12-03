@@ -5,9 +5,10 @@
 
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use makos_step::{DType, SwizzleMode};
 
@@ -46,6 +47,8 @@ pub const CU_MEM_ACCESS_FLAGS_PROT_READWRITE: c_uint = 3;
 pub const CU_MEM_ALLOC_GRANULARITY_MINIMUM: c_uint = 0;
 pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 1;
 pub const CU_MEMHOSTREGISTER_PORTABLE: c_uint = 1;
+pub const CU_POINTER_ATTRIBUTE_MEMORY_TYPE: c_uint = 2;
+pub const CU_MEMORYTYPE_HOST: c_uint = 1;
 
 pub const CU_STREAM_NON_BLOCKING: c_uint = 1;
 pub const CU_EVENT_DISABLE_TIMING: c_uint = 2;
@@ -381,7 +384,6 @@ pub struct CudaDriver {
     pub cuDevicePrimaryCtxRetain: unsafe extern "C" fn(*mut CUcontext, CUdevice) -> CUresult,
     pub cuDevicePrimaryCtxRelease: unsafe extern "C" fn(CUdevice) -> CUresult,
     pub cuCtxSetCurrent: unsafe extern "C" fn(CUcontext) -> CUresult,
-    pub cuCtxSynchronize: unsafe extern "C" fn() -> CUresult,
     pub cuGetErrorName: unsafe extern "C" fn(CUresult, *mut *const c_char) -> CUresult,
     pub cuGetErrorString: unsafe extern "C" fn(CUresult, *mut *const c_char) -> CUresult,
 
@@ -399,9 +401,8 @@ pub struct CudaDriver {
     pub cuMemFreeHost: unsafe extern "C" fn(*mut c_void) -> CUresult,
     pub cuMemHostRegister: Option<unsafe extern "C" fn(*mut c_void, usize, c_uint) -> CUresult>,
     pub cuMemHostUnregister: Option<unsafe extern "C" fn(*mut c_void) -> CUresult>,
-    pub cuMemcpyHtoD: unsafe extern "C" fn(CUdeviceptr, *const c_void, usize) -> CUresult,
-    pub cuMemcpyDtoH: unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize) -> CUresult,
-    pub cuMemcpyDtoD: unsafe extern "C" fn(CUdeviceptr, CUdeviceptr, usize) -> CUresult,
+    pub cuPointerGetAttribute:
+        Option<unsafe extern "C" fn(*mut c_void, c_uint, CUdeviceptr) -> CUresult>,
     pub cuMemcpyHtoDAsync:
         unsafe extern "C" fn(CUdeviceptr, *const c_void, usize, CUstream) -> CUresult,
     pub cuMemcpyDtoHAsync:
@@ -496,7 +497,6 @@ impl CudaDriver {
             cuDevicePrimaryCtxRetain: lib.symbol("cuDevicePrimaryCtxRetain")?,
             cuDevicePrimaryCtxRelease: lib.symbol("cuDevicePrimaryCtxRelease_v2")?,
             cuCtxSetCurrent: lib.symbol("cuCtxSetCurrent")?,
-            cuCtxSynchronize: lib.symbol("cuCtxSynchronize")?,
             cuGetErrorName: lib.symbol("cuGetErrorName")?,
             cuGetErrorString: lib.symbol("cuGetErrorString")?,
 
@@ -512,9 +512,7 @@ impl CudaDriver {
             cuMemFreeHost: lib.symbol("cuMemFreeHost")?,
             cuMemHostRegister: lib.optional_symbol("cuMemHostRegister_v2"),
             cuMemHostUnregister: lib.optional_symbol("cuMemHostUnregister"),
-            cuMemcpyHtoD: lib.symbol("cuMemcpyHtoD_v2")?,
-            cuMemcpyDtoH: lib.symbol("cuMemcpyDtoH_v2")?,
-            cuMemcpyDtoD: lib.symbol("cuMemcpyDtoD_v2")?,
+            cuPointerGetAttribute: lib.optional_symbol("cuPointerGetAttribute"),
             cuMemcpyHtoDAsync: lib.symbol("cuMemcpyHtoDAsync_v2")?,
             cuMemcpyDtoHAsync: lib.symbol("cuMemcpyDtoHAsync_v2")?,
             cuMemcpyDtoDAsync: lib.symbol("cuMemcpyDtoDAsync_v2")?,
@@ -744,12 +742,37 @@ impl CublasLtLib {
 // Primary CUDA Context RAII Owner
 // ============================================================================
 
+/// Returns the process-wide per-device lifecycle `RwLock` protecting CUDA Graph capture windows
+/// (`write` lock) from concurrent context-mutating or implicit-sync CUDA Driver APIs on other
+/// threads sharing the same GPU's primary `CUcontext` (`read` lock).
+///
+/// Steady-state hot-path execution (`cuGraphLaunch`, eager `cuLaunchKernel`, `cublasLtMatmul`,
+/// async DMA, `cuStreamSynchronize`, `cuEventSynchronize`) never acquires this lock.
+fn device_capture_rwlock(device_ordinal: c_int) -> Arc<RwLock<()>> {
+    static LOCKS: OnceLock<Mutex<BTreeMap<c_int, Arc<RwLock<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        guard
+            .entry(device_ordinal)
+            .or_insert_with(|| Arc::new(RwLock::new(()))),
+    )
+}
+
 /// Retained primary CUDA context for one NVIDIA GPU device.
 pub struct CudaContext {
     driver: &'static CudaDriver,
     device_ordinal: c_int,
     device: CUdevice,
     ctx: CUcontext,
+    /// Process-wide per-device lock preventing cold-path context mutations (`cuModuleUnload`,
+    /// `cuMemFree`, VMM teardown, `cublasLtDestroy`, etc.) from invalidating an active CUDA Graph
+    /// capture on another thread sharing this device's primary `CUcontext`.
+    capture_lock: Arc<RwLock<()>>,
+    /// Non-blocking utility stream for synchronous zero-fills and helper copies,
+    /// avoiding legacy default stream 0 and global `cuCtxSynchronize()` barriers that
+    /// would invalidate concurrent CUDA Graph captures on other threads.
+    util_stream: Mutex<CUstream>,
     device_name: String,
     sm_major: u32,
     sm_minor: u32,
@@ -818,27 +841,47 @@ impl CudaContext {
         .max(0) as u32;
 
         let numa_node = detect_gpu_numa_node(driver, device);
+        let capture_lock = device_capture_rwlock(device_ordinal);
 
-        let mut ctx: CUcontext = std::ptr::null_mut();
-        // SAFETY: `ctx` is a valid stack `CUcontext` out-pointer and `device` is a valid `CUdevice`.
-        let rc = unsafe { (driver.cuDevicePrimaryCtxRetain)(&mut ctx, device) };
-        driver.check(rc, "cuDevicePrimaryCtxRetain")?;
+        let (ctx, util_stream) = {
+            let _lifecycle = capture_lock
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut ctx: CUcontext = std::ptr::null_mut();
+            // SAFETY: `ctx` is a valid stack `CUcontext` out-pointer and `device` is a valid `CUdevice`.
+            let rc = unsafe { (driver.cuDevicePrimaryCtxRetain)(&mut ctx, device) };
+            driver.check(rc, "cuDevicePrimaryCtxRetain")?;
 
-        // SAFETY: `ctx` was just retained by `cuDevicePrimaryCtxRetain`.
-        let rc = unsafe { (driver.cuCtxSetCurrent)(ctx) };
-        if let Err(err) = driver.check(rc, "cuCtxSetCurrent") {
-            // SAFETY: Release the primary context reference we just acquired on failure.
-            unsafe {
-                let _ = (driver.cuDevicePrimaryCtxRelease)(device);
+            // SAFETY: `ctx` was just retained by `cuDevicePrimaryCtxRetain`.
+            let rc = unsafe { (driver.cuCtxSetCurrent)(ctx) };
+            if let Err(err) = driver.check(rc, "cuCtxSetCurrent") {
+                // SAFETY: Release the primary context reference we just acquired on failure.
+                unsafe {
+                    let _ = (driver.cuDevicePrimaryCtxRelease)(device);
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
+
+            let mut util_stream: CUstream = std::ptr::null_mut();
+            // SAFETY: `util_stream` is a valid aligned out-pointer and `ctx` is current on this thread.
+            let rc = unsafe { (driver.cuStreamCreate)(&mut util_stream, CU_STREAM_NON_BLOCKING) };
+            if let Err(err) = driver.check(rc, "cuStreamCreate(util_stream)") {
+                // SAFETY: Release primary context reference on stream creation failure.
+                unsafe {
+                    let _ = (driver.cuDevicePrimaryCtxRelease)(device);
+                }
+                return Err(err);
+            }
+            (ctx, util_stream)
+        };
 
         Ok(Arc::new(Self {
             driver,
             device_ordinal,
             device,
             ctx,
+            capture_lock,
+            util_stream: Mutex::new(util_stream),
             device_name,
             sm_major,
             sm_minor,
@@ -853,6 +896,50 @@ impl CudaContext {
         // SAFETY: `self.ctx` remains retained for the entire lifetime of `self`.
         let rc = unsafe { (self.driver.cuCtxSetCurrent)(self.ctx) };
         self.driver.check(rc, "cuCtxSetCurrent")
+    }
+
+    /// Acquires the exclusive per-device guard across `cuStreamBeginCapture` .. `cuStreamEndCapture`
+    /// so no concurrent thread sharing this GPU's primary context runs context-mutating or
+    /// implicit-sync driver APIs during stream capture.
+    pub(crate) fn lock_graph_capture(&self) -> RwLockWriteGuard<'_, ()> {
+        self.capture_lock
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Acquires the shared per-device lifecycle guard around cold-path context-mutating or
+    /// implicit-sync driver APIs (module load/unload, memory alloc/free, VMM map/unmap, host
+    /// registration, stream/event lifecycle, cuBLASLt lifecycle, graph instantiation/destruction).
+    ///
+    /// Callers MUST release this guard before invoking helpers or dropping handles that also
+    /// acquire `lock_context_lifecycle`.
+    pub(crate) fn lock_context_lifecycle(&self) -> RwLockReadGuard<'_, ()> {
+        self.capture_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Executes `f` against this context's dedicated `CU_STREAM_NON_BLOCKING` utility stream and
+    /// synchronizes only that stream before returning (never touching legacy stream 0 or global
+    /// `cuCtxSynchronize`, so concurrent thread-local CUDA Graph captures remain undisturbed).
+    pub fn with_util_stream<F>(&self, subject: &str, f: F) -> Result<(), CudaError>
+    where
+        F: FnOnce(CUstream) -> Result<(), CudaError>,
+    {
+        self.bind_current()?;
+        let guard = self
+            .util_stream
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let stream = *guard;
+        let res = f(stream);
+        // SAFETY: `stream` is this context's live non-blocking utility stream and `self.ctx` is bound.
+        // Always synchronize before returning (even if `f` failed partway) so any already-enqueued
+        // async operation completes before caller buffers are dropped.
+        let sync_rc = unsafe { (self.driver.cuStreamSynchronize)(stream) };
+        res?;
+        self.driver
+            .check(sync_rc, &format!("cuStreamSynchronize({subject})"))
     }
 
     /// Returns the loaded CUDA Driver function table.
@@ -903,6 +990,18 @@ impl CudaContext {
 
 impl Drop for CudaContext {
     fn drop(&mut self) {
+        let stream = *self
+            .util_stream
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lifecycle = self.lock_context_lifecycle();
+        if self.bind_current().is_ok() && !stream.is_null() {
+            // SAFETY: `stream` was created by `cuStreamCreate` in `CudaContext::new` and is
+            // destroyed exactly once before releasing the primary context.
+            unsafe {
+                let _ = (self.driver.cuStreamDestroy)(stream);
+            }
+        }
         // SAFETY: `self.device` had its primary context retained once in `CudaContext::new`.
         unsafe {
             let _ = (self.driver.cuDevicePrimaryCtxRelease)(self.device);

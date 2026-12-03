@@ -20,7 +20,7 @@ use vericache::{
 };
 
 use crate::error::CudaError;
-use crate::memory::{CudaEvent, CudaStream, DeviceBuffer, VmmStatePool};
+use crate::memory::{CudaEvent, CudaStream, DeviceBuffer, RegisteredHostSlab, VmmStatePool};
 use crate::sys::CudaContext;
 use crate::tensors::{RankAssignment, Tensors, load_weight_bind_to_device};
 
@@ -376,6 +376,74 @@ impl ResidentResources {
             pool.enqueue_copy_plan(plan, &self.transfer_stream)?;
         }
         self.transfer_stream.synchronize()
+    }
+
+    /// Pins a `VeriCache` Host DRAM slab via runtime-`dlopen` `cuMemHostRegister_v2` so all
+    /// `publish_*` / `hydrate_*` calls execute true 1-hop asynchronous Copy Engine DMA with zero
+    /// pageable-memory staging bounce, while keeping zero build-time CUDA linkage in `vericache`.
+    ///
+    /// Call [`ResidentResources::unpin_vericache_host_slab`] (or drop the returned guard) before
+    /// the `VeriCache` session / owning `NodeStorage` ends.
+    pub fn pin_vericache_host_slab<T, E, P, R, RT>(
+        &self,
+        cache: &mut VeriCache<'_, T, E, P, R, RT>,
+    ) -> Result<RegisteredHostSlab, CudaError>
+    where
+        T: ByteTransport,
+        E: EvictionPolicy,
+        P: TieringPolicy,
+        R: PeerRoutingPolicy,
+        RT: DeviceRuntime,
+    {
+        if cache.is_host_pinned() {
+            return Err(CudaError::caller_api(
+                "pin_vericache_host_slab",
+                "unpinned VeriCache Host DRAM slab",
+                "already pinned",
+                "VeriCache Host DRAM slab is already pinned for device DMA",
+            ));
+        }
+        let region = cache.host_slab_region();
+        // SAFETY: `VeriCache::host_slab_region()` returns the live, page-aligned Host DRAM slab
+        // backing `cache`; callers must unpin or drop the returned `RegisteredHostSlab` before
+        // the owning `NodeStorage` / `VeriCache` session ends.
+        let slab = unsafe {
+            RegisteredHostSlab::register(Arc::clone(&self.ctx), region.base_addr, region.byte_len)?
+        };
+        cache.set_external_host_pinned(true);
+        Ok(slab)
+    }
+
+    /// Drains any pending transfer-stream DMA, unregisters `slab` via `cuMemHostUnregister`, and
+    /// clears `VeriCache`'s external host-pinning flag.
+    pub fn unpin_vericache_host_slab<T, E, P, R, RT>(
+        &self,
+        cache: &mut VeriCache<'_, T, E, P, R, RT>,
+        slab: RegisteredHostSlab,
+    ) -> Result<(), CudaError>
+    where
+        T: ByteTransport,
+        E: EvictionPolicy,
+        P: TieringPolicy,
+        R: PeerRoutingPolicy,
+        RT: DeviceRuntime,
+    {
+        let region = cache.host_slab_region();
+        if slab.base_addr() != region.base_addr || slab.byte_len() != region.byte_len {
+            return Err(CudaError::caller_api(
+                "unpin_vericache_host_slab",
+                format!(
+                    "slab matching VeriCache HostSlabRegion ({:#x}, {} bytes)",
+                    region.base_addr, region.byte_len
+                ),
+                format!("({:#x}, {} bytes)", slab.base_addr(), slab.byte_len()),
+                "RegisteredHostSlab does not match the provided VeriCache instance",
+            ));
+        }
+        let sync_res = self.transfer_stream.synchronize();
+        drop(slab);
+        cache.set_external_host_pinned(false);
+        sync_res
     }
 
     /// Publishes physical pages from `state_name` directly into `VeriCache` Host DRAM frames via

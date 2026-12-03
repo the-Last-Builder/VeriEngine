@@ -21,7 +21,8 @@ pub use artifact::{
 };
 pub use error::CudaError;
 pub use memory::{
-    CudaEvent, CudaStream, DeviceBuffer, PinnedHostBuffer, VmmStateLayout, VmmStatePool,
+    CudaEvent, CudaStream, DeviceBuffer, PinnedHostBuffer, RegisteredHostSlab, VmmStateLayout,
+    VmmStatePool,
 };
 pub use profile::{BufferHandle, Engine, EngineConfig, PendingStep, ProgramHandle, VarHandle};
 pub use resident::{ResidentResources, ResidentWeight, StatePoolCapacity};

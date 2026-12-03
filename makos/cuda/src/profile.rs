@@ -98,6 +98,7 @@ struct LoadedModule {
 
 impl Drop for LoadedModule {
     fn drop(&mut self) {
+        let _lifecycle = self.ctx.lock_context_lifecycle();
         if self.ctx.bind_current().is_ok() {
             for &m in &self.handles {
                 // SAFETY: Each `CUmodule` handle was created by `cuModuleLoadData` and is unloaded once.
@@ -116,6 +117,7 @@ struct CapturedGraph {
 
 impl Drop for CapturedGraph {
     fn drop(&mut self) {
+        let _lifecycle = self.ctx.lock_context_lifecycle();
         if self.ctx.bind_current().is_ok() {
             // SAFETY: `self.exec` was created by `cuGraphInstantiateWithFlags` and destroyed once.
             unsafe {
@@ -172,18 +174,24 @@ struct CublasLtState {
 
 impl CublasLtState {
     fn new(ctx: Arc<CudaContext>, num_lanes: usize) -> Result<Self, CudaError> {
-        ctx.bind_current()?;
         let lib = CublasLtLib::load()?;
-        let mut handle: cublasLtHandle_t = std::ptr::null_mut();
-        // SAFETY: `handle` is a valid stack out-pointer and `ctx` is current.
-        let rc = unsafe { (lib.cublasLtCreate)(&mut handle) };
-        lib.check(rc, "cublasLtCreate")?;
+        let handle = {
+            let _lifecycle = ctx.lock_context_lifecycle();
+            ctx.bind_current()?;
+            let mut handle: cublasLtHandle_t = std::ptr::null_mut();
+            // SAFETY: `handle` is a valid stack out-pointer and `ctx` is current.
+            let rc = unsafe { (lib.cublasLtCreate)(&mut handle) };
+            lib.check(rc, "cublasLtCreate")?;
+            handle
+        };
 
         let mut lane_workspaces = Vec::with_capacity(num_lanes);
         for _ in 0..num_lanes {
             match DeviceBuffer::alloc_zeroed(Arc::clone(&ctx), CUBLASLT_WORKSPACE_BYTES_PER_LANE) {
                 Ok(ws) => lane_workspaces.push(ws),
                 Err(err) => {
+                    let _lifecycle = ctx.lock_context_lifecycle();
+                    let _ = ctx.bind_current();
                     // SAFETY: Destroy `handle` before propagating workspace allocation failure.
                     unsafe {
                         let _ = (lib.cublasLtDestroy)(handle);
@@ -208,6 +216,9 @@ impl CublasLtState {
         if self.plan_cache.contains_key(&key) {
             return Ok(());
         }
+        // Hold the shared context lifecycle guard in case `cublasLtMatmulAlgoGetHeuristic`
+        // lazily loads internal cuBLASLt device modules into the shared primary context.
+        let _lifecycle = self.ctx.lock_context_lifecycle();
         self.ctx.bind_current()?;
         let lib = self.lib;
 
@@ -465,6 +476,7 @@ impl CublasLtState {
 impl Drop for CublasLtState {
     fn drop(&mut self) {
         self.plan_cache.clear();
+        let _lifecycle = self.ctx.lock_context_lifecycle();
         if self.ctx.bind_current().is_ok() {
             // SAFETY: `self.handle` was created by `cublasLtCreate` and is destroyed once here.
             unsafe {
@@ -814,33 +826,38 @@ impl LoadedProfile {
             let (_path, raw_bytes) =
                 load_verified_artifact_bytes(mod_name, mod_decl, artifact_roots)?;
             let images = extract_device_images(mod_name, mod_decl, &raw_bytes)?;
-            let mut handles = Vec::with_capacity(images.len());
-            for (img_idx, img) in images.iter().enumerate() {
-                let mut cu_mod: CUmodule = std::ptr::null_mut();
-                // SAFETY: `img` is a verified `.cubin` ELF or `0xba55ed50` fatbin image slice.
-                let rc = unsafe {
-                    (ctx.driver().cuModuleLoadData)(&mut cu_mod, img.as_ptr() as *const c_void)
-                };
-                if let Err(err) = ctx.driver().check(
-                    rc,
-                    &format!("cuModuleLoadData(modules.{mod_name}[{img_idx}])"),
-                ) {
-                    // Clean up already-loaded sub-modules on failure.
-                    for &prev in &handles {
-                        // SAFETY: Unload previously loaded sub-module handles on error.
-                        unsafe {
-                            let _ = (ctx.driver().cuModuleUnload)(prev);
+            let handles = {
+                let _lifecycle = ctx.lock_context_lifecycle();
+                ctx.bind_current()?;
+                let mut handles = Vec::with_capacity(images.len());
+                for (img_idx, img) in images.iter().enumerate() {
+                    let mut cu_mod: CUmodule = std::ptr::null_mut();
+                    // SAFETY: `img` is a verified `.cubin` ELF or `0xba55ed50` fatbin image slice.
+                    let rc = unsafe {
+                        (ctx.driver().cuModuleLoadData)(&mut cu_mod, img.as_ptr() as *const c_void)
+                    };
+                    if let Err(err) = ctx.driver().check(
+                        rc,
+                        &format!("cuModuleLoadData(modules.{mod_name}[{img_idx}])"),
+                    ) {
+                        // Clean up already-loaded sub-modules on failure.
+                        for &prev in &handles {
+                            // SAFETY: Unload previously loaded sub-module handles on error.
+                            unsafe {
+                                let _ = (ctx.driver().cuModuleUnload)(prev);
+                            }
                         }
+                        return Err(CudaError::kernel_artifact(
+                            format!("modules.{mod_name}"),
+                            "loadable CUDA device binary for active GPU",
+                            err.actual,
+                            err.message,
+                        ));
                     }
-                    return Err(CudaError::kernel_artifact(
-                        format!("modules.{mod_name}"),
-                        "loadable CUDA device binary for active GPU",
-                        err.actual,
-                        err.message,
-                    ));
+                    handles.push(cu_mod);
                 }
-                handles.push(cu_mod);
-            }
+                handles
+            };
             modules_by_sha.insert(
                 digest,
                 LoadedModule {
@@ -955,20 +972,24 @@ impl LoadedProfile {
                                     "requested dynamic shared memory exceeds device opt-in limit",
                                 ));
                             }
-                            // SAFETY: `func` is a valid resolved `CUfunction` on the current context.
-                            let rc = unsafe {
-                                (ctx.driver().cuFuncSetAttribute)(
-                                    func,
-                                    CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                                    max_smem_u32 as c_int,
-                                )
-                            };
-                            ctx.driver().check(
-                                rc,
-                                &format!(
-                                    "cuFuncSetAttribute({module}::{entry}, MAX_DYNAMIC_SHARED_SIZE)"
-                                ),
-                            )?;
+                            {
+                                let _lifecycle = ctx.lock_context_lifecycle();
+                                ctx.bind_current()?;
+                                // SAFETY: `func` is a valid resolved `CUfunction` on the current context.
+                                let rc = unsafe {
+                                    (ctx.driver().cuFuncSetAttribute)(
+                                        func,
+                                        CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                        max_smem_u32 as c_int,
+                                    )
+                                };
+                                ctx.driver().check(
+                                    rc,
+                                    &format!(
+                                        "cuFuncSetAttribute({module}::{entry}, MAX_DYNAMIC_SHARED_SIZE)"
+                                    ),
+                                )?;
+                            }
                         }
 
                         resolved_funcs.insert((op_name.clone(), l_idx), func);
@@ -2181,21 +2202,31 @@ impl Engine {
         let ctx = &self.profile.ctx;
         let driver = ctx.driver();
         let stream0 = &self.profile.lanes[0];
-        ctx.bind_current()?;
+        let (emit_res, end_rc, graph) = {
+            // Hold the exclusive per-device capture guard across `cuStreamBeginCapture` ..
+            // `cuStreamEndCapture` so concurrent threads sharing this GPU's primary context
+            // cannot run `cuModuleUnload` / `cuMemFree` / VMM teardown / `cublasLtDestroy`
+            // and invalidate the stream capture (`CUDA_ERROR_STREAM_CAPTURE_INVALIDATED`).
+            let _capture_guard = ctx.lock_graph_capture();
+            ctx.bind_current()?;
 
-        // SAFETY: Beginning thread-local stream capture on `stream0` (non-blocking stream).
-        let rc = unsafe {
-            (driver.cuStreamBeginCapture)(stream0.raw(), CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+            // SAFETY: Beginning thread-local stream capture on `stream0` (non-blocking stream).
+            let rc = unsafe {
+                (driver.cuStreamBeginCapture)(stream0.raw(), CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+            };
+            driver.check(rc, "cuStreamBeginCapture")?;
+
+            let emit_res = self
+                .profile
+                .emit_program_calls(prog_idx, var_vals, derive_sources);
+            let mut graph: CUgraph = std::ptr::null_mut();
+            // SAFETY: Always end stream capture even if `emit_program_calls` failed so the stream
+            // never remains stuck in capturing state.
+            let end_rc = unsafe { (driver.cuStreamEndCapture)(stream0.raw(), &mut graph) };
+            (emit_res, end_rc, graph)
         };
-        driver.check(rc, "cuStreamBeginCapture")?;
 
-        let emit_res = self
-            .profile
-            .emit_program_calls(prog_idx, var_vals, derive_sources);
-        let mut graph: CUgraph = std::ptr::null_mut();
-        // SAFETY: Always end stream capture even if `emit_program_calls` failed so the stream
-        // never remains stuck in capturing state.
-        let end_rc = unsafe { (driver.cuStreamEndCapture)(stream0.raw(), &mut graph) };
+        let _lifecycle = ctx.lock_context_lifecycle();
         if let Err(err) = emit_res {
             if !graph.is_null() {
                 // SAFETY: Release any partial `CUgraph` returned by `cuStreamEndCapture` on error.
@@ -2537,8 +2568,12 @@ fn resolve_and_verify_kernel_abi(
 
     for (img_idx, &cu_mod) in loaded_mod.handles.iter().enumerate() {
         let mut func: CUfunction = std::ptr::null_mut();
-        // SAFETY: `cu_mod` is a valid loaded `CUmodule` and `c_entry` is a valid C string.
-        let rc = unsafe { (ctx.driver().cuModuleGetFunction)(&mut func, cu_mod, c_entry.as_ptr()) };
+        let rc = {
+            let _lifecycle = ctx.lock_context_lifecycle();
+            ctx.bind_current()?;
+            // SAFETY: `cu_mod` is a valid loaded `CUmodule` and `c_entry` is a valid C string.
+            unsafe { (ctx.driver().cuModuleGetFunction)(&mut func, cu_mod, c_entry.as_ptr()) }
+        };
         if rc == CUDA_ERROR_NOT_FOUND {
             continue;
         }

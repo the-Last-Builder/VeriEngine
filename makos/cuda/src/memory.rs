@@ -11,8 +11,9 @@ use crate::error::CudaError;
 use crate::sys::{
     CU_EVENT_DISABLE_TIMING, CU_MEM_ACCESS_FLAGS_PROT_READWRITE, CU_MEM_ALLOC_GRANULARITY_MINIMUM,
     CU_MEM_LOCATION_TYPE_DEVICE, CU_MEMHOSTALLOC_PORTABLE, CU_MEMHOSTREGISTER_PORTABLE,
-    CU_STREAM_NON_BLOCKING, CUdeviceptr, CUevent, CUmemAccessDesc, CUmemAllocationProp,
-    CUmemGenericAllocationHandle, CUmemLocation, CUstream, CudaContext,
+    CU_MEMORYTYPE_HOST, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, CU_STREAM_NON_BLOCKING, CUdeviceptr,
+    CUevent, CUmemAccessDesc, CUmemAllocationProp, CUmemGenericAllocationHandle, CUmemLocation,
+    CUstream, CudaContext,
 };
 
 // Linux `mbind` constants for best-effort local-NUMA pinned staging binding.
@@ -35,11 +36,15 @@ unsafe impl Send for CudaStream {}
 impl CudaStream {
     /// Creates a new `CU_STREAM_NON_BLOCKING` stream on `ctx`.
     pub fn new(ctx: Arc<CudaContext>) -> Result<Self, CudaError> {
-        ctx.bind_current()?;
-        let mut raw: CUstream = std::ptr::null_mut();
-        // SAFETY: `raw` is a valid aligned out-pointer and `ctx` is current on this thread.
-        let rc = unsafe { (ctx.driver().cuStreamCreate)(&mut raw, CU_STREAM_NON_BLOCKING) };
-        ctx.driver().check(rc, "cuStreamCreate")?;
+        let raw = {
+            let _lifecycle = ctx.lock_context_lifecycle();
+            ctx.bind_current()?;
+            let mut raw: CUstream = std::ptr::null_mut();
+            // SAFETY: `raw` is a valid aligned out-pointer and `ctx` is current on this thread.
+            let rc = unsafe { (ctx.driver().cuStreamCreate)(&mut raw, CU_STREAM_NON_BLOCKING) };
+            ctx.driver().check(rc, "cuStreamCreate")?;
+            raw
+        };
         Ok(Self { ctx, raw })
     }
 
@@ -67,6 +72,7 @@ impl CudaStream {
 
 impl Drop for CudaStream {
     fn drop(&mut self) {
+        let _lifecycle = self.ctx.lock_context_lifecycle();
         if self.ctx.bind_current().is_ok() {
             // SAFETY: `self.raw` was created by `cuStreamCreate` and is destroyed exactly once here.
             unsafe {
@@ -88,11 +94,15 @@ unsafe impl Send for CudaEvent {}
 impl CudaEvent {
     /// Creates a new lightweight event with timing disabled.
     pub fn new(ctx: Arc<CudaContext>) -> Result<Self, CudaError> {
-        ctx.bind_current()?;
-        let mut raw: CUevent = std::ptr::null_mut();
-        // SAFETY: `raw` is a valid stack out-pointer and `ctx` is current.
-        let rc = unsafe { (ctx.driver().cuEventCreate)(&mut raw, CU_EVENT_DISABLE_TIMING) };
-        ctx.driver().check(rc, "cuEventCreate")?;
+        let raw = {
+            let _lifecycle = ctx.lock_context_lifecycle();
+            ctx.bind_current()?;
+            let mut raw: CUevent = std::ptr::null_mut();
+            // SAFETY: `raw` is a valid stack out-pointer and `ctx` is current.
+            let rc = unsafe { (ctx.driver().cuEventCreate)(&mut raw, CU_EVENT_DISABLE_TIMING) };
+            ctx.driver().check(rc, "cuEventCreate")?;
+            raw
+        };
         Ok(Self { ctx, raw })
     }
 
@@ -120,6 +130,7 @@ impl CudaEvent {
 
 impl Drop for CudaEvent {
     fn drop(&mut self) {
+        let _lifecycle = self.ctx.lock_context_lifecycle();
         if self.ctx.bind_current().is_ok() {
             // SAFETY: `self.raw` was created by `cuEventCreate` and is destroyed exactly once here.
             unsafe {
@@ -156,32 +167,27 @@ impl DeviceBuffer {
                 "device buffer allocation size must be positive",
             ));
         }
-        ctx.bind_current()?;
-        let mut ptr: CUdeviceptr = 0;
-        // SAFETY: `ptr` is a valid aligned out-pointer and `size_bytes >= 1`.
-        let rc = unsafe { (ctx.driver().cuMemAlloc)(&mut ptr, size_bytes) };
-        ctx.driver()
-            .check(rc, &format!("cuMemAlloc({size_bytes} bytes)"))?;
-        // SAFETY: `ptr` is a freshly allocated valid device range of `size_bytes` bytes.
-        let rc =
-            unsafe { (ctx.driver().cuMemsetD8Async)(ptr, 0, size_bytes, std::ptr::null_mut()) };
-        if let Err(err) = ctx
-            .driver()
-            .check(rc, "cuMemsetD8Async(DeviceBuffer::alloc_zeroed)")
-        {
+        let ptr = {
+            let _lifecycle = ctx.lock_context_lifecycle();
+            ctx.bind_current()?;
+            let mut ptr: CUdeviceptr = 0;
+            // SAFETY: `ptr` is a valid aligned out-pointer and `size_bytes >= 1`.
+            let rc = unsafe { (ctx.driver().cuMemAlloc)(&mut ptr, size_bytes) };
+            ctx.driver()
+                .check(rc, &format!("cuMemAlloc({size_bytes} bytes)"))?;
+            ptr
+        };
+        let zero_res = ctx.with_util_stream("DeviceBuffer::alloc_zeroed", |stream| {
+            // SAFETY: `ptr` is a freshly allocated valid device range of `size_bytes` bytes and
+            // `stream` is this context's live non-blocking utility stream.
+            let rc = unsafe { (ctx.driver().cuMemsetD8Async)(ptr, 0, size_bytes, stream) };
+            ctx.driver()
+                .check(rc, "cuMemsetD8Async(DeviceBuffer::alloc_zeroed)")
+        });
+        if let Err(err) = zero_res {
+            let _lifecycle = ctx.lock_context_lifecycle();
+            let _ = ctx.bind_current();
             // SAFETY: Free the allocation we just created before propagating error.
-            unsafe {
-                let _ = (ctx.driver().cuMemFree)(ptr);
-            }
-            return Err(err);
-        }
-        // SAFETY: Synchronize default stream so zero-initialization completes before caller use.
-        let rc = unsafe { (ctx.driver().cuCtxSynchronize)() };
-        if let Err(err) = ctx
-            .driver()
-            .check(rc, "cuCtxSynchronize(DeviceBuffer::alloc_zeroed)")
-        {
-            // SAFETY: Free allocation on error.
             unsafe {
                 let _ = (ctx.driver().cuMemFree)(ptr);
             }
@@ -225,17 +231,20 @@ impl DeviceBuffer {
         if src.is_empty() {
             return Ok(());
         }
-        self.ctx.bind_current()?;
-        // SAFETY: `self.ptr + byte_offset` is within `[self.ptr, self.ptr + self.size_bytes)`
-        // and `src` is a valid readable slice of `src.len()` bytes.
-        let rc = unsafe {
-            (self.ctx.driver().cuMemcpyHtoD)(
-                self.ptr + byte_offset as u64,
-                src.as_ptr() as *const c_void,
-                src.len(),
-            )
-        };
-        self.ctx.driver().check(rc, "cuMemcpyHtoD")
+        self.ctx
+            .with_util_stream("DeviceBuffer::copy_from_host", |stream| {
+                // SAFETY: `self.ptr + byte_offset` is within `[self.ptr, self.ptr + self.size_bytes)`,
+                // `src` remains valid until `with_util_stream` synchronizes `stream`.
+                let rc = unsafe {
+                    (self.ctx.driver().cuMemcpyHtoDAsync)(
+                        self.ptr + byte_offset as u64,
+                        src.as_ptr() as *const c_void,
+                        src.len(),
+                        stream,
+                    )
+                };
+                self.ctx.driver().check(rc, "cuMemcpyHtoDAsync")
+            })
     }
 
     /// Synchronously downloads `[byte_offset..byte_offset + dst.len())` into `dst`.
@@ -259,16 +268,20 @@ impl DeviceBuffer {
         if dst.is_empty() {
             return Ok(());
         }
-        self.ctx.bind_current()?;
-        // SAFETY: `self.ptr + byte_offset` is within bounds and `dst` is a valid writable slice.
-        let rc = unsafe {
-            (self.ctx.driver().cuMemcpyDtoH)(
-                dst.as_mut_ptr() as *mut c_void,
-                self.ptr + byte_offset as u64,
-                dst.len(),
-            )
-        };
-        self.ctx.driver().check(rc, "cuMemcpyDtoH")
+        self.ctx
+            .with_util_stream("DeviceBuffer::copy_to_host", |stream| {
+                // SAFETY: `self.ptr + byte_offset` is within bounds and `dst` remains valid until
+                // `with_util_stream` synchronizes `stream`.
+                let rc = unsafe {
+                    (self.ctx.driver().cuMemcpyDtoHAsync)(
+                        dst.as_mut_ptr() as *mut c_void,
+                        self.ptr + byte_offset as u64,
+                        dst.len(),
+                        stream,
+                    )
+                };
+                self.ctx.driver().check(rc, "cuMemcpyDtoHAsync")
+            })
     }
 
     /// Uploads `src` into `[byte_offset..byte_offset + src.len())` ordered strictly on `stream`
@@ -359,6 +372,7 @@ impl DeviceBuffer {
 
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
+        let _lifecycle = self.ctx.lock_context_lifecycle();
         if self.ctx.bind_current().is_ok() {
             // SAFETY: `self.ptr` was allocated by `cuMemAlloc_v2` and is freed exactly once here.
             unsafe {
@@ -530,93 +544,91 @@ impl VmmStatePool {
             }
         };
 
-        ctx.bind_current()?;
         let driver = ctx.driver();
-        let prop = CUmemAllocationProp::pinned_device(ctx.device_ordinal());
-        let mut granularity: usize = 0;
-        // SAFETY: `granularity` and `prop` are valid stack values for `cuMemGetAllocationGranularity`.
-        let rc = unsafe {
-            (driver.cuMemGetAllocationGranularity)(
-                &mut granularity,
-                &prop,
-                CU_MEM_ALLOC_GRANULARITY_MINIMUM,
-            )
+        let (base_ptr, reserved_bytes, phys_handle) = {
+            let _lifecycle = ctx.lock_context_lifecycle();
+            ctx.bind_current()?;
+            let prop = CUmemAllocationProp::pinned_device(ctx.device_ordinal());
+            let mut granularity: usize = 0;
+            // SAFETY: `granularity` and `prop` are valid stack values for `cuMemGetAllocationGranularity`.
+            let rc = unsafe {
+                (driver.cuMemGetAllocationGranularity)(
+                    &mut granularity,
+                    &prop,
+                    CU_MEM_ALLOC_GRANULARITY_MINIMUM,
+                )
+            };
+            driver.check(rc, "cuMemGetAllocationGranularity")?;
+            if granularity == 0 {
+                return Err(CudaError::cuda_driver(
+                    format!("VmmStatePool({name})"),
+                    "granularity >= 1",
+                    "0",
+                    "CUDA VMM returned zero allocation granularity",
+                ));
+            }
+
+            let reserved_bytes = logical_bytes.max(1).next_multiple_of(granularity);
+            let mut base_ptr: CUdeviceptr = 0;
+            // SAFETY: Reserving an aligned virtual address range of `reserved_bytes` bytes.
+            let rc = unsafe {
+                (driver.cuMemAddressReserve)(&mut base_ptr, reserved_bytes, granularity, 0, 0)
+            };
+            driver.check(rc, &format!("cuMemAddressReserve({reserved_bytes})"))?;
+
+            let mut phys_handle: CUmemGenericAllocationHandle = 0;
+            // SAFETY: Allocating `reserved_bytes` of pinned device physical memory via VMM.
+            let rc = unsafe { (driver.cuMemCreate)(&mut phys_handle, reserved_bytes, &prop, 0) };
+            if let Err(err) = driver.check(rc, &format!("cuMemCreate({reserved_bytes})")) {
+                // SAFETY: Free reserved VA range on failure.
+                unsafe {
+                    let _ = (driver.cuMemAddressFree)(base_ptr, reserved_bytes);
+                }
+                return Err(err);
+            }
+
+            // SAFETY: `base_ptr` and `phys_handle` are both `reserved_bytes` aligned to `granularity`.
+            let rc = unsafe { (driver.cuMemMap)(base_ptr, reserved_bytes, 0, phys_handle, 0) };
+            if let Err(err) = driver.check(rc, "cuMemMap") {
+                // SAFETY: Release physical allocation and VA reservation on map failure.
+                unsafe {
+                    let _ = (driver.cuMemRelease)(phys_handle);
+                    let _ = (driver.cuMemAddressFree)(base_ptr, reserved_bytes);
+                }
+                return Err(err);
+            }
+
+            let access = CUmemAccessDesc {
+                location: CUmemLocation {
+                    r#type: CU_MEM_LOCATION_TYPE_DEVICE,
+                    id: ctx.device_ordinal(),
+                },
+                flags: CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+            };
+            // SAFETY: Granting RW access to the mapped `[base_ptr, base_ptr + reserved_bytes)` range.
+            let rc = unsafe { (driver.cuMemSetAccess)(base_ptr, reserved_bytes, &access, 1) };
+            if let Err(err) = driver.check(rc, "cuMemSetAccess") {
+                // SAFETY: Unmap, release handle, and free VA range on failure.
+                unsafe {
+                    let _ = (driver.cuMemUnmap)(base_ptr, reserved_bytes);
+                    let _ = (driver.cuMemRelease)(phys_handle);
+                    let _ = (driver.cuMemAddressFree)(base_ptr, reserved_bytes);
+                }
+                return Err(err);
+            }
+            (base_ptr, reserved_bytes, phys_handle)
         };
-        driver.check(rc, "cuMemGetAllocationGranularity")?;
-        if granularity == 0 {
-            return Err(CudaError::cuda_driver(
-                format!("VmmStatePool({name})"),
-                "granularity >= 1",
-                "0",
-                "CUDA VMM returned zero allocation granularity",
-            ));
-        }
 
-        let reserved_bytes = logical_bytes.max(1).next_multiple_of(granularity);
-        let mut base_ptr: CUdeviceptr = 0;
-        // SAFETY: Reserving an aligned virtual address range of `reserved_bytes` bytes.
-        let rc = unsafe {
-            (driver.cuMemAddressReserve)(&mut base_ptr, reserved_bytes, granularity, 0, 0)
-        };
-        driver.check(rc, &format!("cuMemAddressReserve({reserved_bytes})"))?;
-
-        let mut phys_handle: CUmemGenericAllocationHandle = 0;
-        // SAFETY: Allocating `reserved_bytes` of pinned device physical memory via VMM.
-        let rc = unsafe { (driver.cuMemCreate)(&mut phys_handle, reserved_bytes, &prop, 0) };
-        if let Err(err) = driver.check(rc, &format!("cuMemCreate({reserved_bytes})")) {
-            // SAFETY: Free reserved VA range on failure.
-            unsafe {
-                let _ = (driver.cuMemAddressFree)(base_ptr, reserved_bytes);
-            }
-            return Err(err);
-        }
-
-        // SAFETY: `base_ptr` and `phys_handle` are both `reserved_bytes` aligned to `granularity`.
-        let rc = unsafe { (driver.cuMemMap)(base_ptr, reserved_bytes, 0, phys_handle, 0) };
-        if let Err(err) = driver.check(rc, "cuMemMap") {
-            // SAFETY: Release physical allocation and VA reservation on map failure.
-            unsafe {
-                let _ = (driver.cuMemRelease)(phys_handle);
-                let _ = (driver.cuMemAddressFree)(base_ptr, reserved_bytes);
-            }
-            return Err(err);
-        }
-
-        let access = CUmemAccessDesc {
-            location: CUmemLocation {
-                r#type: CU_MEM_LOCATION_TYPE_DEVICE,
-                id: ctx.device_ordinal(),
-            },
-            flags: CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
-        };
-        // SAFETY: Granting RW access to the mapped `[base_ptr, base_ptr + reserved_bytes)` range.
-        let rc = unsafe { (driver.cuMemSetAccess)(base_ptr, reserved_bytes, &access, 1) };
-        if let Err(err) = driver.check(rc, "cuMemSetAccess") {
-            // SAFETY: Unmap, release handle, and free VA range on failure.
-            unsafe {
-                let _ = (driver.cuMemUnmap)(base_ptr, reserved_bytes);
-                let _ = (driver.cuMemRelease)(phys_handle);
-                let _ = (driver.cuMemAddressFree)(base_ptr, reserved_bytes);
-            }
-            return Err(err);
-        }
-
-        // Zero-initialize the logical region (guaranteeing PerSeq reserved slot 0 starts zeroed).
-        // SAFETY: `[base_ptr, base_ptr + logical_bytes)` is mapped RW on the active device.
-        let rc =
-            unsafe { (driver.cuMemsetD8Async)(base_ptr, 0, logical_bytes, std::ptr::null_mut()) };
-        if let Err(err) = driver.check(rc, "cuMemsetD8Async(VmmStatePool)") {
-            // SAFETY: Tear down VMM mapping on failure.
-            unsafe {
-                let _ = (driver.cuMemUnmap)(base_ptr, reserved_bytes);
-                let _ = (driver.cuMemRelease)(phys_handle);
-                let _ = (driver.cuMemAddressFree)(base_ptr, reserved_bytes);
-            }
-            return Err(err);
-        }
-        // SAFETY: Synchronize default stream so zero-fill is visible before pool use.
-        let rc = unsafe { (driver.cuCtxSynchronize)() };
-        if let Err(err) = driver.check(rc, "cuCtxSynchronize(VmmStatePool)") {
+        // Zero-initialize the logical region on the non-blocking utility stream (guaranteeing
+        // PerSeq reserved slot 0 starts zeroed without disturbing concurrent Graph captures).
+        let zero_res = ctx.with_util_stream("VmmStatePool::allocate", |stream| {
+            // SAFETY: `[base_ptr, base_ptr + logical_bytes)` is mapped RW on the active device.
+            let rc = unsafe { (driver.cuMemsetD8Async)(base_ptr, 0, logical_bytes, stream) };
+            driver.check(rc, "cuMemsetD8Async(VmmStatePool)")
+        });
+        if let Err(err) = zero_res {
+            let _lifecycle = ctx.lock_context_lifecycle();
+            let _ = ctx.bind_current();
             // SAFETY: Tear down VMM mapping on failure.
             unsafe {
                 let _ = (driver.cuMemUnmap)(base_ptr, reserved_bytes);
@@ -727,13 +739,22 @@ impl VmmStatePool {
     pub fn read_page_to_host(&self, page_id: u32) -> Result<Vec<u8>, CudaError> {
         let (ptr, len) = self.page_span(page_id)?;
         let mut out = vec![0u8; len];
-        self.ctx.bind_current()?;
-        // SAFETY: `[ptr, ptr + len)` is a valid mapped page inside this VMM pool and `out` has length `len`.
-        let rc =
-            unsafe { (self.ctx.driver().cuMemcpyDtoH)(out.as_mut_ptr() as *mut c_void, ptr, len) };
         self.ctx
-            .driver()
-            .check(rc, "cuMemcpyDtoH(VmmStatePool::page)")?;
+            .with_util_stream("VmmStatePool::read_page_to_host", |stream| {
+                // SAFETY: `[ptr, ptr + len)` is a valid mapped page inside this VMM pool and `out`
+                // stays live until `with_util_stream` synchronizes `stream`.
+                let rc = unsafe {
+                    (self.ctx.driver().cuMemcpyDtoHAsync)(
+                        out.as_mut_ptr() as *mut c_void,
+                        ptr,
+                        len,
+                        stream,
+                    )
+                };
+                self.ctx
+                    .driver()
+                    .check(rc, "cuMemcpyDtoHAsync(VmmStatePool::page)")
+            })?;
         Ok(out)
     }
 
@@ -741,13 +762,22 @@ impl VmmStatePool {
     pub fn read_slot_to_host(&self, slot_id: u32) -> Result<Vec<u8>, CudaError> {
         let (ptr, len) = self.slot_span(slot_id)?;
         let mut out = vec![0u8; len];
-        self.ctx.bind_current()?;
-        // SAFETY: `[ptr, ptr + len)` is a valid mapped slot inside this VMM pool and `out` has length `len`.
-        let rc =
-            unsafe { (self.ctx.driver().cuMemcpyDtoH)(out.as_mut_ptr() as *mut c_void, ptr, len) };
         self.ctx
-            .driver()
-            .check(rc, "cuMemcpyDtoH(VmmStatePool::slot)")?;
+            .with_util_stream("VmmStatePool::read_slot_to_host", |stream| {
+                // SAFETY: `[ptr, ptr + len)` is a valid mapped slot inside this VMM pool and `out`
+                // stays live until `with_util_stream` synchronizes `stream`.
+                let rc = unsafe {
+                    (self.ctx.driver().cuMemcpyDtoHAsync)(
+                        out.as_mut_ptr() as *mut c_void,
+                        ptr,
+                        len,
+                        stream,
+                    )
+                };
+                self.ctx
+                    .driver()
+                    .check(rc, "cuMemcpyDtoHAsync(VmmStatePool::slot)")
+            })?;
         Ok(out)
     }
 
@@ -812,6 +842,7 @@ impl VmmStatePool {
 
 impl Drop for VmmStatePool {
     fn drop(&mut self) {
+        let _lifecycle = self.ctx.lock_context_lifecycle();
         if self.ctx.bind_current().is_ok() {
             let driver = self.ctx.driver();
             // SAFETY: Unmap, release physical handle, and free reserved VA range in exact reverse order.
@@ -878,12 +909,16 @@ impl PinnedHostBuffer {
         }
 
         let mut raw: *mut c_void = std::ptr::null_mut();
-        // SAFETY: `raw` is a valid stack out-pointer and `size_bytes >= 1`.
-        let rc = unsafe {
-            (ctx.driver().cuMemHostAlloc)(&mut raw, size_bytes, CU_MEMHOSTALLOC_PORTABLE)
-        };
-        ctx.driver()
-            .check(rc, &format!("cuMemHostAlloc({size_bytes})"))?;
+        {
+            let _lifecycle = ctx.lock_context_lifecycle();
+            ctx.bind_current()?;
+            // SAFETY: `raw` is a valid stack out-pointer and `size_bytes >= 1`.
+            let rc = unsafe {
+                (ctx.driver().cuMemHostAlloc)(&mut raw, size_bytes, CU_MEMHOSTALLOC_PORTABLE)
+            };
+            ctx.driver()
+                .check(rc, &format!("cuMemHostAlloc({size_bytes})"))?;
+        }
         if raw.is_null() {
             return Err(CudaError::cuda_driver(
                 "cuMemHostAlloc",
@@ -927,13 +962,16 @@ impl Drop for PinnedHostBuffer {
     fn drop(&mut self) {
         match self.backing {
             PinnedBacking::RegisteredMmap { map_len } => {
-                if self.ctx.bind_current().is_ok()
-                    && let Some(unreg_fn) = self.ctx.driver().cuMemHostUnregister
                 {
-                    // SAFETY: `self.ptr` was registered with `cuMemHostRegister_v2` and is
-                    // unregistered exactly once here before unmapping.
-                    unsafe {
-                        let _ = unreg_fn(self.ptr as *mut c_void);
+                    let _lifecycle = self.ctx.lock_context_lifecycle();
+                    if self.ctx.bind_current().is_ok()
+                        && let Some(unreg_fn) = self.ctx.driver().cuMemHostUnregister
+                    {
+                        // SAFETY: `self.ptr` was registered with `cuMemHostRegister_v2` and is
+                        // unregistered exactly once here before unmapping.
+                        unsafe {
+                            let _ = unreg_fn(self.ptr as *mut c_void);
+                        }
                     }
                 }
                 // SAFETY: `self.ptr` was returned by `libc::mmap` with length `map_len`.
@@ -942,6 +980,7 @@ impl Drop for PinnedHostBuffer {
                 }
             }
             PinnedBacking::CudaHostAlloc => {
+                let _lifecycle = self.ctx.lock_context_lifecycle();
                 if self.ctx.bind_current().is_ok() {
                     // SAFETY: `self.ptr` was allocated by `cuMemHostAlloc` and is freed once here.
                     unsafe {
@@ -988,8 +1027,12 @@ fn try_alloc_numa_registered_mmap(
         std::ptr::write_bytes(raw as *mut u8, 0, map_len);
     }
 
-    // SAFETY: `[raw, raw + map_len)` is page-aligned, faulted-in writable host memory on active `ctx`.
-    let rc = unsafe { reg_fn(raw, map_len, CU_MEMHOSTREGISTER_PORTABLE) };
+    let rc = {
+        let _lifecycle = ctx.lock_context_lifecycle();
+        let _ = ctx.bind_current();
+        // SAFETY: `[raw, raw + map_len)` is page-aligned, faulted-in writable host memory on active `ctx`.
+        unsafe { reg_fn(raw, map_len, CU_MEMHOSTREGISTER_PORTABLE) }
+    };
     if rc != crate::sys::CUDA_SUCCESS {
         // SAFETY: Registration failed; release the anonymous mapping cleanly.
         unsafe {
@@ -1027,5 +1070,144 @@ fn bind_memory_numa_best_effort(ptr: *mut c_void, len: usize, numa_node: i32) {
             maxnode,
             0 as libc::c_uint,
         );
+    }
+}
+
+// ============================================================================
+// External Host Slab Pinning (`cuMemHostRegister_v2` / `cuMemHostUnregister`)
+// ============================================================================
+
+/// RAII CUDA page-locked host registration over an external page-aligned Host DRAM slab
+/// (such as `VeriCache`'s `HostSlabRegion`), enabling true 1-hop asynchronous Copy Engine DMA
+/// without build-time CUDA linking.
+///
+/// The guard MUST be dropped before the backing external Host DRAM slab is freed.
+#[must_use = "RegisteredHostSlab unregisters the host slab immediately when dropped"]
+pub struct RegisteredHostSlab {
+    ctx: Arc<CudaContext>,
+    base_addr: usize,
+    byte_len: usize,
+}
+
+// SAFETY: A `CU_MEMHOSTREGISTER_PORTABLE` host registration is valid across all contexts/threads
+// bound to `ctx` until `cuMemHostUnregister` runs on drop.
+unsafe impl Send for RegisteredHostSlab {}
+
+impl RegisteredHostSlab {
+    /// Pins `[base_addr, base_addr + byte_len)` for portable asynchronous GPU DMA via
+    /// `cuMemHostRegister_v2`.
+    ///
+    /// # Safety
+    ///
+    /// - `[base_addr, base_addr + byte_len)` must denote a live, readable/writable, page-aligned
+    ///   Host DRAM allocation.
+    /// - The returned [`RegisteredHostSlab`] MUST be dropped before the backing Host DRAM
+    ///   allocation is unmapped or freed.
+    // SAFETY: Marked `unsafe` because callers must uphold live host range and unpin-before-free.
+    pub unsafe fn register(
+        ctx: Arc<CudaContext>,
+        base_addr: usize,
+        byte_len: usize,
+    ) -> Result<Self, CudaError> {
+        if base_addr == 0 || byte_len == 0 {
+            return Err(CudaError::caller_api(
+                "RegisteredHostSlab::register",
+                "non-null base_addr and byte_len >= 1",
+                format!("base_addr={base_addr:#x}, byte_len={byte_len}"),
+                "external host slab descriptor must be non-null and non-empty",
+            ));
+        }
+        let Some(reg_fn) = ctx.driver().cuMemHostRegister else {
+            return Err(CudaError::cuda_driver(
+                "cuMemHostRegister_v2",
+                "CUDA driver exporting cuMemHostRegister_v2",
+                "unavailable",
+                "driver does not export cuMemHostRegister_v2",
+            ));
+        };
+        if ctx.driver().cuMemHostUnregister.is_none() {
+            return Err(CudaError::cuda_driver(
+                "cuMemHostUnregister",
+                "CUDA driver exporting cuMemHostUnregister",
+                "unavailable",
+                "driver does not export cuMemHostUnregister",
+            ));
+        }
+        {
+            let _lifecycle = ctx.lock_context_lifecycle();
+            ctx.bind_current()?;
+            // SAFETY: Caller supplies a live, page-aligned external Host DRAM range `[base_addr,
+            // base_addr + byte_len)` that outlives this RAII guard; `cuMemHostUnregister` runs on Drop.
+            let rc = unsafe {
+                reg_fn(
+                    base_addr as *mut c_void,
+                    byte_len,
+                    CU_MEMHOSTREGISTER_PORTABLE,
+                )
+            };
+            ctx.driver()
+                .check(rc, &format!("cuMemHostRegister_v2({byte_len} bytes)"))?;
+        }
+        Ok(Self {
+            ctx,
+            base_addr,
+            byte_len,
+        })
+    }
+
+    /// Base host virtual address of the registered slab.
+    pub fn base_addr(&self) -> usize {
+        self.base_addr
+    }
+
+    /// Registered byte length of the slab.
+    pub fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    /// Queries the CUDA driver via `cuPointerGetAttribute(CU_POINTER_ATTRIBUTE_MEMORY_TYPE)`
+    /// to check whether `addr` is currently registered as CUDA pinned host memory.
+    pub fn is_cuda_registered_host_ptr(ctx: &CudaContext, addr: usize) -> Result<bool, CudaError> {
+        let Some(query_fn) = ctx.driver().cuPointerGetAttribute else {
+            return Err(CudaError::cuda_driver(
+                "cuPointerGetAttribute",
+                "CUDA driver exporting cuPointerGetAttribute",
+                "unavailable",
+                "driver does not export cuPointerGetAttribute",
+            ));
+        };
+        ctx.bind_current()?;
+        let mut mem_type: libc::c_uint = 0;
+        // SAFETY: `mem_type` is a valid stack `c_uint` out-parameter; `cuPointerGetAttribute`
+        // returns `CUDA_ERROR_INVALID_VALUE` for unregistered host pointers and `CUDA_SUCCESS`
+        // with `CU_MEMORYTYPE_HOST` for registered/pinned host pointers.
+        let rc = unsafe {
+            query_fn(
+                (&mut mem_type as *mut libc::c_uint) as *mut c_void,
+                CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
+                addr as CUdeviceptr,
+            )
+        };
+        if rc == crate::sys::CUDA_ERROR_INVALID_VALUE {
+            return Ok(false);
+        }
+        ctx.driver()
+            .check(rc, "cuPointerGetAttribute(MEMORY_TYPE)")?;
+        Ok(mem_type == CU_MEMORYTYPE_HOST)
+    }
+}
+
+impl Drop for RegisteredHostSlab {
+    fn drop(&mut self) {
+        let _lifecycle = self.ctx.lock_context_lifecycle();
+        if self.ctx.bind_current().is_ok()
+            && let Some(unreg_fn) = self.ctx.driver().cuMemHostUnregister
+        {
+            // SAFETY: `self.base_addr` was registered via `cuMemHostRegister_v2` in `Self::register`
+            // and is unregistered exactly once here.
+            unsafe {
+                let _ = unreg_fn(self.base_addr as *mut c_void);
+            }
+        }
     }
 }

@@ -16,8 +16,8 @@ use std::process::Command;
 
 use makos_contract::{ModelPackage, StepBatch, StepInputs};
 use makos_cuda::{
-    CudaContext, Engine, EngineConfig, RankAssignment, SafetensorsDir, StatePoolCapacity, Tensors,
-    sha256_hex,
+    CudaContext, Engine, EngineConfig, RankAssignment, RegisteredHostSlab, SafetensorsDir,
+    StatePoolCapacity, Tensors, sha256_hex,
 };
 use makos_model_package_template::{
     BUF_LOGITS_OUT, KV_STATE_NAME, REC_STATE_NAME, TOY_GRAPH_NAME, TOY_STEP_PROGRAM,
@@ -628,14 +628,47 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
         .chunk_keys_for_per_seq_slot(REC_STATE_NAME, hasher.digest(), 16, slot_bytes, frame_size)
         .unwrap();
 
-    // Run VeriCache Host DRAM session (zero build-time CUDA link: CpuOnlyRuntime!).
+    // Run VeriCache Host DRAM session (zero build-time CUDA link: CpuOnlyRuntime + runtime-dlopen
+    // `cuMemHostRegister_v2` pinning over `VeriCache::host_slab_region()` for true 1-hop async DMA!).
     let vc_cfg = StorageConfig::new(0, frame_size, 32);
     VeriCache::<NoTransport, _, _, _, CpuOnlyRuntime>::with_runtime_session(
         vc_cfg,
         Vec::new(),
         DefaultPolicy::default(),
         |cache| {
-            // Publish 2 KV pages + 1 PerSeq slot via D2H into VeriCache Host DRAM.
+            let region = cache.host_slab_region();
+            assert_eq!(region.frame_size, frame_size);
+            assert_eq!(region.num_frames, 32);
+            assert!(!cache.is_host_pinned());
+            assert!(
+                !RegisteredHostSlab::is_cuda_registered_host_ptr(
+                    engine.resident().context(),
+                    region.base_addr,
+                )
+                .expect("query pointer attribute before pin")
+            );
+
+            let pinned_slab = engine
+                .resident()
+                .pin_vericache_host_slab(cache)
+                .expect("pin VeriCache Host DRAM slab via cuMemHostRegister_v2");
+            assert!(cache.is_host_pinned());
+            let dup_pin = engine.resident().pin_vericache_host_slab(cache);
+            let dup_err = match dup_pin {
+                Ok(_) => panic!("double-pinning an already-pinned VeriCache slab must fail"),
+                Err(err) => err,
+            };
+            assert_eq!(dup_err.category, makos_step::ErrorCategory::CallerApi);
+            assert!(
+                RegisteredHostSlab::is_cuda_registered_host_ptr(
+                    engine.resident().context(),
+                    region.base_addr,
+                )
+                .expect("query pointer attribute while pinned"),
+                "CUDA driver must report VeriCache Host DRAM slab as registered pinned host memory"
+            );
+
+            // Publish 2 KV pages + 1 PerSeq slot via pinned D2H into VeriCache Host DRAM.
             let pub_pages = engine
                 .resident()
                 .publish_pages_to_vericache(cache, KV_STATE_NAME, &src_pages, &page_keys)
@@ -719,6 +752,20 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
             assert_eq!(
                 hydrated_next_logits_bytes, expected_next_logits_bytes,
                 "post-hydration next-token logits must match continuous GPU run byte-for-byte"
+            );
+
+            engine
+                .resident()
+                .unpin_vericache_host_slab(cache, pinned_slab)
+                .expect("unpin VeriCache Host DRAM slab cleanly");
+            assert!(!cache.is_host_pinned());
+            assert!(
+                !RegisteredHostSlab::is_cuda_registered_host_ptr(
+                    engine.resident().context(),
+                    region.base_addr,
+                )
+                .expect("query pointer attribute after unpin"),
+                "CUDA driver must report VeriCache Host DRAM slab unregistered after unpin"
             );
             Ok(())
         },
