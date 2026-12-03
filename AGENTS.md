@@ -90,8 +90,7 @@ Run all compilation, lints, audits, and tests inside the pinned development cont
 | Single-GPU container command | `just gpu <id> <cmd>` | Pass the explicitly allocated GPU index |
 
 - **GPU Discipline**:
-  - For local lab GPUs, always query and allocate via the lab GPU scheduler before running GPU workloads; never grab unallocated GPUs.
-  - For Vast.AI cloud GPUs, use `script/vast`, **strictly require `reliability > 99%` (`> 0.99`)** verified offers, and always run `script/vast down` after finishing so zero billed instances linger.
+  - Before running any GPU workload, query and allocate GPUs via the lab GPU scheduler; never grab unallocated GPUs.
   - Hardware tests must NEVER silently skip when a GPU or prerequisite is missing — fail explicitly or gate via explicit CPU/GPU test filters.
   - Primary target hardware is **NVIDIA RTX PRO 6000 Blackwell (`sm_120`, 96 GB)**: note that `sm_120` Tensor Core instructions differ from datacenter B200 (`sm_100a`, e.g. `tcgen05` / 2-CTA cluster). Always tag `.cubin` artifacts with exact `target_sm` and never deploy `sm_100a`-only kernels onto `sm_120`.
 
