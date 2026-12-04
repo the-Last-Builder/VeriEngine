@@ -50,8 +50,34 @@ impl ToyKernelArtifact {
     }
 }
 
+/// Pair of init (`Once`/`Derive`) and runtime step kernel modules.
+///
+/// Separating load-time init kernels (`toy_init_mod`) from runtime step kernels (`toy_mod`)
+/// allows step-kernel recompilation and optimization to hot-swap cleanly via `Engine::load_over`
+/// without altering the `Derive`/`Once` compatibility digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToyKernelBundle {
+    pub init: ToyKernelArtifact,
+    pub step: ToyKernelArtifact,
+}
+
+impl ToyKernelBundle {
+    /// Deterministic placeholder bundle for pure-CPU static verification tests (no GPU binary required).
+    pub fn cpu_placeholder(target_sm: &str) -> Self {
+        Self {
+            init: ToyKernelArtifact {
+                sha256: std::iter::repeat_n('1', 64).collect(),
+                source: "toy_init_kernels.cubin".to_owned(),
+                kind: ModuleKind::Cubin,
+                target_sm: target_sm.to_owned(),
+            },
+            step: ToyKernelArtifact::cpu_placeholder(target_sm),
+        }
+    }
+}
+
 /// Builds the complete 2-layer Toy `StepGraph` (`Derive`, `Once`, and `Step` programs).
-pub fn build_toy_step_graph(cfg: &ToyModelConfig, kernel: &ToyKernelArtifact) -> StepGraph {
+pub fn build_toy_step_graph(cfg: &ToyModelConfig, kernels: &ToyKernelBundle) -> StepGraph {
     let d = u64::from(cfg.hidden_size);
     let v = u64::from(cfg.vocab_size);
     let max_ctx = cfg.max_context_tokens as u64;
@@ -320,12 +346,21 @@ pub fn build_toy_step_graph(cfg: &ToyModelConfig, kernel: &ToyKernelArtifact) ->
             },
         )
         .module(
+            "toy_init_mod",
+            ModuleDecl {
+                sha256: kernels.init.sha256.clone(),
+                source: kernels.init.source.clone(),
+                kind: kernels.init.kind,
+                target_sm: kernels.init.target_sm.clone(),
+            },
+        )
+        .module(
             "toy_mod",
             ModuleDecl {
-                sha256: kernel.sha256.clone(),
-                source: kernel.source.clone(),
-                kind: kernel.kind,
-                target_sm: kernel.target_sm.clone(),
+                sha256: kernels.step.sha256.clone(),
+                source: kernels.step.source.clone(),
+                kind: kernels.step.kind,
+                target_sm: kernels.step.target_sm.clone(),
             },
         );
 
@@ -347,7 +382,7 @@ pub fn build_toy_step_graph(cfg: &ToyModelConfig, kernel: &ToyKernelArtifact) ->
                     scratch: BTreeMap::new(),
                     launches: vec![LaunchDecl {
                         target: LaunchTarget::Kernel {
-                            module: "toy_mod".to_owned(),
+                            module: "toy_init_mod".to_owned(),
                             entry: "toy_once_pos_scale".to_owned(),
                         },
                         grid: [
@@ -391,7 +426,7 @@ pub fn build_toy_step_graph(cfg: &ToyModelConfig, kernel: &ToyKernelArtifact) ->
                     scratch: BTreeMap::new(),
                     launches: vec![LaunchDecl {
                         target: LaunchTarget::Kernel {
-                            module: "toy_mod".to_owned(),
+                            module: "toy_init_mod".to_owned(),
                             entry: "toy_derive_scale_copy".to_owned(),
                         },
                         grid: [

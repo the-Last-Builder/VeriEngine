@@ -6,11 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, c_int, c_uint, c_void};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use makos_step::{
     BufferKind, CallArg, DType, ExternOp, LaunchArg, LaunchDecl, LaunchTarget, OpDecl, OpParam,
     PackStruct, ParamKind, ProgramKind, ScalarExpr, StepGraph, TensorMapBase, TensorMapDecl,
-    VerifiedStepGraph, WhenRange,
+    VerifiedStepGraph, WeightBind, WhenRange,
 };
 
 use crate::artifact::{
@@ -18,7 +19,7 @@ use crate::artifact::{
     load_verified_artifact_bytes, scan_peer_sass_forbidden,
 };
 use crate::error::CudaError;
-use crate::memory::{CudaEvent, CudaStream, DeviceBuffer};
+use crate::memory::{CudaEvent, CudaStream, DeviceBuffer, PinnedHostBuffer};
 use crate::resident::{ResidentResources, StatePoolCapacity};
 use crate::sys::{
     CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
@@ -31,12 +32,20 @@ use crate::sys::{
     cublasLtMatmulDesc_t, cublasLtMatmulHeuristicResult_t, cublasLtMatmulPreference_t,
     cublasLtMatrixLayout_t, dtype_to_cuda_data_type, dtype_to_tma_data_type, swizzle_to_tma,
 };
-use crate::tensors::{RankAssignment, Tensors, load_weight_bind_to_device};
+use crate::tensors::{
+    RankAssignment, Tensors, WeightStagingPool, load_weight_bind_to_device_with_staging,
+};
 
 /// Per-lane cuBLASLt workspace size (4 MiB per lane prevents cross-lane workspace races).
 const CUBLASLT_WORKSPACE_BYTES_PER_LANE: usize = 4 * 1024 * 1024;
 /// Default static shared-memory threshold requiring opt-in `cuFuncSetAttribute`.
 const DEFAULT_SHARED_MEM_LIMIT: u32 = 48 * 1024;
+/// Initial pre-allocated step-completion event slots (grows dynamically up to `MAX_STEP_EVENTS`).
+const INITIAL_STEP_EVENTS: usize = 8;
+/// Upper bound on simultaneously live `PendingStep` handles to catch leaked handles cleanly.
+const MAX_STEP_EVENTS: usize = 256;
+/// Initial pinned host staging slot size for zero-stall `Engine::stage_input*` uploads (64 KiB).
+const INITIAL_INPUT_STAGING_BYTES: usize = 64 * 1024;
 
 // ============================================================================
 // Public Opaque Handles (Zero String Lookup on Hot Path)
@@ -66,11 +75,20 @@ pub struct VarHandle {
 /// In-flight GPU step handle returned by [`Engine::enqueue`] / [`Engine::enqueue_handles`]
 /// and consumed by [`Engine::synchronize`].
 ///
-/// Strictly enforces separation of GPU launch submission from host synchronization.
+/// Strictly enforces separation of GPU launch submission from host synchronization. Dropping a
+/// `PendingStep` releases its event-slot reservation using pure host atomics (zero CUDA Driver
+/// API calls, keeping monitoring/drop threads safe during ahead-of-time launch).
 #[must_use = "PendingStep must be passed to Engine::synchronize"]
 pub struct PendingStep {
     profile_gen: u64,
     event_slot: usize,
+    in_use: Arc<AtomicBool>,
+}
+
+impl Drop for PendingStep {
+    fn drop(&mut self) {
+        self.in_use.store(false, Ordering::Release);
+    }
 }
 
 /// Runtime options for [`Engine`].
@@ -216,6 +234,10 @@ impl CublasLtState {
         if self.plan_cache.contains_key(&key) {
             return Ok(());
         }
+        let dt_1 = dtype_to_cuda_data_type(key.b_dtype)?;
+        let dt_2 = dtype_to_cuda_data_type(key.a_dtype)?;
+        let dt_d = dtype_to_cuda_data_type(key.d_dtype)?;
+
         // Hold the shared context lifecycle guard in case `cublasLtMatmulAlgoGetHeuristic`
         // lazily loads internal cuBLASLt device modules into the shared primary context.
         let _lifecycle = self.ctx.lock_context_lifecycle();
@@ -274,10 +296,6 @@ impl CublasLtState {
             }
             return Err(err);
         }
-
-        let dt_1 = dtype_to_cuda_data_type(key.b_dtype)?;
-        let dt_2 = dtype_to_cuda_data_type(key.a_dtype)?;
-        let dt_d = dtype_to_cuda_data_type(key.d_dtype)?;
 
         let mut layout_a: cublasLtMatrixLayout_t = std::ptr::null_mut();
         let mut layout_b: cublasLtMatrixLayout_t = std::ptr::null_mut();
@@ -663,31 +681,154 @@ struct ProfileBufferEntry {
     buffer: DeviceBuffer,
 }
 
+struct InputStagingSlot {
+    h2d_done: CudaEvent,
+    buf: PinnedHostBuffer,
+    cursor: usize,
+    in_flight: bool,
+}
+
+struct InputStagingRing {
+    slots: [InputStagingSlot; 2],
+    active: usize,
+}
+
+impl InputStagingRing {
+    fn new(ctx: Arc<CudaContext>, initial_bytes: usize) -> Result<Self, CudaError> {
+        let cap = initial_bytes.max(INITIAL_INPUT_STAGING_BYTES);
+        let s0 = InputStagingSlot {
+            h2d_done: CudaEvent::new(Arc::clone(&ctx))?,
+            buf: PinnedHostBuffer::alloc(Arc::clone(&ctx), cap)?,
+            cursor: 0,
+            in_flight: false,
+        };
+        let s1 = InputStagingSlot {
+            h2d_done: CudaEvent::new(Arc::clone(&ctx))?,
+            buf: PinnedHostBuffer::alloc(ctx, cap)?,
+            cursor: 0,
+            in_flight: false,
+        };
+        Ok(Self {
+            slots: [s0, s1],
+            active: 0,
+        })
+    }
+
+    fn stage_copy(
+        &mut self,
+        ctx: &Arc<CudaContext>,
+        dst_dev_ptr: u64,
+        src: &[u8],
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        let len = src.len();
+        let active = self.active;
+        if self.slots[active].in_flight {
+            self.slots[active].h2d_done.synchronize()?;
+            self.slots[active].in_flight = false;
+            self.slots[active].cursor = 0;
+        }
+        if self.slots[active].cursor.saturating_add(len) > self.slots[active].buf.size_bytes() {
+            if self.slots[active].cursor > 0 {
+                // Flush current slot asynchronously on `stream` and advance to the alternate slot.
+                self.slots[active].h2d_done.record(stream)?;
+                self.slots[active].in_flight = true;
+                self.active ^= 1;
+                let next = self.active;
+                if self.slots[next].in_flight {
+                    self.slots[next].h2d_done.synchronize()?;
+                    self.slots[next].in_flight = false;
+                }
+                self.slots[next].cursor = 0;
+            }
+            let cur = self.active;
+            if len > self.slots[cur].buf.size_bytes() {
+                let new_cap = len.max(self.slots[cur].buf.size_bytes().saturating_mul(2));
+                self.slots[cur].buf = PinnedHostBuffer::alloc(Arc::clone(ctx), new_cap)?;
+            }
+        }
+
+        let cur = self.active;
+        let offset = self.slots[cur].cursor;
+        self.slots[cur].buf.as_mut_slice()[offset..offset + len].copy_from_slice(src);
+        let pinned_ptr = self.slots[cur].buf.as_ptr();
+        ctx.bind_current()?;
+        // SAFETY: `pinned_ptr + offset` lies inside `self.slots[cur].buf` (pinned host memory
+        // whose `h2d_done` event will be synchronized before reuse, and `LoadedProfile::drop`
+        // synchronizes `stream` before `input_staging` drops); `dst_dev_ptr` is caller-validated
+        // within a live `DeviceBuffer` of at least `len` bytes.
+        let rc = unsafe {
+            (ctx.driver().cuMemcpyHtoDAsync)(
+                dst_dev_ptr,
+                pinned_ptr.add(offset) as *const c_void,
+                len,
+                stream.raw(),
+            )
+        };
+        ctx.driver()
+            .check(rc, "cuMemcpyHtoDAsync(Engine::stage_input)")?;
+        self.slots[cur].cursor = offset + len;
+        Ok(())
+    }
+
+    fn seal_step_uploads(&mut self, stream: &CudaStream) -> Result<(), CudaError> {
+        let cur = self.active;
+        if self.slots[cur].cursor > 0 {
+            self.slots[cur].h2d_done.record(stream)?;
+            self.slots[cur].in_flight = true;
+            self.active ^= 1;
+        }
+        Ok(())
+    }
+}
+
 struct LoadedProfile {
+    // Field drop order is critical for CUDA Driver API soundness:
+    //   1. `Drop::drop` synchronizes every compute lane first;
+    //   2. `graphs` (`cuGraphExecDestroy`) drops BEFORE `cublaslt`, `lanes`, buffers, and `_modules`;
+    //   3. `cublaslt` and events drop before `lanes`;
+    //   4. `input_staging`, `profile_buffers`, `_op_scratches` drop after streams are idle/destroyed;
+    //   5. `_modules` (`cuModuleUnload`) drops strictly AFTER all graphs and streams are destroyed;
+    //   6. `ctx` releases the retained primary context very last.
+    graphs: BTreeMap<GraphKey, CapturedGraph>,
+    cublaslt: Option<CublasLtState>,
+    /// Dynamically growable pool of `(CudaEvent, in_use)` step completion events so >8 in-flight
+    /// `PendingStep` handles never overwrite or alias one another.
+    step_events: Vec<(CudaEvent, Arc<AtomicBool>)>,
+    /// Fork/join events for CUDA Graph multi-lane capture and eager sync.
+    join_events: Vec<CudaEvent>,
+    fork_event: CudaEvent,
+    /// Pre-allocated per-call completion events for cross-lane `after` dependencies.
+    call_events: Vec<CudaEvent>,
+    /// Lazily initialized double-buffered pinned host staging ring for zero-stall async input upload.
+    input_staging: Option<InputStagingRing>,
+    lanes: Vec<CudaStream>,
+    /// Step-local Input / Output / InOut / Workspace buffers owned by this profile.
+    profile_buffers: Vec<ProfileBufferEntry>,
+    /// Op-private scratch allocations (keyed by `(op_name, scratch_name)`).
+    _op_scratches: BTreeMap<(String, String), DeviceBuffer>,
+    _modules: BTreeMap<[u8; 32], LoadedModule>,
     generation: u64,
-    ctx: Arc<CudaContext>,
     var_names: Vec<String>,
     var_maxes: Vec<u64>,
     var_index_map: BTreeMap<String, usize>,
-    _modules: BTreeMap<[u8; 32], LoadedModule>,
-    /// Step-local Input / Output / InOut / Workspace buffers owned by this profile.
-    profile_buffers: Vec<ProfileBufferEntry>,
     buffer_index_map: BTreeMap<String, usize>,
-    /// Op-private scratch allocations (keyed by `(op_name, scratch_name)`).
-    _op_scratches: BTreeMap<(String, String), DeviceBuffer>,
     programs: Vec<CompiledProgram>,
     program_index_map: BTreeMap<String, usize>,
-    lanes: Vec<CudaStream>,
-    /// Pre-allocated per-call completion events for cross-lane `after` dependencies.
-    call_events: Vec<CudaEvent>,
-    /// Fork/join events for CUDA Graph multi-lane capture and eager sync.
-    fork_event: CudaEvent,
-    join_events: Vec<CudaEvent>,
-    /// Pool of step-done events returned inside [`PendingStep`] handles.
-    step_events: Vec<CudaEvent>,
-    next_step_event: usize,
-    cublaslt: Option<CublasLtState>,
-    graphs: BTreeMap<GraphKey, CapturedGraph>,
+    ctx: Arc<CudaContext>,
+}
+
+impl Drop for LoadedProfile {
+    fn drop(&mut self) {
+        // Drain every compute lane BEFORE any `CUgraphExec`, `DeviceBuffer`, `PinnedHostBuffer`,
+        // or `CUmodule` is destroyed so no running GPU kernel can observe freed memory or code.
+        for lane in &self.lanes {
+            let _ = lane.synchronize();
+        }
+    }
 }
 
 impl LoadedProfile {
@@ -1230,9 +1371,12 @@ impl LoadedProfile {
             call_events.push(CudaEvent::new(Arc::clone(&ctx))?);
         }
         let fork_event = CudaEvent::new(Arc::clone(&ctx))?;
-        let mut step_events = Vec::with_capacity(8);
-        for _ in 0..8 {
-            step_events.push(CudaEvent::new(Arc::clone(&ctx))?);
+        let mut step_events = Vec::with_capacity(INITIAL_STEP_EVENTS);
+        for _ in 0..INITIAL_STEP_EVENTS {
+            step_events.push((
+                CudaEvent::new(Arc::clone(&ctx))?,
+                Arc::new(AtomicBool::new(false)),
+            ));
         }
 
         let cublaslt = if needs_cublaslt {
@@ -1242,25 +1386,25 @@ impl LoadedProfile {
         };
 
         Ok(Self {
+            graphs: BTreeMap::new(),
+            cublaslt,
+            step_events,
+            join_events,
+            fork_event,
+            call_events,
+            input_staging: None,
+            lanes,
+            profile_buffers,
+            _op_scratches: op_scratches,
+            _modules: modules_by_sha,
             generation,
-            ctx,
             var_names,
             var_maxes,
             var_index_map,
-            _modules: modules_by_sha,
-            profile_buffers,
             buffer_index_map,
-            _op_scratches: op_scratches,
             programs,
             program_index_map,
-            lanes,
-            call_events,
-            fork_event,
-            join_events,
-            step_events,
-            next_step_event: 0,
-            cublaslt,
-            graphs: BTreeMap::new(),
+            ctx,
         })
     }
 
@@ -1323,50 +1467,68 @@ impl LoadedProfile {
         let has_secondary_lanes = prog.used_lanes.iter().any(|&l| l != 0);
 
         // Multi-lane fork: pull secondary lanes into lane 0's execution (and Graph capture!).
+        let mut forked_lanes: Vec<usize> = Vec::new();
         if has_secondary_lanes {
             self.fork_event.record(&self.lanes[0])?;
             for &lane in &prog.used_lanes {
                 if lane != 0 {
-                    self.lanes[lane].wait_event(&self.fork_event)?;
+                    if let Err(err) = self.lanes[lane].wait_event(&self.fork_event) {
+                        // Rejoin any secondary lanes already pulled into stream capture before returning.
+                        for &fl in &forked_lanes {
+                            let _ = self.join_events[fl].record(&self.lanes[fl]);
+                            let _ = self.lanes[0].wait_event(&self.join_events[fl]);
+                        }
+                        return Err(err);
+                    }
+                    forked_lanes.push(lane);
                 }
             }
         }
 
-        for (call_idx, call) in prog.calls.iter().enumerate() {
-            let stream = &self.lanes[call.lane];
-            for &dep_idx in &call.after {
-                if prog.calls[dep_idx].lane != call.lane {
-                    stream.wait_event(&self.call_events[dep_idx])?;
+        let calls_res: Result<(), CudaError> = (|| {
+            for (call_idx, call) in prog.calls.iter().enumerate() {
+                let stream = &self.lanes[call.lane];
+                for &dep_idx in &call.after {
+                    if prog.calls[dep_idx].lane != call.lane {
+                        stream.wait_event(&self.call_events[dep_idx])?;
+                    }
+                }
+
+                self.emit_call_launches(
+                    &prog.name,
+                    call_idx,
+                    call,
+                    call.lane,
+                    stream,
+                    var_vals,
+                    derive_sources,
+                )?;
+
+                if prog.cross_lane_dep_targets[call_idx] {
+                    self.call_events[call_idx].record(stream)?;
                 }
             }
+            Ok(())
+        })();
 
-            self.emit_call_launches(
-                &prog.name,
-                call_idx,
-                call,
-                call.lane,
-                stream,
-                var_vals,
-                derive_sources,
-            )?;
-
-            if prog.cross_lane_dep_targets[call_idx] {
-                self.call_events[call_idx].record(stream)?;
+        // Multi-lane join: unconditionally bring every forked secondary lane back onto lane 0
+        // (even if a call failed mid-capture!) so `cuStreamEndCapture(lanes[0])` cleanly ends
+        // capture on every participating stream without leaving secondary streams invalidated.
+        let mut join_res = Ok(());
+        for &lane in &forked_lanes {
+            if let Err(err) = self.join_events[lane].record(&self.lanes[lane]) {
+                if join_res.is_ok() {
+                    join_res = Err(err);
+                }
+            } else if let Err(err) = self.lanes[0].wait_event(&self.join_events[lane])
+                && join_res.is_ok()
+            {
+                join_res = Err(err);
             }
         }
 
-        // Multi-lane join: bring every participating secondary lane back onto lane 0 before
-        // `cuStreamEndCapture` or recording the step-completion event!
-        if has_secondary_lanes {
-            for &lane in &prog.used_lanes {
-                if lane != 0 {
-                    self.join_events[lane].record(&self.lanes[lane])?;
-                    self.lanes[0].wait_event(&self.join_events[lane])?;
-                }
-            }
-        }
-
-        Ok(())
+        calls_res?;
+        join_res
     }
 
     /// Emits all active launches of a single compiled call onto `stream`.
@@ -1577,12 +1739,65 @@ impl LoadedProfile {
 #[repr(C, align(128))]
 struct AlignedSlot([u8; 128]);
 
+/// 128-byte-aligned byte storage for `LaunchArg::Pack` structs so embedded 8-byte pointers and
+/// 64/128-byte-aligned `CUtensorMap` fields always satisfy CUDA kernel parameter alignment.
+struct AlignedPackBuf {
+    slots: Vec<AlignedSlot>,
+    total_bytes: usize,
+}
+
+impl AlignedPackBuf {
+    fn new(total_bytes: usize) -> Self {
+        let num_slots = total_bytes.max(1).div_ceil(128);
+        let mut slots = Vec::with_capacity(num_slots);
+        for _ in 0..num_slots {
+            slots.push(AlignedSlot([0u8; 128]));
+        }
+        Self { slots, total_bytes }
+    }
+
+    fn write_at(&mut self, byte_offset: usize, src: &[u8]) -> Result<(), CudaError> {
+        let end = byte_offset.checked_add(src.len()).ok_or_else(|| {
+            CudaError::verify(
+                "pack.field",
+                "in-bounds offset",
+                "overflow",
+                "pack offset overflow",
+            )
+        })?;
+        if end > self.total_bytes {
+            return Err(CudaError::verify(
+                "pack.field",
+                format!("<= {} bytes", self.total_bytes),
+                format!("{byte_offset}..{end}"),
+                "packed field write exceeds PackStruct total_bytes",
+            ));
+        }
+        let mut dst_pos = byte_offset;
+        let mut src_pos = 0usize;
+        while src_pos < src.len() {
+            let slot_idx = dst_pos / 128;
+            let in_slot = dst_pos % 128;
+            let take = (src.len() - src_pos).min(128 - in_slot);
+            self.slots[slot_idx].0[in_slot..in_slot + take]
+                .copy_from_slice(&src[src_pos..src_pos + take]);
+            dst_pos += take;
+            src_pos += take;
+        }
+        Ok(())
+    }
+
+    fn as_mut_void_ptr(&mut self) -> *mut c_void {
+        self.slots.as_mut_ptr() as *mut c_void
+    }
+}
+
 enum ArgValue {
     U64(u64),
     U32(u32),
     U16(u16),
     U8(u8),
-    Packed(Vec<u8>),
+    Packed(AlignedPackBuf),
     TensorMap(Box<AlignedSlot>),
 }
 
@@ -1630,10 +1845,12 @@ impl ArgStorage {
                     total_bytes,
                     fields,
                 } => {
-                    let mut buf = vec![0u8; *total_bytes];
+                    let mut buf = AlignedPackBuf::new(*total_bytes);
                     for field in fields {
                         write_packed_field(
-                            &mut buf[field.byte_offset..field.byte_offset + field.width_bytes],
+                            &mut buf,
+                            field.byte_offset,
+                            field.width_bytes,
                             &field.value,
                             var_vals,
                             derive_sources,
@@ -1661,7 +1878,7 @@ impl ArgStorage {
                 ArgValue::U32(x) => (x as *mut u32) as *mut c_void,
                 ArgValue::U16(x) => (x as *mut u16) as *mut c_void,
                 ArgValue::U8(x) => (x as *mut u8) as *mut c_void,
-                ArgValue::Packed(buf) => buf.as_mut_ptr() as *mut c_void,
+                ArgValue::Packed(buf) => buf.as_mut_void_ptr(),
                 ArgValue::TensorMap(slot) => slot.0.as_mut_ptr() as *mut c_void,
             })
             .collect()
@@ -1669,7 +1886,9 @@ impl ArgStorage {
 }
 
 fn write_packed_field(
-    dst: &mut [u8],
+    dst: &mut AlignedPackBuf,
+    byte_offset: usize,
+    width_bytes: usize,
     arg: &CompiledArg,
     var_vals: &[u64],
     derive_sources: &BTreeMap<String, u64>,
@@ -1680,18 +1899,37 @@ fn write_packed_field(
             call_offset,
             launch_offset,
         } => {
+            if width_bytes != 8 {
+                return Err(CudaError::verify(
+                    "pack.pointer",
+                    "8 bytes",
+                    width_bytes.to_string(),
+                    "packed pointer field width mismatch",
+                ));
+            }
             let ptr = resolve_base_ptr(base, derive_sources)?
                 .wrapping_add(call_offset.eval(var_vals))
                 .wrapping_add(launch_offset.eval(var_vals));
-            dst.copy_from_slice(&ptr.to_le_bytes());
+            dst.write_at(byte_offset, &ptr.to_le_bytes())?;
         }
-        CompiledArg::Scalar { expr, width_bytes } => {
+        CompiledArg::Scalar {
+            expr,
+            width_bytes: scalar_width,
+        } => {
+            if width_bytes != *scalar_width {
+                return Err(CudaError::verify(
+                    "pack.scalar",
+                    format!("{scalar_width} bytes"),
+                    width_bytes.to_string(),
+                    "packed scalar field width mismatch",
+                ));
+            }
             let val = expr.eval(var_vals);
-            match *width_bytes {
-                1 => dst.copy_from_slice(&[val as u8]),
-                2 => dst.copy_from_slice(&(val as u16).to_le_bytes()),
-                4 => dst.copy_from_slice(&(val as u32).to_le_bytes()),
-                8 => dst.copy_from_slice(&val.to_le_bytes()),
+            match *scalar_width {
+                1 => dst.write_at(byte_offset, &[val as u8])?,
+                2 => dst.write_at(byte_offset, &(val as u16).to_le_bytes())?,
+                4 => dst.write_at(byte_offset, &(val as u32).to_le_bytes())?,
+                8 => dst.write_at(byte_offset, &val.to_le_bytes())?,
                 other => {
                     return Err(CudaError::verify(
                         "pack.scalar",
@@ -1703,9 +1941,19 @@ fn write_packed_field(
             }
         }
         CompiledArg::TensorMap(tm) => {
-            for (i, &word) in tm.opaque.iter().enumerate() {
-                dst[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
+            if width_bytes != 128 {
+                return Err(CudaError::verify(
+                    "pack.tensormap",
+                    "128 bytes",
+                    width_bytes.to_string(),
+                    "packed TensorMap field width mismatch",
+                ));
             }
+            let mut raw = [0u8; 128];
+            for (i, &word) in tm.opaque.iter().enumerate() {
+                raw[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
+            }
+            dst.write_at(byte_offset, &raw)?;
         }
         CompiledArg::Pack { .. } => {
             return Err(CudaError::verify(
@@ -1740,12 +1988,26 @@ fn resolve_base_ptr(
 // Public `Engine`: Owns `ResidentResources` + Hot-Swappable `LoadedProfile`
 // ============================================================================
 
+type DeriveSourceMap = BTreeMap<String, DeriveSourceSpec>;
+type DeriveLivenessMap = BTreeMap<String, BTreeMap<String, (usize, usize)>>;
+
+struct DeriveSourceSpec {
+    bind: WeightBind,
+    dtype: DType,
+    size_bytes: usize,
+}
+
 /// Single-GPU CUDA execution engine separating long-lived [`ResidentResources`] (weights +
 /// permanent fixed-address VMM state pools) from hot-swappable [`LoadedProfile`] (modules +
 /// compiled launch tables + bucketed CUDA Graphs).
 pub struct Engine {
-    resident: ResidentResources,
+    // Field drop order is critical: `profile` (syncing compute lanes, destroying graphs, streams,
+    // and unloading modules) MUST drop strictly BEFORE `resident` (which unmaps VMM state pools
+    // and frees resident weights).
     profile: LoadedProfile,
+    resident: Arc<ResidentResources>,
+    derive_sources: DeriveSourceMap,
+    derive_liveness: DeriveLivenessMap,
     eager_mode: bool,
     next_generation: u64,
     /// Cumulative number of temporary `Source` buffers freed after `Derive` calls.
@@ -1768,13 +2030,13 @@ impl Engine {
         tensors: &dyn Tensors,
         config: EngineConfig,
     ) -> Result<Self, CudaError> {
-        let resident = ResidentResources::allocate_and_load_bound_weights(
+        let resident = Arc::new(ResidentResources::allocate_and_load_bound_weights(
             Arc::clone(&ctx),
             &verified,
             state_caps,
             tensors,
             &config.ranks,
-        )?;
+        )?);
         let mut profile = LoadedProfile::compile(
             1,
             Arc::clone(&ctx),
@@ -1784,107 +2046,19 @@ impl Engine {
         )?;
 
         let graph = verified.graph();
+        let (derive_sources, derive_liveness) = extract_derive_metadata(graph)?;
         let zero_vars = vec![0u64; profile.var_names.len()];
-        let mut freed_derive_sources = 0usize;
-        let mut peak_live_derive_source_bytes = 0usize;
 
-        // Execute load-time `Derive` programs call-by-call in serial program order with strict
-        // per-call `Source` liveness so peak temporary VRAM stays bounded to the max live set
-        // (typically one layer's `Source`) instead of 2x full model weights.
-        for prog_idx in 0..profile.programs.len() {
-            if !matches!(profile.programs[prog_idx].kind, ProgramKind::Derive) {
-                continue;
-            }
-            let prog_name = profile.programs[prog_idx].name.clone();
-            let liveness = compute_derive_source_liveness(graph, &prog_name);
-            profile.pre_resolve_gemms_for_program(prog_idx, &zero_vars)?;
-
-            let mut live_bufs: BTreeMap<String, DeviceBuffer> = BTreeMap::new();
-            let mut derive_ptrs: BTreeMap<String, u64> = BTreeMap::new();
-            let mut live_bytes = 0usize;
-            let num_calls = profile.programs[prog_idx].calls.len();
-
-            for call_idx in 0..num_calls {
-                // Allocate & stream any Source buffers entering liveness at `call_idx`.
-                for (s_name, &(first_use, _last_use)) in &liveness {
-                    if first_use != call_idx {
-                        continue;
-                    }
-                    let decl = &graph.buffers[s_name];
-                    if let BufferKind::Source { ref bind } = decl.kind {
-                        let size_u64 = decl.size_bytes.max_bound(&graph.vars).map_err(|err| {
-                            CudaError::verify(
-                                format!("buffers.{s_name}.size_bytes"),
-                                "constant Source size",
-                                err.clone(),
-                                err,
-                            )
-                        })?;
-                        let size_usize = usize::try_from(size_u64).map_err(|_| {
-                            CudaError::verify(
-                                format!("buffers.{s_name}.size_bytes"),
-                                "size in usize",
-                                size_u64.to_string(),
-                                "Source buffer size overflow",
-                            )
-                        })?;
-                        let buf = DeviceBuffer::alloc_zeroed(Arc::clone(&ctx), size_usize)?;
-                        load_weight_bind_to_device(
-                            &ctx,
-                            resident.transfer_stream(),
-                            s_name,
-                            bind,
-                            decl.dtype,
-                            &buf,
-                            tensors,
-                            &config.ranks,
-                        )?;
-                        derive_ptrs.insert(s_name.clone(), buf.device_ptr());
-                        live_bytes = live_bytes.saturating_add(buf.size_bytes());
-                        peak_live_derive_source_bytes =
-                            peak_live_derive_source_bytes.max(live_bytes);
-                        live_bufs.insert(s_name.clone(), buf);
-                    }
-                }
-
-                // Emit this Derive call on lane 0 (serial program order is always a legal order).
-                profile.ctx.bind_current()?;
-                let call = &profile.programs[prog_idx].calls[call_idx];
-                profile.emit_call_launches(
-                    &prog_name,
-                    call_idx,
-                    call,
-                    0,
-                    &profile.lanes[0],
-                    &zero_vars,
-                    &derive_ptrs,
-                )?;
-
-                // Release any Source buffers whose last consumer was `call_idx` immediately.
-                let expiring: Vec<String> = liveness
-                    .iter()
-                    .filter_map(|(name, &(_first, last))| {
-                        if last == call_idx {
-                            Some(name.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                if !expiring.is_empty() {
-                    profile.lanes[0].synchronize()?;
-                    for s_name in expiring {
-                        derive_ptrs.remove(&s_name);
-                        if let Some(buf) = live_bufs.remove(&s_name) {
-                            live_bytes = live_bytes.saturating_sub(buf.size_bytes());
-                            freed_derive_sources += 1;
-                            drop(buf);
-                        }
-                    }
-                }
-            }
-            profile.lanes[0].synchronize()?;
-        }
+        let (freed_derive_sources, peak_live_derive_source_bytes) = run_derive_programs(
+            &ctx,
+            &resident,
+            &mut profile,
+            &derive_sources,
+            &derive_liveness,
+            tensors,
+            &config.ranks,
+            &zero_vars,
+        )?;
 
         // Execute load-time `Once` initialization programs.
         let empty_sources = BTreeMap::new();
@@ -1898,8 +2072,10 @@ impl Engine {
         }
 
         Ok(Self {
-            resident,
             profile,
+            resident,
+            derive_sources,
+            derive_liveness,
             eager_mode: config.eager_mode,
             next_generation: 2,
             freed_derive_sources,
@@ -1937,14 +2113,48 @@ impl Engine {
         Ok(())
     }
 
+    /// Overwrites all bound resident weights in place from `tensors` AND re-executes all
+    /// load-time `ProgramKind::Derive` programs (recomputing derived weights in place at identical
+    /// permanent device addresses without invalidating captured CUDA Graphs).
+    pub fn refresh_weights_in_place(
+        &mut self,
+        tensors: &dyn Tensors,
+        ranks: &RankAssignment,
+    ) -> Result<(), CudaError> {
+        for lane in &self.profile.lanes {
+            lane.synchronize()?;
+        }
+        self.resident
+            .refresh_bound_weights_internal(tensors, ranks)?;
+        if self.resident.has_derive_programs() {
+            let zero_vars = vec![0u64; self.profile.var_names.len()];
+            let ctx = Arc::clone(self.resident.context());
+            let (freed, peak) = run_derive_programs(
+                &ctx,
+                &self.resident,
+                &mut self.profile,
+                &self.derive_sources,
+                &self.derive_liveness,
+                tensors,
+                ranks,
+                &zero_vars,
+            )?;
+            self.freed_derive_sources = self.freed_derive_sources.saturating_add(freed);
+            self.peak_live_derive_source_bytes = self.peak_live_derive_source_bytes.max(peak);
+        }
+        Ok(())
+    }
+
     /// Borrows the long-lived [`ResidentResources`] (weights, VMM state pools, VeriCache transfers).
     pub fn resident(&self) -> &ResidentResources {
         &self.resident
     }
 
-    /// Mutably borrows [`ResidentResources`] (for RL in-place weight refresh).
-    pub fn resident_mut(&mut self) -> &mut ResidentResources {
-        &mut self.resident
+    /// Clones a shared `Arc<ResidentResources>` handle so callers can overlap dedicated
+    /// transfer-stream operations (`VeriCache` pinning/hydration, `CopyPlan`) with concurrent
+    /// compute steps on `Engine`.
+    pub fn resident_arc(&self) -> Arc<ResidentResources> {
+        Arc::clone(&self.resident)
     }
 
     /// Number of temporary `Source` buffers freed immediately after `Derive` at load time.
@@ -2029,8 +2239,58 @@ impl Engine {
         })
     }
 
-    /// Copies host input bytes into an `Input` or `InOut` buffer by flat [`BufferHandle`],
-    /// strictly ordered on the compute stream (`lanes[0]`) to avoid legacy default-stream races.
+    /// Asynchronously uploads host input bytes into an `Input` or `InOut` buffer by flat
+    /// [`BufferHandle`] via the profile's double-buffered pinned host staging ring, strictly
+    /// stream-ordered ahead of the next [`Engine::enqueue`] with **zero host-GPU stream sync**.
+    pub fn stage_input_handle(
+        &mut self,
+        handle: BufferHandle,
+        bytes: &[u8],
+    ) -> Result<(), CudaError> {
+        let entry = self.resolve_buffer_entry(handle, "stage_input_handle")?;
+        if !matches!(entry.kind, BufferKind::Input { .. } | BufferKind::InOut) {
+            return Err(CudaError::caller_api(
+                format!("buffers.{}", entry.name),
+                "BufferKind::Input or InOut",
+                format!("{:?}", entry.kind),
+                "cannot stage host input to non-input buffer",
+            ));
+        }
+        let dst_cap = entry.buffer.size_bytes();
+        let dst_ptr = entry.buffer.device_ptr();
+        if bytes.len() > dst_cap {
+            return Err(CudaError::caller_api(
+                format!("buffers.{}", entry.name),
+                format!("<= {dst_cap} bytes"),
+                format!("{} bytes", bytes.len()),
+                "staged host-to-device input exceeds device buffer capacity",
+            ));
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let ctx = Arc::clone(&self.profile.ctx);
+        if self.profile.input_staging.is_none() {
+            self.profile.input_staging =
+                Some(InputStagingRing::new(Arc::clone(&ctx), bytes.len())?);
+        }
+        let stream = &self.profile.lanes[0];
+        if let Some(ref mut ring) = self.profile.input_staging {
+            ring.stage_copy(&ctx, dst_ptr, bytes, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Asynchronously uploads host input bytes into an `Input` or `InOut` buffer by name with
+    /// zero host-GPU stream synchronization.
+    pub fn stage_input(&mut self, name: &str, bytes: &[u8]) -> Result<(), CudaError> {
+        let handle = self.buffer_handle(name)?;
+        self.stage_input_handle(handle, bytes)
+    }
+
+    /// Synchronously uploads host input bytes into an `Input` or `InOut` buffer by flat
+    /// [`BufferHandle`], ordered on `lanes[0]`. Prefer [`Engine::stage_input_handle`] on the
+    /// hot path to avoid per-buffer host synchronization stalls.
     pub fn write_input_handle(&self, handle: BufferHandle, bytes: &[u8]) -> Result<(), CudaError> {
         let entry = self.resolve_buffer_entry(handle, "write_input_handle")?;
         if !matches!(entry.kind, BufferKind::Input { .. } | BufferKind::InOut) {
@@ -2137,6 +2397,12 @@ impl Engine {
         self.profile
             .pre_resolve_gemms_for_program(prog_idx, var_vals)?;
 
+        // Seal any asynchronously staged inputs on `lanes[0]` BEFORE kernel/graph launch so the
+        // staging slot's completion event fires as soon as H2D DMA finishes (never waiting on compute).
+        if let Some(ref mut ring) = self.profile.input_staging {
+            ring.seal_step_uploads(&self.profile.lanes[0])?;
+        }
+
         let empty_sources = BTreeMap::new();
         if use_graph {
             let bucket_vars: Vec<u64> = self.profile.programs[prog_idx]
@@ -2167,14 +2433,44 @@ impl Engine {
                 .emit_program_calls(prog_idx, var_vals, &empty_sources)?;
         }
 
-        let event_slot = self.profile.next_step_event;
-        self.profile.next_step_event = (event_slot + 1) % self.profile.step_events.len();
-        self.profile.step_events[event_slot].record(&self.profile.lanes[0])?;
+        let (event_slot, in_use) = self.acquire_step_event_slot()?;
+        if let Err(err) = self.profile.step_events[event_slot]
+            .0
+            .record(&self.profile.lanes[0])
+        {
+            in_use.store(false, Ordering::Release);
+            return Err(err);
+        }
 
         Ok(PendingStep {
             profile_gen: self.profile.generation,
             event_slot,
+            in_use,
         })
+    }
+
+    fn acquire_step_event_slot(&mut self) -> Result<(usize, Arc<AtomicBool>), CudaError> {
+        for (idx, (_, flag)) in self.profile.step_events.iter().enumerate() {
+            if flag
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok((idx, Arc::clone(flag)));
+            }
+        }
+        if self.profile.step_events.len() >= MAX_STEP_EVENTS {
+            return Err(CudaError::caller_api(
+                "Engine::enqueue",
+                format!("< {MAX_STEP_EVENTS} simultaneously live PendingStep handles"),
+                self.profile.step_events.len().to_string(),
+                "too many unsynchronized PendingStep handles in flight",
+            ));
+        }
+        let ev = CudaEvent::new(Arc::clone(&self.profile.ctx))?;
+        let flag = Arc::new(AtomicBool::new(true));
+        let idx = self.profile.step_events.len();
+        self.profile.step_events.push((ev, Arc::clone(&flag)));
+        Ok((idx, flag))
     }
 
     /// Waits for a previously enqueued [`PendingStep`] to complete on the GPU.
@@ -2190,7 +2486,7 @@ impl Engine {
                 "stale PendingStep used after load_over",
             ));
         }
-        self.profile.step_events[pending.event_slot].synchronize()
+        self.profile.step_events[pending.event_slot].0.synchronize()
     }
 
     fn capture_graph_bucket(
@@ -2465,9 +2761,9 @@ fn expected_kernel_param_layout(
                     require_align: w,
                 }
             }
-            LaunchArg::Pack(PackStruct { total_bytes, .. }) => ExpectedParamSpec {
-                size_bytes: *total_bytes as usize,
-                require_align: 1,
+            LaunchArg::Pack(pack) => ExpectedParamSpec {
+                size_bytes: pack.total_bytes as usize,
+                require_align: required_pack_align(op_name, launch_idx, arg_idx, pack, param_map)?,
             },
             LaunchArg::TensorMap(_) => ExpectedParamSpec {
                 size_bytes: 128,
@@ -2937,6 +3233,211 @@ fn compile_gemm_dim_arg(
     }
 }
 
+/// Computes the natural CUDA parameter alignment required for a `PackStruct` from its fields
+/// (`64` when containing a `TensorMap`, `8` for pointers/64-bit scalars, etc.).
+fn required_pack_align(
+    op_name: &str,
+    launch_idx: usize,
+    arg_idx: usize,
+    pack: &PackStruct,
+    param_map: &BTreeMap<&str, &OpParam>,
+) -> Result<usize, CudaError> {
+    let mut max_align = 1usize;
+    for field in &pack.fields {
+        let field_align = match field.value.as_ref() {
+            LaunchArg::Param { name, .. } => {
+                let param = param_map.get(name.as_str()).ok_or_else(|| {
+                    CudaError::verify(
+                        format!("ops.{op_name}.launches[{launch_idx}].args[{arg_idx}]"),
+                        "declared op param",
+                        name,
+                        "unknown op param inside PackStruct",
+                    )
+                })?;
+                match param.kind {
+                    ParamKind::Buffer { .. } | ParamKind::State => 8,
+                    ParamKind::Scalar { dtype } => dtype.scalar_bytes().unwrap_or(1) as usize,
+                }
+            }
+            LaunchArg::Scratch { .. } => 8,
+            LaunchArg::Scalar { dtype, .. } => dtype.scalar_bytes().unwrap_or(1) as usize,
+            LaunchArg::TensorMap(_) => 64,
+            LaunchArg::Pack(_) => {
+                return Err(CudaError::verify(
+                    format!("ops.{op_name}.launches[{launch_idx}].args[{arg_idx}]"),
+                    "flat packed field",
+                    "nested Pack",
+                    "nested PackStruct is unsupported",
+                ));
+            }
+        };
+        max_align = max_align.max(field_align);
+    }
+    Ok(max_align)
+}
+
+fn extract_derive_metadata(
+    graph: &StepGraph,
+) -> Result<(DeriveSourceMap, DeriveLivenessMap), CudaError> {
+    let mut derive_sources = BTreeMap::new();
+    for (s_name, decl) in &graph.buffers {
+        if let BufferKind::Source { ref bind } = decl.kind {
+            let size_u64 = decl.size_bytes.max_bound(&graph.vars).map_err(|err| {
+                CudaError::verify(
+                    format!("buffers.{s_name}.size_bytes"),
+                    "constant Source size",
+                    err.clone(),
+                    err,
+                )
+            })?;
+            let size_bytes = usize::try_from(size_u64).map_err(|_| {
+                CudaError::verify(
+                    format!("buffers.{s_name}.size_bytes"),
+                    "size in usize",
+                    size_u64.to_string(),
+                    "Source buffer size overflow",
+                )
+            })?;
+            derive_sources.insert(
+                s_name.clone(),
+                DeriveSourceSpec {
+                    bind: bind.clone(),
+                    dtype: decl.dtype,
+                    size_bytes,
+                },
+            );
+        }
+    }
+
+    let mut derive_liveness = BTreeMap::new();
+    for (prog_name, prog) in &graph.programs {
+        if matches!(prog.kind, ProgramKind::Derive) {
+            derive_liveness.insert(
+                prog_name.clone(),
+                compute_derive_source_liveness(graph, prog_name),
+            );
+        }
+    }
+    Ok((derive_sources, derive_liveness))
+}
+
+/// Executes all load-time `ProgramKind::Derive` programs call-by-call in serial order with strict
+/// per-call `Source` liveness, reusing a single pinned staging pool and guaranteeing `lanes[0]`
+/// synchronization BEFORE dropping any live `Source` buffers even on error paths.
+#[allow(clippy::too_many_arguments)]
+fn run_derive_programs(
+    ctx: &Arc<CudaContext>,
+    resident: &ResidentResources,
+    profile: &mut LoadedProfile,
+    derive_sources: &DeriveSourceMap,
+    derive_liveness: &DeriveLivenessMap,
+    tensors: &dyn Tensors,
+    ranks: &RankAssignment,
+    zero_vars: &[u64],
+) -> Result<(usize, usize), CudaError> {
+    let mut staging_pool = WeightStagingPool::new(Arc::clone(ctx))?;
+    let mut freed_derive_sources = 0usize;
+    let mut peak_live_derive_source_bytes = 0usize;
+
+    for prog_idx in 0..profile.programs.len() {
+        if !matches!(profile.programs[prog_idx].kind, ProgramKind::Derive) {
+            continue;
+        }
+        let prog_name = profile.programs[prog_idx].name.clone();
+        let empty_liveness = BTreeMap::new();
+        let liveness = derive_liveness.get(&prog_name).unwrap_or(&empty_liveness);
+        profile.pre_resolve_gemms_for_program(prog_idx, zero_vars)?;
+
+        let mut live_bufs: BTreeMap<String, DeviceBuffer> = BTreeMap::new();
+        let mut derive_ptrs: BTreeMap<String, u64> = BTreeMap::new();
+        let mut live_bytes = 0usize;
+        let num_calls = profile.programs[prog_idx].calls.len();
+
+        let prog_res: Result<(), CudaError> = (|| {
+            for call_idx in 0..num_calls {
+                // Allocate & stream any Source buffers entering liveness at `call_idx`.
+                for (s_name, &(first_use, _last_use)) in liveness {
+                    if first_use != call_idx {
+                        continue;
+                    }
+                    let Some(spec) = derive_sources.get(s_name) else {
+                        return Err(CudaError::verify(
+                            format!("buffers.{s_name}"),
+                            "declared Source buffer metadata",
+                            "missing",
+                            "Source buffer metadata missing during Derive execution",
+                        ));
+                    };
+                    let buf = DeviceBuffer::alloc_zeroed(Arc::clone(ctx), spec.size_bytes)?;
+                    resident.with_transfer_stream(|tstream| {
+                        load_weight_bind_to_device_with_staging(
+                            ctx,
+                            tstream,
+                            &mut staging_pool,
+                            s_name,
+                            &spec.bind,
+                            spec.dtype,
+                            &buf,
+                            tensors,
+                            ranks,
+                        )
+                    })?;
+                    derive_ptrs.insert(s_name.clone(), buf.device_ptr());
+                    live_bytes = live_bytes.saturating_add(buf.size_bytes());
+                    peak_live_derive_source_bytes = peak_live_derive_source_bytes.max(live_bytes);
+                    live_bufs.insert(s_name.clone(), buf);
+                }
+
+                // Emit this Derive call on lane 0 (serial program order is always a legal order).
+                profile.ctx.bind_current()?;
+                let call = &profile.programs[prog_idx].calls[call_idx];
+                profile.emit_call_launches(
+                    &prog_name,
+                    call_idx,
+                    call,
+                    0,
+                    &profile.lanes[0],
+                    zero_vars,
+                    &derive_ptrs,
+                )?;
+
+                // Release any Source buffers whose last consumer was `call_idx` immediately.
+                let expiring: Vec<String> = liveness
+                    .iter()
+                    .filter_map(|(name, &(_first, last))| {
+                        if last == call_idx {
+                            Some(name.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if !expiring.is_empty() {
+                    profile.lanes[0].synchronize()?;
+                    for s_name in expiring {
+                        derive_ptrs.remove(&s_name);
+                        if let Some(buf) = live_bufs.remove(&s_name) {
+                            live_bytes = live_bytes.saturating_sub(buf.size_bytes());
+                            freed_derive_sources += 1;
+                            drop(buf);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        // ALWAYS drain `lanes[0]` BEFORE `live_bufs` can drop on error or normal completion,
+        // preventing GPU use-after-free when a later Source load or Derive call fails mid-program.
+        let sync_res = profile.lanes[0].synchronize();
+        drop(live_bufs);
+        prog_res?;
+        sync_res?;
+    }
+
+    Ok((freed_derive_sources, peak_live_derive_source_bytes))
+}
+
 /// Computes `[first_use_call_idx, last_use_call_idx]` for every `BufferKind::Source` buffer
 /// referenced by a `ProgramKind::Derive` program so temporary source allocations are scoped to
 /// their exact liveness interval instead of doubling peak VRAM across all layers.
@@ -3015,5 +3516,90 @@ mod tests {
             check_param_abi_match("m::k", &expected, &[(0, 8), (8, 4), (16, 128)]).unwrap_err();
         assert_eq!(err_align.category, ErrorCategory::KernelArtifact);
         assert!(err_align.subject.contains("param[2]"));
+    }
+
+    #[test]
+    fn packed_struct_with_tensormap_enforces_64b_abi_align_and_128b_host_storage() {
+        use makos_step::{PackField, ParamAccess, SwizzleMode};
+
+        let p_buf = OpParam {
+            name: "x".to_owned(),
+            kind: ParamKind::Buffer { dtype: DType::F32 },
+            access: ParamAccess::In,
+        };
+        let param_map = BTreeMap::from([("x", &p_buf)]);
+
+        let pack_with_tm = PackStruct {
+            total_bytes: 192,
+            fields: vec![
+                PackField {
+                    byte_offset: 0,
+                    width_bytes: 8,
+                    value: Box::new(LaunchArg::Param {
+                        name: "x".to_owned(),
+                        byte_offset: ScalarExpr::constant(0),
+                    }),
+                },
+                PackField {
+                    byte_offset: 64,
+                    width_bytes: 128,
+                    value: Box::new(LaunchArg::TensorMap(TensorMapDecl {
+                        base: TensorMapBase::Param("x".to_owned()),
+                        dtype: DType::F32,
+                        dims: vec![16, 16],
+                        strides: vec![64],
+                        box_dims: vec![16, 16],
+                        swizzle: SwizzleMode::None,
+                    })),
+                },
+            ],
+        };
+        let launch = LaunchDecl {
+            target: LaunchTarget::Kernel {
+                module: "m0".to_owned(),
+                entry: "k_tm".to_owned(),
+            },
+            grid: [
+                ScalarExpr::constant(1),
+                ScalarExpr::constant(1),
+                ScalarExpr::constant(1),
+            ],
+            block: [32, 1, 1],
+            shared_mem: ScalarExpr::constant(0),
+            cluster: None,
+            pdl: false,
+            when: None,
+            args: vec![LaunchArg::Pack(pack_with_tm)],
+        };
+
+        let expected = expected_kernel_param_layout("op_tm", 0, &launch, &param_map).unwrap();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0].size_bytes, 192);
+        assert_eq!(expected[0].require_align, 64);
+
+        // 16-byte offset must be rejected while 64-byte aligned offset succeeds.
+        assert_eq!(
+            check_param_abi_match("m0::k_tm", &expected, &[(16, 192)])
+                .unwrap_err()
+                .category,
+            ErrorCategory::KernelArtifact
+        );
+        assert!(check_param_abi_match("m0::k_tm", &expected, &[(64, 192)]).is_ok());
+
+        // Host packed storage is guaranteed 128-byte aligned and preserves bytes across slot boundaries.
+        let mut pack_buf = AlignedPackBuf::new(192);
+        let addr = pack_buf.as_mut_void_ptr() as usize;
+        assert_eq!(addr % 128, 0);
+        pack_buf
+            .write_at(0, &0x1122_3344_5566_7788u64.to_le_bytes())
+            .unwrap();
+        let tm_bytes: Vec<u8> = (0..128u8).collect();
+        pack_buf.write_at(64, &tm_bytes).unwrap();
+        assert_eq!(
+            pack_buf.slots[0].0[0..8],
+            0x1122_3344_5566_7788u64.to_le_bytes()
+        );
+        assert_eq!(pack_buf.slots[0].0[64..128], tm_bytes[0..64]);
+        assert_eq!(pack_buf.slots[1].0[0..64], tm_bytes[64..128]);
     }
 }

@@ -332,9 +332,76 @@ PY
   fi
 fi
 
-# 6. Audit starter templates under templates/ (zero unsafe, zero HashMap/HashSet, zero VeriCache internals).
-if [[ -d "$REPO_ROOT/templates/model-package/src" ]]; then
+# 6. Audit starter templates under templates/ (zero unsafe, zero HashMap/HashSet, zero VeriCache
+#    internals, zero vericache/cuda links, and crate-local clippy.toml across src + tests).
+if [[ -d "$REPO_ROOT/templates/model-package" ]]; then
   for rule in no-unsafe no-hashmap-hashset no-vericache-internals; do
-    ast-grep scan -c sgconfig.yml -r "rules/${rule}.yml" "$REPO_ROOT/templates/model-package/src"
+    ast-grep scan -c sgconfig.yml -r "rules/${rule}.yml" "$REPO_ROOT/templates/model-package/src" "$REPO_ROOT/templates/model-package/tests"
   done
+
+  python3 - "$REPO_ROOT" 3<<<"$metadata_json" <<'PY'
+import json
+import os
+import pathlib
+import sys
+
+repo_root = pathlib.Path(sys.argv[1])
+tpl_dir = repo_root / "templates" / "model-package"
+with os.fdopen(3, "r", encoding="utf-8") as meta_fd:
+    metadata = json.load(meta_fd)
+
+failures = []
+pkg = next((p for p in metadata["packages"] if p["name"] == "makos-model-package-template"), None)
+if pkg is None:
+    failures.append("cargo metadata missing package `makos-model-package-template`")
+else:
+    forbidden = {
+        "vericache-core",
+        "vericache-transfer",
+        "vericache-transfer-core",
+        "vericache-kernel",
+        "vericache-foundation",
+        "cudarc",
+        "cuda-sys",
+        "cublas-sys",
+        "nccl-sys",
+        "cupti-sys",
+    }
+    for dep in pkg["dependencies"]:
+        dname = dep["name"]
+        if dname in forbidden:
+            failures.append(f"makos-model-package-template: forbidden direct dependency `{dname}`")
+        if dname == "vericache":
+            if dep.get("uses_default_features", True):
+                failures.append("makos-model-package-template: `vericache` must set `default-features = false`")
+            if "cuda" in dep.get("features", []):
+                failures.append("makos-model-package-template: must not enable `vericache/cuda`")
+
+clippy_toml = tpl_dir / "clippy.toml"
+if not clippy_toml.exists():
+    failures.append("templates/model-package/clippy.toml: missing template clippy.toml")
+else:
+    ctext = clippy_toml.read_text(encoding="utf-8")
+    for banned in (
+        "std::collections::HashMap",
+        "std::collections::HashSet",
+        "std::hash::RandomState",
+    ):
+        if banned not in ctext:
+            failures.append(f"templates/model-package/clippy.toml: missing disallowed-types entry for `{banned}`")
+
+if failures:
+    print("TEMPLATE REDLINE AUDIT FAILED:", file=sys.stderr)
+    for item in failures:
+        print(f"  - {item}", file=sys.stderr)
+    sys.exit(1)
+
+print("template redline audit OK: zero unsafe, zero HashMap/HashSet, zero VeriCache internals/cuda")
+PY
+
+  tpl_tree="$(cd "$REPO_ROOT" && cargo tree -p makos-model-package-template --edges normal,dev,build --format '{p} [{f}]')"
+  if printf '%s\n' "$tpl_tree" | grep -Eq 'vericache(-core|-transfer)? v[^[]+\[[^]]*\bcuda\b'; then
+    echo "MAKOS REDLINE AUDIT FAILED: makos-model-package-template resolves a vericache crate with feature 'cuda'" >&2
+    exit 1
+  fi
 fi

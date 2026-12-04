@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use makos_cuda::{
     CudaContext, DeviceTensors, Engine, EngineConfig, PinnedHostBuffer, RankAssignment,
@@ -1271,7 +1272,7 @@ fn vmm_copy_plan_and_device_tensors_in_place_weight_refresh() {
     updated
         .insert_from_host("w.vec", DType::F32, vec![8], &f32_to_bytes(&[7.5; 8]))
         .unwrap();
-    eng.resident_mut()
+    eng.resident()
         .refresh_weights_in_place(&updated, &RankAssignment::single_gpu())
         .unwrap();
     assert_eq!(eng.resident().weight_device_ptrs()["w_vec"], orig_w_ptr);
@@ -1603,12 +1604,13 @@ fn derive_per_call_source_liveness_pinned_zero_init_var_handles_and_cuobjdump_sa
         }
     }
 
-    // 4. Verify zero-string-lookup `enqueue_handles` and rejection of undeclared var typos.
+    // 4. Verify zero-string-lookup `stage_input_handle` + `enqueue_handles`, >8 concurrent
+    //    `PendingStep` pipelining (never aliasing step events), and rejection of undeclared var typos.
     let prog = eng.program_handle("run").unwrap();
     let elems_h = eng.var_handle("elems").unwrap();
     let in_h = eng.buffer_handle("in_x").unwrap();
     let out_h = eng.buffer_handle("out_y").unwrap();
-    eng.write_input_handle(in_h, &f32_to_bytes(&[10.0; 16]))
+    eng.stage_input_handle(in_h, &f32_to_bytes(&[10.0; 16]))
         .unwrap();
 
     let typo_err = eng
@@ -1620,15 +1622,64 @@ fn derive_per_call_source_liveness_pinned_zero_init_var_handles_and_cuobjdump_sa
         .expect("undeclared var typo must be rejected");
     assert_eq!(typo_err.category, ErrorCategory::CallerApi);
 
-    let pending = eng
-        .enqueue_handles(prog, &[(elems_h, 16)])
-        .expect("enqueue_handles must succeed");
-    eng.synchronize(pending).unwrap();
+    let mut inflight = Vec::new();
+    for step_idx in 0..12usize {
+        let base_val = 10.0 + step_idx as f32;
+        eng.stage_input_handle(in_h, &f32_to_bytes(&[base_val; 16]))
+            .expect("zero-stall async input staging must succeed");
+        inflight.push(
+            eng.enqueue_handles(prog, &[(elems_h, 16)])
+                .expect("enqueue_handles must grow step_events beyond 8 without aliasing"),
+        );
+    }
+    for pending in inflight {
+        eng.synchronize(pending).unwrap();
+    }
     let mut out_raw = vec![0u8; 16 * 4];
     eng.read_output_handle(out_h, &mut out_raw).unwrap();
     let out_vals = bytes_to_f32(&out_raw);
     for (i, &v) in out_vals.iter().enumerate() {
-        let expected = 10.0 + (3.0 + (i as f32) * 0.25) * 2.0;
+        let expected = 21.0 + (3.0 + (i as f32) * 0.25) * 2.0;
+        assert!((v - expected).abs() < 1e-5);
+    }
+
+    // 5. Verify ResidentResources::refresh_weights_in_place refuses stale Derive graphs,
+    //    whereas Engine::refresh_weights_in_place recomputes derived weights at identical addresses!
+    let w_ptrs_before = eng.resident().weight_device_ptrs();
+    let mut updated_dev = DeviceTensors::new(Arc::clone(eng.resident().context()));
+    for l in 0..3usize {
+        let vals: Vec<f32> = (0..layer_elems)
+            .map(|i| ((l + 10) as f32) + (i as f32) * 0.5)
+            .collect();
+        updated_dev
+            .insert_from_host(
+                format!("layer{l}.raw"),
+                DType::F32,
+                vec![layer_elems as u64],
+                &f32_to_bytes(&vals),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        eng.resident()
+            .refresh_weights_in_place(&updated_dev, &RankAssignment::single_gpu())
+            .expect_err("direct resident refresh must refuse graphs with Derive programs")
+            .category,
+        ErrorCategory::CallerApi
+    );
+    eng.refresh_weights_in_place(&updated_dev, &RankAssignment::single_gpu())
+        .expect("Engine::refresh_weights_in_place must re-run Derive programs");
+    assert_eq!(eng.resident().weight_device_ptrs(), w_ptrs_before);
+    let mut w2_host = vec![0u8; layer_bytes as usize];
+    eng.resident()
+        .weight("w_2")
+        .unwrap()
+        .buffer
+        .copy_to_host(0, &mut w2_host)
+        .unwrap();
+    let w2_got = bytes_to_f32(&w2_host);
+    for (i, &v) in w2_got.iter().enumerate() {
+        let expected = (12.0 + (i as f32) * 0.5) * 2.0;
         assert!((v - expected).abs() < 1e-5);
     }
 

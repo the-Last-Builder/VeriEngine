@@ -5,11 +5,11 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use makos_pool::{CopyPlan, chunk_count, fetch_gpu_pipelined, publish_host_write_batch};
 use makos_step::{
-    BufferKind, DType, LaunchTarget, ProgramKind, StateDecl, StepGraph, VerifiedStepGraph,
+    BufferKind, CallArg, DType, LaunchTarget, ProgramKind, StateDecl, StepGraph, VerifiedStepGraph,
     WeightBind,
 };
 use sha2::{Digest, Sha256};
@@ -22,7 +22,9 @@ use vericache::{
 use crate::error::CudaError;
 use crate::memory::{CudaEvent, CudaStream, DeviceBuffer, RegisteredHostSlab, VmmStatePool};
 use crate::sys::CudaContext;
-use crate::tensors::{RankAssignment, Tensors, load_weight_bind_to_device};
+use crate::tensors::{
+    RankAssignment, Tensors, WeightStagingPool, load_weight_bind_to_device_with_staging,
+};
 
 /// Physical capacity sizing for persistent VMM state pools.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -52,22 +54,41 @@ pub struct ResidentWeight {
     pub export: bool,
 }
 
+struct TransferLane {
+    pipeline_events: [CudaEvent; 2],
+    stream: CudaStream,
+}
+
 /// Long-lived resident GPU assets preserved untouched across `load_over` profile hot swaps.
+///
+/// `ResidentResources` is `Send + Sync` (synchronizing transfer-stream operations internally)
+/// so callers holding an `Arc<ResidentResources>` can overlap `VeriCache` hydration / `CopyPlan`
+/// transfers on the dedicated transfer stream with concurrent compute submission on `Engine`.
 pub struct ResidentResources {
-    ctx: Arc<CudaContext>,
+    // Drop order matters: drain and destroy `transfer` streams/events BEFORE freeing weights,
+    // carry buffers, or unmapping fixed-address VMM state pools, and release `ctx` last.
+    transfer: Mutex<TransferLane>,
     weights: BTreeMap<String, ResidentWeight>,
     states: BTreeMap<String, VmmStatePool>,
     state_decls: BTreeMap<String, StateDecl>,
     carry: BTreeMap<String, (DeviceBuffer, DType, u64, bool)>,
     derive_once_digest: [u8; 32],
-    transfer_stream: CudaStream,
-    pipeline_events: [CudaEvent; 2],
+    has_derive_programs: bool,
+    ctx: Arc<CudaContext>,
+}
+
+impl Drop for ResidentResources {
+    fn drop(&mut self) {
+        if let Ok(lane) = self.transfer.lock() {
+            let _ = lane.stream.synchronize();
+        }
+    }
 }
 
 impl ResidentResources {
     /// Allocates permanent VMM state pools, resident weight buffers, and carry buffers, and
     /// streams all directly bound weights (`BufferKind::Weight { bind: Some(..) }`) via
-    /// multi-threaded `pread` + NUMA-pinned double-buffered H2D.
+    /// multi-threaded `pread` + reusable NUMA-pinned double-buffered H2D.
     ///
     /// Derived weights (`bind: None`) and `Once` initializations are populated right after by
     /// [`crate::Engine::load`].
@@ -100,7 +121,9 @@ impl ResidentResources {
             state_decls.insert(name.clone(), decl.clone());
         }
 
-        // 2. Allocate resident Weight and Carry buffers and stream bound weights.
+        // 2. Allocate resident Weight and Carry buffers and stream bound weights using one
+        //    shared pinned staging pool across the entire checkpoint.
+        let mut staging_pool = WeightStagingPool::new(Arc::clone(&ctx))?;
         let mut weights = BTreeMap::new();
         let mut carry = BTreeMap::new();
         for (name, decl) in &graph.buffers {
@@ -125,9 +148,10 @@ impl ResidentResources {
                 BufferKind::Weight { bind } => {
                     let buffer = DeviceBuffer::alloc_zeroed(Arc::clone(&ctx), size_usize)?;
                     if let Some(wb) = bind {
-                        load_weight_bind_to_device(
+                        load_weight_bind_to_device_with_staging(
                             &ctx,
                             &transfer_stream,
+                            &mut staging_pool,
                             name,
                             wb,
                             decl.dtype,
@@ -156,16 +180,23 @@ impl ResidentResources {
         }
 
         let derive_once_digest = compute_derive_once_digest(graph)?;
+        let has_derive_programs = graph
+            .programs
+            .values()
+            .any(|p| matches!(p.kind, ProgramKind::Derive));
 
         Ok(Self {
-            ctx,
+            transfer: Mutex::new(TransferLane {
+                pipeline_events,
+                stream: transfer_stream,
+            }),
             weights,
             states,
             state_decls,
             carry,
             derive_once_digest,
-            transfer_stream,
-            pipeline_events,
+            has_derive_programs,
+            ctx,
         })
     }
 
@@ -174,9 +205,34 @@ impl ResidentResources {
         &self.ctx
     }
 
-    /// Dedicated non-blocking transfer stream (never blocks compute lanes).
-    pub fn transfer_stream(&self) -> &CudaStream {
-        &self.transfer_stream
+    /// Executes `f` with exclusive access to the dedicated non-blocking transfer stream.
+    ///
+    /// Always synchronizes the transfer stream before returning if `f` leaves async work pending?
+    /// No: callers control explicit stream synchronization (for example, batching multiple
+    /// `zero_page_async` calls followed by a single `stream.synchronize()`).
+    pub fn with_transfer_stream<F, Out>(&self, f: F) -> Result<Out, CudaError>
+    where
+        F: FnOnce(&CudaStream) -> Result<Out, CudaError>,
+    {
+        let lane = self
+            .transfer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        f(&lane.stream)
+    }
+
+    /// Synchronizes the dedicated transfer stream, waiting for all previously enqueued transfers.
+    pub fn sync_transfer_stream(&self) -> Result<(), CudaError> {
+        let lane = self
+            .transfer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        lane.stream.synchronize()
+    }
+
+    /// Whether the loaded graph declares any load-time `ProgramKind::Derive` programs.
+    pub fn has_derive_programs(&self) -> bool {
+        self.has_derive_programs
     }
 
     /// Looks up a resident weight buffer by name.
@@ -344,16 +400,42 @@ impl ResidentResources {
     /// Overwrites bound resident weights in place from `tensors` (for example, `DeviceTensors`
     /// during RL policy updates) without changing any device virtual address or invalidating
     /// captured CUDA Graphs.
+    ///
+    /// Rejects graphs that declare `ProgramKind::Derive` programs (preventing silent stale
+    /// derived weights); call [`crate::Engine::refresh_weights_in_place`] instead when derived
+    /// weights are present.
     pub fn refresh_weights_in_place(
-        &mut self,
+        &self,
         tensors: &dyn Tensors,
         ranks: &RankAssignment,
     ) -> Result<(), CudaError> {
+        if self.has_derive_programs {
+            return Err(CudaError::caller_api(
+                "ResidentResources::refresh_weights_in_place",
+                "graph without Derive programs (or use Engine::refresh_weights_in_place)",
+                "graph declares ProgramKind::Derive",
+                "refreshing bound weights directly would leave Derive-populated weights stale; call Engine::refresh_weights_in_place",
+            ));
+        }
+        self.refresh_bound_weights_internal(tensors, ranks)
+    }
+
+    pub(crate) fn refresh_bound_weights_internal(
+        &self,
+        tensors: &dyn Tensors,
+        ranks: &RankAssignment,
+    ) -> Result<(), CudaError> {
+        let mut staging_pool = WeightStagingPool::new(Arc::clone(&self.ctx))?;
+        let lane = self
+            .transfer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for (name, entry) in &self.weights {
             if let Some(ref wb) = entry.bind {
-                load_weight_bind_to_device(
+                load_weight_bind_to_device_with_staging(
                     &self.ctx,
-                    &self.transfer_stream,
+                    &lane.stream,
+                    &mut staging_pool,
                     name,
                     wb,
                     entry.dtype,
@@ -367,37 +449,52 @@ impl ResidentResources {
     }
 
     /// Executes a pure-CPU [`CopyPlan`] on the dedicated transfer stream across all matching
-    /// resident VMM state pools and synchronizes the transfer stream.
+    /// resident VMM state pools and synchronizes the transfer stream (including on partial error).
     pub fn apply_copy_plan(&self, plan: &CopyPlan) -> Result<(), CudaError> {
         if plan.is_empty() {
             return Ok(());
         }
+        let lane = self
+            .transfer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut res = Ok(());
         for pool in self.states.values() {
-            pool.enqueue_copy_plan(plan, &self.transfer_stream)?;
+            if let Err(err) = pool.enqueue_copy_plan(plan, &lane.stream) {
+                res = Err(err);
+                break;
+            }
         }
-        self.transfer_stream.synchronize()
+        let sync_res = lane.stream.synchronize();
+        res?;
+        sync_res
     }
 
-    /// Pins a `VeriCache` Host DRAM slab via runtime-`dlopen` `cuMemHostRegister_v2` so all
-    /// `publish_*` / `hydrate_*` calls execute true 1-hop asynchronous Copy Engine DMA with zero
-    /// pageable-memory staging bounce, while keeping zero build-time CUDA linkage in `vericache`.
+    /// Scoped, unwind-safe CUDA page-locked host pinning over `cache`'s contiguous Host DRAM slab
+    /// via runtime-`dlopen` `cuMemHostRegister_v2`, enabling true 1-hop asynchronous Copy Engine
+    /// DMA with zero build-time CUDA linkage in `vericache`.
     ///
-    /// Call [`ResidentResources::unpin_vericache_host_slab`] (or drop the returned guard) before
-    /// the `VeriCache` session / owning `NodeStorage` ends.
-    pub fn pin_vericache_host_slab<T, E, P, R, RT>(
+    /// Guarantees that before returning (on `Ok`, `Err`, or panic unwind):
+    /// 1. All pending transfer-stream DMA completes (`cuStreamSynchronize`);
+    /// 2. The Host DRAM slab is unregistered (`cuMemHostUnregister`) strictly before `cache` or
+    ///    its owning `NodeStorage` can be dropped;
+    /// 3. `cache.set_external_host_pinned(false)` is always restored.
+    pub fn with_pinned_vericache_host_slab<T, E, P, R, RT, F, Out>(
         &self,
         cache: &mut VeriCache<'_, T, E, P, R, RT>,
-    ) -> Result<RegisteredHostSlab, CudaError>
+        f: F,
+    ) -> Result<Out, CudaError>
     where
         T: ByteTransport,
         E: EvictionPolicy,
         P: TieringPolicy,
         R: PeerRoutingPolicy,
         RT: DeviceRuntime,
+        F: FnOnce(&mut VeriCache<'_, T, E, P, R, RT>) -> Result<Out, CudaError>,
     {
         if cache.is_host_pinned() {
             return Err(CudaError::caller_api(
-                "pin_vericache_host_slab",
+                "with_pinned_vericache_host_slab",
                 "unpinned VeriCache Host DRAM slab",
                 "already pinned",
                 "VeriCache Host DRAM slab is already pinned for device DMA",
@@ -405,45 +502,24 @@ impl ResidentResources {
         }
         let region = cache.host_slab_region();
         // SAFETY: `VeriCache::host_slab_region()` returns the live, page-aligned Host DRAM slab
-        // backing `cache`; callers must unpin or drop the returned `RegisteredHostSlab` before
-        // the owning `NodeStorage` / `VeriCache` session ends.
+        // backing `cache`. `ScopedVeriCachePin` borrows `cache` mutably for the entire lifetime of
+        // `slab` and always synchronizes `transfer.stream` + drops `slab` (`cuMemHostUnregister`)
+        // before returning or unwinding, guaranteeing unpin strictly precedes `NodeStorage` drop.
         let slab = unsafe {
             RegisteredHostSlab::register(Arc::clone(&self.ctx), region.base_addr, region.byte_len)?
         };
         cache.set_external_host_pinned(true);
-        Ok(slab)
-    }
 
-    /// Drains any pending transfer-stream DMA, unregisters `slab` via `cuMemHostUnregister`, and
-    /// clears `VeriCache`'s external host-pinning flag.
-    pub fn unpin_vericache_host_slab<T, E, P, R, RT>(
-        &self,
-        cache: &mut VeriCache<'_, T, E, P, R, RT>,
-        slab: RegisteredHostSlab,
-    ) -> Result<(), CudaError>
-    where
-        T: ByteTransport,
-        E: EvictionPolicy,
-        P: TieringPolicy,
-        R: PeerRoutingPolicy,
-        RT: DeviceRuntime,
-    {
-        let region = cache.host_slab_region();
-        if slab.base_addr() != region.base_addr || slab.byte_len() != region.byte_len {
-            return Err(CudaError::caller_api(
-                "unpin_vericache_host_slab",
-                format!(
-                    "slab matching VeriCache HostSlabRegion ({:#x}, {} bytes)",
-                    region.base_addr, region.byte_len
-                ),
-                format!("({:#x}, {} bytes)", slab.base_addr(), slab.byte_len()),
-                "RegisteredHostSlab does not match the provided VeriCache instance",
-            ));
-        }
-        let sync_res = self.transfer_stream.synchronize();
-        drop(slab);
-        cache.set_external_host_pinned(false);
-        sync_res
+        let guard = ScopedVeriCachePin {
+            resident: self,
+            cache,
+            slab: Some(slab),
+        };
+        let out_res = f(guard.cache);
+        let unpin_res = guard.finish();
+        let out = out_res?;
+        unpin_res?;
+        Ok(out)
     }
 
     /// Publishes physical pages from `state_name` directly into `VeriCache` Host DRAM frames via
@@ -662,7 +738,11 @@ impl ResidentResources {
     {
         self.ctx.bind_current()?;
         let driver = self.ctx.driver();
-        let stream = &self.transfer_stream;
+        let lane = self
+            .transfer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let stream = &lane.stream;
         let pending_zero_tails: RefCell<Vec<(usize, usize)>> = RefCell::new(Vec::new());
         let cuda_err: RefCell<Option<CudaError>> = RefCell::new(None);
 
@@ -736,8 +816,12 @@ impl ResidentResources {
     {
         self.ctx.bind_current()?;
         let driver = self.ctx.driver();
-        let stream = &self.transfer_stream;
-        let slot_events = &self.pipeline_events;
+        let lane = self
+            .transfer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let stream = &lane.stream;
+        let slot_events = &lane.pipeline_events;
         let cuda_err: RefCell<Option<CudaError>> = RefCell::new(None);
 
         let res = fetch_gpu_pipelined(
@@ -809,8 +893,56 @@ impl ResidentResources {
     }
 }
 
+struct ScopedVeriCachePin<'r, 'c, 'v, T, E, P, R, RT>
+where
+    T: ByteTransport,
+    E: EvictionPolicy,
+    P: TieringPolicy,
+    R: PeerRoutingPolicy,
+    RT: DeviceRuntime,
+{
+    resident: &'r ResidentResources,
+    cache: &'c mut VeriCache<'v, T, E, P, R, RT>,
+    slab: Option<RegisteredHostSlab>,
+}
+
+impl<T, E, P, R, RT> ScopedVeriCachePin<'_, '_, '_, T, E, P, R, RT>
+where
+    T: ByteTransport,
+    E: EvictionPolicy,
+    P: TieringPolicy,
+    R: PeerRoutingPolicy,
+    RT: DeviceRuntime,
+{
+    fn finish(mut self) -> Result<(), CudaError> {
+        let sync_res = self.resident.sync_transfer_stream();
+        // Drop `RegisteredHostSlab` (`cuMemHostUnregister`) strictly after draining transfer DMA.
+        let _ = self.slab.take();
+        self.cache.set_external_host_pinned(false);
+        sync_res
+    }
+}
+
+impl<T, E, P, R, RT> Drop for ScopedVeriCachePin<'_, '_, '_, T, E, P, R, RT>
+where
+    T: ByteTransport,
+    E: EvictionPolicy,
+    P: TieringPolicy,
+    R: PeerRoutingPolicy,
+    RT: DeviceRuntime,
+{
+    fn drop(&mut self) {
+        if let Some(slab) = self.slab.take() {
+            let _ = self.resident.sync_transfer_stream();
+            drop(slab);
+            self.cache.set_external_host_pinned(false);
+        }
+    }
+}
+
 /// Computes a deterministic SHA-256 digest over all load-time `Derive`/`Once` programs, their
-/// referenced ops and modules, and all `BufferKind::Source` declarations.
+/// referenced ops, module content identities (`(sha256, kind, target_sm)` — independent of
+/// filesystem path), and all referenced `Source` / `Workspace` / `Carry` / `Weight` declarations.
 fn compute_derive_once_digest(graph: &StepGraph) -> Result<[u8; 32], CudaError> {
     let mut source_buffers = BTreeMap::new();
     for (name, decl) in &graph.buffers {
@@ -821,12 +953,25 @@ fn compute_derive_once_digest(graph: &StepGraph) -> Result<[u8; 32], CudaError> 
 
     let mut init_programs = BTreeMap::new();
     let mut used_op_names = BTreeSet::new();
+    let mut used_buf_names = BTreeSet::new();
     for (name, prog) in &graph.programs {
         if matches!(prog.kind, ProgramKind::Derive | ProgramKind::Once) {
             init_programs.insert(name, prog);
             for call in &prog.calls {
                 used_op_names.insert(call.op.as_str());
+                for arg in call.args.values() {
+                    if let CallArg::Buffer { name: bname, .. } = arg {
+                        used_buf_names.insert(bname.as_str());
+                    }
+                }
             }
+        }
+    }
+
+    let mut used_buffers = BTreeMap::new();
+    for bname in used_buf_names {
+        if let Some(bdecl) = graph.buffers.get(bname) {
+            used_buffers.insert(bname, bdecl);
         }
     }
 
@@ -843,21 +988,32 @@ fn compute_derive_once_digest(graph: &StepGraph) -> Result<[u8; 32], CudaError> 
         }
     }
 
-    let mut used_modules = BTreeMap::new();
+    // Hash module content identity `(sha256, kind, target_sm)` rather than filesystem `source`
+    // path so moving artifacts to content-addressed `blobs/<sha256>` stays load_over-compatible.
+    let mut used_module_identities = BTreeMap::new();
     for mod_name in used_mod_names {
         if let Some(mod_decl) = graph.modules.get(mod_name) {
-            used_modules.insert(mod_name, mod_decl);
+            used_module_identities.insert(
+                mod_name,
+                (&mod_decl.sha256, mod_decl.kind, &mod_decl.target_sm),
+            );
         }
     }
 
-    let payload = serde_json::to_vec(&(&source_buffers, &init_programs, &used_ops, &used_modules))
-        .map_err(|err| {
-            CudaError::verify(
-                "load_over.derive_once",
-                "serializable Derive/Once graph subset",
-                err.to_string(),
-                "failed to serialize load-time Derive/Once subset for compatibility digest",
-            )
-        })?;
+    let payload = serde_json::to_vec(&(
+        &source_buffers,
+        &used_buffers,
+        &init_programs,
+        &used_ops,
+        &used_module_identities,
+    ))
+    .map_err(|err| {
+        CudaError::verify(
+            "load_over.derive_once",
+            "serializable Derive/Once graph subset",
+            err.to_string(),
+            "failed to serialize load-time Derive/Once subset for compatibility digest",
+        )
+    })?;
     Ok(Sha256::digest(&payload).into())
 }

@@ -150,17 +150,17 @@ fn resolve_artifact_path(
 
     let mut tried = Vec::new();
     for root in roots {
-        let direct = root.join(src_path);
-        if direct.is_file() {
-            return Ok(direct);
-        }
-        tried.push(direct.display().to_string());
-
         let blob = root.join("blobs").join(&decl.sha256);
         if blob.is_file() {
             return Ok(blob);
         }
         tried.push(blob.display().to_string());
+
+        let direct = root.join(src_path);
+        if direct.is_file() {
+            return Ok(direct);
+        }
+        tried.push(direct.display().to_string());
     }
     if src_path.is_file() {
         return Ok(src_path.to_path_buf());
@@ -245,12 +245,21 @@ pub fn extract_nv_fatbin_images(
     }
 
     let shnum = if raw_shnum == 0 {
-        read_u64_le(elf, e_shoff + 32, &subject)? as usize
+        let off = checked_add_off(e_shoff, 32, &subject, "e_shoff + 32 overflow")?;
+        usize::try_from(read_u64_le(elf, off, &subject)?).map_err(|_| {
+            CudaError::kernel_artifact(
+                &subject,
+                "shnum fitting in usize",
+                "overflow",
+                "ELF shnum overflow",
+            )
+        })?
     } else {
         usize::from(raw_shnum)
     };
     let shstrndx = if raw_shstrndx == SHN_XINDEX {
-        read_u32_le(elf, e_shoff + 44, &subject)? as usize
+        let off = checked_add_off(e_shoff, 44, &subject, "e_shoff + 44 overflow")?;
+        read_u32_le(elf, off, &subject)? as usize
     } else {
         usize::from(raw_shstrndx)
     };
@@ -281,8 +290,32 @@ pub fn extract_nv_fatbin_images(
                 "shstrtab offset overflow",
             )
         })?;
-    let strtab_file_off = read_u64_le(elf, shstr_off + 24, &subject)? as usize;
-    let strtab_size = read_u64_le(elf, shstr_off + 32, &subject)? as usize;
+    let strtab_file_off = usize::try_from(read_u64_le(
+        elf,
+        checked_add_off(shstr_off, 24, &subject, "shstr_off + 24 overflow")?,
+        &subject,
+    )?)
+    .map_err(|_| {
+        CudaError::kernel_artifact(
+            &subject,
+            "strtab offset fitting in usize",
+            "overflow",
+            "strtab file offset overflow",
+        )
+    })?;
+    let strtab_size = usize::try_from(read_u64_le(
+        elf,
+        checked_add_off(shstr_off, 32, &subject, "shstr_off + 32 overflow")?,
+        &subject,
+    )?)
+    .map_err(|_| {
+        CudaError::kernel_artifact(
+            &subject,
+            "strtab size fitting in usize",
+            "overflow",
+            "strtab size overflow",
+        )
+    })?;
     let strtab_end = strtab_file_off.checked_add(strtab_size).ok_or_else(|| {
         CudaError::kernel_artifact(
             &subject,
@@ -322,8 +355,32 @@ pub fn extract_nv_fatbin_images(
         let name_idx = read_u32_le(elf, sh_off, &subject)? as usize;
         let sec_name = read_cstr(strtab, name_idx).unwrap_or("");
         if sec_name == ".nv_fatbin" || sec_name == "__nv_relfatbin" {
-            let sec_off = read_u64_le(elf, sh_off + 24, &subject)? as usize;
-            let sec_size = read_u64_le(elf, sh_off + 32, &subject)? as usize;
+            let sec_off = usize::try_from(read_u64_le(
+                elf,
+                checked_add_off(sh_off, 24, &subject, "sh_off + 24 overflow")?,
+                &subject,
+            )?)
+            .map_err(|_| {
+                CudaError::kernel_artifact(
+                    &subject,
+                    "section offset fitting in usize",
+                    "overflow",
+                    "fatbin section offset overflow",
+                )
+            })?;
+            let sec_size = usize::try_from(read_u64_le(
+                elf,
+                checked_add_off(sh_off, 32, &subject, "sh_off + 32 overflow")?,
+                &subject,
+            )?)
+            .map_err(|_| {
+                CudaError::kernel_artifact(
+                    &subject,
+                    "section size fitting in usize",
+                    "overflow",
+                    "fatbin section size overflow",
+                )
+            })?;
             let sec_end = sec_off.checked_add(sec_size).ok_or_else(|| {
                 CudaError::kernel_artifact(
                     &subject,
@@ -392,8 +449,24 @@ fn split_fatbin_containers(
                 "corrupted or unrecognized fatbin container header inside .nv_fatbin",
             ));
         }
-        let header_size = usize::from(read_u16_le(section, cursor + 6, subject)?);
-        let payload_size = read_u64_le(section, cursor + 8, subject)? as usize;
+        let header_size = usize::from(read_u16_le(
+            section,
+            checked_add_off(cursor, 6, subject, "fatbin cursor + 6 overflow")?,
+            subject,
+        )?);
+        let payload_size_u64 = read_u64_le(
+            section,
+            checked_add_off(cursor, 8, subject, "fatbin cursor + 8 overflow")?,
+            subject,
+        )?;
+        let payload_size = usize::try_from(payload_size_u64).map_err(|_| {
+            CudaError::kernel_artifact(
+                subject,
+                "fatbin payload_size fitting in usize",
+                payload_size_u64.to_string(),
+                "fatbin payload_size exceeds usize",
+            )
+        })?;
         if header_size < 16 {
             return Err(CudaError::kernel_artifact(
                 subject,
@@ -428,7 +501,14 @@ fn split_fatbin_containers(
         })?;
         out.push(slice.to_vec());
         // Fatbin records are 8-byte aligned when linked across object files.
-        cursor = end.next_multiple_of(8);
+        cursor = end.checked_next_multiple_of(8).ok_or_else(|| {
+            CudaError::kernel_artifact(
+                subject,
+                "8-byte aligned fatbin cursor",
+                "overflow",
+                "fatbin cursor alignment overflow",
+            )
+        })?;
     }
     Ok(())
 }
@@ -482,40 +562,136 @@ pub fn scan_peer_sass_forbidden(
     check_sass_text_for_peer_multicast(module_name, entry, &sass)
 }
 
-/// Pure-CPU check inspecting disassembled SASS text for forbidden peer multicast TMA / multimem ops.
+/// Pure-CPU fail-closed check inspecting disassembled SASS text for forbidden peer multicast
+/// TMA / bulk copy / multimem instructions (`*.MULTICAST`, `LDGMC`, `STGMC`, `REDGMC`, `ATOMGMC`,
+/// `MULTIMEM`).
 ///
-/// When `cuobjdump -sass` `Function : <name>` headers are present, inspection is scoped strictly
-/// to `entry` so non-peer kernels bundled in the same `.cubin` / `.nv_fatbin` do not cause false
-/// positives. Raw SASS snippets without function headers are scanned in full.
+/// - When `cuobjdump -sass` `Function : <name>` headers are present, `entry` MUST be present and
+///   contain at least one decoded SASS instruction; inspection is scoped to `entry` (plus all
+///   sibling functions in the image if `entry` emits any non-inlined `CALL`/`CAL` instruction so
+///   device helpers cannot hide forbidden multicast ops).
+/// - When `Function :` headers are absent, the text MUST still contain at least one decoded SASS
+///   instruction (rejecting PTX-only fatbins where `cuobjdump -sass` prints only metadata/empty text).
 pub fn check_sass_text_for_peer_multicast(
     module_name: &str,
     entry: &str,
     sass: &str,
 ) -> Result<(), CudaError> {
-    let has_function_headers = sass.lines().any(|l| parse_cuobjdump_function(l).is_some());
-    let mut in_target_fn = !has_function_headers;
+    let subject = format!("modules.{module_name}::{entry}");
+    if sass.trim().is_empty() {
+        return Err(CudaError::kernel_artifact(
+            subject,
+            "non-empty disassembled SASS for peer-accessing kernel",
+            "empty cuobjdump -sass output",
+            "peer SASS verification failed closed: no disassembled SASS instructions present (PTX-only artifact?)",
+        ));
+    }
+
+    let mut sections: Vec<(&str, Vec<(&str, String)>)> = Vec::new();
+    let mut headerless_insts: Vec<(&str, String)> = Vec::new();
+    let mut current_fn: Option<&str> = None;
 
     for line in sass.lines() {
-        if has_function_headers && let Some(fn_name) = parse_cuobjdump_function(line) {
-            in_target_fn = fn_name == entry;
+        if let Some(fn_name) = parse_cuobjdump_function(line) {
+            current_fn = Some(fn_name);
+            sections.push((fn_name, Vec::new()));
             continue;
         }
-        if !in_target_fn {
-            continue;
-        }
-        let upper = line.to_ascii_uppercase();
-        let forbidden_tma_multicast = upper.contains("MULTICAST")
-            && (upper.contains("TMA") || upper.contains("UTMA") || upper.contains("LDGSTS"));
-        let forbidden_multimem = upper.contains("MULTIMEM");
-        if forbidden_tma_multicast || forbidden_multimem {
-            return Err(CudaError::kernel_artifact(
-                format!("modules.{module_name}::{entry}"),
-                "no peer multicast TMA or MULTIMEM instructions in SASS",
-                line.trim().to_owned(),
-                "peer-accessing kernel contains forbidden multicast TMA/MULTIMEM SASS instruction",
-            ));
+        if let Some(opcode) = extract_sass_opcode(line) {
+            if let Some((_, insts)) = sections.last_mut() {
+                if current_fn.is_some() {
+                    insts.push((line.trim(), opcode));
+                }
+            } else {
+                headerless_insts.push((line.trim(), opcode));
+            }
         }
     }
+
+    if sections.is_empty() {
+        if headerless_insts.is_empty() {
+            return Err(CudaError::kernel_artifact(
+                subject,
+                "at least one decoded SASS instruction",
+                "0 SASS instructions (metadata / PTX-only output)",
+                "peer SASS verification failed closed: cuobjdump produced no SASS instructions",
+            ));
+        }
+        for (raw_line, opcode) in &headerless_insts {
+            if is_forbidden_peer_opcode(opcode) {
+                return Err(CudaError::kernel_artifact(
+                    subject,
+                    "no peer multicast TMA/bulk or multimem (LDGMC/STGMC/REDGMC/ATOMGMC) SASS instructions",
+                    (*raw_line).to_owned(),
+                    "peer-accessing kernel contains forbidden multicast/multimem SASS instruction",
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    let mut found_target = false;
+    let mut target_inst_count = 0usize;
+    let mut target_has_device_call = false;
+
+    for (fn_name, insts) in &sections {
+        if *fn_name != entry {
+            continue;
+        }
+        found_target = true;
+        target_inst_count += insts.len();
+        for (raw_line, opcode) in insts {
+            if is_forbidden_peer_opcode(opcode) {
+                return Err(CudaError::kernel_artifact(
+                    subject,
+                    "no peer multicast TMA/bulk or multimem (LDGMC/STGMC/REDGMC/ATOMGMC) SASS instructions",
+                    (*raw_line).to_owned(),
+                    "peer-accessing kernel contains forbidden multicast/multimem SASS instruction",
+                ));
+            }
+            if is_device_call_opcode(opcode) {
+                target_has_device_call = true;
+            }
+        }
+    }
+
+    if !found_target {
+        return Err(CudaError::kernel_artifact(
+            subject,
+            format!("`Function : {entry}` section in cuobjdump -sass output"),
+            "entry function missing from SASS disassembly",
+            "peer SASS verification failed closed: target kernel entry not found in SASS output",
+        ));
+    }
+    if target_inst_count == 0 {
+        return Err(CudaError::kernel_artifact(
+            subject,
+            "at least one decoded SASS instruction inside target kernel",
+            "0 SASS instructions",
+            "peer SASS verification failed closed: target kernel has no decoded SASS instructions",
+        ));
+    }
+
+    // If `entry` emits a non-inlined device call (`CALL`/`CAL`), conservatively audit all sibling
+    // functions in the same device image so device helpers cannot conceal forbidden multicast ops.
+    if target_has_device_call {
+        for (fn_name, insts) in &sections {
+            if *fn_name == entry {
+                continue;
+            }
+            for (raw_line, opcode) in insts {
+                if is_forbidden_peer_opcode(opcode) {
+                    return Err(CudaError::kernel_artifact(
+                        format!("{subject} -> {fn_name}"),
+                        "no forbidden multicast/multimem SASS in callees reachable from peer kernel",
+                        (*raw_line).to_owned(),
+                        "peer-accessing kernel emits non-inlined CALL and device image contains forbidden multicast/multimem SASS",
+                    ));
+                }
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -526,11 +702,69 @@ fn parse_cuobjdump_function(line: &str) -> Option<&str> {
     if name.is_empty() { None } else { Some(name) }
 }
 
+/// Extracts the uppercase SASS instruction opcode from a `cuobjdump -sass` line (for example,
+/// `/*0020*/ @P0 LDGMC.E.ADD.32.STRONG.SYS R5, [RZ.U32+UR4] ; /* 0x... */` -> `"LDGMC.E.ADD.32.STRONG.SYS"`).
+fn extract_sass_opcode(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with("/*") {
+        return None;
+    }
+    let close_idx = trimmed.find("*/")?;
+    let pc_hex = trimmed[2..close_idx].trim();
+    if pc_hex.is_empty() || !pc_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let after_pc = trimmed[close_idx + 2..].trim();
+    if after_pc.is_empty() || after_pc.starts_with("/*") {
+        return None;
+    }
+    let mut tokens = after_pc.split_whitespace();
+    let mut tok = tokens.next()?;
+    if tok.starts_with('@') {
+        tok = tokens.next()?;
+    }
+    let op = tok.trim_end_matches(';');
+    if op.is_empty() || !op.bytes().next()?.is_ascii_alphabetic() {
+        return None;
+    }
+    Some(op.to_ascii_uppercase())
+}
+
+fn matches_mnemonic_prefix(opcode_upper: &str, prefix: &str) -> bool {
+    opcode_upper
+        .strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+fn is_forbidden_peer_opcode(opcode_upper: &str) -> bool {
+    opcode_upper.contains("MULTICAST")
+        || opcode_upper.contains("MULTIMEM")
+        || matches_mnemonic_prefix(opcode_upper, "LDGMC")
+        || matches_mnemonic_prefix(opcode_upper, "STGMC")
+        || matches_mnemonic_prefix(opcode_upper, "REDGMC")
+        || matches_mnemonic_prefix(opcode_upper, "ATOMGMC")
+}
+
+fn is_device_call_opcode(opcode_upper: &str) -> bool {
+    matches_mnemonic_prefix(opcode_upper, "CALL") || matches_mnemonic_prefix(opcode_upper, "CAL")
+}
+
+fn checked_add_off(
+    base: usize,
+    delta: usize,
+    subject: &str,
+    msg: &str,
+) -> Result<usize, CudaError> {
+    base.checked_add(delta)
+        .ok_or_else(|| CudaError::kernel_artifact(subject, "in-bounds offset", "overflow", msg))
+}
+
 fn read_u16_le(bytes: &[u8], off: usize, subject: &str) -> Result<u16, CudaError> {
-    let slice = bytes.get(off..off + 2).ok_or_else(|| {
+    let end = checked_add_off(off, 2, subject, "u16 offset overflow")?;
+    let slice = bytes.get(off..end).ok_or_else(|| {
         CudaError::kernel_artifact(
             subject,
-            format!("at least {} bytes", off + 2),
+            format!("at least {end} bytes"),
             format!("{} bytes", bytes.len()),
             "unexpected EOF reading u16 from ELF/fatbin",
         )
@@ -539,10 +773,11 @@ fn read_u16_le(bytes: &[u8], off: usize, subject: &str) -> Result<u16, CudaError
 }
 
 fn read_u32_le(bytes: &[u8], off: usize, subject: &str) -> Result<u32, CudaError> {
-    let slice = bytes.get(off..off + 4).ok_or_else(|| {
+    let end = checked_add_off(off, 4, subject, "u32 offset overflow")?;
+    let slice = bytes.get(off..end).ok_or_else(|| {
         CudaError::kernel_artifact(
             subject,
-            format!("at least {} bytes", off + 4),
+            format!("at least {end} bytes"),
             format!("{} bytes", bytes.len()),
             "unexpected EOF reading u32 from ELF/fatbin",
         )
@@ -551,10 +786,11 @@ fn read_u32_le(bytes: &[u8], off: usize, subject: &str) -> Result<u32, CudaError
 }
 
 fn read_u64_le(bytes: &[u8], off: usize, subject: &str) -> Result<u64, CudaError> {
-    let slice = bytes.get(off..off + 8).ok_or_else(|| {
+    let end = checked_add_off(off, 8, subject, "u64 offset overflow")?;
+    let slice = bytes.get(off..end).ok_or_else(|| {
         CudaError::kernel_artifact(
             subject,
-            format!("at least {} bytes", off + 8),
+            format!("at least {end} bytes"),
             format!("{} bytes", bytes.len()),
             "unexpected EOF reading u64 from ELF/fatbin",
         )
@@ -703,6 +939,28 @@ mod tests {
             ErrorCategory::KernelArtifact
         );
 
+        // Real sm_90a / sm_100a / sm_120a SASS emitted by nvcc for multimem.ld_reduce (`LDGMC`)
+        // and cp.async.bulk multicast (`UBLKCP.S.G.MULTICAST`) must be rejected.
+        let ldgmc_sass = "\
+        \t\tFunction : peer_k\n\
+        \t/*0020*/ LDGMC.E.ADD.32.STRONG.SYS R5, [RZ.U32+UR4] ;\n";
+        assert_eq!(
+            check_sass_text_for_peer_multicast("m0", "peer_k", ldgmc_sass)
+                .unwrap_err()
+                .category,
+            ErrorCategory::KernelArtifact
+        );
+
+        let ublkcp_sass = "\
+        \t\tFunction : peer_k\n\
+        \t/*00b0*/ @P0 UBLKCP.S.G.MULTICAST [UR6], [UR8], UR4 ;\n";
+        assert_eq!(
+            check_sass_text_for_peer_multicast("m0", "peer_k", ublkcp_sass)
+                .unwrap_err()
+                .category,
+            ErrorCategory::KernelArtifact
+        );
+
         let multimem_sass = "\
         \t\tFunction : peer_k\n\
         \t/*0010*/ MULTIMEM.LD_REDUCE.SYS.ADD.F32 R0, [R2] ;\n";
@@ -712,5 +970,77 @@ mod tests {
                 .category,
             ErrorCategory::KernelArtifact
         );
+
+        // Fail-closed: PTX-only output (no SASS instructions), empty output, or missing entry
+        // function header must be rejected rather than silently passing.
+        let ptx_only_output = "Fatbin ptx code:\n================\narch = sm_120\n";
+        assert_eq!(
+            check_sass_text_for_peer_multicast("m0", "peer_k", ptx_only_output)
+                .unwrap_err()
+                .category,
+            ErrorCategory::KernelArtifact
+        );
+        assert_eq!(
+            check_sass_text_for_peer_multicast("m0", "peer_k", "")
+                .unwrap_err()
+                .category,
+            ErrorCategory::KernelArtifact
+        );
+        assert_eq!(
+            check_sass_text_for_peer_multicast("m0", "missing_entry", multi_fn_sass)
+                .unwrap_err()
+                .category,
+            ErrorCategory::KernelArtifact
+        );
+
+        // Non-inlined device CALL inside peer_k conservatively catches forbidden helper SASS.
+        let call_helper_sass = "\
+        \t\tFunction : helper_fn\n\
+        \t/*0010*/ LDGMC.E.ADD.32.STRONG.SYS R5, [RZ.U32+UR4] ;\n\
+        \t\tFunction : peer_k\n\
+        \t/*0010*/ CALL.REL.NOINC `helper_fn` ;\n\
+        \t/*0020*/ EXIT ;\n";
+        assert_eq!(
+            check_sass_text_for_peer_multicast("m0", "peer_k", call_helper_sass)
+                .unwrap_err()
+                .category,
+            ErrorCategory::KernelArtifact
+        );
+    }
+
+    #[test]
+    fn blobs_sha256_precedes_stale_source_and_malformed_elf_offsets_never_panic() {
+        let dir = std::env::temp_dir().join(format!("makos-art-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("blobs")).unwrap();
+
+        let good_bytes = b"\x7fELFgood-cubin-bytes";
+        let good_sha = sha256_hex(good_bytes);
+        fs::write(dir.join("stale.cubin"), b"\x7fELFstale-bytes").unwrap();
+        fs::write(dir.join("blobs").join(&good_sha), good_bytes).unwrap();
+
+        let decl = ModuleDecl {
+            sha256: good_sha,
+            source: "stale.cubin".to_owned(),
+            kind: ModuleKind::Cubin,
+            target_sm: "sm_120".to_owned(),
+        };
+        let (path, loaded) = load_verified_artifact_bytes("m0", &decl, std::slice::from_ref(&dir))
+            .expect("content-addressed blobs/<sha256> must win over stale source path");
+        assert!(path.ends_with(&decl.sha256));
+        assert_eq!(loaded, good_bytes);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Extreme ELF64 e_shoff near u64::MAX must return KernelArtifact without overflow panic.
+        let mut bad_elf = vec![0u8; 64];
+        bad_elf[0..4].copy_from_slice(ELF_MAGIC);
+        bad_elf[4] = ELFCLASS64;
+        bad_elf[5] = ELFDATA2LSB;
+        bad_elf[40..48].copy_from_slice(&(u64::MAX - 8).to_le_bytes()); // e_shoff
+        bad_elf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        bad_elf[60..62].copy_from_slice(&0u16.to_le_bytes()); // triggers extended shnum read at e_shoff + 32
+        bad_elf[62..64].copy_from_slice(&1u16.to_le_bytes());
+        let err = extract_nv_fatbin_images("m0", "bad.so", &bad_elf).unwrap_err();
+        assert_eq!(err.category, ErrorCategory::KernelArtifact);
     }
 }

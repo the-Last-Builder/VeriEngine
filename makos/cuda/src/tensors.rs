@@ -111,10 +111,26 @@ pub trait Tensors: Send + Sync {
 // Multi-threaded `pread` Safetensors Reader (Zero `mmap`)
 // ============================================================================
 
+enum SafetensorDType {
+    Supported(DType),
+    Unsupported { raw: String, byte_width: u64 },
+}
+
+impl SafetensorDType {
+    fn bytes_for_elements(&self, elements: u64) -> Option<u64> {
+        match self {
+            Self::Supported(dt) => dt.bytes_for_elements(elements),
+            Self::Unsupported { byte_width, .. } => elements.checked_mul(*byte_width),
+        }
+    }
+}
+
 struct SafetensorsEntry {
     shard_idx: usize,
     file_data_offset: u64,
-    meta: TensorMeta,
+    dtype: SafetensorDType,
+    shape: Vec<u64>,
+    byte_len: u64,
 }
 
 #[derive(Deserialize)]
@@ -281,7 +297,7 @@ impl SafetensorsDir {
                     CudaError::weight_artifact(
                         &tensor_name,
                         "byte size fitting in u64",
-                        format!("shape={:?}, dtype={dtype:?}", raw_entry.shape),
+                        format!("shape={:?}, dtype={}", raw_entry.shape, raw_entry.dtype),
                         "tensor byte size overflows u64",
                     )
                 })?;
@@ -289,8 +305,8 @@ impl SafetensorsDir {
                     return Err(CudaError::weight_artifact(
                         &tensor_name,
                         format!(
-                            "{expected_bytes} bytes for shape {:?} {:?}",
-                            raw_entry.shape, dtype
+                            "{expected_bytes} bytes for shape {:?} {}",
+                            raw_entry.shape, raw_entry.dtype
                         ),
                         format!("{byte_len} bytes"),
                         "safetensors data_offsets byte length does not match shape * dtype",
@@ -309,11 +325,9 @@ impl SafetensorsDir {
                     SafetensorsEntry {
                         shard_idx,
                         file_data_offset: data_base + start,
-                        meta: TensorMeta {
-                            dtype,
-                            shape: raw_entry.shape,
-                            byte_len,
-                        },
+                        dtype,
+                        shape: raw_entry.shape,
+                        byte_len,
                     },
                 );
             }
@@ -336,17 +350,30 @@ impl SafetensorsDir {
 
 impl Tensors for SafetensorsDir {
     fn meta(&self, name: &str) -> Result<TensorMeta, CudaError> {
-        self.entries
-            .get(name)
-            .map(|e| e.meta.clone())
-            .ok_or_else(|| {
-                CudaError::weight_artifact(
+        let entry = self.entries.get(name).ok_or_else(|| {
+            CudaError::weight_artifact(
+                name,
+                "present tensor in safetensors checkpoint",
+                "missing",
+                "declared weight tensor not found in safetensors files",
+            )
+        })?;
+        let dtype = match &entry.dtype {
+            SafetensorDType::Supported(dt) => *dt,
+            SafetensorDType::Unsupported { raw, .. } => {
+                return Err(CudaError::weight_artifact(
                     name,
-                    "present tensor in safetensors checkpoint",
-                    "missing",
-                    "declared weight tensor not found in safetensors files",
-                )
-            })
+                    "supported bound safetensors dtype (F32/F16/BF16/F8_E4M3/F8_E5M2/I8/I32/I64/U8/U16/U32/U64)",
+                    raw,
+                    "bound weight tensor uses an unsupported safetensors dtype",
+                ));
+            }
+        };
+        Ok(TensorMeta {
+            dtype,
+            shape: entry.shape.clone(),
+            byte_len: entry.byte_len,
+        })
     }
 
     fn read_into_host(
@@ -366,10 +393,10 @@ impl Tensors for SafetensorsDir {
         let end = byte_offset.checked_add(dst.len() as u64).ok_or_else(|| {
             CudaError::weight_artifact(name, "in-bounds read", "overflow", "read offset overflow")
         })?;
-        if end > entry.meta.byte_len {
+        if end > entry.byte_len {
             return Err(CudaError::weight_artifact(
                 name,
-                format!("read end <= {} bytes", entry.meta.byte_len),
+                format!("read end <= {} bytes", entry.byte_len),
                 format!("{byte_offset} + {} bytes", dst.len()),
                 "weight read exceeds tensor byte length",
             ));
@@ -579,25 +606,39 @@ fn discover_safetensors_files(path: &Path) -> Result<Vec<PathBuf>, CudaError> {
     Ok(files)
 }
 
-fn parse_safetensors_dtype(raw: &str, tensor_name: &str) -> Result<DType, CudaError> {
+fn parse_safetensors_dtype(raw: &str, tensor_name: &str) -> Result<SafetensorDType, CudaError> {
     match raw {
-        "F32" => Ok(DType::F32),
-        "F16" => Ok(DType::F16),
-        "BF16" => Ok(DType::BF16),
-        "F8_E4M3" => Ok(DType::FP8E4M3),
-        "F8_E5M2" => Ok(DType::FP8E5M2),
-        "I8" => Ok(DType::I8),
-        "I32" => Ok(DType::I32),
-        "I64" => Ok(DType::I64),
-        "U8" => Ok(DType::U8),
-        "U16" => Ok(DType::U16),
-        "U32" => Ok(DType::U32),
-        "U64" => Ok(DType::U64),
+        "F32" => Ok(SafetensorDType::Supported(DType::F32)),
+        "F16" => Ok(SafetensorDType::Supported(DType::F16)),
+        "BF16" => Ok(SafetensorDType::Supported(DType::BF16)),
+        "F8_E4M3" => Ok(SafetensorDType::Supported(DType::FP8E4M3)),
+        "F8_E5M2" => Ok(SafetensorDType::Supported(DType::FP8E5M2)),
+        "I8" => Ok(SafetensorDType::Supported(DType::I8)),
+        "I32" => Ok(SafetensorDType::Supported(DType::I32)),
+        "I64" => Ok(SafetensorDType::Supported(DType::I64)),
+        "U8" => Ok(SafetensorDType::Supported(DType::U8)),
+        "U16" => Ok(SafetensorDType::Supported(DType::U16)),
+        "U32" => Ok(SafetensorDType::Supported(DType::U32)),
+        "U64" => Ok(SafetensorDType::Supported(DType::U64)),
+        // Valid standard safetensors dtypes allowed in checkpoints (e.g. auxiliary masks or
+        // metadata tensors) without breaking `SafetensorsDir::open`; rejected lazily if bound.
+        "BOOL" => Ok(SafetensorDType::Unsupported {
+            raw: raw.to_owned(),
+            byte_width: 1,
+        }),
+        "I16" => Ok(SafetensorDType::Unsupported {
+            raw: raw.to_owned(),
+            byte_width: 2,
+        }),
+        "F64" => Ok(SafetensorDType::Unsupported {
+            raw: raw.to_owned(),
+            byte_width: 8,
+        }),
         other => Err(CudaError::weight_artifact(
             tensor_name,
-            "supported safetensors dtype (F32/F16/BF16/F8_E4M3/F8_E5M2/I8/I32/I64/U8/U16/U32/U64)",
+            "recognized safetensors dtype",
             other,
-            "unsupported safetensors dtype",
+            "unrecognized safetensors dtype",
         )),
     }
 }
@@ -969,14 +1010,76 @@ fn resolve_node(
                                         "overflow",
                                     )
                                 })?;
-                            let full_row_bytes = axis_len * elem_bytes;
-                            let local_row_bytes = (local_axis * elem_bytes) as usize;
-                            let col_byte_start = u64::from(rank) * (local_row_bytes as u64);
+                            let full_row_bytes =
+                                axis_len.checked_mul(elem_bytes).ok_or_else(|| {
+                                    CudaError::weight_artifact(
+                                        source_name,
+                                        "full row bytes in u64",
+                                        "overflow",
+                                        "col shard row stride overflow",
+                                    )
+                                })?;
+                            let local_row_u64 =
+                                local_axis.checked_mul(elem_bytes).ok_or_else(|| {
+                                    CudaError::weight_artifact(
+                                        source_name,
+                                        "local row bytes in u64",
+                                        "overflow",
+                                        "col shard local row stride overflow",
+                                    )
+                                })?;
+                            let local_row_bytes = usize::try_from(local_row_u64).map_err(|_| {
+                                CudaError::weight_artifact(
+                                    source_name,
+                                    "local row bytes in usize",
+                                    local_row_u64.to_string(),
+                                    "col shard local row stride exceeds usize",
+                                )
+                            })?;
+                            let col_byte_start =
+                                u64::from(rank).checked_mul(local_row_u64).ok_or_else(|| {
+                                    CudaError::weight_artifact(
+                                        source_name,
+                                        "col byte offset in u64",
+                                        "overflow",
+                                        "col shard byte offset overflow",
+                                    )
+                                })?;
                             for row in 0..outer_rows {
+                                let row_usize = usize::try_from(row).map_err(|_| {
+                                    CudaError::weight_artifact(
+                                        source_name,
+                                        "row index in usize",
+                                        row.to_string(),
+                                        "col shard row index exceeds usize",
+                                    )
+                                })?;
+                                let src_offset = row
+                                    .checked_mul(full_row_bytes)
+                                    .and_then(|v| v.checked_add(col_byte_start))
+                                    .ok_or_else(|| {
+                                        CudaError::weight_artifact(
+                                            source_name,
+                                            "src offset in u64",
+                                            "overflow",
+                                            "col shard src offset overflow",
+                                        )
+                                    })?;
+                                let dst_offset = row_usize
+                                    .checked_mul(local_row_bytes)
+                                    .and_then(|v| base_dst_offset.checked_add(v))
+                                    .ok_or_else(|| {
+                                        CudaError::weight_artifact(
+                                            source_name,
+                                            "dst offset in usize",
+                                            "overflow",
+                                            "col shard dst offset overflow",
+                                        )
+                                    })?;
                                 segments.push(CopySegment {
                                     source_name: source_name.clone(),
-                                    src_offset: row * full_row_bytes + col_byte_start,
-                                    dst_offset: base_dst_offset + (row as usize) * local_row_bytes,
+                                    src_offset,
+                                    dst_offset,
                                     len: local_row_bytes,
                                 });
                             }
@@ -1399,7 +1502,7 @@ fn remap_strided_segments(
 }
 
 /// Materializes a [`ResolvedWeightPlan`] into a contiguous host buffer using multi-threaded
-/// `pread` (used both in CPU tests and for small staging chunks).
+/// `pread` (used both in CPU tests and for host staging).
 pub fn materialize_plan_to_host(
     plan: &ResolvedWeightPlan,
     tensors: &dyn Tensors,
@@ -1416,6 +1519,15 @@ pub fn materialize_plan_to_host(
     if plan.segments.len() == 1 && plan.total_bytes >= MIN_PARALLEL_PREAD_BYTES {
         let seg = &plan.segments[0];
         parallel_pread_single_slice(tensors, &seg.source_name, seg.src_offset, dst)
+    } else if plan.segments.len() > 1 && plan.total_bytes >= MIN_PARALLEL_PREAD_BYTES {
+        let mut ops: Vec<(&str, u64, usize, usize)> = plan
+            .segments
+            .iter()
+            .filter(|s| s.len > 0)
+            .map(|s| (s.source_name.as_str(), s.src_offset, s.dst_offset, s.len))
+            .collect();
+        ops.sort_by_key(|&(_, _, rel_dst, _)| rel_dst);
+        parallel_pread_disjoint_ops(tensors, &ops, dst)
     } else {
         for seg in &plan.segments {
             tensors.read_into_host(
@@ -1465,12 +1577,192 @@ fn parallel_pread_single_slice(
     Ok(())
 }
 
+/// Executes sorted non-overlapping `pread` sub-operations (`(source_name, src_offset, rel_dst, len)`)
+/// in parallel across up to [`MAX_PREAD_WORKERS`] scoped threads without any `unsafe` code.
+fn parallel_pread_disjoint_ops(
+    tensors: &dyn Tensors,
+    sorted_ops: &[(&str, u64, usize, usize)],
+    dst: &mut [u8],
+) -> Result<(), CudaError> {
+    let total_bytes: usize = sorted_ops.iter().map(|&(_, _, _, len)| len).sum();
+    let workers = MAX_PREAD_WORKERS
+        .min(sorted_ops.len())
+        .min(total_bytes.div_ceil(MIN_PARALLEL_PREAD_BYTES));
+    if workers <= 1 {
+        for &(src_name, src_off, rel_dst, len) in sorted_ops {
+            tensors.read_into_host(src_name, src_off, &mut dst[rel_dst..rel_dst + len])?;
+        }
+        return Ok(());
+    }
+
+    // Partition `dst` into strictly disjoint `&mut [u8]` slices in sorted destination order.
+    let mut slices: Vec<(&str, u64, &mut [u8])> = Vec::with_capacity(sorted_ops.len());
+    let mut rest = dst;
+    let mut cursor = 0usize;
+    for &(src_name, src_off, rel_dst, len) in sorted_ops {
+        if len == 0 {
+            continue;
+        }
+        if rel_dst < cursor {
+            return Err(CudaError::weight_artifact(
+                src_name,
+                format!("non-overlapping destination offset >= {cursor}"),
+                rel_dst.to_string(),
+                "overlapping weight copy segments detected during parallel pread",
+            ));
+        }
+        let skip = rel_dst - cursor;
+        if skip > rest.len() || len > rest.len() - skip {
+            return Err(CudaError::weight_artifact(
+                src_name,
+                format!(
+                    "segment within destination window ({} remaining)",
+                    rest.len()
+                ),
+                format!("skip={skip}, len={len}"),
+                "weight copy segment exceeds staging window",
+            ));
+        }
+        let (_, tail) = rest.split_at_mut(skip);
+        let (target, next_rest) = tail.split_at_mut(len);
+        slices.push((src_name, src_off, target));
+        rest = next_rest;
+        cursor = rel_dst + len;
+    }
+
+    // Balance byte load across `workers` buckets while keeping each bucket contiguous.
+    let target_per_worker = total_bytes.div_ceil(workers);
+    let mut buckets: Vec<Vec<(&str, u64, &mut [u8])>> = Vec::with_capacity(workers);
+    let mut cur_bucket = Vec::new();
+    let mut cur_bytes = 0usize;
+    for item in slices {
+        let item_len = item.2.len();
+        cur_bytes += item_len;
+        cur_bucket.push(item);
+        if cur_bytes >= target_per_worker && buckets.len() + 1 < workers {
+            buckets.push(std::mem::take(&mut cur_bucket));
+            cur_bytes = 0;
+        }
+    }
+    if !cur_bucket.is_empty() {
+        buckets.push(cur_bucket);
+    }
+
+    let results: Vec<Result<(), CudaError>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(buckets.len());
+        for bucket in buckets {
+            handles.push(scope.spawn(move || {
+                for (src_name, src_off, sub_slice) in bucket {
+                    tensors.read_into_host(src_name, src_off, sub_slice)?;
+                }
+                Ok::<(), CudaError>(())
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().unwrap_or_else(|_| {
+                    Err(CudaError::weight_artifact(
+                        "parallel_pread_disjoint_ops",
+                        "clean pread worker thread",
+                        "thread panicked",
+                        "weight pread worker panicked",
+                    ))
+                })
+            })
+            .collect()
+    });
+    for res in results {
+        res?;
+    }
+    Ok(())
+}
+
+/// Reusable pair of NUMA-bound pinned host staging buffers and CUDA completion events shared
+/// across all weight tensors during model load / in-place weight refresh so large checkpoints
+/// avoid per-tensor `mmap` / `cuMemHostRegister_v2` / `cuMemHostUnregister` churn.
+pub struct WeightStagingPool {
+    ctx: Arc<CudaContext>,
+    buffers: Option<[PinnedHostBuffer; 2]>,
+    events: [CudaEvent; 2],
+}
+
+impl WeightStagingPool {
+    /// Creates an empty reusable staging pool bound to `ctx` (allocates pinned buffers lazily on
+    /// first H2D use, so pure `DeviceTensors` D2D refreshes allocate zero pinned host memory).
+    pub fn new(ctx: Arc<CudaContext>) -> Result<Self, CudaError> {
+        let events = [
+            CudaEvent::new(Arc::clone(&ctx))?,
+            CudaEvent::new(Arc::clone(&ctx))?,
+        ];
+        Ok(Self {
+            ctx,
+            buffers: None,
+            events,
+        })
+    }
+
+    fn ensure_capacity(
+        &mut self,
+        requested_bytes: usize,
+    ) -> Result<(&mut [PinnedHostBuffer; 2], &[CudaEvent; 2]), CudaError> {
+        let cap = DEFAULT_STAGING_CHUNK_BYTES.min(requested_bytes.max(1));
+        let needs_alloc = match &self.buffers {
+            None => true,
+            Some(bufs) => bufs[0].size_bytes() < cap,
+        };
+        if needs_alloc {
+            let new_cap = cap.min(DEFAULT_STAGING_CHUNK_BYTES);
+            let b0 = PinnedHostBuffer::alloc(Arc::clone(&self.ctx), new_cap)?;
+            let b1 = PinnedHostBuffer::alloc(Arc::clone(&self.ctx), new_cap)?;
+            self.buffers = Some([b0, b1]);
+        }
+        match self.buffers.as_mut() {
+            Some(bufs) => Ok((bufs, &self.events)),
+            None => Err(CudaError::cuda_driver(
+                "WeightStagingPool::ensure_capacity",
+                "allocated pinned staging buffers",
+                "None",
+                "internal staging pool allocation state invalid",
+            )),
+        }
+    }
+}
+
 /// Streams a resolved [`WeightBind`] into GPU `dst` using either the zero-disk `DeviceTensors`
 /// direct D2D fast path or a **multi-threaded `pread` + NUMA-pinned double-buffered H2D pipeline**.
 #[allow(clippy::too_many_arguments)]
 pub fn load_weight_bind_to_device(
     ctx: &Arc<CudaContext>,
     stream: &CudaStream,
+    buffer_name: &str,
+    bind: &WeightBind,
+    expected_dtype: DType,
+    dst: &DeviceBuffer,
+    tensors: &dyn Tensors,
+    ranks: &RankAssignment,
+) -> Result<(), CudaError> {
+    let mut staging = WeightStagingPool::new(Arc::clone(ctx))?;
+    load_weight_bind_to_device_with_staging(
+        ctx,
+        stream,
+        &mut staging,
+        buffer_name,
+        bind,
+        expected_dtype,
+        dst,
+        tensors,
+        ranks,
+    )
+}
+
+/// Same as [`load_weight_bind_to_device`], reusing caller-supplied [`WeightStagingPool`] pinned
+/// staging buffers across multiple weight tensors to avoid repeated host pinning overhead.
+#[allow(clippy::too_many_arguments)]
+pub fn load_weight_bind_to_device_with_staging(
+    ctx: &Arc<CudaContext>,
+    stream: &CudaStream,
+    staging_pool: &mut WeightStagingPool,
     buffer_name: &str,
     bind: &WeightBind,
     expected_dtype: DType,
@@ -1506,16 +1798,9 @@ pub fn load_weight_bind_to_device(
         return stream.synchronize();
     }
 
-    // Standard path: NUMA-pinned double-buffered H2D overlapped with multi-threaded `pread`.
+    // Standard path: reusable NUMA-pinned double-buffered H2D overlapped with multi-threaded `pread`.
     let chunk_cap = DEFAULT_STAGING_CHUNK_BYTES.min(plan.total_bytes.max(1));
-    let mut staging = [
-        PinnedHostBuffer::alloc(Arc::clone(ctx), chunk_cap)?,
-        PinnedHostBuffer::alloc(Arc::clone(ctx), chunk_cap)?,
-    ];
-    let events = [
-        CudaEvent::new(Arc::clone(ctx))?,
-        CudaEvent::new(Arc::clone(ctx))?,
-    ];
+    let (staging, events) = staging_pool.ensure_capacity(chunk_cap)?;
     let mut slot_in_flight = [false, false];
     let mut slot = 0usize;
 
@@ -1565,6 +1850,8 @@ pub fn load_weight_bind_to_device(
 
             if sub_ops.len() == 1 && sub_ops[0].2 == 0 && sub_ops[0].3 == win_len {
                 parallel_pread_single_slice(tensors, sub_ops[0].0, sub_ops[0].1, buf_slice)?;
+            } else if sub_ops.len() > 1 && win_len >= MIN_PARALLEL_PREAD_BYTES {
+                parallel_pread_disjoint_ops(tensors, &sub_ops, buf_slice)?;
             } else {
                 for (src_name, src_off, rel_dst, len) in sub_ops {
                     tensors.read_into_host(
@@ -1578,7 +1865,8 @@ pub fn load_weight_bind_to_device(
             ctx.bind_current()?;
             // SAFETY: `dst.device_ptr() + win_start` is within `dst` (`win_end <= dst.size_bytes()`),
             // `staging[slot]` is page-locked host memory kept alive until `events[slot].synchronize()`
-            // (including on all error paths before `staging` drops), and `stream` is live on `ctx`.
+            // (including on all error paths before `staging_pool` is reused or dropped), and `stream`
+            // is live on `ctx`.
             let rc = unsafe {
                 (ctx.driver().cuMemcpyHtoDAsync)(
                     dst.device_ptr() + win_start as u64,
@@ -1590,7 +1878,7 @@ pub fn load_weight_bind_to_device(
             ctx.driver()
                 .check(rc, &format!("cuMemcpyHtoDAsync(weight `{buffer_name}`)"))?;
             // Mark slot in flight immediately after enqueuing DMA so even if `record` fails below,
-            // the post-loop cleanup synchronizes the stream before freeing `staging`.
+            // the post-loop cleanup synchronizes the stream before freeing or reusing `staging`.
             slot_in_flight[slot] = true;
             events[slot].record(stream)?;
             slot ^= 1;
@@ -1599,8 +1887,8 @@ pub fn load_weight_bind_to_device(
         Ok(())
     })();
 
-    // Always drain every in-flight DMA before `staging` (`PinnedHostBuffer`s) can be dropped,
-    // preventing async DMA use-after-free on any error path.
+    // Always drain every in-flight DMA before returning so `staging_pool` buffers are safe to
+    // reuse or drop immediately, even on error paths.
     if transfer_res.is_err() {
         let _ = stream.synchronize();
         return transfer_res;
@@ -1818,5 +2106,92 @@ mod tests {
         let plan = resolve_weight_bind("int0", &inter, DType::F32, 0, &EmptyStore, &ranks).unwrap();
         assert_eq!(plan.total_bytes, 0);
         assert!(plan.segments.is_empty());
+    }
+
+    #[test]
+    fn safetensors_allows_unused_f64_i16_bool_and_parallelizes_large_multi_segment_concat() {
+        let dir = temp_safetensors_dir("aux_and_parallel");
+        let st_path = dir.join("model.safetensors");
+
+        // Build a raw safetensors file containing an unused F64 tensor, an unused BOOL tensor,
+        // and two 256 KiB U32 tensors (concatenated >= 512 KiB -> triggers parallel multi-segment pread).
+        let n_u32 = 65_536usize; // 256 KiB each
+        let a_vals: Vec<u32> = (0..n_u32 as u32).collect();
+        let b_vals: Vec<u32> = (0..n_u32 as u32).map(|v| v + 1_000_000).collect();
+        let a_bytes = u32_bytes(&a_vals);
+        let b_bytes = u32_bytes(&b_vals);
+        let f64_bytes = 3.25f64.to_le_bytes();
+        let bool_bytes = [1u8, 0u8];
+
+        let mut payload = Vec::new();
+        let f64_start = payload.len() as u64;
+        payload.extend_from_slice(&f64_bytes);
+        let f64_end = payload.len() as u64;
+
+        let bool_start = payload.len() as u64;
+        payload.extend_from_slice(&bool_bytes);
+        let bool_end = payload.len() as u64;
+
+        let a_start = payload.len() as u64;
+        payload.extend_from_slice(&a_bytes);
+        let a_end = payload.len() as u64;
+
+        let b_start = payload.len() as u64;
+        payload.extend_from_slice(&b_bytes);
+        let b_end = payload.len() as u64;
+
+        let header = serde_json::json!({
+            "aux.inv_freq": { "dtype": "F64", "shape": [1], "data_offsets": [f64_start, f64_end] },
+            "aux.mask": { "dtype": "BOOL", "shape": [2], "data_offsets": [bool_start, bool_end] },
+            "part_a": { "dtype": "U32", "shape": [256, 256], "data_offsets": [a_start, a_end] },
+            "part_b": { "dtype": "U32", "shape": [256, 256], "data_offsets": [b_start, b_end] }
+        });
+        let header_bytes = serde_json::to_vec(&header).unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        raw.extend_from_slice(&header_bytes);
+        raw.extend_from_slice(&payload);
+        fs::write(&st_path, raw).unwrap();
+
+        let store = SafetensorsDir::open(&st_path).expect("checkpoint with F64/BOOL must open");
+        // Binding an unsupported BOOL tensor fails lazily with WeightArtifact.
+        assert_eq!(
+            store.meta("aux.mask").unwrap_err().category,
+            ErrorCategory::WeightArtifact
+        );
+
+        // Large axis-1 concat triggers parallel multi-segment pread cleanly.
+        let cat = WeightBind::Concat {
+            sources: vec![
+                WeightBind::Tensor {
+                    source_name: "part_a".to_owned(),
+                    shard: None,
+                },
+                WeightBind::Tensor {
+                    source_name: "part_b".to_owned(),
+                    shard: None,
+                },
+            ],
+            axis: 1,
+        };
+        let total = (a_bytes.len() + b_bytes.len()) as u64;
+        let plan = resolve_weight_bind(
+            "cat_big",
+            &cat,
+            DType::U32,
+            total,
+            &store,
+            &RankAssignment::single_gpu(),
+        )
+        .unwrap();
+        assert!(plan.segments.len() >= 256);
+        let mut out = vec![0u8; plan.total_bytes];
+        materialize_plan_to_host(&plan, &store, &mut out).unwrap();
+        // Verify row 0: [part_a[0..256], part_b[0..256]].
+        let row_bytes = 256 * 4;
+        assert_eq!(&out[..row_bytes], &a_bytes[..row_bytes]);
+        assert_eq!(&out[row_bytes..2 * row_bytes], &b_bytes[..row_bytes]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

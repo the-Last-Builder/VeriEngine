@@ -16,12 +16,12 @@ use std::process::Command;
 
 use makos_contract::{ModelPackage, StepBatch, StepInputs};
 use makos_cuda::{
-    CudaContext, Engine, EngineConfig, RankAssignment, RegisteredHostSlab, SafetensorsDir,
-    StatePoolCapacity, Tensors, sha256_hex,
+    CudaContext, CudaError, Engine, EngineConfig, RankAssignment, RegisteredHostSlab,
+    SafetensorsDir, StatePoolCapacity, Tensors, sha256_hex,
 };
 use makos_model_package_template::{
     BUF_LOGITS_OUT, KV_STATE_NAME, REC_STATE_NAME, TOY_GRAPH_NAME, TOY_STEP_PROGRAM,
-    ToyKernelArtifact, ToyModelConfig, ToyModelPackage, ToyOracle, ToyWeights,
+    ToyKernelArtifact, ToyKernelBundle, ToyModelConfig, ToyModelPackage, ToyOracle, ToyWeights,
     build_alt_residual_candidate, build_toy_step_graph, pack_page_tables,
 };
 use makos_pool::{
@@ -42,7 +42,12 @@ fn work_dir(tag: &str) -> PathBuf {
 fn compile_toy_kernels(
     out_dir: &Path,
     target_sm: &str,
-) -> (ToyKernelArtifact, ToyKernelArtifact, ToyKernelArtifact) {
+) -> (
+    ToyKernelArtifact,
+    ToyKernelArtifact,
+    ToyKernelArtifact,
+    ToyKernelArtifact,
+) {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let script = manifest_dir.join("kernels").join("build_kernels.sh");
     let output = Command::new("bash")
@@ -58,11 +63,18 @@ fn compile_toy_kernels(
         String::from_utf8_lossy(&output.stderr)
     );
 
+    let init_sha = sha256_hex(&fs::read(out_dir.join("toy_init_kernels.cubin")).unwrap());
     let cubin_sha = sha256_hex(&fs::read(out_dir.join("toy_kernels.cubin")).unwrap());
     let alt_sha = sha256_hex(&fs::read(out_dir.join("toy_kernels_alt.cubin")).unwrap());
     let so_sha = sha256_hex(&fs::read(out_dir.join("libtoy_kernels.so")).unwrap());
 
     (
+        ToyKernelArtifact {
+            sha256: init_sha,
+            source: "toy_init_kernels.cubin".to_owned(),
+            kind: ModuleKind::Cubin,
+            target_sm: target_sm.to_owned(),
+        },
         ToyKernelArtifact {
             sha256: cubin_sha,
             source: "toy_kernels.cubin".to_owned(),
@@ -90,8 +102,8 @@ fn run_engine_step(pkg: &ToyModelPackage, engine: &mut Engine, batch: &StepBatch
     assert_eq!(dispatch.program_name, TOY_STEP_PROGRAM);
     for (buf_name, payload) in &staged.buffers {
         engine
-            .write_input(buf_name, payload)
-            .expect("write input buffer");
+            .stage_input(buf_name, payload)
+            .expect("stage input buffer asynchronously");
     }
     let prog = engine.program_handle(&dispatch.program_name).unwrap();
     let pending = engine.enqueue(prog, &staged.vars).expect("enqueue step");
@@ -152,7 +164,7 @@ fn toy_eager_vs_cuda_graph_parity_and_oracle_match() {
     let ctx = CudaContext::new(0).expect("GPU 0 must be available for gpu_toy tests");
     let target_sm = ctx.sm_tag();
     let dir = work_dir("eager_graph");
-    let (cubin_art, _alt_art, so_art) = compile_toy_kernels(&dir, &target_sm);
+    let (init_art, cubin_art, _alt_art, so_art) = compile_toy_kernels(&dir, &target_sm);
 
     let cfg = ToyModelConfig::default();
     let weights = ToyWeights::deterministic(&cfg);
@@ -167,11 +179,15 @@ fn toy_eager_vs_cuda_graph_parity_and_oracle_match() {
     let mut mode_outputs: Vec<Vec<Vec<u8>>> = Vec::new();
     let mut oracle_outputs: Vec<Vec<f32>> = Vec::new();
 
-    for (mode_idx, (art, eager)) in [(&cubin_art, true), (&cubin_art, false), (&so_art, false)]
+    for (mode_idx, (step_art, eager)) in [(&cubin_art, true), (&cubin_art, false), (&so_art, false)]
         .into_iter()
         .enumerate()
     {
-        let pkg = ToyModelPackage::new(cfg.clone(), art.clone());
+        let bundle = ToyKernelBundle {
+            init: init_art.clone(),
+            step: step_art.clone(),
+        };
+        let pkg = ToyModelPackage::try_new(cfg.clone(), bundle).unwrap();
         let verified = verify(pkg.build_reference_graphs()[TOY_GRAPH_NAME].clone()).unwrap();
         let mut engine = Engine::load(
             ctx.clone(),
@@ -300,7 +316,7 @@ fn toy_load_over_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifacts
     let ctx = CudaContext::new(0).expect("GPU 0 must be available for gpu_toy tests");
     let target_sm = ctx.sm_tag();
     let dir = work_dir("load_over");
-    let (cubin_art, alt_art, _) = compile_toy_kernels(&dir, &target_sm);
+    let (init_art, cubin_art, alt_art, so_art) = compile_toy_kernels(&dir, &target_sm);
 
     let cfg = ToyModelConfig::default();
     let weights = ToyWeights::deterministic(&cfg);
@@ -308,8 +324,12 @@ fn toy_load_over_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifacts
     weights.write_safetensors_file(&cfg, &st_path).unwrap();
     let store = SafetensorsDir::open(&st_path).unwrap();
 
-    let pkg = ToyModelPackage::new(cfg.clone(), cubin_art.clone());
-    let base_graph = build_toy_step_graph(&cfg, &cubin_art);
+    let base_bundle = ToyKernelBundle {
+        init: init_art.clone(),
+        step: cubin_art.clone(),
+    };
+    let pkg = ToyModelPackage::try_new(cfg.clone(), base_bundle.clone()).unwrap();
+    let base_graph = build_toy_step_graph(&cfg, &base_bundle);
     let verified_base = verify(base_graph.clone()).unwrap();
 
     let mut engine = Engine::load(
@@ -388,7 +408,7 @@ fn toy_load_over_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifacts
     // Negative check 3: structural state-layout change must be rejected by load_over.
     let mut structural_cfg = cfg.clone();
     structural_cfg.tokens_per_page = 16;
-    let bad_struct_graph = verify(build_toy_step_graph(&structural_cfg, &cubin_art)).unwrap();
+    let bad_struct_graph = verify(build_toy_step_graph(&structural_cfg, &base_bundle)).unwrap();
     let err_struct = engine
         .load_over(bad_struct_graph, std::slice::from_ref(&dir))
         .expect_err("changed state spec must be rejected by load_over");
@@ -398,7 +418,7 @@ fn toy_load_over_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifacts
     // must be rejected by load_over so derived weights are never silently reused with stale values.
     let mut bad_derive_cfg = cfg.clone();
     bad_derive_cfg.derive_head_scale = 1.0;
-    let bad_derive_graph = verify(build_toy_step_graph(&bad_derive_cfg, &cubin_art)).unwrap();
+    let bad_derive_graph = verify(build_toy_step_graph(&bad_derive_cfg, &base_bundle)).unwrap();
     let err_derive = engine
         .load_over(bad_derive_graph, std::slice::from_ref(&dir))
         .expect_err("modified Derive program must be rejected by load_over");
@@ -494,6 +514,36 @@ fn toy_load_over_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifacts
     let out2 = run_engine_step(&pkg, &mut engine, &b2);
     let ref2 = oracle.forward_step(&b2);
     assert!(max_abs_diff(&bytes_to_f32(&out2), &ref2) < 1e-5);
+    lease.advance_filled(8).unwrap();
+
+    // Valid full step-module replacement via `load_over`: swap the ENTIRE `toy_mod` binary from
+    // `toy_kernels.cubin` to `libtoy_kernels.so` (different sha256 & kind) while keeping
+    // `toy_init_mod` unchanged -> must succeed with identical pointers and 0 disk reads!
+    let so_bundle = ToyKernelBundle {
+        init: init_art,
+        step: so_art,
+    };
+    let verified_so = verify(build_toy_step_graph(&cfg, &so_bundle)).unwrap();
+    engine
+        .load_over(verified_so, std::slice::from_ref(&dir))
+        .expect("recompiled step module with unchanged init module must load_over cleanly");
+    assert_eq!(engine.resident().weight_device_ptrs(), weight_ptrs_before);
+    assert_eq!(engine.resident().state_device_ptrs(), state_ptrs_before);
+    assert_eq!(store.bytes_read_from_disk(), disk_after_load);
+
+    let b3 = make_batch(
+        &cfg,
+        vec![19],
+        vec![8],
+        vec![0],
+        vec![9],
+        vec![1],
+        &[lease.page_table()],
+        vec![lease.slot_id().unwrap()],
+    );
+    let out3 = run_engine_step(&pkg, &mut engine, &b3);
+    let ref3 = oracle.forward_step(&b3);
+    assert!(max_abs_diff(&bytes_to_f32(&out3), &ref3) < 1e-5);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -503,7 +553,7 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
     let ctx = CudaContext::new(0).expect("GPU 0 must be available for gpu_toy tests");
     let target_sm = ctx.sm_tag();
     let dir = work_dir("vericache_h2d");
-    let (cubin_art, _, _) = compile_toy_kernels(&dir, &target_sm);
+    let (init_art, cubin_art, _, _) = compile_toy_kernels(&dir, &target_sm);
 
     let cfg = ToyModelConfig::default();
     let weights = ToyWeights::deterministic(&cfg);
@@ -511,7 +561,14 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
     weights.write_safetensors_file(&cfg, &st_path).unwrap();
     let store = SafetensorsDir::open(&st_path).unwrap();
 
-    let pkg = ToyModelPackage::new(cfg.clone(), cubin_art);
+    let pkg = ToyModelPackage::try_new(
+        cfg.clone(),
+        ToyKernelBundle {
+            init: init_art,
+            step: cubin_art,
+        },
+    )
+    .unwrap();
     let verified = verify(pkg.build_reference_graphs()[TOY_GRAPH_NAME].clone()).unwrap();
     let mut engine = Engine::load(
         ctx,
@@ -529,40 +586,42 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
     let specs = pkg.state_specs();
     let frame_size = recommended_frame_size(&specs).unwrap();
     assert_eq!(frame_size, 4096);
-    let fp = layout_fingerprint(&specs, "toy-f32-v0").unwrap();
+    let fp = layout_fingerprint(&specs, "toy-f32-ref").unwrap();
     let ns = KeyNamespace::new("tenant-gpu-gate", fp).unwrap();
 
     let pool = Pool::new(PoolConfig::from_specs(&specs, 16, 4).unwrap()).unwrap();
     let mut oracle = ToyOracle::new(cfg.clone(), weights);
 
-    // 1. Run 16-token prompt (= 2 full KV pages of 8 tokens each + 1 PerSeq slot).
-    let prompt_tokens: Vec<u32> = (1..=16).collect();
-    let (mut lease_orig, plan_orig) = pool.lease(24).unwrap();
+    // 1. Run 32-token prompt (= 4 full KV pages of 8 tokens each + 1 PerSeq slot).
+    //    With a 6-frame VeriCache Host DRAM slab (`half_dram = 3`), hydrating 4 KV pages forces
+    //    `with_gpu_read_batch_pipelined` across 2 overlapping chunks (`slot 0` and `slot 1`)!
+    let prompt_tokens: Vec<u32> = (1..=32).collect();
+    let (mut lease_orig, plan_orig) = pool.lease(40).unwrap();
     engine.resident().apply_copy_plan(&plan_orig).unwrap();
     oracle.apply_copy_plan(&plan_orig);
 
     let b_prompt = make_batch(
         &cfg,
         prompt_tokens.clone(),
-        (0..16).collect(),
-        vec![0; 16],
-        vec![16],
-        vec![16],
+        (0..32).collect(),
+        vec![0; 32],
+        vec![32],
+        vec![32],
         &[lease_orig.page_table()],
         vec![lease_orig.slot_id().unwrap()],
     );
     let out_prompt = run_engine_step(&pkg, &mut engine, &b_prompt);
     let ref_prompt = oracle.forward_step(&b_prompt);
     assert!(max_abs_diff(&bytes_to_f32(&out_prompt), &ref_prompt) < 1e-5);
-    lease_orig.advance_filled(16).unwrap();
+    lease_orig.advance_filled(32).unwrap();
 
     // Compute reference next-token output directly from `lease_orig` BEFORE offloading.
     let b_next_orig = make_batch(
         &cfg,
         vec![27],
-        vec![16],
+        vec![32],
         vec![0],
-        vec![17],
+        vec![33],
         vec![1],
         &[lease_orig.page_table()],
         vec![lease_orig.slot_id().unwrap()],
@@ -571,28 +630,24 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
     let ref_next = oracle.forward_step(&b_next_orig);
     assert!(max_abs_diff(&bytes_to_f32(&expected_next_logits_bytes), &ref_next) < 1e-5);
 
-    // Wait: we want the state AT length 16 (before token 16 overwrote rec_slot!).
-    // So let's lease a clean second prompt at length 16 to publish exact length-16 state,
-    // snapshot its per-page & per-slot SHA-256, publish to VeriCache, drop & zero GPU pages,
-    // hydrate into fresh pages via `with_gpu_read_batch_pipelined`, verify per-page SHA-256,
-    // and verify token 16 produces byte-for-byte identical logits to `expected_next_logits_bytes`!
+    // Lease a clean second prompt at length 32 so `rec_slot` is at exact length 32 before offload.
     drop(lease_orig);
-    let (mut lease_src, plan_src) = pool.lease(24).unwrap();
+    let (mut lease_src, plan_src) = pool.lease(40).unwrap();
     engine.resident().apply_copy_plan(&plan_src).unwrap();
     let b_prompt2 = make_batch(
         &cfg,
         prompt_tokens.clone(),
-        (0..16).collect(),
-        vec![0; 16],
-        vec![16],
-        vec![16],
+        (0..32).collect(),
+        vec![0; 32],
+        vec![32],
+        vec![32],
         &[lease_src.page_table()],
         vec![lease_src.slot_id().unwrap()],
     );
     let _ = run_engine_step(&pkg, &mut engine, &b_prompt2);
-    lease_src.advance_filled(16).unwrap();
+    lease_src.advance_filled(32).unwrap();
 
-    let src_pages: Vec<u32> = lease_src.page_table()[..2].to_vec();
+    let src_pages: Vec<u32> = lease_src.page_table()[..4].to_vec();
     let src_slot = lease_src.slot_id().unwrap();
 
     let (orig_page_shas, orig_slot_sha, page_bytes, slot_bytes) = {
@@ -611,7 +666,7 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
     // Derive deterministic VeriCache ObjectKeys per page (streaming PrefixHasher) + PerSeq slot.
     let mut hasher = PrefixHasher::new();
     let mut page_keys = Vec::new();
-    for page_idx in 0..2usize {
+    for page_idx in 0..4usize {
         hasher.update_tokens(&prompt_tokens[page_idx * 8..(page_idx + 1) * 8]);
         let keys = ns
             .chunk_keys_for_paged_page(
@@ -625,12 +680,13 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
         page_keys.extend(keys);
     }
     let slot_keys = ns
-        .chunk_keys_for_per_seq_slot(REC_STATE_NAME, hasher.digest(), 16, slot_bytes, frame_size)
+        .chunk_keys_for_per_seq_slot(REC_STATE_NAME, hasher.digest(), 32, slot_bytes, frame_size)
         .unwrap();
 
-    // Run VeriCache Host DRAM session (zero build-time CUDA link: CpuOnlyRuntime + runtime-dlopen
-    // `cuMemHostRegister_v2` pinning over `VeriCache::host_slab_region()` for true 1-hop async DMA!).
-    let vc_cfg = StorageConfig::new(0, frame_size, 32);
+    // Run VeriCache Host DRAM session (6 frames -> half_dram = 3, forcing multi-chunk slot 0 + slot 1
+    // double-buffered pipelining when hydrating 4 KV pages) with scoped unwind-safe pinning!
+    let resident = engine.resident_arc();
+    let vc_cfg = StorageConfig::new(0, frame_size, 6);
     VeriCache::<NoTransport, _, _, _, CpuOnlyRuntime>::with_runtime_session(
         vc_cfg,
         Vec::new(),
@@ -638,134 +694,166 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
         |cache| {
             let region = cache.host_slab_region();
             assert_eq!(region.frame_size, frame_size);
-            assert_eq!(region.num_frames, 32);
+            assert_eq!(region.num_frames, 6);
             assert!(!cache.is_host_pinned());
             assert!(
                 !RegisteredHostSlab::is_cuda_registered_host_ptr(
-                    engine.resident().context(),
+                    resident.context(),
                     region.base_addr,
                 )
                 .expect("query pointer attribute before pin")
             );
 
-            let pinned_slab = engine
-                .resident()
-                .pin_vericache_host_slab(cache)
-                .expect("pin VeriCache Host DRAM slab via cuMemHostRegister_v2");
-            assert!(cache.is_host_pinned());
-            let dup_pin = engine.resident().pin_vericache_host_slab(cache);
-            let dup_err = match dup_pin {
-                Ok(_) => panic!("double-pinning an already-pinned VeriCache slab must fail"),
-                Err(err) => err,
-            };
-            assert_eq!(dup_err.category, makos_step::ErrorCategory::CallerApi);
-            assert!(
-                RegisteredHostSlab::is_cuda_registered_host_ptr(
-                    engine.resident().context(),
-                    region.base_addr,
-                )
-                .expect("query pointer attribute while pinned"),
-                "CUDA driver must report VeriCache Host DRAM slab as registered pinned host memory"
-            );
-
-            // Publish 2 KV pages + 1 PerSeq slot via pinned D2H into VeriCache Host DRAM.
-            let pub_pages = engine
-                .resident()
-                .publish_pages_to_vericache(cache, KV_STATE_NAME, &src_pages, &page_keys)
-                .expect("publish KV pages to VeriCache");
-            assert_eq!(pub_pages, page_keys.len());
-            let pub_slot = engine
-                .resident()
-                .publish_per_seq_slot_to_vericache(cache, REC_STATE_NAME, src_slot, &slot_keys)
-                .expect("publish PerSeq slot to VeriCache");
-            assert_eq!(pub_slot, slot_keys.len());
-
-            // Explicitly wipe GPU source pages & slot, then release `lease_src` so fresh pages are guaranteed clean.
-            {
-                let res = engine.resident();
-                let kv_pool = res.state(KV_STATE_NAME).unwrap();
-                let rec_pool = res.state(REC_STATE_NAME).unwrap();
-                let stream = res.transfer_stream();
-                for &pid in &src_pages {
-                    kv_pool.zero_page_async(pid, stream).unwrap();
-                }
-                rec_pool.zero_slot_async(src_slot, stream).unwrap();
-                stream.synchronize().unwrap();
-            }
-            drop(lease_src);
-
-            // Reserve destination pages/slot via Pool::begin_hydrate typestate.
-            let (hydrating, hyd_plan) = pool.begin_hydrate(None, 16, 24).unwrap();
-            engine.resident().apply_copy_plan(&hyd_plan).unwrap();
-            let dst_pages = hydrating.destination_pages().to_vec();
-            let dst_slot = hydrating
-                .destination_slot()
-                .expect("PerSeq destination slot");
-            assert_eq!(dst_pages.len(), 2);
-
-            // 1-hop pipelined H2D hydration via `VeriCache::with_gpu_read_batch_pipelined`!
-            let page_hits = engine
-                .resident()
-                .hydrate_pages_from_vericache(cache, KV_STATE_NAME, &dst_pages, &page_keys)
-                .expect("hydrate KV pages via with_gpu_read_batch_pipelined");
-            assert!(page_hits.iter().all(|h| h.is_some()));
-
-            let slot_hits = engine
-                .resident()
-                .hydrate_per_seq_slot_from_vericache(cache, REC_STATE_NAME, dst_slot, &slot_keys)
-                .expect("hydrate PerSeq slot via with_gpu_read_batch_pipelined");
-            assert!(slot_hits.iter().all(|h| h.is_some()));
-
-            // Verify exact per-page and per-slot SHA-256 directly from hydrated GPU VMM memory!
-            {
-                let res = engine.resident();
-                let kv_pool = res.state(KV_STATE_NAME).unwrap();
-                let rec_pool = res.state(REC_STATE_NAME).unwrap();
-                let hydrated_page_shas: Vec<String> = dst_pages
-                    .iter()
-                    .map(|&pid| sha256_hex(&kv_pool.read_page_to_host(pid).unwrap()))
-                    .collect();
-                let hydrated_slot_sha = sha256_hex(&rec_pool.read_slot_to_host(dst_slot).unwrap());
-                assert_eq!(
-                    hydrated_page_shas, orig_page_shas,
-                    "every hydrated KV page SHA-256 must match original GPU page exactly"
+            // Verify scoped pin cleans up cleanly on early `Err` return (unregistered + flag reset).
+            let err_exit: Result<(), CudaError> = resident.with_pinned_vericache_host_slab(cache, |pinned_cache| {
+                assert!(pinned_cache.is_host_pinned());
+                assert!(
+                    RegisteredHostSlab::is_cuda_registered_host_ptr(
+                        resident.context(),
+                        region.base_addr,
+                    )
+                    .expect("query pointer attribute while pinned")
                 );
-                assert_eq!(
-                    hydrated_slot_sha, orig_slot_sha,
-                    "hydrated PerSeq slot SHA-256 must match original GPU slot exactly"
-                );
-            }
-
-            // Transition Hydrating -> Lease and run next token step -> byte-identical logits!
-            let lease_hydrated = hydrating.finish();
-            let b_next_hyd = make_batch(
-                &cfg,
-                vec![27],
-                vec![16],
-                vec![0],
-                vec![17],
-                vec![1],
-                &[lease_hydrated.page_table()],
-                vec![lease_hydrated.slot_id().unwrap()],
-            );
-            let hydrated_next_logits_bytes = run_engine_step(&pkg, &mut engine, &b_next_hyd);
-            assert_eq!(
-                hydrated_next_logits_bytes, expected_next_logits_bytes,
-                "post-hydration next-token logits must match continuous GPU run byte-for-byte"
-            );
-
-            engine
-                .resident()
-                .unpin_vericache_host_slab(cache, pinned_slab)
-                .expect("unpin VeriCache Host DRAM slab cleanly");
+                Err(CudaError::caller_api("test", "ok", "forced_err", "verify scoped unwind cleanup"))
+            });
+            assert_eq!(err_exit.unwrap_err().category, ErrorCategory::CallerApi);
             assert!(!cache.is_host_pinned());
             assert!(
                 !RegisteredHostSlab::is_cuda_registered_host_ptr(
-                    engine.resident().context(),
+                    resident.context(),
+                    region.base_addr,
+                )
+                .expect("query pointer attribute after error-path unpin")
+            );
+
+            // Full publish -> wipe -> multi-chunk 1-hop pipelined H2D hydrate -> compute step inside pin scope.
+            resident
+                .with_pinned_vericache_host_slab(cache, |pinned_cache| {
+                    assert!(pinned_cache.is_host_pinned());
+                    let dup_err = resident
+                        .with_pinned_vericache_host_slab(pinned_cache, |_| Ok(()))
+                        .expect_err("nested double-pin must be rejected");
+                    assert_eq!(dup_err.category, ErrorCategory::CallerApi);
+                    assert!(
+                        RegisteredHostSlab::is_cuda_registered_host_ptr(
+                            resident.context(),
+                            region.base_addr,
+                        )
+                        .expect("query pointer attribute while pinned"),
+                        "CUDA driver must report VeriCache Host DRAM slab as registered pinned host memory"
+                    );
+
+                    // Publish 4 KV pages + 1 PerSeq slot via pinned D2H into VeriCache Host DRAM.
+                    let pub_pages = resident
+                        .publish_pages_to_vericache(pinned_cache, KV_STATE_NAME, &src_pages, &page_keys)
+                        .expect("publish KV pages to VeriCache");
+                    assert_eq!(pub_pages, page_keys.len());
+                    let pub_slot = resident
+                        .publish_per_seq_slot_to_vericache(
+                            pinned_cache,
+                            REC_STATE_NAME,
+                            src_slot,
+                            &slot_keys,
+                        )
+                        .expect("publish PerSeq slot to VeriCache");
+                    assert_eq!(pub_slot, slot_keys.len());
+
+                    // Explicitly wipe GPU source pages & slot, then release `lease_src`.
+                    {
+                        let kv_pool = resident.state(KV_STATE_NAME).unwrap();
+                        let rec_pool = resident.state(REC_STATE_NAME).unwrap();
+                        resident
+                            .with_transfer_stream(|stream| {
+                                for &pid in &src_pages {
+                                    kv_pool.zero_page_async(pid, stream)?;
+                                }
+                                rec_pool.zero_slot_async(src_slot, stream)?;
+                                stream.synchronize()
+                            })
+                            .unwrap();
+                    }
+                    drop(lease_src);
+
+                    // Reserve destination pages/slot via Pool::begin_hydrate typestate.
+                    let (hydrating, hyd_plan) = pool.begin_hydrate(None, 32, 40).unwrap();
+                    resident.apply_copy_plan(&hyd_plan).unwrap();
+                    let dst_pages = hydrating.destination_pages().to_vec();
+                    let dst_slot = hydrating
+                        .destination_slot()
+                        .expect("PerSeq destination slot");
+                    assert_eq!(dst_pages.len(), 4);
+
+                    // Multi-chunk 1-hop pipelined H2D hydration (chunk 0 on slot 0, chunk 1 on slot 1)!
+                    let page_hits = resident
+                        .hydrate_pages_from_vericache(
+                            pinned_cache,
+                            KV_STATE_NAME,
+                            &dst_pages,
+                            &page_keys,
+                        )
+                        .expect("hydrate KV pages via with_gpu_read_batch_pipelined");
+                    assert!(page_hits.iter().all(|h| h.is_some()));
+
+                    let slot_hits = resident
+                        .hydrate_per_seq_slot_from_vericache(
+                            pinned_cache,
+                            REC_STATE_NAME,
+                            dst_slot,
+                            &slot_keys,
+                        )
+                        .expect("hydrate PerSeq slot via with_gpu_read_batch_pipelined");
+                    assert!(slot_hits.iter().all(|h| h.is_some()));
+
+                    // Verify exact per-page and per-slot SHA-256 directly from hydrated GPU VMM memory!
+                    {
+                        let kv_pool = resident.state(KV_STATE_NAME).unwrap();
+                        let rec_pool = resident.state(REC_STATE_NAME).unwrap();
+                        let hydrated_page_shas: Vec<String> = dst_pages
+                            .iter()
+                            .map(|&pid| sha256_hex(&kv_pool.read_page_to_host(pid).unwrap()))
+                            .collect();
+                        let hydrated_slot_sha =
+                            sha256_hex(&rec_pool.read_slot_to_host(dst_slot).unwrap());
+                        assert_eq!(
+                            hydrated_page_shas, orig_page_shas,
+                            "every hydrated KV page SHA-256 must match original GPU page exactly"
+                        );
+                        assert_eq!(
+                            hydrated_slot_sha, orig_slot_sha,
+                            "hydrated PerSeq slot SHA-256 must match original GPU slot exactly"
+                        );
+                    }
+
+                    // Transition Hydrating -> Lease and run next token step while slab remains pinned
+                    // (proving Arc<ResidentResources> decouples VeriCache transfers from &mut Engine)!
+                    let lease_hydrated = hydrating.finish();
+                    let b_next_hyd = make_batch(
+                        &cfg,
+                        vec![27],
+                        vec![32],
+                        vec![0],
+                        vec![33],
+                        vec![1],
+                        &[lease_hydrated.page_table()],
+                        vec![lease_hydrated.slot_id().unwrap()],
+                    );
+                    let hydrated_next_logits_bytes = run_engine_step(&pkg, &mut engine, &b_next_hyd);
+                    assert_eq!(
+                        hydrated_next_logits_bytes, expected_next_logits_bytes,
+                        "post-hydration next-token logits must match continuous GPU run byte-for-byte"
+                    );
+                    Ok(())
+                })
+                .expect("scoped pinned VeriCache 1-hop H2D roundtrip must succeed");
+
+            assert!(!cache.is_host_pinned());
+            assert!(
+                !RegisteredHostSlab::is_cuda_registered_host_ptr(
+                    resident.context(),
                     region.base_addr,
                 )
                 .expect("query pointer attribute after unpin"),
-                "CUDA driver must report VeriCache Host DRAM slab unregistered after unpin"
+                "CUDA driver must report VeriCache Host DRAM slab unregistered after scoped unpin"
             );
             Ok(())
         },

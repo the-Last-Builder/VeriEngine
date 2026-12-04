@@ -29,6 +29,7 @@ pub use resident::{ResidentResources, ResidentWeight, StatePoolCapacity};
 pub use sys::CudaContext;
 pub use tensors::{
     CopySegment, DeviceTensors, RankAssignment, ResolvedWeightPlan, SafetensorsDir, TensorMeta,
-    Tensors, load_weight_bind_to_device, materialize_plan_to_host, resolve_weight_bind,
+    Tensors, WeightStagingPool, load_weight_bind_to_device,
+    load_weight_bind_to_device_with_staging, materialize_plan_to_host, resolve_weight_bind,
     write_safetensors,
 };

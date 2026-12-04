@@ -21,8 +21,8 @@ pub use oracle::ToyOracle;
 pub use state::{KV_STATE_NAME, REC_STATE_NAME, toy_state_specs};
 pub use steps::{
     BUF_KV_PT_IN, BUF_LOGITS_OUT, BUF_POS_IN, BUF_REC_SLOT_IN, BUF_SEQ_IDX_IN, BUF_SEQ_LENS_IN,
-    BUF_TOK_IN, TOY_GRAPH_NAME, TOY_STEP_PROGRAM, ToyKernelArtifact, build_alt_residual_candidate,
-    build_toy_step_graph, plan_toy_step,
+    BUF_TOK_IN, TOY_GRAPH_NAME, TOY_STEP_PROGRAM, ToyKernelArtifact, ToyKernelBundle,
+    build_alt_residual_candidate, build_toy_step_graph, plan_toy_step,
 };
 pub use weights::ToyWeights;
 
@@ -30,13 +30,19 @@ pub use weights::ToyWeights;
 #[derive(Clone, Debug)]
 pub struct ToyModelPackage {
     config: ToyModelConfig,
-    kernel: ToyKernelArtifact,
+    kernels: ToyKernelBundle,
 }
 
 impl ToyModelPackage {
-    /// Creates a new [`ToyModelPackage`] bound to `config` and `kernel`.
-    pub fn new(config: ToyModelConfig, kernel: ToyKernelArtifact) -> Self {
-        Self { config, kernel }
+    /// Creates a new [`ToyModelPackage`] bound to `config` and `kernels`.
+    pub fn new(config: ToyModelConfig, kernels: ToyKernelBundle) -> Self {
+        Self { config, kernels }
+    }
+
+    /// Validates `config` and creates a new [`ToyModelPackage`].
+    pub fn try_new(config: ToyModelConfig, kernels: ToyKernelBundle) -> Result<Self, String> {
+        config.validate()?;
+        Ok(Self { config, kernels })
     }
 
     /// Borrows the model configuration.
@@ -44,9 +50,9 @@ impl ToyModelPackage {
         &self.config
     }
 
-    /// Borrows the kernel artifact descriptor.
-    pub fn kernel(&self) -> &ToyKernelArtifact {
-        &self.kernel
+    /// Borrows the kernel module bundle.
+    pub fn kernels(&self) -> &ToyKernelBundle {
+        &self.kernels
     }
 }
 
@@ -60,7 +66,7 @@ impl ModelPackage for ToyModelPackage {
     }
 
     fn weight_plan(&self) -> WeightPlan {
-        let graph = build_toy_step_graph(&self.config, &self.kernel);
+        let graph = build_toy_step_graph(&self.config, &self.kernels);
         match verify(graph) {
             Ok(verified) => WeightPlan::from_verified(&verified),
             Err(_) => WeightPlan::default(),
@@ -70,7 +76,7 @@ impl ModelPackage for ToyModelPackage {
     fn build_reference_graphs(&self) -> BTreeMap<String, StepGraph> {
         BTreeMap::from([(
             TOY_GRAPH_NAME.to_owned(),
-            build_toy_step_graph(&self.config, &self.kernel),
+            build_toy_step_graph(&self.config, &self.kernels),
         )])
     }
 
@@ -112,7 +118,11 @@ mod tests {
         let mut bad_cfg = cfg.clone();
         bad_cfg.hidden_size = 2048;
         assert!(bad_cfg.validate().is_err());
-        let pkg = ToyModelPackage::new(cfg.clone(), ToyKernelArtifact::cpu_placeholder("sm_120"));
+        assert!(
+            ToyModelPackage::try_new(bad_cfg, ToyKernelBundle::cpu_placeholder("sm_120")).is_err()
+        );
+        let pkg = ToyModelPackage::try_new(cfg.clone(), ToyKernelBundle::cpu_placeholder("sm_120"))
+            .expect("default ToyModelConfig must validate");
 
         // 1. Exhaustive static verification + ProjectedDriver role projection.
         let graphs = pkg.build_reference_graphs();
