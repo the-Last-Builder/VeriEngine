@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use makos_pool::{CopyPlan, chunk_count, fetch_gpu_pipelined, publish_host_write_batch};
 use makos_step::{
-    BufferKind, CallArg, DType, LaunchTarget, ProgramKind, StateDecl, StepGraph, VerifiedStepGraph,
-    WeightBind,
+    BufferKind, CallArg, DType, LaunchTarget, ProgramKind, StateDecl, StepGraph, TopologyDecl,
+    VerifiedStepGraph, WeightBind,
 };
 use sha2::{Digest, Sha256};
 use vericache::transport::ByteTransport;
@@ -71,9 +71,11 @@ pub struct ResidentResources {
     weights: BTreeMap<String, ResidentWeight>,
     states: BTreeMap<String, VmmStatePool>,
     state_decls: BTreeMap<String, StateDecl>,
+    topology: TopologyDecl,
     carry: BTreeMap<String, (DeviceBuffer, DType, u64, bool)>,
     derive_once_digest: [u8; 32],
     has_derive_programs: bool,
+    has_weight_dependent_once: bool,
     ctx: Arc<CudaContext>,
 }
 
@@ -100,6 +102,7 @@ impl ResidentResources {
         ranks: &RankAssignment,
     ) -> Result<Self, CudaError> {
         let graph = verified.graph();
+        let effective_ranks = ranks.for_topology(&graph.topology)?;
         let transfer_stream = CudaStream::new(Arc::clone(&ctx))?;
         let pipeline_events = [
             CudaEvent::new(Arc::clone(&ctx))?,
@@ -157,7 +160,7 @@ impl ResidentResources {
                             decl.dtype,
                             &buffer,
                             tensors,
-                            ranks,
+                            &effective_ranks,
                         )?;
                     }
                     weights.insert(
@@ -184,6 +187,7 @@ impl ResidentResources {
             .programs
             .values()
             .any(|p| matches!(p.kind, ProgramKind::Derive));
+        let has_weight_dependent_once = graph_has_weight_dependent_once(graph);
 
         Ok(Self {
             transfer: Mutex::new(TransferLane {
@@ -193,9 +197,11 @@ impl ResidentResources {
             weights,
             states,
             state_decls,
+            topology: graph.topology.clone(),
             carry,
             derive_once_digest,
             has_derive_programs,
+            has_weight_dependent_once,
             ctx,
         })
     }
@@ -233,6 +239,17 @@ impl ResidentResources {
     /// Whether the loaded graph declares any load-time `ProgramKind::Derive` programs.
     pub fn has_derive_programs(&self) -> bool {
         self.has_derive_programs
+    }
+
+    /// Whether the loaded graph declares any `ProgramKind::Once` program that reads a resident
+    /// `Weight` buffer (requiring re-execution during in-place weight refresh).
+    pub fn has_weight_dependent_once(&self) -> bool {
+        self.has_weight_dependent_once
+    }
+
+    /// Declared SPMD topology groups captured when these resident resources were loaded.
+    pub fn topology(&self) -> &TopologyDecl {
+        &self.topology
     }
 
     /// Looks up a resident weight buffer by name.
@@ -274,6 +291,15 @@ impl ResidentResources {
         new_verified: &VerifiedStepGraph,
     ) -> Result<(), CudaError> {
         let graph = new_verified.graph();
+
+        if graph.topology != self.topology {
+            return Err(CudaError::verify(
+                "load_over.topology",
+                format!("{:?}", self.topology),
+                format!("{:?}", graph.topology),
+                "topology group layout changed; structural changes require rolling restart instead of load_over",
+            ));
+        }
 
         // Check every state declaration matches in full (kind, export, and shard).
         if graph.states.len() != self.state_decls.len() {
@@ -409,12 +435,12 @@ impl ResidentResources {
         tensors: &dyn Tensors,
         ranks: &RankAssignment,
     ) -> Result<(), CudaError> {
-        if self.has_derive_programs {
+        if self.has_derive_programs || self.has_weight_dependent_once {
             return Err(CudaError::caller_api(
                 "ResidentResources::refresh_weights_in_place",
-                "graph without Derive programs (or use Engine::refresh_weights_in_place)",
-                "graph declares ProgramKind::Derive",
-                "refreshing bound weights directly would leave Derive-populated weights stale; call Engine::refresh_weights_in_place",
+                "graph without Derive or weight-dependent Once programs (or use Engine::refresh_weights_in_place)",
+                "graph declares Derive or weight-dependent Once initialization",
+                "refreshing bound weights directly would leave derived or Once-initialized buffers stale; call Engine::refresh_weights_in_place",
             ));
         }
         self.refresh_bound_weights_internal(tensors, ranks)
@@ -425,6 +451,7 @@ impl ResidentResources {
         tensors: &dyn Tensors,
         ranks: &RankAssignment,
     ) -> Result<(), CudaError> {
+        let effective_ranks = ranks.for_topology(&self.topology)?;
         let mut staging_pool = WeightStagingPool::new(Arc::clone(&self.ctx))?;
         let lane = self
             .transfer
@@ -441,7 +468,7 @@ impl ResidentResources {
                     entry.dtype,
                     &entry.buffer,
                     tensors,
-                    ranks,
+                    &effective_ranks,
                 )?;
             }
         }
@@ -1016,4 +1043,37 @@ fn compute_derive_once_digest(graph: &StepGraph) -> Result<[u8; 32], CudaError> 
         )
     })?;
     Ok(Sha256::digest(&payload).into())
+}
+
+/// Returns `true` if `graph` declares any `ProgramKind::Once` program that reads a resident
+/// `BufferKind::Weight` buffer.
+pub(crate) fn program_reads_weight(graph: &StepGraph, prog_name: &str) -> bool {
+    let Some(prog) = graph.programs.get(prog_name) else {
+        return false;
+    };
+    for call in &prog.calls {
+        let Some(op_decl) = graph.ops.get(&call.op) else {
+            continue;
+        };
+        for param in &op_decl.params {
+            if !param.access.is_read() {
+                continue;
+            }
+            if let Some(CallArg::Buffer { name, .. }) = call.args.get(&param.name)
+                && matches!(
+                    graph.buffers.get(name).map(|b| &b.kind),
+                    Some(BufferKind::Weight { .. })
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn graph_has_weight_dependent_once(graph: &StepGraph) -> bool {
+    graph.programs.iter().any(|(name, prog)| {
+        matches!(prog.kind, ProgramKind::Once) && program_reads_weight(graph, name)
+    })
 }

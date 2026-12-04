@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use makos_step::{DType, ShardAxis, WeightBind};
+use makos_step::{DType, ShardAxis, TopologyDecl, WeightBind};
 use serde::Deserialize;
 
 use crate::error::CudaError;
@@ -59,15 +59,57 @@ impl RankAssignment {
     }
 
     /// Resolves `(rank, world_size)` for `group`.
+    ///
+    /// When no explicit topology groups were configured ([`RankAssignment::single_gpu`]), every
+    /// group defaults to `(0, 1)` for standalone single-GPU binding resolution. Multi-GPU graph
+    /// loads additionally validate all declared groups via [`RankAssignment::for_topology`].
     pub fn resolve(&self, group: &str) -> Result<(u32, u32), CudaError> {
-        self.groups.get(group).copied().ok_or_else(|| {
-            CudaError::caller_api(
-                format!("RankAssignment.{group}"),
-                "rank assignment for declared topology group",
-                "missing",
-                "weight binding references topology group with no rank assignment",
-            )
-        })
+        if let Some(&pair) = self.groups.get(group) {
+            return Ok(pair);
+        }
+        if self.groups.is_empty() {
+            return Ok((0, 1));
+        }
+        Err(CudaError::caller_api(
+            format!("RankAssignment.{group}"),
+            "rank assignment for declared topology group",
+            "missing",
+            "weight binding references topology group with no rank assignment",
+        ))
+    }
+
+    /// Validates this rank assignment against a `StepGraph`'s declared [`TopologyDecl`] and
+    /// materializes an explicit per-group assignment map:
+    /// - Topology groups of size `1` default to `(rank = 0, world_size = 1)` when omitted;
+    /// - Topology groups of size `> 1` MUST be explicitly assigned with matching `world_size`.
+    pub fn for_topology(&self, topology: &TopologyDecl) -> Result<Self, CudaError> {
+        let mut resolved = self.groups.clone();
+        for (group, &expected_world) in &topology.groups {
+            match self.groups.get(group) {
+                Some(&(rank, world)) => {
+                    if world != expected_world || rank >= expected_world {
+                        return Err(CudaError::caller_api(
+                            format!("RankAssignment.{group}"),
+                            format!("rank in 0..{expected_world} with world_size={expected_world}"),
+                            format!("rank={rank}, world_size={world}"),
+                            "rank assignment does not match StepGraph topology group size",
+                        ));
+                    }
+                }
+                None if expected_world == 1 => {
+                    resolved.insert(group.clone(), (0, 1));
+                }
+                None => {
+                    return Err(CudaError::caller_api(
+                        format!("RankAssignment.{group}"),
+                        format!("explicit rank assignment for world_size={expected_world}"),
+                        "missing",
+                        "multi-GPU topology group requires an explicit rank assignment",
+                    ));
+                }
+            }
+        }
+        Ok(Self { groups: resolved })
     }
 }
 
@@ -620,9 +662,10 @@ fn parse_safetensors_dtype(raw: &str, tensor_name: &str) -> Result<SafetensorDTy
         "U16" => Ok(SafetensorDType::Supported(DType::U16)),
         "U32" => Ok(SafetensorDType::Supported(DType::U32)),
         "U64" => Ok(SafetensorDType::Supported(DType::U64)),
-        // Valid standard safetensors dtypes allowed in checkpoints (e.g. auxiliary masks or
-        // metadata tensors) without breaking `SafetensorsDir::open`; rejected lazily if bound.
-        "BOOL" => Ok(SafetensorDType::Unsupported {
+        // Valid standard safetensors dtypes allowed in checkpoints (e.g. auxiliary masks,
+        // metadata tensors, or blockwise scale tensors) without breaking `SafetensorsDir::open`;
+        // rejected lazily if bound to an incompatible buffer.
+        "BOOL" | "F8_E8M0" => Ok(SafetensorDType::Unsupported {
             raw: raw.to_owned(),
             byte_width: 1,
         }),
@@ -630,7 +673,7 @@ fn parse_safetensors_dtype(raw: &str, tensor_name: &str) -> Result<SafetensorDTy
             raw: raw.to_owned(),
             byte_width: 2,
         }),
-        "F64" => Ok(SafetensorDType::Unsupported {
+        "F64" | "C64" => Ok(SafetensorDType::Unsupported {
             raw: raw.to_owned(),
             byte_width: 8,
         }),
@@ -1780,22 +1823,38 @@ pub fn load_weight_bind_to_device_with_staging(
     )?;
 
     // Fast path: attempt direct D2D copy for device-resident tensor sources (e.g., RL refresh).
+    // If any earlier segment already enqueued async D2D work on `stream`, drain `stream` on error
+    // or fallback so caller-owned source device buffers are never freed mid-copy.
     let mut all_d2d = true;
+    let mut enqueued_d2d = false;
     for seg in &plan.segments {
-        let handled = tensors.copy_to_device(
+        match tensors.copy_to_device(
             &seg.source_name,
             seg.src_offset,
             dst.device_ptr() + seg.dst_offset as u64,
             seg.len,
             stream,
-        )?;
-        if !handled {
-            all_d2d = false;
-            break;
+        ) {
+            Ok(true) => {
+                enqueued_d2d = true;
+            }
+            Ok(false) => {
+                all_d2d = false;
+                break;
+            }
+            Err(err) => {
+                if enqueued_d2d {
+                    let _ = stream.synchronize();
+                }
+                return Err(err);
+            }
         }
     }
     if all_d2d {
         return stream.synchronize();
+    }
+    if enqueued_d2d {
+        stream.synchronize()?;
     }
 
     // Standard path: reusable NUMA-pinned double-buffered H2D overlapped with multi-threaded `pread`.
@@ -2192,6 +2251,67 @@ mod tests {
         assert_eq!(&out[..row_bytes], &a_bytes[..row_bytes]);
         assert_eq!(&out[row_bytes..2 * row_bytes], &b_bytes[..row_bytes]);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rank_assignment_single_gpu_defaults_and_topology_validation() {
+        let single = RankAssignment::single_gpu();
+        assert_eq!(single.resolve("tp").unwrap(), (0, 1));
+
+        let mut topo_single = TopologyDecl::default();
+        topo_single.groups.insert("tp".to_owned(), 1);
+        let resolved_single = single.for_topology(&topo_single).unwrap();
+        assert_eq!(resolved_single.resolve("tp").unwrap(), (0, 1));
+
+        // Multi-GPU topology group (> 1) MUST NOT silently default to (0, 1).
+        let mut topo_multi = TopologyDecl::default();
+        topo_multi.groups.insert("tp".to_owned(), 2);
+        assert_eq!(
+            single.for_topology(&topo_multi).unwrap_err().category,
+            ErrorCategory::CallerApi
+        );
+
+        // Mismatched world_size must be rejected cleanly.
+        let wrong_world = RankAssignment::single_gpu().with_group("tp", 0, 4).unwrap();
+        assert_eq!(
+            wrong_world.for_topology(&topo_multi).unwrap_err().category,
+            ErrorCategory::CallerApi
+        );
+
+        // Exact explicit multi-GPU assignment succeeds, while an unassigned group fails `resolve`.
+        let exact = RankAssignment::single_gpu().with_group("tp", 1, 2).unwrap();
+        assert_eq!(
+            exact
+                .for_topology(&topo_multi)
+                .unwrap()
+                .resolve("tp")
+                .unwrap(),
+            (1, 2)
+        );
+        assert_eq!(
+            exact.resolve("ep").unwrap_err().category,
+            ErrorCategory::CallerApi
+        );
+
+        // F8_E8M0 and C64 auxiliary tensors open cleanly and fail lazily only if bound.
+        let dir = temp_safetensors_dir("aux_e8m0");
+        let st_path = dir.join("model.safetensors");
+        let header = serde_json::json!({
+            "scale.e8m0": { "dtype": "F8_E8M0", "shape": [4], "data_offsets": [0, 4] },
+            "aux.c64": { "dtype": "C64", "shape": [1], "data_offsets": [4, 12] }
+        });
+        let header_bytes = serde_json::to_vec(&header).unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        raw.extend_from_slice(&header_bytes);
+        raw.extend_from_slice(&[0u8; 12]);
+        fs::write(&st_path, raw).unwrap();
+        let store = SafetensorsDir::open(&st_path).expect("F8_E8M0/C64 checkpoint must open");
+        assert_eq!(
+            store.meta("scale.e8m0").unwrap_err().category,
+            ErrorCategory::WeightArtifact
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

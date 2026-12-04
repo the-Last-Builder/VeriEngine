@@ -19,6 +19,22 @@ use crate::sys::{
 // Linux `mbind` constants for best-effort local-NUMA pinned staging binding.
 const MPOL_PREFERRED: libc::c_int = 1;
 
+fn ensure_same_device(
+    lhs: &CudaContext,
+    rhs: &CudaContext,
+    subject: &str,
+) -> Result<(), CudaError> {
+    if lhs.device_ordinal() != rhs.device_ordinal() {
+        return Err(CudaError::caller_api(
+            subject,
+            format!("CUDA device {}", lhs.device_ordinal()),
+            format!("CUDA device {}", rhs.device_ordinal()),
+            "cross-device CUDA handle passed to single-device operation",
+        ));
+    }
+    Ok(())
+}
+
 // ============================================================================
 // Streams & Events
 // ============================================================================
@@ -63,6 +79,7 @@ impl CudaStream {
 
     /// Enqueues a stream-side wait on `event` without blocking the host thread.
     pub fn wait_event(&self, event: &CudaEvent) -> Result<(), CudaError> {
+        ensure_same_device(&self.ctx, &event.ctx, "CudaStream::wait_event")?;
         self.ctx.bind_current()?;
         // SAFETY: Both `self.raw` and `event.raw` are valid live CUDA handles on the same context.
         let rc = unsafe { (self.ctx.driver().cuStreamWaitEvent)(self.raw, event.raw, 0) };
@@ -113,6 +130,7 @@ impl CudaEvent {
 
     /// Records this event onto `stream`.
     pub fn record(&self, stream: &CudaStream) -> Result<(), CudaError> {
+        ensure_same_device(&self.ctx, &stream.ctx, "CudaEvent::record")?;
         self.ctx.bind_current()?;
         // SAFETY: `self.raw` and `stream.raw` are valid live CUDA handles on `self.ctx`.
         let rc = unsafe { (self.ctx.driver().cuEventRecord)(self.raw, stream.raw) };
@@ -312,6 +330,11 @@ impl DeviceBuffer {
         if src.is_empty() {
             return Ok(());
         }
+        ensure_same_device(
+            &self.ctx,
+            &stream.ctx,
+            "DeviceBuffer::copy_from_host_on_stream",
+        )?;
         self.ctx.bind_current()?;
         // SAFETY: `self.ptr + byte_offset` is within `[self.ptr, self.ptr + self.size_bytes)`,
         // `src` remains valid until `stream.synchronize()` completes below, and `stream` is live.
@@ -354,6 +377,11 @@ impl DeviceBuffer {
         if dst.is_empty() {
             return Ok(());
         }
+        ensure_same_device(
+            &self.ctx,
+            &stream.ctx,
+            "DeviceBuffer::copy_to_host_on_stream",
+        )?;
         self.ctx.bind_current()?;
         // SAFETY: `self.ptr + byte_offset` is within bounds, `dst` remains valid until
         // `stream.synchronize()` completes below, and `stream` is live.
@@ -568,7 +596,17 @@ impl VmmStatePool {
                 ));
             }
 
-            let reserved_bytes = logical_bytes.max(1).next_multiple_of(granularity);
+            let reserved_bytes = logical_bytes
+                .max(1)
+                .checked_next_multiple_of(granularity)
+                .ok_or_else(|| {
+                    CudaError::caller_api(
+                        format!("VmmStatePool({name})"),
+                        "VMM reservation size fitting in usize",
+                        format!("logical_bytes={logical_bytes}, granularity={granularity}"),
+                        "VMM state pool aligned reservation size overflows usize",
+                    )
+                })?;
             let mut base_ptr: CUdeviceptr = 0;
             // SAFETY: Reserving an aligned virtual address range of `reserved_bytes` bytes.
             let rc = unsafe {
@@ -783,6 +821,7 @@ impl VmmStatePool {
 
     /// Zero-fills one physical page asynchronously on `stream`.
     pub fn zero_page_async(&self, page_id: u32, stream: &CudaStream) -> Result<(), CudaError> {
+        ensure_same_device(&self.ctx, &stream.ctx, "VmmStatePool::zero_page_async")?;
         let (ptr, len) = self.page_span(page_id)?;
         self.ctx.bind_current()?;
         // SAFETY: `[ptr, ptr + len)` is a valid mapped page and `stream` is live on `self.ctx`.
@@ -792,6 +831,7 @@ impl VmmStatePool {
 
     /// Zero-fills one physical per-sequence slot asynchronously on `stream`.
     pub fn zero_slot_async(&self, slot_id: u32, stream: &CudaStream) -> Result<(), CudaError> {
+        ensure_same_device(&self.ctx, &stream.ctx, "VmmStatePool::zero_slot_async")?;
         let (ptr, len) = self.slot_span(slot_id)?;
         self.ctx.bind_current()?;
         // SAFETY: `[ptr, ptr + len)` is a valid mapped slot and `stream` is live on `self.ctx`.
@@ -802,6 +842,7 @@ impl VmmStatePool {
     /// Enqueues all device-to-device copies and zero-fills from a [`CopyPlan`] applicable to
     /// this state pool onto `stream` without blocking.
     pub fn enqueue_copy_plan(&self, plan: &CopyPlan, stream: &CudaStream) -> Result<(), CudaError> {
+        ensure_same_device(&self.ctx, &stream.ctx, "VmmStatePool::enqueue_copy_plan")?;
         self.ctx.bind_current()?;
         let driver = self.ctx.driver();
         match self.layout {

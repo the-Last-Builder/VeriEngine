@@ -143,29 +143,37 @@ fn resolve_artifact_path(
     decl: &ModuleDecl,
     roots: &[PathBuf],
 ) -> Result<PathBuf, CudaError> {
-    let src_path = Path::new(&decl.source);
-    if src_path.is_absolute() && src_path.is_file() {
-        return Ok(src_path.to_path_buf());
-    }
-
     let mut tried = Vec::new();
+
+    // 1. Always prefer content-addressed `blobs/<sha256>` across all configured roots before
+    //    consulting mutable `decl.source` paths (relative or absolute).
     for root in roots {
         let blob = root.join("blobs").join(&decl.sha256);
         if blob.is_file() {
             return Ok(blob);
         }
         tried.push(blob.display().to_string());
+    }
 
-        let direct = root.join(src_path);
-        if direct.is_file() {
-            return Ok(direct);
+    let src_path = Path::new(&decl.source);
+    if src_path.is_absolute() {
+        if src_path.is_file() {
+            return Ok(src_path.to_path_buf());
         }
-        tried.push(direct.display().to_string());
+        tried.push(src_path.display().to_string());
+    } else {
+        for root in roots {
+            let direct = root.join(src_path);
+            if direct.is_file() {
+                return Ok(direct);
+            }
+            tried.push(direct.display().to_string());
+        }
+        if src_path.is_file() {
+            return Ok(src_path.to_path_buf());
+        }
+        tried.push(decl.source.clone());
     }
-    if src_path.is_file() {
-        return Ok(src_path.to_path_buf());
-    }
-    tried.push(decl.source.clone());
 
     Err(CudaError::kernel_artifact(
         format!("modules.{module_name}"),
@@ -1020,7 +1028,7 @@ mod tests {
         fs::write(dir.join("blobs").join(&good_sha), good_bytes).unwrap();
 
         let decl = ModuleDecl {
-            sha256: good_sha,
+            sha256: good_sha.clone(),
             source: "stale.cubin".to_owned(),
             kind: ModuleKind::Cubin,
             target_sm: "sm_120".to_owned(),
@@ -1029,6 +1037,32 @@ mod tests {
             .expect("content-addressed blobs/<sha256> must win over stale source path");
         assert!(path.ends_with(&decl.sha256));
         assert_eq!(loaded, good_bytes);
+
+        // Absolute stale `decl.source` must still yield to `blobs/<sha256>`, and a second
+        // root's `blobs/<sha256>` must win over a first root's stale relative source file.
+        let abs_decl = ModuleDecl {
+            sha256: good_sha.clone(),
+            source: dir.join("stale.cubin").display().to_string(),
+            kind: ModuleKind::Cubin,
+            target_sm: "sm_120".to_owned(),
+        };
+        let (abs_path, abs_loaded) =
+            load_verified_artifact_bytes("m0", &abs_decl, std::slice::from_ref(&dir))
+                .expect("blobs/<sha256> must win over stale absolute source path");
+        assert!(abs_path.ends_with(&good_sha));
+        assert_eq!(abs_loaded, good_bytes);
+
+        let dir_stale =
+            std::env::temp_dir().join(format!("makos-art-stale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir_stale);
+        fs::create_dir_all(&dir_stale).unwrap();
+        fs::write(dir_stale.join("stale.cubin"), b"\x7fELFstale-first-root").unwrap();
+        let (multi_path, multi_loaded) =
+            load_verified_artifact_bytes("m0", &decl, &[dir_stale.clone(), dir.clone()])
+                .expect("second root blobs/<sha256> must win over first root stale relative file");
+        assert!(multi_path.ends_with(&good_sha));
+        assert_eq!(multi_loaded, good_bytes);
+        let _ = fs::remove_dir_all(&dir_stale);
         let _ = fs::remove_dir_all(&dir);
 
         // Extreme ELF64 e_shoff near u64::MAX must return KernelArtifact without overflow panic.

@@ -20,7 +20,7 @@ use crate::artifact::{
 };
 use crate::error::CudaError;
 use crate::memory::{CudaEvent, CudaStream, DeviceBuffer, PinnedHostBuffer};
-use crate::resident::{ResidentResources, StatePoolCapacity};
+use crate::resident::{ResidentResources, StatePoolCapacity, program_reads_weight};
 use crate::sys::{
     CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
     CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE, CU_TENSOR_MAP_INTERLEAVE_NONE,
@@ -114,6 +114,10 @@ struct LoadedModule {
     raw_images: Vec<Vec<u8>>,
 }
 
+// SAFETY: `CUmodule` handles owned by `LoadedModule` belong to `self.ctx` (which is `Send + Sync`)
+// and every CUDA Driver call on them (including `cuModuleUnload` in `Drop`) binds `self.ctx`.
+unsafe impl Send for LoadedModule {}
+
 impl Drop for LoadedModule {
     fn drop(&mut self) {
         let _lifecycle = self.ctx.lock_context_lifecycle();
@@ -132,6 +136,10 @@ struct CapturedGraph {
     ctx: Arc<CudaContext>,
     exec: CUgraphExec,
 }
+
+// SAFETY: `CUgraphExec` belongs to `self.ctx` (`Send + Sync`) and is exclusively owned by
+// `CapturedGraph`; every launch and `cuGraphExecDestroy` binds `self.ctx`.
+unsafe impl Send for CapturedGraph {}
 
 impl Drop for CapturedGraph {
     fn drop(&mut self) {
@@ -169,6 +177,10 @@ struct CachedGemmPlan {
     beta: f32,
 }
 
+// SAFETY: cuBLASLt matmul/layout descriptors are exclusively owned host-side descriptors that
+// may be transferred across threads together with their owning `CublasLtState`.
+unsafe impl Send for CachedGemmPlan {}
+
 impl Drop for CachedGemmPlan {
     fn drop(&mut self) {
         // SAFETY: All four descriptors were created by `cublasLt*Create` and are destroyed once.
@@ -189,6 +201,10 @@ struct CublasLtState {
     lane_workspaces: Vec<DeviceBuffer>,
     plan_cache: BTreeMap<GemmCacheKey, CachedGemmPlan>,
 }
+
+// SAFETY: `CublasLtState` exclusively owns `self.handle`, its `plan_cache`, and per-lane
+// `DeviceBuffer` workspaces; every operation and `Drop` binds `self.ctx` on the calling thread.
+unsafe impl Send for CublasLtState {}
 
 impl CublasLtState {
     fn new(ctx: Arc<CudaContext>, num_lanes: usize) -> Result<Self, CudaError> {
@@ -619,10 +635,17 @@ struct CompiledGemmArg {
     dtype: DType,
 }
 
+#[derive(Clone, Copy)]
+struct SendCuFunction(CUfunction);
+
+// SAFETY: `CUfunction` handles remain valid on the owning `CudaContext` across OS threads for
+// the lifetime of `LoadedProfile::_modules` (dropped strictly after graphs and streams).
+unsafe impl Send for SendCuFunction {}
+
 #[derive(Clone)]
 enum CompiledLaunchKind {
     Kernel {
-        func: CUfunction,
+        func: SendCuFunction,
         grid: [CompiledScalarExpr; 3],
         block: [u32; 3],
         shared_mem: CompiledScalarExpr,
@@ -660,6 +683,8 @@ struct CompiledProgram {
     name: String,
     kind: ProgramKind,
     graph_capture: bool,
+    /// For `ProgramKind::Once`, whether this program reads any resident `Weight` buffer.
+    weight_dependent_once: bool,
     /// Indices of `StepGraph::vars` actually referenced by this program (for minimal Graph bucket keys).
     used_var_indices: Vec<usize>,
     /// All distinct `lane` IDs used by calls in this program.
@@ -1027,9 +1052,10 @@ impl LoadedProfile {
         }
 
         // 5. Resolve functions & perform exhaustive `cuFuncGetParamInfo` ABI verification for every op launch.
-        let mut resolved_funcs: BTreeMap<(String, usize), CUfunction> = BTreeMap::new();
+        let mut resolved_funcs: BTreeMap<(String, usize), SendCuFunction> = BTreeMap::new();
         let mut needs_cublaslt = false;
-        let mut scanned_peer_kernels: BTreeSet<([u8; 32], String)> = BTreeSet::new();
+        let mut scanned_peer_kernels: BTreeSet<([u8; 32], usize, String)> = BTreeSet::new();
+        let mut func_max_smem: BTreeMap<usize, (CUfunction, u32, String)> = BTreeMap::new();
 
         for (op_name, op_decl) in &graph.ops {
             let param_map: BTreeMap<&str, &OpParam> = op_decl
@@ -1081,7 +1107,9 @@ impl LoadedProfile {
                             &expected_layout,
                         )?;
 
-                        if op_touches_peer && scanned_peer_kernels.insert((sha, entry.clone())) {
+                        if op_touches_peer
+                            && scanned_peer_kernels.insert((sha, matched_img_idx, entry.clone()))
+                        {
                             scan_peer_sass_forbidden(
                                 module,
                                 entry,
@@ -1089,10 +1117,17 @@ impl LoadedProfile {
                             )?;
                         }
 
-                        // Opt-in to extended dynamic shared memory if declared upper bound > 48 KiB.
-                        if let Ok(max_smem) = launch.shared_mem.max_bound(&graph.vars)
-                            && max_smem > u64::from(DEFAULT_SHARED_MEM_LIMIT)
-                        {
+                        // Record the maximum required dynamic shared memory per distinct `CUfunction`
+                        // so multiple launches targeting the same kernel never lower its opt-in cap.
+                        let max_smem = launch.shared_mem.max_bound(&graph.vars).map_err(|err| {
+                            CudaError::verify(
+                                format!("ops.{op_name}.launches[{l_idx}].shared_mem"),
+                                "evaluatable dynamic shared memory upper bound",
+                                err.clone(),
+                                err,
+                            )
+                        })?;
+                        if max_smem > u64::from(DEFAULT_SHARED_MEM_LIMIT) {
                             let max_smem_u32 = u32::try_from(max_smem).map_err(|_| {
                                 CudaError::verify(
                                     format!("ops.{op_name}.launches[{l_idx}].shared_mem"),
@@ -1113,27 +1148,16 @@ impl LoadedProfile {
                                     "requested dynamic shared memory exceeds device opt-in limit",
                                 ));
                             }
-                            {
-                                let _lifecycle = ctx.lock_context_lifecycle();
-                                ctx.bind_current()?;
-                                // SAFETY: `func` is a valid resolved `CUfunction` on the current context.
-                                let rc = unsafe {
-                                    (ctx.driver().cuFuncSetAttribute)(
-                                        func,
-                                        CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                                        max_smem_u32 as c_int,
-                                    )
-                                };
-                                ctx.driver().check(
-                                    rc,
-                                    &format!(
-                                        "cuFuncSetAttribute({module}::{entry}, MAX_DYNAMIC_SHARED_SIZE)"
-                                    ),
-                                )?;
-                            }
+                            let func_key = func as usize;
+                            func_max_smem
+                                .entry(func_key)
+                                .and_modify(|(_, existing_max, _)| {
+                                    *existing_max = (*existing_max).max(max_smem_u32);
+                                })
+                                .or_insert((func, max_smem_u32, format!("{module}::{entry}")));
                         }
 
-                        resolved_funcs.insert((op_name.clone(), l_idx), func);
+                        resolved_funcs.insert((op_name.clone(), l_idx), SendCuFunction(func));
                     }
                     LaunchTarget::Extern(ExternOp::CublasLtGemm { .. }) => {
                         needs_cublaslt = true;
@@ -1147,6 +1171,26 @@ impl LoadedProfile {
                         ));
                     }
                 }
+            }
+        }
+
+        // Apply the aggregated global maximum dynamic shared memory opt-in once per `CUfunction`.
+        if !func_max_smem.is_empty() {
+            let _lifecycle = ctx.lock_context_lifecycle();
+            ctx.bind_current()?;
+            for (func, max_smem_u32, label) in func_max_smem.into_values() {
+                // SAFETY: `func` is a valid resolved `CUfunction` on the current context.
+                let rc = unsafe {
+                    (ctx.driver().cuFuncSetAttribute)(
+                        func,
+                        CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                        max_smem_u32 as c_int,
+                    )
+                };
+                ctx.driver().check(
+                    rc,
+                    &format!("cuFuncSetAttribute({label}, MAX_DYNAMIC_SHARED_SIZE)"),
+                )?;
             }
         }
 
@@ -1347,10 +1391,13 @@ impl LoadedProfile {
                     }
                 }
             }
+            let weight_dependent_once = matches!(prog_decl.kind, ProgramKind::Once)
+                && program_reads_weight(graph, prog_name);
             programs.push(CompiledProgram {
                 name: prog_name.clone(),
                 kind: prog_decl.kind.clone(),
                 graph_capture,
+                weight_dependent_once,
                 used_var_indices: used_var_set.into_iter().collect(),
                 used_lanes: used_lane_set.into_iter().collect(),
                 cross_lane_dep_targets,
@@ -1654,7 +1701,7 @@ impl LoadedProfile {
                         // `ptrs` points into `arg_storage` which outlives `cuLaunchKernelEx`,
                         // and `cfg.attrs` points to valid `attrs` on the stack.
                         let rc = unsafe {
-                            launch_ex(&cfg, *func, ptrs.as_mut_ptr(), std::ptr::null_mut())
+                            launch_ex(&cfg, func.0, ptrs.as_mut_ptr(), std::ptr::null_mut())
                         };
                         driver.check(
                             rc,
@@ -1666,7 +1713,7 @@ impl LoadedProfile {
                         // and `stream` is live on `self.ctx`.
                         let rc = unsafe {
                             (driver.cuLaunchKernel)(
-                                *func,
+                                func.0,
                                 gx,
                                 gy,
                                 gz,
@@ -2030,12 +2077,13 @@ impl Engine {
         tensors: &dyn Tensors,
         config: EngineConfig,
     ) -> Result<Self, CudaError> {
+        let effective_ranks = config.ranks.for_topology(&verified.graph().topology)?;
         let resident = Arc::new(ResidentResources::allocate_and_load_bound_weights(
             Arc::clone(&ctx),
             &verified,
             state_caps,
             tensors,
-            &config.ranks,
+            &effective_ranks,
         )?);
         let mut profile = LoadedProfile::compile(
             1,
@@ -2056,7 +2104,7 @@ impl Engine {
             &derive_sources,
             &derive_liveness,
             tensors,
-            &config.ranks,
+            &effective_ranks,
             &zero_vars,
         )?;
 
@@ -2114,20 +2162,22 @@ impl Engine {
     }
 
     /// Overwrites all bound resident weights in place from `tensors` AND re-executes all
-    /// load-time `ProgramKind::Derive` programs (recomputing derived weights in place at identical
-    /// permanent device addresses without invalidating captured CUDA Graphs).
+    /// load-time `ProgramKind::Derive` programs plus any weight-dependent `ProgramKind::Once`
+    /// programs (recomputing derived weights/tables in place at identical permanent device
+    /// addresses without invalidating captured CUDA Graphs).
     pub fn refresh_weights_in_place(
         &mut self,
         tensors: &dyn Tensors,
         ranks: &RankAssignment,
     ) -> Result<(), CudaError> {
+        let effective_ranks = ranks.for_topology(self.resident.topology())?;
         for lane in &self.profile.lanes {
             lane.synchronize()?;
         }
         self.resident
-            .refresh_bound_weights_internal(tensors, ranks)?;
+            .refresh_bound_weights_internal(tensors, &effective_ranks)?;
+        let zero_vars = vec![0u64; self.profile.var_names.len()];
         if self.resident.has_derive_programs() {
-            let zero_vars = vec![0u64; self.profile.var_names.len()];
             let ctx = Arc::clone(self.resident.context());
             let (freed, peak) = run_derive_programs(
                 &ctx,
@@ -2136,11 +2186,24 @@ impl Engine {
                 &self.derive_sources,
                 &self.derive_liveness,
                 tensors,
-                ranks,
+                &effective_ranks,
                 &zero_vars,
             )?;
             self.freed_derive_sources = self.freed_derive_sources.saturating_add(freed);
             self.peak_live_derive_source_bytes = self.peak_live_derive_source_bytes.max(peak);
+        }
+        if self.resident.has_weight_dependent_once() {
+            let empty_sources = BTreeMap::new();
+            for prog_idx in 0..self.profile.programs.len() {
+                if !self.profile.programs[prog_idx].weight_dependent_once {
+                    continue;
+                }
+                self.profile
+                    .pre_resolve_gemms_for_program(prog_idx, &zero_vars)?;
+                self.profile
+                    .emit_program_calls(prog_idx, &zero_vars, &empty_sources)?;
+                self.profile.lanes[0].synchronize()?;
+            }
         }
         Ok(())
     }
@@ -2391,53 +2454,59 @@ impl Engine {
         prog_idx: usize,
         var_vals: &[u64],
     ) -> Result<PendingStep, CudaError> {
-        let prog_graph_capture = self.profile.programs[prog_idx].graph_capture;
-        let use_graph = !self.eager_mode && prog_graph_capture;
+        // Reserve a step-completion event slot BEFORE sealing staged inputs or launching any GPU
+        // work so hitting `MAX_STEP_EVENTS` rejects cleanly without mutating GPU state.
+        let (event_slot, in_use) = self.acquire_step_event_slot()?;
 
-        self.profile
-            .pre_resolve_gemms_for_program(prog_idx, var_vals)?;
+        let launch_res: Result<(), CudaError> = (|| {
+            let prog_graph_capture = self.profile.programs[prog_idx].graph_capture;
+            let use_graph = !self.eager_mode && prog_graph_capture;
 
-        // Seal any asynchronously staged inputs on `lanes[0]` BEFORE kernel/graph launch so the
-        // staging slot's completion event fires as soon as H2D DMA finishes (never waiting on compute).
-        if let Some(ref mut ring) = self.profile.input_staging {
-            ring.seal_step_uploads(&self.profile.lanes[0])?;
-        }
+            self.profile
+                .pre_resolve_gemms_for_program(prog_idx, var_vals)?;
 
-        let empty_sources = BTreeMap::new();
-        if use_graph {
-            let bucket_vars: Vec<u64> = self.profile.programs[prog_idx]
-                .used_var_indices
-                .iter()
-                .map(|&idx| var_vals[idx])
-                .collect();
-            let key = GraphKey {
-                program_idx: prog_idx,
-                var_values: bucket_vars,
-            };
-
-            if !self.profile.graphs.contains_key(&key) {
-                let captured = self.capture_graph_bucket(prog_idx, var_vals, &empty_sources)?;
-                self.profile.graphs.insert(key.clone(), captured);
+            // Seal any asynchronously staged inputs on `lanes[0]` BEFORE kernel/graph launch so the
+            // staging slot's completion event fires as soon as H2D DMA finishes (never waiting on compute).
+            if let Some(ref mut ring) = self.profile.input_staging {
+                ring.seal_step_uploads(&self.profile.lanes[0])?;
             }
 
-            let exec = self.profile.graphs[&key].exec;
-            self.profile.ctx.bind_current()?;
-            // SAFETY: `exec` is a valid instantiated `CUgraphExec` owned by `self.profile.graphs`
-            // and `self.profile.lanes[0]` is a live stream on `self.profile.ctx`.
-            let rc = unsafe {
-                (self.profile.ctx.driver().cuGraphLaunch)(exec, self.profile.lanes[0].raw())
-            };
-            self.profile.ctx.driver().check(rc, "cuGraphLaunch")?;
-        } else {
-            self.profile
-                .emit_program_calls(prog_idx, var_vals, &empty_sources)?;
-        }
+            let empty_sources = BTreeMap::new();
+            if use_graph {
+                let bucket_vars: Vec<u64> = self.profile.programs[prog_idx]
+                    .used_var_indices
+                    .iter()
+                    .map(|&idx| var_vals[idx])
+                    .collect();
+                let key = GraphKey {
+                    program_idx: prog_idx,
+                    var_values: bucket_vars,
+                };
 
-        let (event_slot, in_use) = self.acquire_step_event_slot()?;
-        if let Err(err) = self.profile.step_events[event_slot]
-            .0
-            .record(&self.profile.lanes[0])
-        {
+                if !self.profile.graphs.contains_key(&key) {
+                    let captured = self.capture_graph_bucket(prog_idx, var_vals, &empty_sources)?;
+                    self.profile.graphs.insert(key.clone(), captured);
+                }
+
+                let exec = self.profile.graphs[&key].exec;
+                self.profile.ctx.bind_current()?;
+                // SAFETY: `exec` is a valid instantiated `CUgraphExec` owned by `self.profile.graphs`
+                // and `self.profile.lanes[0]` is a live stream on `self.profile.ctx`.
+                let rc = unsafe {
+                    (self.profile.ctx.driver().cuGraphLaunch)(exec, self.profile.lanes[0].raw())
+                };
+                self.profile.ctx.driver().check(rc, "cuGraphLaunch")?;
+            } else {
+                self.profile
+                    .emit_program_calls(prog_idx, var_vals, &empty_sources)?;
+            }
+
+            self.profile.step_events[event_slot]
+                .0
+                .record(&self.profile.lanes[0])
+        })();
+
+        if let Err(err) = launch_res {
             in_use.store(false, Ordering::Release);
             return Err(err);
         }
@@ -2806,10 +2875,27 @@ fn query_func_param_info(
     Ok(params)
 }
 
+/// Known constant-bank-0 base offset (`EIATTR_PARAM_CBANK`) for kernel parameters on NVIDIA SMs.
+///
+/// `cuFuncGetParamInfo` reports each parameter's offset relative to this cbank base, while
+/// `ptxas` aligns over-aligned parameters (such as 128-byte-aligned `CUtensorMap`) against the
+/// absolute cbank address `cbank_base + param_offset`. For example, on Hopper (`sm_90`),
+/// `cbank_base == 0x210`, so a leading `CUtensorMap` resides at `param_offset == 0x70`
+/// (`0x210 + 0x70 == 0x280`, 128-byte aligned).
+fn known_param_cbank_base(dev_major: u32) -> Option<usize> {
+    match dev_major {
+        7 | 8 => Some(0x160),
+        9 => Some(0x210),
+        10 | 12 => Some(0x380),
+        _ => None,
+    }
+}
+
 fn check_param_abi_match(
     subject: &str,
     expected: &[ExpectedParamSpec],
     actual: &[(usize, usize)],
+    dev_major: u32,
 ) -> Result<(), CudaError> {
     if actual.len() != expected.len() {
         return Err(CudaError::kernel_artifact(
@@ -2819,6 +2905,7 @@ fn check_param_abi_match(
             "kernel parameter count mismatch detected by cuFuncGetParamInfo",
         ));
     }
+    let cbank_base = known_param_cbank_base(dev_major);
     for (idx, (exp, &(act_off, act_size))) in expected.iter().zip(actual.iter()).enumerate() {
         if act_size != exp.size_bytes {
             return Err(CudaError::kernel_artifact(
@@ -2828,13 +2915,37 @@ fn check_param_abi_match(
                 "kernel parameter byte width mismatch detected by cuFuncGetParamInfo",
             ));
         }
-        if exp.require_align > 1 && !act_off.is_multiple_of(exp.require_align) {
-            return Err(CudaError::kernel_artifact(
-                format!("{subject}.param[{idx}].offset"),
-                format!("aligned to {} bytes", exp.require_align),
-                format!("offset {act_off}"),
-                "kernel parameter alignment mismatch detected by cuFuncGetParamInfo",
-            ));
+        if exp.require_align > 1 {
+            match cbank_base {
+                Some(base) => {
+                    let cbank_off = base.saturating_add(act_off);
+                    if !cbank_off.is_multiple_of(exp.require_align) {
+                        return Err(CudaError::kernel_artifact(
+                            format!("{subject}.param[{idx}].offset"),
+                            format!(
+                                "cbank address (0x{base:x} + offset) aligned to {} bytes",
+                                exp.require_align
+                            ),
+                            format!("offset 0x{act_off:x} (cbank 0x{cbank_off:x})"),
+                            "kernel parameter alignment mismatch detected by cuFuncGetParamInfo",
+                        ));
+                    }
+                }
+                None => {
+                    // Parameter cbank bases on every NVIDIA SM are at least 16-byte aligned;
+                    // for unknown future SM generations, verify alignment up to 16 bytes so
+                    // over-aligned descriptors never trigger false-positive rejections.
+                    let guaranteed_align = exp.require_align.min(16);
+                    if !act_off.is_multiple_of(guaranteed_align) {
+                        return Err(CudaError::kernel_artifact(
+                            format!("{subject}.param[{idx}].offset"),
+                            format!("aligned to {guaranteed_align} bytes"),
+                            format!("offset 0x{act_off:x}"),
+                            "kernel parameter alignment mismatch detected by cuFuncGetParamInfo",
+                        ));
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -2878,7 +2989,8 @@ fn resolve_and_verify_kernel_abi(
         found_any = true;
 
         let actual = query_func_param_info(ctx, func, &subject)?;
-        match check_param_abi_match(&subject, expected, &actual) {
+        let (dev_major, _) = ctx.compute_capability();
+        match check_param_abi_match(&subject, expected, &actual, dev_major) {
             Ok(()) => return Ok((func, img_idx)),
             Err(err) => {
                 last_abi_err = Some(err);
@@ -3489,17 +3601,41 @@ mod tests {
             },
         ];
 
-        // Exact match succeeds.
-        assert!(check_param_abi_match("m::k", &expected, &[(0, 8), (8, 4), (64, 128)]).is_ok());
+        // Exact match succeeds on sm_120 (cbank base 0x380, 128-byte aligned).
+        assert!(check_param_abi_match("m::k", &expected, &[(0, 8), (8, 4), (64, 128)], 12).is_ok());
+        // Hopper sm_90 (cbank base 0x210): TensorMap lives at offset 0x70 (0x210 + 0x70 = 0x280).
+        assert!(
+            check_param_abi_match("m::k", &expected, &[(0, 8), (8, 4), (0x70, 128)], 9).is_ok()
+        );
+        // Hopper sm_90 rejects unaligned 128B struct at offset 0x0 or 0x10 (cbank 0x210 / 0x220).
+        let err_hopper_align =
+            check_param_abi_match("m::k", &expected, &[(0, 8), (8, 4), (0x10, 128)], 9)
+                .unwrap_err();
+        assert_eq!(err_hopper_align.category, ErrorCategory::KernelArtifact);
+        assert!(err_hopper_align.subject.contains("param[2]"));
+        // Ampere sm_80 (cbank base 0x160): over-aligned param lives at offset 0x20 (0x180).
+        assert!(
+            check_param_abi_match("m::k", &expected, &[(0, 8), (8, 4), (0x20, 128)], 8).is_ok()
+        );
+        // Future unknown SM falls back to 16-byte cbank alignment without false positives.
+        assert!(
+            check_param_abi_match("m::k", &expected, &[(0, 8), (8, 4), (0x70, 128)], 99).is_ok()
+        );
+        assert_eq!(
+            check_param_abi_match("m::k", &expected, &[(0, 8), (8, 4), (0x18, 128)], 99)
+                .unwrap_err()
+                .category,
+            ErrorCategory::KernelArtifact
+        );
 
         // Wrong count fails with KernelArtifact.
-        let err_cnt = check_param_abi_match("m::k", &expected, &[(0, 8), (8, 4)]).unwrap_err();
+        let err_cnt = check_param_abi_match("m::k", &expected, &[(0, 8), (8, 4)], 12).unwrap_err();
         assert_eq!(err_cnt.category, ErrorCategory::KernelArtifact);
         assert!(err_cnt.to_string().contains("3 parameters"));
 
         // Wrong scalar width (8 bytes instead of 4 bytes) fails naming param[1].
         let err_width =
-            check_param_abi_match("m::k", &expected, &[(0, 8), (8, 8), (64, 128)]).unwrap_err();
+            check_param_abi_match("m::k", &expected, &[(0, 8), (8, 8), (64, 128)], 12).unwrap_err();
         assert_eq!(err_width.category, ErrorCategory::KernelArtifact);
         assert!(err_width.subject.contains("param[1]"));
         assert!(err_width.expected.contains("4 bytes"));
@@ -3507,13 +3643,13 @@ mod tests {
 
         // Misaligned 4-byte scalar offset (offset 9) fails naming param[1].
         let err_scalar_align =
-            check_param_abi_match("m::k", &expected, &[(0, 8), (9, 4), (64, 128)]).unwrap_err();
+            check_param_abi_match("m::k", &expected, &[(0, 8), (9, 4), (64, 128)], 12).unwrap_err();
         assert_eq!(err_scalar_align.category, ErrorCategory::KernelArtifact);
         assert!(err_scalar_align.subject.contains("param[1]"));
 
-        // Misaligned TensorMap offset (16 instead of 64-byte aligned) fails naming param[2].
+        // Misaligned TensorMap offset (16 instead of 64-byte aligned on sm_120) fails naming param[2].
         let err_align =
-            check_param_abi_match("m::k", &expected, &[(0, 8), (8, 4), (16, 128)]).unwrap_err();
+            check_param_abi_match("m::k", &expected, &[(0, 8), (8, 4), (16, 128)], 12).unwrap_err();
         assert_eq!(err_align.category, ErrorCategory::KernelArtifact);
         assert!(err_align.subject.contains("param[2]"));
     }
@@ -3577,14 +3713,22 @@ mod tests {
         assert_eq!(expected[0].size_bytes, 192);
         assert_eq!(expected[0].require_align, 64);
 
-        // 16-byte offset must be rejected while 64-byte aligned offset succeeds.
+        // 16-byte offset must be rejected on sm_120 while 64-byte aligned (sm_120) and 0x70
+        // (Hopper sm_90, cbank 0x210 + 0x70 = 0x280) offsets succeed.
         assert_eq!(
-            check_param_abi_match("m0::k_tm", &expected, &[(16, 192)])
+            check_param_abi_match("m0::k_tm", &expected, &[(16, 192)], 12)
                 .unwrap_err()
                 .category,
             ErrorCategory::KernelArtifact
         );
-        assert!(check_param_abi_match("m0::k_tm", &expected, &[(64, 192)]).is_ok());
+        assert!(check_param_abi_match("m0::k_tm", &expected, &[(64, 192)], 12).is_ok());
+        assert!(check_param_abi_match("m0::k_tm", &expected, &[(0x70, 192)], 9).is_ok());
+        assert_eq!(
+            check_param_abi_match("m0::k_tm", &expected, &[(0, 192)], 9)
+                .unwrap_err()
+                .category,
+            ErrorCategory::KernelArtifact
+        );
 
         // Host packed storage is guaranteed 128-byte aligned and preserves bytes across slot boundaries.
         let mut pack_buf = AlignedPackBuf::new(192);
@@ -3601,5 +3745,15 @@ mod tests {
         );
         assert_eq!(pack_buf.slots[0].0[64..128], tm_bytes[0..64]);
         assert_eq!(pack_buf.slots[1].0[0..64], tm_bytes[64..128]);
+    }
+
+    #[test]
+    fn engine_and_resident_resources_satisfy_thread_transfer_bounds() {
+        fn assert_send<T: Send>() {}
+        fn assert_send_sync<T: Send + Sync>() {}
+
+        assert_send::<Engine>();
+        assert_send_sync::<ResidentResources>();
+        assert_send_sync::<PendingStep>();
     }
 }

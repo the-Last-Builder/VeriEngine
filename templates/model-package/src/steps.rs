@@ -88,6 +88,7 @@ pub fn build_toy_step_graph(cfg: &ToyModelConfig, kernels: &ToyKernelBundle) -> 
     let mut builder = StepBuilder::new()
         .var("tokens", cfg.max_batch_tokens)
         .var("seqs", cfg.max_batch_seqs)
+        .topology_group("tp", 1)
         // Step inputs (annotated with semantic InputRoles for model-agnostic ProjectedDriver).
         .buffer(
             BUF_TOK_IN,

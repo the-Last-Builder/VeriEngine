@@ -34,7 +34,8 @@ impl Default for ToyModelConfig {
 impl ToyModelConfig {
     /// Maximum pages required per sequence to hold `max_context_tokens`.
     pub fn max_pages_per_seq(&self) -> u32 {
-        (self.max_context_tokens as u32).div_ceil(self.tokens_per_page)
+        let max_ctx = u32::try_from(self.max_context_tokens).unwrap_or(u32::MAX);
+        max_ctx.div_ceil(self.tokens_per_page.max(1))
     }
 
     /// Validates configuration invariants required by the Toy `StepGraph` and kernels.
@@ -51,8 +52,8 @@ impl ToyModelConfig {
         if self.tokens_per_page == 0 {
             return Err("tokens_per_page must be >= 1".to_owned());
         }
-        if self.max_context_tokens == 0 {
-            return Err("max_context_tokens must be >= 1".to_owned());
+        if self.max_context_tokens == 0 || u32::try_from(self.max_context_tokens).is_err() {
+            return Err("max_context_tokens must be in 1..=u32::MAX".to_owned());
         }
         if self.max_batch_tokens == 0 || self.max_batch_seqs == 0 {
             return Err("max_batch_tokens and max_batch_seqs must be >= 1".to_owned());

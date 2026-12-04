@@ -14,13 +14,15 @@ use makos_cuda::{
     SafetensorsDir, StatePoolCapacity, Tensors, scan_peer_sass_forbidden, sha256_hex,
     write_safetensors,
 };
-use makos_pool::CopyPlan;
+use makos_pool::{CopyPlan, KeyNamespace, PrefixHasher, StateSpec, layout_fingerprint};
 use makos_step::{
     BatchRole, BufferDecl, BufferKind, CallArg, CallDecl, DType, ErrorCategory, ExternOp,
     InputRole, LaunchArg, LaunchDecl, LaunchTarget, ModuleDecl, ModuleKind, OpDecl, OpImpl,
     OpParam, OutputRole, PackField, PackStruct, ParamAccess, ParamKind, ProgramDecl, ProgramKind,
-    ScalarExpr, StateDecl, StateKind, StepBuilder, WeightBind, WhenRange,
+    ScalarExpr, ShardAxis, StateDecl, StateKind, StepBuilder, SwizzleMode, TensorMapBase,
+    TensorMapDecl, WeightBind, WeightShard, WhenRange,
 };
+use vericache::{CpuOnlyRuntime, DefaultPolicy, NoTransport, StorageConfig, VeriCache};
 
 const TEST_KERNELS_CU: &str = r#"
 #include <stdint.h>
@@ -84,6 +86,19 @@ extern "C" __global__ void copy_scale_f32(
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
         dst[i] = src[i] * factor;
+    }
+}
+
+extern "C" __global__ void smem_probe_f32(
+    const float* in_x,
+    float* out_y,
+    uint32_t smem_floats
+) {
+    extern __shared__ float smem[];
+    if (threadIdx.x == 0) {
+        smem[0] = in_x[0];
+        smem[smem_floats - 1] = in_x[0] + 1.0f;
+        out_y[0] = smem[0] + smem[smem_floats - 1];
     }
 }
 "#;
@@ -1681,6 +1696,1003 @@ fn derive_per_call_source_liveness_pinned_zero_init_var_handles_and_cuobjdump_sa
     for (i, &v) in w2_got.iter().enumerate() {
         let expected = (12.0 + (i as f32) * 0.5) * 2.0;
         assert!((v - expected).abs() < 1e-5);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn extended_smem_max_sharded_5mib_double_buf_engine_send_and_pending_limit_no_mutation() {
+    let ctx = CudaContext::new(0).expect("GPU 0 must be available for gpu_runtime tests");
+    let target_sm = ctx.sm_tag();
+    let dir = work_dir("hardening_core");
+    let (cubin_path, cubin_sha, _, _) = compile_cubin_and_fatbin(&dir, &target_sm);
+
+    // 1. Create a 5 MiB (1,310,720 f32) checkpoint weight (> DEFAULT_STAGING_CHUNK_BYTES = 4 MiB)
+    //    to exercise multi-window double-buffered H2D slot flipping + parallel pread + single-GPU
+    //    WeightShard (`topology.groups["tp"] = 1` with `RankAssignment::single_gpu()`).
+    let big_elems = 5 * 1024 * 1024 / 4; // 1_310_720 f32s = 5 MiB
+    let big_bytes = (big_elems * 4) as u64;
+    let big_vals: Vec<f32> = (0..big_elems)
+        .map(|i| ((i % 97) as f32) * 0.125 - 6.0)
+        .collect();
+    let st_path = dir.join("big.safetensors");
+    let mut st_map = BTreeMap::new();
+    st_map.insert(
+        "big.w".to_owned(),
+        (
+            DType::F32,
+            vec![1024, (big_elems / 1024) as u64],
+            f32_to_bytes(&big_vals),
+        ),
+    );
+    write_safetensors(&st_path, &st_map).unwrap();
+    let store = SafetensorsDir::open(&st_path).unwrap();
+
+    // Two ops targeting the SAME `CUfunction` (`smem_probe_f32`): `op_a_64k` (64 KiB) is visited
+    // BEFORE `op_z_52k` (52 KiB) in alphabetical BTreeMap order; max aggregation must preserve 64 KiB.
+    let build_graph = |tp_size: u32| {
+        let make_smem_op = |smem_bytes: u64| OpDecl {
+            params: vec![
+                OpParam {
+                    name: "x".to_owned(),
+                    kind: ParamKind::Buffer { dtype: DType::F32 },
+                    access: ParamAccess::In,
+                },
+                OpParam {
+                    name: "y".to_owned(),
+                    kind: ParamKind::Buffer { dtype: DType::F32 },
+                    access: ParamAccess::Out,
+                },
+            ],
+            implementation: OpImpl {
+                scratch: BTreeMap::new(),
+                launches: vec![LaunchDecl {
+                    target: LaunchTarget::Kernel {
+                        module: "m0".to_owned(),
+                        entry: "smem_probe_f32".to_owned(),
+                    },
+                    grid: [
+                        ScalarExpr::constant(1),
+                        ScalarExpr::constant(1),
+                        ScalarExpr::constant(1),
+                    ],
+                    block: [32, 1, 1],
+                    shared_mem: ScalarExpr::constant(smem_bytes),
+                    cluster: None,
+                    pdl: false,
+                    when: None,
+                    args: vec![
+                        LaunchArg::Param {
+                            name: "x".to_owned(),
+                            byte_offset: ScalarExpr::constant(0),
+                        },
+                        LaunchArg::Param {
+                            name: "y".to_owned(),
+                            byte_offset: ScalarExpr::constant(0),
+                        },
+                        LaunchArg::scalar_u32(ScalarExpr::constant(smem_bytes / 4)),
+                    ],
+                }],
+            },
+        };
+
+        StepBuilder::new()
+            .var("n", 1)
+            .topology_group("tp", tp_size)
+            .buffer(
+                "in_x",
+                BufferDecl {
+                    kind: BufferKind::Input { fill: None },
+                    dtype: DType::F32,
+                    size_bytes: ScalarExpr::constant(4),
+                    export: false,
+                },
+            )
+            .buffer(
+                "w_big",
+                BufferDecl {
+                    kind: BufferKind::Weight {
+                        bind: Some(WeightBind::Tensor {
+                            source_name: "big.w".to_owned(),
+                            shard: Some(WeightShard {
+                                group: "tp".to_owned(),
+                                axis: ShardAxis::Row,
+                            }),
+                        }),
+                    },
+                    dtype: DType::F32,
+                    size_bytes: ScalarExpr::constant(big_bytes / u64::from(tp_size)),
+                    export: false,
+                },
+            )
+            .buffer(
+                "out_a",
+                BufferDecl {
+                    kind: BufferKind::Output {
+                        role: Some(OutputRole::Logits),
+                    },
+                    dtype: DType::F32,
+                    size_bytes: ScalarExpr::constant(4),
+                    export: false,
+                },
+            )
+            .buffer(
+                "out_z",
+                BufferDecl {
+                    kind: BufferKind::Output { role: None },
+                    dtype: DType::F32,
+                    size_bytes: ScalarExpr::constant(4),
+                    export: false,
+                },
+            )
+            .module(
+                "m0",
+                ModuleDecl {
+                    sha256: cubin_sha.clone(),
+                    source: cubin_path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                    kind: ModuleKind::Cubin,
+                    target_sm: target_sm.clone(),
+                },
+            )
+            .op("op_a_64k", make_smem_op(64 * 1024))
+            .op("op_z_52k", make_smem_op(52 * 1024))
+            .program(
+                "run",
+                ProgramDecl {
+                    kind: ProgramKind::Step {
+                        graph_capture: true,
+                        batch_role: Some(BatchRole {
+                            tokens_var: "n".to_owned(),
+                            seqs_var: None,
+                        }),
+                    },
+                    calls: vec![
+                        CallDecl {
+                            op: "op_a_64k".to_owned(),
+                            args: BTreeMap::from([
+                                (
+                                    "x".to_owned(),
+                                    CallArg::Buffer {
+                                        name: "in_x".to_owned(),
+                                        byte_offset: ScalarExpr::constant(0),
+                                    },
+                                ),
+                                (
+                                    "y".to_owned(),
+                                    CallArg::Buffer {
+                                        name: "out_a".to_owned(),
+                                        byte_offset: ScalarExpr::constant(0),
+                                    },
+                                ),
+                            ]),
+                            lane: 0,
+                            after: vec![],
+                        },
+                        CallDecl {
+                            op: "op_z_52k".to_owned(),
+                            args: BTreeMap::from([
+                                (
+                                    "x".to_owned(),
+                                    CallArg::Buffer {
+                                        name: "in_x".to_owned(),
+                                        byte_offset: ScalarExpr::constant(0),
+                                    },
+                                ),
+                                (
+                                    "y".to_owned(),
+                                    CallArg::Buffer {
+                                        name: "out_z".to_owned(),
+                                        byte_offset: ScalarExpr::constant(0),
+                                    },
+                                ),
+                            ]),
+                            lane: 0,
+                            after: vec![],
+                        },
+                    ],
+                },
+            )
+            .verify()
+            .expect("smem + sharded weight graph must verify")
+    };
+
+    // Multi-GPU topology (`tp = 2`) with `RankAssignment::single_gpu()` MUST fail cleanly.
+    let err_tp2 = Engine::load(
+        ctx.clone(),
+        build_graph(2),
+        &StatePoolCapacity::default(),
+        &store,
+        EngineConfig {
+            artifact_roots: vec![dir.clone()],
+            ranks: RankAssignment::single_gpu(),
+            eager_mode: false,
+        },
+    )
+    .err()
+    .expect("tp=2 graph with single_gpu() ranks must be rejected");
+    assert_eq!(err_tp2.category, ErrorCategory::CallerApi);
+
+    // Single-GPU topology (`tp = 1`) with `RankAssignment::single_gpu()` loads the 5 MiB weight cleanly.
+    let mut eng = Engine::load(
+        ctx,
+        build_graph(1),
+        &StatePoolCapacity::default(),
+        &store,
+        EngineConfig {
+            artifact_roots: vec![dir.clone()],
+            ranks: RankAssignment::single_gpu(),
+            eager_mode: false,
+        },
+    )
+    .expect("tp=1 sharded 5 MiB weight + 64 KiB/52 KiB smem graph must load");
+    assert_eq!(store.bytes_read_from_disk(), big_bytes);
+
+    // Spot-check first, middle (past 4 MiB boundary), and last floats of the 5 MiB resident weight.
+    let w_buf = &eng.resident().weight("w_big").unwrap().buffer;
+    for idx in [0usize, 1_048_576, big_elems - 1] {
+        let mut raw = [0u8; 4];
+        w_buf.copy_to_host(idx * 4, &mut raw).unwrap();
+        assert_eq!(f32::from_le_bytes(raw), big_vals[idx]);
+    }
+
+    // 2. Move `Engine` onto a dedicated worker thread (`Engine: Send`) and run BOTH 64 KiB and
+    //    52 KiB shared-memory ops on the same `CUfunction`, then test 256-PendingStep rejection
+    //    atomicity (the 257th call must NOT mutate GPU output!).
+    let (out_a_val, out_z_val, post_reject_val) = std::thread::spawn(move || {
+        let prog = eng.program_handle("run").unwrap();
+        let in_h = eng.buffer_handle("in_x").unwrap();
+        let out_a_h = eng.buffer_handle("out_a").unwrap();
+        let out_z_h = eng.buffer_handle("out_z").unwrap();
+
+        eng.stage_input_handle(in_h, &10.0f32.to_le_bytes())
+            .unwrap();
+        let p = eng.enqueue_handles(prog, &[]).unwrap();
+        eng.synchronize(p).unwrap();
+
+        let mut buf_a = [0u8; 4];
+        let mut buf_z = [0u8; 4];
+        eng.read_output_handle(out_a_h, &mut buf_a).unwrap();
+        eng.read_output_handle(out_z_h, &mut buf_z).unwrap();
+
+        // Hold 256 live PendingStep handles producing output `21.0` (10 + 11).
+        let mut inflight = Vec::with_capacity(256);
+        for _ in 0..256 {
+            inflight.push(eng.enqueue_handles(prog, &[]).unwrap());
+        }
+        // Stage a distinct input `999.0` and attempt a 257th enqueue -> MUST reject BEFORE launch!
+        eng.stage_input_handle(in_h, &999.0f32.to_le_bytes())
+            .unwrap();
+        let limit_err = eng
+            .enqueue_handles(prog, &[])
+            .err()
+            .expect("257th live PendingStep must fail with CallerApi");
+        assert_eq!(limit_err.category, ErrorCategory::CallerApi);
+
+        for pending in inflight {
+            eng.synchronize(pending).unwrap();
+        }
+        let mut after_buf = [0u8; 4];
+        eng.read_output_handle(out_a_h, &mut after_buf).unwrap();
+
+        (
+            f32::from_le_bytes(buf_a),
+            f32::from_le_bytes(buf_z),
+            f32::from_le_bytes(after_buf),
+        )
+    })
+    .join()
+    .expect("worker thread executing moved Engine must succeed");
+
+    assert!((out_a_val - 21.0).abs() < 1e-6);
+    assert!((out_z_val - 21.0).abs() < 1e-6);
+    assert!(
+        (post_reject_val - 21.0).abs() < 1e-6,
+        "rejected 257th enqueue must not have launched GPU work (got {post_reject_val})"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tma_pdl_cluster_peer_sass_rejection_weight_once_refresh_and_multiframe_vericache() {
+    let ctx = CudaContext::new(0).expect("GPU 0 must be available for gpu_runtime tests");
+    let (major, _) = ctx.compute_capability();
+    let target_sm = ctx.sm_tag();
+    let dir = work_dir("advanced_gpu_paths");
+
+    // 1. Multi-TU `.nv_fatbin` (.so compiled from 2 separate .cu files) + weight-dependent `Once`
+    //    refresh + multi-frame VeriCache GPU chunking (`page_bytes = 8192`, `frame_size = 4096` ->
+    //    2 chunks/page) + TMA / PDL / cluster on sm_90+ GPUs.
+    let tu1_cu = dir.join("tu1.cu");
+    let tu2_cu = dir.join("tu2.cu");
+    let multi_so = dir.join("libmulti_tu.so");
+    fs::write(
+        &tu1_cu,
+        r#"
+#include <cuda.h>
+#include <stdint.h>
+
+extern "C" __global__ void tma_pdl_probe(
+    const __grid_constant__ CUtensorMap tm,
+    const float* w_once,
+    float* out_y
+) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        out_y[0] = w_once[0] + (float)sizeof(tm);
+    }
+}
+
+extern "C" __global__ void basic_probe(
+    const float* w_bound,
+    const float* w_once,
+    float* out_y
+) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        out_y[0] = w_once[0] + w_bound[0];
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &tu2_cu,
+        r#"
+#include <stdint.h>
+
+extern "C" __global__ void once_from_weight(
+    const float* w_bound,
+    float* c_table
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < 16) {
+        c_table[i] = w_bound[i] * 3.0f + 1.0f;
+    }
+}
+
+extern "C" __global__ void fill_big_page_u32(
+    uint32_t* kv_state,
+    const uint32_t* page_id_in,
+    uint32_t words_per_page
+) {
+    uint32_t pid = page_id_in[0];
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < words_per_page) {
+        kv_state[pid * words_per_page + i] = (pid + 1u) * 10000u + i;
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let arch_flag = format!("-arch={target_sm}");
+    let out_so = Command::new("nvcc")
+        .args(["-shared", "-Xcompiler", "-fPIC", &arch_flag, "-o"])
+        .arg(&multi_so)
+        .arg(&tu1_cu)
+        .arg(&tu2_cu)
+        .output()
+        .expect("nvcc must compile multi-TU .so");
+    assert!(
+        out_so.status.success(),
+        "nvcc multi-TU failed:\n{}",
+        String::from_utf8_lossy(&out_so.stderr)
+    );
+    let so_sha = sha256_hex(&fs::read(&multi_so).unwrap());
+
+    // Initial bound weight `w.base` = [2.0; 16] (64 bytes, 16-byte aligned for 2D TMA 4x4 f32).
+    let mut dev_t = DeviceTensors::new(ctx.clone());
+    dev_t
+        .insert_from_host("w.base", DType::F32, vec![4, 4], &f32_to_bytes(&[2.0; 16]))
+        .unwrap();
+
+    let use_sm90 = major >= 9;
+    let (probe_entry, probe_cluster, probe_pdl, probe_args) = if use_sm90 {
+        (
+            "tma_pdl_probe",
+            Some([1, 1, 1]),
+            true,
+            vec![
+                LaunchArg::TensorMap(TensorMapDecl {
+                    base: TensorMapBase::Param("w".to_owned()),
+                    dtype: DType::F32,
+                    dims: vec![4, 4],
+                    box_dims: vec![4, 4],
+                    strides: vec![16],
+                    swizzle: SwizzleMode::None,
+                }),
+                LaunchArg::Param {
+                    name: "c".to_owned(),
+                    byte_offset: ScalarExpr::constant(0),
+                },
+                LaunchArg::Param {
+                    name: "y".to_owned(),
+                    byte_offset: ScalarExpr::constant(0),
+                },
+            ],
+        )
+    } else {
+        (
+            "basic_probe",
+            None,
+            false,
+            vec![
+                LaunchArg::Param {
+                    name: "w".to_owned(),
+                    byte_offset: ScalarExpr::constant(0),
+                },
+                LaunchArg::Param {
+                    name: "c".to_owned(),
+                    byte_offset: ScalarExpr::constant(0),
+                },
+                LaunchArg::Param {
+                    name: "y".to_owned(),
+                    byte_offset: ScalarExpr::constant(0),
+                },
+            ],
+        )
+    };
+
+    let verified = StepBuilder::new()
+        .var("n", 1)
+        .buffer(
+            "page_id",
+            BufferDecl {
+                kind: BufferKind::Input {
+                    fill: Some(InputRole::PageTable {
+                        state: "big_kv".to_owned(),
+                    }),
+                },
+                dtype: DType::U32,
+                size_bytes: ScalarExpr::constant(4),
+                export: false,
+            },
+        )
+        .buffer(
+            "w_base",
+            BufferDecl {
+                kind: BufferKind::Weight {
+                    bind: Some(WeightBind::Tensor {
+                        source_name: "w.base".to_owned(),
+                        shard: None,
+                    }),
+                },
+                dtype: DType::F32,
+                size_bytes: ScalarExpr::constant(64),
+                export: false,
+            },
+        )
+        .buffer(
+            "c_from_w",
+            BufferDecl {
+                kind: BufferKind::Carry,
+                dtype: DType::F32,
+                size_bytes: ScalarExpr::constant(64),
+                export: false,
+            },
+        )
+        .buffer(
+            "out_y",
+            BufferDecl {
+                kind: BufferKind::Output {
+                    role: Some(OutputRole::Logits),
+                },
+                dtype: DType::F32,
+                size_bytes: ScalarExpr::constant(4),
+                export: false,
+            },
+        )
+        .state(
+            "big_kv",
+            StateDecl {
+                // 8192 bytes per page (= 2 x 4096 VeriCache frames -> multi-chunk GPU hydration!).
+                kind: StateKind::Paged {
+                    bytes_per_token: 1024,
+                    tokens_per_page: 8,
+                },
+                export: false,
+                shard: None,
+            },
+        )
+        .module(
+            "m_multi",
+            ModuleDecl {
+                sha256: so_sha,
+                source: multi_so.file_name().unwrap().to_string_lossy().into_owned(),
+                kind: ModuleKind::NvFatbin,
+                target_sm: target_sm.clone(),
+            },
+        )
+        .op(
+            "once_init",
+            OpDecl {
+                params: vec![
+                    OpParam {
+                        name: "w".to_owned(),
+                        kind: ParamKind::Buffer { dtype: DType::F32 },
+                        access: ParamAccess::In,
+                    },
+                    OpParam {
+                        name: "c".to_owned(),
+                        kind: ParamKind::Buffer { dtype: DType::F32 },
+                        access: ParamAccess::Out,
+                    },
+                ],
+                implementation: OpImpl {
+                    scratch: BTreeMap::new(),
+                    launches: vec![LaunchDecl {
+                        target: LaunchTarget::Kernel {
+                            module: "m_multi".to_owned(),
+                            entry: "once_from_weight".to_owned(),
+                        },
+                        grid: [
+                            ScalarExpr::constant(1),
+                            ScalarExpr::constant(1),
+                            ScalarExpr::constant(1),
+                        ],
+                        block: [32, 1, 1],
+                        shared_mem: ScalarExpr::constant(0),
+                        cluster: None,
+                        pdl: false,
+                        when: None,
+                        args: vec![
+                            LaunchArg::Param {
+                                name: "w".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                            LaunchArg::Param {
+                                name: "c".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                        ],
+                    }],
+                },
+            },
+        )
+        .op(
+            "tma_probe",
+            OpDecl {
+                params: vec![
+                    OpParam {
+                        name: "w".to_owned(),
+                        kind: ParamKind::Buffer { dtype: DType::F32 },
+                        access: ParamAccess::In,
+                    },
+                    OpParam {
+                        name: "c".to_owned(),
+                        kind: ParamKind::Buffer { dtype: DType::F32 },
+                        access: ParamAccess::In,
+                    },
+                    OpParam {
+                        name: "y".to_owned(),
+                        kind: ParamKind::Buffer { dtype: DType::F32 },
+                        access: ParamAccess::Out,
+                    },
+                ],
+                implementation: OpImpl {
+                    scratch: BTreeMap::new(),
+                    launches: vec![LaunchDecl {
+                        target: LaunchTarget::Kernel {
+                            module: "m_multi".to_owned(),
+                            entry: probe_entry.to_owned(),
+                        },
+                        grid: [
+                            ScalarExpr::constant(1),
+                            ScalarExpr::constant(1),
+                            ScalarExpr::constant(1),
+                        ],
+                        block: [32, 1, 1],
+                        shared_mem: ScalarExpr::constant(0),
+                        cluster: probe_cluster,
+                        pdl: probe_pdl,
+                        when: None,
+                        args: probe_args,
+                    }],
+                },
+            },
+        )
+        .op(
+            "fill_big_kv",
+            OpDecl {
+                params: vec![
+                    OpParam {
+                        name: "st".to_owned(),
+                        kind: ParamKind::State,
+                        access: ParamAccess::InOut,
+                    },
+                    OpParam {
+                        name: "pid".to_owned(),
+                        kind: ParamKind::Buffer { dtype: DType::U32 },
+                        access: ParamAccess::In,
+                    },
+                ],
+                implementation: OpImpl {
+                    scratch: BTreeMap::new(),
+                    launches: vec![LaunchDecl {
+                        target: LaunchTarget::Kernel {
+                            module: "m_multi".to_owned(),
+                            entry: "fill_big_page_u32".to_owned(),
+                        },
+                        grid: [
+                            ScalarExpr::constant(16),
+                            ScalarExpr::constant(1),
+                            ScalarExpr::constant(1),
+                        ],
+                        block: [128, 1, 1],
+                        shared_mem: ScalarExpr::constant(0),
+                        cluster: None,
+                        pdl: false,
+                        when: None,
+                        args: vec![
+                            LaunchArg::Param {
+                                name: "st".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                            LaunchArg::Param {
+                                name: "pid".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                            LaunchArg::scalar_u32(ScalarExpr::constant(2048)),
+                        ],
+                    }],
+                },
+            },
+        )
+        .program(
+            "init_once",
+            ProgramDecl {
+                kind: ProgramKind::Once,
+                calls: vec![CallDecl {
+                    op: "once_init".to_owned(),
+                    args: BTreeMap::from([
+                        (
+                            "w".to_owned(),
+                            CallArg::Buffer {
+                                name: "w_base".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                        ),
+                        (
+                            "c".to_owned(),
+                            CallArg::Buffer {
+                                name: "c_from_w".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                        ),
+                    ]),
+                    lane: 0,
+                    after: vec![],
+                }],
+            },
+        )
+        .program(
+            "step_tma",
+            ProgramDecl {
+                kind: ProgramKind::Step {
+                    graph_capture: true,
+                    batch_role: Some(BatchRole {
+                        tokens_var: "n".to_owned(),
+                        seqs_var: None,
+                    }),
+                },
+                calls: vec![
+                    CallDecl {
+                        op: "tma_probe".to_owned(),
+                        args: BTreeMap::from([
+                            (
+                                "w".to_owned(),
+                                CallArg::Buffer {
+                                    name: "w_base".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
+                                },
+                            ),
+                            (
+                                "c".to_owned(),
+                                CallArg::Buffer {
+                                    name: "c_from_w".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
+                                },
+                            ),
+                            (
+                                "y".to_owned(),
+                                CallArg::Buffer {
+                                    name: "out_y".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
+                                },
+                            ),
+                        ]),
+                        lane: 0,
+                        after: vec![],
+                    },
+                    CallDecl {
+                        op: "fill_big_kv".to_owned(),
+                        args: BTreeMap::from([
+                            (
+                                "st".to_owned(),
+                                CallArg::State {
+                                    name: "big_kv".to_owned(),
+                                },
+                            ),
+                            (
+                                "pid".to_owned(),
+                                CallArg::Buffer {
+                                    name: "page_id".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
+                                },
+                            ),
+                        ]),
+                        lane: 0,
+                        after: vec![],
+                    },
+                ],
+            },
+        )
+        .verify()
+        .expect("multi-TU TMA/PDL/cluster + Once graph must verify");
+
+    let mut eng = Engine::load(
+        ctx.clone(),
+        verified,
+        &StatePoolCapacity::new(4, 0),
+        &dev_t,
+        EngineConfig {
+            artifact_roots: vec![dir.clone()],
+            ranks: RankAssignment::single_gpu(),
+            eager_mode: false,
+        },
+    )
+    .expect("load multi-TU engine");
+
+    assert!(eng.resident().has_weight_dependent_once());
+    eng.stage_input("page_id", &0u32.to_le_bytes()).unwrap();
+    let prog = eng.program_handle("step_tma").unwrap();
+    let p = eng.enqueue_handles(prog, &[]).unwrap();
+    eng.synchronize(p).unwrap();
+    let mut y_bytes = [0u8; 4];
+    eng.read_output("out_y", &mut y_bytes).unwrap();
+    let expected_first = if use_sm90 { 7.0 + 128.0 } else { 7.0 + 2.0 };
+    assert!((f32::from_le_bytes(y_bytes) - expected_first).abs() < 1e-6);
+
+    // Direct resident refresh must refuse graphs with weight-dependent `Once`, while
+    // `Engine::refresh_weights_in_place` updates BOTH `w_base` and `c_from_w` in place!
+    let mut updated = DeviceTensors::new(ctx.clone());
+    updated
+        .insert_from_host("w.base", DType::F32, vec![4, 4], &f32_to_bytes(&[5.0; 16]))
+        .unwrap();
+    assert_eq!(
+        eng.resident()
+            .refresh_weights_in_place(&updated, &RankAssignment::single_gpu())
+            .expect_err("resident refresh must refuse weight-dependent Once")
+            .category,
+        ErrorCategory::CallerApi
+    );
+    eng.refresh_weights_in_place(&updated, &RankAssignment::single_gpu())
+        .expect("Engine::refresh_weights_in_place must re-run weight-dependent Once");
+    let p2 = eng.enqueue_handles(prog, &[]).unwrap();
+    eng.synchronize(p2).unwrap();
+    eng.read_output("out_y", &mut y_bytes).unwrap();
+    let expected_second = if use_sm90 { 16.0 + 128.0 } else { 16.0 + 5.0 };
+    assert!((f32::from_le_bytes(y_bytes) - expected_second).abs() < 1e-6);
+
+    // Multi-frame GPU VeriCache roundtrip: 8192-byte page split across 2 x 4096-byte frames!
+    let orig_page0 = eng
+        .resident()
+        .state("big_kv")
+        .unwrap()
+        .read_page_to_host(0)
+        .unwrap();
+    assert_eq!(orig_page0.len(), 8192);
+    let orig_sha = sha256_hex(&orig_page0);
+    let specs = vec![StateSpec::Paged {
+        name: "big_kv".to_owned(),
+        bytes_per_token: 1024,
+        tokens_per_page: 8,
+    }];
+    let fp = layout_fingerprint(&specs, "multi-frame-gpu-test").unwrap();
+    let ns = KeyNamespace::new("tenant-mf", fp).unwrap();
+    let keys = ns
+        .chunk_keys_for_paged_page("big_kv", PrefixHasher::digest_of(&[1, 2, 3]), 0, 8192, 4096)
+        .unwrap();
+    assert_eq!(keys.len(), 2);
+
+    let resident = eng.resident_arc();
+    VeriCache::<NoTransport, _, _, _, CpuOnlyRuntime>::with_runtime_session(
+        StorageConfig::new(0, 4096, 8),
+        Vec::new(),
+        DefaultPolicy::default(),
+        |cache| {
+            resident
+                .with_pinned_vericache_host_slab(cache, |pinned| {
+                    let published = resident
+                        .publish_pages_to_vericache(pinned, "big_kv", &[0], &keys)
+                        .expect("publish 2-chunk GPU page");
+                    assert_eq!(published, 2);
+                    let hits = resident
+                        .hydrate_pages_from_vericache(pinned, "big_kv", &[2], &keys)
+                        .expect("hydrate 2-chunk GPU page");
+                    assert_eq!(hits.len(), 2);
+                    assert!(hits.iter().all(|h| h.is_some()));
+                    Ok(())
+                })
+                .expect("multi-frame VeriCache pinned roundtrip");
+            Ok(())
+        },
+    )
+    .unwrap();
+    let hydrated_page2 = eng
+        .resident()
+        .state("big_kv")
+        .unwrap()
+        .read_page_to_host(2)
+        .unwrap();
+    assert_eq!(sha256_hex(&hydrated_page2), orig_sha);
+
+    // 2. End-to-end `Engine::load` rejecting a real `nvcc`-compiled `multimem.ld_reduce`
+    //    (`LDGMC`) peer kernel via `cuobjdump -sass` on sm_90+ GPUs!
+    if use_sm90 {
+        let peer_cu = dir.join("peer_bad.cu");
+        let peer_cubin = dir.join("peer_bad.cubin");
+        fs::write(
+            &peer_cu,
+            r#"
+#include <stdint.h>
+extern "C" __global__ void peer_multimem_bad(const uint64_t* peer_tbl, uint32_t* out) {
+    uint32_t v;
+    asm volatile("multimem.ld_reduce.global.add.u32 %0, [%1];" : "=r"(v) : "l"(peer_tbl));
+    *out = v;
+}
+"#,
+        )
+        .unwrap();
+        let sm_accel = format!("{target_sm}a");
+        let out_peer = Command::new("nvcc")
+            .args(["-cubin", &format!("-arch={sm_accel}"), "-o"])
+            .arg(&peer_cubin)
+            .arg(&peer_cu)
+            .output()
+            .expect("nvcc must compile peer_bad.cu");
+        assert!(
+            out_peer.status.success(),
+            "nvcc peer_bad.cu failed:\n{}",
+            String::from_utf8_lossy(&out_peer.stderr)
+        );
+        let peer_sha = sha256_hex(&fs::read(&peer_cubin).unwrap());
+        let peer_graph = StepBuilder::new()
+            .var("n", 1)
+            .topology_group("tp", 1)
+            .buffer(
+                "peer_tbl",
+                BufferDecl {
+                    kind: BufferKind::Peer {
+                        group: "tp".to_owned(),
+                    },
+                    dtype: DType::U64,
+                    size_bytes: ScalarExpr::constant(8),
+                    export: false,
+                },
+            )
+            .buffer(
+                "out_u32",
+                BufferDecl {
+                    kind: BufferKind::Output { role: None },
+                    dtype: DType::U32,
+                    size_bytes: ScalarExpr::constant(4),
+                    export: false,
+                },
+            )
+            .module(
+                "m_peer",
+                ModuleDecl {
+                    sha256: peer_sha,
+                    source: peer_cubin
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                    kind: ModuleKind::Cubin,
+                    target_sm: sm_accel,
+                },
+            )
+            .op(
+                "bad_peer_op",
+                OpDecl {
+                    params: vec![
+                        OpParam {
+                            name: "pt".to_owned(),
+                            kind: ParamKind::Buffer { dtype: DType::U64 },
+                            access: ParamAccess::In,
+                        },
+                        OpParam {
+                            name: "o".to_owned(),
+                            kind: ParamKind::Buffer { dtype: DType::U32 },
+                            access: ParamAccess::Out,
+                        },
+                    ],
+                    implementation: OpImpl {
+                        scratch: BTreeMap::new(),
+                        launches: vec![LaunchDecl {
+                            target: LaunchTarget::Kernel {
+                                module: "m_peer".to_owned(),
+                                entry: "peer_multimem_bad".to_owned(),
+                            },
+                            grid: [
+                                ScalarExpr::constant(1),
+                                ScalarExpr::constant(1),
+                                ScalarExpr::constant(1),
+                            ],
+                            block: [32, 1, 1],
+                            shared_mem: ScalarExpr::constant(0),
+                            cluster: None,
+                            pdl: false,
+                            when: None,
+                            args: vec![
+                                LaunchArg::Param {
+                                    name: "pt".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
+                                },
+                                LaunchArg::Param {
+                                    name: "o".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
+                                },
+                            ],
+                        }],
+                    },
+                },
+            )
+            .program(
+                "run_peer",
+                ProgramDecl {
+                    kind: ProgramKind::Step {
+                        graph_capture: false,
+                        batch_role: Some(BatchRole {
+                            tokens_var: "n".to_owned(),
+                            seqs_var: None,
+                        }),
+                    },
+                    calls: vec![CallDecl {
+                        op: "bad_peer_op".to_owned(),
+                        args: BTreeMap::from([
+                            (
+                                "pt".to_owned(),
+                                CallArg::Buffer {
+                                    name: "peer_tbl".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
+                                },
+                            ),
+                            (
+                                "o".to_owned(),
+                                CallArg::Buffer {
+                                    name: "out_u32".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
+                                },
+                            ),
+                        ]),
+                        lane: 0,
+                        after: vec![],
+                    }],
+                },
+            )
+            .verify()
+            .expect("peer_bad graph verifies statically");
+
+        let peer_err = Engine::load(
+            ctx,
+            peer_graph,
+            &StatePoolCapacity::default(),
+            &dev_t,
+            EngineConfig {
+                artifact_roots: vec![dir.clone()],
+                ranks: RankAssignment::single_gpu(),
+                eager_mode: true,
+            },
+        )
+        .err()
+        .expect("Engine::load must reject real LDGMC peer kernel via cuobjdump -sass");
+        assert_eq!(peer_err.category, ErrorCategory::KernelArtifact);
     }
 
     let _ = fs::remove_dir_all(&dir);

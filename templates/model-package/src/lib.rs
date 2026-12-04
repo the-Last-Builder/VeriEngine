@@ -34,11 +34,6 @@ pub struct ToyModelPackage {
 }
 
 impl ToyModelPackage {
-    /// Creates a new [`ToyModelPackage`] bound to `config` and `kernels`.
-    pub fn new(config: ToyModelConfig, kernels: ToyKernelBundle) -> Self {
-        Self { config, kernels }
-    }
-
     /// Validates `config` and creates a new [`ToyModelPackage`].
     pub fn try_new(config: ToyModelConfig, kernels: ToyKernelBundle) -> Result<Self, String> {
         config.validate()?;

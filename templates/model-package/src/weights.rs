@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use makos_cuda::{CudaError, write_safetensors};
-use makos_step::{DType, WeightBind};
+use makos_step::{DType, ShardAxis, WeightBind, WeightShard};
 
 use crate::config::ToyModelConfig;
 
@@ -91,21 +91,28 @@ impl ToyWeights {
     }
 }
 
-/// Declarative QKV weight binding concatenating `[w_q, w_k, w_v]` along axis 0 at load time.
+/// Declarative group-sharded QKV weight binding concatenating `[w_q, w_k, w_v]` along axis 0.
+///
+/// Uses `WeightShard { group: "tp", axis: ShardAxis::Row }` from day one so single-GPU runs
+/// (`topology.groups["tp"] = 1`, `RankAssignment::single_gpu()`) and multi-GPU TP share one loader.
 pub fn l0_qkv_weight_bind() -> WeightBind {
+    let tp_row = Some(WeightShard {
+        group: "tp".to_owned(),
+        axis: ShardAxis::Row,
+    });
     WeightBind::Concat {
         sources: vec![
             WeightBind::Tensor {
                 source_name: "model.layers.0.attn.w_q.weight".to_owned(),
-                shard: None,
+                shard: tp_row.clone(),
             },
             WeightBind::Tensor {
                 source_name: "model.layers.0.attn.w_k.weight".to_owned(),
-                shard: None,
+                shard: tp_row.clone(),
             },
             WeightBind::Tensor {
                 source_name: "model.layers.0.attn.w_v.weight".to_owned(),
-                shard: None,
+                shard: tp_row,
             },
         ],
         axis: 0,
