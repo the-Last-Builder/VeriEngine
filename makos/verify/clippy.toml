@@ -1,0 +1,8 @@
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "Use BTreeMap for deterministic iteration order across processes." },
+    { path = "std::collections::HashSet", reason = "Use BTreeSet for deterministic iteration order across processes." },
+    { path = "std::collections::hash_map::RandomState", reason = "Avoid non-deterministic hash seeds." },
+    { path = "std::hash::RandomState", reason = "Avoid non-deterministic hash seeds." },
+    { path = "std::time::SystemTime", reason = "Pure host verification logic must consume caller-supplied durations, not wall-clock time." },
+    { path = "std::time::Instant", reason = "Pure host verification logic must consume caller-supplied durations, not wall-clock time." },
+]

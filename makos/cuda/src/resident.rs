@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
-use makos_pool::{CopyPlan, chunk_count, fetch_gpu_pipelined, publish_host_write_batch};
+use makos_pool::{
+    CopyPlan, chunk_count, fetch_gpu_pipelined, probe_local, publish_host_write_batch,
+};
 use makos_step::{
     BufferKind, CallArg, DType, LaunchTarget, ProgramKind, StateDecl, StepGraph, TopologyDecl,
     VerifiedStepGraph, WeightBind,
@@ -15,8 +17,8 @@ use makos_step::{
 use sha2::{Digest, Sha256};
 use vericache::transport::ByteTransport;
 use vericache::{
-    BatchReadSource, CacheError, DeviceRuntime, EvictionPolicy, ObjectKey, PeerRoutingPolicy,
-    ReadHit, TieringPolicy, VeriCache,
+    BatchReadSource, CacheError, DeviceRuntime, EvictionPolicy, HitLocation, ObjectKey,
+    PeerRoutingPolicy, ReadHit, TieringPolicy, VeriCache,
 };
 
 use crate::error::CudaError;
@@ -851,12 +853,25 @@ impl ResidentResources {
         let slot_events = &lane.pipeline_events;
         let cuda_err: RefCell<Option<CudaError>> = RefCell::new(None);
 
+        // Schedule hot local tiers (GPU HBM -> Host DRAM) ahead of colder tiers (NVMe/remote)
+        // so promoting cold NVMe frames into Host DRAM never evicts hot DRAM frames belonging to
+        // the same hydration batch before they are DMA'd (eliminating sequential-scan LRU thrash).
+        let probed = probe_local(cache, keys);
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_by_key(|&idx| match probed.get(idx).copied().flatten() {
+            Some(HitLocation::LocalGpu) => 0u8,
+            Some(HitLocation::LocalDram) => 1u8,
+            Some(HitLocation::LocalNvme) => 2u8,
+            _ => 3u8,
+        });
+        let ordered_keys: Vec<ObjectKey> = order.iter().map(|&i| keys[i]).collect();
+
         let res = fetch_gpu_pipelined(
             cache,
-            keys,
+            &ordered_keys,
             |slot, entries| {
-                for &(key_idx, source) in entries {
-                    let (dst_dev_ptr, copy_len) = spans[key_idx];
+                for &(ord_idx, source) in entries {
+                    let (dst_dev_ptr, copy_len) = spans[order[ord_idx]];
                     let rc = match source {
                         BatchReadSource::PinnedHost(host_addr) => {
                             // SAFETY: `host_addr` is a leased VeriCache Host DRAM frame guaranteed
@@ -916,7 +931,14 @@ impl ResidentResources {
         if let Some(err) = cuda_err.into_inner() {
             return Err(err);
         }
-        res.map_err(CudaError::from)
+        let ordered_hits = res.map_err(CudaError::from)?;
+        let mut restored = vec![None; keys.len()];
+        for (ord_idx, hit) in ordered_hits.into_iter().enumerate() {
+            if let Some(&orig_idx) = order.get(ord_idx) {
+                restored[orig_idx] = hit;
+            }
+        }
+        Ok(restored)
     }
 }
 

@@ -1,0 +1,553 @@
+//! GPU [`makos_verify::SpanDiffSide`] adapter built on `Engine::run_call_range_eager`,
+//! debug buffer/VMM slice I/O, and zero-weight-copy `Engine::load_over`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+
+use makos_contract::{StepBatch, StepInputs};
+use makos_cuda::{
+    CudaContext, Engine, EngineConfig, RankAssignment, SafetensorsDir, StatePoolCapacity, Tensors,
+    VmmStateLayout,
+};
+use makos_pool::{Lease, Pool, PoolConfig, StateSpec};
+use makos_step::VerifiedStepGraph;
+use makos_verify::{ResourceId, SpanDiffSide, VerifyError};
+use serde::{Deserialize, Serialize};
+
+use crate::ModelRuntimeBundle;
+use crate::driver::{map_cuda_err, map_pool_err, pack_page_tables};
+
+/// Load-over resource reuse invariants verified during A→B swap.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpanDiffLoadStats {
+    pub disk_bytes_after_load_a: u64,
+    pub disk_bytes_read_during_swap: u64,
+    pub weight_ptrs_preserved: bool,
+    pub state_ptrs_preserved: bool,
+}
+
+/// GPU implementation of [`SpanDiffSide`] ensuring graphs A and B are never loaded
+/// simultaneously (`Engine::load_over` reuses 100% of resident weights with 0 disk reads).
+pub struct GpuSpanDiffSide<'a> {
+    bundle: &'a ModelRuntimeBundle,
+    store: SafetensorsDir,
+    engine: Engine,
+    _pool: Pool,
+    _lease: Lease,
+    graph_a: VerifiedStepGraph,
+    graph_b: VerifiedStepGraph,
+    staged: StepInputs,
+    active_pages: BTreeMap<String, Vec<u32>>,
+    active_slots: BTreeMap<String, Vec<u32>>,
+    initial_state_bytes: BTreeMap<String, Vec<u8>>,
+    stats: SpanDiffLoadStats,
+}
+
+impl<'a> GpuSpanDiffSide<'a> {
+    /// Initializes a differential replay session on `bundle` comparing `graph_a` vs `graph_b`
+    /// on a concrete target step:
+    /// - When `step_index == 0`: replays the prompt step (`prompt_tokens`) from zeroed state;
+    /// - When `step_index > 0`: runs `prompt_tokens` + `output_prefix[..step_index - 1]` on
+    ///   reference graph A first, snapshots the exact pre-step state, and diffs the single-token
+    ///   step feeding `output_prefix[step_index - 1]`!
+    pub fn new(
+        bundle: &'a ModelRuntimeBundle,
+        graph_a: VerifiedStepGraph,
+        graph_b: VerifiedStepGraph,
+        prompt_tokens: &[u32],
+        output_prefix: &[u32],
+    ) -> Result<Self, VerifyError> {
+        if prompt_tokens.is_empty() {
+            return Err(VerifyError::caller_api(
+                "GpuSpanDiffSide::new.prompt_tokens",
+                "at least 1 prompt token",
+                "0 tokens",
+                "span diff requires a non-empty prompt",
+            ));
+        }
+
+        let specs = bundle.package.state_specs();
+        let caps = bundle.package.capabilities();
+        let mut paged_states = Vec::new();
+        let mut per_seq_states = Vec::new();
+        let mut max_pages_per_seq = 1usize;
+        for spec in &specs {
+            match spec {
+                StateSpec::Paged {
+                    name,
+                    tokens_per_page,
+                    ..
+                } => {
+                    paged_states.push((name.clone(), *tokens_per_page));
+                    max_pages_per_seq = max_pages_per_seq
+                        .max(caps.max_context_tokens.div_ceil(*tokens_per_page as usize));
+                }
+                StateSpec::PerSeq { name, .. } => {
+                    per_seq_states.push(name.clone());
+                }
+                StateSpec::Fixed { .. } => {}
+            }
+        }
+
+        let total_len = prompt_tokens.len().saturating_add(output_prefix.len());
+        if total_len > caps.max_context_tokens {
+            return Err(VerifyError::caller_api(
+                "GpuSpanDiffSide::new.total_len",
+                format!("<= max_context_tokens ({})", caps.max_context_tokens),
+                total_len.to_string(),
+                "target step position exceeds max_context_tokens",
+            ));
+        }
+
+        let pool_cfg = PoolConfig::from_specs(&specs, bundle.kv_pool_pages, bundle.per_seq_slots)
+            .map_err(map_pool_err)?;
+        let pool = Pool::new(pool_cfg).map_err(map_pool_err)?;
+        let (mut lease, plan) = pool.lease(total_len).map_err(map_pool_err)?;
+
+        let ctx = CudaContext::new(bundle.device_ordinal).map_err(map_cuda_err)?;
+        let store = SafetensorsDir::open(&bundle.weights_path).map_err(map_cuda_err)?;
+        let mut engine = Engine::load(
+            ctx,
+            graph_a.clone(),
+            &StatePoolCapacity::new(bundle.kv_pool_pages, bundle.per_seq_slots),
+            &store,
+            EngineConfig {
+                artifact_roots: bundle.artifact_roots.clone(),
+                ranks: RankAssignment::single_gpu(),
+                eager_mode: true,
+            },
+        )
+        .map_err(map_cuda_err)?;
+        let disk_after_a = store.bytes_read_from_disk();
+
+        // Pre-validate `load_over` compatibility before spending time running graph A.
+        engine
+            .resident()
+            .verify_load_over_compatible(&graph_b)
+            .map_err(map_cuda_err)?;
+        engine
+            .resident()
+            .apply_copy_plan(&plan)
+            .map_err(map_cuda_err)?;
+
+        // Build helper to construct batches for this single sequence lease.
+        let make_batch = |l: &Lease, toks: &[u32], start_pos: usize| -> StepBatch {
+            let mut page_tables = BTreeMap::new();
+            for (sname, _) in &paged_states {
+                page_tables.insert(
+                    sname.clone(),
+                    pack_page_tables(&[l.page_table()], max_pages_per_seq),
+                );
+            }
+            let mut slot_ids = BTreeMap::new();
+            if let Some(sid) = l.slot_id() {
+                for sname in &per_seq_states {
+                    slot_ids.insert(sname.clone(), vec![sid]);
+                }
+            }
+            StepBatch {
+                tokens: toks.to_vec(),
+                positions: (start_pos..start_pos + toks.len())
+                    .map(|p| p as u32)
+                    .collect(),
+                token_seq_indices: vec![0; toks.len()],
+                seq_lens: vec![(start_pos + toks.len()) as u32],
+                query_lens: vec![toks.len() as u32],
+                page_tables,
+                slot_ids,
+            }
+        };
+
+        // Determine target step batch. If `output_prefix` is non-empty, warm up all prior tokens
+        // on graph A first so the target step is the single-token generation step at the end!
+        let target_batch = if output_prefix.is_empty() {
+            if prompt_tokens.len() <= bundle.max_batch_tokens {
+                make_batch(&lease, prompt_tokens, 0)
+            } else {
+                // Warm all earlier chunks on graph A and target the final prompt chunk.
+                let chunk_cap = bundle.max_batch_tokens.max(1);
+                let mut pos = 0usize;
+                while pos + chunk_cap < prompt_tokens.len() {
+                    let b = make_batch(&lease, &prompt_tokens[pos..pos + chunk_cap], pos);
+                    run_warmup_step(bundle, &mut engine, &b)?;
+                    lease
+                        .advance_filled(pos + chunk_cap)
+                        .map_err(map_pool_err)?;
+                    pos += chunk_cap;
+                }
+                make_batch(&lease, &prompt_tokens[pos..], pos)
+            }
+        } else {
+            let chunk_cap = bundle.max_batch_tokens.max(1);
+            let mut pos = 0usize;
+            while pos < prompt_tokens.len() {
+                let end = (pos + chunk_cap).min(prompt_tokens.len());
+                let b = make_batch(&lease, &prompt_tokens[pos..end], pos);
+                run_warmup_step(bundle, &mut engine, &b)?;
+                lease.advance_filled(end).map_err(map_pool_err)?;
+                pos = end;
+            }
+            for &prev_tok in &output_prefix[..output_prefix.len() - 1] {
+                let b = make_batch(&lease, &[prev_tok], pos);
+                run_warmup_step(bundle, &mut engine, &b)?;
+                pos += 1;
+                lease.advance_filled(pos).map_err(map_pool_err)?;
+            }
+            let target_tok = output_prefix[output_prefix.len() - 1];
+            make_batch(&lease, &[target_tok], pos)
+        };
+
+        let mut staged = StepInputs::default();
+        let _dispatch = bundle.package.plan_step(&target_batch, &mut staged);
+
+        // Identify exact active pages/slots used by this target step and snapshot their pre-step bytes.
+        let mut active_pages = BTreeMap::new();
+        for (sname, tpp) in &paged_states {
+            let used_pages = total_len.div_ceil(*tpp as usize);
+            let pt = lease.page_table();
+            let mut uniq = BTreeSet::new();
+            let mut list = Vec::new();
+            for &pid in &pt[..used_pages.min(pt.len())] {
+                if uniq.insert(pid) {
+                    list.push(pid);
+                }
+            }
+            active_pages.insert(sname.clone(), list);
+        }
+        let mut active_slots = BTreeMap::new();
+        if let Some(sid) = lease.slot_id() {
+            for sname in &per_seq_states {
+                active_slots.insert(sname.clone(), vec![sid]);
+            }
+        }
+
+        let mut initial_state_bytes = BTreeMap::new();
+        for sname in graph_a.graph().states.keys() {
+            let bytes = read_active_state_bytes(&engine, sname, &active_pages, &active_slots)?;
+            initial_state_bytes.insert(sname.clone(), bytes);
+        }
+
+        Ok(Self {
+            bundle,
+            store,
+            engine,
+            _pool: pool,
+            _lease: lease,
+            graph_a,
+            graph_b,
+            staged,
+            active_pages,
+            active_slots,
+            initial_state_bytes,
+            stats: SpanDiffLoadStats {
+                disk_bytes_after_load_a: disk_after_a,
+                disk_bytes_read_during_swap: 0,
+                weight_ptrs_preserved: true,
+                state_ptrs_preserved: true,
+            },
+        })
+    }
+
+    /// Returns verified zero-weight-copy `load_over` statistics after differential replay.
+    pub fn load_stats(&self) -> &SpanDiffLoadStats {
+        &self.stats
+    }
+
+    fn active_buffer_len(&self, name: &str) -> Result<usize, VerifyError> {
+        let decl = self
+            .engine
+            .active_graph()
+            .buffers
+            .get(name)
+            .ok_or_else(|| {
+                VerifyError::verify(
+                    format!("buffers.{name}"),
+                    "declared buffer in active StepGraph",
+                    name,
+                    "buffer missing in active graph",
+                )
+            })?;
+        let bytes = decl.size_bytes.eval(&self.staged.vars).map_err(|err| {
+            VerifyError::verify(
+                format!("buffers.{name}.size_bytes"),
+                "evaluatable active byte count",
+                err.clone(),
+                err,
+            )
+        })?;
+        usize::try_from(bytes).map_err(|_| {
+            VerifyError::verify(
+                format!("buffers.{name}.size_bytes"),
+                "size fitting in usize",
+                bytes.to_string(),
+                "buffer byte size overflow",
+            )
+        })
+    }
+}
+
+impl SpanDiffSide for GpuSpanDiffSide<'_> {
+    fn graph_a(&self) -> &VerifiedStepGraph {
+        &self.graph_a
+    }
+
+    fn graph_b(&self) -> &VerifiedStepGraph {
+        &self.graph_b
+    }
+
+    fn reset_to_step_start(&mut self) -> Result<(), VerifyError> {
+        self.engine.zero_workspaces().map_err(map_cuda_err)?;
+        for (buf_name, payload) in &self.staged.buffers {
+            self.engine
+                .write_input(buf_name, payload)
+                .map_err(map_cuda_err)?;
+        }
+        for (sname, init_bytes) in &self.initial_state_bytes {
+            write_active_state_slice(
+                &self.engine,
+                sname,
+                &self.active_pages,
+                &self.active_slots,
+                0,
+                init_bytes,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn run_call_range(
+        &mut self,
+        program: &str,
+        call_range: Range<usize>,
+    ) -> Result<(), VerifyError> {
+        let handle = self.engine.program_handle(program).map_err(map_cuda_err)?;
+        self.engine
+            .run_call_range_eager(handle, &self.staged.vars, call_range)
+            .map_err(map_cuda_err)
+    }
+
+    fn read_resource(&self, res: &ResourceId) -> Result<Vec<u8>, VerifyError> {
+        match res {
+            ResourceId::Buffer(name) => {
+                let len = self.active_buffer_len(name)?;
+                let mut out = vec![0u8; len];
+                self.engine
+                    .read_buffer_debug(name, 0, &mut out)
+                    .map_err(map_cuda_err)?;
+                Ok(out)
+            }
+            ResourceId::State(name) => {
+                read_active_state_bytes(&self.engine, name, &self.active_pages, &self.active_slots)
+            }
+        }
+    }
+
+    fn write_resource_slice(
+        &mut self,
+        res: &ResourceId,
+        byte_offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), VerifyError> {
+        match res {
+            ResourceId::Buffer(name) => {
+                let off = usize::try_from(byte_offset).map_err(|_| {
+                    VerifyError::caller_api(
+                        format!("buffers.{name}"),
+                        "offset fitting in usize",
+                        byte_offset.to_string(),
+                        "byte offset overflow",
+                    )
+                })?;
+                self.engine
+                    .write_buffer_debug(name, off, bytes)
+                    .map_err(map_cuda_err)
+            }
+            ResourceId::State(name) => write_active_state_slice(
+                &self.engine,
+                name,
+                &self.active_pages,
+                &self.active_slots,
+                byte_offset,
+                bytes,
+            ),
+        }
+    }
+
+    fn switch_to_candidate(&mut self) -> Result<(), VerifyError> {
+        let disk_before = self.store.bytes_read_from_disk();
+        let weight_ptrs_before = self.engine.resident().weight_device_ptrs();
+        let state_ptrs_before = self.engine.resident().state_device_ptrs();
+
+        self.engine
+            .load_over(self.graph_b.clone(), &self.bundle.artifact_roots)
+            .map_err(map_cuda_err)?;
+
+        let disk_after = self.store.bytes_read_from_disk();
+        self.stats.disk_bytes_read_during_swap = disk_after.saturating_sub(disk_before);
+        self.stats.weight_ptrs_preserved =
+            self.engine.resident().weight_device_ptrs() == weight_ptrs_before;
+        self.stats.state_ptrs_preserved =
+            self.engine.resident().state_device_ptrs() == state_ptrs_before;
+
+        if self.stats.disk_bytes_read_during_swap != 0 || !self.stats.weight_ptrs_preserved {
+            return Err(VerifyError::cuda_driver(
+                "Engine::load_over",
+                "0 disk bytes read and identical resident weight pointers",
+                format!(
+                    "disk_delta={}, weight_ptrs_preserved={}",
+                    self.stats.disk_bytes_read_during_swap, self.stats.weight_ptrs_preserved
+                ),
+                "load_over failed to preserve resident weight allocations",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn run_warmup_step(
+    bundle: &ModelRuntimeBundle,
+    engine: &mut Engine,
+    batch: &StepBatch,
+) -> Result<(), VerifyError> {
+    let mut staged = StepInputs::default();
+    let dispatch = bundle.package.plan_step(batch, &mut staged);
+    for (buf_name, payload) in &staged.buffers {
+        engine
+            .write_input(buf_name, payload)
+            .map_err(map_cuda_err)?;
+    }
+    let prog = engine
+        .program_handle(&dispatch.program_name)
+        .map_err(map_cuda_err)?;
+    let pending = engine.enqueue(prog, &staged.vars).map_err(map_cuda_err)?;
+    engine.synchronize(pending).map_err(map_cuda_err)
+}
+
+fn read_active_state_bytes(
+    engine: &Engine,
+    state_name: &str,
+    active_pages: &BTreeMap<String, Vec<u32>>,
+    active_slots: &BTreeMap<String, Vec<u32>>,
+) -> Result<Vec<u8>, VerifyError> {
+    let pool = engine.resident().state(state_name).ok_or_else(|| {
+        VerifyError::caller_api(
+            format!("states.{state_name}"),
+            "resident VMM state pool",
+            "missing",
+            "state pool absent from ResidentResources",
+        )
+    })?;
+    match pool.layout() {
+        VmmStateLayout::Paged { page_bytes, .. } => {
+            let pages = active_pages
+                .get(state_name)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut out = Vec::with_capacity(pages.len() * (*page_bytes));
+            for &pid in pages {
+                let bytes = pool.read_page_to_host(pid).map_err(map_cuda_err)?;
+                out.extend_from_slice(&bytes);
+            }
+            Ok(out)
+        }
+        VmmStateLayout::PerSeq { bytes_per_seq, .. } => {
+            let slots = active_slots
+                .get(state_name)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut out = Vec::with_capacity(slots.len() * (*bytes_per_seq));
+            for &sid in slots {
+                let bytes = pool.read_slot_to_host(sid).map_err(map_cuda_err)?;
+                out.extend_from_slice(&bytes);
+            }
+            Ok(out)
+        }
+        VmmStateLayout::Fixed { .. } => pool.read_fixed_to_host().map_err(map_cuda_err),
+    }
+}
+
+fn write_active_state_slice(
+    engine: &Engine,
+    state_name: &str,
+    active_pages: &BTreeMap<String, Vec<u32>>,
+    active_slots: &BTreeMap<String, Vec<u32>>,
+    byte_offset: u64,
+    bytes: &[u8],
+) -> Result<(), VerifyError> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let pool = engine.resident().state(state_name).ok_or_else(|| {
+        VerifyError::caller_api(
+            format!("states.{state_name}"),
+            "resident VMM state pool",
+            "missing",
+            "state pool absent from ResidentResources",
+        )
+    })?;
+    let mut off = usize::try_from(byte_offset).map_err(|_| {
+        VerifyError::caller_api(
+            format!("states.{state_name}"),
+            "offset fitting in usize",
+            byte_offset.to_string(),
+            "state byte offset overflow",
+        )
+    })?;
+    let mut src_pos = 0usize;
+
+    match pool.layout() {
+        VmmStateLayout::Paged { page_bytes, .. } => {
+            let pages = active_pages
+                .get(state_name)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let pbytes = *page_bytes;
+            while src_pos < bytes.len() {
+                let page_ord = off / pbytes;
+                let in_page = off % pbytes;
+                let &pid = pages.get(page_ord).ok_or_else(|| {
+                    VerifyError::caller_api(
+                        format!("states.{state_name}"),
+                        format!("page ordinal < {}", pages.len()),
+                        page_ord.to_string(),
+                        "state write slice exceeds active page set",
+                    )
+                })?;
+                let take = (bytes.len() - src_pos).min(pbytes - in_page);
+                pool.write_page_slice_from_host(pid, in_page, &bytes[src_pos..src_pos + take])
+                    .map_err(map_cuda_err)?;
+                off += take;
+                src_pos += take;
+            }
+            Ok(())
+        }
+        VmmStateLayout::PerSeq { bytes_per_seq, .. } => {
+            let slots = active_slots
+                .get(state_name)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let sbytes = *bytes_per_seq;
+            while src_pos < bytes.len() {
+                let slot_ord = off / sbytes;
+                let in_slot = off % sbytes;
+                let &sid = slots.get(slot_ord).ok_or_else(|| {
+                    VerifyError::caller_api(
+                        format!("states.{state_name}"),
+                        format!("slot ordinal < {}", slots.len()),
+                        slot_ord.to_string(),
+                        "state write slice exceeds active slot set",
+                    )
+                })?;
+                let take = (bytes.len() - src_pos).min(sbytes - in_slot);
+                pool.write_slot_slice_from_host(sid, in_slot, &bytes[src_pos..src_pos + take])
+                    .map_err(map_cuda_err)?;
+                off += take;
+                src_pos += take;
+            }
+            Ok(())
+        }
+        VmmStateLayout::Fixed { .. } => pool
+            .write_fixed_slice_from_host(off, bytes)
+            .map_err(map_cuda_err),
+    }
+}

@@ -47,7 +47,7 @@ workspace-check:
 
 # Format all makos runtime crates and gated starter templates.
 makos-fmt:
-    script/dev exec cargo fmt -p makos-pool -p makos-step -p makos-contract -p makos-cuda -p makos-model-package-template
+    script/dev exec cargo fmt -p makos-pool -p makos-step -p makos-contract -p makos-cuda -p makos-verify -p makos-cli -p makos-model-package-template
 
 # Run ast-grep rule self-tests, redline scans, and Cargo dependency audits for makos.
 makos-audit:
@@ -55,7 +55,7 @@ makos-audit:
 
 # Full makos CPU gate (zero GPU required): fmt + clippy + redline audits + all CPU unit and property tests.
 makos-check:
-    script/dev exec bash -lc 'cargo fmt -p makos-pool -p makos-step -p makos-contract -p makos-cuda -p makos-model-package-template -- --check && cargo clippy -p makos-pool -p makos-step -p makos-contract -p makos-cuda -p makos-model-package-template --all-targets --no-deps -- -D warnings && ast-grep test -c makos/sgconfig.yml --skip-snapshot-tests && ./makos/scripts/audit-redlines.sh && cargo test -p makos-pool -p makos-step -p makos-contract && cargo test -p makos-cuda --lib && cargo test -p makos-model-package-template --lib'
+    script/dev exec bash -lc 'cargo fmt -p makos-pool -p makos-step -p makos-contract -p makos-cuda -p makos-verify -p makos-cli -p makos-model-package-template -- --check && cargo clippy -p makos-pool -p makos-step -p makos-contract -p makos-cuda -p makos-verify -p makos-cli -p makos-model-package-template --all-targets --no-deps -- -D warnings && ast-grep test -c makos/sgconfig.yml --skip-snapshot-tests && ./makos/scripts/audit-redlines.sh && cargo test -p makos-pool -p makos-step -p makos-contract -p makos-verify && cargo test -p makos-cuda --lib && cargo test -p makos-cli --lib && cargo test -p makos-model-package-template --lib'
 
 # Explicit single-GPU integration gate (fails explicitly if GPU or nvcc is unavailable).
 makos-gpu-check gpus="0":

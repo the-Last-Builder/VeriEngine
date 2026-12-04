@@ -1,0 +1,17 @@
+[package]
+name = "makos-verify"
+version.workspace = true
+edition.workspace = true
+description = "Pure-CPU verification core: self-calibrated e2e-logits, Parquet baselines, standard corpora, and 64-byte write-set Span differential replay."
+
+[dependencies]
+arrow-array.workspace = true
+arrow-schema.workspace = true
+makos-step.workspace = true
+parquet.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+fastrand.workspace = true

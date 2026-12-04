@@ -1,6 +1,6 @@
 # Model Package Onboarding Skill
 
-This skill guides standalone model package authoring using the `makos` shared runtime contracts (`makos-pool`, `makos-step`, `makos-contract`, `makos-cuda`) without reading shared-core internal implementations.
+This skill guides standalone model package authoring using the `makos` shared runtime contracts (`makos-pool`, `makos-step`, `makos-contract`, `makos-cuda`, `makos-verify`, `makos-cli`) without reading shared-core internal implementations.
 
 ---
 
@@ -22,21 +22,23 @@ This skill guides standalone model package authoring using the `makos` shared ru
 
 ```text
 my-model-sm120/
-├── Cargo.toml                           # Depends only on public makos-{pool,step,contract,cuda} SDKs
+├── Cargo.toml                           # Depends only on public makos-{pool,step,contract,cuda,verify,cli} SDKs
 ├── src/
 │   ├── config.rs                        # Model config JSON parser + Capabilities
 │   ├── weights.rs                       # Declarative WeightBind plan (zero offline conversion)
 │   ├── state.rs                         # Opaque StateSpec (Paged / PerSeq / Fixed) declarations
 │   ├── steps.rs                         # StepBuilder reference StepGraph + dynamic plan_step
 │   ├── oracle.rs                        # Optional small exact oracle (included for Toy reference)
+│   ├── bin/toy-cli.rs                   # Standalone CLI binary delegating to makos_cli::run_cli_with_bundle
 │   └── lib.rs                           # Implements makos_contract::ModelPackage
 ├── kernels/
 │   ├── *.cu                             # Minimal device kernels compiled for exact target_sm
 │   └── build_kernels.sh                 # Builds .cubin / .so (.nv_fatbin) + SHA-256 manifest
 ├── profiles/
-│   ├── reference.toml                   # Conservative reference profile configuration
+│   ├── reference.toml                   # Conservative reference profile + frozen baseline Parquet sha256
 │   └── optimized.toml                   # Active optimization profile (initially tracks reference)
 └── bringup/
+    ├── align_hf.py                      # Official HF PyTorch Eager (GPU) per-layer & logits alignment
     └── pre_commit_gate.sh               # Automated CPU verify + GPU verification gate
 ```
 
@@ -59,3 +61,15 @@ my-model-sm120/
 3. **`weights.rs`**: Map HuggingFace `.safetensors` tensors with `WeightBind`. Use `BufferKind::Source` + `ProgramKind::Derive` for load-time weight transforms (temporary `Source` buffers are freed immediately after `Derive`) and `ProgramKind::Once` for GPU-initialized constant tables. Keep `Derive`/`Once` kernels in a dedicated init module separate from step kernels so step-kernel rebuilds remain `load_over`-compatible.
 4. **`steps.rs`**: Build `StepGraph` via `StepBuilder` with semantic `InputRole`, `OutputRole`, and `BatchRole` annotations so `ProjectedDriver::from_verified` requires zero hardcoded names. Keep dynamic control flow inside `plan_step`, and prefer `Engine::stage_input_handle` / `Engine::stage_input` for zero-stall async input staging ahead of `Engine::enqueue`.
 5. **Hot Reload (`load_over`) & Transfers**: Keep resident `Weight`, `StateDecl`, and init (`Derive`/`Once`) declarations unchanged across kernel/step optimizations so `Engine::load_over` swaps kernels at step boundaries with identical weight device pointers and zero disk reads. Use `Engine::resident_arc()` with `ResidentResources::with_pinned_vericache_host_slab` for scoped, unwind-safe 1-hop `VeriCache` DMA alongside compute steps, and `Engine::refresh_weights_in_place` for RL weight updates on models with `Derive` weights.
+6. **Frontend-Free Verification CLI (`makos-cli`)**: Wire the model package's `main.rs` to `makos_cli::run_cli_with_bundle` (implementing `makos_cli::ModelTokenizer`) to unlock four unified commands (`stderr` progress, `stdout` facts + `PASS`/`FAIL`/`INCONCLUSIVE`, `--json`):
+   - `run` — single-turn / multi-turn generation, `--dump-logits` / `--dump-call-tensors` for `bringup/align_hf.py`, and `--vericache-dram-frames` / `--vericache-nvme-dir` multi-turn prefix reuse;
+   - `record --corpus smoke|standard --out <ref.parquet>` — records frozen Apache Parquet baselines with self-calibrated batch-size `noise`; lock the reported `baseline_sha256` into `profiles/reference.toml`;
+   - `test --baseline <ref.parquet> [--baseline-sha256 <hex>] [--candidate <cand.json>] [--kl <budget>] [--batch-invariant]` — evaluates candidate KL/SE/flip-regret against the immutable baseline;
+   - `diff --graph-b <cand.json> | --candidate <cand.json>` — performs A→`load_over`→B 64-byte write-set Span binary search to pinpoint the exact first diverging call.
+
+---
+
+## Lessons Learned Reference
+
+Before debugging multi-tier `VeriCache` hydration, NVMe `io_uring` environments, or BF16 logits tolerances, consult the repository-wide [`lessons.md`](../../../../lessons.md).
+

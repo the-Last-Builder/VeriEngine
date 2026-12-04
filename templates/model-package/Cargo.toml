@@ -5,10 +5,12 @@ edition = "2024"
 description = "Standalone model package template with a 2-layer exact-oracle Toy reference model (Paged KV + PerSeq recurrent state)."
 
 [dependencies]
+makos-cli = { path = "../../makos/cli" }
 makos-contract = { path = "../../makos/contract" }
 makos-cuda = { path = "../../makos/cuda" }
 makos-pool = { path = "../../makos/pool" }
 makos-step = { path = "../../makos/step" }
+makos-verify = { path = "../../makos/verify" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

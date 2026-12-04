@@ -1,0 +1,18 @@
+[package]
+name = "makos-cli"
+version.workspace = true
+edition.workspace = true
+description = "Frontend-free CLI runner and model-agnostic GPU verification driver (run, record, test, diff)."
+
+[dependencies]
+clap.workspace = true
+makos-contract.workspace = true
+makos-cuda.workspace = true
+makos-pool.workspace = true
+makos-step.workspace = true
+makos-verify.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+toml.workspace = true
+vericache = { workspace = true, features = ["rdma", "nvme"] }

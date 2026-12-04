@@ -396,6 +396,20 @@ impl DeviceBuffer {
         self.ctx.driver().check(rc, "cuMemcpyDtoHAsync")?;
         stream.synchronize()
     }
+
+    /// Zero-fills this entire device buffer asynchronously on `stream`.
+    pub fn zero_on_stream(&self, stream: &CudaStream) -> Result<(), CudaError> {
+        ensure_same_device(&self.ctx, &stream.ctx, "DeviceBuffer::zero_on_stream")?;
+        self.ctx.bind_current()?;
+        // SAFETY: `self.ptr` points to `self.size_bytes` valid allocated device bytes and `stream`
+        // is a live stream on `self.ctx`.
+        let rc = unsafe {
+            (self.ctx.driver().cuMemsetD8Async)(self.ptr, 0, self.size_bytes, stream.raw())
+        };
+        self.ctx
+            .driver()
+            .check(rc, "cuMemsetD8Async(DeviceBuffer::zero_on_stream)")
+    }
 }
 
 impl Drop for DeviceBuffer {
@@ -817,6 +831,134 @@ impl VmmStatePool {
                     .check(rc, "cuMemcpyDtoHAsync(VmmStatePool::slot)")
             })?;
         Ok(out)
+    }
+
+    /// Synchronously writes `src` at `byte_offset` inside one physical `Paged` state page.
+    pub fn write_page_slice_from_host(
+        &self,
+        page_id: u32,
+        byte_offset: usize,
+        src: &[u8],
+    ) -> Result<(), CudaError> {
+        let (ptr, len) = self.page_span(page_id)?;
+        self.write_device_slice_from_host(
+            ptr,
+            len,
+            byte_offset,
+            src,
+            "VmmStatePool::write_page_slice_from_host",
+        )
+    }
+
+    /// Synchronously writes `src` at `byte_offset` inside one physical `PerSeq` state slot.
+    pub fn write_slot_slice_from_host(
+        &self,
+        slot_id: u32,
+        byte_offset: usize,
+        src: &[u8],
+    ) -> Result<(), CudaError> {
+        let (ptr, len) = self.slot_span(slot_id)?;
+        self.write_device_slice_from_host(
+            ptr,
+            len,
+            byte_offset,
+            src,
+            "VmmStatePool::write_slot_slice_from_host",
+        )
+    }
+
+    /// Synchronously reads the full logical contents of a `Fixed` state pool into host bytes.
+    pub fn read_fixed_to_host(&self) -> Result<Vec<u8>, CudaError> {
+        match self.layout {
+            VmmStateLayout::Fixed { bytes } => {
+                let mut out = vec![0u8; bytes];
+                self.ctx
+                    .with_util_stream("VmmStatePool::read_fixed_to_host", |stream| {
+                        // SAFETY: `[self.base_ptr, self.base_ptr + bytes)` is valid mapped VMM
+                        // memory and `out` stays live until `with_util_stream` synchronizes.
+                        let rc = unsafe {
+                            (self.ctx.driver().cuMemcpyDtoHAsync)(
+                                out.as_mut_ptr() as *mut c_void,
+                                self.base_ptr,
+                                bytes,
+                                stream,
+                            )
+                        };
+                        self.ctx
+                            .driver()
+                            .check(rc, "cuMemcpyDtoHAsync(VmmStatePool::fixed)")
+                    })?;
+                Ok(out)
+            }
+            _ => Err(CudaError::caller_api(
+                format!("states.{}", self.name),
+                "StateKind::Fixed",
+                format!("{:?}", self.kind),
+                "read_fixed_to_host is only valid for Fixed state pools",
+            )),
+        }
+    }
+
+    /// Synchronously writes `src` at `byte_offset` inside a `Fixed` state pool.
+    pub fn write_fixed_slice_from_host(
+        &self,
+        byte_offset: usize,
+        src: &[u8],
+    ) -> Result<(), CudaError> {
+        match self.layout {
+            VmmStateLayout::Fixed { bytes } => self.write_device_slice_from_host(
+                self.base_ptr,
+                bytes,
+                byte_offset,
+                src,
+                "VmmStatePool::write_fixed_slice_from_host",
+            ),
+            _ => Err(CudaError::caller_api(
+                format!("states.{}", self.name),
+                "StateKind::Fixed",
+                format!("{:?}", self.kind),
+                "write_fixed_slice_from_host is only valid for Fixed state pools",
+            )),
+        }
+    }
+
+    fn write_device_slice_from_host(
+        &self,
+        span_base: u64,
+        span_len: usize,
+        byte_offset: usize,
+        src: &[u8],
+        label: &str,
+    ) -> Result<(), CudaError> {
+        let end = byte_offset.checked_add(src.len()).ok_or_else(|| {
+            CudaError::caller_api(label, "in-bounds offset", "overflow", "offset overflow")
+        })?;
+        if end > span_len {
+            return Err(CudaError::caller_api(
+                label,
+                format!("<= {span_len} bytes"),
+                format!("{byte_offset} + {} bytes", src.len()),
+                "host-to-device state slice exceeds VMM span capacity",
+            ));
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        self.ctx.with_util_stream(label, |stream| {
+            // SAFETY: `[span_base + byte_offset, span_base + end)` lies within valid mapped VMM
+            // memory owned by `self` and `src` stays live until `with_util_stream` synchronizes.
+            let rc = unsafe {
+                (self.ctx.driver().cuMemcpyHtoDAsync)(
+                    span_base + byte_offset as u64,
+                    src.as_ptr() as *const c_void,
+                    src.len(),
+                    stream,
+                )
+            };
+            self.ctx
+                .driver()
+                .check(rc, "cuMemcpyHtoDAsync(VmmStatePool)")
+        })
     }
 
     /// Zero-fills one physical page asynchronously on `stream`.

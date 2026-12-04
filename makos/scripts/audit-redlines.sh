@@ -27,7 +27,7 @@ import sys
 
 repo_root = pathlib.Path(sys.argv[1]).resolve()
 makos_root = (repo_root / "makos").resolve()
-non_cpu_packages = {"makos-cuda", "makos-serve"}
+non_cpu_packages = {"makos-cuda", "makos-cli", "makos-serve"}
 
 with os.fdopen(3, "r", encoding="utf-8") as meta_fd:
     metadata = json.load(meta_fd)
@@ -328,6 +328,100 @@ PY
   cuda_tree="$(cd "$REPO_ROOT" && cargo tree -p makos-cuda --edges normal,dev,build --format '{p} [{f}]')"
   if printf '%s\n' "$cuda_tree" | grep -Eq 'vericache(-core|-transfer)? v[^[]+\[[^]]*\bcuda\b'; then
     echo "MAKOS REDLINE AUDIT FAILED: makos-cuda resolves a vericache crate with feature 'cuda'" >&2
+    exit 1
+  fi
+fi
+
+# 5b. Audit `makos-cli` boundary invariants if present in workspace:
+#     - Zero unsafe (`#![forbid(unsafe_code)]` on every target + ast-grep)
+#     - Zero VeriCache internals, zero HashMap/HashSet, zero hardcoded model/buffer literals
+#     - Zero build.rs, zero direct CUDA link crates, zero vericache/cuda feature, zero HTTP frontend crates
+if [[ -d "$ROOT/cli" ]]; then
+  for rule in no-unsafe no-vericache-internals no-hashmap-hashset no-model-or-buffer-literals; do
+    ast-grep scan -c sgconfig.yml -r "rules/${rule}.yml" cli
+  done
+
+  python3 - "$REPO_ROOT" 3<<<"$metadata_json" <<'PY'
+import json
+import os
+import pathlib
+import re
+import sys
+
+repo_root = pathlib.Path(sys.argv[1])
+cli_dir = repo_root / "makos" / "cli"
+with os.fdopen(3, "r", encoding="utf-8") as meta_fd:
+    metadata = json.load(meta_fd)
+
+failures = []
+pkg = next((p for p in metadata["packages"] if p["name"] == "makos-cli"), None)
+if pkg is None:
+    failures.append("cargo metadata missing package `makos-cli`")
+else:
+    forbidden_cli_deps = {
+        "vericache-core",
+        "vericache-transfer",
+        "vericache-transfer-core",
+        "vericache-kernel",
+        "vericache-foundation",
+        "cudarc",
+        "cuda-sys",
+        "cublas-sys",
+        "nccl-sys",
+        "cupti-sys",
+        "axum",
+        "hyper",
+        "tower",
+        "vllm-server",
+    }
+    for dep in pkg["dependencies"]:
+        dname = dep["name"]
+        if dname in forbidden_cli_deps:
+            failures.append(f"makos-cli: forbidden direct dependency `{dname}`")
+        if dname == "vericache":
+            if dep.get("uses_default_features", True):
+                failures.append("makos-cli: `vericache` must set `default-features = false`")
+            if "cuda" in dep.get("features", []):
+                failures.append("makos-cli: must not enable `vericache/cuda`")
+    for target in pkg["targets"]:
+        kinds = set(target.get("kind", []))
+        src_path = pathlib.Path(target["src_path"])
+        if "custom-build" in kinds:
+            failures.append(f"makos-cli: custom build script `{src_path}` is forbidden")
+            continue
+        if src_path.suffix == ".rs" and src_path.exists():
+            src_text = src_path.read_text(encoding="utf-8")
+            if not re.search(r"(?m)^\s*#!\[forbid\(unsafe_code\)\]\s*$", src_text):
+                failures.append(f"{src_path}: missing active `#![forbid(unsafe_code)]` crate attribute")
+
+if (cli_dir / "build.rs").exists():
+    failures.append("makos/cli/build.rs: build scripts are forbidden in makos-cli")
+
+clippy_toml = cli_dir / "clippy.toml"
+if not clippy_toml.exists():
+    failures.append("makos/cli/clippy.toml: missing crate-local clippy.toml")
+else:
+    ctext = clippy_toml.read_text(encoding="utf-8")
+    for banned in (
+        "std::collections::HashMap",
+        "std::collections::HashSet",
+        "std::hash::RandomState",
+    ):
+        if banned not in ctext:
+            failures.append(f"makos/cli/clippy.toml: missing disallowed-types entry for `{banned}`")
+
+if failures:
+    print("MAKOS-CLI REDLINE AUDIT FAILED:", file=sys.stderr)
+    for item in failures:
+        print(f"  - {item}", file=sys.stderr)
+    sys.exit(1)
+
+print("makos-cli redline audit OK: zero unsafe, frontend-free, zero vericache internals/cuda, zero model/buffer literals")
+PY
+
+  cli_tree="$(cd "$REPO_ROOT" && cargo tree -p makos-cli --edges normal,dev,build --format '{p} [{f}]')"
+  if printf '%s\n' "$cli_tree" | grep -Eq 'vericache(-core|-transfer)? v[^[]+\[[^]]*\bcuda\b'; then
+    echo "MAKOS REDLINE AUDIT FAILED: makos-cli resolves a vericache crate with feature 'cuda'" >&2
     exit 1
   fi
 fi

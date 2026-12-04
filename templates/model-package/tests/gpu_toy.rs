@@ -862,3 +862,185 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
+    use makos_cli::{GpuModelSide, GpuSpanDiffSide, ModelRuntimeBundle, ModelTokenizer};
+    use makos_verify::{
+        ChatMessage, CorpusTier, E2eEvalConfig, RecordConfig, RecordSampling, SpanDiffConfig,
+        Verdict, VerifyError, evaluate_e2e_logits, load_builtin_corpus, read_baseline_parquet,
+        record_baseline, run_span_diff, write_baseline_parquet,
+    };
+
+    struct ToyTestTokenizer {
+        vocab_size: usize,
+        eos: [u32; 1],
+    }
+
+    impl ModelTokenizer for ToyTestTokenizer {
+        fn encode_conversation(&self, messages: &[ChatMessage]) -> Result<Vec<u32>, VerifyError> {
+            let mut raw = Vec::new();
+            for m in messages {
+                raw.extend_from_slice(m.content.as_bytes());
+            }
+            let modulo = self.vocab_size - 1;
+            Ok(raw
+                .iter()
+                .take(12)
+                .map(|&b| ((b as usize % modulo) + 1) as u32)
+                .collect())
+        }
+
+        fn encode_text(&self, text: &str) -> Result<Vec<u32>, VerifyError> {
+            let modulo = self.vocab_size - 1;
+            Ok(text
+                .bytes()
+                .take(12)
+                .map(|b| ((b as usize % modulo) + 1) as u32)
+                .collect())
+        }
+
+        fn decode_tokens(&self, tokens: &[u32]) -> Result<String, VerifyError> {
+            Ok(format!("{tokens:?}"))
+        }
+
+        fn eos_token_ids(&self) -> &[u32] {
+            &self.eos
+        }
+
+        fn vocab_size(&self) -> usize {
+            self.vocab_size
+        }
+    }
+
+    let ctx = CudaContext::new(0).expect("GPU 0 must be available for gpu_toy tests");
+    let target_sm = ctx.sm_tag();
+    let dir = work_dir("verify_span_diff");
+    let (init_art, cubin_art, alt_art, _) = compile_toy_kernels(&dir, &target_sm);
+
+    let cfg = ToyModelConfig::default();
+    let weights = ToyWeights::deterministic(&cfg);
+    let st_path = dir.join("model.safetensors");
+    weights.write_safetensors_file(&cfg, &st_path).unwrap();
+
+    let bundle_kernels = ToyKernelBundle {
+        init: init_art,
+        step: cubin_art,
+    };
+    let pkg = ToyModelPackage::try_new(cfg.clone(), bundle_kernels.clone()).unwrap();
+    let base_graph = build_toy_step_graph(&cfg, &bundle_kernels);
+    let verified_base = verify(base_graph.clone()).unwrap();
+
+    let runtime_bundle = ModelRuntimeBundle {
+        package: Box::new(pkg),
+        tokenizer: Box::new(ToyTestTokenizer {
+            vocab_size: cfg.vocab_size as usize,
+            eos: [0],
+        }),
+        default_graph_name: TOY_GRAPH_NAME.to_owned(),
+        weights_path: st_path,
+        artifact_roots: vec![dir.clone()],
+        layout_tag: "toy-f32-ref".to_owned(),
+        max_batch_tokens: cfg.max_batch_tokens as usize,
+        max_batch_seqs: cfg.max_batch_seqs as usize,
+        kv_pool_pages: 32,
+        per_seq_slots: 8,
+        state_dtypes: BTreeMap::from([
+            (KV_STATE_NAME.to_owned(), DType::F32),
+            (REC_STATE_NAME.to_owned(), DType::F32),
+        ]),
+        device_ordinal: 0,
+    };
+
+    // 1. Record frozen Parquet baseline over built-in smoke corpus (16 conversations).
+    let corpus = load_builtin_corpus(CorpusTier::Smoke).unwrap();
+    let prompts: Vec<Vec<u32>> = corpus
+        .entries
+        .iter()
+        .map(|e| {
+            runtime_bundle
+                .tokenizer
+                .encode_conversation(&e.messages)
+                .unwrap()
+        })
+        .collect();
+    let mut ref_side = GpuModelSide::load(&runtime_bundle, Some(verified_base.clone()), false)
+        .expect("load Toy GpuModelSide");
+    let rec = record_baseline(
+        &mut ref_side,
+        &corpus,
+        &prompts,
+        &RecordConfig {
+            top_k: 20,
+            sampling: RecordSampling {
+                temperature: 0.0,
+                seed: 42,
+                record_batch_size: 4,
+                noise_batch_size: 1,
+            },
+            max_output_tokens_override: Some(6),
+        },
+    )
+    .expect("record smoke baseline on Toy");
+    let pq_path = dir.join("toy_smoke.parquet");
+    let pq_sha = write_baseline_parquet(&pq_path, &rec.baseline).unwrap();
+    let (loaded_baseline, _) = read_baseline_parquet(&pq_path, Some(&pq_sha)).unwrap();
+
+    // 2. Equivalent alternate residual kernel -> e2e-logits PASS!
+    let alt_cand = build_alt_residual_candidate(&cfg, &alt_art);
+    let verified_alt = splice_and_verify(&base_graph, &alt_cand).unwrap();
+    let mut alt_side = GpuModelSide::load(&runtime_bundle, Some(verified_alt), false).unwrap();
+    let alt_eval =
+        evaluate_e2e_logits(&mut alt_side, &loaded_baseline, &E2eEvalConfig::default()).unwrap();
+    assert_eq!(
+        alt_eval.verdict,
+        Verdict::Pass,
+        "equivalent alternate kernel must pass e2e-logits"
+    );
+
+    // 3. Tamper 1 scalar constant (`inv_sqrt_d`) inside `paged_attn` launch 1 (`toy_paged_attn`, call index 2)!
+    let mut tampered_graph = base_graph.clone();
+    let attn_op = tampered_graph.ops.get_mut("paged_attn").unwrap();
+    let last_arg = attn_op.implementation.launches[1].args.last_mut().unwrap();
+    *last_arg = LaunchArg::const_f32(3.5);
+    let verified_tampered = verify(tampered_graph).unwrap();
+
+    let mut bad_side =
+        GpuModelSide::load(&runtime_bundle, Some(verified_tampered.clone()), false).unwrap();
+    let bad_eval =
+        evaluate_e2e_logits(&mut bad_side, &loaded_baseline, &E2eEvalConfig::default()).unwrap();
+    assert_eq!(
+        bad_eval.verdict,
+        Verdict::Fail,
+        "tampered paged_attn scale must fail e2e-logits"
+    );
+
+    // 4. 64B write-set Span differential replay swaps A -> B via load_over (0 disk reads)
+    //    and accurately pinpoints call index 2 (`paged_attn`)!
+    let mut diff_side = GpuSpanDiffSide::new(
+        &runtime_bundle,
+        verified_base,
+        verified_tampered,
+        &[1, 5, 9, 13, 17, 21],
+        &[],
+    )
+    .expect("initialize GpuSpanDiffSide");
+    let mut diff_cfg = SpanDiffConfig::new(TOY_STEP_PROGRAM);
+    diff_cfg.state_dtypes = runtime_bundle.state_dtypes.clone();
+    let diff_out = run_span_diff(&mut diff_side, &diff_cfg).expect("run 64B span diff");
+
+    assert_eq!(diff_side.load_stats().disk_bytes_read_during_swap, 0);
+    assert!(diff_side.load_stats().weight_ptrs_preserved);
+    assert_eq!(diff_out.report.verdict, Verdict::Fail);
+    let div = diff_out
+        .report
+        .diverging_span
+        .as_ref()
+        .expect("diverging span must be localized");
+    assert_eq!(div.a_call_range, 2..3);
+    assert_eq!(div.b_call_range, 2..3);
+    assert_eq!(div.b_ops, vec!["paged_attn".to_owned()]);
+    assert!(div.isolated_replay_confirmed);
+
+    let _ = fs::remove_dir_all(&dir);
+}

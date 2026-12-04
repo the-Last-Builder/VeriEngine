@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, c_int, c_uint, c_void};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -687,8 +688,6 @@ struct CompiledProgram {
     weight_dependent_once: bool,
     /// Indices of `StepGraph::vars` actually referenced by this program (for minimal Graph bucket keys).
     used_var_indices: Vec<usize>,
-    /// All distinct `lane` IDs used by calls in this program.
-    used_lanes: Vec<usize>,
     /// Precomputed per-call flag indicating whether another lane depends on `calls[idx]` via `after`.
     cross_lane_dep_targets: Vec<bool>,
     calls: Vec<CompiledCall>,
@@ -837,6 +836,7 @@ struct LoadedProfile {
     _op_scratches: BTreeMap<(String, String), DeviceBuffer>,
     _modules: BTreeMap<[u8; 32], LoadedModule>,
     generation: u64,
+    graph: StepGraph,
     var_names: Vec<String>,
     var_maxes: Vec<u64>,
     var_index_map: BTreeMap<String, usize>,
@@ -1204,13 +1204,11 @@ impl LoadedProfile {
             program_index_map.insert(prog_name.clone(), prog_idx);
             let mut compiled_calls = Vec::with_capacity(prog_decl.calls.len());
             let mut used_var_set: BTreeSet<usize> = BTreeSet::new();
-            let mut used_lane_set: BTreeSet<usize> = BTreeSet::new();
             max_calls_in_any_prog = max_calls_in_any_prog.max(prog_decl.calls.len());
 
             for call in &prog_decl.calls {
                 let lane = call.lane as usize;
                 max_lane_seen = max_lane_seen.max(lane);
-                used_lane_set.insert(lane);
 
                 let op_decl = &graph.ops[&call.op];
                 let param_map: BTreeMap<&str, &OpParam> = op_decl
@@ -1399,7 +1397,6 @@ impl LoadedProfile {
                 graph_capture,
                 weight_dependent_once,
                 used_var_indices: used_var_set.into_iter().collect(),
-                used_lanes: used_lane_set.into_iter().collect(),
                 cross_lane_dep_targets,
                 calls: compiled_calls,
             });
@@ -1445,6 +1442,7 @@ impl LoadedProfile {
             _op_scratches: op_scratches,
             _modules: modules_by_sha,
             generation,
+            graph: graph.clone(),
             var_names,
             var_maxes,
             var_index_map,
@@ -1460,11 +1458,21 @@ impl LoadedProfile {
         prog_idx: usize,
         var_vals: &[u64],
     ) -> Result<(), CudaError> {
+        let len = self.programs[prog_idx].calls.len();
+        self.pre_resolve_gemms_for_range(prog_idx, var_vals, 0..len)
+    }
+
+    fn pre_resolve_gemms_for_range(
+        &mut self,
+        prog_idx: usize,
+        var_vals: &[u64],
+        call_range: Range<usize>,
+    ) -> Result<(), CudaError> {
         let Some(ref mut blas) = self.cublaslt else {
             return Ok(());
         };
         let prog = &self.programs[prog_idx];
-        for call in &prog.calls {
+        for call in &prog.calls[call_range] {
             for launch in &call.launches {
                 if let Some(ref w) = launch.when {
                     let v = var_vals[w.var_idx];
@@ -1509,34 +1517,57 @@ impl LoadedProfile {
         var_vals: &[u64],
         derive_sources: &BTreeMap<String, u64>,
     ) -> Result<(), CudaError> {
+        let len = self.programs[prog_idx].calls.len();
+        self.emit_program_call_range(prog_idx, var_vals, derive_sources, 0..len)
+    }
+
+    /// Emits calls in `call_range` of `prog_idx` onto `self.lanes`, respecting multi-lane
+    /// fork/after/join semantics within the emitted sub-range.
+    fn emit_program_call_range(
+        &self,
+        prog_idx: usize,
+        var_vals: &[u64],
+        derive_sources: &BTreeMap<String, u64>,
+        call_range: Range<usize>,
+    ) -> Result<(), CudaError> {
+        if call_range.is_empty() {
+            return Ok(());
+        }
         self.ctx.bind_current()?;
         let prog = &self.programs[prog_idx];
-        let has_secondary_lanes = prog.used_lanes.iter().any(|&l| l != 0);
+        let range_start = call_range.start;
+        let range_end = call_range.end;
+
+        let mut secondary_lanes: BTreeSet<usize> = BTreeSet::new();
+        for call in &prog.calls[range_start..range_end] {
+            if call.lane != 0 {
+                secondary_lanes.insert(call.lane);
+            }
+        }
 
         // Multi-lane fork: pull secondary lanes into lane 0's execution (and Graph capture!).
-        let mut forked_lanes: Vec<usize> = Vec::new();
-        if has_secondary_lanes {
+        let mut forked_lanes: Vec<usize> = Vec::with_capacity(secondary_lanes.len());
+        if !secondary_lanes.is_empty() {
             self.fork_event.record(&self.lanes[0])?;
-            for &lane in &prog.used_lanes {
-                if lane != 0 {
-                    if let Err(err) = self.lanes[lane].wait_event(&self.fork_event) {
-                        // Rejoin any secondary lanes already pulled into stream capture before returning.
-                        for &fl in &forked_lanes {
-                            let _ = self.join_events[fl].record(&self.lanes[fl]);
-                            let _ = self.lanes[0].wait_event(&self.join_events[fl]);
-                        }
-                        return Err(err);
+            for lane in secondary_lanes {
+                if let Err(err) = self.lanes[lane].wait_event(&self.fork_event) {
+                    // Rejoin any secondary lanes already pulled into stream capture before returning.
+                    for &fl in &forked_lanes {
+                        let _ = self.join_events[fl].record(&self.lanes[fl]);
+                        let _ = self.lanes[0].wait_event(&self.join_events[fl]);
                     }
-                    forked_lanes.push(lane);
+                    return Err(err);
                 }
+                forked_lanes.push(lane);
             }
         }
 
         let calls_res: Result<(), CudaError> = (|| {
-            for (call_idx, call) in prog.calls.iter().enumerate() {
+            for call_idx in range_start..range_end {
+                let call = &prog.calls[call_idx];
                 let stream = &self.lanes[call.lane];
                 for &dep_idx in &call.after {
-                    if prog.calls[dep_idx].lane != call.lane {
+                    if dep_idx >= range_start && prog.calls[dep_idx].lane != call.lane {
                         stream.wait_event(&self.call_events[dep_idx])?;
                     }
                 }
@@ -2213,6 +2244,11 @@ impl Engine {
         &self.resident
     }
 
+    /// Borrows the verified [`StepGraph`] metadata for the currently loaded profile.
+    pub fn active_graph(&self) -> &StepGraph {
+        &self.profile.graph
+    }
+
     /// Clones a shared `Arc<ResidentResources>` handle so callers can overlap dedicated
     /// transfer-stream operations (`VeriCache` pinning/hydration, `CopyPlan`) with concurrent
     /// compute steps on `Engine`.
@@ -2556,6 +2592,160 @@ impl Engine {
             ));
         }
         self.profile.step_events[pending.event_slot].0.synchronize()
+    }
+
+    /// Executes a contiguous call sub-range `call_range` (`start..end`) of `program` eagerly
+    /// and synchronizes all compute lanes before returning (used by Span differential replay
+    /// and intermediate layer tensor inspection).
+    pub fn run_call_range_eager(
+        &mut self,
+        program: ProgramHandle,
+        vars: &BTreeMap<String, u64>,
+        call_range: Range<usize>,
+    ) -> Result<(), CudaError> {
+        if program.profile_gen != self.profile.generation {
+            return Err(CudaError::caller_api(
+                "Engine::run_call_range_eager",
+                format!(
+                    "ProgramHandle from active profile gen {}",
+                    self.profile.generation
+                ),
+                format!("stale handle from gen {}", program.profile_gen),
+                "stale ProgramHandle used after load_over",
+            ));
+        }
+        let total_calls = self.profile.programs[program.index].calls.len();
+        if call_range.start > call_range.end || call_range.end > total_calls {
+            return Err(CudaError::caller_api(
+                "Engine::run_call_range_eager.call_range",
+                format!("0 <= start <= end <= {total_calls}"),
+                format!("{}..{}", call_range.start, call_range.end),
+                "call range out of bounds for Step program",
+            ));
+        }
+        let var_vals = self.validate_and_pack_vars(program.index, vars)?;
+        if call_range.is_empty() {
+            return Ok(());
+        }
+        self.profile
+            .pre_resolve_gemms_for_range(program.index, &var_vals, call_range.clone())?;
+        if let Some(ref mut ring) = self.profile.input_staging {
+            ring.seal_step_uploads(&self.profile.lanes[0])?;
+        }
+        let empty_sources = BTreeMap::new();
+        self.profile.emit_program_call_range(
+            program.index,
+            &var_vals,
+            &empty_sources,
+            call_range,
+        )?;
+        self.profile.lanes[0].synchronize()
+    }
+
+    /// Returns allocated device capacity in bytes for a mutable profile buffer (`Input`, `Output`,
+    /// `InOut`, `Workspace`) or resident `Carry` buffer.
+    pub fn buffer_size_bytes(&self, name: &str) -> Result<usize, CudaError> {
+        if let Some(&idx) = self.profile.buffer_index_map.get(name) {
+            return Ok(self.profile.profile_buffers[idx].buffer.size_bytes());
+        }
+        if let Some(carry) = self.resident.carry_buffer(name) {
+            return Ok(carry.size_bytes());
+        }
+        Err(CudaError::caller_api(
+            format!("buffer_size_bytes({name})"),
+            "declared mutable buffer (Input/Output/InOut/Workspace/Carry)",
+            name,
+            "buffer not found in active profile or resident carry set",
+        ))
+    }
+
+    /// Debug readback of any profile buffer (`Input`/`Output`/`InOut`/`Workspace`) or resident
+    /// `Carry` buffer at `[byte_offset..byte_offset + dst.len())`, ordered on `lanes[0]`.
+    pub fn read_buffer_debug(
+        &self,
+        name: &str,
+        byte_offset: usize,
+        dst: &mut [u8],
+    ) -> Result<(), CudaError> {
+        if let Some(&idx) = self.profile.buffer_index_map.get(name) {
+            let entry = &self.profile.profile_buffers[idx];
+            if matches!(entry.kind, BufferKind::Peer { .. }) {
+                return Err(CudaError::caller_api(
+                    format!("buffers.{name}"),
+                    "non-Peer mutable buffer",
+                    format!("{:?}", entry.kind),
+                    "cannot debug-read Peer table buffer",
+                ));
+            }
+            return entry
+                .buffer
+                .copy_to_host_on_stream(byte_offset, dst, &self.profile.lanes[0]);
+        }
+        if let Some(carry) = self.resident.carry_buffer(name) {
+            return carry.copy_to_host_on_stream(byte_offset, dst, &self.profile.lanes[0]);
+        }
+        Err(CudaError::caller_api(
+            format!("read_buffer_debug({name})"),
+            "declared Input/Output/InOut/Workspace/Carry buffer",
+            name,
+            "buffer not found in active profile or resident carry set",
+        ))
+    }
+
+    /// Debug write to any mutable profile buffer (`Input`/`Output`/`InOut`/`Workspace`) or
+    /// resident `Carry` buffer at `[byte_offset..byte_offset + src.len())`, ordered on `lanes[0]`.
+    /// Rejects writes to read-only `Weight` or `Peer` buffers.
+    pub fn write_buffer_debug(
+        &self,
+        name: &str,
+        byte_offset: usize,
+        src: &[u8],
+    ) -> Result<(), CudaError> {
+        if let Some(&idx) = self.profile.buffer_index_map.get(name) {
+            let entry = &self.profile.profile_buffers[idx];
+            if matches!(entry.kind, BufferKind::Peer { .. }) {
+                return Err(CudaError::caller_api(
+                    format!("buffers.{name}"),
+                    "mutable Input/Output/InOut/Workspace/Carry buffer",
+                    format!("{:?}", entry.kind),
+                    "cannot debug-write read-only Peer buffer",
+                ));
+            }
+            return entry
+                .buffer
+                .copy_from_host_on_stream(byte_offset, src, &self.profile.lanes[0]);
+        }
+        if let Some(carry) = self.resident.carry_buffer(name) {
+            return carry.copy_from_host_on_stream(byte_offset, src, &self.profile.lanes[0]);
+        }
+        if self.resident.weight(name).is_some() {
+            return Err(CudaError::caller_api(
+                format!("buffers.{name}"),
+                "mutable Input/Output/InOut/Workspace/Carry buffer",
+                "BufferKind::Weight",
+                "cannot debug-write immutable resident Weight buffer",
+            ));
+        }
+        Err(CudaError::caller_api(
+            format!("write_buffer_debug({name})"),
+            "declared Input/Output/InOut/Workspace/Carry buffer",
+            name,
+            "buffer not found in active profile or resident carry set",
+        ))
+    }
+
+    /// Zero-fills all `Workspace` and `Output` buffers in the active profile on `lanes[0]` and
+    /// synchronizes so differential replay trials start from clean device memory.
+    pub fn zero_workspaces(&self) -> Result<(), CudaError> {
+        for entry in &self.profile.profile_buffers {
+            if matches!(
+                entry.kind,
+                BufferKind::Workspace | BufferKind::Output { .. }
+            ) {
+                entry.buffer.zero_on_stream(&self.profile.lanes[0])?;
+            }
+        }
+        self.profile.lanes[0].synchronize()
     }
 
     fn capture_graph_bucket(
