@@ -10,12 +10,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use makos_cli::{ModelRuntimeBundle, ModelTokenizer, run_cli_with_bundle};
-use makos_cuda::sha256_hex;
 use makos_model_package_template::{
     KV_STATE_NAME, REC_STATE_NAME, TOY_GRAPH_NAME, ToyKernelArtifact, ToyKernelBundle,
     ToyModelConfig, ToyModelPackage, ToyWeights,
 };
-use makos_step::{DType, ModuleKind};
+use makos_step::{DType, ModuleKind, sha256_hex};
 use makos_verify::{ChatMessage, VerifyError};
 
 struct ToyByteTokenizer {

@@ -24,3 +24,7 @@ pub use pool::{
 };
 pub use prefix::{PrefixIndex, PrefixMatch};
 pub use spec::{PAGE_PLANE_ALIGN, PagedFrameLayout, PagedPlaneLayout, StateShard, StateSpec};
+pub use vericache::{
+    ComputeStreamId, ComputeSyncToken, EventFence, HitLocation, ObjectKey, PageLease, PageLedger,
+    ReadHit, ReapSummary,
+};

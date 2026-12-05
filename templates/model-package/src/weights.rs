@@ -3,8 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use makos_cuda::{CudaError, write_safetensors};
-use makos_step::{DType, ShardAxis, WeightBind, WeightShard};
+use makos_step::{DType, Diagnostic, ShardAxis, WeightBind, WeightShard, write_safetensors};
 
 use crate::config::ToyModelConfig;
 
@@ -51,7 +50,7 @@ impl ToyWeights {
         &self,
         cfg: &ToyModelConfig,
         path: impl AsRef<Path>,
-    ) -> Result<(), CudaError> {
+    ) -> Result<(), Diagnostic> {
         let v = u64::from(cfg.vocab_size);
         let d = u64::from(cfg.hidden_size);
         let mut tensors = BTreeMap::new();

@@ -672,7 +672,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "toml",
- "vericache",
 ]
 
 [[package]]

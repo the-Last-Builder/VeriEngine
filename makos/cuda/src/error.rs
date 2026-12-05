@@ -3,7 +3,7 @@
 use std::fmt;
 
 use makos_pool::PoolError;
-use makos_step::{ErrorCategory, VerifyErrors};
+use makos_step::{Diagnostic, ErrorCategory, VerifyErrors};
 
 /// Runtime error classified into one of the five explicit blame categories
 /// (`Verify`, `KernelArtifact`, `WeightArtifact`, `CallerApi`, `CudaDriver`).
@@ -114,6 +114,18 @@ impl fmt::Display for CudaError {
 }
 
 impl std::error::Error for CudaError {}
+
+impl From<Diagnostic> for CudaError {
+    fn from(err: Diagnostic) -> Self {
+        Self {
+            category: err.category,
+            subject: err.subject,
+            expected: err.expected,
+            actual: err.actual,
+            message: err.message,
+        }
+    }
+}
 
 impl From<VerifyErrors> for CudaError {
     fn from(err: VerifyErrors) -> Self {

@@ -2256,14 +2256,16 @@ impl Engine {
         Arc::clone(&self.resident)
     }
 
-    /// Borrows the primary compute stream (`lane 0`) used for step execution and CUDA Graph launch.
-    pub fn primary_compute_stream(&self) -> &CudaStream {
-        &self.profile.lanes[0]
+    /// Synchronizes the primary compute stream (`lane 0`) at coarse-grained turn, archive,
+    /// or verification boundaries. Hot-path step execution must continue using the split
+    /// [`Engine::enqueue`] / [`Engine::synchronize`] contract.
+    pub fn synchronize_compute(&self) -> Result<(), CudaError> {
+        self.profile.lanes[0].synchronize()
     }
 
     /// Returns the raw `CUstream` handle (cast to `usize`) of the primary compute stream (`lane 0`)
-    /// for registration with [`vericache::PageLedger::register_compute_stream`].
-    pub fn primary_compute_stream_raw(&self) -> usize {
+    /// for registration via [`crate::ResidentCacheSession::register_engine_compute_stream`].
+    pub(crate) fn primary_compute_stream_raw(&self) -> usize {
         self.profile.lanes[0].raw() as usize
     }
 
@@ -2678,7 +2680,7 @@ impl Engine {
     }
 
     /// Debug readback of any profile buffer (`Input`/`Output`/`InOut`/`Workspace`) or resident
-    /// `Carry` buffer at `[byte_offset..byte_offset + dst.len())`, ordered on `lanes[0]`.
+    /// `Carry`/`Weight` buffer at `[byte_offset..byte_offset + dst.len())`, ordered on `lanes[0]`.
     pub fn read_buffer_debug(
         &self,
         name: &str,
@@ -2690,7 +2692,7 @@ impl Engine {
             if matches!(entry.kind, BufferKind::Peer { .. }) {
                 return Err(CudaError::caller_api(
                     format!("buffers.{name}"),
-                    "non-Peer mutable buffer",
+                    "non-Peer readable buffer",
                     format!("{:?}", entry.kind),
                     "cannot debug-read Peer table buffer",
                 ));
@@ -2702,11 +2704,16 @@ impl Engine {
         if let Some(carry) = self.resident.carry_buffer(name) {
             return carry.copy_to_host_on_stream(byte_offset, dst, &self.profile.lanes[0]);
         }
+        if let Some(weight) = self.resident.weight(name) {
+            return weight
+                .buffer
+                .copy_to_host_on_stream(byte_offset, dst, &self.profile.lanes[0]);
+        }
         Err(CudaError::caller_api(
             format!("read_buffer_debug({name})"),
-            "declared Input/Output/InOut/Workspace/Carry buffer",
+            "declared Input/Output/InOut/Workspace/Carry/Weight buffer",
             name,
-            "buffer not found in active profile or resident carry set",
+            "buffer not found in active profile or resident set",
         ))
     }
 

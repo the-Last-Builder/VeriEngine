@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub use makos_step::sha256_hex;
 use makos_step::{ModuleDecl, ModuleKind, target_sm_compatible_with_device};
-use sha2::{Digest, Sha256};
 
 use crate::error::CudaError;
 
@@ -19,12 +19,6 @@ const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
 const SHN_XINDEX: u16 = 0xffff;
-
-/// Computes a lowercase 64-character hex SHA-256 digest of `bytes`.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest: [u8; 32] = Sha256::digest(bytes).into();
-    encode_hex_32(&digest)
-}
 
 /// Decodes a validated 64-character lowercase hex SHA-256 string into 32 raw bytes.
 pub fn decode_sha256_hex(hex: &str, subject: &str) -> Result<[u8; 32], CudaError> {
@@ -66,16 +60,6 @@ fn hex_nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         _ => None,
     }
-}
-
-fn encode_hex_32(digest: &[u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &byte in digest {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
 }
 
 /// Checks whether a module's declared `target_sm` is legal to load on the active GPU.

@@ -44,6 +44,23 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
+    /// Creates a structured diagnostic with explicit blame attribution.
+    pub fn new(
+        category: ErrorCategory,
+        subject: impl Into<String>,
+        expected: impl Into<String>,
+        actual: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            category,
+            subject: subject.into(),
+            expected: expected.into(),
+            actual: actual.into(),
+            message: message.into(),
+        }
+    }
+
     /// Creates a `Verify`-category diagnostic.
     pub fn verify(
         subject: impl Into<String>,
@@ -51,13 +68,33 @@ impl Diagnostic {
         actual: impl Into<String>,
         message: impl Into<String>,
     ) -> Self {
-        Self {
-            category: ErrorCategory::Verify,
-            subject: subject.into(),
-            expected: expected.into(),
-            actual: actual.into(),
-            message: message.into(),
-        }
+        Self::new(ErrorCategory::Verify, subject, expected, actual, message)
+    }
+
+    /// Creates a `WeightArtifact`-category diagnostic.
+    pub fn weight_artifact(
+        subject: impl Into<String>,
+        expected: impl Into<String>,
+        actual: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::new(
+            ErrorCategory::WeightArtifact,
+            subject,
+            expected,
+            actual,
+            message,
+        )
+    }
+
+    /// Creates a `CallerApi`-category diagnostic.
+    pub fn caller_api(
+        subject: impl Into<String>,
+        expected: impl Into<String>,
+        actual: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::new(ErrorCategory::CallerApi, subject, expected, actual, message)
     }
 }
 
@@ -70,6 +107,8 @@ impl fmt::Display for Diagnostic {
         )
     }
 }
+
+impl std::error::Error for Diagnostic {}
 
 /// Collection of all static diagnostics discovered in a single verification pass.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

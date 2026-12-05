@@ -11,8 +11,8 @@ use makos_cuda::{
     ResidentCacheSession, SafetensorsDir, StatePoolCapacity,
 };
 use makos_pool::{
-    KeyNamespace, Lease, Pool, PoolConfig, PrefixHasher, StateSpec, layout_fingerprint,
-    recommended_frame_size,
+    HitLocation, KeyNamespace, Lease, ObjectKey, PageLedger, Pool, PoolConfig, PrefixHasher,
+    StateSpec, layout_fingerprint, recommended_frame_size,
 };
 use makos_step::{DType, OutputRole, VerifiedStepGraph, verify};
 use makos_verify::{
@@ -21,7 +21,6 @@ use makos_verify::{
     sample_from_logits, sha256_hex_bytes,
 };
 use serde::{Deserialize, Serialize};
-use vericache::{HitLocation, PageLedger};
 
 use crate::ModelRuntimeBundle;
 
@@ -218,7 +217,8 @@ impl<'a> GpuModelSide<'a> {
         })?;
 
         let ctx = CudaContext::new(bundle.device_ordinal).map_err(map_cuda_err)?;
-        let store = SafetensorsDir::open(&bundle.weights_path).map_err(map_cuda_err)?;
+        let store =
+            SafetensorsDir::open(&bundle.weights_path).map_err(|err| map_cuda_err(err.into()))?;
         let engine = Engine::load(
             ctx,
             verified,
@@ -563,7 +563,6 @@ impl<'a> GpuModelSide<'a> {
         }
 
         let resident = self.engine.resident_arc();
-        let compute_raw = self.engine.primary_compute_stream_raw();
         let mut total_dram_hits = 0usize;
         let mut total_nvme_hits = 0usize;
         let mut total_published_chunks = 0usize;
@@ -583,7 +582,7 @@ impl<'a> GpuModelSide<'a> {
 
         resident
             .with_cache_session(cache_cfg, |session| {
-                let compute_stream = session.ledger().register_compute_stream(compute_raw)?;
+                let compute_stream = session.register_engine_compute_stream(&self.engine)?;
 
                 for (turn_idx, prompt) in turns.iter().enumerate() {
                     if prompt.is_empty() {
@@ -699,9 +698,6 @@ impl<'a> GpuModelSide<'a> {
                         && !fetched_per_seq.is_empty()
                         && let Some(dst_slot) = lease.slot_id()
                     {
-                        // Drain any asynchronous zero-fill on `dst_slot` before writing hydrated
-                        // PerSeq bytes into the slot from host memory.
-                        self.engine.resident().sync_transfer_stream()?;
                         for (state_name, bytes) in &fetched_per_seq {
                             session.write_per_seq_slot_bytes(state_name, dst_slot, bytes)?;
                         }
@@ -824,9 +820,9 @@ impl<'a> GpuModelSide<'a> {
                     total_published_chunks += published_turn;
 
                     // Record read watermark and retire in-flight seals before optional cascade.
-                    let read_sync = session.ledger().record_compute_sync(compute_stream)?;
+                    let read_sync = session.record_engine_compute_sync(compute_stream)?;
                     lease.record_read(session.ledger(), read_sync);
-                    self.engine.primary_compute_stream().synchronize()?;
+                    self.engine.synchronize_compute()?;
                     let _ = turn_pool.poll(session.ledger()).map_err(CudaError::from)?;
 
                     let wipe_pages = lease.page_table().to_vec();
@@ -835,36 +831,14 @@ impl<'a> GpuModelSide<'a> {
                     let _ = turn_pool.poll(session.ledger()).map_err(CudaError::from)?;
 
                     if vc_cfg.evict_gpu_between_turns {
-                        let total_gpu_pages = session.ledger().total_pages();
-                        let _ = session.ledger().evict_cold(total_gpu_pages as usize)?;
+                        let per_seq_refs: Vec<&str> =
+                            self.per_seq_states.iter().map(String::as_str).collect();
+                        let _ = session.evict_all_cold_pages_and_wipe_vmm(
+                            &wipe_pages,
+                            wipe_slot,
+                            &per_seq_refs,
+                        )?;
                         let _ = turn_pool.poll(session.ledger()).map_err(CudaError::from)?;
-                        let free_after = session.ledger().free_pages();
-                        if free_after != total_gpu_pages {
-                            return Err(CudaError::cuda_driver(
-                                "evict_gpu_between_turns",
-                                format!("all {total_gpu_pages} GPU pages evicted before VMM wipe"),
-                                format!(
-                                    "{free_after} free pages ({} still resident/pinned)",
-                                    total_gpu_pages.saturating_sub(free_after)
-                                ),
-                                "refusing to zero GPU VMM pages while VeriCache frames remain pinned or un-evicted",
-                            ));
-                        }
-                        resident.with_transfer_stream(|stream| {
-                            if let Some(p) = resident.paged_pool() {
-                                for &pid in &wipe_pages {
-                                    p.zero_page_async(pid, stream)?;
-                                }
-                            }
-                            if let Some(sid) = wipe_slot {
-                                for state_name in &self.per_seq_states {
-                                    if let Some(p) = resident.state(state_name) {
-                                        p.zero_slot_async(sid, stream)?;
-                                    }
-                                }
-                            }
-                            stream.synchronize()
-                        })?;
                     }
 
                     turn_outputs.push(RunTurnOutput {
@@ -1737,7 +1711,7 @@ pub fn bytes_to_f32_vec(raw: &[u8], dtype: DType) -> Result<Vec<f32>, VerifyErro
     }
 }
 
-type SlotKeyGroup = (String, Vec<vericache::ObjectKey>);
+type SlotKeyGroup = (String, Vec<ObjectKey>);
 
 #[allow(clippy::too_many_arguments)]
 fn probe_cached_prefix(

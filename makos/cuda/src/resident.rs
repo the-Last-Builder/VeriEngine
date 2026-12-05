@@ -17,9 +17,9 @@ use makos_step::{
 };
 use sha2::{Digest, Sha256};
 use vericache::{
-    CascadeTiering, CpuOnlyRuntime, CudaRuntime, DefaultPolicy, GpuConfig, HitLocation,
-    LruEviction, NoTransport, NvmeConfig, ObjectKey, PageLedger, ProbeAllPeers, ReadHit,
-    StorageConfig, VeriCache,
+    CascadeTiering, ComputeStreamId, ComputeSyncToken, CpuOnlyRuntime, CudaRuntime, DefaultPolicy,
+    GpuConfig, HitLocation, LruEviction, NoTransport, NvmeConfig, ObjectKey, PageLedger,
+    ProbeAllPeers, ReadHit, StorageConfig, VeriCache,
 };
 
 use crate::error::CudaError;
@@ -167,6 +167,104 @@ impl ResidentCacheSession<'_, '_, '_> {
         self.ledger_ref().probe_local(keys)
     }
 
+    /// Registers `engine`'s primary compute lane (`lane 0`) with this session's `PageLedger`
+    /// without exposing raw `CUstream` handles outside `makos-cuda`.
+    pub fn register_engine_compute_stream(
+        &mut self,
+        engine: &crate::Engine,
+    ) -> Result<ComputeStreamId, CudaError> {
+        if !std::ptr::eq(engine.resident(), self.resident) {
+            return Err(CudaError::caller_api(
+                "ResidentCacheSession::register_engine_compute_stream",
+                "Engine sharing this session's ResidentResources",
+                "Engine bound to a different ResidentResources instance",
+                "cannot register a compute stream from an unrelated Engine onto this cache session",
+            ));
+        }
+        let raw_stream = engine.primary_compute_stream_raw();
+        self.ledger()
+            .register_compute_stream(raw_stream)
+            .map_err(CudaError::from)
+    }
+
+    /// Records a compute-lane completion watermark token on `stream` for read-retirement fencing.
+    pub fn record_engine_compute_sync(
+        &mut self,
+        stream: ComputeStreamId,
+    ) -> Result<ComputeSyncToken, CudaError> {
+        self.ledger()
+            .record_compute_sync(stream)
+            .map_err(CudaError::from)
+    }
+
+    /// Cascades all cold GPU VRAM pages to Host DRAM / NVMe and zeroes specified VMM pages and
+    /// `PerSeq` state slots on the dedicated transfer stream.
+    ///
+    /// Enforces a mandatory safety interlock: if any GPU page remains pinned or un-evicted after
+    /// `evict_cold` + `poll_and_reap` (`free_pages != total_pages`), returns `CudaDriver` error
+    /// and refuses to zero any GPU VMM memory.
+    pub fn evict_all_cold_pages_and_wipe_vmm(
+        &mut self,
+        wipe_pages: &[u32],
+        wipe_slot: Option<u32>,
+        per_seq_states: &[&str],
+    ) -> Result<usize, CudaError> {
+        let total_gpu_pages = self.ledger_ref().total_pages();
+        let evicted = self
+            .ledger()
+            .evict_cold(total_gpu_pages as usize)
+            .map_err(CudaError::from)?;
+        let _ = self.ledger().poll_and_reap().map_err(CudaError::from)?;
+        let free_after = self.ledger_ref().free_pages();
+        if free_after != total_gpu_pages {
+            return Err(CudaError::cuda_driver(
+                "ResidentCacheSession::evict_all_cold_pages_and_wipe_vmm",
+                format!("all {total_gpu_pages} GPU pages evicted before VMM wipe"),
+                format!(
+                    "{free_after} free pages ({} still resident/pinned)",
+                    total_gpu_pages.saturating_sub(free_after)
+                ),
+                "refusing to zero GPU VMM pages while VeriCache frames remain pinned or un-evicted",
+            ));
+        }
+        if !wipe_pages.is_empty() && self.resident.paged_pool().is_none() {
+            return Err(CudaError::caller_api(
+                "ResidentCacheSession::evict_all_cold_pages_and_wipe_vmm",
+                "empty wipe_pages for unpaged ResidentResources",
+                format!("{} page ids", wipe_pages.len()),
+                "cannot wipe paged VMM pages when ResidentResources has no paged pool",
+            ));
+        }
+        if wipe_slot.is_some() {
+            for &state_name in per_seq_states {
+                if !self.resident.states.contains_key(state_name) {
+                    return Err(CudaError::caller_api(
+                        format!("evict_all_cold_pages_and_wipe_vmm({state_name})"),
+                        "declared resident PerSeq state name",
+                        state_name,
+                        "PerSeq state not found in ResidentResources",
+                    ));
+                }
+            }
+        }
+        self.resident.with_transfer_stream(|stream| {
+            if let Some(paged) = self.resident.paged_pool() {
+                for &pid in wipe_pages {
+                    paged.zero_page_async(pid, stream)?;
+                }
+            }
+            if let Some(sid) = wipe_slot {
+                for &state_name in per_seq_states {
+                    if let Some(pool) = self.resident.states.get(state_name) {
+                        pool.zero_slot_async(sid, stream)?;
+                    }
+                }
+            }
+            stream.synchronize()
+        })?;
+        Ok(evicted)
+    }
+
     /// Publishes one `PerSeq` recurrent state slot into immutable `VeriCache` Host DRAM frames.
     pub fn publish_per_seq_slot(
         &mut self,
@@ -214,6 +312,9 @@ impl ResidentCacheSession<'_, '_, '_> {
     }
 
     /// Uploads previously fetched `PerSeq` host bytes into `dst_slot_id`.
+    ///
+    /// Synchronizes the dedicated transfer stream first so any prior asynchronous slot zero-fill
+    /// from [`crate::Engine::apply_copy_plan_async`] completes before host bytes are written.
     pub fn write_per_seq_slot_bytes(
         &self,
         state_name: &str,
@@ -228,6 +329,7 @@ impl ResidentCacheSession<'_, '_, '_> {
                 "PerSeq state not found in ResidentResources",
             )
         })?;
+        self.resident.sync_transfer_stream()?;
         pool.write_slot_slice_from_host(dst_slot_id, 0, bytes)
     }
 
@@ -285,7 +387,7 @@ impl ResidentResources {
     ///
     /// Derived weights (`bind: None`) and `Once` initializations are populated right after by
     /// [`crate::Engine::load`].
-    pub fn allocate_and_load_bound_weights(
+    pub(crate) fn allocate_and_load_bound_weights(
         ctx: Arc<CudaContext>,
         verified: &VerifiedStepGraph,
         state_caps: &StatePoolCapacity,
@@ -451,11 +553,7 @@ impl ResidentResources {
     }
 
     /// Executes `f` with exclusive access to the dedicated non-blocking transfer stream.
-    ///
-    /// Always synchronizes the transfer stream before returning if `f` leaves async work pending?
-    /// No: callers control explicit stream synchronization (for example, batching multiple
-    /// `zero_page_async` calls followed by a single `stream.synchronize()`).
-    pub fn with_transfer_stream<F, Out>(&self, f: F) -> Result<Out, CudaError>
+    pub(crate) fn with_transfer_stream<F, Out>(&self, f: F) -> Result<Out, CudaError>
     where
         F: FnOnce(&CudaStream) -> Result<Out, CudaError>,
     {
@@ -467,7 +565,7 @@ impl ResidentResources {
     }
 
     /// Synchronizes the dedicated transfer stream, waiting for all previously enqueued transfers.
-    pub fn sync_transfer_stream(&self) -> Result<(), CudaError> {
+    pub(crate) fn sync_transfer_stream(&self) -> Result<(), CudaError> {
         let lane = self
             .transfer
             .lock()
@@ -759,7 +857,7 @@ impl ResidentResources {
 
     /// Returns the external VMM `GpuConfig` and 1:1 `frame_size` for attaching this resident
     /// Page-First merged VMM pool directly to `VeriCache` as a non-owned `GpuVram` tier.
-    pub fn external_paged_slab_config(&self) -> Option<(GpuConfig, usize)> {
+    pub(crate) fn external_paged_slab_config(&self) -> Option<(GpuConfig, usize)> {
         let paged = self.paged_pool.as_ref()?;
         match paged.layout() {
             VmmStateLayout::Paged {
@@ -901,7 +999,7 @@ impl ResidentResources {
     /// 2. `transfer_stream` executes all D2D `page_copies`, `slot_copy`, and `zero_slots`;
     /// 3. `transfer_stream` records `post_copy_event` and `compute_stream` waits on it before
     ///    issuing subsequent compute steps touching the destination pages/slot.
-    pub fn apply_copy_plan_async(
+    pub(crate) fn apply_copy_plan_async(
         &self,
         plan: &CopyPlan,
         compute_stream: &CudaStream,

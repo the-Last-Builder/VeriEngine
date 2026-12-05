@@ -20,13 +20,13 @@ pub use artifact::{
     scan_peer_sass_forbidden, sha256_hex, verify_artifact_sha256,
 };
 pub use error::CudaError;
-pub use memory::{CudaEvent, CudaStream, DeviceBuffer, VmmStateLayout, VmmStatePool};
+pub use memory::{DeviceBuffer, VmmStateLayout, VmmStatePool};
 pub use profile::{BufferHandle, Engine, EngineConfig, PendingStep, ProgramHandle, VarHandle};
 pub use resident::{
     ResidentCacheConfig, ResidentCacheSession, ResidentResources, ResidentWeight, StatePoolCapacity,
 };
 pub use sys::CudaContext;
 pub use tensors::{
-    CopySegment, DeviceTensors, RankAssignment, ResolvedWeightPlan, SafetensorsDir, TensorMeta,
-    Tensors, materialize_plan_to_host, resolve_weight_bind, write_safetensors,
+    CopySegment, DeviceTensors, HostTensors, RankAssignment, ResolvedWeightPlan, SafetensorsDir,
+    TensorMeta, Tensors, materialize_plan_to_host, resolve_weight_bind, write_safetensors,
 };

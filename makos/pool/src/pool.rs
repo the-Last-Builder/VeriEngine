@@ -575,12 +575,6 @@ impl PageNode {
         self.lease.writer_fence()
     }
 
-    /// Raw `CUevent` handle (cast to `usize`) guarding reads from this page while `Sealing`,
-    /// or `0` once `Published` (or on CPU-only runtimes).
-    pub fn writer_event_handle(&self) -> usize {
-        self.lease.writer_event_handle()
-    }
-
     /// Exact tokens captured by this page (`tokens_per_page` for full pages, `1..tpp` for partial).
     pub fn tokens(&self) -> &[u32] {
         &self.tokens

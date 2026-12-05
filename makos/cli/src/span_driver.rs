@@ -7,7 +7,7 @@ use std::ops::Range;
 use makos_contract::{StepBatch, StepInputs};
 use makos_cuda::{
     CudaContext, CudaError, Engine, EngineConfig, RankAssignment, ResidentCacheConfig,
-    SafetensorsDir, StatePoolCapacity, Tensors, VmmStateLayout,
+    SafetensorsDir, StatePoolCapacity, VmmStateLayout,
 };
 use makos_pool::{KeyNamespace, Lease, Pool, PoolConfig, StateSpec, layout_fingerprint};
 use makos_step::{BufferKind, VerifiedStepGraph};
@@ -106,7 +106,8 @@ impl<'a> GpuSpanDiffSide<'a> {
         let pool = Pool::new(pool_cfg, ns).map_err(map_pool_err)?;
 
         let ctx = CudaContext::new(bundle.device_ordinal).map_err(map_cuda_err)?;
-        let store = SafetensorsDir::open(&bundle.weights_path).map_err(map_cuda_err)?;
+        let store =
+            SafetensorsDir::open(&bundle.weights_path).map_err(|err| map_cuda_err(err.into()))?;
         let mut engine = Engine::load(
             ctx,
             graph_a.clone(),

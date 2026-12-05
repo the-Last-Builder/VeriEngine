@@ -105,13 +105,7 @@ pub struct Corpus {
 
 /// Computes lowercase 64-character hex SHA-256 over arbitrary bytes.
 pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
+    makos_step::sha256_hex(bytes)
 }
 
 /// Parses and validates JSONL conversation entries from `raw`.

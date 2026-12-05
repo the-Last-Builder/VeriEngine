@@ -40,7 +40,7 @@ fn ensure_same_device(
 // ============================================================================
 
 /// Non-blocking CUDA stream owned by a [`CudaContext`].
-pub struct CudaStream {
+pub(crate) struct CudaStream {
     ctx: Arc<CudaContext>,
     raw: CUstream,
 }
@@ -51,7 +51,7 @@ unsafe impl Send for CudaStream {}
 
 impl CudaStream {
     /// Creates a new `CU_STREAM_NON_BLOCKING` stream on `ctx`.
-    pub fn new(ctx: Arc<CudaContext>) -> Result<Self, CudaError> {
+    pub(crate) fn new(ctx: Arc<CudaContext>) -> Result<Self, CudaError> {
         let raw = {
             let _lifecycle = ctx.lock_context_lifecycle();
             ctx.bind_current()?;
@@ -70,7 +70,7 @@ impl CudaStream {
     }
 
     /// Blocks the calling thread until all enqueued operations on this stream complete.
-    pub fn synchronize(&self) -> Result<(), CudaError> {
+    pub(crate) fn synchronize(&self) -> Result<(), CudaError> {
         self.ctx.bind_current()?;
         // SAFETY: `self.raw` is a valid non-null stream owned by `self`.
         let rc = unsafe { (self.ctx.driver().cuStreamSynchronize)(self.raw) };
@@ -78,7 +78,7 @@ impl CudaStream {
     }
 
     /// Enqueues a stream-side wait on `event` without blocking the host thread.
-    pub fn wait_event(&self, event: &CudaEvent) -> Result<(), CudaError> {
+    pub(crate) fn wait_event(&self, event: &CudaEvent) -> Result<(), CudaError> {
         ensure_same_device(&self.ctx, &event.ctx, "CudaStream::wait_event")?;
         self.ctx.bind_current()?;
         // SAFETY: Both `self.raw` and `event.raw` are valid live CUDA handles on the same context.
@@ -87,8 +87,8 @@ impl CudaStream {
     }
 
     /// Enqueues a stream-side wait on an externally owned `CUevent` handle (cast to `usize`,
-    /// e.g. from `CopyPlan.wait_events` / `PageLease::writer_event_handle()`).
-    pub fn wait_raw_event(&self, raw_event: usize) -> Result<(), CudaError> {
+    /// e.g. from `CopyPlan.wait_events`).
+    pub(crate) fn wait_raw_event(&self, raw_event: usize) -> Result<(), CudaError> {
         if raw_event == 0 {
             return Ok(());
         }
@@ -116,7 +116,7 @@ impl Drop for CudaStream {
 }
 
 /// Lightweight CUDA event (`CU_EVENT_DISABLE_TIMING`) for cross-lane ordering and async sync.
-pub struct CudaEvent {
+pub(crate) struct CudaEvent {
     ctx: Arc<CudaContext>,
     raw: CUevent,
 }
@@ -126,7 +126,7 @@ unsafe impl Send for CudaEvent {}
 
 impl CudaEvent {
     /// Creates a new lightweight event with timing disabled.
-    pub fn new(ctx: Arc<CudaContext>) -> Result<Self, CudaError> {
+    pub(crate) fn new(ctx: Arc<CudaContext>) -> Result<Self, CudaError> {
         let raw = {
             let _lifecycle = ctx.lock_context_lifecycle();
             ctx.bind_current()?;
@@ -140,7 +140,7 @@ impl CudaEvent {
     }
 
     /// Records this event onto `stream`.
-    pub fn record(&self, stream: &CudaStream) -> Result<(), CudaError> {
+    pub(crate) fn record(&self, stream: &CudaStream) -> Result<(), CudaError> {
         ensure_same_device(&self.ctx, &stream.ctx, "CudaEvent::record")?;
         self.ctx.bind_current()?;
         // SAFETY: `self.raw` and `stream.raw` are valid live CUDA handles on `self.ctx`.
@@ -149,7 +149,7 @@ impl CudaEvent {
     }
 
     /// Blocks the calling thread until this event completes on the GPU.
-    pub fn synchronize(&self) -> Result<(), CudaError> {
+    pub(crate) fn synchronize(&self) -> Result<(), CudaError> {
         self.ctx.bind_current()?;
         // SAFETY: `self.raw` is a valid live CUDA event owned by `self`.
         let rc = unsafe { (self.ctx.driver().cuEventSynchronize)(self.raw) };
@@ -243,7 +243,7 @@ impl DeviceBuffer {
     }
 
     /// Synchronously uploads `src` bytes into `[byte_offset..byte_offset + src.len())`.
-    pub fn copy_from_host(&self, byte_offset: usize, src: &[u8]) -> Result<(), CudaError> {
+    pub(crate) fn copy_from_host(&self, byte_offset: usize, src: &[u8]) -> Result<(), CudaError> {
         let end = byte_offset.checked_add(src.len()).ok_or_else(|| {
             CudaError::caller_api(
                 "DeviceBuffer::copy_from_host",
@@ -280,7 +280,7 @@ impl DeviceBuffer {
     }
 
     /// Synchronously downloads `[byte_offset..byte_offset + dst.len())` into `dst`.
-    pub fn copy_to_host(&self, byte_offset: usize, dst: &mut [u8]) -> Result<(), CudaError> {
+    pub(crate) fn copy_to_host(&self, byte_offset: usize, dst: &mut [u8]) -> Result<(), CudaError> {
         let end = byte_offset.checked_add(dst.len()).ok_or_else(|| {
             CudaError::caller_api(
                 "DeviceBuffer::copy_to_host",
@@ -319,7 +319,7 @@ impl DeviceBuffer {
     /// Uploads `src` into `[byte_offset..byte_offset + src.len())` ordered strictly on `stream`
     /// and synchronizes `stream` before returning so the transfer is both safe for borrowed host
     /// memory and ordered ahead of subsequent work on non-blocking `stream`.
-    pub fn copy_from_host_on_stream(
+    pub(crate) fn copy_from_host_on_stream(
         &self,
         byte_offset: usize,
         src: &[u8],
@@ -366,7 +366,7 @@ impl DeviceBuffer {
 
     /// Downloads `[byte_offset..byte_offset + dst.len())` into `dst` ordered strictly on `stream`
     /// and synchronizes `stream` before returning.
-    pub fn copy_to_host_on_stream(
+    pub(crate) fn copy_to_host_on_stream(
         &self,
         byte_offset: usize,
         dst: &mut [u8],
@@ -412,7 +412,7 @@ impl DeviceBuffer {
     }
 
     /// Zero-fills this entire device buffer asynchronously on `stream`.
-    pub fn zero_on_stream(&self, stream: &CudaStream) -> Result<(), CudaError> {
+    pub(crate) fn zero_on_stream(&self, stream: &CudaStream) -> Result<(), CudaError> {
         ensure_same_device(&self.ctx, &stream.ctx, "DeviceBuffer::zero_on_stream")?;
         self.ctx.bind_current()?;
         // SAFETY: `self.ptr` points to `self.size_bytes` valid allocated device bytes and `stream`
@@ -1135,7 +1135,11 @@ impl VmmStatePool {
     }
 
     /// Zero-fills one physical page asynchronously on `stream`.
-    pub fn zero_page_async(&self, page_id: u32, stream: &CudaStream) -> Result<(), CudaError> {
+    pub(crate) fn zero_page_async(
+        &self,
+        page_id: u32,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
         ensure_same_device(&self.ctx, &stream.ctx, "VmmStatePool::zero_page_async")?;
         let (ptr, len) = self.page_span(page_id)?;
         self.ctx.bind_current()?;
@@ -1145,7 +1149,11 @@ impl VmmStatePool {
     }
 
     /// Zero-fills one physical per-sequence slot asynchronously on `stream`.
-    pub fn zero_slot_async(&self, slot_id: u32, stream: &CudaStream) -> Result<(), CudaError> {
+    pub(crate) fn zero_slot_async(
+        &self,
+        slot_id: u32,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
         ensure_same_device(&self.ctx, &stream.ctx, "VmmStatePool::zero_slot_async")?;
         let (ptr, len) = self.slot_span(slot_id)?;
         self.ctx.bind_current()?;
@@ -1156,7 +1164,11 @@ impl VmmStatePool {
 
     /// Enqueues all device-to-device copies and zero-fills from a [`CopyPlan`] applicable to
     /// this state pool onto `stream` without blocking.
-    pub fn enqueue_copy_plan(&self, plan: &CopyPlan, stream: &CudaStream) -> Result<(), CudaError> {
+    pub(crate) fn enqueue_copy_plan(
+        &self,
+        plan: &CopyPlan,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
         ensure_same_device(&self.ctx, &stream.ctx, "VmmStatePool::enqueue_copy_plan")?;
         self.ctx.bind_current()?;
         let driver = self.ctx.driver();

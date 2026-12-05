@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Explicit single-GPU end-to-end verification suite for the 2-layer exact-oracle Toy model.
 //!
 //! Covers:
@@ -17,7 +19,7 @@ use std::process::Command;
 use makos_contract::{ModelPackage, StepBatch, StepInputs};
 use makos_cuda::{
     CudaContext, Engine, EngineConfig, RankAssignment, ResidentCacheConfig, SafetensorsDir,
-    StatePoolCapacity, Tensors, sha256_hex,
+    StatePoolCapacity, sha256_hex,
 };
 use makos_model_package_template::{
     BUF_LOGITS_OUT, KV_STATE_NAME, REC_STATE_NAME, TOY_GRAPH_NAME, TOY_STEP_PROGRAM,
@@ -25,12 +27,12 @@ use makos_model_package_template::{
     build_alt_residual_candidate, build_toy_step_graph, pack_page_tables,
 };
 use makos_pool::{
-    KeyNamespace, Pool, PoolConfig, PrefixHasher, layout_fingerprint, recommended_frame_size,
+    HitLocation, KeyNamespace, Pool, PoolConfig, PrefixHasher, layout_fingerprint,
+    recommended_frame_size,
 };
 use makos_step::{
     DType, ErrorCategory, LaunchArg, ModuleKind, ScalarExpr, splice_and_verify, verify,
 };
-use vericache::HitLocation;
 
 fn work_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("makos-toy-gpu-{}-{tag}", std::process::id()));
@@ -214,12 +216,11 @@ fn toy_eager_vs_cuda_graph_parity_and_oracle_match() {
         let mut oracle = ToyOracle::new(cfg.clone(), weights.clone());
         let mut step_bytes = Vec::new();
         let resident = engine.resident_arc();
-        let compute_raw = engine.primary_compute_stream_raw();
 
         resident
             .with_cache_session(ResidentCacheConfig::ephemeral(), |session| {
+                let s0 = session.register_engine_compute_stream(&engine)?;
                 let ledger = session.ledger();
-                let s0 = ledger.register_compute_stream(compute_raw)?;
 
                 // Step 1: 10-token prompt crossing the 8-token KV page boundary.
                 let prompt_toks = vec![1, 5, 9, 13, 17, 21, 25, 29, 33, 37];
@@ -626,10 +627,9 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
     let prompt_tokens: Vec<u32> = (1..=32).collect();
 
     let resident = engine.resident_arc();
-    let compute_raw = engine.primary_compute_stream_raw();
     resident
         .with_cache_session(ResidentCacheConfig::new(8), |session| {
-            let s0 = session.ledger().register_compute_stream(compute_raw)?;
+            let s0 = session.register_engine_compute_stream(&engine)?;
 
             // 1. Run 32-token prompt (= 4 full KV pages + 1 PerSeq slot) and capture continuous
             //    reference next-token logits before GPU -> Host DRAM cascade demotion.
@@ -715,7 +715,7 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
             let ckpt = pool
                 .retire(session.ledger(), lease_src, 32, Some(s0))
                 .expect("retire 32-token Toy prompt");
-            engine.primary_compute_stream().synchronize()?;
+            engine.synchronize_compute()?;
             for _ in 0..10_000 {
                 let _ = pool.poll(session.ledger()).unwrap();
                 if ckpt.is_published() {
@@ -728,20 +728,16 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
             // Drop checkpoint, cascade-evict all 4 GPU HBM pages into Host DRAM, and wipe ALL GPU VMM memory!
             drop(ckpt);
             let _ = pool.poll(session.ledger()).unwrap();
-            let evicted = session.ledger().evict_cold(16)?;
+            let all_pages: Vec<u32> = (0..16).collect();
+            let evicted = session.evict_all_cold_pages_and_wipe_vmm(
+                &all_pages,
+                Some(src_slot),
+                &[REC_STATE_NAME],
+            )?;
             assert!(
                 evicted >= 4,
                 "expected all 4 GPU pages demoted to Host DRAM"
             );
-            resident.with_transfer_stream(|stream| {
-                let kv_pool = resident.state(KV_STATE_NAME).unwrap();
-                let rec_pool = resident.state(REC_STATE_NAME).unwrap();
-                for pid in 0..16u32 {
-                    kv_pool.zero_page_async(pid, stream)?;
-                }
-                rec_pool.zero_slot_async(src_slot, stream)?;
-                stream.synchronize()
-            })?;
 
             // 3. Rehydrate all 4 KV pages via unified Pool::hydrate_from_ledger (Host DRAM -> GPU VMM)
             //    + PerSeq slot, verify exact per-page & per-slot SHA-256 parity and byte-for-byte logits!

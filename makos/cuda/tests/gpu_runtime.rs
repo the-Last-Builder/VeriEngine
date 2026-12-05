@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Explicit single-GPU integration tests for `makos-cuda`.
 //!
 //! These tests NEVER skip silently when a GPU or `nvcc` is absent; run them only on a host
@@ -11,8 +13,7 @@ use std::sync::Arc;
 
 use makos_cuda::{
     CudaContext, DeviceTensors, Engine, EngineConfig, RankAssignment, ResidentCacheConfig,
-    SafetensorsDir, StatePoolCapacity, Tensors, scan_peer_sass_forbidden, sha256_hex,
-    write_safetensors,
+    SafetensorsDir, StatePoolCapacity, scan_peer_sass_forbidden, sha256_hex, write_safetensors,
 };
 use makos_pool::{
     CopyPlan, KeyNamespace, Pool, PoolConfig, PrefixHasher, StateSpec, layout_fingerprint,
@@ -1298,12 +1299,7 @@ fn vmm_copy_plan_and_device_tensors_in_place_weight_refresh() {
         .unwrap();
     assert_eq!(eng.resident().weight_device_ptrs()["w_vec"], orig_w_ptr);
     let mut w_host = vec![0u8; 32];
-    eng.resident()
-        .weight("w_vec")
-        .unwrap()
-        .buffer
-        .copy_to_host(0, &mut w_host)
-        .unwrap();
+    eng.read_buffer_debug("w_vec", 0, &mut w_host).unwrap();
     assert_eq!(bytes_to_f32(&w_host), vec![7.5; 8]);
 
     let _ = fs::remove_dir_all(&dir);
@@ -1604,11 +1600,7 @@ fn derive_per_call_source_liveness_var_handles_and_cuobjdump_sass() {
     // Verify every derived weight buffer holds exact `src * 2.0`.
     for l in 0..3usize {
         let mut host = vec![0u8; layer_bytes as usize];
-        eng.resident()
-            .weight(&format!("w_{l}"))
-            .unwrap()
-            .buffer
-            .copy_to_host(0, &mut host)
+        eng.read_buffer_debug(&format!("w_{l}"), 0, &mut host)
             .unwrap();
         let got = bytes_to_f32(&host);
         for (i, &v) in got.iter().enumerate() {
@@ -1684,12 +1676,7 @@ fn derive_per_call_source_liveness_var_handles_and_cuobjdump_sass() {
         .expect("Engine::refresh_weights_in_place must re-run Derive programs");
     assert_eq!(eng.resident().weight_device_ptrs(), w_ptrs_before);
     let mut w2_host = vec![0u8; layer_bytes as usize];
-    eng.resident()
-        .weight("w_2")
-        .unwrap()
-        .buffer
-        .copy_to_host(0, &mut w2_host)
-        .unwrap();
+    eng.read_buffer_debug("w_2", 0, &mut w2_host).unwrap();
     let w2_got = bytes_to_f32(&w2_host);
     for (i, &v) in w2_got.iter().enumerate() {
         let expected = (12.0 + (i as f32) * 0.5) * 2.0;
@@ -1931,10 +1918,9 @@ fn extended_smem_max_sharded_5mib_double_buf_engine_send_and_pending_limit_no_mu
     assert_eq!(store.bytes_read_from_disk(), big_bytes);
 
     // Spot-check first, middle (past 4 MiB boundary), and last floats of the 5 MiB resident weight.
-    let w_buf = &eng.resident().weight("w_big").unwrap().buffer;
     for idx in [0usize, 1_048_576, big_elems - 1] {
         let mut raw = [0u8; 4];
-        w_buf.copy_to_host(idx * 4, &mut raw).unwrap();
+        eng.read_buffer_debug("w_big", idx * 4, &mut raw).unwrap();
         assert_eq!(f32::from_le_bytes(raw), big_vals[idx]);
     }
 
@@ -2496,15 +2482,13 @@ extern "C" __global__ void fill_big_page_u32(
     let key0 = ns.derive_full_page_key(PrefixHasher::digest_of(&[1, 2, 3, 4, 5, 6, 7, 8]), 0);
 
     let resident = eng.resident_arc();
-    let compute_raw = eng.primary_compute_stream_raw();
     resident
         .with_cache_session(ResidentCacheConfig::new(4), |session| {
             assert_eq!(session.frame_size(), 8192);
-            let ledger = session.ledger();
-            let s0 = ledger
-                .register_compute_stream(compute_raw)
+            let s0 = session
+                .register_engine_compute_stream(&eng)
                 .expect("register compute stream");
-            let res = ledger.reserve_page().expect("reserve GPU page");
+            let res = session.ledger().reserve_page().expect("reserve GPU page");
             let src_pid = res.page_id();
             if src_pid != 0 {
                 let copy = CopyPlan {
@@ -2513,13 +2497,14 @@ extern "C" __global__ void fill_big_page_u32(
                 };
                 eng.apply_copy_plan_async(&copy)?;
             }
-            let outcome = ledger
+            let outcome = session
+                .ledger()
                 .seal_reserved(res, key0, Some(s0))
                 .expect("seal external GPU page");
             assert!(!outcome.superseded_existing);
             let mut published = false;
             for _ in 0..10_000 {
-                let _ = ledger.poll_and_reap().expect("poll_and_reap");
+                let _ = session.ledger().poll_and_reap().expect("poll_and_reap");
                 if outcome.lease.is_published() {
                     published = true;
                     break;
@@ -2527,26 +2512,32 @@ extern "C" __global__ void fill_big_page_u32(
                 std::thread::yield_now();
             }
             assert!(published, "sealed GPU page must transition to Published");
+
+            // Safety interlock: evict + wipe must refuse while a lease is still pinned.
+            let pinned_err = session
+                .evict_all_cold_pages_and_wipe_vmm(&[0, 1, 2, 3], None, &[])
+                .expect_err("pinned lease must block VMM wipe");
+            assert_eq!(pinned_err.category, ErrorCategory::CudaDriver);
+
             drop(outcome);
-            let _ = ledger.poll_and_reap().expect("reap dropped lease");
+            let _ = session
+                .ledger()
+                .poll_and_reap()
+                .expect("reap dropped lease");
 
             // Evict GPU VRAM -> cascade demotes page into Host DRAM, then zero all VMM pages.
-            let evicted = ledger.evict_cold(4).expect("evict cold GPU frames");
+            let evicted = session
+                .evict_all_cold_pages_and_wipe_vmm(&[0, 1, 2, 3], None, &[])
+                .expect("evict cold GPU frames and wipe VMM");
             assert!(evicted >= 1);
             assert_eq!(
-                ledger.probe_local(&[key0]),
+                session.probe_local(&[key0]),
                 vec![Some(HitLocation::LocalDram)]
             );
-            resident.with_transfer_stream(|s| {
-                let pool = resident.paged_pool().unwrap();
-                for pid in 0..4u32 {
-                    pool.zero_page_async(pid, s)?;
-                }
-                s.synchronize()
-            })?;
 
             // Promote from Host DRAM back into external VMM GPU pool and verify SHA-256 parity.
-            let promoted = ledger
+            let promoted = session
+                .ledger()
                 .promote_to_hot(key0, Some(s0))
                 .expect("promote_to_hot")
                 .expect("Host DRAM hit");
@@ -2556,7 +2547,7 @@ extern "C" __global__ void fill_big_page_u32(
                 .read_page_to_host(promoted.page_id())?;
             assert_eq!(sha256_hex(&hydrated_bytes), orig_sha);
             drop(promoted);
-            let _ = ledger.poll_and_reap().expect("cleanup reap");
+            let _ = session.ledger().poll_and_reap().expect("cleanup reap");
             Ok(())
         })
         .expect("external-VMM PageLedger cascade roundtrip");
@@ -3387,7 +3378,7 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
         wait_events: vec![],
     };
     eng.apply_copy_plan_async(&plan).unwrap();
-    eng.primary_compute_stream().synchronize().unwrap();
+    eng.synchronize_compute().unwrap();
     assert_eq!(
         paged.read_plane_page_to_host("plane_a", 1).unwrap(),
         expected_a
@@ -3403,7 +3394,6 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
     let ns = KeyNamespace::new("tenant-mp", fp).unwrap();
     let pool = Pool::new(PoolConfig::from_specs(&specs, 4, 0).unwrap(), ns).unwrap();
     let resident = eng.resident_arc();
-    let compute_raw = eng.primary_compute_stream_raw();
     resident
         .with_cache_session(ResidentCacheConfig::new(4), |session| {
             // Re-entrant / concurrent session on the same external VMM slab must be rejected.
@@ -3412,11 +3402,10 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
                 .expect_err("nested with_cache_session must fail with CallerApi");
             assert_eq!(nested_err.category, ErrorCategory::CallerApi);
 
-            let ledger = session.ledger();
-            let s0 = ledger
-                .register_compute_stream(compute_raw)
+            let s0 = session
+                .register_engine_compute_stream(&eng)
                 .expect("register compute stream");
-            let (mut lease, _) = pool.lease(ledger, 4).expect("lease 1 page");
+            let (mut lease, _) = pool.lease(session.ledger(), 4).expect("lease 1 page");
             let pid = lease.page_table()[0];
             if pid != 0 {
                 eng.apply_copy_plan_async(&CopyPlan {
@@ -3426,10 +3415,10 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
             }
             lease.advance_filled_tokens(&[10, 20, 30, 40]).unwrap();
             let ckpt = pool
-                .retire(ledger, lease, 4, Some(s0))
+                .retire(session.ledger(), lease, 4, Some(s0))
                 .expect("retire merged page");
             for _ in 0..10_000 {
-                let _ = pool.poll(ledger).expect("poll");
+                let _ = pool.poll(session.ledger()).expect("poll");
                 if ckpt.is_published() {
                     break;
                 }
@@ -3437,19 +3426,16 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
             }
             assert!(ckpt.is_published());
             drop(ckpt);
-            let _ = pool.poll(ledger).expect("reap lease");
-            assert!(ledger.evict_cold(4).expect("demote GPU -> DRAM") >= 1);
-
-            resident.with_transfer_stream(|s| {
-                let p = resident.paged_pool().unwrap();
-                for idx in 0..4u32 {
-                    p.zero_page_async(idx, s)?;
-                }
-                s.synchronize()
-            })?;
+            let _ = pool.poll(session.ledger()).expect("reap lease");
+            assert!(
+                session
+                    .evict_all_cold_pages_and_wipe_vmm(&[0, 1, 2, 3], None, &[])
+                    .expect("demote GPU -> DRAM and wipe VMM")
+                    >= 1
+            );
 
             let hyd = pool
-                .hydrate_from_ledger(ledger, None, &[10, 20, 30, 40], 4, 4, Some(s0))
+                .hydrate_from_ledger(session.ledger(), None, &[10, 20, 30, 40], 4, 4, Some(s0))
                 .expect("hydrate merged page from Host DRAM");
             assert_eq!(hyd.hydrated_tokens, 4);
             assert_eq!(hyd.ledger_hit_pages, 1);
@@ -3469,7 +3455,7 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
                 expected_b
             );
             drop(hyd);
-            let _ = pool.poll(ledger).expect("cleanup");
+            let _ = pool.poll(session.ledger()).expect("cleanup");
             Ok(())
         })
         .expect("merged-frame PageLedger roundtrip");

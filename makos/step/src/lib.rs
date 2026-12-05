@@ -9,6 +9,7 @@ pub mod builder;
 pub mod candidate;
 pub mod ir;
 pub mod verify;
+pub mod weights;
 
 pub use builder::StepBuilder;
 pub use candidate::{
@@ -26,4 +27,9 @@ pub use ir::{
 pub use verify::{
     VerifiedStepGraph, parse_target_sm, target_sm_compatible_with_device,
     tensormap_footprint_bytes, verify,
+};
+pub use weights::{
+    CopySegment, HostTensors, RankAssignment, ResolvedWeightPlan, SafetensorsDir, TensorMeta,
+    checked_shape_product, materialize_plan_to_host, read_disjoint_ops_to_host,
+    resolve_weight_bind, sha256_hex, write_safetensors,
 };
