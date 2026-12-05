@@ -136,3 +136,14 @@ impl From<PoolError> for CudaError {
         )
     }
 }
+
+impl From<vericache::CacheError> for CudaError {
+    fn from(err: vericache::CacheError) -> Self {
+        Self::cuda_driver(
+            "VeriCache",
+            "successful VeriCache operation",
+            "CacheError",
+            err.to_string(),
+        )
+    }
+}

@@ -2250,10 +2250,28 @@ impl Engine {
     }
 
     /// Clones a shared `Arc<ResidentResources>` handle so callers can overlap dedicated
-    /// transfer-stream operations (`VeriCache` pinning/hydration, `CopyPlan`) with concurrent
+    /// transfer-stream operations (`CopyPlan`, `VeriCache` sessions) with concurrent
     /// compute steps on `Engine`.
     pub fn resident_arc(&self) -> Arc<ResidentResources> {
         Arc::clone(&self.resident)
+    }
+
+    /// Borrows the primary compute stream (`lane 0`) used for step execution and CUDA Graph launch.
+    pub fn primary_compute_stream(&self) -> &CudaStream {
+        &self.profile.lanes[0]
+    }
+
+    /// Returns the raw `CUstream` handle (cast to `usize`) of the primary compute stream (`lane 0`)
+    /// for registration with [`vericache::PageLedger::register_compute_stream`].
+    pub fn primary_compute_stream_raw(&self) -> usize {
+        self.profile.lanes[0].raw() as usize
+    }
+
+    /// Executes a [`makos_pool::CopyPlan`] asynchronously on the dedicated transfer stream with a
+    /// non-blocking bidirectional CUDA event fence against `lane 0` (zero host stream sync).
+    pub fn apply_copy_plan_async(&self, plan: &makos_pool::CopyPlan) -> Result<(), CudaError> {
+        self.resident
+            .apply_copy_plan_async(plan, &self.profile.lanes[0])
     }
 
     /// Number of temporary `Source` buffers freed immediately after `Derive` at load time.
@@ -3254,19 +3272,18 @@ fn compile_launch_arg(
                     call_offset: compile_expr_track(call_off, var_index_map, used_vars)?,
                     launch_offset: compile_expr_track(byte_offset, var_index_map, used_vars)?,
                 }),
-                (ParamKind::State, CallArg::State { name: state_name }) => {
-                    let pool = resident.state(state_name).ok_or_else(|| {
-                        CudaError::verify(
-                            format!("states.{state_name}"),
-                            "present resident VMM state pool",
-                            "missing",
-                            "state pool missing from ResidentResources",
-                        )
-                    })?;
+                (
+                    ParamKind::State,
+                    CallArg::State {
+                        name: state_name,
+                        byte_offset: call_off,
+                    },
+                ) => {
+                    let base_ptr = resident.state_base_ptr(state_name)?;
                     Ok(CompiledArg::Pointer {
-                        base: BasePtrSource::Fixed(pool.base_ptr()),
-                        call_offset: CompiledScalarExpr::Const(0),
-                        launch_offset: CompiledScalarExpr::Const(0),
+                        base: BasePtrSource::Fixed(base_ptr),
+                        call_offset: compile_expr_track(call_off, var_index_map, used_vars)?,
+                        launch_offset: compile_expr_track(byte_offset, var_index_map, used_vars)?,
                     })
                 }
                 (ParamKind::Scalar { dtype }, CallArg::Scalar(expr)) => {
@@ -3403,16 +3420,32 @@ fn encode_tensormap_at_load(
                     )
                 })?
             }
-            CallArg::State { name } => {
-                let pool = resident.state(name).ok_or_else(|| {
+            CallArg::State { name, byte_offset } => {
+                let base = resident.state_base_ptr(name)?;
+                if !byte_offset.is_const() {
+                    return Err(CudaError::verify(
+                        format!("ops.{op_name}.tensormap({pname}).byte_offset"),
+                        "constant byte_offset for load-time TMA encoding",
+                        format!("{byte_offset:?}"),
+                        "load-time TMA TensorMap encoding requires a constant state byte_offset",
+                    ));
+                }
+                let off = byte_offset.eval(&BTreeMap::new()).map_err(|err| {
                     CudaError::verify(
-                        format!("ops.{op_name}.tensormap({pname})"),
-                        "present resident VMM state pool",
-                        name,
-                        "TMA TensorMap target state missing from ResidentResources",
+                        format!("ops.{op_name}.tensormap({pname}).byte_offset"),
+                        "evaluatable constant byte_offset",
+                        err.clone(),
+                        err,
                     )
                 })?;
-                pool.base_ptr()
+                base.checked_add(off).ok_or_else(|| {
+                    CudaError::verify(
+                        format!("ops.{op_name}.tensormap({pname})"),
+                        "valid device pointer",
+                        "overflow",
+                        "TMA state base address + offset overflow",
+                    )
+                })?
             }
             other => {
                 return Err(CudaError::verify(

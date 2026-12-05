@@ -1,10 +1,11 @@
 //! RAII GPU device memory, permanent fixed-address CUDA VMM state pools,
 //! NUMA-bound pinned host buffers, streams, and events.
 
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use makos_pool::CopyPlan;
+use makos_pool::{CopyPlan, PagedFrameLayout, PagedPlaneLayout, StateSpec};
 use makos_step::StateKind;
 
 use crate::error::CudaError;
@@ -84,6 +85,22 @@ impl CudaStream {
         // SAFETY: Both `self.raw` and `event.raw` are valid live CUDA handles on the same context.
         let rc = unsafe { (self.ctx.driver().cuStreamWaitEvent)(self.raw, event.raw, 0) };
         self.ctx.driver().check(rc, "cuStreamWaitEvent")
+    }
+
+    /// Enqueues a stream-side wait on an externally owned `CUevent` handle (cast to `usize`,
+    /// e.g. from `CopyPlan.wait_events` / `PageLease::writer_event_handle()`).
+    pub fn wait_raw_event(&self, raw_event: usize) -> Result<(), CudaError> {
+        if raw_event == 0 {
+            return Ok(());
+        }
+        self.ctx.bind_current()?;
+        // SAFETY: Caller supplies a live `CUevent` handle recorded on the same device context
+        // (such as a `VeriCache` `Sealing` page writer event); `0` is handled above.
+        let rc =
+            unsafe { (self.ctx.driver().cuStreamWaitEvent)(self.raw, raw_event as CUevent, 0) };
+        self.ctx
+            .driver()
+            .check(rc, "cuStreamWaitEvent(external_raw_event)")
     }
 }
 
@@ -431,11 +448,13 @@ impl Drop for DeviceBuffer {
 /// Layout metadata for one fixed-address persistent state pool allocated with CUDA VMM.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VmmStateLayout {
+    /// Page-First merged frame pool storing all `StateKind::Paged` planes of a model in
+    /// contiguous 4096 B-aligned frames with 128 B per-plane offsets.
     Paged {
-        bytes_per_token: u64,
         tokens_per_page: u32,
-        page_bytes: usize,
+        frame_size: usize,
         total_pages: u32,
+        planes: BTreeMap<String, PagedPlaneLayout>,
     },
     PerSeq {
         bytes_per_seq: usize,
@@ -468,6 +487,51 @@ unsafe impl Send for VmmStatePool {}
 unsafe impl Sync for VmmStatePool {}
 
 impl VmmStatePool {
+    /// Allocates one permanent fixed-address Page-First merged CUDA VMM pool covering all
+    /// declared `StateKind::Paged` planes in `paged_layout`.
+    pub fn allocate_paged_merged(
+        ctx: Arc<CudaContext>,
+        name: impl Into<String>,
+        paged_layout: PagedFrameLayout,
+        total_pages: u32,
+    ) -> Result<Self, CudaError> {
+        let name = name.into();
+        if total_pages == 0 {
+            return Err(CudaError::caller_api(
+                format!("states.{name}.total_pages"),
+                ">= 1",
+                "0",
+                "paged VMM state pool requires at least 1 page",
+            ));
+        }
+        let logical_bytes = paged_layout
+            .frame_size
+            .checked_mul(total_pages as usize)
+            .ok_or_else(|| {
+                CudaError::caller_api(
+                    format!("states.{name}"),
+                    "total merged paged state bytes fitting in usize",
+                    "overflow",
+                    "merged paged state pool total byte size overflow",
+                )
+            })?;
+        let total_bpt: u64 = paged_layout
+            .planes
+            .values()
+            .fold(0u64, |acc, p| acc.saturating_add(p.bytes_per_token));
+        let kind = StateKind::Paged {
+            bytes_per_token: total_bpt.max(1),
+            tokens_per_page: paged_layout.tokens_per_page,
+        };
+        let layout = VmmStateLayout::Paged {
+            tokens_per_page: paged_layout.tokens_per_page,
+            frame_size: paged_layout.frame_size,
+            total_pages,
+            planes: paged_layout.planes,
+        };
+        Self::allocate_vmm_region(ctx, name, kind, layout, logical_bytes)
+    }
+
     /// Allocates a permanent fixed-address CUDA VMM state pool for `kind` with the requested
     /// capacity (`total_pages` for `Paged`, `total_slots` for `PerSeq`, ignored for `Fixed`).
     pub fn allocate(
@@ -478,65 +542,34 @@ impl VmmStatePool {
         total_slots: u32,
     ) -> Result<Self, CudaError> {
         let name = name.into();
-        if !ctx.vmm_supported() {
-            return Err(CudaError::cuda_driver(
-                format!("VmmStatePool({name})"),
-                "CUDA Virtual Memory Management support",
-                "unsupported on active device",
-                "device does not support CUDA VMM fixed-address state pools",
-            ));
-        }
-
-        let (layout, logical_bytes) = match kind {
+        match kind {
             StateKind::Paged {
                 bytes_per_token,
                 tokens_per_page,
             } => {
-                if total_pages == 0 {
-                    return Err(CudaError::caller_api(
-                        format!("states.{name}.total_pages"),
-                        ">= 1",
-                        "0",
-                        "paged VMM state pool requires at least 1 page",
-                    ));
-                }
-                let page_bytes_u64 = bytes_per_token
-                    .checked_mul(u64::from(tokens_per_page))
+                let spec = StateSpec::Paged {
+                    name: name.clone(),
+                    bytes_per_token,
+                    tokens_per_page,
+                };
+                let paged_layout = PagedFrameLayout::from_specs(&[spec])
+                    .map_err(|err| {
+                        CudaError::verify(
+                            format!("states.{name}"),
+                            "valid Paged state spec",
+                            err.to_string(),
+                            "invalid Paged state spec for VMM allocation",
+                        )
+                    })?
                     .ok_or_else(|| {
                         CudaError::verify(
                             format!("states.{name}"),
-                            "page bytes fitting in u64",
-                            "overflow",
-                            "paged state page byte size overflow",
+                            "non-empty PagedFrameLayout",
+                            "None",
+                            "failed to construct PagedFrameLayout for Paged state",
                         )
                     })?;
-                let page_bytes = usize::try_from(page_bytes_u64).map_err(|_| {
-                    CudaError::verify(
-                        format!("states.{name}"),
-                        "page bytes fitting in usize",
-                        page_bytes_u64.to_string(),
-                        "page bytes exceeds usize",
-                    )
-                })?;
-                let total = page_bytes
-                    .checked_mul(total_pages as usize)
-                    .ok_or_else(|| {
-                        CudaError::caller_api(
-                            format!("states.{name}"),
-                            "total state bytes fitting in usize",
-                            "overflow",
-                            "paged state pool total byte size overflow",
-                        )
-                    })?;
-                (
-                    VmmStateLayout::Paged {
-                        bytes_per_token,
-                        tokens_per_page,
-                        page_bytes,
-                        total_pages,
-                    },
-                    total,
-                )
+                Self::allocate_paged_merged(ctx, name, paged_layout, total_pages)
             }
             StateKind::PerSeq { bytes_per_seq } => {
                 if total_slots < 2 {
@@ -565,7 +598,10 @@ impl VmmStatePool {
                             "PerSeq state pool total byte size overflow",
                         )
                     })?;
-                (
+                Self::allocate_vmm_region(
+                    ctx,
+                    name,
+                    kind,
                     VmmStateLayout::PerSeq {
                         bytes_per_seq: slot_bytes,
                         total_slots,
@@ -582,15 +618,35 @@ impl VmmStatePool {
                         "Fixed state bytes exceeds usize",
                     )
                 })?;
-                (VmmStateLayout::Fixed { bytes: b }, b)
+                Self::allocate_vmm_region(ctx, name, kind, VmmStateLayout::Fixed { bytes: b }, b)
             }
-        };
+        }
+    }
+
+    fn allocate_vmm_region(
+        ctx: Arc<CudaContext>,
+        name: String,
+        kind: StateKind,
+        layout: VmmStateLayout,
+        logical_bytes: usize,
+    ) -> Result<Self, CudaError> {
+        if !ctx.vmm_supported() {
+            return Err(CudaError::cuda_driver(
+                format!("VmmStatePool({name})"),
+                "CUDA Virtual Memory Management support",
+                "unsupported on active device",
+                "device does not support CUDA VMM fixed-address state pools",
+            ));
+        }
 
         let driver = ctx.driver();
         let (base_ptr, reserved_bytes, phys_handle) = {
             let _lifecycle = ctx.lock_context_lifecycle();
             ctx.bind_current()?;
-            let prop = CUmemAllocationProp::pinned_device(ctx.device_ordinal());
+            let prop = CUmemAllocationProp::pinned_device_vmm(
+                ctx.device_ordinal(),
+                ctx.gdr_vmm_supported(),
+            );
             let mut granularity: usize = 0;
             // SAFETY: `granularity` and `prop` are valid stack values for `cuMemGetAllocationGranularity`.
             let rc = unsafe {
@@ -732,11 +788,11 @@ impl VmmStatePool {
         self.logical_bytes
     }
 
-    /// Returns `(device_ptr, page_bytes)` for `page_id` on a `Paged` state pool.
+    /// Returns `(device_ptr, frame_size)` for merged physical frame `page_id` on a `Paged` pool.
     pub fn page_span(&self, page_id: u32) -> Result<(u64, usize), CudaError> {
         match self.layout {
             VmmStateLayout::Paged {
-                page_bytes,
+                frame_size,
                 total_pages,
                 ..
             } => {
@@ -748,8 +804,8 @@ impl VmmStatePool {
                         "page_id out of bounds for VMM state pool",
                     ));
                 }
-                let off = (page_id as u64).saturating_mul(page_bytes as u64);
-                Ok((self.base_ptr + off, page_bytes))
+                let off = (page_id as u64).saturating_mul(frame_size as u64);
+                Ok((self.base_ptr + off, frame_size))
             }
             _ => Err(CudaError::caller_api(
                 format!("states.{}", self.name),
@@ -758,6 +814,126 @@ impl VmmStatePool {
                 "page_span is only valid for Paged state pools",
             )),
         }
+    }
+
+    /// Returns the permanent fixed GPU base pointer for one named plane inside a merged `Paged` pool
+    /// (`base_ptr + plane.byte_offset`).
+    pub fn plane_base_ptr(&self, plane_name: &str) -> Result<u64, CudaError> {
+        match &self.layout {
+            VmmStateLayout::Paged { planes, .. } => {
+                let plane = planes.get(plane_name).ok_or_else(|| {
+                    CudaError::caller_api(
+                        format!("states.{plane_name}"),
+                        "declared paged plane name",
+                        plane_name,
+                        "paged plane not found in merged VMM state pool",
+                    )
+                })?;
+                Ok(self.base_ptr + plane.byte_offset)
+            }
+            _ => Err(CudaError::caller_api(
+                format!("states.{}", self.name),
+                "StateKind::Paged",
+                format!("{:?}", self.kind),
+                "plane_base_ptr is only valid for Paged state pools",
+            )),
+        }
+    }
+
+    /// Returns `(device_ptr, logical_bytes)` for one named plane within physical frame `page_id`.
+    pub fn plane_page_span(
+        &self,
+        plane_name: &str,
+        page_id: u32,
+    ) -> Result<(u64, usize), CudaError> {
+        match &self.layout {
+            VmmStateLayout::Paged {
+                frame_size,
+                total_pages,
+                planes,
+                ..
+            } => {
+                if page_id >= *total_pages {
+                    return Err(CudaError::caller_api(
+                        format!("states.{plane_name}.page_id"),
+                        format!("0..{total_pages}"),
+                        page_id.to_string(),
+                        "page_id out of bounds for VMM state pool",
+                    ));
+                }
+                let plane = planes.get(plane_name).ok_or_else(|| {
+                    CudaError::caller_api(
+                        format!("states.{plane_name}"),
+                        "declared paged plane name",
+                        plane_name,
+                        "paged plane not found in merged VMM state pool",
+                    )
+                })?;
+                let len = usize::try_from(plane.logical_bytes).map_err(|_| {
+                    CudaError::caller_api(
+                        format!("states.{plane_name}"),
+                        "logical_bytes fitting in usize",
+                        plane.logical_bytes.to_string(),
+                        "plane logical byte size exceeds usize",
+                    )
+                })?;
+                let off = (page_id as u64)
+                    .saturating_mul(*frame_size as u64)
+                    .saturating_add(plane.byte_offset);
+                Ok((self.base_ptr + off, len))
+            }
+            _ => Err(CudaError::caller_api(
+                format!("states.{}", self.name),
+                "StateKind::Paged",
+                format!("{:?}", self.kind),
+                "plane_page_span is only valid for Paged state pools",
+            )),
+        }
+    }
+
+    /// Synchronously reads one named plane within physical frame `page_id` into host bytes.
+    pub fn read_plane_page_to_host(
+        &self,
+        plane_name: &str,
+        page_id: u32,
+    ) -> Result<Vec<u8>, CudaError> {
+        let (ptr, len) = self.plane_page_span(plane_name, page_id)?;
+        let mut out = vec![0u8; len];
+        self.ctx
+            .with_util_stream("VmmStatePool::read_plane_page_to_host", |stream| {
+                // SAFETY: `[ptr, ptr + len)` is a valid mapped plane inside this VMM pool and `out`
+                // stays live until `with_util_stream` synchronizes `stream`.
+                let rc = unsafe {
+                    (self.ctx.driver().cuMemcpyDtoHAsync)(
+                        out.as_mut_ptr() as *mut c_void,
+                        ptr,
+                        len,
+                        stream,
+                    )
+                };
+                self.ctx
+                    .driver()
+                    .check(rc, "cuMemcpyDtoHAsync(VmmStatePool::plane_page)")
+            })?;
+        Ok(out)
+    }
+
+    /// Synchronously writes `src` at `byte_offset` inside one named plane of physical frame `page_id`.
+    pub fn write_plane_page_slice_from_host(
+        &self,
+        plane_name: &str,
+        page_id: u32,
+        byte_offset: usize,
+        src: &[u8],
+    ) -> Result<(), CudaError> {
+        let (ptr, len) = self.plane_page_span(plane_name, page_id)?;
+        self.write_device_slice_from_host(
+            ptr,
+            len,
+            byte_offset,
+            src,
+            "VmmStatePool::write_plane_page_slice_from_host",
+        )
     }
 
     /// Returns `(device_ptr, slot_bytes)` for `slot_id` on a `PerSeq` state pool.

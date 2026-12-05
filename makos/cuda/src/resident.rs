@@ -1,28 +1,27 @@
 //! Long-lived resident GPU assets (`ResidentResources`): bound/derived weights,
 //! permanent fixed-address CUDA VMM state pools, persistent carry buffers, and
-//! 1-hop `VeriCache` H2D/D2H pipelined transfers.
+//! `VeriCache` external-VMM `PageLedger` sessions.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::c_void;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use makos_pool::{
-    CopyPlan, chunk_count, fetch_gpu_pipelined, probe_local, publish_host_write_batch,
+    CopyPlan, PagedFrameLayout, StateSpec, align_frame_size, fetch_host_blob, publish_host_blob,
 };
 use makos_step::{
-    BufferKind, CallArg, DType, LaunchTarget, ProgramKind, StateDecl, StepGraph, TopologyDecl,
-    VerifiedStepGraph, WeightBind,
+    BufferKind, CallArg, DType, LaunchTarget, ProgramKind, StateDecl, StateKind, StepGraph,
+    TopologyDecl, VerifiedStepGraph, WeightBind,
 };
 use sha2::{Digest, Sha256};
-use vericache::transport::ByteTransport;
 use vericache::{
-    BatchReadSource, CacheError, DeviceRuntime, EvictionPolicy, HitLocation, ObjectKey,
-    PeerRoutingPolicy, ReadHit, TieringPolicy, VeriCache,
+    CascadeTiering, CpuOnlyRuntime, CudaRuntime, DefaultPolicy, GpuConfig, HitLocation,
+    LruEviction, NoTransport, NvmeConfig, ObjectKey, PageLedger, ProbeAllPeers, ReadHit,
+    StorageConfig, VeriCache,
 };
 
 use crate::error::CudaError;
-use crate::memory::{CudaEvent, CudaStream, DeviceBuffer, RegisteredHostSlab, VmmStatePool};
+use crate::memory::{CudaEvent, CudaStream, DeviceBuffer, VmmStateLayout, VmmStatePool};
 use crate::sys::CudaContext;
 use crate::tensors::{
     RankAssignment, Tensors, WeightStagingPool, load_weight_bind_to_device_with_staging,
@@ -57,8 +56,157 @@ pub struct ResidentWeight {
 }
 
 struct TransferLane {
-    pipeline_events: [CudaEvent; 2],
+    pre_copy_event: CudaEvent,
+    post_copy_event: CudaEvent,
     stream: CudaStream,
+}
+
+/// Configuration for opening a [`ResidentCacheSession`] backed by `VeriCache` directly over
+/// [`ResidentResources`]'s permanent fixed-address VMM paged pool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResidentCacheConfig {
+    /// Host DRAM frame capacity (must be `>= 1`).
+    pub dram_frames: u32,
+    /// Optional local NVMe directory for `O_DIRECT` spill/promotion.
+    pub nvme_dir: Option<PathBuf>,
+    /// Local NVMe frame capacity (used when `nvme_dir` is `Some`).
+    pub nvme_frames: u32,
+    /// Per-session `VeriCache` version quota carved from the process shard allocator.
+    pub version_quota: u64,
+}
+
+impl ResidentCacheConfig {
+    /// Default minimal ephemeral session for single-turn, batched, or span-diff execution.
+    pub fn ephemeral() -> Self {
+        Self {
+            dram_frames: 2,
+            nvme_dir: None,
+            nvme_frames: 0,
+            version_quota: 1 << 24,
+        }
+    }
+
+    /// Creates a multi-tier session configuration with `dram_frames` Host DRAM frames.
+    pub fn new(dram_frames: u32) -> Self {
+        Self {
+            dram_frames: dram_frames.max(1),
+            nvme_dir: None,
+            nvme_frames: 0,
+            version_quota: 1 << 24,
+        }
+    }
+
+    /// Attaches a local NVMe tier (`nvme_frames` frames under `nvme_dir`).
+    pub fn with_nvme(mut self, nvme_dir: impl Into<PathBuf>, nvme_frames: u32) -> Self {
+        self.nvme_dir = Some(nvme_dir.into());
+        self.nvme_frames = nvme_frames;
+        self
+    }
+
+    /// Overrides the per-session `VeriCache` version quota.
+    pub fn with_version_quota(mut self, version_quota: u64) -> Self {
+        self.version_quota = version_quota.max(1);
+        self
+    }
+}
+
+type GpuVeriCache<'v> =
+    VeriCache<'v, NoTransport, LruEviction, CascadeTiering, ProbeAllPeers, CudaRuntime>;
+type CpuVeriCache<'v> =
+    VeriCache<'v, NoTransport, LruEviction, CascadeTiering, ProbeAllPeers, CpuOnlyRuntime>;
+
+enum SessionBackend<'c, 'v> {
+    Gpu(&'c mut GpuVeriCache<'v>),
+    Cpu(&'c mut CpuVeriCache<'v>),
+}
+
+/// Non-generic scoped `VeriCache` session bound directly to [`ResidentResources`]'s permanent
+/// VMM paged pool (zero `CudaRuntime` leakage into upper crates).
+///
+/// Exposes `&mut dyn vericache::PageLedger` for unified `makos-pool` page management alongside
+/// immutable Host DRAM frame helpers for independent `PerSeq` recurrent state slots.
+pub struct ResidentCacheSession<'r, 'c, 'v> {
+    resident: &'r ResidentResources,
+    backend: SessionBackend<'c, 'v>,
+}
+
+impl ResidentCacheSession<'_, '_, '_> {
+    /// Returns a mutable object-safe [`PageLedger`] view for `makos_pool::Pool` operations.
+    pub fn ledger(&mut self) -> &mut dyn PageLedger {
+        match &mut self.backend {
+            SessionBackend::Gpu(cache) => *cache,
+            SessionBackend::Cpu(cache) => *cache,
+        }
+    }
+
+    /// Returns a shared object-safe [`PageLedger`] view.
+    pub fn ledger_ref(&self) -> &dyn PageLedger {
+        match &self.backend {
+            SessionBackend::Gpu(cache) => *cache,
+            SessionBackend::Cpu(cache) => *cache,
+        }
+    }
+
+    /// Frame byte size of the active `VeriCache` session.
+    pub fn frame_size(&self) -> usize {
+        self.ledger_ref().frame_size()
+    }
+
+    /// Metadata-only local tier probe across GPU VRAM / Host DRAM / Local NVMe.
+    pub fn probe_local(&self, keys: &[ObjectKey]) -> Vec<Option<HitLocation>> {
+        self.ledger_ref().probe_local(keys)
+    }
+
+    /// Publishes one `PerSeq` recurrent state slot into immutable `VeriCache` Host DRAM frames.
+    pub fn publish_per_seq_slot(
+        &mut self,
+        state_name: &str,
+        slot_id: u32,
+        keys: &[ObjectKey],
+    ) -> Result<usize, CudaError> {
+        let pool = self.resident.states.get(state_name).ok_or_else(|| {
+            CudaError::caller_api(
+                format!("publish_per_seq_slot({state_name})"),
+                "declared resident PerSeq state name",
+                state_name,
+                "PerSeq state not found in ResidentResources",
+            )
+        })?;
+        let payload = pool.read_slot_to_host(slot_id)?;
+        let published = match &mut self.backend {
+            SessionBackend::Gpu(cache) => publish_host_blob(cache, keys, &payload),
+            SessionBackend::Cpu(cache) => publish_host_blob(cache, keys, &payload),
+        }?;
+        Ok(published)
+    }
+
+    /// Hydrates one `PerSeq` recurrent state slot from `VeriCache` Host DRAM / NVMe frames
+    /// directly into `dst_slot_id`. Returns `Ok(None)` if any chunk is absent.
+    pub fn hydrate_per_seq_slot(
+        &mut self,
+        state_name: &str,
+        dst_slot_id: u32,
+        keys: &[ObjectKey],
+    ) -> Result<Option<Vec<ReadHit>>, CudaError> {
+        let pool = self.resident.states.get(state_name).ok_or_else(|| {
+            CudaError::caller_api(
+                format!("hydrate_per_seq_slot({state_name})"),
+                "declared resident PerSeq state name",
+                state_name,
+                "PerSeq state not found in ResidentResources",
+            )
+        })?;
+        let (_, slot_bytes) = pool.slot_span(dst_slot_id)?;
+        let fetched = match &mut self.backend {
+            SessionBackend::Gpu(cache) => fetch_host_blob(cache, keys, slot_bytes),
+            SessionBackend::Cpu(cache) => fetch_host_blob(cache, keys, slot_bytes),
+        }?;
+        let Some(blob) = fetched else {
+            return Ok(None);
+        };
+        pool.write_slot_slice_from_host(dst_slot_id, 0, &blob.bytes)?;
+        Ok(Some(blob.hits))
+    }
 }
 
 /// Long-lived resident GPU assets preserved untouched across `load_over` profile hot swaps.
@@ -71,6 +219,8 @@ pub struct ResidentResources {
     // carry buffers, or unmapping fixed-address VMM state pools, and release `ctx` last.
     transfer: Mutex<TransferLane>,
     weights: BTreeMap<String, ResidentWeight>,
+    paged_pool: Option<VmmStatePool>,
+    paged_plane_names: BTreeSet<String>,
     states: BTreeMap<String, VmmStatePool>,
     state_decls: BTreeMap<String, StateDecl>,
     topology: TopologyDecl,
@@ -106,25 +256,69 @@ impl ResidentResources {
         let graph = verified.graph();
         let effective_ranks = ranks.for_topology(&graph.topology)?;
         let transfer_stream = CudaStream::new(Arc::clone(&ctx))?;
-        let pipeline_events = [
-            CudaEvent::new(Arc::clone(&ctx))?,
-            CudaEvent::new(Arc::clone(&ctx))?,
-        ];
+        let pre_copy_event = CudaEvent::new(Arc::clone(&ctx))?;
+        let post_copy_event = CudaEvent::new(Arc::clone(&ctx))?;
 
-        // 1. Allocate permanent fixed-address CUDA VMM state pools (never remapped at runtime).
+        // 1. Allocate permanent fixed-address CUDA VMM state pools (never remapped at runtime):
+        //    all Paged states are packed into one Page-First merged frame pool (128 B planes,
+        //    4096 B frames), while PerSeq and Fixed states retain dedicated VMM pools.
         let mut states = BTreeMap::new();
         let mut state_decls = BTreeMap::new();
+        let mut paged_specs = Vec::new();
+        let mut paged_plane_names = BTreeSet::new();
         for (name, decl) in &graph.states {
-            let pool = VmmStatePool::allocate(
-                Arc::clone(&ctx),
-                name.clone(),
-                decl.kind.clone(),
-                state_caps.total_pages,
-                state_caps.total_slots,
-            )?;
-            states.insert(name.clone(), pool);
             state_decls.insert(name.clone(), decl.clone());
+            match decl.kind {
+                StateKind::Paged {
+                    bytes_per_token,
+                    tokens_per_page,
+                } => {
+                    paged_plane_names.insert(name.clone());
+                    paged_specs.push(StateSpec::Paged {
+                        name: name.clone(),
+                        bytes_per_token,
+                        tokens_per_page,
+                    });
+                }
+                StateKind::PerSeq { .. } | StateKind::Fixed { .. } => {
+                    let pool = VmmStatePool::allocate(
+                        Arc::clone(&ctx),
+                        name.clone(),
+                        decl.kind.clone(),
+                        state_caps.total_pages,
+                        state_caps.total_slots,
+                    )?;
+                    states.insert(name.clone(), pool);
+                }
+            }
         }
+        let paged_pool = if paged_specs.is_empty() {
+            None
+        } else {
+            let layout = PagedFrameLayout::from_specs(&paged_specs)
+                .map_err(|err| {
+                    CudaError::verify(
+                        "states.paged",
+                        "valid merged Page-First state layout",
+                        err.to_string(),
+                        "failed to compute merged Page-First layout for Paged states",
+                    )
+                })?
+                .ok_or_else(|| {
+                    CudaError::verify(
+                        "states.paged",
+                        "non-empty PagedFrameLayout",
+                        "None",
+                        "missing PagedFrameLayout for non-empty Paged state set",
+                    )
+                })?;
+            Some(VmmStatePool::allocate_paged_merged(
+                Arc::clone(&ctx),
+                "paged_frames",
+                layout,
+                state_caps.total_pages,
+            )?)
+        };
 
         // 2. Allocate resident Weight and Carry buffers and stream bound weights using one
         //    shared pinned staging pool across the entire checkpoint.
@@ -193,10 +387,13 @@ impl ResidentResources {
 
         Ok(Self {
             transfer: Mutex::new(TransferLane {
-                pipeline_events,
+                pre_copy_event,
+                post_copy_event,
                 stream: transfer_stream,
             }),
             weights,
+            paged_pool,
+            paged_plane_names,
             states,
             state_decls,
             topology: graph.topology.clone(),
@@ -267,17 +464,60 @@ impl ResidentResources {
             .collect()
     }
 
-    /// Looks up a permanent fixed-address VMM state pool by name.
-    pub fn state(&self, name: &str) -> Option<&VmmStatePool> {
-        self.states.get(name)
+    /// Returns the unified Page-First merged VMM pool covering all declared `StateKind::Paged`
+    /// planes, if the graph declares at least one paged state.
+    pub fn paged_pool(&self) -> Option<&VmmStatePool> {
+        self.paged_pool.as_ref()
     }
 
-    /// Returns a deterministic map of state names to their permanent VMM base addresses.
+    /// Looks up a permanent fixed-address VMM state pool by name.
+    ///
+    /// For any `StateKind::Paged` state, returns the shared Page-First merged VMM pool.
+    pub fn state(&self, name: &str) -> Option<&VmmStatePool> {
+        if let Some(pool) = self.states.get(name) {
+            return Some(pool);
+        }
+        if self.paged_plane_names.contains(name) {
+            return self.paged_pool.as_ref();
+        }
+        None
+    }
+
+    /// Resolves the permanent fixed GPU virtual base address for state `name`
+    /// (`paged_pool.base_ptr() + plane_byte_offset` for paged planes, or `pool.base_ptr()`
+    /// for `PerSeq`/`Fixed` pools).
+    pub fn state_base_ptr(&self, name: &str) -> Result<u64, CudaError> {
+        if let Some(pool) = self.states.get(name) {
+            return Ok(pool.base_ptr());
+        }
+        if self.paged_plane_names.contains(name)
+            && let Some(ref paged) = self.paged_pool
+        {
+            return paged.plane_base_ptr(name);
+        }
+        Err(CudaError::verify(
+            format!("states.{name}"),
+            "present resident VMM state pool",
+            "missing",
+            "state pool missing from ResidentResources",
+        ))
+    }
+
+    /// Returns a deterministic map of state names to their permanent VMM base addresses
+    /// (including per-plane byte offsets within the merged paged VMM pool).
     pub fn state_device_ptrs(&self) -> BTreeMap<String, u64> {
-        self.states
-            .iter()
-            .map(|(name, s)| (name.clone(), s.base_ptr()))
-            .collect()
+        let mut ptrs = BTreeMap::new();
+        for (name, s) in &self.states {
+            ptrs.insert(name.clone(), s.base_ptr());
+        }
+        if let Some(ref paged) = self.paged_pool {
+            for name in &self.paged_plane_names {
+                if let Ok(ptr) = paged.plane_base_ptr(name) {
+                    ptrs.insert(name.clone(), ptr);
+                }
+            }
+        }
+        ptrs
     }
 
     /// Looks up a persistent carry buffer by name.
@@ -477,6 +717,86 @@ impl ResidentResources {
         Ok(())
     }
 
+    /// Returns the external VMM `GpuConfig` and 1:1 `frame_size` for attaching this resident
+    /// Page-First merged VMM pool directly to `VeriCache` as a non-owned `GpuVram` tier.
+    pub fn external_paged_slab_config(&self) -> Option<(GpuConfig, usize)> {
+        let paged = self.paged_pool.as_ref()?;
+        match paged.layout() {
+            VmmStateLayout::Paged {
+                frame_size,
+                total_pages,
+                ..
+            } => Some((
+                GpuConfig::external_vmm(
+                    self.ctx.device_ordinal() as u32,
+                    paged.base_ptr() as usize,
+                    *total_pages,
+                ),
+                *frame_size,
+            )),
+            _ => None,
+        }
+    }
+
+    /// Executes `f` inside a scoped `VeriCache` session bound directly over this instance's
+    /// permanent fixed-address VMM paged pool (`GpuSlabSource::ExternalVmm` when paged states
+    /// exist, or `CpuOnlyRuntime` for unpaged per-sequence-only models).
+    pub fn with_cache_session<F, Out>(
+        &self,
+        cfg: ResidentCacheConfig,
+        f: F,
+    ) -> Result<Out, CudaError>
+    where
+        F: FnOnce(&mut ResidentCacheSession<'_, '_, '_>) -> Result<Out, CudaError>,
+    {
+        self.ctx.bind_current()?;
+        if let Some((gpu_cfg, frame_size)) = self.external_paged_slab_config() {
+            let mut storage_cfg = StorageConfig::new(0, frame_size, cfg.dram_frames.max(1))
+                .with_version_quota(cfg.version_quota)
+                .with_gpu(gpu_cfg);
+            if let Some(ref nvme_dir) = cfg.nvme_dir {
+                storage_cfg = storage_cfg.with_nvme(NvmeConfig::new(nvme_dir, cfg.nvme_frames));
+            }
+            VeriCache::<NoTransport, _, _, _, CudaRuntime>::with_runtime_session(
+                storage_cfg,
+                Vec::new(),
+                DefaultPolicy::default(),
+                |cache| {
+                    let mut session = ResidentCacheSession {
+                        resident: self,
+                        backend: SessionBackend::Gpu(cache),
+                    };
+                    Ok(f(&mut session))
+                },
+            )
+            .map_err(CudaError::from)?
+        } else {
+            let mut max_unit: u64 = 4096;
+            for pool in self.states.values() {
+                max_unit = max_unit.max(pool.logical_bytes() as u64);
+            }
+            let frame_size = align_frame_size(max_unit).map_err(CudaError::from)?;
+            let mut storage_cfg = StorageConfig::new(0, frame_size, cfg.dram_frames.max(1))
+                .with_version_quota(cfg.version_quota);
+            if let Some(ref nvme_dir) = cfg.nvme_dir {
+                storage_cfg = storage_cfg.with_nvme(NvmeConfig::new(nvme_dir, cfg.nvme_frames));
+            }
+            VeriCache::<NoTransport, _, _, _, CpuOnlyRuntime>::with_runtime_session(
+                storage_cfg,
+                Vec::new(),
+                DefaultPolicy::default(),
+                |cache| {
+                    let mut session = ResidentCacheSession {
+                        resident: self,
+                        backend: SessionBackend::Cpu(cache),
+                    };
+                    Ok(f(&mut session))
+                },
+            )
+            .map_err(CudaError::from)?
+        }
+    }
+
     /// Executes a pure-CPU [`CopyPlan`] on the dedicated transfer stream across all matching
     /// resident VMM state pools and synchronizes the transfer stream (including on partial error).
     pub fn apply_copy_plan(&self, plan: &CopyPlan) -> Result<(), CudaError> {
@@ -488,10 +808,23 @@ impl ResidentResources {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut res = Ok(());
-        for pool in self.states.values() {
-            if let Err(err) = pool.enqueue_copy_plan(plan, &lane.stream) {
+        for &raw_ev in &plan.wait_events {
+            if let Err(err) = lane.stream.wait_raw_event(raw_ev) {
                 res = Err(err);
                 break;
+            }
+        }
+        if res.is_ok()
+            && let Some(ref paged) = self.paged_pool
+        {
+            res = paged.enqueue_copy_plan(plan, &lane.stream);
+        }
+        if res.is_ok() {
+            for pool in self.states.values() {
+                if let Err(err) = pool.enqueue_copy_plan(plan, &lane.stream) {
+                    res = Err(err);
+                    break;
+                }
             }
         }
         let sync_res = lane.stream.synchronize();
@@ -499,493 +832,40 @@ impl ResidentResources {
         sync_res
     }
 
-    /// Scoped, unwind-safe CUDA page-locked host pinning over `cache`'s contiguous Host DRAM slab
-    /// via runtime-`dlopen` `cuMemHostRegister_v2`, enabling true 1-hop asynchronous Copy Engine
-    /// DMA with zero build-time CUDA linkage in `vericache`.
+    /// Executes a pure-CPU [`CopyPlan`] asynchronously on the dedicated transfer stream using a
+    /// non-blocking bidirectional CUDA event fence against `compute_stream` (zero host stream sync):
     ///
-    /// Guarantees that before returning (on `Ok`, `Err`, or panic unwind):
-    /// 1. All pending transfer-stream DMA completes (`cuStreamSynchronize`);
-    /// 2. The Host DRAM slab is unregistered (`cuMemHostUnregister`) strictly before `cache` or
-    ///    its owning `NodeStorage` can be dropped;
-    /// 3. `cache.set_external_host_pinned(false)` is always restored.
-    pub fn with_pinned_vericache_host_slab<T, E, P, R, RT, F, Out>(
+    /// 1. `compute_stream` records `pre_copy_event` and `transfer_stream` waits on it plus any
+    ///    `plan.wait_events` from `Sealing` source pages;
+    /// 2. `transfer_stream` executes all D2D `page_copies`, `slot_copy`, and `zero_slots`;
+    /// 3. `transfer_stream` records `post_copy_event` and `compute_stream` waits on it before
+    ///    issuing subsequent compute steps touching the destination pages/slot.
+    pub fn apply_copy_plan_async(
         &self,
-        cache: &mut VeriCache<'_, T, E, P, R, RT>,
-        f: F,
-    ) -> Result<Out, CudaError>
-    where
-        T: ByteTransport,
-        E: EvictionPolicy,
-        P: TieringPolicy,
-        R: PeerRoutingPolicy,
-        RT: DeviceRuntime,
-        F: FnOnce(&mut VeriCache<'_, T, E, P, R, RT>) -> Result<Out, CudaError>,
-    {
-        if cache.is_host_pinned() {
-            return Err(CudaError::caller_api(
-                "with_pinned_vericache_host_slab",
-                "unpinned VeriCache Host DRAM slab",
-                "already pinned",
-                "VeriCache Host DRAM slab is already pinned for device DMA",
-            ));
+        plan: &CopyPlan,
+        compute_stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        if plan.is_empty() {
+            return Ok(());
         }
-        let region = cache.host_slab_region();
-        // SAFETY: `VeriCache::host_slab_region()` returns the live, page-aligned Host DRAM slab
-        // backing `cache`. `ScopedVeriCachePin` borrows `cache` mutably for the entire lifetime of
-        // `slab` and always synchronizes `transfer.stream` + drops `slab` (`cuMemHostUnregister`)
-        // before returning or unwinding, guaranteeing unpin strictly precedes `NodeStorage` drop.
-        let slab = unsafe {
-            RegisteredHostSlab::register(Arc::clone(&self.ctx), region.base_addr, region.byte_len)?
-        };
-        cache.set_external_host_pinned(true);
-
-        let guard = ScopedVeriCachePin {
-            resident: self,
-            cache,
-            slab: Some(slab),
-        };
-        let out_res = f(guard.cache);
-        let unpin_res = guard.finish();
-        let out = out_res?;
-        unpin_res?;
-        Ok(out)
-    }
-
-    /// Publishes physical pages from `state_name` directly into `VeriCache` Host DRAM frames via
-    /// [`publish_host_write_batch`] (`VeriCache::with_host_write_batch`) using async D2H DMA on
-    /// `self.transfer_stream` with zero secondary host bounce.
-    ///
-    /// Supports both 1-frame-per-page and multi-frame chunked pages (`keys.len() == page_ids.len() * chunks_per_page`).
-    pub fn publish_pages_to_vericache<T, E, P, R, RT>(
-        &self,
-        cache: &mut VeriCache<'_, T, E, P, R, RT>,
-        state_name: &str,
-        page_ids: &[u32],
-        keys: &[ObjectKey],
-    ) -> Result<usize, CudaError>
-    where
-        T: ByteTransport,
-        E: EvictionPolicy,
-        P: TieringPolicy,
-        R: PeerRoutingPolicy,
-        RT: DeviceRuntime,
-    {
-        let pool = self.states.get(state_name).ok_or_else(|| {
-            CudaError::caller_api(
-                format!("publish_pages_to_vericache({state_name})"),
-                "declared resident state name",
-                state_name,
-                "state not found in ResidentResources",
-            )
-        })?;
-        if page_ids.is_empty() {
-            return Ok(0);
-        }
-        let (_, page_bytes) = pool.page_span(page_ids[0])?;
-        let frame_size = cache.frame_size();
-        let chunks_per_page = chunk_count(page_bytes as u64, frame_size)?;
-        let expected_keys = page_ids.len().saturating_mul(chunks_per_page);
-        if keys.len() != expected_keys {
-            return Err(CudaError::caller_api(
-                format!("publish_pages_to_vericache({state_name}).keys"),
-                format!(
-                    "{expected_keys} keys ({} pages * {chunks_per_page} chunks)",
-                    page_ids.len()
-                ),
-                keys.len().to_string(),
-                "object key count does not match page_ids * chunks_per_page",
-            ));
-        }
-
-        let mut spans: Vec<(u64, usize)> = Vec::with_capacity(expected_keys);
-        for &pid in page_ids {
-            let (base, total) = pool.page_span(pid)?;
-            for c in 0..chunks_per_page {
-                let off = c * frame_size;
-                let len = (total - off).min(frame_size);
-                spans.push((base + off as u64, len));
-            }
-        }
-        self.publish_device_spans_to_vericache(cache, &spans, keys, frame_size)
-    }
-
-    /// Hydrates physical pages into `state_name` directly from `VeriCache` via
-    /// [`fetch_gpu_pipelined`] (`VeriCache::with_gpu_read_batch_pipelined`), issuing 1-hop
-    /// H2D (`cuMemcpyHtoDAsync_v2`) / D2D (`cuMemcpyDtoDAsync_v2`) DMA directly into the
-    /// permanent fixed-address VMM state pool with double-buffered `CUevent` sync per slot.
-    pub fn hydrate_pages_from_vericache<T, E, P, R, RT>(
-        &self,
-        cache: &mut VeriCache<'_, T, E, P, R, RT>,
-        state_name: &str,
-        dst_page_ids: &[u32],
-        keys: &[ObjectKey],
-    ) -> Result<Vec<Option<ReadHit>>, CudaError>
-    where
-        T: ByteTransport,
-        E: EvictionPolicy,
-        P: TieringPolicy,
-        R: PeerRoutingPolicy,
-        RT: DeviceRuntime,
-    {
-        let pool = self.states.get(state_name).ok_or_else(|| {
-            CudaError::caller_api(
-                format!("hydrate_pages_from_vericache({state_name})"),
-                "declared resident state name",
-                state_name,
-                "state not found in ResidentResources",
-            )
-        })?;
-        if dst_page_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let (_, page_bytes) = pool.page_span(dst_page_ids[0])?;
-        let frame_size = cache.frame_size();
-        let chunks_per_page = chunk_count(page_bytes as u64, frame_size)?;
-        let expected_keys = dst_page_ids.len().saturating_mul(chunks_per_page);
-        if keys.len() != expected_keys {
-            return Err(CudaError::caller_api(
-                format!("hydrate_pages_from_vericache({state_name}).keys"),
-                format!("{expected_keys} keys"),
-                keys.len().to_string(),
-                "object key count does not match dst_page_ids * chunks_per_page",
-            ));
-        }
-
-        let mut spans: Vec<(u64, usize)> = Vec::with_capacity(expected_keys);
-        for &pid in dst_page_ids {
-            let (base, total) = pool.page_span(pid)?;
-            for c in 0..chunks_per_page {
-                let off = c * frame_size;
-                let len = (total - off).min(frame_size);
-                spans.push((base + off as u64, len));
-            }
-        }
-        self.hydrate_device_spans_from_vericache(cache, &spans, keys)
-    }
-
-    /// Publishes a `PerSeq` state slot (automatically split across `chunk_count` frames) into
-    /// `VeriCache` via `with_host_write_batch`.
-    pub fn publish_per_seq_slot_to_vericache<T, E, P, R, RT>(
-        &self,
-        cache: &mut VeriCache<'_, T, E, P, R, RT>,
-        state_name: &str,
-        slot_id: u32,
-        keys: &[ObjectKey],
-    ) -> Result<usize, CudaError>
-    where
-        T: ByteTransport,
-        E: EvictionPolicy,
-        P: TieringPolicy,
-        R: PeerRoutingPolicy,
-        RT: DeviceRuntime,
-    {
-        let pool = self.states.get(state_name).ok_or_else(|| {
-            CudaError::caller_api(
-                format!("publish_per_seq_slot_to_vericache({state_name})"),
-                "declared resident state name",
-                state_name,
-                "state not found in ResidentResources",
-            )
-        })?;
-        let (base, slot_bytes) = pool.slot_span(slot_id)?;
-        let frame_size = cache.frame_size();
-        let chunks = chunk_count(slot_bytes as u64, frame_size)?;
-        if keys.len() != chunks {
-            return Err(CudaError::caller_api(
-                format!("publish_per_seq_slot_to_vericache({state_name}).keys"),
-                format!("{chunks} chunk keys for {slot_bytes} bytes at frame_size={frame_size}"),
-                keys.len().to_string(),
-                "object key count does not match PerSeq slot chunk count",
-            ));
-        }
-        let mut spans = Vec::with_capacity(chunks);
-        for c in 0..chunks {
-            let off = c * frame_size;
-            let len = (slot_bytes - off).min(frame_size);
-            spans.push((base + off as u64, len));
-        }
-        self.publish_device_spans_to_vericache(cache, &spans, keys, frame_size)
-    }
-
-    /// Hydrates a `PerSeq` state slot (potentially spanning multiple `VeriCache` frames) via
-    /// `VeriCache::with_gpu_read_batch_pipelined` 1-hop H2D/D2D DMA directly into VMM memory.
-    pub fn hydrate_per_seq_slot_from_vericache<T, E, P, R, RT>(
-        &self,
-        cache: &mut VeriCache<'_, T, E, P, R, RT>,
-        state_name: &str,
-        dst_slot_id: u32,
-        keys: &[ObjectKey],
-    ) -> Result<Vec<Option<ReadHit>>, CudaError>
-    where
-        T: ByteTransport,
-        E: EvictionPolicy,
-        P: TieringPolicy,
-        R: PeerRoutingPolicy,
-        RT: DeviceRuntime,
-    {
-        let pool = self.states.get(state_name).ok_or_else(|| {
-            CudaError::caller_api(
-                format!("hydrate_per_seq_slot_from_vericache({state_name})"),
-                "declared resident state name",
-                state_name,
-                "state not found in ResidentResources",
-            )
-        })?;
-        let (base, slot_bytes) = pool.slot_span(dst_slot_id)?;
-        let frame_size = cache.frame_size();
-        let chunks = chunk_count(slot_bytes as u64, frame_size)?;
-        if keys.len() != chunks {
-            return Err(CudaError::caller_api(
-                format!("hydrate_per_seq_slot_from_vericache({state_name}).keys"),
-                format!("{chunks} chunk keys for {slot_bytes} bytes at frame_size={frame_size}"),
-                keys.len().to_string(),
-                "object key count does not match PerSeq slot chunk count",
-            ));
-        }
-        let mut spans = Vec::with_capacity(chunks);
-        for c in 0..chunks {
-            let off = c * frame_size;
-            let len = (slot_bytes - off).min(frame_size);
-            spans.push((base + off as u64, len));
-        }
-        self.hydrate_device_spans_from_vericache(cache, &spans, keys)
-    }
-
-    fn publish_device_spans_to_vericache<T, E, P, R, RT>(
-        &self,
-        cache: &mut VeriCache<'_, T, E, P, R, RT>,
-        spans: &[(u64, usize)],
-        keys: &[ObjectKey],
-        frame_size: usize,
-    ) -> Result<usize, CudaError>
-    where
-        T: ByteTransport,
-        E: EvictionPolicy,
-        P: TieringPolicy,
-        R: PeerRoutingPolicy,
-        RT: DeviceRuntime,
-    {
-        self.ctx.bind_current()?;
-        let driver = self.ctx.driver();
         let lane = self
             .transfer
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let stream = &lane.stream;
-        let pending_zero_tails: RefCell<Vec<(usize, usize)>> = RefCell::new(Vec::new());
-        let cuda_err: RefCell<Option<CudaError>> = RefCell::new(None);
-
-        let res = publish_host_write_batch(
-            cache,
-            keys,
-            |key_idx, host_addr| {
-                let (src_dev_ptr, copy_len) = spans[key_idx];
-                // SAFETY: `host_addr` is a writable `frame_size`-byte VeriCache host frame
-                // reserved until `on_flush` completes; `src_dev_ptr` is valid mapped VMM memory
-                // of at least `copy_len <= frame_size` bytes on `self.ctx`.
-                let rc = unsafe {
-                    (driver.cuMemcpyDtoHAsync)(
-                        host_addr as *mut c_void,
-                        src_dev_ptr,
-                        copy_len,
-                        stream.raw(),
-                    )
-                };
-                if let Err(err) = driver.check(rc, "cuMemcpyDtoHAsync(VeriCache::publish)") {
-                    *cuda_err.borrow_mut() = Some(err);
-                    return Err(CacheError::Init("CUDA D2H async copy failed".to_owned()));
-                }
-                if copy_len < frame_size {
-                    pending_zero_tails
-                        .borrow_mut()
-                        .push((host_addr + copy_len, frame_size - copy_len));
-                }
-                Ok(())
-            },
-            || {
-                if let Err(err) = stream.synchronize() {
-                    if cuda_err.borrow().is_none() {
-                        *cuda_err.borrow_mut() = Some(err);
-                    }
-                    return Err(CacheError::Init(
-                        "CUDA transfer stream sync failed".to_owned(),
-                    ));
-                }
-                // Deterministic zero-padding of frame alignment tails after D2H completes.
-                for (tail_addr, tail_len) in pending_zero_tails.borrow_mut().drain(..) {
-                    // SAFETY: `[tail_addr, tail_addr + tail_len)` is the unused trailing alignment
-                    // padding inside a VeriCache reserved write frame still exclusively owned until
-                    // `on_flush` returns.
-                    unsafe {
-                        std::ptr::write_bytes(tail_addr as *mut u8, 0, tail_len);
-                    }
-                }
-                Ok(())
-            },
-        );
-
-        if let Some(err) = cuda_err.into_inner() {
-            return Err(err);
+        lane.pre_copy_event.record(compute_stream)?;
+        lane.stream.wait_event(&lane.pre_copy_event)?;
+        for &raw_ev in &plan.wait_events {
+            lane.stream.wait_raw_event(raw_ev)?;
         }
-        res.map_err(CudaError::from)
-    }
-
-    fn hydrate_device_spans_from_vericache<T, E, P, R, RT>(
-        &self,
-        cache: &mut VeriCache<'_, T, E, P, R, RT>,
-        spans: &[(u64, usize)],
-        keys: &[ObjectKey],
-    ) -> Result<Vec<Option<ReadHit>>, CudaError>
-    where
-        T: ByteTransport,
-        E: EvictionPolicy,
-        P: TieringPolicy,
-        R: PeerRoutingPolicy,
-        RT: DeviceRuntime,
-    {
-        self.ctx.bind_current()?;
-        let driver = self.ctx.driver();
-        let lane = self
-            .transfer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let stream = &lane.stream;
-        let slot_events = &lane.pipeline_events;
-        let cuda_err: RefCell<Option<CudaError>> = RefCell::new(None);
-
-        // Schedule hot local tiers (GPU HBM -> Host DRAM) ahead of colder tiers (NVMe/remote)
-        // so promoting cold NVMe frames into Host DRAM never evicts hot DRAM frames belonging to
-        // the same hydration batch before they are DMA'd (eliminating sequential-scan LRU thrash).
-        let probed = probe_local(cache, keys);
-        let mut order: Vec<usize> = (0..keys.len()).collect();
-        order.sort_by_key(|&idx| match probed.get(idx).copied().flatten() {
-            Some(HitLocation::LocalGpu) => 0u8,
-            Some(HitLocation::LocalDram) => 1u8,
-            Some(HitLocation::LocalNvme) => 2u8,
-            _ => 3u8,
-        });
-        let ordered_keys: Vec<ObjectKey> = order.iter().map(|&i| keys[i]).collect();
-
-        let res = fetch_gpu_pipelined(
-            cache,
-            &ordered_keys,
-            |slot, entries| {
-                for &(ord_idx, source) in entries {
-                    let (dst_dev_ptr, copy_len) = spans[order[ord_idx]];
-                    let rc = match source {
-                        BatchReadSource::PinnedHost(host_addr) => {
-                            // SAFETY: `host_addr` is a leased VeriCache Host DRAM frame guaranteed
-                            // live and immutable until `on_chunk_sync(slot)` returns; `dst_dev_ptr`
-                            // is valid mapped VMM state memory of at least `copy_len` bytes.
-                            unsafe {
-                                (driver.cuMemcpyHtoDAsync)(
-                                    dst_dev_ptr,
-                                    host_addr as *const c_void,
-                                    copy_len,
-                                    stream.raw(),
-                                )
-                            }
-                        }
-                        BatchReadSource::GpuDevice(src_dev_addr) => {
-                            // SAFETY: `src_dev_addr` is a leased VeriCache GPU frame live until
-                            // `on_chunk_sync(slot)` returns; `dst_dev_ptr` is valid VMM state memory.
-                            unsafe {
-                                (driver.cuMemcpyDtoDAsync)(
-                                    dst_dev_ptr,
-                                    src_dev_addr as u64,
-                                    copy_len,
-                                    stream.raw(),
-                                )
-                            }
-                        }
-                    };
-                    if let Err(err) = driver.check(rc, "cuMemcpyAsync(VeriCache::hydrate)") {
-                        // Drain any earlier async copies already queued on `stream` for this
-                        // chunk BEFORE returning `Err`, because `VeriCache` immediately releases
-                        // the current chunk's host leases without invoking `on_chunk_sync(slot)`.
-                        let _ = stream.synchronize();
-                        *cuda_err.borrow_mut() = Some(err);
-                        return Err(CacheError::Init(
-                            "CUDA 1-hop hydrate copy failed".to_owned(),
-                        ));
-                    }
-                }
-                if let Err(err) = slot_events[slot & 1].record(stream) {
-                    let _ = stream.synchronize();
-                    *cuda_err.borrow_mut() = Some(err);
-                    return Err(CacheError::Init("CUDA event record failed".to_owned()));
-                }
-                Ok(())
-            },
-            |slot| {
-                if let Err(err) = slot_events[slot & 1].synchronize() {
-                    if cuda_err.borrow().is_none() {
-                        *cuda_err.borrow_mut() = Some(err);
-                    }
-                    return Err(CacheError::Init("CUDA event sync failed".to_owned()));
-                }
-                Ok(())
-            },
-        );
-
-        if let Some(err) = cuda_err.into_inner() {
-            return Err(err);
+        if let Some(ref paged) = self.paged_pool {
+            paged.enqueue_copy_plan(plan, &lane.stream)?;
         }
-        let ordered_hits = res.map_err(CudaError::from)?;
-        let mut restored = vec![None; keys.len()];
-        for (ord_idx, hit) in ordered_hits.into_iter().enumerate() {
-            if let Some(&orig_idx) = order.get(ord_idx) {
-                restored[orig_idx] = hit;
-            }
+        for pool in self.states.values() {
+            pool.enqueue_copy_plan(plan, &lane.stream)?;
         }
-        Ok(restored)
-    }
-}
-
-struct ScopedVeriCachePin<'r, 'c, 'v, T, E, P, R, RT>
-where
-    T: ByteTransport,
-    E: EvictionPolicy,
-    P: TieringPolicy,
-    R: PeerRoutingPolicy,
-    RT: DeviceRuntime,
-{
-    resident: &'r ResidentResources,
-    cache: &'c mut VeriCache<'v, T, E, P, R, RT>,
-    slab: Option<RegisteredHostSlab>,
-}
-
-impl<T, E, P, R, RT> ScopedVeriCachePin<'_, '_, '_, T, E, P, R, RT>
-where
-    T: ByteTransport,
-    E: EvictionPolicy,
-    P: TieringPolicy,
-    R: PeerRoutingPolicy,
-    RT: DeviceRuntime,
-{
-    fn finish(mut self) -> Result<(), CudaError> {
-        let sync_res = self.resident.sync_transfer_stream();
-        // Drop `RegisteredHostSlab` (`cuMemHostUnregister`) strictly after draining transfer DMA.
-        let _ = self.slab.take();
-        self.cache.set_external_host_pinned(false);
-        sync_res
-    }
-}
-
-impl<T, E, P, R, RT> Drop for ScopedVeriCachePin<'_, '_, '_, T, E, P, R, RT>
-where
-    T: ByteTransport,
-    E: EvictionPolicy,
-    P: TieringPolicy,
-    R: PeerRoutingPolicy,
-    RT: DeviceRuntime,
-{
-    fn drop(&mut self) {
-        if let Some(slab) = self.slab.take() {
-            let _ = self.resident.sync_transfer_stream();
-            drop(slab);
-            self.cache.set_external_host_pinned(false);
-        }
+        lane.post_copy_event.record(&lane.stream)?;
+        compute_stream.wait_event(&lane.post_copy_event)?;
+        Ok(())
     }
 }
 

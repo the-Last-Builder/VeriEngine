@@ -512,271 +512,318 @@ fn longest_common_prefix(a: &[u32], b: &[u32]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use vericache::{
+        CpuOnlyRuntime, DefaultPolicy, NoTransport, PageLedger, StorageConfig, VeriCache,
+    };
+
     use super::*;
+    use crate::keys::{KeyNamespace, layout_fingerprint};
     use crate::pool::{Pool, PoolConfig};
+    use crate::spec::StateSpec;
+
+    fn with_cpu_ledger<F>(total_pages: u32, f: F)
+    where
+        F: FnOnce(&mut dyn PageLedger),
+    {
+        let cfg = StorageConfig::new(0, 4096, total_pages).with_version_quota(1 << 20);
+        VeriCache::<NoTransport, _, _, _, CpuOnlyRuntime>::with_runtime_session(
+            cfg,
+            Vec::new(),
+            DefaultPolicy::default(),
+            |cache| {
+                f(cache);
+                Ok(())
+            },
+        )
+        .expect("CPU VeriCache session");
+    }
+
+    fn test_ns(tag: &str) -> KeyNamespace {
+        let specs = vec![StateSpec::Paged {
+            name: "kv".to_owned(),
+            bytes_per_token: 256,
+            tokens_per_page: 4,
+        }];
+        let fp = layout_fingerprint(&specs, tag).unwrap();
+        KeyNamespace::new("tenant-prefix", fp).unwrap()
+    }
 
     #[test]
     fn paged_prefix_allows_truncation_and_lru_eviction() {
-        let cfg = PoolConfig::new(16, 4, 0, false).unwrap();
-        let pool = Pool::new(cfg).unwrap();
-        let mut idx = PrefixIndex::new();
+        with_cpu_ledger(16, |ledger| {
+            let cfg = PoolConfig::new(16, 4, 0, false).unwrap();
+            let pool = Pool::new(cfg, test_ns("paged-lru")).unwrap();
+            let mut idx = PrefixIndex::new();
 
-        let (mut l1, _) = pool.lease(8).unwrap();
-        l1.advance_filled(6).unwrap();
-        let c1 = pool.retire(l1, 6).unwrap();
-        idx.insert("t0", &[10, 20, 30, 40, 50, 60], c1, 1).unwrap();
+            let (mut l1, _) = pool.lease(ledger, 8).unwrap();
+            l1.advance_filled_tokens(&[10, 20, 30, 40, 50, 60]).unwrap();
+            let c1 = pool.retire(ledger, l1, 6, None).unwrap();
+            idx.insert("t0", &[10, 20, 30, 40, 50, 60], c1, 1).unwrap();
 
-        let (mut l2, _) = pool.lease(8).unwrap();
-        l2.advance_filled(4).unwrap();
-        let c2 = pool.retire(l2, 4).unwrap();
-        idx.insert("t0", &[1, 2, 3, 4], c2, 2).unwrap();
+            let (mut l2, _) = pool.lease(ledger, 8).unwrap();
+            l2.advance_filled_tokens(&[1, 2, 3, 4]).unwrap();
+            let c2 = pool.retire(ledger, l2, 4, None).unwrap();
+            idx.insert("t0", &[1, 2, 3, 4], c2, 2).unwrap();
 
-        // Partial match on pure-paged entry returns longest common prefix (length 4)
-        // and promotes entry 1 to MRU at step 3.
-        let m = idx.match_longest("t0", &[10, 20, 30, 40, 99], 3).unwrap();
-        assert_eq!(m.matched_len, 4);
+            // Partial match on pure-paged entry returns longest common prefix (length 4)
+            // and promotes entry 1 to MRU at step 3.
+            let m = idx.match_longest("t0", &[10, 20, 30, 40, 99], 3).unwrap();
+            assert_eq!(m.matched_len, 4);
 
-        // LRU eviction removes entry 2 (last accessed at step 2) before entry 1 (step 3).
-        let evicted = idx.evict_lru().unwrap();
-        assert_eq!(evicted.token_len(), 4);
-        assert!(idx.match_longest("t0", &[1, 2, 3, 4], 4).is_none());
-        assert!(idx.match_longest("t0", &[10, 20, 30, 40], 4).is_some());
+            // LRU eviction removes entry 2 (last accessed at step 2) before entry 1 (step 3).
+            let evicted = idx.evict_lru().unwrap();
+            assert_eq!(evicted.token_len(), 4);
+            assert!(idx.match_longest("t0", &[1, 2, 3, 4], 4).is_none());
+            assert!(idx.match_longest("t0", &[10, 20, 30, 40], 4).is_some());
+        });
     }
 
     #[test]
     fn per_seq_prefix_only_matches_exact_boundaries() {
-        let cfg = PoolConfig::new(16, 4, 4, true).unwrap();
-        let pool = Pool::new(cfg).unwrap();
-        let mut idx = PrefixIndex::new();
+        with_cpu_ledger(16, |ledger| {
+            let cfg = PoolConfig::new(16, 4, 4, true).unwrap();
+            let pool = Pool::new(cfg, test_ns("per-seq")).unwrap();
+            let mut idx = PrefixIndex::new();
 
-        let (mut l1, _) = pool.lease(8).unwrap();
-        l1.advance_filled(6).unwrap();
-        let c1 = pool.retire(l1, 6).unwrap();
-        idx.insert("t0", &[10, 20, 30, 40, 50, 60], c1, 1).unwrap();
+            let (mut l1, _) = pool.lease(ledger, 8).unwrap();
+            l1.advance_filled_tokens(&[10, 20, 30, 40, 50, 60]).unwrap();
+            let c1 = pool.retire(ledger, l1, 6, None).unwrap();
+            idx.insert("t0", &[10, 20, 30, 40, 50, 60], c1, 1).unwrap();
 
-        // Shorter query cannot truncate a PerSeq checkpoint.
-        assert!(idx.match_longest("t0", &[10, 20, 30, 40], 2).is_none());
-        // Diverging query at token 4 cannot truncate a PerSeq checkpoint.
-        assert!(
-            idx.match_longest("t0", &[10, 20, 30, 40, 99, 99], 2)
-                .is_none()
-        );
-        // Longer query crossing the exact stored boundary matches at exact length 6.
-        let m = idx
-            .match_longest("t0", &[10, 20, 30, 40, 50, 60, 70, 80], 2)
-            .unwrap();
-        assert_eq!(m.matched_len, 6);
-        assert!(m.checkpoint.has_slot());
+            assert!(idx.match_longest("t0", &[10, 20, 30, 40], 2).is_none());
+            assert!(
+                idx.match_longest("t0", &[10, 20, 30, 40, 99, 99], 2)
+                    .is_none()
+            );
+            let m = idx
+                .match_longest("t0", &[10, 20, 30, 40, 50, 60, 70, 80], 2)
+                .unwrap();
+            assert_eq!(m.matched_len, 6);
+            assert!(m.checkpoint.has_slot());
+        });
     }
 
     #[test]
     fn overwrite_existing_key_remains_searchable_and_reclaims_old_pages() {
-        let cfg = PoolConfig::new(8, 4, 0, false).unwrap();
-        let pool = Pool::new(cfg).unwrap();
-        let mut idx = PrefixIndex::new();
+        with_cpu_ledger(8, |ledger| {
+            let cfg = PoolConfig::new(8, 4, 0, false).unwrap();
+            let pool = Pool::new(cfg, test_ns("overwrite")).unwrap();
+            let mut idx = PrefixIndex::new();
 
-        let (mut l1, _) = pool.lease(8).unwrap();
-        l1.advance_filled(6).unwrap();
-        let c1 = pool.retire(l1, 6).unwrap();
-        let c1_pages = c1.page_ids();
-        idx.insert("t0", &[10, 20, 30, 40, 50, 60], c1, 1).unwrap();
-        assert_eq!(idx.len(), 1);
-        assert_eq!(pool.stats().free_pages, 6);
+            let (mut l1, _) = pool.lease(ledger, 8).unwrap();
+            l1.advance_filled_tokens(&[10, 20, 30, 40, 50, 60]).unwrap();
+            let c1 = pool.retire(ledger, l1, 6, None).unwrap();
+            let c1_pages = c1.page_ids();
+            idx.insert("t0", &[10, 20, 30, 40, 50, 60], c1, 1).unwrap();
+            assert_eq!(idx.len(), 1);
+            assert_eq!(pool.stats(ledger).free_pages, 6);
 
-        // Overwriting the exact same token sequence must keep it reachable and drop old pages.
-        let (mut l2, _) = pool.lease(8).unwrap();
-        l2.advance_filled(6).unwrap();
-        let c2 = pool.retire(l2, 6).unwrap();
-        let c2_pages = c2.page_ids();
-        assert_ne!(c1_pages, c2_pages);
-        idx.insert("t0", &[10, 20, 30, 40, 50, 60], c2, 2).unwrap();
+            // Overwriting with identical tokens deduplicates onto the canonical VeriCache pages!
+            let (mut l2, _) = pool.lease(ledger, 8).unwrap();
+            l2.advance_filled_tokens(&[10, 20, 30, 40, 50, 60]).unwrap();
+            let c2 = pool.retire(ledger, l2, 6, None).unwrap();
+            let c2_pages = c2.page_ids();
+            assert_eq!(c1_pages, c2_pages);
+            idx.insert("t0", &[10, 20, 30, 40, 50, 60], c2, 2).unwrap();
+            let _ = pool.poll(ledger).unwrap();
 
-        assert_eq!(idx.len(), 1);
-        assert_eq!(pool.stats().free_pages, 6);
-        let m = idx
-            .match_longest("t0", &[10, 20, 30, 40, 50, 60], 3)
-            .unwrap();
-        assert_eq!(m.matched_len, 6);
-        assert_eq!(m.checkpoint.page_ids(), c2_pages);
+            assert_eq!(idx.len(), 1);
+            assert_eq!(pool.stats(ledger).free_pages, 6);
+            let m = idx
+                .match_longest("t0", &[10, 20, 30, 40, 50, 60], 3)
+                .unwrap();
+            assert_eq!(m.matched_len, 6);
+            assert_eq!(m.checkpoint.page_ids(), c2_pages);
 
-        // Partial truncation also resolves to the replacement checkpoint.
-        let m_part = idx.match_longest("t0", &[10, 20, 30, 99], 4).unwrap();
-        assert_eq!(m_part.matched_len, 3);
-        assert_eq!(m_part.checkpoint.page_ids(), c2_pages);
+            let m_part = idx.match_longest("t0", &[10, 20, 30, 99], 4).unwrap();
+            assert_eq!(m_part.matched_len, 3);
+            assert_eq!(m_part.checkpoint.page_ids(), c2_pages);
 
-        drop(m);
-        drop(m_part);
-        idx.clear();
-        assert_eq!(pool.stats().free_pages, 8);
+            drop(m);
+            drop(m_part);
+            idx.clear();
+            let _ = pool.poll(ledger).unwrap();
+            let _ = ledger.evict_cold(8).unwrap();
+            assert_eq!(pool.stats(ledger).free_pages, 8);
+        });
     }
 
     #[test]
     fn radix_compression_and_node_recycling_keep_arena_bounded() {
-        let cfg = PoolConfig::new(32, 4, 0, false).unwrap();
-        let pool = Pool::new(cfg).unwrap();
-        let mut idx = PrefixIndex::new();
-
-        // A single long 4096-token sequence compresses into just tenant root + 1 edge node.
         let long_tokens: Vec<u32> = (1..=4096).collect();
-        let cfg_long = PoolConfig::new(1024, 4, 0, false).unwrap();
-        let pool_long = Pool::new(cfg_long).unwrap();
-        let (mut ll, _) = pool_long.lease(4096).unwrap();
-        ll.advance_filled(4096).unwrap();
-        let cl = pool_long.retire(ll, 4096).unwrap();
-        idx.insert("t0", &long_tokens, cl, 1).unwrap();
-        assert_eq!(idx.live_node_count(), 2);
-        let m = idx.match_longest("t0", &long_tokens[..1000], 2).unwrap();
-        assert_eq!(m.matched_len, 1000);
-        drop(m);
-        assert!(idx.evict_lru().is_some());
-        assert_eq!(idx.live_node_count(), 0);
-
-        // 500 cycles of insert + evict across distinct tenants must recycle both roots and leaves.
-        for step in 1..=500u64 {
-            let (mut l, _) = pool.lease(4).unwrap();
-            l.advance_filled(4).unwrap();
-            let c = pool.retire(l, 4).unwrap();
-            let base = (step as u32) * 10;
-            let tenant = format!("tenant-{step}");
-            idx.insert(&tenant, &[base, base + 1, base + 2, base + 3], c, step)
-                .unwrap();
-            assert!(
-                idx.match_longest(&tenant, &[base, base + 1, base + 2, base + 3], step)
-                    .is_some()
-            );
+        with_cpu_ledger(1024, |ledger_long| {
+            let cfg_long = PoolConfig::new(1024, 4, 0, false).unwrap();
+            let pool_long = Pool::new(cfg_long, test_ns("long")).unwrap();
+            let mut idx = PrefixIndex::new();
+            let (mut ll, _) = pool_long.lease(ledger_long, 4096).unwrap();
+            ll.advance_filled_tokens(&long_tokens).unwrap();
+            let cl = pool_long.retire(ledger_long, ll, 4096, None).unwrap();
+            idx.insert("t0", &long_tokens, cl, 1).unwrap();
+            assert_eq!(idx.live_node_count(), 2);
+            let m = idx.match_longest("t0", &long_tokens[..1000], 2).unwrap();
+            assert_eq!(m.matched_len, 1000);
+            drop(m);
             assert!(idx.evict_lru().is_some());
-        }
-        assert_eq!(idx.live_node_count(), 0);
-        assert!(
-            idx.node_arena_len() <= 4,
-            "radix arena leaked nodes across churn: {}",
-            idx.node_arena_len()
-        );
-        assert_eq!(pool.stats().free_pages, 32);
+            assert_eq!(idx.live_node_count(), 0);
+        });
+
+        with_cpu_ledger(32, |ledger| {
+            let cfg = PoolConfig::new(32, 4, 0, false).unwrap();
+            let pool = Pool::new(cfg, test_ns("churn")).unwrap();
+            let mut idx = PrefixIndex::new();
+
+            for step in 1..=500u64 {
+                let base = (step as u32) * 10;
+                let toks = [base, base + 1, base + 2, base + 3];
+                let (mut l, _) = pool.lease(ledger, 4).unwrap();
+                l.advance_filled_tokens(&toks).unwrap();
+                let c = pool.retire(ledger, l, 4, None).unwrap();
+                let tenant = format!("tenant-{step}");
+                idx.insert(&tenant, &toks, c, step).unwrap();
+                assert!(idx.match_longest(&tenant, &toks, step).is_some());
+                assert!(idx.evict_lru().is_some());
+                let _ = pool.poll(ledger).unwrap();
+            }
+            assert_eq!(idx.live_node_count(), 0);
+            assert!(
+                idx.node_arena_len() <= 4,
+                "radix arena leaked nodes across churn: {}",
+                idx.node_arena_len()
+            );
+            let _ = ledger.evict_cold(32).unwrap();
+            assert_eq!(pool.stats(ledger).free_pages, 32);
+        });
     }
 
     #[test]
     fn tenant_isolation_and_randomized_differential_oracle() {
-        let pool_paged = Pool::new(PoolConfig::new(256, 4, 0, false).unwrap()).unwrap();
-        let mut idx = PrefixIndex::new();
-        assert!(
-            idx.insert(
-                "",
-                &[1, 2],
-                {
-                    let (mut l, _) = pool_paged.lease(4).unwrap();
-                    l.advance_filled(2).unwrap();
-                    pool_paged.retire(l, 2).unwrap()
-                },
-                1
-            )
-            .is_err()
-        );
+        with_cpu_ledger(256, |ledger| {
+            let pool_paged =
+                Pool::new(PoolConfig::new(256, 4, 0, false).unwrap(), test_ns("iso")).unwrap();
+            let mut idx = PrefixIndex::new();
+            assert!(
+                idx.insert(
+                    "",
+                    &[1, 2],
+                    {
+                        let (mut l, _) = pool_paged.lease(ledger, 4).unwrap();
+                        l.advance_filled_tokens(&[1, 2]).unwrap();
+                        pool_paged.retire(ledger, l, 2, None).unwrap()
+                    },
+                    1
+                )
+                .is_err()
+            );
 
-        // Same tokens under two tenants never collide, while global LRU evicts across tenants.
-        let (mut l_a, _) = pool_paged.lease(4).unwrap();
-        l_a.advance_filled(4).unwrap();
-        let c_a = pool_paged.retire(l_a, 4).unwrap();
-        idx.insert("tenant-a", &[1, 2, 3, 4], c_a, 1).unwrap();
-        assert!(idx.match_longest("tenant-b", &[1, 2, 3, 4], 2).is_none());
-        assert_eq!(
-            idx.match_longest("tenant-a", &[1, 2, 3, 4], 2)
-                .unwrap()
-                .matched_len,
-            4
-        );
-        idx.clear();
+            let (mut l_a, _) = pool_paged.lease(ledger, 4).unwrap();
+            l_a.advance_filled_tokens(&[1, 2, 3, 4]).unwrap();
+            let c_a = pool_paged.retire(ledger, l_a, 4, None).unwrap();
+            idx.insert("tenant-a", &[1, 2, 3, 4], c_a, 1).unwrap();
+            assert!(idx.match_longest("tenant-b", &[1, 2, 3, 4], 2).is_none());
+            assert_eq!(
+                idx.match_longest("tenant-a", &[1, 2, 3, 4], 2)
+                    .unwrap()
+                    .matched_len,
+                4
+            );
+            idx.clear();
+        });
 
-        // Differential property test comparing PrefixIndex against brute-force BTreeMap oracle.
         for has_per_seq in [false, true] {
-            let pool = Pool::new(
-                PoolConfig::new(512, 4, if has_per_seq { 256 } else { 0 }, has_per_seq).unwrap(),
-            )
-            .unwrap();
-            let mut radix = PrefixIndex::new();
-            let mut oracle: BTreeMap<(String, Vec<u32>), (Checkpoint, u64, u64)> = BTreeMap::new();
-            let mut rng = fastrand::Rng::with_seed(if has_per_seq {
-                0xCAFE_0002
-            } else {
-                0xCAFE_0001
-            });
-            let tenants = ["t1", "t2", "t3"];
-            let mut seq_num = 1u64;
+            with_cpu_ledger(512, |ledger| {
+                let pool = Pool::new(
+                    PoolConfig::new(512, 4, if has_per_seq { 256 } else { 0 }, has_per_seq)
+                        .unwrap(),
+                    test_ns(if has_per_seq { "diff-rec" } else { "diff-kv" }),
+                )
+                .unwrap();
+                let mut radix = PrefixIndex::new();
+                let mut oracle: BTreeMap<(String, Vec<u32>), (Checkpoint, u64, u64)> =
+                    BTreeMap::new();
+                let mut rng = fastrand::Rng::with_seed(if has_per_seq {
+                    0xCAFE_0002
+                } else {
+                    0xCAFE_0001
+                });
+                let tenants = ["t1", "t2", "t3"];
+                let mut seq_num = 1u64;
 
-            for step in 1..=600u64 {
-                let tenant = tenants[rng.usize(0..tenants.len())];
-                let action = rng.u8(0..10);
-                match action {
-                    // Insert or overwrite
-                    0..=4 => {
-                        let len = rng.usize(1..=6);
-                        let tokens: Vec<u32> = (0..len).map(|_| rng.u32(1..=3)).collect();
-                        if let Ok((mut l, _)) = pool.lease(len) {
-                            l.advance_filled(len).unwrap();
-                            let ckpt = pool.retire(l, len).unwrap();
-                            radix.insert(tenant, &tokens, ckpt.clone(), step).unwrap();
-                            oracle.insert((tenant.to_owned(), tokens), (ckpt, step, seq_num));
-                            seq_num += 1;
+                for step in 1..=600u64 {
+                    let tenant = tenants[rng.usize(0..tenants.len())];
+                    let action = rng.u8(0..10);
+                    match action {
+                        0..=4 => {
+                            let len = rng.usize(1..=6);
+                            let tokens: Vec<u32> = (0..len).map(|_| rng.u32(1..=3)).collect();
+                            if let Ok((mut l, _)) = pool.lease(ledger, len) {
+                                l.advance_filled_tokens(&tokens).unwrap();
+                                let ckpt = pool.retire(ledger, l, len, None).unwrap();
+                                radix.insert(tenant, &tokens, ckpt.clone(), step).unwrap();
+                                oracle.insert((tenant.to_owned(), tokens), (ckpt, step, seq_num));
+                                seq_num += 1;
+                            }
                         }
-                    }
-                    // Query and compare exact matched_len against brute-force oracle
-                    5..=7 => {
-                        let len = rng.usize(1..=7);
-                        let query: Vec<u32> = (0..len).map(|_| rng.u32(1..=3)).collect();
-                        let expected_len = oracle
-                            .iter()
-                            .filter(|((t, _), _)| t == tenant)
-                            .filter_map(|((_, k), _)| {
-                                let lcp = longest_common_prefix(&query, k);
-                                if lcp == 0 {
-                                    None
-                                } else if has_per_seq {
-                                    (lcp == k.len()).then_some(lcp)
-                                } else {
-                                    Some(lcp)
-                                }
-                            })
-                            .max();
-                        let got = radix.match_longest(tenant, &query, step);
-                        assert_eq!(
-                            got.as_ref().map(|m| m.matched_len),
-                            expected_len,
-                            "radix match diverged from oracle at step {step} (has_per_seq={has_per_seq})"
-                        );
-                        if let Some(ref m) = got {
-                            // Refresh oracle entry matching the returned checkpoint's page/slot identity
-                            if let Some((_, val)) = oracle.iter_mut().find(|((t, k), (c, _, _))| {
-                                t == tenant
-                                    && k.len() >= m.matched_len
-                                    && k[..m.matched_len] == query[..m.matched_len]
-                                    && c.page_ids() == m.checkpoint.page_ids()
-                                    && c.slot_id() == m.checkpoint.slot_id()
-                            }) {
+                        5..=7 => {
+                            let len = rng.usize(1..=7);
+                            let query: Vec<u32> = (0..len).map(|_| rng.u32(1..=3)).collect();
+                            let expected_len = oracle
+                                .iter()
+                                .filter(|((t, _), _)| t == tenant)
+                                .filter_map(|((_, k), _)| {
+                                    let lcp = longest_common_prefix(&query, k);
+                                    if lcp == 0 {
+                                        None
+                                    } else if has_per_seq {
+                                        (lcp == k.len()).then_some(lcp)
+                                    } else {
+                                        Some(lcp)
+                                    }
+                                })
+                                .max();
+                            let got = radix.match_longest(tenant, &query, step);
+                            assert_eq!(
+                                got.as_ref().map(|m| m.matched_len),
+                                expected_len,
+                                "radix match diverged from oracle at step {step} (has_per_seq={has_per_seq})"
+                            );
+                            if let Some(ref m) = got
+                                && let Some((_, val)) =
+                                    oracle.iter_mut().find(|((t, k), (c, _, _))| {
+                                        t == tenant
+                                            && k.len() >= m.matched_len
+                                            && k[..m.matched_len] == query[..m.matched_len]
+                                            && c.page_ids() == m.checkpoint.page_ids()
+                                            && c.slot_id() == m.checkpoint.slot_id()
+                                    })
+                            {
                                 val.1 = step;
                             }
                         }
-                    }
-                    // Evict LRU and assert same entry count
-                    _ => {
-                        let evicted = radix.evict_lru();
-                        if let Some(lru_key) = oracle
-                            .iter()
-                            .min_by_key(|(_, (_, s, id))| (*s, *id))
-                            .map(|(k, _)| k.clone())
-                        {
-                            assert!(evicted.is_some());
-                            oracle.remove(&lru_key);
-                        } else {
-                            assert!(evicted.is_none());
+                        _ => {
+                            let evicted = radix.evict_lru();
+                            if let Some(lru_key) = oracle
+                                .iter()
+                                .min_by_key(|(_, (_, s, id))| (*s, *id))
+                                .map(|(k, _)| k.clone())
+                            {
+                                assert!(evicted.is_some());
+                                oracle.remove(&lru_key);
+                            } else {
+                                assert!(evicted.is_none());
+                            }
+                            drop(evicted);
+                            let _ = pool.poll(ledger).unwrap();
                         }
                     }
+                    assert_eq!(radix.len(), oracle.len());
                 }
-                assert_eq!(radix.len(), oracle.len());
-            }
-            radix.clear();
-            oracle.clear();
-            assert_eq!(radix.live_node_count(), 0);
-            assert_eq!(pool.stats().free_pages, 512);
+                radix.clear();
+                oracle.clear();
+                let _ = pool.poll(ledger).unwrap();
+                let _ = ledger.evict_cold(512).unwrap();
+                assert_eq!(radix.live_node_count(), 0);
+                assert_eq!(pool.stats(ledger).free_pages, 512);
+            });
         }
     }
 }

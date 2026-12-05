@@ -37,6 +37,7 @@ pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: c_int = 97;
 pub const CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: c_int = 102;
+pub const CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED: c_int = 110;
 
 pub const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 
@@ -84,6 +85,16 @@ pub struct CUmemLocation {
     pub id: c_int,
 }
 
+/// Exact C ABI layout of `CUmemAllocationProp_v1::allocFlags` (8 bytes, align 2).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CUmemAllocationAllocFlags {
+    pub compressionType: u8,
+    pub gpuDirectRDMACapable: u8,
+    pub usage: u16,
+    pub reserved: [u8; 4],
+}
+
 /// Exact C ABI layout of `CUmemAllocationProp_v1` (32 bytes, align 8).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -92,11 +103,15 @@ pub struct CUmemAllocationProp {
     pub requestedHandleTypes: c_uint,
     pub location: CUmemLocation,
     pub win32HandleMetaData: *mut c_void,
-    pub allocFlags: [u8; 8],
+    pub allocFlags: CUmemAllocationAllocFlags,
 }
 
 impl CUmemAllocationProp {
     pub fn pinned_device(device_ordinal: c_int) -> Self {
+        Self::pinned_device_vmm(device_ordinal, false)
+    }
+
+    pub fn pinned_device_vmm(device_ordinal: c_int, gdr_capable: bool) -> Self {
         Self {
             r#type: CU_MEM_ALLOCATION_TYPE_PINNED,
             requestedHandleTypes: CU_MEM_HANDLE_TYPE_NONE,
@@ -105,7 +120,12 @@ impl CUmemAllocationProp {
                 id: device_ordinal,
             },
             win32HandleMetaData: std::ptr::null_mut(),
-            allocFlags: [0u8; 8],
+            allocFlags: CUmemAllocationAllocFlags {
+                compressionType: 0,
+                gpuDirectRDMACapable: u8::from(gdr_capable),
+                usage: 0,
+                reserved: [0u8; 4],
+            },
         }
     }
 }
@@ -777,6 +797,7 @@ pub struct CudaContext {
     sm_major: u32,
     sm_minor: u32,
     vmm_supported: bool,
+    gdr_vmm_supported: bool,
     max_optin_shared_mem: u32,
     numa_node: Option<i32>,
 }
@@ -832,6 +853,13 @@ impl CudaContext {
             device,
             CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
         )? != 0;
+        let gdr_vmm_supported = query_device_attr(
+            driver,
+            device,
+            CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED,
+        )
+        .unwrap_or(0)
+            != 0;
         let max_optin_shared_mem = query_device_attr(
             driver,
             device,
@@ -886,6 +914,7 @@ impl CudaContext {
             sm_major,
             sm_minor,
             vmm_supported,
+            gdr_vmm_supported,
             max_optin_shared_mem,
             numa_node,
         }))
@@ -977,6 +1006,11 @@ impl CudaContext {
         self.vmm_supported
     }
 
+    /// Whether GPUDirect RDMA is supported for CUDA VMM allocations (`gpuDirectRDMACapable`).
+    pub fn gdr_vmm_supported(&self) -> bool {
+        self.gdr_vmm_supported
+    }
+
     /// Maximum opt-in dynamic shared memory per block in bytes.
     pub fn max_optin_shared_mem(&self) -> u32 {
         self.max_optin_shared_mem
@@ -1032,4 +1066,27 @@ fn detect_gpu_numa_node(driver: &CudaDriver, device: CUdevice) -> Option<i32> {
     let raw = std::fs::read_to_string(Path::new(&sysfs_path)).ok()?;
     let node = raw.trim().parse::<i32>().ok()?;
     if node >= 0 { Some(node) } else { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::mem::{align_of, offset_of, size_of};
+
+    use super::*;
+
+    #[test]
+    fn vmm_allocation_prop_abi_matches_cuda_header() {
+        assert_eq!(size_of::<CUmemAllocationAllocFlags>(), 8);
+        assert_eq!(
+            offset_of!(CUmemAllocationAllocFlags, gpuDirectRDMACapable),
+            1
+        );
+        assert_eq!(size_of::<CUmemAllocationProp>(), 32);
+        assert_eq!(align_of::<CUmemAllocationProp>(), 8);
+        assert_eq!(offset_of!(CUmemAllocationProp, allocFlags), 24);
+
+        let prop = CUmemAllocationProp::pinned_device_vmm(0, true);
+        assert_eq!(prop.allocFlags.gpuDirectRDMACapable, 1);
+        assert_eq!(prop.allocFlags.compressionType, 0);
+    }
 }

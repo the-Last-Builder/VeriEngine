@@ -11,8 +11,10 @@ use makos_step::{
     ProgramKind, ProvenanceKind, ScalarExpr, StepBuilder, StepGraph, WeightBind,
 };
 
+use makos_pool::recommended_frame_size;
+
 use crate::config::ToyModelConfig;
-use crate::state::{KV_STATE_NAME, REC_STATE_NAME, toy_step_state_decls};
+use crate::state::{KV_STATE_NAME, REC_STATE_NAME, toy_state_specs, toy_step_state_decls};
 use crate::weights::l0_qkv_weight_bind;
 
 /// Canonical graph key inside [`makos_contract::ModelPackage::build_reference_graphs`].
@@ -83,6 +85,11 @@ pub fn build_toy_step_graph(cfg: &ToyModelConfig, kernels: &ToyKernelBundle) -> 
     let max_ctx = cfg.max_context_tokens as u64;
     let max_pages = u64::from(cfg.max_pages_per_seq());
     let tpp = u64::from(cfg.tokens_per_page);
+    let specs = toy_state_specs(cfg);
+    let page_stride_bytes = recommended_frame_size(&specs)
+        .map(|sz| sz as u64)
+        .unwrap_or_else(|_| (tpp * 2 * d * 4).next_multiple_of(4096));
+    let page_stride_elems = page_stride_bytes / 4;
     let inv_sqrt_d = 1.0f32 / (cfg.hidden_size as f32).sqrt();
 
     let mut builder = StepBuilder::new()
@@ -690,6 +697,7 @@ pub fn build_toy_step_graph(cfg: &ToyModelConfig, kernels: &ToyKernelBundle) -> 
                                 LaunchArg::scalar_u32(ScalarExpr::constant(d)),
                                 LaunchArg::scalar_u32(ScalarExpr::constant(tpp)),
                                 LaunchArg::scalar_u32(ScalarExpr::constant(max_pages)),
+                                LaunchArg::scalar_u32(ScalarExpr::constant(page_stride_elems)),
                             ],
                         },
                         LaunchDecl {
@@ -740,6 +748,7 @@ pub fn build_toy_step_graph(cfg: &ToyModelConfig, kernels: &ToyKernelBundle) -> 
                                 LaunchArg::scalar_u32(ScalarExpr::constant(d)),
                                 LaunchArg::scalar_u32(ScalarExpr::constant(tpp)),
                                 LaunchArg::scalar_u32(ScalarExpr::constant(max_pages)),
+                                LaunchArg::scalar_u32(ScalarExpr::constant(page_stride_elems)),
                                 LaunchArg::const_f32(inv_sqrt_d),
                             ],
                         },
@@ -969,6 +978,7 @@ pub fn build_toy_step_graph(cfg: &ToyModelConfig, kernels: &ToyKernelBundle) -> 
                                 "kv_state".to_owned(),
                                 CallArg::State {
                                     name: KV_STATE_NAME.to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
                                 },
                             ),
                             ("out".to_owned(), buf_arg("ws_attn")),
@@ -1036,6 +1046,7 @@ pub fn build_toy_step_graph(cfg: &ToyModelConfig, kernels: &ToyKernelBundle) -> 
                                 "rec_state".to_owned(),
                                 CallArg::State {
                                     name: REC_STATE_NAME.to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
                                 },
                             ),
                             ("out".to_owned(), buf_arg("ws_rec")),

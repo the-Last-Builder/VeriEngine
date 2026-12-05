@@ -1,20 +1,21 @@
-//! Public-facade bridge between [`crate::Pool`] and [`vericache::VeriCache`].
+//! Deterministic key derivation, 4 KiB frame sizing, and host-blob `VeriCache` helpers.
 //!
-//! Performs domain-separated SHA-256 key derivation, 4 KiB `frame_size` alignment,
-//! multi-frame blob chunking, local tier metadata probing, host DRAM roundtrips,
-//! and pipelined GPU read batch bridging strictly through `vericache` public exports.
+//! Computes domain-separated SHA-256 `ObjectKey`s for merged Page-First logical pages
+//! (both full pages and partial tail snapshots) and multi-frame per-sequence blobs,
+//! isolating keys across tenants, model layouts, and distributed rank assignments.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use vericache::transport::ByteTransport;
 use vericache::{
-    BatchReadSource, CacheError, DeviceRuntime, EvictionPolicy, HitLocation, ObjectKey,
-    PeerRoutingPolicy, ReadHit, TieringPolicy, VeriCache,
+    CacheError, DeviceRuntime, EvictionPolicy, HitLocation, ObjectKey, PeerRoutingPolicy, ReadHit,
+    TieringPolicy, VeriCache,
 };
 
 use crate::pool::PoolError;
-use crate::spec::StateSpec;
+use crate::spec::{PagedFrameLayout, StateShard, StateSpec};
 
 /// Required byte alignment for `VeriCache` storage frames (4 KiB for direct I/O).
 pub const VERICACHE_FRAME_ALIGN: usize = 4096;
@@ -22,6 +23,18 @@ pub const VERICACHE_FRAME_ALIGN: usize = 4096;
 const KEY_DOMAIN_PREFIX: &[u8] = b"makos.pool.object_key\0";
 const LAYOUT_DOMAIN_PREFIX: &[u8] = b"makos.pool.layout\0";
 const TOKEN_CHAIN_DOMAIN: &[u8] = b"makos.pool.tokens\0";
+
+/// Distributed topology, rank assignment, and per-state sharding identity folded into
+/// [`layout_fingerprint_with_sharding`] so distinct parallel ranks derive strictly disjoint keys.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DistributedKeyContext {
+    /// Declared parallelism group sizes (e.g., `tp -> 8`, `ep -> 4`).
+    pub topology_groups: BTreeMap<String, u32>,
+    /// Local rank inside each parallelism group (e.g., `tp -> 3`, `ep -> 1`).
+    pub rank_assignment: BTreeMap<String, u32>,
+    /// Per-state sharding specification keyed by state name.
+    pub state_shards: BTreeMap<String, StateShard>,
+}
 
 /// Rounds `raw_bytes` up to a multiple of [`VERICACHE_FRAME_ALIGN`] (4 KiB).
 pub fn align_frame_size(raw_bytes: u64) -> Result<usize, PoolError> {
@@ -44,35 +57,18 @@ pub fn align_frame_size(raw_bytes: u64) -> Result<usize, PoolError> {
 
 /// Computes the recommended `VeriCache` `frame_size` for a model's [`StateSpec`] set.
 ///
-/// Validates every declared specification, then uses the aligned maximum single-page byte
-/// size across all [`StateSpec::Paged`] states (independent of declaration order) so every
-/// paged block maps 1:1 to a storage frame; falls back to the maximum aligned unit size
-/// when no paged state is present.
+/// Validates every declared specification. When any [`StateSpec::Paged`] state is present,
+/// sums all paged planes aligned to 128 B boundaries and rounds up to 4096 B so each merged
+/// logical page maps 1:1 to a storage frame (independent of declaration order). Falls back to
+/// the maximum aligned unit size when no paged state is present.
 pub fn recommended_frame_size(specs: &[StateSpec]) -> Result<usize, PoolError> {
-    if specs.is_empty() {
-        return Err(PoolError::CacheBridge {
-            detail: "cannot compute frame_size from empty StateSpec list".to_owned(),
-        });
+    if let Some(layout) = PagedFrameLayout::from_specs(specs)? {
+        return Ok(layout.frame_size);
     }
-    let mut seen_names = BTreeSet::new();
-    let mut max_paged_bytes: Option<u64> = None;
     let mut max_unit_bytes: u64 = 0;
     for spec in specs {
-        spec.validate()?;
-        if !seen_names.insert(spec.name().to_owned()) {
-            return Err(PoolError::InvalidSpec {
-                name: spec.name().to_owned(),
-                detail: "duplicate state name".to_owned(),
-            });
-        }
         let unit = spec.unit_bytes()?;
         max_unit_bytes = max_unit_bytes.max(unit);
-        if let Some(page_bytes) = spec.bytes_per_page()? {
-            max_paged_bytes = Some(max_paged_bytes.map_or(page_bytes, |m| m.max(page_bytes)));
-        }
-    }
-    if let Some(page_bytes) = max_paged_bytes {
-        return align_frame_size(page_bytes);
     }
     align_frame_size(max_unit_bytes)
 }
@@ -98,8 +94,19 @@ pub fn chunk_count(payload_bytes: u64, frame_size: usize) -> Result<usize, PoolE
 }
 
 /// Computes a deterministic SHA-256 layout fingerprint over an ordered list of [`StateSpec`]s
-/// and a caller-supplied model/quantization layout tag.
+/// and a caller-supplied model/quantization layout tag (single-rank default).
 pub fn layout_fingerprint(specs: &[StateSpec], layout_tag: &str) -> Result<[u8; 32], PoolError> {
+    layout_fingerprint_with_sharding(specs, layout_tag, &DistributedKeyContext::default())
+}
+
+/// Computes a deterministic SHA-256 layout fingerprint incorporating distributed topology groups,
+/// local rank assignments, and per-state sharding specs so distinct parallel ranks derive
+/// strictly disjoint `ObjectKey` namespaces.
+pub fn layout_fingerprint_with_sharding(
+    specs: &[StateSpec],
+    layout_tag: &str,
+    distributed: &DistributedKeyContext,
+) -> Result<[u8; 32], PoolError> {
     let mut hasher = Sha256::new();
     hasher.update(LAYOUT_DOMAIN_PREFIX);
     update_len_prefixed(&mut hasher, layout_tag.as_bytes());
@@ -141,6 +148,36 @@ pub fn layout_fingerprint(specs: &[StateSpec], layout_tag: &str) -> Result<[u8; 
         }
     }
 
+    // Fold distributed topology, rank assignment, and state sharding deterministically.
+    hasher.update((distributed.topology_groups.len() as u64).to_le_bytes());
+    for (group, &size) in &distributed.topology_groups {
+        update_len_prefixed(&mut hasher, group.as_bytes());
+        hasher.update(size.to_le_bytes());
+    }
+    hasher.update((distributed.rank_assignment.len() as u64).to_le_bytes());
+    for (group, &rank) in &distributed.rank_assignment {
+        update_len_prefixed(&mut hasher, group.as_bytes());
+        hasher.update(rank.to_le_bytes());
+    }
+    hasher.update((distributed.state_shards.len() as u64).to_le_bytes());
+    for (state_name, shard) in &distributed.state_shards {
+        update_len_prefixed(&mut hasher, state_name.as_bytes());
+        match *shard {
+            StateShard::ByPosition { world_size } => {
+                hasher.update([1u8]);
+                hasher.update(world_size.to_le_bytes());
+            }
+            StateShard::ByHeads {
+                world_size,
+                segments,
+            } => {
+                hasher.update([2u8]);
+                hasher.update(world_size.to_le_bytes());
+                hasher.update(segments.to_le_bytes());
+            }
+        }
+    }
+
     Ok(hasher.finalize().into())
 }
 
@@ -148,8 +185,8 @@ pub fn layout_fingerprint(specs: &[StateSpec], layout_tag: &str) -> Result<[u8; 
 ///
 /// Feeding a token sequence all at once or in arbitrary incremental chunks always produces
 /// the exact same 32-byte digest at any prefix length, preventing key divergence between
-/// page-by-page publishing and whole-prompt lookup.
-#[derive(Clone)]
+/// page-by-page sealing and whole-prompt lookup.
+#[derive(Clone, Debug)]
 pub struct PrefixHasher {
     hasher: Sha256,
     token_len: u64,
@@ -206,7 +243,7 @@ pub fn prefix_hash(tokens: &[u32]) -> [u8; 32] {
     PrefixHasher::digest_of(tokens)
 }
 
-/// Tenant and layout namespace preventing key collisions across tenants, models, or layouts.
+/// Tenant and layout namespace preventing key collisions across tenants, models, ranks, or layouts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyNamespace {
     tenant_id: String,
@@ -231,15 +268,30 @@ impl KeyNamespace {
         })
     }
 
-    /// Derives the `ObjectKey` for one chunk of a paged block at `page_index`.
-    pub fn derive_paged_chunk_key(
+    /// Tenant identifier scoping this namespace.
+    pub fn tenant_id(&self) -> &str {
+        &self.tenant_id
+    }
+
+    /// 32-byte layout + sharding fingerprint scoping this namespace.
+    pub fn layout_fingerprint(&self) -> [u8; 32] {
+        self.layout_fingerprint
+    }
+
+    /// Derives the 1:1 `ObjectKey` for a full merged Page-First logical page at `page_index`.
+    pub fn derive_full_page_key(&self, prefix_digest: [u8; 32], page_index: u64) -> ObjectKey {
+        self.derive_key(3, "", prefix_digest, page_index, 0)
+    }
+
+    /// Derives a domain-separated `ObjectKey` for a partial tail page snapshot at `page_index`
+    /// covering `valid_tokens` (`1..tokens_per_page`), guaranteed disjoint from full-page keys.
+    pub fn derive_partial_page_key(
         &self,
-        state_name: &str,
         prefix_digest: [u8; 32],
         page_index: u64,
-        chunk_index: u32,
+        valid_tokens: u32,
     ) -> ObjectKey {
-        self.derive_key(1, state_name, prefix_digest, page_index, chunk_index)
+        self.derive_key(4, "", prefix_digest, page_index, valid_tokens)
     }
 
     /// Derives the `ObjectKey` for one chunk of a per-sequence state slot at exact `token_len`.
@@ -251,31 +303,6 @@ impl KeyNamespace {
         chunk_index: u32,
     ) -> ObjectKey {
         self.derive_key(2, state_name, prefix_digest, token_len, chunk_index)
-    }
-
-    /// Generates all contiguous chunk keys `0..K` for one paged state page.
-    pub fn chunk_keys_for_paged_page(
-        &self,
-        state_name: &str,
-        prefix_digest: [u8; 32],
-        page_index: u64,
-        page_bytes: u64,
-        frame_size: usize,
-    ) -> Result<Vec<ObjectKey>, PoolError> {
-        let count = chunk_count(page_bytes, frame_size)?;
-        let mut keys = Vec::with_capacity(count);
-        for chunk_idx in 0..count {
-            let chunk_u32 = u32::try_from(chunk_idx).map_err(|_| PoolError::CacheBridge {
-                detail: format!("chunk index {chunk_idx} exceeds u32"),
-            })?;
-            keys.push(self.derive_paged_chunk_key(
-                state_name,
-                prefix_digest,
-                page_index,
-                chunk_u32,
-            ));
-        }
-        Ok(keys)
     }
 
     /// Generates all contiguous chunk keys `0..K` for one per-sequence state slot at `token_len`.
@@ -309,7 +336,7 @@ impl KeyNamespace {
         state_name: &str,
         prefix_digest: [u8; 32],
         position_or_page: u64,
-        chunk_index: u32,
+        sub_index: u32,
     ) -> ObjectKey {
         let mut hasher = Sha256::new();
         hasher.update(KEY_DOMAIN_PREFIX);
@@ -319,7 +346,7 @@ impl KeyNamespace {
         update_len_prefixed(&mut hasher, state_name.as_bytes());
         hasher.update(prefix_digest);
         hasher.update(position_or_page.to_le_bytes());
-        hasher.update(chunk_index.to_le_bytes());
+        hasher.update(sub_index.to_le_bytes());
         digest_to_object_key(hasher.finalize().into())
     }
 }
@@ -464,58 +491,13 @@ where
     Ok(Some(FetchedBlob { bytes: out, hits }))
 }
 
-/// Bridges batched chunk keys directly to [`VeriCache::with_gpu_read_batch_pipelined`]
-/// for double-buffered 1-hop H2D / D2D hydration into fixed-address pool memory.
-pub fn fetch_gpu_pipelined<T, E, P, R, RT, FEmit, FWait>(
-    cache: &mut VeriCache<'_, T, E, P, R, RT>,
-    keys: &[ObjectKey],
-    on_chunk_emit: FEmit,
-    on_chunk_sync: FWait,
-) -> Result<Vec<Option<ReadHit>>, PoolError>
-where
-    T: ByteTransport,
-    E: EvictionPolicy,
-    P: TieringPolicy,
-    R: PeerRoutingPolicy,
-    RT: DeviceRuntime,
-    FEmit: FnMut(usize, &[(usize, BatchReadSource)]) -> Result<(), CacheError>,
-    FWait: FnMut(usize) -> Result<(), CacheError>,
-{
-    cache
-        .with_gpu_read_batch_pipelined(keys, on_chunk_emit, on_chunk_sync)
-        .map_err(map_cache_err)
-}
-
-/// Bridges batched chunk keys directly to [`VeriCache::with_host_write_batch`] for zero-bounce
-/// D2H / direct-to-pinned-frame publishing without double host copies.
-pub fn publish_host_write_batch<T, E, P, R, RT, FFrame, FFlush>(
-    cache: &mut VeriCache<'_, T, E, P, R, RT>,
-    keys: &[ObjectKey],
-    on_frame: FFrame,
-    on_flush: FFlush,
-) -> Result<usize, PoolError>
-where
-    T: ByteTransport,
-    E: EvictionPolicy,
-    P: TieringPolicy,
-    R: PeerRoutingPolicy,
-    RT: DeviceRuntime,
-    FFrame: FnMut(usize, usize) -> Result<(), CacheError>,
-    FFlush: FnMut() -> Result<(), CacheError>,
-{
-    cache
-        .with_host_write_batch(keys, on_frame, on_flush)
-        .map_err(map_cache_err)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
-    use vericache::{CpuOnlyRuntime, DefaultPolicy, NoTransport, StorageConfig, TierKind};
+    use vericache::{CpuOnlyRuntime, DefaultPolicy, NoTransport, StorageConfig};
 
     use super::*;
-    use crate::pool::{Pool, PoolConfig};
 
     #[test]
     fn frame_alignment_and_chunk_count_math() {
@@ -540,27 +522,49 @@ mod tests {
                 bytes_per_seq: 12_000,
             },
         ];
-        // 300 * 16 = 4800 -> rounded up to 8192.
         assert_eq!(recommended_frame_size(&specs).unwrap(), 8192);
 
-        // Multiple Paged specs with different page sizes must yield an order-independent max.
         let multi_a = vec![
             StateSpec::Paged {
                 name: "small_kv".to_owned(),
                 bytes_per_token: 256,
-                tokens_per_page: 16, // 4096
+                tokens_per_page: 16,
             },
             StateSpec::Paged {
                 name: "large_kv".to_owned(),
                 bytes_per_token: 600,
-                tokens_per_page: 16, // 9600 -> 12288
+                tokens_per_page: 16,
             },
         ];
         let multi_b = vec![multi_a[1].clone(), multi_a[0].clone()];
-        assert_eq!(recommended_frame_size(&multi_a).unwrap(), 12288);
-        assert_eq!(recommended_frame_size(&multi_b).unwrap(), 12288);
+        assert_eq!(recommended_frame_size(&multi_a).unwrap(), 16384);
+        assert_eq!(recommended_frame_size(&multi_b).unwrap(), 16384);
+        let layout_a = PagedFrameLayout::from_specs(&multi_a).unwrap().unwrap();
+        let layout_b = PagedFrameLayout::from_specs(&multi_b).unwrap().unwrap();
+        assert_eq!(layout_a, layout_b);
+        assert_eq!(layout_a.planes["large_kv"].byte_offset, 0);
+        assert_eq!(layout_a.planes["small_kv"].byte_offset, 9600);
+        assert_eq!(layout_a.frame_size, 16384);
 
-        // Trailing invalid spec after a valid Paged spec must still be rejected.
+        let unaligned_planes = vec![
+            StateSpec::Paged {
+                name: "plane_a".to_owned(),
+                bytes_per_token: 10,
+                tokens_per_page: 8,
+            },
+            StateSpec::Paged {
+                name: "plane_b".to_owned(),
+                bytes_per_token: 20,
+                tokens_per_page: 8,
+            },
+        ];
+        let ulayout = PagedFrameLayout::from_specs(&unaligned_planes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ulayout.planes["plane_a"].byte_offset, 0);
+        assert_eq!(ulayout.planes["plane_b"].byte_offset, 128);
+        assert_eq!(ulayout.frame_size, 4096);
+
         let invalid_trailing = vec![
             specs[0].clone(),
             StateSpec::PerSeq {
@@ -570,7 +574,6 @@ mod tests {
         ];
         assert!(recommended_frame_size(&invalid_trailing).is_err());
 
-        // Duplicate state names must be rejected by layout_fingerprint as well.
         let dup_specs = vec![specs[0].clone(), specs[0].clone()];
         assert!(layout_fingerprint(&dup_specs, "tag").is_err());
     }
@@ -596,7 +599,7 @@ mod tests {
     }
 
     #[test]
-    fn tenant_and_layout_isolation_produces_disjoint_keys() {
+    fn tenant_layout_sharding_and_partial_domain_isolation() {
         let specs_a = vec![StateSpec::Paged {
             name: "kv_cache".to_owned(),
             bytes_per_token: 256,
@@ -612,6 +615,24 @@ mod tests {
         let fp_b = layout_fingerprint(&specs_b, "bf16-default").unwrap();
         assert_ne!(fp_a, fp_b);
 
+        // Multi-GPU sharding ranks must derive orthogonal fingerprints.
+        let dist_r0 = DistributedKeyContext {
+            topology_groups: BTreeMap::from([("tp".to_owned(), 4)]),
+            rank_assignment: BTreeMap::from([("tp".to_owned(), 0)]),
+            state_shards: BTreeMap::from([(
+                "kv_cache".to_owned(),
+                StateShard::ByPosition { world_size: 4 },
+            )]),
+        };
+        let dist_r1 = DistributedKeyContext {
+            rank_assignment: BTreeMap::from([("tp".to_owned(), 1)]),
+            ..dist_r0.clone()
+        };
+        let fp_r0 = layout_fingerprint_with_sharding(&specs_a, "bf16-default", &dist_r0).unwrap();
+        let fp_r1 = layout_fingerprint_with_sharding(&specs_a, "bf16-default", &dist_r1).unwrap();
+        assert_ne!(fp_r0, fp_a);
+        assert_ne!(fp_r0, fp_r1);
+
         let ns_t1_a = KeyNamespace::new("tenant-alpha", fp_a).unwrap();
         let ns_t2_a = KeyNamespace::new("tenant-beta", fp_a).unwrap();
         let ns_t1_b = KeyNamespace::new("tenant-alpha", fp_b).unwrap();
@@ -625,21 +646,15 @@ mod tests {
             let block_tokens = [page_idx as u32 + 1, page_idx as u32 + 2, 7, 9];
             hasher.update_tokens(&block_tokens);
             let digest = hasher.digest();
-            seen_t1_a.insert(
-                ns_t1_a
-                    .derive_paged_chunk_key("kv_cache", digest, page_idx, 0)
-                    .0,
+            let full_k = ns_t1_a.derive_full_page_key(digest, page_idx);
+            let partial_k = ns_t1_a.derive_partial_page_key(digest, page_idx, 4);
+            assert_ne!(
+                full_k, partial_k,
+                "full and partial page keys must be domain-separated"
             );
-            seen_t2_a.insert(
-                ns_t2_a
-                    .derive_paged_chunk_key("kv_cache", digest, page_idx, 0)
-                    .0,
-            );
-            seen_t1_b.insert(
-                ns_t1_b
-                    .derive_paged_chunk_key("kv_cache", digest, page_idx, 0)
-                    .0,
-            );
+            seen_t1_a.insert(full_k.0);
+            seen_t2_a.insert(ns_t2_a.derive_full_page_key(digest, page_idx).0);
+            seen_t1_b.insert(ns_t1_b.derive_full_page_key(digest, page_idx).0);
         }
 
         assert_eq!(seen_t1_a.len(), 32);
@@ -649,7 +664,7 @@ mod tests {
     }
 
     #[test]
-    fn vericache_cpu_dram_roundtrip_single_and_multi_frame_with_hydrating() {
+    fn host_blob_roundtrip_multi_frame_per_seq() {
         let specs = vec![
             StateSpec::Paged {
                 name: "paged_state".to_owned(),
@@ -667,47 +682,25 @@ mod tests {
         let fp = layout_fingerprint(&specs, "unit-test-layout").unwrap();
         let ns = KeyNamespace::new("tenant-local", fp).unwrap();
         let prompt_digest = prefix_hash(&[11, 22, 33, 44, 55, 66, 77, 88]);
-
-        let page_keys = ns
-            .chunk_keys_for_paged_page("paged_state", prompt_digest, 0, 4096, frame_size)
-            .unwrap();
-        assert_eq!(page_keys.len(), 1);
-
         let slot_keys = ns
             .chunk_keys_for_per_seq_slot("recurrent_state", prompt_digest, 8, 10_000, frame_size)
             .unwrap();
         assert_eq!(slot_keys.len(), 3);
 
-        let page_payload: Vec<u8> = (0..4096usize).map(|i| ((i * 7 + 3) % 251) as u8).collect();
         let slot_payload: Vec<u8> = (0..10_000usize)
             .map(|i| ((i * 13 + 5) % 239) as u8)
             .collect();
 
-        // All tests in this OS process share VeriCache node_id = 0.
         let cfg = StorageConfig::new(0, frame_size, 16);
         VeriCache::<NoTransport, _, _, _, CpuOnlyRuntime>::with_runtime_session(
             cfg,
             Vec::new(),
             DefaultPolicy::default(),
             |cache| {
-                // Initially missing in local tiers.
-                assert_eq!(probe_local(cache, &page_keys), vec![None]);
                 assert_eq!(probe_local(cache, &slot_keys), vec![None, None, None]);
-
-                // Publish both 1-frame paged state and 3-frame unaligned per-seq blob.
-                assert_eq!(
-                    publish_host_blob(cache, &page_keys, &page_payload).unwrap(),
-                    1
-                );
                 assert_eq!(
                     publish_host_blob(cache, &slot_keys, &slot_payload).unwrap(),
                     3
-                );
-
-                // Metadata probe confirms LocalDram hits for every chunk.
-                assert_eq!(
-                    probe_local(cache, &page_keys),
-                    vec![Some(HitLocation::LocalDram)]
                 );
                 assert_eq!(
                     probe_local(cache, &slot_keys),
@@ -717,105 +710,14 @@ mod tests {
                         Some(HitLocation::LocalDram),
                     ]
                 );
-
-                // Integrate with Pool::begin_hydrate -> Hydrating::finish typestate.
-                let pool = Pool::new(PoolConfig::from_specs(&specs, 8, 4).unwrap()).unwrap();
-                let (hyd, _plan) = pool.begin_hydrate(None, 16, 32).unwrap();
-                assert_eq!(hyd.destination_pages().len(), 1);
-                assert!(hyd.destination_slot().is_some());
-
-                let fetched_page = fetch_host_blob(cache, &page_keys, 4096)
-                    .unwrap()
-                    .expect("paged blob hit");
-                assert_eq!(fetched_page.bytes, page_payload);
-                assert_eq!(fetched_page.hits[0].location, HitLocation::LocalDram);
-
-                let fetched_slot = fetch_host_blob(cache, &slot_keys, 10_000)
+                let fetched = fetch_host_blob(cache, &slot_keys, 10_000)
                     .unwrap()
                     .expect("per-seq blob hit");
-                assert_eq!(fetched_slot.bytes, slot_payload);
-                assert_eq!(fetched_slot.hits.len(), 3);
-
-                let lease = hyd.finish();
-                assert_eq!(lease.filled_len(), 16);
-                // Full hydrated page 0 is now frozen and cannot be overwritten.
-                assert!(matches!(
-                    lease.slot_for(0),
-                    Err(PoolError::FrozenPosition {
-                        pos: 0,
-                        frozen_tokens: 16
-                    })
-                ));
-                drop(lease);
-                assert_eq!(pool.stats().free_pages, 8);
-                assert_eq!(pool.stats().free_slots, 3);
-
-                // Exercise pipelined GPU read batch bridge & host write batch bridge on CpuOnlyRuntime.
-                let mut all_keys = Vec::new();
-                all_keys.extend_from_slice(&page_keys);
-                all_keys.extend_from_slice(&slot_keys);
-                let mut emitted_indices = Vec::new();
-                let mut synced_slots = Vec::new();
-                let pipelined = fetch_gpu_pipelined(
-                    cache,
-                    &all_keys,
-                    |_slot, entries| {
-                        for &(idx, src) in entries {
-                            assert!(matches!(src, BatchReadSource::PinnedHost { .. }));
-                            emitted_indices.push(idx);
-                        }
-                        Ok(())
-                    },
-                    |slot| {
-                        synced_slots.push(slot);
-                        Ok(())
-                    },
-                )
-                .unwrap();
-                assert_eq!(pipelined.len(), all_keys.len());
-                assert!(pipelined.iter().all(|h| h.is_some()));
-                assert_eq!(emitted_indices.len(), all_keys.len());
-                assert!(!synced_slots.is_empty());
-
-                // Batch write bridge reserves non-null pinned frame addresses for new keys.
-                let extra_keys = ns
-                    .chunk_keys_for_paged_page("paged_state", prompt_digest, 1, 8192, frame_size)
-                    .unwrap();
-                let mut reserved_addrs = Vec::new();
-                let mut flush_calls = 0usize;
-                let written = publish_host_write_batch(
-                    cache,
-                    &extra_keys,
-                    |_idx, addr| {
-                        assert_ne!(addr, 0);
-                        reserved_addrs.push(addr);
-                        Ok(())
-                    },
-                    || {
-                        flush_calls += 1;
-                        Ok(())
-                    },
-                )
-                .unwrap();
-                assert_eq!(written, extra_keys.len());
-                assert_eq!(reserved_addrs.len(), extra_keys.len());
-                assert!(flush_calls >= 1);
-                assert_eq!(
-                    probe_local(cache, &extra_keys),
-                    vec![Some(HitLocation::LocalDram), Some(HitLocation::LocalDram)]
-                );
-
-                // Evicting a single chunk makes multi-frame fetch return Ok(None) atomically.
-                assert!(cache.evict_from_tier(slot_keys[1], TierKind::HostDram)?);
-                assert!(
-                    fetch_host_blob(cache, &slot_keys, 10_000)
-                        .unwrap()
-                        .is_none()
-                );
-
+                assert_eq!(fetched.bytes, slot_payload);
+                assert_eq!(fetched.hits.len(), 3);
                 Ok(())
             },
         )
-        .expect("VeriCache CPU DRAM roundtrip session");
+        .expect("CPU host blob roundtrip");
     }
 }

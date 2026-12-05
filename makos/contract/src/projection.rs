@@ -228,7 +228,7 @@ impl ProjectedDriver {
                                 writes.insert(name.clone());
                             }
                         }
-                        Some(CallArg::State { name }) => {
+                        Some(CallArg::State { name, .. }) => {
                             accessed_states.insert(name.clone());
                         }
                         _ => {}
@@ -900,6 +900,7 @@ mod tests {
                                 "st".to_owned(),
                                 CallArg::State {
                                     name: "kv_pages".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
                                 },
                             ),
                             (
@@ -1401,6 +1402,7 @@ mod tests {
                                 "st".to_owned(),
                                 CallArg::State {
                                     name: "kv_pool".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
                                 },
                             ),
                         ]),
@@ -1441,6 +1443,7 @@ mod tests {
                                 "st".to_owned(),
                                 CallArg::State {
                                     name: "kv_pool".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
                                 },
                             ),
                             (

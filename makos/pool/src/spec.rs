@@ -1,10 +1,135 @@
 //! Opaque byte-level state specifications and deterministic sharding arithmetic.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
+use crate::keys::align_frame_size;
 use crate::pool::PoolError;
+
+/// Required per-plane starting byte alignment inside a merged Page-First physical frame.
+///
+/// 128 B satisfies both CUDA `cuTensorMapEncodeTiled` 16 B alignment and `SwizzleMode::B128`.
+pub const PAGE_PLANE_ALIGN: u64 = 128;
+
+/// Static byte offset and logical size of one `StateSpec::Paged` plane inside a merged frame.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PagedPlaneLayout {
+    pub name: String,
+    pub byte_offset: u64,
+    pub logical_bytes: u64,
+    pub bytes_per_token: u64,
+}
+
+/// Deterministic Page-First merged frame layout across all `StateSpec::Paged` planes of a model.
+///
+/// Every paged plane sharing `tokens_per_page` is packed in canonical sorted-name order at
+/// [`PAGE_PLANE_ALIGN`] (128 B) boundaries inside one physical frame, and the total frame stride
+/// `frame_size` is rounded up to 4096 B so every logical page maps 1:1 to a `VeriCache` frame.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PagedFrameLayout {
+    pub tokens_per_page: u32,
+    pub frame_size: usize,
+    pub planes: BTreeMap<String, PagedPlaneLayout>,
+}
+
+impl PagedFrameLayout {
+    /// Computes the canonical Page-First merged frame layout from a model's [`StateSpec`] list.
+    ///
+    /// Returns `Ok(None)` when `specs` contains no [`StateSpec::Paged`] entries (while still
+    /// validating every entry and rejecting duplicate state names).
+    pub fn from_specs(specs: &[StateSpec]) -> Result<Option<Self>, PoolError> {
+        if specs.is_empty() {
+            return Err(PoolError::InvalidConfig {
+                detail: "state specs must not be empty".to_owned(),
+            });
+        }
+        let mut seen_names = BTreeSet::new();
+        let mut tokens_per_page: Option<u32> = None;
+        let mut paged_specs: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+
+        for spec in specs {
+            spec.validate()?;
+            if !seen_names.insert(spec.name().to_owned()) {
+                return Err(PoolError::InvalidSpec {
+                    name: spec.name().to_owned(),
+                    detail: "duplicate state name".to_owned(),
+                });
+            }
+            if let StateSpec::Paged {
+                name,
+                bytes_per_token,
+                tokens_per_page: tpp,
+            } = spec
+            {
+                if let Some(existing) = tokens_per_page {
+                    if existing != *tpp {
+                        return Err(PoolError::InvalidSpec {
+                            name: name.clone(),
+                            detail: format!(
+                                "mismatched tokens_per_page: expected {existing}, got {tpp}"
+                            ),
+                        });
+                    }
+                } else {
+                    tokens_per_page = Some(*tpp);
+                }
+                let page_bytes = bytes_per_token
+                    .checked_mul(u64::from(*tpp))
+                    .ok_or_else(|| PoolError::InvalidSpec {
+                        name: name.clone(),
+                        detail: "bytes_per_page overflow".to_owned(),
+                    })?;
+                paged_specs.insert(name.clone(), (*bytes_per_token, page_bytes));
+            }
+        }
+
+        let Some(tpp) = tokens_per_page else {
+            return Ok(None);
+        };
+
+        let mut planes = BTreeMap::new();
+        let mut cursor: u64 = 0;
+        for (name, (bytes_per_token, logical_bytes)) in paged_specs {
+            let offset =
+                align_up_u64(cursor, PAGE_PLANE_ALIGN).ok_or_else(|| PoolError::InvalidSpec {
+                    name: name.clone(),
+                    detail: "merged paged frame offset overflow".to_owned(),
+                })?;
+            let end = offset
+                .checked_add(logical_bytes)
+                .ok_or_else(|| PoolError::InvalidSpec {
+                    name: name.clone(),
+                    detail: "merged paged frame byte length overflow".to_owned(),
+                })?;
+            cursor = align_up_u64(end, PAGE_PLANE_ALIGN).ok_or_else(|| PoolError::InvalidSpec {
+                name: name.clone(),
+                detail: "merged paged frame aligned size overflow".to_owned(),
+            })?;
+            planes.insert(
+                name.clone(),
+                PagedPlaneLayout {
+                    name,
+                    byte_offset: offset,
+                    logical_bytes,
+                    bytes_per_token,
+                },
+            );
+        }
+
+        let frame_size = align_frame_size(cursor)?;
+        Ok(Some(Self {
+            tokens_per_page: tpp,
+            frame_size,
+            planes,
+        }))
+    }
+}
+
+fn align_up_u64(value: u64, align: u64) -> Option<u64> {
+    value.checked_add(align - 1).map(|v| (v / align) * align)
+}
 
 /// Opaque persistent state specification registered by a model package.
 ///

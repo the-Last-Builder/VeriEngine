@@ -723,7 +723,7 @@ fn prune_orphans(graph: &mut StepGraph, base: &StepGraph, candidate_modules: &BT
                 match arg {
                     CallArg::Buffer { byte_offset, .. } => byte_offset.collect_vars(&mut live_vars),
                     CallArg::Scalar(expr) => expr.collect_vars(&mut live_vars),
-                    CallArg::State { .. } => {}
+                    CallArg::State { byte_offset, .. } => byte_offset.collect_vars(&mut live_vars),
                 }
             }
         }

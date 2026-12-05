@@ -6,10 +6,10 @@ use std::ops::Range;
 
 use makos_contract::{StepBatch, StepInputs};
 use makos_cuda::{
-    CudaContext, Engine, EngineConfig, RankAssignment, SafetensorsDir, StatePoolCapacity, Tensors,
-    VmmStateLayout,
+    CudaContext, CudaError, Engine, EngineConfig, RankAssignment, ResidentCacheConfig,
+    SafetensorsDir, StatePoolCapacity, Tensors, VmmStateLayout,
 };
-use makos_pool::{Lease, Pool, PoolConfig, StateSpec};
+use makos_pool::{KeyNamespace, Lease, Pool, PoolConfig, StateSpec, layout_fingerprint};
 use makos_step::VerifiedStepGraph;
 use makos_verify::{ResourceId, SpanDiffSide, VerifyError};
 use serde::{Deserialize, Serialize};
@@ -32,8 +32,6 @@ pub struct GpuSpanDiffSide<'a> {
     bundle: &'a ModelRuntimeBundle,
     store: SafetensorsDir,
     engine: Engine,
-    _pool: Pool,
-    _lease: Lease,
     graph_a: VerifiedStepGraph,
     graph_b: VerifiedStepGraph,
     staged: StepInputs,
@@ -101,8 +99,9 @@ impl<'a> GpuSpanDiffSide<'a> {
 
         let pool_cfg = PoolConfig::from_specs(&specs, bundle.kv_pool_pages, bundle.per_seq_slots)
             .map_err(map_pool_err)?;
-        let pool = Pool::new(pool_cfg).map_err(map_pool_err)?;
-        let (mut lease, plan) = pool.lease(total_len).map_err(map_pool_err)?;
+        let fp = layout_fingerprint(&specs, &bundle.layout_tag).map_err(map_pool_err)?;
+        let ns = KeyNamespace::new("span-diff", fp).map_err(map_pool_err)?;
+        let pool = Pool::new(pool_cfg, ns).map_err(map_pool_err)?;
 
         let ctx = CudaContext::new(bundle.device_ordinal).map_err(map_cuda_err)?;
         let store = SafetensorsDir::open(&bundle.weights_path).map_err(map_cuda_err)?;
@@ -125,114 +124,155 @@ impl<'a> GpuSpanDiffSide<'a> {
             .resident()
             .verify_load_over_compatible(&graph_b)
             .map_err(map_cuda_err)?;
-        engine
-            .resident()
-            .apply_copy_plan(&plan)
+
+        let resident = engine.resident_arc();
+        let (staged, active_pages, active_slots, initial_state_bytes) = resident
+            .with_cache_session(ResidentCacheConfig::ephemeral(), |session| {
+                let (mut lease, plan) = pool
+                    .lease(session.ledger(), total_len)
+                    .map_err(CudaError::from)?;
+                engine.resident().apply_copy_plan(&plan)?;
+
+                // Build helper to construct batches for this single sequence lease.
+                let make_batch = |l: &Lease, toks: &[u32], start_pos: usize| -> StepBatch {
+                    let mut page_tables = BTreeMap::new();
+                    for (sname, _) in &paged_states {
+                        page_tables.insert(
+                            sname.clone(),
+                            pack_page_tables(&[l.page_table()], max_pages_per_seq),
+                        );
+                    }
+                    let mut slot_ids = BTreeMap::new();
+                    if let Some(sid) = l.slot_id() {
+                        for sname in &per_seq_states {
+                            slot_ids.insert(sname.clone(), vec![sid]);
+                        }
+                    }
+                    StepBatch {
+                        tokens: toks.to_vec(),
+                        positions: (start_pos..start_pos + toks.len())
+                            .map(|p| p as u32)
+                            .collect(),
+                        token_seq_indices: vec![0; toks.len()],
+                        seq_lens: vec![(start_pos + toks.len()) as u32],
+                        query_lens: vec![toks.len() as u32],
+                        page_tables,
+                        slot_ids,
+                    }
+                };
+
+                let target_batch = if output_prefix.is_empty() {
+                    if prompt_tokens.len() <= bundle.max_batch_tokens {
+                        make_batch(&lease, prompt_tokens, 0)
+                    } else {
+                        let chunk_cap = bundle.max_batch_tokens.max(1);
+                        let mut pos = 0usize;
+                        while pos + chunk_cap < prompt_tokens.len() {
+                            let b = make_batch(&lease, &prompt_tokens[pos..pos + chunk_cap], pos);
+                            run_warmup_step(bundle, &mut engine, &b).map_err(|err| {
+                                CudaError::new(
+                                    err.category,
+                                    err.subject,
+                                    err.expected,
+                                    err.actual,
+                                    err.message,
+                                )
+                            })?;
+                            lease
+                                .advance_filled_tokens(&prompt_tokens[pos..pos + chunk_cap])
+                                .map_err(CudaError::from)?;
+                            pos += chunk_cap;
+                        }
+                        make_batch(&lease, &prompt_tokens[pos..], pos)
+                    }
+                } else {
+                    let chunk_cap = bundle.max_batch_tokens.max(1);
+                    let mut pos = 0usize;
+                    while pos < prompt_tokens.len() {
+                        let end = (pos + chunk_cap).min(prompt_tokens.len());
+                        let b = make_batch(&lease, &prompt_tokens[pos..end], pos);
+                        run_warmup_step(bundle, &mut engine, &b).map_err(|err| {
+                            CudaError::new(
+                                err.category,
+                                err.subject,
+                                err.expected,
+                                err.actual,
+                                err.message,
+                            )
+                        })?;
+                        lease
+                            .advance_filled_tokens(&prompt_tokens[pos..end])
+                            .map_err(CudaError::from)?;
+                        pos = end;
+                    }
+                    for &prev_tok in &output_prefix[..output_prefix.len() - 1] {
+                        let b = make_batch(&lease, &[prev_tok], pos);
+                        run_warmup_step(bundle, &mut engine, &b).map_err(|err| {
+                            CudaError::new(
+                                err.category,
+                                err.subject,
+                                err.expected,
+                                err.actual,
+                                err.message,
+                            )
+                        })?;
+                        pos += 1;
+                        lease
+                            .advance_filled_tokens(&[prev_tok])
+                            .map_err(CudaError::from)?;
+                    }
+                    let target_tok = output_prefix[output_prefix.len() - 1];
+                    make_batch(&lease, &[target_tok], pos)
+                };
+
+                let mut staged = StepInputs::default();
+                let _dispatch = bundle.package.plan_step(&target_batch, &mut staged);
+
+                let mut active_pages = BTreeMap::new();
+                for (sname, tpp) in &paged_states {
+                    let used_pages = total_len.div_ceil(*tpp as usize);
+                    let pt = lease.page_table();
+                    let mut uniq = BTreeSet::new();
+                    let mut list = Vec::new();
+                    for &pid in &pt[..used_pages.min(pt.len())] {
+                        if uniq.insert(pid) {
+                            list.push(pid);
+                        }
+                    }
+                    active_pages.insert(sname.clone(), list);
+                }
+                let mut active_slots = BTreeMap::new();
+                if let Some(sid) = lease.slot_id() {
+                    for sname in &per_seq_states {
+                        active_slots.insert(sname.clone(), vec![sid]);
+                    }
+                }
+
+                let mut initial_state_bytes = BTreeMap::new();
+                for sname in graph_a.graph().states.keys() {
+                    let bytes =
+                        read_active_state_bytes(&engine, sname, &active_pages, &active_slots)
+                            .map_err(|err| {
+                                CudaError::new(
+                                    err.category,
+                                    err.subject,
+                                    err.expected,
+                                    err.actual,
+                                    err.message,
+                                )
+                            })?;
+                    initial_state_bytes.insert(sname.clone(), bytes);
+                }
+                drop(lease);
+                let _ = pool.poll(session.ledger()).map_err(CudaError::from)?;
+                Ok((staged, active_pages, active_slots, initial_state_bytes))
+            })
             .map_err(map_cuda_err)?;
-
-        // Build helper to construct batches for this single sequence lease.
-        let make_batch = |l: &Lease, toks: &[u32], start_pos: usize| -> StepBatch {
-            let mut page_tables = BTreeMap::new();
-            for (sname, _) in &paged_states {
-                page_tables.insert(
-                    sname.clone(),
-                    pack_page_tables(&[l.page_table()], max_pages_per_seq),
-                );
-            }
-            let mut slot_ids = BTreeMap::new();
-            if let Some(sid) = l.slot_id() {
-                for sname in &per_seq_states {
-                    slot_ids.insert(sname.clone(), vec![sid]);
-                }
-            }
-            StepBatch {
-                tokens: toks.to_vec(),
-                positions: (start_pos..start_pos + toks.len())
-                    .map(|p| p as u32)
-                    .collect(),
-                token_seq_indices: vec![0; toks.len()],
-                seq_lens: vec![(start_pos + toks.len()) as u32],
-                query_lens: vec![toks.len() as u32],
-                page_tables,
-                slot_ids,
-            }
-        };
-
-        // Determine target step batch. If `output_prefix` is non-empty, warm up all prior tokens
-        // on graph A first so the target step is the single-token generation step at the end!
-        let target_batch = if output_prefix.is_empty() {
-            if prompt_tokens.len() <= bundle.max_batch_tokens {
-                make_batch(&lease, prompt_tokens, 0)
-            } else {
-                // Warm all earlier chunks on graph A and target the final prompt chunk.
-                let chunk_cap = bundle.max_batch_tokens.max(1);
-                let mut pos = 0usize;
-                while pos + chunk_cap < prompt_tokens.len() {
-                    let b = make_batch(&lease, &prompt_tokens[pos..pos + chunk_cap], pos);
-                    run_warmup_step(bundle, &mut engine, &b)?;
-                    lease
-                        .advance_filled(pos + chunk_cap)
-                        .map_err(map_pool_err)?;
-                    pos += chunk_cap;
-                }
-                make_batch(&lease, &prompt_tokens[pos..], pos)
-            }
-        } else {
-            let chunk_cap = bundle.max_batch_tokens.max(1);
-            let mut pos = 0usize;
-            while pos < prompt_tokens.len() {
-                let end = (pos + chunk_cap).min(prompt_tokens.len());
-                let b = make_batch(&lease, &prompt_tokens[pos..end], pos);
-                run_warmup_step(bundle, &mut engine, &b)?;
-                lease.advance_filled(end).map_err(map_pool_err)?;
-                pos = end;
-            }
-            for &prev_tok in &output_prefix[..output_prefix.len() - 1] {
-                let b = make_batch(&lease, &[prev_tok], pos);
-                run_warmup_step(bundle, &mut engine, &b)?;
-                pos += 1;
-                lease.advance_filled(pos).map_err(map_pool_err)?;
-            }
-            let target_tok = output_prefix[output_prefix.len() - 1];
-            make_batch(&lease, &[target_tok], pos)
-        };
-
-        let mut staged = StepInputs::default();
-        let _dispatch = bundle.package.plan_step(&target_batch, &mut staged);
-
-        // Identify exact active pages/slots used by this target step and snapshot their pre-step bytes.
-        let mut active_pages = BTreeMap::new();
-        for (sname, tpp) in &paged_states {
-            let used_pages = total_len.div_ceil(*tpp as usize);
-            let pt = lease.page_table();
-            let mut uniq = BTreeSet::new();
-            let mut list = Vec::new();
-            for &pid in &pt[..used_pages.min(pt.len())] {
-                if uniq.insert(pid) {
-                    list.push(pid);
-                }
-            }
-            active_pages.insert(sname.clone(), list);
-        }
-        let mut active_slots = BTreeMap::new();
-        if let Some(sid) = lease.slot_id() {
-            for sname in &per_seq_states {
-                active_slots.insert(sname.clone(), vec![sid]);
-            }
-        }
-
-        let mut initial_state_bytes = BTreeMap::new();
-        for sname in graph_a.graph().states.keys() {
-            let bytes = read_active_state_bytes(&engine, sname, &active_pages, &active_slots)?;
-            initial_state_bytes.insert(sname.clone(), bytes);
-        }
 
         Ok(Self {
             bundle,
             store,
             engine,
-            _pool: pool,
-            _lease: lease,
             graph_a,
             graph_b,
             staged,
@@ -438,14 +478,32 @@ fn read_active_state_bytes(
         )
     })?;
     match pool.layout() {
-        VmmStateLayout::Paged { page_bytes, .. } => {
+        VmmStateLayout::Paged { planes, .. } => {
+            let plane = planes.get(state_name).ok_or_else(|| {
+                VerifyError::caller_api(
+                    format!("states.{state_name}"),
+                    "declared paged plane in merged VMM pool",
+                    "missing",
+                    "paged state plane absent from merged VMM pool",
+                )
+            })?;
+            let pbytes = usize::try_from(plane.logical_bytes).map_err(|_| {
+                VerifyError::caller_api(
+                    format!("states.{state_name}"),
+                    "plane logical_bytes fitting in usize",
+                    plane.logical_bytes.to_string(),
+                    "paged plane byte size overflow",
+                )
+            })?;
             let pages = active_pages
                 .get(state_name)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let mut out = Vec::with_capacity(pages.len() * (*page_bytes));
+            let mut out = Vec::with_capacity(pages.len() * pbytes);
             for &pid in pages {
-                let bytes = pool.read_page_to_host(pid).map_err(map_cuda_err)?;
+                let bytes = pool
+                    .read_plane_page_to_host(state_name, pid)
+                    .map_err(map_cuda_err)?;
                 out.extend_from_slice(&bytes);
             }
             Ok(out)
@@ -496,12 +554,27 @@ fn write_active_state_slice(
     let mut src_pos = 0usize;
 
     match pool.layout() {
-        VmmStateLayout::Paged { page_bytes, .. } => {
+        VmmStateLayout::Paged { planes, .. } => {
+            let plane = planes.get(state_name).ok_or_else(|| {
+                VerifyError::caller_api(
+                    format!("states.{state_name}"),
+                    "declared paged plane in merged VMM pool",
+                    "missing",
+                    "paged state plane absent from merged VMM pool",
+                )
+            })?;
+            let pbytes = usize::try_from(plane.logical_bytes).map_err(|_| {
+                VerifyError::caller_api(
+                    format!("states.{state_name}"),
+                    "plane logical_bytes fitting in usize",
+                    plane.logical_bytes.to_string(),
+                    "paged plane byte size overflow",
+                )
+            })?;
             let pages = active_pages
                 .get(state_name)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let pbytes = *page_bytes;
             while src_pos < bytes.len() {
                 let page_ord = off / pbytes;
                 let in_page = off % pbytes;
@@ -514,8 +587,13 @@ fn write_active_state_slice(
                     )
                 })?;
                 let take = (bytes.len() - src_pos).min(pbytes - in_page);
-                pool.write_page_slice_from_host(pid, in_page, &bytes[src_pos..src_pos + take])
-                    .map_err(map_cuda_err)?;
+                pool.write_plane_page_slice_from_host(
+                    state_name,
+                    pid,
+                    in_page,
+                    &bytes[src_pos..src_pos + take],
+                )
+                .map_err(map_cuda_err)?;
                 off += take;
                 src_pos += take;
             }

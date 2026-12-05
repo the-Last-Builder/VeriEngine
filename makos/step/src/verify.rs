@@ -17,6 +17,8 @@ const MAX_GRID_DIM_X: u64 = (1u64 << 31) - 1;
 const MAX_GRID_DIM_YZ: u64 = 65_535;
 const MAX_CLUSTER_SIZE: u64 = 16;
 const TMA_ALIGNMENT_BYTES: u64 = 16;
+const PAGE_PLANE_ALIGN_BYTES: u64 = 128;
+const MERGED_FRAME_ALIGN_BYTES: u64 = 4096;
 const TMA_MAX_RANK: usize = 5;
 const TMA_MAX_BOX_DIM: u32 = 256;
 const TMA_MAX_GLOBAL_DIM: u64 = 1u64 << 32;
@@ -236,6 +238,9 @@ impl<'a> VerifyCtx<'a> {
     }
 
     fn check_states(&mut self) {
+        let mut expected_tpp: Option<(String, u32)> = None;
+        let mut merged_cursor: u64 = 0;
+        let mut has_paged = false;
         for (name, state) in &self.graph.states {
             if name.is_empty() {
                 self.errors.push(Diagnostic::verify(
@@ -246,6 +251,52 @@ impl<'a> VerifyCtx<'a> {
                 ));
             }
             self.check_state_decl(name, state);
+            if let StateKind::Paged {
+                bytes_per_token,
+                tokens_per_page,
+            } = state.kind
+            {
+                has_paged = true;
+                if let Some((ref first_name, first_tpp)) = expected_tpp {
+                    if tokens_per_page != first_tpp {
+                        self.errors.push(Diagnostic::verify(
+                            format!("states.{name}.tokens_per_page"),
+                            format!("{first_tpp} (matching `{first_name}`)"),
+                            tokens_per_page.to_string(),
+                            "all Paged states in a StepGraph must share the same tokens_per_page",
+                        ));
+                    }
+                } else if tokens_per_page > 0 {
+                    expected_tpp = Some((name.clone(), tokens_per_page));
+                }
+                if let Some(page_bytes) = bytes_per_token.checked_mul(u64::from(tokens_per_page)) {
+                    let aligned_plane = page_bytes
+                        .checked_add(PAGE_PLANE_ALIGN_BYTES - 1)
+                        .map(|v| (v / PAGE_PLANE_ALIGN_BYTES) * PAGE_PLANE_ALIGN_BYTES);
+                    match aligned_plane.and_then(|sz| merged_cursor.checked_add(sz)) {
+                        Some(next) => merged_cursor = next,
+                        None => self.errors.push(Diagnostic::verify(
+                            format!("states.{name}"),
+                            "merged paged frame byte size fitting in u64",
+                            "overflow",
+                            "sum of 128-byte aligned Paged state planes overflows u64",
+                        )),
+                    }
+                }
+            }
+        }
+        if has_paged
+            && merged_cursor
+                .checked_add(MERGED_FRAME_ALIGN_BYTES - 1)
+                .map(|v| (v / MERGED_FRAME_ALIGN_BYTES) * MERGED_FRAME_ALIGN_BYTES)
+                .is_none()
+        {
+            self.errors.push(Diagnostic::verify(
+                "states",
+                "4096-byte aligned merged paged frame size fitting in u64",
+                "overflow",
+                "merged paged frame size overflows u64 when aligned to 4096 bytes",
+            ));
         }
     }
 
@@ -1242,15 +1293,17 @@ impl<'a> VerifyCtx<'a> {
                     }
                     Some(param) => {
                         launch_params.insert(name.clone());
+                        let is_offsettable =
+                            matches!(param.kind, ParamKind::Buffer { .. } | ParamKind::State);
                         if let Some(off) = off_max {
-                            if !matches!(param.kind, ParamKind::Buffer { .. }) && off > 0 {
+                            if !is_offsettable && off > 0 {
                                 self.errors.push(Diagnostic::verify(
                                     format!("{subject}.byte_offset"),
-                                    "0 for non-Buffer parameter",
+                                    "0 for Scalar parameter",
                                     format!("{off} bytes on {:?}", param.kind),
-                                    "non-zero byte_offset is only valid for Buffer op parameters",
+                                    "non-zero byte_offset is only valid for Buffer or State op parameters",
                                 ));
-                            } else if matches!(param.kind, ParamKind::Buffer { .. }) {
+                            } else if is_offsettable {
                                 let entry = param_max_offsets.entry(name.clone()).or_insert(0);
                                 if off > *entry {
                                     *entry = off;
@@ -1266,7 +1319,7 @@ impl<'a> VerifyCtx<'a> {
                                     param_launch_offsets.insert(name.clone(), None);
                                 }
                             }
-                        } else if matches!(param.kind, ParamKind::Buffer { .. }) {
+                        } else if is_offsettable {
                             param_launch_offsets.insert(name.clone(), None);
                         }
                     }
@@ -2031,6 +2084,8 @@ impl<'a> VerifyCtx<'a> {
             let mut expected_params: BTreeSet<&str> = BTreeSet::new();
             let mut param_bound_buf_bounds: BTreeMap<&str, (String, bool, u64, u64)> =
                 BTreeMap::new();
+            let mut param_bound_state_bounds: BTreeMap<&str, (String, bool, u64, u64)> =
+                BTreeMap::new();
             let mut seen_bindings: Vec<CallBinding> = Vec::new();
 
             for param in &op_decl.params {
@@ -2053,6 +2108,7 @@ impl<'a> VerifyCtx<'a> {
                     &mut written_buffers,
                     &mut summary,
                     &mut param_bound_buf_bounds,
+                    &mut param_bound_state_bounds,
                     &mut seen_bindings,
                 );
             }
@@ -2071,10 +2127,7 @@ impl<'a> VerifyCtx<'a> {
                         (Some(s1), Some(s2)) => !s1.is_disjoint(s2),
                         _ => true,
                     };
-                    let may_overlap = b_i.resource == b_j.resource
-                        && (matches!(b_i.resource, ResourceId::State(_))
-                            || base_overlap
-                            || eff_overlap);
+                    let may_overlap = b_i.resource == b_j.resource && (base_overlap || eff_overlap);
                     if may_overlap && (b_i.access.is_write() || b_j.access.is_write()) {
                         self.errors.push(Diagnostic::verify(
                             format!("{c_subj}.args[{},{}]", b_i.param_name, b_j.param_name),
@@ -2107,6 +2160,7 @@ impl<'a> VerifyCtx<'a> {
                     &l_call_subj,
                     &launch.args,
                     &param_bound_buf_bounds,
+                    &param_bound_state_bounds,
                 );
                 if matches!(
                     launch.target,
@@ -2231,6 +2285,7 @@ impl<'a> VerifyCtx<'a> {
         written_buffers: &mut BTreeSet<String>,
         summary: &mut CallAccessSummary,
         param_bound_buf_bounds: &mut BTreeMap<&'a str, (String, bool, u64, u64)>,
+        param_bound_state_bounds: &mut BTreeMap<&'a str, (String, bool, u64, u64)>,
         seen_bindings: &mut Vec<CallBinding>,
     ) {
         let a_subj = format!("{c_subj}.args.{}", param.name);
@@ -2355,8 +2410,21 @@ impl<'a> VerifyCtx<'a> {
                 });
                 summary.resources.push((res, param.access));
             }
-            (ParamKind::State, CallArg::State { name }) => {
-                if !self.graph.states.contains_key(name) {
+            (ParamKind::State, CallArg::State { name, byte_offset }) => {
+                if is_load_time {
+                    let mut arg_vars = BTreeSet::new();
+                    byte_offset.collect_vars(&mut arg_vars);
+                    if !arg_vars.is_empty() {
+                        self.errors.push(Diagnostic::verify(
+                            format!("{a_subj}.byte_offset"),
+                            "constant byte_offset in load-time Derive/Once program",
+                            format!("depends on vars {arg_vars:?}"),
+                            "load-time Derive and Once programs cannot depend on runtime step vars",
+                        ));
+                    }
+                }
+                let offset_max = self.check_expr(&format!("{a_subj}.byte_offset"), byte_offset);
+                let Some(state_decl) = self.graph.states.get(name) else {
                     self.errors.push(Diagnostic::verify(
                         a_subj,
                         "declared state name",
@@ -2364,13 +2432,78 @@ impl<'a> VerifyCtx<'a> {
                         "call argument references undeclared state",
                     ));
                     return;
+                };
+                let is_const_offset = byte_offset.is_const();
+                let unit_bytes = match state_decl.kind {
+                    StateKind::Paged {
+                        bytes_per_token,
+                        tokens_per_page,
+                    } => bytes_per_token.checked_mul(u64::from(tokens_per_page)),
+                    StateKind::PerSeq { bytes_per_seq } => Some(bytes_per_seq),
+                    StateKind::Fixed { bytes } => Some(bytes),
+                };
+                if let (Some(off), Some(cap)) = (offset_max, unit_bytes) {
+                    let launch_off = self
+                        .op_param_max_offsets
+                        .get(&call.op)
+                        .and_then(|m| m.get(&param.name))
+                        .copied()
+                        .unwrap_or(0);
+                    let combined_off = off.checked_add(launch_off);
+                    if off >= cap {
+                        self.errors.push(Diagnostic::verify(
+                            format!("{a_subj}.byte_offset"),
+                            format!("< state `{name}` unit size ({cap} bytes)"),
+                            format!("{off} bytes"),
+                            "call state byte_offset reaches or exceeds state unit byte size",
+                        ));
+                    } else if combined_off.is_none_or(|sum| sum >= cap) {
+                        self.errors.push(Diagnostic::verify(
+                            format!("{a_subj}.byte_offset"),
+                            format!(
+                                "call + launch byte_offset < state `{name}` unit size ({cap} bytes)"
+                            ),
+                            format!("{off} + {launch_off} bytes"),
+                            "combined call and launch byte_offset reaches or exceeds state unit byte size",
+                        ));
+                    }
+                    param_bound_state_bounds.insert(
+                        param.name.as_str(),
+                        (name.clone(), is_const_offset, off, cap),
+                    );
                 }
                 self.used_states.insert(name.clone());
                 let res = ResourceId::State(name.clone());
+                let exact_const_offset = if is_const_offset { offset_max } else { None };
+                let effective_offsets = if let Some(call_off) = exact_const_offset {
+                    match self
+                        .op_param_launch_offsets
+                        .get(&call.op)
+                        .and_then(|m| m.get(&param.name))
+                    {
+                        Some(None) => None,
+                        Some(Some(launch_offs)) if !launch_offs.is_empty() => {
+                            let mut combined = BTreeSet::new();
+                            let mut overflowed = false;
+                            for &l_off in launch_offs {
+                                if let Some(sum) = call_off.checked_add(l_off) {
+                                    combined.insert(sum);
+                                } else {
+                                    overflowed = true;
+                                    break;
+                                }
+                            }
+                            if overflowed { None } else { Some(combined) }
+                        }
+                        _ => Some(BTreeSet::from([call_off])),
+                    }
+                } else {
+                    None
+                };
                 seen_bindings.push(CallBinding {
                     resource: res.clone(),
-                    base_offset: None,
-                    effective_offsets: None,
+                    base_offset: exact_const_offset,
+                    effective_offsets,
                     access: param.access,
                     param_name: param.name.clone(),
                 });
@@ -2543,37 +2676,57 @@ impl<'a> VerifyCtx<'a> {
         subject: &str,
         args: &[LaunchArg],
         bound_bufs: &BTreeMap<&str, (String, bool, u64, u64)>,
+        bound_states: &BTreeMap<&str, (String, bool, u64, u64)>,
     ) {
         for arg in args {
             match arg {
                 LaunchArg::TensorMap(tm) => {
-                    if let TensorMapBase::Param(ref pname) = tm.base
-                        && let Some((buf_name, is_const_offset, off_max, buf_cap)) =
+                    if let TensorMapBase::Param(ref pname) = tm.base {
+                        if let Some((buf_name, is_const_offset, off_max, buf_cap)) =
                             bound_bufs.get(pname.as_str())
-                    {
-                        if !is_const_offset {
-                            self.errors.push(Diagnostic::verify(
-                                format!("{subject}.tensormap({pname}).offset"),
-                                "constant 16-byte aligned byte_offset",
-                                format!("dynamic byte_offset on buffer `{buf_name}`"),
-                                "TMA tensor map base buffer byte_offset must be constant for load-time descriptor encoding",
-                            ));
-                        } else if !off_max.is_multiple_of(TMA_ALIGNMENT_BYTES) {
-                            self.errors.push(Diagnostic::verify(
-                                format!("{subject}.tensormap({pname}).offset"),
-                                format!("multiple of {TMA_ALIGNMENT_BYTES} bytes"),
-                                format!("{off_max} bytes"),
-                                "TMA tensor map base buffer byte_offset must be 16-byte aligned",
-                            ));
-                        }
-                        if let Some(footprint) = tensormap_footprint_bytes(tm) {
-                            let end = off_max.checked_add(footprint);
-                            if end.is_none_or(|e| e > *buf_cap) {
+                        {
+                            if !is_const_offset {
                                 self.errors.push(Diagnostic::verify(
-                                    format!("{subject}.tensormap({pname})"),
-                                    format!("offset + footprint <= buffer `{buf_name}` size ({buf_cap} bytes)"),
-                                    format!("{off_max} + {footprint} bytes"),
-                                    "TMA tensor map footprint exceeds bound buffer capacity",
+                                    format!("{subject}.tensormap({pname}).offset"),
+                                    "constant 16-byte aligned byte_offset",
+                                    format!("dynamic byte_offset on buffer `{buf_name}`"),
+                                    "TMA tensor map base buffer byte_offset must be constant for load-time descriptor encoding",
+                                ));
+                            } else if !off_max.is_multiple_of(TMA_ALIGNMENT_BYTES) {
+                                self.errors.push(Diagnostic::verify(
+                                    format!("{subject}.tensormap({pname}).offset"),
+                                    format!("multiple of {TMA_ALIGNMENT_BYTES} bytes"),
+                                    format!("{off_max} bytes"),
+                                    "TMA tensor map base buffer byte_offset must be 16-byte aligned",
+                                ));
+                            }
+                            if let Some(footprint) = tensormap_footprint_bytes(tm) {
+                                let end = off_max.checked_add(footprint);
+                                if end.is_none_or(|e| e > *buf_cap) {
+                                    self.errors.push(Diagnostic::verify(
+                                        format!("{subject}.tensormap({pname})"),
+                                        format!("offset + footprint <= buffer `{buf_name}` size ({buf_cap} bytes)"),
+                                        format!("{off_max} + {footprint} bytes"),
+                                        "TMA tensor map footprint exceeds bound buffer capacity",
+                                    ));
+                                }
+                            }
+                        } else if let Some((state_name, is_const_offset, off_max, _unit_cap)) =
+                            bound_states.get(pname.as_str())
+                        {
+                            if !is_const_offset {
+                                self.errors.push(Diagnostic::verify(
+                                    format!("{subject}.tensormap({pname}).offset"),
+                                    "constant 16-byte aligned byte_offset",
+                                    format!("dynamic byte_offset on state `{state_name}`"),
+                                    "TMA tensor map base state byte_offset must be constant for load-time descriptor encoding",
+                                ));
+                            } else if !off_max.is_multiple_of(TMA_ALIGNMENT_BYTES) {
+                                self.errors.push(Diagnostic::verify(
+                                    format!("{subject}.tensormap({pname}).offset"),
+                                    format!("multiple of {TMA_ALIGNMENT_BYTES} bytes"),
+                                    format!("{off_max} bytes"),
+                                    "TMA tensor map base state byte_offset must be 16-byte aligned",
                                 ));
                             }
                         }
@@ -2585,6 +2738,7 @@ impl<'a> VerifyCtx<'a> {
                             subject,
                             std::slice::from_ref(field.value.as_ref()),
                             bound_bufs,
+                            bound_states,
                         );
                     }
                 }
@@ -3539,6 +3693,7 @@ mod tests {
                                     "st".to_owned(),
                                     CallArg::State {
                                         name: "paged_cache".to_owned(),
+                                        byte_offset: ScalarExpr::constant(0),
                                     },
                                 ),
                                 (
@@ -3875,6 +4030,7 @@ mod tests {
                     "st".to_owned(),
                     CallArg::State {
                         name: "paged_cache".to_owned(),
+                        byte_offset: ScalarExpr::constant(0),
                     },
                 ),
                 (
@@ -4029,6 +4185,7 @@ mod tests {
                     "st".to_owned(),
                     CallArg::State {
                         name: "paged_cache".to_owned(),
+                        byte_offset: ScalarExpr::constant(0),
                     },
                 ),
                 (
@@ -4136,6 +4293,7 @@ mod tests {
                     "st".to_owned(),
                     CallArg::State {
                         name: "paged_cache".to_owned(),
+                        byte_offset: ScalarExpr::constant(0),
                     },
                 ),
                 (
@@ -4226,6 +4384,7 @@ mod tests {
                         "st".to_owned(),
                         CallArg::State {
                             name: "paged_cache".to_owned(),
+                            byte_offset: ScalarExpr::constant(0),
                         },
                     ),
                     (
@@ -4409,6 +4568,7 @@ mod tests {
                     "st".to_owned(),
                     CallArg::State {
                         name: "paged_cache".to_owned(),
+                        byte_offset: ScalarExpr::constant(0),
                     },
                 ),
                 (
@@ -4720,5 +4880,186 @@ mod tests {
                 "missing expected diagnostic `{expected}` in:\n{err}"
             );
         }
+    }
+
+    #[test]
+    fn state_byte_offset_bounds_alignment_aliasing_and_uniform_tpp() {
+        // 1. Valid disjoint static offsets on the same merged paged state pass verification.
+        let mut g = valid_multi_lane_graph();
+        g.ops.insert(
+            "dual_plane_op".to_owned(),
+            OpDecl {
+                params: vec![
+                    OpParam {
+                        name: "plane_a".to_owned(),
+                        kind: ParamKind::State,
+                        access: ParamAccess::InOut,
+                    },
+                    OpParam {
+                        name: "plane_b".to_owned(),
+                        kind: ParamKind::State,
+                        access: ParamAccess::InOut,
+                    },
+                ],
+                implementation: OpImpl {
+                    scratch: BTreeMap::new(),
+                    launches: vec![LaunchDecl {
+                        target: LaunchTarget::Kernel {
+                            module: "mod_core".to_owned(),
+                            entry: "dual_plane_kernel".to_owned(),
+                        },
+                        grid: [
+                            ScalarExpr::constant(1),
+                            ScalarExpr::constant(1),
+                            ScalarExpr::constant(1),
+                        ],
+                        block: [32, 1, 1],
+                        shared_mem: ScalarExpr::constant(0),
+                        cluster: None,
+                        pdl: false,
+                        when: None,
+                        args: vec![
+                            LaunchArg::Param {
+                                name: "plane_a".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                            LaunchArg::Param {
+                                name: "plane_b".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                        ],
+                    }],
+                },
+            },
+        );
+        g.programs.get_mut("forward").unwrap().calls.push(CallDecl {
+            op: "dual_plane_op".to_owned(),
+            args: BTreeMap::from([
+                (
+                    "plane_a".to_owned(),
+                    CallArg::State {
+                        name: "paged_cache".to_owned(),
+                        byte_offset: ScalarExpr::constant(0),
+                    },
+                ),
+                (
+                    "plane_b".to_owned(),
+                    CallArg::State {
+                        name: "paged_cache".to_owned(),
+                        byte_offset: ScalarExpr::constant(128),
+                    },
+                ),
+            ]),
+            lane: 0,
+            after: vec![1],
+        });
+        assert!(
+            verify(g.clone()).is_ok(),
+            "disjoint static state offsets must pass"
+        );
+
+        // 2. Out-of-bounds offset, overlapping write alias, and mismatched tokens_per_page fail in one pass.
+        let mut bad = g;
+        bad.states.insert(
+            "bad_paged".to_owned(),
+            StateDecl {
+                kind: StateKind::Paged {
+                    bytes_per_token: 64,
+                    tokens_per_page: 32, // mismatches paged_cache's 16
+                },
+                export: false,
+                shard: None,
+            },
+        );
+        let calls = &mut bad.programs.get_mut("forward").unwrap().calls;
+        let last = calls.last_mut().unwrap();
+        last.args.insert(
+            "plane_b".to_owned(),
+            CallArg::State {
+                name: "paged_cache".to_owned(),
+                byte_offset: ScalarExpr::constant(0), // aliases plane_a!
+            },
+        );
+        calls[1].args.insert(
+            "st".to_owned(),
+            CallArg::State {
+                name: "paged_cache".to_owned(),
+                byte_offset: ScalarExpr::constant(8192), // >= 256 * 16 = 4096!
+            },
+        );
+
+        let err = verify(bad).unwrap_err().to_string();
+        for expected in [
+            "all Paged states in a StepGraph must share the same tokens_per_page",
+            "call aliases the same resource across multiple parameters with write access",
+            "call state byte_offset reaches or exceeds state unit byte size",
+        ] {
+            assert!(
+                err.contains(expected),
+                "missing expected diagnostic `{expected}` in:\n{err}"
+            );
+        }
+
+        // 3. Unaligned TMA state byte_offset is rejected.
+        let mut tma_bad = valid_multi_lane_graph();
+        tma_bad.ops.insert(
+            "tma_state_op".to_owned(),
+            OpDecl {
+                params: vec![OpParam {
+                    name: "st".to_owned(),
+                    kind: ParamKind::State,
+                    access: ParamAccess::In,
+                }],
+                implementation: OpImpl {
+                    scratch: BTreeMap::new(),
+                    launches: vec![LaunchDecl {
+                        target: LaunchTarget::Kernel {
+                            module: "mod_core".to_owned(),
+                            entry: "tma_state_k".to_owned(),
+                        },
+                        grid: [
+                            ScalarExpr::constant(1),
+                            ScalarExpr::constant(1),
+                            ScalarExpr::constant(1),
+                        ],
+                        block: [32, 1, 1],
+                        shared_mem: ScalarExpr::constant(0),
+                        cluster: None,
+                        pdl: false,
+                        when: None,
+                        args: vec![LaunchArg::TensorMap(TensorMapDecl {
+                            base: TensorMapBase::Param("st".to_owned()),
+                            dtype: DType::BF16,
+                            dims: vec![16, 16],
+                            strides: vec![32],
+                            box_dims: vec![16, 16],
+                            swizzle: SwizzleMode::None,
+                        })],
+                    }],
+                },
+            },
+        );
+        tma_bad
+            .programs
+            .get_mut("forward")
+            .unwrap()
+            .calls
+            .push(CallDecl {
+                op: "tma_state_op".to_owned(),
+                args: BTreeMap::from([(
+                    "st".to_owned(),
+                    CallArg::State {
+                        name: "paged_cache".to_owned(),
+                        byte_offset: ScalarExpr::constant(8), // not 16-byte aligned!
+                    },
+                )]),
+                lane: 0,
+                after: vec![1],
+            });
+        let tma_err = verify(tma_bad).unwrap_err().to_string();
+        assert!(
+            tma_err.contains("TMA tensor map base state byte_offset must be 16-byte aligned"),
+            "missing TMA state alignment diagnostic:\n{tma_err}"
+        );
     }
 }

@@ -187,7 +187,7 @@ pub fn compute_range_io_sets(
                         io.writes.insert(id);
                     }
                 }
-                Some(CallArg::State { name }) => {
+                Some(CallArg::State { name, .. }) => {
                     let id = ResourceId::State(name.clone());
                     if param.access.is_read() {
                         io.reads.insert(id.clone());
@@ -1480,6 +1480,7 @@ mod tests {
                                     "st".to_owned(),
                                     CallArg::State {
                                         name: "kv_st".to_owned(),
+                                        byte_offset: ScalarExpr::constant(0),
                                     },
                                 ),
                             ]),
@@ -1521,6 +1522,7 @@ mod tests {
                                     "st".to_owned(),
                                     CallArg::State {
                                         name: "kv_st".to_owned(),
+                                        byte_offset: ScalarExpr::constant(0),
                                     },
                                 ),
                                 (
@@ -1797,6 +1799,7 @@ mod tests {
                         "st".to_owned(),
                         CallArg::State {
                             name: "kv_st".to_owned(),
+                            byte_offset: ScalarExpr::constant(0),
                         },
                     ),
                     (

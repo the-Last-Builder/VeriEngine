@@ -11,10 +11,12 @@ use std::sync::Arc;
 
 use makos_cuda::{
     CudaContext, DeviceTensors, Engine, EngineConfig, PinnedHostBuffer, RankAssignment,
-    SafetensorsDir, StatePoolCapacity, Tensors, scan_peer_sass_forbidden, sha256_hex,
-    write_safetensors,
+    ResidentCacheConfig, SafetensorsDir, StatePoolCapacity, Tensors, scan_peer_sass_forbidden,
+    sha256_hex, write_safetensors,
 };
-use makos_pool::{CopyPlan, KeyNamespace, PrefixHasher, StateSpec, layout_fingerprint};
+use makos_pool::{
+    CopyPlan, KeyNamespace, Pool, PoolConfig, PrefixHasher, StateSpec, layout_fingerprint,
+};
 use makos_step::{
     BatchRole, BufferDecl, BufferKind, CallArg, CallDecl, DType, ErrorCategory, ExternOp,
     InputRole, LaunchArg, LaunchDecl, LaunchTarget, ModuleDecl, ModuleKind, OpDecl, OpImpl,
@@ -22,7 +24,7 @@ use makos_step::{
     ScalarExpr, ShardAxis, StateDecl, StateKind, StepBuilder, SwizzleMode, TensorMapBase,
     TensorMapDecl, WeightBind, WeightShard, WhenRange,
 };
-use vericache::{CpuOnlyRuntime, DefaultPolicy, NoTransport, StorageConfig, VeriCache};
+use vericache::HitLocation;
 
 const TEST_KERNELS_CU: &str = r#"
 #include <stdint.h>
@@ -68,12 +70,13 @@ extern "C" __global__ void fill_state_u32(
     uint32_t* state_base,
     const uint32_t* page_ids,
     uint32_t words_per_page,
+    uint32_t page_stride_words,
     uint32_t val
 ) {
     uint32_t page = page_ids[0];
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < words_per_page) {
-        state_base[page * words_per_page + i] = val + i;
+        state_base[page * page_stride_words + i] = val + i;
     }
 }
 
@@ -1194,6 +1197,7 @@ fn vmm_copy_plan_and_device_tensors_in_place_weight_refresh() {
                                 byte_offset: ScalarExpr::constant(0),
                             },
                             LaunchArg::scalar_u32(ScalarExpr::constant(16)),
+                            LaunchArg::scalar_u32(ScalarExpr::constant(1024)),
                             LaunchArg::scalar_u32(ScalarExpr::constant(42)),
                         ],
                     }],
@@ -1217,6 +1221,7 @@ fn vmm_copy_plan_and_device_tensors_in_place_weight_refresh() {
                             "st".to_owned(),
                             CallArg::State {
                                 name: "kv_pool".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
                             },
                         ),
                         (
@@ -1265,6 +1270,7 @@ fn vmm_copy_plan_and_device_tensors_in_place_weight_refresh() {
         page_copies: vec![(1, 3)],
         slot_copy: None,
         zero_slots: vec![],
+        wait_events: vec![],
     };
     eng.resident().apply_copy_plan(&plan).unwrap();
     let p1 = eng
@@ -2415,6 +2421,7 @@ extern "C" __global__ void fill_big_page_u32(
                                 "st".to_owned(),
                                 CallArg::State {
                                     name: "big_kv".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
                                 },
                             ),
                             (
@@ -2478,7 +2485,7 @@ extern "C" __global__ void fill_big_page_u32(
     let expected_second = if use_sm90 { 16.0 + 128.0 } else { 16.0 + 5.0 };
     assert!((f32::from_le_bytes(y_bytes) - expected_second).abs() < 1e-6);
 
-    // Multi-frame GPU VeriCache roundtrip: 8192-byte page split across 2 x 4096-byte frames!
+    // External-VMM 1:1 VeriCache PageLedger roundtrip (8192-byte frame -> GPU VRAM -> Host DRAM cascade -> GPU VRAM)!
     let orig_page0 = eng
         .resident()
         .state("big_kv")
@@ -2492,44 +2499,75 @@ extern "C" __global__ void fill_big_page_u32(
         bytes_per_token: 1024,
         tokens_per_page: 8,
     }];
-    let fp = layout_fingerprint(&specs, "multi-frame-gpu-test").unwrap();
+    let fp = layout_fingerprint(&specs, "external-vmm-8k-test").unwrap();
     let ns = KeyNamespace::new("tenant-mf", fp).unwrap();
-    let keys = ns
-        .chunk_keys_for_paged_page("big_kv", PrefixHasher::digest_of(&[1, 2, 3]), 0, 8192, 4096)
-        .unwrap();
-    assert_eq!(keys.len(), 2);
+    let key0 = ns.derive_full_page_key(PrefixHasher::digest_of(&[1, 2, 3, 4, 5, 6, 7, 8]), 0);
 
     let resident = eng.resident_arc();
-    VeriCache::<NoTransport, _, _, _, CpuOnlyRuntime>::with_runtime_session(
-        StorageConfig::new(0, 4096, 8),
-        Vec::new(),
-        DefaultPolicy::default(),
-        |cache| {
-            resident
-                .with_pinned_vericache_host_slab(cache, |pinned| {
-                    let published = resident
-                        .publish_pages_to_vericache(pinned, "big_kv", &[0], &keys)
-                        .expect("publish 2-chunk GPU page");
-                    assert_eq!(published, 2);
-                    let hits = resident
-                        .hydrate_pages_from_vericache(pinned, "big_kv", &[2], &keys)
-                        .expect("hydrate 2-chunk GPU page");
-                    assert_eq!(hits.len(), 2);
-                    assert!(hits.iter().all(|h| h.is_some()));
-                    Ok(())
-                })
-                .expect("multi-frame VeriCache pinned roundtrip");
+    let compute_raw = eng.primary_compute_stream_raw();
+    resident
+        .with_cache_session(ResidentCacheConfig::new(4), |session| {
+            assert_eq!(session.frame_size(), 8192);
+            let ledger = session.ledger();
+            let s0 = ledger
+                .register_compute_stream(compute_raw)
+                .expect("register compute stream");
+            let res = ledger.reserve_page().expect("reserve GPU page");
+            let src_pid = res.page_id();
+            if src_pid != 0 {
+                let copy = CopyPlan {
+                    page_copies: vec![(0, src_pid)],
+                    ..CopyPlan::default()
+                };
+                eng.apply_copy_plan_async(&copy)?;
+            }
+            let outcome = ledger
+                .seal_reserved(res, key0, Some(s0))
+                .expect("seal external GPU page");
+            assert!(!outcome.superseded_existing);
+            let mut published = false;
+            for _ in 0..10_000 {
+                let _ = ledger.poll_and_reap().expect("poll_and_reap");
+                if outcome.lease.is_published() {
+                    published = true;
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            assert!(published, "sealed GPU page must transition to Published");
+            drop(outcome);
+            let _ = ledger.poll_and_reap().expect("reap dropped lease");
+
+            // Evict GPU VRAM -> cascade demotes page into Host DRAM, then zero all VMM pages.
+            let evicted = ledger.evict_cold(4).expect("evict cold GPU frames");
+            assert!(evicted >= 1);
+            assert_eq!(
+                ledger.probe_local(&[key0]),
+                vec![Some(HitLocation::LocalDram)]
+            );
+            resident.with_transfer_stream(|s| {
+                let pool = resident.paged_pool().unwrap();
+                for pid in 0..4u32 {
+                    pool.zero_page_async(pid, s)?;
+                }
+                s.synchronize()
+            })?;
+
+            // Promote from Host DRAM back into external VMM GPU pool and verify SHA-256 parity.
+            let promoted = ledger
+                .promote_to_hot(key0, Some(s0))
+                .expect("promote_to_hot")
+                .expect("Host DRAM hit");
+            let hydrated_bytes = resident
+                .state("big_kv")
+                .unwrap()
+                .read_page_to_host(promoted.page_id())?;
+            assert_eq!(sha256_hex(&hydrated_bytes), orig_sha);
+            drop(promoted);
+            let _ = ledger.poll_and_reap().expect("cleanup reap");
             Ok(())
-        },
-    )
-    .unwrap();
-    let hydrated_page2 = eng
-        .resident()
-        .state("big_kv")
-        .unwrap()
-        .read_page_to_host(2)
-        .unwrap();
-    assert_eq!(sha256_hex(&hydrated_page2), orig_sha);
+        })
+        .expect("external-VMM PageLedger cascade roundtrip");
 
     // 2. End-to-end `Engine::load` rejecting a real `nvcc`-compiled `multimem.ld_reduce`
     //    (`LDGMC`) peer kernel via `cuobjdump -sass` on sm_90+ GPUs!
@@ -3039,6 +3077,404 @@ fn call_range_eager_debug_buffers_and_vmm_slice_writeback() {
     kv.write_page_slice_from_host(1, 64, &patch).unwrap();
     let page_bytes = kv.read_page_to_host(1).unwrap();
     assert_eq!(&page_bytes[64..128], patch.as_slice());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip() {
+    use makos_pool::recommended_frame_size;
+
+    let ctx = CudaContext::new(0).expect("GPU 0 must be available for gpu_runtime tests");
+    let target_sm = ctx.sm_tag();
+    let dir = work_dir("merged_paged_planes");
+    let (cubin_path, cubin_sha, _, _) = compile_cubin_and_fatbin(&dir, &target_sm);
+
+    let specs = vec![
+        StateSpec::Paged {
+            name: "plane_b".to_owned(),
+            bytes_per_token: 48,
+            tokens_per_page: 4,
+        },
+        StateSpec::Paged {
+            name: "plane_a".to_owned(),
+            bytes_per_token: 32,
+            tokens_per_page: 4,
+        },
+    ];
+    let frame_size = recommended_frame_size(&specs).unwrap();
+    assert_eq!(frame_size, 4096);
+    let stride_words = (frame_size / 4) as u64;
+
+    let dev_tensors = DeviceTensors::new(ctx.clone());
+    let graph = StepBuilder::new()
+        .var("n", 1)
+        .buffer(
+            "page_ids",
+            BufferDecl {
+                kind: BufferKind::Input { fill: None },
+                dtype: DType::U32,
+                size_bytes: ScalarExpr::constant(4),
+                export: false,
+            },
+        )
+        .state(
+            "plane_b",
+            StateDecl {
+                kind: StateKind::Paged {
+                    bytes_per_token: 48,
+                    tokens_per_page: 4,
+                },
+                export: false,
+                shard: None,
+            },
+        )
+        .state(
+            "plane_a",
+            StateDecl {
+                kind: StateKind::Paged {
+                    bytes_per_token: 32,
+                    tokens_per_page: 4,
+                },
+                export: false,
+                shard: None,
+            },
+        )
+        .module(
+            "m0",
+            ModuleDecl {
+                sha256: cubin_sha,
+                source: cubin_path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                kind: ModuleKind::Cubin,
+                target_sm,
+            },
+        )
+        .op(
+            "fill_plane_slice",
+            OpDecl {
+                params: vec![
+                    OpParam {
+                        name: "st".to_owned(),
+                        kind: ParamKind::State,
+                        access: ParamAccess::InOut,
+                    },
+                    OpParam {
+                        name: "pt".to_owned(),
+                        kind: ParamKind::Buffer { dtype: DType::U32 },
+                        access: ParamAccess::In,
+                    },
+                    OpParam {
+                        name: "words".to_owned(),
+                        kind: ParamKind::Scalar { dtype: DType::U32 },
+                        access: ParamAccess::In,
+                    },
+                    OpParam {
+                        name: "base_val".to_owned(),
+                        kind: ParamKind::Scalar { dtype: DType::U32 },
+                        access: ParamAccess::In,
+                    },
+                ],
+                implementation: OpImpl {
+                    scratch: BTreeMap::new(),
+                    launches: vec![LaunchDecl {
+                        target: LaunchTarget::Kernel {
+                            module: "m0".to_owned(),
+                            entry: "fill_state_u32".to_owned(),
+                        },
+                        grid: [
+                            ScalarExpr::constant(1),
+                            ScalarExpr::constant(1),
+                            ScalarExpr::constant(1),
+                        ],
+                        block: [64, 1, 1],
+                        shared_mem: ScalarExpr::constant(0),
+                        cluster: None,
+                        pdl: false,
+                        when: None,
+                        args: vec![
+                            LaunchArg::Param {
+                                name: "st".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                            LaunchArg::Param {
+                                name: "pt".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                            LaunchArg::Param {
+                                name: "words".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                            LaunchArg::scalar_u32(ScalarExpr::constant(stride_words)),
+                            LaunchArg::Param {
+                                name: "base_val".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                        ],
+                    }],
+                },
+            },
+        )
+        .program(
+            "fill_planes",
+            ProgramDecl {
+                kind: ProgramKind::Step {
+                    graph_capture: true,
+                    batch_role: Some(BatchRole {
+                        tokens_var: "n".to_owned(),
+                        seqs_var: None,
+                    }),
+                },
+                calls: vec![
+                    CallDecl {
+                        op: "fill_plane_slice".to_owned(),
+                        args: BTreeMap::from([
+                            (
+                                "st".to_owned(),
+                                CallArg::State {
+                                    name: "plane_a".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
+                                },
+                            ),
+                            (
+                                "pt".to_owned(),
+                                CallArg::Buffer {
+                                    name: "page_ids".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
+                                },
+                            ),
+                            (
+                                "words".to_owned(),
+                                CallArg::Scalar(ScalarExpr::constant(32)),
+                            ),
+                            (
+                                "base_val".to_owned(),
+                                CallArg::Scalar(ScalarExpr::constant(100)),
+                            ),
+                        ]),
+                        lane: 0,
+                        after: vec![],
+                    },
+                    CallDecl {
+                        op: "fill_plane_slice".to_owned(),
+                        args: BTreeMap::from([
+                            (
+                                "st".to_owned(),
+                                CallArg::State {
+                                    name: "plane_b".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
+                                },
+                            ),
+                            (
+                                "pt".to_owned(),
+                                CallArg::Buffer {
+                                    name: "page_ids".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
+                                },
+                            ),
+                            (
+                                "words".to_owned(),
+                                CallArg::Scalar(ScalarExpr::constant(16)),
+                            ),
+                            (
+                                "base_val".to_owned(),
+                                CallArg::Scalar(ScalarExpr::constant(200)),
+                            ),
+                        ]),
+                        lane: 0,
+                        after: vec![],
+                    },
+                    CallDecl {
+                        op: "fill_plane_slice".to_owned(),
+                        args: BTreeMap::from([
+                            (
+                                "st".to_owned(),
+                                CallArg::State {
+                                    name: "plane_b".to_owned(),
+                                    byte_offset: ScalarExpr::constant(64),
+                                },
+                            ),
+                            (
+                                "pt".to_owned(),
+                                CallArg::Buffer {
+                                    name: "page_ids".to_owned(),
+                                    byte_offset: ScalarExpr::constant(0),
+                                },
+                            ),
+                            (
+                                "words".to_owned(),
+                                CallArg::Scalar(ScalarExpr::constant(32)),
+                            ),
+                            (
+                                "base_val".to_owned(),
+                                CallArg::Scalar(ScalarExpr::constant(300)),
+                            ),
+                        ]),
+                        lane: 0,
+                        after: vec![],
+                    },
+                ],
+            },
+        )
+        .verify()
+        .expect("multi-plane paged StepGraph with CallArg::State.byte_offset must verify");
+
+    let mut eng = Engine::load(
+        ctx,
+        graph,
+        &StatePoolCapacity::new(4, 0),
+        &dev_tensors,
+        EngineConfig {
+            artifact_roots: vec![dir.clone()],
+            ranks: RankAssignment::single_gpu(),
+            eager_mode: false,
+        },
+    )
+    .expect("load multi-plane engine");
+
+    let ptr_a = eng.resident().state_base_ptr("plane_a").unwrap();
+    let ptr_b = eng.resident().state_base_ptr("plane_b").unwrap();
+    assert_eq!(
+        ptr_b,
+        ptr_a + 128,
+        "canonical plane packing must place plane_b at 128B offset inside the single merged VMM pool"
+    );
+    match eng
+        .resident()
+        .paged_pool()
+        .expect("merged paged VMM pool")
+        .layout()
+    {
+        makos_cuda::VmmStateLayout::Paged {
+            tokens_per_page,
+            frame_size: fs,
+            total_pages,
+            planes,
+        } => {
+            assert_eq!(*tokens_per_page, 4);
+            assert_eq!(*fs, 4096);
+            assert_eq!(*total_pages, 4);
+            assert_eq!(planes["plane_a"].byte_offset, 0);
+            assert_eq!(planes["plane_a"].logical_bytes, 128);
+            assert_eq!(planes["plane_b"].byte_offset, 128);
+            assert_eq!(planes["plane_b"].logical_bytes, 192);
+        }
+        other => panic!("expected merged Paged layout, got {other:?}"),
+    }
+
+    // Write page 0 across both planes + sub-plane byte_offset=64 inside plane_b.
+    eng.write_input("page_ids", &0u32.to_le_bytes()).unwrap();
+    let prog = eng.program_handle("fill_planes").unwrap();
+    let pending = eng
+        .enqueue(prog, &BTreeMap::from([("n".to_owned(), 1u64)]))
+        .unwrap();
+    eng.synchronize(pending).unwrap();
+
+    let paged = eng.resident().paged_pool().expect("merged paged VMM pool");
+
+    let expected_a: Vec<u8> = (0u32..32).flat_map(|i| (100 + i).to_le_bytes()).collect();
+    let mut expected_b: Vec<u8> = (0u32..16).flat_map(|i| (200 + i).to_le_bytes()).collect();
+    expected_b.extend((0u32..32).flat_map(|i| (300 + i).to_le_bytes()));
+    assert_eq!(
+        paged.read_plane_page_to_host("plane_a", 0).unwrap(),
+        expected_a
+    );
+    assert_eq!(
+        paged.read_plane_page_to_host("plane_b", 0).unwrap(),
+        expected_b
+    );
+
+    // Non-blocking bidirectional stream fence CopyPlan clones BOTH planes from page 0 -> page 1!
+    let plan = CopyPlan {
+        page_copies: vec![(0, 1)],
+        slot_copy: None,
+        zero_slots: vec![],
+        wait_events: vec![],
+    };
+    eng.apply_copy_plan_async(&plan).unwrap();
+    eng.primary_compute_stream().synchronize().unwrap();
+    assert_eq!(
+        paged.read_plane_page_to_host("plane_a", 1).unwrap(),
+        expected_a
+    );
+    assert_eq!(
+        paged.read_plane_page_to_host("plane_b", 1).unwrap(),
+        expected_b
+    );
+
+    // Unified Pool over ResidentCacheSession: seal merged page -> evict to Host DRAM -> wipe GPU
+    // -> hydrate_from_ledger -> verify BOTH planes match byte-for-byte!
+    let fp = layout_fingerprint(&specs, "multi-plane-test").unwrap();
+    let ns = KeyNamespace::new("tenant-mp", fp).unwrap();
+    let pool = Pool::new(PoolConfig::from_specs(&specs, 4, 0).unwrap(), ns).unwrap();
+    let resident = eng.resident_arc();
+    let compute_raw = eng.primary_compute_stream_raw();
+    resident
+        .with_cache_session(ResidentCacheConfig::new(4), |session| {
+            let ledger = session.ledger();
+            let s0 = ledger
+                .register_compute_stream(compute_raw)
+                .expect("register compute stream");
+            let (mut lease, _) = pool.lease(ledger, 4).expect("lease 1 page");
+            let pid = lease.page_table()[0];
+            if pid != 0 {
+                eng.apply_copy_plan_async(&CopyPlan {
+                    page_copies: vec![(0, pid)],
+                    ..CopyPlan::default()
+                })?;
+            }
+            lease.advance_filled_tokens(&[10, 20, 30, 40]).unwrap();
+            let ckpt = pool
+                .retire(ledger, lease, 4, Some(s0))
+                .expect("retire merged page");
+            for _ in 0..10_000 {
+                let _ = pool.poll(ledger).expect("poll");
+                if ckpt.is_published() {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            assert!(ckpt.is_published());
+            drop(ckpt);
+            let _ = pool.poll(ledger).expect("reap lease");
+            assert!(ledger.evict_cold(4).expect("demote GPU -> DRAM") >= 1);
+
+            resident.with_transfer_stream(|s| {
+                let p = resident.paged_pool().unwrap();
+                for idx in 0..4u32 {
+                    p.zero_page_async(idx, s)?;
+                }
+                s.synchronize()
+            })?;
+
+            let hyd = pool
+                .hydrate_from_ledger(ledger, None, &[10, 20, 30, 40], 4, 4, Some(s0))
+                .expect("hydrate merged page from Host DRAM");
+            assert_eq!(hyd.hydrated_tokens, 4);
+            assert_eq!(hyd.ledger_hit_pages, 1);
+            assert_eq!(hyd.hit_locations, vec![Some(HitLocation::LocalDram)]);
+            let restored_pid = hyd.lease.page_table()[0];
+            let paged_after = resident.paged_pool().unwrap();
+            assert_eq!(
+                paged_after
+                    .read_plane_page_to_host("plane_a", restored_pid)
+                    .unwrap(),
+                expected_a
+            );
+            assert_eq!(
+                paged_after
+                    .read_plane_page_to_host("plane_b", restored_pid)
+                    .unwrap(),
+                expected_b
+            );
+            drop(hyd);
+            let _ = pool.poll(ledger).expect("cleanup");
+            Ok(())
+        })
+        .expect("merged-frame PageLedger roundtrip");
 
     let _ = fs::remove_dir_all(&dir);
 }

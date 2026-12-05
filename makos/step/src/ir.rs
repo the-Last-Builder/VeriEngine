@@ -779,6 +779,7 @@ pub enum CallArg {
     },
     State {
         name: String,
+        byte_offset: ScalarExpr,
     },
     Scalar(ScalarExpr),
 }

@@ -28,7 +28,8 @@ extern "C" __global__ void toy_kv_write(
     uint32_t tokens,
     uint32_t hidden,
     uint32_t tokens_per_page,
-    uint32_t max_pages
+    uint32_t max_pages,
+    uint32_t page_stride_elems
 ) {
     uint32_t t = blockIdx.x;
     uint32_t d = threadIdx.x;
@@ -37,8 +38,7 @@ extern "C" __global__ void toy_kv_write(
         uint32_t p = pos[t];
         uint32_t page_id = page_table[seq * max_pages + (p / tokens_per_page)];
         uint32_t off_in_page = p % tokens_per_page;
-        uint32_t page_stride = tokens_per_page * 2u * hidden;
-        uint32_t dst_base = page_id * page_stride + off_in_page * 2u * hidden;
+        uint32_t dst_base = page_id * page_stride_elems + off_in_page * 2u * hidden;
         const float* row = qkv + (t * 3u * hidden);
         kv_state[dst_base + d] = row[hidden + d];
         kv_state[dst_base + hidden + d] = row[2u * hidden + d];
@@ -57,6 +57,7 @@ extern "C" __global__ void toy_paged_attn(
     uint32_t hidden,
     uint32_t tokens_per_page,
     uint32_t max_pages,
+    uint32_t page_stride_elems,
     float inv_sqrt_d
 ) {
     uint32_t t = blockIdx.x;
@@ -72,13 +73,12 @@ extern "C" __global__ void toy_paged_attn(
     uint32_t attend_end = (cur_pos < max_p) ? cur_pos : max_p;
 
     const float* q = qkv + (t * 3u * hidden);
-    uint32_t page_stride = tokens_per_page * 2u * hidden;
 
     float max_score = -INFINITY;
     for (uint32_t p = 0u; p <= attend_end; ++p) {
         uint32_t page_id = page_table[seq * max_pages + (p / tokens_per_page)];
         uint32_t off_in_page = p % tokens_per_page;
-        const float* k = kv_state + (page_id * page_stride + off_in_page * 2u * hidden);
+        const float* k = kv_state + (page_id * page_stride_elems + off_in_page * 2u * hidden);
         float dot = 0.0f;
         for (uint32_t j = 0u; j < hidden; ++j) {
             dot += q[j] * k[j];
@@ -94,7 +94,7 @@ extern "C" __global__ void toy_paged_attn(
     for (uint32_t p = 0u; p <= attend_end; ++p) {
         uint32_t page_id = page_table[seq * max_pages + (p / tokens_per_page)];
         uint32_t off_in_page = p % tokens_per_page;
-        const float* kv_tok = kv_state + (page_id * page_stride + off_in_page * 2u * hidden);
+        const float* kv_tok = kv_state + (page_id * page_stride_elems + off_in_page * 2u * hidden);
         float dot = 0.0f;
         for (uint32_t j = 0u; j < hidden; ++j) {
             dot += q[j] * kv_tok[j];

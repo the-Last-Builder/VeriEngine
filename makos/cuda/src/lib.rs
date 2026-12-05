@@ -25,7 +25,9 @@ pub use memory::{
     VmmStatePool,
 };
 pub use profile::{BufferHandle, Engine, EngineConfig, PendingStep, ProgramHandle, VarHandle};
-pub use resident::{ResidentResources, ResidentWeight, StatePoolCapacity};
+pub use resident::{
+    ResidentCacheConfig, ResidentCacheSession, ResidentResources, ResidentWeight, StatePoolCapacity,
+};
 pub use sys::CudaContext;
 pub use tensors::{
     CopySegment, DeviceTensors, RankAssignment, ResolvedWeightPlan, SafetensorsDir, TensorMeta,
