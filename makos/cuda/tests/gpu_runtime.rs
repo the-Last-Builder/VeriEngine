@@ -2922,6 +2922,54 @@ fn call_range_eager_debug_buffers_and_vmm_slice_writeback() {
                 },
             },
         )
+        .op(
+            "touch_kv",
+            OpDecl {
+                params: vec![
+                    OpParam {
+                        name: "x".to_owned(),
+                        kind: ParamKind::Buffer { dtype: DType::F32 },
+                        access: ParamAccess::In,
+                    },
+                    OpParam {
+                        name: "st".to_owned(),
+                        kind: ParamKind::State,
+                        access: ParamAccess::InOut,
+                    },
+                ],
+                implementation: OpImpl {
+                    scratch: BTreeMap::new(),
+                    launches: vec![LaunchDecl {
+                        target: LaunchTarget::Kernel {
+                            module: "m0".to_owned(),
+                            entry: "copy_scale_f32".to_owned(),
+                        },
+                        grid: [
+                            ScalarExpr::constant(1),
+                            ScalarExpr::constant(1),
+                            ScalarExpr::constant(1),
+                        ],
+                        block: [32, 1, 1],
+                        shared_mem: ScalarExpr::constant(0),
+                        cluster: None,
+                        pdl: false,
+                        when: None,
+                        args: vec![
+                            LaunchArg::Param {
+                                name: "x".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                            LaunchArg::Param {
+                                name: "st".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                            LaunchArg::scalar_u32(ScalarExpr::constant(0)),
+                            LaunchArg::const_f32(1.0),
+                        ],
+                    }],
+                },
+            },
+        )
         .program(
             "run",
             ProgramDecl {
@@ -2990,6 +3038,36 @@ fn call_range_eager_debug_buffers_and_vmm_slice_writeback() {
                         after: vec![0],
                     },
                 ],
+            },
+        )
+        .program(
+            "touch_kv",
+            ProgramDecl {
+                kind: ProgramKind::Step {
+                    graph_capture: false,
+                    batch_role: None,
+                },
+                calls: vec![CallDecl {
+                    op: "touch_kv".to_owned(),
+                    args: BTreeMap::from([
+                        (
+                            "x".to_owned(),
+                            CallArg::Buffer {
+                                name: "in_a".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                        ),
+                        (
+                            "st".to_owned(),
+                            CallArg::State {
+                                name: "kv_st".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            },
+                        ),
+                    ]),
+                    lane: 0,
+                    after: vec![],
+                }],
             },
         )
         .verify()
