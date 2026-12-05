@@ -1724,7 +1724,7 @@ fn parallel_pread_disjoint_ops(
 /// Reusable pair of NUMA-bound pinned host staging buffers and CUDA completion events shared
 /// across all weight tensors during model load / in-place weight refresh so large checkpoints
 /// avoid per-tensor `mmap` / `cuMemHostRegister_v2` / `cuMemHostUnregister` churn.
-pub struct WeightStagingPool {
+pub(crate) struct WeightStagingPool {
     ctx: Arc<CudaContext>,
     buffers: Option<[PinnedHostBuffer; 2]>,
     events: [CudaEvent; 2],
@@ -1733,7 +1733,7 @@ pub struct WeightStagingPool {
 impl WeightStagingPool {
     /// Creates an empty reusable staging pool bound to `ctx` (allocates pinned buffers lazily on
     /// first H2D use, so pure `DeviceTensors` D2D refreshes allocate zero pinned host memory).
-    pub fn new(ctx: Arc<CudaContext>) -> Result<Self, CudaError> {
+    pub(crate) fn new(ctx: Arc<CudaContext>) -> Result<Self, CudaError> {
         let events = [
             CudaEvent::new(Arc::clone(&ctx))?,
             CudaEvent::new(Arc::clone(&ctx))?,
@@ -1773,36 +1773,11 @@ impl WeightStagingPool {
 }
 
 /// Streams a resolved [`WeightBind`] into GPU `dst` using either the zero-disk `DeviceTensors`
-/// direct D2D fast path or a **multi-threaded `pread` + NUMA-pinned double-buffered H2D pipeline**.
+/// direct D2D fast path or a **multi-threaded `pread` + NUMA-pinned double-buffered H2D pipeline**,
+/// reusing caller-supplied [`WeightStagingPool`] pinned staging buffers across multiple weight
+/// tensors to avoid repeated host pinning overhead.
 #[allow(clippy::too_many_arguments)]
-pub fn load_weight_bind_to_device(
-    ctx: &Arc<CudaContext>,
-    stream: &CudaStream,
-    buffer_name: &str,
-    bind: &WeightBind,
-    expected_dtype: DType,
-    dst: &DeviceBuffer,
-    tensors: &dyn Tensors,
-    ranks: &RankAssignment,
-) -> Result<(), CudaError> {
-    let mut staging = WeightStagingPool::new(Arc::clone(ctx))?;
-    load_weight_bind_to_device_with_staging(
-        ctx,
-        stream,
-        &mut staging,
-        buffer_name,
-        bind,
-        expected_dtype,
-        dst,
-        tensors,
-        ranks,
-    )
-}
-
-/// Same as [`load_weight_bind_to_device`], reusing caller-supplied [`WeightStagingPool`] pinned
-/// staging buffers across multiple weight tensors to avoid repeated host pinning overhead.
-#[allow(clippy::too_many_arguments)]
-pub fn load_weight_bind_to_device_with_staging(
+pub(crate) fn load_weight_bind_to_device_with_staging(
     ctx: &Arc<CudaContext>,
     stream: &CudaStream,
     staging_pool: &mut WeightStagingPool,

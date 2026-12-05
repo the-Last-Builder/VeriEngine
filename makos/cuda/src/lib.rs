@@ -11,7 +11,7 @@ pub mod error;
 pub mod memory;
 pub mod profile;
 pub mod resident;
-pub mod sys;
+pub(crate) mod sys;
 pub mod tensors;
 
 pub use artifact::{
@@ -20,10 +20,7 @@ pub use artifact::{
     scan_peer_sass_forbidden, sha256_hex, verify_artifact_sha256,
 };
 pub use error::CudaError;
-pub use memory::{
-    CudaEvent, CudaStream, DeviceBuffer, PinnedHostBuffer, RegisteredHostSlab, VmmStateLayout,
-    VmmStatePool,
-};
+pub use memory::{CudaEvent, CudaStream, DeviceBuffer, VmmStateLayout, VmmStatePool};
 pub use profile::{BufferHandle, Engine, EngineConfig, PendingStep, ProgramHandle, VarHandle};
 pub use resident::{
     ResidentCacheConfig, ResidentCacheSession, ResidentResources, ResidentWeight, StatePoolCapacity,
@@ -31,7 +28,5 @@ pub use resident::{
 pub use sys::CudaContext;
 pub use tensors::{
     CopySegment, DeviceTensors, RankAssignment, ResolvedWeightPlan, SafetensorsDir, TensorMeta,
-    Tensors, WeightStagingPool, load_weight_bind_to_device,
-    load_weight_bind_to_device_with_staging, materialize_plan_to_host, resolve_weight_bind,
-    write_safetensors,
+    Tensors, materialize_plan_to_host, resolve_weight_bind, write_safetensors,
 };

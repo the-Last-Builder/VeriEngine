@@ -10,9 +10,9 @@ use std::process::Command;
 use std::sync::Arc;
 
 use makos_cuda::{
-    CudaContext, DeviceTensors, Engine, EngineConfig, PinnedHostBuffer, RankAssignment,
-    ResidentCacheConfig, SafetensorsDir, StatePoolCapacity, Tensors, scan_peer_sass_forbidden,
-    sha256_hex, write_safetensors,
+    CudaContext, DeviceTensors, Engine, EngineConfig, RankAssignment, ResidentCacheConfig,
+    SafetensorsDir, StatePoolCapacity, Tensors, scan_peer_sass_forbidden, sha256_hex,
+    write_safetensors,
 };
 use makos_pool::{
     CopyPlan, KeyNamespace, Pool, PoolConfig, PrefixHasher, StateSpec, layout_fingerprint,
@@ -1310,26 +1310,18 @@ fn vmm_copy_plan_and_device_tensors_in_place_weight_refresh() {
 }
 
 #[test]
-fn derive_per_call_source_liveness_pinned_zero_init_var_handles_and_cuobjdump_sass() {
+fn derive_per_call_source_liveness_var_handles_and_cuobjdump_sass() {
     let ctx = CudaContext::new(0).expect("GPU 0 must be available for gpu_runtime tests");
     let target_sm = ctx.sm_tag();
     let dir = work_dir("derive_liveness_and_handles");
     let (cubin_path, cubin_sha, _, _) = compile_cubin_and_fatbin(&dir, &target_sm);
 
-    // 1. Verify PinnedHostBuffer allocates cleanly (NUMA mmap+register or cuMemHostAlloc)
-    //    and is guaranteed zero-initialized before exposing `&mut [u8]`.
-    let mut pinned = PinnedHostBuffer::alloc(ctx.clone(), 8192).expect("alloc pinned host buffer");
-    assert!(
-        pinned.as_mut_slice().iter().all(|&b| b == 0),
-        "PinnedHostBuffer must be zero-initialized before exposing &mut [u8]"
-    );
-
-    // 2. Verify real `cuobjdump -sass` execution succeeds on a clean compiled `.cubin`.
+    // 1. Verify real `cuobjdump -sass` execution succeeds on a clean compiled `.cubin`.
     let cubin_bytes = fs::read(&cubin_path).unwrap();
     scan_peer_sass_forbidden("m0", "scale_add_f32", &cubin_bytes)
         .expect("real cuobjdump -sass scan on non-multicast kernel must succeed");
 
-    // 3. Build a single Derive program with 3 sequential layers (3 distinct 1 KiB Source buffers ->
+    // 2. Build a single Derive program with 3 sequential layers (3 distinct 1 KiB Source buffers ->
     //    3 resident Weight buffers) and verify peak live Source VRAM stays capped at 1 KiB (1 layer),
     //    never 3 KiB!
     let layer_elems = 256usize; // 1024 bytes per layer
@@ -2739,7 +2731,6 @@ extern "C" __global__ void peer_multimem_bad(const uint64_t* peer_tbl, uint32_t*
 #[test]
 fn call_range_eager_debug_buffers_and_vmm_slice_writeback() {
     let ctx = CudaContext::new(0).expect("GPU 0 must be available for gpu_runtime tests");
-    let ctx_vmm = ctx.clone();
     let target_sm = ctx.sm_tag();
     let dir = work_dir("call_range_debug");
     let (cubin_path, cubin_sha, _, _) = compile_cubin_and_fatbin(&dir, &target_sm);
@@ -2795,6 +2786,17 @@ fn call_range_eager_debug_buffers_and_vmm_slice_writeback() {
                 dtype: DType::F32,
                 size_bytes: ScalarExpr::mul_const(ScalarExpr::var("rows"), 32),
                 export: false,
+            },
+        )
+        .state(
+            "kv_st",
+            StateDecl {
+                kind: StateKind::Paged {
+                    bytes_per_token: 32,
+                    tokens_per_page: 4,
+                },
+                export: false,
+                shard: None,
             },
         )
         .module(
@@ -3059,18 +3061,8 @@ fn call_range_eager_debug_buffers_and_vmm_slice_writeback() {
     eng.read_output("out_y", &mut isolated_out).unwrap();
     assert_eq!(isolated_out, expected_out);
 
-    // Verify VmmStatePool slice writeback roundtrip on page 1 at offset 64.
-    let kv = makos_cuda::VmmStatePool::allocate(
-        ctx_vmm,
-        "kv_st",
-        StateKind::Paged {
-            bytes_per_token: 32,
-            tokens_per_page: 4,
-        },
-        4,
-        0,
-    )
-    .unwrap();
+    // Verify VmmStatePool slice writeback roundtrip on page 1 at offset 64 via ResidentResources.
+    let kv = eng.resident().state("kv_st").unwrap();
     let patch: Vec<u8> = (0..64u8)
         .map(|i| i.wrapping_mul(7).wrapping_add(3))
         .collect();

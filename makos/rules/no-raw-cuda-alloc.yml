@@ -1,0 +1,16 @@
+id: no-raw-cuda-alloc
+language: rust
+severity: error
+message: "Raw CUDA memory allocation, VMM mapping, and host-pinning symbols are confined strictly to makos/cuda/src/sys.rs and makos/cuda/src/memory.rs; allocate GPU state through StepGraph, ResidentResources, makos-pool, and VeriCache."
+rule:
+  any:
+    - kind: identifier
+      regex: '^(cuMem(Alloc|Free|AllocHost|HostAlloc|FreeHost|HostRegister|HostUnregister|AllocPitch|AllocManaged|AllocAsync|AllocFromPoolAsync|FreeAsync|PoolCreate|PoolDestroy|PoolSetAttribute|PoolTrimTo|AddressReserve|AddressFree|Create|Release|Map|Unmap|SetAccess|GetAllocationGranularity)(_v\d+)?|cuda(Malloc|MallocAsync|MallocFromPoolAsync|MallocPitch|Malloc3D|MallocArray|Malloc3DArray|MallocHost|MallocManaged|HostAlloc|HostRegister|HostUnregister|Free|FreeAsync|FreeHost))$'
+    - kind: field_identifier
+      regex: '^(cuMem(Alloc|Free|AllocHost|HostAlloc|FreeHost|HostRegister|HostUnregister|AllocPitch|AllocManaged|AllocAsync|AllocFromPoolAsync|FreeAsync|PoolCreate|PoolDestroy|PoolSetAttribute|PoolTrimTo|AddressReserve|AddressFree|Create|Release|Map|Unmap|SetAccess|GetAllocationGranularity)(_v\d+)?|cuda(Malloc|MallocAsync|MallocFromPoolAsync|MallocPitch|Malloc3D|MallocArray|Malloc3DArray|MallocHost|MallocManaged|HostAlloc|HostRegister|HostUnregister|Free|FreeAsync|FreeHost))$'
+    - kind: shorthand_field_identifier
+      regex: '^(cuMem(Alloc|Free|AllocHost|HostAlloc|FreeHost|HostRegister|HostUnregister|AllocPitch|AllocManaged|AllocAsync|AllocFromPoolAsync|FreeAsync|PoolCreate|PoolDestroy|PoolSetAttribute|PoolTrimTo|AddressReserve|AddressFree|Create|Release|Map|Unmap|SetAccess|GetAllocationGranularity)(_v\d+)?|cuda(Malloc|MallocAsync|MallocFromPoolAsync|MallocPitch|Malloc3D|MallocArray|Malloc3DArray|MallocHost|MallocManaged|HostAlloc|HostRegister|HostUnregister|Free|FreeAsync|FreeHost))$'
+    - kind: string_literal
+      regex: '\b(cuMem(Alloc|Free|AllocHost|HostAlloc|FreeHost|HostRegister|HostUnregister|AllocPitch|AllocManaged|AllocAsync|AllocFromPoolAsync|FreeAsync|PoolCreate|PoolDestroy|PoolSetAttribute|PoolTrimTo|AddressReserve|AddressFree|Create|Release|Map|Unmap|SetAccess|GetAllocationGranularity)(_v\d+)?|cuda(Malloc|MallocAsync|MallocFromPoolAsync|MallocPitch|Malloc3D|MallocArray|Malloc3DArray|MallocHost|MallocManaged|HostAlloc|HostRegister|HostUnregister|Free|FreeAsync|FreeHost))\b'
+    - kind: raw_string_literal
+      regex: '\b(cuMem(Alloc|Free|AllocHost|HostAlloc|FreeHost|HostRegister|HostUnregister|AllocPitch|AllocManaged|AllocAsync|AllocFromPoolAsync|FreeAsync|PoolCreate|PoolDestroy|PoolSetAttribute|PoolTrimTo|AddressReserve|AddressFree|Create|Release|Map|Unmap|SetAccess|GetAllocationGranularity)(_v\d+)?|cuda(Malloc|MallocAsync|MallocFromPoolAsync|MallocPitch|Malloc3D|MallocArray|Malloc3DArray|MallocHost|MallocManaged|HostAlloc|HostRegister|HostUnregister|Free|FreeAsync|FreeHost))\b'

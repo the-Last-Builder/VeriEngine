@@ -12,9 +12,8 @@ use crate::error::CudaError;
 use crate::sys::{
     CU_EVENT_DISABLE_TIMING, CU_MEM_ACCESS_FLAGS_PROT_READWRITE, CU_MEM_ALLOC_GRANULARITY_MINIMUM,
     CU_MEM_LOCATION_TYPE_DEVICE, CU_MEMHOSTALLOC_PORTABLE, CU_MEMHOSTREGISTER_PORTABLE,
-    CU_MEMORYTYPE_HOST, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, CU_STREAM_NON_BLOCKING, CUdeviceptr,
-    CUevent, CUmemAccessDesc, CUmemAllocationProp, CUmemGenericAllocationHandle, CUmemLocation,
-    CUstream, CudaContext,
+    CU_STREAM_NON_BLOCKING, CUdeviceptr, CUevent, CUmemAccessDesc, CUmemAllocationProp,
+    CUmemGenericAllocationHandle, CUmemLocation, CUstream, CudaContext,
 };
 
 // Linux `mbind` constants for best-effort local-NUMA pinned staging binding.
@@ -66,7 +65,7 @@ impl CudaStream {
     }
 
     /// Raw CUDA driver stream handle.
-    pub fn raw(&self) -> CUstream {
+    pub(crate) fn raw(&self) -> CUstream {
         self.raw
     }
 
@@ -140,11 +139,6 @@ impl CudaEvent {
         Ok(Self { ctx, raw })
     }
 
-    /// Raw CUDA driver event handle.
-    pub fn raw(&self) -> CUevent {
-        self.raw
-    }
-
     /// Records this event onto `stream`.
     pub fn record(&self, stream: &CudaStream) -> Result<(), CudaError> {
         ensure_same_device(&self.ctx, &stream.ctx, "CudaEvent::record")?;
@@ -193,7 +187,10 @@ unsafe impl Sync for DeviceBuffer {}
 
 impl DeviceBuffer {
     /// Allocates `size_bytes` bytes (`>= 1`) of zero-initialized device memory on `ctx`.
-    pub fn alloc_zeroed(ctx: Arc<CudaContext>, size_bytes: usize) -> Result<Self, CudaError> {
+    pub(crate) fn alloc_zeroed(
+        ctx: Arc<CudaContext>,
+        size_bytes: usize,
+    ) -> Result<Self, CudaError> {
         if size_bytes == 0 {
             return Err(CudaError::caller_api(
                 "DeviceBuffer::alloc_zeroed",
@@ -489,7 +486,7 @@ unsafe impl Sync for VmmStatePool {}
 impl VmmStatePool {
     /// Allocates one permanent fixed-address Page-First merged CUDA VMM pool covering all
     /// declared `StateKind::Paged` planes in `paged_layout`.
-    pub fn allocate_paged_merged(
+    pub(crate) fn allocate_paged_merged(
         ctx: Arc<CudaContext>,
         name: impl Into<String>,
         paged_layout: PagedFrameLayout,
@@ -534,7 +531,7 @@ impl VmmStatePool {
 
     /// Allocates a permanent fixed-address CUDA VMM state pool for `kind` with the requested
     /// capacity (`total_pages` for `Paged`, `total_slots` for `PerSeq`, ignored for `Fixed`).
-    pub fn allocate(
+    pub(crate) fn allocate(
         ctx: Arc<CudaContext>,
         name: impl Into<String>,
         kind: StateKind,
@@ -1228,7 +1225,7 @@ enum PinnedBacking {
 
 /// Page-locked host staging buffer bound best-effort to the GPU's local NUMA node and guaranteed
 /// fully zero-initialized before any byte slice view is exposed.
-pub struct PinnedHostBuffer {
+pub(crate) struct PinnedHostBuffer {
     ctx: Arc<CudaContext>,
     ptr: *mut u8,
     size_bytes: usize,
@@ -1247,7 +1244,7 @@ impl PinnedHostBuffer {
     /// the physical pages, touches/zeros every page on the target node, and then pins the mapping
     /// with `cuMemHostRegister_v2`. If registration is unavailable, it falls back cleanly to
     /// `cuMemHostAlloc` followed by explicit zero-initialization.
-    pub fn alloc(ctx: Arc<CudaContext>, size_bytes: usize) -> Result<Self, CudaError> {
+    pub(crate) fn alloc(ctx: Arc<CudaContext>, size_bytes: usize) -> Result<Self, CudaError> {
         if size_bytes == 0 {
             return Err(CudaError::caller_api(
                 "PinnedHostBuffer::alloc",
@@ -1300,19 +1297,19 @@ impl PinnedHostBuffer {
     }
 
     /// Raw host pointer.
-    pub fn as_ptr(&self) -> *const u8 {
+    pub(crate) fn as_ptr(&self) -> *const u8 {
         self.ptr
     }
 
     /// Mutable byte slice view over the full initialized pinned buffer.
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: `self.ptr` points to `self.size_bytes` exclusively owned, zero-initialized
         // pinned host bytes for the lifetime of `&mut self`.
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.size_bytes) }
     }
 
     /// Capacity in bytes.
-    pub fn size_bytes(&self) -> usize {
+    pub(crate) fn size_bytes(&self) -> usize {
         self.size_bytes
     }
 }
@@ -1432,141 +1429,17 @@ fn bind_memory_numa_best_effort(ptr: *mut c_void, len: usize, numa_node: i32) {
     }
 }
 
-// ============================================================================
-// External Host Slab Pinning (`cuMemHostRegister_v2` / `cuMemHostUnregister`)
-// ============================================================================
+#[cfg(test)]
+mod gpu_tests {
+    use super::*;
 
-/// RAII CUDA page-locked host registration over an external page-aligned Host DRAM slab
-/// (such as `VeriCache`'s `HostSlabRegion`), enabling true 1-hop asynchronous Copy Engine DMA
-/// without build-time CUDA linking.
-///
-/// The guard MUST be dropped before the backing external Host DRAM slab is freed.
-#[must_use = "RegisteredHostSlab unregisters the host slab immediately when dropped"]
-pub struct RegisteredHostSlab {
-    ctx: Arc<CudaContext>,
-    base_addr: usize,
-    byte_len: usize,
-}
-
-// SAFETY: A `CU_MEMHOSTREGISTER_PORTABLE` host registration is valid across all contexts/threads
-// bound to `ctx` until `cuMemHostUnregister` runs on drop.
-unsafe impl Send for RegisteredHostSlab {}
-
-impl RegisteredHostSlab {
-    /// Pins `[base_addr, base_addr + byte_len)` for portable asynchronous GPU DMA via
-    /// `cuMemHostRegister_v2`.
-    ///
-    /// # Safety
-    ///
-    /// - `[base_addr, base_addr + byte_len)` must denote a live, readable/writable, page-aligned
-    ///   Host DRAM allocation.
-    /// - The returned [`RegisteredHostSlab`] MUST be dropped before the backing Host DRAM
-    ///   allocation is unmapped or freed.
-    // SAFETY: Marked `unsafe` because callers must uphold live host range and unpin-before-free.
-    pub unsafe fn register(
-        ctx: Arc<CudaContext>,
-        base_addr: usize,
-        byte_len: usize,
-    ) -> Result<Self, CudaError> {
-        if base_addr == 0 || byte_len == 0 {
-            return Err(CudaError::caller_api(
-                "RegisteredHostSlab::register",
-                "non-null base_addr and byte_len >= 1",
-                format!("base_addr={base_addr:#x}, byte_len={byte_len}"),
-                "external host slab descriptor must be non-null and non-empty",
-            ));
-        }
-        let Some(reg_fn) = ctx.driver().cuMemHostRegister else {
-            return Err(CudaError::cuda_driver(
-                "cuMemHostRegister_v2",
-                "CUDA driver exporting cuMemHostRegister_v2",
-                "unavailable",
-                "driver does not export cuMemHostRegister_v2",
-            ));
-        };
-        if ctx.driver().cuMemHostUnregister.is_none() {
-            return Err(CudaError::cuda_driver(
-                "cuMemHostUnregister",
-                "CUDA driver exporting cuMemHostUnregister",
-                "unavailable",
-                "driver does not export cuMemHostUnregister",
-            ));
-        }
-        {
-            let _lifecycle = ctx.lock_context_lifecycle();
-            ctx.bind_current()?;
-            // SAFETY: Caller supplies a live, page-aligned external Host DRAM range `[base_addr,
-            // base_addr + byte_len)` that outlives this RAII guard; `cuMemHostUnregister` runs on Drop.
-            let rc = unsafe {
-                reg_fn(
-                    base_addr as *mut c_void,
-                    byte_len,
-                    CU_MEMHOSTREGISTER_PORTABLE,
-                )
-            };
-            ctx.driver()
-                .check(rc, &format!("cuMemHostRegister_v2({byte_len} bytes)"))?;
-        }
-        Ok(Self {
-            ctx,
-            base_addr,
-            byte_len,
-        })
-    }
-
-    /// Base host virtual address of the registered slab.
-    pub fn base_addr(&self) -> usize {
-        self.base_addr
-    }
-
-    /// Registered byte length of the slab.
-    pub fn byte_len(&self) -> usize {
-        self.byte_len
-    }
-
-    /// Queries the CUDA driver via `cuPointerGetAttribute(CU_POINTER_ATTRIBUTE_MEMORY_TYPE)`
-    /// to check whether `addr` is currently registered as CUDA pinned host memory.
-    pub fn is_cuda_registered_host_ptr(ctx: &CudaContext, addr: usize) -> Result<bool, CudaError> {
-        let Some(query_fn) = ctx.driver().cuPointerGetAttribute else {
-            return Err(CudaError::cuda_driver(
-                "cuPointerGetAttribute",
-                "CUDA driver exporting cuPointerGetAttribute",
-                "unavailable",
-                "driver does not export cuPointerGetAttribute",
-            ));
-        };
-        ctx.bind_current()?;
-        let mut mem_type: libc::c_uint = 0;
-        // SAFETY: `mem_type` is a valid stack `c_uint` out-parameter; `cuPointerGetAttribute`
-        // returns `CUDA_ERROR_INVALID_VALUE` for unregistered host pointers and `CUDA_SUCCESS`
-        // with `CU_MEMORYTYPE_HOST` for registered/pinned host pointers.
-        let rc = unsafe {
-            query_fn(
-                (&mut mem_type as *mut libc::c_uint) as *mut c_void,
-                CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
-                addr as CUdeviceptr,
-            )
-        };
-        if rc == crate::sys::CUDA_ERROR_INVALID_VALUE {
-            return Ok(false);
-        }
-        ctx.driver()
-            .check(rc, "cuPointerGetAttribute(MEMORY_TYPE)")?;
-        Ok(mem_type == CU_MEMORYTYPE_HOST)
-    }
-}
-
-impl Drop for RegisteredHostSlab {
-    fn drop(&mut self) {
-        let _lifecycle = self.ctx.lock_context_lifecycle();
-        if self.ctx.bind_current().is_ok()
-            && let Some(unreg_fn) = self.ctx.driver().cuMemHostUnregister
-        {
-            // SAFETY: `self.base_addr` was registered via `cuMemHostRegister_v2` in `Self::register`
-            // and is unregistered exactly once here.
-            unsafe {
-                let _ = unreg_fn(self.base_addr as *mut c_void);
-            }
-        }
+    #[test]
+    fn pinned_host_buffer_zero_init() {
+        let ctx = CudaContext::new(0).expect("GPU 0 must be available for makos-cuda gpu_tests");
+        let mut pinned = PinnedHostBuffer::alloc(ctx, 8192).expect("alloc pinned host buffer");
+        assert!(
+            pinned.as_mut_slice().iter().all(|&b| b == 0),
+            "PinnedHostBuffer must be zero-initialized before exposing &mut [u8]"
+        );
     }
 }

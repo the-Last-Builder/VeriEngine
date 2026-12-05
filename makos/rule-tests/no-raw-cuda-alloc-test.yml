@@ -1,0 +1,49 @@
+id: no-raw-cuda-alloc
+valid:
+  - |
+    fn copy_preallocated(driver: &Driver, eng: &Engine) {
+        let _ = driver.cuMemcpyHtoDAsync;
+        let _ = driver.cuMemcpyDtoHAsync;
+        let _ = driver.cuMemcpyDtoDAsync;
+        let _ = driver.cuMemsetD8Async;
+        let _ = eng.resident().state("kv_st");
+    }
+invalid:
+  - |
+    fn bad_alloc() { let _ = cuMemAlloc; }
+  - |
+    fn bad_alloc_v2() { let _ = cuMemAlloc_v2; }
+  - |
+    fn bad_field_alloc(driver: &Driver) { let _ = (driver.cuMemAlloc)(0, 64); }
+  - |
+    fn bad_free(driver: &Driver) { let _ = driver.cuMemFree; }
+  - |
+    fn bad_host_alloc() { let _ = cuMemHostAlloc; }
+  - |
+    fn bad_alloc_host() { let _ = cuMemAllocHost_v2; }
+  - |
+    fn bad_host_register() { let _ = cuMemHostRegister_v2; }
+  - |
+    fn bad_vmm_reserve() { let _ = cuMemAddressReserve; }
+  - |
+    fn bad_vmm_create() { let _ = cuMemCreate; }
+  - |
+    fn bad_vmm_map() { let _ = cuMemMap; }
+  - |
+    fn bad_vmm_unmap() { let _ = cuMemUnmap; }
+  - |
+    fn bad_vmm_release() { let _ = cuMemRelease; }
+  - |
+    fn bad_vmm_access() { let _ = cuMemSetAccess; }
+  - |
+    fn bad_async_alloc() { let _ = cuMemAllocAsync; }
+  - |
+    fn bad_rt_malloc() { let _ = cudaMalloc; }
+  - |
+    fn bad_dlsym_str() { let _ = "cuMemAlloc_v2"; }
+  - |
+    fn bad_dlsym_raw() { let _ = r"cuMemCreate"; }
+  - |
+    struct BadField { cuMemMap: usize }
+  - |
+    fn bad_shorthand(cuMemCreate: usize) -> BadShorthand { BadShorthand { cuMemCreate } }

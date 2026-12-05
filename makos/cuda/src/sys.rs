@@ -48,8 +48,6 @@ pub const CU_MEM_ACCESS_FLAGS_PROT_READWRITE: c_uint = 3;
 pub const CU_MEM_ALLOC_GRANULARITY_MINIMUM: c_uint = 0;
 pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 1;
 pub const CU_MEMHOSTREGISTER_PORTABLE: c_uint = 1;
-pub const CU_POINTER_ATTRIBUTE_MEMORY_TYPE: c_uint = 2;
-pub const CU_MEMORYTYPE_HOST: c_uint = 1;
 
 pub const CU_STREAM_NON_BLOCKING: c_uint = 1;
 pub const CU_EVENT_DISABLE_TIMING: c_uint = 2;
@@ -421,8 +419,6 @@ pub struct CudaDriver {
     pub cuMemFreeHost: unsafe extern "C" fn(*mut c_void) -> CUresult,
     pub cuMemHostRegister: Option<unsafe extern "C" fn(*mut c_void, usize, c_uint) -> CUresult>,
     pub cuMemHostUnregister: Option<unsafe extern "C" fn(*mut c_void) -> CUresult>,
-    pub cuPointerGetAttribute:
-        Option<unsafe extern "C" fn(*mut c_void, c_uint, CUdeviceptr) -> CUresult>,
     pub cuMemcpyHtoDAsync:
         unsafe extern "C" fn(CUdeviceptr, *const c_void, usize, CUstream) -> CUresult,
     pub cuMemcpyDtoHAsync:
@@ -532,7 +528,6 @@ impl CudaDriver {
             cuMemFreeHost: lib.symbol("cuMemFreeHost")?,
             cuMemHostRegister: lib.optional_symbol("cuMemHostRegister_v2"),
             cuMemHostUnregister: lib.optional_symbol("cuMemHostUnregister"),
-            cuPointerGetAttribute: lib.optional_symbol("cuPointerGetAttribute"),
             cuMemcpyHtoDAsync: lib.symbol("cuMemcpyHtoDAsync_v2")?,
             cuMemcpyDtoHAsync: lib.symbol("cuMemcpyDtoHAsync_v2")?,
             cuMemcpyDtoDAsync: lib.symbol("cuMemcpyDtoDAsync_v2")?,
@@ -951,7 +946,7 @@ impl CudaContext {
     /// Executes `f` against this context's dedicated `CU_STREAM_NON_BLOCKING` utility stream and
     /// synchronizes only that stream before returning (never touching legacy stream 0 or global
     /// `cuCtxSynchronize`, so concurrent thread-local CUDA Graph captures remain undisturbed).
-    pub fn with_util_stream<F>(&self, subject: &str, f: F) -> Result<(), CudaError>
+    pub(crate) fn with_util_stream<F>(&self, subject: &str, f: F) -> Result<(), CudaError>
     where
         F: FnOnce(CUstream) -> Result<(), CudaError>,
     {
@@ -972,7 +967,7 @@ impl CudaContext {
     }
 
     /// Returns the loaded CUDA Driver function table.
-    pub fn driver(&self) -> &'static CudaDriver {
+    pub(crate) fn driver(&self) -> &'static CudaDriver {
         self.driver
     }
 
@@ -982,7 +977,7 @@ impl CudaContext {
     }
 
     /// Raw CUDA `CUdevice` handle.
-    pub fn device(&self) -> CUdevice {
+    pub(crate) fn device(&self) -> CUdevice {
         self.device
     }
 

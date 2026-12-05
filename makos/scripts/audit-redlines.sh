@@ -220,9 +220,24 @@ done
 #      `vericache-transfer` loads `libcuda.so.1` strictly via runtime `dlopen`)
 #    - Every `unsafe` block / `unsafe impl` in `makos/cuda/src/` has an immediately preceding `// SAFETY:` comment
 if [[ -d "$ROOT/cuda" ]]; then
-  for rule in no-vericache-internals no-hashmap-hashset no-model-or-buffer-literals; do
+  for rule in no-vericache-internals no-hashmap-hashset no-model-or-buffer-literals no-dynamic-cuda-alloc; do
     ast-grep scan -c sgconfig.yml -r "rules/${rule}.yml" cuda
   done
+
+  # Confine raw CUDA allocation, VMM mapping, and host-pinning symbols strictly to
+  # `makos/cuda/src/sys.rs` and `makos/cuda/src/memory.rs` (every other file under `makos/cuda/`,
+  # including integration tests, must allocate through ResidentResources / Engine / VeriCache).
+  mapfile -t cuda_non_allocator_rs < <(
+    find "$ROOT/cuda" -type f -name '*.rs' \
+      ! -path "$ROOT/cuda/src/sys.rs" \
+      ! -path "$ROOT/cuda/src/memory.rs" \
+      ! -path '*/target/*' | sort
+  )
+  if (( ${#cuda_non_allocator_rs[@]} == 0 )); then
+    echo "MAKOS-CUDA REDLINE AUDIT FAILED: no non-allocator Rust files discovered under makos/cuda" >&2
+    exit 1
+  fi
+  ast-grep scan -c sgconfig.yml -r "rules/no-raw-cuda-alloc.yml" "${cuda_non_allocator_rs[@]}"
 
   python3 - "$REPO_ROOT" 3<<<"$metadata_json" <<'PY'
 import json
@@ -374,7 +389,7 @@ if failures:
         print(f"  - {item}", file=sys.stderr)
     sys.exit(1)
 
-print("makos-cuda redline audit OK: runtime-dlopen only across full closure, zero vericache internals, all unsafe blocks documented")
+print("makos-cuda redline audit OK: runtime-dlopen only across full closure, raw CUDA alloc confined to sys.rs/memory.rs, zero dynamic CUDA alloc, zero vericache internals, all unsafe blocks documented")
 PY
 fi
 
@@ -383,7 +398,7 @@ fi
 #     - Zero VeriCache internals, zero HashMap/HashSet, zero hardcoded model/buffer literals
 #     - Zero build.rs, zero direct CUDA link crates, zero vericache/cuda feature, zero HTTP frontend crates
 if [[ -d "$ROOT/cli" ]]; then
-  for rule in no-unsafe no-vericache-internals no-hashmap-hashset no-model-or-buffer-literals; do
+  for rule in no-unsafe no-vericache-internals no-hashmap-hashset no-model-or-buffer-literals no-dynamic-cuda-alloc no-raw-cuda-alloc; do
     ast-grep scan -c sgconfig.yml -r "rules/${rule}.yml" cli
   done
 
@@ -524,7 +539,7 @@ fi
 # 6. Audit starter templates under templates/ (zero unsafe, zero HashMap/HashSet, zero VeriCache
 #    internals, zero vericache/cuda links, and crate-local clippy.toml across src + tests).
 if [[ -d "$REPO_ROOT/templates/model-package" ]]; then
-  for rule in no-unsafe no-hashmap-hashset no-vericache-internals; do
+  for rule in no-unsafe no-hashmap-hashset no-vericache-internals no-dynamic-cuda-alloc no-raw-cuda-alloc; do
     ast-grep scan -c sgconfig.yml -r "rules/${rule}.yml" "$REPO_ROOT/templates/model-package/src" "$REPO_ROOT/templates/model-package/tests"
   done
 

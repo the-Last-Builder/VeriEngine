@@ -1,0 +1,35 @@
+id: no-dynamic-cuda-alloc
+valid:
+  - |
+    fn load_fixed_vmm(driver: &Driver) {
+        let _ = driver.cuMemAlloc;
+        let _ = driver.cuMemAddressReserve;
+        let _ = driver.cuMemCreate;
+        let _ = driver.cuMemMap;
+        let _ = "cuMemAlloc_v2";
+        let _ = driver.cuMemcpyHtoDAsync;
+        let _ = driver.cuMemsetD8Async;
+    }
+invalid:
+  - |
+    fn bad_async_alloc(driver: &Driver) { let _ = driver.cuMemAllocAsync; }
+  - |
+    fn bad_async_free() { let _ = cuMemFreeAsync; }
+  - |
+    fn bad_pool() { let _ = cuMemPoolCreate; }
+  - |
+    fn bad_managed() { let _ = cuMemAllocManaged; }
+  - |
+    fn bad_pitch() { let _ = cuMemAllocPitch_v2; }
+  - |
+    fn bad_rt_malloc() { let _ = cudaMalloc; }
+  - |
+    fn bad_rt_async() { let _ = cudaMallocAsync; }
+  - |
+    fn bad_rt_host() { let _ = cudaHostAlloc; }
+  - |
+    fn bad_rt_free() { let _ = cudaFree; }
+  - |
+    fn bad_dlsym_str() { let _ = "cuMemAllocAsync"; }
+  - |
+    fn bad_dlsym_raw() { let _ = r"cudaMallocHost"; }
