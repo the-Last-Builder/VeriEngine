@@ -5062,4 +5062,81 @@ mod tests {
             "missing TMA state alignment diagnostic:\n{tma_err}"
         );
     }
+
+    #[test]
+    fn fp8_e8m0_weight_buffer_and_tma_verify_cleanly() {
+        assert_eq!(DType::FP8E8M0.element_bits(), 8);
+        assert_eq!(DType::FP8E8M0.scalar_bytes(), Some(1));
+        assert_eq!(DType::FP8E8M0.max_int_value(), None);
+        assert_eq!(DType::FP8E8M0.bytes_for_elements(32), Some(32));
+
+        let mut g = valid_multi_lane_graph();
+        g.buffers.insert(
+            "w_scale_e8m0".to_owned(),
+            BufferDecl {
+                kind: BufferKind::Weight {
+                    bind: Some(WeightBind::Tensor {
+                        source_name: "layer.scale.e8m0".to_owned(),
+                        shard: None,
+                    }),
+                },
+                dtype: DType::FP8E8M0,
+                size_bytes: ScalarExpr::constant(256),
+                export: false,
+            },
+        );
+        g.ops.insert(
+            "consume_e8m0".to_owned(),
+            OpDecl {
+                params: vec![OpParam {
+                    name: "scale".to_owned(),
+                    kind: ParamKind::Buffer {
+                        dtype: DType::FP8E8M0,
+                    },
+                    access: ParamAccess::In,
+                }],
+                implementation: OpImpl {
+                    scratch: BTreeMap::new(),
+                    launches: vec![LaunchDecl {
+                        target: LaunchTarget::Kernel {
+                            module: "mod_core".to_owned(),
+                            entry: "consume_scale_e8m0".to_owned(),
+                        },
+                        grid: [
+                            ScalarExpr::constant(1),
+                            ScalarExpr::constant(1),
+                            ScalarExpr::constant(1),
+                        ],
+                        block: [32, 1, 1],
+                        shared_mem: ScalarExpr::constant(0),
+                        cluster: None,
+                        pdl: false,
+                        when: None,
+                        args: vec![LaunchArg::TensorMap(TensorMapDecl {
+                            base: TensorMapBase::Param("scale".to_owned()),
+                            dtype: DType::FP8E8M0,
+                            dims: vec![16, 16],
+                            strides: vec![16],
+                            box_dims: vec![16, 16],
+                            swizzle: SwizzleMode::None,
+                        })],
+                    }],
+                },
+            },
+        );
+        g.programs.get_mut("forward").unwrap().calls.push(CallDecl {
+            op: "consume_e8m0".to_owned(),
+            args: BTreeMap::from([(
+                "scale".to_owned(),
+                CallArg::Buffer {
+                    name: "w_scale_e8m0".to_owned(),
+                    byte_offset: ScalarExpr::constant(0),
+                },
+            )]),
+            lane: 0,
+            after: vec![1],
+        });
+
+        verify(g).expect("FP8E8M0 weight buffer and TMA descriptor must verify");
+    }
 }

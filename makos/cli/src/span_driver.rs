@@ -15,7 +15,9 @@ use makos_verify::{ResourceId, SpanDiffSide, VerifyError};
 use serde::{Deserialize, Serialize};
 
 use crate::ModelRuntimeBundle;
-use crate::driver::{map_cuda_err, map_pool_err, pack_page_tables};
+use crate::driver::{
+    map_cuda_err, map_pool_err, pack_page_tables, validate_dispatch_graph_name, verify_to_cuda_err,
+};
 
 /// Load-over resource reuse invariants verified during A→B swap.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,6 +239,8 @@ impl<'a> GpuSpanDiffSide<'a> {
 
                 let mut staged = StepInputs::default();
                 let dispatch = bundle.package.plan_step(&target_batch, &mut staged);
+                validate_dispatch_graph_name(&bundle.default_graph_name, &dispatch)
+                    .map_err(verify_to_cuda_err)?;
                 let dispatched_program = dispatch.program_name;
 
                 let mut active_pages = BTreeMap::new();
@@ -508,6 +512,7 @@ fn run_warmup_step(
 ) -> Result<(), VerifyError> {
     let mut staged = StepInputs::default();
     let dispatch = bundle.package.plan_step(batch, &mut staged);
+    validate_dispatch_graph_name(&bundle.default_graph_name, &dispatch)?;
     for (buf_name, payload) in &staged.buffers {
         engine
             .write_input(buf_name, payload)

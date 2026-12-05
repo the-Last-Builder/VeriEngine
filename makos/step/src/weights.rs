@@ -405,7 +405,7 @@ impl HostTensors for SafetensorsDir {
             SafetensorDType::Unsupported { raw, .. } => {
                 return Err(Diagnostic::weight_artifact(
                     name,
-                    "supported bound safetensors dtype (F32/F16/BF16/F8_E4M3/F8_E5M2/I8/I32/I64/U8/U16/U32/U64)",
+                    "supported bound safetensors dtype (F32/F16/BF16/F8_E4M3/F8_E5M2/F8_E8M0/I8/I32/I64/U8/U16/U32/U64)",
                     raw,
                     "bound weight tensor uses an unsupported safetensors dtype",
                 ));
@@ -655,6 +655,7 @@ fn parse_safetensors_dtype(raw: &str, tensor_name: &str) -> Result<SafetensorDTy
         "BF16" => Ok(SafetensorDType::Supported(DType::BF16)),
         "F8_E4M3" => Ok(SafetensorDType::Supported(DType::FP8E4M3)),
         "F8_E5M2" => Ok(SafetensorDType::Supported(DType::FP8E5M2)),
+        "F8_E8M0" => Ok(SafetensorDType::Supported(DType::FP8E8M0)),
         "I8" => Ok(SafetensorDType::Supported(DType::I8)),
         "I32" => Ok(SafetensorDType::Supported(DType::I32)),
         "I64" => Ok(SafetensorDType::Supported(DType::I64)),
@@ -662,10 +663,10 @@ fn parse_safetensors_dtype(raw: &str, tensor_name: &str) -> Result<SafetensorDTy
         "U16" => Ok(SafetensorDType::Supported(DType::U16)),
         "U32" => Ok(SafetensorDType::Supported(DType::U32)),
         "U64" => Ok(SafetensorDType::Supported(DType::U64)),
-        // Valid standard safetensors dtypes allowed in checkpoints (e.g. auxiliary masks,
-        // metadata tensors, or blockwise scale tensors) without breaking `SafetensorsDir::open`;
-        // rejected lazily if bound to an incompatible buffer.
-        "BOOL" | "F8_E8M0" => Ok(SafetensorDType::Unsupported {
+        // Valid standard safetensors dtypes allowed in checkpoints (e.g. auxiliary masks or
+        // metadata tensors) without breaking `SafetensorsDir::open`; rejected lazily if bound
+        // to an incompatible buffer.
+        "BOOL" => Ok(SafetensorDType::Unsupported {
             raw: raw.to_owned(),
             byte_width: 1,
         }),
@@ -693,6 +694,7 @@ fn dtype_to_safetensors_str(dtype: DType) -> Result<&'static str, Diagnostic> {
         DType::BF16 => Ok("BF16"),
         DType::FP8E4M3 => Ok("F8_E4M3"),
         DType::FP8E5M2 => Ok("F8_E5M2"),
+        DType::FP8E8M0 => Ok("F8_E8M0"),
         DType::I8 => Ok("I8"),
         DType::I32 => Ok("I32"),
         DType::I64 => Ok("I64"),
@@ -1919,22 +1921,70 @@ mod tests {
             ErrorCategory::CallerApi
         );
 
-        // F8_E8M0 and C64 auxiliary tensors open cleanly and fail lazily only if bound.
+        // F8_E8M0 block scales bind natively via WeightBind and round-trip through
+        // write_safetensors; BOOL and C64 auxiliary tensors open cleanly and fail lazily only if
+        // bound.
         let dir = temp_safetensors_dir("aux_e8m0");
         let st_path = dir.join("model.safetensors");
+        let e8m0_vals: [u8; 4] = [0x7f, 0x80, 0x81, 0x7e];
         let header = serde_json::json!({
-            "scale.e8m0": { "dtype": "F8_E8M0", "shape": [4], "data_offsets": [0, 4] },
-            "aux.c64": { "dtype": "C64", "shape": [1], "data_offsets": [4, 12] }
+            "scale.e8m0": { "dtype": "F8_E8M0", "shape": [2, 2], "data_offsets": [0, 4] },
+            "aux.bool": { "dtype": "BOOL", "shape": [2], "data_offsets": [4, 6] },
+            "aux.c64": { "dtype": "C64", "shape": [1], "data_offsets": [6, 14] }
         });
         let header_bytes = serde_json::to_vec(&header).unwrap();
         let mut raw = Vec::new();
         raw.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
         raw.extend_from_slice(&header_bytes);
-        raw.extend_from_slice(&[0u8; 12]);
+        raw.extend_from_slice(&e8m0_vals);
+        raw.extend_from_slice(&[1u8, 0u8]);
+        raw.extend_from_slice(&[0u8; 8]);
         fs::write(&st_path, raw).unwrap();
-        let store = SafetensorsDir::open(&st_path).expect("F8_E8M0/C64 checkpoint must open");
+        let store = SafetensorsDir::open(&st_path).expect("F8_E8M0/BOOL/C64 checkpoint must open");
+        let e8m0_meta = store
+            .meta("scale.e8m0")
+            .expect("F8_E8M0 must be bindable as DType::FP8E8M0");
+        assert_eq!(e8m0_meta.dtype, DType::FP8E8M0);
+        assert_eq!(e8m0_meta.shape, vec![2, 2]);
+        assert_eq!(e8m0_meta.byte_len, 4);
+        let e8m0_bind = WeightBind::Tensor {
+            source_name: "scale.e8m0".to_owned(),
+            shard: None,
+        };
+        let e8m0_plan = resolve_weight_bind(
+            "w_scale_e8m0",
+            &e8m0_bind,
+            DType::FP8E8M0,
+            4,
+            &store,
+            &RankAssignment::single_gpu(),
+        )
+        .expect("WeightBind must resolve F8_E8M0 tensor");
+        let mut read_back = vec![0u8; 4];
+        materialize_plan_to_host(&e8m0_plan, &store, &mut read_back).unwrap();
+        assert_eq!(read_back, e8m0_vals);
+
+        let rt_path = dir.join("roundtrip_e8m0.safetensors");
+        let mut rt_tensors = BTreeMap::new();
+        rt_tensors.insert(
+            "scale.e8m0".to_owned(),
+            (DType::FP8E8M0, vec![2, 2], e8m0_vals.to_vec()),
+        );
+        write_safetensors(&rt_path, &rt_tensors).unwrap();
+        let rt_store = SafetensorsDir::open(&rt_path).unwrap();
+        assert_eq!(rt_store.meta("scale.e8m0").unwrap().dtype, DType::FP8E8M0);
+        let mut rt_bytes = vec![0u8; 4];
+        rt_store
+            .read_into_host("scale.e8m0", 0, &mut rt_bytes)
+            .unwrap();
+        assert_eq!(rt_bytes, e8m0_vals);
+
         assert_eq!(
-            store.meta("scale.e8m0").unwrap_err().category,
+            store.meta("aux.bool").unwrap_err().category,
+            ErrorCategory::WeightArtifact
+        );
+        assert_eq!(
+            store.meta("aux.c64").unwrap_err().category,
             ErrorCategory::WeightArtifact
         );
         let _ = fs::remove_dir_all(&dir);

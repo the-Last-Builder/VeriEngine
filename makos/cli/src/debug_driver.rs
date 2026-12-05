@@ -12,7 +12,8 @@ use makos_cuda::{CudaError, ResidentCacheConfig};
 use makos_verify::VerifyError;
 
 use crate::driver::{
-    CallTensorDump, GpuModelSide, bytes_to_f32_vec, map_cuda_err, verify_to_cuda_err,
+    CallTensorDump, GpuModelSide, bytes_to_f32_vec, map_cuda_err, validate_dispatch_graph_name,
+    verify_to_cuda_err,
 };
 
 impl GpuModelSide<'_> {
@@ -53,6 +54,8 @@ impl GpuModelSide<'_> {
                 let batch = self.build_single_prompt_batch(&lease, prompt, 0);
                 let mut staged = StepInputs::default();
                 let dispatch = self.bundle.package.plan_step(&batch, &mut staged);
+                validate_dispatch_graph_name(&self.bundle.default_graph_name, &dispatch)
+                    .map_err(verify_to_cuda_err)?;
 
                 self.engine.zero_workspaces()?;
                 for (buf_name, payload) in &staged.buffers {

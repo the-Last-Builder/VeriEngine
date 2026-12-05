@@ -164,6 +164,7 @@ pub enum DType {
     BF16,
     FP8E4M3,
     FP8E5M2,
+    FP8E8M0,
     FP4E2M1,
     I8,
     I32,
@@ -179,7 +180,7 @@ impl DType {
     pub const fn element_bits(self) -> u64 {
         match self {
             DType::FP4E2M1 => 4,
-            DType::FP8E4M3 | DType::FP8E5M2 | DType::I8 | DType::U8 => 8,
+            DType::FP8E4M3 | DType::FP8E5M2 | DType::FP8E8M0 | DType::I8 | DType::U8 => 8,
             DType::F16 | DType::BF16 | DType::U16 => 16,
             DType::F32 | DType::I32 | DType::U32 => 32,
             DType::I64 | DType::U64 => 64,
@@ -211,6 +212,7 @@ impl DType {
             | DType::BF16
             | DType::FP8E4M3
             | DType::FP8E5M2
+            | DType::FP8E8M0
             | DType::FP4E2M1 => None,
         }
     }

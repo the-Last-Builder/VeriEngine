@@ -266,7 +266,7 @@ pub fn dtype_to_cuda_data_type(dtype: DType) -> Result<c_int, CudaError> {
 /// Maps `DType` to `CUtensorMapDataType` for `cuTensorMapEncodeTiled`.
 pub fn dtype_to_tma_data_type(dtype: DType) -> Result<c_uint, CudaError> {
     match dtype {
-        DType::U8 | DType::I8 | DType::FP8E4M3 | DType::FP8E5M2 => {
+        DType::U8 | DType::I8 | DType::FP8E4M3 | DType::FP8E5M2 | DType::FP8E8M0 => {
             Ok(CU_TENSOR_MAP_DATA_TYPE_UINT8)
         }
         DType::U16 => Ok(CU_TENSOR_MAP_DATA_TYPE_UINT16),
@@ -1083,5 +1083,19 @@ mod tests {
         let prop = CUmemAllocationProp::pinned_device_vmm(0, true);
         assert_eq!(prop.allocFlags.gpuDirectRDMACapable, 1);
         assert_eq!(prop.allocFlags.compressionType, 0);
+    }
+
+    #[test]
+    fn fp8_e8m0_maps_to_uint8_tma_and_rejects_cublaslt_gemm() {
+        assert_eq!(
+            dtype_to_tma_data_type(DType::FP8E8M0).unwrap(),
+            CU_TENSOR_MAP_DATA_TYPE_UINT8
+        );
+        assert_eq!(
+            dtype_to_cuda_data_type(DType::FP8E8M0)
+                .unwrap_err()
+                .category,
+            makos_step::ErrorCategory::Verify
+        );
     }
 }

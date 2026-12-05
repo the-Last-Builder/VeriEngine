@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use makos_contract::{ProjectedDriver, StepBatch, StepInputs};
+use makos_contract::{ProjectedDriver, StepBatch, StepDispatch, StepInputs};
 use makos_cuda::{
     CudaContext, CudaError, Engine, EngineConfig, RankAssignment, ResidentCacheConfig,
     ResidentCacheSession, SafetensorsDir, StatePoolCapacity,
@@ -861,6 +861,7 @@ impl<'a> GpuModelSide<'a> {
     fn exec_batch_logits(&mut self, batch: &StepBatch) -> Result<Vec<Vec<f32>>, VerifyError> {
         let mut staged = StepInputs::default();
         let dispatch = self.bundle.package.plan_step(batch, &mut staged);
+        validate_dispatch_graph_name(&self.bundle.default_graph_name, &dispatch)?;
         for (buf_name, payload) in &staged.buffers {
             self.engine
                 .stage_input(buf_name, payload)
@@ -1620,6 +1621,21 @@ fn probe_cached_prefix(
     Ok((final_pages, final_slot_keys))
 }
 
+pub(crate) fn validate_dispatch_graph_name(
+    expected_graph: &str,
+    dispatch: &StepDispatch,
+) -> Result<(), VerifyError> {
+    if dispatch.graph_name != expected_graph {
+        return Err(VerifyError::caller_api(
+            "StepDispatch.graph_name",
+            expected_graph,
+            &dispatch.graph_name,
+            "dispatched graph does not match the loaded StepGraph; declare step variants as distinct Step programs inside one graph",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn map_cuda_err(err: CudaError) -> VerifyError {
     VerifyError::new(
         err.category,
@@ -1730,5 +1746,23 @@ mod tests {
         );
         assert!(bytes_to_f32_vec(&[0u8; 3], DType::F16).is_err());
         assert!(bytes_to_f32_vec(&[0u8; 4], DType::U32).is_err());
+    }
+
+    #[test]
+    fn validate_dispatch_graph_name_accepts_match_and_rejects_mismatch() {
+        let matching = StepDispatch {
+            graph_name: "main_graph".to_owned(),
+            program_name: "step_loops_3".to_owned(),
+        };
+        assert!(validate_dispatch_graph_name("main_graph", &matching).is_ok());
+
+        let mismatched = StepDispatch {
+            graph_name: "other_graph".to_owned(),
+            program_name: "step_loops_3".to_owned(),
+        };
+        let err = validate_dispatch_graph_name("main_graph", &mismatched).unwrap_err();
+        assert_eq!(err.category, makos_step::ErrorCategory::CallerApi);
+        assert_eq!(err.expected, "main_graph");
+        assert_eq!(err.actual, "other_graph");
     }
 }
