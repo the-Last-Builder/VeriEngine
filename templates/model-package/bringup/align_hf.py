@@ -54,7 +54,7 @@ def find_last_decoder_layer(model: torch.nn.Module) -> torch.nn.Module | None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Align standalone makos model package vs HF PyTorch Eager GPU")
     parser.add_argument("--model-dir", required=True, help="Local HF model directory containing config.json + safetensors")
-    parser.add_argument("--cli-bin", required=True, help="Path to compiled standalone model package CLI binary")
+    parser.add_argument("--makos-bin", required=True, help="Path to compiled standalone `makos` CLI binary")
     parser.add_argument("--prompt-tokens", default="", help="Optional comma-separated token IDs (overrides --prompt)")
     parser.add_argument(
         "--prompt",
@@ -123,7 +123,7 @@ def main() -> int:
         logits_bin = tmp / "makos_logits.f32.bin"
         dump_dir = tmp / "calls"
         cmd = [
-            args.cli_bin,
+            args.makos_bin,
             *args.extra_cli_arg,
             "--eager",
             "run",

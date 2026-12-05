@@ -22,7 +22,7 @@ use crate::span_driver::GpuSpanDiffSide;
 /// Top-level CLI arguments accepted by standalone `makos` model package binaries.
 #[derive(Clone, Debug, Parser)]
 #[command(
-    name = "makos-cli",
+    name = "makos",
     about = "Model-agnostic makos inference & verification CLI"
 )]
 pub struct CliArgs {
@@ -55,7 +55,7 @@ pub enum CliCommand {
     Diff(DiffArgs),
 }
 
-/// Arguments for `makos-cli run`.
+/// Arguments for `makos run`.
 #[derive(Clone, Debug, Args)]
 pub struct RunArgs {
     /// Plain text prompt (encoded via the model package tokenizer).
@@ -127,7 +127,7 @@ pub struct RunArgs {
     pub evict_gpu_between_turns: bool,
 }
 
-/// Arguments for `makos-cli record`.
+/// Arguments for `makos record`.
 #[derive(Clone, Debug, Args)]
 pub struct RecordArgs {
     /// Built-in pinned corpus tier (`smoke` = 16, `standard` = 96, or `custom`).
@@ -171,7 +171,7 @@ pub struct RecordArgs {
     pub graph: Option<PathBuf>,
 }
 
-/// Arguments for `makos-cli test`.
+/// Arguments for `makos test`.
 #[derive(Clone, Debug, Args)]
 pub struct TestArgs {
     /// Path to frozen reference `e2e-logits` Parquet baseline.
@@ -203,7 +203,7 @@ pub struct TestArgs {
     pub batch_invariant: bool,
 }
 
-/// Arguments for `makos-cli diff`.
+/// Arguments for `makos diff`.
 #[derive(Clone, Debug, Args)]
 pub struct DiffArgs {
     /// Optional serialized reference `StepGraph` A JSON (defaults to model package reference graph).
@@ -395,7 +395,7 @@ fn exec_run(
         }
     }
 
-    eprintln!("[makos-cli] loading model engine (eager={eager})...");
+    eprintln!("[makos] loading model engine (eager={eager})...");
     let load_t0 = Instant::now();
     let mut side = GpuModelSide::load(bundle, Some(verified), eager)?;
     let load_ms = load_t0.elapsed().as_millis() as u64;
@@ -543,7 +543,7 @@ fn exec_record(
     }
 
     eprintln!(
-        "[makos-cli] recording baseline: tier={} entries={} out={}",
+        "[makos] recording baseline: tier={} entries={} out={}",
         corpus.tier.as_str(),
         corpus.entries.len(),
         args.out.display()
@@ -580,7 +580,7 @@ fn exec_record(
     let zero_noise_warning = outcome.noise_mean == 0.0 && args.batch_size != args.noise_batch_size;
     if zero_noise_warning {
         eprintln!(
-            "[makos-cli] warning: self-calibrated noise_mean is 0.0 across batch_size={} vs noise_batch_size={}; non-batch-invariant candidates will have a zero KL threshold",
+            "[makos] warning: self-calibrated noise_mean is 0.0 across batch_size={} vs noise_batch_size={}; non-batch-invariant candidates will have a zero KL threshold",
             args.batch_size, args.noise_batch_size
         );
     }
@@ -647,7 +647,7 @@ fn exec_test(
         resolve_graph_override(bundle, args.graph.as_deref(), args.candidate.as_deref())?;
 
     eprintln!(
-        "[makos-cli] testing candidate against {} ({} conversations, eager={eager})...",
+        "[makos] testing candidate against {} ({} conversations, eager={eager})...",
         args.baseline.display(),
         baseline.rows.len()
     );
@@ -775,7 +775,7 @@ fn exec_diff(
     };
 
     eprintln!(
-        "[makos-cli] running 64B write-set Span diff on program `{}` (prompt_len={}, step_index={})...",
+        "[makos] running 64B write-set Span diff on program `{}` (prompt_len={}, step_index={})...",
         program,
         prompt_tokens.len(),
         args.step_index
@@ -1102,8 +1102,13 @@ mod tests {
         assert!(parse_u32_csv("  ").is_err());
         assert_eq!(parse_usize_csv("0, 14, 28").unwrap(), vec![0, 14, 28]);
 
+        assert_eq!(
+            <CliArgs as clap::CommandFactory>::command().get_name(),
+            "makos"
+        );
+
         let parsed = CliArgs::try_parse_from([
-            "makos-cli",
+            "makos",
             "--json",
             "--eager",
             "test",
@@ -1124,7 +1129,7 @@ mod tests {
             _ => panic!("expected Test subcommand"),
         }
 
-        let rec = CliArgs::try_parse_from(["makos-cli", "record", "--out", "out.parquet"]).unwrap();
+        let rec = CliArgs::try_parse_from(["makos", "record", "--out", "out.parquet"]).unwrap();
         match rec.command {
             CliCommand::Record(r) => {
                 assert_eq!(r.batch_size, 4);

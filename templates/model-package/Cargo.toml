@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 description = "Standalone model package template with a 2-layer exact-oracle Toy reference model (Paged KV + PerSeq recurrent state)."
 
+[[bin]]
+name = "makos"
+path = "src/main.rs"
+
 [dependencies]
 makos-cli = { path = "../../makos/cli" }
 makos-contract = { path = "../../makos/contract" }
