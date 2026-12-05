@@ -1,7 +1,7 @@
 //! Self-calibrated `e2e-logits` recording, KL / SE / flip-regret scoring, and
 //! strict bit-identical `batch_invariant` verification.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -10,7 +10,7 @@ use crate::error::VerifyError;
 use crate::report::{CommandReport, FactLine, Verdict};
 use crate::side::{LogitsSide, RecordSampling, TeacherForceItem, TeacherForceStep, TopKStep};
 
-const TAIL_MASS_EPS: f64 = 1e-15;
+const TAIL_MASS_EPS: f64 = 1e-6;
 const CAND_TAIL_FLOOR: f64 = 1e-30;
 const TOP_WORST_FLIPS_LIMIT: usize = 10;
 
@@ -44,123 +44,102 @@ pub struct LogitsBaseline {
 }
 
 impl LogitsBaseline {
-    /// Validates all structural and numerical invariants of this baseline in a single pass.
+    /// Validates all structural and numerical invariants of this baseline in a single pass,
+    /// collecting all violations rather than stopping at the first error.
     pub fn validate(&self) -> Result<(), VerifyError> {
+        let mut errors: Vec<String> = Vec::new();
         if self.meta.top_k == 0 {
-            return Err(VerifyError::verify(
-                "baseline.meta.top_k",
-                "top_k >= 1",
-                "0",
-                "baseline top_k must be positive",
-            ));
+            errors.push("baseline.meta.top_k: expected >= 1, got 0".to_owned());
         }
         if self.meta.vocab_size == 0 {
-            return Err(VerifyError::verify(
-                "baseline.meta.vocab_size",
-                "vocab_size >= 1",
-                "0",
-                "baseline vocab_size must be positive",
-            ));
+            errors.push("baseline.meta.vocab_size: expected >= 1, got 0".to_owned());
         }
         if self.rows.is_empty() {
-            return Err(VerifyError::verify(
-                "baseline.rows",
-                "at least 1 conversation row",
-                "0 rows",
-                "baseline contains no recorded conversations",
-            ));
+            errors.push("baseline.rows: expected >= 1 conversation row, got 0".to_owned());
         }
         let expected_k = self.meta.top_k.min(self.meta.vocab_size);
         for (idx, row) in self.rows.iter().enumerate() {
             if row.source.trim().is_empty() {
-                return Err(VerifyError::verify(
-                    format!("baseline.rows[{idx}].source"),
-                    "non-empty source key",
-                    "empty string",
-                    "baseline row source key must not be empty",
-                ));
+                errors.push(format!("baseline.rows[{idx}].source: must not be empty"));
             }
             if row.prompt.is_empty() {
-                return Err(VerifyError::verify(
-                    format!("baseline.rows[{idx}].prompt"),
-                    "at least 1 prompt token",
-                    "0 tokens",
-                    "baseline row prompt must not be empty",
-                ));
+                errors.push(format!("baseline.rows[{idx}].prompt: must not be empty"));
             }
             if row.output.is_empty() {
-                return Err(VerifyError::verify(
-                    format!("baseline.rows[{idx}].output"),
-                    "at least 1 output token",
-                    "0 tokens",
-                    "baseline row output must not be empty",
-                ));
+                errors.push(format!("baseline.rows[{idx}].output: must not be empty"));
             }
             let steps = row.output.len();
             if row.top_ids.len() != steps || row.top_logprobs.len() != steps {
-                return Err(VerifyError::verify(
-                    format!("baseline.rows[{idx}]"),
-                    format!("top_ids.len() == top_logprobs.len() == output.len() ({steps})"),
-                    format!(
-                        "top_ids={}, top_logprobs={}",
-                        row.top_ids.len(),
-                        row.top_logprobs.len()
-                    ),
-                    "baseline row step counts do not match output length",
+                errors.push(format!(
+                    "baseline.rows[{idx}]: expected top_ids/top_logprobs len == output.len() ({steps}), got ids={}, logprobs={}",
+                    row.top_ids.len(),
+                    row.top_logprobs.len()
                 ));
             }
             if let Some(ref noise) = row.noise {
                 if noise.len() != steps {
-                    return Err(VerifyError::verify(
-                        format!("baseline.rows[{idx}].noise"),
-                        format!("len == {steps}"),
-                        noise.len().to_string(),
-                        "baseline row noise length does not match output length",
+                    errors.push(format!(
+                        "baseline.rows[{idx}].noise: expected len == {steps}, got {}",
+                        noise.len()
                     ));
                 }
                 for (s, &n) in noise.iter().enumerate() {
                     if !n.is_finite() || n < 0.0 {
-                        return Err(VerifyError::verify(
-                            format!("baseline.rows[{idx}].noise[{s}]"),
-                            "finite non-negative KL noise",
-                            n.to_string(),
-                            "baseline noise contains invalid value",
+                        errors.push(format!(
+                            "baseline.rows[{idx}].noise[{s}]: expected finite >= 0, got {n}"
                         ));
                     }
                 }
             }
-            for s in 0..steps {
+            let check_steps = steps.min(row.top_ids.len()).min(row.top_logprobs.len());
+            for s in 0..check_steps {
                 if row.top_ids[s].len() != expected_k || row.top_logprobs[s].len() != expected_k {
-                    return Err(VerifyError::verify(
-                        format!("baseline.rows[{idx}].step[{s}]"),
-                        format!("{expected_k} top-k entries"),
-                        format!(
-                            "ids={}, logprobs={}",
-                            row.top_ids[s].len(),
-                            row.top_logprobs[s].len()
-                        ),
-                        "baseline step top-k width mismatch",
+                    errors.push(format!(
+                        "baseline.rows[{idx}].step[{s}]: expected {expected_k} top-k entries, got ids={}, logprobs={}",
+                        row.top_ids[s].len(),
+                        row.top_logprobs[s].len()
                     ));
                 }
+                let mut seen_ids = BTreeSet::new();
+                let mut prev_lp: Option<f32> = None;
                 for (&id, &lp) in row.top_ids[s].iter().zip(row.top_logprobs[s].iter()) {
-                    if (id as usize) >= self.meta.vocab_size {
-                        return Err(VerifyError::verify(
-                            format!("baseline.rows[{idx}].top_ids[{s}]"),
-                            format!("< vocab_size ({})", self.meta.vocab_size),
-                            id.to_string(),
-                            "baseline token id exceeds vocab_size",
+                    if self.meta.vocab_size > 0 && (id as usize) >= self.meta.vocab_size {
+                        errors.push(format!(
+                            "baseline.rows[{idx}].top_ids[{s}]: token id {id} >= vocab_size ({})",
+                            self.meta.vocab_size
+                        ));
+                    }
+                    if !seen_ids.insert(id) {
+                        errors.push(format!(
+                            "baseline.rows[{idx}].top_ids[{s}]: duplicate token id {id}"
                         ));
                     }
                     if !lp.is_finite() || lp > 1e-3 {
-                        return Err(VerifyError::verify(
-                            format!("baseline.rows[{idx}].top_logprobs[{s}]"),
-                            "finite log-probability <= 0",
-                            lp.to_string(),
-                            "baseline logprob is invalid",
+                        errors.push(format!(
+                            "baseline.rows[{idx}].top_logprobs[{s}]: invalid logprob {lp}"
                         ));
+                    } else if let Some(prev) = prev_lp
+                        && lp > prev + 1e-5
+                    {
+                        errors.push(format!(
+                            "baseline.rows[{idx}].top_logprobs[{s}]: logprobs not sorted descending ({prev} followed by {lp})"
+                        ));
+                    }
+                    if lp.is_finite() {
+                        prev_lp = Some(lp);
                     }
                 }
             }
+        }
+        if !errors.is_empty() {
+            let count = errors.len();
+            let preview = errors.into_iter().take(16).collect::<Vec<_>>().join("; ");
+            return Err(VerifyError::verify(
+                "baseline",
+                "0 validation errors",
+                format!("{count} validation errors"),
+                preview,
+            ));
         }
         Ok(())
     }
@@ -322,7 +301,7 @@ pub fn record_baseline(
 
     let mut rows = Vec::with_capacity(prompts.len());
     let mut all_step_noise: Vec<f64> = Vec::new();
-    let mut conv_mean_noise: Vec<f64> = Vec::with_capacity(prompts.len());
+    let mut conv_noise_clusters: Vec<(f64, usize)> = Vec::with_capacity(prompts.len());
 
     for idx in 0..prompts.len() {
         let traj = &trajectories[idx];
@@ -349,11 +328,19 @@ pub fn record_baseline(
                 ));
             }
             let (kl, _) = compute_step_kl_and_regret(&traj.steps[s], nstep)?;
+            if !kl.is_finite() {
+                return Err(VerifyError::cuda_driver(
+                    format!("record_baseline.noise_replay[{idx}].step[{s}]"),
+                    "finite KL divergence",
+                    format!("{kl}"),
+                    "reference model produced non-finite logprobs during noise self-calibration",
+                ));
+            }
             row_noise.push(kl as f32);
             all_step_noise.push(kl);
             row_sum += kl;
         }
-        conv_mean_noise.push(row_sum / (traj.steps.len() as f64));
+        conv_noise_clusters.push((row_sum, traj.steps.len()));
 
         rows.push(LogitsConversationRow {
             source: corpus.entries[idx].id.clone(),
@@ -367,7 +354,7 @@ pub fn record_baseline(
 
     let total_steps = all_step_noise.len();
     let noise_mean = mean_f64(&all_step_noise);
-    let noise_se = cluster_se(&conv_mean_noise, &all_step_noise);
+    let noise_se = ratio_cluster_se(&conv_noise_clusters, &all_step_noise);
     let noise_max = all_step_noise.iter().copied().fold(0.0f64, f64::max);
 
     let baseline = LogitsBaseline {
@@ -603,7 +590,7 @@ pub fn evaluate_e2e_logits(
 
     // Validate noise availability when running in same-precision self-calibrated mode.
     let mut all_noise: Vec<f64> = Vec::new();
-    let mut conv_noise_means: Vec<f64> = Vec::new();
+    let mut conv_noise_clusters: Vec<(f64, usize)> = Vec::new();
     let mut has_all_noise = true;
     for row in &baseline.rows {
         if let Some(ref noise) = row.noise {
@@ -613,7 +600,7 @@ pub fn evaluate_e2e_logits(
                 all_noise.push(v);
                 sum += v;
             }
-            conv_noise_means.push(sum / (noise.len() as f64));
+            conv_noise_clusters.push((sum, noise.len()));
         } else {
             has_all_noise = false;
         }
@@ -649,7 +636,7 @@ pub fn evaluate_e2e_logits(
     }
 
     let mut all_kls: Vec<f64> = Vec::new();
-    let mut conv_mean_kls: Vec<f64> = Vec::with_capacity(baseline.rows.len());
+    let mut conv_kl_clusters: Vec<(f64, usize)> = Vec::with_capacity(baseline.rows.len());
     let mut non_finite_steps = 0usize;
     let mut flips: Vec<FlipRecord> = Vec::new();
 
@@ -681,6 +668,10 @@ pub fn evaluate_e2e_logits(
                 continue;
             }
             let (kl, flip_opt) = compute_step_kl_and_regret(&base_step, cand_step)?;
+            if !kl.is_finite() {
+                non_finite_steps += 1;
+                continue;
+            }
             all_kls.push(kl);
             row_kl_sum += kl;
             row_finite_steps += 1;
@@ -720,7 +711,7 @@ pub fn evaluate_e2e_logits(
         }
 
         if row_finite_steps > 0 {
-            conv_mean_kls.push(row_kl_sum / (row_finite_steps as f64));
+            conv_kl_clusters.push((row_kl_sum, row_finite_steps));
         }
     }
 
@@ -730,21 +721,25 @@ pub fn evaluate_e2e_logits(
     } else {
         mean_f64(&all_kls)
     };
-    let candidate_se = cluster_se(&conv_mean_kls, &all_kls);
+    let candidate_se = ratio_cluster_se(&conv_kl_clusters, &all_kls);
     let p95_kl = percentile_f64(&all_kls, 0.95);
     let max_kl = all_kls.iter().copied().fold(0.0f64, f64::max);
 
     let (baseline_noise_mean, baseline_noise_se) = if has_all_noise {
         (
             Some(mean_f64(&all_noise)),
-            Some(cluster_se(&conv_noise_means, &all_noise)),
+            Some(ratio_cluster_se(&conv_noise_clusters, &all_noise)),
         )
     } else {
         (None, None)
     };
 
+    // Under H0 (equivalent same-precision candidate), candidate SE is at most baseline noise SE.
+    // Clamping candidate SE at `noise_se_val` prevents a candidate with localized high-KL
+    // regressions from inflating its own pass threshold.
     let noise_se_val = baseline_noise_se.unwrap_or(0.0);
-    let combined_se = (candidate_se * candidate_se + noise_se_val * noise_se_val).sqrt();
+    let capped_cand_se = candidate_se.min(noise_se_val);
+    let combined_se = (capped_cand_se * capped_cand_se + noise_se_val * noise_se_val).sqrt();
     let threshold_kl = match config.kl_budget {
         Some(budget) => budget,
         None => baseline_noise_mean.unwrap_or(0.0) + 3.0 * combined_se,
@@ -840,10 +835,15 @@ pub struct BatchInvariantReport {
     pub mismatch_elements_reversed: usize,
     pub max_abs_diff_mixed: f32,
     pub max_abs_diff_reversed: f32,
+    pub step_mismatch_elements_mixed: usize,
+    pub step_mismatch_elements_reversed: usize,
+    pub step_max_abs_diff_mixed: f32,
+    pub step_max_abs_diff_reversed: f32,
 }
 
 /// Verifies that raw `f32` logits are strictly bit-identical (`to_bits()` equality, `noise == 0`)
-/// across `bs = 1`, `bs = mixed_batch_size`, and reversed-order `bs = mixed_batch_size`.
+/// across `bs = 1`, `bs = mixed_batch_size`, and reversed-order `bs = mixed_batch_size` on both
+/// multi-token prompt ingestion and single-token autoregressive step paths.
 pub fn evaluate_batch_invariant(
     side: &mut dyn LogitsSide,
     prompts: &[&[u32]],
@@ -858,7 +858,32 @@ pub fn evaluate_batch_invariant(
         ));
     }
     let count = prompts.len().min(config.max_prompts.max(2));
-    let slice = &prompts[..count];
+    // Stratify selection across prompt lengths (shortest through longest) and interleave short
+    // and long prompts so every `mixed_batch_size` window exercises variable-length mixing.
+    let mut by_len: Vec<usize> = (0..prompts.len()).collect();
+    by_len.sort_by_key(|&i| (prompts[i].len(), i));
+    let sampled: Vec<&[u32]> = if count == prompts.len() {
+        by_len.iter().map(|&i| prompts[i]).collect()
+    } else {
+        (0..count)
+            .map(|k| {
+                let pos = k * (by_len.len() - 1) / (count - 1);
+                prompts[by_len[pos]]
+            })
+            .collect()
+    };
+    let mut selected: Vec<&[u32]> = Vec::with_capacity(count);
+    let mut lo = 0usize;
+    let mut hi = sampled.len();
+    while lo < hi {
+        selected.push(sampled[lo]);
+        lo += 1;
+        if lo < hi {
+            hi -= 1;
+            selected.push(sampled[hi]);
+        }
+    }
+    let slice = selected.as_slice();
     let mixed_bs = config.mixed_batch_size.max(2).min(count);
 
     let bs1_logits = side.eval_raw_logits_batch(slice, 1)?;
@@ -886,7 +911,44 @@ pub fn evaluate_batch_invariant(
     let (mismatch_elements_reversed, max_abs_diff_reversed) =
         compare_raw_logits_exact(&bs1_logits, &rev_logits)?;
 
-    let verdict = if mismatch_elements_mixed == 0 && mismatch_elements_reversed == 0 {
+    let step_items: Vec<(&[u32], u32)> = slice
+        .iter()
+        .zip(bs1_logits.iter())
+        .map(|(&p, logits)| (p, argmax_token_id(logits)))
+        .collect();
+    let step_bs1_logits = side.eval_step_raw_logits_batch(&step_items, 1)?;
+    let step_mixed_logits = side.eval_step_raw_logits_batch(&step_items, mixed_bs)?;
+    let step_rev_items: Vec<(&[u32], u32)> = step_items.iter().copied().rev().collect();
+    let mut step_rev_logits = side.eval_step_raw_logits_batch(&step_rev_items, mixed_bs)?;
+    step_rev_logits.reverse();
+
+    if step_bs1_logits.len() != count
+        || step_mixed_logits.len() != count
+        || step_rev_logits.len() != count
+    {
+        return Err(VerifyError::cuda_driver(
+            "LogitsSide::eval_step_raw_logits_batch",
+            format!("{count} logits rows"),
+            format!(
+                "bs1={}, mixed={}, rev={}",
+                step_bs1_logits.len(),
+                step_mixed_logits.len(),
+                step_rev_logits.len()
+            ),
+            "batch_invariant single-token step replay returned unexpected row count",
+        ));
+    }
+
+    let (step_mismatch_elements_mixed, step_max_abs_diff_mixed) =
+        compare_raw_logits_exact(&step_bs1_logits, &step_mixed_logits)?;
+    let (step_mismatch_elements_reversed, step_max_abs_diff_reversed) =
+        compare_raw_logits_exact(&step_bs1_logits, &step_rev_logits)?;
+
+    let verdict = if mismatch_elements_mixed == 0
+        && mismatch_elements_reversed == 0
+        && step_mismatch_elements_mixed == 0
+        && step_mismatch_elements_reversed == 0
+    {
         Verdict::Pass
     } else {
         Verdict::Fail
@@ -900,7 +962,23 @@ pub fn evaluate_batch_invariant(
         mismatch_elements_reversed,
         max_abs_diff_mixed,
         max_abs_diff_reversed,
+        step_mismatch_elements_mixed,
+        step_mismatch_elements_reversed,
+        step_max_abs_diff_mixed,
+        step_max_abs_diff_reversed,
     })
+}
+
+fn argmax_token_id(logits: &[f32]) -> u32 {
+    let mut best_id = 0u32;
+    let mut best_val = f32::NEG_INFINITY;
+    for (idx, &v) in logits.iter().enumerate() {
+        if v.is_finite() && v > best_val {
+            best_val = v;
+            best_id = idx as u32;
+        }
+    }
+    best_id
 }
 
 /// Computes exact `(K + 1)`-bucket KL divergence `KL(baseline || candidate)` in `f64` and
@@ -928,7 +1006,9 @@ pub fn compute_step_kl_and_regret(
         ));
     }
 
+    let mut all_equal = true;
     let mut base_mass = 0.0f64;
+    let mut cand_mass_f32 = 0.0f64;
     let mut kl = 0.0f64;
     for (&base_lp_f32, &cand_lp_f32) in baseline
         .top_logprobs
@@ -940,14 +1020,26 @@ pub fn compute_step_kl_and_regret(
         if !base_lp.is_finite() || !cand_lp.is_finite() {
             return Ok((f64::NAN, None));
         }
+        if base_lp_f32.to_bits() != cand_lp_f32.to_bits() {
+            all_equal = false;
+        }
         let p = base_lp.exp();
+        let q = cand_lp.exp();
         base_mass += p;
+        cand_mass_f32 += q;
         kl += p * (base_lp - cand_lp);
     }
 
     let base_tail = (1.0 - base_mass).max(0.0);
-    if base_tail > TAIL_MASS_EPS {
-        let cand_tail = (1.0 - candidate.aligned_mass).max(CAND_TAIL_FLOOR);
+    if all_equal {
+        kl = 0.0;
+    } else if base_tail > TAIL_MASS_EPS {
+        let cand_mass = if candidate.aligned_mass.is_finite() && candidate.aligned_mass > 0.0 {
+            candidate.aligned_mass
+        } else {
+            cand_mass_f32
+        };
+        let cand_tail = (1.0 - cand_mass).max(CAND_TAIL_FLOOR);
         kl += base_tail * (base_tail.ln() - cand_tail.ln());
     }
     if kl < 0.0 {
@@ -1090,12 +1182,27 @@ fn sample_se(vals: &[f64]) -> f64 {
     (var / (vals.len() as f64)).sqrt()
 }
 
-fn cluster_se(conv_means: &[f64], step_vals: &[f64]) -> f64 {
-    if conv_means.len() >= 2 {
-        sample_se(conv_means)
-    } else {
-        sample_se(step_vals)
+/// Ratio-estimator cluster standard error for the step-weighted mean `sum(S_c) / sum(L_c)`
+/// across conversations `c = 1..C`.
+fn ratio_cluster_se(conv_clusters: &[(f64, usize)], step_vals: &[f64]) -> f64 {
+    let c = conv_clusters.len();
+    if c < 2 {
+        return sample_se(step_vals);
     }
+    let total_len: f64 = conv_clusters.iter().map(|&(_, l)| l as f64).sum();
+    if total_len <= 0.0 {
+        return 0.0;
+    }
+    let grand_mean: f64 = conv_clusters.iter().map(|&(s, _)| s).sum::<f64>() / total_len;
+    let sum_sq: f64 = conv_clusters
+        .iter()
+        .map(|&(s, l)| {
+            let resid = s - grand_mean * (l as f64);
+            resid * resid
+        })
+        .sum();
+    let cf = c as f64;
+    ((cf / (cf - 1.0)) * sum_sq / (total_len * total_len)).sqrt()
 }
 
 fn percentile_f64(vals: &[f64], q: f64) -> f64 {
@@ -1247,6 +1354,21 @@ mod tests {
             Ok(prompts
                 .iter()
                 .map(|p| self.logits_for(p, batch_size))
+                .collect())
+        }
+
+        fn eval_step_raw_logits_batch(
+            &mut self,
+            items: &[(&[u32], u32)],
+            batch_size: usize,
+        ) -> Result<Vec<Vec<f32>>, VerifyError> {
+            Ok(items
+                .iter()
+                .map(|&(prefix, tok)| {
+                    let mut seq = prefix.to_vec();
+                    seq.push(tok);
+                    self.logits_for(&seq, batch_size)
+                })
                 .collect())
         }
     }
@@ -1407,7 +1529,311 @@ mod tests {
         assert_eq!(bi_pass.verdict, Verdict::Pass);
         assert_eq!(bi_pass.mismatch_elements_mixed, 0);
         assert_eq!(bi_pass.mismatch_elements_reversed, 0);
+        assert_eq!(bi_pass.step_mismatch_elements_mixed, 0);
+        assert_eq!(bi_pass.step_mismatch_elements_reversed, 0);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn identical_logits_yield_exact_zero_kl_and_localized_outlier_always_fails() {
+        // 1. Identical top-k logits must yield exact 0.0 KL even when top_k == vocab_size
+        //    or when tail mass is present.
+        let logits: Vec<f32> = (0..64).map(|i| ((i as f32) * 0.37).sin() * 4.0).collect();
+        for &k in &[10usize, 20, 64] {
+            let base = log_softmax_top_k(&logits, k).unwrap();
+            let cand = log_softmax_teacher_force(&logits, &base.top_ids, k).unwrap();
+            let (kl, flip) = compute_step_kl_and_regret(&base, &cand).unwrap();
+            assert_eq!(kl, 0.0, "identical logits must yield exact 0.0 KL (k={k})");
+            assert!(flip.is_none());
+        }
+
+        // 2. Adversarial localized corruption: corrupt 1 of 16 conversations (and 6 of 16)
+        //    with massive KL -> must NEVER inflate threshold to pass!
+        let corpus = load_builtin_corpus(CorpusTier::Smoke).unwrap();
+        let prompts: Vec<Vec<u32>> = corpus
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, _)| vec![(i % 32) as u32, ((i * 7 + 3) % 32) as u32])
+            .collect();
+        let mut ref_side = FakeLogitsSide {
+            manifest: std::iter::repeat_n('a', 64).collect(),
+            vocab_size: 64,
+            eos: vec![63],
+            batch_jitter: 0.01,
+            bug_bias: 0.0,
+            inject_nan: false,
+        };
+        let rec = record_baseline(
+            &mut ref_side,
+            &corpus,
+            &prompts,
+            &RecordConfig {
+                top_k: 20,
+                sampling: RecordSampling {
+                    temperature: 0.0,
+                    seed: 1,
+                    record_batch_size: 4,
+                    noise_batch_size: 1,
+                },
+                max_output_tokens_override: Some(8),
+            },
+        )
+        .unwrap();
+
+        struct LocalizedBugSide {
+            inner: FakeLogitsSide,
+            corrupt_first_n: usize,
+        }
+        impl LogitsSide for LocalizedBugSide {
+            fn manifest_sha256(&self) -> &str {
+                self.inner.manifest_sha256()
+            }
+            fn vocab_size(&self) -> usize {
+                self.inner.vocab_size()
+            }
+            fn eos_token_ids(&self) -> &[u32] {
+                self.inner.eos_token_ids()
+            }
+            fn generate_batch(
+                &mut self,
+                prompts: &[&[u32]],
+                max_output_tokens: &[usize],
+                sampling: &RecordSampling,
+                batch_size: usize,
+                top_k: usize,
+            ) -> Result<Vec<GeneratedTrajectory>, VerifyError> {
+                self.inner
+                    .generate_batch(prompts, max_output_tokens, sampling, batch_size, top_k)
+            }
+            fn teacher_force_batch(
+                &mut self,
+                items: &[TeacherForceItem<'_>],
+                batch_size: usize,
+                top_k: usize,
+            ) -> Result<Vec<TeacherForceResult>, VerifyError> {
+                let mut out = Vec::with_capacity(items.len());
+                for (idx, item) in items.iter().enumerate() {
+                    let mut seq = item.prompt.to_vec();
+                    let mut steps = Vec::with_capacity(item.output.len());
+                    for (s, &tok) in item.output.iter().enumerate() {
+                        let mut logits = self.inner.logits_for(&seq, batch_size);
+                        if idx < self.corrupt_first_n {
+                            logits.reverse();
+                            logits[0] += 12.0;
+                        }
+                        steps.push(log_softmax_teacher_force(
+                            &logits,
+                            &item.reference_top_ids[s],
+                            top_k,
+                        )?);
+                        seq.push(tok);
+                    }
+                    out.push(TeacherForceResult { steps });
+                }
+                Ok(out)
+            }
+            fn eval_raw_logits_batch(
+                &mut self,
+                prompts: &[&[u32]],
+                batch_size: usize,
+            ) -> Result<Vec<Vec<f32>>, VerifyError> {
+                self.inner.eval_raw_logits_batch(prompts, batch_size)
+            }
+            fn eval_step_raw_logits_batch(
+                &mut self,
+                items: &[(&[u32], u32)],
+                batch_size: usize,
+            ) -> Result<Vec<Vec<f32>>, VerifyError> {
+                self.inner.eval_step_raw_logits_batch(items, batch_size)
+            }
+        }
+
+        for &corrupt_n in &[1usize, 6] {
+            let mut buggy = LocalizedBugSide {
+                inner: FakeLogitsSide {
+                    manifest: std::iter::repeat_n('f', 64).collect(),
+                    vocab_size: 64,
+                    eos: vec![63],
+                    batch_jitter: 0.0,
+                    bug_bias: 0.0,
+                    inject_nan: false,
+                },
+                corrupt_first_n: corrupt_n,
+            };
+            let rep =
+                evaluate_e2e_logits(&mut buggy, &rec.baseline, &E2eEvalConfig::default()).unwrap();
+            assert_eq!(
+                rep.verdict,
+                Verdict::Fail,
+                "corrupting {corrupt_n}/16 conversations must FAIL (mean_kl={}, threshold={})",
+                rep.mean_kl,
+                rep.threshold_kl
+            );
+            assert!(rep.candidate_se > rep.combined_se);
+        }
+
+        // 3. Baseline::validate collects all errors in one pass (including duplicate ids & order).
+        let mut bad = rec.baseline.clone();
+        bad.rows[0].top_ids[0][1] = bad.rows[0].top_ids[0][0]; // duplicate id
+        bad.rows[0].top_logprobs[0][1] = bad.rows[0].top_logprobs[0][0] + 0.5; // non-descending
+        bad.rows[1].source.clear(); // empty source
+        let err = bad.validate().unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("duplicate token id"), "{msg}");
+        assert!(msg.contains("not sorted descending"), "{msg}");
+        assert!(msg.contains("must not be empty"), "{msg}");
+
+        // 4. Non-finite aligned_logprobs with non_finite_count == 0 must still fail cleanly.
+        struct SilentNanSide(FakeLogitsSide);
+        impl LogitsSide for SilentNanSide {
+            fn manifest_sha256(&self) -> &str {
+                self.0.manifest_sha256()
+            }
+            fn vocab_size(&self) -> usize {
+                self.0.vocab_size()
+            }
+            fn eos_token_ids(&self) -> &[u32] {
+                self.0.eos_token_ids()
+            }
+            fn generate_batch(
+                &mut self,
+                prompts: &[&[u32]],
+                max_output_tokens: &[usize],
+                sampling: &RecordSampling,
+                batch_size: usize,
+                top_k: usize,
+            ) -> Result<Vec<GeneratedTrajectory>, VerifyError> {
+                self.0
+                    .generate_batch(prompts, max_output_tokens, sampling, batch_size, top_k)
+            }
+            fn teacher_force_batch(
+                &mut self,
+                items: &[TeacherForceItem<'_>],
+                batch_size: usize,
+                top_k: usize,
+            ) -> Result<Vec<TeacherForceResult>, VerifyError> {
+                let mut res = self.0.teacher_force_batch(items, batch_size, top_k)?;
+                res[0].steps[0].aligned_logprobs[0] = f32::NAN;
+                Ok(res)
+            }
+            fn eval_raw_logits_batch(
+                &mut self,
+                prompts: &[&[u32]],
+                batch_size: usize,
+            ) -> Result<Vec<Vec<f32>>, VerifyError> {
+                self.0.eval_raw_logits_batch(prompts, batch_size)
+            }
+            fn eval_step_raw_logits_batch(
+                &mut self,
+                items: &[(&[u32], u32)],
+                batch_size: usize,
+            ) -> Result<Vec<Vec<f32>>, VerifyError> {
+                self.0.eval_step_raw_logits_batch(items, batch_size)
+            }
+        }
+        let mut silent_nan = SilentNanSide(FakeLogitsSide {
+            manifest: std::iter::repeat_n('9', 64).collect(),
+            vocab_size: 64,
+            eos: vec![63],
+            batch_jitter: 0.0,
+            bug_bias: 0.0,
+            inject_nan: false,
+        });
+        let nan_eval =
+            evaluate_e2e_logits(&mut silent_nan, &rec.baseline, &E2eEvalConfig::default()).unwrap();
+        assert_eq!(nan_eval.verdict, Verdict::Fail);
+        assert_eq!(nan_eval.non_finite_steps, 1);
+
+        // 5. evaluate_batch_invariant interleaves short+long prompts and catches single-token step drift.
+        struct StepDriftAndOrderSide {
+            inner: FakeLogitsSide,
+            seen_mixed_lens: Vec<usize>,
+        }
+        impl LogitsSide for StepDriftAndOrderSide {
+            fn manifest_sha256(&self) -> &str {
+                self.inner.manifest_sha256()
+            }
+            fn vocab_size(&self) -> usize {
+                self.inner.vocab_size()
+            }
+            fn eos_token_ids(&self) -> &[u32] {
+                self.inner.eos_token_ids()
+            }
+            fn generate_batch(
+                &mut self,
+                prompts: &[&[u32]],
+                max_output_tokens: &[usize],
+                sampling: &RecordSampling,
+                batch_size: usize,
+                top_k: usize,
+            ) -> Result<Vec<GeneratedTrajectory>, VerifyError> {
+                self.inner
+                    .generate_batch(prompts, max_output_tokens, sampling, batch_size, top_k)
+            }
+            fn teacher_force_batch(
+                &mut self,
+                items: &[TeacherForceItem<'_>],
+                batch_size: usize,
+                top_k: usize,
+            ) -> Result<Vec<TeacherForceResult>, VerifyError> {
+                self.inner.teacher_force_batch(items, batch_size, top_k)
+            }
+            fn eval_raw_logits_batch(
+                &mut self,
+                prompts: &[&[u32]],
+                batch_size: usize,
+            ) -> Result<Vec<Vec<f32>>, VerifyError> {
+                if batch_size > 1 && self.seen_mixed_lens.is_empty() {
+                    self.seen_mixed_lens = prompts.iter().map(|p| p.len()).collect();
+                }
+                self.inner.eval_raw_logits_batch(prompts, 1)
+            }
+            fn eval_step_raw_logits_batch(
+                &mut self,
+                items: &[(&[u32], u32)],
+                batch_size: usize,
+            ) -> Result<Vec<Vec<f32>>, VerifyError> {
+                let mut rows = self.inner.eval_step_raw_logits_batch(items, 1)?;
+                if batch_size > 1 {
+                    rows[0][0] += 0.25;
+                }
+                Ok(rows)
+            }
+        }
+        let varied: Vec<Vec<u32>> = [2usize, 4, 8, 12, 20, 40, 80, 160]
+            .iter()
+            .map(|&n| (0..n as u32).map(|x| x % 32).collect())
+            .collect();
+        let varied_refs: Vec<&[u32]> = varied.iter().map(Vec::as_slice).collect();
+        let mut step_drift = StepDriftAndOrderSide {
+            inner: FakeLogitsSide {
+                manifest: std::iter::repeat_n('8', 64).collect(),
+                vocab_size: 64,
+                eos: vec![63],
+                batch_jitter: 0.0,
+                bug_bias: 0.0,
+                inject_nan: false,
+            },
+            seen_mixed_lens: Vec::new(),
+        };
+        let step_rep = evaluate_batch_invariant(
+            &mut step_drift,
+            &varied_refs,
+            &BatchInvariantConfig {
+                max_prompts: 8,
+                mixed_batch_size: 4,
+            },
+        )
+        .unwrap();
+        // First mixed batch window [0..4] must contain both shortest (2) and longest (160).
+        assert_eq!(step_drift.seen_mixed_lens[0], 2);
+        assert_eq!(step_drift.seen_mixed_lens[1], 160);
+        // Prompt step passed, but single-token step drift caused overall FAIL!
+        assert_eq!(step_rep.mismatch_elements_mixed, 0);
+        assert_eq!(step_rep.mismatch_elements_reversed, 0);
+        assert!(step_rep.step_mismatch_elements_mixed > 0);
+        assert_eq!(step_rep.verdict, Verdict::Fail);
     }
 }

@@ -10,7 +10,7 @@ use makos_cuda::{
     SafetensorsDir, StatePoolCapacity, Tensors, VmmStateLayout,
 };
 use makos_pool::{KeyNamespace, Lease, Pool, PoolConfig, StateSpec, layout_fingerprint};
-use makos_step::VerifiedStepGraph;
+use makos_step::{BufferKind, VerifiedStepGraph};
 use makos_verify::{ResourceId, SpanDiffSide, VerifyError};
 use serde::{Deserialize, Serialize};
 
@@ -35,9 +35,11 @@ pub struct GpuSpanDiffSide<'a> {
     graph_a: VerifiedStepGraph,
     graph_b: VerifiedStepGraph,
     staged: StepInputs,
+    dispatched_program: String,
     active_pages: BTreeMap<String, Vec<u32>>,
     active_slots: BTreeMap<String, Vec<u32>>,
     initial_state_bytes: BTreeMap<String, Vec<u8>>,
+    initial_buffer_bytes: BTreeMap<String, Vec<u8>>,
     stats: SpanDiffLoadStats,
 }
 
@@ -126,7 +128,14 @@ impl<'a> GpuSpanDiffSide<'a> {
             .map_err(map_cuda_err)?;
 
         let resident = engine.resident_arc();
-        let (staged, active_pages, active_slots, initial_state_bytes) = resident
+        let (
+            staged,
+            dispatched_program,
+            active_pages,
+            active_slots,
+            initial_state_bytes,
+            initial_buffer_bytes,
+        ) = resident
             .with_cache_session(ResidentCacheConfig::ephemeral(), |session| {
                 let (mut lease, plan) = pool
                     .lease(session.ledger(), total_len)
@@ -226,7 +235,8 @@ impl<'a> GpuSpanDiffSide<'a> {
                 };
 
                 let mut staged = StepInputs::default();
-                let _dispatch = bundle.package.plan_step(&target_batch, &mut staged);
+                let dispatch = bundle.package.plan_step(&target_batch, &mut staged);
+                let dispatched_program = dispatch.program_name;
 
                 let mut active_pages = BTreeMap::new();
                 for (sname, tpp) in &paged_states {
@@ -263,9 +273,43 @@ impl<'a> GpuSpanDiffSide<'a> {
                             })?;
                     initial_state_bytes.insert(sname.clone(), bytes);
                 }
+
+                let mut initial_buffer_bytes = BTreeMap::new();
+                for (bname, bdecl) in &graph_a.graph().buffers {
+                    if matches!(bdecl.kind, BufferKind::Carry | BufferKind::InOut)
+                        && !staged.buffers.contains_key(bname)
+                    {
+                        let active_bytes = bdecl.size_bytes.eval(&staged.vars).map_err(|err| {
+                            CudaError::verify(
+                                format!("buffers.{bname}.size_bytes"),
+                                "evaluatable active byte count",
+                                err.clone(),
+                                err,
+                            )
+                        })?;
+                        let len = usize::try_from(active_bytes).map_err(|_| {
+                            CudaError::verify(
+                                format!("buffers.{bname}.size_bytes"),
+                                "size fitting in usize",
+                                active_bytes.to_string(),
+                                "buffer byte size overflow",
+                            )
+                        })?;
+                        let mut buf = vec![0u8; len];
+                        engine.read_buffer_debug(bname, 0, &mut buf)?;
+                        initial_buffer_bytes.insert(bname.clone(), buf);
+                    }
+                }
                 drop(lease);
                 let _ = pool.poll(session.ledger()).map_err(CudaError::from)?;
-                Ok((staged, active_pages, active_slots, initial_state_bytes))
+                Ok((
+                    staged,
+                    dispatched_program,
+                    active_pages,
+                    active_slots,
+                    initial_state_bytes,
+                    initial_buffer_bytes,
+                ))
             })
             .map_err(map_cuda_err)?;
 
@@ -276,9 +320,11 @@ impl<'a> GpuSpanDiffSide<'a> {
             graph_a,
             graph_b,
             staged,
+            dispatched_program,
             active_pages,
             active_slots,
             initial_state_bytes,
+            initial_buffer_bytes,
             stats: SpanDiffLoadStats {
                 disk_bytes_after_load_a: disk_after_a,
                 disk_bytes_read_during_swap: 0,
@@ -286,6 +332,11 @@ impl<'a> GpuSpanDiffSide<'a> {
                 state_ptrs_preserved: true,
             },
         })
+    }
+
+    /// Returns the program name dispatched by `ModelPackage::plan_step` for the target step.
+    pub fn dispatched_program(&self) -> &str {
+        &self.dispatched_program
     }
 
     /// Returns verified zero-weight-copy `load_over` statistics after differential replay.
@@ -340,6 +391,11 @@ impl SpanDiffSide for GpuSpanDiffSide<'_> {
         for (buf_name, payload) in &self.staged.buffers {
             self.engine
                 .write_input(buf_name, payload)
+                .map_err(map_cuda_err)?;
+        }
+        for (buf_name, init_bytes) in &self.initial_buffer_bytes {
+            self.engine
+                .write_buffer_debug(buf_name, 0, init_bytes)
                 .map_err(map_cuda_err)?;
         }
         for (sname, init_bytes) in &self.initial_state_bytes {

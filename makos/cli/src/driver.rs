@@ -620,16 +620,68 @@ impl<'a> GpuModelSide<'a> {
 
                     let mut dram_hits_turn = 0usize;
                     let mut nvme_hits_turn = 0usize;
+
+                    // Fetch PerSeq blobs into host memory BEFORE promoting KV pages so DRAM
+                    // evictions caused by KV hydration cannot evict probed PerSeq chunks.
+                    let mut fetched_per_seq: Vec<(String, Vec<u8>)> =
+                        Vec::with_capacity(per_seq_hit_keys.len());
+                    let mut effective_hydrate_pages = target_hydrate_pages;
+                    if target_hydrate_pages > 0 && !per_seq_hit_keys.is_empty() {
+                        let mut all_fetched = true;
+                        for (state_name, keys) in &per_seq_hit_keys {
+                            if let Some(blob) =
+                                session.fetch_per_seq_slot_bytes(state_name, keys)?
+                            {
+                                for hit in blob.hits {
+                                    match hit.location {
+                                        HitLocation::LocalDram => dram_hits_turn += 1,
+                                        HitLocation::LocalNvme => nvme_hits_turn += 1,
+                                        _ => {}
+                                    }
+                                }
+                                fetched_per_seq.push((state_name.clone(), blob.bytes));
+                            } else {
+                                all_fetched = false;
+                                break;
+                            }
+                        }
+                        if !all_fetched {
+                            fetched_per_seq.clear();
+                            effective_hydrate_pages = 0;
+                        }
+                    }
+
                     let hyd = turn_pool
                         .hydrate_from_ledger(
                             session.ledger(),
                             None,
                             prompt,
-                            target_hydrate_pages * primary_tpp,
+                            effective_hydrate_pages * primary_tpp,
                             max_len,
                             Some(compute_stream),
                         )
                         .map_err(CudaError::from)?;
+                    // On hybrid models, PerSeq state is valid only at the exact token boundary
+                    // it was captured for; fall back to fresh prefill if KV hydration came up short.
+                    let hyd = if !fetched_per_seq.is_empty()
+                        && hyd.hydrated_tokens != effective_hydrate_pages * primary_tpp
+                    {
+                        fetched_per_seq.clear();
+                        drop(hyd);
+                        let _ = turn_pool.poll(session.ledger()).map_err(CudaError::from)?;
+                        turn_pool
+                            .hydrate_from_ledger(
+                                session.ledger(),
+                                None,
+                                prompt,
+                                0,
+                                max_len,
+                                Some(compute_stream),
+                            )
+                            .map_err(CudaError::from)?
+                    } else {
+                        hyd
+                    };
                     let hydrated_tokens = hyd.hydrated_tokens;
                     for loc in hyd.hit_locations.into_iter().flatten() {
                         match loc {
@@ -640,78 +692,86 @@ impl<'a> GpuModelSide<'a> {
                     }
 
                     let mut lease = hyd.lease;
+                    lease.set_in_flight_stream(Some(compute_stream));
                     self.engine.apply_copy_plan_async(&hyd.copy_plan)?;
 
                     if hydrated_tokens > 0
+                        && !fetched_per_seq.is_empty()
                         && let Some(dst_slot) = lease.slot_id()
                     {
-                        for (state_name, keys) in &per_seq_hit_keys {
-                            let Some(hits) =
-                                session.hydrate_per_seq_slot(state_name, dst_slot, keys)?
-                            else {
-                                return Err(CudaError::cuda_driver(
-                                    format!("hydrate_per_seq_slot({state_name})"),
-                                    "Some(Vec<ReadHit>)",
-                                    "None",
-                                    "probed VeriCache PerSeq slot missed during hydration",
-                                ));
-                            };
-                            for hit in hits {
-                                match hit.location {
-                                    HitLocation::LocalDram => dram_hits_turn += 1,
-                                    HitLocation::LocalNvme => nvme_hits_turn += 1,
-                                    _ => {}
-                                }
-                            }
+                        // Drain any asynchronous zero-fill on `dst_slot` before writing hydrated
+                        // PerSeq bytes into the slot from host memory.
+                        self.engine.resident().sync_transfer_stream()?;
+                        for (state_name, bytes) in &fetched_per_seq {
+                            session.write_per_seq_slot_bytes(state_name, dst_slot, bytes)?;
                         }
                     }
 
                     total_dram_hits += dram_hits_turn;
                     total_nvme_hits += nvme_hits_turn;
 
-                    let first_logits = self
-                        .ingest_prompt_chunks(&mut lease, prompt, hydrated_tokens)
-                        .map_err(verify_to_cuda_err)?;
+                    let mut published_turn = 0usize;
+                    let full_prompt_tokens = (prompt.len() / primary_tpp) * primary_tpp;
+                    let first_logits = if !self.per_seq_states.is_empty()
+                        && full_prompt_tokens > hydrated_tokens
+                        && full_prompt_tokens < prompt.len()
+                    {
+                        // Ingest up to the exact full-page boundary first so PerSeq state can be
+                        // published aligned with the last full KV page even when prompt.len() is
+                        // not a multiple of tokens_per_page.
+                        let _ = self
+                            .ingest_prompt_chunks(
+                                &mut lease,
+                                &prompt[..full_prompt_tokens],
+                                hydrated_tokens,
+                            )
+                            .map_err(verify_to_cuda_err)?;
+                        if let Some(slot_id) = lease.slot_id() {
+                            published_turn += publish_per_seq_snapshot(
+                                session,
+                                &resident,
+                                &ns,
+                                &self.per_seq_states,
+                                slot_id,
+                                &prompt[..full_prompt_tokens],
+                                frame_size,
+                            )?;
+                        }
+                        self.ingest_prompt_chunks(&mut lease, prompt, full_prompt_tokens)
+                            .map_err(verify_to_cuda_err)?
+                    } else {
+                        let logits = self
+                            .ingest_prompt_chunks(&mut lease, prompt, hydrated_tokens)
+                            .map_err(verify_to_cuda_err)?;
+                        if !self.per_seq_states.is_empty()
+                            && prompt.len().is_multiple_of(primary_tpp)
+                            && prompt.len() > hydrated_tokens
+                            && let Some(slot_id) = lease.slot_id()
+                        {
+                            published_turn += publish_per_seq_snapshot(
+                                session,
+                                &resident,
+                                &ns,
+                                &self.per_seq_states,
+                                slot_id,
+                                prompt,
+                                frame_size,
+                            )?;
+                        }
+                        logits
+                    };
                     let top5 = log_softmax_top_k(&first_logits, 5).map_err(verify_to_cuda_err)?;
 
                     // Seal newly completed full prompt pages directly in place in the VeriCache ledger.
-                    let mut published_turn = turn_pool
+                    published_turn += turn_pool
                         .seal_full_pages(session.ledger(), &mut lease, Some(compute_stream))
                         .map_err(CudaError::from)?;
-
-                    if !self.per_seq_states.is_empty()
-                        && prompt.len().is_multiple_of(primary_tpp)
-                        && let Some(slot_id) = lease.slot_id()
-                    {
-                        let exact_digest = PrefixHasher::digest_of(prompt);
-                        for state_name in &self.per_seq_states {
-                            let pool_ref = resident.state(state_name).ok_or_else(|| {
-                                CudaError::caller_api(
-                                    state_name,
-                                    "resident state",
-                                    "missing",
-                                    "state pool missing",
-                                )
-                            })?;
-                            let (_, slot_bytes) = pool_ref.slot_span(slot_id)?;
-                            let ks = ns
-                                .chunk_keys_for_per_seq_slot(
-                                    state_name,
-                                    exact_digest,
-                                    prompt.len() as u64,
-                                    slot_bytes as u64,
-                                    frame_size,
-                                )
-                                .map_err(CudaError::from)?;
-                            published_turn +=
-                                session.publish_per_seq_slot(state_name, slot_id, &ks)?;
-                        }
-                    }
                     let _ = turn_pool.poll(session.ledger()).map_err(CudaError::from)?;
 
                     // Generate turn output tokens.
                     let eos = self.bundle.tokenizer.eos_token_ids();
                     let mut output_tokens = Vec::with_capacity(max_output_tokens);
+                    let mut filled_tokens = prompt.to_vec();
                     let mut cur_logits = first_logits.clone();
                     for step_idx in 0..max_output_tokens {
                         let tok = sample_from_logits(
@@ -732,6 +792,21 @@ impl<'a> GpuModelSide<'a> {
                         lease
                             .advance_filled_tokens(&[tok])
                             .map_err(CudaError::from)?;
+                        filled_tokens.push(tok);
+                        if !self.per_seq_states.is_empty()
+                            && filled_tokens.len().is_multiple_of(primary_tpp)
+                            && let Some(slot_id) = lease.slot_id()
+                        {
+                            published_turn += publish_per_seq_snapshot(
+                                session,
+                                &resident,
+                                &ns,
+                                &self.per_seq_states,
+                                slot_id,
+                                &filled_tokens,
+                                frame_size,
+                            )?;
+                        }
                         cur_logits = rows.pop().ok_or_else(|| {
                             CudaError::cuda_driver(
                                 "exec_batch_logits",
@@ -748,7 +823,9 @@ impl<'a> GpuModelSide<'a> {
                         .map_err(CudaError::from)?;
                     total_published_chunks += published_turn;
 
-                    // Retire in-flight seals so GPU frames enter Published state before optional cascade.
+                    // Record read watermark and retire in-flight seals before optional cascade.
+                    let read_sync = session.ledger().record_compute_sync(compute_stream)?;
+                    lease.record_read(session.ledger(), read_sync);
                     self.engine.primary_compute_stream().synchronize()?;
                     let _ = turn_pool.poll(session.ledger()).map_err(CudaError::from)?;
 
@@ -758,10 +835,21 @@ impl<'a> GpuModelSide<'a> {
                     let _ = turn_pool.poll(session.ledger()).map_err(CudaError::from)?;
 
                     if vc_cfg.evict_gpu_between_turns {
-                        let _ = session
-                            .ledger()
-                            .evict_cold(self.bundle.kv_pool_pages as usize)?;
+                        let total_gpu_pages = session.ledger().total_pages();
+                        let _ = session.ledger().evict_cold(total_gpu_pages as usize)?;
                         let _ = turn_pool.poll(session.ledger()).map_err(CudaError::from)?;
+                        let free_after = session.ledger().free_pages();
+                        if free_after != total_gpu_pages {
+                            return Err(CudaError::cuda_driver(
+                                "evict_gpu_between_turns",
+                                format!("all {total_gpu_pages} GPU pages evicted before VMM wipe"),
+                                format!(
+                                    "{free_after} free pages ({} still resident/pinned)",
+                                    total_gpu_pages.saturating_sub(free_after)
+                                ),
+                                "refusing to zero GPU VMM pages while VeriCache frames remain pinned or un-evicted",
+                            ));
+                        }
                         resident.with_transfer_stream(|stream| {
                             if let Some(p) = resident.paged_pool() {
                                 for &pid in &wipe_pages {
@@ -799,7 +887,11 @@ impl<'a> GpuModelSide<'a> {
         Ok(MultiTurnVeriCacheReport {
             frame_size_bytes: frame_size,
             dram_frames: vc_cfg.dram_frames,
-            nvme_frames: vc_cfg.nvme_frames,
+            nvme_frames: if vc_cfg.nvme_dir.is_some() {
+                vc_cfg.nvme_frames
+            } else {
+                0
+            },
             total_dram_hits,
             total_nvme_hits,
             total_published_chunks,
@@ -1077,6 +1169,17 @@ impl<'a> GpuModelSide<'a> {
             } else {
                 stats.free_slots
             });
+        if cap_seqs == 0 {
+            return Err(VerifyError::caller_api(
+                "per_seq_slots",
+                ">= 1 free per-sequence slot",
+                format!(
+                    "0 free slots ({} usable, {} quarantined)",
+                    stats.usable_slots, stats.quarantined_slots
+                ),
+                "insufficient GPU PerSeq state slots to execute sequence; increase per_seq_slots",
+            ));
+        }
         let free_pages = stats.free_pages;
         let tpp = self
             .paged_states
@@ -1109,6 +1212,69 @@ impl<'a> GpuModelSide<'a> {
             end += 1;
         }
         Ok(end)
+    }
+
+    /// Prefills `prompts` into `leases` from position 0, greedily packing consecutive prompts
+    /// whose combined token length fits in `max_batch_tokens` into multi-sequence prefill steps
+    /// when `batch_size > 1`, while keeping `batch_size <= 1` strictly single-sequence.
+    fn prefill_window_packed(
+        &mut self,
+        leases: &mut [Lease],
+        prompts: &[&[u32]],
+        batch_size: usize,
+    ) -> Result<Vec<Vec<f32>>, CudaError> {
+        let mut rows = Vec::with_capacity(prompts.len());
+        let max_bt = self.bundle.max_batch_tokens;
+        if batch_size <= 1 {
+            for (local, lease) in leases.iter_mut().enumerate().take(prompts.len()) {
+                let logits0 = self
+                    .ingest_prompt_chunks(lease, prompts[local], 0)
+                    .map_err(verify_to_cuda_err)?;
+                rows.push(logits0);
+            }
+            return Ok(rows);
+        }
+
+        let mut idx = 0usize;
+        while idx < prompts.len() {
+            if prompts[idx].len() > max_bt {
+                let logits0 = self
+                    .ingest_prompt_chunks(&mut leases[idx], prompts[idx], 0)
+                    .map_err(verify_to_cuda_err)?;
+                rows.push(logits0);
+                idx += 1;
+                continue;
+            }
+            let mut end = idx;
+            let mut sum_toks = 0usize;
+            while end < prompts.len()
+                && (end - idx) < batch_size
+                && sum_toks.saturating_add(prompts[end].len()) <= max_bt
+            {
+                sum_toks += prompts[end].len();
+                end += 1;
+            }
+            if end - idx > 1 {
+                let lease_refs: Vec<&Lease> = leases[idx..end].iter().collect();
+                let chunks: Vec<(&[u32], usize)> =
+                    prompts[idx..end].iter().map(|&p| (p, 0)).collect();
+                let batch = self.build_multi_prompt_batch(&lease_refs, &chunks);
+                let batch_rows = self.exec_batch_logits(&batch).map_err(verify_to_cuda_err)?;
+                for local in idx..end {
+                    leases[local]
+                        .advance_filled_tokens(prompts[local])
+                        .map_err(CudaError::from)?;
+                }
+                rows.extend(batch_rows);
+            } else {
+                let logits0 = self
+                    .ingest_prompt_chunks(&mut leases[idx], prompts[idx], 0)
+                    .map_err(verify_to_cuda_err)?;
+                rows.push(logits0);
+            }
+            idx = end;
+        }
+        Ok(rows)
     }
 }
 
@@ -1172,14 +1338,20 @@ impl LogitsSide for GpuModelSide<'_> {
 
                     for local in 0..win_len {
                         let global = cursor + local;
-                        let (mut lease, plan) = self
+                        let (lease, plan) = self
                             .pool
                             .lease(session.ledger(), req_lens[global])
                             .map_err(CudaError::from)?;
                         self.engine.apply_copy_plan_async(&plan)?;
-                        let logits0 = self
-                            .ingest_prompt_chunks(&mut lease, prompts[global], 0)
-                            .map_err(verify_to_cuda_err)?;
+                        leases.push(lease);
+                    }
+
+                    let win_prompts = &prompts[cursor..win_end];
+                    let first_logits_rows =
+                        self.prefill_window_packed(&mut leases, win_prompts, batch_size)?;
+
+                    for (local, logits0) in first_logits_rows.into_iter().enumerate() {
+                        let global = cursor + local;
                         let top0 =
                             log_softmax_top_k(&logits0, top_k).map_err(verify_to_cuda_err)?;
                         let tok0 = sample_from_logits(
@@ -1196,7 +1368,6 @@ impl LogitsSide for GpuModelSide<'_> {
                         if eos.contains(&tok0) || max_output_tokens[global] <= 1 {
                             done[local] = true;
                         }
-                        leases.push(lease);
                     }
 
                     let mut step_idx = 1usize;
@@ -1302,22 +1473,27 @@ impl LogitsSide for GpuModelSide<'_> {
                     let mut steps_vec: Vec<Vec<makos_verify::TeacherForceStep>> =
                         vec![Vec::new(); win_len];
 
-                    for (local, step_slot) in steps_vec.iter_mut().enumerate().take(win_len) {
+                    for local in 0..win_len {
                         let global = cursor + local;
-                        let item = &items[global];
-                        let (mut lease, plan) = self
+                        let (lease, plan) = self
                             .pool
                             .lease(session.ledger(), req_lens[global])
                             .map_err(CudaError::from)?;
                         self.engine.apply_copy_plan_async(&plan)?;
-                        let logits0 = self
-                            .ingest_prompt_chunks(&mut lease, item.prompt, 0)
-                            .map_err(verify_to_cuda_err)?;
-                        step_slot.push(
+                        leases.push(lease);
+                    }
+
+                    let win_prompts: Vec<&[u32]> =
+                        items[cursor..win_end].iter().map(|it| it.prompt).collect();
+                    let first_logits_rows =
+                        self.prefill_window_packed(&mut leases, &win_prompts, batch_size)?;
+
+                    for (local, logits0) in first_logits_rows.into_iter().enumerate() {
+                        let item = &items[cursor + local];
+                        steps_vec[local].push(
                             log_softmax_teacher_force(&logits0, &item.reference_top_ids[0], top_k)
                                 .map_err(verify_to_cuda_err)?,
                         );
-                        leases.push(lease);
                     }
 
                     let max_steps = items[cursor..win_end]
@@ -1412,7 +1588,6 @@ impl LogitsSide for GpuModelSide<'_> {
                         .plan_window_end(session.ledger_ref(), cursor, &req_lens, batch_size)
                         .map_err(verify_to_cuda_err)?;
                     let win_prompts = &prompts[cursor..win_end];
-                    let total_toks: usize = win_prompts.iter().map(|p| p.len()).sum();
 
                     let mut leases = Vec::with_capacity(win_prompts.len());
                     for &p in win_prompts {
@@ -1424,31 +1599,61 @@ impl LogitsSide for GpuModelSide<'_> {
                         leases.push(lease);
                     }
 
-                    if total_toks <= self.bundle.max_batch_tokens {
-                        let lease_refs: Vec<&Lease> = leases.iter().collect();
-                        let chunks: Vec<(&[u32], usize)> =
-                            win_prompts.iter().map(|&p| (p, 0)).collect();
-                        let batch = self.build_multi_prompt_batch(&lease_refs, &chunks);
-                        let rows = self.exec_batch_logits(&batch).map_err(verify_to_cuda_err)?;
-                        out.extend(rows);
-                    } else {
-                        let mut last_toks = Vec::with_capacity(win_prompts.len());
-                        let mut last_pos = Vec::with_capacity(win_prompts.len());
-                        for (local, &p) in win_prompts.iter().enumerate() {
-                            if p.len() > 1 {
-                                let _ = self
-                                    .ingest_prompt_chunks(&mut leases[local], &p[..p.len() - 1], 0)
-                                    .map_err(verify_to_cuda_err)?;
-                            }
-                            last_toks.push(p[p.len() - 1]);
-                            last_pos.push((p.len() - 1) as u32);
-                        }
-                        let lease_refs: Vec<&Lease> = leases.iter().collect();
-                        let batch =
-                            self.build_single_token_batch(&lease_refs, &last_toks, &last_pos);
-                        let rows = self.exec_batch_logits(&batch).map_err(verify_to_cuda_err)?;
-                        out.extend(rows);
+                    let rows = self.prefill_window_packed(&mut leases, win_prompts, batch_size)?;
+                    out.extend(rows);
+
+                    drop(leases);
+                    let _ = self.pool.poll(session.ledger()).map_err(CudaError::from)?;
+                    cursor = win_end;
+                }
+                Ok(())
+            })
+            .map_err(map_cuda_err)?;
+        Ok(out)
+    }
+
+    fn eval_step_raw_logits_batch(
+        &mut self,
+        items: &[(&[u32], u32)],
+        batch_size: usize,
+    ) -> Result<Vec<Vec<f32>>, VerifyError> {
+        let req_lens: Vec<usize> = items
+            .iter()
+            .map(|(p, _)| p.len().saturating_add(1))
+            .collect();
+        let resident = self.engine.resident_arc();
+        let mut out: Vec<Vec<f32>> = Vec::with_capacity(items.len());
+        resident
+            .with_cache_session(ResidentCacheConfig::ephemeral(), |session| {
+                let mut cursor = 0usize;
+                while cursor < items.len() {
+                    let win_end = self
+                        .plan_window_end(session.ledger_ref(), cursor, &req_lens, batch_size)
+                        .map_err(verify_to_cuda_err)?;
+                    let win_items = &items[cursor..win_end];
+
+                    let mut leases = Vec::with_capacity(win_items.len());
+                    let mut dec_toks = Vec::with_capacity(win_items.len());
+                    let mut dec_pos = Vec::with_capacity(win_items.len());
+                    for &(prefix, tok) in win_items {
+                        let (mut lease, plan) = self
+                            .pool
+                            .lease(session.ledger(), prefix.len().saturating_add(1))
+                            .map_err(CudaError::from)?;
+                        self.engine.apply_copy_plan_async(&plan)?;
+                        // Isolate single-token decode invariance by populating each prefix at bs=1.
+                        let _ = self
+                            .ingest_prompt_chunks(&mut lease, prefix, 0)
+                            .map_err(verify_to_cuda_err)?;
+                        leases.push(lease);
+                        dec_toks.push(tok);
+                        dec_pos.push(prefix.len() as u32);
                     }
+
+                    let lease_refs: Vec<&Lease> = leases.iter().collect();
+                    let batch = self.build_single_token_batch(&lease_refs, &dec_toks, &dec_pos);
+                    let rows = self.exec_batch_logits(&batch).map_err(verify_to_cuda_err)?;
+                    out.extend(rows);
 
                     drop(leases);
                     let _ = self.pool.poll(session.ledger()).map_err(CudaError::from)?;
@@ -1633,6 +1838,41 @@ pub(crate) fn map_pool_err<E: std::fmt::Display>(err: E) -> VerifyError {
     )
 }
 
+fn publish_per_seq_snapshot(
+    session: &mut ResidentCacheSession<'_, '_, '_>,
+    resident: &makos_cuda::ResidentResources,
+    ns: &KeyNamespace,
+    per_seq_states: &[String],
+    slot_id: u32,
+    tokens: &[u32],
+    frame_size: usize,
+) -> Result<usize, CudaError> {
+    let exact_digest = PrefixHasher::digest_of(tokens);
+    let mut published = 0usize;
+    for state_name in per_seq_states {
+        let pool_ref = resident.state(state_name).ok_or_else(|| {
+            CudaError::caller_api(
+                state_name,
+                "resident state",
+                "missing",
+                "state pool missing",
+            )
+        })?;
+        let (_, slot_bytes) = pool_ref.slot_span(slot_id)?;
+        let ks = ns
+            .chunk_keys_for_per_seq_slot(
+                state_name,
+                exact_digest,
+                tokens.len() as u64,
+                slot_bytes as u64,
+                frame_size,
+            )
+            .map_err(CudaError::from)?;
+        published += session.publish_per_seq_slot(state_name, slot_id, &ks)?;
+    }
+    Ok(published)
+}
+
 fn verify_to_cuda_err(err: VerifyError) -> CudaError {
     CudaError::new(
         err.category,
@@ -1641,4 +1881,53 @@ fn verify_to_cuda_err(err: VerifyError) -> CudaError {
         err.actual,
         err.message,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use makos_verify::f32_to_bf16;
+
+    #[test]
+    fn pack_page_tables_pads_and_truncates_deterministically() {
+        let t0 = [10u32, 11];
+        let t1 = [20u32, 21, 22, 23];
+        let packed = pack_page_tables(&[&t0, &t1], 3);
+        assert_eq!(packed, vec![10, 11, 0, 20, 21, 22]);
+    }
+
+    #[test]
+    fn bytes_to_f32_vec_decodes_supported_dtypes_and_rejects_bad_lengths() {
+        let f32_bytes: Vec<u8> = [1.5f32, -2.25f32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        assert_eq!(
+            bytes_to_f32_vec(&f32_bytes, DType::F32).unwrap(),
+            vec![1.5, -2.25]
+        );
+        assert!(bytes_to_f32_vec(&[0u8; 3], DType::F32).is_err());
+
+        let bf16_bytes: Vec<u8> = [f32_to_bf16(3.0), f32_to_bf16(-0.5)]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(
+            bytes_to_f32_vec(&bf16_bytes, DType::BF16).unwrap(),
+            vec![3.0, -0.5]
+        );
+        assert!(bytes_to_f32_vec(&[0u8; 1], DType::BF16).is_err());
+
+        // IEEE-754 F16 1.0 = 0x3C00, -2.0 = 0xC000.
+        let f16_bytes: Vec<u8> = [0x3C00u16, 0xC000u16]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(
+            bytes_to_f32_vec(&f16_bytes, DType::F16).unwrap(),
+            vec![1.0, -2.0]
+        );
+        assert!(bytes_to_f32_vec(&[0u8; 3], DType::F16).is_err());
+        assert!(bytes_to_f32_vec(&[0u8; 4], DType::U32).is_err());
+    }
 }

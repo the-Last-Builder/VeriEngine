@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use vericache::{
-    CacheError, ComputeStreamId, ComputeSyncToken, HitLocation, ObjectKey, PageLease, PageLedger,
-    ReapSummary, ReservedPage,
+    CacheError, ComputeStreamId, ComputeSyncToken, EventFence, HitLocation, ObjectKey, PageLease,
+    PageLedger, ReapSummary, ReservedPage,
 };
 
 use crate::keys::{KeyNamespace, PrefixHasher};
@@ -313,10 +313,10 @@ pub struct CopyPlan {
     pub slot_copy: Option<(u32, u32)>,
     /// Freshly allocated per-sequence slot IDs that must be zero-initialized before compute.
     pub zero_slots: Vec<u32>,
-    /// Raw `CUevent` handles (cast to `usize`) that the transfer stream must wait on
-    /// (`cuStreamWaitEvent`) before reading any `Sealing` source page in `page_copies`.
-    #[serde(default)]
-    pub wait_events: Vec<usize>,
+    /// Lifetime-pinned GPU stream-event fences that the transfer stream must wait on
+    /// (`cuStreamWaitEvent`) before reading any in-flight source page or slot in this plan.
+    #[serde(skip)]
+    pub wait_events: Vec<EventFence>,
 }
 
 impl CopyPlan {
@@ -569,6 +569,12 @@ impl PageNode {
         self.lease.is_sealing()
     }
 
+    /// Lifetime-pinned [`EventFence`] guarding reads from this page while `Sealing`,
+    /// or `None` once `Published` (or on CPU-only runtimes).
+    pub fn writer_fence(&self) -> Option<EventFence> {
+        self.lease.writer_fence()
+    }
+
     /// Raw `CUevent` handle (cast to `usize`) guarding reads from this page while `Sealing`,
     /// or `0` once `Published` (or on CPU-only runtimes).
     pub fn writer_event_handle(&self) -> usize {
@@ -679,6 +685,7 @@ pub struct Checkpoint {
     token_len: usize,
     chain: Option<Arc<PageNode>>,
     slot: Option<Arc<OwnedSlot>>,
+    slot_fence: Option<EventFence>,
     sealed_hasher: PrefixHasher,
     partial_tail_tokens: Vec<u32>,
 }
@@ -706,6 +713,10 @@ impl Checkpoint {
     /// `PrefixIndex` / `Pool::lease_from` is safe while `Sealing`.
     pub fn is_published(&self) -> bool {
         self.chain.as_ref().is_none_or(|node| node.all_published())
+            && self
+                .slot_fence
+                .as_ref()
+                .is_none_or(EventFence::is_completed)
     }
 
     /// Whether this checkpoint includes a per-sequence recurrent state slot.
@@ -716,6 +727,14 @@ impl Checkpoint {
     /// Physical slot ID if this checkpoint pins a per-sequence state slot.
     pub fn slot_id(&self) -> Option<u32> {
         self.slot.as_ref().map(|s| s.slot_id())
+    }
+
+    /// Write completion fence guarding this checkpoint's per-sequence state slot, if still active.
+    pub fn slot_fence(&self) -> Option<EventFence> {
+        self.slot_fence
+            .as_ref()
+            .filter(|f| !f.is_completed())
+            .cloned()
     }
 
     /// Tail node of the frozen page chain, if `token_len > 0`.
@@ -758,6 +777,7 @@ pub struct Lease {
     filled_len: usize,
     sealed_hasher: PrefixHasher,
     unsealed_tokens: Vec<u32>,
+    in_flight_stream: Option<ComputeStreamId>,
 }
 
 impl fmt::Debug for Lease {
@@ -867,6 +887,21 @@ impl Lease {
         }
         self.filled_len = new_len;
         Ok(())
+    }
+
+    /// Associates an active compute stream with this lease so that any unsealed reserved pages
+    /// dropped during error unwind or cancellation are aborted with a stream fence on the
+    /// execution thread (zero CUDA calls in `Drop`).
+    pub fn set_in_flight_stream(&mut self, stream: Option<ComputeStreamId>) {
+        self.in_flight_stream = stream;
+        for page in &mut self.reserved {
+            page.set_abort_stream(stream);
+        }
+    }
+
+    /// Currently associated in-flight compute stream, if any.
+    pub fn in_flight_stream(&self) -> Option<ComputeStreamId> {
+        self.in_flight_stream
     }
 
     /// Records a compute-stream completion watermark protecting every page and slot referenced
@@ -1049,12 +1084,15 @@ impl Pool {
         for _ in 0..needed_pages {
             match ledger.reserve_page() {
                 Ok(page) => reserved.push_back(page),
-                Err(_) => {
+                Err(err) => {
                     for p in reserved {
                         let _ = ledger.abort_reserved(p, None);
                     }
                     if let Some(s) = slot {
                         s.cancel();
+                    }
+                    if !err.is_capacity_exhausted() {
+                        return Err(map_cache_err(err));
                     }
                     let (_, cur_free_slots, cur_q_slots) = self.slots.counts();
                     return Err(PoolError::Denied(Denied::Busy {
@@ -1102,6 +1140,7 @@ impl Pool {
             filled_len: 0,
             sealed_hasher: PrefixHasher::new(),
             unsealed_tokens: Vec::new(),
+            in_flight_stream: None,
         };
         Ok((lease, plan))
     }
@@ -1201,14 +1240,16 @@ impl Pool {
         if let Some(ref tail_node) = src_tail_node {
             let dst_tail = page_table[full_pages];
             plan.page_copies.push((tail_node.page_id(), dst_tail));
-            let ev = tail_node.writer_event_handle();
-            if ev != 0 {
-                plan.wait_events.push(ev);
+            if let Some(fence) = tail_node.writer_fence() {
+                plan.wait_events.push(fence);
             }
         }
         if let Some(ref dst_slot) = slot {
             if let Some(ref src_slot) = checkpoint.slot {
                 plan.slot_copy = Some((src_slot.slot_id(), dst_slot.slot_id()));
+                if let Some(fence) = checkpoint.slot_fence() {
+                    plan.wait_events.push(fence);
+                }
             } else {
                 plan.zero_slots.push(dst_slot.slot_id());
             }
@@ -1226,6 +1267,7 @@ impl Pool {
             filled_len: prefix_len,
             sealed_hasher,
             unsealed_tokens,
+            in_flight_stream: None,
         };
         Ok((lease, plan))
     }
@@ -1248,7 +1290,8 @@ impl Pool {
         }
         let (new_reserved, _) =
             self.reserve_atomic(ledger, target_pages, needed_pages, 0, false)?;
-        for page in new_reserved {
+        for mut page in new_reserved {
+            page.set_abort_stream(lease.in_flight_stream);
             lease.page_table.push(page.page_id());
             lease.reserved.push_back(page);
         }
@@ -1330,9 +1373,14 @@ impl Pool {
                     detail: format!("missing reserved page at logical index {page_idx}"),
                 });
             };
-            let outcome = ledger
-                .seal_reserved(reserved_page, key, stream)
-                .map_err(map_cache_err)?;
+            let outcome = match ledger.seal_reserved(reserved_page, key, stream) {
+                Ok(out) => out,
+                Err(err) => {
+                    // Preserve `page_table.len() == shared_pages + reserved.len()` on error.
+                    lease.page_table.remove(page_idx);
+                    return Err(map_cache_err(err));
+                }
+            };
 
             lease.unsealed_tokens.drain(..tpp);
             lease.sealed_hasher = next_hasher;
@@ -1384,6 +1432,27 @@ impl Pool {
             need_slot_copy,
         )?;
 
+        let slot_fence = if need_slot_copy {
+            if let Some(s) = stream.or(lease.in_flight_stream) {
+                match ledger.record_stream_fence(s) {
+                    Ok(fence) => fence,
+                    Err(err) => {
+                        for p in fresh_pages {
+                            let _ = ledger.abort_reserved(p, None);
+                        }
+                        if let Some(slot_handle) = fresh_slot {
+                            slot_handle.cancel();
+                        }
+                        return Err(map_cache_err(err));
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         if let Err(err) = self.seal_full_pages_up_to(ledger, lease, full_pages, stream) {
             for p in fresh_pages {
                 let _ = ledger.abort_reserved(p, None);
@@ -1425,6 +1494,8 @@ impl Pool {
             let outcome = match ledger.seal_reserved(old_tail, partial_key, stream) {
                 Ok(out) => out,
                 Err(err) => {
+                    // Preserve `page_table.len() == shared_pages + reserved.len()` on error.
+                    lease.page_table.remove(full_pages);
                     let _ = ledger.abort_reserved(replacement, None);
                     if let Some(s) = fresh_slot {
                         s.cancel();
@@ -1432,13 +1503,14 @@ impl Pool {
                     return Err(map_cache_err(err));
                 }
             };
+            let mut replacement = replacement;
+            replacement.set_abort_stream(lease.in_flight_stream);
             lease.reserved.push_front(replacement);
             lease.page_table[full_pages] = replacement_id;
             plan.page_copies
                 .push((outcome.lease.page_id(), replacement_id));
-            let ev = outcome.lease.writer_event_handle();
-            if ev != 0 {
-                plan.wait_events.push(ev);
+            if let Some(fence) = outcome.lease.writer_fence() {
+                plan.wait_events.push(fence);
             }
             Some(PageNode::new(
                 outcome.lease,
@@ -1449,18 +1521,21 @@ impl Pool {
             lease.shared_chain.clone()
         };
 
-        let ckpt_slot = if let Some(new_slot) = fresh_slot {
+        let (ckpt_slot, ckpt_slot_fence) = if let Some(new_slot) = fresh_slot {
             let old_slot = lease.slot.replace(new_slot);
             if let Some(old) = old_slot {
                 if let Some(ref current_new) = lease.slot {
                     plan.slot_copy = Some((old.slot_id(), current_new.slot_id()));
+                    if let Some(ref fence) = slot_fence {
+                        plan.wait_events.push(fence.clone());
+                    }
                 }
-                Some(Arc::new(old))
+                (Some(Arc::new(old)), slot_fence)
             } else {
-                None
+                (None, None)
             }
         } else {
-            None
+            (None, None)
         };
 
         let ckpt = Checkpoint {
@@ -1469,6 +1544,7 @@ impl Pool {
             token_len: lease.filled_len,
             chain: ckpt_chain,
             slot: ckpt_slot,
+            slot_fence: ckpt_slot_fence,
             sealed_hasher: lease.sealed_hasher.clone(),
             partial_tail_tokens: lease.unsealed_tokens.clone(),
         };
@@ -1553,6 +1629,7 @@ impl Pool {
         child_page_table.extend(child_reserved.iter().map(ReservedPage::page_id));
 
         let mut plan = CopyPlan::default();
+        let mut need_parent_stream_fence = false;
         let (child_sealed_hasher, child_unsealed_tokens) = if self.is_unpaged() {
             (PrefixHasher::new(), Vec::new())
         } else if full_pages == parent.shared_pages {
@@ -1560,6 +1637,7 @@ impl Pool {
                 let src_tail = parent.page_table[full_pages];
                 let dst_tail = child_page_table[full_pages];
                 plan.page_copies.push((src_tail, dst_tail));
+                need_parent_stream_fence = true;
             }
             (
                 parent.sealed_hasher.clone(),
@@ -1576,9 +1654,8 @@ impl Pool {
                 })?;
                 let dst_tail = child_page_table[full_pages];
                 plan.page_copies.push((tail_node.page_id(), dst_tail));
-                let ev = tail_node.writer_event_handle();
-                if ev != 0 {
-                    plan.wait_events.push(ev);
+                if let Some(fence) = tail_node.writer_fence() {
+                    plan.wait_events.push(fence);
                 }
                 tail_node.tokens()[..rem.min(tail_node.tokens().len())].to_vec()
             } else {
@@ -1589,6 +1666,13 @@ impl Pool {
 
         if let (Some(src_slot), Some(dst_slot)) = (&parent.slot, &child_slot) {
             plan.slot_copy = Some((src_slot.slot_id(), dst_slot.slot_id()));
+            need_parent_stream_fence = true;
+        }
+        if need_parent_stream_fence
+            && let Some(s) = stream.or(parent.in_flight_stream)
+            && let Some(fence) = ledger.record_stream_fence(s).map_err(map_cache_err)?
+        {
+            plan.wait_events.push(fence);
         }
 
         let child = Lease {
@@ -1603,6 +1687,7 @@ impl Pool {
             filled_len: split_len,
             sealed_hasher: child_sealed_hasher,
             unsealed_tokens: child_unsealed_tokens,
+            in_flight_stream: None,
         };
         Ok((child, plan))
     }
@@ -1662,25 +1747,75 @@ impl Pool {
             (VecDeque::new(), None)
         };
 
-        // Reuse one existing reserved page for the partial tail if available; abort all others.
-        let mut reused_tail: Option<ReservedPage> = None;
+        // Prefer reusing an unwritten reserved page (`abs_idx >= written_end_page`) for the
+        // partial tail to avoid any WAW race against in-flight kernels; only reuse a written page
+        // if no unwritten page exists, fencing the copy plan on the in-flight stream when so.
+        let effective_in_flight = in_flight.or(lease.in_flight_stream);
         let written_end_page = self.pages_for_tokens(lease.filled_len);
         let old_shared_pages = lease.shared_pages;
+        let reuse_rel_idx = if rem > 0 && !lease.reserved.is_empty() {
+            (0..lease.reserved.len())
+                .find(|&rel| old_shared_pages + rel >= written_end_page)
+                .or(Some(0))
+        } else {
+            None
+        };
+        let reused_tail_was_written =
+            reuse_rel_idx.is_some_and(|rel| old_shared_pages + rel < written_end_page);
+        let reused_existing_slot = fresh_slot.is_none() && lease.slot.is_some();
+        let need_in_flight_fence =
+            (src_tail_node.is_some() && reused_tail_was_written) || reused_existing_slot;
+        let in_flight_fence = if need_in_flight_fence {
+            if let Some(s) = effective_in_flight {
+                match ledger.record_stream_fence(s) {
+                    Ok(fence) => fence,
+                    Err(err) => {
+                        for p in fresh_pages {
+                            let _ = ledger.abort_reserved(p, None);
+                        }
+                        if let Some(slot_handle) = fresh_slot {
+                            slot_handle.cancel();
+                        }
+                        return Err(map_cache_err(err));
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut reused_tail: Option<ReservedPage> = None;
         let mut rel_idx = 0usize;
         while let Some(page) = lease.reserved.pop_front() {
             let abs_idx = old_shared_pages + rel_idx;
+            let is_reuse = reuse_rel_idx == Some(rel_idx);
             rel_idx += 1;
-            if rem > 0 && reused_tail.is_none() {
+            if is_reuse {
                 reused_tail = Some(page);
             } else {
                 let page_in_flight = if abs_idx < written_end_page {
-                    in_flight
+                    effective_in_flight
                 } else {
                     None
                 };
-                ledger
-                    .abort_reserved(page, page_in_flight)
-                    .map_err(map_cache_err)?;
+                if let Err(err) = ledger.abort_reserved(page, page_in_flight) {
+                    if let Some(tail) = reused_tail {
+                        lease.reserved.push_front(tail);
+                    }
+                    for p in fresh_pages {
+                        let _ = ledger.abort_reserved(p, None);
+                    }
+                    if let Some(slot_handle) = fresh_slot {
+                        slot_handle.cancel();
+                    }
+                    lease.page_table.truncate(lease.shared_pages);
+                    lease
+                        .page_table
+                        .extend(lease.reserved.iter().map(ReservedPage::page_id));
+                    return Err(map_cache_err(err));
+                }
             }
         }
 
@@ -1693,18 +1828,19 @@ impl Pool {
         let mut new_reserved = VecDeque::new();
         let mut plan = CopyPlan::default();
         if let Some(ref tail_node) = src_tail_node {
-            let dst_page = reused_tail
-                .or_else(|| fresh_pages.pop_front())
-                .ok_or_else(|| PoolError::InvalidLength {
-                    detail: "missing destination page for rollback partial tail".to_owned(),
-                })?;
+            let mut dst_page =
+                reused_tail
+                    .or_else(|| fresh_pages.pop_front())
+                    .ok_or_else(|| PoolError::InvalidLength {
+                        detail: "missing destination page for rollback partial tail".to_owned(),
+                    })?;
+            dst_page.set_abort_stream(lease.in_flight_stream);
             let dst_id = dst_page.page_id();
             new_page_table.push(dst_id);
             new_reserved.push_back(dst_page);
             plan.page_copies.push((tail_node.page_id(), dst_id));
-            let ev = tail_node.writer_event_handle();
-            if ev != 0 {
-                plan.wait_events.push(ev);
+            if let Some(fence) = tail_node.writer_fence() {
+                plan.wait_events.push(fence);
             }
         }
 
@@ -1714,9 +1850,15 @@ impl Pool {
         if let Some(ref dst_slot) = lease.slot {
             if let Some(ref src_slot) = checkpoint.slot {
                 plan.slot_copy = Some((src_slot.slot_id(), dst_slot.slot_id()));
+                if let Some(fence) = checkpoint.slot_fence() {
+                    plan.wait_events.push(fence);
+                }
             } else {
                 plan.zero_slots.push(dst_slot.slot_id());
             }
+        }
+        if let Some(fence) = in_flight_fence {
+            plan.wait_events.push(fence);
         }
 
         lease.shared_chain = new_shared_chain;
@@ -1727,6 +1869,36 @@ impl Pool {
         lease.sealed_hasher = checkpoint.sealed_hasher.clone();
         lease.unsealed_tokens = checkpoint.partial_tail_tokens.clone();
         Ok(plan)
+    }
+
+    /// Explicitly aborts an active [`Lease`], scheduling stream-fenced aborts via
+    /// [`PageLedger::abort_reserved`] for every written reserved page while immediately
+    /// releasing unwritten pages, shared pins, and per-sequence slots.
+    pub fn abort(
+        &self,
+        ledger: &mut dyn PageLedger,
+        mut lease: Lease,
+        in_flight: Option<ComputeStreamId>,
+    ) -> Result<(), PoolError> {
+        self.check_pool_id(lease.pool_id)?;
+        let effective_in_flight = in_flight.or(lease.in_flight_stream);
+        let written_end_page = self.pages_for_tokens(lease.filled_len);
+        let base_idx = lease.shared_pages;
+        let mut rel = 0usize;
+        while let Some(page) = lease.reserved.pop_front() {
+            let page_in_flight = if base_idx + rel < written_end_page {
+                effective_in_flight
+            } else {
+                None
+            };
+            rel += 1;
+            ledger
+                .abort_reserved(page, page_in_flight)
+                .map_err(map_cache_err)?;
+        }
+        drop(lease.shared_chain);
+        drop(lease.slot);
+        Ok(())
     }
 
     /// Retires a completed [`Lease`] at `final_len`, sealing used full and partial tail pages
@@ -1762,6 +1934,14 @@ impl Pool {
         };
         let used_pages = self.pages_for_tokens(final_len);
         let written_end_page = self.pages_for_tokens(lease.filled_len);
+        let effective_in_flight = stream.or(lease.in_flight_stream);
+        let slot_fence = if lease.slot.is_some()
+            && let Some(s) = effective_in_flight
+        {
+            ledger.record_stream_fence(s).map_err(map_cache_err)?
+        } else {
+            None
+        };
 
         let (chain, sealed_hasher, partial_tail_tokens) = if self.is_unpaged() {
             (None, PrefixHasher::new(), Vec::new())
@@ -1782,7 +1962,7 @@ impl Pool {
             let mut rel = 0usize;
             while let Some(page) = lease.reserved.pop_front() {
                 let page_in_flight = if base_idx + rel < written_end_page {
-                    stream
+                    effective_in_flight
                 } else {
                     None
                 };
@@ -1821,7 +2001,7 @@ impl Pool {
             let mut abs_idx = used_pages;
             while let Some(page) = lease.reserved.pop_front() {
                 let page_in_flight = if abs_idx < written_end_page {
-                    stream
+                    effective_in_flight
                 } else {
                     None
                 };
@@ -1840,6 +2020,7 @@ impl Pool {
             token_len: final_len,
             chain,
             slot,
+            slot_fence,
             sealed_hasher,
             partial_tail_tokens,
         })
@@ -1874,41 +2055,45 @@ impl Pool {
         }
 
         let tpp = self.config.tokens_per_page as usize;
-        let (mut shared_chain, local_prefix_pages, local_exact_tail, local_exact_slot, local_len) =
-            match local_prefix {
-                Some((ckpt, local_prefix_len)) => {
-                    self.check_pool_id(ckpt.pool_id)?;
-                    if local_prefix_len > ckpt.token_len {
-                        return Err(PoolError::InvalidLength {
-                            detail: format!(
-                                "local_prefix_len ({local_prefix_len}) exceeds checkpoint token_len ({})",
-                                ckpt.token_len
-                            ),
-                        });
-                    }
-                    if local_prefix_len > max_hydrate_tokens {
-                        return Err(PoolError::InvalidLength {
-                            detail: format!(
-                                "local_prefix_len ({local_prefix_len}) exceeds max_hydrate_tokens ({max_hydrate_tokens})"
-                            ),
-                        });
-                    }
-                    let exact_match = local_prefix_len == max_hydrate_tokens;
-                    if exact_match && ckpt.slot.is_some() && local_prefix_len != ckpt.token_len {
-                        return Err(PoolError::PerSeqTruncationForbidden {
-                            requested_len: local_prefix_len,
-                            exact_len: ckpt.token_len,
-                        });
-                    }
-                    let full = if self.is_unpaged() {
-                        0
-                    } else {
-                        local_prefix_len / tpp
-                    };
-                    let tail_node = if exact_match
-                        && !self.is_unpaged()
-                        && !local_prefix_len.is_multiple_of(tpp)
-                    {
+        let (
+            mut shared_chain,
+            local_prefix_pages,
+            local_exact_tail,
+            local_exact_slot,
+            local_exact_slot_fence,
+            local_len,
+        ) = match local_prefix {
+            Some((ckpt, local_prefix_len)) => {
+                self.check_pool_id(ckpt.pool_id)?;
+                if local_prefix_len > ckpt.token_len {
+                    return Err(PoolError::InvalidLength {
+                        detail: format!(
+                            "local_prefix_len ({local_prefix_len}) exceeds checkpoint token_len ({})",
+                            ckpt.token_len
+                        ),
+                    });
+                }
+                if local_prefix_len > max_hydrate_tokens {
+                    return Err(PoolError::InvalidLength {
+                        detail: format!(
+                            "local_prefix_len ({local_prefix_len}) exceeds max_hydrate_tokens ({max_hydrate_tokens})"
+                        ),
+                    });
+                }
+                let exact_match = local_prefix_len == max_hydrate_tokens;
+                if exact_match && ckpt.slot.is_some() && local_prefix_len != ckpt.token_len {
+                    return Err(PoolError::PerSeqTruncationForbidden {
+                        requested_len: local_prefix_len,
+                        exact_len: ckpt.token_len,
+                    });
+                }
+                let full = if self.is_unpaged() {
+                    0
+                } else {
+                    local_prefix_len / tpp
+                };
+                let tail_node =
+                    if exact_match && !self.is_unpaged() && !local_prefix_len.is_multiple_of(tpp) {
                         Some(
                             PageNode::ancestor_at_depth(&ckpt.chain, full + 1).ok_or_else(
                                 || PoolError::InvalidLength {
@@ -1921,17 +2106,23 @@ impl Pool {
                     } else {
                         None
                     };
-                    let slot_src = if exact_match { ckpt.slot_id() } else { None };
-                    (
-                        PageNode::ancestor_at_depth(&ckpt.chain, full),
-                        full,
-                        tail_node,
-                        slot_src,
-                        local_prefix_len,
-                    )
-                }
-                None => (None, 0, None, None, 0),
-            };
+                let slot_src = if exact_match { ckpt.slot_id() } else { None };
+                let slot_fence = if exact_match && slot_src.is_some() {
+                    ckpt.slot_fence()
+                } else {
+                    None
+                };
+                (
+                    PageNode::ancestor_at_depth(&ckpt.chain, full),
+                    full,
+                    tail_node,
+                    slot_src,
+                    slot_fence,
+                    local_prefix_len,
+                )
+            }
+            None => (None, 0, None, None, None, 0),
+        };
 
         let mut hasher = PrefixHasher::new();
         if !self.is_unpaged() && local_prefix_pages > 0 {
@@ -1958,31 +2149,67 @@ impl Pool {
         let mut ledger_hit_pages = 0usize;
         let mut hit_locations = Vec::new();
 
-        if !self.is_unpaged() && local_exact_tail.is_none() {
+        if !self.is_unpaged() && local_exact_tail.is_none() && local_prefix_pages < max_full_pages {
+            // Precompute all candidate full-page keys and probe local residency in a single batch
+            // so we promote hot-tier pages first (GPU -> DRAM -> NVMe). Promoting DRAM hits before
+            // NVMe hits prevents NVMe fetches from evicting still-unread DRAM prefix pages under
+            // tight DRAM budgets (LRU thrashing).
+            struct PageCandidate<'a> {
+                tokens: &'a [u32],
+                key: ObjectKey,
+                hasher: PrefixHasher,
+            }
+            let mut candidates: Vec<PageCandidate<'_>> =
+                Vec::with_capacity(max_full_pages - local_prefix_pages);
+            let mut probe_hasher = hasher.clone();
             for p in local_prefix_pages..max_full_pages {
                 let page_tokens = &prompt_tokens[p * tpp..(p + 1) * tpp];
-                let mut next_hasher = hasher.clone();
-                next_hasher.update_tokens(page_tokens);
+                probe_hasher.update_tokens(page_tokens);
                 let key = self
                     .namespace
-                    .derive_full_page_key(next_hasher.digest(), p as u64);
-                let loc = ledger.probe_local(&[key]).into_iter().next().flatten();
-                match ledger.promote_to_hot(key, stream) {
+                    .derive_full_page_key(probe_hasher.digest(), p as u64);
+                candidates.push(PageCandidate {
+                    tokens: page_tokens,
+                    key,
+                    hasher: probe_hasher.clone(),
+                });
+            }
+            let keys: Vec<ObjectKey> = candidates.iter().map(|c| c.key).collect();
+            let locs = ledger.probe_local(&keys);
+            let local_hit_count = locs.iter().take_while(|loc| loc.is_some()).count();
+
+            let mut order: Vec<usize> = (0..local_hit_count).collect();
+            order.sort_by_key(|&idx| {
+                let rank: u8 = match locs.get(idx).copied().flatten() {
+                    Some(HitLocation::LocalGpu) => 0,
+                    Some(HitLocation::LocalDram) => 1,
+                    Some(HitLocation::LocalNvme) => 2,
+                    Some(_) => 3,
+                    None => 4,
+                };
+                (rank, idx)
+            });
+
+            let mut promoted: Vec<Option<PageLease>> = vec![None; local_hit_count];
+            let mut actual_locs: Vec<Option<HitLocation>> = vec![None; local_hit_count];
+            for idx in order {
+                let live_loc = ledger
+                    .probe_local(&[candidates[idx].key])
+                    .into_iter()
+                    .next()
+                    .flatten();
+                match ledger.promote_to_hot(candidates[idx].key, stream) {
                     Ok(Some(page_lease)) => {
-                        shared_chain = Some(PageNode::new(
-                            page_lease,
-                            page_tokens.to_vec(),
-                            shared_chain,
-                        ));
-                        hasher = next_hasher;
-                        shared_pages += 1;
-                        ledger_hit_pages += 1;
-                        hit_locations.push(loc);
+                        actual_locs[idx] = live_loc;
+                        promoted[idx] = Some(page_lease);
                     }
-                    Ok(None) => break,
-                    Err(_) => {
-                        // Release any pages we pinned before reporting Busy.
+                    Ok(None) => {}
+                    Err(err) => {
+                        drop(promoted);
                         drop(shared_chain);
+                        if !err.is_capacity_exhausted() {
+                            return Err(map_cache_err(err));
+                        }
                         let (_, free_slots, quarantined_slots) = self.slots.counts();
                         return Err(PoolError::Denied(Denied::Busy {
                             needed_pages: total_pages.saturating_sub(shared_pages),
@@ -1991,6 +2218,59 @@ impl Pool {
                             free_slots,
                             quarantined_slots,
                         }));
+                    }
+                }
+            }
+
+            let mut contiguous_local = 0usize;
+            for (idx, lease_opt) in promoted.into_iter().enumerate() {
+                let Some(page_lease) = lease_opt else {
+                    break;
+                };
+                shared_chain = Some(PageNode::new(
+                    page_lease,
+                    candidates[idx].tokens.to_vec(),
+                    shared_chain,
+                ));
+                hasher = candidates[idx].hasher.clone();
+                shared_pages += 1;
+                ledger_hit_pages += 1;
+                hit_locations.push(actual_locs[idx]);
+                contiguous_local += 1;
+            }
+
+            // Continue probing sequentially beyond contiguous local hits for remote peers or
+            // concurrently sealing pages.
+            if contiguous_local == local_hit_count {
+                for cand in &candidates[local_hit_count..] {
+                    let loc = ledger.probe_local(&[cand.key]).into_iter().next().flatten();
+                    match ledger.promote_to_hot(cand.key, stream) {
+                        Ok(Some(page_lease)) => {
+                            shared_chain = Some(PageNode::new(
+                                page_lease,
+                                cand.tokens.to_vec(),
+                                shared_chain,
+                            ));
+                            hasher = cand.hasher.clone();
+                            shared_pages += 1;
+                            ledger_hit_pages += 1;
+                            hit_locations.push(loc);
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            drop(shared_chain);
+                            if !err.is_capacity_exhausted() {
+                                return Err(map_cache_err(err));
+                            }
+                            let (_, free_slots, quarantined_slots) = self.slots.counts();
+                            return Err(PoolError::Denied(Denied::Busy {
+                                needed_pages: total_pages.saturating_sub(shared_pages),
+                                free_pages: ledger.free_pages() as usize,
+                                needed_slots: usize::from(self.config.has_per_seq),
+                                free_slots,
+                                quarantined_slots,
+                            }));
+                        }
                     }
                 }
             }
@@ -2021,9 +2301,8 @@ impl Pool {
         let (hydrated_tokens, unsealed_tokens) = if let Some(ref tail_node) = local_exact_tail {
             let dst_tail = page_table[shared_pages];
             copy_plan.page_copies.push((tail_node.page_id(), dst_tail));
-            let ev = tail_node.writer_event_handle();
-            if ev != 0 {
-                copy_plan.wait_events.push(ev);
+            if let Some(fence) = tail_node.writer_fence() {
+                copy_plan.wait_events.push(fence);
             }
             (
                 local_len,
@@ -2038,7 +2317,10 @@ impl Pool {
         if let Some(ref dst_slot) = slot {
             if let Some(src_sid) = local_exact_slot {
                 copy_plan.slot_copy = Some((src_sid, dst_slot.slot_id()));
-            } else if hydrated_tokens == 0 {
+                if let Some(fence) = local_exact_slot_fence {
+                    copy_plan.wait_events.push(fence);
+                }
+            } else {
                 copy_plan.zero_slots.push(dst_slot.slot_id());
             }
         }
@@ -2055,6 +2337,7 @@ impl Pool {
             filled_len: hydrated_tokens,
             sealed_hasher: hasher,
             unsealed_tokens,
+            in_flight_stream: None,
         };
 
         Ok(HydrateResult {
@@ -2658,6 +2941,361 @@ mod tests {
                 total_busy_recoveries,
                 BTreeMap::<u32, u32>::new(),
             );
+        });
+    }
+
+    struct RecordingLedger<'a> {
+        inner: &'a mut dyn PageLedger,
+        location_overrides: BTreeMap<[u64; 4], HitLocation>,
+        promote_order: Vec<ObjectKey>,
+        stream_fences_recorded: usize,
+        fail_reserve_with: Option<String>,
+        fail_promote_with: Option<String>,
+        fail_seal_with: Option<String>,
+        fail_abort_with: Option<String>,
+    }
+
+    impl PageLedger for RecordingLedger<'_> {
+        fn total_pages(&self) -> u32 {
+            self.inner.total_pages()
+        }
+        fn frame_size(&self) -> usize {
+            self.inner.frame_size()
+        }
+        fn free_pages(&self) -> u32 {
+            self.inner.free_pages()
+        }
+        fn probe_local(&self, keys: &[ObjectKey]) -> Vec<Option<HitLocation>> {
+            let base = self.inner.probe_local(keys);
+            keys.iter()
+                .zip(base)
+                .map(|(k, b)| self.location_overrides.get(&k.0).copied().or(b))
+                .collect()
+        }
+        fn register_compute_stream(
+            &mut self,
+            raw_stream: usize,
+        ) -> Result<ComputeStreamId, CacheError> {
+            self.inner.register_compute_stream(raw_stream)
+        }
+        fn record_compute_sync(
+            &mut self,
+            stream: ComputeStreamId,
+        ) -> Result<ComputeSyncToken, CacheError> {
+            self.inner.record_compute_sync(stream)
+        }
+        fn record_stream_fence(
+            &mut self,
+            stream: ComputeStreamId,
+        ) -> Result<Option<EventFence>, CacheError> {
+            self.stream_fences_recorded += 1;
+            self.inner.record_stream_fence(stream)
+        }
+        fn is_sync_retired(&self, sync: ComputeSyncToken) -> bool {
+            self.inner.is_sync_retired(sync)
+        }
+        fn reserve_page(&mut self) -> Result<ReservedPage, CacheError> {
+            if let Some(ref msg) = self.fail_reserve_with {
+                return Err(CacheError::Init(msg.clone()));
+            }
+            self.inner.reserve_page()
+        }
+        fn abort_reserved(
+            &mut self,
+            page: ReservedPage,
+            in_flight: Option<ComputeStreamId>,
+        ) -> Result<(), CacheError> {
+            if let Some(ref msg) = self.fail_abort_with {
+                let _ = self.inner.abort_reserved(page, None);
+                return Err(CacheError::Init(msg.clone()));
+            }
+            self.inner.abort_reserved(page, in_flight)
+        }
+        fn seal_reserved(
+            &mut self,
+            page: ReservedPage,
+            final_key: ObjectKey,
+            stream: Option<ComputeStreamId>,
+        ) -> Result<vericache::SealOutcome, CacheError> {
+            if let Some(ref msg) = self.fail_seal_with {
+                let _ = self.inner.abort_reserved(page, None);
+                return Err(CacheError::Init(msg.clone()));
+            }
+            self.inner.seal_reserved(page, final_key, stream)
+        }
+        fn lookup_and_pin(&mut self, key: ObjectKey) -> Result<Option<PageLease>, CacheError> {
+            self.inner.lookup_and_pin(key)
+        }
+        fn promote_to_hot(
+            &mut self,
+            key: ObjectKey,
+            stream: Option<ComputeStreamId>,
+        ) -> Result<Option<PageLease>, CacheError> {
+            self.promote_order.push(key);
+            if let Some(ref msg) = self.fail_promote_with {
+                return Err(CacheError::Init(msg.clone()));
+            }
+            self.inner.promote_to_hot(key, stream)
+        }
+        fn record_page_read(&mut self, page_id: u32, sync: ComputeSyncToken) {
+            self.inner.record_page_read(page_id, sync);
+        }
+        fn evict_cold(&mut self, count: usize) -> Result<usize, CacheError> {
+            self.inner.evict_cold(count)
+        }
+        fn poll_and_reap(&mut self) -> Result<ReapSummary, CacheError> {
+            self.inner.poll_and_reap()
+        }
+    }
+
+    #[test]
+    fn hydrate_promotes_hot_tiers_first_and_zeros_fresh_per_seq_slot() {
+        let specs = vec![
+            StateSpec::Paged {
+                name: "kv".to_owned(),
+                bytes_per_token: 256,
+                tokens_per_page: 4,
+            },
+            StateSpec::PerSeq {
+                name: "rec".to_owned(),
+                bytes_per_seq: 1024,
+            },
+        ];
+        let frame_size = recommended_frame_size(&specs).unwrap();
+        let ns = test_namespace(&specs, "hot-tier-order");
+
+        with_cpu_ledger(frame_size, 16, |ledger| {
+            let pool =
+                Pool::new(PoolConfig::from_specs(&specs, 16, 4).unwrap(), ns.clone()).unwrap();
+            let prompt: Vec<u32> = (1..=20).collect(); // 5 full pages
+
+            // Seed all 5 full pages in the ledger and release the seeding lease.
+            let (mut seed, _) = pool.lease(ledger, 20).unwrap();
+            seed.advance_filled_tokens(&prompt).unwrap();
+            let sealed = pool.seal_full_pages(ledger, &mut seed, None).unwrap();
+            assert_eq!(sealed, 5);
+            let expected_pages: Vec<u32> = seed.page_table().to_vec();
+            drop(seed);
+            let _ = pool.poll(ledger).unwrap();
+
+            // Precompute exact keys for pages 0..5.
+            let mut hasher = PrefixHasher::new();
+            let mut page_keys = Vec::new();
+            for p in 0..5usize {
+                hasher.update_tokens(&prompt[p * 4..(p + 1) * 4]);
+                page_keys.push(ns.derive_full_page_key(hasher.digest(), p as u64));
+            }
+
+            // Simulate page 0,1 on NVMe, page 2,3 on DRAM, page 4 on GPU.
+            let mut overrides = BTreeMap::new();
+            overrides.insert(page_keys[0].0, HitLocation::LocalNvme);
+            overrides.insert(page_keys[1].0, HitLocation::LocalNvme);
+            overrides.insert(page_keys[2].0, HitLocation::LocalDram);
+            overrides.insert(page_keys[3].0, HitLocation::LocalDram);
+            overrides.insert(page_keys[4].0, HitLocation::LocalGpu);
+
+            let mut rec = RecordingLedger {
+                inner: ledger,
+                location_overrides: overrides,
+                promote_order: Vec::new(),
+                stream_fences_recorded: 0,
+                fail_reserve_with: None,
+                fail_promote_with: None,
+                fail_seal_with: None,
+                fail_abort_with: None,
+            };
+
+            let hyd = pool
+                .hydrate_from_ledger(&mut rec, None, &prompt, 20, 24, None)
+                .unwrap();
+
+            // Must promote GPU (4) -> DRAM (2, 3) -> NVMe (0, 1) to prevent LRU thrashing!
+            assert_eq!(
+                rec.promote_order,
+                vec![
+                    page_keys[4],
+                    page_keys[2],
+                    page_keys[3],
+                    page_keys[0],
+                    page_keys[1],
+                ]
+            );
+            // Logical page table and hit_locations must still be in exact 0..5 order!
+            assert_eq!(&hyd.lease.page_table()[..5], &expected_pages[..5]);
+            assert_eq!(
+                hyd.hit_locations,
+                vec![
+                    Some(HitLocation::LocalNvme),
+                    Some(HitLocation::LocalNvme),
+                    Some(HitLocation::LocalDram),
+                    Some(HitLocation::LocalDram),
+                    Some(HitLocation::LocalGpu),
+                ]
+            );
+            // Fresh PerSeq slot must be scheduled for zero-fill even when hydrated_tokens > 0.
+            assert_eq!(hyd.hydrated_tokens, 20);
+            assert_eq!(hyd.copy_plan.zero_slots, vec![hyd.lease.slot_id().unwrap()]);
+        });
+    }
+
+    #[test]
+    fn fenced_abort_rollback_unwritten_reuse_and_backend_error_classification() {
+        let specs = vec![StateSpec::Paged {
+            name: "kv".to_owned(),
+            bytes_per_token: 256,
+            tokens_per_page: 4,
+        }];
+        let frame_size = recommended_frame_size(&specs).unwrap();
+        let ns = test_namespace(&specs, "fencing-and-errors");
+
+        with_cpu_ledger(frame_size, 12, |ledger| {
+            let s0 = ledger.register_compute_stream(0x3000).unwrap();
+            let pool = Pool::new(PoolConfig::from_specs(&specs, 12, 0).unwrap(), ns).unwrap();
+
+            // 1. set_in_flight_stream fences reserved pages on Drop until poll.
+            let (mut l_drop, _) = pool.lease(ledger, 8).unwrap();
+            l_drop.set_in_flight_stream(Some(s0));
+            assert_eq!(l_drop.in_flight_stream(), Some(s0));
+            assert_eq!(pool.stats(ledger).free_pages, 10);
+            drop(l_drop);
+            assert!(ledger.lookup_and_pin(placeholder_key(1)).unwrap().is_none());
+            assert_eq!(pool.stats(ledger).free_pages, 10);
+            let reap = pool.poll(ledger).unwrap();
+            assert_eq!(reap.aborted, 2);
+            assert_eq!(pool.stats(ledger).free_pages, 12);
+
+            // 2. Explicit Pool::abort fences written pages and immediately frees unwritten pages.
+            let (mut l_abort, _) = pool.lease(ledger, 8).unwrap();
+            l_abort.advance_filled_tokens(&[1, 2]).unwrap(); // only page 0 written; page 1 unwritten
+            pool.abort(ledger, l_abort, Some(s0)).unwrap();
+            // Page 1 freed immediately (11 free), page 0 parked until poll.
+            assert_eq!(pool.stats(ledger).free_pages, 11);
+            let reap_a = pool.poll(ledger).unwrap();
+            assert_eq!(reap_a.aborted, 1);
+            assert_eq!(pool.stats(ledger).free_pages, 12);
+
+            // 3. Rollback prefers unwritten reserved page for tail reuse without recording fence.
+            let (mut l_rb, _) = pool.lease(ledger, 12).unwrap();
+            l_rb.advance_filled_tokens(&[10, 20]).unwrap();
+            let (ckpt, _) = pool.checkpoint(ledger, &mut l_rb, Some(s0)).unwrap();
+            let _ = pool.poll(ledger).unwrap();
+            // l_rb has 3 reserved pages: page 0 (written), page 1 (unwritten), page 2 (unwritten).
+            let unwritten_pid = l_rb.page_table()[1];
+            let mut rec = RecordingLedger {
+                inner: ledger,
+                location_overrides: BTreeMap::new(),
+                promote_order: Vec::new(),
+                stream_fences_recorded: 0,
+                fail_reserve_with: None,
+                fail_promote_with: None,
+                fail_seal_with: None,
+                fail_abort_with: None,
+            };
+            let rb_plan = pool.rollback(&mut rec, &mut l_rb, &ckpt, Some(s0)).unwrap();
+            assert_eq!(rb_plan.page_copies[0].1, unwritten_pid);
+            assert_eq!(rec.stream_fences_recorded, 0);
+
+            // Now fork at partial tail on an unsealed page -> must record stream fence!
+            let (_child, fork_plan) = pool.fork(&mut rec, &mut l_rb, 2, 4, Some(s0)).unwrap();
+            assert_eq!(fork_plan.page_copies.len(), 1);
+            assert_eq!(rec.stream_fences_recorded, 1);
+
+            // 4. Non-capacity CacheError surfaces as PoolError::CacheBridge, not Denied::Busy.
+            rec.fail_reserve_with = Some("simulated driver fault".to_owned());
+            let err = pool.lease(&mut rec, 4).unwrap_err();
+            assert!(matches!(err, PoolError::CacheBridge { .. }));
+            rec.fail_reserve_with = None;
+
+            // 5. seal_full_pages error preserves page_table length invariant.
+            let (mut l_err, _) = pool.lease(&mut rec, 8).unwrap();
+            l_err.advance_filled_tokens(&[1, 2, 3, 4]).unwrap();
+            rec.fail_seal_with = Some("simulated seal error".to_owned());
+            let seal_err = pool
+                .seal_full_pages(&mut rec, &mut l_err, None)
+                .unwrap_err();
+            assert!(matches!(seal_err, PoolError::CacheBridge { .. }));
+            assert_eq!(l_err.page_table().len(), l_err.shared_pages() + 1);
+            rec.fail_seal_with = None;
+
+            // 6. checkpoint partial-tail seal error preserves page_table length and leaks zero pages.
+            let (mut l_ckpt_err, _) = pool.lease(&mut rec, 8).unwrap();
+            l_ckpt_err.advance_filled_tokens(&[7, 8]).unwrap();
+            rec.fail_seal_with = Some("simulated partial seal error".to_owned());
+            let ckpt_err = pool
+                .checkpoint(&mut rec, &mut l_ckpt_err, Some(s0))
+                .unwrap_err();
+            assert!(matches!(ckpt_err, PoolError::CacheBridge { .. }));
+            assert_eq!(l_ckpt_err.page_table().len(), l_ckpt_err.shared_pages() + 1);
+            rec.fail_seal_with = None;
+            drop(l_ckpt_err);
+            drop(l_err);
+
+            // 7. rollback abort_reserved error preserves page_table consistency.
+            let (mut l_rb_err, _) = pool.lease(&mut rec, 12).unwrap();
+            l_rb_err.advance_filled_tokens(&[11, 12]).unwrap();
+            let (rb_ckpt, _) = pool.checkpoint(&mut rec, &mut l_rb_err, None).unwrap();
+            l_rb_err.advance_filled_tokens(&[13, 14, 15, 16]).unwrap();
+            rec.fail_abort_with = Some("simulated abort error".to_owned());
+            let rb_err = pool
+                .rollback(&mut rec, &mut l_rb_err, &rb_ckpt, Some(s0))
+                .unwrap_err();
+            assert!(matches!(rb_err, PoolError::CacheBridge { .. }));
+            assert_eq!(
+                l_rb_err.page_table().len(),
+                l_rb_err.shared_pages() + l_rb_err.reserved.len()
+            );
+            rec.fail_abort_with = None;
+        });
+    }
+
+    #[test]
+    fn per_seq_checkpoint_and_retire_record_stream_fences() {
+        let specs = vec![
+            StateSpec::Paged {
+                name: "kv".to_owned(),
+                bytes_per_token: 256,
+                tokens_per_page: 4,
+            },
+            StateSpec::PerSeq {
+                name: "rec".to_owned(),
+                bytes_per_seq: 1024,
+            },
+        ];
+        let frame_size = recommended_frame_size(&specs).unwrap();
+        let ns = test_namespace(&specs, "per-seq-fences");
+
+        with_cpu_ledger(frame_size, 12, |ledger| {
+            let s0 = ledger.register_compute_stream(0x4000).unwrap();
+            let pool = Pool::new(PoolConfig::from_specs(&specs, 12, 5).unwrap(), ns).unwrap();
+
+            let mut rec = RecordingLedger {
+                inner: ledger,
+                location_overrides: BTreeMap::new(),
+                promote_order: Vec::new(),
+                stream_fences_recorded: 0,
+                fail_reserve_with: None,
+                fail_promote_with: None,
+                fail_seal_with: None,
+                fail_abort_with: None,
+            };
+
+            // Partial-page checkpoint with PerSeq slot must still record a dedicated slot fence.
+            let (mut lease, _) = pool.lease(&mut rec, 8).unwrap();
+            lease.advance_filled_tokens(&[1, 2]).unwrap();
+            let (_ckpt_partial, plan_partial) =
+                pool.checkpoint(&mut rec, &mut lease, Some(s0)).unwrap();
+            assert!(plan_partial.slot_copy.is_some());
+            assert_eq!(rec.stream_fences_recorded, 1);
+
+            // Full-page checkpoint with PerSeq slot also records a slot fence.
+            lease.advance_filled_tokens(&[3, 4]).unwrap();
+            let (_ckpt_full, plan_full) = pool.checkpoint(&mut rec, &mut lease, Some(s0)).unwrap();
+            assert!(plan_full.slot_copy.is_some());
+            assert_eq!(rec.stream_fences_recorded, 2);
+
+            // Retire with PerSeq slot records a slot fence for future lease_from / hydrate reuse.
+            let _retired = pool.retire(&mut rec, lease, 4, Some(s0)).unwrap();
+            assert_eq!(rec.stream_fences_recorded, 3);
         });
     }
 }

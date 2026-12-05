@@ -4,10 +4,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use makos_pool::{
-    CopyPlan, PagedFrameLayout, StateSpec, align_frame_size, fetch_host_blob, publish_host_blob,
+    CopyPlan, FetchedBlob, PagedFrameLayout, StateSpec, align_frame_size, fetch_host_blob,
+    publish_host_blob,
 };
 use makos_step::{
     BufferKind, CallArg, DType, LaunchTarget, ProgramKind, StateDecl, StateKind, StepGraph,
@@ -59,6 +61,14 @@ struct TransferLane {
     pre_copy_event: CudaEvent,
     post_copy_event: CudaEvent,
     stream: CudaStream,
+}
+
+struct CacheSessionGuard<'a>(&'a AtomicBool);
+
+impl Drop for CacheSessionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// Configuration for opening a [`ResidentCacheSession`] backed by `VeriCache` directly over
@@ -180,6 +190,47 @@ impl ResidentCacheSession<'_, '_, '_> {
         Ok(published)
     }
 
+    /// Reads one `PerSeq` recurrent state blob from `VeriCache` Host DRAM / NVMe frames into
+    /// host memory without requiring an allocated GPU destination slot yet.
+    pub fn fetch_per_seq_slot_bytes(
+        &mut self,
+        state_name: &str,
+        keys: &[ObjectKey],
+    ) -> Result<Option<FetchedBlob>, CudaError> {
+        let pool = self.resident.states.get(state_name).ok_or_else(|| {
+            CudaError::caller_api(
+                format!("fetch_per_seq_slot_bytes({state_name})"),
+                "declared resident PerSeq state name",
+                state_name,
+                "PerSeq state not found in ResidentResources",
+            )
+        })?;
+        let (_, slot_bytes) = pool.slot_span(0)?;
+        let fetched = match &mut self.backend {
+            SessionBackend::Gpu(cache) => fetch_host_blob(cache, keys, slot_bytes),
+            SessionBackend::Cpu(cache) => fetch_host_blob(cache, keys, slot_bytes),
+        }?;
+        Ok(fetched)
+    }
+
+    /// Uploads previously fetched `PerSeq` host bytes into `dst_slot_id`.
+    pub fn write_per_seq_slot_bytes(
+        &self,
+        state_name: &str,
+        dst_slot_id: u32,
+        bytes: &[u8],
+    ) -> Result<(), CudaError> {
+        let pool = self.resident.states.get(state_name).ok_or_else(|| {
+            CudaError::caller_api(
+                format!("write_per_seq_slot_bytes({state_name})"),
+                "declared resident PerSeq state name",
+                state_name,
+                "PerSeq state not found in ResidentResources",
+            )
+        })?;
+        pool.write_slot_slice_from_host(dst_slot_id, 0, bytes)
+    }
+
     /// Hydrates one `PerSeq` recurrent state slot from `VeriCache` Host DRAM / NVMe frames
     /// directly into `dst_slot_id`. Returns `Ok(None)` if any chunk is absent.
     pub fn hydrate_per_seq_slot(
@@ -188,23 +239,10 @@ impl ResidentCacheSession<'_, '_, '_> {
         dst_slot_id: u32,
         keys: &[ObjectKey],
     ) -> Result<Option<Vec<ReadHit>>, CudaError> {
-        let pool = self.resident.states.get(state_name).ok_or_else(|| {
-            CudaError::caller_api(
-                format!("hydrate_per_seq_slot({state_name})"),
-                "declared resident PerSeq state name",
-                state_name,
-                "PerSeq state not found in ResidentResources",
-            )
-        })?;
-        let (_, slot_bytes) = pool.slot_span(dst_slot_id)?;
-        let fetched = match &mut self.backend {
-            SessionBackend::Gpu(cache) => fetch_host_blob(cache, keys, slot_bytes),
-            SessionBackend::Cpu(cache) => fetch_host_blob(cache, keys, slot_bytes),
-        }?;
-        let Some(blob) = fetched else {
+        let Some(blob) = self.fetch_per_seq_slot_bytes(state_name, keys)? else {
             return Ok(None);
         };
-        pool.write_slot_slice_from_host(dst_slot_id, 0, &blob.bytes)?;
+        self.write_per_seq_slot_bytes(state_name, dst_slot_id, &blob.bytes)?;
         Ok(Some(blob.hits))
     }
 }
@@ -218,6 +256,7 @@ pub struct ResidentResources {
     // Drop order matters: drain and destroy `transfer` streams/events BEFORE freeing weights,
     // carry buffers, or unmapping fixed-address VMM state pools, and release `ctx` last.
     transfer: Mutex<TransferLane>,
+    cache_session_active: AtomicBool,
     weights: BTreeMap<String, ResidentWeight>,
     paged_pool: Option<VmmStatePool>,
     paged_plane_names: BTreeSet<String>,
@@ -391,6 +430,7 @@ impl ResidentResources {
                 post_copy_event,
                 stream: transfer_stream,
             }),
+            cache_session_active: AtomicBool::new(false),
             weights,
             paged_pool,
             paged_plane_names,
@@ -749,10 +789,28 @@ impl ResidentResources {
     where
         F: FnOnce(&mut ResidentCacheSession<'_, '_, '_>) -> Result<Out, CudaError>,
     {
+        if self
+            .cache_session_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(CudaError::caller_api(
+                "ResidentResources::with_cache_session",
+                "at most one active VeriCache session per ResidentResources",
+                "concurrent or re-entrant with_cache_session call",
+                "the permanent external VMM paged slab cannot be simultaneously borrowed by two VeriCache sessions",
+            ));
+        }
+        let _session_guard = CacheSessionGuard(&self.cache_session_active);
         self.ctx.bind_current()?;
         if let Some((gpu_cfg, frame_size)) = self.external_paged_slab_config() {
+            let max_leases = (gpu_cfg.hbm_frames as usize)
+                .saturating_add(cfg.dram_frames as usize)
+                .saturating_add(128)
+                .saturating_add(if cfg.nvme_dir.is_some() { 64 } else { 0 });
             let mut storage_cfg = StorageConfig::new(0, frame_size, cfg.dram_frames.max(1))
                 .with_version_quota(cfg.version_quota)
+                .with_max_leases(max_leases)
                 .with_gpu(gpu_cfg);
             if let Some(ref nvme_dir) = cfg.nvme_dir {
                 storage_cfg = storage_cfg.with_nvme(NvmeConfig::new(nvme_dir, cfg.nvme_frames));
@@ -808,8 +866,11 @@ impl ResidentResources {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut res = Ok(());
-        for &raw_ev in &plan.wait_events {
-            if let Err(err) = lane.stream.wait_raw_event(raw_ev) {
+        for fence in &plan.wait_events {
+            let raw_ev = fence.raw_handle();
+            if raw_ev != 0
+                && let Err(err) = lane.stream.wait_raw_event(raw_ev)
+            {
                 res = Err(err);
                 break;
             }
@@ -854,18 +915,27 @@ impl ResidentResources {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         lane.pre_copy_event.record(compute_stream)?;
         lane.stream.wait_event(&lane.pre_copy_event)?;
-        for &raw_ev in &plan.wait_events {
-            lane.stream.wait_raw_event(raw_ev)?;
+        let res = (|| -> Result<(), CudaError> {
+            for fence in &plan.wait_events {
+                let raw_ev = fence.raw_handle();
+                if raw_ev != 0 {
+                    lane.stream.wait_raw_event(raw_ev)?;
+                }
+            }
+            if let Some(ref paged) = self.paged_pool {
+                paged.enqueue_copy_plan(plan, &lane.stream)?;
+            }
+            for pool in self.states.values() {
+                pool.enqueue_copy_plan(plan, &lane.stream)?;
+            }
+            lane.post_copy_event.record(&lane.stream)?;
+            compute_stream.wait_event(&lane.post_copy_event)?;
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = lane.stream.synchronize();
         }
-        if let Some(ref paged) = self.paged_pool {
-            paged.enqueue_copy_plan(plan, &lane.stream)?;
-        }
-        for pool in self.states.values() {
-            pool.enqueue_copy_plan(plan, &lane.stream)?;
-        }
-        lane.post_copy_event.record(&lane.stream)?;
-        compute_stream.wait_event(&lane.post_copy_event)?;
-        Ok(())
+        res
     }
 }
 

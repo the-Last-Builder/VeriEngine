@@ -27,7 +27,7 @@ impl Default for RecordSampling {
             temperature: 0.0,
             seed: 42,
             record_batch_size: 4,
-            noise_batch_size: 2,
+            noise_batch_size: 1,
         }
     }
 }
@@ -116,6 +116,15 @@ pub trait LogitsSide {
     fn eval_raw_logits_batch(
         &mut self,
         prompts: &[&[u32]],
+        batch_size: usize,
+    ) -> Result<Vec<Vec<f32>>, VerifyError>;
+
+    /// Evaluates the next-token raw `f32` logits vector for each `(prefix, next_token)` single-token
+    /// autoregressive step pair at concurrency `batch_size` (ingests `prefix`, then runs a
+    /// single-token step feeding `next_token` at `pos = prefix.len()`).
+    fn eval_step_raw_logits_batch(
+        &mut self,
+        items: &[(&[u32], u32)],
         batch_size: usize,
     ) -> Result<Vec<Vec<f32>>, VerifyError>;
 }

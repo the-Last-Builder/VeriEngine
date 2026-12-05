@@ -248,6 +248,10 @@ fn toy_eager_vs_cuda_graph_parity_and_oracle_match() {
                 // Fork lease_a at length 10 -> lease_b (shares sealed page 0, copies partial page 1 + PerSeq slot).
                 let (mut lease_b, fork_plan) =
                     pool.fork(ledger, &mut lease_a, 10, 24, Some(s0)).unwrap();
+                assert!(
+                    !fork_plan.wait_events.is_empty(),
+                    "forking partial tail + PerSeq slot on active stream must emit GPU event fence"
+                );
                 engine.apply_copy_plan_async(&fork_plan)?;
                 oracle.apply_copy_plan(&fork_plan);
 
@@ -299,6 +303,22 @@ fn toy_eager_vs_cuda_graph_parity_and_oracle_match() {
                 }
 
                 drop(lease_a);
+                let _ = pool.poll(ledger).unwrap();
+                // Checkpoint lease_b on active stream and verify PerSeq slot_fence propagates to lease_from!
+                let (ckpt_b, ckpt_plan) = pool.checkpoint(ledger, &mut lease_b, Some(s0)).unwrap();
+                assert!(
+                    ckpt_b.slot_fence().is_some(),
+                    "GPU PerSeq checkpoint on active stream must carry a live EventFence"
+                );
+                assert!(!ckpt_plan.wait_events.is_empty());
+                let (lease_c, from_plan) =
+                    pool.lease_from(ledger, &ckpt_b, lease_b.filled_len(), 16).unwrap();
+                assert!(
+                    !from_plan.wait_events.is_empty(),
+                    "lease_from a PerSeq checkpoint must propagate slot_fence into CopyPlan.wait_events"
+                );
+                drop(lease_c);
+                drop(ckpt_b);
                 drop(lease_b);
                 let _ = pool.poll(ledger).unwrap();
                 Ok(())
@@ -790,9 +810,10 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
         GpuModelSide, GpuSpanDiffSide, ModelRuntimeBundle, ModelTokenizer, VeriCacheRunConfig,
     };
     use makos_verify::{
-        ChatMessage, CorpusTier, E2eEvalConfig, RecordConfig, RecordSampling, SpanDiffConfig,
-        Verdict, VerifyError, evaluate_e2e_logits, load_builtin_corpus, read_baseline_parquet,
-        record_baseline, run_span_diff, write_baseline_parquet,
+        BatchInvariantConfig, ChatMessage, CorpusTier, E2eEvalConfig, RecordConfig, RecordSampling,
+        SpanDiffConfig, Verdict, VerifyError, evaluate_batch_invariant, evaluate_e2e_logits,
+        load_builtin_corpus, read_baseline_parquet, record_baseline, run_span_diff,
+        write_baseline_parquet,
     };
 
     struct ToyTestTokenizer {
@@ -920,6 +941,24 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
         Verdict::Pass,
         "equivalent alternate kernel must pass e2e-logits"
     );
+    assert_eq!(
+        alt_eval.mean_kl, 0.0,
+        "bit-identical alternate residual kernel must report exact 0.0 KL"
+    );
+    let alt_eval_bs1 = evaluate_e2e_logits(
+        &mut alt_side,
+        &loaded_baseline,
+        &E2eEvalConfig {
+            batch_size: 1,
+            kl_budget: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        alt_eval_bs1.verdict,
+        Verdict::Pass,
+        "cross-batch bs=1 replay must PASS under self-calibrated bs=4 vs bs=1 noise threshold: {alt_eval_bs1:?}"
+    );
 
     // 3. Tamper 1 scalar constant (`inv_sqrt_d`) inside `paged_attn` launch 1 (`toy_paged_attn`, call index 2)!
     let mut tampered_graph = base_graph.clone();
@@ -1005,6 +1044,150 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
         ) < 1e-5,
         "multi-turn hydrated logits must match single-turn baseline"
     );
+
+    // 6. Multi-turn DRAM + Local NVMe cascade spill parity regression gate:
+    //    Turn 1 has 50 tokens (not a multiple of tokens_per_page=8 -> publishes 6 full KV pages
+    //    + PerSeq slot aligned at token 48) into dram_frames=3 + nvme_frames=32.
+    //    Turn 2 shares the 48-token prefix + 4 new suffix tokens and must hit BOTH DRAM and NVMe
+    //    (proving hot-tier-first hydration eliminates sequential-scan LRU thrashing) with exact
+    //    output-token and logits parity against cold GPU recomputation!
+    let shared_48: Vec<u32> = (0..48u32).map(|i| (i % 60) + 1).collect();
+    let mut cascade_t1 = shared_48.clone();
+    cascade_t1.extend_from_slice(&[5, 6]); // 50 tokens (non-page-aligned)
+    let mut cascade_t2 = shared_48;
+    cascade_t2.extend_from_slice(&[11, 12, 13, 14]); // 52 tokens (+ 4 output = 56 <= 64)
+    let cold_cascade_t2 = ref_side
+        .run_single_turn(&cascade_t2, 4, &greedy)
+        .expect("single-turn cascade baseline");
+    let nvme_dir = dir.join("vericache_nvme");
+    let cascade_report = ref_side
+        .run_multi_turn_with_vericache(
+            &[cascade_t1, cascade_t2],
+            4,
+            &greedy,
+            &VeriCacheRunConfig {
+                dram_frames: 3,
+                nvme_dir: Some(nvme_dir),
+                nvme_frames: 32,
+                tenant_id: "toy-dram-nvme-cascade".to_owned(),
+                evict_gpu_between_turns: true,
+            },
+        )
+        .expect("multi-turn VeriCache GPU -> DRAM -> NVMe cascade");
+    assert_eq!(cascade_report.nvme_frames, 32);
+    assert_eq!(cascade_report.turns[1].hydrated_tokens, 48);
+    assert!(
+        cascade_report.turns[1].dram_hit_pages > 0,
+        "hot-tier-first hydration must hit resident DRAM frames without LRU thrashing (got dram_hits={}, nvme_hits={})",
+        cascade_report.turns[1].dram_hit_pages,
+        cascade_report.turns[1].nvme_hit_pages,
+    );
+    assert!(
+        cascade_report.turns[1].nvme_hit_pages > 0,
+        "cascade spill under dram_frames=3 must also exercise NVMe hydration (got dram_hits={}, nvme_hits={})",
+        cascade_report.turns[1].dram_hit_pages,
+        cascade_report.turns[1].nvme_hit_pages,
+    );
+    assert_eq!(
+        cascade_report.turns[1].output_tokens, cold_cascade_t2.output_tokens,
+        "DRAM+NVMe hydrated output tokens must match cold GPU recomputation exactly"
+    );
+    assert!(
+        max_abs_diff(
+            &cascade_report.turns[1].first_step_logits,
+            &cold_cascade_t2.first_step_logits,
+        ) < 1e-5,
+        "DRAM+NVMe hydrated logits must match cold GPU recomputation"
+    );
+
+    // 7. Generated-page PerSeq publish + multi-turn assistant continuation hydration:
+    //    Turn 1 has 10 prompt tokens + 8 generated tokens (crossing the 16-token full page
+    //    boundary during autoregressive decode). Turn 2 feeds [turn1_prompt + turn1_output + suffix]
+    //    and must hydrate all 16 tokens (both KV pages 0..2 AND PerSeq at length 16) with exact
+    //    logits parity against cold single-turn execution.
+    let gen_t1_prompt: Vec<u32> = (1..=10).collect();
+    let cold_gen_t1 = ref_side
+        .run_single_turn(&gen_t1_prompt, 8, &greedy)
+        .expect("single-turn turn1 generation");
+    assert_eq!(cold_gen_t1.output_tokens.len(), 8);
+    let mut gen_t2_prompt = gen_t1_prompt.clone();
+    gen_t2_prompt.extend_from_slice(&cold_gen_t1.output_tokens);
+    gen_t2_prompt.extend_from_slice(&[42, 43]);
+    let cold_gen_t2 = ref_side
+        .run_single_turn(&gen_t2_prompt, 4, &greedy)
+        .expect("single-turn turn2 continuation baseline");
+    let gen_vc_report = ref_side
+        .run_multi_turn_with_vericache(
+            &[gen_t1_prompt, gen_t2_prompt],
+            8,
+            &greedy,
+            &VeriCacheRunConfig {
+                dram_frames: 16,
+                nvme_dir: None,
+                nvme_frames: 0,
+                tenant_id: "toy-generated-perseq-gate".to_owned(),
+                evict_gpu_between_turns: true,
+            },
+        )
+        .expect("multi-turn generated PerSeq hydration");
+    assert_eq!(
+        gen_vc_report.turns[0].output_tokens,
+        cold_gen_t1.output_tokens
+    );
+    assert_eq!(
+        gen_vc_report.turns[1].hydrated_tokens, 16,
+        "turn 2 must hydrate across full page formed during turn 1 generation"
+    );
+    assert!(
+        max_abs_diff(
+            &gen_vc_report.turns[1].first_step_logits,
+            &cold_gen_t2.first_step_logits,
+        ) < 1e-5,
+        "turn 2 continuation logits after generated-page hydration must match cold run"
+    );
+
+    // 8. Exercise prompt + single-token step `evaluate_batch_invariant` on Toy F32 across
+    //    variable-length prompts (mixed & reversed batches vs bs=1, packed within max_batch_tokens=32).
+    //    Note: Toy uses cuBLASLt SGEMM whose M=1 vs M=4 heuristics may differ by ~1 ULP (5.96e-8),
+    //    so verify tight numerical agreement while confirming the gate executes both paths end-to-end.
+    let bi_prompts: Vec<Vec<u32>> = [2usize, 3, 4, 5, 6, 8, 10, 14]
+        .iter()
+        .enumerate()
+        .map(|(i, &n)| {
+            (0..n as u32)
+                .map(|k| ((i as u32 * 7 + k) % 60) + 1)
+                .collect()
+        })
+        .collect();
+    let bi_prompt_refs: Vec<&[u32]> = bi_prompts.iter().map(Vec::as_slice).collect();
+    let bi_report = evaluate_batch_invariant(
+        &mut ref_side,
+        &bi_prompt_refs,
+        &BatchInvariantConfig {
+            max_prompts: 8,
+            mixed_batch_size: 4,
+        },
+    )
+    .expect("run batch_invariant gate on Toy");
+    assert_eq!(bi_report.prompts_checked, 8);
+    assert_eq!(bi_report.mixed_batch_size, 4);
+    assert!(
+        bi_report.max_abs_diff_mixed < 1e-5
+            && bi_report.max_abs_diff_reversed < 1e-5
+            && bi_report.step_max_abs_diff_mixed < 1e-5
+            && bi_report.step_max_abs_diff_reversed < 1e-5,
+        "Toy F32 mixed/reversed batch diff exceeded 1e-5 tolerance: {bi_report:?}"
+    );
+    let expected_bi_verdict = if bi_report.mismatch_elements_mixed == 0
+        && bi_report.mismatch_elements_reversed == 0
+        && bi_report.step_mismatch_elements_mixed == 0
+        && bi_report.step_mismatch_elements_reversed == 0
+    {
+        Verdict::Pass
+    } else {
+        Verdict::Fail
+    };
+    assert_eq!(bi_report.verdict, expected_bi_verdict);
 
     let _ = fs::remove_dir_all(&dir);
 }

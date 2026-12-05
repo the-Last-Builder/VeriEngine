@@ -151,7 +151,7 @@ pub struct RecordArgs {
     pub batch_size: usize,
 
     /// Alternate batch size for self-calibrated rounding-noise replay.
-    #[arg(long, default_value_t = 2)]
+    #[arg(long, default_value_t = 1)]
     pub noise_batch_size: usize,
 
     /// Sampling temperature (`0.0` = deterministic greedy).
@@ -577,7 +577,15 @@ fn exec_record(
     let io_ms = io_t0.elapsed().as_millis() as u64;
     let total_ms = start.elapsed().as_millis() as u64;
 
-    let facts = vec![
+    let zero_noise_warning = outcome.noise_mean == 0.0 && args.batch_size != args.noise_batch_size;
+    if zero_noise_warning {
+        eprintln!(
+            "[makos-cli] warning: self-calibrated noise_mean is 0.0 across batch_size={} vs noise_batch_size={}; non-batch-invariant candidates will have a zero KL threshold",
+            args.batch_size, args.noise_batch_size
+        );
+    }
+
+    let mut facts = vec![
         FactLine::new("load", Some(load_ms)).field("eager", eager),
         FactLine::new("record", Some(rec_ms))
             .field("tier", corpus.tier.as_str())
@@ -590,6 +598,14 @@ fn exec_record(
             .field("path", args.out.display())
             .field("baseline_sha256", &file_sha),
     ];
+    if zero_noise_warning {
+        facts.push(
+            FactLine::new("warning", None)
+                .field("kind", "zero_noise_calibration")
+                .field("batch_size", args.batch_size)
+                .field("noise_batch_size", args.noise_batch_size),
+        );
+    }
 
     Ok(CommandReport {
         command: "record".to_owned(),
@@ -614,6 +630,7 @@ fn exec_record(
             "noise_mean": outcome.noise_mean,
             "noise_se": outcome.noise_se,
             "noise_max": outcome.noise_max,
+            "zero_noise_warning": zero_noise_warning,
         }),
     })
 }
@@ -666,13 +683,32 @@ fn exec_test(
                 .field(
                     "max_abs_mixed",
                     format!("{:.6e}", bi_rep.max_abs_diff_mixed),
+                )
+                .field("step_mismatch_mixed", bi_rep.step_mismatch_elements_mixed)
+                .field(
+                    "step_mismatch_reversed",
+                    bi_rep.step_mismatch_elements_reversed,
+                )
+                .field(
+                    "step_max_abs_mixed",
+                    format!("{:.6e}", bi_rep.step_max_abs_diff_mixed),
                 ),
         );
         if bi_rep.verdict != Verdict::Pass {
             cmd_rep.verdict = Verdict::Fail;
             cmd_rep.summary = format!(
-                "{}; batch_invariant FAILED (mismatch_mixed={}, mismatch_reversed={})",
-                cmd_rep.summary, bi_rep.mismatch_elements_mixed, bi_rep.mismatch_elements_reversed
+                "{}; batch_invariant FAILED (prompt_mixed={}, prompt_rev={}, step_mixed={}, step_rev={})",
+                cmd_rep.summary,
+                bi_rep.mismatch_elements_mixed,
+                bi_rep.mismatch_elements_reversed,
+                bi_rep.step_mismatch_elements_mixed,
+                bi_rep.step_mismatch_elements_reversed
+            );
+        }
+        if let Some(obj) = cmd_rep.details.as_object_mut() {
+            obj.insert(
+                "batch_invariant".to_owned(),
+                serde_json::to_value(&bi_rep).unwrap_or(serde_json::Value::Null),
             );
         }
     }
@@ -718,26 +754,25 @@ fn exec_diff(
         }
     };
 
-    let program = match &args.program {
-        Some(p) => p.clone(),
-        None => graph_a
-            .graph()
-            .programs
-            .iter()
-            .find_map(|(name, p)| {
-                matches!(p.kind, makos_step::ProgramKind::Step { .. }).then(|| name.clone())
-            })
-            .ok_or_else(|| {
-                VerifyError::verify(
-                    "graph_a.programs",
-                    "at least 1 Step program",
-                    "none",
-                    "graph A declares no Step program",
-                )
-            })?,
-    };
-
     let (prompt_tokens, output_prefix) = resolve_diff_step_input(args)?;
+
+    let mut side = GpuSpanDiffSide::new(bundle, graph_a, graph_b, &prompt_tokens, &output_prefix)?;
+    let dispatched = side.dispatched_program().to_owned();
+    let program = match &args.program {
+        Some(requested) if requested != &dispatched => {
+            return Err(VerifyError::caller_api(
+                "diff.program",
+                format!("program matching staged step input (`{dispatched}`)"),
+                requested.clone(),
+                format!(
+                    "staged step_index={} dispatches `{dispatched}`; omit --program or select a matching --step-index",
+                    args.step_index
+                ),
+            ));
+        }
+        Some(requested) => requested.clone(),
+        None => dispatched,
+    };
 
     eprintln!(
         "[makos-cli] running 64B write-set Span diff on program `{}` (prompt_len={}, step_index={})...",
@@ -746,7 +781,6 @@ fn exec_diff(
         args.step_index
     );
 
-    let mut side = GpuSpanDiffSide::new(bundle, graph_a, graph_b, &prompt_tokens, &output_prefix)?;
     let mut cfg = SpanDiffConfig::new(&program);
     cfg.atol = args.atol;
     cfg.rtol = args.rtol;
@@ -1089,5 +1123,39 @@ mod tests {
             }
             _ => panic!("expected Test subcommand"),
         }
+
+        let rec = CliArgs::try_parse_from(["makos-cli", "record", "--out", "out.parquet"]).unwrap();
+        match rec.command {
+            CliCommand::Record(r) => {
+                assert_eq!(r.batch_size, 4);
+                assert_eq!(r.noise_batch_size, 1);
+                assert_eq!(r.top_k, 20);
+            }
+            _ => panic!("expected Record subcommand"),
+        }
+
+        let empty_diff = DiffArgs {
+            graph_a: None,
+            graph_b: None,
+            candidate: None,
+            program: None,
+            prompt_tokens: None,
+            baseline: None,
+            source: None,
+            step_index: 0,
+            atol: 1e-4,
+            rtol: 1e-3,
+            export_dir: None,
+        };
+        assert!(resolve_diff_step_input(&empty_diff).is_err());
+
+        let token_diff = DiffArgs {
+            prompt_tokens: Some("10, 20, 30".to_owned()),
+            ..empty_diff
+        };
+        assert_eq!(
+            resolve_diff_step_input(&token_diff).unwrap(),
+            (vec![10, 20, 30], Vec::new())
+        );
     }
 }

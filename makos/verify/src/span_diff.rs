@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use makos_step::{
-    BufferKind, CallArg, DType, LaunchTarget, ModuleDecl, OpDecl, StepGraph, VerifiedStepGraph,
+    BufferKind, CallArg, DType, LaunchTarget, ModuleDecl, OpDecl, ParamAccess, ScalarExpr,
+    StepGraph, VerifiedStepGraph,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -348,10 +349,26 @@ fn emit_changed_region(
         .map(|c| c.op.as_str())
         .collect();
 
-    // When both changed spans have identical length (e.g., global kernel swap affecting every
-    // layer's op in-place), keep 1-to-1 per-call checkpoint boundaries so binary search can
-    // pinpoint the exact first diverging call in O(log N)!
-    if a_range.len() == b_range.len() && !a_range.is_empty() {
+    // Split an equal-length changed hunk 1-to-1 ONLY when it is a single call OR every aligned
+    // pair writes the exact same resource set (e.g., global kernel replacement across layers).
+    // Reordered independent ops `[op1(->b1), op2(->b2)] -> [op2(->b2), op1(->b1)]` have differing
+    // per-offset write sets and must stay atomic so binary search never splits their interior.
+    let can_split_one_to_one = a_range.len() == b_range.len()
+        && !a_range.is_empty()
+        && (a_range.len() == 1
+            || (0..a_range.len()).all(|offset| {
+                let ca = a_range.start + offset;
+                let cb = b_range.start + offset;
+                let wa = compute_range_io_sets(ga, program, ca..(ca + 1))
+                    .map(|io| io.writes)
+                    .unwrap_or_default();
+                let wb = compute_range_io_sets(gb, program, cb..(cb + 1))
+                    .map(|io| io.writes)
+                    .unwrap_or_default();
+                wa == wb
+            }));
+
+    if can_split_one_to_one {
         for offset in 0..a_range.len() {
             let ca = a_range.start + offset;
             let cb = b_range.start + offset;
@@ -844,9 +861,15 @@ pub fn run_span_diff(
     }
 
     let io_all_a = compute_range_io_sets(graph_a.graph(), &config.program, 0..plan.calls_a)?;
+    let io_all_b = compute_range_io_sets(graph_b.graph(), &config.program, 0..plan.calls_b)?;
     let mut tracked_a: BTreeSet<ResourceId> = BTreeSet::new();
     tracked_a.extend(io_all_a.reads.iter().cloned());
     tracked_a.extend(io_all_a.writes.iter().cloned());
+    for res in io_all_b.reads.iter().chain(io_all_b.writes.iter()) {
+        if resource_exists_in_graph(graph_a.graph(), res) {
+            tracked_a.insert(res.clone());
+        }
+    }
 
     // Phase A: Single pass on reference graph A recording compact 64B write-set deltas.
     side.reset_to_step_start()?;
@@ -1137,8 +1160,127 @@ fn is_externally_observable(graph: &StepGraph, res: &ResourceId) -> bool {
     }
 }
 
-/// Filters candidate write sets at an aligned boundary `(bound_a, bound_b)` to shared observable
-/// resources, ignoring internal `Workspace` intermediates eliminated by a fused `CallSpan`.
+/// Computes resources live-out at `bound` via kill-aware forward scan over `calls[bound..]`.
+///
+/// A resource is live-out if any call in `bound..` reads it before a guaranteed full-buffer
+/// overwrite (`ParamAccess::Out` at `byte_offset == Const(0)` on an unconditional `Workspace`).
+fn compute_live_out_resources(
+    graph: &StepGraph,
+    program: &str,
+    bound: usize,
+) -> Result<BTreeSet<ResourceId>, VerifyError> {
+    let prog = graph.programs.get(program).ok_or_else(|| {
+        VerifyError::verify(
+            format!("programs.{program}"),
+            "declared program in StepGraph",
+            program,
+            "program not found in StepGraph",
+        )
+    })?;
+    if bound > prog.calls.len() {
+        return Err(VerifyError::caller_api(
+            format!("programs.{program}.bound"),
+            format!("<= {}", prog.calls.len()),
+            bound.to_string(),
+            "liveness bound exceeds call count",
+        ));
+    }
+
+    // Any Workspace accessed with a non-zero `byte_offset` anywhere in the program may be
+    // sub-sliced across calls; never kill it on a `Const(0)` write because higher slices can
+    // still be live for subsequent reads.
+    let mut sub_sliced_workspaces: BTreeSet<String> = BTreeSet::new();
+    for call in &prog.calls {
+        for arg in call.args.values() {
+            if let CallArg::Buffer { name, byte_offset } = arg
+                && !matches!(byte_offset, ScalarExpr::Const(0))
+                && matches!(
+                    graph.buffers.get(name).map(|b| &b.kind),
+                    Some(BufferKind::Workspace)
+                )
+            {
+                sub_sliced_workspaces.insert(name.clone());
+            }
+        }
+    }
+
+    let mut killed: BTreeSet<ResourceId> = BTreeSet::new();
+    let mut live: BTreeSet<ResourceId> = BTreeSet::new();
+
+    for call in &prog.calls[bound..] {
+        let Some(op_decl) = graph.ops.get(&call.op) else {
+            continue;
+        };
+        let mut call_reads: BTreeSet<ResourceId> = BTreeSet::new();
+        for param in &op_decl.params {
+            if !param.access.is_read() {
+                continue;
+            }
+            match call.args.get(&param.name) {
+                Some(CallArg::Buffer { name, .. }) => {
+                    let Some(buf_decl) = graph.buffers.get(name) else {
+                        continue;
+                    };
+                    if matches!(
+                        buf_decl.kind,
+                        BufferKind::Weight { .. }
+                            | BufferKind::Source { .. }
+                            | BufferKind::Peer { .. }
+                    ) {
+                        continue;
+                    }
+                    let id = ResourceId::Buffer(name.clone());
+                    if !killed.contains(&id) {
+                        live.insert(id.clone());
+                    }
+                    call_reads.insert(id);
+                }
+                Some(CallArg::State { name, .. }) => {
+                    let id = ResourceId::State(name.clone());
+                    if !killed.contains(&id) {
+                        live.insert(id.clone());
+                    }
+                    call_reads.insert(id);
+                }
+                _ => {}
+            }
+        }
+
+        let unconditional_op = !op_decl.implementation.launches.is_empty()
+            && op_decl
+                .implementation
+                .launches
+                .iter()
+                .all(|l| l.when.is_none());
+        if !unconditional_op {
+            continue;
+        }
+        for param in &op_decl.params {
+            if param.access != ParamAccess::Out {
+                continue;
+            }
+            if let Some(CallArg::Buffer { name, byte_offset }) = call.args.get(&param.name)
+                && matches!(byte_offset, ScalarExpr::Const(0))
+                && !sub_sliced_workspaces.contains(name)
+                && matches!(
+                    graph.buffers.get(name).map(|b| &b.kind),
+                    Some(BufferKind::Workspace)
+                )
+            {
+                let id = ResourceId::Buffer(name.clone());
+                if !call_reads.contains(&id) {
+                    killed.insert(id);
+                }
+            }
+        }
+    }
+
+    Ok(live)
+}
+
+/// Filters candidate write sets at an aligned boundary `(bound_a, bound_b)` to shared live-out
+/// or externally observable resources, ignoring dead `Workspace` intermediates (including
+/// reused multi-layer workspaces overwritten before their next read).
 fn observable_shared_writes(
     ga: &StepGraph,
     gb: &StepGraph,
@@ -1148,20 +1290,17 @@ fn observable_shared_writes(
     bound_a: usize,
     bound_b: usize,
 ) -> Result<BTreeSet<ResourceId>, VerifyError> {
-    let calls_a = ga.programs[program].calls.len();
-    let calls_b = gb.programs[program].calls.len();
-    let after_a = compute_range_io_sets(ga, program, bound_a..calls_a)?;
-    let after_b = compute_range_io_sets(gb, program, bound_b..calls_b)?;
+    let live_a = compute_live_out_resources(ga, program, bound_a)?;
+    let live_b = compute_live_out_resources(gb, program, bound_b)?;
 
     let mut out = BTreeSet::new();
     for res in writes_a.union(writes_b) {
         if !resource_exists_in_graph(ga, res) || !resource_exists_in_graph(gb, res) {
             continue;
         }
-        let both_write = writes_a.contains(res) && writes_b.contains(res);
-        let read_downstream = after_a.reads.contains(res) || after_b.reads.contains(res);
+        let live = live_a.contains(res) || live_b.contains(res);
         let observable = is_externally_observable(ga, res) || is_externally_observable(gb, res);
-        if both_write || read_downstream || observable {
+        if live || observable {
             out.insert(res.clone());
         }
     }
@@ -1878,5 +2017,232 @@ mod tests {
         assert_eq!(div.b_call_range, 1..2);
         assert_eq!(div.b_ops, vec!["fused_scale_and_state".to_owned()]);
         assert!(div.isolated_replay_confirmed);
+    }
+
+    #[test]
+    fn span_diff_kill_aware_liveness_and_reordered_independent_ops() {
+        let mk_unary_op = |entry: &str| OpDecl {
+            params: vec![
+                OpParam {
+                    name: "src".to_owned(),
+                    kind: ParamKind::Buffer { dtype: DType::F32 },
+                    access: ParamAccess::In,
+                },
+                OpParam {
+                    name: "dst".to_owned(),
+                    kind: ParamKind::Buffer { dtype: DType::F32 },
+                    access: ParamAccess::Out,
+                },
+            ],
+            implementation: OpImpl {
+                scratch: BTreeMap::new(),
+                launches: vec![LaunchDecl {
+                    target: LaunchTarget::Kernel {
+                        module: "m0".to_owned(),
+                        entry: entry.to_owned(),
+                    },
+                    grid: [
+                        ScalarExpr::constant(1),
+                        ScalarExpr::constant(1),
+                        ScalarExpr::constant(1),
+                    ],
+                    block: [32, 1, 1],
+                    shared_mem: ScalarExpr::constant(0),
+                    cluster: None,
+                    pdl: false,
+                    when: None,
+                    args: vec![
+                        LaunchArg::Param {
+                            name: "src".to_owned(),
+                            byte_offset: ScalarExpr::constant(0),
+                        },
+                        LaunchArg::Param {
+                            name: "dst".to_owned(),
+                            byte_offset: ScalarExpr::constant(0),
+                        },
+                    ],
+                }],
+            },
+        };
+        let mk_call = |op: &str, src: &str, dst: &str| CallDecl {
+            op: op.to_owned(),
+            args: BTreeMap::from([
+                (
+                    "src".to_owned(),
+                    CallArg::Buffer {
+                        name: src.to_owned(),
+                        byte_offset: ScalarExpr::constant(0),
+                    },
+                ),
+                (
+                    "dst".to_owned(),
+                    CallArg::Buffer {
+                        name: dst.to_owned(),
+                        byte_offset: ScalarExpr::constant(0),
+                    },
+                ),
+            ]),
+            lane: 0,
+            after: vec![],
+        };
+        let build_graph = |ws_names: &[&str], ops: &[(&str, &str)], calls: Vec<CallDecl>| {
+            let mut b = StepBuilder::new()
+                .var("n_tok", 8)
+                .buffer(
+                    "in_x",
+                    BufferDecl {
+                        kind: BufferKind::Input {
+                            fill: Some(InputRole::Custom("x".to_owned())),
+                        },
+                        dtype: DType::F32,
+                        size_bytes: ScalarExpr::constant(64),
+                        export: false,
+                    },
+                )
+                .buffer(
+                    "out_y",
+                    BufferDecl {
+                        kind: BufferKind::Output {
+                            role: Some(OutputRole::Logits),
+                        },
+                        dtype: DType::F32,
+                        size_bytes: ScalarExpr::constant(64),
+                        export: false,
+                    },
+                )
+                .module(
+                    "m0",
+                    ModuleDecl {
+                        sha256: sha('a'),
+                        source: "m0.cubin".to_owned(),
+                        kind: ModuleKind::Cubin,
+                        target_sm: "sm_120".to_owned(),
+                    },
+                );
+            for &ws in ws_names {
+                b = b.buffer(
+                    ws,
+                    BufferDecl {
+                        kind: BufferKind::Workspace,
+                        dtype: DType::F32,
+                        size_bytes: ScalarExpr::constant(64),
+                        export: false,
+                    },
+                );
+            }
+            for &(op_name, entry) in ops {
+                b = b.op(op_name, mk_unary_op(entry));
+            }
+            b.program(
+                "step",
+                ProgramDecl {
+                    kind: ProgramKind::Step {
+                        graph_capture: true,
+                        batch_role: Some(BatchRole {
+                            tokens_var: "n_tok".to_owned(),
+                            seqs_var: None,
+                        }),
+                    },
+                    calls,
+                },
+            )
+            .verify()
+            .unwrap()
+        };
+
+        // 1. Multi-layer reused Workspace (`ws_tmp`): Layer 0 fuses [op_a(in_x->ws_tmp),
+        //    op_b(ws_tmp->ws_h)] into op_fused(in_x->ws_h), while Layer 1 reuses `ws_tmp`
+        //    (writing `ws_tmp` first via op_a before reading it in op_b).
+        let ga_layers = build_graph(
+            &["ws_tmp", "ws_h"],
+            &[("op_a", "ka"), ("op_b", "kb")],
+            vec![
+                mk_call("op_a", "in_x", "ws_tmp"),
+                mk_call("op_b", "ws_tmp", "ws_h"),
+                mk_call("op_a", "ws_h", "ws_tmp"),
+                mk_call("op_b", "ws_tmp", "out_y"),
+            ],
+        );
+        let gb_layers = build_graph(
+            &["ws_tmp", "ws_h"],
+            &[("op_a", "ka"), ("op_b", "kb"), ("op_fused", "kfused")],
+            vec![
+                mk_call("op_fused", "in_x", "ws_h"),
+                mk_call("op_a", "ws_h", "ws_tmp"),
+                mk_call("op_b", "ws_tmp", "out_y"),
+            ],
+        );
+        let writes_a = BTreeSet::from([
+            ResourceId::Buffer("ws_tmp".to_owned()),
+            ResourceId::Buffer("ws_h".to_owned()),
+        ]);
+        let writes_b = BTreeSet::from([ResourceId::Buffer("ws_h".to_owned())]);
+        let obs = observable_shared_writes(
+            ga_layers.graph(),
+            gb_layers.graph(),
+            "step",
+            &writes_a,
+            &writes_b,
+            2,
+            1,
+        )
+        .unwrap();
+        // `ws_tmp` is killed by Layer 1's `op_a(ws_h -> ws_tmp)` before any read -> MUST NOT be compared!
+        assert_eq!(obs, BTreeSet::from([ResourceId::Buffer("ws_h".to_owned())]));
+
+        // 2. Reordered independent ops `[op_a(in_x->ws_b1), op_b(in_x->ws_b2)]` vs
+        //    `[op_b(in_x->ws_b2), op_a(in_x->ws_b1)]` must NOT split at an interior boundary (1, 1)!
+        let ga_reorder = build_graph(
+            &["ws_b1", "ws_b2"],
+            &[("op_a", "ka"), ("op_b", "kb")],
+            vec![
+                mk_call("op_a", "in_x", "ws_b1"),
+                mk_call("op_b", "in_x", "ws_b2"),
+                mk_call("op_a", "ws_b1", "out_y"),
+            ],
+        );
+        let gb_reorder = build_graph(
+            &["ws_b1", "ws_b2"],
+            &[("op_a", "ka"), ("op_b", "kb")],
+            vec![
+                mk_call("op_b", "in_x", "ws_b2"),
+                mk_call("op_a", "in_x", "ws_b1"),
+                mk_call("op_a", "ws_b1", "out_y"),
+            ],
+        );
+        let plan = diff_step_graphs(&ga_reorder, &gb_reorder, "step").unwrap();
+        assert!(
+            !plan.boundaries.contains(&(1, 1)),
+            "reordered independent ops must stay atomic, got boundaries {:?}",
+            plan.boundaries
+        );
+        assert!(plan.boundaries.contains(&(2, 2)));
+        assert!(plan.boundaries.contains(&(3, 3)));
+
+        // 3. Sub-sliced Workspace (non-zero byte_offset access) must NOT be killed by an
+        //    unconditional Out write at byte_offset=0.
+        let mut sliced_read = mk_call("op_b", "ws_slab", "out_y");
+        sliced_read.args.insert(
+            "src".to_owned(),
+            CallArg::Buffer {
+                name: "ws_slab".to_owned(),
+                byte_offset: ScalarExpr::constant(32),
+            },
+        );
+        let ga_slab = build_graph(
+            &["ws_slab"],
+            &[("op_a", "ka"), ("op_b", "kb")],
+            vec![
+                mk_call("op_a", "in_x", "ws_slab"),
+                // Overwrite at offset 0 before reading offset 32:
+                mk_call("op_a", "in_x", "ws_slab"),
+                sliced_read,
+            ],
+        );
+        let slab_live = compute_live_out_resources(ga_slab.graph(), "step", 1).unwrap();
+        assert!(
+            slab_live.contains(&ResourceId::Buffer("ws_slab".to_owned())),
+            "sub-sliced workspace must remain live across offset-0 overwrite"
+        );
     }
 }

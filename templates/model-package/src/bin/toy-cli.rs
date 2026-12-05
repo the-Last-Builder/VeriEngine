@@ -35,7 +35,7 @@ impl ToyByteTokenizer {
         let modulo = (self.vocab_size.saturating_sub(1)).max(1);
         let mut out: Vec<u32> = bytes
             .iter()
-            .take(64)
+            .take(32)
             .map(|&b| ((b as usize % modulo) + 1) as u32)
             .collect();
         if out.is_empty() {
@@ -89,7 +89,10 @@ fn load_artifact_or_placeholder(dir: &Path, name: &str, target_sm: &str) -> ToyK
 }
 
 fn main() -> ExitCode {
-    let cfg = ToyModelConfig::default();
+    let cfg = ToyModelConfig {
+        max_context_tokens: 128,
+        ..ToyModelConfig::default()
+    };
     let target_sm = std::env::var("MAKOS_TARGET_ARCH").unwrap_or_else(|_| "sm_120".to_owned());
     let artifact_dir = std::env::var("MAKOS_TOY_ARTIFACTS")
         .map(PathBuf::from)
@@ -132,7 +135,7 @@ fn main() -> ExitCode {
         layout_tag: "toy-f32-ref".to_owned(),
         max_batch_tokens: cfg.max_batch_tokens as usize,
         max_batch_seqs: cfg.max_batch_seqs as usize,
-        kv_pool_pages: 32,
+        kv_pool_pages: 64,
         per_seq_slots: 8,
         state_dtypes: BTreeMap::from([
             (KV_STATE_NAME.to_owned(), DType::F32),

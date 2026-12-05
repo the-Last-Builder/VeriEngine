@@ -3414,6 +3414,12 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
     let compute_raw = eng.primary_compute_stream_raw();
     resident
         .with_cache_session(ResidentCacheConfig::new(4), |session| {
+            // Re-entrant / concurrent session on the same external VMM slab must be rejected.
+            let nested_err = resident
+                .with_cache_session(ResidentCacheConfig::new(2), |_| Ok(()))
+                .expect_err("nested with_cache_session must fail with CallerApi");
+            assert_eq!(nested_err.category, ErrorCategory::CallerApi);
+
             let ledger = session.ledger();
             let s0 = ledger
                 .register_compute_stream(compute_raw)
@@ -3475,6 +3481,14 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
             Ok(())
         })
         .expect("merged-frame PageLedger roundtrip");
+
+    // Guard must release after the first session closes so a subsequent session succeeds.
+    resident
+        .with_cache_session(ResidentCacheConfig::new(2), |session| {
+            assert_eq!(session.ledger().total_pages(), 4);
+            Ok(())
+        })
+        .expect("sequential cache session after release");
 
     let _ = fs::remove_dir_all(&dir);
 }

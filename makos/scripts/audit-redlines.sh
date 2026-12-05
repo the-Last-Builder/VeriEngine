@@ -288,12 +288,19 @@ forbidden_link_re = re.compile(
     re.I,
 )
 forbidden_cargo_link_re = re.compile(
-    r'cargo:rustc-link-lib\s*=\s*[^\n"]*(?:cuda|cudart|cublas|nccl|cupti)',
+    r'cargo:rustc-link-(?:lib|arg)\s*=\s*[^\n"]*(?:cuda|cudart|cublas|nccl|cupti)',
     re.I,
 )
 packages_by_id = {p["id"]: p for p in metadata["packages"]}
 resolve_nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
 workspace_members = set(metadata["workspace_members"])
+forbidden_transitive_sys = {
+    "cudarc",
+    "cuda-sys",
+    "cublas-sys",
+    "nccl-sys",
+    "cupti-sys",
+}
 reachable_ws_dirs = []
 if pkg is not None:
     visited = set()
@@ -303,9 +310,13 @@ if pkg is not None:
         if nid in visited:
             continue
         visited.add(nid)
-        if nid in workspace_members:
-            p = packages_by_id.get(nid)
-            if p is not None:
+        p = packages_by_id.get(nid)
+        if p is not None:
+            if p["name"] in forbidden_transitive_sys:
+                failures.append(
+                    f"makos-cuda: forbidden transitive build-time CUDA crate `{p['name']}` (runtime dlopen only)"
+                )
+            if nid in workspace_members:
                 reachable_ws_dirs.append((p["name"], pathlib.Path(p["manifest_path"]).resolve().parent))
         node = resolve_nodes.get(nid)
         if node is not None:
@@ -323,7 +334,7 @@ for wname, wdir in sorted(set(reachable_ws_dirs)):
             )
         if forbidden_cargo_link_re.search(text):
             failures.append(
-                f"{rs_file.relative_to(repo_root)} ({wname}): forbidden build-time CUDA cargo:rustc-link-lib directive (runtime dlopen only)"
+                f"{rs_file.relative_to(repo_root)} ({wname}): forbidden build-time CUDA cargo:rustc-link-lib/arg directive (runtime dlopen only)"
             )
 
 # Every `unsafe {` block / `unsafe impl` / `unsafe fn` in makos/cuda/src/ must have an
@@ -429,6 +440,61 @@ else:
             if not re.search(r"(?m)^\s*#!\[forbid\(unsafe_code\)\]\s*$", src_text):
                 failures.append(f"{src_path}: missing active `#![forbid(unsafe_code)]` crate attribute")
 
+    # Audit full transitive closure for build-time CUDA linkage crates and HTTP frontend crates.
+    packages_by_id = {p["id"]: p for p in metadata["packages"]}
+    resolve_nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
+    workspace_members = set(metadata["workspace_members"])
+    forbidden_transitive = {
+        "cudarc",
+        "cuda-sys",
+        "cublas-sys",
+        "nccl-sys",
+        "cupti-sys",
+        "axum",
+        "hyper",
+        "tower",
+        "vllm-server",
+    }
+    forbidden_link_re = re.compile(
+        r'#\[(?:cfg_attr\s*\([^)]*,\s*)?link\s*\([^)]*(?:cuda|cudart|cublas|nccl|cupti)[^)]*\)',
+        re.I,
+    )
+    forbidden_cargo_link_re = re.compile(
+        r'cargo:rustc-link-(?:lib|arg)\s*=\s*[^\n"]*(?:cuda|cudart|cublas|nccl|cupti)',
+        re.I,
+    )
+    visited = set()
+    stack = [pkg["id"]]
+    reachable_ws_dirs = []
+    while stack:
+        nid = stack.pop()
+        if nid in visited:
+            continue
+        visited.add(nid)
+        p = packages_by_id.get(nid)
+        if p is not None:
+            if p["name"] in forbidden_transitive:
+                failures.append(f"makos-cli: forbidden transitive dependency `{p['name']}`")
+            if nid in workspace_members:
+                reachable_ws_dirs.append((p["name"], pathlib.Path(p["manifest_path"]).resolve().parent))
+        node = resolve_nodes.get(nid)
+        if node is not None:
+            for dep_edge in node.get("deps", []):
+                stack.append(dep_edge["pkg"])
+    for wname, wdir in sorted(set(reachable_ws_dirs)):
+        for rs_file in sorted(wdir.rglob("*.rs")):
+            if any(part in ("target", ".git") for part in rs_file.parts):
+                continue
+            text = rs_file.read_text(encoding="utf-8")
+            if forbidden_link_re.search(text):
+                failures.append(
+                    f"{rs_file.relative_to(repo_root)} ({wname}): forbidden build-time CUDA #[link(...)] attribute"
+                )
+            if forbidden_cargo_link_re.search(text):
+                failures.append(
+                    f"{rs_file.relative_to(repo_root)} ({wname}): forbidden build-time CUDA cargo:rustc-link-lib/arg directive"
+                )
+
 if (cli_dir / "build.rs").exists():
     failures.append("makos/cli/build.rs: build scripts are forbidden in makos-cli")
 
@@ -466,6 +532,7 @@ if [[ -d "$REPO_ROOT/templates/model-package" ]]; then
 import json
 import os
 import pathlib
+import re
 import sys
 
 repo_root = pathlib.Path(sys.argv[1])
@@ -499,6 +566,58 @@ else:
                 failures.append("makos-model-package-template: `vericache` must set `default-features = false`")
             if "cuda" in dep.get("features", []):
                 failures.append("makos-model-package-template: must not enable `vericache/cuda`")
+
+    packages_by_id = {p["id"]: p for p in metadata["packages"]}
+    resolve_nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
+    workspace_members = set(metadata["workspace_members"])
+    forbidden_transitive_sys = {
+        "cudarc",
+        "cuda-sys",
+        "cublas-sys",
+        "nccl-sys",
+        "cupti-sys",
+    }
+    forbidden_link_re = re.compile(
+        r'#\[(?:cfg_attr\s*\([^)]*,\s*)?link\s*\([^)]*(?:cuda|cudart|cublas|nccl|cupti)[^)]*\)',
+        re.I,
+    )
+    forbidden_cargo_link_re = re.compile(
+        r'cargo:rustc-link-(?:lib|arg)\s*=\s*[^\n"]*(?:cuda|cudart|cublas|nccl|cupti)',
+        re.I,
+    )
+    visited = set()
+    stack = [pkg["id"]]
+    reachable_ws_dirs = []
+    while stack:
+        nid = stack.pop()
+        if nid in visited:
+            continue
+        visited.add(nid)
+        p = packages_by_id.get(nid)
+        if p is not None:
+            if p["name"] in forbidden_transitive_sys:
+                failures.append(
+                    f"makos-model-package-template: forbidden transitive build-time CUDA crate `{p['name']}`"
+                )
+            if nid in workspace_members:
+                reachable_ws_dirs.append((p["name"], pathlib.Path(p["manifest_path"]).resolve().parent))
+        node = resolve_nodes.get(nid)
+        if node is not None:
+            for dep_edge in node.get("deps", []):
+                stack.append(dep_edge["pkg"])
+    for wname, wdir in sorted(set(reachable_ws_dirs)):
+        for rs_file in sorted(wdir.rglob("*.rs")):
+            if any(part in ("target", ".git") for part in rs_file.parts):
+                continue
+            text = rs_file.read_text(encoding="utf-8")
+            if forbidden_link_re.search(text):
+                failures.append(
+                    f"{rs_file.relative_to(repo_root)} ({wname}): forbidden build-time CUDA #[link(...)] attribute"
+                )
+            if forbidden_cargo_link_re.search(text):
+                failures.append(
+                    f"{rs_file.relative_to(repo_root)} ({wname}): forbidden build-time CUDA cargo:rustc-link-lib/arg directive"
+                )
 
 clippy_toml = tpl_dir / "clippy.toml"
 if not clippy_toml.exists():
