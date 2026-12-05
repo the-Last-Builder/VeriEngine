@@ -2,7 +2,7 @@
 #[cfg(verus_only)]
 use transfer::context::EventSourceKind;
 use transfer::context::SlotToken;
-use transfer::cuda::{self, CudaBuffer, CudaHostBuffer, CudaSlice, CudaStream};
+use transfer::cuda::{self, CudaBuffer, CudaEvent, CudaHostBuffer, CudaSlice, CudaStream};
 use transfer::domain::DeviceId;
 use transfer::host::{self, HostContext};
 use transfer::transport::ByteTransport;
@@ -21,7 +21,7 @@ use crate::CacheError;
 use crate::device::{DeviceRuntime, DeviceSlotParts};
 use crate::lease::DeviceLeaseGuard;
 use crate::policy::{EvictionPolicy, PeerRoutingPolicy, TieringPolicy};
-use crate::resources::{GpuConfig, ShardCaps};
+use crate::resources::{GpuConfig, GpuSlabSource, ShardCaps};
 
 /// CUDA implementation of the facade's device runtime.
 pub struct CudaRuntime;
@@ -271,6 +271,8 @@ fn download_gpu_slot_internal<'a, T: ByteTransport>(
 verus! {
 
 impl DeviceRuntime for CudaRuntime {
+    type Event = CudaEvent;
+
     type Backend<'a> = CudaBackend<'a>;
 
     type Slot = GpuSlot;
@@ -283,16 +285,35 @@ impl DeviceRuntime for CudaRuntime {
         CudaBackend<'a>,
         CacheError,
     > {
-        CudaBackend::new(
-            core,
-            Tracked(caps.instance.borrow()),
-            Tracked(caps.alloc.borrow_mut()),
-            caps.mint_event(Ghost(EventSourceKind::cuda_stream())),
-            config.device_id,
-            config.hbm_frames,
-            config.event_ring_size,
-            config.pin_host_dram,
-        ).map_err(CacheError::Core)
+        match config.slab_source {
+            GpuSlabSource::Owned => CudaBackend::new(
+                core,
+                Tracked(caps.instance.borrow()),
+                Tracked(caps.alloc.borrow_mut()),
+                caps.mint_event(Ghost(EventSourceKind::cuda_stream())),
+                config.device_id,
+                config.hbm_frames,
+                config.event_ring_size,
+                config.pin_host_dram,
+            )
+            .map_err(CacheError::Core),
+            GpuSlabSource::ExternalVmm { base_ptr } => {
+                let frame_size = core.frame_size();
+                CudaBackend::with_external_slab(
+                    core,
+                    Tracked(caps.instance.borrow()),
+                    Tracked(caps.alloc.borrow_mut()),
+                    caps.mint_event(Ghost(EventSourceKind::cuda_stream())),
+                    config.device_id,
+                    base_ptr,
+                    config.hbm_frames,
+                    config.event_ring_size,
+                    config.pin_host_dram,
+                    frame_size,
+                )
+                .map_err(CacheError::Core)
+            }
+        }
     }
 
     fn attach_pinned_host<'a>(
@@ -318,6 +339,27 @@ impl DeviceRuntime for CudaRuntime {
             caps.mint_event(Ghost(EventSourceKind::cuda_stream())),
         ).map_err(|e| CacheError::Core(CoreError::Backend { kind: 1, code: e.0 }))?;
         Ok(GpuStream { stream, timeline, device_id })
+    }
+
+    fn adopt_external_stream<'a, T: ByteTransport>(
+        engine: &mut DistributedEngine<'a, T, CudaBackend<'a>>,
+        caps: &mut ShardCaps,
+        raw_stream: usize,
+    ) -> Result<GpuStream, CacheError> {
+        let device_id = engine.device().ok_or(CoreError::UnsupportedTier)?.device();
+        let timeline = engine.register_timeline(TimelineKind::CudaStream { device: device_id })?;
+        let stream = CudaStream::adopt_raw(
+            device_id,
+            raw_stream,
+            caps.mint_event(Ghost(EventSourceKind::cuda_stream())),
+        ).map_err(|e| CacheError::Core(CoreError::Backend { kind: 1, code: e.0 }))?;
+        Ok(GpuStream { stream, timeline, device_id })
+    }
+
+    #[cfg_attr(not(verus_only), allow(unused_variables))]
+    fn alloc_event(caps: &mut ShardCaps, device: DeviceId) -> Result<CudaEvent, CacheError> {
+        CudaEvent::new(device, Ghost(caps.node), Tracked(caps.instance.borrow()))
+            .map_err(|e| CacheError::Core(CoreError::Backend { kind: 1, code: e.0 }))
     }
 
     fn new_staging(caps: &mut ShardCaps, frame_size: usize) -> Result<CudaStaging, CacheError> {

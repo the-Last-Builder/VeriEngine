@@ -29,6 +29,8 @@ mod cuda_runtime;
 pub mod device;
 #[cfg(feature = "rdma")]
 pub mod lease;
+#[cfg(feature = "rdma")]
+pub mod page_ledger;
 pub mod policy;
 #[cfg(feature = "rdma")]
 pub mod resources;
@@ -47,6 +49,11 @@ pub use cuda_runtime::{CudaRuntime, GpuSlot, GpuStream};
 pub use device::{CpuOnlyRuntime, DeviceRuntime, NoDeviceSlot, NoDeviceStream};
 #[cfg(feature = "rdma")]
 pub use lease::{DeviceLeaseGuard, GpuLeaseGuard, HostLeaseGuard};
+#[cfg(feature = "rdma")]
+pub use page_ledger::{
+    ComputeStreamId, ComputeSyncToken, PLACEHOLDER_KEY_DOMAIN, PageLease, PageLedger, PageState,
+    ReapSummary, ReservedPage, SealOutcome, placeholder_key,
+};
 pub use policy::{
     CascadeTiering, ConsistentHashPeers, DataDomain, DefaultPolicy, EvictionPolicy, HitLocation,
     LruEviction, NoEviction, NoTiering, PeerMeta, PeerRoutingPolicy, PolicySet, ProbeAllPeers,
@@ -54,8 +61,8 @@ pub use policy::{
 };
 #[cfg(feature = "rdma")]
 pub use resources::{
-    AttachedStorage, GpuConfig, HostSlabRegion, NodeStorage, NvmeConfig, PeerLink, RdmaConfig,
-    StorageConfig,
+    AttachedStorage, GpuConfig, GpuSlabSource, HostSlabRegion, NodeStorage, NvmeConfig, PeerLink,
+    RdmaConfig, StorageConfig,
 };
 #[cfg(feature = "rdma")]
 pub use target::{DeviceDst, DeviceSrc, GpuDst, GpuSrc, ReadTarget, WriteSource};

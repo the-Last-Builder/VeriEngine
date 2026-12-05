@@ -6,7 +6,7 @@ use transfer::rdma::{AccessFlags, ProtectionDomain};
 use transfer::transport::ByteTransport;
 use vericache_core::backends::host::HostBackend;
 use vericache_core::backends::rdma::RdmaBackend;
-use vericache_core::backends::{DeviceBackend, DeviceSlice, NoDevice};
+use vericache_core::backends::{DeviceBackend, DeviceEvent, DeviceSlice, NoDevice, NoDeviceEvent};
 use vericache_core::engine::DistributedEngine;
 use vericache_core::kernel::CacheCore;
 use vericache_core::provenance::ValueCertificate;
@@ -25,7 +25,8 @@ pub struct DeviceSlotParts<'storage, 'slot, D: DeviceBackend<'storage>> {
 
 /// Adapts storage initialization and caller-owned DMA resources to a verified backend.
 pub trait DeviceRuntime: 'static {
-    type Backend<'a>: DeviceBackend<'a> + 'a;
+    type Event: DeviceEvent;
+    type Backend<'a>: DeviceBackend<'a, Event = Self::Event> + 'a;
     type Slot;
     type Stream;
     type Staging;
@@ -52,6 +53,17 @@ pub trait DeviceRuntime: 'static {
         engine: &mut DistributedEngine<'a, T, Self::Backend<'a>>,
         caps: &mut ShardCaps,
     ) -> Result<Self::Stream, CacheError>;
+
+    /// Adopt an externally owned compute stream (e.g., an inference runtime's `CUstream`)
+    /// without taking ownership of its lifetime, and register a timeline for it.
+    fn adopt_external_stream<'a, T: ByteTransport>(
+        engine: &mut DistributedEngine<'a, T, Self::Backend<'a>>,
+        caps: &mut ShardCaps,
+        raw_stream: usize,
+    ) -> Result<Self::Stream, CacheError>;
+
+    /// Allocate a hardware synchronization event on `device`.
+    fn alloc_event(caps: &mut ShardCaps, device: DeviceId) -> Result<Self::Event, CacheError>;
 
     fn new_staging(caps: &mut ShardCaps, frame_size: usize) -> Result<Self::Staging, CacheError>;
 
@@ -137,6 +149,7 @@ pub struct NoDeviceSlot;
 pub struct NoDeviceStream;
 
 impl DeviceRuntime for CpuOnlyRuntime {
+    type Event = NoDeviceEvent;
     type Backend<'a> = NoDevice;
     type Slot = NoDeviceSlot;
     type Stream = NoDeviceStream;
@@ -166,6 +179,18 @@ impl DeviceRuntime for CpuOnlyRuntime {
         _engine: &mut DistributedEngine<'a, T, NoDevice>,
         _caps: &mut ShardCaps,
     ) -> Result<NoDeviceStream, CacheError> {
+        Err(CoreError::UnsupportedTier.into())
+    }
+
+    fn adopt_external_stream<'a, T: ByteTransport>(
+        _engine: &mut DistributedEngine<'a, T, NoDevice>,
+        _caps: &mut ShardCaps,
+        _raw_stream: usize,
+    ) -> Result<NoDeviceStream, CacheError> {
+        Err(CoreError::UnsupportedTier.into())
+    }
+
+    fn alloc_event(_caps: &mut ShardCaps, _device: DeviceId) -> Result<NoDeviceEvent, CacheError> {
         Err(CoreError::UnsupportedTier.into())
     }
 

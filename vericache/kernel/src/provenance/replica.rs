@@ -1,6 +1,6 @@
 use super::*;
 use foundation::{
-    history::{History, reachable, reachable_satisfies_invariant},
+    history::{reachable, reachable_satisfies_invariant, History},
     order::is_last,
     space::conflict_at,
     value::*,
@@ -547,6 +547,68 @@ impl PendingPutProof {
         reveal(PendingPutProof::pending);
         assert(preserves_destination(l, l, node, self.certificate.slot.loc));
         self.certificate
+    }
+
+    /// A pending direct byte write (such as an asynchronous external compute kernel)
+    /// certifies `slot` once `writer` is observed, provided no later event writes `slot.loc`.
+    pub proof fn direct_write(
+        before: KnowledgeLedger,
+        l: KnowledgeLedger,
+        node: NodeId,
+        writer: TransferEvent,
+        slot: SlotRef,
+        bytes: Seq<u8>,
+    ) -> (c: Self)
+        requires
+            complete_receipts(before),
+            !before.submitted.dom().contains(writer),
+            before.submitted.map().submap_of(l.submitted.map()),
+            l.submitted.dom() == before.submitted.dom().insert(writer),
+            slot.well_formed(),
+            bytes.len() == slot.sub_len,
+            l.submitted.map()[writer].access.writes.contains(slot.loc),
+            effect_implies(l.submitted.map()[writer].effect, splice_bytes(slot, bytes)),
+        ensures
+            c.certificate == (ValueCertificate {
+                writer,
+                slot,
+                bytes,
+                proof: ValueProof::HostWrite,
+            }),
+            c.events == seq![writer],
+            c.pending(l, node),
+    {
+        let cert = ValueCertificate { writer, slot, bytes, proof: ValueProof::HostWrite };
+        let c = PendingPutProof { certificate: cert, events: seq![writer] };
+        reveal(PendingPutProof::pending);
+        assert forall|after: KnowledgeLedger|
+            preserves_destination(l, after, node, slot.loc) && #[trigger] c.observed(
+                after,
+                node,
+            ) implies replica_valid(after, node, cert) by {
+            assert(c.events[0] == writer);
+            assert(after.citations(node).contains(writer));
+            assert(event_succeeded(after, node, writer));
+            vstd::imap_lib::lemma_submap_of_trans(
+                before.submitted.map(),
+                l.submitted.map(),
+                after.submitted.map(),
+            );
+            assert forall|h, run|
+                reachable(h) && valid_run(h, run) && ledger_consistent_with_history(
+                    after,
+                    node,
+                    h,
+                    run,
+                ) implies #[trigger] certificate_valid_in(cert, h, run)
+                && recorded_writer_certified(cert, after, node, h) by {
+                assert(after.submitted.map()[writer] == l.submitted.map()[writer]);
+                let est = lemma_host_write_certifies(after, node, h, run, writer, slot, bytes);
+                assert(est == cert);
+                latest_recorded_writer(before, after, node, cert, h, run);
+            }
+        }
+        c
     }
 
     pub proof fn single(copy: ReplicaCopy, l: KnowledgeLedger, node: NodeId) -> (c: Self)

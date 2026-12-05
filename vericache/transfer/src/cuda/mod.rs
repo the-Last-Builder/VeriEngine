@@ -22,17 +22,17 @@ use vstd::tokens::InstanceId;
 use vstd::tokens::KeyValueToken;
 
 pub use host::{
-    CudaHostBuffer, CudaHostRegistration, alloc_host, alloc_host_slab, free_host, free_host_slab,
-    host_register, host_unregister, host_unregister_slab,
+    alloc_host, alloc_host_slab, free_host, free_host_slab, host_register, host_unregister,
+    host_unregister_slab, CudaHostBuffer, CudaHostRegistration,
 };
 #[cfg(verus_only)]
 use proofs::*;
 use stream::EnqueuedCopy;
 #[cfg(verus_only)]
-pub use stream::copy_admitted;
+pub use stream::{copy_admitted, external_write_admitted};
 pub use stream::{
-    CudaEvent, CudaStream, event_query, event_record, memcpy_async, stream_synchronize,
-    stream_wait_event,
+    event_query, event_record, memcpy_async, record_external_device_write, record_stream_fence,
+    stream_synchronize, stream_wait_event, CudaEvent, CudaStream,
 };
 
 verus! {
@@ -68,6 +68,8 @@ pub(super) struct SlabMemory {
     pub(super) num_slots: usize,
     pub(super) slot_len: usize,
     pub(super) kind: CudaPointerKind,
+    #[cfg_attr(not(verus_only), allow(dead_code))]
+    pub(super) owned: bool,
     #[cfg_attr(not(verus_only), allow(dead_code))]
     pub(super) node: Ghost<NodeId>,
     #[cfg_attr(not(verus_only), allow(dead_code))]
@@ -275,6 +277,17 @@ impl CudaBuffer {
         self.memory.well_formed() && self.memory.kind is Device
     }
 
+    pub closed spec fn is_owned(&self) -> bool {
+        self.memory.owned
+    }
+
+    pub fn is_owned_val(&self) -> (r: bool)
+        ensures
+            r == self.is_owned(),
+    {
+        self.memory.owned
+    }
+
     pub fn device(&self) -> (d: DeviceId)
         requires
             self.well_formed(),
@@ -407,7 +420,7 @@ pub fn alloc_device(Tracked(source): Tracked<&mut AllocSource>, device: DeviceId
         match r {
             Err(_) => *final(source) == *old(source),
             Ok((buf, tok)) => {
-                &&& buf.well_formed() && buf.instance_id() == old(source).id()
+                &&& buf.well_formed() && buf.is_owned() && buf.instance_id() == old(source).id()
                 &&& buf.num_slots() == 1 && buf.slot_len() == len
                 &&& buf.node() == old(source).node() && buf.space() == old(source).space_for(
                     SPACE_GPU,
@@ -430,6 +443,7 @@ pub fn alloc_device(Tracked(source): Tracked<&mut AllocSource>, device: DeviceId
                     num_slots: 1,
                     slot_len: len,
                     kind: CudaPointerKind::Device(device),
+                    owned: true,
                     node: Ghost(node),
                     space: Ghost(space),
                     instance: Ghost(source.id()),
@@ -454,7 +468,7 @@ pub fn alloc_device_slab(
         match r {
             Err(_) => *final(source) == *old(source),
             Ok((buf, tokens)) => {
-                &&& buf.well_formed() && buf.instance_id() == old(source).id()
+                &&& buf.well_formed() && buf.is_owned() && buf.instance_id() == old(source).id()
                 &&& buf.num_slots() == num_slots && buf.slot_len() == slot_len
                 &&& buf.node() == old(source).node() && buf.space() == old(source).space_for(
                     SPACE_GPU,
@@ -482,6 +496,69 @@ pub fn alloc_device_slab(
                     num_slots,
                     slot_len,
                     kind: CudaPointerKind::Device(device),
+                    owned: true,
+                    node: Ghost(node),
+                    space: Ghost(space),
+                    instance: Ghost(source.id()),
+                },
+            },
+            Tracked(tokens),
+        ),
+    )
+}
+
+/// Adopt an externally allocated, permanently mapped device slab (e.g., a CUDA VMM state pool)
+/// without transferring `cuMemFree` ownership to `VeriCache`.
+pub fn adopt_device_slab(
+    Tracked(source): Tracked<&mut AllocSource>,
+    device: DeviceId,
+    base_ptr: usize,
+    num_slots: usize,
+    slot_len: usize,
+) -> (r: Result<(CudaBuffer, Tracked<Map<usize, SlotToken>>), CudaError>)
+    requires
+        base_ptr != 0,
+        num_slots >= 1,
+        slot_len >= 1,
+        num_slots * slot_len <= usize::MAX,
+        base_ptr + num_slots * slot_len <= usize::MAX,
+        old(source).well_formed(),
+    ensures
+        match r {
+            Err(_) => *final(source) == *old(source),
+            Ok((buf, tokens)) => {
+                &&& buf.well_formed() && !buf.is_owned() && buf.instance_id() == old(source).id()
+                &&& buf.num_slots() == num_slots && buf.slot_len() == slot_len
+                &&& buf.node() == old(source).node() && buf.space() == old(source).space_for(
+                    SPACE_GPU,
+                    device,
+                )
+                &&& final(source).allocated_slab(*old(source), buf.space(), num_slots, tokens@)
+            },
+        },
+{
+    if base_ptr == 0 || num_slots == 0 || slot_len == 0 {
+        return Err(CudaError::INVALID_VALUE);
+    }
+    let Some(total) = num_slots.checked_mul(slot_len) else {
+        return Err(CudaError::INVALID_VALUE);
+    };
+    if total == 0 || base_ptr.checked_add(total).is_none() {
+        return Err(CudaError::INVALID_VALUE);
+    }
+    let allocation = ffi::raw_adopt_device_slab(device, base_ptr, total)?;
+    let ghost node = source.node();
+    let ghost space = MemorySpace::gpu(device, source.next_alloc_id());
+    let tracked tokens = source.allocate_slab_in(space, num_slots);
+    Ok(
+        (
+            CudaBuffer {
+                memory: SlabMemory {
+                    allocation,
+                    num_slots,
+                    slot_len,
+                    kind: CudaPointerKind::Device(device),
+                    owned: false,
                     node: Ghost(node),
                     space: Ghost(space),
                     instance: Ghost(source.id()),
@@ -527,6 +604,7 @@ pub fn free_device(
     requires
         old(_ctx).ready(instance.id(), buf.node()),
         buf.well_formed(),
+        buf.is_owned(),
         buf.num_slots() == 1,
         buf.instance_id() == instance.id(),
         can_reclaim_slot(instance.id(), buf.slot_loc(0), tok, *infos, *knows, cited),
@@ -581,6 +659,7 @@ pub fn free_device_slab(
     requires
         old(_ctx).ready(instance.id(), buf.node()),
         buf.well_formed(),
+        buf.is_owned(),
         buf.instance_id() == instance.id(),
         can_reclaim_slab(
             instance.id(),

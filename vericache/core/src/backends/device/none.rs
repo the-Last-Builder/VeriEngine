@@ -12,6 +12,8 @@ pub struct NoDeviceBuffer;
 
 pub struct NoDeviceStream;
 
+pub struct NoDeviceEvent;
+
 pub struct NoDeviceSlice;
 
 impl RdmaRegisterableSlab for NoDeviceBuffer {
@@ -108,6 +110,32 @@ impl DeviceStream for NoDeviceStream {
     }
 }
 
+impl DeviceEvent for NoDeviceEvent {
+    open spec fn well_formed(&self) -> bool {
+        false
+    }
+
+    open spec fn device_spec(&self) -> DeviceId {
+        0
+    }
+
+    open spec fn observer_spec(&self) -> NodeId {
+        0
+    }
+
+    open spec fn recorded_spec(&self) -> ISet<TransferEvent> {
+        ISet::empty()
+    }
+
+    open spec fn infos_spec(&self) -> SubmittedMap {
+        arbitrary()
+    }
+
+    fn raw_handle(&self) -> usize {
+        0
+    }
+}
+
 impl DeviceSlice for NoDeviceSlice {
     open spec fn well_formed(&self) -> bool {
         false
@@ -119,6 +147,10 @@ impl DeviceSlice for NoDeviceSlice {
 
     open spec fn instance_id(&self) -> InstanceId {
         arbitrary()
+    }
+
+    open spec fn is_on_device(&self, _device: DeviceId) -> bool {
+        false
     }
 
     fn len(&self) -> usize {
@@ -134,6 +166,8 @@ impl<'a> DeviceBackend<'a> for NoDevice {
     type Buffer = NoDeviceBuffer;
 
     type Stream = NoDeviceStream;
+
+    type Event = NoDeviceEvent;
 
     type Slice<'s> = NoDeviceSlice;
 
@@ -523,6 +557,34 @@ impl<'a> DeviceBackend<'a> for NoDevice {
         _core: &mut CacheCore,
         Tracked(_instance): Tracked<&TransferInstance>,
     ) -> BackendResult<DevicePollReport> {
+        Err(CoreError::UnsupportedTier)
+    }
+
+    fn record_external_device_write<'s>(
+        _stream: &mut Self::Stream,
+        _event: &mut Self::Event,
+        Tracked(_instance): Tracked<&TransferInstance>,
+        _dst: &Self::Slice<'s>,
+        Tracked(_dst_tok): Tracked<&mut SlotToken>,
+        Tracked(_cited_infos): Tracked<&mut SubmittedMap>,
+        Tracked(_knows): Tracked<&Knows>,
+        Ghost(_cited): Ghost<ISet<TransferEvent>>,
+    ) -> BackendResult<(Ghost<TransferEvent>, Tracked<Submitted>, Ghost<Seq<u8>>)> {
+        Err(CoreError::UnsupportedTier)
+    }
+
+    fn record_caller_stream_fence(
+        _stream: &mut Self::Stream,
+        _event: &mut Self::Event,
+        Tracked(_instance): Tracked<&TransferInstance>,
+    ) -> BackendResult<(Ghost<TransferEvent>, Tracked<Submitted>)> {
+        Err(CoreError::UnsupportedTier)
+    }
+
+    fn query_caller_event(
+        _event: &Self::Event,
+        Tracked(_instance): Tracked<&TransferInstance>,
+    ) -> BackendResult<Option<Tracked<Knows>>> {
         Err(CoreError::UnsupportedTier)
     }
 }

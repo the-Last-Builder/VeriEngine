@@ -218,6 +218,55 @@ impl FrameTable {
             self.restore_frame(before, f, v);
         }
     }
+
+    /// Rebind the `ObjectKey` of an unqueued initializing frame before publishing.
+    pub(crate) fn rebind_initializing_key(
+        &mut self,
+        f: FrameId,
+        final_key: ObjectKey,
+        Ghost(v): Ghost<KernelView>,
+    )
+        requires
+            old(self).consistent(v),
+            f.0 < old(self).metas.len(),
+            old(self).meta(f).state == STATE_INITIALIZING && !old(self).meta(f).queued(),
+        ensures
+            final(self).consistent(v),
+            final(self).same_directory(old(self)),
+            final(self).same_layout(old(self)),
+            final(self).same_other_pins(old(self), None),
+            final(self).preserves_initializing(old(self), Some(f)),
+            final(self).preserves_fenced_leases(old(self)),
+            final(self).metas == old(self).metas,
+            final(self).overflow_seqs == old(self).overflow_seqs,
+            final(self).ready_queue == old(self).ready_queue,
+            final(self).draining_queue == old(self).draining_queue,
+            final(self).draining_cursor == old(self).draining_cursor,
+            final(self).versions == old(self).versions,
+            final(self).frame(f) == (FrameGhost {
+                bound_key: Some(final_key),
+                ..old(self).frame(f)
+            }),
+            forall|other: FrameId|
+                other.0 < old(self).metas.len() && other != f ==> #[trigger] final(self).frame(
+                    other,
+                ) == old(self).frame(other),
+    {
+        let ghost before = *self;
+        let tier = self.bindings[f.0 as usize].1;
+        self.bindings.set(f.0 as usize, (final_key, tier));
+        proof {
+            assert(before.valid_frame(f, v));
+            let tracked mut g = self.ghosts.borrow_mut().tracked_remove(f.0 as nat);
+            g.bound_key = Some(final_key);
+            self.ghosts.borrow_mut().tracked_insert(f.0 as nat, g);
+            assert(self.ghosts_spec()@.dom() =~= before.ghosts_spec()@.dom());
+            assert(self.bindings_match());
+            assert(self.valid_frame(f, v));
+            self.queues_unchanged_off_frame(before, f, v);
+            self.restore_frame(before, f, v);
+        }
+    }
 }
 
 } // verus!

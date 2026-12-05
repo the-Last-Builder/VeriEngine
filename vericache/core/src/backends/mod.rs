@@ -21,7 +21,8 @@ pub mod traits;
 #[cfg(feature = "cuda")]
 pub use device::CudaAttachment;
 pub use device::{
-    DeviceAttachment, DeviceBackend, DeviceLease, DeviceSlice, DeviceStream, NoDevice,
+    DeviceAttachment, DeviceBackend, DeviceEvent, DeviceLease, DeviceSlice, DeviceStream, NoDevice,
+    NoDeviceEvent,
 };
 pub use traits::HostSlabBackend;
 

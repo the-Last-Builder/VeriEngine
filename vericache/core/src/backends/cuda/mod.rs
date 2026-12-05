@@ -500,6 +500,7 @@ impl<'a> CudaBackend<'a> {
             final(core).ledger_spec() == old(core).ledger_spec(),
             final(core).spec_spec() == old(core).spec_spec(),
             r.well_formed(final(core)),
+            r.gpu_buffer == gpu_buffer,
             r.device == device,
             r.gpu_num_frames == num_frames,
             r.gpu_tier == TierId(old(core).tiers_spec().len() as u16),
@@ -541,19 +542,8 @@ impl<'a> CudaBackend<'a> {
             num_frames,
             Tracked(tokens),
         ).unwrap();
-        let mut gpu_sync_points: Vec<SyncPoint> = Vec::with_capacity(count);
-        let mut i: usize = 0;
-        while i < count
-            invariant
-                i <= count,
-                gpu_sync_points.len() == i,
-            decreases count - i,
-        {
-            gpu_sync_points.push(SyncPoint::HostComplete);
-            i += 1;
-        }
-        let active_gpu_puts: Vec<PendingGpuWrite> = Vec::new();
         proof {
+            assert(after_tl.well_formed());
             lemma_core_wf_facts(&after_tl);
             lemma_core_wf_facts(core);
             lemma_after_register_tier(
@@ -567,6 +557,20 @@ impl<'a> CudaBackend<'a> {
                 gpu_buffer.space(),
                 slots,
             );
+        }
+        let mut gpu_sync_points: Vec<SyncPoint> = Vec::with_capacity(count);
+        let mut i: usize = 0;
+        while i < count
+            invariant
+                i <= count,
+                gpu_sync_points.len() == i,
+            decreases count - i,
+        {
+            gpu_sync_points.push(SyncPoint::HostComplete);
+            i += 1;
+        }
+        let active_gpu_puts: Vec<PendingGpuWrite> = Vec::new();
+        proof {
             lemma_cuda_puts_empty(active_gpu_puts@, core, timeline.timeline_id);
         }
         Self {
@@ -677,6 +681,133 @@ impl<'a> CudaBackend<'a> {
         let (gpu_buffer, Tracked(tokens)) = match cuda::alloc_device_slab(
             Tracked(alloc),
             device,
+            count,
+            frame_size,
+        ) {
+            Ok(pair) => pair,
+            Err(e) => {
+                CudaTimeline::destroy_hardware(stream, event_slots);
+                return Err(cuda_error(e));
+            },
+        };
+        Ok(
+            Self::finish_init(
+                core,
+                Tracked(alloc),
+                device,
+                stream,
+                event_slots,
+                gpu_buffer,
+                Tracked(tokens),
+                Ghost(before_alloc),
+                frame_size,
+                num_frames,
+                rdma_capable,
+            ),
+        )
+    }
+
+    /// Adopt an externally allocated, permanently mapped GPU device slab (such as a
+    /// CUDA VMM state pool) without transferring `cuMemFree` ownership to `VeriCache`.
+    /// Registers the GPU VRAM tier and CUDA timeline identically to `new_with_frame_size`.
+    pub fn with_external_slab(
+        core: &mut CacheCore,
+        Tracked(instance): Tracked<&TransferInstance>,
+        Tracked(alloc): Tracked<&mut AllocSource>,
+        Tracked(stream_source): Tracked<EventSourceToken>,
+        device: DeviceId,
+        base_ptr: usize,
+        num_frames: u32,
+        event_ring_len: usize,
+        rdma_capable: bool,
+        frame_size: usize,
+    ) -> (r: BackendResult<Self>)
+        requires
+            old(core).well_formed(),
+            instance.id() == old(core).instance_id(),
+            old(alloc).well_formed(),
+            old(alloc).id() == old(core).instance_id(),
+            old(alloc).node() == old(core).node(),
+            alloc_fresh_for_core(*old(alloc), old(core)),
+            stream_source.well_formed(),
+            stream_source.id() == old(core).instance_id(),
+            stream_source.node() == old(core).node(),
+            stream_source.source().is_cuda_stream(),
+            stream_source.next_seq() == 0,
+            source_fresh_for_ledger(stream_source, old(core).ledger_spec()@),
+        ensures
+            final(core).well_formed(),
+            final(alloc).well_formed(),
+            final(alloc).id() == old(alloc).id(),
+            final(alloc).node() == old(alloc).node(),
+            alloc_fresh_for_core(*final(alloc), final(core)),
+            final(core).node_id_spec() == old(core).node_id_spec(),
+            final(core).ledger_spec() == old(core).ledger_spec(),
+            final(core).spec_spec() == old(core).spec_spec(),
+            match r {
+                Err(_) => *final(core) == *old(core) && *final(alloc) == *old(alloc),
+                Ok(b) => {
+                    &&& b.well_formed(final(core))
+                    &&& !b.gpu_buffer_spec().is_owned()
+                    &&& b.device_spec() == device
+                    &&& b.gpu_num_frames_spec() == num_frames
+                    &&& b.gpu_tier_spec() == TierId(old(core).tiers_spec().len() as u16)
+                    &&& b.gpu_first_frame_spec().0 == old(core).frames_spec().metas_spec().len()
+                    &&& b.timeline_spec().timeline_id_spec() == old(
+                        core,
+                    ).timelines_spec().count_spec()
+                    &&& b.pinned_host_spec() is None
+                    &&& final(core).frames_spec().tier_frame_size(b.gpu_tier_spec()) == frame_size
+                },
+            },
+    {
+        hide(CacheCore::well_formed);
+        hide(replica_valid);
+        hide(complete_receipts);
+        proof {
+            lemma_core_wf_facts(core);
+        }
+        if base_ptr == 0 || frame_size == 0 || num_frames == 0 || event_ring_len == 0
+            || event_ring_len > u32::MAX as usize {
+            return Err(CoreError::InvalidArgument);
+        }
+        let count = num_frames as usize;
+        if count > usize::MAX / frame_size {
+            return Err(CoreError::InvalidArgument);
+        }
+        proof {
+            assert(count * frame_size <= usize::MAX) by {
+                vstd::arithmetic::div_mod::lemma_fundamental_div_mod(
+                    usize::MAX as int,
+                    frame_size as int,
+                );
+                vstd::arithmetic::mul::lemma_mul_inequality(
+                    count as int,
+                    (usize::MAX / frame_size) as int,
+                    frame_size as int,
+                );
+            }
+        }
+        let total_bytes = count * frame_size;
+        if base_ptr > usize::MAX - total_bytes {
+            return Err(CoreError::InvalidArgument);
+        }
+        if core.tier_count() >= MAX_TIERS || core.timeline_count() >= MAX_TIMELINES || count > (
+        u32::MAX as usize) - core.frame_count() {
+            return Err(CoreError::CapacityExhausted);
+        }
+        let (stream, event_slots) = CudaTimeline::create_hardware(
+            Tracked(instance),
+            device,
+            Ghost(core.node()),
+            Tracked(stream_source),
+            event_ring_len,
+        )?;
+        let ghost before_alloc = *alloc;
+        let (gpu_buffer, Tracked(tokens)) = match cuda::adopt_device_slab(
+            Tracked(alloc),
+            device,
+            base_ptr,
             count,
             frame_size,
         ) {

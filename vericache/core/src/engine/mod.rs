@@ -1,15 +1,15 @@
-#[cfg(feature = "rdma")]
-use crate::backends::DeviceAttachment;
-use crate::backends::device::DefaultDeviceBackend;
 #[cfg(verus_only)]
 use crate::backends::device::device_puts_untouched;
-use crate::backends::host::HostBackend;
+use crate::backends::device::DefaultDeviceBackend;
 #[cfg(verus_only)]
 use crate::backends::host::lemma_core_transition_preserves_host;
+use crate::backends::host::HostBackend;
 #[cfg(all(feature = "nvme", verus_only))]
 use crate::backends::nvme::NvmeBackend;
 #[cfg(feature = "rdma")]
 use crate::backends::rdma::peer::PeerSession;
+#[cfg(feature = "rdma")]
+use crate::backends::DeviceAttachment;
 use crate::backends::{DeviceBackend, DeviceLease};
 #[cfg(verus_only)]
 use crate::frame::*;
@@ -34,6 +34,8 @@ mod caller;
 #[cfg(feature = "rdma")]
 pub mod distributed;
 #[cfg(feature = "rdma")]
+pub mod external_write;
+#[cfg(feature = "rdma")]
 mod fetch;
 mod gpu_routes;
 mod inspect;
@@ -46,8 +48,10 @@ mod routes;
 pub use crate::backends::CudaAttachment;
 #[cfg(feature = "rdma")]
 pub use distributed::{DistributedEvent, HostWriteReservation, PendingReadGrant};
-pub use nvme_storage::NvmeStorage;
+#[cfg(feature = "rdma")]
+pub use external_write::{ExternalWritePoll, GpuWriteReservation, PendingExternalDeviceWrite};
 use nvme_storage::nvme_tier;
+pub use nvme_storage::NvmeStorage;
 #[cfg(verus_only)]
 use nvme_storage::{
     lemma_preserve_nvme, nvme_compatible, nvme_tier_spec, nvme_untouched, nvme_well_formed,

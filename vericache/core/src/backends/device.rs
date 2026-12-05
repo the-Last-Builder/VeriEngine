@@ -1,8 +1,8 @@
-use super::{BackendResult, DevicePollReport, HostSlabBackend};
 #[cfg(verus_only)]
 use super::{
-    CoreFootprint, VersionFootprint, core_transition, slab_bound_to_core, source_fresh_for_ledger,
+    core_transition, slab_bound_to_core, source_fresh_for_ledger, CoreFootprint, VersionFootprint,
 };
+use super::{BackendResult, DevicePollReport, HostSlabBackend};
 #[cfg(verus_only)]
 use crate::frame::{FrameGhost, STATE_EMPTY, STATE_INITIALIZING, STATE_PUBLISHED};
 #[cfg(verus_only)]
@@ -11,25 +11,27 @@ use crate::kernel::{CacheCore, ReadLeaseHandle};
 use crate::provenance::ValueCertificate;
 #[cfg(verus_only)]
 use crate::provenance::{
-    KnowledgeLedger, preserves_destination, replica_valid, revoked_submap, source_slice_bytes,
-    source_slice_valid,
+    preserves_destination, replica_valid, revoked_submap, source_slice_bytes, source_slice_valid,
+    KnowledgeLedger,
 };
 use crate::spec::*;
 #[cfg(verus_only)]
 use crate::timeline::TimelineKind;
 #[cfg(verus_only)]
-use foundation::tracked::{Frontier, closure_from, knowledge_of};
-use transfer_core::context::*;
-use transfer_core::domain::{DeviceId, SlotRef, TransferEvent};
+use foundation::history::no_access;
 #[cfg(verus_only)]
-use transfer_core::domain::{EventSource, SlotLoc};
+use foundation::tracked::{closure_from, knowledge_of, EventInfo, Frontier};
+use transfer_core::context::*;
+#[cfg(verus_only)]
+use transfer_core::domain::{splice_bytes, write_access, EventSource, SlotLoc};
+use transfer_core::domain::{DeviceId, NodeId, SlotRef, TransferEvent};
 use transfer_core::memory::RdmaRegisterableSlab;
 use vstd::prelude::*;
 #[cfg(verus_only)]
 use vstd::tokens::InstanceId;
 
 mod none;
-pub use none::{NoDevice, NoDeviceBuffer, NoDeviceSlice, NoDeviceStream};
+pub use none::{NoDevice, NoDeviceBuffer, NoDeviceEvent, NoDeviceSlice, NoDeviceStream};
 
 #[cfg(feature = "cuda")]
 pub type DefaultDeviceBackend<'a> = super::cuda::CudaBackend<'a>;
@@ -49,6 +51,8 @@ pub trait DeviceSlice {
 
     spec fn instance_id(&self) -> InstanceId;
 
+    spec fn is_on_device(&self, device: DeviceId) -> bool;
+
     fn len(&self) -> (len: usize)
         requires
             self.well_formed(),
@@ -60,6 +64,21 @@ pub trait DeviceSlice {
         requires
             self.well_formed(),
     ;
+}
+
+/// A hardware synchronization event recorded on a `DeviceStream` and polled without blocking.
+pub trait DeviceEvent {
+    spec fn well_formed(&self) -> bool;
+
+    spec fn device_spec(&self) -> DeviceId;
+
+    spec fn observer_spec(&self) -> NodeId;
+
+    spec fn recorded_spec(&self) -> ISet<TransferEvent>;
+
+    spec fn infos_spec(&self) -> SubmittedMap;
+
+    fn raw_handle(&self) -> usize;
 }
 
 /// An ordered device stream, including the submissions it can attest to completing.
@@ -85,6 +104,7 @@ pub trait DeviceStream {
             !self.source().source().is_host(),
             !self.source().source().is_io_uring(),
             !self.source().source().is_rdma_qp(),
+            self.source().source().succeeds_on_observe(),
     ;
 
     fn device_id(&self) -> (device: DeviceId)
@@ -257,6 +277,8 @@ pub trait DeviceBackend<'a>: Sized {
 
     type Stream: DeviceStream;
 
+    type Event: DeviceEvent;
+
     type Slice<'s>: DeviceSlice;
 
     spec fn well_formed(&self, core: &CacheCore) -> bool;
@@ -407,6 +429,8 @@ pub trait DeviceBackend<'a>: Sized {
                 let put = self.pending_puts_spec()[i];
                 &&& put.frame.0 < core.frames_spec().metas_spec().len()
                 &&& core.frames_spec().meta(put.frame).state == STATE_INITIALIZING
+                &&& core.frames_spec().meta(put.frame).last_write_ticket.timeline_id()
+                    == self.timeline_id_spec()
                 &&& core.frames_spec().frame(put.frame).slot == put.slot
                 &&& core.frames_spec().frame(put.frame).token is Some
                 &&& put.publish matches Some(p) ==> {
@@ -635,6 +659,7 @@ pub trait DeviceBackend<'a>: Sized {
             r.is_some() == self.owns_device(frame),
             r matches Some(slice) ==> {
                 &&& slice.well_formed()
+                &&& slice.is_on_device(self.buffer_spec().reg_space().gpu_device())
                 &&& slice.instance_id() == self.buffer_spec().reg_instance_id()
                 &&& slice.slot_ref() == SlotRef::full(
                     SlotLoc {
@@ -1265,6 +1290,149 @@ pub trait DeviceBackend<'a>: Sized {
                 old(self).poll_footprint().touched_init_frames.contains(f) ==> old(
                     core,
                 ).frames_spec().frame(f).token is Some,
+    ;
+
+    /// Record an asynchronous external device write (e.g., an inference kernel already enqueued
+    /// on `stream`) targeting full device slot `dst` while holding `dst_tok` exclusively,
+    /// and atomically record hardware `event` at the resulting stream tail.
+    fn record_external_device_write<'s>(
+        stream: &mut Self::Stream,
+        event: &mut Self::Event,
+        Tracked(instance): Tracked<&TransferInstance>,
+        dst: &Self::Slice<'s>,
+        Tracked(dst_tok): Tracked<&mut SlotToken>,
+        Tracked(cited_infos): Tracked<&mut SubmittedMap>,
+        Tracked(knows): Tracked<&Knows>,
+        Ghost(cited): Ghost<ISet<TransferEvent>>,
+    ) -> (r: BackendResult<(Ghost<TransferEvent>, Tracked<Submitted>, Ghost<Seq<u8>>)>)
+        requires
+            old(stream).well_formed(),
+            old(stream).source().id() == instance.id(),
+            old(event).well_formed(),
+            old(event).device_spec() == old(stream).device_spec(),
+            old(event).observer_spec() == old(stream).source().node(),
+            old(event).infos_spec().instance_id() == instance.id(),
+            dst.well_formed(),
+            dst.slot_ref().is_full(),
+            dst.instance_id() == instance.id(),
+            dst.is_on_device(old(stream).device_spec()),
+            dst.slot_ref().loc.node == old(stream).source().node(),
+            slot_is_owned(*old(dst_tok), instance.id(), dst.slot_ref().loc),
+            old(cited_infos).instance_id() == instance.id(),
+            knows.instance_id() == instance.id(),
+            old(stream).tail().union(cited).subset_of(
+                old(stream).infos().map().union_prefer_right(old(cited_infos).map()).dom(),
+            ),
+            knowledge_of(old(stream).source().node(), cited).subset_of(knows.set()),
+            write_admitted(
+                slot_frontier(*old(dst_tok)),
+                closure_from(
+                    old(stream).infos().map().union_prefer_right(old(cited_infos).map()),
+                    old(stream).tail().union(cited),
+                ),
+            ),
+        ensures
+            final(cited_infos).map() == old(cited_infos).map(),
+            final(cited_infos).instance_id() == old(cited_infos).instance_id(),
+            r.is_err() ==> *final(cited_infos) == *old(cited_infos) && *final(stream) == *old(
+                stream,
+            ) && *final(event) == *old(event) && *final(dst_tok) == *old(dst_tok),
+            r matches Ok((name, receipt, bytes)) ==> {
+                let ev = old(stream).source().next_event();
+                let access = write_access(dst.slot_ref());
+                &&& final(stream).well_formed()
+                &&& final(stream).device_spec() == old(stream).device_spec()
+                &&& final(stream).timeline_kind_spec() == old(stream).timeline_kind_spec()
+                &&& final(stream).source_kind_valid() == old(stream).source_kind_valid()
+                &&& final(stream).source().source() == old(stream).source().source()
+                &&& final(stream).source().node() == old(stream).source().node()
+                &&& final(stream).source().id() == instance.id()
+                &&& final(stream).source().next_seq() == old(stream).source().next_seq() + 1
+                &&& name@ == ev && receipt@.key() == ev && receipt@.instance_id() == instance.id()
+                &&& bytes@.len() == dst.slot_ref().sub_len
+                &&& receipt@.value() == (EventInfo {
+                    access,
+                    read_guards: IMap::empty(),
+                    effect: splice_bytes(dst.slot_ref(), bytes@),
+                    preds: closure_from(
+                        old(stream).infos().map().union_prefer_right(old(cited_infos).map()),
+                        old(stream).tail().union(cited),
+                    ),
+                })
+                &&& final(stream).tail() == ISet::empty().insert(ev)
+                &&& final(stream).infos().map() == IMap::empty().insert(ev, receipt@.value())
+                &&& final(event).well_formed()
+                &&& final(event).device_spec() == old(stream).device_spec()
+                &&& final(event).observer_spec() == old(stream).source().node()
+                &&& final(event).infos_spec().instance_id() == instance.id()
+                &&& final(event).recorded_spec() == final(stream).tail()
+                &&& final(event).infos_spec().map() == final(stream).infos().map()
+                &&& slot_owned(
+                    *final(dst_tok),
+                    instance.id(),
+                    dst.slot_ref().loc,
+                    Frontier { last_writer: Some(ev), readers: ISet::empty() },
+                )
+            },
+    ;
+
+    /// Record a zero-slot ordering fence event on a caller stream and atomically record
+    /// hardware `event` at that fence.
+    fn record_caller_stream_fence(
+        stream: &mut Self::Stream,
+        event: &mut Self::Event,
+        Tracked(instance): Tracked<&TransferInstance>,
+    ) -> (r: BackendResult<(Ghost<TransferEvent>, Tracked<Submitted>)>)
+        requires
+            old(stream).well_formed(),
+            old(stream).source().id() == instance.id(),
+            old(event).well_formed(),
+            old(event).device_spec() == old(stream).device_spec(),
+            old(event).observer_spec() == old(stream).source().node(),
+            old(event).infos_spec().instance_id() == instance.id(),
+        ensures
+            r.is_err() ==> *final(stream) == *old(stream) && *final(event) == *old(event),
+            r matches Ok((name, receipt)) ==> {
+                let ev = old(stream).source().next_event();
+                &&& final(stream).well_formed()
+                &&& final(stream).device_spec() == old(stream).device_spec()
+                &&& final(stream).timeline_kind_spec() == old(stream).timeline_kind_spec()
+                &&& final(stream).source_kind_valid() == old(stream).source_kind_valid()
+                &&& final(stream).source().source() == old(stream).source().source()
+                &&& final(stream).source().node() == old(stream).source().node()
+                &&& final(stream).source().id() == instance.id()
+                &&& final(stream).source().next_seq() == old(stream).source().next_seq() + 1
+                &&& name@ == ev && receipt@.key() == ev && receipt@.instance_id() == instance.id()
+                &&& receipt@.value() == (EventInfo {
+                    access: no_access(),
+                    read_guards: IMap::empty(),
+                    effect: |_, _| true,
+                    preds: closure_from(old(stream).infos().map(), old(stream).tail()),
+                })
+                &&& final(stream).tail() == ISet::empty().insert(ev)
+                &&& final(stream).infos().map() == IMap::empty().insert(ev, receipt@.value())
+                &&& final(event).well_formed()
+                &&& final(event).device_spec() == old(stream).device_spec()
+                &&& final(event).observer_spec() == old(stream).source().node()
+                &&& final(event).infos_spec().instance_id() == instance.id()
+                &&& final(event).recorded_spec() == final(stream).tail()
+                &&& final(event).infos_spec().map() == final(stream).infos().map()
+            },
+    ;
+
+    /// Non-blocking poll of a recorded `Self::Event`. Returns `Ok(Some(knows))` only once
+    /// hardware reports completion, establishing visibility of `event.recorded_spec()`.
+    fn query_caller_event(event: &Self::Event, Tracked(instance): Tracked<&TransferInstance>) -> (r:
+        BackendResult<Option<Tracked<Knows>>>)
+        requires
+            event.well_formed(),
+            event.infos_spec().instance_id() == instance.id(),
+        ensures
+            r matches Ok(Some(knows)) ==> knows@.instance_id() == instance.id() && knows@.set()
+                == knowledge_of(
+                event.observer_spec(),
+                closure_from(event.infos_spec().map(), event.recorded_spec()),
+            ),
     ;
 }
 

@@ -1,5 +1,4 @@
 use std::env;
-use std::path::Path;
 
 fn main() {
     let rdma = env::var_os("CARGO_FEATURE_RDMA").is_some();
@@ -39,19 +38,5 @@ fn main() {
             println!("cargo:rustc-link-lib=static=transfer_{name}");
         }
         println!("cargo:rustc-link-search=native={}", out.display());
-    }
-    if env::var_os("CARGO_FEATURE_CUDA").is_some() {
-        println!("cargo:rerun-if-env-changed=CUDA_HOME");
-        println!("cargo:rerun-if-env-changed=CUDA_PATH");
-
-        let cuda_root = env::var("CUDA_HOME")
-            .or_else(|_| env::var("CUDA_PATH"))
-            .unwrap_or_else(|_| "/usr/local/cuda".to_string());
-        for dir in ["lib64", "lib"] {
-            let lib = Path::new(&cuda_root).join(dir);
-            if lib.exists() {
-                println!("cargo:rustc-link-search=native={}", lib.display());
-            }
-        }
     }
 }

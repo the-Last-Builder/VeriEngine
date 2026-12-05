@@ -78,8 +78,8 @@ pub struct ShardCaps {
 }
 
 impl ShardCaps {
-    pub(crate) fn take(node_id: u64) -> Result<Self, CacheError> {
-        let shard = take_shard_sources(node_id, DEFAULT_SHARD_VERSION_QUOTA)?;
+    pub(crate) fn take_with_quota(node_id: u64, version_quota: u64) -> Result<Self, CacheError> {
+        let shard = take_shard_sources(node_id, version_quota)?;
         Ok(Self {
             node: shard.node,
             instance: shard.instance,
@@ -184,6 +184,17 @@ pub(crate) fn select_type2_rdma_device(
 
 } // verus!
 
+/// Backing allocation source for the GPU VRAM frame slab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuSlabSource {
+    /// Allocate and free an internal device slab owned by `VeriCache`.
+    Owned,
+    /// Adopt a caller-owned permanent CUDA VMM device slab at fixed address `base_ptr`.
+    /// The caller MUST keep the VMM mapping alive for the entire lifetime of the cache
+    /// and free it only after the cache and storage handles are dropped.
+    ExternalVmm { base_ptr: usize },
+}
+
 /// GPU tier configuration for [`StorageConfig`].
 #[derive(Clone, Debug)]
 pub struct GpuConfig {
@@ -191,6 +202,7 @@ pub struct GpuConfig {
     pub hbm_frames: u32,
     pub event_ring_size: usize,
     pub pin_host_dram: bool,
+    pub slab_source: GpuSlabSource,
 }
 
 impl GpuConfig {
@@ -200,6 +212,18 @@ impl GpuConfig {
             hbm_frames,
             event_ring_size: 32,
             pin_host_dram: true,
+            slab_source: GpuSlabSource::Owned,
+        }
+    }
+
+    /// Configure a GPU tier backed by a caller-owned fixed-address CUDA VMM state pool.
+    pub fn external_vmm(device_id: DeviceId, base_ptr: usize, hbm_frames: u32) -> Self {
+        Self {
+            device_id,
+            hbm_frames,
+            event_ring_size: 32,
+            pin_host_dram: true,
+            slab_source: GpuSlabSource::ExternalVmm { base_ptr },
         }
     }
 }
@@ -251,6 +275,7 @@ pub struct StorageConfig {
     pub frame_size: usize,
     pub dram_frames: u32,
     pub max_leases: usize,
+    pub version_quota: u64,
     pub gpu: Option<GpuConfig>,
     pub nvme: Option<NvmeConfig>,
     pub rdma: Option<RdmaConfig>,
@@ -263,10 +288,21 @@ impl StorageConfig {
             frame_size,
             dram_frames,
             max_leases: 64,
+            version_quota: DEFAULT_SHARD_VERSION_QUOTA,
             gpu: None,
             nvme: None,
             rdma: None,
         }
+    }
+
+    pub fn with_version_quota(mut self, version_quota: u64) -> Self {
+        self.version_quota = version_quota.max(1);
+        self
+    }
+
+    pub fn with_max_leases(mut self, max_leases: usize) -> Self {
+        self.max_leases = max_leases.max(1);
+        self
     }
 
     pub fn with_gpu(mut self, gpu: GpuConfig) -> Self {
@@ -354,13 +390,17 @@ impl<RT: DeviceRuntime> NodeStorage<RT> {
         if config.nvme.is_some() {
             return Err(vericache_core::spec::CoreError::UnsupportedTier.into());
         }
-        let mut caps = ShardCaps::take(config.node_id)?;
+        let mut caps = ShardCaps::take_with_quota(config.node_id, config.version_quota)?;
         let total_frames = (config.dram_frames as usize)
             .saturating_add(config.gpu.as_ref().map_or(0, |g| g.hbm_frames as usize))
             .saturating_add(config.nvme.as_ref().map_or(0, |n| n.nvme_frames as usize));
+        let effective_max_leases = config
+            .max_leases
+            .max(total_frames.saturating_mul(4))
+            .max(64);
         let mut core = Box::new(caps.make_versioned_core(
             config.frame_size,
-            config.max_leases,
+            effective_max_leases,
             Catalog::recommended_buckets(total_frames),
         )?);
         let host = Box::new(

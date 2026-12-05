@@ -5,7 +5,7 @@
 //! - Verified enforcement via [`DistributedEngine`] (`CacheCore` lifecycle, active lease
 //!   protection, cooperative-first + Option-A fenced RDMA MW revocation, `VersionBinding`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 #[cfg_attr(not(verus_only), allow(unused_imports))]
@@ -26,6 +26,7 @@ use vstd::prelude::{Ghost, Tracked, verus};
 
 use crate::device::DeviceRuntime;
 use crate::lease::{DeviceLeaseGuard, HostLeaseGuard};
+use crate::page_ledger::PageLedgerState;
 #[cfg(feature = "nvme")]
 use crate::policy::NvmePromoFilter;
 use crate::policy::{
@@ -184,13 +185,13 @@ where
     P: TieringPolicy,
     R: PeerRoutingPolicy,
 {
-    node_id: u64,
-    frame_size: usize,
-    engine: Box<DistributedEngine<'a, T, RT::Backend<'a>>>,
-    caps: ShardCaps,
+    pub(crate) node_id: u64,
+    pub(crate) frame_size: usize,
+    pub(crate) engine: Box<DistributedEngine<'a, T, RT::Backend<'a>>>,
+    pub(crate) caps: ShardCaps,
     pd: Option<&'a ProtectionDomain<'a>>,
-    peer_metas: Vec<PeerMeta>,
-    policy: PolicySet<E, P, R>,
+    pub(crate) peer_metas: Vec<PeerMeta>,
+    pub(crate) policy: PolicySet<E, P, R>,
     internal_device_stream: Option<RT::Stream>,
     device_staging: Option<RT::Staging>,
     rdma_replenish_tokens: Vec<Tracked<EventSourceToken>>,
@@ -201,15 +202,16 @@ where
     deferred_peer_fetches: Vec<(usize, u64, ObjectKey)>,
     #[cfg(feature = "nvme")]
     deferred_peer_nvme_fetches: Vec<(usize, u64, ObjectKey)>,
-    local_index: HashMap<ObjectKey, [Option<FrameId>; 3]>,
+    local_index: BTreeMap<[u64; 4], [Option<FrameId>; 3]>,
     #[cfg(feature = "nvme")]
     nvme_promo_filter: NvmePromoFilter,
     probe_buf: Vec<usize>,
-    cooperative_revoke_spin_budget: u32,
+    pub(crate) cooperative_revoke_spin_budget: u32,
     #[cfg(feature = "nvme")]
     in_peer_nvme_warm: bool,
     external_host_pinned: bool,
-    stats: CacheStats,
+    pub(crate) ledger: PageLedgerState<RT>,
+    pub(crate) stats: CacheStats,
 }
 
 impl<'a, T, E, P, R, RT: DeviceRuntime> VeriCache<'a, T, E, P, R, RT>
@@ -249,7 +251,7 @@ where
             deferred_peer_fetches: Vec::new(),
             #[cfg(feature = "nvme")]
             deferred_peer_nvme_fetches: Vec::new(),
-            local_index: HashMap::new(),
+            local_index: BTreeMap::new(),
             #[cfg(feature = "nvme")]
             nvme_promo_filter: NvmePromoFilter::new(),
             probe_buf: Vec::new(),
@@ -257,6 +259,7 @@ where
             #[cfg(feature = "nvme")]
             in_peer_nvme_warm: false,
             external_host_pinned: false,
+            ledger: PageLedgerState::new(),
             stats: CacheStats::default(),
         }
     }
@@ -878,7 +881,7 @@ where
             let mut promoted_nvme = false;
             #[cfg(feature = "nvme")]
             if let Some(nt) = nvme_tier {
-                let mut nvme_seen: HashSet<ObjectKey> = HashSet::new();
+                let mut nvme_seen: BTreeSet<[u64; 4]> = BTreeSet::new();
                 let mut nvme_candidates: Vec<(usize, ObjectKey, FrameId)> = Vec::new();
                 for (li, &k) in chunk_keys.iter().enumerate() {
                     if gpu_tier.is_some_and(|gt| {
@@ -894,7 +897,7 @@ where
                         continue;
                     }
                     if let Some(nf) = self.lookup_tier_fast(k, TierKind::LocalNvme, nt) {
-                        if nvme_seen.insert(k) {
+                        if nvme_seen.insert(k.0) {
                             nvme_candidates.push((li, k, nf));
                         }
                     }
@@ -908,13 +911,12 @@ where
                             promoted_nvme = true;
                         }
                         transient_nvme = transient;
-                        let mut warmed_keys: HashSet<ObjectKey> =
-                            HashSet::with_capacity(warmed.len());
+                        let mut warmed_keys: BTreeSet<[u64; 4]> = BTreeSet::new();
                         for li in warmed {
-                            warmed_keys.insert(chunk_keys[li]);
+                            warmed_keys.insert(chunk_keys[li].0);
                         }
                         for (li, &k) in chunk_keys.iter().enumerate() {
-                            if warmed_keys.contains(&k) {
+                            if warmed_keys.contains(&k.0) {
                                 from_nvme[li] = true;
                             }
                         }
@@ -923,7 +925,7 @@ where
             }
 
             // Phase 1.5: Pipelined multi-window remote RDMA / GDR prefetch for chunk misses.
-            let mut remote_hits: HashMap<ObjectKey, (u64, bool)> = HashMap::new();
+            let mut remote_hits: BTreeMap<[u64; 4], (u64, bool)> = BTreeMap::new();
             if !self.peer_metas.is_empty() {
                 let mut remote_candidates: Vec<(usize, ObjectKey)> = Vec::new();
                 for (li, &k) in chunk_keys.iter().enumerate() {
@@ -944,15 +946,15 @@ where
                         });
                     if has_gdr_peer {
                         let gdr_cap = gpu_cap.unwrap_or(1).max(1);
-                        let mut uniq_remote: HashSet<ObjectKey> = HashSet::new();
+                        let mut uniq_remote: BTreeSet<[u64; 4]> = BTreeSet::new();
                         let mut limit_len = chunk_len;
                         for &(li, k) in &remote_candidates {
-                            if !uniq_remote.contains(&k) {
+                            if !uniq_remote.contains(&k.0) {
                                 if uniq_remote.len() >= gdr_cap {
                                     limit_len = li.max(1);
                                     break;
                                 }
-                                uniq_remote.insert(k);
+                                uniq_remote.insert(k.0);
                             }
                         }
                         if limit_len < chunk_len {
@@ -979,7 +981,7 @@ where
                     let _ = self.poll_peers_nonblocking_inner(false);
                 }
 
-                let remote_meta = remote_hits.get(&k).copied();
+                let remote_meta = remote_hits.get(&k.0).copied();
 
                 // 2a. Local GPU HBM hit (or freshly pulled GDR hit) -> 1-hop D2D
                 if let Some(gt) = gpu_tier {
@@ -1191,7 +1193,7 @@ where
             let mut promoted_nvme = false;
             #[cfg(feature = "nvme")]
             if let Some(nt) = nvme_tier {
-                let mut nvme_seen: HashSet<ObjectKey> = HashSet::new();
+                let mut nvme_seen: BTreeSet<[u64; 4]> = BTreeSet::new();
                 let mut nvme_candidates: Vec<(usize, ObjectKey, FrameId)> = Vec::new();
                 for (li, &k) in chunk_keys.iter().enumerate() {
                     if gpu_tier.is_some_and(|gt| {
@@ -1207,7 +1209,7 @@ where
                         continue;
                     }
                     if let Some(nf) = self.lookup_tier_fast(k, TierKind::LocalNvme, nt) {
-                        if nvme_seen.insert(k) {
+                        if nvme_seen.insert(k.0) {
                             nvme_candidates.push((li, k, nf));
                         }
                     }
@@ -1221,13 +1223,12 @@ where
                             promoted_nvme = true;
                         }
                         transient_nvme = transient;
-                        let mut warmed_keys: HashSet<ObjectKey> =
-                            HashSet::with_capacity(warmed.len());
+                        let mut warmed_keys: BTreeSet<[u64; 4]> = BTreeSet::new();
                         for li in warmed {
-                            warmed_keys.insert(chunk_keys[li]);
+                            warmed_keys.insert(chunk_keys[li].0);
                         }
                         for (li, &k) in chunk_keys.iter().enumerate() {
-                            if warmed_keys.contains(&k) {
+                            if warmed_keys.contains(&k.0) {
                                 from_nvme[li] = true;
                             }
                         }
@@ -1236,7 +1237,7 @@ where
             }
 
             // Phase 1.5: Pipelined remote RDMA / GDR prefetch (overlapping with prev DMA!).
-            let mut remote_hits: HashMap<ObjectKey, (u64, bool)> = HashMap::new();
+            let mut remote_hits: BTreeMap<[u64; 4], (u64, bool)> = BTreeMap::new();
             if !self.peer_metas.is_empty() {
                 let mut remote_candidates: Vec<(usize, ObjectKey)> = Vec::new();
                 for (li, &k) in chunk_keys.iter().enumerate() {
@@ -1257,15 +1258,15 @@ where
                         });
                     if has_gdr_peer {
                         let gdr_cap = (gpu_cap.unwrap_or(1) / 2).max(1);
-                        let mut uniq_remote: HashSet<ObjectKey> = HashSet::new();
+                        let mut uniq_remote: BTreeSet<[u64; 4]> = BTreeSet::new();
                         let mut limit_len = chunk_len;
                         for &(li, k) in &remote_candidates {
-                            if !uniq_remote.contains(&k) {
+                            if !uniq_remote.contains(&k.0) {
                                 if uniq_remote.len() >= gdr_cap {
                                     limit_len = li.max(1);
                                     break;
                                 }
-                                uniq_remote.insert(k);
+                                uniq_remote.insert(k.0);
                             }
                         }
                         if limit_len < chunk_len {
@@ -1307,7 +1308,7 @@ where
                     let _ = self.poll_peers_nonblocking_inner(false);
                 }
 
-                let remote_meta = remote_hits.get(&k).copied();
+                let remote_meta = remote_hits.get(&k.0).copied();
 
                 // 2a. Local GPU HBM hit (or freshly pulled GDR hit) -> 1-hop D2D
                 if let Some(gt) = gpu_tier {
@@ -1487,10 +1488,10 @@ where
             let _ = self.poll_peers_nonblocking();
 
             let mut reserved = Vec::with_capacity(end - verified);
-            let mut seen = HashSet::with_capacity(end - verified);
+            let mut seen = BTreeSet::new();
             let prepared = (|| {
                 for (relative, &key) in keys[verified..end].iter().enumerate() {
-                    if !seen.insert(key) {
+                    if !seen.insert(key.0) {
                         continue;
                     }
                     if self.contains_local(key).is_some() {
@@ -1631,6 +1632,7 @@ where
 
     /// Drain in-flight NVMe spills / peer NVMe warms and cleanly shut down all RDMA peer sessions.
     pub fn shutdown(&mut self) -> Result<(), CacheError> {
+        self.shutdown_page_ledger();
         #[cfg(feature = "nvme")]
         let _ = self.submit_staged_nvme();
         self.deferred_peer_fetches.clear();
@@ -1760,20 +1762,20 @@ where
     }
 
     #[inline]
-    fn index_insert(&mut self, kind: TierKind, key: ObjectKey, frame: FrameId) {
+    pub(crate) fn index_insert(&mut self, kind: TierKind, key: ObjectKey, frame: FrameId) {
         if let Some(slot) = Self::tier_slot(kind) {
-            self.local_index.entry(key).or_insert([None; 3])[slot] = Some(frame);
+            self.local_index.entry(key.0).or_insert([None; 3])[slot] = Some(frame);
         }
     }
 
     #[inline]
-    fn index_remove(&mut self, kind: TierKind, key: ObjectKey, frame: FrameId) {
+    pub(crate) fn index_remove(&mut self, kind: TierKind, key: ObjectKey, frame: FrameId) {
         if let Some(slot) = Self::tier_slot(kind) {
-            if let Some(entry) = self.local_index.get_mut(&key) {
+            if let Some(entry) = self.local_index.get_mut(&key.0) {
                 if entry[slot] == Some(frame) {
                     entry[slot] = None;
                     if entry.iter().all(Option::is_none) {
-                        self.local_index.remove(&key);
+                        self.local_index.remove(&key.0);
                     }
                 }
             }
@@ -1789,9 +1791,9 @@ where
 
     /// O(1) shadow catalog lookup validated against `CacheCore::frames` ground truth.
     #[inline]
-    fn lookup_tier_fast(&self, key: ObjectKey, kind: TierKind, tier: TierId) -> Option<FrameId> {
+    pub(crate) fn lookup_tier_fast(&self, key: ObjectKey, kind: TierKind, tier: TierId) -> Option<FrameId> {
         let slot = Self::tier_slot(kind)?;
-        let frame = self.local_index.get(&key)?[slot]?;
+        let frame = self.local_index.get(&key.0)?[slot]?;
         if self.frame_matches_key_tier(key, frame, tier) {
             Some(frame)
         } else {
@@ -1800,7 +1802,7 @@ where
     }
 
     #[cfg(feature = "nvme")]
-    fn warm_host_from_nvme(&mut self, key: ObjectKey) -> Result<Option<FrameId>, CacheError> {
+    pub(crate) fn warm_host_from_nvme(&mut self, key: ObjectKey) -> Result<Option<FrameId>, CacheError> {
         self.wait_pending_spill_for_key(key)?;
         let Some(nvme_frame) = self.engine
             .nvme_tier()
@@ -1822,7 +1824,7 @@ where
     }
 
     #[cfg(not(feature = "nvme"))]
-    fn warm_host_from_nvme(&mut self, _key: ObjectKey) -> Result<Option<FrameId>, CacheError> {
+    pub(crate) fn warm_host_from_nvme(&mut self, _key: ObjectKey) -> Result<Option<FrameId>, CacheError> {
         Ok(None)
     }
 
@@ -2090,7 +2092,7 @@ where
     fn admit_inbound_peer_fetches(
         &mut self,
         #[cfg(feature = "nvme")] can_stage_nvme: bool,
-        #[cfg(feature = "nvme")] warming: &HashMap<ObjectKey, (FrameId, FrameId, Ticket)>,
+        #[cfg(feature = "nvme")] warming: &BTreeMap<[u64; 4], (FrameId, FrameId, Ticket)>,
         #[cfg(feature = "nvme")] nvme_to_stage: &mut Vec<(usize, u64, ObjectKey)>,
     ) -> Result<bool, CoreError> {
         let num_peers = self.engine.peer_count();
@@ -2147,7 +2149,7 @@ where
                     continue;
                 }
                 #[cfg(feature = "nvme")]
-                if let Some(&(nvme_frame, dram_frame, ticket)) = warming.get(&key) {
+                if let Some(&(nvme_frame, dram_frame, ticket)) = warming.get(&key.0) {
                     self.pending_peer_nvme_fetches.push(PendingPeerNvmeFetch {
                         peer_idx,
                         req_id,
@@ -2190,7 +2192,7 @@ where
         &mut self,
         nvme_tier: TierId,
         nvme_to_stage: Vec<(usize, u64, ObjectKey)>,
-        mut warming: HashMap<ObjectKey, (FrameId, FrameId, Ticket)>,
+        mut warming: BTreeMap<[u64; 4], (FrameId, FrameId, Ticket)>,
     ) {
         let mut staged_any = false;
         for request @ (peer_idx, req_id, key) in nvme_to_stage {
@@ -2198,7 +2200,7 @@ where
                 self.deferred_peer_fetches.push(request);
                 continue;
             }
-            if let Some(&(nvme_frame, dram_frame, ticket)) = warming.get(&key) {
+            if let Some(&(nvme_frame, dram_frame, ticket)) = warming.get(&key.0) {
                 self.pending_peer_nvme_fetches.push(PendingPeerNvmeFetch {
                     peer_idx,
                     req_id,
@@ -2216,7 +2218,7 @@ where
                     && let Some(nvme_frame) = self.lookup_tier_fast(key, TierKind::LocalNvme, nvme_tier)
                     && let Ok((dram_frame, ticket)) = self.stage_nvme_to_dram_one(nvme_frame)
                 {
-                    warming.insert(key, (nvme_frame, dram_frame, ticket));
+                    warming.insert(key.0, (nvme_frame, dram_frame, ticket));
                     self.pending_peer_nvme_fetches.push(PendingPeerNvmeFetch {
                         peer_idx,
                         req_id,
@@ -2255,7 +2257,7 @@ where
         self.poll_peers_nonblocking_inner(true)
     }
 
-    fn poll_peers_nonblocking_inner(
+    pub(crate) fn poll_peers_nonblocking_inner(
         &mut self,
         _allow_nvme_warm: bool,
     ) -> Result<PeerProgress, CacheError> {
@@ -2277,10 +2279,10 @@ where
             .nvme_tier()
             .filter(|_| _allow_nvme_warm && !self.in_peer_nvme_warm);
         #[cfg(feature = "nvme")]
-        let warming = self
+        let warming: BTreeMap<[u64; 4], (FrameId, FrameId, Ticket)> = self
             .pending_peer_nvme_fetches
             .iter()
-            .map(|f| (f.key, (f.nvme_frame, f.dram_frame, f.ticket)))
+            .map(|f| (f.key.0, (f.nvme_frame, f.dram_frame, f.ticket)))
             .collect();
         #[cfg(feature = "nvme")]
         let mut nvme_to_stage = Vec::new();
@@ -2333,7 +2335,7 @@ where
     fn prefetch_remote_batch_for_gpu(
         &mut self,
         candidates: &[(usize, ObjectKey)],
-    ) -> Result<HashMap<ObjectKey, (u64, bool)>, CacheError> {
+    ) -> Result<BTreeMap<[u64; 4], (u64, bool)>, CacheError> {
         enum RemoteState {
             PendingSend {
                 probe_pos: usize,
@@ -2357,7 +2359,7 @@ where
             state: RemoteState,
         }
 
-        let mut resolved: HashMap<ObjectKey, (u64, bool)> = HashMap::new();
+        let mut resolved: BTreeMap<[u64; 4], (u64, bool)> = BTreeMap::new();
         if self.peer_metas.is_empty() || candidates.is_empty() {
             return Ok(resolved);
         }
@@ -2390,12 +2392,12 @@ where
             }
         }
 
-        let mut seen = HashSet::with_capacity(candidates.len());
+        let mut seen = BTreeSet::new();
         let mut items: Vec<RemoteItem> = Vec::with_capacity(candidates.len());
         let mut order = core::mem::take(&mut self.probe_buf);
         let mut active_count = 0usize;
         for &(_li, key) in candidates {
-            if !seen.insert(key) {
+            if !seen.insert(key.0) {
                 continue;
             }
             self.policy
@@ -2554,7 +2556,7 @@ where
                     if grants.is_empty() {
                         continue;
                     }
-                    let mut hits = HashMap::with_capacity(grants.len());
+                    let mut hits = BTreeMap::new();
                     if let Ok(batch) = self.engine.fetch_batch_from_peer(
                         peer_idx,
                         dst_tier,
@@ -2594,7 +2596,7 @@ where
                     self.index_insert(dst_kind, item.key, frame);
                     self.policy.routing.on_remote_hit(item.key, peer_idx);
                     self.policy.eviction.on_insert(dst_kind, item.key, frame);
-                    resolved.insert(item.key, (self.peer_metas[peer_idx].node_id, use_gdr));
+                    resolved.insert(item.key.0, (self.peer_metas[peer_idx].node_id, use_gdr));
                     item.state = RemoteState::Done;
                     active_count -= 1;
                 } else if retryable && item.retries_remaining > 0 {
@@ -2653,7 +2655,7 @@ where
         Ok(resolved)
     }
 
-    fn copy_hop_internal(
+    pub(crate) fn copy_hop_internal(
         &mut self,
         src_frame: FrameId,
         dst_tier: TierId,
@@ -2691,7 +2693,7 @@ where
         Ok(gpu_frame)
     }
 
-    fn fetch_from_peers(
+    pub(crate) fn fetch_from_peers(
         &mut self,
         key: ObjectKey,
         consumer: DataDomain,
@@ -2958,13 +2960,88 @@ where
         Ok(())
     }
 
-    fn frame_valid_published_on_tier(
+    pub(crate) fn frame_valid_published_on_tier(
         &self,
         expected_key: ObjectKey,
         frame: FrameId,
         expected_tier: TierId,
     ) -> bool {
         self.frame_matches_key_tier(expected_key, frame, expected_tier)
+    }
+
+    pub(crate) fn demote_victim_if_configured(
+        &mut self,
+        tier_kind: TierKind,
+        vkey: ObjectKey,
+        vframe: FrameId,
+    ) {
+        let Some(_tier_id) = self.tier_id_for(tier_kind) else {
+            return;
+        };
+        if let Some(demote_to) = self.policy.tiering.demote_on_evict(tier_kind, vkey) {
+            match (tier_kind, demote_to) {
+                (TierKind::GpuVram, TierKind::HostDram) => {
+                    let host_tier = self.engine.host_tier();
+                    if self
+                        .lookup_tier_fast(vkey, TierKind::HostDram, host_tier)
+                        .is_none()
+                        && self.ensure_tier_space(TierKind::HostDram).is_ok()
+                    {
+                        if let Ok((_v, new_df)) = self.copy_hop_internal(vframe, host_tier) {
+                            self.index_insert(TierKind::HostDram, vkey, new_df);
+                            self.policy
+                                .eviction
+                                .on_insert(TierKind::HostDram, vkey, new_df);
+                        }
+                    }
+                }
+                #[cfg(feature = "nvme")]
+                (TierKind::HostDram, TierKind::LocalNvme) => {
+                    if let Some(nvme_tier) = self.engine.nvme_tier() {
+                        if self
+                            .lookup_tier_fast(vkey, TierKind::LocalNvme, nvme_tier)
+                            .is_none()
+                            && self.ensure_tier_space(TierKind::LocalNvme).is_ok()
+                        {
+                            let _ = self.submit_staged_nvme();
+                            let mut spilled = self.engine.spill_host_to_nvme_sync(
+                                Tracked(self.caps.instance.borrow()),
+                                Tracked(self.caps.shares.borrow_mut()),
+                                vkey,
+                            );
+                            // Never silently drop a cold block on transient ring/lease pressure:
+                            // drain one NVMe completion and retry once before giving up.
+                            if spilled.is_err() {
+                                let _ = self.submit_staged_nvme();
+                                let _ = self.engine.wait_nvme_completion(Tracked(
+                                    self.caps.instance.borrow(),
+                                ));
+                                let _ = self.reap_completed_spills();
+                                if self.frame_matches_key_tier(vkey, vframe, _tier_id)
+                                    && self
+                                        .lookup_tier_fast(vkey, TierKind::LocalNvme, nvme_tier)
+                                        .is_none()
+                                    && self.ensure_tier_space(TierKind::LocalNvme).is_ok()
+                                {
+                                    spilled = self.engine.spill_host_to_nvme_sync(
+                                        Tracked(self.caps.instance.borrow()),
+                                        Tracked(self.caps.shares.borrow_mut()),
+                                        vkey,
+                                    );
+                                }
+                            }
+                            if let Ok(new_nf) = spilled {
+                                self.index_insert(TierKind::LocalNvme, vkey, new_nf);
+                                self.policy
+                                    .eviction
+                                    .on_insert(TierKind::LocalNvme, vkey, new_nf);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Ensure at least one free frame is available in `tier_kind`'s `ready_queue`.
@@ -2975,9 +3052,9 @@ where
     /// - Actively remote-leased frames are fenced via `drain_and_evict_frame_across_peers`
     ///   (cooperative release -> Option-A fenced `LOCAL_INV + ibv_dealloc_mw`) prior to
     ///   reclamation.
-    /// - Actively locally-leased frames (`HostLeaseGuard` / `GpuLeaseGuard`) are never
-    ///   reclaimed prematurely by `CacheCore::reclaim_draining`.
-    fn ensure_tier_space(&mut self, tier_kind: TierKind) -> Result<(), CacheError> {
+    /// - Actively locally-leased frames (`HostLeaseGuard` / `GpuLeaseGuard` / `PageLease`)
+    ///   are never reclaimed prematurely by `CacheCore::reclaim_draining`.
+    pub(crate) fn ensure_tier_space(&mut self, tier_kind: TierKind) -> Result<(), CacheError> {
         let tier_id = self
             .tier_id_for(tier_kind)
             .ok_or(CacheError::Core(CoreError::UnsupportedTier))?;
@@ -2991,9 +3068,12 @@ where
 
         let max_attempts = self.engine.core().frame_count().saturating_mul(2) + 16;
         let mut attempts = 0usize;
+        let mut skipped_pinned: Vec<(ObjectKey, FrameId)> = Vec::new();
+        let mut result = Ok(());
         while self.engine.core().tier_ready_count(tier_id).unwrap() == 0 {
             if attempts >= max_attempts {
-                return Err(CacheError::Core(CoreError::CapacityExhausted));
+                result = Err(CacheError::Core(CoreError::CapacityExhausted));
+                break;
             }
             attempts += 1;
 
@@ -3007,7 +3087,7 @@ where
                     {
                         let _ = self.kick_async_spills();
                         if self.engine.core().tier_ready_count(tier_id).unwrap() != 0 {
-                            return Ok(());
+                            break;
                         }
                     }
                 }
@@ -3019,7 +3099,7 @@ where
                     let _ = self.reap_completed_spills();
                     let _ = self.engine.reclaim_draining(tier_id, 16);
                     if self.engine.core().tier_ready_count(tier_id).unwrap() != 0 {
-                        return Ok(());
+                        break;
                     }
                 }
             }
@@ -3028,9 +3108,10 @@ where
                 let _ = self.poll_peers_nonblocking_inner(false);
                 let _ = self.engine.reclaim_draining(tier_id, 16);
                 if self.engine.core().tier_ready_count(tier_id).unwrap() != 0 {
-                    return Ok(());
+                    break;
                 }
-                return Err(CacheError::Core(CoreError::CapacityExhausted));
+                result = Err(CacheError::Core(CoreError::CapacityExhausted));
+                break;
             };
 
             // Verified Enforcement Check 1: validate policy hint against CacheCore truth.
@@ -3039,71 +3120,14 @@ where
                 continue;
             }
 
-            // Optional cascading demotion to colder tier before evicting victim.
-            if let Some(demote_to) = self.policy.tiering.demote_on_evict(tier_kind, vkey) {
-                match (tier_kind, demote_to) {
-                    (TierKind::GpuVram, TierKind::HostDram) => {
-                        let host_tier = self.engine.host_tier();
-                        if self
-                            .lookup_tier_fast(vkey, TierKind::HostDram, host_tier)
-                            .is_none()
-                            && self.ensure_tier_space(TierKind::HostDram).is_ok()
-                        {
-                            if let Ok((_v, new_df)) = self.copy_hop_internal(vframe, host_tier) {
-                                self.index_insert(TierKind::HostDram, vkey, new_df);
-                                self.policy
-                                    .eviction
-                                    .on_insert(TierKind::HostDram, vkey, new_df);
-                            }
-                        }
-                    }
-                    #[cfg(feature = "nvme")]
-                    (TierKind::HostDram, TierKind::LocalNvme) => {
-                        if let Some(nvme_tier) = self.engine.nvme_tier() {
-                            if self
-                                .lookup_tier_fast(vkey, TierKind::LocalNvme, nvme_tier)
-                                .is_none()
-                                && self.ensure_tier_space(TierKind::LocalNvme).is_ok()
-                            {
-                                let _ = self.submit_staged_nvme();
-                                let mut spilled = self.engine.spill_host_to_nvme_sync(
-                                    Tracked(self.caps.instance.borrow()),
-                                    Tracked(self.caps.shares.borrow_mut()),
-                                    vkey,
-                                );
-                                // Never silently drop a cold block on transient ring/lease pressure:
-                                // drain one NVMe completion and retry once before giving up.
-                                if spilled.is_err() {
-                                    let _ = self.submit_staged_nvme();
-                                    let _ = self.engine.wait_nvme_completion(Tracked(
-                                        self.caps.instance.borrow(),
-                                    ));
-                                    let _ = self.reap_completed_spills();
-                                    if self.frame_matches_key_tier(vkey, vframe, tier_id)
-                                        && self
-                                            .lookup_tier_fast(vkey, TierKind::LocalNvme, nvme_tier)
-                                            .is_none()
-                                        && self.ensure_tier_space(TierKind::LocalNvme).is_ok()
-                                    {
-                                        spilled = self.engine.spill_host_to_nvme_sync(
-                                            Tracked(self.caps.instance.borrow()),
-                                            Tracked(self.caps.shares.borrow_mut()),
-                                            vkey,
-                                        );
-                                    }
-                                }
-                                if let Ok(new_nf) = spilled {
-                                    self.index_insert(TierKind::LocalNvme, vkey, new_nf);
-                                    self.policy
-                                        .eviction
-                                        .on_insert(TierKind::LocalNvme, vkey, new_nf);
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+            // Do not drain frames actively pinned by local `PageLease` handles.
+            if self.ledger.is_frame_pinned(vframe) {
+                skipped_pinned.push((vkey, vframe));
+                continue;
             }
+
+            // Optional cascading demotion to colder tier before evicting victim.
+            self.demote_victim_if_configured(tier_kind, vkey, vframe);
 
             // Verified Enforcement Check 2: fence active remote RDMA leases and transition
             // to Draining, then reclaim only when CacheCore proves zero active leases remain.
@@ -3124,7 +3148,10 @@ where
                 self.stats.policy_victims_pinned += 1;
             }
         }
-        Ok(())
+        for (k, f) in skipped_pinned {
+            self.policy.eviction.on_insert_cold(tier_kind, k, f);
+        }
+        result
     }
 }
 
@@ -3254,7 +3281,7 @@ mod tests {
                 // Batch contains existing key(0), unique new keys(1..=4), and duplicate key(2).
                 let batch = vec![k0, key(1), key(2), key(2), key(3), key(4)];
                 let mut seen_indices = Vec::new();
-                let mut seen_addrs = HashSet::new();
+                let mut seen_addrs = BTreeSet::new();
                 let mut flushes = 0usize;
 
                 let written = cache.with_host_write_batch(

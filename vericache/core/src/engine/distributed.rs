@@ -10,12 +10,12 @@ use super::nvme_storage::{
     lemma_preserve_nvme, nvme_compatible, nvme_pending_untouched, nvme_tier_spec,
     nvme_timeline_distinct, nvme_untouched, nvme_well_formed,
 };
-use super::{GpuLease, HostLease, NvmeStorage, is_caller_device_timeline};
+use super::{is_caller_device_timeline, GpuLease, HostLease, NvmeStorage};
 #[cfg(verus_only)]
 use crate::backends::device::device_puts_untouched;
-use crate::backends::host::HostBackend;
 #[cfg(verus_only)]
 use crate::backends::host::lemma_core_transition_preserves_host;
+use crate::backends::host::HostBackend;
 #[cfg(all(feature = "nvme", verus_only))]
 use crate::backends::nvme::NvmeBackend;
 #[cfg(feature = "nvme")]
@@ -46,7 +46,7 @@ use crate::spec::*;
 #[cfg(feature = "nvme")]
 use crate::timeline::BITMAP_CAPACITY;
 #[cfg(verus_only)]
-use foundation::tracked::{Frontier, knowledge_of};
+use foundation::tracked::{knowledge_of, Frontier};
 use transfer::context::*;
 use transfer::domain::TransferEvent;
 #[cfg(verus_only)]
@@ -1441,7 +1441,7 @@ impl<'a, T: ByteTransport, D: DeviceBackend<'a>> DistributedEngine<'a, T, D> {
         }
     }
 
-    proof fn lemma_reserved_version_unbound(
+    pub(super) proof fn lemma_reserved_version_unbound(
         before: &Self,
         version: VersionId,
         tracked registry: &VersionRegistry,

@@ -16,6 +16,7 @@ impl CacheCore {
         ensures
             final(self).well_formed(),
             final(self).node_id_spec() == old(self).node_id_spec(),
+            final(self).runtime_id() == old(self).runtime_id(),
             final(self).tiers_spec() == old(self).tiers_spec(),
             final(self).timelines_spec() == old(self).timelines_spec(),
             final(self).frames_spec() == old(self).frames_spec(),
@@ -59,6 +60,7 @@ impl CacheCore {
         ensures
             final(self).well_formed(),
             final(self).node_id_spec() == old(self).node_id_spec(),
+            final(self).runtime_id() == old(self).runtime_id(),
             final(self).tiers_spec() == old(self).tiers_spec(),
             final(self).timelines_spec() == old(self).timelines_spec(),
             final(self).catalog_spec() == old(self).catalog_spec(),
@@ -144,6 +146,7 @@ impl CacheCore {
         ensures
             final(self).well_formed(),
             final(self).node_id_spec() == old(self).node_id_spec(),
+            final(self).runtime_id() == old(self).runtime_id(),
             final(self).tiers_spec() == old(self).tiers_spec(),
             final(self).timelines_spec() == old(self).timelines_spec(),
             final(self).catalog_spec() == old(self).catalog_spec(),
@@ -215,6 +218,70 @@ impl CacheCore {
             );
         }
         Ok((WriteHandle { frame: f, tier, key, version, slot: Ghost(slot) }, tok))
+    }
+
+    /// Rebind the target `ObjectKey` of a checked-out initializing `WriteHandle`
+    /// (for example from a placeholder reservation key to a finalized content key)
+    /// without releasing the frame or altering its version or catalog state.
+    pub fn rebind_initializing_key(&mut self, handle: &mut WriteHandle, final_key: ObjectKey)
+        requires
+            old(self).well_formed(),
+            old(handle).frame.0 < old(self).frames_spec().metas_spec().len(),
+            old(self).frames_spec().meta(old(handle).frame).state == STATE_INITIALIZING,
+            !old(self).frames_spec().meta(old(handle).frame).queued(),
+            old(self).frames_spec().frame(old(handle).frame).tier == old(handle).tier,
+            old(self).frames_spec().frame(old(handle).frame).slot == old(handle).slot@,
+            old(self).frames_spec().frame(old(handle).frame).bound_key == Some(old(handle).key),
+            old(self).frames_spec().frame(old(handle).frame).bound_version == Some(
+                old(handle).version,
+            ),
+        ensures
+            final(self).well_formed(),
+            final(handle).frame == old(handle).frame,
+            final(handle).tier == old(handle).tier,
+            final(handle).key == final_key,
+            final(handle).version == old(handle).version,
+            final(handle).slot == old(handle).slot,
+            final(self).frames_spec().frame(old(handle).frame) == (FrameGhost {
+                bound_key: Some(final_key),
+                ..old(self).frames_spec().frame(old(handle).frame)
+            }),
+            final(self).frames_spec().metas_spec() == old(self).frames_spec().metas_spec(),
+            final(self).frames_spec().same_directory(&old(self).frames_spec()),
+            final(self).frames_spec().same_layout(&old(self).frames_spec()),
+            final(self).frames_spec().same_other_pins(&old(self).frames_spec(), None),
+            final(self).frames_spec().preserves_initializing(
+                &old(self).frames_spec(),
+                Some(old(handle).frame),
+            ),
+            final(self).frames_spec().preserves_fenced_leases(&old(self).frames_spec()),
+            final(self).node_id_spec() == old(self).node_id_spec(),
+            final(self).runtime_id() == old(self).runtime_id(),
+            final(self).tiers_spec() == old(self).tiers_spec(),
+            final(self).timelines_spec() == old(self).timelines_spec(),
+            final(self).catalog_spec() == old(self).catalog_spec(),
+            final(self).ledger_spec() == old(self).ledger_spec(),
+            final(self).version_seq_start_spec() == old(self).version_seq_start_spec(),
+            final(self).next_version_seq_spec() == old(self).next_version_seq_spec(),
+            final(self).version_seq_limit_spec() == old(self).version_seq_limit_spec(),
+            final(self).active_leases_spec() == old(self).active_leases_spec(),
+            final(self).free_lease_slots_spec() == old(self).free_lease_slots_spec(),
+            final(self).lease_generation_spec() == old(self).lease_generation_spec(),
+            final(self).spec_spec() == old(self).spec_spec(),
+            final(self).version_registry_spec() == old(self).version_registry_spec(),
+    {
+        let ghost v = self.kernel_view();
+        self.frames.rebind_initializing_key(handle.frame, final_key, Ghost(v));
+        handle.key = final_key;
+        proof {
+            Self::lemma_same_directory_preserves_state(
+                &self.catalog,
+                &old(self).frames,
+                &self.frames,
+                v,
+                v,
+            );
+        }
     }
 
     /// Re-install the checked-out `SlotToken` and publish `handle.frame` into the
@@ -299,6 +366,7 @@ impl CacheCore {
                 old(self).frames_spec().frame(handle.frame).tier.index() as int,
             ) == Some(handle.frame),
             final(self).node_id_spec() == old(self).node_id_spec(),
+            final(self).runtime_id() == old(self).runtime_id(),
             final(self).tiers_spec() == old(self).tiers_spec(),
             final(self).timelines_spec() == old(self).timelines_spec(),
             final(self).ledger_spec() == old(self).ledger_spec(),
@@ -362,6 +430,7 @@ impl CacheCore {
             final(self).frames_spec().meta(handle.frame).state == STATE_EMPTY
                 && final(self).frames_spec().meta(handle.frame).queued(),
             final(self).node_id_spec() == old(self).node_id_spec(),
+            final(self).runtime_id() == old(self).runtime_id(),
             final(self).tiers_spec() == old(self).tiers_spec(),
             final(self).timelines_spec() == old(self).timelines_spec(),
             final(self).catalog_spec() == old(self).catalog_spec(),
@@ -438,6 +507,7 @@ impl CacheCore {
             ).frames_spec().frame(handle.frame).bound_version,
             final(self).frames_spec().frame(handle.frame).token == Some(tok),
             final(self).node_id_spec() == old(self).node_id_spec(),
+            final(self).runtime_id() == old(self).runtime_id(),
             final(self).tiers_spec() == old(self).tiers_spec(),
             final(self).timelines_spec() == old(self).timelines_spec(),
             final(self).catalog_spec() == old(self).catalog_spec(),
@@ -521,6 +591,7 @@ impl CacheCore {
                 old(self).frames_spec().frame(f).tier.index() as int,
             ) == Some(f),
             final(self).node_id_spec() == old(self).node_id_spec(),
+            final(self).runtime_id() == old(self).runtime_id(),
             final(self).tiers_spec() == old(self).tiers_spec(),
             final(self).timelines_spec() == old(self).timelines_spec(),
             final(self).ledger_spec() == old(self).ledger_spec(),
@@ -572,6 +643,7 @@ impl CacheCore {
             final(self).frames_spec().meta(f).state == STATE_EMPTY
                 && final(self).frames_spec().meta(f).queued(),
             final(self).node_id_spec() == old(self).node_id_spec(),
+            final(self).runtime_id() == old(self).runtime_id(),
             final(self).tiers_spec() == old(self).tiers_spec(),
             final(self).timelines_spec() == old(self).timelines_spec(),
             final(self).catalog_spec() == old(self).catalog_spec(),

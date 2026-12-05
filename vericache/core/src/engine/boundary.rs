@@ -1,8 +1,8 @@
+#[cfg(verus_only)]
+use super::nvme_storage::nvme_well_formed;
 #[cfg(feature = "rdma")]
 use super::DistributedEngine;
 use super::NvmeStorage;
-#[cfg(verus_only)]
-use super::nvme_storage::nvme_well_formed;
 use crate::backends::host::HostBackend;
 #[cfg(feature = "rdma")]
 use crate::backends::rdma::peer::PeerSession;
@@ -19,6 +19,21 @@ use transfer::{rdma, transport::ByteTransport};
 use vstd::prelude::*;
 
 verus! {
+
+/// Read-only check whether `timeline` can be bound to `stream` without mutating `streams`.
+pub(super) fn can_bind_caller_device_stream<S: DeviceStream>(
+    streams: &[Option<u64>],
+    timeline: TimelineId,
+    stream: &S,
+) -> bool {
+    let index = timeline as usize;
+    if index < streams.len() {
+        if let Some(bound) = streams[index] {
+            return bound == stream.runtime_id();
+        }
+    }
+    true
+}
 
 /// Retain the issuing stream for each used caller timeline until the engine is dropped.
 pub(super) fn bind_caller_device_stream<S: DeviceStream>(

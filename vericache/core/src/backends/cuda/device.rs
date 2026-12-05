@@ -1,11 +1,12 @@
 use super::*;
+use crate::backends::device::DeviceEvent;
 #[cfg(verus_only)]
 use crate::backends::device::{
-    PendingDevicePublication, PendingDeviceWrite, device_poll_footprint,
-    device_put_bindings_covered, device_put_destinations_preserved, device_put_frames,
-    device_put_frames_untouched, device_put_versions, valid_device_caller_stream,
+    device_poll_footprint, device_put_bindings_covered, device_put_destinations_preserved,
+    device_put_frames, device_put_frames_untouched, device_put_versions,
+    valid_device_caller_stream, PendingDevicePublication, PendingDeviceWrite,
 };
-use transfer::cuda::CudaStream;
+use transfer::cuda::{CudaEvent, CudaStream, EventStatus};
 
 verus! {
 
@@ -20,6 +21,10 @@ impl DeviceSlice for CudaSlice<'_> {
 
     open spec fn instance_id(&self) -> InstanceId {
         CudaSlice::instance_id(self)
+    }
+
+    open spec fn is_on_device(&self, device: DeviceId) -> bool {
+        CudaSlice::kind(self) == CudaPointerKind::Device(device)
     }
 
     fn len(&self) -> usize {
@@ -80,6 +85,32 @@ impl DeviceStream for CudaStream {
     }
 }
 
+impl DeviceEvent for CudaEvent {
+    open spec fn well_formed(&self) -> bool {
+        CudaEvent::well_formed(self)
+    }
+
+    open spec fn device_spec(&self) -> DeviceId {
+        CudaEvent::device(self)
+    }
+
+    open spec fn observer_spec(&self) -> NodeId {
+        CudaEvent::observer(self)
+    }
+
+    open spec fn recorded_spec(&self) -> ISet<TransferEvent> {
+        CudaEvent::recorded(self)
+    }
+
+    open spec fn infos_spec(&self) -> SubmittedMap {
+        CudaEvent::infos(self)
+    }
+
+    fn raw_handle(&self) -> usize {
+        CudaEvent::raw_handle(self)
+    }
+}
+
 pub open spec fn device_write(put: PendingGpuWrite) -> PendingDeviceWrite {
     PendingDeviceWrite {
         frame: put.frame,
@@ -101,6 +132,8 @@ impl<'a> DeviceBackend<'a> for CudaBackend<'a> {
     type Buffer = CudaBuffer;
 
     type Stream = CudaStream;
+
+    type Event = CudaEvent;
 
     type Slice<'s> = CudaSlice<'s>;
 
@@ -777,6 +810,53 @@ impl<'a> DeviceBackend<'a> for CudaBackend<'a> {
         Tracked(instance): Tracked<&TransferInstance>,
     ) -> BackendResult<DevicePollReport> {
         CudaBackend::synchronize(self, core, Tracked(instance))
+    }
+
+    fn record_external_device_write<'s>(
+        stream: &mut Self::Stream,
+        event: &mut Self::Event,
+        Tracked(instance): Tracked<&TransferInstance>,
+        dst: &Self::Slice<'s>,
+        Tracked(dst_tok): Tracked<&mut SlotToken>,
+        Tracked(cited_infos): Tracked<&mut SubmittedMap>,
+        Tracked(knows): Tracked<&Knows>,
+        Ghost(cited): Ghost<ISet<TransferEvent>>,
+    ) -> BackendResult<(Ghost<TransferEvent>, Tracked<Submitted>, Ghost<Seq<u8>>)> {
+        match cuda::record_external_device_write(
+            stream,
+            event,
+            Tracked(instance),
+            dst,
+            Tracked(dst_tok),
+            Tracked(cited_infos),
+            Tracked(knows),
+            Ghost(cited),
+        ) {
+            Ok(out) => Ok(out),
+            Err(e) => Err(cuda_error(e)),
+        }
+    }
+
+    fn record_caller_stream_fence(
+        stream: &mut Self::Stream,
+        event: &mut Self::Event,
+        Tracked(instance): Tracked<&TransferInstance>,
+    ) -> BackendResult<(Ghost<TransferEvent>, Tracked<Submitted>)> {
+        match cuda::record_stream_fence(stream, event, Tracked(instance)) {
+            Ok(out) => Ok(out),
+            Err(e) => Err(cuda_error(e)),
+        }
+    }
+
+    fn query_caller_event(
+        event: &Self::Event,
+        Tracked(instance): Tracked<&TransferInstance>,
+    ) -> BackendResult<Option<Tracked<Knows>>> {
+        match cuda::event_query(event, Tracked(instance)) {
+            Ok(EventStatus::Ready(knows)) => Ok(Some(knows)),
+            Ok(EventStatus::NotReady) => Ok(None),
+            Err(e) => Err(cuda_error(e)),
+        }
     }
 }
 

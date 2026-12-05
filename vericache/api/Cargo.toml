@@ -23,7 +23,15 @@ vericache-core.workspace = true
 vstd.workspace = true
 
 [[test]]
+name = "external_gpu_lifecycle"
+required-features = ["cuda", "rdma"]
+
+[[test]]
 name = "host_write_batch"
+required-features = ["cuda", "rdma"]
+
+[[test]]
+name = "page_ledger_gpu"
 required-features = ["cuda", "rdma"]
 
 [[test]]

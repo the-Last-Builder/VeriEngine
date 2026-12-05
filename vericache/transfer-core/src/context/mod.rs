@@ -11,7 +11,7 @@ use crate::domain::*;
 #[cfg(verus_only)]
 use foundation::history::{no_access, revoked_entries};
 #[cfg(verus_only)]
-use foundation::space::{Access, Effect, conflict_at};
+use foundation::space::{conflict_at, Access, Effect};
 use foundation::tracked::*;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
@@ -21,12 +21,12 @@ use vstd::tokens::{ElementToken, ISetToken};
 use vstd::tokens::{IMapToken, KeyValueToken};
 
 pub use sources::*;
-pub use sync::{CompletedAccess, CompletedFence, ObservedEvents};
-pub use sync::{Completion, HostContext, SyncContext};
 #[cfg(verus_only)]
 pub use sync::{can_reclaim_slab, can_reclaim_slot};
 #[cfg(verus_only)]
 pub use sync::{finish_copy, finish_owned, finish_read, finish_slab_owned};
+pub use sync::{CompletedAccess, CompletedFence, ObservedEvents};
+pub use sync::{Completion, HostContext, SyncContext};
 #[cfg(verus_only)]
 use tokens::take_keys;
 pub use tokens::*;
@@ -357,6 +357,57 @@ impl TransferInstance {
             infos,
             &rev_map,
         );
+    }
+
+    /// Submit a zero-slot ordering fence event (`no_access()`, trivial effect)
+    /// anchored to `after` on an ordered stream.
+    pub proof fn submit_fence(
+        tracked &self,
+        observer: NodeId,
+        after: ISet<TransferEvent>,
+        tracked infos: &SubmittedMap,
+        tracked knows: &Knows,
+        tracked name: HistoryTokens::unused<TransferDomain>,
+    ) -> (tracked sub: Submitted)
+        requires
+            name.instance_id() == self.id(),
+            name.element().observer == observer,
+            infos.instance_id() == self.id(),
+            knows.instance_id() == self.id(),
+            after.subset_of(infos.dom()),
+        ensures
+            sub.instance_id() == self.id(),
+            sub.key() == name.element(),
+            sub.value() == (EventInfo {
+                access: no_access(),
+                effect: |_, _| true,
+                read_guards: IMap::empty(),
+                preds: closure_from(infos.map(), after),
+            }),
+    {
+        let tracked owned_map = RegionMap::empty(self.id());
+        let tracked shares = ReadShareMap::empty(self.id());
+        assert(owned_map.map() =~= owned_slots(IMap::empty()));
+        assert(after.union(ISet::empty()) =~= after);
+        assert(knowledge_of(observer, ISet::<TransferEvent>::empty()) =~= ISet::empty());
+        let tracked (Tracked(sub), _, _) = self.inner.submit(
+            observer,
+            name.element(),
+            no_access(),
+            |_, _| true,
+            IMap::empty(),
+            after,
+            ISet::empty(),
+            infos.map(),
+            IMap::empty(),
+            IMap::empty(),
+            infos,
+            knows,
+            name,
+            owned_map,
+            shares,
+        );
+        sub
     }
 
     /// Submit a single-slot access using an owned `&mut SlotToken` (write,

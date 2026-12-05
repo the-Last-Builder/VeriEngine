@@ -6,8 +6,7 @@
 //! safety, lease/RDMA MW fencing, and `VersionBinding` value integrity even if a
 //! policy suggests an invalid, stale, or actively-leased `FrameId`).
 
-use std::collections::{HashMap, HashSet};
-use std::hash::Hash;
+use std::collections::{BTreeMap, BTreeSet};
 use vericache_core::spec::{FrameId, ObjectKey, TierKind};
 
 /// Consumer or producer memory domain at the API boundary (not a storage tier).
@@ -179,23 +178,23 @@ struct LruNode<K, V> {
 pub struct LruList<K, V> {
     nodes: Vec<Option<LruNode<K, V>>>,
     free: Vec<usize>,
-    map: HashMap<K, usize>,
+    map: BTreeMap<K, usize>,
     head: Option<usize>,
     tail: Option<usize>,
 }
 
-impl<K: Eq + Hash + Copy, V: Copy> Default for LruList<K, V> {
+impl<K: Ord + Copy, V: Copy> Default for LruList<K, V> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<K: Eq + Hash + Copy, V: Copy> LruList<K, V> {
+impl<K: Ord + Copy, V: Copy> LruList<K, V> {
     pub fn new() -> Self {
         Self {
             nodes: Vec::new(),
             free: Vec::new(),
-            map: HashMap::new(),
+            map: BTreeMap::new(),
             head: None,
             tail: None,
         }
@@ -347,8 +346,8 @@ impl<K: Eq + Hash + Copy, V: Copy> LruList<K, V> {
 /// is reclaimed immediately after DMA with zero NVMe write amplification). A second hit
 /// within two generations returns `true` so genuinely hot keys promote into DRAM.
 pub struct NvmePromoFilter {
-    current: HashSet<ObjectKey>,
-    previous: HashSet<ObjectKey>,
+    current: BTreeSet<[u64; 4]>,
+    previous: BTreeSet<[u64; 4]>,
     max_entries_per_gen: usize,
 }
 
@@ -367,8 +366,8 @@ impl NvmePromoFilter {
 
     pub fn with_capacity_per_gen(max_entries_per_gen: usize) -> Self {
         Self {
-            current: HashSet::new(),
-            previous: HashSet::new(),
+            current: BTreeSet::new(),
+            previous: BTreeSet::new(),
             max_entries_per_gen: max_entries_per_gen.max(1),
         }
     }
@@ -376,24 +375,24 @@ impl NvmePromoFilter {
     /// Record an NVMe read hit for `key`. Returns `true` iff `key` has already been seen
     /// in the current or previous generation (2nd+ hit -> promote into DRAM).
     pub fn record_hit_and_should_promote(&mut self, key: ObjectKey) -> bool {
-        if self.current.contains(&key) {
+        if self.current.contains(&key.0) {
             return true;
         }
-        let seen_prev = self.previous.contains(&key);
+        let seen_prev = self.previous.contains(&key.0);
         if self.current.len() >= self.max_entries_per_gen {
             self.previous = std::mem::take(&mut self.current);
         }
-        self.current.insert(key);
+        self.current.insert(key.0);
         seen_prev
     }
 }
 
-/// Per-tier O(1) LRU eviction policy across GPU VRAM, Host DRAM, and Local NVMe.
+/// Per-tier O(log N) deterministic LRU eviction policy across GPU VRAM, Host DRAM, and Local NVMe.
 #[derive(Default)]
 pub struct LruEviction {
-    gpu: LruList<ObjectKey, FrameId>,
-    dram: LruList<ObjectKey, FrameId>,
-    nvme: LruList<ObjectKey, FrameId>,
+    gpu: LruList<[u64; 4], FrameId>,
+    dram: LruList<[u64; 4], FrameId>,
+    nvme: LruList<[u64; 4], FrameId>,
 }
 
 impl LruEviction {
@@ -401,7 +400,7 @@ impl LruEviction {
         Self::default()
     }
 
-    fn list_mut(&mut self, tier: TierKind) -> Option<&mut LruList<ObjectKey, FrameId>> {
+    fn list_mut(&mut self, tier: TierKind) -> Option<&mut LruList<[u64; 4], FrameId>> {
         match tier {
             TierKind::GpuVram => Some(&mut self.gpu),
             TierKind::HostDram => Some(&mut self.dram),
@@ -414,32 +413,34 @@ impl LruEviction {
 impl EvictionPolicy for LruEviction {
     fn on_insert(&mut self, tier: TierKind, key: ObjectKey, frame: FrameId) {
         if let Some(list) = self.list_mut(tier) {
-            list.insert(key, frame);
+            list.insert(key.0, frame);
         }
     }
 
     fn on_insert_cold(&mut self, tier: TierKind, key: ObjectKey, frame: FrameId) {
         if let Some(list) = self.list_mut(tier) {
-            list.insert_cold(key, frame);
+            list.insert_cold(key.0, frame);
         }
     }
 
     fn on_access(&mut self, tier: TierKind, key: ObjectKey, frame: FrameId) {
         if let Some(list) = self.list_mut(tier) {
-            if list.touch(&key).is_none() {
-                list.insert(key, frame);
+            if list.touch(&key.0).is_none() {
+                list.insert(key.0, frame);
             }
         }
     }
 
     fn on_remove(&mut self, tier: TierKind, key: ObjectKey, _frame: FrameId) {
         if let Some(list) = self.list_mut(tier) {
-            let _ = list.remove(&key);
+            let _ = list.remove(&key.0);
         }
     }
 
     fn select_victim(&mut self, tier: TierKind) -> Option<(ObjectKey, FrameId)> {
-        self.list_mut(tier)?.pop_lru()
+        self.list_mut(tier)?
+            .pop_lru()
+            .map(|(k, f)| (ObjectKey(k), f))
     }
 }
 

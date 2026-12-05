@@ -9,7 +9,7 @@ fn key(id: u64) -> ObjectKey {
 #[test]
 fn host_write_batch_dmas_into_published_pinned_frames() {
     use std::cell::Cell;
-    use std::ffi::{c_int, c_uint, c_void};
+    use std::ffi::{c_char, c_int, c_uint, c_void};
 
     if transfer::cuda::device_count().unwrap_or(0) == 0 {
         assert!(
@@ -20,35 +20,40 @@ fn host_write_batch_dmas_into_published_pinned_frames() {
         return;
     }
 
-    #[repr(C)]
-    struct CudaMemcpyAttributes {
-        src_access_order: c_int,
-        src_loc_hint: [c_int; 2],
-        dst_loc_hint: [c_int; 2],
-        flags: c_uint,
-    }
-
-    #[link(name = "cudart")]
     unsafe extern "C" {
-        fn cudaStreamCreateWithFlags(stream: *mut *mut c_void, flags: c_uint) -> c_int;
-        fn cudaStreamSynchronize(stream: *mut c_void) -> c_int;
-        fn cudaStreamDestroy(stream: *mut c_void) -> c_int;
-        fn cudaMemcpyBatchAsync(
-            dsts: *const *mut c_void,
-            srcs: *const *const c_void,
-            sizes: *const usize,
-            count: usize,
-            attrs: *mut CudaMemcpyAttributes,
-            attrs_idxs: *mut usize,
-            num_attrs: usize,
-            stream: *mut c_void,
-        ) -> c_int;
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     }
 
-    struct ExternalStream(*mut c_void);
+    let handle = unsafe { dlopen(b"libcuda.so.1\0".as_ptr().cast(), 1) };
+    assert!(!handle.is_null(), "failed to dlopen libcuda.so.1");
+
+    unsafe fn sym<T: Copy>(h: *mut c_void, name: &[u8]) -> T {
+        let p = unsafe { dlsym(h, name.as_ptr().cast()) };
+        assert!(
+            !p.is_null(),
+            "missing symbol {:?}",
+            std::str::from_utf8(name)
+        );
+        unsafe { std::mem::transmute_copy(&p) }
+    }
+
+    let cu_stream_create: unsafe extern "C" fn(*mut *mut c_void, c_uint) -> c_int =
+        unsafe { sym(handle, b"cuStreamCreate\0") };
+    let cu_stream_sync: unsafe extern "C" fn(*mut c_void) -> c_int =
+        unsafe { sym(handle, b"cuStreamSynchronize\0") };
+    let cu_stream_destroy: unsafe extern "C" fn(*mut c_void) -> c_int =
+        unsafe { sym(handle, b"cuStreamDestroy_v2\0") };
+    let cu_memcpy_async: unsafe extern "C" fn(u64, u64, usize, *mut c_void) -> c_int =
+        unsafe { sym(handle, b"cuMemcpyAsync\0") };
+
+    struct ExternalStream {
+        raw: *mut c_void,
+        destroy: unsafe extern "C" fn(*mut c_void) -> c_int,
+    }
     impl Drop for ExternalStream {
         fn drop(&mut self) {
-            unsafe { cudaStreamDestroy(self.0) };
+            let _ = unsafe { (self.destroy)(self.raw) };
         }
     }
 
@@ -66,12 +71,13 @@ fn host_write_batch_dmas_into_published_pinned_frames() {
             for (slot, bytes) in slots.iter_mut().zip(&payloads) {
                 cache.write_gpu_slot(slot, &mut upload_stream, bytes)?;
             }
-            let srcs = slots
-                .each_ref()
-                .map(|slot| slot.device_addr() as *const c_void);
+            let srcs = slots.each_ref().map(|slot| slot.device_addr() as u64);
             let mut stream = std::ptr::null_mut();
-            assert_eq!(unsafe { cudaStreamCreateWithFlags(&mut stream, 1) }, 0);
-            let stream = ExternalStream(stream);
+            assert_eq!(unsafe { cu_stream_create(&mut stream, 1) }, 0);
+            let stream = ExternalStream {
+                raw: stream,
+                destroy: cu_stream_destroy,
+            };
             let destinations = [Cell::new(0), Cell::new(0)];
             let keys = [key(1), key(2)];
             let written = cache.with_host_write_batch(
@@ -81,33 +87,19 @@ fn host_write_batch_dmas_into_published_pinned_frames() {
                     Ok(())
                 },
                 || {
-                    let dsts = destinations
-                        .each_ref()
-                        .map(|addr| addr.get() as *mut c_void);
-                    let mut attr = CudaMemcpyAttributes {
-                        src_access_order: 1, // cudaMemcpySrcAccessOrderStream
-                        src_loc_hint: [0; 2],
-                        dst_loc_hint: [0; 2],
-                        flags: 0,
-                    };
-                    let mut attr_idx = 0;
-                    let submitted = unsafe {
-                        cudaMemcpyBatchAsync(
-                            dsts.as_ptr(),
-                            srcs.as_ptr(),
-                            [SIZE; 2].as_ptr(),
-                            dsts.len(),
-                            &mut attr,
-                            &mut attr_idx,
-                            1,
-                            stream.0,
-                        )
-                    };
-                    let synced = unsafe { cudaStreamSynchronize(stream.0) };
-                    if submitted != 0 || synced != 0 {
-                        return Err(CacheError::Init(format!(
-                            "D2H batch returned {submitted}, stream sync returned {synced}"
-                        )));
+                    for (dst_cell, &src_addr) in destinations.iter().zip(&srcs) {
+                        let rc = unsafe {
+                            cu_memcpy_async(dst_cell.get() as u64, src_addr, SIZE, stream.raw)
+                        };
+                        if rc != 0 {
+                            return Err(CacheError::Init(format!(
+                                "D2H cuMemcpyAsync returned {rc}"
+                            )));
+                        }
+                    }
+                    let synced = unsafe { cu_stream_sync(stream.raw) };
+                    if synced != 0 {
+                        return Err(CacheError::Init(format!("stream sync returned {synced}")));
                     }
                     Ok(())
                 },
