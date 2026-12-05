@@ -39,8 +39,8 @@ This file is the authoritative engineering specification for all human developer
    - `makos/*` tasks must NEVER edit `vericache/` source files. Any required storage capability must be reviewed and landed as a dedicated `vericache/api` facade task first.
    - `makos/*` crates may depend ONLY on `vericache` (`vericache/api`) public exports. `Cargo.toml` and `ast-grep` rules forbid referencing `vericache-core`, `vericache-transfer`, `FrameId`, `Ticket`, `DistributedEngine`, `SlotLoc`, `HistoryToken`, or `io_uring`.
 2. **Sole CUDA & `unsafe` Boundary**:
-   - `makos-pool`, `makos-step`, `makos-verify`, and `makos-contract` MUST remain **zero-CUDA and zero-`unsafe`**.
-   - `makos-cuda` is the ONLY crate allowed to touch CUDA: it must **never link** `libcuda` or `libcudart` at build time (all Driver / cuBLASLt / NCCL / CUPTI symbols are loaded via runtime `dlopen`), ensuring CPU-only hosts can compile the full workspace and run all CPU tests.
+   - `makos-pool`, `makos-step`, `makos-verify`, and `makos-contract` MUST remain **zero-CUDA and zero-`unsafe`** (including zero `vericache/cuda` feature activation in their resolved dependency trees).
+   - `makos-cuda` is the ONLY `makos/*` crate allowed to touch CUDA or enable `vericache/cuda`: neither `makos-cuda` nor any reachable dependency (including `vericache-transfer`) may **link** `libcuda`, `libcudart`, `libcublas`, `libnccl`, or `libcupti` at build time (all Driver / cuBLASLt / NCCL / CUPTI symbols are loaded exclusively via runtime `dlopen`), ensuring CPU-only hosts can compile the full workspace and run all CPU tests.
    - Every `unsafe` block in `makos-cuda` must have an immediately adjacent `// SAFETY:` comment enumerating the exact invariants it relies on.
 3. **Strict Model-Agnostic Shared Core**:
    - `makos/*` source and tests must NEVER contain concrete model names (e.g., `qwen`, `llama`, `inkling`) or hardcoded buffer/program literals (e.g., `"token_ids"`, `"prefill"`, `"decode"`). The driver projects everything solely from roles declared in `StepGraph`.

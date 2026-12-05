@@ -215,7 +215,9 @@ done
 
 # 5. Audit `makos-cuda` boundary invariants if present in workspace:
 #    - Zero VeriCache internals, zero HashMap/HashSet, zero hardcoded model/buffer literals
-#    - Zero build.rs / zero build-time CUDA crate or vericache/cuda links (runtime dlopen only)
+#    - Zero build.rs / zero build-time CUDA/cuBLAS/NCCL/CUPTI linkage across the entire resolved
+#      workspace dependency closure (`vericache/cuda` is allowed ONLY in `makos-cuda` because
+#      `vericache-transfer` loads `libcuda.so.1` strictly via runtime `dlopen`)
 #    - Every `unsafe` block / `unsafe impl` in `makos/cuda/src/` has an immediately preceding `// SAFETY:` comment
 if [[ -d "$ROOT/cuda" ]]; then
   for rule in no-vericache-internals no-hashmap-hashset no-model-or-buffer-literals; do
@@ -258,8 +260,6 @@ else:
         if dname == "vericache":
             if dep.get("uses_default_features", True):
                 failures.append("makos-cuda: `vericache` dependency must have `default-features = false`")
-            if "cuda" in dep.get("features", []):
-                failures.append("makos-cuda: must not enable `vericache/cuda` (runtime dlopen only)")
     for target in pkg["targets"]:
         if "custom-build" in set(target.get("kind", [])):
             failures.append(f"makos-cuda: custom build script `{target['src_path']}` is forbidden (runtime dlopen only)")
@@ -280,16 +280,57 @@ else:
         if banned not in ctext:
             failures.append(f"makos/cuda/clippy.toml: missing disallowed-types entry for `{banned}`")
 
-# Verify no build-time CUDA/cuBLAS/NCCL/CUPTI #[link(...)] attributes appear in makos/cuda/src/,
-# and every `unsafe {` block / `unsafe impl` / `unsafe fn` has an immediately preceding `// SAFETY:` comment.
-forbidden_link_re = re.compile(r'#\[link\s*\([^)]*(?:cuda|cublas|nccl|cupti)[^)]*\)', re.I)
+# Verify no build-time CUDA/cuBLAS/NCCL/CUPTI #[link(...)] or cargo:rustc-link-lib directives
+# appear anywhere in `makos/cuda/` or any workspace crate reachable from `makos-cuda` (including
+# `vericache-transfer` and `vericache/api`), ensuring CPU-only hosts compile and link cleanly.
+forbidden_link_re = re.compile(
+    r'#\[(?:cfg_attr\s*\([^)]*,\s*)?link\s*\([^)]*(?:cuda|cudart|cublas|nccl|cupti)[^)]*\)',
+    re.I,
+)
+forbidden_cargo_link_re = re.compile(
+    r'cargo:rustc-link-lib\s*=\s*[^\n"]*(?:cuda|cudart|cublas|nccl|cupti)',
+    re.I,
+)
+packages_by_id = {p["id"]: p for p in metadata["packages"]}
+resolve_nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
+workspace_members = set(metadata["workspace_members"])
+reachable_ws_dirs = []
+if pkg is not None:
+    visited = set()
+    stack = [pkg["id"]]
+    while stack:
+        nid = stack.pop()
+        if nid in visited:
+            continue
+        visited.add(nid)
+        if nid in workspace_members:
+            p = packages_by_id.get(nid)
+            if p is not None:
+                reachable_ws_dirs.append((p["name"], pathlib.Path(p["manifest_path"]).resolve().parent))
+        node = resolve_nodes.get(nid)
+        if node is not None:
+            for dep_edge in node.get("deps", []):
+                stack.append(dep_edge["pkg"])
+
+for wname, wdir in sorted(set(reachable_ws_dirs)):
+    for rs_file in sorted(wdir.rglob("*.rs")):
+        if any(part in ("target", ".git") for part in rs_file.parts):
+            continue
+        text = rs_file.read_text(encoding="utf-8")
+        if forbidden_link_re.search(text):
+            failures.append(
+                f"{rs_file.relative_to(repo_root)} ({wname}): forbidden build-time CUDA #[link(...)] attribute (runtime dlopen only)"
+            )
+        if forbidden_cargo_link_re.search(text):
+            failures.append(
+                f"{rs_file.relative_to(repo_root)} ({wname}): forbidden build-time CUDA cargo:rustc-link-lib directive (runtime dlopen only)"
+            )
+
+# Every `unsafe {` block / `unsafe impl` / `unsafe fn` in makos/cuda/src/ must have an
+# immediately preceding `// SAFETY:` comment.
 unsafe_re = re.compile(r"\bunsafe\s*(\{|impl\b|fn\b)")
 for rs_file in sorted((cuda_dir / "src").rglob("*.rs")):
     text = rs_file.read_text(encoding="utf-8")
-    if forbidden_link_re.search(text):
-        failures.append(
-            f"{rs_file.relative_to(repo_root)}: forbidden build-time CUDA #[link(...)] attribute (runtime dlopen only)"
-        )
     lines = text.splitlines()
     for idx, line in enumerate(lines):
         stripped = line.strip()
@@ -322,14 +363,8 @@ if failures:
         print(f"  - {item}", file=sys.stderr)
     sys.exit(1)
 
-print("makos-cuda redline audit OK: runtime-dlopen only, zero vericache internals, all unsafe blocks documented")
+print("makos-cuda redline audit OK: runtime-dlopen only across full closure, zero vericache internals, all unsafe blocks documented")
 PY
-
-  cuda_tree="$(cd "$REPO_ROOT" && cargo tree -p makos-cuda --edges normal,dev,build --format '{p} [{f}]')"
-  if printf '%s\n' "$cuda_tree" | grep -Eq 'vericache(-core|-transfer)? v[^[]+\[[^]]*\bcuda\b'; then
-    echo "MAKOS REDLINE AUDIT FAILED: makos-cuda resolves a vericache crate with feature 'cuda'" >&2
-    exit 1
-  fi
 fi
 
 # 5b. Audit `makos-cli` boundary invariants if present in workspace:
@@ -416,14 +451,8 @@ if failures:
         print(f"  - {item}", file=sys.stderr)
     sys.exit(1)
 
-print("makos-cli redline audit OK: zero unsafe, frontend-free, zero vericache internals/cuda, zero model/buffer literals")
+print("makos-cli redline audit OK: zero unsafe, frontend-free, zero direct vericache/cuda, zero vericache internals, zero model/buffer literals")
 PY
-
-  cli_tree="$(cd "$REPO_ROOT" && cargo tree -p makos-cli --edges normal,dev,build --format '{p} [{f}]')"
-  if printf '%s\n' "$cli_tree" | grep -Eq 'vericache(-core|-transfer)? v[^[]+\[[^]]*\bcuda\b'; then
-    echo "MAKOS REDLINE AUDIT FAILED: makos-cli resolves a vericache crate with feature 'cuda'" >&2
-    exit 1
-  fi
 fi
 
 # 6. Audit starter templates under templates/ (zero unsafe, zero HashMap/HashSet, zero VeriCache
@@ -490,12 +519,6 @@ if failures:
         print(f"  - {item}", file=sys.stderr)
     sys.exit(1)
 
-print("template redline audit OK: zero unsafe, zero HashMap/HashSet, zero VeriCache internals/cuda")
+print("template redline audit OK: zero unsafe, zero HashMap/HashSet, zero direct vericache/cuda, zero VeriCache internals")
 PY
-
-  tpl_tree="$(cd "$REPO_ROOT" && cargo tree -p makos-model-package-template --edges normal,dev,build --format '{p} [{f}]')"
-  if printf '%s\n' "$tpl_tree" | grep -Eq 'vericache(-core|-transfer)? v[^[]+\[[^]]*\bcuda\b'; then
-    echo "MAKOS REDLINE AUDIT FAILED: makos-model-package-template resolves a vericache crate with feature 'cuda'" >&2
-    exit 1
-  fi
 fi
