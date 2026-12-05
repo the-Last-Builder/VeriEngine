@@ -1,0 +1,30 @@
+id: no-debug-engine-api
+language: rust
+severity: error
+message: "Synchronous Engine debug helpers and VmmStatePool host read/write methods are confined to makos/cuda/src/, debug/span drivers, and integration tests."
+rule:
+  any:
+    - kind: call_expression
+      has:
+        field: function
+        kind: field_expression
+        has:
+          field: field
+          kind: field_identifier
+          regex: '^(run_call_range_eager|read_buffer_debug|write_buffer_debug|zero_workspaces|read_plane_page_to_host|read_page_to_host|read_slot_to_host|read_fixed_to_host|write_plane_page_slice_from_host|write_page_slice_from_host|write_slot_slice_from_host|write_fixed_slice_from_host)$'
+    - kind: call_expression
+      has:
+        field: function
+        kind: generic_function
+        has:
+          field: function
+          kind: field_expression
+          has:
+            field: field
+            kind: field_identifier
+            regex: '^(run_call_range_eager|read_buffer_debug|write_buffer_debug|zero_workspaces|read_plane_page_to_host|read_page_to_host|read_slot_to_host|read_fixed_to_host|write_plane_page_slice_from_host|write_page_slice_from_host|write_slot_slice_from_host|write_fixed_slice_from_host)$'
+    - kind: scoped_identifier
+      has:
+        field: name
+        kind: identifier
+        regex: '^(run_call_range_eager|read_buffer_debug|write_buffer_debug|zero_workspaces|read_plane_page_to_host|read_page_to_host|read_slot_to_host|read_fixed_to_host|write_plane_page_slice_from_host|write_page_slice_from_host|write_slot_slice_from_host|write_fixed_slice_from_host)$'

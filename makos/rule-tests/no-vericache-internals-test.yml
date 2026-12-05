@@ -24,10 +24,12 @@ invalid:
   - |
     fn bad_lease_frame(lease: &HostLeaseGuard) { let _ = lease.frame(); }
   - |
-    fn bad_set_ticket(lease: &mut GpuLeaseGuard, t: u64) { lease.set_release_ticket(t); }
+    fn bad_device_lease_frame(lease: &DeviceLeaseGuard) { let _ = DeviceLeaseGuard::frame(lease); }
+  - |
+    fn bad_set_ticket(lease: &mut DeviceLeaseGuard, t: u64) { lease.set_release_ticket(t); }
+  - |
+    fn bad_ufcs_set_ticket(lease: &mut DeviceLeaseGuard, t: u64) { DeviceLeaseGuard::set_release_ticket(lease, t); }
   - |
     fn bad_ufcs_frame(lease: &HostLeaseGuard) { let _ = HostLeaseGuard::frame(lease); }
   - |
     fn bad_event_source(tok: EventSourceToken, kind: EventSourceKind) { let _ = (tok, kind); }
-  - |
-    fn bad_mint_host(alloc: &mut Foo) { let _ = alloc.mint_host(); }

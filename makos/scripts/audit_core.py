@@ -100,7 +100,10 @@ PURE_CPU_BASE_RULES = (
     "no-hashmap-hashset",
     "no-wall-clock",
     "no-model-or-buffer-literals",
+    "no-debug-engine-api",
 )
+
+PURE_CPU_NON_POOL_RULES = PURE_CPU_BASE_RULES + ("no-direct-vericache-ops",)
 
 TIER_POLICIES: dict[str, TierPolicy] = {
     "pure-cpu-ir": TierPolicy(
@@ -115,7 +118,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         require_safety_comments=False,
         forbid_build_time_cuda_link=True,
         required_clippy_disallowed=CLIPPY_HASH_AND_CLOCK,
-        ast_grep_scopes=(AstGrepScope((".",), PURE_CPU_BASE_RULES),),
+        ast_grep_scopes=(AstGrepScope((".",), PURE_CPU_NON_POOL_RULES),),
     ),
     "pure-cpu-pool": TierPolicy(
         name="pure-cpu-pool",
@@ -143,7 +146,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         require_safety_comments=False,
         forbid_build_time_cuda_link=True,
         required_clippy_disallowed=CLIPPY_HASH_AND_CLOCK,
-        ast_grep_scopes=(AstGrepScope((".",), PURE_CPU_BASE_RULES),),
+        ast_grep_scopes=(AstGrepScope((".",), PURE_CPU_NON_POOL_RULES),),
     ),
     "pure-cpu-verify": TierPolicy(
         name="pure-cpu-verify",
@@ -157,7 +160,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         require_safety_comments=False,
         forbid_build_time_cuda_link=True,
         required_clippy_disallowed=CLIPPY_HASH_AND_CLOCK,
-        ast_grep_scopes=(AstGrepScope((".",), PURE_CPU_BASE_RULES),),
+        ast_grep_scopes=(AstGrepScope((".",), PURE_CPU_NON_POOL_RULES),),
     ),
     "cuda-runtime": TierPolicy(
         name="cuda-runtime",
@@ -185,6 +188,11 @@ TIER_POLICIES: dict[str, TierPolicy] = {
                 (".",),
                 ("no-raw-cuda-alloc",),
                 exclude_paths=("src/sys.rs", "src/memory.rs"),
+            ),
+            AstGrepScope(
+                ("src",),
+                ("no-direct-vericache-ops",),
+                exclude_paths=("src/resident.rs",),
             ),
             AstGrepScope(("tests",), ("no-unsafe",)),
         ),
@@ -217,6 +225,12 @@ TIER_POLICIES: dict[str, TierPolicy] = {
                     "no-raw-cuda-alloc",
                 ),
             ),
+            AstGrepScope(("src",), ("no-direct-vericache-ops",)),
+            AstGrepScope(
+                ("src",),
+                ("no-debug-engine-api",),
+                exclude_paths=("src/span_driver.rs", "src/debug_driver.rs"),
+            ),
         ),
     ),
     "edge-serve": TierPolicy(
@@ -241,6 +255,8 @@ TIER_POLICIES: dict[str, TierPolicy] = {
                     "no-model-or-buffer-literals",
                     "no-dynamic-cuda-alloc",
                     "no-raw-cuda-alloc",
+                    "no-direct-vericache-ops",
+                    "no-debug-engine-api",
                 ),
             ),
         ),
@@ -279,6 +295,8 @@ TIER_POLICIES: dict[str, TierPolicy] = {
                     "no-vericache-internals",
                     "no-dynamic-cuda-alloc",
                     "no-raw-cuda-alloc",
+                    "no-direct-vericache-ops",
+                    "no-debug-engine-api",
                 ),
             ),
             AstGrepScope(
@@ -316,6 +334,8 @@ TIER_POLICIES: dict[str, TierPolicy] = {
                     "no-hashmap-hashset",
                     "no-wall-clock",
                     "no-vericache-internals",
+                    "no-direct-vericache-ops",
+                    "no-debug-engine-api",
                 ),
             ),
         ),

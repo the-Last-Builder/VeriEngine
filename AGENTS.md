@@ -11,7 +11,7 @@ This file is the authoritative engineering specification for all human developer
 ├── vericache/            # Verus dual-SMT (Z3 ∧ CVC5) verified 4-tier cache (read-only for makos tasks by default)
 ├── makos/                # Model-agnostic shared inference runtime core
 │   ├── pool/             # makos-pool     — Pure CPU byte-level state pool & VeriCache bridge
-│   ├── step/             # makos-step     — Pure CPU StepGraph, static verifier & candidate splicing
+│   ├── step/             # makos-step     — Pure CPU StepGraph, static verifier, safetensors/weight-bind & splicing
 │   ├── cuda/             # makos-cuda     — Sole CUDA crate in the repo (runtime dlopen only)
 │   ├── verify/           # makos-verify   — Pure CPU e2e-logits, 64B write-set diff & bench/workload solver
 │   ├── contract/         # makos-contract — Pure CPU northbound Step Contract & RequestLedger
@@ -35,23 +35,28 @@ This file is the authoritative engineering specification for all human developer
 
 ## 2. Non-Negotiable Architectural Redlines (Mechanically Enforced in CI)
 
-1. **`VeriCache` Facade Isolation**:
+1. **`VeriCache` Facade & Layer Isolation**:
    - `makos/*` tasks must NEVER edit `vericache/` source files. Any required storage capability must be reviewed and landed as a dedicated `vericache/api` facade task first.
-   - `makos/*` crates may depend ONLY on `vericache` (`vericache/api`) public exports. `Cargo.toml` and `ast-grep` rules forbid referencing `vericache-core`, `vericache-transfer`, `FrameId`, `Ticket`, `DistributedEngine`, `SlotLoc`, `HistoryToken`, or `io_uring`.
+   - `makos/*` crates may depend ONLY on `vericache` (`vericache/api`) public exports. `Cargo.toml` and `ast-grep` rules forbid referencing `vericache-core`, `vericache-transfer`, `FrameId`, `Ticket`, `DistributedEngine`, `SlotLoc`, `HistoryToken`, `io_uring`, or live facade escape hatches (`VeriCache::engine`, `HostLeaseGuard::frame`, `DeviceLeaseGuard::{frame, set_release_ticket}`, `GpuReadHit.ticket`).
+   - Direct `VeriCache` construction, `PageLedger` mutation/stream/eviction methods, and raw `CUevent` handle bridges (`no-direct-vericache-ops`) are confined strictly to `makos-pool`, `makos/cuda/src/resident.rs`, and integration `tests/`. `makos-cli` and model packages must NEVER declare a direct `[dependencies]` entry on `vericache` (upper layers consume re-exported `makos-pool` types and `ResidentCacheSession` helpers).
 2. **Sole CUDA & `unsafe` Boundary**:
-   - `makos-pool`, `makos-step`, `makos-verify`, and `makos-contract` MUST remain **zero-CUDA and zero-`unsafe`** (including zero `vericache/cuda` feature activation in their resolved dependency trees).
-   - `makos-cuda` is the ONLY `makos/*` crate allowed to touch CUDA or enable `vericache/cuda`: neither `makos-cuda` nor any reachable dependency (including `vericache-transfer`) may **link** `libcuda`, `libcudart`, `libcublas`, `libnccl`, or `libcupti` at build time (all Driver / cuBLASLt / NCCL / CUPTI symbols are loaded exclusively via runtime `dlopen`), ensuring CPU-only hosts can compile the full workspace and run all CPU tests.
-   - Every `unsafe` block in `makos-cuda` must have an immediately adjacent `// SAFETY:` comment enumerating the exact invariants it relies on.
-3. **Strict Model-Agnostic Shared Core**:
+   - `makos-pool`, `makos-step`, `makos-verify`, and `makos-contract` MUST remain **zero-CUDA and zero-`unsafe`** (including zero `vericache/cuda` feature activation under single-package resolution `cargo tree -p <pkg> --edges normal,dev,build`; unified workspace builds may merge `vericache/cuda` via `makos-cuda`, while build-time CUDA linkage stays strictly forbidden across the entire local closure).
+   - `makos-cuda` is the ONLY `makos/*` crate allowed to touch CUDA or enable `vericache/cuda`: neither `makos-cuda` nor any reachable local dependency (including `vericache-transfer`) may **link** `libcuda`, `libcudart`, `libcublas`, `libnccl`, or `libcupti` at build time (all Driver / cuBLASLt / NCCL / CUPTI symbols are loaded exclusively via runtime `dlopen`), ensuring CPU-only hosts can compile the full workspace and run all CPU tests.
+   - Dynamic/stream-ordered CUDA allocations (`no-dynamic-cuda-alloc`) are forbidden everywhere; raw CUDA allocation and VMM mapping APIs (`no-raw-cuda-alloc`) are confined strictly to `makos/cuda/src/{sys.rs, memory.rs}`. Synchronous `Engine` debug helpers and `VmmStatePool` host read/write methods (`no-debug-engine-api`) are confined to `makos/cuda/src/`, `makos/cli/src/{span_driver.rs, debug_driver.rs}`, and integration `tests/`.
+   - Every `unsafe` AST site in `makos/cuda/src/` must have an immediately adjacent `// SAFETY:` comment enumerating the exact invariants it relies on (verified via `ast-grep --json`). Integration tests under `makos/cuda/tests/` and all other workspace crates/templates must enforce `#![forbid(unsafe_code)]` on every Cargo target entry file and pass `no-unsafe`.
+3. **Explicit Crate Dependency DAG & User-Space Package Isolation**:
+   - Every workspace crate under `makos/*` and `templates/*` must be registered explicitly in `CRATE_TIER_MAP` (`makos/scripts/audit_core.py`); unregistered crates fail closed.
+   - Direct `[dependencies]` entries between core crates must obey the unidirectional DAG (`makos-step` → `makos-contract` / `makos-verify` / `makos-cuda`; `makos-pool` → `makos-contract` / `makos-cuda`; `makos-cli` → `makos-{step,pool,contract,verify,cuda}` with zero direct `vericache`; model packages → `makos-{step,pool,contract,verify,cli}` with zero direct `[dependencies]` on `makos-cuda` or `vericache`). Model packages may declare `makos-cuda` and CPU-only `vericache` (`default-features = false, features = ["rdma"]`) only in `[dev-dependencies]` for `tests/cpu_gate.rs` and `tests/gpu_*.rs`.
+4. **Strict Model-Agnostic Shared Core**:
    - `makos/*` source and tests must NEVER contain concrete model names (e.g., `qwen`, `llama`, `inkling`) or hardcoded buffer/program literals (e.g., `"token_ids"`, `"prefill"`, `"decode"`). The driver projects everything solely from roles declared in `StepGraph`.
    - Target NVIDIA CUDA natively; do NOT introduce a cross-vendor GPU HAL.
-4. **Preserve All 5 Multi-GPU Anti-Rework Constraints From Day One**:
+5. **Preserve All 5 Multi-GPU Anti-Rework Constraints From Day One**:
    - Allocate state pools with CUDA VMM at permanent fixed device addresses (never VMM-remap at runtime);
    - Keep group-sharded weight `bind` syntax (so single-GPU and TP/EP share one loader);
    - Strictly split `enqueue` and `synchronize` in the runtime API;
    - Enforce `EP Free-Running` fixed collective chains and restrict all cross-GPU collectives and `peer` accesses to `lane 0`;
    - When ahead-of-time launch is active, monitoring threads must NEVER call any CUDA Driver API (including dropping objects that own CUDA handles).
-5. **Edge Dependency Isolation**:
+6. **Edge Dependency Isolation**:
    - Keep `makos-serve` (and upstream HTTP/text frontend crates) outside Cargo `default-members` so core builds stay fast.
 
 ---
@@ -68,7 +73,7 @@ This file is the authoritative engineering specification for all human developer
   - Delete obsolete code rather than keeping compatibility shims, dead flags, or unused branches. Keep modules single-purpose and files/functions short and focused.
 - **Strict Determinism**:
   - `makos/*` bans `std::collections::HashMap` and `HashSet` via `clippy.toml`; always use `BTreeMap` / `BTreeSet` to eliminate hash-order nondeterminism.
-  - Pure host state machines (`makos-pool` and `policy`) must NEVER read wall-clock time (`SystemTime` / `Instant`) or unseeded randomness; consume caller-supplied logical steps and measured timings instead.
+  - Pure host crates (`makos-step`, `makos-pool`, `makos-contract`, `makos-verify`, and `policy` templates) must NEVER read wall-clock time (`SystemTime` / `Instant`) or unseeded randomness; timing measurement stays at the `makos-cli` / `makos-cuda` edge while pure verification, scoring, and scheduling logic consumes caller-supplied logical steps and measured durations.
 - **Parse, Don't Validate**:
   - Validate invariants once at construction and carry proof in types (`VerifiedStepGraph`, `Lease`, `FrozenNode`, `Hydrating`). Do not re-check on hot paths, do not look up by string on hot paths, and never pass raw page IDs across modules.
   - Static verifiers must collect and report **all** errors in a single pass rather than stopping at the first error.
@@ -86,7 +91,8 @@ Run all compilation, lints, audits, and tests inside the pinned development cont
 |---|---|---|
 | Full workspace compile check | `just workspace-check` | Checks compilation across all workspace crates |
 | `VeriCache` formal fast gate | `./script/dev exec just --justfile vericache/Justfile check` | Z3 verification + `--no-cheating` + AST/TCB audit |
-| `makos` CPU gate | `just makos-check` | `fmt --check` + `clippy -D warnings` + `ast-grep` redline audit + all CPU unit & property tests |
+| `makos` CPU gate | `just makos-check` | `fmt --check` + `clippy -D warnings` + `ast-grep` redline audit + all CPU unit, property, and template `cpu_gate` tests |
+| External model package audit | `./script/dev exec ./makos/scripts/audit-package.sh <repo>` | Enforces the full `model-package` tier gate (DAG allowlist, zero unsafe, zero build-time CUDA link, `clippy.toml`, scoped `ast-grep` rules) |
 | Single-GPU container command | `just gpu <id> <cmd>` | Pass the explicitly allocated GPU index |
 
 - **GPU Discipline**:

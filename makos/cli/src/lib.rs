@@ -9,6 +9,7 @@
 //! hardcoded model names, buffer names, or HTTP/text frontend dependencies.
 
 pub mod commands;
+pub mod debug_driver;
 pub mod driver;
 pub mod span_driver;
 

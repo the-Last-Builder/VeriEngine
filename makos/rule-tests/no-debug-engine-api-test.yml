@@ -1,0 +1,63 @@
+id: no-debug-engine-api
+valid:
+  - |
+    fn allowed_hot_path(engine: &mut Engine, prog: ProgramHandle, vars: &BTreeMap<String, u64>, out: &mut [u8]) {
+        let _ = engine.stage_input("in_buf", &[0u8; 4]);
+        let pending = engine.enqueue(prog, vars).unwrap();
+        let _ = engine.synchronize(pending);
+        let _ = engine.read_output("out_buf", out);
+        let _ = engine.synchronize_compute();
+    }
+invalid:
+  - |
+    fn bad_eager_range(engine: &mut Engine, prog: ProgramHandle, vars: &BTreeMap<String, u64>) {
+        let _ = engine.run_call_range_eager(prog, vars, 0..1);
+    }
+  - |
+    fn bad_read_debug(engine: &Engine, dst: &mut [u8]) {
+        let _ = engine.read_buffer_debug("ws", 0, dst);
+    }
+  - |
+    fn bad_write_debug(engine: &Engine, src: &[u8]) {
+        let _ = engine.write_buffer_debug("ws", 0, src);
+    }
+  - |
+    fn bad_zero_ws(engine: &Engine) {
+        let _ = engine.zero_workspaces();
+    }
+  - |
+    fn bad_read_plane_page(pool: &VmmStatePool) {
+        let _ = pool.read_plane_page_to_host("kv", 0);
+    }
+  - |
+    fn bad_read_page(pool: &VmmStatePool) {
+        let _ = pool.read_page_to_host(0);
+    }
+  - |
+    fn bad_read_slot(pool: &VmmStatePool) {
+        let _ = pool.read_slot_to_host(1);
+    }
+  - |
+    fn bad_read_fixed(pool: &VmmStatePool) {
+        let _ = pool.read_fixed_to_host();
+    }
+  - |
+    fn bad_write_plane_page(pool: &VmmStatePool, bytes: &[u8]) {
+        let _ = pool.write_plane_page_slice_from_host("kv", 0, 0, bytes);
+    }
+  - |
+    fn bad_write_page(pool: &VmmStatePool, bytes: &[u8]) {
+        let _ = pool.write_page_slice_from_host(0, 0, bytes);
+    }
+  - |
+    fn bad_write_slot(pool: &VmmStatePool, bytes: &[u8]) {
+        let _ = pool.write_slot_slice_from_host(1, 0, bytes);
+    }
+  - |
+    fn bad_write_fixed(pool: &VmmStatePool, bytes: &[u8]) {
+        let _ = pool.write_fixed_slice_from_host(0, bytes);
+    }
+  - |
+    fn bad_ufcs_debug(engine: &Engine) {
+        let _ = Engine::zero_workspaces(engine);
+    }

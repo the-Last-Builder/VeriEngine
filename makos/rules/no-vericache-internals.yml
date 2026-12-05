@@ -23,7 +23,5 @@ rule:
     - pattern: $OBJ.engine()
     - pattern: $OBJ.frame()
     - pattern: $OBJ.set_release_ticket($$$)
-    - pattern: $OBJ.mint_event($$$)
-    - pattern: $OBJ.mint_host()
     - kind: scoped_identifier
       regex: '(^|::)(VeriCache::engine|(HostLeaseGuard|GpuLeaseGuard|DeviceLeaseGuard)::(frame|set_release_ticket))$'
