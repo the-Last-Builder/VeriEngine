@@ -5,13 +5,13 @@
 //! evict, and asynchronously reap merged KV-cache page frames without touching
 //! verified engine internals or build-time CUDA types.
 
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use transfer::context::ShareCap;
 use transfer::transport::ByteTransport;
-use vericache_core::backends::{DeviceBackend, DeviceSlice};
+use vericache_core::backends::{DeviceBackend, DeviceEvent, DeviceSlice};
 use vericache_core::engine::{
     ExternalWritePoll, GpuWriteReservation, HostWriteReservation, PendingExternalDeviceWrite,
 };
@@ -85,8 +85,53 @@ impl PageState {
 }
 
 #[derive(Debug)]
+struct EventFenceInner {
+    fence_id: u64,
+    raw_handle: usize,
+    completed: Arc<AtomicBool>,
+}
+
+/// Opaque, lifetime-pinned GPU stream-event fence exported from `VeriCache`.
+///
+/// While any clone of `EventFence` is alive, `VeriCache` keeps the underlying
+/// `CUevent` handle out of its recycle pool so cross-stream `cuStreamWaitEvent`
+/// callers never observe a reused or destroyed event handle.
+#[derive(Clone, Debug)]
+pub struct EventFence(Arc<EventFenceInner>);
+
+impl EventFence {
+    /// Raw `CUevent` handle (cast to `usize`) if the guarded GPU operation is still
+    /// in flight, or `0` once `VeriCache` has observed its completion.
+    #[inline]
+    pub fn raw_handle(&self) -> usize {
+        if self.0.completed.load(Ordering::Acquire) {
+            0
+        } else {
+            self.0.raw_handle
+        }
+    }
+
+    /// Returns `true` once `VeriCache` has observed this fence complete on the GPU.
+    #[inline]
+    pub fn is_completed(&self) -> bool {
+        self.0.completed.load(Ordering::Acquire)
+    }
+}
+
+impl PartialEq for EventFence {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.fence_id == other.0.fence_id
+    }
+}
+
+impl Eq for EventFence {}
+
+#[derive(Debug)]
 pub(crate) enum ReturnItem {
-    Reserved(u64),
+    Reserved {
+        id: u64,
+        abort_stream: Option<ComputeStreamId>,
+    },
     Lease(u64),
 }
 
@@ -112,6 +157,7 @@ pub struct ReservedPage {
     host_addr: Option<usize>,
     frame_size: usize,
     return_queue: ReturnQueue,
+    abort_stream: Option<ComputeStreamId>,
     disarmed: bool,
 }
 
@@ -141,6 +187,20 @@ impl ReservedPage {
         self.frame_size
     }
 
+    /// Associates a compute stream with this reserved page so that if it is dropped
+    /// without an explicit `seal_reserved` or `abort_reserved`, the ledger reclaims it
+    /// via a stream-fenced abort on the execution thread (with zero CUDA calls in `Drop`).
+    #[inline]
+    pub fn set_abort_stream(&mut self, stream: Option<ComputeStreamId>) {
+        self.abort_stream = stream;
+    }
+
+    /// Currently configured fenced-abort compute stream, if any.
+    #[inline]
+    pub fn abort_stream(&self) -> Option<ComputeStreamId> {
+        self.abort_stream
+    }
+
     #[inline]
     fn disarm(mut self) -> u64 {
         self.disarmed = true;
@@ -153,11 +213,16 @@ impl Drop for ReservedPage {
         if !self.disarmed {
             enqueue_return(
                 &self.return_queue,
-                ReturnItem::Reserved(self.reservation_id),
+                ReturnItem::Reserved {
+                    id: self.reservation_id,
+                    abort_stream: self.abort_stream,
+                },
             );
         }
     }
 }
+
+type FenceSlot = Arc<Mutex<Option<EventFence>>>;
 
 #[derive(Debug)]
 struct PageLeaseInner {
@@ -168,7 +233,7 @@ struct PageLeaseInner {
     host_addr: Option<usize>,
     frame_size: usize,
     state: Arc<AtomicU8>,
-    writer_event_handle: usize,
+    writer_fence: Option<FenceSlot>,
     return_queue: ReturnQueue,
 }
 
@@ -232,16 +297,23 @@ impl PageLease {
         self.state() == PageState::Aborted
     }
 
+    /// Returns a lifetime-pinned [`EventFence`] guarding reads from this page while
+    /// it is `Sealing`, or `None` once `Published` / `Aborted` (or on CPU-only runtimes).
+    pub fn writer_fence(&self) -> Option<EventFence> {
+        if !self.is_sealing() {
+            return None;
+        }
+        let slot = self.0.writer_fence.as_ref()?;
+        let guard = slot.lock().ok()?;
+        guard.clone()
+    }
+
     /// Raw `CUevent` handle (cast to `usize`) that signals completion of the
     /// asynchronous write into this page while it is `Sealing`, or `0` once
     /// `Published` / `Aborted` (or on CPU-only runtimes).
     #[inline]
     pub fn writer_event_handle(&self) -> usize {
-        if self.is_sealing() {
-            self.0.writer_event_handle
-        } else {
-            0
-        }
+        self.writer_fence().map_or(0, |f| f.raw_handle())
     }
 }
 
@@ -276,6 +348,13 @@ pub trait PageLedger {
         &mut self,
         stream: ComputeStreamId,
     ) -> Result<ComputeSyncToken, CacheError>;
+    /// Records a stream completion fence on `stream` and returns a lifetime-pinned
+    /// [`EventFence`] on GPU runtimes (or `None` on CPU-only runtimes) so another
+    /// stream (e.g. a transfer stream) can wait on prior work on `stream` safely.
+    fn record_stream_fence(
+        &mut self,
+        stream: ComputeStreamId,
+    ) -> Result<Option<EventFence>, CacheError>;
     fn is_sync_retired(&self, sync: ComputeSyncToken) -> bool;
 
     fn reserve_page(&mut self) -> Result<ReservedPage, CacheError>;
@@ -314,16 +393,20 @@ enum ActiveReservation {
     },
     Host {
         res: HostWriteReservation,
+        key: ObjectKey,
         page_id: u32,
     },
 }
 
-struct PendingGpuSeal<E: vericache_core::backends::DeviceEvent> {
+struct PendingGpuSeal<E: DeviceEvent> {
     pending: PendingExternalDeviceWrite<E>,
     key: ObjectKey,
     page_id: u32,
     device_addr: Option<usize>,
     state: Arc<AtomicU8>,
+    fence_completed: Arc<AtomicBool>,
+    fence_slot: Option<FenceSlot>,
+    fence_weak: Option<Weak<EventFenceInner>>,
     live_lease_ids: Vec<u64>,
 }
 
@@ -344,10 +427,17 @@ struct ActiveLease {
     frame: FrameId,
 }
 
-struct PendingGpuFence<E: vericache_core::backends::DeviceEvent> {
+struct ActiveFrameLease {
+    lease: ActiveLease,
+    lease_ids: BTreeSet<u64>,
+}
+
+struct PendingGpuFence<E: DeviceEvent> {
     event: E,
     timeline: TimelineId,
     fence_ticket: Ticket,
+    completed: Arc<AtomicBool>,
+    fence_weak: Option<Weak<EventFenceInner>>,
 }
 
 pub(crate) struct PageLedgerState<RT: DeviceRuntime> {
@@ -355,6 +445,7 @@ pub(crate) struct PageLedgerState<RT: DeviceRuntime> {
     next_placeholder_seq: u64,
     next_reservation_id: u64,
     next_lease_id: u64,
+    next_fence_id: u64,
     gpu_streams: Vec<RT::Stream>,
     gpu_stream_timelines: Vec<TimelineId>,
     gpu_stream_raw_map: BTreeMap<usize, ComputeStreamId>,
@@ -362,12 +453,14 @@ pub(crate) struct PageLedgerState<RT: DeviceRuntime> {
     host_stream_retired_seq: Vec<u64>,
     host_stream_raw_map: BTreeMap<usize, ComputeStreamId>,
     free_events: Vec<RT::Event>,
+    quarantined_events: Vec<(Weak<EventFenceInner>, RT::Event)>,
     active_reservations: BTreeMap<u64, ActiveReservation>,
     pending_gpu_seals: Vec<PendingGpuSeal<RT::Event>>,
     pending_host_seals: Vec<PendingHostSeal>,
-    active_leases: BTreeMap<u64, ActiveLease>,
-    deferred_lease_releases: Vec<ActiveLease>,
-    active_frame_pins: BTreeMap<u32, usize>,
+    active_frame_leases: BTreeMap<u32, ActiveFrameLease>,
+    lease_id_to_frame: BTreeMap<u64, FrameId>,
+    deferred_frame_leases: BTreeMap<u32, ActiveLease>,
+    transient_pinned_frames: BTreeMap<u32, usize>,
     pending_gpu_fences: Vec<PendingGpuFence<RT::Event>>,
     page_read_watermarks: BTreeMap<u32, BTreeMap<ComputeStreamId, u64>>,
 }
@@ -379,6 +472,7 @@ impl<RT: DeviceRuntime> PageLedgerState<RT> {
             next_placeholder_seq: 1,
             next_reservation_id: 1,
             next_lease_id: 1,
+            next_fence_id: 1,
             gpu_streams: Vec::new(),
             gpu_stream_timelines: Vec::new(),
             gpu_stream_raw_map: BTreeMap::new(),
@@ -386,31 +480,35 @@ impl<RT: DeviceRuntime> PageLedgerState<RT> {
             host_stream_retired_seq: Vec::new(),
             host_stream_raw_map: BTreeMap::new(),
             free_events: Vec::new(),
+            quarantined_events: Vec::new(),
             active_reservations: BTreeMap::new(),
             pending_gpu_seals: Vec::new(),
             pending_host_seals: Vec::new(),
-            active_leases: BTreeMap::new(),
-            deferred_lease_releases: Vec::new(),
-            active_frame_pins: BTreeMap::new(),
+            active_frame_leases: BTreeMap::new(),
+            lease_id_to_frame: BTreeMap::new(),
+            deferred_frame_leases: BTreeMap::new(),
+            transient_pinned_frames: BTreeMap::new(),
             pending_gpu_fences: Vec::new(),
             page_read_watermarks: BTreeMap::new(),
         }
     }
 
     pub(crate) fn is_frame_pinned(&self, frame: FrameId) -> bool {
-        self.active_frame_pins.get(&frame.0).copied().unwrap_or(0) > 0
+        self.active_frame_leases.contains_key(&frame.0)
+            || self.deferred_frame_leases.contains_key(&frame.0)
+            || self.transient_pinned_frames.contains_key(&frame.0)
     }
 
-    fn inc_frame_pin(&mut self, frame: FrameId) {
-        *self.active_frame_pins.entry(frame.0).or_insert(0) += 1;
+    pub(crate) fn pin_transient_frame(&mut self, frame: FrameId) {
+        *self.transient_pinned_frames.entry(frame.0).or_insert(0) += 1;
     }
 
-    fn dec_frame_pin(&mut self, frame: FrameId) {
-        if let Some(count) = self.active_frame_pins.get_mut(&frame.0) {
-            if *count <= 1 {
-                self.active_frame_pins.remove(&frame.0);
+    pub(crate) fn unpin_transient_frame(&mut self, frame: FrameId) {
+        if let Some(cnt) = self.transient_pinned_frames.get_mut(&frame.0) {
+            if *cnt <= 1 {
+                self.transient_pinned_frames.remove(&frame.0);
             } else {
-                *count -= 1;
+                *cnt -= 1;
             }
         }
     }
@@ -431,6 +529,38 @@ impl<RT: DeviceRuntime> PageLedgerState<RT> {
         let id = self.next_lease_id;
         self.next_lease_id = self.next_lease_id.wrapping_add(1).max(1);
         id
+    }
+
+    fn alloc_fence_id(&mut self) -> u64 {
+        let id = self.next_fence_id;
+        self.next_fence_id = self.next_fence_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn reclaim_quarantined_events(&mut self) {
+        let mut i = 0;
+        while i < self.quarantined_events.len() {
+            if self.quarantined_events[i].0.strong_count() == 0 {
+                let (_, ev) = self.quarantined_events.swap_remove(i);
+                self.free_events.push(ev);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn recycle_or_quarantine_event(
+        &mut self,
+        weak: Option<Weak<EventFenceInner>>,
+        event: RT::Event,
+    ) {
+        if let Some(w) = weak {
+            if w.strong_count() > 0 {
+                self.quarantined_events.push((w, event));
+                return;
+            }
+        }
+        self.free_events.push(event);
     }
 }
 
@@ -475,6 +605,7 @@ where
     }
 
     fn alloc_or_pop_event(&mut self) -> Result<RT::Event, CacheError> {
+        self.ledger.reclaim_quarantined_events();
         if let Some(ev) = self.ledger.free_events.pop() {
             return Ok(ev);
         }
@@ -486,13 +617,12 @@ where
         RT::alloc_event(&mut self.caps, dev_id)
     }
 
-    fn make_published_lease_for_frame(
+    fn acquire_primary_frame_lease(
         &mut self,
-        key: ObjectKey,
         frame: FrameId,
-    ) -> Result<Option<PageLease>, CacheError> {
-        let page_id = self.page_id_of_frame(frame);
-        let (handle, cap, device_addr, host_addr) = if self.engine.device().is_some() {
+        page_id: u32,
+    ) -> Result<Option<(ActiveLease, Option<usize>, Option<usize>)>, CacheError> {
+        if self.engine.device().is_some() {
             let Some(gpu_lease) = self
                 .engine
                 .acquire_lease_gpu_by_frame(
@@ -508,7 +638,16 @@ where
                 .engine
                 .device_frame_slice(frame)
                 .map(|s| s.device_addr());
-            (gpu_lease.handle, gpu_lease.cap, dev_addr, None)
+            Ok(Some((
+                ActiveLease {
+                    handle: gpu_lease.handle,
+                    cap: gpu_lease.cap,
+                    page_id,
+                    frame,
+                },
+                dev_addr,
+                None,
+            )))
         } else {
             let Some(host_lease) = self
                 .engine
@@ -522,20 +661,115 @@ where
                 return Ok(None);
             };
             let h_addr = Some(host_lease.slice.addr());
-            (host_lease.handle, host_lease.cap, None, h_addr)
+            Ok(Some((
+                ActiveLease {
+                    handle: host_lease.handle,
+                    cap: host_lease.cap,
+                    page_id,
+                    frame,
+                },
+                None,
+                h_addr,
+            )))
+        }
+    }
+
+    fn primary_frame_addrs(&self, frame: FrameId) -> (Option<usize>, Option<usize>) {
+        if self.engine.device().is_some() {
+            let dev_addr = self
+                .engine
+                .device_frame_slice(frame)
+                .map(|s| s.device_addr());
+            (dev_addr, None)
+        } else {
+            let first = self.engine.host().first_frame();
+            let slot_idx = frame.0.saturating_sub(first.0) as usize;
+            let h_addr = if slot_idx < self.engine.host().num_frames() as usize {
+                Some(self.engine.host().buffer().slot_slice(slot_idx).addr())
+            } else {
+                None
+            };
+            (None, h_addr)
+        }
+    }
+
+    fn pin_frame_for_lease_ids(
+        &mut self,
+        frame: FrameId,
+        page_id: u32,
+        lease_ids: &[u64],
+    ) -> Result<bool, CacheError> {
+        if lease_ids.is_empty() {
+            return Ok(true);
+        }
+        if let Some(existing) = self.ledger.active_frame_leases.get_mut(&frame.0) {
+            for &id in lease_ids {
+                existing.lease_ids.insert(id);
+                self.ledger.lease_id_to_frame.insert(id, frame);
+            }
+            return Ok(true);
+        }
+        let active_lease = if let Some(reused) = self.ledger.deferred_frame_leases.remove(&frame.0) {
+            reused
+        } else {
+            let Some((acquired, _, _)) = self.acquire_primary_frame_lease(frame, page_id)? else {
+                return Ok(false);
+            };
+            acquired
+        };
+        let mut set = BTreeSet::new();
+        for &id in lease_ids {
+            set.insert(id);
+            self.ledger.lease_id_to_frame.insert(id, frame);
+        }
+        self.ledger.active_frame_leases.insert(
+            frame.0,
+            ActiveFrameLease {
+                lease: active_lease,
+                lease_ids: set,
+            },
+        );
+        Ok(true)
+    }
+
+    fn make_published_lease_for_frame(
+        &mut self,
+        key: ObjectKey,
+        frame: FrameId,
+    ) -> Result<Option<PageLease>, CacheError> {
+        let page_id = self.page_id_of_frame(frame);
+        let (device_addr, host_addr) = if self.ledger.active_frame_leases.contains_key(&frame.0) {
+            self.primary_frame_addrs(frame)
+        } else if let Some(reused) = self.ledger.deferred_frame_leases.remove(&frame.0) {
+            self.ledger.active_frame_leases.insert(
+                frame.0,
+                ActiveFrameLease {
+                    lease: reused,
+                    lease_ids: BTreeSet::new(),
+                },
+            );
+            self.primary_frame_addrs(frame)
+        } else {
+            let Some((active_lease, dev_addr, h_addr)) =
+                self.acquire_primary_frame_lease(frame, page_id)?
+            else {
+                return Ok(None);
+            };
+            self.ledger.active_frame_leases.insert(
+                frame.0,
+                ActiveFrameLease {
+                    lease: active_lease,
+                    lease_ids: BTreeSet::new(),
+                },
+            );
+            (dev_addr, h_addr)
         };
 
         let lease_id = self.ledger.alloc_lease_id();
-        self.ledger.inc_frame_pin(frame);
-        self.ledger.active_leases.insert(
-            lease_id,
-            ActiveLease {
-                handle,
-                cap,
-                page_id,
-                frame,
-            },
-        );
+        if let Some(entry) = self.ledger.active_frame_leases.get_mut(&frame.0) {
+            entry.lease_ids.insert(lease_id);
+        }
+        self.ledger.lease_id_to_frame.insert(lease_id, frame);
         let lease = PageLease(Arc::new(PageLeaseInner {
             lease_id,
             page_id,
@@ -544,7 +778,7 @@ where
             host_addr,
             frame_size: self.frame_size,
             state: Arc::new(AtomicU8::new(PageState::Published as u8)),
-            writer_event_handle: 0,
+            writer_fence: None,
             return_queue: Arc::clone(&self.ledger.return_queue),
         }));
         Ok(Some(lease))
@@ -614,13 +848,44 @@ where
                 lease.cap,
                 release_t,
             );
-            self.ledger.dec_frame_pin(lease.frame);
-        } else {
-            self.ledger.deferred_lease_releases.push(lease);
+        } else if let Some(prev) = self.ledger.deferred_frame_leases.insert(lease.frame.0, lease) {
+            let _ = self.engine.release_lease(
+                Tracked(self.caps.instance.borrow()),
+                prev.handle,
+                prev.cap,
+                Ticket::NONE,
+            );
         }
     }
 
+    /// Protects a newly published frame whose `PageLease`s all dropped while `Sealing`
+    /// if any compute stream still holds an unretired read watermark `T_read > T_write`.
+    fn protect_early_dropped_published_frame(
+        &mut self,
+        frame: FrameId,
+        page_id: u32,
+    ) -> Result<(), CacheError> {
+        if self.ledger.active_frame_leases.contains_key(&frame.0)
+            || self.ledger.deferred_frame_leases.contains_key(&frame.0)
+        {
+            return Ok(());
+        }
+        let release_opt = self.compute_release_ticket_for_page(page_id);
+        let needs_fence = match release_opt {
+            None => true,
+            Some(t) => t != Ticket::NONE,
+        };
+        if !needs_fence {
+            return Ok(());
+        }
+        if let Some((active_lease, _, _)) = self.acquire_primary_frame_lease(frame, page_id)? {
+            self.release_active_lease_or_defer(active_lease);
+        }
+        Ok(())
+    }
+
     pub(crate) fn drain_ledger_returns(&mut self) {
+        self.ledger.reclaim_quarantined_events();
         let items: Vec<ReturnItem> = {
             let Ok(mut guard) = self.ledger.return_queue.lock() else {
                 return;
@@ -629,26 +894,77 @@ where
         };
         for item in items {
             match item {
-                ReturnItem::Reserved(res_id) => {
+                ReturnItem::Reserved {
+                    id: res_id,
+                    abort_stream,
+                } => {
                     if let Some(active) = self.ledger.active_reservations.remove(&res_id) {
                         match active {
-                            ActiveReservation::Gpu { res, .. } => {
-                                self.engine.abort_gpu_write(res);
+                            ActiveReservation::Gpu { res, page_id } => {
+                                if let Some(stream_id) = abort_stream {
+                                    let key = res.key();
+                                    let dev_addr = Some(res.device_addr());
+                                    if let Ok(pending) = self.park_gpu_write_internal(
+                                        res, page_id, key, stream_id, false,
+                                    ) {
+                                        self.ledger.pending_gpu_seals.push(PendingGpuSeal {
+                                            pending,
+                                            key,
+                                            page_id,
+                                            device_addr: dev_addr,
+                                            state: Arc::new(AtomicU8::new(
+                                                PageState::Aborted as u8,
+                                            )),
+                                            fence_completed: Arc::new(AtomicBool::new(false)),
+                                            fence_slot: None,
+                                            fence_weak: None,
+                                            live_lease_ids: Vec::new(),
+                                        });
+                                    }
+                                } else {
+                                    self.engine.abort_gpu_write(res);
+                                }
                             }
-                            ActiveReservation::Host { res, .. } => {
-                                self.engine.abort_host_write(res);
+                            ActiveReservation::Host { res, key, page_id } => {
+                                if abort_stream.is_some() {
+                                    let host_addr = Some(res.host_addr());
+                                    self.ledger.pending_host_seals.push(PendingHostSeal {
+                                        res,
+                                        key,
+                                        page_id,
+                                        host_addr,
+                                        publish: false,
+                                        state: Arc::new(AtomicU8::new(PageState::Aborted as u8)),
+                                        live_lease_ids: Vec::new(),
+                                    });
+                                } else {
+                                    self.engine.abort_host_write(res);
+                                }
                             }
                         }
                     }
                 }
                 ReturnItem::Lease(lease_id) => {
-                    if let Some(active) = self.ledger.active_leases.remove(&lease_id) {
-                        self.release_active_lease_or_defer(active);
+                    if let Some(frame) = self.ledger.lease_id_to_frame.remove(&lease_id) {
+                        let release_frame = if let Some(entry) =
+                            self.ledger.active_frame_leases.get_mut(&frame.0)
+                        {
+                            entry.lease_ids.remove(&lease_id);
+                            entry.lease_ids.is_empty()
+                        } else {
+                            false
+                        };
+                        if release_frame {
+                            if let Some(entry) = self.ledger.active_frame_leases.remove(&frame.0) {
+                                self.release_active_lease_or_defer(entry.lease);
+                            }
+                        }
                         continue;
                     }
                     // Otherwise the lease was dropped while its page was still `Sealing`.
                     // Remove its ID from `live_lease_ids` so publication will not acquire
-                    // an orphaned read lease.
+                    // an orphaned read lease (any unretired `page_read_watermarks` are still
+                    // protected upon publication by `protect_early_dropped_published_frame`).
                     for seal in &mut self.ledger.pending_gpu_seals {
                         if let Some(pos) = seal.live_lease_ids.iter().position(|&id| id == lease_id) {
                             seal.live_lease_ids.swap_remove(pos);
@@ -665,28 +981,47 @@ where
             }
         }
         // Retry any deferred multi-stream / CPU-fenced lease releases whose watermarks retired.
-        let mut i = 0;
-        while i < self.ledger.deferred_lease_releases.len() {
-            let page_id = self.ledger.deferred_lease_releases[i].page_id;
+        let deferred_keys: Vec<u32> = self.ledger.deferred_frame_leases.keys().copied().collect();
+        for fk in deferred_keys {
+            let Some(page_id) = self.ledger.deferred_frame_leases.get(&fk).map(|l| l.page_id) else {
+                continue;
+            };
             if let Some(release_t) = self.compute_release_ticket_for_page(page_id) {
-                let lease = self.ledger.deferred_lease_releases.swap_remove(i);
-                let _ = self.engine.release_lease(
-                    Tracked(self.caps.instance.borrow()),
-                    lease.handle,
-                    lease.cap,
-                    release_t,
-                );
-                self.ledger.dec_frame_pin(lease.frame);
-            } else {
-                i += 1;
+                if let Some(lease) = self.ledger.deferred_frame_leases.remove(&fk) {
+                    let _ = self.engine.release_lease(
+                        Tracked(self.caps.instance.borrow()),
+                        lease.handle,
+                        lease.cap,
+                        release_t,
+                    );
+                }
             }
         }
     }
 
     pub(crate) fn shutdown_page_ledger(&mut self) {
+        // Synchronize registered GPU compute streams before aborting reservations or
+        // force-releasing leases so no in-flight GPU work can touch reclaimed frames.
+        if self.engine.device().is_some() {
+            for idx in 0..self.ledger.gpu_streams.len() {
+                if let Ok((stream, timeline)) = RT::stream_parts(&mut self.ledger.gpu_streams[idx]) {
+                    let next_seq = self.engine.core().timelines().next_sequences()[timeline as usize];
+                    if next_seq > 1 {
+                        let last_t = Ticket::pack(timeline, next_seq - 1);
+                        let _ = self.engine.synchronize_caller_stream(
+                            stream,
+                            timeline,
+                            last_t,
+                            Tracked(self.caps.instance.borrow()),
+                        );
+                    }
+                }
+            }
+        }
+
         self.drain_ledger_returns();
 
-        // Abort all unparked reservations immediately.
+        // Abort all unparked reservations immediately now that streams are synced.
         let res_ids: Vec<u64> = self.ledger.active_reservations.keys().copied().collect();
         for id in res_ids {
             if let Some(active) = self.ledger.active_reservations.remove(&id) {
@@ -697,8 +1032,7 @@ where
             }
         }
 
-        // Synchronize any registered GPU compute streams so all parked writes and fences
-        // retire cleanly before teardown.
+        // Synchronize once more in case `drain_ledger_returns` parked a fenced abort.
         if self.engine.device().is_some() {
             for idx in 0..self.ledger.gpu_streams.len() {
                 if let Ok((stream, timeline)) = RT::stream_parts(&mut self.ledger.gpu_streams[idx]) {
@@ -722,29 +1056,43 @@ where
         }
         let _ = self.poll_and_reap();
 
-        // Force-release any remaining active or deferred read leases now that streams are synced.
-        let lease_ids: Vec<u64> = self.ledger.active_leases.keys().copied().collect();
-        for id in lease_ids {
-            if let Some(lease) = self.ledger.active_leases.remove(&id) {
-                let _ = self.engine.release_lease(
-                    Tracked(self.caps.instance.borrow()),
-                    lease.handle,
-                    lease.cap,
-                    Ticket::NONE,
-                );
-                self.ledger.dec_frame_pin(lease.frame);
+        // Mark any remaining fences completed and drop quarantined events before teardown.
+        for fence in &self.ledger.pending_gpu_fences {
+            fence.completed.store(true, Ordering::Release);
+        }
+        for seal in &self.ledger.pending_gpu_seals {
+            seal.fence_completed.store(true, Ordering::Release);
+            if let Some(ref slot) = seal.fence_slot {
+                if let Ok(mut g) = slot.lock() {
+                    *g = None;
+                }
             }
         }
-        let deferred = std::mem::take(&mut self.ledger.deferred_lease_releases);
-        for lease in deferred {
+        self.ledger.quarantined_events.clear();
+
+        // Force-release any remaining active or deferred read leases now that streams are synced.
+        self.ledger.lease_id_to_frame.clear();
+        let frame_keys: Vec<u32> = self.ledger.active_frame_leases.keys().copied().collect();
+        for fk in frame_keys {
+            if let Some(entry) = self.ledger.active_frame_leases.remove(&fk) {
+                let _ = self.engine.release_lease(
+                    Tracked(self.caps.instance.borrow()),
+                    entry.lease.handle,
+                    entry.lease.cap,
+                    Ticket::NONE,
+                );
+            }
+        }
+        let deferred = std::mem::take(&mut self.ledger.deferred_frame_leases);
+        for (_, lease) in deferred {
             let _ = self.engine.release_lease(
                 Tracked(self.caps.instance.borrow()),
                 lease.handle,
                 lease.cap,
                 Ticket::NONE,
             );
-            self.ledger.dec_frame_pin(lease.frame);
         }
+        self.ledger.transient_pinned_frames.clear();
         let _ = self.engine.reclaim_all_draining();
     }
 
@@ -781,7 +1129,7 @@ where
                 host_addr: None,
                 frame_size: self.frame_size,
                 state: Arc::clone(&seal.state),
-                writer_event_handle: seal.pending.event_raw_handle(),
+                writer_fence: seal.fence_slot.as_ref().map(Arc::clone),
                 return_queue: Arc::clone(&self.ledger.return_queue),
             }));
             return Ok(Some(lease));
@@ -805,7 +1153,7 @@ where
                 host_addr: seal.host_addr,
                 frame_size: self.frame_size,
                 state: Arc::clone(&seal.state),
-                writer_event_handle: 0,
+                writer_fence: None,
                 return_queue: Arc::clone(&self.ledger.return_queue),
             }));
             return Ok(Some(lease));
@@ -865,6 +1213,40 @@ where
                 Err(CacheError::Core(e))
             }
         }
+    }
+    fn promote_pinned_dram_frame_to_gpu(
+        &mut self,
+        key: ObjectKey,
+        dram_frame: FrameId,
+        host_tier: TierId,
+        gpu_tier: TierId,
+    ) -> Result<Option<FrameId>, CacheError> {
+        if self.engine.core().tier_ready_count(gpu_tier).unwrap_or(0) == 0 {
+            let _ = self.poll_and_reap();
+        }
+        self.ensure_tier_space(TierKind::GpuVram)?;
+        if !self.frame_matches_key_tier(key, dram_frame, host_tier) {
+            return Ok(None);
+        }
+        let (_ver, gpu_frame) = self.copy_hop_internal(dram_frame, gpu_tier)?;
+        Ok(Some(gpu_frame))
+    }
+
+    #[cfg(test)]
+    fn test_publish_first_host_seal_without_retiring_streams(&mut self) -> Result<(), CacheError> {
+        let seal = self.ledger.pending_host_seals.remove(0);
+        let (_ver, frame) = self
+            .engine
+            .commit_host_write(Tracked(self.caps.instance.borrow()), seal.res)
+            .map_err(CacheError::Core)?;
+        self.index_insert(TierKind::HostDram, seal.key, frame);
+        self.policy
+            .eviction
+            .on_insert(TierKind::HostDram, seal.key, frame);
+        if seal.live_lease_ids.is_empty() {
+            self.protect_early_dropped_published_frame(frame, seal.page_id)?;
+        }
+        Ok(())
     }
 }
 
@@ -946,6 +1328,8 @@ where
                 event,
                 timeline,
                 fence_ticket,
+                completed: Arc::new(AtomicBool::new(false)),
+                fence_weak: None,
             });
             Ok(ComputeSyncToken {
                 stream,
@@ -961,6 +1345,55 @@ where
                 stream,
                 sequence: seq,
             })
+        }
+    }
+
+    fn record_stream_fence(
+        &mut self,
+        stream: ComputeStreamId,
+    ) -> Result<Option<EventFence>, CacheError> {
+        let idx = stream.0 as usize;
+        if self.engine.device().is_some() {
+            if idx >= self.ledger.gpu_streams.len() {
+                return Err(CacheError::Core(CoreError::InvalidArgument));
+            }
+            let mut event = self.alloc_or_pop_event()?;
+            let (raw_s, timeline) = RT::stream_parts(&mut self.ledger.gpu_streams[idx])?;
+            let fence_ticket = match self.engine.record_caller_stream_fence(
+                raw_s,
+                timeline,
+                &mut event,
+                Tracked(self.caps.instance.borrow()),
+            ) {
+                Ok(t) => t,
+                Err(e) => {
+                    self.ledger.free_events.push(event);
+                    return Err(CacheError::Core(e));
+                }
+            };
+            let raw_handle = event.raw_handle();
+            let completed = Arc::new(AtomicBool::new(false));
+            let fence_id = self.ledger.alloc_fence_id();
+            let inner = Arc::new(EventFenceInner {
+                fence_id,
+                raw_handle,
+                completed: Arc::clone(&completed),
+            });
+            let weak = Arc::downgrade(&inner);
+            self.ledger.pending_gpu_fences.push(PendingGpuFence {
+                event,
+                timeline,
+                fence_ticket,
+                completed,
+                fence_weak: Some(weak),
+            });
+            Ok(Some(EventFence(inner)))
+        } else {
+            if idx >= self.ledger.host_stream_next_seq.len() {
+                return Err(CacheError::Core(CoreError::InvalidArgument));
+            }
+            self.ledger.host_stream_next_seq[idx] += 1;
+            Ok(None)
         }
     }
 
@@ -1013,6 +1446,7 @@ where
                 host_addr: None,
                 frame_size,
                 return_queue: Arc::clone(&self.ledger.return_queue),
+                abort_stream: None,
                 disarmed: false,
             })
         } else {
@@ -1022,7 +1456,7 @@ where
             let frame_size = res.frame_size();
             self.ledger
                 .active_reservations
-                .insert(res_id, ActiveReservation::Host { res, page_id });
+                .insert(res_id, ActiveReservation::Host { res, key, page_id });
             Ok(ReservedPage {
                 reservation_id: res_id,
                 page_id,
@@ -1031,6 +1465,7 @@ where
                 host_addr,
                 frame_size,
                 return_queue: Arc::clone(&self.ledger.return_queue),
+                abort_stream: None,
                 disarmed: false,
             })
         }
@@ -1058,13 +1493,16 @@ where
                         page_id,
                         device_addr: dev_addr,
                         state: Arc::new(AtomicU8::new(PageState::Aborted as u8)),
+                        fence_completed: Arc::new(AtomicBool::new(false)),
+                        fence_slot: None,
+                        fence_weak: None,
                         live_lease_ids: Vec::new(),
                     });
                 } else {
                     self.engine.abort_gpu_write(res);
                 }
             }
-            ActiveReservation::Host { res, page_id } => {
+            ActiveReservation::Host { res, page_id, .. } => {
                 if in_flight.is_some() {
                     let host_addr = Some(res.host_addr());
                     self.ledger.pending_host_seals.push(PendingHostSeal {
@@ -1115,13 +1553,16 @@ where
                             page_id,
                             device_addr: dev_addr,
                             state: Arc::new(AtomicU8::new(PageState::Aborted as u8)),
+                            fence_completed: Arc::new(AtomicBool::new(false)),
+                            fence_slot: None,
+                            fence_weak: None,
                             live_lease_ids: Vec::new(),
                         });
                     } else {
                         self.engine.abort_gpu_write(res);
                     }
                 }
-                ActiveReservation::Host { res, page_id } => {
+                ActiveReservation::Host { res, page_id, .. } => {
                     if stream.is_some() {
                         let host_addr = Some(res.host_addr());
                         self.ledger.pending_host_seals.push(PendingHostSeal {
@@ -1154,6 +1595,20 @@ where
                 let pending =
                     self.park_gpu_write_internal(res, page_id, final_key, stream_id, true)?;
                 let ev_handle = pending.event_raw_handle();
+                let fence_completed = Arc::new(AtomicBool::new(false));
+                let (fence_slot, fence_weak) = if ev_handle != 0 {
+                    let fence_id = self.ledger.alloc_fence_id();
+                    let inner = Arc::new(EventFenceInner {
+                        fence_id,
+                        raw_handle: ev_handle,
+                        completed: Arc::clone(&fence_completed),
+                    });
+                    let weak = Arc::downgrade(&inner);
+                    let slot = Arc::new(Mutex::new(Some(EventFence(inner))));
+                    (Some(slot), Some(weak))
+                } else {
+                    (None, None)
+                };
                 let state = Arc::new(AtomicU8::new(PageState::Sealing as u8));
                 let lease_id = self.ledger.alloc_lease_id();
                 let lease = PageLease(Arc::new(PageLeaseInner {
@@ -1164,7 +1619,7 @@ where
                     host_addr: None,
                     frame_size: self.frame_size,
                     state: Arc::clone(&state),
-                    writer_event_handle: ev_handle,
+                    writer_fence: fence_slot.as_ref().map(Arc::clone),
                     return_queue: Arc::clone(&self.ledger.return_queue),
                 }));
                 self.ledger.pending_gpu_seals.push(PendingGpuSeal {
@@ -1173,6 +1628,9 @@ where
                     page_id,
                     device_addr: dev_addr,
                     state,
+                    fence_completed,
+                    fence_slot,
+                    fence_weak,
                     live_lease_ids: vec![lease_id],
                 });
                 Ok(SealOutcome {
@@ -1180,7 +1638,7 @@ where
                     superseded_existing: false,
                 })
             }
-            ActiveReservation::Host { mut res, page_id } => {
+            ActiveReservation::Host { mut res, page_id, .. } => {
                 let host_addr = Some(res.host_addr());
                 if let Err(e) = self.engine.rebind_host_write_key(&mut res, final_key) {
                     self.engine.abort_host_write(res);
@@ -1199,7 +1657,7 @@ where
                         host_addr,
                         frame_size: self.frame_size,
                         state: Arc::clone(&state),
-                        writer_event_handle: 0,
+                        writer_fence: None,
                         return_queue: Arc::clone(&self.ledger.return_queue),
                     }));
                     self.ledger.pending_host_seals.push(PendingHostSeal {
@@ -1273,11 +1731,14 @@ where
             let Some(dram_frame) = dram_frame else {
                 return Ok(None);
             };
-            if self.engine.core().tier_ready_count(gpu_tier).unwrap_or(0) == 0 {
-                let _ = self.poll_and_reap();
-            }
-            self.ensure_tier_space(TierKind::GpuVram)?;
-            let (_ver, gpu_frame) = self.copy_hop_internal(dram_frame, gpu_tier)?;
+            // Pin `dram_frame` transiently while freeing GPU space so cascading GPU -> DRAM
+            // demotion cannot evict or overwrite our source DRAM frame before `copy_hop_internal`.
+            self.ledger.pin_transient_frame(dram_frame);
+            let hop_res = self.promote_pinned_dram_frame_to_gpu(key, dram_frame, host_tier, gpu_tier);
+            self.ledger.unpin_transient_frame(dram_frame);
+            let Some(gpu_frame) = hop_res? else {
+                return Ok(None);
+            };
             self.index_insert(TierKind::GpuVram, key, gpu_frame);
             self.policy
                 .eviction
@@ -1368,6 +1829,7 @@ where
 
     fn poll_and_reap(&mut self) -> Result<ReapSummary, CacheError> {
         let mut summary = ReapSummary::default();
+        self.ledger.reclaim_quarantined_events();
 
         // 1. Advance GPU fence events before draining returns so retired watermarks
         //    unblock deferred or freshly returned read leases immediately.
@@ -1384,7 +1846,9 @@ where
                 .map_err(CacheError::Core)?;
             if completed {
                 let fence = self.ledger.pending_gpu_fences.swap_remove(fi);
-                self.ledger.free_events.push(fence.event);
+                fence.completed.store(true, Ordering::Release);
+                self.ledger
+                    .recycle_or_quarantine_event(fence.fence_weak, fence.event);
                 summary.completed_fences += 1;
             } else {
                 fi += 1;
@@ -1409,7 +1873,8 @@ where
         // 3. Poll in-flight GPU external writes (Sealing -> Published / Aborted).
         let gpu_seals = std::mem::take(&mut self.ledger.pending_gpu_seals);
         let mut still_pending_gpu = Vec::with_capacity(gpu_seals.len());
-        for seal in gpu_seals {
+        let mut gpu_iter = gpu_seals.into_iter();
+        while let Some(seal) = gpu_iter.next() {
             match self
                 .engine
                 .poll_external_gpu_write(seal.pending, Tracked(self.caps.instance.borrow()))
@@ -1422,41 +1887,74 @@ where
                     version: _,
                     event,
                 }) => {
-                    self.ledger.free_events.push(event);
+                    seal.fence_completed.store(true, Ordering::Release);
+                    if let Some(ref slot) = seal.fence_slot {
+                        if let Ok(mut g) = slot.lock() {
+                            *g = None;
+                        }
+                    }
+                    self.ledger
+                        .recycle_or_quarantine_event(seal.fence_weak, event);
                     self.index_insert(TierKind::GpuVram, seal.key, frame);
                     self.policy
                         .eviction
                         .on_insert(TierKind::GpuVram, seal.key, frame);
-                    seal.state
-                        .store(PageState::Published as u8, Ordering::Release);
-                    for lease_id in seal.live_lease_ids {
-                        if let Ok(Some(gpu_lease)) = self.engine.acquire_lease_gpu_by_frame(
-                            Tracked(self.caps.instance.borrow()),
-                            Tracked(self.caps.shares.borrow_mut()),
+                    if !seal.live_lease_ids.is_empty() {
+                        match self.pin_frame_for_lease_ids(
                             frame,
+                            seal.page_id,
+                            &seal.live_lease_ids,
                         ) {
-                            self.ledger.inc_frame_pin(frame);
-                            self.ledger.active_leases.insert(
-                                lease_id,
-                                ActiveLease {
-                                    handle: gpu_lease.handle,
-                                    cap: gpu_lease.cap,
-                                    page_id: seal.page_id,
-                                    frame,
-                                },
-                            );
+                            Ok(true) => {
+                                seal.state
+                                    .store(PageState::Published as u8, Ordering::Release);
+                            }
+                            Ok(false) => {
+                                seal.state
+                                    .store(PageState::Aborted as u8, Ordering::Release);
+                                still_pending_gpu.extend(gpu_iter);
+                                self.ledger.pending_gpu_seals = still_pending_gpu;
+                                return Err(CacheError::Core(CoreError::StaleReplica));
+                            }
+                            Err(err) => {
+                                seal.state
+                                    .store(PageState::Aborted as u8, Ordering::Release);
+                                still_pending_gpu.extend(gpu_iter);
+                                self.ledger.pending_gpu_seals = still_pending_gpu;
+                                return Err(err);
+                            }
                         }
+                    } else {
+                        // Every PageLease dropped while `Sealing`, but an ahead-of-time reader
+                        // may still hold an unretired read watermark `T_read > T_write`.
+                        if let Err(err) =
+                            self.protect_early_dropped_published_frame(frame, seal.page_id)
+                        {
+                            still_pending_gpu.extend(gpu_iter);
+                            self.ledger.pending_gpu_seals = still_pending_gpu;
+                            return Err(err);
+                        }
+                        seal.state
+                            .store(PageState::Published as u8, Ordering::Release);
                     }
                     summary.published += 1;
                 }
                 Ok(ExternalWritePoll::Aborted { frame: _, event }) => {
-                    self.ledger.free_events.push(event);
+                    seal.fence_completed.store(true, Ordering::Release);
+                    if let Some(ref slot) = seal.fence_slot {
+                        if let Ok(mut g) = slot.lock() {
+                            *g = None;
+                        }
+                    }
+                    self.ledger
+                        .recycle_or_quarantine_event(seal.fence_weak, event);
                     seal.state
                         .store(PageState::Aborted as u8, Ordering::Release);
                     summary.aborted += 1;
                 }
                 Err((e, pending)) => {
                     still_pending_gpu.push(PendingGpuSeal { pending, ..seal });
+                    still_pending_gpu.extend(gpu_iter);
                     self.ledger.pending_gpu_seals = still_pending_gpu;
                     return Err(CacheError::Core(e));
                 }
@@ -1466,35 +1964,51 @@ where
 
         // 4. Complete in-flight Host seals on CPU-only runtimes.
         let host_seals = std::mem::take(&mut self.ledger.pending_host_seals);
-        for seal in host_seals {
+        let mut host_iter = host_seals.into_iter();
+        while let Some(seal) = host_iter.next() {
             if seal.publish {
-                let (_ver, frame) = self
+                let (_ver, frame) = match self
                     .engine
                     .commit_host_write(Tracked(self.caps.instance.borrow()), seal.res)
-                    .map_err(CacheError::Core)?;
+                {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        self.ledger.pending_host_seals.extend(host_iter);
+                        return Err(CacheError::Core(e));
+                    }
+                };
                 self.index_insert(TierKind::HostDram, seal.key, frame);
                 self.policy
                     .eviction
                     .on_insert(TierKind::HostDram, seal.key, frame);
-                seal.state
-                    .store(PageState::Published as u8, Ordering::Release);
-                for lease_id in seal.live_lease_ids {
-                    if let Ok(Some(host_lease)) = self.engine.acquire_lease_host_by_frame(
-                        Tracked(self.caps.instance.borrow()),
-                        Tracked(self.caps.shares.borrow_mut()),
-                        frame,
-                    ) {
-                        self.ledger.inc_frame_pin(frame);
-                        self.ledger.active_leases.insert(
-                            lease_id,
-                            ActiveLease {
-                                handle: host_lease.handle,
-                                cap: host_lease.cap,
-                                page_id: seal.page_id,
-                                frame,
-                            },
-                        );
+                if !seal.live_lease_ids.is_empty() {
+                    match self.pin_frame_for_lease_ids(frame, seal.page_id, &seal.live_lease_ids) {
+                        Ok(true) => {
+                            seal.state
+                                .store(PageState::Published as u8, Ordering::Release);
+                        }
+                        Ok(false) => {
+                            seal.state
+                                .store(PageState::Aborted as u8, Ordering::Release);
+                            self.ledger.pending_host_seals.extend(host_iter);
+                            return Err(CacheError::Core(CoreError::StaleReplica));
+                        }
+                        Err(err) => {
+                            seal.state
+                                .store(PageState::Aborted as u8, Ordering::Release);
+                            self.ledger.pending_host_seals.extend(host_iter);
+                            return Err(err);
+                        }
                     }
+                } else {
+                    if let Err(err) =
+                        self.protect_early_dropped_published_frame(frame, seal.page_id)
+                    {
+                        self.ledger.pending_host_seals.extend(host_iter);
+                        return Err(err);
+                    }
+                    seal.state
+                        .store(PageState::Published as u8, Ordering::Release);
                 }
                 summary.published += 1;
             } else {
@@ -1619,5 +2133,163 @@ mod tests {
             },
         )
         .expect("cpu page ledger lifecycle");
+    }
+
+    #[test]
+    fn cpu_page_ledger_fenced_abort_on_drop_and_stream_fence() {
+        let cfg = StorageConfig::new(0, 4096, 4).with_version_quota(1024);
+        VeriCache::<NoTransport, _, _, _, CpuOnlyRuntime>::with_runtime_session(
+            cfg,
+            Vec::new(),
+            DefaultPolicy::default(),
+            |cache| {
+                let ledger: &mut dyn PageLedger = cache;
+                let s0 = ledger.register_compute_stream(0x1111)?;
+
+                // CPU runtime returns `Ok(None)` for `record_stream_fence` and advances virtual seq.
+                assert!(ledger.record_stream_fence(s0)?.is_none());
+
+                // Dropping a ReservedPage with `abort_stream = Some(s0)` defers reclaim until `poll_and_reap`.
+                let mut r = ledger.reserve_page()?;
+                r.set_abort_stream(Some(s0));
+                assert_eq!(r.abort_stream(), Some(s0));
+                assert_eq!(ledger.free_pages(), 3);
+                drop(r);
+
+                // Draining returns via lookup_and_pin parks the fenced abort without reclaiming yet.
+                assert!(ledger.lookup_and_pin(test_key(99))?.is_none());
+                assert_eq!(ledger.free_pages(), 3);
+
+                // Reaping retires the virtual stream and frees the aborted reservation.
+                let reap = ledger.poll_and_reap()?;
+                assert_eq!(reap.aborted, 1);
+                assert_eq!(ledger.free_pages(), 4);
+                Ok(())
+            },
+        )
+        .expect("fenced drop abort on CPU");
+    }
+
+    #[test]
+    fn cpu_page_ledger_shared_prefix_reuses_single_core_lease() {
+        // 4-frame cache has a small CacheCore lease table; 100 concurrent clones must share
+        // a single underlying ReadLeaseHandle per frame without exhausting max_leases.
+        let cfg = StorageConfig::new(0, 4096, 4).with_version_quota(1024);
+        VeriCache::<NoTransport, _, _, _, CpuOnlyRuntime>::with_runtime_session(
+            cfg,
+            Vec::new(),
+            DefaultPolicy::default(),
+            |cache| {
+                let ledger: &mut dyn PageLedger = cache;
+                let r = ledger.reserve_page()?;
+                let out = ledger.seal_reserved(r, test_key(42), None)?;
+                assert!(out.lease.is_published());
+
+                let mut pins = Vec::new();
+                for _ in 0..100 {
+                    let lease = ledger
+                        .lookup_and_pin(test_key(42))?
+                        .expect("shared prefix page must stay pinned");
+                    assert_eq!(lease.page_id(), out.lease.page_id());
+                    pins.push(lease);
+                }
+                // Eviction must refuse to evict while any lease is held.
+                assert_eq!(ledger.evict_cold(4)?, 0);
+
+                drop(out.lease);
+                assert_eq!(ledger.evict_cold(4)?, 0);
+                pins.clear();
+                // Once all 101 leases drop, the single core lease releases and eviction succeeds.
+                assert_eq!(ledger.evict_cold(4)?, 1);
+                assert_eq!(ledger.free_pages(), 4);
+                Ok(())
+            },
+        )
+        .expect("shared prefix single core lease");
+    }
+
+    #[test]
+    fn cpu_page_ledger_early_drop_sealing_protects_unretired_read_watermark() {
+        let cfg = StorageConfig::new(0, 4096, 4).with_version_quota(1024);
+        VeriCache::<NoTransport, _, _, _, CpuOnlyRuntime>::with_runtime_session(
+            cfg,
+            Vec::new(),
+            DefaultPolicy::default(),
+            |cache| {
+                let s0 = cache.register_compute_stream(0x10)?;
+                let s1 = cache.register_compute_stream(0x20)?;
+
+                let r = cache.reserve_page()?;
+                let page_id = r.page_id();
+                let out = cache.seal_reserved(r, test_key(7), Some(s0))?;
+                // Reader on s1 records a read watermark and then drops the lease before publish.
+                let read_sync = cache.record_compute_sync(s1)?;
+                cache.record_page_read(page_id, read_sync);
+                drop(out.lease);
+                cache.drain_ledger_returns();
+
+                // Simulate writer completing while reader s1 has NOT retired yet.
+                assert_eq!(cache.ledger.pending_host_seals.len(), 1);
+                assert!(cache.ledger.pending_host_seals[0].live_lease_ids.is_empty());
+                cache.test_publish_first_host_seal_without_retiring_streams()?;
+
+                // Frame must remain protected from eviction while s1's read watermark is live.
+                assert_eq!(cache.evict_cold(4)?, 0);
+                assert_eq!(cache.free_pages(), 3);
+
+                // Retiring s1 via poll_and_reap unblocks deferred lease release and eviction.
+                let reap = cache.poll_and_reap()?;
+                assert_eq!(reap.completed_fences, 1);
+                assert_eq!(cache.evict_cold(4)?, 1);
+                assert_eq!(cache.free_pages(), 4);
+                Ok(())
+            },
+        )
+        .expect("early-drop sealing read watermark protection");
+    }
+
+    #[test]
+    fn cpu_page_ledger_repeated_deferred_pin_drop_reuses_single_lease() {
+        // With max_leases=4, 100 repeated pin/drop cycles under unretired multi-stream
+        // watermarks must reuse the frame's single deferred ReadLeaseHandle without exhaustion.
+        let cfg = StorageConfig::new(0, 4096, 2)
+            .with_max_leases(4)
+            .with_version_quota(1024);
+        VeriCache::<NoTransport, _, _, _, CpuOnlyRuntime>::with_runtime_session(
+            cfg,
+            Vec::new(),
+            DefaultPolicy::default(),
+            |cache| {
+                let ledger: &mut dyn PageLedger = cache;
+                let s0 = ledger.register_compute_stream(0x10)?;
+                let s1 = ledger.register_compute_stream(0x20)?;
+
+                let r = ledger.reserve_page()?;
+                let out = ledger.seal_reserved(r, test_key(77), None)?;
+                let pid = out.lease.page_id();
+                let sync0 = ledger.record_compute_sync(s0)?;
+                let sync1 = ledger.record_compute_sync(s1)?;
+                ledger.record_page_read(pid, sync0);
+                ledger.record_page_read(pid, sync1);
+                drop(out.lease);
+
+                for _ in 0..100 {
+                    let pin = ledger
+                        .lookup_and_pin(test_key(77))?
+                        .expect("frame remains published while deferred lease is held");
+                    assert_eq!(pin.page_id(), pid);
+                    drop(pin);
+                }
+
+                // Frame cannot be evicted until both stream watermarks retire.
+                assert_eq!(ledger.evict_cold(2)?, 0);
+                let reap = ledger.poll_and_reap()?;
+                assert_eq!(reap.completed_fences, 2);
+                assert_eq!(ledger.evict_cold(2)?, 1);
+                assert_eq!(ledger.free_pages(), 2);
+                Ok(())
+            },
+        )
+        .expect("deferred lease reuse without exhausting max_leases");
     }
 }

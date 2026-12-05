@@ -11,7 +11,9 @@ use vericache_core::backends::cuda::{CudaBackend, CudaTimeline};
 use vericache_core::backends::host::HostBackend;
 use vericache_core::backends::nvme::NvmeBackend;
 use vericache_core::backends::rdma::{PeerCompletion, RdmaBackend};
-use vericache_core::frame::{FLAG_READ_OVERFLOW, STATE_DRAINING, STATE_EMPTY, STATE_PUBLISHED};
+use vericache_core::frame::{
+    FLAG_READ_OVERFLOW, STATE_DRAINING, STATE_EMPTY, STATE_INITIALIZING, STATE_PUBLISHED,
+};
 use vericache_core::kernel::CacheCore;
 #[cfg(verus_only)]
 use vericache_core::provenance::*;
@@ -1469,6 +1471,139 @@ fn run_nvme_backend_explicit_path_and_size(_src: &mut Sources, path: &str) -> Re
     Ok(core.tier_frame_size(nvme.tier_id()).unwrap())
 }
 
+fn run_parked_write_rebind_and_async_read_watermark_races(_src: &mut Sources) {
+    let mut core = CacheCore::new(0, FRAME_SIZE, Vec::new(), 8, Tracked(_src.instance.borrow()));
+    let tracked host_src = _src.events.borrow_mut().mint(EventSourceKind::host());
+    let host = HostBackend::new(
+        &mut core,
+        Tracked(_src.instance.borrow()),
+        Tracked(_src.allocations.borrow_mut()),
+        Tracked(host_src),
+        2,
+        4096,
+    ).unwrap();
+    let tier_id = host.tier_id();
+
+    let tl_write = core.register_timeline(TimelineKind::Host).unwrap();
+    let tl_read_fast = core.register_timeline(TimelineKind::Host).unwrap();
+    let tl_read_slow = core.register_timeline(TimelineKind::Host).unwrap();
+    let mut ctx_write = host::HostContext::new(
+        Tracked(_src.events.borrow_mut().mint(EventSourceKind::host())),
+    );
+    let mut ctx_fast = host::HostContext::new(
+        Tracked(_src.events.borrow_mut().mint(EventSourceKind::host())),
+    );
+    let mut ctx_slow = host::HostContext::new(
+        Tracked(_src.events.borrow_mut().mint(EventSourceKind::host())),
+    );
+
+    // 1. Begin write under placeholder key, rebind to final key, park asynchronously, then
+    //    complete writer timeline and publish with two concurrent async readers where
+    //    T_read_slow > T_read_fast > T_write.
+    let placeholder = ObjectKey([0xAAAA, 1, 0, 0]);
+    let final_key = ObjectKey([0xBBBB, 1, 0, 0]);
+    let (mut handle, Tracked(mut tok)) = core.begin_write(tier_id, placeholder).unwrap();
+    core.rebind_initializing_key(&mut handle, final_key);
+    let frame = handle.frame;
+    let slice = host.frame_slice(frame);
+    let data = pattern(0x55);
+    let Tracked(comp_w) = host::write_slice(
+        &mut ctx_write,
+        Tracked(_src.instance.borrow()),
+        &slice,
+        &data,
+        Tracked(&mut tok),
+        Tracked(&core.ledger().borrow().submitted),
+        Tracked(&core.ledger().borrow().knows),
+        Ghost(core.citations()),
+    );
+    let t_write = core.issue_ticket(tl_write, Tracked(comp_w.submitted)).unwrap();
+    core.park_write(handle, Tracked(tok), t_write);
+    assert!(core.frame_state(frame).unwrap() == STATE_INITIALIZING);
+    assert!(core.lookup_tier(final_key, tier_id).is_none());
+
+    // Complete writer timeline and publish the parked write.
+    core.mark_timeline_complete(tl_write, t_write.seq(), Tracked(comp_w.knows));
+    core.publish_parked_write(
+        frame,
+        t_write,
+        Ghost(
+            ValueCertificate {
+                slot: slice.slot_ref(),
+                writer: core.timeline_event(tl_write, t_write.sequence()),
+                bytes: data@,
+                proof: ValueProof::HostWrite,
+            },
+        ),
+    );
+    assert!(core.frame_state(frame).unwrap() == STATE_PUBLISHED);
+    assert!(core.lookup_tier(final_key, tier_id).is_some());
+
+    // Two concurrent readers on independent timelines release leases with unretired tickets.
+    let (t_fast, Tracked(k_fast)) = perform_host_read_on_tl(
+        &mut core,
+        &host,
+        Tracked(_src.shares.borrow_mut()),
+        Tracked(_src.instance.borrow()),
+        &mut ctx_fast,
+        tl_read_fast,
+        frame,
+        &data,
+    );
+    let (t_slow, Tracked(k_slow)) = perform_host_read_on_tl(
+        &mut core,
+        &host,
+        Tracked(_src.shares.borrow_mut()),
+        Tracked(_src.instance.borrow()),
+        &mut ctx_slow,
+        tl_read_slow,
+        frame,
+        &data,
+    );
+
+    // Evict immediately while both read watermarks are still unretired.
+    core.evict_frame(frame).unwrap();
+    assert!(core.frame_state(frame).unwrap() == STATE_DRAINING);
+    assert!(core.reclaim_draining(tier_id, 4) == 0);
+
+    // Retiring fast reader still leaves slow reader blocking reclamation.
+    core.mark_timeline_complete(tl_read_fast, t_fast.seq(), Tracked(k_fast));
+    assert!(core.reclaim_draining(tier_id, 4) == 0);
+    assert!(core.frame_state(frame).unwrap() == STATE_DRAINING);
+
+    // Retiring slow reader unblocks reclamation.
+    core.mark_timeline_complete(tl_read_slow, t_slow.seq(), Tracked(k_slow));
+    assert!(core.reclaim_draining(tier_id, 4) == 1);
+    assert!(core.frame_state(frame).unwrap() == STATE_EMPTY);
+
+    // 2. Parked abort path: frame remains STATE_INITIALIZING until writer completes,
+    //    then `abort_parked_write` returns it directly to STATE_EMPTY without publishing.
+    let abort_key = ObjectKey([0xCCCC, 2, 0, 0]);
+    let (h_abort, Tracked(mut tok_abort)) = core.begin_write(tier_id, abort_key).unwrap();
+    let f_abort = h_abort.frame;
+    let slice_abort = host.frame_slice(f_abort);
+    let Tracked(comp_a) = host::write_slice(
+        &mut ctx_write,
+        Tracked(_src.instance.borrow()),
+        &slice_abort,
+        &data,
+        Tracked(&mut tok_abort),
+        Tracked(&core.ledger().borrow().submitted),
+        Tracked(&core.ledger().borrow().knows),
+        Ghost(core.citations()),
+    );
+    let t_abort = core.issue_ticket(tl_write, Tracked(comp_a.submitted)).unwrap();
+    core.park_write(h_abort, Tracked(tok_abort), t_abort);
+    assert!(core.frame_state(f_abort).unwrap() == STATE_INITIALIZING);
+    assert!(core.tier_ready_count(tier_id).unwrap() == 1);
+
+    core.mark_timeline_complete(tl_write, t_abort.seq(), Tracked(comp_a.knows));
+    core.abort_parked_write(f_abort, tier_id);
+    assert!(core.frame_state(f_abort).unwrap() == STATE_EMPTY);
+    assert!(core.lookup_tier(abort_key, tier_id).is_none());
+    assert!(core.tier_ready_count(tier_id).unwrap() == 2);
+}
+
 } // verus!
 const RDMA_SWAP_ROLE: &str = "VERICACHE_CORE_RDMA_SWAP_ROLE";
 const RDMA_SWAP_ADDR: &str = "VERICACHE_CORE_RDMA_SWAP_ADDR";
@@ -1686,6 +1821,12 @@ fn reclamation_liveness_under_continuous_hot_overflow() {
 fn multi_size_class_host_tiers_and_copy_hop_rejection() {
     let mut src = sources();
     run_multi_size_class_host_tiers_and_copy_hop_rejection(&mut src);
+}
+
+#[test]
+fn parked_write_rebind_and_async_read_watermark_races() {
+    let mut src = sources();
+    run_parked_write_rebind_and_async_read_watermark_races(&mut src);
 }
 
 #[test]

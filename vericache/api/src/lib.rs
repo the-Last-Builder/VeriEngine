@@ -51,8 +51,8 @@ pub use device::{CpuOnlyRuntime, DeviceRuntime, NoDeviceSlot, NoDeviceStream};
 pub use lease::{DeviceLeaseGuard, GpuLeaseGuard, HostLeaseGuard};
 #[cfg(feature = "rdma")]
 pub use page_ledger::{
-    ComputeStreamId, ComputeSyncToken, PLACEHOLDER_KEY_DOMAIN, PageLease, PageLedger, PageState,
-    ReapSummary, ReservedPage, SealOutcome, placeholder_key,
+    ComputeStreamId, ComputeSyncToken, EventFence, PLACEHOLDER_KEY_DOMAIN, PageLease, PageLedger,
+    PageState, ReapSummary, ReservedPage, SealOutcome, placeholder_key,
 };
 pub use policy::{
     CascadeTiering, ConsistentHashPeers, DataDomain, DefaultPolicy, EvictionPolicy, HitLocation,
@@ -81,6 +81,13 @@ pub type DefaultDeviceRuntime = crate::device::CpuOnlyRuntime;
 pub enum CacheError {
     Core(CoreError),
     Init(String),
+}
+
+impl CacheError {
+    /// Returns `true` when this error reflects transient tier capacity exhaustion.
+    pub fn is_capacity_exhausted(&self) -> bool {
+        matches!(self, CacheError::Core(CoreError::CapacityExhausted))
+    }
 }
 
 impl fmt::Display for CacheError {

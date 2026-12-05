@@ -287,7 +287,7 @@ impl StorageConfig {
             node_id,
             frame_size,
             dram_frames,
-            max_leases: 64,
+            max_leases: (dram_frames as usize).saturating_add(128),
             version_quota: DEFAULT_SHARD_VERSION_QUOTA,
             gpu: None,
             nvme: None,
@@ -306,11 +306,16 @@ impl StorageConfig {
     }
 
     pub fn with_gpu(mut self, gpu: GpuConfig) -> Self {
+        let recommended = (self.dram_frames as usize)
+            .saturating_add(gpu.hbm_frames as usize)
+            .saturating_add(128);
+        self.max_leases = self.max_leases.max(recommended);
         self.gpu = Some(gpu);
         self
     }
 
     pub fn with_nvme(mut self, nvme: NvmeConfig) -> Self {
+        self.max_leases = self.max_leases.saturating_add(64);
         self.nvme = Some(nvme);
         self
     }
@@ -394,13 +399,9 @@ impl<RT: DeviceRuntime> NodeStorage<RT> {
         let total_frames = (config.dram_frames as usize)
             .saturating_add(config.gpu.as_ref().map_or(0, |g| g.hbm_frames as usize))
             .saturating_add(config.nvme.as_ref().map_or(0, |n| n.nvme_frames as usize));
-        let effective_max_leases = config
-            .max_leases
-            .max(total_frames.saturating_mul(4))
-            .max(64);
         let mut core = Box::new(caps.make_versioned_core(
             config.frame_size,
-            effective_max_leases,
+            config.max_leases.max(1),
             Catalog::recommended_buckets(total_frames),
         )?);
         let host = Box::new(

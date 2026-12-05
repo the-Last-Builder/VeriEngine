@@ -1783,7 +1783,7 @@ where
     }
 
     #[inline]
-    fn frame_matches_key_tier(&self, key: ObjectKey, frame: FrameId, tier: TierId) -> bool {
+    pub(crate) fn frame_matches_key_tier(&self, key: ObjectKey, frame: FrameId, tier: TierId) -> bool {
         self.engine.core().frame_state(frame) == Some(STATE_PUBLISHED)
             && self.engine.core().frame_tier(frame) == Some(tier)
             && self.engine.core().frame_bound_key(frame) == Some(key)
@@ -2684,8 +2684,17 @@ where
             .engine
             .device_tier()
             .ok_or(CacheError::Core(CoreError::UnsupportedTier))?;
-        self.ensure_tier_space(TierKind::GpuVram)?;
-        let (_ver, gpu_frame) = self.copy_hop_internal(dram_frame, gpu_tier)?;
+        let host_tier = self.engine.host_tier();
+        self.ledger.pin_transient_frame(dram_frame);
+        let res = self.ensure_tier_space(TierKind::GpuVram).and_then(|()| {
+            if !self.frame_matches_key_tier(key, dram_frame, host_tier) {
+                return Err(CacheError::Core(CoreError::StaleReplica));
+            }
+            let (_ver, gpu_frame) = self.copy_hop_internal(dram_frame, gpu_tier)?;
+            Ok(gpu_frame)
+        });
+        self.ledger.unpin_transient_frame(dram_frame);
+        let gpu_frame = res?;
         self.index_insert(TierKind::GpuVram, key, gpu_frame);
         self.policy
             .eviction
@@ -2903,15 +2912,24 @@ where
         self.reap_completed_spills();
         let _ = self.engine.reclaim_draining(host_tier, 32);
         let mut staged_any = false;
-        while self.engine.core().tier_ready_count(host_tier).unwrap()
-            <= wm.high_water_free_frames
+        let mut skipped_pinned: Vec<(ObjectKey, FrameId)> = Vec::new();
+        let max_scans = self.engine.core().frame_count().saturating_mul(2) + 16;
+        let mut scans = 0usize;
+        while scans < max_scans
+            && self.engine.core().tier_ready_count(host_tier).unwrap()
+                <= wm.high_water_free_frames
             && self.pending_spills.len() < wm.max_in_flight
         {
+            scans += 1;
             let Some((dk, df)) = self.policy.eviction.select_victim(TierKind::HostDram) else {
                 break;
             };
             if !self.frame_valid_published_on_tier(dk, df, host_tier) {
                 self.stats.policy_victims_rejected += 1;
+                continue;
+            }
+            if self.ledger.is_frame_pinned(df) {
+                skipped_pinned.push((dk, df));
                 continue;
             }
             // If key already has a replica on NVMe, drop the DRAM copy immediately (zero NVMe write).
@@ -2947,6 +2965,9 @@ where
                     }
                 }
             }
+        }
+        for (k, f) in skipped_pinned {
+            self.policy.eviction.on_insert_cold(TierKind::HostDram, k, f);
         }
         if staged_any {
             let _ = self.submit_staged_nvme();
