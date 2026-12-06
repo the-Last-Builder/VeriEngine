@@ -128,12 +128,22 @@ pub(super) async fn collect_non_stream_text(
                 TerminalState::Finished(FinishReason::EngineError(msg)) => {
                     return Err(ServeError::Internal { message: msg });
                 }
+                TerminalState::Finished(_) => {
+                    finish_reason = "stop".to_owned();
+                    settled = true;
+                    break;
+                }
                 TerminalState::Rejected(reason) => {
                     return Err(ServeError::from_reject(reason));
                 }
                 TerminalState::Aborted => {
                     return Err(ServeError::ServiceUnavailable {
                         message: "request aborted by scheduler".to_owned(),
+                    });
+                }
+                _ => {
+                    return Err(ServeError::Internal {
+                        message: "unrecognized terminal state from scheduler".to_owned(),
                     });
                 }
             }
@@ -307,6 +317,7 @@ async fn next_sse_update(
             match maybe_update {
                 Some(u) => SseUpdateControl::Update(u),
                 None => {
+                    tracing::warn!("scheduler closed SSE stream unexpectedly");
                     let _ = send_sse_error(
                         tx,
                         &ServeError::Internal {
@@ -337,11 +348,22 @@ async fn handle_sse_terminal(
             let _ = send_sse_error(tx, &ServeError::Internal { message: msg }).await;
             TerminalControl::Stop
         }
+        TerminalState::Finished(_) => TerminalControl::Finish("stop".to_owned()),
         TerminalState::Rejected(reason) => {
             let _ = send_sse_error(tx, &ServeError::from_reject(reason)).await;
             TerminalControl::Stop
         }
         TerminalState::Aborted => TerminalControl::Stop,
+        _ => {
+            let _ = send_sse_error(
+                tx,
+                &ServeError::Internal {
+                    message: "unrecognized terminal state from scheduler".to_owned(),
+                },
+            )
+            .await;
+            TerminalControl::Stop
+        }
     }
 }
 
@@ -359,6 +381,7 @@ pub(super) async fn send_sse_error(
     tx: &mpsc::Sender<Result<Event, Infallible>>,
     err: &ServeError,
 ) -> bool {
+    tracing::warn!(error = %err, "sending SSE error frame");
     send_sse_json(tx, &err.to_error_response()).await
 }
 

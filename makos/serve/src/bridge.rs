@@ -18,12 +18,15 @@ use crate::frontend::TextFrontend;
 use crate::parser::ParserFactories;
 
 const DEFAULT_MAX_TOKENS: usize = 1024;
+/// Default HTTP request body size limit (64 MiB) supporting long-context multi-turn and tool payloads.
+pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Configuration for [`ServeEngine`] and the HTTP server.
+#[must_use]
 #[derive(Clone, Debug)]
 pub struct ServeConfig {
     /// Public model identifier reported by `/v1/models` and response objects.
@@ -34,6 +37,8 @@ pub struct ServeConfig {
     pub tool_parser: Option<String>,
     /// Default completion token budget when a client omits `max_tokens` / `max_completion_tokens`.
     pub default_max_tokens: usize,
+    /// Maximum accepted HTTP request body size in bytes (defaults to 64 MiB).
+    pub max_body_bytes: usize,
     /// Unix timestamp (seconds) reported in `/v1/models`. Defaults to current wall time.
     pub created_timestamp: u64,
 }
@@ -50,12 +55,15 @@ impl ServeConfig {
             reasoning_parser: None,
             tool_parser: None,
             default_max_tokens: DEFAULT_MAX_TOKENS,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             created_timestamp,
         }
     }
 }
 
 /// Lifecycle state observed by `/health`, request intake, and graceful server shutdown.
+#[must_use]
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EngineState {
     Running,
@@ -67,6 +75,7 @@ struct ServeEngineInner {
     model_id: String,
     created_timestamp: u64,
     default_max_tokens: usize,
+    max_body_bytes: usize,
     capabilities: Capabilities,
     frontend: Arc<TextFrontend>,
     factories: ParserFactories,
@@ -92,6 +101,7 @@ impl Drop for ServeEngineInner {
 }
 
 /// Cloneable async serving engine bridging Axum handlers to a [`SchedulerHandle`].
+#[must_use]
 #[derive(Clone)]
 pub struct ServeEngine {
     inner: Arc<ServeEngineInner>,
@@ -130,6 +140,7 @@ impl ServeEngine {
             model_id: config.model_id,
             created_timestamp: config.created_timestamp,
             default_max_tokens: config.default_max_tokens.max(1),
+            max_body_bytes: config.max_body_bytes.max(1),
             capabilities,
             frontend,
             factories,
@@ -152,6 +163,16 @@ impl ServeEngine {
 
         *lock_unpoisoned(&inner.demux_thread) = Some(join);
 
+        tracing::info!(
+            model_id = %inner.model_id,
+            max_context_tokens = inner.capabilities.max_context_tokens,
+            requires_turn_boundaries = inner.capabilities.requires_turn_boundaries,
+            max_body_bytes = inner.max_body_bytes,
+            reasoning_parser = ?inner.reasoning_parser_name,
+            tool_parser = ?inner.tool_parser_name,
+            "serve engine initialized"
+        );
+
         Ok(Self { inner })
     }
 
@@ -166,8 +187,15 @@ impl ServeEngine {
     }
 
     /// Default completion token budget when requests omit `max_tokens`.
+    #[must_use]
     pub fn default_max_tokens(&self) -> usize {
         self.inner.default_max_tokens
+    }
+
+    /// Configured HTTP request body size limit in bytes.
+    #[must_use]
+    pub fn max_body_bytes(&self) -> usize {
+        self.inner.max_body_bytes
     }
 
     /// Advertised engine capabilities.
@@ -178,6 +206,13 @@ impl ServeEngine {
     /// Shared tokenizer and chat-template frontend.
     pub fn frontend(&self) -> &TextFrontend {
         &self.inner.frontend
+    }
+
+    /// Clones a shared handle to [`TextFrontend`] for offloading CPU-bound rendering/tokenization
+    /// onto `tokio::task::spawn_blocking`.
+    #[must_use]
+    pub fn frontend_arc(&self) -> Arc<TextFrontend> {
+        Arc::clone(&self.inner.frontend)
     }
 
     /// Shared upstream reasoning and tool parser factories.
@@ -243,16 +278,27 @@ impl ServeEngine {
         let (tx, rx) = mpsc::unbounded_channel();
         lock_unpoisoned(&self.inner.pending).insert(id, tx);
 
+        let prompt_len = req.prompt_tokens.len();
+        let max_tokens = req.max_tokens;
         match self.inner.submit_handle.submit(req) {
-            Ok(abort) => Ok(RequestStream {
-                id,
-                abort,
-                rx,
-                inner: Arc::clone(&self.inner),
-                completed: false,
-            }),
+            Ok(abort) => {
+                tracing::debug!(
+                    request_id = id.0,
+                    prompt_tokens = prompt_len,
+                    max_tokens,
+                    "submitted request to scheduler"
+                );
+                Ok(RequestStream {
+                    id,
+                    abort,
+                    rx,
+                    inner: Arc::clone(&self.inner),
+                    completed: false,
+                })
+            }
             Err(err) => {
                 lock_unpoisoned(&self.inner.pending).remove(&id);
+                tracing::warn!(request_id = id.0, error = %err, "scheduler rejected submission");
                 Err(ServeError::ServiceUnavailable {
                     message: err.to_string(),
                 })
@@ -262,6 +308,7 @@ impl ServeEngine {
 
     /// Initiates graceful shutdown of the underlying scheduler and waits for the demux thread.
     pub fn shutdown(&self) {
+        tracing::info!(model_id = %self.inner.model_id, "serve engine shutdown requested");
         let _ = self.inner.state_tx.send_if_modified(|state| {
             if *state == EngineState::Running {
                 *state = EngineState::ShuttingDown;
@@ -282,6 +329,7 @@ impl ServeEngine {
 ///
 /// Dropping a [`RequestStream`] before [`Self::mark_completed`] automatically flips its
 /// [`AbortFlag`], waking a stalled scheduler thread immediately so resources are retired cleanly.
+#[must_use]
 pub struct RequestStream {
     id: RequestId,
     abort: AbortFlag,
@@ -350,6 +398,7 @@ fn run_demux_loop(scheduler_handle: SchedulerHandle, inner: Arc<ServeEngineInner
         if let Some(ref msg) = fatal_message {
             let current = inner.state_tx.borrow().clone();
             if current != EngineState::ShuttingDown {
+                tracing::error!(reason = %msg, "scheduler reported fatal engine error");
                 let _ = inner.state_tx.send(EngineState::Fatal(msg.clone()));
             }
         }

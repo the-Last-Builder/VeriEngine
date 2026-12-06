@@ -30,6 +30,8 @@ pub struct ProgramRoleBindings {
 }
 
 /// Errors reported when a [`VerifiedStepGraph`] lacks required driver roles or has ambiguous duplicates.
+#[must_use]
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RoleBindingError {
     InvalidMaxContextTokens {
@@ -490,6 +492,9 @@ impl GraphRoleBindings {
         let supports_sampling = has_seeds && has_temps;
         let supports_logprobs = outputs.contains_key(&OutputRole::Logprobs);
         let supports_logit_mask = inputs.contains_key(&InputRole::LogitMask);
+        let requires_turn_boundaries = states
+            .values()
+            .any(|kind| matches!(kind, StateKind::PerSeq { .. }));
 
         let capabilities = Capabilities {
             supports_sampling,
@@ -497,6 +502,7 @@ impl GraphRoleBindings {
             supports_logit_mask,
             max_context_tokens,
             tool_parser_hint,
+            requires_turn_boundaries,
         };
 
         Ok(Self {

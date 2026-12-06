@@ -404,6 +404,7 @@ fn default_caps() -> Capabilities {
         supports_logit_mask: false,
         max_context_tokens: 1024,
         tool_parser_hint: Some("mistral".to_owned()),
+        requires_turn_boundaries: false,
     }
 }
 
@@ -566,7 +567,9 @@ async fn chat_completions_multi_turn_history_boundary() {
     script.push(eos_id);
 
     let recorded = Arc::new(Mutex::new(Vec::<QueuedRequest>::new()));
-    let scheduler = SimScheduler::new(default_caps(), SimBehavior::Scripted(script))
+    let mut boundary_caps = default_caps();
+    boundary_caps.requires_turn_boundaries = true;
+    let scheduler = SimScheduler::new(boundary_caps, SimBehavior::Scripted(script))
         .with_recorded(Arc::clone(&recorded));
     let engine = ServeEngine::new(
         spawn_scheduler(scheduler),
@@ -599,38 +602,75 @@ async fn chat_completions_multi_turn_history_boundary() {
     assert_eq!(resp["choices"][0]["message"]["content"], "Third answer");
     assert_eq!(resp["choices"][0]["finish_reason"], "stop");
 
-    let captured = recorded.lock().expect("lock");
-    assert_eq!(captured.len(), 1);
-    let req = &captured[0];
-    match &req.history {
-        History::Boundary { turn_end_tokens } => {
-            assert_eq!(
-                turn_end_tokens.len(),
-                2,
-                "expected 2 prior assistant turn boundaries, got {turn_end_tokens:?}"
-            );
-            let b1 = turn_end_tokens[0];
-            let b2 = turn_end_tokens[1];
-            assert!(b1 > 0 && b1 < b2 && b2 < req.prompt_tokens.len());
-            let prefix1 = frontend
-                .detokenize(&req.prompt_tokens[..b1], false)
-                .expect("detok prefix1");
-            let prefix2 = frontend
-                .detokenize(&req.prompt_tokens[..b2], false)
-                .expect("detok prefix2");
-            assert!(
-                prefix1.ends_with("Reply 1<|im_end|>\n"),
-                "prefix1: {prefix1:?}"
-            );
-            assert!(
-                prefix2.ends_with("Reply 2<|im_end|>\n"),
-                "prefix2: {prefix2:?}"
-            );
+    {
+        let captured = recorded.lock().expect("lock");
+        assert_eq!(captured.len(), 1);
+        let req = &captured[0];
+        match &req.history {
+            History::Boundary { turn_end_tokens } => {
+                assert_eq!(
+                    turn_end_tokens.len(),
+                    2,
+                    "expected 2 prior assistant turn boundaries, got {turn_end_tokens:?}"
+                );
+                let b1 = turn_end_tokens[0];
+                let b2 = turn_end_tokens[1];
+                assert!(b1 > 0 && b1 < b2 && b2 < req.prompt_tokens.len());
+                let prefix1 = frontend
+                    .detokenize(&req.prompt_tokens[..b1], false)
+                    .expect("detok prefix1");
+                let prefix2 = frontend
+                    .detokenize(&req.prompt_tokens[..b2], false)
+                    .expect("detok prefix2");
+                assert!(
+                    prefix1.ends_with("Reply 1<|im_end|>\n"),
+                    "prefix1: {prefix1:?}"
+                );
+                assert!(
+                    prefix2.ends_with("Reply 2<|im_end|>\n"),
+                    "prefix2: {prefix2:?}"
+                );
+            }
+            History::Flat => panic!("expected History::Boundary for multi-turn chat"),
         }
-        History::Flat => panic!("expected History::Boundary for multi-turn chat"),
     }
 
     engine.shutdown();
+
+    // Pure paged-KV engines (`requires_turn_boundaries == false`) skip prefix boundary
+    // re-rendering and emit `History::Flat`.
+    let flat_recorded = Arc::new(Mutex::new(Vec::<QueuedRequest>::new()));
+    let mut flat_script = frontend.encode("Flat answer", false).expect("encode");
+    flat_script.push(eos_id);
+    let flat_sched = SimScheduler::new(default_caps(), SimBehavior::Scripted(flat_script))
+        .with_recorded(Arc::clone(&flat_recorded));
+    let flat_engine = ServeEngine::new(
+        spawn_scheduler(flat_sched),
+        frontend,
+        ServeConfig::new("reference-model-flat"),
+    )
+    .expect("flat engine starts");
+    let flat_router = build_router(flat_engine.clone());
+    let (flat_status, flat_body) = send_json_request(
+        &flat_router,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "reference-model-flat",
+            "messages": [
+                {"role": "user", "content": "Turn 1"},
+                {"role": "assistant", "content": "Reply 1"},
+                {"role": "user", "content": "Turn 2"}
+            ],
+            "max_tokens": 16
+        })),
+    )
+    .await;
+    assert_eq!(flat_status, StatusCode::OK, "body: {flat_body}");
+    let flat_captured = flat_recorded.lock().expect("lock");
+    assert_eq!(flat_captured.len(), 1);
+    assert_eq!(flat_captured[0].history, History::Flat);
+    flat_engine.shutdown();
 }
 
 #[tokio::test]
@@ -795,6 +835,7 @@ async fn unsupported_capabilities_rejected_upfront_http_400() {
         supports_logit_mask: false,
         max_context_tokens: 64,
         tool_parser_hint: None,
+        requires_turn_boundaries: false,
     };
     let recorded = Arc::new(Mutex::new(Vec::<QueuedRequest>::new()));
     let scheduler =
@@ -1153,6 +1194,7 @@ async fn contract_sim_scheduler_end_to_end_chat_and_completions() {
             supports_logit_mask: false,
             max_context_tokens: 256,
             tool_parser_hint: None,
+            requires_turn_boundaries: false,
         },
         max_active_batch: 4,
         max_queue_depth: 16,
@@ -1288,4 +1330,70 @@ async fn non_stream_returns_500_when_scheduler_closes_stream_without_terminal() 
         );
         engine.shutdown();
     }
+}
+
+#[tokio::test]
+async fn body_limit_accepts_over_2mib_payload_and_enforces_configured_cap() {
+    let frontend = build_test_frontend();
+    let eos_id = frontend.tokenizer().token_to_id(EOS_TOKEN).expect("eos id");
+
+    // 1. Default 64 MiB limit accepts a >2.5 MiB JSON request body without 413 Payload Too Large
+    //    (Axum's built-in 2 MiB default would reject this before reaching our handler).
+    let mut big_caps = default_caps();
+    big_caps.max_context_tokens = 128;
+    let engine = ServeEngine::new(
+        spawn_scheduler(SimScheduler::new(
+            big_caps,
+            SimBehavior::Scripted(vec![eos_id]),
+        )),
+        Arc::clone(&frontend),
+        ServeConfig::new("large-body-model"),
+    )
+    .expect("engine starts");
+    let router = build_router(engine.clone());
+
+    let large_text = "a".repeat(2_500_000);
+    let (status, body) = send_json_request(
+        &router,
+        "POST",
+        "/v1/completions",
+        Some(json!({
+            "model": "large-body-model",
+            "prompt": large_text,
+            "max_tokens": 1
+        })),
+    )
+    .await;
+    // Prompt exceeds 128-token context cap -> handler ran and returned 400 (NOT 413!).
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    let parsed: JsonValue = serde_json::from_str(&body).expect("400 json");
+    assert_eq!(parsed["error"]["code"], "context_length_exceeded");
+    engine.shutdown();
+
+    // 2. Custom tight max_body_bytes enforces 413 Payload Too Large cleanly.
+    let mut small_cfg = ServeConfig::new("small-body-model");
+    small_cfg.max_body_bytes = 256;
+    let tight_engine = ServeEngine::new(
+        spawn_scheduler(SimScheduler::new(
+            default_caps(),
+            SimBehavior::Scripted(vec![eos_id]),
+        )),
+        frontend,
+        small_cfg,
+    )
+    .expect("tight engine starts");
+    let tight_router = build_router(tight_engine.clone());
+    let (tight_status, _) = send_json_request(
+        &tight_router,
+        "POST",
+        "/v1/completions",
+        Some(json!({
+            "model": "small-body-model",
+            "prompt": "x".repeat(512),
+            "max_tokens": 1
+        })),
+    )
+    .await;
+    assert_eq!(tight_status, StatusCode::PAYLOAD_TOO_LARGE);
+    tight_engine.shutdown();
 }

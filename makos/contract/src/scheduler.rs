@@ -152,6 +152,7 @@ enum ControlMsg {
 ///
 /// Frontends can share `SubmitHandle` across HTTP worker threads while a dedicated
 /// demultiplexer thread owns [`SchedulerHandle`] to drain [`StepOutputs`] without locking.
+#[must_use]
 #[derive(Clone)]
 pub struct SubmitHandle {
     capabilities: Capabilities,
@@ -214,6 +215,7 @@ impl SubmitHandle {
 }
 
 /// Handle to a dedicated background scheduler thread spawned by [`spawn_scheduler`].
+#[must_use]
 pub struct SchedulerHandle {
     capabilities: Capabilities,
     tx: Arc<Mutex<Option<Sender<ControlMsg>>>>,

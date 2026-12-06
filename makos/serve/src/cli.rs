@@ -12,9 +12,10 @@ use clap::Parser;
 use makos_cli::{GpuSchedulerConfig, ModelRuntimeBundle, spawn_gpu_scheduler};
 use tokio::net::TcpListener;
 
-use crate::{ServeConfig, TextFrontend, serve_with_handle};
+use crate::{DEFAULT_MAX_BODY_BYTES, ServeConfig, TextFrontend, serve_with_handle};
 
 /// Model-package defaults applied when corresponding `serve` CLI flags are omitted.
+#[must_use]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServeCliDefaults {
     /// Default public OpenAI model identifier when `--model-id` is omitted.
@@ -70,6 +71,10 @@ pub struct ServeCliArgs {
     #[arg(long)]
     pub default_max_tokens: Option<usize>,
 
+    /// Maximum HTTP request body size in bytes (defaults to 64 MiB).
+    #[arg(long, default_value_t = DEFAULT_MAX_BODY_BYTES)]
+    pub max_body_bytes: usize,
+
     /// Disable CUDA Graph capture and execute every step eagerly.
     #[arg(long)]
     pub eager: bool,
@@ -117,10 +122,12 @@ impl ServeCliArgs {
             .default_max_tokens
             .unwrap_or(defaults.default_max_tokens)
             .max(1);
+        cfg.max_body_bytes = self.max_body_bytes.max(1);
         cfg
     }
 
     /// Translates runtime and caching flags into a [`GpuSchedulerConfig`].
+    #[must_use]
     pub fn to_gpu_scheduler_config(&self) -> GpuSchedulerConfig {
         GpuSchedulerConfig {
             eager_mode: self.eager,

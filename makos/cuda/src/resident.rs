@@ -73,6 +73,7 @@ impl Drop for CacheSessionGuard<'_> {
 
 /// Configuration for opening a [`ResidentCacheSession`] backed by `VeriCache` directly over
 /// [`ResidentResources`]'s permanent fixed-address VMM paged pool.
+#[must_use]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResidentCacheConfig {
     /// Host DRAM frame capacity (must be `>= 1`).

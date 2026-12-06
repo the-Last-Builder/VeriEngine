@@ -15,6 +15,7 @@ enum RequestLifecycle {
 }
 
 /// Error raised when a scheduler attempts an out-of-order lifecycle transition on [`RequestLedger`].
+#[must_use]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LedgerError {
     pub request_id: RequestId,

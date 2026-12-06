@@ -14,6 +14,7 @@ use tool_parser::{ParserFactory as ToolParserFactory, ToolParser};
 use crate::error::ServeError;
 
 /// Result of pushing one text chunk into [`StopTracker`].
+#[must_use]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StopStep {
     /// Text guaranteed not to be part of a stop sequence and safe to emit immediately.
@@ -24,6 +25,7 @@ pub struct StopStep {
 
 /// Incremental stop-sequence detector holding back only minimal partial stop prefixes so partial
 /// stop strings are never leaked into SSE streams.
+#[must_use]
 #[derive(Clone, Debug)]
 pub struct StopTracker {
     stops: Vec<String>,

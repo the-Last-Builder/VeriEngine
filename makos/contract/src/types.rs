@@ -49,6 +49,7 @@ impl fmt::Debug for AbortFlag {
 
 impl AbortFlag {
     /// Creates an initially non-aborted flag.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -70,6 +71,7 @@ impl AbortFlag {
     }
 
     /// Returns `true` if cancellation has been requested.
+    #[must_use]
     pub fn is_aborted(&self) -> bool {
         self.aborted.load(Ordering::Acquire)
     }
@@ -121,6 +123,7 @@ impl History {
 }
 
 /// Per-request token sampling parameters.
+#[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SamplingParams {
     pub temperature: f32,
@@ -141,6 +144,7 @@ impl SamplingParams {
     }
 
     /// Returns `true` when greedy argmax decoding is requested.
+    #[must_use]
     pub fn is_greedy(&self) -> bool {
         self.temperature == 0.0
     }
@@ -172,6 +176,7 @@ impl Default for SamplingParams {
 }
 
 /// Engine capability advertisement inspected by frontends before accepting requests.
+#[must_use]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
     /// Whether non-greedy sampling is supported by the loaded model/runtime.
@@ -184,6 +189,10 @@ pub struct Capabilities {
     pub max_context_tokens: usize,
     /// Optional default tool-call parser hint advertised by the model package.
     pub tool_parser_hint: Option<String>,
+    /// Whether the engine maintains `PerSeq` recurrent state that requires exact conversation
+    /// turn boundaries ([`History::Boundary`]) for safe prefix-checkpoint alignment.
+    #[serde(default)]
+    pub requires_turn_boundaries: bool,
 }
 
 impl Capabilities {
@@ -238,6 +247,8 @@ pub struct QueuedRequest {
 }
 
 /// Explicit rejection reason returned before admission without blocking HTTP intake.
+#[must_use]
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RejectReason {
     EmptyPrompt,
@@ -296,6 +307,8 @@ impl fmt::Display for RejectReason {
 /// Reason an admitted request reached completion.
 ///
 /// Client cancellations are represented exclusively by [`TerminalState::Aborted`].
+#[must_use]
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FinishReason {
     Stop,
@@ -311,6 +324,8 @@ pub struct TokenOutput {
 }
 
 /// Terminal disposition for a request inside a [`RequestUpdate`].
+#[must_use]
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TerminalState {
     Finished(FinishReason),
@@ -349,6 +364,7 @@ pub struct StepOutputs {
 }
 
 /// Unrecoverable engine error triggering deterministic settlement of all live requests.
+#[must_use]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FatalEngineError {
     pub category: ErrorCategory,

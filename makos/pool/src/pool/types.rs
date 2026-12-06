@@ -16,6 +16,7 @@ use super::Lease;
 pub const NULL_SLOT_ID: u32 = 0;
 
 /// Fixed-capacity configuration for a single-device active state pool.
+#[must_use]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolConfig {
     /// Total number of physical pages managed by the backing [`PageLedger`] (`0` for unpaged pools).
@@ -146,6 +147,7 @@ impl PoolConfig {
 }
 
 /// Snapshot of backing page ledger capacity and per-sequence slot capacity.
+#[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolStats {
     pub total_pages: usize,
@@ -156,6 +158,8 @@ pub struct PoolStats {
 }
 
 /// Explicit capacity denial reasons returned by allocation primitives.
+#[must_use]
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Denied {
     /// Request fits in an empty pool, but currently active leases, pinned checkpoints, or
@@ -205,6 +209,8 @@ impl fmt::Display for Denied {
 impl std::error::Error for Denied {}
 
 /// Errors surfaced by [`Pool`], [`Lease`], [`crate::PrefixIndex`], and key derivation.
+#[must_use]
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PoolError {
     InvalidConfig {
@@ -297,6 +303,7 @@ pub(super) fn map_cache_err(err: CacheError) -> PoolError {
 }
 
 /// Pure-data device copy, zero-fill, and stream-wait plan emitted by pool state transitions.
+#[must_use]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CopyPlan {
     /// Device-to-device full-page copies `(src_page_id, dst_page_id)` (e.g., partial tail pages).
@@ -320,6 +327,7 @@ impl CopyPlan {
 
 /// Output of [`Pool::hydrate_from_ledger`], combining local prefix reuse and multi-tier
 /// `VeriCache` page promotion into a compute-ready [`Lease`].
+#[must_use]
 #[derive(Debug)]
 pub struct HydrateResult {
     pub lease: Lease,

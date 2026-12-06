@@ -30,6 +30,7 @@ pub(crate) fn encode_hex_32(digest: &[u8; 32]) -> String {
 }
 
 /// Computes a lowercase 64-character hex SHA-256 digest of `bytes`.
+#[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest: [u8; 32] = Sha256::digest(bytes).into();
     encode_hex_32(&digest)
@@ -38,6 +39,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// Per-rank group assignment for SPMD weight sharding (`WeightShard` and `WeightBind::ByGroup`).
 ///
 /// Single-device runs use [`RankAssignment::single_gpu()`] (rank 0, world_size 1).
+#[must_use]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RankAssignment {
     groups: BTreeMap<String, (u32, u32)>,

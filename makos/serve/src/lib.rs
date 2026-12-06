@@ -23,7 +23,9 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-pub use crate::bridge::{EngineState, RequestStream, ServeConfig, ServeEngine};
+pub use crate::bridge::{
+    DEFAULT_MAX_BODY_BYTES, EngineState, RequestStream, ServeConfig, ServeEngine,
+};
 pub use crate::cli::{ServeCliArgs, ServeCliDefaults, run_serve_cli, try_parse_serve_cli_from};
 pub use crate::error::ServeError;
 pub use crate::frontend::{
@@ -36,6 +38,7 @@ pub use crate::parser::{
 };
 
 /// Handle to a running HTTP/SSE server bound to a local TCP socket.
+#[must_use]
 pub struct RunningServer {
     addr: SocketAddr,
     engine: ServeEngine,
@@ -110,6 +113,7 @@ pub fn start_server_with_handle(
     })?;
     let engine = ServeEngine::new(scheduler_handle, frontend, config)?;
     let router = build_router(engine.clone());
+    tracing::info!(addr = %addr, model_id = %engine.model_id(), "HTTP/SSE server listening");
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let mut state_rx = engine.subscribe_state();
 
@@ -167,6 +171,9 @@ where
 {
     let engine = ServeEngine::new(scheduler_handle, frontend, config)?;
     let router = build_router(engine.clone());
+    if let Ok(addr) = listener.local_addr() {
+        tracing::info!(addr = %addr, model_id = %engine.model_id(), "HTTP/SSE server listening");
+    }
     let mut state_rx = engine.subscribe_state();
 
     let combined_shutdown = async move {

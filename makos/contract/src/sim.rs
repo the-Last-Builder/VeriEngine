@@ -33,6 +33,7 @@ impl Default for SimConfig {
                 supports_logit_mask: false,
                 max_context_tokens: 4096,
                 tool_parser_hint: None,
+                requires_turn_boundaries: false,
             },
             max_active_batch: 4,
             max_queue_depth: 64,

@@ -77,6 +77,7 @@ impl ModelPackage for StubPackage {
             supports_logprobs: false,
             supports_logit_mask: false,
             tool_parser_hint: None,
+            requires_turn_boundaries: false,
         }
     }
 

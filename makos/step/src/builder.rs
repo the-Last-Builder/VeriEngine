@@ -6,6 +6,7 @@ use crate::ir::{
 use crate::verify::{VerifiedStepGraph, verify};
 
 /// Ergonomic builder for assembling [`StepGraph`] objects programmatically.
+#[must_use]
 #[derive(Clone, Debug, Default)]
 pub struct StepBuilder {
     graph: StepGraph,

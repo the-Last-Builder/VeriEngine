@@ -33,6 +33,7 @@ use loaded::LoadedGraph;
 // ============================================================================
 
 /// Resolved flat program handle valid for the active [`LoadedGraph`].
+#[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProgramHandle {
     graph_gen: u64,
@@ -40,6 +41,7 @@ pub struct ProgramHandle {
 }
 
 /// Resolved flat buffer handle valid for the active [`LoadedGraph`].
+#[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BufferHandle {
     graph_gen: u64,
@@ -47,6 +49,7 @@ pub struct BufferHandle {
 }
 
 /// Resolved flat dynamic-variable handle valid for the active [`LoadedGraph`].
+#[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct VarHandle {
     graph_gen: u64,
@@ -89,6 +92,7 @@ const MAX_STEP_EVENTS: usize = 256;
 /// Single-GPU CUDA execution engine separating long-lived [`ResidentResources`] (weights +
 /// permanent fixed-address VMM state pools) from hot-swappable [`LoadedGraph`] (modules +
 /// compiled launch tables + bucketed CUDA Graphs).
+#[must_use]
 pub struct Engine {
     // Field drop order is critical: `profile` (syncing compute lanes, destroying graphs, streams,
     // and unloading modules) MUST drop strictly BEFORE `resident` (which unmaps VMM state pools
@@ -255,9 +259,15 @@ impl Engine {
         &self.resident
     }
 
-    /// Borrows the verified [`StepGraph`] metadata for the currently loaded profile.
+    /// Borrows the verified [`StepGraph`] metadata for the currently loaded graph.
     pub fn active_graph(&self) -> &StepGraph {
         &self.loaded.graph
+    }
+
+    /// Monotonic generation counter incremented on every [`Engine::swap_graph`] hot swap.
+    #[must_use]
+    pub fn active_graph_generation(&self) -> u64 {
+        self.loaded.generation
     }
 
     /// Clones a shared `Arc<ResidentResources>` handle so callers can overlap dedicated

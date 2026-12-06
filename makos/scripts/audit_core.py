@@ -398,7 +398,7 @@ def load_cargo_metadata(manifest_path: pathlib.Path) -> dict:
     if proc.returncode != 0:
         print(
             f"REDLINE AUDIT FAILED: `cargo metadata --locked` failed for {manifest_path} "
-            "(run inside the pinned `script/dev` container where `/opt/vericache/verus` is mounted).\n"
+            "(run inside the pinned `script/dev` container where `/opt/makos/verus` is mounted).\n"
             f"{proc.stderr.strip()}",
             file=sys.stderr,
         )

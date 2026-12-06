@@ -47,6 +47,7 @@ pub struct ChatTemplateConfig {
 }
 
 /// Output of rendering and tokenizing a chat conversation.
+#[must_use]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderedChat {
     /// Rendered prompt text prior to tokenization.
@@ -122,6 +123,7 @@ struct CompiledChatTemplate {
 }
 
 /// Model-agnostic text frontend owning the tokenizer and optional Jinja chat template.
+#[must_use]
 pub struct TextFrontend {
     tokenizer: Arc<Tokenizer>,
     chat_template: Option<CompiledChatTemplate>,
@@ -323,8 +325,9 @@ impl TextFrontend {
         IncrementalDetokenizer::new(Arc::clone(&self.tokenizer), skip_special_tokens)
     }
 
-    /// Renders a chat conversation, tokenizes it, and computes exact [`History::Boundary`]
-    /// offsets for completed prior assistant turns.
+    /// Renders a chat conversation, tokenizes it, and optionally computes exact
+    /// [`History::Boundary`] offsets for completed prior assistant turns when
+    /// `compute_turn_boundaries` is enabled (required only by engines carrying `PerSeq` state).
     pub fn render_chat(
         &self,
         messages: &[ChatMessage],
@@ -332,6 +335,7 @@ impl TextFrontend {
         add_generation_prompt: bool,
         continue_final_message: bool,
         extra_kwargs: &BTreeMap<String, JsonValue>,
+        compute_turn_boundaries: bool,
     ) -> Result<RenderedChat, ServeError> {
         if messages.is_empty() {
             return Err(ServeError::bad_request(
@@ -377,41 +381,45 @@ impl TextFrontend {
         let add_special_tokens = !self.has_chat_template();
         let prompt_tokens = self.encode(&prompt_text, add_special_tokens)?;
 
-        let mut turn_end_tokens = Vec::new();
-        let mut prev_boundary = 0usize;
-        for (idx, msg) in messages.iter().enumerate() {
-            if idx + 1 >= messages.len() {
-                break;
+        let history = if compute_turn_boundaries {
+            let mut turn_end_tokens = Vec::new();
+            let mut prev_boundary = 0usize;
+            for (idx, msg) in messages.iter().enumerate() {
+                if idx + 1 >= messages.len() {
+                    break;
+                }
+                if !matches!(msg, ChatMessage::Assistant { .. }) {
+                    continue;
+                }
+                let prefix_text = match self.render_messages_raw(
+                    &normalized_messages[..=idx],
+                    tools_json.as_ref(),
+                    false,
+                    &merged_kwargs,
+                ) {
+                    Ok(text) => text,
+                    Err(_) => continue,
+                };
+                let Ok(prefix_tokens) = self.encode(&prefix_text, add_special_tokens) else {
+                    continue;
+                };
+                let len = prefix_tokens.len();
+                if len > prev_boundary
+                    && len < prompt_tokens.len()
+                    && prompt_tokens.starts_with(&prefix_tokens)
+                {
+                    turn_end_tokens.push(len);
+                    prev_boundary = len;
+                }
             }
-            if !matches!(msg, ChatMessage::Assistant { .. }) {
-                continue;
-            }
-            let prefix_text = match self.render_messages_raw(
-                &normalized_messages[..=idx],
-                tools_json.as_ref(),
-                false,
-                &merged_kwargs,
-            ) {
-                Ok(text) => text,
-                Err(_) => continue,
-            };
-            let Ok(prefix_tokens) = self.encode(&prefix_text, add_special_tokens) else {
-                continue;
-            };
-            let len = prefix_tokens.len();
-            if len > prev_boundary
-                && len < prompt_tokens.len()
-                && prompt_tokens.starts_with(&prefix_tokens)
-            {
-                turn_end_tokens.push(len);
-                prev_boundary = len;
-            }
-        }
 
-        let history = if turn_end_tokens.is_empty() {
-            History::Flat
+            if turn_end_tokens.is_empty() {
+                History::Flat
+            } else {
+                History::Boundary { turn_end_tokens }
+            }
         } else {
-            History::Boundary { turn_end_tokens }
+            History::Flat
         };
 
         let prompt_starts_reasoning = prompt_text.trim_end().ends_with("<think>");

@@ -83,17 +83,30 @@ pub(super) async fn chat_completions_handler(
         .unwrap_or_else(|| Arc::from(Vec::<Tool>::new()));
     let parse_tools = should_parse_tools(req.tool_choice.as_ref(), !tools_arc.is_empty());
 
-    let rendered = engine.frontend().render_chat(
-        &req.messages,
-        (!tools_arc.is_empty()).then_some(tools_arc.as_ref()),
-        add_generation_prompt,
-        req.continue_final_message,
-        &extra_kwargs,
-    )?;
+    let output_token_cap = req.output_token_cap();
+    let frontend = engine.frontend_arc();
+    let messages = req.messages;
+    let tools_for_render = Arc::clone(&tools_arc);
+    let continue_final_message = req.continue_final_message;
+    let compute_turn_boundaries = caps.requires_turn_boundaries;
+    let rendered = tokio::task::spawn_blocking(move || {
+        frontend.render_chat(
+            &messages,
+            (!tools_for_render.is_empty()).then_some(tools_for_render.as_ref()),
+            add_generation_prompt,
+            continue_final_message,
+            &extra_kwargs,
+            compute_turn_boundaries,
+        )
+    })
+    .await
+    .map_err(|err| ServeError::Internal {
+        message: format!("chat rendering task failed: {err}"),
+    })??;
     let prompt_len = rendered.prompt_tokens.len();
 
     let max_tokens = resolve_max_tokens(
-        req.output_token_cap(),
+        output_token_cap,
         prompt_len,
         engine.default_max_tokens(),
         caps.max_context_tokens,
@@ -140,6 +153,14 @@ pub(super) async fn chat_completions_handler(
             .and_then(|o| o.include_usage)
             .unwrap_or(false),
     };
+    tracing::debug!(
+        request_id = %meta.id,
+        endpoint = "/v1/chat/completions",
+        stream = req.stream,
+        prompt_tokens = prompt_len,
+        max_tokens,
+        "accepted chat completion request"
+    );
     let stop = StopConfig {
         stop_strings: collect_stop_strings(req.stop.as_ref()),
         stop_ids: collect_stop_ids(

@@ -1992,5 +1992,5 @@ fn fp8_e8m0_weight_buffer_and_tma_verify_cleanly() {
         after: vec![1],
     });
 
-    verify(g).expect("FP8E8M0 weight buffer and TMA descriptor must verify");
+    let _ = verify(g).expect("FP8E8M0 weight buffer and TMA descriptor must verify");
 }

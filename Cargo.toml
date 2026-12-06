@@ -44,6 +44,7 @@ makos-contract = { path = "makos/contract" }
 makos-cuda = { path = "makos/cuda" }
 makos-verify = { path = "makos/verify" }
 makos-cli = { path = "makos/cli" }
+makos-serve = { path = "makos/serve" }
 arrow-array = { version = "54", default-features = false }
 arrow-schema = { version = "54", default-features = false }
 parquet = { version = "54", default-features = false, features = ["arrow", "snap"] }
@@ -54,9 +55,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 fastrand = "2"
-# Pinned Verus source baked into the development container image (/opt/vericache).
-vstd = { path = "/opt/vericache/verus/source/vstd" }
-verus_state_machines_macros = { path = "/opt/vericache/verus/source/state_machines_macros" }
+# Pinned Verus source baked into the development container image (/opt/makos).
+vstd = { path = "/opt/makos/verus/source/vstd" }
+verus_state_machines_macros = { path = "/opt/makos/verus/source/state_machines_macros" }
 
 [workspace.lints.rust]
 # Verus erases ghost code; ghost-only imports are gated on cfg(verus_only).

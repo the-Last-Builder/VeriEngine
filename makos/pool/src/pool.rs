@@ -33,6 +33,7 @@ static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Pure-CPU host bookkeeping pool delegating all paged frames to [`vericache::PageLedger`]
 /// and managing independent fenced `PerSeq` recurrent slots.
+#[must_use]
 pub struct Pool {
     id: u64,
     config: PoolConfig,
@@ -97,6 +98,7 @@ impl Pool {
     }
 
     /// Computes pages required to hold `tokens` tokens (`0` for unpaged per-sequence-only pools).
+    #[must_use]
     pub fn pages_for_tokens(&self, tokens: usize) -> usize {
         if self.config.total_pages == 0 {
             0

@@ -141,6 +141,7 @@ pub struct StepDispatch {
 }
 
 /// Converts a pure-CPU [`StateSpec`] into its matching [`StateKind`].
+#[must_use]
 pub fn state_spec_to_kind(spec: &StateSpec) -> StateKind {
     match spec {
         StateSpec::Paged {
@@ -160,6 +161,7 @@ pub fn state_spec_to_kind(spec: &StateSpec) -> StateKind {
 
 /// Builds a [`StateDecl`] from a [`StateSpec`] so model packages declare state layouts once
 /// and reuse them directly in `StepBuilder::state(...)`.
+#[must_use]
 pub fn state_spec_to_decl(spec: &StateSpec, export: bool) -> StateDecl {
     StateDecl {
         kind: state_spec_to_kind(spec),
@@ -169,6 +171,7 @@ pub fn state_spec_to_decl(spec: &StateSpec, export: bool) -> StateDecl {
 }
 
 /// Derives canonical sorted [`StateSpec`] descriptors directly from a [`StepGraph`]'s `states`.
+#[must_use]
 pub fn state_specs_from_graph(graph: &StepGraph) -> Vec<StateSpec> {
     graph
         .states

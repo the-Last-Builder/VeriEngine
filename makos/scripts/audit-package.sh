@@ -10,7 +10,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_ROOT="$(cd "$ROOT/.." && pwd)"
 TARGET_DIR="$1"
 
-if [[ ! -d /opt/vericache/verus ]]; then
+if [[ ! -d /opt/makos/verus ]]; then
   echo "error: run package redline audits inside the pinned development container (script/dev exec ...)" >&2
   exit 1
 fi

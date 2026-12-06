@@ -32,6 +32,7 @@ const GRAPH_DIGEST_DOMAIN: &[u8] = b"makos.step.graph\0";
 ///
 /// Downstream runtimes accept only `VerifiedStepGraph` and skip redundant static validation
 /// on hot execution paths.
+#[must_use]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedStepGraph(StepGraph);
 
@@ -50,6 +51,7 @@ impl VerifiedStepGraph {
     ///
     /// Because all maps in [`StepGraph`] are [`BTreeMap`]s, this digest is identical across
     /// processes and ranks for peer handshake verification.
+    #[must_use]
     pub fn digest(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(GRAPH_DIGEST_DOMAIN);
@@ -62,6 +64,7 @@ impl VerifiedStepGraph {
     }
 
     /// Lowercase 64-character hex encoding of [`VerifiedStepGraph::digest`].
+    #[must_use]
     pub fn digest_hex(&self) -> String {
         crate::weights::encode_hex_32(&self.digest())
     }

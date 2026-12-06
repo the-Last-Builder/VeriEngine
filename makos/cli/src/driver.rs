@@ -11,11 +11,13 @@ use std::collections::BTreeMap;
 
 use makos_contract::{GraphRoleBindings, StepBatch, StepDispatch, StepInputs};
 use makos_cuda::{
-    CudaContext, CudaError, Engine, EngineConfig, RankAssignment, ResidentCacheConfig,
-    SafetensorsDir, StatePoolCapacity,
+    BufferHandle, CudaContext, CudaError, Engine, EngineConfig, ProgramHandle, RankAssignment,
+    ResidentCacheConfig, SafetensorsDir, StatePoolCapacity, VarHandle,
 };
 use makos_pool::{Lease, PageLedger, Pool};
-use makos_step::{DType, OutputRole, VerifiedStepGraph, verify};
+use makos_step::{
+    BufferKind, DType, OutputRole, ProgramKind, ScalarExpr, VerifiedStepGraph, verify,
+};
 use makos_verify::{
     RecordSampling, VerifyError, bf16_to_f32, f16_to_f32, log_softmax_top_k, sample_from_logits,
     sha256_hex_bytes,
@@ -26,8 +28,77 @@ use crate::ModelRuntimeBundle;
 pub use logits_runner::CallTensorDump;
 pub(crate) use state_layout::StateRuntimeLayout;
 pub use vericache::{MultiTurnVeriCacheReport, RunTurnOutput, VeriCacheRunConfig};
+pub(crate) use vericache::{
+    VeriCacheLayout, fetch_per_seq_blobs, probe_cached_prefix, publish_per_seq_snapshot,
+};
+
+pub(super) struct HotPathCache {
+    graph_gen: u64,
+    logits_handle: BufferHandle,
+    logits_size_expr: ScalarExpr,
+    program_handles: BTreeMap<String, ProgramHandle>,
+    input_handles: BTreeMap<String, BufferHandle>,
+    var_handles: BTreeMap<String, VarHandle>,
+    staged_inputs: StepInputs,
+    staged_vars: Vec<(VarHandle, u64)>,
+    logits_raw: Vec<u8>,
+    logits_f32: Vec<f32>,
+}
+
+impl HotPathCache {
+    fn build(engine: &Engine, logits_buf_name: &str) -> Result<Self, VerifyError> {
+        let graph = engine.active_graph();
+        let logits_size_expr = graph
+            .buffers
+            .get(logits_buf_name)
+            .ok_or_else(|| {
+                VerifyError::verify(
+                    format!("buffers.{logits_buf_name}"),
+                    "declared logits buffer",
+                    "missing",
+                    "logits buffer absent from active graph",
+                )
+            })?
+            .size_bytes
+            .clone();
+        let logits_handle = engine.buffer_handle(logits_buf_name)?;
+
+        let mut program_handles = BTreeMap::new();
+        for (name, prog) in &graph.programs {
+            if matches!(prog.kind, ProgramKind::Step { .. }) {
+                program_handles.insert(name.clone(), engine.program_handle(name)?);
+            }
+        }
+
+        let mut input_handles = BTreeMap::new();
+        for (name, decl) in &graph.buffers {
+            if matches!(decl.kind, BufferKind::Input { .. } | BufferKind::InOut) {
+                input_handles.insert(name.clone(), engine.buffer_handle(name)?);
+            }
+        }
+
+        let mut var_handles = BTreeMap::new();
+        for name in graph.vars.keys() {
+            var_handles.insert(name.clone(), engine.var_handle(name)?);
+        }
+
+        Ok(Self {
+            graph_gen: engine.active_graph_generation(),
+            logits_handle,
+            logits_size_expr,
+            program_handles,
+            input_handles,
+            var_handles,
+            staged_inputs: StepInputs::default(),
+            staged_vars: Vec::with_capacity(graph.vars.len()),
+            logits_raw: Vec::new(),
+            logits_f32: Vec::new(),
+        })
+    }
+}
 
 /// Model-agnostic GPU execution engine adapter implementing [`LogitsRunner`].
+#[must_use]
 pub struct GpuModelRunner<'a> {
     pub(crate) bundle: &'a ModelRuntimeBundle,
     pub(crate) engine: Engine,
@@ -37,6 +108,7 @@ pub struct GpuModelRunner<'a> {
     pub(super) logits_dtype: DType,
     pub(super) manifest_sha256: String,
     pub(super) max_context_tokens: usize,
+    pub(super) hot: HotPathCache,
 }
 
 impl<'a> GpuModelRunner<'a> {
@@ -145,6 +217,8 @@ impl<'a> GpuModelRunner<'a> {
             },
         )?;
 
+        let hot = HotPathCache::build(&engine, &logits_buf_name)?;
+
         Ok(Self {
             bundle,
             engine,
@@ -154,6 +228,7 @@ impl<'a> GpuModelRunner<'a> {
             logits_dtype,
             manifest_sha256,
             max_context_tokens: caps.max_context_tokens,
+            hot,
         })
     }
 
@@ -353,41 +428,81 @@ impl<'a> GpuModelRunner<'a> {
         }
     }
 
+    /// Executes `batch` using cached flat handles and reusable host scratch buffers, returning
+    /// per-sequence logits slices borrowed directly from the internal scratch buffer (zero
+    /// per-step heap allocations for logits on steady-state decode).
+    pub(crate) fn exec_batch_logits_slices(
+        &mut self,
+        batch: &StepBatch,
+    ) -> Result<Vec<&[f32]>, VerifyError> {
+        if self.hot.graph_gen != self.engine.active_graph_generation() {
+            self.hot = HotPathCache::build(&self.engine, &self.logits_buf_name)?;
+        }
+
+        self.hot.staged_inputs.clear();
+        let dispatch = self
+            .bundle
+            .package
+            .plan_step(batch, &mut self.hot.staged_inputs);
+        validate_dispatch_graph_name(&self.bundle.default_graph_name, &dispatch)?;
+
+        for (buf_name, payload) in &self.hot.staged_inputs.buffers {
+            let handle = match self.hot.input_handles.get(buf_name) {
+                Some(&h) => h,
+                None => self.engine.buffer_handle(buf_name)?,
+            };
+            self.engine.stage_input_handle(handle, payload)?;
+        }
+
+        let prog = match self.hot.program_handles.get(&dispatch.program_name) {
+            Some(&h) => h,
+            None => self.engine.program_handle(&dispatch.program_name)?,
+        };
+
+        self.hot.staged_vars.clear();
+        for (var_name, &val) in &self.hot.staged_inputs.vars {
+            let handle = match self.hot.var_handles.get(var_name) {
+                Some(&h) => h,
+                None => self.engine.var_handle(var_name)?,
+            };
+            self.hot.staged_vars.push((handle, val));
+        }
+
+        let pending = self.engine.enqueue_handles(prog, &self.hot.staged_vars)?;
+        self.engine.synchronize(pending)?;
+
+        let active_bytes = self
+            .hot
+            .logits_size_expr
+            .eval(&self.hot.staged_inputs.vars)
+            .map_err(|err| {
+                VerifyError::verify(
+                    format!("buffers.{}.size_bytes", self.logits_buf_name),
+                    "evaluatable active byte count",
+                    err.clone(),
+                    err,
+                )
+            })? as usize;
+        self.read_logits_slices_sized(batch, active_bytes)
+    }
+
     pub(crate) fn exec_batch_logits(
         &mut self,
         batch: &StepBatch,
     ) -> Result<Vec<Vec<f32>>, VerifyError> {
-        let mut staged = StepInputs::default();
-        let dispatch = self.bundle.package.plan_step(batch, &mut staged);
-        validate_dispatch_graph_name(&self.bundle.default_graph_name, &dispatch)?;
-        for (buf_name, payload) in &staged.buffers {
-            self.engine.stage_input(buf_name, payload)?;
-        }
-        let prog = self.engine.program_handle(&dispatch.program_name)?;
-        let pending = self.engine.enqueue(prog, &staged.vars)?;
-        self.engine.synchronize(pending)?;
-        self.read_logits_for_batch(batch, &staged.vars)
+        let slices = self.exec_batch_logits_slices(batch)?;
+        Ok(slices.into_iter().map(ToOwned::to_owned).collect())
     }
 
     pub(crate) fn read_logits_for_batch(
-        &self,
+        &mut self,
         batch: &StepBatch,
         vars: &BTreeMap<String, u64>,
     ) -> Result<Vec<Vec<f32>>, VerifyError> {
-        let decl = self
-            .engine
-            .active_graph()
-            .buffers
-            .get(&self.logits_buf_name)
-            .ok_or_else(|| {
-                VerifyError::verify(
-                    format!("buffers.{}", self.logits_buf_name),
-                    "declared logits buffer",
-                    "missing",
-                    "logits buffer absent from active graph",
-                )
-            })?;
-        let active_bytes = decl.size_bytes.eval(vars).map_err(|err| {
+        if self.hot.graph_gen != self.engine.active_graph_generation() {
+            self.hot = HotPathCache::build(&self.engine, &self.logits_buf_name)?;
+        }
+        let active_bytes = self.hot.logits_size_expr.eval(vars).map_err(|err| {
             VerifyError::verify(
                 format!("buffers.{}.size_bytes", self.logits_buf_name),
                 "evaluatable active byte count",
@@ -395,9 +510,24 @@ impl<'a> GpuModelRunner<'a> {
                 err,
             )
         })? as usize;
-        let mut raw = vec![0u8; active_bytes];
-        self.engine.read_output(&self.logits_buf_name, &mut raw)?;
-        let all_f32 = bytes_to_f32_vec(&raw, self.logits_dtype)?;
+        let slices = self.read_logits_slices_sized(batch, active_bytes)?;
+        Ok(slices.into_iter().map(ToOwned::to_owned).collect())
+    }
+
+    fn read_logits_slices_sized(
+        &mut self,
+        batch: &StepBatch,
+        active_bytes: usize,
+    ) -> Result<Vec<&[f32]>, VerifyError> {
+        self.hot.logits_raw.resize(active_bytes, 0);
+        self.engine
+            .read_output_handle(self.hot.logits_handle, &mut self.hot.logits_raw)?;
+        bytes_to_f32_into(
+            &self.hot.logits_raw,
+            self.logits_dtype,
+            &mut self.hot.logits_f32,
+        )?;
+        let all_f32 = &self.hot.logits_f32;
         let v = self.bundle.tokenizer.vocab_size();
         if v == 0 || !all_f32.len().is_multiple_of(v) {
             return Err(VerifyError::verify(
@@ -414,7 +544,7 @@ impl<'a> GpuModelRunner<'a> {
         let mut per_seq = Vec::with_capacity(num_seqs);
         if total_rows == num_seqs {
             for s in 0..num_seqs {
-                per_seq.push(all_f32[s * v..(s + 1) * v].to_vec());
+                per_seq.push(&all_f32[s * v..(s + 1) * v]);
             }
         } else if total_rows == num_toks {
             let mut acc = 0usize;
@@ -429,7 +559,7 @@ impl<'a> GpuModelRunner<'a> {
                     ));
                 }
                 let row_idx = acc + q - 1;
-                per_seq.push(all_f32[row_idx * v..(row_idx + 1) * v].to_vec());
+                per_seq.push(&all_f32[row_idx * v..(row_idx + 1) * v]);
                 acc += q;
             }
         } else {
@@ -559,6 +689,7 @@ impl<'a> GpuModelRunner<'a> {
 }
 
 /// Packs per-sequence page tables into a contiguous `[seqs, max_pages_per_seq]` buffer.
+#[must_use]
 pub fn pack_page_tables(tables: &[&[u32]], max_pages_per_seq: usize) -> Vec<u32> {
     let mut flat = vec![0u32; tables.len() * max_pages_per_seq];
     for (seq_idx, pt) in tables.iter().enumerate() {
@@ -569,8 +700,9 @@ pub fn pack_page_tables(tables: &[&[u32]], max_pages_per_seq: usize) -> Vec<u32>
     flat
 }
 
-/// Decodes little-endian `F32`, `BF16`, or `F16` bytes into `Vec<f32>`.
-pub fn bytes_to_f32_vec(raw: &[u8], dtype: DType) -> Result<Vec<f32>, VerifyError> {
+/// Decodes little-endian `F32`, `BF16`, or `F16` bytes into a reusable `Vec<f32>`.
+pub fn bytes_to_f32_into(raw: &[u8], dtype: DType, out: &mut Vec<f32>) -> Result<(), VerifyError> {
+    out.clear();
     match dtype {
         DType::F32 => {
             if !raw.len().is_multiple_of(4) {
@@ -581,12 +713,14 @@ pub fn bytes_to_f32_vec(raw: &[u8], dtype: DType) -> Result<Vec<f32>, VerifyErro
                     "unaligned F32 buffer length",
                 ));
             }
-            Ok(raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&c| f32::from_le_bytes(c))
-                .collect())
+            out.reserve(raw.len() / 4);
+            out.extend(
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| f32::from_le_bytes(c)),
+            );
+            Ok(())
         }
         DType::BF16 => {
             if !raw.len().is_multiple_of(2) {
@@ -597,12 +731,14 @@ pub fn bytes_to_f32_vec(raw: &[u8], dtype: DType) -> Result<Vec<f32>, VerifyErro
                     "unaligned BF16 buffer length",
                 ));
             }
-            Ok(raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| bf16_to_f32(u16::from_le_bytes(c)))
-                .collect())
+            out.reserve(raw.len() / 2);
+            out.extend(
+                raw.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| bf16_to_f32(u16::from_le_bytes(c))),
+            );
+            Ok(())
         }
         DType::F16 => {
             if !raw.len().is_multiple_of(2) {
@@ -613,12 +749,14 @@ pub fn bytes_to_f32_vec(raw: &[u8], dtype: DType) -> Result<Vec<f32>, VerifyErro
                     "unaligned F16 buffer length",
                 ));
             }
-            Ok(raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| f16_to_f32(u16::from_le_bytes(c)))
-                .collect())
+            out.reserve(raw.len() / 2);
+            out.extend(
+                raw.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| f16_to_f32(u16::from_le_bytes(c))),
+            );
+            Ok(())
         }
         other => Err(VerifyError::verify(
             "bytes_to_f32_vec",
@@ -627,6 +765,13 @@ pub fn bytes_to_f32_vec(raw: &[u8], dtype: DType) -> Result<Vec<f32>, VerifyErro
             "unsupported floating-point buffer dtype",
         )),
     }
+}
+
+/// Decodes little-endian `F32`, `BF16`, or `F16` bytes into `Vec<f32>`.
+pub fn bytes_to_f32_vec(raw: &[u8], dtype: DType) -> Result<Vec<f32>, VerifyError> {
+    let mut out = Vec::new();
+    bytes_to_f32_into(raw, dtype, &mut out)?;
+    Ok(out)
 }
 
 pub(crate) fn validate_dispatch_graph_name(

@@ -186,6 +186,7 @@ impl Drop for PageNode {
 // ============================================================================
 
 /// Immutable frozen prefix snapshot shareable across concurrent requests and prefix caches.
+#[must_use]
 #[derive(Clone, Debug)]
 pub struct Checkpoint {
     pub(super) pool_id: u64,
@@ -273,6 +274,7 @@ impl Checkpoint {
 /// Pages `page_table[..shared_pages]` are immutable pages backed by `shared_chain`;
 /// pages `page_table[shared_pages..]` are exclusively owned [`ReservedPage`]s returned to the
 /// `VeriCache` ledger automatically on `Drop` (or explicitly via [`Pool::rollback`]/[`Pool::retire`]).
+#[must_use]
 pub struct Lease {
     pub(super) pool_id: u64,
     pub(super) tokens_per_page: u32,

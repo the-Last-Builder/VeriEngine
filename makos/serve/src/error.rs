@@ -9,6 +9,8 @@ use makos_contract::RejectReason;
 use openai_protocol::common::{ErrorDetail, ErrorResponse};
 
 /// Error surfaced by configuration loading, request validation, or backend execution.
+#[must_use]
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServeError {
     /// Client request violated protocol rules or advertised engine capabilities (HTTP 400).
@@ -70,6 +72,7 @@ impl ServeError {
             RejectReason::InvalidBoundary { .. } => {
                 Self::bad_request(Some("messages"), "invalid_boundary", message)
             }
+            _ => Self::bad_request(None, "request_rejected", message),
         }
     }
 
@@ -142,6 +145,15 @@ impl std::error::Error for ServeError {}
 
 impl IntoResponse for ServeError {
     fn into_response(self) -> Response {
+        match &self {
+            Self::ServiceUnavailable { message } => {
+                tracing::warn!(status = 503, error = %message, "request rejected: service unavailable");
+            }
+            Self::Internal { message } | Self::Config(message) => {
+                tracing::error!(status = 500, error = %message, "internal serve error");
+            }
+            _ => {}
+        }
         (self.status_code(), Json(self.to_error_response())).into_response()
     }
 }

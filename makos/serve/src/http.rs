@@ -8,7 +8,7 @@ mod driver;
 use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -29,13 +29,15 @@ use completions::completions_handler;
 const TENANT_HEADER: &str = "x-makos-tenant";
 
 /// Builds the Axum router exposing `/health`, `/v1/models`, `/v1/completions`, and
-/// `/v1/chat/completions`.
+/// `/v1/chat/completions`, enforcing [`ServeEngine::max_body_bytes`] via [`DefaultBodyLimit`].
 pub fn build_router(engine: ServeEngine) -> Router {
+    let max_body_bytes = engine.max_body_bytes();
     Router::new()
         .route("/health", get(health_handler))
         .route("/v1/models", get(list_models_handler))
         .route("/v1/completions", post(completions_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
+        .layer(DefaultBodyLimit::max(max_body_bytes))
         .with_state(engine)
 }
 

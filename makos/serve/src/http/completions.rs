@@ -18,6 +18,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::bridge::{RequestStream, ServeEngine};
 use crate::error::ServeError;
+use crate::frontend::TextFrontend;
 use crate::parser::StopTracker;
 
 use super::driver::{
@@ -59,7 +60,15 @@ pub(super) async fn completions_handler(
         ));
     }
 
-    let (prompt_tokens, echo_text) = resolve_completion_prompt(&engine, &req.prompt, req.echo)?;
+    let frontend = engine.frontend_arc();
+    let prompt = req.prompt;
+    let echo = req.echo;
+    let (prompt_tokens, echo_text) =
+        tokio::task::spawn_blocking(move || resolve_completion_prompt(&frontend, &prompt, echo))
+            .await
+            .map_err(|err| ServeError::Internal {
+                message: format!("completion tokenization task failed: {err}"),
+            })??;
     let prompt_len = prompt_tokens.len();
     let max_tokens = resolve_max_tokens(
         req.max_tokens,
@@ -102,6 +111,14 @@ pub(super) async fn completions_handler(
             .and_then(|o| o.include_usage)
             .unwrap_or(false),
     };
+    tracing::debug!(
+        request_id = %meta.id,
+        endpoint = "/v1/completions",
+        stream = req.stream,
+        prompt_tokens = prompt_len,
+        max_tokens,
+        "accepted completion request"
+    );
     let stop = StopConfig {
         stop_strings: collect_stop_strings(req.stop.as_ref()),
         stop_ids: collect_stop_ids(
@@ -266,18 +283,18 @@ async fn run_completion_sse(
 }
 
 fn resolve_completion_prompt(
-    engine: &ServeEngine,
+    frontend: &TextFrontend,
     prompt: &CompletionPrompt,
     echo: bool,
 ) -> Result<(Vec<u32>, Option<String>), ServeError> {
     match prompt {
         CompletionPrompt::Text(text) => {
-            let tokens = engine.frontend().encode(text, true)?;
+            let tokens = frontend.encode(text, true)?;
             Ok((tokens, echo.then(|| text.clone())))
         }
         CompletionPrompt::Texts(list) => match list.as_slice() {
             [single] => {
-                let tokens = engine.frontend().encode(single, true)?;
+                let tokens = frontend.encode(single, true)?;
                 Ok((tokens, echo.then(|| single.clone())))
             }
             [] => Err(ServeError::bad_request(
@@ -293,7 +310,7 @@ fn resolve_completion_prompt(
         },
         CompletionPrompt::TokenIds(ids) => {
             let echo_str = if echo {
-                Some(engine.frontend().detokenize(ids, false)?)
+                Some(frontend.detokenize(ids, false)?)
             } else {
                 None
             };
@@ -302,7 +319,7 @@ fn resolve_completion_prompt(
         CompletionPrompt::TokenIdBatches(batches) => match batches.as_slice() {
             [single] => {
                 let echo_str = if echo {
-                    Some(engine.frontend().detokenize(single, false)?)
+                    Some(frontend.detokenize(single, false)?)
                 } else {
                     None
                 };

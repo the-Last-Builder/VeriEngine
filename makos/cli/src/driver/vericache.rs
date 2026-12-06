@@ -140,28 +140,14 @@ impl GpuModelRunner<'_> {
 
                 // Fetch PerSeq blobs into host memory BEFORE promoting KV pages so DRAM
                 // evictions caused by KV hydration cannot evict probed PerSeq chunks.
-                let mut fetched_per_seq: Vec<(String, Vec<u8>)> =
-                    Vec::with_capacity(per_seq_hit_keys.len());
+                let mut fetched_per_seq = Vec::new();
                 let mut effective_hydrate_pages = target_hydrate_pages;
                 if target_hydrate_pages > 0 && !per_seq_hit_keys.is_empty() {
-                    let mut all_fetched = true;
-                    for (state_name, keys) in &per_seq_hit_keys {
-                        if let Some(blob) = session.fetch_per_seq_slot_bytes(state_name, keys)? {
-                            for hit in blob.hits {
-                                match hit.location {
-                                    HitLocation::LocalDram => dram_hits_turn += 1,
-                                    HitLocation::LocalNvme => nvme_hits_turn += 1,
-                                    _ => {}
-                                }
-                            }
-                            fetched_per_seq.push((state_name.clone(), blob.bytes));
-                        } else {
-                            all_fetched = false;
-                            break;
-                        }
-                    }
-                    if !all_fetched {
-                        fetched_per_seq.clear();
+                    if let Some(fetched) = fetch_per_seq_blobs(session, &per_seq_hit_keys)? {
+                        dram_hits_turn += fetched.dram_hits;
+                        nvme_hits_turn += fetched.nvme_hits;
+                        fetched_per_seq = fetched.blobs;
+                    } else {
                         effective_hydrate_pages = 0;
                     }
                 }
@@ -381,15 +367,48 @@ impl GpuModelRunner<'_> {
     }
 }
 
-type SlotKeyGroup = (String, Vec<ObjectKey>);
+pub(crate) type SlotKeyGroup = (String, Vec<ObjectKey>);
 
-struct VeriCacheLayout<'a> {
-    ns: &'a KeyNamespace,
-    tpp: usize,
-    frame_size: usize,
+pub(crate) struct VeriCacheLayout<'a> {
+    pub(crate) ns: &'a KeyNamespace,
+    pub(crate) tpp: usize,
+    pub(crate) frame_size: usize,
 }
 
-fn probe_cached_prefix(
+pub(crate) struct FetchedPerSeqBlobs {
+    pub(crate) blobs: Vec<(String, Vec<u8>)>,
+    pub(crate) dram_hits: usize,
+    pub(crate) nvme_hits: usize,
+}
+
+pub(crate) fn fetch_per_seq_blobs(
+    session: &mut ResidentCacheSession<'_, '_, '_>,
+    per_seq_hit_keys: &[SlotKeyGroup],
+) -> Result<Option<FetchedPerSeqBlobs>, CudaError> {
+    let mut blobs = Vec::with_capacity(per_seq_hit_keys.len());
+    let mut dram_hits = 0usize;
+    let mut nvme_hits = 0usize;
+    for (state_name, keys) in per_seq_hit_keys {
+        let Some(blob) = session.fetch_per_seq_slot_bytes(state_name, keys)? else {
+            return Ok(None);
+        };
+        for hit in blob.hits {
+            match hit.location {
+                HitLocation::LocalDram => dram_hits += 1,
+                HitLocation::LocalNvme => nvme_hits += 1,
+                _ => {}
+            }
+        }
+        blobs.push((state_name.clone(), blob.bytes));
+    }
+    Ok(Some(FetchedPerSeqBlobs {
+        blobs,
+        dram_hits,
+        nvme_hits,
+    }))
+}
+
+pub(crate) fn probe_cached_prefix(
     session: &ResidentCacheSession<'_, '_, '_>,
     resident: &makos_cuda::ResidentResources,
     layout: &VeriCacheLayout<'_>,
@@ -471,7 +490,7 @@ fn probe_cached_prefix(
     Ok((final_pages, final_slot_keys))
 }
 
-fn publish_per_seq_snapshot(
+pub(crate) fn publish_per_seq_snapshot(
     session: &mut ResidentCacheSession<'_, '_, '_>,
     resident: &makos_cuda::ResidentResources,
     layout: &VeriCacheLayout<'_>,

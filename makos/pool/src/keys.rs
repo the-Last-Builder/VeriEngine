@@ -186,6 +186,7 @@ pub fn layout_fingerprint_with_sharding(
 /// Feeding a token sequence all at once or in arbitrary incremental chunks always produces
 /// the exact same 32-byte digest at any prefix length, preventing key divergence between
 /// page-by-page sealing and whole-prompt lookup.
+#[must_use]
 #[derive(Clone, Debug)]
 pub struct PrefixHasher {
     hasher: Sha256,
@@ -224,6 +225,7 @@ impl PrefixHasher {
 
     /// Produces the canonical 32-byte prefix digest at the current position without consuming
     /// the streaming state so subsequent pages can continue extending it.
+    #[must_use]
     pub fn digest(&self) -> [u8; 32] {
         let mut snapshot = self.hasher.clone();
         snapshot.update(self.token_len.to_le_bytes());
@@ -239,11 +241,13 @@ impl PrefixHasher {
 }
 
 /// Computes the canonical prefix digest for a token slice (identical to incremental [`PrefixHasher`]).
+#[must_use]
 pub fn prefix_hash(tokens: &[u32]) -> [u8; 32] {
     PrefixHasher::digest_of(tokens)
 }
 
 /// Tenant and layout namespace preventing key collisions across tenants, models, ranks, or layouts.
+#[must_use]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyNamespace {
     tenant_id: String,

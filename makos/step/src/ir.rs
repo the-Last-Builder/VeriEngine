@@ -34,6 +34,7 @@ impl fmt::Display for ErrorCategory {
 }
 
 /// Structured diagnostic naming the offending object along with expected vs actual values.
+#[must_use]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub category: ErrorCategory,
@@ -154,6 +155,7 @@ impl fmt::Display for Diagnostic {
 impl std::error::Error for Diagnostic {}
 
 /// Collection of all static diagnostics discovered in a single verification pass.
+#[must_use]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifyErrors {
     pub diagnostics: Vec<Diagnostic>,

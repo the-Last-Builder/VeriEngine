@@ -77,6 +77,7 @@ impl ToyModelConfig {
             supports_logit_mask: false,
             max_context_tokens: self.max_context_tokens,
             tool_parser_hint: None,
+            requires_turn_boundaries: true,
         }
     }
 }

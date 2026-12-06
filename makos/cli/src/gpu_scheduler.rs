@@ -4,20 +4,25 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
 use makos_contract::{
     Capabilities, ErrorCategory, FatalEngineError, FinishReason, QueuedRequest, RejectReason,
     RequestId, RequestLedger, Scheduler, SchedulerHandle, SchedulerMetrics, TokenOutput,
     spawn_scheduler_with,
 };
-use makos_cuda::{CudaError, ResidentCacheSession};
-use makos_pool::{ComputeStreamId, Lease, Pool, PoolError};
+use makos_cuda::{CudaError, ResidentCacheSession, ResidentResources};
+use makos_pool::{
+    ComputeStreamId, KeyNamespace, Lease, Pool, PoolError, StateSpec, recommended_frame_size,
+};
 use makos_step::VerifiedStepGraph;
 use makos_verify::{StepTraceWriter, VerifyError, sample_from_logits_with_params};
 
 use crate::ModelRuntimeBundle;
-use crate::driver::{GpuModelRunner, StateRuntimeLayout};
+use crate::driver::{
+    GpuModelRunner, StateRuntimeLayout, VeriCacheLayout, fetch_per_seq_blobs, probe_cached_prefix,
+    publish_per_seq_snapshot,
+};
 
 const DEFAULT_MAX_QUEUE_DEPTH: usize = 256;
 
@@ -91,7 +96,10 @@ struct ScheduledItem {
 struct GpuScheduler<'s, 'b, 'r, 'c, 'v> {
     side: &'s mut GpuModelRunner<'b>,
     session: &'s mut ResidentCacheSession<'r, 'c, 'v>,
+    resident: Arc<ResidentResources>,
     pool: Pool,
+    namespace: KeyNamespace,
+    frame_size: usize,
     compute_stream: ComputeStreamId,
     caps: Capabilities,
     config: GpuSchedulerConfig,
@@ -106,19 +114,24 @@ struct GpuScheduler<'s, 'b, 'r, 'c, 'v> {
 
 impl<'s, 'b, 'r, 'c, 'v> GpuScheduler<'s, 'b, 'r, 'c, 'v> {
     fn cache_enabled(&self) -> bool {
-        self.config.vericache_dram_frames > 0
-            && self.primary_tpp.is_some()
-            && self.side.state_layout.per_seq_states.is_empty()
+        self.config.vericache_dram_frames > 0 && self.primary_tpp.is_some()
     }
 
     fn refresh_metrics(&mut self) {
+        let mut unique_active_pages = BTreeSet::new();
+        let mut active_pages = 0usize;
+        for seq in self.active.values() {
+            let pt = seq.lease.page_table();
+            active_pages = active_pages.saturating_add(pt.len());
+            unique_active_pages.extend(pt.iter().copied());
+        }
+        let stats = self.pool.stats(self.session.ledger_ref());
+        let occupied_pages = stats.total_pages.saturating_sub(stats.free_pages);
+
         self.metrics.queued = self.waiting.len();
         self.metrics.active = self.active.len();
-        self.metrics.active_pages = self
-            .active
-            .values()
-            .map(|seq| seq.lease.page_table().len())
-            .sum();
+        self.metrics.active_pages = active_pages;
+        self.metrics.cached_pages = occupied_pages.saturating_sub(unique_active_pages.len());
     }
 
     fn retire_sequence(&mut self, mut seq: ActiveGpuSeq) -> Result<(), FatalEngineError> {
@@ -143,6 +156,111 @@ impl<'s, 'b, 'r, 'c, 'v> GpuScheduler<'s, 'b, 'r, 'c, 'v> {
             .poll(self.session.ledger())
             .map_err(|err| fatal_cuda(format!("pool.poll failed on retire: {err}")))?;
         Ok(())
+    }
+
+    fn admit_pool_lease(
+        &mut self,
+        req: &QueuedRequest,
+        max_len: usize,
+        cache_eligible: bool,
+    ) -> Result<(Lease, usize), PoolError> {
+        if cache_eligible && let Some(tpp) = self.primary_tpp {
+            // Keep at least 1 trailing prompt token un-hydrated so next-token logits at
+            // `prompt.len() - 1` are always produced by a real forward step.
+            let max_hydratable_pages = req.prompt_tokens.len().saturating_sub(1) / tpp;
+            let has_per_seq = !self.side.state_layout.per_seq_states.is_empty();
+            let mut fetched_per_seq: Vec<(String, Vec<u8>)> = Vec::new();
+            let mut effective_hydrate_pages = max_hydratable_pages;
+
+            if has_per_seq && max_hydratable_pages > 0 {
+                let layout = VeriCacheLayout {
+                    ns: &self.namespace,
+                    tpp,
+                    frame_size: self.frame_size,
+                };
+                let (target_pages, per_seq_keys) = probe_cached_prefix(
+                    self.session,
+                    &self.resident,
+                    &layout,
+                    &self.side.state_layout.per_seq_states,
+                    &req.prompt_tokens,
+                    max_hydratable_pages,
+                )
+                .map_err(|err| PoolError::CacheBridge {
+                    detail: err.to_string(),
+                })?;
+                effective_hydrate_pages = target_pages;
+                if target_pages > 0 && !per_seq_keys.is_empty() {
+                    match fetch_per_seq_blobs(self.session, &per_seq_keys) {
+                        Ok(Some(fetched)) => fetched_per_seq = fetched.blobs,
+                        Ok(None) => effective_hydrate_pages = 0,
+                        Err(err) => {
+                            return Err(PoolError::CacheBridge {
+                                detail: format!("PerSeq VeriCache hydration fetch failed: {err}"),
+                            });
+                        }
+                    }
+                }
+            }
+
+            let max_hydrate_tokens = effective_hydrate_pages * tpp;
+            let hyd = self.pool.hydrate_from_ledger(
+                self.session.ledger(),
+                None,
+                &req.prompt_tokens,
+                max_hydrate_tokens,
+                max_len,
+                Some(self.compute_stream),
+            )?;
+            // On hybrid models, PerSeq state is valid only at the exact token boundary it was
+            // captured for; fall back to fresh prefill if KV hydration came up short.
+            let hyd = if !fetched_per_seq.is_empty() && hyd.hydrated_tokens != max_hydrate_tokens {
+                fetched_per_seq.clear();
+                drop(hyd);
+                let _ = self.pool.poll(self.session.ledger())?;
+                self.pool.hydrate_from_ledger(
+                    self.session.ledger(),
+                    None,
+                    &req.prompt_tokens,
+                    0,
+                    max_len,
+                    Some(self.compute_stream),
+                )?
+            } else {
+                hyd
+            };
+
+            let mut lease = hyd.lease;
+            lease.set_in_flight_stream(Some(self.compute_stream));
+            self.side
+                .engine
+                .apply_copy_plan_async(&hyd.copy_plan)
+                .map_err(|err| PoolError::CacheBridge {
+                    detail: err.to_string(),
+                })?;
+            if hyd.hydrated_tokens > 0
+                && !fetched_per_seq.is_empty()
+                && let Some(dst_slot) = lease.slot_id()
+            {
+                for (state_name, bytes) in &fetched_per_seq {
+                    self.session
+                        .write_per_seq_slot_bytes(state_name, dst_slot, bytes)
+                        .map_err(|err| PoolError::CacheBridge {
+                            detail: err.to_string(),
+                        })?;
+                }
+            }
+            Ok((lease, hyd.hydrated_tokens))
+        } else {
+            let (lease, plan) = self.pool.lease(self.session.ledger(), max_len)?;
+            self.side
+                .engine
+                .apply_copy_plan_async(&plan)
+                .map_err(|err| PoolError::CacheBridge {
+                    detail: err.to_string(),
+                })?;
+            Ok((lease, 0))
+        }
     }
 
     fn try_admit_request(
@@ -173,42 +291,7 @@ impl<'s, 'b, 'r, 'c, 'v> GpuScheduler<'s, 'b, 'r, 'c, 'v> {
             .poll(self.session.ledger())
             .map_err(|err| fatal_cuda(format!("pool.poll failed before admit: {err}")))?;
 
-        let admit_res: Result<(Lease, usize), PoolError> =
-            if cache_eligible && let Some(tpp) = self.primary_tpp {
-                // Keep at least 1 trailing prompt token un-hydrated so next-token logits at
-                // `prompt.len() - 1` are always produced by a real forward step.
-                let max_hydrate_tokens = (req.prompt_tokens.len().saturating_sub(1) / tpp) * tpp;
-                match self.pool.hydrate_from_ledger(
-                    self.session.ledger(),
-                    None,
-                    &req.prompt_tokens,
-                    max_hydrate_tokens,
-                    max_len,
-                    Some(self.compute_stream),
-                ) {
-                    Ok(hyd) => {
-                        let mut lease = hyd.lease;
-                        lease.set_in_flight_stream(Some(self.compute_stream));
-                        match self.side.engine.apply_copy_plan_async(&hyd.copy_plan) {
-                            Ok(()) => Ok((lease, hyd.hydrated_tokens)),
-                            Err(err) => Err(PoolError::CacheBridge {
-                                detail: err.to_string(),
-                            }),
-                        }
-                    }
-                    Err(err) => Err(err),
-                }
-            } else {
-                match self.pool.lease(self.session.ledger(), max_len) {
-                    Ok((lease, plan)) => match self.side.engine.apply_copy_plan_async(&plan) {
-                        Ok(()) => Ok((lease, 0)),
-                        Err(err) => Err(PoolError::CacheBridge {
-                            detail: err.to_string(),
-                        }),
-                    },
-                    Err(err) => Err(err),
-                }
-            };
+        let admit_res = self.admit_pool_lease(&req, max_len, cache_eligible);
 
         match admit_res {
             Ok((lease, hydrated_tokens)) => {
@@ -376,7 +459,18 @@ impl Scheduler for GpuScheduler<'_, '_, '_, '_, '_> {
                 if remaining_prompt == 0 {
                     continue;
                 }
-                let take = remaining_prompt.min(remaining_tokens);
+                let mut take = remaining_prompt.min(remaining_tokens);
+                if seq.cache_eligible
+                    && !self.side.state_layout.per_seq_states.is_empty()
+                    && let Some(tpp) = self.primary_tpp
+                {
+                    let full_prompt_tokens = (seq.req.prompt_tokens.len() / tpp) * tpp;
+                    if cursor < full_prompt_tokens
+                        && full_prompt_tokens < seq.req.prompt_tokens.len()
+                    {
+                        take = take.min(full_prompt_tokens - cursor);
+                    }
+                }
                 let end = cursor + take;
                 scheduled.push(ScheduledItem {
                     id,
@@ -421,9 +515,10 @@ impl Scheduler for GpuScheduler<'_, '_, '_, '_, '_> {
                 .map_err(|err| FatalEngineError::new(err.category, err.to_string()))?;
         }
 
+        let has_per_seq = !self.side.state_layout.per_seq_states.is_empty();
         let logits_rows = self
             .side
-            .exec_batch_logits(&batch)
+            .exec_batch_logits_slices(&batch)
             .map_err(|err| FatalEngineError::new(err.category, err.to_string()))?;
 
         if logits_rows.len() != scheduled.len() {
@@ -436,6 +531,7 @@ impl Scheduler for GpuScheduler<'_, '_, '_, '_, '_> {
 
         // 6. Advance leases, seal full pages, sample tokens, and retire completed sequences.
         let mut finished_ids: Vec<RequestId> = Vec::new();
+        let mut per_seq_snaps: Vec<(u32, Vec<u32>)> = Vec::new();
         for (item, logits) in scheduled.into_iter().zip(logits_rows) {
             let Some(seq) = self.active.get_mut(&item.id) else {
                 continue;
@@ -454,6 +550,14 @@ impl Scheduler for GpuScheduler<'_, '_, '_, '_, '_> {
                         Some(self.compute_stream),
                     )
                     .map_err(|err| fatal_cuda(format!("seal_full_pages failed: {err}")))?;
+                if has_per_seq
+                    && let Some(tpp) = self.primary_tpp
+                    && !seq.filled_tokens.is_empty()
+                    && seq.filled_tokens.len().is_multiple_of(tpp)
+                    && let Some(slot_id) = seq.lease.slot_id()
+                {
+                    per_seq_snaps.push((slot_id, seq.filled_tokens.clone()));
+                }
             }
 
             if !item.produces_output {
@@ -464,7 +568,7 @@ impl Scheduler for GpuScheduler<'_, '_, '_, '_, '_> {
             }
 
             let next_tok = sample_from_logits_with_params(
-                &logits,
+                logits,
                 seq.req.sampling.temperature,
                 seq.req.sampling.top_p,
                 seq.req.sampling.top_k,
@@ -504,6 +608,31 @@ impl Scheduler for GpuScheduler<'_, '_, '_, '_, '_> {
             }
         }
 
+        if !per_seq_snaps.is_empty()
+            && let Some(tpp) = self.primary_tpp
+        {
+            self.side
+                .engine
+                .synchronize_compute()
+                .map_err(|err| fatal_cuda(err.to_string()))?;
+            let layout = VeriCacheLayout {
+                ns: &self.namespace,
+                tpp,
+                frame_size: self.frame_size,
+            };
+            for (slot_id, tokens) in &per_seq_snaps {
+                publish_per_seq_snapshot(
+                    self.session,
+                    &self.resident,
+                    &layout,
+                    &self.side.state_layout.per_seq_states,
+                    *slot_id,
+                    tokens,
+                )
+                .map_err(|err| fatal_cuda(format!("PerSeq VeriCache snapshot failed: {err}")))?;
+            }
+        }
+
         for id in finished_ids {
             if let Some(seq) = self.active.remove(&id) {
                 self.retire_sequence(seq)?;
@@ -534,6 +663,14 @@ pub fn spawn_gpu_scheduler(
     if config.supports_sampling {
         caps.supports_sampling = true;
     }
+    if bundle
+        .package
+        .state_specs()
+        .iter()
+        .any(|spec| matches!(spec, StateSpec::PerSeq { .. }))
+    {
+        caps.requires_turn_boundaries = true;
+    }
 
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), VerifyError>>(1);
     let worker_caps = caps.clone();
@@ -548,7 +685,14 @@ pub fn spawn_gpu_scheduler(
         };
 
         let primary_tpp = side.state_layout.primary_tpp;
-        let (pool, _) = match side.state_layout.build_pool(
+        let frame_size = match recommended_frame_size(&side.state_layout.specs) {
+            Ok(sz) => sz,
+            Err(err) => {
+                let _ = ready_tx.send(Err(crate::driver::map_pool_err(err)));
+                return;
+            }
+        };
+        let (pool, namespace) = match side.state_layout.build_pool(
             bundle.kv_pool_pages,
             bundle.per_seq_slots,
             &bundle.layout_tag,
@@ -592,6 +736,8 @@ pub fn spawn_gpu_scheduler(
         let mut runner_slot = Some(runner);
         let mut trace_slot = trace_writer;
         let mut pool_slot = Some(pool);
+        let mut ns_slot = Some(namespace);
+        let resident_for_sched = Arc::clone(&resident);
 
         let session_res = resident.with_cache_session(cache_cfg, |session| {
             let compute_stream = session.register_engine_compute_stream(&side.engine)?;
@@ -600,6 +746,14 @@ pub fn spawn_gpu_scheduler(
                     "spawn_gpu_scheduler",
                     "single pool initialization",
                     "missing pool",
+                    "internal initialization error",
+                ));
+            };
+            let Some(namespace) = ns_slot.take() else {
+                return Err(CudaError::caller_api(
+                    "spawn_gpu_scheduler",
+                    "single namespace initialization",
+                    "missing namespace",
                     "internal initialization error",
                 ));
             };
@@ -615,7 +769,10 @@ pub fn spawn_gpu_scheduler(
             let scheduler = GpuScheduler {
                 side: &mut side,
                 session,
+                resident: Arc::clone(&resident_for_sched),
                 pool,
+                namespace,
+                frame_size,
                 compute_stream,
                 caps: worker_caps,
                 config,
