@@ -93,7 +93,7 @@ pub struct Engine {
     // Field drop order is critical: `profile` (syncing compute lanes, destroying graphs, streams,
     // and unloading modules) MUST drop strictly BEFORE `resident` (which unmaps VMM state pools
     // and frees resident weights).
-    profile: LoadedGraph,
+    loaded: LoadedGraph,
     resident: Arc<ResidentResources>,
     derive_sources: DeriveSourceMap,
     derive_liveness: DeriveLivenessMap,
@@ -127,7 +127,7 @@ impl Engine {
             tensors,
             &effective_ranks,
         )?);
-        let mut profile = LoadedGraph::compile(
+        let mut loaded = LoadedGraph::compile(
             1,
             Arc::clone(&ctx),
             &verified,
@@ -137,12 +137,12 @@ impl Engine {
 
         let graph = verified.graph();
         let (derive_sources, derive_liveness) = extract_derive_metadata(graph)?;
-        let zero_vars = vec![0u64; profile.var_names.len()];
+        let zero_vars = vec![0u64; loaded.var_names.len()];
 
         let (freed_derive_sources, peak_live_derive_source_bytes) = run_derive_programs(
             &ctx,
             &resident,
-            &mut profile,
+            &mut loaded,
             &derive_sources,
             &derive_liveness,
             tensors,
@@ -152,17 +152,17 @@ impl Engine {
 
         // Execute load-time `Once` initialization programs.
         let empty_sources = BTreeMap::new();
-        for prog_idx in 0..profile.programs.len() {
-            if !matches!(profile.programs[prog_idx].kind, ProgramKind::Once) {
+        for prog_idx in 0..loaded.programs.len() {
+            if !matches!(loaded.programs[prog_idx].kind, ProgramKind::Once) {
                 continue;
             }
-            profile.pre_resolve_gemms_for_program(prog_idx, &zero_vars)?;
-            profile.emit_program_calls(prog_idx, &zero_vars, &empty_sources)?;
-            profile.lanes[0].synchronize()?;
+            loaded.pre_resolve_gemms_for_program(prog_idx, &zero_vars)?;
+            loaded.emit_program_calls(prog_idx, &zero_vars, &empty_sources)?;
+            loaded.lanes[0].synchronize()?;
         }
 
         Ok(Self {
-            profile,
+            loaded,
             resident,
             derive_sources,
             derive_liveness,
@@ -178,7 +178,7 @@ impl Engine {
     /// state pool contents).
     ///
     /// Atomic on failure: if `new_verified` fails compatibility, SHA-256, SM, or ABI checks,
-    /// the previously active profile remains completely intact.
+    /// the previously active graph remains completely intact.
     pub fn swap_graph(
         &mut self,
         new_verified: VerifiedStepGraph,
@@ -186,7 +186,7 @@ impl Engine {
     ) -> Result<(), CudaError> {
         self.resident.verify_swap_graph_compatible(&new_verified)?;
         let new_gen = self.next_generation;
-        let new_profile = LoadedGraph::compile(
+        let new_loaded = LoadedGraph::compile(
             new_gen,
             Arc::clone(self.resident.context()),
             &new_verified,
@@ -195,10 +195,10 @@ impl Engine {
         )?;
         // Synchronize EVERY active compute lane before dropping the previous profile so no
         // secondary lane can still reference unloaded modules or freed scratch buffers.
-        for lane in &self.profile.lanes {
+        for lane in &self.loaded.lanes {
             lane.synchronize()?;
         }
-        self.profile = new_profile;
+        self.loaded = new_loaded;
         self.next_generation = new_gen.saturating_add(1);
         Ok(())
     }
@@ -213,18 +213,18 @@ impl Engine {
         ranks: &RankAssignment,
     ) -> Result<(), CudaError> {
         let effective_ranks = ranks.for_topology(self.resident.topology())?;
-        for lane in &self.profile.lanes {
+        for lane in &self.loaded.lanes {
             lane.synchronize()?;
         }
         self.resident
             .refresh_bound_weights_internal(tensors, &effective_ranks)?;
-        let zero_vars = vec![0u64; self.profile.var_names.len()];
+        let zero_vars = vec![0u64; self.loaded.var_names.len()];
         if self.resident.has_derive_programs() {
             let ctx = Arc::clone(self.resident.context());
             let (freed, peak) = run_derive_programs(
                 &ctx,
                 &self.resident,
-                &mut self.profile,
+                &mut self.loaded,
                 &self.derive_sources,
                 &self.derive_liveness,
                 tensors,
@@ -236,15 +236,15 @@ impl Engine {
         }
         if self.resident.has_weight_dependent_once() {
             let empty_sources = BTreeMap::new();
-            for prog_idx in 0..self.profile.programs.len() {
-                if !self.profile.programs[prog_idx].weight_dependent_once {
+            for prog_idx in 0..self.loaded.programs.len() {
+                if !self.loaded.programs[prog_idx].weight_dependent_once {
                     continue;
                 }
-                self.profile
+                self.loaded
                     .pre_resolve_gemms_for_program(prog_idx, &zero_vars)?;
-                self.profile
+                self.loaded
                     .emit_program_calls(prog_idx, &zero_vars, &empty_sources)?;
-                self.profile.lanes[0].synchronize()?;
+                self.loaded.lanes[0].synchronize()?;
             }
         }
         Ok(())
@@ -257,7 +257,7 @@ impl Engine {
 
     /// Borrows the verified [`StepGraph`] metadata for the currently loaded profile.
     pub fn active_graph(&self) -> &StepGraph {
-        &self.profile.graph
+        &self.loaded.graph
     }
 
     /// Clones a shared `Arc<ResidentResources>` handle so callers can overlap dedicated
@@ -271,20 +271,20 @@ impl Engine {
     /// or verification boundaries. Hot-path step execution must continue using the split
     /// [`Engine::enqueue`] / [`Engine::synchronize`] contract.
     pub fn synchronize_compute(&self) -> Result<(), CudaError> {
-        self.profile.lanes[0].synchronize()
+        self.loaded.lanes[0].synchronize()
     }
 
     /// Returns the raw `CUstream` handle (cast to `usize`) of the primary compute stream (`lane 0`)
     /// for registration via [`crate::ResidentCacheSession::register_engine_compute_stream`].
     pub(crate) fn primary_compute_stream_raw(&self) -> usize {
-        self.profile.lanes[0].raw() as usize
+        self.loaded.lanes[0].raw() as usize
     }
 
     /// Executes a [`makos_pool::CopyPlan`] asynchronously on the dedicated transfer stream with a
     /// non-blocking bidirectional CUDA event fence against `lane 0` (zero host stream sync).
     pub fn apply_copy_plan_async(&self, plan: &makos_pool::CopyPlan) -> Result<(), CudaError> {
         self.resident
-            .apply_copy_plan_async(plan, &self.profile.lanes[0])
+            .apply_copy_plan_async(plan, &self.loaded.lanes[0])
     }
 
     /// Number of temporary `Source` buffers freed immediately after `Derive` at load time.
@@ -307,47 +307,47 @@ impl Engine {
         self.eager_mode
     }
 
-    /// Number of captured CUDA Graph shape buckets currently cached in the active profile.
+    /// Number of captured CUDA Graph shape buckets currently cached in the active graph.
     pub fn captured_graph_count(&self) -> usize {
-        self.profile.graphs.len()
+        self.loaded.graphs.len()
     }
 
     /// Resolves a `Step` program name to a flat [`ProgramHandle`] (call once after load / `swap_graph`).
     pub fn program_handle(&self, name: &str) -> Result<ProgramHandle, CudaError> {
-        let &index = self.profile.program_index_map.get(name).ok_or_else(|| {
+        let &index = self.loaded.program_index_map.get(name).ok_or_else(|| {
             CudaError::caller_api(
                 format!("program_handle({name})"),
                 "declared Step program name",
                 name,
-                "program not found in active profile",
+                "program not found in active graph",
             )
         })?;
-        if !matches!(self.profile.programs[index].kind, ProgramKind::Step { .. }) {
+        if !matches!(self.loaded.programs[index].kind, ProgramKind::Step { .. }) {
             return Err(CudaError::caller_api(
                 format!("program_handle({name})"),
                 "ProgramKind::Step",
-                format!("{:?}", self.profile.programs[index].kind),
+                format!("{:?}", self.loaded.programs[index].kind),
                 "only Step programs can be enqueued at runtime",
             ));
         }
         Ok(ProgramHandle {
-            graph_gen: self.profile.generation,
+            graph_gen: self.loaded.generation,
             index,
         })
     }
 
-    /// Resolves a profile-owned Input/Output/InOut buffer name to a flat [`BufferHandle`].
+    /// Resolves a graph-owned Input/Output/InOut buffer name to a flat [`BufferHandle`].
     pub fn buffer_handle(&self, name: &str) -> Result<BufferHandle, CudaError> {
-        let &index = self.profile.buffer_index_map.get(name).ok_or_else(|| {
+        let &index = self.loaded.buffer_index_map.get(name).ok_or_else(|| {
             CudaError::caller_api(
                 format!("buffer_handle({name})"),
                 "declared Input/Output/InOut buffer name",
                 name,
-                "buffer not found in active profile",
+                "buffer not found in active graph",
             )
         })?;
         Ok(BufferHandle {
-            graph_gen: self.profile.generation,
+            graph_gen: self.loaded.generation,
             index,
         })
     }
@@ -355,22 +355,22 @@ impl Engine {
     /// Resolves a declared dynamic variable name to a flat [`VarHandle`] for zero-string-lookup
     /// hot-path submission via [`Engine::enqueue_handles`].
     pub fn var_handle(&self, name: &str) -> Result<VarHandle, CudaError> {
-        let &index = self.profile.var_index_map.get(name).ok_or_else(|| {
+        let &index = self.loaded.var_index_map.get(name).ok_or_else(|| {
             CudaError::caller_api(
                 format!("var_handle({name})"),
                 "declared StepGraph var name",
                 name,
-                "variable not found in active profile",
+                "variable not found in active graph",
             )
         })?;
         Ok(VarHandle {
-            graph_gen: self.profile.generation,
+            graph_gen: self.loaded.generation,
             index,
         })
     }
 
     /// Asynchronously uploads host input bytes into an `Input` or `InOut` buffer by flat
-    /// [`BufferHandle`] via the profile's double-buffered pinned host staging ring, strictly
+    /// [`BufferHandle`] via the loaded graph's double-buffered pinned host staging ring, strictly
     /// stream-ordered ahead of the next [`Engine::enqueue`] with **zero host-GPU stream sync**.
     pub fn stage_input_handle(
         &mut self,
@@ -399,13 +399,12 @@ impl Engine {
         if bytes.is_empty() {
             return Ok(());
         }
-        let ctx = Arc::clone(&self.profile.ctx);
-        if self.profile.input_staging.is_none() {
-            self.profile.input_staging =
-                Some(InputStagingRing::new(Arc::clone(&ctx), bytes.len())?);
+        let ctx = Arc::clone(&self.loaded.ctx);
+        if self.loaded.input_staging.is_none() {
+            self.loaded.input_staging = Some(InputStagingRing::new(Arc::clone(&ctx), bytes.len())?);
         }
-        let stream = &self.profile.lanes[0];
-        if let Some(ref mut ring) = self.profile.input_staging {
+        let stream = &self.loaded.lanes[0];
+        if let Some(ref mut ring) = self.loaded.input_staging {
             ring.stage_copy(&ctx, dst_ptr, bytes, stream)?;
         }
         Ok(())
@@ -433,7 +432,7 @@ impl Engine {
         }
         entry
             .buffer
-            .copy_from_host_on_stream(0, bytes, &self.profile.lanes[0])
+            .copy_from_host_on_stream(0, bytes, &self.loaded.lanes[0])
     }
 
     /// Copies host input bytes into an `Input` or `InOut` buffer by name.
@@ -460,7 +459,7 @@ impl Engine {
         }
         entry
             .buffer
-            .copy_to_host_on_stream(0, dst, &self.profile.lanes[0])
+            .copy_to_host_on_stream(0, dst, &self.loaded.lanes[0])
     }
 
     /// Reads device bytes back from an `Output` or `InOut` buffer by name.
@@ -476,12 +475,12 @@ impl Engine {
         program: ProgramHandle,
         vars: &[(VarHandle, u64)],
     ) -> Result<PendingStep, CudaError> {
-        if program.graph_gen != self.profile.generation {
+        if program.graph_gen != self.loaded.generation {
             return Err(CudaError::caller_api(
                 "Engine::enqueue_handles",
                 format!(
-                    "ProgramHandle from active profile gen {}",
-                    self.profile.generation
+                    "ProgramHandle from active graph gen {}",
+                    self.loaded.generation
                 ),
                 format!("stale handle from gen {}", program.graph_gen),
                 "stale ProgramHandle used after swap_graph",
@@ -501,12 +500,12 @@ impl Engine {
         program: ProgramHandle,
         vars: &BTreeMap<String, u64>,
     ) -> Result<PendingStep, CudaError> {
-        if program.graph_gen != self.profile.generation {
+        if program.graph_gen != self.loaded.generation {
             return Err(CudaError::caller_api(
                 "Engine::enqueue",
                 format!(
-                    "ProgramHandle from active profile gen {}",
-                    self.profile.generation
+                    "ProgramHandle from active graph gen {}",
+                    self.loaded.generation
                 ),
                 format!("stale handle from gen {}", program.graph_gen),
                 "stale ProgramHandle used after swap_graph",
@@ -526,21 +525,21 @@ impl Engine {
         let (event_slot, in_use) = self.acquire_step_event_slot()?;
 
         let launch_res: Result<(), CudaError> = (|| {
-            let prog_graph_capture = self.profile.programs[prog_idx].graph_capture;
+            let prog_graph_capture = self.loaded.programs[prog_idx].graph_capture;
             let use_graph = !self.eager_mode && prog_graph_capture;
 
-            self.profile
+            self.loaded
                 .pre_resolve_gemms_for_program(prog_idx, var_vals)?;
 
             // Seal any asynchronously staged inputs on `lanes[0]` BEFORE kernel/graph launch so the
             // staging slot's completion event fires as soon as H2D DMA finishes (never waiting on compute).
-            if let Some(ref mut ring) = self.profile.input_staging {
-                ring.seal_step_uploads(&self.profile.lanes[0])?;
+            if let Some(ref mut ring) = self.loaded.input_staging {
+                ring.seal_step_uploads(&self.loaded.lanes[0])?;
             }
 
             let empty_sources = BTreeMap::new();
             if use_graph {
-                let bucket_vars: Vec<u64> = self.profile.programs[prog_idx]
+                let bucket_vars: Vec<u64> = self.loaded.programs[prog_idx]
                     .used_var_indices
                     .iter()
                     .map(|&idx| var_vals[idx])
@@ -550,27 +549,27 @@ impl Engine {
                     var_values: bucket_vars,
                 };
 
-                if !self.profile.graphs.contains_key(&key) {
+                if !self.loaded.graphs.contains_key(&key) {
                     let captured = self.capture_graph_bucket(prog_idx, var_vals, &empty_sources)?;
-                    self.profile.graphs.insert(key.clone(), captured);
+                    self.loaded.graphs.insert(key.clone(), captured);
                 }
 
-                let exec = self.profile.graphs[&key].exec;
-                self.profile.ctx.bind_current()?;
-                // SAFETY: `exec` is a valid instantiated `CUgraphExec` owned by `self.profile.graphs`
-                // and `self.profile.lanes[0]` is a live stream on `self.profile.ctx`.
+                let exec = self.loaded.graphs[&key].exec;
+                self.loaded.ctx.bind_current()?;
+                // SAFETY: `exec` is a valid instantiated `CUgraphExec` owned by `self.loaded.graphs`
+                // and `self.loaded.lanes[0]` is a live stream on `self.loaded.ctx`.
                 let rc = unsafe {
-                    (self.profile.ctx.driver().cuGraphLaunch)(exec, self.profile.lanes[0].raw())
+                    (self.loaded.ctx.driver().cuGraphLaunch)(exec, self.loaded.lanes[0].raw())
                 };
-                self.profile.ctx.driver().check(rc, "cuGraphLaunch")?;
+                self.loaded.ctx.driver().check(rc, "cuGraphLaunch")?;
             } else {
-                self.profile
+                self.loaded
                     .emit_program_calls(prog_idx, var_vals, &empty_sources)?;
             }
 
-            self.profile.step_events[event_slot]
+            self.loaded.step_events[event_slot]
                 .0
-                .record(&self.profile.lanes[0])
+                .record(&self.loaded.lanes[0])
         })();
 
         if let Err(err) = launch_res {
@@ -579,14 +578,14 @@ impl Engine {
         }
 
         Ok(PendingStep {
-            graph_gen: self.profile.generation,
+            graph_gen: self.loaded.generation,
             event_slot,
             in_use,
         })
     }
 
     fn acquire_step_event_slot(&mut self) -> Result<(usize, Arc<AtomicBool>), CudaError> {
-        for (idx, (_, flag)) in self.profile.step_events.iter().enumerate() {
+        for (idx, (_, flag)) in self.loaded.step_events.iter().enumerate() {
             if flag
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
@@ -594,35 +593,35 @@ impl Engine {
                 return Ok((idx, Arc::clone(flag)));
             }
         }
-        if self.profile.step_events.len() >= MAX_STEP_EVENTS {
+        if self.loaded.step_events.len() >= MAX_STEP_EVENTS {
             return Err(CudaError::caller_api(
                 "Engine::enqueue",
                 format!("< {MAX_STEP_EVENTS} simultaneously live PendingStep handles"),
-                self.profile.step_events.len().to_string(),
+                self.loaded.step_events.len().to_string(),
                 "too many unsynchronized PendingStep handles in flight",
             ));
         }
-        let ev = CudaEvent::new(Arc::clone(&self.profile.ctx))?;
+        let ev = CudaEvent::new(Arc::clone(&self.loaded.ctx))?;
         let flag = Arc::new(AtomicBool::new(true));
-        let idx = self.profile.step_events.len();
-        self.profile.step_events.push((ev, Arc::clone(&flag)));
+        let idx = self.loaded.step_events.len();
+        self.loaded.step_events.push((ev, Arc::clone(&flag)));
         Ok((idx, flag))
     }
 
     /// Waits for a previously enqueued [`PendingStep`] to complete on the GPU.
     pub fn synchronize(&self, pending: PendingStep) -> Result<(), CudaError> {
-        if pending.graph_gen != self.profile.generation {
+        if pending.graph_gen != self.loaded.generation {
             return Err(CudaError::caller_api(
                 "Engine::synchronize",
                 format!(
-                    "PendingStep from active profile gen {}",
-                    self.profile.generation
+                    "PendingStep from active graph gen {}",
+                    self.loaded.generation
                 ),
                 format!("stale handle from gen {}", pending.graph_gen),
                 "stale PendingStep used after swap_graph",
             ));
         }
-        self.profile.step_events[pending.event_slot].0.synchronize()
+        self.loaded.step_events[pending.event_slot].0.synchronize()
     }
 
     /// Executes a contiguous call sub-range `call_range` (`start..end`) of `program` eagerly
@@ -634,18 +633,18 @@ impl Engine {
         vars: &BTreeMap<String, u64>,
         call_range: Range<usize>,
     ) -> Result<(), CudaError> {
-        if program.graph_gen != self.profile.generation {
+        if program.graph_gen != self.loaded.generation {
             return Err(CudaError::caller_api(
                 "Engine::run_call_range_eager",
                 format!(
-                    "ProgramHandle from active profile gen {}",
-                    self.profile.generation
+                    "ProgramHandle from active graph gen {}",
+                    self.loaded.generation
                 ),
                 format!("stale handle from gen {}", program.graph_gen),
                 "stale ProgramHandle used after swap_graph",
             ));
         }
-        let total_calls = self.profile.programs[program.index].calls.len();
+        let total_calls = self.loaded.programs[program.index].calls.len();
         if call_range.start > call_range.end || call_range.end > total_calls {
             return Err(CudaError::caller_api(
                 "Engine::run_call_range_eager.call_range",
@@ -658,26 +657,26 @@ impl Engine {
         if call_range.is_empty() {
             return Ok(());
         }
-        self.profile
+        self.loaded
             .pre_resolve_gemms_for_range(program.index, &var_vals, call_range.clone())?;
-        if let Some(ref mut ring) = self.profile.input_staging {
-            ring.seal_step_uploads(&self.profile.lanes[0])?;
+        if let Some(ref mut ring) = self.loaded.input_staging {
+            ring.seal_step_uploads(&self.loaded.lanes[0])?;
         }
         let empty_sources = BTreeMap::new();
-        self.profile.emit_program_call_range(
+        self.loaded.emit_program_call_range(
             program.index,
             &var_vals,
             &empty_sources,
             call_range,
         )?;
-        self.profile.lanes[0].synchronize()
+        self.loaded.lanes[0].synchronize()
     }
 
     /// Returns allocated device capacity in bytes for a mutable profile buffer (`Input`, `Output`,
     /// `InOut`, `Workspace`) or resident `Carry` buffer.
     pub fn buffer_size_bytes(&self, name: &str) -> Result<usize, CudaError> {
-        if let Some(&idx) = self.profile.buffer_index_map.get(name) {
-            return Ok(self.profile.profile_buffers[idx].buffer.size_bytes());
+        if let Some(&idx) = self.loaded.buffer_index_map.get(name) {
+            return Ok(self.loaded.profile_buffers[idx].buffer.size_bytes());
         }
         if let Some(carry) = self.resident.carry_buffer(name) {
             return Ok(carry.size_bytes());
@@ -686,7 +685,7 @@ impl Engine {
             format!("buffer_size_bytes({name})"),
             "declared mutable buffer (Input/Output/InOut/Workspace/Carry)",
             name,
-            "buffer not found in active profile or resident carry set",
+            "buffer not found in active graph or resident carry set",
         ))
     }
 
@@ -698,8 +697,8 @@ impl Engine {
         byte_offset: usize,
         dst: &mut [u8],
     ) -> Result<(), CudaError> {
-        if let Some(&idx) = self.profile.buffer_index_map.get(name) {
-            let entry = &self.profile.profile_buffers[idx];
+        if let Some(&idx) = self.loaded.buffer_index_map.get(name) {
+            let entry = &self.loaded.profile_buffers[idx];
             if matches!(entry.kind, BufferKind::Peer { .. }) {
                 return Err(CudaError::caller_api(
                     format!("buffers.{name}"),
@@ -710,21 +709,21 @@ impl Engine {
             }
             return entry
                 .buffer
-                .copy_to_host_on_stream(byte_offset, dst, &self.profile.lanes[0]);
+                .copy_to_host_on_stream(byte_offset, dst, &self.loaded.lanes[0]);
         }
         if let Some(carry) = self.resident.carry_buffer(name) {
-            return carry.copy_to_host_on_stream(byte_offset, dst, &self.profile.lanes[0]);
+            return carry.copy_to_host_on_stream(byte_offset, dst, &self.loaded.lanes[0]);
         }
         if let Some(weight) = self.resident.weight(name) {
             return weight
                 .buffer
-                .copy_to_host_on_stream(byte_offset, dst, &self.profile.lanes[0]);
+                .copy_to_host_on_stream(byte_offset, dst, &self.loaded.lanes[0]);
         }
         Err(CudaError::caller_api(
             format!("read_buffer_debug({name})"),
             "declared Input/Output/InOut/Workspace/Carry/Weight buffer",
             name,
-            "buffer not found in active profile or resident set",
+            "buffer not found in active graph or resident set",
         ))
     }
 
@@ -737,8 +736,8 @@ impl Engine {
         byte_offset: usize,
         src: &[u8],
     ) -> Result<(), CudaError> {
-        if let Some(&idx) = self.profile.buffer_index_map.get(name) {
-            let entry = &self.profile.profile_buffers[idx];
+        if let Some(&idx) = self.loaded.buffer_index_map.get(name) {
+            let entry = &self.loaded.profile_buffers[idx];
             if matches!(entry.kind, BufferKind::Peer { .. }) {
                 return Err(CudaError::caller_api(
                     format!("buffers.{name}"),
@@ -749,10 +748,10 @@ impl Engine {
             }
             return entry
                 .buffer
-                .copy_from_host_on_stream(byte_offset, src, &self.profile.lanes[0]);
+                .copy_from_host_on_stream(byte_offset, src, &self.loaded.lanes[0]);
         }
         if let Some(carry) = self.resident.carry_buffer(name) {
-            return carry.copy_from_host_on_stream(byte_offset, src, &self.profile.lanes[0]);
+            return carry.copy_from_host_on_stream(byte_offset, src, &self.loaded.lanes[0]);
         }
         if self.resident.weight(name).is_some() {
             return Err(CudaError::caller_api(
@@ -766,22 +765,22 @@ impl Engine {
             format!("write_buffer_debug({name})"),
             "declared Input/Output/InOut/Workspace/Carry buffer",
             name,
-            "buffer not found in active profile or resident carry set",
+            "buffer not found in active graph or resident carry set",
         ))
     }
 
-    /// Zero-fills all `Workspace` and `Output` buffers in the active profile on `lanes[0]` and
+    /// Zero-fills all `Workspace` and `Output` buffers in the active graph on `lanes[0]` and
     /// synchronizes so differential replay trials start from clean device memory.
     pub fn zero_workspaces(&self) -> Result<(), CudaError> {
-        for entry in &self.profile.profile_buffers {
+        for entry in &self.loaded.profile_buffers {
             if matches!(
                 entry.kind,
                 BufferKind::Workspace | BufferKind::Output { .. }
             ) {
-                entry.buffer.zero_on_stream(&self.profile.lanes[0])?;
+                entry.buffer.zero_on_stream(&self.loaded.lanes[0])?;
             }
         }
-        self.profile.lanes[0].synchronize()
+        self.loaded.lanes[0].synchronize()
     }
 
     fn capture_graph_bucket(
@@ -790,9 +789,9 @@ impl Engine {
         var_vals: &[u64],
         derive_sources: &BTreeMap<String, u64>,
     ) -> Result<CapturedGraph, CudaError> {
-        let ctx = &self.profile.ctx;
+        let ctx = &self.loaded.ctx;
         let driver = ctx.driver();
-        let stream0 = &self.profile.lanes[0];
+        let stream0 = &self.loaded.lanes[0];
         let (emit_res, end_rc, graph) = {
             // Hold the exclusive per-device capture guard across `cuStreamBeginCapture` ..
             // `cuStreamEndCapture` so concurrent threads sharing this GPU's primary context
@@ -808,7 +807,7 @@ impl Engine {
             driver.check(rc, "cuStreamBeginCapture")?;
 
             let emit_res = self
-                .profile
+                .loaded
                 .emit_program_calls(prog_idx, var_vals, derive_sources);
             let mut graph: CUgraph = std::ptr::null_mut();
             // SAFETY: Always end stream capture even if `emit_program_calls` failed so the stream
@@ -857,17 +856,14 @@ impl Engine {
         prog_idx: usize,
         vars: &[(VarHandle, u64)],
     ) -> Result<Vec<u64>, CudaError> {
-        let n = self.profile.var_names.len();
+        let n = self.loaded.var_names.len();
         let mut out = vec![0u64; n];
         let mut provided = vec![false; n];
         for &(handle, val) in vars {
-            if handle.graph_gen != self.profile.generation {
+            if handle.graph_gen != self.loaded.generation {
                 return Err(CudaError::caller_api(
                     "Engine::enqueue_handles",
-                    format!(
-                        "VarHandle from active profile gen {}",
-                        self.profile.generation
-                    ),
+                    format!("VarHandle from active graph gen {}", self.loaded.generation),
                     format!("stale handle from gen {}", handle.graph_gen),
                     "stale VarHandle used after swap_graph",
                 ));
@@ -880,9 +876,9 @@ impl Engine {
                     "invalid VarHandle index",
                 ));
             }
-            let max = self.profile.var_maxes[handle.index];
+            let max = self.loaded.var_maxes[handle.index];
             if val == 0 || val > max {
-                let name = &self.profile.var_names[handle.index];
+                let name = &self.loaded.var_names[handle.index];
                 return Err(CudaError::caller_api(
                     format!("vars.{name}"),
                     format!("1..={max}"),
@@ -893,10 +889,10 @@ impl Engine {
             out[handle.index] = val;
             provided[handle.index] = true;
         }
-        for &idx in &self.profile.programs[prog_idx].used_var_indices {
+        for &idx in &self.loaded.programs[prog_idx].used_var_indices {
             if !provided[idx] {
-                let name = &self.profile.var_names[idx];
-                let max = self.profile.var_maxes[idx];
+                let name = &self.loaded.var_names[idx];
+                let max = self.loaded.var_maxes[idx];
                 return Err(CudaError::caller_api(
                     format!("vars.{name}"),
                     format!("value in 1..={max}"),
@@ -913,11 +909,11 @@ impl Engine {
         prog_idx: usize,
         vars: &BTreeMap<String, u64>,
     ) -> Result<Vec<u64>, CudaError> {
-        let mut out = vec![0u64; self.profile.var_names.len()];
-        let required = &self.profile.programs[prog_idx].used_var_indices;
+        let mut out = vec![0u64; self.loaded.var_names.len()];
+        let required = &self.loaded.programs[prog_idx].used_var_indices;
         for &idx in required {
-            let name = &self.profile.var_names[idx];
-            let max = self.profile.var_maxes[idx];
+            let name = &self.loaded.var_names[idx];
+            let max = self.loaded.var_maxes[idx];
             let &val = vars.get(name).ok_or_else(|| {
                 CudaError::caller_api(
                     format!("vars.{name}"),
@@ -938,7 +934,7 @@ impl Engine {
         }
         // Validate every supplied var name and bound (reject typos instead of silently ignoring).
         for (name, &val) in vars {
-            let Some(&idx) = self.profile.var_index_map.get(name) else {
+            let Some(&idx) = self.loaded.var_index_map.get(name) else {
                 return Err(CudaError::caller_api(
                     format!("vars.{name}"),
                     "declared StepGraph var name",
@@ -946,7 +942,7 @@ impl Engine {
                     "undeclared runtime var supplied to Engine::enqueue",
                 ));
             };
-            let max = self.profile.var_maxes[idx];
+            let max = self.loaded.var_maxes[idx];
             if val == 0 || val > max {
                 return Err(CudaError::caller_api(
                     format!("vars.{name}"),
@@ -965,24 +961,24 @@ impl Engine {
         handle: BufferHandle,
         op: &str,
     ) -> Result<&GraphBufferEntry, CudaError> {
-        if handle.graph_gen != self.profile.generation {
+        if handle.graph_gen != self.loaded.generation {
             return Err(CudaError::caller_api(
                 op,
                 format!(
-                    "BufferHandle from active profile gen {}",
-                    self.profile.generation
+                    "BufferHandle from active graph gen {}",
+                    self.loaded.generation
                 ),
                 format!("stale handle from gen {}", handle.graph_gen),
                 "stale BufferHandle used after swap_graph",
             ));
         }
-        self.profile
+        self.loaded
             .profile_buffers
             .get(handle.index)
             .ok_or_else(|| {
                 CudaError::caller_api(
                     op,
-                    format!("buffer index < {}", self.profile.profile_buffers.len()),
+                    format!("buffer index < {}", self.loaded.profile_buffers.len()),
                     handle.index.to_string(),
                     "invalid BufferHandle index",
                 )

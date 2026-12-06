@@ -46,3 +46,37 @@ pub use span_diff::{
     dtype_diff_metrics, run_span_diff,
 };
 pub use step_trace::{StepTraceRow, StepTraceWriter, read_step_trace_parquet};
+
+#[cfg(test)]
+pub(crate) mod test_util {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) struct TestTempDir {
+        pub(crate) path: PathBuf,
+    }
+
+    impl TestTempDir {
+        pub(crate) fn new(label: &str) -> Self {
+            let seq = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("makos-verify-{label}-{}-{seq}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        pub(crate) fn join(&self, rel: impl AsRef<Path>) -> PathBuf {
+            self.path.join(rel)
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}

@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 
 use makos_pool::StateSpec;
-use makos_step::{BufferKind, DType, StepGraph, VerifiedStepGraph, WeightBind};
+use makos_step::{
+    BufferKind, DType, StateDecl, StateKind, StepGraph, VerifiedStepGraph, WeightBind, verify,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::types::Capabilities;
@@ -138,6 +140,60 @@ pub struct StepDispatch {
     pub program_name: String,
 }
 
+/// Converts a pure-CPU [`StateSpec`] into its matching [`StateKind`].
+pub fn state_spec_to_kind(spec: &StateSpec) -> StateKind {
+    match spec {
+        StateSpec::Paged {
+            bytes_per_token,
+            tokens_per_page,
+            ..
+        } => StateKind::Paged {
+            bytes_per_token: *bytes_per_token,
+            tokens_per_page: *tokens_per_page,
+        },
+        StateSpec::PerSeq { bytes_per_seq, .. } => StateKind::PerSeq {
+            bytes_per_seq: *bytes_per_seq,
+        },
+        StateSpec::Fixed { bytes, .. } => StateKind::Fixed { bytes: *bytes },
+    }
+}
+
+/// Builds a [`StateDecl`] from a [`StateSpec`] so model packages declare state layouts once
+/// and reuse them directly in `StepBuilder::state(...)`.
+pub fn state_spec_to_decl(spec: &StateSpec, export: bool) -> StateDecl {
+    StateDecl {
+        kind: state_spec_to_kind(spec),
+        export,
+        shard: None,
+    }
+}
+
+/// Derives canonical sorted [`StateSpec`] descriptors directly from a [`StepGraph`]'s `states`.
+pub fn state_specs_from_graph(graph: &StepGraph) -> Vec<StateSpec> {
+    graph
+        .states
+        .iter()
+        .map(|(name, decl)| match decl.kind {
+            StateKind::Paged {
+                bytes_per_token,
+                tokens_per_page,
+            } => StateSpec::Paged {
+                name: name.clone(),
+                bytes_per_token,
+                tokens_per_page,
+            },
+            StateKind::PerSeq { bytes_per_seq } => StateSpec::PerSeq {
+                name: name.clone(),
+                bytes_per_seq,
+            },
+            StateKind::Fixed { bytes } => StateSpec::Fixed {
+                name: name.clone(),
+                bytes,
+            },
+        })
+        .collect()
+}
+
 /// Core pure-CPU contract implemented by every standalone model package.
 pub trait ModelPackage: Send + Sync {
     /// Stable model package identifier (typically `env!("CARGO_PKG_NAME")`) used to bind
@@ -151,7 +207,20 @@ pub trait ModelPackage: Send + Sync {
     fn state_specs(&self) -> Vec<StateSpec>;
 
     /// Declarative checkpoint weight binding and load-time source plan.
-    fn weight_plan(&self) -> WeightPlan;
+    ///
+    /// By default, derives the plan directly from [`Self::build_reference_graphs`] via
+    /// [`WeightPlan::from_verified`], keeping the reference `StepGraph` as the single source of truth.
+    fn weight_plan(&self) -> WeightPlan {
+        let mut merged = WeightPlan::default();
+        for graph in self.build_reference_graphs().into_values() {
+            if let Ok(verified) = verify(graph) {
+                let plan = WeightPlan::from_verified(&verified);
+                merged.weights.extend(plan.weights);
+                merged.sources.extend(plan.sources);
+            }
+        }
+        merged
+    }
 
     /// Constructs and exports conservative pure-data reference [`StepGraph`] artifacts.
     fn build_reference_graphs(&self) -> BTreeMap<String, StepGraph>;

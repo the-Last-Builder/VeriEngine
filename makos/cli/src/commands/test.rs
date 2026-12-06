@@ -14,7 +14,7 @@ use crate::ModelRuntimeBundle;
 use crate::driver::GpuModelRunner;
 
 use super::TestArgs;
-use super::resolve::{diag_to_verify_error, profile_fact_line, resolve_command_graph};
+use super::resolve::{profile_fact_line, resolve_command_graph};
 
 pub(super) struct ResolvedTestPlan {
     pub(super) verified: VerifiedStepGraph,
@@ -50,7 +50,7 @@ pub(super) fn resolve_test_plan(
         (explicit_path.clone(), args.baseline_sha256.clone())
     } else if let Some(ref prof) = profile {
         let tier_str = args.tier.as_deref().unwrap_or("smoke");
-        let tier = BaselineTier::parse(tier_str).map_err(|d| diag_to_verify_error(&d))?;
+        let tier = BaselineTier::parse(tier_str)?;
         let locked = prof.baselines.get(&tier).ok_or_else(|| {
             VerifyError::verify(
                 format!("profile.baselines.{tier}"),

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
 use crate::ledger::{LedgerError, RequestLedger};
@@ -10,6 +10,10 @@ use crate::types::{
     AbortFlag, Capabilities, FatalEngineError, QueuedRequest, RequestId, SchedulerMetrics,
     StepOutputs,
 };
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Single token-level scheduler interface exposed to frontends and CLIs (pure host, zero CUDA).
 pub trait Scheduler {
@@ -169,13 +173,13 @@ impl SubmitHandle {
         let weak_tx = Arc::downgrade(&self.tx);
         abort.attach_waker(Arc::new(move || {
             if let Some(shared_tx) = weak_tx.upgrade() {
-                let guard = shared_tx.lock().unwrap_or_else(|p| p.into_inner());
+                let guard = lock_unpoisoned(&shared_tx);
                 if let Some(ref tx) = *guard {
                     let _ = tx.send(ControlMsg::Wake);
                 }
             }
         }));
-        let guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = lock_unpoisoned(&self.tx);
         let Some(ref tx) = *guard else {
             return Err(FatalEngineError::new(
                 makos_step::ErrorCategory::CallerApi,
@@ -194,7 +198,7 @@ impl SubmitHandle {
     /// Explicitly wakes the background scheduler thread (for example, right after flipping an
     /// [`AbortFlag`] or completing an external asynchronous hydration transfer).
     pub fn wake(&self) {
-        let guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = lock_unpoisoned(&self.tx);
         if let Some(ref tx) = *guard {
             let _ = tx.send(ControlMsg::Wake);
         }
@@ -202,7 +206,7 @@ impl SubmitHandle {
 
     /// Signals the scheduler thread to shut down promptly and settle any remaining live requests.
     pub fn request_shutdown(&self) {
-        let mut guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = lock_unpoisoned(&self.tx);
         if let Some(tx) = guard.take() {
             let _ = tx.send(ControlMsg::Shutdown);
         }
@@ -260,7 +264,7 @@ impl SchedulerHandle {
 
     fn stop_inner(&mut self) {
         {
-            let mut guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
+            let mut guard = lock_unpoisoned(&self.tx);
             if let Some(tx) = guard.take() {
                 let _ = tx.send(ControlMsg::Shutdown);
             }
@@ -285,7 +289,7 @@ fn close_intake_and_drain(
     ctrl_rx: &Receiver<ControlMsg>,
 ) -> Vec<RequestId> {
     {
-        let mut guard = intake_tx.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = lock_unpoisoned(intake_tx);
         let _ = guard.take();
     }
     let mut pending = Vec::new();

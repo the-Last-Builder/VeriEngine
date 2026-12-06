@@ -11,7 +11,7 @@ use crate::driver::{GpuModelRunner, VeriCacheRunConfig};
 use super::RunArgs;
 use super::resolve::{
     parse_usize_csv, profile_fact_line, resolve_command_graph, resolve_single_prompt,
-    resolve_turns_input, write_f32_bin,
+    resolve_turns_input, write_bytes_file, write_f32_bin,
 };
 
 pub(super) fn exec_run(
@@ -50,14 +50,12 @@ pub(super) fn exec_run(
                 )
             })?;
         }
-        fs::write(export_path, json).map_err(|err| {
-            VerifyError::caller_api(
-                export_path.display().to_string(),
-                "writable path",
-                err.to_string(),
-                "failed to write exported StepGraph JSON",
-            )
-        })?;
+        write_bytes_file(
+            export_path,
+            json,
+            "writable path",
+            "failed to write exported StepGraph JSON",
+        )?;
         if args.prompt.is_none() && args.prompt_tokens.is_none() && args.turns_json.is_none() {
             let ms = start.elapsed().as_millis() as u64;
             let mut facts = Vec::new();

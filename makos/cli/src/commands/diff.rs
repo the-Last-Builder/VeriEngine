@@ -13,6 +13,7 @@ use crate::span_driver::GpuSpanDiffRunner;
 use super::DiffArgs;
 use super::resolve::{
     load_candidate_file, load_verified_graph_file, resolve_command_graph, resolve_diff_step_input,
+    write_bytes_file,
 };
 
 pub(super) type ResolvedDiffGraphs = (
@@ -161,30 +162,18 @@ pub(super) fn exec_diff(
         })?;
         for (res_label, dtype_name, bytes_a, bytes_b) in &outcome.exported_tensors {
             let safe = res_label.replace('.', "_");
-            fs::write(
-                export_dir.join(format!("{safe}_{dtype_name}_a.bin")),
+            write_bytes_file(
+                &export_dir.join(format!("{safe}_{dtype_name}_a.bin")),
                 bytes_a,
-            )
-            .map_err(|err| {
-                VerifyError::caller_api(
-                    export_dir.display().to_string(),
-                    "writable export file",
-                    err.to_string(),
-                    "failed to write tensor A dump",
-                )
-            })?;
-            fs::write(
-                export_dir.join(format!("{safe}_{dtype_name}_b.bin")),
+                "writable export file",
+                "failed to write tensor A dump",
+            )?;
+            write_bytes_file(
+                &export_dir.join(format!("{safe}_{dtype_name}_b.bin")),
                 bytes_b,
-            )
-            .map_err(|err| {
-                VerifyError::caller_api(
-                    export_dir.display().to_string(),
-                    "writable export file",
-                    err.to_string(),
-                    "failed to write tensor B dump",
-                )
-            })?;
+                "writable export file",
+                "failed to write tensor B dump",
+            )?;
         }
     }
 

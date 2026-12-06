@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::ir::{
     BatchRole, BufferDecl, BufferKind, CallArg, CallDecl, DType, Diagnostic, ExternOp, LaunchArg,
     LaunchDecl, LaunchTarget, OpDecl, OpParam, ParamAccess, ParamKind, ProgramDecl, ProgramKind,
-    StateKind, TensorMapBase, VerifyErrors,
+    ScalarExpr, StateKind, TensorMapBase, VerifyErrors,
 };
 
 use super::{TMA_ALIGNMENT_BYTES, VerifyCtx, tensormap_footprint_bytes};
@@ -374,6 +374,106 @@ impl<'a> VerifyCtx<'a> {
         }
     }
 
+    fn check_load_time_const_expr(
+        &mut self,
+        is_load_time: bool,
+        subject: &str,
+        expected: &str,
+        expr: &ScalarExpr,
+    ) {
+        if !is_load_time {
+            return;
+        }
+        let mut arg_vars = BTreeSet::new();
+        expr.collect_vars(&mut arg_vars);
+        if !arg_vars.is_empty() {
+            self.errors.push(Diagnostic::verify(
+                subject,
+                expected,
+                format!("depends on vars {arg_vars:?}"),
+                "load-time Derive and Once programs cannot depend on runtime step vars",
+            ));
+        }
+    }
+
+    fn check_resource_offset_bounds(
+        &mut self,
+        a_subj: &str,
+        op_name: &str,
+        param_name: &str,
+        resource_label: &str,
+        (kind_label, bound_desc): (&str, &str),
+        (off, cap): (u64, u64),
+    ) {
+        let launch_off = self
+            .op_param_max_offsets
+            .get(op_name)
+            .and_then(|m| m.get(param_name))
+            .copied()
+            .unwrap_or(0);
+        let combined_off = off.checked_add(launch_off);
+        if off >= cap {
+            self.errors.push(Diagnostic::verify(
+                format!("{a_subj}.byte_offset"),
+                format!("< {resource_label} ({cap} bytes)"),
+                format!("{off} bytes"),
+                format!("call {kind_label} byte_offset reaches or exceeds {bound_desc}"),
+            ));
+        } else if combined_off.is_none_or(|sum| sum >= cap) {
+            self.errors.push(Diagnostic::verify(
+                format!("{a_subj}.byte_offset"),
+                format!("call + launch byte_offset < {resource_label} ({cap} bytes)"),
+                format!("{off} + {launch_off} bytes"),
+                format!("combined call and launch byte_offset reaches or exceeds {bound_desc}"),
+            ));
+        }
+    }
+
+    fn record_resource_binding(
+        &self,
+        op_name: &str,
+        param: &OpParam,
+        res: ResourceId,
+        is_const_offset: bool,
+        offset_max: Option<u64>,
+        call_state: &mut CallCheckState<'a, '_>,
+    ) {
+        let exact_const_offset = if is_const_offset { offset_max } else { None };
+        let effective_offsets = if let Some(call_off) = exact_const_offset {
+            match self
+                .op_param_launch_offsets
+                .get(op_name)
+                .and_then(|m| m.get(&param.name))
+            {
+                Some(None) => None,
+                Some(Some(launch_offs)) if !launch_offs.is_empty() => {
+                    let mut combined = BTreeSet::new();
+                    let mut overflowed = false;
+                    for &l_off in launch_offs {
+                        if let Some(sum) = call_off.checked_add(l_off) {
+                            combined.insert(sum);
+                        } else {
+                            overflowed = true;
+                            break;
+                        }
+                    }
+                    if overflowed { None } else { Some(combined) }
+                }
+                _ => Some(BTreeSet::from([call_off])),
+            }
+        } else {
+            None
+        };
+        call_state.seen_bindings.push(CallBinding {
+            resource: res.clone(),
+            base_offset: exact_const_offset,
+            effective_offsets,
+            access: param.access,
+            param_name: param.name.clone(),
+        });
+        call_state.summary.resources.push((res, param.access));
+    }
+
     fn check_call_arg(
         &mut self,
         param: &'a OpParam,
@@ -387,18 +487,12 @@ impl<'a> VerifyCtx<'a> {
         let is_load_time = matches!(prog_kind, ProgramKind::Derive | ProgramKind::Once);
         match (&param.kind, arg) {
             (ParamKind::Buffer { dtype: expected_dt }, CallArg::Buffer { name, byte_offset }) => {
-                if is_load_time {
-                    let mut arg_vars = BTreeSet::new();
-                    byte_offset.collect_vars(&mut arg_vars);
-                    if !arg_vars.is_empty() {
-                        self.errors.push(Diagnostic::verify(
-                            format!("{a_subj}.byte_offset"),
-                            "constant byte_offset in load-time Derive/Once program",
-                            format!("depends on vars {arg_vars:?}"),
-                            "load-time Derive and Once programs cannot depend on runtime step vars",
-                        ));
-                    }
-                }
+                self.check_load_time_const_expr(
+                    is_load_time,
+                    &format!("{a_subj}.byte_offset"),
+                    "constant byte_offset in load-time Derive/Once program",
+                    byte_offset,
+                );
                 let offset_max = self.check_expr(&format!("{a_subj}.byte_offset"), byte_offset);
                 let Some(buf) = self.graph.buffers.get(name) else {
                     self.errors.push(Diagnostic::verify(
@@ -430,28 +524,14 @@ impl<'a> VerifyCtx<'a> {
                 }
                 let is_const_offset = byte_offset.is_const();
                 if let (Some(off), Some(&cap)) = (offset_max, self.buffer_max_bytes.get(name)) {
-                    let launch_off = self
-                        .op_param_max_offsets
-                        .get(&call.op)
-                        .and_then(|m| m.get(&param.name))
-                        .copied()
-                        .unwrap_or(0);
-                    let combined_off = off.checked_add(launch_off);
-                    if off >= cap {
-                        self.errors.push(Diagnostic::verify(
-                            format!("{a_subj}.byte_offset"),
-                            format!("< buffer `{name}` size ({cap} bytes)"),
-                            format!("{off} bytes"),
-                            "call buffer byte_offset reaches or exceeds buffer size bound",
-                        ));
-                    } else if combined_off.is_none_or(|sum| sum >= cap) {
-                        self.errors.push(Diagnostic::verify(
-                            format!("{a_subj}.byte_offset"),
-                            format!("call + launch byte_offset < buffer `{name}` size ({cap} bytes)"),
-                            format!("{off} + {launch_off} bytes"),
-                            "combined call and launch byte_offset reaches or exceeds buffer size bound",
-                        ));
-                    }
+                    self.check_resource_offset_bounds(
+                        &a_subj,
+                        &call.op,
+                        &param.name,
+                        &format!("buffer `{name}` size"),
+                        ("buffer", "buffer size bound"),
+                        (off, cap),
+                    );
                     call_state.param_bound_buf_bounds.insert(
                         param.name.as_str(),
                         (name.clone(), is_const_offset, off, cap),
@@ -471,55 +551,22 @@ impl<'a> VerifyCtx<'a> {
                     written_buffers,
                 );
                 self.used_buffers.insert(name.clone());
-                let res = ResourceId::Buffer(name.clone());
-                let exact_const_offset = if is_const_offset { offset_max } else { None };
-                let effective_offsets = if let Some(call_off) = exact_const_offset {
-                    match self
-                        .op_param_launch_offsets
-                        .get(&call.op)
-                        .and_then(|m| m.get(&param.name))
-                    {
-                        Some(None) => None,
-                        Some(Some(launch_offs)) if !launch_offs.is_empty() => {
-                            let mut combined = BTreeSet::new();
-                            let mut overflowed = false;
-                            for &l_off in launch_offs {
-                                if let Some(sum) = call_off.checked_add(l_off) {
-                                    combined.insert(sum);
-                                } else {
-                                    overflowed = true;
-                                    break;
-                                }
-                            }
-                            if overflowed { None } else { Some(combined) }
-                        }
-                        _ => Some(BTreeSet::from([call_off])),
-                    }
-                } else {
-                    None
-                };
-                call_state.seen_bindings.push(CallBinding {
-                    resource: res.clone(),
-                    base_offset: exact_const_offset,
-                    effective_offsets,
-                    access: param.access,
-                    param_name: param.name.clone(),
-                });
-                call_state.summary.resources.push((res, param.access));
+                self.record_resource_binding(
+                    &call.op,
+                    param,
+                    ResourceId::Buffer(name.clone()),
+                    is_const_offset,
+                    offset_max,
+                    call_state,
+                );
             }
             (ParamKind::State, CallArg::State { name, byte_offset }) => {
-                if is_load_time {
-                    let mut arg_vars = BTreeSet::new();
-                    byte_offset.collect_vars(&mut arg_vars);
-                    if !arg_vars.is_empty() {
-                        self.errors.push(Diagnostic::verify(
-                            format!("{a_subj}.byte_offset"),
-                            "constant byte_offset in load-time Derive/Once program",
-                            format!("depends on vars {arg_vars:?}"),
-                            "load-time Derive and Once programs cannot depend on runtime step vars",
-                        ));
-                    }
-                }
+                self.check_load_time_const_expr(
+                    is_load_time,
+                    &format!("{a_subj}.byte_offset"),
+                    "constant byte_offset in load-time Derive/Once program",
+                    byte_offset,
+                );
                 let offset_max = self.check_expr(&format!("{a_subj}.byte_offset"), byte_offset);
                 let Some(state_decl) = self.graph.states.get(name) else {
                     self.errors.push(Diagnostic::verify(
@@ -540,85 +587,36 @@ impl<'a> VerifyCtx<'a> {
                     StateKind::Fixed { bytes } => Some(bytes),
                 };
                 if let (Some(off), Some(cap)) = (offset_max, unit_bytes) {
-                    let launch_off = self
-                        .op_param_max_offsets
-                        .get(&call.op)
-                        .and_then(|m| m.get(&param.name))
-                        .copied()
-                        .unwrap_or(0);
-                    let combined_off = off.checked_add(launch_off);
-                    if off >= cap {
-                        self.errors.push(Diagnostic::verify(
-                            format!("{a_subj}.byte_offset"),
-                            format!("< state `{name}` unit size ({cap} bytes)"),
-                            format!("{off} bytes"),
-                            "call state byte_offset reaches or exceeds state unit byte size",
-                        ));
-                    } else if combined_off.is_none_or(|sum| sum >= cap) {
-                        self.errors.push(Diagnostic::verify(
-                            format!("{a_subj}.byte_offset"),
-                            format!(
-                                "call + launch byte_offset < state `{name}` unit size ({cap} bytes)"
-                            ),
-                            format!("{off} + {launch_off} bytes"),
-                            "combined call and launch byte_offset reaches or exceeds state unit byte size",
-                        ));
-                    }
+                    self.check_resource_offset_bounds(
+                        &a_subj,
+                        &call.op,
+                        &param.name,
+                        &format!("state `{name}` unit size"),
+                        ("state", "state unit byte size"),
+                        (off, cap),
+                    );
                     call_state.param_bound_state_bounds.insert(
                         param.name.as_str(),
                         (name.clone(), is_const_offset, off, cap),
                     );
                 }
                 self.used_states.insert(name.clone());
-                let res = ResourceId::State(name.clone());
-                let exact_const_offset = if is_const_offset { offset_max } else { None };
-                let effective_offsets = if let Some(call_off) = exact_const_offset {
-                    match self
-                        .op_param_launch_offsets
-                        .get(&call.op)
-                        .and_then(|m| m.get(&param.name))
-                    {
-                        Some(None) => None,
-                        Some(Some(launch_offs)) if !launch_offs.is_empty() => {
-                            let mut combined = BTreeSet::new();
-                            let mut overflowed = false;
-                            for &l_off in launch_offs {
-                                if let Some(sum) = call_off.checked_add(l_off) {
-                                    combined.insert(sum);
-                                } else {
-                                    overflowed = true;
-                                    break;
-                                }
-                            }
-                            if overflowed { None } else { Some(combined) }
-                        }
-                        _ => Some(BTreeSet::from([call_off])),
-                    }
-                } else {
-                    None
-                };
-                call_state.seen_bindings.push(CallBinding {
-                    resource: res.clone(),
-                    base_offset: exact_const_offset,
-                    effective_offsets,
-                    access: param.access,
-                    param_name: param.name.clone(),
-                });
-                call_state.summary.resources.push((res, param.access));
+                self.record_resource_binding(
+                    &call.op,
+                    param,
+                    ResourceId::State(name.clone()),
+                    is_const_offset,
+                    offset_max,
+                    call_state,
+                );
             }
             (ParamKind::Scalar { dtype }, CallArg::Scalar(expr)) => {
-                if is_load_time {
-                    let mut arg_vars = BTreeSet::new();
-                    expr.collect_vars(&mut arg_vars);
-                    if !arg_vars.is_empty() {
-                        self.errors.push(Diagnostic::verify(
-                            a_subj.clone(),
-                            "constant scalar in load-time Derive/Once program",
-                            format!("depends on vars {arg_vars:?}"),
-                            "load-time Derive and Once programs cannot depend on runtime step vars",
-                        ));
-                    }
-                }
+                self.check_load_time_const_expr(
+                    is_load_time,
+                    &a_subj,
+                    "constant scalar in load-time Derive/Once program",
+                    expr,
+                );
                 if let (Some(bound), Some(max_val)) =
                     (self.check_expr(&a_subj, expr), dtype.max_int_value())
                     && bound > max_val

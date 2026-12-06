@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use makos_contract::ModelPackage;
 use makos_step::{
-    BaselineTier, Candidate, Diagnostic, ErrorCategory, ResolvedProfile, StepGraph,
-    VerifiedStepGraph, resolve_profile, splice_and_verify, verify,
+    BaselineTier, Candidate, ErrorCategory, ResolvedProfile, StepGraph, VerifiedStepGraph,
+    resolve_profile, splice_and_verify, verify,
 };
 use makos_verify::{CorpusTier, FactLine, VerifyError, read_baseline_parquet};
 
@@ -38,7 +38,7 @@ pub(super) fn resolve_command_graph(
                 .iter()
                 .find(|d| d.category == ErrorCategory::CallerApi)
             {
-                diag_to_verify_error(caller_diag)
+                caller_diag.clone()
             } else {
                 VerifyError::verify(
                     pp.display().to_string(),
@@ -101,15 +101,43 @@ pub(super) fn extract_default_graph(
     })
 }
 
-pub(super) fn load_verified_graph_file(path: &Path) -> Result<VerifiedStepGraph, VerifyError> {
-    let raw = fs::read_to_string(path).map_err(|err| {
+pub(super) fn read_text_file(
+    path: &Path,
+    expected: &str,
+    message: &str,
+) -> Result<String, VerifyError> {
+    fs::read_to_string(path).map_err(|err| {
         VerifyError::caller_api(
             path.display().to_string(),
-            "readable StepGraph JSON file",
+            expected,
             err.to_string(),
-            "failed to read StepGraph file",
+            message,
         )
-    })?;
+    })
+}
+
+pub(super) fn write_bytes_file(
+    path: &Path,
+    bytes: impl AsRef<[u8]>,
+    expected: &str,
+    message: &str,
+) -> Result<(), VerifyError> {
+    fs::write(path, bytes).map_err(|err| {
+        VerifyError::caller_api(
+            path.display().to_string(),
+            expected,
+            err.to_string(),
+            message,
+        )
+    })
+}
+
+pub(super) fn load_verified_graph_file(path: &Path) -> Result<VerifiedStepGraph, VerifyError> {
+    let raw = read_text_file(
+        path,
+        "readable StepGraph JSON file",
+        "failed to read StepGraph file",
+    )?;
     let graph: StepGraph = serde_json::from_str(&raw).map_err(|err| {
         VerifyError::verify(
             path.display().to_string(),
@@ -129,14 +157,11 @@ pub(super) fn load_verified_graph_file(path: &Path) -> Result<VerifiedStepGraph,
 }
 
 pub(super) fn load_candidate_file(path: &Path) -> Result<Candidate, VerifyError> {
-    let raw = fs::read_to_string(path).map_err(|err| {
-        VerifyError::caller_api(
-            path.display().to_string(),
-            "readable Candidate JSON file",
-            err.to_string(),
-            "failed to read Candidate JSON file",
-        )
-    })?;
+    let raw = read_text_file(
+        path,
+        "readable Candidate JSON file",
+        "failed to read Candidate JSON file",
+    )?;
     serde_json::from_str(&raw).map_err(|err| {
         VerifyError::verify(
             path.display().to_string(),
@@ -153,16 +178,6 @@ pub(super) fn corpus_tier_to_baseline_tier(tier: CorpusTier) -> BaselineTier {
         CorpusTier::Standard => BaselineTier::Standard,
         CorpusTier::Custom => BaselineTier::Custom,
     }
-}
-
-pub(super) fn diag_to_verify_error(diag: &Diagnostic) -> VerifyError {
-    VerifyError::new(
-        diag.category,
-        &diag.subject,
-        &diag.expected,
-        &diag.actual,
-        &diag.message,
-    )
 }
 
 pub(super) fn profile_fact_line(prof: &ResolvedProfile) -> FactLine {
@@ -229,7 +244,7 @@ pub(super) fn resolve_diff_step_input(
         Some((path.clone(), None))
     } else if let Some(prof) = profile_a.or(profile_b) {
         let tier_str = args.tier.as_deref().unwrap_or("smoke");
-        let tier = BaselineTier::parse(tier_str).map_err(|d| diag_to_verify_error(&d))?;
+        let tier = BaselineTier::parse(tier_str)?;
         let locked = prof.baselines.get(&tier).ok_or_else(|| {
             VerifyError::verify(
                 format!("diff.profile.baselines.{tier}"),
@@ -351,12 +366,10 @@ pub(super) fn write_f32_bin(path: &Path, values: &[f32]) -> Result<(), VerifyErr
     for &v in values {
         raw.extend_from_slice(&v.to_le_bytes());
     }
-    fs::write(path, raw).map_err(|err| {
-        VerifyError::caller_api(
-            path.display().to_string(),
-            "writable logits dump path",
-            err.to_string(),
-            "failed to write raw f32 logits binary",
-        )
-    })
+    write_bytes_file(
+        path,
+        raw,
+        "writable logits dump path",
+        "failed to write raw f32 logits binary",
+    )
 }

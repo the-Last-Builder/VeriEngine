@@ -1614,7 +1614,9 @@ name = "makos-serve"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "clap",
  "http-body-util",
+ "makos-cli",
  "makos-contract",
  "minijinja",
  "minijinja-contrib",

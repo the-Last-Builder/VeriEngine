@@ -22,7 +22,7 @@ use vericache::{
     ProbeAllPeers, ReadHit, StorageConfig, VeriCache,
 };
 
-use crate::error::CudaError;
+use crate::error::{CudaError, cache_error, pool_error};
 use crate::memory::{CudaEvent, CudaStream, DeviceBuffer, VmmStateLayout, VmmStatePool};
 use crate::sys::CudaContext;
 use crate::tensors::{
@@ -184,7 +184,7 @@ impl ResidentCacheSession<'_, '_, '_> {
         let raw_stream = engine.primary_compute_stream_raw();
         self.ledger()
             .register_compute_stream(raw_stream)
-            .map_err(CudaError::from)
+            .map_err(cache_error)
     }
 
     /// Records a compute-lane completion watermark token on `stream` for read-retirement fencing.
@@ -194,7 +194,7 @@ impl ResidentCacheSession<'_, '_, '_> {
     ) -> Result<ComputeSyncToken, CudaError> {
         self.ledger()
             .record_compute_sync(stream)
-            .map_err(CudaError::from)
+            .map_err(cache_error)
     }
 
     /// Cascades all cold GPU VRAM pages to Host DRAM / NVMe and zeroes specified VMM pages and
@@ -213,8 +213,8 @@ impl ResidentCacheSession<'_, '_, '_> {
         let evicted = self
             .ledger()
             .evict_cold(total_gpu_pages as usize)
-            .map_err(CudaError::from)?;
-        let _ = self.ledger().poll_and_reap().map_err(CudaError::from)?;
+            .map_err(cache_error)?;
+        let _ = self.ledger().poll_and_reap().map_err(cache_error)?;
         let free_after = self.ledger_ref().free_pages();
         if free_after != total_gpu_pages {
             return Err(CudaError::cuda_driver(
@@ -284,7 +284,8 @@ impl ResidentCacheSession<'_, '_, '_> {
         let published = match &mut self.backend {
             SessionBackend::Gpu(cache) => publish_host_blob(cache, keys, &payload),
             SessionBackend::Cpu(cache) => publish_host_blob(cache, keys, &payload),
-        }?;
+        }
+        .map_err(pool_error)?;
         Ok(published)
     }
 
@@ -307,7 +308,8 @@ impl ResidentCacheSession<'_, '_, '_> {
         let fetched = match &mut self.backend {
             SessionBackend::Gpu(cache) => fetch_host_blob(cache, keys, slot_bytes),
             SessionBackend::Cpu(cache) => fetch_host_blob(cache, keys, slot_bytes),
-        }?;
+        }
+        .map_err(pool_error)?;
         Ok(fetched)
     }
 
@@ -925,13 +927,13 @@ impl ResidentResources {
                     Ok(f(&mut session))
                 },
             )
-            .map_err(CudaError::from)?
+            .map_err(cache_error)?
         } else {
             let mut max_unit: u64 = 4096;
             for pool in self.states.values() {
                 max_unit = max_unit.max(pool.logical_bytes() as u64);
             }
-            let frame_size = align_frame_size(max_unit).map_err(CudaError::from)?;
+            let frame_size = align_frame_size(max_unit).map_err(pool_error)?;
             let mut storage_cfg = StorageConfig::new(0, frame_size, cfg.dram_frames.max(1))
                 .with_version_quota(cfg.version_quota);
             if let Some(ref nvme_dir) = cfg.nvme_dir {
@@ -949,7 +951,7 @@ impl ResidentResources {
                     Ok(f(&mut session))
                 },
             )
-            .map_err(CudaError::from)?
+            .map_err(cache_error)?
         }
     }
 

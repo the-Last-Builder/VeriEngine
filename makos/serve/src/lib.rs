@@ -8,6 +8,7 @@
 //! [`makos_contract::Scheduler`] exclusively across the token-level northbound contract.
 
 pub mod bridge;
+pub mod cli;
 pub mod error;
 pub mod frontend;
 pub mod http;
@@ -23,6 +24,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 pub use crate::bridge::{EngineState, RequestStream, ServeConfig, ServeEngine};
+pub use crate::cli::{ServeCliArgs, ServeCliDefaults, run_serve_cli, try_parse_serve_cli_from};
 pub use crate::error::ServeError;
 pub use crate::frontend::{
     ChatTemplateConfig, DefaultSampling, IncrementalDetokenizer, RenderedChat, TextFrontend,

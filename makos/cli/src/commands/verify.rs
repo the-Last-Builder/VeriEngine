@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use makos_contract::{GraphRoleBindings, ModelPackage};
+use makos_contract::{GraphRoleBindings, ModelPackage, state_spec_to_kind};
 use makos_cuda::load_verified_artifact_bytes;
 use makos_pool::{PoolConfig, StateSpec, recommended_frame_size};
 use makos_step::{
@@ -16,7 +16,7 @@ use makos_step::{
 use makos_verify::{CommandReport, FactLine, Verdict, VerifyError};
 
 use super::VerifyArgs;
-use super::resolve::diag_to_verify_error;
+use super::resolve::read_text_file;
 
 pub(super) fn exec_verify(
     package: &dyn ModelPackage,
@@ -94,21 +94,18 @@ pub(super) fn exec_verify(
                     .iter()
                     .find(|d| d.category == ErrorCategory::CallerApi)
                 {
-                    return Err(diag_to_verify_error(caller_diag));
+                    return Err(caller_diag.clone());
                 }
                 diagnostics.extend(errs.diagnostics);
             }
         }
     } else if let Some(ref graph_path) = args.graph {
         source_label = "file";
-        let raw = fs::read_to_string(graph_path).map_err(|err| {
-            VerifyError::caller_api(
-                graph_path.display().to_string(),
-                "readable StepGraph JSON file",
-                err.to_string(),
-                "failed to read StepGraph file",
-            )
-        })?;
+        let raw = read_text_file(
+            graph_path,
+            "readable StepGraph JSON file",
+            "failed to read StepGraph file",
+        )?;
         match serde_json::from_str::<StepGraph>(&raw) {
             Ok(graph) => match verify(graph) {
                 Ok(v) => base_verified = Some(v),
@@ -131,14 +128,11 @@ pub(super) fn exec_verify(
     // 2. Optional candidate splicing (and SM re-verification when stacked on --profile).
     let active_verified = match (&args.candidate, base_verified) {
         (Some(cand_path), Some(base)) => {
-            let raw = fs::read_to_string(cand_path).map_err(|err| {
-                VerifyError::caller_api(
-                    cand_path.display().to_string(),
-                    "readable Candidate JSON file",
-                    err.to_string(),
-                    "failed to read Candidate JSON file",
-                )
-            })?;
+            let raw = read_text_file(
+                cand_path,
+                "readable Candidate JSON file",
+                "failed to read Candidate JSON file",
+            )?;
             match serde_json::from_str::<Candidate>(&raw) {
                 Ok(cand) => {
                     let spliced_res = if let Some(ref prof) = resolved_profile {
@@ -443,20 +437,7 @@ fn validate_state_specs_match_graph(specs: &[StateSpec], graph: &StepGraph) -> V
     let mut spec_map: BTreeMap<&str, StateKind> = BTreeMap::new();
 
     for spec in specs {
-        let kind = match spec {
-            StateSpec::Paged {
-                bytes_per_token,
-                tokens_per_page,
-                ..
-            } => StateKind::Paged {
-                bytes_per_token: *bytes_per_token,
-                tokens_per_page: *tokens_per_page,
-            },
-            StateSpec::PerSeq { bytes_per_seq, .. } => StateKind::PerSeq {
-                bytes_per_seq: *bytes_per_seq,
-            },
-            StateSpec::Fixed { bytes, .. } => StateKind::Fixed { bytes: *bytes },
-        };
+        let kind = state_spec_to_kind(spec);
         if spec_map.insert(spec.name(), kind).is_some() {
             diags.push(Diagnostic::verify(
                 format!("state_specs.{}", spec.name()),

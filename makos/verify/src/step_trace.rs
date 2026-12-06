@@ -341,8 +341,7 @@ mod tests {
 
     #[test]
     fn step_trace_parquet_round_trip_with_multi_flush_and_drop() {
-        let dir = std::env::temp_dir().join("makos_verify_step_trace_test");
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::test_util::TestTempDir::new("step-trace");
         let path = dir.join("trace.parquet");
 
         let mut writer = StepTraceWriter::create_with_flush_rows(&path, 2).expect("create");
@@ -383,7 +382,5 @@ mod tests {
         let drop_rows = read_step_trace_parquet(&drop_path).expect("read dropped");
         assert_eq!(drop_rows.len(), 1);
         assert_eq!(drop_rows[0].step, 7);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

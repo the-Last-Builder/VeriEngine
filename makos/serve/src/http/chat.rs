@@ -25,9 +25,8 @@ use crate::error::ServeError;
 use crate::parser::{ChatStreamParser, ParsedChatDelta, StopTracker, parse_chat_complete};
 
 use super::driver::{
-    ResponseMeta, SSE_CHANNEL_CAPACITY, SseUpdateControl, StopConfig, TerminalControl,
-    collect_non_stream_text, handle_sse_terminal, next_sse_update, send_sse_done, send_sse_error,
-    send_sse_json,
+    ResponseMeta, SSE_CHANNEL_CAPACITY, SseChunkAction, SseTextSink, StopConfig,
+    collect_non_stream_text, drive_sse_tokens, send_sse_done, send_sse_error, send_sse_json,
 };
 use super::{
     build_sampling_params, collect_stop_ids, collect_stop_strings, extract_logit_mask,
@@ -233,20 +232,37 @@ async fn run_chat_non_stream(
     })
 }
 
+struct ChatSseSink<'a> {
+    tx: &'a mpsc::Sender<Result<Event, Infallible>>,
+    meta: &'a ResponseMeta,
+    parser: &'a mut ChatStreamParser,
+    sent_role: &'a mut bool,
+}
+
+impl SseTextSink for ChatSseSink<'_> {
+    async fn feed_chunk(&mut self, chunk: &str) -> Result<SseChunkAction, ServeError> {
+        let outcome = self.parser.feed(chunk).await?;
+        if !emit_chat_delta(self.tx, self.meta, self.sent_role, outcome.delta).await {
+            return Ok(SseChunkAction::Disconnected);
+        }
+        Ok(match outcome.matched_stop {
+            Some(matched) => SseChunkAction::MatchedStop(matched),
+            None => SseChunkAction::Continue,
+        })
+    }
+}
+
 async fn run_chat_sse(
     engine: ServeEngine,
-    mut req_stream: RequestStream,
+    req_stream: RequestStream,
     tx: mpsc::Sender<Result<Event, Infallible>>,
     meta: ResponseMeta,
     stop: StopConfig,
     chat_opts: ChatParseOptions,
 ) {
-    let mut detok = engine
-        .frontend()
-        .incremental_detokenizer(stop.skip_special_tokens);
     let mut parser = ChatStreamParser::new(
         req_stream.id().0,
-        StopTracker::new(stop.stop_strings, stop.no_stop_trim),
+        StopTracker::new(stop.stop_strings.clone(), stop.no_stop_trim),
         engine.factories(),
         engine.reasoning_parser_name(),
         chat_opts.separate_reasoning,
@@ -256,118 +272,18 @@ async fn run_chat_sse(
         chat_opts.tools,
         chat_opts.parse_tools,
     );
-    let mut completion_tokens = 0usize;
-    let mut finish_reason = "stop".to_owned();
-    let mut matched_stop: Option<JsonValue> = None;
     let mut sent_role = false;
-    let mut stopped_early = false;
 
-    loop {
-        let update = match next_sse_update(&tx, &mut req_stream).await {
-            SseUpdateControl::Update(u) => u,
-            SseUpdateControl::Stop => return,
-        };
-
-        for tok in update.tokens {
-            if stop.stop_ids.contains(&tok.token_id) {
-                completion_tokens = completion_tokens.saturating_add(1);
-                if stop.no_stop_trim {
-                    match detok.push(tok.token_id) {
-                        Ok(chunk) if !chunk.is_empty() => match parser.feed(&chunk).await {
-                            Ok(outcome) => {
-                                if !emit_chat_delta(&tx, &meta, &mut sent_role, outcome.delta).await
-                                {
-                                    return;
-                                }
-                            }
-                            Err(err) => {
-                                let _ = send_sse_error(&tx, &err).await;
-                                return;
-                            }
-                        },
-                        Ok(_) => {}
-                        Err(err) => {
-                            let _ = send_sse_error(&tx, &err).await;
-                            return;
-                        }
-                    }
-                }
-                matched_stop = Some(JsonValue::from(tok.token_id));
-                finish_reason = "stop".to_owned();
-                stopped_early = true;
-                req_stream.abort();
-                break;
-            }
-
-            completion_tokens = completion_tokens.saturating_add(1);
-            let chunk = match detok.push(tok.token_id) {
-                Ok(c) => c,
-                Err(err) => {
-                    let _ = send_sse_error(&tx, &err).await;
-                    return;
-                }
-            };
-            if !chunk.is_empty() {
-                match parser.feed(&chunk).await {
-                    Ok(outcome) => {
-                        if !emit_chat_delta(&tx, &meta, &mut sent_role, outcome.delta).await {
-                            return;
-                        }
-                        if let Some(matched) = outcome.matched_stop {
-                            matched_stop = Some(JsonValue::String(matched));
-                            finish_reason = "stop".to_owned();
-                            stopped_early = true;
-                            req_stream.abort();
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        let _ = send_sse_error(&tx, &err).await;
-                        return;
-                    }
-                }
-            }
-        }
-
-        if stopped_early {
-            break;
-        }
-
-        if let Some(terminal) = update.terminal {
-            match handle_sse_terminal(&tx, &mut req_stream, terminal).await {
-                TerminalControl::Finish(reason) => {
-                    finish_reason = reason;
-                    break;
-                }
-                TerminalControl::Stop => return,
-            }
-        }
-    }
-
-    if !stopped_early {
-        match detok.finish() {
-            Ok(trailing) if !trailing.is_empty() => match parser.feed(&trailing).await {
-                Ok(outcome) => {
-                    if !emit_chat_delta(&tx, &meta, &mut sent_role, outcome.delta).await {
-                        return;
-                    }
-                    if let Some(matched) = outcome.matched_stop {
-                        matched_stop = Some(JsonValue::String(matched));
-                        finish_reason = "stop".to_owned();
-                    }
-                }
-                Err(err) => {
-                    let _ = send_sse_error(&tx, &err).await;
-                    return;
-                }
-            },
-            Ok(_) => {}
-            Err(err) => {
-                let _ = send_sse_error(&tx, &err).await;
-                return;
-            }
-        }
-    }
+    let mut sink = ChatSseSink {
+        tx: &tx,
+        meta: &meta,
+        parser: &mut parser,
+        sent_role: &mut sent_role,
+    };
+    let Some(mut outcome) = drive_sse_tokens(&engine, req_stream, &tx, &stop, &mut sink).await
+    else {
+        return;
+    };
 
     match parser.finish().await {
         Ok(final_delta) => {
@@ -381,8 +297,8 @@ async fn run_chat_sse(
         }
     }
 
-    if parser.has_tool_calls() && finish_reason == "stop" {
-        finish_reason = "tool_calls".to_owned();
+    if parser.has_tool_calls() && outcome.finish_reason == "stop" {
+        outcome.finish_reason = "tool_calls".to_owned();
     }
 
     let final_role = (!sent_role).then(|| "assistant".to_owned());
@@ -403,8 +319,8 @@ async fn run_chat_sse(
                     reasoning_content: None,
                 },
                 logprobs: None,
-                finish_reason: Some(finish_reason),
-                matched_stop,
+                finish_reason: Some(outcome.finish_reason),
+                matched_stop: outcome.matched_stop,
             }],
             usage: None,
         },
@@ -424,7 +340,10 @@ async fn run_chat_sse(
                 model: meta.model,
                 system_fingerprint: None,
                 choices: Vec::new(),
-                usage: Some(usage_from_counts(meta.prompt_len, completion_tokens)),
+                usage: Some(usage_from_counts(
+                    meta.prompt_len,
+                    outcome.completion_tokens,
+                )),
             },
         )
         .await

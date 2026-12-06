@@ -18,16 +18,21 @@ pub use bind::{
 };
 pub use safetensors::{SafetensorsDir, write_safetensors};
 
-/// Computes a lowercase 64-character hex SHA-256 digest of `bytes`.
-pub fn sha256_hex(bytes: &[u8]) -> String {
+/// Encodes a 32-byte digest as a lowercase 64-character hex string.
+pub(crate) fn encode_hex_32(digest: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest: [u8; 32] = Sha256::digest(bytes).into();
     let mut out = String::with_capacity(64);
-    for &byte in &digest {
+    for &byte in digest {
         out.push(HEX[(byte >> 4) as usize] as char);
         out.push(HEX[(byte & 0x0f) as usize] as char);
     }
     out
+}
+
+/// Computes a lowercase 64-character hex SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    encode_hex_32(&digest)
 }
 
 /// Per-rank group assignment for SPMD weight sharding (`WeightShard` and `WeightBind::ByGroup`).

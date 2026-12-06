@@ -331,9 +331,7 @@ mod tests {
 
     #[test]
     fn extra_corpus_appends_deterministically_and_rejects_duplicate_ids() {
-        let tmp = std::env::temp_dir().join(format!("makos-verify-corpus-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
+        let tmp = crate::test_util::TestTempDir::new("corpus");
 
         let extra_ok = tmp.join("extra.jsonl");
         fs::write(
@@ -357,7 +355,5 @@ mod tests {
         )
         .unwrap();
         assert!(load_corpus_with_extra(Some(CorpusTier::Smoke), &[extra_dup.as_path()]).is_err());
-
-        let _ = fs::remove_dir_all(&tmp);
     }
 }

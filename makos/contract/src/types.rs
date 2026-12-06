@@ -58,7 +58,10 @@ impl AbortFlag {
     pub fn abort(&self) {
         self.aborted.store(true, Ordering::Release);
         let waker = {
-            let guard = self.waker.lock().unwrap_or_else(|p| p.into_inner());
+            let guard = self
+                .waker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.clone()
         };
         if let Some(wake) = waker {
@@ -73,7 +76,10 @@ impl AbortFlag {
 
     pub(crate) fn attach_waker(&self, waker: AbortWaker) {
         {
-            let mut guard = self.waker.lock().unwrap_or_else(|p| p.into_inner());
+            let mut guard = self
+                .waker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *guard = Some(Arc::clone(&waker));
         }
         if self.aborted.load(Ordering::Acquire) {

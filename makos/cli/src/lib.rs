@@ -27,6 +27,7 @@ pub use commands::{
 };
 pub use driver::{
     CallTensorDump, GpuModelRunner, MultiTurnVeriCacheReport, RunTurnOutput, VeriCacheRunConfig,
+    pack_page_tables,
 };
 pub use gpu_scheduler::{GpuSchedulerConfig, spawn_gpu_scheduler};
 pub use span_driver::{GpuSpanDiffRunner, SpanDiffLoadStats};

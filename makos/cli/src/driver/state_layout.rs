@@ -1,0 +1,166 @@
+//! Shared runtime state-layout indexing, pure-CPU [`Pool`] construction, `VeriCache` session
+//! configuration, and [`StepBatch`] state-table packing reused across all `makos-cli` drivers.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use makos_contract::StepBatch;
+use makos_cuda::ResidentCacheConfig;
+use makos_pool::{KeyNamespace, Lease, Pool, PoolConfig, StateSpec, layout_fingerprint};
+use makos_verify::VerifyError;
+
+use super::{map_pool_err, pack_page_tables};
+
+/// Pre-indexed persistent state layout derived once from `ModelPackage::state_specs()`.
+#[derive(Clone, Debug)]
+pub(crate) struct StateRuntimeLayout {
+    pub(crate) specs: Vec<StateSpec>,
+    pub(crate) paged_states: Vec<(String, u32)>,
+    pub(crate) per_seq_states: Vec<String>,
+    pub(crate) primary_tpp: Option<usize>,
+    pub(crate) max_pages_per_seq: usize,
+}
+
+impl StateRuntimeLayout {
+    /// Indexes `specs` and validates that all `Paged` states share a uniform `tokens_per_page`.
+    pub(crate) fn from_specs(
+        specs: Vec<StateSpec>,
+        max_context_tokens: usize,
+    ) -> Result<Self, VerifyError> {
+        let mut paged_states = Vec::new();
+        let mut per_seq_states = Vec::new();
+        let mut primary_tpp: Option<usize> = None;
+        let mut max_pages_per_seq = 1usize;
+
+        for spec in &specs {
+            match spec {
+                StateSpec::Paged {
+                    name,
+                    tokens_per_page,
+                    ..
+                } => {
+                    let tpp = *tokens_per_page as usize;
+                    if tpp == 0 {
+                        return Err(VerifyError::verify(
+                            format!("state_specs.{name}.tokens_per_page"),
+                            ">= 1",
+                            "0",
+                            "paged state tokens_per_page must be positive",
+                        ));
+                    }
+                    if let Some(first_tpp) = primary_tpp {
+                        if tpp != first_tpp {
+                            return Err(VerifyError::verify(
+                                "state_specs.tokens_per_page",
+                                format!("uniform tokens_per_page={first_tpp}"),
+                                tpp.to_string(),
+                                "all Paged states must share tokens_per_page",
+                            ));
+                        }
+                    } else {
+                        primary_tpp = Some(tpp);
+                    }
+                    paged_states.push((name.clone(), *tokens_per_page));
+                    max_pages_per_seq = max_pages_per_seq.max(max_context_tokens.div_ceil(tpp));
+                }
+                StateSpec::PerSeq { name, .. } => {
+                    per_seq_states.push(name.clone());
+                }
+                StateSpec::Fixed { .. } => {}
+            }
+        }
+
+        Ok(Self {
+            specs,
+            paged_states,
+            per_seq_states,
+            primary_tpp,
+            max_pages_per_seq,
+        })
+    }
+
+    /// Constructs a validated pure-CPU [`Pool`] and [`KeyNamespace`] for `tenant_id`.
+    pub(crate) fn build_pool(
+        &self,
+        kv_pool_pages: u32,
+        per_seq_slots: u32,
+        layout_tag: &str,
+        tenant_id: &str,
+    ) -> Result<(Pool, KeyNamespace), VerifyError> {
+        let pool_cfg = PoolConfig::from_specs(&self.specs, kv_pool_pages, per_seq_slots)
+            .map_err(map_pool_err)?;
+        let fp = layout_fingerprint(&self.specs, layout_tag).map_err(map_pool_err)?;
+        let ns = KeyNamespace::new(tenant_id, fp).map_err(map_pool_err)?;
+        let pool = Pool::new(pool_cfg, ns.clone()).map_err(map_pool_err)?;
+        Ok((pool, ns))
+    }
+
+    /// Builds a [`ResidentCacheConfig`] (ephemeral when `dram_frames == 0`), creating the NVMe
+    /// directory on demand when configured.
+    pub(crate) fn build_cache_config(
+        dram_frames: u32,
+        nvme_dir: Option<&Path>,
+        nvme_frames: u32,
+    ) -> Result<ResidentCacheConfig, VerifyError> {
+        if dram_frames == 0 {
+            return Ok(ResidentCacheConfig::ephemeral());
+        }
+        let mut cfg = ResidentCacheConfig::new(dram_frames);
+        if let Some(dir) = nvme_dir {
+            fs::create_dir_all(dir).map_err(|err| {
+                VerifyError::caller_api(
+                    dir.display().to_string(),
+                    "creatable NVMe cache directory",
+                    err.to_string(),
+                    "failed to create VeriCache NVMe directory",
+                )
+            })?;
+            cfg = cfg.with_nvme(dir, nvme_frames);
+        }
+        Ok(cfg)
+    }
+
+    /// Packs flattened page tables and per-sequence slot IDs for `leases`.
+    pub(crate) fn pack_batch_states(
+        &self,
+        leases: &[&Lease],
+    ) -> (BTreeMap<String, Vec<u32>>, BTreeMap<String, Vec<u32>>) {
+        let pt_refs: Vec<&[u32]> = leases.iter().map(|l| l.page_table()).collect();
+        let mut page_tables = BTreeMap::new();
+        for (state_name, _) in &self.paged_states {
+            page_tables.insert(
+                state_name.clone(),
+                pack_page_tables(&pt_refs, self.max_pages_per_seq),
+            );
+        }
+        let mut slot_ids = BTreeMap::new();
+        if !self.per_seq_states.is_empty() {
+            let sids: Vec<u32> = leases.iter().filter_map(|l| l.slot_id()).collect();
+            for state_name in &self.per_seq_states {
+                slot_ids.insert(state_name.clone(), sids.clone());
+            }
+        }
+        (page_tables, slot_ids)
+    }
+
+    /// Builds a single-sequence [`StepBatch`] for `chunk` starting at `start_pos`.
+    pub(crate) fn build_single_prompt_batch(
+        &self,
+        lease: &Lease,
+        chunk: &[u32],
+        start_pos: usize,
+    ) -> StepBatch {
+        let len = chunk.len();
+        let (page_tables, slot_ids) = self.pack_batch_states(&[lease]);
+        StepBatch {
+            tokens: chunk.to_vec(),
+            positions: (start_pos..start_pos + len).map(|p| p as u32).collect(),
+            token_seq_indices: vec![0; len],
+            seq_lens: vec![(start_pos + len) as u32],
+            query_lens: vec![len as u32],
+            page_tables,
+            slot_ids,
+        }
+    }
+}

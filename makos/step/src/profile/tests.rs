@@ -1,5 +1,3 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use super::*;
 use crate::builder::StepBuilder;
 use crate::candidate::{CandidateProvenance, CandidateTarget, ProvenanceKind};
@@ -8,40 +6,7 @@ use crate::ir::{
     LaunchArg, LaunchDecl, LaunchTarget, ModuleDecl, ModuleKind, OpDecl, OpImpl, OpParam,
     OutputRole, ParamAccess, ParamKind, ProgramDecl, ProgramKind, ScalarExpr,
 };
-
-static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "makos-step-profile-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-
-    fn write(&self, rel: &str, content: &str) -> PathBuf {
-        let full = self.path.join(rel);
-        if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(&full, content).unwrap();
-        full
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use crate::test_util::TestTempDir as TempDir;
 
 fn sha(ch: char) -> String {
     std::iter::repeat_n(ch, 64).collect()

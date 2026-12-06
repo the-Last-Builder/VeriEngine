@@ -1,0 +1,307 @@
+//! Shared `serve` CLI argument parser and server entrypoint for standalone model packages.
+//!
+//! Model-package binaries parse their own model/artifact flags and delegate the `serve`
+//! subcommand to [`try_parse_serve_cli_from`] and [`run_serve_cli`] instead of re-implementing
+//! HTTP/SSE bind flags, `VeriCache` options, Tokio runtime setup, and graceful shutdown wiring.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use clap::Parser;
+use makos_cli::{GpuSchedulerConfig, ModelRuntimeBundle, spawn_gpu_scheduler};
+use tokio::net::TcpListener;
+
+use crate::{ServeConfig, TextFrontend, serve_with_handle};
+
+/// Model-package defaults applied when corresponding `serve` CLI flags are omitted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServeCliDefaults {
+    /// Default public OpenAI model identifier when `--model-id` is omitted.
+    pub model_id: String,
+    /// Default reasoning parser name when `--reasoning-parser` is omitted.
+    pub reasoning_parser: Option<String>,
+    /// Default tool parser name when `--tool-parser` is omitted (falls back to scheduler capability hint if `None`).
+    pub tool_parser: Option<String>,
+    /// Default completion token budget when `--default-max-tokens` is omitted.
+    pub default_max_tokens: usize,
+}
+
+impl ServeCliDefaults {
+    /// Creates defaults for the given public model identifier with a 2048-token default budget.
+    pub fn new(model_id: impl Into<String>) -> Self {
+        Self {
+            model_id: model_id.into(),
+            reasoning_parser: None,
+            tool_parser: None,
+            default_max_tokens: 2048,
+        }
+    }
+}
+
+/// Shared CLI flags for `makos ... serve [OPTIONS]`.
+#[derive(Clone, Debug, Parser)]
+#[command(
+    name = "serve",
+    about = "Run an OpenAI-compatible HTTP/SSE server over a makos model runtime"
+)]
+pub struct ServeCliArgs {
+    /// Bind address for the HTTP listener.
+    #[arg(long, default_value = "127.0.0.1")]
+    pub host: String,
+
+    /// TCP listen port for the HTTP listener.
+    #[arg(long, default_value_t = 8080)]
+    pub port: u16,
+
+    /// Public OpenAI model identifier (defaults to model package default).
+    #[arg(long)]
+    pub model_id: Option<String>,
+
+    /// Reasoning parser name or `none` to disable reasoning separation.
+    #[arg(long)]
+    pub reasoning_parser: Option<String>,
+
+    /// Tool parser name or `none` to force passthrough mode.
+    #[arg(long)]
+    pub tool_parser: Option<String>,
+
+    /// Default completion token budget when requests omit `max_tokens`.
+    #[arg(long)]
+    pub default_max_tokens: Option<usize>,
+
+    /// Disable CUDA Graph capture and execute every step eagerly.
+    #[arg(long)]
+    pub eager: bool,
+
+    /// Advertise greedy-only generation (reject non-zero temperature requests).
+    #[arg(long)]
+    pub disable_sampling: bool,
+
+    /// Enable `VeriCache` Host DRAM prefix cache with this frame capacity (`0` = disabled).
+    #[arg(long, default_value_t = 0)]
+    pub vericache_dram_frames: u32,
+
+    /// Optional `VeriCache` NVMe spill directory.
+    #[arg(long)]
+    pub vericache_nvme_dir: Option<PathBuf>,
+
+    /// `VeriCache` NVMe frame capacity (`0` = disabled).
+    #[arg(long, default_value_t = 0)]
+    pub vericache_nvme_frames: u32,
+
+    /// Write `(step, q_lens, seq_lens)` Parquet trace files to this directory.
+    #[arg(long)]
+    pub trace_dir: Option<PathBuf>,
+}
+
+impl ServeCliArgs {
+    /// Resolves a [`ServeConfig`] by overlaying explicit CLI flags onto `defaults`.
+    pub fn to_serve_config(&self, defaults: &ServeCliDefaults) -> ServeConfig {
+        let model_id = self
+            .model_id
+            .clone()
+            .unwrap_or_else(|| defaults.model_id.clone());
+        let mut cfg = ServeConfig::new(model_id);
+        cfg.reasoning_parser = match self.reasoning_parser.as_deref() {
+            Some(name) if name.eq_ignore_ascii_case("none") => None,
+            Some(name) => Some(name.to_owned()),
+            None => defaults.reasoning_parser.clone(),
+        };
+        cfg.tool_parser = match self.tool_parser.as_deref() {
+            Some(name) if name.eq_ignore_ascii_case("none") => Some("passthrough".to_owned()),
+            Some(name) => Some(name.to_owned()),
+            None => defaults.tool_parser.clone(),
+        };
+        cfg.default_max_tokens = self
+            .default_max_tokens
+            .unwrap_or(defaults.default_max_tokens)
+            .max(1);
+        cfg
+    }
+
+    /// Translates runtime and caching flags into a [`GpuSchedulerConfig`].
+    pub fn to_gpu_scheduler_config(&self) -> GpuSchedulerConfig {
+        GpuSchedulerConfig {
+            eager_mode: self.eager,
+            supports_sampling: !self.disable_sampling,
+            vericache_dram_frames: self.vericache_dram_frames,
+            vericache_nvme_dir: self.vericache_nvme_dir.clone(),
+            vericache_nvme_frames: self.vericache_nvme_frames,
+            trace_dir: self.trace_dir.clone(),
+            ..GpuSchedulerConfig::default()
+        }
+    }
+}
+
+/// Parses `serve` CLI arguments from an explicit argv iterator (with argv[0] as the command name,
+/// e.g. `&["serve", "--port", "8080"]`) without requiring model packages to depend on `clap`.
+///
+/// On `--help` / `--version`, prints clap's output to stdout and returns `Err(0)`.
+/// On invalid usage or flags, prints clap's diagnostic to stderr and returns `Err(2)`.
+pub fn try_parse_serve_cli_from<I, T>(args: I) -> Result<ServeCliArgs, i32>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    match ServeCliArgs::try_parse_from(args) {
+        Ok(parsed) => Ok(parsed),
+        Err(err) => {
+            let _ = err.print();
+            if err.use_stderr() { Err(2) } else { Err(0) }
+        }
+    }
+}
+
+/// Spawns the GPU scheduler thread, starts the multi-threaded Tokio runtime, binds the HTTP
+/// listener, and runs the OpenAI-compatible HTTP/SSE server until `Ctrl-C` or fatal engine error.
+///
+/// Returns exit code `0` on clean shutdown or `1` on startup/runtime error.
+pub fn run_serve_cli(
+    bundle: ModelRuntimeBundle,
+    frontend: Arc<TextFrontend>,
+    args: &ServeCliArgs,
+    defaults: &ServeCliDefaults,
+) -> i32 {
+    let serve_cfg = args.to_serve_config(defaults);
+    let gpu_cfg = args.to_gpu_scheduler_config();
+    let model_id = serve_cfg.model_id.clone();
+
+    eprintln!(
+        "[makos-serve] loading model `{model_id}` from {} (max_context={}, kv_pool_pages={}, dram_frames={})...",
+        bundle.weights_path.display(),
+        bundle.package.capabilities().max_context_tokens,
+        bundle.kv_pool_pages,
+        gpu_cfg.vericache_dram_frames,
+    );
+    let scheduler_handle = match spawn_gpu_scheduler(bundle, None, gpu_cfg) {
+        Ok(h) => h,
+        Err(err) => {
+            eprintln!("error: failed to initialize GPU scheduler: {err}");
+            return 1;
+        }
+    };
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("error: failed to start Tokio runtime: {err}");
+            scheduler_handle.shutdown();
+            return 1;
+        }
+    };
+
+    let bind_addr = format!("{}:{}", args.host, args.port);
+    let res = runtime.block_on(async move {
+        let listener = TcpListener::bind(&bind_addr)
+            .await
+            .map_err(|err| format!("failed to bind {bind_addr}: {err}"))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|err| format!("failed to inspect local address: {err}"))?;
+        eprintln!("[makos-serve] ready: http://{local_addr}/v1 (model={model_id})");
+
+        let shutdown = async {
+            let _ = tokio::signal::ctrl_c().await;
+            eprintln!("[makos-serve] shutdown signal received; draining...");
+        };
+        serve_with_handle(listener, scheduler_handle, frontend, serve_cfg, shutdown)
+            .await
+            .map_err(|err| err.to_string())
+    });
+
+    match res {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("error: {err}");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_defaults_and_overrides_work_deterministically() {
+        let defaults = ServeCliDefaults {
+            model_id: "reference-model".to_owned(),
+            reasoning_parser: Some("deepseek_r1".to_owned()),
+            tool_parser: None,
+            default_max_tokens: 2048,
+        };
+
+        let parsed = try_parse_serve_cli_from(["serve"]).unwrap();
+        assert_eq!(parsed.host, "127.0.0.1");
+        assert_eq!(parsed.port, 8080);
+        let serve_cfg = parsed.to_serve_config(&defaults);
+        assert_eq!(serve_cfg.model_id, "reference-model");
+        assert_eq!(serve_cfg.reasoning_parser.as_deref(), Some("deepseek_r1"));
+        assert_eq!(serve_cfg.tool_parser, None);
+        assert_eq!(serve_cfg.default_max_tokens, 2048);
+
+        let gpu_cfg = parsed.to_gpu_scheduler_config();
+        assert!(!gpu_cfg.eager_mode);
+        assert!(gpu_cfg.supports_sampling);
+        assert_eq!(gpu_cfg.vericache_dram_frames, 0);
+
+        let custom = try_parse_serve_cli_from([
+            "serve",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "9090",
+            "--model-id",
+            "custom-id",
+            "--reasoning-parser",
+            "NONE",
+            "--tool-parser",
+            "none",
+            "--default-max-tokens",
+            "512",
+            "--eager",
+            "--disable-sampling",
+            "--vericache-dram-frames",
+            "64",
+            "--vericache-nvme-dir",
+            "/tmp/nvme",
+            "--vericache-nvme-frames",
+            "128",
+            "--trace-dir",
+            "/tmp/traces",
+        ])
+        .unwrap();
+        let custom_serve = custom.to_serve_config(&defaults);
+        assert_eq!(custom_serve.model_id, "custom-id");
+        assert_eq!(custom_serve.reasoning_parser, None);
+        assert_eq!(custom_serve.tool_parser.as_deref(), Some("passthrough"));
+        assert_eq!(custom_serve.default_max_tokens, 512);
+
+        let custom_gpu = custom.to_gpu_scheduler_config();
+        assert!(custom_gpu.eager_mode);
+        assert!(!custom_gpu.supports_sampling);
+        assert_eq!(custom_gpu.vericache_dram_frames, 64);
+        assert_eq!(
+            custom_gpu.vericache_nvme_dir,
+            Some(PathBuf::from("/tmp/nvme"))
+        );
+        assert_eq!(custom_gpu.vericache_nvme_frames, 128);
+        assert_eq!(custom_gpu.trace_dir, Some(PathBuf::from("/tmp/traces")));
+    }
+
+    #[test]
+    fn parse_help_and_unknown_flag_return_standard_exit_codes() {
+        assert_eq!(
+            try_parse_serve_cli_from(["serve", "--help"]).unwrap_err(),
+            0
+        );
+        assert_eq!(
+            try_parse_serve_cli_from(["serve", "--unknown-serve-flag"]).unwrap_err(),
+            2
+        );
+    }
+}

@@ -2,6 +2,7 @@
 //! intermediate call tensor dumping, and multi-turn `VeriCache` DRAM/NVMe prefix caching.
 
 mod logits_runner;
+mod state_layout;
 #[cfg(test)]
 mod tests;
 mod vericache;
@@ -13,9 +14,7 @@ use makos_cuda::{
     CudaContext, CudaError, Engine, EngineConfig, RankAssignment, ResidentCacheConfig,
     SafetensorsDir, StatePoolCapacity,
 };
-use makos_pool::{
-    KeyNamespace, Lease, PageLedger, Pool, PoolConfig, StateSpec, layout_fingerprint,
-};
+use makos_pool::{Lease, PageLedger, Pool};
 use makos_step::{DType, OutputRole, VerifiedStepGraph, verify};
 use makos_verify::{
     RecordSampling, VerifyError, bf16_to_f32, f16_to_f32, log_softmax_top_k, sample_from_logits,
@@ -25,6 +24,7 @@ use makos_verify::{
 use crate::ModelRuntimeBundle;
 
 pub use logits_runner::CallTensorDump;
+pub(crate) use state_layout::StateRuntimeLayout;
 pub use vericache::{MultiTurnVeriCacheReport, RunTurnOutput, VeriCacheRunConfig};
 
 /// Model-agnostic GPU execution engine adapter implementing [`LogitsRunner`].
@@ -32,10 +32,7 @@ pub struct GpuModelRunner<'a> {
     pub(crate) bundle: &'a ModelRuntimeBundle,
     pub(crate) engine: Engine,
     pub(crate) pool: Pool,
-    pub(crate) specs: Vec<StateSpec>,
-    pub(crate) paged_states: Vec<(String, u32)>,
-    pub(crate) per_seq_states: Vec<String>,
-    pub(crate) max_pages_per_seq: usize,
+    pub(crate) state_layout: StateRuntimeLayout,
     pub(super) logits_buf_name: String,
     pub(super) logits_dtype: DType,
     pub(super) manifest_sha256: String,
@@ -125,51 +122,17 @@ impl<'a> GpuModelRunner<'a> {
         })?;
         let manifest_sha256 = sha256_hex_bytes(&graph_json);
 
-        let specs = bundle.package.state_specs();
-        let mut paged_states = Vec::new();
-        let mut per_seq_states = Vec::new();
-        let mut max_pages_per_seq = 1usize;
-        for spec in &specs {
-            match spec {
-                StateSpec::Paged {
-                    name,
-                    tokens_per_page,
-                    ..
-                } => {
-                    paged_states.push((name.clone(), *tokens_per_page));
-                    max_pages_per_seq = max_pages_per_seq
-                        .max(caps.max_context_tokens.div_ceil(*tokens_per_page as usize));
-                }
-                StateSpec::PerSeq { name, .. } => {
-                    per_seq_states.push(name.clone());
-                }
-                StateSpec::Fixed { .. } => {}
-            }
-        }
+        let state_layout =
+            StateRuntimeLayout::from_specs(bundle.package.state_specs(), caps.max_context_tokens)?;
+        let (pool, _) = state_layout.build_pool(
+            bundle.kv_pool_pages,
+            bundle.per_seq_slots,
+            &bundle.layout_tag,
+            "default",
+        )?;
 
-        let pool_cfg = PoolConfig::from_specs(&specs, bundle.kv_pool_pages, bundle.per_seq_slots)
-            .map_err(|err| {
-            VerifyError::verify(
-                "PoolConfig",
-                "valid state pool configuration",
-                err.to_string(),
-                "failed to construct pure-CPU PoolConfig from model StateSpecs",
-            )
-        })?;
-        let default_fp = layout_fingerprint(&specs, &bundle.layout_tag).map_err(map_pool_err)?;
-        let default_ns = KeyNamespace::new("default", default_fp).map_err(map_pool_err)?;
-        let pool = Pool::new(pool_cfg, default_ns).map_err(|err| {
-            VerifyError::verify(
-                "Pool::new",
-                "valid Pool",
-                err.to_string(),
-                "failed to initialize state Pool",
-            )
-        })?;
-
-        let ctx = CudaContext::new(bundle.device_ordinal).map_err(map_cuda_err)?;
-        let store =
-            SafetensorsDir::open(&bundle.weights_path).map_err(|err| map_cuda_err(err.into()))?;
+        let ctx = CudaContext::new(bundle.device_ordinal)?;
+        let store = SafetensorsDir::open(&bundle.weights_path)?;
         let engine = Engine::load(
             ctx,
             verified,
@@ -180,17 +143,13 @@ impl<'a> GpuModelRunner<'a> {
                 ranks: RankAssignment::single_gpu(),
                 eager_mode,
             },
-        )
-        .map_err(map_cuda_err)?;
+        )?;
 
         Ok(Self {
             bundle,
             engine,
             pool,
-            specs,
-            paged_states,
-            per_seq_states,
-            max_pages_per_seq,
+            state_layout,
             logits_buf_name,
             logits_dtype,
             manifest_sha256,
@@ -228,66 +187,59 @@ impl<'a> GpuModelRunner<'a> {
         self.check_context_fit(max_len)?;
 
         let resident = self.engine.resident_arc();
-        resident
-            .with_cache_session(ResidentCacheConfig::ephemeral(), |session| {
-                let (mut lease, plan) = self
-                    .pool
-                    .lease(session.ledger(), max_len)
-                    .map_err(CudaError::from)?;
-                self.engine.apply_copy_plan_async(&plan)?;
+        resident.with_cache_session(ResidentCacheConfig::ephemeral(), |session| {
+            let (mut lease, plan) = self
+                .pool
+                .lease(session.ledger(), max_len)
+                .map_err(map_pool_err)?;
+            self.engine.apply_copy_plan_async(&plan)?;
 
-                let first_logits = self
-                    .ingest_prompt_chunks(&mut lease, prompt, 0)
-                    .map_err(verify_to_cuda_err)?;
-                let top5 = log_softmax_top_k(&first_logits, 5).map_err(verify_to_cuda_err)?;
-                let mut output_tokens = Vec::with_capacity(max_output_tokens);
-                let eos = self.bundle.tokenizer.eos_token_ids();
+            let first_logits = self.ingest_prompt_chunks(&mut lease, prompt, 0)?;
+            let top5 = log_softmax_top_k(&first_logits, 5)?;
+            let mut output_tokens = Vec::with_capacity(max_output_tokens);
+            let eos = self.bundle.tokenizer.eos_token_ids();
 
-                let mut cur_logits = first_logits.clone();
-                for step_idx in 0..max_output_tokens {
-                    let tok = sample_from_logits(
-                        &cur_logits,
-                        sampling.temperature,
-                        sampling.seed,
-                        step_idx as u64,
-                    )
-                    .map_err(verify_to_cuda_err)?;
-                    output_tokens.push(tok);
-                    if eos.contains(&tok) || step_idx + 1 == max_output_tokens {
-                        break;
-                    }
-                    let pos = prompt.len() + step_idx;
-                    let batch = self.build_single_token_batch(&[&lease], &[tok], &[pos as u32]);
-                    let mut rows = self.exec_batch_logits(&batch).map_err(verify_to_cuda_err)?;
-                    lease
-                        .advance_filled_tokens(&[tok])
-                        .map_err(CudaError::from)?;
-                    cur_logits = rows.pop().ok_or_else(|| {
-                        CudaError::cuda_driver(
-                            "exec_batch_logits",
-                            "1 logits row",
-                            "0 rows",
-                            "missing logits row during generation",
-                        )
-                    })?;
+            let mut cur_logits = first_logits.clone();
+            for step_idx in 0..max_output_tokens {
+                let tok = sample_from_logits(
+                    &cur_logits,
+                    sampling.temperature,
+                    sampling.seed,
+                    step_idx as u64,
+                )?;
+                output_tokens.push(tok);
+                if eos.contains(&tok) || step_idx + 1 == max_output_tokens {
+                    break;
                 }
+                let pos = prompt.len() + step_idx;
+                let batch = self.build_single_token_batch(&[&lease], &[tok], &[pos as u32]);
+                let mut rows = self.exec_batch_logits(&batch)?;
+                lease.advance_filled_tokens(&[tok]).map_err(map_pool_err)?;
+                cur_logits = rows.pop().ok_or_else(|| {
+                    CudaError::cuda_driver(
+                        "exec_batch_logits",
+                        "1 logits row",
+                        "0 rows",
+                        "missing logits row during generation",
+                    )
+                })?;
+            }
 
-                drop(lease);
-                let _ = self.pool.poll(session.ledger()).map_err(CudaError::from)?;
-                Ok(RunTurnOutput {
-                    turn_index: 0,
-                    prompt_len: prompt.len(),
-                    hydrated_tokens: 0,
-                    dram_hit_pages: 0,
-                    nvme_hit_pages: 0,
-                    published_pages: 0,
-                    output_tokens,
-                    first_step_top5_ids: top5.top_ids,
-                    first_step_top5_logprobs: top5.top_logprobs,
-                    first_step_logits: first_logits,
-                })
+            drop(lease);
+            let _ = self.pool.poll(session.ledger()).map_err(map_pool_err)?;
+            Ok(RunTurnOutput {
+                turn_index: 0,
+                prompt_len: prompt.len(),
+                hydrated_tokens: 0,
+                dram_hit_pages: 0,
+                nvme_hit_pages: 0,
+                published_pages: 0,
+                output_tokens,
+                first_step_top5_ids: top5.top_ids,
+                first_step_top5_logprobs: top5.top_logprobs,
+                first_step_logits: first_logits,
             })
-            .map_err(map_cuda_err)
+        })
     }
 
     pub(super) fn check_context_fit(&self, required_len: usize) -> Result<(), VerifyError> {
@@ -345,30 +297,8 @@ impl<'a> GpuModelRunner<'a> {
         chunk: &[u32],
         start_pos: usize,
     ) -> StepBatch {
-        let len = chunk.len();
-        let positions: Vec<u32> = (start_pos..start_pos + len).map(|p| p as u32).collect();
-        let mut page_tables = BTreeMap::new();
-        for (state_name, _) in &self.paged_states {
-            page_tables.insert(
-                state_name.clone(),
-                pack_page_tables(&[lease.page_table()], self.max_pages_per_seq),
-            );
-        }
-        let mut slot_ids = BTreeMap::new();
-        if let Some(sid) = lease.slot_id() {
-            for state_name in &self.per_seq_states {
-                slot_ids.insert(state_name.clone(), vec![sid]);
-            }
-        }
-        StepBatch {
-            tokens: chunk.to_vec(),
-            positions,
-            token_seq_indices: vec![0; len],
-            seq_lens: vec![(start_pos + len) as u32],
-            query_lens: vec![len as u32],
-            page_tables,
-            slot_ids,
-        }
+        self.state_layout
+            .build_single_prompt_batch(lease, chunk, start_pos)
     }
 
     pub(crate) fn build_multi_prompt_batch(
@@ -392,22 +322,7 @@ impl<'a> GpuModelRunner<'a> {
             query_lens.push(chunk.len() as u32);
         }
 
-        let pt_refs: Vec<&[u32]> = leases.iter().map(|l| l.page_table()).collect();
-        let mut page_tables = BTreeMap::new();
-        for (state_name, _) in &self.paged_states {
-            page_tables.insert(
-                state_name.clone(),
-                pack_page_tables(&pt_refs, self.max_pages_per_seq),
-            );
-        }
-        let mut slot_ids = BTreeMap::new();
-        if !self.per_seq_states.is_empty() {
-            let sids: Vec<u32> = leases.iter().filter_map(|l| l.slot_id()).collect();
-            for state_name in &self.per_seq_states {
-                slot_ids.insert(state_name.clone(), sids.clone());
-            }
-        }
-
+        let (page_tables, slot_ids) = self.state_layout.pack_batch_states(leases);
         StepBatch {
             tokens,
             positions,
@@ -426,21 +341,7 @@ impl<'a> GpuModelRunner<'a> {
         positions: &[u32],
     ) -> StepBatch {
         let n = leases.len();
-        let pt_refs: Vec<&[u32]> = leases.iter().map(|l| l.page_table()).collect();
-        let mut page_tables = BTreeMap::new();
-        for (state_name, _) in &self.paged_states {
-            page_tables.insert(
-                state_name.clone(),
-                pack_page_tables(&pt_refs, self.max_pages_per_seq),
-            );
-        }
-        let mut slot_ids = BTreeMap::new();
-        if !self.per_seq_states.is_empty() {
-            let sids: Vec<u32> = leases.iter().filter_map(|l| l.slot_id()).collect();
-            for state_name in &self.per_seq_states {
-                slot_ids.insert(state_name.clone(), sids.clone());
-            }
-        }
+        let (page_tables, slot_ids) = self.state_layout.pack_batch_states(leases);
         StepBatch {
             tokens: tokens.to_vec(),
             positions: positions.to_vec(),
@@ -460,19 +361,11 @@ impl<'a> GpuModelRunner<'a> {
         let dispatch = self.bundle.package.plan_step(batch, &mut staged);
         validate_dispatch_graph_name(&self.bundle.default_graph_name, &dispatch)?;
         for (buf_name, payload) in &staged.buffers {
-            self.engine
-                .stage_input(buf_name, payload)
-                .map_err(map_cuda_err)?;
+            self.engine.stage_input(buf_name, payload)?;
         }
-        let prog = self
-            .engine
-            .program_handle(&dispatch.program_name)
-            .map_err(map_cuda_err)?;
-        let pending = self
-            .engine
-            .enqueue(prog, &staged.vars)
-            .map_err(map_cuda_err)?;
-        self.engine.synchronize(pending).map_err(map_cuda_err)?;
+        let prog = self.engine.program_handle(&dispatch.program_name)?;
+        let pending = self.engine.enqueue(prog, &staged.vars)?;
+        self.engine.synchronize(pending)?;
         self.read_logits_for_batch(batch, &staged.vars)
     }
 
@@ -503,9 +396,7 @@ impl<'a> GpuModelRunner<'a> {
             )
         })? as usize;
         let mut raw = vec![0u8; active_bytes];
-        self.engine
-            .read_output(&self.logits_buf_name, &mut raw)
-            .map_err(map_cuda_err)?;
+        self.engine.read_output(&self.logits_buf_name, &mut raw)?;
         let all_f32 = bytes_to_f32_vec(&raw, self.logits_dtype)?;
         let v = self.bundle.tokenizer.vocab_size();
         if v == 0 || !all_f32.len().is_multiple_of(v) {
@@ -563,7 +454,7 @@ impl<'a> GpuModelRunner<'a> {
         let cap_seqs = desired_bs
             .max(1)
             .min(self.bundle.max_batch_seqs.max(1))
-            .min(if self.per_seq_states.is_empty() {
+            .min(if self.state_layout.per_seq_states.is_empty() {
                 usize::MAX
             } else {
                 stats.free_slots
@@ -580,18 +471,14 @@ impl<'a> GpuModelRunner<'a> {
             ));
         }
         let free_pages = stats.free_pages;
-        let tpp = self
-            .paged_states
-            .first()
-            .map(|&(_, t)| t as usize)
-            .unwrap_or(1);
+        let tpp = self.state_layout.primary_tpp.unwrap_or(1);
 
         let mut pages_used = 0usize;
         let mut end = start;
         while end < required_lens.len() && (end - start) < cap_seqs {
             let req_len = required_lens[end];
             self.check_context_fit(req_len)?;
-            let need_pages = if self.paged_states.is_empty() {
+            let need_pages = if self.state_layout.paged_states.is_empty() {
                 0
             } else {
                 req_len.div_ceil(tpp)
@@ -626,9 +513,7 @@ impl<'a> GpuModelRunner<'a> {
         let max_bt = self.bundle.max_batch_tokens;
         if batch_size <= 1 {
             for (local, lease) in leases.iter_mut().enumerate().take(prompts.len()) {
-                let logits0 = self
-                    .ingest_prompt_chunks(lease, prompts[local], 0)
-                    .map_err(verify_to_cuda_err)?;
+                let logits0 = self.ingest_prompt_chunks(lease, prompts[local], 0)?;
                 rows.push(logits0);
             }
             return Ok(rows);
@@ -637,9 +522,7 @@ impl<'a> GpuModelRunner<'a> {
         let mut idx = 0usize;
         while idx < prompts.len() {
             if prompts[idx].len() > max_bt {
-                let logits0 = self
-                    .ingest_prompt_chunks(&mut leases[idx], prompts[idx], 0)
-                    .map_err(verify_to_cuda_err)?;
+                let logits0 = self.ingest_prompt_chunks(&mut leases[idx], prompts[idx], 0)?;
                 rows.push(logits0);
                 idx += 1;
                 continue;
@@ -658,17 +541,15 @@ impl<'a> GpuModelRunner<'a> {
                 let chunks: Vec<(&[u32], usize)> =
                     prompts[idx..end].iter().map(|&p| (p, 0)).collect();
                 let batch = self.build_multi_prompt_batch(&lease_refs, &chunks);
-                let batch_rows = self.exec_batch_logits(&batch).map_err(verify_to_cuda_err)?;
+                let batch_rows = self.exec_batch_logits(&batch)?;
                 for local in idx..end {
                     leases[local]
                         .advance_filled_tokens(prompts[local])
-                        .map_err(CudaError::from)?;
+                        .map_err(map_pool_err)?;
                 }
                 rows.extend(batch_rows);
             } else {
-                let logits0 = self
-                    .ingest_prompt_chunks(&mut leases[idx], prompts[idx], 0)
-                    .map_err(verify_to_cuda_err)?;
+                let logits0 = self.ingest_prompt_chunks(&mut leases[idx], prompts[idx], 0)?;
                 rows.push(logits0);
             }
             idx = end;
@@ -763,31 +644,11 @@ pub(crate) fn validate_dispatch_graph_name(
     Ok(())
 }
 
-pub(crate) fn map_cuda_err(err: CudaError) -> VerifyError {
-    VerifyError::new(
-        err.category,
-        err.subject,
-        err.expected,
-        err.actual,
-        err.message,
-    )
-}
-
 pub(crate) fn map_pool_err<E: std::fmt::Display>(err: E) -> VerifyError {
     VerifyError::caller_api(
         "state_pool",
         "valid Pool operation",
         "PoolError",
         err.to_string(),
-    )
-}
-
-pub(crate) fn verify_to_cuda_err(err: VerifyError) -> CudaError {
-    CudaError::new(
-        err.category,
-        err.subject,
-        err.expected,
-        err.actual,
-        err.message,
     )
 }

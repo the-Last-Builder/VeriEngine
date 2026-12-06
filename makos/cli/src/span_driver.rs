@@ -6,18 +6,16 @@ use std::ops::Range;
 
 use makos_contract::{StepBatch, StepInputs};
 use makos_cuda::{
-    CudaContext, CudaError, Engine, EngineConfig, RankAssignment, ResidentCacheConfig,
-    SafetensorsDir, StatePoolCapacity, VmmStateLayout,
+    CudaContext, Engine, EngineConfig, RankAssignment, ResidentCacheConfig, SafetensorsDir,
+    StatePoolCapacity, VmmStateLayout,
 };
-use makos_pool::{KeyNamespace, Lease, Pool, PoolConfig, StateSpec, layout_fingerprint};
+use makos_pool::PagedPlaneLayout;
 use makos_step::{BufferKind, VerifiedStepGraph};
 use makos_verify::{ResourceId, SpanDiffRunner, VerifyError};
 use serde::{Deserialize, Serialize};
 
 use crate::ModelRuntimeBundle;
-use crate::driver::{
-    map_cuda_err, map_pool_err, pack_page_tables, validate_dispatch_graph_name, verify_to_cuda_err,
-};
+use crate::driver::{StateRuntimeLayout, map_pool_err, validate_dispatch_graph_name};
 
 /// Load-over resource reuse invariants verified during A→B swap.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,28 +66,9 @@ impl<'a> GpuSpanDiffRunner<'a> {
             ));
         }
 
-        let specs = bundle.package.state_specs();
         let caps = bundle.package.capabilities();
-        let mut paged_states = Vec::new();
-        let mut per_seq_states = Vec::new();
-        let mut max_pages_per_seq = 1usize;
-        for spec in &specs {
-            match spec {
-                StateSpec::Paged {
-                    name,
-                    tokens_per_page,
-                    ..
-                } => {
-                    paged_states.push((name.clone(), *tokens_per_page));
-                    max_pages_per_seq = max_pages_per_seq
-                        .max(caps.max_context_tokens.div_ceil(*tokens_per_page as usize));
-                }
-                StateSpec::PerSeq { name, .. } => {
-                    per_seq_states.push(name.clone());
-                }
-                StateSpec::Fixed { .. } => {}
-            }
-        }
+        let state_layout =
+            StateRuntimeLayout::from_specs(bundle.package.state_specs(), caps.max_context_tokens)?;
 
         let total_len = prompt_tokens.len().saturating_add(output_prefix.len());
         if total_len > caps.max_context_tokens {
@@ -101,15 +80,15 @@ impl<'a> GpuSpanDiffRunner<'a> {
             ));
         }
 
-        let pool_cfg = PoolConfig::from_specs(&specs, bundle.kv_pool_pages, bundle.per_seq_slots)
-            .map_err(map_pool_err)?;
-        let fp = layout_fingerprint(&specs, &bundle.layout_tag).map_err(map_pool_err)?;
-        let ns = KeyNamespace::new("span-diff", fp).map_err(map_pool_err)?;
-        let pool = Pool::new(pool_cfg, ns).map_err(map_pool_err)?;
+        let (pool, _) = state_layout.build_pool(
+            bundle.kv_pool_pages,
+            bundle.per_seq_slots,
+            &bundle.layout_tag,
+            "span-diff",
+        )?;
 
-        let ctx = CudaContext::new(bundle.device_ordinal).map_err(map_cuda_err)?;
-        let store =
-            SafetensorsDir::open(&bundle.weights_path).map_err(|err| map_cuda_err(err.into()))?;
+        let ctx = CudaContext::new(bundle.device_ordinal)?;
+        let store = SafetensorsDir::open(&bundle.weights_path)?;
         let mut engine = Engine::load(
             ctx,
             graph_a.clone(),
@@ -120,15 +99,11 @@ impl<'a> GpuSpanDiffRunner<'a> {
                 ranks: RankAssignment::single_gpu(),
                 eager_mode: true,
             },
-        )
-        .map_err(map_cuda_err)?;
+        )?;
         let disk_after_a = store.bytes_read_from_disk();
 
         // Pre-validate `swap_graph` compatibility before spending time running graph A.
-        engine
-            .resident()
-            .verify_swap_graph_compatible(&graph_b)
-            .map_err(map_cuda_err)?;
+        engine.resident().verify_swap_graph_compatible(&graph_b)?;
 
         let resident = engine.resident_arc();
         let (
@@ -138,185 +113,128 @@ impl<'a> GpuSpanDiffRunner<'a> {
             active_slots,
             initial_state_bytes,
             initial_buffer_bytes,
-        ) = resident
-            .with_cache_session(ResidentCacheConfig::ephemeral(), |session| {
-                let (mut lease, plan) = pool
-                    .lease(session.ledger(), total_len)
-                    .map_err(CudaError::from)?;
-                engine.resident().apply_copy_plan(&plan)?;
+        ) = resident.with_cache_session(ResidentCacheConfig::ephemeral(), |session| {
+            let (mut lease, plan) = pool
+                .lease(session.ledger(), total_len)
+                .map_err(map_pool_err)?;
+            engine.resident().apply_copy_plan(&plan)?;
 
-                // Build helper to construct batches for this single sequence lease.
-                let make_batch = |l: &Lease, toks: &[u32], start_pos: usize| -> StepBatch {
-                    let mut page_tables = BTreeMap::new();
-                    for (sname, _) in &paged_states {
-                        page_tables.insert(
-                            sname.clone(),
-                            pack_page_tables(&[l.page_table()], max_pages_per_seq),
-                        );
-                    }
-                    let mut slot_ids = BTreeMap::new();
-                    if let Some(sid) = l.slot_id() {
-                        for sname in &per_seq_states {
-                            slot_ids.insert(sname.clone(), vec![sid]);
-                        }
-                    }
-                    StepBatch {
-                        tokens: toks.to_vec(),
-                        positions: (start_pos..start_pos + toks.len())
-                            .map(|p| p as u32)
-                            .collect(),
-                        token_seq_indices: vec![0; toks.len()],
-                        seq_lens: vec![(start_pos + toks.len()) as u32],
-                        query_lens: vec![toks.len() as u32],
-                        page_tables,
-                        slot_ids,
-                    }
-                };
-
-                let target_batch = if output_prefix.is_empty() {
-                    if prompt_tokens.len() <= bundle.max_batch_tokens {
-                        make_batch(&lease, prompt_tokens, 0)
-                    } else {
-                        let chunk_cap = bundle.max_batch_tokens.max(1);
-                        let mut pos = 0usize;
-                        while pos + chunk_cap < prompt_tokens.len() {
-                            let b = make_batch(&lease, &prompt_tokens[pos..pos + chunk_cap], pos);
-                            run_warmup_step(bundle, &mut engine, &b).map_err(|err| {
-                                CudaError::new(
-                                    err.category,
-                                    err.subject,
-                                    err.expected,
-                                    err.actual,
-                                    err.message,
-                                )
-                            })?;
-                            lease
-                                .advance_filled_tokens(&prompt_tokens[pos..pos + chunk_cap])
-                                .map_err(CudaError::from)?;
-                            pos += chunk_cap;
-                        }
-                        make_batch(&lease, &prompt_tokens[pos..], pos)
-                    }
+            let target_batch = if output_prefix.is_empty() {
+                if prompt_tokens.len() <= bundle.max_batch_tokens {
+                    state_layout.build_single_prompt_batch(&lease, prompt_tokens, 0)
                 } else {
                     let chunk_cap = bundle.max_batch_tokens.max(1);
                     let mut pos = 0usize;
-                    while pos < prompt_tokens.len() {
-                        let end = (pos + chunk_cap).min(prompt_tokens.len());
-                        let b = make_batch(&lease, &prompt_tokens[pos..end], pos);
-                        run_warmup_step(bundle, &mut engine, &b).map_err(|err| {
-                            CudaError::new(
-                                err.category,
-                                err.subject,
-                                err.expected,
-                                err.actual,
-                                err.message,
-                            )
-                        })?;
+                    while pos + chunk_cap < prompt_tokens.len() {
+                        let b = state_layout.build_single_prompt_batch(
+                            &lease,
+                            &prompt_tokens[pos..pos + chunk_cap],
+                            pos,
+                        );
+                        run_warmup_step(bundle, &mut engine, &b)?;
                         lease
-                            .advance_filled_tokens(&prompt_tokens[pos..end])
-                            .map_err(CudaError::from)?;
-                        pos = end;
+                            .advance_filled_tokens(&prompt_tokens[pos..pos + chunk_cap])
+                            .map_err(map_pool_err)?;
+                        pos += chunk_cap;
                     }
-                    for &prev_tok in &output_prefix[..output_prefix.len() - 1] {
-                        let b = make_batch(&lease, &[prev_tok], pos);
-                        run_warmup_step(bundle, &mut engine, &b).map_err(|err| {
-                            CudaError::new(
-                                err.category,
-                                err.subject,
-                                err.expected,
-                                err.actual,
-                                err.message,
-                            )
-                        })?;
-                        pos += 1;
-                        lease
-                            .advance_filled_tokens(&[prev_tok])
-                            .map_err(CudaError::from)?;
-                    }
-                    let target_tok = output_prefix[output_prefix.len() - 1];
-                    make_batch(&lease, &[target_tok], pos)
-                };
-
-                let mut staged = StepInputs::default();
-                let dispatch = bundle.package.plan_step(&target_batch, &mut staged);
-                validate_dispatch_graph_name(&bundle.default_graph_name, &dispatch)
-                    .map_err(verify_to_cuda_err)?;
-                let dispatched_program = dispatch.program_name;
-
-                let mut active_pages = BTreeMap::new();
-                for (sname, tpp) in &paged_states {
-                    let used_pages = total_len.div_ceil(*tpp as usize);
-                    let pt = lease.page_table();
-                    let mut uniq = BTreeSet::new();
-                    let mut list = Vec::new();
-                    for &pid in &pt[..used_pages.min(pt.len())] {
-                        if uniq.insert(pid) {
-                            list.push(pid);
-                        }
-                    }
-                    active_pages.insert(sname.clone(), list);
+                    state_layout.build_single_prompt_batch(&lease, &prompt_tokens[pos..], pos)
                 }
-                let mut active_slots = BTreeMap::new();
-                if let Some(sid) = lease.slot_id() {
-                    for sname in &per_seq_states {
-                        active_slots.insert(sname.clone(), vec![sid]);
-                    }
+            } else {
+                let chunk_cap = bundle.max_batch_tokens.max(1);
+                let mut pos = 0usize;
+                while pos < prompt_tokens.len() {
+                    let end = (pos + chunk_cap).min(prompt_tokens.len());
+                    let b = state_layout.build_single_prompt_batch(
+                        &lease,
+                        &prompt_tokens[pos..end],
+                        pos,
+                    );
+                    run_warmup_step(bundle, &mut engine, &b)?;
+                    lease
+                        .advance_filled_tokens(&prompt_tokens[pos..end])
+                        .map_err(map_pool_err)?;
+                    pos = end;
                 }
-
-                let mut initial_state_bytes = BTreeMap::new();
-                for sname in graph_a.graph().states.keys() {
-                    let bytes =
-                        read_active_state_bytes(&engine, sname, &active_pages, &active_slots)
-                            .map_err(|err| {
-                                CudaError::new(
-                                    err.category,
-                                    err.subject,
-                                    err.expected,
-                                    err.actual,
-                                    err.message,
-                                )
-                            })?;
-                    initial_state_bytes.insert(sname.clone(), bytes);
+                for &prev_tok in &output_prefix[..output_prefix.len() - 1] {
+                    let b = state_layout.build_single_prompt_batch(&lease, &[prev_tok], pos);
+                    run_warmup_step(bundle, &mut engine, &b)?;
+                    pos += 1;
+                    lease
+                        .advance_filled_tokens(&[prev_tok])
+                        .map_err(map_pool_err)?;
                 }
+                let target_tok = output_prefix[output_prefix.len() - 1];
+                state_layout.build_single_prompt_batch(&lease, &[target_tok], pos)
+            };
 
-                let mut initial_buffer_bytes = BTreeMap::new();
-                for (bname, bdecl) in &graph_a.graph().buffers {
-                    if matches!(bdecl.kind, BufferKind::Carry | BufferKind::InOut)
-                        && !staged.buffers.contains_key(bname)
-                    {
-                        let active_bytes = bdecl.size_bytes.eval(&staged.vars).map_err(|err| {
-                            CudaError::verify(
-                                format!("buffers.{bname}.size_bytes"),
-                                "evaluatable active byte count",
-                                err.clone(),
-                                err,
-                            )
-                        })?;
-                        let len = usize::try_from(active_bytes).map_err(|_| {
-                            CudaError::verify(
-                                format!("buffers.{bname}.size_bytes"),
-                                "size fitting in usize",
-                                active_bytes.to_string(),
-                                "buffer byte size overflow",
-                            )
-                        })?;
-                        let mut buf = vec![0u8; len];
-                        engine.read_buffer_debug(bname, 0, &mut buf)?;
-                        initial_buffer_bytes.insert(bname.clone(), buf);
+            let mut staged = StepInputs::default();
+            let dispatch = bundle.package.plan_step(&target_batch, &mut staged);
+            validate_dispatch_graph_name(&bundle.default_graph_name, &dispatch)?;
+            let dispatched_program = dispatch.program_name;
+
+            let mut active_pages = BTreeMap::new();
+            for (sname, tpp) in &state_layout.paged_states {
+                let used_pages = total_len.div_ceil(*tpp as usize);
+                let pt = lease.page_table();
+                let mut uniq = BTreeSet::new();
+                let mut list = Vec::new();
+                for &pid in &pt[..used_pages.min(pt.len())] {
+                    if uniq.insert(pid) {
+                        list.push(pid);
                     }
                 }
-                drop(lease);
-                let _ = pool.poll(session.ledger()).map_err(CudaError::from)?;
-                Ok((
-                    staged,
-                    dispatched_program,
-                    active_pages,
-                    active_slots,
-                    initial_state_bytes,
-                    initial_buffer_bytes,
-                ))
-            })
-            .map_err(map_cuda_err)?;
+                active_pages.insert(sname.clone(), list);
+            }
+            let mut active_slots = BTreeMap::new();
+            if let Some(sid) = lease.slot_id() {
+                for sname in &state_layout.per_seq_states {
+                    active_slots.insert(sname.clone(), vec![sid]);
+                }
+            }
+
+            let mut initial_state_bytes = BTreeMap::new();
+            for sname in graph_a.graph().states.keys() {
+                let bytes = read_active_state_bytes(&engine, sname, &active_pages, &active_slots)?;
+                initial_state_bytes.insert(sname.clone(), bytes);
+            }
+
+            let mut initial_buffer_bytes = BTreeMap::new();
+            for (bname, bdecl) in &graph_a.graph().buffers {
+                if matches!(bdecl.kind, BufferKind::Carry | BufferKind::InOut)
+                    && !staged.buffers.contains_key(bname)
+                {
+                    let active_bytes = bdecl.size_bytes.eval(&staged.vars).map_err(|err| {
+                        VerifyError::verify(
+                            format!("buffers.{bname}.size_bytes"),
+                            "evaluatable active byte count",
+                            err.clone(),
+                            err,
+                        )
+                    })?;
+                    let len = usize::try_from(active_bytes).map_err(|_| {
+                        VerifyError::verify(
+                            format!("buffers.{bname}.size_bytes"),
+                            "size fitting in usize",
+                            active_bytes.to_string(),
+                            "buffer byte size overflow",
+                        )
+                    })?;
+                    let mut buf = vec![0u8; len];
+                    engine.read_buffer_debug(bname, 0, &mut buf)?;
+                    initial_buffer_bytes.insert(bname.clone(), buf);
+                }
+            }
+            drop(lease);
+            let _ = pool.poll(session.ledger()).map_err(map_pool_err)?;
+            Ok((
+                staged,
+                dispatched_program,
+                active_pages,
+                active_slots,
+                initial_state_bytes,
+                initial_buffer_bytes,
+            ))
+        })?;
 
         Ok(Self {
             bundle,
@@ -392,16 +310,12 @@ impl SpanDiffRunner for GpuSpanDiffRunner<'_> {
     }
 
     fn reset_to_step_start(&mut self) -> Result<(), VerifyError> {
-        self.engine.zero_workspaces().map_err(map_cuda_err)?;
+        self.engine.zero_workspaces()?;
         for (buf_name, payload) in &self.staged.buffers {
-            self.engine
-                .write_input(buf_name, payload)
-                .map_err(map_cuda_err)?;
+            self.engine.write_input(buf_name, payload)?;
         }
         for (buf_name, init_bytes) in &self.initial_buffer_bytes {
-            self.engine
-                .write_buffer_debug(buf_name, 0, init_bytes)
-                .map_err(map_cuda_err)?;
+            self.engine.write_buffer_debug(buf_name, 0, init_bytes)?;
         }
         for (sname, init_bytes) in &self.initial_state_bytes {
             write_active_state_slice(
@@ -421,10 +335,9 @@ impl SpanDiffRunner for GpuSpanDiffRunner<'_> {
         program: &str,
         call_range: Range<usize>,
     ) -> Result<(), VerifyError> {
-        let handle = self.engine.program_handle(program).map_err(map_cuda_err)?;
+        let handle = self.engine.program_handle(program)?;
         self.engine
             .run_call_range_eager(handle, &self.staged.vars, call_range)
-            .map_err(map_cuda_err)
     }
 
     fn read_resource(&self, res: &ResourceId) -> Result<Vec<u8>, VerifyError> {
@@ -432,9 +345,7 @@ impl SpanDiffRunner for GpuSpanDiffRunner<'_> {
             ResourceId::Buffer(name) => {
                 let len = self.active_buffer_len(name)?;
                 let mut out = vec![0u8; len];
-                self.engine
-                    .read_buffer_debug(name, 0, &mut out)
-                    .map_err(map_cuda_err)?;
+                self.engine.read_buffer_debug(name, 0, &mut out)?;
                 Ok(out)
             }
             ResourceId::State(name) => {
@@ -459,9 +370,7 @@ impl SpanDiffRunner for GpuSpanDiffRunner<'_> {
                         "byte offset overflow",
                     )
                 })?;
-                self.engine
-                    .write_buffer_debug(name, off, bytes)
-                    .map_err(map_cuda_err)
+                self.engine.write_buffer_debug(name, off, bytes)
             }
             ResourceId::State(name) => write_active_state_slice(
                 &self.engine,
@@ -480,8 +389,7 @@ impl SpanDiffRunner for GpuSpanDiffRunner<'_> {
         let state_ptrs_before = self.engine.resident().state_device_ptrs();
 
         self.engine
-            .swap_graph(self.graph_b.clone(), &self.bundle.artifact_roots)
-            .map_err(map_cuda_err)?;
+            .swap_graph(self.graph_b.clone(), &self.bundle.artifact_roots)?;
 
         let disk_after = self.store.bytes_read_from_disk();
         self.stats.disk_bytes_read_during_swap = disk_after.saturating_sub(disk_before);
@@ -514,15 +422,33 @@ fn run_warmup_step(
     let dispatch = bundle.package.plan_step(batch, &mut staged);
     validate_dispatch_graph_name(&bundle.default_graph_name, &dispatch)?;
     for (buf_name, payload) in &staged.buffers {
-        engine
-            .write_input(buf_name, payload)
-            .map_err(map_cuda_err)?;
+        engine.write_input(buf_name, payload)?;
     }
-    let prog = engine
-        .program_handle(&dispatch.program_name)
-        .map_err(map_cuda_err)?;
-    let pending = engine.enqueue(prog, &staged.vars).map_err(map_cuda_err)?;
-    engine.synchronize(pending).map_err(map_cuda_err)
+    let prog = engine.program_handle(&dispatch.program_name)?;
+    let pending = engine.enqueue(prog, &staged.vars)?;
+    engine.synchronize(pending)
+}
+
+fn resolve_paged_plane_bytes(
+    state_name: &str,
+    planes: &BTreeMap<String, PagedPlaneLayout>,
+) -> Result<usize, VerifyError> {
+    let plane = planes.get(state_name).ok_or_else(|| {
+        VerifyError::caller_api(
+            format!("states.{state_name}"),
+            "declared paged plane in merged VMM pool",
+            "missing",
+            "paged state plane absent from merged VMM pool",
+        )
+    })?;
+    usize::try_from(plane.logical_bytes).map_err(|_| {
+        VerifyError::caller_api(
+            format!("states.{state_name}"),
+            "plane logical_bytes fitting in usize",
+            plane.logical_bytes.to_string(),
+            "paged plane byte size overflow",
+        )
+    })
 }
 
 fn read_active_state_bytes(
@@ -541,31 +467,14 @@ fn read_active_state_bytes(
     })?;
     match pool.layout() {
         VmmStateLayout::Paged { planes, .. } => {
-            let plane = planes.get(state_name).ok_or_else(|| {
-                VerifyError::caller_api(
-                    format!("states.{state_name}"),
-                    "declared paged plane in merged VMM pool",
-                    "missing",
-                    "paged state plane absent from merged VMM pool",
-                )
-            })?;
-            let pbytes = usize::try_from(plane.logical_bytes).map_err(|_| {
-                VerifyError::caller_api(
-                    format!("states.{state_name}"),
-                    "plane logical_bytes fitting in usize",
-                    plane.logical_bytes.to_string(),
-                    "paged plane byte size overflow",
-                )
-            })?;
+            let pbytes = resolve_paged_plane_bytes(state_name, planes)?;
             let pages = active_pages
                 .get(state_name)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let mut out = Vec::with_capacity(pages.len() * pbytes);
             for &pid in pages {
-                let bytes = pool
-                    .read_plane_page_to_host(state_name, pid)
-                    .map_err(map_cuda_err)?;
+                let bytes = pool.read_plane_page_to_host(state_name, pid)?;
                 out.extend_from_slice(&bytes);
             }
             Ok(out)
@@ -577,12 +486,12 @@ fn read_active_state_bytes(
                 .unwrap_or(&[]);
             let mut out = Vec::with_capacity(slots.len() * (*bytes_per_seq));
             for &sid in slots {
-                let bytes = pool.read_slot_to_host(sid).map_err(map_cuda_err)?;
+                let bytes = pool.read_slot_to_host(sid)?;
                 out.extend_from_slice(&bytes);
             }
             Ok(out)
         }
-        VmmStateLayout::Fixed { .. } => pool.read_fixed_to_host().map_err(map_cuda_err),
+        VmmStateLayout::Fixed { .. } => pool.read_fixed_to_host(),
     }
 }
 
@@ -617,22 +526,7 @@ fn write_active_state_slice(
 
     match pool.layout() {
         VmmStateLayout::Paged { planes, .. } => {
-            let plane = planes.get(state_name).ok_or_else(|| {
-                VerifyError::caller_api(
-                    format!("states.{state_name}"),
-                    "declared paged plane in merged VMM pool",
-                    "missing",
-                    "paged state plane absent from merged VMM pool",
-                )
-            })?;
-            let pbytes = usize::try_from(plane.logical_bytes).map_err(|_| {
-                VerifyError::caller_api(
-                    format!("states.{state_name}"),
-                    "plane logical_bytes fitting in usize",
-                    plane.logical_bytes.to_string(),
-                    "paged plane byte size overflow",
-                )
-            })?;
+            let pbytes = resolve_paged_plane_bytes(state_name, planes)?;
             let pages = active_pages
                 .get(state_name)
                 .map(Vec::as_slice)
@@ -654,8 +548,7 @@ fn write_active_state_slice(
                     pid,
                     in_page,
                     &bytes[src_pos..src_pos + take],
-                )
-                .map_err(map_cuda_err)?;
+                )?;
                 off += take;
                 src_pos += take;
             }
@@ -679,15 +572,12 @@ fn write_active_state_slice(
                     )
                 })?;
                 let take = (bytes.len() - src_pos).min(sbytes - in_slot);
-                pool.write_slot_slice_from_host(sid, in_slot, &bytes[src_pos..src_pos + take])
-                    .map_err(map_cuda_err)?;
+                pool.write_slot_slice_from_host(sid, in_slot, &bytes[src_pos..src_pos + take])?;
                 off += take;
                 src_pos += take;
             }
             Ok(())
         }
-        VmmStateLayout::Fixed { .. } => pool
-            .write_fixed_slice_from_host(off, bytes)
-            .map_err(map_cuda_err),
+        VmmStateLayout::Fixed { .. } => pool.write_fixed_slice_from_host(off, bytes),
     }
 }

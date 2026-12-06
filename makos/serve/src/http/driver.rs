@@ -37,12 +37,29 @@ pub(super) struct CollectedText {
     pub(super) matched_stop: Option<JsonValue>,
 }
 
-pub(super) enum SseUpdateControl {
+pub(super) enum SseChunkAction {
+    Continue,
+    MatchedStop(String),
+    Disconnected,
+}
+
+pub(super) struct SseDriveOutcome {
+    pub(super) completion_tokens: usize,
+    pub(super) finish_reason: String,
+    pub(super) matched_stop: Option<JsonValue>,
+    pub(super) stopped_early: bool,
+}
+
+pub(super) trait SseTextSink {
+    async fn feed_chunk(&mut self, chunk: &str) -> Result<SseChunkAction, ServeError>;
+}
+
+enum SseUpdateControl {
     Update(RequestUpdate),
     Stop,
 }
 
-pub(super) enum TerminalControl {
+enum TerminalControl {
     Finish(String),
     Stop,
 }
@@ -150,8 +167,133 @@ pub(super) async fn collect_non_stream_text(
     })
 }
 
+/// Drives a streaming [`RequestStream`] through incremental detokenization, stop-token-ID checks,
+/// `no_stop_trim`, client-disconnect cancellation, and terminal event handling, forwarding each
+/// non-empty detokenized text chunk to `sink`.
+///
+/// Returns `None` if the client disconnected or an error frame was already sent.
+pub(super) async fn drive_sse_tokens<S: SseTextSink>(
+    engine: &ServeEngine,
+    mut req_stream: RequestStream,
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    stop: &StopConfig,
+    sink: &mut S,
+) -> Option<SseDriveOutcome> {
+    let mut detok = engine
+        .frontend()
+        .incremental_detokenizer(stop.skip_special_tokens);
+    let mut completion_tokens = 0usize;
+    let mut finish_reason = "stop".to_owned();
+    let mut matched_stop: Option<JsonValue> = None;
+    let mut stopped_early = false;
+
+    loop {
+        let update = match next_sse_update(tx, &mut req_stream).await {
+            SseUpdateControl::Update(u) => u,
+            SseUpdateControl::Stop => return None,
+        };
+
+        for tok in update.tokens {
+            if stop.stop_ids.contains(&tok.token_id) {
+                completion_tokens = completion_tokens.saturating_add(1);
+                if stop.no_stop_trim {
+                    match detok.push(tok.token_id) {
+                        Ok(chunk) if !chunk.is_empty() => match sink.feed_chunk(&chunk).await {
+                            Ok(SseChunkAction::Disconnected) => return None,
+                            Ok(SseChunkAction::Continue | SseChunkAction::MatchedStop(_)) => {}
+                            Err(err) => {
+                                let _ = send_sse_error(tx, &err).await;
+                                return None;
+                            }
+                        },
+                        Ok(_) => {}
+                        Err(err) => {
+                            let _ = send_sse_error(tx, &err).await;
+                            return None;
+                        }
+                    }
+                }
+                matched_stop = Some(JsonValue::from(tok.token_id));
+                finish_reason = "stop".to_owned();
+                stopped_early = true;
+                req_stream.abort();
+                break;
+            }
+
+            completion_tokens = completion_tokens.saturating_add(1);
+            let chunk = match detok.push(tok.token_id) {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = send_sse_error(tx, &err).await;
+                    return None;
+                }
+            };
+            if !chunk.is_empty() {
+                match sink.feed_chunk(&chunk).await {
+                    Ok(SseChunkAction::Continue) => {}
+                    Ok(SseChunkAction::MatchedStop(matched)) => {
+                        matched_stop = Some(JsonValue::String(matched));
+                        finish_reason = "stop".to_owned();
+                        stopped_early = true;
+                        req_stream.abort();
+                        break;
+                    }
+                    Ok(SseChunkAction::Disconnected) => return None,
+                    Err(err) => {
+                        let _ = send_sse_error(tx, &err).await;
+                        return None;
+                    }
+                }
+            }
+        }
+
+        if stopped_early {
+            break;
+        }
+
+        if let Some(terminal) = update.terminal {
+            match handle_sse_terminal(tx, &mut req_stream, terminal).await {
+                TerminalControl::Finish(reason) => {
+                    finish_reason = reason;
+                    break;
+                }
+                TerminalControl::Stop => return None,
+            }
+        }
+    }
+
+    if !stopped_early {
+        match detok.finish() {
+            Ok(trailing) if !trailing.is_empty() => match sink.feed_chunk(&trailing).await {
+                Ok(SseChunkAction::Continue) => {}
+                Ok(SseChunkAction::MatchedStop(matched)) => {
+                    matched_stop = Some(JsonValue::String(matched));
+                    finish_reason = "stop".to_owned();
+                }
+                Ok(SseChunkAction::Disconnected) => return None,
+                Err(err) => {
+                    let _ = send_sse_error(tx, &err).await;
+                    return None;
+                }
+            },
+            Ok(_) => {}
+            Err(err) => {
+                let _ = send_sse_error(tx, &err).await;
+                return None;
+            }
+        }
+    }
+
+    Some(SseDriveOutcome {
+        completion_tokens,
+        finish_reason,
+        matched_stop,
+        stopped_early,
+    })
+}
+
 /// Awaits the next scheduler update for an SSE stream while cancelling immediately on client drop.
-pub(super) async fn next_sse_update(
+async fn next_sse_update(
     tx: &mpsc::Sender<Result<Event, Infallible>>,
     req_stream: &mut RequestStream,
 ) -> SseUpdateControl {
@@ -180,7 +322,7 @@ pub(super) async fn next_sse_update(
 }
 
 /// Settles a terminal scheduler event on an SSE stream, emitting an error frame when appropriate.
-pub(super) async fn handle_sse_terminal(
+async fn handle_sse_terminal(
     tx: &mpsc::Sender<Result<Event, Infallible>>,
     req_stream: &mut RequestStream,
     terminal: TerminalState,

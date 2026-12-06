@@ -71,6 +71,22 @@ impl Diagnostic {
         Self::new(ErrorCategory::Verify, subject, expected, actual, message)
     }
 
+    /// Creates a `KernelArtifact`-category diagnostic (missing binary, digest mismatch, ABI mismatch, forbidden SASS).
+    pub fn kernel_artifact(
+        subject: impl Into<String>,
+        expected: impl Into<String>,
+        actual: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::new(
+            ErrorCategory::KernelArtifact,
+            subject,
+            expected,
+            actual,
+            message,
+        )
+    }
+
     /// Creates a `WeightArtifact`-category diagnostic.
     pub fn weight_artifact(
         subject: impl Into<String>,
@@ -95,6 +111,33 @@ impl Diagnostic {
         message: impl Into<String>,
     ) -> Self {
         Self::new(ErrorCategory::CallerApi, subject, expected, actual, message)
+    }
+
+    /// Creates a `CudaDriver`-category diagnostic (driver, runtime library, or device failure).
+    pub fn cuda_driver(
+        subject: impl Into<String>,
+        expected: impl Into<String>,
+        actual: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::new(
+            ErrorCategory::CudaDriver,
+            subject,
+            expected,
+            actual,
+            message,
+        )
+    }
+}
+
+impl From<VerifyErrors> for Diagnostic {
+    fn from(err: VerifyErrors) -> Self {
+        Self::verify(
+            "StepGraph",
+            "verified StepGraph with 0 diagnostics",
+            format!("{} verification error(s)", err.len()),
+            err.to_string(),
+        )
     }
 }
 

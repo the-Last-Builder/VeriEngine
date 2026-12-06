@@ -3,7 +3,6 @@
 //! step-shape tracing.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
@@ -12,15 +11,13 @@ use makos_contract::{
     RequestId, RequestLedger, Scheduler, SchedulerHandle, SchedulerMetrics, TokenOutput,
     spawn_scheduler_with,
 };
-use makos_cuda::{CudaError, ResidentCacheConfig, ResidentCacheSession};
-use makos_pool::{
-    ComputeStreamId, KeyNamespace, Lease, Pool, PoolConfig, PoolError, layout_fingerprint,
-};
+use makos_cuda::{CudaError, ResidentCacheSession};
+use makos_pool::{ComputeStreamId, Lease, Pool, PoolError};
 use makos_step::VerifiedStepGraph;
 use makos_verify::{StepTraceWriter, VerifyError, sample_from_logits_with_params};
 
 use crate::ModelRuntimeBundle;
-use crate::driver::GpuModelRunner;
+use crate::driver::{GpuModelRunner, StateRuntimeLayout};
 
 const DEFAULT_MAX_QUEUE_DEPTH: usize = 256;
 
@@ -111,7 +108,7 @@ impl<'s, 'b, 'r, 'c, 'v> GpuScheduler<'s, 'b, 'r, 'c, 'v> {
     fn cache_enabled(&self) -> bool {
         self.config.vericache_dram_frames > 0
             && self.primary_tpp.is_some()
-            && self.side.per_seq_states.is_empty()
+            && self.side.state_layout.per_seq_states.is_empty()
     }
 
     fn refresh_metrics(&mut self) {
@@ -550,67 +547,16 @@ pub fn spawn_gpu_scheduler(
             }
         };
 
-        let primary_tpp = side.paged_states.first().map(|&(_, tpp)| tpp as usize);
-        if let Some(tpp) = primary_tpp {
-            for &(_, other_tpp) in side.paged_states.iter().skip(1) {
-                if other_tpp as usize != tpp {
-                    let _ = ready_tx.send(Err(VerifyError::verify(
-                        "state_specs.tokens_per_page",
-                        format!("uniform tokens_per_page={tpp}"),
-                        other_tpp.to_string(),
-                        "all Paged states must share tokens_per_page",
-                    )));
-                    return;
-                }
-            }
-        }
-
-        let pool_cfg =
-            match PoolConfig::from_specs(&side.specs, bundle.kv_pool_pages, bundle.per_seq_slots) {
-                Ok(c) => c,
-                Err(err) => {
-                    let _ = ready_tx.send(Err(VerifyError::verify(
-                        "PoolConfig",
-                        "valid state pool configuration",
-                        err.to_string(),
-                        "failed to build PoolConfig for GpuScheduler",
-                    )));
-                    return;
-                }
-            };
-        let fp = match layout_fingerprint(&side.specs, &bundle.layout_tag) {
-            Ok(f) => f,
+        let primary_tpp = side.state_layout.primary_tpp;
+        let (pool, _) = match side.state_layout.build_pool(
+            bundle.kv_pool_pages,
+            bundle.per_seq_slots,
+            &bundle.layout_tag,
+            &config.vericache_tenant_id,
+        ) {
+            Ok(pair) => pair,
             Err(err) => {
-                let _ = ready_tx.send(Err(VerifyError::verify(
-                    "layout_fingerprint",
-                    "valid layout fingerprint",
-                    err.to_string(),
-                    "failed to derive layout fingerprint",
-                )));
-                return;
-            }
-        };
-        let ns = match KeyNamespace::new(&config.vericache_tenant_id, fp) {
-            Ok(n) => n,
-            Err(err) => {
-                let _ = ready_tx.send(Err(VerifyError::verify(
-                    "KeyNamespace",
-                    "valid VeriCache tenant namespace",
-                    err.to_string(),
-                    "failed to construct KeyNamespace",
-                )));
-                return;
-            }
-        };
-        let pool = match Pool::new(pool_cfg, ns) {
-            Ok(p) => p,
-            Err(err) => {
-                let _ = ready_tx.send(Err(VerifyError::verify(
-                    "Pool::new",
-                    "valid Pool",
-                    err.to_string(),
-                    "failed to initialize Pool",
-                )));
+                let _ = ready_tx.send(Err(err));
                 return;
             }
         };
@@ -626,23 +572,16 @@ pub fn spawn_gpu_scheduler(
             None => None,
         };
 
-        let cache_cfg = if config.vericache_dram_frames > 0 {
-            let mut cfg = ResidentCacheConfig::new(config.vericache_dram_frames);
-            if let Some(ref nvme_dir) = config.vericache_nvme_dir {
-                if let Err(err) = fs::create_dir_all(nvme_dir) {
-                    let _ = ready_tx.send(Err(VerifyError::caller_api(
-                        nvme_dir.display().to_string(),
-                        "creatable NVMe cache directory",
-                        err.to_string(),
-                        "failed to create VeriCache NVMe directory",
-                    )));
-                    return;
-                }
-                cfg = cfg.with_nvme(nvme_dir, config.vericache_nvme_frames);
+        let cache_cfg = match StateRuntimeLayout::build_cache_config(
+            config.vericache_dram_frames,
+            config.vericache_nvme_dir.as_deref(),
+            config.vericache_nvme_frames,
+        ) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                let _ = ready_tx.send(Err(err));
+                return;
             }
-            cfg
-        } else {
-            ResidentCacheConfig::ephemeral()
         };
 
         let eos_token_ids: BTreeSet<u32> =
@@ -699,13 +638,7 @@ pub fn spawn_gpu_scheduler(
         if let Err(err) = session_res
             && let Some(tx) = ready_slot.take()
         {
-            let _ = tx.send(Err(VerifyError::new(
-                err.category,
-                err.subject,
-                err.expected,
-                err.actual,
-                err.message,
-            )));
+            let _ = tx.send(Err(err));
         }
     });
 

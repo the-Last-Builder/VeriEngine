@@ -21,9 +21,8 @@ use crate::error::ServeError;
 use crate::parser::StopTracker;
 
 use super::driver::{
-    ResponseMeta, SSE_CHANNEL_CAPACITY, SseUpdateControl, StopConfig, TerminalControl,
-    collect_non_stream_text, handle_sse_terminal, next_sse_update, send_sse_done, send_sse_error,
-    send_sse_json,
+    ResponseMeta, SSE_CHANNEL_CAPACITY, SseChunkAction, SseTextSink, StopConfig,
+    collect_non_stream_text, drive_sse_tokens, send_sse_done, send_sse_json,
 };
 use super::{
     build_sampling_params, collect_stop_ids, collect_stop_strings, extract_logit_mask,
@@ -186,22 +185,35 @@ async fn send_completion_chunk(
     .await
 }
 
+struct CompletionSseSink<'a> {
+    tx: &'a mpsc::Sender<Result<Event, Infallible>>,
+    meta: &'a ResponseMeta,
+    stop_tracker: StopTracker,
+}
+
+impl SseTextSink for CompletionSseSink<'_> {
+    async fn feed_chunk(&mut self, chunk: &str) -> Result<SseChunkAction, ServeError> {
+        let step = self.stop_tracker.push(chunk);
+        if !step.emit.is_empty()
+            && !send_completion_chunk(self.tx, self.meta, step.emit, None).await
+        {
+            return Ok(SseChunkAction::Disconnected);
+        }
+        Ok(match step.matched {
+            Some(matched) => SseChunkAction::MatchedStop(matched),
+            None => SseChunkAction::Continue,
+        })
+    }
+}
+
 async fn run_completion_sse(
     engine: ServeEngine,
-    mut req_stream: RequestStream,
+    req_stream: RequestStream,
     tx: mpsc::Sender<Result<Event, Infallible>>,
     meta: ResponseMeta,
     stop: StopConfig,
     echo_text: Option<String>,
 ) {
-    let mut detok = engine
-        .frontend()
-        .incremental_detokenizer(stop.skip_special_tokens);
-    let mut stop_tracker = StopTracker::new(stop.stop_strings, stop.no_stop_trim);
-    let mut completion_tokens = 0usize;
-    let mut finish_reason = "stop".to_owned();
-    let mut stopped_early = false;
-
     if let Some(echo) = echo_text
         && !echo.is_empty()
         && !send_completion_chunk(&tx, &meta, echo, None).await
@@ -209,102 +221,23 @@ async fn run_completion_sse(
         return;
     }
 
-    loop {
-        let update = match next_sse_update(&tx, &mut req_stream).await {
-            SseUpdateControl::Update(u) => u,
-            SseUpdateControl::Stop => return,
-        };
+    let mut sink = CompletionSseSink {
+        tx: &tx,
+        meta: &meta,
+        stop_tracker: StopTracker::new(stop.stop_strings.clone(), stop.no_stop_trim),
+    };
+    let Some(outcome) = drive_sse_tokens(&engine, req_stream, &tx, &stop, &mut sink).await else {
+        return;
+    };
 
-        for tok in update.tokens {
-            if stop.stop_ids.contains(&tok.token_id) {
-                completion_tokens = completion_tokens.saturating_add(1);
-                if stop.no_stop_trim {
-                    match detok.push(tok.token_id) {
-                        Ok(chunk) => {
-                            let step = stop_tracker.push(&chunk);
-                            if !step.emit.is_empty()
-                                && !send_completion_chunk(&tx, &meta, step.emit, None).await
-                            {
-                                return;
-                            }
-                        }
-                        Err(err) => {
-                            let _ = send_sse_error(&tx, &err).await;
-                            return;
-                        }
-                    }
-                }
-                finish_reason = "stop".to_owned();
-                stopped_early = true;
-                req_stream.abort();
-                break;
-            }
-
-            completion_tokens = completion_tokens.saturating_add(1);
-            let chunk = match detok.push(tok.token_id) {
-                Ok(c) => c,
-                Err(err) => {
-                    let _ = send_sse_error(&tx, &err).await;
-                    return;
-                }
-            };
-            if !chunk.is_empty() {
-                let step = stop_tracker.push(&chunk);
-                if !step.emit.is_empty()
-                    && !send_completion_chunk(&tx, &meta, step.emit, None).await
-                {
-                    return;
-                }
-                if step.matched.is_some() {
-                    finish_reason = "stop".to_owned();
-                    stopped_early = true;
-                    req_stream.abort();
-                    break;
-                }
-            }
-        }
-
-        if stopped_early {
-            break;
-        }
-
-        if let Some(terminal) = update.terminal {
-            match handle_sse_terminal(&tx, &mut req_stream, terminal).await {
-                TerminalControl::Finish(reason) => {
-                    finish_reason = reason;
-                    break;
-                }
-                TerminalControl::Stop => return,
-            }
-        }
-    }
-
-    if !stopped_early {
-        let mut trailing_emit = String::new();
-        match detok.finish() {
-            Ok(trailing) => {
-                if !trailing.is_empty() {
-                    let step = stop_tracker.push(&trailing);
-                    trailing_emit.push_str(&step.emit);
-                    if step.matched.is_some() {
-                        finish_reason = "stop".to_owned();
-                    }
-                }
-                trailing_emit.push_str(&stop_tracker.flush());
-            }
-            Err(err) => {
-                let _ = send_sse_error(&tx, &err).await;
-                return;
-            }
-        }
-        if !trailing_emit.is_empty()
-            && !send_completion_chunk(&tx, &meta, trailing_emit, None).await
-        {
+    if !outcome.stopped_early {
+        let flushed = sink.stop_tracker.flush();
+        if !flushed.is_empty() && !send_completion_chunk(&tx, &meta, flushed, None).await {
             return;
         }
     }
 
-    if !send_completion_chunk(&tx, &meta, String::new(), Some(finish_reason)).await {
+    if !send_completion_chunk(&tx, &meta, String::new(), Some(outcome.finish_reason)).await {
         return;
     }
 
@@ -318,7 +251,10 @@ async fn run_completion_sse(
                 choices: Vec::new(),
                 model: meta.model,
                 system_fingerprint: None,
-                usage: Some(usage_from_counts(meta.prompt_len, completion_tokens)),
+                usage: Some(usage_from_counts(
+                    meta.prompt_len,
+                    outcome.completion_tokens,
+                )),
             },
         )
         .await

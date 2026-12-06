@@ -1,16 +1,9 @@
 use std::fs;
-use std::path::PathBuf;
 
 use crate::ir::{ErrorCategory, ShardAxis, WeightBind, WeightShard};
+use crate::test_util::TestTempDir;
 
 use super::*;
-
-fn temp_safetensors_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("makos-step-st-{}-{tag}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 fn u32_bytes(vals: &[u32]) -> Vec<u8> {
     vals.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -26,7 +19,7 @@ fn sha256_hex_matches_known_digest() {
 
 #[test]
 fn safetensors_pread_supports_row_col_shard_concat_interleave_and_by_group() {
-    let dir = temp_safetensors_dir("bind_all");
+    let dir = TestTempDir::new("st-bind-all");
     let st_path = dir.join("model.safetensors");
 
     // Matrix A: [4, 4] u32 = 0..16
@@ -38,7 +31,7 @@ fn safetensors_pread_supports_row_col_shard_concat_interleave_and_by_group() {
     map.insert("b".to_owned(), (DType::U32, vec![4, 4], u32_bytes(&b_vals)));
     write_safetensors(&st_path, &map).unwrap();
 
-    let store = SafetensorsDir::open(&dir).unwrap();
+    let store = SafetensorsDir::open(&dir.path).unwrap();
     assert_eq!(store.tensor_names(), vec!["a", "b"]);
     assert_eq!(store.bytes_read_from_disk(), 0);
 
@@ -146,8 +139,6 @@ fn safetensors_pread_supports_row_col_shard_concat_interleave_and_by_group() {
     // 6. Wrong expected size fails with WeightArtifact.
     let err = resolve_weight_bind("w_bad", &by_group, DType::U32, 128, &store, &ranks).unwrap_err();
     assert_eq!(err.category, ErrorCategory::WeightArtifact);
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -212,7 +203,7 @@ fn zero_dim_concat_and_interleave_do_not_panic_on_zero_stride() {
 
 #[test]
 fn safetensors_allows_unused_f64_i16_bool_and_parallelizes_large_multi_segment_concat() {
-    let dir = temp_safetensors_dir("aux_and_parallel");
+    let dir = TestTempDir::new("st-aux-and-parallel");
     let st_path = dir.join("model.safetensors");
 
     // Build a raw safetensors file containing an unused F64 tensor, an unused BOOL tensor,
@@ -293,8 +284,6 @@ fn safetensors_allows_unused_f64_i16_bool_and_parallelizes_large_multi_segment_c
     let row_bytes = 256 * 4;
     assert_eq!(&out[..row_bytes], &a_bytes[..row_bytes]);
     assert_eq!(&out[row_bytes..2 * row_bytes], &b_bytes[..row_bytes]);
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -340,7 +329,7 @@ fn rank_assignment_single_gpu_defaults_and_topology_validation() {
     // F8_E8M0 block scales bind natively via WeightBind and round-trip through
     // write_safetensors; BOOL and C64 auxiliary tensors open cleanly and fail lazily only if
     // bound.
-    let dir = temp_safetensors_dir("aux_e8m0");
+    let dir = TestTempDir::new("st-aux-e8m0");
     let st_path = dir.join("model.safetensors");
     let e8m0_vals: [u8; 4] = [0x7f, 0x80, 0x81, 0x7e];
     let header = serde_json::json!({
@@ -403,5 +392,4 @@ fn rank_assignment_single_gpu_defaults_and_topology_validation() {
         store.meta("aux.c64").unwrap_err().category,
         ErrorCategory::WeightArtifact
     );
-    let _ = fs::remove_dir_all(&dir);
 }

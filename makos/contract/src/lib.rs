@@ -15,7 +15,10 @@ pub mod types;
 pub use bindings::{GraphRoleBindings, ProgramRoleBindings, RoleBindingError, RoleBindingErrors};
 pub use ledger::{LedgerError, RequestLedger};
 pub use makos_step::ErrorCategory;
-pub use model::{ModelPackage, StepBatch, StepDispatch, StepInputs, WeightPlan, WeightSpec};
+pub use model::{
+    ModelPackage, StepBatch, StepDispatch, StepInputs, WeightPlan, WeightSpec, state_spec_to_decl,
+    state_spec_to_kind, state_specs_from_graph,
+};
 pub use scheduler::{
     Scheduler, SchedulerDriver, SchedulerHandle, SchedulerLoop, SubmitHandle, spawn_scheduler,
     spawn_scheduler_with,

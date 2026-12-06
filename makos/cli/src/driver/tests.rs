@@ -61,3 +61,44 @@ fn validate_dispatch_graph_name_accepts_match_and_rejects_mismatch() {
     assert_eq!(err.expected, "main_graph");
     assert_eq!(err.actual, "other_graph");
 }
+
+#[test]
+fn state_runtime_layout_validates_uniform_tokens_per_page() {
+    let valid = vec![
+        makos_pool::StateSpec::Paged {
+            name: "kv_a".to_owned(),
+            bytes_per_token: 256,
+            tokens_per_page: 16,
+        },
+        makos_pool::StateSpec::Paged {
+            name: "kv_b".to_owned(),
+            bytes_per_token: 512,
+            tokens_per_page: 16,
+        },
+        makos_pool::StateSpec::PerSeq {
+            name: "recurrent".to_owned(),
+            bytes_per_seq: 128,
+        },
+    ];
+    let layout = StateRuntimeLayout::from_specs(valid, 40).unwrap();
+    assert_eq!(layout.primary_tpp, Some(16));
+    assert_eq!(layout.max_pages_per_seq, 3);
+    assert_eq!(layout.paged_states.len(), 2);
+    assert_eq!(layout.per_seq_states, vec!["recurrent".to_owned()]);
+
+    let mismatched = vec![
+        makos_pool::StateSpec::Paged {
+            name: "kv_a".to_owned(),
+            bytes_per_token: 256,
+            tokens_per_page: 16,
+        },
+        makos_pool::StateSpec::Paged {
+            name: "kv_b".to_owned(),
+            bytes_per_token: 512,
+            tokens_per_page: 32,
+        },
+    ];
+    let err = StateRuntimeLayout::from_specs(mismatched, 40).unwrap_err();
+    assert_eq!(err.category, makos_step::ErrorCategory::Verify);
+    assert_eq!(err.subject, "state_specs.tokens_per_page");
+}

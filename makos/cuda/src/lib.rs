@@ -20,7 +20,7 @@ pub use artifact::{
     scan_peer_sass_forbidden, sha256_hex, verify_artifact_sha256,
 };
 pub use engine::{BufferHandle, Engine, EngineConfig, PendingStep, ProgramHandle, VarHandle};
-pub use error::CudaError;
+pub use error::{CudaError, pool_error};
 pub use memory::{DeviceBuffer, VmmStateLayout, VmmStatePool};
 pub use resident::{
     ResidentCacheConfig, ResidentCacheSession, ResidentResources, ResidentWeight, StatePoolCapacity,

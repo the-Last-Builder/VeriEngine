@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,6 +18,10 @@ use crate::frontend::TextFrontend;
 use crate::parser::ParserFactories;
 
 const DEFAULT_MAX_TOKENS: usize = 1024;
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Configuration for [`ServeEngine`] and the HTTP server.
 #[derive(Clone, Debug)]
@@ -80,10 +84,7 @@ struct ServeEngineInner {
 impl Drop for ServeEngineInner {
     fn drop(&mut self) {
         self.submit_handle.request_shutdown();
-        let handle = {
-            let mut guard = self.demux_thread.lock().unwrap_or_else(|p| p.into_inner());
-            guard.take()
-        };
+        let handle = lock_unpoisoned(&self.demux_thread).take();
         if let Some(join) = handle {
             let _ = join.join();
         }
@@ -149,10 +150,7 @@ impl ServeEngine {
             .spawn(move || run_demux_loop(scheduler_handle, demux_inner))
             .map_err(|err| ServeError::config(format!("failed to spawn demux thread: {err}")))?;
 
-        {
-            let mut guard = inner.demux_thread.lock().unwrap_or_else(|p| p.into_inner());
-            *guard = Some(join);
-        }
+        *lock_unpoisoned(&inner.demux_thread) = Some(join);
 
         Ok(Self { inner })
     }
@@ -204,7 +202,7 @@ impl ServeEngine {
 
     /// Most recently observed scheduler metrics snapshot.
     pub fn metrics(&self) -> SchedulerMetrics {
-        *self.inner.metrics.lock().unwrap_or_else(|p| p.into_inner())
+        *lock_unpoisoned(&self.inner.metrics)
     }
 
     /// Current engine lifecycle state.
@@ -243,10 +241,7 @@ impl ServeEngine {
         req.id = id;
 
         let (tx, rx) = mpsc::unbounded_channel();
-        {
-            let mut pending = self.inner.pending.lock().unwrap_or_else(|p| p.into_inner());
-            pending.insert(id, tx);
-        }
+        lock_unpoisoned(&self.inner.pending).insert(id, tx);
 
         match self.inner.submit_handle.submit(req) {
             Ok(abort) => Ok(RequestStream {
@@ -257,8 +252,7 @@ impl ServeEngine {
                 completed: false,
             }),
             Err(err) => {
-                let mut pending = self.inner.pending.lock().unwrap_or_else(|p| p.into_inner());
-                pending.remove(&id);
+                lock_unpoisoned(&self.inner.pending).remove(&id);
                 Err(ServeError::ServiceUnavailable {
                     message: err.to_string(),
                 })
@@ -277,14 +271,7 @@ impl ServeEngine {
             }
         });
         self.inner.submit_handle.request_shutdown();
-        let handle = {
-            let mut guard = self
-                .inner
-                .demux_thread
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            guard.take()
-        };
+        let handle = lock_unpoisoned(&self.inner.demux_thread).take();
         if let Some(join) = handle {
             let _ = join.join();
         }
@@ -332,8 +319,7 @@ impl Drop for RequestStream {
         if !self.completed {
             self.abort.abort();
         }
-        let mut pending = self.inner.pending.lock().unwrap_or_else(|p| p.into_inner());
-        pending.remove(&self.id);
+        lock_unpoisoned(&self.inner.pending).remove(&self.id);
     }
 }
 
@@ -341,12 +327,9 @@ fn run_demux_loop(scheduler_handle: SchedulerHandle, inner: Arc<ServeEngineInner
     let mut fatal_message: Option<String> = None;
 
     while let Some(step) = scheduler_handle.recv_step() {
-        {
-            let mut metrics = inner.metrics.lock().unwrap_or_else(|p| p.into_inner());
-            *metrics = step.metrics;
-        }
+        *lock_unpoisoned(&inner.metrics) = step.metrics;
 
-        let mut pending = inner.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let mut pending = lock_unpoisoned(&inner.pending);
         for update in step.updates {
             if let Some(TerminalState::Finished(FinishReason::EngineError(ref msg))) =
                 update.terminal
@@ -375,7 +358,7 @@ fn run_demux_loop(scheduler_handle: SchedulerHandle, inner: Arc<ServeEngineInner
     // Scheduler output channel closed: drop any remaining per-request senders so all awaiting
     // HTTP handlers settle immediately, and ensure server shutdown state is broadcast.
     let had_pending = {
-        let mut pending = inner.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let mut pending = lock_unpoisoned(&inner.pending);
         let non_empty = !pending.is_empty();
         pending.clear();
         non_empty

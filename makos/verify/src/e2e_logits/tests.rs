@@ -1,5 +1,3 @@
-use std::fs;
-
 use crate::corpus::{CorpusTier, load_builtin_corpus};
 use crate::parquet_io::{read_baseline_parquet, write_baseline_parquet};
 use crate::report::Verdict;
@@ -199,9 +197,7 @@ fn record_parquet_roundtrip_and_self_calibrated_pass_fail_and_batch_invariant() 
     );
 
     // Parquet roundtrip + pinned SHA-256 verification.
-    let tmp = std::env::temp_dir().join(format!("makos-verify-e2e-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp).unwrap();
+    let tmp = crate::test_util::TestTempDir::new("e2e");
     let pq_path = tmp.join("ref.parquet");
     let file_sha = write_baseline_parquet(&pq_path, &rec.baseline).unwrap();
     let (loaded, loaded_sha) = read_baseline_parquet(&pq_path, Some(&file_sha)).unwrap();
@@ -309,8 +305,6 @@ fn record_parquet_roundtrip_and_self_calibrated_pass_fail_and_batch_invariant() 
     assert_eq!(bi_pass.mismatch_elements_reversed, 0);
     assert_eq!(bi_pass.step_mismatch_elements_mixed, 0);
     assert_eq!(bi_pass.step_mismatch_elements_reversed, 0);
-
-    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]

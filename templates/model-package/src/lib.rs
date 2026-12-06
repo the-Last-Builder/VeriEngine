@@ -12,11 +12,12 @@ pub mod weights;
 
 use std::collections::BTreeMap;
 
-use makos_contract::{Capabilities, ModelPackage, StepBatch, StepDispatch, StepInputs, WeightPlan};
+use makos_contract::{Capabilities, ModelPackage, StepBatch, StepDispatch, StepInputs};
 use makos_pool::StateSpec;
-use makos_step::{StepGraph, verify};
+use makos_step::StepGraph;
 
 pub use config::ToyModelConfig;
+pub use makos_cli::pack_page_tables;
 pub use oracle::ToyOracle;
 pub use state::{KV_STATE_NAME, REC_STATE_NAME, toy_state_specs};
 pub use steps::{
@@ -64,14 +65,6 @@ impl ModelPackage for ToyModelPackage {
         toy_state_specs(&self.config)
     }
 
-    fn weight_plan(&self) -> WeightPlan {
-        let graph = build_toy_step_graph(&self.config, &self.kernels);
-        match verify(graph) {
-            Ok(verified) => WeightPlan::from_verified(&verified),
-            Err(_) => WeightPlan::default(),
-        }
-    }
-
     fn build_reference_graphs(&self) -> BTreeMap<String, StepGraph> {
         BTreeMap::from([(
             TOY_GRAPH_NAME.to_owned(),
@@ -82,17 +75,6 @@ impl ModelPackage for ToyModelPackage {
     fn plan_step(&self, batch: &StepBatch, out: &mut StepInputs) -> StepDispatch {
         plan_toy_step(batch, out)
     }
-}
-
-/// Packs one or more sequence page tables into a flat `[seqs, max_pages_per_seq]` buffer.
-pub fn pack_page_tables(tables: &[&[u32]], max_pages_per_seq: usize) -> Vec<u32> {
-    let mut flat = vec![0u32; tables.len() * max_pages_per_seq];
-    for (seq_idx, pt) in tables.iter().enumerate() {
-        let count = pt.len().min(max_pages_per_seq);
-        flat[seq_idx * max_pages_per_seq..seq_idx * max_pages_per_seq + count]
-            .copy_from_slice(&pt[..count]);
-    }
-    flat
 }
 
 #[cfg(test)]

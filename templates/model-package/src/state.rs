@@ -1,7 +1,8 @@
 //! Opaque byte-level persistent state declarations (`Paged` KV + `PerSeq` recurrent slot).
 
+use makos_contract::state_spec_to_decl;
 use makos_pool::StateSpec;
-use makos_step::{StateDecl, StateKind};
+use makos_step::StateDecl;
 
 use crate::config::ToyModelConfig;
 
@@ -38,29 +39,10 @@ pub fn toy_state_specs(cfg: &ToyModelConfig) -> Vec<StateSpec> {
     ]
 }
 
-/// Matching `StepGraph` state declarations for `kv_pages` and `rec_slots`.
+/// Matching `StepGraph` state declarations derived directly from [`toy_state_specs`].
 pub fn toy_step_state_decls(cfg: &ToyModelConfig) -> Vec<(String, StateDecl)> {
-    vec![
-        (
-            KV_STATE_NAME.to_owned(),
-            StateDecl {
-                kind: StateKind::Paged {
-                    bytes_per_token: kv_bytes_per_token(cfg),
-                    tokens_per_page: cfg.tokens_per_page,
-                },
-                export: false,
-                shard: None,
-            },
-        ),
-        (
-            REC_STATE_NAME.to_owned(),
-            StateDecl {
-                kind: StateKind::PerSeq {
-                    bytes_per_seq: rec_bytes_per_seq(cfg),
-                },
-                export: false,
-                shard: None,
-            },
-        ),
-    ]
+    toy_state_specs(cfg)
+        .iter()
+        .map(|spec| (spec.name().to_owned(), state_spec_to_decl(spec, false)))
+        .collect()
 }
