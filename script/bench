@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MAKOS_ENV_NAME="bench"
+MAKOS_IMAGE="${MAKOS_IMAGE:-${MAKOS_BENCH_IMAGE:-localhost/makos-bench:13.0.2}}"
+MAKOS_CONTAINERFILE="$ROOT/image/Containerfile.bench"
+
+# shellcheck source=script/lib/container.sh
+source "$ROOT/script/lib/container.sh"
+makos_container_main "$@"

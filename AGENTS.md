@@ -24,8 +24,8 @@ This file is the authoritative engineering specification for all human developer
 │   ├── model-package/    # One-Shot standalone model package scaffold (includes exact-oracle Toy model)
 │   ├── policy/           # Pure functional scheduling & VeriCache policy template (CPU simulation gated)
 │   └── topology/         # Multi-GPU parallelism (TP/EP/CP/PP) & P/D handoff topology template
-├── script/               # Container wrapper entrypoints (script/dev is the canonical interface)
-├── image/                # Pinned dev/bench container definitions (CUDA 13.0.2 + Rust 1.99.1 + Verus + ast-grep)
+├── script/               # Thin container wrapper entrypoints (script/{dev,verify,perf,bench} + lib/container.sh)
+├── image/                # Pinned dev/verify/perf/bench container definitions (CUDA 13.0.2 + Rust 1.99.1)
 └── archive/              # Local archived legacy code (.gitignored; NEVER read, cite, copy, or scan)
 ```
 
@@ -89,10 +89,10 @@ Run all compilation, lints, audits, and tests inside the pinned development cont
 
 | Task | Command | Notes |
 |---|---|---|
-| Full workspace compile check | `just workspace-check` | Checks compilation across all workspace crates |
-| `VeriCache` formal fast gate | `./script/dev exec just --justfile vericache/Justfile check` | Z3 verification + `--no-cheating` + AST/TCB audit |
-| `makos` CPU gate | `just makos-check` | `fmt --check` + `clippy -D warnings` + `ast-grep` redline audit + all CPU unit, property, and template `cpu_gate` tests |
-| External model package audit | `./script/dev exec ./makos/scripts/audit-package.sh <repo>` | Enforces the full `model-package` tier gate (DAG allowlist, zero unsafe, zero build-time CUDA link, `clippy.toml`, scoped `ast-grep` rules) |
+| Full workspace compile check | `just check workspace` | Checks compilation across all workspace crates |
+| `VeriCache` formal fast gate | `just check vericache` | Z3 verification + `--no-cheating` + AST/TCB audit |
+| `makos` CPU gate | `just check makos` | `fmt --check` + `clippy -D warnings` + `ast-grep` redline audit + all CPU unit, property, and template `cpu_gate` tests |
+| External model package audit | `just audit package <repo>` | Enforces the full `model-package` tier gate (DAG allowlist, zero unsafe, zero build-time CUDA link, `clippy.toml`, scoped `ast-grep` rules) |
 | Single-GPU container command | `just gpu <id> <cmd>` | Pass the explicitly allocated GPU index |
 
 - **GPU Discipline**:

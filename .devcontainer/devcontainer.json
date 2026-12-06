@@ -1,6 +1,6 @@
 {
-  "name": "VeriFlow Dev (CUDA 13.0.2, rootless Podman)",
-  "image": "localhost/vf-dev:13.0.2",
+  "name": "Makos Dev (CUDA 13.0.2, rootless Podman)",
+  "image": "localhost/makos-dev:13.0.2",
   "workspaceFolder": "/workspace",
   "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind,consistency=cached",
   "remoteUser": "root",

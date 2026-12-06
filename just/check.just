@@ -1,0 +1,49 @@
+set working-directory := '..'
+
+makos_pkgs := "-p makos-pool -p makos-step -p makos-contract -p makos-cuda -p makos-verify -p makos-cli -p makos-model-package-template"
+
+[private]
+default:
+    @just --list check
+
+# Full makos CPU gate (zero GPU required): fmt + clippy + redline audits + CPU unit, property, and template tests.
+makos:
+    script/dev exec bash -euo pipefail -c '\
+        cargo fmt {{makos_pkgs}} -- --check && \
+        cargo clippy {{makos_pkgs}} --all-targets --no-deps -- -D warnings && \
+        ast-grep test -c makos/sgconfig.yml --skip-snapshot-tests && \
+        ./makos/scripts/audit-redlines.sh && \
+        cargo test -p makos-pool -p makos-step -p makos-contract -p makos-verify && \
+        cargo test -p makos-cuda --lib -- --skip ::gpu_tests:: && \
+        cargo test -p makos-cli --lib && \
+        cargo test -p makos-model-package-template --lib && \
+        cargo test -p makos-model-package-template --test cpu_gate \
+    '
+
+# Explicit single-GPU makos integration gate (fails explicitly if GPU or nvcc is unavailable).
+gpu gpus="0":
+    script/dev gpu {{gpus}} bash -euo pipefail -c '\
+        cargo test -p makos-cuda --lib ::gpu_tests:: -- --nocapture && \
+        cargo test -p makos-cuda --test gpu_runtime -- --nocapture && \
+        cargo test -p makos-model-package-template --test gpu_toy -- --nocapture \
+    '
+
+# VeriCache formal fast gate (runs in makos-verify): Z3 verify + --no-cheating + AST/TCB audit + verusfmt check.
+vericache:
+    script/verify exec just --justfile vericache/Justfile check
+
+# VeriCache high-assurance dual-SMT gate (runs in makos-verify): (Z3 AND CVC5) verify + audit + verusfmt check.
+vericache-dual:
+    script/verify exec just --justfile vericache/Justfile check-dual
+
+# Compile the default verified VeriCache core crates without running proofs.
+cache:
+    script/dev exec cargo check
+
+# Compile every monorepo workspace crate, including API, bench, Python, and makos crates.
+workspace:
+    script/dev exec cargo check --workspace
+
+# Fast dev container image and toolchain smoke test.
+smoke:
+    script/dev exec bash -lc 'rustc --version && cargo --version && python3 --version && nvcc --version | tail -4 && ast-grep --version && just --version && rg --version'

@@ -3,7 +3,7 @@
 //! Explicit single-GPU integration tests for `makos-cuda`.
 //!
 //! These tests NEVER skip silently when a GPU or `nvcc` is absent; run them only on a host
-//! with an allocated NVIDIA GPU (for example, via `script/vast` or `just makos-gpu-check`).
+//! with an allocated NVIDIA GPU (for example, via `script/vast` or `just check gpu`).
 
 use std::collections::BTreeMap;
 use std::fs;

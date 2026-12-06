@@ -1,5 +1,8 @@
 *.sh text eol=lf
 script/dev text eol=lf
+script/verify text eol=lf
+script/perf text eol=lf
+script/bench text eol=lf
 script/proxy-forward text eol=lf
 *.toml text eol=lf
 *.json text eol=lf

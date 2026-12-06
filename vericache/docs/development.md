@@ -2,19 +2,19 @@
 
 ## 1. Container Toolchain (`/opt/vericache`)
 
-VeriCache builds and verifies offline inside the container image `localhost/vf-dev:13.0.2` (defined in the repository-root `image/Containerfile.dev`, pinned versions in `image/artifacts.env` and `vericache/verus.pin`):
+VeriCache compiles erased Rust inside `localhost/makos-dev:13.0.2` (`image/Containerfile.dev`) and runs formal Verus verification, `verusfmt`, and `tree-sitter-verus` audits inside `localhost/makos-verify:13.0.2` (`image/Containerfile.verify`, built `FROM localhost/makos-dev:13.0.2`, pinned versions in `image/artifacts.env` and `vericache/verus.pin`):
 
 - **Base**: `nvcr.io/nvidia/cuda:13.0.2-devel-ubuntu24.04` (CUDA toolkit, `ibverbs-providers`, `libibverbs-dev`)
-- **Rust / Verus**: Rust `1.99.1`, Verus `0.2026.11.02.8bf68ee`
-- **SMT Solvers**: Z3 `4.16.0` (`VERUS_Z3_PATH`), CVC5 `1.3.4` (`VERUS_CVC5_PATH`)
-- **Tooling**: `verusfmt` `v0.7.4`, `ast-grep` `0.51.3` + `tree-sitter-verus` (`0c939ef2`), `just` `1.59.0`
+- **Rust / Verus**: Rust `1.99.1`, Verus `0.2026.11.02.8bf68ee` (source in `makos-dev`; prover binaries in `makos-verify`)
+- **SMT Solvers (`makos-verify`)**: Z3 `4.16.0` (`VERUS_Z3_PATH`), CVC5 `1.3.4` (`VERUS_CVC5_PATH`)
+- **Tooling**: `ast-grep` `0.51.3`, `just` `1.59.0` (`makos-dev`); `verusfmt` `v0.7.4` + `tree-sitter-verus` (`0c939ef2`) (`makos-verify`)
 
-Use `script/dev` from the repository root:
+Use `script/verify` (for formal proofs/audits) and `script/dev` (for erased builds/hardware tests) from the repository root:
 
 ```bash
-./script/dev exec <cmd...>   # Run offline CPU command inside container
-./script/dev shell           # Interactive shell in /workspace
-./script/dev build           # Rebuild container image from image/Containerfile.dev
+./script/verify exec <cmd...>  # Run Verus / audit / verusfmt inside makos-verify
+./script/dev exec <cmd...>     # Run erased CPU build/test inside makos-dev
+./script/verify build          # Rebuild localhost/makos-verify:13.0.2 (after ./script/dev build)
 ```
 
 VS Code / Cursor DevContainer configuration is provided in the repository-root `.devcontainer/devcontainer.json` with `CARGO_NET_OFFLINE=true`, `rust-analyzer`, and `ast-grep-vscode`.
@@ -23,7 +23,7 @@ VS Code / Cursor DevContainer configuration is provided in the repository-root `
 
 ## 2. Common `just` Recipes
 
-VeriCache-focused `vericache/Justfile` (run via `./script/dev exec just --justfile vericache/Justfile <recipe>`):
+VeriCache-focused `vericache/Justfile` (run via `just check vericache` or `./script/verify exec just --justfile vericache/Justfile <recipe>`):
 
 | Recipe | Purpose |
 |---|---|

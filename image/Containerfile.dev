@@ -6,12 +6,10 @@ ARG HTTP_PROXY
 ARG HTTPS_PROXY
 
 ENV DEBIAN_FRONTEND=noninteractive \
-    RUSTUP_HOME=/opt/vf/rustup \
-    CARGO_HOME=/opt/vf/cargo \
-    VERUS_Z3_PATH=/opt/vericache/z3/bin/z3 \
-    VERUS_CVC5_PATH=/opt/vericache/cvc5/bin/cvc5 \
+    RUSTUP_HOME=/opt/makos/rustup \
+    CARGO_HOME=/opt/makos/cargo \
     CUDA_HOME=/usr/local/cuda \
-    PATH=/opt/vf/bin:/opt/vf/cargo/bin:/opt/vericache/verus/bin:/opt/vericache/z3/bin:/opt/vericache/cvc5/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    PATH=/opt/makos/bin:/opt/makos/cargo/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 RUN nvcc --version \
     && apt-get update \
@@ -21,25 +19,32 @@ RUN nvcc --version \
         ibverbs-providers ibverbs-utils libibverbs-dev numactl libnuma-dev \
     && rm -rf /var/lib/apt/lists/*
 
-COPY image/artifacts.env image/install-toolchains.sh /opt/vf/image/
-RUN chmod +x /opt/vf/image/install-toolchains.sh \
-    && bash /opt/vf/image/install-toolchains.sh
+COPY image/artifacts.env image/install-dev-toolchains.sh /opt/makos/image/
+RUN chmod +x /opt/makos/image/install-dev-toolchains.sh \
+    && bash /opt/makos/image/install-dev-toolchains.sh
 
-# Prefetch exactly the monorepo lockfile. Edge crates are workspace members, so
-# even core-only cargo commands need the full dependency resolution available offline.
-COPY Cargo.toml Cargo.lock /opt/vf/prefetch-workspace/
-COPY vericache/foundation /opt/vf/prefetch-workspace/vericache/foundation
-COPY vericache/transfer-core /opt/vf/prefetch-workspace/vericache/transfer-core
-COPY vericache/transfer /opt/vf/prefetch-workspace/vericache/transfer
-COPY vericache/kernel /opt/vf/prefetch-workspace/vericache/kernel
-COPY vericache/core /opt/vf/prefetch-workspace/vericache/core
-COPY vericache/api /opt/vf/prefetch-workspace/vericache/api
-COPY vericache/bench /opt/vf/prefetch-workspace/vericache/bench
-COPY vericache/python /opt/vf/prefetch-workspace/vericache/python
-RUN cd /opt/vf/prefetch-workspace \
+# Prefetch exactly the monorepo lockfile. All workspace members must be present so
+# even core-only cargo commands have full dependency resolution available offline.
+COPY Cargo.toml Cargo.lock /opt/makos/prefetch-workspace/
+COPY vericache/foundation /opt/makos/prefetch-workspace/vericache/foundation
+COPY vericache/transfer-core /opt/makos/prefetch-workspace/vericache/transfer-core
+COPY vericache/transfer /opt/makos/prefetch-workspace/vericache/transfer
+COPY vericache/kernel /opt/makos/prefetch-workspace/vericache/kernel
+COPY vericache/core /opt/makos/prefetch-workspace/vericache/core
+COPY vericache/api /opt/makos/prefetch-workspace/vericache/api
+COPY vericache/bench /opt/makos/prefetch-workspace/vericache/bench
+COPY vericache/python /opt/makos/prefetch-workspace/vericache/python
+COPY makos/pool /opt/makos/prefetch-workspace/makos/pool
+COPY makos/step /opt/makos/prefetch-workspace/makos/step
+COPY makos/contract /opt/makos/prefetch-workspace/makos/contract
+COPY makos/cuda /opt/makos/prefetch-workspace/makos/cuda
+COPY makos/verify /opt/makos/prefetch-workspace/makos/verify
+COPY makos/cli /opt/makos/prefetch-workspace/makos/cli
+COPY templates/model-package /opt/makos/prefetch-workspace/templates/model-package
+RUN cd /opt/makos/prefetch-workspace \
     && cargo fetch --locked \
-    && chmod -R a+rwX /opt/vf/cargo \
-    && rm -rf /opt/vf/prefetch-workspace
+    && chmod -R a+rwX /opt/makos/cargo \
+    && rm -rf /opt/makos/prefetch-workspace
 
 WORKDIR /workspace
 CMD ["bash"]

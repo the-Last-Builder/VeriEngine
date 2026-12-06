@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MAKOS_ENV_NAME="perf"
+MAKOS_IMAGE="${MAKOS_IMAGE:-${MAKOS_PERF_IMAGE:-localhost/makos-perf:13.0.2}}"
+MAKOS_CONTAINERFILE="$ROOT/image/Containerfile.perf"
+MAKOS_EXTRA_PODMAN_ARGS=(
+  --cap-add=SYS_PTRACE
+  --cap-add=PERFMON
+)
+
+# shellcheck source=script/lib/container.sh
+source "$ROOT/script/lib/container.sh"
+makos_container_main "$@"

@@ -8,7 +8,7 @@ Runs apples-to-apples comparisons across:
   - `mooncake`  : 2x vLLM 0.34.0 + LMCacheConnectorV1 + MooncakeDistributedStore (RDMA + LocalDisk O_DIRECT)
   - `mooncake_native` : 2x vLLM 0.34.0 + native MooncakeStoreConnector (RDMA + LocalDisk)
 
-Example 2-node dual-NUMA hardware mapping inside `script/dev bench-hw`:
+Example 2-node dual-NUMA hardware mapping inside `script/bench hw`:
   - Node 0: container GPU 0, NUMA 0, RDMA device (e.g., mlx5_0), local NVMe scratch dir
   - Node 1: container GPU 1, NUMA 1, RDMA device (e.g., mlx5_1), local NVMe scratch dir
 """

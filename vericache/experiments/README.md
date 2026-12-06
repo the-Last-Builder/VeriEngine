@@ -20,7 +20,7 @@ Reproducible end-to-end hardware evaluation comparing **VeriCache** (formally ve
    ```
 2. Run suites serially on a PIX-paired GPU pair + RDMA HCA (set `VERICACHE_RDMA_GID_INDEX` and optionally `VERICACHE_NUMA_NODE` to match your host topology):
    ```bash
-   ./script/dev bench-hw <gpu0,gpu1> <uverbs_dev> <rdma_dev> python3 vericache/experiments/harness/orchestrate.py --all
+   ./script/bench hw <gpu0,gpu1> <uverbs_dev> <rdma_dev> python3 vericache/experiments/harness/orchestrate.py --all
    ```
 3. Outputs are written to `vericache/experiments/results/<run-id>/` (gitignored):
    - `manifest.json`: hardware topology, git revision, tool versions, TOML specs

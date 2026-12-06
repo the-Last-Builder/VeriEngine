@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MAKOS_ENV_NAME="verify"
+MAKOS_IMAGE="${MAKOS_IMAGE:-${MAKOS_VERIFY_IMAGE:-localhost/makos-verify:13.0.2}}"
+MAKOS_CONTAINERFILE="$ROOT/image/Containerfile.verify"
+
+# shellcheck source=script/lib/container.sh
+source "$ROOT/script/lib/container.sh"
+makos_container_main "$@"

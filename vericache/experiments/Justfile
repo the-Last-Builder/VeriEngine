@@ -1,6 +1,6 @@
 # VeriCache Benchmark Suite Justfile
 # Run inside the benchmark container:
-#   ./script/dev bench-hw <gpu0,gpu1> <uverbs_dev> <rdma_dev> just --justfile vericache/experiments/Justfile all
+#   ./script/bench hw <gpu0,gpu1> <uverbs_dev> <rdma_dev> just --justfile vericache/experiments/Justfile all
 
 default:
     @just --list

@@ -12,17 +12,17 @@ Verus-verified, location-transparent distributed KV cache spanning GPU VRAM, pin
 
 ## Quickstart
 
-All verification, audits, formatting, and builds run inside the pinned monorepo development container (`localhost/vf-dev:13.0.2`). Run these commands from the repository root; `script/dev` is the canonical container interface:
+All formal verification, TCB audits, and `verusfmt` checks run inside the pinned verification container (`localhost/makos-verify:13.0.2`, via `script/verify` or root `just`), while erased compilation and hardware tests run in `localhost/makos-dev:13.0.2` (`script/dev`):
 
 ```bash
 # Daily fast gate (Z3 verify + --no-cheating on core + AST/TCB audit + verusfmt)
-./script/dev exec just --justfile vericache/Justfile check
+./script/verify exec just --justfile vericache/Justfile check
 
 # High-assurance dual-SMT gate (Z3 AND CVC5 + AST/TCB audit + verusfmt)
-./script/dev exec just --justfile vericache/Justfile check-dual
+./script/verify exec just --justfile vericache/Justfile check-dual
 
 # Audit TCB whitelist and tree-sitter-verus ast-grep rules only
-./script/dev exec just --justfile vericache/Justfile audit
+./script/verify exec just --justfile vericache/Justfile audit
 
 # Real-hardware E2E suite (GPU + ConnectX RDMA + NVMe, zero silent skips)
 ./script/dev hw <gpu0,gpu1> <uverbs_dev> <rdma_dev> cargo test --workspace --offline
