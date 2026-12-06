@@ -241,22 +241,23 @@ def cmd_up(args: argparse.Namespace) -> int:
             f"${float(offer_meta.get('dph_total', 0)):.3f}/hr)"
         )
 
-    created = run_vastai(
-        [
-            "create",
-            "instance",
-            str(offer_id),
-            "--image",
-            args.image,
-            "--disk",
-            str(args.disk),
-            "--label",
-            args.label,
-            "--ssh",
-            "--direct",
-            "--cancel-unavail",
-        ]
-    )
+    create_args = [
+        "create",
+        "instance",
+        str(offer_id),
+        "--disk",
+        str(args.disk),
+        "--label",
+        args.label,
+        "--ssh",
+        "--direct",
+        "--cancel-unavail",
+    ]
+    if args.template_hash:
+        create_args.extend(["--template_hash", args.template_hash])
+    else:
+        create_args.extend(["--image", args.image])
+    created = run_vastai(create_args)
     if not isinstance(created, dict) or not created.get("new_contract"):
         raise RuntimeError(f"failed to create instance: {created!r}")
     instance_id = int(created["new_contract"])
@@ -446,6 +447,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--disk", type=int, default=40)
     p_up.add_argument("--min-reliability", type=float, default=MIN_RELIABILITY_FLOOR)
     p_up.add_argument("--image", default=DEFAULT_IMAGE)
+    p_up.add_argument("--template-hash", default=None)
     p_up.add_argument("--label", default="makos-gpu")
     p_up.add_argument("--remote-dir", default=DEFAULT_REMOTE_DIR)
     p_up.add_argument("--offer-id", type=int, default=None)

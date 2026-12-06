@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use makos_contract::History;
+use minijinja::value::Kwargs;
 use minijinja::{
     Environment, Error as JinjaError, ErrorKind as JinjaErrorKind, Value as JinjaValue,
 };
@@ -243,6 +244,7 @@ impl TextFrontend {
 
         let chat_template = match config.template {
             Some(source) => {
+                let normalized = strip_generation_tags(&source);
                 let mut env = Environment::new();
                 minijinja_contrib::add_to_environment(&mut env);
                 env.set_unknown_method_callback(
@@ -254,7 +256,9 @@ impl TextFrontend {
                         Err(JinjaError::new(JinjaErrorKind::InvalidOperation, message))
                     },
                 );
-                env.add_template_owned(CHAT_TEMPLATE_NAME.to_owned(), source)
+                env.add_filter("tojson", filter_tojson);
+                env.add_filter("dictsort", filter_dictsort);
+                env.add_template_owned(CHAT_TEMPLATE_NAME.to_owned(), normalized)
                     .map_err(|err| {
                         ServeError::config(format!("invalid chat template syntax: {err}"))
                     })?;
@@ -722,4 +726,276 @@ fn common_char_prefix_bytes(a: &str, b: &str) -> usize {
         byte_len += ca.len_utf8();
     }
     byte_len
+}
+
+/// Strips Jinja `{% generation %}` / `{% endgeneration %}` training-mask directives (including
+/// optional whitespace-trim markers `{%- ... -%}`) so standard inference templates compile cleanly.
+fn strip_generation_tags(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(open_idx) = rest.find("{%") {
+        out.push_str(&rest[..open_idx]);
+        let after_open = &rest[open_idx + 2..];
+        let Some(close_rel) = after_open.find("%}") else {
+            out.push_str(&rest[open_idx..]);
+            return out;
+        };
+        let raw_inner = &after_open[..close_rel];
+        let trimmed = raw_inner
+            .trim_start_matches(['-', '+'])
+            .trim_end_matches(['-', '+'])
+            .trim();
+        if trimmed == "generation" || trimmed == "endgeneration" {
+            // Drop only the marker tag itself; preserve surrounding template content.
+        } else {
+            out.push_str(&rest[open_idx..open_idx + 2 + close_rel + 2]);
+        }
+        rest = &after_open[close_rel + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn filter_tojson(
+    value: JinjaValue,
+    indent_arg: Option<JinjaValue>,
+    kwargs: Kwargs,
+) -> Result<JinjaValue, JinjaError> {
+    let sort_keys: bool = kwargs.get("sort_keys").unwrap_or(false);
+    let separators: Option<Vec<String>> = kwargs.get("separators")?;
+    let kw_indent: Option<JinjaValue> = kwargs.get("indent")?;
+    let _ensure_ascii: Option<bool> = kwargs.get("ensure_ascii")?;
+    kwargs.assert_all_used()?;
+
+    let indent_spaces = parse_json_indent(kw_indent.or(indent_arg))?;
+    let (item_sep, key_sep) = match separators {
+        Some(ref pair) if pair.len() == 2 => (pair[0].as_str(), pair[1].as_str()),
+        Some(ref pair) => {
+            return Err(JinjaError::new(
+                JinjaErrorKind::InvalidOperation,
+                format!(
+                    "tojson separators must contain 2 strings, got {}",
+                    pair.len()
+                ),
+            ));
+        }
+        None if indent_spaces.is_some() => (",", ": "),
+        None => (", ", ": "),
+    };
+
+    let json_val = serde_json::to_value(&value).map_err(|err| {
+        JinjaError::new(
+            JinjaErrorKind::InvalidOperation,
+            format!("failed to serialize value as JSON: {err}"),
+        )
+    })?;
+
+    let mut out = String::new();
+    format_json_value(
+        &json_val,
+        sort_keys,
+        item_sep,
+        key_sep,
+        indent_spaces,
+        0,
+        &mut out,
+    )?;
+    Ok(JinjaValue::from_safe_string(out))
+}
+
+fn parse_json_indent(val: Option<JinjaValue>) -> Result<Option<usize>, JinjaError> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if v.is_none() || v.is_undefined() {
+        return Ok(None);
+    }
+    if v.kind() == minijinja::value::ValueKind::Bool {
+        return Ok(v.is_true().then_some(2));
+    }
+    if let Ok(n) = usize::try_from(v.clone()) {
+        return Ok(Some(n));
+    }
+    Err(JinjaError::new(
+        JinjaErrorKind::InvalidOperation,
+        format!("invalid tojson indent value: {v}"),
+    ))
+}
+
+fn format_json_value(
+    val: &JsonValue,
+    sort_keys: bool,
+    item_sep: &str,
+    key_sep: &str,
+    indent: Option<usize>,
+    depth: usize,
+    out: &mut String,
+) -> Result<(), JinjaError> {
+    match val {
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) | JsonValue::String(_) => {
+            let encoded = serde_json::to_string(val).map_err(|err| {
+                JinjaError::new(
+                    JinjaErrorKind::InvalidOperation,
+                    format!("JSON scalar serialization failed: {err}"),
+                )
+            })?;
+            out.push_str(&encoded);
+        }
+        JsonValue::Array(items) => {
+            out.push('[');
+            if !items.is_empty() {
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(item_sep);
+                    }
+                    if let Some(step) = indent {
+                        out.push('\n');
+                        for _ in 0..step.saturating_mul(depth + 1) {
+                            out.push(' ');
+                        }
+                    }
+                    format_json_value(item, sort_keys, item_sep, key_sep, indent, depth + 1, out)?;
+                }
+                if let Some(step) = indent {
+                    out.push('\n');
+                    for _ in 0..step.saturating_mul(depth) {
+                        out.push(' ');
+                    }
+                }
+            }
+            out.push(']');
+        }
+        JsonValue::Object(map) => {
+            out.push('{');
+            if !map.is_empty() {
+                let mut entries: Vec<(&String, &JsonValue)> = map.iter().collect();
+                if sort_keys {
+                    entries.sort_by_key(|(a, _)| *a);
+                }
+                for (idx, (k, v)) in entries.into_iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(item_sep);
+                    }
+                    if let Some(step) = indent {
+                        out.push('\n');
+                        for _ in 0..step.saturating_mul(depth + 1) {
+                            out.push(' ');
+                        }
+                    }
+                    let encoded_key = serde_json::to_string(k).map_err(|err| {
+                        JinjaError::new(
+                            JinjaErrorKind::InvalidOperation,
+                            format!("JSON key serialization failed: {err}"),
+                        )
+                    })?;
+                    out.push_str(&encoded_key);
+                    out.push_str(key_sep);
+                    format_json_value(v, sort_keys, item_sep, key_sep, indent, depth + 1, out)?;
+                }
+                if let Some(step) = indent {
+                    out.push('\n');
+                    for _ in 0..step.saturating_mul(depth) {
+                        out.push(' ');
+                    }
+                }
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+fn filter_dictsort(value: JinjaValue, kwargs: Kwargs) -> Result<JinjaValue, JinjaError> {
+    let case_sensitive: bool = kwargs.get("case_sensitive").unwrap_or(false);
+    let by: String = kwargs
+        .get::<Option<String>>("by")?
+        .unwrap_or_else(|| "key".to_owned());
+    let reverse: bool = kwargs.get("reverse").unwrap_or(false);
+    kwargs.assert_all_used()?;
+
+    if by != "key" && by != "value" {
+        return Err(JinjaError::new(
+            JinjaErrorKind::InvalidOperation,
+            format!("dictsort `by` must be 'key' or 'value', got '{by}'"),
+        ));
+    }
+
+    let mut pairs: Vec<(JinjaValue, JinjaValue)> = Vec::new();
+    for key in value.try_iter()? {
+        let item = value.get_item(&key)?;
+        pairs.push((key, item));
+    }
+
+    let sort_key = |v: &JinjaValue| -> String {
+        let raw = v
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| v.to_string());
+        if case_sensitive {
+            raw
+        } else {
+            raw.to_lowercase()
+        }
+    };
+
+    pairs.sort_by(|(ka, va), (kb, vb)| {
+        let ord = if by == "value" {
+            sort_key(va)
+                .cmp(&sort_key(vb))
+                .then_with(|| sort_key(ka).cmp(&sort_key(kb)))
+        } else {
+            sort_key(ka).cmp(&sort_key(kb))
+        };
+        if reverse { ord.reverse() } else { ord }
+    });
+
+    Ok(JinjaValue::from_iter(
+        pairs.into_iter().map(|(k, v)| JinjaValue::from(vec![k, v])),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use minijinja::context;
+
+    #[test]
+    fn strip_generation_tags_removes_only_training_markers() {
+        let tpl = "{%- if role == 'assistant' -%}{%- generation -%}{{- body -}}{%- endgeneration -%}{%- endif -%}";
+        let stripped = strip_generation_tags(tpl);
+        assert_eq!(
+            stripped,
+            "{%- if role == 'assistant' -%}{{- body -}}{%- endif -%}"
+        );
+    }
+
+    #[test]
+    fn jinja_tojson_and_dictsort_filters_match_standard_behavior() {
+        let mut env = Environment::new();
+        env.add_filter("tojson", filter_tojson);
+        env.add_filter("dictsort", filter_dictsort);
+
+        env.add_template(
+            "t",
+            concat!(
+                "{{ obj | tojson(sort_keys=true, separators=(',', ':')) }}|",
+                "{% for k, v in obj | dictsort(case_sensitive=true) %}{{ k }}={{ v }};{% endfor %}|",
+                "{{ obj | tojson(2) }}|",
+                "{{ num | tojson }}",
+            ),
+        )
+        .unwrap();
+
+        let obj = serde_json::json!({"b": 2, "A": 1, "a": 3});
+        let rendered = env
+            .get_template("t")
+            .unwrap()
+            .render(context!(obj => obj, num => 42))
+            .unwrap();
+        let parts: Vec<&str> = rendered.split('|').collect();
+        assert_eq!(parts[0], r#"{"A":1,"a":3,"b":2}"#);
+        assert_eq!(parts[1], "A=1;a=3;b=2;");
+        assert!(parts[2].contains("\n  \"A\": 1"));
+        assert_eq!(parts[3], "42");
+    }
 }

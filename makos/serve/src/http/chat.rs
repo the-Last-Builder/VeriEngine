@@ -72,6 +72,11 @@ pub(super) async fn chat_completions_handler(
             .entry("enable_thinking".to_owned())
             .or_insert_with(|| enable_val.clone());
     }
+    if let Some(effort_val) = req.other.get("reasoning_effort") {
+        extra_kwargs
+            .entry("reasoning_effort".to_owned())
+            .or_insert_with(|| effort_val.clone());
+    }
 
     let add_generation_prompt = req
         .add_generation_prompt
