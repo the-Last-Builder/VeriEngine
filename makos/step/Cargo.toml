@@ -8,3 +8,4 @@ description = "Pure-CPU single-step GPU command buffer IR, exhaustive static ver
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+toml.workspace = true

@@ -8,6 +8,7 @@
 pub mod builder;
 pub mod candidate;
 pub mod ir;
+pub mod profile;
 pub mod verify;
 pub mod weights;
 
@@ -23,6 +24,11 @@ pub use ir::{
     ProgramKind, ScalarExpr, ScratchDecl, ShardAxis, StateDecl, StateKind, StateShardDecl,
     StepGraph, SwizzleMode, TensorMapBase, TensorMapDecl, TopologyDecl, VarDecl, VerifyErrors,
     WeightBind, WeightShard, WhenRange,
+};
+pub use profile::{
+    BaselineSpec, BaselineTier, MAX_PROFILE_INHERITANCE_DEPTH, ProfileGates, ProfileHeader,
+    ProfileKind, ProfileManifest, ResolvedBaseline, ResolvedGraphSource, ResolvedProfile,
+    parse_profile_str, resolve_profile,
 };
 pub use verify::{
     VerifiedStepGraph, parse_target_sm, target_sm_compatible_with_device,

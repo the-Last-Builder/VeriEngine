@@ -52,6 +52,10 @@ impl ToyModelPackage {
 }
 
 impl ModelPackage for ToyModelPackage {
+    fn package_id(&self) -> &str {
+        env!("CARGO_PKG_NAME")
+    }
+
     fn capabilities(&self) -> Capabilities {
         self.config.capabilities()
     }

@@ -1,6 +1,8 @@
 [profile]
 name = "reference"
-graph = "reference"
-program = "forward_step"
-graph_capture = true
+kind = "reference"
+package = "makos-model-package-template"
 target_sm = "sm_120"
+
+[metadata]
+dtype = "f32"

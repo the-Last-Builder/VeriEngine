@@ -140,6 +140,10 @@ pub struct StepDispatch {
 
 /// Core pure-CPU contract implemented by every standalone model package.
 pub trait ModelPackage: Send + Sync {
+    /// Stable model package identifier (typically `env!("CARGO_PKG_NAME")`) used to bind
+    /// profile manifests to their owning standalone model package.
+    fn package_id(&self) -> &str;
+
     /// Advertised northbound engine capabilities (sampling, logprobs, max context, parser hint).
     fn capabilities(&self) -> Capabilities;
 

@@ -670,8 +670,6 @@ dependencies = [
  "makos-verify",
  "serde",
  "serde_json",
- "sha2",
- "toml",
 ]
 
 [[package]]
@@ -690,7 +688,6 @@ dependencies = [
  "libc",
  "makos-pool",
  "makos-step",
- "serde",
  "serde_json",
  "sha2",
  "vericache",
@@ -708,7 +705,6 @@ dependencies = [
  "makos-verify",
  "serde",
  "serde_json",
- "sha2",
  "vericache",
 ]
 
@@ -729,6 +725,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "toml",
 ]
 
 [[package]]
@@ -737,7 +734,6 @@ version = "0.1.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
- "fastrand",
  "makos-step",
  "parquet",
  "serde",

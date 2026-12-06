@@ -8,7 +8,6 @@ description = "Runtime-dlopen NVIDIA CUDA device runtime for VerifiedStepGraph e
 libc.workspace = true
 makos-pool.workspace = true
 makos-step.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 vericache = { workspace = true, features = ["rdma", "cuda", "nvme"] }

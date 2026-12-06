@@ -4,16 +4,19 @@
 //! `CpuOnlyRuntime` `PageLedger`, `Pool` COW fork/retire invariants, and exact `ToyOracle` parity.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
-use makos_contract::{ModelPackage, StepBatch, StepInputs};
+use makos_cli::{run_verify_with_package, try_parse_cli_from};
+use makos_contract::{ModelPackage, ProjectedDriver, StepBatch, StepInputs};
 use makos_model_package_template::{
-    KV_STATE_NAME, REC_STATE_NAME, TOY_STEP_PROGRAM, ToyKernelBundle, ToyModelConfig,
-    ToyModelPackage, ToyOracle, ToyWeights, pack_page_tables,
+    KV_STATE_NAME, REC_STATE_NAME, TOY_GRAPH_NAME, TOY_STEP_PROGRAM, ToyKernelBundle,
+    ToyModelConfig, ToyModelPackage, ToyOracle, ToyWeights, pack_page_tables,
 };
 use makos_pool::{
-    KeyNamespace, Lease, PageLedger, Pool, PoolConfig, PoolError, layout_fingerprint,
+    KeyNamespace, Lease, PageLedger, Pool, PoolConfig, PoolError, StateSpec, layout_fingerprint,
     recommended_frame_size,
 };
+use makos_step::{ProfileKind, StateKind, resolve_profile};
 use vericache::{CpuOnlyRuntime, DefaultPolicy, NoTransport, StorageConfig, VeriCache};
 
 #[test]
@@ -113,4 +116,104 @@ fn toy_model_passes_cpu_vericache_pool_and_oracle_gate() {
         },
     )
     .expect("CPU VeriCache session");
+}
+
+#[test]
+fn toy_model_profiles_resolve_project_and_pass_cli_verify() {
+    let cfg = ToyModelConfig::default();
+    let pkg = ToyModelPackage::try_new(cfg.clone(), ToyKernelBundle::cpu_placeholder("sm_120"))
+        .expect("default ToyModelConfig must validate");
+    assert_eq!(pkg.package_id(), "makos-model-package-template");
+
+    let default_graph = pkg
+        .build_reference_graphs()
+        .remove(TOY_GRAPH_NAME)
+        .expect("reference graph must exist");
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ref_path = manifest_dir.join("profiles/reference.toml");
+    let opt_path = manifest_dir.join("profiles/optimized.toml");
+
+    let resolved_ref = resolve_profile(&ref_path, pkg.package_id(), &default_graph)
+        .expect("reference.toml must resolve cleanly");
+    assert_eq!(resolved_ref.kind, ProfileKind::Reference);
+    assert_eq!(resolved_ref.package, pkg.package_id());
+    assert_eq!(resolved_ref.target_sm, "sm_120");
+    assert!(resolved_ref.inheritance_chain.is_empty());
+    assert!(resolved_ref.baselines.is_empty());
+
+    let resolved_opt = resolve_profile(&opt_path, pkg.package_id(), &default_graph)
+        .expect("optimized.toml must resolve cleanly");
+    assert_eq!(resolved_opt.kind, ProfileKind::Optimized);
+    assert_eq!(resolved_opt.package, pkg.package_id());
+    assert_eq!(resolved_opt.target_sm, "sm_120");
+    assert_eq!(resolved_opt.inheritance_chain.len(), 1);
+    assert_eq!(resolved_opt.graph_digest, resolved_ref.graph_digest);
+
+    // Role projection and exact StateSpec <-> StepGraph.states agreement.
+    let caps = pkg.capabilities();
+    let projected = ProjectedDriver::from_verified(
+        &resolved_opt.verified_graph,
+        caps.max_context_tokens,
+        caps.tool_parser_hint,
+    )
+    .expect("profile graph must project cleanly");
+    assert_eq!(projected.step_programs.len(), 1);
+
+    let specs = pkg.state_specs();
+    assert_eq!(
+        specs.len(),
+        resolved_opt.verified_graph.graph().states.len()
+    );
+    for spec in &specs {
+        let decl = resolved_opt
+            .verified_graph
+            .graph()
+            .states
+            .get(spec.name())
+            .expect("state spec must exist in StepGraph");
+        let expected_kind = match spec {
+            StateSpec::Paged {
+                bytes_per_token,
+                tokens_per_page,
+                ..
+            } => StateKind::Paged {
+                bytes_per_token: *bytes_per_token,
+                tokens_per_page: *tokens_per_page,
+            },
+            StateSpec::PerSeq { bytes_per_seq, .. } => StateKind::PerSeq {
+                bytes_per_seq: *bytes_per_seq,
+            },
+            StateSpec::Fixed { bytes, .. } => StateKind::Fixed { bytes: *bytes },
+        };
+        assert_eq!(decl.kind, expected_kind);
+    }
+
+    // Pure-CPU `makos verify` CLI pass without `--check-artifacts`.
+    let args_ok = try_parse_cli_from(["makos", "verify", "--profile", opt_path.to_str().unwrap()])
+        .expect("verify args must parse");
+    let empty_dir =
+        std::env::temp_dir().join(format!("makos-toy-empty-artifacts-{}", std::process::id()));
+    assert_eq!(
+        run_verify_with_package(
+            &pkg,
+            TOY_GRAPH_NAME,
+            std::slice::from_ref(&empty_dir),
+            &args_ok
+        ),
+        0
+    );
+
+    // Pure-CPU `makos verify --check-artifacts` must fail with exit code 1 when cubins are absent.
+    let args_art = try_parse_cli_from([
+        "makos",
+        "verify",
+        "--profile",
+        opt_path.to_str().unwrap(),
+        "--check-artifacts",
+    ])
+    .expect("verify --check-artifacts args must parse");
+    assert_eq!(
+        run_verify_with_package(&pkg, TOY_GRAPH_NAME, &[empty_dir], &args_art),
+        1
+    );
 }

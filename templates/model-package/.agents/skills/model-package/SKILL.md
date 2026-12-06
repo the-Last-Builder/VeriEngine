@@ -29,8 +29,8 @@ my-model-sm120/
 │   ├── state.rs                         # Opaque StateSpec (Paged / PerSeq / Fixed) declarations
 │   ├── steps.rs                         # StepBuilder reference StepGraph + dynamic plan_step
 │   ├── oracle.rs                        # Optional small exact oracle (included for Toy reference)
-│   ├── main.rs                          # Standalone `makos` binary delegating to makos_cli::run_cli_with_bundle
-│   └── lib.rs                           # Implements makos_contract::ModelPackage (zero makos-cuda / vericache in src/)
+│   ├── main.rs                          # Standalone `makos` binary (3-stage: try_parse_cli_env -> pure-CPU verify -> ModelRuntimeBundle)
+│   └── lib.rs                           # Implements makos_contract::ModelPackage including package_id() (zero makos-cuda / vericache in src/)
 ├── tests/
 │   ├── cpu_gate.rs                      # Pure-CPU VeriCache PageLedger + Pool integration gate (#![forbid(unsafe_code)])
 │   └── gpu_toy.rs                       # Explicit GPU verification suite (#![forbid(unsafe_code)])
@@ -38,8 +38,8 @@ my-model-sm120/
 │   ├── *.cu                             # Minimal device kernels compiled for exact target_sm
 │   └── build_kernels.sh                 # Builds .cubin / .so (.nv_fatbin) + SHA-256 manifest
 ├── profiles/
-│   ├── reference.toml                   # Conservative reference profile + frozen baseline Parquet sha256
-│   └── optimized.toml                   # Active optimization profile (initially tracks reference)
+│   ├── reference.toml                   # Root anchor profile (`kind = "reference"`, `package`, `target_sm`, optional frozen `[baselines.*]` with mandatory `sha256`)
+│   └── optimized.toml                   # Candidate profile (`kind = "optimized"`, `inherits = "reference.toml"`, optional offline `graph` & `graph_digest`)
 └── bringup/
     ├── align_hf.py                      # Official HF PyTorch Eager (GPU) per-layer & logits alignment
     └── pre_commit_gate.sh               # Automated fmt, clippy, audit-package.sh, CPU gates & optional GPU gate
@@ -59,16 +59,25 @@ my-model-sm120/
 
 ## Implementing `ModelPackage`
 
-1. **`config.rs`**: Parse model configuration and return explicit `Capabilities` (unsupported features such as non-greedy sampling or `logit_mask` are rejected cleanly upstream).
+1. **`lib.rs` (`package_id`) & `config.rs`**: Return `env!("CARGO_PKG_NAME")` from `ModelPackage::package_id(&self)` so every `profiles/*.toml` manifest is statically bound to its owning package. Parse model configuration and return explicit `Capabilities` (unsupported features such as non-greedy sampling or `logit_mask` are rejected cleanly upstream).
 2. **`state.rs`**: Register opaque byte sizes via `StateSpec::Paged`, `StateSpec::PerSeq`, or `StateSpec::Fixed`. All `Paged` states share a uniform `tokens_per_page` and are automatically packed into one Page-First merged VMM frame pool (128 B plane alignment, 4096 B frame stride, strict 1 logical page = 1 `VeriCache` frame). If the model declares any `PerSeq` state, checkpoints may only be reused at exact `History::Boundary` token positions.
 3. **`weights.rs`**: Map HuggingFace `.safetensors` tensors with `WeightBind` and use pure-CPU helpers from `makos_step` (`SafetensorsDir`, `write_safetensors`, `RankAssignment`, `resolve_weight_bind`, `sha256_hex`). Use `BufferKind::Source` + `ProgramKind::Derive` for load-time weight transforms (temporary `Source` buffers are freed immediately after `Derive`) and `ProgramKind::Once` for GPU-initialized constant tables. Keep `Derive`/`Once` kernels in a dedicated init module separate from step kernels so step-kernel rebuilds remain `load_over`-compatible.
 4. **`steps.rs`**: Build `StepGraph` via `StepBuilder` with semantic `InputRole`, `OutputRole`, and `BatchRole` annotations so `ProjectedDriver::from_verified` requires zero hardcoded names. Bind paged planes via `CallArg::State { name, byte_offset }` (where `byte_offset` offsets within the plane's merged frame slice and kernels index frames by `page_id * frame_stride`). Keep dynamic control flow inside `plan_step`, and prefer `Engine::stage_input_handle` / `Engine::stage_input` for zero-stall async input staging ahead of `Engine::enqueue`.
 5. **Hot Reload (`load_over`), Session Interlocks & Unified `VeriCache` Ledger**: Keep resident `Weight`, `StateDecl`, and init (`Derive`/`Once`) declarations unchanged across kernel/step optimizations so `Engine::load_over` swaps kernels at step boundaries with identical weight device pointers and zero disk reads. In GPU integration tests (`tests/gpu_*.rs`), open `VeriCache` sessions directly over the permanent VMM paged pool via `ResidentResources::with_cache_session(ResidentCacheConfig, ...)`, register compute streams via `ResidentCacheSession::register_engine_compute_stream(&engine)`, record read watermarks via `ResidentCacheSession::record_engine_compute_sync`, synchronize turn/verification boundaries via `Engine::synchronize_compute`, cascade-evict and wipe VMM safely via `ResidentCacheSession::evict_all_cold_pages_and_wipe_vmm`, execute `CopyPlan` transitions asynchronously via `Engine::apply_copy_plan_async`, and use `Engine::refresh_weights_in_place` for RL weight updates on models with `Derive` weights. Keep `VeriCache` CPU integration tests in `tests/cpu_gate.rs` (with `#![forbid(unsafe_code)]`) so `src/` stays 100% free of `makos-cuda` and direct `vericache` operations.
-6. **Frontend-Free Verification CLI (`makos`)**: Declare `[[bin]] name = "makos"` (`src/main.rs`) delegating to `makos_cli::run_cli_with_bundle` (implementing `makos_cli::ModelTokenizer`) so every standalone model package exposes the same `makos` binary and four unified commands (`stderr` progress, `stdout` facts + `PASS`/`FAIL`/`INCONCLUSIVE`, `--json`):
-   - `makos run` — single-turn / multi-turn generation, `--dump-logits` / `--dump-call-tensors` for `bringup/align_hf.py`, and `--vericache-dram-frames` / `--vericache-nvme-dir` multi-turn prefix reuse;
-   - `makos record --corpus smoke|standard --out <ref.parquet>` — records frozen Apache Parquet baselines with self-calibrated batch-size `noise`; lock the reported `baseline_sha256` into `profiles/reference.toml`;
-   - `makos test --baseline <ref.parquet> [--baseline-sha256 <hex>] [--candidate <cand.json>] [--kl <budget>] [--batch-invariant]` — evaluates candidate KL/SE/flip-regret against the immutable baseline;
-   - `makos diff --graph-b <cand.json> | --candidate <cand.json>` — performs A→`load_over`→B 64-byte write-set Span binary search to pinpoint the exact first diverging call.
+6. **Static Profile Manifests (`profiles/*.toml`) & Frontend-Free Verification CLI (`makos`)**:
+   - Author pure static TOML manifests validated by `makos_step::resolve_profile`:
+     - Root `profiles/reference.toml`: requires `name`, `kind = "reference"`, `package = env!("CARGO_PKG_NAME")`, and `target_sm`; forbids `inherits` and `gates.kl_budget`; optionally declares frozen `[baselines.<tier>]` (`tier` in `{smoke, standard, custom}`) with both `path` (relative to the `.toml` directory) and mandatory lowercase 64-hex `sha256`.
+     - Child `profiles/optimized.toml` / `profiles/batch_invariant.toml`: requires `inherits` resolving directly or transitively to a `reference` root; forbids `[baselines.*]`; optionally specifies an offline materialized `graph = "../graphs/*.json"` and `graph_digest` (matching `VerifiedStepGraph::digest_hex()`), plus `[gates]` (`batch_invariant`, `kl_budget`).
+   - Declare `[[bin]] name = "makos"` (`src/main.rs`) using the three-stage entrypoint without adding a direct `clap` dependency:
+     1. Parse argv first via `makos_cli::try_parse_cli_env()` (or `try_parse_cli_from`) so `--help` and usage errors exit immediately with zero disk I/O.
+     2. Short-circuit `CliCommand::Verify(_)` directly to `makos_cli::run_verify_with_package(&pkg, default_graph_name, &artifact_roots, &cli_args)` without reading tokenizers or safetensors weights.
+     3. Assemble `ModelRuntimeBundle` (with `ModelTokenizer`) and call `makos_cli::run_cli_args(&bundle, &cli_args)` for GPU subcommands.
+   - Five unified CLI commands (`stderr` progress, `stdout` facts + `PASS`/`FAIL`/`INCONCLUSIVE`, `--json`, `--report-out`):
+     - `makos verify [--profile <path.toml> | --graph <path.json>] [--candidate <cand.json>] [--check-artifacts] [--check-baselines]` — 100% pure-CPU static profile/graph verification, driver role projection, `StateSpec` consistency check, pool layout validation, and optional artifact/baseline SHA-256 verification;
+     - `makos run [--profile <path.toml> | --graph <path.json>] [--candidate <cand.json>] [--export-graph <out.json>]` — single-turn / multi-turn generation, `--dump-logits` / `--dump-call-tensors` for `bringup/align_hf.py`, and `--vericache-dram-frames` / `--vericache-nvme-dir` multi-turn prefix reuse;
+     - `makos record [--profile <ref.toml>] --corpus smoke|standard --out <ref.parquet>` — records frozen Apache Parquet baselines with self-calibrated batch-size `noise` (refuses non-`reference` profiles and already-frozen tiers); lock the reported `baseline_sha256` into `profiles/reference.toml`;
+     - `makos test [--profile <path.toml> [--tier smoke|standard|custom] | --baseline <ref.parquet>] [--baseline-sha256 <hex>] [--candidate <cand.json>] [--kl <budget>] [--batch-invariant]` — evaluates candidate KL/SE/flip-regret against the immutable baseline, inheriting profile gates;
+     - `makos diff [--profile-a <a.toml> | --graph-a <a.json>] (--profile-b <b.toml> | --graph-b <b.json> | --candidate <cand.json>)` — performs A→`load_over`→B 64-byte write-set Span binary search to pinpoint the exact first diverging call.
 
 ---
 

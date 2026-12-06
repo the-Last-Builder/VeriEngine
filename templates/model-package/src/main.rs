@@ -2,14 +2,17 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 //! Minimal standalone CLI binary entrypoint wiring the 2-layer exact-oracle Toy model
-//! into the frontend-free `makos-cli` runner (`run`, `record`, `test`, `diff`).
+//! into the frontend-free `makos-cli` runner (`verify`, `run`, `record`, `test`, `diff`).
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use makos_cli::{ModelRuntimeBundle, ModelTokenizer, run_cli_with_bundle};
+use makos_cli::{
+    CliCommand, ModelRuntimeBundle, ModelTokenizer, run_cli_args, run_verify_with_package,
+    try_parse_cli_env,
+};
 use makos_model_package_template::{
     KV_STATE_NAME, REC_STATE_NAME, TOY_GRAPH_NAME, ToyKernelArtifact, ToyKernelBundle,
     ToyModelConfig, ToyModelPackage, ToyWeights,
@@ -88,6 +91,12 @@ fn load_artifact_or_placeholder(dir: &Path, name: &str, target_sm: &str) -> ToyK
 }
 
 fn main() -> ExitCode {
+    // Stage 1: Parse CLI arguments first so `--help` / invalid usage exit with zero disk I/O.
+    let cli_args = match try_parse_cli_env() {
+        Ok(args) => args,
+        Err(code) => return ExitCode::from(code as u8),
+    };
+
     let cfg = ToyModelConfig {
         max_context_tokens: 128,
         ..ToyModelConfig::default()
@@ -96,6 +105,26 @@ fn main() -> ExitCode {
     let artifact_dir = std::env::var("MAKOS_TOY_ARTIFACTS")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("kernels/out"));
+
+    let bundle_kernels = ToyKernelBundle {
+        init: load_artifact_or_placeholder(&artifact_dir, "toy_init_kernels.cubin", &target_sm),
+        step: load_artifact_or_placeholder(&artifact_dir, "toy_kernels.cubin", &target_sm),
+    };
+    let pkg = match ToyModelPackage::try_new(cfg.clone(), bundle_kernels) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("error: invalid ToyModelConfig: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    // Stage 2: Execute `makos verify` purely on CPU without creating or opening safetensors weights.
+    if matches!(cli_args.command, CliCommand::Verify(_)) {
+        let code = run_verify_with_package(&pkg, TOY_GRAPH_NAME, &[artifact_dir], &cli_args);
+        return ExitCode::from(code as u8);
+    }
+
+    // Stage 3: Materialize deterministic weights on demand and execute GPU/runtime subcommands.
     let weights_path = std::env::var("MAKOS_TOY_WEIGHTS")
         .map(PathBuf::from)
         .unwrap_or_else(|_| artifact_dir.join("toy.safetensors"));
@@ -112,18 +141,6 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     }
-
-    let bundle_kernels = ToyKernelBundle {
-        init: load_artifact_or_placeholder(&artifact_dir, "toy_init_kernels.cubin", &target_sm),
-        step: load_artifact_or_placeholder(&artifact_dir, "toy_kernels.cubin", &target_sm),
-    };
-    let pkg = match ToyModelPackage::try_new(cfg.clone(), bundle_kernels) {
-        Ok(p) => p,
-        Err(err) => {
-            eprintln!("error: invalid ToyModelConfig: {err}");
-            return ExitCode::from(2);
-        }
-    };
 
     let bundle = ModelRuntimeBundle {
         package: Box::new(pkg),
@@ -143,6 +160,6 @@ fn main() -> ExitCode {
         device_ordinal: 0,
     };
 
-    let code = run_cli_with_bundle(&bundle);
+    let code = run_cli_args(&bundle, &cli_args);
     ExitCode::from(code as u8)
 }

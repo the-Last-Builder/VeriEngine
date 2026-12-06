@@ -59,6 +59,18 @@ impl VerifiedStepGraph {
         }
         hasher.finalize().into()
     }
+
+    /// Lowercase 64-character hex encoding of [`VerifiedStepGraph::digest`].
+    pub fn digest_hex(&self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let digest = self.digest();
+        let mut out = String::with_capacity(64);
+        for &byte in &digest {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+        out
+    }
 }
 
 /// Runs exhaustive single-pass static verification over `graph`, collecting every error

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-//! Frontend-free, model-agnostic CLI framework (`run`, `record`, `test`, `diff`) for
+//! Frontend-free, model-agnostic CLI framework (`verify`, `run`, `record`, `test`, `diff`) for
 //! standalone `makos` model package binaries.
 //!
 //! All buffer bindings, state pools, and compute programs are discovered purely from
@@ -21,7 +21,8 @@ use makos_step::DType;
 use makos_verify::{ChatMessage, VerifyError};
 
 pub use commands::{
-    CliArgs, CliCommand, DiffArgs, RecordArgs, RunArgs, TestArgs, run_cli_args, run_cli_with_bundle,
+    CliArgs, CliCommand, DiffArgs, RecordArgs, RunArgs, TestArgs, VerifyArgs, run_cli_args,
+    run_cli_with_bundle, run_verify_with_package, try_parse_cli_env, try_parse_cli_from,
 };
 pub use driver::{
     CallTensorDump, GpuModelSide, MultiTurnVeriCacheReport, RunTurnOutput, VeriCacheRunConfig,
