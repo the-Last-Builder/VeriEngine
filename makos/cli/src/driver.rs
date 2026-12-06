@@ -81,10 +81,10 @@ pub struct GpuModelSide<'a> {
     pub(crate) bundle: &'a ModelRuntimeBundle,
     pub(crate) engine: Engine,
     pub(crate) pool: Pool,
-    specs: Vec<StateSpec>,
-    paged_states: Vec<(String, u32)>,
-    per_seq_states: Vec<String>,
-    max_pages_per_seq: usize,
+    pub(crate) specs: Vec<StateSpec>,
+    pub(crate) paged_states: Vec<(String, u32)>,
+    pub(crate) per_seq_states: Vec<String>,
+    pub(crate) max_pages_per_seq: usize,
     logits_buf_name: String,
     logits_dtype: DType,
     manifest_sha256: String,
@@ -781,7 +781,11 @@ impl<'a> GpuModelSide<'a> {
         }
     }
 
-    fn build_multi_prompt_batch(&self, leases: &[&Lease], chunks: &[(&[u32], usize)]) -> StepBatch {
+    pub(crate) fn build_multi_prompt_batch(
+        &self,
+        leases: &[&Lease],
+        chunks: &[(&[u32], usize)],
+    ) -> StepBatch {
         let mut tokens = Vec::new();
         let mut positions = Vec::new();
         let mut token_seq_indices = Vec::new();
@@ -858,7 +862,10 @@ impl<'a> GpuModelSide<'a> {
         }
     }
 
-    fn exec_batch_logits(&mut self, batch: &StepBatch) -> Result<Vec<Vec<f32>>, VerifyError> {
+    pub(crate) fn exec_batch_logits(
+        &mut self,
+        batch: &StepBatch,
+    ) -> Result<Vec<Vec<f32>>, VerifyError> {
         let mut staged = StepInputs::default();
         let dispatch = self.bundle.package.plan_step(batch, &mut staged);
         validate_dispatch_graph_name(&self.bundle.default_graph_name, &dispatch)?;

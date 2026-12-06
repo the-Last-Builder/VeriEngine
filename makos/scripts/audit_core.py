@@ -264,7 +264,14 @@ TIER_POLICIES: dict[str, TierPolicy] = {
     "model-package": TierPolicy(
         name="model-package",
         allowed_core_deps=frozenset(
-            {"makos-step", "makos-pool", "makos-contract", "makos-verify", "makos-cli"}
+            {
+                "makos-step",
+                "makos-pool",
+                "makos-contract",
+                "makos-verify",
+                "makos-cli",
+                "makos-serve",
+            }
         ),
         allowed_core_dev_deps=frozenset(
             {
@@ -273,6 +280,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
                 "makos-contract",
                 "makos-verify",
                 "makos-cli",
+                "makos-serve",
                 "makos-cuda",
                 "vericache",
             }

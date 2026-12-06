@@ -11,6 +11,7 @@
 pub mod commands;
 pub mod debug_driver;
 pub mod driver;
+pub mod gpu_scheduler;
 pub mod span_driver;
 
 use std::collections::BTreeMap;
@@ -27,6 +28,7 @@ pub use commands::{
 pub use driver::{
     CallTensorDump, GpuModelSide, MultiTurnVeriCacheReport, RunTurnOutput, VeriCacheRunConfig,
 };
+pub use gpu_scheduler::{GpuSchedulerConfig, spawn_gpu_scheduler};
 pub use span_driver::{GpuSpanDiffSide, SpanDiffLoadStats};
 
 /// Minimal model-supplied tokenizer hook bridging corpus chat messages and raw token IDs

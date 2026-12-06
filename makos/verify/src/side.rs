@@ -391,6 +391,109 @@ pub fn sample_from_logits(
     Ok((logits.len() - 1) as u32)
 }
 
+/// Deterministic token sampler supporting temperature, `top_k` (`0` = disabled), and nucleus
+/// `top_p` (`1.0` = disabled).
+///
+/// When `temperature <= 0.0`, delegates directly to exact greedy argmax in [`sample_from_logits`].
+/// When `top_k == 0` and `top_p >= 1.0`, delegates directly to [`sample_from_logits`].
+pub fn sample_from_logits_with_params(
+    logits: &[f32],
+    temperature: f32,
+    top_p: f32,
+    top_k: u32,
+    seed: u64,
+    step_nonce: u64,
+) -> Result<u32, VerifyError> {
+    if temperature <= 0.0 || (top_k == 0 && top_p >= 1.0) {
+        return sample_from_logits(logits, temperature, seed, step_nonce);
+    }
+    if logits.is_empty() {
+        return Err(VerifyError::caller_api(
+            "sample_from_logits_with_params",
+            "non-empty logits slice",
+            "0 elements",
+            "cannot sample from empty logits",
+        ));
+    }
+    if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
+        return Err(VerifyError::caller_api(
+            "sample_from_logits_with_params.top_p",
+            "finite value in (0.0, 1.0]",
+            top_p.to_string(),
+            "invalid top_p parameter",
+        ));
+    }
+
+    let inv_temp = 1.0f64 / f64::from(temperature);
+    let mut max_val = f64::NEG_INFINITY;
+    let mut candidates: Vec<(u32, f64)> = Vec::with_capacity(logits.len());
+    for (idx, &v) in logits.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(VerifyError::cuda_driver(
+                "sample_from_logits_with_params",
+                "finite logit value",
+                format!("{v} at token {idx}"),
+                "non-finite logit encountered during sampling",
+            ));
+        }
+        let scaled = f64::from(v) * inv_temp;
+        if scaled > max_val {
+            max_val = scaled;
+        }
+        candidates.push((idx as u32, scaled));
+    }
+
+    // Sort descending by scaled logit (ties broken deterministically by lowest token ID).
+    let keep_k = if top_k > 0 {
+        (top_k as usize).min(candidates.len())
+    } else {
+        candidates.len()
+    };
+    if keep_k < candidates.len() {
+        candidates.select_nth_unstable_by(keep_k - 1, |a, b| {
+            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+        });
+        candidates.truncate(keep_k);
+    }
+    candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut weights: Vec<(u32, f64)> = Vec::with_capacity(candidates.len());
+    let mut total_w = 0.0f64;
+    for (id, scaled) in candidates {
+        let w = (scaled - max_val).exp();
+        total_w += w;
+        weights.push((id, w));
+    }
+
+    // Apply nucleus top-p cutoff while always retaining at least the top-1 token.
+    let mut filtered_total = total_w;
+    if top_p < 1.0 && total_w > 0.0 {
+        let threshold = f64::from(top_p) * total_w;
+        let mut cum = 0.0f64;
+        let mut keep = weights.len();
+        for (idx, &(_, w)) in weights.iter().enumerate() {
+            cum += w;
+            if cum >= threshold {
+                keep = idx + 1;
+                break;
+            }
+        }
+        weights.truncate(keep.max(1));
+        filtered_total = weights.iter().map(|&(_, w)| w).sum();
+    }
+
+    let u = splitmix64_unit_f64(seed ^ step_nonce.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let target = u * filtered_total;
+    let mut acc = 0.0f64;
+    for &(id, w) in &weights {
+        acc += w;
+        if acc >= target {
+            return Ok(id);
+        }
+    }
+    Ok(weights.last().map(|&(id, _)| id).unwrap_or(0))
+}
+
 fn better_pair(lhs: (u32, f64), rhs: (u32, f64)) -> bool {
     match lhs.1.total_cmp(&rhs.1) {
         std::cmp::Ordering::Greater => true,

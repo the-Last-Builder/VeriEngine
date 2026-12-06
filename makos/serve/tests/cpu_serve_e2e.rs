@@ -1,0 +1,1198 @@
+#![forbid(unsafe_code)]
+
+//! Pure-CPU end-to-end serving gate exercising `makos-serve` against in-memory `SimScheduler`
+//! implementations with zero GPU dependencies.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use makos_contract::{
+    Capabilities, ErrorCategory, FatalEngineError, FinishReason, History, QueuedRequest,
+    RejectReason, RequestId, RequestLedger, Scheduler, SchedulerMetrics, SimConfig,
+    SimScheduler as ContractSimScheduler, TokenOutput, spawn_scheduler,
+};
+use makos_serve::{
+    ChatTemplateConfig, ServeConfig, ServeEngine, ServeError, TextFrontend, build_router,
+    start_server_with_scheduler,
+};
+use serde_json::{Map as JsonMap, Value as JsonValue, json};
+use tokenizers::Tokenizer;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tower::ServiceExt;
+
+const EOS_TOKEN: &str = "<|im_end|>";
+
+const TEST_CHAT_TEMPLATE: &str = r#"{%- if tools -%}
+{{- '<|im_start|>system\n' -}}
+{%- if messages[0].role == 'system' -%}{{- messages[0].content + '\n' -}}{%- endif -%}
+{{- 'TOOLS:' -}}
+{%- for tool in tools -%}{{- tool | tojson -}}{%- endfor -%}
+{{- '<|im_end|>\n' -}}
+{%- elif messages[0].role == 'system' -%}
+{{- '<|im_start|>system\n' + messages[0].content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- for message in messages -%}
+{%- if not (loop.first and message.role == 'system') -%}
+{{- '<|im_start|>' + message.role + '\n' + (message.content if message.content is string else '') + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+{{- '<|im_start|>assistant\n' -}}
+{%- endif -%}"#;
+
+/// Builds a lossless 256-byte ByteLevel BPE tokenizer with special tokens in pure memory (zero
+/// external files, zero HashMap imports). Every UTF-8 byte sequence round-trips cleanly and
+/// multi-byte UTF-8 characters span multiple tokens, exercising incremental UTF-8 holdback.
+fn build_test_tokenizer() -> Tokenizer {
+    let mut vocab = JsonMap::new();
+    let mut next_id = 0u32;
+
+    let mut byte_chars = BTreeMap::<u8, char>::new();
+    let mut direct = Vec::<u8>::new();
+    for b in 33u8..=126 {
+        direct.push(b);
+    }
+    for b in 161u8..=172 {
+        direct.push(b);
+    }
+    for b in 174u8..=255 {
+        direct.push(b);
+    }
+    for &b in &direct {
+        byte_chars.insert(b, char::from(b));
+    }
+    let mut extra = 0u32;
+    for b in 0u8..=255 {
+        if let std::collections::btree_map::Entry::Vacant(entry) = byte_chars.entry(b) {
+            let ch = char::from_u32(256 + extra).expect("valid unicode scalar");
+            entry.insert(ch);
+            extra += 1;
+        }
+    }
+
+    for b in 0u8..=255 {
+        let ch = byte_chars[&b];
+        vocab.insert(ch.to_string(), JsonValue::from(next_id));
+        next_id += 1;
+    }
+
+    let specials = [
+        "<|im_start|>",
+        EOS_TOKEN,
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+    ];
+    let mut added_tokens = Vec::new();
+    for &tok in &specials {
+        let is_control = tok.starts_with("<|");
+        vocab.insert(tok.to_owned(), JsonValue::from(next_id));
+        added_tokens.push(json!({
+            "id": next_id,
+            "content": tok,
+            "single_word": false,
+            "lstrip": false,
+            "rstrip": false,
+            "normalized": false,
+            "special": is_control
+        }));
+        next_id += 1;
+    }
+
+    let spec = json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": added_tokens,
+        "normalizer": null,
+        "pre_tokenizer": {
+            "type": "ByteLevel",
+            "add_prefix_space": false,
+            "trim_offsets": true,
+            "use_regex": false
+        },
+        "post_processor": null,
+        "decoder": {
+            "type": "ByteLevel",
+            "add_prefix_space": false,
+            "trim_offsets": true,
+            "use_regex": false
+        },
+        "model": {
+            "type": "BPE",
+            "dropout": null,
+            "unk_token": null,
+            "continuing_subword_prefix": null,
+            "end_of_word_suffix": null,
+            "fuse_unk": false,
+            "byte_fallback": false,
+            "vocab": vocab,
+            "merges": []
+        }
+    });
+
+    Tokenizer::from_str(&spec.to_string()).expect("valid in-memory tokenizer JSON")
+}
+
+fn build_test_frontend() -> Arc<TextFrontend> {
+    let tokenizer = build_test_tokenizer();
+    let eos_id = tokenizer.token_to_id(EOS_TOKEN).expect("eos token id");
+    let cfg = ChatTemplateConfig {
+        template: Some(TEST_CHAT_TEMPLATE.to_owned()),
+        bos_token: None,
+        eos_token: Some(EOS_TOKEN.to_owned()),
+        eos_token_ids: vec![eos_id],
+        default_enable_thinking: None,
+        ..ChatTemplateConfig::default()
+    };
+    Arc::new(TextFrontend::from_parts(tokenizer, cfg).expect("frontend builds"))
+}
+
+struct ActiveSimSeq {
+    req: QueuedRequest,
+    script: VecDeque<u32>,
+    emitted: usize,
+    admitted: bool,
+}
+
+#[derive(Clone)]
+enum SimBehavior {
+    /// Emits `script_tokens` one token per step and finishes with `FinishReason::Stop`.
+    Scripted(Vec<u32>),
+    /// Emits `initial_tokens` one per step and then stalls indefinitely until aborted.
+    StallAfter(Vec<u32>),
+    /// Waits until `trigger_count` requests are active, emits one token each, then returns
+    /// `FatalEngineError`.
+    FatalOnceCountReached {
+        trigger_count: usize,
+        initial_token: u32,
+        error_message: String,
+    },
+    /// Immediately rejects every request with `RejectReason::QueueFull`.
+    AlwaysQueueFull,
+}
+
+struct SimScheduler {
+    caps: Capabilities,
+    behavior: SimBehavior,
+    queued: VecDeque<QueuedRequest>,
+    active: BTreeMap<RequestId, ActiveSimSeq>,
+    recorded_requests: Arc<Mutex<Vec<QueuedRequest>>>,
+    retired_aborts: Arc<AtomicUsize>,
+    step_delay: Duration,
+    fatal_armed: bool,
+    metrics: SchedulerMetrics,
+}
+
+impl SimScheduler {
+    fn new(caps: Capabilities, behavior: SimBehavior) -> Self {
+        Self {
+            caps,
+            behavior,
+            queued: VecDeque::new(),
+            active: BTreeMap::new(),
+            recorded_requests: Arc::new(Mutex::new(Vec::new())),
+            retired_aborts: Arc::new(AtomicUsize::new(0)),
+            step_delay: Duration::ZERO,
+            fatal_armed: false,
+            metrics: SchedulerMetrics::default(),
+        }
+    }
+
+    fn with_recorded(mut self, recorded: Arc<Mutex<Vec<QueuedRequest>>>) -> Self {
+        self.recorded_requests = recorded;
+        self
+    }
+
+    fn with_retired_counter(mut self, counter: Arc<AtomicUsize>) -> Self {
+        self.retired_aborts = counter;
+        self
+    }
+
+    fn with_step_delay(mut self, delay: Duration) -> Self {
+        self.step_delay = delay;
+        self
+    }
+
+    fn refresh_metrics(&mut self) {
+        self.metrics.queued = self.queued.len();
+        self.metrics.active = self.active.len();
+        self.metrics.active_pages = self.active.len();
+    }
+}
+
+impl Scheduler for SimScheduler {
+    fn capabilities(&self) -> Capabilities {
+        self.caps.clone()
+    }
+
+    fn submit(&mut self, req: QueuedRequest) {
+        self.recorded_requests
+            .lock()
+            .expect("recorded lock")
+            .push(req.clone());
+        self.queued.push_back(req);
+        self.refresh_metrics();
+    }
+
+    fn step(&mut self, ledger: &mut RequestLedger) -> Result<(), FatalEngineError> {
+        if !self.step_delay.is_zero() {
+            std::thread::sleep(self.step_delay);
+        }
+        self.metrics.logical_step = self.metrics.logical_step.saturating_add(1);
+
+        while let Some(req) = self.queued.pop_front() {
+            if req.abort.is_aborted() {
+                ledger.cancel(req.id).expect("ledger cancel queued");
+                self.metrics.aborted_total += 1;
+                self.retired_aborts.fetch_add(1, Ordering::SeqCst);
+                continue;
+            }
+            if matches!(self.behavior, SimBehavior::AlwaysQueueFull) {
+                ledger
+                    .reject(req.id, RejectReason::QueueFull)
+                    .expect("ledger reject");
+                self.metrics.rejected_total += 1;
+                continue;
+            }
+            let script: VecDeque<u32> = match &self.behavior {
+                SimBehavior::Scripted(toks) | SimBehavior::StallAfter(toks) => {
+                    toks.iter().copied().collect()
+                }
+                SimBehavior::FatalOnceCountReached { initial_token, .. } => {
+                    VecDeque::from([*initial_token])
+                }
+                SimBehavior::AlwaysQueueFull => unreachable!(),
+            };
+            ledger.admit(req.id).expect("ledger admit");
+            self.active.insert(
+                req.id,
+                ActiveSimSeq {
+                    req,
+                    script,
+                    emitted: 0,
+                    admitted: true,
+                },
+            );
+        }
+
+        let ids: Vec<RequestId> = self.active.keys().copied().collect();
+        let mut to_remove = Vec::new();
+        for id in ids {
+            let aborted = self
+                .active
+                .get(&id)
+                .is_some_and(|seq| seq.req.abort.is_aborted());
+            if aborted {
+                ledger.cancel(id).expect("ledger cancel active");
+                self.metrics.aborted_total += 1;
+                self.retired_aborts.fetch_add(1, Ordering::SeqCst);
+                to_remove.push(id);
+                continue;
+            }
+
+            let Some(seq) = self.active.get_mut(&id) else {
+                continue;
+            };
+            assert!(seq.admitted);
+
+            match &self.behavior {
+                SimBehavior::Scripted(_) => {
+                    if let Some(tok) = seq.script.pop_front() {
+                        ledger
+                            .emit_token(
+                                id,
+                                TokenOutput {
+                                    token_id: tok,
+                                    logprob: None,
+                                },
+                            )
+                            .expect("emit token");
+                        seq.emitted += 1;
+                        if seq.emitted >= seq.req.max_tokens {
+                            let reason = if seq.script.is_empty() {
+                                FinishReason::Stop
+                            } else {
+                                FinishReason::Length
+                            };
+                            ledger.finish(id, reason).expect("finish");
+                            self.metrics.finished_total += 1;
+                            to_remove.push(id);
+                        } else if seq.script.is_empty() {
+                            ledger.finish(id, FinishReason::Stop).expect("finish");
+                            self.metrics.finished_total += 1;
+                            to_remove.push(id);
+                        }
+                    } else {
+                        ledger.finish(id, FinishReason::Stop).expect("finish");
+                        self.metrics.finished_total += 1;
+                        to_remove.push(id);
+                    }
+                }
+                SimBehavior::StallAfter(_) => {
+                    if let Some(tok) = seq.script.pop_front() {
+                        ledger
+                            .emit_token(
+                                id,
+                                TokenOutput {
+                                    token_id: tok,
+                                    logprob: None,
+                                },
+                            )
+                            .expect("emit token");
+                        seq.emitted += 1;
+                    }
+                }
+                SimBehavior::FatalOnceCountReached { .. } => {
+                    if let Some(tok) = seq.script.pop_front() {
+                        ledger
+                            .emit_token(
+                                id,
+                                TokenOutput {
+                                    token_id: tok,
+                                    logprob: None,
+                                },
+                            )
+                            .expect("emit token");
+                        seq.emitted += 1;
+                    }
+                }
+                SimBehavior::AlwaysQueueFull => {}
+            }
+        }
+
+        for id in to_remove {
+            self.active.remove(&id);
+        }
+
+        if let SimBehavior::FatalOnceCountReached {
+            trigger_count,
+            ref error_message,
+            ..
+        } = self.behavior
+            && self.active.len() >= trigger_count
+        {
+            if self.fatal_armed {
+                let msg = error_message.clone();
+                self.refresh_metrics();
+                return Err(FatalEngineError::new(ErrorCategory::CudaDriver, msg));
+            }
+            self.fatal_armed = true;
+        }
+
+        self.refresh_metrics();
+        Ok(())
+    }
+
+    fn metrics(&self) -> SchedulerMetrics {
+        self.metrics
+    }
+}
+
+fn default_caps() -> Capabilities {
+    Capabilities {
+        supports_sampling: false,
+        supports_logprobs: false,
+        supports_logit_mask: false,
+        max_context_tokens: 1024,
+        tool_parser_hint: Some("mistral".to_owned()),
+    }
+}
+
+fn parse_sse_data_lines(body: &str) -> Vec<String> {
+    body.lines()
+        .filter_map(|line| {
+            line.strip_prefix("data:")
+                .map(|rest| rest.trim().to_owned())
+        })
+        .collect()
+}
+
+async fn send_json_request(
+    router: &axum::Router,
+    method: &str,
+    uri: &str,
+    payload: Option<JsonValue>,
+) -> (StatusCode, String) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    let body = if let Some(val) = payload {
+        builder = builder.header("content-type", "application/json");
+        Body::from(val.to_string())
+    } else {
+        Body::empty()
+    };
+    let req = builder.body(body).expect("valid request");
+    let resp = router.clone().oneshot(req).await.expect("router response");
+    let status = resp.status();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("read body")
+        .to_bytes();
+    (
+        status,
+        String::from_utf8(bytes.to_vec()).expect("utf8 body"),
+    )
+}
+
+#[tokio::test]
+async fn health_and_models_endpoints() {
+    let frontend = build_test_frontend();
+    let scheduler = SimScheduler::new(default_caps(), SimBehavior::Scripted(vec![]));
+    let engine = ServeEngine::new(
+        spawn_scheduler(scheduler),
+        frontend,
+        ServeConfig::new("reference-model-a"),
+    )
+    .expect("engine starts");
+    let router = build_router(engine.clone());
+
+    let (status, body) = send_json_request(&router, "GET", "/health", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let health: JsonValue = serde_json::from_str(&body).expect("health json");
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["model"], "reference-model-a");
+
+    let (status, body) = send_json_request(&router, "GET", "/v1/models", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let models: JsonValue = serde_json::from_str(&body).expect("models json");
+    assert_eq!(models["object"], "list");
+    assert_eq!(models["data"][0]["id"], "reference-model-a");
+    assert_eq!(models["data"][0]["owned_by"], "makos");
+
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn completions_non_streaming_sse_utf8_and_stop_trim() {
+    let frontend = build_test_frontend();
+    let generated_text = "Hello 世界 🚀 STOP_HERE trailing";
+    let script = frontend
+        .encode(generated_text, false)
+        .expect("encode generated");
+
+    let scheduler = SimScheduler::new(default_caps(), SimBehavior::Scripted(script));
+    let engine = ServeEngine::new(
+        spawn_scheduler(scheduler),
+        frontend,
+        ServeConfig::new("reference-model-a"),
+    )
+    .expect("engine starts");
+    let router = build_router(engine.clone());
+
+    // 1. Non-streaming completion with stop sequence trimming
+    let (status, body) = send_json_request(
+        &router,
+        "POST",
+        "/v1/completions",
+        Some(json!({
+            "model": "reference-model-a",
+            "prompt": "Say hi",
+            "max_tokens": 64,
+            "stop": ["STOP_HERE"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let resp: JsonValue = serde_json::from_str(&body).expect("completion json");
+    assert_eq!(resp["object"], "text_completion");
+    assert_eq!(resp["choices"][0]["text"], "Hello 世界 🚀 ");
+    assert_eq!(resp["choices"][0]["finish_reason"], "stop");
+    assert_eq!(resp["choices"][0]["matched_stop"], "STOP_HERE");
+    assert!(resp["usage"]["prompt_tokens"].as_u64().unwrap_or(0) > 0);
+    assert!(resp["usage"]["completion_tokens"].as_u64().unwrap_or(0) > 0);
+
+    // 2. Streaming SSE completion with multi-byte UTF-8, stop holdback, and usage chunk
+    let (status, sse_body) = send_json_request(
+        &router,
+        "POST",
+        "/v1/completions",
+        Some(json!({
+            "model": "reference-model-a",
+            "prompt": "Say hi",
+            "max_tokens": 64,
+            "stop": ["STOP_HERE"],
+            "stream": true,
+            "stream_options": { "include_usage": true }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {sse_body}");
+    let events = parse_sse_data_lines(&sse_body);
+    assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
+
+    let mut assembled = String::new();
+    let mut saw_finish = false;
+    let mut saw_usage = false;
+    for event in &events[..events.len() - 1] {
+        let chunk: JsonValue = serde_json::from_str(event).expect("sse json");
+        if let Some(choices) = chunk["choices"].as_array()
+            && !choices.is_empty()
+        {
+            if let Some(t) = choices[0]["text"].as_str() {
+                assert!(!t.contains('\u{FFFD}'), "UTF-8 replacement leaked: {t:?}");
+                assembled.push_str(t);
+            }
+            if choices[0]["finish_reason"].as_str() == Some("stop") {
+                saw_finish = true;
+            }
+        }
+        if chunk.get("usage").is_some_and(|u| !u.is_null()) {
+            saw_usage = true;
+            assert!(chunk["usage"]["total_tokens"].as_u64().unwrap_or(0) > 0);
+        }
+    }
+    assert_eq!(assembled, "Hello 世界 🚀 ");
+    assert!(saw_finish, "missing finish_reason chunk");
+    assert!(saw_usage, "missing stream_options usage chunk");
+
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn chat_completions_multi_turn_history_boundary() {
+    let frontend = build_test_frontend();
+    let eos_id = frontend.tokenizer().token_to_id(EOS_TOKEN).expect("eos id");
+    let mut script = frontend.encode("Third answer", false).expect("encode");
+    script.push(eos_id);
+
+    let recorded = Arc::new(Mutex::new(Vec::<QueuedRequest>::new()));
+    let scheduler = SimScheduler::new(default_caps(), SimBehavior::Scripted(script))
+        .with_recorded(Arc::clone(&recorded));
+    let engine = ServeEngine::new(
+        spawn_scheduler(scheduler),
+        Arc::clone(&frontend),
+        ServeConfig::new("reference-model-a"),
+    )
+    .expect("engine starts");
+    let router = build_router(engine.clone());
+
+    let (status, body) = send_json_request(
+        &router,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "reference-model-a",
+            "messages": [
+                {"role": "system", "content": "Be concise."},
+                {"role": "user", "content": [{"type": "text", "text": "Turn 1"}]},
+                {"role": "assistant", "content": "Reply 1"},
+                {"role": "user", "content": "Turn 2"},
+                {"role": "assistant", "content": "Reply 2"},
+                {"role": "user", "content": "Turn 3"}
+            ],
+            "max_tokens": 32
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let resp: JsonValue = serde_json::from_str(&body).expect("chat json");
+    assert_eq!(resp["choices"][0]["message"]["content"], "Third answer");
+    assert_eq!(resp["choices"][0]["finish_reason"], "stop");
+
+    let captured = recorded.lock().expect("lock");
+    assert_eq!(captured.len(), 1);
+    let req = &captured[0];
+    match &req.history {
+        History::Boundary { turn_end_tokens } => {
+            assert_eq!(
+                turn_end_tokens.len(),
+                2,
+                "expected 2 prior assistant turn boundaries, got {turn_end_tokens:?}"
+            );
+            let b1 = turn_end_tokens[0];
+            let b2 = turn_end_tokens[1];
+            assert!(b1 > 0 && b1 < b2 && b2 < req.prompt_tokens.len());
+            let prefix1 = frontend
+                .detokenize(&req.prompt_tokens[..b1], false)
+                .expect("detok prefix1");
+            let prefix2 = frontend
+                .detokenize(&req.prompt_tokens[..b2], false)
+                .expect("detok prefix2");
+            assert!(
+                prefix1.ends_with("Reply 1<|im_end|>\n"),
+                "prefix1: {prefix1:?}"
+            );
+            assert!(
+                prefix2.ends_with("Reply 2<|im_end|>\n"),
+                "prefix2: {prefix2:?}"
+            );
+        }
+        History::Flat => panic!("expected History::Boundary for multi-turn chat"),
+    }
+
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn chat_streaming_and_complete_reasoning_plus_tool_calls() {
+    let frontend = build_test_frontend();
+    let eos_id = frontend.tokenizer().token_to_id(EOS_TOKEN).expect("eos id");
+    let full_output = concat!(
+        "<think>Need current temperature for Tokyo.</think>",
+        "Checking weather now.",
+        "[TOOL_CALLS] [{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Tokyo\", \"unit\": \"celsius\"}}]"
+    );
+    let mut script = frontend.encode(full_output, false).expect("encode");
+    script.push(eos_id);
+
+    let scheduler = SimScheduler::new(default_caps(), SimBehavior::Scripted(script));
+    let mut cfg = ServeConfig::new("reference-model-a");
+    cfg.reasoning_parser = Some("base".to_owned());
+    // Leave cfg.tool_parser = None so Capabilities::tool_parser_hint ("mistral") is exercised.
+
+    let engine =
+        ServeEngine::new(spawn_scheduler(scheduler), frontend, cfg).expect("engine starts");
+    let router = build_router(engine.clone());
+
+    let tools_json = json!([{
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Fetch weather for a city",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string"},
+                    "unit": {"type": "string"}
+                },
+                "required": ["city"]
+            }
+        }
+    }]);
+
+    // 1. Streaming SSE reasoning + tool call round-trip
+    let (status, sse_body) = send_json_request(
+        &router,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "reference-model-a",
+            "messages": [{"role": "user", "content": "Weather in Tokyo?"}],
+            "tools": tools_json,
+            "max_tokens": 256,
+            "stream": true,
+            "stream_options": {"include_usage": true}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {sse_body}");
+    let events = parse_sse_data_lines(&sse_body);
+    assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
+
+    let mut reasoning_acc = String::new();
+    let mut content_acc = String::new();
+    let mut tool_id: Option<String> = None;
+    let mut tool_name = String::new();
+    let mut tool_args = String::new();
+    let mut final_finish_reason: Option<String> = None;
+    let mut saw_role = false;
+
+    for event in &events[..events.len() - 1] {
+        let chunk: JsonValue = serde_json::from_str(event).expect("sse json");
+        let Some(choices) = chunk["choices"].as_array() else {
+            continue;
+        };
+        if choices.is_empty() {
+            continue;
+        }
+        let delta = &choices[0]["delta"];
+        if delta.get("role").and_then(JsonValue::as_str) == Some("assistant") {
+            saw_role = true;
+        }
+        if let Some(r) = delta.get("reasoning_content").and_then(JsonValue::as_str) {
+            reasoning_acc.push_str(r);
+        }
+        if let Some(c) = delta.get("content").and_then(JsonValue::as_str) {
+            content_acc.push_str(c);
+        }
+        if let Some(calls) = delta.get("tool_calls").and_then(JsonValue::as_array) {
+            for call in calls {
+                assert_eq!(call["index"], 0);
+                if let Some(id) = call.get("id").and_then(JsonValue::as_str) {
+                    tool_id = Some(id.to_owned());
+                    assert_eq!(call["type"], "function");
+                }
+                if let Some(name) = call["function"].get("name").and_then(JsonValue::as_str) {
+                    tool_name.push_str(name);
+                }
+                if let Some(args) = call["function"]
+                    .get("arguments")
+                    .and_then(JsonValue::as_str)
+                {
+                    tool_args.push_str(args);
+                }
+            }
+        }
+        if let Some(fr) = choices[0]["finish_reason"].as_str() {
+            final_finish_reason = Some(fr.to_owned());
+        }
+    }
+
+    assert!(saw_role, "expected initial assistant role delta");
+    assert_eq!(reasoning_acc, "Need current temperature for Tokyo.");
+    assert_eq!(content_acc, "Checking weather now.");
+    assert!(tool_id.as_deref().is_some_and(|id| id.starts_with("call_")));
+    assert_eq!(tool_name, "get_weather");
+    let parsed_args: JsonValue = serde_json::from_str(&tool_args).expect("valid tool args json");
+    assert_eq!(parsed_args, json!({"city": "Tokyo", "unit": "celsius"}));
+    assert_eq!(final_finish_reason.as_deref(), Some("tool_calls"));
+
+    // 2. Non-streaming reasoning + tool call round-trip
+    let (status, body) = send_json_request(
+        &router,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "reference-model-a",
+            "messages": [{"role": "user", "content": "Weather in Tokyo?"}],
+            "tools": tools_json,
+            "max_tokens": 256,
+            "stream": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let resp: JsonValue = serde_json::from_str(&body).expect("non-stream json");
+    assert_eq!(
+        resp["choices"][0]["message"]["reasoning_content"],
+        "Need current temperature for Tokyo."
+    );
+    assert_eq!(
+        resp["choices"][0]["message"]["content"],
+        "Checking weather now."
+    );
+    assert_eq!(resp["choices"][0]["finish_reason"], "tool_calls");
+    let non_stream_call = &resp["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(non_stream_call["type"], "function");
+    assert_eq!(non_stream_call["function"]["name"], "get_weather");
+    let non_stream_args: JsonValue = serde_json::from_str(
+        non_stream_call["function"]["arguments"]
+            .as_str()
+            .expect("arguments string"),
+    )
+    .expect("valid json args");
+    assert_eq!(non_stream_args, json!({"city": "Tokyo", "unit": "celsius"}));
+
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn unsupported_capabilities_rejected_upfront_http_400() {
+    let frontend = build_test_frontend();
+    let caps = Capabilities {
+        supports_sampling: false,
+        supports_logprobs: false,
+        supports_logit_mask: false,
+        max_context_tokens: 64,
+        tool_parser_hint: None,
+    };
+    let recorded = Arc::new(Mutex::new(Vec::<QueuedRequest>::new()));
+    let scheduler =
+        SimScheduler::new(caps, SimBehavior::Scripted(vec![])).with_recorded(Arc::clone(&recorded));
+    let engine = ServeEngine::new(
+        spawn_scheduler(scheduler),
+        frontend,
+        ServeConfig::new("reference-model-a"),
+    )
+    .expect("engine starts");
+    let router = build_router(engine.clone());
+
+    let cases: Vec<(&str, JsonValue, &str)> = vec![
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "reference-model-a",
+                "messages": [{"role": "user", "content": "hi"}],
+                "logit_mask": [1, 2, 3],
+                "stream": true
+            }),
+            "unsupported_logit_mask",
+        ),
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "reference-model-a",
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": {"type": "json_object"}
+            }),
+            "unsupported_logit_mask",
+        ),
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "reference-model-a",
+                "messages": [{"role": "user", "content": "hi"}],
+                "regex": "[0-9]+"
+            }),
+            "unsupported_logit_mask",
+        ),
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "reference-model-a",
+                "messages": [{"role": "user", "content": "hi"}],
+                "logprobs": true
+            }),
+            "unsupported_logprobs",
+        ),
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "reference-model-a",
+                "messages": [{"role": "user", "content": "hi"}],
+                "temperature": 0.7
+            }),
+            "unsupported_sampling",
+        ),
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "reference-model-a",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 500
+            }),
+            "context_length_exceeded",
+        ),
+        (
+            "/v1/completions",
+            json!({
+                "model": "reference-model-a",
+                "prompt": "",
+                "max_tokens": 8
+            }),
+            "empty_prompt",
+        ),
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "reference-model-a",
+                "messages": [{"role": "user", "content": "hi"}],
+                "logit_bias": {"1": 5.0}
+            }),
+            "unsupported_logit_bias",
+        ),
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "reference-model-a",
+                "messages": [{"role": "user", "content": "hi"}],
+                "n": 2
+            }),
+            "unsupported_n",
+        ),
+    ];
+
+    for (uri, payload, expected_code) in cases {
+        let (status, body) = send_json_request(&router, "POST", uri, Some(payload.clone())).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {payload}, got {status}: {body}"
+        );
+        let err: JsonValue = serde_json::from_str(&body).expect("error json");
+        assert_eq!(err["error"]["type"], "invalid_request_error");
+        assert_eq!(
+            err["error"]["code"], expected_code,
+            "unexpected code for {payload}: {body}"
+        );
+    }
+
+    assert!(
+        recorded.lock().expect("lock").is_empty(),
+        "rejected requests must never reach the scheduler"
+    );
+
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn client_disconnect_triggers_abort_and_retire_zero_leak() {
+    let frontend = build_test_frontend();
+    let initial = frontend.encode("Hi", false).expect("encode");
+    let retired_aborts = Arc::new(AtomicUsize::new(0));
+    let scheduler = SimScheduler::new(default_caps(), SimBehavior::StallAfter(initial))
+        .with_retired_counter(Arc::clone(&retired_aborts));
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let server = start_server_with_scheduler(
+        listener,
+        scheduler,
+        frontend,
+        ServeConfig::new("reference-model-a"),
+    )
+    .expect("start server");
+
+    let addr = server.addr();
+    let body = json!({
+        "model": "reference-model-a",
+        "messages": [{"role": "user", "content": "stream forever"}],
+        "max_tokens": 128,
+        "stream": true
+    })
+    .to_string();
+    let raw_http = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    stream
+        .write_all(raw_http.as_bytes())
+        .await
+        .expect("write request");
+
+    // Read until we observe the first SSE data frame, proving the request is actively admitted.
+    let mut received = String::new();
+    let mut buf = [0u8; 1024];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let n = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut buf))
+            .await
+            .expect("read timeout")
+            .expect("read ok");
+        assert!(n > 0, "unexpected early EOF before first SSE event");
+        received.push_str(&String::from_utf8_lossy(&buf[..n]));
+        if received.contains("data:") {
+            break;
+        }
+    }
+    assert!(received.contains("200 OK"), "response header: {received}");
+    assert!(received.contains("data:"), "expected SSE chunk: {received}");
+
+    // Drop the client TCP connection abruptly mid-stream.
+    drop(stream);
+
+    // Wait for abort -> retire to settle completely with zero live/active resources.
+    let retire_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let metrics = server.metrics();
+        if retired_aborts.load(Ordering::SeqCst) >= 1
+            && metrics.active == 0
+            && metrics.queued == 0
+            && metrics.aborted_total >= 1
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < retire_deadline,
+            "client disconnect did not retire request cleanly; metrics={metrics:?}, retired={}",
+            retired_aborts.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    server.shutdown().await.expect("clean shutdown");
+}
+
+async fn send_raw_tcp_http(addr: std::net::SocketAddr, path: &str, body: &str) -> String {
+    let raw_http = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    stream
+        .write_all(raw_http.as_bytes())
+        .await
+        .expect("write request");
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.expect("read full resp");
+    String::from_utf8_lossy(&resp).into_owned()
+}
+
+#[tokio::test]
+async fn fatal_engine_error_settles_all_clients_within_one_second_and_shuts_down() {
+    let frontend = build_test_frontend();
+    let tok_a = frontend.encode("A", false).expect("encode")[0];
+
+    let scheduler = SimScheduler::new(
+        default_caps(),
+        SimBehavior::FatalOnceCountReached {
+            trigger_count: 2,
+            initial_token: tok_a,
+            error_message: "injected hardware fault".to_owned(),
+        },
+    )
+    .with_step_delay(Duration::from_millis(15));
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let server = start_server_with_scheduler(
+        listener,
+        scheduler,
+        frontend,
+        ServeConfig::new("reference-model-a"),
+    )
+    .expect("start server");
+    let addr = server.addr();
+
+    let non_stream_body = json!({
+        "model": "reference-model-a",
+        "messages": [{"role": "user", "content": "req 1"}],
+        "max_tokens": 32,
+        "stream": false
+    })
+    .to_string();
+    let stream_body = json!({
+        "model": "reference-model-a",
+        "messages": [{"role": "user", "content": "req 2"}],
+        "max_tokens": 32,
+        "stream": true
+    })
+    .to_string();
+
+    let started = Instant::now();
+    let non_stream_task = tokio::spawn(async move {
+        send_raw_tcp_http(addr, "/v1/chat/completions", &non_stream_body).await
+    });
+    let stream_task =
+        tokio::spawn(
+            async move { send_raw_tcp_http(addr, "/v1/chat/completions", &stream_body).await },
+        );
+
+    let (non_stream_resp, stream_resp, server_exit) =
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let r1 = non_stream_task.await.expect("non-stream join");
+            let r2 = stream_task.await.expect("stream join");
+            let exit = server.wait().await;
+            (r1, r2, exit)
+        })
+        .await
+        .expect("fatal error settlement and server shutdown must complete within 1 second");
+
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "settlement took too long: {elapsed:?}"
+    );
+    assert!(server_exit.is_ok(), "server exit error: {server_exit:?}");
+
+    assert!(
+        non_stream_resp.starts_with("HTTP/1.1 500"),
+        "expected HTTP 500 for non-streaming client, got: {non_stream_resp}"
+    );
+    assert!(
+        non_stream_resp.contains("injected hardware fault"),
+        "expected fatal error message in non-streaming body: {non_stream_resp}"
+    );
+
+    assert!(
+        stream_resp.starts_with("HTTP/1.1 200"),
+        "expected SSE 200 header before mid-stream fault, got: {stream_resp}"
+    );
+    assert!(
+        stream_resp.contains("injected hardware fault"),
+        "expected fatal error payload in SSE stream: {stream_resp}"
+    );
+    assert!(
+        stream_resp.contains("\"server_error\""),
+        "expected server_error envelope in SSE stream: {stream_resp}"
+    );
+}
+
+#[tokio::test]
+async fn queue_full_returns_429_and_unknown_parsers_fail_fast() {
+    let frontend = build_test_frontend();
+
+    // 1. Unknown parser fails fast at ServeEngine construction.
+    let mut bad_cfg = ServeConfig::new("reference-model-a");
+    bad_cfg.reasoning_parser = Some("nonexistent_reasoning_parser".to_owned());
+    let bad_sched = SimScheduler::new(default_caps(), SimBehavior::Scripted(vec![]));
+    let err = match ServeEngine::new(spawn_scheduler(bad_sched), Arc::clone(&frontend), bad_cfg) {
+        Ok(_) => panic!("expected config error for unknown reasoning parser"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, ServeError::Config(_)), "got {err:?}");
+
+    // 2. Runtime QueueFull rejection maps to HTTP 429 Too Many Requests.
+    let scheduler = SimScheduler::new(default_caps(), SimBehavior::AlwaysQueueFull);
+    let engine = ServeEngine::new(
+        spawn_scheduler(scheduler),
+        frontend,
+        ServeConfig::new("reference-model-a"),
+    )
+    .expect("engine starts");
+    let router = build_router(engine.clone());
+
+    let (status, body) = send_json_request(
+        &router,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "reference-model-a",
+            "messages": [{"role": "user", "content": "overloaded"}],
+            "max_tokens": 8
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "body: {body}");
+    let parsed: JsonValue = serde_json::from_str(&body).expect("429 json");
+    assert_eq!(parsed["error"]["code"], "queue_full");
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn contract_sim_scheduler_end_to_end_chat_and_completions() {
+    let frontend = build_test_frontend();
+    let cfg = SimConfig {
+        capabilities: Capabilities {
+            supports_sampling: true,
+            supports_logprobs: false,
+            supports_logit_mask: false,
+            max_context_tokens: 256,
+            tool_parser_hint: None,
+        },
+        max_active_batch: 4,
+        max_queue_depth: 16,
+        vocab_size: 256,
+        stop_token: None,
+        fail_at_step: None,
+    };
+    let engine = ServeEngine::new(
+        spawn_scheduler(ContractSimScheduler::new(cfg)),
+        frontend,
+        ServeConfig::new("contract-sim"),
+    )
+    .expect("engine starts");
+    let router = build_router(engine.clone());
+
+    // Deterministic greedy generation produces identical outputs on repeated calls.
+    let payload = json!({
+        "model": "contract-sim",
+        "messages": [{"role": "user", "content": "deterministic prompt"}],
+        "temperature": 0.0,
+        "max_tokens": 12
+    });
+    let (s1, b1) = send_json_request(
+        &router,
+        "POST",
+        "/v1/chat/completions",
+        Some(payload.clone()),
+    )
+    .await;
+    let (s2, b2) = send_json_request(&router, "POST", "/v1/chat/completions", Some(payload)).await;
+    assert_eq!(s1, StatusCode::OK, "body: {b1}");
+    assert_eq!(s2, StatusCode::OK, "body: {b2}");
+    let r1: JsonValue = serde_json::from_str(&b1).expect("r1 json");
+    let r2: JsonValue = serde_json::from_str(&b2).expect("r2 json");
+    assert_eq!(
+        r1["choices"][0]["message"]["content"],
+        r2["choices"][0]["message"]["content"]
+    );
+    assert_eq!(r1["choices"][0]["finish_reason"], "length");
+    assert_eq!(r1["usage"]["completion_tokens"], 12);
+
+    engine.shutdown();
+}

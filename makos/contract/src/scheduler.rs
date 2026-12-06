@@ -12,7 +12,7 @@ use crate::types::{
 };
 
 /// Single token-level scheduler interface exposed to frontends and CLIs (pure host, zero CUDA).
-pub trait Scheduler: Send {
+pub trait Scheduler {
     /// Advertised engine capabilities for upfront request validation.
     fn capabilities(&self) -> Capabilities;
 
@@ -316,129 +316,41 @@ fn settle_and_exit_on_shutdown<S: Scheduler>(
     }
 }
 
-/// Spawns a dedicated pure-CPU scheduler loop thread draining unbounded intake into
-/// [`RequestLedger`] and streaming batched [`StepOutputs`] back to the caller.
-pub fn spawn_scheduler<S: Scheduler + 'static>(scheduler: S) -> SchedulerHandle {
-    let capabilities = scheduler.capabilities();
+/// Event-driven scheduler loop handle passed to [`spawn_scheduler_with`] closures.
+///
+/// Allows a background scheduler thread to open stack-scoped resources (such as a `VeriCache`
+/// cache session) and then drive any [`Scheduler`] borrowing those stack-scoped resources.
+pub struct SchedulerLoop {
+    worker_tx: Arc<Mutex<Option<Sender<ControlMsg>>>>,
+    ctrl_rx: Receiver<ControlMsg>,
+    out_tx: Sender<StepOutputs>,
+}
+
+impl SchedulerLoop {
+    /// Drives `scheduler` until shutdown or a [`FatalEngineError`], settling all live requests
+    /// deterministically before returning.
+    pub fn run<S: Scheduler>(self, scheduler: S) {
+        run_scheduler_loop(scheduler, self.worker_tx, self.ctrl_rx, self.out_tx);
+    }
+}
+
+/// Spawns a dedicated background scheduler thread whose entry closure initializes thread-local or
+/// stack-scoped resources and invokes [`SchedulerLoop::run`].
+pub fn spawn_scheduler_with<F>(capabilities: Capabilities, run_in_thread: F) -> SchedulerHandle
+where
+    F: FnOnce(SchedulerLoop) + Send + 'static,
+{
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<ControlMsg>();
     let (out_tx, out_rx) = mpsc::channel::<StepOutputs>();
     let shared_tx = Arc::new(Mutex::new(Some(ctrl_tx)));
     let worker_tx = Arc::clone(&shared_tx);
 
     let join = thread::spawn(move || {
-        let mut driver = SchedulerDriver::new(scheduler);
-        let mut shutting_down = false;
-        let mut wait_for_event = false;
-
-        loop {
-            // Block event-driven whenever completely idle or when live requests are waiting with
-            // zero active compute progress (e.g., pending async hydration or client abort).
-            // Flipping any submitted `AbortFlag`, calling `SubmitHandle::wake()`, submitting a new
-            // request, or shutting down wakes `ctrl_rx.recv()` immediately without polling or
-            // advancing `logical_step` while stalled.
-            if driver.live_requests() == 0 || wait_for_event {
-                if shutting_down {
-                    settle_and_exit_on_shutdown(&mut driver, &worker_tx, &ctrl_rx, &out_tx);
-                    break;
-                }
-                let was_idle = driver.live_requests() == 0;
-                wait_for_event = false;
-                match ctrl_rx.recv() {
-                    Ok(ControlMsg::Submit(req)) => {
-                        if let Err(err) = driver.submit(req) {
-                            let extra = close_intake_and_drain(&worker_tx, &ctrl_rx);
-                            let fatal = FatalEngineError::new(
-                                makos_step::ErrorCategory::CallerApi,
-                                err.to_string(),
-                            );
-                            let settled = driver.force_fatal(fatal, &extra);
-                            let _ = out_tx.send(settled);
-                            break;
-                        }
-                    }
-                    Ok(ControlMsg::Wake) => {
-                        if was_idle {
-                            continue;
-                        }
-                    }
-                    Ok(ControlMsg::Shutdown) | Err(_) => {
-                        settle_and_exit_on_shutdown(&mut driver, &worker_tx, &ctrl_rx, &out_tx);
-                        break;
-                    }
-                }
-            }
-
-            // Drain all queued submissions non-blockingly before running this step.
-            let mut submit_fatal: Option<FatalEngineError> = None;
-            loop {
-                match ctrl_rx.try_recv() {
-                    Ok(ControlMsg::Submit(req)) => {
-                        if let Err(err) = driver.submit(req) {
-                            submit_fatal = Some(FatalEngineError::new(
-                                makos_step::ErrorCategory::CallerApi,
-                                err.to_string(),
-                            ));
-                            break;
-                        }
-                    }
-                    Ok(ControlMsg::Wake) => {}
-                    Ok(ControlMsg::Shutdown) => {
-                        shutting_down = true;
-                        break;
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        shutting_down = true;
-                        break;
-                    }
-                }
-            }
-            if let Some(fatal) = submit_fatal {
-                let extra = close_intake_and_drain(&worker_tx, &ctrl_rx);
-                let settled = driver.force_fatal(fatal, &extra);
-                let _ = out_tx.send(settled);
-                break;
-            }
-
-            if shutting_down {
-                settle_and_exit_on_shutdown(&mut driver, &worker_tx, &ctrl_rx, &out_tx);
-                break;
-            }
-
-            let Some(mut outputs) = driver.step() else {
-                break;
-            };
-            let is_fatal = driver.fatal_error().is_some();
-            if is_fatal {
-                // Close intake atomically BEFORE draining so zero accepted requests are orphaned,
-                // while deduplicating against IDs already terminated in this step's outputs.
-                let extra = close_intake_and_drain(&worker_tx, &ctrl_rx);
-                let emitted_ids: BTreeSet<RequestId> =
-                    outputs.updates.iter().map(|u| u.id).collect();
-                let unseen: Vec<RequestId> = extra
-                    .into_iter()
-                    .filter(|id| !emitted_ids.contains(id))
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                if let Some(extra_out) = driver.settle_additional_fatal(&unseen) {
-                    outputs.updates.extend(extra_out.updates);
-                    outputs.updates.sort_by_key(|u| u.id);
-                }
-                if !outputs.updates.is_empty() {
-                    let _ = out_tx.send(outputs);
-                }
-                break;
-            }
-
-            let no_progress = outputs.updates.is_empty() && outputs.metrics.active == 0;
-            if !outputs.updates.is_empty() && out_tx.send(outputs).is_err() {
-                break;
-            }
-            if no_progress && driver.live_requests() > 0 {
-                wait_for_event = true;
-            }
-        }
+        run_in_thread(SchedulerLoop {
+            worker_tx,
+            ctrl_rx,
+            out_tx,
+        });
     });
 
     SchedulerHandle {
@@ -446,5 +358,132 @@ pub fn spawn_scheduler<S: Scheduler + 'static>(scheduler: S) -> SchedulerHandle 
         tx: shared_tx,
         rx: Some(out_rx),
         join: Some(join),
+    }
+}
+
+/// Spawns a dedicated pure-CPU scheduler loop thread draining unbounded intake into
+/// [`RequestLedger`] and streaming batched [`StepOutputs`] back to the caller.
+pub fn spawn_scheduler<S: Scheduler + Send + 'static>(scheduler: S) -> SchedulerHandle {
+    let capabilities = scheduler.capabilities();
+    spawn_scheduler_with(capabilities, move |runner| runner.run(scheduler))
+}
+
+fn run_scheduler_loop<S: Scheduler>(
+    scheduler: S,
+    worker_tx: Arc<Mutex<Option<Sender<ControlMsg>>>>,
+    ctrl_rx: Receiver<ControlMsg>,
+    out_tx: Sender<StepOutputs>,
+) {
+    let mut driver = SchedulerDriver::new(scheduler);
+    let mut shutting_down = false;
+    let mut wait_for_event = false;
+
+    loop {
+        // Block event-driven whenever completely idle or when live requests are waiting with
+        // zero active compute progress (e.g., pending async hydration or client abort).
+        // Flipping any submitted `AbortFlag`, calling `SubmitHandle::wake()`, submitting a new
+        // request, or shutting down wakes `ctrl_rx.recv()` immediately without polling or
+        // advancing `logical_step` while stalled.
+        if driver.live_requests() == 0 || wait_for_event {
+            if shutting_down {
+                settle_and_exit_on_shutdown(&mut driver, &worker_tx, &ctrl_rx, &out_tx);
+                break;
+            }
+            let was_idle = driver.live_requests() == 0;
+            wait_for_event = false;
+            match ctrl_rx.recv() {
+                Ok(ControlMsg::Submit(req)) => {
+                    if let Err(err) = driver.submit(req) {
+                        let extra = close_intake_and_drain(&worker_tx, &ctrl_rx);
+                        let fatal = FatalEngineError::new(
+                            makos_step::ErrorCategory::CallerApi,
+                            err.to_string(),
+                        );
+                        let settled = driver.force_fatal(fatal, &extra);
+                        let _ = out_tx.send(settled);
+                        break;
+                    }
+                }
+                Ok(ControlMsg::Wake) => {
+                    if was_idle {
+                        continue;
+                    }
+                }
+                Ok(ControlMsg::Shutdown) | Err(_) => {
+                    settle_and_exit_on_shutdown(&mut driver, &worker_tx, &ctrl_rx, &out_tx);
+                    break;
+                }
+            }
+        }
+
+        // Drain all queued submissions non-blockingly before running this step.
+        let mut submit_fatal: Option<FatalEngineError> = None;
+        loop {
+            match ctrl_rx.try_recv() {
+                Ok(ControlMsg::Submit(req)) => {
+                    if let Err(err) = driver.submit(req) {
+                        submit_fatal = Some(FatalEngineError::new(
+                            makos_step::ErrorCategory::CallerApi,
+                            err.to_string(),
+                        ));
+                        break;
+                    }
+                }
+                Ok(ControlMsg::Wake) => {}
+                Ok(ControlMsg::Shutdown) => {
+                    shutting_down = true;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    shutting_down = true;
+                    break;
+                }
+            }
+        }
+        if let Some(fatal) = submit_fatal {
+            let extra = close_intake_and_drain(&worker_tx, &ctrl_rx);
+            let settled = driver.force_fatal(fatal, &extra);
+            let _ = out_tx.send(settled);
+            break;
+        }
+
+        if shutting_down {
+            settle_and_exit_on_shutdown(&mut driver, &worker_tx, &ctrl_rx, &out_tx);
+            break;
+        }
+
+        let Some(mut outputs) = driver.step() else {
+            break;
+        };
+        let is_fatal = driver.fatal_error().is_some();
+        if is_fatal {
+            // Close intake atomically BEFORE draining so zero accepted requests are orphaned,
+            // while deduplicating against IDs already terminated in this step's outputs.
+            let extra = close_intake_and_drain(&worker_tx, &ctrl_rx);
+            let emitted_ids: BTreeSet<RequestId> = outputs.updates.iter().map(|u| u.id).collect();
+            let unseen: Vec<RequestId> = extra
+                .into_iter()
+                .filter(|id| !emitted_ids.contains(id))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if let Some(extra_out) = driver.settle_additional_fatal(&unseen) {
+                outputs.updates.extend(extra_out.updates);
+                outputs.updates.sort_by_key(|u| u.id);
+            }
+            if !outputs.updates.is_empty() {
+                let _ = out_tx.send(outputs);
+            }
+            break;
+        }
+
+        let no_progress = outputs.updates.is_empty() && outputs.metrics.active == 0;
+        if !outputs.updates.is_empty() && out_tx.send(outputs).is_err() {
+            break;
+        }
+        if no_progress && driver.live_requests() > 0 {
+            wait_for_event = true;
+        }
     }
 }

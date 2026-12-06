@@ -213,6 +213,9 @@ run_gpu() {
   for g in "${gpu_list[@]}"; do
     dev_args+=(--device "nvidia.com/gpu=$g")
   done
+  if [[ -n "${MAKOS_PUBLISH_PORT:-}" ]]; then
+    dev_args+=(-p "$MAKOS_PUBLISH_PORT")
+  fi
   common_mounts mounts
   common_env envs
   if declare -p MAKOS_EXTRA_PODMAN_ARGS >/dev/null 2>&1; then

@@ -10,6 +10,10 @@ default:
 makos:
     script/dev exec cargo fmt {{makos_pkgs}}
 
+# Format the optional makos-serve edge crate.
+serve:
+    script/dev exec cargo fmt -p makos-serve
+
 # Format every Rust/Verus source and test file across VeriCache (runs in makos-verify).
 vericache:
     script/verify exec just --justfile vericache/Justfile fmt

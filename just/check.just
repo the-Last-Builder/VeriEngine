@@ -20,6 +20,15 @@ makos:
         cargo test -p makos-model-package-template --test cpu_gate \
     '
 
+# Optional makos-serve CPU gate (zero GPU required): fmt + clippy + redline audits + SimScheduler E2E HTTP/SSE tests.
+serve:
+    script/dev exec bash -euo pipefail -c '\
+        cargo fmt -p makos-serve -- --check && \
+        cargo clippy -p makos-serve --all-targets --no-deps -- -D warnings && \
+        ./makos/scripts/audit-redlines.sh && \
+        cargo test -p makos-serve \
+    '
+
 # Explicit single-GPU makos integration gate (fails explicitly if GPU or nvcc is unavailable).
 gpu gpus="0":
     script/dev gpu {{gpus}} bash -euo pipefail -c '\

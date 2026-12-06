@@ -15,6 +15,7 @@ members = [
     "makos/cuda",
     "makos/verify",
     "makos/cli",
+    "makos/serve",
     "templates/model-package",
 ]
 # Keep the verified core fast to check by default; use --workspace for edge crates.

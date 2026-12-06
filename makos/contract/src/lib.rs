@@ -13,9 +13,13 @@ pub mod sim;
 pub mod types;
 
 pub use ledger::{LedgerError, RequestLedger};
+pub use makos_step::ErrorCategory;
 pub use model::{ModelPackage, StepBatch, StepDispatch, StepInputs, WeightPlan, WeightSpec};
 pub use projection::{ProjectedDriver, ProjectedProgram, ProjectionError, ProjectionErrors};
-pub use scheduler::{Scheduler, SchedulerDriver, SchedulerHandle, SubmitHandle, spawn_scheduler};
+pub use scheduler::{
+    Scheduler, SchedulerDriver, SchedulerHandle, SchedulerLoop, SubmitHandle, spawn_scheduler,
+    spawn_scheduler_with,
+};
 pub use sim::{SimConfig, SimScheduler};
 pub use types::{
     AbortFlag, Capabilities, FatalEngineError, FinishReason, History, QueuedRequest, RejectReason,
