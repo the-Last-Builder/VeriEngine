@@ -14,6 +14,16 @@
 //!    `ibv_dealloc_mw` -> `Quarantined`) -> initiator `RDMA_READ` fails with
 //!    `IBV_WC_REM_ACCESS_ERR` -> `abort_write` -> QP `Error` -> `Reset` ->
 //!    `reconnect_rc` -> clean re-grant and successful re-fetch.
+#![cfg_attr(
+    not(verus_only),
+    allow(
+        unused_variables,
+        unused_imports,
+        unused_mut,
+        dead_code,
+        non_shorthand_field_patterns,
+    )
+)]
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command};

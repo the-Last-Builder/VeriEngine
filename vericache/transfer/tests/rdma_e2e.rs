@@ -1,4 +1,14 @@
 //! Protocol interoperability and physical RC transfers across process boundaries.
+#![cfg_attr(
+    not(verus_only),
+    allow(
+        unused_variables,
+        unused_imports,
+        unused_mut,
+        dead_code,
+        non_shorthand_field_patterns,
+    )
+)]
 use std::io;
 #[cfg(verus_only)]
 use transfer::context::*;

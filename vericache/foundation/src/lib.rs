@@ -11,6 +11,16 @@
 //! - `refinement`: how backends drive the history.
 //! - `tracked`: the history as tokens that many threads and nodes can hold.
 //! - `write_once`: write-once persistent key-value map tokens.
+#![cfg_attr(
+    not(verus_only),
+    allow(
+        unused_variables,
+        unused_imports,
+        unused_mut,
+        dead_code,
+        non_shorthand_field_patterns,
+    )
+)]
 pub mod domain;
 pub mod history;
 pub mod order;
