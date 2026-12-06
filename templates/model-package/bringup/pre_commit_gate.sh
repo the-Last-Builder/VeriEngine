@@ -19,7 +19,7 @@ cargo test --lib
 cargo test --test cpu_gate
 
 if [[ "${MAKOS_RUN_GPU_GATE:-0}" == "1" ]]; then
-  echo "[5/5] Running explicit GPU verification gate (eager == CUDA Graph, load_over, VeriCache 1-hop H2D)..."
+  echo "[5/5] Running explicit GPU verification gate (eager == CUDA Graph, swap_graph, VeriCache 1-hop H2D)..."
   cargo test --test gpu_toy -- --nocapture
 else
   echo "[5/5] GPU gate skipped (set MAKOS_RUN_GPU_GATE=1 on an allocated GPU host to run GPU tests)."

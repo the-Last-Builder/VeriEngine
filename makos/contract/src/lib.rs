@@ -5,17 +5,17 @@
 //! `Capabilities`, `History::Boundary`), model-agnostic driver projection, and zero-GPU
 //! deterministic [`SimScheduler`].
 
+pub mod bindings;
 pub mod ledger;
 pub mod model;
-pub mod projection;
 pub mod scheduler;
 pub mod sim;
 pub mod types;
 
+pub use bindings::{GraphRoleBindings, ProgramRoleBindings, RoleBindingError, RoleBindingErrors};
 pub use ledger::{LedgerError, RequestLedger};
 pub use makos_step::ErrorCategory;
 pub use model::{ModelPackage, StepBatch, StepDispatch, StepInputs, WeightPlan, WeightSpec};
-pub use projection::{ProjectedDriver, ProjectedProgram, ProjectionError, ProjectionErrors};
 pub use scheduler::{
     Scheduler, SchedulerDriver, SchedulerHandle, SchedulerLoop, SubmitHandle, spawn_scheduler,
     spawn_scheduler_with,

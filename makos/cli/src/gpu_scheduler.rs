@@ -20,7 +20,7 @@ use makos_step::VerifiedStepGraph;
 use makos_verify::{StepTraceWriter, VerifyError, sample_from_logits_with_params};
 
 use crate::ModelRuntimeBundle;
-use crate::driver::GpuModelSide;
+use crate::driver::GpuModelRunner;
 
 const DEFAULT_MAX_QUEUE_DEPTH: usize = 256;
 
@@ -92,7 +92,7 @@ struct ScheduledItem {
 
 /// Conservative FCFS continuous-batching GPU scheduler backed by a scoped `ResidentCacheSession`.
 struct GpuScheduler<'s, 'b, 'r, 'c, 'v> {
-    side: &'s mut GpuModelSide<'b>,
+    side: &'s mut GpuModelRunner<'b>,
     session: &'s mut ResidentCacheSession<'r, 'c, 'v>,
     pool: Pool,
     compute_stream: ComputeStreamId,
@@ -542,7 +542,7 @@ pub fn spawn_gpu_scheduler(
     let worker_caps = caps.clone();
 
     let handle = spawn_scheduler_with(caps, move |runner| {
-        let mut side = match GpuModelSide::load(&bundle, verified_override, config.eager_mode) {
+        let mut side = match GpuModelRunner::load(&bundle, verified_override, config.eager_mode) {
             Ok(s) => s,
             Err(err) => {
                 let _ = ready_tx.send(Err(err));

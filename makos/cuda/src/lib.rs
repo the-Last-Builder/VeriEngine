@@ -7,9 +7,9 @@
 //! to compile the full workspace and execute pure-CPU unit tests cleanly.
 
 pub mod artifact;
+pub mod engine;
 pub mod error;
 pub mod memory;
-pub mod profile;
 pub mod resident;
 pub(crate) mod sys;
 pub mod tensors;
@@ -19,9 +19,9 @@ pub use artifact::{
     extract_device_images, extract_nv_fatbin_images, load_verified_artifact_bytes,
     scan_peer_sass_forbidden, sha256_hex, verify_artifact_sha256,
 };
+pub use engine::{BufferHandle, Engine, EngineConfig, PendingStep, ProgramHandle, VarHandle};
 pub use error::CudaError;
 pub use memory::{DeviceBuffer, VmmStateLayout, VmmStatePool};
-pub use profile::{BufferHandle, Engine, EngineConfig, PendingStep, ProgramHandle, VarHandle};
 pub use resident::{
     ResidentCacheConfig, ResidentCacheSession, ResidentResources, ResidentWeight, StatePoolCapacity,
 };

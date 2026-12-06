@@ -5,7 +5,7 @@
 //! Covers:
 //! 1. `eager` vs `CUDA Graph` byte-for-byte parity + exact `ToyOracle` numerical match
 //!    across multi-page prompt ingestion, single-token steps, and `Pool::fork`;
-//! 2. `load_over` step-boundary kernel hot swap with unchanged weight device pointers and 0 disk reads;
+//! 2. `swap_graph` step-boundary kernel hot swap with unchanged weight device pointers and 0 disk reads;
 //! 3. `VeriCache` `with_gpu_read_batch_pipelined` 1-hop H2D roundtrip with per-page & per-slot SHA-256 parity;
 //! 4. Load-time rejection of 1-byte `sha256` corruption and 1-parameter ABI width tampering.
 //!
@@ -351,10 +351,10 @@ fn toy_eager_vs_cuda_graph_parity_and_oracle_match() {
 }
 
 #[test]
-fn toy_load_over_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifacts() {
+fn toy_swap_graph_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifacts() {
     let ctx = CudaContext::new(0).expect("GPU 0 must be available for gpu_toy tests");
     let target_sm = ctx.sm_tag();
-    let dir = work_dir("load_over");
+    let dir = work_dir("swap_graph");
     let (init_art, cubin_art, alt_art, so_art) = compile_toy_kernels(&dir, &target_sm);
 
     let cfg = ToyModelConfig::default();
@@ -421,7 +421,7 @@ fn toy_load_over_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifacts
             assert!(max_abs_diff(&bytes_to_f32(&out1), &ref1) < 1e-5);
             lease.advance_filled_tokens(&[2, 4, 6, 8, 10, 12]).unwrap();
 
-            // Negative check 1: load_over with 1-byte corrupted sha256 must fail cleanly and leave engine intact!
+            // Negative check 1: swap_graph with 1-byte corrupted sha256 must fail cleanly and leave engine intact!
             let mut bad_sha_art = alt_art.clone();
             bad_sha_art.sha256.replace_range(
                 0..1,
@@ -434,11 +434,11 @@ fn toy_load_over_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifacts
             let bad_sha_cand = build_alt_residual_candidate(&cfg, &bad_sha_art);
             let bad_sha_graph = splice_and_verify(&base_graph, &bad_sha_cand).unwrap();
             let err_sha = engine
-                .load_over(bad_sha_graph, std::slice::from_ref(&dir))
-                .expect_err("corrupted sha256 must be rejected by load_over");
+                .swap_graph(bad_sha_graph, std::slice::from_ref(&dir))
+                .expect_err("corrupted sha256 must be rejected by swap_graph");
             assert_eq!(err_sha.category, ErrorCategory::KernelArtifact);
 
-            // Negative check 2: load_over with tampered parameter width (U64 instead of U32) must fail via cuFuncGetParamInfo!
+            // Negative check 2: swap_graph with tampered parameter width (U64 instead of U32) must fail via cuFuncGetParamInfo!
             let mut bad_abi_cand = build_alt_residual_candidate(&cfg, &alt_art);
             bad_abi_cand.implementation.launches[0].args[3] = LaunchArg::Scalar {
                 expr: ScalarExpr::mul_const(ScalarExpr::var("tokens"), u64::from(cfg.hidden_size)),
@@ -446,32 +446,32 @@ fn toy_load_over_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifacts
             };
             let bad_abi_graph = splice_and_verify(&base_graph, &bad_abi_cand).unwrap();
             let err_abi = engine
-                .load_over(bad_abi_graph, std::slice::from_ref(&dir))
+                .swap_graph(bad_abi_graph, std::slice::from_ref(&dir))
                 .expect_err("tampered param width must be rejected by cuFuncGetParamInfo");
             assert_eq!(err_abi.category, ErrorCategory::KernelArtifact);
             assert!(err_abi.to_string().contains("param[3]"));
 
-            // Negative check 3: structural state-layout change must be rejected by load_over.
+            // Negative check 3: structural state-layout change must be rejected by swap_graph.
             let mut structural_cfg = cfg.clone();
             structural_cfg.tokens_per_page = 16;
             let bad_struct_graph =
                 verify(build_toy_step_graph(&structural_cfg, &base_bundle)).unwrap();
             let err_struct = engine
-                .load_over(bad_struct_graph, std::slice::from_ref(&dir))
-                .expect_err("changed state spec must be rejected by load_over");
+                .swap_graph(bad_struct_graph, std::slice::from_ref(&dir))
+                .expect_err("changed state spec must be rejected by swap_graph");
             assert_eq!(err_struct.category, ErrorCategory::Verify);
 
-            // Negative check 4: modified load-time Derive initialization must be rejected by load_over.
+            // Negative check 4: modified load-time Derive initialization must be rejected by swap_graph.
             let mut bad_derive_cfg = cfg.clone();
             bad_derive_cfg.derive_head_scale = 1.0;
             let bad_derive_graph =
                 verify(build_toy_step_graph(&bad_derive_cfg, &base_bundle)).unwrap();
             let err_derive = engine
-                .load_over(bad_derive_graph, std::slice::from_ref(&dir))
-                .expect_err("modified Derive program must be rejected by load_over");
+                .swap_graph(bad_derive_graph, std::slice::from_ref(&dir))
+                .expect_err("modified Derive program must be rejected by swap_graph");
             assert_eq!(err_derive.category, ErrorCategory::Verify);
 
-            // Atomicity check: after 4 rejected load_over attempts, the original profile must still run cleanly!
+            // Atomicity check: after 4 rejected swap_graph attempts, the original profile must still run cleanly!
             let b_mid = make_batch(
                 &cfg,
                 vec![14],
@@ -491,12 +491,12 @@ fn toy_load_over_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifacts
             let stale_buf = engine.buffer_handle(BUF_LOGITS_OUT).unwrap();
             let stale_var = engine.var_handle("tokens").unwrap();
 
-            // Valid step-boundary `load_over` with alternate residual_add kernel!
+            // Valid step-boundary `swap_graph` with alternate residual_add kernel!
             let good_cand = build_alt_residual_candidate(&cfg, &alt_art);
             let spliced = splice_and_verify(&base_graph, &good_cand).unwrap();
             engine
-                .load_over(spliced, std::slice::from_ref(&dir))
-                .expect("valid load_over must succeed");
+                .swap_graph(spliced, std::slice::from_ref(&dir))
+                .expect("valid swap_graph must succeed");
 
             let fresh_prog = engine.program_handle(TOY_STEP_PROGRAM).unwrap();
             assert_eq!(
@@ -552,8 +552,10 @@ fn toy_load_over_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifacts
             };
             let verified_so = verify(build_toy_step_graph(&cfg, &so_bundle)).unwrap();
             engine
-                .load_over(verified_so, std::slice::from_ref(&dir))
-                .expect("recompiled step module with unchanged init module must load_over cleanly");
+                .swap_graph(verified_so, std::slice::from_ref(&dir))
+                .expect(
+                    "recompiled step module with unchanged init module must swap_graph cleanly",
+                );
             assert_eq!(engine.resident().weight_device_ptrs(), weight_ptrs_before);
             assert_eq!(engine.resident().state_device_ptrs(), state_ptrs_before);
             assert_eq!(store.bytes_read_from_disk(), disk_after_load);
@@ -576,7 +578,7 @@ fn toy_load_over_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifacts
             let _ = pool.poll(session.ledger()).unwrap();
             Ok(())
         })
-        .expect("load_over cache session");
+        .expect("swap_graph cache session");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -803,7 +805,7 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
 #[test]
 fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
     use makos_cli::{
-        GpuModelSide, GpuSpanDiffSide, ModelRuntimeBundle, ModelTokenizer, VeriCacheRunConfig,
+        GpuModelRunner, GpuSpanDiffRunner, ModelRuntimeBundle, ModelTokenizer, VeriCacheRunConfig,
     };
     use makos_verify::{
         BatchInvariantConfig, ChatMessage, CorpusTier, E2eEvalConfig, RecordConfig, RecordSampling,
@@ -904,8 +906,8 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
                 .unwrap()
         })
         .collect();
-    let mut ref_side = GpuModelSide::load(&runtime_bundle, Some(verified_base.clone()), false)
-        .expect("load Toy GpuModelSide");
+    let mut ref_side = GpuModelRunner::load(&runtime_bundle, Some(verified_base.clone()), false)
+        .expect("load Toy GpuModelRunner");
     let rec = record_baseline(
         &mut ref_side,
         &corpus,
@@ -929,7 +931,7 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
     // 2. Equivalent alternate residual kernel -> e2e-logits PASS!
     let alt_cand = build_alt_residual_candidate(&cfg, &alt_art);
     let verified_alt = splice_and_verify(&base_graph, &alt_cand).unwrap();
-    let mut alt_side = GpuModelSide::load(&runtime_bundle, Some(verified_alt), false).unwrap();
+    let mut alt_side = GpuModelRunner::load(&runtime_bundle, Some(verified_alt), false).unwrap();
     let alt_eval =
         evaluate_e2e_logits(&mut alt_side, &loaded_baseline, &E2eEvalConfig::default()).unwrap();
     assert_eq!(
@@ -964,7 +966,7 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
     let verified_tampered = verify(tampered_graph).unwrap();
 
     let mut bad_side =
-        GpuModelSide::load(&runtime_bundle, Some(verified_tampered.clone()), false).unwrap();
+        GpuModelRunner::load(&runtime_bundle, Some(verified_tampered.clone()), false).unwrap();
     let bad_eval =
         evaluate_e2e_logits(&mut bad_side, &loaded_baseline, &E2eEvalConfig::default()).unwrap();
     assert_eq!(
@@ -973,16 +975,16 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
         "tampered paged_attn scale must fail e2e-logits"
     );
 
-    // 4. 64B write-set Span differential replay swaps A -> B via load_over (0 disk reads)
+    // 4. 64B write-set Span differential replay swaps A -> B via swap_graph (0 disk reads)
     //    and accurately pinpoints call index 2 (`paged_attn`)!
-    let mut diff_side = GpuSpanDiffSide::new(
+    let mut diff_side = GpuSpanDiffRunner::new(
         &runtime_bundle,
         verified_base,
         verified_tampered,
         &[1, 5, 9, 13, 17, 21],
         &[],
     )
-    .expect("initialize GpuSpanDiffSide");
+    .expect("initialize GpuSpanDiffRunner");
     let mut diff_cfg = SpanDiffConfig::new(TOY_STEP_PROGRAM);
     diff_cfg.state_dtypes = runtime_bundle.state_dtypes.clone();
     let diff_out = run_span_diff(&mut diff_side, &diff_cfg).expect("run 64B span diff");
@@ -1000,7 +1002,7 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
     assert_eq!(div.b_ops, vec!["paged_attn".to_owned()]);
     assert!(div.isolated_replay_confirmed);
 
-    // 5. Multi-turn `GpuModelSide::run_multi_turn_with_vericache` with GPU -> Host DRAM cascade
+    // 5. Multi-turn `GpuModelRunner::run_multi_turn_with_vericache` with GPU -> Host DRAM cascade
     //    eviction between turns must rehydrate exact 16-token prefix and match `run_single_turn`!
     let turn1_prompt: Vec<u32> = (1..=16).collect();
     let mut turn2_prompt = turn1_prompt.clone();

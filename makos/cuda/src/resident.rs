@@ -48,7 +48,7 @@ impl StatePoolCapacity {
     }
 }
 
-/// Resident GPU weight buffer together with its static declaration for `load_over` checks.
+/// Resident GPU weight buffer together with its static declaration for `swap_graph` checks.
 pub struct ResidentWeight {
     pub buffer: DeviceBuffer,
     pub dtype: DType,
@@ -349,7 +349,7 @@ impl ResidentCacheSession<'_, '_, '_> {
     }
 }
 
-/// Long-lived resident GPU assets preserved untouched across `load_over` profile hot swaps.
+/// Long-lived resident GPU assets preserved untouched across `swap_graph` profile hot swaps.
 ///
 /// `ResidentResources` is `Send + Sync` (synchronizing transfer-stream operations internally)
 /// so callers holding an `Arc<ResidentResources>` can overlap `VeriCache` hydration / `CopyPlan`
@@ -663,10 +663,10 @@ impl ResidentResources {
         self.carry.get(name).map(|(b, _, _, _)| b)
     }
 
-    /// Verifies that `new_verified` is structurally compatible for zero-copy `load_over` reuse
+    /// Verifies that `new_verified` is structurally compatible for zero-copy `swap_graph` reuse
     /// of resident weights, persistent carry buffers, permanent VMM state pools, and load-time
     /// `Derive`/`Once` initialization semantics.
-    pub fn verify_load_over_compatible(
+    pub fn verify_swap_graph_compatible(
         &self,
         new_verified: &VerifiedStepGraph,
     ) -> Result<(), CudaError> {
@@ -674,27 +674,27 @@ impl ResidentResources {
 
         if graph.topology != self.topology {
             return Err(CudaError::verify(
-                "load_over.topology",
+                "swap_graph.topology",
                 format!("{:?}", self.topology),
                 format!("{:?}", graph.topology),
-                "topology group layout changed; structural changes require rolling restart instead of load_over",
+                "topology group layout changed; structural changes require rolling restart instead of swap_graph",
             ));
         }
 
         // Check every state declaration matches in full (kind, export, and shard).
         if graph.states.len() != self.state_decls.len() {
             return Err(CudaError::verify(
-                "load_over.states",
+                "swap_graph.states",
                 format!("{} states matching resident layout", self.state_decls.len()),
                 format!("{} states", graph.states.len()),
-                "state layout changed; structural changes require rolling restart instead of load_over",
+                "state layout changed; structural changes require rolling restart instead of swap_graph",
             ));
         }
         for (name, new_decl) in &graph.states {
             match self.state_decls.get(name) {
                 None => {
                     return Err(CudaError::verify(
-                        format!("load_over.states.{name}"),
+                        format!("swap_graph.states.{name}"),
                         "existing resident state name",
                         name,
                         "new StepGraph declares a state absent from ResidentResources",
@@ -702,10 +702,10 @@ impl ResidentResources {
                 }
                 Some(old_decl) if old_decl != new_decl => {
                     return Err(CudaError::verify(
-                        format!("load_over.states.{name}"),
+                        format!("swap_graph.states.{name}"),
                         format!("{old_decl:?}"),
                         format!("{new_decl:?}"),
-                        "state declaration (kind/export/shard) changed; load_over cannot remap VMM state pools",
+                        "state declaration (kind/export/shard) changed; swap_graph cannot remap VMM state pools",
                     ));
                 }
                 Some(_) => {}
@@ -717,10 +717,10 @@ impl ResidentResources {
         let new_derive_once_digest = compute_derive_once_digest(graph)?;
         if new_derive_once_digest != self.derive_once_digest {
             return Err(CudaError::verify(
-                "load_over.derive_once",
+                "swap_graph.derive_once",
                 "identical Derive/Once programs, ops, modules, and Source bindings",
                 "modified load-time Derive/Once initialization",
-                "load-time Derive or Once initialization changed; structural reload required instead of load_over",
+                "load-time Derive or Once initialization changed; structural reload required instead of swap_graph",
             ));
         }
 
@@ -728,7 +728,7 @@ impl ResidentResources {
         for (name, decl) in &graph.buffers {
             let max_bytes = decl.size_bytes.max_bound(&graph.vars).map_err(|err| {
                 CudaError::verify(
-                    format!("load_over.buffers.{name}.size_bytes"),
+                    format!("swap_graph.buffers.{name}.size_bytes"),
                     "evaluatable upper bound",
                     err.clone(),
                     err,
@@ -738,7 +738,7 @@ impl ResidentResources {
                 BufferKind::Weight { bind } => match self.weights.get(name) {
                     None => {
                         return Err(CudaError::verify(
-                            format!("load_over.weights.{name}"),
+                            format!("swap_graph.weights.{name}"),
                             "existing resident weight buffer",
                             name,
                             "new StepGraph introduces a weight buffer not present in ResidentResources",
@@ -751,7 +751,7 @@ impl ResidentResources {
                             || existing.export != decl.export
                         {
                             return Err(CudaError::verify(
-                                format!("load_over.weights.{name}"),
+                                format!("swap_graph.weights.{name}"),
                                 format!(
                                     "dtype={:?}, size_bytes={}, export={}, bind={:?}",
                                     existing.dtype,
@@ -763,7 +763,7 @@ impl ResidentResources {
                                     "dtype={:?}, size_bytes={max_bytes}, export={}, bind={bind:?}",
                                     decl.dtype, decl.export
                                 ),
-                                "weight buffer layout, export flag, or binding changed; load_over requires identical resident weight layout",
+                                "weight buffer layout, export flag, or binding changed; swap_graph requires identical resident weight layout",
                             ));
                         }
                     }
@@ -771,7 +771,7 @@ impl ResidentResources {
                 BufferKind::Carry => match self.carry.get(name) {
                     None => {
                         return Err(CudaError::verify(
-                            format!("load_over.carry.{name}"),
+                            format!("swap_graph.carry.{name}"),
                             "existing resident carry buffer",
                             name,
                             "new StepGraph introduces a carry buffer not present in ResidentResources",
@@ -783,7 +783,7 @@ impl ResidentResources {
                             || *old_export != decl.export
                         {
                             return Err(CudaError::verify(
-                                format!("load_over.carry.{name}"),
+                                format!("swap_graph.carry.{name}"),
                                 format!(
                                     "dtype={old_dt:?}, size_bytes={old_bytes}, export={old_export}"
                                 ),
@@ -791,7 +791,7 @@ impl ResidentResources {
                                     "dtype={:?}, size_bytes={max_bytes}, export={}",
                                     decl.dtype, decl.export
                                 ),
-                                "carry buffer layout or export flag changed; load_over requires identical carry layout",
+                                "carry buffer layout or export flag changed; swap_graph requires identical carry layout",
                             ));
                         }
                     }
@@ -1086,7 +1086,7 @@ fn compute_derive_once_digest(graph: &StepGraph) -> Result<[u8; 32], CudaError> 
     }
 
     // Hash module content identity `(sha256, kind, target_sm)` rather than filesystem `source`
-    // path so moving artifacts to content-addressed `blobs/<sha256>` stays load_over-compatible.
+    // path so moving artifacts to content-addressed `blobs/<sha256>` stays swap_graph-compatible.
     let mut used_module_identities = BTreeMap::new();
     for mod_name in used_mod_names {
         if let Some(mod_decl) = graph.modules.get(mod_name) {
@@ -1106,7 +1106,7 @@ fn compute_derive_once_digest(graph: &StepGraph) -> Result<[u8; 32], CudaError> 
     ))
     .map_err(|err| {
         CudaError::verify(
-            "load_over.derive_once",
+            "swap_graph.derive_once",
             "serializable Derive/Once graph subset",
             err.to_string(),
             "failed to serialize load-time Derive/Once subset for compatibility digest",

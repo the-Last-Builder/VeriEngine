@@ -1,0 +1,336 @@
+//! Pool configuration, statistics, error types, copy plans, and hydration results.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use vericache::{CacheError, EventFence, HitLocation};
+
+use crate::spec::StateSpec;
+
+use super::Lease;
+
+/// Permanently reserved slot index used by kernels for invalid or padded rows.
+///
+/// Slot `0` is never leased to any active sequence.
+pub const NULL_SLOT_ID: u32 = 0;
+
+/// Fixed-capacity configuration for a single-device active state pool.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolConfig {
+    /// Total number of physical pages managed by the backing [`PageLedger`] (`0` for unpaged pools).
+    pub total_pages: u32,
+    /// Number of tokens stored per physical page (`>= 1`).
+    pub tokens_per_page: u32,
+    /// Total physical per-sequence slots (`0..total_slots`), including reserved slot `0`.
+    pub total_slots: u32,
+    /// Whether this pool allocates an exclusive per-sequence slot for each active sequence.
+    pub has_per_seq: bool,
+}
+
+impl PoolConfig {
+    /// Creates and validates an explicit pool configuration.
+    pub fn new(
+        total_pages: u32,
+        tokens_per_page: u32,
+        total_slots: u32,
+        has_per_seq: bool,
+    ) -> Result<Self, PoolError> {
+        let cfg = Self {
+            total_pages,
+            tokens_per_page,
+            total_slots,
+            has_per_seq,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Derives a pool configuration from registered [`StateSpec`] declarations.
+    ///
+    /// All [`StateSpec::Paged`] entries must share the same `tokens_per_page`.
+    pub fn from_specs(
+        specs: &[StateSpec],
+        total_pages: u32,
+        total_slots: u32,
+    ) -> Result<Self, PoolError> {
+        if specs.is_empty() {
+            return Err(PoolError::InvalidConfig {
+                detail: "state specs must not be empty".to_owned(),
+            });
+        }
+        let mut tokens_per_page: Option<u32> = None;
+        let mut has_per_seq = false;
+        let mut seen_names = BTreeSet::new();
+
+        for spec in specs {
+            spec.validate()?;
+            if !seen_names.insert(spec.name().to_owned()) {
+                return Err(PoolError::InvalidSpec {
+                    name: spec.name().to_owned(),
+                    detail: "duplicate state name".to_owned(),
+                });
+            }
+            match *spec {
+                StateSpec::Paged {
+                    tokens_per_page: tpp,
+                    ..
+                } => {
+                    if let Some(existing) = tokens_per_page {
+                        if existing != tpp {
+                            return Err(PoolError::InvalidSpec {
+                                name: spec.name().to_owned(),
+                                detail: format!(
+                                    "mismatched tokens_per_page: expected {existing}, got {tpp}"
+                                ),
+                            });
+                        }
+                    } else {
+                        tokens_per_page = Some(tpp);
+                    }
+                }
+                StateSpec::PerSeq { .. } => {
+                    has_per_seq = true;
+                }
+                StateSpec::Fixed { .. } => {}
+            }
+        }
+
+        if tokens_per_page.is_some() && total_pages == 0 {
+            return Err(PoolError::InvalidConfig {
+                detail: "total_pages must be >= 1 when any Paged state is declared, got 0"
+                    .to_owned(),
+            });
+        }
+        if tokens_per_page.is_none() && !has_per_seq {
+            return Err(PoolError::InvalidConfig {
+                detail: "state specs must include at least one Paged or PerSeq state to construct a Pool (Fixed states are allocated statically outside Pool)".to_owned(),
+            });
+        }
+
+        let tpp = tokens_per_page.unwrap_or(1);
+        Self::new(total_pages, tpp, total_slots, has_per_seq)
+    }
+
+    /// Validates capacity and slot reservation invariants.
+    pub fn validate(&self) -> Result<(), PoolError> {
+        if self.total_pages == 0 && !self.has_per_seq {
+            return Err(PoolError::InvalidConfig {
+                detail: "total_pages must be >= 1 when has_per_seq is false, got 0".to_owned(),
+            });
+        }
+        if self.tokens_per_page == 0 {
+            return Err(PoolError::InvalidConfig {
+                detail: "tokens_per_page must be >= 1, got 0".to_owned(),
+            });
+        }
+        if self.has_per_seq && self.total_slots < 2 {
+            return Err(PoolError::InvalidConfig {
+                detail: format!(
+                    "has_per_seq requires total_slots >= 2 (slot 0 is permanently reserved), got {}",
+                    self.total_slots
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Number of rentable per-sequence slots (excluding permanently reserved slot `0`).
+    pub fn usable_slots(&self) -> u32 {
+        if self.has_per_seq {
+            self.total_slots.saturating_sub(1)
+        } else {
+            0
+        }
+    }
+}
+
+/// Snapshot of backing page ledger capacity and per-sequence slot capacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolStats {
+    pub total_pages: usize,
+    pub free_pages: usize,
+    pub usable_slots: usize,
+    pub free_slots: usize,
+    pub quarantined_slots: usize,
+}
+
+/// Explicit capacity denial reasons returned by allocation primitives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Denied {
+    /// Request fits in an empty pool, but currently active leases, pinned checkpoints, or
+    /// fenced in-flight pages/slots occupy the required capacity.
+    Busy {
+        needed_pages: usize,
+        free_pages: usize,
+        needed_slots: usize,
+        free_slots: usize,
+        quarantined_slots: usize,
+    },
+    /// Request exceeds the physical capacity of the pool even when completely empty.
+    ExceedsPool {
+        requested_pages: usize,
+        total_pages: usize,
+        needed_slots: usize,
+        usable_slots: usize,
+    },
+}
+
+impl fmt::Display for Denied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Denied::Busy {
+                needed_pages,
+                free_pages,
+                needed_slots,
+                free_slots,
+                quarantined_slots,
+            } => write!(
+                f,
+                "pool busy: needed {needed_pages} pages ({free_pages} free) and {needed_slots} slots ({free_slots} free, {quarantined_slots} quarantined)"
+            ),
+            Denied::ExceedsPool {
+                requested_pages,
+                total_pages,
+                needed_slots,
+                usable_slots,
+            } => write!(
+                f,
+                "request exceeds pool capacity: requested {requested_pages} pages (total {total_pages}) and {needed_slots} slots (usable {usable_slots})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Denied {}
+
+/// Errors surfaced by [`Pool`], [`Lease`], [`crate::PrefixIndex`], and key derivation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PoolError {
+    InvalidConfig {
+        detail: String,
+    },
+    InvalidSpec {
+        name: String,
+        detail: String,
+    },
+    InvalidShard {
+        detail: String,
+    },
+    Denied(Denied),
+    PoolMismatch {
+        expected_pool: u64,
+        actual_pool: u64,
+    },
+    FrozenPosition {
+        pos: usize,
+        frozen_tokens: usize,
+    },
+    OutOfBounds {
+        pos: usize,
+        capacity_tokens: usize,
+    },
+    InvalidLength {
+        detail: String,
+    },
+    PerSeqTruncationForbidden {
+        requested_len: usize,
+        exact_len: usize,
+    },
+    CacheBridge {
+        detail: String,
+    },
+}
+
+impl From<Denied> for PoolError {
+    fn from(denied: Denied) -> Self {
+        PoolError::Denied(denied)
+    }
+}
+
+impl fmt::Display for PoolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PoolError::InvalidConfig { detail } => write!(f, "invalid pool config: {detail}"),
+            PoolError::InvalidSpec { name, detail } => {
+                write!(f, "invalid state spec `{name}`: {detail}")
+            }
+            PoolError::InvalidShard { detail } => write!(f, "invalid state shard: {detail}"),
+            PoolError::Denied(d) => write!(f, "{d}"),
+            PoolError::PoolMismatch {
+                expected_pool,
+                actual_pool,
+            } => write!(
+                f,
+                "handle belongs to different pool: expected pool {expected_pool}, got {actual_pool}"
+            ),
+            PoolError::FrozenPosition { pos, frozen_tokens } => write!(
+                f,
+                "cannot write frozen token position {pos} (frozen prefix covers 0..{frozen_tokens})"
+            ),
+            PoolError::OutOfBounds {
+                pos,
+                capacity_tokens,
+            } => write!(
+                f,
+                "token position {pos} out of bounds for lease capacity {capacity_tokens}"
+            ),
+            PoolError::InvalidLength { detail } => write!(f, "invalid token length: {detail}"),
+            PoolError::PerSeqTruncationForbidden {
+                requested_len,
+                exact_len,
+            } => write!(
+                f,
+                "cannot truncate checkpoint with per-sequence state: expected exact length {exact_len}, got {requested_len}"
+            ),
+            PoolError::CacheBridge { detail } => write!(f, "cache bridge error: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for PoolError {}
+
+pub(super) fn map_cache_err(err: CacheError) -> PoolError {
+    PoolError::CacheBridge {
+        detail: err.to_string(),
+    }
+}
+
+/// Pure-data device copy, zero-fill, and stream-wait plan emitted by pool state transitions.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyPlan {
+    /// Device-to-device full-page copies `(src_page_id, dst_page_id)` (e.g., partial tail pages).
+    pub page_copies: Vec<(u32, u32)>,
+    /// Device-to-device per-sequence slot copy `(src_slot_id, dst_slot_id)`.
+    pub slot_copy: Option<(u32, u32)>,
+    /// Freshly allocated per-sequence slot IDs that must be zero-initialized before compute.
+    pub zero_slots: Vec<u32>,
+    /// Lifetime-pinned GPU stream-event fences that the transfer stream must wait on
+    /// (`cuStreamWaitEvent`) before reading any in-flight source page or slot in this plan.
+    #[serde(skip)]
+    pub wait_events: Vec<EventFence>,
+}
+
+impl CopyPlan {
+    /// Returns `true` when no copies or zero-fills are required.
+    pub fn is_empty(&self) -> bool {
+        self.page_copies.is_empty() && self.slot_copy.is_none() && self.zero_slots.is_empty()
+    }
+}
+
+/// Output of [`Pool::hydrate_from_ledger`], combining local prefix reuse and multi-tier
+/// `VeriCache` page promotion into a compute-ready [`Lease`].
+#[derive(Debug)]
+pub struct HydrateResult {
+    pub lease: Lease,
+    pub copy_plan: CopyPlan,
+    /// Total prefix tokens populated (`local_prefix_pages * tpp + ledger_hit_pages * tpp`
+    /// plus any local partial tail).
+    pub hydrated_tokens: usize,
+    /// Number of full pages reused zero-copy from `local_prefix`.
+    pub local_prefix_pages: usize,
+    /// Number of additional full pages promoted/pinned from `VeriCache`.
+    pub ledger_hit_pages: usize,
+    /// Per-page local tier location observed prior to promoting each ledger hit page.
+    pub hit_locations: Vec<Option<HitLocation>>,
+}

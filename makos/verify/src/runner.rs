@@ -1,4 +1,4 @@
-//! Pure-CPU execution traits ([`LogitsSide`], [`SpanDiffSide`]) and exact numerical helpers
+//! Pure-CPU execution traits ([`LogitsRunner`], [`SpanDiffRunner`]) and exact numerical helpers
 //! (`log_softmax_top_k`, `log_softmax_teacher_force`, deterministic sampling, BF16/F16 conversion).
 
 use std::ops::Range;
@@ -80,7 +80,7 @@ pub struct TeacherForceResult {
 ///
 /// Real GPU commands wrap `ModelPackage` + `Engine` + `Pool`; pure-CPU unit tests plug in a
 /// lightweight deterministic fake implementation.
-pub trait LogitsSide {
+pub trait LogitsRunner {
     /// Content digest (64-hex SHA-256) identifying the active execution graph / profile manifest.
     fn manifest_sha256(&self) -> &str;
 
@@ -149,9 +149,9 @@ impl ResourceId {
 /// Pure-CPU execution backend abstraction for A/B 64-byte write-set Span differential replay.
 ///
 /// Enforces single-resident-weight memory usage: the driver runs reference graph A, captures
-/// compact 64B write-set deltas, invokes [`SpanDiffSide::switch_to_candidate`] (which performs
-/// `Engine::load_over` with zero double weight VRAM), and replays narrowed call spans on B.
-pub trait SpanDiffSide {
+/// compact 64B write-set deltas, invokes [`SpanDiffRunner::switch_to_candidate`] (which performs
+/// `Engine::swap_graph` with zero double weight VRAM), and replays narrowed call spans on B.
+pub trait SpanDiffRunner {
     /// Reference verified graph A.
     fn graph_a(&self) -> &VerifiedStepGraph;
 
@@ -163,7 +163,7 @@ pub trait SpanDiffSide {
     fn reset_to_step_start(&mut self) -> Result<(), VerifyError>;
 
     /// Executes calls `call_range` (`start..end`) of `program` on the currently loaded graph
-    /// (graph A before [`SpanDiffSide::switch_to_candidate`], graph B after) in eager mode and
+    /// (graph A before [`SpanDiffRunner::switch_to_candidate`], graph B after) in eager mode and
     /// synchronizes before returning.
     fn run_call_range(
         &mut self,
@@ -182,7 +182,7 @@ pub trait SpanDiffSide {
         bytes: &[u8],
     ) -> Result<(), VerifyError>;
 
-    /// Unloads graph A's execution profile and loads graph B via `load_over` (reusing resident
+    /// Unloads graph A's execution profile and loads graph B via `swap_graph` (reusing resident
     /// weights at identical addresses with zero disk reads).
     fn switch_to_candidate(&mut self) -> Result<(), VerifyError>;
 }

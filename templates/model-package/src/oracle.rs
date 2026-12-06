@@ -13,7 +13,7 @@ use crate::weights::ToyWeights;
 /// Exact pure-Rust 2-layer Toy model state and forward evaluator.
 ///
 /// Mirrors the GPU kernels and `cuBLASLt` GEMM math operation-for-operation so GPU outputs
-/// (eager, CUDA Graph, `load_over`, forked leases, and `VeriCache`-hydrated states) can be
+/// (eager, CUDA Graph, `swap_graph`, forked leases, and `VeriCache`-hydrated states) can be
 /// checked directly against ground truth.
 #[derive(Clone, Debug)]
 pub struct ToyOracle {

@@ -100,7 +100,7 @@ mod tests {
     use std::fs;
 
     use makos_contract::{
-        AbortFlag, History, ProjectedDriver, QueuedRequest, RequestId, SamplingParams,
+        AbortFlag, GraphRoleBindings, History, QueuedRequest, RequestId, SamplingParams,
         SchedulerDriver, SimConfig, SimScheduler, TenantId, TerminalState,
     };
     use makos_step::{
@@ -123,10 +123,10 @@ mod tests {
         let pkg = ToyModelPackage::try_new(cfg.clone(), ToyKernelBundle::cpu_placeholder("sm_120"))
             .expect("default ToyModelConfig must validate");
 
-        // 1. Exhaustive static verification + ProjectedDriver role projection.
+        // 1. Exhaustive static verification + GraphRoleBindings role projection.
         let graphs = pkg.build_reference_graphs();
         let verified = verify(graphs[TOY_GRAPH_NAME].clone()).expect("Toy StepGraph must verify");
-        let projected = ProjectedDriver::from_verified(&verified, cfg.max_context_tokens, None)
+        let projected = GraphRoleBindings::from_verified(&verified, cfg.max_context_tokens, None)
             .expect("Toy StepGraph must project cleanly without hardcoded names");
         assert_eq!(projected.inputs[&InputRole::TokenIds], BUF_TOK_IN);
         assert_eq!(projected.outputs[&OutputRole::Logits], BUF_LOGITS_OUT);
@@ -161,7 +161,7 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&tmp);
 
-        // 3. Candidate splicing for step-boundary `load_over` hot swap verifies cleanly.
+        // 3. Candidate splicing for step-boundary `swap_graph` hot swap verifies cleanly.
         let alt_kernel = ToyKernelArtifact {
             sha256: std::iter::repeat_n('f', 64).collect(),
             source: "toy_kernels_alt.cubin".to_owned(),

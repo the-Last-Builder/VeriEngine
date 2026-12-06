@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use makos_cli::{run_verify_with_package, try_parse_cli_from};
-use makos_contract::{ModelPackage, ProjectedDriver, StepBatch, StepInputs};
+use makos_contract::{GraphRoleBindings, ModelPackage, StepBatch, StepInputs};
 use makos_model_package_template::{
     KV_STATE_NAME, REC_STATE_NAME, TOY_GRAPH_NAME, TOY_STEP_PROGRAM, ToyKernelBundle,
     ToyModelConfig, ToyModelPackage, ToyOracle, ToyWeights, pack_page_tables,
@@ -151,7 +151,7 @@ fn toy_model_profiles_resolve_project_and_pass_cli_verify() {
 
     // Role projection and exact StateSpec <-> StepGraph.states agreement.
     let caps = pkg.capabilities();
-    let projected = ProjectedDriver::from_verified(
+    let projected = GraphRoleBindings::from_verified(
         &resolved_opt.verified_graph,
         caps.max_context_tokens,
         caps.tool_parser_hint,

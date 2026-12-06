@@ -1,5 +1,5 @@
-//! GPU [`makos_verify::SpanDiffSide`] adapter built on `Engine::run_call_range_eager`,
-//! debug buffer/VMM slice I/O, and zero-weight-copy `Engine::load_over`.
+//! GPU [`makos_verify::SpanDiffRunner`] adapter built on `Engine::run_call_range_eager`,
+//! debug buffer/VMM slice I/O, and zero-weight-copy `Engine::swap_graph`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -11,7 +11,7 @@ use makos_cuda::{
 };
 use makos_pool::{KeyNamespace, Lease, Pool, PoolConfig, StateSpec, layout_fingerprint};
 use makos_step::{BufferKind, VerifiedStepGraph};
-use makos_verify::{ResourceId, SpanDiffSide, VerifyError};
+use makos_verify::{ResourceId, SpanDiffRunner, VerifyError};
 use serde::{Deserialize, Serialize};
 
 use crate::ModelRuntimeBundle;
@@ -28,9 +28,9 @@ pub struct SpanDiffLoadStats {
     pub state_ptrs_preserved: bool,
 }
 
-/// GPU implementation of [`SpanDiffSide`] ensuring graphs A and B are never loaded
-/// simultaneously (`Engine::load_over` reuses 100% of resident weights with 0 disk reads).
-pub struct GpuSpanDiffSide<'a> {
+/// GPU implementation of [`SpanDiffRunner`] ensuring graphs A and B are never loaded
+/// simultaneously (`Engine::swap_graph` reuses 100% of resident weights with 0 disk reads).
+pub struct GpuSpanDiffRunner<'a> {
     bundle: &'a ModelRuntimeBundle,
     store: SafetensorsDir,
     engine: Engine,
@@ -45,7 +45,7 @@ pub struct GpuSpanDiffSide<'a> {
     stats: SpanDiffLoadStats,
 }
 
-impl<'a> GpuSpanDiffSide<'a> {
+impl<'a> GpuSpanDiffRunner<'a> {
     /// Initializes a differential replay session on `bundle` comparing `graph_a` vs `graph_b`
     /// on a concrete target step:
     /// - When `step_index == 0`: replays the prompt step (`prompt_tokens`) from zeroed state;
@@ -61,7 +61,7 @@ impl<'a> GpuSpanDiffSide<'a> {
     ) -> Result<Self, VerifyError> {
         if prompt_tokens.is_empty() {
             return Err(VerifyError::caller_api(
-                "GpuSpanDiffSide::new.prompt_tokens",
+                "GpuSpanDiffRunner::new.prompt_tokens",
                 "at least 1 prompt token",
                 "0 tokens",
                 "span diff requires a non-empty prompt",
@@ -94,7 +94,7 @@ impl<'a> GpuSpanDiffSide<'a> {
         let total_len = prompt_tokens.len().saturating_add(output_prefix.len());
         if total_len > caps.max_context_tokens {
             return Err(VerifyError::caller_api(
-                "GpuSpanDiffSide::new.total_len",
+                "GpuSpanDiffRunner::new.total_len",
                 format!("<= max_context_tokens ({})", caps.max_context_tokens),
                 total_len.to_string(),
                 "target step position exceeds max_context_tokens",
@@ -124,10 +124,10 @@ impl<'a> GpuSpanDiffSide<'a> {
         .map_err(map_cuda_err)?;
         let disk_after_a = store.bytes_read_from_disk();
 
-        // Pre-validate `load_over` compatibility before spending time running graph A.
+        // Pre-validate `swap_graph` compatibility before spending time running graph A.
         engine
             .resident()
-            .verify_load_over_compatible(&graph_b)
+            .verify_swap_graph_compatible(&graph_b)
             .map_err(map_cuda_err)?;
 
         let resident = engine.resident_arc();
@@ -344,7 +344,7 @@ impl<'a> GpuSpanDiffSide<'a> {
         &self.dispatched_program
     }
 
-    /// Returns verified zero-weight-copy `load_over` statistics after differential replay.
+    /// Returns verified zero-weight-copy `swap_graph` statistics after differential replay.
     pub fn load_stats(&self) -> &SpanDiffLoadStats {
         &self.stats
     }
@@ -382,7 +382,7 @@ impl<'a> GpuSpanDiffSide<'a> {
     }
 }
 
-impl SpanDiffSide for GpuSpanDiffSide<'_> {
+impl SpanDiffRunner for GpuSpanDiffRunner<'_> {
     fn graph_a(&self) -> &VerifiedStepGraph {
         &self.graph_a
     }
@@ -480,7 +480,7 @@ impl SpanDiffSide for GpuSpanDiffSide<'_> {
         let state_ptrs_before = self.engine.resident().state_device_ptrs();
 
         self.engine
-            .load_over(self.graph_b.clone(), &self.bundle.artifact_roots)
+            .swap_graph(self.graph_b.clone(), &self.bundle.artifact_roots)
             .map_err(map_cuda_err)?;
 
         let disk_after = self.store.bytes_read_from_disk();
@@ -492,13 +492,13 @@ impl SpanDiffSide for GpuSpanDiffSide<'_> {
 
         if self.stats.disk_bytes_read_during_swap != 0 || !self.stats.weight_ptrs_preserved {
             return Err(VerifyError::cuda_driver(
-                "Engine::load_over",
+                "Engine::swap_graph",
                 "0 disk bytes read and identical resident weight pointers",
                 format!(
                     "disk_delta={}, weight_ptrs_preserved={}",
                     self.stats.disk_bytes_read_during_swap, self.stats.weight_ptrs_preserved
                 ),
-                "load_over failed to preserve resident weight allocations",
+                "swap_graph failed to preserve resident weight allocations",
             ));
         }
         Ok(())

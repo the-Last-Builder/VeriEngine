@@ -1196,3 +1196,96 @@ async fn contract_sim_scheduler_end_to_end_chat_and_completions() {
 
     engine.shutdown();
 }
+
+#[tokio::test]
+async fn non_stream_returns_500_when_scheduler_closes_stream_without_terminal() {
+    struct AbruptExitScheduler {
+        caps: Capabilities,
+        pending: VecDeque<QueuedRequest>,
+        emitted_partial: bool,
+    }
+
+    impl Scheduler for AbruptExitScheduler {
+        fn capabilities(&self) -> Capabilities {
+            self.caps.clone()
+        }
+
+        fn submit(&mut self, req: QueuedRequest) {
+            self.pending.push_back(req);
+        }
+
+        fn step(&mut self, ledger: &mut RequestLedger) -> Result<(), FatalEngineError> {
+            if self.emitted_partial {
+                panic!("simulated abrupt scheduler thread termination");
+            }
+            if let Some(req) = self.pending.pop_front() {
+                let id = req.id;
+                ledger.admit(id).expect("admit");
+                ledger
+                    .emit_token(
+                        id,
+                        TokenOutput {
+                            token_id: u32::from(b'A'),
+                            logprob: None,
+                        },
+                    )
+                    .expect("emit partial token");
+                self.emitted_partial = true;
+            }
+            Ok(())
+        }
+
+        fn metrics(&self) -> SchedulerMetrics {
+            SchedulerMetrics::default()
+        }
+    }
+
+    let frontend = build_test_frontend();
+    for (path, payload) in [
+        (
+            "/v1/completions",
+            json!({
+                "model": "abrupt-sim",
+                "prompt": "hi",
+                "max_tokens": 8
+            }),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "abrupt-sim",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 8
+            }),
+        ),
+    ] {
+        let sched = AbruptExitScheduler {
+            caps: default_caps(),
+            pending: VecDeque::new(),
+            emitted_partial: false,
+        };
+        let engine = ServeEngine::new(
+            spawn_scheduler(sched),
+            Arc::clone(&frontend),
+            ServeConfig::new("abrupt-sim"),
+        )
+        .expect("engine starts");
+        let router = build_router(engine.clone());
+
+        let (status, body) = send_json_request(&router, "POST", path, Some(payload)).await;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{path} unexpectedly succeeded with body: {body}"
+        );
+        let parsed: JsonValue = serde_json::from_str(&body).expect("500 json");
+        assert!(
+            parsed["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("closed stream unexpectedly"),
+            "unexpected error body for {path}: {body}"
+        );
+        engine.shutdown();
+    }
+}

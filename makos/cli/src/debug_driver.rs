@@ -1,4 +1,4 @@
-//! Isolated debug tensor inspection driver (`GpuModelSide::dump_prompt_call_tensors`).
+//! Isolated debug tensor inspection driver (`GpuModelRunner::dump_prompt_call_tensors`).
 //!
 //! Separated from production execution in `driver.rs` so synchronous debug readback APIs
 //! (`Engine::run_call_range_eager`, `Engine::read_buffer_debug`, `Engine::zero_workspaces`)
@@ -12,11 +12,11 @@ use makos_cuda::{CudaError, ResidentCacheConfig};
 use makos_verify::VerifyError;
 
 use crate::driver::{
-    CallTensorDump, GpuModelSide, bytes_to_f32_vec, map_cuda_err, validate_dispatch_graph_name,
+    CallTensorDump, GpuModelRunner, bytes_to_f32_vec, map_cuda_err, validate_dispatch_graph_name,
     verify_to_cuda_err,
 };
 
-impl GpuModelSide<'_> {
+impl GpuModelRunner<'_> {
     /// Runs a prompt eagerly call-by-call, dumping requested intermediate output/workspace tensors
     /// (converted to little-endian `f32` `.bin` files + `manifest.json`) alongside final logits.
     pub fn dump_prompt_call_tensors(

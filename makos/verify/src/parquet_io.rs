@@ -25,7 +25,7 @@ use parquet::file::properties::WriterProperties;
 use crate::corpus::{CorpusTier, sha256_hex_bytes};
 use crate::e2e_logits::{LogitsBaseline, LogitsBaselineMeta, LogitsConversationRow};
 use crate::error::VerifyError;
-use crate::side::RecordSampling;
+use crate::runner::RecordSampling;
 
 const FORMAT_VERSION_KEY: &str = "makos.format_version";
 const FORMAT_VERSION_VALUE: &str = "1";

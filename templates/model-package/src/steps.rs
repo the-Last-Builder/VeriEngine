@@ -1,5 +1,5 @@
 //! `StepBuilder` construction of the 2-layer Toy `StepGraph` (`Derive` + `Once` + `Step`),
-//! dynamic `plan_step` input staging, and `Candidate` builder for `load_over` hot swapping.
+//! dynamic `plan_step` input staging, and `Candidate` builder for `swap_graph` hot swapping.
 
 use std::collections::BTreeMap;
 
@@ -55,7 +55,7 @@ impl ToyKernelArtifact {
 /// Pair of init (`Once`/`Derive`) and runtime step kernel modules.
 ///
 /// Separating load-time init kernels (`toy_init_mod`) from runtime step kernels (`toy_mod`)
-/// allows step-kernel recompilation and optimization to hot-swap cleanly via `Engine::load_over`
+/// allows step-kernel recompilation and optimization to hot-swap cleanly via `Engine::swap_graph`
 /// without altering the `Derive`/`Once` compatibility digest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToyKernelBundle {
@@ -96,7 +96,7 @@ pub fn build_toy_step_graph(cfg: &ToyModelConfig, kernels: &ToyKernelBundle) -> 
         .var("tokens", cfg.max_batch_tokens)
         .var("seqs", cfg.max_batch_seqs)
         .topology_group("tp", 1)
-        // Step inputs (annotated with semantic InputRoles for model-agnostic ProjectedDriver).
+        // Step inputs (annotated with semantic InputRoles for model-agnostic GraphRoleBindings).
         .buffer(
             BUF_TOK_IN,
             BufferDecl {
@@ -1110,7 +1110,7 @@ pub fn build_toy_step_graph(cfg: &ToyModelConfig, kernels: &ToyKernelBundle) -> 
 }
 
 /// Builds a [`Candidate`] splicing an alternate `residual_add` kernel module for step-boundary
-/// `Engine::load_over` weight-reusing hot reload.
+/// `Engine::swap_graph` weight-reusing hot reload.
 pub fn build_alt_residual_candidate(
     cfg: &ToyModelConfig,
     alt_kernel: &ToyKernelArtifact,

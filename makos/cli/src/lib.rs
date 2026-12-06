@@ -5,7 +5,7 @@
 //! standalone `makos` model package binaries.
 //!
 //! All buffer bindings, state pools, and compute programs are discovered purely from
-//! [`makos_contract::ProjectedDriver`] and [`makos_contract::ModelPackage`], with zero
+//! [`makos_contract::GraphRoleBindings`] and [`makos_contract::ModelPackage`], with zero
 //! hardcoded model names, buffer names, or HTTP/text frontend dependencies.
 
 pub mod commands;
@@ -26,10 +26,10 @@ pub use commands::{
     run_cli_with_bundle, run_verify_with_package, try_parse_cli_env, try_parse_cli_from,
 };
 pub use driver::{
-    CallTensorDump, GpuModelSide, MultiTurnVeriCacheReport, RunTurnOutput, VeriCacheRunConfig,
+    CallTensorDump, GpuModelRunner, MultiTurnVeriCacheReport, RunTurnOutput, VeriCacheRunConfig,
 };
 pub use gpu_scheduler::{GpuSchedulerConfig, spawn_gpu_scheduler};
-pub use span_driver::{GpuSpanDiffSide, SpanDiffLoadStats};
+pub use span_driver::{GpuSpanDiffRunner, SpanDiffLoadStats};
 
 /// Minimal model-supplied tokenizer hook bridging corpus chat messages and raw token IDs
 /// while keeping `makos-cli` 100% model-agnostic and frontend-free.
