@@ -10,8 +10,7 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["cuda"]
-cuda = ["vericache/cuda", "vericache-core/cuda"]
+cuda = ["vericache/cuda"]
 
 [dependencies]
 vericache = { workspace = true, features = ["nvme", "rdma"] }
-vericache-core = { workspace = true, features = ["nvme", "rdma"] }

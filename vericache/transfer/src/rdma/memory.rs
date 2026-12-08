@@ -120,18 +120,7 @@ impl PendingGdrSlots {
     }
 }
 
-/// Erase the slab type for registrations that need a post-CQE flush.
-pub(super) trait GdrFlush {
-    fn flush(&self, device: i32) -> Result<(), i32>;
-}
-
-impl<B: RdmaRegisterableSlab> GdrFlush for B {
-    fn flush(&self, device: i32) -> Result<(), i32> {
-        self.flush_gdr_writes(device)
-    }
-}
-
-pub struct MemoryRegion<'a> {
+pub struct MemoryRegion {
     pub(super) raw: ffi::RawMrGuard,
     pub(super) addr: u64,
     #[cfg_attr(not(verus_only), allow(dead_code))]
@@ -146,16 +135,14 @@ pub struct MemoryRegion<'a> {
     #[cfg_attr(not(verus_only), allow(dead_code))]
     pub(super) instance: Ghost<InstanceId>,
     pub(super) gpu_device: Option<DeviceId>,
-    pub(super) borrow: PhantomData<&'a ()>,
-    pub(super) pd: &'a ProtectionDomain<'a>,
+    pub(super) pd: ProtectionDomain,
     pub(super) flags: AccessFlags,
     pub(super) gdr_ordering: Option<GdrWritesOrdering>,
     pub(super) gdr_flush_supported: bool,
-    pub(super) gdr_flush: Option<&'a dyn GdrFlush>,
 }
 
 pub struct MemoryRegionSlice<'a> {
-    pub(super) mr: &'a MemoryRegion<'a>,
+    pub(super) mr: &'a MemoryRegion,
     pub(super) addr: u64,
     #[cfg_attr(not(verus_only), allow(dead_code))]
     pub(super) len: u64,
@@ -163,9 +150,42 @@ pub struct MemoryRegionSlice<'a> {
     pub(super) slot: Ghost<SlotRef>,
 }
 
-impl<'a> MemoryRegion<'a> {
-    pub fn protection_domain(&self) -> &'a ProtectionDomain<'a> {
-        self.pd
+impl MemoryRegion {
+    pub fn clone_ref(&self) -> (r: Self)
+        ensures
+            r.well_formed() == self.well_formed(),
+            r.address() == self.address(),
+            r.local_key() == self.local_key(),
+            r.node() == self.node(),
+            r.space() == self.space(),
+            r.instance_id() == self.instance_id(),
+            r.num_slots() == self.num_slots(),
+            r.slot_len() == self.slot_len(),
+            r.pd_id() == self.pd_id(),
+            r.access() == self.access(),
+            r.gpu_device_spec() == self.gpu_device_spec(),
+            r.gdr_ordering_spec() == self.gdr_ordering_spec(),
+    {
+        Self {
+            raw: self.raw.clone_guard(),
+            addr: self.addr,
+            len: self.len,
+            num_slots: self.num_slots,
+            slot_len: self.slot_len,
+            lkey: self.lkey,
+            node: self.node,
+            space: self.space,
+            instance: self.instance,
+            gpu_device: self.gpu_device,
+            pd: self.pd.clone_ref(),
+            flags: self.flags,
+            gdr_ordering: self.gdr_ordering,
+            gdr_flush_supported: self.gdr_flush_supported,
+        }
+    }
+
+    pub fn protection_domain(&self) -> &ProtectionDomain {
+        &self.pd
     }
 
     pub closed spec fn address(&self) -> u64 {
@@ -313,9 +333,9 @@ impl<'a> MemoryRegion<'a> {
         let Some(GdrWritesOrdering::None) = self.gdr_ordering else {
             return Ok(());
         };
-        if let (Some(device), Some(flush)) = (self.gpu_device, self.gdr_flush) {
+        if let Some(device) = self.gpu_device {
             if self.gdr_flush_supported && device <= i32::MAX as u32 {
-                return flush.flush(device as i32).map_err(|code| RdmaError(code));
+                return ffi::raw_flush_gdr_writes(device as i32);
             }
         }
         Err(RdmaError(95))
@@ -409,10 +429,10 @@ impl<'a> MemoryRegion<'a> {
     }
 
     pub closed spec fn has_flush_hook(&self) -> bool {
-        self.gdr_flush_supported && self.gdr_flush.is_some()
+        self.gdr_flush_supported
     }
 
-    pub fn as_slice(&'a self) -> (s: MemoryRegionSlice<'a>)
+    pub fn as_slice<'a>(&'a self) -> (s: MemoryRegionSlice<'a>)
         requires
             self.well_formed(),
             self.num_slots() == 1,
@@ -426,7 +446,7 @@ impl<'a> MemoryRegion<'a> {
         self.slot_slice(0)
     }
 
-    pub fn slot_slice(&'a self, idx: usize) -> (s: MemoryRegionSlice<'a>)
+    pub fn slot_slice<'a>(&'a self, idx: usize) -> (s: MemoryRegionSlice<'a>)
         requires
             self.well_formed(),
             idx < self.num_slots(),
@@ -465,7 +485,7 @@ impl<'a> MemoryRegionSlice<'a> {
         self.slot@
     }
 
-    pub open(super) spec fn registration(&self) -> MemoryRegion<'a> {
+    pub open(super) spec fn registration(&self) -> MemoryRegion {
         *self.mr
     }
 
@@ -509,11 +529,11 @@ impl<'a> MemoryRegionSlice<'a> {
     }
 }
 
-pub fn register_memory<'a, B: RdmaRegisterableSlab>(
-    pd: &'a ProtectionDomain<'a>,
-    buffer: &'a B,
+pub fn register_memory<B: RdmaRegisterableSlab>(
+    pd: &ProtectionDomain,
+    buffer: &B,
     flags: AccessFlags,
-) -> (r: Result<MemoryRegion<'a>, RdmaError>)
+) -> (r: Result<MemoryRegion, RdmaError>)
     requires
         buffer.reg_well_formed(),
         buffer.reg_node() == pd.node(),
@@ -526,6 +546,7 @@ pub fn register_memory<'a, B: RdmaRegisterableSlab>(
 {
     let allocation = buffer.reg_allocation();
     let (ptr, len) = allocation.raw_parts();
+    let keep_alive = allocation.clone_keep_alive();
     let num_slots = buffer.reg_num_slots_exec();
     let slot_len = buffer.reg_slot_len_exec();
     let gpu_device = allocation.device();
@@ -539,16 +560,16 @@ pub fn register_memory<'a, B: RdmaRegisterableSlab>(
         }
     }
     let gdr_ordering = buffer.query_gdr_ordering().map_err(|code| RdmaError(code))?;
-    let (gdr_flush_supported, gdr_flush) = if let Some(GdrWritesOrdering::None) = gdr_ordering {
+    let gdr_flush_supported = if let Some(GdrWritesOrdering::None) = gdr_ordering {
         let supported = buffer.query_gdr_flush_supported().map_err(|code| RdmaError(code))?;
         if !supported {
             return Err(RdmaError(95));
         }
-        (true, Some(buffer as &dyn GdrFlush))
+        true
     } else {
-        (false, None)
+        false
     };
-    let (raw, lkey) = ffi::register(pd.raw.as_ptr(), ptr, len, flags)?;
+    let (raw, lkey) = ffi::register(&pd.raw, ptr, len, flags, keep_alive)?;
     Ok(
         MemoryRegion {
             raw,
@@ -561,27 +582,25 @@ pub fn register_memory<'a, B: RdmaRegisterableSlab>(
             space: Ghost(buffer.reg_space()),
             instance: Ghost(buffer.reg_instance_id()),
             gpu_device,
-            borrow: PhantomData,
-            pd,
+            pd: pd.clone_ref(),
             flags,
             gdr_ordering,
             gdr_flush_supported,
-            gdr_flush,
         },
     )
 }
 
-pub fn deregister_memory<'a>(
+pub fn deregister_memory(
     _ctx: &mut SyncContext,
     Tracked(instance): Tracked<&TransferInstance>,
-    buf: MemoryRegion<'a>,
+    buf: MemoryRegion,
     Tracked(tok): Tracked<SlotToken>,
     Tracked(infos): Tracked<&SubmittedMap>,
     Tracked(knows): Tracked<&Knows>,
     Ghost(cited): Ghost<ISet<TransferEvent>>,
 ) -> (r: Result<
     (Tracked<Completion>, Tracked<SlotToken>),
-    (RdmaError, MemoryRegion<'a>, Tracked<SlotToken>),
+    (RdmaError, MemoryRegion, Tracked<SlotToken>),
 >)
     requires
         old(_ctx).ready(instance.id(), buf.node()),
@@ -621,7 +640,6 @@ pub fn deregister_memory<'a>(
         Err(e) => return Err((e, buf, Tracked(tok))),
         Ok(w) => w,
     };
-    let _ = buf.raw.into_raw();
     proof {
         assert(slab_locs(loc.node, loc.space, 1nat) =~= ISet::empty().insert(loc));
         assert(completed.access() == dereg_access(loc));
@@ -638,17 +656,17 @@ pub fn deregister_memory<'a>(
     Ok((Tracked(completion), Tracked(tok)))
 }
 
-pub fn deregister_memory_slab<'a>(
+pub fn deregister_memory_slab(
     _ctx: &mut SyncContext,
     Tracked(instance): Tracked<&TransferInstance>,
-    buf: MemoryRegion<'a>,
+    buf: MemoryRegion,
     Tracked(tokens): Tracked<Map<usize, SlotToken>>,
     Tracked(infos): Tracked<&SubmittedMap>,
     Tracked(knows): Tracked<&Knows>,
     Ghost(cited): Ghost<ISet<TransferEvent>>,
 ) -> (r: Result<
     (Tracked<Completion>, Tracked<Map<usize, SlotToken>>),
-    (RdmaError, MemoryRegion<'a>, Tracked<Map<usize, SlotToken>>),
+    (RdmaError, MemoryRegion, Tracked<Map<usize, SlotToken>>),
 >)
     requires
         old(_ctx).ready(instance.id(), buf.node()),
@@ -703,7 +721,6 @@ pub fn deregister_memory_slab<'a>(
         Err(e) => return Err((e, buf, Tracked(tokens))),
         Ok(w) => w,
     };
-    let _ = buf.raw.into_raw();
     let tracked (completion, out_tokens) = finish_slab_owned(
         _ctx.source.borrow_mut(),
         instance,

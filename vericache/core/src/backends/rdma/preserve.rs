@@ -7,16 +7,36 @@ verus! {
 broadcast use vstd::iset::group_iset_lemmas;
 
 /// Remote operations may merge external events and version IDs.
+pub open spec fn peer_step_footprint_set(
+    timeline: TimelineId,
+    retired: ISet<FrameId>,
+) -> CoreFootprint {
+    CoreFootprint {
+        allowed_sources: None,
+        touched_in_flight_frames: retired,
+        touched_fenced_shares: ISet::full(),
+        versions: VersionFootprint::any(),
+        ..CoreFootprint::preserve_all(Some(timeline), None)
+    }
+}
+
 pub open spec fn peer_step_footprint(
     timeline: TimelineId,
     retired: Option<FrameId>,
 ) -> CoreFootprint {
+    peer_step_footprint_set(timeline, optional_set(retired))
+}
+
+pub open spec fn peer_step_with_pins_set(
+    timeline: TimelineId,
+    retired: ISet<FrameId>,
+    leases: Seq<ActiveRemoteLease>,
+) -> CoreFootprint {
     CoreFootprint {
-        allowed_sources: None,
-        touched_init_frames: optional_set(retired),
-        touched_fenced_shares: ISet::full(),
-        versions: VersionFootprint::any(),
-        ..CoreFootprint::preserve_all(Some(timeline), None)
+        touched_fenced_shares: ISet::new(
+            |pin: (FrameId, TransferShare)| !leases_free_of_share(leases, pin.0, pin.1),
+        ),
+        ..peer_step_footprint_set(timeline, retired)
     }
 }
 
@@ -25,15 +45,10 @@ pub open spec fn peer_step_with_pins(
     retired: Option<FrameId>,
     leases: Seq<ActiveRemoteLease>,
 ) -> CoreFootprint {
-    CoreFootprint {
-        touched_fenced_shares: ISet::new(
-            |pin: (FrameId, TransferShare)| !leases_free_of_share(leases, pin.0, pin.1),
-        ),
-        ..peer_step_footprint(timeline, retired)
-    }
+    peer_step_with_pins_set(timeline, optional_set(retired), leases)
 }
 
-impl<'a> RdmaBackend<'a> {
+impl RdmaBackend {
     pub open(crate) spec fn pins_untouched(&self, fp: CoreFootprint) -> bool {
         fp.touched_fenced_shares.is_empty() || forall|i: int|
             0 <= i < self.active_leases@.len() && !(#[trigger] self.active_leases@[i]).is_unpinned()
@@ -45,6 +60,111 @@ impl<'a> RdmaBackend<'a> {
 
 /// In addition to the core footprint, an operation on a peer's existing
 /// timeline leaves timeline registration and the local lease table intact.
+#[verifier::opaque]
+pub open(crate) spec fn peer_core_step_retiring(
+    before: &CacheCore,
+    after: &CacheCore,
+    timeline: TimelineId,
+    retired: ISet<FrameId>,
+) -> bool {
+    &&& core_transition(before, after, peer_step_footprint_set(timeline, retired))
+    &&& after.active_leases_spec() == before.active_leases_spec()
+    &&& after.timelines_spec().count_spec() == before.timelines_spec().count_spec()
+    &&& after.timelines_spec().kinds_spec() == before.timelines_spec().kinds_spec()
+}
+
+pub(crate) proof fn lemma_peer_core_step_to_retiring(
+    before: &CacheCore,
+    after: &CacheCore,
+    timeline: TimelineId,
+    retired: ISet<FrameId>,
+)
+    requires
+        peer_core_step(before, after, timeline),
+    ensures
+        peer_core_step_retiring(before, after, timeline, retired),
+{
+    reveal(peer_core_step_except);
+    reveal(peer_core_step_retiring);
+    reveal(core_transition);
+}
+
+pub(crate) proof fn lemma_peer_core_step_retiring_except(
+    before: &CacheCore,
+    after: &CacheCore,
+    timeline: TimelineId,
+    frame: FrameId,
+    retired: ISet<FrameId>,
+)
+    requires
+        peer_core_step_except(before, after, timeline, Some(frame)),
+        retired.contains(frame),
+    ensures
+        peer_core_step_retiring(before, after, timeline, retired),
+{
+    reveal(peer_core_step_except);
+    reveal(peer_core_step_retiring);
+    reveal(core_transition);
+}
+
+pub(crate) proof fn lemma_peer_core_step_retiring_trans(
+    a: &CacheCore,
+    b: &CacheCore,
+    c: &CacheCore,
+    timeline: TimelineId,
+    retired: ISet<FrameId>,
+)
+    requires
+        peer_core_step_retiring(a, b, timeline, retired),
+        peer_core_step_retiring(b, c, timeline, retired),
+    ensures
+        peer_core_step_retiring(a, c, timeline, retired),
+{
+    reveal(peer_core_step_retiring);
+    lemma_core_transition_trans_same(a, b, c, peer_step_footprint_set(timeline, retired));
+}
+
+pub(crate) proof fn lemma_peer_step_retiring_footprint_with_pins(
+    before: &CacheCore,
+    after: &CacheCore,
+    timeline: TimelineId,
+    retired: ISet<FrameId>,
+    before_leases: Seq<ActiveRemoteLease>,
+    after_leases: Seq<ActiveRemoteLease>,
+)
+    requires
+        peer_core_step_retiring(before, after, timeline, retired),
+        peer_foreign_shares_preserved(before, after, before_leases, after_leases),
+    ensures
+        core_transition(before, after, peer_step_with_pins_set(timeline, retired, before_leases)),
+{
+    reveal(peer_core_step_retiring);
+    reveal(core_transition);
+    reveal(peer_foreign_shares_preserved);
+    broadcast use vstd::iset::group_iset_lemmas;
+
+}
+
+pub open spec fn peer_pulls_disjoint(
+    a: Seq<super::peer::ParkedRdmaPull>,
+    b: Seq<super::peer::ParkedRdmaPull>,
+) -> bool {
+    forall|i: int, j: int|
+        0 <= i < a.len() && 0 <= j < b.len() ==> (#[trigger] a[i]).pull.handle.frame != (
+        #[trigger] b[j]).pull.handle.frame
+}
+
+pub proof fn lemma_peer_pulls_disjoint_sym(
+    a: Seq<super::peer::ParkedRdmaPull>,
+    b: Seq<super::peer::ParkedRdmaPull>,
+)
+    requires
+        peer_pulls_disjoint(a, b),
+    ensures
+        peer_pulls_disjoint(b, a),
+{
+}
+
 #[verifier::opaque]
 pub open(crate) spec fn peer_core_step_except(
     before: &CacheCore,
@@ -114,9 +234,9 @@ proof fn lemma_peer_core_step_chain(
         peer_core_step_except(a, b, timeline, first),
         peer_core_step_except(b, c, timeline, second),
         forall|f: FrameId|
-            f.0 < a.frames_spec().metas_spec().len() && (#[trigger] a.frames_spec().meta(f)).state
-                == STATE_INITIALIZING && (first == Some(f) || second == Some(f)) ==> retired
-                == Some(f),
+            f.0 < a.frames_spec().metas_spec().len() && FrameTable::is_in_flight_state(
+                (#[trigger] a.frames_spec().meta(f)).state,
+            ) && (first == Some(f) || second == Some(f)) ==> retired == Some(f),
     ensures
         peer_core_step_except(a, c, timeline, retired),
 {
@@ -130,13 +250,14 @@ proof fn lemma_peer_core_step_chain(
     reveal(core_transition);
     assert(ab.union(bc).touched_timelines =~= ac.touched_timelines);
     assert forall|f: FrameId|
-        f.0 < a.frames_spec().metas_spec().len() && (#[trigger] a.frames_spec().meta(f)).state
-            == STATE_INITIALIZING && !ac.touched_init_frames.contains(f) implies {
+        f.0 < a.frames_spec().metas_spec().len() && FrameTable::is_in_flight_state(
+            (#[trigger] a.frames_spec().meta(f)).state,
+        ) && !ac.touched_in_flight_frames.contains(f) implies {
         &&& c.frames_spec().meta(f) == a.frames_spec().meta(f)
         &&& c.frames_spec().ovf(f) == a.frames_spec().ovf(f)
         &&& c.frames_spec().frame(f) == a.frames_spec().frame(f)
     } by {
-        assert(!ab.union(bc).touched_init_frames.contains(f));
+        assert(!ab.union(bc).touched_in_flight_frames.contains(f));
     }
 }
 
@@ -151,7 +272,7 @@ pub(crate) proof fn lemma_peer_core_step_trans_retire_new_init(
         peer_core_step(a, b, timeline),
         peer_core_step_except(b, c, timeline, Some(retired)),
         retired.0 < a.frames_spec().metas_spec().len(),
-        a.frames_spec().meta(retired).state != STATE_INITIALIZING,
+        !FrameTable::is_in_flight_state(a.frames_spec().meta(retired).state),
     ensures
         peer_core_step(a, c, timeline),
 {
@@ -211,11 +332,11 @@ pub(crate) proof fn lemma_peer_step_footprint_with_pins(
 
 }
 
-pub(crate) proof fn lemma_core_transition_preserves_rdma<'a>(
+pub(crate) proof fn lemma_core_transition_preserves_rdma(
     before: &CacheCore,
     after: &CacheCore,
     fp: CoreFootprint,
-    rdma_backend: &RdmaBackend<'a>,
+    rdma_backend: &RdmaBackend,
 )
     requires
         before.well_formed(),
@@ -240,51 +361,13 @@ pub(crate) proof fn lemma_core_transition_preserves_rdma<'a>(
     lemma_core_wf_facts(before);
     lemma_core_wf_facts(after);
     lemma_core_timelines_wf(after);
-    if let Some(ref s) = rdma_backend.host_mr {
-        lemma_slab_bound_same_layout(
-            before,
-            after,
-            s.tier,
-            s.first_frame,
-            s.num_frames,
-            s.mr.space(),
-        );
-    }
-    if let Some(ref s) = rdma_backend.gpu_mr {
-        lemma_slab_bound_same_layout(
-            before,
-            after,
-            s.tier,
-            s.first_frame,
-            s.num_frames,
-            s.mr.space(),
-        );
-    }
-    let pd_id = rdma_backend.window_pool.pd();
-    if let Some(s) = rdma_backend.shared_host_mr {
-        s.lemma_shared_wf_iff(before, pd_id);
-        lemma_slab_bound_same_layout(
-            before,
-            after,
-            s.tier,
-            s.first_frame,
-            s.num_frames,
-            s.mr.space(),
-        );
-        s.lemma_shared_wf_iff(after, pd_id);
-    }
-    if let Some(s) = rdma_backend.shared_gpu_mr {
-        s.lemma_shared_wf_iff(before, pd_id);
-        lemma_slab_bound_same_layout(
-            before,
-            after,
-            s.tier,
-            s.first_frame,
-            s.num_frames,
-            s.mr.space(),
-        );
-        s.lemma_shared_wf_iff(after, pd_id);
-    }
+    lemma_rdma_slabs_same_layout(
+        rdma_backend.host_mrs@,
+        rdma_backend.gpu_mrs@,
+        before,
+        after,
+        rdma_backend.window_pool.pd(),
+    );
     let t = rdma_backend.timeline_id;
     assert(after.timelines_spec().next_seq_spec()[t as int]
         == before.timelines_spec().next_seq_spec()[t as int]);
@@ -383,11 +466,11 @@ pub(crate) proof fn lemma_core_transition_preserves_rdma<'a>(
 }
 
 /// Preserve a peer session across a step on other timelines.
-pub(crate) proof fn lemma_core_transition_preserves_peer_session<'a, T: ByteTransport>(
+pub(crate) proof fn lemma_core_transition_preserves_peer_session<T: ByteTransport>(
     before: &CacheCore,
     after: &CacheCore,
     fp: CoreFootprint,
-    session: &PeerSession<'a, T>,
+    session: &PeerSession<T>,
 )
     requires
         before.well_formed(),
@@ -396,6 +479,7 @@ pub(crate) proof fn lemma_core_transition_preserves_peer_session<'a, T: ByteTran
         session.well_formed(before),
         !fp.touched_timelines.contains(session.rdma.timeline_id),
         session.rdma.pins_untouched(fp),
+        session.pending_pulls_untouched(fp),
     ensures
         session.well_formed(after),
 {
@@ -427,8 +511,25 @@ pub(crate) proof fn lemma_core_transition_preserves_peer_session<'a, T: ByteTran
     }
     assert forall|i: int| 0 <= i < session.pending_outbound_grants@.len() implies (
     #[trigger] session.pending_outbound_grants@[i]).valid(&session.rdma, after) by {
+        reveal(FrameTable::shape);
         let p = session.pending_outbound_grants@[i];
         assert(p.valid(&session.rdma, before));
+        let t = before.frames_spec().frame(p.frame).tier;
+        assert(t.valid(before.tiers_spec().len())) by {
+            reveal(CacheCore::well_formed);
+            assert(before.frames_spec().ghosts_spec()@[p.frame.0 as nat].valid(
+                before.frames_spec().metas_spec()[p.frame.0 as int],
+                before.frames_spec().overflow_seqs_spec()[p.frame.0 as int]@,
+                before.frames_spec().num_tiers_spec(),
+                before.frames_spec().tier_frame_size(t),
+                before.instance_id(),
+                before.node(),
+                &before.timelines_spec(),
+                &before.ledger_spec()@,
+            ));
+        }
+        assert(after.catalog_spec().tier_slot_spec(t.index() as int)
+            == before.catalog_spec().tier_slot_spec(t.index() as int));
         assert(after.frames_spec().frame(p.frame).slot == before.frames_spec().frame(p.frame).slot
             && after.frames_spec().frame(p.frame).tier == before.frames_spec().frame(p.frame).tier);
         assert(after.frames_spec().tier_frame_size(after.frames_spec().frame(p.frame).tier)
@@ -455,19 +556,147 @@ pub(crate) proof fn lemma_core_transition_preserves_peer_session<'a, T: ByteTran
         let g = session.pending_inbound_grants@[i];
         assert(g.valid(before, &session.channel, session.rdma.peer_node));
     }
+    reveal(super::peer::pending_pulls_valid_state);
+    assert(before.citations().subset_of(after.citations())) by {
+        assert forall|e: TransferEvent| #[trigger]
+            before.citations().contains(e) implies after.citations().contains(e) by {
+            assert(before.ledger_spec()@.knows.set().contains((before.node(), e)));
+        }
+    }
+    assert forall|i: int| 0 <= i < session.pending_pulls@.len() implies (
+    #[trigger] session.pending_pulls@[i]).valid(&session.rdma, &session.channel, after) by {
+        let p = session.pending_pulls@[i];
+        assert(p.valid(&session.rdma, &session.channel, before));
+        assert(!fp.touched_in_flight_frames.contains(p.pull.handle.frame));
+        assert(after.frames_spec().meta(p.pull.handle.frame) == before.frames_spec().meta(
+            p.pull.handle.frame,
+        ));
+        assert(after.frames_spec().frame(p.pull.handle.frame) == before.frames_spec().frame(
+            p.pull.handle.frame,
+        ));
+        assert(after.timelines_spec().issued(session.rdma.timeline_id, p.pull.wr_id));
+        assert(after.timelines_spec().events_spec()@[(session.rdma.timeline_id, p.pull.wr_id)]
+            == before.timelines_spec().events_spec()@[(session.rdma.timeline_id, p.pull.wr_id)]);
+        vstd::imap_lib::lemma_submap_of_trans(
+            p.pull.copy@.before.submitted.map(),
+            before.ledger_spec()@.submitted.map(),
+            after.ledger_spec()@.submitted.map(),
+        );
+        assert(revoked_submap(p.pull.copy@.before.revoked, after.ledger_spec()@.revoked)) by {
+            assert forall|k: (SlotLoc, TransferShare)| #[trigger]
+                p.pull.copy@.before.revoked.dom().contains(k) implies (
+            after.ledger_spec()@.revoked.dom().contains(k) && after.ledger_spec()@.revoked.map()[k]
+                == p.pull.copy@.before.revoked.map()[k]) by {
+                assert(before.ledger_spec()@.revoked.dom().contains(k));
+            }
+        }
+        assert(p.pull.copy@.before.succeeded.dom().subset_of(after.ledger_spec()@.succeeded.dom()))
+            by {
+            assert forall|e: TransferEvent| #[trigger]
+                p.pull.copy@.before.succeeded.dom().contains(
+                    e,
+                ) implies after.ledger_spec()@.succeeded.dom().contains(e) by {
+                assert(before.ledger_spec()@.succeeded.dom().contains(e));
+            }
+        }
+        assert(p.pull.copy@.before.citations(after.node()).subset_of(after.citations())) by {
+            assert forall|e: TransferEvent| #[trigger]
+                p.pull.copy@.before.citations(after.node()).contains(
+                    e,
+                ) implies after.citations().contains(e) by {
+                assert(before.citations().contains(e));
+            }
+        }
+        assert(after.ledger_spec()@.submitted.map()[p.pull.copy@.writer].preds.subset_of(
+            after.ledger_spec()@.submitted.dom(),
+        )) by {
+            assert forall|e: TransferEvent| #[trigger]
+                after.ledger_spec()@.submitted.map()[p.pull.copy@.writer].preds.contains(
+                    e,
+                ) implies after.ledger_spec()@.submitted.dom().contains(e) by {
+                assert(before.ledger_spec()@.submitted.dom().contains(e));
+            }
+        }
+        if let Some(st) = p.status {
+            assert(p.pull.completion_observed(after));
+            if st.is_ok() && !p.pull.writer@.source.succeeds_on_observe() {
+                assert(before.ledger_spec()@.succeeded.dom().contains(p.pull.writer@));
+            }
+        }
+    }
+}
+
+pub(crate) proof fn lemma_peer_step_retiring_preserves_sibling_session<T: ByteTransport>(
+    before: &CacheCore,
+    after: &CacheCore,
+    active_tl: TimelineId,
+    retired: ISet<FrameId>,
+    active_before_leases: Seq<ActiveRemoteLease>,
+    active_after_leases: Seq<ActiveRemoteLease>,
+    sibling: &PeerSession<T>,
+)
+    requires
+        before.well_formed(),
+        after.well_formed(),
+        peer_core_step_retiring(before, after, active_tl, retired),
+        peer_foreign_shares_preserved(before, after, active_before_leases, active_after_leases),
+        sibling.well_formed(before),
+        sibling.rdma.timeline_id != active_tl,
+        peer_leases_disjoint(sibling.rdma.active_leases@, active_before_leases),
+        forall|i: int|
+            0 <= i < sibling.pending_pulls@.len() ==> !retired.contains(
+                (#[trigger] sibling.pending_pulls@[i]).pull.handle.frame,
+            ),
+    ensures
+        sibling.well_formed(after),
+        peer_leases_disjoint(sibling.rdma.active_leases@, active_after_leases),
+        peer_leases_disjoint(active_after_leases, sibling.rdma.active_leases@),
+{
+    let fp = peer_step_with_pins_set(active_tl, retired, active_before_leases);
+    lemma_peer_step_retiring_footprint_with_pins(
+        before,
+        after,
+        active_tl,
+        retired,
+        active_before_leases,
+        active_after_leases,
+    );
+    broadcast use vstd::iset::group_iset_lemmas;
+
+    lemma_core_transition_preserves_peer_session(before, after, fp, sibling);
+    let leases = sibling.rdma.active_leases@;
+    reveal(rdma_leases_valid);
+    assert forall|i: int|
+        0 <= i < leases.len() && !(#[trigger] leases[i]).is_unpinned() implies leases_free_of_share(
+        active_after_leases,
+        leases[i].frame,
+        leases[i].share@,
+    ) by {
+        let lease = leases[i];
+        assert(lease.valid(&sibling.rdma.window_pool, &sibling.rdma.qp, before));
+        lemma_foreign_shares_lookup(
+            before,
+            after,
+            active_before_leases,
+            active_after_leases,
+            lease.frame,
+            lease.share@,
+        );
+    }
+    lemma_peer_leases_disjoint_sym(leases, active_after_leases);
 }
 
 /// Prove that an active `PeerSession` step (`peer_core_step` +
 /// `peer_foreign_shares_preserved`) on `active_tl` preserves a sibling
 /// `PeerSession` on a distinct timeline `sibling.rdma.timeline_id != active_tl`,
 /// along with pairwise pinned-share disjointness.
-pub(crate) proof fn lemma_peer_step_preserves_sibling_session<'a, T: ByteTransport>(
+pub(crate) proof fn lemma_peer_step_preserves_sibling_session<T: ByteTransport>(
     before: &CacheCore,
     after: &CacheCore,
     active_tl: TimelineId,
     active_before_leases: Seq<ActiveRemoteLease>,
     active_after_leases: Seq<ActiveRemoteLease>,
-    sibling: &PeerSession<'a, T>,
+    sibling: &PeerSession<T>,
 )
     requires
         before.well_formed(),

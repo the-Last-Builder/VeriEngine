@@ -1,7 +1,7 @@
 #![cfg_attr(verus_only, verifier::loop_isolation(false))]
 use crate::{catalog::*, frame::*, provenance::*, spec::*, timeline::*};
 #[cfg(verus_only)]
-use foundation::tracked::{Frontier, fold_share, untouched};
+use foundation::tracked::{fold_share, untouched, Frontier};
 use std::sync::atomic::{AtomicU64, Ordering};
 use transfer_core::{context::*, domain::*};
 use vstd::prelude::*;
@@ -222,6 +222,13 @@ impl CacheCore {
         self.ledger_spec()@.citations(self.node())
     }
 
+    pub fn can_allocate_version(&self) -> (r: bool)
+        ensures
+            r == (self.next_version_seq_spec() < self.version_seq_limit_spec()),
+    {
+        self.next_version_seq < self.version_seq_limit
+    }
+
     pub open spec fn tier_frame_size_spec(&self, t: TierId) -> usize {
         self.frames_spec().tier_frame_size(t)
     }
@@ -268,8 +275,28 @@ impl CacheCore {
     pub open spec fn service(frames: &FrameTable, catalog: &Catalog) -> ServiceSpec {
         ServiceSpec {
             frame_size: frames.frame_size_spec() as nat,
+            arena_frame_sizes: Map::new(
+                Seq::new(
+                    frames.num_tiers_spec() as nat,
+                    |t: int| catalog.tier_slot_spec(t).0,
+                ).to_set(),
+                |a: ArenaId|
+                    {
+                        let t = choose|t: int|
+                            0 <= t < frames.num_tiers_spec() && #[trigger] catalog.tier_slot_spec(
+                                t,
+                            ).0 == a;
+                        frames.tier_frame_sizes_spec()[t]
+                    },
+            ),
             versions: frames.versions_spec()@,
-            catalog: Map::new(catalog.view().dom(), |k: ObjectKey| catalog.view()[k].version),
+            catalog: Map::new(
+                catalog.view().dom().map_by(
+                    |k: ScopedKey| (k.arena, k.key),
+                    |p: (ArenaId, ObjectKey)| ScopedKey::new(p.0, p.1),
+                ),
+                |p: (ArenaId, ObjectKey)| catalog.view()[ScopedKey::new(p.0, p.1)].version_spec(),
+            ),
         }
     }
 
@@ -289,13 +316,30 @@ impl CacheCore {
             }
     }
 
+    pub open spec fn valid_tier_descriptors(tiers: Seq<TierDescriptor>) -> bool {
+        &&& tiers.len() <= MAX_TIERS
+        &&& forall|i: int|
+            0 <= i < tiers.len() ==> (#[trigger] tiers[i]).id.0 as usize == i && (
+            tiers[i].local_slot as usize) < MAX_ARENA_SLOTS
+        &&& forall|i: int, j: int|
+            0 <= i < tiers.len() && 0 <= j < tiers.len() && i != j ==> (#[trigger]
+                tiers[i].arena,
+                tiers[i].local_slot,
+            ) != (#[trigger] tiers[j].arena, tiers[j].local_slot)
+    }
+
     pub open spec fn tiers_valid(&self) -> bool {
-        &&& self.tiers_spec().len() <= MAX_TIERS
+        &&& Self::valid_tier_descriptors(self.tiers_spec()@)
         &&& self.frames_spec().num_tiers_spec() == self.tiers_spec().len()
         &&& self.catalog_spec().num_tiers() == self.tiers_spec().len()
         &&& forall|i: int|
-            0 <= i < self.tiers_spec().len() ==> (#[trigger] self.tiers_spec()[i]).id.0 as usize
-                == i
+            0 <= i < self.tiers_spec().len() ==> (#[trigger] self.catalog_spec().tier_slot_spec(i))
+                == (self.tiers_spec()[i].arena, self.tiers_spec()[i].local_slot)
+        &&& forall|i: int, j: int|
+            0 <= i < self.tiers_spec().len() && 0 <= j < self.tiers_spec().len()
+                && self.tiers_spec()[i].arena == self.tiers_spec()[j].arena ==> (
+            #[trigger] self.frames_spec().tier_frame_sizes_spec()[i]
+                == #[trigger] self.frames_spec().tier_frame_sizes_spec()[j])
     }
 
     pub open spec fn version_range_valid_for(&self, frames: &FrameTable) -> bool {
@@ -331,6 +375,9 @@ impl CacheCore {
                         &&& frames.frame(lease.handle.frame_spec()).local_shares.contains_key(
                             lease.share@,
                         )
+                        &&& (lease.internal ==> frames.frame(
+                            lease.handle.frame_spec(),
+                        ).cert is Some)
                     },
                 }
             }
@@ -394,7 +441,8 @@ impl CacheCore {
     }
 
     pub open spec fn version_registry_valid_for(&self, frames: &FrameTable) -> bool {
-        match self.version_registry_spec()@ {
+        &&& self.version_registry_enabled_spec() == self.has_version_registry()
+        &&& match self.version_registry_spec()@ {
             None => true,
             Some(reg) => {
                 &&& reg.instance.id() == cluster_version_instance_id()
@@ -469,8 +517,7 @@ impl CacheCore {
     ) -> (core: Self)
         requires
             0 < frame_size,
-            tiers.len() <= MAX_TIERS,
-            forall|i: int| 0 <= i < tiers.len() ==> (#[trigger] tiers[i]).id.0 as usize == i,
+            Self::valid_tier_descriptors(tiers@),
             max_leases <= u32::MAX,
         ensures
             core.well_formed(),
@@ -511,8 +558,7 @@ impl CacheCore {
     ) -> (core: Self)
         requires
             0 < frame_size,
-            tiers.len() <= MAX_TIERS,
-            forall|i: int| 0 <= i < tiers.len() ==> (#[trigger] tiers[i]).id.0 as usize == i,
+            Self::valid_tier_descriptors(tiers@),
             max_leases <= u32::MAX,
             1 <= version_seq_start <= version_seq_limit <= MAX_VERSION_SEQ + 1,
         ensures
@@ -554,8 +600,7 @@ impl CacheCore {
     ) -> (core: Self)
         requires
             0 < frame_size,
-            tiers.len() <= MAX_TIERS,
-            forall|i: int| 0 <= i < tiers.len() ==> (#[trigger] tiers[i]).id.0 as usize == i,
+            Self::valid_tier_descriptors(tiers@),
             max_leases <= u32::MAX,
         ensures
             core.well_formed(),
@@ -604,8 +649,7 @@ impl CacheCore {
     ) -> (core: Self)
         requires
             0 < frame_size,
-            tiers.len() <= MAX_TIERS,
-            forall|i: int| 0 <= i < tiers.len() ==> (#[trigger] tiers[i]).id.0 as usize == i,
+            Self::valid_tier_descriptors(tiers@),
             max_leases <= u32::MAX,
             1 <= version_seq_start <= version_seq_limit <= MAX_VERSION_SEQ + 1,
             num_buckets > 0,
@@ -630,7 +674,25 @@ impl CacheCore {
         let num_tiers = tiers.len();
         let timelines = TimelineTable::new();
         let frames = FrameTable::new(num_tiers, frame_size);
-        let catalog = Catalog::with_capacity(num_tiers, num_buckets);
+        let mut tier_slots = Vec::<(ArenaId, u8)>::with_capacity(num_tiers);
+        let mut ti: usize = 0;
+        while ti < num_tiers
+            invariant
+                ti <= num_tiers,
+                num_tiers == tiers@.len(),
+                Self::valid_tier_descriptors(tiers@),
+                tier_slots@.len() == ti,
+                forall|j: int|
+                    0 <= j < ti ==> (#[trigger] tier_slots@[j]) == (
+                        tiers@[j].arena,
+                        tiers@[j].local_slot,
+                    ),
+            decreases num_tiers - ti,
+        {
+            tier_slots.push((tiers[ti].arena, tiers[ti].local_slot));
+            ti += 1;
+        }
+        let catalog = Catalog::with_tier_slots(tier_slots, num_buckets);
         let tracked ledger = KnowledgeLedger::empty(instance.id());
         let mut active_leases = Vec::<Option<ActiveLocalLease>>::with_capacity(max_leases);
         let mut free_lease_slots = Vec::<u32>::with_capacity(max_leases);
@@ -671,6 +733,28 @@ impl CacheCore {
         proof {
             assert(core.ledger@.valid(instance.id(), core.node()));
             assert(core.spec@.catalog =~= Map::empty());
+            assert(ServiceSpec::valid_arena_frame_sizes(core.spec@.arena_frame_sizes)) by {
+                broadcast use {
+                    vstd::prelude::Set::lemma_map_by_contains,
+                    vstd::prelude::Seq::to_set_ensures,
+                };
+
+                assert forall|a: ArenaId| #[trigger]
+                    core.spec@.arena_frame_sizes.contains_key(a) implies 0
+                    < core.spec@.arena_frame_sizes[a] <= u64::MAX by {
+                    let s = Seq::new(
+                        core.frames.num_tiers_spec() as nat,
+                        |t: int| core.catalog.tier_slot_spec(t).0,
+                    );
+                    assert(s.contains(a));
+                    let idx = choose|idx: int| 0 <= idx < s.len() && s[idx] == a;
+                    assert(core.catalog.tier_slot_spec(idx).0 == a);
+                    let t = choose|t: int|
+                        0 <= t < core.frames.num_tiers_spec()
+                            && #[trigger] core.catalog.tier_slot_spec(t).0 == a;
+                    assert(core.frames.tier_frame_sizes_spec()[t] == frame_size);
+                }
+            }
             assert forall|s: int|
                 0 <= s < max_leases implies #[trigger] core.active_leases[s].is_none()
                 && core.free_lease_slots@.contains(s as u32) by {
@@ -702,8 +786,7 @@ impl CacheCore {
     ) -> (core: Self)
         requires
             0 < frame_size,
-            tiers.len() <= MAX_TIERS,
-            forall|i: int| 0 <= i < tiers.len() ==> (#[trigger] tiers[i]).id.0 as usize == i,
+            Self::valid_tier_descriptors(tiers@),
             max_leases <= u32::MAX,
             1 <= version_seq_start <= version_seq_limit <= MAX_VERSION_SEQ + 1,
             ver_inst.id() == cluster_version_instance_id(),
@@ -757,8 +840,7 @@ impl CacheCore {
     ) -> (core: Self)
         requires
             0 < frame_size,
-            tiers.len() <= MAX_TIERS,
-            forall|i: int| 0 <= i < tiers.len() ==> (#[trigger] tiers[i]).id.0 as usize == i,
+            Self::valid_tier_descriptors(tiers@),
             max_leases <= u32::MAX,
             1 <= version_seq_start <= version_seq_limit <= MAX_VERSION_SEQ + 1,
             num_buckets > 0,
@@ -1234,13 +1316,111 @@ impl CacheCore {
                 },
             },
     {
+        self.register_tier_slab_with_reserved(tier, 0, slots, num_frames, Tracked(tokens))
+    }
+
+    pub fn register_tier_slab_with_reserved(
+        &mut self,
+        tier: TierId,
+        reserved_prefix_blocks: u32,
+        slots: Ghost<Seq<SlotRef>>,
+        num_frames: u32,
+        Tracked(tokens): Tracked<Map<usize, SlotToken>>,
+    ) -> (r: Result<FrameId, CoreError>)
+        requires
+            old(self).well_formed(),
+            slots@.len() == num_frames,
+            slab_slots_ready(
+                tokens,
+                slots@,
+                0,
+                num_frames as usize,
+                old(self).instance_id(),
+                old(self).node(),
+                if tier.valid(old(self).tiers_spec().len()) {
+                    Some(old(self).frames_spec().tier_frame_size(tier))
+                } else {
+                    None
+                },
+            ),
+            forall|i: int, j: int|
+                0 <= i < j < num_frames ==> (#[trigger] slots@[i]).loc != (
+                #[trigger] slots@[j]).loc,
+            forall|i: nat, j: int|
+                i < old(self).frames_spec().metas_spec().len() && 0 <= j < num_frames ==> (
+                #[trigger] old(self).frames_spec().ghosts_spec()@[i].slot).loc != (
+                #[trigger] slots@[j]).loc,
+        ensures
+            final(self).well_formed(),
+            final(self).node_id_spec() == old(self).node_id_spec(),
+            final(self).tiers_spec() == old(self).tiers_spec(),
+            final(self).frames_spec().frame_size_spec() == old(
+                self,
+            ).frames_spec().frame_size_spec(),
+            final(self).frames_spec().tier_frame_sizes_spec() == old(
+                self,
+            ).frames_spec().tier_frame_sizes_spec(),
+            final(self).timelines_spec() == old(self).timelines_spec(),
+            final(self).catalog_spec() == old(self).catalog_spec(),
+            final(self).ledger_spec() == old(self).ledger_spec(),
+            final(self).version_seq_start_spec() == old(self).version_seq_start_spec(),
+            final(self).next_version_seq_spec() == old(self).next_version_seq_spec(),
+            final(self).version_seq_limit_spec() == old(self).version_seq_limit_spec(),
+            final(self).active_leases_spec() == old(self).active_leases_spec(),
+            final(self).free_lease_slots_spec() == old(self).free_lease_slots_spec(),
+            final(self).lease_generation_spec() == old(self).lease_generation_spec(),
+            final(self).spec_spec() == old(self).spec_spec(),
+            final(self).version_registry_spec() == old(self).version_registry_spec(),
+            r.is_ok() == (tier.valid(old(self).tiers_spec().len()) && num_frames > 0
+                && reserved_prefix_blocks < num_frames && old(self).frames_spec().metas_spec().len()
+                + num_frames <= u32::MAX),
+            match r {
+                Err(_) => *final(self) == *old(self),
+                Ok(first) => {
+                    &&& tier.valid(old(self).tiers_spec().len())
+                    &&& num_frames > 0
+                    &&& reserved_prefix_blocks < num_frames
+                    &&& first.0 == old(self).frames_spec().metas_spec().len()
+                    &&& final(self).frames_spec().metas_spec().len() == old(
+                        self,
+                    ).frames_spec().metas_spec().len() + num_frames
+                    &&& final(self).frames_spec().ready_queue_spec()[tier.index() as int].len()
+                        == old(self).frames_spec().ready_queue_spec()[tier.index() as int].len() + (
+                    num_frames - reserved_prefix_blocks)
+                    &&& forall|j: nat|
+                        j < old(self).frames_spec().metas_spec().len()
+                            ==> #[trigger] final(self).frames_spec().ghosts_spec()@[j] == old(
+                            self,
+                        ).frames_spec().ghosts_spec()@[j]
+                            && final(self).frames_spec().metas_spec()[j as int] == old(
+                            self,
+                        ).frames_spec().metas_spec()[j as int]
+                    &&& forall|j: int|
+                        0 <= j < num_frames ==> {
+                            (#[trigger] final(self).frames_spec().frame(
+                                FrameId((first.0 + j) as u32),
+                            )).tier == tier && final(self).frames_spec().frame(
+                                FrameId((first.0 + j) as u32),
+                            ).slot == slots@[j] && final(self).frames_spec().meta(
+                                FrameId((first.0 + j) as u32),
+                            ).state == STATE_EMPTY && final(self).frames_spec().meta(
+                                FrameId((first.0 + j) as u32),
+                            ).queued() == (j >= reserved_prefix_blocks)
+                                && final(self).frames_spec().meta(
+                                FrameId((first.0 + j) as u32),
+                            ).reserved() == (j < reserved_prefix_blocks)
+                        }
+                },
+            },
+    {
         if tier.as_index() >= self.tiers.len() {
             return Err(CoreError::UnsupportedTier);
         }
-        if num_frames == 0 {
+        if num_frames == 0 || reserved_prefix_blocks >= num_frames {
             return Err(CoreError::InvalidArgument);
         }
         let count = num_frames as usize;
+        let reserved = reserved_prefix_blocks as usize;
         if count > (u32::MAX as usize) - self.frames.metas.len() {
             return Err(CoreError::CapacityExhausted);
         }
@@ -1251,6 +1431,7 @@ impl CacheCore {
             slots,
             Tracked(tokens),
             count,
+            reserved,
             &self.timelines,
             Tracked(self.ledger.borrow()),
             Ghost(node),
@@ -1263,9 +1444,375 @@ impl CacheCore {
             ).frames.metas[j as int] by {
                 assert(self.frames.ghosts_spec()@[j] == old(self).frames.ghosts_spec()@[j]);
             }
-            self.preserve_after_slab_append(*old(self), tier, first, slots@, num_frames);
+            self.preserve_after_slab_append(
+                *old(self),
+                tier,
+                first,
+                slots@,
+                num_frames,
+                reserved_prefix_blocks,
+            );
         }
         Ok(FrameId(first))
+    }
+
+    pub open spec fn tier_registration_allowed(
+        &self,
+        desc: TierDescriptor,
+        tier_frame_size: usize,
+        reserved_prefix_blocks: u32,
+        num_frames: u32,
+    ) -> bool {
+        &&& self.tiers_spec().len() < MAX_TIERS
+        &&& num_frames > 0
+        &&& reserved_prefix_blocks < num_frames
+        &&& (desc.local_slot as usize) < MAX_ARENA_SLOTS
+        &&& self.frames_spec().metas_spec().len() + num_frames <= u32::MAX
+        &&& forall|i: int|
+            0 <= i < self.tiers_spec().len() ==> (#[trigger]
+                self.tiers_spec()[i].arena,
+                self.tiers_spec()[i].local_slot,
+            ) != (desc.arena, desc.local_slot) && (self.tiers_spec()[i].arena == desc.arena
+                ==> self.frames_spec().tier_frame_sizes_spec()[i] == tier_frame_size)
+    }
+
+    /// Dynamically register a new storage tier with an explicit per-tier frame size,
+    /// optional reserved prefix block count, and initial slab.
+    pub fn register_tier_with_reserved(
+        &mut self,
+        desc: TierDescriptor,
+        tier_frame_size: usize,
+        reserved_prefix_blocks: u32,
+        slots: Ghost<Seq<SlotRef>>,
+        num_frames: u32,
+        Tracked(tokens): Tracked<Map<usize, SlotToken>>,
+    ) -> (r: Result<(TierId, FrameId), CoreError>)
+        requires
+            old(self).well_formed(),
+            0 < tier_frame_size,
+            slots@.len() == num_frames,
+            slab_slots_ready(
+                tokens,
+                slots@,
+                0,
+                num_frames as usize,
+                old(self).instance_id(),
+                old(self).node(),
+                Some(tier_frame_size),
+            ),
+            forall|i: int, j: int|
+                0 <= i < j < num_frames ==> (#[trigger] slots@[i]).loc != (
+                #[trigger] slots@[j]).loc,
+            forall|i: nat, j: int|
+                i < old(self).frames_spec().metas_spec().len() && 0 <= j < num_frames ==> (
+                #[trigger] old(self).frames_spec().ghosts_spec()@[i].slot).loc != (
+                #[trigger] slots@[j]).loc,
+        ensures
+            final(self).well_formed(),
+            final(self).node_id_spec() == old(self).node_id_spec(),
+            final(self).timelines_spec() == old(self).timelines_spec(),
+            final(self).ledger_spec() == old(self).ledger_spec(),
+            final(self).version_seq_start_spec() == old(self).version_seq_start_spec(),
+            final(self).next_version_seq_spec() == old(self).next_version_seq_spec(),
+            final(self).version_seq_limit_spec() == old(self).version_seq_limit_spec(),
+            final(self).active_leases_spec() == old(self).active_leases_spec(),
+            final(self).free_lease_slots_spec() == old(self).free_lease_slots_spec(),
+            final(self).lease_generation_spec() == old(self).lease_generation_spec(),
+            final(self).version_registry_spec() == old(self).version_registry_spec(),
+            final(self).catalog_spec().view() == old(self).catalog_spec().view(),
+            final(self).frames_spec().versions_spec() == old(self).frames_spec().versions_spec(),
+            final(self).frames_spec().frame_size_spec() == old(
+                self,
+            ).frames_spec().frame_size_spec(),
+            r.is_ok() == old(self).tier_registration_allowed(
+                desc,
+                tier_frame_size,
+                reserved_prefix_blocks,
+                num_frames,
+            ),
+            match r {
+                Err(_) => *final(self) == *old(self),
+                Ok((tier, first)) => {
+                    &&& old(self).tier_registration_allowed(
+                        desc,
+                        tier_frame_size,
+                        reserved_prefix_blocks,
+                        num_frames,
+                    )
+                    &&& tier == TierId(old(self).tiers_spec().len() as u16)
+                    &&& final(self).tiers_spec()@ == old(self).tiers_spec()@.push(
+                        TierDescriptor { id: tier, ..desc },
+                    )
+                    &&& final(self).tiers_spec().len() == old(self).tiers_spec().len() + 1
+                    &&& final(self).tiers_spec()[tier.index() as int] == (TierDescriptor {
+                        id: tier,
+                        ..desc
+                    })
+                    &&& final(self).frames_spec().tier_frame_sizes_spec()@ == old(
+                        self,
+                    ).frames_spec().tier_frame_sizes_spec()@.push(tier_frame_size)
+                    &&& final(self).spec_spec()@ == (ServiceSpec {
+                        arena_frame_sizes: old(self).spec_spec()@.arena_frame_sizes.insert(
+                            desc.arena,
+                            tier_frame_size,
+                        ),
+                        ..old(self).spec_spec()@
+                    })
+                    &&& first.0 == old(self).frames_spec().metas_spec().len()
+                    &&& final(self).frames_spec().metas_spec().len() == old(
+                        self,
+                    ).frames_spec().metas_spec().len() + num_frames
+                    &&& final(self).frames_spec().ready_queue_spec()[tier.index() as int].len()
+                        == num_frames - reserved_prefix_blocks
+                    &&& forall|j: nat|
+                        j < old(self).frames_spec().metas_spec().len()
+                            ==> #[trigger] final(self).frames_spec().ghosts_spec()@[j] == old(
+                            self,
+                        ).frames_spec().ghosts_spec()@[j]
+                            && final(self).frames_spec().metas_spec()[j as int] == old(
+                            self,
+                        ).frames_spec().metas_spec()[j as int]
+                    &&& forall|j: int|
+                        0 <= j < num_frames ==> {
+                            (#[trigger] final(self).frames_spec().frame(
+                                FrameId((first.0 + j) as u32),
+                            )).tier == tier && final(self).frames_spec().frame(
+                                FrameId((first.0 + j) as u32),
+                            ).slot == slots@[j] && final(self).frames_spec().meta(
+                                FrameId((first.0 + j) as u32),
+                            ).state == STATE_EMPTY && final(self).frames_spec().meta(
+                                FrameId((first.0 + j) as u32),
+                            ).queued() == (j >= reserved_prefix_blocks)
+                                && final(self).frames_spec().meta(
+                                FrameId((first.0 + j) as u32),
+                            ).reserved() == (j < reserved_prefix_blocks)
+                        }
+                },
+            },
+    {
+        if self.tiers.len() >= MAX_TIERS {
+            return Err(CoreError::CapacityExhausted);
+        }
+        if num_frames == 0 || reserved_prefix_blocks >= num_frames || (desc.local_slot as usize)
+            >= MAX_ARENA_SLOTS {
+            return Err(CoreError::InvalidArgument);
+        }
+        let mut i: usize = 0;
+        while i < self.tiers.len()
+            invariant
+                self.well_formed(),
+                i <= self.tiers.len(),
+                forall|j: int|
+                    0 <= j < i ==> (#[trigger] self.tiers[j].arena, self.tiers[j].local_slot) != (
+                        desc.arena,
+                        desc.local_slot,
+                    ) && (self.tiers[j].arena == desc.arena ==> self.frames.tier_frame_sizes[j]
+                        == tier_frame_size),
+            decreases self.tiers.len() - i,
+        {
+            if self.tiers[i].arena.0 == desc.arena.0 {
+                if self.tiers[i].local_slot == desc.local_slot {
+                    return Err(CoreError::WouldConflict);
+                }
+                if self.frames.tier_frame_sizes[i] != tier_frame_size {
+                    return Err(CoreError::InvalidArgument);
+                }
+            }
+            i += 1;
+        }
+        let count = num_frames as usize;
+        if count > (u32::MAX as usize) - self.frames.metas.len() {
+            return Err(CoreError::CapacityExhausted);
+        }
+        let ghost v = self.kernel_view();
+        let tier = self.frames.add_tier_with_size(tier_frame_size, Ghost(v));
+        self.catalog.add_tier(desc.arena, desc.local_slot);
+        let mut stored = desc;
+        stored.id = tier;
+        self.tiers.push(stored);
+        proof {
+            self.spec = Ghost(Self::service(&self.frames, &self.catalog));
+            assert forall|k: ScopedKey, s: int| 0 <= s < MAX_ARENA_SLOTS implies (
+            #[trigger] self.catalog.slot(k, s) matches Some(f) ==> {
+                &&& f.0 < self.frames.metas.len()
+                &&& self.frames.meta(f).state == STATE_PUBLISHED
+                &&& self.frames.frame(f).tier.valid(self.catalog.num_tiers())
+                &&& self.catalog.tier_slot_spec(self.frames.frame(f).tier.index() as int) == (
+                    k.arena,
+                    s as u8,
+                )
+                &&& self.frames.frame(f).bound_key == Some(k.key)
+                &&& self.frames.frame(f).bound_version == Some(
+                    self.catalog.view()[k].version_spec(),
+                )
+            }) by {
+                if let Some(f) = self.catalog.slot(k, s) {
+                    assert(old(self).catalog.slot(k, s) == Some(f));
+                    assert(old(self).frames.frame(f).tier.valid(old(self).catalog.num_tiers()));
+                }
+            }
+            assert forall|f: FrameId|
+                f.0 < self.frames.metas.len() && (#[trigger] self.frames.meta(f)).state
+                    == STATE_PUBLISHED implies {
+                let g = self.frames.frame(f);
+                &&& g.bound_key.is_some()
+                &&& g.tier.valid(self.catalog.num_tiers())
+                &&& {
+                    let (a2, ls2) = self.catalog.tier_slot_spec(g.tier.index() as int);
+                    self.catalog.slot(ScopedKey::new(a2, g.bound_key.unwrap()), ls2 as int) == Some(
+                        f,
+                    )
+                }
+            } by {
+                assert(old(self).frames.meta(f).state == STATE_PUBLISHED);
+            }
+            assert forall|k| self.catalog.view().contains_key(k) implies exists|s: int|
+                0 <= s < MAX_ARENA_SLOTS && #[trigger] self.catalog.slot(k, s).is_some() by {
+                let s = choose|s: int|
+                    0 <= s < MAX_ARENA_SLOTS && #[trigger] old(self).catalog.slot(k, s).is_some();
+                assert(self.catalog.slot(k, s).is_some());
+            }
+            assert(self.catalog.well_formed(&self.frames));
+            assert(self.tiers_valid());
+            assert(stored == (TierDescriptor { id: tier, ..desc }));
+            assert forall|f: FrameId|
+                f.0 < self.frames.metas.len() && (#[trigger] self.frames.meta(f)).state
+                    == STATE_PUBLISHED implies {
+                let g = self.frames.frame(f);
+                g.cert matches Some(cert) && {
+                    &&& replica_valid(self.ledger@, self.node(), cert)
+                    &&& event_succeeded(self.ledger@, self.node(), cert.writer)
+                    &&& self.ledger@.citations(self.node()).contains(cert.writer)
+                    &&& g.bound_version matches Some(ver)
+                    &&& self.frames.versions_spec()@.contains_key(ver)
+                    &&& self.frames.versions_spec()@[ver] == cert.bytes
+                }
+            } by {
+                assert(old(self).frames.meta(f).state == STATE_PUBLISHED);
+            }
+            assert(self.version_range_valid());
+            assert(self.leases_valid());
+            assert(self.spec@.arena_frame_sizes =~= old(self).spec@.arena_frame_sizes.insert(
+                desc.arena,
+                tier_frame_size,
+            )) by {
+                broadcast use {
+                    vstd::prelude::Set::lemma_map_by_contains,
+                    vstd::prelude::Seq::to_set_ensures,
+                };
+
+                assert forall|a: ArenaId| #[trigger]
+                    self.spec@.arena_frame_sizes.contains_key(a) == old(
+                        self,
+                    ).spec@.arena_frame_sizes.insert(desc.arena, tier_frame_size).contains_key(
+                        a,
+                    ) by {
+                    if a != desc.arena {
+                        if self.spec@.arena_frame_sizes.contains_key(a) {
+                            let s = Seq::new(
+                                self.frames.num_tiers_spec() as nat,
+                                |t: int| self.catalog.tier_slot_spec(t).0,
+                            );
+                            assert(s.contains(a));
+                            let idx = choose|idx: int| 0 <= idx < s.len() && s[idx] == a;
+                            assert(self.catalog.tier_slot_spec(idx).0 == a);
+                            assert(idx != old(self).tiers.len() as int);
+                            let t = choose|t: int|
+                                0 <= t < self.frames.num_tiers_spec()
+                                    && #[trigger] self.catalog.tier_slot_spec(t).0 == a;
+                            assert(t < old(self).frames.num_tiers_spec());
+                            let os = Seq::new(
+                                old(self).frames.num_tiers_spec() as nat,
+                                |t: int| old(self).catalog.tier_slot_spec(t).0,
+                            );
+                            assert(os[t] == a);
+                            assert(os.contains(a));
+                        } else if old(self).spec@.arena_frame_sizes.contains_key(a) {
+                            let os = Seq::new(
+                                old(self).frames.num_tiers_spec() as nat,
+                                |t: int| old(self).catalog.tier_slot_spec(t).0,
+                            );
+                            assert(os.contains(a));
+                            let idx = choose|idx: int| 0 <= idx < os.len() && os[idx] == a;
+                            let s = Seq::new(
+                                self.frames.num_tiers_spec() as nat,
+                                |t: int| self.catalog.tier_slot_spec(t).0,
+                            );
+                            assert(s[idx] == a);
+                            assert(s.contains(a));
+                        }
+                    } else {
+                        let s = Seq::new(
+                            self.frames.num_tiers_spec() as nat,
+                            |t: int| self.catalog.tier_slot_spec(t).0,
+                        );
+                        assert(s[tier.index() as int] == desc.arena);
+                        assert(s.contains(desc.arena));
+                    }
+                }
+                assert forall|a: ArenaId| #[trigger]
+                    self.spec@.arena_frame_sizes.contains_key(
+                        a,
+                    ) implies self.spec@.arena_frame_sizes[a] == old(
+                    self,
+                ).spec@.arena_frame_sizes.insert(desc.arena, tier_frame_size)[a] by {
+                    let s = Seq::new(
+                        self.frames.num_tiers_spec() as nat,
+                        |t: int| self.catalog.tier_slot_spec(t).0,
+                    );
+                    assert(s.contains(a));
+                    let idx = choose|idx: int| 0 <= idx < s.len() && s[idx] == a;
+                    assert(self.catalog.tier_slot_spec(idx).0 == a);
+                    let t = choose|t: int|
+                        0 <= t < self.frames.num_tiers_spec()
+                            && #[trigger] self.catalog.tier_slot_spec(t).0 == a;
+                    if a == desc.arena {
+                        assert(self.frames.tier_frame_sizes_spec()[t] == tier_frame_size) by {
+                            if t < old(self).tiers.len() {
+                                assert(self.tiers[t].arena == desc.arena);
+                            }
+                        }
+                    } else {
+                        assert(t != old(self).tiers.len() as int);
+                        let os = Seq::new(
+                            old(self).frames.num_tiers_spec() as nat,
+                            |t: int| old(self).catalog.tier_slot_spec(t).0,
+                        );
+                        assert(os[t] == a);
+                        assert(os.contains(a));
+                        let t0 = choose|t0: int|
+                            0 <= t0 < old(self).frames.num_tiers_spec() && #[trigger] old(
+                                self,
+                            ).catalog.tier_slot_spec(t0).0 == a;
+                        assert(self.tiers[t].arena == a);
+                        assert(old(self).tiers[t0].arena == a);
+                    }
+                }
+            }
+            assert(self.spec@.catalog =~= old(self).spec@.catalog);
+            assert(self.spec@.versions == old(self).spec@.versions);
+            assert(self.spec@.frame_size == old(self).spec@.frame_size);
+            Self::lemma_service_well_formed(&self.frames, &self.catalog, self.kernel_view());
+            assert(self.well_formed());
+        }
+        let first = self.register_tier_slab_with_reserved(
+            tier,
+            reserved_prefix_blocks,
+            slots,
+            num_frames,
+            Tracked(tokens),
+        ).unwrap();
+        proof {
+            assert forall|j: nat| j < old(self).frames.metas.len() implies {
+                &&& (#[trigger] self.frames.ghosts_spec()@[j]) == old(self).frames.ghosts_spec()@[j]
+                &&& self.frames.metas[j as int] == old(self).frames.metas[j as int]
+            } by {
+                assert(self.frames_spec().ghosts_spec()@[j] == old(
+                    self,
+                ).frames_spec().ghosts_spec()@[j]);
+            }
+        }
+        Ok((tier, first))
     }
 
     /// Dynamically register a new storage tier with an explicit per-tier frame size and initial slab.
@@ -1308,20 +1855,21 @@ impl CacheCore {
             final(self).active_leases_spec() == old(self).active_leases_spec(),
             final(self).free_lease_slots_spec() == old(self).free_lease_slots_spec(),
             final(self).lease_generation_spec() == old(self).lease_generation_spec(),
-            final(self).spec_spec() == old(self).spec_spec(),
             final(self).version_registry_spec() == old(self).version_registry_spec(),
+            final(self).catalog_spec().view() == old(self).catalog_spec().view(),
+            final(self).frames_spec().versions_spec() == old(self).frames_spec().versions_spec(),
             final(self).frames_spec().frame_size_spec() == old(
                 self,
             ).frames_spec().frame_size_spec(),
-            r.is_ok() == (old(self).tiers_spec().len() < MAX_TIERS && num_frames > 0 && old(
-                self,
-            ).frames_spec().metas_spec().len() + num_frames <= u32::MAX),
+            r.is_ok() == old(self).tier_registration_allowed(desc, tier_frame_size, 0, num_frames),
             match r {
                 Err(_) => *final(self) == *old(self),
                 Ok((tier, first)) => {
-                    &&& old(self).tiers_spec().len() < MAX_TIERS
-                    &&& num_frames > 0
+                    &&& old(self).tier_registration_allowed(desc, tier_frame_size, 0, num_frames)
                     &&& tier == TierId(old(self).tiers_spec().len() as u16)
+                    &&& final(self).tiers_spec()@ == old(self).tiers_spec()@.push(
+                        TierDescriptor { id: tier, ..desc },
+                    )
                     &&& final(self).tiers_spec().len() == old(self).tiers_spec().len() + 1
                     &&& final(self).tiers_spec()[tier.index() as int] == (TierDescriptor {
                         id: tier,
@@ -1330,6 +1878,13 @@ impl CacheCore {
                     &&& final(self).frames_spec().tier_frame_sizes_spec()@ == old(
                         self,
                     ).frames_spec().tier_frame_sizes_spec()@.push(tier_frame_size)
+                    &&& final(self).spec_spec()@ == (ServiceSpec {
+                        arena_frame_sizes: old(self).spec_spec()@.arena_frame_sizes.insert(
+                            desc.arena,
+                            tier_frame_size,
+                        ),
+                        ..old(self).spec_spec()@
+                    })
                     &&& first.0 == old(self).frames_spec().metas_spec().len()
                     &&& final(self).frames_spec().metas_spec().len() == old(
                         self,
@@ -1359,99 +1914,14 @@ impl CacheCore {
                 },
             },
     {
-        if self.tiers.len() >= MAX_TIERS {
-            return Err(CoreError::CapacityExhausted);
-        }
-        if num_frames == 0 {
-            return Err(CoreError::InvalidArgument);
-        }
-        let count = num_frames as usize;
-        if count > (u32::MAX as usize) - self.frames.metas.len() {
-            return Err(CoreError::CapacityExhausted);
-        }
-        let ghost v = self.kernel_view();
-        let tier = self.frames.add_tier_with_size(tier_frame_size, Ghost(v));
-        self.catalog.add_tier();
-        let mut stored = desc;
-        stored.id = tier;
-        self.tiers.push(stored);
-        proof {
-            assert forall|k: ObjectKey, t: int| 0 <= t < self.catalog.num_tiers() implies (
-            #[trigger] self.catalog.slot(k, t) matches Some(f) ==> {
-                &&& f.0 < self.frames.metas.len()
-                &&& self.frames.meta(f).state == STATE_PUBLISHED
-                &&& self.frames.frame(f).tier.index() == t
-                &&& self.frames.frame(f).bound_key == Some(k)
-                &&& self.frames.frame(f).bound_version == Some(self.catalog.view()[k].version)
-            }) by {
-                if t == old(self).catalog.num_tiers() {
-                    assert(old(self).catalog.slot(k, t).is_none());
-                } else {
-                    assert(self.catalog.slot(k, t) == old(self).catalog.slot(k, t));
-                }
-            }
-            assert forall|k: ObjectKey, t: int| self.catalog.num_tiers() <= t < MAX_TIERS implies (
-            #[trigger] self.catalog.slot(k, t)).is_none() by {
-                assert(old(self).catalog.slot(k, t).is_none());
-            }
-            assert forall|f: FrameId|
-                f.0 < self.frames.metas.len() && (#[trigger] self.frames.meta(f)).state
-                    == STATE_PUBLISHED implies {
-                let g = self.frames.frame(f);
-                &&& g.bound_key.is_some()
-                &&& g.tier.valid(self.catalog.num_tiers())
-                &&& self.catalog.slot(g.bound_key.unwrap(), g.tier.index() as int) == Some(f)
-            } by {
-                assert(old(self).frames.meta(f).state == STATE_PUBLISHED);
-            }
-            assert forall|k| self.catalog.view().contains_key(k) implies exists|t: int|
-                0 <= t < self.catalog.num_tiers() && #[trigger] self.catalog.slot(
-                    k,
-                    t,
-                ).is_some() by {
-                let t = choose|t: int|
-                    0 <= t < old(self).catalog.num_tiers() && #[trigger] old(self).catalog.slot(
-                        k,
-                        t,
-                    ).is_some();
-                assert(self.catalog.slot(k, t).is_some());
-            }
-            assert(self.catalog.well_formed(&self.frames));
-            assert(self.tiers_valid());
-            assert(stored == (TierDescriptor { id: tier, ..desc }));
-            assert forall|f: FrameId|
-                f.0 < self.frames.metas.len() && (#[trigger] self.frames.meta(f)).state
-                    == STATE_PUBLISHED implies {
-                let g = self.frames.frame(f);
-                g.cert matches Some(cert) && {
-                    &&& replica_valid(self.ledger@, self.node(), cert)
-                    &&& event_succeeded(self.ledger@, self.node(), cert.writer)
-                    &&& self.ledger@.citations(self.node()).contains(cert.writer)
-                    &&& g.bound_version matches Some(ver)
-                    &&& self.frames.versions_spec()@.contains_key(ver)
-                    &&& self.frames.versions_spec()@[ver] == cert.bytes
-                }
-            } by {
-                assert(old(self).frames.meta(f).state == STATE_PUBLISHED);
-            }
-            assert(self.version_range_valid());
-            assert(self.leases_valid());
-            assert(Self::service(&self.frames, &self.catalog) == old(self).spec@);
-            assert(self.well_formed());
-        }
-        let first = self.register_tier_slab(tier, slots, num_frames, Tracked(tokens)).unwrap();
-        proof {
-            assert forall|j: nat| j < old(self).frames.metas.len() implies {
-                &&& (#[trigger] self.frames.ghosts_spec()@[j]) == old(self).frames.ghosts_spec()@[j]
-                &&& self.frames.metas[j as int] == old(self).frames.metas[j as int]
-            } by {
-                assert(self.frames_spec().ghosts_spec()@[j] == old(
-                    self,
-                ).frames_spec().ghosts_spec()@[j]);
-            }
-        }
-
-        Ok((tier, first))
+        self.register_tier_with_reserved(
+            desc,
+            tier_frame_size,
+            0,
+            slots,
+            num_frames,
+            Tracked(tokens),
+        )
     }
 
     /// Dynamically register a new storage tier using the node default `frame_size`.
@@ -1492,20 +1962,31 @@ impl CacheCore {
             final(self).active_leases_spec() == old(self).active_leases_spec(),
             final(self).free_lease_slots_spec() == old(self).free_lease_slots_spec(),
             final(self).lease_generation_spec() == old(self).lease_generation_spec(),
-            final(self).spec_spec() == old(self).spec_spec(),
             final(self).version_registry_spec() == old(self).version_registry_spec(),
+            final(self).catalog_spec().view() == old(self).catalog_spec().view(),
+            final(self).frames_spec().versions_spec() == old(self).frames_spec().versions_spec(),
             final(self).frames_spec().frame_size_spec() == old(
                 self,
             ).frames_spec().frame_size_spec(),
-            r.is_ok() == (old(self).tiers_spec().len() < MAX_TIERS && num_frames > 0 && old(
-                self,
-            ).frames_spec().metas_spec().len() + num_frames <= u32::MAX),
+            r.is_ok() == old(self).tier_registration_allowed(
+                desc,
+                old(self).frames_spec().frame_size_spec(),
+                0,
+                num_frames,
+            ),
             match r {
                 Err(_) => *final(self) == *old(self),
                 Ok((tier, first)) => {
-                    &&& old(self).tiers_spec().len() < MAX_TIERS
-                    &&& num_frames > 0
+                    &&& old(self).tier_registration_allowed(
+                        desc,
+                        old(self).frames_spec().frame_size_spec(),
+                        0,
+                        num_frames,
+                    )
                     &&& tier == TierId(old(self).tiers_spec().len() as u16)
+                    &&& final(self).tiers_spec()@ == old(self).tiers_spec()@.push(
+                        TierDescriptor { id: tier, ..desc },
+                    )
                     &&& final(self).tiers_spec().len() == old(self).tiers_spec().len() + 1
                     &&& final(self).tiers_spec()[tier.index() as int] == (TierDescriptor {
                         id: tier,
@@ -1516,6 +1997,13 @@ impl CacheCore {
                     ).frames_spec().tier_frame_sizes_spec()@.push(
                         old(self).frames_spec().frame_size_spec(),
                     )
+                    &&& final(self).spec_spec()@ == (ServiceSpec {
+                        arena_frame_sizes: old(self).spec_spec()@.arena_frame_sizes.insert(
+                            desc.arena,
+                            old(self).frames_spec().frame_size_spec(),
+                        ),
+                        ..old(self).spec_spec()@
+                    })
                     &&& first.0 == old(self).frames_spec().metas_spec().len()
                     &&& final(self).frames_spec().metas_spec().len() == old(
                         self,
@@ -1594,6 +2082,7 @@ impl CacheCore {
         first: u32,
         slots: Seq<SlotRef>,
         num_frames: u32,
+        reserved_prefix_blocks: u32,
     )
         requires
             before.well_formed(),
@@ -1610,6 +2099,8 @@ impl CacheCore {
             self.lease_generation == before.lease_generation,
             self.spec == before.spec,
             self.version_registry == before.version_registry,
+            self.version_registry_enabled == before.version_registry_enabled,
+            reserved_prefix_blocks < num_frames,
             first == before.frames.metas.len(),
             self.frames.well_formed(
                 self.instance_id(),
@@ -1630,7 +2121,9 @@ impl CacheCore {
                 before.frames.metas.len() <= j < self.frames.metas.len() ==> (
                 #[trigger] self.frames.ghosts_spec()@[j]).tier == tier
                     && self.frames.metas[j as int].state == STATE_EMPTY
-                    && self.frames.metas[j as int].queued(),
+                    && self.frames.metas[j as int].queued() == (j >= before.frames.metas.len()
+                    + reserved_prefix_blocks) && self.frames.metas[j as int].reserved() == (j
+                    < before.frames.metas.len() + reserved_prefix_blocks),
             forall|j: int|
                 0 <= j < num_frames ==> (#[trigger] self.frames.ghosts_spec()@[(
                 before.frames.metas.len() + j) as nat]).slot == slots[j],
@@ -1641,18 +2134,25 @@ impl CacheCore {
                     (#[trigger] self.frames.frame(FrameId((first + j) as u32))).tier == tier
                         && self.frames.frame(FrameId((first + j) as u32)).slot == slots[j]
                         && self.frames.meta(FrameId((first + j) as u32)).state == STATE_EMPTY
-                        && self.frames.meta(FrameId((first + j) as u32)).queued()
+                        && self.frames.meta(FrameId((first + j) as u32)).queued() == (j
+                        >= reserved_prefix_blocks) && self.frames.meta(
+                        FrameId((first + j) as u32),
+                    ).reserved() == (j < reserved_prefix_blocks)
                 },
     {
-        assert forall|k: ObjectKey, t: int| 0 <= t < self.catalog.num_tiers() implies (
-        #[trigger] self.catalog.slot(k, t) matches Some(f) ==> {
+        assert forall|k: ScopedKey, s: int| 0 <= s < MAX_ARENA_SLOTS implies (
+        #[trigger] self.catalog.slot(k, s) matches Some(f) ==> {
             &&& f.0 < self.frames.metas.len()
             &&& self.frames.meta(f).state == STATE_PUBLISHED
-            &&& self.frames.frame(f).tier.index() == t
-            &&& self.frames.frame(f).bound_key == Some(k)
-            &&& self.frames.frame(f).bound_version == Some(self.catalog.view()[k].version)
+            &&& self.frames.frame(f).tier.valid(self.catalog.num_tiers())
+            &&& self.catalog.tier_slot_spec(self.frames.frame(f).tier.index() as int) == (
+                k.arena,
+                s as u8,
+            )
+            &&& self.frames.frame(f).bound_key == Some(k.key)
+            &&& self.frames.frame(f).bound_version == Some(self.catalog.view()[k].version_spec())
         }) by {
-            if let Some(f) = self.catalog.slot(k, t) {
+            if let Some(f) = self.catalog.slot(k, s) {
                 assert(f.0 < before.frames.metas.len());
                 assert(self.frames.ghosts_spec()@[f.0 as nat]
                     == before.frames.ghosts_spec()@[f.0 as nat]);
@@ -1665,7 +2165,10 @@ impl CacheCore {
             let g = self.frames.frame(f);
             &&& g.bound_key.is_some()
             &&& g.tier.valid(self.catalog.num_tiers())
-            &&& self.catalog.slot(g.bound_key.unwrap(), g.tier.index() as int) == Some(f)
+            &&& {
+                let (a2, ls2) = self.catalog.tier_slot_spec(g.tier.index() as int);
+                self.catalog.slot(ScopedKey::new(a2, g.bound_key.unwrap()), ls2 as int) == Some(f)
+            }
         } by {
             assert(f.0 < before.frames.metas.len()) by {
                 if f.0 >= before.frames.metas.len() {
@@ -1704,14 +2207,16 @@ impl CacheCore {
             (#[trigger] self.frames.frame(FrameId((first + j) as u32))).tier == tier
                 && self.frames.frame(FrameId((first + j) as u32)).slot == slots[j]
                 && self.frames.meta(FrameId((first + j) as u32)).state == STATE_EMPTY
-                && self.frames.meta(FrameId((first + j) as u32)).queued()
+                && self.frames.meta(FrameId((first + j) as u32)).queued() == (j
+                >= reserved_prefix_blocks) && self.frames.meta(
+                FrameId((first + j) as u32),
+            ).reserved() == (j < reserved_prefix_blocks)
         } by {
             let idx = (before.frames.metas.len() + j) as nat;
             assert(idx == (first + j) as nat);
             assert(self.frames.ghosts_spec()@[idx].slot == slots[j]);
             assert(self.frames.ghosts_spec()@[idx].tier == tier);
             assert(self.frames.metas[idx as int].state == STATE_EMPTY);
-            assert(self.frames.metas[idx as int].queued());
         }
         assert forall|s: int|
             0 <= s < self.active_leases.len() implies match #[trigger] self.active_leases[s] {

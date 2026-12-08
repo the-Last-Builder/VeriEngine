@@ -11,7 +11,7 @@ use makos_step::{
     ProgramKind, ProvenanceKind, ScalarExpr, StepBuilder, StepGraph, WeightBind,
 };
 
-use makos_pool::recommended_frame_size;
+use makos_pool::{recommended_frame_size, recommended_per_seq_frame_size};
 
 use crate::config::ToyModelConfig;
 use crate::state::{KV_STATE_NAME, REC_STATE_NAME, toy_state_specs, toy_step_state_decls};
@@ -90,6 +90,12 @@ pub fn build_toy_step_graph(cfg: &ToyModelConfig, kernels: &ToyKernelBundle) -> 
         .map(|sz| sz as u64)
         .unwrap_or_else(|_| (tpp * 2 * d * 4).next_multiple_of(4096));
     let page_stride_elems = page_stride_bytes / 4;
+    let slot_stride_bytes = recommended_per_seq_frame_size(&specs)
+        .ok()
+        .flatten()
+        .map(|sz| sz as u64)
+        .unwrap_or_else(|| (d * 4).next_multiple_of(4096));
+    let slot_stride_elems = slot_stride_bytes / 4;
     let inv_sqrt_d = 1.0f32 / (cfg.hidden_size as f32).sqrt();
 
     let mut builder = StepBuilder::new()
@@ -827,6 +833,7 @@ pub fn build_toy_step_graph(cfg: &ToyModelConfig, kernels: &ToyKernelBundle) -> 
                             LaunchArg::scalar_u32(ScalarExpr::var("tokens")),
                             LaunchArg::scalar_u32(ScalarExpr::var("seqs")),
                             LaunchArg::scalar_u32(ScalarExpr::constant(d)),
+                            LaunchArg::scalar_u32(ScalarExpr::constant(slot_stride_elems)),
                             LaunchArg::const_f32(cfg.rec_decay),
                         ],
                     }],

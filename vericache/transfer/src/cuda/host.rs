@@ -11,10 +11,11 @@ broadcast use {
 
 pub struct CudaHostBuffer {
     pub(super) memory: SlabMemory,
+    pub(super) guard: ffi::RawPinnedHostGuard,
 }
 
-pub struct CudaHostRegistration<'a> {
-    ptr: *mut u8,
+pub struct CudaHostRegistration {
+    addr: usize,
     #[cfg_attr(not(verus_only), allow(dead_code))]
     len: usize,
     num_slots: usize,
@@ -24,7 +25,6 @@ pub struct CudaHostRegistration<'a> {
     #[cfg_attr(not(verus_only), allow(dead_code))]
     space: Ghost<MemorySpace>,
     instance: Ghost<InstanceId>,
-    borrow: PhantomData<&'a ()>,
     pub(super) guard: ffi::RawHostRegGuard,
 }
 
@@ -252,7 +252,7 @@ pub fn alloc_host(Tracked(source): Tracked<&mut AllocSource>, len: usize) -> (r:
             },
         },
 {
-    let allocation = ffi::raw_alloc_host(len)?;
+    let (allocation, guard) = ffi::raw_alloc_host(len)?;
     let ghost node = source.node();
     let ghost space = MemorySpace::host(source.next_alloc_id());
     let tracked tok = source.allocate_slot_in(space);
@@ -269,6 +269,7 @@ pub fn alloc_host(Tracked(source): Tracked<&mut AllocSource>, len: usize) -> (r:
                     space: Ghost(space),
                     instance: Ghost(source.id()),
                 },
+                guard,
             },
             Tracked(tok),
         ),
@@ -304,7 +305,7 @@ pub fn alloc_host_slab(
     let Some(total) = num_slots.checked_mul(slot_len) else {
         return Err(CudaError::INVALID_VALUE);
     };
-    let allocation = ffi::raw_alloc_host(total)?;
+    let (allocation, guard) = ffi::raw_alloc_host(total)?;
     let ghost node = source.node();
     let ghost space = MemorySpace::host(source.next_alloc_id());
     let tracked tokens = source.allocate_slab_in(space, num_slots);
@@ -321,13 +322,14 @@ pub fn alloc_host_slab(
                     space: Ghost(space),
                     instance: Ghost(source.id()),
                 },
+                guard,
             },
             Tracked(tokens),
         ),
     )
 }
 
-impl<'a> CudaHostRegistration<'a> {
+impl CudaHostRegistration {
     pub closed spec fn node(&self) -> NodeId {
         self.node@
     }
@@ -360,7 +362,7 @@ impl<'a> CudaHostRegistration<'a> {
         &&& self.space@.is_host()
         &&& self.num_slots >= 1
         &&& self.len == self.num_slots * self.slot_len
-        &&& self.ptr.addr() + self.len <= usize::MAX
+        &&& self.addr + self.len <= usize::MAX
     }
 
     pub fn as_cuda_slice(&self) -> (s: CudaSlice<'_>)
@@ -392,7 +394,7 @@ impl<'a> CudaHostRegistration<'a> {
             lemma_mul_inequality((idx + 1) as int, self.num_slots as int, self.slot_len as int);
         }
         let offset = idx * self.slot_len;
-        let ptr = self.ptr.with_addr(self.ptr.addr() + offset);
+        let ptr = self.guard.slot_ptr(self.addr, offset);
         CudaSlice {
             memory: SliceMemory {
                 ptr,
@@ -406,10 +408,7 @@ impl<'a> CudaHostRegistration<'a> {
     }
 }
 
-pub fn host_register<'a, B: HostDmaSlab>(buffer: &'a B) -> (r: Result<
-    CudaHostRegistration<'a>,
-    CudaError,
->)
+pub fn host_register<B: HostDmaSlab>(buffer: &B) -> (r: Result<CudaHostRegistration, CudaError>)
     requires
         buffer.slab_well_formed(),
     ensures
@@ -426,17 +425,53 @@ pub fn host_register<'a, B: HostDmaSlab>(buffer: &'a B) -> (r: Result<
     ) {
         return Err(CudaError::INVALID_VALUE);
     }
-    let guard = ffi::raw_host_register(ptr, len)?;
+    let keep_alive = allocation.clone_keep_alive();
+    let guard = ffi::raw_host_register(ptr, len, keep_alive)?;
     Ok(
         CudaHostRegistration {
-            ptr,
+            addr: ptr.addr(),
             len,
             num_slots,
             slot_len,
             node: Ghost(buffer.slab_node()),
             space: Ghost(buffer.slab_space()),
             instance: Ghost(buffer.slab_instance_id()),
-            borrow: PhantomData,
+            guard,
+        },
+    )
+}
+
+/// Adopt an already CUDA-pinned host slab (allocated via `cuMemHostAlloc` or
+/// already registered by the caller) without calling `cuMemHostRegister` or
+/// `cuMemHostUnregister`.
+pub fn host_adopt_pinned<B: HostDmaSlab>(buffer: &B) -> (r: Result<CudaHostRegistration, CudaError>)
+    requires
+        buffer.slab_well_formed(),
+    ensures
+        r matches Ok(reg) ==> reg.well_formed() && reg.node() == buffer.slab_node() && reg.space()
+            == buffer.slab_space() && reg.num_slots() == buffer.slab_num_slots() && reg.slot_len()
+            == buffer.slab_slot_len() && reg.instance_id() == buffer.slab_instance_id(),
+{
+    let allocation = buffer.slab_allocation();
+    let (ptr, len) = allocation.raw_parts();
+    let num_slots = buffer.slab_num_slots_exec();
+    let slot_len = buffer.slab_slot_len_exec();
+    if allocation.device().is_some() || num_slots == 0 || num_slots.checked_mul(slot_len) != Some(
+        len,
+    ) {
+        return Err(CudaError::INVALID_VALUE);
+    }
+    let keep_alive = allocation.clone_keep_alive();
+    let guard = ffi::raw_host_adopt_pinned(ptr, len, keep_alive)?;
+    Ok(
+        CudaHostRegistration {
+            addr: ptr.addr(),
+            len,
+            num_slots,
+            slot_len,
+            node: Ghost(buffer.slab_node()),
+            space: Ghost(buffer.slab_space()),
+            instance: Ghost(buffer.slab_instance_id()),
             guard,
         },
     )
@@ -558,17 +593,17 @@ pub fn free_host_slab(
     Ok(Tracked(completion))
 }
 
-pub fn host_unregister<'a>(
+pub fn host_unregister(
     _ctx: &mut SyncContext,
     Tracked(instance): Tracked<&TransferInstance>,
-    buf: CudaHostRegistration<'a>,
+    buf: CudaHostRegistration,
     Tracked(tok): Tracked<SlotToken>,
     Tracked(infos): Tracked<&SubmittedMap>,
     Tracked(knows): Tracked<&Knows>,
     Ghost(cited): Ghost<ISet<TransferEvent>>,
 ) -> (r: Result<
     (Tracked<Completion>, Tracked<SlotToken>),
-    (CudaError, CudaHostRegistration<'a>, Tracked<SlotToken>),
+    (CudaError, CudaHostRegistration, Tracked<SlotToken>),
 >)
     requires
         old(_ctx).ready(instance.id(), buf.node()),
@@ -608,7 +643,6 @@ pub fn host_unregister<'a>(
         Err(e) => return Err((e, buf, Tracked(tok))),
         Ok(w) => w,
     };
-    let _ = buf.guard.into_raw();
     proof {
         assert(slab_locs(loc.node, loc.space, 1nat) =~= ISet::empty().insert(loc));
         assert(completed.access() == dereg_access(loc));
@@ -625,17 +659,17 @@ pub fn host_unregister<'a>(
     Ok((Tracked(completion), Tracked(tok)))
 }
 
-pub fn host_unregister_slab<'a>(
+pub fn host_unregister_slab(
     _ctx: &mut SyncContext,
     Tracked(instance): Tracked<&TransferInstance>,
-    buf: CudaHostRegistration<'a>,
+    buf: CudaHostRegistration,
     Tracked(tokens): Tracked<Map<usize, SlotToken>>,
     Tracked(infos): Tracked<&SubmittedMap>,
     Tracked(knows): Tracked<&Knows>,
     Ghost(cited): Ghost<ISet<TransferEvent>>,
 ) -> (r: Result<
     (Tracked<Completion>, Tracked<Map<usize, SlotToken>>),
-    (CudaError, CudaHostRegistration<'a>, Tracked<Map<usize, SlotToken>>),
+    (CudaError, CudaHostRegistration, Tracked<Map<usize, SlotToken>>),
 >)
     requires
         old(_ctx).ready(instance.id(), buf.node()),
@@ -690,7 +724,6 @@ pub fn host_unregister_slab<'a>(
         Err(e) => return Err((e, buf, Tracked(tokens))),
         Ok(w) => w,
     };
-    let _ = buf.guard.into_raw();
     let tracked (completion, out_tokens) = finish_slab_owned(
         _ctx.source.borrow_mut(),
         instance,

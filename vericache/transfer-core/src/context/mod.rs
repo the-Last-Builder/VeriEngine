@@ -20,6 +20,7 @@ use vstd::tokens::{ElementToken, ISetToken};
 #[cfg(verus_only)]
 use vstd::tokens::{IMapToken, KeyValueToken};
 
+pub use ffi::{DmaKeepAlive, RawDmaHandle};
 pub use sources::*;
 #[cfg(verus_only)]
 pub use sync::{can_reclaim_slab, can_reclaim_slot};

@@ -1,21 +1,17 @@
-//! Deterministic key derivation, 4 KiB frame sizing, and host-blob `VeriCache` helpers.
+//! Deterministic key derivation, 4 KiB frame sizing, and local `VeriCache` probing helpers.
 //!
 //! Computes domain-separated SHA-256 `ObjectKey`s for merged Page-First logical pages
-//! (both full pages and partial tail snapshots) and multi-frame per-sequence blobs,
+//! (both full pages and partial tail snapshots) and merged per-sequence recurrent frames,
 //! isolating keys across tenants, model layouts, and distributed rank assignments.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use vericache::transport::ByteTransport;
-use vericache::{
-    CacheError, DeviceRuntime, EvictionPolicy, HitLocation, ObjectKey, PeerRoutingPolicy, ReadHit,
-    TieringPolicy, VeriCache,
-};
+use vericache::{ArenaId, ObjectKey, TierKind, VeriCache};
 
 use crate::pool::PoolError;
-use crate::spec::{PagedFrameLayout, StateShard, StateSpec};
+use crate::spec::{PagedFrameLayout, PerSeqFrameLayout, StateShard, StateSpec};
 
 /// Required byte alignment for `VeriCache` storage frames (4 KiB for direct I/O).
 pub const VERICACHE_FRAME_ALIGN: usize = 4096;
@@ -55,14 +51,18 @@ pub fn align_frame_size(raw_bytes: u64) -> Result<usize, PoolError> {
     })
 }
 
-/// Computes the recommended `VeriCache` `frame_size` for a model's [`StateSpec`] set.
+/// Computes the recommended `VeriCache` `frame_size` for a model's paged [`StateSpec`] set.
 ///
 /// Validates every declared specification. When any [`StateSpec::Paged`] state is present,
 /// sums all paged planes aligned to 128 B boundaries and rounds up to 4096 B so each merged
 /// logical page maps 1:1 to a storage frame (independent of declaration order). Falls back to
-/// the maximum aligned unit size when no paged state is present.
+/// [`PerSeqFrameLayout::from_specs`] or the maximum aligned unit size when no paged state is
+/// present.
 pub fn recommended_frame_size(specs: &[StateSpec]) -> Result<usize, PoolError> {
     if let Some(layout) = PagedFrameLayout::from_specs(specs)? {
+        return Ok(layout.frame_size);
+    }
+    if let Some(layout) = PerSeqFrameLayout::from_specs(specs)? {
         return Ok(layout.frame_size);
     }
     let mut max_unit_bytes: u64 = 0;
@@ -73,24 +73,10 @@ pub fn recommended_frame_size(specs: &[StateSpec]) -> Result<usize, PoolError> {
     align_frame_size(max_unit_bytes)
 }
 
-/// Returns the number of fixed-size `frame_size` chunks needed to store `payload_bytes`.
-pub fn chunk_count(payload_bytes: u64, frame_size: usize) -> Result<usize, PoolError> {
-    if frame_size == 0 || !frame_size.is_multiple_of(VERICACHE_FRAME_ALIGN) {
-        return Err(PoolError::CacheBridge {
-            detail: format!(
-                "frame_size ({frame_size}) must be a positive multiple of {VERICACHE_FRAME_ALIGN}"
-            ),
-        });
-    }
-    if payload_bytes == 0 {
-        return Err(PoolError::CacheBridge {
-            detail: "payload_bytes must be >= 1, got 0".to_owned(),
-        });
-    }
-    let chunks = payload_bytes.div_ceil(frame_size as u64);
-    usize::try_from(chunks).map_err(|_| PoolError::CacheBridge {
-        detail: format!("chunk count {chunks} exceeds usize"),
-    })
+/// Computes the recommended `VeriCache` `frame_size` for a model's merged [`StateSpec::PerSeq`]
+/// arena, or `Ok(None)` when no per-sequence state is declared.
+pub fn recommended_per_seq_frame_size(specs: &[StateSpec]) -> Result<Option<usize>, PoolError> {
+    Ok(PerSeqFrameLayout::from_specs(specs)?.map(|layout| layout.frame_size))
 }
 
 /// Computes a deterministic SHA-256 layout fingerprint over an ordered list of [`StateSpec`]s
@@ -298,40 +284,10 @@ impl KeyNamespace {
         self.derive_key(4, "", prefix_digest, page_index, valid_tokens)
     }
 
-    /// Derives the `ObjectKey` for one chunk of a per-sequence state slot at exact `token_len`.
-    pub fn derive_per_seq_chunk_key(
-        &self,
-        state_name: &str,
-        prefix_digest: [u8; 32],
-        token_len: u64,
-        chunk_index: u32,
-    ) -> ObjectKey {
-        self.derive_key(2, state_name, prefix_digest, token_len, chunk_index)
-    }
-
-    /// Generates all contiguous chunk keys `0..K` for one per-sequence state slot at `token_len`.
-    pub fn chunk_keys_for_per_seq_slot(
-        &self,
-        state_name: &str,
-        prefix_digest: [u8; 32],
-        token_len: u64,
-        slot_bytes: u64,
-        frame_size: usize,
-    ) -> Result<Vec<ObjectKey>, PoolError> {
-        let count = chunk_count(slot_bytes, frame_size)?;
-        let mut keys = Vec::with_capacity(count);
-        for chunk_idx in 0..count {
-            let chunk_u32 = u32::try_from(chunk_idx).map_err(|_| PoolError::CacheBridge {
-                detail: format!("chunk index {chunk_idx} exceeds u32"),
-            })?;
-            keys.push(self.derive_per_seq_chunk_key(
-                state_name,
-                prefix_digest,
-                token_len,
-                chunk_u32,
-            ));
-        }
-        Ok(keys)
+    /// Derives the 1:1 `ObjectKey` for a merged `PerSeq` recurrent state frame at exact `token_len`,
+    /// guaranteed domain-separated from full and partial paged keys.
+    pub fn derive_per_seq_key(&self, prefix_digest: [u8; 32], token_len: u64) -> ObjectKey {
+        self.derive_key(5, "", prefix_digest, token_len, 0)
     }
 
     fn derive_key(
@@ -376,123 +332,12 @@ fn digest_to_object_key(bytes: [u8; 32]) -> ObjectKey {
     ObjectKey([w0, w1, w2, w3])
 }
 
-fn map_cache_err(err: CacheError) -> PoolError {
-    PoolError::CacheBridge {
-        detail: err.to_string(),
-    }
-}
-
-/// Metadata-only local tier probe for a batch of derived object keys (triggers zero data movement).
-pub fn probe_local<T, E, P, R, RT>(
-    cache: &VeriCache<'_, T, E, P, R, RT>,
-    keys: &[ObjectKey],
-) -> Vec<Option<HitLocation>>
-where
-    T: ByteTransport,
-    E: EvictionPolicy,
-    P: TieringPolicy,
-    R: PeerRoutingPolicy,
-    RT: DeviceRuntime,
-{
-    cache.contains_batch_local(keys)
-}
-
-/// Publishes an arbitrarily sized host byte payload across `keys`, zero-padding the final
-/// chunk to `cache.frame_size()`.
-pub fn publish_host_blob<T, E, P, R, RT>(
-    cache: &mut VeriCache<'_, T, E, P, R, RT>,
-    keys: &[ObjectKey],
-    payload: &[u8],
-) -> Result<usize, PoolError>
-where
-    T: ByteTransport,
-    E: EvictionPolicy,
-    P: TieringPolicy,
-    R: PeerRoutingPolicy,
-    RT: DeviceRuntime,
-{
-    let frame_size = cache.frame_size();
-    let expected_chunks = chunk_count(payload.len() as u64, frame_size)?;
-    if keys.len() != expected_chunks {
-        return Err(PoolError::CacheBridge {
-            detail: format!(
-                "key count mismatch for publish: expected {expected_chunks} keys for {} bytes at frame_size={frame_size}, got {}",
-                payload.len(),
-                keys.len()
-            ),
-        });
-    }
-
-    let mut scratch: Option<Vec<u8>> = None;
-    for (idx, &key) in keys.iter().enumerate() {
-        let start = idx * frame_size;
-        let end = (start + frame_size).min(payload.len());
-        let slice = &payload[start..end];
-        if slice.len() == frame_size {
-            cache.put_host(key, slice).map_err(map_cache_err)?;
-        } else {
-            let buf = scratch.get_or_insert_with(|| vec![0u8; frame_size]);
-            buf.fill(0);
-            buf[..slice.len()].copy_from_slice(slice);
-            cache.put_host(key, buf).map_err(map_cache_err)?;
-        }
-    }
-    Ok(keys.len())
-}
-
-/// Reassembled multi-chunk host payload together with per-chunk `VeriCache` read metadata.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FetchedBlob {
-    pub bytes: Vec<u8>,
-    pub hits: Vec<ReadHit>,
-}
-
-/// Reads a multi-chunk host payload back from `VeriCache`.
-///
-/// Returns `Ok(None)` if any constituent chunk is missing (atomic multi-frame semantics);
-/// otherwise strips trailing frame alignment padding and returns exact `exact_len` bytes.
-pub fn fetch_host_blob<T, E, P, R, RT>(
-    cache: &mut VeriCache<'_, T, E, P, R, RT>,
-    keys: &[ObjectKey],
-    exact_len: usize,
-) -> Result<Option<FetchedBlob>, PoolError>
-where
-    T: ByteTransport,
-    E: EvictionPolicy,
-    P: TieringPolicy,
-    R: PeerRoutingPolicy,
-    RT: DeviceRuntime,
-{
-    let frame_size = cache.frame_size();
-    let expected_chunks = chunk_count(exact_len as u64, frame_size)?;
-    if keys.len() != expected_chunks {
-        return Err(PoolError::CacheBridge {
-            detail: format!(
-                "key count mismatch for fetch: expected {expected_chunks} keys for {exact_len} bytes at frame_size={frame_size}, got {}",
-                keys.len()
-            ),
-        });
-    }
-
-    let mut out = Vec::with_capacity(exact_len);
-    let mut hits = Vec::with_capacity(keys.len());
-    let mut frame_buf = vec![0u8; frame_size];
-    let mut remaining = exact_len;
-
-    for &key in keys {
-        let Some(hit) = cache
-            .get_into_host(key, &mut frame_buf)
-            .map_err(map_cache_err)?
-        else {
-            return Ok(None);
-        };
-        let take = remaining.min(frame_size);
-        out.extend_from_slice(&frame_buf[..take]);
-        remaining -= take;
-        hits.push(hit);
-    }
-
-    Ok(Some(FetchedBlob { bytes: out, hits }))
+/// Metadata-only local tier probe for a batch of derived object keys in `arena`
+/// (triggers zero data movement).
+pub fn probe_local(cache: &VeriCache, arena: ArenaId, keys: &[ObjectKey]) -> Vec<Option<TierKind>> {
+    let mut presence = Vec::with_capacity(keys.len());
+    cache.locate_batch(arena, keys, &mut presence);
+    presence.into_iter().map(|p| p.hottest_local()).collect()
 }
 
 #[cfg(test)]

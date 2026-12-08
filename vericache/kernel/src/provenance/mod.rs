@@ -10,7 +10,7 @@ pub use replica::*;
 #[cfg(verus_only)]
 use foundation::space::{Effect, Snapshot};
 #[cfg(verus_only)]
-use foundation::tracked::{EventInfo, closure_from};
+use foundation::tracked::{closure_from, EventInfo};
 pub use transfer_core::context::SucceededMap;
 use transfer_core::context::*;
 use transfer_core::domain::*;

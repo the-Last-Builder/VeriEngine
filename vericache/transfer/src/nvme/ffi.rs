@@ -1,11 +1,21 @@
 //! Coverage of file and buffer ranges, CQE observation and full-length copy behavior.
 use super::*;
-use std::ffi::{CString, c_char};
+use std::collections::BTreeMap;
+use std::ffi::{c_char, CString};
 use std::ptr;
+use std::sync::{Mutex, OnceLock};
 
 unsafe extern "C" {
-    fn vc_nvme_create(dir: *const c_char, len: u64) -> i32;
-    fn vc_nvme_open_path(path: *const c_char, len: u64, create_if_missing: i32) -> i32;
+    fn vc_nvme_create(dir: *const c_char, len: u64, dev_out: *mut u64, ino_out: *mut u64) -> i32;
+    fn vc_nvme_open_path(
+        path: *const c_char,
+        base_offset: u64,
+        len: u64,
+        create_if_missing: i32,
+        dev_out: *mut u64,
+        ino_out: *mut u64,
+    ) -> i32;
+    fn vc_nvme_prepare_size(fd: i32, base_offset: u64, len: u64) -> i32;
     #[link_name = "close"]
     fn linux_close(fd: i32) -> i32;
     fn vc_uring_new(entries: u32, ring: *mut *mut u8, sq: *mut u32, cq: *mut u32) -> i32;
@@ -13,7 +23,9 @@ unsafe extern "C" {
     fn vc_uring_stage_io(
         ring: *mut u8,
         fd: i32,
-        offset: u64,
+        base_offset: u64,
+        slot_offset: u64,
+        file_byte_len: u64,
         buf: *mut u8,
         len: u32,
         id: u64,
@@ -24,34 +36,82 @@ unsafe extern "C" {
     fn vc_uring_wait(ring: *mut u8) -> i32;
 }
 
+static OPEN_REGIONS: OnceLock<Mutex<BTreeMap<(u64, u64), Vec<(u64, u64)>>>> = OnceLock::new();
+
+fn regions_registry() -> &'static Mutex<BTreeMap<(u64, u64), Vec<(u64, u64)>>> {
+    OPEN_REGIONS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn register_region(
+    dev: u64,
+    ino: u64,
+    base_offset: u64,
+    len: u64,
+) -> Result<(u64, u64, u64, u64), NvmeError> {
+    let end = base_offset.checked_add(len).ok_or(NvmeError(22))?;
+    let mut guard = regions_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let intervals = guard.entry((dev, ino)).or_default();
+    for &(existing_start, existing_end) in intervals.iter() {
+        if base_offset < existing_end && existing_start < end {
+            return Err(NvmeError(16));
+        }
+    }
+    intervals.push((base_offset, end));
+    Ok((dev, ino, base_offset, end))
+}
+
+fn unregister_region(region: Option<(u64, u64, u64, u64)>) {
+    let Some((dev, ino, start, end)) = region else {
+        return;
+    };
+    let mut guard = regions_registry().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(intervals) = guard.get_mut(&(dev, ino)) {
+        if let Some(pos) = intervals.iter().position(|&pair| pair == (start, end)) {
+            intervals.swap_remove(pos);
+        }
+        if intervals.is_empty() {
+            guard.remove(&(dev, ino));
+        }
+    }
+}
+
 fn open_cstr(path: &str, f: impl FnOnce(*const c_char) -> i32) -> Result<i32, NvmeError> {
     let cstr = CString::new(path).map_err(|_| NvmeError(22))?;
     let fd = f(cstr.as_ptr());
-    if fd < 0 { Err(NvmeError(-fd)) } else { Ok(fd) }
+    if fd < 0 {
+        Err(NvmeError(-fd))
+    } else {
+        Ok(fd)
+    }
 }
+
+// SAFETY: `IoUringGuard` exclusively owns the `struct ring *` allocation and its
+// mmap'd SQ/CQ rings; moving ownership across threads is safe with exclusive `&mut` access.
+unsafe impl Send for IoUringGuard {}
 
 verus! {
 
 #[verifier::external_body]
-pub(super) struct NvmeFdGuard(pub(super) i32);
+pub(super) struct NvmeFdGuard {
+    fd: i32,
+    region: Option<(u64, u64, u64, u64)>,
+}
 
 impl NvmeFdGuard {
     #[verifier::external_body]
-    pub(super) fn new(fd: i32) -> Self {
-        Self(fd)
-    }
-
-    #[verifier::external_body]
     pub(super) fn fd(&self) -> i32 {
-        self.0
+        self.fd
     }
 
     #[verifier::external_body]
-    pub(super) fn into_fd(mut self) -> i32 {
-        let fd = self.0;
-        self.0 = -1;
-        std::mem::forget(self);
-        fd
+    fn close_now(&mut self) {
+        unregister_region(self.region.take());
+        if self.fd >= 0 {
+            unsafe {
+                linux_close(self.fd);
+            }
+            self.fd = -1;
+        }
     }
 }
 
@@ -61,12 +121,7 @@ impl Drop for NvmeFdGuard {
         opens_invariants none
         no_unwind
     {
-        if self.0 >= 0 {
-            unsafe {
-                linux_close(self.0);
-            }
-            self.0 = -1;
-        }
+        self.close_now();
     }
 }
 
@@ -108,42 +163,72 @@ impl Drop for IoUringGuard {
     }
 }
 
-/// Coverage: fresh, unlinked O_DIRECT file of exactly len bytes.
+/// Coverage: fresh, unlinked O_DIRECT file of exactly `len` bytes.
 #[verifier::external_body]
-pub(super) fn create(dir: &str, len: u64) -> Result<i32, NvmeError>
+pub(super) fn create(dir: &str, len: u64) -> Result<NvmeFdGuard, NvmeError>
     requires
         len > 0 && len % DIRECT_IO_ALIGNMENT == 0,
 {
-    open_cstr(dir, |p| unsafe { vc_nvme_create(p, len) })
+    let (mut dev, mut ino) = (0u64, 0u64);
+    let fd = open_cstr(dir, |p| unsafe { vc_nvme_create(p, len, &mut dev, &mut ino) })?;
+    let mut guard = NvmeFdGuard { fd, region: None };
+    let region = register_region(dev, ino, 0, len)?;
+    guard.region = Some(region);
+    Ok(guard)
 }
 
-/// Coverage: open or create a persistent O_DIRECT file or block device of at least len bytes.
+/// Coverage: open or create a persistent O_DIRECT file or block device covering
+/// `[base_offset, base_offset + len)` without overlapping any open interval on `(st_dev, st_ino)`.
 #[verifier::external_body]
-pub(super) fn open_path(path: &str, len: u64, create_if_missing: bool) -> Result<i32, NvmeError>
+pub(super) fn open_path(path: &str, base_offset: u64, len: u64, create_if_missing: bool) -> Result<
+    NvmeFdGuard,
+    NvmeError,
+>
     requires
         len > 0 && len % DIRECT_IO_ALIGNMENT == 0,
+        base_offset % DIRECT_IO_ALIGNMENT == 0,
+        base_offset + len <= u64::MAX,
 {
-    open_cstr(path, |p| unsafe { vc_nvme_open_path(p, len, create_if_missing as i32) })
+    if len == 0 || len % DIRECT_IO_ALIGNMENT != 0 || base_offset % DIRECT_IO_ALIGNMENT != 0
+        || base_offset.checked_add(len).is_none() {
+        return Err(NvmeError(22));
+    }
+    let (mut dev, mut ino) = (0u64, 0u64);
+    let fd = open_cstr(
+        path,
+        |p|
+            unsafe {
+                vc_nvme_open_path(p, base_offset, len, create_if_missing as i32, &mut dev, &mut ino)
+            },
+    )?;
+    let mut guard = NvmeFdGuard { fd, region: None };
+    let region = register_region(dev, ino, base_offset, len)?;
+    guard.region = Some(region);
+    let rc = unsafe { vc_nvme_prepare_size(guard.fd, base_offset, len) };
+    if rc < 0 {
+        return Err(NvmeError(-rc));
+    }
+    Ok(guard)
 }
 
 /// Linux releases the fd even when close reports a late writeback error.
+/// Unregister the region from `OPEN_REGIONS` before closing `fd`.
 #[verifier::external_body]
-pub(super) fn close(file: NvmeFile) -> (r: Tracked<CompletedAccess>)
+pub(super) fn close(mut file: NvmeFile) -> (r: Tracked<CompletedAccess>)
     requires
         file.well_formed(),
     ensures
         r@.access() == reclaim_slab_access(file.node(), file.space(), file.num_slots() as nat),
         r@.effect() == havoc_effect(),
 {
-    let fd = file.fd.into_fd();
-    if fd >= 0 {
-        unsafe {
-            linux_close(fd);
-        }
-    }
+    let ghost node = file.node();
+    let ghost space = file.space();
+    let ghost count = file.num_slots() as nat;
+    file.fd.close_now();
+    drop(file);
     unsafe {
         CompletedAccess::from_completed_access(
-            Ghost(reclaim_slab_access(file.node(), file.space(), file.num_slots() as nat)),
+            Ghost(reclaim_slab_access(node, space, count)),
             Ghost(havoc_effect()),
         )
     }
@@ -202,7 +287,9 @@ pub(super) fn stage(
         vc_uring_stage_io(
             ring.raw.as_ptr(),
             file.file.fd.fd(),
+            file.file.base_offset,
             file.start,
+            file.file.len,
             buf,
             len,
             id,

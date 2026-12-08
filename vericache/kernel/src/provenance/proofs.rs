@@ -1,8 +1,8 @@
 use super::*;
 use foundation::{
-    history::{History, reachable, reachable_is_well_formed},
+    history::{reachable, reachable_is_well_formed, History},
     order::is_last,
-    space::{Access, Effect, restrict},
+    space::{restrict, Access, Effect},
     value::*,
 };
 

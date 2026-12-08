@@ -51,7 +51,8 @@ impl FrameTable {
             old(self).consistent(v),
             v.timelines == *table,
             f.0 < old(self).metas.len(),
-            old(self).meta(f).state >= STATE_PUBLISHED,
+            old(self).meta(f).state >= STATE_MUTABLE,
+            !old(self).meta(f).token_checked_out(),
             table.valid_ticket(k),
             k != Ticket::NONE,
         ensures
@@ -59,7 +60,7 @@ impl FrameTable {
                 g != f && g.0 < old(self).metas.len() ==> (#[trigger] final(self).meta(g)) == old(
                     self,
                 ).meta(g) && final(self).ovf(g) == old(self).ovf(g),
-            final(self).preserves_initializing(old(self), Some(f)),
+            final(self).preserves_in_flight(old(self), Some(f)),
             final(self).same_directory(old(self)),
             final(self).same_other_pins(old(self), Some(f)),
             final(self).consistent(v),
@@ -69,6 +70,9 @@ impl FrameTable {
             final(self).meta(f).last_write_ticket == old(self).meta(f).last_write_ticket,
             final(self).meta(f).active_fenced_leases == old(self).meta(f).active_fenced_leases,
             final(self).meta(f).active_local_reads == old(self).meta(f).active_local_reads,
+            final(self).meta(f).queued() == old(self).meta(f).queued(),
+            final(self).meta(f).reserved() == old(self).meta(f).reserved(),
+            final(self).meta(f).token_checked_out() == old(self).meta(f).token_checked_out(),
             final(self).meta(f).state == old(self).meta(f).state,
     {
         assert(self.valid_frame(f, v));
@@ -141,14 +145,16 @@ impl FrameTable {
             old(names).id() == v.id(),
             old(names).node() == v.node,
         ensures
-            final(self).preserves_initializing(old(self), None),
+            final(self).preserves_in_flight(old(self), None),
             final(self).same_directory(old(self)),
             final(self).same_other_pins(old(self), Some(f)),
             final(self).metas.len() == old(self).metas.len(),
-            f.0 < old(self).metas.len() ==> final(self).frame(f).slot == old(self).frame(f).slot,
+            f.0 < old(self).metas.len() ==> final(self).frame(f).slot == old(self).frame(f).slot
+                && final(self).frame(f).cert == old(self).frame(f).cert,
             final(self).consistent(v),
             r.is_ok() == (f.0 < old(self).metas.len() && old(self).meta(f).state == STATE_PUBLISHED
-                && old(self).meta(f).active_local_reads < u32::MAX),
+                && !old(self).meta(f).token_checked_out() && old(self).meta(f).active_local_reads
+                < u32::MAX),
             r.is_ok() ==> final(self).meta(f).state == STATE_PUBLISHED,
             r.is_err() ==> *final(self) == *old(self) && *final(names) == *old(names),
             final(names).well_formed(),
@@ -174,7 +180,170 @@ impl FrameTable {
                 )
             },
     {
-        let Tracked(cap) = self.pin_share(f, false, Tracked(instance), Tracked(names), Ghost(v))?;
+        let Tracked(cap) = self.pin_share(
+            f,
+            STATE_PUBLISHED,
+            false,
+            Tracked(instance),
+            Tracked(names),
+            Ghost(v),
+        )?;
+        let tracked local = cap.into_cooperative();
+        Ok(Tracked(local))
+    }
+
+    /// Attach a cooperative local read share to a parked `STATE_SEALING` frame (`token is Some`).
+    pub(crate) fn attach_sealing_read(
+        &mut self,
+        f: FrameId,
+        Tracked(instance): Tracked<&TransferInstance>,
+        Tracked(names): Tracked<&mut ShareSource>,
+        Ghost(v): Ghost<KernelView>,
+    ) -> (r: Result<Tracked<ShareCap>, CoreError>)
+        requires
+            old(self).consistent(v),
+            instance.id() == v.id(),
+            old(names).well_formed(),
+            old(names).id() == v.id(),
+            old(names).node() == v.node,
+        ensures
+            final(self).preserves_in_flight(old(self), Some(f)),
+            final(self).same_directory(old(self)),
+            final(self).same_other_pins(old(self), Some(f)),
+            final(self).preserves_fenced_leases(old(self)),
+            final(self).metas.len() == old(self).metas.len(),
+            f.0 < old(self).metas.len() ==> final(self).frame(f).slot == old(self).frame(f).slot
+                && final(self).frame(f).cert == old(self).frame(f).cert,
+            final(self).consistent(v),
+            r.is_ok() == (f.0 < old(self).metas.len() && old(self).meta(f).state == STATE_SEALING
+                && !old(self).meta(f).token_checked_out() && old(self).meta(f).active_local_reads
+                < u32::MAX),
+            r.is_ok() ==> final(self).meta(f).state == STATE_SEALING && !final(self).meta(
+                f,
+            ).token_checked_out() && final(self).meta(f).queued() == old(self).meta(f).queued()
+                && final(self).meta(f).reserved() == old(self).meta(f).reserved()
+                && final(self).meta(f).last_write_ticket == old(self).meta(f).last_write_ticket
+                && final(self).frame(f).tier == old(self).frame(f).tier && final(self).frame(
+                f,
+            ).bound_key == old(self).frame(f).bound_key && final(self).frame(f).bound_version
+                == old(self).frame(f).bound_version && final(self).frame(f).token is Some
+                && final(self).frame(f).frontier().last_writer == old(self).frame(
+                f,
+            ).frontier().last_writer && final(self).meta(f).active_local_reads == old(self).meta(
+                f,
+            ).active_local_reads + 1 && final(self).meta(f).active_fenced_leases == old(self).meta(
+                f,
+            ).active_fenced_leases,
+            r.is_err() ==> *final(self) == *old(self) && *final(names) == *old(names),
+            final(names).well_formed(),
+            final(names).id() == v.id(),
+            final(names).node() == v.node,
+            r.is_ok() && !old(self).frame(f).live_shares().contains(old(names).next_share())
+                ==> final(names).names() == old(names).names().tail(),
+            r matches Ok(cap) ==> {
+                &&& (!old(self).frame(f).live_shares().contains(old(names).next_share())
+                    ==> cap@.share() == old(names).next_share())
+                &&& cap@.is_cooperative()
+                &&& cap@.instance_id() == v.id()
+                &&& cap@.loc() == old(self).frame(f).slot.loc
+                &&& cap@.frontier() == (Frontier {
+                    last_writer: old(self).frame(f).frontier().last_writer,
+                    readers: ISet::empty(),
+                })
+                &&& !old(self).frame(f).live_shares().contains(cap@.share())
+                &&& final(self).frame(f).fenced_shares == old(self).frame(f).fenced_shares
+                &&& final(self).frame(f).local_shares == old(self).frame(f).local_shares.insert(
+                    cap@.share(),
+                    LocalShareEntry { share: cap@.share() },
+                )
+            },
+    {
+        let Tracked(cap) = self.pin_share(
+            f,
+            STATE_SEALING,
+            false,
+            Tracked(instance),
+            Tracked(names),
+            Ghost(v),
+        )?;
+        let tracked local = cap.into_cooperative();
+        Ok(Tracked(local))
+    }
+
+    /// Pin a cooperative local read share on a parked `STATE_MUTABLE` frame (`FetchSource::LocalMut`).
+    pub(crate) fn pin_mut_read(
+        &mut self,
+        f: FrameId,
+        Tracked(instance): Tracked<&TransferInstance>,
+        Tracked(names): Tracked<&mut ShareSource>,
+        Ghost(v): Ghost<KernelView>,
+    ) -> (r: Result<Tracked<ShareCap>, CoreError>)
+        requires
+            old(self).consistent(v),
+            instance.id() == v.id(),
+            old(names).well_formed(),
+            old(names).id() == v.id(),
+            old(names).node() == v.node,
+        ensures
+            final(self).preserves_in_flight(old(self), Some(f)),
+            final(self).same_directory(old(self)),
+            final(self).same_other_pins(old(self), Some(f)),
+            final(self).preserves_fenced_leases(old(self)),
+            final(self).metas.len() == old(self).metas.len(),
+            f.0 < old(self).metas.len() ==> final(self).frame(f).slot == old(self).frame(f).slot
+                && final(self).frame(f).cert == old(self).frame(f).cert,
+            final(self).consistent(v),
+            r.is_ok() == (f.0 < old(self).metas.len() && old(self).meta(f).state == STATE_MUTABLE
+                && !old(self).meta(f).token_checked_out() && old(self).meta(f).active_local_reads
+                < u32::MAX),
+            r.is_ok() ==> final(self).meta(f).state == STATE_MUTABLE && !final(self).meta(
+                f,
+            ).token_checked_out() && final(self).meta(f).queued() == old(self).meta(f).queued()
+                && final(self).meta(f).reserved() == old(self).meta(f).reserved()
+                && final(self).meta(f).last_write_ticket == old(self).meta(f).last_write_ticket
+                && final(self).frame(f).tier == old(self).frame(f).tier && final(self).frame(
+                f,
+            ).bound_key == old(self).frame(f).bound_key && final(self).frame(f).bound_version
+                == old(self).frame(f).bound_version && final(self).frame(f).token is Some
+                && final(self).frame(f).frontier().last_writer == old(self).frame(
+                f,
+            ).frontier().last_writer && final(self).meta(f).active_local_reads == old(self).meta(
+                f,
+            ).active_local_reads + 1 && final(self).meta(f).active_fenced_leases == old(self).meta(
+                f,
+            ).active_fenced_leases,
+            r.is_err() ==> *final(self) == *old(self) && *final(names) == *old(names),
+            final(names).well_formed(),
+            final(names).id() == v.id(),
+            final(names).node() == v.node,
+            r.is_ok() && !old(self).frame(f).live_shares().contains(old(names).next_share())
+                ==> final(names).names() == old(names).names().tail(),
+            r matches Ok(cap) ==> {
+                &&& (!old(self).frame(f).live_shares().contains(old(names).next_share())
+                    ==> cap@.share() == old(names).next_share())
+                &&& cap@.is_cooperative()
+                &&& cap@.instance_id() == v.id()
+                &&& cap@.loc() == old(self).frame(f).slot.loc
+                &&& cap@.frontier() == (Frontier {
+                    last_writer: old(self).frame(f).frontier().last_writer,
+                    readers: ISet::empty(),
+                })
+                &&& !old(self).frame(f).live_shares().contains(cap@.share())
+                &&& final(self).frame(f).fenced_shares == old(self).frame(f).fenced_shares
+                &&& final(self).frame(f).local_shares == old(self).frame(f).local_shares.insert(
+                    cap@.share(),
+                    LocalShareEntry { share: cap@.share() },
+                )
+            },
+    {
+        let Tracked(cap) = self.pin_share(
+            f,
+            STATE_MUTABLE,
+            false,
+            Tracked(instance),
+            Tracked(names),
+            Ghost(v),
+        )?;
         let tracked local = cap.into_cooperative();
         Ok(Tracked(local))
     }
@@ -193,16 +362,18 @@ impl FrameTable {
             old(names).id() == v.id(),
             old(names).node() == v.node,
         ensures
-            final(self).preserves_initializing(old(self), None),
+            final(self).preserves_in_flight(old(self), None),
             final(self).same_directory(old(self)),
             final(self).same_other_pins(old(self), Some(f)),
             final(self).metas_spec().len() == old(self).metas_spec().len(),
             f.0 < old(self).metas_spec().len() ==> final(self).frame(f).slot == old(self).frame(
                 f,
-            ).slot,
+            ).slot && final(self).frame(f).cert == old(self).frame(f).cert,
             final(self).consistent(v),
             r.is_ok() == (f.0 < old(self).metas_spec().len() && old(self).meta(f).state
-                == STATE_PUBLISHED && old(self).meta(f).active_fenced_leases < u16::MAX),
+                == STATE_PUBLISHED && !old(self).meta(f).token_checked_out() && old(self).meta(
+                f,
+            ).active_fenced_leases < u16::MAX),
             r.is_ok() ==> final(self).meta(f).state == STATE_PUBLISHED,
             r.is_err() ==> *final(self) == *old(self) && *final(names) == *old(names),
             final(names).well_formed(),
@@ -227,7 +398,7 @@ impl FrameTable {
                 )
             },
     {
-        self.pin_share(f, true, Tracked(instance), Tracked(names), Ghost(v))
+        self.pin_share(f, STATE_PUBLISHED, true, Tracked(instance), Tracked(names), Ghost(v))
     }
 
     pub(crate) fn unpin_local_share(
@@ -244,6 +415,7 @@ impl FrameTable {
             v.timelines == *table,
             instance.id() == v.id(),
             f.0 < old(self).metas.len(),
+            old(self).meta(f).state != STATE_EMPTY,
             old(self).frame(f).local_shares.contains_key(cap.share()),
             old(self).returned_reads(f, cap, k, v),
             table.valid_ticket(k),
@@ -257,11 +429,30 @@ impl FrameTable {
                 k.timeline_id(),
                 k.sequence(),
             ),
-            final(self).preserves_initializing(old(self), None),
+            final(self).preserves_in_flight(
+                old(self),
+                if FrameTable::is_in_flight_state(old(self).meta(f).state) {
+                    Some(f)
+                } else {
+                    None
+                },
+            ),
             final(self).same_directory(old(self)),
             final(self).same_other_pins(old(self), Some(f)),
             final(self).metas.len() == old(self).metas.len(),
-            f.0 < old(self).metas.len() ==> final(self).frame(f).slot == old(self).frame(f).slot,
+            f.0 < old(self).metas.len() ==> final(self).frame(f).slot == old(self).frame(f).slot
+                && final(self).frame(f).cert == old(self).frame(f).cert && final(self).meta(f).state
+                == old(self).meta(f).state && final(self).meta(f).queued() == old(self).meta(
+                f,
+            ).queued() && final(self).meta(f).reserved() == old(self).meta(f).reserved()
+                && final(self).meta(f).token_checked_out() == old(self).meta(f).token_checked_out()
+                && final(self).meta(f).last_write_ticket == old(self).meta(f).last_write_ticket
+                && final(self).frame(f).tier == old(self).frame(f).tier && final(self).frame(
+                f,
+            ).bound_key == old(self).frame(f).bound_key && final(self).frame(f).bound_version
+                == old(self).frame(f).bound_version && old(self).frame(f).token is Some
+                && final(self).frame(f).token is Some && final(self).frame(f).frontier().last_writer
+                == old(self).frame(f).frontier().last_writer,
             final(self).consistent(v),
             final(self).frame(f).local_shares == old(self).frame(f).local_shares.remove(
                 cap.share(),
@@ -298,13 +489,13 @@ impl FrameTable {
             f.0 < old(self).metas_spec().len() && old(self).meta(f).active_fenced_leases > 0
                 ==> old(self).returned_reads(f, cap, k, v) && table.valid_ticket(k),
         ensures
-            final(self).preserves_initializing(old(self), None),
+            final(self).preserves_in_flight(old(self), None),
             final(self).same_directory(old(self)),
             final(self).same_other_pins(old(self), Some(f)),
             final(self).metas_spec().len() == old(self).metas_spec().len(),
             f.0 < old(self).metas_spec().len() ==> final(self).frame(f).slot == old(self).frame(
                 f,
-            ).slot,
+            ).slot && final(self).frame(f).cert == old(self).frame(f).cert,
             final(self).consistent(v),
             f.0 >= old(self).metas_spec().len() || old(self).meta(f).active_fenced_leases == 0
                 ==> r matches Err((CoreError::StaleReplica, _)),
@@ -323,6 +514,10 @@ impl FrameTable {
     {
         if !self.has_fenced_leases(f) {
             return Err((CoreError::StaleReplica, Tracked(cap)));
+        }
+        proof {
+            assert(self.valid_frame(f, v));
+            assert(self.meta(f).state >= STATE_PUBLISHED);
         }
         Ok(self.unpin(table, f, true, Tracked(cap), k, Tracked(instance), Ghost(v)))
     }
@@ -451,6 +646,7 @@ impl FrameTable {
         ensures
             final(self).metas_spec().len() == pending.snapshot@.metas_spec().len(),
             final(self).frame(pending.frame).slot == pending.snapshot@.frame(pending.frame).slot,
+            final(self).frame(pending.frame).cert == pending.snapshot@.frame(pending.frame).cert,
             final(self).consistent(KernelView::of(&v.timelines, ledger, v.node)),
             final(self).frame(pending.frame).local_shares == pending.snapshot@.frame(
                 pending.frame,
@@ -459,7 +655,7 @@ impl FrameTable {
                 pending.frame,
             ).fenced_shares.remove(pending.share@),
             final(self).same_directory(&pending.snapshot@),
-            final(self).preserves_initializing(&pending.snapshot@, None),
+            final(self).preserves_in_flight(&pending.snapshot@, None),
             final(self).same_other_pins(&pending.snapshot@, Some(pending.frame)),
     {
         let f = pending.frame;

@@ -1,56 +1,73 @@
-//! Pure-CPU active state pool delegating paged frame ownership directly to
-//! [`vericache::PageLedger`] (strict 1 logical page = 1 physical storage frame)
-//! while maintaining an independent fenced free list for `PerSeq` recurrent slots.
+//! Pure-CPU active state pool delegating both paged frames ([`PAGED_ARENA`]) and per-sequence
+//! recurrent slots ([`PER_SEQ_ARENA`]) directly to [`vericache::VeriCache`] (strict 1 logical
+//! block = 1 physical storage frame, zero hidden eviction).
 
 mod hydrate;
 mod lease;
 mod lifecycle;
-mod slot;
 #[cfg(test)]
 mod tests;
 mod types;
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use vericache::{ComputeStreamId, PageLedger, ReapSummary, ReservedPage};
+use vericache::{
+    ArenaId, CacheError, FreeFence, FreezeOutcome, MutBlock, ObjectKey, PollReport, SealMode,
+    StreamId, TierKind, VeriCache,
+};
 
 use crate::keys::{KeyNamespace, PrefixHasher};
+use crate::spec::{PAGED_ARENA, PER_SEQ_ARENA};
 
 pub use lease::{Checkpoint, Lease, PageNode};
-pub use slot::OwnedSlot;
 pub use types::{CopyPlan, Denied, HydrateResult, NULL_SLOT_ID, PoolConfig, PoolError, PoolStats};
 
-use slot::SlotFreeList;
-use types::map_cache_err;
+use types::{is_tier_full, map_cache_err};
 
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 
 // ============================================================================
-// Unified State Pool Backed by VeriCache PageLedger
+// Unified Multi-Arena State Pool Backed Directly by VeriCache
 // ============================================================================
 
-/// Pure-CPU host bookkeeping pool delegating all paged frames to [`vericache::PageLedger`]
-/// and managing independent fenced `PerSeq` recurrent slots.
+/// Pure-CPU host bookkeeping pool delegating both paged frames and per-sequence slots directly
+/// to [`vericache::VeriCache`] without hidden eviction or wall-clock dependencies.
 #[must_use]
 pub struct Pool {
     id: u64,
     config: PoolConfig,
     namespace: KeyNamespace,
-    slots: Arc<SlotFreeList>,
+}
+
+pub(super) fn hot_tier(cache: &VeriCache, arena: ArenaId) -> TierKind {
+    if cache.tier_stats(arena, TierKind::Gpu).is_some() {
+        TierKind::Gpu
+    } else {
+        TierKind::Dram
+    }
+}
+
+pub(super) fn freeze_block(
+    cache: &mut VeriCache,
+    block: MutBlock,
+    key: ObjectKey,
+    stream: Option<StreamId>,
+) -> Result<FreezeOutcome, (CacheError, MutBlock)> {
+    match stream {
+        Some(s) => cache.freeze_async(block, key, s, SealMode::InsertIfAbsent),
+        None => cache.freeze_sync(block, key, SealMode::InsertIfAbsent),
+    }
 }
 
 impl Pool {
     /// Creates a new active pool configured with `config` and content-key `namespace`.
     pub fn new(config: PoolConfig, namespace: KeyNamespace) -> Result<Self, PoolError> {
         config.validate()?;
-        let slots = Arc::new(SlotFreeList::new(&config));
         Ok(Self {
             id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
             config,
             namespace,
-            slots,
         })
     }
 
@@ -64,22 +81,44 @@ impl Pool {
         &self.config
     }
 
-    /// Content-addressed key namespace used when sealing and hydrating pages.
+    /// Content-addressed key namespace used when freezing and hydrating pages and slots.
     pub fn namespace(&self) -> &KeyNamespace {
         &self.namespace
     }
 
-    /// Returns current capacity and free counts across `ledger` and the local `PerSeq` slot pool.
-    pub fn stats(&self, ledger: &dyn PageLedger) -> PoolStats {
-        let (usable_slots, free_slots, quarantined_slots) = self.slots.counts();
+    /// Returns current capacity and free counts across [`PAGED_ARENA`] and [`PER_SEQ_ARENA`].
+    pub fn stats(&self, cache: &VeriCache) -> PoolStats {
         let (total_pages, free_pages) = if self.is_unpaged() {
             (0, 0)
         } else {
-            (
-                self.effective_total_pages(ledger),
-                ledger.free_pages() as usize,
-            )
+            let tier = hot_tier(cache, PAGED_ARENA);
+            let stats = cache.tier_stats(PAGED_ARENA, tier);
+            let total = stats.map_or(0, |s| {
+                self.config
+                    .total_pages
+                    .min(s.total_blocks.saturating_sub(s.reserved_prefix_blocks))
+                    as usize
+            });
+            let free = stats.map_or(0, |s| s.free_blocks as usize);
+            (total, free)
         };
+
+        let (usable_slots, free_slots, quarantined_slots) = if !self.config.has_per_seq {
+            (0, 0, 0)
+        } else {
+            let tier = hot_tier(cache, PER_SEQ_ARENA);
+            let stats = cache.tier_stats(PER_SEQ_ARENA, tier);
+            let usable = stats.map_or(0, |s| {
+                self.config
+                    .usable_slots()
+                    .min(s.total_blocks.saturating_sub(s.reserved_prefix_blocks))
+                    as usize
+            });
+            let free = stats.map_or(0, |s| s.free_blocks as usize);
+            let quarantined = stats.map_or(0, |s| s.draining_blocks as usize);
+            (usable, free, quarantined)
+        };
+
         PoolStats {
             total_pages,
             free_pages,
@@ -89,12 +128,9 @@ impl Pool {
         }
     }
 
-    /// Polls `ledger` to retire in-flight writes/fences and reclaims every quarantined `PerSeq`
-    /// slot whose [`ComputeSyncToken`] watermark has retired.
-    pub fn poll(&self, ledger: &mut dyn PageLedger) -> Result<ReapSummary, PoolError> {
-        let summary = ledger.poll_and_reap().map_err(map_cache_err)?;
-        let _ = self.slots.reap_retired(ledger);
-        Ok(summary)
+    /// Polls `cache` to retire in-flight writes/fences and reclaim draining pages and slots.
+    pub fn poll(&self, cache: &mut VeriCache) -> Result<PollReport, PoolError> {
+        cache.poll().map_err(map_cache_err)
     }
 
     /// Computes pages required to hold `tokens` tokens (`0` for unpaged per-sequence-only pools).
@@ -111,12 +147,44 @@ impl Pool {
         self.config.total_pages == 0
     }
 
-    fn effective_total_pages(&self, ledger: &dyn PageLedger) -> usize {
+    pub(super) fn effective_total_pages(&self, cache: &VeriCache) -> usize {
         if self.is_unpaged() {
-            0
-        } else {
-            (self.config.total_pages.min(ledger.total_pages())) as usize
+            return 0;
         }
+        let tier = hot_tier(cache, PAGED_ARENA);
+        cache.tier_stats(PAGED_ARENA, tier).map_or(0, |s| {
+            self.config
+                .total_pages
+                .min(s.total_blocks.saturating_sub(s.reserved_prefix_blocks)) as usize
+        })
+    }
+
+    pub(super) fn effective_usable_slots(&self, cache: &VeriCache) -> usize {
+        if !self.config.has_per_seq {
+            return 0;
+        }
+        let tier = hot_tier(cache, PER_SEQ_ARENA);
+        cache.tier_stats(PER_SEQ_ARENA, tier).map_or(0, |s| {
+            self.config
+                .usable_slots()
+                .min(s.total_blocks.saturating_sub(s.reserved_prefix_blocks)) as usize
+        })
+    }
+
+    pub(super) fn make_busy(
+        &self,
+        cache: &VeriCache,
+        needed_pages: usize,
+        needed_slots: usize,
+    ) -> PoolError {
+        let stats = self.stats(cache);
+        PoolError::Denied(Denied::Busy {
+            needed_pages,
+            free_pages: stats.free_pages,
+            needed_slots,
+            free_slots: stats.free_slots,
+            quarantined_slots: stats.quarantined_slots,
+        })
     }
 
     pub(super) fn check_pool_id(&self, actual_pool: u64) -> Result<(), PoolError> {
@@ -129,20 +197,21 @@ impl Pool {
         Ok(())
     }
 
-    /// Atomically reserves `needed_pages` from `ledger` and optionally 1 slot from `self.slots`.
-    /// On any failure, rolls back every partial reservation immediately with zero leaks.
+    /// Atomically allocates `needed_pages` from [`PAGED_ARENA`] and optionally 1 slot from
+    /// [`PER_SEQ_ARENA`]. On any failure, rolls back every partial allocation immediately with
+    /// zero leaks and maps `CacheError::TierFull` to [`Denied::Busy`] without hidden eviction.
     pub(super) fn reserve_atomic(
         &self,
-        ledger: &mut dyn PageLedger,
+        cache: &mut VeriCache,
         total_sequence_pages: usize,
         needed_pages: usize,
         total_sequence_slots: usize,
         need_slot: bool,
-    ) -> Result<(VecDeque<ReservedPage>, Option<OwnedSlot>), PoolError> {
-        let cap_pages = self.effective_total_pages(ledger);
+    ) -> Result<(VecDeque<MutBlock>, Option<MutBlock>), PoolError> {
+        let cap_pages = self.effective_total_pages(cache);
+        let usable_slots = self.effective_usable_slots(cache);
         let needed_slots = usize::from(need_slot);
         let required_total_slots = total_sequence_slots.max(needed_slots);
-        let (usable_slots, free_slots, quarantined_slots) = self.slots.counts();
 
         if total_sequence_pages > cap_pages
             || needed_pages > cap_pages
@@ -156,48 +225,47 @@ impl Pool {
             }));
         }
 
-        if needed_slots > free_slots {
-            return Err(PoolError::Denied(Denied::Busy {
-                needed_pages,
-                free_pages: ledger.free_pages() as usize,
-                needed_slots,
-                free_slots,
-                quarantined_slots,
-            }));
-        }
+        let slot = if need_slot {
+            let slot_tier = hot_tier(cache, PER_SEQ_ARENA);
+            match cache.alloc_mut(PER_SEQ_ARENA, slot_tier) {
+                Ok(blk) => {
+                    if blk.slot_index() == NULL_SLOT_ID {
+                        let _ = cache.free_mut(blk, FreeFence::None);
+                        return Err(PoolError::CacheBridge {
+                            detail: format!(
+                                "PER_SEQ_ARENA returned reserved NULL_SLOT_ID ({NULL_SLOT_ID}); ensure reserved_prefix_blocks = 1"
+                            ),
+                        });
+                    }
+                    Some(blk)
+                }
+                Err(err) => {
+                    if is_tier_full(&err) {
+                        return Err(self.make_busy(cache, needed_pages, needed_slots));
+                    }
+                    return Err(map_cache_err(err));
+                }
+            }
+        } else {
+            None
+        };
 
-        let slot = self
-            .slots
-            .reserve(
-                required_total_slots,
-                need_slot,
-                needed_pages,
-                ledger.free_pages() as usize,
-            )
-            .map_err(PoolError::Denied)?;
-
+        let page_tier = hot_tier(cache, PAGED_ARENA);
         let mut reserved = VecDeque::with_capacity(needed_pages);
         for _ in 0..needed_pages {
-            match ledger.reserve_page() {
+            match cache.alloc_mut(PAGED_ARENA, page_tier) {
                 Ok(page) => reserved.push_back(page),
                 Err(err) => {
                     for p in reserved {
-                        let _ = ledger.abort_reserved(p, None);
+                        let _ = cache.free_mut(p, FreeFence::None);
                     }
                     if let Some(s) = slot {
-                        s.cancel();
+                        let _ = cache.free_mut(s, FreeFence::None);
                     }
-                    if !err.is_capacity_exhausted() {
-                        return Err(map_cache_err(err));
+                    if is_tier_full(&err) {
+                        return Err(self.make_busy(cache, needed_pages, needed_slots));
                     }
-                    let (_, cur_free_slots, cur_q_slots) = self.slots.counts();
-                    return Err(PoolError::Denied(Denied::Busy {
-                        needed_pages,
-                        free_pages: ledger.free_pages() as usize,
-                        needed_slots,
-                        free_slots: cur_free_slots,
-                        quarantined_slots: cur_q_slots,
-                    }));
+                    return Err(map_cache_err(err));
                 }
             }
         }
@@ -208,12 +276,12 @@ impl Pool {
     /// Allocates a fresh writable [`Lease`] with capacity for `initial_tokens` tokens.
     pub fn lease(
         &self,
-        ledger: &mut dyn PageLedger,
+        cache: &mut VeriCache,
         initial_tokens: usize,
     ) -> Result<(Lease, CopyPlan), PoolError> {
         let needed_pages = self.pages_for_tokens(initial_tokens);
         let (reserved, slot) = self.reserve_atomic(
-            ledger,
+            cache,
             needed_pages,
             needed_pages,
             usize::from(self.config.has_per_seq),
@@ -221,9 +289,9 @@ impl Pool {
         )?;
         let mut plan = CopyPlan::default();
         if let Some(ref owned) = slot {
-            plan.zero_slots.push(owned.slot_id());
+            plan.zero_slots.push(owned.slot_index());
         }
-        let page_table: Vec<u32> = reserved.iter().map(ReservedPage::page_id).collect();
+        let page_table: Vec<u32> = reserved.iter().map(MutBlock::slot_index).collect();
         let lease = Lease {
             pool_id: self.id,
             tokens_per_page: self.config.tokens_per_page,
@@ -246,10 +314,10 @@ impl Pool {
     ///
     /// Full frozen pages within `prefix_len` are shared zero-copy via [`Arc<PageNode>`]
     /// (including `Sealing` local checkpoints). Any partial tail page or per-sequence slot is
-    /// scheduled via [`CopyPlan`], carrying `wait_events` if the source tail page is `Sealing`.
+    /// scheduled via [`CopyPlan`], carrying `wait_events` if the source block is `Sealing`.
     pub fn lease_from(
         &self,
-        ledger: &mut dyn PageLedger,
+        cache: &mut VeriCache,
         checkpoint: &Checkpoint,
         prefix_len: usize,
         target_tokens: usize,
@@ -301,7 +369,7 @@ impl Pool {
         };
 
         let (reserved, slot) = self.reserve_atomic(
-            ledger,
+            cache,
             total_pages,
             needed_writable,
             usize::from(self.config.has_per_seq),
@@ -313,10 +381,10 @@ impl Pool {
         if let Some(ref node) = shared_chain {
             page_table.extend(node.collect_pages());
         }
-        page_table.extend(reserved.iter().map(ReservedPage::page_id));
+        page_table.extend(reserved.iter().map(MutBlock::slot_index));
 
         let (sealed_hasher, unsealed_tokens) = if self.is_unpaged() {
-            (PrefixHasher::new(), Vec::new())
+            (checkpoint.sealed_hasher.clone(), Vec::new())
         } else if prefix_len == checkpoint.token_len {
             (
                 checkpoint.sealed_hasher.clone(),
@@ -336,18 +404,20 @@ impl Pool {
         if let Some(ref tail_node) = src_tail_node {
             let dst_tail = page_table[full_pages];
             plan.page_copies.push((tail_node.page_id(), dst_tail));
-            if let Some(fence) = tail_node.writer_fence() {
+            plan.pinned_sources.push(tail_node.block.clone());
+            if let Some(fence) = tail_node.ready_fence() {
                 plan.wait_events.push(fence);
             }
         }
         if let Some(ref dst_slot) = slot {
             if let Some(ref src_slot) = checkpoint.slot {
-                plan.slot_copy = Some((src_slot.slot_id(), dst_slot.slot_id()));
-                if let Some(fence) = checkpoint.slot_fence() {
+                plan.slot_copy = Some((src_slot.slot_index(), dst_slot.slot_index()));
+                plan.pinned_sources.push(src_slot.clone());
+                if let Some(fence) = src_slot.ready_fence() {
                     plan.wait_events.push(fence);
                 }
             } else {
-                plan.zero_slots.push(dst_slot.slot_id());
+                plan.zero_slots.push(dst_slot.slot_index());
             }
         }
 
@@ -371,7 +441,7 @@ impl Pool {
     /// Extends an existing [`Lease`] so it holds capacity for at least `target_tokens` tokens.
     pub fn ensure_capacity(
         &self,
-        ledger: &mut dyn PageLedger,
+        cache: &mut VeriCache,
         lease: &mut Lease,
         target_tokens: usize,
     ) -> Result<(), PoolError> {
@@ -384,11 +454,10 @@ impl Pool {
         if needed_pages == 0 {
             return Ok(());
         }
-        let (new_reserved, _) =
-            self.reserve_atomic(ledger, target_pages, needed_pages, 0, false)?;
+        let (new_reserved, _) = self.reserve_atomic(cache, target_pages, needed_pages, 0, false)?;
         for mut page in new_reserved {
-            page.set_abort_stream(lease.in_flight_stream);
-            lease.page_table.push(page.page_id());
+            page.set_drop_fence(lease.in_flight_stream);
+            lease.page_table.push(page.slot_index());
             lease.reserved.push_back(page);
         }
         Ok(())
@@ -397,7 +466,7 @@ impl Pool {
     /// Ensures `lease` has capacity for `extra_tokens` additional tokens beyond `lease.filled_len()`.
     pub fn grow(
         &self,
-        ledger: &mut dyn PageLedger,
+        cache: &mut VeriCache,
         lease: &mut Lease,
         extra_tokens: usize,
     ) -> Result<(), PoolError> {
@@ -412,32 +481,32 @@ impl Pool {
                 .ok_or_else(|| PoolError::InvalidLength {
                     detail: "target token count overflow in grow".to_owned(),
                 })?;
-        self.ensure_capacity(ledger, lease, target_tokens)
+        self.ensure_capacity(cache, lease, target_tokens)
     }
 
-    /// Seals all newly completed full pages in `lease` (`shared_pages .. filled_len / tpp`) in
-    /// place via [`PageLedger::seal_reserved`], redirecting `lease.page_table[p]` to the canonical
-    /// page ID whenever `VeriCache` deduplicates a concurrent identical prefix page.
+    /// Freezes all newly completed full pages in `lease` (`shared_pages .. filled_len / tpp`) in
+    /// place via `VeriCache`, redirecting `lease.page_table[p]` to the canonical page ID whenever
+    /// `VeriCache` deduplicates a concurrent identical prefix page (`SealMode::InsertIfAbsent`).
     pub fn seal_full_pages(
         &self,
-        ledger: &mut dyn PageLedger,
+        cache: &mut VeriCache,
         lease: &mut Lease,
-        stream: Option<ComputeStreamId>,
+        stream: Option<StreamId>,
     ) -> Result<usize, PoolError> {
         self.check_pool_id(lease.pool_id)?;
         if self.is_unpaged() {
             return Ok(0);
         }
         let target_full = lease.filled_len / self.config.tokens_per_page as usize;
-        self.seal_full_pages_up_to(ledger, lease, target_full, stream)
+        self.seal_full_pages_up_to(cache, lease, target_full, stream)
     }
 
     pub(super) fn seal_full_pages_up_to(
         &self,
-        ledger: &mut dyn PageLedger,
+        cache: &mut VeriCache,
         lease: &mut Lease,
         target_full: usize,
-        stream: Option<ComputeStreamId>,
+        stream: Option<StreamId>,
     ) -> Result<usize, PoolError> {
         if self.is_unpaged() || target_full <= lease.shared_pages {
             return Ok(0);
@@ -469,20 +538,20 @@ impl Pool {
                     detail: format!("missing reserved page at logical index {page_idx}"),
                 });
             };
-            let outcome = match ledger.seal_reserved(reserved_page, key, stream) {
+            let outcome = match freeze_block(cache, reserved_page, key, stream) {
                 Ok(out) => out,
-                Err(err) => {
-                    // Preserve `page_table.len() == shared_pages + reserved.len()` on error.
-                    lease.page_table.remove(page_idx);
+                Err((err, returned_block)) => {
+                    // Restore `returned_block` at front so `page_table` stays consistent.
+                    lease.reserved.push_front(returned_block);
                     return Err(map_cache_err(err));
                 }
             };
 
             lease.unsealed_tokens.drain(..tpp);
             lease.sealed_hasher = next_hasher;
-            lease.page_table[page_idx] = outcome.lease.page_id();
+            lease.page_table[page_idx] = outcome.block.slot_index();
             lease.shared_chain = Some(PageNode::new(
-                outcome.lease,
+                outcome.block,
                 page_tokens,
                 lease.shared_chain.take(),
             ));

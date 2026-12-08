@@ -139,6 +139,7 @@ impl FrameTable {
     fn append_empty(
         &mut self,
         tier: TierId,
+        reserved: bool,
         Ghost(slot): Ghost<SlotRef>,
         Tracked(tok): Tracked<SlotToken>,
         _table: &TimelineTable,
@@ -164,7 +165,9 @@ impl FrameTable {
             final(self).ghosts_spec()@[old(self).metas_spec().len() as nat].slot == slot,
             final(self).ghosts_spec()@[old(self).metas_spec().len() as nat].tier == tier,
             final(self).metas_spec()[old(self).metas_spec().len() as int].state == STATE_EMPTY,
-            final(self).metas_spec()[old(self).metas_spec().len() as int].queued(),
+            final(self).metas_spec()[old(self).metas_spec().len() as int].queued() == !reserved,
+            final(self).metas_spec()[old(self).metas_spec().len() as int].reserved() == reserved,
+            !final(self).metas_spec()[old(self).metas_spec().len() as int].token_checked_out(),
             final(self).overflow_seqs_spec()[old(self).metas_spec().len() as int]@ == Seq::<
                 u64,
             >::empty(),
@@ -175,15 +178,21 @@ impl FrameTable {
                 ).metas_spec()[i as int] && final(self).overflow_seqs_spec()[i as int] == old(
                     self,
                 ).overflow_seqs_spec()[i as int],
-            final(self).ready_queue_spec()[tier.index() as int]@ == old(
-                self,
-            ).ready_queue_spec()[tier.index() as int]@.push(
-                FrameId(old(self).metas_spec().len() as u32),
-            ),
+            final(self).ready_queue_spec()[tier.index() as int]@ == if reserved {
+                old(self).ready_queue_spec()[tier.index() as int]@
+            } else {
+                old(self).ready_queue_spec()[tier.index() as int]@.push(
+                    FrameId(old(self).metas_spec().len() as u32),
+                )
+            },
     {
         let idx = self.metas.len();
         let t = tier.as_index();
-        let m = FrameSyncMeta::empty();
+        let m = if reserved {
+            FrameSyncMeta::reserved_empty()
+        } else {
+            FrameSyncMeta::empty()
+        };
         let ovf = Vec::new();
         let tracked g = FrameGhost {
             slot,
@@ -196,12 +205,15 @@ impl FrameTable {
             bound_version: None,
         };
         assert(m.valid_tickets(_table));
+        assert(2u8 & 1u8 == 0u8 && 2u8 & 2u8 != 0u8 && 2u8 & 4u8 == 0u8 && 2u8 & 8u8 == 0u8)
+            by (bit_vector);
+        assert(4u8 & 1u8 == 0u8 && 4u8 & 2u8 == 0u8 && 4u8 & 4u8 != 0u8 && 4u8 & 8u8 == 0u8)
+            by (bit_vector);
         assert(g.authority(m, tok.instance_id()));
         assert(g.frontier() == untouched());
         assert(g.covered(m, ovf@, _table, slot.loc.node, ledger));
         assert(g.binding(m, _table));
-        assert(2u8 & 2u8 != 0u8 && 2u8 & 1u8 == 0u8) by (bit_vector);
-        assert(m.reusable(ovf@, _table));
+        assert(!reserved ==> m.reusable(ovf@, _table));
         assert(g.valid(
             m,
             ovf@,
@@ -218,7 +230,9 @@ impl FrameTable {
         proof {
             self.ghosts.borrow_mut().tracked_insert(idx as nat, g);
         }
-        self.ready_queue[t].push(FrameId(idx as u32));
+        if !reserved {
+            self.ready_queue[t].push(FrameId(idx as u32));
+        }
         assert forall|u: int| 0 <= u < self.num_tiers_spec() implies #[trigger] self.tier_queues(
             u,
             _table,
@@ -231,9 +245,11 @@ impl FrameTable {
                 f.0 < self.metas_spec().len() && self.frame(f).tier.index() == u && self.meta(
                     f,
                 ).state == STATE_EMPTY && self.meta(f).queued() && !self.meta(f).overflow()
-                    && self.meta(f).reusable(self.ovf(f), _table)
+                    && !self.meta(f).reserved() && !self.meta(f).token_checked_out() && self.meta(
+                    f,
+                ).reusable(self.ovf(f), _table)
             } by {
-                if u != t || i < ready.len() - 1 {
+                if reserved || u != t || i < ready.len() - 1 {
                     assert(old(self).ready_queue_spec()[u][i].0 < idx);
                 }
             }
@@ -241,7 +257,8 @@ impl FrameTable {
                 let f = #[trigger] draining[i];
                 f.0 < self.metas_spec().len() && self.frame(f).tier.index() == u && self.meta(
                     f,
-                ).state == STATE_DRAINING && !self.meta(f).queued()
+                ).state == STATE_DRAINING && !self.meta(f).queued() && !self.meta(f).reserved()
+                    && !self.meta(f).token_checked_out()
             } by {
                 assert(old(self).draining_queue_spec()[u][i].0 < idx);
             }
@@ -290,6 +307,7 @@ impl FrameTable {
         Ghost(slots): Ghost<Seq<SlotRef>>,
         Tracked(tokens): Tracked<Map<usize, SlotToken>>,
         num_frames: usize,
+        reserved_prefix_blocks: usize,
         table: &TimelineTable,
         Tracked(ledger): Tracked<&KnowledgeLedger>,
         Ghost(node): Ghost<NodeId>,
@@ -297,6 +315,7 @@ impl FrameTable {
         requires
             old(self).well_formed(ledger.submitted.instance_id(), node, table, ledger),
             slots.len() == num_frames,
+            reserved_prefix_blocks < num_frames,
             old(self).metas_spec().len() + num_frames <= u32::MAX,
             tier.valid(old(self).num_tiers_spec()),
             slab_slots_ready(
@@ -332,14 +351,19 @@ impl FrameTable {
                 old(self).metas_spec().len() <= j < final(self).metas_spec().len() ==> (
                 #[trigger] final(self).ghosts_spec()@[j]).tier == tier
                     && final(self).metas_spec()[j as int].state == STATE_EMPTY
-                    && final(self).metas_spec()[j as int].queued(),
+                    && final(self).metas_spec()[j as int].queued() == (j >= old(
+                    self,
+                ).metas_spec().len() + reserved_prefix_blocks)
+                    && final(self).metas_spec()[j as int].reserved() == (j < old(
+                    self,
+                ).metas_spec().len() + reserved_prefix_blocks),
             forall|j: int|
                 0 <= j < num_frames ==> (#[trigger] final(self).ghosts_spec()@[(old(
                     self,
                 ).metas_spec().len() + j) as nat]).slot == slots[j],
             final(self).ready_queue_spec()[tier.index() as int].len() == old(
                 self,
-            ).ready_queue_spec()[tier.index() as int].len() + num_frames,
+            ).ready_queue_spec()[tier.index() as int].len() + (num_frames - reserved_prefix_blocks),
     {
         let t = tier.as_index();
         let tracked mut tokens = tokens;
@@ -376,6 +400,7 @@ impl FrameTable {
         while i < num_frames
             invariant
                 i <= num_frames,
+                reserved_prefix_blocks < num_frames,
                 self.num_tiers_spec() == old(self).num_tiers_spec(),
                 self.frame_size_spec() == old(self).frame_size_spec(),
                 self.tier_frame_sizes_spec() == old(self).tier_frame_sizes_spec(),
@@ -383,7 +408,11 @@ impl FrameTable {
                 self.versions == old(self).versions,
                 self.metas_spec().len() == first + i,
                 self.well_formed(id, node, table, ledger),
-                self.ready_queue_spec()[t as int].len() == ready + i,
+                self.ready_queue_spec()[t as int].len() == ready + if i <= reserved_prefix_blocks {
+                    0usize
+                } else {
+                    (i - reserved_prefix_blocks) as usize
+                },
                 forall|j: nat|
                     j < first ==> #[trigger] self.ghosts_spec()@[j] == old(self).ghosts_spec()@[j]
                         && self.metas_spec()[j as int] == old(self).metas_spec()[j as int]
@@ -393,7 +422,9 @@ impl FrameTable {
                 forall|j: nat|
                     first <= j < first + i ==> (#[trigger] self.ghosts_spec()@[j]).tier == tier
                         && self.metas_spec()[j as int].state == STATE_EMPTY
-                        && self.metas_spec()[j as int].queued(),
+                        && self.metas_spec()[j as int].queued() == (j >= first
+                        + reserved_prefix_blocks) && self.metas_spec()[j as int].reserved() == (j
+                        < first + reserved_prefix_blocks),
                 forall|j: nat|
                     first <= j < first + i ==> (#[trigger] self.ghosts_spec()@[j]).slot == slots[(j
                         - first) as int],
@@ -417,7 +448,8 @@ impl FrameTable {
                 }
             }
             let ghost before = *self;
-            self.append_empty(tier, Ghost(slot), Tracked(tok), table, Tracked(ledger));
+            let is_reserved = i < reserved_prefix_blocks;
+            self.append_empty(tier, is_reserved, Ghost(slot), Tracked(tok), table, Tracked(ledger));
             assert forall|j: nat| j < first implies #[trigger] self.ghosts_spec()@[j] == old(
                 self,
             ).ghosts_spec()@[j] && self.metas_spec()[j as int] == old(self).metas_spec()[j as int]
@@ -449,7 +481,7 @@ impl FrameTable {
             version != VersionId::NONE,
         ensures
             final(self).consistent(v),
-            final(self).preserves_initializing(old(self), None),
+            final(self).preserves_in_flight(old(self), None),
             final(self).same_directory(old(self)),
             final(self).same_other_pins(old(self), None),
             r matches Err(_) ==> *final(self) == *old(self),
@@ -457,11 +489,16 @@ impl FrameTable {
                 let g = final(self).frame(f);
                 let m = final(self).meta(f);
                 &&& old(self).meta(f).state == STATE_EMPTY
-                &&& f.0 < final(self).metas.len() && m.state == STATE_INITIALIZING && g.tier == tier
+                &&& !old(self).meta(f).reserved()
+                &&& f.0 < final(self).metas.len() && m.state == STATE_SEALING && g.tier == tier
                 &&& g.bound_key == Some(key) && g.bound_version == Some(version) && !m.queued()
+                &&& !m.reserved() && !m.token_checked_out()
+                &&& m.active_local_reads == 0 && m.active_fenced_leases == 0
                 &&& g.writable(v.id(), v.node, &v.ledger, ISet::empty())
                 &&& !m.overflow() && forall|i: int|
                     0 <= i < 5 ==> table.retired(#[trigger] m.ticket(i))
+                &&& forall|j: int|
+                    0 <= j < 4 ==> #[trigger] m.inline_read_tickets[j] == Ticket::NONE
             },
     {
         let Some(f) = self.alloc_ready_frame(tier, Ghost(v)) else {
@@ -471,7 +508,7 @@ impl FrameTable {
         proof {
             self.lemma_observed_reusable_admits_any_write(f, table, v.node, &v.ledger);
         }
-        self.begin_initializing(f, key, version, table, Ghost(v)).unwrap();
+        self.begin_sealing(f, Some(key), Some(version), table, Ghost(v)).unwrap();
         assert forall|i: int| 0 <= i < 5 implies table.retired(
             #[trigger] self.meta(f).ticket(i),
         ) by {
@@ -482,7 +519,11 @@ impl FrameTable {
             }
         }
         assert(self.frame(f).tier == tier);
-        assert(!self.meta(f).queued() && !self.meta(f).overflow());
+        assert(self.valid_frame(f, v));
+        assert(!self.meta(f).queued() && !self.meta(f).reserved() && !self.meta(
+            f,
+        ).token_checked_out() && !self.meta(f).overflow());
+        assert(self.meta(f).active_local_reads == 0 && self.meta(f).active_fenced_leases == 0);
         assert(self.frame(f).writable(v.id(), v.node, &v.ledger, ISet::empty()));
         Ok(f)
     }
@@ -505,7 +546,7 @@ impl FrameTable {
             version != VersionId::NONE,
         ensures
             final(self).consistent(v),
-            final(self).preserves_initializing(old(self), None),
+            final(self).preserves_in_flight(old(self), None),
             final(self).same_directory(old(self)),
             final(self).same_other_pins(old(self), None),
             r matches Err(_) ==> *final(self) == *old(self),
@@ -513,26 +554,43 @@ impl FrameTable {
                 let g = final(self).frame(f);
                 let m = final(self).meta(f);
                 &&& old(self).meta(f).state == STATE_EMPTY
-                &&& f.0 < final(self).metas_spec().len() && m.state == STATE_INITIALIZING && g.tier
+                &&& !old(self).meta(f).reserved()
+                &&& f.0 < final(self).metas_spec().len() && m.state == STATE_SEALING && g.tier
                     == tier
                 &&& g.bound_key == Some(key) && g.bound_version == Some(version) && !m.queued()
+                &&& !m.reserved() && m.token_checked_out()
                 &&& g.token is None
                 &&& slot_is_owned(tok@, v.id(), g.slot.loc)
                 &&& write_admitted(slot_frontier(tok@), v.ledger.citations(v.node))
                 &&& !m.overflow() && forall|i: int|
                     0 <= i < 5 ==> table.retired(#[trigger] m.ticket(i))
+                &&& forall|j: int|
+                    0 <= j < 4 ==> #[trigger] m.inline_read_tickets[j] == Ticket::NONE
             },
     {
         let f = self.reserve_ready(tier, key, version, table, Ghost(v))?;
         let ghost reserved = *self;
-        let Tracked(tok) = self.checkout_initializing_token(f, Ghost(v));
+        let Tracked(tok) = self.checkout_in_flight_token(f, Ghost(v));
         proof {
+            let fl = reserved.meta(f).flags;
+            assert((fl | 8u8) & 1u8 == (fl & 1u8) && (fl | 8u8) & 2u8 == (fl & 2u8) && (fl | 8u8)
+                & 4u8 == (fl & 4u8) && (fl | 8u8) & 8u8 != 0u8) by (bit_vector);
+            assert(self.meta(f).state == STATE_SEALING && !self.meta(f).queued() && !self.meta(
+                f,
+            ).reserved() && self.meta(f).token_checked_out() && !self.meta(f).overflow());
+            assert forall|i: int| 0 <= i < 5 implies table.retired(
+                #[trigger] self.meta(f).ticket(i),
+            ) by {
+                assert(self.meta(f).ticket(i) == reserved.meta(f).ticket(i));
+            }
             assert(v.ledger.citations(v.node).union(ISet::empty()) =~= v.ledger.citations(v.node));
             assert(write_admitted(slot_frontier(tok), v.ledger.citations(v.node)));
             assert forall|g: FrameId|
-                g.0 < old(self).metas.len() && (#[trigger] old(self).meta(g)).state
-                    == STATE_INITIALIZING implies self.meta(g) == old(self).meta(g) && self.frame(g)
-                == old(self).frame(g) by {
+                g.0 < old(self).metas.len() && old(self).in_flight_frame(
+                    g,
+                ) implies #[trigger] self.meta(g) == old(self).meta(g) && self.frame(g) == old(
+                self,
+            ).frame(g) by {
                 assert(g != f);
                 assert(reserved.meta(g) == old(self).meta(g));
             }

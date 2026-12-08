@@ -5,9 +5,9 @@ use crate::domain::*;
 use crate::host;
 use crate::memory::HostSlice;
 use crate::rdma::*;
-use crate::transport::{ByteTransport, Channel};
 #[cfg(verus_only)]
-use crate::transport::{Statement, covers, share_matches, slot_matches};
+use crate::transport::{covers, share_matches, slot_matches, Statement};
+use crate::transport::{ByteTransport, Channel};
 #[cfg(verus_only)]
 use foundation::tracked::*;
 use vstd::prelude::*;

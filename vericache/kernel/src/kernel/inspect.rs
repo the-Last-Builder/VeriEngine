@@ -50,6 +50,7 @@ impl CacheCore {
         self.version_registry_enabled
     }
 
+    #[verifier::when_used_as_spec(version_registry_enabled_spec)]
     pub fn version_registry_enabled(&self) -> (enabled: bool)
         ensures
             enabled == self.version_registry_enabled_spec(),

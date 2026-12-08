@@ -1,15 +1,17 @@
-//! Standalone Milestone 3 RDMA READ pull state machine supporting both
+//! Standalone RDMA READ pull state machine supporting both
 //! host-DRAM (`PullTarget::Host`) and GPUDirect RDMA (`PullTarget::GpuGdr`,
 //! enforcing mandatory post-CQE `MemoryRegion::complete_gdr_slot` BAR1 flush).
+#[cfg(verus_only)]
+use super::batch::{lemma_timeline_events_preserved_refl, timeline_events_preserved};
 use super::*;
 #[cfg(verus_only)]
-use crate::frame::{STATE_INITIALIZING, STATE_PUBLISHED};
+use crate::frame::{STATE_PUBLISHED, STATE_SEALING};
 use crate::kernel::WriteHandle;
 #[cfg(verus_only)]
 use crate::provenance::{
-    GuardedReplicaCopy, ValueCertificate, certificate_valid_in, complete_receipts,
-    copied_slice_certificate, event_succeeded, ledger_consistent_with_history, replica_valid,
-    revoked_submap, source_slice_valid,
+    certificate_valid_in, complete_receipts, copied_slice_certificate, event_succeeded,
+    ledger_consistent_with_history, replica_valid, revoked_submap, source_slice_valid,
+    GuardedReplicaCopy, ValueCertificate,
 };
 use crate::timeline::DataOperation;
 #[cfg(verus_only)]
@@ -35,9 +37,9 @@ broadcast use {
 /// Destination slab class for an RDMA READ pull.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PullTarget {
-    /// Pull directly into `RdmaBackend::host_mr` via `rdma::post_rdma_read`.
+    /// Pull directly into `RdmaBackend::host_mrs` via `rdma::post_rdma_read`.
     Host,
-    /// Pull directly into `RdmaBackend::gpu_mr` via `rdma::post_rdma_read_gdr`
+    /// Pull directly into `RdmaBackend::gpu_mrs` via `rdma::post_rdma_read_gdr`
     /// and seal the destination `SlotToken` until `mr.complete_gdr_slot` flushes BAR1 writes.
     GpuGdr,
 }
@@ -70,15 +72,26 @@ pub enum PullOutcome {
 }
 
 impl InFlightRdmaPull {
-    pub open(crate) spec fn valid(&self, rdma: &RdmaBackend, core: &CacheCore) -> bool {
+    pub open(crate) spec fn valid_with(
+        &self,
+        timeline_id: TimelineId,
+        gpu_mrs: Seq<RegisteredSlab>,
+        core: &CacheCore,
+    ) -> bool {
         &&& self.ticket != Ticket::NONE
-        &&& self.ticket.timeline_id() == rdma.timeline_id
+        &&& self.ticket.timeline_id() == timeline_id
         &&& self.ticket.sequence() == self.wr_id
-        &&& core.timelines_spec().issued(rdma.timeline_id, self.wr_id)
-        &&& core.timelines_spec().events_spec()@[(rdma.timeline_id, self.wr_id)] == self.writer@
+        &&& core.timelines_spec().issued(timeline_id, self.wr_id)
+        &&& core.timelines_spec().events_spec()@[(timeline_id, self.wr_id)] == self.writer@
         &&& self.handle.frame.0 < core.frames_spec().metas_spec().len()
-        &&& core.frames_spec().meta(self.handle.frame).state == STATE_INITIALIZING
+        &&& core.frames_spec().meta(self.handle.frame).state == STATE_SEALING
         &&& !core.frames_spec().meta(self.handle.frame).queued()
+        &&& !core.frames_spec().meta(self.handle.frame).reserved()
+        &&& !core.frames_spec().meta(self.handle.frame).overflow()
+        &&& forall|j: int|
+            0 <= j < 4 ==> (#[trigger] core.frames_spec().meta(
+                self.handle.frame,
+            ).inline_read_tickets[j]) == Ticket::NONE
         &&& core.frames_spec().frame(self.handle.frame).token is None
         &&& core.frames_spec().frame(self.handle.frame).tier == self.handle.tier
         &&& core.frames_spec().frame(self.handle.frame).slot == self.handle.slot@
@@ -119,8 +132,9 @@ impl InFlightRdmaPull {
                     last_writer: Some(self.writer@),
                     readers: ISet::empty(),
                 })
-                &&& rdma.effective_gpu_mr_spec() matches Some(s) && s.owns(self.handle.frame)
-                    && s.mr.gpu_device_spec() is Some && s.mr.space() == self.handle.slot@.loc.space
+                &&& RdmaBackend::slab_for_frame_spec(gpu_mrs, self.handle.frame) matches Some(s)
+                    && s.owns(self.handle.frame) && s.mr.gpu_device_spec() is Some && s.mr.space()
+                    == self.handle.slot@.loc.space
             },
             (PullTarget::GpuGdr, PullSlotToken::GpuVisible(tok)) => self.visibility_flushed
                 && slot_owned(
@@ -132,22 +146,27 @@ impl InFlightRdmaPull {
             _ => false,
         }
     }
+
+    pub open(crate) spec fn valid(&self, rdma: &RdmaBackend, core: &CacheCore) -> bool {
+        self.valid_with(rdma.timeline_id, rdma.gpu_mrs@, core)
+    }
 }
 
-proof fn lemma_post_pull_cq_wf<'a>(rdma: &RdmaBackend<'a>, core: &CacheCore)
+proof fn lemma_post_pull_cq_wf(rdma: &RdmaBackend, core: &CacheCore)
     requires
         rdma.well_formed(core),
     ensures
         rdma.cq.well_formed(),
         rdma.cq.observer() == core.node(),
         rdma.cq.infos().instance_id() == core.instance_id(),
+        rdma.timeline_id < core.timelines_spec().count_spec(),
 {
     hide(CacheCore::well_formed);
     reveal(RdmaBackend::well_formed);
 }
 
-proof fn lemma_post_pull_entry_facts<'a>(
-    rdma: &RdmaBackend<'a>,
+proof fn lemma_post_pull_entry_facts(
+    rdma: &RdmaBackend,
     core: &CacheCore,
     wr_id: u64,
     handle: WriteHandle,
@@ -162,7 +181,7 @@ proof fn lemma_post_pull_entry_facts<'a>(
         wr_id <= MAX_TICKET_SEQ,
         !core.timelines_spec().issued(rdma.timeline_id, wr_id),
         handle.frame.0 < core.frames_spec().metas_spec().len(),
-        core.frames_spec().meta(handle.frame).state == STATE_INITIALIZING,
+        core.frames_spec().meta(handle.frame).state == STATE_SEALING,
         core.frames_spec().frame(handle.frame).tier == handle.tier,
         core.frames_spec().frame(handle.frame).slot == handle.slot@,
         slot_is_owned(dst_tok, core.instance_id(), handle.slot@.loc),
@@ -201,11 +220,8 @@ proof fn lemma_post_pull_entry_facts<'a>(
         closure_from(core.ledger_spec()@.submitted.map(), core.citations()).contains(
             source_cert.writer,
         ),
-        rdma.effective_host_mr_spec() matches Some(s) ==> s.well_formed(
-            core,
-            rdma.window_pool.pd(),
-        ),
-        rdma.effective_gpu_mr_spec() matches Some(s) ==> s.well_formed(core, rdma.window_pool.pd()),
+        rdma.host_mrs_wf(core),
+        rdma.gpu_mrs_wf(core),
 {
     hide(CacheCore::well_formed);
     hide(replica_valid);
@@ -215,9 +231,8 @@ proof fn lemma_post_pull_entry_facts<'a>(
     lemma_core_wf_facts(core);
     lemma_core_timelines_wf(core);
     lemma_core_frames_separated(core);
-    lemma_initializing_frame_slot_valid(core, handle.frame);
+    lemma_in_flight_frame_slot_valid(core, handle.frame);
     core.lemma_non_published_write_disjoint(handle.frame, ISet::empty().insert(handle.slot@.loc));
-    rdma.lemma_effective_slabs_wf(core);
     let before_cq = rdma::CqSnapshot::of(rdma.cq);
     if rdma.cq.in_flight().contains_key(wr_id) {
         let req = rdma.cq.in_flight()[wr_id];
@@ -234,11 +249,11 @@ proof fn lemma_post_pull_entry_facts<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-proof fn lemma_post_pull_prepare_batch<'a>(
+proof fn lemma_post_pull_prepare_batch(
     before_core: &CacheCore,
     core: &CacheCore,
-    old_rdma: &RdmaBackend<'a>,
-    rdma: &RdmaBackend<'a>,
+    old_rdma: &RdmaBackend,
+    rdma: &RdmaBackend,
     before_cq: rdma::CqSnapshot,
     wr_id: u64,
     ev: TransferEvent,
@@ -273,6 +288,7 @@ proof fn lemma_post_pull_prepare_batch<'a>(
         core.next_version_seq_spec() == before_core.next_version_seq_spec(),
         core.version_seq_limit_spec() == before_core.version_seq_limit_spec(),
         core.version_registry_spec() == before_core.version_registry_spec(),
+        core.version_registry_enabled_spec() == before_core.version_registry_enabled_spec(),
         core.spec_spec() == before_core.spec_spec(),
         core.ledger_spec()@.submitted.map() == before_core.ledger_spec()@.submitted.map(),
         core.ledger_spec()@.submitted.instance_id()
@@ -283,10 +299,8 @@ proof fn lemma_post_pull_prepare_batch<'a>(
         rdma.timeline_id == old_rdma.timeline_id,
         rdma.peer_node == old_rdma.peer_node,
         rdma.window_pool == old_rdma.window_pool,
-        rdma.host_mr == old_rdma.host_mr,
-        rdma.gpu_mr == old_rdma.gpu_mr,
-        rdma.shared_host_mr == old_rdma.shared_host_mr,
-        rdma.shared_gpu_mr == old_rdma.shared_gpu_mr,
+        rdma.host_mrs == old_rdma.host_mrs,
+        rdma.gpu_mrs == old_rdma.gpu_mrs,
         rdma.in_flight_ops == old_rdma.in_flight_ops,
         rdma.bitmap == old_rdma.bitmap,
         rdma.completed_pulls == old_rdma.completed_pulls,
@@ -326,12 +340,8 @@ proof fn lemma_post_pull_prepare_batch<'a>(
         rdma.cq.infos().instance_id() == core.instance_id(),
         rdma.window_pool.well_formed(),
         rdma.window_pool.node() == core.node(),
-        !(rdma.host_mr is Some && rdma.shared_host_mr is Some),
-        !(rdma.gpu_mr is Some && rdma.shared_gpu_mr is Some),
-        rdma.host_mr matches Some(ref s) ==> s.well_formed(core, rdma.window_pool.pd()),
-        rdma.gpu_mr matches Some(ref s) ==> s.well_formed(core, rdma.window_pool.pd()),
-        rdma.shared_host_mr matches Some(s) ==> s.well_formed_shared(core, rdma.window_pool.pd()),
-        rdma.shared_gpu_mr matches Some(s) ==> s.well_formed_shared(core, rdma.window_pool.pd()),
+        rdma.host_mrs_wf(core),
+        rdma.gpu_mrs_wf(core),
         rdma_leases_valid(rdma.active_leases@, &rdma.window_pool, &rdma.qp, core),
         rdma_control_leases_match_cq(
             rdma.active_leases@,
@@ -424,11 +434,9 @@ proof fn lemma_post_pull_prepare_batch<'a>(
         core,
     );
     reveal(FrameTable::same_layout);
-    lemma_rdma_slabs_after_init_finish(
-        &rdma.host_mr,
-        &rdma.gpu_mr,
-        rdma.shared_host_mr,
-        rdma.shared_gpu_mr,
+    lemma_rdma_slabs_same_layout(
+        rdma.host_mrs@,
+        rdma.gpu_mrs@,
         before_core,
         core,
         rdma.window_pool.pd(),
@@ -526,15 +534,15 @@ proof fn lemma_post_pull_prepare_batch<'a>(
     assert(peer_core_step(before_core, core, rdma.timeline_id)) by {
         reveal(peer_core_step_except);
         reveal(core_transition);
-        reveal(FrameTable::preserves_initializing);
+        reveal(FrameTable::preserves_in_flight);
     };
 }
 
 #[allow(clippy::too_many_arguments)]
-proof fn lemma_post_pull_finish_valid<'a>(
+proof fn lemma_post_pull_finish_valid(
     before_core: &CacheCore,
     core: &CacheCore,
-    rdma: &RdmaBackend<'a>,
+    rdma: &RdmaBackend,
     pull: &InFlightRdmaPull,
     source_cert: ValueCertificate,
     receipt: Submitted,
@@ -556,8 +564,14 @@ proof fn lemma_post_pull_finish_valid<'a>(
             ==> core.timelines_spec().events_spec()@[(rdma.timeline_id, pull.wr_id)]
             == pull.writer@,
         pull.handle.frame.0 < core.frames_spec().metas_spec().len(),
-        core.frames_spec().meta(pull.handle.frame).state == STATE_INITIALIZING,
+        core.frames_spec().meta(pull.handle.frame).state == STATE_SEALING,
         !core.frames_spec().meta(pull.handle.frame).queued(),
+        !core.frames_spec().meta(pull.handle.frame).reserved(),
+        !core.frames_spec().meta(pull.handle.frame).overflow(),
+        forall|j: int|
+            0 <= j < 4 ==> (#[trigger] core.frames_spec().meta(
+                pull.handle.frame,
+            ).inline_read_tickets[j]) == Ticket::NONE,
         core.frames_spec().frame(pull.handle.frame).token is None,
         core.frames_spec().frame(pull.handle.frame).tier == pull.handle.tier,
         core.frames_spec().frame(pull.handle.frame).slot == pull.handle.slot@,
@@ -626,8 +640,9 @@ proof fn lemma_post_pull_finish_valid<'a>(
                     last_writer: Some(pull.writer@),
                     readers: ISet::empty(),
                 })
-                &&& rdma.effective_gpu_mr_spec() matches Some(s) && s.owns(pull.handle.frame)
-                    && s.mr.gpu_device_spec() is Some && s.mr.space() == pull.handle.slot@.loc.space
+                &&& rdma.gpu_mr_for_frame_spec(pull.handle.frame) matches Some(s) && s.owns(
+                    pull.handle.frame,
+                ) && s.mr.gpu_device_spec() is Some && s.mr.space() == pull.handle.slot@.loc.space
             },
             _ => false,
         },
@@ -700,8 +715,13 @@ pub open(crate) spec fn pull_admitted(
 ) -> bool {
     &&& core.frames_spec().tier_frame_size(handle.tier) as u64 <= rdma::MAX_RDMA_MSG_LEN
     &&& handle.frame.0 < core.frames_spec().metas_spec().len()
-    &&& core.frames_spec().meta(handle.frame).state == STATE_INITIALIZING
+    &&& core.frames_spec().meta(handle.frame).state == STATE_SEALING
     &&& !core.frames_spec().meta(handle.frame).queued()
+    &&& !core.frames_spec().meta(handle.frame).reserved()
+    &&& !core.frames_spec().meta(handle.frame).overflow()
+    &&& forall|j: int|
+        0 <= j < 4 ==> (#[trigger] core.frames_spec().meta(handle.frame).inline_read_tickets[j])
+            == Ticket::NONE
     &&& core.frames_spec().frame(handle.frame).token is None
     &&& core.frames_spec().frame(handle.frame).tier == handle.tier
     &&& core.frames_spec().frame(handle.frame).slot == handle.slot@
@@ -736,19 +756,21 @@ pub open(crate) spec fn pull_admitted(
     &&& share_cap.frontier().last_writer == Some(source_cert.writer)
     &&& read_admitted(share_cap.frontier(), core.citations())
     &&& match target {
-        PullTarget::Host => rdma.effective_host_mr_spec() matches Some(s) && s.owns(handle.frame)
-            && s.mr.access().local_write && s.mr.gpu_device_spec().is_none(),
-        PullTarget::GpuGdr => rdma.effective_gpu_mr_spec() matches Some(s) && s.owns(handle.frame)
-            && s.mr.access().local_write && s.mr.gpu_device_spec() is Some,
+        PullTarget::Host => rdma.host_mr_for_frame_spec(handle.frame) matches Some(s) && s.owns(
+            handle.frame,
+        ) && s.mr.access().local_write && s.mr.gpu_device_spec().is_none(),
+        PullTarget::GpuGdr => rdma.gpu_mr_for_frame_spec(handle.frame) matches Some(s) && s.owns(
+            handle.frame,
+        ) && s.mr.access().local_write && s.mr.gpu_device_spec() is Some,
     }
 }
 
-/// Post an RDMA READ pull into a reserved initializing frame (`PullTarget::Host`
+/// Post an RDMA READ pull into a reserved sealing frame (`PullTarget::Host`
 /// or `PullTarget::GpuGdr`), recording the submission on `rdma` and `core`.
 ///
 /// On failure, returns `(err, handle, dst_tok, share_cap)` intact without leaking.
-pub(crate) fn post_pull_read<'a>(
-    rdma: &mut RdmaBackend<'a>,
+pub(crate) fn post_pull_read(
+    rdma: &mut RdmaBackend,
     core: &mut CacheCore,
     Tracked(instance): Tracked<&TransferInstance>,
     target: PullTarget,
@@ -795,12 +817,17 @@ pub(crate) fn post_pull_read<'a>(
         final(rdma).qp.source().source() == old(rdma).qp.source().source(),
         final(rdma).window_pool == old(rdma).window_pool,
         final(rdma).active_leases == old(rdma).active_leases,
-        final(rdma).host_mr == old(rdma).host_mr,
-        final(rdma).gpu_mr == old(rdma).gpu_mr,
-        final(rdma).shared_host_mr == old(rdma).shared_host_mr,
-        final(rdma).shared_gpu_mr == old(rdma).shared_gpu_mr,
+        final(rdma).host_mrs == old(rdma).host_mrs,
+        final(rdma).gpu_mrs == old(rdma).gpu_mrs,
         final(rdma).completed_pulls == old(rdma).completed_pulls,
         final(rdma).next_control_wr_id == old(rdma).next_control_wr_id,
+        final(core).timelines_spec().count_spec() == old(core).timelines_spec().count_spec(),
+        timeline_events_preserved(
+            &old(core).timelines_spec(),
+            &final(core).timelines_spec(),
+            old(rdma).timeline_id,
+        ),
+        old(rdma).pending().submap_of(final(rdma).pending()),
         match r {
             Err((_, ret_h, ret_tok, ret_sh)) => {
                 &&& ret_h == handle
@@ -811,6 +838,9 @@ pub(crate) fn post_pull_read<'a>(
             },
             Ok(pull) => {
                 &&& pull.valid(final(rdma), final(core))
+                &&& pull.wr_id == old(core).timelines_spec().next_seq_spec()[old(
+                    rdma,
+                ).timeline_id as int]
                 &&& pull.target == target
                 &&& pull.handle == handle
                 &&& pull.copy@.source == source_cert
@@ -846,6 +876,7 @@ pub(crate) fn post_pull_read<'a>(
     hide(complete_receipts);
     proof {
         lemma_post_pull_cq_wf(rdma, core);
+        lemma_timeline_events_preserved_refl(&core.timelines_spec(), rdma.timeline_id);
     }
     if rdma.cq.in_flight_count() >= rdma.cq.capacity_exec() {
         proof {
@@ -881,10 +912,12 @@ pub(crate) fn post_pull_read<'a>(
         Tracked<PullSlotToken>,
     ) = match target {
         PullTarget::Host => {
-            let slab = match (&rdma.host_mr, rdma.shared_host_mr) {
-                (Some(s), _) => s,
-                (None, Some(s)) => s,
-                (None, None) => {
+            proof {
+                rdma.lemma_mr_frame_ownership_disjoint(core, handle.frame);
+            }
+            let slab = match RdmaBackend::slab_for_frame(&rdma.host_mrs, handle.frame) {
+                Some(s) => s,
+                None => {
                     let tracked sh = remote_perm.into_shared();
                     proof {
                         assert(false);
@@ -941,10 +974,12 @@ pub(crate) fn post_pull_read<'a>(
             }
         },
         PullTarget::GpuGdr => {
-            let slab = match (&rdma.gpu_mr, rdma.shared_gpu_mr) {
-                (Some(s), _) => s,
-                (None, Some(s)) => s,
-                (None, None) => {
+            proof {
+                rdma.lemma_mr_frame_ownership_disjoint(core, handle.frame);
+            }
+            let slab = match RdmaBackend::slab_for_frame(&rdma.gpu_mrs, handle.frame) {
+                Some(s) => s,
+                None => {
                     let tracked sh = remote_perm.into_shared();
                     proof {
                         assert(false);
@@ -1090,8 +1125,8 @@ impl PreparedPull {
             retired != Some(self.handle.frame),
             after.next_version_seq_spec() == before.next_version_seq_spec(),
             rdma.peer_node == old_rdma.peer_node,
-            rdma.effective_host_mr_spec() == old_rdma.effective_host_mr_spec(),
-            rdma.effective_gpu_mr_spec() == old_rdma.effective_gpu_mr_spec(),
+            rdma.host_mrs == old_rdma.host_mrs,
+            rdma.gpu_mrs == old_rdma.gpu_mrs,
         ensures
             self.valid(rdma, after, target),
             before.citations().subset_of(after.citations()),
@@ -1100,7 +1135,7 @@ impl PreparedPull {
         reveal(peer_core_step_except);
         reveal(core_transition);
         reveal(FrameTable::same_layout);
-        reveal(FrameTable::preserves_initializing);
+        reveal(FrameTable::preserves_in_flight);
         lemma_core_wf_facts(before);
         lemma_core_wf_facts(after);
         assert forall|e: TransferEvent| #[trigger]
@@ -1191,9 +1226,9 @@ spec fn posted_pull_recorded(
     &&& posted_pull_submission(before_core, item, input)
 }
 
-proof fn lemma_pull_batch_cq<'a>(
-    old_rdma: &RdmaBackend<'a>,
-    rdma: &RdmaBackend<'a>,
+proof fn lemma_pull_batch_cq(
+    old_rdma: &RdmaBackend,
+    rdma: &RdmaBackend,
     core: &CacheCore,
     base: u64,
     items: Seq<rdma::PostedBatchItem>,
@@ -1312,7 +1347,7 @@ proof fn lemma_pull_batch_cq<'a>(
 pub(super) open spec fn posted_pull_matches_input(
     posted: InFlightRdmaPull,
     input: PreparedPull,
-    rdma: &RdmaBackend<'_>,
+    rdma: &RdmaBackend,
     core: &CacheCore,
     target: PullTarget,
     wr_id: int,
@@ -1337,7 +1372,7 @@ pub(super) open spec fn posted_pull_matches_input(
 pub(super) open spec fn posted_pull_batch_matches(
     posted: Seq<InFlightRdmaPull>,
     inputs: Seq<PreparedPull>,
-    rdma: &RdmaBackend<'_>,
+    rdma: &RdmaBackend,
     core: &CacheCore,
     target: PullTarget,
     base: u64,
@@ -1356,7 +1391,7 @@ pub(super) open spec fn posted_pull_batch_matches(
 pub(super) proof fn lemma_posted_pull_batch_entry(
     posted: Seq<InFlightRdmaPull>,
     inputs: Seq<PreparedPull>,
-    rdma: &RdmaBackend<'_>,
+    rdma: &RdmaBackend,
     core: &CacheCore,
     target: PullTarget,
     base: u64,
@@ -1372,8 +1407,8 @@ pub(super) proof fn lemma_posted_pull_batch_entry(
     reveal(posted_pull_batch_matches);
 }
 
-pub(super) fn post_pull_read_batch<'a>(
-    rdma: &mut RdmaBackend<'a>,
+pub(super) fn post_pull_read_batch(
+    rdma: &mut RdmaBackend,
     core: &mut CacheCore,
     Tracked(instance): Tracked<&TransferInstance>,
     target: PullTarget,
@@ -1411,11 +1446,16 @@ pub(super) fn post_pull_read_batch<'a>(
         rdma::read_batch_qp_frame(&final(rdma).qp, &old(rdma).qp),
         final(rdma).window_pool == old(rdma).window_pool,
         final(rdma).active_leases == old(rdma).active_leases,
-        final(rdma).host_mr == old(rdma).host_mr,
-        final(rdma).gpu_mr == old(rdma).gpu_mr,
-        final(rdma).shared_host_mr == old(rdma).shared_host_mr,
-        final(rdma).shared_gpu_mr == old(rdma).shared_gpu_mr,
+        final(rdma).host_mrs == old(rdma).host_mrs,
+        final(rdma).gpu_mrs == old(rdma).gpu_mrs,
         final(rdma).completed_pulls == old(rdma).completed_pulls,
+        final(core).timelines_spec().count_spec() == old(core).timelines_spec().count_spec(),
+        timeline_events_preserved(
+            &old(core).timelines_spec(),
+            &final(core).timelines_spec(),
+            old(rdma).timeline_id,
+        ),
+        old(rdma).pending().submap_of(final(rdma).pending()),
         out.posted.len() + out.unposted.len() == pulls.len(),
         out.error.is_none() ==> out.unposted.len() == 0,
         posted_pull_batch_matches(
@@ -1438,6 +1478,7 @@ pub(super) fn post_pull_read_batch<'a>(
     proof {
         lemma_peer_core_step_refl(core, rdma.timeline_id);
         lemma_post_pull_cq_wf(rdma, core);
+        lemma_timeline_events_preserved_refl(&core.timelines_spec(), rdma.timeline_id);
         lemma_core_wf_facts(core);
     }
     if count == 0 {
@@ -1572,8 +1613,8 @@ pub(super) fn post_pull_read_batch<'a>(
 
 /// Build the local descriptors and submit the READ doorbell. The CQ owns the
 /// accepted prefix, whose receipts will be recorded in the core by the caller.
-fn prepare_and_post_batch_reads<'a>(
-    rdma: &mut RdmaBackend<'a>,
+fn prepare_and_post_batch_reads(
+    rdma: &mut RdmaBackend,
     core: &mut CacheCore,
     Tracked(instance): Tracked<&TransferInstance>,
     target: PullTarget,
@@ -1601,10 +1642,8 @@ fn prepare_and_post_batch_reads<'a>(
         final(rdma).window_pool == old(rdma).window_pool,
         final(rdma).active_leases == old(rdma).active_leases,
         final(rdma).next_control_wr_id == old(rdma).next_control_wr_id,
-        final(rdma).host_mr == old(rdma).host_mr,
-        final(rdma).gpu_mr == old(rdma).gpu_mr,
-        final(rdma).shared_host_mr == old(rdma).shared_host_mr,
-        final(rdma).shared_gpu_mr == old(rdma).shared_gpu_mr,
+        final(rdma).host_mrs == old(rdma).host_mrs,
+        final(rdma).gpu_mrs == old(rdma).gpu_mrs,
         final(rdma).completed_pulls == old(rdma).completed_pulls,
         final(rdma).in_flight_ops == old(rdma).in_flight_ops,
         final(rdma).bitmap == old(rdma).bitmap,
@@ -1657,27 +1696,8 @@ fn prepare_and_post_batch_reads<'a>(
     proof {
         lemma_post_pull_cq_wf(rdma, core);
         lemma_core_wf_facts(core);
-        rdma.lemma_effective_slabs_wf(core);
         assert(inputs[0].valid(rdma, core, target));
     }
-    let slab = match target {
-        PullTarget::Host => match (&rdma.host_mr, rdma.shared_host_mr) {
-            (Some(s), _) => s,
-            (None, Some(s)) => s,
-            _ => {
-                assert(false);
-                unreachable!()
-            },
-        },
-        PullTarget::GpuGdr => match (&rdma.gpu_mr, rdma.shared_gpu_mr) {
-            (Some(s), _) => s,
-            (None, Some(s)) => s,
-            _ => {
-                assert(false);
-                unreachable!()
-            },
-        },
-    };
     let gpu = matches!(target, PullTarget::GpuGdr);
     let mut locals: Vec<[rdma::MemoryRegionSlice; 1]> = Vec::with_capacity(count);
     let mut frames = Vec::with_capacity(count);
@@ -1701,7 +1721,11 @@ fn prepare_and_post_batch_reads<'a>(
                 0 <= j < i ==> {
                     let arr = #[trigger] locals[j];
                     &&& arr@[0].well_formed() && arr@[0].slot_ref() == inputs[j].handle.slot@
-                    &&& arr@[0].registration() == slab.mr
+                    &&& arr@[0].registration().pd_id() == rdma.window_pool.pd()
+                    &&& arr@[0].registration().node() == core.node()
+                    &&& arr@[0].registration().instance_id() == core.instance_id()
+                    &&& arr@[0].registration().access().local_write
+                    &&& arr@[0].registration().gpu_device_spec().is_some() == gpu
                 },
             forall|j: usize| j < i ==> #[trigger] buffers.contains_key(j),
             forall|j: int|
@@ -1714,14 +1738,25 @@ fn prepare_and_post_batch_reads<'a>(
             core.timelines_spec().next_seq_spec()[rdma.timeline_id as int] == base,
             base + count - 1 <= MAX_TICKET_SEQ,
             gpu == (target is GpuGdr),
-            slab.well_formed(core, rdma.window_pool.pd()),
-            target is Host ==> rdma.effective_host_mr_spec() == Some(*slab),
-            target is GpuGdr ==> rdma.effective_gpu_mr_spec() == Some(*slab),
         decreases count - i,
     {
         let p = entries.next().unwrap();
         proof {
             assert(p == inputs[i as int]);
+            reveal(RdmaBackend::well_formed);
+            rdma.lemma_mr_frame_ownership_disjoint(core, p.handle.frame);
+        }
+        let slab = match target {
+            PullTarget::Host => RdmaBackend::slab_for_frame(
+                &rdma.host_mrs,
+                p.handle.frame,
+            ).unwrap(),
+            PullTarget::GpuGdr => RdmaBackend::slab_for_frame(
+                &rdma.gpu_mrs,
+                p.handle.frame,
+            ).unwrap(),
+        };
+        proof {
             lemma_slab_frame_slot(
                 core,
                 slab.tier,
@@ -1853,8 +1888,8 @@ fn prepare_and_post_batch_reads<'a>(
 }
 
 /// Recover the submitted prefix and return the unposted suffix with its original tokens.
-fn collect_posted_pulls<'a>(
-    rdma: &RdmaBackend<'a>,
+fn collect_posted_pulls(
+    rdma: &RdmaBackend,
     core: &CacheCore,
     target: PullTarget,
     base: u64,
@@ -1864,7 +1899,7 @@ fn collect_posted_pulls<'a>(
     Tracked(instance): Tracked<&TransferInstance>,
     Tracked(buffers): Tracked<Map<usize, rdma::BatchReadBuffers>>,
     Ghost(before_core): Ghost<CacheCore>,
-    Ghost(before_rdma): Ghost<RdmaBackend<'a>>,
+    Ghost(before_rdma): Ghost<RdmaBackend>,
     Ghost(inputs): Ghost<Seq<PreparedPull>>,
     Ghost(start_buffers): Ghost<Map<usize, rdma::BatchReadBuffers>>,
     Ghost(items): Ghost<Seq<rdma::PostedBatchItem>>,
@@ -1886,7 +1921,7 @@ fn collect_posted_pulls<'a>(
         core.ledger_spec()@.succeeded == before_core.ledger_spec()@.succeeded,
         core.ledger_spec()@.revoked == before_core.ledger_spec()@.revoked,
         before_core.ledger_spec()@.submitted.map().submap_of(core.ledger_spec()@.submitted.map()),
-        rdma.effective_gpu_mr_spec() == before_rdma.effective_gpu_mr_spec(),
+        rdma.gpu_mrs == before_rdma.gpu_mrs,
         instance.id() == core.instance_id(),
         forall|i: int|
             0 <= i < meta.len() ==> {
@@ -2025,7 +2060,7 @@ fn collect_posted_pulls<'a>(
             before_core.ledger_spec()@.submitted.map().submap_of(
                 core.ledger_spec()@.submitted.map(),
             ),
-            rdma.effective_gpu_mr_spec() == before_rdma.effective_gpu_mr_spec(),
+            rdma.gpu_mrs == before_rdma.gpu_mrs,
             forall|i: int|
                 0 <= i < tickets.len() ==> posted_pull_recorded(
                     rdma,
@@ -2091,10 +2126,11 @@ fn collect_posted_pulls<'a>(
                     inputs[k as int],
                 ));
                 lemma_core_wf_facts(&before_core);
-                lemma_initializing_frame_slot_valid(&before_core, p.handle.frame);
+                lemma_in_flight_frame_slot_valid(&before_core, p.handle.frame);
                 if gpu {
-                    before_rdma.lemma_effective_slabs_wf(&before_core);
-                    let slab = rdma.effective_gpu_mr_spec().unwrap();
+                    reveal(RdmaBackend::well_formed);
+                    before_rdma.lemma_mr_frame_ownership_disjoint(&before_core, p.handle.frame);
+                    let slab = rdma.gpu_mr_for_frame_spec(p.handle.frame).unwrap();
                     lemma_slab_frame_slot(
                         &before_core,
                         slab.tier,
@@ -2183,7 +2219,7 @@ impl InFlightRdmaPull {
 pub open spec fn observed_pull_batch_matches(
     after: Seq<InFlightRdmaPull>,
     before: Seq<InFlightRdmaPull>,
-    rdma: &RdmaBackend<'_>,
+    rdma: &RdmaBackend,
     core: &CacheCore,
     visible: bool,
 ) -> bool {
@@ -2198,7 +2234,7 @@ pub open spec fn observed_pull_batch_matches(
 pub proof fn lemma_observed_pull_batch_entry(
     after: Seq<InFlightRdmaPull>,
     before: Seq<InFlightRdmaPull>,
-    rdma: &RdmaBackend<'_>,
+    rdma: &RdmaBackend,
     core: &CacheCore,
     visible: bool,
     i: int,
@@ -2239,6 +2275,8 @@ pub fn finish_pull_read_batch(
         forall|i: int, j: int|
             0 <= i < j < pulls.len() ==> (#[trigger] pulls[i]).handle.slot@.loc != (
             #[trigger] pulls[j]).handle.slot@.loc,
+        target is GpuGdr ==> forall|i: int|
+            0 <= i < pulls.len() ==> (#[trigger] pulls[i]).handle.tier == pulls[0].handle.tier,
     ensures
         out.0.len() == pulls.len(),
         observed_pull_batch_matches(out.0@, pulls@, rdma, core, out.1.is_none()),
@@ -2251,16 +2289,62 @@ pub fn finish_pull_read_batch(
         return (pulls, None);
     }
     proof {
-        rdma.lemma_effective_slabs_wf(core);
+        reveal(RdmaBackend::well_formed);
         lemma_core_wf_facts(core);
         assert(pulls[0].valid(rdma, core));
         assert(pulls[0].target is GpuGdr && !pulls[0].batch_visible());
-        assert(rdma.effective_gpu_mr_spec() is Some);
-
+        rdma.lemma_mr_frame_ownership_disjoint(core, pulls[0].handle.frame);
+        assert(rdma.gpu_mr_for_frame_spec(pulls[0].handle.frame) is Some);
     }
-    let slab = rdma.effective_gpu_mr().unwrap();
+    let slab = rdma.gpu_mr_for_frame(pulls[0].handle.frame).unwrap();
     let count = pulls.len();
     let ghost original = pulls@;
+    proof {
+        reveal(RdmaBackend::well_formed);
+        reveal(slab_bound_to_core);
+        assert(slab.owns(original[0].handle.frame));
+        lemma_slab_frame_slot(
+            core,
+            slab.tier,
+            slab.first_frame,
+            slab.num_frames,
+            slab.mr.space(),
+            original[0].handle.frame,
+        );
+        assert(slab.tier == original[0].handle.tier);
+        assert forall|i: int| 0 <= i < count implies (#[trigger] original[i]).handle.slot@.loc.space
+            == slab.mr.space() by {
+            let p = original[i];
+            assert(p.valid(rdma, core));
+            assert(p.target is GpuGdr && !p.batch_visible());
+            let si = rdma.gpu_mr_for_frame_spec(p.handle.frame).unwrap();
+            let idx0 = choose|k: int|
+                0 <= k < rdma.gpu_mrs@.len() && (#[trigger] rdma.gpu_mrs@[k]).owns(
+                    original[0].handle.frame,
+                );
+            let idxi = choose|k: int|
+                0 <= k < rdma.gpu_mrs@.len() && (#[trigger] rdma.gpu_mrs@[k]).owns(p.handle.frame);
+            assert(rdma.gpu_mrs@[idx0] == slab);
+            assert(rdma.gpu_mrs@[idxi] == si);
+            lemma_slab_frame_slot(
+                core,
+                si.tier,
+                si.first_frame,
+                si.num_frames,
+                si.mr.space(),
+                p.handle.frame,
+            );
+            assert(si.tier == p.handle.tier && p.handle.tier == slab.tier);
+            if idx0 < idxi {
+                assert(rdma.gpu_mrs@[idx0].tier != rdma.gpu_mrs@[idxi].tier);
+            } else if idxi < idx0 {
+                assert(rdma.gpu_mrs@[idxi].tier != rdma.gpu_mrs@[idx0].tier);
+            }
+            assert(idx0 == idxi);
+            assert(si == slab);
+            assert(p.handle.slot@.loc.space == slab.mr.space());
+        }
+    }
     let tracked mut sealed = rdma::PendingGdrSlots::empty(instance.id());
     let mut iter = pulls.into_iter();
     let mut shells: Vec<InFlightRdmaPull> = Vec::with_capacity(count);
@@ -2428,8 +2512,8 @@ pub fn finish_pull_read_batch(
 /// On `Ok(())`, calls `instance.observe_share_bound` -> `core.record_revoked_map`
 /// -> `pull.copy@.certify` -> `core.finish_write` and returns `PullOutcome::Published`.
 /// On `Err(code)`, calls `core.abort_write` and returns `PullOutcome::Aborted`.
-pub(crate) fn finish_pull_read<'a>(
-    rdma: &RdmaBackend<'a>,
+pub(crate) fn finish_pull_read(
+    rdma: &RdmaBackend,
     core: &mut CacheCore,
     Tracked(instance): Tracked<&TransferInstance>,
     pull: InFlightRdmaPull,
@@ -2536,10 +2620,11 @@ pub(crate) fn finish_pull_read<'a>(
                 },
             };
             proof {
-                rdma.lemma_effective_slabs_wf(core);
+                reveal(RdmaBackend::well_formed);
+                rdma.lemma_mr_frame_ownership_disjoint(core, handle.frame);
                 lemma_core_wf_facts(core);
             }
-            let slab = rdma.effective_gpu_mr().unwrap();
+            let slab = rdma.gpu_mr_for_frame(handle.frame).unwrap();
             proof {
                 assert(slab.mr.node() == core.node());
                 assert(pending.loc().node == core.node());
@@ -2646,11 +2731,9 @@ pub(crate) fn finish_pull_read<'a>(
                     &before_rev.ledger_spec()@,
                     &core.ledger_spec()@,
                 );
-                lemma_rdma_slabs_after_init_finish(
-                    &rdma.host_mr,
-                    &rdma.gpu_mr,
-                    rdma.shared_host_mr,
-                    rdma.shared_gpu_mr,
+                lemma_rdma_slabs_same_layout(
+                    rdma.host_mrs@,
+                    rdma.gpu_mrs@,
                     &before_rev,
                     core,
                     rdma.window_pool.pd(),
@@ -2666,7 +2749,7 @@ pub(crate) fn finish_pull_read<'a>(
                 reveal(peer_core_step_except);
                 reveal(core_transition);
                 reveal(FrameTable::same_layout);
-                reveal(FrameTable::preserves_initializing);
+                reveal(FrameTable::preserves_in_flight);
                 broadcast use {
                     vstd::map::group_map_lemmas,
                     vstd::imap::group_imap_lemmas,
@@ -2678,6 +2761,9 @@ pub(crate) fn finish_pull_read<'a>(
         },
         Err(err_code) => {
             let ghost before_abort = *core;
+            proof {
+                lemma_core_wf_facts(core);
+            }
             core.abort_write(handle, Tracked(tok));
             proof {
                 lemma_completed_pulls_after_step(
@@ -2689,11 +2775,9 @@ pub(crate) fn finish_pull_read<'a>(
                     &before_abort.ledger_spec()@,
                     &core.ledger_spec()@,
                 );
-                lemma_rdma_slabs_after_init_finish(
-                    &rdma.host_mr,
-                    &rdma.gpu_mr,
-                    rdma.shared_host_mr,
-                    rdma.shared_gpu_mr,
+                lemma_rdma_slabs_same_directory(
+                    rdma.host_mrs@,
+                    rdma.gpu_mrs@,
                     &before_abort,
                     core,
                     rdma.window_pool.pd(),
@@ -2723,7 +2807,7 @@ pub(crate) fn finish_pull_read<'a>(
                 reveal(peer_core_step_except);
                 reveal(core_transition);
                 reveal(FrameTable::same_layout);
-                reveal(FrameTable::preserves_initializing);
+                reveal(FrameTable::preserves_in_flight);
                 broadcast use {
                     vstd::map::group_map_lemmas,
                     vstd::imap::group_imap_lemmas,
@@ -2822,80 +2906,10 @@ proof fn lemma_lift_share_bound(
     }
 }
 
-proof fn lemma_rdma_slabs_after_init_finish<'a>(
-    host_mr: &Option<RegisteredSlab<'a>>,
-    gpu_mr: &Option<RegisteredSlab<'a>>,
-    shared_host_mr: Option<&'a RegisteredSlab<'a>>,
-    shared_gpu_mr: Option<&'a RegisteredSlab<'a>>,
-    before_core: &CacheCore,
-    after_core: &CacheCore,
-    pd_id: nat,
-)
-    requires
-        after_core.node_id_spec() == before_core.node_id_spec(),
-        after_core.instance_id() == before_core.instance_id(),
-        after_core.tiers_spec() == before_core.tiers_spec(),
-        after_core.frames_spec().same_layout(&before_core.frames_spec()),
-        host_mr matches Some(ref s) ==> s.well_formed(before_core, pd_id),
-        gpu_mr matches Some(ref s) ==> s.well_formed(before_core, pd_id),
-        shared_host_mr matches Some(s) ==> s.well_formed_shared(before_core, pd_id),
-        shared_gpu_mr matches Some(s) ==> s.well_formed_shared(before_core, pd_id),
-    ensures
-        host_mr matches Some(ref s) ==> s.well_formed(after_core, pd_id),
-        gpu_mr matches Some(ref s) ==> s.well_formed(after_core, pd_id),
-        shared_host_mr matches Some(s) ==> s.well_formed_shared(after_core, pd_id),
-        shared_gpu_mr matches Some(s) ==> s.well_formed_shared(after_core, pd_id),
-{
-    if let Some(ref s) = *host_mr {
-        lemma_slab_bound_same_layout(
-            before_core,
-            after_core,
-            s.tier,
-            s.first_frame,
-            s.num_frames,
-            s.mr.space(),
-        );
-    }
-    if let Some(ref s) = *gpu_mr {
-        lemma_slab_bound_same_layout(
-            before_core,
-            after_core,
-            s.tier,
-            s.first_frame,
-            s.num_frames,
-            s.mr.space(),
-        );
-    }
-    if let Some(s) = shared_host_mr {
-        s.lemma_shared_wf_iff(before_core, pd_id);
-        lemma_slab_bound_same_layout(
-            before_core,
-            after_core,
-            s.tier,
-            s.first_frame,
-            s.num_frames,
-            s.mr.space(),
-        );
-        s.lemma_shared_wf_iff(after_core, pd_id);
-    }
-    if let Some(s) = shared_gpu_mr {
-        s.lemma_shared_wf_iff(before_core, pd_id);
-        lemma_slab_bound_same_layout(
-            before_core,
-            after_core,
-            s.tier,
-            s.first_frame,
-            s.num_frames,
-            s.mr.space(),
-        );
-        s.lemma_shared_wf_iff(after_core, pd_id);
-    }
-}
-
-proof fn lemma_rdma_leases_after_init_finish<'a>(
+proof fn lemma_rdma_leases_after_init_finish(
     leases: Seq<ActiveRemoteLease>,
-    pool: &WindowPool<'a>,
-    qp: &rdma::QueuePair<'a>,
+    pool: &WindowPool,
+    qp: &rdma::QueuePair,
     before_core: &CacheCore,
     after_core: &CacheCore,
     touched_frame: FrameId,
@@ -2908,7 +2922,7 @@ proof fn lemma_rdma_leases_after_init_finish<'a>(
         after_core.instance_id() == before_core.instance_id(),
         after_core.frames_spec().same_layout(&before_core.frames_spec()),
         touched_frame.0 < before_core.frames_spec().metas_spec().len(),
-        before_core.frames_spec().meta(touched_frame).state == STATE_INITIALIZING,
+        before_core.frames_spec().meta(touched_frame).state == STATE_SEALING,
         forall|g: FrameId|
             g.0 < before_core.frames_spec().metas_spec().len() && g != touched_frame ==> {
                 &&& (#[trigger] after_core.frames_spec().frame(g))

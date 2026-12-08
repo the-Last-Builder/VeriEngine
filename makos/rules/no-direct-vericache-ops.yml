@@ -1,12 +1,12 @@
 id: no-direct-vericache-ops
 language: rust
 severity: error
-message: "Direct VeriCache construction, PageLedger bypass operations, and raw CUevent handle bridges are confined strictly to makos-pool and makos/cuda/src/resident.rs."
+message: "Direct VeriCache construction, direct cache mutation/eviction/transfer/stream operations, and raw CUevent handle bridges are confined strictly to makos-pool, makos/cuda/src/resident.rs, and integration tests."
 rule:
   any:
-    # 1. Direct method calls on PageLedger bypasses, direct VeriCache tier ops, and raw event bridges
-    #    (intentionally excludes `probe_local`, `frame_size`, and generic `reserve`, and never matches
-    #    plain struct field reads such as `stats.free_pages` or `cap.total_pages`).
+    # 1. Direct method calls on VeriCache mutation, eviction, transfer, stream, and raw event bridge APIs
+    #    (intentionally allows `ResidentCacheSession::cache_mut` / `cache` pass-through to `makos_pool::Pool`,
+    #    `probe_local`, `frame_size`, `poll`, `ensure_capacity`, and `Lease::record_read`).
     - kind: call_expression
       has:
         field: function
@@ -14,8 +14,8 @@ rule:
         has:
           field: field
           kind: field_identifier
-          regex: '^(reserve_page|abort_reserved|seal_reserved|lookup_and_pin|promote_to_hot|record_page_read|evict_cold|poll_and_reap|register_compute_stream|record_compute_sync|record_stream_fence|is_sync_retired|total_pages|free_pages|with_gpu|put_gpu|put_gpu_external|get_into_gpu|lease_gpu|with_gpu_read_batch|with_gpu_read_batch_pipelined|alloc_gpu_slot|create_gpu_stream|write_gpu_slot|read_gpu_slot|evict_from_tier|spill_key_to_nvme|put_host|get_into_host|lease_host|with_host_write_batch|raw_handle|writer_event_handle)$'
-    # 2. Turbofish method calls (e.g. `cache.put_gpu::<T>(...)`).
+          regex: '^(alloc_mut|free_mut|free_in_flight|write_mut_host|read_mut_host|freeze_async|freeze_sync|put_host|pin_hottest|read_host|copy_to_tier_async|fetch_into_async|finish_mut|pull_from_peer_async|pull_batch_from_peer_async|poll_pull|flush_staged|evict|reclaim|register_stream|record_sync|record_fence|is_sync_retired|record_mut_access|record_in_flight_access|add_arena|add_peer|remove_peer|raw_handle)$'
+    # 2. Turbofish method calls on direct VeriCache mutation/transfer methods.
     - kind: call_expression
       has:
         field: function
@@ -26,17 +26,19 @@ rule:
           has:
             field: field
             kind: field_identifier
-            regex: '^(reserve_page|abort_reserved|seal_reserved|lookup_and_pin|promote_to_hot|record_page_read|evict_cold|poll_and_reap|register_compute_stream|record_compute_sync|record_stream_fence|is_sync_retired|total_pages|free_pages|with_gpu|put_gpu|put_gpu_external|get_into_gpu|lease_gpu|with_gpu_read_batch|with_gpu_read_batch_pipelined|alloc_gpu_slot|create_gpu_stream|write_gpu_slot|read_gpu_slot|evict_from_tier|spill_key_to_nvme|put_host|get_into_host|lease_host|with_host_write_batch|raw_handle|writer_event_handle)$'
-    # 3. Associated / UFCS paths (including turbofish `VeriCache::<...>::with_runtime_session`).
+            regex: '^(alloc_mut|free_mut|free_in_flight|write_mut_host|read_mut_host|freeze_async|freeze_sync|put_host|pin_hottest|read_host|copy_to_tier_async|fetch_into_async|finish_mut|pull_from_peer_async|pull_batch_from_peer_async|poll_pull|flush_staged|evict|reclaim|register_stream|record_sync|record_fence|is_sync_retired|record_mut_access|record_in_flight_access|add_arena|add_peer|remove_peer|raw_handle)$'
+    # 3. Associated / UFCS paths (including `VeriCache::open` and `EventFence::raw_handle`).
     - kind: scoped_identifier
       has:
         field: name
         kind: identifier
-        regex: '^(reserve_page|abort_reserved|seal_reserved|lookup_and_pin|promote_to_hot|record_page_read|evict_cold|poll_and_reap|register_compute_stream|record_compute_sync|record_stream_fence|is_sync_retired|total_pages|free_pages|with_runtime_session|with_session|with_gpu|put_gpu|put_gpu_external|get_into_gpu|lease_gpu|with_gpu_read_batch|with_gpu_read_batch_pipelined|alloc_gpu_slot|create_gpu_stream|write_gpu_slot|read_gpu_slot|evict_from_tier|spill_key_to_nvme|put_host|get_into_host|lease_host|with_host_write_batch|raw_handle|writer_event_handle)$'
-    # 4. Direct GPU cache configuration / runtime types.
+        regex: '^(alloc_mut|free_mut|free_in_flight|write_mut_host|read_mut_host|freeze_async|freeze_sync|put_host|pin_hottest|read_host|copy_to_tier_async|fetch_into_async|finish_mut|pull_from_peer_async|pull_batch_from_peer_async|poll_pull|flush_staged|evict|reclaim|register_stream|record_sync|record_fence|is_sync_retired|record_mut_access|record_in_flight_access|add_arena|add_peer|remove_peer|raw_handle)$'
+    - kind: scoped_identifier
+      regex: '(^|::)VeriCache::open$'
+    # 4. Direct VeriCache construction, hardware hub, and external slab configuration types.
     - kind: use_declaration
-      regex: '\b(GpuConfig|GpuSlabSource|CudaRuntime)\b'
+      regex: '\b(NodeRuntime|CacheConfig|ArenaConfig|GpuTierConfig|DramTierConfig|NvmeTierConfig|GpuDeviceConfig|NvmeHubConfig|RdmaHubConfig|ExternalDeviceSlab|ExternalHostSlab|GpuBacking|HostBacking|NvmeBacking|HostPinning)\b'
     - kind: type_identifier
-      regex: '^(GpuConfig|GpuSlabSource|CudaRuntime)$'
+      regex: '^(NodeRuntime|CacheConfig|ArenaConfig|GpuTierConfig|DramTierConfig|NvmeTierConfig|GpuDeviceConfig|NvmeHubConfig|RdmaHubConfig|ExternalDeviceSlab|ExternalHostSlab|GpuBacking|HostBacking|NvmeBacking|HostPinning)$'
     - kind: identifier
-      regex: '^(GpuConfig|GpuSlabSource|CudaRuntime)$'
+      regex: '^(NodeRuntime|CacheConfig|ArenaConfig|GpuTierConfig|DramTierConfig|NvmeTierConfig|GpuDeviceConfig|NvmeHubConfig|RdmaHubConfig|ExternalDeviceSlab|ExternalHostSlab|GpuBacking|HostBacking|NvmeBacking|HostPinning)$'

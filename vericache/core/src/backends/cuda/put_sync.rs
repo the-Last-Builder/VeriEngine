@@ -7,7 +7,7 @@ use transfer::cuda::{CudaSlice, CudaStream};
 
 verus! {
 
-impl<'a> CudaBackend<'a> {
+impl CudaBackend {
     pub(super) proof fn lemma_ticket_covers_self(
         timelines: &TimelineTable,
         k: Ticket,
@@ -85,8 +85,8 @@ impl<'a> CudaBackend<'a> {
             before.frames_spec().meta(frame).state == STATE_EMPTY,
             mid.frames_spec().same_directory(&before.frames_spec()),
             after.frames_spec().same_directory(&mid.frames_spec()),
-            mid.frames_spec().preserves_initializing(&before.frames_spec(), None),
-            after.frames_spec().preserves_initializing(&mid.frames_spec(), Some(frame)),
+            mid.frames_spec().preserves_in_flight(&before.frames_spec(), None),
+            after.frames_spec().preserves_in_flight(&mid.frames_spec(), Some(frame)),
             mid.frames_spec().preserves_fenced_leases(&before.frames_spec()),
             after.frames_spec().preserves_fenced_leases(&mid.frames_spec()),
             after.node_id_spec() == before.node_id_spec(),
@@ -106,10 +106,11 @@ impl<'a> CudaBackend<'a> {
     {
         hide(CacheCore::well_formed);
         assert(after.frames_spec().same_directory(&before.frames_spec()));
-        assert(after.frames_spec().preserves_initializing(&before.frames_spec(), None)) by {
+        assert(after.frames_spec().preserves_in_flight(&before.frames_spec(), None)) by {
             assert forall|f: FrameId|
-                f.0 < before.frames_spec().metas_spec().len() && (
-                #[trigger] before.frames_spec().meta(f)).state == STATE_INITIALIZING implies {
+                f.0 < before.frames_spec().metas_spec().len() && FrameTable::is_in_flight_state(
+                    (#[trigger] before.frames_spec().meta(f)).state,
+                ) implies {
                 &&& after.frames_spec().meta(f) == before.frames_spec().meta(f)
                 &&& after.frames_spec().frame(f) == before.frames_spec().frame(f)
             } by {
@@ -160,6 +161,7 @@ impl<'a> CudaBackend<'a> {
             cur.lease_generation_spec() == after_bw.lease_generation_spec(),
             cur.spec_spec() == after_bw.spec_spec(),
             cur.version_registry_spec() == after_bw.version_registry_spec(),
+            cur.version_registry_enabled_spec() == after_bw.version_registry_enabled_spec(),
             cur.ledger_spec()@.submitted.instance_id()
                 == after_bw.ledger_spec()@.submitted.instance_id(),
             cur.ledger_spec()@.submitted.map() == after_bw.ledger_spec()@.submitted.map(),
@@ -175,7 +177,7 @@ impl<'a> CudaBackend<'a> {
                 before_stream.tail().union(cited),
             ),
             frame.0 < cur.frames_spec().metas_spec().len(),
-            cur.frames_spec().meta(frame).state == STATE_INITIALIZING,
+            cur.frames_spec().meta(frame).state == STATE_SEALING,
             sub_val.access.writes == ISet::empty().insert(cur.frames_spec().frame(frame).slot.loc),
         ensures
             cur.well_formed(),
@@ -376,8 +378,8 @@ impl<'a> CudaBackend<'a> {
                 },
             mid.frames_spec().same_directory(&before.frames_spec()),
             after.frames_spec().same_layout(&mid.frames_spec()),
-            mid.frames_spec().preserves_initializing(&before.frames_spec(), None),
-            after.frames_spec().preserves_initializing(&mid.frames_spec(), Some(frame)),
+            mid.frames_spec().preserves_in_flight(&before.frames_spec(), None),
+            after.frames_spec().preserves_in_flight(&mid.frames_spec(), Some(frame)),
             mid.frames_spec().preserves_fenced_leases(&before.frames_spec()),
             after.frames_spec().preserves_fenced_leases(&mid.frames_spec()),
             before.ledger_spec()@.submitted.map().submap_of(after.ledger_spec()@.submitted.map()),
@@ -435,10 +437,11 @@ impl<'a> CudaBackend<'a> {
             ev,
         );
         assert(after.frames_spec().same_layout(&before.frames_spec()));
-        assert(after.frames_spec().preserves_initializing(&before.frames_spec(), None)) by {
+        assert(after.frames_spec().preserves_in_flight(&before.frames_spec(), None)) by {
             assert forall|f: FrameId|
-                f.0 < before.frames_spec().metas_spec().len() && (
-                #[trigger] before.frames_spec().meta(f)).state == STATE_INITIALIZING implies {
+                f.0 < before.frames_spec().metas_spec().len() && FrameTable::is_in_flight_state(
+                    (#[trigger] before.frames_spec().meta(f)).state,
+                ) implies {
                 &&& after.frames_spec().meta(f) == before.frames_spec().meta(f)
                 &&& after.frames_spec().frame(f) == before.frames_spec().frame(f)
             } by {
@@ -463,7 +466,7 @@ impl<'a> CudaBackend<'a> {
                 ).active_fenced_leases);
             }
         }
-        lemma_non_init_frame_disjoint_from_init(before, frame);
+        lemma_non_in_flight_frame_disjoint(before, frame);
         lemma_core_transition_single_event(
             before,
             after,
@@ -567,7 +570,7 @@ impl<'a> CudaBackend<'a> {
                     src_cert.bytes,
                 )
                 &&& final(core).spec_spec()@.catalog == old(core).spec_spec()@.catalog.insert(
-                    key,
+                    (old(core).catalog_spec().tier_arena_spec(self.gpu_tier_spec()), key),
                     ver,
                 )
                 &&& final(core).frames_spec().meta(frame).state == STATE_PUBLISHED
@@ -583,7 +586,7 @@ impl<'a> CudaBackend<'a> {
         hide(CudaBackend::well_formed);
         hide(FrameTable::same_directory);
         hide(FrameTable::same_layout);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(FrameTable::preserves_fenced_leases);
         let ghost before = *core;
         let ghost before_stream = *src_stream;
@@ -628,7 +631,7 @@ impl<'a> CudaBackend<'a> {
         proof {
             lemma_core_wf_facts(&before);
             lemma_core_wf_facts(core);
-            lemma_initializing_frame_slot_valid(core, handle.frame);
+            lemma_in_flight_frame_slot_valid(core, handle.frame);
             lemma_slab_bound_same_directory(
                 &before,
                 core,

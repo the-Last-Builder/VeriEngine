@@ -128,7 +128,9 @@ pub open spec fn device_write(put: PendingGpuWrite) -> PendingDeviceWrite {
     }
 }
 
-impl<'a> DeviceBackend<'a> for CudaBackend<'a> {
+impl DeviceBackend for CudaBackend {
+    type ArenaInit = CudaArenaInit;
+
     type Buffer = CudaBuffer;
 
     type Stream = CudaStream;
@@ -143,11 +145,14 @@ impl<'a> DeviceBackend<'a> for CudaBackend<'a> {
 
     open spec fn same_config(&self, other: &Self) -> bool {
         &&& self.device_spec() == other.device_spec()
+        &&& self.arena_spec() == other.arena_spec()
+        &&& self.local_slot_spec() == other.local_slot_spec()
         &&& self.gpu_tier_spec() == other.gpu_tier_spec()
         &&& self.gpu_first_frame_spec() == other.gpu_first_frame_spec()
         &&& self.gpu_num_frames_spec() == other.gpu_num_frames_spec()
         &&& self.same_pinned_layout(other)
         &&& self.timeline_spec().timeline_id_spec() == other.timeline_spec().timeline_id_spec()
+        &&& self.stream_spec().source().source() == other.stream_spec().source().source()
     }
 
     open spec fn device_spec(&self) -> DeviceId {
@@ -156,6 +161,14 @@ impl<'a> DeviceBackend<'a> for CudaBackend<'a> {
 
     open spec fn device_tier_spec(&self) -> TierId {
         self.gpu_tier_spec()
+    }
+
+    open spec fn device_arena_spec(&self) -> ArenaId {
+        self.arena_spec()
+    }
+
+    open spec fn device_local_slot_spec(&self) -> u8 {
+        self.local_slot_spec()
     }
 
     open spec fn device_first_frame_spec(&self) -> FrameId {
@@ -284,8 +297,8 @@ impl<'a> DeviceBackend<'a> for CudaBackend<'a> {
         let model = self.pending_puts_spec();
         let concrete = CudaBackend::poll_footprint(self);
         let generic = device_poll_footprint(self.timeline_id_spec(), model);
-        let concrete_frames = concrete.touched_init_frames;
-        let generic_frames = generic.touched_init_frames;
+        let concrete_frames = concrete.touched_in_flight_frames;
+        let generic_frames = generic.touched_in_flight_frames;
         assert(concrete_frames =~= generic_frames) by {
             assert forall|frame: FrameId| #[trigger]
                 concrete_frames.contains(frame) implies generic_frames.contains(frame) by {
@@ -304,14 +317,16 @@ impl<'a> DeviceBackend<'a> for CudaBackend<'a> {
             assert forall|version: VersionId| #[trigger]
                 concrete_versions.contains(version) implies generic_versions.contains(version) by {
                 let i = choose|i: int|
-                    0 <= i < puts.len() && (#[trigger] puts[i]).action.publishes_version(version);
-                assert(model[i].publishes_version(version));
+                    0 <= i < puts.len() && (#[trigger] puts[i]).action.publishes_new_version(
+                        version,
+                    );
+                assert(model[i].publishes_new_version(version));
             }
             assert forall|version: VersionId| #[trigger]
                 generic_versions.contains(version) implies concrete_versions.contains(version) by {
                 let i = choose|i: int|
-                    0 <= i < model.len() && (#[trigger] model[i]).publishes_version(version);
-                assert(puts[i].action.publishes_version(version));
+                    0 <= i < model.len() && (#[trigger] model[i]).publishes_new_version(version);
+                assert(puts[i].action.publishes_new_version(version));
             }
         }
     }
@@ -361,30 +376,30 @@ impl<'a> DeviceBackend<'a> for CudaBackend<'a> {
     ) {
         let puts = self.active_gpu_puts@;
         let model = self.pending_puts_spec();
-        if !fp.touched_init_frames.is_empty() {
-            assert(self.put_frames_untouched(before, fp.touched_init_frames)) by {
+        if !fp.touched_in_flight_frames.is_empty() {
+            assert(self.put_frames_untouched(before, fp.touched_in_flight_frames)) by {
                 assert forall|i: int|
                     0 <= i < puts.len() && !(forall|f: FrameId| #[trigger]
-                        fp.touched_init_frames.contains(f) && f.0
+                        fp.touched_in_flight_frames.contains(f) && f.0
                             < before.frames_spec().metas_spec().len()
                             ==> before.frames_spec().frame(
                             f,
-                        ).token is None) implies !fp.touched_init_frames.contains(
+                        ).token is None) implies !fp.touched_in_flight_frames.contains(
                     (#[trigger] puts[i]).frame,
                 ) by {
                     assert(model[i] == device_write(puts[i]));
                 }
             }
         }
-        if !fp.written_init_frames.is_empty() {
-            assert(self.put_frames_untouched(before, fp.written_init_frames)) by {
+        if !fp.written_in_flight_frames.is_empty() {
+            assert(self.put_frames_untouched(before, fp.written_in_flight_frames)) by {
                 assert forall|i: int|
                     0 <= i < puts.len() && !(forall|f: FrameId| #[trigger]
-                        fp.written_init_frames.contains(f) && f.0
+                        fp.written_in_flight_frames.contains(f) && f.0
                             < before.frames_spec().metas_spec().len()
                             ==> before.frames_spec().frame(
                             f,
-                        ).token is None) implies !fp.written_init_frames.contains(
+                        ).token is None) implies !fp.written_in_flight_frames.contains(
                     (#[trigger] puts[i]).frame,
                 ) by {
                     assert(model[i] == device_write(puts[i]));
@@ -394,11 +409,11 @@ impl<'a> DeviceBackend<'a> for CudaBackend<'a> {
         let versions = fp.versions.specific.unwrap();
         if !versions.is_empty() {
             assert forall|i: int, v: VersionId|
-                0 <= i < puts.len() && (#[trigger] puts[i].action.publishes_version(
+                0 <= i < puts.len() && (#[trigger] puts[i].action.publishes_new_version(
                     v,
                 )) implies !versions.contains(v) by {
                 assert(model[i] == device_write(puts[i]));
-                assert(model[i].publishes_version(v));
+                assert(model[i].publishes_new_version(v));
             }
         }
         lemma_core_transition_preserves_cuda(before, after, fp, self);
@@ -474,6 +489,15 @@ impl<'a> DeviceBackend<'a> for CudaBackend<'a> {
         );
     }
 
+    proof fn preserve_across_read_pin_op(
+        &self,
+        before: &CacheCore,
+        after: &CacheCore,
+        frame: FrameId,
+    ) {
+        lemma_preserve_cuda_after_read_pin(before, after, self, frame);
+    }
+
     proof fn lemma_caller_stream_valid(
         &self,
         stream: Self::Stream,
@@ -535,8 +559,271 @@ impl<'a> DeviceBackend<'a> for CudaBackend<'a> {
         matches!(kind, TimelineKind::CudaStream { device } if device == stream.device_id())
     }
 
+    proof fn preserve_across_tier_append(&self, before: &CacheCore, after: &CacheCore) {
+        lemma_core_wf_facts(before);
+        lemma_core_wf_facts(after);
+        reveal(CacheCore::well_formed);
+        reveal(cuda_puts_valid);
+        reveal(cuda_puts_disjoint);
+        reveal(cuda_put_events_covered);
+        reveal(slab_bound_to_core);
+        crate::backends::device::lemma_slab_bound_tier_append(
+            before,
+            after,
+            self.gpu_tier,
+            self.gpu_first_frame,
+            self.gpu_num_frames,
+            self.gpu_buffer.space(),
+        );
+        assert(self.timeline.well_formed(
+            &after.timelines_spec(),
+            after.node(),
+            &after.ledger_spec()@,
+        )) by {
+            reveal(timeline::event_ring_valid);
+            let tl = self.timeline.timeline_id;
+            assert(after.timelines_spec().kinds_spec()[tl as int]
+                == before.timelines_spec().kinds_spec()[tl as int]);
+            assert(after.timelines_spec().next_seq_spec()[tl as int]
+                == before.timelines_spec().next_seq_spec()[tl as int]);
+            assert(after.timelines_spec().confirmed_seq_spec()[tl as int]
+                == before.timelines_spec().confirmed_seq_spec()[tl as int]);
+            assert(after.timelines_spec().prefix_in(
+                tl,
+                (after.timelines_spec().next_seq_spec()[tl as int] - 1) as u64,
+                self.timeline.closure(),
+            )) by {
+                assert(before.timelines_spec().prefix_in(
+                    tl,
+                    (before.timelines_spec().next_seq_spec()[tl as int] - 1) as u64,
+                    self.timeline.closure(),
+                ));
+                assert forall|s: u64|
+                    1 <= s <= (after.timelines_spec().next_seq_spec()[tl as int]
+                        - 1) as u64 implies self.timeline.closure().contains(
+                    #[trigger] after.timelines_spec().events_spec()@[(tl, s)],
+                ) by {
+                    assert(after.timelines_spec().events_spec()@[(tl, s)]
+                        == before.timelines_spec().events_spec()@[(tl, s)]);
+                }
+            }
+            assert forall|i: int| 0 <= i < self.timeline.event_ring@.len() implies (
+            #[trigger] self.timeline.event_ring@[i]).valid(
+                &after.timelines_spec(),
+                tl,
+                self.timeline.device,
+                after.node(),
+                &after.ledger_spec()@,
+            ) by {
+                let slot = self.timeline.event_ring@[i];
+                assert(slot.valid(
+                    &before.timelines_spec(),
+                    tl,
+                    self.timeline.device,
+                    before.node(),
+                    &before.ledger_spec()@,
+                ));
+                assert forall|s: u64| 1 <= s <= slot.recorded_seq implies closure_from(
+                    slot.event.infos().map(),
+                    slot.event.recorded(),
+                ).contains(#[trigger] after.timelines_spec().events_spec()@[(tl, s)]) by {
+                    assert(after.timelines_spec().events_spec()@[(tl, s)]
+                        == before.timelines_spec().events_spec()@[(tl, s)]);
+                }
+            }
+        }
+        assert forall|i: int| 0 <= i < self.active_gpu_puts@.len() implies (
+        #[trigger] self.active_gpu_puts@[i]).valid(after, self.timeline.timeline_id) by {
+            let p = self.active_gpu_puts@[i];
+            assert(p.valid(before, self.timeline.timeline_id));
+            assert(p.frame.0 < before.frames_spec().metas_spec().len());
+            assert(after.frames_spec().ghosts_spec()@[p.frame.0 as nat]
+                == before.frames_spec().ghosts_spec()@[p.frame.0 as nat]);
+            assert(after.frames_spec().metas_spec()[p.frame.0 as int]
+                == before.frames_spec().metas_spec()[p.frame.0 as int]);
+            let s = p.ticket.sequence();
+            if p.action is Publish {
+                let proof_ev = p.action->Publish_proof@.events;
+                assert forall|q_idx: int| 0 <= q_idx < proof_ev.len() implies cuda_event_at_prefix(
+                    #[trigger] proof_ev[q_idx],
+                    after.timelines_spec().events_spec()@,
+                    self.timeline.timeline_id,
+                    s,
+                ) by {
+                    let q = choose|q: u64|
+                        1 <= q <= s && (#[trigger] before.timelines_spec().events_spec()@[(
+                            self.timeline.timeline_id,
+                            q,
+                        )]) == proof_ev[q_idx] && proof_ev[q_idx].source.succeeds_on_observe();
+                    assert(after.timelines_spec().events_spec()@[(self.timeline.timeline_id, q)]
+                        == proof_ev[q_idx]);
+                }
+            }
+        }
+        if let Some(ref h) = self.pinned_host {
+            reveal(PinnedHostSlab::well_formed);
+            crate::backends::device::lemma_slab_bound_tier_append(
+                before,
+                after,
+                h.tier,
+                h.first_frame,
+                h.num_frames,
+                h.reg.space(),
+            );
+            assert(h.well_formed(after));
+        }
+    }
+
+    open spec fn arena_init_valid(init: &Self::ArenaInit) -> bool {
+        match *init {
+            CudaArenaInit::Owned { .. } => true,
+            CudaArenaInit::External { slab, .. } => slab.well_formed(),
+        }
+    }
+
+    fn create_in_arena(
+        core: &mut CacheCore,
+        Tracked(instance): Tracked<&TransferInstance>,
+        Tracked(alloc): Tracked<&mut AllocSource>,
+        Tracked(stream_source): Tracked<EventSourceToken>,
+        arena: ArenaId,
+        local_slot: u8,
+        frame_size: usize,
+        reserved_prefix_blocks: u32,
+        init: Self::ArenaInit,
+    ) -> (r: BackendResult<Self>) {
+        let res = match init {
+            CudaArenaInit::Owned { device, num_frames, event_ring_len, rdma_capable } => {
+                CudaBackend::new_in_arena(
+                    core,
+                    Tracked(instance),
+                    Tracked(alloc),
+                    Tracked(stream_source),
+                    arena,
+                    local_slot,
+                    device,
+                    num_frames,
+                    event_ring_len,
+                    rdma_capable,
+                    frame_size,
+                    reserved_prefix_blocks,
+                )
+            },
+            CudaArenaInit::External { device, slab, num_frames, event_ring_len, rdma_capable } => {
+                CudaBackend::from_external_slab_in_arena(
+                    core,
+                    Tracked(instance),
+                    Tracked(alloc),
+                    Tracked(stream_source),
+                    arena,
+                    local_slot,
+                    device,
+                    slab,
+                    num_frames,
+                    event_ring_len,
+                    rdma_capable,
+                    frame_size,
+                    reserved_prefix_blocks,
+                )
+            },
+        };
+        proof {
+            if res.is_err() {
+                crate::backends::device::lemma_core_tier_append_refl(core);
+            }
+        }
+        res
+    }
+
+    fn attach_pinned_host<H: HostSlabBackend>(&mut self, core: &CacheCore, host: &H) -> (r:
+        BackendResult<()>) {
+        CudaBackend::attach_pinned_host(self, core, host)
+    }
+
+    fn attach_external_pinned_host<H: HostSlabBackend>(&mut self, core: &CacheCore, host: &H) -> (r:
+        BackendResult<()>) {
+        CudaBackend::attach_external_pinned_host(self, core, host)
+    }
+
+    fn wait_event_on_stream(&mut self, core: &CacheCore, event: &Self::Event) -> (r: BackendResult<
+        (),
+    >) {
+        CudaBackend::wait_event_on_stream(self, core, event)
+    }
+
     fn device(&self) -> DeviceId {
         CudaBackend::device(self)
+    }
+
+    fn device_arena_id(&self) -> ArenaId {
+        self.arena_id()
+    }
+
+    fn device_local_slot(&self) -> u8 {
+        self.local_slot()
+    }
+
+    fn device_slot_index_of(&self, frame: FrameId) -> u32 {
+        self.gpu_slot_index_of(frame)
+    }
+
+    fn is_device_owned(&self) -> bool {
+        self.is_owned()
+    }
+
+    fn sync_point_event_raw_handle(&self, point: SyncPoint) -> Option<usize> {
+        self.timeline.sync_point_event_raw_handle(point)
+    }
+
+    fn adopt_raw_stream(
+        device: DeviceId,
+        raw_stream: usize,
+        Tracked(source): Tracked<EventSourceToken>,
+    ) -> (r: BackendResult<Self::Stream>) {
+        match CudaStream::adopt_raw(device, raw_stream, Tracked(source)) {
+            Ok(s) => Ok(s),
+            Err(e) => Err(cuda_error(e)),
+        }
+    }
+
+    fn new_caller_stream(device: DeviceId, Tracked(source): Tracked<EventSourceToken>) -> (r:
+        BackendResult<Self::Stream>) {
+        match CudaStream::new(device, Tracked(source)) {
+            Ok(s) => Ok(s),
+            Err(e) => Err(cuda_error(e)),
+        }
+    }
+
+    fn destroy_caller_stream(stream: Self::Stream) -> BackendResult<()> {
+        match stream.destroy() {
+            Ok(()) => Ok(()),
+            Err(e) => Err(cuda_error(e)),
+        }
+    }
+
+    fn new_caller_event(
+        device: DeviceId,
+        observer: Ghost<NodeId>,
+        Tracked(instance): Tracked<&TransferInstance>,
+    ) -> (r: BackendResult<Self::Event>) {
+        match CudaEvent::new(device, observer, Tracked(instance)) {
+            Ok(e) => Ok(e),
+            Err(e) => Err(cuda_error(e)),
+        }
+    }
+
+    fn destroy_caller_event(event: Self::Event) -> BackendResult<()> {
+        match event.destroy() {
+            Ok(()) => Ok(()),
+            Err(e) => Err(cuda_error(e)),
+        }
+    }
+
+    fn wait_caller_event(stream: &mut Self::Stream, event: &Self::Event) -> (r: BackendResult<()>) {
+        match cuda::stream_wait_event(stream, event) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(cuda_error(e)),
+        }
     }
 
     fn device_tier_id(&self) -> TierId {
@@ -565,6 +852,10 @@ impl<'a> DeviceBackend<'a> for CudaBackend<'a> {
 
     fn has_pinned_host(&self) -> bool {
         CudaBackend::has_pinned_host(self)
+    }
+
+    fn pinned_host_tier(&self) -> Option<TierId> {
+        CudaBackend::pinned_host_tier(self)
     }
 
     fn owns_device_frame(&self, frame: FrameId) -> bool {
@@ -679,7 +970,9 @@ impl<'a> DeviceBackend<'a> for CudaBackend<'a> {
         Ghost(offsets): Ghost<Seq<usize>>,
         Ghost(bytes): Ghost<Seq<u8>>,
     ) -> BackendResult<(VersionId, FrameId, Ticket, SyncPoint)> {
-        CudaBackend::put_gpu_scatter(
+        let ghost before = self.active_gpu_puts@;
+        let ghost before_model = self.pending_puts_spec();
+        let result = CudaBackend::put_gpu_scatter(
             self,
             core,
             Tracked(instance),
@@ -689,7 +982,15 @@ impl<'a> DeviceBackend<'a> for CudaBackend<'a> {
             Ghost(src_certs),
             Ghost(offsets),
             Ghost(bytes),
-        )
+        );
+        proof {
+            let after = self.active_gpu_puts@;
+            let after_model = self.pending_puts_spec();
+            if after.len() == before.len() + 1 {
+                assert(after_model =~= before_model.push(after_model.last()));
+            }
+        }
+        result
     }
 
     fn get_into_device<'s>(
@@ -742,6 +1043,28 @@ impl<'a> DeviceBackend<'a> for CudaBackend<'a> {
         )
     }
 
+    fn copy_into_mut_device(
+        &self,
+        core: &mut CacheCore,
+        Tracked(instance): Tracked<&TransferInstance>,
+        Tracked(shares): Tracked<&mut ShareSource>,
+        src_frame: FrameId,
+        dst_frame: FrameId,
+        dst_stream: &mut Self::Stream,
+        dst_timeline: TimelineId,
+    ) -> BackendResult<(Ticket, Ghost<TransferEvent>)> {
+        CudaBackend::copy_into_mut_gpu(
+            self,
+            core,
+            Tracked(instance),
+            Tracked(shares),
+            src_frame,
+            dst_frame,
+            dst_stream,
+            dst_timeline,
+        )
+    }
+
     fn copy_hop_device(
         &mut self,
         core: &mut CacheCore,
@@ -787,7 +1110,19 @@ impl<'a> DeviceBackend<'a> for CudaBackend<'a> {
         core: &mut CacheCore,
         Tracked(instance): Tracked<&TransferInstance>,
     ) -> Result<DevicePollReport, (CoreError, DevicePollReport)> {
-        CudaBackend::poll_completions(self, core, Tracked(instance))
+        let r = CudaBackend::poll_completions(self, core, Tracked(instance));
+        proof {
+            assert forall|i: int| 0 <= i < self.pending_puts_spec().len() implies old(
+                self,
+            ).pending_puts_spec().contains(#[trigger] self.pending_puts_spec()[i]) by {
+                let j = choose|j: int|
+                    0 <= j < old(self).active_gpu_puts_spec()@.len() && old(
+                        self,
+                    ).active_gpu_puts_spec()@[j] == self.active_gpu_puts_spec()@[i];
+                assert(old(self).pending_puts_spec()[j] == self.pending_puts_spec()[i]);
+            }
+        }
+        r
     }
 
     fn poll_completions_with_bindings(
@@ -796,12 +1131,24 @@ impl<'a> DeviceBackend<'a> for CudaBackend<'a> {
         Tracked(instance): Tracked<&TransferInstance>,
         Tracked(pending_bindings): Tracked<&mut Map<VersionId, VersionBinding>>,
     ) -> Result<DevicePollReport, (CoreError, DevicePollReport)> {
-        CudaBackend::poll_completions_with_bindings(
+        let r = CudaBackend::poll_completions_with_bindings(
             self,
             core,
             Tracked(instance),
             Tracked(pending_bindings),
-        )
+        );
+        proof {
+            assert forall|i: int| 0 <= i < self.pending_puts_spec().len() implies old(
+                self,
+            ).pending_puts_spec().contains(#[trigger] self.pending_puts_spec()[i]) by {
+                let j = choose|j: int|
+                    0 <= j < old(self).active_gpu_puts_spec()@.len() && old(
+                        self,
+                    ).active_gpu_puts_spec()@[j] == self.active_gpu_puts_spec()@[i];
+                assert(old(self).pending_puts_spec()[j] == self.pending_puts_spec()[i]);
+            }
+        }
+        r
     }
 
     fn synchronize_device(
@@ -809,7 +1156,45 @@ impl<'a> DeviceBackend<'a> for CudaBackend<'a> {
         core: &mut CacheCore,
         Tracked(instance): Tracked<&TransferInstance>,
     ) -> BackendResult<DevicePollReport> {
-        CudaBackend::synchronize(self, core, Tracked(instance))
+        let r = CudaBackend::synchronize(self, core, Tracked(instance));
+        proof {
+            assert forall|i: int| 0 <= i < self.pending_puts_spec().len() implies old(
+                self,
+            ).pending_puts_spec().contains(#[trigger] self.pending_puts_spec()[i]) by {
+                let j = choose|j: int|
+                    0 <= j < old(self).active_gpu_puts_spec()@.len() && old(
+                        self,
+                    ).active_gpu_puts_spec()@[j] == self.active_gpu_puts_spec()@[i];
+                assert(old(self).pending_puts_spec()[j] == self.pending_puts_spec()[i]);
+            }
+        }
+        r
+    }
+
+    fn synchronize_device_with_bindings(
+        &mut self,
+        core: &mut CacheCore,
+        Tracked(instance): Tracked<&TransferInstance>,
+        Tracked(pending_bindings): Tracked<&mut Map<VersionId, VersionBinding>>,
+    ) -> BackendResult<DevicePollReport> {
+        let r = CudaBackend::synchronize_with_bindings(
+            self,
+            core,
+            Tracked(instance),
+            Tracked(pending_bindings),
+        );
+        proof {
+            assert forall|i: int| 0 <= i < self.pending_puts_spec().len() implies old(
+                self,
+            ).pending_puts_spec().contains(#[trigger] self.pending_puts_spec()[i]) by {
+                let j = choose|j: int|
+                    0 <= j < old(self).active_gpu_puts_spec()@.len() && old(
+                        self,
+                    ).active_gpu_puts_spec()@[j] == self.active_gpu_puts_spec()@[i];
+                assert(old(self).pending_puts_spec()[j] == self.pending_puts_spec()[i]);
+            }
+        }
+        r
     }
 
     fn record_external_device_write<'s>(

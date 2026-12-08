@@ -529,6 +529,31 @@ impl ShareCap {
     {
         self.map
     }
+
+    /// Two simultaneously live `ShareCap` tokens from the same transfer instance
+    /// cannot represent the same `(loc, share)` pair.
+    pub proof fn lemma_disjoint(tracked &mut self, tracked other: &mut Self)
+        requires
+            old(self).well_formed(),
+            old(other).well_formed(),
+            old(self).instance_id() == old(other).instance_id(),
+        ensures
+            *final(self) == *old(self),
+            *final(other) == *old(other),
+            old(self).loc() != old(other).loc() || old(self).share() != old(other).share(),
+    {
+        if self.loc == other.loc && self.share == other.share {
+            let k = (self.loc, self.share);
+            assert(self.map.dom().contains(k));
+            assert(other.map.dom().contains(k));
+            let tracked mut a = self.map.remove(k);
+            let tracked b = other.map.remove(k);
+            vstd::tokens::UniqueKeyValueToken::unique(&mut a, &b);
+            self.map.insert(a);
+            other.map.insert(b);
+            assert(false);
+        }
+    }
 }
 
 #[cfg_attr(not(verus_only), allow(dead_code))]

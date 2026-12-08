@@ -162,7 +162,9 @@ impl DeviceSlice for NoDeviceSlice {
     }
 }
 
-impl<'a> DeviceBackend<'a> for NoDevice {
+impl DeviceBackend for NoDevice {
+    type ArenaInit = ();
+
     type Buffer = NoDeviceBuffer;
 
     type Stream = NoDeviceStream;
@@ -180,6 +182,14 @@ impl<'a> DeviceBackend<'a> for NoDevice {
     }
 
     open spec fn device_spec(&self) -> DeviceId {
+        0
+    }
+
+    open spec fn device_arena_spec(&self) -> ArenaId {
+        ArenaId::DEFAULT
+    }
+
+    open spec fn device_local_slot_spec(&self) -> u8 {
         0
     }
 
@@ -344,6 +354,14 @@ impl<'a> DeviceBackend<'a> for NoDevice {
     ) {
     }
 
+    proof fn preserve_across_read_pin_op(
+        &self,
+        _before: &CacheCore,
+        _after: &CacheCore,
+        _frame: FrameId,
+    ) {
+    }
+
     proof fn lemma_caller_stream_valid(
         &self,
         stream: Self::Stream,
@@ -374,8 +392,109 @@ impl<'a> DeviceBackend<'a> for NoDevice {
         false
     }
 
+    proof fn preserve_across_tier_append(&self, _before: &CacheCore, _after: &CacheCore) {
+    }
+
+    open spec fn arena_init_valid(_init: &Self::ArenaInit) -> bool {
+        true
+    }
+
+    fn create_in_arena(
+        _core: &mut CacheCore,
+        Tracked(_instance): Tracked<&TransferInstance>,
+        Tracked(_alloc): Tracked<&mut AllocSource>,
+        Tracked(_stream_source): Tracked<EventSourceToken>,
+        _arena: ArenaId,
+        _local_slot: u8,
+        _frame_size: usize,
+        _reserved_prefix_blocks: u32,
+        _init: Self::ArenaInit,
+    ) -> BackendResult<Self> {
+        proof {
+            crate::backends::device::lemma_core_tier_append_refl(_core);
+        }
+        Err(CoreError::UnsupportedTier)
+    }
+
+    fn attach_pinned_host<H: HostSlabBackend>(
+        &mut self,
+        _core: &CacheCore,
+        _host: &H,
+    ) -> BackendResult<()> {
+        Err(CoreError::UnsupportedTier)
+    }
+
+    fn attach_external_pinned_host<H: HostSlabBackend>(
+        &mut self,
+        _core: &CacheCore,
+        _host: &H,
+    ) -> BackendResult<()> {
+        Err(CoreError::UnsupportedTier)
+    }
+
+    fn wait_event_on_stream(&mut self, _core: &CacheCore, _event: &Self::Event) -> BackendResult<
+        (),
+    > {
+        Err(CoreError::UnsupportedTier)
+    }
+
     fn device(&self) -> DeviceId {
         0
+    }
+
+    fn device_arena_id(&self) -> ArenaId {
+        ArenaId::DEFAULT
+    }
+
+    fn device_local_slot(&self) -> u8 {
+        0
+    }
+
+    fn device_slot_index_of(&self, _frame: FrameId) -> u32 {
+        0
+    }
+
+    fn is_device_owned(&self) -> bool {
+        false
+    }
+
+    fn sync_point_event_raw_handle(&self, _point: SyncPoint) -> Option<usize> {
+        None
+    }
+
+    fn adopt_raw_stream(
+        _device: DeviceId,
+        _raw_stream: usize,
+        Tracked(_source): Tracked<EventSourceToken>,
+    ) -> BackendResult<Self::Stream> {
+        Err(CoreError::UnsupportedTier)
+    }
+
+    fn new_caller_stream(
+        _device: DeviceId,
+        Tracked(_source): Tracked<EventSourceToken>,
+    ) -> BackendResult<Self::Stream> {
+        Err(CoreError::UnsupportedTier)
+    }
+
+    fn destroy_caller_stream(_stream: Self::Stream) -> BackendResult<()> {
+        Ok(())
+    }
+
+    fn new_caller_event(
+        _device: DeviceId,
+        _observer: Ghost<NodeId>,
+        Tracked(_instance): Tracked<&TransferInstance>,
+    ) -> BackendResult<Self::Event> {
+        Err(CoreError::UnsupportedTier)
+    }
+
+    fn destroy_caller_event(_event: Self::Event) -> BackendResult<()> {
+        Ok(())
+    }
+
+    fn wait_caller_event(_stream: &mut Self::Stream, _event: &Self::Event) -> BackendResult<()> {
+        Err(CoreError::UnsupportedTier)
     }
 
     fn device_tier_id(&self) -> TierId {
@@ -404,6 +523,10 @@ impl<'a> DeviceBackend<'a> for NoDevice {
 
     fn has_pinned_host(&self) -> bool {
         false
+    }
+
+    fn pinned_host_tier(&self) -> Option<TierId> {
+        None
     }
 
     fn owns_device_frame(&self, _frame: FrameId) -> bool {
@@ -511,6 +634,19 @@ impl<'a> DeviceBackend<'a> for NoDevice {
         Err((CoreError::UnsupportedTier, None, 0))
     }
 
+    fn copy_into_mut_device(
+        &self,
+        _core: &mut CacheCore,
+        Tracked(_instance): Tracked<&TransferInstance>,
+        Tracked(_shares): Tracked<&mut ShareSource>,
+        _src_frame: FrameId,
+        _dst_frame: FrameId,
+        _dst_stream: &mut Self::Stream,
+        _dst_timeline: TimelineId,
+    ) -> BackendResult<(Ticket, Ghost<TransferEvent>)> {
+        Err(CoreError::UnsupportedTier)
+    }
+
     fn copy_hop_device(
         &mut self,
         _core: &mut CacheCore,
@@ -556,6 +692,15 @@ impl<'a> DeviceBackend<'a> for NoDevice {
         &mut self,
         _core: &mut CacheCore,
         Tracked(_instance): Tracked<&TransferInstance>,
+    ) -> BackendResult<DevicePollReport> {
+        Err(CoreError::UnsupportedTier)
+    }
+
+    fn synchronize_device_with_bindings(
+        &mut self,
+        _core: &mut CacheCore,
+        Tracked(_instance): Tracked<&TransferInstance>,
+        Tracked(_pending_bindings): Tracked<&mut Map<VersionId, VersionBinding>>,
     ) -> BackendResult<DevicePollReport> {
         Err(CoreError::UnsupportedTier)
     }

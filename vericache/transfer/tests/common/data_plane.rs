@@ -350,8 +350,8 @@ impl Buffer {
         }
     }
 
-    fn register<'a>(&'a self, pd: &'a ProtectionDomain<'a>, flags: AccessFlags) -> Result<
-        MemoryRegion<'a>,
+    fn register(&self, pd: &ProtectionDomain, flags: AccessFlags) -> Result<
+        MemoryRegion,
         RdmaError,
     > {
         match self {

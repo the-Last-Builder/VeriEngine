@@ -10,15 +10,15 @@ mod memory_space {
 
     verus! {
 
-    // The existing observation contract in host/ffi.rs refers to this
-    // constructor name. HostSlice::well_formed enforces the host kind tag.
-    pub ghost struct HostAlloc {
-        pub kind: u16,
-        pub device: DeviceId,
-        pub alloc: AllocId,
-    }
+// The existing observation contract in host/ffi.rs refers to this
+// constructor name. HostSlice::well_formed enforces the host kind tag.
+pub ghost struct HostAlloc {
+    pub kind: u16,
+    pub device: DeviceId,
+    pub alloc: AllocId,
+}
 
-    } // verus!
+} // verus!
 }
 
 /// Tagged allocation identity. Backends can define tags starting at `SPACE_CUSTOM_BASE`.

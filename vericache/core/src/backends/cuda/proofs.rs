@@ -80,7 +80,7 @@ proof fn lemma_cuda_put_valid_after_poll(
     }
 }
 
-pub(super) proof fn lemma_cuda_backend_after_poll_events<'a>(
+pub(super) proof fn lemma_cuda_backend_after_poll_events(
     puts: Seq<PendingGpuWrite>,
     before_core: &CacheCore,
     after_core: &CacheCore,
@@ -88,7 +88,7 @@ pub(super) proof fn lemma_cuda_backend_after_poll_events<'a>(
     gpu_first_frame: FrameId,
     gpu_num_frames: u32,
     gpu_space: MemorySpace,
-    pinned_host: &Option<PinnedHostSlab<'a>>,
+    pinned_host: &Option<PinnedHostSlab>,
     timeline: TimelineId,
 )
     requires
@@ -190,87 +190,9 @@ pub(super) proof fn lemma_cuda_certify_ready_put(
     }
     assert(proof_obj.observed(core.ledger_spec()@, core.node()));
     let cert = proof_obj.certify(core.ledger_spec()@, core.node());
-    let tok = core.frames_spec().frame(entry.frame).token.unwrap();
-    assert(slot_frontier(tok).last_writer == Some(cert.writer));
+    assert(core.frames_spec().frame(entry.frame).frontier().last_writer == Some(cert.writer));
     assert(core.frames_spec().frame(entry.frame).completed_writes(cert));
     cert
-}
-
-proof fn lemma_confirmed_seq_in_citations(core: &CacheCore, timeline: TimelineId, s: u64)
-    requires
-        core.timelines_spec().well_formed(core.instance_id(), core.node(), &core.ledger_spec()@),
-        timeline < core.timelines_spec().count_spec(),
-        1 <= s <= core.timelines_spec().confirmed_seq_spec()[timeline as int],
-    ensures
-        core.timelines_spec().issued(timeline, s),
-        core.timelines_spec().events_spec()@.contains_key((timeline, s)),
-        core.citations().contains(core.timelines_spec().events_spec()@[(timeline, s)]),
-{
-    let w = core.timelines_spec().events_spec()@[(timeline, s)];
-    assert(core.timelines_spec().issued(timeline, s));
-    assert(core.timelines_spec().events_spec()@.contains_key((timeline, s)));
-    assert(core.ledger_spec()@.submitted.dom().contains(w));
-    assert(core.timelines_spec().observed(timeline, s, core.node(), core.ledger_spec()@.knows));
-    assert(core.citations().contains(w));
-}
-
-pub(super) proof fn lemma_cuda_ready_put_writable(
-    entry: &PendingGpuWrite,
-    core: &CacheCore,
-    timeline: TimelineId,
-)
-    requires
-        core.well_formed(),
-        entry.valid(core, timeline),
-        entry.ticket.sequence() <= core.timelines_spec().confirmed_seq_spec()[timeline as int],
-    ensures
-        core.frames_spec().frame(entry.frame).writable(
-            core.instance_id(),
-            core.node(),
-            &core.ledger_spec()@,
-            ISet::empty(),
-        ),
-{
-    hide(CacheCore::well_formed);
-    hide(TimelineTable::well_formed);
-    hide(replica_valid);
-    hide(complete_receipts);
-    lemma_core_wf_facts(core);
-    lemma_core_timelines_wf(core);
-    let tok = core.frames_spec().frame(entry.frame).token.unwrap();
-    let s = entry.ticket.sequence();
-    if let Some(w) = slot_frontier(tok).last_writer {
-        if !core.citations().contains(w) {
-            match entry.action {
-                PendingGpuAction::Publish { .. } => {
-                    assert(w == core.timelines_spec().events_spec()@[(timeline, s)]);
-                    lemma_confirmed_seq_in_citations(core, timeline, s);
-                    assert(core.citations().contains(w));
-                    assert(false);
-                },
-                PendingGpuAction::Abort => {
-                    assert(core.timelines_spec().ticket_covers(entry.ticket, w));
-                    assert(exists|q: u64|
-                        1 <= q <= s && #[trigger] core.timelines_spec().events_spec()@[(
-                            timeline,
-                            q,
-                        )] == w);
-                    let q = choose|q: u64|
-                        1 <= q <= s && #[trigger] core.timelines_spec().events_spec()@[(
-                            timeline,
-                            q,
-                        )] == w;
-                    assert(core.timelines_spec().events_spec()@[(timeline, q)] == w);
-                    lemma_confirmed_seq_in_citations(core, timeline, q);
-                    assert(core.citations().contains(w));
-                    assert(false);
-                },
-            }
-        }
-    }
-    assert(core.citations().union(ISet::empty()) =~= core.citations());
-    assert(write_admitted(slot_frontier(tok), core.citations()));
-    assert(write_admitted(slot_frontier(tok), core.citations().union(ISet::empty())));
 }
 
 proof fn lemma_cuda_puts_disjoint_swap_remove(
@@ -364,7 +286,7 @@ proof fn lemma_cuda_put_valid_after_retire_other(
         after_core.next_version_seq_spec() == before_core.next_version_seq_spec(),
         after_core.version_seq_limit_spec() == before_core.version_seq_limit_spec(),
         after_core.frames_spec().same_layout(&before_core.frames_spec()),
-        after_core.frames_spec().preserves_initializing(
+        after_core.frames_spec().preserves_in_flight(
             &before_core.frames_spec(),
             Some(retired.frame),
         ),
@@ -407,7 +329,7 @@ proof fn lemma_cuda_put_valid_after_retire_other(
     }
 }
 
-pub(super) proof fn lemma_cuda_backend_after_retire_put<'a>(
+pub(super) proof fn lemma_cuda_backend_after_retire_put(
     old_puts: Seq<PendingGpuWrite>,
     new_puts: Seq<PendingGpuWrite>,
     idx: int,
@@ -418,7 +340,7 @@ pub(super) proof fn lemma_cuda_backend_after_retire_put<'a>(
     gpu_first_frame: FrameId,
     gpu_num_frames: u32,
     gpu_space: MemorySpace,
-    pinned_host: &Option<PinnedHostSlab<'a>>,
+    pinned_host: &Option<PinnedHostSlab>,
     timeline: TimelineId,
 )
     requires
@@ -443,7 +365,7 @@ pub(super) proof fn lemma_cuda_backend_after_retire_put<'a>(
         after_core.next_version_seq_spec() == before_core.next_version_seq_spec(),
         after_core.version_seq_limit_spec() == before_core.version_seq_limit_spec(),
         after_core.frames_spec().same_layout(&before_core.frames_spec()),
-        after_core.frames_spec().preserves_initializing(
+        after_core.frames_spec().preserves_in_flight(
             &before_core.frames_spec(),
             Some(retired.frame),
         ),
@@ -512,8 +434,8 @@ pub(super) proof fn lemma_cuda_backend_after_retire_put<'a>(
 
 /// Consolidate the post-`begin_copy_hop` slot/slab/admission proofs into one
 /// branch-free call so `copy_hop_cuda` stays small for CVC5.
-pub(super) proof fn lemma_copy_hop_slots_ready<'a>(
-    backend: &CudaBackend<'a>,
+pub(super) proof fn lemma_copy_hop_slots_ready(
+    backend: &CudaBackend,
     before_core: &CacheCore,
     core: &CacheCore,
     src_frame: FrameId,
@@ -536,7 +458,7 @@ pub(super) proof fn lemma_copy_hop_slots_ready<'a>(
         src_frame.0 < core.frames_spec().metas_spec().len(),
         dst_frame.0 < core.frames_spec().metas_spec().len(),
         core.frames_spec().meta(src_frame).state == STATE_PUBLISHED,
-        core.frames_spec().meta(dst_frame).state == STATE_INITIALIZING,
+        core.frames_spec().meta(dst_frame).state == STATE_SEALING,
         src_is_gpu ==> backend.owns_gpu(src_frame),
         !src_is_gpu ==> backend.owns_pinned_host(src_frame),
         dst_is_gpu ==> core.frames_spec().frame(dst_frame).tier == backend.gpu_tier,
@@ -623,8 +545,8 @@ pub(super) proof fn lemma_copy_hop_slots_ready<'a>(
     hide(complete_receipts);
     lemma_core_wf_facts(core);
     lemma_published_frame_slot_valid(core, src_frame);
-    lemma_initializing_frame_slot_valid(core, src_frame);
-    lemma_initializing_frame_slot_valid(core, dst_frame);
+    lemma_in_flight_frame_slot_valid(core, src_frame);
+    lemma_in_flight_frame_slot_valid(core, dst_frame);
     lemma_cuda_slabs_same_directory(backend, before_core, core);
     if src_is_gpu {
         lemma_slab_frame_slot(
@@ -711,11 +633,11 @@ pub(super) proof fn lemma_finish_put_gpu_core_step(
         core.frames_spec() == after_begin_core.frames_spec(),
         core.active_leases_spec() == after_begin_core.active_leases_spec(),
         after_begin_core.frames_spec().same_directory(&before_core.frames_spec()),
-        after_begin_core.frames_spec().preserves_initializing(&before_core.frames_spec(), None),
+        after_begin_core.frames_spec().preserves_in_flight(&before_core.frames_spec(), None),
         after_begin_core.timelines_spec() == before_core.timelines_spec(),
         after_begin_core.ledger_spec() == before_core.ledger_spec(),
         h_frame.0 < before_core.frames_spec().metas_spec().len(),
-        before_core.frames_spec().meta(h_frame).state != STATE_INITIALIZING,
+        !FrameTable::is_in_flight_state(before_core.frames_spec().meta(h_frame).state),
         after_begin_core.frames_spec().frame(h_frame).slot == h_slot,
         core.timelines_spec().count_spec() == before_core.timelines_spec().count_spec(),
         timeline_id < before_core.timelines_spec().count_spec(),
@@ -788,7 +710,7 @@ pub(super) proof fn lemma_finish_put_gpu_core_step(
             before_core.timelines_spec().next_seq_spec()[timeline_id as int],
         ),
         cuda_ledger_writes_only(before_core.ledger_spec()@, core.ledger_spec()@, Some(h_slot.loc)),
-        core.frames_spec().preserves_initializing(&before_core.frames_spec(), Some(h_frame)),
+        core.frames_spec().preserves_in_flight(&before_core.frames_spec(), Some(h_frame)),
         core.frames_spec().versions_spec()@ == before_core.frames_spec().versions_spec()@,
         core_transition(
             before_core,
@@ -817,7 +739,7 @@ pub(super) proof fn lemma_finish_put_gpu_core_step(
     hide(copy_effect);
     hide(effect_implies);
     hide(FrameTable::same_directory);
-    hide(FrameTable::preserves_initializing);
+    hide(FrameTable::preserves_in_flight);
     hide(TimelineTable::ticket_covers);
     lemma_core_wf_facts(after_begin_core);
     lemma_core_wf_facts(core);
@@ -862,9 +784,8 @@ pub(super) proof fn lemma_finish_put_gpu_core_step(
         val,
         h_slot.loc,
     );
-    assert(core.frames_spec().preserves_initializing(&before_core.frames_spec(), Some(h_frame)))
-        by {
-        reveal(FrameTable::preserves_initializing);
+    assert(core.frames_spec().preserves_in_flight(&before_core.frames_spec(), Some(h_frame))) by {
+        reveal(FrameTable::preserves_in_flight);
     }
     assert(core.frames_spec().versions_spec()@ == before_core.frames_spec().versions_spec()@) by {
         reveal(FrameTable::same_directory);

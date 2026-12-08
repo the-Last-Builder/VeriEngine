@@ -1,3957 +1,6129 @@
-//! Location-transparent [`VeriCache`] facade combining:
-//! - Unified polymorphic `get(key, target)` / `put(key, source)` + explicit
-//!   `get_into_host`, `get_into_gpu`, `put_host`, `put_gpu`, `lease_host`, `lease_gpu`;
-//! - Unverified, pluggable [`EvictionPolicy`], [`TieringPolicy`], and [`PeerRoutingPolicy`];
-//! - Verified enforcement via [`DistributedEngine`] (`CacheCore` lifecycle, active lease
-//!   protection, cooperative-first + Option-A fenced RDMA MW revocation, `VersionBinding`).
+//! Pure-mechanism, zero-generic, `'static + Send` [`VeriCache`] core and [`ArenaView`].
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+#[cfg(feature = "cuda")]
+use std::sync::Weak;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-#[cfg_attr(not(verus_only), allow(unused_imports))]
-use transfer::context::{EventSourceToken, ReadPerm, ShareCap, SlotToken};
-use transfer::rdma::ProtectionDomain;
-use transfer::transport::ByteTransport;
-use vericache_core::backends::DeviceBackend;
-use vericache_core::backends::rdma::peer::{FetchOutcome, PeerProgress};
+#[cfg(feature = "rdma")]
+use transfer::context::EventSourceToken;
+use transfer::context::ShareCap;
+#[cfg(feature = "cuda")]
+use transfer::cuda::{self, CudaEvent, CudaStream};
+use transfer::host::HostContext;
+#[cfg(feature = "rdma")]
+use transfer::rdma::{
+    AccessFlags, CompletionQueue, DeviceContext, ProtectionDomain, RdmaError, UnconnectedQueuePair,
+    alloc_window, connect_rc, dealloc_window,
+};
+#[cfg(feature = "rdma")]
+use transfer::transport::Channel;
+#[cfg(feature = "cuda")]
+use vericache_core::backends::cuda::{CudaArenaInit, CudaBackend};
+#[cfg(feature = "rdma")]
+use vericache_core::backends::rdma::peer::{FetchGrantOutcome, FetchOutcome, PeerSession};
+#[cfg(feature = "rdma")]
+use vericache_core::backends::rdma::protocol::VeriCacheAttachment;
+#[cfg(feature = "rdma")]
 use vericache_core::backends::rdma::pull::PullTarget;
-use vericache_core::engine::{DistributedEngine, PendingReadGrant};
-use vericache_core::frame::{STATE_EMPTY, STATE_PUBLISHED};
+#[cfg(feature = "rdma")]
+use vericache_core::backends::rdma::{RdmaBackend, RegisteredSlab};
+use vericache_core::backends::{DeviceSlice, NoDevice};
+use vericache_core::catalog::Catalog;
+#[cfg(feature = "nvme")]
+use vericache_core::engine::NvmeArenaSpec;
+use vericache_core::engine::{CacheEngine, HostArenaBacking, HostWriteReservation, SealOutcome};
+#[cfg(feature = "cuda")]
+use vericache_core::engine::{ExternalWritePoll, PendingExternalDeviceWrite};
+use vericache_core::frame::{
+    FLAG_RESERVED, STATE_DRAINING, STATE_EMPTY, STATE_MUTABLE, STATE_PUBLISHED, STATE_SEALING,
+};
 use vericache_core::kernel::ReadLeaseHandle;
-#[cfg_attr(not(verus_only), allow(unused_imports))]
-use vericache_core::provenance::ValueCertificate;
-use vericache_core::spec::{CoreError, FrameId, ObjectKey, Ticket, TierId, TierKind, VersionId};
-#[cfg_attr(not(verus_only), allow(unused_imports))]
-use vstd::prelude::{Ghost, Tracked, verus};
+#[cfg(feature = "cuda")]
+use vericache_core::spec::TimelineId;
+use vericache_core::spec::{ArenaId, CoreError, FrameId, ObjectKey, Ticket, TierId, VersionId};
+#[cfg(any(feature = "cuda", feature = "rdma"))]
+use vericache_core::timeline::TimelineKind;
+use vstd::prelude::Tracked;
 
-use crate::device::DeviceRuntime;
-use crate::lease::{DeviceLeaseGuard, HostLeaseGuard};
-use crate::page_ledger::PageLedgerState;
 #[cfg(feature = "nvme")]
-use crate::policy::NvmePromoFilter;
-use crate::policy::{
-    DataDomain, EvictionPolicy, HitLocation, PeerMeta, PeerRoutingPolicy, PolicySet, TieringPolicy,
+use crate::config::NvmeBacking;
+use crate::config::{
+    ArenaConfig, CacheConfig, HostBacking, NodeRuntime, NvmeHubConfig, PeerInfo, PeerLink,
+    ShardCaps,
 };
-use crate::resources::{
-    HostSlabRegion, NodeStorage, PeerLink, ShardCaps, StorageConfig, host_slab_region_of,
+#[cfg(feature = "cuda")]
+use crate::config::{GpuBacking, GpuDeviceConfig, HostPinning};
+#[cfg(feature = "rdma")]
+use crate::config::{PeerState, RdmaHubConfig};
+use crate::error::{CacheError, Subsystem};
+#[cfg(feature = "nvme")]
+use crate::handles::SubmitMode;
+use crate::handles::{
+    BlockCell, BlockCellState, BlockRef, BlockRefInner, CacheCounters, CacheEvent, CopyOutcome,
+    EventCursor, EventReadResult, EvictMode, EvictOutcome, FetchSource, FinishMutError, FreeFence,
+    FreezeOutcome, HostSlabRegion, InFlightMut, InboundFetch, MutBlock, PollReport, PullHandle,
+    PullPoll, ReadinessCell, ResidentEntry, ReturnOp, ReturnQueue, TierStats, TransferOpts,
 };
-use crate::target::{ReadTarget, WriteSource};
-use crate::{CacheError, CacheStats, DefaultDeviceRuntime, GpuReadHit, PollSummary, ReadHit};
+use crate::transport::BoxedPeerTransport;
+use crate::types::{
+    BlockPresence, BlockState, DeviceAddr, EventFence, EventFenceInner, ExternalStream, HostAddr,
+    PeerId, Readiness, SealMode, StreamId, SyncToken, TierKind, TierMask, TransferId,
+};
 
-#[cfg(feature = "nvme")]
-struct PendingSpill {
-    key: ObjectKey,
-    dram_frame: FrameId,
-    nvme_frame: FrameId,
+static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(feature = "rdma")]
+const MAX_FETCH_BATCH: usize = 64;
+
+enum EngineInner {
+    Cpu(Box<CacheEngine<BoxedPeerTransport, NoDevice>>),
+    #[cfg(feature = "cuda")]
+    Cuda(Box<CacheEngine<BoxedPeerTransport, CudaBackend>>),
+}
+
+macro_rules! with_engine {
+    ($inner:expr, |$eng:ident| $body:expr) => {
+        match $inner {
+            EngineInner::Cpu($eng) => $body,
+            #[cfg(feature = "cuda")]
+            EngineInner::Cuda($eng) => $body,
+        }
+    };
+}
+
+macro_rules! with_engine_mut {
+    ($inner:expr, |$eng:ident| $body:expr) => {
+        match $inner {
+            EngineInner::Cpu($eng) => $body,
+            #[cfg(feature = "cuda")]
+            EngineInner::Cuda($eng) => $body,
+        }
+    };
+}
+
+#[cfg(feature = "rdma")]
+struct RdmaHub {
+    config: RdmaHubConfig,
+    device: DeviceContext,
+    pd: ProtectionDomain,
+    host_slabs: Vec<RegisteredSlab>,
+    gpu_slabs: Vec<RegisteredSlab>,
+}
+
+#[allow(dead_code)]
+struct ArenaRecord {
+    id: ArenaId,
+    name: String,
+    block_size: usize,
+    reserved_prefix_blocks: u32,
+    gpu_tier: Option<TierId>,
+    gpu_first_frame: u32,
+    gpu_num_blocks: u32,
+    dram_tier: Option<TierId>,
+    dram_first_frame: u32,
+    dram_num_blocks: u32,
+    nvme_tier: Option<TierId>,
+    nvme_first_frame: u32,
+    nvme_num_blocks: u32,
+    gpu_rdma_capable: bool,
+    dram_rdma_capable: bool,
+}
+
+impl ArenaRecord {
+    fn tier_id(&self, kind: TierKind) -> Option<TierId> {
+        match kind {
+            TierKind::Gpu => self.gpu_tier,
+            TierKind::Dram => self.dram_tier,
+            TierKind::Nvme => self.nvme_tier,
+        }
+    }
+
+    fn tier_range(&self, kind: TierKind) -> Option<(TierId, u32, u32)> {
+        match kind {
+            TierKind::Gpu => self
+                .gpu_tier
+                .map(|t| (t, self.gpu_first_frame, self.gpu_num_blocks)),
+            TierKind::Dram => self
+                .dram_tier
+                .map(|t| (t, self.dram_first_frame, self.dram_num_blocks)),
+            TierKind::Nvme => self
+                .nvme_tier
+                .map(|t| (t, self.nvme_first_frame, self.nvme_num_blocks)),
+        }
+    }
+}
+
+#[allow(dead_code)]
+struct VirtualStreamState {
+    next_seq: u64,
+    retired_seq: u64,
+    external_raw: usize,
+}
+
+#[cfg(feature = "cuda")]
+struct CudaStreamRecord {
+    stream: CudaStream,
+    timeline: TimelineId,
+}
+
+#[cfg(feature = "cuda")]
+struct PendingCudaSync {
+    timeline: TimelineId,
     ticket: Ticket,
+    event: CudaEvent,
+    fence: Option<Arc<EventFenceInner>>,
 }
 
-#[cfg(feature = "nvme")]
-struct PendingPeerNvmeFetch {
-    peer_idx: usize,
-    req_id: u64,
+#[cfg(feature = "cuda")]
+struct PendingGpuFreeze {
+    pending: PendingExternalDeviceWrite<CudaEvent>,
+    arena: ArenaId,
     key: ObjectKey,
-    nvme_frame: FrameId,
-    dram_frame: FrameId,
+    mode: SealMode,
+    cold_hint: bool,
+    fence: Arc<EventFenceInner>,
+    cell: BlockCell,
+}
+
+#[allow(dead_code)]
+struct PendingHostFreeze {
+    reservation: HostWriteReservation,
+    arena: ArenaId,
+    key: ObjectKey,
+    mode: SealMode,
+    cold_hint: bool,
+    stream_id: StreamId,
+    seq: u64,
+    cell: BlockCell,
+    cancelled: bool,
+}
+
+struct ActiveFrameLease {
+    handle: ReadLeaseHandle,
+    cap: Tracked<ShareCap>,
+    arena: ArenaId,
+    tier: TierKind,
+    key: ObjectKey,
+    lease_ids: BTreeSet<u64>,
+    cell: BlockCell,
+}
+
+struct PendingCopyOp {
+    transfer_id: TransferId,
+    arena: ArenaId,
+    key: ObjectKey,
+    dst_tier: TierKind,
+    dst_frame: FrameId,
     ticket: Ticket,
+    cold_hint: bool,
+    cell: BlockCell,
+    fence: Option<Arc<EventFenceInner>>,
+    #[cfg(feature = "cuda")]
+    event: Option<CudaEvent>,
+    cancelled: bool,
 }
 
-/// Atomically find and `swap_remove` the first element matching `pred` without
-/// ever exposing a raw `Vec` index that could go stale across re-entrant mutations.
-#[inline]
-#[cfg(test)]
-fn pop_matching<T, F>(items: &mut Vec<T>, pred: F) -> Option<T>
-where
-    F: Fn(&T) -> bool,
-{
-    let pos = items.iter().position(pred)?;
-    Some(items.swap_remove(pos))
+enum TransientKind {
+    ImmediateReady,
+    #[cfg(feature = "cuda")]
+    CudaDevice {
+        src_frame: FrameId,
+        stream_id: StreamId,
+        timeline: TimelineId,
+        ticket: Ticket,
+        event: CudaEvent,
+        fence: Option<Arc<EventFenceInner>>,
+    },
+    #[cfg(feature = "nvme")]
+    NvmeToDram {
+        staging_frame: FrameId,
+        ticket: Ticket,
+        key: Option<ObjectKey>,
+        had_preexisting: bool,
+    },
+    #[cfg(feature = "rdma")]
+    RemotePull {
+        peer_id: PeerId,
+        request_id: u64,
+        arena: ArenaId,
+        key: ObjectKey,
+        dst_tier: TierKind,
+        pull_started: bool,
+        staging_tier: Option<TierKind>,
+        had_preexisting: bool,
+        #[cfg(feature = "cuda")]
+        stream: Option<StreamId>,
+        #[cfg(feature = "cuda")]
+        wait_fences: Vec<EventFence>,
+    },
 }
 
-/// Reserve one bind from the peer's current window and CQ headroom.
-#[inline]
-fn admit_within_bind_budget(bind_budget: &mut usize) -> bool {
-    if *bind_budget > 0 {
-        *bind_budget -= 1;
-        true
-    } else {
+#[allow(dead_code)]
+struct PendingTransientMut {
+    transfer_id: TransferId,
+    arena: ArenaId,
+    tier: TierKind,
+    slot_index: u32,
+    frame: FrameId,
+    device_addr: Option<DeviceAddr>,
+    host_addr: Option<HostAddr>,
+    byte_len: usize,
+    readiness: ReadinessCell,
+    freed: bool,
+    failed_error: Option<CacheError>,
+    kind: TransientKind,
+}
+
+#[cfg(feature = "rdma")]
+enum PullState {
+    AwaitingGrant {
+        peer_id: PeerId,
+        request_id: u64,
+        arena: ArenaId,
+        key: ObjectKey,
+        dst_tier: TierKind,
+        cold_hint: bool,
+    },
+    InFlight {
+        peer_id: PeerId,
+        request_id: u64,
+        dst_tier: TierKind,
+        cold_hint: bool,
+    },
+    Resolved(PullPoll),
+}
+
+struct EventRing {
+    cap: usize,
+    next_seq: u64,
+    entries: VecDeque<(u64, CacheEvent)>,
+}
+
+impl EventRing {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            next_seq: 0,
+            entries: VecDeque::with_capacity(cap.min(1024)),
+        }
+    }
+
+    fn push(&mut self, ev: CacheEvent) {
+        if self.cap == 0 {
+            self.next_seq = self.next_seq.saturating_add(1);
+            return;
+        }
+        if self.entries.len() == self.cap {
+            self.entries.pop_front();
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.entries.push_back((seq, ev));
+    }
+
+    fn cursor(&self) -> EventCursor {
+        EventCursor {
+            next_seq: self.next_seq,
+        }
+    }
+
+    fn read(&self, cursor: &mut EventCursor, out: &mut Vec<CacheEvent>) -> EventReadResult {
+        let oldest = self
+            .entries
+            .front()
+            .map(|(s, _)| *s)
+            .unwrap_or(self.next_seq);
+        if cursor.next_seq < oldest {
+            let missed = oldest - cursor.next_seq;
+            let count = self.entries.len();
+            out.reserve(count);
+            for (_, ev) in &self.entries {
+                out.push(*ev);
+            }
+            cursor.next_seq = self.next_seq;
+            return EventReadResult::Lagged { missed, count };
+        }
+        if cursor.next_seq >= self.next_seq {
+            return EventReadResult::Ok { count: 0 };
+        }
+        let start = (cursor.next_seq - oldest) as usize;
+        let count = self.entries.len().saturating_sub(start);
+        out.reserve(count);
+        for (_, ev) in self.entries.iter().skip(start) {
+            out.push(*ev);
+        }
+        cursor.next_seq = self.next_seq;
+        EventReadResult::Ok { count }
+    }
+}
+
+/// Pure-mechanism, `'static + Send` (`!Sync`), zero-generic multi-arena 4-tier verified cache.
+///
+/// Every allocation, submission, and eviction call is strictly O(1) non-blocking: zero hidden
+/// eviction, zero hidden demotion, zero hidden NVMe warm for remote peers, and zero hidden
+/// blocking synchronizations.
+pub struct VeriCache {
+    // Drop order is critical:
+    // 1. CUDA streams, events, and pending GPU operations drop first.
+    #[cfg(feature = "cuda")]
+    pending_gpu_freezes: Vec<PendingGpuFreeze>,
+    #[cfg(feature = "cuda")]
+    pending_cuda_syncs: VecDeque<PendingCudaSync>,
+    #[cfg(feature = "cuda")]
+    quarantined_events: Vec<(Weak<EventFenceInner>, CudaEvent)>,
+    #[cfg(feature = "cuda")]
+    free_cuda_events: Vec<CudaEvent>,
+    #[cfg(feature = "cuda")]
+    cuda_streams: BTreeMap<StreamId, CudaStreamRecord>,
+    #[cfg(feature = "cuda")]
+    internal_cuda_stream: Option<StreamId>,
+    #[cfg(feature = "cuda")]
+    gpu_device: Option<GpuDeviceConfig>,
+
+    // 2. Host/virtual stream & handle tracking.
+    cache_id: u64,
+    node_id: u64,
+    next_stream_id: u32,
+    next_lease_id: u64,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    next_fence_id: u64,
+    next_transfer_id: u64,
+    #[cfg_attr(not(feature = "nvme"), allow(dead_code))]
+    nvme_hub: Option<NvmeHubConfig>,
+    virtual_streams: BTreeMap<StreamId, VirtualStreamState>,
+    external_stream_map: BTreeMap<usize, StreamId>,
+    virtual_watermarks: BTreeMap<u32, BTreeMap<StreamId, u64>>,
+    pending_virtual_frees: Vec<FrameId>,
+    pending_host_freezes: Vec<PendingHostFreeze>,
+    pending_copies: Vec<PendingCopyOp>,
+    pending_transients: BTreeMap<TransferId, PendingTransientMut>,
+    #[cfg(feature = "rdma")]
+    pending_pulls: BTreeMap<TransferId, PullState>,
+    #[cfg(feature = "rdma")]
+    peer_infos: BTreeMap<PeerId, PeerInfo>,
+    #[cfg(feature = "rdma")]
+    inbound_fetches: VecDeque<InboundFetch>,
+    active_frame_leases: BTreeMap<u32, ActiveFrameLease>,
+    deferred_pin_leases: BTreeMap<u32, BTreeSet<u64>>,
+    lease_id_to_frame: BTreeMap<u64, FrameId>,
+    frame_cells: BTreeMap<u32, BlockCell>,
+    arenas: BTreeMap<ArenaId, ArenaRecord>,
+    return_queue: ReturnQueue,
+    event_ring: EventRing,
+    counters: CacheCounters,
+    caps: ShardCaps,
+
+    // 3. Monomorphic verified CacheEngine (peers are explicitly shut down in `Drop` BEFORE
+    //    `rdma_hub` shared MRs and engine host/device slabs drop).
+    engine: EngineInner,
+
+    // 4. Shared RDMA PD/DeviceContext drops after `engine` peers & shared MRs are torn down.
+    #[cfg(feature = "rdma")]
+    rdma_hub: Option<RdmaHub>,
+}
+
+impl Drop for VeriCache {
+    fn drop(&mut self) {
+        self.drain_return_queue();
+        let active: Vec<(u32, ActiveFrameLease)> = std::mem::take(&mut self.active_frame_leases)
+            .into_iter()
+            .collect();
+        for (_, lease) in active {
+            let instance = self.caps.instance_ref();
+            let _ = with_engine_mut!(&mut self.engine, |eng| {
+                eng.release_lease(instance, lease.handle, lease.cap, Ticket::NONE)
+            });
+        }
+        self.deferred_pin_leases.clear();
+        self.lease_id_to_frame.clear();
+
+        #[cfg(feature = "cuda")]
+        {
+            self.pending_gpu_freezes.clear();
+            self.pending_cuda_syncs.clear();
+            for op in self.pending_copies.drain(..) {
+                if let Some(ev) = op.event {
+                    let _ = ev.destroy();
+                }
+            }
+            for (_, ev) in self.quarantined_events.drain(..) {
+                let _ = ev.destroy();
+            }
+            for ev in self.free_cuda_events.drain(..) {
+                let _ = ev.destroy();
+            }
+            let streams = std::mem::take(&mut self.cuda_streams);
+            for (_, rec) in streams {
+                let _ = rec.stream.destroy();
+            }
+        }
+
+        // Deregister all peer sessions and shared MRs BEFORE `self.engine` drops
+        // host/device slabs (and any `External*Slab::keep_alive`).
+        #[cfg(feature = "rdma")]
+        {
+            let instance = self.caps.instance_ref();
+            let _ = with_engine_mut!(&mut self.engine, |eng| { eng.shutdown_all_peers(instance) });
+            if let Some(ref mut hub) = self.rdma_hub {
+                hub.host_slabs.clear();
+                hub.gpu_slabs.clear();
+            }
+        }
+    }
+}
+
+impl VeriCache {
+    // -------------------------------------------------------------------------
+    // 1. Lifecycle, Arenas & Dynamic Peers
+    // -------------------------------------------------------------------------
+
+    /// Open a new `'static + Send` `VeriCache` instance using the process [`NodeRuntime`].
+    pub fn open(config: CacheConfig) -> Result<Self, CacheError> {
+        let runtime = NodeRuntime::get_or_init(config.node_id)?;
+        Self::open_with_runtime(&runtime, config)
+    }
+
+    pub(crate) fn open_with_runtime(
+        runtime: &NodeRuntime,
+        config: CacheConfig,
+    ) -> Result<Self, CacheError> {
+        if config.arenas.is_empty() {
+            return Err(CacheError::InvalidArgument {
+                detail: "CacheConfig::arenas must contain at least one arena".to_owned(),
+            });
+        }
+        #[cfg(not(feature = "cuda"))]
+        if config.gpu.is_some() || config.arenas.iter().any(|a| a.gpu.is_some()) {
+            return Err(CacheError::Unsupported {
+                detail:
+                    "GPU tier requested, but `vericache` was compiled without the `cuda` feature"
+                        .to_owned(),
+            });
+        }
+        #[cfg(not(feature = "nvme"))]
+        if config.nvme.is_some() || config.arenas.iter().any(|a| a.nvme.is_some()) {
+            return Err(CacheError::Unsupported {
+                detail:
+                    "NVMe tier requested, but `vericache` was compiled without the `nvme` feature"
+                        .to_owned(),
+            });
+        }
+        #[cfg(not(feature = "rdma"))]
+        if config.rdma.is_some() {
+            return Err(CacheError::Unsupported {
+                detail:
+                    "RDMA hub requested, but `vericache` was compiled without the `rdma` feature"
+                        .to_owned(),
+            });
+        }
+
+        let quota = if config.version_quota == 0 {
+            crate::config::DEFAULT_VERSION_QUOTA
+        } else {
+            config.version_quota
+        };
+        let shard = runtime.split_shard(quota)?;
+        let mut caps = ShardCaps::from_sources(shard);
+
+        let initial_block_size = config.arenas[0].block_size;
+        if initial_block_size == 0 {
+            return Err(CacheError::InvalidArgument {
+                detail: "arena block_size must be > 0".to_owned(),
+            });
+        }
+
+        let total_blocks: usize = config
+            .arenas
+            .iter()
+            .map(|a| {
+                a.gpu.as_ref().map_or(0, |g| g.num_blocks as usize)
+                    + a.dram.as_ref().map_or(0, |d| d.num_blocks as usize)
+                    + a.nvme.as_ref().map_or(0, |n| n.num_blocks as usize)
+            })
+            .sum();
+        let max_leases = if config.max_leases == 0 {
+            total_blocks.saturating_mul(2).max(256)
+        } else {
+            config.max_leases
+        };
+        let catalog_buckets = Catalog::recommended_buckets(total_blocks.max(64));
+        let core = caps.make_versioned_core(initial_block_size, max_leases, catalog_buckets)?;
+        let host_ctx = HostContext::new(caps.mint_host());
+
+        let use_cuda = config.gpu.is_some();
+        let engine = if use_cuda {
+            #[cfg(feature = "cuda")]
+            {
+                let eng = CacheEngine::<BoxedPeerTransport, CudaBackend>::new_empty(core, host_ctx)
+                    .map_err(|e| CacheError::from_core(e, "CacheEngine::new_empty(cuda)"))?;
+                EngineInner::Cuda(Box::new(eng))
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                return Err(CacheError::Unsupported {
+                    detail: "GPU device config requires the `cuda` feature".to_owned(),
+                });
+            }
+        } else {
+            let eng = CacheEngine::<BoxedPeerTransport, NoDevice>::new_empty(core, host_ctx)
+                .map_err(|e| CacheError::from_core(e, "CacheEngine::new_empty(cpu)"))?;
+            EngineInner::Cpu(Box::new(eng))
+        };
+
+        #[cfg(feature = "rdma")]
+        let rdma_hub = if let Some(rcfg) = config.rdma {
+            Some(init_rdma_hub(&mut caps, rcfg)?)
+        } else {
+            None
+        };
+
+        let cache_id = NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed);
+        let mut cache = Self {
+            #[cfg(feature = "cuda")]
+            pending_gpu_freezes: Vec::new(),
+            #[cfg(feature = "cuda")]
+            pending_cuda_syncs: VecDeque::new(),
+            #[cfg(feature = "cuda")]
+            quarantined_events: Vec::new(),
+            #[cfg(feature = "cuda")]
+            free_cuda_events: Vec::new(),
+            #[cfg(feature = "cuda")]
+            cuda_streams: BTreeMap::new(),
+            #[cfg(feature = "cuda")]
+            internal_cuda_stream: None,
+            #[cfg(feature = "cuda")]
+            gpu_device: config.gpu,
+            cache_id,
+            node_id: config.node_id,
+            next_stream_id: 1,
+            next_lease_id: 1,
+            next_fence_id: 1,
+            next_transfer_id: 1,
+            nvme_hub: config.nvme,
+            virtual_streams: BTreeMap::new(),
+            external_stream_map: BTreeMap::new(),
+            virtual_watermarks: BTreeMap::new(),
+            pending_virtual_frees: Vec::new(),
+            pending_host_freezes: Vec::new(),
+            pending_copies: Vec::new(),
+            pending_transients: BTreeMap::new(),
+            #[cfg(feature = "rdma")]
+            pending_pulls: BTreeMap::new(),
+            #[cfg(feature = "rdma")]
+            peer_infos: BTreeMap::new(),
+            #[cfg(feature = "rdma")]
+            inbound_fetches: VecDeque::new(),
+            active_frame_leases: BTreeMap::new(),
+            deferred_pin_leases: BTreeMap::new(),
+            lease_id_to_frame: BTreeMap::new(),
+            frame_cells: BTreeMap::new(),
+            arenas: BTreeMap::new(),
+            return_queue: Arc::new(Mutex::new(Vec::new())),
+            event_ring: EventRing::new(config.event_ring_cap),
+            counters: CacheCounters::default(),
+            caps,
+            engine,
+            #[cfg(feature = "rdma")]
+            rdma_hub,
+        };
+
+        #[cfg(feature = "cuda")]
+        if let Some(gcfg) = config.gpu {
+            cache.init_internal_cuda_stream(gcfg)?;
+        }
+
+        for arena_cfg in config.arenas {
+            cache.add_arena(arena_cfg)?;
+        }
+
+        Ok(cache)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn init_internal_cuda_stream(&mut self, gcfg: GpuDeviceConfig) -> Result<(), CacheError> {
+        let stream_src = self.caps.mint_cuda_stream();
+        let stream = CudaStream::new(gcfg.device_id, stream_src).map_err(|e| CacheError::Init {
+            detail: format!(
+                "failed to create internal CUDA stream on device {}: {e:?}",
+                gcfg.device_id
+            ),
+        })?;
+        let timeline = with_engine_mut!(&mut self.engine, |eng| {
+            eng.register_timeline(TimelineKind::CudaStream {
+                device: gcfg.device_id,
+            })
+        })
+        .map_err(|e| CacheError::from_core(e, "register internal CUDA timeline"))?;
+        let sid = StreamId(self.next_stream_id);
+        self.next_stream_id = self.next_stream_id.saturating_add(1);
+        self.cuda_streams
+            .insert(sid, CudaStreamRecord { stream, timeline });
+        self.internal_cuda_stream = Some(sid);
+        Ok(())
+    }
+
+    /// Dynamically register a new logical arena sharing this cache's hardware hubs.
+    pub fn add_arena(&mut self, config: ArenaConfig) -> Result<ArenaId, CacheError> {
+        if self.arenas.contains_key(&config.id) {
+            return Err(CacheError::InvalidArgument {
+                detail: format!("arena {} is already registered", config.id.0),
+            });
+        }
+        if config.block_size == 0 {
+            return Err(CacheError::InvalidArgument {
+                detail: format!("arena {} block_size must be > 0", config.id.0),
+            });
+        }
+        if config.gpu.is_none() && config.dram.is_none() && config.nvme.is_none() {
+            return Err(CacheError::InvalidArgument {
+                detail: format!("arena {} must configure at least one tier", config.id.0),
+            });
+        }
+
+        // Apply `reserved_prefix_blocks` to GPU when configured, otherwise to DRAM (CPU-only mode).
+        let gpu_reserved = if config.gpu.is_some() {
+            config.reserved_prefix_blocks
+        } else {
+            0
+        };
+        let dram_reserved = if config.gpu.is_none() && config.dram.is_some() {
+            config.reserved_prefix_blocks
+        } else {
+            0
+        };
+
+        if let Some(ref g) = config.gpu
+            && g.num_blocks <= gpu_reserved
+        {
+            return Err(CacheError::InvalidArgument {
+                detail: format!(
+                    "arena {} gpu.num_blocks ({}) must exceed reserved_prefix_blocks ({})",
+                    config.id.0, g.num_blocks, gpu_reserved
+                ),
+            });
+        }
+        if let Some(ref d) = config.dram
+            && d.num_blocks <= dram_reserved
+        {
+            return Err(CacheError::InvalidArgument {
+                detail: format!(
+                    "arena {} dram.num_blocks ({}) must exceed reserved_prefix_blocks ({})",
+                    config.id.0, d.num_blocks, dram_reserved
+                ),
+            });
+        }
+
+        let mut rec = ArenaRecord {
+            id: config.id,
+            name: config.name,
+            block_size: config.block_size,
+            reserved_prefix_blocks: config.reserved_prefix_blocks,
+            gpu_tier: None,
+            gpu_first_frame: 0,
+            gpu_num_blocks: 0,
+            dram_tier: None,
+            dram_first_frame: 0,
+            dram_num_blocks: 0,
+            nvme_tier: None,
+            nvme_first_frame: 0,
+            nvme_num_blocks: 0,
+            gpu_rdma_capable: false,
+            dram_rdma_capable: false,
+        };
+
+        // 1. Attach Host DRAM tier (if configured).
+        #[cfg(feature = "cuda")]
+        let mut dram_pinning = HostPinning::None;
+        if let Some(dram_cfg) = config.dram {
+            #[cfg(feature = "cuda")]
+            {
+                dram_pinning = dram_cfg.pinning;
+            }
+            let backing = match dram_cfg.backing {
+                HostBacking::Owned { alignment } => {
+                    let align = if alignment == 0 { 4096 } else { alignment };
+                    HostArenaBacking::Owned {
+                        num_frames: dram_cfg.num_blocks,
+                        align,
+                    }
+                }
+                HostBacking::External(slab) => HostArenaBacking::External {
+                    slab,
+                    num_frames: dram_cfg.num_blocks,
+                },
+            };
+            let host_src = self.caps.mint_host();
+            let (instance, alloc) = self.caps.instance_and_alloc();
+            let first_frame = with_engine!(&self.engine, |eng| eng.core().frame_count() as u32);
+            let tier = with_engine_mut!(&mut self.engine, |eng| {
+                eng.add_host_arena(
+                    config.id,
+                    config.block_size,
+                    dram_reserved,
+                    backing,
+                    instance,
+                    alloc,
+                    host_src,
+                )
+            })
+            .map_err(|e| CacheError::from_core(e, "add_host_arena"))?;
+            rec.dram_tier = Some(tier);
+            rec.dram_first_frame = first_frame;
+            rec.dram_num_blocks = dram_cfg.num_blocks;
+            rec.dram_rdma_capable = dram_cfg.rdma_capable;
+        }
+
+        // 2. Attach GPU VRAM tier (if configured).
+        if let Some(gpu_cfg) = config.gpu {
+            #[cfg(feature = "cuda")]
+            {
+                let gdev = self.gpu_device.ok_or_else(|| CacheError::InvalidArgument {
+                    detail: format!(
+                        "arena {} declares gpu tier without CacheConfig::gpu device config",
+                        config.id.0
+                    ),
+                })?;
+                let ring_len = gdev.internal_event_ring.max(8);
+                let init = match gpu_cfg.backing {
+                    GpuBacking::Owned => CudaArenaInit::Owned {
+                        device: gdev.device_id,
+                        num_frames: gpu_cfg.num_blocks,
+                        event_ring_len: ring_len,
+                        rdma_capable: gpu_cfg.rdma_capable,
+                    },
+                    GpuBacking::External(slab) => CudaArenaInit::External {
+                        device: gdev.device_id,
+                        slab,
+                        num_frames: gpu_cfg.num_blocks,
+                        event_ring_len: ring_len,
+                        rdma_capable: gpu_cfg.rdma_capable,
+                    },
+                };
+                let stream_src = self.caps.mint_cuda_stream();
+                let (instance, alloc) = self.caps.instance_and_alloc();
+                let first_frame = with_engine!(&self.engine, |eng| eng.core().frame_count() as u32);
+                let tier = match &mut self.engine {
+                    EngineInner::Cuda(eng) => eng
+                        .add_device_arena(
+                            config.id,
+                            config.block_size,
+                            gpu_reserved,
+                            init,
+                            instance,
+                            alloc,
+                            stream_src,
+                        )
+                        .map_err(|e| CacheError::from_core(e, "add_device_arena"))?,
+                    EngineInner::Cpu(_) => {
+                        return Err(CacheError::InvalidArgument {
+                            detail: "GPU arena requires CacheConfig::gpu device configuration"
+                                .to_owned(),
+                        });
+                    }
+                };
+                rec.gpu_tier = Some(tier);
+                rec.gpu_first_frame = first_frame;
+                rec.gpu_num_blocks = gpu_cfg.num_blocks;
+                rec.gpu_rdma_capable = gpu_cfg.rdma_capable;
+
+                // Attach pinned host DRAM to this arena's CUDA backend for async H2D/D2H.
+                if rec.dram_tier.is_some()
+                    && let EngineInner::Cuda(eng) = &mut self.engine
+                {
+                    match dram_pinning {
+                        HostPinning::CudaRegister => {
+                            eng.attach_pinned_host_for_arena(config.id).map_err(|e| {
+                                CacheError::from_core(e, "attach_pinned_host_for_arena")
+                            })?;
+                        }
+                        HostPinning::ExternalPinned => {
+                            eng.attach_external_pinned_host_for_arena(config.id)
+                                .map_err(|e| {
+                                    CacheError::from_core(
+                                        e,
+                                        "attach_external_pinned_host_for_arena",
+                                    )
+                                })?;
+                        }
+                        HostPinning::None => {}
+                    }
+                }
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                let _ = gpu_cfg;
+                return Err(CacheError::Unsupported {
+                    detail: "GPU tier requires the `cuda` Cargo feature".to_owned(),
+                });
+            }
+        }
+
+        // 3. Attach Local NVMe tier (if configured).
+        if let Some(nvme_cfg) = config.nvme {
+            #[cfg(feature = "nvme")]
+            {
+                if nvme_cfg.num_blocks == 0 {
+                    return Err(CacheError::InvalidArgument {
+                        detail: format!("arena {} nvme.num_blocks must be > 0", config.id.0),
+                    });
+                }
+                let qd = self.nvme_hub.map(|h| h.queue_depth.max(8)).unwrap_or(64);
+                let (path_str, base_offset, create_if_missing, unlink_after_open) =
+                    match nvme_cfg.backing {
+                        NvmeBacking::TempDir(dir) => {
+                            let fname = format!(
+                                "vericache-nvme-{}-{}-a{}.slab",
+                                std::process::id(),
+                                self.cache_id,
+                                config.id.0
+                            );
+                            let full = dir.join(fname);
+                            let s = full.to_str().ok_or_else(|| CacheError::InvalidArgument {
+                                detail: "non-UTF8 NVMe TempDir path".to_owned(),
+                            })?;
+                            (s.to_owned(), 0u64, true, Some(full))
+                        }
+                        NvmeBacking::PathOrBlockDevice {
+                            path,
+                            create_if_missing,
+                            byte_offset,
+                        } => {
+                            let s = path.to_str().ok_or_else(|| CacheError::InvalidArgument {
+                                detail: "non-UTF8 NVMe path".to_owned(),
+                            })?;
+                            (s.to_owned(), byte_offset, create_if_missing, None)
+                        }
+                    };
+                let spec = NvmeArenaSpec {
+                    path: &path_str,
+                    base_offset,
+                    num_frames: nvme_cfg.num_blocks,
+                    ring_entries: qd,
+                    create_if_missing,
+                };
+                let ring_src = self.caps.mint_nvme();
+                let (instance, alloc) = self.caps.instance_and_alloc();
+                let first_frame = with_engine!(&self.engine, |eng| eng.core().frame_count() as u32);
+                let res = with_engine_mut!(&mut self.engine, |eng| {
+                    eng.add_nvme_arena(
+                        config.id,
+                        config.block_size,
+                        spec,
+                        instance,
+                        alloc,
+                        ring_src,
+                    )
+                });
+                if let Some(tmp_path) = unlink_after_open {
+                    let _ = std::fs::remove_file(tmp_path);
+                }
+                let tier = res.map_err(|e| CacheError::from_core(e, "add_nvme_arena"))?;
+                rec.nvme_tier = Some(tier);
+                rec.nvme_first_frame = first_frame;
+                rec.nvme_num_blocks = nvme_cfg.num_blocks;
+            }
+            #[cfg(not(feature = "nvme"))]
+            {
+                let _ = nvme_cfg;
+                return Err(CacheError::Unsupported {
+                    detail: "NVMe tier requires the `nvme` Cargo feature".to_owned(),
+                });
+            }
+        }
+
+        // 4. Register shared RDMA MemoryRegions once on the shared ProtectionDomain (if RDMA hub active)
+        //    and attach them to every already-connected peer session.
+        #[cfg(feature = "rdma")]
+        let mut new_host_slab: Option<RegisteredSlab> = None;
+        #[cfg(all(feature = "rdma", feature = "cuda"))]
+        let mut new_gpu_slab: Option<RegisteredSlab> = None;
+        #[cfg(feature = "rdma")]
+        if let Some(ref mut hub) = self.rdma_hub {
+            let flags = AccessFlags {
+                local_write: true,
+                mw_bind: true,
+            };
+            if rec.dram_rdma_capable && rec.dram_tier.is_some() {
+                let slab = with_engine!(&self.engine, |eng| {
+                    let host = eng
+                        .host_for_arena(config.id)
+                        .ok_or_else(|| CacheError::Init {
+                            detail: "missing host backend after add_host_arena".to_owned(),
+                        })?;
+                    RegisteredSlab::register_slab(
+                        eng.core(),
+                        &hub.pd,
+                        host.buffer(),
+                        host.tier_id(),
+                        host.first_frame(),
+                        host.num_frames(),
+                        flags,
+                    )
+                    .map_err(|e| CacheError::from_core(e, "register_slab(host)"))
+                })?;
+                new_host_slab = Some(slab.clone_ref());
+                hub.host_slabs.push(slab);
+            }
+            #[cfg(feature = "cuda")]
+            if rec.gpu_rdma_capable
+                && rec.gpu_tier.is_some()
+                && let EngineInner::Cuda(eng) = &self.engine
+            {
+                let dev = eng
+                    .device_for_arena(config.id)
+                    .ok_or_else(|| CacheError::Init {
+                        detail: "missing CUDA backend after add_device_arena".to_owned(),
+                    })?;
+                let slab = RegisteredSlab::register_slab(
+                    eng.core(),
+                    &hub.pd,
+                    dev.gpu_buffer(),
+                    dev.gpu_tier_id(),
+                    dev.gpu_first_frame(),
+                    dev.gpu_num_frames(),
+                    flags,
+                )
+                .map_err(|e| CacheError::from_core(e, "register_slab(gpu)"))?;
+                new_gpu_slab = Some(slab.clone_ref());
+                hub.gpu_slabs.push(slab);
+            }
+        }
+        #[cfg(feature = "rdma")]
+        if let Some(ref slab) = new_host_slab {
+            with_engine_mut!(&mut self.engine, |eng| {
+                eng.attach_registered_host_slab_to_peers(slab)
+            })
+            .map_err(|e| CacheError::from_core(e, "attach_registered_host_slab_to_peers"))?;
+            for info in self.peer_infos.values_mut() {
+                info.supports_host_rdma = true;
+            }
+        }
+        #[cfg(all(feature = "rdma", feature = "cuda"))]
+        if let Some(ref slab) = new_gpu_slab {
+            with_engine_mut!(&mut self.engine, |eng| {
+                eng.attach_registered_gpu_slab_to_peers(slab)
+            })
+            .map_err(|e| CacheError::from_core(e, "attach_registered_gpu_slab_to_peers"))?;
+            for info in self.peer_infos.values_mut() {
+                info.supports_gdr = true;
+            }
+        }
+
+        self.arenas.insert(config.id, rec);
+        Ok(config.id)
+    }
+
+    /// Connect and attach a remote RDMA peer dynamically at runtime.
+    pub fn add_peer(&mut self, link: PeerLink) -> Result<PeerInfo, CacheError> {
+        #[cfg(not(feature = "rdma"))]
+        {
+            let _ = link;
+            Err(CacheError::Unsupported {
+                detail: "add_peer requires the `rdma` Cargo feature".to_owned(),
+            })
+        }
+
+        #[cfg(feature = "rdma")]
+        {
+            if link.peer.0 == self.node_id {
+                return Err(CacheError::InvalidArgument {
+                    detail: "cannot add self as a remote peer".to_owned(),
+                });
+            }
+            if self.peer_infos.contains_key(&link.peer) {
+                return Err(CacheError::InvalidArgument {
+                    detail: format!("peer {} is already connected", link.peer.0),
+                });
+            }
+            let hub = self
+                .rdma_hub
+                .as_ref()
+                .ok_or_else(|| CacheError::Unsupported {
+                    detail: "add_peer requires CacheConfig::rdma hub configuration".to_owned(),
+                })?;
+
+            let cq = CompletionQueue::new(
+                &hub.device,
+                hub.config.cq_depth as i32,
+                self.caps.mint_rdma(),
+            )
+            .map_err(|e| CacheError::Backend {
+                subsystem: Subsystem::Rdma,
+                code: e.0,
+                detail: format!("CompletionQueue::new failed ({})", e.0),
+            })?;
+
+            let peer_idx_hint = self.peer_infos.len() as u32;
+            let psn = link
+                .psn_hint
+                .wrapping_add(((self.node_id as u32) << 8) + peer_idx_hint);
+            let reset = UnconnectedQueuePair::new(
+                &hub.pd,
+                &cq,
+                hub.config.qp_depth as u32,
+                1,
+                hub.config.gid_index,
+                psn,
+                self.caps.mint_rdma(),
+            )
+            .map_err(|e| CacheError::Backend {
+                subsystem: Subsystem::Rdma,
+                code: e.0,
+                detail: format!("UnconnectedQueuePair::new failed ({})", e.0),
+            })?;
+
+            let instance = self.caps.instance_ref();
+            let mut channel: Channel<BoxedPeerTransport, VeriCacheAttachment> =
+                Channel::new_with_protocol(
+                    BoxedPeerTransport(link.transport),
+                    self.node_id,
+                    link.peer.0,
+                    instance,
+                );
+            let peer_ep = channel
+                .exchange_queue_pair_endpoint(&reset.endpoint(), self.caps.instance_ref())
+                .map_err(|_| CacheError::PeerFault {
+                    peer: link.peer,
+                    detail: "RDMA queue-pair endpoint exchange failed".to_owned(),
+                })?;
+            let qp =
+                connect_rc(reset, peer_ep, link.peer.0).map_err(|e| CacheError::PeerFault {
+                    peer: link.peer,
+                    detail: format!("connect_rc failed ({})", e.0),
+                })?;
+
+            let mut windows = Vec::with_capacity(hub.config.windows_per_peer);
+            for _ in 0..hub.config.windows_per_peer {
+                windows.push(alloc_window(&hub.pd, self.caps.mint_rdma()).map_err(|e| {
+                    CacheError::Backend {
+                        subsystem: Subsystem::Rdma,
+                        code: e.0,
+                        detail: format!("alloc_window failed ({})", e.0),
+                    }
+                })?);
+            }
+
+            let supports_host_rdma = !hub.host_slabs.is_empty();
+            let supports_gdr = !hub.gpu_slabs.is_empty();
+
+            with_engine_mut!(&mut self.engine, |eng| {
+                let timeline_id = eng
+                    .register_timeline(TimelineKind::RdmaQueuePair {
+                        peer_node: link.peer.0,
+                    })
+                    .map_err(|e| CacheError::from_core(e, "register_timeline(rdma)"))?;
+                let mut rdma = RdmaBackend::new_with_timeline(
+                    eng.core(),
+                    timeline_id,
+                    link.peer.0,
+                    qp,
+                    cq,
+                    windows,
+                )
+                .map_err(|(e, _, _, _)| {
+                    CacheError::from_core(e, "RdmaBackend::new_with_timeline")
+                })?;
+                for slab in &hub.host_slabs {
+                    rdma.attach_registered_host_slab(eng.core(), slab.clone_ref())
+                        .map_err(|e| CacheError::from_core(e, "attach_registered_host_slab"))?;
+                }
+                for slab in &hub.gpu_slabs {
+                    rdma.attach_registered_gpu_slab(eng.core(), slab.clone_ref())
+                        .map_err(|e| CacheError::from_core(e, "attach_registered_gpu_slab"))?;
+                }
+                let session = PeerSession::new(rdma, channel, eng.core());
+                eng.add_peer(session)
+                    .map_err(|e| CacheError::from_core(e, "CacheEngine::add_peer"))
+            })?;
+
+            let info = PeerInfo {
+                peer: link.peer,
+                supports_gdr,
+                supports_host_rdma,
+                state: PeerState::Connected,
+            };
+            self.peer_infos.insert(link.peer, info);
+            self.event_ring.push(CacheEvent::PeerStateChanged {
+                peer: link.peer,
+                state: PeerState::Connected,
+            });
+            Ok(info)
+        }
+    }
+
+    /// Detach a remote peer (`force = false` refuses if active remote leases remain).
+    pub fn remove_peer(&mut self, peer: PeerId, force: bool) -> Result<(), CacheError> {
+        #[cfg(not(feature = "rdma"))]
+        {
+            let _ = (peer, force);
+            Err(CacheError::Unsupported {
+                detail: "remove_peer requires the `rdma` Cargo feature".to_owned(),
+            })
+        }
+
+        #[cfg(feature = "rdma")]
+        {
+            let Some(peer_idx) = with_engine!(&self.engine, |eng| eng.find_peer_index(peer.0))
+            else {
+                return Err(CacheError::InvalidArgument {
+                    detail: format!("peer {} not found", peer.0),
+                });
+            };
+            let active_leases = with_engine!(&self.engine, |eng| eng
+                .peer_active_lease_count(peer_idx))
+            .unwrap_or(0);
+            if active_leases > 0 && !force {
+                return Err(CacheError::Busy {
+                    detail: format!(
+                        "peer {} still holds {active_leases} active remote leases",
+                        peer.0
+                    ),
+                });
+            }
+            if active_leases > 0 && force {
+                let mut tokens = Vec::new();
+                let instance = self.caps.instance_ref();
+                let _ = with_engine_mut!(&mut self.engine, |eng| {
+                    eng.enter_peer_qp_error(peer_idx)
+                });
+                let _ = with_engine_mut!(&mut self.engine, |eng| {
+                    eng.pump_all_peers_nonblocking(false, &mut tokens, instance)
+                });
+            }
+            with_engine_mut!(&mut self.engine, |eng| eng.remove_peer(peer_idx))
+                .map_err(|e| CacheError::from_core(e, "CacheEngine::remove_peer"))?;
+            self.peer_infos.remove(&peer);
+            self.inbound_fetches.retain(|f| f.peer != peer);
+            self.event_ring.push(CacheEvent::PeerStateChanged {
+                peer,
+                state: PeerState::Faulted,
+            });
+            Ok(())
+        }
+    }
+
+    /// Snapshot of currently attached peers and their capabilities.
+    pub fn peers(&self) -> Vec<PeerInfo> {
+        #[cfg(feature = "rdma")]
+        {
+            self.peer_infos.values().copied().collect()
+        }
+        #[cfg(not(feature = "rdma"))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Graceful blocking teardown: drains pending transfers/peers, deregisters MRs, and destroys
+    /// streams/events before dropping any external slab keep-alives.
+    pub fn shutdown(mut self) -> Result<(), CacheError> {
+        let _ = self.poll();
+        #[cfg(feature = "cuda")]
+        if let EngineInner::Cuda(ref mut eng) = self.engine {
+            let instance = self.caps.instance_ref();
+            let _ = eng.synchronize_cuda(instance);
+        }
+        let _ = self.poll();
+        // `Drop` performs ordered cleanup of leases, CUDA events/streams, RDMA peers/MRs, and engine.
+        drop(self);
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Streams, EventFences & Observed Reclamation Watermarks
+    // -------------------------------------------------------------------------
+
+    /// Register an externally owned CUDA stream (or virtual ordered stream in CPU-only mode).
+    pub fn register_stream(&mut self, stream: ExternalStream) -> Result<StreamId, CacheError> {
+        let raw = stream.get();
+        if let Some(&existing) = self.external_stream_map.get(&raw) {
+            return Ok(existing);
+        }
+
+        #[cfg(feature = "cuda")]
+        if let Some(gdev) = self.gpu_device {
+            let stream_src = self.caps.mint_cuda_stream();
+            let cuda_stream =
+                CudaStream::adopt_raw(gdev.device_id, raw, stream_src).map_err(|e| {
+                    CacheError::Backend {
+                        subsystem: Subsystem::Cuda,
+                        code: e.0,
+                        detail: format!("adopt external CUDA stream 0x{raw:x} failed ({})", e.0),
+                    }
+                })?;
+            let timeline = with_engine_mut!(&mut self.engine, |eng| {
+                eng.register_timeline(TimelineKind::CudaStream {
+                    device: gdev.device_id,
+                })
+            })
+            .map_err(|e| CacheError::from_core(e, "register_timeline(external_stream)"))?;
+            let sid = StreamId(self.next_stream_id);
+            self.next_stream_id = self.next_stream_id.saturating_add(1);
+            self.cuda_streams.insert(
+                sid,
+                CudaStreamRecord {
+                    stream: cuda_stream,
+                    timeline,
+                },
+            );
+            self.external_stream_map.insert(raw, sid);
+            return Ok(sid);
+        }
+
+        // Pure-CPU virtual stream.
+        let sid = StreamId(self.next_stream_id);
+        self.next_stream_id = self.next_stream_id.saturating_add(1);
+        self.virtual_streams.insert(
+            sid,
+            VirtualStreamState {
+                next_seq: 0,
+                retired_seq: 0,
+                external_raw: raw,
+            },
+        );
+        self.external_stream_map.insert(raw, sid);
+        Ok(sid)
+    }
+
+    /// Record a monotonic ordering watermark on `stream` (Observed Reclamation).
+    pub fn record_sync(&mut self, stream: StreamId) -> Result<SyncToken, CacheError> {
+        #[cfg(feature = "cuda")]
+        if self.cuda_streams.contains_key(&stream) {
+            let (ticket, _fence) = self.record_cuda_stream_fence_inner(stream, false)?;
+            return Ok(SyncToken {
+                stream,
+                sequence: ticket.seq(),
+            });
+        }
+
+        let Some(vs) = self.virtual_streams.get_mut(&stream) else {
+            return Err(CacheError::InvalidArgument {
+                detail: format!("unregistered StreamId({})", stream.0),
+            });
+        };
+        vs.next_seq = vs.next_seq.saturating_add(1);
+        Ok(SyncToken {
+            stream,
+            sequence: vs.next_seq,
+        })
+    }
+
+    /// Record a GPU stream event fence on `stream` (returns `Ok(None)` in CPU-only virtual mode).
+    pub fn record_fence(&mut self, stream: StreamId) -> Result<Option<EventFence>, CacheError> {
+        #[cfg(feature = "cuda")]
+        if self.cuda_streams.contains_key(&stream) {
+            let (_ticket, fence) = self.record_cuda_stream_fence_inner(stream, true)?;
+            return Ok(fence);
+        }
+
+        if self.virtual_streams.contains_key(&stream) {
+            let _ = self.record_sync(stream)?;
+            return Ok(None);
+        }
+
+        Err(CacheError::InvalidArgument {
+            detail: format!("unregistered StreamId({})", stream.0),
+        })
+    }
+
+    /// Returns `true` once `sync` has been observed complete by `poll()`.
+    pub fn is_sync_retired(&self, sync: SyncToken) -> bool {
+        if sync.is_none() {
+            return true;
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(rec) = self.cuda_streams.get(&sync.stream) {
+            let ticket = Ticket::pack(rec.timeline, sync.sequence);
+            return with_engine!(&self.engine, |eng| eng.core().is_ticket_retired(ticket));
+        }
+        if let Some(vs) = self.virtual_streams.get(&sync.stream) {
+            return sync.sequence <= vs.retired_seq;
+        }
         false
     }
-}
 
-/// Compute requester-side per-peer pipelined fetch concurrency with `LOCAL_INV` turnaround
-/// headroom (`3/4` of peer Type-2B MW pool, at least 1, capped at `rd_cap`, `tier_cap`, `16`).
-#[inline]
-fn requester_peer_pipeline_cap(win_cap: usize, rd_cap: usize, tier_cap: usize) -> usize {
-    if win_cap == 0 || rd_cap == 0 {
-        return 0;
+    /// Attach a read watermark to a pinned [`BlockRef`] so it cannot be reused before `sync` retires.
+    pub fn record_read(&mut self, block: &BlockRef, sync: SyncToken) {
+        if block.0.cache_id != self.cache_id || sync.is_none() {
+            return;
+        }
+        self.record_frame_ticket(block.0.frame, sync);
     }
-    let headroom_cap = (win_cap * 3 / 4).max(1);
-    headroom_cap.min(rd_cap).min(tier_cap).min(16).max(1)
-}
 
-#[cfg(feature = "nvme")]
-const PEER_NVME_WARM_CAP: usize = 64;
-#[cfg(feature = "nvme")]
-const DEFERRED_PEER_NVME_CAP: usize = 1024;
-
-struct ActiveReadChunk {
-    slot: usize,
-    held: Vec<(ReadLeaseHandle, Tracked<ShareCap>)>,
-    #[cfg(feature = "nvme")]
-    transient_nvme: Vec<(ObjectKey, FrameId)>,
-}
-
-/// Source memory address of a verified leased frame yielded by [`VeriCache::with_gpu_read_batch`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BatchReadSource {
-    /// Frame resides in local GPU HBM (`device_addr`), ready for 1-hop D2D DMA.
-    GpuDevice(usize),
-    /// Frame resides in pinned local Host DRAM (`host_addr`), ready for 1-hop H2D DMA.
-    PinnedHost(usize),
-}
-
-verus! {
-
-#[cfg_attr(not(verus_only), allow(unused_variables))]
-fn put_device_sync<'a, T: ByteTransport, RT: DeviceRuntime>(
-    engine: &mut DistributedEngine<'a, T, RT::Backend<'a>>,
-    caps: &ShardCaps,
-    stream: &mut RT::Stream,
-    key: ObjectKey,
-    slot: &mut RT::Slot,
-) -> Result<(VersionId, FrameId), CacheError> {
-    let (stream, timeline) = RT::stream_parts(stream)?;
-    let slot = RT::slot_parts(slot)?;
-    let cert = slot.certificate.ok_or_else(|| {
-        CacheError::Init(
-            "GpuSlot has no provenance; populate it via write_gpu_slot before put_gpu".into(),
-        )
-    })?;
-    let tracked mut tmp_tok = SlotToken::empty(caps.instance.borrow().id());
-    proof {
-        vstd::modes::tracked_swap(slot.token.borrow_mut(), &mut tmp_tok);
+    /// Attach an access watermark to a writable [`MutBlock`] (enforced by Observed Reclamation).
+    pub fn record_mut_access(&mut self, block: &MutBlock, sync: SyncToken) {
+        if block.cache_id != self.cache_id || sync.is_none() {
+            return;
+        }
+        self.record_frame_ticket(block.frame, sync);
     }
-    let tracked mut perm = ReadPerm::Owned(tmp_tok);
-    let res = engine.put_gpu_sync(
-        Tracked(caps.instance.borrow()),
-        stream,
-        timeline,
-        key,
-        &slot.slice,
-        Tracked(&mut perm),
-        cert,
-    );
-    proof {
-        *slot.token.borrow_mut() = perm.into_owned();
+
+    /// Attach an access watermark to an [`InFlightMut`] (e.g. consumer kernel reading it).
+    pub fn record_in_flight_access(&mut self, block: &InFlightMut, sync: SyncToken) {
+        if block.cache_id != self.cache_id || sync.is_none() {
+            return;
+        }
+        self.record_frame_ticket(block.frame, sync);
     }
-    res.map_err(CacheError::Core)
-}
 
-#[cfg_attr(not(verus_only), allow(unused_variables))]
-fn get_into_device_frame<'a, T: ByteTransport, RT: DeviceRuntime>(
-    engine: &mut DistributedEngine<'a, T, RT::Backend<'a>>,
-    caps: &mut ShardCaps,
-    frame: FrameId,
-    stream: &mut RT::Stream,
-    slot: &mut RT::Slot,
-) -> Result<(VersionId, Ticket), CacheError> {
-    let (stream, timeline) = RT::stream_parts(stream)?;
-    let slot = RT::slot_parts(slot)?;
-    let (ver, ticket, _ev) = engine
-        .get_into_gpu_frame(
-            Tracked(caps.instance.borrow()),
-            Tracked(caps.shares.borrow_mut()),
-            frame,
-            stream,
-            timeline,
-            &slot.slice,
-            Tracked(slot.token.borrow_mut()),
-        )
-        .map_err(CacheError::Core)?;
-    Ok((ver, ticket))
-}
-
-} // verus!
-
-verus! {
-
-/// Location-transparent distributed KV cache facade spanning GPU HBM, Pinned Host DRAM,
-/// Local NVMe (`io_uring`), and `0..N` RDMA / GPUDirect RDMA peers.
-pub struct VeriCache<'a, T, E, P, R, RT: DeviceRuntime = DefaultDeviceRuntime>
-where
-    T: ByteTransport,
-    E: EvictionPolicy,
-    P: TieringPolicy,
-    R: PeerRoutingPolicy,
-{
-    pub(crate) node_id: u64,
-    pub(crate) frame_size: usize,
-    pub(crate) engine: Box<DistributedEngine<'a, T, RT::Backend<'a>>>,
-    pub(crate) caps: ShardCaps,
-    pd: Option<&'a ProtectionDomain<'a>>,
-    pub(crate) peer_metas: Vec<PeerMeta>,
-    pub(crate) policy: PolicySet<E, P, R>,
-    internal_device_stream: Option<RT::Stream>,
-    device_staging: Option<RT::Staging>,
-    rdma_replenish_tokens: Vec<Tracked<EventSourceToken>>,
-    #[cfg(feature = "nvme")]
-    pending_spills: Vec<PendingSpill>,
-    #[cfg(feature = "nvme")]
-    pending_peer_nvme_fetches: Vec<PendingPeerNvmeFetch>,
-    deferred_peer_fetches: Vec<(usize, u64, ObjectKey)>,
-    #[cfg(feature = "nvme")]
-    deferred_peer_nvme_fetches: Vec<(usize, u64, ObjectKey)>,
-    local_index: BTreeMap<[u64; 4], [Option<FrameId>; 3]>,
-    #[cfg(feature = "nvme")]
-    nvme_promo_filter: NvmePromoFilter,
-    probe_buf: Vec<usize>,
-    pub(crate) cooperative_revoke_spin_budget: u32,
-    #[cfg(feature = "nvme")]
-    in_peer_nvme_warm: bool,
-    external_host_pinned: bool,
-    pub(crate) ledger: PageLedgerState<RT>,
-    pub(crate) stats: CacheStats,
-}
-
-impl<'a, T, E, P, R, RT: DeviceRuntime> VeriCache<'a, T, E, P, R, RT>
-where
-    T: ByteTransport,
-    E: EvictionPolicy,
-    P: TieringPolicy,
-    R: PeerRoutingPolicy,
-{
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_parts(
-        node_id: u64,
-        frame_size: usize,
-        engine: Box<DistributedEngine<'a, T, RT::Backend<'a>>>,
-        caps: ShardCaps,
-        pd: Option<&'a ProtectionDomain<'a>>,
-        peer_metas: Vec<PeerMeta>,
-        policy: PolicySet<E, P, R>,
-        internal_device_stream: Option<RT::Stream>,
-        device_staging: Option<RT::Staging>,
-    ) -> Self {
-        Self {
-            node_id,
-            frame_size,
-            engine,
-            caps,
-            pd,
-            peer_metas,
-            policy,
-            internal_device_stream,
-            device_staging,
-            rdma_replenish_tokens: Vec::new(),
-            #[cfg(feature = "nvme")]
-            pending_spills: Vec::new(),
-            #[cfg(feature = "nvme")]
-            pending_peer_nvme_fetches: Vec::new(),
-            deferred_peer_fetches: Vec::new(),
-            #[cfg(feature = "nvme")]
-            deferred_peer_nvme_fetches: Vec::new(),
-            local_index: BTreeMap::new(),
-            #[cfg(feature = "nvme")]
-            nvme_promo_filter: NvmePromoFilter::new(),
-            probe_buf: Vec::new(),
-            cooperative_revoke_spin_budget: 256,
-            #[cfg(feature = "nvme")]
-            in_peer_nvme_warm: false,
-            external_host_pinned: false,
-            ledger: PageLedgerState::new(),
-            stats: CacheStats::default(),
+    fn record_frame_ticket(&mut self, frame: FrameId, sync: SyncToken) {
+        #[cfg(feature = "cuda")]
+        if let Some(rec) = self.cuda_streams.get(&sync.stream) {
+            let ticket = Ticket::pack(rec.timeline, sync.sequence);
+            let _ = with_engine_mut!(&mut self.engine, |eng| {
+                eng.record_read_ticket(frame, ticket)
+            });
+            return;
+        }
+        if self.virtual_streams.contains_key(&sync.stream) {
+            let entry = self
+                .virtual_watermarks
+                .entry(frame.0)
+                .or_default()
+                .entry(sync.stream)
+                .or_insert(0);
+            if sync.sequence > *entry {
+                *entry = sync.sequence;
+            }
         }
     }
 
-    /// Open a cache with the selected runtime for the duration of `f`.
-    pub fn with_runtime_session<F, Out>(
-        config: StorageConfig,
-        peers: Vec<PeerLink<T>>,
-        policy: PolicySet<E, P, R>,
-        f: F,
-    ) -> Result<Out, CacheError>
-    where
-        T: 'static,
-        F: FnOnce(&mut VeriCache<'_, T, E, P, R, RT>) -> Result<Out, CacheError>,
-    {
-        let mut storage = NodeStorage::<RT>::new_with_runtime(config)?;
-        let mut attached = storage.attach_tiers()?;
-        let mut cache = attached.open_cache(peers, policy)?;
-        let out = f(&mut cache)?;
-        cache.shutdown()?;
-        Ok(out)
-    }
-
-    pub fn node_id(&self) -> u64 {
-        self.node_id
-    }
-
-    pub fn frame_size(&self) -> usize {
-        self.frame_size
-    }
-
-    /// Returns the contiguous, page-aligned Host DRAM slab backing this cache.
-    ///
-    /// External runtimes that register this range (e.g., via `cuMemHostRegister`) MUST unregister
-    /// it before the owning [`NodeStorage`] is dropped (for example, before returning from
-    /// [`VeriCache::with_runtime_session`]).
-    pub fn host_slab_region(&self) -> HostSlabRegion {
-        host_slab_region_of(self.engine.host(), self.frame_size)
-    }
-
-    /// Marks whether an external runtime (such as a runtime-`dlopen` CUDA driver) currently holds
-    /// a pinned DMA registration over [`VeriCache::host_slab_region`].
-    pub fn set_external_host_pinned(&mut self, pinned: bool) {
-        self.external_host_pinned = pinned;
-    }
-
-    /// Returns `true` when the `HostBackend` DRAM slab is pinned for device DMA (either by the
-    /// attached [`DeviceRuntime`] or by an external registration marked via
-    /// [`VeriCache::set_external_host_pinned`]).
-    pub fn is_host_pinned(&self) -> bool {
-        self.external_host_pinned
-            || self
-                .engine
-                .device()
-                .is_some_and(DeviceBackend::has_pinned_host)
-    }
-
-    pub fn stats(&self) -> &CacheStats {
-        &self.stats
-    }
-
-    pub fn policy(&self) -> &PolicySet<E, P, R> {
-        &self.policy
-    }
-
-    pub fn policy_mut(&mut self) -> &mut PolicySet<E, P, R> {
-        &mut self.policy
-    }
-
-    pub fn peer_metas(&self) -> &[PeerMeta] {
-        &self.peer_metas
-    }
-
-    pub fn set_cooperative_revoke_spin_budget(&mut self, budget: u32) {
-        self.cooperative_revoke_spin_budget = budget;
-    }
-
-    /// Allocate a caller-owned slot matching this cache's device and frame size.
-    pub fn alloc_gpu_slot(&mut self) -> Result<RT::Slot, CacheError> {
-        let dev = self
-            .engine
-            .device()
-            .ok_or(CoreError::UnsupportedTier)?
-            .device();
-        RT::alloc_slot(&mut self.caps, dev, self.frame_size)
-    }
-
-    /// Create a caller-owned stream registered as a timeline on `CacheCore`.
-    pub fn create_gpu_stream(&mut self) -> Result<RT::Stream, CacheError> {
-        RT::new_stream(&mut self.engine, &mut self.caps)
-    }
-
-    /// Synchronize a caller stream and mark `ticket` complete on `CacheCore`.
-    pub fn synchronize_stream(
+    fn resolve_free_fence_ticket(
         &mut self,
-        stream: &mut RT::Stream,
-        ticket: Ticket,
-    ) -> Result<(), CacheError> {
-        let (stream, timeline) = RT::stream_parts(stream)?;
-        self.engine.synchronize_caller_stream(
-            stream,
+        frame: FrameId,
+        fence: FreeFence,
+    ) -> Result<Ticket, CacheError> {
+        match fence {
+            FreeFence::None => Ok(Ticket::NONE),
+            FreeFence::OnStream(stream_id) => {
+                let sync = self.record_sync(stream_id)?;
+                self.resolve_free_fence_ticket(frame, FreeFence::AfterSync(sync))
+            }
+            FreeFence::AfterSync(sync) => {
+                if sync.is_none() {
+                    return Ok(Ticket::NONE);
+                }
+                #[cfg(feature = "cuda")]
+                if let Some(rec) = self.cuda_streams.get(&sync.stream) {
+                    return Ok(Ticket::pack(rec.timeline, sync.sequence));
+                }
+                if self.virtual_streams.contains_key(&sync.stream) {
+                    self.record_frame_ticket(frame, sync);
+                    return Ok(Ticket::NONE);
+                }
+                Err(CacheError::InvalidArgument {
+                    detail: format!("unregistered StreamId({}) in FreeFence", sync.stream.0),
+                })
+            }
+        }
+    }
+
+    fn has_unretired_virtual_watermarks(&self, frame: FrameId) -> bool {
+        let Some(marks) = self.virtual_watermarks.get(&frame.0) else {
+            return false;
+        };
+        for (&sid, &seq) in marks {
+            if let Some(vs) = self.virtual_streams.get(&sid)
+                && seq > vs.retired_seq
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(feature = "cuda")]
+    fn pop_or_create_cuda_event(&mut self) -> Result<CudaEvent, CacheError> {
+        if let Some(ev) = self.free_cuda_events.pop() {
+            return Ok(ev);
+        }
+        let gdev = self.gpu_device.ok_or_else(|| CacheError::Unsupported {
+            detail: "CUDA event requested without GPU device".to_owned(),
+        })?;
+        CudaEvent::new(
+            gdev.device_id,
+            self.caps.node_ghost(),
+            self.caps.instance_ref(),
+        )
+        .map_err(|e| CacheError::Backend {
+            subsystem: Subsystem::Cuda,
+            code: e.0,
+            detail: format!("CudaEvent::new failed ({})", e.0),
+        })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn record_cuda_stream_fence_inner(
+        &mut self,
+        stream_id: StreamId,
+        make_fence: bool,
+    ) -> Result<(Ticket, Option<EventFence>), CacheError> {
+        let mut event = self.pop_or_create_cuda_event()?;
+        let Some(mut rec) = self.cuda_streams.remove(&stream_id) else {
+            self.free_cuda_events.push(event);
+            return Err(CacheError::InvalidArgument {
+                detail: format!("unregistered CUDA StreamId({})", stream_id.0),
+            });
+        };
+        let instance = self.caps.instance_ref();
+        let res = match &mut self.engine {
+            EngineInner::Cuda(eng) => {
+                eng.record_caller_stream_fence(&mut rec.stream, rec.timeline, &mut event, instance)
+            }
+            EngineInner::Cpu(_) => Err(CoreError::UnsupportedTier),
+        };
+        let timeline = rec.timeline;
+        self.cuda_streams.insert(stream_id, rec);
+        let ticket = match res {
+            Ok(t) => t,
+            Err(e) => {
+                self.free_cuda_events.push(event);
+                return Err(CacheError::from_core(e, "record_caller_stream_fence"));
+            }
+        };
+        let fence_arc = if make_fence {
+            let fid = self.next_fence_id;
+            self.next_fence_id = self.next_fence_id.saturating_add(1);
+            let raw = std::num::NonZeroUsize::new(event.raw_handle());
+            Some(EventFence::new(self.cache_id, fid, raw).0)
+        } else {
+            None
+        };
+        let out_fence = fence_arc
+            .as_ref()
+            .map(|a| EventFence::from_inner(Arc::clone(a)));
+        self.pending_cuda_syncs.push_back(PendingCudaSync {
             timeline,
             ticket,
-            Tracked(self.caps.instance.borrow()),
-        ).map_err(CacheError::Core)
+            event,
+            fence: fence_arc,
+        });
+        Ok((ticket, out_fence))
     }
 
-    /// Synchronize a caller stream for an asynchronous [`GpuReadHit`] without exposing raw tickets.
-    pub fn synchronize_hit(
+    #[cfg(feature = "cuda")]
+    fn lookup_event_for_fence<'a>(
+        pending_cuda_syncs: &'a VecDeque<PendingCudaSync>,
+        pending_gpu_freezes: &'a [PendingGpuFreeze],
+        pending_copies: &'a [PendingCopyOp],
+        pending_transients: &'a BTreeMap<TransferId, PendingTransientMut>,
+        quarantined_events: &'a [(Weak<EventFenceInner>, CudaEvent)],
+        fid: u64,
+    ) -> Option<&'a CudaEvent> {
+        pending_cuda_syncs
+            .iter()
+            .find(|s| s.fence.as_ref().is_some_and(|f| f.fence_id == fid))
+            .map(|s| &s.event)
+            .or_else(|| {
+                pending_gpu_freezes
+                    .iter()
+                    .find(|p| p.fence.fence_id == fid)
+                    .map(|p| p.pending.event())
+            })
+            .or_else(|| {
+                pending_copies
+                    .iter()
+                    .find(|p| p.fence.as_ref().is_some_and(|f| f.fence_id == fid))
+                    .and_then(|p| p.event.as_ref())
+            })
+            .or_else(|| {
+                pending_transients.values().find_map(|t| match &t.kind {
+                    TransientKind::CudaDevice {
+                        event,
+                        fence: Some(f),
+                        ..
+                    } if f.fence_id == fid => Some(event),
+                    _ => None,
+                })
+            })
+            .or_else(|| {
+                quarantined_events
+                    .iter()
+                    .find(|(w, _)| w.upgrade().is_some_and(|f| f.fence_id == fid))
+                    .map(|(_, e)| e)
+            })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn stream_wait_fences(
         &mut self,
-        stream: &mut RT::Stream,
-        hit: GpuReadHit,
+        stream_id: StreamId,
+        fences: &[EventFence],
     ) -> Result<(), CacheError> {
-        self.synchronize_stream(stream, hit.ticket)
-    }
-
-    /// Upload host bytes into a caller slot via pinned staging DMA (minting
-    /// verified provenance so the slot can subsequently be published with `put`).
-    pub fn write_gpu_slot(
-        &mut self,
-        slot: &mut RT::Slot,
-        stream: &mut RT::Stream,
-        data: &[u8],
-    ) -> Result<(), CacheError> {
-        let staging = self
-            .device_staging
-            .as_mut()
-            .ok_or(CacheError::Core(CoreError::UnsupportedTier))?;
-        RT::upload_slot(
-            &mut self.engine,
-            &mut self.caps,
-            staging,
-            stream,
-            slot,
-            data,
-        )
-    }
-
-    /// Download a caller slot into host bytes via pinned staging DMA.
-    pub fn read_gpu_slot(
-        &mut self,
-        slot: &mut RT::Slot,
-        stream: &mut RT::Stream,
-        dst: &mut [u8],
-    ) -> Result<(), CacheError> {
-        let staging = self
-            .device_staging
-            .as_mut()
-            .ok_or(CacheError::Core(CoreError::UnsupportedTier))?;
-        RT::download_slot(
-            &mut self.engine,
-            &mut self.caps,
-            staging,
-            stream,
-            slot,
-            dst,
-        )
-    }
-
-    // =========================================================================
-    // Unified Polymorphic Facade API (Style C)
-    // =========================================================================
-
-    /// Location-transparent read into any [`ReadTarget`] (`&mut [u8]`, `&mut Vec<u8>`,
-    /// or [`crate::GpuDst`]). Automatically resolves across Local GPU HBM, Local Pinned
-    /// Host DRAM, Local NVMe, and all connected RDMA / GPUDirect RDMA peers.
-    pub fn get<Dst: ReadTarget<RT>>(
-        &mut self,
-        key: ObjectKey,
-        dst: Dst,
-    ) -> Result<Option<Dst::Output>, CacheError> {
-        dst.load(self, key)
-    }
-
-    /// Location-transparent write from any [`WriteSource`] (`&[u8]` or [`crate::GpuSrc`]).
-    /// Capacity reclamation, cascading demotion, and RDMA lease fencing are enforced
-    /// automatically by the verified core.
-    pub fn put<Src: WriteSource<RT>>(
-        &mut self,
-        key: ObjectKey,
-        src: Src,
-    ) -> Result<Src::Output, CacheError> {
-        src.store(self, key)
-    }
-
-    // =========================================================================
-    // Explicit Domain Methods (Style A) + Zero-Copy RAII Leases
-    // =========================================================================
-
-    /// Publish host bytes into Host DRAM (evicting/cascading via policy if full).
-    pub fn put_host(&mut self, key: ObjectKey, data: &[u8]) -> Result<VersionId, CacheError> {
-        if data.len() != self.frame_size {
-            return Err(CacheError::Core(CoreError::InvalidArgument));
+        if fences.is_empty() {
+            return Ok(());
         }
-        self.reap_completed_spills();
-        #[cfg(feature = "nvme")]
-        self.wait_pending_spill_for_key(key)?;
-        self.ensure_tier_space(TierKind::HostDram)?;
-        let (ver, frame) = self
-            .engine
-            .put_host(Tracked(self.caps.instance.borrow()), key, data)
-            .map_err(CacheError::Core)?;
-        self.index_insert(TierKind::HostDram, key, frame);
-        self.policy.eviction.on_insert(TierKind::HostDram, key, frame);
-        self.stats.puts += 1;
-        self.kick_async_spills()?;
-        Ok(ver)
-    }
-
-    /// Publish a caller slot into GPU HBM, evicting via policy if the tier is full.
-    pub fn put_gpu(
-        &mut self,
-        key: ObjectKey,
-        stream: &mut RT::Stream,
-        slot: &mut RT::Slot,
-    ) -> Result<VersionId, CacheError> {
-        if self.engine.device_tier().is_none() {
-            return Err(CacheError::Core(CoreError::UnsupportedTier));
-        }
-        if RT::slot_len(slot) != self.frame_size {
-            return Err(CacheError::Core(CoreError::InvalidArgument));
-        }
-        self.reap_completed_spills();
-        self.ensure_tier_space(TierKind::GpuVram)?;
-        let (ver, frame) = put_device_sync::<T, RT>(&mut self.engine, &self.caps, stream, key, slot)?;
-        self.index_insert(TierKind::GpuVram, key, frame);
-        self.policy.eviction.on_insert(TierKind::GpuVram, key, frame);
-        self.stats.puts += 1;
-        Ok(ver)
-    }
-
-    /// Location-transparent synchronous read into a host buffer `dst`:
-    /// `Local DRAM -> Local GPU HBM (1-hop D2H) -> Local NVMe (io_uring) -> Remote Peers (RDMA)`.
-    pub fn get_into_host(
-        &mut self,
-        key: ObjectKey,
-        dst: &mut [u8],
-    ) -> Result<Option<ReadHit>, CacheError> {
-        if dst.len() != self.frame_size {
-            return Err(CacheError::Core(CoreError::InvalidArgument));
-        }
-        self.reap_completed_spills();
-        let _ = self.poll_peers_nonblocking();
-
-        let host_tier = self.engine.host_tier();
-
-        // 1. Local Host DRAM (1-hop direct read)
-        if let Some(frame) = self.lookup_tier_fast(key, TierKind::HostDram, host_tier) {
-            let ver = self.read_host_frame_raw(frame, dst)?;
-            self.policy
-                .eviction
-                .on_access(TierKind::HostDram, key, frame);
-            self.stats.dram_hits += 1;
-            return Ok(Some(ReadHit {
-                version: ver,
-                location: HitLocation::LocalDram,
-            }));
-        }
-
-        // 2. Local GPU HBM (verified D2H copy -> Host DRAM -> dst)
-        if let Some(gpu_tier) = self.engine.device_tier() {
-            if let Some(gpu_frame) = self.lookup_tier_fast(key, TierKind::GpuVram, gpu_tier) {
-                self.ensure_tier_space(TierKind::HostDram)?;
-                let (_ver, dram_frame) = self.copy_hop_internal(gpu_frame, host_tier)?;
-                self.index_insert(TierKind::HostDram, key, dram_frame);
-                self.policy
-                    .eviction
-                    .on_access(TierKind::GpuVram, key, gpu_frame);
-                self.policy
-                    .eviction
-                    .on_insert(TierKind::HostDram, key, dram_frame);
-                let ver = self.read_host_frame_raw(dram_frame, dst)?;
-                self.stats.gpu_hits += 1;
-                return Ok(Some(ReadHit {
-                    version: ver,
-                    location: HitLocation::LocalGpu,
-                }));
-            }
-        }
-
-        // 3. Local NVMe (io_uring O_DIRECT warm -> Host DRAM -> dst)
-        #[cfg(feature = "nvme")]
-        if let Some(dram_frame) = self.warm_host_from_nvme(key)? {
-            let ver = self.read_host_frame_raw(dram_frame, dst)?;
-            self.stats.nvme_hits += 1;
-            return Ok(Some(ReadHit {
-                version: ver,
-                location: HitLocation::LocalNvme,
-            }));
-        }
-
-        // 4. Remote Peers (full-duplex RDMA pull into Host DRAM -> dst)
-        if let Some((dram_frame, node_id)) = self.fetch_from_peers(key, DataDomain::Host)? {
-            let ver = self.read_host_frame_raw(dram_frame, dst)?;
-            self.stats.remote_hits += 1;
-            return Ok(Some(ReadHit {
-                version: ver,
-                location: HitLocation::RemotePeer {
-                    node_id,
-                    gdr: false,
-                },
-            }));
-        }
-
-        self.stats.misses += 1;
-        Ok(None)
-    }
-
-    /// Location-transparent asynchronous GPU read into `slot` on `stream`:
-    /// `Local GPU HBM (1-hop D2D) -> Local Pinned DRAM (1-hop H2D / promote) ->
-    /// Local NVMe (io_uring warm -> H2D) -> Remote Peers (GPUDirect RDMA or Host RDMA)`.
-    pub fn get_into_gpu(
-        &mut self,
-        key: ObjectKey,
-        stream: &mut RT::Stream,
-        slot: &mut RT::Slot,
-    ) -> Result<Option<GpuReadHit>, CacheError> {
-        let gpu_tier = self
-            .engine
-            .device_tier()
-            .ok_or(CacheError::Core(CoreError::UnsupportedTier))?;
-        if RT::slot_len(slot) != self.frame_size {
-            return Err(CacheError::Core(CoreError::InvalidArgument));
-        }
-        self.reap_completed_spills();
-        let _ = self.poll_peers_nonblocking();
-
-        let host_tier = self.engine.host_tier();
-
-        // 1. Local GPU HBM (1-hop D2D Ordered Handoff)
-        if let Some(gpu_frame) = self.lookup_tier_fast(key, TierKind::GpuVram, gpu_tier) {
-            let (ver, ticket) =
-                get_into_device_frame::<T, RT>(&mut self.engine, &mut self.caps, gpu_frame, stream, slot)?;
-            self.policy
-                .eviction
-                .on_access(TierKind::GpuVram, key, gpu_frame);
-            self.stats.gpu_hits += 1;
-            return Ok(Some(GpuReadHit {
-                version: ver,
-                location: HitLocation::LocalGpu,
-                ticket,
-            }));
-        }
-
-        // 2. Local Pinned Host DRAM (optional promote to HBM or direct 1-hop H2D)
-        if let Some(dram_frame) = self.lookup_tier_fast(key, TierKind::HostDram, host_tier) {
-            self.policy
-                .eviction
-                .on_access(TierKind::HostDram, key, dram_frame);
-            let read_frame = if self
-                .policy
-                .tiering
-                .promote_on_hit(HitLocation::LocalDram, DataDomain::Gpu)
-                == Some(TierKind::GpuVram)
-            {
-                match self.try_promote_dram_to_gpu(key, dram_frame) {
-                    Ok(gf) => gf,
-                    Err(_) => dram_frame,
-                }
-            } else {
-                dram_frame
-            };
-            let (ver, ticket) =
-                get_into_device_frame::<T, RT>(&mut self.engine, &mut self.caps, read_frame, stream, slot)?;
-            self.stats.dram_hits += 1;
-            return Ok(Some(GpuReadHit {
-                version: ver,
-                location: HitLocation::LocalDram,
-                ticket,
-            }));
-        }
-
-        // 3. Local NVMe (io_uring warm -> Pinned DRAM -> optional promote -> GPU stream)
-        #[cfg(feature = "nvme")]
-        if let Some(dram_frame) = self.warm_host_from_nvme(key)? {
-            let read_frame = if self
-                .policy
-                .tiering
-                .promote_on_hit(HitLocation::LocalNvme, DataDomain::Gpu)
-                == Some(TierKind::GpuVram)
-            {
-                match self.try_promote_dram_to_gpu(key, dram_frame) {
-                    Ok(gf) => gf,
-                    Err(_) => dram_frame,
-                }
-            } else {
-                dram_frame
-            };
-            let (ver, ticket) = get_into_device_frame::<T, RT>(
-                &mut self.engine,
-                &mut self.caps,
-                read_frame,
-                stream,
-                slot,
-            )?;
-            self.stats.nvme_hits += 1;
-            return Ok(Some(GpuReadHit {
-                version: ver,
-                location: HitLocation::LocalNvme,
-                ticket,
-            }));
-        }
-
-        // 4. Remote Peers (GPUDirect RDMA direct into HBM or Host RDMA -> H2D)
-        if let Some((frame, node_id, used_gdr)) = self.fetch_from_peers_for_gpu(key)? {
-            let (ver, ticket) =
-                get_into_device_frame::<T, RT>(&mut self.engine, &mut self.caps, frame, stream, slot)?;
-            self.stats.remote_hits += 1;
-            return Ok(Some(GpuReadHit {
-                version: ver,
-                location: HitLocation::RemotePeer {
-                    node_id,
-                    gdr: used_gdr,
-                },
-                ticket,
-            }));
-        }
-
-        self.stats.misses += 1;
-        Ok(None)
-    }
-
-    /// Location-transparent zero-copy RAII lease on a Host DRAM frame.
-    /// Automatically warms from Local GPU / Local NVMe / Remote Peers if not yet in DRAM.
-    pub fn lease_host(
-        &mut self,
-        key: ObjectKey,
-    ) -> Result<Option<HostLeaseGuard<'_, 'a, T, E, P, R, RT>>, CacheError> {
-        self.reap_completed_spills();
-        let _ = self.poll_peers_nonblocking();
-
-        let host_tier = self.engine.host_tier();
-        let location = if let Some(frame) = self.lookup_tier_fast(key, TierKind::HostDram, host_tier)
-        {
-            self.policy
-                .eviction
-                .on_access(TierKind::HostDram, key, frame);
-            self.stats.dram_hits += 1;
-            HitLocation::LocalDram
-        } else if let Some(gpu_frame) = self
-            .engine
-            .device_tier()
-            .and_then(|gt| self.lookup_tier_fast(key, TierKind::GpuVram, gt))
-        {
-            self.ensure_tier_space(TierKind::HostDram)?;
-            let (_ver, dram_frame) = self.copy_hop_internal(gpu_frame, host_tier)?;
-            self.index_insert(TierKind::HostDram, key, dram_frame);
-            self.policy
-                .eviction
-                .on_access(TierKind::GpuVram, key, gpu_frame);
-            self.policy
-                .eviction
-                .on_insert(TierKind::HostDram, key, dram_frame);
-            self.stats.gpu_hits += 1;
-            HitLocation::LocalGpu
-        } else {
-            if self.warm_host_from_nvme(key)?.is_some() {
-                self.stats.nvme_hits += 1;
-                HitLocation::LocalNvme
-            } else if let Some((_frame, node_id)) = self.fetch_from_peers(key, DataDomain::Host)? {
-                self.stats.remote_hits += 1;
-                HitLocation::RemotePeer {
-                    node_id,
-                    gdr: false,
-                }
-            } else {
-                self.stats.misses += 1;
-                return Ok(None);
-            }
-        };
-
-        let lease = self
-            .engine
-            .get_lease_host(
-                Tracked(self.caps.instance.borrow()),
-                Tracked(self.caps.shares.borrow_mut()),
-                key,
-            )
-            .map_err(CacheError::Core)?;
-        Ok(lease.map(|l| HostLeaseGuard::new(self, l, location)))
-    }
-
-    /// Location-transparent zero-copy RAII lease on a GPU HBM frame.
-    /// Automatically promotes from Pinned DRAM / Local NVMe or pulls via GPUDirect RDMA
-    /// from Remote Peers, avoiding any extra D2D copy when the caller can consume the
-    /// cached HBM frame directly.
-    pub fn lease_gpu(
-        &mut self,
-        key: ObjectKey,
-    ) -> Result<Option<DeviceLeaseGuard<'_, 'a, T, E, P, R, RT>>, CacheError> {
-        let gpu_tier = self
-            .engine
-            .device_tier()
-            .ok_or(CacheError::Core(CoreError::UnsupportedTier))?;
-        self.reap_completed_spills();
-        let _ = self.poll_peers_nonblocking();
-
-        let host_tier = self.engine.host_tier();
-        let location = if let Some(gpu_frame) =
-            self.lookup_tier_fast(key, TierKind::GpuVram, gpu_tier)
-        {
-            self.policy
-                .eviction
-                .on_access(TierKind::GpuVram, key, gpu_frame);
-            self.stats.gpu_hits += 1;
-            HitLocation::LocalGpu
-        } else if let Some(dram_frame) = self.lookup_tier_fast(key, TierKind::HostDram, host_tier) {
-            self.policy
-                .eviction
-                .on_access(TierKind::HostDram, key, dram_frame);
-            let _ = self.try_promote_dram_to_gpu(key, dram_frame)?;
-            self.stats.dram_hits += 1;
-            HitLocation::LocalDram
-        } else {
-            if let Some(dram_frame) = self.warm_host_from_nvme(key)? {
-                let _ = self.try_promote_dram_to_gpu(key, dram_frame)?;
-                self.stats.nvme_hits += 1;
-                HitLocation::LocalNvme
-            } else if let Some((frame, node_id, used_gdr)) = self.fetch_from_peers_for_gpu(key)? {
-                if !used_gdr {
-                    let _ = self.try_promote_dram_to_gpu(key, frame)?;
-                }
-                self.stats.remote_hits += 1;
-                HitLocation::RemotePeer {
-                    node_id,
-                    gdr: used_gdr,
-                }
-            } else {
-                self.stats.misses += 1;
-                return Ok(None);
-            }
-        };
-
-        let lease = self
-            .engine
-            .get_lease_gpu(
-                Tracked(self.caps.instance.borrow()),
-                Tracked(self.caps.shares.borrow_mut()),
-                key,
-            )
-            .map_err(CacheError::Core)?;
-        Ok(lease.map(|l| DeviceLeaseGuard::new(self, l, location)))
-    }
-
-    /// High-throughput zero-bounce batched read for GPU consumers (e.g., vLLM KVConnector).
-    ///
-    /// Processes `keys` in chunks bounded by active lease headroom (up to 128 per chunk):
-    /// - Prefetches all NVMe-resident keys in the chunk concurrently via async `io_uring`
-    ///   (`warm_host_from_nvme`, up to 64 in-flight) instead of serial QD=1 reads.
-    /// - Pipelines remote RDMA / GPUDirect RDMA pulls concurrently across the chunk
-    ///   (up to `min(windows_per_peer, max_rd_atomic, 16)` in-flight per peer) while
-    ///   serving inbound peer fetches full-duplex (including on-demand peer NVMe warming).
-    /// - Acquires verified local leases (`DeviceLease` for HBM/GDR hits, `HostLease` for
-    ///   CUDA-pinned DRAM/NVMe/Host-RDMA hits — zero HBM promotion/eviction write amplification!).
-    /// - Invokes `on_hit(index, source)` for each hit so the caller can enqueue async
-    ///   D2D / H2D copies onto a CUDA stream, then calls `on_flush()` ONCE per chunk
-    ///   (single `cudaStreamSynchronize` / blocking event sync) before releasing all held
-    ///   leases back to `CacheCore`.
-    pub fn with_gpu_read_batch<FHit, FFlush>(
-        &mut self,
-        keys: &[ObjectKey],
-        mut on_hit: FHit,
-        mut on_flush: FFlush,
-    ) -> Result<Vec<Option<ReadHit>>, CacheError>
-    where
-        FHit: FnMut(usize, BatchReadSource) -> Result<(), CacheError>,
-        FFlush: FnMut() -> Result<(), CacheError>,
-    {
-        const CHUNK_SIZE: usize = 128;
-        #[cfg(feature = "nvme")]
-        const NVME_PREFETCH_QD: usize = 64;
-
-        let mut results: Vec<Option<ReadHit>> = vec![None; keys.len()];
-        let gpu_tier = self.engine.device_tier();
-        let gpu_cap = self.engine.device().map(|c| c.device_num_frames() as usize);
-        let host_tier = self.engine.host_tier();
-        #[cfg(feature = "nvme")]
-        let nvme_tier = self.engine.nvme_tier();
-        let dram_cap = (self.engine.host().num_frames() as usize).max(1);
-
-        let mut chunk_start = 0usize;
-        while chunk_start < keys.len() {
-            self.reap_completed_spills();
-            let _ = self.poll_peers_nonblocking();
-
-            // Dynamically respect CacheCore lease headroom and DRAM frame count.
-            let free_leases = self.engine.core().free_lease_count();
-            let lease_budget = if free_leases > 16 {
-                free_leases - 8
-            } else {
-                free_leases.max(1)
-            };
-            let effective_chunk = CHUNK_SIZE.min(lease_budget).min(dram_cap);
-            let mut chunk_end = (chunk_start + effective_chunk).min(keys.len());
-            let mut chunk_keys = &keys[chunk_start..chunk_end];
-            let mut chunk_len = chunk_keys.len();
-
-            // Promote already-resident keys in this chunk to MRU before Phase 1/1.5 warms
-            // so prefetching NVMe or remote keys never evicts DRAM/GPU hits in the same chunk.
-            for &k in chunk_keys {
-                if let Some(gt) = gpu_tier {
-                    if let Some(gf) = self.lookup_tier_fast(k, TierKind::GpuVram, gt) {
-                        self.policy.eviction.on_access(TierKind::GpuVram, k, gf);
-                    }
-                }
-                if let Some(df) = self.lookup_tier_fast(k, TierKind::HostDram, host_tier) {
-                    self.policy.eviction.on_access(TierKind::HostDram, k, df);
-                }
-            }
-
-            // Phase 1: Parallel batched async io_uring NVMe prefetch for NVMe-only keys in this chunk
-            // (deduplicated by ObjectKey + 2-hit promotion gate so 1st-hit NVMe reads reclaim DRAM
-            // immediately after sync with zero write amplification).
-            #[cfg(feature = "nvme")]
-            let mut from_nvme = vec![false; chunk_len];
-            #[cfg(feature = "nvme")]
-            let mut transient_nvme: Vec<(ObjectKey, FrameId)> = Vec::new();
-            #[cfg(feature = "nvme")]
-            let mut promoted_nvme = false;
-            #[cfg(feature = "nvme")]
-            if let Some(nt) = nvme_tier {
-                let mut nvme_seen: BTreeSet<[u64; 4]> = BTreeSet::new();
-                let mut nvme_candidates: Vec<(usize, ObjectKey, FrameId)> = Vec::new();
-                for (li, &k) in chunk_keys.iter().enumerate() {
-                    if gpu_tier.is_some_and(|gt| {
-                        self.lookup_tier_fast(k, TierKind::GpuVram, gt).is_some()
-                    }) {
-                        continue;
-                    }
-                    if self.lookup_tier_fast(k, TierKind::HostDram, host_tier).is_some() {
-                        continue;
-                    }
-                    let _ = self.wait_pending_spill_for_key(k);
-                    if self.lookup_tier_fast(k, TierKind::HostDram, host_tier).is_some() {
-                        continue;
-                    }
-                    if let Some(nf) = self.lookup_tier_fast(k, TierKind::LocalNvme, nt) {
-                        if nvme_seen.insert(k.0) {
-                            nvme_candidates.push((li, k, nf));
-                        }
-                    }
-                }
-
-                if !nvme_candidates.is_empty() {
-                    let (warmed, transient) =
-                        self.warm_nvme_keys_parallel(&nvme_candidates, NVME_PREFETCH_QD);
-                    if !warmed.is_empty() {
-                        if warmed.len() > transient.len() {
-                            promoted_nvme = true;
-                        }
-                        transient_nvme = transient;
-                        let mut warmed_keys: BTreeSet<[u64; 4]> = BTreeSet::new();
-                        for li in warmed {
-                            warmed_keys.insert(chunk_keys[li].0);
-                        }
-                        for (li, &k) in chunk_keys.iter().enumerate() {
-                            if warmed_keys.contains(&k.0) {
-                                from_nvme[li] = true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Phase 1.5: Pipelined multi-window remote RDMA / GDR prefetch for chunk misses.
-            let mut remote_hits: BTreeMap<[u64; 4], (u64, bool)> = BTreeMap::new();
-            if !self.peer_metas.is_empty() {
-                let mut remote_candidates: Vec<(usize, ObjectKey)> = Vec::new();
-                for (li, &k) in chunk_keys.iter().enumerate() {
-                    if gpu_tier.is_some_and(|gt| {
-                        self.lookup_tier_fast(k, TierKind::GpuVram, gt).is_some()
-                    }) {
-                        continue;
-                    }
-                    if self.lookup_tier_fast(k, TierKind::HostDram, host_tier).is_some() {
-                        continue;
-                    }
-                    remote_candidates.push((li, k));
-                }
-                if !remote_candidates.is_empty() {
-                    let has_gdr_peer = gpu_tier.is_some()
-                        && self.peer_metas.iter().any(|m| {
-                            m.supports_gdr && self.policy.routing.prefer_gdr(DataDomain::Gpu, m)
-                        });
-                    if has_gdr_peer {
-                        let gdr_cap = gpu_cap.unwrap_or(1).max(1);
-                        let mut uniq_remote: BTreeSet<[u64; 4]> = BTreeSet::new();
-                        let mut limit_len = chunk_len;
-                        for &(li, k) in &remote_candidates {
-                            if !uniq_remote.contains(&k.0) {
-                                if uniq_remote.len() >= gdr_cap {
-                                    limit_len = li.max(1);
-                                    break;
-                                }
-                                uniq_remote.insert(k.0);
-                            }
-                        }
-                        if limit_len < chunk_len {
-                            chunk_end = chunk_start + limit_len;
-                            chunk_keys = &keys[chunk_start..chunk_end];
-                            chunk_len = limit_len;
-                            #[cfg(feature = "nvme")]
-                            from_nvme.truncate(limit_len);
-                            remote_candidates.retain(|&(li, _)| li < limit_len);
-                        }
-                    }
-                    remote_hits = self.prefetch_remote_batch_for_gpu(&remote_candidates)?;
-                }
-            }
-
-            // Phase 2: Acquire verified leases across chunk and enqueue async copies.
-            let mut held: Vec<(ReadLeaseHandle, Tracked<ShareCap>)> =
-                Vec::with_capacity(chunk_len);
-            let mut callback_err: Option<CacheError> = None;
-
-            for (li, &k) in chunk_keys.iter().enumerate() {
-                let gi = chunk_start + li;
-                if li > 0 && li % 16 == 0 {
-                    let _ = self.poll_peers_nonblocking_inner(false);
-                }
-
-                let remote_meta = remote_hits.get(&k.0).copied();
-
-                // 2a. Local GPU HBM hit (or freshly pulled GDR hit) -> 1-hop D2D
-                if let Some(gt) = gpu_tier {
-                    if let Some(gf) = self.lookup_tier_fast(k, TierKind::GpuVram, gt) {
-                        if let Ok(Some(lease)) = self.engine.get_lease_gpu(
-                            Tracked(self.caps.instance.borrow()),
-                            Tracked(self.caps.shares.borrow_mut()),
-                            k,
-                        ) {
-                            let ver = lease.version;
-                            let addr_opt = RT::device_frame_addr(&self.engine, lease.frame);
-                            held.push((lease.handle, lease.cap));
-                            if let Some(addr) = addr_opt {
-                                let loc = match remote_meta {
-                                    Some((node_id, true)) => {
-                                        self.stats.remote_hits += 1;
-                                        HitLocation::RemotePeer { node_id, gdr: true }
-                                    }
-                                    _ => {
-                                        self.policy.eviction.on_access(TierKind::GpuVram, k, gf);
-                                        self.stats.gpu_hits += 1;
-                                        HitLocation::LocalGpu
-                                    }
-                                };
-                                if let Err(e) = on_hit(gi, BatchReadSource::GpuDevice(addr)) {
-                                    callback_err = Some(e);
-                                    break;
-                                }
-                                results[gi] = Some(ReadHit {
-                                    version: ver,
-                                    location: loc,
-                                });
-                                continue;
-                            }
-                        }
-                    }
-                }
-
-                // 2b. Local Pinned Host DRAM hit (or freshly warmed NVMe / Host-RDMA hit) -> 1-hop H2D
-                if let Some(df) = self.lookup_tier_fast(k, TierKind::HostDram, host_tier) {
-                    if let Ok(Some(lease)) = self.engine.get_lease_host(
-                        Tracked(self.caps.instance.borrow()),
-                        Tracked(self.caps.shares.borrow_mut()),
-                        k,
-                    ) {
-                        let ver = lease.version;
-                        let addr = lease.slice.addr();
-                        held.push((lease.handle, lease.cap));
-                        let loc = match remote_meta {
-                            Some((node_id, gdr)) => {
-                                self.stats.remote_hits += 1;
-                                HitLocation::RemotePeer { node_id, gdr }
-                            }
-                            #[cfg(feature = "nvme")]
-                            _ if from_nvme[li] => {
-                                self.stats.nvme_hits += 1;
-                                HitLocation::LocalNvme
-                            }
-                            _ => {
-                                self.policy.eviction.on_access(TierKind::HostDram, k, df);
-                                self.stats.dram_hits += 1;
-                                HitLocation::LocalDram
-                            }
-                        };
-                        if let Err(e) = on_hit(gi, BatchReadSource::PinnedHost(addr)) {
-                            callback_err = Some(e);
-                            break;
-                        }
-                        results[gi] = Some(ReadHit {
-                            version: ver,
-                            location: loc,
-                        });
-                        continue;
-                    }
-                }
-
-                self.stats.misses += 1;
-            }
-
-            // Phase 3: Single stream synchronize while all leases are held, then release all
-            // and reclaim 1st-hit transient NVMe DRAM frames (0 NVMe write amplification).
-            let flush_res = if !held.is_empty() {
-                on_flush()
-            } else {
-                Ok(())
-            };
-            for (handle, cap) in held {
-                let _ = self.release_local_lease_raw(handle, cap, Ticket::NONE);
-            }
-            #[cfg(feature = "nvme")]
-            self.reclaim_transient_nvme_frames(transient_nvme);
-            if let Some(e) = callback_err {
-                return Err(e);
-            }
-            flush_res?;
-
-            #[cfg(feature = "nvme")]
-            if promoted_nvme || !remote_hits.is_empty() {
-                let _ = self.kick_async_spills();
-            }
-            let _ = self.poll_peers_nonblocking();
-            chunk_start = chunk_end;
-        }
-
-        Ok(results)
-    }
-
-    /// Double-buffered pipelined zero-bounce batched read for GPU consumers (e.g., vLLM KVConnector).
-    ///
-    /// Keeps up to **2 chunks** leased concurrently (`slot = 0 | 1`) so chunk `k`'s NVMe `io_uring`
-    /// prefetch, remote RDMA pulls, lease acquisition, and DMA descriptor assembly overlap
-    /// completely with chunk `k-1`'s asynchronous GPU Copy Engine H2D/D2D DMA:
-    /// - Calls `on_chunk_emit(slot, &entries)` to enqueue chunk `k`'s DMA batch on `slot` (0 or 1)
-    ///   and record a non-blocking GPU event.
-    /// - Calls `on_chunk_sync(prev_slot)` to wait for the previously emitted slot's GPU event,
-    ///   immediately releasing `prev_slot`'s verified leases and reclaiming 1st-hit transient NVMe
-    ///   DRAM frames before `prev_slot` can ever be reused.
-    /// - Guarantees zero leaked leases on every error or early-exit path.
-    pub fn with_gpu_read_batch_pipelined<FEmit, FWait>(
-        &mut self,
-        keys: &[ObjectKey],
-        mut on_chunk_emit: FEmit,
-        mut on_chunk_sync: FWait,
-    ) -> Result<Vec<Option<ReadHit>>, CacheError>
-    where
-        FEmit: FnMut(usize, &[(usize, BatchReadSource)]) -> Result<(), CacheError>,
-        FWait: FnMut(usize) -> Result<(), CacheError>,
-    {
-        const PIPELINED_CHUNK_MAX: usize = 96;
-        #[cfg(feature = "nvme")]
-        const NVME_PREFETCH_QD: usize = 64;
-
-        let mut results: Vec<Option<ReadHit>> = vec![None; keys.len()];
-        if keys.is_empty() {
-            return Ok(results);
-        }
-
-        let gpu_tier = self.engine.device_tier();
-        let gpu_cap = self.engine.device().map(|c| c.device_num_frames() as usize);
-        let host_tier = self.engine.host_tier();
-        #[cfg(feature = "nvme")]
-        let nvme_tier = self.engine.nvme_tier();
-        let dram_cap = (self.engine.host().num_frames() as usize).max(1);
-        let half_dram = (dram_cap / 2).max(1);
-
-        let mut active_prev: Option<ActiveReadChunk> = None;
-        let mut next_slot: usize = 0;
-        let mut chunk_start = 0usize;
-
-        while chunk_start < keys.len() {
-            // If DRAM or lease headroom is too tight for 2 simultaneous chunks, drain prev first.
-            if active_prev.is_some()
-                && (dram_cap < 2 || self.engine.core().free_lease_count() < 4)
-            {
-                if let Some(prev) = active_prev.take() {
-                    let sync_res = on_chunk_sync(prev.slot);
-                    for (handle, cap) in prev.held {
-                        let _ = self.release_local_lease_raw(handle, cap, Ticket::NONE);
-                    }
-                    #[cfg(feature = "nvme")]
-                    self.reclaim_transient_nvme_frames(prev.transient_nvme);
-                    sync_res?;
-                }
-            }
-
-            self.reap_completed_spills();
-            let _ = self.poll_peers_nonblocking();
-
-            // Size chunk so 2 concurrent chunks fit cleanly inside CacheCore lease & DRAM budgets.
-            let free_leases = self.engine.core().free_lease_count();
-            let lease_budget = if active_prev.is_none() {
-                let usable = if free_leases > 16 {
-                    free_leases - 8
-                } else {
-                    free_leases.max(1)
-                };
-                (usable / 2).max(1)
-            } else if free_leases > 12 {
-                free_leases - 8
-            } else {
-                free_leases.max(1)
-            };
-            let effective_chunk = PIPELINED_CHUNK_MAX
-                .min(lease_budget)
-                .min(half_dram)
-                .max(1);
-            let mut chunk_end = (chunk_start + effective_chunk).min(keys.len());
-            let mut chunk_keys = &keys[chunk_start..chunk_end];
-            let mut chunk_len = chunk_keys.len();
-
-            // Promote already-resident keys in this chunk to MRU before warming.
-            for &k in chunk_keys {
-                if let Some(gt) = gpu_tier {
-                    if let Some(gf) = self.lookup_tier_fast(k, TierKind::GpuVram, gt) {
-                        self.policy.eviction.on_access(TierKind::GpuVram, k, gf);
-                    }
-                }
-                if let Some(df) = self.lookup_tier_fast(k, TierKind::HostDram, host_tier) {
-                    self.policy.eviction.on_access(TierKind::HostDram, k, df);
-                }
-            }
-
-            // Phase 1: Parallel batched async io_uring NVMe prefetch (overlapping with prev DMA!).
-            #[cfg(feature = "nvme")]
-            let mut from_nvme = vec![false; chunk_len];
-            #[cfg(feature = "nvme")]
-            let mut transient_nvme: Vec<(ObjectKey, FrameId)> = Vec::new();
-            #[cfg(feature = "nvme")]
-            let mut promoted_nvme = false;
-            #[cfg(feature = "nvme")]
-            if let Some(nt) = nvme_tier {
-                let mut nvme_seen: BTreeSet<[u64; 4]> = BTreeSet::new();
-                let mut nvme_candidates: Vec<(usize, ObjectKey, FrameId)> = Vec::new();
-                for (li, &k) in chunk_keys.iter().enumerate() {
-                    if gpu_tier.is_some_and(|gt| {
-                        self.lookup_tier_fast(k, TierKind::GpuVram, gt).is_some()
-                    }) {
-                        continue;
-                    }
-                    if self.lookup_tier_fast(k, TierKind::HostDram, host_tier).is_some() {
-                        continue;
-                    }
-                    let _ = self.wait_pending_spill_for_key(k);
-                    if self.lookup_tier_fast(k, TierKind::HostDram, host_tier).is_some() {
-                        continue;
-                    }
-                    if let Some(nf) = self.lookup_tier_fast(k, TierKind::LocalNvme, nt) {
-                        if nvme_seen.insert(k.0) {
-                            nvme_candidates.push((li, k, nf));
-                        }
-                    }
-                }
-
-                if !nvme_candidates.is_empty() {
-                    let (warmed, transient) =
-                        self.warm_nvme_keys_parallel(&nvme_candidates, NVME_PREFETCH_QD);
-                    if !warmed.is_empty() {
-                        if warmed.len() > transient.len() {
-                            promoted_nvme = true;
-                        }
-                        transient_nvme = transient;
-                        let mut warmed_keys: BTreeSet<[u64; 4]> = BTreeSet::new();
-                        for li in warmed {
-                            warmed_keys.insert(chunk_keys[li].0);
-                        }
-                        for (li, &k) in chunk_keys.iter().enumerate() {
-                            if warmed_keys.contains(&k.0) {
-                                from_nvme[li] = true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Phase 1.5: Pipelined remote RDMA / GDR prefetch (overlapping with prev DMA!).
-            let mut remote_hits: BTreeMap<[u64; 4], (u64, bool)> = BTreeMap::new();
-            if !self.peer_metas.is_empty() {
-                let mut remote_candidates: Vec<(usize, ObjectKey)> = Vec::new();
-                for (li, &k) in chunk_keys.iter().enumerate() {
-                    if gpu_tier.is_some_and(|gt| {
-                        self.lookup_tier_fast(k, TierKind::GpuVram, gt).is_some()
-                    }) {
-                        continue;
-                    }
-                    if self.lookup_tier_fast(k, TierKind::HostDram, host_tier).is_some() {
-                        continue;
-                    }
-                    remote_candidates.push((li, k));
-                }
-                if !remote_candidates.is_empty() {
-                    let has_gdr_peer = gpu_tier.is_some()
-                        && self.peer_metas.iter().any(|m| {
-                            m.supports_gdr && self.policy.routing.prefer_gdr(DataDomain::Gpu, m)
-                        });
-                    if has_gdr_peer {
-                        let gdr_cap = (gpu_cap.unwrap_or(1) / 2).max(1);
-                        let mut uniq_remote: BTreeSet<[u64; 4]> = BTreeSet::new();
-                        let mut limit_len = chunk_len;
-                        for &(li, k) in &remote_candidates {
-                            if !uniq_remote.contains(&k.0) {
-                                if uniq_remote.len() >= gdr_cap {
-                                    limit_len = li.max(1);
-                                    break;
-                                }
-                                uniq_remote.insert(k.0);
-                            }
-                        }
-                        if limit_len < chunk_len {
-                            chunk_end = chunk_start + limit_len;
-                            chunk_keys = &keys[chunk_start..chunk_end];
-                            chunk_len = limit_len;
-                            #[cfg(feature = "nvme")]
-                            from_nvme.truncate(limit_len);
-                            remote_candidates.retain(|&(li, _)| li < limit_len);
-                        }
-                    }
-                    match self.prefetch_remote_batch_for_gpu(&remote_candidates) {
-                        Ok(hits) => remote_hits = hits,
-                        Err(e) => {
-                            if let Some(prev) = active_prev.take() {
-                                let _ = on_chunk_sync(prev.slot);
-                                for (handle, cap) in prev.held {
-                                    let _ = self.release_local_lease_raw(handle, cap, Ticket::NONE);
-                                }
-                                #[cfg(feature = "nvme")]
-                                self.reclaim_transient_nvme_frames(prev.transient_nvme);
-                            }
-                            #[cfg(feature = "nvme")]
-                            self.reclaim_transient_nvme_frames(transient_nvme);
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-
-            // Phase 2: Acquire verified leases for chunk `k` and build `(key_idx, BatchReadSource)` slice.
-            let mut held: Vec<(ReadLeaseHandle, Tracked<ShareCap>)> =
-                Vec::with_capacity(chunk_len);
-            let mut chunk_entries: Vec<(usize, BatchReadSource)> = Vec::with_capacity(chunk_len);
-
-            for (li, &k) in chunk_keys.iter().enumerate() {
-                let gi = chunk_start + li;
-                if li > 0 && li % 16 == 0 {
-                    let _ = self.poll_peers_nonblocking_inner(false);
-                }
-
-                let remote_meta = remote_hits.get(&k.0).copied();
-
-                // 2a. Local GPU HBM hit (or freshly pulled GDR hit) -> 1-hop D2D
-                if let Some(gt) = gpu_tier {
-                    if let Some(gf) = self.lookup_tier_fast(k, TierKind::GpuVram, gt) {
-                        if let Ok(Some(lease)) = self.engine.get_lease_gpu(
-                            Tracked(self.caps.instance.borrow()),
-                            Tracked(self.caps.shares.borrow_mut()),
-                            k,
-                        ) {
-                            let ver = lease.version;
-                            let addr_opt = RT::device_frame_addr(&self.engine, lease.frame);
-                            held.push((lease.handle, lease.cap));
-                            if let Some(addr) = addr_opt {
-                                let loc = match remote_meta {
-                                    Some((node_id, true)) => {
-                                        self.stats.remote_hits += 1;
-                                        HitLocation::RemotePeer { node_id, gdr: true }
-                                    }
-                                    _ => {
-                                        self.policy.eviction.on_access(TierKind::GpuVram, k, gf);
-                                        self.stats.gpu_hits += 1;
-                                        HitLocation::LocalGpu
-                                    }
-                                };
-                                chunk_entries.push((gi, BatchReadSource::GpuDevice(addr)));
-                                results[gi] = Some(ReadHit {
-                                    version: ver,
-                                    location: loc,
-                                });
-                                continue;
-                            }
-                        }
-                    }
-                }
-
-                // 2b. Local Pinned Host DRAM hit (or freshly warmed NVMe / Host-RDMA hit) -> 1-hop H2D
-                if let Some(df) = self.lookup_tier_fast(k, TierKind::HostDram, host_tier) {
-                    if let Ok(Some(lease)) = self.engine.get_lease_host(
-                        Tracked(self.caps.instance.borrow()),
-                        Tracked(self.caps.shares.borrow_mut()),
-                        k,
-                    ) {
-                        let ver = lease.version;
-                        let addr = lease.slice.addr();
-                        held.push((lease.handle, lease.cap));
-                        let loc = match remote_meta {
-                            Some((node_id, gdr)) => {
-                                self.stats.remote_hits += 1;
-                                HitLocation::RemotePeer { node_id, gdr }
-                            }
-                            #[cfg(feature = "nvme")]
-                            _ if from_nvme[li] => {
-                                self.stats.nvme_hits += 1;
-                                HitLocation::LocalNvme
-                            }
-                            _ => {
-                                self.policy.eviction.on_access(TierKind::HostDram, k, df);
-                                self.stats.dram_hits += 1;
-                                HitLocation::LocalDram
-                            }
-                        };
-                        chunk_entries.push((gi, BatchReadSource::PinnedHost(addr)));
-                        results[gi] = Some(ReadHit {
-                            version: ver,
-                            location: loc,
-                        });
-                        continue;
-                    }
-                }
-
-                self.stats.misses += 1;
-            }
-
-            // Phase 3: Double-buffered emit-then-sync-prev so GPU Copy Engine runs back-to-back
-            // with zero inter-chunk bubble, and `prev.slot` is always synced before reuse.
-            if !chunk_entries.is_empty() {
-                let slot = next_slot;
-                if let Err(e) = on_chunk_emit(slot, &chunk_entries) {
-                    if let Some(prev) = active_prev.take() {
-                        let _ = on_chunk_sync(prev.slot);
-                        for (handle, cap) in prev.held {
-                            let _ = self.release_local_lease_raw(handle, cap, Ticket::NONE);
-                        }
-                        #[cfg(feature = "nvme")]
-                        self.reclaim_transient_nvme_frames(prev.transient_nvme);
-                    }
-                    for (handle, cap) in held {
-                        let _ = self.release_local_lease_raw(handle, cap, Ticket::NONE);
-                    }
-                    #[cfg(feature = "nvme")]
-                    self.reclaim_transient_nvme_frames(transient_nvme);
-                    return Err(e);
-                }
-
-                if let Some(prev) = active_prev.take() {
-                    let sync_res = on_chunk_sync(prev.slot);
-                    for (handle, cap) in prev.held {
-                        let _ = self.release_local_lease_raw(handle, cap, Ticket::NONE);
-                    }
-                    #[cfg(feature = "nvme")]
-                    self.reclaim_transient_nvme_frames(prev.transient_nvme);
-                    if let Err(e) = sync_res {
-                        let _ = on_chunk_sync(slot);
-                        for (handle, cap) in held {
-                            let _ = self.release_local_lease_raw(handle, cap, Ticket::NONE);
-                        }
-                        #[cfg(feature = "nvme")]
-                        self.reclaim_transient_nvme_frames(transient_nvme);
-                        return Err(e);
-                    }
-                }
-
-                active_prev = Some(ActiveReadChunk {
-                    slot,
-                    held,
-                    #[cfg(feature = "nvme")]
-                    transient_nvme,
+        for fence in fences {
+            if fence.cache_id() != self.cache_id {
+                return Err(CacheError::InvalidArgument {
+                    detail: "EventFence belongs to a different VeriCache instance".to_owned(),
                 });
-                next_slot ^= 1;
-            } else {
-                // Chunk had 0 hits: release any defensive handles/transient frames without touching active_prev.
-                for (handle, cap) in held {
-                    let _ = self.release_local_lease_raw(handle, cap, Ticket::NONE);
-                }
-                #[cfg(feature = "nvme")]
-                self.reclaim_transient_nvme_frames(transient_nvme);
             }
-
-            #[cfg(feature = "nvme")]
-            if promoted_nvme || !remote_hits.is_empty() {
-                let _ = self.kick_async_spills();
-            }
-            let _ = self.poll_peers_nonblocking();
-            chunk_start = chunk_end;
         }
-
-        // Drain the final in-flight slot before returning.
-        if let Some(last) = active_prev.take() {
-            let sync_res = on_chunk_sync(last.slot);
-            for (handle, cap) in last.held {
-                let _ = self.release_local_lease_raw(handle, cap, Ticket::NONE);
+        let Some(mut rec) = self.cuda_streams.remove(&stream_id) else {
+            return Err(CacheError::InvalidArgument {
+                detail: format!("unregistered CUDA StreamId({})", stream_id.0),
+            });
+        };
+        let mut wait_err: Option<CacheError> = None;
+        for fence in fences {
+            if fence.is_completed() {
+                continue;
             }
-            #[cfg(feature = "nvme")]
-            self.reclaim_transient_nvme_frames(last.transient_nvme);
-            sync_res?;
-        }
-        let _ = self.poll_peers_nonblocking();
-
-        Ok(results)
-    }
-
-    /// Write directly into reserved Host DRAM frames, which can be pinned for DMA.
-    ///
-    /// `on_frame` receives the key index and the address of a frame to fill completely.
-    /// `on_flush` runs once per chunk with reservations and must drain all writes before
-    /// returning, including on error. Destinations are valid through that flush. Existing
-    /// local replicas and duplicate keys are skipped. Returns the contiguous resident prefix.
-    pub fn with_host_write_batch<FFrame, FFlush>(
-        &mut self,
-        keys: &[ObjectKey],
-        mut on_frame: FFrame,
-        mut on_flush: FFlush,
-    ) -> Result<usize, CacheError>
-    where
-        FFrame: FnMut(usize, usize) -> Result<(), CacheError>,
-        FFlush: FnMut() -> Result<(), CacheError>,
-    {
-        const WRITE_CHUNK_SIZE: usize = 64;
-
-        let host_tier = self.engine.host_tier();
-        let chunk_size = WRITE_CHUNK_SIZE.min(self.engine.host().num_frames() as usize).max(1);
-        let mut verified = 0;
-        while verified < keys.len() {
-            let end = verified.saturating_add(chunk_size).min(keys.len());
-            self.reap_completed_spills();
-            let _ = self.kick_async_spills();
-            let _ = self.poll_peers_nonblocking();
-
-            let mut reserved = Vec::with_capacity(end - verified);
-            let mut seen = BTreeSet::new();
-            let prepared = (|| {
-                for (relative, &key) in keys[verified..end].iter().enumerate() {
-                    if !seen.insert(key.0) {
-                        continue;
-                    }
-                    if self.contains_local(key).is_some() {
-                        if let Some(frame) = self.lookup_tier_fast(key, TierKind::HostDram, host_tier) {
-                            self.policy.eviction.on_access(TierKind::HostDram, key, frame);
-                        }
-                        continue;
-                    }
-                    #[cfg(feature = "nvme")]
-                    self.wait_pending_spill_for_key(key)?;
-                    if self.contains_local(key).is_some() {
-                        continue;
-                    }
-                    self.ensure_tier_space(TierKind::HostDram)?;
-                    let reservation = self.engine.begin_host_write(key).map_err(CacheError::Core)?;
-                    let addr = reservation.host_addr();
-                    reserved.push((key, reservation));
-                    on_frame(verified + relative, addr)?;
-                }
-                Ok::<(), CacheError>(())
-            })();
-            let flushed = if reserved.is_empty() {
-                Ok(())
-            } else {
-                on_flush()
-            };
-            if let Err(err) = prepared.and(flushed) {
-                for (_, reservation) in reserved {
-                    self.engine.abort_host_write(reservation);
-                }
-                return Err(err);
-            }
-
-            let mut reserved = reserved.into_iter();
-            while let Some((key, reservation)) = reserved.next() {
-                let frame = match self.engine.commit_host_write(
-                    Tracked(self.caps.instance.borrow()),
-                    reservation,
-                ) {
-                    Ok((_, frame)) => frame,
-                    Err(err) => {
-                        for (_, remaining) in reserved {
-                            self.engine.abort_host_write(remaining);
-                        }
-                        return Err(CacheError::Core(err));
-                    }
-                };
-                self.index_insert(TierKind::HostDram, key, frame);
-                self.policy.eviction.on_insert(TierKind::HostDram, key, frame);
-                self.stats.puts += 1;
-            }
-            self.kick_async_spills()?;
-            while verified < end && self.contains_local(keys[verified]).is_some() {
-                verified += 1;
-            }
-            if verified < end {
+            let fid = fence.fence_id();
+            let ev_opt = Self::lookup_event_for_fence(
+                &self.pending_cuda_syncs,
+                &self.pending_gpu_freezes,
+                &self.pending_copies,
+                &self.pending_transients,
+                &self.quarantined_events,
+                fid,
+            );
+            if let Some(ev) = ev_opt
+                && let Err(e) = cuda::stream_wait_event(&mut rec.stream, ev)
+            {
+                wait_err = Some(CacheError::Backend {
+                    subsystem: Subsystem::Cuda,
+                    code: e.0,
+                    detail: format!("stream_wait_event failed ({})", e.0),
+                });
                 break;
             }
         }
-        Ok(verified)
-    }
-
-    /// Explicitly evict `key` from a specific local tier (with optional cascade demotion
-    /// disabled — purely removes that tier's replica through verified peer/lease fencing).
-    pub fn evict_from_tier(&mut self, key: ObjectKey, tier: TierKind) -> Result<bool, CacheError> {
-        let Some(tid) = self.tier_id_for(tier) else {
-            return Ok(false);
-        };
-        let Some(frame) = self.lookup_tier_fast(key, tier, tid) else {
-            return Ok(false);
-        };
-        let _ = self.engine.drain_and_evict_frame_across_peers(
-            frame,
-            self.cooperative_revoke_spin_budget,
-            Tracked(self.caps.instance.borrow()),
-        );
-        let _ = self.engine.reclaim_draining(tid, 16);
-        self.index_remove(tier, key, frame);
-        self.policy.eviction.on_remove(tier, key, frame);
-        Ok(true)
-    }
-
-    /// Manually spill a DRAM key to NVMe and evict its DRAM replica (useful for
-    /// deterministic tier placement or testing).
-    #[cfg(feature = "nvme")]
-    pub fn spill_key_to_nvme(&mut self, key: ObjectKey) -> Result<bool, CacheError> {
-        let Some(_nvme_tier) = self.engine.nvme_tier() else {
-            return Err(CacheError::Core(CoreError::UnsupportedTier));
-        };
-        let host_tier = self.engine.host_tier();
-        let Some(dram_frame) = self.lookup_tier_fast(key, TierKind::HostDram, host_tier) else {
-            return Ok(false);
-        };
-        self.ensure_tier_space(TierKind::LocalNvme)?;
-        let _ = self.submit_staged_nvme();
-        let nvme_frame = self
-            .engine
-            .spill_host_to_nvme_sync(
-                Tracked(self.caps.instance.borrow()),
-                Tracked(self.caps.shares.borrow_mut()),
-                key,
-            )
-            .map_err(CacheError::Core)?;
-        self.index_insert(TierKind::LocalNvme, key, nvme_frame);
-        self.policy
-            .eviction
-            .on_insert(TierKind::LocalNvme, key, nvme_frame);
-        let _ = self.engine.drain_and_evict_frame_across_peers(
-            dram_frame,
-            self.cooperative_revoke_spin_budget,
-            Tracked(self.caps.instance.borrow()),
-        );
-        let _ = self.engine.reclaim_draining(host_tier, 16);
-        self.index_remove(TierKind::HostDram, key, dram_frame);
-        self.policy
-            .eviction
-            .on_remove(TierKind::HostDram, key, dram_frame);
-        Ok(true)
-    }
-
-    /// Non-blocking progress sweep across peer RDMA requests, async NVMe spills,
-    /// and draining-frame reclamation.
-    pub fn poll(&mut self) -> Result<PollSummary, CacheError> {
-        let mut summary = PollSummary::default();
-        #[cfg(feature = "nvme")]
-        {
-            summary.nvme_spills_retired = self.reap_completed_spills();
-        }
-        if !self.peer_metas.is_empty() {
-            let p = self.poll_peers_nonblocking()?;
-            summary.peer_cq_processed = p.cq_processed;
-            summary.peer_grants_completed = p.grants_completed;
-            summary.peer_windows_replenished = p.windows_replenished;
-        }
-        summary.reclaimed_frames = self.engine.reclaim_all_draining();
-        Ok(summary)
-    }
-
-    /// Drain in-flight NVMe spills / peer NVMe warms and cleanly shut down all RDMA peer sessions.
-    pub fn shutdown(&mut self) -> Result<(), CacheError> {
-        self.shutdown_page_ledger();
-        #[cfg(feature = "nvme")]
-        let _ = self.submit_staged_nvme();
-        self.deferred_peer_fetches.clear();
-        #[cfg(feature = "nvme")]
-        {
-            self.deferred_peer_nvme_fetches.clear();
-        }
-        #[cfg(feature = "nvme")]
-        while !self.pending_spills.is_empty() || !self.pending_peer_nvme_fetches.is_empty() {
-            let _ = self.poll_peers_nonblocking_inner(false);
-            let reaped_spills = self.reap_completed_spills();
-            let reaped_peer = self.reap_completed_peer_nvme_fetches();
-            if reaped_spills == 0 && reaped_peer == 0 {
-                let _ = self.submit_staged_nvme();
-                let _ = self
-                    .engine
-                    .wait_nvme_completion(Tracked(self.caps.instance.borrow()));
-                let _ = self.reap_completed_spills();
-                let _ = self.reap_completed_peer_nvme_fetches();
-            }
-        }
-        if !self.peer_metas.is_empty() {
-            self.engine
-                .shutdown_all_peers(Tracked(self.caps.instance.borrow()))
-                .map_err(CacheError::Core)?;
+        self.cuda_streams.insert(stream_id, rec);
+        if let Some(err) = wait_err {
+            return Err(err);
         }
         Ok(())
     }
 
-    /// Inspect the verified `DistributedEngine` immutably (for diagnostics or tests).
-    pub fn engine(&self) -> &DistributedEngine<'a, T, RT::Backend<'a>> {
-        &self.engine
+    #[cfg(feature = "cuda")]
+    fn arena_stream_wait_fences(
+        &mut self,
+        arena: ArenaId,
+        fences: &[EventFence],
+    ) -> Result<(), CacheError> {
+        if fences.is_empty() {
+            return Ok(());
+        }
+        for fence in fences {
+            if fence.cache_id() != self.cache_id {
+                return Err(CacheError::InvalidArgument {
+                    detail: "EventFence belongs to a different VeriCache instance".to_owned(),
+                });
+            }
+        }
+        let EngineInner::Cuda(eng) = &mut self.engine else {
+            return Ok(());
+        };
+        for fence in fences {
+            if fence.is_completed() {
+                continue;
+            }
+            let fid = fence.fence_id();
+            if let Some(ev) = Self::lookup_event_for_fence(
+                &self.pending_cuda_syncs,
+                &self.pending_gpu_freezes,
+                &self.pending_copies,
+                &self.pending_transients,
+                &self.quarantined_events,
+                fid,
+            ) {
+                eng.wait_event_on_arena_stream(arena, ev)
+                    .map_err(|e| CacheError::from_core(e, "wait_event_on_arena_stream"))?;
+            }
+        }
+        Ok(())
     }
 
-    /// O(1) metadata-only lookup across local tiers (`LocalGpu -> LocalDram -> LocalNvme`)
-    /// without triggering any data movement (designed for vLLM Scheduler prefix matching).
-    pub fn contains_local(&self, key: ObjectKey) -> Option<HitLocation> {
-        if let Some(gpu_tier) = self.engine.device_tier() {
-            if self.lookup_tier_fast(key, TierKind::GpuVram, gpu_tier).is_some() {
-                return Some(HitLocation::LocalGpu);
+    // -------------------------------------------------------------------------
+    // 3. Anonymous Writable Blocks (`MutBlock`)
+    // -------------------------------------------------------------------------
+
+    /// Allocate an anonymous `STATE_MUTABLE` block in `(arena, tier)`.
+    ///
+    /// Strictly O(1) non-blocking; returns `Err(CacheError::TierFull { .. })` when empty.
+    pub fn alloc_mut(&mut self, arena: ArenaId, tier: TierKind) -> Result<MutBlock, CacheError> {
+        self.drain_return_queue();
+        if !self.arenas.contains_key(&arena) {
+            return Err(CacheError::InvalidArgument {
+                detail: format!("unknown ArenaId({})", arena.0),
+            });
+        }
+        let alloc_res = match tier {
+            TierKind::Dram => with_engine_mut!(&mut self.engine, |eng| eng.alloc_mut_host(arena)),
+            TierKind::Gpu => with_engine_mut!(&mut self.engine, |eng| eng.alloc_mut_gpu(arena)),
+            TierKind::Nvme => {
+                return Err(CacheError::InvalidArgument {
+                    detail: "NVMe tier does not support direct MutBlock allocation".to_owned(),
+                });
+            }
+        };
+        let m = match alloc_res {
+            Ok(m) => m,
+            Err(CoreError::CapacityExhausted) => {
+                self.counters.alloc_mut_tier_full =
+                    self.counters.alloc_mut_tier_full.saturating_add(1);
+                return Err(self.make_tier_full(arena, tier));
+            }
+            Err(e) => return Err(CacheError::from_core(e, "alloc_mut")),
+        };
+        self.counters.alloc_mut_ok = self.counters.alloc_mut_ok.saturating_add(1);
+        self.virtual_watermarks.remove(&m.frame.0);
+        self.frame_cells.remove(&m.frame.0);
+        let (device_addr, host_addr) = match tier {
+            TierKind::Gpu => (DeviceAddr::new(m.addr as u64), None),
+            TierKind::Dram => (None, HostAddr::new(m.addr)),
+            TierKind::Nvme => (None, None),
+        };
+        Ok(MutBlock {
+            cache_id: self.cache_id,
+            arena: m.arena,
+            tier,
+            slot_index: m.slot_index,
+            frame: m.frame,
+            device_addr,
+            host_addr,
+            byte_len: m.frame_size,
+            drop_fence: None,
+            armed: true,
+            return_queue: Arc::clone(&self.return_queue),
+        })
+    }
+
+    /// Release an anonymous [`MutBlock`] behind `fence` (Observed Reclamation).
+    pub fn free_mut(&mut self, mut block: MutBlock, fence: FreeFence) -> Result<(), CacheError> {
+        if block.cache_id != self.cache_id {
+            block.disarm();
+            return Err(CacheError::InvalidArgument {
+                detail: "MutBlock belongs to a different VeriCache instance".to_owned(),
+            });
+        }
+        let frame = block.frame;
+        block.disarm();
+        let ticket = self.resolve_free_fence_ticket(frame, fence)?;
+        if self.has_unretired_virtual_watermarks(frame) {
+            // Defer reclaim until `poll()` retires virtual stream watermarks without
+            // burning a VersionId or inflating `blocks_aborted`.
+            self.pending_virtual_frees.push(frame);
+            return Ok(());
+        }
+        with_engine_mut!(&mut self.engine, |eng| eng.free_mut(frame, ticket))
+            .map(|_| ())
+            .map_err(|e| CacheError::from_core(e, "free_mut"))
+    }
+
+    /// Immediately release an [`InFlightMut`] behind BOTH its in-flight transfer AND `fence`.
+    pub fn free_in_flight(
+        &mut self,
+        mut in_flight: InFlightMut,
+        fence: FreeFence,
+    ) -> Result<(), CacheError> {
+        if in_flight.cache_id != self.cache_id {
+            in_flight.disarm();
+            return Err(CacheError::InvalidArgument {
+                detail: "InFlightMut belongs to a different VeriCache instance".to_owned(),
+            });
+        }
+        let tid = in_flight.transfer_id;
+        let frame = in_flight.frame;
+        in_flight.disarm();
+        let ticket = self.resolve_free_fence_ticket(frame, fence)?;
+
+        #[cfg_attr(
+            not(any(feature = "cuda", feature = "nvme", feature = "rdma")),
+            allow(unused_mut)
+        )]
+        let Some(mut entry) = self.pending_transients.remove(&tid) else {
+            // Transfer already completed or cleaned up; free the underlying mutable frame.
+            let _ = with_engine_mut!(&mut self.engine, |eng| eng.free_mut(frame, ticket));
+            return Ok(());
+        };
+
+        match entry.kind {
+            TransientKind::ImmediateReady => {
+                let _ = with_engine_mut!(&mut self.engine, |eng| eng.free_mut(frame, ticket));
+                Ok(())
+            }
+            #[cfg(feature = "cuda")]
+            TransientKind::CudaDevice { .. } => {
+                // Parked-token SEALING: `abort_sealing` transitions SEALING -> DRAINING
+                // immediately while retaining BOTH the DMA write ticket and caller `fence` ticket.
+                let _ =
+                    with_engine_mut!(&mut self.engine, |eng| { eng.abort_sealing(frame, ticket) });
+                entry.freed = true;
+                self.pending_transients.insert(tid, entry);
+                Ok(())
+            }
+            #[cfg(feature = "nvme")]
+            TransientKind::NvmeToDram { .. } => {
+                entry.freed = true;
+                let _ = with_engine_mut!(&mut self.engine, |eng| eng.free_mut(frame, ticket));
+                self.pending_transients.insert(tid, entry);
+                Ok(())
+            }
+            #[cfg(feature = "rdma")]
+            TransientKind::RemotePull { .. } => {
+                entry.freed = true;
+                let _ = with_engine_mut!(&mut self.engine, |eng| eng.free_mut(frame, ticket));
+                self.pending_transients.insert(tid, entry);
+                Ok(())
             }
         }
-        if self
-            .lookup_tier_fast(key, TierKind::HostDram, self.engine.host_tier())
-            .is_some()
+    }
+
+    /// Verified host write into a `TierKind::Dram` [`MutBlock`].
+    pub fn write_mut_host(&mut self, block: &mut MutBlock, src: &[u8]) -> Result<(), CacheError> {
+        if block.cache_id != self.cache_id {
+            return Err(CacheError::InvalidArgument {
+                detail: "MutBlock belongs to a different VeriCache instance".to_owned(),
+            });
+        }
+        if block.tier != TierKind::Dram {
+            return Err(CacheError::InvalidArgument {
+                detail: "write_mut_host is only valid for TierKind::Dram blocks".to_owned(),
+            });
+        }
+        if src.len() != block.byte_len {
+            return Err(CacheError::InvalidArgument {
+                detail: format!(
+                    "write_mut_host length mismatch: expected {}, got {}",
+                    block.byte_len,
+                    src.len()
+                ),
+            });
+        }
+        let instance = self.caps.instance_ref();
+        with_engine_mut!(&mut self.engine, |eng| {
+            eng.write_mut_host(instance, block.frame, src)
+        })
+        .map_err(|e| CacheError::from_core(e, "write_mut_host"))
+    }
+
+    /// Verified host read from a `TierKind::Dram` [`MutBlock`].
+    pub fn read_mut_host(&mut self, block: &MutBlock, dst: &mut [u8]) -> Result<(), CacheError> {
+        if block.cache_id != self.cache_id {
+            return Err(CacheError::InvalidArgument {
+                detail: "MutBlock belongs to a different VeriCache instance".to_owned(),
+            });
+        }
+        if block.tier != TierKind::Dram {
+            return Err(CacheError::InvalidArgument {
+                detail: "read_mut_host is only valid for TierKind::Dram blocks".to_owned(),
+            });
+        }
+        if dst.len() != block.byte_len {
+            return Err(CacheError::InvalidArgument {
+                detail: format!(
+                    "read_mut_host length mismatch: expected {}, got {}",
+                    block.byte_len,
+                    dst.len()
+                ),
+            });
+        }
+        let instance = self.caps.instance_ref();
+        with_engine_mut!(&mut self.engine, |eng| {
+            eng.read_mut_host(instance, block.frame, dst)
+        })
+        .map_err(|e| CacheError::from_core(e, "read_mut_host"))
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Freeze / Publish (`MutBlock` -> `BlockRef`)
+    // -------------------------------------------------------------------------
+
+    /// Asynchronously freeze a `Gpu` or `Dram` [`MutBlock`] written on `stream` under `final_key`.
+    pub fn freeze_async(
+        &mut self,
+        mut block: MutBlock,
+        final_key: ObjectKey,
+        stream: StreamId,
+        mode: SealMode,
+    ) -> Result<FreezeOutcome, (CacheError, MutBlock)> {
+        if block.cache_id != self.cache_id {
+            return Err((
+                CacheError::InvalidArgument {
+                    detail: "MutBlock belongs to a different VeriCache instance".to_owned(),
+                },
+                block,
+            ));
+        }
+
+        // First-writer-wins fast-path deduplication before parking if already Published/Sealing.
+        if mode == SealMode::InsertIfAbsent
+            && let Some(canonical) = self.try_pin_existing(block.arena, final_key, block.tier)
         {
-            return Some(HitLocation::LocalDram);
-        }
-        if let Some(nvme_tier) = self.engine.nvme_tier() {
-            if self
-                .lookup_tier_fast(key, TierKind::LocalNvme, nvme_tier)
-                .is_some()
-            {
-                return Some(HitLocation::LocalNvme);
+            let frame = block.frame;
+            block.disarm();
+            if let Ok(ticket) = self.resolve_free_fence_ticket(frame, FreeFence::OnStream(stream)) {
+                let _ = with_engine_mut!(&mut self.engine, |eng| eng.free_mut(frame, ticket));
             }
+            self.counters.freeze_deduplicated = self.counters.freeze_deduplicated.saturating_add(1);
+            return Ok(FreezeOutcome {
+                block: canonical,
+                deduplicated: true,
+            });
+        }
+
+        match block.tier {
+            TierKind::Gpu => {
+                #[cfg(feature = "cuda")]
+                {
+                    let event = match self.pop_or_create_cuda_event() {
+                        Ok(ev) => ev,
+                        Err(e) => return Err((e, block)),
+                    };
+                    let Some(mut rec) = self.cuda_streams.remove(&stream) else {
+                        self.free_cuda_events.push(event);
+                        return Err((
+                            CacheError::InvalidArgument {
+                                detail: format!("unregistered CUDA StreamId({})", stream.0),
+                            },
+                            block,
+                        ));
+                    };
+                    let instance = self.caps.instance_ref();
+                    let park_res = match &mut self.engine {
+                        EngineInner::Cuda(eng) => eng.park_mut_gpu_write(
+                            block.frame,
+                            final_key,
+                            &mut rec.stream,
+                            rec.timeline,
+                            event,
+                            true,
+                            instance,
+                        ),
+                        EngineInner::Cpu(_) => Err((CoreError::UnsupportedTier, event)),
+                    };
+                    self.cuda_streams.insert(stream, rec);
+                    let pending = match park_res {
+                        Ok(p) => p,
+                        Err((e, ev)) => {
+                            self.free_cuda_events.push(ev);
+                            return Err((CacheError::from_core(e, "park_mut_gpu_write"), block));
+                        }
+                    };
+                    let fid = self.next_fence_id;
+                    self.next_fence_id = self.next_fence_id.saturating_add(1);
+                    let raw = std::num::NonZeroUsize::new(pending.event_raw_handle());
+                    let fence = EventFence::new(self.cache_id, fid, raw);
+                    let cell = Arc::new(Mutex::new(BlockCellState {
+                        state: BlockState::Sealing,
+                        version: Some(pending.version()),
+                        readiness: Readiness::GpuInFlight(fence.clone()),
+                    }));
+                    self.frame_cells.insert(block.frame.0, Arc::clone(&cell));
+                    let frame = block.frame;
+                    let arena = block.arena;
+                    let slot_index = block.slot_index;
+                    let device_addr = block.device_addr;
+                    let byte_len = block.byte_len;
+                    block.disarm();
+                    self.pending_gpu_freezes.push(PendingGpuFreeze {
+                        pending,
+                        arena,
+                        key: final_key,
+                        mode,
+                        cold_hint: false,
+                        fence: Arc::clone(&fence.0),
+                        cell: Arc::clone(&cell),
+                    });
+                    let bref = match self.make_sealing_or_pinned_ref(
+                        frame,
+                        arena,
+                        TierKind::Gpu,
+                        final_key,
+                        byte_len,
+                        cell,
+                    ) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            if let Some(last) = self.pending_gpu_freezes.last_mut()
+                                && last.pending.frame() == frame
+                            {
+                                last.pending.cancel_to_abort();
+                            }
+                            return Err((
+                                e,
+                                MutBlock {
+                                    cache_id: self.cache_id,
+                                    arena,
+                                    tier: TierKind::Gpu,
+                                    slot_index,
+                                    frame,
+                                    device_addr,
+                                    host_addr: None,
+                                    byte_len,
+                                    drop_fence: None,
+                                    armed: false,
+                                    return_queue: Arc::clone(&self.return_queue),
+                                },
+                            ));
+                        }
+                    };
+                    Ok(FreezeOutcome {
+                        block: bref,
+                        deduplicated: false,
+                    })
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    Err((
+                        CacheError::Unsupported {
+                            detail: "GPU freeze_async requires the `cuda` feature".to_owned(),
+                        },
+                        block,
+                    ))
+                }
+            }
+            TierKind::Dram => {
+                // On virtual streams, keep in Sealing until `poll()`; if CUDA stream, promote immediately.
+                let virtual_seq = self.virtual_streams.get_mut(&stream).map(|vs| {
+                    vs.next_seq = vs.next_seq.saturating_add(1);
+                    vs.next_seq
+                });
+                if let Some(seq) = virtual_seq {
+                    let res = with_engine_mut!(&mut self.engine, |eng| {
+                        eng.promote_mut_to_host_write(block.frame, final_key)
+                    });
+                    let reservation = match res {
+                        Ok(r) => r,
+                        Err(e) => {
+                            return Err((
+                                CacheError::from_core(e, "promote_mut_to_host_write"),
+                                block,
+                            ));
+                        }
+                    };
+                    let version = reservation.version();
+                    let cell = Arc::new(Mutex::new(BlockCellState {
+                        state: BlockState::Sealing,
+                        version: Some(version),
+                        readiness: Readiness::Ready,
+                    }));
+                    self.frame_cells.insert(block.frame.0, Arc::clone(&cell));
+                    let frame = block.frame;
+                    let arena = block.arena;
+                    let slot_index = block.slot_index;
+                    let host_addr = block.host_addr;
+                    let byte_len = block.byte_len;
+                    block.disarm();
+                    let lease_id = self.next_lease_id;
+                    self.next_lease_id = self.next_lease_id.saturating_add(1);
+                    self.pending_host_freezes.push(PendingHostFreeze {
+                        reservation,
+                        arena,
+                        key: final_key,
+                        mode,
+                        cold_hint: false,
+                        stream_id: stream,
+                        seq,
+                        cell: Arc::clone(&cell),
+                        cancelled: false,
+                    });
+                    // Virtual-stream Sealing BlockRef pins logically until commit on `poll()`.
+                    self.deferred_pin_leases
+                        .entry(frame.0)
+                        .or_default()
+                        .insert(lease_id);
+                    self.lease_id_to_frame.insert(lease_id, frame);
+                    let bref = BlockRef(Arc::new(BlockRefInner {
+                        cache_id: self.cache_id,
+                        arena,
+                        tier: TierKind::Dram,
+                        key: final_key,
+                        slot_index,
+                        frame,
+                        device_addr: None,
+                        host_addr,
+                        byte_len,
+                        lease_id,
+                        cell,
+                        return_queue: Arc::clone(&self.return_queue),
+                    }));
+                    Ok(FreezeOutcome {
+                        block: bref,
+                        deduplicated: false,
+                    })
+                } else {
+                    self.freeze_sync(block, final_key, mode)
+                }
+            }
+            TierKind::Nvme => Err((
+                CacheError::InvalidArgument {
+                    detail: "NVMe tier does not support MutBlock freeze".to_owned(),
+                },
+                block,
+            )),
+        }
+    }
+
+    /// Synchronously publish a host-written `Dram` (or already host-synced `Gpu`) [`MutBlock`].
+    pub fn freeze_sync(
+        &mut self,
+        mut block: MutBlock,
+        final_key: ObjectKey,
+        mode: SealMode,
+    ) -> Result<FreezeOutcome, (CacheError, MutBlock)> {
+        if block.cache_id != self.cache_id {
+            return Err((
+                CacheError::InvalidArgument {
+                    detail: "MutBlock belongs to a different VeriCache instance".to_owned(),
+                },
+                block,
+            ));
+        }
+
+        if mode == SealMode::InsertIfAbsent
+            && let Some(canonical) = self.try_pin_existing(block.arena, final_key, block.tier)
+        {
+            let frame = block.frame;
+            block.disarm();
+            let _ = with_engine_mut!(&mut self.engine, |eng| {
+                eng.free_mut(frame, Ticket::NONE)
+            });
+            self.counters.freeze_deduplicated = self.counters.freeze_deduplicated.saturating_add(1);
+            return Ok(FreezeOutcome {
+                block: canonical,
+                deduplicated: true,
+            });
+        }
+
+        match block.tier {
+            TierKind::Dram => {
+                let reservation = match with_engine_mut!(&mut self.engine, |eng| {
+                    eng.promote_mut_to_host_write(block.frame, final_key)
+                }) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return Err((CacheError::from_core(e, "promote_mut_to_host_write"), block));
+                    }
+                };
+                let arena = block.arena;
+                let frame = block.frame;
+                let slot_index = block.slot_index;
+                let host_addr = block.host_addr;
+                let byte_len = block.byte_len;
+                block.disarm();
+
+                let instance = self.caps.instance_ref();
+                let outcome = match with_engine_mut!(&mut self.engine, |eng| {
+                    eng.commit_host_write_with_mode(instance, reservation, mode)
+                }) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        return Err((
+                            CacheError::from_core(e, "commit_host_write_with_mode"),
+                            MutBlock {
+                                cache_id: self.cache_id,
+                                arena,
+                                tier: TierKind::Dram,
+                                slot_index,
+                                frame,
+                                device_addr: None,
+                                host_addr,
+                                byte_len,
+                                drop_fence: None,
+                                armed: false,
+                                return_queue: Arc::clone(&self.return_queue),
+                            },
+                        ));
+                    }
+                };
+
+                match outcome {
+                    SealOutcome::Published { version, .. } => {
+                        self.counters.freeze_published =
+                            self.counters.freeze_published.saturating_add(1);
+                        self.event_ring.push(CacheEvent::Published {
+                            arena,
+                            tier: TierKind::Dram,
+                            key: final_key,
+                            version,
+                            cold_hint: false,
+                        });
+                        let cell = Arc::new(Mutex::new(BlockCellState {
+                            state: BlockState::Published,
+                            version: Some(version),
+                            readiness: Readiness::Ready,
+                        }));
+                        self.frame_cells.insert(frame.0, Arc::clone(&cell));
+                        let bref = self
+                            .pin_frame_internal(
+                                frame,
+                                arena,
+                                TierKind::Dram,
+                                final_key,
+                                slot_index,
+                                None,
+                                host_addr,
+                                byte_len,
+                                cell,
+                            )
+                            .map_err(|e| {
+                                (
+                                    e,
+                                    MutBlock {
+                                        cache_id: self.cache_id,
+                                        arena,
+                                        tier: TierKind::Dram,
+                                        slot_index,
+                                        frame,
+                                        device_addr: None,
+                                        host_addr,
+                                        byte_len,
+                                        drop_fence: None,
+                                        armed: false,
+                                        return_queue: Arc::clone(&self.return_queue),
+                                    },
+                                )
+                            })?;
+                        Ok(FreezeOutcome {
+                            block: bref,
+                            deduplicated: false,
+                        })
+                    }
+                    SealOutcome::Duplicate { existing_frame } => {
+                        let _ =
+                            with_engine_mut!(&mut self.engine, |eng| eng.reclaim_all_draining());
+                        self.counters.freeze_deduplicated =
+                            self.counters.freeze_deduplicated.saturating_add(1);
+                        let bref = self
+                            .pin_existing_frame(arena, TierKind::Dram, final_key, existing_frame)
+                            .map_err(|e| {
+                                (
+                                    e,
+                                    MutBlock {
+                                        cache_id: self.cache_id,
+                                        arena,
+                                        tier: TierKind::Dram,
+                                        slot_index,
+                                        frame,
+                                        device_addr: None,
+                                        host_addr,
+                                        byte_len,
+                                        drop_fence: None,
+                                        armed: false,
+                                        return_queue: Arc::clone(&self.return_queue),
+                                    },
+                                )
+                            })?;
+                        Ok(FreezeOutcome {
+                            block: bref,
+                            deduplicated: true,
+                        })
+                    }
+                }
+            }
+            TierKind::Gpu => {
+                #[cfg(feature = "cuda")]
+                {
+                    let Some(sid) = self.internal_cuda_stream else {
+                        return Err((
+                            CacheError::Unsupported {
+                                detail: "GPU freeze_sync requires CUDA device configuration"
+                                    .to_owned(),
+                            },
+                            block,
+                        ));
+                    };
+                    let outcome = self.freeze_async(block, final_key, sid, mode)?;
+                    // Wait for the empty synchronization event on internal stream to publish.
+                    for _ in 0..1_000_000 {
+                        if outcome.block.is_published() {
+                            break;
+                        }
+                        let _ = self.poll();
+                        std::thread::yield_now();
+                    }
+                    Ok(outcome)
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    Err((
+                        CacheError::Unsupported {
+                            detail: "GPU freeze_sync requires the `cuda` feature".to_owned(),
+                        },
+                        block,
+                    ))
+                }
+            }
+            TierKind::Nvme => Err((
+                CacheError::InvalidArgument {
+                    detail: "NVMe tier does not support MutBlock freeze".to_owned(),
+                },
+                block,
+            )),
+        }
+    }
+
+    /// O(1) non-blocking shorthand for `alloc_mut(arena, Dram)` + `write_mut_host` + `freeze_sync`.
+    pub fn put_host(
+        &mut self,
+        arena: ArenaId,
+        key: ObjectKey,
+        data: &[u8],
+        mode: SealMode,
+    ) -> Result<FreezeOutcome, CacheError> {
+        if mode == SealMode::InsertIfAbsent
+            && let Some(canonical) = self.try_pin_existing(arena, key, TierKind::Dram)
+        {
+            self.counters.freeze_deduplicated = self.counters.freeze_deduplicated.saturating_add(1);
+            return Ok(FreezeOutcome {
+                block: canonical,
+                deduplicated: true,
+            });
+        }
+        let mut block = self.alloc_mut(arena, TierKind::Dram)?;
+        if let Err(err) = self.write_mut_host(&mut block, data) {
+            let _ = self.free_mut(block, FreeFence::None);
+            return Err(err);
+        }
+        match self.freeze_sync(block, key, mode) {
+            Ok(out) => Ok(out),
+            Err((err, blk)) => {
+                let _ = self.free_mut(blk, FreeFence::None);
+                Err(err)
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. O(1) Local Metadata Probe, Zero-Copy Pinning & Host Reads
+    // -------------------------------------------------------------------------
+
+    /// O(1) residency snapshot across local tiers of `arena`.
+    pub fn locate(&self, arena: ArenaId, key: ObjectKey) -> BlockPresence {
+        let probe = with_engine!(&self.engine, |eng| eng.probe(arena, key));
+        let map_state = |opt: Option<(FrameId, u8, VersionId)>| -> Option<BlockState> {
+            match opt {
+                Some((_, s, _)) if s == STATE_PUBLISHED => Some(BlockState::Published),
+                Some((_, s, _)) if s == STATE_SEALING => Some(BlockState::Sealing),
+                _ => None,
+            }
+        };
+        let mut gpu = map_state(probe.gpu);
+        let mut dram = map_state(probe.dram);
+        let mut nvme = map_state(probe.nvme);
+
+        // Also surface parked Sealing writes and in-flight copies not yet linked into Catalog.
+        #[cfg(feature = "cuda")]
+        if gpu.is_none()
+            && self
+                .pending_gpu_freezes
+                .iter()
+                .any(|p| p.arena == arena && p.key == key && p.pending.will_publish())
+        {
+            gpu = Some(BlockState::Sealing);
+        }
+        if dram.is_none()
+            && self
+                .pending_host_freezes
+                .iter()
+                .any(|p| !p.cancelled && p.arena == arena && p.key == key)
+        {
+            dram = Some(BlockState::Sealing);
+        }
+        if gpu.is_none()
+            && self.pending_copies.iter().any(|p| {
+                !p.cancelled && p.arena == arena && p.key == key && p.dst_tier == TierKind::Gpu
+            })
+        {
+            gpu = Some(BlockState::Sealing);
+        }
+        if dram.is_none()
+            && self.pending_copies.iter().any(|p| {
+                !p.cancelled && p.arena == arena && p.key == key && p.dst_tier == TierKind::Dram
+            })
+        {
+            dram = Some(BlockState::Sealing);
+        }
+        if nvme.is_none()
+            && self.pending_copies.iter().any(|p| {
+                !p.cancelled && p.arena == arena && p.key == key && p.dst_tier == TierKind::Nvme
+            })
+        {
+            nvme = Some(BlockState::Sealing);
+        }
+
+        BlockPresence {
+            gpu,
+            dram,
+            nvme,
+            version: probe.published_version,
+        }
+    }
+
+    /// Batched local metadata probe appending one [`BlockPresence`] per key.
+    pub fn locate_batch(&self, arena: ArenaId, keys: &[ObjectKey], out: &mut Vec<BlockPresence>) {
+        out.reserve(keys.len());
+        for &key in keys {
+            out.push(self.locate(arena, key));
+        }
+    }
+
+    /// Compact [`TierMask`] of `Published` local tiers for `(arena, key)`.
+    pub fn resident_tiers(&self, arena: ArenaId, key: ObjectKey) -> TierMask {
+        self.locate(arena, key).published_mask()
+    }
+
+    /// Pin an existing `Published` or parked-token `Sealing` replica on `(arena, tier)`.
+    pub fn pin(
+        &mut self,
+        arena: ArenaId,
+        key: ObjectKey,
+        tier: TierKind,
+    ) -> Result<Option<BlockRef>, CacheError> {
+        self.drain_return_queue();
+        if !self.arenas.contains_key(&arena) {
+            return Err(CacheError::InvalidArgument {
+                detail: format!("unknown ArenaId({})", arena.0),
+            });
+        }
+        if let Some(bref) = self.try_pin_existing(arena, key, tier) {
+            match tier {
+                TierKind::Gpu => {
+                    self.counters.pin_hits_gpu = self.counters.pin_hits_gpu.saturating_add(1)
+                }
+                TierKind::Dram => {
+                    self.counters.pin_hits_dram = self.counters.pin_hits_dram.saturating_add(1)
+                }
+                TierKind::Nvme => {
+                    self.counters.pin_hits_nvme = self.counters.pin_hits_nvme.saturating_add(1)
+                }
+            }
+            self.event_ring.push(CacheEvent::Hit { arena, tier, key });
+            return Ok(Some(bref));
+        }
+        self.counters.pin_misses = self.counters.pin_misses.saturating_add(1);
+        Ok(None)
+    }
+
+    /// Pin the hottest available local replica (`Gpu` -> `Dram` -> `Nvme`).
+    pub fn pin_hottest(
+        &mut self,
+        arena: ArenaId,
+        key: ObjectKey,
+    ) -> Result<Option<BlockRef>, CacheError> {
+        for tier in TierKind::ALL {
+            if let Some(bref) = self.pin(arena, key, tier)? {
+                return Ok(Some(bref));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Verified host read from a pinned `TierKind::Dram` [`BlockRef`].
+    pub fn read_host(&mut self, block: &BlockRef, dst: &mut [u8]) -> Result<(), CacheError> {
+        if block.0.cache_id != self.cache_id {
+            return Err(CacheError::InvalidArgument {
+                detail: "BlockRef belongs to a different VeriCache instance".to_owned(),
+            });
+        }
+        if block.0.tier != TierKind::Dram {
+            return Err(CacheError::InvalidArgument {
+                detail: "read_host is only valid for TierKind::Dram blocks".to_owned(),
+            });
+        }
+        if dst.len() != block.0.byte_len {
+            return Err(CacheError::InvalidArgument {
+                detail: format!(
+                    "read_host length mismatch: expected {}, got {}",
+                    block.0.byte_len,
+                    dst.len()
+                ),
+            });
+        }
+        if block.state() != BlockState::Published {
+            return Err(CacheError::Busy {
+                detail: "BlockRef is not yet Published".to_owned(),
+            });
+        }
+        let (instance, shares) = self.caps.instance_and_shares();
+        with_engine_mut!(&mut self.engine, |eng| {
+            eng.read_host_frame(instance, shares, block.0.frame, dst)
+        })
+        .map(|_| ())
+        .map_err(|e| CacheError::from_core(e, "read_host_frame"))
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Imperative 1-Hop Async Data Movement (Cached & Transient)
+    // -------------------------------------------------------------------------
+
+    /// 1-hop cached cross-tier copy (`Dram <-> Gpu` via CUDA DMA; `Dram <-> Nvme` via `io_uring`).
+    pub fn copy_to_tier_async(
+        &mut self,
+        arena: ArenaId,
+        key: ObjectKey,
+        src_tier: TierKind,
+        dst_tier: TierKind,
+        opts: &TransferOpts,
+    ) -> Result<CopyOutcome, CacheError> {
+        self.drain_return_queue();
+        if src_tier == dst_tier {
+            return Err(CacheError::InvalidArgument {
+                detail: "copy_to_tier_async requires distinct src_tier and dst_tier".to_owned(),
+            });
+        }
+        let Some(arena_rec) = self.arenas.get(&arena) else {
+            return Err(CacheError::InvalidArgument {
+                detail: format!("unknown ArenaId({})", arena.0),
+            });
+        };
+        let Some(src_tid) = arena_rec.tier_id(src_tier) else {
+            return Err(CacheError::Unsupported {
+                detail: format!("tier {src_tier:?} not configured on arena {}", arena.0),
+            });
+        };
+        let Some(dst_tid) = arena_rec.tier_id(dst_tier) else {
+            return Err(CacheError::Unsupported {
+                detail: format!("tier {dst_tier:?} not configured on arena {}", arena.0),
+            });
+        };
+        let block_size = arena_rec.block_size;
+
+        // Deduplicate if `dst_tier` already holds a Published or Sealing replica.
+        if let Some(existing) = self.try_pin_existing(arena, key, dst_tier) {
+            return Ok(CopyOutcome {
+                block: existing,
+                deduplicated: true,
+            });
+        }
+
+        let Some((src_frame, version)) =
+            with_engine!(&self.engine, |eng| eng.lookup_tier(key, src_tid))
+        else {
+            return Err(CacheError::NotFound { arena, key });
+        };
+
+        let tid = TransferId(self.next_transfer_id);
+        self.next_transfer_id = self.next_transfer_id.saturating_add(1);
+
+        match (src_tier, dst_tier) {
+            (TierKind::Dram, TierKind::Gpu) | (TierKind::Gpu, TierKind::Dram) => {
+                #[cfg(not(feature = "cuda"))]
+                {
+                    let _ = (src_frame, version, dst_tid, block_size, opts, tid);
+                    Err(CacheError::Unsupported {
+                        detail: "Dram <-> Gpu copy requires the `cuda` feature".to_owned(),
+                    })
+                }
+                #[cfg(feature = "cuda")]
+                {
+                    let wait_fences: Vec<EventFence> = opts.wait_fences().cloned().collect();
+                    self.arena_stream_wait_fences(arena, &wait_fences)?;
+                    let copy_event = if dst_tier == TierKind::Gpu {
+                        Some(self.pop_or_create_cuda_event()?)
+                    } else {
+                        None
+                    };
+                    let (instance, shares) = self.caps.instance_and_shares();
+                    let copy_res = match &mut self.engine {
+                        EngineInner::Cuda(eng) => {
+                            eng.copy_hop_device(instance, shares, src_frame, dst_tid)
+                        }
+                        EngineInner::Cpu(_) => Err(CoreError::UnsupportedTier),
+                    };
+                    let (dst_frame, ticket, _sync_point) = match copy_res {
+                        Ok(tuple) => tuple,
+                        Err(e) => {
+                            if let Some(ev) = copy_event {
+                                self.free_cuda_events.push(ev);
+                            }
+                            return Err(match e {
+                                CoreError::CapacityExhausted => {
+                                    self.make_tier_full(arena, dst_tier)
+                                }
+                                CoreError::UnsupportedTier => CacheError::Unsupported {
+                                    detail: "Dram <-> Gpu copy requires GPU device config"
+                                        .to_owned(),
+                                },
+                                other => CacheError::from_core(other, "copy_hop_device"),
+                            });
+                        }
+                    };
+                    self.counters.copies_issued = self.counters.copies_issued.saturating_add(1);
+                    let (readiness, fence_arc, owned_event) = if let Some(mut ev) = copy_event {
+                        let recorded = match &self.engine {
+                            EngineInner::Cuda(eng) => {
+                                eng.device_for_arena(arena).is_some_and(|dev| {
+                                    cuda::event_record(&mut ev, dev.stream()).is_ok()
+                                })
+                            }
+                            EngineInner::Cpu(_) => false,
+                        };
+                        if recorded {
+                            let fid = self.next_fence_id;
+                            self.next_fence_id = self.next_fence_id.saturating_add(1);
+                            let raw = std::num::NonZeroUsize::new(ev.raw_handle());
+                            let fence = EventFence::new(self.cache_id, fid, raw);
+                            (
+                                Readiness::GpuInFlight(fence.clone()),
+                                Some(fence.0),
+                                Some(ev),
+                            )
+                        } else {
+                            self.free_cuda_events.push(ev);
+                            (Readiness::HostPolled(tid), None, None)
+                        }
+                    } else {
+                        (Readiness::HostPolled(tid), None, None)
+                    };
+                    let cell = Arc::new(Mutex::new(BlockCellState {
+                        state: BlockState::Sealing,
+                        version: Some(version),
+                        readiness,
+                    }));
+                    self.frame_cells.insert(dst_frame.0, Arc::clone(&cell));
+                    self.pending_copies.push(PendingCopyOp {
+                        transfer_id: tid,
+                        arena,
+                        key,
+                        dst_tier,
+                        dst_frame,
+                        ticket,
+                        cold_hint: opts.cold_hint,
+                        cell: Arc::clone(&cell),
+                        fence: fence_arc,
+                        event: owned_event,
+                        cancelled: false,
+                    });
+                    let bref = self.make_sealing_or_pinned_ref(
+                        dst_frame, arena, dst_tier, key, block_size, cell,
+                    )?;
+                    Ok(CopyOutcome {
+                        block: bref,
+                        deduplicated: false,
+                    })
+                }
+            }
+            (TierKind::Dram, TierKind::Nvme) | (TierKind::Nvme, TierKind::Dram) => {
+                #[cfg(not(feature = "nvme"))]
+                {
+                    let _ = (src_frame, version, dst_tid, block_size, opts, tid);
+                    Err(CacheError::Unsupported {
+                        detail: "Dram <-> Nvme copy requires the `nvme` feature".to_owned(),
+                    })
+                }
+                #[cfg(feature = "nvme")]
+                {
+                    let (instance, shares) = self.caps.instance_and_shares();
+                    let (dst_frame, ticket) = with_engine_mut!(&mut self.engine, |eng| {
+                        if src_tier == TierKind::Dram {
+                            eng.stage_dram_to_nvme(instance, shares, src_frame)
+                        } else {
+                            eng.stage_nvme_to_dram(instance, shares, src_frame)
+                        }
+                    })
+                    .map_err(|e| match e {
+                        CoreError::CapacityExhausted => self.make_tier_full(arena, dst_tier),
+                        other => CacheError::from_core(other, "stage_nvme_copy"),
+                    })?;
+
+                    if opts.submit == SubmitMode::Immediate {
+                        let _ = with_engine_mut!(&mut self.engine, |eng| eng.submit_staged_nvme())
+                            .map_err(|e| CacheError::from_core(e, "submit_staged_nvme"))?;
+                    }
+                    self.counters.copies_issued = self.counters.copies_issued.saturating_add(1);
+                    let cell = Arc::new(Mutex::new(BlockCellState {
+                        state: BlockState::Sealing,
+                        version: Some(version),
+                        readiness: Readiness::HostPolled(tid),
+                    }));
+                    self.frame_cells.insert(dst_frame.0, Arc::clone(&cell));
+                    self.pending_copies.push(PendingCopyOp {
+                        transfer_id: tid,
+                        arena,
+                        key,
+                        dst_tier,
+                        dst_frame,
+                        ticket,
+                        cold_hint: opts.cold_hint,
+                        cell: Arc::clone(&cell),
+                        fence: None,
+                        #[cfg(feature = "cuda")]
+                        event: None,
+                        cancelled: false,
+                    });
+                    let bref = self.make_sealing_or_pinned_ref(
+                        dst_frame, arena, dst_tier, key, block_size, cell,
+                    )?;
+                    Ok(CopyOutcome {
+                        block: bref,
+                        deduplicated: false,
+                    })
+                }
+            }
+            _ => Err(CacheError::InvalidArgument {
+                detail: format!(
+                    "unsupported 1-hop tier pair {src_tier:?} -> {dst_tier:?} (use StagePipeline for 2-hop Nvme <-> Gpu)"
+                ),
+            }),
+        }
+    }
+
+    /// 1-hop transient read directly into an anonymous [`MutBlock`] without touching `Catalog`.
+    pub fn fetch_into_async(
+        &mut self,
+        source: FetchSource<'_>,
+        #[cfg_attr(not(feature = "rdma"), allow(unused_mut))] mut dst: MutBlock,
+        opts: &TransferOpts,
+    ) -> Result<InFlightMut, (CacheError, MutBlock)> {
+        self.drain_return_queue();
+        if dst.cache_id != self.cache_id {
+            return Err((
+                CacheError::InvalidArgument {
+                    detail: "destination MutBlock belongs to a different VeriCache instance"
+                        .to_owned(),
+                },
+                dst,
+            ));
+        }
+
+        let tid = TransferId(self.next_transfer_id);
+        self.next_transfer_id = self.next_transfer_id.saturating_add(1);
+
+        match source {
+            FetchSource::Local { arena, key, tier } => {
+                if arena != dst.arena {
+                    return Err((
+                        CacheError::InvalidArgument {
+                            detail: format!(
+                                "cross-arena fetch_into_async forbidden (src arena {}, dst arena {})",
+                                arena.0, dst.arena.0
+                            ),
+                        },
+                        dst,
+                    ));
+                }
+                let Some(src_tid) = self.arenas.get(&arena).and_then(|a| a.tier_id(tier)) else {
+                    return Err((
+                        CacheError::Unsupported {
+                            detail: format!("tier {tier:?} not configured on arena {}", arena.0),
+                        },
+                        dst,
+                    ));
+                };
+                let found_src: Option<(FrameId, Option<EventFence>)> = if let Some((f, _)) =
+                    with_engine!(&self.engine, |eng| eng.lookup_tier(key, src_tid))
+                {
+                    Some((f, None))
+                } else {
+                    #[cfg(feature = "cuda")]
+                    let gpu_sealing = if tier == TierKind::Gpu {
+                        self.pending_gpu_freezes
+                            .iter()
+                            .find(|p| p.arena == arena && p.key == key && p.pending.will_publish())
+                            .map(|p| {
+                                (
+                                    p.pending.frame(),
+                                    Some(EventFence::from_inner(Arc::clone(&p.fence))),
+                                )
+                            })
+                    } else {
+                        None
+                    };
+                    #[cfg(not(feature = "cuda"))]
+                    let gpu_sealing: Option<(FrameId, Option<EventFence>)> = None;
+
+                    gpu_sealing.or_else(|| {
+                        self.pending_copies
+                            .iter()
+                            .find(|p| {
+                                !p.cancelled
+                                    && p.arena == arena
+                                    && p.key == key
+                                    && p.dst_tier == tier
+                            })
+                            .map(|p| {
+                                (
+                                    p.dst_frame,
+                                    p.fence
+                                        .as_ref()
+                                        .map(|f| EventFence::from_inner(Arc::clone(f))),
+                                )
+                            })
+                    })
+                };
+                let Some((src_frame, src_fence)) = found_src else {
+                    return Err((CacheError::NotFound { arena, key }, dst));
+                };
+                self.fetch_local_frame_into_mut(tid, src_frame, tier, src_fence, dst, opts)
+            }
+            FetchSource::LocalRef(bref) => {
+                if bref.0.cache_id != self.cache_id {
+                    return Err((
+                        CacheError::InvalidArgument {
+                            detail: "source BlockRef belongs to a different VeriCache instance"
+                                .to_owned(),
+                        },
+                        dst,
+                    ));
+                }
+                if bref.0.arena != dst.arena {
+                    return Err((
+                        CacheError::InvalidArgument {
+                            detail: "cross-arena fetch_into_async forbidden".to_owned(),
+                        },
+                        dst,
+                    ));
+                }
+                self.fetch_local_frame_into_mut(
+                    tid,
+                    bref.0.frame,
+                    bref.0.tier,
+                    bref.ready_fence(),
+                    dst,
+                    opts,
+                )
+            }
+            FetchSource::LocalMut(src_mut) => {
+                if src_mut.cache_id != self.cache_id {
+                    return Err((
+                        CacheError::InvalidArgument {
+                            detail: "source MutBlock belongs to a different VeriCache instance"
+                                .to_owned(),
+                        },
+                        dst,
+                    ));
+                }
+                if src_mut.arena != dst.arena {
+                    return Err((
+                        CacheError::InvalidArgument {
+                            detail: "cross-arena fetch_into_async forbidden".to_owned(),
+                        },
+                        dst,
+                    ));
+                }
+                if src_mut.frame == dst.frame {
+                    return Err((
+                        CacheError::InvalidArgument {
+                            detail: "cannot fetch_into_async from a MutBlock into itself"
+                                .to_owned(),
+                        },
+                        dst,
+                    ));
+                }
+                self.fetch_local_frame_into_mut(tid, src_mut.frame, src_mut.tier, None, dst, opts)
+            }
+            FetchSource::Remote { peer, arena, key } => {
+                #[cfg(not(feature = "rdma"))]
+                {
+                    let _ = (peer, arena, key, opts);
+                    Err((
+                        CacheError::Unsupported {
+                            detail: "Remote fetch_into_async requires the `rdma` feature"
+                                .to_owned(),
+                        },
+                        dst,
+                    ))
+                }
+                #[cfg(feature = "rdma")]
+                {
+                    if arena != dst.arena {
+                        return Err((
+                            CacheError::InvalidArgument {
+                                detail: "cross-arena remote fetch_into_async forbidden".to_owned(),
+                            },
+                            dst,
+                        ));
+                    }
+                    let has_rdma_target = match dst.tier {
+                        TierKind::Gpu => {
+                            self.tier_rdma_capable(arena, TierKind::Gpu)
+                                || self.tier_rdma_capable(arena, TierKind::Dram)
+                        }
+                        TierKind::Dram => self.tier_rdma_capable(arena, TierKind::Dram),
+                        TierKind::Nvme => false,
+                    };
+                    if !has_rdma_target {
+                        return Err((
+                            CacheError::Unsupported {
+                                detail: format!(
+                                    "tier {:?} has no RDMA-capable target on arena {}",
+                                    dst.tier, arena.0
+                                ),
+                            },
+                            dst,
+                        ));
+                    }
+                    #[cfg(feature = "cuda")]
+                    if dst.tier == TierKind::Gpu {
+                        let Some(sid) = opts.stream.or(self.internal_cuda_stream) else {
+                            return Err((
+                                CacheError::Unsupported {
+                                    detail:
+                                        "GPU remote fetch_into_async requires GPU device config"
+                                            .to_owned(),
+                                },
+                                dst,
+                            ));
+                        };
+                        if !self.cuda_streams.contains_key(&sid) {
+                            return Err((
+                                CacheError::InvalidArgument {
+                                    detail: format!("unregistered CUDA StreamId({})", sid.0),
+                                },
+                                dst,
+                            ));
+                        }
+                        for fence in opts.wait_fences() {
+                            if fence.cache_id() != self.cache_id {
+                                return Err((
+                                    CacheError::InvalidArgument {
+                                        detail:
+                                            "EventFence belongs to a different VeriCache instance"
+                                                .to_owned(),
+                                    },
+                                    dst,
+                                ));
+                            }
+                        }
+                    }
+                    #[cfg(not(feature = "cuda"))]
+                    if dst.tier == TierKind::Gpu {
+                        return Err((
+                            CacheError::Unsupported {
+                                detail: "GPU remote fetch_into_async requires the `cuda` feature"
+                                    .to_owned(),
+                            },
+                            dst,
+                        ));
+                    }
+                    let Some(peer_idx) =
+                        with_engine!(&self.engine, |eng| eng.find_peer_index(peer.0))
+                    else {
+                        return Err((
+                            CacheError::InvalidArgument {
+                                detail: format!("unknown PeerId({})", peer.0),
+                            },
+                            dst,
+                        ));
+                    };
+                    let instance = self.caps.instance_ref();
+                    let req_id = match with_engine_mut!(&mut self.engine, |eng| {
+                        eng.send_fetch_request_to(peer_idx, arena, key, instance)
+                    }) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            return Err((CacheError::from_core(e, "send_fetch_request_to"), dst));
+                        }
+                    };
+                    self.counters.fetches_issued = self.counters.fetches_issued.saturating_add(1);
+                    let readiness = Arc::new(Mutex::new(Readiness::HostPolled(tid)));
+                    let in_flight = InFlightMut {
+                        cache_id: self.cache_id,
+                        transfer_id: tid,
+                        arena: dst.arena,
+                        tier: dst.tier,
+                        slot_index: dst.slot_index,
+                        frame: dst.frame,
+                        device_addr: dst.device_addr,
+                        host_addr: dst.host_addr,
+                        byte_len: dst.byte_len,
+                        readiness: Arc::clone(&readiness),
+                        drop_fence: dst.drop_fence,
+                        armed: true,
+                        return_queue: Arc::clone(&self.return_queue),
+                    };
+                    let dst_tier = dst.tier;
+                    dst.disarm();
+                    self.pending_transients.insert(
+                        tid,
+                        PendingTransientMut {
+                            transfer_id: tid,
+                            arena: in_flight.arena,
+                            tier: in_flight.tier,
+                            slot_index: in_flight.slot_index,
+                            frame: in_flight.frame,
+                            device_addr: in_flight.device_addr,
+                            host_addr: in_flight.host_addr,
+                            byte_len: in_flight.byte_len,
+                            readiness,
+                            freed: false,
+                            failed_error: None,
+                            kind: TransientKind::RemotePull {
+                                peer_id: peer,
+                                request_id: req_id,
+                                arena,
+                                key,
+                                dst_tier,
+                                pull_started: false,
+                                staging_tier: None,
+                                had_preexisting: false,
+                                #[cfg(feature = "cuda")]
+                                stream: opts.stream,
+                                #[cfg(feature = "cuda")]
+                                wait_fences: opts.wait_fences().cloned().collect(),
+                            },
+                        },
+                    );
+                    Ok(in_flight)
+                }
+            }
+        }
+    }
+
+    fn fetch_local_frame_into_mut(
+        &mut self,
+        tid: TransferId,
+        src_frame: FrameId,
+        src_tier: TierKind,
+        src_fence: Option<EventFence>,
+        mut dst: MutBlock,
+        opts: &TransferOpts,
+    ) -> Result<InFlightMut, (CacheError, MutBlock)> {
+        match (src_tier, dst.tier) {
+            (TierKind::Dram, TierKind::Dram) => {
+                // Synchronous host-to-host copy into `dst`.
+                let mut tmp = vec![0u8; dst.byte_len];
+                let (instance, shares) = self.caps.instance_and_shares();
+                let src_state = with_engine!(&self.engine, |eng| eng.frame_state(src_frame));
+                let read_res = if src_state == Some(STATE_MUTABLE) {
+                    with_engine_mut!(&mut self.engine, |eng| {
+                        eng.read_mut_host(instance, src_frame, &mut tmp)
+                    })
+                } else {
+                    with_engine_mut!(&mut self.engine, |eng| {
+                        eng.read_host_frame(instance, shares, src_frame, &mut tmp)
+                    })
+                    .map(|_| ())
+                };
+                if let Err(e) = read_res {
+                    return Err((
+                        CacheError::from_core(e, "fetch_into_async(dram->dram)"),
+                        dst,
+                    ));
+                }
+                let instance2 = self.caps.instance_ref();
+                if let Err(e) = with_engine_mut!(&mut self.engine, |eng| {
+                    eng.write_mut_host(instance2, dst.frame, &tmp)
+                }) {
+                    return Err((CacheError::from_core(e, "fetch_into_async(write_mut)"), dst));
+                }
+                self.counters.fetches_issued = self.counters.fetches_issued.saturating_add(1);
+                let readiness = Arc::new(Mutex::new(Readiness::Ready));
+                let in_flight = InFlightMut {
+                    cache_id: self.cache_id,
+                    transfer_id: tid,
+                    arena: dst.arena,
+                    tier: dst.tier,
+                    slot_index: dst.slot_index,
+                    frame: dst.frame,
+                    device_addr: dst.device_addr,
+                    host_addr: dst.host_addr,
+                    byte_len: dst.byte_len,
+                    readiness: Arc::clone(&readiness),
+                    drop_fence: dst.drop_fence,
+                    armed: true,
+                    return_queue: Arc::clone(&self.return_queue),
+                };
+                dst.disarm();
+                self.pending_transients.insert(
+                    tid,
+                    PendingTransientMut {
+                        transfer_id: tid,
+                        arena: in_flight.arena,
+                        tier: in_flight.tier,
+                        slot_index: in_flight.slot_index,
+                        frame: in_flight.frame,
+                        device_addr: in_flight.device_addr,
+                        host_addr: in_flight.host_addr,
+                        byte_len: in_flight.byte_len,
+                        readiness,
+                        freed: false,
+                        failed_error: None,
+                        kind: TransientKind::ImmediateReady,
+                    },
+                );
+                Ok(in_flight)
+            }
+            (TierKind::Dram, TierKind::Gpu)
+            | (TierKind::Gpu, TierKind::Dram)
+            | (TierKind::Gpu, TierKind::Gpu) => {
+                #[cfg(not(feature = "cuda"))]
+                {
+                    let _ = (src_frame, src_fence, opts);
+                    Err((
+                        CacheError::Unsupported {
+                            detail: "GPU DMA fetch_into_async requires the `cuda` feature"
+                                .to_owned(),
+                        },
+                        dst,
+                    ))
+                }
+                #[cfg(feature = "cuda")]
+                {
+                    let Some(stream_id) = opts.stream.or(self.internal_cuda_stream) else {
+                        return Err((
+                            CacheError::Unsupported {
+                                detail: "GPU DMA fetch_into_async requires GPU device config"
+                                    .to_owned(),
+                            },
+                            dst,
+                        ));
+                    };
+                    let mut wait_fences: Vec<EventFence> = opts.wait_fences().cloned().collect();
+                    if let Some(sf) = src_fence {
+                        wait_fences.push(sf);
+                    }
+                    if let Err(e) = self.stream_wait_fences(stream_id, &wait_fences) {
+                        return Err((e, dst));
+                    }
+                    let mut event = match self.pop_or_create_cuda_event() {
+                        Ok(ev) => ev,
+                        Err(e) => return Err((e, dst)),
+                    };
+                    let Some(mut rec) = self.cuda_streams.remove(&stream_id) else {
+                        self.free_cuda_events.push(event);
+                        return Err((
+                            CacheError::InvalidArgument {
+                                detail: format!("unregistered CUDA StreamId({})", stream_id.0),
+                            },
+                            dst,
+                        ));
+                    };
+                    let (instance, shares) = self.caps.instance_and_shares();
+                    let copy_res = match &mut self.engine {
+                        EngineInner::Cuda(eng) => eng.copy_into_mut_device(
+                            instance,
+                            shares,
+                            src_frame,
+                            dst.frame,
+                            &mut rec.stream,
+                            rec.timeline,
+                        ),
+                        EngineInner::Cpu(_) => Err(CoreError::UnsupportedTier),
+                    };
+                    let copy_ticket = match copy_res {
+                        Ok((t, _)) => t,
+                        Err(e) => {
+                            self.cuda_streams.insert(stream_id, rec);
+                            self.free_cuda_events.push(event);
+                            return Err((CacheError::from_core(e, "copy_into_mut_device"), dst));
+                        }
+                    };
+                    // Record a quarantined CUDA event right after the DMA copy on `rec.stream`.
+                    let fence_res = match &mut self.engine {
+                        EngineInner::Cuda(eng) => eng.record_caller_stream_fence(
+                            &mut rec.stream,
+                            rec.timeline,
+                            &mut event,
+                            instance,
+                        ),
+                        EngineInner::Cpu(_) => Err(CoreError::UnsupportedTier),
+                    };
+                    let timeline = rec.timeline;
+                    self.cuda_streams.insert(stream_id, rec);
+                    let event_ticket = match fence_res {
+                        Ok(t) => t,
+                        Err(e) => {
+                            self.free_cuda_events.push(event);
+                            let _ = with_engine_mut!(&mut self.engine, |eng| {
+                                eng.abort_sealing(dst.frame, copy_ticket)
+                            });
+                            return Err((
+                                CacheError::from_core(e, "record_caller_stream_fence(fetch)"),
+                                dst,
+                            ));
+                        }
+                    };
+                    self.counters.fetches_issued = self.counters.fetches_issued.saturating_add(1);
+                    let (readiness_val, fence_arc) = if dst.tier == TierKind::Gpu {
+                        let fid = self.next_fence_id;
+                        self.next_fence_id = self.next_fence_id.saturating_add(1);
+                        let raw = std::num::NonZeroUsize::new(event.raw_handle());
+                        let f = EventFence::new(self.cache_id, fid, raw);
+                        (Readiness::GpuInFlight(f.clone()), Some(f.0))
+                    } else {
+                        (Readiness::HostPolled(tid), None)
+                    };
+                    let readiness = Arc::new(Mutex::new(readiness_val));
+                    let in_flight = InFlightMut {
+                        cache_id: self.cache_id,
+                        transfer_id: tid,
+                        arena: dst.arena,
+                        tier: dst.tier,
+                        slot_index: dst.slot_index,
+                        frame: dst.frame,
+                        device_addr: dst.device_addr,
+                        host_addr: dst.host_addr,
+                        byte_len: dst.byte_len,
+                        readiness: Arc::clone(&readiness),
+                        drop_fence: dst.drop_fence,
+                        armed: true,
+                        return_queue: Arc::clone(&self.return_queue),
+                    };
+                    dst.disarm();
+                    self.pending_transients.insert(
+                        tid,
+                        PendingTransientMut {
+                            transfer_id: tid,
+                            arena: in_flight.arena,
+                            tier: in_flight.tier,
+                            slot_index: in_flight.slot_index,
+                            frame: in_flight.frame,
+                            device_addr: in_flight.device_addr,
+                            host_addr: in_flight.host_addr,
+                            byte_len: in_flight.byte_len,
+                            readiness,
+                            freed: false,
+                            failed_error: None,
+                            kind: TransientKind::CudaDevice {
+                                src_frame,
+                                stream_id,
+                                timeline,
+                                ticket: event_ticket,
+                                event,
+                                fence: fence_arc,
+                            },
+                        },
+                    );
+                    Ok(in_flight)
+                }
+            }
+            (TierKind::Nvme, TierKind::Dram) => {
+                #[cfg(not(feature = "nvme"))]
+                {
+                    let _ = (src_frame, src_fence, opts);
+                    Err((
+                        CacheError::Unsupported {
+                            detail: "NVMe fetch_into_async requires the `nvme` feature".to_owned(),
+                        },
+                        dst,
+                    ))
+                }
+                #[cfg(feature = "nvme")]
+                {
+                    let src_key =
+                        with_engine!(&self.engine, |eng| eng.core().frame_bound_key(src_frame));
+                    let had_preexisting = src_key.is_some_and(|k| {
+                        self.arenas
+                            .get(&dst.arena)
+                            .and_then(|a| a.tier_id(TierKind::Dram))
+                            .is_some_and(|dram_tid| {
+                                with_engine!(&self.engine, |eng| eng
+                                    .lookup_tier(k, dram_tid)
+                                    .is_some())
+                            })
+                    });
+                    let (instance, shares) = self.caps.instance_and_shares();
+                    let (staging_frame, ticket) = match with_engine_mut!(&mut self.engine, |eng| {
+                        eng.stage_nvme_to_dram(instance, shares, src_frame)
+                    }) {
+                        Ok(pair) => pair,
+                        Err(CoreError::CapacityExhausted) => {
+                            return Err((self.make_tier_full(dst.arena, TierKind::Dram), dst));
+                        }
+                        Err(e) => {
+                            return Err((CacheError::from_core(e, "stage_nvme_to_dram"), dst));
+                        }
+                    };
+                    if opts.submit == SubmitMode::Immediate
+                        && let Err(e) =
+                            with_engine_mut!(&mut self.engine, |eng| eng.submit_staged_nvme())
+                    {
+                        return Err((CacheError::from_core(e, "submit_staged_nvme"), dst));
+                    }
+                    self.counters.fetches_issued = self.counters.fetches_issued.saturating_add(1);
+                    let readiness = Arc::new(Mutex::new(Readiness::HostPolled(tid)));
+                    let in_flight = InFlightMut {
+                        cache_id: self.cache_id,
+                        transfer_id: tid,
+                        arena: dst.arena,
+                        tier: dst.tier,
+                        slot_index: dst.slot_index,
+                        frame: dst.frame,
+                        device_addr: dst.device_addr,
+                        host_addr: dst.host_addr,
+                        byte_len: dst.byte_len,
+                        readiness: Arc::clone(&readiness),
+                        drop_fence: dst.drop_fence,
+                        armed: true,
+                        return_queue: Arc::clone(&self.return_queue),
+                    };
+                    dst.disarm();
+                    self.pending_transients.insert(
+                        tid,
+                        PendingTransientMut {
+                            transfer_id: tid,
+                            arena: in_flight.arena,
+                            tier: in_flight.tier,
+                            slot_index: in_flight.slot_index,
+                            frame: in_flight.frame,
+                            device_addr: in_flight.device_addr,
+                            host_addr: in_flight.host_addr,
+                            byte_len: in_flight.byte_len,
+                            readiness,
+                            freed: false,
+                            failed_error: None,
+                            kind: TransientKind::NvmeToDram {
+                                staging_frame,
+                                ticket,
+                                key: src_key,
+                                had_preexisting,
+                            },
+                        },
+                    );
+                    Ok(in_flight)
+                }
+            }
+            _ => Err((
+                CacheError::InvalidArgument {
+                    detail: format!(
+                        "unsupported 1-hop fetch_into_async pair {src_tier:?} -> {:?}",
+                        dst.tier
+                    ),
+                },
+                dst,
+            )),
+        }
+    }
+
+    /// Reclaim the underlying [`MutBlock`] once an [`InFlightMut`] transfer has completed.
+    pub fn finish_mut(&mut self, mut in_flight: InFlightMut) -> Result<MutBlock, FinishMutError> {
+        let tid = in_flight.transfer_id;
+        let readiness = in_flight.readiness();
+        match readiness {
+            Readiness::Ready => {
+                let Some(entry) = self.pending_transients.remove(&tid) else {
+                    in_flight.disarm();
+                    return Ok(MutBlock {
+                        cache_id: in_flight.cache_id,
+                        arena: in_flight.arena,
+                        tier: in_flight.tier,
+                        slot_index: in_flight.slot_index,
+                        frame: in_flight.frame,
+                        device_addr: in_flight.device_addr,
+                        host_addr: in_flight.host_addr,
+                        byte_len: in_flight.byte_len,
+                        drop_fence: in_flight.drop_fence,
+                        armed: true,
+                        return_queue: Arc::clone(&self.return_queue),
+                    });
+                };
+                in_flight.disarm();
+                Ok(MutBlock {
+                    cache_id: self.cache_id,
+                    arena: entry.arena,
+                    tier: entry.tier,
+                    slot_index: entry.slot_index,
+                    frame: entry.frame,
+                    device_addr: entry.device_addr,
+                    host_addr: entry.host_addr,
+                    byte_len: entry.byte_len,
+                    drop_fence: in_flight.drop_fence,
+                    armed: true,
+                    return_queue: Arc::clone(&self.return_queue),
+                })
+            }
+            Readiness::Failed => {
+                let err = self
+                    .pending_transients
+                    .remove(&tid)
+                    .and_then(|e| e.failed_error)
+                    .unwrap_or_else(|| CacheError::Backend {
+                        subsystem: Subsystem::Host,
+                        code: -1,
+                        detail: format!("transient transfer {:?} failed", tid),
+                    });
+                in_flight.disarm();
+                Err(FinishMutError::Failed {
+                    error: err,
+                    block: MutBlock {
+                        cache_id: in_flight.cache_id,
+                        arena: in_flight.arena,
+                        tier: in_flight.tier,
+                        slot_index: in_flight.slot_index,
+                        frame: in_flight.frame,
+                        device_addr: in_flight.device_addr,
+                        host_addr: in_flight.host_addr,
+                        byte_len: in_flight.byte_len,
+                        drop_fence: in_flight.drop_fence,
+                        armed: true,
+                        return_queue: Arc::clone(&self.return_queue),
+                    },
+                })
+            }
+            Readiness::GpuInFlight(_) | Readiness::HostPolled(_) => {
+                Err(FinishMutError::InFlight(in_flight))
+            }
+        }
+    }
+
+    /// Targeted non-blocking cached pull from `peer` into `(arena, dst_tier)` (`Dram` or `Gpu`).
+    pub fn pull_from_peer_async(
+        &mut self,
+        peer: PeerId,
+        arena: ArenaId,
+        key: ObjectKey,
+        dst_tier: TierKind,
+        opts: &TransferOpts,
+    ) -> Result<PullHandle, CacheError> {
+        #[cfg(not(feature = "rdma"))]
+        {
+            let _ = (peer, arena, key, dst_tier, opts);
+            Err(CacheError::Unsupported {
+                detail: "pull_from_peer_async requires the `rdma` feature".to_owned(),
+            })
+        }
+
+        #[cfg(feature = "rdma")]
+        {
+            if !matches!(dst_tier, TierKind::Dram | TierKind::Gpu) {
+                return Err(CacheError::InvalidArgument {
+                    detail: "pull_from_peer_async dst_tier must be Dram or Gpu".to_owned(),
+                });
+            }
+            let Some(arena_rec) = self.arenas.get(&arena) else {
+                return Err(CacheError::InvalidArgument {
+                    detail: format!("unknown ArenaId({})", arena.0),
+                });
+            };
+            if arena_rec.tier_id(dst_tier).is_none() {
+                return Err(CacheError::Unsupported {
+                    detail: format!("tier {dst_tier:?} not configured on arena {}", arena.0),
+                });
+            }
+            if !self.tier_rdma_capable(arena, dst_tier) {
+                return Err(CacheError::Unsupported {
+                    detail: format!("tier {dst_tier:?} on arena {} is not RDMA-capable", arena.0),
+                });
+            }
+            let Some(peer_idx) = with_engine!(&self.engine, |eng| eng.find_peer_index(peer.0))
+            else {
+                return Err(CacheError::InvalidArgument {
+                    detail: format!("unknown PeerId({})", peer.0),
+                });
+            };
+            let instance = self.caps.instance_ref();
+            let req_id = with_engine_mut!(&mut self.engine, |eng| {
+                eng.send_fetch_request_to(peer_idx, arena, key, instance)
+            })
+            .map_err(|e| CacheError::from_core(e, "send_fetch_request_to"))?;
+
+            let tid = TransferId(self.next_transfer_id);
+            self.next_transfer_id = self.next_transfer_id.saturating_add(1);
+            self.counters.remote_pulls_issued = self.counters.remote_pulls_issued.saturating_add(1);
+            self.pending_pulls.insert(
+                tid,
+                PullState::AwaitingGrant {
+                    peer_id: peer,
+                    request_id: req_id,
+                    arena,
+                    key,
+                    dst_tier,
+                    cold_hint: opts.cold_hint,
+                },
+            );
+            Ok(PullHandle {
+                id: tid,
+                peer,
+                arena,
+                key,
+                dst_tier,
+            })
+        }
+    }
+
+    /// Pipelined batch pull using wire `FetchBatch` (chunked at `MAX_FETCH_BATCH = 64`).
+    pub fn pull_batch_from_peer_async(
+        &mut self,
+        peer: PeerId,
+        arena: ArenaId,
+        keys: &[ObjectKey],
+        dst_tier: TierKind,
+        opts: &TransferOpts,
+    ) -> Result<Vec<PullHandle>, CacheError> {
+        #[cfg(not(feature = "rdma"))]
+        {
+            let _ = (peer, arena, keys, dst_tier, opts);
+            Err(CacheError::Unsupported {
+                detail: "pull_batch_from_peer_async requires the `rdma` feature".to_owned(),
+            })
+        }
+
+        #[cfg(feature = "rdma")]
+        {
+            if !matches!(dst_tier, TierKind::Dram | TierKind::Gpu) {
+                return Err(CacheError::InvalidArgument {
+                    detail: "pull_batch_from_peer_async dst_tier must be Dram or Gpu".to_owned(),
+                });
+            }
+            let Some(arena_rec) = self.arenas.get(&arena) else {
+                return Err(CacheError::InvalidArgument {
+                    detail: format!("unknown ArenaId({})", arena.0),
+                });
+            };
+            if arena_rec.tier_id(dst_tier).is_none() {
+                return Err(CacheError::Unsupported {
+                    detail: format!("tier {dst_tier:?} not configured on arena {}", arena.0),
+                });
+            }
+            if !self.tier_rdma_capable(arena, dst_tier) {
+                return Err(CacheError::Unsupported {
+                    detail: format!("tier {dst_tier:?} on arena {} is not RDMA-capable", arena.0),
+                });
+            }
+            let Some(peer_idx) = with_engine!(&self.engine, |eng| eng.find_peer_index(peer.0))
+            else {
+                return Err(CacheError::InvalidArgument {
+                    detail: format!("unknown PeerId({})", peer.0),
+                });
+            };
+            let mut handles = Vec::with_capacity(keys.len());
+            for chunk in keys.chunks(MAX_FETCH_BATCH) {
+                let reqs: Vec<(ArenaId, ObjectKey)> = chunk.iter().map(|&k| (arena, k)).collect();
+                let instance = self.caps.instance_ref();
+                let base_req_id = with_engine_mut!(&mut self.engine, |eng| {
+                    eng.send_fetch_batch_to(peer_idx, &reqs, instance)
+                })
+                .map_err(|e| CacheError::from_core(e, "send_fetch_batch_to"))?;
+
+                for (offset, &key) in chunk.iter().enumerate() {
+                    let req_id = base_req_id.wrapping_add(offset as u64);
+                    let tid = TransferId(self.next_transfer_id);
+                    self.next_transfer_id = self.next_transfer_id.saturating_add(1);
+                    self.counters.remote_pulls_issued =
+                        self.counters.remote_pulls_issued.saturating_add(1);
+                    self.pending_pulls.insert(
+                        tid,
+                        PullState::AwaitingGrant {
+                            peer_id: peer,
+                            request_id: req_id,
+                            arena,
+                            key,
+                            dst_tier,
+                            cold_hint: opts.cold_hint,
+                        },
+                    );
+                    handles.push(PullHandle {
+                        id: tid,
+                        peer,
+                        arena,
+                        key,
+                        dst_tier,
+                    });
+                }
+            }
+            Ok(handles)
+        }
+    }
+
+    /// Inspect or consume the completion status of an async remote [`PullHandle`].
+    pub fn poll_pull(&mut self, handle: PullHandle) -> PullPoll {
+        #[cfg(not(feature = "rdma"))]
+        {
+            let _ = handle;
+            PullPoll::Failed(CacheError::Unsupported {
+                detail: "poll_pull requires the `rdma` feature".to_owned(),
+            })
+        }
+
+        #[cfg(feature = "rdma")]
+        {
+            let is_resolved = matches!(
+                self.pending_pulls.get(&handle.id),
+                Some(PullState::Resolved(_))
+            );
+            if is_resolved
+                && let Some(PullState::Resolved(outcome)) = self.pending_pulls.remove(&handle.id)
+            {
+                return outcome;
+            }
+            if self.pending_pulls.contains_key(&handle.id) {
+                PullPoll::Pending
+            } else {
+                PullPoll::Failed(CacheError::InvalidArgument {
+                    detail: format!("unknown or already consumed PullHandle {:?}", handle.id),
+                })
+            }
+        }
+    }
+
+    /// Flush all staged `io_uring` SQEs (single batched `io_uring_enter` syscall).
+    pub fn flush_staged(&mut self) -> Result<usize, CacheError> {
+        #[cfg(feature = "nvme")]
+        {
+            with_engine_mut!(&mut self.engine, |eng| eng.flush_staged())
+                .map_err(|e| CacheError::from_core(e, "flush_staged"))
+        }
+        #[cfg(not(feature = "nvme"))]
+        {
+            Ok(0)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Pure-Mechanism Inbound Peer Admission
+    // -------------------------------------------------------------------------
+
+    /// Drain queued inbound remote fetch requests buffered during `poll()`.
+    pub fn take_inbound_fetches(&mut self) -> Vec<InboundFetch> {
+        #[cfg(feature = "rdma")]
+        {
+            self.inbound_fetches.drain(..).collect()
+        }
+        #[cfg(not(feature = "rdma"))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Remaining Type-2B Memory Window bind budget for `peer`.
+    pub fn peer_bind_budget(&self, peer: PeerId) -> Result<usize, CacheError> {
+        #[cfg(not(feature = "rdma"))]
+        {
+            let _ = peer;
+            Err(CacheError::Unsupported {
+                detail: "peer_bind_budget requires the `rdma` feature".to_owned(),
+            })
+        }
+        #[cfg(feature = "rdma")]
+        {
+            let Some(peer_idx) = with_engine!(&self.engine, |eng| eng.find_peer_index(peer.0))
+            else {
+                return Err(CacheError::InvalidArgument {
+                    detail: format!("unknown PeerId({})", peer.0),
+                });
+            };
+            with_engine!(&self.engine, |eng| eng.peer_bind_budget(peer_idx))
+                .map_err(|e| CacheError::from_core(e, "peer_bind_budget"))
+        }
+    }
+
+    /// Serve an inbound fetch from an already-resident `Gpu` or `Dram` replica.
+    pub fn grant_inbound_fetch(
+        &mut self,
+        req: InboundFetch,
+        source_tier: TierKind,
+    ) -> Result<(), CacheError> {
+        #[cfg(not(feature = "rdma"))]
+        {
+            let _ = (req, source_tier);
+            Err(CacheError::Unsupported {
+                detail: "grant_inbound_fetch requires the `rdma` feature".to_owned(),
+            })
+        }
+        #[cfg(feature = "rdma")]
+        {
+            if !matches!(source_tier, TierKind::Gpu | TierKind::Dram) {
+                return Err(CacheError::InvalidArgument {
+                    detail: "inbound RDMA grants must serve from Gpu or Dram".to_owned(),
+                });
+            }
+            let Some(peer_idx) = with_engine!(&self.engine, |eng| eng.find_peer_index(req.peer.0))
+            else {
+                return Err(CacheError::InvalidArgument {
+                    detail: format!("unknown PeerId({})", req.peer.0),
+                });
+            };
+            let Some(src_tid) = self
+                .arenas
+                .get(&req.arena)
+                .and_then(|a| a.tier_id(source_tier))
+            else {
+                return Err(CacheError::Unsupported {
+                    detail: format!(
+                        "tier {source_tier:?} not configured on arena {}",
+                        req.arena.0
+                    ),
+                });
+            };
+            if !self.tier_rdma_capable(req.arena, source_tier) {
+                return Err(CacheError::Unsupported {
+                    detail: format!(
+                        "tier {source_tier:?} on arena {} is not RDMA-capable",
+                        req.arena.0
+                    ),
+                });
+            }
+            let Some((frame, _)) =
+                with_engine!(&self.engine, |eng| eng.lookup_tier(req.key, src_tid))
+            else {
+                return Err(CacheError::NotFound {
+                    arena: req.arena,
+                    key: req.key,
+                });
+            };
+            let (instance, shares) = self.caps.instance_and_shares();
+            with_engine_mut!(&mut self.engine, |eng| {
+                eng.grant_fetch_from_frame(
+                    peer_idx,
+                    req.request_id,
+                    req.key,
+                    frame,
+                    shares,
+                    instance,
+                )
+            })
+            .map_err(|e| match e {
+                CoreError::CapacityExhausted => CacheError::QueueFull {
+                    subsystem: Subsystem::Rdma,
+                    detail: format!("peer {} MW bind budget exhausted", req.peer.0),
+                },
+                other => CacheError::from_core(other, "grant_fetch_from_frame"),
+            })
+        }
+    }
+
+    /// Batched 1-doorbell-per-peer MW bind across mixed `(arena, Gpu|Dram)` MRs without auto-rejecting.
+    pub fn grant_inbound_fetch_batch(
+        &mut self,
+        grants: &[(InboundFetch, TierKind)],
+    ) -> Vec<Result<(), CacheError>> {
+        #[cfg(not(feature = "rdma"))]
+        {
+            grants
+                .iter()
+                .map(|_| {
+                    Err(CacheError::Unsupported {
+                        detail: "grant_inbound_fetch_batch requires the `rdma` feature".to_owned(),
+                    })
+                })
+                .collect()
+        }
+        #[cfg(feature = "rdma")]
+        {
+            let mut results: Vec<Result<(), CacheError>> = Vec::with_capacity(grants.len());
+            for _ in 0..grants.len() {
+                results.push(Ok(()));
+            }
+            // Group by `(peer, arena, source_tier)` so each homogeneous group posts in one doorbell.
+            let mut groups: BTreeMap<(PeerId, ArenaId, TierKind), Vec<usize>> = BTreeMap::new();
+            for (idx, &(req, tier)) in grants.iter().enumerate() {
+                if !matches!(tier, TierKind::Gpu | TierKind::Dram) {
+                    results[idx] = Err(CacheError::InvalidArgument {
+                        detail: "inbound RDMA grants must serve from Gpu or Dram".to_owned(),
+                    });
+                    continue;
+                }
+                groups
+                    .entry((req.peer, req.arena, tier))
+                    .or_default()
+                    .push(idx);
+            }
+            for ((peer, arena, tier), indices) in groups {
+                let Some(peer_idx) = with_engine!(&self.engine, |eng| eng.find_peer_index(peer.0))
+                else {
+                    for idx in indices {
+                        results[idx] = Err(CacheError::InvalidArgument {
+                            detail: format!("unknown PeerId({})", peer.0),
+                        });
+                    }
+                    continue;
+                };
+                let Some(tid) = self.arenas.get(&arena).and_then(|a| a.tier_id(tier)) else {
+                    for idx in indices {
+                        results[idx] = Err(CacheError::Unsupported {
+                            detail: format!("tier {tier:?} not configured on arena {}", arena.0),
+                        });
+                    }
+                    continue;
+                };
+                if !self.tier_rdma_capable(arena, tier) {
+                    for idx in indices {
+                        results[idx] = Err(CacheError::Unsupported {
+                            detail: format!(
+                                "tier {tier:?} on arena {} is not RDMA-capable",
+                                arena.0
+                            ),
+                        });
+                    }
+                    continue;
+                }
+                let entries: Vec<(u64, ArenaId, ObjectKey)> = indices
+                    .iter()
+                    .map(|&i| (grants[i].0.request_id, grants[i].0.arena, grants[i].0.key))
+                    .collect();
+                let (instance, shares) = self.caps.instance_and_shares();
+                match with_engine_mut!(&mut self.engine, |eng| {
+                    eng.grant_fetch_batch_explicit(peer_idx, tid, &entries, shares, instance)
+                }) {
+                    Ok(outcomes) => {
+                        for (pos, outcome) in outcomes.into_iter().enumerate() {
+                            let idx = indices[pos];
+                            results[idx] = match outcome {
+                                FetchGrantOutcome::Granted => Ok(()),
+                                FetchGrantOutcome::Miss => Err(CacheError::NotFound {
+                                    arena,
+                                    key: grants[idx].0.key,
+                                }),
+                                FetchGrantOutcome::Busy => Err(CacheError::QueueFull {
+                                    subsystem: Subsystem::Rdma,
+                                    detail: format!("peer {} MW bind budget exhausted", peer.0),
+                                }),
+                            };
+                        }
+                    }
+                    Err(e) => {
+                        let mapped = CacheError::from_core(e, "grant_fetch_batch_explicit");
+                        for idx in indices {
+                            results[idx] = Err(mapped.clone());
+                        }
+                    }
+                }
+            }
+            results
+        }
+    }
+
+    /// Explicitly reply `FetchMiss` for an inbound remote fetch request.
+    pub fn reject_inbound_fetch(&mut self, req: InboundFetch) -> Result<(), CacheError> {
+        #[cfg(not(feature = "rdma"))]
+        {
+            let _ = req;
+            Err(CacheError::Unsupported {
+                detail: "reject_inbound_fetch requires the `rdma` feature".to_owned(),
+            })
+        }
+        #[cfg(feature = "rdma")]
+        {
+            let Some(peer_idx) = with_engine!(&self.engine, |eng| eng.find_peer_index(req.peer.0))
+            else {
+                return Err(CacheError::InvalidArgument {
+                    detail: format!("unknown PeerId({})", req.peer.0),
+                });
+            };
+            let instance = self.caps.instance_ref();
+            with_engine_mut!(&mut self.engine, |eng| {
+                eng.reject_fetch_request(peer_idx, req.request_id, req.arena, instance)
+            })
+            .map_err(|e| CacheError::from_core(e, "reject_fetch_request"))
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. Non-Blocking Eviction, Unified Progress Pump & Event Log
+    // -------------------------------------------------------------------------
+
+    /// Non-blocking eviction of `(arena, key)` from `tier`.
+    pub fn evict(
+        &mut self,
+        arena: ArenaId,
+        key: ObjectKey,
+        tier: TierKind,
+        mode: EvictMode,
+    ) -> Result<EvictOutcome, CacheError> {
+        self.drain_return_queue();
+        let Some(tid) = self.arenas.get(&arena).and_then(|a| a.tier_id(tier)) else {
+            return Err(CacheError::Unsupported {
+                detail: format!("tier {tier:?} not configured on arena {}", arena.0),
+            });
+        };
+
+        // Handle Sealing blocks under EvictMode::Unlink / IfUnpinned.
+        if let Some(sealing_outcome) = self.try_evict_sealing(arena, key, tier, mode) {
+            return Ok(sealing_outcome);
+        }
+
+        let Some((frame, version)) = with_engine!(&self.engine, |eng| eng.lookup_tier(key, tid))
+        else {
+            return Ok(EvictOutcome::NotFound);
+        };
+
+        let meta = with_engine!(&self.engine, |eng| eng.core().frame_meta(frame));
+        let local_pins = meta.map_or(0, |m| m.active_local_reads as usize);
+        #[cfg_attr(not(feature = "rdma"), allow(unused_variables))]
+        let remote_leases = meta.map_or(0, |m| m.active_fenced_leases as usize);
+
+        if mode == EvictMode::IfUnpinned && local_pins > 0 {
+            self.counters.evictions_pinned_rejected =
+                self.counters.evictions_pinned_rejected.saturating_add(1);
+            return Ok(EvictOutcome::Pinned);
+        }
+
+        // Initiate non-blocking RDMA revocation if remote leases exist.
+        #[cfg(feature = "rdma")]
+        if remote_leases > 0 {
+            let instance = self.caps.instance_ref();
+            let _ = with_engine_mut!(&mut self.engine, |eng| {
+                eng.drain_and_evict_frame_across_peers(frame, 0, instance)
+            });
+        }
+
+        let _ = with_engine_mut!(&mut self.engine, |eng| eng.evict(frame));
+        self.event_ring.push(CacheEvent::Evicted {
+            arena,
+            tier,
+            key,
+            version,
+        });
+
+        let virtual_pending = self.has_unretired_virtual_watermarks(frame);
+        let reclaimed = if !virtual_pending {
+            with_engine_mut!(&mut self.engine, |eng| eng.reclaim_draining(tid, 1)).unwrap_or(0)
+        } else {
+            0
+        };
+        if reclaimed > 0 {
+            self.counters.blocks_reclaimed = self
+                .counters
+                .blocks_reclaimed
+                .saturating_add(reclaimed as u64);
+        }
+        let frame_reclaimed = with_engine!(&self.engine, |eng| eng.frame_state(frame)
+            == Some(STATE_EMPTY));
+        if frame_reclaimed {
+            self.frame_cells.remove(&frame.0);
+            self.counters.evictions_reclaimed = self.counters.evictions_reclaimed.saturating_add(1);
+            Ok(EvictOutcome::Reclaimed)
+        } else {
+            self.counters.evictions_draining = self.counters.evictions_draining.saturating_add(1);
+            let after_meta = with_engine!(&self.engine, |eng| eng.core().frame_meta(frame));
+            let pending_local = after_meta.map_or(0, |m| m.active_local_reads as usize)
+                + usize::from(virtual_pending);
+            let pending_remote = after_meta.map_or(0, |m| m.active_fenced_leases as usize);
+            Ok(EvictOutcome::Draining {
+                pending_local_fences: pending_local,
+                pending_remote_leases: pending_remote,
+            })
+        }
+    }
+
+    fn try_evict_sealing(
+        &mut self,
+        arena: ArenaId,
+        key: ObjectKey,
+        tier: TierKind,
+        mode: EvictMode,
+    ) -> Option<EvictOutcome> {
+        #[cfg(feature = "cuda")]
+        if tier == TierKind::Gpu
+            && let Some(pos) = self
+                .pending_gpu_freezes
+                .iter()
+                .position(|p| p.arena == arena && p.key == key && p.pending.will_publish())
+        {
+            if mode == EvictMode::IfUnpinned {
+                return Some(EvictOutcome::Pinned);
+            }
+            self.pending_gpu_freezes[pos].pending.cancel_to_abort();
+            if let Ok(mut g) = self.pending_gpu_freezes[pos].cell.lock() {
+                g.state = BlockState::Aborted;
+                g.readiness = Readiness::Failed;
+            }
+            return Some(EvictOutcome::Draining {
+                pending_local_fences: 1,
+                pending_remote_leases: 0,
+            });
+        }
+        if tier == TierKind::Dram
+            && let Some(pos) = self
+                .pending_host_freezes
+                .iter()
+                .position(|p| !p.cancelled && p.arena == arena && p.key == key)
+        {
+            if mode == EvictMode::IfUnpinned {
+                return Some(EvictOutcome::Pinned);
+            }
+            self.pending_host_freezes[pos].cancelled = true;
+            if let Ok(mut g) = self.pending_host_freezes[pos].cell.lock() {
+                g.state = BlockState::Aborted;
+                g.readiness = Readiness::Failed;
+            }
+            return Some(EvictOutcome::Draining {
+                pending_local_fences: 1,
+                pending_remote_leases: 0,
+            });
+        }
+        if let Some(pos) = self
+            .pending_copies
+            .iter()
+            .position(|p| !p.cancelled && p.arena == arena && p.key == key && p.dst_tier == tier)
+        {
+            if mode == EvictMode::IfUnpinned {
+                return Some(EvictOutcome::Pinned);
+            }
+            let dst_frame = self.pending_copies[pos].dst_frame;
+            self.pending_copies[pos].cancelled = true;
+            if let Ok(mut g) = self.pending_copies[pos].cell.lock() {
+                g.state = BlockState::Aborted;
+                g.readiness = Readiness::Failed;
+            }
+            self.deferred_pin_leases.remove(&dst_frame.0);
+            self.frame_cells.remove(&dst_frame.0);
+            let _ = with_engine_mut!(&mut self.engine, |eng| {
+                eng.abort_sealing(dst_frame, Ticket::NONE)
+            });
+            return Some(EvictOutcome::Draining {
+                pending_local_fences: 1,
+                pending_remote_leases: 0,
+            });
         }
         None
     }
 
-    /// Batch metadata-only lookup across local tiers for a slice of keys.
-    pub fn contains_batch_local(&self, keys: &[ObjectKey]) -> Vec<Option<HitLocation>> {
-        let mut out = Vec::with_capacity(keys.len());
-        for &k in keys {
-            out.push(self.contains_local(k));
+    /// Reclaim up to `budget` retired draining blocks in `(arena, tier)`.
+    pub fn reclaim(&mut self, arena: ArenaId, tier: TierKind, budget: usize) -> usize {
+        self.drain_return_queue();
+        let Some((tid, first, count)) = self.arenas.get(&arena).and_then(|a| a.tier_range(tier))
+        else {
+            return 0;
+        };
+        for offset in 0..count {
+            let frame = FrameId(first + offset);
+            if self.has_unretired_virtual_watermarks(frame)
+                && with_engine!(&self.engine, |eng| eng.frame_state(frame)
+                    == Some(STATE_DRAINING))
+            {
+                return 0;
+            }
+        }
+        let n = with_engine_mut!(&mut self.engine, |eng| eng.reclaim_draining(tid, budget))
+            .unwrap_or(0);
+        self.counters.blocks_reclaimed = self.counters.blocks_reclaimed.saturating_add(n as u64);
+        n
+    }
+
+    /// Sole non-blocking progress entrypoint across all arenas and hubs.
+    pub fn poll(&mut self) -> Result<PollReport, CacheError> {
+        let start_events = self.event_ring.next_seq;
+        let mut report = PollReport::default();
+
+        // 1. Recycle quarantined CUDA events once all external `EventFence` clones drop.
+        #[cfg(feature = "cuda")]
+        {
+            let mut idx = 0;
+            while idx < self.quarantined_events.len() {
+                if self.quarantined_events[idx].0.strong_count() == 0 {
+                    let (_, ev) = self.quarantined_events.swap_remove(idx);
+                    self.free_cuda_events.push(ev);
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+
+        // 1b. Drain pure-host ReturnQueue before retiring virtual streams so dropped handles
+        //     with stream drop fences record and retire cleanly without stale watermarks.
+        self.drain_return_queue();
+
+        // 2. Advance GPU fences & virtual streams (per-timeline FIFO so independent streams
+        //    never head-of-line block each other).
+        #[cfg(feature = "cuda")]
+        {
+            let mut blocked_timelines: BTreeSet<TimelineId> = BTreeSet::new();
+            let mut remaining = VecDeque::with_capacity(self.pending_cuda_syncs.len());
+            while let Some(item) = self.pending_cuda_syncs.pop_front() {
+                if blocked_timelines.contains(&item.timeline) {
+                    remaining.push_back(item);
+                    continue;
+                }
+                let instance = self.caps.instance_ref();
+                let ready = match &mut self.engine {
+                    EngineInner::Cuda(eng) => eng
+                        .advance_caller_timeline_event(
+                            &item.event,
+                            item.timeline,
+                            item.ticket,
+                            instance,
+                        )
+                        .map_err(|e| CacheError::from_core(e, "advance_caller_timeline_event"))?,
+                    EngineInner::Cpu(_) => true,
+                };
+                if !ready {
+                    blocked_timelines.insert(item.timeline);
+                    remaining.push_back(item);
+                    continue;
+                }
+                report.gpu_fences_completed += 1;
+                if let Some(fence_arc) = item.fence {
+                    fence_arc.completed.store(true, Ordering::Release);
+                    let weak = Arc::downgrade(&fence_arc);
+                    drop(fence_arc);
+                    if weak.strong_count() == 0 {
+                        self.free_cuda_events.push(item.event);
+                    } else {
+                        self.quarantined_events.push((weak, item.event));
+                    }
+                } else {
+                    self.free_cuda_events.push(item.event);
+                }
+            }
+            self.pending_cuda_syncs = remaining;
+        }
+
+        for vs in self.virtual_streams.values_mut() {
+            vs.retired_seq = vs.next_seq;
+        }
+        // Prune retired virtual watermarks.
+        self.virtual_watermarks.retain(|_, marks| {
+            marks.retain(|sid, seq| {
+                self.virtual_streams
+                    .get(sid)
+                    .is_some_and(|vs| *seq > vs.retired_seq)
+            });
+            !marks.is_empty()
+        });
+
+        // Reclaim deferred virtual-watermark mutable frees now that virtual streams retired.
+        let mut vf_idx = 0;
+        while vf_idx < self.pending_virtual_frees.len() {
+            let frame = self.pending_virtual_frees[vf_idx];
+            if self.has_unretired_virtual_watermarks(frame) {
+                vf_idx += 1;
+                continue;
+            }
+            self.pending_virtual_frees.swap_remove(vf_idx);
+            let _ = with_engine_mut!(&mut self.engine, |eng| eng.free_mut(frame, Ticket::NONE));
+            self.frame_cells.remove(&frame.0);
+            report.blocks_reclaimed += 1;
+            self.counters.blocks_reclaimed = self.counters.blocks_reclaimed.saturating_add(1);
+        }
+
+        // 3. Drain pure-host ReturnQueue (handles dropped on any thread).
+        self.drain_return_queue();
+
+        // 4a. Complete pending virtual-stream host freezes.
+        while !self.pending_host_freezes.is_empty() {
+            let item = self.pending_host_freezes.remove(0);
+            if item.cancelled {
+                let frame = item.reservation.frame();
+                with_engine_mut!(&mut self.engine, |eng| {
+                    eng.abort_host_write(item.reservation)
+                });
+                self.deferred_pin_leases.remove(&frame.0);
+                if let Ok(mut g) = item.cell.lock() {
+                    g.state = BlockState::Aborted;
+                    g.readiness = Readiness::Failed;
+                }
+                report.blocks_aborted += 1;
+                continue;
+            }
+            let frame = item.reservation.frame();
+            let instance = self.caps.instance_ref();
+            match with_engine_mut!(&mut self.engine, |eng| {
+                eng.commit_host_write_with_mode(instance, item.reservation, item.mode)
+            }) {
+                Ok(SealOutcome::Published { version, .. }) => {
+                    if let Ok(mut g) = item.cell.lock() {
+                        g.state = BlockState::Published;
+                        g.version = Some(version);
+                        g.readiness = Readiness::Ready;
+                    }
+                    self.counters.freeze_published =
+                        self.counters.freeze_published.saturating_add(1);
+                    self.event_ring.push(CacheEvent::Published {
+                        arena: item.arena,
+                        tier: TierKind::Dram,
+                        key: item.key,
+                        version,
+                        cold_hint: item.cold_hint,
+                    });
+                    self.promote_deferred_pins(
+                        frame,
+                        item.arena,
+                        TierKind::Dram,
+                        item.key,
+                        Arc::clone(&item.cell),
+                    );
+                    report.blocks_published += 1;
+                }
+                Ok(SealOutcome::Duplicate { .. }) => {
+                    self.deferred_pin_leases.remove(&frame.0);
+                    if let Ok(mut g) = item.cell.lock() {
+                        g.state = BlockState::Aborted;
+                        g.readiness = Readiness::Failed;
+                    }
+                    self.frame_cells.remove(&frame.0);
+                    self.counters.freeze_deduplicated =
+                        self.counters.freeze_deduplicated.saturating_add(1);
+                    report.blocks_aborted += 1;
+                }
+                Err(_) => {
+                    self.deferred_pin_leases.remove(&frame.0);
+                    if let Ok(mut g) = item.cell.lock() {
+                        g.state = BlockState::Aborted;
+                        g.readiness = Readiness::Failed;
+                    }
+                    self.frame_cells.remove(&frame.0);
+                    report.blocks_aborted += 1;
+                }
+            }
+        }
+
+        // 4b. Complete parked external GPU freezes.
+        #[cfg(feature = "cuda")]
+        {
+            let mut i = 0;
+            while i < self.pending_gpu_freezes.len() {
+                let item = self.pending_gpu_freezes.swap_remove(i);
+                let frame = item.pending.frame();
+                let instance = self.caps.instance_ref();
+                let poll_res = match &mut self.engine {
+                    EngineInner::Cuda(eng) => {
+                        eng.poll_external_gpu_write_with_mode(item.pending, item.mode, instance)
+                    }
+                    EngineInner::Cpu(_) => {
+                        self.pending_gpu_freezes.push(item);
+                        break;
+                    }
+                };
+                match poll_res {
+                    Ok(ExternalWritePoll::Pending(p)) => {
+                        self.pending_gpu_freezes
+                            .push(PendingGpuFreeze { pending: p, ..item });
+                        // Move pushed item back to `i` and advance `i`.
+                        let last = self.pending_gpu_freezes.len() - 1;
+                        self.pending_gpu_freezes.swap(i, last);
+                        i += 1;
+                    }
+                    Ok(ExternalWritePoll::Published { version, event, .. }) => {
+                        if let Ok(mut g) = item.cell.lock() {
+                            g.state = BlockState::Published;
+                            g.version = Some(version);
+                            g.readiness = Readiness::Ready;
+                        }
+                        item.fence.completed.store(true, Ordering::Release);
+                        let weak = Arc::downgrade(&item.fence);
+                        drop(item.fence);
+                        if weak.strong_count() == 0 {
+                            self.free_cuda_events.push(event);
+                        } else {
+                            self.quarantined_events.push((weak, event));
+                        }
+                        self.counters.freeze_published =
+                            self.counters.freeze_published.saturating_add(1);
+                        self.event_ring.push(CacheEvent::Published {
+                            arena: item.arena,
+                            tier: TierKind::Gpu,
+                            key: item.key,
+                            version,
+                            cold_hint: item.cold_hint,
+                        });
+                        self.promote_deferred_pins(
+                            frame,
+                            item.arena,
+                            TierKind::Gpu,
+                            item.key,
+                            Arc::clone(&item.cell),
+                        );
+                        report.gpu_fences_completed += 1;
+                        report.blocks_published += 1;
+                    }
+                    Ok(ExternalWritePoll::Duplicate { event, .. }) => {
+                        self.deferred_pin_leases.remove(&frame.0);
+                        if let Ok(mut g) = item.cell.lock() {
+                            g.state = BlockState::Aborted;
+                            g.readiness = Readiness::Failed;
+                        }
+                        self.frame_cells.remove(&frame.0);
+                        item.fence.completed.store(true, Ordering::Release);
+                        let weak = Arc::downgrade(&item.fence);
+                        drop(item.fence);
+                        if weak.strong_count() == 0 {
+                            self.free_cuda_events.push(event);
+                        } else {
+                            self.quarantined_events.push((weak, event));
+                        }
+                        self.counters.freeze_deduplicated =
+                            self.counters.freeze_deduplicated.saturating_add(1);
+                        report.gpu_fences_completed += 1;
+                        report.blocks_aborted += 1;
+                    }
+                    Ok(ExternalWritePoll::Aborted { event, .. }) => {
+                        self.deferred_pin_leases.remove(&frame.0);
+                        if let Ok(mut g) = item.cell.lock() {
+                            g.state = BlockState::Aborted;
+                            g.readiness = Readiness::Failed;
+                        }
+                        self.frame_cells.remove(&frame.0);
+                        item.fence.completed.store(true, Ordering::Release);
+                        let weak = Arc::downgrade(&item.fence);
+                        drop(item.fence);
+                        if weak.strong_count() == 0 {
+                            self.free_cuda_events.push(event);
+                        } else {
+                            self.quarantined_events.push((weak, event));
+                        }
+                        report.gpu_fences_completed += 1;
+                        report.blocks_aborted += 1;
+                    }
+                    Err((e, p)) => {
+                        self.pending_gpu_freezes
+                            .push(PendingGpuFreeze { pending: p, ..item });
+                        return Err(CacheError::from_core(
+                            e,
+                            "poll_external_gpu_write_with_mode",
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 4c. Poll device backend (`copy_hop_device`) and NVMe `io_uring` completions.
+        {
+            let instance = self.caps.instance_ref();
+            let gpu_done = with_engine_mut!(&mut self.engine, |eng| {
+                eng.poll_gpu_completions(instance)
+            })
+            .map_err(|(e, _)| CacheError::from_core(e, "poll_gpu_completions"))?;
+            report.gpu_fences_completed += gpu_done.events_completed;
+        }
+
+        #[cfg(feature = "nvme")]
+        {
+            // Snapshot whether any in-flight transient NVMe->DRAM fetch already has a
+            // cached DRAM replica BEFORE `poll_nvme` publishes the staging frame.
+            for entry in self.pending_transients.values_mut() {
+                if let TransientKind::NvmeToDram {
+                    key: Some(k),
+                    had_preexisting,
+                    ..
+                } = &mut entry.kind
+                    && !*had_preexisting
+                    && let Some(dram_tid) = self
+                        .arenas
+                        .get(&entry.arena)
+                        .and_then(|a| a.tier_id(TierKind::Dram))
+                    && with_engine!(&self.engine, |eng| eng.lookup_tier(*k, dram_tid).is_some())
+                {
+                    *had_preexisting = true;
+                }
+            }
+            let instance = self.caps.instance_ref();
+            let nvme_prog = with_engine_mut!(&mut self.engine, |eng| { eng.poll_nvme(instance) })
+                .map_err(|(e, _)| CacheError::from_core(e, "poll_nvme"))?;
+            report.nvme_cqes += nvme_prog.completed + nvme_prog.failed;
+        }
+
+        // Resolve completed `copy_to_tier_async` entries.
+        let mut copy_idx = 0;
+        while copy_idx < self.pending_copies.len() {
+            let retired = with_engine!(&self.engine, |eng| {
+                eng.is_ticket_confirmed(self.pending_copies[copy_idx].ticket)
+            });
+            if !retired {
+                copy_idx += 1;
+                continue;
+            }
+            let op = self.pending_copies.swap_remove(copy_idx);
+            let fstate = with_engine!(&self.engine, |eng| eng.frame_state(op.dst_frame));
+            let ok = !op.cancelled && fstate == Some(STATE_PUBLISHED);
+            if ok {
+                let version = op.cell.lock().ok().and_then(|g| g.version);
+                if let Ok(mut g) = op.cell.lock() {
+                    g.state = BlockState::Published;
+                    g.readiness = Readiness::Ready;
+                }
+                if let Some(v) = version {
+                    self.event_ring.push(CacheEvent::Published {
+                        arena: op.arena,
+                        tier: op.dst_tier,
+                        key: op.key,
+                        version: v,
+                        cold_hint: op.cold_hint,
+                    });
+                }
+                self.promote_deferred_pins(
+                    op.dst_frame,
+                    op.arena,
+                    op.dst_tier,
+                    op.key,
+                    Arc::clone(&op.cell),
+                );
+                report.blocks_published += 1;
+            } else {
+                self.deferred_pin_leases.remove(&op.dst_frame.0);
+                if let Ok(mut g) = op.cell.lock() {
+                    g.state = BlockState::Aborted;
+                    g.readiness = Readiness::Failed;
+                }
+                self.frame_cells.remove(&op.dst_frame.0);
+                if op.cancelled && fstate == Some(STATE_PUBLISHED) {
+                    let _ = with_engine_mut!(&mut self.engine, |eng| eng.evict(op.dst_frame));
+                }
+                report.blocks_aborted += 1;
+            }
+            if let Some(fence_arc) = op.fence {
+                fence_arc.completed.store(true, Ordering::Release);
+                #[cfg(feature = "cuda")]
+                if let Some(ev) = op.event {
+                    let weak = Arc::downgrade(&fence_arc);
+                    drop(fence_arc);
+                    if weak.strong_count() == 0 {
+                        self.free_cuda_events.push(ev);
+                    } else {
+                        self.quarantined_events.push((weak, ev));
+                    }
+                }
+            } else {
+                #[cfg(feature = "cuda")]
+                if let Some(ev) = op.event {
+                    self.free_cuda_events.push(ev);
+                }
+            }
+            self.event_ring.push(CacheEvent::TransferCompleted {
+                id: op.transfer_id,
+                arena: op.arena,
+                key: Some(op.key),
+                dst_tier: op.dst_tier,
+                ok,
+            });
+            report.transfers_completed += 1;
+        }
+
+        // 4d. Poll pending transient `fetch_into_async` operations.
+        self.poll_pending_transients(&mut report)?;
+
+        // 5. Pump RDMA peers non-blockingly, transmit bound READ_GRANTs, buffer inbound fetches,
+        //    and advance async `pull_from_peer_async` handles.
+        #[cfg(feature = "rdma")]
+        self.poll_rdma_peers(&mut report)?;
+
+        // 6. Reclaim retired `STATE_DRAINING` frames across all tiers.
+        let reclaimed = with_engine_mut!(&mut self.engine, |eng| eng.reclaim_all_draining());
+        report.blocks_reclaimed += reclaimed;
+        self.counters.blocks_reclaimed = self
+            .counters
+            .blocks_reclaimed
+            .saturating_add(reclaimed as u64);
+
+        // 7. Count emitted events.
+        report.events_emitted = self.event_ring.next_seq.saturating_sub(start_events) as usize;
+        Ok(report)
+    }
+
+    fn poll_pending_transients(
+        &mut self,
+        #[cfg_attr(not(any(feature = "cuda", feature = "nvme")), allow(unused_variables))]
+        report: &mut PollReport,
+    ) -> Result<(), CacheError> {
+        let tids: Vec<TransferId> = self.pending_transients.keys().copied().collect();
+        for tid in tids {
+            #[cfg_attr(
+                not(any(feature = "cuda", feature = "nvme", feature = "rdma")),
+                allow(unused_mut)
+            )]
+            let Some(mut entry) = self.pending_transients.remove(&tid) else {
+                continue;
+            };
+            match entry.kind {
+                TransientKind::ImmediateReady => {
+                    if !entry.freed {
+                        self.pending_transients.insert(tid, entry);
+                    }
+                }
+                #[cfg(feature = "cuda")]
+                TransientKind::CudaDevice {
+                    src_frame,
+                    stream_id,
+                    timeline,
+                    ticket,
+                    event,
+                    fence,
+                } => {
+                    let instance = self.caps.instance_ref();
+                    let ready = match &mut self.engine {
+                        EngineInner::Cuda(eng) => eng
+                            .advance_caller_timeline_event(&event, timeline, ticket, instance)
+                            .map_err(|e| {
+                                CacheError::from_core(e, "advance_caller_timeline_event")
+                            })?,
+                        EngineInner::Cpu(_) => true,
+                    };
+                    if !ready {
+                        entry.kind = TransientKind::CudaDevice {
+                            src_frame,
+                            stream_id,
+                            timeline,
+                            ticket,
+                            event,
+                            fence,
+                        };
+                        self.pending_transients.insert(tid, entry);
+                        continue;
+                    }
+                    report.gpu_fences_completed += 1;
+                    report.transfers_completed += 1;
+                    if let Some(fence_arc) = fence {
+                        fence_arc.completed.store(true, Ordering::Release);
+                        let weak = Arc::downgrade(&fence_arc);
+                        drop(fence_arc);
+                        if weak.strong_count() == 0 {
+                            self.free_cuda_events.push(event);
+                        } else {
+                            self.quarantined_events.push((weak, event));
+                        }
+                    } else {
+                        self.free_cuda_events.push(event);
+                    }
+                    if !entry.freed {
+                        let ok = with_engine_mut!(&mut self.engine, |eng| {
+                            eng.unseal_transient_to_mut(entry.frame)
+                        })
+                        .is_ok();
+                        if let Ok(mut g) = entry.readiness.lock() {
+                            *g = if ok {
+                                Readiness::Ready
+                            } else {
+                                Readiness::Failed
+                            };
+                        }
+                        self.event_ring.push(CacheEvent::TransferCompleted {
+                            id: tid,
+                            arena: entry.arena,
+                            key: None,
+                            dst_tier: entry.tier,
+                            ok,
+                        });
+                        entry.kind = TransientKind::ImmediateReady;
+                        self.pending_transients.insert(tid, entry);
+                    }
+                }
+                #[cfg(feature = "nvme")]
+                TransientKind::NvmeToDram {
+                    staging_frame,
+                    ticket,
+                    key,
+                    had_preexisting,
+                } => {
+                    let confirmed =
+                        with_engine!(&self.engine, |eng| eng.is_ticket_confirmed(ticket));
+                    if !confirmed {
+                        entry.kind = TransientKind::NvmeToDram {
+                            staging_frame,
+                            ticket,
+                            key,
+                            had_preexisting,
+                        };
+                        self.pending_transients.insert(tid, entry);
+                        continue;
+                    }
+                    report.transfers_completed += 1;
+                    let mut ok = false;
+                    if !entry.freed {
+                        let mut buf = vec![0u8; entry.byte_len];
+                        let (instance, shares) = self.caps.instance_and_shares();
+                        let read_ok = with_engine_mut!(&mut self.engine, |eng| {
+                            eng.read_host_frame(instance, shares, staging_frame, &mut buf)
+                        })
+                        .is_ok();
+                        if read_ok {
+                            let instance2 = self.caps.instance_ref();
+                            ok = with_engine_mut!(&mut self.engine, |eng| {
+                                eng.write_mut_host(instance2, entry.frame, &buf)
+                            })
+                            .is_ok();
+                        }
+                        if let Ok(mut g) = entry.readiness.lock() {
+                            *g = if ok {
+                                Readiness::Ready
+                            } else {
+                                Readiness::Failed
+                            };
+                        }
+                        self.event_ring.push(CacheEvent::TransferCompleted {
+                            id: tid,
+                            arena: entry.arena,
+                            key: None,
+                            dst_tier: entry.tier,
+                            ok,
+                        });
+                    }
+                    // Evict temporary NVMe->DRAM staging frame ONLY if it did not replace a
+                    // pre-existing cached DRAM replica of the same key.
+                    if !had_preexisting {
+                        let _ = with_engine_mut!(&mut self.engine, |eng| eng.evict(staging_frame));
+                    }
+                    if !entry.freed {
+                        entry.kind = TransientKind::ImmediateReady;
+                        self.pending_transients.insert(tid, entry);
+                    }
+                }
+                #[cfg(feature = "rdma")]
+                TransientKind::RemotePull {
+                    peer_id,
+                    request_id,
+                    arena,
+                    key,
+                    dst_tier,
+                    mut pull_started,
+                    mut staging_tier,
+                    mut had_preexisting,
+                    #[cfg(feature = "cuda")]
+                    stream,
+                    #[cfg(feature = "cuda")]
+                    wait_fences,
+                } => {
+                    let Some(peer_idx) =
+                        with_engine!(&self.engine, |eng| eng.find_peer_index(peer_id.0))
+                    else {
+                        if let Ok(mut g) = entry.readiness.lock() {
+                            *g = Readiness::Failed;
+                        }
+                        entry.failed_error = Some(CacheError::PeerFault {
+                            peer: peer_id,
+                            detail: "peer disconnected during transient remote pull".to_owned(),
+                        });
+                        self.event_ring.push(CacheEvent::TransferCompleted {
+                            id: tid,
+                            arena,
+                            key: None,
+                            dst_tier,
+                            ok: false,
+                        });
+                        if !entry.freed {
+                            entry.kind = TransientKind::ImmediateReady;
+                            self.pending_transients.insert(tid, entry);
+                        }
+                        continue;
+                    };
+                    if !pull_started {
+                        if with_engine_mut!(&mut self.engine, |eng| {
+                            eng.take_inbound_miss(peer_idx, request_id, arena)
+                        })
+                        .unwrap_or(false)
+                        {
+                            if let Ok(mut g) = entry.readiness.lock() {
+                                *g = Readiness::Failed;
+                            }
+                            entry.failed_error = Some(CacheError::NotFound { arena, key });
+                            self.event_ring.push(CacheEvent::TransferCompleted {
+                                id: tid,
+                                arena,
+                                key: None,
+                                dst_tier,
+                                ok: false,
+                            });
+                            if !entry.freed {
+                                entry.kind = TransientKind::ImmediateReady;
+                                self.pending_transients.insert(tid, entry);
+                            }
+                            continue;
+                        }
+                        if let Ok(Some(grant)) = with_engine_mut!(&mut self.engine, |eng| {
+                            eng.take_inbound_grant(peer_idx, request_id)
+                        }) {
+                            if entry.freed {
+                                let instance = self.caps.instance_ref();
+                                let _ = with_engine_mut!(&mut self.engine, |eng| {
+                                    eng.discard_peer_grant(peer_idx, grant, instance)
+                                });
+                                continue;
+                            }
+                            let arena_rec = self.arenas.get(&arena);
+                            let pull_plan = match dst_tier {
+                                TierKind::Gpu => {
+                                    if arena_rec
+                                        .is_some_and(|a| a.gpu_rdma_capable && a.gpu_tier.is_some())
+                                    {
+                                        arena_rec
+                                            .and_then(|a| a.gpu_tier)
+                                            .map(|tid| (tid, PullTarget::GpuGdr, TierKind::Gpu))
+                                    } else if arena_rec.is_some_and(|a| {
+                                        a.dram_rdma_capable && a.dram_tier.is_some()
+                                    }) {
+                                        arena_rec
+                                            .and_then(|a| a.dram_tier)
+                                            .map(|tid| (tid, PullTarget::Host, TierKind::Dram))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                TierKind::Dram => {
+                                    if arena_rec.is_some_and(|a| {
+                                        a.dram_rdma_capable && a.dram_tier.is_some()
+                                    }) {
+                                        arena_rec
+                                            .and_then(|a| a.dram_tier)
+                                            .map(|tid| (tid, PullTarget::Host, TierKind::Dram))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                TierKind::Nvme => None,
+                            };
+                            let Some((dst_tid, target, st_tier)) = pull_plan else {
+                                let instance = self.caps.instance_ref();
+                                let _ = with_engine_mut!(&mut self.engine, |eng| {
+                                    eng.discard_peer_grant(peer_idx, grant, instance)
+                                });
+                                if let Ok(mut g) = entry.readiness.lock() {
+                                    *g = Readiness::Failed;
+                                }
+                                entry.failed_error = Some(CacheError::Unsupported {
+                                    detail: format!(
+                                        "tier {dst_tier:?} has no RDMA-capable target on arena {}",
+                                        arena.0
+                                    ),
+                                });
+                                self.event_ring.push(CacheEvent::TransferCompleted {
+                                    id: tid,
+                                    arena,
+                                    key: None,
+                                    dst_tier,
+                                    ok: false,
+                                });
+                                entry.kind = TransientKind::ImmediateReady;
+                                self.pending_transients.insert(tid, entry);
+                                continue;
+                            };
+                            had_preexisting = with_engine!(&self.engine, |eng| {
+                                eng.lookup_tier(key, dst_tid).is_some()
+                            });
+                            let instance = self.caps.instance_ref();
+                            match with_engine_mut!(&mut self.engine, |eng| {
+                                eng.start_pull_from_grant(
+                                    peer_idx, request_id, arena, key, dst_tid, target, grant,
+                                    instance,
+                                )
+                            }) {
+                                Ok(()) => {
+                                    pull_started = true;
+                                    staging_tier = Some(st_tier);
+                                }
+                                Err(e) => {
+                                    if let Ok(mut g) = entry.readiness.lock() {
+                                        *g = Readiness::Failed;
+                                    }
+                                    entry.failed_error = Some(CacheError::from_core(
+                                        e,
+                                        "start_pull_from_grant(transient)",
+                                    ));
+                                    self.event_ring.push(CacheEvent::TransferCompleted {
+                                        id: tid,
+                                        arena,
+                                        key: None,
+                                        dst_tier,
+                                        ok: false,
+                                    });
+                                    entry.kind = TransientKind::ImmediateReady;
+                                    self.pending_transients.insert(tid, entry);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    entry.kind = TransientKind::RemotePull {
+                        peer_id,
+                        request_id,
+                        arena,
+                        key,
+                        dst_tier,
+                        pull_started,
+                        staging_tier,
+                        had_preexisting,
+                        #[cfg(feature = "cuda")]
+                        stream,
+                        #[cfg(feature = "cuda")]
+                        wait_fences,
+                    };
+                    self.pending_transients.insert(tid, entry);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "rdma")]
+    fn poll_rdma_peers(&mut self, report: &mut PollReport) -> Result<(), CacheError> {
+        let peer_count = with_engine!(&self.engine, |eng| eng.peer_count());
+        if peer_count == 0 {
+            return Ok(());
+        }
+        let mut replenish_tokens: Vec<Tracked<EventSourceToken>> = Vec::new();
+        for _ in 0..peer_count * 4 {
+            replenish_tokens.push(self.caps.mint_rdma());
+        }
+        let instance = self.caps.instance_ref();
+        let progress = with_engine_mut!(&mut self.engine, |eng| {
+            eng.pump_all_peers_nonblocking(true, &mut replenish_tokens, instance)
+        })
+        .map_err(|e| CacheError::from_core(e, "pump_all_peers_nonblocking"))?;
+        report.rdma_cqes += progress.cq_processed;
+
+        // Buffer inbound remote fetches without auto-serving or auto-rejecting.
+        for p_idx in 0..peer_count {
+            let Some(peer_node) = with_engine!(&self.engine, |eng| eng.peer_node(p_idx)) else {
+                continue;
+            };
+            let peer_id = PeerId(peer_node);
+            if let Ok(reqs) =
+                with_engine_mut!(&mut self.engine, |eng| eng.take_inbound_fetches(p_idx))
+            {
+                for (request_id, arena, key) in reqs {
+                    self.inbound_fetches.push_back(InboundFetch {
+                        peer: peer_id,
+                        request_id,
+                        arena,
+                        key,
+                    });
+                    report.inbound_fetches_queued += 1;
+                }
+            }
+        }
+
+        // Advance `AwaitingGrant` cached pulls into `InFlight` RDMA READs (or Miss/TierFull).
+        let pull_ids: Vec<TransferId> = self.pending_pulls.keys().copied().collect();
+        for tid in pull_ids {
+            let Some(state) = self.pending_pulls.remove(&tid) else {
+                continue;
+            };
+            match state {
+                PullState::AwaitingGrant {
+                    peer_id,
+                    request_id,
+                    arena,
+                    key,
+                    dst_tier,
+                    cold_hint,
+                } => {
+                    let Some(peer_idx) =
+                        with_engine!(&self.engine, |eng| eng.find_peer_index(peer_id.0))
+                    else {
+                        self.pending_pulls.insert(
+                            tid,
+                            PullState::Resolved(PullPoll::Failed(CacheError::PeerFault {
+                                peer: peer_id,
+                                detail: "peer disconnected while awaiting READ_GRANT".to_owned(),
+                            })),
+                        );
+                        continue;
+                    };
+                    if with_engine_mut!(&mut self.engine, |eng| {
+                        eng.take_inbound_miss(peer_idx, request_id, arena)
+                    })
+                    .unwrap_or(false)
+                    {
+                        self.counters.remote_pull_misses =
+                            self.counters.remote_pull_misses.saturating_add(1);
+                        self.pending_pulls
+                            .insert(tid, PullState::Resolved(PullPoll::Miss));
+                        self.event_ring.push(CacheEvent::TransferCompleted {
+                            id: tid,
+                            arena,
+                            key: Some(key),
+                            dst_tier,
+                            ok: false,
+                        });
+                        continue;
+                    }
+                    if let Ok(Some(grant)) = with_engine_mut!(&mut self.engine, |eng| {
+                        eng.take_inbound_grant(peer_idx, request_id)
+                    }) {
+                        let dst_tid_opt = if self.tier_rdma_capable(arena, dst_tier) {
+                            self.arenas.get(&arena).and_then(|a| a.tier_id(dst_tier))
+                        } else {
+                            None
+                        };
+                        let Some(dst_tid) = dst_tid_opt else {
+                            let instance = self.caps.instance_ref();
+                            let _ = with_engine_mut!(&mut self.engine, |eng| {
+                                eng.discard_peer_grant(peer_idx, grant, instance)
+                            });
+                            self.pending_pulls.insert(
+                                tid,
+                                PullState::Resolved(PullPoll::Failed(CacheError::Unsupported {
+                                    detail: format!(
+                                        "tier {dst_tier:?} on arena {} is not RDMA-capable",
+                                        arena.0
+                                    ),
+                                })),
+                            );
+                            continue;
+                        };
+                        let target = match dst_tier {
+                            TierKind::Gpu => PullTarget::GpuGdr,
+                            _ => PullTarget::Host,
+                        };
+                        let instance = self.caps.instance_ref();
+                        match with_engine_mut!(&mut self.engine, |eng| {
+                            eng.start_pull_from_grant(
+                                peer_idx, request_id, arena, key, dst_tid, target, grant, instance,
+                            )
+                        }) {
+                            Ok(()) => {
+                                self.pending_pulls.insert(
+                                    tid,
+                                    PullState::InFlight {
+                                        peer_id,
+                                        request_id,
+                                        dst_tier,
+                                        cold_hint,
+                                    },
+                                );
+                            }
+                            Err(CoreError::CapacityExhausted) => {
+                                let err = self.make_tier_full(arena, dst_tier);
+                                self.pending_pulls
+                                    .insert(tid, PullState::Resolved(PullPoll::Failed(err)));
+                                self.event_ring.push(CacheEvent::TransferCompleted {
+                                    id: tid,
+                                    arena,
+                                    key: Some(key),
+                                    dst_tier,
+                                    ok: false,
+                                });
+                            }
+                            Err(e) => {
+                                self.pending_pulls.insert(
+                                    tid,
+                                    PullState::Resolved(PullPoll::Failed(CacheError::from_core(
+                                        e,
+                                        "start_pull_from_grant",
+                                    ))),
+                                );
+                            }
+                        }
+                    } else {
+                        self.pending_pulls.insert(
+                            tid,
+                            PullState::AwaitingGrant {
+                                peer_id,
+                                request_id,
+                                arena,
+                                key,
+                                dst_tier,
+                                cold_hint,
+                            },
+                        );
+                    }
+                }
+                other => {
+                    self.pending_pulls.insert(tid, other);
+                }
+            }
+        }
+
+        // Complete ready RDMA READs (includes mandatory GDR BAR1 visibility flush inside `CacheEngine`).
+        for p_idx in 0..peer_count {
+            let Some(peer_node) = with_engine!(&self.engine, |eng| eng.peer_node(p_idx)) else {
+                continue;
+            };
+            let peer_id = PeerId(peer_node);
+            // Refresh pre-existing residency BEFORE `try_complete_ready_pulls` publishes pulled frames
+            // so transient remote fetches never destroy a pre-existing cached replica of the same key.
+            for entry in self.pending_transients.values_mut() {
+                if let TransientKind::RemotePull {
+                    peer_id: p,
+                    arena: a,
+                    key: k,
+                    staging_tier: Some(st_tier),
+                    had_preexisting,
+                    ..
+                } = &mut entry.kind
+                    && *p == peer_id
+                    && !*had_preexisting
+                    && let Some(st_tid) = self.arenas.get(a).and_then(|rec| rec.tier_id(*st_tier))
+                    && with_engine!(&self.engine, |eng| eng.lookup_tier(*k, st_tid).is_some())
+                {
+                    *had_preexisting = true;
+                }
+            }
+            let instance = self.caps.instance_ref();
+            let completed = with_engine_mut!(&mut self.engine, |eng| {
+                eng.try_complete_ready_pulls(p_idx, instance)
+            })
+            .map_err(|e| CacheError::from_core(e, "try_complete_ready_pulls"))?;
+
+            for (req_id, arena, key, outcome) in completed {
+                report.transfers_completed += 1;
+                // Match cached pull handle if present.
+                let matched_tid = self.pending_pulls.iter().find_map(|(&tid, st)| match st {
+                    PullState::InFlight {
+                        peer_id: p,
+                        request_id: r,
+                        ..
+                    } if *p == peer_id && *r == req_id => Some(tid),
+                    _ => None,
+                });
+                if let Some(tid) = matched_tid {
+                    if let Some(PullState::InFlight {
+                        dst_tier,
+                        cold_hint,
+                        ..
+                    }) = self.pending_pulls.remove(&tid)
+                    {
+                        match outcome {
+                            FetchOutcome::Hit { frame, version, .. } => {
+                                self.counters.remote_pull_hits =
+                                    self.counters.remote_pull_hits.saturating_add(1);
+                                self.event_ring.push(CacheEvent::Published {
+                                    arena,
+                                    tier: dst_tier,
+                                    key,
+                                    version,
+                                    cold_hint,
+                                });
+                                self.event_ring.push(CacheEvent::TransferCompleted {
+                                    id: tid,
+                                    arena,
+                                    key: Some(key),
+                                    dst_tier,
+                                    ok: true,
+                                });
+                                report.blocks_published += 1;
+                                let resolved =
+                                    match self.pin_existing_frame(arena, dst_tier, key, frame) {
+                                        Ok(bref) => PullPoll::Hit(bref),
+                                        Err(e) => PullPoll::Failed(e),
+                                    };
+                                self.pending_pulls
+                                    .insert(tid, PullState::Resolved(resolved));
+                            }
+                            FetchOutcome::Miss => {
+                                self.counters.remote_pull_misses =
+                                    self.counters.remote_pull_misses.saturating_add(1);
+                                self.event_ring.push(CacheEvent::TransferCompleted {
+                                    id: tid,
+                                    arena,
+                                    key: Some(key),
+                                    dst_tier,
+                                    ok: false,
+                                });
+                                self.pending_pulls
+                                    .insert(tid, PullState::Resolved(PullPoll::Miss));
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // Otherwise match transient `RemotePull` targeting a `MutBlock`.
+                let matched_trans =
+                    self.pending_transients
+                        .iter()
+                        .find_map(|(&tid, t)| match &t.kind {
+                            TransientKind::RemotePull {
+                                peer_id: p,
+                                request_id: r,
+                                ..
+                            } if *p == peer_id && *r == req_id => Some(tid),
+                            _ => None,
+                        });
+                if let Some(tid) = matched_trans
+                    && let Some(mut entry) = self.pending_transients.remove(&tid)
+                {
+                    let (had_preexisting, remote_stream, remote_fences) =
+                        match std::mem::replace(&mut entry.kind, TransientKind::ImmediateReady) {
+                            TransientKind::RemotePull {
+                                had_preexisting,
+                                #[cfg(feature = "cuda")]
+                                stream,
+                                #[cfg(feature = "cuda")]
+                                wait_fences,
+                                ..
+                            } => {
+                                #[cfg(feature = "cuda")]
+                                let cuda_opts = (stream, wait_fences);
+                                #[cfg(not(feature = "cuda"))]
+                                let cuda_opts: (
+                                    Option<StreamId>,
+                                    Vec<EventFence>,
+                                ) = (None, Vec::new());
+                                (had_preexisting, cuda_opts.0, cuda_opts.1)
+                            }
+                            _ => (false, None, Vec::new()),
+                        };
+                    #[cfg(not(feature = "cuda"))]
+                    let _ = (&remote_stream, &remote_fences);
+                    match outcome {
+                        FetchOutcome::Hit { frame, .. } => {
+                            if entry.freed {
+                                if !had_preexisting {
+                                    let _ =
+                                        with_engine_mut!(&mut self.engine, |eng| eng.evict(frame));
+                                }
+                                continue;
+                            }
+                            if entry.tier == TierKind::Dram {
+                                let mut copied = false;
+                                let mut buf = vec![0u8; entry.byte_len];
+                                let (instance, shares) = self.caps.instance_and_shares();
+                                if with_engine_mut!(&mut self.engine, |eng| {
+                                    eng.read_host_frame(instance, shares, frame, &mut buf)
+                                })
+                                .is_ok()
+                                {
+                                    let instance2 = self.caps.instance_ref();
+                                    copied = with_engine_mut!(&mut self.engine, |eng| {
+                                        eng.write_mut_host(instance2, entry.frame, &buf)
+                                    })
+                                    .is_ok();
+                                }
+                                if !had_preexisting {
+                                    let _ =
+                                        with_engine_mut!(&mut self.engine, |eng| eng.evict(frame));
+                                }
+                                if let Ok(mut g) = entry.readiness.lock() {
+                                    *g = if copied {
+                                        Readiness::Ready
+                                    } else {
+                                        Readiness::Failed
+                                    };
+                                }
+                                self.event_ring.push(CacheEvent::TransferCompleted {
+                                    id: tid,
+                                    arena,
+                                    key: None,
+                                    dst_tier: entry.tier,
+                                    ok: copied,
+                                });
+                                entry.kind = TransientKind::ImmediateReady;
+                                self.pending_transients.insert(tid, entry);
+                            } else if entry.tier == TierKind::Gpu {
+                                #[cfg(feature = "cuda")]
+                                {
+                                    let target_stream = remote_stream.or(self.internal_cuda_stream);
+                                    let wait_res = match target_stream {
+                                        Some(sid) => self.stream_wait_fences(sid, &remote_fences),
+                                        None => Ok(()),
+                                    };
+                                    let copy_launched = match (wait_res, target_stream) {
+                                        (Err(e), _) => Some(Err(e)),
+                                        (Ok(()), Some(stream_id)) => {
+                                            let ev_res = self.pop_or_create_cuda_event();
+                                            Some(ev_res.and_then(|mut event| {
+                                                let Some(mut rec) =
+                                                    self.cuda_streams.remove(&stream_id)
+                                                else {
+                                                    self.free_cuda_events.push(event);
+                                                    return Err(CacheError::InvalidArgument {
+                                                        detail: format!(
+                                                            "unregistered CUDA StreamId({})",
+                                                            stream_id.0
+                                                        ),
+                                                    });
+                                                };
+                                                let (instance, shares) =
+                                                    self.caps.instance_and_shares();
+                                                let copy_res = match &mut self.engine {
+                                                    EngineInner::Cuda(eng) => eng
+                                                        .copy_into_mut_device(
+                                                            instance,
+                                                            shares,
+                                                            frame,
+                                                            entry.frame,
+                                                            &mut rec.stream,
+                                                            rec.timeline,
+                                                        ),
+                                                    EngineInner::Cpu(_) => {
+                                                        Err(CoreError::UnsupportedTier)
+                                                    }
+                                                };
+                                                let copy_ticket = match copy_res {
+                                                    Ok((t, _)) => t,
+                                                    Err(e) => {
+                                                        self.cuda_streams.insert(stream_id, rec);
+                                                        self.free_cuda_events.push(event);
+                                                        return Err(CacheError::from_core(
+                                                            e,
+                                                            "copy_into_mut_device(remote->gpu)",
+                                                        ));
+                                                    }
+                                                };
+                                                let fence_res = match &mut self.engine {
+                                                    EngineInner::Cuda(eng) => eng
+                                                        .record_caller_stream_fence(
+                                                            &mut rec.stream,
+                                                            rec.timeline,
+                                                            &mut event,
+                                                            instance,
+                                                        ),
+                                                    EngineInner::Cpu(_) => {
+                                                        Err(CoreError::UnsupportedTier)
+                                                    }
+                                                };
+                                                let timeline = rec.timeline;
+                                                self.cuda_streams.insert(stream_id, rec);
+                                                let event_ticket = match fence_res {
+                                                    Ok(t) => t,
+                                                    Err(e) => {
+                                                        self.free_cuda_events.push(event);
+                                                        let _ = with_engine_mut!(
+                                                            &mut self.engine,
+                                                            |eng| {
+                                                                eng.abort_sealing(
+                                                                    entry.frame,
+                                                                    copy_ticket,
+                                                                )
+                                                            }
+                                                        );
+                                                        return Err(CacheError::from_core(
+                                                            e,
+                                                            "record_caller_stream_fence(remote->gpu)",
+                                                        ));
+                                                    }
+                                                };
+                                                let fid = self.next_fence_id;
+                                                self.next_fence_id =
+                                                    self.next_fence_id.saturating_add(1);
+                                                let raw = std::num::NonZeroUsize::new(
+                                                    event.raw_handle(),
+                                                );
+                                                let fence = EventFence::new(self.cache_id, fid, raw);
+                                                if let Ok(mut g) = entry.readiness.lock() {
+                                                    *g = Readiness::GpuInFlight(fence.clone());
+                                                }
+                                                entry.kind = TransientKind::CudaDevice {
+                                                    src_frame: frame,
+                                                    stream_id,
+                                                    timeline,
+                                                    ticket: event_ticket,
+                                                    event,
+                                                    fence: Some(fence.0),
+                                                };
+                                                Ok(())
+                                            }))
+                                        }
+                                        (Ok(()), None) => None,
+                                    };
+                                    // Unlink the temporary pulled frame ONLY when it did not
+                                    // replace a pre-existing cached replica; Observed Reclamation
+                                    // keeps it alive until `copy_into_mut_device`'s read ticket retires.
+                                    if !had_preexisting {
+                                        let _ = with_engine_mut!(&mut self.engine, |eng| {
+                                            eng.evict(frame)
+                                        });
+                                    }
+                                    match copy_launched {
+                                        Some(Ok(())) => {
+                                            self.pending_transients.insert(tid, entry);
+                                        }
+                                        Some(Err(err)) => {
+                                            entry.failed_error = Some(err);
+                                            if let Ok(mut g) = entry.readiness.lock() {
+                                                *g = Readiness::Failed;
+                                            }
+                                            self.event_ring.push(CacheEvent::TransferCompleted {
+                                                id: tid,
+                                                arena,
+                                                key: None,
+                                                dst_tier: entry.tier,
+                                                ok: false,
+                                            });
+                                            entry.kind = TransientKind::ImmediateReady;
+                                            self.pending_transients.insert(tid, entry);
+                                        }
+                                        None => {
+                                            entry.failed_error = Some(CacheError::Unsupported {
+                                                detail: "GPU remote transient pull requires CUDA device config".to_owned(),
+                                            });
+                                            if let Ok(mut g) = entry.readiness.lock() {
+                                                *g = Readiness::Failed;
+                                            }
+                                            self.event_ring.push(CacheEvent::TransferCompleted {
+                                                id: tid,
+                                                arena,
+                                                key: None,
+                                                dst_tier: entry.tier,
+                                                ok: false,
+                                            });
+                                            entry.kind = TransientKind::ImmediateReady;
+                                            self.pending_transients.insert(tid, entry);
+                                        }
+                                    }
+                                }
+                                #[cfg(not(feature = "cuda"))]
+                                {
+                                    if !had_preexisting {
+                                        let _ = with_engine_mut!(&mut self.engine, |eng| {
+                                            eng.evict(frame)
+                                        });
+                                    }
+                                    entry.failed_error = Some(CacheError::Unsupported {
+                                        detail:
+                                            "GPU remote transient pull requires the `cuda` feature"
+                                                .to_owned(),
+                                    });
+                                    if let Ok(mut g) = entry.readiness.lock() {
+                                        *g = Readiness::Failed;
+                                    }
+                                    self.event_ring.push(CacheEvent::TransferCompleted {
+                                        id: tid,
+                                        arena,
+                                        key: None,
+                                        dst_tier: entry.tier,
+                                        ok: false,
+                                    });
+                                    entry.kind = TransientKind::ImmediateReady;
+                                    self.pending_transients.insert(tid, entry);
+                                }
+                            } else {
+                                if !had_preexisting {
+                                    let _ =
+                                        with_engine_mut!(&mut self.engine, |eng| eng.evict(frame));
+                                }
+                                if let Ok(mut g) = entry.readiness.lock() {
+                                    *g = Readiness::Failed;
+                                }
+                                self.event_ring.push(CacheEvent::TransferCompleted {
+                                    id: tid,
+                                    arena,
+                                    key: None,
+                                    dst_tier: entry.tier,
+                                    ok: false,
+                                });
+                                entry.kind = TransientKind::ImmediateReady;
+                                self.pending_transients.insert(tid, entry);
+                            }
+                        }
+                        FetchOutcome::Miss => {
+                            entry.failed_error = Some(CacheError::NotFound { arena, key });
+                            if let Ok(mut g) = entry.readiness.lock() {
+                                *g = Readiness::Failed;
+                            }
+                            self.event_ring.push(CacheEvent::TransferCompleted {
+                                id: tid,
+                                arena,
+                                key: None,
+                                dst_tier: entry.tier,
+                                ok: false,
+                            });
+                            if !entry.freed {
+                                entry.kind = TransientKind::ImmediateReady;
+                                self.pending_transients.insert(tid, entry);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Create a fresh independent consumer cursor positioned at the current head of the event ring.
+    pub fn event_cursor(&self) -> EventCursor {
+        self.event_ring.cursor()
+    }
+
+    /// Non-destructively read events emitted since `cursor`, advancing `cursor` in place.
+    pub fn read_events(
+        &self,
+        cursor: &mut EventCursor,
+        out: &mut Vec<CacheEvent>,
+    ) -> EventReadResult {
+        self.event_ring.read(cursor, out)
+    }
+
+    /// Full deterministic key + pinned-state snapshot for lag recovery (zero `FrameId` exposure).
+    pub fn snapshot_resident(&self, arena: ArenaId, tier: TierKind, out: &mut Vec<ResidentEntry>) {
+        let Some((_, first, count)) = self.arenas.get(&arena).and_then(|a| a.tier_range(tier))
+        else {
+            return;
+        };
+        with_engine!(&self.engine, |eng| {
+            let core = eng.core();
+            for offset in 0..count {
+                let frame = FrameId(first + offset);
+                if let Some(meta) = core.frame_meta(frame)
+                    && meta.state == STATE_PUBLISHED
+                    && let Some(key) = core.frame_bound_key(frame)
+                {
+                    let pinned = meta.active_local_reads > 0
+                        || meta.active_fenced_leases > 0
+                        || self.active_frame_leases.contains_key(&frame.0);
+                    out.push(ResidentEntry { key, pinned });
+                }
+            }
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. Introspection & Single-Arena View
+    // -------------------------------------------------------------------------
+
+    #[inline]
+    pub fn node_id(&self) -> u64 {
+        self.node_id
+    }
+
+    /// Instantaneous per-`(arena, tier)` occupancy statistics.
+    pub fn tier_stats(&self, arena: ArenaId, tier: TierKind) -> Option<TierStats> {
+        let rec = self.arenas.get(&arena)?;
+        let (_, first, count) = rec.tier_range(tier)?;
+        let mut stats = TierStats {
+            total_blocks: count,
+            reserved_prefix_blocks: 0,
+            block_size: rec.block_size,
+            ..TierStats::default()
+        };
+        let queued_free_mut: BTreeMap<u32, bool> = self
+            .return_queue
+            .lock()
+            .map(|ops| {
+                let mut m = BTreeMap::new();
+                for op in ops.iter() {
+                    if let ReturnOp::FreeMut { frame, drop_stream } = *op {
+                        let fenced =
+                            drop_stream.is_some() || self.has_unretired_virtual_watermarks(frame);
+                        m.insert(frame.0, fenced);
+                    }
+                }
+                m
+            })
+            .unwrap_or_default();
+        with_engine!(&self.engine, |eng| {
+            let core = eng.core();
+            for offset in 0..count {
+                let frame = FrameId(first + offset);
+                if let Some(meta) = core.frame_meta(frame) {
+                    if (meta.flags & FLAG_RESERVED) != 0 {
+                        stats.reserved_prefix_blocks += 1;
+                        continue;
+                    }
+                    let deferred_virtual_free = self.pending_virtual_frees.contains(&frame);
+                    let cancelled_virtual = self
+                        .pending_host_freezes
+                        .iter()
+                        .any(|p| p.cancelled && p.reservation.frame() == frame);
+                    match meta.state {
+                        STATE_EMPTY => stats.free_blocks += 1,
+                        STATE_MUTABLE if deferred_virtual_free => stats.draining_blocks += 1,
+                        STATE_MUTABLE => match queued_free_mut.get(&frame.0).copied() {
+                            Some(true) => stats.draining_blocks += 1,
+                            Some(false) => stats.free_blocks += 1,
+                            None => stats.mutable_blocks += 1,
+                        },
+                        STATE_SEALING if cancelled_virtual => stats.draining_blocks += 1,
+                        STATE_SEALING => stats.sealing_blocks += 1,
+                        STATE_PUBLISHED => stats.published_blocks += 1,
+                        STATE_DRAINING => stats.draining_blocks += 1,
+                        _ => {}
+                    }
+                    if meta.active_local_reads > 0
+                        || meta.active_fenced_leases > 0
+                        || self.active_frame_leases.contains_key(&frame.0)
+                        || self.deferred_pin_leases.contains_key(&frame.0)
+                    {
+                        stats.pinned_blocks += 1;
+                    }
+                }
+            }
+        });
+        Some(stats)
+    }
+
+    /// Returns registered `(ArenaId, TierKind)` pairs configured on this cache.
+    pub fn configured_arena_tiers(&self) -> Vec<(ArenaId, TierKind)> {
+        let mut out = Vec::new();
+        for rec in self.arenas.values() {
+            if rec.gpu_tier.is_some() {
+                out.push((rec.id, TierKind::Gpu));
+            }
+            if rec.dram_tier.is_some() {
+                out.push((rec.id, TierKind::Dram));
+            }
+            if rec.nvme_tier.is_some() {
+                out.push((rec.id, TierKind::Nvme));
+            }
         }
         out
     }
 
-    /// Publish a slot after an external device producer has completed its write.
-    pub fn put_gpu_external(
-        &mut self,
-        key: ObjectKey,
-        stream: &mut RT::Stream,
-        slot: &mut RT::Slot,
-    ) -> Result<VersionId, CacheError> {
-        RT::mark_external_write(slot)?;
-        self.put_gpu(key, stream, slot)
+    /// Returns the arena's Host DRAM slab descriptor, if configured.
+    pub fn host_slab_region(&self, arena: ArenaId) -> Option<HostSlabRegion> {
+        let rec = self.arenas.get(&arena)?;
+        rec.dram_tier?;
+        with_engine!(&self.engine, |eng| {
+            let host = eng.host_for_arena(arena)?;
+            let slice = host.frame_slice(host.first_frame());
+            let base_addr = HostAddr::new(slice.addr())?;
+            let byte_len = rec.block_size.checked_mul(rec.dram_num_blocks as usize)?;
+            Some(HostSlabRegion {
+                arena,
+                base_addr,
+                byte_len,
+                block_size: rec.block_size,
+                num_blocks: rec.dram_num_blocks,
+            })
+        })
     }
 
-    // =========================================================================
-    // Internal Helpers (Verified Enforcement + Multi-Tier Routing)
-    // =========================================================================
-
-    pub(crate) fn read_host_frame_raw(
-        &mut self,
-        frame: FrameId,
-        dst: &mut [u8],
-    ) -> Result<VersionId, CacheError> {
-        self.engine
-            .read_host_frame(
-                Tracked(self.caps.instance.borrow()),
-                Tracked(self.caps.shares.borrow_mut()),
-                frame,
-                dst,
-            )
-            .map_err(CacheError::Core)
-    }
-
-    pub(crate) fn release_local_lease_raw(
-        &mut self,
-        handle: ReadLeaseHandle,
-        cap: Tracked<ShareCap>,
-        ticket: Ticket,
-    ) -> Result<(), CacheError> {
-        self.engine
-            .release_lease(Tracked(self.caps.instance.borrow()), handle, cap, ticket)
-            .map_err(CacheError::Core)
-    }
-
-    fn tier_id_for(&self, kind: TierKind) -> Option<TierId> {
-        match kind {
-            TierKind::GpuVram => self.engine.device_tier(),
-            TierKind::HostDram => Some(self.engine.host_tier()),
-            TierKind::LocalNvme => self.engine.nvme_tier(),
-            _ => None,
+    /// Returns whether `(arena, tier)` has an active RDMA MemoryRegion registered on the hub.
+    pub fn tier_rdma_capable(&self, arena: ArenaId, tier: TierKind) -> bool {
+        #[cfg(feature = "rdma")]
+        if self.rdma_hub.is_some()
+            && let Some(rec) = self.arenas.get(&arena)
+        {
+            return match tier {
+                TierKind::Gpu => rec.gpu_rdma_capable && rec.gpu_tier.is_some(),
+                TierKind::Dram => rec.dram_rdma_capable && rec.dram_tier.is_some(),
+                TierKind::Nvme => false,
+            };
         }
+        let _ = (arena, tier);
+        false
     }
 
-    #[inline]
-    fn tier_slot(kind: TierKind) -> Option<usize> {
-        match kind {
-            TierKind::GpuVram => Some(0),
-            TierKind::HostDram => Some(1),
-            TierKind::LocalNvme => Some(2),
-            _ => None,
+    /// Returns `true` if `(arena, tier)` currently has hardware-in-flight `Sealing` work,
+    /// deferred virtual frees, queued handle drops, or unpinned `Draining` frames (waiting
+    /// only on hardware fence retirement or remote lease revocation) that `poll()` can advance.
+    ///
+    /// Returns `false` for `Draining` frames that remain locally pinned by live `BlockRef`s so
+    /// polling loops never spin indefinitely waiting on caller-held pins.
+    pub fn has_reclaimable_in_flight(&self, arena: ArenaId, tier: TierKind) -> bool {
+        if self.return_queue.lock().is_ok_and(|ops| !ops.is_empty()) {
+            return true;
         }
-    }
-
-    #[inline]
-    pub(crate) fn index_insert(&mut self, kind: TierKind, key: ObjectKey, frame: FrameId) {
-        if let Some(slot) = Self::tier_slot(kind) {
-            self.local_index.entry(key.0).or_insert([None; 3])[slot] = Some(frame);
-        }
-    }
-
-    #[inline]
-    pub(crate) fn index_remove(&mut self, kind: TierKind, key: ObjectKey, frame: FrameId) {
-        if let Some(slot) = Self::tier_slot(kind) {
-            if let Some(entry) = self.local_index.get_mut(&key.0) {
-                if entry[slot] == Some(frame) {
-                    entry[slot] = None;
-                    if entry.iter().all(Option::is_none) {
-                        self.local_index.remove(&key.0);
-                    }
-                }
-            }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn frame_matches_key_tier(&self, key: ObjectKey, frame: FrameId, tier: TierId) -> bool {
-        self.engine.core().frame_state(frame) == Some(STATE_PUBLISHED)
-            && self.engine.core().frame_tier(frame) == Some(tier)
-            && self.engine.core().frame_bound_key(frame) == Some(key)
-    }
-
-    /// O(1) shadow catalog lookup validated against `CacheCore::frames` ground truth.
-    #[inline]
-    pub(crate) fn lookup_tier_fast(&self, key: ObjectKey, kind: TierKind, tier: TierId) -> Option<FrameId> {
-        let slot = Self::tier_slot(kind)?;
-        let frame = self.local_index.get(&key.0)?[slot]?;
-        if self.frame_matches_key_tier(key, frame, tier) {
-            Some(frame)
-        } else {
-            None
-        }
-    }
-
-    #[cfg(feature = "nvme")]
-    pub(crate) fn warm_host_from_nvme(&mut self, key: ObjectKey) -> Result<Option<FrameId>, CacheError> {
-        self.wait_pending_spill_for_key(key)?;
-        let Some(nvme_frame) = self.engine
-            .nvme_tier()
-            .and_then(|tier| self.lookup_tier_fast(key, TierKind::LocalNvme, tier))
+        let Some((_, first, count)) = self.arenas.get(&arena).and_then(|a| a.tier_range(tier))
         else {
-            return Ok(None);
+            return false;
         };
-        self.ensure_tier_space(TierKind::HostDram)?;
-        let _ = self.submit_staged_nvme();
-        let dram_frame = self.engine.warm_host_from_nvme_sync(
-            Tracked(self.caps.instance.borrow()),
-            Tracked(self.caps.shares.borrow_mut()),
-            key,
-        )?;
-        self.index_insert(TierKind::HostDram, key, dram_frame);
-        self.policy.eviction.on_access(TierKind::LocalNvme, key, nvme_frame);
-        self.policy.eviction.on_insert(TierKind::HostDram, key, dram_frame);
-        Ok(Some(dram_frame))
-    }
-
-    #[cfg(not(feature = "nvme"))]
-    pub(crate) fn warm_host_from_nvme(&mut self, _key: ObjectKey) -> Result<Option<FrameId>, CacheError> {
-        Ok(None)
-    }
-
-    /// Stage one NVMe -> DRAM copy hop for the next submission.
-    #[cfg(feature = "nvme")]
-    fn stage_nvme_to_dram_one(&mut self, nvme_frame: FrameId) -> Result<(FrameId, Ticket), CoreError> {
-        self.engine.stage_nvme_to_dram(
-            Tracked(self.caps.instance.borrow()),
-            Tracked(self.caps.shares.borrow_mut()),
-            nvme_frame,
-        )
-    }
-
-    /// Stage one DRAM -> NVMe copy hop for the next submission.
-    #[cfg(feature = "nvme")]
-    fn stage_dram_to_nvme_one(&mut self, dram_frame: FrameId) -> Result<(FrameId, Ticket), CoreError> {
-        self.engine.stage_dram_to_nvme(
-            Tracked(self.caps.instance.borrow()),
-            Tracked(self.caps.shares.borrow_mut()),
-            dram_frame,
-        )
-    }
-
-    #[cfg(feature = "nvme")]
-    fn submit_staged_nvme(&mut self) -> Result<usize, CoreError> {
-        let mut total = 0;
-        while self.engine.nvme().is_some_and(|nvme| nvme.staged_len() > 0) {
-            let n = self.engine.submit_staged_nvme()?;
-            if n == 0 {
-                break;
-            }
-            total += n;
-        }
-        Ok(total)
-    }
-
-    /// Reclaim 1st-hit transient NVMe DRAM frames immediately after DMA sync & lease release
-    /// (zero NVMe write amplification because the NVMe replica already exists).
-    #[cfg(feature = "nvme")]
-    fn reclaim_transient_nvme_frames(&mut self, frames: Vec<(ObjectKey, FrameId)>) {
-        if frames.is_empty() {
-            return;
-        }
-        let host_tier = self.engine.host_tier();
-        let Some(nvme_tier) = self.engine.nvme_tier() else {
-            return;
-        };
-        let mut evicted_any = false;
-        for (key, df) in frames {
-            if !self.frame_matches_key_tier(key, df, host_tier) {
-                continue;
-            }
-            if self.lookup_tier_fast(key, TierKind::LocalNvme, nvme_tier).is_none() {
-                continue;
-            }
-            let meta = &self.engine.core().frame_meta(df).unwrap();
-            if meta.active_local_reads > 0 || meta.active_fenced_leases > 0 {
-                // Frame is actively leased by an overlapping pipelined chunk or remote peer;
-                // leave it untouched at the cold tail of DRAM LRU.
-                continue;
-            }
-            let _ = self.engine.drain_and_evict_frame_across_peers(
-                df,
-                self.cooperative_revoke_spin_budget,
-                Tracked(self.caps.instance.borrow()),
-            );
-            self.index_remove(TierKind::HostDram, key, df);
-            self.policy.eviction.on_remove(TierKind::HostDram, key, df);
-            evicted_any = true;
-        }
-        if evicted_any {
-            let _ = self.engine.reclaim_draining(host_tier, 128);
-        }
-    }
-
-    fn serve_tier_pair(&self) -> (TierId, Option<TierId>) {
-        let host_tier = self.engine.host_tier();
-        match self.engine.device_tier() {
-            Some(gpu_tier) => (gpu_tier, Some(host_tier)),
-            None => (host_tier, None),
-        }
-    }
-
-    fn ensure_replenish_tokens(&mut self, min_count: usize) {
-        while self.rdma_replenish_tokens.len() < min_count {
-            self.rdma_replenish_tokens.push(self.caps.mint_rdma());
-        }
-    }
-
-    /// Batched `io_uring` NVMe -> DRAM warm for a chunk's NVMe candidates.
-    ///
-    /// Stages up to `qd` reads via `stage_nvme_to_dram_one` and calls `submit_staged_nvme`
-    /// ONCE per wave, polling peers non-blockingly while waiting for completions.
-    /// Returns `(warmed_tags, transient_frames)` where `transient_frames` are 1st-hit NVMe
-    /// keys that did not pass the 2-hit promotion gate and should be reclaimed immediately
-    /// after chunk DMA sync.
-    #[cfg(feature = "nvme")]
-    fn warm_nvme_keys_parallel(
-        &mut self,
-        candidates: &[(usize, ObjectKey, FrameId)],
-        max_qd: usize,
-    ) -> (Vec<usize>, Vec<(ObjectKey, FrameId)>) {
-        let mut warmed = Vec::with_capacity(candidates.len());
-        let mut transient_frames: Vec<(ObjectKey, FrameId)> = Vec::new();
-        if candidates.is_empty() {
-            return (warmed, transient_frames);
-        }
-        let host_tier = self.engine.host_tier();
-        let dram_cap = (self.engine.host().num_frames() as usize).max(1);
-        let mut cidx = 0usize;
-        while cidx < candidates.len() {
-            let free_leases = self.engine.core().free_lease_count();
-            let lease_budget = if free_leases > 8 {
-                free_leases - 4
-            } else {
-                free_leases.max(1)
-            };
-            let qd = max_qd.min(lease_budget).min(dram_cap).max(1);
-            let mut in_flight: Vec<(usize, ObjectKey, FrameId, FrameId, Ticket)> =
-                Vec::with_capacity(qd.min(candidates.len() - cidx));
-            let mut submitted_end = cidx;
-
-            while submitted_end < candidates.len() && in_flight.len() < qd {
-                let (tag, k, nf) = candidates[submitted_end];
-                if self.lookup_tier_fast(k, TierKind::HostDram, host_tier).is_some() {
-                    warmed.push(tag);
-                    submitted_end += 1;
-                    continue;
-                }
-                if self.ensure_tier_space(TierKind::HostDram).is_err() {
-                    break;
-                }
-                match self.stage_nvme_to_dram_one(nf) {
-                    Ok((df, ticket)) => {
-                        in_flight.push((tag, k, nf, df, ticket));
-                        submitted_end += 1;
-                    }
-                    Err(_) => {
-                        if !in_flight.is_empty() {
-                            // Ring or lease window is currently saturated: submit & reap
-                            // this wave first and retry this candidate on the next wave.
-                            break;
-                        }
-                        let _ = self.submit_staged_nvme();
-                        if let Ok(df) = self.engine.warm_host_from_nvme_sync(
-                            Tracked(self.caps.instance.borrow()),
-                            Tracked(self.caps.shares.borrow_mut()),
-                            k,
-                        ) {
-                            self.index_insert(TierKind::HostDram, k, df);
-                            self.policy.eviction.on_access(TierKind::LocalNvme, k, nf);
-                            let promote = self.nvme_promo_filter.record_hit_and_should_promote(k);
-                            self.policy.eviction.on_insert(TierKind::HostDram, k, df);
-                            if !promote {
-                                transient_frames.push((k, df));
-                            }
-                            warmed.push(tag);
-                        }
-                        submitted_end += 1;
-                    }
-                }
-            }
-
-            // Single batched io_uring_enter for the entire wave.
-            let _ = self.submit_staged_nvme();
-
-            for (tag, k, nf, df, ticket) in in_flight {
-                while !self.engine.core().is_ticket_retired(ticket) {
-                    let _ = self.poll_peers_nonblocking_inner(false);
-                    let _ = self
-                        .engine
-                        .poll_nvme_completions(Tracked(self.caps.instance.borrow()), 64);
-                    if self.engine.core().is_ticket_retired(ticket) {
-                        break;
-                    }
-                    let _ = self.submit_staged_nvme();
-                    let _ = self
-                        .engine
-                        .wait_nvme_completion(Tracked(self.caps.instance.borrow()));
-                }
-                if self.frame_matches_key_tier(k, df, host_tier) {
-                    self.index_insert(TierKind::HostDram, k, df);
-                    self.policy.eviction.on_access(TierKind::LocalNvme, k, nf);
-                    let promote = self.nvme_promo_filter.record_hit_and_should_promote(k);
-                    // Insert at MRU during Phase 1 so subsequent waves of the same chunk
-                    // cannot self-evict wave 1; transient frames are immediately reclaimed
-                    // after Phase 3 sync & lease release.
-                    self.policy.eviction.on_insert(TierKind::HostDram, k, df);
-                    if !promote {
-                        transient_frames.push((k, df));
-                    }
-                    warmed.push(tag);
-                } else if let Some((actual_df, _)) = self.engine.lookup_tier(k, host_tier) {
-                    self.index_insert(TierKind::HostDram, k, actual_df);
-                    self.policy.eviction.on_access(TierKind::LocalNvme, k, nf);
-                    let promote = self.nvme_promo_filter.record_hit_and_should_promote(k);
-                    self.policy.eviction.on_insert(TierKind::HostDram, k, actual_df);
-                    if !promote {
-                        transient_frames.push((k, actual_df));
-                    }
-                    warmed.push(tag);
-                }
-            }
-
-            if submitted_end == cidx {
-                break;
-            }
-            cidx = submitted_end;
-        }
-        (warmed, transient_frames)
-    }
-
-    /// Reap completed donor NVMe warms and return their requests to admission.
-    #[cfg(feature = "nvme")]
-    fn reap_completed_peer_nvme_fetches(&mut self) -> usize {
-        if self.pending_peer_nvme_fetches.is_empty() {
-            return 0;
-        }
-        let _ = self
-            .engine
-            .poll_nvme_completions(Tracked(self.caps.instance.borrow()), 64);
-        let host_tier = self.engine.host_tier();
-        let mut reaped = 0usize;
-        let mut idx = 0usize;
-        while idx < self.pending_peer_nvme_fetches.len() {
-            if self
-                .engine.core()
-                .is_ticket_retired(self.pending_peer_nvme_fetches[idx].ticket)
-            {
-                let f = self.pending_peer_nvme_fetches.swap_remove(idx);
-                if self.frame_matches_key_tier(f.key, f.dram_frame, host_tier) {
-                    self.index_insert(TierKind::HostDram, f.key, f.dram_frame);
-                    self.policy
-                        .eviction
-                        .on_access(TierKind::LocalNvme, f.key, f.nvme_frame);
-                    // Insert at MRU (not cold tail) so subsequent `ensure_tier_space(HostDram)`
-                    // in Phase 3 does not immediately evict or revoke the freshly granted peer
-                    // NVMe frame before the requester finishes its RDMA READ. Because `f.key`
-                    // already has its NVMe replica, later eviction drops DRAM with 0 NVMe writes.
-                    self.policy
-                        .eviction
-                        .on_insert(TierKind::HostDram, f.key, f.dram_frame);
-                }
-                if f.peer_idx < self.engine.peer_count() {
-                    self.deferred_peer_fetches.push((f.peer_idx, f.req_id, f.key));
-                }
-                reaped += 1;
-            } else {
-                idx += 1;
-            }
-        }
-        reaped
-    }
-
-    fn lookup_peer_serve_frame(&self, key: ObjectKey) -> Option<FrameId> {
-        let (primary, fallback) = self.serve_tier_pair();
-        self.engine
-            .lookup_tier(key, primary)
-            .or_else(|| fallback.and_then(|tier| self.engine.lookup_tier(key, tier)))
-            .map(|(frame, _)| frame)
-    }
-
-    /// Admit ready GPU/DRAM hits within each peer's bind budget. Hold NVMe-only
-    /// hits for their warm and reject requests with no local replica.
-    fn admit_inbound_peer_fetches(
-        &mut self,
-        #[cfg(feature = "nvme")] can_stage_nvme: bool,
-        #[cfg(feature = "nvme")] warming: &BTreeMap<[u64; 4], (FrameId, FrameId, Ticket)>,
-        #[cfg(feature = "nvme")] nvme_to_stage: &mut Vec<(usize, u64, ObjectKey)>,
-    ) -> Result<bool, CoreError> {
-        let num_peers = self.engine.peer_count();
-        #[cfg(feature = "nvme")]
-        let nvme_tier = self.engine.nvme_tier();
-        let mut posted = false;
-        let mut first_error = None;
-
-        // Retry deferred requests before considering new arrivals.
-        let mut per_peer = vec![Vec::new(); num_peers];
-        for (peer_idx, req_id, key) in core::mem::take(&mut self.deferred_peer_fetches) {
-            if let Some(inbound) = per_peer.get_mut(peer_idx) {
-                inbound.push((req_id, key));
-            }
-        }
-        #[cfg(feature = "nvme")]
-        if can_stage_nvme {
-            for (peer_idx, req_id, key) in core::mem::take(&mut self.deferred_peer_nvme_fetches) {
-                if let Some(inbound) = per_peer.get_mut(peer_idx) {
-                    inbound.push((req_id, key));
-                }
-            }
-        }
-
-        for (peer_idx, mut inbound) in per_peer.into_iter().enumerate() {
-            inbound.extend(self.engine.take_inbound_fetches(peer_idx)?);
-            if inbound.is_empty() {
-                continue;
-            }
-            let mut bind_budget = self.engine.peer_bind_budget(peer_idx)?;
-            for (req_id, key) in inbound {
-                let request = (peer_idx, req_id, key);
-                if let Some(frame) = self.lookup_peer_serve_frame(key) {
-                    if admit_within_bind_budget(&mut bind_budget) {
-                        match self.engine.grant_fetch_from_frame(
-                            peer_idx,
-                            req_id,
-                            key,
-                            frame,
-                            Tracked(self.caps.shares.borrow_mut()),
-                            Tracked(self.caps.instance.borrow()),
-                        ) {
-                            Ok(()) => {
-                                posted = true;
-                                continue;
-                            }
-                            Err(CoreError::CapacityExhausted | CoreError::StaleReplica | CoreError::WouldConflict) => {}
-                            Err(e) => {
-                                first_error.get_or_insert(e);
-                            }
-                        }
-                    }
-                    self.deferred_peer_fetches.push(request);
-                    continue;
-                }
-                #[cfg(feature = "nvme")]
-                if let Some(&(nvme_frame, dram_frame, ticket)) = warming.get(&key.0) {
-                    self.pending_peer_nvme_fetches.push(PendingPeerNvmeFetch {
-                        peer_idx,
-                        req_id,
-                        key,
-                        nvme_frame,
-                        dram_frame,
-                        ticket,
-                    });
-                    continue;
-                }
-                #[cfg(feature = "nvme")]
-                if nvme_tier.is_some_and(|tier| {
-                    self.lookup_tier_fast(key, TierKind::LocalNvme, tier).is_some()
-                }) {
-                    if can_stage_nvme {
-                        nvme_to_stage.push(request);
-                        continue;
-                    }
-                    if self.deferred_peer_nvme_fetches.len() < DEFERRED_PEER_NVME_CAP {
-                        self.deferred_peer_nvme_fetches.push(request);
-                        continue;
-                    }
-                }
-                if let Err(e) = self.engine.reject_fetch_request(
-                    peer_idx,
-                    req_id,
-                    Tracked(self.caps.instance.borrow()),
-                ) {
-                    first_error.get_or_insert(e);
-                }
-            }
-        }
-
-        first_error.map_or(Ok(posted), Err)
-    }
-
-    /// Stage NVMe reads after ready grants have had a chance to complete.
-    #[cfg(feature = "nvme")]
-    fn stage_inbound_peer_nvme_fetches(
-        &mut self,
-        nvme_tier: TierId,
-        nvme_to_stage: Vec<(usize, u64, ObjectKey)>,
-        mut warming: BTreeMap<[u64; 4], (FrameId, FrameId, Ticket)>,
-    ) {
-        let mut staged_any = false;
-        for request @ (peer_idx, req_id, key) in nvme_to_stage {
-            if self.lookup_peer_serve_frame(key).is_some() {
-                self.deferred_peer_fetches.push(request);
-                continue;
-            }
-            if let Some(&(nvme_frame, dram_frame, ticket)) = warming.get(&key.0) {
-                self.pending_peer_nvme_fetches.push(PendingPeerNvmeFetch {
-                    peer_idx,
-                    req_id,
-                    key,
-                    nvme_frame,
-                    dram_frame,
-                    ticket,
-                });
-                continue;
-            }
-            if self.lookup_tier_fast(key, TierKind::LocalNvme, nvme_tier).is_some() {
-                if self.pending_peer_nvme_fetches.len() < PEER_NVME_WARM_CAP
-                    && self.engine.core().free_lease_count() >= 8
-                    && self.ensure_tier_space(TierKind::HostDram).is_ok()
-                    && let Some(nvme_frame) = self.lookup_tier_fast(key, TierKind::LocalNvme, nvme_tier)
-                    && let Ok((dram_frame, ticket)) = self.stage_nvme_to_dram_one(nvme_frame)
-                {
-                    warming.insert(key.0, (nvme_frame, dram_frame, ticket));
-                    self.pending_peer_nvme_fetches.push(PendingPeerNvmeFetch {
-                        peer_idx,
-                        req_id,
-                        key,
-                        nvme_frame,
-                        dram_frame,
-                        ticket,
-                    });
-                    staged_any = true;
-                    continue;
-                }
-                if self.deferred_peer_nvme_fetches.len() < DEFERRED_PEER_NVME_CAP {
-                    self.deferred_peer_nvme_fetches.push(request);
-                    continue;
-                }
-            }
-            self.deferred_peer_fetches.push(request);
-        }
-
-        if staged_any {
-            let _ = self.submit_staged_nvme();
-        }
-    }
-
-    fn pump_peers(&mut self) -> Result<PeerProgress, CacheError> {
-        self.engine
-            .pump_all_peers_nonblocking(
-                self.pd,
-                &mut self.rdma_replenish_tokens,
-                Tracked(self.caps.instance.borrow()),
-            )
-            .map_err(CacheError::Core)
-    }
-
-    fn poll_peers_nonblocking(&mut self) -> Result<PeerProgress, CacheError> {
-        self.poll_peers_nonblocking_inner(true)
-    }
-
-    pub(crate) fn poll_peers_nonblocking_inner(
-        &mut self,
-        _allow_nvme_warm: bool,
-    ) -> Result<PeerProgress, CacheError> {
-        if self.peer_metas.is_empty() {
-            return Ok(PeerProgress::empty());
-        }
-
-        // Reap completed warms and bring the CQ and incoming requests up to date.
-        #[cfg(feature = "nvme")]
-        self.reap_completed_peer_nvme_fetches();
-        self.ensure_replenish_tokens(4);
-        let mut progress = self.pump_peers()?;
-
-        // Admit ready requests. A follow-up pump can finish their binds and
-        // buffers any new arrivals for the next admission pass.
-        #[cfg(feature = "nvme")]
-        let nvme_tier = self
-            .engine
-            .nvme_tier()
-            .filter(|_| _allow_nvme_warm && !self.in_peer_nvme_warm);
-        #[cfg(feature = "nvme")]
-        let warming: BTreeMap<[u64; 4], (FrameId, FrameId, Ticket)> = self
-            .pending_peer_nvme_fetches
-            .iter()
-            .map(|f| (f.key.0, (f.nvme_frame, f.dram_frame, f.ticket)))
-            .collect();
-        #[cfg(feature = "nvme")]
-        let mut nvme_to_stage = Vec::new();
-        #[cfg(feature = "nvme")]
-        let admission = self.admit_inbound_peer_fetches(
-            nvme_tier.is_some(),
-            &warming,
-            &mut nvme_to_stage,
-        );
-        #[cfg(not(feature = "nvme"))]
-        let admission = self.admit_inbound_peer_fetches();
-        let admission = admission
-            .map_err(CacheError::Core)
-            .and_then(|posted| {
-                if posted {
-                    progress.accumulate(self.pump_peers()?);
-                }
-                Ok(())
-            });
-        if let Err(e) = admission {
-            #[cfg(feature = "nvme")]
-            self.deferred_peer_fetches.extend(nvme_to_stage);
-            return Err(e);
-        }
-
-        // Make room and stage new warms after admission. Space reclamation
-        // can re-enter peer polling during this phase.
-        #[cfg(feature = "nvme")]
-        if let Some(tier) = nvme_tier {
-            self.in_peer_nvme_warm = true;
-            self.stage_inbound_peer_nvme_fetches(tier, nvme_to_stage, warming);
-            self.in_peer_nvme_warm = false;
-        }
-
-        Ok(progress)
-    }
-
-    fn take_inbound_grant(&mut self, peer_idx: usize, request_id: u64) -> Option<PendingReadGrant> {
-        self.engine.take_inbound_grant(peer_idx, request_id).ok().flatten()
-    }
-
-    fn release_unused_inbound_grant(&mut self, peer_idx: usize, grant: PendingReadGrant) {
-        let _ = self.engine.discard_peer_grant(peer_idx, grant, Tracked(self.caps.instance.borrow()));
-    }
-
-    /// Pipelined multi-window remote RDMA / GPUDirect RDMA batch fetch across a chunk.
-    /// Keeps up to `min(windows_per_peer, max_rd_atomic, 16)` remote fetches in flight
-    /// per peer while driving full-duplex peer serving (including peer NVMe warm-and-serve).
-    #[cfg_attr(not(verus_only), allow(unused_variables, non_shorthand_field_patterns))]
-    fn prefetch_remote_batch_for_gpu(
-        &mut self,
-        candidates: &[(usize, ObjectKey)],
-    ) -> Result<BTreeMap<[u64; 4], (u64, bool)>, CacheError> {
-        enum RemoteState {
-            PendingSend {
-                probe_pos: usize,
-            },
-            AwaitingGrant {
-                probe_pos: usize,
-                peer_idx: usize,
-                req_id: u64,
-                use_gdr: bool,
-                dst_tier: TierId,
-                dst_kind: TierKind,
-                pull_target: PullTarget,
-            },
-            Done,
-        }
-
-        struct RemoteItem {
-            key: ObjectKey,
-            probe_peers: Vec<usize>,
-            retries_remaining: u8,
-            state: RemoteState,
-        }
-
-        let mut resolved: BTreeMap<[u64; 4], (u64, bool)> = BTreeMap::new();
-        if self.peer_metas.is_empty() || candidates.is_empty() {
-            return Ok(resolved);
-        }
-
-        let host_tier = self.engine.host_tier();
-        let gpu_tier = self.engine.device_tier();
-        let dram_cap = (self.engine.host().num_frames() as usize).max(1);
-        let gdr_cap = self
-            .engine
-            .device()
-            .map(|c| (c.device_num_frames() as usize).max(1))
-            .unwrap_or(1);
-
-        let num_peers = self.engine.peer_count();
-        let mut peer_caps = vec![0usize; num_peers];
-        for (pidx, cap) in peer_caps.iter_mut().enumerate() {
-            let win_cap = self.engine.peer_window_capacity(pidx).unwrap_or(0);
-            let rd_cap = self.engine.peer_max_rd_atomic(pidx).unwrap_or(0) as usize;
-            if win_cap > 0 && rd_cap > 0 {
-                let meta = self.peer_metas[pidx];
-                let tier_cap = if gpu_tier.is_some()
-                    && meta.supports_gdr
-                    && self.policy.routing.prefer_gdr(DataDomain::Gpu, &meta)
-                {
-                    gdr_cap
-                } else {
-                    dram_cap
-                };
-                *cap = requester_peer_pipeline_cap(win_cap, rd_cap, tier_cap);
-            }
-        }
-
-        let mut seen = BTreeSet::new();
-        let mut items: Vec<RemoteItem> = Vec::with_capacity(candidates.len());
-        let mut order = core::mem::take(&mut self.probe_buf);
-        let mut active_count = 0usize;
-        for &(_li, key) in candidates {
-            if !seen.insert(key.0) {
-                continue;
-            }
-            self.policy
-                .routing
-                .probe_order(key, &self.peer_metas, &mut order);
-            let mut probe_peers = Vec::with_capacity(order.len());
-            for &peer_idx in &order {
-                if peer_idx >= self.peer_metas.len() {
-                    self.stats.policy_victims_rejected += 1;
-                    continue;
-                }
-                if peer_caps[peer_idx] > 0 {
-                    probe_peers.push(peer_idx);
-                }
-            }
-            let state = if probe_peers.is_empty() {
-                RemoteState::Done
-            } else {
-                active_count += 1;
-                RemoteState::PendingSend { probe_pos: 0 }
-            };
-            items.push(RemoteItem {
-                key,
-                probe_peers,
-                retries_remaining: 1,
-                state,
-            });
-        }
-        self.probe_buf = order;
-
-        if active_count == 0 {
-            return Ok(resolved);
-        }
-
-        let mut in_flight_per_peer = vec![0usize; num_peers];
-        let mut idle_spins = 0u32;
-        let deadline = Instant::now() + Duration::from_secs(5);
-
-        while active_count > 0 {
-            let mut progressed = false;
-
-            // Step A: Issue new FetchRequests up to each peer's window/RDMA-READ cap.
-            for item in &mut items {
-                let probe_pos = match item.state {
-                    RemoteState::PendingSend { probe_pos } => probe_pos,
-                    _ => continue,
-                };
-                if probe_pos >= item.probe_peers.len() {
-                    item.state = RemoteState::Done;
-                    active_count -= 1;
-                    continue;
-                }
-                let peer_idx = item.probe_peers[probe_pos];
-                if in_flight_per_peer[peer_idx] >= peer_caps[peer_idx] {
-                    continue;
-                }
-                let meta = self.peer_metas[peer_idx];
-                let use_gdr = gpu_tier.is_some()
-                    && meta.supports_gdr
-                    && self.policy.routing.prefer_gdr(DataDomain::Gpu, &meta);
-                let (dst_tier, dst_kind, pull_target) = if use_gdr {
-                    (gpu_tier.unwrap(), TierKind::GpuVram, PullTarget::GpuGdr)
-                } else {
-                    (host_tier, TierKind::HostDram, PullTarget::Host)
-                };
-                match self.engine.send_fetch_request_to(
-                    peer_idx,
-                    item.key,
-                    Tracked(self.caps.instance.borrow()),
-                ) {
-                    Ok(req_id) => {
-                        in_flight_per_peer[peer_idx] += 1;
-                        item.state = RemoteState::AwaitingGrant {
-                            probe_pos,
-                            peer_idx,
-                            req_id,
-                            use_gdr,
-                            dst_tier,
-                            dst_kind,
-                            pull_target,
-                        };
-                        progressed = true;
-                    }
-                    Err(_) => {
-                        let next_pos = probe_pos + 1;
-                        if next_pos < item.probe_peers.len() {
-                            item.state = RemoteState::PendingSend {
-                                probe_pos: next_pos,
-                            };
-                        } else {
-                            item.state = RemoteState::Done;
-                            active_count -= 1;
-                        }
-                        progressed = true;
-                    }
-                }
-            }
-
-            // Step B: Drive full-duplex CQ + TCP channel + peer NVMe warm-and-serve.
-            if let Ok(p) = self.poll_peers_nonblocking() {
-                if p.cq_processed > 0 || p.grants_completed > 0 || p.windows_replenished > 0 {
-                    progressed = true;
-                }
-            }
-
-            // Batch granted READs by peer and destination while keeping the other
-            // peers' requests and completions live on their control channels.
-            let mut completed = Vec::new();
-            for peer_idx in 0..num_peers {
-                for gdr in [false, true] {
-                    let candidates: Vec<_> = items
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, item)| {
-                            let RemoteState::AwaitingGrant {
-                                peer_idx: peer,
-                                req_id,
-                                use_gdr,
-                                dst_tier,
-                                dst_kind,
-                                pull_target,
-                                ..
-                            } = item.state else {
-                                return None;
-                            };
-                            (peer == peer_idx
-                                && use_gdr == gdr
-                                && self.engine.has_inbound_grant(peer, req_id))
-                                .then_some((i, req_id, dst_tier, dst_kind, pull_target))
-                        })
-                        .collect();
-                    let Some(&(_, _, dst_tier, dst_kind, pull_target)) = candidates.first() else {
-                        continue;
-                    };
-                    if self.ensure_tier_space(dst_kind).is_err() {
-                        for (i, request_id, _, _, _) in candidates {
-                            if let Some(grant) = self.take_inbound_grant(peer_idx, request_id) {
-                                self.release_unused_inbound_grant(peer_idx, grant);
-                            }
-                            completed.push((i, None, true));
-                        }
-                        continue;
-                    }
-                    let batch_limit = self.engine.core().tier_ready_count(dst_tier).unwrap_or(0)
-                        .min(peer_caps[peer_idx]);
-                    let mut requests = Vec::new();
-                    let mut grants = Vec::new();
-                    for (i, request_id, _, _, _) in candidates.into_iter().take(batch_limit) {
-                        if let Some(grant) = self.take_inbound_grant(peer_idx, request_id) {
-                            requests.push((i, request_id));
-                            grants.push(grant);
-                        } else {
-                            completed.push((i, None, true));
-                        }
-                    }
-                    if grants.is_empty() {
-                        continue;
-                    }
-                    let mut hits = BTreeMap::new();
-                    if let Ok(batch) = self.engine.fetch_batch_from_peer(
-                        peer_idx,
-                        dst_tier,
-                        pull_target,
-                        grants,
-                        Tracked(self.caps.instance.borrow()),
-                    ) {
-                        for (request_id, result) in batch.results {
-                            if let Ok(FetchOutcome::Hit { frame, .. }) = result {
-                                hits.insert(request_id, frame);
-                            }
-                        }
-                    }
-                    for (i, request_id) in requests {
-                        completed.push((i, hits.remove(&request_id), true));
-                    }
-                }
-            }
-
-            for (i, item) in items.iter().enumerate() {
-                if let RemoteState::AwaitingGrant { peer_idx, req_id, .. } = item.state {
-                    if self.engine.take_inbound_miss(peer_idx, req_id).unwrap_or(false) {
-                        completed.push((i, None, false));
-                    }
-                }
-            }
-            for (i, hit, retryable) in completed {
-                let item = &mut items[i];
-                let RemoteState::AwaitingGrant {
-                    peer_idx, probe_pos, use_gdr, dst_kind, ..
-                } = item.state else {
+        with_engine!(&self.engine, |eng| {
+            let core = eng.core();
+            for offset in 0..count {
+                let frame = FrameId(first + offset);
+                let Some(meta) = core.frame_meta(frame) else {
                     continue;
                 };
-                progressed = true;
-                in_flight_per_peer[peer_idx] -= 1;
-                if let Some(frame) = hit {
-                    self.index_insert(dst_kind, item.key, frame);
-                    self.policy.routing.on_remote_hit(item.key, peer_idx);
-                    self.policy.eviction.on_insert(dst_kind, item.key, frame);
-                    resolved.insert(item.key.0, (self.peer_metas[peer_idx].node_id, use_gdr));
-                    item.state = RemoteState::Done;
-                    active_count -= 1;
-                } else if retryable && item.retries_remaining > 0 {
-                    item.retries_remaining -= 1;
-                    item.state = RemoteState::PendingSend { probe_pos };
-                } else {
-                    self.policy.routing.on_remote_miss(item.key, peer_idx);
-                    let next = probe_pos + 1;
-                    if next < item.probe_peers.len() {
-                        item.retries_remaining = 1;
-                        item.state = RemoteState::PendingSend { probe_pos: next };
-                    } else {
-                        item.state = RemoteState::Done;
-                        active_count -= 1;
+                if (meta.flags & FLAG_RESERVED) != 0 {
+                    continue;
+                }
+                match meta.state {
+                    STATE_SEALING => return true,
+                    STATE_DRAINING
+                        if meta.active_local_reads == 0
+                            && !self.active_frame_leases.contains_key(&frame.0) =>
+                    {
+                        return true;
                     }
+                    STATE_MUTABLE if self.pending_virtual_frees.contains(&frame) => return true,
+                    _ => {}
                 }
             }
-
-            // Release buffered grants if the requester stops waiting.
-            if progressed {
-                idle_spins = 0;
-            } else {
-                idle_spins += 1;
-                if idle_spins >= 64 {
-                    std::thread::sleep(Duration::from_micros(25));
-                } else if idle_spins >= 16 {
-                    std::thread::yield_now();
-                }
-                if idle_spins >= 500_000 || Instant::now() >= deadline {
-                    eprintln!(
-                        "[VeriCache][node={}] prefetch_remote_batch_for_gpu timeout: \
-                         active={}/{} resolved={} idle_spins={}",
-                        self.node_id,
-                        active_count,
-                        items.len(),
-                        resolved.len(),
-                        idle_spins,
-                    );
-                    // Cooperatively release any buffered grants for abandoned AwaitingGrant items
-                    // so no donor Type-2B MW is left pinned on timeout.
-                    for item in &items {
-                        if let RemoteState::AwaitingGrant {
-                            peer_idx, req_id, ..
-                        } = item.state
-                        {
-                            if let Some(g) = self.take_inbound_grant(peer_idx, req_id) {
-                                self.release_unused_inbound_grant(peer_idx, g);
-                            }
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-
-        Ok(resolved)
-    }
-
-    pub(crate) fn copy_hop_internal(
-        &mut self,
-        src_frame: FrameId,
-        dst_tier: TierId,
-    ) -> Result<(VersionId, FrameId), CacheError> {
-        let stream = self
-            .internal_device_stream
-            .as_mut()
-            .ok_or(CoreError::UnsupportedTier)?;
-        let (stream, timeline) = RT::stream_parts(stream)?;
-        self.engine.copy_hop_cuda_sync(
-            Tracked(self.caps.instance.borrow()),
-            Tracked(self.caps.shares.borrow_mut()),
-            stream,
-            timeline,
-            src_frame,
-            dst_tier,
-        ).map_err(CacheError::Core)
-    }
-
-    fn try_promote_dram_to_gpu(
-        &mut self,
-        key: ObjectKey,
-        dram_frame: FrameId,
-    ) -> Result<FrameId, CacheError> {
-        let gpu_tier = self
-            .engine
-            .device_tier()
-            .ok_or(CacheError::Core(CoreError::UnsupportedTier))?;
-        let host_tier = self.engine.host_tier();
-        self.ledger.pin_transient_frame(dram_frame);
-        let res = self.ensure_tier_space(TierKind::GpuVram).and_then(|()| {
-            if !self.frame_matches_key_tier(key, dram_frame, host_tier) {
-                return Err(CacheError::Core(CoreError::StaleReplica));
-            }
-            let (_ver, gpu_frame) = self.copy_hop_internal(dram_frame, gpu_tier)?;
-            Ok(gpu_frame)
-        });
-        self.ledger.unpin_transient_frame(dram_frame);
-        let gpu_frame = res?;
-        self.index_insert(TierKind::GpuVram, key, gpu_frame);
-        self.policy
-            .eviction
-            .on_insert(TierKind::GpuVram, key, gpu_frame);
-        Ok(gpu_frame)
-    }
-
-    pub(crate) fn fetch_from_peers(
-        &mut self,
-        key: ObjectKey,
-        consumer: DataDomain,
-    ) -> Result<Option<(FrameId, u64)>, CacheError> {
-        if self.peer_metas.is_empty() {
-            return Ok(None);
-        }
-        let mut order = core::mem::take(&mut self.probe_buf);
-        self.policy
-            .routing
-            .probe_order(key, &self.peer_metas, &mut order);
-        let host_tier = self.engine.host_tier();
-        let (primary, fallback) = self.serve_tier_pair();
-
-        let mut hit = None;
-        for &peer_idx in &order {
-            if peer_idx >= self.peer_metas.len() {
-                self.stats.policy_victims_rejected += 1;
-                continue;
-            }
-            let meta = self.peer_metas[peer_idx];
-            if !meta.supports_host_rdma {
-                continue;
-            }
-            self.ensure_tier_space(TierKind::HostDram)?;
-            self.ensure_replenish_tokens(4);
-            let outcome = self
-                .engine
-                .fetch_from_peer_duplex_multi(
-                    peer_idx,
-                    primary,
-                    fallback,
-                    self.pd,
-                    &mut self.rdma_replenish_tokens,
-                    key,
-                    host_tier,
-                    PullTarget::Host,
-                    Tracked(self.caps.shares.borrow_mut()),
-                    Tracked(self.caps.instance.borrow()),
-                )
-                .map_err(CacheError::Core)?;
-            match outcome {
-                FetchOutcome::Hit { frame, .. } => {
-                    self.index_insert(TierKind::HostDram, key, frame);
-                    self.policy.routing.on_remote_hit(key, peer_idx);
-                    self.policy
-                        .eviction
-                        .on_insert(TierKind::HostDram, key, frame);
-                    hit = Some((frame, meta.node_id));
-                    break;
-                }
-                _ => {
-                    self.policy.routing.on_remote_miss(key, peer_idx);
-                }
-            }
-        }
-        let _ = consumer;
-        self.probe_buf = order;
-        Ok(hit)
-    }
-
-    fn fetch_from_peers_for_gpu(
-        &mut self,
-        key: ObjectKey,
-    ) -> Result<Option<(FrameId, u64, bool)>, CacheError> {
-        if self.peer_metas.is_empty() {
-            return Ok(None);
-        }
-        let mut order = core::mem::take(&mut self.probe_buf);
-        self.policy
-            .routing
-            .probe_order(key, &self.peer_metas, &mut order);
-        let host_tier = self.engine.host_tier();
-        let gpu_tier = self.engine.device_tier();
-        let (primary, fallback) = self.serve_tier_pair();
-
-        let mut hit = None;
-        for &peer_idx in &order {
-            if peer_idx >= self.peer_metas.len() {
-                self.stats.policy_victims_rejected += 1;
-                continue;
-            }
-            let meta = self.peer_metas[peer_idx];
-            let use_gdr =
-                gpu_tier.is_some() && meta.supports_gdr && self.policy.routing.prefer_gdr(DataDomain::Gpu, &meta);
-            let (dst_tier, dst_kind, pull_target) = if use_gdr {
-                (gpu_tier.unwrap(), TierKind::GpuVram, PullTarget::GpuGdr)
-            } else {
-                (host_tier, TierKind::HostDram, PullTarget::Host)
-            };
-            self.ensure_tier_space(dst_kind)?;
-            self.ensure_replenish_tokens(4);
-            let outcome = self
-                .engine
-                .fetch_from_peer_duplex_multi(
-                    peer_idx,
-                    primary,
-                    fallback,
-                    self.pd,
-                    &mut self.rdma_replenish_tokens,
-                    key,
-                    dst_tier,
-                    pull_target,
-                    Tracked(self.caps.shares.borrow_mut()),
-                    Tracked(self.caps.instance.borrow()),
-                )
-                .map_err(CacheError::Core)?;
-            match outcome {
-                FetchOutcome::Hit { frame, .. } => {
-                    self.index_insert(dst_kind, key, frame);
-                    self.policy.routing.on_remote_hit(key, peer_idx);
-                    self.policy.eviction.on_insert(dst_kind, key, frame);
-                    hit = Some((frame, meta.node_id, use_gdr));
-                    break;
-                }
-                _ => {
-                    self.policy.routing.on_remote_miss(key, peer_idx);
-                }
-            }
-        }
-        self.probe_buf = order;
-        Ok(hit)
-    }
-
-    #[cfg(feature = "nvme")]
-    fn reap_completed_spills(&mut self) -> usize {
-        if self.pending_spills.is_empty() {
-            return 0;
-        }
-        let _ = self
-            .engine
-            .poll_nvme_completions(Tracked(self.caps.instance.borrow()), 64);
-        let host_tier = self.engine.host_tier();
-        let nvme_tier = self.engine.nvme_tier();
-        let mut retired = 0usize;
-        let mut idx = 0usize;
-        while idx < self.pending_spills.len() {
-            if self
-                .engine.core()
-                .is_ticket_retired(self.pending_spills[idx].ticket)
-            {
-                let sp = self.pending_spills.swap_remove(idx);
-                let nvme_committed = nvme_tier
-                    .is_some_and(|nt| self.frame_matches_key_tier(sp.key, sp.nvme_frame, nt));
-                if nvme_committed {
-                    self.index_insert(TierKind::LocalNvme, sp.key, sp.nvme_frame);
-                    self.policy
-                        .eviction
-                        .on_insert(TierKind::LocalNvme, sp.key, sp.nvme_frame);
-                    if self.frame_valid_published_on_tier(sp.key, sp.dram_frame, host_tier) {
-                        let _ = self.engine.drain_and_evict_frame_across_peers(
-                            sp.dram_frame,
-                            self.cooperative_revoke_spin_budget,
-                            Tracked(self.caps.instance.borrow()),
-                        );
-                        let _ = self.engine.reclaim_draining(host_tier, 32);
-                        self.index_remove(TierKind::HostDram, sp.key, sp.dram_frame);
-                        self.policy
-                            .eviction
-                            .on_remove(TierKind::HostDram, sp.key, sp.dram_frame);
-                    }
-                } else {
-                    // Spill failed or was aborted: keep the DRAM copy tracked in LRU.
-                    if self.frame_valid_published_on_tier(sp.key, sp.dram_frame, host_tier) {
-                        self.policy
-                            .eviction
-                            .on_insert_cold(TierKind::HostDram, sp.key, sp.dram_frame);
-                    }
-                }
-                retired += 1;
-            } else {
-                idx += 1;
-            }
-        }
-        retired
-    }
-
-    #[cfg(not(feature = "nvme"))]
-    fn reap_completed_spills(&mut self) -> usize {
-        0
-    }
-
-    #[cfg(feature = "nvme")]
-    fn wait_pending_spill_for_key(&mut self, key: ObjectKey) -> Result<(), CacheError> {
-        while self.pending_spills.iter().any(|p| p.key == key) {
-            let _ = self.poll_peers_nonblocking_inner(false);
-            if self.reap_completed_spills() == 0 {
-                let _ = self.submit_staged_nvme();
-                let _ = self
-                    .engine
-                    .wait_nvme_completion(Tracked(self.caps.instance.borrow()));
-                let _ = self.reap_completed_spills();
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "nvme")]
-    fn kick_async_spills(&mut self) -> Result<(), CacheError> {
-        let Some(wm) = self.policy.tiering.dram_spill_watermark() else {
-            return Ok(());
-        };
-        let Some(nvme_tier) = self.engine.nvme_tier() else {
-            return Ok(());
-        };
-        let host_tier = self.engine.host_tier();
-        self.reap_completed_spills();
-        let _ = self.engine.reclaim_draining(host_tier, 32);
-        let mut staged_any = false;
-        let mut skipped_pinned: Vec<(ObjectKey, FrameId)> = Vec::new();
-        let max_scans = self.engine.core().frame_count().saturating_mul(2) + 16;
-        let mut scans = 0usize;
-        while scans < max_scans
-            && self.engine.core().tier_ready_count(host_tier).unwrap()
-                <= wm.high_water_free_frames
-            && self.pending_spills.len() < wm.max_in_flight
-        {
-            scans += 1;
-            let Some((dk, df)) = self.policy.eviction.select_victim(TierKind::HostDram) else {
-                break;
-            };
-            if !self.frame_valid_published_on_tier(dk, df, host_tier) {
-                self.stats.policy_victims_rejected += 1;
-                continue;
-            }
-            if self.ledger.is_frame_pinned(df) {
-                skipped_pinned.push((dk, df));
-                continue;
-            }
-            // If key already has a replica on NVMe, drop the DRAM copy immediately (zero NVMe write).
-            if self.lookup_tier_fast(dk, TierKind::LocalNvme, nvme_tier).is_some() {
-                let _ = self.engine.drain_and_evict_frame_across_peers(
-                    df,
-                    self.cooperative_revoke_spin_budget,
-                    Tracked(self.caps.instance.borrow()),
-                );
-                let _ = self.engine.reclaim_draining(host_tier, 32);
-                self.index_remove(TierKind::HostDram, dk, df);
-                self.policy.eviction.on_remove(TierKind::HostDram, dk, df);
-                continue;
-            }
-            if self.ensure_tier_space(TierKind::LocalNvme).is_err() {
-                self.policy.eviction.on_insert_cold(TierKind::HostDram, dk, df);
-                break;
-            }
-            if self.frame_matches_key_tier(dk, df, host_tier) {
-                match self.stage_dram_to_nvme_one(df) {
-                    Ok((nf, ticket)) => {
-                        self.pending_spills.push(PendingSpill {
-                            key: dk,
-                            dram_frame: df,
-                            nvme_frame: nf,
-                            ticket,
-                        });
-                        staged_any = true;
-                    }
-                    Err(_) => {
-                        self.policy.eviction.on_insert_cold(TierKind::HostDram, dk, df);
-                        break;
-                    }
-                }
-            }
-        }
-        for (k, f) in skipped_pinned {
-            self.policy.eviction.on_insert_cold(TierKind::HostDram, k, f);
-        }
-        if staged_any {
-            let _ = self.submit_staged_nvme();
-        }
-        Ok(())
+            false
+        })
     }
 
     #[inline]
-    #[cfg(not(feature = "nvme"))]
-    fn kick_async_spills(&mut self) -> Result<(), CacheError> {
-        Ok(())
+    pub fn counters(&self) -> CacheCounters {
+        self.counters
     }
 
-    pub(crate) fn frame_valid_published_on_tier(
-        &self,
-        expected_key: ObjectKey,
-        frame: FrameId,
-        expected_tier: TierId,
-    ) -> bool {
-        self.frame_matches_key_tier(expected_key, frame, expected_tier)
+    /// Single-arena ergonomic view eliminating repeated `ArenaId` arguments.
+    pub fn arena(&mut self, id: ArenaId) -> ArenaView<'_> {
+        ArenaView { cache: self, id }
     }
 
-    pub(crate) fn demote_victim_if_configured(
-        &mut self,
-        tier_kind: TierKind,
-        vkey: ObjectKey,
-        vframe: FrameId,
-    ) {
-        let Some(_tier_id) = self.tier_id_for(tier_kind) else {
-            return;
+    /// Ergonomic view over [`ArenaId::DEFAULT`].
+    pub fn default_arena(&mut self) -> ArenaView<'_> {
+        self.arena(ArenaId::DEFAULT)
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal helpers
+    // -------------------------------------------------------------------------
+
+    fn drain_return_queue(&mut self) {
+        let ops: Vec<ReturnOp> = match self.return_queue.lock() {
+            Ok(mut guard) if !guard.is_empty() => std::mem::take(&mut *guard),
+            _ => return,
         };
-        if let Some(demote_to) = self.policy.tiering.demote_on_evict(tier_kind, vkey) {
-            match (tier_kind, demote_to) {
-                (TierKind::GpuVram, TierKind::HostDram) => {
-                    let host_tier = self.engine.host_tier();
-                    if self
-                        .lookup_tier_fast(vkey, TierKind::HostDram, host_tier)
-                        .is_none()
-                        && self.ensure_tier_space(TierKind::HostDram).is_ok()
+        for op in ops {
+            match op {
+                ReturnOp::FreeMut { frame, drop_stream } => {
+                    let fence = match drop_stream {
+                        Some(s) => FreeFence::OnStream(s),
+                        None => FreeFence::None,
+                    };
+                    let ticket = self
+                        .resolve_free_fence_ticket(frame, fence)
+                        .unwrap_or(Ticket::NONE);
+                    if self.has_unretired_virtual_watermarks(frame) {
+                        if !self.pending_virtual_frees.contains(&frame) {
+                            self.pending_virtual_frees.push(frame);
+                        }
+                    } else {
+                        let _ = with_engine_mut!(&mut self.engine, |eng| {
+                            eng.free_mut(frame, ticket)
+                        });
+                    }
+                }
+                ReturnOp::FreeInFlight {
+                    frame,
+                    transfer_id,
+                    drop_stream,
+                } => {
+                    let fence = match drop_stream {
+                        Some(s) => FreeFence::OnStream(s),
+                        None => FreeFence::None,
+                    };
+                    let ticket = self
+                        .resolve_free_fence_ticket(frame, fence)
+                        .unwrap_or(Ticket::NONE);
+                    if let Some(entry) = self.pending_transients.get_mut(&transfer_id) {
+                        entry.freed = true;
+                    }
+                    let state = with_engine!(&self.engine, |eng| eng.frame_state(frame));
+                    if state == Some(STATE_SEALING) {
+                        let _ = with_engine_mut!(&mut self.engine, |eng| {
+                            eng.abort_sealing(frame, ticket)
+                        });
+                    } else if state == Some(STATE_MUTABLE) {
+                        let _ = with_engine_mut!(&mut self.engine, |eng| {
+                            eng.free_mut(frame, ticket)
+                        });
+                    }
+                }
+                ReturnOp::ReleaseBlockRef { frame, lease_id } => {
+                    self.lease_id_to_frame.remove(&lease_id);
+                    let mut remove_deferred = false;
+                    if let Some(set) = self.deferred_pin_leases.get_mut(&frame.0) {
+                        set.remove(&lease_id);
+                        if set.is_empty() {
+                            remove_deferred = true;
+                        }
+                    }
+                    if remove_deferred {
+                        self.deferred_pin_leases.remove(&frame.0);
+                    }
+                    let mut remove_frame_lease = false;
+                    if let Some(active) = self.active_frame_leases.get_mut(&frame.0) {
+                        active.lease_ids.remove(&lease_id);
+                        if active.lease_ids.is_empty() {
+                            remove_frame_lease = true;
+                        }
+                    }
+                    if remove_frame_lease
+                        && let Some(active) = self.active_frame_leases.remove(&frame.0)
                     {
-                        if let Ok((_v, new_df)) = self.copy_hop_internal(vframe, host_tier) {
-                            self.index_insert(TierKind::HostDram, vkey, new_df);
-                            self.policy
-                                .eviction
-                                .on_insert(TierKind::HostDram, vkey, new_df);
-                        }
-                    }
-                }
-                #[cfg(feature = "nvme")]
-                (TierKind::HostDram, TierKind::LocalNvme) => {
-                    if let Some(nvme_tier) = self.engine.nvme_tier() {
-                        if self
-                            .lookup_tier_fast(vkey, TierKind::LocalNvme, nvme_tier)
-                            .is_none()
-                            && self.ensure_tier_space(TierKind::LocalNvme).is_ok()
-                        {
-                            let _ = self.submit_staged_nvme();
-                            let mut spilled = self.engine.spill_host_to_nvme_sync(
-                                Tracked(self.caps.instance.borrow()),
-                                Tracked(self.caps.shares.borrow_mut()),
-                                vkey,
-                            );
-                            // Never silently drop a cold block on transient ring/lease pressure:
-                            // drain one NVMe completion and retry once before giving up.
-                            if spilled.is_err() {
-                                let _ = self.submit_staged_nvme();
-                                let _ = self.engine.wait_nvme_completion(Tracked(
-                                    self.caps.instance.borrow(),
-                                ));
-                                let _ = self.reap_completed_spills();
-                                if self.frame_matches_key_tier(vkey, vframe, _tier_id)
-                                    && self
-                                        .lookup_tier_fast(vkey, TierKind::LocalNvme, nvme_tier)
-                                        .is_none()
-                                    && self.ensure_tier_space(TierKind::LocalNvme).is_ok()
-                                {
-                                    spilled = self.engine.spill_host_to_nvme_sync(
-                                        Tracked(self.caps.instance.borrow()),
-                                        Tracked(self.caps.shares.borrow_mut()),
-                                        vkey,
-                                    );
-                                }
-                            }
-                            if let Ok(new_nf) = spilled {
-                                self.index_insert(TierKind::LocalNvme, vkey, new_nf);
-                                self.policy
-                                    .eviction
-                                    .on_insert(TierKind::LocalNvme, vkey, new_nf);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Ensure at least one free frame is available in `tier_kind`'s `ready_queue`.
-    ///
-    /// **Verified Enforcement**:
-    /// - Out-of-bounds, wrong-tier, or non-published `FrameId`s suggested by an
-    ///   unverified [`EvictionPolicy`] are safely rejected without corrupting state.
-    /// - Actively remote-leased frames are fenced via `drain_and_evict_frame_across_peers`
-    ///   (cooperative release -> Option-A fenced `LOCAL_INV + ibv_dealloc_mw`) prior to
-    ///   reclamation.
-    /// - Actively locally-leased frames (`HostLeaseGuard` / `GpuLeaseGuard` / `PageLease`)
-    ///   are never reclaimed prematurely by `CacheCore::reclaim_draining`.
-    pub(crate) fn ensure_tier_space(&mut self, tier_kind: TierKind) -> Result<(), CacheError> {
-        let tier_id = self
-            .tier_id_for(tier_kind)
-            .ok_or(CacheError::Core(CoreError::UnsupportedTier))?;
-        let _ = self.engine.reclaim_draining(tier_id, 16);
-        if tier_kind == TierKind::HostDram {
-            let _ = self.reap_completed_spills();
-        }
-        if self.engine.core().tier_ready_count(tier_id).unwrap() != 0 {
-            return Ok(());
-        }
-
-        let max_attempts = self.engine.core().frame_count().saturating_mul(2) + 16;
-        let mut attempts = 0usize;
-        let mut skipped_pinned: Vec<(ObjectKey, FrameId)> = Vec::new();
-        let mut result = Ok(());
-        while self.engine.core().tier_ready_count(tier_id).unwrap() == 0 {
-            if attempts >= max_attempts {
-                result = Err(CacheError::Core(CoreError::CapacityExhausted));
-                break;
-            }
-            attempts += 1;
-
-            #[cfg(feature = "nvme")]
-            if tier_kind == TierKind::HostDram {
-                // Proactively top up async QD=64 spills before falling back to sync eviction
-                // so write bursts never fall off the QD=1 sync-spill cliff.
-                if let Some(wm) = self.policy.tiering.dram_spill_watermark() {
-                    if self.engine.nvme_tier().is_some()
-                        && self.pending_spills.len() < wm.max_in_flight
-                    {
-                        let _ = self.kick_async_spills();
-                        if self.engine.core().tier_ready_count(tier_id).unwrap() != 0 {
-                            break;
-                        }
-                    }
-                }
-                if !self.pending_spills.is_empty() {
-                    let _ = self.submit_staged_nvme();
-                    let _ = self
-                        .engine
-                        .wait_nvme_completion(Tracked(self.caps.instance.borrow()));
-                    let _ = self.reap_completed_spills();
-                    let _ = self.engine.reclaim_draining(tier_id, 16);
-                    if self.engine.core().tier_ready_count(tier_id).unwrap() != 0 {
-                        break;
+                        let instance = self.caps.instance_ref();
+                        let _ = with_engine_mut!(&mut self.engine, |eng| {
+                            eng.release_lease(instance, active.handle, active.cap, Ticket::NONE)
+                        });
+                        self.event_ring.push(CacheEvent::Unpinned {
+                            arena: active.arena,
+                            tier: active.tier,
+                            key: active.key,
+                        });
                     }
                 }
             }
-
-            let Some((vkey, vframe)) = self.policy.eviction.select_victim(tier_kind) else {
-                let _ = self.poll_peers_nonblocking_inner(false);
-                let _ = self.engine.reclaim_draining(tier_id, 16);
-                if self.engine.core().tier_ready_count(tier_id).unwrap() != 0 {
-                    break;
-                }
-                result = Err(CacheError::Core(CoreError::CapacityExhausted));
-                break;
-            };
-
-            // Verified Enforcement Check 1: validate policy hint against CacheCore truth.
-            if !self.frame_valid_published_on_tier(vkey, vframe, tier_id) {
-                self.stats.policy_victims_rejected += 1;
-                continue;
-            }
-
-            // Do not drain frames actively pinned by local `PageLease` handles.
-            if self.ledger.is_frame_pinned(vframe) {
-                skipped_pinned.push((vkey, vframe));
-                continue;
-            }
-
-            // Optional cascading demotion to colder tier before evicting victim.
-            self.demote_victim_if_configured(tier_kind, vkey, vframe);
-
-            // Verified Enforcement Check 2: fence active remote RDMA leases and transition
-            // to Draining, then reclaim only when CacheCore proves zero active leases remain.
-            let _ = self.engine.drain_and_evict_frame_across_peers(
-                vframe,
-                self.cooperative_revoke_spin_budget,
-                Tracked(self.caps.instance.borrow()),
-            );
-            let _ = self.poll_peers_nonblocking_inner(false);
-            let _ = self.engine.reclaim_draining(tier_id, 16);
-
-            self.index_remove(tier_kind, vkey, vframe);
-            self.policy.eviction.on_remove(tier_kind, vkey, vframe);
-
-            if self.engine.core().frame_state(vframe).unwrap() != STATE_EMPTY {
-                // Victim is still held by an active local lease or unresolved fence.
-                // CacheCore strictly prevents premature reclamation.
-                self.stats.policy_victims_pinned += 1;
-            }
         }
-        for (k, f) in skipped_pinned {
-            self.policy.eviction.on_insert_cold(tier_kind, k, f);
+    }
+
+    fn make_tier_full(&self, arena: ArenaId, tier: TierKind) -> CacheError {
+        let stats = self.tier_stats(arena, tier).unwrap_or_default();
+        CacheError::TierFull {
+            arena,
+            tier,
+            free: stats.free_blocks,
+            draining: stats.draining_blocks,
+            pinned: stats.pinned_blocks,
+            sealing: stats.sealing_blocks,
         }
-        result
-    }
-}
-
-} // verus!
-
-impl<'a, T, E, P, R> VeriCache<'a, T, E, P, R, DefaultDeviceRuntime>
-where
-    T: ByteTransport + 'static,
-    E: EvictionPolicy,
-    P: TieringPolicy,
-    R: PeerRoutingPolicy,
-{
-    /// Open a cache with the default runtime for the duration of `f`.
-    pub fn with_session<F, Out>(
-        config: StorageConfig,
-        peers: Vec<PeerLink<T>>,
-        policy: PolicySet<E, P, R>,
-        f: F,
-    ) -> Result<Out, CacheError>
-    where
-        F: FnOnce(&mut VeriCache<'_, T, E, P, R>) -> Result<Out, CacheError>,
-    {
-        Self::with_runtime_session(config, peers, policy, f)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::policy::DefaultPolicy;
-    #[cfg(feature = "nvme")]
-    use crate::resources::NvmeConfig;
-    use crate::resources::StorageConfig;
-    use crate::transport::NoTransport;
-    #[cfg(feature = "nvme")]
-    use std::path::PathBuf;
-    #[cfg(feature = "nvme")]
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    #[cfg(feature = "nvme")]
-    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    #[cfg(feature = "nvme")]
-    fn temp_nvme_dir(tag: &str) -> PathBuf {
-        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("unit-nvme")
-            .join(format!("vericache_cache_unit_{tag}_{pid}_{n}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp nvme dir");
-        dir
     }
 
-    fn key(id: u64) -> ObjectKey {
-        ObjectKey([id, id.wrapping_mul(0x9e37_79b9_7f4a_7c15), 0xabcd, 0x1234])
-    }
+    fn try_pin_existing(
+        &mut self,
+        arena: ArenaId,
+        key: ObjectKey,
+        tier: TierKind,
+    ) -> Option<BlockRef> {
+        let rec = self.arenas.get(&arena)?;
+        let tid = rec.tier_id(tier)?;
+        let block_size = rec.block_size;
 
-    #[test]
-    fn cpu_only_runtime_supports_host_io_and_eviction() -> Result<(), CacheError> {
-        use crate::{CpuOnlyRuntime, NoDeviceSlot, NoDeviceStream};
-
-        let mut storage =
-            NodeStorage::<CpuOnlyRuntime>::new_with_runtime(StorageConfig::new(0, 4096, 1))?;
-        let mut attached = storage.attach_tiers()?;
-        let mut cache: VeriCache<'_, NoTransport, _, _, _, CpuOnlyRuntime> =
-            attached.open_cache(Vec::new(), DefaultPolicy::default())?;
-        assert!(cache.engine().device().is_none());
-        assert!(!cache.is_host_pinned());
-
-        let first = key(1);
-        let data = vec![0xa5; 4096];
-        let version = cache.put_host(first, &data)?;
-        let mut dst = vec![0; data.len()];
-        let hit = cache.get_into_host(first, &mut dst)?.expect("host hit");
-        assert_eq!(hit.version, version);
-        assert_eq!(hit.location, HitLocation::LocalDram);
-        assert_eq!(dst, data);
-
+        // 1. Check Published entry in `Catalog`.
+        if let Some((frame, _version)) = with_engine!(&self.engine, |eng| eng.lookup_tier(key, tid))
         {
-            let mut lease = cache.lease_host(first)?.expect("host lease");
-            assert_eq!(lease.version(), version);
-            dst.fill(0);
-            lease.copy_into(&mut dst)?;
-            assert_eq!(dst, data);
+            return self.pin_existing_frame(arena, tier, key, frame).ok();
         }
 
-        assert!(matches!(
-            cache.put_gpu(first, &mut NoDeviceStream, &mut NoDeviceSlot),
-            Err(CacheError::Core(CoreError::UnsupportedTier))
-        ));
-        assert!(matches!(
-            cache.lease_gpu(first),
-            Err(CacheError::Core(CoreError::UnsupportedTier))
-        ));
+        // 2. Check parked GPU Sealing write (`pending_gpu_freezes`).
+        #[cfg(feature = "cuda")]
+        if tier == TierKind::Gpu
+            && let Some(p) = self
+                .pending_gpu_freezes
+                .iter()
+                .find(|p| p.arena == arena && p.key == key && p.pending.will_publish())
+        {
+            let frame = p.pending.frame();
+            let cell = Arc::clone(&p.cell);
+            return self
+                .make_sealing_or_pinned_ref(frame, arena, tier, key, block_size, cell)
+                .ok();
+        }
 
-        let second = key(2);
-        let version = cache.put(second, data.as_slice())?;
-        assert!(cache.get_into_host(first, &mut dst)?.is_none());
-        assert_eq!(
-            cache.get(second, &mut dst)?.expect("host hit").version,
-            version
-        );
-        assert!(cache.evict_from_tier(second, TierKind::HostDram)?);
-        assert!(cache.lease_host(second)?.is_none());
-        cache.shutdown()
+        // 3. Check virtual-stream Sealing host write (`pending_host_freezes`).
+        if tier == TierKind::Dram
+            && let Some(p) = self
+                .pending_host_freezes
+                .iter()
+                .find(|p| !p.cancelled && p.arena == arena && p.key == key)
+        {
+            let frame = p.reservation.frame();
+            let cell = Arc::clone(&p.cell);
+            return self
+                .make_sealing_or_pinned_ref(frame, arena, tier, key, block_size, cell)
+                .ok();
+        }
+
+        // 4. Check pending cross-tier copy (`pending_copies`).
+        if let Some(p) = self
+            .pending_copies
+            .iter()
+            .find(|p| !p.cancelled && p.arena == arena && p.key == key && p.dst_tier == tier)
+        {
+            let frame = p.dst_frame;
+            let cell = Arc::clone(&p.cell);
+            return self
+                .make_sealing_or_pinned_ref(frame, arena, tier, key, block_size, cell)
+                .ok();
+        }
+
+        None
     }
 
-    #[test]
-    fn host_write_batch_skip_dedup_and_abort() {
-        let mut cfg = StorageConfig::new(0, 4096, 16);
-        cfg.max_leases = 256;
-
-        VeriCache::<NoTransport, _, _, _>::with_session(
-            cfg,
-            Vec::new(),
-            DefaultPolicy::default(),
-            |cache| {
-                assert!(!cache.is_host_pinned());
-
-                // Pre-populate key(0) via regular put_host.
-                let k0 = key(0);
-                let data0 = vec![0xA5u8; 4096];
-                cache.put_host(k0, &data0)?;
-
-                // Batch contains existing key(0), unique new keys(1..=4), and duplicate key(2).
-                let batch = vec![k0, key(1), key(2), key(2), key(3), key(4)];
-                let mut seen_indices = Vec::new();
-                let mut seen_addrs = BTreeSet::new();
-                let mut flushes = 0usize;
-
-                let written = cache.with_host_write_batch(
-                    &batch,
-                    |gi, addr| {
-                        assert_ne!(addr, 0);
-                        assert_eq!(addr % 4096, 0);
-                        assert!(
-                            seen_addrs.insert(addr),
-                            "distinct frame addresses per chunk"
-                        );
-                        seen_indices.push(gi);
-                        Ok(())
-                    },
-                    || {
-                        flushes += 1;
-                        Ok(())
-                    },
-                )?;
-                assert_eq!(written, batch.len());
-                // key(0) skipped, duplicate key(2) at index 3 skipped -> 4 unique new keys.
-                assert_eq!(seen_indices, vec![1, 2, 4, 5]);
-                assert_eq!(flushes, 1);
-
-                // Verify all keys are resident via contains_batch_local.
-                let locs = cache.contains_batch_local(&batch);
-                assert!(locs.iter().all(|l| *l == Some(HitLocation::LocalDram)));
-
-                // Verify error path drains on_flush and aborts reserved frames without leaking.
-                let host_tier = cache.engine().host_tier();
-                let free_before = cache.engine().core().tier_ready_count(host_tier).unwrap();
-                let fail_keys = vec![key(10), key(11), key(12)];
-                let mut fail_flushes = 0usize;
-                let err_res = cache.with_host_write_batch(
-                    &fail_keys,
-                    |gi, _addr| {
-                        if gi == 2 {
-                            return Err(CacheError::Init("simulated dma enqueue error".into()));
-                        }
-                        Ok(())
-                    },
-                    || {
-                        fail_flushes += 1;
-                        Ok(())
-                    },
-                );
-                assert!(err_res.is_err());
-                assert_eq!(
-                    fail_flushes, 1,
-                    "on_flush must drain stream before aborting"
-                );
-                let free_after = cache.engine().core().tier_ready_count(host_tier).unwrap();
-                assert_eq!(free_before, free_after, "zero leaked frames on error abort");
-                assert!(cache.contains_local(key(10)).is_none());
-                assert!(cache.contains_local(key(11)).is_none());
-                assert!(cache.contains_local(key(12)).is_none());
-
-                let flush_err = cache.with_host_write_batch(
-                    &fail_keys,
-                    |_, _| Ok(()),
-                    || Err(CacheError::Init("simulated DMA completion error".into())),
-                );
-                assert!(flush_err.is_err());
-                assert_eq!(
-                    cache.engine().core().tier_ready_count(host_tier),
-                    Some(free_before)
-                );
-                assert!(
-                    fail_keys
-                        .iter()
-                        .all(|&key| cache.contains_local(key).is_none())
-                );
-
-                Ok(())
-            },
-        )
-        .expect("host_write_batch_skip_dedup_and_abort");
-    }
-
-    #[test]
-    #[cfg(feature = "nvme")]
-    fn gpu_read_batch_chunking_nvme_qd64_and_lease_headroom() {
-        let nvme_dir = temp_nvme_dir("batch_qd64");
-        // 48 DRAM frames + 96 NVMe frames, max_leases = 256 (and queue_depth = 128).
-        let mut cfg = StorageConfig::new(0, 4096, 48).with_nvme(NvmeConfig {
-            dir: nvme_dir.clone(),
-            nvme_frames: 96,
-            queue_depth: 128,
-        });
-        cfg.max_leases = 256;
-
-        let res = VeriCache::<NoTransport, _, _, _>::with_session(
-            cfg,
-            Vec::new(),
-            DefaultPolicy::default(),
-            |cache| {
-                // Insert 80 keys: first ~32 spill to NVMe, last ~48 stay in DRAM.
-                let keys: Vec<ObjectKey> = (0..80u64).map(key).collect();
-                let buf = vec![0x3Cu8; 4096];
-                for &k in &keys {
-                    cache.put_host(k, &buf)?;
-                }
-
-                // Batch contains all 80 keys + 10 missing keys -> crosses effective_chunk (=48).
-                let mut query = keys.clone();
-                for i in 1000..1010u64 {
-                    query.push(key(i));
-                }
-
-                let mut hit_count = 0usize;
-                let mut flush_count = 0usize;
-                let hits = cache.with_gpu_read_batch(
-                    &query,
-                    |gi, src| {
-                        assert!(gi < 80);
-                        match src {
-                            BatchReadSource::PinnedHost(addr) => {
-                                assert_ne!(addr, 0);
-                                assert_eq!(addr % 4096, 0);
-                            }
-                            BatchReadSource::GpuDevice(_) => {
-                                panic!("unexpected GPU hit in CPU-only test");
-                            }
-                        }
-                        hit_count += 1;
-                        Ok(())
-                    },
-                    || {
-                        flush_count += 1;
-                        Ok(())
-                    },
-                )?;
-
-                assert_eq!(hit_count, 80);
-                assert!(
-                    flush_count >= 2,
-                    "expected multiple chunks for 80 hits with 48 DRAM frames"
-                );
-                assert!(hits[..80].iter().all(|h| h.is_some()));
-                assert!(hits[80..].iter().all(|h| h.is_none()));
-                assert!(cache.stats().nvme_hits > 0, "expected NVMe warm hits");
-                assert_eq!(
-                    cache.engine().core().free_lease_count(),
-                    256,
-                    "all leases must be released after batch read"
-                );
-                Ok(())
-            },
-        );
-
-        let _ = std::fs::remove_dir_all(&nvme_dir);
-        res.expect("gpu_read_batch_chunking_nvme_qd64_and_lease_headroom");
-    }
-
-    #[test]
-    #[cfg(feature = "nvme")]
-    fn nvme_two_hit_promotion_gate_reclaims_first_hit_and_promotes_second() {
-        let nvme_dir = temp_nvme_dir("two_hit_promo");
-        let mut cfg = StorageConfig::new(0, 4096, 8).with_nvme(NvmeConfig {
-            dir: nvme_dir.clone(),
-            nvme_frames: 32,
-            queue_depth: 64,
-        });
-        cfg.max_leases = 128;
-
-        let res = VeriCache::<NoTransport, _, _, _>::with_session(
-            cfg,
-            Vec::new(),
-            DefaultPolicy::default(),
-            |cache| {
-                let buf = vec![0x5Au8; 4096];
-                // Fill DRAM (8) and spill 4 keys (0..4) to NVMe.
-                for i in 0..12u64 {
-                    cache.put_host(key(i), &buf)?;
-                }
-                assert_eq!(cache.contains_local(key(0)), Some(HitLocation::LocalNvme));
-                assert_eq!(cache.contains_local(key(1)), Some(HitLocation::LocalNvme));
-
-                // 1st NVMe batch read of key(0) and key(1): transient warm -> reclaimed immediately
-                // after chunk flush (back to LocalNvme, zero DRAM retention thrash!).
-                let q = vec![key(0), key(1)];
-                let hits1 = cache.with_gpu_read_batch(&q, |_, _| Ok(()), || Ok(()))?;
-                assert_eq!(hits1[0].unwrap().location, HitLocation::LocalNvme);
-                assert_eq!(hits1[1].unwrap().location, HitLocation::LocalNvme);
-                assert_eq!(
-                    cache.contains_local(key(0)),
-                    Some(HitLocation::LocalNvme),
-                    "1st NVMe hit must reclaim transient DRAM frame"
-                );
-                assert_eq!(
-                    cache.contains_local(key(1)),
-                    Some(HitLocation::LocalNvme),
-                    "1st NVMe hit must reclaim transient DRAM frame"
-                );
-
-                // 2nd NVMe batch read of key(0): passes 2-hit gate -> promoted & retained in DRAM!
-                let hits2 = cache.with_gpu_read_batch(&[key(0)], |_, _| Ok(()), || Ok(()))?;
-                assert_eq!(hits2[0].unwrap().location, HitLocation::LocalNvme);
-                assert_eq!(
-                    cache.contains_local(key(0)),
-                    Some(HitLocation::LocalDram),
-                    "2nd NVMe hit must promote into DRAM"
-                );
-
-                // 3rd read hits DRAM directly.
-                let hits3 = cache.with_gpu_read_batch(&[key(0)], |_, _| Ok(()), || Ok(()))?;
-                assert_eq!(hits3[0].unwrap().location, HitLocation::LocalDram);
-                assert_eq!(cache.engine().core().free_lease_count(), 128);
-                Ok(())
-            },
-        );
-
-        let _ = std::fs::remove_dir_all(&nvme_dir);
-        res.expect("nvme_two_hit_promotion_gate_reclaims_first_hit_and_promotes_second");
-    }
-
-    #[test]
-    #[cfg(feature = "nvme")]
-    fn gpu_read_batch_pipelined_double_buffer_overlap_and_error_lease_cleanup() {
-        let nvme_dir = temp_nvme_dir("pipelined_dbuf");
-        let mut cfg = StorageConfig::new(0, 4096, 32).with_nvme(NvmeConfig {
-            dir: nvme_dir.clone(),
-            nvme_frames: 96,
-            queue_depth: 128,
-        });
-        cfg.max_leases = 256;
-
-        let res = VeriCache::<NoTransport, _, _, _>::with_session(
-            cfg,
-            Vec::new(),
-            DefaultPolicy::default(),
-            |cache| {
-                let buf = vec![0x77u8; 4096];
-                let keys: Vec<ObjectKey> = (0..64u64).map(key).collect();
-                for &k in &keys {
-                    cache.put_host(k, &buf)?;
-                }
-
-                // Append misses at the end to verify miss handling in pipelined path.
-                let mut query = keys.clone();
-                for i in 500..508u64 {
-                    query.push(key(i));
-                }
-
-                // Track slot emit/sync sequence to prove true double-buffered overlap:
-                // emit(0) -> emit(1) -> sync(0) -> emit(0) -> sync(1) -> ... -> sync(last).
-                let events: std::cell::RefCell<Vec<(&'static str, usize)>> =
-                    std::cell::RefCell::new(Vec::new());
-                let in_flight_slots = std::cell::RefCell::new([false; 2]);
-                let mut total_emitted = 0usize;
-
-                let hits = cache.with_gpu_read_batch_pipelined(
-                    &query,
-                    |slot, entries| {
-                        assert!(slot <= 1);
-                        let mut slots = in_flight_slots.borrow_mut();
-                        assert!(!slots[slot], "slot {slot} must be synced before reuse");
-                        assert!(!entries.is_empty());
-                        for &(gi, src) in entries {
-                            assert!(gi < 64);
-                            match src {
-                                BatchReadSource::PinnedHost(addr) => {
-                                    assert_ne!(addr, 0);
-                                    assert_eq!(addr % 4096, 0);
-                                }
-                                BatchReadSource::GpuDevice(_) => {
-                                    panic!("unexpected GPU hit in CPU-only test");
-                                }
-                            }
-                        }
-                        slots[slot] = true;
-                        total_emitted += entries.len();
-                        events.borrow_mut().push(("emit", slot));
-                        Ok(())
-                    },
-                    |slot| {
-                        assert!(slot <= 1);
-                        let mut slots = in_flight_slots.borrow_mut();
-                        assert!(slots[slot], "sync called on idle slot {slot}");
-                        slots[slot] = false;
-                        events.borrow_mut().push(("sync", slot));
-                        Ok(())
-                    },
-                )?;
-
-                let events = events.into_inner();
-                let in_flight_slots = in_flight_slots.into_inner();
-                assert_eq!(total_emitted, 64);
-                assert!(hits[..64].iter().all(|h| h.is_some()));
-                assert!(hits[64..].iter().all(|h| h.is_none()));
-                assert!(!in_flight_slots[0] && !in_flight_slots[1]);
-                // Verify true double-buffered overlap: first two events must be emit(0), emit(1), then sync(0).
-                assert!(events.len() >= 6, "expected >=3 chunks, got {events:?}");
-                assert_eq!(events[0], ("emit", 0));
-                assert_eq!(events[1], ("emit", 1));
-                assert_eq!(events[2], ("sync", 0));
-                assert_eq!(cache.engine().core().free_lease_count(), 256);
-
-                // Verify zero leaked leases when on_chunk_emit returns an error mid-pipeline.
-                let mut emit_calls = 0usize;
-                let err_emit = cache.with_gpu_read_batch_pipelined(
-                    &keys,
-                    |_slot, _entries| {
-                        emit_calls += 1;
-                        if emit_calls == 2 {
-                            return Err(CacheError::Init("simulated emit failure".into()));
-                        }
-                        Ok(())
-                    },
-                    |_slot| Ok(()),
-                );
-                assert!(err_emit.is_err());
-                assert_eq!(
-                    cache.engine().core().free_lease_count(),
-                    256,
-                    "zero leaked leases on on_chunk_emit error"
-                );
-
-                // Verify zero leaked leases when on_chunk_sync returns an error mid-pipeline.
-                let mut sync_calls = 0usize;
-                let err_sync = cache.with_gpu_read_batch_pipelined(
-                    &keys,
-                    |_slot, _entries| Ok(()),
-                    |_slot| {
-                        sync_calls += 1;
-                        if sync_calls == 1 {
-                            return Err(CacheError::Init("simulated sync failure".into()));
-                        }
-                        Ok(())
-                    },
-                );
-                assert!(err_sync.is_err());
-                assert_eq!(
-                    cache.engine().core().free_lease_count(),
-                    256,
-                    "zero leaked leases on on_chunk_sync error"
-                );
-                Ok(())
-            },
-        );
-
-        let _ = std::fs::remove_dir_all(&nvme_dir);
-        res.expect("gpu_read_batch_pipelined_double_buffer_overlap_and_error_lease_cleanup");
-    }
-
-    #[test]
-    #[cfg(feature = "nvme")]
-    fn async_spill_watermark_burst_writes_keep_all_keys_resident() {
-        use crate::policy::{CascadeTiering, LruEviction, PolicySet, ProbeAllPeers};
-
-        let nvme_dir = temp_nvme_dir("async_spill_burst");
-        let mut cfg = StorageConfig::new(0, 4096, 16).with_nvme(NvmeConfig {
-            dir: nvme_dir.clone(),
-            nvme_frames: 96,
-            queue_depth: 128,
-        });
-        cfg.max_leases = 256;
-
-        let policy = PolicySet::new(
-            LruEviction::new(),
-            CascadeTiering::serving_dram_first(8, 32),
-            ProbeAllPeers,
-        );
-
-        let res =
-            VeriCache::<NoTransport, _, _, _>::with_session(cfg, Vec::new(), policy, |cache| {
-                // Burst-write 80 keys (> 16 DRAM capacity, fits in 16 DRAM + 96 NVMe)
-                // via with_host_write_batch.
-                let keys: Vec<ObjectKey> = (0..80u64).map(key).collect();
-                let written = cache.with_host_write_batch(
-                    &keys,
-                    |_gi, addr| {
-                        assert_ne!(addr, 0);
-                        Ok(())
-                    },
-                    || Ok(()),
-                )?;
-                assert_eq!(written, 80);
-
-                // Drain any in-flight async spills and verify ZERO cold blocks were dropped.
-                for _ in 0..16 {
-                    let _ = cache.poll()?;
-                }
-                let locs = cache.contains_batch_local(&keys);
-                let missing = locs.iter().filter(|l| l.is_none()).count();
-                assert_eq!(
-                    missing, 0,
-                    "no cold blocks may be silently dropped during burst spill"
-                );
-                let nvme_count = locs
-                    .iter()
-                    .filter(|l| **l == Some(HitLocation::LocalNvme))
-                    .count();
-                assert!(
-                    nvme_count >= 60,
-                    "expected >=60 keys spilled to NVMe, got {nvme_count}"
-                );
-                Ok(())
+    fn frame_slot_and_addrs(
+        &self,
+        arena: ArenaId,
+        tier: TierKind,
+        frame: FrameId,
+    ) -> Result<(u32, Option<DeviceAddr>, Option<HostAddr>, usize), CacheError> {
+        let Some(rec) = self.arenas.get(&arena) else {
+            return Err(CacheError::InvalidArgument {
+                detail: format!("unknown ArenaId({})", arena.0),
             });
-
-        let _ = std::fs::remove_dir_all(&nvme_dir);
-        res.expect("async_spill_watermark_burst_writes_keep_all_keys_resident");
+        };
+        let Some((_, first, count)) = rec.tier_range(tier) else {
+            return Err(CacheError::Unsupported {
+                detail: format!("tier {tier:?} not configured on arena {}", arena.0),
+            });
+        };
+        if frame.0 < first || frame.0 - first >= count {
+            return Err(CacheError::InvalidArgument {
+                detail: format!(
+                    "frame {} out of bounds for arena {} {tier:?}",
+                    frame.0, arena.0
+                ),
+            });
+        }
+        let slot_index = frame.0 - first;
+        let (device_addr, host_addr) = match tier {
+            TierKind::Gpu => {
+                let daddr = with_engine!(&self.engine, |eng| {
+                    eng.device_frame_slice(frame)
+                        .and_then(|s| DeviceAddr::new(s.device_addr() as u64))
+                });
+                (daddr, None)
+            }
+            TierKind::Dram => {
+                let haddr = with_engine!(&self.engine, |eng| {
+                    eng.host_for_arena(arena)
+                        .and_then(|h| HostAddr::new(h.frame_slice(frame).addr()))
+                });
+                (None, haddr)
+            }
+            TierKind::Nvme => (None, None),
+        };
+        Ok((slot_index, device_addr, host_addr, rec.block_size))
     }
 
-    #[test]
-    fn catalog_buckets_scale_with_total_frames() {
-        // Small config keeps DEFAULT_BUCKETS (4096).
-        let small_cfg = StorageConfig::new(0, 4096, 16);
-        VeriCache::<NoTransport, _, _, _>::with_session(
-            small_cfg,
-            Vec::new(),
-            DefaultPolicy::default(),
-            |cache| {
-                assert_eq!(
-                    cache.engine().core().catalog_bucket_count(),
-                    vericache_core::catalog::DEFAULT_BUCKETS
-                );
-                Ok(())
-            },
+    fn pin_existing_frame(
+        &mut self,
+        arena: ArenaId,
+        tier: TierKind,
+        key: ObjectKey,
+        frame: FrameId,
+    ) -> Result<BlockRef, CacheError> {
+        let (slot_index, device_addr, host_addr, byte_len) =
+            self.frame_slot_and_addrs(arena, tier, frame)?;
+        let version = self
+            .arenas
+            .get(&arena)
+            .and_then(|a| a.tier_id(tier))
+            .and_then(|tid| with_engine!(&self.engine, |eng| eng.lookup_tier(key, tid)))
+            .map(|(_, v)| v);
+        let reuse_existing = self.frame_cells.get(&frame.0).and_then(|existing| {
+            let g = existing.lock().ok()?;
+            if g.state == BlockState::Published && (version.is_none() || g.version == version) {
+                Some(Arc::clone(existing))
+            } else {
+                None
+            }
+        });
+        let cell = if let Some(existing) = reuse_existing {
+            existing
+        } else {
+            let c = Arc::new(Mutex::new(BlockCellState {
+                state: BlockState::Published,
+                version,
+                readiness: Readiness::Ready,
+            }));
+            self.frame_cells.insert(frame.0, Arc::clone(&c));
+            c
+        };
+        self.pin_frame_internal(
+            frame,
+            arena,
+            tier,
+            key,
+            slot_index,
+            device_addr,
+            host_addr,
+            byte_len,
+            cell,
         )
-        .expect("small catalog bucket check");
-
-        // Two buckets per frame round up to 16384 buckets.
-        let large_cfg = StorageConfig::new(0, 4096, 5000);
-        VeriCache::<NoTransport, _, _, _>::with_session(
-            large_cfg,
-            Vec::new(),
-            DefaultPolicy::default(),
-            |cache| {
-                assert_eq!(cache.engine().core().catalog_bucket_count(), 16384);
-                let k = key(42);
-                let data = vec![0xABu8; 4096];
-                cache.put_host(k, &data)?;
-                let mut out = vec![0u8; 4096];
-                let hit = cache.get_into_host(k, &mut out)?.expect("hit");
-                assert_eq!(hit.location, HitLocation::LocalDram);
-                assert_eq!(out, data);
-                Ok(())
-            },
-        )
-        .expect("scaled catalog bucket check");
     }
 
-    #[test]
-    fn stale_grant_revoked_during_ensure_tier_space_never_panics() {
-        // Regression test for the live Run 1 panic:
-        //   "swap_remove index (is 0) should be < len (is 0)"
-        // Simulates `pending_inbound_grants` being mutated/emptied by peer revocation
-        // inside `ensure_tier_space` between initial presence check and grant pop.
-        #[derive(Debug, PartialEq, Eq)]
-        struct FakeGrant {
-            req_id: u64,
+    fn make_sealing_or_pinned_ref(
+        &mut self,
+        frame: FrameId,
+        arena: ArenaId,
+        tier: TierKind,
+        key: ObjectKey,
+        byte_len: usize,
+        cell: BlockCell,
+    ) -> Result<BlockRef, CacheError> {
+        let (slot_index, device_addr, host_addr, _) =
+            self.frame_slot_and_addrs(arena, tier, frame)?;
+        // Try acquiring a verified CacheCore read lease (works for Published and parked GPU Sealing).
+        if let Ok(bref) = self.pin_frame_internal(
+            frame,
+            arena,
+            tier,
+            key,
+            slot_index,
+            device_addr,
+            host_addr,
+            byte_len,
+            Arc::clone(&cell),
+        ) {
+            return Ok(bref);
+        }
+        // Checked-out Sealing (NVMe/RDMA/virtual-host): return handle tracked by `BlockCell` until Published.
+        let lease_id = self.next_lease_id;
+        self.next_lease_id = self.next_lease_id.saturating_add(1);
+        self.deferred_pin_leases
+            .entry(frame.0)
+            .or_default()
+            .insert(lease_id);
+        self.lease_id_to_frame.insert(lease_id, frame);
+        Ok(BlockRef(Arc::new(BlockRefInner {
+            cache_id: self.cache_id,
+            arena,
+            tier,
+            key,
+            slot_index,
+            frame,
+            device_addr,
+            host_addr,
+            byte_len,
+            lease_id,
+            cell,
+            return_queue: Arc::clone(&self.return_queue),
+        })))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pin_frame_internal(
+        &mut self,
+        frame: FrameId,
+        arena: ArenaId,
+        tier: TierKind,
+        key: ObjectKey,
+        slot_index: u32,
+        device_addr: Option<DeviceAddr>,
+        host_addr: Option<HostAddr>,
+        byte_len: usize,
+        cell: BlockCell,
+    ) -> Result<BlockRef, CacheError> {
+        let lease_id = self.next_lease_id;
+        self.next_lease_id = self.next_lease_id.saturating_add(1);
+
+        // Coalesce onto an already-held CacheCore ReadLeaseHandle for `frame` if present.
+        if let Some(active) = self.active_frame_leases.get_mut(&frame.0) {
+            active.lease_ids.insert(lease_id);
+            self.lease_id_to_frame.insert(lease_id, frame);
+            let shared_cell = Arc::clone(&active.cell);
+            return Ok(BlockRef(Arc::new(BlockRefInner {
+                cache_id: self.cache_id,
+                arena,
+                tier,
+                key,
+                slot_index,
+                frame,
+                device_addr,
+                host_addr,
+                byte_len,
+                lease_id,
+                cell: shared_cell,
+                return_queue: Arc::clone(&self.return_queue),
+            })));
         }
 
-        // Case 1: Single grant (pos=0) is revoked during `ensure_tier_space` -> len becomes 0.
-        let mut grants = vec![FakeGrant { req_id: 101 }];
-        assert!(grants.iter().any(|g| g.req_id == 101));
-        // Simulate peer.rs:6023 removing revoked grant inside `ensure_tier_space` (Ok or Err):
-        grants.clear();
-        assert_eq!(pop_matching(&mut grants, |g| g.req_id == 101), None);
+        let (instance, shares) = self.caps.instance_and_shares();
+        let acquired: Option<(ReadLeaseHandle, Tracked<ShareCap>)> = match tier {
+            TierKind::Gpu => with_engine_mut!(&mut self.engine, |eng| {
+                eng.pin_gpu_by_frame(instance, shares, frame)
+            })
+            .map_err(|e| CacheError::from_core(e, "pin_gpu_by_frame"))?
+            .map(|l| (l.handle, l.cap)),
+            TierKind::Dram => with_engine_mut!(&mut self.engine, |eng| {
+                eng.pin_host_by_frame(instance, shares, frame)
+            })
+            .map_err(|e| CacheError::from_core(e, "pin_host_by_frame"))?
+            .map(|l| (l.handle, l.cap)),
+            TierKind::Nvme => with_engine_mut!(&mut self.engine, |eng| {
+                eng.pin_published_by_frame(instance, shares, frame)
+            })
+            .map_err(|e| CacheError::from_core(e, "pin_published_by_frame"))?
+            .map(|(h, _, c)| (h, c)),
+        };
 
-        // Case 2: Earlier grant (pos=0) is revoked during `ensure_tier_space`, shifting target
-        // grant from index 1 -> index 0. Re-lookup finds and pops the exact matching grant.
-        let mut grants2 = vec![FakeGrant { req_id: 201 }, FakeGrant { req_id: 202 }];
-        assert!(grants2.iter().any(|g| g.req_id == 202));
-        // Simulate peer.rs:6023 revoking req_id=201 via swap_remove(0) -> [202] at index 0.
-        let _ = pop_matching(&mut grants2, |g| g.req_id == 201);
-        assert_eq!(
-            pop_matching(&mut grants2, |g| g.req_id == 202),
-            Some(FakeGrant { req_id: 202 })
-        );
-        assert!(grants2.is_empty());
-    }
+        let Some((handle, cap)) = acquired else {
+            return Err(CacheError::Busy {
+                detail: format!("frame {} is not pinnable in current state", frame.0),
+            });
+        };
 
-    #[test]
-    #[cfg(feature = "nvme")]
-    fn peer_nvme_reaped_frame_survives_dram_pressure() {
-        let nvme_dir = temp_nvme_dir("peer_nvme_reap_survive");
-        let mut cfg = StorageConfig::new(0, 4096, 4).with_nvme(NvmeConfig {
-            dir: nvme_dir.clone(),
-            nvme_frames: 16,
-            queue_depth: 64,
-        });
-        cfg.max_leases = 128;
-
-        let res = VeriCache::<NoTransport, _, _, _>::with_session(
-            cfg,
-            Vec::new(),
-            DefaultPolicy::default(),
-            |cache| {
-                let buf = vec![0x42u8; 4096];
-                // Fill 4 DRAM frames and spill keys 0..2 to NVMe; keys 2..6 fill DRAM.
-                for i in 0..6u64 {
-                    cache.put_host(key(i), &buf)?;
-                }
-                assert_eq!(cache.contains_local(key(0)), Some(HitLocation::LocalNvme));
-                assert_eq!(cache.contains_local(key(1)), Some(HitLocation::LocalNvme));
-
-                // Stage async peer NVMe warm for key(0) and reap via reap_completed_peer_nvme_fetches.
-                let nvme_tier = cache.engine().nvme_tier().unwrap();
-                let nf0 = cache
-                    .lookup_tier_fast(key(0), TierKind::LocalNvme, nvme_tier)
-                    .expect("key(0) on NVMe");
-                cache.ensure_tier_space(TierKind::HostDram)?;
-                let (df0, ticket0) = cache.stage_nvme_to_dram_one(nf0)?;
-                let _ = cache.submit_staged_nvme()?;
-                cache.pending_peer_nvme_fetches.push(PendingPeerNvmeFetch {
-                    peer_idx: 0,
-                    req_id: 77,
-                    key: key(0),
-                    nvme_frame: nf0,
-                    dram_frame: df0,
-                    ticket: ticket0,
-                });
-                while !cache.pending_peer_nvme_fetches.is_empty() {
-                    if cache.reap_completed_peer_nvme_fetches() == 0 {
-                        std::thread::yield_now();
-                    }
-                }
-                // Freshly reaped peer NVMe frame is now in DRAM at MRU.
-                assert_eq!(cache.contains_local(key(0)), Some(HitLocation::LocalDram));
-
-                // Subsequent ensure_tier_space(HostDram) (as in Phase 3 staging the next peer
-                // NVMe warm for key(1)) must NOT evict key(0) before its ReadGrant completes.
-                cache.ensure_tier_space(TierKind::HostDram)?;
-                assert_eq!(
-                    cache.contains_local(key(0)),
-                    Some(HitLocation::LocalDram),
-                    "just-reaped peer NVMe frame must not be immediately evicted by ensure_tier_space"
-                );
-
-                Ok(())
+        let mut lease_ids = BTreeSet::new();
+        lease_ids.insert(lease_id);
+        self.active_frame_leases.insert(
+            frame.0,
+            ActiveFrameLease {
+                handle,
+                cap,
+                arena,
+                tier,
+                key,
+                lease_ids,
+                cell: Arc::clone(&cell),
             },
         );
+        self.lease_id_to_frame.insert(lease_id, frame);
+        let is_published = with_engine!(&self.engine, |eng| eng.frame_state(frame)
+            == Some(STATE_PUBLISHED));
+        if is_published {
+            self.event_ring
+                .push(CacheEvent::Pinned { arena, tier, key });
+        }
 
-        let _ = std::fs::remove_dir_all(&nvme_dir);
-        res.expect("peer_nvme_reaped_frame_survives_dram_pressure");
+        Ok(BlockRef(Arc::new(BlockRefInner {
+            cache_id: self.cache_id,
+            arena,
+            tier,
+            key,
+            slot_index,
+            frame,
+            device_addr,
+            host_addr,
+            byte_len,
+            lease_id,
+            cell,
+            return_queue: Arc::clone(&self.return_queue),
+        })))
     }
 
-    #[test]
-    fn window_aware_donor_throttle_and_requester_headroom_prevent_fake_misses() {
-        // 1. Requester-side headroom leaves 25% of Type-2B windows free for LOCAL_INV CQE turnaround.
-        assert_eq!(requester_peer_pipeline_cap(16, 16, 585), 12);
-        assert_eq!(requester_peer_pipeline_cap(32, 16, 585), 16);
-        assert_eq!(requester_peer_pipeline_cap(4, 16, 585), 3);
-        assert_eq!(requester_peer_pipeline_cap(1, 16, 585), 1);
-        assert_eq!(requester_peer_pipeline_cap(0, 16, 585), 0);
-
-        // 2. Donor-side window throttle: with 2 free windows and 4 ready DRAM hits + 1 true miss,
-        //    admits exactly 2 hits + 1 true miss immediately and parks 2 excess hits in
-        //    `deferred_peer_fetches` (never feeding > bind_budget hits to `serve_bind`).
-        let inbound: Vec<(u64, ObjectKey, bool /* is_ready_hit */)> = vec![
-            (1, key(1), true),
-            (2, key(2), true),
-            (3, key(3), false), // true miss
-            (4, key(4), true),
-            (5, key(5), true),
-        ];
-        let mut bind_budget = 2usize;
-        let mut immediate = Vec::new();
-        let mut deferred = Vec::new();
-        for (req_id, k, is_ready_hit) in inbound {
-            if is_ready_hit {
-                if admit_within_bind_budget(&mut bind_budget) {
-                    immediate.push((req_id, k));
-                } else {
-                    deferred.push((req_id, k));
-                }
+    fn promote_deferred_pins(
+        &mut self,
+        frame: FrameId,
+        arena: ArenaId,
+        tier: TierKind,
+        key: ObjectKey,
+        cell: BlockCell,
+    ) {
+        if let Some(lease_ids) = self.deferred_pin_leases.remove(&frame.0)
+            && !lease_ids.is_empty()
+        {
+            if let Some(active) = self.active_frame_leases.get_mut(&frame.0) {
+                active.lease_ids.extend(lease_ids);
             } else {
-                immediate.push((req_id, k));
+                let (instance, shares) = self.caps.instance_and_shares();
+                let acquired: Option<(ReadLeaseHandle, Tracked<ShareCap>)> = match tier {
+                    TierKind::Gpu => with_engine_mut!(&mut self.engine, |eng| {
+                        eng.pin_gpu_by_frame(instance, shares, frame)
+                    })
+                    .ok()
+                    .flatten()
+                    .map(|l| (l.handle, l.cap)),
+                    TierKind::Dram => with_engine_mut!(&mut self.engine, |eng| {
+                        eng.pin_host_by_frame(instance, shares, frame)
+                    })
+                    .ok()
+                    .flatten()
+                    .map(|l| (l.handle, l.cap)),
+                    TierKind::Nvme => with_engine_mut!(&mut self.engine, |eng| {
+                        eng.pin_published_by_frame(instance, shares, frame)
+                    })
+                    .ok()
+                    .flatten()
+                    .map(|(h, _, c)| (h, c)),
+                };
+                if let Some((handle, cap)) = acquired {
+                    self.active_frame_leases.insert(
+                        frame.0,
+                        ActiveFrameLease {
+                            handle,
+                            cap,
+                            arena,
+                            tier,
+                            key,
+                            lease_ids,
+                            cell,
+                        },
+                    );
+                }
             }
         }
-        assert_eq!(bind_budget, 0);
-        assert_eq!(immediate, vec![(1, key(1)), (2, key(2)), (3, key(3))]);
-        assert_eq!(deferred, vec![(4, key(4)), (5, key(5))]);
-
-        // Next poll after LOCAL_INV frees 2 windows: deferred hits drain first in FIFO order.
-        bind_budget = 2;
-        let mut next_immediate = Vec::new();
-        for (req_id, k) in deferred {
-            assert!(admit_within_bind_budget(&mut bind_budget));
-            next_immediate.push((req_id, k));
+        // Emit `Pinned` strictly AFTER `Published` for BOTH newly promoted deferred pins and
+        // parked-token Sealing GPU frames pinned prior to publish (e.g., `freeze_async`).
+        if self.active_frame_leases.contains_key(&frame.0) {
+            self.event_ring
+                .push(CacheEvent::Pinned { arena, tier, key });
         }
-        assert_eq!(next_immediate, vec![(4, key(4)), (5, key(5))]);
+    }
+}
+
+/// Borrowed single-arena view over [`VeriCache`], eliminating repeated [`ArenaId`] arguments.
+pub struct ArenaView<'a> {
+    cache: &'a mut VeriCache,
+    id: ArenaId,
+}
+
+impl<'a> ArenaView<'a> {
+    #[inline]
+    pub fn id(&self) -> ArenaId {
+        self.id
     }
 
-    #[test]
-    fn host_slab_region_covers_all_batch_write_and_read_frame_addresses() {
-        let cfg = StorageConfig::new(0, 4096, 8);
-        let mut storage = NodeStorage::<crate::CpuOnlyRuntime>::new_with_runtime(cfg).unwrap();
-        let node_region = storage.host_slab_region();
-        assert_ne!(node_region.base_addr, 0);
-        assert_eq!(node_region.frame_size, 4096);
-        assert_eq!(node_region.num_frames, 8);
-        assert_eq!(node_region.byte_len, 4096 * 8);
-        assert!(node_region.alignment >= 4096);
-        assert_eq!(node_region.base_addr % node_region.alignment, 0);
-
-        let mut attached = storage.attach_tiers().unwrap();
-        let mut cache = attached
-            .open_cache::<NoTransport, _, _, _>(Vec::new(), DefaultPolicy::default())
-            .unwrap();
-        assert_eq!(cache.host_slab_region(), node_region);
-        assert!(!cache.is_host_pinned());
-
-        cache.set_external_host_pinned(true);
-        assert!(cache.is_host_pinned());
-
-        let slab_start = node_region.base_addr;
-        let slab_end = slab_start + node_region.byte_len;
-        let keys = [key(10), key(11), key(12)];
-
-        let written = cache
-            .with_host_write_batch(
-                &keys,
-                |_idx, host_addr| {
-                    assert!(host_addr >= slab_start);
-                    assert!(host_addr + 4096 <= slab_end);
-                    assert_eq!((host_addr - slab_start) % 4096, 0);
-                    Ok(())
-                },
-                || Ok(()),
-            )
-            .unwrap();
-        assert_eq!(written, keys.len());
-
-        let hits = cache
-            .with_gpu_read_batch_pipelined(
-                &keys,
-                |_slot, entries| {
-                    for &(_idx, src) in entries {
-                        match src {
-                            BatchReadSource::PinnedHost(addr) => {
-                                assert!(addr >= slab_start);
-                                assert!(addr + 4096 <= slab_end);
-                                assert_eq!((addr - slab_start) % 4096, 0);
-                            }
-                            BatchReadSource::GpuDevice(_) => panic!("unexpected GPU tier hit"),
-                        }
-                    }
-                    Ok(())
-                },
-                |_slot| Ok(()),
-            )
-            .unwrap();
-        assert!(hits.iter().all(|h| h.is_some()));
-
-        cache.set_external_host_pinned(false);
-        assert!(!cache.is_host_pinned());
-        cache.shutdown().unwrap();
+    pub fn alloc_mut(&mut self, tier: TierKind) -> Result<MutBlock, CacheError> {
+        self.cache.alloc_mut(self.id, tier)
     }
+
+    pub fn put_host(
+        &mut self,
+        key: ObjectKey,
+        data: &[u8],
+        mode: SealMode,
+    ) -> Result<FreezeOutcome, CacheError> {
+        self.cache.put_host(self.id, key, data, mode)
+    }
+
+    pub fn locate(&self, key: ObjectKey) -> BlockPresence {
+        self.cache.locate(self.id, key)
+    }
+
+    pub fn locate_batch(&self, keys: &[ObjectKey], out: &mut Vec<BlockPresence>) {
+        self.cache.locate_batch(self.id, keys, out)
+    }
+
+    pub fn resident_tiers(&self, key: ObjectKey) -> TierMask {
+        self.cache.resident_tiers(self.id, key)
+    }
+
+    pub fn pin(&mut self, key: ObjectKey, tier: TierKind) -> Result<Option<BlockRef>, CacheError> {
+        self.cache.pin(self.id, key, tier)
+    }
+
+    pub fn pin_hottest(&mut self, key: ObjectKey) -> Result<Option<BlockRef>, CacheError> {
+        self.cache.pin_hottest(self.id, key)
+    }
+
+    pub fn copy_to_tier_async(
+        &mut self,
+        key: ObjectKey,
+        src_tier: TierKind,
+        dst_tier: TierKind,
+        opts: &TransferOpts,
+    ) -> Result<CopyOutcome, CacheError> {
+        self.cache
+            .copy_to_tier_async(self.id, key, src_tier, dst_tier, opts)
+    }
+
+    pub fn pull_from_peer_async(
+        &mut self,
+        peer: PeerId,
+        key: ObjectKey,
+        dst_tier: TierKind,
+        opts: &TransferOpts,
+    ) -> Result<PullHandle, CacheError> {
+        self.cache
+            .pull_from_peer_async(peer, self.id, key, dst_tier, opts)
+    }
+
+    pub fn evict(
+        &mut self,
+        key: ObjectKey,
+        tier: TierKind,
+        mode: EvictMode,
+    ) -> Result<EvictOutcome, CacheError> {
+        self.cache.evict(self.id, key, tier, mode)
+    }
+
+    pub fn reclaim(&mut self, tier: TierKind, budget: usize) -> usize {
+        self.cache.reclaim(self.id, tier, budget)
+    }
+
+    pub fn tier_stats(&self, tier: TierKind) -> Option<TierStats> {
+        self.cache.tier_stats(self.id, tier)
+    }
+
+    pub fn host_slab_region(&self) -> Option<HostSlabRegion> {
+        self.cache.host_slab_region(self.id)
+    }
+}
+
+#[cfg(feature = "rdma")]
+fn init_rdma_hub(caps: &mut ShardCaps, config: RdmaHubConfig) -> Result<RdmaHub, CacheError> {
+    let count = DeviceContext::count().map_err(|e| CacheError::Init {
+        detail: format!("ibv_get_device_list failed ({})", e.0),
+    })?;
+    let mut selected: Option<DeviceContext> = None;
+    for index in 0..count {
+        let dev = DeviceContext::open(index, caps.node).map_err(|e| CacheError::Init {
+            detail: format!("open RDMA verbs device {index} failed ({})", e.0),
+        })?;
+        if config
+            .device_name
+            .as_deref()
+            .is_some_and(|n| n != dev.name())
+        {
+            let _ = dev.close();
+            continue;
+        }
+        let type2 = dev.supports_type_2().map_err(|e| CacheError::Init {
+            detail: format!("query Type-2 MW capability failed ({})", e.0),
+        })?;
+        if type2 {
+            let pd =
+                ProtectionDomain::new(&dev, caps.mint_rdma()).map_err(|e| CacheError::Init {
+                    detail: format!("probe PD creation failed ({})", e.0),
+                })?;
+            let supported = match alloc_window(&pd, caps.mint_rdma()) {
+                Ok(w) => {
+                    let _ = dealloc_window(w);
+                    true
+                }
+                Err(RdmaError(38)) | Err(RdmaError(95)) => false,
+                Err(e) => {
+                    let _ = pd.destroy();
+                    let _ = dev.close();
+                    return Err(CacheError::Init {
+                        detail: format!("probe ibv_alloc_mw(TYPE_2) failed ({})", e.0),
+                    });
+                }
+            };
+            let _ = pd.destroy();
+            if supported {
+                selected = Some(dev);
+                break;
+            }
+        }
+        let _ = dev.close();
+    }
+
+    let device = selected.ok_or_else(|| CacheError::Init {
+        detail: format!(
+            "no usable Type-2B RDMA device matching {}",
+            config.device_name.as_deref().unwrap_or("any")
+        ),
+    })?;
+    let pd = ProtectionDomain::new(&device, caps.mint_rdma()).map_err(|e| CacheError::Init {
+        detail: format!("ProtectionDomain::new failed ({})", e.0),
+    })?;
+    Ok(RdmaHub {
+        config,
+        device,
+        pd,
+        host_slabs: Vec::new(),
+        gpu_slabs: Vec::new(),
+    })
 }

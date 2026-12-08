@@ -2,7 +2,7 @@ use super::*;
 
 verus! {
 
-impl<'a> RdmaBackend<'a> {
+impl RdmaBackend {
     /// Cooperatively release a `Bound` remote read lease: posts local MW
     /// invalidation first (atomic failure safety) and then calls
     /// `core.unpin_fenced_lease`, retaining the `ReturnedShare` until
@@ -53,10 +53,8 @@ impl<'a> RdmaBackend<'a> {
             final(self).timeline_id == old(self).timeline_id,
             final(self).peer_node == old(self).peer_node,
             final(self).qp == old(self).qp,
-            final(self).host_mr == old(self).host_mr,
-            final(self).gpu_mr == old(self).gpu_mr,
-            final(self).shared_host_mr == old(self).shared_host_mr,
-            final(self).shared_gpu_mr == old(self).shared_gpu_mr,
+            final(self).host_mrs == old(self).host_mrs,
+            final(self).gpu_mrs == old(self).gpu_mrs,
             final(self).window_pool.pd() == old(self).window_pool.pd(),
             final(self).pending() == old(self).pending(),
             final(self).completed_pulls == old(self).completed_pulls,
@@ -93,7 +91,7 @@ impl<'a> RdmaBackend<'a> {
         hide(replica_valid);
         hide(complete_receipts);
         hide(FrameTable::same_directory);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(FrameTable::same_other_pins);
         proof {
             reveal(rdma_leases_valid);
@@ -236,11 +234,9 @@ impl<'a> RdmaBackend<'a> {
                 &before_core.ledger_spec()@,
                 &core.ledger_spec()@,
             );
-            lemma_rdma_all_slabs_same_directory(
-                &self.host_mr,
-                &self.gpu_mr,
-                self.shared_host_mr,
-                self.shared_gpu_mr,
+            lemma_rdma_slabs_same_directory(
+                self.host_mrs@,
+                self.gpu_mrs@,
                 &before_core,
                 core,
                 self.window_pool.pd(),
@@ -290,7 +286,7 @@ impl<'a> RdmaBackend<'a> {
             reveal(core_transition);
             reveal(FrameTable::same_directory);
             reveal(FrameTable::same_layout);
-            reveal(FrameTable::preserves_initializing);
+            reveal(FrameTable::preserves_in_flight);
             broadcast use {vstd::imap::group_imap_lemmas, vstd::iset::group_iset_lemmas};
 
             assert(rdma_data_events(rdma::CqSnapshot::of(self.cq)) =~= rdma_data_events(before_cq));
@@ -340,10 +336,8 @@ impl<'a> RdmaBackend<'a> {
             final(self).timeline_id == old(self).timeline_id,
             final(self).peer_node == old(self).peer_node,
             final(self).qp == old(self).qp,
-            final(self).host_mr == old(self).host_mr,
-            final(self).gpu_mr == old(self).gpu_mr,
-            final(self).shared_host_mr == old(self).shared_host_mr,
-            final(self).shared_gpu_mr == old(self).shared_gpu_mr,
+            final(self).host_mrs == old(self).host_mrs,
+            final(self).gpu_mrs == old(self).gpu_mrs,
             final(self).cq == old(self).cq,
             final(self).window_pool.pd() == old(self).window_pool.pd(),
             match r {
@@ -476,16 +470,12 @@ impl<'a> RdmaBackend<'a> {
             final(self).timeline_id == old(self).timeline_id,
             final(self).peer_node == old(self).peer_node,
             final(self).qp == old(self).qp,
-            final(self).host_mr == old(self).host_mr,
-            final(self).gpu_mr == old(self).gpu_mr,
-            final(self).shared_host_mr == old(self).shared_host_mr,
-            final(self).shared_gpu_mr == old(self).shared_gpu_mr,
+            final(self).host_mrs == old(self).host_mrs,
+            final(self).gpu_mrs == old(self).gpu_mrs,
             final(self).cq == old(self).cq,
             final(self).window_pool.pd() == old(self).window_pool.pd(),
-            final(self).host_mr == old(self).host_mr,
-            final(self).gpu_mr == old(self).gpu_mr,
-            final(self).shared_host_mr == old(self).shared_host_mr,
-            final(self).shared_gpu_mr == old(self).shared_gpu_mr,
+            final(self).host_mrs == old(self).host_mrs,
+            final(self).gpu_mrs == old(self).gpu_mrs,
             match r {
                 Err(_) => final(self).window_pool.slots@ == old(self).window_pool.slots@
                     && final(self).window_pool.free@ == old(self).window_pool.free@
@@ -648,7 +638,7 @@ impl<'a> RdmaBackend<'a> {
         Tracked(instance): Tracked<&TransferInstance>,
         Ghost(before_core): Ghost<CacheCore>,
         Ghost(after_pin_core): Ghost<CacheCore>,
-        Ghost(before_pool): Ghost<WindowPool<'a>>,
+        Ghost(before_pool): Ghost<WindowPool>,
         Ghost(before_leases): Ghost<Seq<ActiveRemoteLease>>,
         Ghost(share): Ghost<TransferShare>,
     )
@@ -691,24 +681,8 @@ impl<'a> RdmaBackend<'a> {
             forall|i: int|
                 0 <= i < before_leases.len() ==> (#[trigger] before_leases[i]).mw_slot != mw_slot,
             rdma_leases_valid(before_leases, &before_pool, &old(self).qp, &before_core),
-            !(old(self).host_mr is Some && old(self).shared_host_mr is Some),
-            !(old(self).gpu_mr is Some && old(self).shared_gpu_mr is Some),
-            old(self).shared_host_mr matches Some(s) ==> s.well_formed_shared(
-                old(core),
-                old(self).window_pool.pd(),
-            ),
-            old(self).shared_gpu_mr matches Some(s) ==> s.well_formed_shared(
-                old(core),
-                old(self).window_pool.pd(),
-            ),
-            old(self).effective_host_mr_spec() matches Some(s) ==> s.well_formed(
-                old(core),
-                old(self).window_pool.pd(),
-            ),
-            old(self).effective_gpu_mr_spec() matches Some(s) ==> s.well_formed(
-                old(core),
-                old(self).window_pool.pd(),
-            ),
+            old(self).host_mrs_wf(old(core)),
+            old(self).gpu_mrs_wf(old(core)),
             rdma_window_wf(
                 old(self).in_flight_ops,
                 old(self).bitmap,
@@ -744,7 +718,7 @@ impl<'a> RdmaBackend<'a> {
             old(core).timelines_spec() == before_core.timelines_spec(),
             old(core).ledger_spec() == before_core.ledger_spec(),
             old(core).frames_spec().same_directory(&before_core.frames_spec()),
-            old(core).frames_spec().preserves_initializing(&before_core.frames_spec(), None),
+            old(core).frames_spec().preserves_in_flight(&before_core.frames_spec(), None),
             old(core).frames_spec().same_other_pins(&before_core.frames_spec(), Some(frame)),
             frame.0 < old(core).frames_spec().metas_spec().len(),
             old(core).frames_spec().meta(frame).state == STATE_PUBLISHED,
@@ -781,7 +755,7 @@ impl<'a> RdmaBackend<'a> {
             final(core).version_seq_limit_spec() == before_core.version_seq_limit_spec(),
             final(core).active_leases_spec() == before_core.active_leases_spec(),
             final(core).frames_spec().same_directory(&before_core.frames_spec()),
-            final(core).frames_spec().preserves_initializing(&before_core.frames_spec(), None),
+            final(core).frames_spec().preserves_in_flight(&before_core.frames_spec(), None),
             final(core).frames_spec().preserves_fenced_leases(&before_core.frames_spec()),
             peer_foreign_shares_preserved(
                 &before_core,
@@ -797,10 +771,8 @@ impl<'a> RdmaBackend<'a> {
             final(self).cq == old(self).cq,
             final(self).completed_pulls == old(self).completed_pulls,
             final(self).active_leases == old(self).active_leases,
-            final(self).host_mr == old(self).host_mr,
-            final(self).gpu_mr == old(self).gpu_mr,
-            final(self).shared_host_mr == old(self).shared_host_mr,
-            final(self).shared_gpu_mr == old(self).shared_gpu_mr,
+            final(self).host_mrs == old(self).host_mrs,
+            final(self).gpu_mrs == old(self).gpu_mrs,
             final(self).window_pool.pd() == old(self).window_pool.pd(),
             final(self).pending() == old(self).pending(),
             final(self).next_control_wr_id == old(self).next_control_wr_id,
@@ -813,7 +785,7 @@ impl<'a> RdmaBackend<'a> {
         hide(replica_valid);
         hide(complete_receipts);
         hide(FrameTable::same_directory);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(FrameTable::same_other_pins);
         let tracked mut share_cap = share_cap;
         proof {
@@ -859,11 +831,9 @@ impl<'a> RdmaBackend<'a> {
                 &after_pin_core.ledger_spec()@,
                 &core.ledger_spec()@,
             );
-            lemma_rdma_all_slabs_same_directory(
-                &self.host_mr,
-                &self.gpu_mr,
-                self.shared_host_mr,
-                self.shared_gpu_mr,
+            lemma_rdma_slabs_same_directory(
+                self.host_mrs@,
+                self.gpu_mrs@,
                 &after_pin_core,
                 core,
                 self.window_pool.pd(),
@@ -918,7 +888,7 @@ impl<'a> RdmaBackend<'a> {
             }
             reveal(rdma_leases_valid);
             reveal(FrameTable::same_directory);
-            reveal(FrameTable::preserves_initializing);
+            reveal(FrameTable::preserves_in_flight);
             reveal(FrameTable::same_other_pins);
             broadcast use vstd::set::group_set_lemmas;
 
@@ -964,11 +934,11 @@ impl<'a> RdmaBackend<'a> {
             );
             lemma_foreign_shares_identical_pins(&before_core, core, before_leases);
             assert forall|f: FrameId|
-                f.0 < before_core.frames_spec().metas_spec().len() && (
-                #[trigger] before_core.frames_spec().meta(f)).state
-                    == STATE_INITIALIZING implies core.frames_spec().meta(f)
-                == before_core.frames_spec().meta(f) && core.frames_spec().frame(f)
-                == before_core.frames_spec().frame(f) by {
+                f.0 < before_core.frames_spec().metas_spec().len()
+                    && FrameTable::is_in_flight_state(
+                    (#[trigger] before_core.frames_spec().meta(f)).state,
+                ) implies core.frames_spec().meta(f) == before_core.frames_spec().meta(f)
+                && core.frames_spec().frame(f) == before_core.frames_spec().frame(f) by {
                 assert(after_pin_core.frames_spec().meta(f) == before_core.frames_spec().meta(f));
                 assert(after_pin_core.frames_spec().frame(f) == before_core.frames_spec().frame(f));
             }
@@ -978,11 +948,11 @@ impl<'a> RdmaBackend<'a> {
 
 /// Helper preserving `rdma_leases_valid` on rollback of `post_bind` failure
 /// (`pin_fenced_lease` followed immediately by `unpin_fenced_lease` of the same share).
-proof fn lemma_rdma_leases_after_bind_rollback<'a>(
+proof fn lemma_rdma_leases_after_bind_rollback(
     leases: Seq<ActiveRemoteLease>,
-    before_pool: &WindowPool<'a>,
-    after_pool: &WindowPool<'a>,
-    qp: &rdma::QueuePair<'a>,
+    before_pool: &WindowPool,
+    after_pool: &WindowPool,
+    qp: &rdma::QueuePair,
     before_core: &CacheCore,
     after_core: &CacheCore,
     mw_slot: u32,

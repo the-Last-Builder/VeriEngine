@@ -155,7 +155,7 @@ pub open spec fn owned_map_advanced(
         )
 }
 
-impl<'a> QueuePair<'a> {
+impl QueuePair {
     pub open spec fn fence_infos(&self, fence: bool, infos: SubmittedMap) -> IMap<
         TransferEvent,
         EventInfo<TransferDomain>,

@@ -1,6 +1,6 @@
 //! Long-lived resident GPU assets (`ResidentResources`): bound/derived weights,
-//! permanent fixed-address CUDA VMM state pools, persistent carry buffers, and
-//! `VeriCache` external-VMM `PageLedger` sessions.
+//! permanent fixed-address CUDA VMM state pools (merged `Paged` + merged `PerSeq` + `Fixed`),
+//! persistent carry buffers, and monomorphic multi-arena `VeriCache` sessions.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use makos_pool::{
-    CopyPlan, FetchedBlob, PagedFrameLayout, StateSpec, align_frame_size, fetch_host_blob,
-    publish_host_blob,
+    ArenaId, CopyPlan, ObjectKey, PAGED_ARENA, PER_SEQ_ARENA, PagedFrameLayout, PerSeqFrameLayout,
+    PollReport, StateSpec, StreamId, SyncToken, TierKind, VeriCache,
+    probe_local as pool_probe_local,
 };
 use makos_step::{
     BufferKind, CallArg, DType, LaunchTarget, ProgramKind, StateDecl, StateKind, StepGraph,
@@ -17,12 +18,13 @@ use makos_step::{
 };
 use sha2::{Digest, Sha256};
 use vericache::{
-    CascadeTiering, ComputeStreamId, ComputeSyncToken, CpuOnlyRuntime, CudaRuntime, DefaultPolicy,
-    GpuConfig, HitLocation, LruEviction, NoTransport, NvmeConfig, ObjectKey, PageLedger,
-    ProbeAllPeers, ReadHit, StorageConfig, VeriCache,
+    ArenaConfig, CacheConfig, CascadeTiering, DefaultInboundPolicy, DefaultManagedCache,
+    DeviceAddr, DramTierConfig, ExternalDeviceSlab, ExternalStream, GpuBacking, GpuDeviceConfig,
+    GpuTierConfig, HostBacking, HostPinning, LruEviction, ManagedCache, NvmeBacking, NvmeHubConfig,
+    NvmeTierConfig, ProbeAllPeers,
 };
 
-use crate::error::{CudaError, cache_error, pool_error};
+use crate::error::{CudaError, cache_error};
 use crate::memory::{CudaEvent, CudaStream, DeviceBuffer, VmmStateLayout, VmmStatePool};
 use crate::sys::CudaContext;
 use crate::tensors::{
@@ -71,16 +73,16 @@ impl Drop for CacheSessionGuard<'_> {
     }
 }
 
-/// Configuration for opening a [`ResidentCacheSession`] backed by `VeriCache` directly over
-/// [`ResidentResources`]'s permanent fixed-address VMM paged pool.
+/// Configuration for opening a [`ResidentCacheSession`] backed by a monomorphic multi-arena
+/// `VeriCache` directly over [`ResidentResources`]'s permanent fixed-address VMM state pools.
 #[must_use]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResidentCacheConfig {
-    /// Host DRAM frame capacity (must be `>= 1`).
+    /// Host DRAM frame capacity per arena (must be `>= 1`).
     pub dram_frames: u32,
     /// Optional local NVMe directory for `O_DIRECT` spill/promotion.
     pub nvme_dir: Option<PathBuf>,
-    /// Local NVMe frame capacity (used when `nvme_dir` is `Some`).
+    /// Local NVMe frame capacity per arena (used when `nvme_dir` is `Some`).
     pub nvme_frames: u32,
     /// Per-session `VeriCache` version quota carved from the process shard allocator.
     pub version_quota: u64,
@@ -97,7 +99,7 @@ impl ResidentCacheConfig {
         }
     }
 
-    /// Creates a multi-tier session configuration with `dram_frames` Host DRAM frames.
+    /// Creates a multi-tier session configuration with `dram_frames` Host DRAM frames per arena.
     pub fn new(dram_frames: u32) -> Self {
         Self {
             dram_frames: dram_frames.max(1),
@@ -107,7 +109,7 @@ impl ResidentCacheConfig {
         }
     }
 
-    /// Attaches a local NVMe tier (`nvme_frames` frames under `nvme_dir`).
+    /// Attaches a local NVMe tier (`nvme_frames` frames per arena under `nvme_dir`).
     pub fn with_nvme(mut self, nvme_dir: impl Into<PathBuf>, nvme_frames: u32) -> Self {
         self.nvme_dir = Some(nvme_dir.into());
         self.nvme_frames = nvme_frames;
@@ -121,59 +123,115 @@ impl ResidentCacheConfig {
     }
 }
 
-type GpuVeriCache<'v> =
-    VeriCache<'v, NoTransport, LruEviction, CascadeTiering, ProbeAllPeers, CudaRuntime>;
-type CpuVeriCache<'v> =
-    VeriCache<'v, NoTransport, LruEviction, CascadeTiering, ProbeAllPeers, CpuOnlyRuntime>;
-
-enum SessionBackend<'c, 'v> {
-    Gpu(&'c mut GpuVeriCache<'v>),
-    Cpu(&'c mut CpuVeriCache<'v>),
-}
-
 /// Non-generic scoped `VeriCache` session bound directly to [`ResidentResources`]'s permanent
-/// VMM paged pool (zero `CudaRuntime` leakage into upper crates).
+/// VMM paged and per-sequence pools (single lifetime `'r`, zero generics).
 ///
-/// Exposes `&mut dyn vericache::PageLedger` for unified `makos-pool` page management alongside
-/// immutable Host DRAM frame helpers for independent `PerSeq` recurrent state slots.
-pub struct ResidentCacheSession<'r, 'c, 'v> {
+/// Wraps [`DefaultManagedCache`] for policy-driven maintenance (`poll`, `ensure_capacity`) while
+/// exposing [`Self::cache`] / [`Self::cache_mut`] strictly as a pass-through to `makos_pool::Pool`.
+pub struct ResidentCacheSession<'r> {
     resident: &'r ResidentResources,
-    backend: SessionBackend<'c, 'v>,
+    managed: Option<DefaultManagedCache>,
 }
 
-impl ResidentCacheSession<'_, '_, '_> {
-    /// Returns a mutable object-safe [`PageLedger`] view for `makos_pool::Pool` operations.
-    pub fn ledger(&mut self) -> &mut dyn PageLedger {
-        match &mut self.backend {
-            SessionBackend::Gpu(cache) => *cache,
-            SessionBackend::Cpu(cache) => *cache,
+impl<'r> ResidentCacheSession<'r> {
+    fn managed_ref(&self) -> Result<&DefaultManagedCache, CudaError> {
+        self.managed.as_ref().ok_or_else(|| {
+            CudaError::caller_api(
+                "ResidentCacheSession",
+                "active ResidentCacheSession",
+                "shut down",
+                "ResidentCacheSession has already been shut down",
+            )
+        })
+    }
+
+    fn managed_mut_inner(&mut self) -> Result<&mut DefaultManagedCache, CudaError> {
+        self.managed.as_mut().ok_or_else(|| {
+            CudaError::caller_api(
+                "ResidentCacheSession",
+                "active ResidentCacheSession",
+                "shut down",
+                "ResidentCacheSession has already been shut down",
+            )
+        })
+    }
+
+    /// Shared pass-through reference to the underlying [`VeriCache`] for `makos_pool::Pool` queries.
+    pub fn cache(&self) -> &VeriCache {
+        match self.managed.as_ref() {
+            Some(m) => m.core(),
+            None => unreachable!("ResidentCacheSession is active for the duration of the closure"),
         }
     }
 
-    /// Returns a shared object-safe [`PageLedger`] view.
-    pub fn ledger_ref(&self) -> &dyn PageLedger {
-        match &self.backend {
-            SessionBackend::Gpu(cache) => *cache,
-            SessionBackend::Cpu(cache) => *cache,
+    /// Mutable pass-through reference to the underlying [`VeriCache`] for `makos_pool::Pool`
+    /// operations (keeps policy event state coherent via [`ManagedCache::core_mut`]).
+    pub fn cache_mut(&mut self) -> &mut VeriCache {
+        match self.managed.as_mut() {
+            Some(m) => m.core_mut(),
+            None => unreachable!("ResidentCacheSession is active for the duration of the closure"),
         }
     }
 
-    /// Frame byte size of the active `VeriCache` session.
+    /// Shared reference to the policy-managed [`DefaultManagedCache`] wrapper.
+    pub fn managed(&self) -> &DefaultManagedCache {
+        match self.managed.as_ref() {
+            Some(m) => m,
+            None => unreachable!("ResidentCacheSession is active for the duration of the closure"),
+        }
+    }
+
+    /// Mutable reference to the policy-managed [`DefaultManagedCache`] wrapper.
+    pub fn managed_mut(&mut self) -> &mut DefaultManagedCache {
+        match self.managed.as_mut() {
+            Some(m) => m,
+            None => unreachable!("ResidentCacheSession is active for the duration of the closure"),
+        }
+    }
+
+    /// Advances `VeriCache` hardware completions, policy demotions, and reclamation.
+    pub fn poll(&mut self) -> Result<PollReport, CudaError> {
+        self.managed_mut_inner()?.poll().map_err(cache_error)
+    }
+
+    /// Reclaims or starts async demotion to make at least `needed` blocks available in `(arena, tier)`.
+    pub fn ensure_capacity(
+        &mut self,
+        arena: ArenaId,
+        tier: TierKind,
+        needed: usize,
+    ) -> Result<(), CudaError> {
+        self.managed_mut_inner()?
+            .ensure_capacity(arena, tier, needed)
+            .map_err(cache_error)
+    }
+
+    /// Frame byte size of `arena`, if configured on this session.
+    pub fn arena_frame_size(&self, arena: ArenaId) -> Option<usize> {
+        let c = self.managed.as_ref()?.core();
+        c.tier_stats(arena, TierKind::Gpu)
+            .or_else(|| c.tier_stats(arena, TierKind::Dram))
+            .map(|s| s.block_size)
+    }
+
+    /// Frame byte size of the primary paged arena (or per-seq arena for unpaged models).
     pub fn frame_size(&self) -> usize {
-        self.ledger_ref().frame_size()
+        self.arena_frame_size(PAGED_ARENA)
+            .or_else(|| self.arena_frame_size(PER_SEQ_ARENA))
+            .unwrap_or(4096)
     }
 
-    /// Metadata-only local tier probe across GPU VRAM / Host DRAM / Local NVMe.
-    pub fn probe_local(&self, keys: &[ObjectKey]) -> Vec<Option<HitLocation>> {
-        self.ledger_ref().probe_local(keys)
+    /// Metadata-only local tier probe for `keys` in `arena` across GPU / DRAM / NVMe.
+    pub fn probe_local(&self, arena: ArenaId, keys: &[ObjectKey]) -> Vec<Option<TierKind>> {
+        pool_probe_local(self.cache(), arena, keys)
     }
 
-    /// Registers `engine`'s primary compute lane (`lane 0`) with this session's `PageLedger`
-    /// without exposing raw `CUstream` handles outside `makos-cuda`.
+    /// Registers `engine`'s primary compute lane (`lane 0`) with this session without exposing
+    /// raw `CUstream` handles outside `makos-cuda`.
     pub fn register_engine_compute_stream(
         &mut self,
         engine: &crate::Engine,
-    ) -> Result<ComputeStreamId, CudaError> {
+    ) -> Result<StreamId, CudaError> {
         if !std::ptr::eq(engine.resident(), self.resident) {
             return Err(CudaError::caller_api(
                 "ResidentCacheSession::register_engine_compute_stream",
@@ -183,51 +241,211 @@ impl ResidentCacheSession<'_, '_, '_> {
             ));
         }
         let raw_stream = engine.primary_compute_stream_raw();
-        self.ledger()
-            .register_compute_stream(raw_stream)
+        let ext = ExternalStream::new(raw_stream).ok_or_else(|| {
+            CudaError::cuda_driver(
+                "ResidentCacheSession::register_engine_compute_stream",
+                "non-null CUstream handle",
+                "0",
+                "primary compute stream handle was null",
+            )
+        })?;
+        self.managed_mut_inner()?
+            .core_mut()
+            .register_stream(ext)
             .map_err(cache_error)
     }
 
     /// Records a compute-lane completion watermark token on `stream` for read-retirement fencing.
-    pub fn record_engine_compute_sync(
-        &mut self,
-        stream: ComputeStreamId,
-    ) -> Result<ComputeSyncToken, CudaError> {
-        self.ledger()
-            .record_compute_sync(stream)
+    pub fn record_engine_compute_sync(&mut self, stream: StreamId) -> Result<SyncToken, CudaError> {
+        self.managed_mut_inner()?
+            .core_mut()
+            .record_sync(stream)
             .map_err(cache_error)
     }
 
-    /// Cascades all cold GPU VRAM pages to Host DRAM / NVMe and zeroes specified VMM pages and
-    /// `PerSeq` state slots on the dedicated transfer stream.
+    /// Records a compute-stream read watermark on every source [`makos_pool::BlockRef`] pinned
+    /// inside `plan` so D2D copy sources remain protected under Observed Reclamation.
+    pub fn record_copy_plan_reads(
+        &mut self,
+        plan: &CopyPlan,
+        sync: SyncToken,
+    ) -> Result<(), CudaError> {
+        let cache = self.managed_mut_inner()?.core_mut();
+        for src in &plan.pinned_sources {
+            cache.record_read(src, sync);
+        }
+        Ok(())
+    }
+
+    /// When `arena` has resident `Nvme` blocks and `Dram` has zero free blocks, spills the coldest
+    /// LRU unpinned `Dram` block to `Nvme` (evicting coldest NVMe if needed) and frees its `Dram`
+    /// slot so 2-hop `Nvme -> Dram -> Gpu` hydration always has at least one staging block even
+    /// under tight `dram_frames == 1` budgets.
+    pub fn ensure_nvme_staging_slot(&mut self, arena: ArenaId) -> Result<(), CudaError> {
+        let nvme_has_resident = self
+            .managed_ref()?
+            .core()
+            .tier_stats(arena, TierKind::Nvme)
+            .is_some_and(|s| s.published_blocks > 0 || s.sealing_blocks > 0);
+        let dram_full = self
+            .managed_ref()?
+            .core()
+            .tier_stats(arena, TierKind::Dram)
+            .is_some_and(|s| s.free_blocks == 0 && s.total_blocks >= 1);
+        if !nvme_has_resident || !dram_full {
+            return Ok(());
+        }
+        for iter in 0..100_000usize {
+            let _ = self.poll()?;
+            let core_before = self.managed_ref()?.core();
+            if core_before
+                .tier_stats(arena, TierKind::Dram)
+                .is_some_and(|s| s.free_blocks > 0)
+            {
+                return Ok(());
+            }
+            let nvme_free_before = core_before
+                .tier_stats(arena, TierKind::Nvme)
+                .map_or(0, |s| s.free_blocks);
+            match self
+                .managed_mut_inner()?
+                .ensure_capacity(arena, TierKind::Dram, 1)
+            {
+                Ok(()) => return Ok(()),
+                Err(vericache::CacheError::TierFull { .. }) => {
+                    let poll_rep = self.poll()?;
+                    let core = self.managed_ref()?.core();
+                    let progressed = core
+                        .tier_stats(arena, TierKind::Dram)
+                        .is_some_and(|s| s.free_blocks > 0)
+                        || core
+                            .tier_stats(arena, TierKind::Nvme)
+                            .is_some_and(|s| s.free_blocks > nvme_free_before)
+                        || poll_rep.blocks_published > 0
+                        || poll_rep.blocks_reclaimed > 0
+                        || poll_rep.nvme_cqes > 0;
+                    let in_flight = [TierKind::Dram, TierKind::Nvme]
+                        .into_iter()
+                        .any(|t| core.has_reclaimable_in_flight(arena, t));
+                    if !progressed && !in_flight {
+                        break;
+                    }
+                    if iter < 64 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_micros(50));
+                    }
+                }
+                Err(err) => return Err(cache_error(err)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Reclaims or demotes unpinned cold GPU blocks on [`PAGED_ARENA`] and [`PER_SEQ_ARENA`]
+    /// until at least `needed_pages` / `needed_slots` are free, or no reclaimable blocks remain.
+    pub fn prepare_gpu_capacity(
+        &mut self,
+        needed_pages: usize,
+        needed_slots: usize,
+    ) -> Result<(), CudaError> {
+        for (arena, needed) in [(PAGED_ARENA, needed_pages), (PER_SEQ_ARENA, needed_slots)] {
+            if needed == 0 {
+                continue;
+            }
+            for iter in 0..100_000usize {
+                let _ = self.poll()?;
+                let core_before = self.managed_ref()?.core();
+                let Some(before) = core_before.tier_stats(arena, TierKind::Gpu) else {
+                    break;
+                };
+                if before.free_blocks as usize >= needed {
+                    break;
+                }
+                let dram_free_before = core_before
+                    .tier_stats(arena, TierKind::Dram)
+                    .map_or(0, |s| s.free_blocks);
+                match self
+                    .managed_mut_inner()?
+                    .ensure_capacity(arena, TierKind::Gpu, needed)
+                {
+                    Ok(()) => break,
+                    Err(vericache::CacheError::TierFull { .. }) => {
+                        let poll_rep = self.poll()?;
+                        let core = self.managed_ref()?.core();
+                        let after = core.tier_stats(arena, TierKind::Gpu);
+                        let dram_free_after = core
+                            .tier_stats(arena, TierKind::Dram)
+                            .map_or(0, |s| s.free_blocks);
+                        let progressed = after.is_some_and(|s| s.free_blocks > before.free_blocks)
+                            || dram_free_after > dram_free_before
+                            || poll_rep.blocks_published > 0
+                            || poll_rep.blocks_reclaimed > 0
+                            || poll_rep.nvme_cqes > 0
+                            || poll_rep.gpu_fences_completed > 0;
+                        let in_flight = [TierKind::Gpu, TierKind::Dram, TierKind::Nvme]
+                            .into_iter()
+                            .any(|t| core.has_reclaimable_in_flight(arena, t));
+                        if !progressed && !in_flight {
+                            break;
+                        }
+                        if iter < 64 {
+                            std::thread::yield_now();
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_micros(50));
+                        }
+                    }
+                    Err(err) => return Err(cache_error(err)),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Cascades all cold GPU VRAM blocks across both [`PAGED_ARENA`] and [`PER_SEQ_ARENA`] to
+    /// Host DRAM / Local NVMe and zeroes specified VMM pages and per-sequence slots on the
+    /// dedicated transfer stream.
     ///
-    /// Enforces a mandatory safety interlock: if any GPU page remains pinned or un-evicted after
-    /// `evict_cold` + `poll_and_reap` (`free_pages != total_pages`), returns `CudaDriver` error
-    /// and refuses to zero any GPU VMM memory.
+    /// Enforces a mandatory safety interlock: if any GPU block remains pinned or un-evicted on
+    /// either arena after cascade-evict + `poll` (`free_blocks != usable_blocks`), returns a
+    /// `CudaDriver` error and refuses to zero any GPU VMM memory.
     pub fn evict_all_cold_pages_and_wipe_vmm(
         &mut self,
         wipe_pages: &[u32],
-        wipe_slot: Option<u32>,
-        per_seq_states: &[&str],
+        wipe_slots: &[u32],
     ) -> Result<usize, CudaError> {
-        let total_gpu_pages = self.ledger_ref().total_pages();
-        let evicted = self
-            .ledger()
-            .evict_cold(total_gpu_pages as usize)
-            .map_err(cache_error)?;
-        let _ = self.ledger().poll_and_reap().map_err(cache_error)?;
-        let free_after = self.ledger_ref().free_pages();
-        if free_after != total_gpu_pages {
-            return Err(CudaError::cuda_driver(
-                "ResidentCacheSession::evict_all_cold_pages_and_wipe_vmm",
-                format!("all {total_gpu_pages} GPU pages evicted before VMM wipe"),
-                format!(
-                    "{free_after} free pages ({} still resident/pinned)",
-                    total_gpu_pages.saturating_sub(free_after)
-                ),
-                "refusing to zero GPU VMM pages while VeriCache frames remain pinned or un-evicted",
-            ));
+        let mut evicted = 0usize;
+        {
+            let managed = self.managed_mut_inner()?;
+            evicted += cascade_evict_gpu_arena(managed, PAGED_ARENA)?;
+            evicted += cascade_evict_gpu_arena(managed, PER_SEQ_ARENA)?;
         }
+        let _ = self.poll()?;
+
+        // Mandatory safety interlock: verify EVERY GPU arena is 100% free before zeroing VMM!
+        for (arena, label) in [
+            (PAGED_ARENA, "PAGED_ARENA"),
+            (PER_SEQ_ARENA, "PER_SEQ_ARENA"),
+        ] {
+            if let Some(stats) = self.managed_ref()?.core().tier_stats(arena, TierKind::Gpu) {
+                let usable = stats
+                    .total_blocks
+                    .saturating_sub(stats.reserved_prefix_blocks);
+                if stats.free_blocks != usable {
+                    return Err(CudaError::cuda_driver(
+                        "ResidentCacheSession::evict_all_cold_pages_and_wipe_vmm",
+                        format!("all {usable} GPU blocks evicted in {label} before VMM wipe"),
+                        format!(
+                            "{} free blocks ({} still resident/pinned)",
+                            stats.free_blocks,
+                            usable.saturating_sub(stats.free_blocks)
+                        ),
+                        "refusing to zero GPU VMM memory while VeriCache frames remain pinned or un-evicted",
+                    ));
+                }
+            }
+        }
+
         if !wipe_pages.is_empty() && self.resident.paged_pool().is_none() {
             return Err(CudaError::caller_api(
                 "ResidentCacheSession::evict_all_cold_pages_and_wipe_vmm",
@@ -236,29 +454,24 @@ impl ResidentCacheSession<'_, '_, '_> {
                 "cannot wipe paged VMM pages when ResidentResources has no paged pool",
             ));
         }
-        if wipe_slot.is_some() {
-            for &state_name in per_seq_states {
-                if !self.resident.states.contains_key(state_name) {
-                    return Err(CudaError::caller_api(
-                        format!("evict_all_cold_pages_and_wipe_vmm({state_name})"),
-                        "declared resident PerSeq state name",
-                        state_name,
-                        "PerSeq state not found in ResidentResources",
-                    ));
-                }
-            }
+        if !wipe_slots.is_empty() && self.resident.per_seq_pool().is_none() {
+            return Err(CudaError::caller_api(
+                "ResidentCacheSession::evict_all_cold_pages_and_wipe_vmm",
+                "empty wipe_slots for ResidentResources without PerSeq state",
+                format!("{} slot ids", wipe_slots.len()),
+                "cannot wipe PerSeq VMM slots when ResidentResources has no per-seq pool",
+            ));
         }
+
         self.resident.with_transfer_stream(|stream| {
             if let Some(paged) = self.resident.paged_pool() {
                 for &pid in wipe_pages {
                     paged.zero_page_async(pid, stream)?;
                 }
             }
-            if let Some(sid) = wipe_slot {
-                for &state_name in per_seq_states {
-                    if let Some(pool) = self.resident.states.get(state_name) {
-                        pool.zero_slot_async(sid, stream)?;
-                    }
+            if let Some(per_seq) = self.resident.per_seq_pool() {
+                for &sid in wipe_slots {
+                    per_seq.zero_slot_async(sid, stream)?;
                 }
             }
             stream.synchronize()
@@ -266,90 +479,82 @@ impl ResidentCacheSession<'_, '_, '_> {
         Ok(evicted)
     }
 
-    /// Publishes one `PerSeq` recurrent state slot into immutable `VeriCache` Host DRAM frames.
-    pub fn publish_per_seq_slot(
-        &mut self,
-        state_name: &str,
-        slot_id: u32,
-        keys: &[ObjectKey],
-    ) -> Result<usize, CudaError> {
-        let pool = self.resident.states.get(state_name).ok_or_else(|| {
-            CudaError::caller_api(
-                format!("publish_per_seq_slot({state_name})"),
-                "declared resident PerSeq state name",
-                state_name,
-                "PerSeq state not found in ResidentResources",
-            )
-        })?;
-        let payload = pool.read_slot_to_host(slot_id)?;
-        let published = match &mut self.backend {
-            SessionBackend::Gpu(cache) => publish_host_blob(cache, keys, &payload),
-            SessionBackend::Cpu(cache) => publish_host_blob(cache, keys, &payload),
+    fn shutdown(mut self) -> Result<(), CudaError> {
+        if let Some(managed) = self.managed.take() {
+            managed.shutdown().map_err(cache_error)?;
         }
-        .map_err(pool_error)?;
-        Ok(published)
+        Ok(())
     }
+}
 
-    /// Reads one `PerSeq` recurrent state blob from `VeriCache` Host DRAM / NVMe frames into
-    /// host memory without requiring an allocated GPU destination slot yet.
-    pub fn fetch_per_seq_slot_bytes(
-        &mut self,
-        state_name: &str,
-        keys: &[ObjectKey],
-    ) -> Result<Option<FetchedBlob>, CudaError> {
-        let pool = self.resident.states.get(state_name).ok_or_else(|| {
-            CudaError::caller_api(
-                format!("fetch_per_seq_slot_bytes({state_name})"),
-                "declared resident PerSeq state name",
-                state_name,
-                "PerSeq state not found in ResidentResources",
-            )
-        })?;
-        let (_, slot_bytes) = pool.slot_span(0)?;
-        let fetched = match &mut self.backend {
-            SessionBackend::Gpu(cache) => fetch_host_blob(cache, keys, slot_bytes),
-            SessionBackend::Cpu(cache) => fetch_host_blob(cache, keys, slot_bytes),
+fn cascade_evict_gpu_arena(
+    managed: &mut DefaultManagedCache,
+    arena: ArenaId,
+) -> Result<usize, CudaError> {
+    let Some(stats_before) = managed.core().tier_stats(arena, TierKind::Gpu) else {
+        return Ok(0);
+    };
+    let usable = stats_before
+        .total_blocks
+        .saturating_sub(stats_before.reserved_prefix_blocks) as usize;
+    let mut evicted = 0usize;
+
+    for iter in 0..100_000usize {
+        let _ = managed.poll().map_err(cache_error)?;
+        let cur = managed.core().tier_stats(arena, TierKind::Gpu);
+        let free_now = cur.map_or(0, |s| s.free_blocks as usize);
+        if free_now >= usable {
+            break;
         }
-        .map_err(pool_error)?;
-        Ok(fetched)
+        let dram_free_before = managed
+            .core()
+            .tier_stats(arena, TierKind::Dram)
+            .map_or(0, |s| s.free_blocks);
+        match managed.ensure_capacity(arena, TierKind::Gpu, usable) {
+            Ok(()) => break,
+            Err(vericache::CacheError::TierFull { .. }) => {
+                let poll_rep = managed.poll().map_err(cache_error)?;
+                let after = managed.core().tier_stats(arena, TierKind::Gpu);
+                let free_after = after.map_or(0, |s| s.free_blocks as usize);
+                if free_after > free_now {
+                    evicted += free_after - free_now;
+                }
+                let dram_free_after = managed
+                    .core()
+                    .tier_stats(arena, TierKind::Dram)
+                    .map_or(0, |s| s.free_blocks);
+                let progressed = free_after > free_now
+                    || dram_free_after > dram_free_before
+                    || poll_rep.blocks_published > 0
+                    || poll_rep.blocks_reclaimed > 0
+                    || poll_rep.nvme_cqes > 0
+                    || poll_rep.gpu_fences_completed > 0;
+                let in_flight = [TierKind::Gpu, TierKind::Dram, TierKind::Nvme]
+                    .into_iter()
+                    .any(|t| managed.core().has_reclaimable_in_flight(arena, t));
+                if !progressed && !in_flight {
+                    break;
+                }
+                if iter < 64 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                }
+            }
+            Err(err) => return Err(cache_error(err)),
+        }
     }
 
-    /// Uploads previously fetched `PerSeq` host bytes into `dst_slot_id`.
-    ///
-    /// Synchronizes the dedicated transfer stream first so any prior asynchronous slot zero-fill
-    /// from [`crate::Engine::apply_copy_plan_async`] completes before host bytes are written.
-    pub fn write_per_seq_slot_bytes(
-        &self,
-        state_name: &str,
-        dst_slot_id: u32,
-        bytes: &[u8],
-    ) -> Result<(), CudaError> {
-        let pool = self.resident.states.get(state_name).ok_or_else(|| {
-            CudaError::caller_api(
-                format!("write_per_seq_slot_bytes({state_name})"),
-                "declared resident PerSeq state name",
-                state_name,
-                "PerSeq state not found in ResidentResources",
-            )
-        })?;
-        self.resident.sync_transfer_stream()?;
-        pool.write_slot_slice_from_host(dst_slot_id, 0, bytes)
-    }
-
-    /// Hydrates one `PerSeq` recurrent state slot from `VeriCache` Host DRAM / NVMe frames
-    /// directly into `dst_slot_id`. Returns `Ok(None)` if any chunk is absent.
-    pub fn hydrate_per_seq_slot(
-        &mut self,
-        state_name: &str,
-        dst_slot_id: u32,
-        keys: &[ObjectKey],
-    ) -> Result<Option<Vec<ReadHit>>, CudaError> {
-        let Some(blob) = self.fetch_per_seq_slot_bytes(state_name, keys)? else {
-            return Ok(None);
-        };
-        self.write_per_seq_slot_bytes(state_name, dst_slot_id, &blob.bytes)?;
-        Ok(Some(blob.hits))
-    }
+    let _ = managed.poll().map_err(cache_error)?;
+    let _ = managed
+        .core_mut()
+        .reclaim(arena, TierKind::Gpu, stats_before.total_blocks as usize);
+    let free_end = managed
+        .core()
+        .tier_stats(arena, TierKind::Gpu)
+        .map_or(0, |s| s.free_blocks as usize);
+    let delta = free_end.saturating_sub(stats_before.free_blocks as usize);
+    Ok(evicted.max(delta))
 }
 
 /// Long-lived resident GPU assets preserved untouched across `swap_graph` profile hot swaps.
@@ -365,6 +570,8 @@ pub struct ResidentResources {
     weights: BTreeMap<String, ResidentWeight>,
     paged_pool: Option<VmmStatePool>,
     paged_plane_names: BTreeSet<String>,
+    per_seq_pool: Option<VmmStatePool>,
+    per_seq_plane_names: BTreeSet<String>,
     states: BTreeMap<String, VmmStatePool>,
     state_decls: BTreeMap<String, StateDecl>,
     topology: TopologyDecl,
@@ -404,12 +611,15 @@ impl ResidentResources {
         let post_copy_event = CudaEvent::new(Arc::clone(&ctx))?;
 
         // 1. Allocate permanent fixed-address CUDA VMM state pools (never remapped at runtime):
-        //    all Paged states are packed into one Page-First merged frame pool (128 B planes,
-        //    4096 B frames), while PerSeq and Fixed states retain dedicated VMM pools.
+        //    all Paged states pack into one Page-First merged frame pool (`PAGED_ARENA`),
+        //    all PerSeq states pack into one merged slot frame pool (`PER_SEQ_ARENA`, slot 0
+        //    permanently reserved & zeroed), and Fixed states retain dedicated VMM pools.
         let mut states = BTreeMap::new();
         let mut state_decls = BTreeMap::new();
         let mut paged_specs = Vec::new();
         let mut paged_plane_names = BTreeSet::new();
+        let mut per_seq_specs = Vec::new();
+        let mut per_seq_plane_names = BTreeSet::new();
         for (name, decl) in &graph.states {
             state_decls.insert(name.clone(), decl.clone());
             match decl.kind {
@@ -424,7 +634,14 @@ impl ResidentResources {
                         tokens_per_page,
                     });
                 }
-                StateKind::PerSeq { .. } | StateKind::Fixed { .. } => {
+                StateKind::PerSeq { bytes_per_seq } => {
+                    per_seq_plane_names.insert(name.clone());
+                    per_seq_specs.push(StateSpec::PerSeq {
+                        name: name.clone(),
+                        bytes_per_seq,
+                    });
+                }
+                StateKind::Fixed { .. } => {
                     let pool = VmmStatePool::allocate(
                         Arc::clone(&ctx),
                         name.clone(),
@@ -461,6 +678,33 @@ impl ResidentResources {
                 "paged_frames",
                 layout,
                 state_caps.total_pages,
+            )?)
+        };
+        let per_seq_pool = if per_seq_specs.is_empty() {
+            None
+        } else {
+            let layout = PerSeqFrameLayout::from_specs(&per_seq_specs)
+                .map_err(|err| {
+                    CudaError::verify(
+                        "states.per_seq",
+                        "valid merged PerSeq state layout",
+                        err.to_string(),
+                        "failed to compute merged layout for PerSeq states",
+                    )
+                })?
+                .ok_or_else(|| {
+                    CudaError::verify(
+                        "states.per_seq",
+                        "non-empty PerSeqFrameLayout",
+                        "None",
+                        "missing PerSeqFrameLayout for non-empty PerSeq state set",
+                    )
+                })?;
+            Some(VmmStatePool::allocate_per_seq_merged(
+                Arc::clone(&ctx),
+                "per_seq_frames",
+                layout,
+                state_caps.total_slots,
             )?)
         };
 
@@ -539,6 +783,8 @@ impl ResidentResources {
             weights,
             paged_pool,
             paged_plane_names,
+            per_seq_pool,
+            per_seq_plane_names,
             states,
             state_decls,
             topology: graph.topology.clone(),
@@ -565,15 +811,6 @@ impl ResidentResources {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         f(&lane.stream)
-    }
-
-    /// Synchronizes the dedicated transfer stream, waiting for all previously enqueued transfers.
-    pub(crate) fn sync_transfer_stream(&self) -> Result<(), CudaError> {
-        let lane = self
-            .transfer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        lane.stream.synchronize()
     }
 
     /// Whether the loaded graph declares any load-time `ProgramKind::Derive` programs.
@@ -611,9 +848,16 @@ impl ResidentResources {
         self.paged_pool.as_ref()
     }
 
+    /// Returns the unified merged VMM pool covering all declared `StateKind::PerSeq` planes,
+    /// if the graph declares at least one per-sequence state.
+    pub fn per_seq_pool(&self) -> Option<&VmmStatePool> {
+        self.per_seq_pool.as_ref()
+    }
+
     /// Looks up a permanent fixed-address VMM state pool by name.
     ///
-    /// For any `StateKind::Paged` state, returns the shared Page-First merged VMM pool.
+    /// For `StateKind::Paged` states returns the shared paged VMM pool; for `StateKind::PerSeq`
+    /// states returns the shared per-sequence VMM pool.
     pub fn state(&self, name: &str) -> Option<&VmmStatePool> {
         if let Some(pool) = self.states.get(name) {
             return Some(pool);
@@ -621,12 +865,15 @@ impl ResidentResources {
         if self.paged_plane_names.contains(name) {
             return self.paged_pool.as_ref();
         }
+        if self.per_seq_plane_names.contains(name) {
+            return self.per_seq_pool.as_ref();
+        }
         None
     }
 
     /// Resolves the permanent fixed GPU virtual base address for state `name`
-    /// (`paged_pool.base_ptr() + plane_byte_offset` for paged planes, or `pool.base_ptr()`
-    /// for `PerSeq`/`Fixed` pools).
+    /// (`pool.base_ptr() + plane_byte_offset` for merged `Paged`/`PerSeq` planes, or
+    /// `pool.base_ptr()` for `Fixed` pools).
     pub fn state_base_ptr(&self, name: &str) -> Result<u64, CudaError> {
         if let Some(pool) = self.states.get(name) {
             return Ok(pool.base_ptr());
@@ -635,6 +882,11 @@ impl ResidentResources {
             && let Some(ref paged) = self.paged_pool
         {
             return paged.plane_base_ptr(name);
+        }
+        if self.per_seq_plane_names.contains(name)
+            && let Some(ref per_seq) = self.per_seq_pool
+        {
+            return per_seq.plane_base_ptr(name);
         }
         Err(CudaError::verify(
             format!("states.{name}"),
@@ -645,7 +897,7 @@ impl ResidentResources {
     }
 
     /// Returns a deterministic map of state names to their permanent VMM base addresses
-    /// (including per-plane byte offsets within the merged paged VMM pool).
+    /// (including per-plane byte offsets within merged paged/per-seq VMM pools).
     pub fn state_device_ptrs(&self) -> BTreeMap<String, u64> {
         let mut ptrs = BTreeMap::new();
         for (name, s) in &self.states {
@@ -654,6 +906,13 @@ impl ResidentResources {
         if let Some(ref paged) = self.paged_pool {
             for name in &self.paged_plane_names {
                 if let Ok(ptr) = paged.plane_base_ptr(name) {
+                    ptrs.insert(name.clone(), ptr);
+                }
+            }
+        }
+        if let Some(ref per_seq) = self.per_seq_pool {
+            for name in &self.per_seq_plane_names {
+                if let Ok(ptr) = per_seq.plane_base_ptr(name) {
                     ptrs.insert(name.clone(), ptr);
                 }
             }
@@ -684,7 +943,6 @@ impl ResidentResources {
             ));
         }
 
-        // Check every state declaration matches in full (kind, export, and shard).
         if graph.states.len() != self.state_decls.len() {
             return Err(CudaError::verify(
                 "swap_graph.states",
@@ -715,8 +973,6 @@ impl ResidentResources {
             }
         }
 
-        // Check load-time Derive / Once initialization semantics did not change (otherwise derived
-        // weights or Once-initialized tables would silently hold stale layout/contents).
         let new_derive_once_digest = compute_derive_once_digest(graph)?;
         if new_derive_once_digest != self.derive_once_digest {
             return Err(CudaError::verify(
@@ -727,7 +983,6 @@ impl ResidentResources {
             ));
         }
 
-        // Check every Weight and Carry buffer declared in `new_verified` matches resident layout.
         for (name, decl) in &graph.buffers {
             let max_bytes = decl.size_bytes.max_bound(&graph.vars).map_err(|err| {
                 CudaError::verify(
@@ -809,10 +1064,6 @@ impl ResidentResources {
     /// Overwrites bound resident weights in place from `tensors` (for example, `DeviceTensors`
     /// during RL policy updates) without changing any device virtual address or invalidating
     /// captured CUDA Graphs.
-    ///
-    /// Rejects graphs that declare `ProgramKind::Derive` programs (preventing silent stale
-    /// derived weights); call [`crate::Engine::refresh_weights_in_place`] instead when derived
-    /// weights are present.
     pub fn refresh_weights_in_place(
         &self,
         tensors: &dyn Tensors,
@@ -858,37 +1109,16 @@ impl ResidentResources {
         Ok(())
     }
 
-    /// Returns the external VMM `GpuConfig` and 1:1 `frame_size` for attaching this resident
-    /// Page-First merged VMM pool directly to `VeriCache` as a non-owned `GpuVram` tier.
-    pub(crate) fn external_paged_slab_config(&self) -> Option<(GpuConfig, usize)> {
-        let paged = self.paged_pool.as_ref()?;
-        match paged.layout() {
-            VmmStateLayout::Paged {
-                frame_size,
-                total_pages,
-                ..
-            } => Some((
-                GpuConfig::external_vmm(
-                    self.ctx.device_ordinal() as u32,
-                    paged.base_ptr() as usize,
-                    *total_pages,
-                ),
-                *frame_size,
-            )),
-            _ => None,
-        }
-    }
-
-    /// Executes `f` inside a scoped `VeriCache` session bound directly over this instance's
-    /// permanent fixed-address VMM paged pool (`GpuSlabSource::ExternalVmm` when paged states
-    /// exist, or `CpuOnlyRuntime` for unpaged per-sequence-only models).
+    /// Executes `f` inside a scoped monomorphic multi-arena `VeriCache` session bound directly
+    /// over this instance's permanent fixed-address VMM paged ([`PAGED_ARENA`]) and per-sequence
+    /// ([`PER_SEQ_ARENA`], `reserved_prefix_blocks = 1`) pools.
     pub fn with_cache_session<F, Out>(
         &self,
         cfg: ResidentCacheConfig,
         f: F,
     ) -> Result<Out, CudaError>
     where
-        F: FnOnce(&mut ResidentCacheSession<'_, '_, '_>) -> Result<Out, CudaError>,
+        F: FnOnce(&mut ResidentCacheSession<'_>) -> Result<Out, CudaError>,
     {
         if self
             .cache_session_active
@@ -899,60 +1129,178 @@ impl ResidentResources {
                 "ResidentResources::with_cache_session",
                 "at most one active VeriCache session per ResidentResources",
                 "concurrent or re-entrant with_cache_session call",
-                "the permanent external VMM paged slab cannot be simultaneously borrowed by two VeriCache sessions",
+                "the permanent external VMM state slabs cannot be simultaneously borrowed by two VeriCache sessions",
             ));
         }
         let _session_guard = CacheSessionGuard(&self.cache_session_active);
         self.ctx.bind_current()?;
-        if let Some((gpu_cfg, frame_size)) = self.external_paged_slab_config() {
-            let max_leases = (gpu_cfg.hbm_frames as usize)
-                .saturating_add(cfg.dram_frames as usize)
-                .saturating_add(128)
-                .saturating_add(if cfg.nvme_dir.is_some() { 64 } else { 0 });
-            let mut storage_cfg = StorageConfig::new(0, frame_size, cfg.dram_frames.max(1))
-                .with_version_quota(cfg.version_quota)
-                .with_max_leases(max_leases)
-                .with_gpu(gpu_cfg);
-            if let Some(ref nvme_dir) = cfg.nvme_dir {
-                storage_cfg = storage_cfg.with_nvme(NvmeConfig::new(nvme_dir, cfg.nvme_frames));
+
+        let mut arenas = Vec::new();
+        let mut uses_gpu = false;
+        let dram_blocks = cfg.dram_frames.max(1);
+
+        if let Some(ref paged) = self.paged_pool
+            && let VmmStateLayout::Paged {
+                frame_size,
+                total_pages,
+                ..
+            } = paged.layout()
+        {
+            let base_addr = DeviceAddr::new(paged.base_ptr()).ok_or_else(|| {
+                CudaError::cuda_driver(
+                    "ResidentResources::with_cache_session",
+                    "non-null VMM paged base pointer",
+                    "0",
+                    "paged VMM pool base pointer was null",
+                )
+            })?;
+            let byte_len = frame_size.saturating_mul(*total_pages as usize);
+            // SAFETY: `self.paged_pool` owns the permanent fixed-address CUDA VMM mapping at
+            // `[base_addr, base_addr + byte_len)` for the entire lifetime of `&self`, which
+            // strictly outlives the scoped `VeriCache` session shut down before this method returns.
+            let slab = unsafe { ExternalDeviceSlab::from_raw_parts(base_addr, byte_len, None) }
+                .map_err(|e| {
+                    CudaError::cuda_driver(
+                        "ExternalDeviceSlab::from_raw_parts(paged)",
+                        "valid external device slab",
+                        format!("CudaError({})", e.0),
+                        "failed to construct ExternalDeviceSlab over paged VMM pool",
+                    )
+                })?;
+            let nvme = cfg.nvme_dir.as_ref().map(|dir| NvmeTierConfig {
+                num_blocks: cfg.nvme_frames.max(1),
+                backing: NvmeBacking::TempDir(dir.clone()),
+            });
+            arenas.push(ArenaConfig {
+                id: PAGED_ARENA,
+                name: "paged".to_owned(),
+                block_size: *frame_size,
+                reserved_prefix_blocks: 0,
+                gpu: Some(GpuTierConfig {
+                    num_blocks: *total_pages,
+                    backing: GpuBacking::External(slab),
+                    rdma_capable: false,
+                }),
+                dram: Some(DramTierConfig {
+                    num_blocks: dram_blocks,
+                    backing: HostBacking::Owned { alignment: 4096 },
+                    pinning: HostPinning::CudaRegister,
+                    rdma_capable: false,
+                }),
+                nvme,
+            });
+            uses_gpu = true;
+        }
+
+        if let Some(ref per_seq) = self.per_seq_pool
+            && let VmmStateLayout::PerSeq {
+                frame_size,
+                total_slots,
+                ..
+            } = per_seq.layout()
+        {
+            let base_addr = DeviceAddr::new(per_seq.base_ptr()).ok_or_else(|| {
+                CudaError::cuda_driver(
+                    "ResidentResources::with_cache_session",
+                    "non-null VMM per-seq base pointer",
+                    "0",
+                    "per-seq VMM pool base pointer was null",
+                )
+            })?;
+            let byte_len = frame_size.saturating_mul(*total_slots as usize);
+            // SAFETY: `self.per_seq_pool` owns the permanent fixed-address CUDA VMM mapping at
+            // `[base_addr, base_addr + byte_len)` for the entire lifetime of `&self`, which
+            // strictly outlives the scoped `VeriCache` session shut down before this method returns.
+            let slab = unsafe { ExternalDeviceSlab::from_raw_parts(base_addr, byte_len, None) }
+                .map_err(|e| {
+                    CudaError::cuda_driver(
+                        "ExternalDeviceSlab::from_raw_parts(per_seq)",
+                        "valid external device slab",
+                        format!("CudaError({})", e.0),
+                        "failed to construct ExternalDeviceSlab over per-seq VMM pool",
+                    )
+                })?;
+            let nvme = cfg.nvme_dir.as_ref().map(|dir| NvmeTierConfig {
+                num_blocks: cfg.nvme_frames.max(1),
+                backing: NvmeBacking::TempDir(dir.clone()),
+            });
+            arenas.push(ArenaConfig {
+                id: PER_SEQ_ARENA,
+                name: "per_seq".to_owned(),
+                block_size: *frame_size,
+                reserved_prefix_blocks: 1,
+                gpu: Some(GpuTierConfig {
+                    num_blocks: *total_slots,
+                    backing: GpuBacking::External(slab),
+                    rdma_capable: false,
+                }),
+                dram: Some(DramTierConfig {
+                    num_blocks: dram_blocks,
+                    backing: HostBacking::Owned { alignment: 4096 },
+                    pinning: HostPinning::CudaRegister,
+                    rdma_capable: false,
+                }),
+                nvme,
+            });
+            uses_gpu = true;
+        }
+
+        if arenas.is_empty() {
+            let nvme = cfg.nvme_dir.as_ref().map(|dir| NvmeTierConfig {
+                num_blocks: cfg.nvme_frames.max(1),
+                backing: NvmeBacking::TempDir(dir.clone()),
+            });
+            arenas.push(ArenaConfig {
+                id: PAGED_ARENA,
+                name: "dram_only".to_owned(),
+                block_size: 4096,
+                reserved_prefix_blocks: 0,
+                gpu: None,
+                dram: Some(DramTierConfig {
+                    num_blocks: dram_blocks,
+                    backing: HostBacking::Owned { alignment: 4096 },
+                    pinning: HostPinning::None,
+                    rdma_capable: false,
+                }),
+                nvme,
+            });
+        }
+
+        let mut cache_cfg =
+            CacheConfig::multi_arena(0, arenas).with_version_quota(cfg.version_quota);
+        if uses_gpu {
+            cache_cfg = cache_cfg.with_gpu_device(GpuDeviceConfig {
+                device_id: self.ctx.device_ordinal() as u32,
+                internal_event_ring: 64,
+            });
+        }
+        if cfg.nvme_dir.is_some() {
+            cache_cfg = cache_cfg.with_nvme_hub(NvmeHubConfig { queue_depth: 64 });
+        }
+
+        let core = VeriCache::open(cache_cfg).map_err(cache_error)?;
+        let mut tiering = CascadeTiering::new();
+        tiering.demote_gpu_to_dram = uses_gpu;
+        tiering.demote_dram_to_nvme = cfg.nvme_dir.is_some();
+        let managed = ManagedCache::new(
+            core,
+            LruEviction::new(),
+            tiering,
+            ProbeAllPeers,
+            DefaultInboundPolicy::default(),
+        );
+        let mut session = ResidentCacheSession {
+            resident: self,
+            managed: Some(managed),
+        };
+        let result = f(&mut session);
+        let shutdown_res = session.shutdown();
+        match result {
+            Ok(val) => {
+                shutdown_res?;
+                Ok(val)
             }
-            VeriCache::<NoTransport, _, _, _, CudaRuntime>::with_runtime_session(
-                storage_cfg,
-                Vec::new(),
-                DefaultPolicy::default(),
-                |cache| {
-                    let mut session = ResidentCacheSession {
-                        resident: self,
-                        backend: SessionBackend::Gpu(cache),
-                    };
-                    Ok(f(&mut session))
-                },
-            )
-            .map_err(cache_error)?
-        } else {
-            let mut max_unit: u64 = 4096;
-            for pool in self.states.values() {
-                max_unit = max_unit.max(pool.logical_bytes() as u64);
-            }
-            let frame_size = align_frame_size(max_unit).map_err(pool_error)?;
-            let mut storage_cfg = StorageConfig::new(0, frame_size, cfg.dram_frames.max(1))
-                .with_version_quota(cfg.version_quota);
-            if let Some(ref nvme_dir) = cfg.nvme_dir {
-                storage_cfg = storage_cfg.with_nvme(NvmeConfig::new(nvme_dir, cfg.nvme_frames));
-            }
-            VeriCache::<NoTransport, _, _, _, CpuOnlyRuntime>::with_runtime_session(
-                storage_cfg,
-                Vec::new(),
-                DefaultPolicy::default(),
-                |cache| {
-                    let mut session = ResidentCacheSession {
-                        resident: self,
-                        backend: SessionBackend::Cpu(cache),
-                    };
-                    Ok(f(&mut session))
-                },
-            )
-            .map_err(cache_error)?
+            Err(err) => Err(err),
         }
     }
 
@@ -968,9 +1316,8 @@ impl ResidentResources {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut res = Ok(());
         for fence in &plan.wait_events {
-            let raw_ev = fence.raw_handle();
-            if raw_ev != 0
-                && let Err(err) = lane.stream.wait_raw_event(raw_ev)
+            if let Some(raw_ev) = fence.raw_handle()
+                && let Err(err) = lane.stream.wait_raw_event(raw_ev.get())
             {
                 res = Err(err);
                 break;
@@ -980,6 +1327,11 @@ impl ResidentResources {
             && let Some(ref paged) = self.paged_pool
         {
             res = paged.enqueue_copy_plan(plan, &lane.stream);
+        }
+        if res.is_ok()
+            && let Some(ref per_seq) = self.per_seq_pool
+        {
+            res = per_seq.enqueue_copy_plan(plan, &lane.stream);
         }
         if res.is_ok() {
             for pool in self.states.values() {
@@ -995,13 +1347,7 @@ impl ResidentResources {
     }
 
     /// Executes a pure-CPU [`CopyPlan`] asynchronously on the dedicated transfer stream using a
-    /// non-blocking bidirectional CUDA event fence against `compute_stream` (zero host stream sync):
-    ///
-    /// 1. `compute_stream` records `pre_copy_event` and `transfer_stream` waits on it plus any
-    ///    `plan.wait_events` from `Sealing` source pages;
-    /// 2. `transfer_stream` executes all D2D `page_copies`, `slot_copy`, and `zero_slots`;
-    /// 3. `transfer_stream` records `post_copy_event` and `compute_stream` waits on it before
-    ///    issuing subsequent compute steps touching the destination pages/slot.
+    /// non-blocking bidirectional CUDA event fence against `compute_stream` (zero host stream sync).
     pub(crate) fn apply_copy_plan_async(
         &self,
         plan: &CopyPlan,
@@ -1018,13 +1364,15 @@ impl ResidentResources {
         lane.stream.wait_event(&lane.pre_copy_event)?;
         let res = (|| -> Result<(), CudaError> {
             for fence in &plan.wait_events {
-                let raw_ev = fence.raw_handle();
-                if raw_ev != 0 {
-                    lane.stream.wait_raw_event(raw_ev)?;
+                if let Some(raw_ev) = fence.raw_handle() {
+                    lane.stream.wait_raw_event(raw_ev.get())?;
                 }
             }
             if let Some(ref paged) = self.paged_pool {
                 paged.enqueue_copy_plan(plan, &lane.stream)?;
+            }
+            if let Some(ref per_seq) = self.per_seq_pool {
+                per_seq.enqueue_copy_plan(plan, &lane.stream)?;
             }
             for pool in self.states.values() {
                 pool.enqueue_copy_plan(plan, &lane.stream)?;
@@ -1088,8 +1436,6 @@ fn compute_derive_once_digest(graph: &StepGraph) -> Result<[u8; 32], CudaError> 
         }
     }
 
-    // Hash module content identity `(sha256, kind, target_sm)` rather than filesystem `source`
-    // path so moving artifacts to content-addressed `blobs/<sha256>` stays swap_graph-compatible.
     let mut used_module_identities = BTreeMap::new();
     for mod_name in used_mod_names {
         if let Some(mod_decl) = graph.modules.get(mod_name) {

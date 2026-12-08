@@ -115,7 +115,7 @@ impl<'a> GpuSpanDiffRunner<'a> {
             initial_buffer_bytes,
         ) = resident.with_cache_session(ResidentCacheConfig::ephemeral(), |session| {
             let (mut lease, plan) = pool
-                .lease(session.ledger(), total_len)
+                .lease(session.cache_mut(), total_len)
                 .map_err(map_pool_err)?;
             engine.resident().apply_copy_plan(&plan)?;
 
@@ -225,7 +225,7 @@ impl<'a> GpuSpanDiffRunner<'a> {
                 }
             }
             drop(lease);
-            let _ = pool.poll(session.ledger()).map_err(map_pool_err)?;
+            let _ = pool.poll(session.cache_mut()).map_err(map_pool_err)?;
             Ok((
                 staged,
                 dispatched_program,
@@ -451,6 +451,28 @@ fn resolve_paged_plane_bytes(
     })
 }
 
+fn resolve_per_seq_plane_bytes(
+    state_name: &str,
+    planes: &BTreeMap<String, makos_pool::PerSeqPlaneLayout>,
+) -> Result<usize, VerifyError> {
+    let plane = planes.get(state_name).ok_or_else(|| {
+        VerifyError::caller_api(
+            format!("states.{state_name}"),
+            "declared per-seq plane layout",
+            "missing",
+            "per-seq plane missing from merged VMM pool",
+        )
+    })?;
+    usize::try_from(plane.logical_bytes).map_err(|_| {
+        VerifyError::caller_api(
+            format!("states.{state_name}"),
+            "plane logical_bytes fitting in usize",
+            plane.logical_bytes.to_string(),
+            "per-seq plane byte size overflow",
+        )
+    })
+}
+
 fn read_active_state_bytes(
     engine: &Engine,
     state_name: &str,
@@ -479,14 +501,15 @@ fn read_active_state_bytes(
             }
             Ok(out)
         }
-        VmmStateLayout::PerSeq { bytes_per_seq, .. } => {
+        VmmStateLayout::PerSeq { planes, .. } => {
+            let sbytes = resolve_per_seq_plane_bytes(state_name, planes)?;
             let slots = active_slots
                 .get(state_name)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let mut out = Vec::with_capacity(slots.len() * (*bytes_per_seq));
+            let mut out = Vec::with_capacity(slots.len() * sbytes);
             for &sid in slots {
-                let bytes = pool.read_slot_to_host(sid)?;
+                let bytes = pool.read_plane_slot_to_host(state_name, sid)?;
                 out.extend_from_slice(&bytes);
             }
             Ok(out)
@@ -554,12 +577,12 @@ fn write_active_state_slice(
             }
             Ok(())
         }
-        VmmStateLayout::PerSeq { bytes_per_seq, .. } => {
+        VmmStateLayout::PerSeq { planes, .. } => {
+            let sbytes = resolve_per_seq_plane_bytes(state_name, planes)?;
             let slots = active_slots
                 .get(state_name)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let sbytes = *bytes_per_seq;
             while src_pos < bytes.len() {
                 let slot_ord = off / sbytes;
                 let in_slot = off % sbytes;
@@ -572,7 +595,12 @@ fn write_active_state_slice(
                     )
                 })?;
                 let take = (bytes.len() - src_pos).min(sbytes - in_slot);
-                pool.write_slot_slice_from_host(sid, in_slot, &bytes[src_pos..src_pos + take])?;
+                pool.write_plane_slot_slice_from_host(
+                    state_name,
+                    sid,
+                    in_slot,
+                    &bytes[src_pos..src_pos + take],
+                )?;
                 off += take;
                 src_pos += take;
             }

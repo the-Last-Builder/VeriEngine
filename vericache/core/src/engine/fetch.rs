@@ -1,13 +1,13 @@
-use super::{DistributedEngine, PendingReadGrant};
+use super::{CacheEngine, PendingReadGrant};
 use crate::backends::{BackendResult, DeviceBackend};
-use crate::spec::CoreError;
+use crate::spec::{ArenaId, CoreError};
 use transfer_core::context::TransferInstance;
 use transfer_core::transport::ByteTransport;
 use vstd::prelude::*;
 
 verus! {
 
-impl<'a, T: ByteTransport, D: DeviceBackend<'a>> DistributedEngine<'a, T, D> {
+impl<T: ByteTransport, D: DeviceBackend> CacheEngine<T, D> {
     pub fn take_inbound_grant(&mut self, peer_idx: usize, request_id: u64) -> (r: BackendResult<
         Option<PendingReadGrant>,
     >)
@@ -78,9 +78,8 @@ impl<'a, T: ByteTransport, D: DeviceBackend<'a>> DistributedEngine<'a, T, D> {
         Ok(())
     }
 
-    pub fn take_inbound_miss(&mut self, peer_idx: usize, request_id: u64) -> (r: BackendResult<
-        bool,
-    >)
+    pub fn take_inbound_miss(&mut self, peer_idx: usize, request_id: u64, arena: ArenaId) -> (r:
+        BackendResult<bool>)
         requires
             old(self).well_formed(),
         ensures
@@ -90,7 +89,7 @@ impl<'a, T: ByteTransport, D: DeviceBackend<'a>> DistributedEngine<'a, T, D> {
         if peer_idx >= self.peers.len() {
             return Err(CoreError::InvalidArgument);
         }
-        Ok(self.peers[peer_idx].take_inbound_miss(request_id))
+        Ok(self.peers[peer_idx].take_inbound_miss(request_id, arena))
     }
 
     pub fn has_inbound_grant(&self, peer_idx: usize, request_id: u64) -> bool {

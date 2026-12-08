@@ -1,13 +1,13 @@
 use super::*;
 #[cfg(verus_only)]
-use foundation::tracked::{Frontier, closure_from};
+use foundation::tracked::{closure_from, Frontier};
 
 verus! {
 
 /// Structural invariant of `CudaBackend` after DMA submission and immediately
 /// before `record_event` + `park_write` + pushing the new `PendingGpuWrite`.
-pub(super) open spec fn cuda_backend_pre_park_wf<'a>(
-    b: &CudaBackend<'a>,
+pub(super) open spec fn cuda_backend_pre_park_wf(
+    b: &CudaBackend,
     core: &CacheCore,
     before_core: &CacheCore,
 ) -> bool {
@@ -21,6 +21,8 @@ pub(super) open spec fn cuda_backend_pre_park_wf<'a>(
     &&& b.gpu_buffer.slot_len() == core.frames_spec().tier_frame_size(b.gpu_tier)
     &&& b.gpu_tier.valid(core.tiers_spec().len())
     &&& core.tiers_spec()[b.gpu_tier.index() as int].kind == TierKind::GpuVram
+    &&& core.tiers_spec()[b.gpu_tier.index() as int].arena == b.arena
+    &&& core.tiers_spec()[b.gpu_tier.index() as int].local_slot == b.local_slot
     &&& b.gpu_sync_points.len() == b.gpu_num_frames as usize
     &&& slab_bound_to_core(
         core,
@@ -42,9 +44,9 @@ pub(super) open spec fn cuda_backend_pre_park_wf<'a>(
 }
 
 #[verifier::opaque]
-pub(super) open spec fn put_gpu_committed_ready<'a>(
-    b: &CudaBackend<'a>,
-    after_begin_self: &CudaBackend<'a>,
+pub(super) open spec fn put_gpu_committed_ready(
+    b: &CudaBackend,
+    after_begin_self: &CudaBackend,
     core: &CacheCore,
     after_begin_core: &CacheCore,
     before_core: &CacheCore,
@@ -54,6 +56,8 @@ pub(super) open spec fn put_gpu_committed_ready<'a>(
     put_proof: PendingPutProof,
 ) -> bool {
     &&& b.device == after_begin_self.device
+    &&& b.arena == after_begin_self.arena
+    &&& b.local_slot == after_begin_self.local_slot
     &&& b.gpu_buffer == after_begin_self.gpu_buffer
     &&& b.gpu_tier == after_begin_self.gpu_tier
     &&& b.gpu_first_frame == after_begin_self.gpu_first_frame
@@ -81,7 +85,7 @@ pub(super) open spec fn put_gpu_committed_ready<'a>(
     &&& core.frames_spec() == after_begin_core.frames_spec()
     &&& after_begin_core.frames_spec().same_directory(&before_core.frames_spec())
     &&& core.frames_spec().same_directory(&before_core.frames_spec())
-    &&& core.frames_spec().preserves_initializing(&before_core.frames_spec(), Some(handle.frame))
+    &&& core.frames_spec().preserves_in_flight(&before_core.frames_spec(), Some(handle.frame))
     &&& core.timelines_spec().count_spec() == before_core.timelines_spec().count_spec()
     &&& b.timeline.timeline_id < before_core.timelines_spec().count_spec()
     &&& core.timelines_spec().next_seq_spec()[b.timeline.timeline_id as int]
@@ -97,9 +101,9 @@ pub(super) open spec fn put_gpu_committed_ready<'a>(
         core.ledger_spec()@,
         Some(handle.slot@.loc),
     )
-    &&& before_core.frames_spec().meta(handle.frame).state != STATE_INITIALIZING
+    &&& !FrameTable::is_in_flight_state(before_core.frames_spec().meta(handle.frame).state)
     &&& handle.frame.0 < core.frames_spec().metas_spec().len()
-    &&& core.frames_spec().meta(handle.frame).state == STATE_INITIALIZING
+    &&& core.frames_spec().meta(handle.frame).state == STATE_SEALING
     &&& !core.frames_spec().meta(handle.frame).queued()
     &&& core.frames_spec().frame(handle.frame).token is None
     &&& core.frames_spec().frame(handle.frame).tier == handle.tier
@@ -143,7 +147,7 @@ pub(super) open spec fn put_gpu_committed_ready<'a>(
     ))
 }
 
-impl<'a> CudaBackend<'a> {
+impl CudaBackend {
     /// Record an event, park `handle`, and push the resulting `PendingGpuWrite`
     /// onto `self.active_gpu_puts` (falling back to `PendingGpuAction::Abort`
     /// if `record_event` fails).
@@ -184,13 +188,13 @@ impl<'a> CudaBackend<'a> {
                 Some(handle.slot@.loc),
             ),
             old(core).frames_spec().same_directory(&before_core.frames_spec()),
-            old(core).frames_spec().preserves_initializing(
+            old(core).frames_spec().preserves_in_flight(
                 &before_core.frames_spec(),
                 Some(handle.frame),
             ),
-            before_core.frames_spec().meta(handle.frame).state != STATE_INITIALIZING,
+            !FrameTable::is_in_flight_state(before_core.frames_spec().meta(handle.frame).state),
             handle.frame.0 < old(core).frames_spec().metas_spec().len(),
-            old(core).frames_spec().meta(handle.frame).state == STATE_INITIALIZING,
+            old(core).frames_spec().meta(handle.frame).state == STATE_SEALING,
             !old(core).frames_spec().meta(handle.frame).queued(),
             old(core).frames_spec().frame(handle.frame).token is None,
             old(core).frames_spec().frame(handle.frame).tier == handle.tier,
@@ -249,12 +253,17 @@ impl<'a> CudaBackend<'a> {
             final(core).well_formed(),
             final(self).well_formed(final(core)),
             final(self).device == old(self).device,
+            final(self).arena == old(self).arena,
+            final(self).local_slot == old(self).local_slot,
             final(self).gpu_tier == old(self).gpu_tier,
             final(self).gpu_first_frame == old(self).gpu_first_frame,
             final(self).gpu_num_frames == old(self).gpu_num_frames,
             final(self).same_pinned_layout(old(self)),
             final(self).owns_pinned_host(handle.frame) == old(self).owns_pinned_host(handle.frame),
             final(self).timeline.timeline_id == old(self).timeline.timeline_id,
+            final(self).timeline.stream.source().source() == old(
+                self,
+            ).timeline.stream.source().source(),
             final(core).node_id_spec() == old(core).node_id_spec(),
             final(core).instance_id() == old(core).instance_id(),
             final(core).tiers_spec() == old(core).tiers_spec(),
@@ -287,7 +296,7 @@ impl<'a> CudaBackend<'a> {
         hide(replica_valid);
         hide(complete_receipts);
         hide(FrameTable::same_directory);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(TimelineTable::ticket_covers);
         let ghost after_copy_core = *core;
         let h_frame = handle.frame;
@@ -296,6 +305,9 @@ impl<'a> CudaBackend<'a> {
         let h_version = handle.version;
         let ghost h_slot = handle.slot@;
         let event_res = self.timeline.record_event(core);
+        proof {
+            lemma_core_wf_facts(core);
+        }
         core.park_write(handle, Tracked(dst_tok), ticket);
         let ghost before_puts = self.active_gpu_puts@;
         let (sync_out, frame_point, entry) = match event_res {
@@ -344,12 +356,12 @@ impl<'a> CudaBackend<'a> {
             ).slot == h_slot) by {
                 reveal(FrameTable::same_directory);
             }
-            assert(core.frames_spec().preserves_initializing(
+            assert(core.frames_spec().preserves_in_flight(
                 &before_core.frames_spec(),
                 Some(h_frame),
             )) by {
                 reveal(FrameTable::same_directory);
-                reveal(FrameTable::preserves_initializing);
+                reveal(FrameTable::preserves_in_flight);
             }
             lemma_cuda_puts_push(
                 before_puts,
@@ -417,13 +429,13 @@ impl<'a> CudaBackend<'a> {
                 Some(handle.slot@.loc),
             ),
             old(core).frames_spec().same_directory(&before_core.frames_spec()),
-            old(core).frames_spec().preserves_initializing(
+            old(core).frames_spec().preserves_in_flight(
                 &before_core.frames_spec(),
                 Some(handle.frame),
             ),
-            before_core.frames_spec().meta(handle.frame).state != STATE_INITIALIZING,
+            !FrameTable::is_in_flight_state(before_core.frames_spec().meta(handle.frame).state),
             handle.frame.0 < old(core).frames_spec().metas_spec().len(),
-            old(core).frames_spec().meta(handle.frame).state == STATE_INITIALIZING,
+            old(core).frames_spec().meta(handle.frame).state == STATE_SEALING,
             !old(core).frames_spec().meta(handle.frame).queued(),
             old(core).frames_spec().frame(handle.frame).token is None,
             old(core).frames_spec().frame(handle.frame).tier == handle.tier,
@@ -453,11 +465,16 @@ impl<'a> CudaBackend<'a> {
             final(core).well_formed(),
             final(self).well_formed(final(core)),
             final(self).device == old(self).device,
+            final(self).arena == old(self).arena,
+            final(self).local_slot == old(self).local_slot,
             final(self).gpu_tier == old(self).gpu_tier,
             final(self).gpu_first_frame == old(self).gpu_first_frame,
             final(self).gpu_num_frames == old(self).gpu_num_frames,
             final(self).pinned_host == old(self).pinned_host,
             final(self).timeline.timeline_id == old(self).timeline.timeline_id,
+            final(self).timeline.stream.source().source() == old(
+                self,
+            ).timeline.stream.source().source(),
             final(core).node_id_spec() == old(core).node_id_spec(),
             final(core).instance_id() == old(core).instance_id(),
             final(core).tiers_spec() == old(core).tiers_spec(),
@@ -480,13 +497,16 @@ impl<'a> CudaBackend<'a> {
         hide(replica_valid);
         hide(complete_receipts);
         hide(FrameTable::same_directory);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(TimelineTable::ticket_covers);
         let _ = self.timeline.record_event(core);
         let ghost before_park_core = *core;
         let h_frame = handle.frame;
         let h_tier = handle.tier;
         let ghost h_slot = handle.slot@;
+        proof {
+            lemma_core_wf_facts(core);
+        }
         core.park_write(handle, Tracked(dst_tok), last_ticket);
         let ghost before_puts = self.active_gpu_puts@;
         let entry = PendingGpuWrite {
@@ -508,12 +528,12 @@ impl<'a> CudaBackend<'a> {
             ).slot == h_slot) by {
                 reveal(FrameTable::same_directory);
             }
-            assert(core.frames_spec().preserves_initializing(
+            assert(core.frames_spec().preserves_in_flight(
                 &before_core.frames_spec(),
                 Some(h_frame),
             )) by {
                 reveal(FrameTable::same_directory);
-                reveal(FrameTable::preserves_initializing);
+                reveal(FrameTable::preserves_in_flight);
             }
             lemma_cuda_puts_push(
                 before_puts,
@@ -556,12 +576,17 @@ impl<'a> CudaBackend<'a> {
             old(core).timelines_spec() == before_core.timelines_spec(),
             old(core).ledger_spec() == before_core.ledger_spec(),
             old(core).frames_spec().same_directory(&before_core.frames_spec()),
-            old(core).frames_spec().preserves_initializing(&before_core.frames_spec(), None),
+            old(core).frames_spec().preserves_in_flight(&before_core.frames_spec(), None),
             handle.frame.0 < before_core.frames_spec().metas_spec().len(),
-            before_core.frames_spec().meta(handle.frame).state != STATE_INITIALIZING,
+            !FrameTable::is_in_flight_state(before_core.frames_spec().meta(handle.frame).state),
             handle.frame.0 < old(core).frames_spec().metas_spec().len(),
-            old(core).frames_spec().meta(handle.frame).state == STATE_INITIALIZING,
+            old(core).frames_spec().meta(handle.frame).state == STATE_SEALING,
             !old(core).frames_spec().meta(handle.frame).queued(),
+            !old(core).frames_spec().meta(handle.frame).overflow(),
+            forall|j: int|
+                0 <= j < 4 ==> old(core).timelines_spec().retired(
+                    #[trigger] old(core).frames_spec().meta(handle.frame).inline_read_tickets[j],
+                ),
             old(core).frames_spec().frame(handle.frame).token is None,
             old(core).frames_spec().frame(handle.frame).tier == handle.tier,
             old(core).frames_spec().frame(handle.frame).slot == handle.slot@,
@@ -579,12 +604,17 @@ impl<'a> CudaBackend<'a> {
             final(core).well_formed(),
             final(self).well_formed(final(core)),
             final(self).device == old(self).device,
+            final(self).arena == old(self).arena,
+            final(self).local_slot == old(self).local_slot,
             final(self).gpu_tier == old(self).gpu_tier,
             final(self).gpu_first_frame == old(self).gpu_first_frame,
             final(self).gpu_num_frames == old(self).gpu_num_frames,
             final(self).pinned_host == old(self).pinned_host,
             final(self).active_gpu_puts == old(self).active_gpu_puts,
             final(self).timeline.timeline_id == old(self).timeline.timeline_id,
+            final(self).timeline.stream.source().source() == old(
+                self,
+            ).timeline.stream.source().source(),
             final(core).node_id_spec() == old(core).node_id_spec(),
             final(core).instance_id() == old(core).instance_id(),
             final(core).tiers_spec() == old(core).tiers_spec(),
@@ -604,22 +634,25 @@ impl<'a> CudaBackend<'a> {
         hide(replica_valid);
         hide(complete_receipts);
         hide(FrameTable::same_directory);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(FrameTable::same_other_pins);
         hide(TimelineTable::ticket_covers);
         let ghost after_begin_core = *core;
+        proof {
+            lemma_core_wf_facts(core);
+        }
         core.abort_write(handle, Tracked(dst_tok));
         proof {
             lemma_cuda_slabs_same_directory(self, &after_begin_core, core);
             assert(core.frames_spec().same_directory(&before_core.frames_spec())) by {
                 reveal(FrameTable::same_directory);
             }
-            assert(core.frames_spec().preserves_initializing(
+            assert(core.frames_spec().preserves_in_flight(
                 &before_core.frames_spec(),
                 Some(handle.frame),
             )) by {
                 reveal(FrameTable::same_directory);
-                reveal(FrameTable::preserves_initializing);
+                reveal(FrameTable::preserves_in_flight);
             }
             lemma_cuda_events_preserved_same(
                 core.timelines_spec().events_spec()@,
@@ -689,7 +722,7 @@ impl<'a> CudaBackend<'a> {
         ticket: Ticket,
         Ghost(put_proof): Ghost<PendingPutProof>,
         Ghost(before_core): Ghost<CacheCore>,
-        Ghost(after_begin_self): Ghost<CudaBackend<'a>>,
+        Ghost(after_begin_self): Ghost<CudaBackend>,
         Ghost(after_begin_core): Ghost<CacheCore>,
     ) -> (r: BackendResult<(VersionId, FrameId, Ticket, SyncPoint)>)
         requires
@@ -725,11 +758,15 @@ impl<'a> CudaBackend<'a> {
             final(core).well_formed(),
             final(self).well_formed(final(core)),
             final(self).device == after_begin_self.device,
+            final(self).arena == after_begin_self.arena,
+            final(self).local_slot == after_begin_self.local_slot,
             final(self).gpu_tier == after_begin_self.gpu_tier,
             final(self).gpu_first_frame == after_begin_self.gpu_first_frame,
             final(self).gpu_num_frames == after_begin_self.gpu_num_frames,
             final(self).same_pinned_layout(&after_begin_self),
             final(self).timeline.timeline_id == after_begin_self.timeline.timeline_id,
+            final(self).timeline.stream.source().source()
+                == after_begin_self.timeline.stream.source().source(),
             final(core).node_id_spec() == after_begin_core.node_id_spec(),
             final(core).instance_id() == after_begin_core.instance_id(),
             final(core).tiers_spec() == after_begin_core.tiers_spec(),
@@ -772,7 +809,7 @@ impl<'a> CudaBackend<'a> {
         hide(replica_valid);
         hide(complete_receipts);
         hide(FrameTable::same_directory);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(FrameTable::same_other_pins);
         hide(TimelineTable::ticket_covers);
         hide(PinnedHostSlab::well_formed);

@@ -1,148 +1,120 @@
 id: no-direct-vericache-ops
 valid:
   - |
-    fn allowed_session_and_pool_usage(session: &mut ResidentCacheSession, stats: &PoolStats, cap: &StatePoolCapacity, keys: &[ObjectKey]) {
+    fn allowed_session_and_pool_usage(
+        session: &mut ResidentCacheSession<'_>,
+        pool: &Pool,
+        stats: &PoolStats,
+        cap: &StatePoolCapacity,
+        keys: &[ObjectKey],
+    ) {
         let _ = session.frame_size();
-        let _ = session.probe_local(keys);
+        let _ = session.probe_local(PAGED_ARENA, keys);
+        let _ = pool.lease(session.cache_mut(), 8);
+        let _ = pool.stats(session.cache());
         let free_pages = stats.free_pages;
         let total_pages = cap.total_pages;
         let mut buf: Vec<u8> = Vec::new();
         buf.reserve(free_pages + total_pages as usize);
     }
   - |
-    fn allowed_session_interlocks(session: &mut ResidentCacheSession, engine: &Engine, s0: ComputeStreamId) {
+    fn allowed_session_interlocks(
+        session: &mut ResidentCacheSession<'_>,
+        engine: &Engine,
+        s0: StreamId,
+        lease: &Lease,
+    ) {
         let _ = session.register_engine_compute_stream(engine);
-        let _ = session.record_engine_compute_sync(s0);
-        let _ = session.evict_all_cold_pages_and_wipe_vmm(&[0, 1], None, &[]);
+        let sync = session.record_engine_compute_sync(s0).unwrap();
+        lease.record_read(session.cache_mut(), sync);
+        let _ = session.poll();
+        let _ = session.ensure_capacity(PAGED_ARENA, TierKind::Gpu, 1);
+        let _ = session.evict_all_cold_pages_and_wipe_vmm(&[0, 1], &[]);
     }
 invalid:
-  # Former CLI PageLedger bypass sites (all 5)
+  # Direct VeriCache stream/sync/eviction bypasses via session.cache_mut()
   - |
-    fn bad_cli_register(session: &mut ResidentCacheSession, raw: usize) {
-        let _ = session.ledger().register_compute_stream(raw);
+    fn bad_cli_register(session: &mut ResidentCacheSession<'_>, ext: ExternalStream) {
+        let _ = session.cache_mut().register_stream(ext);
     }
   - |
-    fn bad_cli_sync(session: &mut ResidentCacheSession, s0: ComputeStreamId) {
-        let _ = session.ledger().record_compute_sync(s0);
+    fn bad_cli_sync(session: &mut ResidentCacheSession<'_>, s0: StreamId) {
+        let _ = session.cache_mut().record_sync(s0);
     }
   - |
-    fn bad_cli_total(session: &mut ResidentCacheSession) {
-        let _ = session.ledger().total_pages();
+    fn bad_cli_fence(session: &mut ResidentCacheSession<'_>, s0: StreamId) {
+        let _ = session.cache_mut().record_fence(s0);
     }
   - |
-    fn bad_cli_evict(session: &mut ResidentCacheSession) {
-        let _ = session.ledger().evict_cold(16);
+    fn bad_cli_retired(session: &ResidentCacheSession<'_>, tok: SyncToken) {
+        let _ = session.cache().is_sync_retired(tok);
     }
   - |
-    fn bad_cli_free(session: &mut ResidentCacheSession) {
-        let _ = session.ledger().free_pages();
-    }
-  # Other PageLedger mutation / lifecycle methods
-  - |
-    fn bad_ledger_ops(ledger: &mut dyn PageLedger, key: ObjectKey) {
-        let _ = ledger.reserve_page();
+    fn bad_cli_evict(session: &mut ResidentCacheSession<'_>, key: ObjectKey) {
+        let _ = session.cache_mut().evict(PAGED_ARENA, key, TierKind::Gpu, EvictMode::IfUnpinned);
     }
   - |
-    fn bad_ledger_abort(ledger: &mut dyn PageLedger, page: ReservedPage) {
-        let _ = ledger.abort_reserved(page, None);
+    fn bad_cli_reclaim(session: &mut ResidentCacheSession<'_>) {
+        let _ = session.cache_mut().reclaim(PAGED_ARENA, TierKind::Gpu, 4);
+    }
+  # Direct VeriCache block mutation, freeze, and transfer operations
+  - |
+    fn bad_alloc_mut(cache: &mut VeriCache) {
+        let _ = cache.alloc_mut(PAGED_ARENA, TierKind::Gpu);
     }
   - |
-    fn bad_ledger_seal(ledger: &mut dyn PageLedger, page: ReservedPage, key: ObjectKey) {
-        let _ = ledger.seal_reserved(page, key, None);
+    fn bad_free_mut(cache: &mut VeriCache, blk: MutBlock) {
+        let _ = cache.free_mut(blk, FreeFence::None);
     }
   - |
-    fn bad_ledger_lookup(ledger: &mut dyn PageLedger, key: ObjectKey) {
-        let _ = ledger.lookup_and_pin(key);
+    fn bad_free_in_flight(cache: &mut VeriCache, blk: InFlightMut) {
+        let _ = cache.free_in_flight(blk, FreeFence::None);
     }
   - |
-    fn bad_ledger_promote(ledger: &mut dyn PageLedger, key: ObjectKey) {
-        let _ = ledger.promote_to_hot(key, None);
+    fn bad_freeze_async(cache: &mut VeriCache, blk: MutBlock, key: ObjectKey, s0: StreamId) {
+        let _ = cache.freeze_async(blk, key, s0, SealMode::InsertIfAbsent);
     }
   - |
-    fn bad_ledger_read_fence(ledger: &mut dyn PageLedger, s0: ComputeStreamId, tok: ComputeSyncToken) {
-        ledger.record_page_read(0, tok);
-    }
-  - |
-    fn bad_ledger_stream_fence(ledger: &mut dyn PageLedger, s0: ComputeStreamId) {
-        let _ = ledger.record_stream_fence(s0);
-    }
-  - |
-    fn bad_ledger_retired(ledger: &dyn PageLedger, tok: ComputeSyncToken) {
-        let _ = ledger.is_sync_retired(tok);
-    }
-  - |
-    fn bad_ledger_poll(ledger: &mut dyn PageLedger) {
-        let _ = ledger.poll_and_reap();
-    }
-  - |
-    fn bad_ledger_ufcs(ledger: &mut dyn PageLedger) {
-        let _ = PageLedger::evict_cold(ledger, 4);
-    }
-  # Direct VeriCache session construction & direct tier methods
-  - |
-    fn bad_construct_turbofish(cfg: StorageConfig) {
-        let _ = VeriCache::<NoTransport, _, _, _, CpuOnlyRuntime>::with_runtime_session(cfg, Vec::new(), DefaultPolicy::default(), |_| Ok(()));
-    }
-  - |
-    fn bad_construct_session(cfg: StorageConfig) {
-        let _ = VeriCache::with_session(cfg, Vec::new(), DefaultPolicy::default(), |_| Ok(()));
-    }
-  - |
-    fn bad_storage_with_gpu(cfg: StorageConfig, g: GpuConfig) {
-        let _ = cfg.with_gpu(g);
-    }
-  - |
-    use vericache::{GpuConfig, GpuSlabSource, CudaRuntime};
-  - |
-    fn bad_put_gpu(cache: &mut VeriCache, key: ObjectKey, src: &[u8]) {
-        let _ = cache.put_gpu(key, src);
-    }
-  - |
-    fn bad_put_gpu_external(cache: &mut VeriCache, key: ObjectKey) {
-        let _ = cache.put_gpu_external(key, 0, 0);
-    }
-  - |
-    fn bad_get_gpu(cache: &mut VeriCache, key: ObjectKey) {
-        let _ = cache.get_into_gpu(key, 0);
-    }
-  - |
-    fn bad_lease_gpu(cache: &mut VeriCache, key: ObjectKey) {
-        let _ = cache.lease_gpu(key);
-    }
-  - |
-    fn bad_read_batch_pipelined(cache: &mut VeriCache) {
-        let _ = cache.with_gpu_read_batch_pipelined((), ());
+    fn bad_freeze_sync(cache: &mut VeriCache, blk: MutBlock, key: ObjectKey) {
+        let _ = cache.freeze_sync(blk, key, SealMode::InsertIfAbsent);
     }
   - |
     fn bad_put_host(cache: &mut VeriCache, key: ObjectKey, data: &[u8]) {
-        let _ = cache.put_host(key, data);
+        let _ = cache.put_host(PAGED_ARENA, key, data, SealMode::InsertIfAbsent);
     }
   - |
-    fn bad_get_host(cache: &mut VeriCache, key: ObjectKey, dst: &mut [u8]) {
-        let _ = cache.get_into_host(key, dst);
+    fn bad_copy_tier(cache: &mut VeriCache, key: ObjectKey) {
+        let _ = cache.copy_to_tier_async(PAGED_ARENA, key, TierKind::Dram, TierKind::Gpu, &TransferOpts::new());
     }
   - |
-    fn bad_evict_tier(cache: &mut VeriCache, key: ObjectKey) {
-        let _ = cache.evict_from_tier(key, TierKind::GpuVram);
+    fn bad_fetch_into(cache: &mut VeriCache, dst: MutBlock) {
+        let _ = cache.fetch_into_async(src, dst, &TransferOpts::new());
     }
   - |
-    fn bad_spill_nvme(cache: &mut VeriCache, key: ObjectKey) {
-        let _ = cache.spill_key_to_nvme(key);
+    fn bad_pull_peer(cache: &mut VeriCache, key: ObjectKey) {
+        let _ = cache.pull_from_peer_async(PeerId(1), PAGED_ARENA, key, TierKind::Gpu, &TransferOpts::new());
     }
   - |
-    fn bad_turbofish_method(cache: &mut VeriCache) {
-        let _ = cache.with_host_write_batch::<_, _>((), ());
+    fn bad_ufcs_evict(cache: &mut VeriCache, key: ObjectKey) {
+        let _ = VeriCache::evict(cache, PAGED_ARENA, key, TierKind::Gpu, EvictMode::IfUnpinned);
     }
+  # Direct VeriCache construction & hardware hub / slab configuration types
+  - |
+    fn bad_construct_open(cfg: CacheConfig) {
+        let _ = VeriCache::open(cfg);
+    }
+  - |
+    use vericache::{NodeRuntime, CacheConfig, ArenaConfig, GpuTierConfig, ExternalDeviceSlab};
+  - |
+    use vericache::{DramTierConfig, NvmeTierConfig, GpuDeviceConfig, NvmeHubConfig, RdmaHubConfig};
+  - |
+    use vericache::{ExternalHostSlab, GpuBacking, HostBacking, NvmeBacking, HostPinning};
   # Raw CUevent integer bridge
   - |
-    fn bad_raw_event_fence(fence: &EventFence) -> usize {
-        fence.raw_handle()
+    fn bad_raw_event_fence(fence: &EventFence) {
+        let _ = fence.raw_handle();
     }
   - |
-    fn bad_raw_writer_event(lease: &PageLease) -> usize {
-        lease.writer_event_handle()
-    }
-  - |
-    fn bad_ufcs_raw_handle(fence: &EventFence) -> usize {
-        EventFence::raw_handle(fence)
+    fn bad_ufcs_raw_handle(fence: &EventFence) {
+        let _ = EventFence::raw_handle(fence);
     }

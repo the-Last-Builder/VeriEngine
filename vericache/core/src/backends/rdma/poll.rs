@@ -458,6 +458,7 @@ proof fn lemma_rdma_core_after_complete(
         after_core.lease_generation_spec() == before_core.lease_generation_spec(),
         after_core.spec_spec() == before_core.spec_spec(),
         after_core.version_registry_spec() == before_core.version_registry_spec(),
+        after_core.version_registry_enabled_spec() == before_core.version_registry_enabled_spec(),
         after_core.timelines_spec().well_formed(
             before_core.instance_id(),
             before_core.node(),
@@ -519,6 +520,7 @@ pub(super) proof fn lemma_rdma_core_after_submit(
         after_core.lease_generation_spec() == before_core.lease_generation_spec(),
         after_core.spec_spec() == before_core.spec_spec(),
         after_core.version_registry_spec() == before_core.version_registry_spec(),
+        after_core.version_registry_enabled_spec() == before_core.version_registry_enabled_spec(),
         after_core.timelines_spec().well_formed(
             before_core.instance_id(),
             before_core.node(),
@@ -632,7 +634,7 @@ pub(super) proof fn lemma_rdma_remove_range_peel(
     assert(next_pending.remove(s) =~= rdma_remove_range(full, s, n - i));
 }
 
-impl<'a> RdmaBackend<'a> {
+impl RdmaBackend {
     pub open spec fn delivers(c: rdma::Completed, result: PeerCompletion) -> bool {
         match c {
             rdma::Completed::Data { wr_id, .. } => result matches PeerCompletion::Data(op, Ok(()))
@@ -869,10 +871,8 @@ impl<'a> RdmaBackend<'a> {
             final(self).peer_node_spec() == old(self).peer_node_spec(),
             final(self).qp_spec() == old(self).qp_spec(),
             final(self).window_pool_spec() == old(self).window_pool_spec(),
-            final(self).host_mr_spec() == old(self).host_mr_spec(),
-            final(self).gpu_mr_spec() == old(self).gpu_mr_spec(),
-            final(self).shared_host_mr_spec() == old(self).shared_host_mr_spec(),
-            final(self).shared_gpu_mr_spec() == old(self).shared_gpu_mr_spec(),
+            final(self).host_mrs_spec() == old(self).host_mrs_spec(),
+            final(self).gpu_mrs_spec() == old(self).gpu_mrs_spec(),
             final(self).active_leases_spec() == old(self).active_leases_spec(),
             final(self).completed_pulls_spec() == old(self).completed_pulls_spec(),
             final(self).next_control_wr_id_spec() == old(self).next_control_wr_id_spec(),
@@ -951,11 +951,9 @@ impl<'a> RdmaBackend<'a> {
                 &before_core,
                 core,
             );
-            lemma_rdma_all_slabs_same_directory(
-                &self.host_mr,
-                &self.gpu_mr,
-                self.shared_host_mr,
-                self.shared_gpu_mr,
+            lemma_rdma_slabs_same_directory(
+                self.host_mrs@,
+                self.gpu_mrs@,
                 &before_core,
                 core,
                 self.window_pool.pd(),
@@ -1000,10 +998,8 @@ impl<'a> RdmaBackend<'a> {
             final(self).peer_node == old(self).peer_node,
             final(self).qp == old(self).qp,
             final(self).window_pool == old(self).window_pool,
-            final(self).host_mr == old(self).host_mr,
-            final(self).gpu_mr == old(self).gpu_mr,
-            final(self).shared_host_mr == old(self).shared_host_mr,
-            final(self).shared_gpu_mr == old(self).shared_gpu_mr,
+            final(self).host_mrs == old(self).host_mrs,
+            final(self).gpu_mrs == old(self).gpu_mrs,
             final(self).active_leases == old(self).active_leases,
             final(self).completed_pulls == old(self).completed_pulls,
             final(self).next_control_wr_id == old(self).next_control_wr_id,
@@ -1170,11 +1166,9 @@ impl<'a> RdmaBackend<'a> {
                 &before_core,
                 core,
             );
-            lemma_rdma_all_slabs_same_directory(
-                &self.host_mr,
-                &self.gpu_mr,
-                self.shared_host_mr,
-                self.shared_gpu_mr,
+            lemma_rdma_slabs_same_directory(
+                self.host_mrs@,
+                self.gpu_mrs@,
                 &before_core,
                 core,
                 self.window_pool.pd(),
@@ -1320,11 +1314,7 @@ proof fn lemma_pump_cq_lease_post_swap_remove(
 }
 
 #[verifier::opaque]
-spec fn pump_cq_ring_post<'a>(
-    old_s: &RdmaBackend<'a>,
-    new_s: &RdmaBackend<'a>,
-    wr_id: u64,
-) -> bool {
+spec fn pump_cq_ring_post(old_s: &RdmaBackend, new_s: &RdmaBackend, wr_id: u64) -> bool {
     &&& forall|k: u64| #[trigger]
         new_s.pending().contains_key(k) ==> (old_s.pending().contains_key(k) && new_s.pending()[k]
             == old_s.pending()[k])
@@ -1351,9 +1341,9 @@ spec fn pump_cq_ring_post<'a>(
     &&& (!old_s.pending().contains_key(wr_id) ==> new_s.completed_pulls == old_s.completed_pulls)
 }
 
-proof fn lemma_pump_cq_ring_post_data<'a>(
-    old_s: &RdmaBackend<'a>,
-    new_s: &RdmaBackend<'a>,
+proof fn lemma_pump_cq_ring_post_data(
+    old_s: &RdmaBackend,
+    new_s: &RdmaBackend,
     seq: u64,
     st: Result<(), i32>,
 )
@@ -1394,11 +1384,7 @@ proof fn lemma_pump_cq_ring_post_data<'a>(
     }
 }
 
-proof fn lemma_pump_cq_ring_post_control<'a>(
-    old_s: &RdmaBackend<'a>,
-    new_s: &RdmaBackend<'a>,
-    wr_id: u64,
-)
+proof fn lemma_pump_cq_ring_post_control(old_s: &RdmaBackend, new_s: &RdmaBackend, wr_id: u64)
     requires
         !old_s.pending().contains_key(wr_id),
         new_s.pending() == old_s.pending(),
@@ -1409,11 +1395,7 @@ proof fn lemma_pump_cq_ring_post_control<'a>(
     reveal(pump_cq_ring_post);
 }
 
-proof fn lemma_pump_cq_export_posts<'a>(
-    old_s: &RdmaBackend<'a>,
-    new_s: &RdmaBackend<'a>,
-    wr_id: u64,
-)
+proof fn lemma_pump_cq_export_posts(old_s: &RdmaBackend, new_s: &RdmaBackend, wr_id: u64)
     requires
         pump_cq_lease_post(old_s.active_leases@, new_s.active_leases@),
         pump_cq_ring_post(old_s, new_s, wr_id),
@@ -1485,7 +1467,7 @@ proof fn lemma_pump_cq_export_posts<'a>(
     reveal(pump_cq_ring_post);
 }
 
-impl<'a> RdmaBackend<'a> {
+impl RdmaBackend {
     fn find_control_lease_by_wr_id(&self, wr_id: u64) -> (found: Option<usize>)
         ensures
             found matches Some(idx) ==> idx < self.active_leases@.len()
@@ -1545,24 +1527,8 @@ impl<'a> RdmaBackend<'a> {
             old(self).cq.infos().instance_id() == core.instance_id(),
             old(self).window_pool.well_formed(),
             old(self).window_pool.node() == core.node(),
-            !(old(self).host_mr is Some && old(self).shared_host_mr is Some),
-            !(old(self).gpu_mr is Some && old(self).shared_gpu_mr is Some),
-            old(self).host_mr matches Some(ref s) ==> s.well_formed(
-                core,
-                old(self).window_pool.pd(),
-            ),
-            old(self).gpu_mr matches Some(ref s) ==> s.well_formed(
-                core,
-                old(self).window_pool.pd(),
-            ),
-            old(self).shared_host_mr matches Some(s) ==> s.well_formed_shared(
-                core,
-                old(self).window_pool.pd(),
-            ),
-            old(self).shared_gpu_mr matches Some(s) ==> s.well_formed_shared(
-                core,
-                old(self).window_pool.pd(),
-            ),
+            old(self).host_mrs_wf(core),
+            old(self).gpu_mrs_wf(core),
             rdma_window_wf(
                 old(self).in_flight_ops,
                 old(self).bitmap,
@@ -1606,10 +1572,8 @@ impl<'a> RdmaBackend<'a> {
             final(self).peer_node == old(self).peer_node,
             final(self).qp == old(self).qp,
             final(self).cq == old(self).cq,
-            final(self).host_mr == old(self).host_mr,
-            final(self).gpu_mr == old(self).gpu_mr,
-            final(self).shared_host_mr == old(self).shared_host_mr,
-            final(self).shared_gpu_mr == old(self).shared_gpu_mr,
+            final(self).host_mrs == old(self).host_mrs,
+            final(self).gpu_mrs == old(self).gpu_mrs,
             final(self).next_control_wr_id == old(self).next_control_wr_id,
             final(self).window_pool == old(self).window_pool,
             final(self).completed_pulls == old(self).completed_pulls,
@@ -1727,24 +1691,8 @@ impl<'a> RdmaBackend<'a> {
             old(self).cq.infos().instance_id() == core.instance_id(),
             old(self).window_pool.well_formed(),
             old(self).window_pool.node() == core.node(),
-            !(old(self).host_mr is Some && old(self).shared_host_mr is Some),
-            !(old(self).gpu_mr is Some && old(self).shared_gpu_mr is Some),
-            old(self).host_mr matches Some(ref s) ==> s.well_formed(
-                core,
-                old(self).window_pool.pd(),
-            ),
-            old(self).gpu_mr matches Some(ref s) ==> s.well_formed(
-                core,
-                old(self).window_pool.pd(),
-            ),
-            old(self).shared_host_mr matches Some(s) ==> s.well_formed_shared(
-                core,
-                old(self).window_pool.pd(),
-            ),
-            old(self).shared_gpu_mr matches Some(s) ==> s.well_formed_shared(
-                core,
-                old(self).window_pool.pd(),
-            ),
+            old(self).host_mrs_wf(core),
+            old(self).gpu_mrs_wf(core),
             rdma_window_wf(
                 old(self).in_flight_ops,
                 old(self).bitmap,
@@ -1788,10 +1736,8 @@ impl<'a> RdmaBackend<'a> {
             final(self).peer_node == old(self).peer_node,
             final(self).qp == old(self).qp,
             final(self).cq == old(self).cq,
-            final(self).host_mr == old(self).host_mr,
-            final(self).gpu_mr == old(self).gpu_mr,
-            final(self).shared_host_mr == old(self).shared_host_mr,
-            final(self).shared_gpu_mr == old(self).shared_gpu_mr,
+            final(self).host_mrs == old(self).host_mrs,
+            final(self).gpu_mrs == old(self).gpu_mrs,
             final(self).next_control_wr_id == old(self).next_control_wr_id,
             final(self).window_pool == old(self).window_pool,
             final(self).completed_pulls == old(self).completed_pulls,
@@ -1908,24 +1854,8 @@ impl<'a> RdmaBackend<'a> {
             old(self).cq.infos().instance_id() == core.instance_id(),
             old(self).window_pool.well_formed(),
             old(self).window_pool.node() == core.node(),
-            !(old(self).host_mr is Some && old(self).shared_host_mr is Some),
-            !(old(self).gpu_mr is Some && old(self).shared_gpu_mr is Some),
-            old(self).host_mr matches Some(ref s) ==> s.well_formed(
-                core,
-                old(self).window_pool.pd(),
-            ),
-            old(self).gpu_mr matches Some(ref s) ==> s.well_formed(
-                core,
-                old(self).window_pool.pd(),
-            ),
-            old(self).shared_host_mr matches Some(s) ==> s.well_formed_shared(
-                core,
-                old(self).window_pool.pd(),
-            ),
-            old(self).shared_gpu_mr matches Some(s) ==> s.well_formed_shared(
-                core,
-                old(self).window_pool.pd(),
-            ),
+            old(self).host_mrs_wf(core),
+            old(self).gpu_mrs_wf(core),
             rdma_window_wf(
                 old(self).in_flight_ops,
                 old(self).bitmap,
@@ -1969,10 +1899,8 @@ impl<'a> RdmaBackend<'a> {
             final(self).peer_node == old(self).peer_node,
             final(self).qp == old(self).qp,
             final(self).cq == old(self).cq,
-            final(self).host_mr == old(self).host_mr,
-            final(self).gpu_mr == old(self).gpu_mr,
-            final(self).shared_host_mr == old(self).shared_host_mr,
-            final(self).shared_gpu_mr == old(self).shared_gpu_mr,
+            final(self).host_mrs == old(self).host_mrs,
+            final(self).gpu_mrs == old(self).gpu_mrs,
             final(self).next_control_wr_id == old(self).next_control_wr_id,
             final(self).window_pool.pd() == old(self).window_pool.pd(),
             final(self).completed_pulls == old(self).completed_pulls,
@@ -2052,11 +1980,9 @@ impl<'a> RdmaBackend<'a> {
                     assert(rdma_leases_disjoint(self.active_leases@)) by {
                         reveal(rdma_leases_valid);
                     };
-                    lemma_rdma_all_slabs_same_directory(
-                        &self.host_mr,
-                        &self.gpu_mr,
-                        self.shared_host_mr,
-                        self.shared_gpu_mr,
+                    lemma_rdma_slabs_same_directory(
+                        self.host_mrs@,
+                        self.gpu_mrs@,
                         core,
                         core,
                         self.window_pool.pd(),
@@ -2157,24 +2083,8 @@ impl<'a> RdmaBackend<'a> {
             old(self).cq.infos().instance_id() == core.instance_id(),
             old(self).window_pool.well_formed(),
             old(self).window_pool.node() == core.node(),
-            !(old(self).host_mr is Some && old(self).shared_host_mr is Some),
-            !(old(self).gpu_mr is Some && old(self).shared_gpu_mr is Some),
-            old(self).host_mr matches Some(ref s) ==> s.well_formed(
-                core,
-                old(self).window_pool.pd(),
-            ),
-            old(self).gpu_mr matches Some(ref s) ==> s.well_formed(
-                core,
-                old(self).window_pool.pd(),
-            ),
-            old(self).shared_host_mr matches Some(s) ==> s.well_formed_shared(
-                core,
-                old(self).window_pool.pd(),
-            ),
-            old(self).shared_gpu_mr matches Some(s) ==> s.well_formed_shared(
-                core,
-                old(self).window_pool.pd(),
-            ),
+            old(self).host_mrs_wf(core),
+            old(self).gpu_mrs_wf(core),
             rdma_window_wf(
                 old(self).in_flight_ops,
                 old(self).bitmap,
@@ -2218,10 +2128,8 @@ impl<'a> RdmaBackend<'a> {
             final(self).peer_node == old(self).peer_node,
             final(self).qp == old(self).qp,
             final(self).cq == old(self).cq,
-            final(self).host_mr == old(self).host_mr,
-            final(self).gpu_mr == old(self).gpu_mr,
-            final(self).shared_host_mr == old(self).shared_host_mr,
-            final(self).shared_gpu_mr == old(self).shared_gpu_mr,
+            final(self).host_mrs == old(self).host_mrs,
+            final(self).gpu_mrs == old(self).gpu_mrs,
             final(self).next_control_wr_id == old(self).next_control_wr_id,
             final(self).window_pool == old(self).window_pool,
             final(self).completed_pulls == old(self).completed_pulls,
@@ -2321,18 +2229,8 @@ impl<'a> RdmaBackend<'a> {
             self.cq.infos().instance_id() == core.instance_id(),
             self.window_pool.well_formed(),
             self.window_pool.node() == core.node(),
-            !(self.host_mr is Some && self.shared_host_mr is Some),
-            !(self.gpu_mr is Some && self.shared_gpu_mr is Some),
-            self.host_mr matches Some(ref s) ==> s.well_formed(core, self.window_pool.pd()),
-            self.gpu_mr matches Some(ref s) ==> s.well_formed(core, self.window_pool.pd()),
-            self.shared_host_mr matches Some(s) ==> s.well_formed_shared(
-                core,
-                self.window_pool.pd(),
-            ),
-            self.shared_gpu_mr matches Some(s) ==> s.well_formed_shared(
-                core,
-                self.window_pool.pd(),
-            ),
+            self.host_mrs_wf(core),
+            self.gpu_mrs_wf(core),
             rdma_window_wf(
                 self.in_flight_ops,
                 self.bitmap,
@@ -2365,7 +2263,7 @@ impl<'a> RdmaBackend<'a> {
     }
 }
 
-impl<'a> RdmaBackend<'a> {
+impl RdmaBackend {
     /// Non-dropping single-CQE router: polls at most one CQE from `self.cq`,
     /// routes data completions into `self.completed_pulls` and control completions
     /// directly onto the matching `ActiveRemoteLease` in `self.active_leases`
@@ -2415,10 +2313,8 @@ impl<'a> RdmaBackend<'a> {
             final(self).timeline_id == old(self).timeline_id,
             final(self).peer_node == old(self).peer_node,
             final(self).qp == old(self).qp,
-            final(self).host_mr == old(self).host_mr,
-            final(self).gpu_mr == old(self).gpu_mr,
-            final(self).shared_host_mr == old(self).shared_host_mr,
-            final(self).shared_gpu_mr == old(self).shared_gpu_mr,
+            final(self).host_mrs == old(self).host_mrs,
+            final(self).gpu_mrs == old(self).gpu_mrs,
             final(self).next_control_wr_id == old(self).next_control_wr_id,
             final(self).window_pool.pd() == old(self).window_pool.pd(),
             final(self).cq.in_flight().dom().subset_of(old(self).cq.in_flight().dom()),
@@ -2549,11 +2445,9 @@ impl<'a> RdmaBackend<'a> {
             Ghost(after_cq),
         );
         proof {
-            lemma_rdma_all_slabs_same_directory(
-                &self.host_mr,
-                &self.gpu_mr,
-                self.shared_host_mr,
-                self.shared_gpu_mr,
+            lemma_rdma_slabs_same_directory(
+                self.host_mrs@,
+                self.gpu_mrs@,
                 &before_core,
                 core,
                 self.window_pool.pd(),
@@ -2728,10 +2622,8 @@ impl<'a> RdmaBackend<'a> {
             final(self).timeline_id == old(self).timeline_id,
             final(self).peer_node == old(self).peer_node,
             final(self).qp == old(self).qp,
-            final(self).host_mr == old(self).host_mr,
-            final(self).gpu_mr == old(self).gpu_mr,
-            final(self).shared_host_mr == old(self).shared_host_mr,
-            final(self).shared_gpu_mr == old(self).shared_gpu_mr,
+            final(self).host_mrs == old(self).host_mrs,
+            final(self).gpu_mrs == old(self).gpu_mrs,
             final(self).next_control_wr_id == old(self).next_control_wr_id,
             final(self).window_pool.pd() == old(self).window_pool.pd(),
             final(self).cq.in_flight().dom().subset_of(old(self).cq.in_flight().dom()),
@@ -2827,10 +2719,8 @@ impl<'a> RdmaBackend<'a> {
                 self.timeline_id == old(self).timeline_id,
                 self.peer_node == old(self).peer_node,
                 self.qp == old(self).qp,
-                self.host_mr == old(self).host_mr,
-                self.gpu_mr == old(self).gpu_mr,
-                self.shared_host_mr == old(self).shared_host_mr,
-                self.shared_gpu_mr == old(self).shared_gpu_mr,
+                self.host_mrs == old(self).host_mrs,
+                self.gpu_mrs == old(self).gpu_mrs,
                 self.next_control_wr_id == old(self).next_control_wr_id,
                 self.window_pool.pd() == old(self).window_pool.pd(),
                 self.cq.in_flight().dom().subset_of(before_cq_dom),

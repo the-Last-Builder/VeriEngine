@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use makos_pool::{CopyPlan, PagedFrameLayout, PagedPlaneLayout, StateSpec};
+use makos_pool::{
+    CopyPlan, PagedFrameLayout, PagedPlaneLayout, PerSeqFrameLayout, PerSeqPlaneLayout, StateSpec,
+};
 use makos_step::StateKind;
 
 use crate::error::CudaError;
@@ -454,8 +456,9 @@ pub enum VmmStateLayout {
         planes: BTreeMap<String, PagedPlaneLayout>,
     },
     PerSeq {
-        bytes_per_seq: usize,
+        frame_size: usize,
         total_slots: u32,
+        planes: BTreeMap<String, PerSeqPlaneLayout>,
     },
     Fixed {
         bytes: usize,
@@ -529,6 +532,45 @@ impl VmmStatePool {
         Self::allocate_vmm_region(ctx, name, kind, layout, logical_bytes)
     }
 
+    /// Allocates one permanent fixed-address merged CUDA VMM pool covering all declared
+    /// `StateKind::PerSeq` planes in `per_seq_layout` (slot `0` permanently reserved & zeroed).
+    pub(crate) fn allocate_per_seq_merged(
+        ctx: Arc<CudaContext>,
+        name: impl Into<String>,
+        per_seq_layout: PerSeqFrameLayout,
+        total_slots: u32,
+    ) -> Result<Self, CudaError> {
+        let name = name.into();
+        if total_slots < 2 {
+            return Err(CudaError::caller_api(
+                format!("states.{name}.total_slots"),
+                ">= 2 (slot 0 permanently reserved)",
+                total_slots.to_string(),
+                "PerSeq VMM state pool requires total_slots >= 2",
+            ));
+        }
+        let logical_bytes = per_seq_layout
+            .frame_size
+            .checked_mul(total_slots as usize)
+            .ok_or_else(|| {
+                CudaError::caller_api(
+                    format!("states.{name}"),
+                    "total merged per-seq state bytes fitting in usize",
+                    "overflow",
+                    "merged per-seq state pool total byte size overflow",
+                )
+            })?;
+        let kind = StateKind::PerSeq {
+            bytes_per_seq: per_seq_layout.frame_size as u64,
+        };
+        let layout = VmmStateLayout::PerSeq {
+            frame_size: per_seq_layout.frame_size,
+            total_slots,
+            planes: per_seq_layout.planes,
+        };
+        Self::allocate_vmm_region(ctx, name, kind, layout, logical_bytes)
+    }
+
     /// Allocates a permanent fixed-address CUDA VMM state pool for `kind` with the requested
     /// capacity (`total_pages` for `Paged`, `total_slots` for `PerSeq`, ignored for `Fixed`).
     pub(crate) fn allocate(
@@ -569,42 +611,28 @@ impl VmmStatePool {
                 Self::allocate_paged_merged(ctx, name, paged_layout, total_pages)
             }
             StateKind::PerSeq { bytes_per_seq } => {
-                if total_slots < 2 {
-                    return Err(CudaError::caller_api(
-                        format!("states.{name}.total_slots"),
-                        ">= 2 (slot 0 permanently reserved)",
-                        total_slots.to_string(),
-                        "PerSeq VMM state pool requires total_slots >= 2",
-                    ));
-                }
-                let slot_bytes = usize::try_from(bytes_per_seq).map_err(|_| {
-                    CudaError::verify(
-                        format!("states.{name}"),
-                        "bytes_per_seq fitting in usize",
-                        bytes_per_seq.to_string(),
-                        "bytes_per_seq exceeds usize",
-                    )
-                })?;
-                let total = slot_bytes
-                    .checked_mul(total_slots as usize)
-                    .ok_or_else(|| {
-                        CudaError::caller_api(
+                let spec = StateSpec::PerSeq {
+                    name: name.clone(),
+                    bytes_per_seq,
+                };
+                let per_seq_layout = PerSeqFrameLayout::from_specs(&[spec])
+                    .map_err(|err| {
+                        CudaError::verify(
                             format!("states.{name}"),
-                            "total slot bytes fitting in usize",
-                            "overflow",
-                            "PerSeq state pool total byte size overflow",
+                            "valid PerSeq state spec",
+                            err.to_string(),
+                            "invalid PerSeq state spec for VMM allocation",
+                        )
+                    })?
+                    .ok_or_else(|| {
+                        CudaError::verify(
+                            format!("states.{name}"),
+                            "non-empty PerSeqFrameLayout",
+                            "None",
+                            "failed to construct PerSeqFrameLayout for PerSeq state",
                         )
                     })?;
-                Self::allocate_vmm_region(
-                    ctx,
-                    name,
-                    kind,
-                    VmmStateLayout::PerSeq {
-                        bytes_per_seq: slot_bytes,
-                        total_slots,
-                    },
-                    total,
-                )
+                Self::allocate_per_seq_merged(ctx, name, per_seq_layout, total_slots)
             }
             StateKind::Fixed { bytes } => {
                 let b = usize::try_from(bytes).map_err(|_| {
@@ -813,8 +841,8 @@ impl VmmStatePool {
         }
     }
 
-    /// Returns the permanent fixed GPU base pointer for one named plane inside a merged `Paged` pool
-    /// (`base_ptr + plane.byte_offset`).
+    /// Returns the permanent fixed GPU base pointer for one named plane inside a merged
+    /// `Paged` or `PerSeq` pool (`base_ptr + plane.byte_offset`).
     pub fn plane_base_ptr(&self, plane_name: &str) -> Result<u64, CudaError> {
         match &self.layout {
             VmmStateLayout::Paged { planes, .. } => {
@@ -828,11 +856,22 @@ impl VmmStatePool {
                 })?;
                 Ok(self.base_ptr + plane.byte_offset)
             }
+            VmmStateLayout::PerSeq { planes, .. } => {
+                let plane = planes.get(plane_name).ok_or_else(|| {
+                    CudaError::caller_api(
+                        format!("states.{plane_name}"),
+                        "declared per-seq plane name",
+                        plane_name,
+                        "per-seq plane not found in merged VMM state pool",
+                    )
+                })?;
+                Ok(self.base_ptr + plane.byte_offset)
+            }
             _ => Err(CudaError::caller_api(
                 format!("states.{}", self.name),
-                "StateKind::Paged",
+                "StateKind::Paged or StateKind::PerSeq",
                 format!("{:?}", self.kind),
-                "plane_base_ptr is only valid for Paged state pools",
+                "plane_base_ptr is only valid for Paged or PerSeq state pools",
             )),
         }
     }
@@ -933,12 +972,13 @@ impl VmmStatePool {
         )
     }
 
-    /// Returns `(device_ptr, slot_bytes)` for `slot_id` on a `PerSeq` state pool.
+    /// Returns `(device_ptr, frame_size)` for merged physical frame `slot_id` on a `PerSeq` pool.
     pub fn slot_span(&self, slot_id: u32) -> Result<(u64, usize), CudaError> {
         match self.layout {
             VmmStateLayout::PerSeq {
-                bytes_per_seq,
+                frame_size,
                 total_slots,
+                ..
             } => {
                 if slot_id >= total_slots {
                     return Err(CudaError::caller_api(
@@ -948,8 +988,8 @@ impl VmmStatePool {
                         "slot_id out of bounds for VMM state pool",
                     ));
                 }
-                let off = (slot_id as u64).saturating_mul(bytes_per_seq as u64);
-                Ok((self.base_ptr + off, bytes_per_seq))
+                let off = (slot_id as u64).saturating_mul(frame_size as u64);
+                Ok((self.base_ptr + off, frame_size))
             }
             _ => Err(CudaError::caller_api(
                 format!("states.{}", self.name),
@@ -958,6 +998,101 @@ impl VmmStatePool {
                 "slot_span is only valid for PerSeq state pools",
             )),
         }
+    }
+
+    /// Returns `(device_ptr, logical_bytes)` for one named plane within physical slot `slot_id`.
+    pub fn plane_slot_span(
+        &self,
+        plane_name: &str,
+        slot_id: u32,
+    ) -> Result<(u64, usize), CudaError> {
+        match &self.layout {
+            VmmStateLayout::PerSeq {
+                frame_size,
+                total_slots,
+                planes,
+            } => {
+                if slot_id >= *total_slots {
+                    return Err(CudaError::caller_api(
+                        format!("states.{plane_name}.slot_id"),
+                        format!("0..{total_slots}"),
+                        slot_id.to_string(),
+                        "slot_id out of bounds for VMM state pool",
+                    ));
+                }
+                let plane = planes.get(plane_name).ok_or_else(|| {
+                    CudaError::caller_api(
+                        format!("states.{plane_name}"),
+                        "declared per-seq plane name",
+                        plane_name,
+                        "per-seq plane not found in merged VMM state pool",
+                    )
+                })?;
+                let len = usize::try_from(plane.logical_bytes).map_err(|_| {
+                    CudaError::caller_api(
+                        format!("states.{plane_name}"),
+                        "logical_bytes fitting in usize",
+                        plane.logical_bytes.to_string(),
+                        "plane logical byte size exceeds usize",
+                    )
+                })?;
+                let off = (slot_id as u64)
+                    .saturating_mul(*frame_size as u64)
+                    .saturating_add(plane.byte_offset);
+                Ok((self.base_ptr + off, len))
+            }
+            _ => Err(CudaError::caller_api(
+                format!("states.{}", self.name),
+                "StateKind::PerSeq",
+                format!("{:?}", self.kind),
+                "plane_slot_span is only valid for PerSeq state pools",
+            )),
+        }
+    }
+
+    /// Synchronously reads one named plane within physical slot `slot_id` into host bytes.
+    pub fn read_plane_slot_to_host(
+        &self,
+        plane_name: &str,
+        slot_id: u32,
+    ) -> Result<Vec<u8>, CudaError> {
+        let (ptr, len) = self.plane_slot_span(plane_name, slot_id)?;
+        let mut out = vec![0u8; len];
+        self.ctx
+            .with_util_stream("VmmStatePool::read_plane_slot_to_host", |stream| {
+                // SAFETY: `[ptr, ptr + len)` is a valid mapped plane inside this VMM pool and `out`
+                // stays live until `with_util_stream` synchronizes `stream`.
+                let rc = unsafe {
+                    (self.ctx.driver().cuMemcpyDtoHAsync)(
+                        out.as_mut_ptr() as *mut c_void,
+                        ptr,
+                        len,
+                        stream,
+                    )
+                };
+                self.ctx
+                    .driver()
+                    .check(rc, "cuMemcpyDtoHAsync(VmmStatePool::plane_slot)")
+            })?;
+        Ok(out)
+    }
+
+    /// Synchronously writes `src` at `byte_offset` inside one named plane of physical slot `slot_id`.
+    pub fn write_plane_slot_slice_from_host(
+        &self,
+        plane_name: &str,
+        slot_id: u32,
+        byte_offset: usize,
+        src: &[u8],
+    ) -> Result<(), CudaError> {
+        let (ptr, len) = self.plane_slot_span(plane_name, slot_id)?;
+        self.write_device_slice_from_host(
+            ptr,
+            len,
+            byte_offset,
+            src,
+            "VmmStatePool::write_plane_slot_slice_from_host",
+        )
     }
 
     /// Synchronously reads one physical page from GPU memory into host bytes (e.g., for SHA-256 verification).

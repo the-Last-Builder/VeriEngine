@@ -25,13 +25,13 @@ pub enum MwSlotState {
 
 /// One slot in a [`WindowPool`], pairing a Type-2 [`rdma::MemoryWindow`] with a
 /// monotonically increasing generation counter (M5) to reject stale lease tokens.
-pub struct MwPoolSlot<'a> {
-    pub(crate) window: Option<rdma::MemoryWindow<'a>>,
+pub struct MwPoolSlot {
+    pub(crate) window: Option<rdma::MemoryWindow>,
     pub(crate) generation: u32,
     pub(crate) state: MwSlotState,
 }
 
-impl<'a> MwPoolSlot<'a> {
+impl MwPoolSlot {
     pub open(crate) spec fn generation_spec(&self) -> u32 {
         self.generation
     }
@@ -40,15 +40,15 @@ impl<'a> MwPoolSlot<'a> {
         self.state
     }
 
-    pub open(crate) spec fn window_spec(&self) -> Option<rdma::MemoryWindow<'a>> {
+    pub open(crate) spec fn window_spec(&self) -> Option<rdma::MemoryWindow> {
         self.window
     }
 }
 
 /// Opaque structural invariant for a [`WindowPool`]'s slot array and free list.
 #[verifier::opaque]
-pub open(crate) spec fn window_pool_slots_wf<'a>(
-    slots: Seq<MwPoolSlot<'a>>,
+pub open(crate) spec fn window_pool_slots_wf(
+    slots: Seq<MwPoolSlot>,
     free: Seq<u32>,
     pd_id: nat,
     node: NodeId,
@@ -82,19 +82,19 @@ pub open(crate) spec fn window_pool_slots_wf<'a>(
 ///   caller can restore `FenceRight` into its `ShareCap` without leaking.
 /// - **M4**: `retire_and_replenish` and `dealloc_all` preserve any live
 ///   `MemoryWindow` handle on `dealloc_window` failure instead of dropping it.
-pub struct WindowPool<'a> {
-    pub(crate) slots: Vec<MwPoolSlot<'a>>,
+pub struct WindowPool {
+    pub(crate) slots: Vec<MwPoolSlot>,
     pub(crate) free: Vec<u32>,
     pub(crate) pd_id: Ghost<nat>,
     pub(crate) node: Ghost<NodeId>,
 }
 
-impl<'a> WindowPool<'a> {
+impl WindowPool {
     pub open(crate) spec fn free_spec(&self) -> Vec<u32> {
         self.free
     }
 
-    pub open(crate) spec fn slots_spec(&self) -> Vec<MwPoolSlot<'a>> {
+    pub open(crate) spec fn slots_spec(&self) -> Vec<MwPoolSlot> {
         self.slots
     }
 
@@ -114,7 +114,7 @@ impl<'a> WindowPool<'a> {
         self.slots@.len()
     }
 
-    pub open(crate) spec fn slot_window(&self, idx: int) -> Option<rdma::MemoryWindow<'a>> {
+    pub open(crate) spec fn slot_window(&self, idx: int) -> Option<rdma::MemoryWindow> {
         self.slots@[idx].window
     }
 
@@ -134,7 +134,7 @@ impl<'a> WindowPool<'a> {
 
     /// Build a pool from pre-allocated, unbound Type-2 `MemoryWindow`s on `pd`.
     pub fn new(
-        mut windows: Vec<rdma::MemoryWindow<'a>>,
+        mut windows: Vec<rdma::MemoryWindow>,
         Ghost(pd_id): Ghost<nat>,
         Ghost(node): Ghost<NodeId>,
     ) -> (pool: Self)
@@ -155,7 +155,7 @@ impl<'a> WindowPool<'a> {
                 #[trigger] pool.slots_spec()@[j]).state_spec() == MwSlotState::Free,
     {
         let len = windows.len();
-        let mut slots = Vec::<MwPoolSlot<'a>>::with_capacity(len);
+        let mut slots = Vec::<MwPoolSlot>::with_capacity(len);
         let mut free = Vec::<u32>::with_capacity(len);
         while !windows.is_empty()
             invariant
@@ -304,8 +304,8 @@ impl<'a> WindowPool<'a> {
         &mut self,
         i: u32,
         generation: u32,
-        qp: &rdma::QueuePair<'a>,
-        cq: &mut rdma::CompletionQueue<'a>,
+        qp: &rdma::QueuePair,
+        cq: &mut rdma::CompletionQueue,
         slice: &rdma::MemoryRegionSlice<'b>,
         access: rdma::RemoteAccess,
         Tracked(grant): Tracked<rdma::WindowBindGrant>,

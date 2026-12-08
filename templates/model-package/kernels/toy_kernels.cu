@@ -116,6 +116,7 @@ extern "C" __global__ void toy_recurrent_mix(
     uint32_t tokens,
     uint32_t seqs,
     uint32_t hidden,
+    uint32_t slot_stride_elems,
     float decay
 ) {
     uint32_t s = blockIdx.x;
@@ -126,7 +127,7 @@ extern "C" __global__ void toy_recurrent_mix(
 
     uint32_t slot = slot_ids[s];
     float one_minus_decay = 1.0f - decay;
-    float h = (slot != 0u) ? rec_state[slot * hidden + d] : 0.0f;
+    float h = (slot != 0u) ? rec_state[slot * slot_stride_elems + d] : 0.0f;
 
     for (uint32_t t = 0u; t < tokens; ++t) {
         if (seq_idx[t] != s) {
@@ -144,7 +145,7 @@ extern "C" __global__ void toy_recurrent_mix(
     }
 
     if (slot != 0u) {
-        rec_state[slot * hidden + d] = h;
+        rec_state[slot * slot_stride_elems + d] = h;
     }
 }
 

@@ -82,6 +82,20 @@ impl Fixture {
         buf
     }
 
+    fn device_adopted(&mut self, device: u32, base_ptr: usize, len: usize) -> CudaBuffer {
+        let (buf, Tracked(mut tokens)) = cuda::adopt_device_slab(
+            Tracked(self.allocations.borrow_mut()),
+            device,
+            base_ptr,
+            1,
+            len,
+        ).unwrap();
+        proof {
+            self.tokens.borrow_mut().tracked_insert(buf.slot_loc(0), tokens.tracked_remove(0));
+        }
+        buf
+    }
+
     fn pinned(&mut self, len: usize) -> CudaHostBuffer {
         let (buf, Tracked(tok)) = cuda::alloc_host(
             Tracked(self.allocations.borrow_mut()),
@@ -89,6 +103,31 @@ impl Fixture {
         ).unwrap();
         proof {
             self.tokens.borrow_mut().tracked_insert(buf.slot_loc(0), tok);
+        }
+        buf
+    }
+
+    fn pageable_owned_slab(
+        &mut self,
+        num_slots: usize,
+        slot_len: usize,
+        align: usize,
+    ) -> HostBuffer {
+        let (buf, Tracked(mut tokens)) = HostBuffer::alloc_owned_slab(
+            &self.host,
+            Tracked(self.instance.borrow()),
+            Tracked(self.allocations.borrow_mut()),
+            num_slots,
+            slot_len,
+            align,
+        ).unwrap();
+        proof {
+            let mut i: usize = 0;
+            while i < num_slots {
+                let tracked tok = tokens.tracked_remove(i);
+                self.tokens.borrow_mut().tracked_insert(buf.slot_loc(i as nat), tok);
+                i = (i + 1) as usize;
+            }
         }
         buf
     }
@@ -218,6 +257,46 @@ impl Fixture {
         self.completed(c);
     }
 
+    fn unregister_slab(&mut self, registration: CudaHostRegistration) {
+        let tracked infos = self.infos();
+        let ghost cited = self.cited();
+        let ghost node = registration.node();
+        let ghost space = registration.space();
+        let ghost count = registration.num_slots();
+        let tracked mut toks = Map::tracked_empty();
+        proof {
+            let mut i: usize = 0;
+            while i < count {
+                let tracked tok = self.tokens.borrow_mut().tracked_remove(
+                    registration.slot_loc(i as nat),
+                );
+                toks.tracked_insert(i, tok);
+                i = (i + 1) as usize;
+            }
+        }
+        let (c, Tracked(mut returned)) = cuda::host_unregister_slab(
+            &mut self.host,
+            Tracked(self.instance.borrow()),
+            registration,
+            Tracked(toks),
+            Tracked(&infos),
+            Tracked(self.knows.borrow()),
+            Ghost(cited),
+        ).map_err(|e| e.0).unwrap();
+        proof {
+            let mut i: usize = 0;
+            while i < count {
+                let tracked tok = returned.tracked_remove(i);
+                self.tokens.borrow_mut().tracked_insert(
+                    SlotLoc { node, space, slot_index: i as nat },
+                    tok,
+                );
+                i = (i + 1) as usize;
+            }
+        }
+        self.completed(c);
+    }
+
     fn free_device(&mut self, buf: CudaBuffer) {
         let tracked infos = self.infos();
         let ghost cited = self.cited();
@@ -259,6 +338,31 @@ impl Fixture {
             Tracked(self.instance.borrow()),
             buf,
             Tracked(tok),
+            Tracked(&infos),
+            Tracked(self.knows.borrow()),
+            Ghost(cited),
+        );
+        self.completed(c);
+    }
+
+    fn free_pageable_slab(&mut self, buf: HostBuffer) {
+        let tracked infos = self.infos();
+        let ghost cited = self.cited();
+        let ghost count = buf.num_slots();
+        let tracked mut toks = Map::tracked_empty();
+        proof {
+            let mut i: usize = 0;
+            while i < count {
+                let tracked tok = self.tokens.borrow_mut().tracked_remove(buf.slot_loc(i as nat));
+                toks.tracked_insert(i, tok);
+                i = (i + 1) as usize;
+            }
+        }
+        let c = host::free_slab(
+            &mut self.host,
+            Tracked(self.instance.borrow()),
+            buf,
+            Tracked(toks),
             Tracked(&infos),
             Tracked(self.knows.borrow()),
             Ghost(cited),
@@ -427,6 +531,119 @@ fn ordered_handoff_and_rerecord(f: &mut Fixture) {
     f.free_pinned(region);
 }
 
+fn adopt_device_and_cross_thread_round_trip(f: &mut Fixture) {
+    let bytes = pattern(8192);
+    let n = bytes.len();
+    let host_slab = f.pageable_owned_slab(2, n, 4096);
+    assert!(host_slab.is_owned_val());
+    assert!(host_slab.host_addr().is_some());
+    assert_eq!(host_slab.slot_slice_owned(0).len(), n);
+
+    f.write(&host_slab.slot_slice(0), &bytes);
+    let reg = cuda::host_register(&host_slab).unwrap();
+    let owner_gpu = f.device(0, n);
+    let dev_addr = owner_gpu.device_addr().unwrap();
+    assert_eq!(owner_gpu.slot_device_addr(0), Some(dev_addr));
+
+    // Adopt the live device allocation as an unowned view (`owned = false`) and copy through it.
+    let adopted_gpu = f.device_adopted(0, dev_addr.get() as usize, n);
+    assert!(!adopted_gpu.is_owned_val());
+
+    let stream = f.stream(0);
+    // Exercise `'static + Send` by moving stream, registration, and buffers to a worker thread.
+    let worker_reg = reg;
+    let worker_adopted = adopted_gpu;
+    let worker_host = host_slab;
+    let handle = std::thread::spawn(move || {
+        let _ = (
+            stream.device_id(),
+            worker_reg.slot_slice(0).len(),
+            worker_adopted.slot_slice(0).len(),
+            worker_host.slot_slice(0).len(),
+        );
+        (stream, worker_reg, worker_adopted, worker_host)
+    });
+    let (mut stream, reg, adopted_gpu, host_slab) = handle.join().unwrap();
+
+    f.copy(
+        &mut stream,
+        &adopted_gpu.as_cuda_slice(),
+        &reg.slot_slice(0),
+    );
+    let done = f.copy(&mut stream, &reg.slot_slice(1), &owner_gpu.as_cuda_slice());
+    f.synchronize(&stream, done);
+
+    // Dropping the unowned adopted device buffer must NOT free `owner_gpu`.
+    drop(adopted_gpu);
+    f.unregister_slab(reg);
+
+    let mut out = vec![0u8; n];
+    f.read(&host_slab.slot_slice(1), &mut out);
+    assert_eq!(out, bytes);
+
+    stream.destroy().unwrap();
+    f.free_device(owner_gpu);
+    f.free_pageable_slab(host_slab);
+}
+
+fn adopt_pinned_host_round_trip(f: &mut Fixture) {
+    let bytes = pattern(8192);
+    let n = bytes.len();
+    let gpu = f.device(0, n);
+    let mut stream = f.stream(0);
+
+    // 1. Unpinned pageable host slab must be rejected by `cuPointerGetAttribute`.
+    let host_slab = f.pageable_owned_slab(2, n, 4096);
+    assert!(
+        cuda::host_adopt_pinned(&host_slab).is_err(),
+        "host_adopt_pinned must reject unpinned pageable host memory"
+    );
+
+    // 2. `cuMemHostAlloc`-backed `CudaHostBuffer` must be adopted cleanly and survive drop.
+    let pinned_buf = f.pinned(n);
+    f.write(&pinned_buf.as_host_slice(), &bytes);
+    let adopted_alloc = cuda::host_adopt_pinned(&pinned_buf).unwrap();
+    let done = f.copy(
+        &mut stream,
+        &gpu.as_cuda_slice(),
+        &adopted_alloc.as_cuda_slice(),
+    );
+    f.synchronize(&stream, done);
+    drop(adopted_alloc);
+
+    // 3. Externally `cuMemHostRegister`ed `HostBuffer` slab must be adopted as borrowed
+    //    without unregistering on drop; original registration remains live and unregisters cleanly.
+    let owner_reg = cuda::host_register(&host_slab).unwrap();
+    let borrowed_reg = cuda::host_adopt_pinned(&host_slab).unwrap();
+    f.write(&host_slab.slot_slice(0), &bytes);
+    f.copy(
+        &mut stream,
+        &gpu.as_cuda_slice(),
+        &borrowed_reg.slot_slice(0),
+    );
+    let done = f.copy(
+        &mut stream,
+        &borrowed_reg.slot_slice(1),
+        &gpu.as_cuda_slice(),
+    );
+    f.synchronize(&stream, done);
+    drop(borrowed_reg);
+
+    let mut out = vec![0u8; n];
+    f.read(&host_slab.slot_slice(1), &mut out);
+    assert_eq!(out, bytes);
+
+    // Owner registration must still be pinned and unregister without CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED.
+    let done = f.copy(&mut stream, &owner_reg.slot_slice(1), &gpu.as_cuda_slice());
+    f.synchronize(&stream, done);
+    f.unregister_slab(owner_reg);
+
+    stream.destroy().unwrap();
+    f.free_pinned(pinned_buf);
+    f.free_device(gpu);
+    f.free_pageable_slab(host_slab);
+}
+
 #[test]
 fn host_cuda_end_to_end() {
     let count = cuda::device_count().expect("query CUDA device count");
@@ -440,4 +657,6 @@ fn host_cuda_end_to_end() {
     ordered_handoff_and_rerecord(&mut fixture);
     multi_device_round_trip(&mut fixture, destination);
     registered_round_trip(&mut fixture);
+    adopt_device_and_cross_thread_round_trip(&mut fixture);
+    adopt_pinned_host_round_trip(&mut fixture);
 }

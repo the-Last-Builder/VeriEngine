@@ -3,7 +3,9 @@ use super::*;
 use foundation::tracked::Frontier;
 #[cfg(verus_only)]
 use transfer::cuda::CudaPointerKind;
-use transfer::cuda::{self, CudaBuffer, CudaError, CudaHostRegistration, CudaSlice};
+use transfer::cuda::{
+    self, CudaBuffer, CudaError, CudaHostRegistration, CudaSlice, ExternalDeviceSlab,
+};
 
 mod copy;
 mod copy_park;
@@ -71,6 +73,17 @@ pub fn cuda_error(e: CudaError) -> (r: CoreError)
 
 pub type CudaPollReport = DevicePollReport;
 
+pub enum CudaArenaInit {
+    Owned { device: DeviceId, num_frames: u32, event_ring_len: usize, rdma_capable: bool },
+    External {
+        device: DeviceId,
+        slab: ExternalDeviceSlab,
+        num_frames: u32,
+        event_ring_len: usize,
+        rdma_capable: bool,
+    },
+}
+
 /// Action taken once an asynchronous GPU write's ticket retires.
 pub enum PendingGpuAction {
     Publish {
@@ -85,6 +98,10 @@ pub enum PendingGpuAction {
 impl PendingGpuAction {
     pub open(crate) spec fn publishes_version(self, v: VersionId) -> bool {
         self matches Self::Publish { version, .. } && version == v
+    }
+
+    pub open(crate) spec fn publishes_new_version(self, v: VersionId) -> bool {
+        self matches Self::Publish { version, only_if_current: false, .. } && version == v
     }
 }
 
@@ -130,46 +147,40 @@ impl PendingGpuWrite {
         &&& self.ticket.timeline_id() == timeline
         &&& core.timelines_spec().issued(timeline, s)
         &&& self.frame.0 < core.frames_spec().metas_spec().len()
-        &&& core.frames_spec().meta(self.frame).state == STATE_INITIALIZING
+        &&& core.frames_spec().meta(self.frame).state == STATE_SEALING
         &&& !core.frames_spec().meta(self.frame).queued()
+        &&& !core.frames_spec().meta(self.frame).reserved()
+        &&& !core.frames_spec().meta(self.frame).token_checked_out()
         &&& core.frames_spec().meta(self.frame).last_write_ticket == self.ticket
         &&& core.frames_spec().frame(self.frame).tier == self.tier
         &&& core.frames_spec().frame(self.frame).slot == self.slot@
-        &&& core.frames_spec().frame(self.frame).token matches Some(tok) && {
-            &&& slot_is_owned(tok, core.instance_id(), self.slot@.loc)
-            &&& slot_frontier(tok).readers.subset_of(core.citations())
-            &&& match self.action {
-                PendingGpuAction::Abort => slot_frontier(tok).last_writer matches Some(w) ==> (
-                core.citations().contains(w) || core.timelines_spec().ticket_covers(
-                    self.ticket,
-                    w,
-                )),
-                PendingGpuAction::Publish { key, version, proof, only_if_current } => {
-                    let cert = proof@.certificate;
-                    &&& core.frames_spec().frame(self.frame).bound_key == Some(key)
-                    &&& core.frames_spec().frame(self.frame).bound_version == Some(version)
-                    &&& (version.origin_node != core.node_id_spec() || version.seq
-                        < core.next_version_seq_spec() || version.seq
-                        >= core.version_seq_limit_spec())
-                    &&& (only_if_current ==> core.frames_spec().versions_spec()@.contains_key(
-                        version,
-                    ))
-                    &&& (core.frames_spec().versions_spec()@.contains_key(version)
-                        ==> core.frames_spec().versions_spec()@[version] == cert.bytes)
-                    &&& cert.slot == self.slot@
-                    &&& cert.bytes.len() == self.slot@.slot_len
-                    &&& cert.writer == core.timelines_spec().events_spec()@[(timeline, s)]
-                    &&& slot_frontier(tok).last_writer == Some(cert.writer)
-                    &&& slot_frontier(tok).readers.is_empty()
-                    &&& proof@.pending(core.ledger_spec()@, core.node())
-                    &&& cuda_put_events_covered(
-                        proof@.events,
-                        core.timelines_spec().events_spec()@,
-                        timeline,
-                        s,
-                    )
-                },
-            }
+        &&& core.frames_spec().frame(self.frame).token is Some
+        &&& match self.action {
+            PendingGpuAction::Abort => core.frames_spec().frame(
+                self.frame,
+            ).frontier().last_writer matches Some(w) ==> (core.citations().contains(w)
+                || core.timelines_spec().ticket_covers(self.ticket, w)),
+            PendingGpuAction::Publish { key, version, proof, only_if_current } => {
+                let cert = proof@.certificate;
+                &&& core.frames_spec().frame(self.frame).bound_key == Some(key)
+                &&& core.frames_spec().frame(self.frame).bound_version == Some(version)
+                &&& (version.origin_node != core.node_id_spec() || version.seq
+                    < core.next_version_seq_spec() || version.seq >= core.version_seq_limit_spec())
+                &&& (only_if_current ==> core.frames_spec().versions_spec()@.contains_key(version))
+                &&& (core.frames_spec().versions_spec()@.contains_key(version)
+                    ==> core.frames_spec().versions_spec()@[version] == cert.bytes)
+                &&& cert.slot == self.slot@
+                &&& cert.bytes.len() == self.slot@.slot_len
+                &&& cert.writer == core.timelines_spec().events_spec()@[(timeline, s)]
+                &&& core.frames_spec().frame(self.frame).frontier().last_writer == Some(cert.writer)
+                &&& proof@.pending(core.ledger_spec()@, core.node())
+                &&& cuda_put_events_covered(
+                    proof@.events,
+                    core.timelines_spec().events_spec()@,
+                    timeline,
+                    s,
+                )
+            },
         }
     }
 }
@@ -218,15 +229,15 @@ pub open spec fn cuda_puts_bindings_covered(
 }
 
 /// Optional CUDA-registered pinned host DRAM slab for H2D/D2H transfers.
-pub struct PinnedHostSlab<'a> {
-    pub(crate) reg: CudaHostRegistration<'a>,
+pub struct PinnedHostSlab {
+    pub(crate) reg: CudaHostRegistration,
     pub(crate) tier: TierId,
     pub(crate) first_frame: FrameId,
     pub(crate) num_frames: u32,
     pub(crate) sync_points: Vec<SyncPoint>,
 }
 
-impl<'a> PinnedHostSlab<'a> {
+impl PinnedHostSlab {
     pub open(crate) spec fn first_frame_spec(&self) -> FrameId {
         self.first_frame
     }
@@ -239,7 +250,7 @@ impl<'a> PinnedHostSlab<'a> {
         self.tier
     }
 
-    pub open(crate) spec fn reg_spec(&self) -> CudaHostRegistration<'a> {
+    pub open(crate) spec fn reg_spec(&self) -> CudaHostRegistration {
         self.reg
     }
 
@@ -267,20 +278,30 @@ impl<'a> PinnedHostSlab<'a> {
 
 /// Pluggable CUDA GPU VRAM backend with an ordered `CudaTimeline`, optional
 /// pinned host slab registration, and O(1)-idle active async write tracking.
-pub struct CudaBackend<'a> {
+pub struct CudaBackend {
     pub(crate) core_id: Option<u64>,
     pub(crate) device: DeviceId,
     pub(crate) gpu_buffer: CudaBuffer,
+    pub(crate) arena: ArenaId,
+    pub(crate) local_slot: u8,
     pub(crate) gpu_tier: TierId,
     pub(crate) gpu_first_frame: FrameId,
     pub(crate) gpu_num_frames: u32,
     pub(crate) gpu_sync_points: Vec<SyncPoint>,
-    pub(crate) pinned_host: Option<PinnedHostSlab<'a>>,
+    pub(crate) pinned_host: Option<PinnedHostSlab>,
     pub(crate) timeline: CudaTimeline,
     pub(crate) active_gpu_puts: Vec<PendingGpuWrite>,
 }
 
-impl<'a> CudaBackend<'a> {
+impl CudaBackend {
+    pub open(crate) spec fn arena_spec(&self) -> ArenaId {
+        self.arena
+    }
+
+    pub open(crate) spec fn local_slot_spec(&self) -> u8 {
+        self.local_slot
+    }
+
     pub open(crate) spec fn gpu_first_frame_spec(&self) -> FrameId {
         self.gpu_first_frame
     }
@@ -297,7 +318,7 @@ impl<'a> CudaBackend<'a> {
         self.device
     }
 
-    pub open(crate) spec fn pinned_host_spec(&self) -> Option<PinnedHostSlab<'a>> {
+    pub open(crate) spec fn pinned_host_spec(&self) -> Option<PinnedHostSlab> {
         self.pinned_host
     }
 
@@ -327,6 +348,8 @@ impl<'a> CudaBackend<'a> {
         &&& self.gpu_buffer.slot_len() == core.frames_spec().tier_frame_size(self.gpu_tier)
         &&& self.gpu_tier.valid(core.tiers_spec().len())
         &&& core.tiers_spec()[self.gpu_tier.index() as int].kind == TierKind::GpuVram
+        &&& core.tiers_spec()[self.gpu_tier.index() as int].arena == self.arena
+        &&& core.tiers_spec()[self.gpu_tier.index() as int].local_slot == self.local_slot
         &&& self.gpu_sync_points.len() == self.gpu_num_frames as usize
         &&& slab_bound_to_core(
             core,
@@ -401,12 +424,17 @@ impl<'a> CudaBackend<'a> {
             alloc_fresh_for_core(*final(alloc), final(core)),
             final(core).node_id_spec() == old(core).node_id_spec(),
             final(core).ledger_spec() == old(core).ledger_spec(),
-            final(core).spec_spec() == old(core).spec_spec(),
+            final(core).version_registry_spec() == old(core).version_registry_spec(),
+            final(core).spec_spec()@.catalog == old(core).spec_spec()@.catalog,
+            final(core).spec_spec()@.versions == old(core).spec_spec()@.versions,
+            final(core).spec_spec()@.frame_size == old(core).spec_spec()@.frame_size,
             match r {
                 Err(_) => *final(core) == *old(core) && *final(alloc) == *old(alloc),
                 Ok(b) => {
                     &&& b.well_formed(final(core))
                     &&& b.device_spec() == device
+                    &&& b.arena_spec() == ArenaId::DEFAULT
+                    &&& b.local_slot_spec() == 0
                     &&& b.gpu_num_frames_spec() == num_frames
                     &&& b.gpu_tier_spec() == TierId(old(core).tiers_spec().len() as u16)
                     &&& b.gpu_first_frame_spec().0 == old(core).frames_spec().metas_spec().len()
@@ -417,26 +445,37 @@ impl<'a> CudaBackend<'a> {
                     &&& final(core).frames_spec().tier_frame_size(b.gpu_tier_spec()) == old(
                         core,
                     ).frames_spec().frame_size_spec()
+                    &&& final(core).spec_spec()@.arena_frame_sizes == old(
+                        core,
+                    ).spec_spec()@.arena_frame_sizes.insert(
+                        ArenaId::DEFAULT,
+                        old(core).frames_spec().frame_size_spec(),
+                    )
                 },
             },
     {
         let frame_size = core.frame_size();
-        Self::new_with_frame_size(
+        Self::new_in_arena(
             core,
             Tracked(instance),
             Tracked(alloc),
             Tracked(stream_source),
+            ArenaId::DEFAULT,
+            0,
             device,
             num_frames,
             event_ring_len,
             rdma_capable,
             frame_size,
+            0,
         )
     }
 
     fn finish_init(
         core: &mut CacheCore,
         Tracked(alloc): Tracked<&AllocSource>,
+        arena: ArenaId,
+        local_slot: u8,
         device: DeviceId,
         stream: transfer::cuda::CudaStream,
         event_slots: Vec<EventSlot>,
@@ -445,6 +484,7 @@ impl<'a> CudaBackend<'a> {
         Ghost(before_alloc): Ghost<AllocSource>,
         frame_size: usize,
         num_frames: u32,
+        reserved_prefix_blocks: u32,
         rdma_capable: bool,
     ) -> (r: Self)
         requires
@@ -489,25 +529,47 @@ impl<'a> CudaBackend<'a> {
                     &&& !s.in_use
                     &&& s.recorded_seq == 0
                 },
-            num_frames > 0,
-            old(core).tiers_spec().len() < MAX_TIERS,
             old(core).timelines_spec().count_spec() < MAX_TIMELINES,
-            old(core).frames_spec().metas_spec().len() + (num_frames as usize) <= u32::MAX,
+            old(core).tier_registration_allowed(
+                TierDescriptor {
+                    id: TierId(0),
+                    arena,
+                    local_slot,
+                    kind: TierKind::GpuVram,
+                    device_id: Some(device),
+                    host_accessible: false,
+                    rdma_capable,
+                },
+                frame_size,
+                reserved_prefix_blocks,
+                num_frames,
+            ),
         ensures
             final(core).well_formed(),
             alloc_fresh_for_core(*alloc, final(core)),
             final(core).node_id_spec() == old(core).node_id_spec(),
             final(core).ledger_spec() == old(core).ledger_spec(),
-            final(core).spec_spec() == old(core).spec_spec(),
+            final(core).version_registry_spec() == old(core).version_registry_spec(),
+            final(core).spec_spec()@.catalog == old(core).spec_spec()@.catalog,
+            final(core).spec_spec()@.versions == old(core).spec_spec()@.versions,
+            final(core).spec_spec()@.frame_size == old(core).spec_spec()@.frame_size,
+            final(core).spec_spec()@.arena_frame_sizes == old(
+                core,
+            ).spec_spec()@.arena_frame_sizes.insert(arena, frame_size),
             r.well_formed(final(core)),
             r.gpu_buffer == gpu_buffer,
             r.device == device,
+            r.arena == arena,
+            r.local_slot == local_slot,
             r.gpu_num_frames == num_frames,
             r.gpu_tier == TierId(old(core).tiers_spec().len() as u16),
             r.gpu_first_frame.0 == old(core).frames_spec().metas_spec().len(),
             r.timeline.timeline_id == old(core).timelines_spec().count_spec(),
+            r.timeline.stream.source().source() == stream.source().source(),
+            r.active_gpu_puts@.len() == 0,
             r.pinned_host is None,
             final(core).frames_spec().tier_frame_size(r.gpu_tier) == frame_size,
+            crate::backends::device::core_tier_append(old(core), final(core)),
     {
         hide(CacheCore::well_formed);
         hide(replica_valid);
@@ -530,22 +592,102 @@ impl<'a> CudaBackend<'a> {
         let ghost after_tl = *core;
         let desc = TierDescriptor {
             id: TierId(0),
+            arena,
+            local_slot,
             kind: TierKind::GpuVram,
             device_id: Some(device),
             host_accessible: false,
             rdma_capable,
         };
-        let (gpu_tier, gpu_first_frame) = core.register_tier_with_frame_size(
+        let (gpu_tier, gpu_first_frame) = core.register_tier_with_reserved(
             desc,
             frame_size,
+            reserved_prefix_blocks,
             Ghost(slots),
             num_frames,
             Tracked(tokens),
         ).unwrap();
         proof {
+            assert(after_tl.frames_spec().tier_frame_sizes_spec().len()
+                == after_tl.tiers_spec().len()) by {
+                reveal(FrameTable::shape);
+                lemma_core_wf_facts(&after_tl);
+            }
             assert(after_tl.well_formed());
+            lemma_core_wf_facts(old(core));
             lemma_core_wf_facts(&after_tl);
             lemma_core_wf_facts(core);
+            assert forall|i: int| 0 <= i < old(core).tiers_spec().len() implies (
+            #[trigger] core.tiers_spec()[i]) == old(core).tiers_spec()[i] by {
+                assert(after_tl.tiers_spec()[i] == old(core).tiers_spec()[i]);
+            }
+            assert forall|i: int| 0 <= i < old(core).tiers_spec().len() implies (
+            #[trigger] core.frames_spec().tier_frame_sizes_spec()@[i]) == old(
+                core,
+            ).frames_spec().tier_frame_sizes_spec()@[i] by {
+                assert(after_tl.frames_spec().tier_frame_sizes_spec()@[i] == old(
+                    core,
+                ).frames_spec().tier_frame_sizes_spec()@[i]);
+            }
+            assert forall|t: TimelineId| t < old(core).timelines_spec().count_spec() implies {
+                &&& (#[trigger] core.timelines_spec().kinds_spec()[t as int]) == old(
+                    core,
+                ).timelines_spec().kinds_spec()[t as int]
+                &&& core.timelines_spec().next_seq_spec()[t as int] == old(
+                    core,
+                ).timelines_spec().next_seq_spec()[t as int]
+                &&& core.timelines_spec().confirmed_seq_spec()[t as int] == old(
+                    core,
+                ).timelines_spec().confirmed_seq_spec()[t as int]
+            } by {
+                assert(after_tl.timelines_spec().kinds_spec()[t as int] == old(
+                    core,
+                ).timelines_spec().kinds_spec()[t as int]);
+                assert(after_tl.timelines_spec().next_seq_spec()[t as int] == old(
+                    core,
+                ).timelines_spec().next_seq_spec()[t as int]);
+                assert(after_tl.timelines_spec().confirmed_seq_spec()[t as int] == old(
+                    core,
+                ).timelines_spec().confirmed_seq_spec()[t as int]);
+            }
+            assert forall|i: int| 0 <= i < old(core).tiers_spec().len() implies (
+            #[trigger] core.catalog_spec().tier_slots_spec()[i]) == old(
+                core,
+            ).catalog_spec().tier_slots_spec()[i] by {
+                assert(core.tiers_spec()[i] == old(core).tiers_spec()[i]);
+                assert(core.catalog_spec().tier_slot_spec(i) == (
+                    core.tiers_spec()[i].arena,
+                    core.tiers_spec()[i].local_slot,
+                ));
+                assert(old(core).catalog_spec().tier_slot_spec(i) == (
+                    old(core).tiers_spec()[i].arena,
+                    old(core).tiers_spec()[i].local_slot,
+                ));
+            }
+            assert forall|j: nat| j < old(core).frames_spec().metas_spec().len() implies {
+                &&& (#[trigger] core.frames_spec().ghosts_spec()@[j]) == old(
+                    core,
+                ).frames_spec().ghosts_spec()@[j]
+                &&& core.frames_spec().metas_spec()[j as int] == old(
+                    core,
+                ).frames_spec().metas_spec()[j as int]
+            } by {
+                assert(after_tl.frames_spec() == old(core).frames_spec());
+            }
+            assert(core.catalog_spec().view() == old(core).catalog_spec().view());
+            assert(core.timelines_spec().events_spec()@ == old(
+                core,
+            ).timelines_spec().events_spec()@);
+            assert forall|j: nat|
+                old(core).frames_spec().metas_spec().len() <= j
+                    < core.frames_spec().metas_spec().len() implies (
+            #[trigger] core.frames_spec().ghosts_spec()@[j]).tier.index() >= old(
+                core,
+            ).tiers_spec().len() by {
+                let k = (j - gpu_first_frame.0) as int;
+                assert(core.frames_spec().frame(FrameId((gpu_first_frame.0 + k) as u32)).tier
+                    == gpu_tier);
+            }
             lemma_after_register_tier(
                 before_alloc,
                 *alloc,
@@ -572,11 +714,18 @@ impl<'a> CudaBackend<'a> {
         let active_gpu_puts: Vec<PendingGpuWrite> = Vec::new();
         proof {
             lemma_cuda_puts_empty(active_gpu_puts@, core, timeline.timeline_id);
+            assert(core.frames_spec().tier_frame_sizes_spec()@.len() == core.tiers_spec().len()
+                && core.catalog_spec().tier_slots_spec().len() == core.tiers_spec().len()) by {
+                reveal(CacheCore::well_formed);
+                reveal(FrameTable::shape);
+            }
         }
         Self {
             core_id: core.runtime_id(),
             device,
             gpu_buffer,
+            arena,
+            local_slot,
             gpu_tier,
             gpu_first_frame,
             gpu_num_frames: num_frames,
@@ -585,6 +734,102 @@ impl<'a> CudaBackend<'a> {
             timeline,
             active_gpu_puts,
         }
+    }
+
+    fn check_tier_registration(
+        core: &CacheCore,
+        arena: ArenaId,
+        local_slot: u8,
+        device: DeviceId,
+        frame_size: usize,
+        num_frames: u32,
+        reserved_prefix_blocks: u32,
+        rdma_capable: bool,
+    ) -> (r: Result<(), CoreError>)
+        requires
+            core.well_formed(),
+            0 < frame_size,
+        ensures
+            r.is_ok() ==> {
+                &&& num_frames > 0
+                &&& reserved_prefix_blocks < num_frames
+                &&& (local_slot as usize) < MAX_ARENA_SLOTS
+                &&& (num_frames as usize) <= (u32::MAX as usize)
+                    - core.frames_spec().metas_spec().len()
+                &&& core.tier_count_spec() < MAX_TIERS
+                &&& core.timelines_spec().count_spec() < MAX_TIMELINES
+                &&& core.tier_registration_allowed(
+                    TierDescriptor {
+                        id: TierId(0),
+                        arena,
+                        local_slot,
+                        kind: TierKind::GpuVram,
+                        device_id: Some(device),
+                        host_accessible: false,
+                        rdma_capable,
+                    },
+                    frame_size,
+                    reserved_prefix_blocks,
+                    num_frames,
+                )
+            },
+    {
+        proof {
+            lemma_core_wf_facts(core);
+        }
+        if num_frames == 0 || reserved_prefix_blocks >= num_frames || (local_slot as usize)
+            >= MAX_ARENA_SLOTS {
+            return Err(CoreError::InvalidArgument);
+        }
+        let count = num_frames as usize;
+        if core.tier_count() >= MAX_TIERS || core.timeline_count() >= MAX_TIMELINES || count > (
+        u32::MAX as usize) - core.frame_count() {
+            return Err(CoreError::CapacityExhausted);
+        }
+        let tier_count = core.tier_count();
+        let mut i: usize = 0;
+        while i < tier_count
+            invariant
+                core.well_formed(),
+                tier_count == core.tiers_spec().len(),
+                tier_count < MAX_TIERS,
+                0 <= i <= tier_count,
+                forall|j: int|
+                    0 <= j < i ==> (#[trigger]
+                        core.tiers_spec()[j].arena,
+                        core.tiers_spec()[j].local_slot,
+                    ) != (arena, local_slot) && (core.tiers_spec()[j].arena == arena
+                        ==> core.frames_spec().tier_frame_sizes_spec()[j] == frame_size),
+            decreases tier_count - i,
+        {
+            let tid = TierId(i as u16);
+            proof {
+                lemma_core_wf_facts(core);
+                assert(tid.index() == i);
+            }
+            let (existing_arena, existing_slot) = core.catalog().tier_slot(tid);
+            proof {
+                assert((existing_arena, existing_slot) == (
+                    core.tiers_spec()[i as int].arena,
+                    core.tiers_spec()[i as int].local_slot,
+                ));
+            }
+            if existing_arena.0 == arena.0 && existing_slot == local_slot {
+                return Err(CoreError::InvalidArgument);
+            }
+            if existing_arena.0 == arena.0 {
+                let existing_size = core.registered_tier_frame_size(tid);
+                if existing_size != frame_size {
+                    return Err(CoreError::InvalidArgument);
+                }
+            }
+            proof {
+                assert(existing_arena == arena
+                    ==> core.frames_spec().tier_frame_sizes_spec()[i as int] == frame_size);
+            }
+            i += 1;
+        }
+        Ok(())
     }
 
     /// Allocate a GPU VRAM slab with an explicit per-tier `frame_size`, create its
@@ -622,12 +867,17 @@ impl<'a> CudaBackend<'a> {
             alloc_fresh_for_core(*final(alloc), final(core)),
             final(core).node_id_spec() == old(core).node_id_spec(),
             final(core).ledger_spec() == old(core).ledger_spec(),
-            final(core).spec_spec() == old(core).spec_spec(),
+            final(core).version_registry_spec() == old(core).version_registry_spec(),
+            final(core).spec_spec()@.catalog == old(core).spec_spec()@.catalog,
+            final(core).spec_spec()@.versions == old(core).spec_spec()@.versions,
+            final(core).spec_spec()@.frame_size == old(core).spec_spec()@.frame_size,
             match r {
                 Err(_) => *final(core) == *old(core) && *final(alloc) == *old(alloc),
                 Ok(b) => {
                     &&& b.well_formed(final(core))
                     &&& b.device_spec() == device
+                    &&& b.arena_spec() == ArenaId::DEFAULT
+                    &&& b.local_slot_spec() == 0
                     &&& b.gpu_num_frames_spec() == num_frames
                     &&& b.gpu_tier_spec() == TierId(old(core).tiers_spec().len() as u16)
                     &&& b.gpu_first_frame_spec().0 == old(core).frames_spec().metas_spec().len()
@@ -636,26 +886,112 @@ impl<'a> CudaBackend<'a> {
                     ).timelines_spec().count_spec()
                     &&& b.pinned_host_spec() is None
                     &&& final(core).frames_spec().tier_frame_size(b.gpu_tier_spec()) == frame_size
+                    &&& final(core).spec_spec()@.arena_frame_sizes == old(
+                        core,
+                    ).spec_spec()@.arena_frame_sizes.insert(ArenaId::DEFAULT, frame_size)
+                },
+            },
+    {
+        Self::new_in_arena(
+            core,
+            Tracked(instance),
+            Tracked(alloc),
+            Tracked(stream_source),
+            ArenaId::DEFAULT,
+            0,
+            device,
+            num_frames,
+            event_ring_len,
+            rdma_capable,
+            frame_size,
+            0,
+        )
+    }
+
+    /// Allocate a GPU VRAM slab inside `(arena, local_slot)` with explicit
+    /// `frame_size` and optional `reserved_prefix_blocks`.
+    pub fn new_in_arena(
+        core: &mut CacheCore,
+        Tracked(instance): Tracked<&TransferInstance>,
+        Tracked(alloc): Tracked<&mut AllocSource>,
+        Tracked(stream_source): Tracked<EventSourceToken>,
+        arena: ArenaId,
+        local_slot: u8,
+        device: DeviceId,
+        num_frames: u32,
+        event_ring_len: usize,
+        rdma_capable: bool,
+        frame_size: usize,
+        reserved_prefix_blocks: u32,
+    ) -> (r: BackendResult<Self>)
+        requires
+            old(core).well_formed(),
+            instance.id() == old(core).instance_id(),
+            old(alloc).well_formed(),
+            old(alloc).id() == old(core).instance_id(),
+            old(alloc).node() == old(core).node(),
+            alloc_fresh_for_core(*old(alloc), old(core)),
+            stream_source.well_formed(),
+            stream_source.id() == old(core).instance_id(),
+            stream_source.node() == old(core).node(),
+            stream_source.source().is_cuda_stream(),
+            stream_source.next_seq() == 0,
+            source_fresh_for_ledger(stream_source, old(core).ledger_spec()@),
+        ensures
+            final(core).well_formed(),
+            final(alloc).well_formed(),
+            final(alloc).id() == old(alloc).id(),
+            final(alloc).node() == old(alloc).node(),
+            alloc_fresh_for_core(*final(alloc), final(core)),
+            final(core).node_id_spec() == old(core).node_id_spec(),
+            final(core).ledger_spec() == old(core).ledger_spec(),
+            final(core).version_registry_spec() == old(core).version_registry_spec(),
+            final(core).spec_spec()@.catalog == old(core).spec_spec()@.catalog,
+            final(core).spec_spec()@.versions == old(core).spec_spec()@.versions,
+            final(core).spec_spec()@.frame_size == old(core).spec_spec()@.frame_size,
+            match r {
+                Err(_) => *final(core) == *old(core) && *final(alloc) == *old(alloc),
+                Ok(b) => {
+                    &&& b.well_formed(final(core))
+                    &&& b.device_spec() == device
+                    &&& b.arena_spec() == arena
+                    &&& b.local_slot_spec() == local_slot
+                    &&& b.gpu_num_frames_spec() == num_frames
+                    &&& b.gpu_tier_spec() == TierId(old(core).tiers_spec().len() as u16)
+                    &&& b.gpu_first_frame_spec().0 == old(core).frames_spec().metas_spec().len()
+                    &&& b.timeline_spec().timeline_id_spec() == old(
+                        core,
+                    ).timelines_spec().count_spec()
+                    &&& b.timeline_spec().stream_spec().source().source() == stream_source.source()
+                    &&& b.active_gpu_puts_spec()@.len() == 0
+                    &&& b.pinned_host_spec() is None
+                    &&& final(core).frames_spec().tier_frame_size(b.gpu_tier_spec()) == frame_size
+                    &&& final(core).spec_spec()@.arena_frame_sizes == old(
+                        core,
+                    ).spec_spec()@.arena_frame_sizes.insert(arena, frame_size)
+                    &&& crate::backends::device::core_tier_append(old(core), final(core))
                 },
             },
     {
         hide(CacheCore::well_formed);
         hide(replica_valid);
         hide(complete_receipts);
-        proof {
-            lemma_core_wf_facts(core);
-        }
-        if frame_size == 0 || num_frames == 0 || event_ring_len == 0 || event_ring_len
-            > u32::MAX as usize {
+        if frame_size == 0 || event_ring_len == 0 || event_ring_len > u32::MAX as usize {
             return Err(CoreError::InvalidArgument);
         }
+        Self::check_tier_registration(
+            core,
+            arena,
+            local_slot,
+            device,
+            frame_size,
+            num_frames,
+            reserved_prefix_blocks,
+            rdma_capable,
+        )?;
         let count = num_frames as usize;
         if count > usize::MAX / frame_size {
             return Err(CoreError::InvalidArgument);
-        }
-        if core.tier_count() >= MAX_TIERS || core.timeline_count() >= MAX_TIMELINES || count > (
-        u32::MAX as usize) - core.frame_count() {
-            return Err(CoreError::CapacityExhausted);
         }
         proof {
             assert(count * frame_size <= usize::MAX) by {
@@ -694,6 +1030,8 @@ impl<'a> CudaBackend<'a> {
             Self::finish_init(
                 core,
                 Tracked(alloc),
+                arena,
+                local_slot,
                 device,
                 stream,
                 event_slots,
@@ -702,6 +1040,7 @@ impl<'a> CudaBackend<'a> {
                 Ghost(before_alloc),
                 frame_size,
                 num_frames,
+                reserved_prefix_blocks,
                 rdma_capable,
             ),
         )
@@ -743,13 +1082,18 @@ impl<'a> CudaBackend<'a> {
             alloc_fresh_for_core(*final(alloc), final(core)),
             final(core).node_id_spec() == old(core).node_id_spec(),
             final(core).ledger_spec() == old(core).ledger_spec(),
-            final(core).spec_spec() == old(core).spec_spec(),
+            final(core).version_registry_spec() == old(core).version_registry_spec(),
+            final(core).spec_spec()@.catalog == old(core).spec_spec()@.catalog,
+            final(core).spec_spec()@.versions == old(core).spec_spec()@.versions,
+            final(core).spec_spec()@.frame_size == old(core).spec_spec()@.frame_size,
             match r {
                 Err(_) => *final(core) == *old(core) && *final(alloc) == *old(alloc),
                 Ok(b) => {
                     &&& b.well_formed(final(core))
                     &&& !b.gpu_buffer_spec().is_owned()
                     &&& b.device_spec() == device
+                    &&& b.arena_spec() == ArenaId::DEFAULT
+                    &&& b.local_slot_spec() == 0
                     &&& b.gpu_num_frames_spec() == num_frames
                     &&& b.gpu_tier_spec() == TierId(old(core).tiers_spec().len() as u16)
                     &&& b.gpu_first_frame_spec().0 == old(core).frames_spec().metas_spec().len()
@@ -758,19 +1102,113 @@ impl<'a> CudaBackend<'a> {
                     ).timelines_spec().count_spec()
                     &&& b.pinned_host_spec() is None
                     &&& final(core).frames_spec().tier_frame_size(b.gpu_tier_spec()) == frame_size
+                    &&& final(core).spec_spec()@.arena_frame_sizes == old(
+                        core,
+                    ).spec_spec()@.arena_frame_sizes.insert(ArenaId::DEFAULT, frame_size)
+                },
+            },
+    {
+        Self::with_external_slab_in_arena(
+            core,
+            Tracked(instance),
+            Tracked(alloc),
+            Tracked(stream_source),
+            ArenaId::DEFAULT,
+            0,
+            device,
+            base_ptr,
+            num_frames,
+            event_ring_len,
+            rdma_capable,
+            frame_size,
+            0,
+        )
+    }
+
+    /// Adopt an externally mapped GPU device pointer inside `(arena, local_slot)`
+    /// with optional `reserved_prefix_blocks`.
+    pub fn with_external_slab_in_arena(
+        core: &mut CacheCore,
+        Tracked(instance): Tracked<&TransferInstance>,
+        Tracked(alloc): Tracked<&mut AllocSource>,
+        Tracked(stream_source): Tracked<EventSourceToken>,
+        arena: ArenaId,
+        local_slot: u8,
+        device: DeviceId,
+        base_ptr: usize,
+        num_frames: u32,
+        event_ring_len: usize,
+        rdma_capable: bool,
+        frame_size: usize,
+        reserved_prefix_blocks: u32,
+    ) -> (r: BackendResult<Self>)
+        requires
+            old(core).well_formed(),
+            instance.id() == old(core).instance_id(),
+            old(alloc).well_formed(),
+            old(alloc).id() == old(core).instance_id(),
+            old(alloc).node() == old(core).node(),
+            alloc_fresh_for_core(*old(alloc), old(core)),
+            stream_source.well_formed(),
+            stream_source.id() == old(core).instance_id(),
+            stream_source.node() == old(core).node(),
+            stream_source.source().is_cuda_stream(),
+            stream_source.next_seq() == 0,
+            source_fresh_for_ledger(stream_source, old(core).ledger_spec()@),
+        ensures
+            final(core).well_formed(),
+            final(alloc).well_formed(),
+            final(alloc).id() == old(alloc).id(),
+            final(alloc).node() == old(alloc).node(),
+            alloc_fresh_for_core(*final(alloc), final(core)),
+            final(core).node_id_spec() == old(core).node_id_spec(),
+            final(core).ledger_spec() == old(core).ledger_spec(),
+            final(core).version_registry_spec() == old(core).version_registry_spec(),
+            final(core).spec_spec()@.catalog == old(core).spec_spec()@.catalog,
+            final(core).spec_spec()@.versions == old(core).spec_spec()@.versions,
+            final(core).spec_spec()@.frame_size == old(core).spec_spec()@.frame_size,
+            match r {
+                Err(_) => *final(core) == *old(core) && *final(alloc) == *old(alloc),
+                Ok(b) => {
+                    &&& b.well_formed(final(core))
+                    &&& !b.gpu_buffer_spec().is_owned()
+                    &&& b.device_spec() == device
+                    &&& b.arena_spec() == arena
+                    &&& b.local_slot_spec() == local_slot
+                    &&& b.gpu_num_frames_spec() == num_frames
+                    &&& b.gpu_tier_spec() == TierId(old(core).tiers_spec().len() as u16)
+                    &&& b.gpu_first_frame_spec().0 == old(core).frames_spec().metas_spec().len()
+                    &&& b.timeline_spec().timeline_id_spec() == old(
+                        core,
+                    ).timelines_spec().count_spec()
+                    &&& b.timeline_spec().stream_spec().source().source() == stream_source.source()
+                    &&& b.active_gpu_puts_spec()@.len() == 0
+                    &&& b.pinned_host_spec() is None
+                    &&& final(core).frames_spec().tier_frame_size(b.gpu_tier_spec()) == frame_size
+                    &&& final(core).spec_spec()@.arena_frame_sizes == old(
+                        core,
+                    ).spec_spec()@.arena_frame_sizes.insert(arena, frame_size)
+                    &&& crate::backends::device::core_tier_append(old(core), final(core))
                 },
             },
     {
         hide(CacheCore::well_formed);
         hide(replica_valid);
         hide(complete_receipts);
-        proof {
-            lemma_core_wf_facts(core);
-        }
-        if base_ptr == 0 || frame_size == 0 || num_frames == 0 || event_ring_len == 0
-            || event_ring_len > u32::MAX as usize {
+        if base_ptr == 0 || frame_size == 0 || event_ring_len == 0 || event_ring_len
+            > u32::MAX as usize {
             return Err(CoreError::InvalidArgument);
         }
+        Self::check_tier_registration(
+            core,
+            arena,
+            local_slot,
+            device,
+            frame_size,
+            num_frames,
+            reserved_prefix_blocks,
+            rdma_capable,
+        )?;
         let count = num_frames as usize;
         if count > usize::MAX / frame_size {
             return Err(CoreError::InvalidArgument);
@@ -791,10 +1229,6 @@ impl<'a> CudaBackend<'a> {
         let total_bytes = count * frame_size;
         if base_ptr > usize::MAX - total_bytes {
             return Err(CoreError::InvalidArgument);
-        }
-        if core.tier_count() >= MAX_TIERS || core.timeline_count() >= MAX_TIMELINES || count > (
-        u32::MAX as usize) - core.frame_count() {
-            return Err(CoreError::CapacityExhausted);
         }
         let (stream, event_slots) = CudaTimeline::create_hardware(
             Tracked(instance),
@@ -821,6 +1255,8 @@ impl<'a> CudaBackend<'a> {
             Self::finish_init(
                 core,
                 Tracked(alloc),
+                arena,
+                local_slot,
                 device,
                 stream,
                 event_slots,
@@ -829,14 +1265,150 @@ impl<'a> CudaBackend<'a> {
                 Ghost(before_alloc),
                 frame_size,
                 num_frames,
+                reserved_prefix_blocks,
                 rdma_capable,
             ),
         )
     }
 
-    /// Pin a host slab for CUDA DMA (H2D / D2H) via
-    /// `cuda::host_register`.
-    pub fn attach_pinned_host<H: HostSlabBackend>(&mut self, core: &CacheCore, host: &'a H) -> (r:
+    /// Adopt a caller-provided `ExternalDeviceSlab` (fixed-address VMM) inside
+    /// `(arena, local_slot)` with keep-alive retention and `reserved_prefix_blocks`.
+    pub fn from_external_slab_in_arena(
+        core: &mut CacheCore,
+        Tracked(instance): Tracked<&TransferInstance>,
+        Tracked(alloc): Tracked<&mut AllocSource>,
+        Tracked(stream_source): Tracked<EventSourceToken>,
+        arena: ArenaId,
+        local_slot: u8,
+        device: DeviceId,
+        slab: ExternalDeviceSlab,
+        num_frames: u32,
+        event_ring_len: usize,
+        rdma_capable: bool,
+        frame_size: usize,
+        reserved_prefix_blocks: u32,
+    ) -> (r: BackendResult<Self>)
+        requires
+            old(core).well_formed(),
+            instance.id() == old(core).instance_id(),
+            old(alloc).well_formed(),
+            old(alloc).id() == old(core).instance_id(),
+            old(alloc).node() == old(core).node(),
+            alloc_fresh_for_core(*old(alloc), old(core)),
+            stream_source.well_formed(),
+            stream_source.id() == old(core).instance_id(),
+            stream_source.node() == old(core).node(),
+            stream_source.source().is_cuda_stream(),
+            stream_source.next_seq() == 0,
+            source_fresh_for_ledger(stream_source, old(core).ledger_spec()@),
+            slab.well_formed(),
+        ensures
+            final(core).well_formed(),
+            final(alloc).well_formed(),
+            final(alloc).id() == old(alloc).id(),
+            final(alloc).node() == old(alloc).node(),
+            alloc_fresh_for_core(*final(alloc), final(core)),
+            final(core).node_id_spec() == old(core).node_id_spec(),
+            final(core).ledger_spec() == old(core).ledger_spec(),
+            final(core).version_registry_spec() == old(core).version_registry_spec(),
+            final(core).spec_spec()@.catalog == old(core).spec_spec()@.catalog,
+            final(core).spec_spec()@.versions == old(core).spec_spec()@.versions,
+            final(core).spec_spec()@.frame_size == old(core).spec_spec()@.frame_size,
+            match r {
+                Err(_) => *final(core) == *old(core) && *final(alloc) == *old(alloc),
+                Ok(b) => {
+                    &&& b.well_formed(final(core))
+                    &&& !b.gpu_buffer_spec().is_owned()
+                    &&& b.device_spec() == device
+                    &&& b.arena_spec() == arena
+                    &&& b.local_slot_spec() == local_slot
+                    &&& b.gpu_num_frames_spec() == num_frames
+                    &&& b.gpu_tier_spec() == TierId(old(core).tiers_spec().len() as u16)
+                    &&& b.gpu_first_frame_spec().0 == old(core).frames_spec().metas_spec().len()
+                    &&& b.timeline_spec().timeline_id_spec() == old(
+                        core,
+                    ).timelines_spec().count_spec()
+                    &&& b.timeline_spec().stream_spec().source().source() == stream_source.source()
+                    &&& b.active_gpu_puts_spec()@.len() == 0
+                    &&& b.pinned_host_spec() is None
+                    &&& final(core).frames_spec().tier_frame_size(b.gpu_tier_spec()) == frame_size
+                    &&& final(core).spec_spec()@.arena_frame_sizes == old(
+                        core,
+                    ).spec_spec()@.arena_frame_sizes.insert(arena, frame_size)
+                    &&& crate::backends::device::core_tier_append(old(core), final(core))
+                },
+            },
+    {
+        hide(CacheCore::well_formed);
+        hide(replica_valid);
+        hide(complete_receipts);
+        if frame_size == 0 || event_ring_len == 0 || event_ring_len > u32::MAX as usize {
+            return Err(CoreError::InvalidArgument);
+        }
+        Self::check_tier_registration(
+            core,
+            arena,
+            local_slot,
+            device,
+            frame_size,
+            num_frames,
+            reserved_prefix_blocks,
+            rdma_capable,
+        )?;
+        let count = num_frames as usize;
+        if count > slab.byte_len() / frame_size {
+            return Err(CoreError::InvalidArgument);
+        }
+        proof {
+            assert(count * frame_size <= slab.byte_len_spec()) by (nonlinear_arith)
+                requires
+                    frame_size > 0,
+                    count <= slab.byte_len_spec() / frame_size,
+            ;
+        }
+        let (stream, event_slots) = CudaTimeline::create_hardware(
+            Tracked(instance),
+            device,
+            Ghost(core.node()),
+            Tracked(stream_source),
+            event_ring_len,
+        )?;
+        let ghost before_alloc = *alloc;
+        let (gpu_buffer, Tracked(tokens)) = match CudaBuffer::from_external(
+            Tracked(alloc),
+            device,
+            slab,
+            count,
+            frame_size,
+        ) {
+            Ok(pair) => pair,
+            Err(e) => {
+                CudaTimeline::destroy_hardware(stream, event_slots);
+                return Err(cuda_error(e));
+            },
+        };
+        Ok(
+            Self::finish_init(
+                core,
+                Tracked(alloc),
+                arena,
+                local_slot,
+                device,
+                stream,
+                event_slots,
+                gpu_buffer,
+                Tracked(tokens),
+                Ghost(before_alloc),
+                frame_size,
+                num_frames,
+                reserved_prefix_blocks,
+                rdma_capable,
+            ),
+        )
+    }
+
+    /// Pin a host slab for CUDA DMA (H2D / D2H) via `cuda::host_register`.
+    pub fn attach_pinned_host<H: HostSlabBackend>(&mut self, core: &CacheCore, host: &H) -> (r:
         BackendResult<()>)
         requires
             core.well_formed(),
@@ -846,10 +1418,13 @@ impl<'a> CudaBackend<'a> {
         ensures
             final(self).well_formed(core),
             final(self).device_spec() == old(self).device_spec(),
+            final(self).arena_spec() == old(self).arena_spec(),
+            final(self).local_slot_spec() == old(self).local_slot_spec(),
             final(self).gpu_tier_spec() == old(self).gpu_tier_spec(),
             final(self).gpu_first_frame_spec() == old(self).gpu_first_frame_spec(),
             final(self).gpu_num_frames_spec() == old(self).gpu_num_frames_spec(),
             final(self).timeline_spec() == old(self).timeline_spec(),
+            final(self).active_gpu_puts_spec() == old(self).active_gpu_puts_spec(),
             r.is_ok() ==> (final(self).pinned_host_spec() matches Some(h) && h.tier_spec()
                 == host.host_tier_spec() && h.first_frame_spec() == host.host_first_frame_spec()
                 && h.num_frames_spec() == host.host_num_frames_spec()),
@@ -892,6 +1467,103 @@ impl<'a> CudaBackend<'a> {
         Ok(())
     }
 
+    /// Adopt an externally CUDA-pinned host slab for H2D / D2H transfers via
+    /// `cuda::host_adopt_pinned` (without calling `cuMemHostRegister` or
+    /// `cuMemHostUnregister`).
+    pub fn attach_external_pinned_host<H: HostSlabBackend>(
+        &mut self,
+        core: &CacheCore,
+        host: &H,
+    ) -> (r: BackendResult<()>)
+        requires
+            core.well_formed(),
+            old(self).well_formed(core),
+            old(self).pinned_host_spec() is None,
+            host.host_well_formed(core),
+        ensures
+            final(self).well_formed(core),
+            final(self).device_spec() == old(self).device_spec(),
+            final(self).arena_spec() == old(self).arena_spec(),
+            final(self).local_slot_spec() == old(self).local_slot_spec(),
+            final(self).gpu_tier_spec() == old(self).gpu_tier_spec(),
+            final(self).gpu_first_frame_spec() == old(self).gpu_first_frame_spec(),
+            final(self).gpu_num_frames_spec() == old(self).gpu_num_frames_spec(),
+            final(self).timeline_spec() == old(self).timeline_spec(),
+            final(self).active_gpu_puts_spec() == old(self).active_gpu_puts_spec(),
+            r.is_ok() ==> (final(self).pinned_host_spec() matches Some(h) && h.tier_spec()
+                == host.host_tier_spec() && h.first_frame_spec() == host.host_first_frame_spec()
+                && h.num_frames_spec() == host.host_num_frames_spec()),
+            r.is_err() ==> *final(self) == *old(self),
+    {
+        proof {
+            host.lemma_host_layout(core);
+        }
+        if core.registered_tier_frame_size(host.host_tier_id()) != core.registered_tier_frame_size(
+            self.gpu_tier,
+        ) {
+            return Err(CoreError::InvalidArgument);
+        }
+        let reg = match cuda::host_adopt_pinned(host.host_buffer()) {
+            Ok(reg) => reg,
+            Err(e) => return Err(cuda_error(e)),
+        };
+        let num_frames = host.host_num_frames();
+        let count = num_frames as usize;
+        let mut sync_points: Vec<SyncPoint> = Vec::with_capacity(count);
+        let mut i: usize = 0;
+        while i < count
+            invariant
+                i <= count,
+                sync_points.len() == i,
+            decreases count - i,
+        {
+            sync_points.push(SyncPoint::HostComplete);
+            i += 1;
+        }
+        self.pinned_host = Some(
+            PinnedHostSlab {
+                reg,
+                tier: host.host_tier_id(),
+                first_frame: host.host_first_frame(),
+                num_frames,
+                sync_points,
+            },
+        );
+        Ok(())
+    }
+
+    /// Order subsequent H2D / D2H transfers on this backend's stream after `event`.
+    pub fn wait_event_on_stream(&mut self, core: &CacheCore, event: &cuda::CudaEvent) -> (r:
+        BackendResult<()>)
+        requires
+            core.well_formed(),
+            old(self).well_formed(core),
+            event.well_formed(),
+            event.observer() == core.node(),
+            event.infos().instance_id() == core.instance_id(),
+            event.infos().map().submap_of(core.ledger_spec()@.submitted.map()),
+            event.recorded().subset_of(event.infos().dom()),
+        ensures
+            final(self).well_formed(core),
+            final(self).device_spec() == old(self).device_spec(),
+            final(self).arena_spec() == old(self).arena_spec(),
+            final(self).local_slot_spec() == old(self).local_slot_spec(),
+            final(self).gpu_tier_spec() == old(self).gpu_tier_spec(),
+            final(self).gpu_first_frame_spec() == old(self).gpu_first_frame_spec(),
+            final(self).gpu_num_frames_spec() == old(self).gpu_num_frames_spec(),
+            final(self).same_pinned_layout(old(self)),
+            final(self).timeline_spec().timeline_id_spec() == old(
+                self,
+            ).timeline_spec().timeline_id_spec(),
+            final(self).timeline_spec().stream_spec().source().source() == old(
+                self,
+            ).timeline_spec().stream_spec().source().source(),
+            final(self).active_gpu_puts_spec() == old(self).active_gpu_puts_spec(),
+            r.is_err() ==> *final(self) == *old(self),
+    {
+        self.timeline.wait_event(core, event)
+    }
+
     pub fn stream(&self) -> (stream: &cuda::CudaStream)
         ensures
             *stream == self.timeline_spec().stream_spec(),
@@ -920,6 +1592,19 @@ impl<'a> CudaBackend<'a> {
         self.pinned_host.is_some()
     }
 
+    pub fn pinned_host_tier(&self) -> (tier: Option<TierId>)
+        ensures
+            tier == match self.pinned_host_spec() {
+                Some(p) => Some(p.tier_spec()),
+                None => None,
+            },
+    {
+        match &self.pinned_host {
+            Some(p) => Some(p.tier),
+            None => None,
+        }
+    }
+
     pub fn device(&self) -> (d: DeviceId)
         ensures
             d == self.device_spec(),
@@ -932,6 +1617,33 @@ impl<'a> CudaBackend<'a> {
             b == &self.gpu_buffer_spec(),
     {
         &self.gpu_buffer
+    }
+
+    pub fn arena_id(&self) -> (a: ArenaId)
+        ensures
+            a == self.arena_spec(),
+    {
+        self.arena
+    }
+
+    pub fn local_slot(&self) -> (s: u8)
+        ensures
+            s == self.local_slot_spec(),
+    {
+        self.local_slot
+    }
+
+    pub fn gpu_slot_index_of(&self, frame: FrameId) -> (idx: u32)
+        requires
+            self.owns_gpu(frame),
+        ensures
+            idx as nat == (frame.0 - self.gpu_first_frame_spec().0) as nat,
+    {
+        frame.0 - self.gpu_first_frame.0
+    }
+
+    pub fn is_owned(&self) -> bool {
+        self.gpu_buffer.is_owned_val()
     }
 
     pub fn gpu_tier_id(&self) -> (t: TierId)
@@ -1047,6 +1759,8 @@ impl<'a> CudaBackend<'a> {
             old(self).pinned_host matches Some(h) ==> h.sync_points.len() == h.num_frames as usize,
         ensures
             final(self).device == old(self).device,
+            final(self).arena == old(self).arena,
+            final(self).local_slot == old(self).local_slot,
             final(self).gpu_buffer == old(self).gpu_buffer,
             final(self).gpu_tier == old(self).gpu_tier,
             final(self).gpu_first_frame == old(self).gpu_first_frame,
@@ -1112,6 +1826,8 @@ impl<'a> CudaBackend<'a> {
             final(core).well_formed(),
             final(self).well_formed(final(core)),
             final(self).device_spec() == old(self).device_spec(),
+            final(self).arena_spec() == old(self).arena_spec(),
+            final(self).local_slot_spec() == old(self).local_slot_spec(),
             final(self).gpu_tier_spec() == old(self).gpu_tier_spec(),
             final(self).gpu_first_frame_spec() == old(self).gpu_first_frame_spec(),
             final(self).gpu_num_frames_spec() == old(self).gpu_num_frames_spec(),
@@ -1119,15 +1835,25 @@ impl<'a> CudaBackend<'a> {
             final(self).timeline_spec().timeline_id_spec() == old(
                 self,
             ).timeline_spec().timeline_id_spec(),
+            final(self).timeline_spec().stream_spec().source().source() == old(
+                self,
+            ).timeline_spec().stream_spec().source().source(),
             final(core).node_id_spec() == old(core).node_id_spec(),
             final(core).instance_id() == old(core).instance_id(),
             final(core).tiers_spec() == old(core).tiers_spec(),
+            final(core).has_version_registry() == old(core).has_version_registry(),
             old(core).spec_spec()@.versions_monotonic(final(core).spec_spec()@),
             core_transition(old(core), final(core), old(self).poll_footprint()),
             forall|f: FrameId| #[trigger]
-                old(self).poll_footprint().touched_init_frames.contains(f) ==> old(
+                old(self).poll_footprint().touched_in_flight_frames.contains(f) ==> old(
                     core,
                 ).frames_spec().frame(f).token is Some,
+            forall|i: int|
+                0 <= i < final(self).active_gpu_puts_spec()@.len() ==> old(
+                    self,
+                ).active_gpu_puts_spec()@.contains(
+                    #[trigger] final(self).active_gpu_puts_spec()@[i],
+                ),
     {
         hide(CacheCore::well_formed);
         hide(replica_valid);
@@ -1153,9 +1879,9 @@ impl<'a> CudaBackend<'a> {
             assert(core.frames_spec().same_layout(&before_poll_core.frames_spec())) by {
                 reveal(FrameTable::same_layout);
             }
-            assert(core.frames_spec().preserves_initializing(&before_poll_core.frames_spec(), None))
+            assert(core.frames_spec().preserves_in_flight(&before_poll_core.frames_spec(), None))
                 by {
-                reveal(FrameTable::preserves_initializing);
+                reveal(FrameTable::preserves_in_flight);
             }
             lemma_core_transition_after_retirement(&before_poll_core, core, fp, None, None);
         }
@@ -1184,15 +1910,21 @@ impl<'a> CudaBackend<'a> {
                     ),
                 tl == self.timeline.timeline_id == old(self).timeline.timeline_id,
                 self.device == old(self).device,
+                self.arena == old(self).arena,
+                self.local_slot == old(self).local_slot,
                 self.gpu_tier == old(self).gpu_tier,
                 self.gpu_first_frame == old(self).gpu_first_frame,
                 self.gpu_num_frames == old(self).gpu_num_frames,
                 self.same_pinned_layout(old(self)),
+                self.timeline.stream.source().source() == old(
+                    self,
+                ).timeline.stream.source().source(),
                 core.well_formed(),
                 self.well_formed(core),
                 instance.id() == core.instance_id(),
                 core.node_id_spec() == old(core).node_id_spec(),
                 core.tiers_spec() == old(core).tiers_spec(),
+                core.has_version_registry() == old(core).has_version_registry(),
                 old(core).spec_spec()@.versions_monotonic(core.spec_spec()@),
                 core_transition(old(core), core, old(self).poll_footprint()),
             decreases self.active_gpu_puts.len(),
@@ -1222,9 +1954,11 @@ impl<'a> CudaBackend<'a> {
             match entry.action {
                 PendingGpuAction::Publish { key, version, proof: _proof, only_if_current } => {
                     let should_publish = if only_if_current {
-                        match core.catalog().lookup(key) {
-                            Some(e) => e.version.origin_node == version.origin_node && e.version.seq
-                                == version.seq,
+                        match core.catalog().lookup(ScopedKey::new(self.arena, key)) {
+                            Some(e) => {
+                                let cur = e.version();
+                                cur.origin_node == version.origin_node && cur.seq == version.seq
+                            },
                             None => false,
                         }
                     } else {
@@ -1241,10 +1975,7 @@ impl<'a> CudaBackend<'a> {
                             report.writes_published += 1;
                         }
                     } else {
-                        proof {
-                            lemma_cuda_ready_put_writable(&entry, core, tl);
-                        }
-                        core.abort_parked_write(entry.frame, entry.tier);
+                        let _ = core.free_in_flight_parked(entry.frame, entry.tier, Ticket::NONE);
                         self.set_frame_sync_point(entry.frame, SyncPoint::HostComplete);
                         if report.writes_aborted < usize::MAX {
                             report.writes_aborted += 1;
@@ -1252,10 +1983,7 @@ impl<'a> CudaBackend<'a> {
                     }
                 },
                 PendingGpuAction::Abort => {
-                    proof {
-                        lemma_cuda_ready_put_writable(&entry, core, tl);
-                    }
-                    core.abort_parked_write(entry.frame, entry.tier);
+                    let _ = core.free_in_flight_parked(entry.frame, entry.tier, Ticket::NONE);
                     self.set_frame_sync_point(entry.frame, SyncPoint::HostComplete);
                     if report.writes_aborted < usize::MAX {
                         report.writes_aborted += 1;
@@ -1321,21 +2049,42 @@ impl<'a> CudaBackend<'a> {
             final(core).all_versions_bound(),
             final(self).well_formed(final(core)),
             cuda_puts_bindings_covered(final(self).active_gpu_puts@, *final(pending_bindings)),
+            forall|v: VersionId|
+                #![trigger old(pending_bindings).contains_key(v)]
+                old(pending_bindings).contains_key(v)
+                    && !crate::backends::device::device_put_binding_versions(
+                    old(self).pending_puts_spec(),
+                ).contains(v) ==> {
+                    let after_bindings = *final(pending_bindings);
+                    after_bindings.contains_key(v) && after_bindings[v] == old(pending_bindings)[v]
+                },
             final(self).device == old(self).device,
+            final(self).arena == old(self).arena,
+            final(self).local_slot == old(self).local_slot,
             final(self).gpu_tier == old(self).gpu_tier,
             final(self).gpu_first_frame == old(self).gpu_first_frame,
             final(self).gpu_num_frames == old(self).gpu_num_frames,
             final(self).same_pinned_layout(old(self)),
             final(self).timeline.timeline_id == old(self).timeline.timeline_id,
+            final(self).timeline.stream.source().source() == old(
+                self,
+            ).timeline.stream.source().source(),
             final(core).node_id_spec() == old(core).node_id_spec(),
             final(core).instance_id() == old(core).instance_id(),
             final(core).tiers_spec() == old(core).tiers_spec(),
+            final(core).has_version_registry() == old(core).has_version_registry(),
             old(core).spec_spec()@.versions_monotonic(final(core).spec_spec()@),
             core_transition(old(core), final(core), old(self).poll_footprint()),
             forall|f: FrameId| #[trigger]
-                old(self).poll_footprint().touched_init_frames.contains(f) ==> old(
+                old(self).poll_footprint().touched_in_flight_frames.contains(f) ==> old(
                     core,
                 ).frames_spec().frame(f).token is Some,
+            forall|i: int|
+                0 <= i < final(self).active_gpu_puts_spec()@.len() ==> old(
+                    self,
+                ).active_gpu_puts_spec()@.contains(
+                    #[trigger] final(self).active_gpu_puts_spec()@[i],
+                ),
     {
         hide(CacheCore::well_formed);
         hide(replica_valid);
@@ -1361,9 +2110,9 @@ impl<'a> CudaBackend<'a> {
             assert(core.frames_spec().same_layout(&before_poll_core.frames_spec())) by {
                 reveal(FrameTable::same_layout);
             }
-            assert(core.frames_spec().preserves_initializing(&before_poll_core.frames_spec(), None))
+            assert(core.frames_spec().preserves_in_flight(&before_poll_core.frames_spec(), None))
                 by {
-                reveal(FrameTable::preserves_initializing);
+                reveal(FrameTable::preserves_in_flight);
             }
             lemma_core_transition_after_retirement(&before_poll_core, core, fp, None, None);
             assert(core.all_versions_bound());
@@ -1393,17 +2142,30 @@ impl<'a> CudaBackend<'a> {
                     ),
                 tl == self.timeline.timeline_id == old(self).timeline.timeline_id,
                 self.device == old(self).device,
+                self.arena == old(self).arena,
+                self.local_slot == old(self).local_slot,
                 self.gpu_tier == old(self).gpu_tier,
                 self.gpu_first_frame == old(self).gpu_first_frame,
                 self.gpu_num_frames == old(self).gpu_num_frames,
                 self.same_pinned_layout(old(self)),
+                self.timeline.stream.source().source() == old(
+                    self,
+                ).timeline.stream.source().source(),
                 core.well_formed(),
                 core.all_versions_bound(),
                 self.well_formed(core),
                 cuda_puts_bindings_covered(self.active_gpu_puts@, *pending_bindings),
+                forall|v: VersionId|
+                    #![trigger old(pending_bindings).contains_key(v)]
+                    old(pending_bindings).contains_key(v)
+                        && !crate::backends::device::device_put_binding_versions(
+                        old(self).pending_puts_spec(),
+                    ).contains(v) ==> pending_bindings.contains_key(v) && (*pending_bindings)[v]
+                        == old(pending_bindings)[v],
                 instance.id() == core.instance_id(),
                 core.node_id_spec() == old(core).node_id_spec(),
                 core.tiers_spec() == old(core).tiers_spec(),
+                core.has_version_registry() == old(core).has_version_registry(),
                 old(core).spec_spec()@.versions_monotonic(core.spec_spec()@),
                 core_transition(old(core), core, old(self).poll_footprint()),
             decreases self.active_gpu_puts.len(),
@@ -1434,9 +2196,11 @@ impl<'a> CudaBackend<'a> {
             match entry.action {
                 PendingGpuAction::Publish { key, version, proof: _proof, only_if_current } => {
                     let should_publish = if only_if_current {
-                        match core.catalog().lookup(key) {
-                            Some(e) => e.version.origin_node == version.origin_node && e.version.seq
-                                == version.seq,
+                        match core.catalog().lookup(ScopedKey::new(self.arena, key)) {
+                            Some(e) => {
+                                let cur = e.version();
+                                cur.origin_node == version.origin_node && cur.seq == version.seq
+                            },
                             None => false,
                         }
                     } else {
@@ -1463,6 +2227,17 @@ impl<'a> CudaBackend<'a> {
                             let tracked b = pending_bindings.tracked_remove(version);
                             core.register_version_binding(version, Tracked(b));
                             proof {
+                                assert(super::device::device_put_binding_versions(
+                                    old(self).pending_puts_spec(),
+                                ).contains(version)) by {
+                                    let j = choose|j: int|
+                                        0 <= j < old(self).active_gpu_puts@.len() && old(
+                                            self,
+                                        ).active_gpu_puts@[j] == entry;
+                                    assert(old(self).pending_puts_spec()[j].publishes_new_version(
+                                        version,
+                                    ));
+                                }
                                 lemma_cuda_puts_bindings_swap_remove(
                                     before_puts,
                                     self.active_gpu_puts@,
@@ -1518,10 +2293,7 @@ impl<'a> CudaBackend<'a> {
                             report.writes_published += 1;
                         }
                     } else {
-                        proof {
-                            lemma_cuda_ready_put_writable(&entry, core, tl);
-                        }
-                        core.abort_parked_write(entry.frame, entry.tier);
+                        let _ = core.free_in_flight_parked(entry.frame, entry.tier, Ticket::NONE);
                         proof {
                             lemma_cuda_puts_bindings_swap_remove(
                                 before_puts,
@@ -1546,10 +2318,7 @@ impl<'a> CudaBackend<'a> {
                     }
                 },
                 PendingGpuAction::Abort => {
-                    proof {
-                        lemma_cuda_ready_put_writable(&entry, core, tl);
-                    }
-                    core.abort_parked_write(entry.frame, entry.tier);
+                    let _ = core.free_in_flight_parked(entry.frame, entry.tier, Ticket::NONE);
                     proof {
                         lemma_cuda_puts_bindings_swap_remove(
                             before_puts,

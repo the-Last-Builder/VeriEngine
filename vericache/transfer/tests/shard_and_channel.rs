@@ -665,3 +665,41 @@ fn forged_and_replayed_read_release_rejected_at_runtime() {
 fn try_recv_endpoint_or_any_interleaves_notice_and_release_before_endpoint() {
     run_interleaved_endpoint_or_any(take_shard(8));
 }
+
+#[test]
+fn driver_handles_are_static_and_send() {
+    fn assert_static_send<T: 'static + Send>() {}
+    fn assert_static_send_sync<T: 'static + Send + Sync>() {}
+
+    assert_static_send_sync::<transfer::host::HostBuffer>();
+    assert_static_send_sync::<transfer::host::ExternalHostSlab>();
+
+    #[cfg(feature = "nvme")]
+    {
+        assert_static_send::<transfer::nvme::NvmeFile>();
+        assert_static_send::<transfer::nvme::IoUring>();
+    }
+
+    #[cfg(feature = "cuda")]
+    {
+        assert_static_send::<transfer::cuda::CudaBuffer>();
+        assert_static_send::<transfer::cuda::CudaHostBuffer>();
+        assert_static_send::<transfer::cuda::CudaHostRegistration>();
+        assert_static_send::<transfer::cuda::CudaStream>();
+        assert_static_send::<transfer::cuda::CudaEvent>();
+        assert_static_send::<transfer::cuda::ExternalDeviceSlab>();
+        assert_static_send::<transfer::cuda::ExternalStream>();
+    }
+
+    #[cfg(feature = "rdma")]
+    {
+        assert_static_send::<transfer::rdma::DeviceContext>();
+        assert_static_send::<transfer::rdma::ProtectionDomain>();
+        assert_static_send::<transfer::rdma::CompletionQueue>();
+        assert_static_send::<transfer::rdma::UnconnectedQueuePair>();
+        assert_static_send::<transfer::rdma::QueuePair>();
+        assert_static_send::<transfer::rdma::MemoryRegion>();
+        assert_static_send::<transfer::rdma::MemoryWindow>();
+        assert_static_send::<transfer::rdma::InvalidateRequest>();
+    }
+}

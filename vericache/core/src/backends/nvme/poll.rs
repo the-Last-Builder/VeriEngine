@@ -34,6 +34,10 @@ impl NvmeBackend {
             completed.describes(before_ring, old(self).ring),
             old(self).tier.valid(old(core).tiers_spec().len()),
             old(core).tiers_spec()[old(self).tier.index() as int].kind == TierKind::LocalNvme,
+            old(core).tiers_spec()[old(self).tier.index() as int].arena == old(self).arena,
+            old(core).tiers_spec()[old(self).tier.index() as int].local_slot == old(
+                self,
+            ).local_slot,
             old(self).timeline < old(core).timelines_spec().count_spec(),
             old(core).timelines_spec().count_spec() <= MAX_TIMELINES,
             old(core).timelines_spec().kinds_spec()[old(self).timeline as int]
@@ -67,6 +71,8 @@ impl NvmeBackend {
         ensures
             final(core).well_formed(),
             final(self).well_formed(final(core)),
+            final(self).arena == old(self).arena,
+            final(self).local_slot == old(self).local_slot,
             final(self).tier == old(self).tier,
             final(self).timeline == old(self).timeline,
             final(self).first_frame == old(self).first_frame,
@@ -175,13 +181,19 @@ impl NvmeBackend {
             lemma_core_wf_facts(core);
             lemma_core_catalog_indexed(core);
         }
-        let current = match core.catalog().lookup(op.hop.key) {
-            Some(entry) => entry.version.origin_node == op.hop.version.origin_node
-                && entry.version.seq == op.hop.version.seq,
+        let current = match core.catalog().lookup(ScopedKey::new(self.arena, op.hop.key)) {
+            Some(entry) => {
+                let ver = entry.version();
+                ver.origin_node == op.hop.version.origin_node && ver.seq == op.hop.version.seq
+            },
             None => false,
         };
+        let aborted = op.aborted;
         let ghost removed_op = op;
-        if ok && current {
+        proof {
+            lemma_core_wf_facts(core);
+        }
+        if ok && !aborted && current {
             let ghost dst_cert;
             proof {
                 assert(core.ledger_spec()@.succeeded.contains(ev));
@@ -278,6 +290,8 @@ impl NvmeBackend {
         ensures
             final(core).well_formed(),
             final(self).well_formed(final(core)),
+            final(self).arena == old(self).arena,
+            final(self).local_slot == old(self).local_slot,
             final(self).tier == old(self).tier,
             final(self).timeline == old(self).timeline,
             final(self).first_frame == old(self).first_frame,
@@ -293,7 +307,7 @@ impl NvmeBackend {
             old(core).spec_spec()@.versions_monotonic(final(core).spec_spec()@),
             core_transition(old(core), final(core), old(self).poll_footprint()),
             forall|f: FrameId| #[trigger]
-                old(self).poll_footprint().touched_init_frames.contains(f) ==> old(
+                old(self).poll_footprint().touched_in_flight_frames.contains(f) ==> old(
                     core,
                 ).frames_spec().frame(f).token is None,
             final(self).pending_from(old(self)),
@@ -328,6 +342,8 @@ impl NvmeBackend {
                 limit <= budget,
                 core.well_formed(),
                 self.well_formed(core),
+                self.arena == old(self).arena,
+                self.local_slot == old(self).local_slot,
                 self.tier == old(self).tier,
                 self.timeline == old(self).timeline,
                 self.first_frame == old(self).first_frame,
@@ -387,6 +403,8 @@ impl NvmeBackend {
         ensures
             final(core).well_formed(),
             final(self).well_formed(final(core)),
+            final(self).arena_spec() == old(self).arena_spec(),
+            final(self).local_slot_spec() == old(self).local_slot_spec(),
             final(self).tier_spec() == old(self).tier_spec(),
             final(self).timeline_spec() == old(self).timeline_spec(),
             final(self).first_frame_spec() == old(self).first_frame_spec(),
@@ -402,7 +420,7 @@ impl NvmeBackend {
             old(core).spec_spec()@.versions_monotonic(final(core).spec_spec()@),
             core_transition(old(core), final(core), old(self).poll_footprint()),
             forall|f: FrameId| #[trigger]
-                old(self).poll_footprint().touched_init_frames.contains(f) ==> old(
+                old(self).poll_footprint().touched_in_flight_frames.contains(f) ==> old(
                     core,
                 ).frames_spec().frame(f).token is None,
             final(self).pending_from(old(self)),
@@ -427,6 +445,8 @@ impl NvmeBackend {
         ensures
             final(core).well_formed(),
             final(self).well_formed(final(core)),
+            final(self).arena_spec() == old(self).arena_spec(),
+            final(self).local_slot_spec() == old(self).local_slot_spec(),
             final(self).tier_spec() == old(self).tier_spec(),
             final(self).timeline_spec() == old(self).timeline_spec(),
             final(self).first_frame_spec() == old(self).first_frame_spec(),
@@ -442,7 +462,7 @@ impl NvmeBackend {
             old(core).spec_spec()@.versions_monotonic(final(core).spec_spec()@),
             core_transition(old(core), final(core), old(self).poll_footprint()),
             forall|f: FrameId| #[trigger]
-                old(self).poll_footprint().touched_init_frames.contains(f) ==> old(
+                old(self).poll_footprint().touched_in_flight_frames.contains(f) ==> old(
                     core,
                 ).frames_spec().frame(f).token is None,
             final(self).pending_from(old(self)),

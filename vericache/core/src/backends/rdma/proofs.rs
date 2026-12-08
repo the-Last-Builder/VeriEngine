@@ -155,10 +155,10 @@ pub(super) proof fn lemma_rdma_window_after_fence_ledger(
 }
 
 /// Establish `rdma_leases_valid` for an empty lease list.
-pub(super) proof fn lemma_rdma_leases_empty<'a>(
+pub(super) proof fn lemma_rdma_leases_empty(
     leases: Seq<ActiveRemoteLease>,
-    pool: &WindowPool<'a>,
-    qp: &rdma::QueuePair<'a>,
+    pool: &WindowPool,
+    qp: &rdma::QueuePair,
     core: &CacheCore,
 )
     requires
@@ -172,10 +172,10 @@ pub(super) proof fn lemma_rdma_leases_empty<'a>(
 }
 
 /// Extract single-entry validity from `rdma_leases_valid`.
-pub(super) proof fn lemma_rdma_lease_extract<'a>(
+pub(super) proof fn lemma_rdma_lease_extract(
     leases: Seq<ActiveRemoteLease>,
-    pool: &WindowPool<'a>,
-    qp: &rdma::QueuePair<'a>,
+    pool: &WindowPool,
+    qp: &rdma::QueuePair,
     core: &CacheCore,
     idx: int,
 )
@@ -190,10 +190,10 @@ pub(super) proof fn lemma_rdma_lease_extract<'a>(
 
 /// Prove that any checked-out MW slot `mw_slot` (whose state was `Free` before
 /// checkout) is disjoint from every existing active remote lease.
-pub(super) proof fn lemma_rdma_free_slot_not_in_leases<'a>(
+pub(super) proof fn lemma_rdma_free_slot_not_in_leases(
     leases: Seq<ActiveRemoteLease>,
-    pool: &WindowPool<'a>,
-    qp: &rdma::QueuePair<'a>,
+    pool: &WindowPool,
+    qp: &rdma::QueuePair,
     core: &CacheCore,
     mw_slot: u32,
 )
@@ -214,12 +214,12 @@ pub(super) proof fn lemma_rdma_free_slot_not_in_leases<'a>(
 /// Preserve one `ActiveRemoteLease` across a `CacheCore` + `WindowPool` update
 /// that only touches `touched_slot` (disjoint from `lease.mw_slot`) and preserves
 /// the lease's fenced share if it touches the lease's frame.
-proof fn lemma_rdma_one_lease_preserved<'a>(
+proof fn lemma_rdma_one_lease_preserved(
     lease: &ActiveRemoteLease,
-    before_pool: &WindowPool<'a>,
-    after_pool: &WindowPool<'a>,
-    before_qp: &rdma::QueuePair<'a>,
-    after_qp: &rdma::QueuePair<'a>,
+    before_pool: &WindowPool,
+    after_pool: &WindowPool,
+    before_qp: &rdma::QueuePair,
+    after_qp: &rdma::QueuePair,
     before_core: &CacheCore,
     after_core: &CacheCore,
     touched_slot: Option<u32>,
@@ -292,12 +292,12 @@ pub(in crate::backends) proof fn lemma_frame_fenced_share_implies_nonzero(
 
 /// Push one newly valid `ActiveRemoteLease` (whose `mw_slot` was disjoint from
 /// all prior leases) after `pin_fenced_lease` + `post_bind`.
-pub(super) proof fn lemma_rdma_leases_push<'a>(
+pub(super) proof fn lemma_rdma_leases_push(
     before: Seq<ActiveRemoteLease>,
     after: Seq<ActiveRemoteLease>,
-    before_pool: &WindowPool<'a>,
-    after_pool: &WindowPool<'a>,
-    qp: &rdma::QueuePair<'a>,
+    before_pool: &WindowPool,
+    after_pool: &WindowPool,
+    qp: &rdma::QueuePair,
     before_core: &CacheCore,
     after_core: &CacheCore,
     new_lease: ActiveRemoteLease,
@@ -384,13 +384,13 @@ pub(super) proof fn lemma_rdma_leases_push<'a>(
 
 /// Update one lease in place at `idx` (e.g., `Binding -> Bound`, `Bound -> Unbinding`,
 /// `Bound -> Revoking`) while preserving all other leases.
-pub(super) proof fn lemma_rdma_leases_update_in_place<'a>(
+pub(super) proof fn lemma_rdma_leases_update_in_place(
     before: Seq<ActiveRemoteLease>,
     after: Seq<ActiveRemoteLease>,
     idx: int,
-    before_pool: &WindowPool<'a>,
-    after_pool: &WindowPool<'a>,
-    qp: &rdma::QueuePair<'a>,
+    before_pool: &WindowPool,
+    after_pool: &WindowPool,
+    qp: &rdma::QueuePair,
     before_core: &CacheCore,
     after_core: &CacheCore,
     removed_share: Option<TransferShare>,
@@ -479,14 +479,14 @@ pub(super) proof fn lemma_rdma_leases_update_in_place<'a>(
 
 /// Remove one completed/failed/revoked lease at `idx` (`swap_remove`) while
 /// preserving all remaining leases.
-pub(super) proof fn lemma_rdma_leases_swap_remove<'a>(
+pub(super) proof fn lemma_rdma_leases_swap_remove(
     before: Seq<ActiveRemoteLease>,
     after: Seq<ActiveRemoteLease>,
     idx: int,
-    before_pool: &WindowPool<'a>,
-    after_pool: &WindowPool<'a>,
-    before_qp: &rdma::QueuePair<'a>,
-    after_qp: &rdma::QueuePair<'a>,
+    before_pool: &WindowPool,
+    after_pool: &WindowPool,
+    before_qp: &rdma::QueuePair,
+    after_qp: &rdma::QueuePair,
     before_core: &CacheCore,
     after_core: &CacheCore,
     removed_share: Option<TransferShare>,
@@ -602,11 +602,11 @@ pub(super) proof fn lemma_rdma_leases_swap_remove<'a>(
 
 /// Preserve all active remote leases when `pool` acknowledges/replenishes a
 /// `Quarantined`/`Vacant` slot (disjoint from all active leases) and `core` is untouched.
-pub(super) proof fn lemma_rdma_leases_after_pool_retire_replenish<'a>(
+pub(super) proof fn lemma_rdma_leases_after_pool_retire_replenish(
     leases: Seq<ActiveRemoteLease>,
-    before_pool: &WindowPool<'a>,
-    after_pool: &WindowPool<'a>,
-    qp: &rdma::QueuePair<'a>,
+    before_pool: &WindowPool,
+    after_pool: &WindowPool,
+    qp: &rdma::QueuePair,
     core: &CacheCore,
     slot_idx: u32,
 )
@@ -641,12 +641,12 @@ pub(super) proof fn lemma_rdma_leases_after_pool_retire_replenish<'a>(
 
 /// Preserve all active remote leases across `unquarantine_all` and/or QP state
 /// transitions that keep `qp.id()` unchanged.
-pub(super) proof fn lemma_rdma_leases_after_qp_state_change<'a>(
+pub(super) proof fn lemma_rdma_leases_after_qp_state_change(
     leases: Seq<ActiveRemoteLease>,
-    before_pool: &WindowPool<'a>,
-    after_pool: &WindowPool<'a>,
-    before_qp: &rdma::QueuePair<'a>,
-    after_qp: &rdma::QueuePair<'a>,
+    before_pool: &WindowPool,
+    after_pool: &WindowPool,
+    before_qp: &rdma::QueuePair,
+    after_qp: &rdma::QueuePair,
     core: &CacheCore,
 )
     requires
@@ -672,11 +672,11 @@ pub(super) proof fn lemma_rdma_leases_after_qp_state_change<'a>(
     }
 }
 
-/// Preserve `RegisteredSlab` invariants when `core.frames_spec()` is unchanged or has
-/// `same_directory`.
-pub(super) proof fn lemma_rdma_slabs_same_directory<'a>(
-    host_mr: &Option<RegisteredSlab<'a>>,
-    gpu_mr: &Option<RegisteredSlab<'a>>,
+/// Preserve `RegisteredSlab` invariants for all attached host/GPU slabs when
+/// `core.frames_spec()` has `same_directory`.
+pub(super) proof fn lemma_rdma_slabs_same_directory(
+    host_mrs: Seq<RegisteredSlab>,
+    gpu_mrs: Seq<RegisteredSlab>,
     before_core: &CacheCore,
     after_core: &CacheCore,
     pd_id: nat,
@@ -688,13 +688,21 @@ pub(super) proof fn lemma_rdma_slabs_same_directory<'a>(
         after_core.instance_id() == before_core.instance_id(),
         after_core.tiers_spec() == before_core.tiers_spec(),
         after_core.frames_spec().same_directory(&before_core.frames_spec()),
-        host_mr matches Some(s) ==> s.well_formed(before_core, pd_id),
-        gpu_mr matches Some(s) ==> s.well_formed(before_core, pd_id),
+        forall|i: int|
+            0 <= i < host_mrs.len() ==> (#[trigger] host_mrs[i]).well_formed(before_core, pd_id),
+        forall|i: int|
+            0 <= i < gpu_mrs.len() ==> (#[trigger] gpu_mrs[i]).well_formed(before_core, pd_id),
     ensures
-        host_mr matches Some(s) ==> s.well_formed(after_core, pd_id),
-        gpu_mr matches Some(s) ==> s.well_formed(after_core, pd_id),
+        forall|i: int|
+            0 <= i < host_mrs.len() ==> (#[trigger] host_mrs[i]).well_formed(after_core, pd_id),
+        forall|i: int|
+            0 <= i < gpu_mrs.len() ==> (#[trigger] gpu_mrs[i]).well_formed(after_core, pd_id),
 {
-    if let Some(ref s) = *host_mr {
+    assert forall|i: int| 0 <= i < host_mrs.len() implies (#[trigger] host_mrs[i]).well_formed(
+        after_core,
+        pd_id,
+    ) by {
+        let s = host_mrs[i];
         lemma_slab_bound_same_directory(
             before_core,
             after_core,
@@ -704,7 +712,11 @@ pub(super) proof fn lemma_rdma_slabs_same_directory<'a>(
             s.mr.space(),
         );
     }
-    if let Some(ref s) = *gpu_mr {
+    assert forall|i: int| 0 <= i < gpu_mrs.len() implies (#[trigger] gpu_mrs[i]).well_formed(
+        after_core,
+        pd_id,
+    ) by {
+        let s = gpu_mrs[i];
         lemma_slab_bound_same_directory(
             before_core,
             after_core,
@@ -716,12 +728,68 @@ pub(super) proof fn lemma_rdma_slabs_same_directory<'a>(
     }
 }
 
+/// Preserve `RegisteredSlab` invariants for all attached host/GPU slabs when
+/// `core.frames_spec()` has `same_layout`.
+pub(super) proof fn lemma_rdma_slabs_same_layout(
+    host_mrs: Seq<RegisteredSlab>,
+    gpu_mrs: Seq<RegisteredSlab>,
+    before_core: &CacheCore,
+    after_core: &CacheCore,
+    pd_id: nat,
+)
+    requires
+        before_core.well_formed(),
+        after_core.well_formed(),
+        after_core.node_id_spec() == before_core.node_id_spec(),
+        after_core.instance_id() == before_core.instance_id(),
+        after_core.tiers_spec() == before_core.tiers_spec(),
+        after_core.frames_spec().same_layout(&before_core.frames_spec()),
+        forall|i: int|
+            0 <= i < host_mrs.len() ==> (#[trigger] host_mrs[i]).well_formed(before_core, pd_id),
+        forall|i: int|
+            0 <= i < gpu_mrs.len() ==> (#[trigger] gpu_mrs[i]).well_formed(before_core, pd_id),
+    ensures
+        forall|i: int|
+            0 <= i < host_mrs.len() ==> (#[trigger] host_mrs[i]).well_formed(after_core, pd_id),
+        forall|i: int|
+            0 <= i < gpu_mrs.len() ==> (#[trigger] gpu_mrs[i]).well_formed(after_core, pd_id),
+{
+    assert forall|i: int| 0 <= i < host_mrs.len() implies (#[trigger] host_mrs[i]).well_formed(
+        after_core,
+        pd_id,
+    ) by {
+        let s = host_mrs[i];
+        lemma_slab_bound_same_layout(
+            before_core,
+            after_core,
+            s.tier,
+            s.first_frame,
+            s.num_frames,
+            s.mr.space(),
+        );
+    }
+    assert forall|i: int| 0 <= i < gpu_mrs.len() implies (#[trigger] gpu_mrs[i]).well_formed(
+        after_core,
+        pd_id,
+    ) by {
+        let s = gpu_mrs[i];
+        lemma_slab_bound_same_layout(
+            before_core,
+            after_core,
+            s.tier,
+            s.first_frame,
+            s.num_frames,
+            s.mr.space(),
+        );
+    }
+}
+
 /// Preserve `rdma_leases_valid` when `pool.slots@` is unchanged.
-pub(super) proof fn lemma_rdma_leases_same_pool_slots<'a>(
+pub(super) proof fn lemma_rdma_leases_same_pool_slots(
     leases: Seq<ActiveRemoteLease>,
-    before_pool: &WindowPool<'a>,
-    after_pool: &WindowPool<'a>,
-    qp: &rdma::QueuePair<'a>,
+    before_pool: &WindowPool,
+    after_pool: &WindowPool,
+    qp: &rdma::QueuePair,
     core: &CacheCore,
 )
     requires
@@ -745,10 +813,10 @@ pub(super) proof fn lemma_rdma_leases_same_pool_slots<'a>(
 /// Preserve `rdma_leases_valid` when only `core.timelines_spec()` and `core.ledger`
 /// advance (e.g., `poll_cq`, `record_data_submission`, `record_data_batch`) and
 /// `core.frames_spec()` is completely unchanged.
-pub(super) proof fn lemma_rdma_leases_same_frames<'a>(
+pub(super) proof fn lemma_rdma_leases_same_frames(
     leases: Seq<ActiveRemoteLease>,
-    pool: &WindowPool<'a>,
-    qp: &rdma::QueuePair<'a>,
+    pool: &WindowPool,
+    qp: &rdma::QueuePair,
     before_core: &CacheCore,
     after_core: &CacheCore,
 )
@@ -821,60 +889,6 @@ pub(super) proof fn lemma_rdma_leases_swap_remove_preserves(
     }
 }
 
-/// Preserve all 4 RDMA slab invariants (owned + shared) when `core.frames_spec()` has `same_directory`.
-pub(super) proof fn lemma_rdma_all_slabs_same_directory<'a>(
-    host_mr: &Option<RegisteredSlab<'a>>,
-    gpu_mr: &Option<RegisteredSlab<'a>>,
-    shared_host_mr: Option<&'a RegisteredSlab<'a>>,
-    shared_gpu_mr: Option<&'a RegisteredSlab<'a>>,
-    before_core: &CacheCore,
-    after_core: &CacheCore,
-    pd_id: nat,
-)
-    requires
-        before_core.well_formed(),
-        after_core.well_formed(),
-        after_core.node_id_spec() == before_core.node_id_spec(),
-        after_core.instance_id() == before_core.instance_id(),
-        after_core.tiers_spec() == before_core.tiers_spec(),
-        after_core.frames_spec().same_directory(&before_core.frames_spec()),
-        host_mr matches Some(s) ==> s.well_formed(before_core, pd_id),
-        gpu_mr matches Some(s) ==> s.well_formed(before_core, pd_id),
-        shared_host_mr matches Some(s) ==> s.well_formed_shared(before_core, pd_id),
-        shared_gpu_mr matches Some(s) ==> s.well_formed_shared(before_core, pd_id),
-    ensures
-        host_mr matches Some(s) ==> s.well_formed(after_core, pd_id),
-        gpu_mr matches Some(s) ==> s.well_formed(after_core, pd_id),
-        shared_host_mr matches Some(s) ==> s.well_formed_shared(after_core, pd_id),
-        shared_gpu_mr matches Some(s) ==> s.well_formed_shared(after_core, pd_id),
-{
-    lemma_rdma_slabs_same_directory(host_mr, gpu_mr, before_core, after_core, pd_id);
-    if let Some(s) = shared_host_mr {
-        s.lemma_shared_wf_iff(before_core, pd_id);
-        lemma_slab_bound_same_directory(
-            before_core,
-            after_core,
-            s.tier,
-            s.first_frame,
-            s.num_frames,
-            s.mr.space(),
-        );
-        s.lemma_shared_wf_iff(after_core, pd_id);
-    }
-    if let Some(s) = shared_gpu_mr {
-        s.lemma_shared_wf_iff(before_core, pd_id);
-        lemma_slab_bound_same_directory(
-            before_core,
-            after_core,
-            s.tier,
-            s.first_frame,
-            s.num_frames,
-            s.mr.space(),
-        );
-        s.lemma_shared_wf_iff(after_core, pd_id);
-    }
-}
-
 /// Preserve `completed_pulls_wf` across any `CacheCore` step that preserves prior
 /// timeline events and grows `ledger.knows` and `ledger.succeeded`.
 pub(super) proof fn lemma_completed_pulls_after_step(
@@ -921,12 +935,12 @@ pub(super) proof fn lemma_completed_pulls_after_step(
 
 /// Preserve `rdma_pool_slots_owned_by_leases` after replacing slot `idx` via `swap_remove`
 /// when `removed_slot` moved out of `Binding | Bound | Invalidating`.
-pub(super) proof fn lemma_pool_slots_owned_after_swap_remove<'a>(
+pub(super) proof fn lemma_pool_slots_owned_after_swap_remove(
     before_leases: Seq<ActiveRemoteLease>,
     after_leases: Seq<ActiveRemoteLease>,
     idx: int,
-    before_pool: &WindowPool<'a>,
-    after_pool: &WindowPool<'a>,
+    before_pool: &WindowPool,
+    after_pool: &WindowPool,
     removed_slot: u32,
 )
     requires
@@ -976,11 +990,11 @@ pub(super) proof fn lemma_pool_slots_owned_after_swap_remove<'a>(
 
 /// Preserve `rdma_pool_slots_owned_by_leases` after pushing one newly checked-out lease
 /// whose `mw_slot` was previously `Free` (so `pool.slots` only changed at `new_slot`).
-pub(super) proof fn lemma_pool_slots_owned_after_push<'a>(
+pub(super) proof fn lemma_pool_slots_owned_after_push(
     before_leases: Seq<ActiveRemoteLease>,
     after_leases: Seq<ActiveRemoteLease>,
-    before_pool: &WindowPool<'a>,
-    after_pool: &WindowPool<'a>,
+    before_pool: &WindowPool,
+    after_pool: &WindowPool,
     new_slot: u32,
 )
     requires
@@ -1017,12 +1031,12 @@ pub(super) proof fn lemma_pool_slots_owned_after_push<'a>(
 
 /// Preserve `rdma_pool_slots_owned_by_leases` after updating lease `idx` in place while
 /// preserving `mw_slot` and only touching `pool.slots[slot]`.
-pub(super) proof fn lemma_pool_slots_owned_after_update_in_place<'a>(
+pub(super) proof fn lemma_pool_slots_owned_after_update_in_place(
     before_leases: Seq<ActiveRemoteLease>,
     after_leases: Seq<ActiveRemoteLease>,
     idx: int,
-    before_pool: &WindowPool<'a>,
-    after_pool: &WindowPool<'a>,
+    before_pool: &WindowPool,
+    after_pool: &WindowPool,
 )
     requires
         rdma_pool_slots_owned_by_leases(before_leases, before_pool),
@@ -1059,12 +1073,12 @@ pub(super) proof fn lemma_pool_slots_owned_after_update_in_place<'a>(
 
 /// Preserve `rdma_control_leases_match_cq` when removing `removed_wr_id` from `cq` and
 /// removing lease `idx` via `swap_remove`.
-pub(super) proof fn lemma_control_leases_match_cq_after_swap_remove<'a>(
+pub(super) proof fn lemma_control_leases_match_cq_after_swap_remove(
     before_leases: Seq<ActiveRemoteLease>,
     after_leases: Seq<ActiveRemoteLease>,
     idx: int,
-    before_pool: &WindowPool<'a>,
-    after_pool: &WindowPool<'a>,
+    before_pool: &WindowPool,
+    after_pool: &WindowPool,
     before_cq: rdma::CqSnapshot,
     after_cq: rdma::CqSnapshot,
     next_control_wr_id: u64,
@@ -1165,11 +1179,11 @@ pub(super) proof fn lemma_control_leases_match_cq_after_swap_remove<'a>(
 
 /// Preserve `rdma_control_leases_match_cq` when pushing a new active control lease at
 /// `wr_id == before_next_wr_id` and inserting `(wr_id, req)` into `cq`.
-pub(super) proof fn lemma_control_leases_match_cq_after_push_bind<'a>(
+pub(super) proof fn lemma_control_leases_match_cq_after_push_bind(
     before_leases: Seq<ActiveRemoteLease>,
     after_leases: Seq<ActiveRemoteLease>,
-    before_pool: &WindowPool<'a>,
-    after_pool: &WindowPool<'a>,
+    before_pool: &WindowPool,
+    after_pool: &WindowPool,
     before_cq: rdma::CqSnapshot,
     after_cq: rdma::CqSnapshot,
     before_next_wr_id: u64,
@@ -1246,12 +1260,12 @@ pub(super) proof fn lemma_control_leases_match_cq_after_push_bind<'a>(
 
 /// Preserve `rdma_control_leases_match_cq` when updating lease `idx` in place to a
 /// newly-posted control WR (`Unbinding` or `Revoking`) at `wr_id == before_next_wr_id`.
-pub(super) proof fn lemma_control_leases_match_cq_after_update_invalidate<'a>(
+pub(super) proof fn lemma_control_leases_match_cq_after_update_invalidate(
     before_leases: Seq<ActiveRemoteLease>,
     after_leases: Seq<ActiveRemoteLease>,
     idx: int,
-    before_pool: &WindowPool<'a>,
-    after_pool: &WindowPool<'a>,
+    before_pool: &WindowPool,
+    after_pool: &WindowPool,
     before_cq: rdma::CqSnapshot,
     after_cq: rdma::CqSnapshot,
     before_next_wr_id: u64,
@@ -1338,12 +1352,12 @@ pub(super) proof fn lemma_control_leases_match_cq_after_update_invalidate<'a>(
 
 /// Preserve `rdma_control_leases_match_cq` when optionally removing `removed_wr_id`
 /// from `cq` and updating lease `idx` in place to a state without an active WR.
-pub(super) proof fn lemma_control_leases_match_cq_after_cq_remove_update<'a>(
+pub(super) proof fn lemma_control_leases_match_cq_after_cq_remove_update(
     before_leases: Seq<ActiveRemoteLease>,
     after_leases: Seq<ActiveRemoteLease>,
     idx: int,
-    before_pool: &WindowPool<'a>,
-    after_pool: &WindowPool<'a>,
+    before_pool: &WindowPool,
+    after_pool: &WindowPool,
     before_cq: rdma::CqSnapshot,
     after_cq: rdma::CqSnapshot,
     next_control_wr_id: u64,
@@ -1423,9 +1437,9 @@ pub(super) proof fn lemma_control_leases_match_cq_after_cq_remove_update<'a>(
 
 /// Preserve `rdma_control_leases_match_cq` whenever CQ pending map shrinks cleanly
 /// (`after_cq.pending` is a submap of `before_cq.pending`, e.g., after reaping completions).
-pub(super) proof fn lemma_control_leases_match_cq_after_cq_shrink<'a>(
+pub(super) proof fn lemma_control_leases_match_cq_after_cq_shrink(
     leases: Seq<ActiveRemoteLease>,
-    pool: &WindowPool<'a>,
+    pool: &WindowPool,
     before_cq: rdma::CqSnapshot,
     after_cq: rdma::CqSnapshot,
     next_control_wr_id: u64,
@@ -1443,10 +1457,10 @@ pub(super) proof fn lemma_control_leases_match_cq_after_cq_shrink<'a>(
 
 /// Preserve `rdma_control_leases_match_cq` and `rdma_pool_slots_owned_by_leases`
 /// when `after_pool.slots@ == before_pool.slots@`.
-pub(super) proof fn lemma_rdma_opaque_same_pool_slots<'a>(
+pub(super) proof fn lemma_rdma_opaque_same_pool_slots(
     leases: Seq<ActiveRemoteLease>,
-    before_pool: &WindowPool<'a>,
-    after_pool: &WindowPool<'a>,
+    before_pool: &WindowPool,
+    after_pool: &WindowPool,
     cq: rdma::CqSnapshot,
     next_control_wr_id: u64,
 )

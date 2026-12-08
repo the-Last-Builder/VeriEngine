@@ -27,8 +27,7 @@ use makos_model_package_template::{
     build_alt_residual_candidate, build_toy_step_graph, pack_page_tables,
 };
 use makos_pool::{
-    HitLocation, KeyNamespace, Pool, PoolConfig, PrefixHasher, layout_fingerprint,
-    recommended_frame_size,
+    KeyNamespace, Pool, PoolConfig, TierKind, layout_fingerprint, recommended_frame_size,
 };
 use makos_step::{
     DType, ErrorCategory, LaunchArg, ModuleKind, ScalarExpr, splice_and_verify, verify,
@@ -220,11 +219,11 @@ fn toy_eager_vs_cuda_graph_parity_and_oracle_match() {
         resident
             .with_cache_session(ResidentCacheConfig::ephemeral(), |session| {
                 let s0 = session.register_engine_compute_stream(&engine)?;
-                let ledger = session.ledger();
+                let cache = session.cache_mut();
 
                 // Step 1: 10-token prompt crossing the 8-token KV page boundary.
                 let prompt_toks = vec![1, 5, 9, 13, 17, 21, 25, 29, 33, 37];
-                let (mut lease_a, plan_a) = pool.lease(ledger, 24).unwrap();
+                let (mut lease_a, plan_a) = pool.lease(cache, 24).unwrap();
                 engine.apply_copy_plan_async(&plan_a)?;
                 oracle.apply_copy_plan(&plan_a);
                 let b1 = make_batch(
@@ -248,7 +247,7 @@ fn toy_eager_vs_cuda_graph_parity_and_oracle_match() {
 
                 // Fork lease_a at length 10 -> lease_b (shares sealed page 0, copies partial page 1 + PerSeq slot).
                 let (mut lease_b, fork_plan) =
-                    pool.fork(ledger, &mut lease_a, 10, 24, Some(s0)).unwrap();
+                    pool.fork(cache, &mut lease_a, 10, 24, Some(s0)).unwrap();
                 assert!(
                     !fork_plan.wait_events.is_empty(),
                     "forking partial tail + PerSeq slot on active stream must emit GPU event fence"
@@ -304,16 +303,17 @@ fn toy_eager_vs_cuda_graph_parity_and_oracle_match() {
                 }
 
                 drop(lease_a);
-                let _ = pool.poll(ledger).unwrap();
+                let _ = pool.poll(cache).unwrap();
                 // Checkpoint lease_b on active stream and verify PerSeq slot_fence propagates to lease_from!
-                let (ckpt_b, ckpt_plan) = pool.checkpoint(ledger, &mut lease_b, Some(s0)).unwrap();
+                let (ckpt_b, ckpt_plan) = pool.checkpoint(cache, &mut lease_b, Some(s0)).unwrap();
                 assert!(
                     ckpt_b.slot_fence().is_some(),
                     "GPU PerSeq checkpoint on active stream must carry a live EventFence"
                 );
                 assert!(!ckpt_plan.wait_events.is_empty());
-                let (lease_c, from_plan) =
-                    pool.lease_from(ledger, &ckpt_b, lease_b.filled_len(), 16).unwrap();
+                let (lease_c, from_plan) = pool
+                    .lease_from(cache, &ckpt_b, lease_b.filled_len(), 16)
+                    .unwrap();
                 assert!(
                     !from_plan.wait_events.is_empty(),
                     "lease_from a PerSeq checkpoint must propagate slot_fence into CopyPlan.wait_events"
@@ -321,7 +321,7 @@ fn toy_eager_vs_cuda_graph_parity_and_oracle_match() {
                 drop(lease_c);
                 drop(ckpt_b);
                 drop(lease_b);
-                let _ = pool.poll(ledger).unwrap();
+                let _ = pool.poll(cache).unwrap();
                 Ok(())
             })
             .expect("eager/graph parity cache session");
@@ -401,7 +401,7 @@ fn toy_swap_graph_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifact
 
     resident
         .with_cache_session(ResidentCacheConfig::ephemeral(), |session| {
-            let (mut lease, plan) = pool.lease(session.ledger(), 24).unwrap();
+            let (mut lease, plan) = pool.lease(session.cache_mut(), 24).unwrap();
             engine.apply_copy_plan_async(&plan)?;
             oracle.apply_copy_plan(&plan);
 
@@ -575,7 +575,7 @@ fn toy_swap_graph_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifact
             assert!(max_abs_diff(&bytes_to_f32(&out3), &ref3) < 1e-5);
 
             drop(lease);
-            let _ = pool.poll(session.ledger()).unwrap();
+            let _ = pool.poll(session.cache_mut()).unwrap();
             Ok(())
         })
         .expect("swap_graph cache session");
@@ -635,7 +635,7 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
 
             // 1. Run 32-token prompt (= 4 full KV pages + 1 PerSeq slot) and capture continuous
             //    reference next-token logits before GPU -> Host DRAM cascade demotion.
-            let (mut lease_orig, plan_orig) = pool.lease(session.ledger(), 40).unwrap();
+            let (mut lease_orig, plan_orig) = pool.lease(session.cache_mut(), 40).unwrap();
             engine.apply_copy_plan_async(&plan_orig)?;
             oracle.apply_copy_plan(&plan_orig);
             let b_prompt = make_batch(
@@ -668,11 +668,11 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
             let ref_next = oracle.forward_step(&b_next_orig);
             assert!(max_abs_diff(&bytes_to_f32(&expected_next_logits_bytes), &ref_next) < 1e-5);
             drop(lease_orig);
-            let _ = pool.poll(session.ledger()).unwrap();
+            let _ = pool.poll(session.cache_mut()).unwrap();
 
-            // 2. Run clean 32-token prompt, seal all 4 full KV pages in place on GPU VMM via
-            //    unified PageLedger + publish PerSeq slot at exact length 32!
-            let (mut lease_src, plan_src) = pool.lease(session.ledger(), 40).unwrap();
+            // 2. Run clean 32-token prompt, freeze all 4 full KV pages + PerSeq slot natively on
+            //    GPU VMM via multi-arena VeriCache (`PAGED_ARENA` + `PER_SEQ_ARENA`)!
+            let (mut lease_src, plan_src) = pool.lease(session.cache_mut(), 40).unwrap();
             engine.apply_copy_plan_async(&plan_src)?;
             let b_prompt2 = make_batch(
                 &cfg,
@@ -689,37 +689,28 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
 
             let src_pages: Vec<u32> = lease_src.page_table()[..4].to_vec();
             let src_slot = lease_src.slot_id().unwrap();
-            let (orig_page_shas, orig_slot_sha, slot_bytes) = {
+            let (orig_page_shas, orig_slot_sha) = {
                 let kv_pool = resident.state(KV_STATE_NAME).unwrap();
                 let rec_pool = resident.state(REC_STATE_NAME).unwrap();
                 let orig_page_shas: Vec<String> = src_pages
                     .iter()
                     .map(|&pid| sha256_hex(&kv_pool.read_page_to_host(pid).unwrap()))
                     .collect();
-                let orig_slot_sha = sha256_hex(&rec_pool.read_slot_to_host(src_slot).unwrap());
-                let slot_bytes = rec_pool.slot_span(src_slot).unwrap().1 as u64;
-                (orig_page_shas, orig_slot_sha, slot_bytes)
+                let orig_slot_sha = sha256_hex(
+                    &rec_pool
+                        .read_plane_slot_to_host(REC_STATE_NAME, src_slot)
+                        .unwrap(),
+                );
+                (orig_page_shas, orig_slot_sha)
             };
 
-            let slot_keys = ns
-                .chunk_keys_for_per_seq_slot(
-                    REC_STATE_NAME,
-                    PrefixHasher::digest_of(&prompt_tokens),
-                    32,
-                    slot_bytes,
-                    frame_size,
-                )
-                .unwrap();
-            let pub_slot = session.publish_per_seq_slot(REC_STATE_NAME, src_slot, &slot_keys)?;
-            assert_eq!(pub_slot, slot_keys.len());
-
-            // Retire lease zero-copy -> seals all 4 KV pages in place on GPU VMM!
+            // Retire lease zero-copy -> freezes all 4 KV pages AND PerSeq slot in place on GPU VMM!
             let ckpt = pool
-                .retire(session.ledger(), lease_src, 32, Some(s0))
+                .retire(session.cache_mut(), lease_src, 32, Some(s0))
                 .expect("retire 32-token Toy prompt");
             engine.synchronize_compute()?;
             for _ in 0..10_000 {
-                let _ = pool.poll(session.ledger()).unwrap();
+                let _ = pool.poll(session.cache_mut()).unwrap();
                 if ckpt.is_published() {
                     break;
                 }
@@ -727,37 +718,31 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
             }
             assert!(ckpt.is_published());
 
-            // Drop checkpoint, cascade-evict all 4 GPU HBM pages into Host DRAM, and wipe ALL GPU VMM memory!
+            // Drop checkpoint, cascade-evict GPU HBM pages & PerSeq slot into Host DRAM, and wipe ALL GPU VMM memory!
             drop(ckpt);
-            let _ = pool.poll(session.ledger()).unwrap();
+            let _ = pool.poll(session.cache_mut()).unwrap();
             let all_pages: Vec<u32> = (0..16).collect();
-            let evicted = session.evict_all_cold_pages_and_wipe_vmm(
-                &all_pages,
-                Some(src_slot),
-                &[REC_STATE_NAME],
-            )?;
+            let evicted = session.evict_all_cold_pages_and_wipe_vmm(&all_pages, &[src_slot])?;
             assert!(
-                evicted >= 4,
-                "expected all 4 GPU pages demoted to Host DRAM"
+                evicted >= 5,
+                "expected all 4 GPU KV pages + 1 PerSeq slot demoted to Host DRAM, got {evicted}"
             );
 
-            // 3. Rehydrate all 4 KV pages via unified Pool::hydrate_from_ledger (Host DRAM -> GPU VMM)
-            //    + PerSeq slot, verify exact per-page & per-slot SHA-256 parity and byte-for-byte logits!
+            // 3. Rehydrate all 4 KV pages + PerSeq slot natively via Pool::hydrate_from_cache (Host DRAM -> GPU VMM),
+            //    verify exact per-page & per-slot SHA-256 parity and byte-for-byte logits!
             let hyd = pool
-                .hydrate_from_ledger(session.ledger(), None, &prompt_tokens, 32, 40, Some(s0))
-                .expect("hydrate 4 KV pages from Host DRAM");
+                .hydrate_from_cache(session.cache_mut(), None, &prompt_tokens, 32, 40, Some(s0))
+                .expect("hydrate 4 KV pages + PerSeq slot from Host DRAM");
             assert_eq!(hyd.hydrated_tokens, 32);
-            assert_eq!(hyd.ledger_hit_pages, 4);
-            assert_eq!(hyd.hit_locations, vec![Some(HitLocation::LocalDram); 4]);
+            assert_eq!(hyd.cache_hit_pages, 4);
+            assert_eq!(hyd.hit_tiers, vec![Some(TierKind::Dram); 4]);
+            assert_eq!(hyd.per_seq_hit_tier, Some(TierKind::Dram));
             engine.apply_copy_plan_async(&hyd.copy_plan)?;
+            engine.synchronize_compute()?;
 
             let lease_hydrated = hyd.lease;
             let dst_pages = &lease_hydrated.page_table()[..4];
             let dst_slot = lease_hydrated.slot_id().expect("PerSeq destination slot");
-            let slot_hits = session
-                .hydrate_per_seq_slot(REC_STATE_NAME, dst_slot, &slot_keys)?
-                .expect("PerSeq slot hit");
-            assert_eq!(slot_hits.len(), slot_keys.len());
 
             {
                 let kv_pool = resident.state(KV_STATE_NAME).unwrap();
@@ -766,7 +751,11 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
                     .iter()
                     .map(|&pid| sha256_hex(&kv_pool.read_page_to_host(pid).unwrap()))
                     .collect();
-                let hydrated_slot_sha = sha256_hex(&rec_pool.read_slot_to_host(dst_slot).unwrap());
+                let hydrated_slot_sha = sha256_hex(
+                    &rec_pool
+                        .read_plane_slot_to_host(REC_STATE_NAME, dst_slot)
+                        .unwrap(),
+                );
                 assert_eq!(
                     hydrated_page_shas, orig_page_shas,
                     "every hydrated KV page SHA-256 must match original GPU page exactly"
@@ -794,7 +783,7 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
             );
 
             drop(lease_hydrated);
-            let _ = pool.poll(session.ledger()).unwrap();
+            let _ = pool.poll(session.cache_mut()).unwrap();
             Ok(())
         })
         .expect("VeriCache external-VMM cascade roundtrip session must succeed");

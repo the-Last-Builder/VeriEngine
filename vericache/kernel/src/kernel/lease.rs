@@ -43,10 +43,15 @@ impl CacheCore {
                 share,
                 LocalShareEntry { share },
             ),
+            new_core.frames.frame(f).cert == old_core.frames.frame(f).cert,
+            internal ==> new_core.frames.frame(f).cert is Some,
             forall|g: FrameId|
                 g != f && g.0 < old_core.frames.metas.len() ==> (#[trigger] new_core.frames.frame(
                     g,
-                )).local_shares == old_core.frames.frame(g).local_shares,
+                )).local_shares == old_core.frames.frame(g).local_shares && (old_core.frames.frame(
+                    g,
+                ).local_shares.len() > 0 && old_core.frames.frame(g).cert is Some
+                    ==> new_core.frames.frame(g).cert is Some),
         ensures
             new_core.leases_valid(),
     {
@@ -91,6 +96,7 @@ impl CacheCore {
                 &&& new_core.frames.frame(lease.handle.frame).local_shares.contains_key(
                     lease.share@,
                 )
+                &&& (lease.internal ==> new_core.frames.frame(lease.handle.frame).cert is Some)
             },
         } by {
             if s != slot as int {
@@ -112,6 +118,12 @@ impl CacheCore {
                     assert(old_core.frames.frame(lease.handle.frame).local_shares.contains_key(
                         lease.share@,
                     ));
+                    assert(old_core.frames.frame(lease.handle.frame).local_shares.len() > 0) by {
+                        vstd::set::lemma_set_contains_len(
+                            old_core.frames.frame(lease.handle.frame).local_shares.dom(),
+                            lease.share@,
+                        );
+                    }
                 }
             }
         }
@@ -167,7 +179,7 @@ impl CacheCore {
             final(self).version_registry_spec() == old(self).version_registry_spec(),
             final(self).active_leases_spec().len() == old(self).active_leases_spec().len(),
             final(self).frames_spec().same_directory(&old(self).frames_spec()),
-            final(self).frames_spec().preserves_initializing(&old(self).frames_spec(), None),
+            final(self).frames_spec().preserves_in_flight(&old(self).frames_spec(), None),
             final(self).frames_spec().same_other_pins(&old(self).frames_spec(), Some(f)),
             final(self).frames_spec().preserves_fenced_leases(&old(self).frames_spec()),
             final(shares).well_formed(),
@@ -292,6 +304,413 @@ impl CacheCore {
         Ok((handle, version, Ghost(cert), Tracked(cap)))
     }
 
+    /// Attach a cooperative local read lease to a parked `STATE_SEALING` frame.
+    pub fn attach_sealing_read(
+        &mut self,
+        f: FrameId,
+        internal: bool,
+        Tracked(instance): Tracked<&TransferInstance>,
+        Tracked(shares): Tracked<&mut ShareSource>,
+    ) -> (r: Result<(ReadLeaseHandle, Tracked<ShareCap>), CoreError>)
+        requires
+            old(self).well_formed(),
+            !internal,
+            instance.id() == old(self).instance_id(),
+            old(shares).well_formed(),
+            old(shares).id() == old(self).instance_id(),
+            old(shares).node() == old(self).node(),
+        ensures
+            final(self).well_formed(),
+            final(self).node_id_spec() == old(self).node_id_spec(),
+            final(self).tiers_spec() == old(self).tiers_spec(),
+            final(self).timelines_spec() == old(self).timelines_spec(),
+            final(self).catalog_spec() == old(self).catalog_spec(),
+            final(self).ledger_spec() == old(self).ledger_spec(),
+            final(self).version_seq_start_spec() == old(self).version_seq_start_spec(),
+            final(self).next_version_seq_spec() == old(self).next_version_seq_spec(),
+            final(self).version_seq_limit_spec() == old(self).version_seq_limit_spec(),
+            final(self).spec_spec() == old(self).spec_spec(),
+            final(self).version_registry_spec() == old(self).version_registry_spec(),
+            final(self).active_leases_spec().len() == old(self).active_leases_spec().len(),
+            final(self).frames_spec().same_directory(&old(self).frames_spec()),
+            final(self).frames_spec().preserves_in_flight(&old(self).frames_spec(), Some(f)),
+            final(self).frames_spec().same_other_pins(&old(self).frames_spec(), Some(f)),
+            final(self).frames_spec().preserves_fenced_leases(&old(self).frames_spec()),
+            final(shares).well_formed(),
+            final(shares).id() == old(self).instance_id(),
+            final(shares).node() == old(self).node(),
+            match r {
+                Err(_) => *final(self) == *old(self) && *final(shares) == *old(shares),
+                Ok((handle, cap)) => {
+                    &&& f.0 < old(self).frames_spec().metas_spec().len()
+                    &&& old(self).frames_spec().meta(f).state == STATE_SEALING
+                    &&& !old(self).frames_spec().meta(f).token_checked_out()
+                    &&& final(self).frames_spec().meta(f).state == STATE_SEALING
+                    &&& !final(self).frames_spec().meta(f).token_checked_out()
+                    &&& final(self).frames_spec().meta(f).queued() == old(self).frames_spec().meta(
+                        f,
+                    ).queued()
+                    &&& final(self).frames_spec().meta(f).reserved() == old(
+                        self,
+                    ).frames_spec().meta(f).reserved()
+                    &&& final(self).frames_spec().meta(f).last_write_ticket == old(
+                        self,
+                    ).frames_spec().meta(f).last_write_ticket
+                    &&& final(self).frames_spec().frame(f).tier == old(self).frames_spec().frame(
+                        f,
+                    ).tier
+                    &&& final(self).frames_spec().frame(f).slot == old(self).frames_spec().frame(
+                        f,
+                    ).slot
+                    &&& final(self).frames_spec().frame(f).bound_key == old(
+                        self,
+                    ).frames_spec().frame(f).bound_key
+                    &&& final(self).frames_spec().frame(f).bound_version == old(
+                        self,
+                    ).frames_spec().frame(f).bound_version
+                    &&& final(self).frames_spec().frame(f).token is Some
+                    &&& final(self).frames_spec().frame(f).frontier().last_writer == old(
+                        self,
+                    ).frames_spec().frame(f).frontier().last_writer
+                    &&& final(self).frames_spec().meta(f).active_local_reads == old(
+                        self,
+                    ).frames_spec().meta(f).active_local_reads + 1
+                    &&& handle.frame_spec() == f
+                    &&& (handle.slot_spec() as usize) < final(self).active_leases_spec().len()
+                    &&& old(self).active_leases_spec()[handle.slot_spec() as int].is_none()
+                    &&& final(self).active_lease_matches(handle)
+                    &&& final(self).active_leases_spec()[handle.slot_spec() as int] == Some(
+                        ActiveLocalLease { internal, handle, share: Ghost(cap@.share()) },
+                    )
+                    &&& forall|s: int|
+                        0 <= s < old(self).active_leases_spec().len() && s
+                            != handle.slot_spec() as int
+                            ==> #[trigger] final(self).active_leases_spec()[s] == old(
+                            self,
+                        ).active_leases_spec()[s]
+                    &&& final(self).free_lease_slots_spec().len() + 1 == old(
+                        self,
+                    ).free_lease_slots_spec().len()
+                    &&& cap@.is_cooperative()
+                    &&& cap@.instance_id() == final(self).instance_id()
+                    &&& cap@.loc() == final(self).frames_spec().frame(f).slot.loc
+                    &&& cap@.frontier() == (Frontier {
+                        last_writer: old(self).frames_spec().frame(f).frontier().last_writer,
+                        readers: ISet::empty(),
+                    })
+                    &&& !old(self).frames_spec().frame(f).local_shares.contains_key(cap@.share())
+                    &&& final(self).frames_spec().frame(f).local_shares == old(
+                        self,
+                    ).frames_spec().frame(f).local_shares.insert(
+                        cap@.share(),
+                        LocalShareEntry { share: cap@.share() },
+                    )
+                    &&& final(self).frames_spec().returned_reads(
+                        f,
+                        cap@,
+                        Ticket::NONE,
+                        final(self).kernel_view(),
+                    )
+                },
+            },
+    {
+        hide(CacheCore::service);
+        hide(ServiceSpec::well_formed);
+        hide(ServiceSpec::valid_versions);
+        hide(ServiceSpec::directory_valid);
+        hide(ServiceSpec::valid_arena_frame_sizes);
+        hide(replica_valid);
+        if self.free_lease_slots.is_empty() {
+            return Err(CoreError::CapacityExhausted);
+        }
+        if self.lease_generation == u64::MAX {
+            return Err(CoreError::SequenceExhausted);
+        }
+        let ghost v = self.kernel_view();
+        let Tracked(cap) = self.frames.attach_sealing_read(
+            f,
+            Tracked(instance),
+            Tracked(shares),
+            Ghost(v),
+        )?;
+        let slot = self.free_lease_slots.pop().unwrap();
+        self.lease_generation = self.lease_generation + 1;
+        let handle = ReadLeaseHandle {
+            slot,
+            generation: self.lease_generation,
+            frame: f,
+            core_id: self.runtime_id,
+        };
+        self.active_leases.set(
+            slot as usize,
+            Some(ActiveLocalLease { internal, handle, share: Ghost(cap.share()) }),
+        );
+        proof {
+            Self::lemma_same_directory_preserves_state(
+                &self.catalog,
+                &old(self).frames,
+                &self.frames,
+                v,
+                v,
+            );
+            assert(!old(self).frames.frame(f).local_shares.contains_key(cap.share())) by {
+                if old(self).frames.frame(f).local_shares.contains_key(cap.share()) {
+                    assert(old(self).frames.frame(f).live_shares().contains(cap.share()));
+                }
+            }
+            Self::lemma_leases_after_acquire(
+                old(self),
+                self,
+                f,
+                slot,
+                handle,
+                internal,
+                cap.share(),
+            );
+            assert(self.frames.returned_reads(f, cap, Ticket::NONE, v));
+        }
+        Ok((handle, Tracked(cap)))
+    }
+
+    /// Pin a cooperative local read lease on a parked `STATE_MUTABLE` frame (`FetchSource::LocalMut`).
+    pub fn acquire_mut_read_lease(
+        &mut self,
+        f: FrameId,
+        internal: bool,
+        Tracked(instance): Tracked<&TransferInstance>,
+        Tracked(shares): Tracked<&mut ShareSource>,
+    ) -> (r: Result<(ReadLeaseHandle, Tracked<ShareCap>), CoreError>)
+        requires
+            old(self).well_formed(),
+            !internal,
+            instance.id() == old(self).instance_id(),
+            old(shares).well_formed(),
+            old(shares).id() == old(self).instance_id(),
+            old(shares).node() == old(self).node(),
+        ensures
+            final(self).well_formed(),
+            final(self).node_id_spec() == old(self).node_id_spec(),
+            final(self).tiers_spec() == old(self).tiers_spec(),
+            final(self).timelines_spec() == old(self).timelines_spec(),
+            final(self).catalog_spec() == old(self).catalog_spec(),
+            final(self).ledger_spec() == old(self).ledger_spec(),
+            final(self).version_seq_start_spec() == old(self).version_seq_start_spec(),
+            final(self).next_version_seq_spec() == old(self).next_version_seq_spec(),
+            final(self).version_seq_limit_spec() == old(self).version_seq_limit_spec(),
+            final(self).spec_spec() == old(self).spec_spec(),
+            final(self).version_registry_spec() == old(self).version_registry_spec(),
+            final(self).active_leases_spec().len() == old(self).active_leases_spec().len(),
+            final(self).frames_spec().same_directory(&old(self).frames_spec()),
+            final(self).frames_spec().preserves_in_flight(&old(self).frames_spec(), Some(f)),
+            final(self).frames_spec().same_other_pins(&old(self).frames_spec(), Some(f)),
+            final(self).frames_spec().preserves_fenced_leases(&old(self).frames_spec()),
+            final(shares).well_formed(),
+            final(shares).id() == old(self).instance_id(),
+            final(shares).node() == old(self).node(),
+            match r {
+                Err(_) => *final(self) == *old(self) && *final(shares) == *old(shares),
+                Ok((handle, cap)) => {
+                    &&& f.0 < old(self).frames_spec().metas_spec().len()
+                    &&& old(self).frames_spec().meta(f).state == STATE_MUTABLE
+                    &&& !old(self).frames_spec().meta(f).token_checked_out()
+                    &&& final(self).frames_spec().meta(f).state == STATE_MUTABLE
+                    &&& !final(self).frames_spec().meta(f).token_checked_out()
+                    &&& final(self).frames_spec().meta(f).queued() == old(self).frames_spec().meta(
+                        f,
+                    ).queued()
+                    &&& final(self).frames_spec().meta(f).reserved() == old(
+                        self,
+                    ).frames_spec().meta(f).reserved()
+                    &&& final(self).frames_spec().meta(f).last_write_ticket == old(
+                        self,
+                    ).frames_spec().meta(f).last_write_ticket
+                    &&& final(self).frames_spec().frame(f).tier == old(self).frames_spec().frame(
+                        f,
+                    ).tier
+                    &&& final(self).frames_spec().frame(f).bound_key == old(
+                        self,
+                    ).frames_spec().frame(f).bound_key
+                    &&& final(self).frames_spec().frame(f).bound_version == old(
+                        self,
+                    ).frames_spec().frame(f).bound_version
+                    &&& final(self).frames_spec().frame(f).token is Some
+                    &&& final(self).frames_spec().frame(f).frontier().last_writer == old(
+                        self,
+                    ).frames_spec().frame(f).frontier().last_writer
+                    &&& final(self).frames_spec().meta(f).active_local_reads == old(
+                        self,
+                    ).frames_spec().meta(f).active_local_reads + 1
+                    &&& handle.frame_spec() == f
+                    &&& (handle.slot_spec() as usize) < final(self).active_leases_spec().len()
+                    &&& old(self).active_leases_spec()[handle.slot_spec() as int].is_none()
+                    &&& final(self).active_lease_matches(handle)
+                    &&& final(self).active_leases_spec()[handle.slot_spec() as int] == Some(
+                        ActiveLocalLease { internal, handle, share: Ghost(cap@.share()) },
+                    )
+                    &&& forall|s: int|
+                        0 <= s < old(self).active_leases_spec().len() && s
+                            != handle.slot_spec() as int
+                            ==> #[trigger] final(self).active_leases_spec()[s] == old(
+                            self,
+                        ).active_leases_spec()[s]
+                    &&& final(self).free_lease_slots_spec().len() + 1 == old(
+                        self,
+                    ).free_lease_slots_spec().len()
+                    &&& cap@.is_cooperative()
+                    &&& cap@.instance_id() == final(self).instance_id()
+                    &&& cap@.loc() == final(self).frames_spec().frame(f).slot.loc
+                    &&& cap@.frontier() == (Frontier {
+                        last_writer: old(self).frames_spec().frame(f).frontier().last_writer,
+                        readers: ISet::empty(),
+                    })
+                    &&& !old(self).frames_spec().frame(f).local_shares.contains_key(cap@.share())
+                    &&& final(self).frames_spec().frame(f).local_shares == old(
+                        self,
+                    ).frames_spec().frame(f).local_shares.insert(
+                        cap@.share(),
+                        LocalShareEntry { share: cap@.share() },
+                    )
+                    &&& final(self).frames_spec().returned_reads(
+                        f,
+                        cap@,
+                        Ticket::NONE,
+                        final(self).kernel_view(),
+                    )
+                },
+            },
+    {
+        hide(CacheCore::service);
+        hide(ServiceSpec::well_formed);
+        hide(ServiceSpec::valid_versions);
+        hide(ServiceSpec::directory_valid);
+        hide(ServiceSpec::valid_arena_frame_sizes);
+        hide(replica_valid);
+        if self.free_lease_slots.is_empty() {
+            return Err(CoreError::CapacityExhausted);
+        }
+        if self.lease_generation == u64::MAX {
+            return Err(CoreError::SequenceExhausted);
+        }
+        let ghost v = self.kernel_view();
+        let Tracked(cap) = self.frames.pin_mut_read(
+            f,
+            Tracked(instance),
+            Tracked(shares),
+            Ghost(v),
+        )?;
+        let slot = self.free_lease_slots.pop().unwrap();
+        self.lease_generation = self.lease_generation + 1;
+        let handle = ReadLeaseHandle {
+            slot,
+            generation: self.lease_generation,
+            frame: f,
+            core_id: self.runtime_id,
+        };
+        self.active_leases.set(
+            slot as usize,
+            Some(ActiveLocalLease { internal, handle, share: Ghost(cap.share()) }),
+        );
+        proof {
+            Self::lemma_same_directory_preserves_state(
+                &self.catalog,
+                &old(self).frames,
+                &self.frames,
+                v,
+                v,
+            );
+            assert(!old(self).frames.frame(f).local_shares.contains_key(cap.share())) by {
+                if old(self).frames.frame(f).local_shares.contains_key(cap.share()) {
+                    assert(old(self).frames.frame(f).live_shares().contains(cap.share()));
+                }
+            }
+            Self::lemma_leases_after_acquire(
+                old(self),
+                self,
+                f,
+                slot,
+                handle,
+                internal,
+                cap.share(),
+            );
+            assert(self.frames.returned_reads(f, cap, Ticket::NONE, v));
+        }
+        Ok((handle, Tracked(cap)))
+    }
+
+    /// Record a read ticket watermark on any frame at or above `STATE_MUTABLE`.
+    pub fn record_read_ticket(&mut self, f: FrameId, k: Ticket) -> (r: Result<(), CoreError>)
+        requires
+            old(self).well_formed(),
+            old(self).timelines_spec().valid_ticket(k),
+            k != Ticket::NONE,
+        ensures
+            final(self).well_formed(),
+            final(self).node_id_spec() == old(self).node_id_spec(),
+            final(self).tiers_spec() == old(self).tiers_spec(),
+            final(self).timelines_spec() == old(self).timelines_spec(),
+            final(self).catalog_spec() == old(self).catalog_spec(),
+            final(self).ledger_spec() == old(self).ledger_spec(),
+            final(self).version_seq_start_spec() == old(self).version_seq_start_spec(),
+            final(self).next_version_seq_spec() == old(self).next_version_seq_spec(),
+            final(self).version_seq_limit_spec() == old(self).version_seq_limit_spec(),
+            final(self).active_leases_spec() == old(self).active_leases_spec(),
+            final(self).free_lease_slots_spec() == old(self).free_lease_slots_spec(),
+            final(self).lease_generation_spec() == old(self).lease_generation_spec(),
+            final(self).spec_spec() == old(self).spec_spec(),
+            final(self).version_registry_spec() == old(self).version_registry_spec(),
+            final(self).frames_spec().same_directory(&old(self).frames_spec()),
+            final(self).frames_spec().preserves_in_flight(&old(self).frames_spec(), Some(f)),
+            final(self).frames_spec().same_other_pins(&old(self).frames_spec(), Some(f)),
+            final(self).frames_spec().preserves_fenced_leases(&old(self).frames_spec()),
+            r.is_ok() == (f.0 < old(self).frames_spec().metas_spec().len() && old(
+                self,
+            ).frames_spec().meta(f).state >= STATE_MUTABLE && !old(self).frames_spec().meta(
+                f,
+            ).token_checked_out()),
+            r.is_err() ==> *final(self) == *old(self),
+            r.is_ok() ==> {
+                &&& final(self).frames_spec().meta(f).bounds_reader(
+                    final(self).frames_spec().ovf(f),
+                    k.timeline_id(),
+                    k.sequence(),
+                )
+                &&& final(self).frames_spec().meta(f).state == old(self).frames_spec().meta(f).state
+                &&& final(self).frames_spec().meta(f).queued() == old(self).frames_spec().meta(
+                    f,
+                ).queued()
+                &&& final(self).frames_spec().meta(f).reserved() == old(self).frames_spec().meta(
+                    f,
+                ).reserved()
+                &&& final(self).frames_spec().meta(f).token_checked_out() == old(
+                    self,
+                ).frames_spec().meta(f).token_checked_out()
+                &&& final(self).frames_spec().meta(f).last_write_ticket == old(
+                    self,
+                ).frames_spec().meta(f).last_write_ticket
+                &&& final(self).frames_spec().frame(f) == old(self).frames_spec().frame(f)
+            },
+    {
+        if f.0 as usize >= self.frames.metas.len() {
+            return Err(CoreError::InvalidArgument);
+        }
+        if self.frames.metas[f.0 as usize].state < STATE_MUTABLE || (
+        self.frames.metas[f.0 as usize].flags & FLAG_TOKEN_CHECKED_OUT) != 0 {
+            return Err(CoreError::WouldConflict);
+        }
+        let ghost v = self.kernel_view();
+        self.frames.record_read_ticket(&self.timelines, f, k, Ghost(v));
+        proof {
+            Self::lemma_same_directory_preserves_state(
+                &self.catalog,
+                &old(self).frames,
+                &self.frames,
+                v,
+                v,
+            );
+        }
+        Ok(())
+    }
+
     pub fn release_local_lease(
         &mut self,
         handle: ReadLeaseHandle,
@@ -329,7 +748,12 @@ impl CacheCore {
             final(self).version_registry_spec() == old(self).version_registry_spec(),
             final(self).timelines_spec().only_watermarks(&old(self).timelines_spec()),
             final(self).frames_spec().same_directory(&old(self).frames_spec()),
-            final(self).frames_spec().preserves_initializing(&old(self).frames_spec(), None),
+            final(self).frames_spec().preserves_in_flight(
+                &old(self).frames_spec(),
+                Some(handle.frame_spec()),
+            ),
+            !FrameTable::is_in_flight_state(old(self).frames_spec().meta(handle.frame_spec()).state)
+                ==> final(self).frames_spec().preserves_in_flight(&old(self).frames_spec(), None),
             final(self).frames_spec().same_other_pins(
                 &old(self).frames_spec(),
                 Some(handle.frame_spec()),
@@ -338,6 +762,37 @@ impl CacheCore {
             r.is_ok() == old(self).active_lease_matches(handle),
             r.is_err() ==> *final(self) == *old(self),
             r.is_ok() ==> {
+                &&& final(self).frames_spec().meta(handle.frame_spec()).state == old(
+                    self,
+                ).frames_spec().meta(handle.frame_spec()).state
+                &&& final(self).frames_spec().meta(handle.frame_spec()).queued() == old(
+                    self,
+                ).frames_spec().meta(handle.frame_spec()).queued()
+                &&& final(self).frames_spec().meta(handle.frame_spec()).reserved() == old(
+                    self,
+                ).frames_spec().meta(handle.frame_spec()).reserved()
+                &&& final(self).frames_spec().meta(handle.frame_spec()).token_checked_out() == old(
+                    self,
+                ).frames_spec().meta(handle.frame_spec()).token_checked_out()
+                &&& final(self).frames_spec().meta(handle.frame_spec()).last_write_ticket == old(
+                    self,
+                ).frames_spec().meta(handle.frame_spec()).last_write_ticket
+                &&& final(self).frames_spec().frame(handle.frame_spec()).tier == old(
+                    self,
+                ).frames_spec().frame(handle.frame_spec()).tier
+                &&& final(self).frames_spec().frame(handle.frame_spec()).slot == old(
+                    self,
+                ).frames_spec().frame(handle.frame_spec()).slot
+                &&& final(self).frames_spec().frame(handle.frame_spec()).bound_key == old(
+                    self,
+                ).frames_spec().frame(handle.frame_spec()).bound_key
+                &&& final(self).frames_spec().frame(handle.frame_spec()).bound_version == old(
+                    self,
+                ).frames_spec().frame(handle.frame_spec()).bound_version
+                &&& old(self).frames_spec().frame(handle.frame_spec()).token is Some
+                &&& final(self).frames_spec().frame(handle.frame_spec()).token is Some
+                &&& final(self).frames_spec().frame(handle.frame_spec()).frontier().last_writer
+                    == old(self).frames_spec().frame(handle.frame_spec()).frontier().last_writer
                 &&& final(self).active_leases_spec().len() == old(self).active_leases_spec().len()
                 &&& final(self).active_leases_spec()[handle.slot_spec() as int].is_none()
                 &&& final(self).free_lease_slots_spec().len() == old(
@@ -362,6 +817,12 @@ impl CacheCore {
                     ).active_leases_spec()[s]
             },
     {
+        hide(CacheCore::service);
+        hide(ServiceSpec::well_formed);
+        hide(ServiceSpec::valid_versions);
+        hide(ServiceSpec::directory_valid);
+        hide(ServiceSpec::valid_arena_frame_sizes);
+        hide(replica_valid);
         let idx = handle.slot as usize;
         if idx >= self.active_leases.len() {
             return Err(CoreError::InvalidArgument);
@@ -388,6 +849,10 @@ impl CacheCore {
         let ghost v_before = self.kernel_view();
         let _lease = self.active_leases[idx].take().unwrap();
         self.free_lease_slots.push(handle.slot);
+        proof {
+            assert(self.frames.valid_frame(handle.frame, v_before));
+            assert(self.frames.frame(handle.frame).local_shares.len() > 0);
+        }
         self.frames.unpin_local_share(
             &self.timelines,
             handle.frame,
@@ -400,6 +865,11 @@ impl CacheCore {
             let v_after = self.kernel_view();
             assert(old(self).frames.valid_frame(handle.frame, v_before));
             assert(self.frames.valid_frame(handle.frame, v_after));
+            if !FrameTable::is_in_flight_state(old(self).frames.meta(handle.frame).state) {
+                assert(self.frames.preserves_in_flight(&old(self).frames, None)) by {
+                    reveal(FrameTable::preserves_in_flight);
+                };
+            }
             Self::lemma_same_directory_preserves_state(
                 &self.catalog,
                 &old(self).frames,
@@ -517,7 +987,7 @@ impl CacheCore {
             final(self).version_registry_spec() == old(self).version_registry_spec(),
             final(self).active_leases_spec().len() == old(self).active_leases_spec().len(),
             final(self).frames_spec().same_directory(&old(self).frames_spec()),
-            final(self).frames_spec().preserves_initializing(&old(self).frames_spec(), None),
+            final(self).frames_spec().preserves_in_flight(&old(self).frames_spec(), None),
             final(self).frames_spec().same_other_pins(&old(self).frames_spec(), Some(f)),
             final(shares).well_formed(),
             final(shares).id() == old(self).instance_id(),
@@ -616,7 +1086,7 @@ impl CacheCore {
             final(self).version_registry_spec() == old(self).version_registry_spec(),
             final(self).timelines_spec().only_watermarks(&old(self).timelines_spec()),
             final(self).frames_spec().same_directory(&old(self).frames_spec()),
-            final(self).frames_spec().preserves_initializing(&old(self).frames_spec(), None),
+            final(self).frames_spec().preserves_in_flight(&old(self).frames_spec(), None),
             final(self).frames_spec().same_other_pins(&old(self).frames_spec(), Some(f)),
             f.0 < old(self).frames_spec().metas_spec().len() && old(self).frames_spec().meta(
                 f,

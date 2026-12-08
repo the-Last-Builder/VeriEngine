@@ -2,10 +2,37 @@ use vstd::prelude::*;
 
 verus! {
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ArenaId(pub u16);
+
+impl ArenaId {
+    pub const DEFAULT: Self = Self(0);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ObjectKey(pub [u64; 4]);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ScopedKey {
+    pub arena: ArenaId,
+    pub key: ObjectKey,
+}
+
+impl ScopedKey {
+    pub open spec fn new_spec(arena: ArenaId, key: ObjectKey) -> Self {
+        Self { arena, key }
+    }
+
+    #[verifier::when_used_as_spec(new_spec)]
+    pub fn new(arena: ArenaId, key: ObjectKey) -> (k: Self)
+        ensures
+            k == Self::new_spec(arena, key),
+    {
+        Self { arena, key }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VersionId {
     pub origin_node: u16,
     pub seq: u64,
@@ -78,7 +105,9 @@ pub proof fn lemma_version_pack_unpack(v: VersionId, raw: u64)
 
 pub const MAX_TIERS: usize = 64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub const MAX_ARENA_SLOTS: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TierId(pub u16);
 
 impl TierId {
@@ -110,13 +139,15 @@ pub enum TierKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TierDescriptor {
     pub id: TierId,
+    pub arena: ArenaId,
+    pub local_slot: u8,
     pub kind: TierKind,
     pub device_id: Option<u32>,
     pub host_accessible: bool,
     pub rdma_capable: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FrameId(pub u32);
 
 pub type TimelineId = u16;
@@ -230,15 +261,22 @@ pub enum CoreError {
 
 pub ghost struct ServiceSpec {
     pub frame_size: nat,
+    pub arena_frame_sizes: Map<ArenaId, usize>,
     pub versions: Map<VersionId, Seq<u8>>,
-    pub catalog: Map<ObjectKey, VersionId>,
+    pub catalog: Map<(ArenaId, ObjectKey), VersionId>,
 }
 
 impl ServiceSpec {
     pub open spec fn well_formed(self) -> bool {
         &&& 0 < self.frame_size <= u64::MAX
+        &&& Self::valid_arena_frame_sizes(self.arena_frame_sizes)
         &&& Self::valid_versions(self.frame_size, self.versions)
         &&& Self::directory_valid(self.catalog, self.versions)
+    }
+
+    pub open spec fn valid_arena_frame_sizes(arena_frame_sizes: Map<ArenaId, usize>) -> bool {
+        forall|a: ArenaId| #[trigger]
+            arena_frame_sizes.contains_key(a) ==> 0 < arena_frame_sizes[a] <= u64::MAX
     }
 
     pub open spec fn valid_versions(_size: nat, versions: Map<VersionId, Seq<u8>>) -> bool {
@@ -273,10 +311,10 @@ impl ServiceSpec {
     }
 
     pub open spec fn directory_valid(
-        catalog: Map<ObjectKey, VersionId>,
+        catalog: Map<(ArenaId, ObjectKey), VersionId>,
         versions: Map<VersionId, Seq<u8>>,
     ) -> bool {
-        forall|k: ObjectKey| #[trigger]
+        forall|k: (ArenaId, ObjectKey)| #[trigger]
             catalog.contains_key(k) ==> versions.contains_key(catalog[k])
     }
 
@@ -285,11 +323,12 @@ impl ServiceSpec {
             earlier.well_formed(),
             self.versions == earlier.versions,
             self.frame_size == earlier.frame_size,
+            self.arena_frame_sizes == earlier.arena_frame_sizes,
             self.catalog.submap_of(earlier.catalog),
         ensures
             self.well_formed(),
     {
-        assert forall|k: ObjectKey| #[trigger]
+        assert forall|k: (ArenaId, ObjectKey)| #[trigger]
             self.catalog.contains_key(k) implies self.versions.contains_key(self.catalog[k]) by {
             assert(self.catalog.dom().contains(k));
             assert(earlier.catalog.dom().contains(k));

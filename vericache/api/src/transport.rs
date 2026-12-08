@@ -1,21 +1,45 @@
-//! Concrete `ByteTransport` implementations for the ergonomic `vericache` facade:
-//! - [`TcpTransport`]: framed TCP stream kept permanently non-blocking with an internal
-//!   receive buffer so `try_recv_frame` drains burst frames in 1 `read()` syscall with zero
-//!   `set_nonblocking`/`MSG_PEEK` toggles.
-//! - [`NoTransport`]: zero-cost placeholder transport for local-only caches (0 peers).
+//! Object-safe control-plane transport and concrete [`TcpTransport`] implementation.
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
-pub use transfer::transport::ByteTransport;
+
+use transfer::transport::ByteTransport;
 
 const MAX_FRAME_LEN: usize = 32 * 1024 * 1024;
 const READ_CHUNK_SIZE: usize = 16 * 1024;
 const READ_DRAIN_CAP: usize = 64 * 1024;
 const COMPACT_THRESHOLD: usize = 64 * 1024;
 
-/// Framed TCP control-plane transport supporting both blocking `recv_frame`
-/// and zero-toggle non-blocking `try_recv_frame`.
+/// Object-safe control-plane transport for RDMA handshake and protocol frames.
+pub trait PeerTransport: Send + 'static {
+    fn send_frame(&mut self, frame: &[u8]) -> io::Result<()>;
+    fn recv_frame(&mut self) -> io::Result<Vec<u8>>;
+    fn try_recv_frame(&mut self) -> io::Result<Option<Vec<u8>>>;
+}
+
+/// Internal adapter bridging `Box<dyn PeerTransport>` to `transfer::transport::ByteTransport`
+/// so `VeriCache` remains monomorphic and zero-generic.
+pub(crate) struct BoxedPeerTransport(pub(crate) Box<dyn PeerTransport>);
+
+impl ByteTransport for BoxedPeerTransport {
+    type Error = io::Error;
+
+    fn send_frame(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.0.send_frame(frame)
+    }
+
+    fn recv_frame(&mut self) -> io::Result<Vec<u8>> {
+        self.0.recv_frame()
+    }
+
+    fn try_recv_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
+        self.0.try_recv_frame()
+    }
+}
+
+/// Framed TCP control-plane transport kept permanently non-blocking with an internal
+/// receive buffer so `try_recv_frame` drains burst frames in one `read()` syscall.
 pub struct TcpTransport {
     stream: TcpStream,
     timeout: Duration,
@@ -60,15 +84,17 @@ impl TcpTransport {
         }
     }
 
-    /// Extract one complete length-prefixed frame if already present in `read_buf`.
     fn try_extract_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
         let avail = self.buffered_len();
         if avail < 4 {
             return Ok(None);
         }
-        let len_bytes: [u8; 4] = self.read_buf[self.read_pos..self.read_pos + 4]
-            .try_into()
-            .expect("4-byte prefix");
+        let len_bytes: [u8; 4] = [
+            self.read_buf[self.read_pos],
+            self.read_buf[self.read_pos + 1],
+            self.read_buf[self.read_pos + 2],
+            self.read_buf[self.read_pos + 3],
+        ];
         let n = u32::from_be_bytes(len_bytes) as usize;
         if n > MAX_FRAME_LEN {
             return Err(io::Error::other("frame exceeds limit"));
@@ -84,15 +110,17 @@ impl TcpTransport {
         Ok(Some(frame))
     }
 
-    /// Expected bytes needed to finish the next frame (or 4 if length prefix incomplete).
     fn next_frame_needed(&self) -> io::Result<usize> {
         let avail = self.buffered_len();
         if avail < 4 {
             return Ok(4);
         }
-        let len_bytes: [u8; 4] = self.read_buf[self.read_pos..self.read_pos + 4]
-            .try_into()
-            .expect("4-byte prefix");
+        let len_bytes: [u8; 4] = [
+            self.read_buf[self.read_pos],
+            self.read_buf[self.read_pos + 1],
+            self.read_buf[self.read_pos + 2],
+            self.read_buf[self.read_pos + 3],
+        ];
         let n = u32::from_be_bytes(len_bytes) as usize;
         if n > MAX_FRAME_LEN {
             return Err(io::Error::other("frame exceeds limit"));
@@ -100,8 +128,6 @@ impl TcpTransport {
         Ok(4 + n)
     }
 
-    /// Non-blockingly drain immediately readable socket bytes into `read_buf`.
-    /// Returns `(bytes_read, hit_eof)`.
     fn drain_socket_nonblocking(&mut self) -> io::Result<(usize, bool)> {
         let mut tmp = [0u8; READ_CHUNK_SIZE];
         let mut total = 0usize;
@@ -132,15 +158,12 @@ impl TcpTransport {
     }
 }
 
-impl ByteTransport for TcpTransport {
-    type Error = io::Error;
-
+impl PeerTransport for TcpTransport {
     fn send_frame(&mut self, frame: &[u8]) -> io::Result<()> {
         let n = u32::try_from(frame.len()).map_err(|_| io::Error::other("frame too large"))?;
         if frame.len() > MAX_FRAME_LEN {
             return Err(io::Error::other("frame exceeds limit"));
         }
-        // Coalesce 4-byte length prefix + payload so control frames go out in a single write().
         self.write_buf.clear();
         self.write_buf.reserve(4 + frame.len());
         self.write_buf.extend_from_slice(&n.to_be_bytes());
@@ -236,32 +259,6 @@ impl ByteTransport for TcpTransport {
     }
 }
 
-/// Placeholder `ByteTransport` for single-node local caches with 0 RDMA peers.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NoTransport;
-
-impl ByteTransport for NoTransport {
-    type Error = io::Error;
-
-    fn send_frame(&mut self, _frame: &[u8]) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::NotConnected,
-            "NoTransport cannot send peer frames",
-        ))
-    }
-
-    fn recv_frame(&mut self) -> io::Result<Vec<u8>> {
-        Err(io::Error::new(
-            io::ErrorKind::NotConnected,
-            "NoTransport cannot receive peer frames",
-        ))
-    }
-
-    fn try_recv_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
-        Ok(None)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,10 +277,8 @@ mod tests {
         let mut rx = TcpTransport::with_timeout(server_stream, Duration::from_secs(2))
             .expect("rx transport");
 
-        // Empty socket returns Ok(None) immediately without blocking.
         assert_eq!(rx.try_recv_frame().expect("empty try_recv"), None);
 
-        // Send a burst of 32 frames; receiver drains them cleanly via internal buffer.
         for i in 0..32u32 {
             let payload = format!("frame-{i:04}-payload").into_bytes();
             tx.send_frame(&payload).expect("send burst frame");
@@ -295,7 +290,6 @@ mod tests {
         }
         assert_eq!(rx.try_recv_frame().expect("drained try_recv"), None);
 
-        // Send a large 256 KiB frame (> READ_DRAIN_CAP).
         let big: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
         let big_clone = big.clone();
         let sender = std::thread::spawn(move || {

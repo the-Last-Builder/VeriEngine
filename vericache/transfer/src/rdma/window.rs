@@ -62,9 +62,9 @@ pub enum WindowState {
     Retired,
 }
 
-pub struct MemoryWindow<'a> {
+pub struct MemoryWindow {
     pub(super) raw: ffi::RawMwGuard,
-    pub(super) pd: &'a ProtectionDomain<'a>,
+    pub(super) pd: ProtectionDomain,
     #[cfg_attr(not(verus_only), allow(dead_code))]
     window_id: Ghost<nat>,
     #[cfg_attr(not(verus_only), allow(dead_code))]
@@ -76,10 +76,10 @@ pub struct MemoryWindow<'a> {
     pub(super) rkey: u32,
 }
 
-pub fn alloc_window<'a>(
-    pd: &'a ProtectionDomain<'a>,
-    Tracked(name): Tracked<EventSourceToken>,
-) -> (r: Result<MemoryWindow<'a>, RdmaError>)
+pub fn alloc_window(pd: &ProtectionDomain, Tracked(name): Tracked<EventSourceToken>) -> (r: Result<
+    MemoryWindow,
+    RdmaError,
+>)
     requires
         name.well_formed(),
         name.source().is_rdma_qp(),
@@ -91,11 +91,11 @@ pub fn alloc_window<'a>(
     if !pd.context.supports_type_2()? {
         return Err(RdmaError(95));
     }
-    let (raw, rkey) = ffi::alloc_window(pd.raw.as_ptr())?;
+    let (raw, rkey) = ffi::alloc_window(&pd.raw)?;
     Ok(
         MemoryWindow {
             raw,
-            pd,
+            pd: pd.clone_ref(),
             window_id: Ghost(name.source().id()),
             state: Ghost(WindowState::Unbound),
             pending_grant: Tracked(None),
@@ -106,24 +106,21 @@ pub fn alloc_window<'a>(
     )
 }
 
-pub fn dealloc_window<'a>(w: MemoryWindow<'a>) -> (r: Result<(), (RdmaError, MemoryWindow<'a>)>)
+pub fn dealloc_window(w: MemoryWindow) -> (r: Result<(), (RdmaError, MemoryWindow)>)
     requires
         w.state() == WindowState::Unbound || w.state() == WindowState::Retired,
     ensures
         r matches Err((_, returned)) ==> returned == w,
 {
-    match ffi::dealloc_window(w.raw.as_ptr()) {
-        Ok(()) => {
-            let _ = w.raw.into_raw();
-            Ok(())
-        },
+    match ffi::dealloc_window(&w.raw) {
+        Ok(()) => Ok(()),
         Err(e) => Err((e, w)),
     }
 }
 
-impl<'a> MemoryWindow<'a> {
-    pub fn protection_domain(&self) -> &'a ProtectionDomain<'a> {
-        self.pd
+impl MemoryWindow {
+    pub fn protection_domain(&self) -> &ProtectionDomain {
+        &self.pd
     }
 
     pub closed spec fn state(&self) -> WindowState {
@@ -369,15 +366,15 @@ fn perform_revocation(
 
 /// IBTA-strict unilateral MW revocation: deallocates the invalidated MW (`ibv_dealloc_mw` == 0,
 /// IBTA C10-67..70) before minting the `Revocation` fence witness.
-pub fn revoke_read_share_with_window<'a>(
+pub fn revoke_read_share_with_window(
     host: &mut SyncContext,
     Tracked(instance): Tracked<&TransferInstance>,
-    mw: MemoryWindow<'a>,
+    mw: MemoryWindow,
     Tracked(witness): Tracked<InvalidateWitness>,
     Tracked(lent): Tracked<SlotToken>,
 ) -> (r: Result<
     Revocation,
-    (RdmaError, MemoryWindow<'a>, Tracked<InvalidateWitness>, Tracked<SlotToken>),
+    (RdmaError, MemoryWindow, Tracked<InvalidateWitness>, Tracked<SlotToken>),
 >)
     requires
         mw.can_revoke(*old(host), instance.id(), lent),
@@ -398,20 +395,19 @@ pub fn revoke_read_share_with_window<'a>(
         Err(e) => return Err((e, mw, Tracked(witness), Tracked(lent))),
         Ok(evidence) => evidence,
     };
-    let _ = mw.raw.into_raw();
     let ghost share = mw.state().binding().share->Some_0;
     Ok(perform_revocation(host, Tracked(instance), Ghost(share), Tracked(lent), evidence))
 }
 
 /// Unilateral MW revocation after resetting the bound QP (`IBV_QPS_RESET`) and deallocating
 /// the window (`ibv_dealloc_mw` == 0).
-pub fn revoke_read_share_on_reset_qp<'a>(
+pub fn revoke_read_share_on_reset_qp(
     host: &mut SyncContext,
     Tracked(instance): Tracked<&TransferInstance>,
-    mw: MemoryWindow<'a>,
+    mw: MemoryWindow,
     Tracked(qp_reset): Tracked<&QpResetWitness>,
     Tracked(lent): Tracked<SlotToken>,
-) -> (r: Result<Revocation, (RdmaError, MemoryWindow<'a>, Tracked<SlotToken>)>)
+) -> (r: Result<Revocation, (RdmaError, MemoryWindow, Tracked<SlotToken>)>)
     requires
         mw.can_revoke(*old(host), instance.id(), lent),
         qp_reset.matches_qp(mw.state().binding().qp_id, mw.node()),
@@ -430,19 +426,18 @@ pub fn revoke_read_share_on_reset_qp<'a>(
         Err(e) => return Err((e, mw, Tracked(lent))),
         Ok(evidence) => evidence,
     };
-    let _ = mw.raw.into_raw();
     let ghost share = mw.state().binding().share->Some_0;
     Ok(perform_revocation(host, Tracked(instance), Ghost(share), Tracked(lent), evidence))
 }
 
 /// Deallocate a `Binding` or cooperative `Invalidating` window once its QP has been reset.
-pub fn dealloc_window_on_reset_qp<'a>(
-    mw: MemoryWindow<'a>,
+pub fn dealloc_window_on_reset_qp(
+    mw: MemoryWindow,
     Tracked(qp_reset): Tracked<&QpResetWitness>,
     Tracked(returned): Tracked<Option<ReturnedShare>>,
 ) -> (r: Result<
     Tracked<Option<WindowBindGrant>>,
-    (RdmaError, MemoryWindow<'a>, Tracked<Option<ReturnedShare>>),
+    (RdmaError, MemoryWindow, Tracked<Option<ReturnedShare>>),
 >)
     requires
         mw.consistent(),
@@ -467,7 +462,7 @@ pub fn dealloc_window_on_reset_qp<'a>(
             _ => grant_opt@ is None,
         },
 {
-    if let Err(e) = ffi::dealloc_window(mw.raw.as_ptr()) {
+    if let Err(e) = ffi::dealloc_window(&mw.raw) {
         return Err((e, mw, Tracked(returned)));
     }
     let tracked out = if mw.state@ is Binding {
@@ -475,7 +470,6 @@ pub fn dealloc_window_on_reset_qp<'a>(
     } else {
         None
     };
-    let _ = mw.raw.into_raw();
     Ok(Tracked(out))
 }
 
@@ -765,9 +759,9 @@ impl PreparedBind {
     }
 }
 
-pub struct BindBatchRequest<'w, 'a> {
+pub struct BindBatchRequest<'w> {
     pub prepared: PreparedBind,
-    pub window: &'w MemoryWindow<'a>,
+    pub window: &'w MemoryWindow,
     pub slice: MemoryRegionSlice<'w>,
 }
 
@@ -890,12 +884,12 @@ fn record_local_invalidate(
     }
 }
 
-pub struct InvalidateRequest<'a> {
-    pub window: MemoryWindow<'a>,
+pub struct InvalidateRequest {
+    pub window: MemoryWindow,
     pub wr_id: u64,
 }
 
-impl InvalidateRequest<'_> {
+impl InvalidateRequest {
     pub open spec fn entry(self, qp: &QueuePair) -> PendingWorkRequest {
         PendingWorkRequest {
             kind: PendingKind::LocalInvalidate { qp_id: qp.id(), window_id: self.window.id() },

@@ -14,7 +14,7 @@ use makos_cuda::{
     BufferHandle, CudaContext, CudaError, Engine, EngineConfig, ProgramHandle, RankAssignment,
     ResidentCacheConfig, SafetensorsDir, StatePoolCapacity, VarHandle,
 };
-use makos_pool::{Lease, PageLedger, Pool};
+use makos_pool::{Lease, Pool, VeriCache};
 use makos_step::{
     BufferKind, DType, OutputRole, ProgramKind, ScalarExpr, VerifiedStepGraph, verify,
 };
@@ -28,9 +28,6 @@ use crate::ModelRuntimeBundle;
 pub use logits_runner::CallTensorDump;
 pub(crate) use state_layout::StateRuntimeLayout;
 pub use vericache::{MultiTurnVeriCacheReport, RunTurnOutput, VeriCacheRunConfig};
-pub(crate) use vericache::{
-    VeriCacheLayout, fetch_per_seq_blobs, probe_cached_prefix, publish_per_seq_snapshot,
-};
 
 pub(super) struct HotPathCache {
     graph_gen: u64,
@@ -265,7 +262,7 @@ impl<'a> GpuModelRunner<'a> {
         resident.with_cache_session(ResidentCacheConfig::ephemeral(), |session| {
             let (mut lease, plan) = self
                 .pool
-                .lease(session.ledger(), max_len)
+                .lease(session.cache_mut(), max_len)
                 .map_err(map_pool_err)?;
             self.engine.apply_copy_plan_async(&plan)?;
 
@@ -301,7 +298,7 @@ impl<'a> GpuModelRunner<'a> {
             }
 
             drop(lease);
-            let _ = self.pool.poll(session.ledger()).map_err(map_pool_err)?;
+            let _ = self.pool.poll(session.cache_mut()).map_err(map_pool_err)?;
             Ok(RunTurnOutput {
                 turn_index: 0,
                 prompt_len: prompt.len(),
@@ -575,12 +572,12 @@ impl<'a> GpuModelRunner<'a> {
 
     pub(super) fn plan_window_end(
         &self,
-        ledger: &dyn PageLedger,
+        cache: &VeriCache,
         start: usize,
         required_lens: &[usize],
         desired_bs: usize,
     ) -> Result<usize, VerifyError> {
-        let stats = self.pool.stats(ledger);
+        let stats = self.pool.stats(cache);
         let cap_seqs = desired_bs
             .max(1)
             .min(self.bundle.max_batch_seqs.max(1))

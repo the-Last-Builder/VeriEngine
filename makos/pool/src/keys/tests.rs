@@ -1,20 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use vericache::{CpuOnlyRuntime, DefaultPolicy, NoTransport, StorageConfig};
+use vericache::{CacheConfig, SealMode, TierKind, VeriCache};
 
 use super::*;
+use crate::spec::PAGED_ARENA;
 
 #[test]
-fn frame_alignment_and_chunk_count_math() {
+fn frame_alignment_and_merged_layout_math() {
     assert_eq!(align_frame_size(1).unwrap(), 4096);
     assert_eq!(align_frame_size(4096).unwrap(), 4096);
     assert_eq!(align_frame_size(4097).unwrap(), 8192);
     assert!(align_frame_size(0).is_err());
-
-    assert_eq!(chunk_count(1, 4096).unwrap(), 1);
-    assert_eq!(chunk_count(4096, 4096).unwrap(), 1);
-    assert_eq!(chunk_count(10_000, 4096).unwrap(), 3);
-    assert!(chunk_count(100, 1024).is_err());
 
     let specs = vec![
         StateSpec::Paged {
@@ -28,6 +24,7 @@ fn frame_alignment_and_chunk_count_math() {
         },
     ];
     assert_eq!(recommended_frame_size(&specs).unwrap(), 8192);
+    assert_eq!(recommended_per_seq_frame_size(&specs).unwrap(), Some(12288));
 
     let multi_a = vec![
         StateSpec::Paged {
@@ -44,6 +41,7 @@ fn frame_alignment_and_chunk_count_math() {
     let multi_b = vec![multi_a[1].clone(), multi_a[0].clone()];
     assert_eq!(recommended_frame_size(&multi_a).unwrap(), 16384);
     assert_eq!(recommended_frame_size(&multi_b).unwrap(), 16384);
+    assert_eq!(recommended_per_seq_frame_size(&multi_a).unwrap(), None);
     let layout_a = PagedFrameLayout::from_specs(&multi_a).unwrap().unwrap();
     let layout_b = PagedFrameLayout::from_specs(&multi_b).unwrap().unwrap();
     assert_eq!(layout_a, layout_b);
@@ -104,7 +102,7 @@ fn prefix_hasher_is_invariant_to_chunk_boundaries() {
 }
 
 #[test]
-fn tenant_layout_sharding_and_partial_domain_isolation() {
+fn tenant_layout_sharding_and_domain_isolation() {
     let specs_a = vec![StateSpec::Paged {
         name: "kv_cache".to_owned(),
         bytes_per_token: 256,
@@ -153,9 +151,18 @@ fn tenant_layout_sharding_and_partial_domain_isolation() {
         let digest = hasher.digest();
         let full_k = ns_t1_a.derive_full_page_key(digest, page_idx);
         let partial_k = ns_t1_a.derive_partial_page_key(digest, page_idx, 4);
+        let per_seq_k = ns_t1_a.derive_per_seq_key(digest, page_idx);
         assert_ne!(
             full_k, partial_k,
             "full and partial page keys must be domain-separated"
+        );
+        assert_ne!(
+            full_k, per_seq_k,
+            "full page and per-seq keys must be domain-separated"
+        );
+        assert_ne!(
+            partial_k, per_seq_k,
+            "partial page and per-seq keys must be domain-separated"
         );
         seen_t1_a.insert(full_k.0);
         seen_t2_a.insert(ns_t2_a.derive_full_page_key(digest, page_idx).0);
@@ -169,59 +176,37 @@ fn tenant_layout_sharding_and_partial_domain_isolation() {
 }
 
 #[test]
-fn host_blob_roundtrip_multi_frame_per_seq() {
-    let specs = vec![
-        StateSpec::Paged {
-            name: "paged_state".to_owned(),
-            bytes_per_token: 256,
-            tokens_per_page: 16,
-        },
-        StateSpec::PerSeq {
-            name: "recurrent_state".to_owned(),
-            bytes_per_seq: 10_000,
-        },
-    ];
+fn probe_local_reports_dram_residency_without_data_movement() {
+    let specs = vec![StateSpec::Paged {
+        name: "paged_state".to_owned(),
+        bytes_per_token: 256,
+        tokens_per_page: 16,
+    }];
     let frame_size = recommended_frame_size(&specs).unwrap();
     assert_eq!(frame_size, 4096);
 
     let fp = layout_fingerprint(&specs, "unit-test-layout").unwrap();
     let ns = KeyNamespace::new("tenant-local", fp).unwrap();
-    let prompt_digest = prefix_hash(&[11, 22, 33, 44, 55, 66, 77, 88]);
-    let slot_keys = ns
-        .chunk_keys_for_per_seq_slot("recurrent_state", prompt_digest, 8, 10_000, frame_size)
+    let k0 = ns.derive_full_page_key(prefix_hash(&[1, 2, 3, 4]), 0);
+    let k1 = ns.derive_full_page_key(prefix_hash(&[5, 6, 7, 8]), 1);
+
+    let mut cache = VeriCache::open(CacheConfig::single_arena(0, frame_size, 8)).unwrap();
+    assert_eq!(
+        probe_local(&cache, PAGED_ARENA, &[k0, k1]),
+        vec![None, None]
+    );
+
+    let _blk = cache
+        .put_host(
+            PAGED_ARENA,
+            k0,
+            &vec![0x5Au8; frame_size],
+            SealMode::InsertIfAbsent,
+        )
         .unwrap();
-    assert_eq!(slot_keys.len(), 3);
-
-    let slot_payload: Vec<u8> = (0..10_000usize)
-        .map(|i| ((i * 13 + 5) % 239) as u8)
-        .collect();
-
-    let cfg = StorageConfig::new(0, frame_size, 16);
-    VeriCache::<NoTransport, _, _, _, CpuOnlyRuntime>::with_runtime_session(
-        cfg,
-        Vec::new(),
-        DefaultPolicy::default(),
-        |cache| {
-            assert_eq!(probe_local(cache, &slot_keys), vec![None, None, None]);
-            assert_eq!(
-                publish_host_blob(cache, &slot_keys, &slot_payload).unwrap(),
-                3
-            );
-            assert_eq!(
-                probe_local(cache, &slot_keys),
-                vec![
-                    Some(HitLocation::LocalDram),
-                    Some(HitLocation::LocalDram),
-                    Some(HitLocation::LocalDram),
-                ]
-            );
-            let fetched = fetch_host_blob(cache, &slot_keys, 10_000)
-                .unwrap()
-                .expect("per-seq blob hit");
-            assert_eq!(fetched.bytes, slot_payload);
-            assert_eq!(fetched.hits.len(), 3);
-            Ok(())
-        },
-    )
-    .expect("CPU host blob roundtrip");
+    assert_eq!(
+        probe_local(&cache, PAGED_ARENA, &[k0, k1]),
+        vec![Some(TierKind::Dram), None]
+    );
+    cache.shutdown().unwrap();
 }

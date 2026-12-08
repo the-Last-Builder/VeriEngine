@@ -1,12 +1,12 @@
 use super::*;
-use timeline::{CudaTimeline, event_ring_valid};
+use timeline::{event_ring_valid, CudaTimeline};
 use transfer::cuda::CudaStream;
 
 verus! {
 
 broadcast use vstd::iset::group_iset_lemmas;
 
-impl<'a> CudaBackend<'a> {
+impl CudaBackend {
     pub open(crate) spec fn poll_footprint(&self) -> CoreFootprint {
         let puts = self.active_gpu_puts@;
         CoreFootprint::completion(
@@ -19,7 +19,8 @@ impl<'a> CudaBackend<'a> {
                 ISet::new(
                     |v: VersionId|
                         exists|i: int|
-                            0 <= i < puts.len() && (#[trigger] puts[i]).action.publishes_version(v),
+                            0 <= i < puts.len() && (
+                            #[trigger] puts[i]).action.publishes_new_version(v),
                 ),
             ),
         )
@@ -33,13 +34,13 @@ impl<'a> CudaBackend<'a> {
     ) -> bool {
         let puts = self.active_gpu_puts@;
         &&& fp.allowed_sources is Some
-        &&& self.put_frames_untouched(before, fp.touched_init_frames)
-        &&& self.put_frames_untouched(before, fp.written_init_frames)
+        &&& self.put_frames_untouched(before, fp.touched_in_flight_frames)
+        &&& self.put_frames_untouched(before, fp.written_in_flight_frames)
         &&& fp.versions.specific matches Some(versions) && (versions.is_empty() || forall|
             i: int,
             v: VersionId,
         |
-            0 <= i < puts.len() && (#[trigger] puts[i].action.publishes_version(v))
+            0 <= i < puts.len() && (#[trigger] puts[i].action.publishes_new_version(v))
                 ==> !versions.contains(v))
     }
 
@@ -57,30 +58,29 @@ impl<'a> CudaBackend<'a> {
     }
 }
 
-pub(super) proof fn lemma_cuda_poll_footprint_frames(backend: &CudaBackend<'_>, before: &CacheCore)
+pub(super) proof fn lemma_cuda_poll_footprint_frames(backend: &CudaBackend, before: &CacheCore)
     requires
         backend.well_formed(before),
     ensures
         forall|f: FrameId| #[trigger]
-            backend.poll_footprint().touched_init_frames.contains(f) ==> before.frames_spec().frame(
-                f,
-            ).token is Some,
+            backend.poll_footprint().touched_in_flight_frames.contains(f)
+                ==> before.frames_spec().frame(f).token is Some,
 {
     broadcast use vstd::iset::group_iset_lemmas;
 
     reveal(cuda_puts_valid);
     let puts = backend.active_gpu_puts@;
     assert forall|f: FrameId| #[trigger]
-        backend.poll_footprint().touched_init_frames.contains(f) implies before.frames_spec().frame(
-        f,
-    ).token is Some by {
+        backend.poll_footprint().touched_in_flight_frames.contains(
+            f,
+        ) implies before.frames_spec().frame(f).token is Some by {
         let i = choose|i: int| 0 <= i < puts.len() && (#[trigger] puts[i]).frame == f;
         assert(puts[i].valid(before, backend.timeline.timeline_id));
     }
 }
 
 pub(super) proof fn lemma_cuda_poll_keeps_scope(
-    initial: &CudaBackend<'_>,
+    initial: &CudaBackend,
     prior: Seq<PendingGpuWrite>,
     remaining: Seq<PendingGpuWrite>,
     removed: PendingGpuWrite,
@@ -101,9 +101,9 @@ pub(super) proof fn lemma_cuda_poll_keeps_scope(
     ensures
         forall|i: int|
             0 <= i < remaining.len() ==> initial.active_gpu_puts@.contains(#[trigger] remaining[i]),
-        initial.poll_footprint().touched_init_frames.contains(removed.frame),
+        initial.poll_footprint().touched_in_flight_frames.contains(removed.frame),
         forall|v: VersionId| #[trigger]
-            removed.action.publishes_version(v)
+            removed.action.publishes_new_version(v)
                 ==> initial.poll_footprint().versions.specific.unwrap().contains(v),
 {
     broadcast use vstd::iset::group_iset_lemmas;
@@ -123,10 +123,10 @@ pub(super) proof fn lemma_cuda_poll_keeps_scope(
         assert(prior[j] == remaining[i]);
     }
     assert forall|v: VersionId| #[trigger]
-        removed.action.publishes_version(
+        removed.action.publishes_new_version(
             v,
         ) implies initial.poll_footprint().versions.specific.unwrap().contains(v) by {
-        assert(puts[original_idx].action.publishes_version(v));
+        assert(puts[original_idx].action.publishes_new_version(v));
     }
 }
 
@@ -146,8 +146,10 @@ pub(super) proof fn lemma_cuda_retired_version(
             version,
             proof@.certificate.bytes,
         )),
+        entry.action matches PendingGpuAction::Publish { version, only_if_current: true, .. }
+            ==> before.frames_spec().versions_spec()@.contains_key(version),
         forall|v: VersionId| #[trigger]
-            entry.action.publishes_version(v) ==> fp.versions.allows(before, v),
+            entry.action.publishes_new_version(v) ==> fp.versions.allows(before, v),
     ensures
         forall|v: VersionId| #[trigger]
             after.frames_spec().versions_spec()@.contains_key(v)
@@ -166,13 +168,14 @@ pub(super) proof fn lemma_cuda_retired_version(
         before,
         v,
     ) by {
-        if let PendingGpuAction::Publish { version, proof, .. } = entry.action {
+        if let PendingGpuAction::Publish { version, proof, only_if_current, .. } = entry.action {
             assert(before.spec_spec()@.versions.insert(
                 version,
                 proof@.certificate.bytes,
             ).contains_key(v));
             assert(v == version);
-            assert(entry.action.publishes_version(v));
+            assert(!only_if_current);
+            assert(entry.action.publishes_new_version(v));
         }
     }
 }
@@ -190,13 +193,11 @@ proof fn lemma_core_transition_cuda_put_facts(
         core_transition(before, after, fp),
         !fp.touched_timelines.contains(tl),
         p.valid(before, tl),
-        !fp.touched_init_frames.contains(p.frame),
-        !fp.written_init_frames.contains(p.frame),
+        !fp.touched_in_flight_frames.contains(p.frame),
+        !fp.written_in_flight_frames.contains(p.frame),
         fp.allowed_sources is Some,
-        p.action matches PendingGpuAction::Publish { version, .. } ==> !fp.versions.allows(
-            before,
-            version,
-        ),
+        p.action matches PendingGpuAction::Publish { version, only_if_current: false, .. }
+            ==> !fp.versions.allows(before, version),
     ensures
         after.node_id_spec() == before.node_id_spec(),
         after.instance_id() == before.instance_id(),
@@ -251,7 +252,7 @@ proof fn lemma_core_transition_cuda_put_facts(
             ) implies !after.ledger_spec()@.submitted.map()[e].access.writes.contains(
             p.slot@.loc,
         ) by {
-            assert(before.frames_spec().meta(p.frame).state == STATE_INITIALIZING);
+            assert(before.frames_spec().meta(p.frame).state == STATE_SEALING);
             assert(before.frames_spec().frame(p.frame).slot.loc == p.slot@.loc);
         }
     }
@@ -460,13 +461,11 @@ proof fn lemma_core_transition_preserves_one_cuda_put(
         core_transition(before, after, fp),
         !fp.touched_timelines.contains(tl),
         p.valid(before, tl),
-        !fp.touched_init_frames.contains(p.frame),
-        !fp.written_init_frames.contains(p.frame),
+        !fp.touched_in_flight_frames.contains(p.frame),
+        !fp.written_in_flight_frames.contains(p.frame),
         fp.allowed_sources is Some,
-        p.action matches PendingGpuAction::Publish { version, .. } ==> !fp.versions.allows(
-            before,
-            version,
-        ),
+        p.action matches PendingGpuAction::Publish { version, only_if_current: false, .. }
+            ==> !fp.versions.allows(before, version),
     ensures
         p.valid(after, tl),
 {
@@ -476,16 +475,10 @@ proof fn lemma_core_transition_preserves_one_cuda_put(
     hide(TimelineTable::ticket_covers);
     lemma_core_transition_cuda_put_facts(before, after, fp, tl, p);
     let s = p.ticket.sequence();
-    let tok = before.frames_spec().frame(p.frame).token.unwrap();
-    lemma_iset_subset_trans_local(
-        slot_frontier(tok).readers,
-        before.citations(),
-        after.citations(),
-    );
     assert(after.timelines_spec().issued(tl, s));
     match p.action {
         PendingGpuAction::Abort => {
-            if let Some(w) = slot_frontier(tok).last_writer {
+            if let Some(w) = before.frames_spec().frame(p.frame).frontier().last_writer {
                 if !before.citations().contains(w) {
                     lemma_core_transition_abort_ticket_covers(before, after, fp, tl, p.ticket, w);
                 }
@@ -512,11 +505,11 @@ proof fn lemma_core_transition_preserves_one_cuda_put(
     }
 }
 
-pub(crate) proof fn lemma_core_transition_preserves_cuda<'a>(
+pub(crate) proof fn lemma_core_transition_preserves_cuda(
     before: &CacheCore,
     after: &CacheCore,
     fp: CoreFootprint,
-    cuda: &CudaBackend<'a>,
+    cuda: &CudaBackend,
 )
     requires
         before.well_formed(),
@@ -567,10 +560,10 @@ pub(crate) proof fn lemma_core_transition_preserves_cuda<'a>(
     #[trigger] cuda.active_gpu_puts@[i]).valid(after, tl) by {
         let p = cuda.active_gpu_puts@[i];
         assert(p.valid(before, tl));
-        assert(!fp.touched_init_frames.contains(p.frame));
-        assert(!fp.written_init_frames.contains(p.frame));
-        if let PendingGpuAction::Publish { version, .. } = p.action {
-            assert((cuda.active_gpu_puts@[i]).action.publishes_version(version));
+        assert(!fp.touched_in_flight_frames.contains(p.frame));
+        assert(!fp.written_in_flight_frames.contains(p.frame));
+        if let PendingGpuAction::Publish { version, only_if_current: false, .. } = p.action {
+            assert((cuda.active_gpu_puts@[i]).action.publishes_new_version(version));
             assert(!fp.versions.specific.unwrap().contains(version));
             assert(!fp.versions.allows(before, version));
         }
@@ -608,11 +601,11 @@ pub proof fn lemma_core_transition_preserves_caller_stream(
     );
 }
 
-pub(crate) proof fn lemma_core_transition_preserves_idle_cuda<'a>(
+pub(crate) proof fn lemma_core_transition_preserves_idle_cuda(
     before: &CacheCore,
     after: &CacheCore,
     fp: CoreFootprint,
-    cuda: &CudaBackend<'a>,
+    cuda: &CudaBackend,
 )
     requires
         before.well_formed(),
@@ -739,11 +732,11 @@ pub(crate) proof fn lemma_prove_cuda_puts_dest_preserved(
         cuda_puts_valid(puts, before, tl),
         n <= puts.len(),
         forall|f: FrameId|
-            f.0 < before.frames_spec().metas_spec().len() && (#[trigger] before.frames_spec().meta(
-                f,
-            )).state == STATE_INITIALIZING ==> old(ghosts).contains_key(f.0 as nat) && old(
-                ghosts,
-            )[f.0 as nat] == before.frames_spec().frame(f),
+            f.0 < before.frames_spec().metas_spec().len() && FrameTable::is_in_flight_state(
+                (#[trigger] before.frames_spec().meta(f)).state,
+            ) && before.frames_spec().frame(f).token is Some ==> old(ghosts).contains_key(
+                f.0 as nat,
+            ) && old(ghosts)[f.0 as nat] == before.frames_spec().frame(f),
     ensures
         *final(ghosts) == *old(ghosts),
         forall|i: int|
@@ -807,7 +800,7 @@ pub(crate) proof fn lemma_prove_cuda_puts_dest_preserved(
                 assert(before.ledger_spec()@.knows.set().contains((before.node(), e)));
             }
         }
-        assert(before.frames_spec().meta(p.frame).state == STATE_INITIALIZING);
+        assert(before.frames_spec().meta(p.frame).state == STATE_SEALING);
         assert(ghosts.contains_key(p.frame.0 as nat));
         assert(ghosts[p.frame.0 as nat] == before.frames_spec().frame(p.frame));
         if exists|e: TransferEvent|
@@ -823,6 +816,9 @@ pub(crate) proof fn lemma_prove_cuda_puts_dest_preserved(
             assert(after_ledger.submitted.map()[w] == before.ledger_spec()@.submitted.map()[w]);
             let ghost prev_ghosts = *ghosts;
             let tracked mut fg = ghosts.tracked_remove(p.frame.0 as nat);
+            assert(before.frames_spec().valid_frame(p.frame, before.kernel_view())) by {
+                reveal(CacheCore::well_formed);
+            }
             let tracked mut tok_opt: Option<SlotToken> = None;
             vstd::modes::tracked_swap(&mut fg.token, &mut tok_opt);
             let tracked mut tok = tok_opt.tracked_unwrap();
@@ -855,7 +851,9 @@ proof fn prove_cuda_puts_valid_after_import(
         core_transition(before, after, fp),
         tl < before.timelines_spec().count_spec(),
         !fp.touched_timelines.contains(tl),
-        fp.touched_init_frames.is_empty(),
+        forall|f: FrameId| #[trigger]
+            fp.touched_in_flight_frames.contains(f) && f.0 < before.frames_spec().metas_spec().len()
+                ==> before.frames_spec().frame(f).token is None,
         cuda_puts_valid(puts, before, tl),
         cuda_puts_bindings_covered(puts, *pending_bindings),
         n <= puts.len(),
@@ -896,7 +894,7 @@ proof fn prove_cuda_puts_valid_after_import(
     reveal(FrameTable::same_layout);
     lemma_core_wf_facts(before);
     lemma_core_wf_facts(after);
-    assert(before.frames_spec().meta(p.frame).state == STATE_INITIALIZING);
+    assert(before.frames_spec().meta(p.frame).state == STATE_SEALING);
     assert(after.frames_spec().meta(p.frame) == before.frames_spec().meta(p.frame));
     assert(after.frames_spec().frame(p.frame) == before.frames_spec().frame(p.frame));
     assert(after.timelines_spec().next_seq_spec()[tl as int]
@@ -912,15 +910,9 @@ proof fn prove_cuda_puts_valid_after_import(
             assert(before.ledger_spec()@.knows.set().contains((before.node(), e)));
         }
     }
-    let tok_spec = before.frames_spec().frame(p.frame).token.unwrap();
-    lemma_iset_subset_trans_local(
-        slot_frontier(tok_spec).readers,
-        before.citations(),
-        after.citations(),
-    );
     match p.action {
         PendingGpuAction::Abort => {
-            if let Some(w) = slot_frontier(tok_spec).last_writer {
+            if let Some(w) = before.frames_spec().frame(p.frame).frontier().last_writer {
                 if !before.citations().contains(w) {
                     reveal(TimelineTable::ticket_covers);
                     let q = choose|q: u64|
@@ -988,13 +980,13 @@ proof fn prove_cuda_puts_valid_after_import(
 }
 
 /// Reestablish the CUDA invariants after a step that can import external events.
-pub(crate) proof fn lemma_core_transition_preserves_cuda_after_import<'a>(
+pub(crate) proof fn lemma_core_transition_preserves_cuda_after_import(
     before: &CacheCore,
     after: &CacheCore,
     tracked reg_opt: &Option<VersionRegistry>,
     tracked pending_bindings: &Map<VersionId, VersionBinding>,
     fp: CoreFootprint,
-    cuda: &CudaBackend<'a>,
+    cuda: &CudaBackend,
 )
     requires
         before.well_formed(),
@@ -1005,7 +997,9 @@ pub(crate) proof fn lemma_core_transition_preserves_cuda_after_import<'a>(
         cuda.well_formed(before),
         cuda_puts_bindings_covered(cuda.active_gpu_puts@, *pending_bindings),
         !fp.touched_timelines.contains(cuda.timeline.timeline_id),
-        fp.touched_init_frames.is_empty(),
+        forall|f: FrameId| #[trigger]
+            fp.touched_in_flight_frames.contains(f) && f.0 < before.frames_spec().metas_spec().len()
+                ==> before.frames_spec().frame(f).token is None,
         source_fresh_for_ledger(cuda.timeline.stream.source(), after.ledger_spec()@),
         forall|i: int|
             0 <= i < cuda.active_gpu_puts@.len() && ((
@@ -1116,6 +1110,104 @@ pub(crate) proof fn lemma_core_transition_preserves_cuda_after_import<'a>(
         cuda.active_gpu_puts@.len(),
     );
     reveal(cuda_puts_valid);
+}
+
+/// Preserve `CudaBackend::well_formed` across a read-pin, lease-release, or
+/// read-ticket update on a parked frame `frame` (including when `frame` is
+/// itself in `cuda.active_gpu_puts`).
+pub(crate) proof fn lemma_preserve_cuda_after_read_pin(
+    before: &CacheCore,
+    after: &CacheCore,
+    cuda: &CudaBackend,
+    frame: FrameId,
+)
+    requires
+        before.well_formed(),
+        after.well_formed(),
+        cuda.well_formed(before),
+        after.node_id_spec() == before.node_id_spec(),
+        after.instance_id() == before.instance_id(),
+        after.tiers_spec() == before.tiers_spec(),
+        after.ledger_spec() == before.ledger_spec(),
+        after.timelines_spec() == before.timelines_spec() || after.timelines_spec().only_watermarks(
+            &before.timelines_spec(),
+        ),
+        after.next_version_seq_spec() == before.next_version_seq_spec(),
+        after.version_seq_limit_spec() == before.version_seq_limit_spec(),
+        after.frames_spec().same_directory(&before.frames_spec()),
+        after.frames_spec().preserves_in_flight(&before.frames_spec(), Some(frame)),
+        frame.0 < before.frames_spec().metas_spec().len() ==> {
+            &&& after.frames_spec().meta(frame).state == before.frames_spec().meta(frame).state
+            &&& after.frames_spec().meta(frame).queued() == before.frames_spec().meta(
+                frame,
+            ).queued()
+            &&& after.frames_spec().meta(frame).reserved() == before.frames_spec().meta(
+                frame,
+            ).reserved()
+            &&& after.frames_spec().meta(frame).token_checked_out() == before.frames_spec().meta(
+                frame,
+            ).token_checked_out()
+            &&& after.frames_spec().meta(frame).last_write_ticket == before.frames_spec().meta(
+                frame,
+            ).last_write_ticket
+            &&& after.frames_spec().frame(frame).tier == before.frames_spec().frame(frame).tier
+            &&& after.frames_spec().frame(frame).slot == before.frames_spec().frame(frame).slot
+            &&& after.frames_spec().frame(frame).bound_key == before.frames_spec().frame(
+                frame,
+            ).bound_key
+            &&& after.frames_spec().frame(frame).bound_version == before.frames_spec().frame(
+                frame,
+            ).bound_version
+            &&& (before.frames_spec().frame(frame).token is Some ==> (after.frames_spec().frame(
+                frame,
+            ).token is Some && after.frames_spec().frame(frame).frontier().last_writer
+                == before.frames_spec().frame(frame).frontier().last_writer))
+        },
+    ensures
+        cuda.well_formed(after),
+{
+    hide(CacheCore::well_formed);
+    hide(replica_valid);
+    hide(complete_receipts);
+    reveal(FrameTable::same_directory);
+    reveal(FrameTable::same_layout);
+    reveal(FrameTable::preserves_in_flight);
+    lemma_core_wf_facts(before);
+    lemma_core_wf_facts(after);
+    lemma_slab_bound_same_layout(
+        before,
+        after,
+        cuda.gpu_tier,
+        cuda.gpu_first_frame,
+        cuda.gpu_num_frames,
+        cuda.gpu_buffer.space(),
+    );
+    if let Some(ref h) = cuda.pinned_host {
+        lemma_slab_bound_same_layout(
+            before,
+            after,
+            h.tier,
+            h.first_frame,
+            h.num_frames,
+            h.reg.space(),
+        );
+    }
+    let tl = &cuda.timeline;
+    let t = tl.timeline_id;
+    assert(after.timelines_spec().count_spec() == before.timelines_spec().count_spec());
+    assert(after.timelines_spec().kinds_spec() == before.timelines_spec().kinds_spec());
+    assert(after.timelines_spec().next_seq_spec() == before.timelines_spec().next_seq_spec());
+    assert(after.timelines_spec().confirmed_seq_spec()
+        == before.timelines_spec().confirmed_seq_spec());
+    assert(after.timelines_spec().events_spec() == before.timelines_spec().events_spec());
+    reveal(event_ring_valid);
+    assert(tl.well_formed(&after.timelines_spec(), after.node(), &after.ledger_spec()@));
+    reveal(cuda_puts_valid);
+    assert forall|i: int| 0 <= i < cuda.active_gpu_puts@.len() implies (
+    #[trigger] cuda.active_gpu_puts@[i]).valid(after, t) by {
+        let p = cuda.active_gpu_puts@[i];
+        assert(p.valid(before, t));
+    }
 }
 
 } // verus!

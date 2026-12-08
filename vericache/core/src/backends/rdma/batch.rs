@@ -3,12 +3,35 @@ use super::poll::{lemma_rdma_core_after_submit, lemma_rdma_remove_range_peel};
 use super::*;
 use crate::timeline::DataOperation;
 #[cfg(verus_only)]
-use crate::timeline::{BITMAP_CAPACITY, window_matches};
+use crate::timeline::{window_matches, TimelineTable, BITMAP_CAPACITY};
 use transfer::rdma;
 
 verus! {
 
-impl<'a> RdmaBackend<'a> {
+#[verifier::opaque]
+pub(crate) open spec fn timeline_events_preserved(
+    before: &TimelineTable,
+    after: &TimelineTable,
+    t: TimelineId,
+) -> bool {
+    &&& after.count_spec() == before.count_spec()
+    &&& t < before.count_spec()
+    &&& after.next_seq_spec()[t as int] >= before.next_seq_spec()[t as int]
+    &&& forall|s: u64|
+        1 <= s < before.next_seq_spec()[t as int] ==> #[trigger] after.events_spec()@[(t, s)]
+            == before.events_spec()@[(t, s)]
+}
+
+pub(crate) proof fn lemma_timeline_events_preserved_refl(tl: &TimelineTable, t: TimelineId)
+    requires
+        t < tl.count_spec(),
+    ensures
+        timeline_events_preserved(tl, tl, t),
+{
+    reveal(timeline_events_preserved);
+}
+
+impl RdmaBackend {
     /// Preflight the next data WR ID before posting an RDMA read/write.
     pub(crate) fn next_data_id(&self, core: &CacheCore) -> (r: BackendResult<u64>)
         requires
@@ -69,24 +92,8 @@ impl<'a> RdmaBackend<'a> {
             old(self).cq.infos().instance_id() == old(core).instance_id(),
             old(self).window_pool.well_formed(),
             old(self).window_pool.node() == old(core).node(),
-            !(old(self).host_mr is Some && old(self).shared_host_mr is Some),
-            !(old(self).gpu_mr is Some && old(self).shared_gpu_mr is Some),
-            old(self).host_mr matches Some(ref s) ==> s.well_formed(
-                old(core),
-                old(self).window_pool.pd(),
-            ),
-            old(self).gpu_mr matches Some(ref s) ==> s.well_formed(
-                old(core),
-                old(self).window_pool.pd(),
-            ),
-            old(self).shared_host_mr matches Some(s) ==> s.well_formed_shared(
-                old(core),
-                old(self).window_pool.pd(),
-            ),
-            old(self).shared_gpu_mr matches Some(s) ==> s.well_formed_shared(
-                old(core),
-                old(self).window_pool.pd(),
-            ),
+            old(self).host_mrs_wf(old(core)),
+            old(self).gpu_mrs_wf(old(core)),
             rdma_leases_valid(
                 old(self).active_leases@,
                 &old(self).window_pool,
@@ -166,16 +173,20 @@ impl<'a> RdmaBackend<'a> {
             final(core).next_version_seq_spec() == old(core).next_version_seq_spec(),
             final(core).version_seq_limit_spec() == old(core).version_seq_limit_spec(),
             final(core).version_registry_spec() == old(core).version_registry_spec(),
+            final(core).timelines_spec().count_spec() == old(core).timelines_spec().count_spec(),
+            timeline_events_preserved(
+                &old(core).timelines_spec(),
+                &final(core).timelines_spec(),
+                old(self).timeline_id,
+            ),
             peer_core_step(old(core), final(core), old(self).timeline_id),
             final(self).timeline_id == old(self).timeline_id,
             final(self).peer_node == old(self).peer_node,
             final(self).qp == old(self).qp,
             final(self).cq == old(self).cq,
             final(self).window_pool == old(self).window_pool,
-            final(self).host_mr == old(self).host_mr,
-            final(self).gpu_mr == old(self).gpu_mr,
-            final(self).shared_host_mr == old(self).shared_host_mr,
-            final(self).shared_gpu_mr == old(self).shared_gpu_mr,
+            final(self).host_mrs == old(self).host_mrs,
+            final(self).gpu_mrs == old(self).gpu_mrs,
             final(self).active_leases == old(self).active_leases,
             final(self).next_control_wr_id == old(self).next_control_wr_id,
             final(self).completed_pulls == old(self).completed_pulls,
@@ -245,6 +256,7 @@ impl<'a> RdmaBackend<'a> {
             }
             proof {
                 lemma_peer_core_step_refl(core, t);
+                lemma_timeline_events_preserved_refl(&core.timelines_spec(), t);
             }
             return Vec::new();
         }
@@ -401,6 +413,19 @@ impl<'a> RdmaBackend<'a> {
                     }
                 }
                 lemma_rdma_core_after_submit(&step_core, core, t, ev, val);
+                assert forall|q: u64|
+                    before_core.timelines_spec().issued(
+                        t,
+                        q,
+                    ) implies #[trigger] core.timelines_spec().events_spec()@[(t, q)]
+                    == before_core.timelines_spec().events_spec()@[(t, q)] by {
+                    broadcast use vstd::map::group_map_lemmas;
+
+                    assert(q < base);
+                    assert(q != s);
+                    assert(step_core.timelines_spec().events_spec()@[(t, q)]
+                        == before_core.timelines_spec().events_spec()@[(t, q)]);
+                }
                 vstd::imap_lib::lemma_submap_of_trans(
                     before_core.ledger_spec()@.submitted.map(),
                     step_core.ledger_spec()@.submitted.map(),
@@ -442,11 +467,40 @@ impl<'a> RdmaBackend<'a> {
                 } by {
                     broadcast use {vstd::map::group_map_lemmas, vstd::imap::group_imap_lemmas};
 
+                    let q = (base + j) as u64;
                     if j < i {
                         assert(tickets[j] == prior_tickets[j]);
+                        assert(prior_tickets[j].timeline_id() == t);
+                        assert(q < s);
+                        assert(q != s);
+                        assert(step_core.timelines_spec().events_spec()@.contains_key((t, q)));
+                        assert(step_core.timelines_spec().events_spec()@[(t, q)]
+                            == items[j].submitted@.key());
                         assert(step_core.ledger_spec()@.submitted.dom().contains(
                             items[j].submitted@.key(),
                         ));
+                        assert(step_core.ledger_spec()@.submitted.map().contains_key(
+                            items[j].submitted@.key(),
+                        ));
+                        assert(step_core.ledger_spec()@.submitted.map()[items[j].submitted@.key()]
+                            == items[j].submitted@.value());
+                        assert(step_core.ledger_spec()@.submitted.map().submap_of(
+                            core.ledger_spec()@.submitted.map(),
+                        ));
+                        assert(core.ledger_spec()@.submitted.map().contains_key(
+                            items[j].submitted@.key(),
+                        ));
+                        assert(core.ledger_spec()@.submitted.map()[items[j].submitted@.key()]
+                            == items[j].submitted@.value());
+                    } else {
+                        assert(j == i);
+                        assert(q == s);
+                        assert(tickets[j] == ticket);
+                        assert(items[j] == item);
+                        assert(core.timelines_spec().events_spec()@.contains_key((t, q)));
+                        assert(core.timelines_spec().events_spec()@[(t, q)] == ev);
+                        assert(core.ledger_spec()@.submitted.dom().contains(ev));
+                        assert(core.ledger_spec()@.submitted.map()[ev] == val);
                     }
                 }
             }
@@ -487,15 +541,26 @@ impl<'a> RdmaBackend<'a> {
                 &before_core.ledger_spec()@,
                 &core.ledger_spec()@,
             );
-            lemma_rdma_all_slabs_same_directory(
-                &self.host_mr,
-                &self.gpu_mr,
-                self.shared_host_mr,
-                self.shared_gpu_mr,
+            lemma_rdma_slabs_same_directory(
+                self.host_mrs@,
+                self.gpu_mrs@,
                 &before_core,
                 core,
                 self.window_pool.pd(),
             );
+            assert(timeline_events_preserved(
+                &before_core.timelines_spec(),
+                &core.timelines_spec(),
+                t,
+            )) by {
+                reveal(timeline_events_preserved);
+                assert forall|q: u64|
+                    1 <= q
+                        < before_core.timelines_spec().next_seq_spec()[t as int] implies #[trigger] core.timelines_spec().events_spec()@[(
+                t, q)] == before_core.timelines_spec().events_spec()@[(t, q)] by {
+                    assert(before_core.timelines_spec().issued(t, q));
+                }
+            }
             assert forall|i: int| 0 <= i < n implies {
                 let item = #[trigger] items[i];
                 let event = item.submitted@.key();

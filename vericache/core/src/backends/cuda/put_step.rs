@@ -1,12 +1,12 @@
 use super::*;
 #[cfg(verus_only)]
-use foundation::tracked::{Frontier, closure_from};
+use foundation::tracked::{closure_from, Frontier};
 
 verus! {
 
 #[verifier::opaque]
-pub(super) open spec fn put_gpu_enqueue_ready<'a>(
-    b: &CudaBackend<'a>,
+pub(super) open spec fn put_gpu_enqueue_ready(
+    b: &CudaBackend,
     core: &CacheCore,
     before_core: &CacheCore,
     instance: &TransferInstance,
@@ -28,12 +28,17 @@ pub(super) open spec fn put_gpu_enqueue_ready<'a>(
     &&& core.timelines_spec() == before_core.timelines_spec()
     &&& core.ledger_spec() == before_core.ledger_spec()
     &&& core.frames_spec().same_directory(&before_core.frames_spec())
-    &&& core.frames_spec().preserves_initializing(&before_core.frames_spec(), None)
+    &&& core.frames_spec().preserves_in_flight(&before_core.frames_spec(), None)
     &&& handle.frame.0 < before_core.frames_spec().metas_spec().len()
-    &&& before_core.frames_spec().meta(handle.frame).state != STATE_INITIALIZING
+    &&& !FrameTable::is_in_flight_state(before_core.frames_spec().meta(handle.frame).state)
     &&& handle.frame.0 < core.frames_spec().metas_spec().len()
-    &&& core.frames_spec().meta(handle.frame).state == STATE_INITIALIZING
+    &&& core.frames_spec().meta(handle.frame).state == STATE_SEALING
     &&& !core.frames_spec().meta(handle.frame).queued()
+    &&& !core.frames_spec().meta(handle.frame).overflow()
+    &&& forall|j: int|
+        0 <= j < 4 ==> core.timelines_spec().retired(
+            #[trigger] core.frames_spec().meta(handle.frame).inline_read_tickets[j],
+        )
     &&& core.frames_spec().frame(handle.frame).token is None
     &&& core.frames_spec().frame(handle.frame).tier == handle.tier
     &&& core.frames_spec().frame(handle.frame).slot == handle.slot@
@@ -85,7 +90,7 @@ pub(super) open spec fn put_gpu_enqueue_ready<'a>(
         && h.reg.slot_ref((handle.frame.0 - h.first_frame.0) as nat) == handle.slot@))
 }
 
-impl<'a> CudaBackend<'a> {
+impl CudaBackend {
     /// Submit DMA for `put_gpu` + construct `PendingPutProof`, or cleanly abort
     /// the reserved initializing frame if DMA submission fails.
     pub(super) fn enqueue_or_abort_put_gpu(
@@ -130,12 +135,17 @@ impl<'a> CudaBackend<'a> {
                     &&& final(core).well_formed()
                     &&& final(self).well_formed(final(core))
                     &&& final(self).device == old(self).device
+                    &&& final(self).arena == old(self).arena
+                    &&& final(self).local_slot == old(self).local_slot
                     &&& final(self).gpu_tier == old(self).gpu_tier
                     &&& final(self).gpu_first_frame == old(self).gpu_first_frame
                     &&& final(self).gpu_num_frames == old(self).gpu_num_frames
                     &&& final(self).same_pinned_layout(old(self))
                     &&& final(self).active_gpu_puts == old(self).active_gpu_puts
                     &&& final(self).timeline.timeline_id == old(self).timeline.timeline_id
+                    &&& final(self).timeline.stream.source().source() == old(
+                        self,
+                    ).timeline.stream.source().source()
                     &&& final(core).node_id_spec() == old(core).node_id_spec()
                     &&& final(core).instance_id() == old(core).instance_id()
                     &&& final(core).tiers_spec() == old(core).tiers_spec()
@@ -185,7 +195,7 @@ impl<'a> CudaBackend<'a> {
         hide(replica_valid);
         hide(complete_receipts);
         hide(FrameTable::same_directory);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(CacheCore::disjoint_from_published);
         hide(TimelineTable::ticket_covers);
         hide(CudaBackend::well_formed);

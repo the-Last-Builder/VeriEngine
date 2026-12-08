@@ -589,7 +589,60 @@ pub proof fn lemma_core_wf_facts(core: &CacheCore)
             <= core.version_seq_limit_spec(),
         core.frames_spec().metas_spec().len() <= u32::MAX,
         core.active_leases_spec().len() <= u32::MAX,
+        core.catalog_spec().indexed(),
+        core.catalog_spec().num_tiers() == core.tiers_spec().len(),
+        core.catalog_spec().tier_slots_spec().len() == core.tiers_spec().len(),
+        forall|i: int|
+            0 <= i < core.tiers_spec().len() ==> (#[trigger] core.catalog_spec().tier_slot_spec(i))
+                == (core.tiers_spec()[i].arena, core.tiers_spec()[i].local_slot),
+        forall|f: FrameId|
+            f.0 < core.frames_spec().metas_spec().len() ==> (#[trigger] core.frames_spec().meta(
+                f,
+            )).token_checked_out() == (core.frames_spec().frame(f).token is None),
+        forall|f: FrameId|
+            f.0 < core.frames_spec().metas_spec().len() && (#[trigger] core.frames_spec().meta(
+                f,
+            )).reserved() ==> core.frames_spec().meta(f).state == STATE_EMPTY,
+        forall|s: int|
+            0 <= s < core.active_leases_spec().len()
+                ==> match #[trigger] core.active_leases_spec()[s] {
+                Some(l) => l.internal ==> !FrameTable::is_in_flight_state(
+                    core.frames_spec().meta(l.handle.frame_spec()).state,
+                ),
+                None => true,
+            },
 {
+    assert(core.catalog_spec().tier_slots_spec().len() == core.tiers_spec().len()) by {
+        core.catalog_spec().lemma_tier_slots_len();
+        assert(core.catalog_spec().num_tiers() == core.tiers_spec().len());
+    }
+    assert forall|f: FrameId| f.0 < core.frames_spec().metas_spec().len() implies (
+    #[trigger] core.frames_spec().meta(f)).token_checked_out() == (core.frames_spec().frame(
+        f,
+    ).token is None) by {
+        assert(core.frames_spec().valid_frame(f, core.kernel_view()));
+    }
+    assert forall|f: FrameId|
+        f.0 < core.frames_spec().metas_spec().len() && (#[trigger] core.frames_spec().meta(
+            f,
+        )).reserved() implies core.frames_spec().meta(f).state == STATE_EMPTY by {
+        assert(core.frames_spec().valid_frame(f, core.kernel_view()));
+    }
+    assert forall|s: int|
+        0 <= s
+            < core.active_leases_spec().len() implies match #[trigger] core.active_leases_spec()[s] {
+        Some(l) => l.internal ==> !FrameTable::is_in_flight_state(
+            core.frames_spec().meta(l.handle.frame_spec()).state,
+        ),
+        None => true,
+    } by {
+        if let Some(l) = core.active_leases_spec()[s] {
+            if l.internal {
+                let f = l.handle.frame_spec();
+                assert(core.frames_spec().valid_frame(f, core.kernel_view()));
+            }
+        }
+    }
 }
 
 /// Extract `FrameTable::separated` only where pairwise frame-slot distinctness is needed.
@@ -642,7 +695,7 @@ pub proof fn lemma_published_frame_slot_valid(core: &CacheCore, f: FrameId)
 }
 
 /// Extract `replica_valid` and version-byte agreement for a published frame
-/// without unfolding all of `CacheCore::well_formed()` in callers (M9).
+/// without unfolding all of `CacheCore::well_formed()` in callers.
 pub proof fn lemma_published_frame_replica_valid(core: &CacheCore, f: FrameId)
     requires
         core.well_formed(),
@@ -663,8 +716,8 @@ pub proof fn lemma_published_frame_replica_valid(core: &CacheCore, f: FrameId)
 {
 }
 
-/// Extract slot shape for an initializing frame without unfolding `CacheCore::well_formed()`.
-pub proof fn lemma_initializing_frame_slot_valid(core: &CacheCore, f: FrameId)
+/// Extract slot shape for a valid frame without unfolding `CacheCore::well_formed()`.
+pub proof fn lemma_in_flight_frame_slot_valid(core: &CacheCore, f: FrameId)
     requires
         core.well_formed(),
         f.0 < core.frames_spec().metas_spec().len(),
@@ -708,8 +761,8 @@ pub proof fn lemma_observed_event_in_citations(
     assert(after.submitted.dom() =~= before.submitted.dom().insert(ev));
 }
 
-/// Prove `write_access(slot).writes` is disjoint from published frames for an
-/// initializing frame `target`, without exposing `ISet` lemmas to the caller.
+/// Prove `write_access(slot).writes` is disjoint from published frames for a
+/// non-published frame `target`, without exposing `ISet` lemmas to the caller.
 pub proof fn lemma_write_disjoint_from_published(
     core: &CacheCore,
     target: FrameId,

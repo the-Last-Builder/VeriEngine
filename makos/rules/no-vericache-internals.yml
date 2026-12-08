@@ -5,17 +5,19 @@ message: "makos crates may depend only on vericache public facade exports; inter
 rule:
   any:
     - kind: use_declaration
-      regex: '\b(vericache_core|vericache_transfer|vericache_kernel|vericache_foundation|FrameId|Ticket|DistributedEngine|SlotLoc|HistoryToken|EventSourceToken|EventSourceKind|io_uring)\b'
+      regex: '\b(vericache_core|vericache_transfer|vericache_kernel|vericache_foundation|CacheEngine|LocalEngine|DistributedEngine|FrameId|Ticket|SlotLoc|HistoryToken|EventSourceToken|EventSourceKind|io_uring)\b'
     - kind: use_declaration
       regex: '(?s)(^|\s|::)transfer(::|;|\s+as\b)'
+    - kind: use_declaration
+      regex: '(?s)\bvericache::internals\b'
     - kind: extern_crate_declaration
       regex: '\b(vericache_core|vericache_transfer|vericache_kernel|vericache_foundation|transfer)\b'
     - kind: scoped_identifier
-      regex: '(^|::)(vericache_core|vericache_transfer|vericache_kernel|vericache_foundation|transfer)::'
+      regex: '(^|::)(vericache_core|vericache_transfer|vericache_kernel|vericache_foundation|transfer|vericache::internals)::'
     - kind: type_identifier
-      regex: '^(FrameId|Ticket|DistributedEngine|SlotLoc|HistoryToken|EventSourceToken|EventSourceKind)$'
+      regex: '^(CacheEngine|LocalEngine|DistributedEngine|FrameId|Ticket|SlotLoc|HistoryToken|EventSourceToken|EventSourceKind)$'
     - kind: identifier
-      regex: '^(FrameId|Ticket|DistributedEngine|SlotLoc|HistoryToken|EventSourceToken|EventSourceKind|io_uring)$'
+      regex: '^(CacheEngine|LocalEngine|DistributedEngine|FrameId|Ticket|SlotLoc|HistoryToken|EventSourceToken|EventSourceKind|io_uring)$'
     - kind: field_identifier
       regex: '^ticket$'
     - kind: shorthand_field_identifier

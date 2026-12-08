@@ -16,7 +16,8 @@ use makos_cuda::{
     SafetensorsDir, StatePoolCapacity, scan_peer_sass_forbidden, sha256_hex, write_safetensors,
 };
 use makos_pool::{
-    CopyPlan, KeyNamespace, Pool, PoolConfig, PrefixHasher, StateSpec, layout_fingerprint,
+    CopyPlan, KeyNamespace, PAGED_ARENA, Pool, PoolConfig, PrefixHasher, StateSpec, TierKind,
+    layout_fingerprint,
 };
 use makos_step::{
     BatchRole, BufferDecl, BufferKind, CallArg, CallDecl, DType, ErrorCategory, ExternOp,
@@ -25,7 +26,7 @@ use makos_step::{
     ScalarExpr, ShardAxis, StateDecl, StateKind, StepBuilder, SwizzleMode, TensorMapBase,
     TensorMapDecl, WeightBind, WeightShard, WhenRange,
 };
-use vericache::HitLocation;
+use vericache::{SealMode, TransferOpts};
 
 const TEST_KERNELS_CU: &str = r#"
 #include <stdint.h>
@@ -1269,9 +1270,7 @@ fn vmm_copy_plan_and_device_tensors_in_place_weight_refresh() {
 
     let plan = CopyPlan {
         page_copies: vec![(1, 3)],
-        slot_copy: None,
-        zero_slots: vec![],
-        wait_events: vec![],
+        ..CopyPlan::default()
     };
     eng.resident().apply_copy_plan(&plan).unwrap();
     let p1 = eng
@@ -2463,7 +2462,7 @@ extern "C" __global__ void fill_big_page_u32(
     let expected_second = if use_sm90 { 16.0 + 128.0 } else { 16.0 + 5.0 };
     assert!((f32::from_le_bytes(y_bytes) - expected_second).abs() < 1e-6);
 
-    // External-VMM 1:1 VeriCache PageLedger roundtrip (8192-byte frame -> GPU VRAM -> Host DRAM cascade -> GPU VRAM)!
+    // External-VMM 1:1 VeriCache roundtrip (8192-byte frame -> GPU VRAM -> Host DRAM cascade -> GPU VRAM)!
     let orig_page0 = eng
         .resident()
         .state("big_kv")
@@ -2488,8 +2487,11 @@ extern "C" __global__ void fill_big_page_u32(
             let s0 = session
                 .register_engine_compute_stream(&eng)
                 .expect("register compute stream");
-            let res = session.ledger().reserve_page().expect("reserve GPU page");
-            let src_pid = res.page_id();
+            let res = session
+                .cache_mut()
+                .alloc_mut(PAGED_ARENA, TierKind::Gpu)
+                .expect("alloc GPU page");
+            let src_pid = res.slot_index();
             if src_pid != 0 {
                 let copy = CopyPlan {
                     page_copies: vec![(0, src_pid)],
@@ -2498,59 +2500,70 @@ extern "C" __global__ void fill_big_page_u32(
                 eng.apply_copy_plan_async(&copy)?;
             }
             let outcome = session
-                .ledger()
-                .seal_reserved(res, key0, Some(s0))
-                .expect("seal external GPU page");
-            assert!(!outcome.superseded_existing);
+                .cache_mut()
+                .freeze_async(res, key0, s0, SealMode::InsertIfAbsent)
+                .map_err(|(e, _)| e)
+                .expect("freeze external GPU page");
+            assert!(!outcome.deduplicated);
             let mut published = false;
             for _ in 0..10_000 {
-                let _ = session.ledger().poll_and_reap().expect("poll_and_reap");
-                if outcome.lease.is_published() {
+                let _ = session.poll().expect("poll");
+                if outcome.block.is_published() {
                     published = true;
                     break;
                 }
                 std::thread::yield_now();
             }
-            assert!(published, "sealed GPU page must transition to Published");
+            assert!(published, "frozen GPU page must transition to Published");
 
-            // Safety interlock: evict + wipe must refuse while a lease is still pinned.
+            // Safety interlock: evict + wipe must refuse while a BlockRef is still pinned.
             let pinned_err = session
-                .evict_all_cold_pages_and_wipe_vmm(&[0, 1, 2, 3], None, &[])
-                .expect_err("pinned lease must block VMM wipe");
+                .evict_all_cold_pages_and_wipe_vmm(&[0, 1, 2, 3], &[])
+                .expect_err("pinned BlockRef must block VMM wipe");
             assert_eq!(pinned_err.category, ErrorCategory::CudaDriver);
 
             drop(outcome);
-            let _ = session
-                .ledger()
-                .poll_and_reap()
-                .expect("reap dropped lease");
+            let _ = session.poll().expect("reap dropped BlockRef");
 
             // Evict GPU VRAM -> cascade demotes page into Host DRAM, then zero all VMM pages.
             let evicted = session
-                .evict_all_cold_pages_and_wipe_vmm(&[0, 1, 2, 3], None, &[])
+                .evict_all_cold_pages_and_wipe_vmm(&[0, 1, 2, 3], &[])
                 .expect("evict cold GPU frames and wipe VMM");
             assert!(evicted >= 1);
             assert_eq!(
-                session.probe_local(&[key0]),
-                vec![Some(HitLocation::LocalDram)]
+                session.probe_local(PAGED_ARENA, &[key0]),
+                vec![Some(TierKind::Dram)]
             );
 
             // Promote from Host DRAM back into external VMM GPU pool and verify SHA-256 parity.
             let promoted = session
-                .ledger()
-                .promote_to_hot(key0, Some(s0))
-                .expect("promote_to_hot")
-                .expect("Host DRAM hit");
+                .cache_mut()
+                .copy_to_tier_async(
+                    PAGED_ARENA,
+                    key0,
+                    TierKind::Dram,
+                    TierKind::Gpu,
+                    &TransferOpts::on_stream(s0),
+                )
+                .expect("promote Dram -> Gpu");
+            for _ in 0..10_000 {
+                let _ = session.poll().expect("poll H2D");
+                if promoted.block.is_published() {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            assert!(promoted.block.is_published());
             let hydrated_bytes = resident
                 .state("big_kv")
                 .unwrap()
-                .read_page_to_host(promoted.page_id())?;
+                .read_page_to_host(promoted.block.slot_index())?;
             assert_eq!(sha256_hex(&hydrated_bytes), orig_sha);
             drop(promoted);
-            let _ = session.ledger().poll_and_reap().expect("cleanup reap");
+            let _ = session.poll().expect("cleanup reap");
             Ok(())
         })
-        .expect("external-VMM PageLedger cascade roundtrip");
+        .expect("external-VMM VeriCache cascade roundtrip");
 
     // 2. End-to-end `Engine::load` rejecting a real `nvcc`-compiled `multimem.ld_reduce`
     //    (`LDGMC`) peer kernel via `cuobjdump -sass` on sm_90+ GPUs!
@@ -3451,9 +3464,7 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
     // Non-blocking bidirectional stream fence CopyPlan clones BOTH planes from page 0 -> page 1!
     let plan = CopyPlan {
         page_copies: vec![(0, 1)],
-        slot_copy: None,
-        zero_slots: vec![],
-        wait_events: vec![],
+        ..CopyPlan::default()
     };
     eng.apply_copy_plan_async(&plan).unwrap();
     eng.synchronize_compute().unwrap();
@@ -3483,7 +3494,7 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
             let s0 = session
                 .register_engine_compute_stream(&eng)
                 .expect("register compute stream");
-            let (mut lease, _) = pool.lease(session.ledger(), 4).expect("lease 1 page");
+            let (mut lease, _) = pool.lease(session.cache_mut(), 4).expect("lease 1 page");
             let pid = lease.page_table()[0];
             if pid != 0 {
                 eng.apply_copy_plan_async(&CopyPlan {
@@ -3493,10 +3504,10 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
             }
             lease.advance_filled_tokens(&[10, 20, 30, 40]).unwrap();
             let ckpt = pool
-                .retire(session.ledger(), lease, 4, Some(s0))
+                .retire(session.cache_mut(), lease, 4, Some(s0))
                 .expect("retire merged page");
             for _ in 0..10_000 {
-                let _ = pool.poll(session.ledger()).expect("poll");
+                let _ = pool.poll(session.cache_mut()).expect("poll");
                 if ckpt.is_published() {
                     break;
                 }
@@ -3504,20 +3515,22 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
             }
             assert!(ckpt.is_published());
             drop(ckpt);
-            let _ = pool.poll(session.ledger()).expect("reap lease");
+            let _ = pool.poll(session.cache_mut()).expect("reap lease");
             assert!(
                 session
-                    .evict_all_cold_pages_and_wipe_vmm(&[0, 1, 2, 3], None, &[])
+                    .evict_all_cold_pages_and_wipe_vmm(&[0, 1, 2, 3], &[])
                     .expect("demote GPU -> DRAM and wipe VMM")
                     >= 1
             );
 
             let hyd = pool
-                .hydrate_from_ledger(session.ledger(), None, &[10, 20, 30, 40], 4, 4, Some(s0))
+                .hydrate_from_cache(session.cache_mut(), None, &[10, 20, 30, 40], 4, 4, Some(s0))
                 .expect("hydrate merged page from Host DRAM");
             assert_eq!(hyd.hydrated_tokens, 4);
-            assert_eq!(hyd.ledger_hit_pages, 1);
-            assert_eq!(hyd.hit_locations, vec![Some(HitLocation::LocalDram)]);
+            assert_eq!(hyd.cache_hit_pages, 1);
+            assert_eq!(hyd.hit_tiers, vec![Some(TierKind::Dram)]);
+            eng.apply_copy_plan_async(&hyd.copy_plan)?;
+            eng.synchronize_compute()?;
             let restored_pid = hyd.lease.page_table()[0];
             let paged_after = resident.paged_pool().unwrap();
             assert_eq!(
@@ -3533,18 +3546,144 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
                 expected_b
             );
             drop(hyd);
-            let _ = pool.poll(session.ledger()).expect("cleanup");
+            let _ = pool.poll(session.cache_mut()).expect("cleanup");
             Ok(())
         })
-        .expect("merged-frame PageLedger roundtrip");
+        .expect("merged-frame VeriCache roundtrip");
 
     // Guard must release after the first session closes so a subsequent session succeeds.
+    // Also stress tight `dram_frames = 1` + full `nvme_frames = 2` + pinned/draining GPU blocks:
+    // `prepare_gpu_capacity` and `evict_all_cold_pages_and_wipe_vmm` must NOT spin for 100k iters
+    // or needlessly evict DRAM when all GPU blocks are pinned, and `dram_frames = 1` NVMe staging
+    // must hydrate cleanly.
+    let nvme_dir = dir.join("tight_nvme");
+    fs::create_dir_all(&nvme_dir).expect("create tight nvme dir");
     resident
-        .with_cache_session(ResidentCacheConfig::new(2), |session| {
-            assert_eq!(session.ledger().total_pages(), 4);
-            Ok(())
-        })
-        .expect("sequential cache session after release");
+        .with_cache_session(
+            ResidentCacheConfig::new(1).with_nvme(&nvme_dir, 2),
+            |session| {
+                let s0 = session
+                    .register_engine_compute_stream(&eng)
+                    .expect("register compute stream");
+                assert_eq!(
+                    session
+                        .cache()
+                        .tier_stats(PAGED_ARENA, TierKind::Gpu)
+                        .unwrap()
+                        .total_blocks,
+                    4
+                );
+
+                let frame_bytes = session.frame_size();
+                // Seed DRAM (1) + NVMe (2) with 3 keys, then verify pinned GPU blocks never spin
+                // or evict innocent DRAM blocks.
+                for tag in 1..=3u8 {
+                    let k = makos_pool::ObjectKey([tag as u64; 4]);
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    let blk = loop {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "tight dram=1 nvme=2 put_host timed out for key {tag}"
+                        );
+                        match session.managed_mut().put_host(
+                            PAGED_ARENA,
+                            k,
+                            &vec![tag; frame_bytes],
+                        ) {
+                            Ok(out) => break out,
+                            Err(e) if e.is_tier_full() => {
+                                let _ = session.poll()?;
+                                std::thread::yield_now();
+                            }
+                            Err(e) => panic!("put_host failed: {e}"),
+                        }
+                    };
+                    drop(blk);
+                    let _ = session.poll()?;
+                }
+                let dram_before = session
+                    .cache()
+                    .tier_stats(PAGED_ARENA, TierKind::Dram)
+                    .unwrap()
+                    .published_blocks;
+                assert_eq!(dram_before, 1);
+
+                // Pin all 4 GPU pages (and unlink 1 while pinned so `draining_blocks == 1`).
+                let mut pinned = Vec::new();
+                for tag in 10..14u8 {
+                    let g = session
+                        .cache_mut()
+                        .alloc_mut(PAGED_ARENA, TierKind::Gpu)
+                        .expect("alloc gpu page");
+                    let frozen = session
+                        .cache_mut()
+                        .freeze_async(
+                            g,
+                            makos_pool::ObjectKey([tag as u64; 4]),
+                            s0,
+                            SealMode::InsertIfAbsent,
+                        )
+                        .expect("freeze_async gpu page");
+                    pinned.push(frozen.block);
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while pinned.iter().any(|b| !b.is_published()) {
+                    assert!(std::time::Instant::now() < deadline);
+                    let _ = session.poll()?;
+                    std::thread::yield_now();
+                }
+                let _ = session.cache_mut().evict(
+                    PAGED_ARENA,
+                    makos_pool::ObjectKey([10u64; 4]),
+                    TierKind::Gpu,
+                    vericache::EvictMode::Unlink,
+                );
+
+                // Must return quickly (< 500ms, zero 100k-iter spin) AND leave DRAM intact!
+                let t0 = std::time::Instant::now();
+                session.prepare_gpu_capacity(4, 0)?;
+                assert!(
+                    t0.elapsed() < std::time::Duration::from_millis(500),
+                    "prepare_gpu_capacity spun on pinned/draining GPU blocks: {:?}",
+                    t0.elapsed()
+                );
+                assert_eq!(
+                    session
+                        .cache()
+                        .tier_stats(PAGED_ARENA, TierKind::Dram)
+                        .unwrap()
+                        .published_blocks,
+                    1,
+                    "prepare_gpu_capacity must not spill DRAM when all GPU victims are pinned"
+                );
+                let t1 = std::time::Instant::now();
+                let wipe_err = session
+                    .evict_all_cold_pages_and_wipe_vmm(&[0, 1, 2, 3], &[])
+                    .expect_err("pinned GPU pages must fail safety interlock");
+                assert_eq!(wipe_err.category, ErrorCategory::CudaDriver);
+                assert!(
+                    t1.elapsed() < std::time::Duration::from_millis(500),
+                    "evict_all_cold_pages_and_wipe_vmm spun on pinned/draining GPU blocks: {:?}",
+                    t1.elapsed()
+                );
+
+                // Drop GPU pins, ensure_nvme_staging_slot under `dram_frames == 1` frees the 1 DRAM slot!
+                drop(pinned);
+                let _ = session.poll()?;
+                session.ensure_nvme_staging_slot(PAGED_ARENA)?;
+                assert_eq!(
+                    session
+                        .cache()
+                        .tier_stats(PAGED_ARENA, TierKind::Dram)
+                        .unwrap()
+                        .free_blocks,
+                    1,
+                    "ensure_nvme_staging_slot must free 1 staging slot even when dram_frames == 1"
+                );
+                Ok(())
+            },
+        )
+        .expect("sequential tight-dram/pinned-draining stress session");
 
     let _ = fs::remove_dir_all(&dir);
 }

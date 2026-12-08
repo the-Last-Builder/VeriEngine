@@ -18,8 +18,8 @@ use vericache_core::backends::host::HostBackend;
 use vericache_core::backends::rdma::peer::{FetchOutcome, ServeOutcome};
 use vericache_core::backends::rdma::protocol::ControlPayload;
 use vericache_core::backends::rdma::pull::PullTarget;
-use vericache_core::engine::{DistributedEngine, DistributedEvent};
-use vericache_core::spec::{BACKEND_RDMA, CoreError, FrameId, ObjectKey, TierId};
+use vericache_core::engine::{CacheEngine, DistributedEvent};
+use vericache_core::spec::{ArenaId, BACKEND_RDMA, CoreError, FrameId, ObjectKey, TierId};
 #[cfg_attr(not(verus_only), allow(unused_imports))]
 use vstd::prelude::{Tracked, verus};
 
@@ -146,7 +146,7 @@ verus! {
 
 fn ensure_donor_resident(
     caps: &ShardCapabilityBundle,
-    engine: &mut DistributedEngine<'_, TcpTransport>,
+    engine: &mut CacheEngine<TcpTransport>,
     host_tier: TierId,
     lru: &mut LruPolicy<ObjectKey, FrameId>,
     buf: &mut [u8],
@@ -204,11 +204,11 @@ fn run_donor_inner(
         &device,
         &pd,
         transport,
-        &host,
+        host,
         None,
         core,
     );
-    let host_tier = engine.host_tier();
+    let host_tier = engine.host_tier().unwrap();
     let mut lru: LruPolicy<ObjectKey, FrameId> = LruPolicy::new(donor_cap);
     let mut buf = vec![0u8; frame_size];
     let mut version_counter: u64 = 1;
@@ -231,7 +231,7 @@ fn run_donor_inner(
             .poll_peer_event_from(0, Tracked(caps.instance.borrow()))
             .expect("donor poll FetchRequest")
         {
-            DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key: k }) => {
+            DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key: k, .. }) => {
                 assert!(k == key);
                 request_id
             },
@@ -310,7 +310,7 @@ fn run_donor_inner(
                 .poll_peer_event_from(0, Tracked(caps.instance.borrow()))
                 .expect("donor poll retry FetchRequest")
             {
-                DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key: k }) => {
+                DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key: k, .. }) => {
                     assert!(k == key);
                     request_id
                 },
@@ -396,11 +396,11 @@ fn run_initiator_inner(
         &device,
         &pd,
         transport,
-        &host,
+        host,
         None,
         core,
     );
-    let host_tier = engine.host_tier();
+    let host_tier = engine.host_tier().unwrap();
 
     let mut read_buf = vec![0u8; frame_size];
     let mut op_hist = LatencyHist::new();
@@ -425,7 +425,7 @@ fn run_initiator_inner(
             revoke_count += 1;
             total_wire_attempts += 1;
             let _req_id = engine
-                .send_fetch_request_to(0, key, Tracked(caps.instance.borrow()))
+                .send_fetch_request_to(0, ArenaId::DEFAULT, key, Tracked(caps.instance.borrow()))
                 .expect("send_fetch_request");
             let grant = match engine
                 .poll_peer_event_from(0, Tracked(caps.instance.borrow()))

@@ -23,18 +23,89 @@ impl CacheCore {
             Self::service(frames, catalog).well_formed(),
     {
         let s = Self::service(frames, catalog);
-        assert forall|k: ObjectKey| #[trigger]
+        assert forall|k: (ArenaId, ObjectKey)| #[trigger]
             s.catalog.contains_key(k) implies s.versions.contains_key(s.catalog[k]) by {
-            assert(catalog.view().contains_key(k));
-            let t = choose|t: int|
-                0 <= t < catalog.num_tiers() && #[trigger] catalog.slot(k, t).is_some();
-            let f = catalog.slot(k, t).unwrap();
+            let scoped = ScopedKey::new(k.0, k.1);
+            assert(catalog.view().contains_key(scoped));
+            let slot_idx = choose|slot_idx: int|
+                0 <= slot_idx < MAX_ARENA_SLOTS && #[trigger] catalog.slot(
+                    scoped,
+                    slot_idx,
+                ).is_some();
+            let f = catalog.slot(scoped, slot_idx).unwrap();
             assert(frames.valid_frame(f, v));
             assert(frames.meta(f).state == STATE_PUBLISHED);
             assert(frames.frame(f).cert.is_some());
             assert(frames.frame(f).version_agrees(frames.versions_spec()@));
         }
+        assert(ServiceSpec::valid_arena_frame_sizes(s.arena_frame_sizes)) by {
+            broadcast use {
+                vstd::prelude::Set::lemma_map_by_contains,
+                vstd::prelude::Seq::to_set_ensures,
+            };
+
+            assert forall|a: ArenaId| #[trigger] s.arena_frame_sizes.contains_key(a) implies 0
+                < s.arena_frame_sizes[a] <= u64::MAX by {
+                let s_seq = Seq::new(
+                    frames.num_tiers_spec() as nat,
+                    |t: int| catalog.tier_slot_spec(t).0,
+                );
+                assert(s_seq.contains(a));
+                let idx = choose|idx: int| 0 <= idx < s_seq.len() && s_seq[idx] == a;
+                assert(catalog.tier_slot_spec(idx).0 == a);
+                let t = choose|t: int|
+                    0 <= t < frames.num_tiers_spec() && #[trigger] catalog.tier_slot_spec(t).0 == a;
+                assert(0 < frames.tier_frame_sizes_spec()[t]);
+            }
+        }
         assert(ServiceSpec::directory_valid(s.catalog, s.versions));
+    }
+
+    pub(crate) proof fn lemma_same_arena_frame_sizes(
+        frames1: &FrameTable,
+        cat1: &Catalog,
+        frames2: &FrameTable,
+        cat2: &Catalog,
+    )
+        requires
+            frames1.num_tiers_spec() == frames2.num_tiers_spec(),
+            frames1.tier_frame_sizes_spec() == frames2.tier_frame_sizes_spec(),
+            cat1.tier_slots_spec() == cat2.tier_slots_spec(),
+            forall|i: int, j: int|
+                0 <= i < frames1.num_tiers_spec() && 0 <= j < frames1.num_tiers_spec() && (
+                #[trigger] cat1.tier_slot_spec(i)).0 == (#[trigger] cat1.tier_slot_spec(j)).0
+                    ==> frames1.tier_frame_sizes_spec()[i] == frames1.tier_frame_sizes_spec()[j],
+        ensures
+            Self::service(frames1, cat1).arena_frame_sizes == Self::service(
+                frames2,
+                cat2,
+            ).arena_frame_sizes,
+    {
+        broadcast use {
+            vstd::prelude::Set::lemma_map_by_contains,
+            vstd::prelude::Seq::to_set_ensures,
+        };
+
+        let s1 = Self::service(frames1, cat1);
+        let s2 = Self::service(frames2, cat2);
+        let seq1 = Seq::new(frames1.num_tiers_spec() as nat, |t: int| cat1.tier_slot_spec(t).0);
+        let seq2 = Seq::new(frames2.num_tiers_spec() as nat, |t: int| cat2.tier_slot_spec(t).0);
+        assert(seq1 =~= seq2);
+        assert(s1.arena_frame_sizes =~= s2.arena_frame_sizes) by {
+            assert forall|a: ArenaId| #[trigger]
+                s1.arena_frame_sizes.contains_key(a) implies s1.arena_frame_sizes[a]
+                == s2.arena_frame_sizes[a] by {
+                assert(seq1.contains(a));
+                let idx = choose|idx: int| 0 <= idx < seq1.len() && seq1[idx] == a;
+                assert(cat1.tier_slot_spec(idx).0 == a && cat2.tier_slot_spec(idx).0 == a);
+                let t1 = choose|t: int|
+                    0 <= t < frames1.num_tiers_spec() && #[trigger] cat1.tier_slot_spec(t).0 == a;
+                let t2 = choose|t: int|
+                    0 <= t < frames2.num_tiers_spec() && #[trigger] cat2.tier_slot_spec(t).0 == a;
+                assert(cat1.tier_slot_spec(t1).0 == a && cat1.tier_slot_spec(t2).0 == a);
+                assert(frames1.tier_frame_sizes_spec()[t1] == frames1.tier_frame_sizes_spec()[t2]);
+            }
+        }
     }
 
     pub proof fn lemma_same_directory_preserves_state(
@@ -57,15 +128,16 @@ impl CacheCore {
             Self::certified(after, v_after),
             Self::service(after, catalog) == Self::service(before, catalog),
     {
-        assert forall|k: ObjectKey, t: int| 0 <= t < catalog.num_tiers() implies (
-        #[trigger] catalog.slot(k, t) matches Some(f) ==> {
+        assert forall|k: ScopedKey, s: int| 0 <= s < MAX_ARENA_SLOTS implies (
+        #[trigger] catalog.slot(k, s) matches Some(f) ==> {
             &&& f.0 < after.metas.len()
             &&& after.meta(f).state == STATE_PUBLISHED
-            &&& after.frame(f).tier.index() == t
-            &&& after.frame(f).bound_key == Some(k)
-            &&& after.frame(f).bound_version == Some(catalog.view()[k].version)
+            &&& after.frame(f).tier.valid(catalog.num_tiers())
+            &&& catalog.tier_slot_spec(after.frame(f).tier.index() as int) == (k.arena, s as u8)
+            &&& after.frame(f).bound_key == Some(k.key)
+            &&& after.frame(f).bound_version == Some(catalog.view()[k].version_spec())
         }) by {
-            if let Some(f) = catalog.slot(k, t) {
+            if let Some(f) = catalog.slot(k, s) {
                 assert(before.meta(f).state == STATE_PUBLISHED);
                 assert(before.published(f) == after.published(f));
                 assert(after.meta(f).state == STATE_PUBLISHED);
@@ -77,7 +149,10 @@ impl CacheCore {
             let g = after.frame(f);
             &&& g.bound_key.is_some()
             &&& g.tier.valid(catalog.num_tiers())
-            &&& catalog.slot(g.bound_key.unwrap(), g.tier.index() as int) == Some(f)
+            &&& {
+                let (arena, ls) = catalog.tier_slot_spec(g.tier.index() as int);
+                catalog.slot(ScopedKey::new(arena, g.bound_key.unwrap()), ls as int) == Some(f)
+            }
         } by {
             assert(before.published(f) == after.published(f));
             assert(before.meta(f).state == STATE_PUBLISHED);
@@ -177,6 +252,7 @@ impl CacheCore {
             self.lease_generation_spec() == before.lease_generation_spec(),
             self.spec_spec() == before.spec_spec(),
             self.version_registry_spec() == before.version_registry_spec(),
+            self.version_registry_enabled_spec() == before.version_registry_enabled_spec(),
             self.kernel_view().extends(before.kernel_view()),
             before.ledger_spec()@.submitted.map().submap_of(self.ledger_spec()@.submitted.map()),
             revoked_submap(before.ledger_spec()@.revoked, self.ledger_spec()@.revoked),

@@ -28,8 +28,8 @@ use vericache_core::backends::nvme::NvmeBackend;
 use vericache_core::backends::rdma::peer::{FetchOutcome, ServeOutcome};
 use vericache_core::backends::rdma::protocol::ControlPayload;
 use vericache_core::backends::rdma::pull::PullTarget;
-use vericache_core::engine::{DistributedEngine, DistributedEvent};
-use vericache_core::spec::{BACKEND_RDMA, CoreError, FrameId, ObjectKey, TierId};
+use vericache_core::engine::{CacheEngine, DistributedEvent};
+use vericache_core::spec::{ArenaId, BACKEND_RDMA, CoreError, FrameId, ObjectKey, TierId};
 #[cfg_attr(not(verus_only), allow(unused_imports))]
 use vstd::prelude::{Tracked, verus};
 
@@ -305,7 +305,7 @@ verus! {
 /// Evict LRU DRAM frame; in 3-tier mode spill to NVMe first.
 fn evict_one_dram_frame(
     _caps: &mut ShardCapabilityBundle,
-    engine: &mut DistributedEngine<'_, TcpTransport>,
+    engine: &mut CacheEngine<TcpTransport>,
     host_tier: TierId,
     nvme_tier: Option<TierId>,
     dram_lru: &mut LruPolicy<ObjectKey, FrameId>,
@@ -327,7 +327,7 @@ fn evict_one_dram_frame(
             let _ = engine.reclaim_draining(nt, 8);
         }
         if engine.lookup_tier(vk, host_tier).is_some() {
-            let nf = engine
+            let (nf, _) = engine
                 .spill_host_to_nvme_sync(
                     Tracked(_caps.instance.borrow()),
                     Tracked(_caps.shares.borrow_mut()),
@@ -408,12 +408,12 @@ fn run_donor_pd_shard(
         &device,
         &pd,
         transport,
-        &host,
+        host,
         None,
         nvme_opt,
         core,
     );
-    let host_tier = engine.host_tier();
+    let host_tier = engine.host_tier().unwrap();
     let nvme_tier = engine.nvme_tier();
 
     let mut dram_lru: LruPolicy<ObjectKey, FrameId> = LruPolicy::new(donor_cap);
@@ -434,7 +434,7 @@ fn run_donor_pd_shard(
             .poll_peer_event_from(0, Tracked(caps.instance.borrow()))
             .expect("s6 donor poll FetchRequest")
         {
-            DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key: k }) => {
+            DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key: k, .. }) => {
                 assert!(k == key);
                 request_id
             }
@@ -478,7 +478,7 @@ fn run_donor_pd_shard(
                     &mut nvme_spills,
                 );
             }
-            let df = engine
+            let (df, _) = engine
                 .warm_host_from_nvme_sync(
                     Tracked(caps.instance.borrow()),
                     Tracked(caps.shares.borrow_mut()),
@@ -513,7 +513,7 @@ fn run_donor_pd_shard(
             // Prefix MISS: Prefill computes KV, immediately evicts LRU (0ms TTL overhang -> 0 ENOSPC!),
             // writes block to shared DRAM, and serves Decode's immediate RDMA PD handoff pull!
             engine
-                .reject_fetch_request(0, req_id, Tracked(caps.instance.borrow()))
+                .reject_fetch_request(0, req_id, ArenaId::DEFAULT, Tracked(caps.instance.borrow()))
                 .expect("s6 reject cold miss");
             if dram_lru.is_full() {
                 evict_one_dram_frame(
@@ -540,7 +540,7 @@ fn run_donor_pd_shard(
                 .poll_peer_event_from(0, Tracked(caps.instance.borrow()))
                 .expect("s6 donor poll PD handoff FetchRequest")
             {
-                DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key: k }) => {
+                DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key: k, .. }) => {
                     assert!(k == key);
                     request_id
                 }
@@ -615,11 +615,11 @@ fn run_initiator_pd_shard(
         &device,
         &pd,
         transport,
-        &host,
+        host,
         None,
         core,
     );
-    let host_tier = engine.host_tier();
+    let host_tier = engine.host_tier().unwrap();
     let mut verify_buf = vec![0u8; frame_size];
     let mut hist = LatencyHist::new();
     let mut hits: u64 = 0;
@@ -646,7 +646,7 @@ fn run_initiator_pd_shard(
         // Step 1: Prefix lookup
         let hit_frame: Option<FrameId> = if inject_jitter {
             let _req_id = engine
-                .send_fetch_request_to(0, key, Tracked(caps.instance.borrow()))
+                .send_fetch_request_to(0, ArenaId::DEFAULT, key, Tracked(caps.instance.borrow()))
                 .expect("s6 send_fetch_request");
             let maybe_grant = match engine
                 .poll_peer_event_from(0, Tracked(caps.instance.borrow()))
@@ -724,7 +724,7 @@ fn run_initiator_pd_shard(
                 // Step 2: Immediate Decode RDMA_READ handoff of the newly prefilled KV block!
                 let pd_frame: Option<FrameId> = if inject_jitter {
                     let _req_id = engine
-                        .send_fetch_request_to(0, key, Tracked(caps.instance.borrow()))
+                        .send_fetch_request_to(0, ArenaId::DEFAULT, key, Tracked(caps.instance.borrow()))
                         .expect("s6 send PD handoff FetchRequest");
                     let grant = match engine
                         .poll_peer_event_from(0, Tracked(caps.instance.borrow()))
@@ -835,11 +835,11 @@ fn run_donor_priority_steal(job: &JobSpec, transport: TcpTransport, ops: &[u64],
         &device,
         &pd,
         transport,
-        &host,
+        host,
         None,
         core,
     );
-    let host_tier = engine.host_tier();
+    let host_tier = engine.host_tier().unwrap();
     let mut lru: LruPolicy<ObjectKey, FrameId> = LruPolicy::new(donor_cap);
     let mut buf = vec![0u8; frame_size];
     let mut version_counter: u64 = 1;
@@ -983,11 +983,11 @@ fn run_initiator_priority_steal(job: &JobSpec, transport: TcpTransport, ops: &[u
         &device,
         &pd,
         transport,
-        &host,
+        host,
         None,
         core,
     );
-    let host_tier = engine.host_tier();
+    let host_tier = engine.host_tier().unwrap();
     let mut verify_buf = vec![0u8; frame_size];
     let mut hist = LatencyHist::new();
     let mut hits: u64 = 0;
@@ -1006,7 +1006,7 @@ fn run_initiator_priority_steal(job: &JobSpec, transport: TcpTransport, ops: &[u
         let key = key_from_hash_id(hid);
         let op_t0 = Instant::now();
         let _req_id = engine
-            .send_fetch_request_to(0, key, Tracked(caps.instance.borrow()))
+            .send_fetch_request_to(0, ArenaId::DEFAULT, key, Tracked(caps.instance.borrow()))
             .expect("s6p send_fetch_request");
         let grant = match engine
             .poll_peer_event_from(0, Tracked(caps.instance.borrow()))

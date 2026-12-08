@@ -6,16 +6,16 @@ use transfer::domain::DeviceId;
 #[cfg(verus_only)]
 use transfer::domain::*;
 use transfer::{context::*, host};
-use vericache_core::backends::NoDevice;
 #[cfg(feature = "cuda")]
 use vericache_core::backends::cuda::CudaBackend;
 use vericache_core::backends::host::HostBackend;
 #[cfg(feature = "nvme")]
 use vericache_core::backends::nvme::NvmeBackend;
-use vericache_core::engine::LocalEngine;
+use vericache_core::backends::NoDevice;
+use vericache_core::engine::{CacheEngine, HostArenaBacking, NoTransport, SealMode};
 #[cfg(feature = "cuda")]
 use vericache_core::frame::STATE_DRAINING;
-use vericache_core::frame::STATE_EMPTY;
+use vericache_core::frame::{STATE_EMPTY, STATE_MUTABLE, STATE_PUBLISHED, STATE_SEALING};
 use vericache_core::kernel::CacheCore;
 #[cfg(feature = "cuda")]
 use vericache_core::provenance::ValueCertificate;
@@ -86,9 +86,13 @@ fn run_host_put_get_concurrent_lease_evict_reclaim(_src: &mut Sources) {
     ).unwrap();
     let tracked eng_src = _src.events.borrow_mut().mint(EventSourceKind::host());
     let eng_ctx = host::HostContext::new(Tracked(eng_src));
-    let mut engine = LocalEngine::<NoDevice>::new(core, &host, eng_ctx, None, None).expect(
-        "assemble local engine",
-    );
+    let mut engine = CacheEngine::<NoTransport, NoDevice>::new_local(
+        core,
+        host,
+        eng_ctx,
+        None,
+        Default::default(),
+    ).expect("assemble local engine");
 
     let k1 = ObjectKey([1, 2, 3, 4]);
     let data1 = pattern(0x21);
@@ -145,7 +149,7 @@ fn run_host_put_get_concurrent_lease_evict_reclaim(_src: &mut Sources) {
         &mut out,
     ).unwrap();
     assert!(miss_after_evict.is_none());
-    assert!(engine.reclaim_draining(engine.host_tier(), 4).unwrap() == 0);
+    assert!(engine.reclaim_draining(engine.host_tier().unwrap(), 4).unwrap() == 0);
 
     // Release lease_a; still blocked by lease_b.
     engine.release_lease(
@@ -154,7 +158,7 @@ fn run_host_put_get_concurrent_lease_evict_reclaim(_src: &mut Sources) {
         Tracked(cap_a),
         Ticket::NONE,
     ).unwrap();
-    assert!(engine.reclaim_draining(engine.host_tier(), 4).unwrap() == 0);
+    assert!(engine.reclaim_draining(engine.host_tier().unwrap(), 4).unwrap() == 0);
 
     // Release lease_b; poll_progress reclaims f1 back to ready_queue!
     engine.release_lease(
@@ -204,9 +208,13 @@ fn run_version_range_exhaustion(_src: &mut Sources) {
     ).unwrap();
     let tracked eng_src = _src.events.borrow_mut().mint(EventSourceKind::host());
     let eng_ctx = host::HostContext::new(Tracked(eng_src));
-    let mut engine = LocalEngine::<NoDevice>::new(core, &host, eng_ctx, None, None).expect(
-        "assemble local engine",
-    );
+    let mut engine = CacheEngine::<NoTransport, NoDevice>::new_local(
+        core,
+        host,
+        eng_ctx,
+        None,
+        Default::default(),
+    ).expect("assemble local engine");
 
     let p = pattern(0x42);
     let (v0, _) = engine.put_host(
@@ -224,7 +232,7 @@ fn run_version_range_exhaustion(_src: &mut Sources) {
     let err = engine.put_host(Tracked(_src.instance.borrow()), ObjectKey([3, 0, 0, 0]), &p);
     assert!(err == Err(CoreError::SequenceExhausted));
     // Verify no frame was leaked by the rejected write (2 of 4 frames still ready).
-    assert!(engine.core().tier_ready_count(engine.host_tier()).unwrap() == 2);
+    assert!(engine.core().tier_ready_count(engine.host_tier().unwrap()).unwrap() == 2);
 }
 
 #[cfg(feature = "nvme")]
@@ -261,9 +269,13 @@ fn run_dram_nvme_two_hop_tier_and_reload(_src: &mut Sources) {
     };
     let tracked eng_src = _src.events.borrow_mut().mint(EventSourceKind::host());
     let eng_ctx = host::HostContext::new(Tracked(eng_src));
-    let mut engine = LocalEngine::<NoDevice>::new(core, &host, eng_ctx, None, Some(nvme)).expect(
-        "assemble local engine",
-    );
+    let mut engine = CacheEngine::<NoTransport, NoDevice>::new_local(
+        core,
+        host,
+        eng_ctx,
+        None,
+        vec![nvme],
+    ).expect("assemble local engine");
 
     let key = ObjectKey([10, 20, 30, 40]);
     let data = pattern(0xB3);
@@ -280,7 +292,7 @@ fn run_dram_nvme_two_hop_tier_and_reload(_src: &mut Sources) {
 
     // Evict DRAM, overwrite all DRAM frames with noise, then evict noise so only NVMe holds `key`.
     engine.evict_frame(dram_f).unwrap();
-    assert!(engine.reclaim_draining(engine.host_tier(), 4).unwrap() == 1);
+    assert!(engine.reclaim_draining(engine.host_tier().unwrap(), 4).unwrap() == 1);
     let (_, nf1) = engine.put_host(
         Tracked(_src.instance.borrow()),
         ObjectKey([91, 0, 0, 0]),
@@ -293,8 +305,8 @@ fn run_dram_nvme_two_hop_tier_and_reload(_src: &mut Sources) {
     ).unwrap();
     engine.evict_frame(nf1).unwrap();
     engine.evict_frame(nf2).unwrap();
-    assert!(engine.reclaim_draining(engine.host_tier(), 4).unwrap() == 2);
-    assert!(engine.core().lookup_tier(key, engine.host_tier()).is_none());
+    assert!(engine.reclaim_draining(engine.host_tier().unwrap(), 4).unwrap() == 2);
+    assert!(engine.core().lookup_tier(key, engine.host_tier().unwrap()).is_none());
 
     // 2-hop get_into_host: automatically warms Host DRAM from Local NVMe and returns exact bytes!
     let mut out = vec![0u8; FRAME_SIZE];
@@ -306,7 +318,7 @@ fn run_dram_nvme_two_hop_tier_and_reload(_src: &mut Sources) {
     ).unwrap();
     assert!(got == Some(ver));
     assert!(out == data);
-    assert!(engine.core().lookup_tier(key, engine.host_tier()).is_some());
+    assert!(engine.core().lookup_tier(key, engine.host_tier().unwrap()).is_some());
 }
 
 #[cfg(feature = "cuda")]
@@ -347,9 +359,13 @@ fn run_gpu_ordered_handoff_put_gpu_and_section_5_3_hazard(_src: &mut Sources) {
 
     let tracked eng_src = _src.events.borrow_mut().mint(EventSourceKind::host());
     let eng_ctx = host::HostContext::new(Tracked(eng_src));
-    let mut engine = LocalEngine::new(core, &host, eng_ctx, Some(cuda), None).expect(
-        "assemble local engine",
-    );
+    let mut engine = CacheEngine::<NoTransport, CudaBackend>::new_local(
+        core,
+        host,
+        eng_ctx,
+        Some(cuda),
+        Default::default(),
+    ).expect("assemble local engine");
 
     // 1. put_host -> get_into_gpu (Ordered Handoff H2D).
     let k_host = ObjectKey([100, 101, 102, 103]);
@@ -407,7 +423,7 @@ fn run_gpu_ordered_handoff_put_gpu_and_section_5_3_hazard(_src: &mut Sources) {
 
     // 3. Evict Host DRAM copy so get_into_host must execute 2-hop GPU -> Pinned DRAM -> Host!
     engine.evict_frame(dram_f).unwrap();
-    assert!(engine.reclaim_draining(engine.host_tier(), 4).unwrap() == 1);
+    assert!(engine.reclaim_draining(engine.host_tier().unwrap(), 4).unwrap() == 1);
 
     let mut host_out = vec![0u8; FRAME_SIZE];
     let got_2hop = engine.get_into_host(
@@ -541,9 +557,13 @@ fn run_gpu_dram_nvme_full_multitier_4slice_scatter_gather(_src: &mut Sources) {
 
     let tracked eng_src = _src.events.borrow_mut().mint(EventSourceKind::host());
     let eng_ctx = host::HostContext::new(Tracked(eng_src));
-    let mut engine = LocalEngine::new(core, &host, eng_ctx, Some(cuda), Some(nvme)).expect(
-        "assemble local engine",
-    );
+    let mut engine = CacheEngine::<NoTransport, CudaBackend>::new_local(
+        core,
+        host,
+        eng_ctx,
+        Some(cuda),
+        vec![nvme],
+    ).expect("assemble local engine");
 
     // Prepare 4 distinct 1024-byte slices (total 4096 == FRAME_SIZE) in pinned host memory,
     // then upload each into its own independent caller GPU buffer.
@@ -661,7 +681,7 @@ fn run_gpu_dram_nvme_full_multitier_4slice_scatter_gather(_src: &mut Sources) {
     ).unwrap();
     assert!(got_host == Some(ver));
     assert!(host_check == expected);
-    let (dram_f, _) = engine.core().lookup_tier(key, engine.host_tier()).unwrap();
+    let (dram_f, _) = engine.core().lookup_tier(key, engine.host_tier().unwrap()).unwrap();
 
     // 3. Tier Host DRAM -> Local NVMe (`io_uring`), wait for completion.
     let (nvme_f, t_nvme) = engine.tier_dram_to_nvme(
@@ -679,7 +699,7 @@ fn run_gpu_dram_nvme_full_multitier_4slice_scatter_gather(_src: &mut Sources) {
     let clean_rep = engine.poll_progress(Tracked(_src.instance.borrow())).unwrap();
     assert!(clean_rep.reclaimed_frames == 2);
     assert!(engine.core().lookup_tier(key, gpu_tier).is_none());
-    assert!(engine.core().lookup_tier(key, engine.host_tier()).is_none());
+    assert!(engine.core().lookup_tier(key, engine.host_tier().unwrap()).is_none());
 
     // 5. 2-hop `get_into_gpu_scatter`: Local NVMe -> Pinned Host DRAM -> 4 caller GPU slices!
     let mut dst_gpu_bufs = Vec::new();
@@ -773,7 +793,151 @@ fn run_gpu_dram_nvme_full_multitier_4slice_scatter_gather(_src: &mut Sources) {
     let _ = caller_stream.destroy();
 }
 
+fn run_multi_arena_reserved_prefix_and_mut_block_lifecycle(_src: &mut Sources) {
+    let core = CacheCore::new(0, FRAME_SIZE, Vec::new(), 8, Tracked(_src.instance.borrow()));
+    let tracked eng_src = _src.events.borrow_mut().mint(EventSourceKind::host());
+    let eng_ctx = host::HostContext::new(Tracked(eng_src));
+    let mut engine = CacheEngine::<NoTransport, NoDevice>::new_empty(core, eng_ctx).expect(
+        "new_empty engine",
+    );
+
+    let arena_a = ArenaId(0);
+    let arena_b = ArenaId(1);
+    let tracked host_a_src = _src.events.borrow_mut().mint(EventSourceKind::host());
+    let tier_a = engine.add_host_arena(
+        arena_a,
+        FRAME_SIZE,
+        0,
+        HostArenaBacking::Owned { num_frames: 2, align: 4096 },
+        Tracked(_src.instance.borrow()),
+        Tracked(_src.allocations.borrow_mut()),
+        Tracked(host_a_src),
+    ).unwrap();
+    let tracked host_b_src = _src.events.borrow_mut().mint(EventSourceKind::host());
+    let block_b = FRAME_SIZE * 2;
+    let tier_b = engine.add_host_arena(
+        arena_b,
+        block_b,
+        1,
+        HostArenaBacking::Owned { num_frames: 3, align: 4096 },
+        Tracked(_src.instance.borrow()),
+        Tracked(_src.allocations.borrow_mut()),
+        Tracked(host_b_src),
+    ).unwrap();
+
+    // Arena B has 3 total slots and reserved_prefix_blocks == 1 -> only 2 allocatable slots (1, 2).
+    assert!(engine.core().tier_ready_count(tier_a).unwrap() == 2);
+    assert!(engine.core().tier_ready_count(tier_b).unwrap() == 2);
+
+    let m1 = engine.alloc_mut_host(arena_b).unwrap();
+    let m2 = engine.alloc_mut_host(arena_b).unwrap();
+    assert!(m1.slot_index >= 1 && m2.slot_index >= 1 && m1.slot_index != m2.slot_index);
+    assert!(m1.frame_size == block_b);
+    assert!(engine.alloc_mut_host(arena_b).is_err());
+    assert!(engine.frame_state(m1.frame) == Some(STATE_MUTABLE));
+
+    // Write + read back mutable host block while anonymous (invisible in catalog).
+    let payload_b1: Vec<u8> = (0..block_b).map(|i| ((i * 13) % 251) as u8).collect();
+    engine.write_mut_host(Tracked(_src.instance.borrow()), m1.frame, &payload_b1).unwrap();
+    let mut rb_b1 = vec![0u8; block_b];
+    engine.read_mut_host(Tracked(_src.instance.borrow()), m1.frame, &mut rb_b1).unwrap();
+    assert!(rb_b1 == payload_b1);
+
+    // Pin mutable block while reading -> concurrent write_mut_host must fail WouldConflict.
+    let (pin_h, pin_cap) = engine.pin_mut_by_frame(
+        Tracked(_src.instance.borrow()),
+        Tracked(_src.shares.borrow_mut()),
+        m1.frame,
+    ).unwrap().unwrap();
+    let conflict_res = engine.write_mut_host(
+        Tracked(_src.instance.borrow()),
+        m1.frame,
+        &payload_b1,
+    );
+    assert!(conflict_res == Err(CoreError::WouldConflict));
+    engine.release_lease(Tracked(_src.instance.borrow()), pin_h, pin_cap, Ticket::NONE).unwrap();
+
+    // Promote m1 -> publish under shared_key in arena_b, while arena_a holds independent bytes for shared_key.
+    let shared_key = ObjectKey([77, 88, 99, 100]);
+    let payload_a = pattern(0x31);
+    let (ver_a, _fa) = engine.put_host_in_arena(
+        arena_a,
+        Tracked(_src.instance.borrow()),
+        shared_key,
+        &payload_a,
+    ).unwrap();
+    let res1 = engine.promote_mut_to_host_write(m1.frame, shared_key).unwrap();
+    assert!(engine.frame_state(m1.frame) == Some(STATE_SEALING));
+    let out1 = engine.commit_host_write_with_mode(
+        Tracked(_src.instance.borrow()),
+        res1,
+        SealMode::InsertIfAbsent,
+    ).unwrap();
+    let ver_b = match out1 {
+        vericache_core::engine::SealOutcome::Published { frame, version } => {
+            assert!(frame == m1.frame);
+            version
+        },
+        _ => panic!("expected Published"),
+    };
+    assert!(engine.frame_state(m1.frame) == Some(STATE_PUBLISHED));
+
+    // Second mutable block sealed with InsertIfAbsent on same (arena_b, shared_key) deduplicates!
+    let payload_b2: Vec<u8> = (0..block_b).map(|i| ((i * 29) % 251) as u8).collect();
+    engine.write_mut_host(Tracked(_src.instance.borrow()), m2.frame, &payload_b2).unwrap();
+    let res2 = engine.promote_mut_to_host_write(m2.frame, shared_key).unwrap();
+    let out2 = engine.commit_host_write_with_mode(
+        Tracked(_src.instance.borrow()),
+        res2,
+        SealMode::InsertIfAbsent,
+    ).unwrap();
+    match out2 {
+        vericache_core::engine::SealOutcome::Duplicate { existing_frame } => {
+            assert!(existing_frame == m1.frame);
+        },
+        _ => panic!("expected Duplicate"),
+    }
+    assert!(engine.reclaim_draining(tier_b, 4).unwrap() == 1);
+    assert!(engine.frame_state(m2.frame) == Some(STATE_EMPTY));
+    assert!(engine.core().tier_ready_count(tier_b).unwrap() == 1);
+
+    // Arena A and Arena B are completely isolated under the identical ObjectKey.
+    let mut out_a = vec![0u8; FRAME_SIZE];
+    let got_a = engine.get_into_host_in_arena(
+        arena_a,
+        Tracked(_src.instance.borrow()),
+        Tracked(_src.shares.borrow_mut()),
+        shared_key,
+        &mut out_a,
+    ).unwrap();
+    assert!(got_a == Some(ver_a));
+    assert!(out_a == payload_a);
+
+    let mut out_b = vec![0u8; block_b];
+    let got_b = engine.get_into_host_in_arena(
+        arena_b,
+        Tracked(_src.instance.borrow()),
+        Tracked(_src.shares.borrow_mut()),
+        shared_key,
+        &mut out_b,
+    ).unwrap();
+    assert!(got_b == Some(ver_b));
+    assert!(out_b == payload_b1);
+
+    // Free mutable block directly returns it to ready queue.
+    let m3 = engine.alloc_mut_host(arena_b).unwrap();
+    assert!(engine.free_mut(m3.frame, Ticket::NONE).unwrap());
+    assert!(engine.frame_state(m3.frame) == Some(STATE_EMPTY));
+    assert!(engine.core().tier_ready_count(tier_b).unwrap() == 1);
+}
+
 } // verus!
+#[test]
+fn multi_arena_reserved_prefix_and_mut_block_lifecycle() {
+    let mut src = sources();
+    run_multi_arena_reserved_prefix_and_mut_block_lifecycle(&mut src);
+}
+
 #[test]
 fn host_put_get_concurrent_lease_evict_reclaim() {
     let mut src = sources();

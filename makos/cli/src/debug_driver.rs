@@ -45,7 +45,7 @@ impl GpuModelRunner<'_> {
         resident.with_cache_session(ResidentCacheConfig::ephemeral(), |session| {
             let (lease, plan) = self
                 .pool
-                .lease(session.ledger(), prompt.len())
+                .lease(session.cache_mut(), prompt.len())
                 .map_err(map_pool_err)?;
             self.engine.resident().apply_copy_plan(&plan)?;
 
@@ -175,7 +175,7 @@ impl GpuModelRunner<'_> {
             })?;
 
             drop(lease);
-            let _ = self.pool.poll(session.ledger()).map_err(map_pool_err)?;
+            let _ = self.pool.poll(session.cache_mut()).map_err(map_pool_err)?;
             Ok((last_logits, dumps))
         })
     }

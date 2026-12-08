@@ -13,13 +13,13 @@ pub struct WindowInvalidation {
     pub wr_id: u64,
 }
 
-impl<'a> WindowPool<'a> {
+impl WindowPool {
     /// Post local invalidations for distinct bound pool slots. Only the
     /// accepted prefix changes state. Every window stays owned by the pool.
     pub fn post_invalidate_batch(
         &mut self,
-        qp: &rdma::QueuePair<'a>,
-        cq: &mut rdma::CompletionQueue<'a>,
+        qp: &rdma::QueuePair,
+        cq: &mut rdma::CompletionQueue,
         entries: &[WindowInvalidation],
     ) -> (r: (usize, Option<CoreError>))
         requires
@@ -83,7 +83,7 @@ impl<'a> WindowPool<'a> {
         proof {
             reveal(window_pool_slots_wf);
         }
-        let mut requests = Vec::<rdma::InvalidateRequest<'a>>::with_capacity(entries.len());
+        let mut requests = Vec::<rdma::InvalidateRequest>::with_capacity(entries.len());
         let ghost mut cleared = Map::<u32, int>::empty();
         while requests.len() < entries.len()
             invariant
@@ -295,14 +295,14 @@ impl<'a> WindowPool<'a> {
     }
 }
 
-impl<'a> WindowPool<'a> {
+impl WindowPool {
     /// Post a local invalidate WR on a `Bound` MW slot.
     pub(crate) fn post_invalidate(
         &mut self,
         i: u32,
         generation: u32,
-        qp: &rdma::QueuePair<'a>,
-        cq: &mut rdma::CompletionQueue<'a>,
+        qp: &rdma::QueuePair,
+        cq: &mut rdma::CompletionQueue,
         wr_id: u64,
     ) -> (r: Result<(), CoreError>)
         requires
@@ -684,7 +684,7 @@ impl<'a> WindowPool<'a> {
     pub fn replenish(
         &mut self,
         i: u32,
-        pd: &'a rdma::ProtectionDomain<'a>,
+        pd: &rdma::ProtectionDomain,
         Tracked(name): Tracked<EventSourceToken>,
     ) -> (r: Result<(), CoreError>)
         requires

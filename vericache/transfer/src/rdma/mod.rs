@@ -4,15 +4,14 @@ mod ffi;
 use crate::context::*;
 use crate::domain::*;
 use crate::memory::{GdrWritesOrdering, RdmaRegisterableSlab};
+#[cfg(verus_only)]
+use crate::transport::{covers, share_matches, slot_matches, Statement};
 use crate::transport::{ByteTransport, Channel};
 #[cfg(verus_only)]
-use crate::transport::{Statement, covers, share_matches, slot_matches};
-use core::marker::PhantomData;
-#[cfg(verus_only)]
 use foundation::history::no_access;
-use foundation::space::{Access, Effect};
 #[cfg(verus_only)]
-use foundation::space::{Snapshot, restrict};
+use foundation::space::{restrict, Snapshot};
+use foundation::space::{Access, Effect};
 #[cfg(verus_only)]
 use foundation::tracked::*;
 #[cfg(not(verus_only))]
@@ -87,20 +86,31 @@ pub struct QueuePairConfig {
     pub max_dest_rd_atomic: u8,
 }
 
+#[verifier::allow(autoderive_clone_without_spec)]
+#[derive(Clone)]
 pub struct DeviceContext {
     raw: ffi::RawDeviceCtxGuard,
     #[cfg_attr(not(verus_only), allow(dead_code))]
     node: NodeId,
 }
 
-pub struct ProtectionDomain<'a> {
+#[verifier::allow(autoderive_clone_without_spec)]
+#[derive(Clone)]
+pub struct ProtectionDomain {
     raw: ffi::RawPdGuard,
-    context: &'a DeviceContext,
+    context: DeviceContext,
     #[cfg_attr(not(verus_only), allow(dead_code))]
     pd_id: Ghost<nat>,
 }
 
 impl DeviceContext {
+    pub(super) fn clone_ref(&self) -> (r: Self)
+        ensures
+            r.node() == self.node(),
+    {
+        Self { raw: self.raw.clone_guard(), node: self.node }
+    }
+
     pub closed spec fn node(&self) -> NodeId {
         self.node
     }
@@ -129,16 +139,24 @@ impl DeviceContext {
     }
 
     pub fn close(self) -> Result<(), RdmaError> {
-        ffi::close(self.raw.into_raw())
+        ffi::close(self.raw)
     }
 }
 
-impl<'a> ProtectionDomain<'a> {
+impl ProtectionDomain {
+    pub fn clone_ref(&self) -> (r: Self)
+        ensures
+            r.id() == self.id(),
+            r.node() == self.node(),
+    {
+        Self { raw: self.raw.clone_guard(), context: self.context.clone_ref(), pd_id: self.pd_id }
+    }
+
     pub closed spec fn id(&self) -> nat {
         self.pd_id@
     }
 
-    pub fn new(context: &'a DeviceContext, Tracked(name): Tracked<EventSourceToken>) -> (r: Result<
+    pub fn new(context: &DeviceContext, Tracked(name): Tracked<EventSourceToken>) -> (r: Result<
         Self,
         RdmaError,
     >)
@@ -151,8 +169,8 @@ impl<'a> ProtectionDomain<'a> {
     {
         Ok(
             Self {
-                raw: ffi::alloc_pd(context.raw.as_ptr())?,
-                context,
+                raw: ffi::alloc_pd(&context.raw)?,
+                context: context.clone_ref(),
                 pd_id: Ghost(name.source().id()),
             },
         )
@@ -168,7 +186,7 @@ impl<'a> ProtectionDomain<'a> {
     }
 
     pub fn destroy(self) -> Result<(), RdmaError> {
-        ffi::dealloc_pd(self.raw.into_raw())
+        ffi::dealloc_pd(self.raw)
     }
 }
 

@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 
-use makos_cuda::{CudaError, ResidentCacheSession};
-use makos_pool::{HitLocation, KeyNamespace, ObjectKey, PrefixHasher, recommended_frame_size};
+use makos_cuda::CudaError;
+use makos_pool::{Denied, PAGED_ARENA, PER_SEQ_ARENA, PoolError, TierKind, recommended_frame_size};
 use makos_verify::{RecordSampling, VerifyError, log_softmax_top_k, sample_from_logits};
 use serde::{Deserialize, Serialize};
 
@@ -16,8 +16,8 @@ pub struct VeriCacheRunConfig {
     pub nvme_dir: Option<PathBuf>,
     pub nvme_frames: u32,
     pub tenant_id: String,
-    /// When `true`, publishes computed pages then wipes GPU VMM pages and drops leases between
-    /// turns so subsequent turns must rehydrate strictly from `VeriCache` DRAM / NVMe.
+    /// When `true`, demotes cold GPU blocks to DRAM / NVMe then wipes GPU VMM pages and slots
+    /// between turns so subsequent turns must rehydrate strictly from `VeriCache` DRAM / NVMe.
     pub evict_gpu_between_turns: bool,
 }
 
@@ -51,8 +51,8 @@ pub struct MultiTurnVeriCacheReport {
 }
 
 impl GpuModelRunner<'_> {
-    /// Executes a sequence of multi-turn prompts backed directly by a resident `VeriCache`
-    /// external-VMM `PageLedger` (GPU HBM -> Host DRAM -> optional Local NVMe cascade).
+    /// Executes a sequence of multi-turn prompts backed directly by a resident multi-arena
+    /// `VeriCache` session (`PAGED_ARENA` + `PER_SEQ_ARENA`, GPU HBM -> Host DRAM -> Local NVMe).
     pub fn run_multi_turn_with_vericache(
         &mut self,
         turns: &[Vec<u32>],
@@ -78,7 +78,7 @@ impl GpuModelRunner<'_> {
         };
 
         let frame_size = recommended_frame_size(&self.state_layout.specs).map_err(map_pool_err)?;
-        let (turn_pool, ns) = self.state_layout.build_pool(
+        let (turn_pool, _ns) = self.state_layout.build_pool(
             self.bundle.kv_pool_pages,
             self.bundle.per_seq_slots,
             &self.bundle.layout_tag,
@@ -91,6 +91,7 @@ impl GpuModelRunner<'_> {
         )?;
 
         let resident = self.engine.resident_arc();
+        let has_per_seq = !self.state_layout.per_seq_states.is_empty();
         let mut total_dram_hits = 0usize;
         let mut total_nvme_hits = 0usize;
         let mut total_published_chunks = 0usize;
@@ -118,151 +119,192 @@ impl GpuModelRunner<'_> {
                     ));
                 }
 
-                let layout = VeriCacheLayout {
-                    ns: &ns,
-                    tpp: primary_tpp,
-                    frame_size,
-                };
+                // Ensure at least one DRAM staging slot when NVMe is configured so 2-hop
+                // NVMe -> DRAM -> GPU hydration streams cleanly alongside resident DRAM hits.
+                session.ensure_nvme_staging_slot(PAGED_ARENA)?;
+                if has_per_seq {
+                    session.ensure_nvme_staging_slot(PER_SEQ_ARENA)?;
+                }
+
                 // Leave at least 1 trailing token un-hydrated so the model computes exact
                 // next-token logits at `prompt.len() - 1`.
-                let max_hydratable_pages = prompt.len().saturating_sub(1) / primary_tpp;
-                let (target_hydrate_pages, per_seq_hit_keys) = probe_cached_prefix(
-                    session,
-                    &resident,
-                    &layout,
-                    &self.state_layout.per_seq_states,
+                let max_hydrate_tokens = prompt.len().saturating_sub(1);
+                let hyd = match turn_pool.hydrate_from_cache(
+                    session.cache_mut(),
+                    None,
                     prompt,
-                    max_hydratable_pages,
-                )?;
+                    max_hydrate_tokens,
+                    max_len,
+                    Some(compute_stream),
+                ) {
+                    Ok(h) => h,
+                    Err(PoolError::Denied(Denied::Busy {
+                        needed_pages,
+                        needed_slots,
+                        ..
+                    })) => {
+                        session.prepare_gpu_capacity(needed_pages, needed_slots)?;
+                        session.ensure_nvme_staging_slot(PAGED_ARENA)?;
+                        if has_per_seq {
+                            session.ensure_nvme_staging_slot(PER_SEQ_ARENA)?;
+                        }
+                        turn_pool
+                            .hydrate_from_cache(
+                                session.cache_mut(),
+                                None,
+                                prompt,
+                                max_hydrate_tokens,
+                                max_len,
+                                Some(compute_stream),
+                            )
+                            .map_err(map_pool_err)?
+                    }
+                    Err(err) => return Err(map_pool_err(err)),
+                };
 
                 let mut dram_hits_turn = 0usize;
                 let mut nvme_hits_turn = 0usize;
-
-                // Fetch PerSeq blobs into host memory BEFORE promoting KV pages so DRAM
-                // evictions caused by KV hydration cannot evict probed PerSeq chunks.
-                let mut fetched_per_seq = Vec::new();
-                let mut effective_hydrate_pages = target_hydrate_pages;
-                if target_hydrate_pages > 0 && !per_seq_hit_keys.is_empty() {
-                    if let Some(fetched) = fetch_per_seq_blobs(session, &per_seq_hit_keys)? {
-                        dram_hits_turn += fetched.dram_hits;
-                        nvme_hits_turn += fetched.nvme_hits;
-                        fetched_per_seq = fetched.blobs;
-                    } else {
-                        effective_hydrate_pages = 0;
+                for tier in hyd.hit_tiers.into_iter().flatten() {
+                    match tier {
+                        TierKind::Dram => dram_hits_turn += 1,
+                        TierKind::Nvme => nvme_hits_turn += 1,
+                        TierKind::Gpu => {}
                     }
                 }
+                match hyd.per_seq_hit_tier {
+                    Some(TierKind::Dram) => dram_hits_turn += 1,
+                    Some(TierKind::Nvme) => nvme_hits_turn += 1,
+                    _ => {}
+                }
 
-                let hyd = turn_pool
-                    .hydrate_from_ledger(
-                        session.ledger(),
-                        None,
-                        prompt,
-                        effective_hydrate_pages * primary_tpp,
-                        max_len,
-                        Some(compute_stream),
-                    )
-                    .map_err(map_pool_err)?;
-                // On hybrid models, PerSeq state is valid only at the exact token boundary
-                // it was captured for; fall back to fresh prefill if KV hydration came up short.
-                let hyd = if !fetched_per_seq.is_empty()
-                    && hyd.hydrated_tokens != effective_hydrate_pages * primary_tpp
-                {
-                    fetched_per_seq.clear();
-                    drop(hyd);
-                    let _ = turn_pool.poll(session.ledger()).map_err(map_pool_err)?;
-                    turn_pool
-                        .hydrate_from_ledger(
-                            session.ledger(),
-                            None,
-                            prompt,
-                            0,
-                            max_len,
-                            Some(compute_stream),
-                        )
-                        .map_err(map_pool_err)?
-                } else {
-                    hyd
-                };
                 let hydrated_tokens = hyd.hydrated_tokens;
-                for loc in hyd.hit_locations.into_iter().flatten() {
-                    match loc {
-                        HitLocation::LocalDram => dram_hits_turn += 1,
-                        HitLocation::LocalNvme => nvme_hits_turn += 1,
-                        _ => {}
-                    }
-                }
-
                 let mut lease = hyd.lease;
-                lease.set_in_flight_stream(Some(compute_stream));
-                self.engine.apply_copy_plan_async(&hyd.copy_plan)?;
-
-                if hydrated_tokens > 0
-                    && !fetched_per_seq.is_empty()
-                    && let Some(dst_slot) = lease.slot_id()
-                {
-                    for (state_name, bytes) in &fetched_per_seq {
-                        session.write_per_seq_slot_bytes(state_name, dst_slot, bytes)?;
-                    }
+                let copy_plan = hyd.copy_plan;
+                let mut used_slots = std::collections::BTreeSet::new();
+                if let Some((src_sid, dst_sid)) = copy_plan.slot_copy {
+                    used_slots.insert(src_sid);
+                    used_slots.insert(dst_sid);
                 }
+                if let Some(sid) = lease.slot_id() {
+                    used_slots.insert(sid);
+                }
+                lease.set_in_flight_stream(Some(compute_stream));
+                self.engine.apply_copy_plan_async(&copy_plan)?;
+                if !copy_plan.pinned_sources.is_empty() {
+                    let copy_sync = session.record_engine_compute_sync(compute_stream)?;
+                    session.record_copy_plan_reads(&copy_plan, copy_sync)?;
+                }
+                // Release copy-plan source pins immediately after recording the compute-stream
+                // read watermark so Observed Reclamation can evict/reclaim them cleanly.
+                drop(copy_plan);
 
                 total_dram_hits += dram_hits_turn;
                 total_nvme_hits += nvme_hits_turn;
 
                 let mut published_turn = 0usize;
                 let full_prompt_tokens = (prompt.len() / primary_tpp) * primary_tpp;
-                let first_logits = if !self.state_layout.per_seq_states.is_empty()
+                let first_logits = if has_per_seq
                     && full_prompt_tokens > hydrated_tokens
                     && full_prompt_tokens < prompt.len()
                 {
-                    // Ingest up to the exact full-page boundary first so PerSeq state can be
-                    // published aligned with the last full KV page even when prompt.len() is
-                    // not a multiple of tokens_per_page.
+                    // Ingest up to the exact full-page boundary first so PerSeq state is frozen
+                    // natively on GPU aligned with the last full KV page.
                     let _ = self.ingest_prompt_chunks(
                         &mut lease,
                         &prompt[..full_prompt_tokens],
                         hydrated_tokens,
                     )?;
-                    if let Some(slot_id) = lease.slot_id() {
-                        published_turn += publish_per_seq_snapshot(
-                            session,
-                            &resident,
-                            &layout,
-                            &self.state_layout.per_seq_states,
-                            slot_id,
-                            &prompt[..full_prompt_tokens],
-                        )?;
+                    let shared_before = lease.shared_pages();
+                    let (ckpt, ckpt_plan) = match turn_pool.checkpoint(
+                        session.cache_mut(),
+                        &mut lease,
+                        Some(compute_stream),
+                    ) {
+                        Ok(pair) => pair,
+                        Err(PoolError::Denied(Denied::Busy {
+                            needed_pages,
+                            needed_slots,
+                            ..
+                        })) => {
+                            session.prepare_gpu_capacity(needed_pages, needed_slots)?;
+                            turn_pool
+                                .checkpoint(session.cache_mut(), &mut lease, Some(compute_stream))
+                                .map_err(map_pool_err)?
+                        }
+                        Err(err) => return Err(map_pool_err(err)),
+                    };
+                    if let Some(sid) = ckpt.slot_id() {
+                        used_slots.insert(sid);
                     }
+                    let has_ckpt_slot = ckpt.has_slot();
+                    self.engine.apply_copy_plan_async(&ckpt_plan)?;
+                    let snap_sync = session.record_engine_compute_sync(compute_stream)?;
+                    ckpt.record_read(session.cache_mut(), snap_sync);
+                    session.record_copy_plan_reads(&ckpt_plan, snap_sync)?;
+                    drop(ckpt);
+                    drop(ckpt_plan);
+                    published_turn += lease.shared_pages().saturating_sub(shared_before)
+                        + usize::from(has_ckpt_slot);
                     self.ingest_prompt_chunks(&mut lease, prompt, full_prompt_tokens)?
                 } else {
                     let logits = self.ingest_prompt_chunks(&mut lease, prompt, hydrated_tokens)?;
-                    if !self.state_layout.per_seq_states.is_empty()
+                    if has_per_seq
                         && prompt.len().is_multiple_of(primary_tpp)
                         && prompt.len() > hydrated_tokens
-                        && let Some(slot_id) = lease.slot_id()
                     {
-                        published_turn += publish_per_seq_snapshot(
-                            session,
-                            &resident,
-                            &layout,
-                            &self.state_layout.per_seq_states,
-                            slot_id,
-                            prompt,
-                        )?;
+                        let shared_before = lease.shared_pages();
+                        let (ckpt, ckpt_plan) = match turn_pool.checkpoint(
+                            session.cache_mut(),
+                            &mut lease,
+                            Some(compute_stream),
+                        ) {
+                            Ok(pair) => pair,
+                            Err(PoolError::Denied(Denied::Busy {
+                                needed_pages,
+                                needed_slots,
+                                ..
+                            })) => {
+                                session.prepare_gpu_capacity(needed_pages, needed_slots)?;
+                                turn_pool
+                                    .checkpoint(
+                                        session.cache_mut(),
+                                        &mut lease,
+                                        Some(compute_stream),
+                                    )
+                                    .map_err(map_pool_err)?
+                            }
+                            Err(err) => return Err(map_pool_err(err)),
+                        };
+                        if let Some(sid) = ckpt.slot_id() {
+                            used_slots.insert(sid);
+                        }
+                        let has_ckpt_slot = ckpt.has_slot();
+                        self.engine.apply_copy_plan_async(&ckpt_plan)?;
+                        let snap_sync = session.record_engine_compute_sync(compute_stream)?;
+                        ckpt.record_read(session.cache_mut(), snap_sync);
+                        session.record_copy_plan_reads(&ckpt_plan, snap_sync)?;
+                        drop(ckpt);
+                        drop(ckpt_plan);
+                        published_turn += lease.shared_pages().saturating_sub(shared_before)
+                            + usize::from(has_ckpt_slot);
                     }
                     logits
                 };
                 let top5 = log_softmax_top_k(&first_logits, 5)?;
 
-                // Seal newly completed full prompt pages directly in place in the VeriCache ledger.
+                // Freeze newly completed full prompt pages directly in place in VeriCache.
                 published_turn += turn_pool
-                    .seal_full_pages(session.ledger(), &mut lease, Some(compute_stream))
+                    .seal_full_pages(session.cache_mut(), &mut lease, Some(compute_stream))
                     .map_err(map_pool_err)?;
-                let _ = turn_pool.poll(session.ledger()).map_err(map_pool_err)?;
+                let _ = session.poll()?;
 
                 // Generate turn output tokens.
                 let eos = self.bundle.tokenizer.eos_token_ids();
                 let mut output_tokens = Vec::with_capacity(max_output_tokens);
                 let mut filled_tokens = prompt.to_vec();
+                if let Some(sid) = lease.slot_id() {
+                    used_slots.insert(sid);
+                }
                 let mut cur_logits = first_logits.clone();
                 for step_idx in 0..max_output_tokens {
                     let tok = sample_from_logits(
@@ -280,18 +322,44 @@ impl GpuModelRunner<'_> {
                     let mut rows = self.exec_batch_logits(&batch)?;
                     lease.advance_filled_tokens(&[tok]).map_err(map_pool_err)?;
                     filled_tokens.push(tok);
-                    if !self.state_layout.per_seq_states.is_empty()
-                        && filled_tokens.len().is_multiple_of(primary_tpp)
-                        && let Some(slot_id) = lease.slot_id()
-                    {
-                        published_turn += publish_per_seq_snapshot(
-                            session,
-                            &resident,
-                            &layout,
-                            &self.state_layout.per_seq_states,
-                            slot_id,
-                            &filled_tokens,
-                        )?;
+                    let shared_before = lease.shared_pages();
+                    if has_per_seq && filled_tokens.len().is_multiple_of(primary_tpp) {
+                        let ckpt_res = match turn_pool.checkpoint(
+                            session.cache_mut(),
+                            &mut lease,
+                            Some(compute_stream),
+                        ) {
+                            Ok(pair) => Some(pair),
+                            Err(PoolError::Denied(Denied::Busy {
+                                needed_pages,
+                                needed_slots,
+                                ..
+                            })) => {
+                                session.prepare_gpu_capacity(needed_pages, needed_slots)?;
+                                turn_pool
+                                    .checkpoint(
+                                        session.cache_mut(),
+                                        &mut lease,
+                                        Some(compute_stream),
+                                    )
+                                    .ok()
+                            }
+                            Err(_) => None,
+                        };
+                        if let Some((ckpt, ckpt_plan)) = ckpt_res {
+                            if let Some(sid) = ckpt.slot_id() {
+                                used_slots.insert(sid);
+                            }
+                            let has_ckpt_slot = ckpt.has_slot();
+                            self.engine.apply_copy_plan_async(&ckpt_plan)?;
+                            let snap_sync = session.record_engine_compute_sync(compute_stream)?;
+                            ckpt.record_read(session.cache_mut(), snap_sync);
+                            session.record_copy_plan_reads(&ckpt_plan, snap_sync)?;
+                            drop(ckpt);
+                            drop(ckpt_plan);
+                            published_turn += lease.shared_pages().saturating_sub(shared_before)
+                                + usize::from(has_ckpt_slot);
+                        }
                     }
                     cur_logits = rows.pop().ok_or_else(|| {
                         CudaError::cuda_driver(
@@ -303,36 +371,29 @@ impl GpuModelRunner<'_> {
                     })?;
                 }
 
-                // Seal newly formed full pages across prompt + generated response.
+                // Freeze newly formed full pages across prompt + generated response.
                 published_turn += turn_pool
-                    .seal_full_pages(session.ledger(), &mut lease, Some(compute_stream))
+                    .seal_full_pages(session.cache_mut(), &mut lease, Some(compute_stream))
                     .map_err(map_pool_err)?;
                 total_published_chunks += published_turn;
 
                 // Record read watermark and retire in-flight seals before optional cascade.
                 let read_sync = session.record_engine_compute_sync(compute_stream)?;
-                lease.record_read(session.ledger(), read_sync);
+                lease.record_read(session.cache_mut(), read_sync);
                 self.engine.synchronize_compute()?;
-                let _ = turn_pool.poll(session.ledger()).map_err(map_pool_err)?;
+                let _ = session.poll()?;
 
                 let wipe_pages = lease.page_table().to_vec();
-                let wipe_slot = lease.slot_id();
+                if let Some(sid) = lease.slot_id() {
+                    used_slots.insert(sid);
+                }
+                let wipe_slots: Vec<u32> = used_slots.into_iter().collect();
                 drop(lease);
-                let _ = turn_pool.poll(session.ledger()).map_err(map_pool_err)?;
+                let _ = session.poll()?;
 
                 if vc_cfg.evict_gpu_between_turns {
-                    let per_seq_refs: Vec<&str> = self
-                        .state_layout
-                        .per_seq_states
-                        .iter()
-                        .map(String::as_str)
-                        .collect();
-                    let _ = session.evict_all_cold_pages_and_wipe_vmm(
-                        &wipe_pages,
-                        wipe_slot,
-                        &per_seq_refs,
-                    )?;
-                    let _ = turn_pool.poll(session.ledger()).map_err(map_pool_err)?;
+                    let _ = session.evict_all_cold_pages_and_wipe_vmm(&wipe_pages, &wipe_slots)?;
+                    let _ = session.poll()?;
                 }
 
                 turn_outputs.push(RunTurnOutput {
@@ -365,162 +426,4 @@ impl GpuModelRunner<'_> {
             turns: turn_outputs,
         })
     }
-}
-
-pub(crate) type SlotKeyGroup = (String, Vec<ObjectKey>);
-
-pub(crate) struct VeriCacheLayout<'a> {
-    pub(crate) ns: &'a KeyNamespace,
-    pub(crate) tpp: usize,
-    pub(crate) frame_size: usize,
-}
-
-pub(crate) struct FetchedPerSeqBlobs {
-    pub(crate) blobs: Vec<(String, Vec<u8>)>,
-    pub(crate) dram_hits: usize,
-    pub(crate) nvme_hits: usize,
-}
-
-pub(crate) fn fetch_per_seq_blobs(
-    session: &mut ResidentCacheSession<'_, '_, '_>,
-    per_seq_hit_keys: &[SlotKeyGroup],
-) -> Result<Option<FetchedPerSeqBlobs>, CudaError> {
-    let mut blobs = Vec::with_capacity(per_seq_hit_keys.len());
-    let mut dram_hits = 0usize;
-    let mut nvme_hits = 0usize;
-    for (state_name, keys) in per_seq_hit_keys {
-        let Some(blob) = session.fetch_per_seq_slot_bytes(state_name, keys)? else {
-            return Ok(None);
-        };
-        for hit in blob.hits {
-            match hit.location {
-                HitLocation::LocalDram => dram_hits += 1,
-                HitLocation::LocalNvme => nvme_hits += 1,
-                _ => {}
-            }
-        }
-        blobs.push((state_name.clone(), blob.bytes));
-    }
-    Ok(Some(FetchedPerSeqBlobs {
-        blobs,
-        dram_hits,
-        nvme_hits,
-    }))
-}
-
-pub(crate) fn probe_cached_prefix(
-    session: &ResidentCacheSession<'_, '_, '_>,
-    resident: &makos_cuda::ResidentResources,
-    layout: &VeriCacheLayout<'_>,
-    per_seq_states: &[String],
-    prompt: &[u32],
-    max_pages: usize,
-) -> Result<(usize, Vec<SlotKeyGroup>), CudaError> {
-    let VeriCacheLayout {
-        ns,
-        tpp,
-        frame_size,
-    } = *layout;
-    if max_pages == 0 {
-        return Ok((0, Vec::new()));
-    }
-
-    let mut hasher = PrefixHasher::new();
-    let mut digests = Vec::with_capacity(max_pages);
-    let mut merged_keys = Vec::with_capacity(max_pages);
-    for p in 0..max_pages {
-        hasher.update_tokens(&prompt[p * tpp..(p + 1) * tpp]);
-        let digest = hasher.digest();
-        digests.push(digest);
-        merged_keys.push(ns.derive_full_page_key(digest, p as u64));
-    }
-
-    // Find the longest contiguous merged-frame prefix cached locally.
-    let probes = session.probe_local(&merged_keys);
-    let mut min_contiguous_pages = 0usize;
-    for loc in probes {
-        if loc.is_some() {
-            min_contiguous_pages += 1;
-        } else {
-            break;
-        }
-    }
-
-    // If PerSeq states exist, walk down from `min_contiguous_pages` to find the longest prefix
-    // that also has a cached PerSeq snapshot at exact `pages * tpp`.
-    let mut final_pages = min_contiguous_pages;
-    let mut final_slot_keys = Vec::new();
-    if !per_seq_states.is_empty() {
-        final_pages = 0;
-        for cand_pages in (1..=min_contiguous_pages).rev() {
-            let tok_len = (cand_pages * tpp) as u64;
-            let digest = digests[cand_pages - 1];
-            let mut all_present = true;
-            let mut candidate_slot_keys = Vec::with_capacity(per_seq_states.len());
-            for state_name in per_seq_states {
-                let pool_ref = resident.state(state_name).ok_or_else(|| {
-                    CudaError::caller_api(state_name, "resident state", "missing", "state missing")
-                })?;
-                let (_, slot_bytes) = pool_ref.slot_span(1)?;
-                let ks = ns
-                    .chunk_keys_for_per_seq_slot(
-                        state_name,
-                        digest,
-                        tok_len,
-                        slot_bytes as u64,
-                        frame_size,
-                    )
-                    .map_err(map_pool_err)?;
-                let slot_probes = session.probe_local(&ks);
-                if slot_probes.iter().all(|loc| loc.is_some()) {
-                    candidate_slot_keys.push((state_name.clone(), ks));
-                } else {
-                    all_present = false;
-                    break;
-                }
-            }
-            if all_present {
-                final_pages = cand_pages;
-                final_slot_keys = candidate_slot_keys;
-                break;
-            }
-        }
-    }
-
-    Ok((final_pages, final_slot_keys))
-}
-
-pub(crate) fn publish_per_seq_snapshot(
-    session: &mut ResidentCacheSession<'_, '_, '_>,
-    resident: &makos_cuda::ResidentResources,
-    layout: &VeriCacheLayout<'_>,
-    per_seq_states: &[String],
-    slot_id: u32,
-    tokens: &[u32],
-) -> Result<usize, CudaError> {
-    let VeriCacheLayout { ns, frame_size, .. } = *layout;
-    let exact_digest = PrefixHasher::digest_of(tokens);
-    let mut published = 0usize;
-    for state_name in per_seq_states {
-        let pool_ref = resident.state(state_name).ok_or_else(|| {
-            CudaError::caller_api(
-                state_name,
-                "resident state",
-                "missing",
-                "state pool missing",
-            )
-        })?;
-        let (_, slot_bytes) = pool_ref.slot_span(slot_id)?;
-        let ks = ns
-            .chunk_keys_for_per_seq_slot(
-                state_name,
-                exact_digest,
-                tokens.len() as u64,
-                slot_bytes as u64,
-                frame_size,
-            )
-            .map_err(map_pool_err)?;
-        published += session.publish_per_seq_slot(state_name, slot_id, &ks)?;
-    }
-    Ok(published)
 }

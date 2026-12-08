@@ -43,8 +43,8 @@ impl CacheCore {
             self.ledger == after_lease.ledger,
             after_lease.frames.same_directory(&before.frames),
             self.frames.same_directory(&after_lease.frames),
-            after_lease.frames.preserves_initializing(&before.frames, None),
-            self.frames.preserves_initializing(&after_lease.frames, None),
+            after_lease.frames.preserves_in_flight(&before.frames, None),
+            self.frames.preserves_in_flight(&after_lease.frames, None),
             after_lease.frames.preserves_fenced_leases(&before.frames),
             self.frames.preserves_fenced_leases(&after_lease.frames),
             src_frame.0 < after_lease.frames.metas.len(),
@@ -65,9 +65,9 @@ impl CacheCore {
         ensures
             self.timelines.only_watermarks(&before.timelines),
             self.frames.same_directory(&before.frames),
-            self.frames.preserves_initializing(&before.frames, None),
+            self.frames.preserves_in_flight(&before.frames, None),
             self.frames.preserves_fenced_leases(&before.frames),
-            before.frames.meta(dst_frame).state != STATE_INITIALIZING,
+            !FrameTable::is_in_flight_state(before.frames.meta(dst_frame).state),
             src_frame != dst_frame,
             self.frames.frame(src_frame).slot.loc != self.frames.frame(dst_frame).slot.loc,
             self.frames.frame(src_frame).slot.slot_len == self.frames.frame(
@@ -102,9 +102,10 @@ impl CacheCore {
             assert(after_lease.frames.frame(g).slot == before.frames.frame(g).slot);
         }
         assert forall|g: FrameId|
-            g.0 < before.frames.metas.len() && (#[trigger] before.frames.meta(g)).state
-                == STATE_INITIALIZING implies self.frames.meta(g) == before.frames.meta(g)
-            && self.frames.frame(g) == before.frames.frame(g) by {
+            g.0 < before.frames.metas.len() && FrameTable::is_in_flight_state(
+                (#[trigger] before.frames.meta(g)).state,
+            ) implies self.frames.meta(g) == before.frames.meta(g) && self.frames.frame(g)
+            == before.frames.frame(g) by {
             assert(after_lease.frames.meta(g) == before.frames.meta(g));
         }
         assert forall|g: FrameId| g.0 < before.frames.metas.len() implies {
@@ -140,8 +141,9 @@ impl CacheCore {
             self.timelines.only_watermarks(&after_lease.timelines),
             after_lease.frames.same_directory(&before.frames),
             self.frames.same_directory(&after_lease.frames),
-            after_lease.frames.preserves_initializing(&before.frames, None),
-            self.frames.preserves_initializing(&after_lease.frames, None),
+            after_lease.frames.preserves_in_flight(&before.frames, None),
+            self.frames.preserves_in_flight(&after_lease.frames, Some(src_frame)),
+            after_lease.frames.meta(src_frame).state == STATE_PUBLISHED,
             after_lease.frames.preserves_fenced_leases(&before.frames),
             self.frames.preserves_fenced_leases(&after_lease.frames),
             src_frame.0 < before.frames.metas.len(),
@@ -182,7 +184,7 @@ impl CacheCore {
         ensures
             self.timelines.only_watermarks(&before.timelines),
             self.frames.same_directory(&before.frames),
-            self.frames.preserves_initializing(&before.frames, None),
+            self.frames.preserves_in_flight(&before.frames, None),
             self.frames.preserves_fenced_leases(&before.frames),
             self.frames.same_other_pins(&before.frames, None),
             self.active_leases@ == before.active_leases@,
@@ -232,9 +234,10 @@ impl CacheCore {
             }
         }
         assert forall|g: FrameId|
-            g.0 < before.frames.metas.len() && (#[trigger] before.frames.meta(g)).state
-                == STATE_INITIALIZING implies self.frames.meta(g) == before.frames.meta(g)
-            && self.frames.frame(g) == before.frames.frame(g) by {
+            g.0 < before.frames.metas.len() && FrameTable::is_in_flight_state(
+                (#[trigger] before.frames.meta(g)).state,
+            ) implies self.frames.meta(g) == before.frames.meta(g) && self.frames.frame(g)
+            == before.frames.frame(g) by {
             assert(after_lease.frames.meta(g) == before.frames.meta(g));
         }
         assert forall|g: FrameId| g.0 < before.frames.metas.len() implies {
@@ -289,7 +292,7 @@ impl CacheCore {
                     ==> #[trigger] old(self).active_leases[s] == before.active_leases[s],
             old(self).free_lease_slots.len() + 1 == before.free_lease_slots.len(),
             old(self).frames.same_directory(&before.frames),
-            old(self).frames.preserves_initializing(&before.frames, None),
+            old(self).frames.preserves_in_flight(&before.frames, None),
             old(self).frames.same_other_pins(&before.frames, Some(src_frame)),
             old(self).frames.preserves_fenced_leases(&before.frames),
             src_frame.0 < before.frames.metas.len(),
@@ -353,7 +356,7 @@ impl CacheCore {
             final(self).version_registry == before.version_registry,
             final(self).timelines.only_watermarks(&before.timelines),
             final(self).frames.same_directory(&before.frames),
-            final(self).frames.preserves_initializing(&before.frames, None),
+            final(self).frames.preserves_in_flight(&before.frames, None),
             final(self).frames.preserves_fenced_leases(&before.frames),
             r matches Err(_) ==> {
                 &&& final(self).active_leases@ == before.active_leases@
@@ -366,7 +369,7 @@ impl CacheCore {
                 &&& hop.src_frame != hop.dst_frame
                 &&& hop.src_frame.0 < final(self).frames.metas.len()
                 &&& hop.dst_frame.0 < final(self).frames.metas.len()
-                &&& before.frames.meta(hop.dst_frame).state != STATE_INITIALIZING
+                &&& !FrameTable::is_in_flight_state(before.frames.meta(hop.dst_frame).state)
                 &&& hop.src_slot@ == final(self).frames.frame(hop.src_frame).slot
                 &&& hop.dst_slot@ == final(self).frames.frame(hop.dst_frame).slot
                 &&& hop.src_slot@.slot_len == hop.dst_slot@.slot_len
@@ -400,8 +403,19 @@ impl CacheCore {
                     },
                 )
                 &&& final(self).free_lease_slots.len() + 1 == before.free_lease_slots.len()
-                &&& final(self).frames.meta(hop.dst_frame).state == STATE_INITIALIZING
+                &&& final(self).frames.meta(hop.dst_frame).state == STATE_SEALING
                 &&& !final(self).frames.meta(hop.dst_frame).queued()
+                &&& !final(self).frames.meta(hop.dst_frame).reserved()
+                &&& final(self).frames.meta(hop.dst_frame).token_checked_out()
+                &&& !final(self).frames.meta(hop.dst_frame).overflow()
+                &&& forall|j: int|
+                    0 <= j < 4 ==> final(self).timelines.retired(
+                        #[trigger] final(self).frames.meta(hop.dst_frame).inline_read_tickets[j],
+                    )
+                &&& forall|j: int|
+                    0 <= j < 4 ==> #[trigger] final(self).frames.meta(
+                        hop.dst_frame,
+                    ).inline_read_tickets[j] == Ticket::NONE
                 &&& final(self).frames.frame(hop.dst_frame).tier == dst_tier
                 &&& final(self).frames.frame(hop.dst_frame).bound_key == Some(hop.key)
                 &&& final(self).frames.frame(hop.dst_frame).bound_version == Some(hop.version)
@@ -427,7 +441,7 @@ impl CacheCore {
         hide(CacheCore::well_formed);
         hide(replica_valid);
         hide(FrameTable::same_directory);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(FrameTable::same_other_pins);
         hide(FrameTable::preserves_fenced_leases);
         let ghost after_lease = *self;
@@ -530,7 +544,7 @@ impl CacheCore {
             final(self).version_registry_spec() == old(self).version_registry_spec(),
             final(self).timelines_spec().only_watermarks(&old(self).timelines_spec()),
             final(self).frames_spec().same_directory(&old(self).frames_spec()),
-            final(self).frames_spec().preserves_initializing(&old(self).frames_spec(), None),
+            final(self).frames_spec().preserves_in_flight(&old(self).frames_spec(), None),
             final(self).frames_spec().preserves_fenced_leases(&old(self).frames_spec()),
             final(shares).well_formed(),
             final(shares).id() == old(self).instance_id(),
@@ -548,7 +562,9 @@ impl CacheCore {
                 &&& hop.src_frame != hop.dst_frame
                 &&& hop.src_frame.0 < final(self).frames_spec().metas_spec().len()
                 &&& hop.dst_frame.0 < final(self).frames_spec().metas_spec().len()
-                &&& old(self).frames_spec().meta(hop.dst_frame).state != STATE_INITIALIZING
+                &&& !FrameTable::is_in_flight_state(
+                    old(self).frames_spec().meta(hop.dst_frame).state,
+                )
                 &&& hop.src_slot@ == final(self).frames_spec().frame(hop.src_frame).slot
                 &&& hop.dst_slot@ == final(self).frames_spec().frame(hop.dst_frame).slot
                 &&& hop.src_slot@.slot_len == hop.dst_slot@.slot_len
@@ -589,8 +605,21 @@ impl CacheCore {
                 &&& final(self).free_lease_slots_spec().len() + 1 == old(
                     self,
                 ).free_lease_slots_spec().len()
-                &&& final(self).frames_spec().meta(hop.dst_frame).state == STATE_INITIALIZING
+                &&& final(self).frames_spec().meta(hop.dst_frame).state == STATE_SEALING
                 &&& !final(self).frames_spec().meta(hop.dst_frame).queued()
+                &&& !final(self).frames_spec().meta(hop.dst_frame).reserved()
+                &&& final(self).frames_spec().meta(hop.dst_frame).token_checked_out()
+                &&& !final(self).frames_spec().meta(hop.dst_frame).overflow()
+                &&& forall|j: int|
+                    0 <= j < 4 ==> final(self).timelines_spec().retired(
+                        #[trigger] final(self).frames_spec().meta(
+                            hop.dst_frame,
+                        ).inline_read_tickets[j],
+                    )
+                &&& forall|j: int|
+                    0 <= j < 4 ==> #[trigger] final(self).frames_spec().meta(
+                        hop.dst_frame,
+                    ).inline_read_tickets[j] == Ticket::NONE
                 &&& final(self).frames_spec().frame(hop.dst_frame).tier == dst_tier
                 &&& final(self).frames_spec().frame(hop.dst_frame).bound_key == Some(hop.key)
                 &&& final(self).frames_spec().frame(hop.dst_frame).bound_version == Some(
@@ -681,12 +710,18 @@ impl CacheCore {
                 old(self).kernel_view(),
             ),
             hop.dst_frame.0 < old(self).frames_spec().metas_spec().len(),
-            old(self).frames_spec().meta(hop.dst_frame).state == STATE_INITIALIZING,
+            !FrameTable::is_in_flight_state(
+                old(self).frames_spec().meta(hop.src_lease.frame_spec()).state,
+            ),
+            old(self).frames_spec().meta(hop.dst_frame).state == STATE_SEALING,
             !old(self).frames_spec().meta(hop.dst_frame).queued(),
+            !old(self).frames_spec().meta(hop.dst_frame).reserved(),
             old(self).frames_spec().frame(hop.dst_frame).token is None,
+            old(self).frames_spec().frame(hop.dst_frame).bound_key is Some,
+            old(self).frames_spec().frame(hop.dst_frame).bound_version is Some,
             old(self).frames_spec().frame(hop.dst_frame).slot == hop.dst_slot@,
             slot_is_owned(dst_tok, old(self).instance_id(), hop.dst_slot@.loc),
-            slot_frontier(dst_tok).readers.is_empty(),
+            slot_frontier(dst_tok).readers.subset_of(old(self).citations()),
             slot_frontier(dst_tok).last_writer == Some(dst_cert.writer),
             old(self).frames_spec().versions_spec()@.contains_key(
                 old(self).frames_spec().frame(hop.dst_frame).bound_version.unwrap(),
@@ -723,20 +758,32 @@ impl CacheCore {
                 dst_cert.bytes,
             ),
             final(self).spec_spec()@.catalog == old(self).spec_spec()@.catalog.insert(
-                old(self).frames_spec().frame(hop.dst_frame).bound_key.unwrap(),
+                (
+                    old(self).catalog_spec().tier_arena_spec(
+                        old(self).frames_spec().frame(hop.dst_frame).tier,
+                    ),
+                    old(self).frames_spec().frame(hop.dst_frame).bound_key.unwrap(),
+                ),
                 old(self).frames_spec().frame(hop.dst_frame).bound_version.unwrap(),
             ),
             final(self).frames_spec().meta(hop.dst_frame).state == STATE_PUBLISHED,
             final(self).frames_spec().frame(hop.dst_frame).cert == Some(dst_cert),
             final(self).frames_spec().same_layout(&old(self).frames_spec()),
-            final(self).frames_spec().preserves_initializing(
+            final(self).frames_spec().preserves_in_flight(
                 &old(self).frames_spec(),
                 Some(hop.dst_frame),
             ),
             final(self).frames_spec().preserves_fenced_leases(&old(self).frames_spec()),
             final(self).catalog_spec().slot(
-                old(self).frames_spec().frame(hop.dst_frame).bound_key.unwrap(),
-                old(self).frames_spec().frame(hop.dst_frame).tier.index() as int,
+                ScopedKey::new(
+                    old(self).catalog_spec().tier_arena_spec(
+                        old(self).frames_spec().frame(hop.dst_frame).tier,
+                    ),
+                    old(self).frames_spec().frame(hop.dst_frame).bound_key.unwrap(),
+                ),
+                old(self).catalog_spec().tier_local_slot_spec(
+                    old(self).frames_spec().frame(hop.dst_frame).tier,
+                ) as int,
             ) == Some(hop.dst_frame),
             final(self).active_leases_spec().len() == old(self).active_leases_spec().len(),
             final(self).active_leases_spec()[hop.src_lease.slot_spec() as int].is_none(),
@@ -757,12 +804,22 @@ impl CacheCore {
             final(self).version_seq_limit_spec() == old(self).version_seq_limit_spec(),
             final(self).version_registry_spec() == old(self).version_registry_spec(),
     {
+        hide(CacheCore::well_formed);
+        hide(CacheCore::service);
+        hide(FrameTable::consistent);
+        hide(ServiceSpec::well_formed);
+        hide(ServiceSpec::valid_versions);
+        hide(ServiceSpec::directory_valid);
+        hide(ServiceSpec::valid_arena_frame_sizes);
+        hide(replica_valid);
+        let ghost before = *self;
         self.release_local_lease(
             hop.src_lease,
             Tracked(src_cap),
             src_read_ticket,
             Tracked(instance),
         ).unwrap();
+        let ghost mid = *self;
         let write_handle = WriteHandle {
             frame: hop.dst_frame,
             tier: hop.dst_tier,
@@ -771,6 +828,12 @@ impl CacheCore {
             slot: hop.dst_slot,
         };
         self.finish_write(write_handle, Tracked(dst_tok), dst_write_ticket, Ghost(dst_cert));
+        proof {
+            assert(mid.frames.preserves_in_flight(&before.frames, None));
+            assert(self.frames.preserves_in_flight(&before.frames, Some(hop.dst_frame))) by {
+                reveal(FrameTable::preserves_in_flight);
+            };
+        }
     }
 
     /// Release the source local `ShareCap` and abort the destination frame back
@@ -798,8 +861,18 @@ impl CacheCore {
                 old(self).kernel_view(),
             ),
             hop.dst_frame.0 < old(self).frames_spec().metas_spec().len(),
-            old(self).frames_spec().meta(hop.dst_frame).state == STATE_INITIALIZING,
+            !FrameTable::is_in_flight_state(
+                old(self).frames_spec().meta(hop.src_lease.frame_spec()).state,
+            ),
+            old(self).frames_spec().meta(hop.dst_frame).state == STATE_SEALING,
             !old(self).frames_spec().meta(hop.dst_frame).queued(),
+            !old(self).frames_spec().meta(hop.dst_frame).reserved(),
+            old(self).frames_spec().meta(hop.dst_frame).token_checked_out(),
+            !old(self).frames_spec().meta(hop.dst_frame).overflow(),
+            forall|j: int|
+                0 <= j < 4 ==> old(self).timelines_spec().retired(
+                    #[trigger] old(self).frames_spec().meta(hop.dst_frame).inline_read_tickets[j],
+                ),
             old(self).frames_spec().frame(hop.dst_frame).tier == hop.dst_tier,
             old(self).frames_spec().frame(hop.dst_frame).slot == hop.dst_slot@,
             old(self).frames_spec().frame(hop.dst_frame).token is None,
@@ -809,7 +882,7 @@ impl CacheCore {
             final(self).well_formed(),
             final(self).spec_spec() == old(self).spec_spec(),
             final(self).frames_spec().same_directory(&old(self).frames_spec()),
-            final(self).frames_spec().preserves_initializing(
+            final(self).frames_spec().preserves_in_flight(
                 &old(self).frames_spec(),
                 Some(hop.dst_frame),
             ),
@@ -836,12 +909,22 @@ impl CacheCore {
             final(self).version_seq_limit_spec() == old(self).version_seq_limit_spec(),
             final(self).version_registry_spec() == old(self).version_registry_spec(),
     {
+        hide(CacheCore::well_formed);
+        hide(CacheCore::service);
+        hide(FrameTable::consistent);
+        hide(ServiceSpec::well_formed);
+        hide(ServiceSpec::valid_versions);
+        hide(ServiceSpec::directory_valid);
+        hide(ServiceSpec::valid_arena_frame_sizes);
+        hide(replica_valid);
+        let ghost before = *self;
         self.release_local_lease(
             hop.src_lease,
             Tracked(src_cap),
             src_read_ticket,
             Tracked(instance),
         ).unwrap();
+        let ghost mid = *self;
         let write_handle = WriteHandle {
             frame: hop.dst_frame,
             tier: hop.dst_tier,
@@ -850,6 +933,12 @@ impl CacheCore {
             slot: hop.dst_slot,
         };
         self.abort_write(write_handle, Tracked(dst_tok));
+        proof {
+            assert(mid.frames.preserves_in_flight(&before.frames, None));
+            assert(self.frames.preserves_in_flight(&before.frames, Some(hop.dst_frame))) by {
+                reveal(FrameTable::preserves_in_flight);
+            };
+        }
     }
 }
 

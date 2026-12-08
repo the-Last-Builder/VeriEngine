@@ -12,9 +12,9 @@ pub(super) struct PreparedLeaseBind {
 impl PreparedLeaseBind {
     pub open(super) spec fn valid(self, backend: &RdmaBackend, core: &CacheCore) -> bool {
         let slab = if self.in_host {
-            backend.effective_host_mr_spec()
+            backend.host_mr_for_frame_spec(self.frame)
         } else {
-            backend.effective_gpu_mr_spec()
+            backend.gpu_mr_for_frame_spec(self.frame)
         };
         &&& self.frame.0 < core.frames_spec().metas_spec().len()
         &&& self.mw_slot < backend.window_pool.slots.len()
@@ -38,8 +38,8 @@ impl PreparedLeaseBind {
             self.valid(before, core),
             bind_reservations_preserved(before, after),
             after.qp == before.qp,
-            after.effective_host_mr_spec() == before.effective_host_mr_spec(),
-            after.effective_gpu_mr_spec() == before.effective_gpu_mr_spec(),
+            after.host_mrs == before.host_mrs,
+            after.gpu_mrs == before.gpu_mrs,
             updated.frames_spec().same_directory(&core.frames_spec()),
         ensures
             self.valid(after, updated),
@@ -73,7 +73,7 @@ pub open(super) spec fn bind_reservations_preserved(
         }
 }
 
-impl<'a> RdmaBackend<'a> {
+impl RdmaBackend {
     pub(super) fn post_prepared_lease_binds(
         &self,
         core: &CacheCore,
@@ -92,9 +92,6 @@ impl<'a> RdmaBackend<'a> {
             out.1.is_none() ==> out.0 == binds.len(),
     {
         hide(CacheCore::well_formed);
-        proof {
-            self.lemma_effective_slabs_wf(core);
-        }
         let ghost original = binds@;
         let count = binds.len();
         let mut requests = Vec::with_capacity(count);
@@ -125,12 +122,12 @@ impl<'a> RdmaBackend<'a> {
             let item = remaining.next().unwrap();
             proof {
                 reveal(RdmaBackend::well_formed);
-                self.lemma_effective_slabs_wf(core);
+                self.lemma_mr_frame_ownership_disjoint(core, item.frame);
             }
             let slab = if item.in_host {
-                self.effective_host_mr().unwrap()
+                self.host_mr_for_frame(item.frame).unwrap()
             } else {
-                self.effective_gpu_mr().unwrap()
+                self.gpu_mr_for_frame(item.frame).unwrap()
             };
             proof {
                 lemma_slab_frame_slot(
@@ -192,7 +189,7 @@ impl<'a> RdmaBackend<'a> {
             final(core).version_seq_limit_spec() == old(core).version_seq_limit_spec(),
             final(core).active_leases_spec() == old(core).active_leases_spec(),
             final(core).frames_spec().same_directory(&old(core).frames_spec()),
-            final(core).frames_spec().preserves_initializing(&old(core).frames_spec(), None),
+            final(core).frames_spec().preserves_in_flight(&old(core).frames_spec(), None),
             peer_foreign_shares_preserved(
                 old(core),
                 final(core),
@@ -205,10 +202,8 @@ impl<'a> RdmaBackend<'a> {
             final(self).timeline_id_spec() == old(self).timeline_id_spec(),
             final(self).peer_node_spec() == old(self).peer_node_spec(),
             final(self).qp_spec() == old(self).qp_spec(),
-            final(self).host_mr_spec() == old(self).host_mr_spec(),
-            final(self).gpu_mr_spec() == old(self).gpu_mr_spec(),
-            final(self).shared_host_mr_spec() == old(self).shared_host_mr_spec(),
-            final(self).shared_gpu_mr_spec() == old(self).shared_gpu_mr_spec(),
+            final(self).host_mrs_spec() == old(self).host_mrs_spec(),
+            final(self).gpu_mrs_spec() == old(self).gpu_mrs_spec(),
             final(self).pending() == old(self).pending(),
             final(self).completed_pulls_spec() == old(self).completed_pulls_spec(),
             r.is_err() ==> final(self).active_leases_spec() == old(self).active_leases_spec(),
@@ -286,7 +281,7 @@ impl<'a> RdmaBackend<'a> {
             final(core).version_seq_limit_spec() == old(core).version_seq_limit_spec(),
             final(core).active_leases_spec() == old(core).active_leases_spec(),
             final(core).frames_spec().same_directory(&old(core).frames_spec()),
-            final(core).frames_spec().preserves_initializing(&old(core).frames_spec(), None),
+            final(core).frames_spec().preserves_in_flight(&old(core).frames_spec(), None),
             peer_foreign_shares_preserved(
                 old(core),
                 final(core),
@@ -299,10 +294,8 @@ impl<'a> RdmaBackend<'a> {
             final(self).timeline_id == old(self).timeline_id,
             final(self).peer_node == old(self).peer_node,
             final(self).qp == old(self).qp,
-            final(self).host_mr == old(self).host_mr,
-            final(self).gpu_mr == old(self).gpu_mr,
-            final(self).shared_host_mr == old(self).shared_host_mr,
-            final(self).shared_gpu_mr == old(self).shared_gpu_mr,
+            final(self).host_mrs == old(self).host_mrs,
+            final(self).gpu_mrs == old(self).gpu_mrs,
             final(self).pending() == old(self).pending(),
             final(self).completed_pulls == old(self).completed_pulls,
             r.is_err() ==> final(self).active_leases == old(self).active_leases
@@ -344,27 +337,25 @@ impl<'a> RdmaBackend<'a> {
         hide(replica_valid);
         hide(complete_receipts);
         hide(FrameTable::same_directory);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(FrameTable::same_other_pins);
         hide(ActiveRemoteLease::valid);
         hide(PreparedLeaseBind::valid);
         hide(rdma_lease_index_spec);
-        let in_host = match self.effective_host_mr() {
-            Some(s) => s.owns_frame(frame),
-            None => false,
-        };
+        proof {
+            reveal(RdmaBackend::well_formed);
+            self.lemma_mr_frame_ownership_disjoint(core, frame);
+        }
+        let in_host = self.host_mr_for_frame(frame).is_some();
         let in_gpu = if in_host {
             false
         } else {
-            match self.effective_gpu_mr() {
-                Some(s) => s.owns_frame(frame),
-                None => false,
-            }
+            self.gpu_mr_for_frame(frame).is_some()
         };
         if !in_host && !in_gpu {
             proof {
                 reveal(FrameTable::same_directory);
-                reveal(FrameTable::preserves_initializing);
+                reveal(FrameTable::preserves_in_flight);
                 lemma_foreign_shares_refl(core, self.active_leases@);
             }
             return Err(CoreError::UnsupportedTier);
@@ -372,7 +363,7 @@ impl<'a> RdmaBackend<'a> {
         if self.cq.in_flight_count() >= self.cq.capacity_exec() {
             proof {
                 reveal(FrameTable::same_directory);
-                reveal(FrameTable::preserves_initializing);
+                reveal(FrameTable::preserves_in_flight);
                 lemma_foreign_shares_refl(core, self.active_leases@);
             }
             return Err(CoreError::CapacityExhausted);
@@ -380,7 +371,7 @@ impl<'a> RdmaBackend<'a> {
         if self.next_control_wr_id >= CONTROL_WR_ID_LIMIT {
             proof {
                 reveal(FrameTable::same_directory);
-                reveal(FrameTable::preserves_initializing);
+                reveal(FrameTable::preserves_in_flight);
                 lemma_foreign_shares_refl(core, self.active_leases@);
             }
             return Err(CoreError::SequenceExhausted);
@@ -394,7 +385,7 @@ impl<'a> RdmaBackend<'a> {
             Err(e) => {
                 proof {
                     reveal(FrameTable::same_directory);
-                    reveal(FrameTable::preserves_initializing);
+                    reveal(FrameTable::preserves_in_flight);
                     lemma_foreign_shares_refl(core, self.active_leases@);
                 }
                 return Err(e);
@@ -505,11 +496,9 @@ impl<'a> RdmaBackend<'a> {
         };
         proof {
             lemma_core_wf_facts(core);
-            lemma_rdma_all_slabs_same_directory(
-                &self.host_mr,
-                &self.gpu_mr,
-                self.shared_host_mr,
-                self.shared_gpu_mr,
+            lemma_rdma_slabs_same_directory(
+                self.host_mrs@,
+                self.gpu_mrs@,
                 &before_core,
                 core,
                 self.window_pool.pd(),
@@ -523,14 +512,9 @@ impl<'a> RdmaBackend<'a> {
                 &before_core.ledger_spec()@,
                 &core.ledger_spec()@,
             );
-            if let Some(sh) = self.shared_host_mr {
-                sh.lemma_shared_wf_iff(core, self.window_pool.pd());
-            }
-            if let Some(sg) = self.shared_gpu_mr {
-                sg.lemma_shared_wf_iff(core, self.window_pool.pd());
-            }
+            old(self).lemma_mr_frame_ownership_disjoint(&before_core, frame);
             if in_host {
-                let s = self.effective_host_mr_spec().unwrap();
+                let s = self.host_mr_for_frame_spec(frame).unwrap();
                 lemma_slab_frame_slot(
                     core,
                     s.tier,
@@ -540,7 +524,7 @@ impl<'a> RdmaBackend<'a> {
                     frame,
                 );
             } else {
-                let s = self.effective_gpu_mr_spec().unwrap();
+                let s = self.gpu_mr_for_frame_spec(frame).unwrap();
                 lemma_slab_frame_slot(
                     core,
                     s.tier,
@@ -628,24 +612,22 @@ impl<'a> RdmaBackend<'a> {
             old(self).window_pool.slots[mw_slot as int].state is Binding,
             old(self).window_pool.slots[mw_slot as int].window matches Some(w) && w.state()
                 == rdma::WindowState::Unbound,
-            !(old(self).host_mr is Some && old(self).shared_host_mr is Some),
-            !(old(self).gpu_mr is Some && old(self).shared_gpu_mr is Some),
-            old(self).effective_host_mr_spec() matches Some(s) ==> s.well_formed(
-                core,
-                old(self).window_pool.pd(),
-            ),
-            old(self).effective_gpu_mr_spec() matches Some(s) ==> s.well_formed(
-                core,
-                old(self).window_pool.pd(),
-            ),
-            in_host ==> (old(self).effective_host_mr_spec() matches Some(s) && s.owns(frame)
+            old(self).host_mrs_wf(core),
+            old(self).gpu_mrs_wf(core),
+            in_host ==> (old(self).host_mr_for_frame_spec(frame) matches Some(s) && s.owns(frame)
                 && s.mr.slot_ref((frame.0 - s.first_frame.0) as nat) == core.frames_spec().frame(
                 frame,
             ).slot),
-            !in_host ==> (old(self).effective_gpu_mr_spec() matches Some(s) && s.owns(frame)
+            !in_host ==> (old(self).gpu_mr_for_frame_spec(frame) matches Some(s) && s.owns(frame)
                 && s.mr.slot_ref((frame.0 - s.first_frame.0) as nat) == core.frames_spec().frame(
                 frame,
             ).slot),
+            forall|i: int, j: int|
+                0 <= i < j < old(self).host_mrs@.len() ==> !(old(self).host_mrs@[i].owns(frame)
+                    && old(self).host_mrs@[j].owns(frame)),
+            forall|i: int, j: int|
+                0 <= i < j < old(self).gpu_mrs@.len() ==> !(old(self).gpu_mrs@[i].owns(frame)
+                    && old(self).gpu_mrs@[j].owns(frame)),
             frame.0 < core.frames_spec().metas_spec().len(),
             core.frames_spec().frame(frame).slot.is_full(),
             core.frames_spec().frame(frame).slot.well_formed(),
@@ -661,10 +643,8 @@ impl<'a> RdmaBackend<'a> {
             final(self).qp == old(self).qp,
             final(self).bitmap == old(self).bitmap,
             final(self).in_flight_ops == old(self).in_flight_ops,
-            final(self).host_mr == old(self).host_mr,
-            final(self).gpu_mr == old(self).gpu_mr,
-            final(self).shared_host_mr == old(self).shared_host_mr,
-            final(self).shared_gpu_mr == old(self).shared_gpu_mr,
+            final(self).host_mrs == old(self).host_mrs,
+            final(self).gpu_mrs == old(self).gpu_mrs,
             final(self).active_leases == old(self).active_leases,
             final(self).next_control_wr_id == old(self).next_control_wr_id,
             final(self).completed_pulls == old(self).completed_pulls,
@@ -735,10 +715,9 @@ impl<'a> RdmaBackend<'a> {
         hide(complete_receipts);
         let _ = core;
         if in_host {
-            let slab = match (&self.host_mr, self.shared_host_mr) {
-                (Some(s), _) => s,
-                (None, Some(s)) => s,
-                (None, None) => {
+            let slab = match RdmaBackend::slab_for_frame(&self.host_mrs, frame) {
+                Some(s) => s,
+                None => {
                     assert(false);
                     return Err(
                         (
@@ -762,10 +741,9 @@ impl<'a> RdmaBackend<'a> {
                 reserved,
             )
         } else {
-            let slab = match (&self.gpu_mr, self.shared_gpu_mr) {
-                (Some(s), _) => s,
-                (None, Some(s)) => s,
-                (None, None) => {
+            let slab = match RdmaBackend::slab_for_frame(&self.gpu_mrs, frame) {
+                Some(s) => s,
+                None => {
                     assert(false);
                     return Err(
                         (
@@ -802,7 +780,7 @@ impl<'a> RdmaBackend<'a> {
         Tracked(share_cap): Tracked<ShareCap>,
         Tracked(instance): Tracked<&TransferInstance>,
         Ghost(before_core): Ghost<CacheCore>,
-        Ghost(before_pool): Ghost<WindowPool<'a>>,
+        Ghost(before_pool): Ghost<WindowPool>,
         prepare: bool,
         reserved: &mut Option<PreparedLeaseBind>,
     ) -> (r: BackendResult<(RemoteLeaseHandle, u32, u32, u64)>)
@@ -844,32 +822,22 @@ impl<'a> RdmaBackend<'a> {
                 0 <= i < old(self).active_leases@.len() ==> (#[trigger] old(
                     self,
                 ).active_leases@[i]).mw_slot != mw_slot,
-            !(old(self).host_mr is Some && old(self).shared_host_mr is Some),
-            !(old(self).gpu_mr is Some && old(self).shared_gpu_mr is Some),
-            old(self).shared_host_mr matches Some(s) ==> s.well_formed_shared(
-                old(core),
-                old(self).window_pool.pd(),
-            ),
-            old(self).shared_gpu_mr matches Some(s) ==> s.well_formed_shared(
-                old(core),
-                old(self).window_pool.pd(),
-            ),
-            old(self).effective_host_mr_spec() matches Some(s) ==> s.well_formed(
-                old(core),
-                old(self).window_pool.pd(),
-            ),
-            old(self).effective_gpu_mr_spec() matches Some(s) ==> s.well_formed(
-                old(core),
-                old(self).window_pool.pd(),
-            ),
-            in_host ==> (old(self).effective_host_mr_spec() matches Some(s) && s.owns(frame)
+            old(self).host_mrs_wf(old(core)),
+            old(self).gpu_mrs_wf(old(core)),
+            in_host ==> (old(self).host_mr_for_frame_spec(frame) matches Some(s) && s.owns(frame)
                 && s.mr.slot_ref((frame.0 - s.first_frame.0) as nat) == old(
                 core,
             ).frames_spec().frame(frame).slot),
-            !in_host ==> (old(self).effective_gpu_mr_spec() matches Some(s) && s.owns(frame)
+            !in_host ==> (old(self).gpu_mr_for_frame_spec(frame) matches Some(s) && s.owns(frame)
                 && s.mr.slot_ref((frame.0 - s.first_frame.0) as nat) == old(
                 core,
             ).frames_spec().frame(frame).slot),
+            forall|i: int, j: int|
+                0 <= i < j < old(self).host_mrs@.len() ==> !(old(self).host_mrs@[i].owns(frame)
+                    && old(self).host_mrs@[j].owns(frame)),
+            forall|i: int, j: int|
+                0 <= i < j < old(self).gpu_mrs@.len() ==> !(old(self).gpu_mrs@[i].owns(frame)
+                    && old(self).gpu_mrs@[j].owns(frame)),
             rdma_window_wf(
                 old(self).in_flight_ops,
                 old(self).bitmap,
@@ -907,7 +875,7 @@ impl<'a> RdmaBackend<'a> {
             old(core).timelines_spec() == before_core.timelines_spec(),
             old(core).ledger_spec() == before_core.ledger_spec(),
             old(core).frames_spec().same_directory(&before_core.frames_spec()),
-            old(core).frames_spec().preserves_initializing(&before_core.frames_spec(), None),
+            old(core).frames_spec().preserves_in_flight(&before_core.frames_spec(), None),
             old(core).frames_spec().same_other_pins(&before_core.frames_spec(), Some(frame)),
             frame.0 < old(core).frames_spec().metas_spec().len(),
             old(core).frames_spec().meta(frame).state == STATE_PUBLISHED,
@@ -940,7 +908,7 @@ impl<'a> RdmaBackend<'a> {
             final(core).version_seq_limit_spec() == old(core).version_seq_limit_spec(),
             final(core).active_leases_spec() == old(core).active_leases_spec(),
             final(core).frames_spec().same_directory(&old(core).frames_spec()),
-            final(core).frames_spec().preserves_initializing(&before_core.frames_spec(), None),
+            final(core).frames_spec().preserves_in_flight(&before_core.frames_spec(), None),
             peer_foreign_shares_preserved(
                 &before_core,
                 final(core),
@@ -953,10 +921,8 @@ impl<'a> RdmaBackend<'a> {
             final(self).timeline_id == old(self).timeline_id,
             final(self).peer_node == old(self).peer_node,
             final(self).qp == old(self).qp,
-            final(self).host_mr == old(self).host_mr,
-            final(self).gpu_mr == old(self).gpu_mr,
-            final(self).shared_host_mr == old(self).shared_host_mr,
-            final(self).shared_gpu_mr == old(self).shared_gpu_mr,
+            final(self).host_mrs == old(self).host_mrs,
+            final(self).gpu_mrs == old(self).gpu_mrs,
             final(self).pending() == old(self).pending(),
             final(self).completed_pulls == old(self).completed_pulls,
             r.is_err() ==> final(self).active_leases == old(self).active_leases
@@ -1006,7 +972,7 @@ impl<'a> RdmaBackend<'a> {
         hide(replica_valid);
         hide(complete_receipts);
         hide(FrameTable::same_directory);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(FrameTable::same_other_pins);
         let ghost after_pin_core = *core;
         let ghost before_cq = rdma::CqSnapshot::of(self.cq);
@@ -1106,10 +1072,8 @@ impl<'a> RdmaBackend<'a> {
             final(self).timeline_id_spec() == old(self).timeline_id_spec(),
             final(self).peer_node_spec() == old(self).peer_node_spec(),
             final(self).qp_spec() == old(self).qp_spec(),
-            final(self).host_mr_spec() == old(self).host_mr_spec(),
-            final(self).gpu_mr_spec() == old(self).gpu_mr_spec(),
-            final(self).shared_host_mr_spec() == old(self).shared_host_mr_spec(),
-            final(self).shared_gpu_mr_spec() == old(self).shared_gpu_mr_spec(),
+            final(self).host_mrs_spec() == old(self).host_mrs_spec(),
+            final(self).gpu_mrs_spec() == old(self).gpu_mrs_spec(),
             final(self).cq_spec() == old(self).cq_spec(),
             final(self).pending() == old(self).pending(),
             final(self).completed_pulls_spec() == old(self).completed_pulls_spec(),
@@ -1155,7 +1119,7 @@ impl<'a> RdmaBackend<'a> {
             None => {
                 proof {
                     reveal(FrameTable::same_directory);
-                    reveal(FrameTable::preserves_initializing);
+                    reveal(FrameTable::preserves_in_flight);
                     lemma_foreign_shares_refl(core, self.active_leases@);
                 }
                 return Err(CoreError::InvalidArgument);
@@ -1164,7 +1128,7 @@ impl<'a> RdmaBackend<'a> {
         if !matches!(self.active_leases[lease_idx].state, RemoteLeaseState::Binding) {
             proof {
                 reveal(FrameTable::same_directory);
-                reveal(FrameTable::preserves_initializing);
+                reveal(FrameTable::preserves_in_flight);
                 lemma_foreign_shares_refl(core, self.active_leases@);
             }
             return Err(CoreError::WouldConflict);
@@ -1262,10 +1226,9 @@ impl<'a> RdmaBackend<'a> {
             final(self).timeline_id == old(self).timeline_id,
             final(self).peer_node == old(self).peer_node,
             final(self).qp == old(self).qp,
-            final(self).host_mr == old(self).host_mr,
-            final(self).gpu_mr == old(self).gpu_mr,
-            final(self).shared_host_mr == old(self).shared_host_mr,
-            final(self).shared_gpu_mr == old(self).shared_gpu_mr,
+            final(self).window_pool.pd() == old(self).window_pool.pd(),
+            final(self).host_mrs == old(self).host_mrs,
+            final(self).gpu_mrs == old(self).gpu_mrs,
             final(self).cq == old(self).cq,
             final(self).pending() == old(self).pending(),
             final(self).completed_pulls == old(self).completed_pulls,
@@ -1419,7 +1382,7 @@ impl<'a> RdmaBackend<'a> {
             final(core).version_seq_limit_spec() == old(core).version_seq_limit_spec(),
             final(core).active_leases_spec() == old(core).active_leases_spec(),
             final(core).frames_spec().same_directory(&old(core).frames_spec()),
-            final(core).frames_spec().preserves_initializing(&old(core).frames_spec(), None),
+            final(core).frames_spec().preserves_in_flight(&old(core).frames_spec(), None),
             peer_foreign_shares_preserved(
                 old(core),
                 final(core),
@@ -1432,10 +1395,9 @@ impl<'a> RdmaBackend<'a> {
             final(self).timeline_id == old(self).timeline_id,
             final(self).peer_node == old(self).peer_node,
             final(self).qp == old(self).qp,
-            final(self).host_mr == old(self).host_mr,
-            final(self).gpu_mr == old(self).gpu_mr,
-            final(self).shared_host_mr == old(self).shared_host_mr,
-            final(self).shared_gpu_mr == old(self).shared_gpu_mr,
+            final(self).window_pool.pd() == old(self).window_pool.pd(),
+            final(self).host_mrs == old(self).host_mrs,
+            final(self).gpu_mrs == old(self).gpu_mrs,
             final(self).cq == old(self).cq,
             final(self).pending() == old(self).pending(),
             final(self).completed_pulls == old(self).completed_pulls,
@@ -1456,7 +1418,7 @@ impl<'a> RdmaBackend<'a> {
         hide(replica_valid);
         hide(complete_receipts);
         hide(FrameTable::same_directory);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(FrameTable::same_other_pins);
         proof {
             reveal(rdma_leases_valid);
@@ -1466,7 +1428,7 @@ impl<'a> RdmaBackend<'a> {
             None => {
                 proof {
                     reveal(FrameTable::same_directory);
-                    reveal(FrameTable::preserves_initializing);
+                    reveal(FrameTable::preserves_in_flight);
                     lemma_foreign_shares_refl(core, self.active_leases@);
                 }
                 return Err(CoreError::InvalidArgument);
@@ -1475,7 +1437,7 @@ impl<'a> RdmaBackend<'a> {
         if !matches!(self.active_leases[lease_idx].state, RemoteLeaseState::Binding) {
             proof {
                 reveal(FrameTable::same_directory);
-                reveal(FrameTable::preserves_initializing);
+                reveal(FrameTable::preserves_in_flight);
                 lemma_foreign_shares_refl(core, self.active_leases@);
             }
             return Err(CoreError::WouldConflict);
@@ -1545,11 +1507,9 @@ impl<'a> RdmaBackend<'a> {
                 &before_core.ledger_spec()@,
                 &core.ledger_spec()@,
             );
-            lemma_rdma_all_slabs_same_directory(
-                &self.host_mr,
-                &self.gpu_mr,
-                self.shared_host_mr,
-                self.shared_gpu_mr,
+            lemma_rdma_slabs_same_directory(
+                self.host_mrs@,
+                self.gpu_mrs@,
                 &before_core,
                 core,
                 self.window_pool.pd(),
@@ -1628,7 +1588,7 @@ impl<'a> RdmaBackend<'a> {
             final(core).version_seq_limit_spec() == old(core).version_seq_limit_spec(),
             final(core).active_leases_spec() == old(core).active_leases_spec(),
             final(core).frames_spec().same_directory(&old(core).frames_spec()),
-            final(core).frames_spec().preserves_initializing(&old(core).frames_spec(), None),
+            final(core).frames_spec().preserves_in_flight(&old(core).frames_spec(), None),
             peer_foreign_shares_preserved(
                 old(core),
                 final(core),
@@ -1641,10 +1601,9 @@ impl<'a> RdmaBackend<'a> {
             final(self).timeline_id == old(self).timeline_id,
             final(self).peer_node == old(self).peer_node,
             final(self).qp == old(self).qp,
-            final(self).host_mr == old(self).host_mr,
-            final(self).gpu_mr == old(self).gpu_mr,
-            final(self).shared_host_mr == old(self).shared_host_mr,
-            final(self).shared_gpu_mr == old(self).shared_gpu_mr,
+            final(self).window_pool.pd() == old(self).window_pool.pd(),
+            final(self).host_mrs == old(self).host_mrs,
+            final(self).gpu_mrs == old(self).gpu_mrs,
             final(self).cq == old(self).cq,
             final(self).pending() == old(self).pending(),
             final(self).completed_pulls == old(self).completed_pulls,
@@ -1667,7 +1626,7 @@ impl<'a> RdmaBackend<'a> {
         hide(replica_valid);
         hide(complete_receipts);
         hide(FrameTable::same_directory);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(FrameTable::same_other_pins);
         proof {
             reveal(rdma_leases_valid);
@@ -1677,7 +1636,7 @@ impl<'a> RdmaBackend<'a> {
             None => {
                 proof {
                     reveal(FrameTable::same_directory);
-                    reveal(FrameTable::preserves_initializing);
+                    reveal(FrameTable::preserves_in_flight);
                     lemma_foreign_shares_refl(core, self.active_leases@);
                 }
                 return Err(CoreError::InvalidArgument);
@@ -1686,7 +1645,7 @@ impl<'a> RdmaBackend<'a> {
         if !matches!(self.active_leases[lease_idx].state, RemoteLeaseState::BindFailedReady) {
             proof {
                 reveal(FrameTable::same_directory);
-                reveal(FrameTable::preserves_initializing);
+                reveal(FrameTable::preserves_in_flight);
                 lemma_foreign_shares_refl(core, self.active_leases@);
             }
             return Err(CoreError::WouldConflict);
@@ -1758,11 +1717,9 @@ impl<'a> RdmaBackend<'a> {
                 &before_core.ledger_spec()@,
                 &core.ledger_spec()@,
             );
-            lemma_rdma_all_slabs_same_directory(
-                &self.host_mr,
-                &self.gpu_mr,
-                self.shared_host_mr,
-                self.shared_gpu_mr,
+            lemma_rdma_slabs_same_directory(
+                self.host_mrs@,
+                self.gpu_mrs@,
                 &before_core,
                 core,
                 self.window_pool.pd(),
@@ -1853,10 +1810,8 @@ impl<'a> RdmaBackend<'a> {
             final(self).qp == old(self).qp,
             final(self).cq == old(self).cq,
             final(self).window_pool.pd() == old(self).window_pool.pd(),
-            final(self).host_mr == old(self).host_mr,
-            final(self).gpu_mr == old(self).gpu_mr,
-            final(self).shared_host_mr == old(self).shared_host_mr,
-            final(self).shared_gpu_mr == old(self).shared_gpu_mr,
+            final(self).host_mrs == old(self).host_mrs,
+            final(self).gpu_mrs == old(self).gpu_mrs,
             r.is_ok() ==> final(core).frames_spec().same_directory(&old(core).frames_spec()),
             match r {
                 Err(_) => *final(core) == *old(core) && final(self).window_pool.slots@ == old(
@@ -1880,7 +1835,7 @@ impl<'a> RdmaBackend<'a> {
         hide(replica_valid);
         hide(complete_receipts);
         hide(FrameTable::same_directory);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(FrameTable::same_other_pins);
         proof {
             reveal(rdma_leases_valid);
@@ -2009,11 +1964,9 @@ impl<'a> RdmaBackend<'a> {
                 &before_core.ledger_spec()@,
                 &core.ledger_spec()@,
             );
-            lemma_rdma_all_slabs_same_directory(
-                &self.host_mr,
-                &self.gpu_mr,
-                self.shared_host_mr,
-                self.shared_gpu_mr,
+            lemma_rdma_slabs_same_directory(
+                self.host_mrs@,
+                self.gpu_mrs@,
                 &before_core,
                 core,
                 self.window_pool.pd(),
@@ -2060,7 +2013,7 @@ impl<'a> RdmaBackend<'a> {
             reveal(core_transition);
             reveal(FrameTable::same_directory);
             reveal(FrameTable::same_layout);
-            reveal(FrameTable::preserves_initializing);
+            reveal(FrameTable::preserves_in_flight);
             lemma_swap_remove_foreign_shares_after_unpin(
                 &before_core,
                 core,
@@ -2077,11 +2030,11 @@ impl<'a> RdmaBackend<'a> {
 
 /// Helper preserving `rdma_leases_valid` when a freshly checked-out MW slot is
 /// immediately returned unbound on `pin_fenced_lease` failure.
-proof fn lemma_rdma_leases_after_pool_retire_replenish_back<'a>(
+proof fn lemma_rdma_leases_after_pool_retire_replenish_back(
     leases: Seq<ActiveRemoteLease>,
-    before_pool: &WindowPool<'a>,
-    after_pool: &WindowPool<'a>,
-    qp: &rdma::QueuePair<'a>,
+    before_pool: &WindowPool,
+    after_pool: &WindowPool,
+    qp: &rdma::QueuePair,
     core: &CacheCore,
     mw_slot: u32,
 )

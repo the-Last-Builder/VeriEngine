@@ -130,6 +130,99 @@ proof fn prepare_grant_statement(
     (Tracked(s), Tracked(prior))
 }
 
+fn bind_read_window_for_grant(
+    qp: &QueuePair,
+    cq: &mut CompletionQueue,
+    mr: &MemoryRegion,
+    mw: &mut MemoryWindow,
+    Tracked(instance): Tracked<&TransferInstance>,
+    Tracked(owned): Tracked<SlotToken>,
+    Tracked(writer): Tracked<&Completion>,
+    Tracked(names): Tracked<&mut ShareSource>,
+) -> (r: Result<(Tracked<SlotToken>, Tracked<ShareCap>), RdmaError>)
+    requires
+        qp.ready(),
+        qp.can_post(*old(cq), 1),
+        old(cq).pending().is_empty(),
+        old(cq).infos().instance_id() == instance.id(),
+        old(cq).observer() == mr.node(),
+        mr.well_formed(),
+        mr.num_slots() == 1,
+        mr.slot_len() > 0,
+        mr.instance_id() == instance.id(),
+        mr.access().mw_bind,
+        old(mw).state() == WindowState::Unbound,
+        old(mw).pd_id() == qp.pd_id(),
+        mr.pd_id() == qp.pd_id(),
+        old(mw).node() == qp.source().node(),
+        mr.node() == qp.source().node(),
+        old(names).well_formed(),
+        old(names).id() == instance.id(),
+        old(names).node() == mr.node(),
+        slot_owned(
+            owned,
+            instance.id(),
+            mr.slot_loc(0),
+            Frontier { last_writer: Some(writer.submitted.key()), readers: ISet::empty() },
+        ),
+    ensures
+        final(names).well_formed(),
+        final(names).id() == old(names).id(),
+        final(names).node() == old(names).node(),
+        r matches Ok((lent, share_cap)) ==> {
+            let share = old(names).next_share();
+            &&& final(cq).same_queue(*old(cq)) && final(cq).well_formed()
+                && final(cq).pending().is_empty()
+            &&& final(mw).consistent() && final(mw).state() is Bound
+                && final(mw).state()->Bound_slot == mr.slot_ref(0)
+                && final(mw).state()->Bound_access == RemoteAccess::ReadOnly
+            &&& final(mw).state()->Bound_share == Some(share) && final(mw).state()->Bound_qp_id
+                == qp.id()
+            &&& final(mw).state()->Bound_instance_id == instance.id() && final(mw).pd_id()
+                == qp.pd_id() && final(mw).node() == mr.node()
+            &&& slot_lent(
+                lent@,
+                instance.id(),
+                mr.slot_loc(0),
+                Frontier { last_writer: Some(writer.submitted.key()), readers: ISet::empty() },
+                ISet::empty().insert(share),
+            )
+            &&& share_cap@.is_fenced() && share_cap@.instance_id() == instance.id()
+                && share_cap@.loc() == mr.slot_loc(0) && share_cap@.share() == share
+                && share_cap@.frontier() == (Frontier {
+                last_writer: Some(writer.submitted.key()),
+                readers: ISet::empty(),
+            })
+        },
+{
+    let tracked fresh = names.allocate();
+    let tracked (Tracked(lent), Tracked(mut share_cap)) = instance.lend_slot(owned, fresh);
+    let tracked right = share_cap.take_fence_right();
+    let key = mw.next_rkey();
+    let slice = mr.as_slice();
+    if let Err((e, _)) = post_bind_window(
+        qp,
+        cq,
+        &slice,
+        mw,
+        key,
+        RemoteAccess::ReadOnly,
+        Tracked(WindowBindGrant::ReadOnly(right)),
+        1,
+    ) {
+        return Err(e);
+    }
+    let Completed::WindowBound { witness: bind_witness, .. } = wait_one(
+        cq,
+        Tracked(instance),
+    )? else {
+        return Err(RdmaError(71));
+    };
+    mw.finish_bind(bind_witness);
+    assert(cq.pending() =~= Map::empty());
+    Ok((Tracked(lent), Tracked(share_cap)))
+}
+
 /// Bind and send a read grant, leaving its window and lent slot with the donor.
 pub fn grant_read_window<T: ByteTransport>(
     channel: &mut Channel<T>,
@@ -172,6 +265,7 @@ pub fn grant_read_window<T: ByteTransport>(
                 && final(cq).pending().is_empty()
             &&& final(mw).consistent() && final(mw).state() is Bound
                 && final(mw).state()->Bound_slot == mr.slot_ref(0)
+                && final(mw).state()->Bound_access == RemoteAccess::ReadOnly
             &&& final(mw).state()->Bound_share == Some(share) && final(mw).state()->Bound_qp_id
                 == qp.id()
             &&& final(mw).state()->Bound_instance_id == instance.id() && final(mw).pd_id()
@@ -190,33 +284,17 @@ pub fn grant_read_window<T: ByteTransport>(
         },
 {
     let ghost slot = mr.slot_ref(0);
-    let ghost event = writer.submitted.key();
-    let ghost observer = mr.node();
     let ghost share = names.next_share();
-    let tracked fresh = names.allocate();
-    let tracked (Tracked(lent), Tracked(mut share_cap)) = instance.lend_slot(owned, fresh);
-    let tracked right = share_cap.take_fence_right();
-    let key = mw.next_rkey();
-    let slice = mr.as_slice();
-    if let Err((e, _)) = post_bind_window(
+    let (Tracked(lent), Tracked(share_cap)) = bind_read_window_for_grant(
         qp,
         cq,
-        &slice,
+        mr,
         mw,
-        key,
-        RemoteAccess::ReadOnly,
-        Tracked(WindowBindGrant::ReadOnly(right)),
-        1,
-    ) {
-        return Err(e);
-    }
-    let Completed::WindowBound { witness: bind_witness, .. } = wait_one(
-        cq,
         Tracked(instance),
-    )? else {
-        return Err(RdmaError(71));
-    };
-    mw.finish_bind(bind_witness);
+        Tracked(owned),
+        Tracked(&writer),
+        Tracked(names),
+    )?;
     let cap = mw.remote_capability();
     let tracked (Tracked(s), Tracked(prior)) = prepare_grant_statement(
         instance.id(),
@@ -231,7 +309,6 @@ pub fn grant_read_window<T: ByteTransport>(
     if channel.send_remote_read_grant(tag, &cap, user, Tracked(s), Tracked(share_cap)).is_err() {
         return Err(RdmaError(71));
     }
-    assert(cq.pending() =~= Map::empty());
     Ok((Tracked(lent), Tracked(prior)))
 }
 

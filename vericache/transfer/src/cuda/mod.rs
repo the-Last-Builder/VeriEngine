@@ -8,9 +8,10 @@ mod stream;
 
 use crate::context::*;
 use crate::domain::*;
-pub use crate::memory::GdrWritesOrdering;
+pub use crate::memory::{DeviceAddr, GdrWritesOrdering};
 use crate::memory::{DmaAllocation, HostDmaSlab, HostSlice, RdmaRegisterableSlab};
 use core::marker::PhantomData;
+pub use ffi::{ExternalDeviceSlab, ExternalStream};
 use foundation::space::{Access, Effect};
 #[cfg(verus_only)]
 use foundation::tracked::*;
@@ -22,8 +23,8 @@ use vstd::tokens::InstanceId;
 use vstd::tokens::KeyValueToken;
 
 pub use host::{
-    alloc_host, alloc_host_slab, free_host, free_host_slab, host_register, host_unregister,
-    host_unregister_slab, CudaHostBuffer, CudaHostRegistration,
+    alloc_host, alloc_host_slab, free_host, free_host_slab, host_adopt_pinned, host_register,
+    host_unregister, host_unregister_slab, CudaHostBuffer, CudaHostRegistration,
 };
 #[cfg(verus_only)]
 use proofs::*;
@@ -43,7 +44,7 @@ broadcast use {
     vstd::map::group_map_lemmas,
 };
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CudaError(pub i32);
 
 impl CudaError {
@@ -154,6 +155,7 @@ impl SliceMemory {
 
 pub struct CudaBuffer {
     pub(super) memory: SlabMemory,
+    guard: ffi::RawDeviceMemGuard,
 }
 
 pub struct CudaSlice<'a> {
@@ -300,6 +302,85 @@ impl CudaBuffer {
         }
     }
 
+    pub fn device_addr(&self) -> Option<DeviceAddr>
+        requires
+            self.well_formed(),
+    {
+        self.memory.allocation.device_addr()
+    }
+
+    pub fn slot_device_addr(&self, idx: usize) -> Option<DeviceAddr>
+        requires
+            self.well_formed(),
+            idx < self.num_slots(),
+    {
+        let slice = self.slot_slice(idx);
+        DeviceAddr::new(slice.device_addr() as u64)
+    }
+
+    /// Adopt an `ExternalDeviceSlab` (`owned = false`) without taking `cuMemFree` ownership.
+    pub fn from_external(
+        Tracked(source): Tracked<&mut AllocSource>,
+        device: DeviceId,
+        slab: ExternalDeviceSlab,
+        num_slots: usize,
+        slot_len: usize,
+    ) -> (r: Result<(CudaBuffer, Tracked<Map<usize, SlotToken>>), CudaError>)
+        requires
+            slab.well_formed(),
+            num_slots >= 1,
+            slot_len >= 1,
+            num_slots * slot_len <= slab.byte_len_spec(),
+            old(source).well_formed(),
+        ensures
+            match r {
+                Err(_) => *final(source) == *old(source),
+                Ok((buf, tokens)) => {
+                    &&& buf.well_formed() && !buf.is_owned() && buf.instance_id() == old(
+                        source,
+                    ).id()
+                    &&& buf.num_slots() == num_slots && buf.slot_len() == slot_len
+                    &&& buf.node() == old(source).node() && buf.space() == old(source).space_for(
+                        SPACE_GPU,
+                        device,
+                    )
+                    &&& final(source).allocated_slab(*old(source), buf.space(), num_slots, tokens@)
+                },
+            },
+    {
+        if num_slots == 0 || slot_len == 0 {
+            return Err(CudaError::INVALID_VALUE);
+        }
+        let Some(total) = num_slots.checked_mul(slot_len) else {
+            return Err(CudaError::INVALID_VALUE);
+        };
+        if total == 0 || total > slab.byte_len() {
+            return Err(CudaError::INVALID_VALUE);
+        }
+        let (allocation, guard) = ffi::raw_adopt_external_device_slab(device, slab, total)?;
+        let ghost node = source.node();
+        let ghost space = MemorySpace::gpu(device, source.next_alloc_id());
+        let tracked tokens = source.allocate_slab_in(space, num_slots);
+        Ok(
+            (
+                CudaBuffer {
+                    memory: SlabMemory {
+                        allocation,
+                        num_slots,
+                        slot_len,
+                        kind: CudaPointerKind::Device(device),
+                        owned: false,
+                        node: Ghost(node),
+                        space: Ghost(space),
+                        instance: Ghost(source.id()),
+                    },
+                    guard,
+                },
+                Tracked(tokens),
+            ),
+        )
+    }
+
     pub fn as_cuda_slice(&self) -> (s: CudaSlice<'_>)
         requires
             self.well_formed(),
@@ -431,7 +512,7 @@ pub fn alloc_device(Tracked(source): Tracked<&mut AllocSource>, device: DeviceId
             },
         },
 {
-    let allocation = ffi::raw_alloc_device(device, len)?;
+    let (allocation, guard) = ffi::raw_alloc_device(device, len)?;
     let ghost node = source.node();
     let ghost space = MemorySpace::gpu(device, source.next_alloc_id());
     let tracked tok = source.allocate_slot_in(space);
@@ -448,6 +529,7 @@ pub fn alloc_device(Tracked(source): Tracked<&mut AllocSource>, device: DeviceId
                     space: Ghost(space),
                     instance: Ghost(source.id()),
                 },
+                guard,
             },
             Tracked(tok),
         ),
@@ -484,7 +566,7 @@ pub fn alloc_device_slab(
     let Some(total) = num_slots.checked_mul(slot_len) else {
         return Err(CudaError::INVALID_VALUE);
     };
-    let allocation = ffi::raw_alloc_device(device, total)?;
+    let (allocation, guard) = ffi::raw_alloc_device(device, total)?;
     let ghost node = source.node();
     let ghost space = MemorySpace::gpu(device, source.next_alloc_id());
     let tracked tokens = source.allocate_slab_in(space, num_slots);
@@ -501,6 +583,7 @@ pub fn alloc_device_slab(
                     space: Ghost(space),
                     instance: Ghost(source.id()),
                 },
+                guard,
             },
             Tracked(tokens),
         ),
@@ -546,7 +629,7 @@ pub fn adopt_device_slab(
     if total == 0 || base_ptr.checked_add(total).is_none() {
         return Err(CudaError::INVALID_VALUE);
     }
-    let allocation = ffi::raw_adopt_device_slab(device, base_ptr, total)?;
+    let (allocation, guard) = ffi::raw_adopt_device_slab(device, base_ptr, total, None)?;
     let ghost node = source.node();
     let ghost space = MemorySpace::gpu(device, source.next_alloc_id());
     let tracked tokens = source.allocate_slab_in(space, num_slots);
@@ -563,6 +646,7 @@ pub fn adopt_device_slab(
                     space: Ghost(space),
                     instance: Ghost(source.id()),
                 },
+                guard,
             },
             Tracked(tokens),
         ),

@@ -1,16 +1,18 @@
 id: no-vericache-internals
 valid:
   - |
-    use vericache::{ObjectKey, VeriCache, HitLocation, StorageConfig};
+    use vericache::{ArenaId, ObjectKey, TierKind, VeriCache};
 invalid:
   - |
     use vericache_core::spec::ObjectKey;
+  - |
+    use vericache::internals::CacheEngine;
   - |
     use vericache::FrameId;
   - |
     use transfer::host::HostBuffer;
   - |
-    fn bad(x: DistributedEngine, t: Ticket, s: SlotLoc, h: HistoryToken) {}
+    fn bad(x: CacheEngine, y: DistributedEngine, t: Ticket, s: SlotLoc, h: HistoryToken) {}
   - |
     fn bad_uring() { let _ = io_uring; }
   - |

@@ -10,15 +10,21 @@ broadcast use {
 
 pub const STATE_EMPTY: u8 = 0;
 
-pub const STATE_INITIALIZING: u8 = 1;
+pub const STATE_MUTABLE: u8 = 1;
 
-pub const STATE_PUBLISHED: u8 = 2;
+pub const STATE_SEALING: u8 = 2;
 
-pub const STATE_DRAINING: u8 = 3;
+pub const STATE_PUBLISHED: u8 = 3;
+
+pub const STATE_DRAINING: u8 = 4;
 
 pub const FLAG_READ_OVERFLOW: u8 = 1;
 
 pub const FLAG_IN_READY_QUEUE: u8 = 2;
+
+pub const FLAG_RESERVED: u8 = 4;
+
+pub const FLAG_TOKEN_CHECKED_OUT: u8 = 8;
 
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
@@ -58,9 +64,30 @@ impl FrameSyncMeta {
         self.flags & FLAG_IN_READY_QUEUE != 0
     }
 
+    pub open spec fn reserved(self) -> bool {
+        self.flags & FLAG_RESERVED != 0
+    }
+
+    pub open spec fn token_checked_out(self) -> bool {
+        self.flags & FLAG_TOKEN_CHECKED_OUT != 0
+    }
+
     pub open spec fn available(self) -> bool {
-        (self.state == STATE_EMPTY || self.state == STATE_DRAINING) && self.active_local_reads == 0
+        (self.state == STATE_EMPTY || self.state == STATE_DRAINING) && !self.reserved()
+            && !self.token_checked_out() && self.active_local_reads == 0
             && self.active_fenced_leases == 0
+    }
+
+    pub open spec fn mutable_reusable(self, ovf: Seq<u64>, table: &TimelineTable) -> bool {
+        &&& self.state == STATE_MUTABLE && !self.reserved() && !self.token_checked_out()
+            && !self.queued()
+        &&& self.active_local_reads == 0 && self.active_fenced_leases == 0
+        &&& table.retired(self.last_write_ticket)
+        &&& if self.overflow() {
+            Self::overflow_retired(ovf, table)
+        } else {
+            forall|i: int| 0 <= i < 4 ==> table.retired(#[trigger] self.inline_read_tickets[i])
+        }
     }
 
     pub open spec fn ordered_eligible(self) -> bool {
@@ -175,6 +202,28 @@ impl FrameSyncMeta {
         }
     }
 
+    pub(super) fn reserved_empty() -> (m: Self)
+        ensures
+            m.state == STATE_EMPTY,
+            m.flags == FLAG_RESERVED,
+            m.active_local_reads == 0,
+            m.active_fenced_leases == 0,
+            m.version_packed == 0,
+            m.last_write_ticket == Ticket::NONE,
+            forall|i: int| 0 <= i < 4 ==> #[trigger] m.inline_read_tickets[i] == Ticket::NONE,
+    {
+        Self {
+            state: STATE_EMPTY,
+            flags: FLAG_RESERVED,
+            active_fenced_leases: 0,
+            active_local_reads: 0,
+            version_packed: 0,
+            last_write_ticket: Ticket::NONE,
+            inline_read_tickets: [Ticket::NONE;4],
+            _reserved: [0;2],
+        }
+    }
+
     fn read_slot(&self, table: &TimelineTable, t: TimelineId) -> (index: usize)
         requires
             table.bounds(),
@@ -259,6 +308,8 @@ impl FrameSyncMeta {
             final(self).state == old(self).state,
             final(self).last_write_ticket == old(self).last_write_ticket,
             final(self).queued() == old(self).queued(),
+            final(self).reserved() == old(self).reserved(),
+            final(self).token_checked_out() == old(self).token_checked_out(),
             final(self).active_local_reads == old(self).active_local_reads,
             final(self).active_fenced_leases == old(self).active_fenced_leases,
             final(self).version_packed == old(self).version_packed,
@@ -336,7 +387,8 @@ impl FrameSyncMeta {
         self.flags = flags | FLAG_READ_OVERFLOW;
         self.inline_read_tickets = [Ticket::NONE;4];
         assert(table.valid_ticket(old(self).ticket(4)));
-        assert(((flags | 1u8) & 1u8) != 0u8 && ((flags | 1u8) & 2u8) == (flags & 2u8))
+        assert(((flags | 1u8) & 1u8) != 0u8 && ((flags | 1u8) & 2u8) == (flags & 2u8) && ((flags
+            | 1u8) & 4u8) == (flags & 4u8) && ((flags | 1u8) & 8u8) == (flags & 8u8))
             by (bit_vector);
         assert forall|t: TimelineId, s: u64|
             table.issued(t, s) && old(self).bounds_reader(
@@ -402,9 +454,16 @@ impl FrameGhost {
         &&& self.local_shares.len() == m.active_local_reads && self.fenced_shares.len()
             == m.active_fenced_leases
         &&& self.local_shares.dom().disjoint(self.fenced_shares)
+        &&& (self.token is None) == m.token_checked_out()
+        &&& m.reserved() ==> m.state == STATE_EMPTY && !m.queued() && !m.overflow()
+            && self.token is Some
+        &&& m.state == STATE_EMPTY ==> self.token is Some && m.active_local_reads == 0
+            && m.active_fenced_leases == 0
+        &&& (m.state == STATE_MUTABLE || m.state == STATE_SEALING) ==> m.active_fenced_leases == 0
+        &&& (m.state == STATE_PUBLISHED || m.state == STATE_DRAINING) ==> self.token is Some
         &&& match self.token {
-            None => m.state == STATE_INITIALIZING && m.active_local_reads == 0
-                && m.active_fenced_leases == 0,
+            None => (m.state == STATE_MUTABLE || m.state == STATE_SEALING) && m.active_local_reads
+                == 0 && m.active_fenced_leases == 0,
             Some(tok) => {
                 &&& tok.well_formed() && tok.instance_id() == id && tok.key() == self.slot.loc
                 &&& match tok.value() {
@@ -416,26 +475,26 @@ impl FrameGhost {
         }
     }
 
-    /// Single-slot completed-write check: the frame holds its owned token at
-    /// `cert.writer` with no pending readers.
+    /// Completed-write check: the frame holds its token with `last_writer == Some(cert.writer)`.
+    /// Attached sealing reads may already be present on the slot frontier.
     pub open spec fn completed_writes(self, cert: ValueCertificate) -> bool {
-        self.token matches Some(tok) && tok.value() is Owned && {
-            let fr = slot_frontier(tok);
-            fr.readers.is_empty() && fr.last_writer == Some(cert.writer)
-        }
+        self.token is Some && self.frontier().last_writer == Some(cert.writer)
     }
 
     pub open spec fn binding(self, m: FrameSyncMeta, table: &TimelineTable) -> bool {
         &&& m.state <= STATE_DRAINING
-        &&& (m.state == STATE_EMPTY) == self.bound_version.is_none()
+        &&& (m.state == STATE_EMPTY || m.state == STATE_MUTABLE) ==> self.bound_version.is_none()
         &&& self.bound_key.is_some() == self.bound_version.is_some()
+        &&& m.state == STATE_PUBLISHED ==> self.bound_version.is_some()
         &&& match self.bound_version {
             Some(v) => v.well_formed() && v != VersionId::NONE && v.packed() == m.version_packed,
             None => m.version_packed == 0,
         }
-        &&& (m.state >= STATE_PUBLISHED) == self.cert.is_some()
+        &&& m.state == STATE_PUBLISHED ==> self.cert.is_some()
+        &&& m.state < STATE_PUBLISHED ==> self.cert.is_none()
         &&& self.cert matches Some(c) ==> {
             &&& self.token is Some
+            &&& self.bound_version.is_some()
             &&& self.frontier().last_writer == Some(c.writer)
             &&& c.slot == self.slot && c.bytes.len() == self.slot.slot_len
             &&& m.last_write_ticket != Ticket::NONE && c.writer == table.events_spec()@[(
@@ -443,7 +502,6 @@ impl FrameGhost {
                 m.last_write_ticket.sequence(),
             )]
         }
-        &&& m.state < STATE_PUBLISHED ==> m.active_local_reads == 0 && m.active_fenced_leases == 0
     }
 
     pub open spec fn covered(

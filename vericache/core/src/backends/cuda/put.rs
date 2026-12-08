@@ -1,6 +1,6 @@
 use super::*;
 #[cfg(verus_only)]
-use foundation::tracked::{Frontier, closure_from};
+use foundation::tracked::{closure_from, Frontier};
 use transfer::cuda::CudaSlice;
 
 verus! {
@@ -23,7 +23,7 @@ pub open spec fn scatter_offsets_valid(
         }
 }
 
-impl<'a> CudaBackend<'a> {
+impl CudaBackend {
     /// Asynchronously write one full frame from caller's `CudaSlice` (`src`)
     /// into `dst_tier` (`self.gpu_tier` or attached `pinned_host` tier) via
     /// `cuda::memcpy_async` + `event_record`, parking the write in `core` for
@@ -68,6 +68,8 @@ impl<'a> CudaBackend<'a> {
             final(core).well_formed(),
             final(self).well_formed(final(core)),
             final(self).device_spec() == old(self).device_spec(),
+            final(self).arena_spec() == old(self).arena_spec(),
+            final(self).local_slot_spec() == old(self).local_slot_spec(),
             final(self).gpu_tier_spec() == old(self).gpu_tier_spec(),
             final(self).gpu_first_frame_spec() == old(self).gpu_first_frame_spec(),
             final(self).gpu_num_frames_spec() == old(self).gpu_num_frames_spec(),
@@ -75,6 +77,9 @@ impl<'a> CudaBackend<'a> {
             final(self).timeline_spec().timeline_id_spec() == old(
                 self,
             ).timeline_spec().timeline_id_spec(),
+            final(self).timeline_spec().stream_spec().source().source() == old(
+                self,
+            ).timeline_spec().stream_spec().source().source(),
             final(core).node_id_spec() == old(core).node_id_spec(),
             final(core).instance_id() == old(core).instance_id(),
             final(core).tiers_spec() == old(core).tiers_spec(),
@@ -120,7 +125,7 @@ impl<'a> CudaBackend<'a> {
         hide(copy_effect);
         hide(effect_implies);
         hide(FrameTable::same_directory);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(CacheCore::disjoint_from_published);
         hide(TimelineTable::ticket_covers);
         hide(PinnedHostSlab::well_formed);
@@ -159,7 +164,7 @@ impl<'a> CudaBackend<'a> {
         };
         proof {
             lemma_core_wf_facts(core);
-            lemma_initializing_frame_slot_valid(core, handle.frame);
+            lemma_in_flight_frame_slot_valid(core, handle.frame);
             assert(before_core.frames_spec().frame(handle.frame).slot == handle.slot@) by {
                 reveal(FrameTable::same_directory);
             }
@@ -308,6 +313,8 @@ impl<'a> CudaBackend<'a> {
                 &final(core).ledger_spec()@,
             ),
             final(self).device == old(self).device,
+            final(self).arena == old(self).arena,
+            final(self).local_slot == old(self).local_slot,
             final(self).gpu_buffer == old(self).gpu_buffer,
             final(self).gpu_tier == old(self).gpu_tier,
             final(self).gpu_first_frame == old(self).gpu_first_frame,
@@ -464,11 +471,16 @@ impl<'a> CudaBackend<'a> {
             final(core).well_formed(),
             final(self).well_formed(final(core)),
             final(self).device == old(self).device,
+            final(self).arena == old(self).arena,
+            final(self).local_slot == old(self).local_slot,
             final(self).gpu_tier == old(self).gpu_tier,
             final(self).gpu_first_frame == old(self).gpu_first_frame,
             final(self).gpu_num_frames == old(self).gpu_num_frames,
             final(self).same_pinned_layout(old(self)),
             final(self).timeline.timeline_id == old(self).timeline.timeline_id,
+            final(self).timeline.stream.source().source() == old(
+                self,
+            ).timeline.stream.source().source(),
             final(core).node_id_spec() == old(core).node_id_spec(),
             final(core).instance_id() == old(core).instance_id(),
             final(core).tiers_spec() == old(core).tiers_spec(),
@@ -512,7 +524,7 @@ impl<'a> CudaBackend<'a> {
         hide(replica_valid);
         hide(complete_receipts);
         hide(FrameTable::same_directory);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(CacheCore::disjoint_from_published);
         hide(TimelineTable::ticket_covers);
         hide(PinnedHostSlab::well_formed);
@@ -588,9 +600,9 @@ impl<'a> CudaBackend<'a> {
             old(core).timelines_spec() == before_core.timelines_spec(),
             old(core).ledger_spec() == before_core.ledger_spec(),
             old(core).frames_spec().same_directory(&before_core.frames_spec()),
-            old(core).frames_spec().preserves_initializing(&before_core.frames_spec(), None),
+            old(core).frames_spec().preserves_in_flight(&before_core.frames_spec(), None),
             dst_frame.0 < before_core.frames_spec().metas_spec().len(),
-            before_core.frames_spec().meta(dst_frame).state != STATE_INITIALIZING,
+            !FrameTable::is_in_flight_state(before_core.frames_spec().meta(dst_frame).state),
             dst_frame.0 < old(core).frames_spec().metas_spec().len(),
             old(core).frames_spec().frame(dst_frame).slot == dst_slot,
             dst_slot.is_full(),
@@ -648,6 +660,8 @@ impl<'a> CudaBackend<'a> {
                 &final(core).ledger_spec()@,
             ),
             final(self).device == old(self).device,
+            final(self).arena == old(self).arena,
+            final(self).local_slot == old(self).local_slot,
             final(self).gpu_buffer == old(self).gpu_buffer,
             final(self).gpu_tier == old(self).gpu_tier,
             final(self).gpu_first_frame == old(self).gpu_first_frame,
@@ -714,7 +728,7 @@ impl<'a> CudaBackend<'a> {
                         final(core).ledger_spec()@,
                         Some(dst_slot.loc),
                     )
-                    &&& final(core).frames_spec().preserves_initializing(
+                    &&& final(core).frames_spec().preserves_in_flight(
                         &before_core.frames_spec(),
                         Some(dst_frame),
                     )
@@ -762,7 +776,7 @@ impl<'a> CudaBackend<'a> {
         hide(copy_effect);
         hide(effect_implies);
         hide(FrameTable::same_directory);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(FrameTable::same_other_pins);
         hide(TimelineTable::ticket_covers);
         hide(CudaBackend::well_formed);

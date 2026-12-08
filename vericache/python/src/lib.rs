@@ -1,18 +1,21 @@
-//! C ABI facade over `vericache::VeriCache` running inside a dedicated owning
-//! worker thread.
+//! C ABI facade over `vericache::DefaultManagedCache` / `vericache::VeriCache`
+//! running inside a dedicated owning worker thread.
 //!
 //! Architecture:
 //! - Each `VeriCacheHandle` owns a dual-priority work queue (`high_pri` for
-//!   latency-critical LOAD / LOOKUP / STATS, `low_pri` for background SAVE /
-//!   maintenance) backed by a dedicated Rust worker thread that runs
-//!   `VeriCache::with_session(...)` on its own stack.
-//! - Urgent `high_pri` commands preempt chunked SAVE batches between every
-//!   16-block chunk (`<1ms`) using strictly isolated CUDA events and batch
-//!   buffers (`load_sync_event` + `load_batch_buf` vs `store_sync_events[2]` +
-//!   `store_batch_buf` + `pinned_d2h[2]`).
+//!   latency-critical LOAD / LOOKUP, `low_pri` for background SAVE / maintenance)
+//!   backed by a dedicated Rust worker thread owning a `'static + Send`
+//!   `DefaultManagedCache` directly (zero closure-inversion lifetime hacks).
+//! - A dedicated `EventCursor` keeps the 64-shard `LocalKeyMirror` and bounded
+//!   evicted-key ring synchronized without coupling to `EvictionPolicy` internals,
+//!   falling back deterministically to `snapshot_resident` on `EventReadResult::Lagged`.
+//! - Urgent `high_pri` commands preempt chunked SAVE batches between chunks using
+//!   strictly isolated CUDA events and batch buffers (`load_*` vs `store_*`).
 //! - Whenever no Python command is queued, the worker thread automatically calls
-//!   `cache.poll()` every ~100 us so inbound remote RDMA/GDR `FetchRequest`s are
-//!   served concurrently with Python/PyTorch forward passes without blocking on GIL.
+//!   `managed.poll()` every ~100 us so inbound remote RDMA/GDR `FetchRequest`s
+//!   are served concurrently with Python/PyTorch forward passes without blocking on GIL.
+
+#![allow(clippy::missing_safety_doc, clippy::enum_variant_names)]
 
 #[cfg(feature = "cuda")]
 mod cuda_copy;
@@ -31,15 +34,26 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use vericache::{
-    BatchReadSource, CacheError, CacheStats, CascadeTiering, EvictionPolicy, FrameId, GpuConfig,
-    HitLocation, LruEviction, NvmeConfig, ObjectKey, PeerLink, PeerRoutingPolicy, PolicySet,
-    ProbeAllPeers, RdmaConfig, StorageConfig, TcpTransport, TierKind, TieringPolicy, VeriCache,
+    ArenaConfig, ArenaId, BlockRef, BlockState, CacheConfig, CacheError, CacheEvent,
+    CascadeTiering, DefaultInboundPolicy, DefaultManagedCache, DramTierConfig, EventCursor,
+    EventReadResult, EvictMode, EvictOutcome, GpuBacking, GpuDeviceConfig, GpuTierConfig,
+    HostBacking, HostPinning, LruEviction, NvmeBacking, NvmeHubConfig, NvmeTierConfig, ObjectKey,
+    PeerId, PeerLink, PeerState, ProbeAllPeers, PullHandle, PullPoll, RdmaHubConfig, ResidentEntry,
+    SealMode, SpillWatermark, TcpTransport, TierKind, TransferOpts, VeriCache, VersionId,
 };
 
 use crate::device_copy::{
     BatchCopyBuf, BlockingEvent, BlockingEventHandle, CopyBatch, CopyDirection, DeviceCopyBackend,
     ExternalDeviceCopy, PinnedHostBuf, PinnedHostBuffer,
 };
+
+const ARENA: ArenaId = ArenaId::DEFAULT;
+const LOC_MISS: i32 = 0;
+const LOC_LOCAL_GPU: i32 = 1;
+const LOC_LOCAL_DRAM: i32 = 2;
+const LOC_LOCAL_NVME: i32 = 3;
+const LOC_REMOTE_RDMA_HOST: i32 = 4;
+const LOC_REMOTE_GDR_GPU: i32 = 5;
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::new("").unwrap());
@@ -51,23 +65,6 @@ fn set_last_error(msg: impl Into<String>) {
     LAST_ERROR.with(|slot| {
         *slot.borrow_mut() = c;
     });
-}
-
-fn loc_to_i32(loc: HitLocation) -> i32 {
-    match loc {
-        HitLocation::LocalGpu => 1,
-        HitLocation::LocalDram => 2,
-        HitLocation::LocalNvme => 3,
-        HitLocation::RemotePeer { gdr: false, .. } => 4,
-        HitLocation::RemotePeer { gdr: true, .. } => 5,
-    }
-}
-
-fn loc_peer_node(loc: HitLocation) -> u64 {
-    match loc {
-        HitLocation::RemotePeer { node_id, .. } => node_id,
-        _ => 0,
-    }
 }
 
 /// C-compatible peer TCP link specification.
@@ -115,7 +112,7 @@ pub struct VeriCacheHitInfoC {
 
 /// C-compatible counters snapshot returned by `vericache_stats`.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct VeriCacheStatsC {
     pub puts: u64,
     pub gpu_hits: u64,
@@ -127,17 +124,26 @@ pub struct VeriCacheStatsC {
     pub policy_victims_pinned: u64,
 }
 
-impl From<CacheStats> for VeriCacheStatsC {
-    fn from(s: CacheStats) -> Self {
-        Self {
-            puts: s.puts,
-            gpu_hits: s.gpu_hits,
-            dram_hits: s.dram_hits,
-            nvme_hits: s.nvme_hits,
-            remote_hits: s.remote_hits,
-            misses: s.misses,
-            policy_victims_rejected: s.policy_victims_rejected,
-            policy_victims_pinned: s.policy_victims_pinned,
+#[derive(Default)]
+struct WorkerStats {
+    puts: u64,
+    gpu_hits: u64,
+    dram_hits: u64,
+    nvme_hits: u64,
+    remote_hits: u64,
+    misses: u64,
+}
+
+impl WorkerStats {
+    fn record_hit_loc(&mut self, loc: i32) {
+        match loc {
+            LOC_LOCAL_GPU => self.gpu_hits = self.gpu_hits.saturating_add(1),
+            LOC_LOCAL_DRAM => self.dram_hits = self.dram_hits.saturating_add(1),
+            LOC_LOCAL_NVME => self.nvme_hits = self.nvme_hits.saturating_add(1),
+            LOC_REMOTE_RDMA_HOST | LOC_REMOTE_GDR_GPU => {
+                self.remote_hits = self.remote_hits.saturating_add(1);
+            }
+            _ => self.misses = self.misses.saturating_add(1),
         }
     }
 }
@@ -150,9 +156,14 @@ struct OwnedPeerSpec {
 }
 
 struct OwnedConfig {
-    storage: StorageConfig,
+    cache_cfg: CacheConfig,
     peers: Vec<OwnedPeerSpec>,
     gpu_device_id: i32,
+    frame_size: usize,
+    dram_frames: usize,
+    has_gpu: bool,
+    has_nvme: bool,
+    host_pinned: bool,
 }
 
 /// Paged multi-layer GPU KV tensor layout descriptor.
@@ -431,8 +442,6 @@ impl WorkQueue {
             self.cv.notify_all();
             (h, l)
         };
-        // Drop queued commands outside the lock so every blocked caller's `reply_rx.recv()`
-        // immediately wakes with `Err(RecvError)` instead of hanging forever on worker exit/panic.
         drop(dropped_high);
         drop(dropped_low);
     }
@@ -453,22 +462,11 @@ const TIER_BIT_DRAM: u8 = 1 << 1;
 const TIER_BIT_NVME: u8 = 1 << 2;
 
 #[inline]
-fn tier_to_idx(tier: TierKind) -> Option<u8> {
-    match tier {
-        TierKind::GpuVram => Some(0),
-        TierKind::HostDram => Some(1),
-        TierKind::LocalNvme => Some(2),
-        _ => None,
-    }
-}
-
-#[inline]
 fn tier_to_bit(tier: TierKind) -> u8 {
     match tier {
-        TierKind::GpuVram => TIER_BIT_GPU,
-        TierKind::HostDram => TIER_BIT_DRAM,
-        TierKind::LocalNvme => TIER_BIT_NVME,
-        _ => 0,
+        TierKind::Gpu => TIER_BIT_GPU,
+        TierKind::Dram => TIER_BIT_DRAM,
+        TierKind::Nvme => TIER_BIT_NVME,
     }
 }
 
@@ -491,9 +489,8 @@ fn key_shard(key: ObjectKey) -> usize {
     (h as usize) & (KEY_MIRROR_SHARDS - 1)
 }
 
-/// Lock-free (sharded RwLock) local-tier presence mirror + bounded evicted-key ring.
-/// Allows `vericache_contains_batch_local[_flags]` and `vericache_take_evicted_keys`
-/// to execute directly on the caller thread in `<50µs` without blocking on `worker_loop`.
+/// Lock-free (sharded RwLock) local-tier presence mirror + bounded evicted-key ring,
+/// fed strictly from a dedicated `EventCursor` (with `snapshot_resident` resync on lag).
 struct LocalKeyMirror {
     shards: Box<[RwLock<HashMap<ObjectKey, u8>>]>,
     evicted: Mutex<VecDeque<ObjectKey>>,
@@ -513,20 +510,14 @@ impl LocalKeyMirror {
 
     fn insert(&self, tier: TierKind, key: ObjectKey) {
         let bit = tier_to_bit(tier);
-        if bit == 0 {
-            return;
-        }
         let mut guard = self.shards[key_shard(key)]
             .write()
             .unwrap_or_else(|e| e.into_inner());
         *guard.entry(key).or_insert(0) |= bit;
     }
 
-    fn remove(&self, tier: TierKind, key: ObjectKey) {
+    fn remove(&self, tier: TierKind, key: ObjectKey, record_if_empty: bool) {
         let bit = tier_to_bit(tier);
-        if bit == 0 {
-            return;
-        }
         let became_empty = {
             let mut guard = self.shards[key_shard(key)]
                 .write()
@@ -544,12 +535,49 @@ impl LocalKeyMirror {
                 false
             }
         };
-        if became_empty {
+        if became_empty && record_if_empty {
             let mut ev = self.evicted.lock().unwrap_or_else(|e| e.into_inner());
             if ev.len() >= MAX_EVICTED_KEYS {
                 ev.pop_front();
             }
             ev.push_back(key);
+        }
+    }
+
+    /// Deterministically rebuild all shards from `VeriCache::snapshot_resident` on event-ring lag.
+    fn resync_from_snapshot(&self, core: &VeriCache) {
+        let mut fresh: Vec<HashMap<ObjectKey, u8>> =
+            (0..KEY_MIRROR_SHARDS).map(|_| HashMap::new()).collect();
+        let mut snap: Vec<ResidentEntry> = Vec::new();
+        for tier in [TierKind::Gpu, TierKind::Dram, TierKind::Nvme] {
+            if core.tier_stats(ARENA, tier).is_none() {
+                continue;
+            }
+            snap.clear();
+            core.snapshot_resident(ARENA, tier, &mut snap);
+            let bit = tier_to_bit(tier);
+            for entry in &snap {
+                *fresh[key_shard(entry.key)].entry(entry.key).or_insert(0) |= bit;
+            }
+        }
+        let mut newly_absent = Vec::new();
+        for (idx, new_map) in fresh.into_iter().enumerate() {
+            let mut guard = self.shards[idx].write().unwrap_or_else(|e| e.into_inner());
+            for (&old_key, &old_mask) in guard.iter() {
+                if old_mask != 0 && !new_map.contains_key(&old_key) {
+                    newly_absent.push(old_key);
+                }
+            }
+            *guard = new_map;
+        }
+        if !newly_absent.is_empty() {
+            let mut ev = self.evicted.lock().unwrap_or_else(|e| e.into_inner());
+            for key in newly_absent {
+                if ev.len() >= MAX_EVICTED_KEYS {
+                    ev.pop_front();
+                }
+                ev.push_back(key);
+            }
         }
     }
 
@@ -599,8 +627,6 @@ impl LocalKeyMirror {
             if batch.is_empty() {
                 break;
             }
-            // Check shard presence AFTER releasing `evicted` lock (strict lock order).
-            // Filters out keys that were demoted to another tier or re-inserted since eviction.
             for &k in &batch {
                 if written >= cap {
                     break;
@@ -622,73 +648,56 @@ impl LocalKeyMirror {
     }
 }
 
-/// `EvictionPolicy` wrapper around `LruEviction` that keeps `LocalKeyMirror` synchronized
-/// across every local insert, removal, and victim selection (strictly non-TCB).
-struct MirroredLruEviction {
-    inner: LruEviction,
+/// Dedicated consumer feeding `LocalKeyMirror` from `VeriCache`'s `CacheEvent` ring.
+struct MirrorSync {
+    cursor: EventCursor,
+    scratch: Vec<CacheEvent>,
     mirror: Arc<LocalKeyMirror>,
-    /// Worker-local `(tier_idx, ObjectKey) -> latest FrameId` so removing/popping a stale
-    /// frame never clears the mirror bit of a newer frame for the same `(tier, key)`.
-    key_frames: HashMap<(u8, ObjectKey), u32>,
 }
 
-impl MirroredLruEviction {
-    fn new(mirror: Arc<LocalKeyMirror>) -> Self {
+impl MirrorSync {
+    fn new(core: &VeriCache, mirror: Arc<LocalKeyMirror>) -> Self {
+        let cursor = core.event_cursor();
+        mirror.resync_from_snapshot(core);
         Self {
-            inner: LruEviction::new(),
+            cursor,
+            scratch: Vec::with_capacity(256),
             mirror,
-            key_frames: HashMap::new(),
         }
     }
 
-    fn clear_if_current(&mut self, tier: TierKind, key: ObjectKey, frame: FrameId) {
-        let Some(tidx) = tier_to_idx(tier) else {
-            return;
-        };
-        if self.key_frames.get(&(tidx, key)) == Some(&frame.0) {
-            self.key_frames.remove(&(tidx, key));
-            self.mirror.remove(tier, key);
+    fn sync(&mut self, core: &VeriCache) {
+        self.scratch.clear();
+        match core.read_events(&mut self.cursor, &mut self.scratch) {
+            EventReadResult::Ok { .. } => {
+                for ev in self.scratch.drain(..) {
+                    match ev {
+                        CacheEvent::Published {
+                            arena, tier, key, ..
+                        } if arena == ARENA => {
+                            self.mirror.insert(tier, key);
+                        }
+                        CacheEvent::Evicted {
+                            arena, tier, key, ..
+                        } if arena == ARENA => {
+                            let live = core.resident_tiers(arena, key);
+                            if !live.contains(tier) {
+                                self.mirror.remove(tier, key, live.is_empty());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            EventReadResult::Lagged { .. } => {
+                self.scratch.clear();
+                self.mirror.resync_from_snapshot(core);
+            }
         }
     }
 }
 
-impl EvictionPolicy for MirroredLruEviction {
-    fn on_insert(&mut self, tier: TierKind, key: ObjectKey, frame: FrameId) {
-        self.inner.on_insert(tier, key, frame);
-        if let Some(tidx) = tier_to_idx(tier) {
-            self.key_frames.insert((tidx, key), frame.0);
-            self.mirror.insert(tier, key);
-        }
-    }
-
-    fn on_insert_cold(&mut self, tier: TierKind, key: ObjectKey, frame: FrameId) {
-        self.inner.on_insert_cold(tier, key, frame);
-        if let Some(tidx) = tier_to_idx(tier) {
-            self.key_frames.insert((tidx, key), frame.0);
-            self.mirror.insert(tier, key);
-        }
-    }
-
-    fn on_access(&mut self, tier: TierKind, key: ObjectKey, frame: FrameId) {
-        self.inner.on_access(tier, key, frame);
-    }
-
-    fn on_remove(&mut self, tier: TierKind, key: ObjectKey, frame: FrameId) {
-        self.inner.on_remove(tier, key, frame);
-        self.clear_if_current(tier, key, frame);
-    }
-
-    fn select_victim(&mut self, tier: TierKind) -> Option<(ObjectKey, FrameId)> {
-        // Do NOT clear `LocalKeyMirror` here: `kick_async_spills` and `ensure_tier_space`
-        // call `select_victim` BEFORE the frame finishes spilling/demoting to a colder tier.
-        // Every eviction path in `VeriCache` calls `on_insert(colder_tier)` before
-        // `on_remove(hotter_tier)`, so clearing strictly in `on_remove` guarantees zero
-        // transient misses and zero premature eviction notifications during spills/demotions.
-        self.inner.select_victim(tier)
-    }
-}
-
-/// Lock-free atomic mirror of `CacheStats` so `vericache_stats` never blocks on `worker_loop`.
+/// Lock-free atomic mirror of `VeriCacheStatsC` so `vericache_stats` never blocks on `worker_loop`.
 struct AtomicCacheStats {
     puts: AtomicU64,
     gpu_hits: AtomicU64,
@@ -714,7 +723,21 @@ impl AtomicCacheStats {
         }
     }
 
-    fn sync_from(&self, s: &CacheStats) {
+    fn sync_from(&self, ws: &WorkerStats, core: &VeriCache) {
+        let c = core.counters();
+        self.puts.store(ws.puts, Ordering::Relaxed);
+        self.gpu_hits.store(ws.gpu_hits, Ordering::Relaxed);
+        self.dram_hits.store(ws.dram_hits, Ordering::Relaxed);
+        self.nvme_hits.store(ws.nvme_hits, Ordering::Relaxed);
+        self.remote_hits.store(ws.remote_hits, Ordering::Relaxed);
+        self.misses.store(ws.misses, Ordering::Relaxed);
+        self.policy_victims_rejected.store(0, Ordering::Relaxed);
+        self.policy_victims_pinned
+            .store(c.evictions_pinned_rejected, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn store_all(&self, s: VeriCacheStatsC) {
         self.puts.store(s.puts, Ordering::Relaxed);
         self.gpu_hits.store(s.gpu_hits, Ordering::Relaxed);
         self.dram_hits.store(s.dram_hits, Ordering::Relaxed);
@@ -760,32 +783,38 @@ impl VeriCacheHandle {
     }
 }
 
-fn connect_peer_tcp(spec: &OwnedPeerSpec) -> Result<PeerLink<TcpTransport>, CacheError> {
+fn connect_peer_tcp(spec: &OwnedPeerSpec) -> Result<PeerLink, CacheError> {
     let deadline = Instant::now() + Duration::from_secs(180);
     let stream = if spec.is_listener {
-        let listener = TcpListener::bind(&spec.tcp_addr).map_err(|e| {
-            CacheError::Init(format!("bind peer listener {} failed: {e}", spec.tcp_addr))
+        let listener = TcpListener::bind(&spec.tcp_addr).map_err(|e| CacheError::Init {
+            detail: format!("bind peer listener {} failed: {e}", spec.tcp_addr),
         })?;
-        listener.set_nonblocking(true).map_err(|e| {
-            CacheError::Init(format!("set_nonblocking on {} failed: {e}", spec.tcp_addr))
-        })?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| CacheError::Init {
+                detail: format!("set_nonblocking on {} failed: {e}", spec.tcp_addr),
+            })?;
         loop {
             match listener.accept() {
                 Ok((s, _)) => break s,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     if Instant::now() >= deadline {
-                        return Err(CacheError::Init(format!(
-                            "timed out accepting peer {} on {}",
-                            spec.peer_node_id, spec.tcp_addr
-                        )));
+                        return Err(CacheError::Init {
+                            detail: format!(
+                                "timed out accepting peer {} on {}",
+                                spec.peer_node_id, spec.tcp_addr
+                            ),
+                        });
                     }
                     thread::sleep(Duration::from_millis(5));
                 }
                 Err(e) => {
-                    return Err(CacheError::Init(format!(
-                        "accept peer {} on {} failed: {e}",
-                        spec.peer_node_id, spec.tcp_addr
-                    )));
+                    return Err(CacheError::Init {
+                        detail: format!(
+                            "accept peer {} on {} failed: {e}",
+                            spec.peer_node_id, spec.tcp_addr
+                        ),
+                    });
                 }
             }
         }
@@ -797,28 +826,435 @@ fn connect_peer_tcp(spec: &OwnedPeerSpec) -> Result<PeerLink<TcpTransport>, Cach
                     thread::sleep(Duration::from_millis(10));
                 }
                 Err(e) => {
-                    return Err(CacheError::Init(format!(
-                        "connect to peer {} at {} failed: {e}",
-                        spec.peer_node_id, spec.tcp_addr
-                    )));
+                    return Err(CacheError::Init {
+                        detail: format!(
+                            "connect to peer {} at {} failed: {e}",
+                            spec.peer_node_id, spec.tcp_addr
+                        ),
+                    });
                 }
             }
         }
     };
-    let transport = TcpTransport::with_timeout(stream, Duration::from_secs(180))
-        .map_err(|e| CacheError::Init(format!("TcpTransport::with_timeout failed: {e}")))?;
+    let transport = TcpTransport::with_timeout(stream, Duration::from_secs(180)).map_err(|e| {
+        CacheError::Init {
+            detail: format!("TcpTransport::with_timeout failed: {e}"),
+        }
+    })?;
     Ok(PeerLink {
-        peer_node_id: spec.peer_node_id,
-        transport,
+        peer: PeerId(spec.peer_node_id),
+        transport: Box::new(transport),
         psn_hint: spec.psn_hint,
     })
+}
+
+type ResolvedBlock = (BlockRef, i32, u64);
+
+/// Worker-local context owning the `'static` `DefaultManagedCache`, mirror cursor, and counters.
+struct WorkerCtx {
+    managed: DefaultManagedCache,
+    mirror_sync: MirrorSync,
+    stats: WorkerStats,
+    stats_mirror: Arc<AtomicCacheStats>,
+    frame_size: usize,
+    has_gpu: bool,
+    has_nvme: bool,
+    host_pinned: bool,
+}
+
+impl WorkerCtx {
+    fn sync_all(&mut self) {
+        self.mirror_sync.sync(self.managed.core());
+        self.stats_mirror
+            .sync_from(&self.stats, self.managed.core());
+    }
+
+    fn poll_and_sync(&mut self) -> Result<(), CacheError> {
+        self.managed.poll()?;
+        self.sync_all();
+        Ok(())
+    }
+
+    /// Ensure at least `needed` free blocks on `tier`, driving async spills/drains synchronously
+    /// on the worker thread when cascading demotions are in flight.
+    fn ensure_capacity_blocking(
+        &mut self,
+        tier: TierKind,
+        needed: usize,
+    ) -> Result<(), CacheError> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut spins = 0usize;
+        loop {
+            match self.managed.ensure_capacity(ARENA, tier, needed) {
+                Ok(()) => {
+                    self.mirror_sync.sync(self.managed.core());
+                    return Ok(());
+                }
+                Err(CacheError::TierFull { .. }) => {
+                    let core = self.managed.core();
+                    let in_flight = [tier, TierKind::Dram, TierKind::Nvme]
+                        .into_iter()
+                        .any(|t| core.has_reclaimable_in_flight(ARENA, t));
+                    if !in_flight || Instant::now() >= deadline {
+                        let st = self
+                            .managed
+                            .core()
+                            .tier_stats(ARENA, tier)
+                            .unwrap_or_default();
+                        return Err(CacheError::TierFull {
+                            arena: ARENA,
+                            tier,
+                            free: st.free_blocks,
+                            draining: st.draining_blocks,
+                            pinned: st.pinned_blocks,
+                            sealing: st.sealing_blocks,
+                        });
+                    }
+                    let _ = self.managed.poll();
+                    self.mirror_sync.sync(self.managed.core());
+                    spins += 1;
+                    if spins < 256 {
+                        thread::yield_now();
+                    } else {
+                        thread::sleep(Duration::from_micros(50));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn alloc_mut_blocking(&mut self, tier: TierKind) -> Result<vericache::MutBlock, CacheError> {
+        self.ensure_capacity_blocking(tier, 1)?;
+        self.managed.core_mut().alloc_mut(ARENA, tier)
+    }
+
+    fn wait_block_published(&mut self, block: &BlockRef) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut spins = 0usize;
+        loop {
+            match block.state() {
+                BlockState::Published => {
+                    self.mirror_sync.sync(self.managed.core());
+                    return Ok(());
+                }
+                BlockState::Aborted => {
+                    self.mirror_sync.sync(self.managed.core());
+                    return Err("asynchronous block transfer aborted".into());
+                }
+                BlockState::Sealing => {
+                    if Instant::now() >= deadline {
+                        return Err("timed out waiting for asynchronous transfer to publish".into());
+                    }
+                    self.managed.poll().map_err(|e| e.to_string())?;
+                    self.mirror_sync.sync(self.managed.core());
+                    spins += 1;
+                    if spins < 256 {
+                        thread::yield_now();
+                    } else {
+                        thread::sleep(Duration::from_micros(50));
+                    }
+                }
+            }
+        }
+    }
+
+    fn pull_single_from_peers(
+        &mut self,
+        key: ObjectKey,
+        prefer_gpu: bool,
+    ) -> Result<Option<ResolvedBlock>, String> {
+        let peers = self.managed.core().peers();
+        for peer in peers {
+            if peer.state != PeerState::Connected {
+                continue;
+            }
+            let (dst_tier, hit_loc) = if prefer_gpu && self.has_gpu && peer.supports_gdr {
+                (TierKind::Gpu, LOC_REMOTE_GDR_GPU)
+            } else if peer.supports_host_rdma {
+                (TierKind::Dram, LOC_REMOTE_RDMA_HOST)
+            } else {
+                continue;
+            };
+            if self.ensure_capacity_blocking(dst_tier, 1).is_err() {
+                continue;
+            }
+            let handle = match self.managed.core_mut().pull_from_peer_async(
+                peer.peer,
+                ARENA,
+                key,
+                dst_tier,
+                &TransferOpts::new(),
+            ) {
+                Ok(h) => h,
+                Err(_) => continue,
+            };
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut spins = 0usize;
+            loop {
+                self.managed.poll().map_err(|e| e.to_string())?;
+                match self.managed.core_mut().poll_pull(handle) {
+                    PullPoll::Hit(blk) => {
+                        self.wait_block_published(&blk)?;
+                        return Ok(Some((blk, hit_loc, peer.peer.0)));
+                    }
+                    PullPoll::Miss => break,
+                    PullPoll::Failed(_) => break,
+                    PullPoll::Pending => {
+                        if Instant::now() >= deadline {
+                            return Err("timed out waiting for remote RDMA pull".into());
+                        }
+                        spins += 1;
+                        if spins < 256 {
+                            thread::yield_now();
+                        } else {
+                            thread::sleep(Duration::from_micros(50));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn make_hit_info(block: &BlockRef, location: i32, peer_node_id: u64) -> VeriCacheHitInfoC {
+        let ver = block.version().unwrap_or(VersionId {
+            origin_node: 0,
+            seq: 0,
+        });
+        VeriCacheHitInfoC {
+            found: 1,
+            location,
+            peer_node_id,
+            version_origin: ver.origin_node,
+            version_seq: ver.seq,
+        }
+    }
+
+    /// Resolve a single key for GPU consumption (returns pinned `BlockRef` on `Gpu` or `Dram`,
+    /// along with exact original `HitLocation` and `peer_node_id`).
+    fn resolve_single_for_gpu(&mut self, key: ObjectKey) -> Result<Option<ResolvedBlock>, String> {
+        if let Some(blk) = self
+            .managed
+            .core_mut()
+            .pin(ARENA, key, TierKind::Gpu)
+            .map_err(|e| e.to_string())?
+        {
+            self.wait_block_published(&blk)?;
+            return Ok(Some((blk, LOC_LOCAL_GPU, 0)));
+        }
+        if let Some(blk) = self
+            .managed
+            .core_mut()
+            .pin(ARENA, key, TierKind::Dram)
+            .map_err(|e| e.to_string())?
+        {
+            self.wait_block_published(&blk)?;
+            return Ok(Some((blk, LOC_LOCAL_DRAM, 0)));
+        }
+        if let Some(nvme_pin) = self
+            .managed
+            .core_mut()
+            .pin(ARENA, key, TierKind::Nvme)
+            .map_err(|e| e.to_string())?
+        {
+            self.wait_block_published(&nvme_pin)?;
+            self.ensure_capacity_blocking(TierKind::Dram, 1)
+                .map_err(|e| e.to_string())?;
+            let out = self
+                .managed
+                .core_mut()
+                .copy_to_tier_async(
+                    ARENA,
+                    key,
+                    TierKind::Nvme,
+                    TierKind::Dram,
+                    &TransferOpts::new().cold(),
+                )
+                .map_err(|e| e.to_string())?;
+            drop(nvme_pin);
+            self.wait_block_published(&out.block)?;
+            return Ok(Some((out.block, LOC_LOCAL_NVME, 0)));
+        }
+        self.pull_single_from_peers(key, true)
+    }
+
+    /// Resolve a chunk of keys for GPU consumption, batching `io_uring` NVMe reads and
+    /// concurrent RDMA/GDR peer pulls within the chunk.
+    fn resolve_chunk_for_gpu(
+        &mut self,
+        keys: &[ObjectKey],
+    ) -> Result<Vec<Option<ResolvedBlock>>, String> {
+        let n = keys.len();
+        let mut results: Vec<Option<(BlockRef, i32, u64)>> = (0..n).map(|_| None).collect();
+        let mut nvme_hits: Vec<(usize, ObjectKey, BlockRef)> = Vec::new();
+        let mut nvme_pending: Vec<(usize, BlockRef)> = Vec::new();
+        let mut remote_indices: Vec<usize> = Vec::new();
+
+        for (i, &key) in keys.iter().enumerate() {
+            if let Some(blk) = self
+                .managed
+                .core_mut()
+                .pin(ARENA, key, TierKind::Gpu)
+                .map_err(|e| e.to_string())?
+            {
+                results[i] = Some((blk, LOC_LOCAL_GPU, 0));
+                continue;
+            }
+            if let Some(blk) = self
+                .managed
+                .core_mut()
+                .pin(ARENA, key, TierKind::Dram)
+                .map_err(|e| e.to_string())?
+            {
+                results[i] = Some((blk, LOC_LOCAL_DRAM, 0));
+                continue;
+            }
+            if let Some(nvme_pin) = self
+                .managed
+                .core_mut()
+                .pin(ARENA, key, TierKind::Nvme)
+                .map_err(|e| e.to_string())?
+            {
+                nvme_hits.push((i, key, nvme_pin));
+            } else {
+                remote_indices.push(i);
+            }
+        }
+
+        for (i, key, nvme_pin) in nvme_hits {
+            self.wait_block_published(&nvme_pin)?;
+            self.ensure_capacity_blocking(TierKind::Dram, 1)
+                .map_err(|e| e.to_string())?;
+            let out = self
+                .managed
+                .core_mut()
+                .copy_to_tier_async(
+                    ARENA,
+                    key,
+                    TierKind::Nvme,
+                    TierKind::Dram,
+                    &TransferOpts::new().staged().cold(),
+                )
+                .map_err(|e| e.to_string())?;
+            drop(nvme_pin);
+            nvme_pending.push((i, out.block));
+        }
+
+        if !nvme_pending.is_empty() {
+            self.managed
+                .core_mut()
+                .flush_staged()
+                .map_err(|e| e.to_string())?;
+            for (i, blk) in nvme_pending {
+                self.wait_block_published(&blk)?;
+                results[i] = Some((blk, LOC_LOCAL_NVME, 0));
+            }
+        }
+
+        // Wait for any already-pinned GPU/DRAM block that happened to be Sealing.
+        for slot in &results {
+            if let Some((blk, _, _)) = slot
+                && !blk.is_published()
+            {
+                self.wait_block_published(blk)?;
+            }
+        }
+
+        // Resolve remaining misses against connected peers in parallel per peer.
+        if !remote_indices.is_empty() {
+            let peers = self.managed.core().peers();
+            let mut remaining = remote_indices;
+            for peer in peers {
+                if remaining.is_empty() {
+                    break;
+                }
+                if peer.state != PeerState::Connected {
+                    continue;
+                }
+                let (dst_tier, hit_loc) = if self.has_gpu && peer.supports_gdr {
+                    (TierKind::Gpu, LOC_REMOTE_GDR_GPU)
+                } else if peer.supports_host_rdma {
+                    (TierKind::Dram, LOC_REMOTE_RDMA_HOST)
+                } else {
+                    continue;
+                };
+                let mut inflight: Vec<(usize, PullHandle)> = Vec::new();
+                let mut next_remaining: Vec<usize> = Vec::new();
+                for idx in remaining {
+                    if self.ensure_capacity_blocking(dst_tier, 1).is_err() {
+                        next_remaining.push(idx);
+                        continue;
+                    }
+                    match self.managed.core_mut().pull_from_peer_async(
+                        peer.peer,
+                        ARENA,
+                        keys[idx],
+                        dst_tier,
+                        &TransferOpts::new(),
+                    ) {
+                        Ok(h) => inflight.push((idx, h)),
+                        Err(_) => next_remaining.push(idx),
+                    }
+                }
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let mut spins = 0usize;
+                while !inflight.is_empty() {
+                    self.managed.poll().map_err(|e| e.to_string())?;
+                    let mut still = Vec::with_capacity(inflight.len());
+                    for (idx, h) in inflight {
+                        match self.managed.core_mut().poll_pull(h) {
+                            PullPoll::Hit(blk) => {
+                                self.wait_block_published(&blk)?;
+                                results[idx] = Some((blk, hit_loc, peer.peer.0));
+                            }
+                            PullPoll::Miss | PullPoll::Failed(_) => {
+                                next_remaining.push(idx);
+                            }
+                            PullPoll::Pending => still.push((idx, h)),
+                        }
+                    }
+                    inflight = still;
+                    if !inflight.is_empty() {
+                        if Instant::now() >= deadline {
+                            return Err("timed out waiting for remote batch RDMA pull".into());
+                        }
+                        spins += 1;
+                        if spins < 256 {
+                            thread::yield_now();
+                        } else {
+                            thread::sleep(Duration::from_micros(50));
+                        }
+                    }
+                }
+                remaining = next_remaining;
+            }
+        }
+
+        self.mirror_sync.sync(self.managed.core());
+        Ok(results)
+    }
+
+    fn put_host_blocking(&mut self, key: ObjectKey, data: &[u8]) -> Result<VersionId, CacheError> {
+        self.ensure_capacity_blocking(TierKind::Dram, 1)?;
+        let out = self
+            .managed
+            .core_mut()
+            .put_host(ARENA, key, data, SealMode::InsertIfAbsent)?;
+        self.stats.puts = self.stats.puts.saturating_add(1);
+        self.mirror_sync.sync(self.managed.core());
+        Ok(out.block.version().unwrap_or(VersionId {
+            origin_node: self.managed.core().node_id() as u16,
+            seq: 0,
+        }))
+    }
 }
 
 fn flush_store_batch(
     batch: &mut BatchCopyBuf,
     event: Option<&BlockingEventHandle>,
     stream: usize,
-) -> Result<(), CacheError> {
+) -> Result<(), String> {
     let submitted = DeviceCopyBackend::memcpy_batch_async(batch, stream);
     batch.clear();
     match submitted {
@@ -830,64 +1266,125 @@ fn flush_store_batch(
                     .or_else(|_| DeviceCopyBackend::stream_synchronize(stream)),
                 None => DeviceCopyBackend::stream_synchronize(stream),
             };
-            completed.map_err(|code| CacheError::Init(format!("D2H sync failed with code {code}")))
+            completed.map_err(|code| format!("D2H sync failed with code {code}"))
         }
         Err((code, dirty)) => {
             if dirty {
                 let _ = DeviceCopyBackend::stream_synchronize(stream);
             }
-            Err(CacheError::Init(format!("D2H DMA failed with code {code}")))
+            Err(format!("D2H DMA failed with code {code}"))
         }
     }
 }
 
-fn store_into_pinned_host<E, P, R>(
-    cache: &mut VeriCache<'_, TcpTransport, E, P, R>,
+fn store_into_pinned_host(
+    ctx: &mut WorkerCtx,
     keys: &[ObjectKey],
     batch: &RefCell<BatchCopyBuf>,
     event: Option<&BlockingEventHandle>,
     stream: usize,
-    mut append: impl FnMut(usize, usize, &mut BatchCopyBuf) -> Result<(), CacheError>,
-    mut drain_reads: impl FnMut(&mut VeriCache<'_, TcpTransport, E, P, R>),
-) -> Result<usize, String>
-where
-    E: EvictionPolicy,
-    P: TieringPolicy,
-    R: PeerRoutingPolicy,
-{
+    mut append: impl FnMut(usize, usize, &mut BatchCopyBuf) -> Result<(), String>,
+    mut drain_reads: impl FnMut(&mut WorkerCtx),
+) -> Result<usize, String> {
     const CHUNK: usize = 32;
-    let mut written = 0;
-    let _ = cache.poll();
-    drain_reads(cache);
-    for (chunk, keys) in keys.chunks(CHUNK).enumerate() {
+    let mut written = 0usize;
+    let _ = ctx.poll_and_sync();
+    drain_reads(ctx);
+
+    let mut pos = 0usize;
+    while pos < keys.len() {
+        let end = (pos + CHUNK).min(keys.len());
+        let mut pending: Vec<(ObjectKey, vericache::MutBlock)> = Vec::new();
+        let mut chunk_err: Option<String> = None;
+        let mut skipped_present = 0usize;
+
         batch.borrow_mut().clear();
-        let completed = cache.with_host_write_batch(
-            keys,
-            |i, dst| {
-                let mut batch = batch.borrow_mut();
-                let appended = append(chunk * CHUNK + i, dst, &mut batch);
-                if appended.is_err() {
-                    batch.clear();
+        let mut next_pos = pos;
+        for (i, &key) in keys.iter().enumerate().take(end).skip(pos) {
+            if !ctx.managed.core().resident_tiers(ARENA, key).is_empty() {
+                skipped_present += 1;
+                next_pos = i + 1;
+                continue;
+            }
+            match ctx.alloc_mut_blocking(TierKind::Dram) {
+                Ok(mut_blk) => {
+                    let Some(dst) = mut_blk.host_addr().map(vericache::HostAddr::get) else {
+                        chunk_err = Some("DRAM MutBlock missing host_addr".into());
+                        break;
+                    };
+                    let mut b = batch.borrow_mut();
+                    if let Err(e) = append(i, dst, &mut b) {
+                        b.clear();
+                        chunk_err = Some(e);
+                        break;
+                    }
+                    pending.push((key, mut_blk));
+                    next_pos = i + 1;
                 }
-                appended
-            },
-            || flush_store_batch(&mut batch.borrow_mut(), event, stream),
-        );
-        match completed {
-            Ok(n) => {
-                written += n;
-                if n < keys.len() {
+                Err(CacheError::TierFull { .. }) if !pending.is_empty() => {
+                    // Flush what we allocated so far, then continue on the next iteration.
+                    break;
+                }
+                Err(e) => {
+                    chunk_err = Some(e.to_string());
                     break;
                 }
             }
-            Err(err) if written > 0 => {
-                eprintln!("vericache-python: pinned D2H stopped after {written} keys: {err}");
+        }
+
+        if let Some(e) = chunk_err {
+            batch.borrow_mut().clear();
+            drop(pending);
+            let _ = ctx.poll_and_sync();
+            if written > 0 {
+                eprintln!("vericache-python: pinned D2H stopped after {written} keys: {e}");
                 break;
             }
-            Err(err) => return Err(err.to_string()),
+            return Err(e);
         }
-        drain_reads(cache);
+
+        if !pending.is_empty() {
+            if let Err(e) = flush_store_batch(&mut batch.borrow_mut(), event, stream) {
+                drop(pending);
+                let _ = ctx.poll_and_sync();
+                if written > 0 {
+                    eprintln!("vericache-python: pinned D2H stopped after {written} keys: {e}");
+                    break;
+                }
+                return Err(e);
+            }
+            for (key, mut_blk) in pending {
+                match ctx
+                    .managed
+                    .core_mut()
+                    .freeze_sync(mut_blk, key, SealMode::InsertIfAbsent)
+                {
+                    Ok(_) => {
+                        ctx.stats.puts = ctx.stats.puts.saturating_add(1);
+                        written += 1;
+                    }
+                    Err((e, _blk)) => {
+                        ctx.sync_all();
+                        if written > 0 {
+                            eprintln!(
+                                "vericache-python: pinned D2H stopped after {written} keys: {e}"
+                            );
+                            return Ok(written);
+                        }
+                        return Err(e.to_string());
+                    }
+                }
+            }
+        }
+        written += skipped_present;
+        ctx.sync_all();
+        drain_reads(ctx);
+        if next_pos == pos {
+            break;
+        }
+        pos = next_pos;
     }
+
     Ok(written)
 }
 
@@ -897,7 +1394,7 @@ fn emit_load_slot(
     load_sync_events: &Option<[BlockingEventHandle; 2]>,
     slot_dirty: &RefCell<[bool; 2]>,
     cuda_stream: usize,
-) -> Result<(), CacheError> {
+) -> Result<(), String> {
     let s = slot & 1;
     let batch = load_batch_bufs[s].borrow();
     if batch.is_empty() {
@@ -910,14 +1407,14 @@ fn emit_load_slot(
             Ok(())
         }
         Ok(true) => {
-            if let Some(evts) = load_sync_events.as_ref() {
-                if let Err(code) = evts[s].record(cuda_stream) {
-                    let _ = DeviceCopyBackend::stream_synchronize(cuda_stream);
-                    slot_dirty.borrow_mut()[s] = false;
-                    return Err(CacheError::Init(format!(
-                        "cudaEventRecord(load slot {s}) failed with code {code}"
-                    )));
-                }
+            if let Some(evts) = load_sync_events.as_ref()
+                && let Err(code) = evts[s].record(cuda_stream)
+            {
+                let _ = DeviceCopyBackend::stream_synchronize(cuda_stream);
+                slot_dirty.borrow_mut()[s] = false;
+                return Err(format!(
+                    "cudaEventRecord(load slot {s}) failed with code {code}"
+                ));
             }
             slot_dirty.borrow_mut()[s] = true;
             Ok(())
@@ -927,9 +1424,9 @@ fn emit_load_slot(
                 let _ = DeviceCopyBackend::stream_synchronize(cuda_stream);
             }
             slot_dirty.borrow_mut()[s] = false;
-            Err(CacheError::Init(format!(
+            Err(format!(
                 "cudaMemcpyBatchAsync/cudaMemcpyAsync failed with code {code}"
-            )))
+            ))
         }
     }
 }
@@ -940,7 +1437,7 @@ fn sync_load_slot(
     load_sync_events: &Option<[BlockingEventHandle; 2]>,
     slot_dirty: &RefCell<[bool; 2]>,
     cuda_stream: usize,
-) -> Result<(), CacheError> {
+) -> Result<(), String> {
     let s = slot & 1;
     let was_dirty = {
         let mut d = slot_dirty.borrow_mut();
@@ -958,51 +1455,128 @@ fn sync_load_slot(
             .or_else(|_| DeviceCopyBackend::stream_synchronize(cuda_stream)),
         None => DeviceCopyBackend::stream_synchronize(cuda_stream),
     };
-    sync_res.map_err(|code| {
-        CacheError::Init(format!(
-            "DMA blocking sync(load slot {s}) failed with code {code}"
-        ))
-    })
+    sync_res.map_err(|code| format!("DMA blocking sync(load slot {s}) failed with code {code}"))
 }
 
 fn ensure_sync_events(events: &mut Option<[BlockingEventHandle; 2]>) {
-    if events.is_none() {
-        if let (Ok(e0), Ok(e1)) = (
-            BlockingEventHandle::new(),
-            BlockingEventHandle::new(),
-        ) {
-            *events = Some([e0, e1]);
-        }
+    if events.is_none()
+        && let (Ok(e0), Ok(e1)) = (BlockingEventHandle::new(), BlockingEventHandle::new())
+    {
+        *events = Some([e0, e1]);
     }
 }
 
-fn exec_high_cmd<E, P, R>(
-    cache: &mut VeriCache<'_, TcpTransport, E, P, R>,
+fn block_src_addr_and_dir(block: &BlockRef) -> Result<(usize, CopyDirection), String> {
+    match block.tier() {
+        TierKind::Gpu => {
+            let addr = block
+                .device_addr()
+                .ok_or_else(|| "GPU BlockRef missing device_addr".to_owned())?;
+            Ok((addr.get() as usize, CopyDirection::DeviceToDevice))
+        }
+        TierKind::Dram => {
+            let addr = block
+                .host_addr()
+                .ok_or_else(|| "DRAM BlockRef missing host_addr".to_owned())?;
+            Ok((addr.get(), CopyDirection::HostToDevice))
+        }
+        TierKind::Nvme => Err("cannot DMA directly from NVMe BlockRef".into()),
+    }
+}
+
+fn exec_high_cmd(
+    ctx: &mut WorkerCtx,
     cmd: HighCommand,
     load_sync_events: &mut Option<[BlockingEventHandle; 2]>,
     load_batch_bufs: &[RefCell<BatchCopyBuf>; 2],
-) where
-    E: EvictionPolicy,
-    P: TieringPolicy,
-    R: PeerRoutingPolicy,
-{
+) {
     match cmd {
         HighCommand::GetHost { key, len, reply } => {
-            let mut buf = vec![0u8; len];
-            let res = match cache.get_into_host(key, &mut buf) {
-                Ok(Some(hit)) => Ok((
-                    VeriCacheHitInfoC {
-                        found: 1,
-                        location: loc_to_i32(hit.location),
-                        peer_node_id: loc_peer_node(hit.location),
-                        version_origin: hit.version.origin_node,
-                        version_seq: hit.version.seq,
-                    },
-                    buf,
-                )),
-                Ok(None) => Ok((VeriCacheHitInfoC::default(), Vec::new())),
-                Err(e) => Err(e.to_string()),
+            let res = if len != ctx.frame_size {
+                Err(format!(
+                    "length mismatch: got {len}, expected {}",
+                    ctx.frame_size
+                ))
+            } else {
+                let resolved: Result<Option<(BlockRef, i32, u64)>, String> = (|| {
+                    if let Some(blk) = ctx
+                        .managed
+                        .core_mut()
+                        .pin(ARENA, key, TierKind::Dram)
+                        .map_err(|e| e.to_string())?
+                    {
+                        ctx.wait_block_published(&blk)?;
+                        return Ok(Some((blk, LOC_LOCAL_DRAM, 0)));
+                    }
+                    if let Some(gpu_pin) = ctx
+                        .managed
+                        .core_mut()
+                        .pin(ARENA, key, TierKind::Gpu)
+                        .map_err(|e| e.to_string())?
+                    {
+                        ctx.wait_block_published(&gpu_pin)?;
+                        ctx.ensure_capacity_blocking(TierKind::Dram, 1)
+                            .map_err(|e| e.to_string())?;
+                        let out = ctx
+                            .managed
+                            .core_mut()
+                            .copy_to_tier_async(
+                                ARENA,
+                                key,
+                                TierKind::Gpu,
+                                TierKind::Dram,
+                                &TransferOpts::new(),
+                            )
+                            .map_err(|e| e.to_string())?;
+                        drop(gpu_pin);
+                        ctx.wait_block_published(&out.block)?;
+                        return Ok(Some((out.block, LOC_LOCAL_GPU, 0)));
+                    }
+                    if let Some(nvme_pin) = ctx
+                        .managed
+                        .core_mut()
+                        .pin(ARENA, key, TierKind::Nvme)
+                        .map_err(|e| e.to_string())?
+                    {
+                        ctx.wait_block_published(&nvme_pin)?;
+                        ctx.ensure_capacity_blocking(TierKind::Dram, 1)
+                            .map_err(|e| e.to_string())?;
+                        let out = ctx
+                            .managed
+                            .core_mut()
+                            .copy_to_tier_async(
+                                ARENA,
+                                key,
+                                TierKind::Nvme,
+                                TierKind::Dram,
+                                &TransferOpts::new(),
+                            )
+                            .map_err(|e| e.to_string())?;
+                        drop(nvme_pin);
+                        ctx.wait_block_published(&out.block)?;
+                        return Ok(Some((out.block, LOC_LOCAL_NVME, 0)));
+                    }
+                    ctx.pull_single_from_peers(key, false)
+                })();
+                match resolved {
+                    Ok(Some((blk, loc, peer_id))) => {
+                        let mut buf = vec![0u8; len];
+                        match ctx.managed.core_mut().read_host(&blk, &mut buf) {
+                            Ok(()) => {
+                                ctx.stats.record_hit_loc(loc);
+                                Ok((WorkerCtx::make_hit_info(&blk, loc, peer_id), buf))
+                            }
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }
+                    Ok(None) => {
+                        ctx.stats.record_hit_loc(LOC_MISS);
+                        Ok((VeriCacheHitInfoC::default(), Vec::new()))
+                    }
+                    Err(e) => Err(e),
+                }
             };
+            ctx.sync_all();
             let _ = reply.send(res);
         }
         HighCommand::GetGpuPtr {
@@ -1012,41 +1586,43 @@ fn exec_high_cmd<E, P, R>(
             cuda_stream,
             reply,
         } => {
-            let res = if len != cache.frame_size() {
+            let res = if len != ctx.frame_size {
                 Err(format!(
                     "length mismatch: got {len}, expected {}",
-                    cache.frame_size()
+                    ctx.frame_size
                 ))
             } else {
-                match cache.lease_gpu(key) {
-                    Ok(Some(lease)) => {
-                        let loc = lease.location();
-                        let ver = lease.version();
-                        match lease.device_addr() {
-                            Some(src_addr) => match DeviceCopyBackend::memcpy_d2d_sync(
+                match ctx.resolve_single_for_gpu(key) {
+                    Ok(Some((blk, loc, peer_id))) => match block_src_addr_and_dir(&blk) {
+                        Ok((src_addr, dir)) => {
+                            let copy_res = DeviceCopyBackend::memcpy_async(
                                 dst_dev_ptr,
                                 src_addr,
                                 len,
+                                dir,
                                 cuda_stream,
-                            ) {
-                                Ok(()) => Ok(VeriCacheHitInfoC {
-                                    found: 1,
-                                    location: loc_to_i32(loc),
-                                    peer_node_id: loc_peer_node(loc),
-                                    version_origin: ver.origin_node,
-                                    version_seq: ver.seq,
-                                }),
-                                Err(code) => Err(format!(
-                                    "cudaMemcpyAsync(D2D) failed with code {code}"
-                                )),
-                            },
-                            None => Err("leased GPU frame has no slice".into()),
+                            )
+                            .and_then(|()| DeviceCopyBackend::stream_synchronize(cuda_stream));
+                            match copy_res {
+                                Ok(()) => {
+                                    ctx.stats.record_hit_loc(loc);
+                                    Ok(WorkerCtx::make_hit_info(&blk, loc, peer_id))
+                                }
+                                Err(code) => {
+                                    Err(format!("cudaMemcpyAsync failed with code {code}"))
+                                }
+                            }
                         }
+                        Err(e) => Err(e),
+                    },
+                    Ok(None) => {
+                        ctx.stats.record_hit_loc(LOC_MISS);
+                        Ok(VeriCacheHitInfoC::default())
                     }
-                    Ok(None) => Ok(VeriCacheHitInfoC::default()),
-                    Err(e) => Err(e.to_string()),
+                    Err(e) => Err(e),
                 }
             };
+            ctx.sync_all();
             let _ = reply.send(res);
         }
         HighCommand::GetGpuBatch {
@@ -1056,84 +1632,113 @@ fn exec_high_cmd<E, P, R>(
             cuda_stream,
             reply,
         } => {
-            let res = if len != cache.frame_size() {
+            const LOAD_CHUNK: usize = 16;
+            let res = if len != ctx.frame_size {
                 Err(format!(
                     "length mismatch: got {len}, expected {}",
-                    cache.frame_size()
+                    ctx.frame_size
                 ))
             } else {
                 ensure_sync_events(load_sync_events);
                 load_batch_bufs[0].borrow_mut().clear();
                 load_batch_bufs[1].borrow_mut().clear();
                 let slot_dirty = RefCell::new([false, false]);
-                let batch_res = cache.with_gpu_read_batch_pipelined(
-                    &keys,
-                    |slot, entries| {
-                        let s = slot & 1;
-                        {
-                            let mut batch = load_batch_bufs[s].borrow_mut();
-                            batch.clear();
-                            for &(gi, src) in entries {
-                                let dst_ptr = dst_dev_ptrs[gi];
-                                let (src_addr, kind) = match src {
-                                    BatchReadSource::GpuDevice(addr) => {
-                                        (addr, CopyDirection::DeviceToDevice)
+                let mut slot_pins: [Vec<BlockRef>; 2] = [Vec::new(), Vec::new()];
+                let mut out_hits = vec![VeriCacheHitInfoC::default(); keys.len()];
+                let mut batch_err: Option<String> = None;
+
+                for (chunk_idx, key_chunk) in keys.chunks(LOAD_CHUNK).enumerate() {
+                    let base = chunk_idx * LOAD_CHUNK;
+                    let s = chunk_idx & 1;
+                    if let Err(e) = sync_load_slot(
+                        s,
+                        load_batch_bufs,
+                        load_sync_events,
+                        &slot_dirty,
+                        cuda_stream,
+                    ) {
+                        batch_err = Some(e);
+                        break;
+                    }
+                    slot_pins[s].clear();
+                    let _ = ctx.managed.poll();
+
+                    let resolved = match ctx.resolve_chunk_for_gpu(key_chunk) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            batch_err = Some(e);
+                            break;
+                        }
+                    };
+                    {
+                        let mut batch = load_batch_bufs[s].borrow_mut();
+                        batch.clear();
+                        for (local_i, item) in resolved.into_iter().enumerate() {
+                            let gi = base + local_i;
+                            match item {
+                                Some((blk, loc, peer_id)) => match block_src_addr_and_dir(&blk) {
+                                    Ok((src_addr, dir)) => {
+                                        if let Err(code) =
+                                            batch.push(dst_dev_ptrs[gi], src_addr, len, dir)
+                                        {
+                                            batch.clear();
+                                            batch_err = Some(format!(
+                                                "invalid DMA copy descriptor (code {code})"
+                                            ));
+                                            break;
+                                        }
+                                        ctx.stats.record_hit_loc(loc);
+                                        out_hits[gi] = WorkerCtx::make_hit_info(&blk, loc, peer_id);
+                                        slot_pins[s].push(blk);
                                     }
-                                    BatchReadSource::PinnedHost(addr) => {
-                                        (addr, CopyDirection::HostToDevice)
+                                    Err(e) => {
+                                        batch.clear();
+                                        batch_err = Some(e);
+                                        break;
                                     }
-                                };
-                                if let Err(code) = batch.push(dst_ptr, src_addr, len, kind) {
-                                    batch.clear();
-                                    return Err(CacheError::Init(format!(
-                                        "invalid DMA copy descriptor (code {code})"
-                                    )));
+                                },
+                                None => {
+                                    ctx.stats.record_hit_loc(LOC_MISS);
                                 }
                             }
                         }
-                        emit_load_slot(
-                            s,
-                            load_batch_bufs,
-                            load_sync_events,
-                            &slot_dirty,
-                            cuda_stream,
-                        )
-                    },
-                    |slot| {
-                        sync_load_slot(
-                            slot,
-                            load_batch_bufs,
-                            load_sync_events,
-                            &slot_dirty,
-                            cuda_stream,
-                        )
-                    },
-                );
-                if slot_dirty.borrow()[0] || slot_dirty.borrow()[1] {
-                    let _ = DeviceCopyBackend::stream_synchronize(cuda_stream);
+                    }
+                    if batch_err.is_some() {
+                        break;
+                    }
+                    if let Err(e) = emit_load_slot(
+                        s,
+                        load_batch_bufs,
+                        load_sync_events,
+                        &slot_dirty,
+                        cuda_stream,
+                    ) {
+                        batch_err = Some(e);
+                        break;
+                    }
+                }
+
+                for (s, pins) in slot_pins.iter_mut().enumerate() {
+                    if let Err(e) = sync_load_slot(
+                        s,
+                        load_batch_bufs,
+                        load_sync_events,
+                        &slot_dirty,
+                        cuda_stream,
+                    ) && batch_err.is_none()
+                    {
+                        batch_err = Some(e);
+                    }
+                    pins.clear();
                 }
                 load_batch_bufs[0].borrow_mut().clear();
                 load_batch_bufs[1].borrow_mut().clear();
-                match batch_res {
-                    Ok(read_hits) => {
-                        let out = read_hits
-                            .into_iter()
-                            .map(|opt| match opt {
-                                Some(hit) => VeriCacheHitInfoC {
-                                    found: 1,
-                                    location: loc_to_i32(hit.location),
-                                    peer_node_id: loc_peer_node(hit.location),
-                                    version_origin: hit.version.origin_node,
-                                    version_seq: hit.version.seq,
-                                },
-                                None => VeriCacheHitInfoC::default(),
-                            })
-                            .collect();
-                        Ok(out)
-                    }
-                    Err(e) => Err(e.to_string()),
+                match batch_err {
+                    Some(e) => Err(e),
+                    None => Ok(out_hits),
                 }
             };
+            ctx.sync_all();
             let _ = reply.send(res);
         }
         HighCommand::GetGpuPagedBatch {
@@ -1143,7 +1748,8 @@ fn exec_high_cmd<E, P, R>(
             cuda_stream,
             reply,
         } => {
-            let frame_size = cache.frame_size();
+            const LOAD_CHUNK: usize = 16;
+            let frame_size = ctx.frame_size;
             let res = if let Err(msg) = regions.validate_bounds(frame_size) {
                 Err(msg)
             } else {
@@ -1152,107 +1758,131 @@ fn exec_high_cmd<E, P, R>(
                 load_batch_bufs[0].borrow_mut().clear();
                 load_batch_bufs[1].borrow_mut().clear();
                 let slot_dirty = RefCell::new([false, false]);
-                let batch_res = cache.with_gpu_read_batch_pipelined(
-                    &keys,
-                    |slot, entries| {
-                        let s = slot & 1;
-                        {
-                            let mut batch = load_batch_bufs[s].borrow_mut();
-                            batch.clear();
-                            for &(gi, src) in entries {
-                                let (src_base, kind) = match src {
-                                    BatchReadSource::GpuDevice(addr) => {
-                                        (addr, CopyDirection::DeviceToDevice)
-                                    }
-                                    BatchReadSource::PinnedHost(addr) => {
-                                        (addr, CopyDirection::HostToDevice)
-                                    }
-                                };
-                                let block_id = gpu_block_ids[gi];
-                                for r in 0..num_regions {
-                                    let sz = regions.sizes[r];
-                                    if sz == 0 {
-                                        continue;
-                                    }
-                                    let dst_off = match block_id.checked_mul(regions.block_strides[r]) {
-                                        Some(v) => v,
-                                        None => {
+                let mut slot_pins: [Vec<BlockRef>; 2] = [Vec::new(), Vec::new()];
+                let mut out_hits = vec![VeriCacheHitInfoC::default(); keys.len()];
+                let mut batch_err: Option<String> = None;
+
+                for (chunk_idx, key_chunk) in keys.chunks(LOAD_CHUNK).enumerate() {
+                    let base = chunk_idx * LOAD_CHUNK;
+                    let s = chunk_idx & 1;
+                    if let Err(e) = sync_load_slot(
+                        s,
+                        load_batch_bufs,
+                        load_sync_events,
+                        &slot_dirty,
+                        cuda_stream,
+                    ) {
+                        batch_err = Some(e);
+                        break;
+                    }
+                    slot_pins[s].clear();
+                    let _ = ctx.managed.poll();
+
+                    let resolved = match ctx.resolve_chunk_for_gpu(key_chunk) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            batch_err = Some(e);
+                            break;
+                        }
+                    };
+                    {
+                        let mut batch = load_batch_bufs[s].borrow_mut();
+                        batch.clear();
+                        'chunk: for (local_i, item) in resolved.into_iter().enumerate() {
+                            let gi = base + local_i;
+                            match item {
+                                Some((blk, loc, peer_id)) => {
+                                    let (src_base, dir) = match block_src_addr_and_dir(&blk) {
+                                        Ok(v) => v,
+                                        Err(e) => {
                                             batch.clear();
-                                            return Err(CacheError::Init(
-                                                "gpu_block_id * block_stride overflow".into(),
-                                            ));
+                                            batch_err = Some(e);
+                                            break 'chunk;
                                         }
                                     };
-                                    let dst_addr = match regions.base_ptrs[r].checked_add(dst_off) {
-                                        Some(v) => v,
-                                        None => {
-                                            batch.clear();
-                                            return Err(CacheError::Init(
-                                                "paged region dst address overflow".into(),
-                                            ));
+                                    let block_id = gpu_block_ids[gi];
+                                    for r in 0..num_regions {
+                                        let sz = regions.sizes[r];
+                                        if sz == 0 {
+                                            continue;
                                         }
-                                    };
-                                    let src_addr = match src_base.checked_add(regions.offsets[r]) {
-                                        Some(v) => v,
-                                        None => {
+                                        let Some(dst_off) =
+                                            block_id.checked_mul(regions.block_strides[r])
+                                        else {
                                             batch.clear();
-                                            return Err(CacheError::Init(
-                                                "frame src address overflow".into(),
+                                            batch_err =
+                                                Some("gpu_block_id * block_stride overflow".into());
+                                            break 'chunk;
+                                        };
+                                        let Some(dst_addr) =
+                                            regions.base_ptrs[r].checked_add(dst_off)
+                                        else {
+                                            batch.clear();
+                                            batch_err =
+                                                Some("paged region dst address overflow".into());
+                                            break 'chunk;
+                                        };
+                                        let Some(src_addr) =
+                                            src_base.checked_add(regions.offsets[r])
+                                        else {
+                                            batch.clear();
+                                            batch_err = Some("frame src address overflow".into());
+                                            break 'chunk;
+                                        };
+                                        if let Err(code) = batch.push(dst_addr, src_addr, sz, dir) {
+                                            batch.clear();
+                                            batch_err = Some(format!(
+                                                "invalid paged DMA descriptor (code {code})"
                                             ));
+                                            break 'chunk;
                                         }
-                                    };
-                                    if let Err(code) = batch.push(dst_addr, src_addr, sz, kind) {
-                                        batch.clear();
-                                        return Err(CacheError::Init(format!(
-                                            "invalid paged DMA descriptor (code {code})"
-                                        )));
                                     }
+                                    ctx.stats.record_hit_loc(loc);
+                                    out_hits[gi] = WorkerCtx::make_hit_info(&blk, loc, peer_id);
+                                    slot_pins[s].push(blk);
+                                }
+                                None => {
+                                    ctx.stats.record_hit_loc(LOC_MISS);
                                 }
                             }
                         }
-                        emit_load_slot(
-                            s,
-                            load_batch_bufs,
-                            load_sync_events,
-                            &slot_dirty,
-                            cuda_stream,
-                        )
-                    },
-                    |slot| {
-                        sync_load_slot(
-                            slot,
-                            load_batch_bufs,
-                            load_sync_events,
-                            &slot_dirty,
-                            cuda_stream,
-                        )
-                    },
-                );
-                if slot_dirty.borrow()[0] || slot_dirty.borrow()[1] {
-                    let _ = DeviceCopyBackend::stream_synchronize(cuda_stream);
+                    }
+                    if batch_err.is_some() {
+                        break;
+                    }
+                    if let Err(e) = emit_load_slot(
+                        s,
+                        load_batch_bufs,
+                        load_sync_events,
+                        &slot_dirty,
+                        cuda_stream,
+                    ) {
+                        batch_err = Some(e);
+                        break;
+                    }
+                }
+
+                for (s, pins) in slot_pins.iter_mut().enumerate() {
+                    if let Err(e) = sync_load_slot(
+                        s,
+                        load_batch_bufs,
+                        load_sync_events,
+                        &slot_dirty,
+                        cuda_stream,
+                    ) && batch_err.is_none()
+                    {
+                        batch_err = Some(e);
+                    }
+                    pins.clear();
                 }
                 load_batch_bufs[0].borrow_mut().clear();
                 load_batch_bufs[1].borrow_mut().clear();
-                match batch_res {
-                    Ok(read_hits) => {
-                        let out = read_hits
-                            .into_iter()
-                            .map(|opt| match opt {
-                                Some(hit) => VeriCacheHitInfoC {
-                                    found: 1,
-                                    location: loc_to_i32(hit.location),
-                                    peer_node_id: loc_peer_node(hit.location),
-                                    version_origin: hit.version.origin_node,
-                                    version_seq: hit.version.seq,
-                                },
-                                None => VeriCacheHitInfoC::default(),
-                            })
-                            .collect();
-                        Ok(out)
-                    }
-                    Err(e) => Err(e.to_string()),
+                match batch_err {
+                    Some(e) => Err(e),
+                    None => Ok(out_hits),
                 }
             };
+            ctx.sync_all();
             let _ = reply.send(res);
         }
         #[cfg(test)]
@@ -1260,24 +1890,19 @@ fn exec_high_cmd<E, P, R>(
     }
 }
 
-fn drain_high_pri<E, P, R>(
-    cache: &mut VeriCache<'_, TcpTransport, E, P, R>,
+fn drain_high_pri(
+    ctx: &mut WorkerCtx,
     queue: &WorkQueue,
-    stats_mirror: &AtomicCacheStats,
     load_sync_events: &mut Option<[BlockingEventHandle; 2]>,
     load_batch_bufs: &[RefCell<BatchCopyBuf>; 2],
-) where
-    E: EvictionPolicy,
-    P: TieringPolicy,
-    R: PeerRoutingPolicy,
-{
+) {
     let mut ran = false;
     while let Some(cmd) = queue.try_pop_high() {
-        exec_high_cmd(cache, cmd, load_sync_events, load_batch_bufs);
+        exec_high_cmd(ctx, cmd, load_sync_events, load_batch_bufs);
         ran = true;
     }
     if ran {
-        stats_mirror.sync_from(cache.stats());
+        ctx.sync_all();
     }
 }
 
@@ -1289,18 +1914,17 @@ fn worker_loop(
     ready_tx: Sender<Result<(), String>>,
 ) {
     let _close_guard = CloseQueueOnDrop(Arc::clone(&queue));
-    // Ensure the worker thread's active CUDA device matches `gpu_device_id` even when
-    // GPU HBM tiering is disabled (`hbm_frames == 0`), so BlockingCudaEvent and
-    // PinnedHostBuf match the caller's `cuda_stream` device (e.g. GPU 4).
-    if cfg.gpu_device_id >= 0 && cfg.storage.gpu.is_none() {
-        if let Err(code) = DeviceCopyBackend::set_device(cfg.gpu_device_id) {
-            let _ = ready_tx.send(Err(format!(
-                "cudaSetDevice({}) failed with code {code}",
-                cfg.gpu_device_id
-            )));
-            return;
-        }
+    if cfg.gpu_device_id >= 0
+        && !cfg.has_gpu
+        && let Err(code) = DeviceCopyBackend::set_device(cfg.gpu_device_id)
+    {
+        let _ = ready_tx.send(Err(format!(
+            "cudaSetDevice({}) failed with code {code}",
+            cfg.gpu_device_id
+        )));
+        return;
     }
+
     let mut peer_links = Vec::with_capacity(cfg.peers.len());
     for p in &cfg.peers {
         match connect_peer_tcp(p) {
@@ -1312,281 +1936,332 @@ fn worker_loop(
         }
     }
 
-    let mut ready_tx = Some(ready_tx);
-    let has_nvme = cfg.storage.nvme.is_some();
-    let dram_frames = cfg.storage.dram_frames as usize;
-    let tiering = if has_nvme && dram_frames >= 64 {
-        let high_water = (dram_frames / 16).clamp(16, 4096);
-        let max_inflight = (high_water / 4).clamp(4, 64);
-        CascadeTiering::serving_dram_first(high_water, max_inflight)
-    } else {
-        CascadeTiering::serving_dram_first(0, 0)
+    let mut core = match VeriCache::open(cfg.cache_cfg) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = ready_tx.send(Err(e.to_string()));
+            return;
+        }
     };
-    let policy = PolicySet {
-        eviction: MirroredLruEviction::new(Arc::clone(&key_mirror)),
+    for link in peer_links {
+        if let Err(e) = core.add_peer(link) {
+            let _ = ready_tx.send(Err(e.to_string()));
+            return;
+        }
+    }
+
+    let mut tiering = CascadeTiering::new();
+    if cfg.has_gpu {
+        tiering.demote_gpu_to_dram = true;
+    }
+    if cfg.has_nvme {
+        tiering.demote_dram_to_nvme = true;
+        if cfg.dram_frames >= 64 {
+            let low_free = (cfg.dram_frames / 16).clamp(16, 4096);
+            let max_in_flight = (low_free / 4).clamp(4, 64);
+            tiering = tiering.with_watermark(
+                ARENA,
+                TierKind::Dram,
+                SpillWatermark {
+                    low_free_blocks: low_free,
+                    target_free_blocks: low_free,
+                    max_in_flight,
+                },
+            );
+        }
+    }
+
+    let managed = DefaultManagedCache::new(
+        core,
+        LruEviction::new(),
         tiering,
-        routing: ProbeAllPeers,
+        ProbeAllPeers,
+        DefaultInboundPolicy::default(),
+    );
+    let mirror_sync = MirrorSync::new(managed.core(), Arc::clone(&key_mirror));
+    let mut ctx = WorkerCtx {
+        managed,
+        mirror_sync,
+        stats: WorkerStats::default(),
+        stats_mirror,
+        frame_size: cfg.frame_size,
+        has_gpu: cfg.has_gpu,
+        has_nvme: cfg.has_nvme,
+        host_pinned: cfg.host_pinned,
     };
-    let session_res = VeriCache::with_session(
-        cfg.storage,
-        peer_links,
-        policy,
-        |cache| {
-            #[cfg(feature = "cuda")]
-            let mut gpu_io = if cache.engine().gpu_tier().is_some() {
-                let stream = cache.create_gpu_stream()?;
-                let slot = cache.alloc_gpu_slot()?;
-                Some((stream, slot))
-            } else {
-                None
-            };
 
-            // Strictly separated SAVE vs LOAD DMA resources so high-priority LOADs
-            // preempting mid-SAVE never alias events, streams, or scratch buffers.
-            let mut pinned_d2h = [
-                PinnedHostBuf::new(),
-                PinnedHostBuf::new(),
-            ];
-            let mut store_sync_events: Option<[BlockingEventHandle; 2]> = None;
-            let store_batch_buf = RefCell::new(BatchCopyBuf::new());
+    // Strictly separated SAVE vs LOAD DMA resources so high-priority LOADs
+    // preempting mid-SAVE never alias events, streams, or scratch buffers.
+    let mut pinned_d2h = [PinnedHostBuf::new(), PinnedHostBuf::new()];
+    let mut store_sync_events: Option<[BlockingEventHandle; 2]> = None;
+    let store_batch_buf = RefCell::new(BatchCopyBuf::new());
 
-            let mut load_sync_events: Option<[BlockingEventHandle; 2]> = None;
-            let load_batch_bufs = [
-                RefCell::new(BatchCopyBuf::new()),
-                RefCell::new(BatchCopyBuf::new()),
-            ];
+    let mut load_sync_events: Option<[BlockingEventHandle; 2]> = None;
+    let load_batch_bufs = [
+        RefCell::new(BatchCopyBuf::new()),
+        RefCell::new(BatchCopyBuf::new()),
+    ];
 
-            if let Some(tx) = ready_tx.take() {
-                let _ = tx.send(Ok(()));
+    let _ = ready_tx.send(Ok(()));
+
+    let idle_poll = Duration::from_micros(100);
+    loop {
+        match queue.recv_timeout(idle_poll) {
+            NextWork::High(cmd) => {
+                exec_high_cmd(&mut ctx, cmd, &mut load_sync_events, &load_batch_bufs);
             }
-
-            let idle_poll = Duration::from_micros(100);
-            loop {
-                match queue.recv_timeout(idle_poll) {
-                    NextWork::High(cmd) => {
-                        exec_high_cmd(cache, cmd, &mut load_sync_events, &load_batch_bufs);
-                        stats_mirror.sync_from(cache.stats());
+            NextWork::Low(cmd) => {
+                let mut shutdown = false;
+                match cmd {
+                    LowCommand::PutHost { key, data, reply } => {
+                        let res = ctx
+                            .put_host_blocking(key, &data)
+                            .map(|v| (v.origin_node, v.seq))
+                            .map_err(|e| e.to_string());
+                        let _ = reply.send(res);
                     }
-                    NextWork::Low(cmd) => {
-                        let mut shutdown = false;
-                        match cmd {
-                        LowCommand::PutHost { key, data, reply } => {
-                            let res = cache
-                                .put_host(key, &data)
-                                .map(|v| (v.origin_node, v.seq))
-                                .map_err(|e| e.to_string());
-                            let _ = reply.send(res);
-                        }
-                        LowCommand::PutGpuPtr {
-                            key,
-                            src_dev_ptr,
-                            len,
-                            cuda_stream,
-                            reply,
-                        } => {
-                            #[cfg(feature = "cuda")]
-                            let res = match gpu_io.as_mut() {
-                                None => Err("GPU tier is not enabled".into()),
-                                Some((stream, slot)) => {
-                                    if len != slot.len() {
-                                        Err(format!(
-                                            "length mismatch: got {len}, expected {}",
-                                            slot.len()
-                                        ))
-                                    } else {
-                                        match DeviceCopyBackend::memcpy_d2d_sync(
-                                            slot.device_addr(),
-                                            src_dev_ptr,
-                                            len,
-                                            cuda_stream,
-                                        ) {
-                                            Err(code) => Err(format!(
-                                                "cudaMemcpyAsync(D2D) failed with code {code}"
-                                            )),
-                                            Ok(()) => cache
-                                                .put_gpu_external(key, stream, slot)
-                                                .map(|v| (v.origin_node, v.seq))
-                                                .map_err(|e| e.to_string()),
-                                        }
-                                    }
+                    LowCommand::PutGpuPtr {
+                        key,
+                        src_dev_ptr,
+                        len,
+                        cuda_stream,
+                        reply,
+                    } => {
+                        let res = if !ctx.has_gpu {
+                            Err("GPU tier is not enabled".into())
+                        } else if len != ctx.frame_size {
+                            Err(format!(
+                                "length mismatch: got {len}, expected {}",
+                                ctx.frame_size
+                            ))
+                        } else {
+                            (|| -> Result<(u16, u64), String> {
+                                if let Some(existing) = ctx
+                                    .managed
+                                    .core_mut()
+                                    .pin(ARENA, key, TierKind::Gpu)
+                                    .map_err(|e| e.to_string())?
+                                {
+                                    ctx.wait_block_published(&existing)?;
+                                    ctx.stats.puts = ctx.stats.puts.saturating_add(1);
+                                    let v = existing.version().unwrap_or(VersionId {
+                                        origin_node: ctx.managed.core().node_id() as u16,
+                                        seq: 0,
+                                    });
+                                    return Ok((v.origin_node, v.seq));
                                 }
-                            };
-                            #[cfg(not(feature = "cuda"))]
-                            let res = {
-                                let _ = (key, src_dev_ptr, len, cuda_stream);
-                                Err("GPU tier is not enabled".into())
-                            };
-                            let _ = reply.send(res);
-                        }
-                        LowCommand::PutGpuBatch {
-                            keys,
-                            src_dev_ptrs,
-                            len,
-                            cuda_stream,
-                            reply,
-                        } => {
-                            #[cfg(feature = "cuda")]
-                            let res = match gpu_io.as_mut() {
-                                None => Err("GPU tier is not enabled".into()),
-                                Some((stream, slot)) => {
-                                    if len != slot.len() {
-                                        Err(format!(
-                                            "length mismatch: got {len}, expected {}",
-                                            slot.len()
-                                        ))
-                                    } else {
-                                        let mut count = 0usize;
-                                        let mut err = None;
-                                        let total_keys = keys.len();
-                                        let _ = cache.poll();
-                                        for (idx, (key, src_ptr)) in
-                                            keys.into_iter().zip(src_dev_ptrs.into_iter()).enumerate()
-                                        {
-                                            if idx > 0 && idx % 4 == 0 {
-                                                let _ = cache.poll();
-                                                if queue.has_high_pri() {
-                                                    drain_high_pri(
-                                                        cache,
-                                                        &queue,
-                                                        &stats_mirror,
-                                                        &mut load_sync_events,
-                                                        &load_batch_bufs,
-                                                    );
-                                                }
-                                            }
-                                            if cache.contains_local(key).is_some() {
-                                                count += 1;
-                                                continue;
-                                            }
-                                            if let Err(code) = DeviceCopyBackend::memcpy_d2d_sync(
-                                                slot.device_addr(),
-                                                src_ptr,
-                                                len,
-                                                cuda_stream,
-                                            ) {
-                                                err = Some(format!(
-                                                    "cudaMemcpyAsync(D2D) failed with code {code}"
-                                                ));
-                                                break;
-                                            }
-                                            if let Err(e) =
-                                                cache.put_gpu_external(key, stream, slot)
-                                            {
-                                                eprintln!(
-                                                    "vericache-python: PutGpuBatch partial stop at {idx}/{total_keys}: {e}"
-                                                );
-                                                err = Some(e.to_string());
-                                                break;
-                                            }
-                                            count += 1;
-                                        }
-                                        let _ = cache.poll();
-                                        match err {
-                                            Some(_) if count > 0 => Ok(count),
-                                            Some(e) => Err(e),
-                                            None => Ok(count),
-                                        }
-                                    }
-                                }
-                            };
-                            #[cfg(not(feature = "cuda"))]
-                            let res = {
-                                let _ = (keys, src_dev_ptrs, len, cuda_stream);
-                                Err("GPU tier is not enabled".into())
-                            };
-                            let _ = reply.send(res);
-                        }
-                        LowCommand::PutGpuToDramBatch {
-                            keys,
-                            src_dev_ptrs,
-                            len,
-                            cuda_stream,
-                            reply,
-                        } => {
-                            const CHUNK: usize = 32;
-                            let frame_size = cache.frame_size();
-                            let res = if len != frame_size {
-                                Err(format!(
-                                    "length mismatch: got {len}, expected {frame_size}"
-                                ))
-                            } else if cache.is_host_pinned() {
-                                ensure_sync_events(&mut store_sync_events);
-                                store_into_pinned_host(
-                                    cache,
-                                    &keys,
-                                    &store_batch_buf,
-                                    store_sync_events.as_ref().map(|ev| &ev[0]),
+                                let dst = ctx
+                                    .alloc_mut_blocking(TierKind::Gpu)
+                                    .map_err(|e| e.to_string())?;
+                                let dst_addr = dst
+                                    .device_addr()
+                                    .ok_or_else(|| "GPU MutBlock missing device_addr".to_owned())?
+                                    .get() as usize;
+                                DeviceCopyBackend::memcpy_d2d_sync(
+                                    dst_addr,
+                                    src_dev_ptr,
+                                    len,
                                     cuda_stream,
-                                    |i, dst, batch| {
-                                        batch.push(
-                                            dst, src_dev_ptrs[i], len,
-                                            CopyDirection::DeviceToHost,
-                                        ).map_err(|code| CacheError::Init(format!(
-                                            "invalid D2H DMA descriptor (code {code})"
-                                        )))
-                                    },
-                                    |cache| drain_high_pri(
-                                        cache, &queue, &stats_mirror,
-                                        &mut load_sync_events, &load_batch_bufs,
-                                    ),
                                 )
-                            } else {
-                                if store_sync_events.is_none() {
-                                    if let (Ok(e0), Ok(e1)) = (
-                                        BlockingEventHandle::new(),
-                                        BlockingEventHandle::new(),
-                                    ) {
-                                        store_sync_events = Some([e0, e1]);
+                                .map_err(|code| {
+                                    format!("cudaMemcpyAsync(D2D) failed with code {code}")
+                                })?;
+                                let out = ctx
+                                    .managed
+                                    .core_mut()
+                                    .freeze_sync(dst, key, SealMode::InsertIfAbsent)
+                                    .map_err(|(e, _)| e.to_string())?;
+                                ctx.stats.puts = ctx.stats.puts.saturating_add(1);
+                                ctx.sync_all();
+                                let v = out.block.version().unwrap_or(VersionId {
+                                    origin_node: ctx.managed.core().node_id() as u16,
+                                    seq: 0,
+                                });
+                                Ok((v.origin_node, v.seq))
+                            })()
+                        };
+                        let _ = reply.send(res);
+                    }
+                    LowCommand::PutGpuBatch {
+                        keys,
+                        src_dev_ptrs,
+                        len,
+                        cuda_stream,
+                        reply,
+                    } => {
+                        let res = if !ctx.has_gpu {
+                            Err("GPU tier is not enabled".into())
+                        } else if len != ctx.frame_size {
+                            Err(format!(
+                                "length mismatch: got {len}, expected {}",
+                                ctx.frame_size
+                            ))
+                        } else {
+                            let mut count = 0usize;
+                            let mut err = None;
+                            let total_keys = keys.len();
+                            let _ = ctx.poll_and_sync();
+                            for (idx, (key, src_ptr)) in
+                                keys.into_iter().zip(src_dev_ptrs).enumerate()
+                            {
+                                if idx > 0 && idx % 4 == 0 {
+                                    let _ = ctx.poll_and_sync();
+                                    if queue.has_high_pri() {
+                                        drain_high_pri(
+                                            &mut ctx,
+                                            &queue,
+                                            &mut load_sync_events,
+                                            &load_batch_bufs,
+                                        );
                                     }
                                 }
-                                let total_keys = keys.len();
-                                let mut count = 0usize;
-                                let mut err: Option<String> = None;
-                                let _ = cache.poll();
-                                if queue.has_high_pri() {
+                                if !ctx.managed.core().resident_tiers(ARENA, key).is_empty() {
+                                    count += 1;
+                                    continue;
+                                }
+                                let dst = match ctx.alloc_mut_blocking(TierKind::Gpu) {
+                                    Ok(b) => b,
+                                    Err(e) => {
+                                        eprintln!(
+                                            "vericache-python: PutGpuBatch partial stop at {idx}/{total_keys}: {e}"
+                                        );
+                                        err = Some(e.to_string());
+                                        break;
+                                    }
+                                };
+                                let Some(dst_addr) = dst.device_addr().map(|a| a.get() as usize)
+                                else {
+                                    err = Some("GPU MutBlock missing device_addr".into());
+                                    break;
+                                };
+                                if let Err(code) = DeviceCopyBackend::memcpy_d2d_sync(
+                                    dst_addr,
+                                    src_ptr,
+                                    len,
+                                    cuda_stream,
+                                ) {
+                                    err = Some(format!(
+                                        "cudaMemcpyAsync(D2D) failed with code {code}"
+                                    ));
+                                    break;
+                                }
+                                if let Err((e, _)) = ctx.managed.core_mut().freeze_sync(
+                                    dst,
+                                    key,
+                                    SealMode::InsertIfAbsent,
+                                ) {
+                                    eprintln!(
+                                        "vericache-python: PutGpuBatch partial stop at {idx}/{total_keys}: {e}"
+                                    );
+                                    err = Some(e.to_string());
+                                    break;
+                                }
+                                ctx.stats.puts = ctx.stats.puts.saturating_add(1);
+                                count += 1;
+                            }
+                            let _ = ctx.poll_and_sync();
+                            match err {
+                                Some(_) if count > 0 => Ok(count),
+                                Some(e) => Err(e),
+                                None => Ok(count),
+                            }
+                        };
+                        let _ = reply.send(res);
+                    }
+                    LowCommand::PutGpuToDramBatch {
+                        keys,
+                        src_dev_ptrs,
+                        len,
+                        cuda_stream,
+                        reply,
+                    } => {
+                        const CHUNK: usize = 32;
+                        let frame_size = ctx.frame_size;
+                        let res = if len != frame_size {
+                            Err(format!("length mismatch: got {len}, expected {frame_size}"))
+                        } else if ctx.host_pinned {
+                            ensure_sync_events(&mut store_sync_events);
+                            store_into_pinned_host(
+                                &mut ctx,
+                                &keys,
+                                &store_batch_buf,
+                                store_sync_events.as_ref().map(|ev| &ev[0]),
+                                cuda_stream,
+                                |i, dst, batch| {
+                                    batch
+                                        .push(
+                                            dst,
+                                            src_dev_ptrs[i],
+                                            len,
+                                            CopyDirection::DeviceToHost,
+                                        )
+                                        .map_err(|code| {
+                                            format!("invalid D2H DMA descriptor (code {code})")
+                                        })
+                                },
+                                |ctx| {
                                     drain_high_pri(
-                                        cache,
+                                        ctx,
                                         &queue,
-                                        &stats_mirror,
                                         &mut load_sync_events,
                                         &load_batch_bufs,
-                                    );
-                                }
+                                    )
+                                },
+                            )
+                        } else {
+                            ensure_sync_events(&mut store_sync_events);
+                            let total_keys = keys.len();
+                            let mut count = 0usize;
+                            let mut err: Option<String> = None;
+                            let _ = ctx.poll_and_sync();
+                            if queue.has_high_pri() {
+                                drain_high_pri(
+                                    &mut ctx,
+                                    &queue,
+                                    &mut load_sync_events,
+                                    &load_batch_bufs,
+                                );
+                            }
 
-                                struct PreparedChunk {
-                                    start: usize,
-                                    end: usize,
-                                    unc: Vec<(usize, ObjectKey)>,
-                                    buf_idx: usize,
-                                }
+                            struct PreparedChunk {
+                                start: usize,
+                                end: usize,
+                                unc: Vec<(usize, ObjectKey)>,
+                                buf_idx: usize,
+                            }
 
-                                let mut stream_dirty = false;
+                            let mut stream_dirty = false;
 
-                                let launch_chunk = |cs: usize,
-                                                    ce: usize,
-                                                    buf_idx: usize,
-                                                    cache_ref: &mut VeriCache<'_, _, _, _, _>,
-                                                    pinned: &mut [PinnedHostBuf; 2],
-                                                    evts: &Option<[BlockingEventHandle; 2]>,
-                                                    batch_buf: &RefCell<BatchCopyBuf>,
-                                                    dirty: &mut bool|
+                            let launch_chunk =
+                                |cs: usize,
+                                 ce: usize,
+                                 buf_idx: usize,
+                                 ctx_ref: &WorkerCtx,
+                                 pinned: &mut [PinnedHostBuf; 2],
+                                 evts: &Option<[BlockingEventHandle; 2]>,
+                                 batch_buf: &RefCell<BatchCopyBuf>,
+                                 dirty: &mut bool|
                                  -> Result<PreparedChunk, String> {
                                     let mut unc = Vec::with_capacity(ce - cs);
-                                    for i in cs..ce {
-                                        let key = keys[i];
-                                        if cache_ref.contains_local(key).is_none() {
+                                    for (i, &key) in keys.iter().enumerate().take(ce).skip(cs) {
+                                        if ctx_ref
+                                            .managed
+                                            .core()
+                                            .resident_tiers(ARENA, key)
+                                            .is_empty()
+                                        {
                                             unc.push((i, key));
                                         }
                                     }
                                     if !unc.is_empty() {
                                         pinned[buf_idx]
-                                            .ensure_capacity(unc.len() * len)
-                                            .map_err(|code| {
-                                                format!(
-                                                    "cudaHostAlloc({} bytes) failed with code {code}",
-                                                    unc.len() * len
-                                                )
-                                            })?;
+                                        .ensure_capacity(unc.len() * len)
+                                        .map_err(|code| {
+                                            format!(
+                                                "cudaHostAlloc({} bytes) failed with code {code}",
+                                                unc.len() * len
+                                            )
+                                        })?;
                                         let host_base = pinned[buf_idx].addr();
                                         let mut batch = batch_buf.borrow_mut();
                                         batch.clear();
@@ -1604,7 +2279,10 @@ fn worker_loop(
                                                     )
                                                 })?;
                                         }
-                                        let submit_res = DeviceCopyBackend::memcpy_batch_async(&batch, cuda_stream);
+                                        let submit_res = DeviceCopyBackend::memcpy_batch_async(
+                                            &batch,
+                                            cuda_stream,
+                                        );
                                         batch.clear();
                                         match submit_res {
                                             Ok(submitted) => {
@@ -1623,9 +2301,326 @@ fn worker_loop(
                                         }
                                         if let Some(ev) = evts.as_ref() {
                                             ev[buf_idx].record(cuda_stream).map_err(|code| {
-                                                format!(
-                                                    "cudaEventRecord failed with code {code}"
+                                                format!("cudaEventRecord failed with code {code}")
+                                            })?;
+                                        }
+                                    }
+                                    Ok(PreparedChunk {
+                                        start: cs,
+                                        end: ce,
+                                        unc,
+                                        buf_idx,
+                                    })
+                                };
+
+                            let mut next_start = 0usize;
+                            let mut cur_opt = if next_start < total_keys {
+                                let ce = (next_start + CHUNK).min(total_keys);
+                                next_start = ce;
+                                match launch_chunk(
+                                    0,
+                                    ce,
+                                    0,
+                                    &ctx,
+                                    &mut pinned_d2h,
+                                    &store_sync_events,
+                                    &store_batch_buf,
+                                    &mut stream_dirty,
+                                ) {
+                                    Ok(pc) => Some(pc),
+                                    Err(e) => {
+                                        err = Some(e);
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+
+                            while let Some(cur) = cur_opt.take() {
+                                if !cur.unc.is_empty() {
+                                    let sync_res = match store_sync_events.as_ref() {
+                                        Some(ev) => ev[cur.buf_idx].synchronize().or_else(|_| {
+                                            DeviceCopyBackend::stream_synchronize(cuda_stream)
+                                        }),
+                                        None => DeviceCopyBackend::stream_synchronize(cuda_stream),
+                                    };
+                                    if let Err(code) = sync_res {
+                                        err = Some(format!("D2H sync failed with code {code}"));
+                                        break;
+                                    }
+                                }
+
+                                if next_start < total_keys {
+                                    let cs = next_start;
+                                    let ce = (cs + CHUNK).min(total_keys);
+                                    next_start = ce;
+                                    let next_buf = 1 - cur.buf_idx;
+                                    match launch_chunk(
+                                        cs,
+                                        ce,
+                                        next_buf,
+                                        &ctx,
+                                        &mut pinned_d2h,
+                                        &store_sync_events,
+                                        &store_batch_buf,
+                                        &mut stream_dirty,
+                                    ) {
+                                        Ok(pc) => cur_opt = Some(pc),
+                                        Err(e) => {
+                                            err = Some(e);
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                let mut chunk_failed = false;
+                                if !cur.unc.is_empty() {
+                                    let host_bytes =
+                                        pinned_d2h[cur.buf_idx].as_slice(cur.unc.len() * len);
+                                    for (j, &(orig_i, key)) in cur.unc.iter().enumerate() {
+                                        if j > 0 && j % 8 == 0 {
+                                            let _ = ctx.poll_and_sync();
+                                        }
+                                        if !ctx.managed.core().resident_tiers(ARENA, key).is_empty()
+                                        {
+                                            continue;
+                                        }
+                                        let slice = &host_bytes[j * len..(j + 1) * len];
+                                        if let Err(e) = ctx.put_host_blocking(key, slice) {
+                                            eprintln!(
+                                                "vericache-python: PutGpuToDramBatch partial stop at {orig_i}/{total_keys}: {e}"
+                                            );
+                                            err = Some(e.to_string());
+                                            count = orig_i;
+                                            chunk_failed = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !chunk_failed {
+                                    let mut verified_end = cur.end;
+                                    for (idx, &k) in
+                                        keys.iter().enumerate().take(cur.end).skip(cur.start)
+                                    {
+                                        if ctx.managed.core().resident_tiers(ARENA, k).is_empty() {
+                                            verified_end = idx;
+                                            err = Some(format!(
+                                                "prescanned key at {idx}/{total_keys} evicted before commit"
+                                            ));
+                                            break;
+                                        }
+                                    }
+                                    count = verified_end;
+                                }
+                                let _ = ctx.poll_and_sync();
+                                if err.is_some() {
+                                    break;
+                                }
+                                if queue.has_high_pri() {
+                                    drain_high_pri(
+                                        &mut ctx,
+                                        &queue,
+                                        &mut load_sync_events,
+                                        &load_batch_bufs,
+                                    );
+                                }
+                            }
+                            if err.is_some() && stream_dirty {
+                                let _ = DeviceCopyBackend::stream_synchronize(cuda_stream);
+                            }
+                            match err {
+                                Some(_) if count > 0 => Ok(count),
+                                Some(e) => Err(e),
+                                None => Ok(count),
+                            }
+                        };
+                        let _ = reply.send(res);
+                    }
+                    LowCommand::PutGpuPagedDramBatch {
+                        keys,
+                        gpu_block_ids,
+                        regions,
+                        cuda_stream,
+                        reply,
+                    } => {
+                        const CHUNK: usize = 32;
+                        let frame_size = ctx.frame_size;
+                        let res = match regions.validate_and_zero_gaps(frame_size) {
+                            Err(msg) => Err(msg),
+                            Ok(zero_gaps) if ctx.host_pinned => {
+                                ensure_sync_events(&mut store_sync_events);
+                                store_into_pinned_host(
+                                    &mut ctx,
+                                    &keys,
+                                    &store_batch_buf,
+                                    store_sync_events.as_ref().map(|ev| &ev[0]),
+                                    cuda_stream,
+                                    |i, dst, batch| {
+                                        if !zero_gaps.is_empty() {
+                                            let frame = unsafe {
+                                                core::slice::from_raw_parts_mut(
+                                                    dst as *mut u8,
+                                                    frame_size,
                                                 )
+                                            };
+                                            for &(start, end) in &zero_gaps {
+                                                frame[start..end].fill(0);
+                                            }
+                                        }
+                                        for r in 0..regions.len() {
+                                            let size = regions.sizes[r];
+                                            if size == 0 {
+                                                continue;
+                                            }
+                                            let src = gpu_block_ids[i]
+                                                .checked_mul(regions.block_strides[r])
+                                                .and_then(|off| {
+                                                    regions.base_ptrs[r].checked_add(off)
+                                                })
+                                                .ok_or_else(|| {
+                                                    "paged region src address overflow".to_owned()
+                                                })?;
+                                            batch
+                                                .push(
+                                                    dst + regions.offsets[r],
+                                                    src,
+                                                    size,
+                                                    CopyDirection::DeviceToHost,
+                                                )
+                                                .map_err(|code| {
+                                                    format!(
+                                                        "invalid paged D2H DMA descriptor (code {code})"
+                                                    )
+                                                })?;
+                                        }
+                                        Ok(())
+                                    },
+                                    |ctx| {
+                                        drain_high_pri(
+                                            ctx,
+                                            &queue,
+                                            &mut load_sync_events,
+                                            &load_batch_bufs,
+                                        )
+                                    },
+                                )
+                            }
+                            Ok(zero_gaps) => {
+                                ensure_sync_events(&mut store_sync_events);
+                                let total_keys = keys.len();
+                                let num_regions = regions.len();
+                                let mut count = 0usize;
+                                let mut err: Option<String> = None;
+                                let _ = ctx.poll_and_sync();
+                                if queue.has_high_pri() {
+                                    drain_high_pri(
+                                        &mut ctx,
+                                        &queue,
+                                        &mut load_sync_events,
+                                        &load_batch_bufs,
+                                    );
+                                }
+
+                                struct PreparedChunk {
+                                    start: usize,
+                                    end: usize,
+                                    unc: Vec<(usize, ObjectKey)>,
+                                    buf_idx: usize,
+                                }
+
+                                let mut stream_dirty = false;
+
+                                let launch_chunk = |cs: usize,
+                                                    ce: usize,
+                                                    buf_idx: usize,
+                                                    ctx_ref: &WorkerCtx,
+                                                    pinned: &mut [PinnedHostBuf; 2],
+                                                    evts: &Option<[BlockingEventHandle; 2]>,
+                                                    batch_buf: &RefCell<BatchCopyBuf>,
+                                                    dirty: &mut bool|
+                                 -> Result<PreparedChunk, String> {
+                                    let mut unc = Vec::with_capacity(ce - cs);
+                                    for (i, &key) in keys.iter().enumerate().take(ce).skip(cs) {
+                                        if ctx_ref
+                                            .managed
+                                            .core()
+                                            .resident_tiers(ARENA, key)
+                                            .is_empty()
+                                        {
+                                            unc.push((i, key));
+                                        }
+                                    }
+                                    if !unc.is_empty() {
+                                        pinned[buf_idx]
+                                            .ensure_capacity(unc.len() * frame_size)
+                                            .map_err(|code| {
+                                                format!(
+                                                    "cudaHostAlloc({} bytes) failed with code {code}",
+                                                    unc.len() * frame_size
+                                                )
+                                            })?;
+                                        let host_base = pinned[buf_idx].addr();
+                                        let mut batch = batch_buf.borrow_mut();
+                                        batch.clear();
+                                        for (j, &(orig_i, _key)) in unc.iter().enumerate() {
+                                            let block_id = gpu_block_ids[orig_i];
+                                            let dst_block_base = host_base + j * frame_size;
+                                            for r in 0..num_regions {
+                                                let sz = regions.sizes[r];
+                                                if sz == 0 {
+                                                    continue;
+                                                }
+                                                let src_off = block_id
+                                                    .checked_mul(regions.block_strides[r])
+                                                    .ok_or_else(|| {
+                                                        "gpu_block_id * block_stride overflow"
+                                                            .to_string()
+                                                    })?;
+                                                let src_addr = regions.base_ptrs[r]
+                                                    .checked_add(src_off)
+                                                    .ok_or_else(|| {
+                                                        "paged region src address overflow"
+                                                            .to_string()
+                                                    })?;
+                                                let dst_addr = dst_block_base + regions.offsets[r];
+                                                batch
+                                                    .push(
+                                                        dst_addr,
+                                                        src_addr,
+                                                        sz,
+                                                        CopyDirection::DeviceToHost,
+                                                    )
+                                                    .map_err(|code| {
+                                                        format!(
+                                                            "invalid paged D2H DMA descriptor (code {code})"
+                                                        )
+                                                    })?;
+                                            }
+                                        }
+                                        let submit_res = DeviceCopyBackend::memcpy_batch_async(
+                                            &batch,
+                                            cuda_stream,
+                                        );
+                                        batch.clear();
+                                        match submit_res {
+                                            Ok(submitted) => {
+                                                if submitted {
+                                                    *dirty = true;
+                                                }
+                                            }
+                                            Err((code, submitted)) => {
+                                                if submitted {
+                                                    *dirty = true;
+                                                }
+                                                return Err(format!(
+                                                    "paged D2H DMA submit failed with code {code}"
+                                                ));
+                                            }
+                                        }
+                                        if let Some(ev) = evts.as_ref() {
+                                            ev[buf_idx].record(cuda_stream).map_err(|code| {
+                                                format!("cudaEventRecord failed with code {code}")
                                             })?;
                                         }
                                     }
@@ -1645,7 +2640,7 @@ fn worker_loop(
                                         0,
                                         ce,
                                         0,
-                                        cache,
+                                        &ctx,
                                         &mut pinned_d2h,
                                         &store_sync_events,
                                         &store_batch_buf,
@@ -1664,21 +2659,25 @@ fn worker_loop(
                                 while let Some(cur) = cur_opt.take() {
                                     if !cur.unc.is_empty() {
                                         let sync_res = match store_sync_events.as_ref() {
-                                            Some(ev) => ev[cur.buf_idx].synchronize().or_else(
-                                                |_| DeviceCopyBackend::stream_synchronize(cuda_stream),
-                                            ),
-                                            None => DeviceCopyBackend::stream_synchronize(cuda_stream),
+                                            Some(ev) => {
+                                                ev[cur.buf_idx].synchronize().or_else(|_| {
+                                                    DeviceCopyBackend::stream_synchronize(
+                                                        cuda_stream,
+                                                    )
+                                                })
+                                            }
+                                            None => {
+                                                DeviceCopyBackend::stream_synchronize(cuda_stream)
+                                            }
                                         };
                                         if let Err(code) = sync_res {
                                             err = Some(format!(
-                                                "D2H sync failed with code {code}"
+                                                "paged D2H sync failed with code {code}"
                                             ));
                                             break;
                                         }
                                     }
 
-                                    // Kick off next chunk's D2H on the alternate pinned buffer so
-                                    // PCIe DMA overlaps with `cache.put_host` below.
                                     if next_start < total_keys {
                                         let cs = next_start;
                                         let ce = (cs + CHUNK).min(total_keys);
@@ -1688,15 +2687,13 @@ fn worker_loop(
                                             cs,
                                             ce,
                                             next_buf,
-                                            cache,
+                                            &ctx,
                                             &mut pinned_d2h,
                                             &store_sync_events,
                                             &store_batch_buf,
                                             &mut stream_dirty,
                                         ) {
-                                            Ok(pc) => {
-                                                cur_opt = Some(pc);
-                                            }
+                                            Ok(pc) => cur_opt = Some(pc),
                                             Err(e) => {
                                                 err = Some(e);
                                                 break;
@@ -1704,21 +2701,38 @@ fn worker_loop(
                                         }
                                     }
 
+                                    if !cur.unc.is_empty() && !zero_gaps.is_empty() {
+                                        let buf = pinned_d2h[cur.buf_idx]
+                                            .as_mut_slice(cur.unc.len() * frame_size);
+                                        for j in 0..cur.unc.len() {
+                                            let base = j * frame_size;
+                                            for &(gs, ge) in &zero_gaps {
+                                                buf[base + gs..base + ge].fill(0);
+                                            }
+                                        }
+                                    }
+
                                     let mut chunk_failed = false;
                                     if !cur.unc.is_empty() {
                                         let host_bytes = pinned_d2h[cur.buf_idx]
-                                            .as_slice(cur.unc.len() * len);
+                                            .as_slice(cur.unc.len() * frame_size);
                                         for (j, &(orig_i, key)) in cur.unc.iter().enumerate() {
                                             if j > 0 && j % 8 == 0 {
-                                                let _ = cache.poll();
+                                                let _ = ctx.poll_and_sync();
                                             }
-                                            if cache.contains_local(key).is_some() {
+                                            if !ctx
+                                                .managed
+                                                .core()
+                                                .resident_tiers(ARENA, key)
+                                                .is_empty()
+                                            {
                                                 continue;
                                             }
-                                            let slice = &host_bytes[j * len..(j + 1) * len];
-                                            if let Err(e) = cache.put_host(key, slice) {
+                                            let slice =
+                                                &host_bytes[j * frame_size..(j + 1) * frame_size];
+                                            if let Err(e) = ctx.put_host_blocking(key, slice) {
                                                 eprintln!(
-                                                    "vericache-python: PutGpuToDramBatch partial stop at {orig_i}/{total_keys}: {e}"
+                                                    "vericache-python: PutGpuPagedDramBatch partial stop at {orig_i}/{total_keys}: {e}"
                                                 );
                                                 err = Some(e.to_string());
                                                 count = orig_i;
@@ -1727,10 +2741,18 @@ fn worker_loop(
                                             }
                                         }
                                     }
+
                                     if !chunk_failed {
                                         let mut verified_end = cur.end;
-                                        for idx in cur.start..cur.end {
-                                            if cache.contains_local(keys[idx]).is_none() {
+                                        for (idx, &k) in
+                                            keys.iter().enumerate().take(cur.end).skip(cur.start)
+                                        {
+                                            if ctx
+                                                .managed
+                                                .core()
+                                                .resident_tiers(ARENA, k)
+                                                .is_empty()
+                                            {
                                                 verified_end = idx;
                                                 err = Some(format!(
                                                     "prescanned key at {idx}/{total_keys} evicted before commit"
@@ -1740,15 +2762,14 @@ fn worker_loop(
                                         }
                                         count = verified_end;
                                     }
-                                    let _ = cache.poll();
+                                    let _ = ctx.poll_and_sync();
                                     if err.is_some() {
                                         break;
                                     }
                                     if queue.has_high_pri() {
                                         drain_high_pri(
-                                            cache,
+                                            &mut ctx,
                                             &queue,
-                                            &stats_mirror,
                                             &mut load_sync_events,
                                             &load_batch_bufs,
                                         );
@@ -1762,397 +2783,87 @@ fn worker_loop(
                                     Some(e) => Err(e),
                                     None => Ok(count),
                                 }
-                            };
-                            let _ = reply.send(res);
-                        }
-                        LowCommand::PutGpuPagedDramBatch {
-                            keys,
-                            gpu_block_ids,
-                            regions,
-                            cuda_stream,
-                            reply,
-                        } => {
-                            const CHUNK: usize = 32;
-                            let frame_size = cache.frame_size();
-                            let res = match regions.validate_and_zero_gaps(frame_size) {
-                                Err(msg) => Err(msg),
-                                Ok(zero_gaps) if cache.is_host_pinned() => {
-                                    ensure_sync_events(&mut store_sync_events);
-                                    store_into_pinned_host(
-                                        cache,
-                                        &keys,
-                                        &store_batch_buf,
-                                        store_sync_events.as_ref().map(|ev| &ev[0]),
-                                        cuda_stream,
-                                        |i, dst, batch| {
-                                            // The reservation owns this frame through the flush.
-                                            if !zero_gaps.is_empty() {
-                                                let frame = unsafe {
-                                                    core::slice::from_raw_parts_mut(
-                                                        dst as *mut u8, frame_size,
-                                                    )
-                                                };
-                                                for &(start, end) in &zero_gaps {
-                                                    frame[start..end].fill(0);
-                                                }
-                                            }
-                                            for r in 0..regions.len() {
-                                                let size = regions.sizes[r];
-                                                if size == 0 {
-                                                    continue;
-                                                }
-                                                let src = gpu_block_ids[i]
-                                                    .checked_mul(regions.block_strides[r])
-                                                    .and_then(|off| regions.base_ptrs[r].checked_add(off))
-                                                    .ok_or_else(|| CacheError::Init(
-                                                        "paged region src address overflow".into(),
-                                                    ))?;
-                                                batch.push(
-                                                    dst + regions.offsets[r], src, size,
-                                                    CopyDirection::DeviceToHost,
-                                                ).map_err(|code| CacheError::Init(format!(
-                                                    "invalid paged D2H DMA descriptor (code {code})"
-                                                )))?;
-                                            }
-                                            Ok(())
-                                        },
-                                        |cache| drain_high_pri(
-                                            cache, &queue, &stats_mirror,
-                                            &mut load_sync_events, &load_batch_bufs,
-                                        ),
+                            }
+                        };
+                        let _ = reply.send(res);
+                    }
+                    LowCommand::SpillToNvme { key, reply } => {
+                        let res = (|| -> Result<bool, String> {
+                            if !ctx.has_nvme {
+                                return Ok(false);
+                            }
+                            let presence = ctx.managed.core().locate(ARENA, key);
+                            if !presence.has_published_on(TierKind::Dram) {
+                                return Ok(false);
+                            }
+                            if !presence.has_published_on(TierKind::Nvme) {
+                                ctx.ensure_capacity_blocking(TierKind::Nvme, 1)
+                                    .map_err(|e| e.to_string())?;
+                                let out = ctx
+                                    .managed
+                                    .core_mut()
+                                    .copy_to_tier_async(
+                                        ARENA,
+                                        key,
+                                        TierKind::Dram,
+                                        TierKind::Nvme,
+                                        &TransferOpts::new(),
                                     )
-                                }
-                                Ok(zero_gaps) => {
-                                    if store_sync_events.is_none() {
-                                        if let (Ok(e0), Ok(e1)) = (
-                                            BlockingEventHandle::new(),
-                                            BlockingEventHandle::new(),
-                                        ) {
-                                            store_sync_events = Some([e0, e1]);
-                                        }
-                                    }
-                                    let total_keys = keys.len();
-                                    let num_regions = regions.len();
-                                    let mut count = 0usize;
-                                    let mut err: Option<String> = None;
-                                    let _ = cache.poll();
-                                    if queue.has_high_pri() {
-                                        drain_high_pri(
-                                            cache,
-                                            &queue,
-                                            &stats_mirror,
-                                            &mut load_sync_events,
-                                            &load_batch_bufs,
-                                        );
-                                    }
-
-                                    struct PreparedChunk {
-                                        start: usize,
-                                        end: usize,
-                                        unc: Vec<(usize, ObjectKey)>,
-                                        buf_idx: usize,
-                                    }
-
-                                    let mut stream_dirty = false;
-
-                                    let launch_chunk = |cs: usize,
-                                                        ce: usize,
-                                                        buf_idx: usize,
-                                                        cache_ref: &mut VeriCache<'_, _, _, _, _>,
-                                                        pinned: &mut [PinnedHostBuf; 2],
-                                                        evts: &Option<
-                                        [BlockingEventHandle; 2],
-                                    >,
-                                                        batch_buf: &RefCell<
-                                        BatchCopyBuf,
-                                    >,
-                                                        dirty: &mut bool|
-                                     -> Result<PreparedChunk, String> {
-                                        let mut unc = Vec::with_capacity(ce - cs);
-                                        for i in cs..ce {
-                                            let key = keys[i];
-                                            if cache_ref.contains_local(key).is_none() {
-                                                unc.push((i, key));
-                                            }
-                                        }
-                                        if !unc.is_empty() {
-                                            pinned[buf_idx]
-                                                .ensure_capacity(unc.len() * frame_size)
-                                                .map_err(|code| {
-                                                    format!(
-                                                        "cudaHostAlloc({} bytes) failed with code {code}",
-                                                        unc.len() * frame_size
-                                                    )
-                                                })?;
-                                            let host_base = pinned[buf_idx].addr();
-                                            let mut batch = batch_buf.borrow_mut();
-                                            batch.clear();
-                                            for (j, &(orig_i, _key)) in unc.iter().enumerate() {
-                                                let block_id = gpu_block_ids[orig_i];
-                                                let dst_block_base = host_base + j * frame_size;
-                                                for r in 0..num_regions {
-                                                    let sz = regions.sizes[r];
-                                                    if sz == 0 {
-                                                        continue;
-                                                    }
-                                                    let src_off = block_id
-                                                        .checked_mul(regions.block_strides[r])
-                                                        .ok_or_else(|| {
-                                                            "gpu_block_id * block_stride overflow"
-                                                                .to_string()
-                                                        })?;
-                                                    let src_addr = regions.base_ptrs[r]
-                                                        .checked_add(src_off)
-                                                        .ok_or_else(|| {
-                                                            "paged region src address overflow"
-                                                                .to_string()
-                                                        })?;
-                                                    let dst_addr =
-                                                        dst_block_base + regions.offsets[r];
-                                                    batch
-                                                        .push(
-                                                            dst_addr,
-                                                            src_addr,
-                                                            sz,
-                                                            CopyDirection::DeviceToHost,
-                                                        )
-                                                        .map_err(|code| {
-                                                            format!(
-                                                                "invalid paged D2H DMA descriptor (code {code})"
-                                                            )
-                                                        })?;
-                                                }
-                                            }
-                                            let submit_res = DeviceCopyBackend::memcpy_batch_async(&batch, cuda_stream);
-                                            batch.clear();
-                                            match submit_res {
-                                                Ok(submitted) => {
-                                                    if submitted {
-                                                        *dirty = true;
-                                                    }
-                                                }
-                                                Err((code, submitted)) => {
-                                                    if submitted {
-                                                        *dirty = true;
-                                                    }
-                                                    return Err(format!(
-                                                        "paged D2H DMA submit failed with code {code}"
-                                                    ));
-                                                }
-                                            }
-                                            if let Some(ev) = evts.as_ref() {
-                                                ev[buf_idx].record(cuda_stream).map_err(
-                                                    |code| {
-                                                        format!(
-                                                            "cudaEventRecord failed with code {code}"
-                                                        )
-                                                    },
-                                                )?;
-                                            }
-                                        }
-                                        Ok(PreparedChunk {
-                                            start: cs,
-                                            end: ce,
-                                            unc,
-                                            buf_idx,
-                                        })
-                                    };
-
-                                    let mut next_start = 0usize;
-                                    let mut cur_opt = if next_start < total_keys {
-                                        let ce = (next_start + CHUNK).min(total_keys);
-                                        next_start = ce;
-                                        match launch_chunk(
-                                            0,
-                                            ce,
-                                            0,
-                                            cache,
-                                            &mut pinned_d2h,
-                                            &store_sync_events,
-                                            &store_batch_buf,
-                                            &mut stream_dirty,
-                                        ) {
-                                            Ok(pc) => Some(pc),
-                                            Err(e) => {
-                                                err = Some(e);
-                                                None
-                                            }
-                                        }
-                                    } else {
-                                        None
-                                    };
-
-                                    while let Some(cur) = cur_opt.take() {
-                                        if !cur.unc.is_empty() {
-                                            let sync_res = match store_sync_events.as_ref() {
-                                                Some(ev) => ev[cur.buf_idx]
-                                                    .synchronize()
-                                                    .or_else(|_| {
-                                                        DeviceCopyBackend::stream_synchronize(
-                                                            cuda_stream,
-                                                        )
-                                                    }),
-                                                None => {
-                                                    DeviceCopyBackend::stream_synchronize(cuda_stream)
-                                                }
-                                            };
-                                            if let Err(code) = sync_res {
-                                                err = Some(format!(
-                                                    "paged D2H sync failed with code {code}"
-                                                ));
-                                                break;
-                                            }
-                                        }
-
-                                        // Kick off next chunk's D2H on the alternate pinned buffer
-                                        // so PCIe DMA overlaps with zero-pad + `cache.put_host`.
-                                        if next_start < total_keys {
-                                            let cs = next_start;
-                                            let ce = (cs + CHUNK).min(total_keys);
-                                            next_start = ce;
-                                            let next_buf = 1 - cur.buf_idx;
-                                            match launch_chunk(
-                                                cs,
-                                                ce,
-                                                next_buf,
-                                                cache,
-                                                &mut pinned_d2h,
-                                                &store_sync_events,
-                                                &store_batch_buf,
-                                                &mut stream_dirty,
-                                            ) {
-                                                Ok(pc) => {
-                                                    cur_opt = Some(pc);
-                                                }
-                                                Err(e) => {
-                                                    err = Some(e);
-                                                    break;
-                                                }
-                                            }
-                                        }
-
-                                        // Zero-pad uncovered gap/tail bytes in `pinned_d2h[cur.buf_idx]`
-                                        // after D2H sync completed on this buffer.
-                                        if !cur.unc.is_empty() && !zero_gaps.is_empty() {
-                                            let buf = pinned_d2h[cur.buf_idx]
-                                                .as_mut_slice(cur.unc.len() * frame_size);
-                                            for j in 0..cur.unc.len() {
-                                                let base = j * frame_size;
-                                                for &(gs, ge) in &zero_gaps {
-                                                    buf[base + gs..base + ge].fill(0);
-                                                }
-                                            }
-                                        }
-
-                                        let mut chunk_failed = false;
-                                        if !cur.unc.is_empty() {
-                                            let host_bytes = pinned_d2h[cur.buf_idx]
-                                                .as_slice(cur.unc.len() * frame_size);
-                                            for (j, &(orig_i, key)) in
-                                                cur.unc.iter().enumerate()
-                                            {
-                                                if j > 0 && j % 8 == 0 {
-                                                    let _ = cache.poll();
-                                                }
-                                                if cache.contains_local(key).is_some() {
-                                                    continue;
-                                                }
-                                                let slice = &host_bytes
-                                                    [j * frame_size..(j + 1) * frame_size];
-                                                if let Err(e) = cache.put_host(key, slice) {
-                                                    eprintln!(
-                                                        "vericache-python: PutGpuPagedDramBatch partial stop at {orig_i}/{total_keys}: {e}"
-                                                    );
-                                                    err = Some(e.to_string());
-                                                    count = orig_i;
-                                                    chunk_failed = true;
-                                                    break;
-                                                }
-                                            }
-                                        }
-
-                                        if !chunk_failed {
-                                            let mut verified_end = cur.end;
-                                            for idx in cur.start..cur.end {
-                                                if cache.contains_local(keys[idx]).is_none() {
-                                                    verified_end = idx;
-                                                    err = Some(format!(
-                                                        "prescanned key at {idx}/{total_keys} evicted before commit"
-                                                    ));
-                                                    break;
-                                                }
-                                            }
-                                            count = verified_end;
-                                        }
-                                        let _ = cache.poll();
-                                        if err.is_some() {
-                                            break;
-                                        }
-                                        if queue.has_high_pri() {
-                                            drain_high_pri(
-                                                cache,
-                                                &queue,
-                                                &stats_mirror,
-                                                &mut load_sync_events,
-                                                &load_batch_bufs,
-                                            );
-                                        }
-                                    }
-                                    if err.is_some() && stream_dirty {
-                                        let _ = DeviceCopyBackend::stream_synchronize(cuda_stream);
-                                    }
-                                    match err {
-                                        Some(_) if count > 0 => Ok(count),
-                                        Some(e) => Err(e),
-                                        None => Ok(count),
-                                    }
-                                }
-                            };
-                            let _ = reply.send(res);
-                        }
-                        LowCommand::SpillToNvme { key, reply } => {
-                            let _ = reply
-                                .send(cache.spill_key_to_nvme(key).map_err(|e| e.to_string()));
-                        }
-                        LowCommand::EvictTier { key, tier, reply } => {
-                            let _ = reply
-                                .send(cache.evict_from_tier(key, tier).map_err(|e| e.to_string()));
-                        }
-                        LowCommand::Poll { reply } => {
-                            let _ = reply.send(cache.poll().map(|_| ()).map_err(|e| e.to_string()));
-                        }
-                        LowCommand::Shutdown { reply } => {
-                            let _ = cache.poll();
-                            let _ = reply.send(Ok(()));
-                            shutdown = true;
-                        }
+                                    .map_err(|e| e.to_string())?;
+                                ctx.wait_block_published(&out.block)?;
+                            }
+                            let _ = ctx.managed.core_mut().evict(
+                                ARENA,
+                                key,
+                                TierKind::Dram,
+                                EvictMode::IfUnpinned,
+                            );
+                            let _ = ctx.poll_and_sync();
+                            Ok(true)
+                        })();
+                        let _ = reply.send(res);
                     }
-                    stats_mirror.sync_from(cache.stats());
-                    if shutdown {
-                        break;
+                    LowCommand::EvictTier { key, tier, reply } => {
+                        let res = match ctx.managed.core_mut().evict(
+                            ARENA,
+                            key,
+                            tier,
+                            EvictMode::IfUnpinned,
+                        ) {
+                            Ok(EvictOutcome::Reclaimed | EvictOutcome::Draining { .. }) => {
+                                let _ = ctx.poll_and_sync();
+                                Ok(true)
+                            }
+                            Ok(EvictOutcome::NotFound | EvictOutcome::Pinned) => Ok(false),
+                            Err(e) => Err(e.to_string()),
+                        };
+                        let _ = reply.send(res);
                     }
+                    LowCommand::Poll { reply } => {
+                        let _ = reply.send(ctx.poll_and_sync().map_err(|e| e.to_string()));
                     }
-                    NextWork::Timeout => {
-                        let _ = cache.poll();
-                        stats_mirror.sync_from(cache.stats());
-                    }
-                    NextWork::Disconnected => {
-                        let _ = cache.poll();
-                        break;
+                    LowCommand::Shutdown { reply } => {
+                        let _ = ctx.poll_and_sync();
+                        let _ = reply.send(Ok(()));
+                        shutdown = true;
                     }
                 }
+                ctx.sync_all();
+                if shutdown {
+                    break;
+                }
             }
-            Ok(())
-        },
-    );
-
-    if let Some(tx) = ready_tx.take() {
-        let msg = match session_res {
-            Ok(()) => "worker exited before ready".into(),
-            Err(e) => e.to_string(),
-        };
-        let _ = tx.send(Err(msg));
+            NextWork::Timeout => {
+                let _ = ctx.poll_and_sync();
+            }
+            NextWork::Disconnected => {
+                let _ = ctx.poll_and_sync();
+                break;
+            }
+        }
     }
+
+    let _ = ctx.managed.shutdown();
 }
 
 unsafe fn read_key(key4: *const u64) -> Option<ObjectKey> {
@@ -2212,26 +2923,68 @@ pub unsafe extern "C" fn vericache_create(cfg: *const VeriCacheConfigC) -> *mut 
         set_last_error("CUDA device support is disabled");
         return core::ptr::null_mut();
     }
-    let mut storage = StorageConfig::new(c.node_id, c.frame_size, c.dram_frames);
-    storage.max_leases = 256;
-    if c.gpu_device_id >= 0 && c.hbm_frames > 0 {
-        storage = storage.with_gpu(GpuConfig::new(c.gpu_device_id as u32, c.hbm_frames));
-    }
-    match unsafe { cstr_to_string(c.nvme_dir) } {
-        Ok(Some(dir)) if c.nvme_frames > 0 => {
-            let mut ncfg = NvmeConfig::new(PathBuf::from(dir), c.nvme_frames);
-            ncfg.queue_depth = 128;
-            storage = storage.with_nvme(ncfg);
-        }
-        Ok(_) => {}
+
+    let has_gpu = c.gpu_device_id >= 0 && c.hbm_frames > 0;
+    let has_rdma = c.num_peers > 0;
+
+    let nvme_tier = match unsafe { cstr_to_string(c.nvme_dir) } {
+        Ok(Some(dir)) if c.nvme_frames > 0 => Some(NvmeTierConfig {
+            num_blocks: c.nvme_frames,
+            backing: NvmeBacking::TempDir(PathBuf::from(dir)),
+        }),
+        Ok(_) => None,
         Err(e) => {
             set_last_error(e);
             return core::ptr::null_mut();
         }
+    };
+    let has_nvme = nvme_tier.is_some();
+
+    let gpu_tier = if has_gpu {
+        Some(GpuTierConfig {
+            num_blocks: c.hbm_frames,
+            backing: GpuBacking::Owned,
+            rdma_capable: has_rdma,
+        })
+    } else {
+        None
+    };
+
+    let host_pinned = has_gpu;
+    let dram_tier = Some(DramTierConfig {
+        num_blocks: c.dram_frames,
+        backing: HostBacking::Owned { alignment: 4096 },
+        pinning: if host_pinned {
+            HostPinning::CudaRegister
+        } else {
+            HostPinning::None
+        },
+        rdma_capable: has_rdma,
+    });
+
+    let arena = ArenaConfig {
+        id: ARENA,
+        name: "default".to_owned(),
+        block_size: c.frame_size,
+        reserved_prefix_blocks: 0,
+        gpu: gpu_tier,
+        dram: dram_tier,
+        nvme: nvme_tier,
+    };
+
+    let mut cache_cfg = CacheConfig::multi_arena(c.node_id, vec![arena]);
+    if has_gpu {
+        cache_cfg = cache_cfg.with_gpu_device(GpuDeviceConfig {
+            device_id: c.gpu_device_id as u32,
+            internal_event_ring: 64,
+        });
+    }
+    if has_nvme {
+        cache_cfg = cache_cfg.with_nvme_hub(NvmeHubConfig { queue_depth: 128 });
     }
 
     let mut peers = Vec::with_capacity(c.num_peers);
-    if c.num_peers > 0 {
+    if has_rdma {
         if c.peers.is_null() {
             set_last_error("num_peers > 0 but peers pointer is null");
             return core::ptr::null_mut();
@@ -2248,7 +3001,7 @@ pub unsafe extern "C" fn vericache_create(cfg: *const VeriCacheConfigC) -> *mut 
         } else {
             8
         };
-        storage = storage.with_rdma(RdmaConfig {
+        cache_cfg = cache_cfg.with_rdma_hub(RdmaHubConfig {
             device_name: rdma_dev,
             gid_index: c.rdma_gid_index,
             windows_per_peer: win,
@@ -2279,9 +3032,14 @@ pub unsafe extern "C" fn vericache_create(cfg: *const VeriCacheConfigC) -> *mut 
 
     let frame_size = c.frame_size;
     let owned_cfg = OwnedConfig {
-        storage,
+        cache_cfg,
         peers,
         gpu_device_id: c.gpu_device_id,
+        frame_size,
+        dram_frames: c.dram_frames as usize,
+        has_gpu,
+        has_nvme,
+        host_pinned,
     };
     let queue = Arc::new(WorkQueue::new());
     let key_mirror = Arc::new(LocalKeyMirror::new());
@@ -2302,8 +3060,7 @@ pub unsafe extern "C" fn vericache_create(cfg: *const VeriCacheConfigC) -> *mut 
                 worker_stats_mirror,
                 ready_tx,
             )
-        })
-    {
+        }) {
         Ok(h) => h,
         Err(e) => {
             set_last_error(format!("failed to spawn worker thread: {e}"));
@@ -3101,9 +3858,9 @@ pub unsafe extern "C" fn vericache_evict_tier(
         return -1;
     };
     let tier = match tier_kind {
-        1 => TierKind::GpuVram,
-        2 => TierKind::HostDram,
-        3 => TierKind::LocalNvme,
+        1 => TierKind::Gpu,
+        2 => TierKind::Dram,
+        3 => TierKind::Nvme,
         _ => {
             set_last_error(format!("invalid tier_kind {tier_kind}"));
             return -2;
@@ -3256,7 +4013,6 @@ mod tests {
             NextWork::Low(LowCommand::Poll { .. })
         ));
 
-        // Verify immediate wakeup across threads
         let q2 = Arc::clone(&q);
         let t = thread::spawn(move || {
             thread::sleep(Duration::from_millis(5));
@@ -3285,7 +4041,7 @@ mod tests {
         let queue = Arc::new(WorkQueue::new());
         let mirror = Arc::new(LocalKeyMirror::new());
         let k = ObjectKey([7, 8, 9, 10]);
-        mirror.insert(TierKind::HostDram, k);
+        mirror.insert(TierKind::Dram, k);
 
         let mut handle = VeriCacheHandle {
             queue: Arc::clone(&queue),
@@ -3298,7 +4054,6 @@ mod tests {
         let mut locs = [0i32; 1];
         let mut flags = [0u8; 1];
 
-        // Alive worker -> returns LocalDram (2)
         unsafe {
             assert_eq!(
                 vericache_contains_batch_local(&mut handle, raw_k.as_ptr(), 1, locs.as_mut_ptr()),
@@ -3317,8 +4072,6 @@ mod tests {
         assert_eq!(locs, [2]);
         assert_eq!(flags, [2]);
 
-        // Enqueue pending high_pri + low_pri commands BEFORE simulated panic; both reply
-        // receivers MUST wake immediately with Err when CloseQueueOnDrop runs!
         let (hrtx, hrrx) = mpsc::channel();
         queue
             .send_high(HighCommand::GetHost {
@@ -3330,7 +4083,6 @@ mod tests {
         let (lrtx, lrrx) = mpsc::channel();
         queue.send_low(LowCommand::Poll { reply: lrtx }).unwrap();
 
-        // Simulate worker panic / unwind via CloseQueueOnDrop
         let q_drop = Arc::clone(&queue);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _guard = CloseQueueOnDrop(q_drop);
@@ -3341,7 +4093,6 @@ mod tests {
         assert!(hrrx.recv_timeout(Duration::from_millis(100)).is_err());
         assert!(lrrx.recv_timeout(Duration::from_millis(100)).is_err());
 
-        // Dead worker -> immediately returns all 0 (MISS)
         unsafe {
             assert_eq!(
                 vericache_contains_batch_local(&mut handle, raw_k.as_ptr(), 1, locs.as_mut_ptr()),
@@ -3362,83 +4113,154 @@ mod tests {
     }
 
     #[test]
-    fn mirrored_lru_tracks_tiers_evictions_and_filters_demoted_keys() {
+    fn event_cursor_mirror_tracks_tiers_evictions_and_lag_resync() {
+        let mut cache =
+            VeriCache::open(CacheConfig::single_arena(0, 4096, 4).with_event_ring_cap(4)).unwrap();
         let mirror = Arc::new(LocalKeyMirror::new());
-        let mut policy = MirroredLruEviction::new(Arc::clone(&mirror));
+        let mut sync = MirrorSync::new(&cache, Arc::clone(&mirror));
+
         let k1 = ObjectKey([1, 2, 3, 4]);
         let k2 = ObjectKey([10, 20, 30, 40]);
         let k3 = ObjectKey([100, 200, 300, 400]);
 
-        // Insert k1 on DRAM (FrameId 1), then GPU (FrameId 10) -> GPU takes priority
-        policy.on_insert(TierKind::HostDram, k1, FrameId(1));
+        let b1 = cache
+            .put_host(ARENA, k1, &[0xAAu8; 4096], SealMode::InsertIfAbsent)
+            .unwrap();
+        drop(b1);
+        sync.sync(&cache);
         assert_eq!(mirror.lookup_loc(k1), 2);
-        policy.on_insert(TierKind::GpuVram, k1, FrameId(10));
+
+        // Simulate multi-tier presence and verify partial tier removal does not emit eviction.
+        mirror.insert(TierKind::Gpu, k1);
         assert_eq!(mirror.lookup_loc(k1), 1);
-
-        // Overwrite k1 on DRAM with FrameId(11); removing stale FrameId(1) must NOT clear DRAM bit
-        policy.on_insert(TierKind::HostDram, k1, FrameId(11));
-        policy.on_remove(TierKind::HostDram, k1, FrameId(1));
-        assert_eq!(mirror.lookup_loc(k1), 1);
-
-        // Remove GPU frame -> falls back to DRAM, NOT evicted
-        policy.on_remove(TierKind::GpuVram, k1, FrameId(10));
+        mirror.remove(TierKind::Gpu, k1, false);
         assert_eq!(mirror.lookup_loc(k1), 2);
-        let mut buf = [0u8; 128];
-        assert_eq!(mirror.take_evicted(&mut buf, 4), 0);
+        let mut ev_buf = [0u8; 128];
+        assert_eq!(mirror.take_evicted(&mut ev_buf, 4), 0);
 
-        // Re-insert k1 on DRAM (FrameId 11) and insert k2 (FrameId 2) to test select_victim + demotion
-        policy.on_insert(TierKind::HostDram, k1, FrameId(11));
-        policy.on_insert(TierKind::HostDram, k2, FrameId(2));
-        let v = policy.select_victim(TierKind::HostDram);
-        assert_eq!(v, Some((k1, FrameId(11))));
-        // While async spill / sync demotion is in flight, k1 MUST remain visible in DRAM and NOT evicted!
-        assert_eq!(mirror.lookup_loc(k1), 2);
-        assert_eq!(mirror.take_evicted(&mut buf, 4), 0);
+        // Evict k1 from DRAM -> mirror removes it and records 32B LE eviction record.
+        cache
+            .evict(ARENA, k1, TierKind::Dram, EvictMode::IfUnpinned)
+            .unwrap();
+        sync.sync(&cache);
+        assert_eq!(mirror.lookup_loc(k1), 0);
+        assert_eq!(mirror.take_evicted(&mut ev_buf, 4), 1);
+        let got = ObjectKey([
+            u64::from_le_bytes(ev_buf[0..8].try_into().unwrap()),
+            u64::from_le_bytes(ev_buf[8..16].try_into().unwrap()),
+            u64::from_le_bytes(ev_buf[16..24].try_into().unwrap()),
+            u64::from_le_bytes(ev_buf[24..32].try_into().unwrap()),
+        ]);
+        assert_eq!(got, k1);
+        assert_eq!(mirror.take_evicted(&mut ev_buf, 4), 0);
 
-        // Spill completes: insert into NVMe, then remove from DRAM -> k1 stays live on NVMe, NOT evicted!
-        policy.on_insert(TierKind::LocalNvme, k1, FrameId(50));
-        policy.on_remove(TierKind::HostDram, k1, FrameId(11));
-        assert_eq!(mirror.lookup_loc(k1), 3);
-        assert_eq!(mirror.take_evicted(&mut buf, 4), 0);
+        // Overflow the 4-entry event ring without reading to force `EventReadResult::Lagged`
+        // and verify deterministic `snapshot_resident` recovery.
+        for (k, fill) in [(k2, 0x11u8), (k3, 0x22u8)] {
+            let b = cache
+                .put_host(ARENA, k, &[fill; 4096], SealMode::InsertIfAbsent)
+                .unwrap();
+            drop(b);
+        }
+        cache
+            .evict(ARENA, k2, TierKind::Dram, EvictMode::IfUnpinned)
+            .unwrap();
+        let b2 = cache
+            .put_host(ARENA, k2, &[0x33u8; 4096], SealMode::InsertIfAbsent)
+            .unwrap();
+        drop(b2);
+        cache
+            .evict(ARENA, k2, TierKind::Dram, EvictMode::IfUnpinned)
+            .unwrap();
+        sync.sync(&cache);
 
-        // True eviction of k2 (DRAM only -> empty)
-        policy.on_remove(TierKind::HostDram, k2, FrameId(2));
-        assert_eq!(mirror.lookup_loc(k2), 0);
-        // Batch lookup check
         let mut flags = [0u8; 3];
         mirror.contains_batch_u8(&[k1, k2, k3], &mut flags);
-        assert_eq!(flags, [3, 0, 0]);
+        assert_eq!(flags, [0, 0, 2]);
+        let _ = cache.shutdown();
+    }
 
-        let n = mirror.take_evicted(&mut buf, 4);
-        assert_eq!(n, 1);
-        let got = ObjectKey([
-            u64::from_le_bytes(buf[0..8].try_into().unwrap()),
-            u64::from_le_bytes(buf[8..16].try_into().unwrap()),
-            u64::from_le_bytes(buf[16..24].try_into().unwrap()),
-            u64::from_le_bytes(buf[24..32].try_into().unwrap()),
-        ]);
-        assert_eq!(got, k2);
-        // Drained once -> empty now
-        assert_eq!(mirror.take_evicted(&mut buf, 4), 0);
+    #[test]
+    fn c_abi_host_roundtrip_evict_and_stats() {
+        let cfg = VeriCacheConfigC {
+            node_id: 0,
+            frame_size: 4096,
+            dram_frames: 4,
+            gpu_device_id: -1,
+            hbm_frames: 0,
+            nvme_dir: core::ptr::null(),
+            nvme_frames: 0,
+            rdma_device: core::ptr::null(),
+            rdma_gid_index: 0,
+            rdma_windows_per_peer: 0,
+            peers: core::ptr::null(),
+            num_peers: 0,
+        };
+        let handle = unsafe { vericache_create(&cfg) };
+        assert!(!handle.is_null());
 
-        // Final eviction of k1 from NVMe -> now k1 becomes evicted!
-        policy.on_remove(TierKind::LocalNvme, k1, FrameId(50));
-        assert_eq!(mirror.lookup_loc(k1), 0);
-        let n2 = mirror.take_evicted(&mut buf, 4);
-        assert_eq!(n2, 1);
-        let got1 = ObjectKey([
-            u64::from_le_bytes(buf[0..8].try_into().unwrap()),
-            u64::from_le_bytes(buf[8..16].try_into().unwrap()),
-            u64::from_le_bytes(buf[16..24].try_into().unwrap()),
-            u64::from_le_bytes(buf[24..32].try_into().unwrap()),
-        ]);
-        assert_eq!(got1, k1);
+        let k1 = [11u64, 22, 33, 44];
+        let payload = [0x5Au8; 4096];
+        let mut orig = 0u16;
+        let mut seq = 0u64;
+        unsafe {
+            assert_eq!(
+                vericache_put_host(
+                    handle,
+                    k1.as_ptr(),
+                    payload.as_ptr(),
+                    payload.len(),
+                    &mut orig,
+                    &mut seq
+                ),
+                0
+            );
+            let mut flags = [0u8; 1];
+            assert_eq!(
+                vericache_contains_batch_local_flags(handle, k1.as_ptr(), 1, flags.as_mut_ptr()),
+                0
+            );
+            assert_eq!(flags, [2]);
+
+            let mut out = [0u8; 4096];
+            let mut hit = VeriCacheHitInfoC::default();
+            assert_eq!(
+                vericache_get_host(handle, k1.as_ptr(), out.as_mut_ptr(), out.len(), &mut hit),
+                1
+            );
+            assert_eq!(hit.found, 1);
+            assert_eq!(hit.location, 2);
+            assert_eq!(hit.version_origin, orig);
+            assert_eq!(hit.version_seq, seq);
+            assert_eq!(out, payload);
+
+            assert_eq!(vericache_evict_tier(handle, k1.as_ptr(), 2), 1);
+            let mut ev_raw = [0u8; 32];
+            assert_eq!(
+                vericache_take_evicted_keys(handle, ev_raw.as_mut_ptr(), 1),
+                1
+            );
+            let got_k = [
+                u64::from_le_bytes(ev_raw[0..8].try_into().unwrap()),
+                u64::from_le_bytes(ev_raw[8..16].try_into().unwrap()),
+                u64::from_le_bytes(ev_raw[16..24].try_into().unwrap()),
+                u64::from_le_bytes(ev_raw[24..32].try_into().unwrap()),
+            ];
+            assert_eq!(got_k, k1);
+
+            let mut st = VeriCacheStatsC::default();
+            assert_eq!(vericache_stats(handle, &mut st), 0);
+            assert_eq!(st.puts, 1);
+            assert_eq!(st.dram_hits, 1);
+
+            vericache_destroy(handle);
+        }
     }
 
     #[test]
     fn atomic_stats_mirror_round_trip() {
         let m = AtomicCacheStats::new();
-        let s = CacheStats {
+        let s = VeriCacheStatsC {
             puts: 7,
             gpu_hits: 1,
             dram_hits: 2,
@@ -3448,15 +4270,7 @@ mod tests {
             policy_victims_rejected: 6,
             policy_victims_pinned: 8,
         };
-        m.sync_from(&s);
-        let snap = m.snapshot();
-        assert_eq!(snap.puts, 7);
-        assert_eq!(snap.gpu_hits, 1);
-        assert_eq!(snap.dram_hits, 2);
-        assert_eq!(snap.nvme_hits, 3);
-        assert_eq!(snap.remote_hits, 4);
-        assert_eq!(snap.misses, 5);
-        assert_eq!(snap.policy_victims_rejected, 6);
-        assert_eq!(snap.policy_victims_pinned, 8);
+        m.store_all(s);
+        assert_eq!(m.snapshot(), s);
     }
 }

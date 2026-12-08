@@ -12,7 +12,7 @@ use vericache_core::backends::host::HostBackend;
 use vericache_core::backends::nvme::NvmeBackend;
 use vericache_core::backends::rdma::{PeerCompletion, RdmaBackend};
 use vericache_core::frame::{
-    FLAG_READ_OVERFLOW, STATE_DRAINING, STATE_EMPTY, STATE_INITIALIZING, STATE_PUBLISHED,
+    FLAG_READ_OVERFLOW, STATE_DRAINING, STATE_EMPTY, STATE_MUTABLE, STATE_PUBLISHED, STATE_SEALING,
 };
 use vericache_core::kernel::CacheCore;
 #[cfg(verus_only)]
@@ -71,6 +71,8 @@ fn run_custom_tier_and_frame_table_lifecycle(_src: &mut Sources) {
     let custom_desc = TierDescriptor {
         id: custom_tier,
         kind: TierKind::Custom(77),
+        arena: ArenaId::DEFAULT,
+        local_slot: 0,
         device_id: None,
         host_accessible: true,
         rdma_capable: false,
@@ -376,13 +378,17 @@ fn run_host_backend_put_read_and_copy_tier(_src: &mut Sources) {
         2,
         4096,
     ).unwrap();
-    let host1 = HostBackend::new(
+    let host1 = HostBackend::new_in_arena(
         &mut core,
         Tracked(_src.instance.borrow()),
         Tracked(_src.allocations.borrow_mut()),
         Tracked(src1),
+        ArenaId::DEFAULT,
+        0,
         2,
         4096,
+        FRAME_SIZE,
+        0,
     ).unwrap();
     let mut shared_ctx = host::HostContext::new(Tracked(src_shared));
 
@@ -1332,24 +1338,30 @@ fn run_multi_size_class_host_tiers_and_copy_hop_rejection(_src: &mut Sources) {
         4096,
     ).unwrap();
     let tracked s1 = _src.events.borrow_mut().mint(EventSourceKind::host());
-    let mut host1 = HostBackend::new_with_frame_size(
+    let mut host1 = HostBackend::new_in_arena(
         &mut core,
         Tracked(_src.instance.borrow()),
         Tracked(_src.allocations.borrow_mut()),
         Tracked(s1),
+        ArenaId(1),
+        1,
         2,
         4096,
         16384,
+        0,
     ).unwrap();
     let tracked s2 = _src.events.borrow_mut().mint(EventSourceKind::host());
-    let host2 = HostBackend::new_with_frame_size(
+    let host2 = HostBackend::new_in_arena(
         &mut core,
         Tracked(_src.instance.borrow()),
         Tracked(_src.allocations.borrow_mut()),
         Tracked(s2),
+        ArenaId::DEFAULT,
+        0,
         1,
         4096,
         4096,
+        0,
     ).unwrap();
 
     assert!(core.tier_frame_size(host0.tier_id()).unwrap() == 4096);
@@ -1456,17 +1468,21 @@ fn run_nvme_backend_explicit_path_and_size(_src: &mut Sources, path: &str) -> Re
         4096,
     ).unwrap();
     let tracked ring_src = _src.events.borrow_mut().mint(EventSourceKind::io_uring());
-    let nvme = NvmeBackend::new_with_path(
+    let nvme = NvmeBackend::new_with_slab(
         &mut core,
         host.context(),
         Tracked(_src.instance.borrow()),
         Tracked(_src.allocations.borrow_mut()),
         Tracked(ring_src),
+        ArenaId(1),
+        2,
         path,
+        0,
         2,
         8,
         true,
         8192,
+        0,
     )?;
     Ok(core.tier_frame_size(nvme.tier_id()).unwrap())
 }
@@ -1497,14 +1513,14 @@ fn run_parked_write_rebind_and_async_read_watermark_races(_src: &mut Sources) {
         Tracked(_src.events.borrow_mut().mint(EventSourceKind::host())),
     );
 
-    // 1. Begin write under placeholder key, rebind to final key, park asynchronously, then
-    //    complete writer timeline and publish with two concurrent async readers where
-    //    T_read_slow > T_read_fast > T_write.
-    let placeholder = ObjectKey([0xAAAA, 1, 0, 0]);
+    // 1. Allocate anonymous mutable frame, freeze to sealing under final key, write,
+    //    park asynchronously, then complete writer timeline and publish with two
+    //    concurrent async readers where T_read_slow > T_read_fast > T_write.
     let final_key = ObjectKey([0xBBBB, 1, 0, 0]);
-    let (mut handle, Tracked(mut tok)) = core.begin_write(tier_id, placeholder).unwrap();
-    core.rebind_initializing_key(&mut handle, final_key);
-    let frame = handle.frame;
+    let frame = core.begin_mut(tier_id).unwrap();
+    assert!(core.frame_state(frame).unwrap() == STATE_MUTABLE);
+    let _ver = core.freeze_to_sealing(frame, final_key, Ticket::NONE).unwrap();
+    let Tracked(mut tok) = core.checkout_in_flight_token(frame).unwrap();
     let slice = host.frame_slice(frame);
     let data = pattern(0x55);
     let Tracked(comp_w) = host::write_slice(
@@ -1518,8 +1534,8 @@ fn run_parked_write_rebind_and_async_read_watermark_races(_src: &mut Sources) {
         Ghost(core.citations()),
     );
     let t_write = core.issue_ticket(tl_write, Tracked(comp_w.submitted)).unwrap();
-    core.park_write(handle, Tracked(tok), t_write);
-    assert!(core.frame_state(frame).unwrap() == STATE_INITIALIZING);
+    core.park_in_flight_write(frame, Tracked(tok), t_write);
+    assert!(core.frame_state(frame).unwrap() == STATE_SEALING);
     assert!(core.lookup_tier(final_key, tier_id).is_none());
 
     // Complete writer timeline and publish the parked write.
@@ -1576,7 +1592,7 @@ fn run_parked_write_rebind_and_async_read_watermark_races(_src: &mut Sources) {
     assert!(core.reclaim_draining(tier_id, 4) == 1);
     assert!(core.frame_state(frame).unwrap() == STATE_EMPTY);
 
-    // 2. Parked abort path: frame remains STATE_INITIALIZING until writer completes,
+    // 2. Parked abort path: frame remains STATE_SEALING until writer completes,
     //    then `abort_parked_write` returns it directly to STATE_EMPTY without publishing.
     let abort_key = ObjectKey([0xCCCC, 2, 0, 0]);
     let (h_abort, Tracked(mut tok_abort)) = core.begin_write(tier_id, abort_key).unwrap();
@@ -1594,7 +1610,7 @@ fn run_parked_write_rebind_and_async_read_watermark_races(_src: &mut Sources) {
     );
     let t_abort = core.issue_ticket(tl_write, Tracked(comp_a.submitted)).unwrap();
     core.park_write(h_abort, Tracked(tok_abort), t_abort);
-    assert!(core.frame_state(f_abort).unwrap() == STATE_INITIALIZING);
+    assert!(core.frame_state(f_abort).unwrap() == STATE_SEALING);
     assert!(core.tier_ready_count(tier_id).unwrap() == 1);
 
     core.mark_timeline_complete(tl_write, t_abort.seq(), Tracked(comp_a.knows));

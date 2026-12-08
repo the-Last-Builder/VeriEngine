@@ -1,8 +1,8 @@
-use super::{CoreFootprint, core_transition};
+use super::{core_transition, CoreFootprint};
 use crate::kernel::CacheCore;
 use crate::spec::{FrameId, TimelineId};
 use crate::spi::source_fresh_for_ledger;
-use transfer_core::context::{EventSourceToken, SlotToken, slot_frontier, write_admitted};
+use transfer_core::context::{slot_frontier, write_admitted, EventSourceToken, SlotToken};
 use transfer_core::domain::{SlotLoc, TransferEvent};
 use vstd::prelude::*;
 

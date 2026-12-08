@@ -50,57 +50,111 @@ type CudaMemcpyBatchAsyncFn = unsafe extern "C" fn(
     stream: *mut c_void,
 ) -> c_int;
 
-#[link(name = "cudart")]
-unsafe extern "C" {
-    fn cudaMemcpyAsync(
-        dst: *mut c_void,
-        src: *const c_void,
-        count: usize,
-        kind: c_int,
-        stream: *mut c_void,
-    ) -> c_int;
+const RTLD_NOW: c_int = 2;
+const RTLD_GLOBAL: c_int = 0x100;
 
-    fn cudaStreamSynchronize(stream: *mut c_void) -> c_int;
-
-    fn cudaEventCreateWithFlags(event: *mut *mut c_void, flags: c_uint) -> c_int;
-    fn cudaEventDestroy(event: *mut c_void) -> c_int;
-    fn cudaEventRecord(event: *mut c_void, stream: *mut c_void) -> c_int;
-    fn cudaEventSynchronize(event: *mut c_void) -> c_int;
-
-    fn cudaHostAlloc(ptr: *mut *mut c_void, size: usize, flags: c_uint) -> c_int;
-    fn cudaFreeHost(ptr: *mut c_void) -> c_int;
-
-    fn cudaRuntimeGetVersion(runtime_version: *mut c_int) -> c_int;
-    fn cudaDriverGetVersion(driver_version: *mut c_int) -> c_int;
-    fn cudaSetDevice(device: c_int) -> c_int;
-}
+type CudaMemcpyAsyncFn = unsafe extern "C" fn(
+    dst: *mut c_void,
+    src: *const c_void,
+    count: usize,
+    kind: c_int,
+    stream: *mut c_void,
+) -> c_int;
+type CudaStreamSynchronizeFn = unsafe extern "C" fn(stream: *mut c_void) -> c_int;
+type CudaEventCreateWithFlagsFn =
+    unsafe extern "C" fn(event: *mut *mut c_void, flags: c_uint) -> c_int;
+type CudaEventDestroyFn = unsafe extern "C" fn(event: *mut c_void) -> c_int;
+type CudaEventRecordFn = unsafe extern "C" fn(event: *mut c_void, stream: *mut c_void) -> c_int;
+type CudaEventSynchronizeFn = unsafe extern "C" fn(event: *mut c_void) -> c_int;
+type CudaHostAllocFn =
+    unsafe extern "C" fn(ptr: *mut *mut c_void, size: usize, flags: c_uint) -> c_int;
+type CudaFreeHostFn = unsafe extern "C" fn(ptr: *mut c_void) -> c_int;
+type CudaRuntimeGetVersionFn = unsafe extern "C" fn(runtime_version: *mut c_int) -> c_int;
+type CudaDriverGetVersionFn = unsafe extern "C" fn(driver_version: *mut c_int) -> c_int;
+type CudaSetDeviceFn = unsafe extern "C" fn(device: c_int) -> c_int;
 
 unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 }
 
-static BATCH_COPY_FN: OnceLock<Option<CudaMemcpyBatchAsyncFn>> = OnceLock::new();
+struct CudartApi {
+    memcpy_async: CudaMemcpyAsyncFn,
+    stream_synchronize: CudaStreamSynchronizeFn,
+    event_create_with_flags: CudaEventCreateWithFlagsFn,
+    event_destroy: CudaEventDestroyFn,
+    event_record: CudaEventRecordFn,
+    event_synchronize: CudaEventSynchronizeFn,
+    host_alloc: CudaHostAllocFn,
+    free_host: CudaFreeHostFn,
+    runtime_get_version: CudaRuntimeGetVersionFn,
+    driver_get_version: CudaDriverGetVersionFn,
+    set_device: CudaSetDeviceFn,
+    batch_copy: Option<CudaMemcpyBatchAsyncFn>,
+}
+
+static CUDART_API: OnceLock<Option<CudartApi>> = OnceLock::new();
 static BATCH_COPY_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 
-fn resolve_batch_copy_fn() -> Option<CudaMemcpyBatchAsyncFn> {
-    *BATCH_COPY_FN.get_or_init(|| {
-        let mut rt_ver: c_int = 0;
-        let mut drv_ver: c_int = 0;
-        let rc_rt = unsafe { cudaRuntimeGetVersion(&mut rt_ver) };
-        let rc_drv = unsafe { cudaDriverGetVersion(&mut drv_ver) };
-        // CUDA 13.0+ uses the 8-argument `cudaMemcpyBatchAsync` ABI (removed `failIdx`).
-        // Require both runtime and host driver >= 13.0 before invoking it.
-        if rc_rt != 0 || rc_drv != 0 || rt_ver < 13_000 || drv_ver < 13_000 {
-            return None;
-        }
-        // On Linux/glibc, `RTLD_DEFAULT` is NULL.
-        let sym = unsafe { dlsym(core::ptr::null_mut(), c"cudaMemcpyBatchAsync".as_ptr()) };
-        if sym.is_null() {
-            None
-        } else {
-            Some(unsafe { core::mem::transmute::<*mut c_void, CudaMemcpyBatchAsyncFn>(sym) })
-        }
-    })
+unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &core::ffi::CStr) -> Option<T> {
+    let sym = unsafe { dlsym(handle, name.as_ptr()) };
+    if sym.is_null() {
+        None
+    } else {
+        Some(unsafe { core::mem::transmute_copy::<*mut c_void, T>(&sym) })
+    }
+}
+
+fn cudart() -> Option<&'static CudartApi> {
+    CUDART_API
+        .get_or_init(|| unsafe {
+            let candidates: [&core::ffi::CStr; 5] = [
+                c"libcudart.so",
+                c"libcudart.so.13",
+                c"libcudart.so.12",
+                c"/usr/local/cuda/lib64/libcudart.so",
+                c"/usr/local/cuda/targets/x86_64-linux/lib/libcudart.so",
+            ];
+            let mut handle: *mut c_void = core::ptr::null_mut();
+            if dlsym(core::ptr::null_mut(), c"cudaMemcpyAsync".as_ptr()).is_null() {
+                for cand in candidates {
+                    let h = dlopen(cand.as_ptr(), RTLD_NOW | RTLD_GLOBAL);
+                    if !h.is_null() {
+                        handle = h;
+                        break;
+                    }
+                }
+                if handle.is_null() {
+                    return None;
+                }
+            }
+            let api = CudartApi {
+                memcpy_async: load_sym(handle, c"cudaMemcpyAsync")?,
+                stream_synchronize: load_sym(handle, c"cudaStreamSynchronize")?,
+                event_create_with_flags: load_sym(handle, c"cudaEventCreateWithFlags")?,
+                event_destroy: load_sym(handle, c"cudaEventDestroy")?,
+                event_record: load_sym(handle, c"cudaEventRecord")?,
+                event_synchronize: load_sym(handle, c"cudaEventSynchronize")?,
+                host_alloc: load_sym(handle, c"cudaHostAlloc")?,
+                free_host: load_sym(handle, c"cudaFreeHost")?,
+                runtime_get_version: load_sym(handle, c"cudaRuntimeGetVersion")?,
+                driver_get_version: load_sym(handle, c"cudaDriverGetVersion")?,
+                set_device: load_sym(handle, c"cudaSetDevice")?,
+                batch_copy: None,
+            };
+            let mut rt_ver: c_int = 0;
+            let mut drv_ver: c_int = 0;
+            let rc_rt = (api.runtime_get_version)(&mut rt_ver);
+            let rc_drv = (api.driver_get_version)(&mut drv_ver);
+            // CUDA 13.0+ uses the 8-argument `cudaMemcpyBatchAsync` ABI (removed `failIdx`).
+            let batch_copy = if rc_rt == 0 && rc_drv == 0 && rt_ver >= 13_000 && drv_ver >= 13_000 {
+                load_sym(handle, c"cudaMemcpyBatchAsync")
+            } else {
+                None
+            };
+            Some(CudartApi { batch_copy, ..api })
+        })
+        .as_ref()
 }
 
 /// Reusable blocking-sync CUDA event so waiting on async DMA yields the CPU
@@ -111,9 +165,10 @@ pub(crate) struct BlockingCudaEvent {
 
 impl BlockingEvent for BlockingCudaEvent {
     fn new() -> Result<Self, i32> {
+        let api = cudart().ok_or(-1)?;
         let mut ev: *mut c_void = core::ptr::null_mut();
         let rc = unsafe {
-            cudaEventCreateWithFlags(
+            (api.event_create_with_flags)(
                 &mut ev,
                 CUDA_EVENT_BLOCKING_SYNC | CUDA_EVENT_DISABLE_TIMING,
             )
@@ -125,23 +180,26 @@ impl BlockingEvent for BlockingCudaEvent {
     }
 
     fn record(&self, cuda_stream_ptr: usize) -> Result<(), i32> {
+        let api = cudart().ok_or(-1)?;
         let stream = cuda_stream_ptr as *mut c_void;
-        let rc = unsafe { cudaEventRecord(self.ev, stream) };
+        let rc = unsafe { (api.event_record)(self.ev, stream) };
         if rc != 0 { Err(rc) } else { Ok(()) }
     }
 
     fn synchronize(&self) -> Result<(), i32> {
-        let rc = unsafe { cudaEventSynchronize(self.ev) };
+        let api = cudart().ok_or(-1)?;
+        let rc = unsafe { (api.event_synchronize)(self.ev) };
         if rc != 0 { Err(rc) } else { Ok(()) }
     }
 
     fn record_and_sync(&self, cuda_stream_ptr: usize) -> Result<(), i32> {
+        let api = cudart().ok_or(-1)?;
         let stream = cuda_stream_ptr as *mut c_void;
-        let rc = unsafe { cudaEventRecord(self.ev, stream) };
+        let rc = unsafe { (api.event_record)(self.ev, stream) };
         if rc != 0 {
             return Err(rc);
         }
-        let rc2 = unsafe { cudaEventSynchronize(self.ev) };
+        let rc2 = unsafe { (api.event_synchronize)(self.ev) };
         if rc2 != 0 {
             return Err(rc2);
         }
@@ -152,8 +210,10 @@ impl BlockingEvent for BlockingCudaEvent {
 impl Drop for BlockingCudaEvent {
     fn drop(&mut self) {
         if !self.ev.is_null() {
-            unsafe {
-                let _ = cudaEventDestroy(self.ev);
+            if let Some(api) = cudart() {
+                unsafe {
+                    let _ = (api.event_destroy)(self.ev);
+                }
             }
             self.ev = core::ptr::null_mut();
         }
@@ -178,9 +238,10 @@ impl PinnedHostBuffer for PinnedHostBuf {
         if bytes <= self.cap {
             return Ok(());
         }
+        let api = cudart().ok_or(-1)?;
         self.free();
         let mut raw: *mut c_void = core::ptr::null_mut();
-        let rc = unsafe { cudaHostAlloc(&mut raw, bytes, 0) };
+        let rc = unsafe { (api.host_alloc)(&mut raw, bytes, 0) };
         if rc != 0 || raw.is_null() {
             return Err(if rc != 0 { rc } else { -1 });
         }
@@ -207,8 +268,10 @@ impl PinnedHostBuffer for PinnedHostBuf {
 impl PinnedHostBuf {
     fn free(&mut self) {
         if !self.ptr.is_null() {
-            unsafe {
-                let _ = cudaFreeHost(self.ptr as *mut c_void);
+            if let Some(api) = cudart() {
+                unsafe {
+                    let _ = (api.free_host)(self.ptr as *mut c_void);
+                }
             }
             self.ptr = core::ptr::null_mut();
             self.cap = 0;
@@ -300,7 +363,8 @@ impl ExternalDeviceCopy for CudaDeviceCopy {
     type Staging = PinnedHostBuf;
 
     fn set_device(device_id: i32) -> Result<(), i32> {
-        let rc = unsafe { cudaSetDevice(device_id as c_int) };
+        let api = cudart().ok_or(-1)?;
+        let rc = unsafe { (api.set_device)(device_id as c_int) };
         if rc != 0 { Err(rc) } else { Ok(()) }
     }
 
@@ -317,9 +381,10 @@ impl ExternalDeviceCopy for CudaDeviceCopy {
         if dst_addr == 0 || src_addr == 0 {
             return Err(-1);
         }
+        let api = cudart().ok_or(-1)?;
         let stream = cuda_stream_ptr as *mut c_void;
         let rc = unsafe {
-            cudaMemcpyAsync(
+            (api.memcpy_async)(
                 dst_addr as *mut c_void,
                 src_addr as *const c_void,
                 len,
@@ -341,61 +406,64 @@ impl ExternalDeviceCopy for CudaDeviceCopy {
         if count == 0 {
             return Ok(false);
         }
+        let api = cudart().ok_or((-1, false))?;
         let stream = cuda_stream_ptr as *mut c_void;
 
         // CUDA 13.0 `cudaMemcpyBatchAsync` requires a non-NULL stream and amortizes
         // launch overhead when submitting multiple copies in one driver call.
-        if count > 1 && cuda_stream_ptr != 0 && !BATCH_COPY_UNSUPPORTED.load(Ordering::Relaxed) {
-            if let Some(batch_fn) = resolve_batch_copy_fn() {
-                // Pure H2D LOAD from verified read-leased PinnedHost frames has no prior
-                // GPU writers on `stream`, so `Any` lets CUDA 13.0 relax source ordering.
-                // SAVE (D2H) and any batch containing GPU HBM/GDR sources (D2D) MUST stay
-                // strictly `Stream`-ordered.
-                let src_access_order = if batch.all_h2d {
-                    CUDA_MEMCPY_SRC_ACCESS_ORDER_ANY
-                } else {
-                    CUDA_MEMCPY_SRC_ACCESS_ORDER_STREAM
-                };
-                let mut attr = CudaMemcpyAttributes {
-                    src_access_order,
-                    src_loc_hint: CudaMemLocation {
-                        kind: CUDA_MEM_LOCATION_TYPE_NONE,
-                        id: 0,
-                    },
-                    dst_loc_hint: CudaMemLocation {
-                        kind: CUDA_MEM_LOCATION_TYPE_NONE,
-                        id: 0,
-                    },
-                    flags: CUDA_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE,
-                };
-                let mut attr_idx: usize = 0;
-                let rc = unsafe {
-                    batch_fn(
-                        batch.dsts.as_ptr(),
-                        batch.srcs.as_ptr(),
-                        batch.sizes.as_ptr(),
-                        count,
-                        &mut attr,
-                        &mut attr_idx,
-                        1,
-                        stream,
-                    )
-                };
-                if rc == 0 {
-                    return Ok(true);
-                }
-                if rc == CUDA_ERROR_NOT_SUPPORTED {
-                    BATCH_COPY_UNSUPPORTED.store(true, Ordering::Relaxed);
-                } else {
-                    return Err((rc, true));
-                }
+        if count > 1
+            && cuda_stream_ptr != 0
+            && !BATCH_COPY_UNSUPPORTED.load(Ordering::Relaxed)
+            && let Some(batch_fn) = api.batch_copy
+        {
+            // Pure H2D LOAD from verified read-leased PinnedHost frames has no prior
+            // GPU writers on `stream`, so `Any` lets CUDA 13.0 relax source ordering.
+            // SAVE (D2H) and any batch containing GPU HBM/GDR sources (D2D) MUST stay
+            // strictly `Stream`-ordered.
+            let src_access_order = if batch.all_h2d {
+                CUDA_MEMCPY_SRC_ACCESS_ORDER_ANY
+            } else {
+                CUDA_MEMCPY_SRC_ACCESS_ORDER_STREAM
+            };
+            let mut attr = CudaMemcpyAttributes {
+                src_access_order,
+                src_loc_hint: CudaMemLocation {
+                    kind: CUDA_MEM_LOCATION_TYPE_NONE,
+                    id: 0,
+                },
+                dst_loc_hint: CudaMemLocation {
+                    kind: CUDA_MEM_LOCATION_TYPE_NONE,
+                    id: 0,
+                },
+                flags: CUDA_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE,
+            };
+            let mut attr_idx: usize = 0;
+            let rc = unsafe {
+                batch_fn(
+                    batch.dsts.as_ptr(),
+                    batch.srcs.as_ptr(),
+                    batch.sizes.as_ptr(),
+                    count,
+                    &mut attr,
+                    &mut attr_idx,
+                    1,
+                    stream,
+                )
+            };
+            if rc == 0 {
+                return Ok(true);
+            }
+            if rc == CUDA_ERROR_NOT_SUPPORTED {
+                BATCH_COPY_UNSUPPORTED.store(true, Ordering::Relaxed);
+            } else {
+                return Err((rc, true));
             }
         }
 
         let mut submitted = false;
         for i in 0..count {
             let rc = unsafe {
-                cudaMemcpyAsync(
+                (api.memcpy_async)(
                     batch.dsts[i],
                     batch.srcs[i],
                     batch.sizes[i],
@@ -412,8 +480,9 @@ impl ExternalDeviceCopy for CudaDeviceCopy {
     }
 
     fn stream_synchronize(cuda_stream_ptr: usize) -> Result<(), i32> {
+        let api = cudart().ok_or(-1)?;
         let stream = cuda_stream_ptr as *mut c_void;
-        let rc = unsafe { cudaStreamSynchronize(stream) };
+        let rc = unsafe { (api.stream_synchronize)(stream) };
         if rc != 0 {
             return Err(rc);
         }

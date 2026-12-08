@@ -1,7 +1,7 @@
-use crate::frame::{FrameTable, STATE_INITIALIZING};
+use crate::frame::FrameTable;
 use crate::kernel::CacheCore;
 use crate::provenance::revoked_submap;
-use crate::spec::{FrameId, MAX_TIMELINES, TimelineId, VersionId};
+use crate::spec::{FrameId, TimelineId, VersionId, MAX_TIMELINES};
 use crate::spi::{lemma_core_frames_separated, lemma_core_wf_facts};
 use transfer_core::domain::{EventSource, SlotLoc, SlotRef, TransferEvent, TransferShare};
 use vstd::prelude::*;
@@ -74,10 +74,10 @@ pub ghost struct CoreFootprint {
     pub touched_timelines: ISet<TimelineId>,
     /// Sources for new events. `None` allows unrestricted imports.
     pub allowed_sources: Option<ISet<EventSource>>,
-    /// Existing initializing frames whose metadata or contents may change.
-    pub touched_init_frames: ISet<FrameId>,
-    /// Existing initializing slots that new events may write when sources are restricted.
-    pub written_init_frames: ISet<FrameId>,
+    /// Existing in-flight frames whose metadata or contents may change.
+    pub touched_in_flight_frames: ISet<FrameId>,
+    /// Existing in-flight slots that new events may write when sources are restricted.
+    pub written_in_flight_frames: ISet<FrameId>,
     /// Existing internal leases that may change or be released.
     pub touched_internal_leases: ISet<u32>,
     /// Existing fenced pins that may be removed.
@@ -93,8 +93,8 @@ impl CoreFootprint {
         Self {
             touched_timelines: optional_set(timeline),
             allowed_sources: Some(optional_set(source)),
-            touched_init_frames: ISet::empty(),
-            written_init_frames: ISet::empty(),
+            touched_in_flight_frames: ISet::empty(),
+            written_in_flight_frames: ISet::empty(),
             touched_internal_leases: ISet::empty(),
             touched_fenced_shares: ISet::empty(),
             versions: VersionFootprint::fresh_local_only(),
@@ -108,8 +108,8 @@ impl CoreFootprint {
         version: VersionId,
     ) -> Self {
         Self {
-            touched_init_frames: optional_set(Some(frame)),
-            written_init_frames: optional_set(Some(frame)),
+            touched_in_flight_frames: optional_set(Some(frame)),
+            written_in_flight_frames: optional_set(Some(frame)),
             versions: VersionFootprint::only(optional_set(Some(version))),
             ..Self::preserve_all(Some(timeline), Some(source))
         }
@@ -122,7 +122,7 @@ impl CoreFootprint {
         versions: VersionFootprint,
     ) -> Self {
         Self {
-            touched_init_frames: frames,
+            touched_in_flight_frames: frames,
             touched_internal_leases: released_leases,
             versions,
             ..Self::preserve_all(Some(timeline), None)
@@ -133,18 +133,20 @@ impl CoreFootprint {
         self.allowed_sources is Some && !self.allowed_sources.unwrap().contains(source)
     }
 
-    /// The second step can write an initializing slot retired by the first.
+    /// The second step can write an in-flight slot retired by the first.
     /// Include those frames in the composed write allowance when needed.
     pub open spec fn union(self, next: Self) -> Self {
-        let written = self.written_init_frames.union(next.written_init_frames);
+        let written = self.written_in_flight_frames.union(next.written_in_flight_frames);
         Self {
             touched_timelines: self.touched_timelines.union(next.touched_timelines),
             allowed_sources: union_limits(self.allowed_sources, next.allowed_sources),
-            touched_init_frames: self.touched_init_frames.union(next.touched_init_frames),
-            written_init_frames: if next.allowed_sources == Some(ISet::empty()) {
+            touched_in_flight_frames: self.touched_in_flight_frames.union(
+                next.touched_in_flight_frames,
+            ),
+            written_in_flight_frames: if next.allowed_sources == Some(ISet::empty()) {
                 written
             } else {
-                written.union(self.touched_init_frames)
+                written.union(self.touched_in_flight_frames)
             },
             touched_internal_leases: self.touched_internal_leases.union(
                 next.touched_internal_leases,
@@ -213,17 +215,17 @@ pub open spec fn core_transition(before: &CacheCore, after: &CacheCore, fp: Core
             && !before.ledger_spec()@.submitted.dom().contains(e) ==> {
             &&& sources.contains(e.source)
             &&& forall|f: FrameId|
-                f.0 < before.frames_spec().metas_spec().len() && (
-                #[trigger] before.frames_spec().meta(f)).state == STATE_INITIALIZING
-                    && !fp.written_init_frames.contains(f)
+                f.0 < before.frames_spec().metas_spec().len() && FrameTable::is_in_flight_state(
+                    (#[trigger] before.frames_spec().meta(f)).state,
+                ) && !fp.written_in_flight_frames.contains(f)
                     ==> !after.ledger_spec()@.submitted.map()[e].access.writes.contains(
                     before.frames_spec().frame(f).slot.loc,
                 )
         })
     &&& forall|f: FrameId|
-        f.0 < before.frames_spec().metas_spec().len() && (#[trigger] before.frames_spec().meta(
-            f,
-        )).state == STATE_INITIALIZING && !fp.touched_init_frames.contains(f) ==> {
+        f.0 < before.frames_spec().metas_spec().len() && FrameTable::is_in_flight_state(
+            (#[trigger] before.frames_spec().meta(f)).state,
+        ) && !fp.touched_in_flight_frames.contains(f) ==> {
             &&& after.frames_spec().meta(f) == before.frames_spec().meta(f)
             &&& after.frames_spec().ovf(f) == before.frames_spec().ovf(f)
             &&& after.frames_spec().frame(f) == before.frames_spec().frame(f)
@@ -319,8 +321,9 @@ pub proof fn lemma_core_transition_trans(
         )]);
     }
     assert forall|f: FrameId|
-        f.0 < a.frames_spec().metas_spec().len() && (#[trigger] a.frames_spec().meta(f)).state
-            == STATE_INITIALIZING && !ac.touched_init_frames.contains(f) implies {
+        f.0 < a.frames_spec().metas_spec().len() && FrameTable::is_in_flight_state(
+            (#[trigger] a.frames_spec().meta(f)).state,
+        ) && !ac.touched_in_flight_frames.contains(f) implies {
         &&& c.frames_spec().meta(f) == a.frames_spec().meta(f)
         &&& c.frames_spec().ovf(f) == a.frames_spec().ovf(f)
         &&& c.frames_spec().frame(f) == a.frames_spec().frame(f)
@@ -349,9 +352,9 @@ pub proof fn lemma_core_transition_trans(
                 && !a.ledger_spec()@.submitted.dom().contains(e) implies {
             &&& sources.contains(e.source)
             &&& forall|f: FrameId|
-                f.0 < a.frames_spec().metas_spec().len() && (#[trigger] a.frames_spec().meta(
-                    f,
-                )).state == STATE_INITIALIZING && !ac.written_init_frames.contains(f)
+                f.0 < a.frames_spec().metas_spec().len() && FrameTable::is_in_flight_state(
+                    (#[trigger] a.frames_spec().meta(f)).state,
+                ) && !ac.written_in_flight_frames.contains(f)
                     ==> !c.ledger_spec()@.submitted.map()[e].access.writes.contains(
                     a.frames_spec().frame(f).slot.loc,
                 )
@@ -363,14 +366,14 @@ pub proof fn lemma_core_transition_trans(
                 assert(bc.allowed_sources.unwrap().contains(e.source));
                 assert(bc.allowed_sources != Some(ISet::empty()));
                 assert forall|f: FrameId|
-                    f.0 < a.frames_spec().metas_spec().len() && (#[trigger] a.frames_spec().meta(
-                        f,
-                    )).state == STATE_INITIALIZING && !ac.written_init_frames.contains(
+                    f.0 < a.frames_spec().metas_spec().len() && FrameTable::is_in_flight_state(
+                        (#[trigger] a.frames_spec().meta(f)).state,
+                    ) && !ac.written_in_flight_frames.contains(
                         f,
                     ) implies !c.ledger_spec()@.submitted.map()[e].access.writes.contains(
                     a.frames_spec().frame(f).slot.loc,
                 ) by {
-                    assert(!ab.touched_init_frames.contains(f));
+                    assert(!ab.touched_in_flight_frames.contains(f));
                     assert(b.frames_spec().meta(f) == a.frames_spec().meta(f));
                     assert(b.frames_spec().frame(f) == a.frames_spec().frame(f));
                 }
@@ -389,19 +392,19 @@ pub proof fn lemma_core_transition_trans_same(
         core_transition(a, b, fp),
         core_transition(b, c, fp),
         fp.allowed_sources is None || fp.allowed_sources == Some(ISet::empty())
-            || fp.touched_init_frames.subset_of(fp.written_init_frames),
+            || fp.touched_in_flight_frames.subset_of(fp.written_in_flight_frames),
     ensures
         core_transition(a, c, fp),
 {
     lemma_core_transition_trans(a, b, c, fp, fp);
     let union = fp.union(fp);
     assert(union.touched_timelines =~= fp.touched_timelines);
-    assert(union.touched_init_frames =~= fp.touched_init_frames);
+    assert(union.touched_in_flight_frames =~= fp.touched_in_flight_frames);
     assert(union.touched_internal_leases =~= fp.touched_internal_leases);
     assert(union.touched_fenced_shares =~= fp.touched_fenced_shares);
     if fp.allowed_sources is Some {
         assert(union.allowed_sources.unwrap() =~= fp.allowed_sources.unwrap());
-        assert(union.written_init_frames =~= fp.written_init_frames);
+        assert(union.written_in_flight_frames =~= fp.written_in_flight_frames);
     }
     if fp.versions.specific is Some {
         assert(union.versions.specific.unwrap() =~= fp.versions.specific.unwrap());
@@ -413,7 +416,7 @@ pub proof fn lemma_core_transition_trans_same(
     }
 }
 
-/// Frame an observation step that may retire one initializing frame and
+/// Frame an observation step that may retire one in-flight frame and
 /// release the internal lease associated with that operation.
 pub proof fn lemma_core_transition_after_retirement(
     before: &CacheCore,
@@ -427,9 +430,9 @@ pub proof fn lemma_core_transition_after_retirement(
         after.instance_id() == before.instance_id(),
         after.tiers_spec() == before.tiers_spec(),
         after.frames_spec().same_layout(&before.frames_spec()),
-        after.frames_spec().preserves_initializing(&before.frames_spec(), retired),
+        after.frames_spec().preserves_in_flight(&before.frames_spec(), retired),
         after.frames_spec().preserves_fenced_leases(&before.frames_spec()),
-        retired matches Some(f) ==> fp.touched_init_frames.contains(f),
+        retired matches Some(f) ==> fp.touched_in_flight_frames.contains(f),
         released matches Some(s) ==> fp.touched_internal_leases.contains(s),
         after.next_version_seq_spec() == before.next_version_seq_spec(),
         after.version_seq_limit_spec() == before.version_seq_limit_spec(),
@@ -475,7 +478,7 @@ pub proof fn lemma_core_transition_no_event(
         after.instance_id() == before.instance_id(),
         after.tiers_spec() == before.tiers_spec(),
         after.frames_spec().same_directory(&before.frames_spec()),
-        after.frames_spec().preserves_initializing(&before.frames_spec(), None),
+        after.frames_spec().preserves_in_flight(&before.frames_spec(), None),
         after.frames_spec().preserves_fenced_leases(&before.frames_spec()),
         after.next_version_seq_spec() >= before.next_version_seq_spec(),
         after.version_seq_limit_spec() == before.version_seq_limit_spec(),
@@ -522,7 +525,7 @@ pub proof fn lemma_core_transition_single_event(
         after.instance_id() == before.instance_id(),
         after.tiers_spec() == before.tiers_spec(),
         after.frames_spec().same_layout(&before.frames_spec()),
-        after.frames_spec().preserves_initializing(&before.frames_spec(), None),
+        after.frames_spec().preserves_in_flight(&before.frames_spec(), None),
         after.frames_spec().preserves_fenced_leases(&before.frames_spec()),
         after.next_version_seq_spec() >= before.next_version_seq_spec(),
         after.version_seq_limit_spec() == before.version_seq_limit_spec(),
@@ -560,9 +563,9 @@ pub proof fn lemma_core_transition_single_event(
                     loc,
                 )
                 &&& forall|f: FrameId|
-                    f.0 < before.frames_spec().metas_spec().len() && (
-                    #[trigger] before.frames_spec().meta(f)).state == STATE_INITIALIZING ==> loc
-                        != before.frames_spec().frame(f).slot.loc
+                    f.0 < before.frames_spec().metas_spec().len() && FrameTable::is_in_flight_state(
+                        (#[trigger] before.frames_spec().meta(f)).state,
+                    ) ==> loc != before.frames_spec().frame(f).slot.loc
             },
         },
         after.active_leases_spec().len() == before.active_leases_spec().len(),
@@ -614,10 +617,9 @@ pub proof fn lemma_core_transition_single_event(
             && !before.ledger_spec()@.submitted.dom().contains(e) implies optional_set(
         Some(source),
     ).contains(e.source) && forall|f: FrameId|
-        f.0 < before.frames_spec().metas_spec().len() && (#[trigger] before.frames_spec().meta(
-            f,
-        )).state == STATE_INITIALIZING
-            ==> !after.ledger_spec()@.submitted.map()[e].access.writes.contains(
+        f.0 < before.frames_spec().metas_spec().len() && FrameTable::is_in_flight_state(
+            (#[trigger] before.frames_spec().meta(f)).state,
+        ) ==> !after.ledger_spec()@.submitted.map()[e].access.writes.contains(
             before.frames_spec().frame(f).slot.loc,
         ) by {
         assert(e == ev);
@@ -626,7 +628,7 @@ pub proof fn lemma_core_transition_single_event(
 
 /// Extend `core_transition(before, mid, ...)` across a `mid -> after` step that
 /// emits no ledger events and no new versions, modifying at most `target` (which
-/// was not `STATE_INITIALIZING` in `before`) and `released_lease_slot` (which
+/// was not in-flight in `before`) and `released_lease_slot` (which
 /// was `None` in `before`).
 pub proof fn lemma_core_transition_step_no_event(
     before: &CacheCore,
@@ -644,10 +646,10 @@ pub proof fn lemma_core_transition_step_no_event(
         after.instance_id() == mid.instance_id(),
         after.tiers_spec() == mid.tiers_spec(),
         after.frames_spec().same_directory(&mid.frames_spec()),
-        after.frames_spec().preserves_initializing(&mid.frames_spec(), target),
+        after.frames_spec().preserves_in_flight(&mid.frames_spec(), target),
         after.frames_spec().preserves_fenced_leases(&mid.frames_spec()),
         target matches Some(tf) ==> tf.0 < before.frames_spec().metas_spec().len()
-            && before.frames_spec().meta(tf).state != STATE_INITIALIZING,
+            && !FrameTable::is_in_flight_state(before.frames_spec().meta(tf).state),
         after.next_version_seq_spec() >= mid.next_version_seq_spec(),
         after.version_seq_limit_spec() == mid.version_seq_limit_spec(),
         after.timelines_spec() == mid.timelines_spec() || after.timelines_spec().only_watermarks(
@@ -672,7 +674,7 @@ pub proof fn lemma_core_transition_step_no_event(
     reveal(core_transition);
     reveal(FrameTable::same_directory);
     reveal(FrameTable::same_layout);
-    reveal(FrameTable::preserves_initializing);
+    reveal(FrameTable::preserves_in_flight);
     assert(after.frames_spec().metas_spec().len() == before.frames_spec().metas_spec().len());
     assert forall|f: FrameId| f.0 < before.frames_spec().metas_spec().len() implies {
         &&& (#[trigger] after.frames_spec().frame(f)).slot == before.frames_spec().frame(f).slot
@@ -708,11 +710,11 @@ pub proof fn lemma_core_transition_step_no_event(
             == before.timelines_spec().confirmed_seq_spec()[t as int]);
     }
     assert forall|f: FrameId|
-        f.0 < before.frames_spec().metas_spec().len() && (#[trigger] before.frames_spec().meta(
-            f,
-        )).state == STATE_INITIALIZING implies after.frames_spec().meta(f)
-        == before.frames_spec().meta(f) && after.frames_spec().ovf(f) == before.frames_spec().ovf(f)
-        && after.frames_spec().frame(f) == before.frames_spec().frame(f) by {
+        f.0 < before.frames_spec().metas_spec().len() && FrameTable::is_in_flight_state(
+            (#[trigger] before.frames_spec().meta(f)).state,
+        ) implies after.frames_spec().meta(f) == before.frames_spec().meta(f)
+        && after.frames_spec().ovf(f) == before.frames_spec().ovf(f) && after.frames_spec().frame(f)
+        == before.frames_spec().frame(f) by {
         assert(target != Some(f));
         assert(mid.frames_spec().meta(f) == before.frames_spec().meta(f));
         assert(mid.frames_spec().ovf(f) == before.frames_spec().ovf(f));
@@ -733,7 +735,7 @@ pub proof fn lemma_core_transition_step_no_event(
 
 /// Extend `core_transition(before, mid, ...)` across a `mid -> after` step that
 /// submits one event `ev` from `source` on `tl`, writing only to `write_loc`
-/// (which is disjoint from every `STATE_INITIALIZING` frame in `before`), without
+/// (which is disjoint from every in-flight frame in `before`), without
 /// modifying `frames`, `active_leases`, or `versions`.
 pub proof fn lemma_core_transition_step_single_event(
     before: &CacheCore,
@@ -773,9 +775,9 @@ pub proof fn lemma_core_transition_step_single_event(
         ev.source == source,
         after.ledger_spec()@.submitted.map()[ev].access.writes == ISet::empty().insert(write_loc),
         forall|f: FrameId|
-            f.0 < before.frames_spec().metas_spec().len() && (#[trigger] before.frames_spec().meta(
-                f,
-            )).state == STATE_INITIALIZING ==> write_loc != before.frames_spec().frame(f).slot.loc,
+            f.0 < before.frames_spec().metas_spec().len() && FrameTable::is_in_flight_state(
+                (#[trigger] before.frames_spec().meta(f)).state,
+            ) ==> write_loc != before.frames_spec().frame(f).slot.loc,
     ensures
         core_transition(before, after, CoreFootprint::preserve_all(Some(tl), Some(source))),
 {
@@ -819,10 +821,9 @@ pub proof fn lemma_core_transition_step_single_event(
             && !before.ledger_spec()@.submitted.dom().contains(e) implies optional_set(
         Some(source),
     ).contains(e.source) && forall|f: FrameId|
-        f.0 < before.frames_spec().metas_spec().len() && (#[trigger] before.frames_spec().meta(
-            f,
-        )).state == STATE_INITIALIZING
-            ==> !after.ledger_spec()@.submitted.map()[e].access.writes.contains(
+        f.0 < before.frames_spec().metas_spec().len() && FrameTable::is_in_flight_state(
+            (#[trigger] before.frames_spec().meta(f)).state,
+        ) ==> !after.ledger_spec()@.submitted.map()[e].access.writes.contains(
             before.frames_spec().frame(f).slot.loc,
         ) by {
         if mid.ledger_spec()@.submitted.dom().contains(e) {
@@ -834,26 +835,29 @@ pub proof fn lemma_core_transition_step_single_event(
     }
 }
 
-/// Prove that a slot belonging to a `STATE_EMPTY` (or non-initializing) frame
-/// `dst_frame` is disjoint from every `STATE_INITIALIZING` frame's slot.
-pub proof fn lemma_non_init_frame_disjoint_from_init(core: &CacheCore, dst_frame: FrameId)
+/// Prove that a slot belonging to a `STATE_EMPTY` (or non-in-flight) frame
+/// `dst_frame` is disjoint from every in-flight frame's slot.
+pub proof fn lemma_non_in_flight_frame_disjoint(core: &CacheCore, dst_frame: FrameId)
     requires
         core.well_formed(),
         dst_frame.0 < core.frames_spec().metas_spec().len(),
-        core.frames_spec().meta(dst_frame).state != STATE_INITIALIZING,
+        !FrameTable::is_in_flight_state(core.frames_spec().meta(dst_frame).state),
     ensures
         forall|f: FrameId|
-            f.0 < core.frames_spec().metas_spec().len() && (#[trigger] core.frames_spec().meta(
+            f.0 < core.frames_spec().metas_spec().len() && FrameTable::is_in_flight_state(
+                (#[trigger] core.frames_spec().meta(f)).state,
+            ) ==> core.frames_spec().frame(dst_frame).slot.loc != core.frames_spec().frame(
                 f,
-            )).state == STATE_INITIALIZING ==> core.frames_spec().frame(dst_frame).slot.loc
-                != core.frames_spec().frame(f).slot.loc,
+            ).slot.loc,
 {
     hide(CacheCore::well_formed);
     lemma_core_frames_separated(core);
     assert forall|f: FrameId|
-        f.0 < core.frames_spec().metas_spec().len() && (#[trigger] core.frames_spec().meta(f)).state
-            == STATE_INITIALIZING implies core.frames_spec().frame(dst_frame).slot.loc
-        != core.frames_spec().frame(f).slot.loc by {
+        f.0 < core.frames_spec().metas_spec().len() && FrameTable::is_in_flight_state(
+            (#[trigger] core.frames_spec().meta(f)).state,
+        ) implies core.frames_spec().frame(dst_frame).slot.loc != core.frames_spec().frame(
+        f,
+    ).slot.loc by {
         assert(dst_frame != f);
         if dst_frame.0 < f.0 {
             assert(core.frames_spec().ghosts_spec()@[dst_frame.0 as nat].slot.loc
@@ -866,7 +870,7 @@ pub proof fn lemma_non_init_frame_disjoint_from_init(core: &CacheCore, dst_frame
 }
 
 /// Compact one-call step helper for submitting to a frame that was not
-/// `STATE_INITIALIZING` in `before`, isolating all `ISet`/`IMap` extensional
+/// in-flight in `before`, isolating all `ISet`/`IMap` extensional
 /// equalities from the caller's SMT context.
 pub proof fn lemma_core_transition_after_single_enqueue(
     before: &CacheCore,
@@ -883,7 +887,7 @@ pub proof fn lemma_core_transition_after_single_enqueue(
         before.well_formed(),
         core_transition(before, mid, CoreFootprint::preserve_all(Some(tl), Some(source))),
         dst_frame.0 < before.frames_spec().metas_spec().len(),
-        before.frames_spec().meta(dst_frame).state != STATE_INITIALIZING,
+        !FrameTable::is_in_flight_state(before.frames_spec().meta(dst_frame).state),
         before.frames_spec().frame(dst_frame).slot == dst_slot,
         after.node_id_spec() == mid.node_id_spec(),
         after.instance_id() == mid.instance_id(),
@@ -925,7 +929,7 @@ pub proof fn lemma_core_transition_after_single_enqueue(
         vstd::iset::group_iset_lemmas,
     };
 
-    lemma_non_init_frame_disjoint_from_init(before, dst_frame);
+    lemma_non_in_flight_frame_disjoint(before, dst_frame);
     assert(after.ledger_spec()@.submitted.dom() =~= mid.ledger_spec()@.submitted.dom().insert(ev));
     assert(after.ledger_spec()@.submitted.map()[ev].access.writes =~= ISet::empty().insert(
         dst_slot.loc,

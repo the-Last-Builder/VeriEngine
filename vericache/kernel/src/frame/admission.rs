@@ -46,8 +46,45 @@ impl FrameTable {
             r == self.meta(f).reusable(self.ovf(f), table),
     {
         let m = &self.metas[f.0 as usize];
-        if !(m.state == STATE_EMPTY || m.state == STATE_DRAINING) || m.active_local_reads != 0
+        if !(m.state == STATE_EMPTY || m.state == STATE_DRAINING) || (m.flags & FLAG_RESERVED) != 0
+            || (m.flags & FLAG_TOKEN_CHECKED_OUT) != 0 || m.active_local_reads != 0
             || m.active_fenced_leases != 0 {
+            return false;
+        }
+        assert(m.ticket(4) == m.last_write_ticket);
+        if !table.is_retired(m.last_write_ticket) {
+            return false;
+        }
+        if m.flags & FLAG_READ_OVERFLOW != 0 {
+            return self.frame_overflow_retired(table, f);
+        }
+        for i in 0..4
+            invariant
+                forall|j: int| 0 <= j < i ==> table.retired(#[trigger] m.inline_read_tickets[j]),
+        {
+            assert(m.ticket(i as int) == m.inline_read_tickets[i as int]);
+            if !table.is_retired(m.inline_read_tickets[i]) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn is_mutable_reusable_observed(&self, table: &TimelineTable, f: FrameId) -> (r:
+        bool)
+        requires
+            f.0 < self.metas.len(),
+            self.overflow_seqs.len() == self.metas.len(),
+            table.bounds(),
+            self.ovf(f).len() <= table.count,
+            self.meta(f).valid_tickets(table),
+        ensures
+            r == self.meta(f).mutable_reusable(self.ovf(f), table),
+    {
+        let m = &self.metas[f.0 as usize];
+        if m.state != STATE_MUTABLE || (m.flags & FLAG_RESERVED) != 0 || (m.flags
+            & FLAG_TOKEN_CHECKED_OUT) != 0 || (m.flags & FLAG_IN_READY_QUEUE) != 0
+            || m.active_local_reads != 0 || m.active_fenced_leases != 0 {
             return false;
         }
         assert(m.ticket(4) == m.last_write_ticket);
@@ -76,7 +113,8 @@ impl FrameTable {
             r == self.meta(f).ordered_eligible(),
     {
         let m = &self.metas[f.0 as usize];
-        (m.state == STATE_EMPTY || m.state == STATE_DRAINING) && m.active_local_reads == 0
+        (m.state == STATE_EMPTY || m.state == STATE_DRAINING) && (m.flags & FLAG_RESERVED) == 0 && (
+        m.flags & FLAG_TOKEN_CHECKED_OUT) == 0 && m.active_local_reads == 0
             && m.active_fenced_leases == 0 && (m.flags & FLAG_READ_OVERFLOW == 0)
     }
 
@@ -108,6 +146,38 @@ impl FrameTable {
             self.well_formed(ledger.submitted.instance_id(), node, table, ledger),
             f.0 < self.metas.len(),
             self.meta(f).reusable(self.ovf(f), table),
+        ensures
+            self.frame(f).writable(ledger.submitted.instance_id(), node, ledger, ISet::empty()),
+            self.frame(f).write_admitted_in(node, ledger, ISet::empty()),
+    {
+        let m = self.meta(f);
+        let ovf = self.ovf(f);
+        assert(self.frame(f).valid(
+            m,
+            ovf,
+            self.num_tiers,
+            self.tier_frame_size(self.frame(f).tier),
+            ledger.submitted.instance_id(),
+            node,
+            table,
+            ledger,
+        ));
+        self.frame(f).prove_frontier_ordered(m, ovf, table, node, ledger, ISet::empty());
+        self.frame(f).writable_admission(node, ledger, ISet::empty(), ISet::empty());
+    }
+
+    /// A `STATE_MUTABLE` frame with retired watermarks and zero active reads admits a new write.
+    pub(crate) proof fn lemma_mutable_reusable_admits_any_write(
+        &self,
+        f: FrameId,
+        table: &TimelineTable,
+        node: NodeId,
+        ledger: &KnowledgeLedger,
+    )
+        requires
+            self.well_formed(ledger.submitted.instance_id(), node, table, ledger),
+            f.0 < self.metas.len(),
+            self.meta(f).mutable_reusable(self.ovf(f), table),
         ensures
             self.frame(f).writable(ledger.submitted.instance_id(), node, ledger, ISet::empty()),
             self.frame(f).write_admitted_in(node, ledger, ISet::empty()),

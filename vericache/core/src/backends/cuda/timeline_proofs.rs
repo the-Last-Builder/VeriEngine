@@ -1,6 +1,6 @@
 use super::timeline::{event_ring_valid, ring_latest_covers};
 use super::*;
-use foundation::tracked::{EventInfo, closure_from, knowledge_of};
+use foundation::tracked::{closure_from, knowledge_of, EventInfo};
 use transfer::cuda::{self, CudaStream};
 use vstd::prelude::*;
 
@@ -32,6 +32,7 @@ pub(super) proof fn lemma_core_wf_same_submitted_map(before: &CacheCore, after: 
         after.lease_generation_spec() == before.lease_generation_spec(),
         after.spec_spec() == before.spec_spec(),
         after.version_registry_spec() == before.version_registry_spec(),
+        after.version_registry_enabled_spec() == before.version_registry_enabled_spec(),
         after.ledger_spec()@.submitted.instance_id()
             == before.ledger_spec()@.submitted.instance_id(),
         after.ledger_spec()@.submitted.map() == before.ledger_spec()@.submitted.map(),

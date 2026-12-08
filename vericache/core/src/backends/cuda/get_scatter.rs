@@ -7,8 +7,8 @@ use transfer::cuda::{CudaSlice, CudaStream};
 
 verus! {
 
-proof fn lemma_get_scatter_step_ok<'a>(
-    backend: &CudaBackend<'a>,
+proof fn lemma_get_scatter_step_ok(
+    backend: &CudaBackend,
     before_core: &CacheCore,
     after_acq_core: &CacheCore,
     before_step_core: &CacheCore,
@@ -101,7 +101,7 @@ proof fn lemma_get_scatter_step_ok<'a>(
     hide(replica_valid);
     hide(complete_receipts);
     hide(FrameTable::same_directory);
-    hide(FrameTable::preserves_initializing);
+    hide(FrameTable::preserves_in_flight);
     broadcast use {
         vstd::map::group_map_lemmas,
         vstd::imap::group_imap_lemmas,
@@ -146,15 +146,13 @@ proof fn lemma_get_scatter_step_ok<'a>(
     assert(core.frames_spec().same_directory(&before_step_core.frames_spec())) by {
         reveal(FrameTable::same_directory);
     }
-    assert(core.frames_spec().preserves_initializing(&before_step_core.frames_spec(), None)) by {
-        reveal(FrameTable::preserves_initializing);
+    assert(core.frames_spec().preserves_in_flight(&before_step_core.frames_spec(), None)) by {
+        reveal(FrameTable::preserves_in_flight);
     }
     assert forall|f: FrameId|
-        f.0 < before_step_core.frames_spec().metas_spec().len() && (
-        #[trigger] before_step_core.frames_spec().meta(f)).state
-            == STATE_INITIALIZING implies dst_loc != before_step_core.frames_spec().frame(
-        f,
-    ).slot.loc by {
+        f.0 < before_step_core.frames_spec().metas_spec().len() && FrameTable::is_in_flight_state(
+            (#[trigger] before_step_core.frames_spec().meta(f)).state,
+        ) implies dst_loc != before_step_core.frames_spec().frame(f).slot.loc by {
         assert(before_step_core.frames_spec().frame(f) == after_acq_core.frames_spec().frame(f));
     }
     lemma_cuda_puts_after_disjoint_step(
@@ -179,9 +177,9 @@ proof fn lemma_get_scatter_step_ok<'a>(
     assert(core.ledger_spec()@.submitted.dom()
         =~= before_step_core.ledger_spec()@.submitted.dom().insert(ev));
     assert forall|f: FrameId|
-        f.0 < before_core.frames_spec().metas_spec().len() && (
-        #[trigger] before_core.frames_spec().meta(f)).state == STATE_INITIALIZING implies dst_loc
-        != before_core.frames_spec().frame(f).slot.loc by {
+        f.0 < before_core.frames_spec().metas_spec().len() && FrameTable::is_in_flight_state(
+            (#[trigger] before_core.frames_spec().meta(f)).state,
+        ) implies dst_loc != before_core.frames_spec().frame(f).slot.loc by {
         reveal(FrameTable::same_directory);
         assert(after_acq_core.frames_spec().frame(f).slot == before_core.frames_spec().frame(
             f,
@@ -267,7 +265,7 @@ proof fn lemma_get_scatter_dsts_preserved(
     }
 }
 
-impl<'a> CudaBackend<'a> {
+impl CudaBackend {
     /// Scatter-copy a published GPU or pinned-DRAM frame into multiple caller
     /// destination `CudaSlice`s on caller's `dst_stream` with Ordered Handoff.
     pub fn get_into_gpu_scatter(
@@ -336,6 +334,8 @@ impl<'a> CudaBackend<'a> {
             final(core).node_id_spec() == old(core).node_id_spec(),
             final(core).tiers_spec() == old(core).tiers_spec(),
             final(core).spec_spec() == old(core).spec_spec(),
+            final(core).version_registry_spec() == old(core).version_registry_spec(),
+            final(core).frames_spec().versions_spec()@ == old(core).frames_spec().versions_spec()@,
             core_transition(
                 old(core),
                 final(core),
@@ -358,7 +358,7 @@ impl<'a> CudaBackend<'a> {
         hide(copy_effect);
         hide(effect_implies);
         hide(FrameTable::same_directory);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(FrameTable::same_other_pins);
         hide(TimelineTable::ticket_covers);
         let is_gpu = self.owns_gpu_frame(frame);
@@ -459,6 +459,10 @@ impl<'a> CudaBackend<'a> {
                 None,
             );
             lemma_get_scatter_dsts_preserved(&before_core, core, dsts@, *dst_toks, self.device);
+            assert(core.frames_spec().versions_spec()@
+                == before_core.frames_spec().versions_spec()@) by {
+                reveal(FrameTable::same_directory);
+            }
         }
         let sp = self.frame_sync_point(frame);
         if let Err(e) = self.timeline.wait_sync_point(dst_stream, core, sp) {
@@ -512,6 +516,10 @@ impl<'a> CudaBackend<'a> {
                     None,
                     Some(lease.slot_spec()),
                 );
+                assert(core.frames_spec().versions_spec()@
+                    == before_core.frames_spec().versions_spec()@) by {
+                    reveal(FrameTable::same_directory);
+                }
             }
             return Err((e, None, 0));
         }
@@ -559,6 +567,8 @@ impl<'a> CudaBackend<'a> {
                 core.instance_id() == old(core).instance_id(),
                 core.tiers_spec() == old(core).tiers_spec(),
                 core.spec_spec() == old(core).spec_spec(),
+                core.version_registry_spec() == old(core).version_registry_spec(),
+                core.frames_spec().versions_spec()@ == old(core).frames_spec().versions_spec()@,
                 before_core.node_id_spec() == old(core).node_id_spec(),
                 before_core.tiers_spec() == old(core).tiers_spec(),
                 before_core.spec_spec() == old(core).spec_spec(),
@@ -567,6 +577,7 @@ impl<'a> CudaBackend<'a> {
                     == before_core.frames_spec().tier_frame_size(self.gpu_tier),
                 core.frames_spec().same_directory(&before_core.frames_spec()),
                 frame.0 < core.frames_spec().metas_spec().len(),
+                core.frames_spec().meta(frame).state == STATE_PUBLISHED,
                 lease.frame_spec() == frame,
                 core.active_lease_matches(lease),
                 core.active_leases_spec()[lease.slot_spec() as int]->Some_0.share@
@@ -642,6 +653,7 @@ impl<'a> CudaBackend<'a> {
                 Err(e) => {
                     let tracked cap = src_perm.into_shared();
                     proof {
+                        lemma_core_wf_facts(core);
                         if i > 0 {
                             lemma_cuda_readers_covered_to_returned(core, frame, cap, last_ticket);
                         }
@@ -703,6 +715,10 @@ impl<'a> CudaBackend<'a> {
                                 None,
                                 Some(lease.slot_spec()),
                             );
+                        }
+                        assert(core.frames_spec().versions_spec()@
+                            == before_core.frames_spec().versions_spec()@) by {
+                            reveal(FrameTable::same_directory);
                         }
                     }
                     if i == 0 {
@@ -817,6 +833,10 @@ impl<'a> CudaBackend<'a> {
                 None,
                 Some(lease.slot_spec()),
             );
+            assert(core.frames_spec().versions_spec()@
+                == before_core.frames_spec().versions_spec()@) by {
+                reveal(FrameTable::same_directory);
+            }
         }
         Ok((version, last_ticket))
     }

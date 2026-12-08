@@ -1,6 +1,6 @@
 use super::*;
-use foundation::tracked::{EventInfo, Frontier, knowledge_of};
-use transfer::nvme::{DIRECT_IO_ALIGNMENT, IoUring};
+use foundation::tracked::{knowledge_of, EventInfo, Frontier};
+use transfer::nvme::{IoUring, DIRECT_IO_ALIGNMENT};
 use vstd::prelude::*;
 
 verus! {
@@ -95,7 +95,7 @@ pub(super) proof fn lemma_nvme_preserve_core_after_submission(
     requires
         before.well_formed(),
         dst_frame.0 < before.frames_spec().metas_spec().len(),
-        before.frames_spec().meta(dst_frame).state == STATE_INITIALIZING,
+        before.frames_spec().meta(dst_frame).state == STATE_SEALING,
         after.node_id_spec() == before.node_id_spec(),
         after.tiers_spec() == before.tiers_spec(),
         after.frames_spec() == before.frames_spec(),
@@ -108,6 +108,7 @@ pub(super) proof fn lemma_nvme_preserve_core_after_submission(
         after.lease_generation_spec() == before.lease_generation_spec(),
         after.spec_spec() == before.spec_spec(),
         after.version_registry_spec() == before.version_registry_spec(),
+        after.version_registry_enabled_spec() == before.version_registry_enabled_spec(),
         timeline < before.timelines_spec().count_spec(),
         seq == before.timelines_spec().next_seq_spec()[timeline as int],
         after.timelines_spec().well_formed(
@@ -205,6 +206,7 @@ pub(super) proof fn lemma_nvme_preserve_core_after_complete(
         after.lease_generation_spec() == before.lease_generation_spec(),
         after.spec_spec() == before.spec_spec(),
         after.version_registry_spec() == before.version_registry_spec(),
+        after.version_registry_enabled_spec() == before.version_registry_enabled_spec(),
         after.timelines_spec().well_formed(
             after.instance_id(),
             after.node(),
@@ -550,6 +552,35 @@ proof fn lemma_nvme_disjoint_pair(
     reveal(nvme_pending_disjoint);
 }
 
+pub(super) proof fn lemma_frame_inline_tickets_valid(core: &CacheCore, f: FrameId)
+    requires
+        core.well_formed(),
+        f.0 < core.frames_spec().metas_spec().len(),
+    ensures
+        forall|j: int|
+            0 <= j < 4 ==> core.timelines_spec().valid_ticket(
+                #[trigger] core.frames_spec().meta(f).inline_read_tickets[j],
+            ),
+{
+    reveal(CacheCore::well_formed);
+    let m = core.frames_spec().meta(f);
+    assert(core.frames_spec().ghosts_spec()@[f.0 as nat].valid(
+        m,
+        core.frames_spec().ovf(f),
+        core.frames_spec().num_tiers_spec(),
+        core.frames_spec().tier_frame_size(core.frames_spec().frame(f).tier),
+        core.instance_id(),
+        core.node(),
+        &core.timelines_spec(),
+        &core.ledger_spec()@,
+    ));
+    assert forall|j: int| 0 <= j < 4 implies core.timelines_spec().valid_ticket(
+        #[trigger] m.inline_read_tickets[j],
+    ) by {
+        assert(m.ticket(j) == m.inline_read_tickets[j]);
+    }
+}
+
 proof fn lemma_nvme_op_valid_after_stage(
     op: InFlightNvmeOp,
     before_core: &CacheCore,
@@ -562,6 +593,7 @@ proof fn lemma_nvme_op_valid_after_stage(
     val: EventInfo<TransferDomain>,
 )
     requires
+        before_core.well_formed(),
         op.valid(before_core, timeline, i),
         after_hop_core.frames_spec().separated(),
         after_hop_core.node_id_spec() == before_core.node_id_spec(),
@@ -570,8 +602,8 @@ proof fn lemma_nvme_op_valid_after_stage(
         after_hop_core.version_seq_limit_spec() == before_core.version_seq_limit_spec(),
         after_hop_core.timelines_spec().only_watermarks(&before_core.timelines_spec()),
         after_hop_core.frames_spec().same_directory(&before_core.frames_spec()),
-        after_hop_core.frames_spec().preserves_initializing(&before_core.frames_spec(), None),
-        before_core.frames_spec().meta(new_op.hop.dst_frame).state != STATE_INITIALIZING,
+        after_hop_core.frames_spec().preserves_in_flight(&before_core.frames_spec(), None),
+        !FrameTable::is_in_flight_state(before_core.frames_spec().meta(new_op.hop.dst_frame).state),
         before_core.active_leases_spec()[new_op.hop.src_lease.slot_spec() as int].is_none(),
         after_hop_core.active_leases_spec().len() == before_core.active_leases_spec().len(),
         forall|s: int|
@@ -585,6 +617,8 @@ proof fn lemma_nvme_op_valid_after_stage(
         after_core.next_version_seq_spec() == after_hop_core.next_version_seq_spec(),
         after_core.version_seq_limit_spec() == after_hop_core.version_seq_limit_spec(),
         after_core.timelines_spec().count_spec() == after_hop_core.timelines_spec().count_spec(),
+        after_core.timelines_spec().confirmed_seq_spec()
+            == after_hop_core.timelines_spec().confirmed_seq_spec(),
         after_core.timelines_spec().next_seq_spec()[timeline as int]
             == after_hop_core.timelines_spec().next_seq_spec()[timeline as int] + 1,
         after_core.timelines_spec().events_spec()@
@@ -666,6 +700,7 @@ proof fn lemma_nvme_op_valid_after_reap(
     removed_op: InFlightNvmeOp,
 )
     requires
+        before_core.well_formed(),
         op.valid(before_core, timeline, i),
         0 <= i < BITMAP_CAPACITY,
         0 <= idx < BITMAP_CAPACITY,
@@ -677,6 +712,7 @@ proof fn lemma_nvme_op_valid_after_reap(
         after_core.next_version_seq_spec() == before_core.next_version_seq_spec(),
         after_core.version_seq_limit_spec() == before_core.version_seq_limit_spec(),
         after_core.timelines_spec().count_spec() == before_core.timelines_spec().count_spec(),
+        after_core.timelines_spec().polled(&before_core.timelines_spec(), timeline),
         after_core.timelines_spec().next_seq_spec() == before_core.timelines_spec().next_seq_spec(),
         after_core.timelines_spec().events_spec() == before_core.timelines_spec().events_spec(),
         after_core.ledger_spec()@.submitted == before_core.ledger_spec()@.submitted,
@@ -686,7 +722,7 @@ proof fn lemma_nvme_op_valid_after_reap(
             after_core.ledger_spec()@.succeeded.dom(),
         ),
         after_core.frames_spec().same_layout(&before_core.frames_spec()),
-        after_core.frames_spec().preserves_initializing(
+        after_core.frames_spec().preserves_in_flight(
             &before_core.frames_spec(),
             Some(removed_op.hop.dst_frame),
         ),
@@ -776,8 +812,8 @@ pub(super) proof fn lemma_nvme_pending_preserved_after_stage(
         after_hop_core.version_seq_limit_spec() == before_core.version_seq_limit_spec(),
         after_hop_core.timelines_spec().only_watermarks(&before_core.timelines_spec()),
         after_hop_core.frames_spec().same_directory(&before_core.frames_spec()),
-        after_hop_core.frames_spec().preserves_initializing(&before_core.frames_spec(), None),
-        before_core.frames_spec().meta(new_op.hop.dst_frame).state != STATE_INITIALIZING,
+        after_hop_core.frames_spec().preserves_in_flight(&before_core.frames_spec(), None),
+        !FrameTable::is_in_flight_state(before_core.frames_spec().meta(new_op.hop.dst_frame).state),
         before_core.active_leases_spec()[new_op.hop.src_lease.slot_spec() as int].is_none(),
         after_hop_core.active_leases_spec().len() == before_core.active_leases_spec().len(),
         forall|s: int|
@@ -791,6 +827,8 @@ pub(super) proof fn lemma_nvme_pending_preserved_after_stage(
         after_core.next_version_seq_spec() == after_hop_core.next_version_seq_spec(),
         after_core.version_seq_limit_spec() == after_hop_core.version_seq_limit_spec(),
         after_core.timelines_spec().count_spec() == after_hop_core.timelines_spec().count_spec(),
+        after_core.timelines_spec().confirmed_seq_spec()
+            == after_hop_core.timelines_spec().confirmed_seq_spec(),
         after_core.timelines_spec().next_seq_spec()[timeline as int]
             == after_hop_core.timelines_spec().next_seq_spec()[timeline as int] + 1,
         after_core.timelines_spec().events_spec()@
@@ -906,6 +944,7 @@ pub(super) proof fn lemma_nvme_pending_preserved_after_reap(
         after_core.next_version_seq_spec() == before_core.next_version_seq_spec(),
         after_core.version_seq_limit_spec() == before_core.version_seq_limit_spec(),
         after_core.timelines_spec().count_spec() == before_core.timelines_spec().count_spec(),
+        after_core.timelines_spec().polled(&before_core.timelines_spec(), timeline),
         after_core.timelines_spec().next_seq_spec() == before_core.timelines_spec().next_seq_spec(),
         after_core.timelines_spec().events_spec() == before_core.timelines_spec().events_spec(),
         after_core.ledger_spec()@.submitted == before_core.ledger_spec()@.submitted,
@@ -915,7 +954,7 @@ pub(super) proof fn lemma_nvme_pending_preserved_after_reap(
             after_core.ledger_spec()@.succeeded.dom(),
         ),
         after_core.frames_spec().same_layout(&before_core.frames_spec()),
-        after_core.frames_spec().preserves_initializing(
+        after_core.frames_spec().preserves_in_flight(
             &before_core.frames_spec(),
             Some(removed_op.hop.dst_frame),
         ),

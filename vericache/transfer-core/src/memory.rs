@@ -1,4 +1,5 @@
 //! Borrowed host views and memory capabilities shared by transfer drivers.
+pub use crate::context::{DmaKeepAlive, RawDmaHandle};
 use crate::domain::*;
 use core::marker::PhantomData;
 #[cfg(verus_only)]
@@ -8,9 +9,106 @@ use vstd::tokens::InstanceId;
 
 verus! {
 
+/// Guaranteed non-zero 64-bit GPU virtual address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DeviceAddr(u64);
+
+impl DeviceAddr {
+    #[verifier::type_invariant]
+    spec fn non_zero(&self) -> bool {
+        self.0 != 0
+    }
+
+    pub closed spec fn addr_spec(self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn new(raw: u64) -> (r: Option<Self>)
+        ensures
+            raw == 0 <==> r is None,
+            r matches Some(a) ==> a.addr_spec() == raw && a.addr_spec() != 0,
+    {
+        if raw == 0 {
+            None
+        } else {
+            Some(Self(raw))
+        }
+    }
+
+    #[inline]
+    pub const fn get(self) -> (r: u64)
+        ensures
+            r == self.addr_spec(),
+    {
+        self.0
+    }
+
+    #[inline]
+    pub const fn checked_add(self, bytes: u64) -> (r: Option<Self>)
+        ensures
+            r matches Some(a) ==> a.addr_spec() == self.addr_spec() + bytes && a.addr_spec() != 0,
+            r is None <==> self.addr_spec() + bytes > u64::MAX || self.addr_spec() + bytes == 0,
+    {
+        if bytes <= u64::MAX - self.0 {
+            Self::new(self.0 + bytes)
+        } else {
+            None
+        }
+    }
+}
+
+/// Guaranteed non-zero host virtual address (for pinned DMA interop).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HostAddr(usize);
+
+impl HostAddr {
+    #[verifier::type_invariant]
+    spec fn non_zero(&self) -> bool {
+        self.0 != 0
+    }
+
+    pub closed spec fn addr_spec(self) -> usize {
+        self.0
+    }
+
+    #[inline]
+    pub const fn new(raw: usize) -> (r: Option<Self>)
+        ensures
+            raw == 0 <==> r is None,
+            r matches Some(a) ==> a.addr_spec() == raw && a.addr_spec() != 0,
+    {
+        if raw == 0 {
+            None
+        } else {
+            Some(Self(raw))
+        }
+    }
+
+    #[inline]
+    pub const fn get(self) -> (r: usize)
+        ensures
+            r == self.addr_spec(),
+    {
+        self.0
+    }
+
+    #[inline]
+    pub const fn checked_add(self, bytes: usize) -> (r: Option<Self>)
+        ensures
+            r matches Some(a) ==> a.addr_spec() == self.addr_spec() + bytes && a.addr_spec() != 0,
+            r is None <==> self.addr_spec() + bytes > usize::MAX || self.addr_spec() + bytes == 0,
+    {
+        if bytes <= usize::MAX - self.0 {
+            Self::new(self.0 + bytes)
+        } else {
+            None
+        }
+    }
+}
+
 pub struct HostSlice<'a> {
-    ptr: *mut u8,
-    len: usize,
+    raw: RawDmaHandle,
     #[cfg_attr(not(verus_only), allow(dead_code))]
     slot: Ghost<SlotRef>,
     instance: Ghost<InstanceId>,
@@ -19,7 +117,11 @@ pub struct HostSlice<'a> {
 
 impl<'a> HostSlice<'a> {
     pub closed spec fn address(&self) -> usize {
-        self.ptr.addr()
+        self.raw.address()
+    }
+
+    pub closed spec fn raw_len(&self) -> usize {
+        self.raw.total_len()
     }
 
     /// Expose the address for raw-pointer and DMA interop.
@@ -27,7 +129,27 @@ impl<'a> HostSlice<'a> {
         ensures
             r == self.address(),
     {
-        self.ptr as usize
+        self.raw.addr()
+    }
+
+    pub fn handle(&self) -> (r: &RawDmaHandle)
+        ensures
+            r.address() == self.address(),
+            r.total_len() == self.raw_len(),
+            self.well_formed() ==> r.well_formed() && r.device_spec().is_none(),
+    {
+        &self.raw
+    }
+
+    pub fn host_addr(&self) -> (r: Option<HostAddr>)
+        ensures
+            self.well_formed() ==> (r matches Some(a) && a.addr_spec() == self.address()),
+    {
+        self.raw.host_addr()
+    }
+
+    pub fn clone_keep_alive(&self) -> Option<DmaKeepAlive> {
+        self.raw.clone_keep_alive()
     }
 
     pub closed spec fn slot_ref(&self) -> SlotRef {
@@ -39,8 +161,8 @@ impl<'a> HostSlice<'a> {
     }
 
     pub closed spec fn well_formed(&self) -> bool {
-        self.slot@.well_formed() && self.slot@.loc.space.is_host() && self.slot@.sub_len == self.len
-            && self.ptr.addr() + self.len <= usize::MAX
+        self.raw.well_formed() && self.raw.device_spec().is_none() && self.slot@.well_formed()
+            && self.slot@.loc.space.is_host() && self.slot@.sub_len == self.raw.total_len()
     }
 
     pub fn len(&self) -> (result: usize)
@@ -49,7 +171,7 @@ impl<'a> HostSlice<'a> {
         ensures
             result == self.slot_ref().sub_len,
     {
-        self.len
+        self.raw.len()
     }
 
     pub fn sub_slice(&self, offset: usize, len: usize) -> (result: HostSlice<'a>)
@@ -62,11 +184,10 @@ impl<'a> HostSlice<'a> {
             result.address() == self.address() + offset,
             result.slot_ref() == self.slot_ref().sub_slice(offset as u64, len as u64),
     {
-        assert!(offset <= self.len && len <= self.len - offset);
-        let ptr = self.ptr.with_addr(self.ptr.addr() + offset);
+        assert!(offset <= self.raw.len() && len <= self.raw.len() - offset);
+        let raw = self.raw.sub_range(offset, len);
         HostSlice {
-            ptr,
-            len,
+            raw,
             slot: Ghost(self.slot@.sub_slice(offset as u64, len as u64)),
             instance: self.instance,
             borrow: PhantomData,
@@ -75,11 +196,9 @@ impl<'a> HostSlice<'a> {
 }
 
 /// A live allocation range vouched for by the driver that owns it.
-/// Borrowing the range ties views and registrations to the owner's lifetime.
+/// Delegates raw pointer storage and `Arc` keep-alive retention to `RawDmaHandle`.
 pub struct DmaAllocation {
-    ptr: *mut u8,
-    len: usize,
-    device: Option<DeviceId>,
+    raw: RawDmaHandle,
 }
 
 impl DmaAllocation {
@@ -88,36 +207,43 @@ impl DmaAllocation {
         ensures
             !Self::UNAVAILABLE.well_formed(),
     {
-        Self { ptr: core::ptr::null_mut(), len: 0, device: None }
+        Self { raw: RawDmaHandle::UNAVAILABLE }
     }
 
-    pub(crate) fn new(ptr: *mut u8, len: usize, device: Option<DeviceId>) -> (a: Self)
-        requires
-            ptr.addr() != 0,
-            ptr.addr() + len <= usize::MAX,
+    pub(crate) fn from_raw_handle(raw: RawDmaHandle) -> (a: Self)
         ensures
-            a.well_formed(),
-            a.address() == ptr.addr(),
-            a.total_len() == len,
-            a.device_spec() == device,
+            a.address() == raw.address(),
+            a.total_len() == raw.total_len(),
+            a.device_spec() == raw.device_spec(),
+            a.well_formed() == raw.well_formed(),
     {
-        Self { ptr, len, device }
+        Self { raw }
     }
 
     pub closed spec fn address(&self) -> usize {
-        self.ptr.addr()
+        self.raw.address()
     }
 
     pub closed spec fn total_len(&self) -> usize {
-        self.len
+        self.raw.total_len()
     }
 
     pub closed spec fn device_spec(&self) -> Option<DeviceId> {
-        self.device
+        self.raw.device_spec()
     }
 
     pub open spec fn well_formed(&self) -> bool {
         self.address() != 0 && self.address() + self.total_len() <= usize::MAX
+    }
+
+    pub fn handle(&self) -> (r: &RawDmaHandle)
+        ensures
+            r.address() == self.address(),
+            r.total_len() == self.total_len(),
+            r.device_spec() == self.device_spec(),
+            r.well_formed() == self.well_formed(),
+    {
+        &self.raw
     }
 
     pub fn raw_parts(&self) -> (r: (*mut u8, usize))
@@ -125,14 +251,33 @@ impl DmaAllocation {
             r.0.addr() == self.address(),
             r.1 == self.total_len(),
     {
-        (self.ptr, self.len)
+        self.raw.raw_parts()
     }
 
     pub fn device(&self) -> (r: Option<DeviceId>)
         ensures
             r == self.device_spec(),
     {
-        self.device
+        self.raw.device()
+    }
+
+    pub fn host_addr(&self) -> (r: Option<HostAddr>)
+        ensures
+            self.well_formed() && self.device_spec().is_none() ==> (r matches Some(a)
+                && a.addr_spec() == self.address()),
+    {
+        self.raw.host_addr()
+    }
+
+    pub fn device_addr(&self) -> (r: Option<DeviceAddr>)
+        ensures
+            r matches Some(a) ==> a.addr_spec() == self.address() as u64 && a.addr_spec() != 0,
+    {
+        self.raw.device_addr()
+    }
+
+    pub fn clone_keep_alive(&self) -> Option<DmaKeepAlive> {
+        self.raw.clone_keep_alive()
     }
 }
 
@@ -176,7 +321,7 @@ impl HostDmaSlice for HostSlice<'_> {
     }
 
     fn dma_raw_parts(&self) -> (r: (*mut u8, usize)) {
-        (self.ptr, self.len)
+        self.raw.raw_parts()
     }
 }
 
@@ -257,7 +402,8 @@ pub trait HostDmaSlab {
             s.instance_id() == self.slab_instance_id(),
     {
         let allocation = self.slab_allocation();
-        let (base, total_len) = allocation.raw_parts();
+        let handle = allocation.handle();
+        let total_len = handle.len();
         let count = self.slab_num_slots_exec();
         let len = self.slab_slot_len_exec();
         assert!(allocation.device().is_none() && idx < count);
@@ -267,10 +413,9 @@ pub trait HostDmaSlab {
         }
         let offset = idx.checked_mul(len).unwrap();
         assert!(offset <= total_len && len <= total_len - offset);
-        let ptr = base.with_addr(base.addr() + offset);
+        let raw = handle.sub_range(offset, len);
         HostSlice {
-            ptr,
-            len,
+            raw,
             slot: Ghost(
                 SlotRef::full(
                     SlotLoc {

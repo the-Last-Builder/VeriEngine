@@ -1,7 +1,112 @@
 //! Native resource coverage, RC ordering, successful copy behavior and CQ observation.
 use super::*;
-use std::cell::RefCell;
+use crate::context::DmaKeepAlive;
 use std::collections::VecDeque;
+use std::ffi::{c_char, c_int, c_void};
+use std::ptr;
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+const RTLD_LAZY: c_int = 1;
+const RTLD_LOCAL: c_int = 0;
+const GDR_FLUSH_TARGET_CURRENT_CTX: i32 = 0;
+const GDR_FLUSH_SCOPE_TO_OWNER: i32 = 100;
+
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+struct CudaFlushDriver {
+    cu_device_get: unsafe extern "C" fn(*mut i32, i32) -> i32,
+    cu_device_primary_ctx_retain: unsafe extern "C" fn(*mut *mut c_void, i32) -> i32,
+    cu_device_primary_ctx_release: unsafe extern "C" fn(i32) -> i32,
+    cu_ctx_push_current: unsafe extern "C" fn(*mut c_void) -> i32,
+    cu_ctx_pop_current: unsafe extern "C" fn(*mut *mut c_void) -> i32,
+    cu_flush_gdr_writes: Option<unsafe extern "C" fn(i32, i32) -> i32>,
+}
+
+// SAFETY: loaded CUDA driver function pointers are process-wide and thread-safe.
+unsafe impl Send for CudaFlushDriver {}
+// SAFETY: loaded CUDA driver function pointers are process-wide and thread-safe.
+unsafe impl Sync for CudaFlushDriver {}
+
+unsafe fn load_cuda_sym<T>(handle: *mut c_void, name: &[u8]) -> Option<T> {
+    // SAFETY: caller ensures `handle` is from `dlopen` and `name` is NUL-terminated.
+    let sym = unsafe { dlsym(handle, name.as_ptr().cast()) };
+    if sym.is_null() {
+        return None;
+    }
+    debug_assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<*mut c_void>());
+    // SAFETY: `T` is a C function pointer matching the dlsym address.
+    Some(unsafe { std::mem::transmute_copy(&sym) })
+}
+
+static CUDA_FLUSH_DRIVER: OnceLock<Result<CudaFlushDriver, i32>> = OnceLock::new();
+
+fn cuda_flush_driver() -> Result<&'static CudaFlushDriver, RdmaError> {
+    CUDA_FLUSH_DRIVER
+        .get_or_init(|| {
+            let candidates = [b"libcuda.so.1\0".as_slice(), b"libcuda.so\0".as_slice()];
+            let mut handle = ptr::null_mut();
+            for lib in candidates {
+                // SAFETY: `lib` is a static NUL-terminated C string.
+                handle = unsafe { dlopen(lib.as_ptr().cast(), RTLD_LAZY | RTLD_LOCAL) };
+                if !handle.is_null() {
+                    break;
+                }
+            }
+            if handle.is_null() {
+                return Err(95);
+            }
+            // SAFETY: all symbol names are NUL-terminated static byte literals.
+            unsafe {
+                let cu_init: unsafe extern "C" fn(u32) -> i32 =
+                    load_cuda_sym(handle, b"cuInit\0").ok_or(95)?;
+                if cu_init(0) != 0 {
+                    return Err(5);
+                }
+                Ok(CudaFlushDriver {
+                    cu_device_get: load_cuda_sym(handle, b"cuDeviceGet\0").ok_or(95)?,
+                    cu_device_primary_ctx_retain: load_cuda_sym(
+                        handle,
+                        b"cuDevicePrimaryCtxRetain\0",
+                    )
+                    .ok_or(95)?,
+                    cu_device_primary_ctx_release: load_cuda_sym(
+                        handle,
+                        b"cuDevicePrimaryCtxRelease_v2\0",
+                    )
+                    .or_else(|| load_cuda_sym(handle, b"cuDevicePrimaryCtxRelease\0"))
+                    .ok_or(95)?,
+                    cu_ctx_push_current: load_cuda_sym(handle, b"cuCtxPushCurrent_v2\0")
+                        .ok_or(95)?,
+                    cu_ctx_pop_current: load_cuda_sym(handle, b"cuCtxPopCurrent_v2\0").ok_or(95)?,
+                    cu_flush_gdr_writes: load_cuda_sym(handle, b"cuFlushGPUDirectRDMAWrites\0"),
+                })
+            }
+        })
+        .as_ref()
+        .map_err(|code| RdmaError(*code))
+}
+
+struct PrimaryCtxPushGuard {
+    drv: &'static CudaFlushDriver,
+    cu_dev: i32,
+    pushed: bool,
+}
+
+impl Drop for PrimaryCtxPushGuard {
+    fn drop(&mut self) {
+        if self.pushed {
+            let mut popped = ptr::null_mut();
+            // SAFETY: balances the preceding `cuCtxPushCurrent_v2`.
+            let _ = unsafe { (self.drv.cu_ctx_pop_current)(&mut popped) };
+        }
+        // SAFETY: balances the preceding `cuDevicePrimaryCtxRetain`.
+        let _ = unsafe { (self.drv.cu_device_primary_ctx_release)(self.cu_dev) };
+    }
+}
 
 #[cfg_attr(not(verus_only), link(name = "ibverbs"))]
 unsafe extern "C" {
@@ -227,15 +332,10 @@ fn encode_sges(
     Ok(())
 }
 
-fn disarm_rdma_ptr(slot: &mut *mut u8) -> *mut u8 {
-    let raw = *slot;
-    *slot = std::ptr::null_mut();
-    raw
-}
-
-fn drop_rdma_ptr(slot: &mut *mut u8, destroy: unsafe extern "C" fn(*mut u8) -> i32) {
-    let raw = disarm_rdma_ptr(slot);
+fn destroy_atomic_ptr(slot: &AtomicPtr<u8>, destroy: unsafe extern "C" fn(*mut u8) -> i32) {
+    let raw = slot.swap(ptr::null_mut(), Ordering::AcqRel);
     if !raw.is_null() {
+        // SAFETY: `raw` is non-null, owned exclusively by this guard, and has not been destroyed.
         let _ = unsafe { destroy(raw) };
     }
 }
@@ -265,195 +365,337 @@ fn bind_descriptor(q: &QueuePair, req: &BindBatchRequest) -> Result<BindDesc, Rd
     })
 }
 
+struct RawDeviceCtxInner {
+    raw: AtomicPtr<u8>,
+}
+
+// SAFETY: ibverbs device context handles are thread-safe to retain and close across threads.
+unsafe impl Send for RawDeviceCtxInner {}
+// SAFETY: ibverbs device context handles are thread-safe for concurrent child operations.
+unsafe impl Sync for RawDeviceCtxInner {}
+
+impl Drop for RawDeviceCtxInner {
+    fn drop(&mut self) {
+        destroy_atomic_ptr(&self.raw, ibv_close_device);
+    }
+}
+
+struct RawPdInner {
+    raw: AtomicPtr<u8>,
+    _ctx: RawDeviceCtxGuard,
+}
+
+// SAFETY: ibverbs PD handles are thread-safe to retain, share across MRs/MWs/QPs, and deallocate.
+unsafe impl Send for RawPdInner {}
+// SAFETY: ibverbs PD handles are thread-safe for concurrent resource registration and lookup.
+unsafe impl Sync for RawPdInner {}
+
+impl Drop for RawPdInner {
+    fn drop(&mut self) {
+        destroy_atomic_ptr(&self.raw, ibv_dealloc_pd);
+    }
+}
+
+struct RawCqInner {
+    raw: AtomicPtr<u8>,
+    failures: Mutex<VecDeque<(u64, i32)>>,
+    _ctx: RawDeviceCtxGuard,
+}
+
+// SAFETY: ibverbs CQ handles are thread-safe, and pending local failures are guarded by `Mutex`.
+unsafe impl Send for RawCqInner {}
+// SAFETY: ibverbs CQ handles and mutex-protected failure queue are safe to share across threads.
+unsafe impl Sync for RawCqInner {}
+
+impl Drop for RawCqInner {
+    fn drop(&mut self) {
+        destroy_atomic_ptr(&self.raw, vc_destroy_cq);
+    }
+}
+
+struct RawQpInner {
+    raw: AtomicPtr<u8>,
+    _pd: RawPdGuard,
+    _cq: RawCqGuard,
+}
+
+// SAFETY: ibverbs QP handles are thread-safe and retain owning PD and CQ guards until drop.
+unsafe impl Send for RawQpInner {}
+// SAFETY: ibverbs QP handles are thread-safe and retain owning PD and CQ guards until drop.
+unsafe impl Sync for RawQpInner {}
+
+impl Drop for RawQpInner {
+    fn drop(&mut self) {
+        destroy_atomic_ptr(&self.raw, ibv_destroy_qp);
+    }
+}
+
+struct RawMrInner {
+    raw: AtomicPtr<u8>,
+    _pd: RawPdGuard,
+    _backing: Option<DmaKeepAlive>,
+}
+
+// SAFETY: ibverbs MR handles are thread-safe and keep PD and backing memory alive until after `ibv_dereg_mr`.
+unsafe impl Send for RawMrInner {}
+// SAFETY: ibverbs MR handles are thread-safe and keep PD and backing memory alive until after `ibv_dereg_mr`.
+unsafe impl Sync for RawMrInner {}
+
+impl Drop for RawMrInner {
+    fn drop(&mut self) {
+        // Deregister before `_pd` and `_backing` fields are dropped.
+        destroy_atomic_ptr(&self.raw, ibv_dereg_mr);
+    }
+}
+
+struct RawMwInner {
+    raw: AtomicPtr<u8>,
+    _pd: RawPdGuard,
+}
+
+// SAFETY: ibverbs MW handles are thread-safe and retain owning PD until after `ibv_dealloc_mw`.
+unsafe impl Send for RawMwInner {}
+// SAFETY: ibverbs MW handles are thread-safe and retain owning PD until after `ibv_dealloc_mw`.
+unsafe impl Sync for RawMwInner {}
+
+impl Drop for RawMwInner {
+    fn drop(&mut self) {
+        destroy_atomic_ptr(&self.raw, vc_dealloc_window);
+    }
+}
+
 verus! {
 
 #[verifier::external_body]
-pub(super) struct RawDeviceCtxGuard(*mut u8);
+pub(super) struct RawDeviceCtxGuard(Arc<RawDeviceCtxInner>);
+
+impl Clone for RawDeviceCtxGuard {
+    #[verifier::external_body]
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
 
 impl RawDeviceCtxGuard {
     #[verifier::external_body]
     pub(super) fn new(raw: *mut u8) -> Self {
-        Self(raw)
+        Self(Arc::new(RawDeviceCtxInner { raw: AtomicPtr::new(raw) }))
     }
 
     #[verifier::external_body]
     pub(super) fn as_ptr(&self) -> *mut u8 {
-        self.0
+        self.0.raw.load(Ordering::Acquire)
     }
 
     #[verifier::external_body]
-    pub(super) fn into_raw(mut self) -> *mut u8 {
-        let raw = disarm_rdma_ptr(&mut self.0);
-        std::mem::forget(self);
-        raw
+    pub(super) fn clone_guard(&self) -> Self {
+        Self(Arc::clone(&self.0))
     }
-}
 
-impl Drop for RawDeviceCtxGuard {
     #[verifier::external_body]
-    fn drop(&mut self)
-        opens_invariants none
-        no_unwind
-    {
-        drop_rdma_ptr(&mut self.0, ibv_close_device);
+    pub(super) fn close(self) -> Result<(), RdmaError> {
+        let inner = Arc::try_unwrap(self.0).map_err(|_| RdmaError(16))?;
+        let raw = inner.raw.load(Ordering::Acquire);
+        if !raw.is_null() {
+            // SAFETY: `raw` is the sole remaining reference to an open ibverbs context.
+            status(unsafe { ibv_close_device(raw) })?;
+            inner.raw.store(ptr::null_mut(), Ordering::Release);
+        }
+        Ok(())
     }
 }
 
 #[verifier::external_body]
-pub(super) struct RawPdGuard(*mut u8);
+pub(super) struct RawPdGuard(Arc<RawPdInner>);
+
+impl Clone for RawPdGuard {
+    #[verifier::external_body]
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
 
 impl RawPdGuard {
     #[verifier::external_body]
-    pub(super) fn new(raw: *mut u8) -> Self {
-        Self(raw)
+    pub(super) fn new(raw: *mut u8, ctx: RawDeviceCtxGuard) -> Self {
+        Self(Arc::new(RawPdInner { raw: AtomicPtr::new(raw), _ctx: ctx }))
     }
 
     #[verifier::external_body]
     pub(super) fn as_ptr(&self) -> *mut u8 {
-        self.0
+        self.0.raw.load(Ordering::Acquire)
     }
 
     #[verifier::external_body]
-    pub(super) fn into_raw(mut self) -> *mut u8 {
-        let raw = disarm_rdma_ptr(&mut self.0);
-        std::mem::forget(self);
-        raw
+    pub(super) fn clone_guard(&self) -> Self {
+        Self(Arc::clone(&self.0))
     }
-}
 
-impl Drop for RawPdGuard {
     #[verifier::external_body]
-    fn drop(&mut self)
-        opens_invariants none
-        no_unwind
-    {
-        drop_rdma_ptr(&mut self.0, ibv_dealloc_pd);
+    pub(super) fn destroy(self) -> Result<(), RdmaError> {
+        let inner = Arc::try_unwrap(self.0).map_err(|_| RdmaError(16))?;
+        let raw = inner.raw.load(Ordering::Acquire);
+        if !raw.is_null() {
+            // SAFETY: `raw` is the sole remaining reference to this ibverbs PD.
+            status(unsafe { ibv_dealloc_pd(raw) })?;
+            inner.raw.store(ptr::null_mut(), Ordering::Release);
+        }
+        Ok(())
     }
 }
 
 #[verifier::external_body]
-pub(super) struct RawCqGuard(*mut u8, RefCell<VecDeque<(u64, i32)>>);
+pub(super) struct RawCqGuard(Arc<RawCqInner>);
+
+impl Clone for RawCqGuard {
+    #[verifier::external_body]
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
 
 impl RawCqGuard {
     #[verifier::external_body]
-    pub(super) fn new(raw: *mut u8) -> Self {
-        Self(raw, RefCell::new(VecDeque::new()))
+    pub(super) fn new(raw: *mut u8, ctx: RawDeviceCtxGuard) -> Self {
+        Self(
+            Arc::new(
+                RawCqInner {
+                    raw: AtomicPtr::new(raw),
+                    failures: Mutex::new(VecDeque::new()),
+                    _ctx: ctx,
+                },
+            ),
+        )
     }
 
     #[verifier::external_body]
     pub(super) fn as_ptr(&self) -> *mut u8 {
-        self.0
+        self.0.raw.load(Ordering::Acquire)
     }
 
     #[verifier::external_body]
-    pub(super) fn into_raw(mut self) -> *mut u8 {
-        disarm_rdma_ptr(&mut self.0)
+    pub(super) fn clone_guard(&self) -> Self {
+        Self(Arc::clone(&self.0))
     }
-}
 
-impl Drop for RawCqGuard {
     #[verifier::external_body]
-    fn drop(&mut self)
-        opens_invariants none
-        no_unwind
-    {
-        drop_rdma_ptr(&mut self.0, vc_destroy_cq);
+    fn push_failures(&self, requests: &[BindBatchRequest], posted: usize, status: i32) {
+        let mut failures = self.0.failures.lock().unwrap_or_else(|e| e.into_inner());
+        failures.reserve(requests.len().saturating_sub(posted));
+        failures.extend(
+            requests[posted..].iter().map(|req| (req.prepared.wr_id, -status.saturating_abs())),
+        );
+    }
+
+    #[verifier::external_body]
+    fn drain_failures(&self, max_entries: usize) -> Result<Vec<(u64, i32)>, RdmaError> {
+        let mut failures = self.0.failures.lock().unwrap_or_else(|e| e.into_inner());
+        if failures.is_empty() {
+            return Ok(Vec::new());
+        }
+        let n = max_entries.min(failures.len());
+        let mut out = Vec::new();
+        out.try_reserve_exact(n).map_err(|_| RdmaError(12))?;
+        out.extend(failures.drain(..n));
+        Ok(out)
+    }
+
+    #[verifier::external_body]
+    fn pop_failure(&self) -> Option<(u64, i32)> {
+        self.0.failures.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+    }
+
+    #[verifier::external_body]
+    pub(super) fn destroy(self) -> Result<(), RdmaError> {
+        let inner = Arc::try_unwrap(self.0).map_err(|_| RdmaError(16))?;
+        let raw = inner.raw.load(Ordering::Acquire);
+        if !raw.is_null() {
+            // SAFETY: `raw` is the sole remaining reference to this CQ.
+            status(unsafe { vc_destroy_cq(raw) })?;
+            inner.raw.store(ptr::null_mut(), Ordering::Release);
+        }
+        Ok(())
     }
 }
 
 #[verifier::external_body]
-pub(super) struct RawQpGuard(*mut u8);
+pub(super) struct RawQpGuard(Arc<RawQpInner>);
 
 impl RawQpGuard {
     #[verifier::external_body]
-    pub(super) fn new(raw: *mut u8) -> Self {
-        Self(raw)
+    pub(super) fn new(raw: *mut u8, pd: RawPdGuard, cq: RawCqGuard) -> Self {
+        Self(Arc::new(RawQpInner { raw: AtomicPtr::new(raw), _pd: pd, _cq: cq }))
     }
 
     #[verifier::external_body]
     pub(super) fn as_ptr(&self) -> *mut u8 {
-        self.0
+        self.0.raw.load(Ordering::Acquire)
     }
 
     #[verifier::external_body]
-    pub(super) fn into_raw(mut self) -> *mut u8 {
-        let raw = disarm_rdma_ptr(&mut self.0);
-        std::mem::forget(self);
-        raw
+    pub(super) fn clone_guard(&self) -> Self {
+        Self(Arc::clone(&self.0))
     }
-}
 
-impl Drop for RawQpGuard {
     #[verifier::external_body]
-    fn drop(&mut self)
-        opens_invariants none
-        no_unwind
-    {
-        drop_rdma_ptr(&mut self.0, ibv_destroy_qp);
+    pub(super) fn destroy(&self) -> Result<(), RdmaError> {
+        let raw = self.0.raw.load(Ordering::Acquire);
+        if !raw.is_null() {
+            // SAFETY: `raw` is a live QP handle owned by this guard.
+            status(unsafe { ibv_destroy_qp(raw) })?;
+            self.0.raw.store(ptr::null_mut(), Ordering::Release);
+        }
+        Ok(())
     }
 }
 
 #[verifier::external_body]
-pub(super) struct RawMrGuard(*mut u8);
+pub(super) struct RawMrGuard(Arc<RawMrInner>);
 
 impl RawMrGuard {
     #[verifier::external_body]
-    pub(super) fn new(raw: *mut u8) -> Self {
-        Self(raw)
+    pub(super) fn new(raw: *mut u8, pd: RawPdGuard, backing: Option<DmaKeepAlive>) -> Self {
+        Self(Arc::new(RawMrInner { raw: AtomicPtr::new(raw), _pd: pd, _backing: backing }))
     }
 
     #[verifier::external_body]
     pub(super) fn as_ptr(&self) -> *mut u8 {
-        self.0
+        self.0.raw.load(Ordering::Acquire)
     }
 
     #[verifier::external_body]
-    pub(super) fn into_raw(mut self) -> *mut u8 {
-        let raw = disarm_rdma_ptr(&mut self.0);
-        std::mem::forget(self);
-        raw
+    pub(super) fn clone_guard(&self) -> Self {
+        Self(Arc::clone(&self.0))
     }
-}
 
-impl Drop for RawMrGuard {
     #[verifier::external_body]
-    fn drop(&mut self)
-        opens_invariants none
-        no_unwind
-    {
-        drop_rdma_ptr(&mut self.0, ibv_dereg_mr);
+    pub(super) fn disarm(&self) {
+        self.0.raw.store(ptr::null_mut(), Ordering::Release);
     }
 }
 
 #[verifier::external_body]
-pub(super) struct RawMwGuard(*mut u8);
+pub(super) struct RawMwGuard(Arc<RawMwInner>);
 
 impl RawMwGuard {
     #[verifier::external_body]
-    pub(super) fn new(raw: *mut u8) -> Self {
-        Self(raw)
+    pub(super) fn new(raw: *mut u8, pd: RawPdGuard) -> Self {
+        Self(Arc::new(RawMwInner { raw: AtomicPtr::new(raw), _pd: pd }))
     }
 
     #[verifier::external_body]
     pub(super) fn as_ptr(&self) -> *mut u8 {
-        self.0
+        self.0.raw.load(Ordering::Acquire)
     }
 
     #[verifier::external_body]
-    pub(super) fn into_raw(mut self) -> *mut u8 {
-        let raw = disarm_rdma_ptr(&mut self.0);
-        std::mem::forget(self);
-        raw
+    pub(super) fn clone_guard(&self) -> Self {
+        Self(Arc::clone(&self.0))
     }
-}
 
-impl Drop for RawMwGuard {
     #[verifier::external_body]
-    fn drop(&mut self)
-        opens_invariants none
-        no_unwind
-    {
-        drop_rdma_ptr(&mut self.0, vc_dealloc_window);
+    pub(super) fn disarm(&self) {
+        self.0.raw.store(ptr::null_mut(), Ordering::Release);
     }
 }
 
@@ -555,15 +797,51 @@ pub(super) fn port(ctx: *mut u8, p: u8, index: u8) -> Result<(u16, u8, bool, [u8
 }
 
 #[verifier::external_body]
-pub(super) fn register(pd: *mut u8, ptr: *mut u8, len: usize, flags: AccessFlags) -> Result<
-    (RawMrGuard, u32),
-    RdmaError,
-> {
+pub(super) fn raw_flush_gdr_writes(device: i32) -> Result<(), RdmaError> {
+    if device < 0 {
+        return Err(RdmaError(22));
+    }
+    let drv = cuda_flush_driver()?;
+    let mut cu_dev = 0i32;
+    // SAFETY: `cu_dev` is valid out-pointer and `drv.cu_device_get` was loaded from libcuda.
+    if unsafe { (drv.cu_device_get)(&mut cu_dev, device) } != 0 {
+        return Err(RdmaError(22));
+    }
+    let mut ctx = ptr::null_mut();
+    // SAFETY: `cu_dev` is a valid CUDA device handle.
+    if unsafe { (drv.cu_device_primary_ctx_retain)(&mut ctx, cu_dev) } != 0 {
+        return Err(RdmaError(5));
+    }
+    let mut guard = PrimaryCtxPushGuard { drv, cu_dev, pushed: false };
+    // SAFETY: `ctx` is a retained primary context for `cu_dev`.
+    if unsafe { (drv.cu_ctx_push_current)(ctx) } != 0 {
+        return Err(RdmaError(5));
+    }
+    guard.pushed = true;
+    let Some(flush_fn) = drv.cu_flush_gdr_writes else {
+        return Err(RdmaError(95));
+    };
+    // SAFETY: `flush_fn` operates on the pushed CUDA primary context.
+    if unsafe { flush_fn(GDR_FLUSH_TARGET_CURRENT_CTX, GDR_FLUSH_SCOPE_TO_OWNER) } != 0 {
+        return Err(RdmaError(95));
+    }
+    Ok(())
+}
+
+#[verifier::external_body]
+pub(super) fn register(
+    pd: &RawPdGuard,
+    ptr: *mut u8,
+    len: usize,
+    flags: AccessFlags,
+    backing: Option<DmaKeepAlive>,
+) -> Result<(RawMrGuard, u32), RdmaError> {
     let mr = checked(
-        unsafe { vc_register(pd, ptr, len, flags.local_write as i32, flags.mw_bind as i32) },
-    )?;
+    // SAFETY: `pd` is live and `ptr..ptr+len` stays alive via `backing` until after deregistration.
+    unsafe { vc_register(pd.as_ptr(), ptr, len, flags.local_write as i32, flags.mw_bind as i32) })?;
+    // SAFETY: `mr` is a valid newly registered `ibv_mr`.
     let lkey = unsafe { vc_lkey(mr) };
-    Ok((RawMrGuard::new(mr), lkey))
+    Ok((RawMrGuard::new(mr, pd.clone(), backing), lkey))
 }
 
 #[verifier::external_body]
@@ -582,7 +860,14 @@ pub(super) fn raw_deregister_memory(m: &MemoryRegion) -> (r: Result<
             identity_effect_slab()
         }),
 {
-    status(unsafe { ibv_dereg_mr(m.raw.as_ptr()) })?;
+    let raw = m.raw.as_ptr();
+    if raw.is_null() {
+        return Err(RdmaError(22));
+    }
+    // SAFETY: `raw` is a live `ibv_mr` pointer; `m` still retains `_backing` and `_pd`.
+
+    status(unsafe { ibv_dereg_mr(raw) })?;
+    m.raw.disarm();
     Ok(
         unsafe {
             CompletedAccess::from_completed_access(
@@ -600,25 +885,34 @@ pub(super) fn raw_deregister_memory(m: &MemoryRegion) -> (r: Result<
 }
 
 #[verifier::external_body]
-pub(super) fn alloc_window(pd: *mut u8) -> Result<(RawMwGuard, u32), RdmaError> {
-    let mw = checked(unsafe { vc_alloc_window(pd) })?;
+pub(super) fn alloc_window(pd: &RawPdGuard) -> Result<(RawMwGuard, u32), RdmaError> {
+    // SAFETY: `pd` is a live protection domain handle.
+    let mw = checked(unsafe { vc_alloc_window(pd.as_ptr()) })?;
+    // SAFETY: `mw` is a valid newly allocated `ibv_mw`.
     let rkey = unsafe { vc_rkey(mw) };
-    Ok((RawMwGuard::new(mw), rkey))
+    Ok((RawMwGuard::new(mw, pd.clone()), rkey))
 }
 
 #[verifier::external_body]
-pub(super) fn create_cq(ctx: *mut u8, depth: i32) -> Result<RawCqGuard, RdmaError> {
-    checked(unsafe { vc_create_cq(ctx, depth) }).map(RawCqGuard::new)
+pub(super) fn create_cq(ctx: &RawDeviceCtxGuard, depth: i32) -> Result<RawCqGuard, RdmaError> {
+    // SAFETY: `ctx` is a live ibverbs device context.
+    checked(unsafe { vc_create_cq(ctx.as_ptr(), depth) }).map(
+        |raw| RawCqGuard::new(raw, ctx.clone()),
+    )
 }
 
 #[verifier::external_body]
-pub(super) fn create_qp(pd: *mut u8, cq: *mut u8, config: QueuePairConfig) -> Result<
+pub(super) fn create_qp(pd: &RawPdGuard, cq: &RawCqGuard, config: QueuePairConfig) -> Result<
     (RawQpGuard, u32),
     RdmaError,
 > {
-    let qp = checked(unsafe { vc_create_qp(pd, cq, config.send_depth, config.max_send_sge) })?;
+    // SAFETY: `pd` and `cq` are live handles on the same device context.
+    let qp = checked(
+        unsafe { vc_create_qp(pd.as_ptr(), cq.as_ptr(), config.send_depth, config.max_send_sge) },
+    )?;
+    // SAFETY: `qp` is a valid newly created `ibv_qp`.
     let qpn = unsafe { vc_qpn(qp) };
-    Ok((RawQpGuard::new(qp), qpn))
+    Ok((RawQpGuard::new(qp, pd.clone(), cq.clone()), qpn))
 }
 
 #[verifier::external_body]
@@ -709,8 +1003,6 @@ pub(super) fn bind_batch(
         out.1.is_none() ==> out.0 == requests.len(),
 {
     let mut posted = 0;
-    let mut failures = cq.raw.1.borrow_mut();
-    failures.reserve(requests.len());
     let mut scratch = Scratch::<BindDesc, 32>::new();
     let status = match scratch.buffer(requests.len()) {
         Ok(descs) => {
@@ -725,6 +1017,7 @@ pub(super) fn bind_batch(
                 }
             }
             if valid {
+                // SAFETY: all descriptors were validated above and `q` is a live QP.
                 unsafe {
                     vc_bind_batch(
                         q.connection.raw.as_ptr(),
@@ -739,9 +1032,7 @@ pub(super) fn bind_batch(
         },
         Err(e) => e.0,
     };
-    failures.extend(
-        requests[posted..].iter().map(|req| (req.prepared.wr_id, -status.saturating_abs())),
-    );
+    cq.raw.push_failures(requests, posted, status);
     (
         posted,
         if status == 0 {
@@ -1104,13 +1395,12 @@ pub(super) fn poll_batch(cq: &CompletionQueue, max_entries: usize) -> (r: Result
         return Ok(Vec::new());
     }
     {
-        let mut failures = cq.raw.1.borrow_mut();
-        if !failures.is_empty() {
-            let n = max_entries.min(failures.len());
+        let drained = cq.raw.drain_failures(max_entries)?;
+        if !drained.is_empty() {
             let mut result = Vec::new();
-            result.try_reserve_exact(n).map_err(|_| RdmaError(12))?;
+            result.try_reserve_exact(drained.len()).map_err(|_| RdmaError(12))?;
             result.extend(
-                failures.drain(..n).map(
+                drained.into_iter().map(
                     |(id, status)| (id, status, WorkKind::BindWindow, cqe_evidence(cq, id, status)),
                 ),
             );
@@ -1154,7 +1444,7 @@ pub(super) fn poll(cq: &CompletionQueue) -> (r: Result<
             status,
         ),
 {
-    if let Some((id, status)) = cq.raw.1.borrow_mut().pop_front() {
+    if let Some((id, status)) = cq.raw.pop_failure() {
         return Ok(Some((id, status, WorkKind::BindWindow, cqe_evidence(cq, id, status))));
     }
     let mut wc = RawCompletion::default();
@@ -1166,28 +1456,29 @@ pub(super) fn poll(cq: &CompletionQueue) -> (r: Result<
 }
 
 #[verifier::external_body]
-pub(super) fn close(p: *mut u8) -> Result<(), RdmaError> {
-    status(unsafe { ibv_close_device(p) })
+pub(super) fn close(ctx: RawDeviceCtxGuard) -> Result<(), RdmaError> {
+    ctx.close()
 }
 
 #[verifier::external_body]
-pub(super) fn alloc_pd(p: *mut u8) -> Result<RawPdGuard, RdmaError> {
-    checked(unsafe { ibv_alloc_pd(p) }).map(RawPdGuard::new)
+pub(super) fn alloc_pd(ctx: &RawDeviceCtxGuard) -> Result<RawPdGuard, RdmaError> {
+    // SAFETY: `ctx` is a live ibverbs device context.
+    checked(unsafe { ibv_alloc_pd(ctx.as_ptr()) }).map(|raw| RawPdGuard::new(raw, ctx.clone()))
 }
 
 #[verifier::external_body]
-pub(super) fn dealloc_pd(p: *mut u8) -> Result<(), RdmaError> {
-    status(unsafe { ibv_dealloc_pd(p) })
+pub(super) fn dealloc_pd(pd: RawPdGuard) -> Result<(), RdmaError> {
+    pd.destroy()
 }
 
 #[verifier::external_body]
-pub(super) fn destroy_qp(p: *mut u8) -> Result<(), RdmaError> {
-    status(unsafe { ibv_destroy_qp(p) })
+pub(super) fn destroy_qp(qp: &RawQpGuard) -> Result<(), RdmaError> {
+    qp.destroy()
 }
 
 #[verifier::external_body]
-pub(super) fn destroy_cq(p: *mut u8) -> Result<(), RdmaError> {
-    status(unsafe { vc_destroy_cq(p) })
+pub(super) fn destroy_cq(cq: RawCqGuard) -> Result<(), RdmaError> {
+    cq.destroy()
 }
 
 /// Release a window after local invalidation or reset of its owning QP.
@@ -1206,7 +1497,7 @@ pub(super) fn dealloc_fenced_window(window: &MemoryWindow) -> (r: Result<
             window.state().binding().share->Some_0,
         ),
 {
-    dealloc_window(window.raw.as_ptr())?;
+    dealloc_window(&window.raw)?;
     let ghost binding = window.state().binding();
     Ok(
         unsafe {
@@ -1220,8 +1511,14 @@ pub(super) fn dealloc_fenced_window(window: &MemoryWindow) -> (r: Result<
 }
 
 #[verifier::external_body]
-pub(super) fn dealloc_window(p: *mut u8) -> Result<(), RdmaError> {
-    status(unsafe { vc_dealloc_window(p) })
+pub(super) fn dealloc_window(mw: &RawMwGuard) -> Result<(), RdmaError> {
+    let raw = mw.as_ptr();
+    if !raw.is_null() {
+        // SAFETY: `raw` is a live `ibv_mw` pointer owned by `mw`.
+        status(unsafe { vc_dealloc_window(raw) })?;
+        mw.disarm();
+    }
+    Ok(())
 }
 
 #[verifier::external_body]

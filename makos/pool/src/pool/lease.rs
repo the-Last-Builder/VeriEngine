@@ -6,25 +6,25 @@ use std::fmt;
 use std::sync::Arc;
 
 use vericache::{
-    ComputeStreamId, ComputeSyncToken, EventFence, ObjectKey, PageLease, PageLedger, ReservedPage,
+    BlockRef, BlockState, EventFence, MutBlock, ObjectKey, StreamId, SyncToken, VeriCache,
 };
 
 use crate::keys::PrefixHasher;
 
-use super::slot::OwnedSlot;
 use super::types::PoolError;
 
 // ============================================================================
-// Immutable Prefix Chain Nodes Backed by VeriCache PageLease
+// Immutable Prefix Chain Nodes Backed by VeriCache BlockRef
 // ============================================================================
 
-/// Immutable, reference-counted prefix-chain node backed directly by a [`vericache::PageLease`].
+/// Immutable, reference-counted prefix-chain node backed directly by a [`vericache::BlockRef`].
 ///
 /// Once constructed, the underlying physical page is permanently read-only (either `Sealing`
-/// in flight on a compute stream or `Published` in the `VeriCache` catalog). Dropping the final
-/// [`Arc<PageNode>`] releases its `PageLease` through a pure-host queue with zero CUDA calls.
+/// in flight on a compute/transfer stream or `Published` in the `VeriCache` catalog). Dropping
+/// the final [`Arc<PageNode>`] releases its `BlockRef` through a pure-host queue with zero CUDA
+/// calls.
 pub struct PageNode {
-    pub(super) lease: PageLease,
+    pub(super) block: BlockRef,
     pub(super) tokens: Box<[u32]>,
     pub(super) depth: usize,
     pub(super) parent: Option<Arc<PageNode>>,
@@ -33,8 +33,8 @@ pub struct PageNode {
 impl fmt::Debug for PageNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PageNode")
-            .field("page_id", &self.lease.page_id())
-            .field("state", &self.lease.state())
+            .field("page_id", &self.block.slot_index())
+            .field("state", &self.block.state())
             .field("depth", &self.depth)
             .finish()
     }
@@ -42,48 +42,48 @@ impl fmt::Debug for PageNode {
 
 impl PageNode {
     pub(super) fn new(
-        lease: PageLease,
+        block: BlockRef,
         tokens: Vec<u32>,
         parent: Option<Arc<PageNode>>,
     ) -> Arc<Self> {
         let depth = parent.as_ref().map_or(1, |p| p.depth.saturating_add(1));
         Arc::new(Self {
-            lease,
+            block,
             tokens: tokens.into_boxed_slice(),
             depth,
             parent,
         })
     }
 
-    /// Physical page identifier (`0..total_pages`) owned by this node's [`PageLease`].
+    /// Physical page identifier (`0..total_pages`) owned by this node's [`BlockRef`].
     pub fn page_id(&self) -> u32 {
-        self.lease.page_id()
+        self.block.slot_index()
     }
 
-    /// Content-addressed [`ObjectKey`] under which this page was sealed.
+    /// Content-addressed [`ObjectKey`] under which this page was frozen.
     pub fn key(&self) -> ObjectKey {
-        self.lease.key()
+        self.block.key()
     }
 
-    /// Underlying [`vericache::PageLease`] pinning this page in `VeriCache`.
-    pub fn lease(&self) -> &PageLease {
-        &self.lease
+    /// Underlying [`vericache::BlockRef`] pinning this page in `VeriCache`.
+    pub fn block(&self) -> &BlockRef {
+        &self.block
     }
 
     /// Returns `true` when the page write has retired and entered the `VeriCache` catalog.
     pub fn is_published(&self) -> bool {
-        self.lease.is_published()
+        self.block.is_published()
     }
 
     /// Returns `true` while the asynchronous write into this page is still in flight.
     pub fn is_sealing(&self) -> bool {
-        self.lease.is_sealing()
+        self.block.state() == BlockState::Sealing
     }
 
     /// Lifetime-pinned [`EventFence`] guarding reads from this page while `Sealing`,
     /// or `None` once `Published` (or on CPU-only runtimes).
-    pub fn writer_fence(&self) -> Option<EventFence> {
-        self.lease.writer_fence()
+    pub fn ready_fence(&self) -> Option<EventFence> {
+        self.block.ready_fence()
     }
 
     /// Exact tokens captured by this page (`tokens_per_page` for full pages, `1..tpp` for partial).
@@ -112,6 +112,16 @@ impl PageNode {
         }
         pages.reverse();
         pages
+    }
+
+    /// Records a compute-stream read watermark on every pinned block in this chain.
+    pub(super) fn record_chain_reads(&self, cache: &mut VeriCache, sync: SyncToken) {
+        cache.record_read(&self.block, sync);
+        let mut cur = self.parent.as_ref();
+        while let Some(node) = cur {
+            cache.record_read(&node.block, sync);
+            cur = node.parent.as_ref();
+        }
     }
 
     /// Collects all nodes from root through this node and computes the exact [`PrefixHasher`].
@@ -182,7 +192,7 @@ impl Drop for PageNode {
 }
 
 // ============================================================================
-// Checkpoint, Lease, and HydrateResult
+// Checkpoint and Lease
 // ============================================================================
 
 /// Immutable frozen prefix snapshot shareable across concurrent requests and prefix caches.
@@ -193,8 +203,7 @@ pub struct Checkpoint {
     pub(super) tokens_per_page: u32,
     pub(super) token_len: usize,
     pub(super) chain: Option<Arc<PageNode>>,
-    pub(super) slot: Option<Arc<OwnedSlot>>,
-    pub(super) slot_fence: Option<EventFence>,
+    pub(super) slot: Option<BlockRef>,
     pub(super) sealed_hasher: PrefixHasher,
     pub(super) partial_tail_tokens: Vec<u32>,
 }
@@ -215,17 +224,14 @@ impl Checkpoint {
         self.chain.as_ref().map_or(0, |n| n.depth())
     }
 
-    /// Returns `true` iff every [`PageNode`] in this checkpoint has retired its write fence and
-    /// entered the `VeriCache` catalog (`PageState::Published`).
+    /// Returns `true` iff every [`PageNode`] and optional per-sequence [`BlockRef`] in this
+    /// checkpoint has retired its write fence and entered the `VeriCache` catalog (`Published`).
     ///
     /// Cross-node P/D handoff MUST wait until `is_published()` returns `true`. Local sharing via
     /// `PrefixIndex` / `Pool::lease_from` is safe while `Sealing`.
     pub fn is_published(&self) -> bool {
         self.chain.as_ref().is_none_or(|node| node.all_published())
-            && self
-                .slot_fence
-                .as_ref()
-                .is_none_or(EventFence::is_completed)
+            && self.slot.as_ref().is_none_or(BlockRef::is_published)
     }
 
     /// Whether this checkpoint includes a per-sequence recurrent state slot.
@@ -233,17 +239,19 @@ impl Checkpoint {
         self.slot.is_some()
     }
 
-    /// Physical slot ID if this checkpoint pins a per-sequence state slot.
+    /// Physical slot ID (`1..total_slots`) if this checkpoint pins a per-sequence state slot.
     pub fn slot_id(&self) -> Option<u32> {
-        self.slot.as_ref().map(|s| s.slot_id())
+        self.slot.as_ref().map(BlockRef::slot_index)
+    }
+
+    /// Underlying [`vericache::BlockRef`] pinning the per-sequence state slot, if any.
+    pub fn slot_block(&self) -> Option<&BlockRef> {
+        self.slot.as_ref()
     }
 
     /// Write completion fence guarding this checkpoint's per-sequence state slot, if still active.
     pub fn slot_fence(&self) -> Option<EventFence> {
-        self.slot_fence
-            .as_ref()
-            .filter(|f| !f.is_completed())
-            .cloned()
+        self.slot.as_ref().and_then(BlockRef::ready_fence)
     }
 
     /// Tail node of the frozen page chain, if `token_len > 0`.
@@ -259,12 +267,12 @@ impl Checkpoint {
     }
 
     /// Records a compute-stream read watermark across all pinned pages and slot in this checkpoint.
-    pub fn record_read(&self, ledger: &mut dyn PageLedger, sync: ComputeSyncToken) {
-        for pid in self.page_ids() {
-            ledger.record_page_read(pid, sync);
+    pub fn record_read(&self, cache: &mut VeriCache, sync: SyncToken) {
+        if let Some(ref node) = self.chain {
+            node.record_chain_reads(cache, sync);
         }
         if let Some(ref slot) = self.slot {
-            slot.record_read(sync);
+            cache.record_read(slot, sync);
         }
     }
 }
@@ -272,8 +280,9 @@ impl Checkpoint {
 /// Exclusive writable handle for an active request's persistent state.
 ///
 /// Pages `page_table[..shared_pages]` are immutable pages backed by `shared_chain`;
-/// pages `page_table[shared_pages..]` are exclusively owned [`ReservedPage`]s returned to the
-/// `VeriCache` ledger automatically on `Drop` (or explicitly via [`Pool::rollback`]/[`Pool::retire`]).
+/// pages `page_table[shared_pages..]` and `slot` are exclusively owned [`MutBlock`]s returned
+/// to `VeriCache` automatically on `Drop` (or explicitly via [`super::Pool::rollback`],
+/// [`super::Pool::abort`], or [`super::Pool::retire`]).
 #[must_use]
 pub struct Lease {
     pub(super) pool_id: u64,
@@ -281,13 +290,13 @@ pub struct Lease {
     pub(super) unpaged: bool,
     pub(super) shared_chain: Option<Arc<PageNode>>,
     pub(super) shared_pages: usize,
-    pub(super) reserved: VecDeque<ReservedPage>,
+    pub(super) reserved: VecDeque<MutBlock>,
     pub(super) page_table: Vec<u32>,
-    pub(super) slot: Option<OwnedSlot>,
+    pub(super) slot: Option<MutBlock>,
     pub(super) filled_len: usize,
     pub(super) sealed_hasher: PrefixHasher,
     pub(super) unsealed_tokens: Vec<u32>,
-    pub(super) in_flight_stream: Option<ComputeStreamId>,
+    pub(super) in_flight_stream: Option<StreamId>,
 }
 
 impl fmt::Debug for Lease {
@@ -297,7 +306,7 @@ impl fmt::Debug for Lease {
             .field("shared_pages", &self.shared_pages)
             .field("capacity_pages", &self.page_table.len())
             .field("filled_len", &self.filled_len)
-            .field("slot_id", &self.slot.as_ref().map(|s| s.slot_id()))
+            .field("slot_id", &self.slot.as_ref().map(MutBlock::slot_index))
             .finish()
     }
 }
@@ -347,9 +356,21 @@ impl Lease {
         &self.page_table
     }
 
-    /// Exclusive writable per-sequence slot ID, if this pool tracks per-sequence state.
+    /// Exclusive writable per-sequence slot ID (`1..total_slots`), if this pool tracks
+    /// per-sequence state.
     pub fn slot_id(&self) -> Option<u32> {
-        self.slot.as_ref().map(|s| s.slot_id())
+        self.slot.as_ref().map(MutBlock::slot_index)
+    }
+
+    /// Computes the exact 32-byte prefix digest covering `0..self.filled_len()`.
+    pub(super) fn current_prefix_digest(&self) -> [u8; 32] {
+        if self.unsealed_tokens.is_empty() {
+            self.sealed_hasher.digest()
+        } else {
+            let mut h = self.sealed_hasher.clone();
+            h.update_tokens(&self.unsealed_tokens);
+            h.digest()
+        }
     }
 
     /// Resolves a writable `(page_id, offset_in_page)` for logical token position `pos`.
@@ -377,7 +398,8 @@ impl Lease {
     /// Monotonically appends newly populated token IDs after a compute step writes them.
     ///
     /// Captures exact token identities for subsequent content-addressed key derivation during
-    /// [`Pool::seal_full_pages`], [`Pool::checkpoint`], [`Pool::fork`], and [`Pool::retire`].
+    /// [`super::Pool::seal_full_pages`], [`super::Pool::checkpoint`], [`super::Pool::fork`],
+    /// and [`super::Pool::retire`].
     pub fn advance_filled_tokens(&mut self, tokens: &[u32]) -> Result<(), PoolError> {
         let new_len =
             self.filled_len
@@ -385,7 +407,9 @@ impl Lease {
                 .ok_or_else(|| PoolError::InvalidLength {
                     detail: "filled_len overflow in advance_filled_tokens".to_owned(),
                 })?;
-        if !self.unpaged {
+        if self.unpaged {
+            self.sealed_hasher.update_tokens(tokens);
+        } else {
             let cap = self.capacity_tokens();
             if new_len > cap {
                 return Err(PoolError::OutOfBounds {
@@ -399,29 +423,35 @@ impl Lease {
         Ok(())
     }
 
-    /// Associates an active compute stream with this lease so that any unsealed reserved pages
-    /// dropped during error unwind or cancellation are aborted with a stream fence on the
+    /// Associates an active compute stream with this lease so that any unsealed mutable blocks
+    /// dropped during error unwind or cancellation are freed behind a stream fence on the
     /// execution thread (zero CUDA calls in `Drop`).
-    pub fn set_in_flight_stream(&mut self, stream: Option<ComputeStreamId>) {
+    pub fn set_in_flight_stream(&mut self, stream: Option<StreamId>) {
         self.in_flight_stream = stream;
         for page in &mut self.reserved {
-            page.set_abort_stream(stream);
+            page.set_drop_fence(stream);
+        }
+        if let Some(ref mut slot) = self.slot {
+            slot.set_drop_fence(stream);
         }
     }
 
     /// Currently associated in-flight compute stream, if any.
-    pub fn in_flight_stream(&self) -> Option<ComputeStreamId> {
+    pub fn in_flight_stream(&self) -> Option<StreamId> {
         self.in_flight_stream
     }
 
     /// Records a compute-stream completion watermark protecting every page and slot referenced
     /// by this lease from premature reclamation until `sync` retires.
-    pub fn record_read(&self, ledger: &mut dyn PageLedger, sync: ComputeSyncToken) {
-        for &pid in &self.page_table {
-            ledger.record_page_read(pid, sync);
+    pub fn record_read(&self, cache: &mut VeriCache, sync: SyncToken) {
+        if let Some(ref node) = self.shared_chain {
+            node.record_chain_reads(cache, sync);
+        }
+        for page in &self.reserved {
+            cache.record_mut_access(page, sync);
         }
         if let Some(ref slot) = self.slot {
-            slot.record_read(sync);
+            cache.record_mut_access(slot, sync);
         }
     }
 }

@@ -225,17 +225,15 @@ mod tests {
     #[test]
     fn host_slab_alloc_overflow_returns_none() {
         let ctx = HostContext::new(Tracked::assume_new());
-        assert!(
-            alloc_slab(
-                &ctx,
-                Tracked::assume_new(),
-                Tracked::assume_new(),
-                2,
-                usize::MAX,
-                1
-            )
-            .is_none()
-        );
+        assert!(alloc_slab(
+            &ctx,
+            Tracked::assume_new(),
+            Tracked::assume_new(),
+            2,
+            usize::MAX,
+            1
+        )
+        .is_none());
         assert!(alloc_slab(&ctx, Tracked::assume_new(), Tracked::assume_new(), 0, 64, 1).is_none());
         assert!(alloc_aligned(&ctx, Tracked::assume_new(), Tracked::assume_new(), 64, 3).is_none());
     }

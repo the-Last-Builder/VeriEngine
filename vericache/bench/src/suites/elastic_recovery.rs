@@ -36,7 +36,7 @@ use vericache_core::backends::rdma::peer::{FetchOutcome, ServeOutcome};
 use vericache_core::backends::rdma::protocol::ControlPayload;
 use vericache_core::backends::rdma::pull::PullTarget;
 use vericache_core::engine::DistributedEvent;
-use vericache_core::spec::{FrameId, ObjectKey};
+use vericache_core::spec::{ArenaId, FrameId, ObjectKey};
 #[cfg_attr(not(verus_only), allow(unused_imports))]
 use vstd::prelude::{Tracked, verus};
 
@@ -142,11 +142,11 @@ fn run_spot_kill_donor(
         &device,
         &pd,
         transport1,
-        &host,
+        host,
         None,
         core,
     );
-    let host_tier = engine.host_tier();
+    let host_tier = engine.host_tier().unwrap();
     let mut buf = vec![0u8; frame_size];
     let mut resident_frames: Vec<(ObjectKey, FrameId)> = Vec::new();
 
@@ -166,7 +166,7 @@ fn run_spot_kill_donor(
             .poll_peer_event_from(0, Tracked(caps.instance.borrow()))
             .expect("s7 poll victim FetchRequest")
         {
-            DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key: k }) => {
+            DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key: k, .. }) => {
                 assert!(k == key);
                 request_id
             }
@@ -257,7 +257,7 @@ fn run_spot_victim_initiator(job: &JobSpec, transport: TcpTransport) {
         &device,
         &pd,
         transport,
-        &host,
+        host,
         None,
         core,
     );
@@ -267,7 +267,7 @@ fn run_spot_victim_initiator(job: &JobSpec, transport: TcpTransport) {
         let hid = 500_000u64 + (idx as u64);
         let key = key_from_hash_id(hid);
         let _req_id = engine
-            .send_fetch_request_to(0, key, Tracked(caps.instance.borrow()))
+            .send_fetch_request_to(0, ArenaId::DEFAULT, key, Tracked(caps.instance.borrow()))
             .expect("s7 victim send_fetch_request");
         let grant = match engine
             .poll_peer_event_from(0, Tracked(caps.instance.borrow()))
@@ -318,11 +318,11 @@ fn serve_surviving_rdma_shard(
         &device,
         &pd,
         transport,
-        &host,
+        host,
         None,
         core,
     );
-    let host_tier = engine.host_tier();
+    let host_tier = engine.host_tier().unwrap();
     let mut buf = vec![0u8; frame_size];
     for fidx in 0..half_frames {
         let hid = 10_000_000u64 + (fidx as u64);
@@ -343,9 +343,9 @@ fn serve_surviving_rdma_shard(
 
     loop {
         match engine.poll_peer_event_from(0, Tracked(caps.instance.borrow())) {
-            Ok(DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key })) => {
+            Ok(DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key, .. })) => {
                 if key == key_from_hash_id(u64::MAX) {
-                    let _ = engine.reject_fetch_request(0, request_id, Tracked(caps.instance.borrow()));
+                    let _ = engine.reject_fetch_request(0, request_id, ArenaId::DEFAULT, Tracked(caps.instance.borrow()));
                     break;
                 }
                 if let Ok(ServeOutcome::Granted { grant_tag, .. }) = engine.serve_fetch_request_for_peer(
@@ -439,11 +439,11 @@ fn serve_detachable_rdma_shard(
             &device,
             &pd,
             transport1,
-            &host,
+            host,
             None,
             core,
         );
-        let host_tier = engine.host_tier();
+        let host_tier = engine.host_tier().unwrap();
         let mut buf = vec![0u8; frame_size];
         let mut frames: Vec<FrameId> = Vec::with_capacity(half_frames);
         for fidx in 0..half_frames {
@@ -459,9 +459,9 @@ fn serve_detachable_rdma_shard(
         // Serve active remote RDMA reads until shrink trigger fires MID-FLIGHT (right after granting MW!)
         loop {
             match engine.poll_peer_event_from(0, Tracked(caps.instance.borrow())) {
-                Ok(DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key })) => {
+                Ok(DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key, .. })) => {
                     if key == key_from_hash_id(u64::MAX) {
-                        let _ = engine.reject_fetch_request(0, request_id, Tracked(caps.instance.borrow()));
+                        let _ = engine.reject_fetch_request(0, request_id, ArenaId::DEFAULT, Tracked(caps.instance.borrow()));
                         return;
                     }
                     let grant_res = engine.serve_fetch_request_for_peer(
@@ -485,9 +485,8 @@ fn serve_detachable_rdma_shard(
                             reclaimed += engine.reclaim_draining(host_tier, 16).unwrap();
                         }
                         assert!(reclaimed == half_frames, "all 50% frames must reclaim immediately");
-                        // Drop engine (deregisters MR, destroys QP/MWs) AND drop HostBackend (frees 50% DRAM)!
+                        // Drop engine (deregisters MR, destroys QP/MWs, and frees owned HostBackend DRAM)!
                         drop(engine);
-                        drop(host);
                         drop(pd);
                         drop(device);
                         let shrink_us = s_t0.elapsed().as_secs_f64() * 1e6;
@@ -552,11 +551,11 @@ fn serve_detachable_rdma_shard(
         &device2,
         &pd2,
         transport2,
-        &host2,
+        host2,
         None,
         core2,
     );
-    let host_tier2 = engine2.host_tier();
+    let host_tier2 = engine2.host_tier().unwrap();
     let mut buf2 = vec![0u8; frame_size];
     for fidx in 0..half_frames {
         let hid = 20_000_000u64 + (fidx as u64);
@@ -572,9 +571,9 @@ fn serve_detachable_rdma_shard(
 
     loop {
         match engine2.poll_peer_event_from(0, Tracked(caps2.instance.borrow())) {
-            Ok(DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key })) => {
+            Ok(DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key, .. })) => {
                 if key == key_from_hash_id(u64::MAX) {
-                    let _ = engine2.reject_fetch_request(0, request_id, Tracked(caps2.instance.borrow()));
+                    let _ = engine2.reject_fetch_request(0, request_id, ArenaId::DEFAULT, Tracked(caps2.instance.borrow()));
                     break;
                 }
                 if let Ok(ServeOutcome::Granted { grant_tag, .. }) = engine2.serve_fetch_request_for_peer(
@@ -654,11 +653,11 @@ fn run_balloon_initiator_dual(
                 &device,
                 &pd,
                 t_bal1,
-                &host,
+                host,
                 None,
                 core,
             );
-            let host_tier = engine.host_tier();
+            let host_tier = engine.host_tier().unwrap();
             let mut verify_buf = vec![0u8; frame_size];
             let mut idx = 0usize;
             while t0.elapsed() < total_dur {
@@ -726,11 +725,11 @@ fn run_balloon_initiator_dual(
                 &device2,
                 &pd2,
                 t_bal2,
-                &host2,
+                host2,
                 None,
                 core2,
             );
-            let host_tier2 = engine2.host_tier();
+            let host_tier2 = engine2.host_tier().unwrap();
             let mut verify_buf2 = vec![0u8; frame_size];
             let mut idx = 0usize;
             while t0.elapsed() < total_dur {
@@ -794,11 +793,11 @@ fn run_balloon_initiator_dual(
         &device,
         &pd,
         t_surv,
-        &host,
+        host,
         None,
         core,
     );
-    let host_tier = engine.host_tier();
+    let host_tier = engine.host_tier().unwrap();
     let mut verify_buf = vec![0u8; frame_size];
     let mut hist = LatencyHist::new();
     let mut surv_hits = 0u64;

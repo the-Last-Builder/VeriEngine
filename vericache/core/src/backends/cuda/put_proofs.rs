@@ -1,5 +1,5 @@
 use super::*;
-use foundation::tracked::{EventInfo, Frontier, closure_from};
+use foundation::tracked::{closure_from, EventInfo, Frontier};
 use transfer::cuda::CudaStream;
 use vstd::prelude::*;
 
@@ -314,8 +314,8 @@ proof fn lemma_abort_writer_covered_after_step(
 
 /// Preserve both GPU and optional pinned-host slab bindings across any
 /// `FrameTable::same_directory` step (eliminates `if let Some(h)` branching in callers).
-pub(super) proof fn lemma_cuda_slabs_same_directory<'a>(
-    backend: &CudaBackend<'a>,
+pub(super) proof fn lemma_cuda_slabs_same_directory(
+    backend: &CudaBackend,
     before: &CacheCore,
     after: &CacheCore,
 )
@@ -372,8 +372,8 @@ pub(super) proof fn lemma_cuda_slabs_same_directory<'a>(
 }
 
 /// Preserve both GPU and optional pinned-host slab bindings when `frames` is unchanged.
-pub(super) proof fn lemma_cuda_slabs_same_frames<'a>(
-    backend: &CudaBackend<'a>,
+pub(super) proof fn lemma_cuda_slabs_same_frames(
+    backend: &CudaBackend,
     before: &CacheCore,
     after: &CacheCore,
 )
@@ -492,7 +492,7 @@ proof fn lemma_cuda_put_valid_after_disjoint_step(
         ),
         disjoint_write_loc != Some(entry.slot@.loc),
         after_core.frames_spec().same_directory(&before_core.frames_spec()),
-        after_core.frames_spec().preserves_initializing(&before_core.frames_spec(), new_frame),
+        after_core.frames_spec().preserves_in_flight(&before_core.frames_spec(), new_frame),
         new_frame != Some(entry.frame),
     ensures
         entry.valid(after_core, timeline),
@@ -501,7 +501,7 @@ proof fn lemma_cuda_put_valid_after_disjoint_step(
     hide(replica_valid);
     hide(complete_receipts);
     hide(FrameTable::same_directory);
-    hide(FrameTable::preserves_initializing);
+    hide(FrameTable::preserves_in_flight);
     hide(TimelineTable::ticket_covers);
     lemma_core_wf_facts(before_core);
     lemma_core_wf_facts(after_core);
@@ -512,7 +512,7 @@ proof fn lemma_cuda_put_valid_after_disjoint_step(
         entry.frame,
     ) == before_core.frames_spec().frame(entry.frame)) by {
         reveal(FrameTable::same_directory);
-        reveal(FrameTable::preserves_initializing);
+        reveal(FrameTable::preserves_in_flight);
     }
     lemma_ledger_preserves_dest_opaque(
         before_core.ledger_spec()@,
@@ -521,12 +521,6 @@ proof fn lemma_cuda_put_valid_after_disjoint_step(
         entry.slot@.loc,
         disjoint_write_loc,
     );
-    let tok = after_core.frames_spec().frame(entry.frame).token.unwrap();
-    lemma_iset_subset_trans(
-        slot_frontier(tok).readers,
-        before_core.citations(),
-        after_core.citations(),
-    );
     assert(after_core.timelines_spec().issued(timeline, entry.ticket.sequence()));
     assert(after_core.timelines_spec().events_spec()@[(timeline, entry.ticket.sequence())]
         == before_core.timelines_spec().events_spec()@[(timeline, entry.ticket.sequence())]) by {
@@ -534,7 +528,7 @@ proof fn lemma_cuda_put_valid_after_disjoint_step(
     }
     match entry.action {
         PendingGpuAction::Abort => {
-            if let Some(w) = slot_frontier(tok).last_writer {
+            if let Some(w) = before_core.frames_spec().frame(entry.frame).frontier().last_writer {
                 if !before_core.citations().contains(w) {
                     lemma_abort_writer_covered_after_step(
                         w,
@@ -596,13 +590,13 @@ pub(super) proof fn lemma_cuda_puts_after_disjoint_step(
             disjoint_write_loc,
         ),
         after_core.frames_spec().same_directory(&before_core.frames_spec()),
-        after_core.frames_spec().preserves_initializing(&before_core.frames_spec(), touched_frame),
+        after_core.frames_spec().preserves_in_flight(&before_core.frames_spec(), touched_frame),
         touched_frame matches Some(f) ==> f.0 < before_core.frames_spec().metas_spec().len()
-            && before_core.frames_spec().meta(f).state != STATE_INITIALIZING,
+            && !FrameTable::is_in_flight_state(before_core.frames_spec().meta(f).state),
         disjoint_write_loc matches Some(loc) ==> forall|f: FrameId|
-            f.0 < before_core.frames_spec().metas_spec().len() && (
-            #[trigger] before_core.frames_spec().meta(f)).state == STATE_INITIALIZING ==> loc
-                != before_core.frames_spec().frame(f).slot.loc,
+            f.0 < before_core.frames_spec().metas_spec().len() && FrameTable::is_in_flight_state(
+                (#[trigger] before_core.frames_spec().meta(f)).state,
+            ) ==> loc != before_core.frames_spec().frame(f).slot.loc,
     ensures
         cuda_puts_valid(puts, after_core, timeline),
 {
@@ -651,7 +645,7 @@ pub(super) proof fn lemma_cuda_puts_push(
         new_puts == old_puts.push(entry),
         entry.valid(after_core, timeline),
         entry.frame.0 < before_core.frames_spec().metas_spec().len(),
-        before_core.frames_spec().meta(entry.frame).state != STATE_INITIALIZING,
+        !FrameTable::is_in_flight_state(before_core.frames_spec().meta(entry.frame).state),
         before_core.frames_spec().frame(entry.frame).slot == entry.slot@,
         entry.action matches PendingGpuAction::Publish { version, only_if_current: false, .. }
             ==> version.origin_node == before_core.node_id_spec() && version.seq
@@ -676,10 +670,7 @@ pub(super) proof fn lemma_cuda_puts_push(
             Some(entry.slot@.loc),
         ),
         after_core.frames_spec().same_directory(&before_core.frames_spec()),
-        after_core.frames_spec().preserves_initializing(
-            &before_core.frames_spec(),
-            Some(entry.frame),
-        ),
+        after_core.frames_spec().preserves_in_flight(&before_core.frames_spec(), Some(entry.frame)),
     ensures
         cuda_puts_valid(new_puts, after_core, timeline),
 {
@@ -691,11 +682,9 @@ pub(super) proof fn lemma_cuda_puts_push(
     lemma_core_wf_facts(after_core);
     lemma_core_frames_separated(before_core);
     assert forall|f: FrameId|
-        f.0 < before_core.frames_spec().metas_spec().len() && (
-        #[trigger] before_core.frames_spec().meta(f)).state
-            == STATE_INITIALIZING implies entry.slot@.loc != before_core.frames_spec().frame(
-        f,
-    ).slot.loc by {
+        f.0 < before_core.frames_spec().metas_spec().len() && FrameTable::is_in_flight_state(
+            (#[trigger] before_core.frames_spec().meta(f)).state,
+        ) implies entry.slot@.loc != before_core.frames_spec().frame(f).slot.loc by {
         assert(f != entry.frame);
         if f.0 < entry.frame.0 {
             assert(before_core.frames_spec().ghosts_spec()@[f.0 as nat].slot.loc

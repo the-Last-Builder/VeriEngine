@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader};
 use std::time::{Duration, Instant};
 use transfer::host::HostContext;
 use vericache_core::backends::host::HostBackend;
-use vericache_core::engine::LocalEngine;
+use vericache_core::engine::CacheEngine;
 use vericache_core::spec::{FrameId, ObjectKey};
 #[cfg_attr(not(verus_only), allow(unused_imports))]
 use vstd::prelude::{Tracked, verus};
@@ -49,20 +49,12 @@ pub fn load_trace(path: &str, max_requests: Option<usize>) -> Vec<TraceRequest> 
     reqs
 }
 
-fn box_host_as_static(host: &HostBackend) -> &'static HostBackend {
-    let host_ptr: *const HostBackend = host;
-    // SAFETY: `host` is boxed and owned by `OwnedHostShard`, and `OwnedHostShard::drop`
-    // drops `engine` before dropping `host`.
-    unsafe { &*host_ptr }
-}
-
 verus! {
 
 #[cfg_attr(not(verus_only), allow(dead_code))]
 struct OwnedHostShard {
     caps: ShardCapabilityBundle,
-    host: Box<HostBackend>,
-    engine: Option<LocalEngine<'static>>,
+    engine: CacheEngine,
     lru: LruPolicy<ObjectKey, FrameId>,
 }
 
@@ -71,32 +63,29 @@ impl OwnedHostShard {
         let mut caps = ShardCapabilityBundle::take(0);
         let mut core = caps.make_local_core(frame_size, 64);
         let host_src = caps.mint_host();
-        let host = Box::new(
-            HostBackend::new(
-                &mut core,
-                Tracked(caps.instance.borrow()),
-                Tracked(caps.alloc.borrow_mut()),
-                host_src,
-                cap_frames as u32,
-                4096,
-            )
-            .expect("HostBackend::new shard"),
-        );
-        let host_static: &'static HostBackend = box_host_as_static(&host);
+        let host = HostBackend::new(
+            &mut core,
+            Tracked(caps.instance.borrow()),
+            Tracked(caps.alloc.borrow_mut()),
+            host_src,
+            cap_frames as u32,
+            4096,
+        )
+        .expect("HostBackend::new shard");
         let eng_ctx = HostContext::new(caps.mint_host());
-        let engine = LocalEngine::new(core, host_static, eng_ctx, None, None).expect("assemble local engine");
+        let engine = CacheEngine::new_local(core, host, eng_ctx, None, Vec::new())
+            .expect("assemble local engine");
         Self {
             caps,
-            host,
-            engine: Some(engine),
+            engine,
             lru: LruPolicy::new(cap_frames),
         }
     }
 
     /// Try prefix-hit read from Host DRAM into `dst`, touching LRU on hit.
     fn get_hit(&mut self, key: ObjectKey, dst: &mut [u8]) -> bool {
-        let eng = self.engine.as_mut().unwrap();
-        match eng
+        match self
+            .engine
             .get_into_host(
                 Tracked(self.caps.instance.borrow()),
                 Tracked(self.caps.shares.borrow_mut()),
@@ -115,7 +104,7 @@ impl OwnedHostShard {
 
     /// Writeback a miss block into Host DRAM, evicting & reclaiming the LRU victim if full.
     fn put_with_lru(&mut self, key: ObjectKey, data: &[u8]) {
-        let host_tier = self.engine.as_ref().unwrap().host_tier();
+        let host_tier = self.engine.host_tier().unwrap();
         // If key already somehow present (e.g. duplicate hash_id inside a single request suffix), touch & return.
         if self.lru.contains(&key) {
             self.lru.touch(&key);
@@ -123,14 +112,13 @@ impl OwnedHostShard {
         }
         if self.lru.is_full() {
             if let Some((_vic_key, vic_frame)) = self.lru.pop_lru() {
-                let eng = self.engine.as_mut().unwrap();
-                eng.evict_frame(vic_frame).expect("evict lru victim");
-                let reclaimed = eng.reclaim_draining(host_tier, 8).unwrap();
+                self.engine.evict_frame(vic_frame).expect("evict lru victim");
+                let reclaimed = self.engine.reclaim_draining(host_tier, 8).unwrap();
                 assert!(reclaimed >= 1, "expected lru victim reclaim");
             }
         }
-        let eng = self.engine.as_mut().unwrap();
-        let (_ver, frame) = eng
+        let (_ver, frame) = self
+            .engine
             .put_host(Tracked(self.caps.instance.borrow()), key, data)
             .expect("put_host writeback");
         let _ = self.lru.insert(key, frame);
@@ -138,14 +126,6 @@ impl OwnedHostShard {
 }
 
 } // verus!
-
-impl Drop for OwnedHostShard {
-    fn drop(&mut self) {
-        // Drop engine (holding &'static HostBackend) BEFORE dropping the boxed HostBackend.
-        self.engine.take();
-        let _ = &self.host;
-    }
-}
 
 pub fn run(job: &JobSpec) -> Vec<MetricRecord> {
     let trace_path = job

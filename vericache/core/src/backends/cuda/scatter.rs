@@ -9,7 +9,7 @@ use transfer::cuda::CudaSlice;
 
 verus! {
 
-impl<'a> CudaBackend<'a> {
+impl CudaBackend {
     /// Asynchronously gather multiple `CudaSlice`s sequentially into ONE GPU
     /// frame (`1 Frame = 1 SlotLoc`, zero `IMap` splitting!) via `sub_slice` +
     /// `cuda::memcpy_async` and `stage_gather_proof`. On mid-loop failure at
@@ -70,6 +70,8 @@ impl<'a> CudaBackend<'a> {
             final(core).well_formed(),
             final(self).well_formed(final(core)),
             final(self).device_spec() == old(self).device_spec(),
+            final(self).arena_spec() == old(self).arena_spec(),
+            final(self).local_slot_spec() == old(self).local_slot_spec(),
             final(self).gpu_tier_spec() == old(self).gpu_tier_spec(),
             final(self).gpu_first_frame_spec() == old(self).gpu_first_frame_spec(),
             final(self).gpu_num_frames_spec() == old(self).gpu_num_frames_spec(),
@@ -77,10 +79,14 @@ impl<'a> CudaBackend<'a> {
             final(self).timeline_spec().timeline_id_spec() == old(
                 self,
             ).timeline_spec().timeline_id_spec(),
+            final(self).timeline_spec().stream_spec().source().source() == old(
+                self,
+            ).timeline_spec().stream_spec().source().source(),
             final(core).node_id_spec() == old(core).node_id_spec(),
             final(core).instance_id() == old(core).instance_id(),
             final(core).tiers_spec() == old(core).tiers_spec(),
             final(core).spec_spec() == old(core).spec_spec(),
+            final(core).version_registry_spec() == old(core).version_registry_spec(),
             core_transition(
                 old(core),
                 final(core),
@@ -94,8 +100,25 @@ impl<'a> CudaBackend<'a> {
                 &&& ticket.timeline_id() == old(self).timeline_spec().timeline_id_spec()
                 &&& version.origin_node == old(core).node_id_spec()
                 &&& version.seq == old(core).next_version_seq_spec()
+                &&& final(core).next_version_seq_spec() == old(core).next_version_seq_spec() + 1
                 &&& final(self).owns_gpu(frame)
+                &&& final(self).active_gpu_puts_spec()@ == old(self).active_gpu_puts_spec()@.push(
+                    final(self).active_gpu_puts_spec()@.last(),
+                )
+                &&& final(self).active_gpu_puts_spec()@.last().action matches PendingGpuAction::Publish {
+                    version: pv,
+                    proof: pp,
+                    only_if_current,
+                    ..
+                }
+                &&& pv == version
+                &&& pp@.certificate.bytes == bytes
+                &&& !only_if_current
             },
+            r.is_err() ==> final(self).active_gpu_puts_spec()@ == old(self).active_gpu_puts_spec()@
+                || (final(self).active_gpu_puts_spec()@ == old(self).active_gpu_puts_spec()@.push(
+                final(self).active_gpu_puts_spec()@.last(),
+            ) && (final(self).active_gpu_puts_spec()@.last().action is Abort)),
     {
         hide(CacheCore::well_formed);
         hide(replica_valid);
@@ -103,7 +126,7 @@ impl<'a> CudaBackend<'a> {
         hide(copy_effect);
         hide(effect_implies);
         hide(FrameTable::same_directory);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(FrameTable::same_other_pins);
         hide(CacheCore::disjoint_from_published);
         hide(TimelineTable::ticket_covers);
@@ -126,7 +149,7 @@ impl<'a> CudaBackend<'a> {
         proof {
             lemma_core_wf_facts(&before_core);
             lemma_core_wf_facts(core);
-            lemma_initializing_frame_slot_valid(core, handle.frame);
+            lemma_in_flight_frame_slot_valid(core, handle.frame);
             assert(before_core.frames_spec().frame(handle.frame).slot == handle.slot@) by {
                 reveal(FrameTable::same_directory);
             }
@@ -244,12 +267,17 @@ impl<'a> CudaBackend<'a> {
             old(core).timelines_spec() == before_core.timelines_spec(),
             old(core).ledger_spec() == before_core.ledger_spec(),
             old(core).frames_spec().same_directory(&before_core.frames_spec()),
-            old(core).frames_spec().preserves_initializing(&before_core.frames_spec(), None),
+            old(core).frames_spec().preserves_in_flight(&before_core.frames_spec(), None),
             handle.frame.0 < before_core.frames_spec().metas_spec().len(),
             before_core.frames_spec().meta(handle.frame).state == STATE_EMPTY,
             handle.frame.0 < old(core).frames_spec().metas_spec().len(),
-            old(core).frames_spec().meta(handle.frame).state == STATE_INITIALIZING,
+            old(core).frames_spec().meta(handle.frame).state == STATE_SEALING,
             !old(core).frames_spec().meta(handle.frame).queued(),
+            !old(core).frames_spec().meta(handle.frame).overflow(),
+            forall|j: int|
+                0 <= j < 4 ==> old(core).timelines_spec().retired(
+                    #[trigger] old(core).frames_spec().meta(handle.frame).inline_read_tickets[j],
+                ),
             old(core).frames_spec().frame(handle.frame).token is None,
             old(core).frames_spec().frame(handle.frame).tier == handle.tier,
             old(core).frames_spec().frame(handle.frame).slot == handle.slot@,
@@ -289,15 +317,21 @@ impl<'a> CudaBackend<'a> {
             final(core).well_formed(),
             final(self).well_formed(final(core)),
             final(self).device == old(self).device,
+            final(self).arena == old(self).arena,
+            final(self).local_slot == old(self).local_slot,
             final(self).gpu_tier == old(self).gpu_tier,
             final(self).gpu_first_frame == old(self).gpu_first_frame,
             final(self).gpu_num_frames == old(self).gpu_num_frames,
             final(self).same_pinned_layout(old(self)),
             final(self).timeline.timeline_id == old(self).timeline.timeline_id,
+            final(self).timeline.stream.source().source() == old(
+                self,
+            ).timeline.stream.source().source(),
             final(core).node_id_spec() == old(core).node_id_spec(),
             final(core).instance_id() == old(core).instance_id(),
             final(core).tiers_spec() == old(core).tiers_spec(),
             final(core).spec_spec() == old(core).spec_spec(),
+            final(core).version_registry_spec() == old(core).version_registry_spec(),
             core_transition(
                 &before_core,
                 final(core),
@@ -311,8 +345,25 @@ impl<'a> CudaBackend<'a> {
                 &&& ticket.timeline_id() == old(self).timeline.timeline_id
                 &&& version.origin_node == before_core.node_id_spec()
                 &&& version.seq == before_core.next_version_seq_spec()
+                &&& final(core).next_version_seq_spec() == before_core.next_version_seq_spec() + 1
                 &&& final(self).owns_gpu(frame)
+                &&& final(self).active_gpu_puts@ == old(self).active_gpu_puts@.push(
+                    final(self).active_gpu_puts@.last(),
+                )
+                &&& final(self).active_gpu_puts@.last().action matches PendingGpuAction::Publish {
+                    version: pv,
+                    proof: pp,
+                    only_if_current,
+                    ..
+                }
+                &&& pv == version
+                &&& pp@.certificate.bytes == bytes
+                &&& !only_if_current
             },
+            r.is_err() ==> final(self).active_gpu_puts@ == old(self).active_gpu_puts@ || (
+            final(self).active_gpu_puts@ == old(self).active_gpu_puts@.push(
+                final(self).active_gpu_puts@.last(),
+            ) && (final(self).active_gpu_puts@.last().action is Abort)),
     {
         hide(CacheCore::well_formed);
         hide(replica_valid);
@@ -320,7 +371,7 @@ impl<'a> CudaBackend<'a> {
         hide(copy_effect);
         hide(effect_implies);
         hide(FrameTable::same_directory);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(FrameTable::same_other_pins);
         hide(CacheCore::disjoint_from_published);
         hide(TimelineTable::ticket_covers);
@@ -405,7 +456,7 @@ impl<'a> CudaBackend<'a> {
             old(self).gpu_buffer.slot_ref((dst_frame.0 - old(self).gpu_first_frame.0) as nat)
                 == dst_slot,
             dst_frame.0 < old(core).frames_spec().metas_spec().len(),
-            old(core).frames_spec().meta(dst_frame).state == STATE_INITIALIZING,
+            old(core).frames_spec().meta(dst_frame).state == STATE_SEALING,
             old(core).frames_spec().frame(dst_frame).slot == dst_slot,
             dst_slot.is_full(),
             dst_slot.slot_len == old(core).frames_spec().tier_frame_size(old(self).gpu_tier),
@@ -452,6 +503,8 @@ impl<'a> CudaBackend<'a> {
                 ),
             ),
             final(self).device == old(self).device,
+            final(self).arena == old(self).arena,
+            final(self).local_slot == old(self).local_slot,
             final(self).gpu_tier == old(self).gpu_tier,
             final(self).gpu_first_frame == old(self).gpu_first_frame,
             final(self).gpu_num_frames == old(self).gpu_num_frames,
@@ -467,6 +520,7 @@ impl<'a> CudaBackend<'a> {
             final(core).frames_spec() == old(core).frames_spec(),
             final(core).catalog_spec() == old(core).catalog_spec(),
             final(core).spec_spec() == old(core).spec_spec(),
+            final(core).version_registry_spec() == old(core).version_registry_spec(),
             final(core).next_version_seq_spec() == old(core).next_version_seq_spec(),
             final(core).version_seq_limit_spec() == old(core).version_seq_limit_spec(),
             final(core).timelines_spec().count_spec() == before_core.timelines_spec().count_spec(),
@@ -507,6 +561,7 @@ impl<'a> CudaBackend<'a> {
                     done as int,
                 )
                 &&& (done == 0 ==> final(core).ledger_spec()@ == before_core.ledger_spec()@
+                    && final(core).timelines_spec() == before_core.timelines_spec()
                     && write_admitted(slot_frontier(*final(dst_tok)), final(core).citations()))
                 &&& (done > 0 ==> {
                     &&& last_ticket != Ticket::NONE
@@ -538,7 +593,7 @@ impl<'a> CudaBackend<'a> {
         hide(copy_effect);
         hide(effect_implies);
         hide(FrameTable::same_directory);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(FrameTable::same_other_pins);
         hide(CacheCore::disjoint_from_published);
         hide(TimelineTable::ticket_covers);
@@ -584,12 +639,18 @@ impl<'a> CudaBackend<'a> {
                 src_certs.len() == srcs@.len(),
                 tl == self.timeline.timeline_id == old(self).timeline.timeline_id,
                 self.device == old(self).device,
+                self.arena == old(self).arena,
+                self.local_slot == old(self).local_slot,
                 self.gpu_buffer == old(self).gpu_buffer,
                 self.gpu_tier == old(self).gpu_tier,
                 self.gpu_first_frame == old(self).gpu_first_frame,
                 self.gpu_num_frames == old(self).gpu_num_frames,
                 self.same_pinned_layout(old(self)),
+                self.timeline.stream.source().source() == old(
+                    self,
+                ).timeline.stream.source().source(),
                 self.active_gpu_puts == old(self).active_gpu_puts,
+                core.version_registry_spec() == old(core).version_registry_spec(),
                 self.owns_gpu(dst_frame),
                 self.gpu_buffer.slot_ref((dst_frame.0 - self.gpu_first_frame.0) as nat) == dst_slot,
                 before_core.well_formed(),
@@ -623,12 +684,13 @@ impl<'a> CudaBackend<'a> {
                 core.next_version_seq_spec() == old(core).next_version_seq_spec(),
                 core.version_seq_limit_spec() == old(core).version_seq_limit_spec(),
                 dst_frame.0 < core.frames_spec().metas_spec().len(),
-                core.frames_spec().meta(dst_frame).state == STATE_INITIALIZING,
+                core.frames_spec().meta(dst_frame).state == STATE_SEALING,
                 core.frames_spec().frame(dst_frame).slot == dst_slot,
                 dst_slot.is_full(),
                 dst_slot.slot_len == core.frames_spec().tier_frame_size(self.gpu_tier),
                 dst_slot.loc.node == core.node(),
                 core.timelines_spec().count_spec() == before_core.timelines_spec().count_spec(),
+                i == 0 ==> core.timelines_spec() == before_core.timelines_spec(),
                 core.timelines_spec().next_seq_spec()[tl as int]
                     >= before_core.timelines_spec().next_seq_spec()[tl as int],
                 cuda_timeline_events_preserved(

@@ -17,14 +17,14 @@ use transfer::domain::*;
 use transfer::host::{self, HostContext};
 use transfer::rdma::*;
 use transfer::transport::{ByteTransport, Channel};
-use vericache_core::backends::NoDevice;
 use vericache_core::backends::cuda::CudaBackend;
 use vericache_core::backends::host::HostBackend;
 use vericache_core::backends::rdma::peer::{FetchOutcome, PeerSession, ServeOutcome};
 use vericache_core::backends::rdma::protocol::{ControlPayload, VeriCacheAttachment};
 use vericache_core::backends::rdma::pull::PullTarget;
 use vericache_core::backends::rdma::{RdmaBackend, RegisteredSlab};
-use vericache_core::engine::{CudaAttachment, DistributedEngine, DistributedEvent, LocalEngine};
+use vericache_core::backends::NoDevice;
+use vericache_core::engine::{CacheEngine, DistributedEvent, NoTransport};
 use vericache_core::frame::{STATE_DRAINING, STATE_EMPTY};
 use vericache_core::kernel::CacheCore;
 #[cfg(verus_only)]
@@ -340,16 +340,16 @@ fn open_rdma_device(node: &mut NodeEnv, test_name: &str) -> Option<DeviceContext
     found
 }
 
-fn connect_peer_dedicated_mr<'a>(
+fn connect_peer_dedicated_mr(
     node: &mut NodeEnv,
     peer_id: u64,
     core: &mut CacheCore,
-    pd: &'a ProtectionDomain<'a>,
-    device: &'a DeviceContext,
+    pd: &ProtectionDomain,
+    device: &DeviceContext,
     transport: TcpTransport,
-    host: &'a HostBackend,
+    host: &HostBackend,
     psn: u32,
-) -> PeerSession<'a, TcpTransport> {
+) -> PeerSession<TcpTransport> {
     let cq = CompletionQueue::new(device, 64, node.mint_rdma()).unwrap();
     let reset = UnconnectedQueuePair::new(
         pd,
@@ -391,16 +391,16 @@ fn connect_peer_dedicated_mr<'a>(
     PeerSession::new(rdma, channel, core)
 }
 
-fn connect_peer_shared_mr<'a>(
+fn connect_peer_shared_mr(
     node: &mut NodeEnv,
     peer_id: u64,
     core: &mut CacheCore,
-    pd: &'a ProtectionDomain<'a>,
-    device: &'a DeviceContext,
+    pd: &ProtectionDomain,
+    device: &DeviceContext,
     transport: TcpTransport,
-    shared_slab: &'a RegisteredSlab<'a>,
+    shared_slab: &RegisteredSlab,
     psn: u32,
-) -> PeerSession<'a, TcpTransport> {
+) -> PeerSession<TcpTransport> {
     let cq = CompletionQueue::new(device, 64, node.mint_rdma()).unwrap();
     let reset = UnconnectedQueuePair::new(
         pd,
@@ -429,7 +429,9 @@ fn connect_peer_shared_mr<'a>(
         i += 1;
     }
     let mut rdma = RdmaBackend::new(core, peer_id, qp, cq, windows).map_err(|e| e.0).unwrap();
-    rdma.attach_shared_host_slab(core, shared_slab).expect("attach shared host slab MR");
+    rdma.attach_registered_host_slab(core, shared_slab.clone_ref()).expect(
+        "attach shared host slab MR",
+    );
     PeerSession::new(rdma, channel, core)
 }
 
@@ -465,10 +467,14 @@ fn run_shard_worker(
     let eng_ctx = HostContext::new(
         Tracked(shard.events.borrow_mut().mint(EventSourceKind::host())),
     );
-    let mut engine = LocalEngine::<NoDevice>::new(core, &host, eng_ctx, None, None).expect(
-        "assemble local engine",
-    );
-    let host_tier = engine.host().tier_id();
+    let mut engine = CacheEngine::<NoTransport, NoDevice>::new_local(
+        core,
+        host,
+        eng_ctx,
+        None,
+        Default::default(),
+    ).expect("assemble local engine");
+    let host_tier = engine.host_tier().unwrap();
 
     let mut minted = Vec::new();
     let mut round = 0usize;
@@ -558,14 +564,17 @@ fn run_multi_size_tiers_and_overflow_leases(shard: ShardSources) {
         FRAME_4K,
     ).unwrap();
     let src_64k = node.mint_host();
-    let tier_64k = HostBackend::new_with_frame_size(
+    let tier_64k = HostBackend::new_in_arena(
         &mut core,
         Tracked(node.instance.borrow()),
         Tracked(node.alloc.borrow_mut()),
         src_64k,
+        ArenaId(1),
+        1,
         4,
         4096,
         FRAME_64K,
+        0,
     ).unwrap();
     assert!(tier_4k.tier_id() != tier_64k.tier_id());
 
@@ -684,12 +693,12 @@ fn run_owned_async_cuda_roundtrip(shard: ShardSources, gpu_dev: DeviceId) {
     let mut caller_stream = cuda::CudaStream::new(gpu_dev, node.mint_cuda()).unwrap();
 
     let eng_ctx = HostContext::new(node.mint_host());
-    let mut engine: DistributedEngine<'_, TcpTransport> = DistributedEngine::new_with_owned_cuda(
+    let mut engine: CacheEngine<TcpTransport, CudaBackend> = CacheEngine::new(
         core,
-        &host,
+        vec![host],
         eng_ctx,
-        cuda,
-        None,
+        vec![cuda],
+        Default::default(),
         Vec::new(),
     ).expect("assemble distributed engine");
     let gpu_tier = engine.gpu_tier().unwrap();
@@ -816,15 +825,15 @@ fn run_stress3_bidirectional_duplex(
         0x300 + node.id as u32,
     );
     let eng_ctx = HostContext::new(node.mint_host());
-    let mut engine = DistributedEngine::new_multi_peer(
+    let mut engine = CacheEngine::<TcpTransport, CudaBackend>::new(
         core,
-        &host,
+        vec![host],
         eng_ctx,
-        vericache_core::engine::CudaAttachment::None,
-        None,
+        Vec::new(),
+        Default::default(),
         vec![peer],
     ).expect("assemble distributed engine");
-    let host_tier = engine.host_tier();
+    let host_tier = engine.host_tier().unwrap();
 
     let key_0 = ObjectKey([30, 0, 1, 1]);
     let key_1 = ObjectKey([30, 1, 1, 1]);
@@ -962,22 +971,27 @@ fn run_peer_removal_and_reattach(node: &mut NodeEnv, device: &DeviceContext, tes
         }
     }
     let ctx = HostContext::new(node.mint_host());
-    let mut engine = DistributedEngine::new_multi_peer(
+    let mut engine = CacheEngine::<TcpTransport, CudaBackend>::new(
         core,
-        &host,
+        vec![host],
         ctx,
-        CudaAttachment::None,
-        None,
+        Vec::new(),
+        Default::default(),
         Vec::new(),
     ).expect("assemble distributed engine");
-    let tier = engine.host_tier();
+    let tier = engine.host_tier().unwrap();
     let key = ObjectKey([70, 0, 0, 1]);
     let data = pattern_sized(0x70, FRAME_4K);
 
     if node.id != 0 {
         let (peer, _) = candidates.pop().unwrap();
         engine.add_peer(peer).unwrap();
-        engine.send_fetch_request_to(0, key, Tracked(node.instance.borrow())).unwrap();
+        engine.send_fetch_request_to(
+            0,
+            ArenaId::DEFAULT,
+            key,
+            Tracked(node.instance.borrow()),
+        ).unwrap();
         let grant = match engine.poll_peer_event_from(0, Tracked(node.instance.borrow())).unwrap() {
             DistributedEvent::ReadGrant(grant) => grant,
             _ => panic!("expected ReadGrant from coordinator"),
@@ -1017,7 +1031,7 @@ fn run_peer_removal_and_reattach(node: &mut NodeEnv, device: &DeviceContext, tes
             Tracked(node.instance.borrow()),
         ).unwrap() {
             DistributedEvent::Control(
-                ControlPayload::FetchRequest { request_id, key: requested },
+                ControlPayload::FetchRequest { request_id, key: requested, .. },
             ) => {
                 assert!(requested == key);
                 request_id
@@ -1107,12 +1121,12 @@ fn run_stress4_coordinator_node0(
     let eng_ctx = HostContext::new(node.mint_host());
     let mut peers = Vec::new();
     peers.push(peer1);
-    let mut engine = DistributedEngine::new_multi_peer(
+    let mut engine = CacheEngine::<TcpTransport, CudaBackend>::new(
         core,
-        &host,
+        vec![host],
         eng_ctx,
-        CudaAttachment::None,
-        None,
+        Vec::new(),
+        Default::default(),
         peers,
     ).expect("assemble distributed engine");
     engine.add_peer(peer2).unwrap();
@@ -1121,7 +1135,7 @@ fn run_stress4_coordinator_node0(
     assert!(engine.find_peer_index(2) == Some(1));
     assert!(engine.find_peer_index(99).is_none());
 
-    let host_tier = engine.host_tier();
+    let host_tier = engine.host_tier().unwrap();
     let key = ObjectKey([44, 0, 0, 1]);
     let expected = pattern_sized(0x6D, FRAME_4K);
     let (ver, f_donor) = engine.put_host(Tracked(node.instance.borrow()), key, &expected).unwrap();
@@ -1133,7 +1147,7 @@ fn run_stress4_coordinator_node0(
             idx,
             Tracked(node.instance.borrow()),
         ).unwrap() {
-            DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key: k }) => {
+            DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key: k, .. }) => {
                 assert!(k == key);
                 request_id
             },
@@ -1205,19 +1219,24 @@ fn run_stress4_leaf_peer(node: &mut NodeEnv, device: &DeviceContext, transport: 
         0x400 + node.id as u32,
     );
     let eng_ctx = HostContext::new(node.mint_host());
-    let mut engine = DistributedEngine::new_multi_peer(
+    let mut engine = CacheEngine::<TcpTransport, CudaBackend>::new(
         core,
-        &host,
+        vec![host],
         eng_ctx,
-        vericache_core::engine::CudaAttachment::None,
-        None,
+        Vec::new(),
+        Default::default(),
         vec![peer],
     ).expect("assemble distributed engine");
-    let host_tier = engine.host_tier();
+    let host_tier = engine.host_tier().unwrap();
     let key = ObjectKey([44, 0, 0, 1]);
     let expected = pattern_sized(0x6D, FRAME_4K);
 
-    let _req_id = engine.send_fetch_request_to(0, key, Tracked(node.instance.borrow())).unwrap();
+    let _req_id = engine.send_fetch_request_to(
+        0,
+        ArenaId::DEFAULT,
+        key,
+        Tracked(node.instance.borrow()),
+    ).unwrap();
     let grant = match engine.poll_peer_event_from(0, Tracked(node.instance.borrow())).unwrap() {
         DistributedEvent::ReadGrant(g) => g,
         _ => panic!("leaf peer expected ReadGrant"),
@@ -1293,15 +1312,15 @@ fn run_stress5_cooperative_first_revocation(
         0x500 + node.id as u32,
     );
     let eng_ctx = HostContext::new(node.mint_host());
-    let mut engine = DistributedEngine::new_multi_peer(
+    let mut engine = CacheEngine::<TcpTransport, CudaBackend>::new(
         core,
-        &host,
+        vec![host],
         eng_ctx,
-        vericache_core::engine::CudaAttachment::None,
-        None,
+        Vec::new(),
+        Default::default(),
         vec![peer],
     ).expect("assemble distributed engine");
-    let host_tier = engine.host_tier();
+    let host_tier = engine.host_tier().unwrap();
 
     let key_fast = ObjectKey([55, 1, 0, 1]);
     let key_slow = ObjectKey([55, 2, 0, 2]);
@@ -1325,7 +1344,7 @@ fn run_stress5_cooperative_first_revocation(
             0,
             Tracked(node.instance.borrow()),
         ).unwrap() {
-            DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key: k }) => {
+            DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key: k, .. }) => {
                 assert!(k == key_fast);
                 request_id
             },
@@ -1358,7 +1377,7 @@ fn run_stress5_cooperative_first_revocation(
             0,
             Tracked(node.instance.borrow()),
         ).unwrap() {
-            DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key: k }) => {
+            DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key: k, .. }) => {
                 assert!(k == key_slow);
                 request_id
             },
@@ -1400,7 +1419,7 @@ fn run_stress5_cooperative_first_revocation(
             0,
             Tracked(node.instance.borrow()),
         ).unwrap() {
-            DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key: k }) => {
+            DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key: k, .. }) => {
                 assert!(k == key_slow);
                 request_id
             },
@@ -1434,6 +1453,7 @@ fn run_stress5_cooperative_first_revocation(
         // --- Phase A: Promptly honor SoftRevokeNotice ---
         let _r1 = engine.send_fetch_request_to(
             0,
+            ArenaId::DEFAULT,
             key_fast,
             Tracked(node.instance.borrow()),
         ).unwrap();
@@ -1472,6 +1492,7 @@ fn run_stress5_cooperative_first_revocation(
         // --- Phase B: Withhold release until unilateral RevokeNotice arrives ---
         let _r2 = engine.send_fetch_request_to(
             0,
+            ArenaId::DEFAULT,
             key_slow,
             Tracked(node.instance.borrow()),
         ).unwrap();
@@ -1571,15 +1592,15 @@ fn run_explicit_peer_admission(
         0x600 + node.id as u32,
     );
     let host_ctx = HostContext::new(node.mint_host());
-    let mut engine = DistributedEngine::new_multi_peer(
+    let mut engine = CacheEngine::<TcpTransport, CudaBackend>::new(
         core,
-        &host,
+        vec![host],
         host_ctx,
-        vericache_core::engine::CudaAttachment::None,
-        None,
+        Vec::new(),
+        Default::default(),
         vec![peer],
     ).expect("assemble distributed engine");
-    let host_tier = engine.host_tier();
+    let host_tier = engine.host_tier().unwrap();
     let deferred_key = ObjectKey([66, 1, 0, 0]);
     let rejected_key = ObjectKey([66, 2, 0, 0]);
     let expected = pattern_sized(0x7A, FRAME_4K);
@@ -1603,7 +1624,12 @@ fn run_explicit_peer_admission(
             Tracked(node.instance.borrow()),
         );
         assert_eq!(invalid_pump, Err(CoreError::InvalidArgument));
-        let invalid_reject = engine.reject_fetch_request(1, 0, Tracked(node.instance.borrow()));
+        let invalid_reject = engine.reject_fetch_request(
+            1,
+            0,
+            ArenaId::DEFAULT,
+            Tracked(node.instance.borrow()),
+        );
         assert_eq!(invalid_reject, Err(CoreError::InvalidArgument));
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1611,7 +1637,7 @@ fn run_explicit_peer_admission(
         while requests.len() < 2 {
             assert!(Instant::now() < deadline, "fetch requests never queued");
             let p = engine.pump_all_peers_nonblocking(
-                Some(&pd),
+                true,
                 &mut tokens,
                 Tracked(node.instance.borrow()),
             ).unwrap();
@@ -1619,8 +1645,8 @@ fn run_explicit_peer_admission(
             requests.extend(engine.take_inbound_fetches(0).unwrap());
         }
         assert_eq!(requests.len(), 2);
-        let (deferred_id, first_key) = requests[0];
-        let (rejected_id, second_key) = requests[1];
+        let (deferred_id, _a1, first_key) = requests[0];
+        let (rejected_id, _a2, second_key) = requests[1];
         assert!(first_key == deferred_key && second_key == rejected_key);
         let early_grant = engine.grant_fetch_from_frame(
             0,
@@ -1632,7 +1658,7 @@ fn run_explicit_peer_admission(
         );
         assert_eq!(early_grant, Err(CoreError::StaleReplica));
         engine.pump_all_peers_nonblocking(
-            Some(&pd),
+            true,
             &mut tokens,
             Tracked(node.instance.borrow()),
         ).unwrap();
@@ -1673,7 +1699,7 @@ fn run_explicit_peer_admission(
         loop {
             assert!(Instant::now() < deadline, "grant never completed");
             let p = engine.pump_all_peers_nonblocking(
-                Some(&pd),
+                true,
                 &mut tokens,
                 Tracked(node.instance.borrow()),
             ).unwrap();
@@ -1681,12 +1707,17 @@ fn run_explicit_peer_admission(
                 break;
             }
         }
-        engine.reject_fetch_request(0, rejected_id, Tracked(node.instance.borrow())).unwrap();
+        engine.reject_fetch_request(
+            0,
+            rejected_id,
+            ArenaId::DEFAULT,
+            Tracked(node.instance.borrow()),
+        ).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while engine.peer_bind_budget(0).unwrap() < initial_budget {
             assert!(Instant::now() < deadline, "ReadRelease never returned the window");
             engine.pump_all_peers_nonblocking(
-                Some(&pd),
+                true,
                 &mut tokens,
                 Tracked(node.instance.borrow()),
             ).unwrap();
@@ -1695,11 +1726,13 @@ fn run_explicit_peer_admission(
     } else {
         let deferred_id = engine.send_fetch_request_to(
             0,
+            ArenaId::DEFAULT,
             deferred_key,
             Tracked(node.instance.borrow()),
         ).unwrap();
         let rejected_id = engine.send_fetch_request_to(
             0,
+            ArenaId::DEFAULT,
             rejected_key,
             Tracked(node.instance.borrow()),
         ).unwrap();
@@ -1734,7 +1767,7 @@ fn run_explicit_peer_admission(
         let event = engine.poll_peer_event_from(0, Tracked(node.instance.borrow())).unwrap();
         assert!(matches!(
             event,
-            DistributedEvent::Control(ControlPayload::FetchMiss { request_id }) if request_id == rejected_id,
+            DistributedEvent::Control(ControlPayload::FetchMiss { request_id, .. }) if request_id == rejected_id,
         ));
     }
 }

@@ -260,7 +260,7 @@ impl CacheCore {
             final(self).well_formed(),
             final(self).spec_spec() == old(self).spec_spec(),
             final(self).frames_spec().same_directory(&pending.snapshot@),
-            final(self).frames_spec().preserves_initializing(&pending.snapshot@, None),
+            final(self).frames_spec().preserves_in_flight(&pending.snapshot@, None),
             final(self).frames_spec().same_other_pins(&pending.snapshot@, Some(pending.frame)),
             final(self).frames_spec().frame(pending.frame).fenced_shares == pending.snapshot@.frame(
                 pending.frame,

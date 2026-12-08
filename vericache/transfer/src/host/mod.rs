@@ -5,17 +5,20 @@ mod proofs;
 use crate::context::*;
 use crate::domain::*;
 use crate::memory::{DmaAllocation, HostDmaSlab, RdmaRegisterableSlab};
+pub use ffi::ExternalHostSlab;
 #[cfg(verus_only)]
 use foundation::tracked::*;
-pub use transfer_core::memory::HostSlice;
+pub use transfer_core::memory::{HostAddr, HostSlice, RawDmaHandle};
+#[cfg(verus_only)]
+use vstd::arithmetic::mul::{lemma_mul_inequality, lemma_mul_is_distributive_add_other_way};
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 #[cfg(verus_only)]
 use vstd::tokens::KeyValueToken;
 
-pub use crate::context::{Completion, HostContext, SyncContext};
 #[cfg(verus_only)]
 pub use crate::context::{can_reclaim_slab, can_reclaim_slot};
+pub use crate::context::{Completion, HostContext, SyncContext};
 
 verus! {
 
@@ -25,13 +28,22 @@ broadcast use {
     vstd::map::group_map_lemmas,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostError(pub i32);
+
+impl HostError {
+    pub const INVALID_VALUE: Self = HostError(22);
+}
+
 pub open spec fn is_power_of_two_usize(align: usize) -> bool {
     align > 0 && (align & ((align - 1) as usize)) == 0
 }
 
 pub struct HostBuffer {
     align: usize,
+    owned: bool,
     allocation: DmaAllocation,
+    handle: ffi::RawHostGuard,
     num_slots: usize,
     slot_len: usize,
     #[cfg_attr(not(verus_only), allow(dead_code))]
@@ -49,6 +61,10 @@ impl HostBuffer {
 
     pub closed spec fn align(&self) -> usize {
         self.align
+    }
+
+    pub closed spec fn is_owned(&self) -> bool {
+        self.owned
     }
 
     pub closed spec fn node(&self) -> NodeId {
@@ -94,6 +110,113 @@ impl HostBuffer {
         &&& self.allocation.address() + self.allocation.total_len() <= usize::MAX
     }
 
+    pub fn alloc_owned_slab(
+        ctx: &HostContext,
+        Tracked(instance): Tracked<&TransferInstance>,
+        Tracked(source): Tracked<&mut AllocSource>,
+        num_slots: usize,
+        slot_len: usize,
+        align: usize,
+    ) -> (result: Option<(HostBuffer, Tracked<Map<usize, SlotToken>>)>)
+        requires
+            num_slots >= 1,
+            num_slots * slot_len <= usize::MAX,
+            is_power_of_two_usize(align),
+            old(source).well_formed(),
+            ctx.ready(instance.id(), old(source).node()),
+            old(source).id() == instance.id(),
+        ensures
+            match result {
+                None => *final(source) == *old(source),
+                Some((buf, tokens)) => {
+                    &&& buf.is_owned()
+                    &&& buf.align() == align && buf.address() % align == 0
+                    &&& buf.well_formed() && buf.instance_id() == instance.id()
+                    &&& buf.num_slots() == num_slots && buf.slot_len() == slot_len
+                    &&& buf.node() == old(source).node() && buf.space() == old(source).space_for(
+                        SPACE_HOST,
+                        0,
+                    )
+                    &&& final(source).allocated_slab(*old(source), buf.space(), num_slots, tokens@)
+                },
+            },
+    {
+        alloc_slab(ctx, Tracked(instance), Tracked(source), num_slots, slot_len, align)
+    }
+
+    /// Adopt an externally owned Host DRAM slab (`owned = false`) without taking
+    /// heap deallocation responsibility.
+    pub fn from_external(
+        _ctx: &HostContext,
+        Tracked(instance): Tracked<&TransferInstance>,
+        Tracked(source): Tracked<&mut AllocSource>,
+        slab: ExternalHostSlab,
+        num_slots: usize,
+        slot_len: usize,
+    ) -> (result: Result<(HostBuffer, Tracked<Map<usize, SlotToken>>), HostError>)
+        requires
+            slab.well_formed(),
+            num_slots >= 1,
+            slot_len >= 1,
+            num_slots * slot_len <= slab.byte_len_spec(),
+            old(source).well_formed(),
+            _ctx.ready(instance.id(), old(source).node()),
+            old(source).id() == instance.id(),
+        ensures
+            match result {
+                Err(_) => *final(source) == *old(source),
+                Ok((buf, tokens)) => {
+                    &&& !buf.is_owned()
+                    &&& buf.align() == slab.alignment_spec()
+                    &&& buf.address() == slab.base_addr_spec()
+                    &&& buf.address() % buf.align() == 0
+                    &&& buf.well_formed()
+                    &&& buf.instance_id() == instance.id()
+                    &&& buf.num_slots() == num_slots
+                    &&& buf.slot_len() == slot_len
+                    &&& buf.node() == old(source).node()
+                    &&& buf.space() == old(source).space_for(SPACE_HOST, 0)
+                    &&& final(source).allocated_slab(*old(source), buf.space(), num_slots, tokens@)
+                },
+            },
+    {
+        let align = slab.alignment();
+        let addr = slab.base_ptr().get();
+        let slab_len = slab.byte_len();
+        if num_slots == 0 || slot_len == 0 || addr == 0 || align == 0 || (align & (align - 1))
+            != 0 {
+            return Err(HostError::INVALID_VALUE);
+        }
+        let Some(total) = num_slots.checked_mul(slot_len) else {
+            return Err(HostError::INVALID_VALUE);
+        };
+        if total == 0 || total > slab_len || addr % align != 0 || addr.checked_add(
+            total,
+        ).is_none() {
+            return Err(HostError::INVALID_VALUE);
+        }
+        let (allocation, handle) = ffi::raw_adopt_external(slab, total)?;
+        let ghost node = source.node();
+        let ghost space = MemorySpace::host(source.next_alloc_id());
+        let tracked tokens = source.allocate_slab_in(space, num_slots);
+        Ok(
+            (
+                HostBuffer {
+                    align,
+                    owned: false,
+                    allocation,
+                    handle,
+                    num_slots,
+                    slot_len,
+                    node: Ghost(node),
+                    space: Ghost(space),
+                    instance: Ghost(instance.id()),
+                },
+                Tracked(tokens),
+            ),
+        )
+    }
+
     pub fn len(&self) -> (result: usize)
         requires
             self.well_formed(),
@@ -109,6 +232,13 @@ impl HostBuffer {
             align == self.align(),
     {
         self.align
+    }
+
+    pub fn is_owned_val(&self) -> (r: bool)
+        ensures
+            r == self.is_owned(),
+    {
+        self.owned
     }
 
     pub fn num_slots_val(&self) -> (result: usize)
@@ -127,6 +257,59 @@ impl HostBuffer {
             result == self.slot_len(),
     {
         self.slot_len
+    }
+
+    pub fn host_addr(&self) -> (result: Option<HostAddr>)
+        requires
+            self.well_formed(),
+        ensures
+            result matches Some(a) && a.addr_spec() == self.address(),
+    {
+        self.allocation.host_addr()
+    }
+
+    pub fn slot_host_addr(&self, idx: usize) -> (result: Option<HostAddr>)
+        requires
+            self.well_formed(),
+            idx < self.num_slots(),
+        ensures
+            result matches Some(a) && a.addr_spec() == self.address() + idx * self.slot_len(),
+    {
+        self.slot_slice(idx).host_addr()
+    }
+
+    pub fn dma_handle(&self) -> (r: &RawDmaHandle)
+        requires
+            self.well_formed(),
+        ensures
+            r.well_formed(),
+            r.device_spec().is_none(),
+            r.address() == self.address(),
+            r.total_len() == self.total_len(),
+    {
+        self.allocation.handle()
+    }
+
+    pub fn slot_dma_handle(&self, idx: usize) -> (r: RawDmaHandle)
+        requires
+            self.well_formed(),
+            idx < self.num_slots(),
+        ensures
+            r.well_formed(),
+            r.device_spec().is_none(),
+            r.address() == self.address() + idx * self.slot_len(),
+            r.total_len() == self.slot_len(),
+    {
+        let handle = self.allocation.handle();
+        let total_len = handle.len();
+        assert!(idx < self.num_slots);
+        proof {
+            lemma_mul_is_distributive_add_other_way(self.slot_len as int, idx as int, 1);
+            lemma_mul_inequality((idx + 1) as int, self.num_slots as int, self.slot_len as int);
+        }
+        let offset = idx.checked_mul(self.slot_len).unwrap();
+        assert!(offset <= total_len && self.slot_len <= total_len - offset);
+        handle.sub_range(offset, self.slot_len)
     }
 
     pub fn as_slice(&self) -> (result: HostSlice<'_>)
@@ -153,6 +336,19 @@ impl HostBuffer {
             result.instance_id() == self.instance_id(),
     {
         self.host_slice(idx)
+    }
+
+    pub fn slot_slice_owned(&self, idx: usize) -> (result: HostSlice<'static>)
+        requires
+            self.well_formed(),
+            idx < self.num_slots(),
+        ensures
+            result.well_formed(),
+            result.slot_ref() == self.slot_ref(idx as nat),
+            result.address() == self.address() + idx * self.slot_len(),
+            result.instance_id() == self.instance_id(),
+    {
+        ffi::raw_slice_static(self.host_slice(idx))
     }
 }
 
@@ -263,6 +459,7 @@ pub fn alloc(
         match result {
             None => *final(source) == *old(source),
             Some((buf, tok)) => {
+                &&& buf.is_owned()
                 &&& buf.well_formed() && buf.instance_id() == instance.id()
                 &&& buf.num_slots() == 1 && buf.slot_len() == len
                 &&& buf.node() == old(source).node() && buf.space() == old(source).space_for(
@@ -294,6 +491,7 @@ pub fn alloc_aligned(
         match result {
             None => *final(source) == *old(source),
             Some((buf, tok)) => {
+                &&& buf.is_owned()
                 &&& buf.align() == align && buf.address() % align == 0
                 &&& buf.well_formed() && buf.instance_id() == instance.id()
                 &&& buf.num_slots() == 1 && buf.slot_len() == len
@@ -309,14 +507,16 @@ pub fn alloc_aligned(
     if align == 0 || (align & (align - 1)) != 0 {
         return None;
     }
-    let allocation = ffi::raw_alloc_aligned(len, align)?;
+    let (allocation, handle) = ffi::raw_alloc_aligned(len, align)?;
     let ghost node = source.node();
     let ghost space = MemorySpace::host(source.next_alloc_id());
     let tracked tok = source.allocate_slot_in(space);
     Some(
         (
             HostBuffer {
+                owned: true,
                 allocation,
+                handle,
                 num_slots: 1,
                 slot_len: len,
                 align,
@@ -348,6 +548,7 @@ pub fn alloc_slab(
         match result {
             None => *final(source) == *old(source),
             Some((buf, tokens)) => {
+                &&& buf.is_owned()
                 &&& buf.align() == align && buf.address() % align == 0
                 &&& buf.well_formed() && buf.instance_id() == instance.id()
                 &&& buf.num_slots() == num_slots && buf.slot_len() == slot_len
@@ -365,14 +566,16 @@ pub fn alloc_slab(
     let Some(total) = num_slots.checked_mul(slot_len) else {
         return None;
     };
-    let allocation = ffi::raw_alloc_aligned(total, align)?;
+    let (allocation, handle) = ffi::raw_alloc_aligned(total, align)?;
     let ghost node = source.node();
     let ghost space = MemorySpace::host(source.next_alloc_id());
     let tracked tokens = source.allocate_slab_in(space, num_slots);
     Some(
         (
             HostBuffer {
+                owned: true,
                 allocation,
+                handle,
                 num_slots,
                 slot_len,
                 align,

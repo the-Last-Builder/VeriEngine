@@ -18,11 +18,11 @@ use vericache_core::backends::rdma::RdmaBackend;
 use vericache_core::backends::rdma::peer::{FetchOutcome, PeerSession, ServeOutcome};
 use vericache_core::backends::rdma::protocol::{ControlPayload, VeriCacheAttachment};
 use vericache_core::backends::rdma::pull::PullTarget;
-use vericache_core::engine::{DistributedEngine, DistributedEvent};
+use vericache_core::engine::{CacheEngine, DistributedEvent};
 use vericache_core::kernel::CacheCore;
 #[cfg(verus_only)]
 use vericache_core::provenance::{ValueCertificate, ValueProof};
-use vericache_core::spec::ObjectKey;
+use vericache_core::spec::{ArenaId, ObjectKey};
 use vericache_core::timeline::TimelineKind;
 #[cfg_attr(not(verus_only), allow(unused_imports))]
 use vstd::prelude::{Ghost, Map, Tracked, verus};
@@ -262,15 +262,15 @@ fn read_qp_config(device: &DeviceContext, requested: usize) -> QueuePairConfig {
 
 const RAW_CQ_CAPACITY: i32 = 128;
 
-fn connect_raw_qps<'a>(
+fn connect_raw_qps(
     job: &JobSpec,
     use_gpu: bool,
     caps: &mut ShardCapabilityBundle,
-    pd: &'a ProtectionDomain<'a>,
+    pd: &ProtectionDomain,
     device: &DeviceContext,
-    cq: &CompletionQueue<'a>,
+    cq: &CompletionQueue,
     channel: &mut Channel<TcpTransport>,
-) -> Vec<QueuePair<'a>> {
+) -> Vec<QueuePair> {
     let depth = job.concurrency.clamp(1, RAW_CQ_CAPACITY as usize);
     let default_qps = if use_gpu { 2 } else { 1 };
     let qp_count = job.raw_qps.unwrap_or(default_qps).clamp(1, depth);
@@ -306,11 +306,11 @@ enum RawBuffer {
 }
 
 impl RawBuffer {
-    fn register<'a>(
-        &'a self,
-        pd: &'a ProtectionDomain<'a>,
+    fn register(
+        &self,
+        pd: &ProtectionDomain,
         flags: AccessFlags,
-    ) -> Result<MemoryRegion<'a>, RdmaError> {
+    ) -> Result<MemoryRegion, RdmaError> {
         match self {
             Self::Gpu(b) => register_memory(pd, b, flags),
             Self::Host(b) => register_memory(pd, b, flags),
@@ -781,19 +781,19 @@ fn run_raw_mw_initiator(job: &JobSpec, transport: TcpTransport, use_gpu: bool) -
 //         RDMA_READ + BAR1 flush + LOCAL_INV, single-flight & pipelined)
 // =========================================================================
 #[allow(clippy::too_many_arguments)]
-pub fn build_distributed_engine<'a>(
+pub fn build_distributed_engine(
     caps: &mut ShardCapabilityBundle,
     frame_size: usize,
     num_frames: u32,
     num_windows: usize,
     gid_index: u8,
-    device: &'a DeviceContext,
-    pd: &'a ProtectionDomain<'a>,
+    device: &DeviceContext,
+    pd: &ProtectionDomain,
     transport: TcpTransport,
-    host: &'a HostBackend,
-    cuda: Option<&'a CudaBackend<'a>>,
+    host: HostBackend,
+    cuda: Option<CudaBackend>,
     core: CacheCore,
-) -> DistributedEngine<'a, TcpTransport> {
+) -> CacheEngine<TcpTransport> {
     build_distributed_engine_with_nvme(
         caps,
         frame_size,
@@ -811,20 +811,20 @@ pub fn build_distributed_engine<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn build_distributed_engine_with_nvme<'a>(
+pub fn build_distributed_engine_with_nvme(
     caps: &mut ShardCapabilityBundle,
     _frame_size: usize,
     num_frames: u32,
     num_windows: usize,
     gid_index: u8,
-    device: &'a DeviceContext,
-    pd: &'a ProtectionDomain<'a>,
+    device: &DeviceContext,
+    pd: &ProtectionDomain,
     transport: TcpTransport,
-    host: &'a HostBackend,
-    cuda: Option<&'a CudaBackend<'a>>,
+    host: HostBackend,
+    cuda: Option<CudaBackend>,
     nvme: Option<vericache_core::backends::nvme::NvmeBackend>,
     mut core: CacheCore,
-) -> DistributedEngine<'a, TcpTransport> {
+) -> CacheEngine<TcpTransport> {
     let node_id = caps.node;
     let peer_id = 1 - node_id;
     let cq = CompletionQueue::new(device, 256, caps.mint_rdma()).expect("CQ");
@@ -870,7 +870,7 @@ pub fn build_distributed_engine_with_nvme<'a>(
         flags,
     )
     .expect("register_host_slab");
-    if let Some(c) = cuda {
+    if let Some(ref c) = cuda {
         rdma.register_gpu_slab(
             &core,
             pd,
@@ -885,7 +885,15 @@ pub fn build_distributed_engine_with_nvme<'a>(
     let peer = PeerSession::new(rdma, channel, &core);
     let eng_ctx = HostContext::new(caps.mint_host());
     let _ = num_frames;
-    DistributedEngine::new_multi_peer(core, host, eng_ctx, vericache_core::engine::CudaAttachment::from_option_borrowed(cuda), nvme, vec![peer]).expect("assemble distributed engine")
+    CacheEngine::new(
+        core,
+        vec![host],
+        eng_ctx,
+        cuda.into_iter().collect(),
+        nvme.into_iter().collect(),
+        vec![peer],
+    )
+    .expect("assemble distributed engine")
 }
 
 fn run_dynamic_donor(job: &JobSpec, transport: TcpTransport, use_gpu: bool) {
@@ -951,15 +959,15 @@ fn run_dynamic_donor(job: &JobSpec, transport: TcpTransport, use_gpu: bool) {
         &device,
         &pd,
         transport,
-        &host,
-        cuda_opt.as_ref(),
+        host,
+        cuda_opt,
         core,
     );
 
     let serve_tier = if use_gpu {
         engine.gpu_tier().unwrap()
     } else {
-        engine.host_tier()
+        engine.host_tier().unwrap()
     };
 
     // Publish `window_w` distinct keys on Donor so pipelined batches can pull distinct frames concurrently.
@@ -1016,7 +1024,7 @@ fn run_dynamic_donor(job: &JobSpec, transport: TcpTransport, use_gpu: bool) {
             .poll_peer_event_from(0, Tracked(caps.instance.borrow()))
             .expect("donor poll_peer_event")
         {
-            DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key }) => {
+            DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key, .. }) => {
                 let res = engine
                     .serve_fetch_request_for_peer(0, serve_tier,
                         request_id,
@@ -1031,11 +1039,20 @@ fn run_dynamic_donor(job: &JobSpec, transport: TcpTransport, use_gpu: bool) {
                 );
             }
             DistributedEvent::Control(ControlPayload::FetchBatch { entries }) => {
-                let posted = engine.grant_fetch_batch(
-                    0, serve_tier, &entries, Tracked(caps.shares.borrow_mut()),
-                    Tracked(caps.instance.borrow()),
-                ).expect("grant fetch batch");
-                assert_eq!(posted, entries.len(), "donor did not bind the full benchmark batch");
+                let typed: Vec<(u64, ArenaId, ObjectKey)> = entries
+                    .iter()
+                    .map(|&(rid, aid, key)| (rid, ArenaId(aid), key))
+                    .collect();
+                let posted = engine
+                    .grant_fetch_batch_explicit(
+                        0,
+                        serve_tier,
+                        &typed,
+                        Tracked(caps.shares.borrow_mut()),
+                        Tracked(caps.instance.borrow()),
+                    )
+                    .expect("grant fetch batch");
+                assert_eq!(posted.len(), entries.len(), "donor did not bind the full benchmark batch");
                 let mut names = Vec::new();
                 let deadline = Instant::now() + Duration::from_secs(60);
                 while engine.peer_pending_grant_count(0).unwrap() != 0 {
@@ -1112,15 +1129,15 @@ fn run_dynamic_initiator(job: &JobSpec, transport: TcpTransport, use_gpu: bool) 
         &device,
         &pd,
         transport,
-        &host,
-        cuda_opt.as_ref(),
+        host,
+        cuda_opt,
         core,
     );
 
     let (dst_tier, pull_target) = if use_gpu {
         (engine.gpu_tier().unwrap(), PullTarget::GpuGdr)
     } else {
-        (engine.host_tier(), PullTarget::Host)
+        (engine.host_tier().unwrap(), PullTarget::Host)
     };
 
     let keys: Vec<ObjectKey> = (0..window_w)
@@ -1153,7 +1170,10 @@ fn run_dynamic_initiator(job: &JobSpec, transport: TcpTransport, use_gpu: bool) 
             };
             pulled_frames.push(frame);
         } else {
-            let base = engine.send_fetch_batch_to(0, &keys, Tracked(caps.instance.borrow()))
+            let batch_keys: Vec<(ArenaId, ObjectKey)> =
+                keys.iter().map(|&k| (ArenaId::DEFAULT, k)).collect();
+            let base = engine
+                .send_fetch_batch_to(0, &batch_keys, Tracked(caps.instance.borrow()))
                 .expect("send one fetch notice");
             let mut grants = Vec::with_capacity(window_w);
             let mut seen = vec![false; window_w];

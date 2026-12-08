@@ -40,6 +40,8 @@ fn run_custom_tier_lifecycle(_src: &mut Sources) {
     let descriptor = TierDescriptor {
         id: custom_tier,
         kind: TierKind::Custom(12),
+        arena: ArenaId::DEFAULT,
+        local_slot: 0,
         device_id: None,
         host_accessible: true,
         rdma_capable: false,
@@ -64,7 +66,16 @@ fn run_custom_tier_lifecycle(_src: &mut Sources) {
         4096,
     ).unwrap();
     let ghost slots = Seq::new(2nat, |i: int| buf.slot_ref(i as nat));
-    frames.register_slab(custom_tier, Ghost(slots), tokens, 2, &table, Tracked(&ledger), Ghost(0));
+    frames.register_slab(
+        custom_tier,
+        Ghost(slots),
+        tokens,
+        2,
+        0,
+        &table,
+        Tracked(&ledger),
+        Ghost(0),
+    );
     assert!(frames.tier_ready_count(custom_tier).unwrap() == 2);
 
     let key = ObjectKey([1, 2, 3, 4]);
@@ -118,15 +129,16 @@ fn run_custom_tier_lifecycle(_src: &mut Sources) {
         Ghost(KernelView::of(&table, &ledger, 0)),
     );
 
+    let custom_arena = ArenaId((custom_tier.0 / 3) as u16);
     assert!(catalog.lookup_tier(key, custom_tier) == Some((version, f)));
     assert!(
-        catalog.best_replica(key, &[TierId(0), TierId(99), custom_tier, TierId(1)])
+        catalog.best_replica(custom_arena, key, &[TierId(0), TierId(99), custom_tier, TierId(1)])
             == Some((f, custom_tier, version))
     );
-    assert!(catalog.best_replica(key, &[TierId(0), TierId(1)]).is_none());
+    assert!(catalog.best_replica(custom_arena, key, &[TierId(0), TierId(1)]).is_none());
 
     catalog.evict_frame(&mut frames, f, Ghost(KernelView::of(&table, &ledger, 0))).unwrap();
-    assert!(catalog.lookup(key).is_none());
+    assert!(catalog.lookup(ScopedKey::new(custom_arena, key)).is_none());
     let reclaimed = frames.reclaim_draining(
         &table,
         custom_tier,
@@ -142,6 +154,8 @@ fn run_cache_core_end_to_end(_src: &mut Sources) {
     let desc0 = TierDescriptor {
         id: TierId(0),
         kind: TierKind::Custom(100),
+        arena: ArenaId::DEFAULT,
+        local_slot: 0,
         device_id: None,
         host_accessible: true,
         rdma_capable: false,
@@ -149,6 +163,8 @@ fn run_cache_core_end_to_end(_src: &mut Sources) {
     let desc1 = TierDescriptor {
         id: TierId(1),
         kind: TierKind::Custom(200),
+        arena: ArenaId::DEFAULT,
+        local_slot: 1,
         device_id: None,
         host_accessible: true,
         rdma_capable: false,
@@ -256,7 +272,7 @@ fn run_cache_core_end_to_end(_src: &mut Sources) {
     );
     assert!(core.lookup_tier(key, tier0) == Some((write_frame, write_version)));
     assert!(core.lookup_tier(key, tier1).is_none());
-    assert!(core.lookup_best(key, &[tier1, tier0]) == Some((write_frame, tier0, write_version)));
+    assert!(core.lookup_best(ArenaId::DEFAULT, key, &[tier1, tier0]) == Some((write_frame, tier0, write_version)));
 
     // 5. `acquire_local_lease` / `release_local_lease` with single-key `ShareCap` & O(1) slot reuse.
     let (h1, v1, _c1, cap1) = core.acquire_local_lease(
@@ -353,7 +369,7 @@ fn run_cache_core_end_to_end(_src: &mut Sources) {
     );
     assert!(core.free_lease_count() == 2);
     assert!(core.lookup_tier(key, tier1) == Some((first1, write_version)));
-    assert!(core.lookup_best(key, &[tier1, tier0]) == Some((first1, tier1, write_version)));
+    assert!(core.lookup_best(ArenaId::DEFAULT, key, &[tier1, tier0]) == Some((first1, tier1, write_version)));
 
     // Now tier1 has 0 ready frames: `begin_copy_hop` must fail with `CapacityExhausted`
     // AND atomically roll back the internal read lease on `write_frame`.
@@ -370,7 +386,7 @@ fn run_cache_core_end_to_end(_src: &mut Sources) {
     // 7. `evict_frame` on both tiers + `reclaim_all_draining`.
     core.evict_frame(write_frame).unwrap();
     core.evict_frame(first1).unwrap();
-    assert!(core.lookup_best(key, &[tier0, tier1]).is_none());
+    assert!(core.lookup_best(ArenaId::DEFAULT, key, &[tier0, tier1]).is_none());
     let reclaimed = core.reclaim_all_draining();
     assert!(reclaimed == 2);
     assert!(core.tier_ready_count(TierId(0)).unwrap() == 2);
@@ -403,6 +419,8 @@ fn run_sibling_shard_version_range_import(_src: &mut Sources) {
     let desc0 = TierDescriptor {
         id: TierId(0),
         kind: TierKind::HostDram,
+        arena: ArenaId::DEFAULT,
+        local_slot: 0,
         device_id: None,
         host_accessible: true,
         rdma_capable: false,
@@ -454,7 +472,7 @@ fn run_sibling_shard_version_range_import(_src: &mut Sources) {
         ),
     );
     assert!(core.lookup_tier(key_sib, tier0) == Some((written_frame, sibling_ver)));
-    assert!(core.lookup_best(key_sib, &[tier0]) == Some((written_frame, tier0, sibling_ver)));
+    assert!(core.lookup_best(ArenaId::DEFAULT, key_sib, &[tier0]) == Some((written_frame, tier0, sibling_ver)));
 
     // Local minting continues independently in [1, 100) without colliding with 150.
     let (h_local, tok_local) = core.begin_write(tier0, ObjectKey([10, 0, 0, 3])).unwrap();

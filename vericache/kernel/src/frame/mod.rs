@@ -1,7 +1,7 @@
 #![cfg_attr(verus_only, verifier::loop_isolation(false))]
 use crate::{provenance::*, spec::*, timeline::*};
 #[cfg(verus_only)]
-use foundation::tracked::{Frontier, Slot, fold_share, untouched};
+use foundation::tracked::{fold_share, untouched, Frontier, Slot};
 use transfer_core::{context::*, domain::*};
 use vstd::prelude::*;
 #[cfg(verus_only)]
@@ -114,6 +114,10 @@ impl FrameTable {
 
     pub open(crate) spec fn metas_spec(&self) -> Vec<FrameSyncMeta> {
         self.metas
+    }
+
+    pub open spec fn in_flight_frame(&self, f: FrameId) -> bool {
+        Self::is_in_flight_state(self.meta(f).state)
     }
 
     pub open(crate) spec fn frame_size_spec(&self) -> usize {
@@ -243,14 +247,18 @@ impl FrameTable {
                 f.0 < self.metas_spec().len() && self.frame(f).tier.index() == t && self.meta(
                     f,
                 ).state == STATE_EMPTY && self.meta(f).queued() && !self.meta(f).overflow()
-                    && self.meta(f).reusable(self.ovf(f), table)
+                    && !self.meta(f).reserved() && !self.meta(f).token_checked_out() && self.meta(
+                    f,
+                ).reusable(self.ovf(f), table) && forall|j: int|
+                    0 <= j < 4 ==> #[trigger] self.meta(f).inline_read_tickets[j] == Ticket::NONE
             }
         &&& forall|i: int|
             0 <= i < draining.len() ==> {
                 let f = #[trigger] draining[i];
                 f.0 < self.metas_spec().len() && self.frame(f).tier.index() == t && self.meta(
                     f,
-                ).state == STATE_DRAINING && !self.meta(f).queued()
+                ).state == STATE_DRAINING && !self.meta(f).queued() && !self.meta(f).reserved()
+                    && !self.meta(f).token_checked_out()
             }
     }
 
@@ -724,7 +732,7 @@ impl FrameTable {
             self.frame(f).tier == before.frame(f).tier,
             self.valid_frame(f, v),
             self.meta(f).state == before.meta(f).state,
-            self.meta(f).state >= STATE_PUBLISHED,
+            self.meta(f).state != STATE_EMPTY,
             self.meta(f).flags == before.meta(f).flags,
             forall|i: nat|
                 i < self.metas.len() && i != f.0 ==> #[trigger] self.ghosts_spec()@[i]
@@ -934,12 +942,16 @@ impl FrameTable {
         );
     }
 
-    pub open spec fn preserves_initializing(&self, before: &Self, except: Option<FrameId>) -> bool {
+    pub open spec fn is_in_flight_state(state: u8) -> bool {
+        state == STATE_MUTABLE || state == STATE_SEALING
+    }
+
+    pub open spec fn preserves_in_flight(&self, before: &Self, except: Option<FrameId>) -> bool {
         forall|g: FrameId|
-            Some(g) != except && g.0 < before.metas_spec().len() && (#[trigger] before.meta(
-                g,
-            )).state == STATE_INITIALIZING ==> self.meta(g) == before.meta(g) && self.ovf(g)
-                == before.ovf(g) && self.frame(g) == before.frame(g)
+            Some(g) != except && g.0 < before.metas_spec().len() && Self::is_in_flight_state(
+                (#[trigger] before.meta(g)).state,
+            ) ==> self.meta(g) == before.meta(g) && self.ovf(g) == before.ovf(g) && self.frame(g)
+                == before.frame(g)
     }
 
     pub open spec fn published(&self, f: FrameId) -> Option<
@@ -990,6 +1002,8 @@ impl FrameTable {
                 &&& (#[trigger] self.frame(f)).local_shares == before.frame(f).local_shares
                 &&& self.frame(f).fenced_shares == before.frame(f).fenced_shares
                 &&& self.meta(f).active_fenced_leases == before.meta(f).active_fenced_leases
+                &&& (before.frame(f).local_shares.len() > 0 && before.frame(f).cert is Some
+                    ==> self.frame(f).cert is Some)
             }
     }
 

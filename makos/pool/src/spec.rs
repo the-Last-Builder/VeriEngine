@@ -4,9 +4,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
+use vericache::ArenaId;
 
 use crate::keys::align_frame_size;
 use crate::pool::PoolError;
+
+/// Canonical `VeriCache` arena identifier for merged Page-First `StateSpec::Paged` frames.
+pub const PAGED_ARENA: ArenaId = ArenaId(0);
+
+/// Canonical `VeriCache` arena identifier for merged `StateSpec::PerSeq` recurrent frames.
+///
+/// Physical slot `0` is permanently reserved via `reserved_prefix_blocks = 1` for
+/// [`crate::NULL_SLOT_ID`].
+pub const PER_SEQ_ARENA: ArenaId = ArenaId(1);
 
 /// Required per-plane starting byte alignment inside a merged Page-First physical frame.
 ///
@@ -124,6 +134,94 @@ impl PagedFrameLayout {
             frame_size,
             planes,
         }))
+    }
+}
+
+/// Static byte offset and logical size of one `StateSpec::PerSeq` plane inside a merged slot frame.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerSeqPlaneLayout {
+    pub name: String,
+    pub byte_offset: u64,
+    pub logical_bytes: u64,
+}
+
+/// Deterministic merged frame layout across all `StateSpec::PerSeq` planes of a model.
+///
+/// Every per-sequence plane is packed in canonical sorted-name order at [`PAGE_PLANE_ALIGN`]
+/// (128 B) boundaries inside one physical frame, and the total frame stride `frame_size` is
+/// rounded up to 4096 B so every logical sequence slot maps 1:1 to a `VeriCache` frame in
+/// [`PER_SEQ_ARENA`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerSeqFrameLayout {
+    pub frame_size: usize,
+    pub planes: BTreeMap<String, PerSeqPlaneLayout>,
+}
+
+impl PerSeqFrameLayout {
+    /// Computes the canonical merged frame layout across all [`StateSpec::PerSeq`] entries.
+    ///
+    /// Returns `Ok(None)` when `specs` contains no [`StateSpec::PerSeq`] entries (while still
+    /// validating every entry and rejecting duplicate state names).
+    pub fn from_specs(specs: &[StateSpec]) -> Result<Option<Self>, PoolError> {
+        if specs.is_empty() {
+            return Err(PoolError::InvalidConfig {
+                detail: "state specs must not be empty".to_owned(),
+            });
+        }
+        let mut seen_names = BTreeSet::new();
+        let mut per_seq_specs: BTreeMap<String, u64> = BTreeMap::new();
+
+        for spec in specs {
+            spec.validate()?;
+            if !seen_names.insert(spec.name().to_owned()) {
+                return Err(PoolError::InvalidSpec {
+                    name: spec.name().to_owned(),
+                    detail: "duplicate state name".to_owned(),
+                });
+            }
+            if let StateSpec::PerSeq {
+                name,
+                bytes_per_seq,
+            } = spec
+            {
+                per_seq_specs.insert(name.clone(), *bytes_per_seq);
+            }
+        }
+
+        if per_seq_specs.is_empty() {
+            return Ok(None);
+        }
+
+        let mut planes = BTreeMap::new();
+        let mut cursor: u64 = 0;
+        for (name, logical_bytes) in per_seq_specs {
+            let offset =
+                align_up_u64(cursor, PAGE_PLANE_ALIGN).ok_or_else(|| PoolError::InvalidSpec {
+                    name: name.clone(),
+                    detail: "merged per-seq frame offset overflow".to_owned(),
+                })?;
+            let end = offset
+                .checked_add(logical_bytes)
+                .ok_or_else(|| PoolError::InvalidSpec {
+                    name: name.clone(),
+                    detail: "merged per-seq frame byte length overflow".to_owned(),
+                })?;
+            cursor = align_up_u64(end, PAGE_PLANE_ALIGN).ok_or_else(|| PoolError::InvalidSpec {
+                name: name.clone(),
+                detail: "merged per-seq frame aligned size overflow".to_owned(),
+            })?;
+            planes.insert(
+                name.clone(),
+                PerSeqPlaneLayout {
+                    name,
+                    byte_offset: offset,
+                    logical_bytes,
+                },
+            );
+        }
+
+        let frame_size = align_frame_size(cursor)?;
+        Ok(Some(Self { frame_size, planes }))
     }
 }
 
@@ -423,5 +521,35 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn per_seq_frame_layout_packs_sorted_128b_planes_and_aligns_4k() {
+        let paged_only = vec![StateSpec::Paged {
+            name: "kv".to_owned(),
+            bytes_per_token: 256,
+            tokens_per_page: 16,
+        }];
+        assert_eq!(PerSeqFrameLayout::from_specs(&paged_only).unwrap(), None);
+
+        let specs_a = vec![
+            StateSpec::PerSeq {
+                name: "ssm_state".to_owned(),
+                bytes_per_seq: 5000,
+            },
+            StateSpec::PerSeq {
+                name: "conv_state".to_owned(),
+                bytes_per_seq: 100,
+            },
+        ];
+        let specs_b = vec![specs_a[1].clone(), specs_a[0].clone()];
+        let layout_a = PerSeqFrameLayout::from_specs(&specs_a).unwrap().unwrap();
+        let layout_b = PerSeqFrameLayout::from_specs(&specs_b).unwrap().unwrap();
+        assert_eq!(layout_a, layout_b);
+        assert_eq!(layout_a.planes["conv_state"].byte_offset, 0);
+        assert_eq!(layout_a.planes["conv_state"].logical_bytes, 100);
+        assert_eq!(layout_a.planes["ssm_state"].byte_offset, 128);
+        assert_eq!(layout_a.planes["ssm_state"].logical_bytes, 5000);
+        assert_eq!(layout_a.frame_size, 8192);
     }
 }

@@ -7,7 +7,7 @@ use transfer::cuda::CudaStream;
 
 verus! {
 
-impl<'a> CudaBackend<'a> {
+impl CudaBackend {
     proof fn lemma_copy_hop_sync_abort_transition(
         before: &CacheCore,
         mid: &CacheCore,
@@ -22,11 +22,11 @@ impl<'a> CudaBackend<'a> {
             mid.well_formed(),
             after.well_formed(),
             dst_frame.0 < before.frames_spec().metas_spec().len(),
-            before.frames_spec().meta(dst_frame).state != STATE_INITIALIZING,
+            !FrameTable::is_in_flight_state(before.frames_spec().meta(dst_frame).state),
             mid.frames_spec().same_directory(&before.frames_spec()),
             after.frames_spec().same_directory(&mid.frames_spec()),
-            mid.frames_spec().preserves_initializing(&before.frames_spec(), None),
-            after.frames_spec().preserves_initializing(&mid.frames_spec(), Some(dst_frame)),
+            mid.frames_spec().preserves_in_flight(&before.frames_spec(), None),
+            after.frames_spec().preserves_in_flight(&mid.frames_spec(), Some(dst_frame)),
             mid.frames_spec().preserves_fenced_leases(&before.frames_spec()),
             after.frames_spec().preserves_fenced_leases(&mid.frames_spec()),
             after.node_id_spec() == before.node_id_spec(),
@@ -55,11 +55,12 @@ impl<'a> CudaBackend<'a> {
         assert(after.frames_spec().same_directory(&before.frames_spec())) by {
             reveal(FrameTable::same_directory);
         }
-        assert(after.frames_spec().preserves_initializing(&before.frames_spec(), None)) by {
-            reveal(FrameTable::preserves_initializing);
+        assert(after.frames_spec().preserves_in_flight(&before.frames_spec(), None)) by {
+            reveal(FrameTable::preserves_in_flight);
             assert forall|f: FrameId|
-                f.0 < before.frames_spec().metas_spec().len() && (
-                #[trigger] before.frames_spec().meta(f)).state == STATE_INITIALIZING implies {
+                f.0 < before.frames_spec().metas_spec().len() && FrameTable::is_in_flight_state(
+                    (#[trigger] before.frames_spec().meta(f)).state,
+                ) implies {
                 &&& after.frames_spec().meta(f) == before.frames_spec().meta(f)
                 &&& after.frames_spec().frame(f) == before.frames_spec().frame(f)
             } by {
@@ -117,7 +118,7 @@ impl<'a> CudaBackend<'a> {
             src_timeline != self.timeline.timeline_id,
             before_stream.source().source() != self.timeline.stream.source().source(),
             dst_frame.0 < before.frames_spec().metas_spec().len(),
-            before.frames_spec().meta(dst_frame).state != STATE_INITIALIZING,
+            !FrameTable::is_in_flight_state(before.frames_spec().meta(dst_frame).state),
             before.frames_spec().frame(dst_frame).slot.loc == dst_loc,
             after.node_id_spec() == before.node_id_spec(),
             after.instance_id() == before.instance_id(),
@@ -149,8 +150,8 @@ impl<'a> CudaBackend<'a> {
                 },
             mid.frames_spec().same_directory(&before.frames_spec()),
             after.frames_spec().same_layout(&mid.frames_spec()),
-            mid.frames_spec().preserves_initializing(&before.frames_spec(), None),
-            after.frames_spec().preserves_initializing(&mid.frames_spec(), Some(dst_frame)),
+            mid.frames_spec().preserves_in_flight(&before.frames_spec(), None),
+            after.frames_spec().preserves_in_flight(&mid.frames_spec(), Some(dst_frame)),
             mid.frames_spec().preserves_fenced_leases(&before.frames_spec()),
             after.frames_spec().preserves_fenced_leases(&mid.frames_spec()),
             before.ledger_spec()@.submitted.map().submap_of(after.ledger_spec()@.submitted.map()),
@@ -200,11 +201,12 @@ impl<'a> CudaBackend<'a> {
             reveal(FrameTable::same_directory);
             reveal(FrameTable::same_layout);
         }
-        assert(after.frames_spec().preserves_initializing(&before.frames_spec(), None)) by {
-            reveal(FrameTable::preserves_initializing);
+        assert(after.frames_spec().preserves_in_flight(&before.frames_spec(), None)) by {
+            reveal(FrameTable::preserves_in_flight);
             assert forall|f: FrameId|
-                f.0 < before.frames_spec().metas_spec().len() && (
-                #[trigger] before.frames_spec().meta(f)).state == STATE_INITIALIZING implies {
+                f.0 < before.frames_spec().metas_spec().len() && FrameTable::is_in_flight_state(
+                    (#[trigger] before.frames_spec().meta(f)).state,
+                ) implies {
                 &&& after.frames_spec().meta(f) == before.frames_spec().meta(f)
                 &&& after.frames_spec().frame(f) == before.frames_spec().frame(f)
             } by {
@@ -237,7 +239,7 @@ impl<'a> CudaBackend<'a> {
             assert(s != lease_slot as int);
             assert(mid.active_leases_spec()[s] == before.active_leases_spec()[s]);
         }
-        lemma_non_init_frame_disjoint_from_init(before, dst_frame);
+        lemma_non_in_flight_frame_disjoint(before, dst_frame);
         lemma_core_transition_single_event(
             before,
             after,
@@ -302,7 +304,7 @@ impl<'a> CudaBackend<'a> {
             old(core).version_registry_spec() == before.version_registry_spec(),
             old(core).active_leases_spec() == after_hop.active_leases_spec(),
             after_hop.frames_spec().same_directory(&before.frames_spec()),
-            after_hop.frames_spec().preserves_initializing(&before.frames_spec(), None),
+            after_hop.frames_spec().preserves_in_flight(&before.frames_spec(), None),
             after_hop.frames_spec().preserves_fenced_leases(&before.frames_spec()),
             after_hop.active_leases_spec().len() == before.active_leases_spec().len(),
             (hop.src_lease.slot_spec() as usize) < before.active_leases_spec().len(),
@@ -312,15 +314,16 @@ impl<'a> CudaBackend<'a> {
                     ==> #[trigger] after_hop.active_leases_spec()[s]
                     == before.active_leases_spec()[s],
             old(core).active_lease_matches(hop.src_lease),
+            old(core).active_leases_spec()[hop.src_lease.slot_spec() as int]->Some_0.internal,
             old(core).active_leases_spec()[hop.src_lease.slot_spec() as int]->Some_0.share@
                 == src_cap.share(),
             hop.src_lease.frame_spec() == hop.src_frame,
             hop.src_frame.0 < old(core).frames_spec().metas_spec().len(),
             hop.dst_frame.0 < before.frames_spec().metas_spec().len(),
             hop.dst_frame.0 < old(core).frames_spec().metas_spec().len(),
-            before.frames_spec().meta(hop.dst_frame).state != STATE_INITIALIZING,
+            !FrameTable::is_in_flight_state(before.frames_spec().meta(hop.dst_frame).state),
             before.frames_spec().frame(hop.dst_frame).slot == hop.dst_slot@,
-            old(core).frames_spec().meta(hop.dst_frame).state == STATE_INITIALIZING,
+            old(core).frames_spec().meta(hop.dst_frame).state == STATE_SEALING,
             !old(core).frames_spec().meta(hop.dst_frame).queued(),
             old(core).frames_spec().frame(hop.dst_frame).tier == hop.dst_tier,
             old(core).frames_spec().frame(hop.dst_frame).slot == hop.dst_slot@,
@@ -392,7 +395,7 @@ impl<'a> CudaBackend<'a> {
         hide(CudaBackend::well_formed);
         hide(FrameTable::same_directory);
         hide(FrameTable::same_layout);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(FrameTable::preserves_fenced_leases);
         let ghost dst_frame = hop.dst_frame;
         let ghost dst_loc = hop.dst_slot@.loc;
@@ -413,6 +416,7 @@ impl<'a> CudaBackend<'a> {
                 )] == x);
             }
             lemma_returned_reads_by_ticket(core, hop.src_frame, src_cap, ticket);
+            lemma_core_wf_facts(core);
         }
         core.release_local_lease(
             hop.src_lease,
@@ -425,17 +429,18 @@ impl<'a> CudaBackend<'a> {
             assert(core.frames_spec().metas_spec().len()
                 == after_hop.frames_spec().metas_spec().len() && core.frames_spec().meta(
                 dst_frame,
-            ).state == STATE_INITIALIZING && !core.frames_spec().meta(dst_frame).queued()
+            ).state == STATE_SEALING && !core.frames_spec().meta(dst_frame).queued()
                 && core.frames_spec().frame(dst_frame) == after_hop.frames_spec().frame(dst_frame))
                 by {
                 reveal(FrameTable::same_directory);
-                reveal(FrameTable::preserves_initializing);
+                reveal(FrameTable::preserves_in_flight);
             }
             assert(slot_frontier(dst_tok).readers.subset_of(core.citations())) by {
                 broadcast use vstd::iset::group_iset_lemmas;
 
             }
             Self::lemma_ticket_covers_self(&core.timelines_spec(), ticket, ev);
+            lemma_core_wf_facts(core);
         }
         let write_handle = WriteHandle {
             frame: hop.dst_frame,
@@ -450,15 +455,16 @@ impl<'a> CudaBackend<'a> {
                 reveal(FrameTable::same_directory);
                 reveal(FrameTable::same_layout);
             }
-            assert(core.frames_spec().preserves_initializing(
+            assert(core.frames_spec().preserves_in_flight(
                 &after_hop.frames_spec(),
                 Some(dst_frame),
             )) by {
-                reveal(FrameTable::preserves_initializing);
+                reveal(FrameTable::preserves_in_flight);
                 assert forall|f: FrameId|
-                    f.0 < after_hop.frames_spec().metas_spec().len() && (
-                    #[trigger] after_hop.frames_spec().meta(f)).state == STATE_INITIALIZING && f
-                        != dst_frame implies {
+                    f.0 < after_hop.frames_spec().metas_spec().len()
+                        && FrameTable::is_in_flight_state(
+                        (#[trigger] after_hop.frames_spec().meta(f)).state,
+                    ) && f != dst_frame implies {
                     &&& core.frames_spec().meta(f) == after_hop.frames_spec().meta(f)
                     &&& core.frames_spec().frame(f) == after_hop.frames_spec().frame(f)
                 } by {
@@ -561,7 +567,7 @@ impl<'a> CudaBackend<'a> {
             old(core).version_registry_spec() == before.version_registry_spec(),
             old(core).active_leases_spec() == after_hop.active_leases_spec(),
             after_hop.frames_spec().same_directory(&before.frames_spec()),
-            after_hop.frames_spec().preserves_initializing(&before.frames_spec(), None),
+            after_hop.frames_spec().preserves_in_flight(&before.frames_spec(), None),
             after_hop.frames_spec().preserves_fenced_leases(&before.frames_spec()),
             after_hop.active_leases_spec().len() == before.active_leases_spec().len(),
             (hop.src_lease.slot_spec() as usize) < before.active_leases_spec().len(),
@@ -571,19 +577,21 @@ impl<'a> CudaBackend<'a> {
                     ==> #[trigger] after_hop.active_leases_spec()[s]
                     == before.active_leases_spec()[s],
             old(core).active_lease_matches(hop.src_lease),
+            old(core).active_leases_spec()[hop.src_lease.slot_spec() as int]->Some_0.internal,
             old(core).active_leases_spec()[hop.src_lease.slot_spec() as int]->Some_0.share@
                 == src_cap.share(),
             hop.src_lease.frame_spec() == hop.src_frame,
             hop.src_frame.0 < old(core).frames_spec().metas_spec().len(),
             hop.dst_frame.0 < before.frames_spec().metas_spec().len(),
             hop.dst_frame.0 < old(core).frames_spec().metas_spec().len(),
-            before.frames_spec().meta(hop.dst_frame).state != STATE_INITIALIZING,
+            !FrameTable::is_in_flight_state(before.frames_spec().meta(hop.dst_frame).state),
             before.frames_spec().frame(hop.dst_frame).slot == hop.dst_slot@,
-            old(core).frames_spec().meta(hop.dst_frame).state == STATE_INITIALIZING,
+            old(core).frames_spec().meta(hop.dst_frame).state == STATE_SEALING,
             !old(core).frames_spec().meta(hop.dst_frame).queued(),
             old(core).frames_spec().frame(hop.dst_frame).tier == dst_tier,
             hop.dst_tier == dst_tier,
             old(core).frames_spec().frame(hop.dst_frame).slot == hop.dst_slot@,
+            old(core).frames_spec().frame(hop.dst_frame).bound_key == Some(hop.key),
             old(core).frames_spec().frame(hop.dst_frame).bound_version == Some(hop.version),
             old(core).frames_spec().frame(hop.dst_frame).token is None,
             old(core).frames_spec().versions_spec()@.contains_key(hop.version),
@@ -680,7 +688,7 @@ impl<'a> CudaBackend<'a> {
         hide(CudaBackend::well_formed);
         hide(FrameTable::same_directory);
         hide(FrameTable::same_layout);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(FrameTable::preserves_fenced_leases);
         let ghost knows_val = knows;
         proof {
@@ -730,6 +738,7 @@ impl<'a> CudaBackend<'a> {
                 )] == x);
             }
             lemma_returned_reads_by_ticket(core, hop.src_frame, src_cap, ticket);
+            lemma_core_wf_facts(core);
         }
         let ghost before_finish = *core;
         core.finish_copy_hop(
@@ -846,7 +855,7 @@ impl<'a> CudaBackend<'a> {
         hide(CudaBackend::well_formed);
         hide(FrameTable::same_directory);
         hide(FrameTable::same_layout);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(FrameTable::preserves_fenced_leases);
         let ghost before = *core;
         let ghost before_stream = *src_stream;

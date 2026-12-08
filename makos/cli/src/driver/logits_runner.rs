@@ -67,7 +67,7 @@ impl LogitsRunner for GpuModelRunner<'_> {
             let mut cursor = 0usize;
             while cursor < prompts.len() {
                 let win_end =
-                    self.plan_window_end(session.ledger_ref(), cursor, &req_lens, batch_size)?;
+                    self.plan_window_end(session.cache(), cursor, &req_lens, batch_size)?;
                 let win_len = win_end - cursor;
 
                 let mut leases = Vec::with_capacity(win_len);
@@ -81,7 +81,7 @@ impl LogitsRunner for GpuModelRunner<'_> {
                     let global = cursor + local;
                     let (lease, plan) = self
                         .pool
-                        .lease(session.ledger(), req_lens[global])
+                        .lease(session.cache_mut(), req_lens[global])
                         .map_err(map_pool_err)?;
                     self.engine.apply_copy_plan_async(&plan)?;
                     leases.push(lease);
@@ -149,7 +149,7 @@ impl LogitsRunner for GpuModelRunner<'_> {
                 }
 
                 drop(leases);
-                let _ = self.pool.poll(session.ledger()).map_err(map_pool_err)?;
+                let _ = self.pool.poll(session.cache_mut()).map_err(map_pool_err)?;
                 for local in 0..win_len {
                     results[cursor + local] = Some(GeneratedTrajectory {
                         output_tokens: std::mem::take(&mut outputs[local]),
@@ -193,7 +193,7 @@ impl LogitsRunner for GpuModelRunner<'_> {
             let mut cursor = 0usize;
             while cursor < items.len() {
                 let win_end =
-                    self.plan_window_end(session.ledger_ref(), cursor, &req_lens, batch_size)?;
+                    self.plan_window_end(session.cache(), cursor, &req_lens, batch_size)?;
                 let win_len = win_end - cursor;
 
                 let mut leases = Vec::with_capacity(win_len);
@@ -204,7 +204,7 @@ impl LogitsRunner for GpuModelRunner<'_> {
                     let global = cursor + local;
                     let (lease, plan) = self
                         .pool
-                        .lease(session.ledger(), req_lens[global])
+                        .lease(session.cache_mut(), req_lens[global])
                         .map_err(map_pool_err)?;
                     self.engine.apply_copy_plan_async(&plan)?;
                     leases.push(lease);
@@ -265,7 +265,7 @@ impl LogitsRunner for GpuModelRunner<'_> {
                 }
 
                 drop(leases);
-                let _ = self.pool.poll(session.ledger()).map_err(map_pool_err)?;
+                let _ = self.pool.poll(session.cache_mut()).map_err(map_pool_err)?;
                 for local in 0..win_len {
                     results[cursor + local] = Some(TeacherForceResult {
                         steps: std::mem::take(&mut steps_vec[local]),
@@ -303,14 +303,14 @@ impl LogitsRunner for GpuModelRunner<'_> {
             let mut cursor = 0usize;
             while cursor < prompts.len() {
                 let win_end =
-                    self.plan_window_end(session.ledger_ref(), cursor, &req_lens, batch_size)?;
+                    self.plan_window_end(session.cache(), cursor, &req_lens, batch_size)?;
                 let win_prompts = &prompts[cursor..win_end];
 
                 let mut leases = Vec::with_capacity(win_prompts.len());
                 for &p in win_prompts {
                     let (lease, plan) = self
                         .pool
-                        .lease(session.ledger(), p.len())
+                        .lease(session.cache_mut(), p.len())
                         .map_err(map_pool_err)?;
                     self.engine.apply_copy_plan_async(&plan)?;
                     leases.push(lease);
@@ -320,7 +320,7 @@ impl LogitsRunner for GpuModelRunner<'_> {
                 out.extend(rows);
 
                 drop(leases);
-                let _ = self.pool.poll(session.ledger()).map_err(map_pool_err)?;
+                let _ = self.pool.poll(session.cache_mut()).map_err(map_pool_err)?;
                 cursor = win_end;
             }
             Ok(())
@@ -343,7 +343,7 @@ impl LogitsRunner for GpuModelRunner<'_> {
             let mut cursor = 0usize;
             while cursor < items.len() {
                 let win_end =
-                    self.plan_window_end(session.ledger_ref(), cursor, &req_lens, batch_size)?;
+                    self.plan_window_end(session.cache(), cursor, &req_lens, batch_size)?;
                 let win_items = &items[cursor..win_end];
 
                 let mut leases = Vec::with_capacity(win_items.len());
@@ -352,7 +352,7 @@ impl LogitsRunner for GpuModelRunner<'_> {
                 for &(prefix, tok) in win_items {
                     let (mut lease, plan) = self
                         .pool
-                        .lease(session.ledger(), prefix.len().saturating_add(1))
+                        .lease(session.cache_mut(), prefix.len().saturating_add(1))
                         .map_err(map_pool_err)?;
                     self.engine.apply_copy_plan_async(&plan)?;
                     // Isolate single-token decode invariance by populating each prefix at bs=1.
@@ -368,7 +368,7 @@ impl LogitsRunner for GpuModelRunner<'_> {
                 out.extend(rows);
 
                 drop(leases);
-                let _ = self.pool.poll(session.ledger()).map_err(map_pool_err)?;
+                let _ = self.pool.poll(session.cache_mut()).map_err(map_pool_err)?;
                 cursor = win_end;
             }
             Ok(())

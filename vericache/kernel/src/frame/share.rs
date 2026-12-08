@@ -21,6 +21,7 @@ impl FrameTable {
     pub(super) fn pin_share(
         &mut self,
         f: FrameId,
+        target_state: u8,
         fenced: bool,
         Tracked(instance): Tracked<&TransferInstance>,
         Tracked(names): Tracked<&mut ShareSource>,
@@ -28,28 +29,51 @@ impl FrameTable {
     ) -> (r: Result<Tracked<ShareCap>, CoreError>)
         requires
             old(self).consistent(v),
+            target_state == STATE_MUTABLE || target_state == STATE_SEALING || target_state
+                == STATE_PUBLISHED,
+            fenced ==> target_state == STATE_PUBLISHED,
             instance.id() == v.id(),
             old(names).well_formed(),
             old(names).id() == v.id(),
             old(names).node() == v.node,
         ensures
-            final(self).preserves_initializing(old(self), None),
+            final(self).preserves_in_flight(
+                old(self),
+                if target_state == STATE_PUBLISHED {
+                    None
+                } else {
+                    Some(f)
+                },
+            ),
             final(self).same_directory(old(self)),
             final(self).same_other_pins(old(self), Some(f)),
             final(self).metas.len() == old(self).metas.len(),
+            f.0 < old(self).metas.len() ==> final(self).frame(f).cert == old(self).frame(f).cert,
             final(self).consistent(v),
             final(names).well_formed(),
             final(names).id() == v.id(),
             final(names).node() == v.node,
             r.is_ok() && !old(self).frame(f).live_shares().contains(old(names).next_share())
                 ==> final(names).names() == old(names).names().tail(),
-            r.is_ok() == (f.0 < old(self).metas.len() && old(self).meta(f).state == STATE_PUBLISHED
-                && if fenced {
+            r.is_ok() == (f.0 < old(self).metas.len() && old(self).meta(f).state == target_state
+                && !old(self).meta(f).token_checked_out() && if fenced {
                 old(self).meta(f).active_fenced_leases < u16::MAX
             } else {
                 old(self).meta(f).active_local_reads < u32::MAX
             }),
-            r.is_ok() ==> final(self).meta(f).state == STATE_PUBLISHED,
+            r.is_ok() ==> final(self).meta(f).state == target_state && !final(self).meta(
+                f,
+            ).token_checked_out() && (if fenced {
+                final(self).meta(f).active_fenced_leases == old(self).meta(f).active_fenced_leases
+                    + 1 && final(self).meta(f).active_local_reads == old(self).meta(
+                    f,
+                ).active_local_reads
+            } else {
+                final(self).meta(f).active_local_reads == old(self).meta(f).active_local_reads + 1
+                    && final(self).meta(f).active_fenced_leases == old(self).meta(
+                    f,
+                ).active_fenced_leases
+            }),
             match r {
                 Err(_) => *final(self) == *old(self) && *final(names) == *old(names),
                 Ok(cap) => {
@@ -67,6 +91,14 @@ impl FrameTable {
                         readers: ISet::empty(),
                     })
                     &&& final(self).frame(f).slot == g.slot
+                    &&& final(self).frame(f).tier == g.tier
+                    &&& final(self).frame(f).bound_key == g.bound_key
+                    &&& final(self).frame(f).bound_version == g.bound_version
+                    &&& final(self).frame(f).token is Some
+                    &&& final(self).frame(f).frontier().last_writer == g.frontier().last_writer
+                    &&& final(self).meta(f).queued() == old(self).meta(f).queued()
+                    &&& final(self).meta(f).reserved() == old(self).meta(f).reserved()
+                    &&& final(self).meta(f).last_write_ticket == old(self).meta(f).last_write_ticket
                     &&& final(self).frame(f).local_shares == if fenced {
                         g.local_shares
                     } else {
@@ -81,7 +113,8 @@ impl FrameTable {
             },
     {
         let idx = f.0 as usize;
-        if idx >= self.metas.len() || self.metas[idx].state != STATE_PUBLISHED {
+        if idx >= self.metas.len() || self.metas[idx].state != target_state || (
+        self.metas[idx].flags & FLAG_TOKEN_CHECKED_OUT) != 0 {
             return Err(CoreError::StaleReplica);
         }
         if (!fenced && self.metas[idx].active_local_reads == u32::MAX) || (fenced
@@ -214,11 +247,31 @@ impl FrameTable {
             final(self).overflow_seqs == before.overflow_seqs,
             final(self).meta(f).inline_read_tickets == before.meta(f).inline_read_tickets,
             final(self).meta(f).flags == before.meta(f).flags,
+            final(self).meta(f).state == before.meta(f).state,
+            final(self).meta(f).last_write_ticket == before.meta(f).last_write_ticket,
             final(self).same_directory(&before),
-            final(self).preserves_initializing(&before, None),
+            final(self).preserves_in_flight(
+                &before,
+                if FrameTable::is_in_flight_state(before.meta(f).state) {
+                    Some(f)
+                } else {
+                    None
+                },
+            ),
             final(self).same_other_pins(&before, Some(f)),
             final(self).metas.len() == before.metas.len(),
             f.0 < before.metas.len() ==> final(self).frame(f).slot == before.frame(f).slot,
+            f.0 < before.metas.len() ==> final(self).frame(f).cert == before.frame(f).cert,
+            f.0 < before.metas.len() ==> final(self).frame(f).tier == before.frame(f).tier,
+            f.0 < before.metas.len() ==> final(self).frame(f).bound_key == before.frame(
+                f,
+            ).bound_key,
+            f.0 < before.metas.len() ==> final(self).frame(f).bound_version == before.frame(
+                f,
+            ).bound_version,
+            f.0 < before.metas.len() ==> final(self).frame(f).token is Some,
+            f.0 < before.metas.len() ==> final(self).frame(f).frontier().last_writer
+                == before.frame(f).frontier().last_writer,
             final(self).consistent(v),
             final(self).frame(f).local_shares == (if fenced {
                 before.frame(f).local_shares
@@ -285,6 +338,7 @@ impl FrameTable {
             instance.id() == v.id(),
             v.timelines == *table,
             f.0 < old(self).metas.len(),
+            old(self).meta(f).state != STATE_EMPTY,
             old(self).frame(f).has_pin(cap.share(), fenced),
             old(self).returned_reads(f, cap, k, v),
             table.valid_ticket(k),
@@ -298,11 +352,45 @@ impl FrameTable {
                 k.timeline_id(),
                 k.sequence(),
             ),
-            final(self).preserves_initializing(old(self), None),
+            final(self).preserves_in_flight(
+                old(self),
+                if FrameTable::is_in_flight_state(old(self).meta(f).state) {
+                    Some(f)
+                } else {
+                    None
+                },
+            ),
             final(self).same_directory(old(self)),
             final(self).same_other_pins(old(self), Some(f)),
             final(self).metas.len() == old(self).metas.len(),
             f.0 < old(self).metas.len() ==> final(self).frame(f).slot == old(self).frame(f).slot,
+            f.0 < old(self).metas.len() ==> final(self).frame(f).cert == old(self).frame(f).cert,
+            f.0 < old(self).metas.len() ==> final(self).meta(f).state == old(self).meta(f).state,
+            f.0 < old(self).metas.len() ==> final(self).meta(f).queued() == old(self).meta(
+                f,
+            ).queued(),
+            f.0 < old(self).metas.len() ==> final(self).meta(f).reserved() == old(self).meta(
+                f,
+            ).reserved(),
+            f.0 < old(self).metas.len() ==> final(self).meta(f).token_checked_out() == old(
+                self,
+            ).meta(f).token_checked_out(),
+            f.0 < old(self).metas.len() ==> final(self).meta(f).last_write_ticket == old(self).meta(
+                f,
+            ).last_write_ticket,
+            f.0 < old(self).metas.len() ==> final(self).frame(f).tier == old(self).frame(f).tier,
+            f.0 < old(self).metas.len() ==> final(self).frame(f).bound_key == old(self).frame(
+                f,
+            ).bound_key,
+            f.0 < old(self).metas.len() ==> final(self).frame(f).bound_version == old(self).frame(
+                f,
+            ).bound_version,
+            f.0 < old(self).metas.len() ==> old(self).frame(f).token is Some && final(self).frame(
+                f,
+            ).token is Some,
+            f.0 < old(self).metas.len() ==> final(self).frame(f).frontier().last_writer == old(
+                self,
+            ).frame(f).frontier().last_writer,
             final(self).consistent(v),
             final(self).frame(f).local_shares == (if fenced {
                 old(self).frame(f).local_shares

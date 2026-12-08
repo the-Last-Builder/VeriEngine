@@ -304,12 +304,35 @@ impl CudaTimeline {
             final(core).catalog_spec() == old(core).catalog_spec(),
             final(core).ledger_spec() == old(core).ledger_spec(),
             final(core).spec_spec() == old(core).spec_spec(),
+            final(core).version_registry_spec() == old(core).version_registry_spec(),
+            final(core).version_seq_start_spec() == old(core).version_seq_start_spec(),
+            final(core).next_version_seq_spec() == old(core).next_version_seq_spec(),
+            final(core).version_seq_limit_spec() == old(core).version_seq_limit_spec(),
+            final(core).active_leases_spec() == old(core).active_leases_spec(),
+            final(core).free_lease_slots_spec() == old(core).free_lease_slots_spec(),
+            final(core).lease_generation_spec() == old(core).lease_generation_spec(),
+            final(core).timelines_spec().count_spec() == old(core).timelines_spec().count_spec()
+                + 1,
+            forall|t: TimelineId|
+                t < old(core).timelines_spec().count_spec() ==> {
+                    &&& (#[trigger] final(core).timelines_spec().kinds_spec()[t as int]) == old(
+                        core,
+                    ).timelines_spec().kinds_spec()[t as int]
+                    &&& final(core).timelines_spec().next_seq_spec()[t as int] == old(
+                        core,
+                    ).timelines_spec().next_seq_spec()[t as int]
+                    &&& final(core).timelines_spec().confirmed_seq_spec()[t as int] == old(
+                        core,
+                    ).timelines_spec().confirmed_seq_spec()[t as int]
+                },
+            final(core).timelines_spec().events_spec() == old(core).timelines_spec().events_spec(),
             tl.well_formed(
                 &final(core).timelines_spec(),
                 final(core).node(),
                 &final(core).ledger_spec()@,
             ),
             tl.timeline_id == old(core).timelines_spec().count_spec(),
+            tl.stream.source().source() == stream.source().source(),
             tl.device == device,
             tl.event_ring.len() == slots.len(),
     {
@@ -375,6 +398,7 @@ impl CudaTimeline {
                         &final(core).ledger_spec()@,
                     )
                     &&& tl.timeline_id_spec() == old(core).timelines_spec().count_spec()
+                    &&& tl.stream_spec().source().source() == stream_source.source()
                     &&& tl.device_spec() == device
                     &&& tl.event_ring_spec().len() == ring_len
                 },
@@ -523,6 +547,24 @@ impl CudaTimeline {
                 && self.event_ring[event_slot as usize].generation == generation
                 && self.event_ring[event_slot as usize].recorded_seq
                 <= core.timelines().confirmed_sequences()[timeline as usize],
+        }
+    }
+
+    pub fn sync_point_event_raw_handle(&self, point: SyncPoint) -> Option<usize> {
+        match point {
+            SyncPoint::HostComplete => None,
+            SyncPoint::TimelineEvent { timeline, event_slot, generation } => {
+                if timeline != self.timeline_id || (event_slot as usize) >= self.event_ring.len()
+                    || generation == 0 {
+                    return None;
+                }
+                let slot = &self.event_ring[event_slot as usize];
+                if slot.in_use && slot.generation == generation {
+                    Some(slot.event.raw_handle())
+                } else {
+                    None
+                }
+            },
         }
     }
 

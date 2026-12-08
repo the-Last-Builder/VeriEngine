@@ -35,9 +35,9 @@ pub struct PendingWorkRequest {
     pub kind: PendingKind,
 }
 
-pub struct CompletionQueue<'a> {
+pub struct CompletionQueue {
     pub(super) raw: ffi::RawCqGuard,
-    pub(super) device: &'a DeviceContext,
+    pub(super) device: DeviceContext,
     pub(super) capacity: usize,
     pub(super) in_flight_count: usize,
     #[cfg_attr(not(verus_only), allow(dead_code))]
@@ -48,7 +48,7 @@ pub struct CompletionQueue<'a> {
     pub(super) in_flight_infos: Tracked<SubmittedMap>,
 }
 
-impl<'a> CompletionQueue<'a> {
+impl CompletionQueue {
     pub open(super) spec fn id(&self) -> nat {
         self.cq_id@
     }
@@ -103,11 +103,8 @@ impl<'a> CompletionQueue<'a> {
             == before.capacity() && self.infos().instance_id() == before.infos().instance_id()
     }
 
-    pub fn new(
-        device: &'a DeviceContext,
-        depth: i32,
-        Tracked(name): Tracked<EventSourceToken>,
-    ) -> (r: Result<Self, RdmaError>)
+    pub fn new(device: &DeviceContext, depth: i32, Tracked(name): Tracked<EventSourceToken>) -> (r:
+        Result<Self, RdmaError>)
         requires
             depth > 0,
             name.source().is_rdma_qp(),
@@ -123,8 +120,8 @@ impl<'a> CompletionQueue<'a> {
         }
         Ok(
             Self {
-                raw: ffi::create_cq(device.raw.as_ptr(), depth)?,
-                device,
+                raw: ffi::create_cq(&device.raw, depth)?,
+                device: device.clone_ref(),
                 capacity: depth as usize,
                 in_flight_count: 0,
                 cq_id: Ghost(name.source().id()),
@@ -138,13 +135,13 @@ impl<'a> CompletionQueue<'a> {
         requires
             self.pending().is_empty(),
     {
-        ffi::destroy_cq(self.raw.into_raw())
+        ffi::destroy_cq(self.raw)
     }
 }
 
-pub struct UnconnectedQueuePair<'a> {
+pub struct UnconnectedQueuePair {
     pub(super) raw: ffi::RawQpGuard,
-    pub(super) pd: &'a ProtectionDomain<'a>,
+    pub(super) pd: ProtectionDomain,
     pub(super) cq_address: usize,
     #[cfg_attr(not(verus_only), allow(dead_code))]
     pub(super) cq_id: Ghost<nat>,
@@ -163,8 +160,8 @@ pub enum QueuePairState {
     Reset,
 }
 
-pub struct QueuePair<'a> {
-    pub(super) connection: UnconnectedQueuePair<'a>,
+pub struct QueuePair {
+    pub(super) connection: UnconnectedQueuePair,
     pub(super) effective_max_rd_atomic: u8,
     pub(super) state: QueuePairState,
     pub(super) peer_node: NodeId,
@@ -174,7 +171,7 @@ pub struct QueuePair<'a> {
     pub(super) pending_read_infos: Tracked<SubmittedMap>,
 }
 
-impl<'a> UnconnectedQueuePair<'a> {
+impl UnconnectedQueuePair {
     #[verifier::type_invariant]
     pub(super) open spec fn configured(&self) -> bool {
         self.config.send_depth > 0 && self.config.max_send_sge > 0 && self.pd.node()
@@ -198,7 +195,7 @@ impl<'a> UnconnectedQueuePair<'a> {
     }
 
     pub fn new(
-        pd: &'a ProtectionDomain<'a>,
+        pd: &ProtectionDomain,
         cq: &CompletionQueue,
         depth: u32,
         port: u8,
@@ -233,7 +230,7 @@ impl<'a> UnconnectedQueuePair<'a> {
     }
 
     pub fn new_with_config(
-        pd: &'a ProtectionDomain<'a>,
+        pd: &ProtectionDomain,
         cq: &CompletionQueue,
         config: QueuePairConfig,
         port: u8,
@@ -264,11 +261,11 @@ impl<'a> UnconnectedQueuePair<'a> {
             return Err(RdmaError(22));
         }
         let (lid, mtu, global, gid) = ffi::port(pd.context.raw.as_ptr(), port, gid_index)?;
-        let (raw, number) = ffi::create_qp(pd.raw.as_ptr(), cq.raw.as_ptr(), config)?;
+        let (raw, number) = ffi::create_qp(&pd.raw, &cq.raw, config)?;
         Ok(
             Self {
                 raw,
-                pd,
+                pd: pd.clone_ref(),
                 cq_address: cq.raw.as_ptr().addr(),
                 cq_id: Ghost(cq.id()),
                 source: Tracked(source),
@@ -298,11 +295,8 @@ impl<'a> UnconnectedQueuePair<'a> {
     }
 }
 
-pub fn connect_rc<'a>(
-    qp: UnconnectedQueuePair<'a>,
-    peer: QueuePairEndpoint,
-    _peer_node: NodeId,
-) -> (r: Result<QueuePair<'a>, RdmaError>)
+pub fn connect_rc(qp: UnconnectedQueuePair, peer: QueuePairEndpoint, _peer_node: NodeId) -> (r:
+    Result<QueuePair, RdmaError>)
     requires
         qp.source().well_formed(),
         qp.source().source().is_rdma_qp(),
@@ -323,7 +317,7 @@ pub fn connect_rc<'a>(
         use_type_invariant(&qp);
     }
     if let Err(e) = ffi::connect(&qp, peer) {
-        let _ = ffi::destroy_qp(qp.raw.into_raw());
+        let _ = ffi::destroy_qp(&qp.raw);
         return Err(e);
     }
     let eff = if qp.config.max_rd_atomic <= peer.responder_resources() {
@@ -344,7 +338,7 @@ pub fn connect_rc<'a>(
     )
 }
 
-impl<'a> QueuePair<'a> {
+impl QueuePair {
     pub open spec fn id(&self) -> nat {
         self.source().source().id()
     }
@@ -367,7 +361,7 @@ impl<'a> QueuePair<'a> {
         self.peer_node
     }
 
-    pub fn uses_completion_queue(&self, cq: &CompletionQueue<'_>) -> bool {
+    pub fn uses_completion_queue(&self, cq: &CompletionQueue) -> bool {
         self.connection.cq_address == cq.raw.as_ptr().addr()
     }
 
@@ -401,7 +395,7 @@ impl<'a> QueuePair<'a> {
         self.connection.config
     }
 
-    pub fn protection_domain(&self) -> (pd: &'a ProtectionDomain<'a>)
+    pub fn protection_domain(&self) -> (pd: &ProtectionDomain)
         ensures
             pd.id() == self.pd_id(),
             pd.node() == self.source().node(),
@@ -409,7 +403,7 @@ impl<'a> QueuePair<'a> {
         proof {
             use_type_invariant(&self.connection);
         }
-        self.connection.pd
+        &self.connection.pd
     }
 
     pub fn reset_endpoint(&self, psn: u32) -> (r: QueuePairEndpoint)
@@ -489,7 +483,7 @@ impl<'a> QueuePair<'a> {
                 _cq.pending().contains_key(wr_id) ==> (#[trigger] _cq.pending()[wr_id]).kind.qp_id()
                     != self.id(),
     {
-        ffi::destroy_qp(self.connection.raw.into_raw())
+        ffi::destroy_qp(&self.connection.raw)
     }
 }
 

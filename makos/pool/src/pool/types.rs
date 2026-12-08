@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use vericache::{CacheError, EventFence, HitLocation};
+use vericache::{BlockRef, CacheError, EventFence, TierKind};
 
 use crate::spec::StateSpec;
 
@@ -12,18 +12,20 @@ use super::Lease;
 
 /// Permanently reserved slot index used by kernels for invalid or padded rows.
 ///
-/// Slot `0` is never leased to any active sequence.
+/// Slot `0` is never leased to any active sequence (enforced via `reserved_prefix_blocks = 1`
+/// on [`crate::PER_SEQ_ARENA`]).
 pub const NULL_SLOT_ID: u32 = 0;
 
 /// Fixed-capacity configuration for a single-device active state pool.
 #[must_use]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolConfig {
-    /// Total number of physical pages managed by the backing [`PageLedger`] (`0` for unpaged pools).
+    /// Total number of physical pages managed in [`crate::PAGED_ARENA`] (`0` for unpaged pools).
     pub total_pages: u32,
     /// Number of tokens stored per physical page (`>= 1`).
     pub tokens_per_page: u32,
-    /// Total physical per-sequence slots (`0..total_slots`), including reserved slot `0`.
+    /// Total physical per-sequence slots (`0..total_slots`) in [`crate::PER_SEQ_ARENA`],
+    /// including permanently reserved slot `0`.
     pub total_slots: u32,
     /// Whether this pool allocates an exclusive per-sequence slot for each active sequence.
     pub has_per_seq: bool,
@@ -146,7 +148,7 @@ impl PoolConfig {
     }
 }
 
-/// Snapshot of backing page ledger capacity and per-sequence slot capacity.
+/// Snapshot of backing `VeriCache` paged and per-sequence arena capacities.
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolStats {
@@ -296,6 +298,10 @@ impl fmt::Display for PoolError {
 
 impl std::error::Error for PoolError {}
 
+pub(super) fn is_tier_full(err: &CacheError) -> bool {
+    matches!(err, CacheError::TierFull { .. })
+}
+
 pub(super) fn map_cache_err(err: CacheError) -> PoolError {
     PoolError::CacheBridge {
         detail: err.to_string(),
@@ -304,7 +310,7 @@ pub(super) fn map_cache_err(err: CacheError) -> PoolError {
 
 /// Pure-data device copy, zero-fill, and stream-wait plan emitted by pool state transitions.
 #[must_use]
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CopyPlan {
     /// Device-to-device full-page copies `(src_page_id, dst_page_id)` (e.g., partial tail pages).
     pub page_copies: Vec<(u32, u32)>,
@@ -316,29 +322,39 @@ pub struct CopyPlan {
     /// (`cuStreamWaitEvent`) before reading any in-flight source page or slot in this plan.
     #[serde(skip)]
     pub wait_events: Vec<EventFence>,
+    /// Source [`BlockRef`]s pinned for the duration of executing this plan so source pages/slots
+    /// remain immune to eviction until D2D copies finish.
+    #[serde(skip)]
+    pub pinned_sources: Vec<BlockRef>,
 }
 
 impl CopyPlan {
-    /// Returns `true` when no copies or zero-fills are required.
+    /// Returns `true` when no copies, zero-fills, or stream waits are required.
     pub fn is_empty(&self) -> bool {
-        self.page_copies.is_empty() && self.slot_copy.is_none() && self.zero_slots.is_empty()
+        self.page_copies.is_empty()
+            && self.slot_copy.is_none()
+            && self.zero_slots.is_empty()
+            && self.wait_events.is_empty()
     }
 }
 
-/// Output of [`Pool::hydrate_from_ledger`], combining local prefix reuse and multi-tier
-/// `VeriCache` page promotion into a compute-ready [`Lease`].
+/// Output of [`super::Pool::hydrate_from_cache`], combining local prefix reuse and multi-tier
+/// `VeriCache` promotion across [`crate::PAGED_ARENA`] and [`crate::PER_SEQ_ARENA`] into a
+/// compute-ready [`Lease`].
 #[must_use]
 #[derive(Debug)]
 pub struct HydrateResult {
     pub lease: Lease,
     pub copy_plan: CopyPlan,
-    /// Total prefix tokens populated (`local_prefix_pages * tpp + ledger_hit_pages * tpp`
-    /// plus any local partial tail).
+    /// Total prefix tokens populated (`local_prefix_pages * tpp + cache_hit_pages * tpp`
+    /// plus any local partial tail, or exact length for unpaged per-sequence hits).
     pub hydrated_tokens: usize,
     /// Number of full pages reused zero-copy from `local_prefix`.
     pub local_prefix_pages: usize,
     /// Number of additional full pages promoted/pinned from `VeriCache`.
-    pub ledger_hit_pages: usize,
-    /// Per-page local tier location observed prior to promoting each ledger hit page.
-    pub hit_locations: Vec<Option<HitLocation>>,
+    pub cache_hit_pages: usize,
+    /// Per-page local tier observed prior to promoting each cache hit page.
+    pub hit_tiers: Vec<Option<TierKind>>,
+    /// Tier from which the per-sequence state slot was hydrated, if any.
+    pub per_seq_hit_tier: Option<TierKind>,
 }

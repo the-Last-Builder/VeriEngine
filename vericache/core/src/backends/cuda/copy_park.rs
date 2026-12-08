@@ -4,7 +4,7 @@ use foundation::tracked::Frontier;
 
 verus! {
 
-impl<'a> CudaBackend<'a> {
+impl CudaBackend {
     /// Cleanly abort a reserved CUDA copy hop when `enqueue_memcpy` fails.
     pub(super) fn abort_unsubmitted_copy_hop(
         &mut self,
@@ -32,17 +32,23 @@ impl<'a> CudaBackend<'a> {
             old(core).timelines_spec().events_spec() == before_core.timelines_spec().events_spec(),
             old(core).ledger_spec() == before_core.ledger_spec(),
             old(core).frames_spec().same_directory(&before_core.frames_spec()),
-            old(core).frames_spec().preserves_initializing(&before_core.frames_spec(), None),
+            old(core).frames_spec().preserves_in_flight(&before_core.frames_spec(), None),
             hop.src_frame.0 < old(core).frames_spec().metas_spec().len(),
             hop.dst_frame.0 < old(core).frames_spec().metas_spec().len(),
             hop.dst_frame.0 < before_core.frames_spec().metas_spec().len(),
-            before_core.frames_spec().meta(hop.dst_frame).state != STATE_INITIALIZING,
+            !FrameTable::is_in_flight_state(before_core.frames_spec().meta(hop.dst_frame).state),
             hop.src_lease.frame_spec() == hop.src_frame,
             old(core).active_lease_matches(hop.src_lease),
+            old(core).active_leases_spec()[hop.src_lease.slot_spec() as int]->Some_0.internal,
             old(core).active_leases_spec()[hop.src_lease.slot_spec() as int]->Some_0.share@
                 == src_cap.share(),
-            old(core).frames_spec().meta(hop.dst_frame).state == STATE_INITIALIZING,
+            old(core).frames_spec().meta(hop.dst_frame).state == STATE_SEALING,
             !old(core).frames_spec().meta(hop.dst_frame).queued(),
+            !old(core).frames_spec().meta(hop.dst_frame).overflow(),
+            forall|j: int|
+                0 <= j < 4 ==> old(core).timelines_spec().retired(
+                    #[trigger] old(core).frames_spec().meta(hop.dst_frame).inline_read_tickets[j],
+                ),
             old(core).frames_spec().frame(hop.dst_frame).token is None,
             old(core).frames_spec().frame(hop.dst_frame).tier == hop.dst_tier,
             old(core).frames_spec().frame(hop.dst_frame).slot == hop.dst_slot@,
@@ -68,15 +74,21 @@ impl<'a> CudaBackend<'a> {
             final(core).well_formed(),
             final(self).well_formed(final(core)),
             final(self).device == old(self).device,
+            final(self).arena == old(self).arena,
+            final(self).local_slot == old(self).local_slot,
             final(self).gpu_tier == old(self).gpu_tier,
             final(self).gpu_first_frame == old(self).gpu_first_frame,
             final(self).gpu_num_frames == old(self).gpu_num_frames,
             final(self).same_pinned_layout(old(self)),
             final(self).timeline.timeline_id == old(self).timeline.timeline_id,
+            final(self).timeline.stream.source().source() == old(
+                self,
+            ).timeline.stream.source().source(),
             final(core).node_id_spec() == old(core).node_id_spec(),
             final(core).instance_id() == old(core).instance_id(),
             final(core).tiers_spec() == old(core).tiers_spec(),
             final(core).spec_spec() == old(core).spec_spec(),
+            final(core).version_registry_spec() == old(core).version_registry_spec(),
             core_transition(
                 &before_core,
                 final(core),
@@ -85,15 +97,19 @@ impl<'a> CudaBackend<'a> {
                     Some(old(self).timeline.stream.source().source()),
                 ),
             ),
+            final(self).active_gpu_puts@ == old(self).active_gpu_puts@,
     {
         hide(CacheCore::well_formed);
         hide(replica_valid);
         hide(complete_receipts);
         hide(FrameTable::same_directory);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(FrameTable::same_other_pins);
         hide(TimelineTable::ticket_covers);
         let ghost after_hop_core = *core;
+        proof {
+            lemma_core_wf_facts(core);
+        }
         core.abort_copy_hop(
             hop,
             Tracked(src_cap),
@@ -107,12 +123,12 @@ impl<'a> CudaBackend<'a> {
             assert(core.frames_spec().same_directory(&before_core.frames_spec())) by {
                 reveal(FrameTable::same_directory);
             }
-            assert(core.frames_spec().preserves_initializing(
+            assert(core.frames_spec().preserves_in_flight(
                 &before_core.frames_spec(),
                 Some(hop.dst_frame),
             )) by {
                 reveal(FrameTable::same_directory);
-                reveal(FrameTable::preserves_initializing);
+                reveal(FrameTable::preserves_in_flight);
             }
             lemma_cuda_events_preserved_same(
                 core.timelines_spec().events_spec()@,
@@ -175,7 +191,7 @@ impl<'a> CudaBackend<'a> {
                 && before_core.version_seq_limit_spec() == after_hop_core.version_seq_limit_spec(),
             old(core).frames_spec() == after_hop_core.frames_spec(),
             after_hop_core.frames_spec().same_directory(&before_core.frames_spec()),
-            after_hop_core.frames_spec().preserves_initializing(&before_core.frames_spec(), None),
+            after_hop_core.frames_spec().preserves_in_flight(&before_core.frames_spec(), None),
             after_hop_core.timelines_spec().count_spec()
                 == before_core.timelines_spec().count_spec(),
             after_hop_core.timelines_spec().next_seq_spec()
@@ -235,7 +251,7 @@ impl<'a> CudaBackend<'a> {
             hop.src_frame.0 < old(core).frames_spec().metas_spec().len(),
             hop.dst_frame.0 < old(core).frames_spec().metas_spec().len(),
             hop.dst_frame.0 < before_core.frames_spec().metas_spec().len(),
-            before_core.frames_spec().meta(hop.dst_frame).state != STATE_INITIALIZING,
+            !FrameTable::is_in_flight_state(before_core.frames_spec().meta(hop.dst_frame).state),
             hop.src_slot@ == old(core).frames_spec().frame(hop.src_frame).slot,
             hop.dst_slot@ == old(core).frames_spec().frame(hop.dst_frame).slot,
             hop.src_slot@.loc != hop.dst_slot@.loc,
@@ -243,7 +259,7 @@ impl<'a> CudaBackend<'a> {
             hop.src_slot@.slot_len == old(core).frames_spec().tier_frame_size(old(self).gpu_tier),
             hop.dst_slot@.is_full(),
             hop.dst_slot@.slot_len == old(core).frames_spec().tier_frame_size(old(self).gpu_tier),
-            old(core).frames_spec().meta(hop.dst_frame).state == STATE_INITIALIZING,
+            old(core).frames_spec().meta(hop.dst_frame).state == STATE_SEALING,
             !old(core).frames_spec().meta(hop.dst_frame).queued(),
             old(core).frames_spec().frame(hop.dst_frame).tier == hop.dst_tier,
             old(core).frames_spec().frame(hop.dst_frame).bound_key == Some(hop.key),
@@ -260,6 +276,7 @@ impl<'a> CudaBackend<'a> {
             replica_valid(after_hop_core.ledger_spec()@, old(core).node(), hop.src_cert@),
             hop.src_lease.frame_spec() == hop.src_frame,
             old(core).active_lease_matches(hop.src_lease),
+            old(core).active_leases_spec()[hop.src_lease.slot_spec() as int]->Some_0.internal,
             old(core).active_leases_spec()[hop.src_lease.slot_spec() as int]->Some_0.share@
                 == src_cap.share(),
             src_cap.well_formed(),
@@ -289,15 +306,21 @@ impl<'a> CudaBackend<'a> {
             final(core).well_formed(),
             final(self).well_formed(final(core)),
             final(self).device == old(self).device,
+            final(self).arena == old(self).arena,
+            final(self).local_slot == old(self).local_slot,
             final(self).gpu_tier == old(self).gpu_tier,
             final(self).gpu_first_frame == old(self).gpu_first_frame,
             final(self).gpu_num_frames == old(self).gpu_num_frames,
             final(self).same_pinned_layout(old(self)),
             final(self).timeline.timeline_id == old(self).timeline.timeline_id,
+            final(self).timeline.stream.source().source() == old(
+                self,
+            ).timeline.stream.source().source(),
             final(core).node_id_spec() == old(core).node_id_spec(),
             final(core).instance_id() == old(core).instance_id(),
             final(core).tiers_spec() == old(core).tiers_spec(),
             final(core).spec_spec() == old(core).spec_spec(),
+            final(core).version_registry_spec() == old(core).version_registry_spec(),
             core_transition(
                 &before_core,
                 final(core),
@@ -312,6 +335,13 @@ impl<'a> CudaBackend<'a> {
                 &&& ((hop.dst_tier == old(self).gpu_tier && final(self).owns_gpu(dst_frame))
                     || final(self).owns_pinned_host(dst_frame))
             },
+            final(self).active_gpu_puts@ == old(self).active_gpu_puts@ || (
+            final(self).active_gpu_puts@ == old(self).active_gpu_puts@.push(
+                final(self).active_gpu_puts@.last(),
+            ) && (final(self).active_gpu_puts@.last().action matches PendingGpuAction::Publish {
+                only_if_current,
+                ..
+            } ==> only_if_current)),
     {
         hide(CacheCore::well_formed);
         hide(replica_valid);
@@ -319,7 +349,7 @@ impl<'a> CudaBackend<'a> {
         hide(copy_effect);
         hide(effect_implies);
         hide(FrameTable::same_directory);
-        hide(FrameTable::preserves_initializing);
+        hide(FrameTable::preserves_in_flight);
         hide(FrameTable::same_other_pins);
         hide(TimelineTable::ticket_covers);
         let ghost after_copy_core = *core;
@@ -376,7 +406,7 @@ impl<'a> CudaBackend<'a> {
             assert(core.frames_spec().same_directory(&before_core.frames_spec())) by {
                 reveal(FrameTable::same_directory);
             }
-            assert(core.frames_spec().preserves_initializing(
+            assert(core.frames_spec().preserves_in_flight(
                 &before_core.frames_spec(),
                 Some(hop.dst_frame),
             ) && core.frames_spec().meta(hop.dst_frame) == after_copy_core.frames_spec().meta(
@@ -385,7 +415,7 @@ impl<'a> CudaBackend<'a> {
                 hop.dst_frame,
             )) by {
                 reveal(FrameTable::same_directory);
-                reveal(FrameTable::preserves_initializing);
+                reveal(FrameTable::preserves_in_flight);
             }
             assert(ev.source.succeeds_on_observe());
             lemma_cuda_single_event_covered(
@@ -461,6 +491,8 @@ impl<'a> CudaBackend<'a> {
             final(core).well_formed(),
             final(self).well_formed(final(core)),
             final(self).device_spec() == old(self).device_spec(),
+            final(self).arena_spec() == old(self).arena_spec(),
+            final(self).local_slot_spec() == old(self).local_slot_spec(),
             final(self).gpu_tier_spec() == old(self).gpu_tier_spec(),
             final(self).gpu_first_frame_spec() == old(self).gpu_first_frame_spec(),
             final(self).gpu_num_frames_spec() == old(self).gpu_num_frames_spec(),
@@ -468,15 +500,25 @@ impl<'a> CudaBackend<'a> {
             final(self).timeline_spec().timeline_id_spec() == old(
                 self,
             ).timeline_spec().timeline_id_spec(),
+            final(self).timeline_spec().stream_spec().source().source() == old(
+                self,
+            ).timeline_spec().stream_spec().source().source(),
             final(core).node_id_spec() == old(core).node_id_spec(),
             final(core).instance_id() == old(core).instance_id(),
             final(core).tiers_spec() == old(core).tiers_spec(),
+            final(core).has_version_registry() == old(core).has_version_registry(),
             old(core).spec_spec()@.versions_monotonic(final(core).spec_spec()@),
             core_transition(old(core), final(core), old(self).poll_footprint()),
             forall|f: FrameId| #[trigger]
-                old(self).poll_footprint().touched_init_frames.contains(f) ==> old(
+                old(self).poll_footprint().touched_in_flight_frames.contains(f) ==> old(
                     core,
                 ).frames_spec().frame(f).token is Some,
+            forall|i: int|
+                0 <= i < final(self).active_gpu_puts_spec()@.len() ==> old(
+                    self,
+                ).active_gpu_puts_spec()@.contains(
+                    #[trigger] final(self).active_gpu_puts_spec()@[i],
+                ),
     {
         hide(CacheCore::well_formed);
         hide(replica_valid);
@@ -502,9 +544,9 @@ impl<'a> CudaBackend<'a> {
             assert(core.frames_spec().same_layout(&before_sync_core.frames_spec())) by {
                 reveal(FrameTable::same_layout);
             }
-            assert(core.frames_spec().preserves_initializing(&before_sync_core.frames_spec(), None))
+            assert(core.frames_spec().preserves_in_flight(&before_sync_core.frames_spec(), None))
                 by {
-                reveal(FrameTable::preserves_initializing);
+                reveal(FrameTable::preserves_in_flight);
             }
             assert forall|u: TimelineId|
                 u < before_sync_core.timelines_spec().count_spec() && u
@@ -521,6 +563,136 @@ impl<'a> CudaBackend<'a> {
         }
         let ghost after_sync_core = *core;
         let res = match self.poll_completions(core, Tracked(instance)) {
+            Ok(cr) => Ok(cr),
+            Err((e, _)) => Err(e),
+        };
+        proof {
+            lemma_versions_monotonic_trans(
+                before_sync_core.spec_spec()@,
+                after_sync_core.spec_spec()@,
+                core.spec_spec()@,
+            );
+            lemma_core_transition_trans_same(&before_sync_core, &after_sync_core, core, fp);
+        }
+        res
+    }
+
+    /// Synchronize the backend CUDA stream and poll/publish completed writes with
+    /// pre-bound `VersionBinding`s.
+    pub fn synchronize_with_bindings(
+        &mut self,
+        core: &mut CacheCore,
+        Tracked(instance): Tracked<&TransferInstance>,
+        Tracked(pending_bindings): Tracked<&mut Map<VersionId, VersionBinding>>,
+    ) -> (r: BackendResult<CudaPollReport>)
+        requires
+            old(core).well_formed(),
+            old(core).all_versions_bound(),
+            old(self).well_formed(old(core)),
+            cuda_puts_bindings_covered(old(self).active_gpu_puts_spec()@, *old(pending_bindings)),
+            instance.id() == old(core).instance_id(),
+        ensures
+            final(core).well_formed(),
+            final(core).all_versions_bound(),
+            final(self).well_formed(final(core)),
+            cuda_puts_bindings_covered(
+                final(self).active_gpu_puts_spec()@,
+                *final(pending_bindings),
+            ),
+            forall|v: VersionId|
+                #![trigger old(pending_bindings).contains_key(v)]
+                old(pending_bindings).contains_key(v)
+                    && !crate::backends::device::device_put_binding_versions(
+                    old(self).pending_puts_spec(),
+                ).contains(v) ==> {
+                    let after_bindings = *final(pending_bindings);
+                    after_bindings.contains_key(v) && after_bindings[v] == old(pending_bindings)[v]
+                },
+            final(self).device_spec() == old(self).device_spec(),
+            final(self).arena_spec() == old(self).arena_spec(),
+            final(self).local_slot_spec() == old(self).local_slot_spec(),
+            final(self).gpu_tier_spec() == old(self).gpu_tier_spec(),
+            final(self).gpu_first_frame_spec() == old(self).gpu_first_frame_spec(),
+            final(self).gpu_num_frames_spec() == old(self).gpu_num_frames_spec(),
+            final(self).same_pinned_layout(old(self)),
+            final(self).timeline_spec().timeline_id_spec() == old(
+                self,
+            ).timeline_spec().timeline_id_spec(),
+            final(self).timeline_spec().stream_spec().source().source() == old(
+                self,
+            ).timeline_spec().stream_spec().source().source(),
+            final(core).node_id_spec() == old(core).node_id_spec(),
+            final(core).instance_id() == old(core).instance_id(),
+            final(core).tiers_spec() == old(core).tiers_spec(),
+            final(core).has_version_registry() == old(core).has_version_registry(),
+            old(core).spec_spec()@.versions_monotonic(final(core).spec_spec()@),
+            core_transition(old(core), final(core), old(self).poll_footprint()),
+            forall|f: FrameId| #[trigger]
+                old(self).poll_footprint().touched_in_flight_frames.contains(f) ==> old(
+                    core,
+                ).frames_spec().frame(f).token is Some,
+            forall|i: int|
+                0 <= i < final(self).active_gpu_puts_spec()@.len() ==> old(
+                    self,
+                ).active_gpu_puts_spec()@.contains(
+                    #[trigger] final(self).active_gpu_puts_spec()@[i],
+                ),
+    {
+        hide(CacheCore::well_formed);
+        hide(replica_valid);
+        hide(complete_receipts);
+        let ghost before_sync_core = *core;
+        let ghost before_self = *self;
+        let ghost fp = self.poll_footprint();
+        proof {
+            lemma_cuda_poll_footprint_frames(self, core);
+        }
+        let sync_res = self.timeline.synchronize(core, Tracked(instance));
+        proof {
+            lemma_cuda_backend_after_poll_events(
+                self.active_gpu_puts@,
+                &before_sync_core,
+                core,
+                self.gpu_tier,
+                self.gpu_first_frame,
+                self.gpu_num_frames,
+                self.gpu_buffer.space(),
+                &self.pinned_host,
+                self.timeline.timeline_id,
+            );
+            assert(core.frames_spec().same_layout(&before_sync_core.frames_spec())) by {
+                reveal(FrameTable::same_layout);
+            }
+            assert(core.frames_spec().preserves_in_flight(&before_sync_core.frames_spec(), None))
+                by {
+                reveal(FrameTable::preserves_in_flight);
+            }
+            assert forall|u: TimelineId|
+                u < before_sync_core.timelines_spec().count_spec() && u
+                    != self.timeline.timeline_id implies (
+            #[trigger] core.timelines_spec().confirmed_seq_spec()[u as int])
+                == before_sync_core.timelines_spec().confirmed_seq_spec()[u as int] by {
+                assert(core.timelines_spec().confirmed_seq_spec()[u as int]
+                    == before_sync_core.timelines_spec().confirmed_seq_spec()[u as int]);
+            }
+            lemma_core_transition_after_retirement(&before_sync_core, core, fp, None, None);
+            assert(core.all_versions_bound()) by {
+                reveal(FrameTable::same_directory);
+            }
+        }
+        if let Err(e) = sync_res {
+            return Err(e);
+        }
+        let ghost after_sync_core = *core;
+        proof {
+            assert(before_self.poll_footprint() == self.poll_footprint());
+            assert(before_self.pending_puts_spec() == self.pending_puts_spec());
+        }
+        let res = match self.poll_completions_with_bindings(
+            core,
+            Tracked(instance),
+            Tracked(pending_bindings),
+        ) {
             Ok(cr) => Ok(cr),
             Err((e, _)) => Err(e),
         };

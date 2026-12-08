@@ -1,9 +1,9 @@
 use super::*;
 #[cfg(verus_only)]
-use crate::timeline::{BITMAP_CAPACITY, DataOperation, TimelineTable, window_matches};
+use crate::timeline::{window_matches, DataOperation, TimelineTable, BITMAP_CAPACITY};
 use crate::timeline::{PendingOperation, SlidingBitmap};
 #[cfg(verus_only)]
-use foundation::tracked::{EventInfo, closure_from};
+use foundation::tracked::{closure_from, EventInfo};
 #[cfg(verus_only)]
 use transfer::context::SlotToken;
 use transfer::context::{
@@ -154,15 +154,40 @@ pub open(crate) spec fn slab_bound_open(
 }
 
 /// Registered RDMA `MemoryRegion` bound to a contiguous slab of `CacheCore` frames.
-pub struct RegisteredSlab<'a> {
+pub struct RegisteredSlab {
     pub(crate) core_id: Option<u64>,
-    pub(crate) mr: rdma::MemoryRegion<'a>,
+    pub(crate) mr: rdma::MemoryRegion,
     pub(crate) tier: TierId,
     pub(crate) first_frame: FrameId,
     pub(crate) num_frames: u32,
 }
 
-impl<'a> RegisteredSlab<'a> {
+impl RegisteredSlab {
+    pub fn clone_ref(&self) -> (r: Self)
+        ensures
+            r.tier_spec() == self.tier_spec(),
+            r.first_frame_spec() == self.first_frame_spec(),
+            r.num_frames_spec() == self.num_frames_spec(),
+            r.mr_spec().well_formed() == self.mr_spec().well_formed(),
+            r.mr_spec().instance_id() == self.mr_spec().instance_id(),
+            r.mr_spec().node() == self.mr_spec().node(),
+            r.mr_spec().space() == self.mr_spec().space(),
+            r.mr_spec().pd_id() == self.mr_spec().pd_id(),
+            r.mr_spec().access() == self.mr_spec().access(),
+            r.mr_spec().num_slots() == self.mr_spec().num_slots(),
+            r.mr_spec().slot_len() == self.mr_spec().slot_len(),
+            r.mr_spec().gpu_device_spec() == self.mr_spec().gpu_device_spec(),
+            r.mr_spec().gdr_ordering_spec() == self.mr_spec().gdr_ordering_spec(),
+    {
+        Self {
+            core_id: self.core_id,
+            mr: self.mr.clone_ref(),
+            tier: self.tier,
+            first_frame: self.first_frame,
+            num_frames: self.num_frames,
+        }
+    }
+
     pub open(crate) spec fn num_frames_spec(&self) -> u32 {
         self.num_frames
     }
@@ -175,7 +200,7 @@ impl<'a> RegisteredSlab<'a> {
         self.tier
     }
 
-    pub open(crate) spec fn mr_spec(&self) -> rdma::MemoryRegion<'a> {
+    pub open(crate) spec fn mr_spec(&self) -> rdma::MemoryRegion {
         self.mr
     }
 
@@ -212,7 +237,7 @@ impl<'a> RegisteredSlab<'a> {
 
     pub open spec fn registration_valid<B: RdmaRegisterableSlab>(
         core: &CacheCore,
-        pd: &rdma::ProtectionDomain<'_>,
+        pd: &rdma::ProtectionDomain,
         buffer: &B,
         tier: TierId,
         first_frame: FrameId,
@@ -231,11 +256,11 @@ impl<'a> RegisteredSlab<'a> {
         &&& slab_bound_to_core(core, tier, first_frame, num_frames, buffer.reg_space())
     }
 
-    /// Register a slab for sharing across multiple QPs on `pd`.
+    /// Register a slab for RDMA access on `pd`.
     pub fn register_slab<B: RdmaRegisterableSlab>(
         core: &CacheCore,
-        pd: &'a rdma::ProtectionDomain<'a>,
-        buffer: &'a B,
+        pd: &rdma::ProtectionDomain,
+        buffer: &B,
         tier: TierId,
         first_frame: FrameId,
         num_frames: u32,
@@ -274,11 +299,11 @@ impl<'a> RegisteredSlab<'a> {
         Ok(slab)
     }
 
-    /// Register a host slab for sharing across multiple QPs on `pd`.
+    /// Register a host slab for RDMA access on `pd`.
     pub fn register_host<B: RdmaRegisterableSlab>(
         core: &CacheCore,
-        pd: &'a rdma::ProtectionDomain<'a>,
-        buffer: &'a B,
+        pd: &rdma::ProtectionDomain,
+        buffer: &B,
         tier: TierId,
         first_frame: FrameId,
         num_frames: u32,
@@ -301,11 +326,11 @@ impl<'a> RegisteredSlab<'a> {
         Self::register_slab(core, pd, buffer, tier, first_frame, num_frames, flags)
     }
 
-    /// Register a gpu slab for sharing across multiple QPs on `pd`.
+    /// Register a gpu slab for RDMA access on `pd`.
     pub fn register_gpu<B: RdmaRegisterableSlab>(
         core: &CacheCore,
-        pd: &'a rdma::ProtectionDomain<'a>,
-        buffer: &'a B,
+        pd: &rdma::ProtectionDomain,
+        buffer: &B,
         tier: TierId,
         first_frame: FrameId,
         num_frames: u32,
@@ -441,9 +466,9 @@ pub open(crate) spec fn completed_pulls_wf(
 /// Invariant tying active control-WR leases (`Binding`, `Unbinding`, `Revoking`) to
 /// pending entries in `cq` and guaranteeing distinct `wr_id`s across active control WRs.
 #[verifier::opaque]
-pub open(crate) spec fn rdma_control_leases_match_cq<'a>(
+pub open(crate) spec fn rdma_control_leases_match_cq(
     leases: Seq<ActiveRemoteLease>,
-    pool: &WindowPool<'a>,
+    pool: &WindowPool,
     cq: rdma::CqSnapshot,
     next_control_wr_id: u64,
 ) -> bool {
@@ -475,9 +500,9 @@ pub open(crate) spec fn rdma_control_leases_match_cq<'a>(
 /// Every checked-out MW slot (`Binding`, `Bound`, `Invalidating`) in `pool` is owned
 /// by an entry in `leases` (so draining `leases` guarantees `pool` can `dealloc_all`).
 #[verifier::opaque]
-pub open(crate) spec fn rdma_pool_slots_owned_by_leases<'a>(
+pub open(crate) spec fn rdma_pool_slots_owned_by_leases(
     leases: Seq<ActiveRemoteLease>,
-    pool: &WindowPool<'a>,
+    pool: &WindowPool,
 ) -> bool {
     forall|s: int|
         0 <= s < pool.slots.len() && ((#[trigger] pool.slots[s]).state is Binding
@@ -500,10 +525,10 @@ impl ActiveRemoteLease {
             || self.state == RemoteLeaseState::Revoking
     }
 
-    pub open(crate) spec fn valid<'a>(
+    pub open(crate) spec fn valid(
         &self,
-        pool: &WindowPool<'a>,
-        qp: &rdma::QueuePair<'a>,
+        pool: &WindowPool,
+        qp: &rdma::QueuePair,
         core: &CacheCore,
     ) -> bool {
         &&& self.frame.0 < core.frames_spec().metas_spec().len()
@@ -723,10 +748,10 @@ pub open spec fn rdma_pinned_shares_disjoint(leases: Seq<ActiveRemoteLease>) -> 
 
 /// Opaque validity of all active remote leases.
 #[verifier::opaque]
-pub open spec fn rdma_leases_valid<'a>(
+pub open spec fn rdma_leases_valid(
     leases: Seq<ActiveRemoteLease>,
-    pool: &WindowPool<'a>,
-    qp: &rdma::QueuePair<'a>,
+    pool: &WindowPool,
+    qp: &rdma::QueuePair,
     core: &CacheCore,
 ) -> bool {
     &&& rdma_leases_disjoint(leases)
@@ -778,25 +803,23 @@ pub(super) proof fn lemma_rdma_leases_push_index(
 
 /// Pluggable RDMA peer backend built strictly over `CacheCore`'s verified
 /// transaction API and `vericache-transfer`'s Type-2 MW / single-key revocation API.
-pub struct RdmaBackend<'a> {
+pub struct RdmaBackend {
     pub(crate) core_id: Option<u64>,
     pub(crate) timeline_id: TimelineId,
     pub(crate) peer_node: NodeId,
-    pub(crate) qp: rdma::QueuePair<'a>,
-    pub(crate) cq: rdma::CompletionQueue<'a>,
+    pub(crate) qp: rdma::QueuePair,
+    pub(crate) cq: rdma::CompletionQueue,
     pub(crate) bitmap: SlidingBitmap,
     pub(crate) in_flight_ops: [Option<PendingOperation>; BITMAP_SLOTS],
-    pub(crate) window_pool: WindowPool<'a>,
-    pub(crate) host_mr: Option<RegisteredSlab<'a>>,
-    pub(crate) gpu_mr: Option<RegisteredSlab<'a>>,
-    pub(crate) shared_host_mr: Option<&'a RegisteredSlab<'a>>,
-    pub(crate) shared_gpu_mr: Option<&'a RegisteredSlab<'a>>,
+    pub(crate) window_pool: WindowPool,
+    pub(crate) host_mrs: Vec<RegisteredSlab>,
+    pub(crate) gpu_mrs: Vec<RegisteredSlab>,
     pub(crate) active_leases: Vec<ActiveRemoteLease>,
     pub(crate) next_control_wr_id: u64,
     pub(crate) completed_pulls: [Option<(u64, Result<(), i32>)>; BITMAP_SLOTS],
 }
 
-impl<'a> RdmaBackend<'a> {
+impl RdmaBackend {
     pub open(crate) spec fn completed_pulls_spec(&self) -> [Option<
         (u64, Result<(), i32>),
     >; BITMAP_SLOTS] {
@@ -815,19 +838,11 @@ impl<'a> RdmaBackend<'a> {
         self.bitmap
     }
 
-    pub open(crate) spec fn shared_host_mr_spec(&self) -> Option<&'a RegisteredSlab<'a>> {
-        self.shared_host_mr
-    }
-
-    pub open(crate) spec fn shared_gpu_mr_spec(&self) -> Option<&'a RegisteredSlab<'a>> {
-        self.shared_gpu_mr
-    }
-
     pub open(crate) spec fn timeline_id_spec(&self) -> TimelineId {
         self.timeline_id
     }
 
-    pub open(crate) spec fn qp_spec(&self) -> rdma::QueuePair<'a> {
+    pub open(crate) spec fn qp_spec(&self) -> rdma::QueuePair {
         self.qp
     }
 
@@ -839,79 +854,372 @@ impl<'a> RdmaBackend<'a> {
         self.peer_node
     }
 
-    pub open(crate) spec fn window_pool_spec(&self) -> WindowPool<'a> {
+    pub open(crate) spec fn window_pool_spec(&self) -> WindowPool {
         self.window_pool
     }
 
-    pub open(crate) spec fn cq_spec(&self) -> rdma::CompletionQueue<'a> {
+    pub open(crate) spec fn cq_spec(&self) -> rdma::CompletionQueue {
         self.cq
     }
 
-    pub open(crate) spec fn host_mr_spec(&self) -> Option<RegisteredSlab<'a>> {
-        self.host_mr
+    pub open(crate) spec fn host_mrs_spec(&self) -> Vec<RegisteredSlab> {
+        self.host_mrs
     }
 
-    pub open(crate) spec fn gpu_mr_spec(&self) -> Option<RegisteredSlab<'a>> {
-        self.gpu_mr
+    pub open(crate) spec fn gpu_mrs_spec(&self) -> Vec<RegisteredSlab> {
+        self.gpu_mrs
     }
 
     pub open(crate) spec fn pending(&self) -> Map<u64, TransferEvent> {
         rdma_data_events(rdma::CqSnapshot::of(self.cq))
     }
 
-    pub open(crate) spec fn effective_host_mr_spec(&self) -> Option<RegisteredSlab<'a>> {
-        match self.host_mr {
-            Some(s) => Some(s),
-            None => match self.shared_host_mr {
-                Some(s) => Some(*s),
-                None => None,
-            },
+    pub open(crate) spec fn host_mrs_wf(&self, core: &CacheCore) -> bool {
+        &&& forall|i: int|
+            0 <= i < self.host_mrs@.len() ==> {
+                let s = #[trigger] self.host_mrs@[i];
+                s.well_formed(core, self.window_pool.pd()) && s.mr.gpu_device_spec() is None
+            }
+        &&& forall|i: int, j: int|
+            0 <= i < j < self.host_mrs@.len() ==> (#[trigger] self.host_mrs@[i]).tier != (
+            #[trigger] self.host_mrs@[j]).tier
+    }
+
+    pub open(crate) spec fn gpu_mrs_wf(&self, core: &CacheCore) -> bool {
+        &&& forall|i: int|
+            0 <= i < self.gpu_mrs@.len() ==> {
+                let s = #[trigger] self.gpu_mrs@[i];
+                s.well_formed(core, self.window_pool.pd()) && s.mr.gpu_device_spec() is Some
+            }
+        &&& forall|i: int, j: int|
+            0 <= i < j < self.gpu_mrs@.len() ==> (#[trigger] self.gpu_mrs@[i]).tier != (
+            #[trigger] self.gpu_mrs@[j]).tier
+    }
+
+    pub open(crate) spec fn host_mr_for_tier_spec(&self, tier: TierId) -> Option<RegisteredSlab> {
+        if exists|i: int|
+            0 <= i < self.host_mrs@.len() && (#[trigger] self.host_mrs@[i]).tier == tier {
+            let idx = choose|i: int|
+                0 <= i < self.host_mrs@.len() && (#[trigger] self.host_mrs@[i]).tier == tier;
+            Some(self.host_mrs@[idx])
+        } else {
+            None
         }
     }
 
-    pub open(crate) spec fn effective_gpu_mr_spec(&self) -> Option<RegisteredSlab<'a>> {
-        match self.gpu_mr {
-            Some(s) => Some(s),
-            None => match self.shared_gpu_mr {
-                Some(s) => Some(*s),
-                None => None,
-            },
+    pub open(crate) spec fn gpu_mr_for_tier_spec(&self, tier: TierId) -> Option<RegisteredSlab> {
+        if exists|i: int|
+            0 <= i < self.gpu_mrs@.len() && (#[trigger] self.gpu_mrs@[i]).tier == tier {
+            let idx = choose|i: int|
+                0 <= i < self.gpu_mrs@.len() && (#[trigger] self.gpu_mrs@[i]).tier == tier;
+            Some(self.gpu_mrs@[idx])
+        } else {
+            None
         }
     }
 
-    pub(crate) fn effective_host_mr(&self) -> (r: Option<&RegisteredSlab<'a>>)
+    pub open(crate) spec fn host_mr_for_frame_spec(&self, frame: FrameId) -> Option<
+        RegisteredSlab,
+    > {
+        if exists|i: int|
+            0 <= i < self.host_mrs@.len() && (#[trigger] self.host_mrs@[i]).owns(frame) {
+            let idx = choose|i: int|
+                0 <= i < self.host_mrs@.len() && (#[trigger] self.host_mrs@[i]).owns(frame);
+            Some(self.host_mrs@[idx])
+        } else {
+            None
+        }
+    }
+
+    pub open(crate) spec fn gpu_mr_for_frame_spec(&self, frame: FrameId) -> Option<RegisteredSlab> {
+        if exists|i: int|
+            0 <= i < self.gpu_mrs@.len() && (#[trigger] self.gpu_mrs@[i]).owns(frame) {
+            let idx = choose|i: int|
+                0 <= i < self.gpu_mrs@.len() && (#[trigger] self.gpu_mrs@[i]).owns(frame);
+            Some(self.gpu_mrs@[idx])
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn host_mr_for_tier(&self, tier: TierId) -> (r: Option<&RegisteredSlab>)
         requires
-            !(self.host_mr is Some && self.shared_host_mr is Some),
+            forall|i: int, j: int|
+                0 <= i < j < self.host_mrs@.len() ==> self.host_mrs@[i].tier
+                    != self.host_mrs@[j].tier,
         ensures
             match r {
-                None => self.effective_host_mr_spec() is None,
-                Some(s) => self.effective_host_mr_spec() == Some(*s),
+                None => self.host_mr_for_tier_spec(tier) is None,
+                Some(s) => self.host_mr_for_tier_spec(tier) == Some(*s) && s.tier == tier,
             },
     {
-        match &self.host_mr {
-            Some(s) => Some(s),
-            None => match self.shared_host_mr {
-                Some(s) => Some(s),
-                None => None,
+        let mut i: usize = 0;
+        while i < self.host_mrs.len()
+            invariant
+                i <= self.host_mrs@.len(),
+                forall|a: int, b: int|
+                    0 <= a < b < self.host_mrs@.len() ==> self.host_mrs@[a].tier
+                        != self.host_mrs@[b].tier,
+                forall|k: int| 0 <= k < i ==> (#[trigger] self.host_mrs@[k]).tier != tier,
+            decreases self.host_mrs@.len() - i,
+        {
+            if self.host_mrs[i].tier.as_index() == tier.as_index() {
+                proof {
+                    assert(self.host_mrs@[i as int].tier == tier);
+                    let idx = choose|k: int|
+                        0 <= k < self.host_mrs@.len() && (#[trigger] self.host_mrs@[k]).tier
+                            == tier;
+                    if idx < i as int {
+                        assert(self.host_mrs@[idx].tier != self.host_mrs@[i as int].tier);
+                    } else if idx > i as int {
+                        assert(self.host_mrs@[i as int].tier != self.host_mrs@[idx].tier);
+                    }
+                    assert(idx == i as int);
+                }
+                return Some(&self.host_mrs[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub(crate) fn gpu_mr_for_tier(&self, tier: TierId) -> (r: Option<&RegisteredSlab>)
+        requires
+            forall|i: int, j: int|
+                0 <= i < j < self.gpu_mrs@.len() ==> self.gpu_mrs@[i].tier != self.gpu_mrs@[j].tier,
+        ensures
+            match r {
+                None => self.gpu_mr_for_tier_spec(tier) is None,
+                Some(s) => self.gpu_mr_for_tier_spec(tier) == Some(*s) && s.tier == tier,
             },
+    {
+        let mut i: usize = 0;
+        while i < self.gpu_mrs.len()
+            invariant
+                i <= self.gpu_mrs@.len(),
+                forall|a: int, b: int|
+                    0 <= a < b < self.gpu_mrs@.len() ==> self.gpu_mrs@[a].tier
+                        != self.gpu_mrs@[b].tier,
+                forall|k: int| 0 <= k < i ==> (#[trigger] self.gpu_mrs@[k]).tier != tier,
+            decreases self.gpu_mrs@.len() - i,
+        {
+            if self.gpu_mrs[i].tier.as_index() == tier.as_index() {
+                proof {
+                    assert(self.gpu_mrs@[i as int].tier == tier);
+                    let idx = choose|k: int|
+                        0 <= k < self.gpu_mrs@.len() && (#[trigger] self.gpu_mrs@[k]).tier == tier;
+                    if idx < i as int {
+                        assert(self.gpu_mrs@[idx].tier != self.gpu_mrs@[i as int].tier);
+                    } else if idx > i as int {
+                        assert(self.gpu_mrs@[i as int].tier != self.gpu_mrs@[idx].tier);
+                    }
+                    assert(idx == i as int);
+                }
+                return Some(&self.gpu_mrs[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub open(crate) spec fn slab_for_frame_spec(
+        slabs: Seq<RegisteredSlab>,
+        frame: FrameId,
+    ) -> Option<RegisteredSlab> {
+        if exists|i: int| 0 <= i < slabs.len() && (#[trigger] slabs[i]).owns(frame) {
+            let idx = choose|i: int| 0 <= i < slabs.len() && (#[trigger] slabs[i]).owns(frame);
+            Some(slabs[idx])
+        } else {
+            None
         }
     }
 
-    pub(crate) fn effective_gpu_mr(&self) -> (r: Option<&RegisteredSlab<'a>>)
+    pub(crate) fn slab_for_frame(slabs: &Vec<RegisteredSlab>, frame: FrameId) -> (r: Option<
+        &RegisteredSlab,
+    >)
         requires
-            !(self.gpu_mr is Some && self.shared_gpu_mr is Some),
+            forall|i: int, j: int|
+                0 <= i < j < slabs@.len() ==> !(slabs@[i].owns(frame) && slabs@[j].owns(frame)),
         ensures
             match r {
-                None => self.effective_gpu_mr_spec() is None,
-                Some(s) => self.effective_gpu_mr_spec() == Some(*s),
+                None => RdmaBackend::slab_for_frame_spec(slabs@, frame) is None,
+                Some(s) => RdmaBackend::slab_for_frame_spec(slabs@, frame) == Some(*s) && s.owns(
+                    frame,
+                ),
             },
     {
-        match &self.gpu_mr {
-            Some(s) => Some(s),
-            None => match self.shared_gpu_mr {
-                Some(s) => Some(s),
-                None => None,
+        let mut i: usize = 0;
+        while i < slabs.len()
+            invariant
+                i <= slabs@.len(),
+                forall|a: int, b: int|
+                    0 <= a < b < slabs@.len() ==> !(slabs@[a].owns(frame) && slabs@[b].owns(frame)),
+                forall|k: int| 0 <= k < i ==> !(#[trigger] slabs@[k]).owns(frame),
+            decreases slabs@.len() - i,
+        {
+            if slabs[i].owns_frame(frame) {
+                proof {
+                    let idx = choose|k: int|
+                        0 <= k < slabs@.len() && (#[trigger] slabs@[k]).owns(frame);
+                    if idx < i as int {
+                        assert(!(slabs@[idx].owns(frame) && slabs@[i as int].owns(frame)));
+                    } else if idx > i as int {
+                        assert(!(slabs@[i as int].owns(frame) && slabs@[idx].owns(frame)));
+                    }
+                    assert(idx == i as int);
+                }
+                return Some(&slabs[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub(crate) fn host_mr_for_frame(&self, frame: FrameId) -> (r: Option<&RegisteredSlab>)
+        requires
+            forall|i: int, j: int|
+                0 <= i < j < self.host_mrs@.len() ==> !(self.host_mrs@[i].owns(frame)
+                    && self.host_mrs@[j].owns(frame)),
+        ensures
+            match r {
+                None => self.host_mr_for_frame_spec(frame) is None,
+                Some(s) => self.host_mr_for_frame_spec(frame) == Some(*s) && s.owns(frame),
             },
+    {
+        let mut i: usize = 0;
+        while i < self.host_mrs.len()
+            invariant
+                i <= self.host_mrs@.len(),
+                forall|a: int, b: int|
+                    0 <= a < b < self.host_mrs@.len() ==> !(self.host_mrs@[a].owns(frame)
+                        && self.host_mrs@[b].owns(frame)),
+                forall|k: int| 0 <= k < i ==> !(#[trigger] self.host_mrs@[k]).owns(frame),
+            decreases self.host_mrs@.len() - i,
+        {
+            if self.host_mrs[i].owns_frame(frame) {
+                proof {
+                    let idx = choose|k: int|
+                        0 <= k < self.host_mrs@.len() && (#[trigger] self.host_mrs@[k]).owns(frame);
+                    if idx < i as int {
+                        assert(!(self.host_mrs@[idx].owns(frame) && self.host_mrs@[i as int].owns(
+                            frame,
+                        )));
+                    } else if idx > i as int {
+                        assert(!(self.host_mrs@[i as int].owns(frame) && self.host_mrs@[idx].owns(
+                            frame,
+                        )));
+                    }
+                    assert(idx == i as int);
+                }
+                return Some(&self.host_mrs[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub(crate) fn gpu_mr_for_frame(&self, frame: FrameId) -> (r: Option<&RegisteredSlab>)
+        requires
+            forall|i: int, j: int|
+                0 <= i < j < self.gpu_mrs@.len() ==> !(self.gpu_mrs@[i].owns(frame)
+                    && self.gpu_mrs@[j].owns(frame)),
+        ensures
+            match r {
+                None => self.gpu_mr_for_frame_spec(frame) is None,
+                Some(s) => self.gpu_mr_for_frame_spec(frame) == Some(*s) && s.owns(frame),
+            },
+    {
+        let mut i: usize = 0;
+        while i < self.gpu_mrs.len()
+            invariant
+                i <= self.gpu_mrs@.len(),
+                forall|a: int, b: int|
+                    0 <= a < b < self.gpu_mrs@.len() ==> !(self.gpu_mrs@[a].owns(frame)
+                        && self.gpu_mrs@[b].owns(frame)),
+                forall|k: int| 0 <= k < i ==> !(#[trigger] self.gpu_mrs@[k]).owns(frame),
+            decreases self.gpu_mrs@.len() - i,
+        {
+            if self.gpu_mrs[i].owns_frame(frame) {
+                proof {
+                    let idx = choose|k: int|
+                        0 <= k < self.gpu_mrs@.len() && (#[trigger] self.gpu_mrs@[k]).owns(frame);
+                    if idx < i as int {
+                        assert(!(self.gpu_mrs@[idx].owns(frame) && self.gpu_mrs@[i as int].owns(
+                            frame,
+                        )));
+                    } else if idx > i as int {
+                        assert(!(self.gpu_mrs@[i as int].owns(frame) && self.gpu_mrs@[idx].owns(
+                            frame,
+                        )));
+                    }
+                    assert(idx == i as int);
+                }
+                return Some(&self.gpu_mrs[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub(crate) proof fn lemma_mr_frame_ownership_disjoint(&self, core: &CacheCore, frame: FrameId)
+        requires
+            self.well_formed(core),
+        ensures
+            forall|i: int, j: int|
+                0 <= i < j < self.host_mrs@.len() ==> !(self.host_mrs@[i].owns(frame)
+                    && self.host_mrs@[j].owns(frame)),
+            forall|i: int, j: int|
+                0 <= i < j < self.gpu_mrs@.len() ==> !(self.gpu_mrs@[i].owns(frame)
+                    && self.gpu_mrs@[j].owns(frame)),
+    {
+        reveal(slab_bound_to_core);
+        assert forall|i: int, j: int| 0 <= i < j < self.host_mrs@.len() implies !(
+        self.host_mrs@[i].owns(frame) && self.host_mrs@[j].owns(frame)) by {
+            if self.host_mrs@[i].owns(frame) && self.host_mrs@[j].owns(frame) {
+                let si = self.host_mrs@[i];
+                let sj = self.host_mrs@[j];
+                lemma_slab_frame_slot(
+                    core,
+                    si.tier,
+                    si.first_frame,
+                    si.num_frames,
+                    si.mr.space(),
+                    frame,
+                );
+                lemma_slab_frame_slot(
+                    core,
+                    sj.tier,
+                    sj.first_frame,
+                    sj.num_frames,
+                    sj.mr.space(),
+                    frame,
+                );
+                assert(si.tier == sj.tier);
+            }
+        }
+        assert forall|i: int, j: int| 0 <= i < j < self.gpu_mrs@.len() implies !(
+        self.gpu_mrs@[i].owns(frame) && self.gpu_mrs@[j].owns(frame)) by {
+            if self.gpu_mrs@[i].owns(frame) && self.gpu_mrs@[j].owns(frame) {
+                let si = self.gpu_mrs@[i];
+                let sj = self.gpu_mrs@[j];
+                lemma_slab_frame_slot(
+                    core,
+                    si.tier,
+                    si.first_frame,
+                    si.num_frames,
+                    si.mr.space(),
+                    frame,
+                );
+                lemma_slab_frame_slot(
+                    core,
+                    sj.tier,
+                    sj.first_frame,
+                    sj.num_frames,
+                    sj.mr.space(),
+                    frame,
+                );
+                assert(si.tier == sj.tier);
+            }
         }
     }
 
@@ -931,24 +1239,8 @@ impl<'a> RdmaBackend<'a> {
         &&& self.cq.infos().instance_id() == core.instance_id()
         &&& self.window_pool.well_formed()
         &&& self.window_pool.node() == core.node()
-        &&& !(self.host_mr is Some && self.shared_host_mr is Some)
-        &&& !(self.gpu_mr is Some && self.shared_gpu_mr is Some)
-        &&& match self.host_mr {
-            None => true,
-            Some(ref s) => s.well_formed(core, self.window_pool.pd()),
-        }
-        &&& match self.gpu_mr {
-            None => true,
-            Some(ref s) => s.well_formed(core, self.window_pool.pd()),
-        }
-        &&& match self.shared_host_mr {
-            None => true,
-            Some(s) => s.well_formed_shared(core, self.window_pool.pd()),
-        }
-        &&& match self.shared_gpu_mr {
-            None => true,
-            Some(s) => s.well_formed_shared(core, self.window_pool.pd()),
-        }
+        &&& self.host_mrs_wf(core)
+        &&& self.gpu_mrs_wf(core)
         &&& rdma_window_wf(
             self.in_flight_ops,
             self.bitmap,
@@ -975,27 +1267,6 @@ impl<'a> RdmaBackend<'a> {
             self.next_control_wr_id,
         )
         &&& rdma_pool_slots_owned_by_leases(self.active_leases@, &self.window_pool)
-    }
-
-    pub(crate) proof fn lemma_effective_slabs_wf(&self, core: &CacheCore)
-        requires
-            self.well_formed(core),
-        ensures
-            self.effective_host_mr_spec() matches Some(s) ==> s.well_formed(
-                core,
-                self.window_pool.pd(),
-            ),
-            self.effective_gpu_mr_spec() matches Some(s) ==> s.well_formed(
-                core,
-                self.window_pool.pd(),
-            ),
-    {
-        if let Some(s) = self.shared_host_mr {
-            s.lemma_shared_wf_iff(core, self.window_pool.pd());
-        }
-        if let Some(s) = self.shared_gpu_mr {
-            s.lemma_shared_wf_iff(core, self.window_pool.pd());
-        }
     }
 
     pub open(crate) spec fn completed_pull_spec(&self, seq: u64) -> Option<Result<(), i32>> {
@@ -1036,10 +1307,8 @@ impl<'a> RdmaBackend<'a> {
             final(self).bitmap == old(self).bitmap,
             final(self).in_flight_ops == old(self).in_flight_ops,
             final(self).window_pool == old(self).window_pool,
-            final(self).host_mr == old(self).host_mr,
-            final(self).gpu_mr == old(self).gpu_mr,
-            final(self).shared_host_mr == old(self).shared_host_mr,
-            final(self).shared_gpu_mr == old(self).shared_gpu_mr,
+            final(self).host_mrs == old(self).host_mrs,
+            final(self).gpu_mrs == old(self).gpu_mrs,
             final(self).active_leases == old(self).active_leases,
             final(self).next_control_wr_id == old(self).next_control_wr_id,
             r == old(self).completed_pull_spec(seq),
@@ -1084,7 +1353,7 @@ impl<'a> RdmaBackend<'a> {
         self.window_pool.free_count()
     }
 
-    pub fn protection_domain(&self) -> (pd: &'a rdma::ProtectionDomain<'a>)
+    pub fn protection_domain(&self) -> (pd: &rdma::ProtectionDomain)
         ensures
             pd.id() == self.qp_spec().pd_id(),
     {
@@ -1092,9 +1361,7 @@ impl<'a> RdmaBackend<'a> {
     }
 
     /// Recover transport resources from a detached backend with an empty CQ.
-    pub fn into_idle_parts(self) -> Option<
-        (rdma::QueuePair<'a>, rdma::CompletionQueue<'a>, WindowPool<'a>),
-    >
+    pub fn into_idle_parts(self) -> Option<(rdma::QueuePair, rdma::CompletionQueue, WindowPool)>
         requires
             self.cq_spec().well_formed(),
     {
@@ -1136,7 +1403,7 @@ impl<'a> RdmaBackend<'a> {
         &self,
         handle: RemoteLeaseHandle,
         state: RemoteLeaseState,
-    ) -> Option<rdma::MemoryWindow<'a>> {
+    ) -> Option<rdma::MemoryWindow> {
         match self.lease_index_spec(handle) {
             Some(idx) => if self.active_leases@[idx].state == state {
                 self.window_pool.slots[self.active_leases@[idx].mw_slot as int].window
@@ -1206,12 +1473,12 @@ impl<'a> RdmaBackend<'a> {
     pub fn new(
         core: &mut CacheCore,
         peer_node: NodeId,
-        qp: rdma::QueuePair<'a>,
-        cq: rdma::CompletionQueue<'a>,
-        windows: Vec<rdma::MemoryWindow<'a>>,
+        qp: rdma::QueuePair,
+        cq: rdma::CompletionQueue,
+        windows: Vec<rdma::MemoryWindow>,
     ) -> (r: Result<
         Self,
-        (CoreError, rdma::QueuePair<'a>, rdma::CompletionQueue<'a>, Vec<rdma::MemoryWindow<'a>>),
+        (CoreError, rdma::QueuePair, rdma::CompletionQueue, Vec<rdma::MemoryWindow>),
     >)
         requires
             old(core).well_formed(),
@@ -1246,10 +1513,8 @@ impl<'a> RdmaBackend<'a> {
                     &&& b.peer_node_spec() == peer_node
                     &&& b.qp_spec() == qp
                     &&& b.cq_spec() == cq
-                    &&& b.host_mr_spec() is None
-                    &&& b.gpu_mr_spec() is None
-                    &&& b.shared_host_mr_spec() is None
-                    &&& b.shared_gpu_mr_spec() is None
+                    &&& b.host_mrs_spec()@.len() == 0
+                    &&& b.gpu_mrs_spec()@.len() == 0
                     &&& forall|seq: u64| #[trigger] b.completed_pull_spec(seq) is None
                 },
             },
@@ -1291,16 +1556,21 @@ impl<'a> RdmaBackend<'a> {
             bitmap: SlidingBitmap::new(),
             in_flight_ops: [None;BITMAP_SLOTS],
             window_pool,
-            host_mr: None,
-            gpu_mr: None,
-            shared_host_mr: None,
-            shared_gpu_mr: None,
+            host_mrs: Vec::new(),
+            gpu_mrs: Vec::new(),
             active_leases: Vec::new(),
             next_control_wr_id: CONTROL_WR_ID_BASE,
             completed_pulls: [None;BITMAP_SLOTS],
         };
         proof {
             lemma_core_wf_facts(core);
+            assert(core.timelines_spec().well_formed(
+                core.instance_id(),
+                core.node(),
+                &core.ledger_spec()@,
+            )) by {
+                reveal(CacheCore::well_formed);
+            };
             lemma_rdma_init_window_wf(
                 backend.in_flight_ops,
                 backend.bitmap,
@@ -1347,12 +1617,160 @@ impl<'a> RdmaBackend<'a> {
         Ok(backend)
     }
 
-    /// Register and attach an owned MR in the host or device slot, according to the slab.
+    /// Create an `RdmaBackend` bound to a freshly registered idle `RdmaQueuePair` timeline
+    /// on an existing `CacheCore`.
+    pub fn new_with_timeline(
+        core: &CacheCore,
+        timeline_id: TimelineId,
+        peer_node: NodeId,
+        qp: rdma::QueuePair,
+        cq: rdma::CompletionQueue,
+        windows: Vec<rdma::MemoryWindow>,
+    ) -> (r: Result<
+        Self,
+        (CoreError, rdma::QueuePair, rdma::CompletionQueue, Vec<rdma::MemoryWindow>),
+    >)
+        requires
+            core.well_formed(),
+            core.timelines_spec().bounds(),
+            timeline_id < core.timelines_spec().count_spec(),
+            core.timelines_spec().kinds_spec()[timeline_id as int] == (TimelineKind::RdmaQueuePair {
+                peer_node,
+            }),
+            core.timelines_spec().confirmed_seq_spec()[timeline_id as int] == 0,
+            core.timelines_spec().next_seq_spec()[timeline_id as int] == 1,
+            qp.ready(),
+            qp.cq_id() == cq.id(),
+            qp.peer() == peer_node,
+            qp.source().id() == core.instance_id(),
+            qp.source().node() == core.node(),
+            cq.well_formed(),
+            cq.observer() == core.node(),
+            cq.infos().instance_id() == core.instance_id(),
+            cq.in_flight().is_empty(),
+            windows.len() <= u32::MAX,
+            forall|j: int|
+                0 <= j < windows.len() ==> (#[trigger] windows[j]).state()
+                    == rdma::WindowState::Unbound && windows[j].pd_id() == qp.pd_id()
+                    && windows[j].node() == core.node() && windows[j].consistent(),
+        ensures
+            match r {
+                Err((_, ret_qp, ret_cq, ret_windows)) => ret_qp == qp && ret_cq == cq && ret_windows
+                    == windows,
+                Ok(b) => {
+                    &&& b.well_formed(core)
+                    &&& b.timeline_id_spec() == timeline_id
+                    &&& b.peer_node_spec() == peer_node
+                    &&& b.qp_spec() == qp
+                    &&& b.cq_spec() == cq
+                    &&& b.host_mrs_spec()@.len() == 0
+                    &&& b.gpu_mrs_spec()@.len() == 0
+                    &&& forall|seq: u64| #[trigger] b.completed_pull_spec(seq) is None
+                },
+            },
+    {
+        hide(CacheCore::well_formed);
+        hide(replica_valid);
+        hide(complete_receipts);
+        if peer_node != qp.peer_node() || !qp.is_ready_to_send() || !qp.uses_completion_queue(&cq)
+            || cq.in_flight_count() != 0 || windows.len() > u32::MAX as usize {
+            return Err((CoreError::InvalidArgument, qp, cq, windows));
+        }
+        let domain = qp.protection_domain().runtime_id();
+        let mut i = 0;
+        while i < windows.len()
+            invariant
+                i <= windows.len(),
+                core.well_formed(),
+            decreases windows.len() - i,
+        {
+            if windows[i].protection_domain().runtime_id() != domain {
+                return Err((CoreError::InvalidArgument, qp, cq, windows));
+            }
+            i += 1;
+        }
+        let ghost pd_id = qp.pd_id();
+        let ghost node = core.node();
+        let window_pool = WindowPool::new(windows, Ghost(pd_id), Ghost(node));
+        let backend = Self {
+            core_id: core.runtime_id(),
+            timeline_id,
+            peer_node,
+            qp,
+            cq,
+            bitmap: SlidingBitmap::new(),
+            in_flight_ops: [None;BITMAP_SLOTS],
+            window_pool,
+            host_mrs: Vec::new(),
+            gpu_mrs: Vec::new(),
+            active_leases: Vec::new(),
+            next_control_wr_id: CONTROL_WR_ID_BASE,
+            completed_pulls: [None;BITMAP_SLOTS],
+        };
+        proof {
+            lemma_core_wf_facts(core);
+            assert(core.timelines_spec().well_formed(
+                core.instance_id(),
+                core.node(),
+                &core.ledger_spec()@,
+            )) by {
+                reveal(CacheCore::well_formed);
+            };
+            lemma_rdma_init_window_wf(
+                backend.in_flight_ops,
+                backend.bitmap,
+                &core.timelines_spec(),
+                timeline_id,
+                &core.ledger_spec()@,
+                rdma::CqSnapshot::of(backend.cq),
+                core.instance_id(),
+            );
+            lemma_rdma_leases_empty(
+                backend.active_leases@,
+                &backend.window_pool,
+                &backend.qp,
+                core,
+            );
+            assert(rdma_leases_disjoint(backend.active_leases@)) by {
+                reveal(rdma_leases_disjoint);
+            }
+            assert(completed_pulls_wf(
+                backend.completed_pulls,
+                &core.timelines_spec(),
+                timeline_id,
+                backend.cq.observer(),
+                &core.ledger_spec()@,
+            ));
+            assert forall|seq: u64| #[trigger] backend.completed_pull_spec(seq) is None by {
+                let slot = ((seq as int) % (BITMAP_CAPACITY as int));
+                assert(0 <= slot < BITMAP_SLOTS);
+                assert(backend.completed_pulls[slot] is None);
+            }
+            assert(rdma_control_leases_match_cq(
+                backend.active_leases@,
+                &backend.window_pool,
+                rdma::CqSnapshot::of(backend.cq),
+                backend.next_control_wr_id,
+            )) by {
+                reveal(rdma_control_leases_match_cq);
+            }
+            assert(rdma_pool_slots_owned_by_leases(backend.active_leases@, &backend.window_pool))
+                by {
+                reveal(rdma_pool_slots_owned_by_leases);
+            }
+            assert(backend.well_formed(core)) by {
+                reveal(RdmaBackend::well_formed);
+            }
+        }
+        Ok(backend)
+    }
+
+    /// Register and attach an owned MR in the host or GPU slot list for `tier`.
     pub fn attach_slab<B: RdmaRegisterableSlab>(
         &mut self,
         core: &CacheCore,
-        pd: &'a rdma::ProtectionDomain<'a>,
-        buffer: &'a B,
+        pd: &rdma::ProtectionDomain,
+        buffer: &B,
         tier: TierId,
         first_frame: FrameId,
         num_frames: u32,
@@ -1371,28 +1789,26 @@ impl<'a> RdmaBackend<'a> {
                 flags,
             ),
             if buffer.reg_gpu_device().is_none() {
-                old(self).host_mr_spec() is None
+                old(self).host_mr_for_tier_spec(tier) is None
             } else {
-                old(self).gpu_mr_spec() is None
+                old(self).gpu_mr_for_tier_spec(tier) is None
             },
         ensures
             final(self).well_formed(core),
             r.is_ok() ==> if buffer.reg_gpu_device().is_none() {
-                &&& final(self).host_mr_spec() matches Some(s)
+                final(self).host_mr_for_tier_spec(tier) matches Some(s)
                     && s.mr_spec().gpu_device_spec() is None
-                &&& final(self).shared_host_mr_spec() is None
             } else {
-                &&& final(self).gpu_mr_spec() matches Some(s) && s.mr_spec().gpu_device_spec()
-                    == buffer.reg_gpu_device()
-                &&& final(self).shared_gpu_mr_spec() is None
+                final(self).gpu_mr_for_tier_spec(tier) matches Some(s)
+                    && s.mr_spec().gpu_device_spec() == buffer.reg_gpu_device()
             },
             r.is_err() ==> *final(self) == *old(self),
     {
         let is_gpu = buffer.reg_gpu_device_exec().is_some();
         let already_attached = if is_gpu {
-            self.gpu_mr.is_some() || self.shared_gpu_mr.is_some()
+            self.gpu_mr_for_tier(tier).is_some()
         } else {
-            self.host_mr.is_some() || self.shared_host_mr.is_some()
+            self.host_mr_for_tier(tier).is_some()
         };
         if already_attached {
             return Err(CoreError::InvalidArgument);
@@ -1410,10 +1826,20 @@ impl<'a> RdmaBackend<'a> {
             num_frames,
             flags,
         )?;
+        let ghost prev_host = self.host_mrs@;
+        let ghost prev_gpu = self.gpu_mrs@;
         if is_gpu {
-            self.gpu_mr = Some(slab);
+            self.gpu_mrs.push(slab);
+            proof {
+                assert(self.gpu_mrs@.len() == prev_gpu.len() + 1);
+                assert(self.gpu_mrs@[prev_gpu.len() as int].tier == tier);
+            }
         } else {
-            self.host_mr = Some(slab);
+            self.host_mrs.push(slab);
+            proof {
+                assert(self.host_mrs@.len() == prev_host.len() + 1);
+                assert(self.host_mrs@[prev_host.len() as int].tier == tier);
+            }
         }
         Ok(())
     }
@@ -1422,8 +1848,8 @@ impl<'a> RdmaBackend<'a> {
     pub fn attach_host_slab<B: RdmaRegisterableSlab>(
         &mut self,
         core: &CacheCore,
-        pd: &'a rdma::ProtectionDomain<'a>,
-        buffer: &'a B,
+        pd: &rdma::ProtectionDomain,
+        buffer: &B,
         tier: TierId,
         first_frame: FrameId,
         num_frames: u32,
@@ -1441,15 +1867,12 @@ impl<'a> RdmaBackend<'a> {
                 num_frames,
                 flags,
             ),
-            old(self).host_mr_spec() is None,
+            old(self).host_mr_for_tier_spec(tier) is None,
             buffer.reg_gpu_device() is None,
         ensures
             final(self).well_formed(core),
-            r.is_ok() ==> {
-                &&& final(self).host_mr_spec() matches Some(s)
-                    && s.mr_spec().gpu_device_spec() is None
-                &&& final(self).shared_host_mr_spec() is None
-            },
+            r.is_ok() ==> (final(self).host_mr_for_tier_spec(tier) matches Some(s)
+                && s.mr_spec().gpu_device_spec() is None),
             r.is_err() ==> *final(self) == *old(self),
     {
         self.attach_slab(core, pd, buffer, tier, first_frame, num_frames, flags)
@@ -1459,8 +1882,8 @@ impl<'a> RdmaBackend<'a> {
     pub fn register_host_slab<B: RdmaRegisterableSlab>(
         &mut self,
         core: &CacheCore,
-        pd: &'a rdma::ProtectionDomain<'a>,
-        buffer: &'a B,
+        pd: &rdma::ProtectionDomain,
+        buffer: &B,
         tier: TierId,
         first_frame: FrameId,
         num_frames: u32,
@@ -1478,15 +1901,12 @@ impl<'a> RdmaBackend<'a> {
                 num_frames,
                 flags,
             ),
-            old(self).host_mr_spec() is None,
+            old(self).host_mr_for_tier_spec(tier) is None,
             buffer.reg_gpu_device() is None,
         ensures
             final(self).well_formed(core),
-            r.is_ok() ==> {
-                &&& final(self).host_mr_spec() matches Some(s)
-                    && s.mr_spec().gpu_device_spec() is None
-                &&& final(self).shared_host_mr_spec() is None
-            },
+            r.is_ok() ==> (final(self).host_mr_for_tier_spec(tier) matches Some(s)
+                && s.mr_spec().gpu_device_spec() is None),
             r.is_err() ==> *final(self) == *old(self),
     {
         self.attach_host_slab(core, pd, buffer, tier, first_frame, num_frames, flags)
@@ -1496,8 +1916,8 @@ impl<'a> RdmaBackend<'a> {
     pub fn attach_gpu_slab<B: RdmaRegisterableSlab>(
         &mut self,
         core: &CacheCore,
-        pd: &'a rdma::ProtectionDomain<'a>,
-        buffer: &'a B,
+        pd: &rdma::ProtectionDomain,
+        buffer: &B,
         tier: TierId,
         first_frame: FrameId,
         num_frames: u32,
@@ -1515,15 +1935,12 @@ impl<'a> RdmaBackend<'a> {
                 num_frames,
                 flags,
             ),
-            old(self).gpu_mr_spec() is None,
+            old(self).gpu_mr_for_tier_spec(tier) is None,
             buffer.reg_gpu_device() is Some,
         ensures
             final(self).well_formed(core),
-            r.is_ok() ==> {
-                &&& final(self).gpu_mr_spec() matches Some(s)
-                    && s.mr_spec().gpu_device_spec() is Some
-                &&& final(self).shared_gpu_mr_spec() is None
-            },
+            r.is_ok() ==> (final(self).gpu_mr_for_tier_spec(tier) matches Some(s)
+                && s.mr_spec().gpu_device_spec() is Some),
             r.is_err() ==> *final(self) == *old(self),
     {
         self.attach_slab(core, pd, buffer, tier, first_frame, num_frames, flags)
@@ -1533,8 +1950,8 @@ impl<'a> RdmaBackend<'a> {
     pub fn register_gpu_slab<B: RdmaRegisterableSlab>(
         &mut self,
         core: &CacheCore,
-        pd: &'a rdma::ProtectionDomain<'a>,
-        buffer: &'a B,
+        pd: &rdma::ProtectionDomain,
+        buffer: &B,
         tier: TierId,
         first_frame: FrameId,
         num_frames: u32,
@@ -1552,35 +1969,64 @@ impl<'a> RdmaBackend<'a> {
                 num_frames,
                 flags,
             ),
-            old(self).gpu_mr_spec() is None,
+            old(self).gpu_mr_for_tier_spec(tier) is None,
             buffer.reg_gpu_device() is Some,
         ensures
             final(self).well_formed(core),
-            r.is_ok() ==> {
-                &&& final(self).gpu_mr_spec() matches Some(s)
-                    && s.mr_spec().gpu_device_spec() is Some
-                &&& final(self).shared_gpu_mr_spec() is None
-            },
+            r.is_ok() ==> (final(self).gpu_mr_for_tier_spec(tier) matches Some(s)
+                && s.mr_spec().gpu_device_spec() is Some),
             r.is_err() ==> *final(self) == *old(self),
     {
         self.attach_gpu_slab(core, pd, buffer, tier, first_frame, num_frames, flags)
     }
 
-    /// Attach a shared read-only-reference host DRAM slab MR registered on the shard's PD.
-    pub fn attach_shared_host_slab(&mut self, core: &CacheCore, slab: &'a RegisteredSlab<'a>) -> (r:
+    /// Attach a pre-registered host slab MR registered on this peer's PD.
+    pub fn attach_registered_host_slab(&mut self, core: &CacheCore, slab: RegisteredSlab) -> (r:
         BackendResult<()>)
         requires
             core.well_formed(),
             old(self).well_formed(core),
-            old(self).host_mr_spec() is None,
-            old(self).shared_host_mr_spec() is None,
+            old(self).host_mr_for_tier_spec(slab.tier_spec()) is None,
             slab.well_formed(core, old(self).window_pool_spec().pd()),
+            slab.mr_spec().gpu_device_spec() is None,
         ensures
             final(self).well_formed(core),
-            r.is_ok() ==> final(self).shared_host_mr_spec() == Some(slab)
-                && final(self).effective_host_mr_spec() == Some(*slab),
+            r.is_ok() ==> final(self).host_mr_for_tier_spec(slab.tier_spec()) == Some(slab),
     {
-        if self.host_mr.is_some() || self.shared_host_mr.is_some() {
+        self.attach_registered_host_slab_inner(core, slab)
+    }
+
+    pub(crate) fn attach_registered_host_slab_inner(
+        &mut self,
+        core: &CacheCore,
+        slab: RegisteredSlab,
+    ) -> (r: BackendResult<()>)
+        requires
+            core.well_formed(),
+            old(self).well_formed(core),
+            old(self).host_mr_for_tier_spec(slab.tier_spec()) is None,
+            slab.well_formed(core, old(self).window_pool_spec().pd()),
+            slab.mr_spec().gpu_device_spec() is None,
+        ensures
+            final(self).well_formed(core),
+            final(self).timeline_id == old(self).timeline_id,
+            final(self).peer_node == old(self).peer_node,
+            final(self).qp == old(self).qp,
+            final(self).cq == old(self).cq,
+            final(self).window_pool == old(self).window_pool,
+            final(self).active_leases == old(self).active_leases,
+            final(self).in_flight_ops == old(self).in_flight_ops,
+            final(self).bitmap == old(self).bitmap,
+            final(self).completed_pulls == old(self).completed_pulls,
+            final(self).next_control_wr_id == old(self).next_control_wr_id,
+            final(self).gpu_mrs == old(self).gpu_mrs,
+            r.is_ok() ==> {
+                &&& final(self).host_mr_for_tier_spec(slab.tier_spec()) == Some(slab)
+                &&& final(self).host_mrs@ == old(self).host_mrs@.push(slab)
+            },
+            r.is_err() ==> *final(self) == *old(self),
+    {
+        if self.host_mr_for_tier(slab.tier).is_some() {
             return Err(CoreError::InvalidArgument);
         }
         if self.core_id != core.runtime_id() || slab.core_id != core.runtime_id()
@@ -1588,28 +2034,62 @@ impl<'a> RdmaBackend<'a> {
             || slab.mr.gpu_device().is_some() {
             return Err(CoreError::InvalidArgument);
         }
+        let tier = slab.tier;
+        let ghost prev = self.host_mrs@;
+        self.host_mrs.push(slab);
         proof {
-            slab.lemma_shared_wf_iff(core, self.window_pool.pd());
+            assert(self.host_mrs@[prev.len() as int].tier == tier);
         }
-        self.shared_host_mr = Some(slab);
         Ok(())
     }
 
-    /// Attach a shared GPU VRAM slab MR registered on the shard's PD.
-    pub fn attach_shared_gpu_slab(&mut self, core: &CacheCore, slab: &'a RegisteredSlab<'a>) -> (r:
+    /// Attach a pre-registered GPU slab MR registered on this peer's PD.
+    pub fn attach_registered_gpu_slab(&mut self, core: &CacheCore, slab: RegisteredSlab) -> (r:
         BackendResult<()>)
         requires
             core.well_formed(),
             old(self).well_formed(core),
-            old(self).gpu_mr_spec() is None,
-            old(self).shared_gpu_mr_spec() is None,
+            old(self).gpu_mr_for_tier_spec(slab.tier_spec()) is None,
             slab.well_formed(core, old(self).window_pool_spec().pd()),
+            slab.mr_spec().gpu_device_spec() is Some,
         ensures
             final(self).well_formed(core),
-            r.is_ok() ==> final(self).shared_gpu_mr_spec() == Some(slab)
-                && final(self).effective_gpu_mr_spec() == Some(*slab),
+            r.is_ok() ==> final(self).gpu_mr_for_tier_spec(slab.tier_spec()) == Some(slab),
     {
-        if self.gpu_mr.is_some() || self.shared_gpu_mr.is_some() {
+        self.attach_registered_gpu_slab_inner(core, slab)
+    }
+
+    pub(crate) fn attach_registered_gpu_slab_inner(
+        &mut self,
+        core: &CacheCore,
+        slab: RegisteredSlab,
+    ) -> (r: BackendResult<()>)
+        requires
+            core.well_formed(),
+            old(self).well_formed(core),
+            old(self).gpu_mr_for_tier_spec(slab.tier_spec()) is None,
+            slab.well_formed(core, old(self).window_pool_spec().pd()),
+            slab.mr_spec().gpu_device_spec() is Some,
+        ensures
+            final(self).well_formed(core),
+            final(self).timeline_id == old(self).timeline_id,
+            final(self).peer_node == old(self).peer_node,
+            final(self).qp == old(self).qp,
+            final(self).cq == old(self).cq,
+            final(self).window_pool == old(self).window_pool,
+            final(self).active_leases == old(self).active_leases,
+            final(self).in_flight_ops == old(self).in_flight_ops,
+            final(self).bitmap == old(self).bitmap,
+            final(self).completed_pulls == old(self).completed_pulls,
+            final(self).next_control_wr_id == old(self).next_control_wr_id,
+            final(self).host_mrs == old(self).host_mrs,
+            r.is_ok() ==> {
+                &&& final(self).gpu_mr_for_tier_spec(slab.tier_spec()) == Some(slab)
+                &&& final(self).gpu_mrs@ == old(self).gpu_mrs@.push(slab)
+            },
+            r.is_err() ==> *final(self) == *old(self),
+    {
+        if self.gpu_mr_for_tier(slab.tier).is_some() {
             return Err(CoreError::InvalidArgument);
         }
         if self.core_id != core.runtime_id() || slab.core_id != core.runtime_id()
@@ -1617,10 +2097,12 @@ impl<'a> RdmaBackend<'a> {
             || slab.mr.gpu_device().is_none() {
             return Err(CoreError::InvalidArgument);
         }
+        let tier = slab.tier;
+        let ghost prev = self.gpu_mrs@;
+        self.gpu_mrs.push(slab);
         proof {
-            slab.lemma_shared_wf_iff(core, self.window_pool.pd());
+            assert(self.gpu_mrs@[prev.len() as int].tier == tier);
         }
-        self.shared_gpu_mr = Some(slab);
         Ok(())
     }
 
@@ -1663,59 +2145,66 @@ impl<'a> RdmaBackend<'a> {
         }
     }
 
-    /// Query GPUDirect RDMA write ordering on the attached GPU MR, if present.
-    pub(crate) fn gpu_gdr_ordering(&self) -> Option<rdma::RdmaGdrWritesOrdering>
+    /// Query GPUDirect RDMA write ordering on the attached GPU MR for `tier`, if present.
+    pub(crate) fn gpu_gdr_ordering(&self, tier: TierId) -> Option<rdma::RdmaGdrWritesOrdering>
         requires
-            !(self.gpu_mr is Some && self.shared_gpu_mr is Some),
+            forall|i: int, j: int|
+                0 <= i < j < self.gpu_mrs@.len() ==> self.gpu_mrs@[i].tier != self.gpu_mrs@[j].tier,
     {
-        match self.effective_gpu_mr() {
+        match self.gpu_mr_for_tier(tier) {
             Some(slab) => slab.gdr_ordering(),
             None => None,
         }
     }
 
-    /// Check if GPUDirect RDMA writes to the attached GPU MR are natively visible
+    /// Check if GPUDirect RDMA writes to the attached GPU MR for `tier` are natively visible
     /// to `consumer_device` without a host-side flush.
-    pub(crate) fn gdr_visible_to_device(&self, consumer_device: DeviceId) -> (r: bool)
+    pub(crate) fn gdr_visible_to_device(&self, tier: TierId, consumer_device: DeviceId) -> (r: bool)
         requires
-            !(self.gpu_mr is Some && self.shared_gpu_mr is Some),
-            self.effective_gpu_mr_spec() matches Some(s) ==> s.mr.well_formed(),
+            forall|i: int, j: int|
+                0 <= i < j < self.gpu_mrs@.len() ==> self.gpu_mrs@[i].tier != self.gpu_mrs@[j].tier,
+            self.gpu_mr_for_tier_spec(tier) matches Some(s) ==> s.mr.well_formed(),
         ensures
-            self.effective_gpu_mr_spec() matches Some(s) ==> r == s.mr.gdr_visible_to_device_spec(
-                consumer_device,
-            ),
-            self.effective_gpu_mr_spec() is None ==> r,
+            self.gpu_mr_for_tier_spec(tier) matches Some(s) ==> r
+                == s.mr.gdr_visible_to_device_spec(consumer_device),
+            self.gpu_mr_for_tier_spec(tier) is None ==> r,
     {
-        match self.effective_gpu_mr() {
+        match self.gpu_mr_for_tier(tier) {
             Some(slab) => slab.gdr_visible_to_device(consumer_device),
             None => true,
         }
     }
 
-    /// Check if GPUDirect RDMA writes to the attached GPU MR are visible to
-    /// `consumer_device` after `self.flush_gdr_writes()`.
-    pub(crate) fn gdr_visible_after_flush_to_device(&self, consumer_device: DeviceId) -> (r: bool)
+    /// Check if GPUDirect RDMA writes to the attached GPU MR for `tier` are visible to
+    /// `consumer_device` after `self.flush_gdr_writes(tier)`.
+    pub(crate) fn gdr_visible_after_flush_to_device(
+        &self,
+        tier: TierId,
+        consumer_device: DeviceId,
+    ) -> (r: bool)
         requires
-            !(self.gpu_mr is Some && self.shared_gpu_mr is Some),
-            self.effective_gpu_mr_spec() matches Some(s) ==> s.mr.well_formed(),
+            forall|i: int, j: int|
+                0 <= i < j < self.gpu_mrs@.len() ==> self.gpu_mrs@[i].tier != self.gpu_mrs@[j].tier,
+            self.gpu_mr_for_tier_spec(tier) matches Some(s) ==> s.mr.well_formed(),
         ensures
-            self.effective_gpu_mr_spec() matches Some(s) ==> r
+            self.gpu_mr_for_tier_spec(tier) matches Some(s) ==> r
                 == s.mr.gdr_visible_after_flush_to_device_spec(consumer_device),
-            self.effective_gpu_mr_spec() is None ==> r,
+            self.gpu_mr_for_tier_spec(tier) is None ==> r,
     {
-        match self.effective_gpu_mr() {
+        match self.gpu_mr_for_tier(tier) {
             Some(slab) => slab.gdr_visible_after_flush_to_device(consumer_device),
             None => true,
         }
     }
 
     /// Flush GPUDirect RDMA writes to the owning GPU derived from `gpu_mr` when required.
-    pub(crate) fn flush_gdr_writes(&self) -> BackendResult<()>
+    pub(crate) fn flush_gdr_writes(&self, tier: TierId) -> BackendResult<()>
         requires
-            !(self.gpu_mr is Some && self.shared_gpu_mr is Some),
-            self.effective_gpu_mr_spec() matches Some(s) ==> s.mr.well_formed(),
+            forall|i: int, j: int|
+                0 <= i < j < self.gpu_mrs@.len() ==> self.gpu_mrs@[i].tier != self.gpu_mrs@[j].tier,
+            self.gpu_mr_for_tier_spec(tier) matches Some(s) ==> s.mr.well_formed(),
     {
-        match self.effective_gpu_mr() {
+        match self.gpu_mr_for_tier(tier) {
             Some(slab) => slab.flush_gdr_writes(),
             None => Ok(()),
         }

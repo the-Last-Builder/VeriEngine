@@ -32,12 +32,12 @@ use vericache_core::backends::rdma::RdmaBackend;
 use vericache_core::backends::rdma::peer::{PeerSession, ServeOutcome};
 use vericache_core::backends::rdma::protocol::{ControlPayload, VeriCacheAttachment};
 use vericache_core::backends::rdma::pull::PullTarget;
-use vericache_core::engine::{DistributedEngine, DistributedEvent};
+use vericache_core::engine::{CacheEngine, DistributedEvent};
 use vericache_core::frame::STATE_EMPTY;
 use vericache_core::kernel::CacheCore;
 #[cfg(verus_only)]
 use vericache_core::provenance::{ValueCertificate, ValueProof};
-use vericache_core::spec::{CoreError, FrameId, ObjectKey, Ticket, TierId, TimelineId};
+use vericache_core::spec::{ArenaId, CoreError, FrameId, ObjectKey, Ticket, TierId, TimelineId};
 use vericache_core::timeline::TimelineKind;
 #[cfg_attr(not(verus_only), allow(unused_imports))]
 use vstd::prelude::{Ghost, Tracked, verus};
@@ -209,17 +209,17 @@ impl ScaleupConfig {
 verus! {
 
 #[allow(clippy::too_many_arguments)]
-fn connect_shard_peer_rdma<'a>(
+fn connect_shard_peer_rdma(
     caps: &mut ShardCapabilityBundle,
     shard_id: usize,
     gid_index: u8,
     core: &mut CacheCore,
-    pd: &'a ProtectionDomain<'a>,
-    device: &'a DeviceContext,
+    pd: &ProtectionDomain,
+    device: &DeviceContext,
     transport: ScaleupTcpTransport,
-    host: &'a HostBackend,
-    cuda: &'a CudaBackend<'a>,
-) -> PeerSession<'a, ScaleupTcpTransport> {
+    host: &HostBackend,
+    cuda: &CudaBackend,
+) -> PeerSession<ScaleupTcpTransport> {
     let node_id = caps.node;
     let peer_id = 1 - node_id;
     let cq = CompletionQueue::new(device, 512, caps.mint_rdma()).expect("shard CQ");
@@ -284,7 +284,7 @@ fn connect_shard_peer_rdma<'a>(
 /// handling cooperative ReadRelease, or noting PeerDone).
 fn handle_peer_event(
     caps: &mut ShardCapabilityBundle,
-    engine: &mut DistributedEngine<'_, ScaleupTcpTransport>,
+    engine: &mut CacheEngine<ScaleupTcpTransport>,
     gpu_tier: TierId,
     host_tier: TierId,
     peer_done: &mut bool,
@@ -293,7 +293,11 @@ fn handle_peer_event(
         .poll_peer_event_from(0, Tracked(caps.instance.borrow()))
         .expect("poll_peer_event");
     match ev {
-        DistributedEvent::Control(ControlPayload::FetchRequest { request_id, key }) => {
+        DistributedEvent::Control(ControlPayload::FetchRequest {
+            request_id,
+            arena_id,
+            key,
+        }) => {
             // Serve from HBM first (GPU->GPU GDR), else DRAM (Host->GPU GDR), else FetchMiss.
             let found_tier = if engine.lookup_tier(key, gpu_tier).is_some() {
                 Some(gpu_tier)
@@ -318,7 +322,7 @@ fn handle_peer_event(
                 }
                 None => {
                     engine
-                        .send_control_to(0, ControlPayload::FetchMiss { request_id },
+                        .send_control_to(0, ControlPayload::FetchMiss { request_id, arena_id },
                             Tracked(caps.instance.borrow()),
                         )
                         .expect("send FetchMiss");
@@ -340,7 +344,7 @@ fn handle_peer_event(
 /// Drain any queued peer messages without blocking.
 fn drain_peer_nonblocking(
     caps: &mut ShardCapabilityBundle,
-    engine: &mut DistributedEngine<'_, ScaleupTcpTransport>,
+    engine: &mut CacheEngine<ScaleupTcpTransport>,
     peek_sock: &TcpStream,
     gpu_tier: TierId,
     host_tier: TierId,
@@ -356,7 +360,7 @@ fn drain_peer_nonblocking(
 /// events if this specific victim still holds an active remote lease.
 fn evict_and_reclaim(
     caps: &mut ShardCapabilityBundle,
-    engine: &mut DistributedEngine<'_, ScaleupTcpTransport>,
+    engine: &mut CacheEngine<ScaleupTcpTransport>,
     tier: TierId,
     frame: FrameId,
     gpu_tier: TierId,
@@ -378,7 +382,7 @@ fn evict_and_reclaim(
 /// Ensure NVMe has at least 1 free frame in `ready_queue` (LRU evict if empty).
 fn ensure_nvme_space(
     caps: &mut ShardCapabilityBundle,
-    engine: &mut DistributedEngine<'_, ScaleupTcpTransport>,
+    engine: &mut CacheEngine<ScaleupTcpTransport>,
     nvme_lru: &mut LruPolicy<ObjectKey, FrameId>,
     gpu_tier: TierId,
     host_tier: TierId,
@@ -401,7 +405,7 @@ fn ensure_nvme_space(
 #[allow(clippy::too_many_arguments)]
 fn reap_completed_spills(
     caps: &mut ShardCapabilityBundle,
-    engine: &mut DistributedEngine<'_, ScaleupTcpTransport>,
+    engine: &mut CacheEngine<ScaleupTcpTransport>,
     pending_spills: &mut Vec<PendingSpill>,
     nvme_lru: &mut LruPolicy<ObjectKey, FrameId>,
     gpu_tier: TierId,
@@ -439,7 +443,7 @@ fn reap_completed_spills(
 #[allow(clippy::too_many_arguments)]
 fn wait_pending_spill_for_key(
     caps: &mut ShardCapabilityBundle,
-    engine: &mut DistributedEngine<'_, ScaleupTcpTransport>,
+    engine: &mut CacheEngine<ScaleupTcpTransport>,
     peek_sock: &TcpStream,
     pending_spills: &mut Vec<PendingSpill>,
     nvme_lru: &mut LruPolicy<ObjectKey, FrameId>,
@@ -478,7 +482,7 @@ fn wait_pending_spill_for_key(
 #[allow(clippy::too_many_arguments)]
 fn drain_all_pending_spills(
     caps: &mut ShardCapabilityBundle,
-    engine: &mut DistributedEngine<'_, ScaleupTcpTransport>,
+    engine: &mut CacheEngine<ScaleupTcpTransport>,
     peek_sock: &TcpStream,
     pending_spills: &mut Vec<PendingSpill>,
     nvme_lru: &mut LruPolicy<ObjectKey, FrameId>,
@@ -517,7 +521,7 @@ fn drain_all_pending_spills(
 #[allow(clippy::too_many_arguments)]
 fn kick_async_spills(
     caps: &mut ShardCapabilityBundle,
-    engine: &mut DistributedEngine<'_, ScaleupTcpTransport>,
+    engine: &mut CacheEngine<ScaleupTcpTransport>,
     peek_sock: &TcpStream,
     dram_lru: &mut LruPolicy<ObjectKey, FrameId>,
     nvme_lru: &mut LruPolicy<ObjectKey, FrameId>,
@@ -585,7 +589,7 @@ fn kick_async_spills(
 #[allow(clippy::too_many_arguments)]
 fn ensure_dram_space(
     caps: &mut ShardCapabilityBundle,
-    engine: &mut DistributedEngine<'_, ScaleupTcpTransport>,
+    engine: &mut CacheEngine<ScaleupTcpTransport>,
     peek_sock: &TcpStream,
     dram_lru: &mut LruPolicy<ObjectKey, FrameId>,
     nvme_lru: &mut LruPolicy<ObjectKey, FrameId>,
@@ -659,7 +663,7 @@ fn ensure_dram_space(
 #[allow(clippy::too_many_arguments)]
 fn ensure_hbm_space(
     caps: &mut ShardCapabilityBundle,
-    engine: &mut DistributedEngine<'_, ScaleupTcpTransport>,
+    engine: &mut CacheEngine<ScaleupTcpTransport>,
     peek_sock: &TcpStream,
     hbm_lru: &mut LruPolicy<ObjectKey, FrameId>,
     dram_lru: &mut LruPolicy<ObjectKey, FrameId>,
@@ -851,11 +855,18 @@ fn run_shard_worker(
         &cuda_b,
     );
     let eng_ctx = HostContext::new(caps.mint_host());
-    let mut engine =
-        DistributedEngine::new_multi_peer(core, &host, eng_ctx, vericache_core::engine::CudaAttachment::from_option_borrowed(Some(&cuda_b)), Some(nvme), vec![peer]).expect("assemble distributed engine");
+    let mut engine = CacheEngine::new(
+        core,
+        vec![host],
+        eng_ctx,
+        vec![cuda_b],
+        vec![nvme],
+        vec![peer],
+    )
+    .expect("assemble distributed engine");
 
     let gpu_tier = engine.gpu_tier().unwrap();
-    let host_tier = engine.host_tier();
+    let host_tier = engine.host_tier().unwrap();
     let nvme_tier = engine.nvme_tier().unwrap();
 
     // Reusable per-shard staging buffers (compute HBM slot, D2H demote pinned buf, cold writeback pinned buf).
@@ -1000,37 +1011,17 @@ fn run_shard_worker(
                         &mut d2h_scratch,
                         &mut peer_done,
                     );
-                    let lease = engine
-                        .get_lease_host(
+                    let (new_hbm_f, _t_hop, _sp_hop) = engine
+                        .copy_hop(
                             Tracked(caps.instance.borrow()),
                             Tracked(caps.shares.borrow_mut()),
-                            key,
+                            host_frame,
+                            gpu_tier,
                         )
-                        .expect("get_lease_host")
-                        .expect("published host frame");
-                    let ghost src_cert = engine.core().frame_cert(host_frame).unwrap();
-                    let tracked mut src_perm = ReadPerm::Shared(lease.cap.get());
-                    let pinned_src = cuda_b.pinned_host_frame_slice(host_frame);
-                    let (_ver, new_hbm_f) = engine
-                        .put_gpu_sync(
-                            Tracked(caps.instance.borrow()),
-                            &mut caller_stream,
-                            caller_tl,
-                            key,
-                            &pinned_src,
-                            Tracked(&mut src_perm),
-                            Ghost(src_cert),
-                        )
-                        .expect("put_gpu_sync promote DRAM->HBM");
-                    let tracked returned_cap = src_perm.into_shared();
+                        .expect("copy_hop promote DRAM->HBM");
                     engine
-                        .release_lease(
-                            Tracked(caps.instance.borrow()),
-                            lease.handle,
-                            Tracked(returned_cap),
-                            Ticket::NONE,
-                        )
-                        .expect("release_local_lease DRAM->HBM");
+                        .synchronize_cuda(Tracked(caps.instance.borrow()))
+                        .expect("sync promote DRAM->HBM");
                     let _ = hbm_lru.insert(key, new_hbm_f);
                     if let Some(df) = dram_lru.remove(&key) {
                         evict_and_reclaim(
@@ -1076,7 +1067,7 @@ fn run_shard_worker(
                         nvme_tier,
                         &mut peer_done,
                     );
-                    let warmed_df = engine
+                    let (warmed_df, _) = engine
                         .warm_host_from_nvme_sync(
                             Tracked(caps.instance.borrow()),
                             Tracked(caps.shares.borrow_mut()),
@@ -1122,37 +1113,17 @@ fn run_shard_worker(
                         &mut d2h_scratch,
                         &mut peer_done,
                     );
-                    let lease = engine
-                        .get_lease_host(
+                    let (new_hbm_f, _t_hop, _sp_hop) = engine
+                        .copy_hop(
                             Tracked(caps.instance.borrow()),
                             Tracked(caps.shares.borrow_mut()),
-                            key,
+                            warmed_df,
+                            gpu_tier,
                         )
-                        .expect("get_lease_host")
-                        .expect("published host frame");
-                    let ghost src_cert = engine.core().frame_cert(warmed_df).unwrap();
-                    let tracked mut src_perm = ReadPerm::Shared(lease.cap.get());
-                    let pinned_src = cuda_b.pinned_host_frame_slice(warmed_df);
-                    let (_ver, new_hbm_f) = engine
-                        .put_gpu_sync(
-                            Tracked(caps.instance.borrow()),
-                            &mut caller_stream,
-                            caller_tl,
-                            key,
-                            &pinned_src,
-                            Tracked(&mut src_perm),
-                            Ghost(src_cert),
-                        )
-                        .expect("put_gpu_sync promote NVMe->DRAM->HBM");
-                    let tracked returned_cap = src_perm.into_shared();
+                        .expect("copy_hop promote NVMe->DRAM->HBM");
                     engine
-                        .release_lease(
-                            Tracked(caps.instance.borrow()),
-                            lease.handle,
-                            Tracked(returned_cap),
-                            Ticket::NONE,
-                        )
-                        .expect("release_local_lease NVMe->DRAM->HBM");
+                        .synchronize_cuda(Tracked(caps.instance.borrow()))
+                        .expect("sync promote NVMe->DRAM->HBM");
                     let _ = hbm_lru.insert(key, new_hbm_f);
                     evict_and_reclaim(
                         &mut caps,
@@ -1188,7 +1159,7 @@ fn run_shard_worker(
                     &mut peer_done,
                 );
                 let my_req_id = engine
-                    .send_fetch_request_to(0, key, Tracked(caps.instance.borrow()))
+                    .send_fetch_request_to(0, ArenaId::DEFAULT, key, Tracked(caps.instance.borrow()))
                     .expect("send_fetch_request");
                 let mut got_remote = false;
                 loop {
@@ -1221,7 +1192,9 @@ fn run_shard_worker(
                                 }
                                 break;
                             }
-                            DistributedEvent::Control(ControlPayload::FetchMiss { request_id })
+                            DistributedEvent::Control(ControlPayload::FetchMiss {
+                                request_id, ..
+                            })
                                 if request_id == my_req_id =>
                             {
                                 break;

@@ -1,16 +1,16 @@
-//! Verified Milestone 3 RDMA peer protocol: LE binary codecs and constructive
+//! Verified RDMA peer protocol: LE binary codecs and constructive
 //! `VeriCacheAttachment` implementing `ChannelAttachment`.
 use super::*;
 #[cfg(verus_only)]
 use crate::provenance::{
-    KnowledgeLedger, TransferHistory, TransferRun, ValueCertificate, certificate_valid_in,
-    ledger_consistent_with_history, replica_valid, revoked_submap,
+    certificate_valid_in, ledger_consistent_with_history, replica_valid, revoked_submap,
+    KnowledgeLedger, TransferHistory, TransferRun, ValueCertificate,
 };
 #[cfg(verus_only)]
 use foundation::tracked::Frontier;
-use transfer::context::{RevokedMap, VersionBinding};
 #[cfg(verus_only)]
-use transfer::context::{SubmittedMap, SucceededMap, cluster_version_instance_id};
+use transfer::context::{cluster_version_instance_id, SubmittedMap, SucceededMap};
+use transfer::context::{RevokedMap, VersionBinding};
 #[cfg(verus_only)]
 use transfer::domain::{NodeId, SlotLoc, TransferDomain, TransferEvent, TransferShare};
 #[cfg(verus_only)]
@@ -38,16 +38,16 @@ broadcast use {
     vstd::seq_lib::group_seq_properties,
 };
 
-/// Wire protocol magic isolating Milestone 3 `VeriCacheAttachment` sessions (`b"VCM3"`).
-pub const PROTOCOL_MAGIC: u32 = 0x5643_4d33;
+/// Wire protocol magic isolating `VeriCacheAttachment` sessions (`b"VCM4"`).
+pub const PROTOCOL_MAGIC: u32 = 0x5643_4d34;
 
 /// Control-plane notice payloads carried inside `Channel` `NOTICE` (`op == 5`) frames.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(verus_only, verifier::allow(autoderive_clone_without_spec))]
 pub enum ControlPayload {
-    FetchRequest { request_id: u64, key: ObjectKey },
-    FetchBatch { entries: Vec<(u64, ObjectKey)> },
-    FetchMiss { request_id: u64 },
+    FetchRequest { request_id: u64, arena_id: u16, key: ObjectKey },
+    FetchBatch { entries: Vec<(u64, u16, ObjectKey)> },
+    FetchMiss { request_id: u64, arena_id: u16 },
     RevokeNotice { grant_tag: u64 },
     RevokeAck { grant_tag: u64 },
     ReconnectBarrier { epoch: u64 },
@@ -57,6 +57,7 @@ pub enum ControlPayload {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadGrantMeta {
     pub request_id: u64,
+    pub arena_id: u16,
     pub key: ObjectKey,
     pub version: VersionId,
     pub frame_size: u64,
@@ -82,13 +83,15 @@ pub const CONTROL_TAG_FETCH_BATCH: u8 = 6;
 
 pub const MAX_FETCH_BATCH: usize = 64;
 
-const FETCH_ENTRY_LEN: usize = 40;
+const FETCH_ENTRY_LEN: usize = 42;
 
-pub const FETCH_REQUEST_LEN: usize = 41;
+pub const FETCH_REQUEST_LEN: usize = 43;
+
+pub const FETCH_MISS_LEN: usize = 11;
 
 pub const RECONNECT_BARRIER_LEN: usize = 9;
 
-pub const READ_GRANT_META_LEN: usize = 58;
+pub const READ_GRANT_META_LEN: usize = 60;
 
 pub const READ_RELEASE_META_LEN: usize = 8;
 
@@ -97,52 +100,54 @@ pub open spec fn encode_key_spec(k: ObjectKey) -> Seq<u8> {
         + spec_u64_to_le_bytes(k.0[3])
 }
 
-pub open spec fn encode_fetch_entry(entry: (u64, ObjectKey)) -> Seq<u8> {
-    spec_u64_to_le_bytes(entry.0) + encode_key_spec(entry.1)
+pub open spec fn encode_fetch_entry(entry: (u64, u16, ObjectKey)) -> Seq<u8> {
+    spec_u64_to_le_bytes(entry.0) + spec_u16_to_le_bytes(entry.1) + encode_key_spec(entry.2)
 }
 
-pub open spec fn encode_fetch_entries(entries: Seq<(u64, ObjectKey)>) -> Seq<u8> {
-    Seq::new(40 * entries.len(), |i: int| encode_fetch_entry(entries[i / 40])[i % 40])
+pub open spec fn encode_fetch_entries(entries: Seq<(u64, u16, ObjectKey)>) -> Seq<u8> {
+    Seq::new(42 * entries.len(), |i: int| encode_fetch_entry(entries[i / 42])[i % 42])
 }
 
-proof fn lemma_fetch_entry_chunk(entries: Seq<(u64, ObjectKey)>, i: int)
+proof fn lemma_fetch_entry_chunk(entries: Seq<(u64, u16, ObjectKey)>, i: int)
     requires
         0 <= i < entries.len(),
     ensures
-        encode_fetch_entries(entries).subrange(40 * i, 40 * (i + 1)) == encode_fetch_entry(
+        encode_fetch_entries(entries).subrange(42 * i, 42 * (i + 1)) == encode_fetch_entry(
             entries[i],
         ),
 {
     lemma_auto_spec_u64_to_from_le_bytes();
-    let chunk = encode_fetch_entries(entries).subrange(40 * i, 40 * (i + 1));
+    lemma_auto_spec_u16_to_from_le_bytes();
+    let chunk = encode_fetch_entries(entries).subrange(42 * i, 42 * (i + 1));
     let entry = encode_fetch_entry(entries[i]);
-    assert forall|j: int| 0 <= j < 40 implies chunk[j] == entry[j] by {
-        assert((40 * i + j) / 40 == i && (40 * i + j) % 40 == j) by (nonlinear_arith)
+    assert forall|j: int| 0 <= j < 42 implies chunk[j] == entry[j] by {
+        assert((42 * i + j) / 42 == i && (42 * i + j) % 42 == j) by (nonlinear_arith)
             requires
-                0 <= j < 40,
+                0 <= j < 42,
         ;
     }
     assert(chunk =~= entry);
 }
 
-proof fn lemma_fetch_entries_push(entries: Seq<(u64, ObjectKey)>, entry: (u64, ObjectKey))
+proof fn lemma_fetch_entries_push(entries: Seq<(u64, u16, ObjectKey)>, entry: (u64, u16, ObjectKey))
     ensures
         encode_fetch_entries(entries.push(entry)) == encode_fetch_entries(entries)
             + encode_fetch_entry(entry),
 {
     lemma_auto_spec_u64_to_from_le_bytes();
+    lemma_auto_spec_u16_to_from_le_bytes();
     let left = encode_fetch_entries(entries.push(entry));
     let right = encode_fetch_entries(entries) + encode_fetch_entry(entry);
     lemma_fetch_entry_chunk(entries.push(entry), entries.len() as int);
     assert forall|i: int| 0 <= i < left.len() implies left[i] == right[i] by {
-        if i < 40 * entries.len() {
-            assert(0 <= i / 40 < entries.len()) by (nonlinear_arith)
+        if i < 42 * entries.len() {
+            assert(0 <= i / 42 < entries.len()) by (nonlinear_arith)
                 requires
-                    0 <= i < 40 * entries.len(),
+                    0 <= i < 42 * entries.len(),
             ;
         } else {
-            let start = 40 * entries.len() as int;
-            assert(left[i] == left.subrange(start, start + 40)[i - start]);
+            let start = 42 * entries.len() as int;
+            assert(left[i] == left.subrange(start, start + 42)[i - start]);
         }
     }
     assert(left =~= right);
@@ -154,12 +159,15 @@ pub open spec fn control_payload_valid(p: ControlPayload) -> bool {
 
 pub open spec fn encode_control_payload_spec(p: ControlPayload) -> Seq<u8> {
     match p {
-        ControlPayload::FetchRequest { request_id, key } => seq![CONTROL_TAG_FETCH_REQUEST]
-            + spec_u64_to_le_bytes(request_id) + encode_key_spec(key),
+        ControlPayload::FetchRequest { request_id, arena_id, key } => seq![
+            CONTROL_TAG_FETCH_REQUEST,
+        ] + spec_u64_to_le_bytes(request_id) + spec_u16_to_le_bytes(arena_id) + encode_key_spec(
+            key,
+        ),
         ControlPayload::FetchBatch { entries } => seq![CONTROL_TAG_FETCH_BATCH]
             + encode_fetch_entries(entries@),
-        ControlPayload::FetchMiss { request_id } => seq![CONTROL_TAG_FETCH_MISS]
-            + spec_u64_to_le_bytes(request_id),
+        ControlPayload::FetchMiss { request_id, arena_id } => seq![CONTROL_TAG_FETCH_MISS]
+            + spec_u64_to_le_bytes(request_id) + spec_u16_to_le_bytes(arena_id),
         ControlPayload::RevokeNotice { grant_tag } => seq![CONTROL_TAG_REVOKE_NOTICE]
             + spec_u64_to_le_bytes(grant_tag),
         ControlPayload::RevokeAck { grant_tag } => seq![CONTROL_TAG_REVOKE_ACK]
@@ -170,9 +178,9 @@ pub open spec fn encode_control_payload_spec(p: ControlPayload) -> Seq<u8> {
 }
 
 pub open spec fn encode_read_grant_meta_spec(m: ReadGrantMeta) -> Seq<u8> {
-    spec_u64_to_le_bytes(m.request_id) + encode_key_spec(m.key) + spec_u16_to_le_bytes(
-        m.version.origin_node,
-    ) + spec_u64_to_le_bytes(m.version.seq) + spec_u64_to_le_bytes(m.frame_size)
+    spec_u64_to_le_bytes(m.request_id) + spec_u16_to_le_bytes(m.arena_id) + encode_key_spec(m.key)
+        + spec_u16_to_le_bytes(m.version.origin_node) + spec_u64_to_le_bytes(m.version.seq)
+        + spec_u64_to_le_bytes(m.frame_size)
 }
 
 pub open spec fn encode_read_release_meta_spec(m: ReadReleaseMeta) -> Seq<u8> {
@@ -310,9 +318,10 @@ pub fn encode_control_payload(payload: ControlPayload) -> (out: Vec<u8>)
 {
     let mut out: Vec<u8> = Vec::new();
     match payload {
-        ControlPayload::FetchRequest { request_id, key } => {
+        ControlPayload::FetchRequest { request_id, arena_id, key } => {
             out.push(CONTROL_TAG_FETCH_REQUEST);
             push_u64_le(&mut out, request_id);
+            push_u16_le(&mut out, arena_id);
             push_key_le(&mut out, key);
         },
         ControlPayload::FetchBatch { entries } => {
@@ -329,7 +338,8 @@ pub fn encode_control_payload(payload: ControlPayload) -> (out: Vec<u8>)
                 let entry = entries[i];
                 let ghost prefix = out@;
                 push_u64_le(&mut out, entry.0);
-                push_key_le(&mut out, entry.1);
+                push_u16_le(&mut out, entry.1);
+                push_key_le(&mut out, entry.2);
                 proof {
                     let prior = entries@.take(i as int);
                     lemma_fetch_entries_push(prior, entry);
@@ -340,9 +350,10 @@ pub fn encode_control_payload(payload: ControlPayload) -> (out: Vec<u8>)
             }
             assert(entries@.take(i as int) =~= entries@);
         },
-        ControlPayload::FetchMiss { request_id } => {
+        ControlPayload::FetchMiss { request_id, arena_id } => {
             out.push(CONTROL_TAG_FETCH_MISS);
             push_u64_le(&mut out, request_id);
+            push_u16_le(&mut out, arena_id);
         },
         ControlPayload::RevokeNotice { grant_tag } => {
             out.push(CONTROL_TAG_REVOKE_NOTICE);
@@ -381,16 +392,19 @@ pub proof fn lemma_encode_control_payload_injective(a: ControlPayload, b: Contro
         control_payload_equivalent(a, b),
 {
     lemma_auto_spec_u64_to_from_le_bytes();
+    lemma_auto_spec_u16_to_from_le_bytes();
     assert(encode_control_payload_spec(a)[0] == encode_control_payload_spec(b)[0]);
     match (a, b) {
         (
-            ControlPayload::FetchRequest { request_id: r1, key: k1 },
-            ControlPayload::FetchRequest { request_id: r2, key: k2 },
+            ControlPayload::FetchRequest { request_id: r1, arena_id: a1, key: k1 },
+            ControlPayload::FetchRequest { request_id: r2, arena_id: a2, key: k2 },
         ) => {
             assert(encode_control_payload_spec(a).subrange(1, 9) =~= spec_u64_to_le_bytes(r1));
             assert(encode_control_payload_spec(b).subrange(1, 9) =~= spec_u64_to_le_bytes(r2));
-            assert(encode_control_payload_spec(a).subrange(9, 41) =~= encode_key_spec(k1));
-            assert(encode_control_payload_spec(b).subrange(9, 41) =~= encode_key_spec(k2));
+            assert(encode_control_payload_spec(a).subrange(9, 11) =~= spec_u16_to_le_bytes(a1));
+            assert(encode_control_payload_spec(b).subrange(9, 11) =~= spec_u16_to_le_bytes(a2));
+            assert(encode_control_payload_spec(a).subrange(11, 43) =~= encode_key_spec(k1));
+            assert(encode_control_payload_spec(b).subrange(11, 43) =~= encode_key_spec(k2));
             lemma_encode_key_injective(k1, k2);
         },
         (
@@ -408,18 +422,22 @@ pub proof fn lemma_encode_control_payload_injective(a: ControlPayload, b: Contro
                 let y = encode_fetch_entry(ys@[i]);
                 assert(x.subrange(0, 8) =~= spec_u64_to_le_bytes(xs@[i].0));
                 assert(y.subrange(0, 8) =~= spec_u64_to_le_bytes(ys@[i].0));
-                assert(x.subrange(8, 40) =~= encode_key_spec(xs@[i].1));
-                assert(y.subrange(8, 40) =~= encode_key_spec(ys@[i].1));
-                lemma_encode_key_injective(xs@[i].1, ys@[i].1);
+                assert(x.subrange(8, 10) =~= spec_u16_to_le_bytes(xs@[i].1));
+                assert(y.subrange(8, 10) =~= spec_u16_to_le_bytes(ys@[i].1));
+                assert(x.subrange(10, 42) =~= encode_key_spec(xs@[i].2));
+                assert(y.subrange(10, 42) =~= encode_key_spec(ys@[i].2));
+                lemma_encode_key_injective(xs@[i].2, ys@[i].2);
             }
             assert(xs@ =~= ys@);
         },
         (
-            ControlPayload::FetchMiss { request_id: r1 },
-            ControlPayload::FetchMiss { request_id: r2 },
+            ControlPayload::FetchMiss { request_id: r1, arena_id: a1 },
+            ControlPayload::FetchMiss { request_id: r2, arena_id: a2 },
         ) => {
             assert(encode_control_payload_spec(a).subrange(1, 9) =~= spec_u64_to_le_bytes(r1));
             assert(encode_control_payload_spec(b).subrange(1, 9) =~= spec_u64_to_le_bytes(r2));
+            assert(encode_control_payload_spec(a).subrange(9, 11) =~= spec_u16_to_le_bytes(a1));
+            assert(encode_control_payload_spec(b).subrange(9, 11) =~= spec_u16_to_le_bytes(a2));
         },
         (
             ControlPayload::RevokeNotice { grant_tag: t1 },
@@ -463,7 +481,7 @@ pub proof fn lemma_encode_control_payload_injective(a: ControlPayload, b: Contro
     }
 }
 
-fn decode_fetch_entries(bytes: &[u8], count: usize) -> (entries: Vec<(u64, ObjectKey)>)
+fn decode_fetch_entries(bytes: &[u8], count: usize) -> (entries: Vec<(u64, u16, ObjectKey)>)
     requires
         bytes@.len() == 1 + FETCH_ENTRY_LEN * count,
         count <= MAX_FETCH_BATCH,
@@ -476,17 +494,21 @@ fn decode_fetch_entries(bytes: &[u8], count: usize) -> (entries: Vec<(u64, Objec
         invariant
             entries.len() <= count <= MAX_FETCH_BATCH,
             bytes@.len() == 1 + FETCH_ENTRY_LEN * count,
-            bytes@.subrange(1, 1 + 40 * entries.len()) == encode_fetch_entries(entries@),
+            bytes@.subrange(1, 1 + 42 * entries.len()) == encode_fetch_entries(entries@),
         decreases count - entries.len(),
     {
         let off = 1 + FETCH_ENTRY_LEN * entries.len();
-        let entry = (read_u64_le(bytes, off), read_key_le(bytes, off + 8));
+        let entry = (
+            read_u64_le(bytes, off),
+            read_u16_le(bytes, off + 8),
+            read_key_le(bytes, off + 10),
+        );
         let ghost prev = entries@;
         entries.push(entry);
         proof {
             lemma_fetch_entries_push(prev, entry);
-            assert(encode_fetch_entry(entry) =~= bytes@.subrange(off as int, off + 40));
-            assert(bytes@.subrange(1, off + 40) =~= encode_fetch_entries(entries@));
+            assert(encode_fetch_entry(entry) =~= bytes@.subrange(off as int, off + 42));
+            assert(bytes@.subrange(1, off + 42) =~= encode_fetch_entries(entries@));
         }
     }
     assert(bytes@.drop_first() =~= bytes@.subrange(1, bytes@.len() as int));
@@ -501,8 +523,8 @@ spec fn control_header_valid(bytes: Seq<u8>) -> bool {
     &&& match bytes[0] {
         CONTROL_TAG_FETCH_BATCH => 0 < count <= MAX_FETCH_BATCH && body_len % entry_len == 0,
         CONTROL_TAG_FETCH_REQUEST => bytes.len() == FETCH_REQUEST_LEN,
-        CONTROL_TAG_FETCH_MISS | CONTROL_TAG_REVOKE_NOTICE | CONTROL_TAG_REVOKE_ACK => bytes.len()
-            == 9,
+        CONTROL_TAG_FETCH_MISS => bytes.len() == FETCH_MISS_LEN,
+        CONTROL_TAG_REVOKE_NOTICE | CONTROL_TAG_REVOKE_ACK => bytes.len() == 9,
         CONTROL_TAG_RECONNECT_BARRIER => bytes.len() == RECONNECT_BARRIER_LEN,
         _ => false,
     }
@@ -519,6 +541,7 @@ proof fn lemma_decode_control_payload_complete(bytes: Seq<u8>, result: Option<Co
 {
     hide(encode_fetch_entries);
     lemma_auto_spec_u64_to_from_le_bytes();
+    lemma_auto_spec_u16_to_from_le_bytes();
     assert forall|p: ControlPayload|
         control_payload_valid(p) && bytes == #[trigger] encode_control_payload_spec(
             p,
@@ -549,6 +572,7 @@ pub fn decode_control_payload(bytes: &[u8]) -> (r: Option<ControlPayload>)
     hide(encode_fetch_entries);
     proof {
         lemma_auto_spec_u64_to_from_le_bytes();
+        lemma_auto_spec_u16_to_from_le_bytes();
     }
     if bytes.len() == 0 {
         proof {
@@ -564,11 +588,13 @@ pub fn decode_control_payload(bytes: &[u8]) -> (r: Option<ControlPayload>)
         Some(ControlPayload::FetchBatch { entries: decode_fetch_entries(bytes, count) })
     } else if tag == CONTROL_TAG_FETCH_REQUEST && bytes.len() == FETCH_REQUEST_LEN {
         let request_id = read_u64_le(bytes, 1);
-        let key = read_key_le(bytes, 9);
-        Some(ControlPayload::FetchRequest { request_id, key })
-    } else if tag == CONTROL_TAG_FETCH_MISS && bytes.len() == 9 {
+        let arena_id = read_u16_le(bytes, 9);
+        let key = read_key_le(bytes, 11);
+        Some(ControlPayload::FetchRequest { request_id, arena_id, key })
+    } else if tag == CONTROL_TAG_FETCH_MISS && bytes.len() == FETCH_MISS_LEN {
         let request_id = read_u64_le(bytes, 1);
-        Some(ControlPayload::FetchMiss { request_id })
+        let arena_id = read_u16_le(bytes, 9);
+        Some(ControlPayload::FetchMiss { request_id, arena_id })
     } else if tag == CONTROL_TAG_REVOKE_NOTICE && bytes.len() == 9 {
         let grant_tag = read_u64_le(bytes, 1);
         Some(ControlPayload::RevokeNotice { grant_tag })
@@ -602,6 +628,7 @@ pub fn encode_read_grant_meta(meta: ReadGrantMeta) -> (out: Vec<u8>)
 {
     let mut out: Vec<u8> = Vec::with_capacity(READ_GRANT_META_LEN);
     push_u64_le(&mut out, meta.request_id);
+    push_u16_le(&mut out, meta.arena_id);
     push_key_le(&mut out, meta.key);
     push_u16_le(&mut out, meta.version.origin_node);
     push_u64_le(&mut out, meta.version.seq);
@@ -624,19 +651,21 @@ pub proof fn lemma_encode_read_grant_meta_injective(a: ReadGrantMeta, b: ReadGra
     lemma_auto_spec_u64_to_from_le_bytes();
     assert(encode_read_grant_meta_spec(a).subrange(0, 8) =~= spec_u64_to_le_bytes(a.request_id));
     assert(encode_read_grant_meta_spec(b).subrange(0, 8) =~= spec_u64_to_le_bytes(b.request_id));
-    assert(encode_read_grant_meta_spec(a).subrange(8, 40) =~= encode_key_spec(a.key));
-    assert(encode_read_grant_meta_spec(b).subrange(8, 40) =~= encode_key_spec(b.key));
+    assert(encode_read_grant_meta_spec(a).subrange(8, 10) =~= spec_u16_to_le_bytes(a.arena_id));
+    assert(encode_read_grant_meta_spec(b).subrange(8, 10) =~= spec_u16_to_le_bytes(b.arena_id));
+    assert(encode_read_grant_meta_spec(a).subrange(10, 42) =~= encode_key_spec(a.key));
+    assert(encode_read_grant_meta_spec(b).subrange(10, 42) =~= encode_key_spec(b.key));
     lemma_encode_key_injective(a.key, b.key);
-    assert(encode_read_grant_meta_spec(a).subrange(40, 42) =~= spec_u16_to_le_bytes(
+    assert(encode_read_grant_meta_spec(a).subrange(42, 44) =~= spec_u16_to_le_bytes(
         a.version.origin_node,
     ));
-    assert(encode_read_grant_meta_spec(b).subrange(40, 42) =~= spec_u16_to_le_bytes(
+    assert(encode_read_grant_meta_spec(b).subrange(42, 44) =~= spec_u16_to_le_bytes(
         b.version.origin_node,
     ));
-    assert(encode_read_grant_meta_spec(a).subrange(42, 50) =~= spec_u64_to_le_bytes(a.version.seq));
-    assert(encode_read_grant_meta_spec(b).subrange(42, 50) =~= spec_u64_to_le_bytes(b.version.seq));
-    assert(encode_read_grant_meta_spec(a).subrange(50, 58) =~= spec_u64_to_le_bytes(a.frame_size));
-    assert(encode_read_grant_meta_spec(b).subrange(50, 58) =~= spec_u64_to_le_bytes(b.frame_size));
+    assert(encode_read_grant_meta_spec(a).subrange(44, 52) =~= spec_u64_to_le_bytes(a.version.seq));
+    assert(encode_read_grant_meta_spec(b).subrange(44, 52) =~= spec_u64_to_le_bytes(b.version.seq));
+    assert(encode_read_grant_meta_spec(a).subrange(52, 60) =~= spec_u64_to_le_bytes(a.frame_size));
+    assert(encode_read_grant_meta_spec(b).subrange(52, 60) =~= spec_u64_to_le_bytes(b.frame_size));
 }
 
 pub fn decode_read_grant_meta(bytes: &[u8]) -> (r: Option<ReadGrantMeta>)
@@ -659,11 +688,18 @@ pub fn decode_read_grant_meta(bytes: &[u8]) -> (r: Option<ReadGrantMeta>)
         return None;
     }
     let request_id = read_u64_le(bytes, 0);
-    let key = read_key_le(bytes, 8);
-    let origin_node = read_u16_le(bytes, 40);
-    let seq = read_u64_le(bytes, 42);
-    let frame_size = read_u64_le(bytes, 50);
-    let m = ReadGrantMeta { request_id, key, version: VersionId { origin_node, seq }, frame_size };
+    let arena_id = read_u16_le(bytes, 8);
+    let key = read_key_le(bytes, 10);
+    let origin_node = read_u16_le(bytes, 42);
+    let seq = read_u64_le(bytes, 44);
+    let frame_size = read_u64_le(bytes, 52);
+    let m = ReadGrantMeta {
+        request_id,
+        arena_id,
+        key,
+        version: VersionId { origin_node, seq },
+        frame_size,
+    };
     proof {
         assert(bytes@ =~= encode_read_grant_meta_spec(m));
         assert forall|other: ReadGrantMeta|
@@ -969,7 +1005,7 @@ pub proof fn lemma_statement_valid_in_receiver_ledger(
     }
 }
 
-/// Constructive Milestone 3 `ChannelAttachment` carried alongside wire frames.
+/// Constructive `ChannelAttachment` carried alongside wire frames.
 #[allow(inconsistent_fields)]
 pub tracked enum VeriCacheAttachment {
     ReadGrant {

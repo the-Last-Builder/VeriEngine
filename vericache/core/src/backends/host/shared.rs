@@ -27,7 +27,7 @@ impl HostBackend {
             ),
             self.owns(frame),
             frame.0 < old(core).frames_spec().metas_spec().len(),
-            old(core).frames_spec().meta(frame).state == STATE_INITIALIZING,
+            FrameTable::is_in_flight_state(old(core).frames_spec().meta(frame).state),
             old(core).frames_spec().frame(frame).slot == slot,
             slot_is_owned(*old(tok), old(core).instance_id(), slot.loc),
             write_admitted(slot_frontier(*old(tok)), old(core).citations()),
@@ -99,7 +99,7 @@ impl HostBackend {
         let ghost writer = ctx.source@.next_event();
         proof {
             lemma_core_wf_facts(core);
-            lemma_initializing_frame_slot_valid(core, frame);
+            lemma_in_flight_frame_slot_valid(core, frame);
             lemma_slab_frame_slot(
                 core,
                 self.tier,
@@ -257,11 +257,13 @@ impl HostBackend {
                         data@,
                     )
                     &&& final(core).spec_spec()@.catalog == old(core).spec_spec()@.catalog.insert(
-                        key,
+                        (self.arena_spec(), key),
                         ver,
                     )
-                    &&& final(core).catalog_spec().slot(key, self.tier_spec().index() as int)
-                        == Some(frame)
+                    &&& final(core).catalog_spec().slot(
+                        ScopedKey::new(self.arena_spec(), key),
+                        self.local_slot_spec() as int,
+                    ) == Some(frame)
                     &&& final(core).frames_spec().meta(frame).state == STATE_PUBLISHED
                 },
             },
@@ -381,8 +383,8 @@ impl HostBackend {
             assert(core.frames_spec().same_layout(&old(core).frames_spec())) by {
                 reveal(FrameTable::same_layout);
             }
-            assert(core.frames_spec().preserves_initializing(&old(core).frames_spec(), None)) by {
-                reveal(FrameTable::preserves_initializing);
+            assert(core.frames_spec().preserves_in_flight(&old(core).frames_spec(), None)) by {
+                reveal(FrameTable::preserves_in_flight);
             }
             assert(core.frames_spec().preserves_fenced_leases(&old(core).frames_spec())) by {
                 assert forall|f: FrameId| f.0 < old(core).frames_spec().metas_spec().len() implies {
@@ -402,11 +404,9 @@ impl HostBackend {
                 }
             }
             assert forall|f: FrameId|
-                f.0 < old(core).frames_spec().metas_spec().len() && (#[trigger] old(
-                    core,
-                ).frames_spec().meta(f)).state == STATE_INITIALIZING implies slot.loc != old(
-                core,
-            ).frames_spec().frame(f).slot.loc by {
+                f.0 < old(core).frames_spec().metas_spec().len() && FrameTable::is_in_flight_state(
+                    (#[trigger] old(core).frames_spec().meta(f)).state,
+                ) implies slot.loc != old(core).frames_spec().frame(f).slot.loc by {
                 assert(old(core).frames_spec().meta(frame).state == STATE_EMPTY);
                 assert(frame != f);
                 if frame.0 < f.0 {
@@ -639,8 +639,8 @@ impl HostBackend {
             assert(core.frames_spec().same_layout(&old(core).frames_spec())) by {
                 reveal(FrameTable::same_layout);
             }
-            assert(core.frames_spec().preserves_initializing(&old(core).frames_spec(), None)) by {
-                reveal(FrameTable::preserves_initializing);
+            assert(core.frames_spec().preserves_in_flight(&old(core).frames_spec(), None)) by {
+                reveal(FrameTable::preserves_in_flight);
             }
             assert(core.frames_spec().preserves_fenced_leases(&old(core).frames_spec())) by {
                 assert forall|f: FrameId| f.0 < old(core).frames_spec().metas_spec().len() implies {
@@ -696,6 +696,156 @@ impl HostBackend {
             );
         }
         Ok(version)
+    }
+
+    /// Synchronously read an owned in-flight (`STATE_MUTABLE`) Host-DRAM slot into `dst`.
+    pub(crate) fn read_mut_host_slot_with(
+        &self,
+        ctx: &mut HostContext,
+        core: &mut CacheCore,
+        Tracked(instance): Tracked<&TransferInstance>,
+        frame: FrameId,
+        Ghost(slot): Ghost<SlotRef>,
+        Tracked(tok): Tracked<SlotToken>,
+        dst: &mut [u8],
+    ) -> (r: Tracked<SlotToken>)
+        requires
+            old(core).well_formed(),
+            self.well_formed(old(core)),
+            old(ctx).ready(old(core).instance_id(), old(core).node()),
+            source_fresh_for_ledger(old(ctx).source@, old(core).ledger_spec()@),
+            old(ctx).source@.source() != self.ctx.source@.source(),
+            instance.id() == old(core).instance_id(),
+            old(dst)@.len() == old(core).frames_spec().tier_frame_size(self.tier),
+            self.owns(frame),
+            frame.0 < old(core).frames_spec().metas_spec().len(),
+            FrameTable::is_in_flight_state(old(core).frames_spec().meta(frame).state),
+            old(core).frames_spec().frame(frame).slot == slot,
+            slot_is_owned(tok, old(core).instance_id(), slot.loc),
+            read_admitted(slot_frontier(tok), old(core).citations()),
+        ensures
+            final(core).well_formed(),
+            self.well_formed(final(core)),
+            final(ctx).ready(final(core).instance_id(), final(core).node()),
+            final(ctx).source@.source() == old(ctx).source@.source(),
+            source_fresh_for_ledger(final(ctx).source@, final(core).ledger_spec()@),
+            final(dst)@.len() == old(dst)@.len(),
+            final(core).node_id_spec() == old(core).node_id_spec(),
+            final(core).instance_id() == old(core).instance_id(),
+            final(core).tiers_spec() == old(core).tiers_spec(),
+            final(core).frames_spec() == old(core).frames_spec(),
+            final(core).catalog_spec() == old(core).catalog_spec(),
+            final(core).timelines_spec() == old(core).timelines_spec(),
+            final(core).next_version_seq_spec() == old(core).next_version_seq_spec(),
+            final(core).version_seq_limit_spec() == old(core).version_seq_limit_spec(),
+            final(core).active_leases_spec() == old(core).active_leases_spec(),
+            final(core).spec_spec() == old(core).spec_spec(),
+            final(core).version_registry_spec() == old(core).version_registry_spec(),
+            core_transition(
+                old(core),
+                final(core),
+                CoreFootprint::preserve_all(None, Some(old(ctx).source@.source())),
+            ),
+            slot_is_owned(r@, final(core).instance_id(), slot.loc),
+            slot_frontier(r@).last_writer == slot_frontier(tok).last_writer,
+            forall|ev: TransferEvent| #[trigger]
+                slot_frontier(r@).readers.contains(ev) ==> slot_frontier(tok).readers.contains(ev)
+                    || final(core).citations().contains(ev),
+    {
+        hide(CacheCore::well_formed);
+        hide(replica_valid);
+        hide(complete_receipts);
+        let ghost before_read = *core;
+        let ghost before_ctx = *ctx;
+        let src = self.buffer.slot_slice((frame.0 - self.first_frame.0) as usize);
+        let ghost reader = ctx.source@.next_event();
+        let tracked mut perm = ReadPerm::Owned(tok);
+        proof {
+            lemma_core_wf_facts(core);
+            lemma_in_flight_frame_slot_valid(core, frame);
+            lemma_slab_frame_slot(
+                core,
+                self.tier,
+                self.first_frame,
+                self.num_frames,
+                self.buffer.space(),
+                frame,
+            );
+            assert(src.slot_ref() == slot);
+            lemma_citations_closure(core);
+            lemma_fresh_source_event_absent(ctx.source@, core.ledger_spec()@);
+            core.lemma_citations_admit_closure(perm.frontier(), ISet::empty());
+            assert(ISet::empty().union(core.citations()) =~= core.citations());
+        }
+        let Tracked(completion) = host::read_slice(
+            ctx,
+            Tracked(instance),
+            &src,
+            dst,
+            Tracked(&mut perm),
+            Tracked(&core.borrow_ledger().submitted),
+            Tracked(&core.borrow_ledger().knows),
+            Ghost(core.citations()),
+        );
+        let tracked out_tok = perm.into_owned();
+        proof {
+            assert(core.disjoint_from_published(completion.submitted.value().access.writes));
+        }
+        let ghost sub_val = completion.submitted.value();
+        let ghost knows_val = completion.knows;
+        let ghost read_preds = sub_val.preds;
+        core.record_disjoint_event(
+            Tracked(completion.submitted),
+            Tracked(Some(completion.knows)),
+            Tracked(None),
+        );
+        proof {
+            lemma_observed_event_in_citations(
+                before_read.ledger_spec()@,
+                core.ledger_spec()@,
+                core.node(),
+                reader,
+                sub_val,
+                knows_val,
+                read_preds,
+            );
+            lemma_source_fresh_stepped(
+                before_ctx.source@,
+                ctx.source@,
+                before_read.ledger_spec()@,
+                core.ledger_spec()@,
+                reader,
+            );
+            assert(source_fresh_for_ledger(self.ctx.source@, core.ledger_spec()@)) by {
+                assert forall|e: TransferEvent| #[trigger]
+                    core.ledger_spec()@.submitted.dom().contains(e) && e.source
+                        == self.ctx.source@.source() && e.observer
+                        == self.ctx.source@.node() implies e.seq < self.ctx.source@.next_seq() by {
+                    assert(e != reader);
+                    assert(before_read.ledger_spec()@.submitted.dom().contains(e));
+                }
+            }
+            lemma_slab_bound_same_frames(
+                old(core),
+                core,
+                self.tier,
+                self.first_frame,
+                self.num_frames,
+                self.buffer.space(),
+            );
+            assert(core.ledger_spec()@.submitted.dom()
+                =~= before_read.ledger_spec()@.submitted.dom().insert(reader));
+            lemma_core_transition_single_event(
+                old(core),
+                core,
+                None,
+                old(ctx).source@.source(),
+                reader,
+                None,
+                None,
+            );
+        }
+        Tracked(out_tok)
     }
 }
 

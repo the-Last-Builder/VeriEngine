@@ -40,7 +40,7 @@ pub(super) proof fn lemma_scatter_piece_pre_enqueue(
         stream.tail().subset_of(stream.infos().dom()),
         core.node_id_spec() == before_core.node_id_spec(),
         dst_frame.0 < core.frames_spec().metas_spec().len(),
-        core.frames_spec().meta(dst_frame).state == STATE_INITIALIZING,
+        core.frames_spec().meta(dst_frame).state == STATE_SEALING,
         core.frames_spec().frame(dst_frame).slot == dst_slot,
         core.ledger_spec()@.knows == before_core.ledger_spec()@.knows,
         cuda_scatter_pieces_wf(

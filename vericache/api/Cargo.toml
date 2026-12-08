@@ -2,7 +2,7 @@
 name = "vericache"
 version = "0.1.0"
 edition = "2024"
-description = "Ergonomic, location-transparent distributed KV cache facade over the formally verified VeriCache core (Unverified Policy + Verified Enforcement)."
+description = "Clean-slate, zero-generic multi-arena 4-tier KV cache facade over the formally verified VeriCache core."
 
 [package.metadata.verus]
 verify = false
@@ -11,10 +11,11 @@ verify = false
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(verus_keep_ghost)', 'cfg(verus_keep_ghost_body)'] }
 
 [features]
-default = ["cuda", "nvme", "rdma"]
+default = []
 cuda = ["transfer/cuda", "vericache-core/cuda"]
 nvme = ["transfer/nvme", "vericache-core/nvme"]
 rdma = ["transfer/rdma", "vericache-core/rdma"]
+internals = []
 
 [dependencies]
 foundation.workspace = true
@@ -23,17 +24,12 @@ vericache-core.workspace = true
 vstd.workspace = true
 
 [[test]]
-name = "external_gpu_lifecycle"
-required-features = ["cuda", "rdma"]
+name = "cpu_api"
 
 [[test]]
-name = "host_write_batch"
-required-features = ["cuda", "rdma"]
-
-[[test]]
-name = "page_ledger_gpu"
-required-features = ["cuda", "rdma"]
-
-[[test]]
-name = "location_transparent_e2e"
+name = "gpu_nvme_rdma_api"
 required-features = ["cuda", "nvme", "rdma"]
+
+[[test]]
+name = "external_pinned_gpu"
+required-features = ["cuda"]

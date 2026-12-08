@@ -1,10 +1,13 @@
 #[cfg(verus_only)]
 use super::{
-    core_transition, slab_bound_to_core, source_fresh_for_ledger, CoreFootprint, VersionFootprint,
+    alloc_fresh_for_core, core_transition, slab_bound_to_core, source_fresh_for_ledger,
+    CoreFootprint, VersionFootprint,
 };
 use super::{BackendResult, DevicePollReport, HostSlabBackend};
 #[cfg(verus_only)]
-use crate::frame::{FrameGhost, STATE_EMPTY, STATE_INITIALIZING, STATE_PUBLISHED};
+use crate::frame::{
+    FrameGhost, FrameTable, STATE_EMPTY, STATE_MUTABLE, STATE_PUBLISHED, STATE_SEALING,
+};
 #[cfg(verus_only)]
 use crate::kernel::VersionRegistry;
 use crate::kernel::{CacheCore, ReadLeaseHandle};
@@ -14,6 +17,8 @@ use crate::provenance::{
     preserves_destination, replica_valid, revoked_submap, source_slice_bytes, source_slice_valid,
     KnowledgeLedger,
 };
+#[cfg(verus_only)]
+use crate::spec::MAX_TIMELINES;
 use crate::spec::*;
 #[cfg(verus_only)]
 use crate::timeline::TimelineKind;
@@ -23,7 +28,7 @@ use foundation::history::no_access;
 use foundation::tracked::{closure_from, knowledge_of, EventInfo, Frontier};
 use transfer_core::context::*;
 #[cfg(verus_only)]
-use transfer_core::domain::{splice_bytes, write_access, EventSource, SlotLoc};
+use transfer_core::domain::{splice_bytes, write_access, EventSource, MemorySpace, SlotLoc};
 use transfer_core::domain::{DeviceId, NodeId, SlotRef, TransferEvent};
 use transfer_core::memory::RdmaRegisterableSlab;
 use vstd::prelude::*;
@@ -34,14 +39,14 @@ mod none;
 pub use none::{NoDevice, NoDeviceBuffer, NoDeviceEvent, NoDeviceSlice, NoDeviceStream};
 
 #[cfg(feature = "cuda")]
-pub type DefaultDeviceBackend<'a> = super::cuda::CudaBackend<'a>;
+pub type DefaultDeviceBackend = super::cuda::CudaBackend;
 #[cfg(not(feature = "cuda"))]
-pub type DefaultDeviceBackend<'a> = NoDevice;
+pub type DefaultDeviceBackend = NoDevice;
 
 verus! {
 
 #[cfg(feature = "cuda")]
-pub type CudaAttachment<'a> = DeviceAttachment<'a, DefaultDeviceBackend<'a>>;
+pub type CudaAttachment = DeviceAttachment<DefaultDeviceBackend>;
 
 /// A caller-borrowed DMA range with its transfer instance and physical slot identity.
 pub trait DeviceSlice {
@@ -159,6 +164,12 @@ impl PendingDeviceWrite {
             _ => true,
         }
     }
+
+    pub open spec fn publishes_new_version(self, version: VersionId) -> bool {
+        self.publish matches Some(
+            PendingDevicePublication { version: pv, only_if_current: false, .. },
+        ) && pv == version
+    }
 }
 
 pub open spec fn device_put_frames(puts: Seq<PendingDeviceWrite>) -> ISet<FrameId> {
@@ -169,6 +180,13 @@ pub open spec fn device_put_versions(puts: Seq<PendingDeviceWrite>) -> ISet<Vers
     ISet::new(
         |v: VersionId|
             exists|i: int| 0 <= i < puts.len() && (#[trigger] puts[i]).publishes_version(v),
+    )
+}
+
+pub open spec fn device_put_binding_versions(puts: Seq<PendingDeviceWrite>) -> ISet<VersionId> {
+    ISet::new(
+        |v: VersionId|
+            exists|i: int| 0 <= i < puts.len() && (#[trigger] puts[i]).publishes_new_version(v),
     )
 }
 
@@ -196,12 +214,14 @@ pub open spec fn device_puts_untouched(
     fp: CoreFootprint,
 ) -> bool {
     &&& fp.allowed_sources is Some
-    &&& device_put_frames_untouched(puts, before, fp.touched_init_frames)
-    &&& device_put_frames_untouched(puts, before, fp.written_init_frames)
+    &&& device_put_frames_untouched(puts, before, fp.touched_in_flight_frames)
+    &&& device_put_frames_untouched(puts, before, fp.written_in_flight_frames)
     &&& fp.versions.specific matches Some(versions) && (versions.is_empty() || forall|i: int|
         0 <= i < puts.len() ==> match (#[trigger] puts[i]).publish {
-            Some(publish) => !versions.contains(publish.version),
-            None => true,
+            Some(
+                PendingDevicePublication { version, only_if_current: false, .. },
+            ) => !versions.contains(version),
+            _ => true,
         })
 }
 
@@ -227,7 +247,7 @@ pub open spec fn device_poll_footprint(
         timeline,
         device_put_frames(puts),
         ISet::empty(),
-        VersionFootprint::only(device_put_versions(puts)),
+        VersionFootprint::only(device_put_binding_versions(puts)),
     )
 }
 
@@ -269,10 +289,135 @@ pub open spec fn valid_device_caller_stream<S: DeviceStream>(
 
 /// Device operations and composition guarantees used by the cache engines.
 ///
-/// `'a` covers the lifetime of resources borrowed by a backend. The independent
-/// `Slice<'s>` names the range borrowed by a particular call, including each
-/// element of a scatter/gather list.
-pub trait DeviceBackend<'a>: Sized {
+/// The independent `Slice<'s>` names the range borrowed by a particular call,
+/// including each element of a scatter/gather list.
+pub open spec fn core_tier_append(before: &CacheCore, after: &CacheCore) -> bool {
+    &&& after.node_id_spec() == before.node_id_spec()
+    &&& after.instance_id() == before.instance_id()
+    &&& after.ledger_spec() == before.ledger_spec()
+    &&& after.version_registry_spec() == before.version_registry_spec()
+    &&& after.version_seq_start_spec() == before.version_seq_start_spec()
+    &&& after.next_version_seq_spec() == before.next_version_seq_spec()
+    &&& after.version_seq_limit_spec() == before.version_seq_limit_spec()
+    &&& after.active_leases_spec() == before.active_leases_spec()
+    &&& after.free_lease_slots_spec() == before.free_lease_slots_spec()
+    &&& after.lease_generation_spec() == before.lease_generation_spec()
+    &&& after.tiers_spec().len() >= before.tiers_spec().len()
+    &&& forall|i: int|
+        0 <= i < before.tiers_spec().len() ==> (#[trigger] after.tiers_spec()[i])
+            == before.tiers_spec()[i]
+    &&& after.frames_spec().tier_frame_sizes_spec()@.len() == after.tiers_spec().len()
+    &&& forall|i: int|
+        0 <= i < before.tiers_spec().len() ==> (
+        #[trigger] after.frames_spec().tier_frame_sizes_spec()@[i])
+            == before.frames_spec().tier_frame_sizes_spec()@[i]
+    &&& after.catalog_spec().tier_slots_spec().len() == after.tiers_spec().len()
+    &&& forall|i: int|
+        0 <= i < before.tiers_spec().len() ==> (
+        #[trigger] after.catalog_spec().tier_slots_spec()[i])
+            == before.catalog_spec().tier_slots_spec()[i]
+    &&& after.catalog_spec().view() == before.catalog_spec().view()
+    &&& after.frames_spec().versions_spec() == before.frames_spec().versions_spec()
+    &&& after.frames_spec().metas_spec().len() >= before.frames_spec().metas_spec().len()
+    &&& forall|j: nat|
+        j < before.frames_spec().metas_spec().len() ==> {
+            &&& (#[trigger] after.frames_spec().ghosts_spec()@[j])
+                == before.frames_spec().ghosts_spec()@[j]
+            &&& after.frames_spec().metas_spec()[j as int]
+                == before.frames_spec().metas_spec()[j as int]
+        }
+    &&& forall|j: nat|
+        before.frames_spec().metas_spec().len() <= j < after.frames_spec().metas_spec().len() ==> (
+        #[trigger] after.frames_spec().ghosts_spec()@[j]).tier.index() >= before.tiers_spec().len()
+    &&& after.timelines_spec().count_spec() >= before.timelines_spec().count_spec()
+    &&& after.timelines_spec().count_spec() <= MAX_TIMELINES
+    &&& forall|t: TimelineId|
+        t < before.timelines_spec().count_spec() ==> {
+            &&& (#[trigger] after.timelines_spec().kinds_spec()[t as int])
+                == before.timelines_spec().kinds_spec()[t as int]
+            &&& after.timelines_spec().next_seq_spec()[t as int]
+                == before.timelines_spec().next_seq_spec()[t as int]
+            &&& after.timelines_spec().confirmed_seq_spec()[t as int]
+                == before.timelines_spec().confirmed_seq_spec()[t as int]
+        }
+    &&& after.timelines_spec().events_spec()@ == before.timelines_spec().events_spec()@
+}
+
+pub proof fn lemma_core_tier_append_refl(core: &CacheCore)
+    requires
+        core.well_formed(),
+    ensures
+        core_tier_append(core, core),
+{
+    crate::backends::lemma_core_wf_facts(core);
+    reveal(CacheCore::well_formed);
+    reveal(FrameTable::shape);
+}
+
+pub proof fn lemma_core_tier_append_trans(a: &CacheCore, b: &CacheCore, c: &CacheCore)
+    requires
+        core_tier_append(a, b),
+        core_tier_append(b, c),
+    ensures
+        core_tier_append(a, c),
+{
+    assert forall|j: nat|
+        a.frames_spec().metas_spec().len() <= j < c.frames_spec().metas_spec().len() implies (
+    #[trigger] c.frames_spec().ghosts_spec()@[j]).tier.index() >= a.tiers_spec().len() by {
+        if j < b.frames_spec().metas_spec().len() {
+            assert(c.frames_spec().ghosts_spec()@[j] == b.frames_spec().ghosts_spec()@[j]);
+        }
+    }
+}
+
+pub proof fn lemma_slab_bound_tier_append(
+    before: &CacheCore,
+    after: &CacheCore,
+    tier: TierId,
+    first_frame: FrameId,
+    num_frames: u32,
+    space: MemorySpace,
+)
+    requires
+        core_tier_append(before, after),
+        slab_bound_to_core(before, tier, first_frame, num_frames, space),
+    ensures
+        slab_bound_to_core(after, tier, first_frame, num_frames, space),
+{
+    reveal(slab_bound_to_core);
+    assert(after.frames_spec().tier_frame_sizes_spec()@[tier.index() as int]
+        == before.frames_spec().tier_frame_sizes_spec()@[tier.index() as int]);
+    assert forall|j: nat| j < num_frames implies {
+        &&& (#[trigger] after.frames_spec().frame(FrameId((first_frame.0 + j) as u32))).tier == tier
+        &&& after.frames_spec().frame(FrameId((first_frame.0 + j) as u32)).slot == SlotRef::full(
+            SlotLoc { node: after.node(), space, slot_index: j },
+            after.frames_spec().tier_frame_size(tier) as u64,
+        )
+    } by {
+        let f = FrameId((first_frame.0 + j) as u32);
+        assert(before.frames_spec().frame(f).tier == tier);
+        assert(f.0 < before.frames_spec().metas_spec().len());
+        assert(after.frames_spec().ghosts_spec()@[f.0 as nat]
+            == before.frames_spec().ghosts_spec()@[f.0 as nat]);
+    }
+    assert forall|f: FrameId|
+        f.0 < after.frames_spec().metas_spec().len() && (#[trigger] after.frames_spec().frame(
+            f,
+        )).tier == tier implies first_frame.0 <= f.0 && f.0 < first_frame.0 + num_frames by {
+        if (f.0 as nat) < before.frames_spec().metas_spec().len() {
+            assert(after.frames_spec().ghosts_spec()@[f.0 as nat]
+                == before.frames_spec().ghosts_spec()@[f.0 as nat]);
+            assert(before.frames_spec().frame(f).tier == tier);
+        } else {
+            assert(after.frames_spec().ghosts_spec()@[f.0 as nat].tier.index()
+                >= before.tiers_spec().len());
+        }
+    }
+}
+
+pub trait DeviceBackend: Sized {
+    type ArenaInit;
+
     type Buffer: RdmaRegisterableSlab;
 
     type Stream: DeviceStream;
@@ -286,6 +431,10 @@ pub trait DeviceBackend<'a>: Sized {
     spec fn same_config(&self, other: &Self) -> bool;
 
     spec fn device_spec(&self) -> DeviceId;
+
+    spec fn device_arena_spec(&self) -> ArenaId;
+
+    spec fn device_local_slot_spec(&self) -> u8;
 
     spec fn device_tier_spec(&self) -> TierId;
 
@@ -387,10 +536,13 @@ pub trait DeviceBackend<'a>: Sized {
             self.same_config(self),
             self.same_config(other) ==> {
                 &&& self.device_spec() == other.device_spec()
+                &&& self.device_arena_spec() == other.device_arena_spec()
+                &&& self.device_local_slot_spec() == other.device_local_slot_spec()
                 &&& self.device_tier_spec() == other.device_tier_spec()
                 &&& self.device_first_frame_spec() == other.device_first_frame_spec()
                 &&& self.device_num_frames_spec() == other.device_num_frames_spec()
                 &&& self.timeline_id_spec() == other.timeline_id_spec()
+                &&& self.event_source_spec() == other.event_source_spec()
                 &&& self.has_pinned_host_spec() == other.has_pinned_host_spec()
                 &&& self.pinned_host_layout_spec() == other.pinned_host_layout_spec()
             },
@@ -428,7 +580,9 @@ pub trait DeviceBackend<'a>: Sized {
             ({
                 let put = self.pending_puts_spec()[i];
                 &&& put.frame.0 < core.frames_spec().metas_spec().len()
-                &&& core.frames_spec().meta(put.frame).state == STATE_INITIALIZING
+                &&& FrameTable::is_in_flight_state(core.frames_spec().meta(put.frame).state)
+                &&& core.frames_spec().meta(put.frame).state == STATE_SEALING
+                &&& core.frames_spec().meta(put.frame).last_write_ticket != Ticket::NONE
                 &&& core.frames_spec().meta(put.frame).last_write_ticket.timeline_id()
                     == self.timeline_id_spec()
                 &&& core.frames_spec().frame(put.frame).slot == put.slot
@@ -502,12 +656,11 @@ pub trait DeviceBackend<'a>: Sized {
             before.ledger_spec()@.knows.set().subset_of(ledger.knows.set()),
             before.ledger_spec()@.succeeded.dom().subset_of(ledger.succeeded.dom()),
             forall|f: FrameId|
-                f.0 < before.frames_spec().metas_spec().len() && (
-                #[trigger] before.frames_spec().meta(f)).state == STATE_INITIALIZING ==> old(
-                    ghosts,
-                ).contains_key(f.0 as nat) && old(ghosts)[f.0 as nat] == before.frames_spec().frame(
-                    f,
-                ),
+                f.0 < before.frames_spec().metas_spec().len() && FrameTable::is_in_flight_state(
+                    (#[trigger] before.frames_spec().meta(f)).state,
+                ) && before.frames_spec().frame(f).token is Some ==> old(ghosts).contains_key(
+                    f.0 as nat,
+                ) && old(ghosts)[f.0 as nat] == before.frames_spec().frame(f),
         ensures
             *final(ghosts) == *old(ghosts),
             device_put_destinations_preserved(self.pending_puts_spec(), before, ledger),
@@ -531,7 +684,11 @@ pub trait DeviceBackend<'a>: Sized {
             self.pending_put_bindings_covered(*bindings),
             core_transition(before, after, fp),
             !fp.touched_timelines.contains(self.timeline_id_spec()),
-            fp.touched_init_frames.is_empty(),
+            forall|f: FrameId| #[trigger]
+                fp.touched_in_flight_frames.contains(f) && f.0
+                    < before.frames_spec().metas_spec().len() ==> before.frames_spec().frame(
+                    f,
+                ).token is None,
             source_fresh_for_ledger(self.stream_spec().source(), after.ledger_spec()@),
             device_put_destinations_preserved(
                 self.pending_puts_spec(),
@@ -541,6 +698,56 @@ pub trait DeviceBackend<'a>: Sized {
         ensures
             self.well_formed(after),
             self.pending_put_bindings_covered(*bindings),
+    ;
+
+    proof fn preserve_across_read_pin_op(
+        &self,
+        before: &CacheCore,
+        after: &CacheCore,
+        frame: FrameId,
+    )
+        requires
+            before.well_formed(),
+            after.well_formed(),
+            self.well_formed(before),
+            after.node_id_spec() == before.node_id_spec(),
+            after.instance_id() == before.instance_id(),
+            after.tiers_spec() == before.tiers_spec(),
+            after.ledger_spec() == before.ledger_spec(),
+            after.timelines_spec() == before.timelines_spec()
+                || after.timelines_spec().only_watermarks(&before.timelines_spec()),
+            after.next_version_seq_spec() == before.next_version_seq_spec(),
+            after.version_seq_limit_spec() == before.version_seq_limit_spec(),
+            after.frames_spec().same_directory(&before.frames_spec()),
+            after.frames_spec().preserves_in_flight(&before.frames_spec(), Some(frame)),
+            frame.0 < before.frames_spec().metas_spec().len() ==> {
+                &&& after.frames_spec().meta(frame).state == before.frames_spec().meta(frame).state
+                &&& after.frames_spec().meta(frame).queued() == before.frames_spec().meta(
+                    frame,
+                ).queued()
+                &&& after.frames_spec().meta(frame).reserved() == before.frames_spec().meta(
+                    frame,
+                ).reserved()
+                &&& after.frames_spec().meta(frame).token_checked_out()
+                    == before.frames_spec().meta(frame).token_checked_out()
+                &&& after.frames_spec().meta(frame).last_write_ticket == before.frames_spec().meta(
+                    frame,
+                ).last_write_ticket
+                &&& after.frames_spec().frame(frame).tier == before.frames_spec().frame(frame).tier
+                &&& after.frames_spec().frame(frame).slot == before.frames_spec().frame(frame).slot
+                &&& after.frames_spec().frame(frame).bound_key == before.frames_spec().frame(
+                    frame,
+                ).bound_key
+                &&& after.frames_spec().frame(frame).bound_version == before.frames_spec().frame(
+                    frame,
+                ).bound_version
+                &&& (before.frames_spec().frame(frame).token is Some ==> (after.frames_spec().frame(
+                    frame,
+                ).token is Some && after.frames_spec().frame(frame).frontier().last_writer
+                    == before.frames_spec().frame(frame).frontier().last_writer))
+            },
+        ensures
+            self.well_formed(after),
     ;
 
     proof fn lemma_caller_stream_valid(
@@ -601,9 +808,234 @@ pub trait DeviceBackend<'a>: Sized {
             stream.timeline_kind_spec() is RdmaQueuePair),
     ;
 
+    proof fn preserve_across_tier_append(&self, before: &CacheCore, after: &CacheCore)
+        requires
+            before.well_formed(),
+            after.well_formed(),
+            self.well_formed(before),
+            core_tier_append(before, after),
+        ensures
+            self.well_formed(after),
+    ;
+
+    spec fn arena_init_valid(init: &Self::ArenaInit) -> bool;
+
+    fn create_in_arena(
+        core: &mut CacheCore,
+        Tracked(instance): Tracked<&TransferInstance>,
+        Tracked(alloc): Tracked<&mut AllocSource>,
+        Tracked(stream_source): Tracked<EventSourceToken>,
+        arena: ArenaId,
+        local_slot: u8,
+        frame_size: usize,
+        reserved_prefix_blocks: u32,
+        init: Self::ArenaInit,
+    ) -> (r: BackendResult<Self>)
+        requires
+            old(core).well_formed(),
+            Self::arena_init_valid(&init),
+            instance.id() == old(core).instance_id(),
+            old(alloc).well_formed(),
+            old(alloc).id() == old(core).instance_id(),
+            old(alloc).node() == old(core).node(),
+            alloc_fresh_for_core(*old(alloc), old(core)),
+            stream_source.well_formed(),
+            stream_source.id() == old(core).instance_id(),
+            stream_source.node() == old(core).node(),
+            stream_source.source().is_cuda_stream(),
+            stream_source.next_seq() == 0,
+            source_fresh_for_ledger(stream_source, old(core).ledger_spec()@),
+        ensures
+            final(core).well_formed(),
+            final(alloc).well_formed(),
+            final(alloc).id() == old(alloc).id(),
+            final(alloc).node() == old(alloc).node(),
+            alloc_fresh_for_core(*final(alloc), final(core)),
+            core_tier_append(old(core), final(core)),
+            match r {
+                Err(_) => *final(core) == *old(core) && *final(alloc) == *old(alloc),
+                Ok(b) => b.well_formed(final(core)) && b.device_arena_spec() == arena
+                    && b.device_local_slot_spec() == local_slot && b.device_tier_spec() == TierId(
+                    old(core).tiers_spec().len() as u16,
+                ) && b.device_first_frame_spec().0 == old(core).frames_spec().metas_spec().len()
+                    && b.timeline_id_spec() == old(core).timelines_spec().count_spec()
+                    && b.event_source_spec() == stream_source.source() && b.active_put_count_spec()
+                    == 0 && !b.has_pinned_host_spec() && final(core).frames_spec().tier_frame_size(
+                    b.device_tier_spec(),
+                ) == frame_size,
+            },
+    ;
+
+    fn attach_pinned_host<H: HostSlabBackend>(&mut self, core: &CacheCore, host: &H) -> (r:
+        BackendResult<()>)
+        requires
+            core.well_formed(),
+            old(self).well_formed(core),
+            !old(self).has_pinned_host_spec(),
+            host.host_well_formed(core),
+        ensures
+            final(self).well_formed(core),
+            final(self).device_spec() == old(self).device_spec(),
+            final(self).device_arena_spec() == old(self).device_arena_spec(),
+            final(self).device_local_slot_spec() == old(self).device_local_slot_spec(),
+            final(self).device_tier_spec() == old(self).device_tier_spec(),
+            final(self).device_first_frame_spec() == old(self).device_first_frame_spec(),
+            final(self).device_num_frames_spec() == old(self).device_num_frames_spec(),
+            final(self).timeline_id_spec() == old(self).timeline_id_spec(),
+            final(self).event_source_spec() == old(self).event_source_spec(),
+            final(self).stream_spec() == old(self).stream_spec(),
+            final(self).pending_puts_spec() == old(self).pending_puts_spec(),
+            forall|b: Map<VersionId, VersionBinding>|
+                old(self).pending_put_bindings_covered(b)
+                    ==> final(self).pending_put_bindings_covered(b),
+            r.is_ok() ==> final(self).has_pinned_host_spec() && final(self).pinned_host_matches(
+                host.host_tier_spec(),
+                host.host_first_frame_spec(),
+                host.host_num_frames_spec(),
+            ) && final(self).pinned_host_layout_spec() == Some(
+                (host.host_tier_spec(), host.host_first_frame_spec(), host.host_num_frames_spec()),
+            ),
+            r.is_err() ==> *final(self) == *old(self),
+    ;
+
+    fn attach_external_pinned_host<H: HostSlabBackend>(&mut self, core: &CacheCore, host: &H) -> (r:
+        BackendResult<()>)
+        requires
+            core.well_formed(),
+            old(self).well_formed(core),
+            !old(self).has_pinned_host_spec(),
+            host.host_well_formed(core),
+        ensures
+            final(self).well_formed(core),
+            final(self).device_spec() == old(self).device_spec(),
+            final(self).device_arena_spec() == old(self).device_arena_spec(),
+            final(self).device_local_slot_spec() == old(self).device_local_slot_spec(),
+            final(self).device_tier_spec() == old(self).device_tier_spec(),
+            final(self).device_first_frame_spec() == old(self).device_first_frame_spec(),
+            final(self).device_num_frames_spec() == old(self).device_num_frames_spec(),
+            final(self).timeline_id_spec() == old(self).timeline_id_spec(),
+            final(self).event_source_spec() == old(self).event_source_spec(),
+            final(self).stream_spec() == old(self).stream_spec(),
+            final(self).pending_puts_spec() == old(self).pending_puts_spec(),
+            forall|b: Map<VersionId, VersionBinding>|
+                old(self).pending_put_bindings_covered(b)
+                    ==> final(self).pending_put_bindings_covered(b),
+            r.is_ok() ==> final(self).has_pinned_host_spec() && final(self).pinned_host_matches(
+                host.host_tier_spec(),
+                host.host_first_frame_spec(),
+                host.host_num_frames_spec(),
+            ) && final(self).pinned_host_layout_spec() == Some(
+                (host.host_tier_spec(), host.host_first_frame_spec(), host.host_num_frames_spec()),
+            ),
+            r.is_err() ==> *final(self) == *old(self),
+    ;
+
+    fn wait_event_on_stream(&mut self, core: &CacheCore, event: &Self::Event) -> (r: BackendResult<
+        (),
+    >)
+        requires
+            core.well_formed(),
+            old(self).well_formed(core),
+            event.well_formed(),
+            event.observer_spec() == core.node(),
+            event.infos_spec().instance_id() == core.instance_id(),
+            event.infos_spec().map().submap_of(core.ledger_spec()@.submitted.map()),
+            event.recorded_spec().subset_of(event.infos_spec().dom()),
+        ensures
+            final(self).well_formed(core),
+            final(self).same_config(old(self)),
+            final(self).pending_puts_spec() == old(self).pending_puts_spec(),
+            forall|b: Map<VersionId, VersionBinding>|
+                old(self).pending_put_bindings_covered(b)
+                    ==> final(self).pending_put_bindings_covered(b),
+            r.is_err() ==> *final(self) == *old(self),
+    ;
+
     fn device(&self) -> (device: DeviceId)
         ensures
             device == self.device_spec(),
+    ;
+
+    fn device_arena_id(&self) -> (arena: ArenaId)
+        ensures
+            arena == self.device_arena_spec(),
+    ;
+
+    fn device_local_slot(&self) -> (slot: u8)
+        ensures
+            slot == self.device_local_slot_spec(),
+    ;
+
+    fn device_slot_index_of(&self, frame: FrameId) -> (idx: u32)
+        requires
+            self.owns_device(frame),
+        ensures
+            idx as nat == (frame.0 - self.device_first_frame_spec().0) as nat,
+    ;
+
+    fn is_device_owned(&self) -> bool;
+
+    fn sync_point_event_raw_handle(&self, point: SyncPoint) -> Option<usize>;
+
+    fn adopt_raw_stream(
+        device: DeviceId,
+        raw_stream: usize,
+        Tracked(source): Tracked<EventSourceToken>,
+    ) -> (r: BackendResult<Self::Stream>)
+        requires
+            source.well_formed(),
+            source.source().is_cuda_stream(),
+            source.next_seq() == 0,
+        ensures
+            r matches Ok(s) ==> s.well_formed() && s.source() == source && s.device_spec() == device
+                && s.source_kind_valid() && s.tail() == ISet::empty() && s.infos().map()
+                == IMap::empty(),
+    ;
+
+    fn new_caller_stream(device: DeviceId, Tracked(source): Tracked<EventSourceToken>) -> (r:
+        BackendResult<Self::Stream>)
+        requires
+            source.well_formed(),
+            source.source().is_cuda_stream(),
+            source.next_seq() == 0,
+        ensures
+            r matches Ok(s) ==> s.well_formed() && s.source() == source && s.device_spec() == device
+                && s.source_kind_valid() && s.tail() == ISet::empty() && s.infos().map()
+                == IMap::empty(),
+    ;
+
+    fn destroy_caller_stream(stream: Self::Stream) -> BackendResult<()>;
+
+    fn new_caller_event(
+        device: DeviceId,
+        observer: Ghost<NodeId>,
+        Tracked(instance): Tracked<&TransferInstance>,
+    ) -> (r: BackendResult<Self::Event>)
+        ensures
+            r matches Ok(e) ==> e.well_formed() && e.device_spec() == device && e.observer_spec()
+                == observer@ && e.infos_spec().instance_id() == instance.id() && e.recorded_spec()
+                == ISet::empty() && e.infos_spec().map() == IMap::empty(),
+    ;
+
+    fn destroy_caller_event(event: Self::Event) -> BackendResult<()>;
+
+    fn wait_caller_event(stream: &mut Self::Stream, event: &Self::Event) -> (r: BackendResult<()>)
+        requires
+            old(stream).well_formed(),
+            event.well_formed(),
+            event.observer_spec() == old(stream).source().node(),
+            event.infos_spec().instance_id() == old(stream).source().id(),
+        ensures
+            r.is_err() ==> *final(stream) == *old(stream),
+            r.is_ok() ==> final(stream).well_formed() && final(stream).source() == old(
+                stream,
+            ).source() && final(stream).device_spec() == old(stream).device_spec()
+                && final(stream).timeline_kind_spec() == old(stream).timeline_kind_spec()
+                && final(stream).source_kind_valid() == old(stream).source_kind_valid()
+                && final(stream).tail() == old(stream).tail().union(event.recorded_spec())
+                && final(stream).infos().map() == old(stream).infos().map().union_prefer_right(
+                event.infos_spec().map(),
+            ),
     ;
 
     fn device_tier_id(&self) -> (tier: TierId)
@@ -639,6 +1071,14 @@ pub trait DeviceBackend<'a>: Sized {
     fn has_pinned_host(&self) -> (pinned: bool)
         ensures
             pinned == self.has_pinned_host_spec(),
+    ;
+
+    fn pinned_host_tier(&self) -> (tier: Option<TierId>)
+        ensures
+            tier == match self.pinned_host_layout_spec() {
+                Some((ht, _, _)) => Some(ht),
+                None => None,
+            },
     ;
 
     fn owns_device_frame(&self, frame: FrameId) -> (owns: bool)
@@ -890,7 +1330,7 @@ pub trait DeviceBackend<'a>: Sized {
                     src_cert.bytes,
                 )
                 &&& final(core).spec_spec()@.catalog == old(core).spec_spec()@.catalog.insert(
-                    key,
+                    (old(core).catalog_spec().tier_arena_spec(self.device_tier_spec()), key),
                     ver,
                 )
                 &&& final(core).frames_spec().meta(frame).state == STATE_PUBLISHED
@@ -959,6 +1399,7 @@ pub trait DeviceBackend<'a>: Sized {
             final(core).instance_id() == old(core).instance_id(),
             final(core).tiers_spec() == old(core).tiers_spec(),
             final(core).spec_spec() == old(core).spec_spec(),
+            final(core).version_registry_spec() == old(core).version_registry_spec(),
             core_transition(
                 old(core),
                 final(core),
@@ -972,8 +1413,19 @@ pub trait DeviceBackend<'a>: Sized {
                 &&& ticket.timeline_id() == old(self).timeline_id_spec()
                 &&& version.origin_node == old(core).node_id_spec()
                 &&& version.seq == old(core).next_version_seq_spec()
+                &&& final(core).next_version_seq_spec() == old(core).next_version_seq_spec() + 1
                 &&& final(self).owns_device(frame)
+                &&& final(self).pending_puts_spec() == old(self).pending_puts_spec().push(
+                    final(self).pending_puts_spec().last(),
+                )
+                &&& final(self).pending_puts_spec().last().publish == Some(
+                    PendingDevicePublication { version, bytes, only_if_current: false },
+                )
             },
+            r.is_err() ==> final(self).pending_puts_spec() == old(self).pending_puts_spec() || (
+            final(self).pending_puts_spec() == old(self).pending_puts_spec().push(
+                final(self).pending_puts_spec().last(),
+            ) && final(self).pending_puts_spec().last().publish is None),
     ;
 
     fn get_into_device<'s>(
@@ -1100,6 +1552,8 @@ pub trait DeviceBackend<'a>: Sized {
             final(core).node_id_spec() == old(core).node_id_spec(),
             final(core).tiers_spec() == old(core).tiers_spec(),
             final(core).spec_spec() == old(core).spec_spec(),
+            final(core).version_registry_spec() == old(core).version_registry_spec(),
+            final(core).frames_spec().versions_spec()@ == old(core).frames_spec().versions_spec()@,
             core_transition(
                 old(core),
                 final(core),
@@ -1114,6 +1568,55 @@ pub trait DeviceBackend<'a>: Sized {
                 && completed_slices <= dsts.len() && ticket != Ticket::NONE && ticket.timeline_id()
                 == dst_timeline,
             r matches Err((_, None, completed_slices)) ==> completed_slices == 0,
+    ;
+
+    fn copy_into_mut_device(
+        &self,
+        core: &mut CacheCore,
+        Tracked(instance): Tracked<&TransferInstance>,
+        Tracked(shares): Tracked<&mut ShareSource>,
+        src_frame: FrameId,
+        dst_frame: FrameId,
+        dst_stream: &mut Self::Stream,
+        dst_timeline: TimelineId,
+    ) -> (r: BackendResult<(Ticket, Ghost<TransferEvent>)>)
+        requires
+            old(core).well_formed(),
+            self.well_formed(old(core)),
+            self.caller_stream_valid(*old(dst_stream), old(core), dst_timeline),
+            dst_timeline != self.timeline_id_spec(),
+            instance.id() == old(core).instance_id(),
+            old(shares).well_formed(),
+            old(shares).id() == old(core).instance_id(),
+            old(shares).node() == old(core).node(),
+        ensures
+            final(core).well_formed(),
+            self.well_formed(final(core)),
+            self.caller_stream_valid(*final(dst_stream), final(core), dst_timeline),
+            final(dst_stream).source().source() == old(dst_stream).source().source(),
+            final(shares).well_formed(),
+            final(shares).id() == old(shares).id(),
+            final(shares).node() == old(shares).node(),
+            final(core).node_id_spec() == old(core).node_id_spec(),
+            final(core).tiers_spec() == old(core).tiers_spec(),
+            final(core).spec_spec() == old(core).spec_spec(),
+            final(core).version_registry_spec() == old(core).version_registry_spec(),
+            final(core).frames_spec().versions_spec()@ == old(core).frames_spec().versions_spec()@,
+            core_transition(
+                old(core),
+                final(core),
+                CoreFootprint {
+                    touched_in_flight_frames: ISet::empty().insert(dst_frame).insert(src_frame),
+                    written_in_flight_frames: ISet::empty().insert(dst_frame),
+                    ..CoreFootprint::preserve_all(
+                        Some(dst_timeline),
+                        Some(old(dst_stream).source().source()),
+                    )
+                },
+            ),
+            r matches Ok((ticket, _)) ==> ticket != Ticket::NONE && ticket.timeline_id()
+                == dst_timeline && final(core).frames_spec().meta(dst_frame).state == STATE_SEALING
+                && final(core).frames_spec().frame(dst_frame).bound_key is None,
     ;
 
     fn copy_hop_device(
@@ -1142,6 +1645,7 @@ pub trait DeviceBackend<'a>: Sized {
             final(core).instance_id() == old(core).instance_id(),
             final(core).tiers_spec() == old(core).tiers_spec(),
             final(core).spec_spec() == old(core).spec_spec(),
+            final(core).version_registry_spec() == old(core).version_registry_spec(),
             core_transition(
                 old(core),
                 final(core),
@@ -1157,6 +1661,11 @@ pub trait DeviceBackend<'a>: Sized {
                     dst_frame,
                 )) || final(self).owns_pinned_host(dst_frame))
             },
+            final(self).pending_puts_spec() == old(self).pending_puts_spec() || (
+            final(self).pending_puts_spec() == old(self).pending_puts_spec().push(
+                final(self).pending_puts_spec().last(),
+            ) && (final(self).pending_puts_spec().last().publish matches Some(p)
+                ==> p.only_if_current)),
     ;
 
     fn copy_hop_sync(
@@ -1231,12 +1740,17 @@ pub trait DeviceBackend<'a>: Sized {
             final(core).node_id_spec() == old(core).node_id_spec(),
             final(core).instance_id() == old(core).instance_id(),
             final(core).tiers_spec() == old(core).tiers_spec(),
+            final(core).has_version_registry() == old(core).has_version_registry(),
             old(core).spec_spec()@.versions_monotonic(final(core).spec_spec()@),
             core_transition(old(core), final(core), old(self).poll_footprint()),
             forall|f: FrameId| #[trigger]
-                old(self).poll_footprint().touched_init_frames.contains(f) ==> old(
+                old(self).poll_footprint().touched_in_flight_frames.contains(f) ==> old(
                     core,
                 ).frames_spec().frame(f).token is Some,
+            forall|i: int|
+                0 <= i < final(self).pending_puts_spec().len() ==> old(
+                    self,
+                ).pending_puts_spec().contains(#[trigger] final(self).pending_puts_spec()[i]),
     ;
 
     fn poll_completions_with_bindings(
@@ -1256,16 +1770,29 @@ pub trait DeviceBackend<'a>: Sized {
             final(core).all_versions_bound(),
             final(self).well_formed(final(core)),
             final(self).pending_put_bindings_covered(*final(pending_bindings)),
+            forall|v: VersionId|
+                #![trigger old(pending_bindings).contains_key(v)]
+                old(pending_bindings).contains_key(v) && !device_put_binding_versions(
+                    old(self).pending_puts_spec(),
+                ).contains(v) ==> {
+                    let after_bindings = *final(pending_bindings);
+                    after_bindings.contains_key(v) && after_bindings[v] == old(pending_bindings)[v]
+                },
             final(self).same_config(old(self)),
             final(core).node_id_spec() == old(core).node_id_spec(),
             final(core).instance_id() == old(core).instance_id(),
             final(core).tiers_spec() == old(core).tiers_spec(),
+            final(core).has_version_registry() == old(core).has_version_registry(),
             old(core).spec_spec()@.versions_monotonic(final(core).spec_spec()@),
             core_transition(old(core), final(core), old(self).poll_footprint()),
             forall|f: FrameId| #[trigger]
-                old(self).poll_footprint().touched_init_frames.contains(f) ==> old(
+                old(self).poll_footprint().touched_in_flight_frames.contains(f) ==> old(
                     core,
                 ).frames_spec().frame(f).token is Some,
+            forall|i: int|
+                0 <= i < final(self).pending_puts_spec().len() ==> old(
+                    self,
+                ).pending_puts_spec().contains(#[trigger] final(self).pending_puts_spec()[i]),
     ;
 
     fn synchronize_device(
@@ -1284,12 +1811,59 @@ pub trait DeviceBackend<'a>: Sized {
             final(core).node_id_spec() == old(core).node_id_spec(),
             final(core).instance_id() == old(core).instance_id(),
             final(core).tiers_spec() == old(core).tiers_spec(),
+            final(core).has_version_registry() == old(core).has_version_registry(),
             old(core).spec_spec()@.versions_monotonic(final(core).spec_spec()@),
             core_transition(old(core), final(core), old(self).poll_footprint()),
             forall|f: FrameId| #[trigger]
-                old(self).poll_footprint().touched_init_frames.contains(f) ==> old(
+                old(self).poll_footprint().touched_in_flight_frames.contains(f) ==> old(
                     core,
                 ).frames_spec().frame(f).token is Some,
+            forall|i: int|
+                0 <= i < final(self).pending_puts_spec().len() ==> old(
+                    self,
+                ).pending_puts_spec().contains(#[trigger] final(self).pending_puts_spec()[i]),
+    ;
+
+    fn synchronize_device_with_bindings(
+        &mut self,
+        core: &mut CacheCore,
+        Tracked(instance): Tracked<&TransferInstance>,
+        Tracked(pending_bindings): Tracked<&mut Map<VersionId, VersionBinding>>,
+    ) -> (r: BackendResult<DevicePollReport>)
+        requires
+            old(core).well_formed(),
+            old(core).all_versions_bound(),
+            old(self).well_formed(old(core)),
+            old(self).pending_put_bindings_covered(*old(pending_bindings)),
+            instance.id() == old(core).instance_id(),
+        ensures
+            final(core).well_formed(),
+            final(core).all_versions_bound(),
+            final(self).well_formed(final(core)),
+            final(self).pending_put_bindings_covered(*final(pending_bindings)),
+            forall|v: VersionId|
+                #![trigger old(pending_bindings).contains_key(v)]
+                old(pending_bindings).contains_key(v) && !device_put_binding_versions(
+                    old(self).pending_puts_spec(),
+                ).contains(v) ==> {
+                    let after_bindings = *final(pending_bindings);
+                    after_bindings.contains_key(v) && after_bindings[v] == old(pending_bindings)[v]
+                },
+            final(self).same_config(old(self)),
+            final(core).node_id_spec() == old(core).node_id_spec(),
+            final(core).instance_id() == old(core).instance_id(),
+            final(core).tiers_spec() == old(core).tiers_spec(),
+            final(core).has_version_registry() == old(core).has_version_registry(),
+            old(core).spec_spec()@.versions_monotonic(final(core).spec_spec()@),
+            core_transition(old(core), final(core), old(self).poll_footprint()),
+            forall|f: FrameId| #[trigger]
+                old(self).poll_footprint().touched_in_flight_frames.contains(f) ==> old(
+                    core,
+                ).frames_spec().frame(f).token is Some,
+            forall|i: int|
+                0 <= i < final(self).pending_puts_spec().len() ==> old(
+                    self,
+                ).pending_puts_spec().contains(#[trigger] final(self).pending_puts_spec()[i]),
     ;
 
     /// Record an asynchronous external device write (e.g., an inference kernel already enqueued
@@ -1458,17 +2032,15 @@ pub open spec fn device_slab_layout<B: RdmaRegisterableSlab>(
 }
 
 /// Attachment and ownership of the optional device tier.
-pub enum DeviceAttachment<'a, D: DeviceBackend<'a>> {
+pub enum DeviceAttachment<D: DeviceBackend> {
     None,
-    Borrowed(&'a D),
     Owned(D),
 }
 
-impl<'a, D: DeviceBackend<'a>> DeviceAttachment<'a, D> {
+impl<D: DeviceBackend> DeviceAttachment<D> {
     pub open spec fn spec_ref(&self) -> Option<D> {
         match *self {
             Self::None => None,
-            Self::Borrowed(device) => Some(*device),
             Self::Owned(device) => Some(device),
         }
     }
@@ -1476,22 +2048,21 @@ impl<'a, D: DeviceBackend<'a>> DeviceAttachment<'a, D> {
     pub open spec fn same_config(&self, other: &Self) -> bool {
         match (*self, *other) {
             (Self::None, Self::None) => true,
-            (Self::Borrowed(a), Self::Borrowed(b)) => a == b,
             (Self::Owned(a), Self::Owned(b)) => a.same_config(&b),
             _ => false,
         }
     }
 
-    pub fn from_option_borrowed(opt: Option<&'a D>) -> (r: Self)
+    pub fn from_option(opt: Option<D>) -> (r: Self)
         ensures
             match opt {
                 None => r is None && r.spec_ref() is None,
-                Some(device) => r == Self::Borrowed(device) && r.spec_ref() == Some(*device),
+                Some(device) => r == Self::Owned(device) && r.spec_ref() == Some(device),
             },
     {
         match opt {
             None => Self::None,
-            Some(device) => Self::Borrowed(device),
+            Some(device) => Self::Owned(device),
         }
     }
 
@@ -1499,8 +2070,6 @@ impl<'a, D: DeviceBackend<'a>> DeviceAttachment<'a, D> {
         ensures
             match (self, r) {
                 (Self::None, None) => self.spec_ref() is None,
-                (Self::Borrowed(device), Some(borrowed)) => borrowed == *device && self.spec_ref()
-                    == Some(*borrowed),
                 (Self::Owned(device), Some(borrowed)) => borrowed == device && self.spec_ref()
                     == Some(*borrowed),
                 _ => false,
@@ -1508,7 +2077,6 @@ impl<'a, D: DeviceBackend<'a>> DeviceAttachment<'a, D> {
     {
         match self {
             Self::None => None,
-            Self::Borrowed(device) => Some(*device),
             Self::Owned(device) => Some(device),
         }
     }
@@ -1547,8 +2115,8 @@ pub struct DeviceLease {
 }
 
 #[cfg(verus_only)]
-fn no_device_attachment_smoke<'a>() {
-    let attachment: DeviceAttachment<'a, NoDevice> = DeviceAttachment::None;
+fn no_device_attachment_smoke() {
+    let attachment: DeviceAttachment<NoDevice> = DeviceAttachment::None;
     let tier = attachment.device_tier_id();
     assert(tier is None);
 }

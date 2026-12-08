@@ -4,7 +4,7 @@ use std::sync::{Mutex, OnceLock};
 use transfer::context::*;
 use transfer::domain::SlotLoc;
 use transfer::host::{self, HostBuffer, HostContext, HostSlice};
-use transfer::nvme::{Completed, DIRECT_IO_ALIGNMENT, IoUring, NvmeError, NvmeFile, NvmeSlice};
+use transfer::nvme::{Completed, IoUring, NvmeError, NvmeFile, NvmeSlice, DIRECT_IO_ALIGNMENT};
 use vstd::prelude::*;
 #[cfg(verus_only)]
 use vstd::tokens::KeyValueToken;
@@ -81,6 +81,30 @@ impl Fixture {
         }
         assert_eq!(file.len(), len as u64);
         file
+    }
+
+    fn try_open_path_at(
+        &mut self,
+        path: &str,
+        base_offset: u64,
+        len: usize,
+        create_if_missing: bool,
+    ) -> Result<NvmeFile, NvmeError> {
+        let (file, Tracked(tok)) = NvmeFile::open_path_or_block_device(
+            &self.host,
+            Tracked(self.instance.borrow()),
+            Tracked(self.allocations.borrow_mut()),
+            path,
+            base_offset,
+            len as u64,
+            create_if_missing,
+        )?;
+        proof {
+            self.tokens.borrow_mut().tracked_insert(file.slot_loc(0), tok);
+        }
+        assert_eq!(file.base_offset(), base_offset);
+        assert_eq!(file.len(), len as u64);
+        Ok(file)
     }
 
     fn try_open_path(&mut self, path: &str, len: usize, create_if_missing: bool) -> Result<
@@ -332,6 +356,23 @@ impl Fixture {
         }
     }
 
+    fn close_file(&mut self, file: NvmeFile) {
+        let tracked tok = self.tokens.borrow_mut().tracked_remove(file.slot_loc(0));
+        NvmeFile::close(
+            &mut self.host,
+            Tracked(self.instance.borrow()),
+            file,
+            Tracked(tok),
+            Tracked(self.infos.borrow()),
+            Tracked(self.knows.borrow()),
+            Ghost(self.infos@.dom()),
+        );
+    }
+
+    fn take_file_token(&mut self, _file: &NvmeFile) {
+        let tracked _ = self.tokens.borrow_mut().tracked_remove(_file.slot_loc(0));
+    }
+
     fn finish<const N: usize>(mut self, file: NvmeFile, buffers: [HostBuffer; N]) {
         let tracked tok = self.tokens.borrow_mut().tracked_remove(file.slot_loc(0));
         NvmeFile::close(
@@ -452,6 +493,27 @@ impl FileOnlyFixture {
             infos: Tracked(SubmittedMap::empty(instance@.id())),
             knows: Tracked(Knows::empty(instance@.id())),
         }
+    }
+
+    fn open_at(
+        &mut self,
+        path: &str,
+        base_offset: u64,
+        len: usize,
+        create_if_missing: bool,
+    ) -> Result<NvmeFile, NvmeError> {
+        let (file, _) = NvmeFile::open_path_or_block_device(
+            &self.host,
+            Tracked(self.instance.borrow()),
+            Tracked(self.allocations.borrow_mut()),
+            path,
+            base_offset,
+            len as u64,
+            create_if_missing,
+        )?;
+        assert_eq!(file.base_offset(), base_offset);
+        assert_eq!(file.len(), len as u64);
+        Ok(file)
     }
 
     fn open_and_close(&mut self, path: &str, len: usize, create_if_missing: bool) -> Result<
@@ -763,4 +825,128 @@ fn nvme_open_path_reopen_preserves_bytes_and_size() {
         f.open_and_drop(path_str, len, false).unwrap();
     }
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn nvme_base_offset_disjoint_and_overlap_rejected() {
+    let dir = std::env::var("VERICACHE_NVME_DIR").unwrap_or_else(|_| ".".to_owned());
+    let path = std::path::PathBuf::from(&dir).join(format!(
+        ".vericache-base-offset-test-{}.dat",
+        std::process::id()
+    ));
+    let link_path = std::path::PathBuf::from(&dir).join(format!(
+        ".vericache-base-offset-link-{}.dat",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&link_path);
+    let _cleanup_main = RemoveOnDrop(path.clone());
+    let _cleanup_link = RemoveOnDrop(link_path.clone());
+    let path_str = path.to_str().unwrap();
+    let link_str = link_path.to_str().unwrap();
+
+    let mut f = FileOnlyFixture::new();
+
+    // Misaligned base_offset, misaligned byte_len, and overflow must fail with EINVAL (22).
+    assert_eq!(
+        f.open_at(path_str, 512, 4096, true).err(),
+        Some(NvmeError(22))
+    );
+    assert_eq!(
+        f.open_at(path_str, 4096, 4608, true).err(),
+        Some(NvmeError(22))
+    );
+    assert_eq!(
+        f.open_at(path_str, u64::MAX - 4095, 8192, true).err(),
+        Some(NvmeError(22))
+    );
+
+    // Create a 128 KiB file covering two 64 KiB regions.
+    f.open_and_close(path_str, 131_072, true).unwrap();
+    std::fs::hard_link(&path, &link_path).unwrap();
+
+    let first = f.open_at(path_str, 0, 65_536, false).unwrap();
+
+    // Any overlapping range on the same (st_dev, st_ino) — even via hardlink — fails with EBUSY (16).
+    assert_eq!(
+        f.open_at(path_str, 0, 4096, false).err(),
+        Some(NvmeError(16))
+    );
+    assert_eq!(
+        f.open_at(path_str, 32_768, 65_536, false).err(),
+        Some(NvmeError(16))
+    );
+    assert_eq!(
+        f.open_at(link_str, 61_440, 8192, false).err(),
+        Some(NvmeError(16))
+    );
+
+    // Disjoint [64 KiB, 128 KiB) on the same inode succeeds concurrently.
+    let second = f.open_at(link_str, 65_536, 65_536, false).unwrap();
+    assert_eq!(second.base_offset(), 65_536);
+
+    // Dropping `first` unregisters `[0, 64 KiB)` before closing, allowing immediate reopen.
+    drop(first);
+    let reopened = f.open_at(path_str, 0, 65_536, false).unwrap();
+    drop(reopened);
+    drop(second);
+}
+
+#[test]
+fn nvme_base_offset_io_uring_disjoint_regions() {
+    let dir = std::env::var("VERICACHE_NVME_DIR").unwrap_or_else(|_| ".".to_owned());
+    let path = std::path::PathBuf::from(&dir).join(format!(
+        ".vericache-base-offset-uring-{}.dat",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let _cleanup = RemoveOnDrop(path.clone());
+    let path_str = path.to_str().unwrap();
+
+    let region_len = 32_768usize;
+    let total_len = 2 * region_len;
+    let bytes_a = pattern(region_len);
+    let bytes_b: Vec<u8> = pattern(region_len).into_iter().map(|b| b ^ 0x55).collect();
+
+    let mut f = Fixture::new(4);
+    let buf_a = f.buffer(region_len);
+    let buf_b = f.buffer(region_len);
+    let file_a = f.try_open_path_at(path_str, 0, region_len, true).unwrap();
+    let file_b = f
+        .try_open_path_at(path_str, region_len as u64, region_len, true)
+        .unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), total_len as u64);
+
+    f.fill(&buf_a, &bytes_a);
+    f.fill(&buf_b, &bytes_b);
+    f.stage(&buf_a.as_slice(), &file_a.as_slice(), 301, true);
+    f.stage(&buf_b.as_slice(), &file_b.as_slice(), 302, true);
+    f.submit_batch(2);
+    f.reap_batch(&[301, 302], region_len, false);
+
+    // Verify exact offsets on disk.
+    let disk_bytes = std::fs::read(&path).unwrap();
+    assert_eq!(&disk_bytes[..region_len], bytes_a.as_slice());
+    assert_eq!(&disk_bytes[region_len..], bytes_b.as_slice());
+
+    // Read both regions back after zeroing host buffers.
+    f.fill(&buf_a, &vec![0u8; region_len]);
+    f.fill(&buf_b, &vec![0u8; region_len]);
+    f.stage(&buf_a.as_slice(), &file_a.as_slice(), 303, false);
+    f.stage(&buf_b.as_slice(), &file_b.as_slice(), 304, false);
+    f.submit_batch(2);
+    f.reap_batch(&[303, 304], region_len, false);
+    f.check(&buf_a, &bytes_a);
+    f.check(&buf_b, &bytes_b);
+
+    // Move one NvmeFile onto another thread to exercise `'static + Send` + unregister on drop.
+    f.close_file(file_a);
+    f.take_file_token(&file_b);
+    std::thread::spawn(move || drop(file_b)).join().unwrap();
+
+    // Reopen `[region_len, 2 * region_len)` after worker thread dropped `file_b`.
+    let reopened_b = f
+        .try_open_path_at(path_str, region_len as u64, region_len, false)
+        .unwrap();
+    f.finish(reopened_b, [buf_a, buf_b]);
 }

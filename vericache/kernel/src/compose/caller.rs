@@ -1,4 +1,4 @@
-use super::{CoreFootprint, core_transition};
+use super::{core_transition, CoreFootprint};
 use crate::frame::FrameTable;
 use crate::kernel::CacheCore;
 use crate::spec::{FrameId, TimelineId};

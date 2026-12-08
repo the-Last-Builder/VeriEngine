@@ -1,21 +1,23 @@
-//! Verified Milestone 3 RDMA peer session (`PeerSession<'a, T>`):
+//! Verified RDMA peer session (`PeerSession<T>`):
 //! exclusively uses `Channel::recv_any` with constructive `VeriCacheAttachment`
 //! frames, driving Donor (`serve_fetch_request`, `handle_read_release`,
 //! `revoke_lease_unilateral`), Initiator (`send_fetch_request`,
 //! `fetch_remote_frame`), and QP recovery (`reset_and_reconnect`).
-use super::ops::PreparedLeaseBind;
+#[cfg(verus_only)]
+use super::batch::timeline_events_preserved;
 #[cfg(verus_only)]
 use super::ops::bind_reservations_preserved;
+use super::ops::PreparedLeaseBind;
 use super::protocol::{
-    ControlPayload, ReadGrantMeta, ReadReleaseMeta, VeriCacheAttachment, decode_control_payload,
-    decode_read_grant_meta, decode_read_release_meta, encode_control_payload,
-    encode_read_grant_meta, encode_read_release_meta,
+    decode_control_payload, decode_read_grant_meta, decode_read_release_meta,
+    encode_control_payload, encode_read_grant_meta, encode_read_release_meta, ControlPayload,
+    ReadGrantMeta, ReadReleaseMeta, VeriCacheAttachment,
 };
 #[cfg(verus_only)]
 use super::protocol::{lemma_replica_valid_to_statement, lemma_statement_valid_in_receiver_ledger};
 use super::pull::{
-    InFlightRdmaPull, PreparedPull, PullBatchPost, PullOutcome, PullTarget, finish_pull_read,
-    finish_pull_read_batch, post_pull_read, post_pull_read_batch,
+    finish_pull_read, finish_pull_read_batch, post_pull_read, post_pull_read_batch,
+    InFlightRdmaPull, PreparedPull, PullBatchPost, PullOutcome, PullTarget,
 };
 #[cfg(verus_only)]
 use super::pull::{
@@ -25,10 +27,10 @@ use super::*;
 use crate::frame::STATE_PUBLISHED;
 #[cfg(verus_only)]
 use crate::provenance::{
-    ValueCertificate, complete_receipts, event_succeeded, replica_valid, revoked_submap,
+    complete_receipts, event_succeeded, replica_valid, revoked_submap, ValueCertificate,
 };
 #[cfg(verus_only)]
-use foundation::tracked::{Frontier, closure_from, knowledge_of, ordered_or_absent};
+use foundation::tracked::{closure_from, knowledge_of, ordered_or_absent, Frontier};
 #[cfg(verus_only)]
 use transfer::context::cluster_version_instance_id;
 use transfer::context::{
@@ -70,8 +72,8 @@ proof fn lemma_foreign_shares_identical_leases(
     lemma_foreign_shares_same_pins(before, after, leases, leases);
 }
 
-proof fn lemma_poll_bind_witness_matches<'a>(
-    rdma: &RdmaBackend<'a>,
+proof fn lemma_poll_bind_witness_matches(
+    rdma: &RdmaBackend,
     core: &CacheCore,
     handle: RemoteLeaseHandle,
     bind_wr_id: u64,
@@ -103,8 +105,8 @@ proof fn lemma_poll_bind_witness_matches<'a>(
     reveal(window_pool_slots_wf);
 }
 
-proof fn lemma_poll_inv_witness_matches<'a>(
-    rdma: &RdmaBackend<'a>,
+proof fn lemma_poll_inv_witness_matches(
+    rdma: &RdmaBackend,
     core: &CacheCore,
     handle: RemoteLeaseHandle,
     expected_state: RemoteLeaseState,
@@ -331,10 +333,10 @@ proof fn lemma_lease_index_preserved_remove(
     }
 }
 
-proof fn lemma_rdma_leases_after_begin_write<'a>(
+proof fn lemma_rdma_leases_after_begin_write(
     leases: Seq<ActiveRemoteLease>,
-    pool: &WindowPool<'a>,
-    qp: &rdma::QueuePair<'a>,
+    pool: &WindowPool,
+    qp: &rdma::QueuePair,
     before_core: &CacheCore,
     after_core: &CacheCore,
 )
@@ -676,9 +678,12 @@ proof fn lemma_outbound_grants_preserved(
     after_core: &CacheCore,
 )
     requires
+        before_core.well_formed(),
+        after_core.well_formed(),
         rdma_leases_disjoint(after_leases),
         after_core.node_id_spec() == before_core.node_id_spec(),
         after_core.instance_id() == before_core.instance_id(),
+        after_core.tiers_spec() == before_core.tiers_spec(),
         after_core.frames_spec().same_layout(&before_core.frames_spec()),
         before_core.ledger_spec()@.submitted.map().submap_of(
             after_core.ledger_spec()@.submitted.map(),
@@ -691,6 +696,9 @@ proof fn lemma_outbound_grants_preserved(
             0 <= i < pending.len() ==> {
                 let p = #[trigger] pending[i];
                 &&& p.frame.0 < before_core.frames_spec().metas_spec().len()
+                &&& before_core.catalog_spec().tier_arena_spec(
+                    before_core.frames_spec().frame(p.frame).tier,
+                ) == p.arena
                 &&& p.frame_size == before_core.frames_spec().tier_frame_size(
                     before_core.frames_spec().frame(p.frame).tier,
                 ) as u64
@@ -740,6 +748,9 @@ proof fn lemma_outbound_grants_preserved(
             0 <= i < pending.len() ==> {
                 let p = #[trigger] pending[i];
                 &&& p.frame.0 < after_core.frames_spec().metas_spec().len()
+                &&& after_core.catalog_spec().tier_arena_spec(
+                    after_core.frames_spec().frame(p.frame).tier,
+                ) == p.arena
                 &&& p.frame_size == after_core.frames_spec().tier_frame_size(
                     after_core.frames_spec().frame(p.frame).tier,
                 ) as u64
@@ -778,9 +789,15 @@ proof fn lemma_outbound_grants_preserved(
                 }
             },
 {
+    hide(CacheCore::well_formed);
+    lemma_core_wf_facts(before_core);
+    lemma_core_wf_facts(after_core);
+    reveal(FrameTable::shape);
     assert forall|i: int| 0 <= i < pending.len() implies {
         let p = #[trigger] pending[i];
         &&& p.frame.0 < after_core.frames_spec().metas_spec().len()
+        &&& after_core.catalog_spec().tier_arena_spec(after_core.frames_spec().frame(p.frame).tier)
+            == p.arena
         &&& p.frame_size == after_core.frames_spec().tier_frame_size(
             after_core.frames_spec().frame(p.frame).tier,
         ) as u64
@@ -818,6 +835,13 @@ proof fn lemma_outbound_grants_preserved(
         broadcast use {vstd::imap::group_imap_lemmas, vstd::iset::group_iset_lemmas};
 
         let p = pending[i];
+        let t = before_core.frames_spec().frame(p.frame).tier;
+        assert(before_core.frames_spec().valid_frame(p.frame, before_core.kernel_view())) by {
+            reveal(CacheCore::well_formed);
+        };
+        assert(t.valid(before_core.tiers_spec().len()));
+        assert(after_core.catalog_spec().tier_slot_spec(t.index() as int)
+            == before_core.catalog_spec().tier_slot_spec(t.index() as int));
         let bidx = rdma_lease_index_spec(before_leases, p.handle).unwrap();
         let aidx = rdma_lease_index_spec(after_leases, p.handle).unwrap();
         assert(after_leases[aidx].frame == before_leases[bidx].frame);
@@ -907,6 +931,7 @@ impl PeerProgress {
 /// Outbound MW-bind response queued on `PeerSession` awaiting CQ completion.
 pub struct PendingOutboundGrant {
     pub request_id: u64,
+    pub arena: ArenaId,
     pub key: ObjectKey,
     pub frame: FrameId,
     pub version: VersionId,
@@ -925,6 +950,8 @@ pub struct PendingOutboundGrant {
 impl PendingOutboundGrant {
     pub open(crate) spec fn valid(&self, rdma: &RdmaBackend, core: &CacheCore) -> bool {
         &&& self.frame.0 < core.frames_spec().metas_spec().len()
+        &&& core.catalog_spec().tier_arena_spec(core.frames_spec().frame(self.frame).tier)
+            == self.arena
         &&& self.frame_size == core.frames_spec().tier_frame_size(
             core.frames_spec().frame(self.frame).tier,
         ) as u64
@@ -1048,6 +1075,93 @@ pub enum ServeOutcome {
     Miss,
 }
 
+/// Per-item admission outcome of `PeerSession::grant_fetch_batch_explicit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FetchGrantOutcome {
+    Granted,
+    Miss,
+    Busy,
+}
+
+/// Parked non-blocking remote pull tracked inside `PeerSession::pending_pulls`.
+pub struct ParkedRdmaPull {
+    pub request_id: u64,
+    pub arena: ArenaId,
+    pub key: ObjectKey,
+    pub dst_tier: TierId,
+    pub tag: GrantTag,
+    pub pull: InFlightRdmaPull,
+    pub status: Option<Result<(), i32>>,
+    pub version_binding: Tracked<VersionBinding>,
+    pub orig_share_frontier: Ghost<foundation::tracked::Frontier<TransferDomain>>,
+}
+
+impl ParkedRdmaPull {
+    pub open(crate) spec fn valid_with(
+        &self,
+        timeline_id: TimelineId,
+        gpu_mrs: Seq<RegisteredSlab>,
+        pending: Map<u64, TransferEvent>,
+        completed_pulls: [Option<(u64, Result<(), i32>)>; BITMAP_SLOTS],
+        received: Map<GrantTag, GrantKind>,
+        core: &CacheCore,
+    ) -> bool {
+        &&& self.pull.valid_with(timeline_id, gpu_mrs, core)
+        &&& self.pull.handle.tier == self.dst_tier
+        &&& self.pull.handle.key == self.key
+        &&& self.dst_tier.valid(core.tiers_spec().len())
+        &&& core.catalog_spec().tier_arena_spec(self.dst_tier) == self.arena
+        &&& match self.status {
+            None => pull_tracked_or_done_state(
+                pending,
+                completed_pulls,
+                self.pull.wr_id,
+                self.pull.writer@,
+            ),
+            Some(st) => {
+                &&& self.pull.completion_observed(core)
+                &&& core.citations().contains(self.pull.writer@)
+                &&& (st.is_ok() ==> event_succeeded(
+                    core.ledger_spec()@,
+                    core.node(),
+                    self.pull.writer@,
+                ))
+            },
+        }
+        &&& received.contains_key(self.tag)
+        &&& received[self.tag] is ReadShare
+        &&& self.pull.share_cap@.loc() == received[self.tag]->ReadShare_slot.loc
+        &&& self.pull.share_cap@.share() == received[self.tag]->ReadShare_share_id
+        &&& self.pull.share_cap@.frontier() == (foundation::tracked::Frontier {
+            last_writer: self.orig_share_frontier@.last_writer,
+            readers: self.orig_share_frontier@.readers.insert(self.pull.writer@),
+        })
+        &&& transfer::transport::covers(self.orig_share_frontier@, core.citations())
+        &&& self.version_binding@.instance_id() == cluster_version_instance_id()
+        &&& self.version_binding@.key() == (
+            self.pull.handle.version.origin_node as NodeId,
+            self.pull.handle.version.seq,
+        )
+        &&& self.version_binding@.value() == self.pull.copy@.source.bytes
+    }
+
+    pub open(crate) spec fn valid<T: ByteTransport>(
+        &self,
+        rdma: &RdmaBackend,
+        channel: &Channel<T, VeriCacheAttachment>,
+        core: &CacheCore,
+    ) -> bool {
+        self.valid_with(
+            rdma.timeline_id,
+            rdma.gpu_mrs@,
+            rdma.pending(),
+            rdma.completed_pulls,
+            channel.received(),
+            core,
+        )
+    }
+}
+
 /// Outcome of initiator `fetch_remote_frame`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FetchOutcome {
@@ -1146,38 +1260,38 @@ pub(crate) ghost struct PullBatchView {
 }
 
 impl PullBatchView {
-    pub(crate) open spec fn valid_entry<'a, T: ByteTransport>(
+    pub(crate) open spec fn valid_entry<T: ByteTransport>(
         self,
         i: int,
-        session: &PeerSession<'a, T>,
+        session: &PeerSession<T>,
         core: &CacheCore,
     ) -> bool {
         let p = self.pulls[i];
         &&& p.valid(&session.rdma, core)
         &&& p.handle.frame == self.plans[i].handle.frame
         &&& p.handle.frame.0 < self.before.frames_spec().metas_spec().len()
-        &&& self.before.frames_spec().meta(p.handle.frame).state != STATE_INITIALIZING
+        &&& !FrameTable::is_in_flight_state(self.before.frames_spec().meta(p.handle.frame).state)
         &&& self.routes[i].matches_posted(&p, session.channel.received(), core)
         &&& (i < self.statuses.len() ==> observed_batch_status(&p, core, self.statuses[i]))
         &&& (self.visible ==> p.batch_visible())
     }
 
     #[verifier::opaque]
-    pub(crate) open spec fn valid_suffix<'a, T: ByteTransport>(
+    pub(crate) open spec fn valid_suffix<T: ByteTransport>(
         self,
         start: int,
-        session: &PeerSession<'a, T>,
+        session: &PeerSession<T>,
         core: &CacheCore,
     ) -> bool {
         forall|i: int|
             start <= i < self.pulls.len() ==> #[trigger] self.valid_entry(i, session, core)
     }
 
-    proof fn lemma_entry<'a, T: ByteTransport>(
+    proof fn lemma_entry<T: ByteTransport>(
         self,
         start: int,
         i: int,
-        session: &PeerSession<'a, T>,
+        session: &PeerSession<T>,
         core: &CacheCore,
     )
         requires
@@ -1259,34 +1373,51 @@ proof fn lemma_batch_status_growth(
 
 /// Combined RDMA backend + authenticated `Channel<T, VeriCacheAttachment>` session
 /// with one remote peer node.
-fn append_fetch_entries(queue: &mut Vec<(u64, ObjectKey)>, entries: &[(u64, ObjectKey)])
+fn append_fetch_entries(
+    queue: &mut Vec<(u64, ArenaId, ObjectKey)>,
+    entries: &[(u64, u16, ObjectKey)],
+)
     ensures
-        final(queue)@ == old(queue)@ + entries@,
+        final(queue)@.len() == old(queue)@.len() + entries@.len(),
+        final(queue)@.take(old(queue)@.len() as int) == old(queue)@,
+        forall|i: int|
+            0 <= i < entries@.len() ==> #[trigger] final(queue)@[old(queue)@.len() + i] == (
+                entries@[i].0,
+                ArenaId(entries@[i].1),
+                entries@[i].2,
+            ),
 {
     let mut i = 0;
     while i < entries.len()
         invariant
             i <= entries.len(),
-            queue@ == old(queue)@ + entries@.take(i as int),
+            queue@.len() == old(queue)@.len() + i,
+            queue@.take(old(queue)@.len() as int) == old(queue)@,
+            forall|j: int|
+                0 <= j < i ==> #[trigger] queue@[old(queue)@.len() + j] == (
+                    entries@[j].0,
+                    ArenaId(entries@[j].1),
+                    entries@[j].2,
+                ),
         decreases entries.len() - i,
     {
-        queue.push(entries[i]);
-        assert(queue@ =~= old(queue)@ + entries@.take(i + 1));
+        let (req_id, arena_id, key) = entries[i];
+        queue.push((req_id, ArenaId(arena_id), key));
         i += 1;
     }
-    assert(entries@.take(i as int) =~= entries@);
 }
 
-pub struct PeerSession<'a, T: ByteTransport> {
-    pub(crate) rdma: RdmaBackend<'a>,
+pub struct PeerSession<T: ByteTransport> {
+    pub(crate) rdma: RdmaBackend,
     pub(crate) channel: Channel<T, VeriCacheAttachment>,
     pub(crate) next_grant_tag: u64,
     pub(crate) next_request_id: u64,
     pub(crate) active_grants: Vec<ActiveGrant>,
     pub(crate) pending_outbound_grants: Vec<PendingOutboundGrant>,
-    pub(crate) pending_inbound_fetches: Vec<(u64, ObjectKey)>,
+    pub(crate) pending_inbound_fetches: Vec<(u64, ArenaId, ObjectKey)>,
     pub(crate) pending_inbound_grants: Vec<PendingInboundGrant>,
-    pub(crate) pending_inbound_misses: Vec<u64>,
+    pub(crate) pending_inbound_misses: Vec<(u64, ArenaId)>,
+    pub(crate) pending_pulls: Vec<ParkedRdmaPull>,
     pub(crate) pending_revoke_notices: Vec<GrantTag>,
     pub(crate) pending_revoke_acks: Vec<GrantTag>,
     pub(crate) pending_reconnect_barriers: Vec<u64>,
@@ -1295,7 +1426,35 @@ pub struct PeerSession<'a, T: ByteTransport> {
     pub(crate) peer_reconnect_epoch: u64,
 }
 
-impl<'a, T: ByteTransport> PeerSession<'a, T> {
+#[verifier::opaque]
+pub(crate) open spec fn pending_pulls_reaped<T: ByteTransport>(session: &PeerSession<T>) -> bool {
+    forall|k: int|
+        0 <= k < session.pending_pulls@.len() && (
+        #[trigger] session.pending_pulls@[k]).status is None
+            ==> session.rdma.pending().contains_key(session.pending_pulls@[k].pull.wr_id)
+}
+
+pub(crate) proof fn lemma_pending_pull_frame_is_sealing<T: ByteTransport>(
+    session: &PeerSession<T>,
+    core: &CacheCore,
+    k: int,
+)
+    requires
+        session.well_formed(core),
+        0 <= k < session.pending_pulls@.len(),
+    ensures
+        session.pending_pulls@[k].pull.handle.frame.0 < core.frames_spec().metas_spec().len(),
+        core.frames_spec().meta(session.pending_pulls@[k].pull.handle.frame).state == STATE_SEALING,
+        core.frames_spec().frame(session.pending_pulls@[k].pull.handle.frame).token is None,
+{
+    hide(CacheCore::well_formed);
+    reveal(PeerSession::well_formed);
+    reveal(PeerSession::session_queues_valid);
+    reveal(pending_pulls_valid_state);
+    assert(session.pending_pulls@[k].valid(&session.rdma, &session.channel, core));
+}
+
+impl<T: ByteTransport> PeerSession<T> {
     pub open(crate) spec fn peer_reconnect_epoch_spec(&self) -> u64 {
         self.peer_reconnect_epoch
     }
@@ -1316,8 +1475,28 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         self.pending_revoke_notices
     }
 
-    pub open(crate) spec fn pending_inbound_misses_spec(&self) -> Vec<u64> {
+    pub open(crate) spec fn pending_inbound_misses_spec(&self) -> Vec<(u64, ArenaId)> {
         self.pending_inbound_misses
+    }
+
+    pub open(crate) spec fn pending_pulls_spec(&self) -> Vec<ParkedRdmaPull> {
+        self.pending_pulls
+    }
+
+    pub open(crate) spec fn pending_pull_frames(&self) -> ISet<FrameId> {
+        ISet::new(
+            |f: FrameId|
+                exists|i: int|
+                    0 <= i < self.pending_pulls@.len() && (
+                    #[trigger] self.pending_pulls@[i]).pull.handle.frame == f,
+        )
+    }
+
+    pub open(crate) spec fn pending_pulls_untouched(&self, fp: CoreFootprint) -> bool {
+        fp.touched_in_flight_frames.is_empty() || forall|i: int|
+            0 <= i < self.pending_pulls@.len() ==> !fp.touched_in_flight_frames.contains(
+                (#[trigger] self.pending_pulls@[i]).pull.handle.frame,
+            )
     }
 
     pub open(crate) spec fn reconnect_epoch_spec(&self) -> u64 {
@@ -1336,7 +1515,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         self.active_grants
     }
 
-    pub open(crate) spec fn pending_inbound_fetches_spec(&self) -> Vec<(u64, ObjectKey)> {
+    pub open(crate) spec fn pending_inbound_fetches_spec(&self) -> Vec<(u64, ArenaId, ObjectKey)> {
         self.pending_inbound_fetches
     }
 
@@ -1348,7 +1527,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         self.next_grant_tag
     }
 
-    pub open(crate) spec fn rdma_spec(&self) -> RdmaBackend<'a> {
+    pub open(crate) spec fn rdma_spec(&self) -> RdmaBackend {
         self.rdma
     }
 
@@ -1375,8 +1554,8 @@ pub open spec fn pull_tracked_or_done_state(
     })
 }
 
-pub open(crate) spec fn pull_tracked_or_done<'a>(
-    rdma: &RdmaBackend<'a>,
+pub open(crate) spec fn pull_tracked_or_done(
+    rdma: &RdmaBackend,
     seq: u64,
     writer: TransferEvent,
 ) -> bool {
@@ -1394,10 +1573,7 @@ pub open spec fn inbound_grant_in_seq(
     exists|j: int| 0 <= j < seq.len() && (#[trigger] seq[j]) == g
 }
 
-proof fn lemma_same_pulls_preserves_pull_tracked<'a>(
-    before: &RdmaBackend<'a>,
-    after: &RdmaBackend<'a>,
-)
+proof fn lemma_same_pulls_preserves_pull_tracked(before: &RdmaBackend, after: &RdmaBackend)
     requires
         after.pending() == before.pending(),
         after.completed_pulls == before.completed_pulls,
@@ -1407,10 +1583,7 @@ proof fn lemma_same_pulls_preserves_pull_tracked<'a>(
 {
 }
 
-proof fn lemma_pump_cq_all_preserves_pull_tracked<'a>(
-    before: &RdmaBackend<'a>,
-    after: &RdmaBackend<'a>,
-)
+proof fn lemma_pump_cq_all_preserves_pull_tracked(before: &RdmaBackend, after: &RdmaBackend)
     requires
         forall|k: u64| #[trigger]
             after.pending().contains_key(k) ==> (before.pending().contains_key(k)
@@ -1523,9 +1696,9 @@ proof fn lemma_pull_retained_after_peer_step(
     }
 }
 
-proof fn lemma_pull_valid_after_peer_step<'a>(
-    prev_rdma: &RdmaBackend<'a>,
-    next_rdma: &RdmaBackend<'a>,
+proof fn lemma_pull_valid_after_peer_step(
+    prev_rdma: &RdmaBackend,
+    next_rdma: &RdmaBackend,
     prev_core: &CacheCore,
     next_core: &CacheCore,
     pull: &InFlightRdmaPull,
@@ -1536,14 +1709,12 @@ proof fn lemma_pull_valid_after_peer_step<'a>(
         next_core.well_formed(),
         peer_core_step_except(prev_core, next_core, prev_rdma.timeline_id, retired),
         retired != Some(pull.handle.frame),
-        next_core.timelines_spec().count_spec() == prev_core.timelines_spec().count_spec(),
-        next_core.timelines_spec().events_spec() == prev_core.timelines_spec().events_spec(),
-        next_core.timelines_spec().next_seq_spec() == prev_core.timelines_spec().next_seq_spec(),
+        next_core.timelines_spec().count_spec() >= prev_core.timelines_spec().count_spec(),
+        next_core.timelines_spec().issued(prev_rdma.timeline_id, pull.wr_id),
+        next_core.timelines_spec().events_spec()@[(prev_rdma.timeline_id, pull.wr_id)]
+            == prev_core.timelines_spec().events_spec()@[(prev_rdma.timeline_id, pull.wr_id)],
         next_rdma.timeline_id == prev_rdma.timeline_id,
-        next_rdma.host_mr == prev_rdma.host_mr,
-        next_rdma.gpu_mr == prev_rdma.gpu_mr,
-        next_rdma.shared_host_mr == prev_rdma.shared_host_mr,
-        next_rdma.shared_gpu_mr == prev_rdma.shared_gpu_mr,
+        next_rdma.gpu_mrs == prev_rdma.gpu_mrs,
         pull.valid(prev_rdma, prev_core),
     ensures
         pull.valid(next_rdma, next_core),
@@ -1553,7 +1724,7 @@ proof fn lemma_pull_valid_after_peer_step<'a>(
     reveal(peer_core_step_except);
     reveal(core_transition);
     reveal(FrameTable::same_layout);
-    reveal(FrameTable::preserves_initializing);
+    reveal(FrameTable::preserves_in_flight);
     lemma_pull_retained_after_peer_step(
         prev_core,
         next_core,
@@ -1568,12 +1739,12 @@ proof fn lemma_pull_valid_after_peer_step<'a>(
     assert(next_core.frames_spec().frame(pull.handle.frame) == prev_core.frames_spec().frame(
         pull.handle.frame,
     ));
-    assert(next_rdma.effective_gpu_mr_spec() == prev_rdma.effective_gpu_mr_spec());
+    assert(next_rdma.gpu_mrs == prev_rdma.gpu_mrs);
 }
 
-proof fn lemma_pump_cq_preserves_pull_tracked<'a>(
-    before: &RdmaBackend<'a>,
-    after: &RdmaBackend<'a>,
+proof fn lemma_pump_cq_preserves_pull_tracked(
+    before: &RdmaBackend,
+    after: &RdmaBackend,
     seq: u64,
     writer: TransferEvent,
     wr_id: u64,
@@ -1613,8 +1784,8 @@ proof fn lemma_pump_cq_preserves_pull_tracked<'a>(
     }
 }
 
-proof fn lemma_rdma_wf_implies_pull_tracked<'a>(
-    rdma: &RdmaBackend<'a>,
+proof fn lemma_rdma_wf_implies_pull_tracked(
+    rdma: &RdmaBackend,
     core: &CacheCore,
     seq: u64,
     writer: TransferEvent,
@@ -1651,7 +1822,98 @@ enum BindAwaitStatus {
     PendingOrFailed,
 }
 
-impl<'a, T: ByteTransport> PeerSession<'a, T> {
+#[verifier::opaque]
+pub open(crate) spec fn pending_pulls_valid_state(
+    pulls: Seq<ParkedRdmaPull>,
+    timeline_id: TimelineId,
+    gpu_mrs: Seq<RegisteredSlab>,
+    pending: Map<u64, TransferEvent>,
+    completed_pulls: [Option<(u64, Result<(), i32>)>; BITMAP_SLOTS],
+    received: Map<GrantTag, GrantKind>,
+    core: &CacheCore,
+) -> bool {
+    &&& forall|i: int|
+        0 <= i < pulls.len() ==> (#[trigger] pulls[i]).valid_with(
+            timeline_id,
+            gpu_mrs,
+            pending,
+            completed_pulls,
+            received,
+            core,
+        )
+    &&& forall|i: int, j: int|
+        0 <= i < j < pulls.len() ==> (#[trigger] pulls[i]).pull.handle.frame != (
+        #[trigger] pulls[j]).pull.handle.frame && pulls[i].request_id != pulls[j].request_id
+            && pulls[i].pull.wr_id != pulls[j].pull.wr_id
+}
+
+pub(crate) proof fn lemma_pending_pulls_valid_submap_received(
+    pulls: Seq<ParkedRdmaPull>,
+    timeline_id: TimelineId,
+    gpu_mrs: Seq<RegisteredSlab>,
+    pending: Map<u64, TransferEvent>,
+    completed_pulls: [Option<(u64, Result<(), i32>)>; BITMAP_SLOTS],
+    before_received: Map<GrantTag, GrantKind>,
+    after_received: Map<GrantTag, GrantKind>,
+    core: &CacheCore,
+)
+    requires
+        pending_pulls_valid_state(
+            pulls,
+            timeline_id,
+            gpu_mrs,
+            pending,
+            completed_pulls,
+            before_received,
+            core,
+        ),
+        forall|k: GrantTag| #[trigger]
+            before_received.contains_key(k) ==> after_received.contains_key(k) && after_received[k]
+                == before_received[k],
+    ensures
+        pending_pulls_valid_state(
+            pulls,
+            timeline_id,
+            gpu_mrs,
+            pending,
+            completed_pulls,
+            after_received,
+            core,
+        ),
+{
+    reveal(pending_pulls_valid_state);
+    assert forall|i: int| 0 <= i < pulls.len() implies (#[trigger] pulls[i]).valid_with(
+        timeline_id,
+        gpu_mrs,
+        pending,
+        completed_pulls,
+        after_received,
+        core,
+    ) by {
+        assert(pulls[i].valid_with(
+            timeline_id,
+            gpu_mrs,
+            pending,
+            completed_pulls,
+            before_received,
+            core,
+        ));
+    }
+}
+
+impl<T: ByteTransport> PeerSession<T> {
+    pub open(crate) spec fn pending_pulls_valid(&self, core: &CacheCore) -> bool {
+        pending_pulls_valid_state(
+            self.pending_pulls@,
+            self.rdma.timeline_id,
+            self.rdma.gpu_mrs@,
+            self.rdma.pending(),
+            self.rdma.completed_pulls,
+            self.channel.received(),
+            core,
+        )
+    }
+
     pub open(crate) spec fn session_queues_valid(&self, core: &CacheCore) -> bool {
         &&& forall|i: int, j: int|
             0 <= i < j < self.pending_outbound_grants@.len() ==> (
@@ -1667,6 +1929,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 &self.channel,
                 self.rdma.peer_node,
             )
+        &&& self.pending_pulls_valid(core)
     }
 
     pub open(crate) spec fn well_formed(&self, core: &CacheCore) -> bool {
@@ -1699,26 +1962,198 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         &&& self.session_queues_valid(core)
     }
 
+    proof fn lemma_pull_tier_valid_implies_tier_valid(
+        &self,
+        core: &CacheCore,
+        dst_tier: TierId,
+        target: PullTarget,
+    )
+        requires
+            core.well_formed(),
+            self.well_formed(core),
+            self.pull_tier_valid(dst_tier, target),
+        ensures
+            dst_tier.valid(core.tiers_spec().len()),
+            core.catalog_spec().indexed(),
+            core.catalog_spec().num_tiers() == core.tiers_spec().len(),
+    {
+        hide(CacheCore::well_formed);
+        lemma_core_wf_facts(core);
+        reveal(PeerSession::well_formed);
+        reveal(RdmaBackend::well_formed);
+        reveal(slab_bound_to_core);
+        match target {
+            PullTarget::Host => {
+                let idx = choose|i: int|
+                    0 <= i < self.rdma.host_mrs@.len() && (#[trigger] self.rdma.host_mrs@[i]).tier
+                        == dst_tier;
+                assert(self.rdma.host_mrs@[idx].well_formed(core, self.rdma.window_pool.pd()));
+            },
+            PullTarget::GpuGdr => {
+                let idx = choose|i: int|
+                    0 <= i < self.rdma.gpu_mrs@.len() && (#[trigger] self.rdma.gpu_mrs@[i]).tier
+                        == dst_tier;
+                assert(self.rdma.gpu_mrs@[idx].well_formed(core, self.rdma.window_pool.pd()));
+            },
+        }
+    }
+
+    proof fn lemma_session_wf_after_pump_cq_step(
+        before: &Self,
+        after: &Self,
+        before_core: &CacheCore,
+        after_core: &CacheCore,
+    )
+        requires
+            before_core.well_formed(),
+            after_core.well_formed(),
+            before.well_formed(before_core),
+            after.rdma.well_formed(after_core),
+            after_core.node_id_spec() == before_core.node_id_spec(),
+            after_core.instance_id() == before_core.instance_id(),
+            after_core.tiers_spec() == before_core.tiers_spec(),
+            after_core.frames_spec() == before_core.frames_spec(),
+            after_core.timelines_spec().count_spec() == before_core.timelines_spec().count_spec(),
+            after_core.timelines_spec().events_spec() == before_core.timelines_spec().events_spec(),
+            after_core.timelines_spec().next_seq_spec()
+                == before_core.timelines_spec().next_seq_spec(),
+            peer_core_step(before_core, after_core, before.rdma.timeline_id),
+            after.rdma.timeline_id == before.rdma.timeline_id,
+            after.rdma.peer_node == before.rdma.peer_node,
+            after.rdma.gpu_mrs == before.rdma.gpu_mrs,
+            after.channel == before.channel,
+            after.next_grant_tag == before.next_grant_tag,
+            after.active_grants == before.active_grants,
+            after.pending_outbound_grants == before.pending_outbound_grants,
+            after.pending_inbound_grants == before.pending_inbound_grants,
+            after.pending_pulls@ == before.pending_pulls@,
+            forall|h: RemoteLeaseHandle| #[trigger]
+                before.rdma.lease_index_spec(h) is Some && !(
+                before.rdma.active_leases@[before.rdma.lease_index_spec(h)->Some_0]).has_active_wr()
+                    ==> (after.rdma.lease_index_spec(h) matches Some(j)
+                    && after.rdma.active_leases@[j]
+                    == before.rdma.active_leases@[before.rdma.lease_index_spec(h)->Some_0]),
+            forall|h: RemoteLeaseHandle| #[trigger]
+                before.rdma.lease_index_spec(h) is Some && super::poll::rdma_lease_is_binding_like(
+                    before.rdma.active_leases@[before.rdma.lease_index_spec(h)->Some_0],
+                ) ==> (after.rdma.lease_index_spec(h) matches Some(j)
+                    && super::poll::rdma_lease_binding_preserved(
+                    before.rdma.active_leases@[before.rdma.lease_index_spec(h)->Some_0],
+                    after.rdma.active_leases@[j],
+                )),
+            forall|seq: u64, writer: TransferEvent| #[trigger]
+                pull_tracked_or_done(&before.rdma, seq, writer) ==> pull_tracked_or_done(
+                    &after.rdma,
+                    seq,
+                    writer,
+                ),
+        ensures
+            after.well_formed(after_core),
+    {
+        hide(CacheCore::well_formed);
+        hide(RdmaBackend::well_formed);
+        hide(super::protocol::statement_replica_valid);
+        reveal(peer_core_step_except);
+        reveal(core_transition);
+        reveal(PeerSession::well_formed);
+        reveal(PeerSession::session_queues_valid);
+        reveal(PendingOutboundGrant::valid);
+        reveal(PendingInboundGrant::valid);
+        assert forall|i: int| 0 <= i < after.active_grants@.len() implies {
+            let g = #[trigger] after.active_grants@[i];
+            &&& g.grant_tag < after.next_grant_tag
+            &&& g.frame.0 < after_core.frames_spec().metas_spec().len()
+            &&& after.rdma.lease_index_spec(g.handle) matches Some(idx) && {
+                let lease = after.rdma.active_leases@[idx];
+                &&& lease.frame == g.frame
+                &&& lease.state == RemoteLeaseState::Bound
+                &&& after.channel.sent().contains_key(g.grant_tag)
+                &&& after.channel.sent()[g.grant_tag] == (GrantKind::ReadShare {
+                    slot: after_core.frames_spec().frame(g.frame).slot,
+                    share_id: lease.share@,
+                })
+            }
+        } by {
+            let g = after.active_grants@[i];
+            assert(before.active_grants@[i] == g);
+            let oidx = before.rdma.lease_index_spec(g.handle).unwrap();
+            assert(before.rdma.active_leases@[oidx].state == RemoteLeaseState::Bound);
+            assert(!before.rdma.active_leases@[oidx].has_active_wr());
+        }
+        assert(after_core.frames_spec().same_layout(&before_core.frames_spec())) by {
+            reveal(FrameTable::same_layout);
+        };
+        assert forall|k: int| 0 <= k < after.pending_outbound_grants@.len() implies {
+            let p = #[trigger] after.pending_outbound_grants@[k];
+            &&& rdma_lease_index_spec(before.rdma.active_leases@, p.handle) matches Some(bidx) && {
+                let bl = before.rdma.active_leases@[bidx];
+                &&& rdma_lease_index_spec(after.rdma.active_leases@, p.handle) matches Some(aidx)
+                &&& after.rdma.active_leases@[aidx].frame == bl.frame
+                &&& after.rdma.active_leases@[aidx].wr_id == bl.wr_id
+                &&& super::poll::rdma_lease_is_binding_like(after.rdma.active_leases@[aidx])
+                &&& after.rdma.active_leases@[aidx].share_cap == bl.share_cap
+            }
+        } by {
+            let p = after.pending_outbound_grants@[k];
+            assert(before.pending_outbound_grants@[k] == p);
+            assert(p.valid(&before.rdma, before_core));
+        }
+        assert(rdma_leases_disjoint(after.rdma.active_leases@)) by {
+            reveal(RdmaBackend::well_formed);
+        };
+        lemma_outbound_grants_preserved(
+            after.pending_outbound_grants@,
+            before.rdma.active_leases@,
+            after.rdma.active_leases@,
+            before_core,
+            after_core,
+        );
+        assert forall|k: int| 0 <= k < after.pending_outbound_grants@.len() implies (
+        #[trigger] after.pending_outbound_grants@[k]).valid(&after.rdma, after_core) by {
+            assert(before.pending_outbound_grants@[k] == after.pending_outbound_grants@[k]);
+        }
+        assert forall|k: int| 0 <= k < after.pending_inbound_grants@.len() implies (
+        #[trigger] after.pending_inbound_grants@[k]).valid(
+            after_core,
+            &after.channel,
+            after.rdma.peer_node,
+        ) by {
+            assert(before.pending_inbound_grants@[k] == after.pending_inbound_grants@[k]);
+            assert(before.pending_inbound_grants@[k].valid(
+                before_core,
+                &before.channel,
+                before.rdma.peer_node,
+            ));
+        }
+        Self::lemma_pending_pulls_valid_preserved(
+            &before.rdma,
+            &after.rdma,
+            &before.channel,
+            &after.channel,
+            before_core,
+            after_core,
+            after.pending_pulls@,
+            None,
+        );
+    }
+
     /// Take ownership of the RDMA backend after detaching this session.
-    pub fn into_rdma(self) -> (r: RdmaBackend<'a>)
+    pub fn into_rdma(self) -> (r: RdmaBackend)
         ensures
             r == self.rdma_spec(),
     {
         self.rdma
     }
 
-    pub fn rdma(&self) -> (backend: &RdmaBackend<'a>)
+    pub fn rdma(&self) -> (backend: &RdmaBackend)
         ensures
             *backend == self.rdma_spec(),
     {
         &self.rdma
     }
 
-    pub fn new(
-        rdma: RdmaBackend<'a>,
-        channel: Channel<T, VeriCacheAttachment>,
-        core: &CacheCore,
-    ) -> (s: Self)
+    pub fn new(rdma: RdmaBackend, channel: Channel<T, VeriCacheAttachment>, core: &CacheCore) -> (s:
+        Self)
         requires
             core.well_formed(),
             rdma.well_formed(core),
@@ -1735,10 +2170,11 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             s.active_grants_spec()@.len() == 0,
             s.pending_outbound_grants_spec()@.len() == 0,
             s.pending_inbound_grants_spec()@.len() == 0,
+            s.pending_pulls_spec()@.len() == 0,
             s.reconnect_epoch_spec() == 0,
     {
         let _ = core;
-        Self {
+        let s = Self {
             rdma,
             channel,
             next_grant_tag: 1,
@@ -1748,13 +2184,18 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             pending_inbound_fetches: Vec::new(),
             pending_inbound_grants: Vec::new(),
             pending_inbound_misses: Vec::new(),
+            pending_pulls: Vec::new(),
             pending_revoke_notices: Vec::new(),
             pending_revoke_acks: Vec::new(),
             pending_reconnect_barriers: Vec::new(),
             quarantined_grants: Vec::new(),
             reconnect_epoch: 0,
             peer_reconnect_epoch: 0,
+        };
+        proof {
+            reveal(pending_pulls_valid_state);
         }
+        s
     }
 
     /// Receive and decode the next peer message using `Channel::recv_any` exclusively.
@@ -1776,6 +2217,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).pending_inbound_grants == old(self).pending_inbound_grants,
             final(self).pending_inbound_fetches == old(self).pending_inbound_fetches,
             final(self).pending_inbound_misses == old(self).pending_inbound_misses,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(self).pending_revoke_notices == old(self).pending_revoke_notices,
             final(self).pending_revoke_acks == old(self).pending_revoke_acks,
             final(self).pending_reconnect_barriers == old(self).pending_reconnect_barriers,
@@ -1849,7 +2291,21 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             },
     {
         let _ = core;
-        let frame = self.channel.recv_any(Tracked(instance))?;
+        let ghost before_received = self.channel.received();
+        let recv_res = self.channel.recv_any(Tracked(instance));
+        proof {
+            lemma_pending_pulls_valid_submap_received(
+                self.pending_pulls@,
+                self.rdma.timeline_id,
+                self.rdma.gpu_mrs@,
+                self.rdma.pending(),
+                self.rdma.completed_pulls,
+                before_received,
+                self.channel.received(),
+                core,
+            );
+        }
+        let frame = recv_res?;
         match frame {
             ReceivedFrame::Notice(rec) => {
                 let Received { user_bytes, statement, .. } = rec;
@@ -1941,6 +2397,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).pending_inbound_fetches == old(self).pending_inbound_fetches,
             final(self).pending_inbound_grants == old(self).pending_inbound_grants,
             final(self).pending_inbound_misses == old(self).pending_inbound_misses,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(self).pending_revoke_notices == old(self).pending_revoke_notices,
             final(self).pending_revoke_acks == old(self).pending_revoke_acks,
             final(self).pending_reconnect_barriers == old(self).pending_reconnect_barriers,
@@ -1976,11 +2433,12 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         }
     }
 
-    /// Initiator step 1: send a `ControlPayload::FetchRequest` for `key` and
+    /// Initiator step 1: send a `ControlPayload::FetchRequest` for `(arena, key)` and
     /// return the allocated `request_id`.
     pub fn send_fetch_request(
         &mut self,
         core: &CacheCore,
+        arena: ArenaId,
         key: ObjectKey,
         Tracked(instance): Tracked<&TransferInstance>,
     ) -> (r: Result<u64, ChannelError<T::Error>>)
@@ -2000,6 +2458,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).pending_inbound_fetches_spec() == old(self).pending_inbound_fetches_spec(),
             final(self).pending_inbound_grants_spec() == old(self).pending_inbound_grants_spec(),
             final(self).pending_inbound_misses_spec() == old(self).pending_inbound_misses_spec(),
+            final(self).pending_pulls_spec()@ == old(self).pending_pulls_spec()@,
             final(self).pending_revoke_notices_spec() == old(self).pending_revoke_notices_spec(),
             final(self).pending_revoke_acks_spec() == old(self).pending_revoke_acks_spec(),
             final(self).pending_reconnect_barriers_spec() == old(
@@ -2016,7 +2475,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         self.next_request_id += 1;
         self.send_control(
             core,
-            ControlPayload::FetchRequest { request_id, key },
+            ControlPayload::FetchRequest { request_id, arena_id: arena.0, key },
             Tracked(instance),
         )?;
         Ok(request_id)
@@ -2026,7 +2485,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
     pub(crate) fn send_fetch_batch(
         &mut self,
         core: &CacheCore,
-        keys: &[ObjectKey],
+        reqs: &[(ArenaId, ObjectKey)],
         Tracked(instance): Tracked<&TransferInstance>,
     ) -> (r: Result<u64, ChannelError<T::Error>>)
         requires
@@ -2043,30 +2502,36 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).pending_outbound_grants == old(self).pending_outbound_grants,
             final(self).pending_inbound_grants == old(self).pending_inbound_grants,
             final(self).pending_inbound_fetches == old(self).pending_inbound_fetches,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             r matches Ok(base) ==> base == old(self).next_request_id && final(self).next_request_id
-                == base + keys.len(),
+                == base + reqs.len(),
     {
-        if keys.is_empty() || keys.len() > super::protocol::MAX_FETCH_BATCH {
+        if reqs.is_empty() || reqs.len() > super::protocol::MAX_FETCH_BATCH {
             return Err(ChannelError::InvalidFrame);
         }
         let base = self.next_request_id;
-        if keys.len() as u64 > u64::MAX - base {
+        if reqs.len() as u64 > u64::MAX - base {
             return Err(ChannelError::InvalidFrame);
         }
-        let mut entries = Vec::with_capacity(keys.len());
+        let mut entries = Vec::with_capacity(reqs.len());
         let mut i = 0;
-        while i < keys.len()
+        while i < reqs.len()
             invariant
-                i == entries.len() <= keys.len(),
-                base + keys.len() <= u64::MAX,
+                i == entries.len() <= reqs.len(),
+                base + reqs.len() <= u64::MAX,
                 forall|j: int|
-                    0 <= j < i ==> #[trigger] entries@[j] == ((base + j) as u64, keys@[j]),
-            decreases keys.len() - i,
+                    0 <= j < i ==> #[trigger] entries@[j] == (
+                        (base + j) as u64,
+                        reqs@[j].0.0,
+                        reqs@[j].1,
+                    ),
+            decreases reqs.len() - i,
         {
-            entries.push((base + i as u64, keys[i]));
+            let (arena, key) = reqs[i];
+            entries.push((base + i as u64, arena.0, key));
             i += 1;
         }
-        self.next_request_id = base + keys.len() as u64;
+        self.next_request_id = base + reqs.len() as u64;
         self.send_control(core, ControlPayload::FetchBatch { entries }, Tracked(instance))?;
         Ok(base)
     }
@@ -2169,10 +2634,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).rdma.timeline_id == old(self).rdma.timeline_id,
             final(self).rdma.qp == old(self).rdma.qp,
             final(self).rdma.peer_node == old(self).rdma.peer_node,
-            final(self).rdma.host_mr == old(self).rdma.host_mr,
-            final(self).rdma.gpu_mr == old(self).rdma.gpu_mr,
-            final(self).rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-            final(self).rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
             final(self).rdma.pending() == old(self).rdma.pending(),
             final(self).rdma.completed_pulls == old(self).rdma.completed_pulls,
             final(self).channel == old(self).channel,
@@ -2183,6 +2646,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).pending_inbound_fetches == old(self).pending_inbound_fetches,
             final(self).pending_inbound_grants == old(self).pending_inbound_grants,
             final(self).pending_inbound_misses == old(self).pending_inbound_misses,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(self).pending_revoke_notices == old(self).pending_revoke_notices,
             final(self).pending_revoke_acks == old(self).pending_revoke_acks,
             final(self).pending_reconnect_barriers == old(self).pending_reconnect_barriers,
@@ -2253,10 +2717,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                     < final(self).rdma.next_control_wr_id)
             },
             final(self).rdma.peer_node == old(self).rdma.peer_node,
-            final(self).rdma.host_mr == old(self).rdma.host_mr,
-            final(self).rdma.gpu_mr == old(self).rdma.gpu_mr,
-            final(self).rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-            final(self).rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
             final(self).rdma.pending() == old(self).rdma.pending(),
             final(self).rdma.completed_pulls == old(self).rdma.completed_pulls,
             final(self).channel == old(self).channel,
@@ -2267,6 +2729,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).pending_inbound_fetches == old(self).pending_inbound_fetches,
             final(self).pending_inbound_grants == old(self).pending_inbound_grants,
             final(self).pending_inbound_misses == old(self).pending_inbound_misses,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(self).pending_revoke_notices == old(self).pending_revoke_notices,
             final(self).pending_revoke_acks == old(self).pending_revoke_acks,
             final(self).pending_reconnect_barriers == old(self).pending_reconnect_barriers,
@@ -2278,6 +2741,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 &&& final(core).frames_spec().published(frame) matches Some((_, _, c, _))
                     && final(self).binding_lease(handle, frame, wr_id, c.writer)
             },
+            final(self).pending_pulls@ == old(self).pending_pulls@,
+            final(self).pending_pull_frames() == old(self).pending_pull_frames(),
     {
         hide(CacheCore::well_formed);
         hide(replica_valid);
@@ -2369,18 +2834,66 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                     reveal(core_transition);
                     reveal(FrameTable::same_directory);
                     reveal(FrameTable::same_layout);
-                    reveal(FrameTable::preserves_initializing);
+                    reveal(FrameTable::preserves_in_flight);
+                    Self::lemma_pending_pulls_valid_preserved(
+                        &old(self).rdma,
+                        &self.rdma,
+                        &old(self).channel,
+                        &self.channel,
+                        &before_core,
+                        core,
+                        self.pending_pulls@,
+                        None,
+                    );
                 }
                 Ok((handle, bind_wr_id))
             },
             Err(e) => {
                 proof {
+                    assert forall|i: int| 0 <= i < self.active_grants@.len() implies {
+                        let g = #[trigger] self.active_grants@[i];
+                        &&& g.grant_tag < self.next_grant_tag
+                        &&& g.frame.0 < core.frames_spec().metas_spec().len()
+                        &&& self.rdma.lease_index_spec(g.handle) matches Some(idx) && {
+                            let lease = self.rdma.active_leases@[idx];
+                            &&& lease.frame == g.frame
+                            &&& lease.state == RemoteLeaseState::Bound
+                            &&& self.channel.sent().contains_key(g.grant_tag)
+                            &&& self.channel.sent()[g.grant_tag] == (GrantKind::ReadShare {
+                                slot: core.frames_spec().frame(g.frame).slot,
+                                share_id: lease.share@,
+                            })
+                        }
+                    } by {
+                        reveal(FrameTable::same_directory);
+                    }
+                    assert(core.frames_spec().same_layout(&before_core.frames_spec())) by {
+                        reveal(FrameTable::same_directory);
+                        reveal(FrameTable::same_layout);
+                    }
+                    lemma_outbound_grants_preserved(
+                        self.pending_outbound_grants@,
+                        before_leases,
+                        self.rdma.active_leases@,
+                        &before_core,
+                        core,
+                    );
                     reveal(rdma_leases_valid);
                     reveal(peer_core_step_except);
                     reveal(core_transition);
                     reveal(FrameTable::same_directory);
                     reveal(FrameTable::same_layout);
-                    reveal(FrameTable::preserves_initializing);
+                    reveal(FrameTable::preserves_in_flight);
+                    Self::lemma_pending_pulls_valid_preserved(
+                        &old(self).rdma,
+                        &self.rdma,
+                        &old(self).channel,
+                        &self.channel,
+                        &before_core,
+                        core,
+                        self.pending_pulls@,
+                        None,
+                    );
                 }
                 Err(e)
             },
@@ -2438,10 +2951,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).rdma.qp == old(self).rdma.qp,
             final(self).rdma.peer_node == old(self).rdma.peer_node,
             final(self).rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
-            final(self).rdma.host_mr == old(self).rdma.host_mr,
-            final(self).rdma.gpu_mr == old(self).rdma.gpu_mr,
-            final(self).rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-            final(self).rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
             final(self).channel == old(self).channel,
             final(self).next_grant_tag == old(self).next_grant_tag,
             final(self).next_request_id == old(self).next_request_id,
@@ -2450,6 +2961,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).pending_inbound_fetches == old(self).pending_inbound_fetches,
             final(self).pending_inbound_grants == old(self).pending_inbound_grants,
             final(self).pending_inbound_misses == old(self).pending_inbound_misses,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(self).pending_revoke_notices == old(self).pending_revoke_notices,
             final(self).pending_revoke_acks == old(self).pending_revoke_acks,
             final(self).pending_reconnect_barriers == old(self).pending_reconnect_barriers,
@@ -2476,6 +2988,11 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             }),
     {
         hide(CacheCore::well_formed);
+        hide(PeerSession::well_formed);
+        hide(RdmaBackend::well_formed);
+        hide(PeerSession::session_queues_valid);
+        hide(PendingOutboundGrant::valid);
+        hide(PendingInboundGrant::valid);
         hide(replica_valid);
         hide(complete_receipts);
         let mut spins: u32 = 0;
@@ -2519,18 +3036,18 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 self.rdma.qp == old(self).rdma.qp,
                 self.rdma.peer_node == old(self).rdma.peer_node,
                 self.rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
-                self.rdma.host_mr == old(self).rdma.host_mr,
-                self.rdma.gpu_mr == old(self).rdma.gpu_mr,
-                self.rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-                self.rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+                self.rdma.host_mrs == old(self).rdma.host_mrs,
+                self.rdma.gpu_mrs == old(self).rdma.gpu_mrs,
                 self.channel == old(self).channel,
                 self.next_grant_tag == old(self).next_grant_tag,
                 self.next_request_id == old(self).next_request_id,
                 self.active_grants == old(self).active_grants,
                 self.pending_outbound_grants == old(self).pending_outbound_grants,
+                self.pending_pulls@ == old(self).pending_pulls@,
                 self.pending_inbound_fetches == old(self).pending_inbound_fetches,
                 self.pending_inbound_grants == old(self).pending_inbound_grants,
                 self.pending_inbound_misses == old(self).pending_inbound_misses,
+                self.pending_pulls@ == old(self).pending_pulls@,
                 self.pending_revoke_notices == old(self).pending_revoke_notices,
                 self.pending_revoke_acks == old(self).pending_revoke_acks,
                 self.pending_reconnect_barriers == old(self).pending_reconnect_barriers,
@@ -2550,6 +3067,9 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             let ghost step_leases = self.rdma.active_leases@;
             let ghost step_self = *self;
             let ghost step_rdma = self.rdma;
+            proof {
+                self.lemma_peer_wf_lease_facts(core);
+            }
             let pump_res = self.rdma.pump_cq(core, Tracked(instance));
             proof {
                 lemma_foreign_shares_trans(
@@ -2566,11 +3086,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 Ok(None) => {
                     spins += 1;
                 },
-                Ok(Some(_)) => {
+                Ok(Some(cqe_id)) => {
                     proof {
-                        reveal(rdma_leases_valid);
-                        reveal(FrameTable::same_directory);
-                        reveal(FrameTable::same_layout);
                         lemma_peer_core_step_trans(
                             old(core),
                             &step_core,
@@ -2579,60 +3096,27 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                         );
                         broadcast use {vstd::iset::group_iset_lemmas, vstd::map::group_map_lemmas};
 
-                        assert forall|i: int| 0 <= i < self.active_grants@.len() implies {
-                            let g = #[trigger] self.active_grants@[i];
-                            &&& g.grant_tag < self.next_grant_tag
-                            &&& g.frame.0 < core.frames_spec().metas_spec().len()
-                            &&& self.rdma.lease_index_spec(g.handle) matches Some(idx) && {
-                                let lease = self.rdma.active_leases@[idx];
-                                &&& lease.frame == g.frame
-                                &&& lease.state == RemoteLeaseState::Bound
-                                &&& self.channel.sent().contains_key(g.grant_tag)
-                                &&& self.channel.sent()[g.grant_tag] == (GrantKind::ReadShare {
-                                    slot: core.frames_spec().frame(g.frame).slot,
-                                    share_id: lease.share@,
-                                })
-                            }
-                        } by {
-                            let g = self.active_grants@[i];
-                            assert(step_self.active_grants@[i] == g);
-                            assert(step_rdma.lease_index_spec(g.handle) is Some);
-                            let oidx = step_rdma.lease_index_spec(g.handle)->Some_0;
-                            assert(step_leases[oidx].state == RemoteLeaseState::Bound);
-                            assert(!step_leases[oidx].has_active_wr());
+                        assert forall|seq: u64, w: TransferEvent| #[trigger]
+                            pull_tracked_or_done(&step_rdma, seq, w) implies pull_tracked_or_done(
+                            &self.rdma,
+                            seq,
+                            w,
+                        ) by {
+                            lemma_pump_cq_preserves_pull_tracked(
+                                &step_rdma,
+                                &self.rdma,
+                                seq,
+                                w,
+                                cqe_id,
+                            );
                         }
-                        assert(core.frames_spec().same_layout(&step_core.frames_spec())) by {
-                            reveal(FrameTable::same_layout);
-                        }
-                        assert forall|i: int| 0 <= i < self.pending_outbound_grants@.len() implies {
-                            let p = #[trigger] self.pending_outbound_grants@[i];
-                            &&& rdma_lease_index_spec(step_leases, p.handle) matches Some(bidx) && {
-                                let bl = step_leases[bidx];
-                                &&& rdma_lease_index_spec(
-                                    self.rdma.active_leases@,
-                                    p.handle,
-                                ) matches Some(aidx)
-                                &&& self.rdma.active_leases@[aidx].frame == bl.frame
-                                &&& self.rdma.active_leases@[aidx].wr_id == bl.wr_id
-                                &&& super::poll::rdma_lease_is_binding_like(
-                                    self.rdma.active_leases@[aidx],
-                                )
-                                &&& self.rdma.active_leases@[aidx].share_cap == bl.share_cap
-                            }
-                        } by {
-                            let p = self.pending_outbound_grants@[i];
-                            assert(step_self.pending_outbound_grants@[i] == p);
-                            assert(step_rdma.lease_index_spec(p.handle) is Some);
-                            let bidx = step_rdma.lease_index_spec(p.handle)->Some_0;
-                            assert(super::poll::rdma_lease_is_binding_like(step_leases[bidx]));
-                        }
-                        lemma_outbound_grants_preserved(
-                            self.pending_outbound_grants@,
-                            step_leases,
-                            self.rdma.active_leases@,
+                        Self::lemma_session_wf_after_pump_cq_step(
+                            &step_self,
+                            &*self,
                             &step_core,
                             core,
                         );
+                        self.lemma_peer_wf_lease_facts(core);
                     }
                     match self.rdma.lease_state(handle) {
                         Some(RemoteLeaseState::BindReady) => return Ok(BindAwaitStatus::Ready),
@@ -2735,15 +3219,15 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             ),
             final(self).rdma.timeline_id == old(self).rdma.timeline_id,
             final(self).rdma.qp == old(self).rdma.qp,
+            final(self).rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
             final(self).rdma.peer_node == old(self).rdma.peer_node,
-            final(self).rdma.host_mr == old(self).rdma.host_mr,
-            final(self).rdma.gpu_mr == old(self).rdma.gpu_mr,
-            final(self).rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-            final(self).rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
             final(self).channel.same_session(old(self).channel),
             final(self).channel.received() == old(self).channel.received(),
             final(self).pending_outbound_grants == old(self).pending_outbound_grants,
             final(self).pending_inbound_grants == old(self).pending_inbound_grants,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             forall|seq: u64, writer: TransferEvent| #[trigger]
                 pull_tracked_or_done(&old(self).rdma, seq, writer) ==> pull_tracked_or_done(
                     &final(self).rdma,
@@ -2786,11 +3270,13 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         let grant_tag = self.next_grant_tag;
         proof {
             lemma_core_wf_facts(core);
-            lemma_initializing_frame_slot_valid(core, frame);
+            lemma_in_flight_frame_slot_valid(core, frame);
         }
         let (_, frame_tier) = core.frame_binding(frame).unwrap();
+        let arena_id = core.catalog().tier_slot(frame_tier).0.0;
         let meta = ReadGrantMeta {
             request_id,
+            arena_id,
             key,
             version,
             frame_size: core.registered_tier_frame_size(frame_tier) as u64,
@@ -3004,6 +3490,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             ),
             final(self).rdma.timeline_id == old(self).rdma.timeline_id,
             final(self).rdma.qp == old(self).rdma.qp,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
+            final(self).pending_pull_frames() == old(self).pending_pull_frames(),
     {
         hide(CacheCore::well_formed);
         hide(PeerSession::well_formed);
@@ -3015,6 +3503,14 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         hide(super::protocol::statement_replica_valid);
         hide(replica_valid);
         hide(complete_receipts);
+        let miss_arena_id = if primary_tier.as_index() < core.tier_count() {
+            proof {
+                lemma_core_wf_facts(core);
+            }
+            core.catalog().tier_slot(primary_tier).0.0
+        } else {
+            0
+        };
         let Some((frame, version)) = Self::lookup_serve_frame(
             core,
             key,
@@ -3023,7 +3519,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         ) else {
             let _ = self.send_control(
                 core,
-                ControlPayload::FetchMiss { request_id },
+                ControlPayload::FetchMiss { request_id, arena_id: miss_arena_id },
                 Tracked(instance),
             );
             proof {
@@ -3042,7 +3538,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         ) else {
             let _ = self.send_control(
                 core,
-                ControlPayload::FetchMiss { request_id },
+                ControlPayload::FetchMiss { request_id, arena_id: miss_arena_id },
                 Tracked(instance),
             );
             return Ok(ServeOutcome::Miss);
@@ -3055,7 +3551,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             lemma_core_wf_facts(core);
             lemma_published_frame_replica_valid(core, frame);
             lemma_published_frame_slot_valid(core, frame);
-            lemma_initializing_frame_slot_valid(core, frame);
+            lemma_in_flight_frame_slot_valid(core, frame);
             lemma_citations_closure(core);
             assert(core.frames_spec().published(frame) == before_bind_core.frames_spec().published(
                 frame,
@@ -3160,6 +3656,12 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 }
                 if cfb_ok {
                     proof {
+                        assert(peer_core_step(&pre_fail_core, core, self.rdma.timeline_id)) by {
+                            reveal(peer_core_step_except);
+                            reveal(core_transition);
+                            reveal(FrameTable::same_directory);
+                            reveal(FrameTable::same_layout);
+                        };
                         Self::lemma_session_wf_after_outbound_lease_remove(
                             &pre_fail_self,
                             &*self,
@@ -3167,12 +3669,6 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                             core,
                             handle,
                         );
-                        assert(peer_core_step(&pre_fail_core, core, self.rdma.timeline_id)) by {
-                            reveal(peer_core_step_except);
-                            reveal(core_transition);
-                            reveal(FrameTable::same_directory);
-                            reveal(FrameTable::same_layout);
-                        };
                         lemma_peer_core_step_trans(
                             old(core),
                             &pre_fail_core,
@@ -3183,15 +3679,17 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 }
                 let _ = self.send_control(
                     core,
-                    ControlPayload::FetchMiss { request_id },
+                    ControlPayload::FetchMiss { request_id, arena_id: miss_arena_id },
                     Tracked(instance),
                 );
                 Ok(ServeOutcome::Miss)
             },
             Ok(BindAwaitStatus::PendingOrFailed) => {
                 let ghost pre_push_self = *self;
+                let arena = core.catalog().tier_slot(frame_tier).0;
                 let item = PendingOutboundGrant {
                     request_id,
+                    arena,
                     key,
                     frame,
                     version,
@@ -3218,15 +3716,17 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 }
                 let _ = self.send_control(
                     core,
-                    ControlPayload::FetchMiss { request_id },
+                    ControlPayload::FetchMiss { request_id, arena_id: arena.0 },
                     Tracked(instance),
                 );
                 Ok(ServeOutcome::Miss)
             },
             Err(e) => {
                 let ghost pre_push_self = *self;
+                let arena = core.catalog().tier_slot(frame_tier).0;
                 let item = PendingOutboundGrant {
                     request_id,
+                    arena,
                     key,
                     frame,
                     version,
@@ -3336,15 +3836,14 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             ),
             final(self).rdma.timeline_id == old(self).rdma.timeline_id,
             final(self).rdma.qp == old(self).rdma.qp,
-            final(self).rdma.host_mr == old(self).rdma.host_mr,
-            final(self).rdma.gpu_mr == old(self).rdma.gpu_mr,
-            final(self).rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-            final(self).rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
             final(self).rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
             final(self).channel == old(self).channel,
             final(self).next_grant_tag == old(self).next_grant_tag,
             final(self).next_request_id == old(self).next_request_id,
             final(self).pending_inbound_grants == old(self).pending_inbound_grants,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(self).active_grants@.len() < old(self).active_grants@.len()
                 || final(self).active_grants == old(self).active_grants,
             r.is_ok() ==> final(self).active_grants@.len() + 1 == old(self).active_grants@.len(),
@@ -3527,10 +4026,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).rdma.timeline_id == old(self).rdma.timeline_id,
             final(self).rdma.qp == old(self).rdma.qp,
             final(self).rdma.peer_node == old(self).rdma.peer_node,
-            final(self).rdma.host_mr == old(self).rdma.host_mr,
-            final(self).rdma.gpu_mr == old(self).rdma.gpu_mr,
-            final(self).rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-            final(self).rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
             final(self).rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
             final(self).channel == old(self).channel,
             final(self).next_grant_tag == old(self).next_grant_tag,
@@ -3538,6 +4035,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).active_grants == old(self).active_grants,
             final(self).pending_outbound_grants == old(self).pending_outbound_grants,
             final(self).pending_inbound_grants == old(self).pending_inbound_grants,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             forall|seq: u64, writer: TransferEvent| #[trigger]
                 pull_tracked_or_done(&old(self).rdma, seq, writer) ==> pull_tracked_or_done(
                     &final(self).rdma,
@@ -3546,6 +4044,11 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 ),
     {
         hide(CacheCore::well_formed);
+        hide(PeerSession::well_formed);
+        hide(RdmaBackend::well_formed);
+        hide(PeerSession::session_queues_valid);
+        hide(PendingOutboundGrant::valid);
+        hide(PendingInboundGrant::valid);
         hide(replica_valid);
         hide(complete_receipts);
         let mut spins: u32 = 0;
@@ -3588,19 +4091,19 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 self.rdma.timeline_id == old(self).rdma.timeline_id,
                 self.rdma.qp == old(self).rdma.qp,
                 self.rdma.peer_node == old(self).rdma.peer_node,
-                self.rdma.host_mr == old(self).rdma.host_mr,
-                self.rdma.gpu_mr == old(self).rdma.gpu_mr,
-                self.rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-                self.rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+                self.rdma.host_mrs == old(self).rdma.host_mrs,
+                self.rdma.gpu_mrs == old(self).rdma.gpu_mrs,
                 self.rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
                 self.channel == old(self).channel,
                 self.next_grant_tag == old(self).next_grant_tag,
                 self.next_request_id == old(self).next_request_id,
                 self.active_grants == old(self).active_grants,
                 self.pending_outbound_grants == old(self).pending_outbound_grants,
+                self.pending_pulls@ == old(self).pending_pulls@,
                 self.pending_inbound_fetches == old(self).pending_inbound_fetches,
                 self.pending_inbound_grants == old(self).pending_inbound_grants,
                 self.pending_inbound_misses == old(self).pending_inbound_misses,
+                self.pending_pulls@ == old(self).pending_pulls@,
                 self.pending_revoke_notices == old(self).pending_revoke_notices,
                 self.pending_revoke_acks == old(self).pending_revoke_acks,
                 self.pending_reconnect_barriers == old(self).pending_reconnect_barriers,
@@ -3620,7 +4123,11 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         {
             let ghost step_core = *core;
             let ghost step_leases = self.rdma.active_leases@;
+            let ghost step_self = *self;
             let ghost step_rdma = self.rdma;
+            proof {
+                self.lemma_peer_wf_lease_facts(core);
+            }
             let pump_res = self.rdma.pump_cq(core, Tracked(instance));
             proof {
                 lemma_foreign_shares_trans(
@@ -3659,7 +4166,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                         };
                         assert forall|seq: u64, writer: TransferEvent| #[trigger]
                             pull_tracked_or_done(
-                                &old(self).rdma,
+                                &step_rdma,
                                 seq,
                                 writer,
                             ) implies pull_tracked_or_done(&self.rdma, seq, writer) by {
@@ -3671,37 +4178,21 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                                 cqe_id,
                             );
                         }
-                        assert forall|i: int| 0 <= i < self.active_grants@.len() implies {
-                            let g = #[trigger] self.active_grants@[i];
-                            &&& g.grant_tag < self.next_grant_tag
-                            &&& g.frame.0 < core.frames_spec().metas_spec().len()
-                            &&& self.rdma.lease_index_spec(g.handle) matches Some(idx) && {
-                                let lease = self.rdma.active_leases@[idx];
-                                &&& lease.frame == g.frame
-                                &&& lease.state == RemoteLeaseState::Bound
-                                &&& self.channel.sent().contains_key(g.grant_tag)
-                                &&& self.channel.sent()[g.grant_tag] == (GrantKind::ReadShare {
-                                    slot: core.frames_spec().frame(g.frame).slot,
-                                    share_id: lease.share@,
-                                })
-                            }
-                        } by {
-                            reveal(rdma_leases_valid);
-                            let g = self.active_grants@[i];
-                            let oidx = rdma_lease_index_spec(step_leases, g.handle).unwrap();
-                            assert(step_leases[oidx].state == RemoteLeaseState::Bound);
-                            assert(!step_leases[oidx].has_active_wr());
+                        assert forall|seq: u64, writer: TransferEvent| #[trigger]
+                            pull_tracked_or_done(
+                                &old(self).rdma,
+                                seq,
+                                writer,
+                            ) implies pull_tracked_or_done(&self.rdma, seq, writer) by {
+                            assert(pull_tracked_or_done(&step_rdma, seq, writer));
                         }
-                        assert(core.frames_spec().same_layout(&step_core.frames_spec())) by {
-                            reveal(FrameTable::same_layout);
-                        }
-                        lemma_outbound_grants_preserved(
-                            self.pending_outbound_grants@,
-                            step_leases,
-                            self.rdma.active_leases@,
+                        Self::lemma_session_wf_after_pump_cq_step(
+                            &step_self,
+                            &*self,
                             &step_core,
                             core,
                         );
+                        self.lemma_peer_wf_lease_facts(core);
                     }
                     match self.rdma.lease_state(handle) {
                         None => return Ok(()),
@@ -3754,6 +4245,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             ),
             final(self).rdma_spec().timeline_id_spec() == old(self).rdma_spec().timeline_id_spec(),
             final(self).rdma_spec().qp_spec() == old(self).rdma_spec().qp_spec(),
+            final(self).pending_pulls_spec()@ == old(self).pending_pulls_spec()@,
+            final(self).pending_pull_frames() == old(self).pending_pull_frames(),
             r.is_ok() ==> final(self).active_grants_spec()@.len() + 1 == old(
                 self,
             ).active_grants_spec()@.len(),
@@ -3853,10 +4346,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 self.rdma.timeline_id == old(self).rdma.timeline_id,
                 self.rdma.qp == old(self).rdma.qp,
                 self.rdma.peer_node == old(self).rdma.peer_node,
-                self.rdma.host_mr == old(self).rdma.host_mr,
-                self.rdma.gpu_mr == old(self).rdma.gpu_mr,
-                self.rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-                self.rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+                self.rdma.host_mrs == old(self).rdma.host_mrs,
+                self.rdma.gpu_mrs == old(self).rdma.gpu_mrs,
                 self.rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
                 self.channel == old(self).channel,
                 self.next_grant_tag == old(self).next_grant_tag,
@@ -3867,6 +4358,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 self.pending_inbound_fetches == old(self).pending_inbound_fetches,
                 self.pending_inbound_grants == old(self).pending_inbound_grants,
                 self.pending_inbound_misses == old(self).pending_inbound_misses,
+                self.pending_pulls@ == old(self).pending_pulls@,
                 self.pending_revoke_notices == old(self).pending_revoke_notices,
                 self.pending_revoke_acks == old(self).pending_revoke_acks,
                 self.pending_reconnect_barriers == old(self).pending_reconnect_barriers,
@@ -3908,7 +4400,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 Ok(None) => {
                     spins += 1;
                 },
-                Ok(Some(_)) => {
+                Ok(Some(cqe_id)) => {
                     proof {
                         lemma_peer_core_step_trans(
                             old(core),
@@ -3916,6 +4408,20 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                             core,
                             self.rdma.timeline_id,
                         );
+                        assert forall|seq: u64, w: TransferEvent| #[trigger]
+                            pull_tracked_or_done(
+                                &step_self.rdma,
+                                seq,
+                                w,
+                            ) implies pull_tracked_or_done(&self.rdma, seq, w) by {
+                            lemma_pump_cq_preserves_pull_tracked(
+                                &step_self.rdma,
+                                &self.rdma,
+                                seq,
+                                w,
+                                cqe_id,
+                            );
+                        }
                         Self::lemma_session_wf_after_pump_for_revoke(
                             &step_self,
                             &*self,
@@ -4019,6 +4525,10 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             old(self).rdma.pending().contains_key(pull.wr_id) ==> old(
                 self,
             ).rdma.pending()[pull.wr_id] == pull.writer@,
+            forall|k: int|
+                0 <= k < old(self).pending_pulls@.len() ==> (#[trigger] old(
+                    self,
+                ).pending_pulls@[k]).pull.wr_id != pull.wr_id,
         ensures
             final(core).well_formed(),
             final(self).well_formed(final(core)),
@@ -4041,10 +4551,9 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).rdma.timeline_id == old(self).rdma.timeline_id,
             final(self).rdma.peer_node == old(self).rdma.peer_node,
             final(self).rdma.qp == old(self).rdma.qp,
-            final(self).rdma.host_mr == old(self).rdma.host_mr,
-            final(self).rdma.gpu_mr == old(self).rdma.gpu_mr,
-            final(self).rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-            final(self).rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+            final(self).rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
             final(self).channel == old(self).channel,
             final(self).next_grant_tag == old(self).next_grant_tag,
             final(self).next_request_id == old(self).next_request_id,
@@ -4053,6 +4562,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).pending_inbound_fetches == old(self).pending_inbound_fetches,
             final(self).pending_inbound_grants == old(self).pending_inbound_grants,
             final(self).pending_inbound_misses == old(self).pending_inbound_misses,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(self).pending_revoke_notices == old(self).pending_revoke_notices,
             final(self).pending_revoke_acks == old(self).pending_revoke_acks,
             final(self).pending_reconnect_barriers == old(self).pending_reconnect_barriers,
@@ -4076,6 +4586,11 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             },
     {
         hide(CacheCore::well_formed);
+        hide(PeerSession::well_formed);
+        hide(RdmaBackend::well_formed);
+        hide(PeerSession::session_queues_valid);
+        hide(PendingOutboundGrant::valid);
+        hide(PendingInboundGrant::valid);
         hide(replica_valid);
         hide(complete_receipts);
         let mut spins: u32 = 0;
@@ -4112,18 +4627,19 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 self.rdma.timeline_id == old(self).rdma.timeline_id,
                 self.rdma.peer_node == old(self).rdma.peer_node,
                 self.rdma.qp == old(self).rdma.qp,
-                self.rdma.host_mr == old(self).rdma.host_mr,
-                self.rdma.gpu_mr == old(self).rdma.gpu_mr,
-                self.rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-                self.rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+                self.rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
+                self.rdma.host_mrs == old(self).rdma.host_mrs,
+                self.rdma.gpu_mrs == old(self).rdma.gpu_mrs,
                 self.channel == old(self).channel,
                 self.next_grant_tag == old(self).next_grant_tag,
                 self.next_request_id == old(self).next_request_id,
                 self.active_grants == old(self).active_grants,
                 self.pending_outbound_grants == old(self).pending_outbound_grants,
+                self.pending_pulls@ == old(self).pending_pulls@,
                 self.pending_inbound_fetches == old(self).pending_inbound_fetches,
                 self.pending_inbound_grants == old(self).pending_inbound_grants,
                 self.pending_inbound_misses == old(self).pending_inbound_misses,
+                self.pending_pulls@ == old(self).pending_pulls@,
                 self.pending_revoke_notices == old(self).pending_revoke_notices,
                 self.pending_revoke_acks == old(self).pending_revoke_acks,
                 self.pending_reconnect_barriers == old(self).pending_reconnect_barriers,
@@ -4139,14 +4655,39 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 ) is Some,
                 self.rdma.pending().contains_key(pull.wr_id) ==> self.rdma.pending()[pull.wr_id]
                     == pull.writer@,
+                forall|k: int|
+                    0 <= k < self.pending_pulls@.len() ==> (
+                    #[trigger] self.pending_pulls@[k]).pull.wr_id != pull.wr_id,
             decreases 1_000_000 - spins,
         {
             let ghost step_core = *core;
             let ghost step_leases = self.rdma.active_leases@;
             let ghost step_self = *self;
             let ghost step_rdma = self.rdma;
+            proof {
+                self.lemma_peer_wf_lease_facts(core);
+            }
             if let Some(st) = self.rdma.take_completed_pull(core, pull.wr_id) {
                 proof {
+                    assert forall|k: int|
+                        0 <= k < step_self.pending_pulls@.len() && (
+                        #[trigger] step_self.pending_pulls@[k]).status is None implies pull_tracked_or_done(
+
+                        &self.rdma,
+                        step_self.pending_pulls@[k].pull.wr_id,
+                        step_self.pending_pulls@[k].pull.writer@,
+                    ) by {
+                        reveal(PeerSession::well_formed);
+                        reveal(PeerSession::session_queues_valid);
+                        reveal(pending_pulls_valid_state);
+                        reveal(pull_tracked_or_done_state);
+                        let pp = step_self.pending_pulls@[k];
+                        assert(pp.valid(&step_rdma, &self.channel, core));
+                        assert(pp.pull.wr_id != pull.wr_id);
+                        assert(self.rdma.completed_pull_spec(pp.pull.wr_id)
+                            == step_rdma.completed_pull_spec(pp.pull.wr_id));
+                    }
+                    Self::lemma_session_wf_same_leases(&step_self, self, core);
                     lemma_core_wf_facts(core);
                     lemma_core_timelines_wf(core);
                     assert(core.ledger_spec()@.knows.set().contains((core.node(), pull.writer@)));
@@ -4156,16 +4697,32 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                         assert(core.ledger_spec()@.succeeded.dom().contains(pull.writer@));
                         assert(event_succeeded(core.ledger_spec()@, core.node(), pull.writer@));
                     }
-                    lemma_outbound_grants_preserved(
-                        self.pending_outbound_grants@,
-                        step_leases,
-                        self.rdma.active_leases@,
-                        &step_core,
-                        core,
-                    );
                 }
                 return Ok(st);
             }
+            proof {
+                assert forall|k: int|
+                    0 <= k < step_self.pending_pulls@.len() && (
+                    #[trigger] step_self.pending_pulls@[k]).status is None implies pull_tracked_or_done(
+
+                    &self.rdma,
+                    step_self.pending_pulls@[k].pull.wr_id,
+                    step_self.pending_pulls@[k].pull.writer@,
+                ) by {
+                    reveal(PeerSession::well_formed);
+                    reveal(PeerSession::session_queues_valid);
+                    reveal(pending_pulls_valid_state);
+                    reveal(pull_tracked_or_done_state);
+                    let pp = step_self.pending_pulls@[k];
+                    assert(pp.valid(&step_rdma, &self.channel, core));
+                    assert(pp.pull.wr_id != pull.wr_id);
+                    assert(self.rdma.completed_pull_spec(pp.pull.wr_id)
+                        == step_rdma.completed_pull_spec(pp.pull.wr_id));
+                }
+                Self::lemma_session_wf_same_leases(&step_self, self, core);
+                self.lemma_peer_wf_lease_facts(core);
+            }
+            let ghost pre_pump_self = *self;
             let ghost pre_pump_rdma = self.rdma;
             let pump_res = self.rdma.pump_cq(core, Tracked(instance));
             proof {
@@ -4185,9 +4742,6 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 },
                 Ok(Some(wr_id)) => {
                     proof {
-                        reveal(rdma_leases_valid);
-                        reveal(FrameTable::same_directory);
-                        reveal(FrameTable::same_layout);
                         lemma_peer_core_step_trans(
                             old(core),
                             &step_core,
@@ -4196,81 +4750,59 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                         );
                         broadcast use {vstd::iset::group_iset_lemmas, vstd::map::group_map_lemmas};
 
-                        assert(core.frames_spec().same_layout(&step_core.frames_spec()));
-                        assert(step_core.citations().subset_of(core.citations()));
-                        assert(pull.copy@.before.citations(core.node()).subset_of(
-                            core.citations(),
-                        ));
                         lemma_pull_valid_after_peer_step(
-                            &step_rdma,
+                            &pre_pump_rdma,
                             &self.rdma,
                             &step_core,
                             core,
                             pull,
                             None,
                         );
-                        assert forall|i: int| 0 <= i < self.active_grants@.len() implies {
-                            let g = #[trigger] self.active_grants@[i];
-                            &&& g.grant_tag < self.next_grant_tag
-                            &&& g.frame.0 < core.frames_spec().metas_spec().len()
-                            &&& self.rdma.lease_index_spec(g.handle) matches Some(idx) && {
-                                let lease = self.rdma.active_leases@[idx];
-                                &&& lease.frame == g.frame
-                                &&& lease.state == RemoteLeaseState::Bound
-                                &&& self.channel.sent().contains_key(g.grant_tag)
-                                &&& self.channel.sent()[g.grant_tag] == (GrantKind::ReadShare {
-                                    slot: core.frames_spec().frame(g.frame).slot,
-                                    share_id: lease.share@,
-                                })
-                            }
-                        } by {
-                            let g = self.active_grants@[i];
-                            assert(step_self.active_grants@[i] == g);
-                            assert(step_rdma.lease_index_spec(g.handle) is Some);
-                            assert(pre_pump_rdma.active_leases@ == step_leases);
-                            assert(pre_pump_rdma.lease_index_spec(g.handle) is Some);
-                            let oidx = pre_pump_rdma.lease_index_spec(g.handle)->Some_0;
-                            assert(step_leases[oidx].state == RemoteLeaseState::Bound);
-                            assert(!step_leases[oidx].has_active_wr());
+                        assert forall|seq: u64, w: TransferEvent| #[trigger]
+                            pull_tracked_or_done(
+                                &pre_pump_rdma,
+                                seq,
+                                w,
+                            ) implies pull_tracked_or_done(&self.rdma, seq, w) by {
+                            lemma_pump_cq_preserves_pull_tracked(
+                                &pre_pump_rdma,
+                                &self.rdma,
+                                seq,
+                                w,
+                                wr_id,
+                            );
                         }
-                        assert forall|i: int| 0 <= i < self.pending_outbound_grants@.len() implies {
-                            let p = #[trigger] self.pending_outbound_grants@[i];
-                            &&& rdma_lease_index_spec(step_leases, p.handle) matches Some(bidx) && {
-                                let bl = step_leases[bidx];
-                                &&& rdma_lease_index_spec(
-                                    self.rdma.active_leases@,
-                                    p.handle,
-                                ) matches Some(aidx)
-                                &&& self.rdma.active_leases@[aidx].frame == bl.frame
-                                &&& self.rdma.active_leases@[aidx].wr_id == bl.wr_id
-                                &&& super::poll::rdma_lease_is_binding_like(
-                                    self.rdma.active_leases@[aidx],
-                                )
-                                &&& self.rdma.active_leases@[aidx].share_cap == bl.share_cap
-                            }
-                        } by {
-                            let p = self.pending_outbound_grants@[i];
-                            assert(step_self.pending_outbound_grants@[i] == p);
-                            assert(step_rdma.lease_index_spec(p.handle) is Some);
-                            assert(pre_pump_rdma.active_leases@ == step_leases);
-                            assert(pre_pump_rdma.lease_index_spec(p.handle) is Some);
-                            let bidx = pre_pump_rdma.lease_index_spec(p.handle)->Some_0;
-                            assert(super::poll::rdma_lease_is_binding_like(
-                                pre_pump_rdma.active_leases@[bidx],
-                            ));
-                            assert(self.rdma.lease_index_spec(p.handle) is Some);
-                        }
-                        lemma_outbound_grants_preserved(
-                            self.pending_outbound_grants@,
-                            step_leases,
-                            self.rdma.active_leases@,
+                        Self::lemma_session_wf_after_pump_cq_step(
+                            &pre_pump_self,
+                            &*self,
                             &step_core,
                             core,
                         );
+                        self.lemma_peer_wf_lease_facts(core);
                     }
                     if wr_id == pull.wr_id {
+                        let ghost post_pump_self = *self;
                         if let Some(st) = self.rdma.take_completed_pull(core, pull.wr_id) {
                             proof {
+                                assert forall|k: int|
+                                    0 <= k < post_pump_self.pending_pulls@.len() && (
+                                    #[trigger] post_pump_self.pending_pulls@[k]).status is None implies pull_tracked_or_done(
+
+                                    &self.rdma,
+                                    post_pump_self.pending_pulls@[k].pull.wr_id,
+                                    post_pump_self.pending_pulls@[k].pull.writer@,
+                                ) by {
+                                    reveal(PeerSession::well_formed);
+                                    reveal(PeerSession::session_queues_valid);
+                                    reveal(pending_pulls_valid_state);
+                                    reveal(pull_tracked_or_done_state);
+                                    let pp = post_pump_self.pending_pulls@[k];
+                                    assert(pp.valid(&post_pump_self.rdma, &self.channel, core));
+                                    assert(pp.pull.wr_id != pull.wr_id);
+                                    assert(self.rdma.completed_pull_spec(pp.pull.wr_id)
+                                        == post_pump_self.rdma.completed_pull_spec(pp.pull.wr_id));
+                                }
+                                Self::lemma_session_wf_same_leases(&post_pump_self, self, core);
                                 lemma_core_wf_facts(core);
                                 lemma_core_timelines_wf(core);
                                 assert(core.citations().contains(pull.writer@));
@@ -4283,6 +4815,27 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                                 }
                             }
                             return Ok(st);
+                        }
+                        proof {
+                            assert forall|k: int|
+                                0 <= k < post_pump_self.pending_pulls@.len() && (
+                                #[trigger] post_pump_self.pending_pulls@[k]).status is None implies pull_tracked_or_done(
+
+                                &self.rdma,
+                                post_pump_self.pending_pulls@[k].pull.wr_id,
+                                post_pump_self.pending_pulls@[k].pull.writer@,
+                            ) by {
+                                reveal(PeerSession::well_formed);
+                                reveal(PeerSession::session_queues_valid);
+                                reveal(pending_pulls_valid_state);
+                                reveal(pull_tracked_or_done_state);
+                                let pp = post_pump_self.pending_pulls@[k];
+                                assert(pp.valid(&post_pump_self.rdma, &self.channel, core));
+                                assert(pp.pull.wr_id != pull.wr_id);
+                                assert(self.rdma.completed_pull_spec(pp.pull.wr_id)
+                                    == post_pump_self.rdma.completed_pull_spec(pp.pull.wr_id));
+                            }
+                            Self::lemma_session_wf_same_leases(&post_pump_self, self, core);
                         }
                     }
                     spins += 1;
@@ -4302,6 +4855,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).pending_outbound_grants == old(self).pending_outbound_grants,
             final(self).pending_inbound_fetches == old(self).pending_inbound_fetches,
             final(self).pending_inbound_misses == old(self).pending_inbound_misses,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(self).pending_revoke_notices == old(self).pending_revoke_notices,
             final(self).pending_revoke_acks == old(self).pending_revoke_acks,
             final(self).pending_reconnect_barriers == old(self).pending_reconnect_barriers,
@@ -4347,6 +4901,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 self.next_request_id == old(self).next_request_id,
                 self.active_grants == old(self).active_grants,
                 self.pending_outbound_grants == old(self).pending_outbound_grants,
+                self.pending_pulls@ == old(self).pending_pulls@,
                 self.pending_inbound_fetches == old(self).pending_inbound_fetches,
                 self.pending_inbound_misses == old(self).pending_inbound_misses,
                 self.pending_revoke_notices == old(self).pending_revoke_notices,
@@ -4420,6 +4975,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).pending_outbound_grants == old(self).pending_outbound_grants,
             final(self).pending_inbound_fetches == old(self).pending_inbound_fetches,
             final(self).pending_inbound_misses == old(self).pending_inbound_misses,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(self).pending_revoke_notices == old(self).pending_revoke_notices,
             final(self).pending_revoke_acks == old(self).pending_revoke_acks,
             final(self).pending_reconnect_barriers == old(self).pending_reconnect_barriers,
@@ -4454,6 +5010,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 self.next_request_id == old(self).next_request_id,
                 self.active_grants == old(self).active_grants,
                 self.pending_outbound_grants == old(self).pending_outbound_grants,
+                self.pending_pulls@ == old(self).pending_pulls@,
                 self.pending_inbound_fetches == old(self).pending_inbound_fetches,
                 self.pending_inbound_misses == old(self).pending_inbound_misses,
                 self.pending_revoke_notices == old(self).pending_revoke_notices,
@@ -4473,7 +5030,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         None
     }
 
-    pub(crate) fn take_inbound_miss(&mut self, request_id: u64) -> (r: bool)
+    pub(crate) fn take_inbound_miss(&mut self, request_id: u64, arena: ArenaId) -> (r: bool)
         ensures
             final(self).rdma == old(self).rdma,
             final(self).channel == old(self).channel,
@@ -4483,6 +5040,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).pending_outbound_grants == old(self).pending_outbound_grants,
             final(self).pending_inbound_fetches == old(self).pending_inbound_fetches,
             final(self).pending_inbound_grants == old(self).pending_inbound_grants,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(self).pending_revoke_notices == old(self).pending_revoke_notices,
             final(self).pending_revoke_acks == old(self).pending_revoke_acks,
             final(self).pending_reconnect_barriers == old(self).pending_reconnect_barriers,
@@ -4500,8 +5058,10 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 self.next_request_id == old(self).next_request_id,
                 self.active_grants == old(self).active_grants,
                 self.pending_outbound_grants == old(self).pending_outbound_grants,
+                self.pending_pulls@ == old(self).pending_pulls@,
                 self.pending_inbound_fetches == old(self).pending_inbound_fetches,
                 self.pending_inbound_grants == old(self).pending_inbound_grants,
+                self.pending_pulls@ == old(self).pending_pulls@,
                 self.pending_revoke_notices == old(self).pending_revoke_notices,
                 self.pending_revoke_acks == old(self).pending_revoke_acks,
                 self.pending_reconnect_barriers == old(self).pending_reconnect_barriers,
@@ -4510,7 +5070,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 self.peer_reconnect_epoch == old(self).peer_reconnect_epoch,
             decreases self.pending_inbound_misses@.len() - i,
         {
-            if self.pending_inbound_misses[i] == request_id {
+            let (miss_id, miss_arena) = self.pending_inbound_misses[i];
+            if miss_id == request_id && miss_arena == arena {
                 let _ = self.pending_inbound_misses.swap_remove(i);
                 return true;
             }
@@ -4521,7 +5082,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
 
     /// Initiator helper: send a `READ_RELEASE` returning `share_cap` for `tag`,
     /// removing any matching `tag` entry from `pending_inbound_grants`.
-    fn fetch_release_grant(
+    pub(crate) fn fetch_release_grant(
         &mut self,
         core: &CacheCore,
         tag: GrantTag,
@@ -4553,6 +5114,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).pending_outbound_grants == old(self).pending_outbound_grants,
             final(self).pending_inbound_fetches == old(self).pending_inbound_fetches,
             final(self).pending_inbound_misses == old(self).pending_inbound_misses,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(self).pending_revoke_notices == old(self).pending_revoke_notices,
             final(self).pending_revoke_acks == old(self).pending_revoke_acks,
             final(self).pending_reconnect_barriers == old(self).pending_reconnect_barriers,
@@ -4574,8 +5136,60 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         hide(CacheCore::well_formed);
         hide(replica_valid);
         hide(complete_receipts);
+        let tracked mut share_cap = share_cap;
+        let ghost orig_share_cap = share_cap;
         let ghost pre_inbound = self.pending_inbound_grants@;
+        let ghost orig_pulls = self.pending_pulls@;
         self.remove_inbound_grants_by_tag(tag);
+        if !self.pending_pulls.is_empty() {
+            let mut old_pulls = Vec::new();
+            core::mem::swap(&mut self.pending_pulls, &mut old_pulls);
+            let count = old_pulls.len();
+            let mut iter = old_pulls.into_iter();
+            let mut pi: usize = 0;
+            proof {
+                reveal(pending_pulls_valid_state);
+            }
+            while pi < count
+                invariant
+                    pi <= count == orig_pulls.len(),
+                    self.pending_pulls@ == orig_pulls.take(pi as int),
+                    vstd::std_specs::iter::IteratorSpec::remaining(&iter) == orig_pulls.skip(
+                        pi as int,
+                    ),
+                    share_cap == orig_share_cap,
+                    share_cap.is_fenced(),
+                    share_cap.instance_id() == core.instance_id(),
+                    share_cap.loc() == old(self).channel.received()[tag]->ReadShare_slot.loc,
+                    share_cap.share() == old(self).channel.received()[tag]->ReadShare_share_id,
+                    old(self).channel.received().contains_key(tag),
+                    old(self).channel.received()[tag] is ReadShare,
+                    self.channel == old(self).channel,
+                    self.rdma == old(self).rdma,
+                    forall|j: int|
+                        0 <= j < orig_pulls.len() ==> (#[trigger] orig_pulls[j]).valid(
+                            &self.rdma,
+                            &self.channel,
+                            core,
+                        ),
+                    forall|j: int| 0 <= j < pi ==> (#[trigger] self.pending_pulls@[j]).tag != tag,
+                decreases count - pi,
+            {
+                let mut item = iter.next().unwrap();
+                proof {
+                    assert(item == orig_pulls[pi as int]);
+                    if item.tag == tag {
+                        assert(item.valid(&self.rdma, &self.channel, core));
+                        share_cap.lemma_disjoint(item.pull.share_cap.borrow_mut());
+                        assert(false);
+                    }
+                }
+                self.pending_pulls.push(item);
+                assert(self.pending_pulls@ =~= orig_pulls.take((pi + 1) as int));
+                pi += 1;
+            }
+            assert(self.pending_pulls@ =~= orig_pulls);
+        }
         let rel_meta = ReadReleaseMeta { request_id };
         let rel_bytes = encode_read_release_meta(rel_meta);
         let ghost cited = core.citations();
@@ -4613,6 +5227,14 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 let j = choose|j: int| 0 <= j < pre_inbound.len() && pre_inbound[j] == g;
                 assert(pre_inbound[j].valid(core, &old(self).channel, self.rdma.peer_node));
                 assert(g.tag != tag);
+            }
+            reveal(pending_pulls_valid_state);
+            assert forall|i: int| 0 <= i < self.pending_pulls@.len() implies (
+            #[trigger] self.pending_pulls@[i]).valid(&self.rdma, &self.channel, core) by {
+                let p = self.pending_pulls@[i];
+                assert(p == orig_pulls[i]);
+                assert(p.valid(&old(self).rdma, &old(self).channel, core));
+                assert(p.tag != tag);
             }
             assert forall|k: GrantTag| #[trigger]
                 inbound_tag_unbuffered(pre_inbound, k) implies inbound_tag_unbuffered(
@@ -4653,6 +5275,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 old(self).rdma.active_leases@,
                 final(self).rdma.active_leases@,
             ),
+            final(self).pending_pulls@ == old(self).pending_pulls@,
+            final(self).pending_pull_frames() == old(self).pending_pull_frames(),
     {
         hide(CacheCore::well_formed);
         let ghost before = *core;
@@ -4720,6 +5344,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).pending_inbound_fetches == old(self).pending_inbound_fetches,
             final(self).pending_inbound_grants@.len() == 0,
             final(self).pending_inbound_misses == old(self).pending_inbound_misses,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(self).pending_revoke_notices == old(self).pending_revoke_notices,
             final(self).pending_revoke_acks == old(self).pending_revoke_acks,
             final(self).pending_reconnect_barriers == old(self).pending_reconnect_barriers,
@@ -4756,6 +5381,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 self.pending_outbound_grants == old(self).pending_outbound_grants,
                 self.pending_inbound_fetches == old(self).pending_inbound_fetches,
                 self.pending_inbound_misses == old(self).pending_inbound_misses,
+                self.pending_pulls@ == old(self).pending_pulls@,
                 self.pending_revoke_notices == old(self).pending_revoke_notices,
                 self.pending_revoke_acks == old(self).pending_revoke_acks,
                 self.pending_reconnect_barriers == old(self).pending_reconnect_barriers,
@@ -4777,77 +5403,14 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 Tracked(instance),
             );
             proof {
-                lemma_rdma_window_after_fence_ledger(
-                    self.rdma.in_flight_ops,
-                    self.rdma.bitmap,
-                    &core.timelines_spec(),
-                    self.rdma.timeline_id,
-                    &step_core.ledger_spec()@,
-                    &core.ledger_spec()@,
-                    rdma::CqSnapshot::of(self.rdma.cq),
-                    core.instance_id(),
-                    self.rdma.next_control_wr_id,
-                );
-                lemma_completed_pulls_after_step(
-                    self.rdma.completed_pulls,
-                    &step_core.timelines_spec(),
-                    &core.timelines_spec(),
-                    self.rdma.timeline_id,
-                    self.rdma.cq.observer(),
-                    &step_core.ledger_spec()@,
-                    &core.ledger_spec()@,
-                );
-                assert(core.frames_spec().same_directory(&step_core.frames_spec())) by {
-                    reveal(FrameTable::same_directory);
-                }
-                assert(core.frames_spec().same_layout(&step_core.frames_spec())) by {
-                    reveal(FrameTable::same_layout);
-                }
-                lemma_rdma_all_slabs_same_directory(
-                    &self.rdma.host_mr,
-                    &self.rdma.gpu_mr,
-                    self.rdma.shared_host_mr,
-                    self.rdma.shared_gpu_mr,
+                self.lemma_session_wf_after_merge_statement(
                     &step_core,
                     core,
-                    self.rdma.window_pool.pd(),
+                    stmt_sub,
+                    stmt_facts,
+                    stmt_closure,
                 );
-                lemma_rdma_leases_same_frames(
-                    self.rdma.active_leases@,
-                    &self.rdma.window_pool,
-                    &self.rdma.qp,
-                    &step_core,
-                    core,
-                );
-                lemma_outbound_grants_preserved(
-                    self.pending_outbound_grants@,
-                    self.rdma.active_leases@,
-                    self.rdma.active_leases@,
-                    &step_core,
-                    core,
-                );
-                assert(peer_core_step(&step_core, core, self.rdma.timeline_id)) by {
-                    reveal(peer_core_step_except);
-                    reveal(core_transition);
-                    reveal(FrameTable::preserves_initializing);
-                }
                 lemma_peer_core_step_trans(old(core), &step_core, core, self.rdma.timeline_id);
-                assert(stmt_closure.subset_of(core.citations())) by {
-                    assert forall|e: TransferEvent| #[trigger]
-                        stmt_closure.contains(e) implies core.citations().contains(e) by {
-                        assert(stmt_sub.dom().contains(e)) by {
-                            if !stmt_facts.contains(e) {
-                                let m = choose|m: TransferEvent|
-                                    stmt_facts.contains(m) && (
-                                    #[trigger] stmt_sub.map()[m]).preds.contains(e);
-                                assert(stmt_sub.dom().contains(m));
-                                assert(stmt_sub.map()[m].preds.subset_of(stmt_sub.dom()));
-                            }
-                        }
-                        assert(core.ledger_spec()@.submitted.dom().contains(e));
-                        assert(core.ledger_spec()@.knows.set().contains((core.node(), e)));
-                    }
-                }
                 assert(transfer::transport::covers(g.share@.frontier(), core.citations()));
             }
             self.fetch_release_grant(core, g.tag, g.meta.request_id, g.share, Tracked(instance));
@@ -4907,10 +5470,10 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 cert,
             ),
             match target {
-                PullTarget::Host => old(self).rdma.effective_host_mr_spec() matches Some(s)
+                PullTarget::Host => old(self).rdma.host_mr_for_tier_spec(dst_tier) matches Some(s)
                     && s.tier == dst_tier && s.mr.access().local_write
                     && s.mr.gpu_device_spec().is_none(),
-                PullTarget::GpuGdr => old(self).rdma.effective_gpu_mr_spec() matches Some(s)
+                PullTarget::GpuGdr => old(self).rdma.gpu_mr_for_tier_spec(dst_tier) matches Some(s)
                     && s.tier == dst_tier && s.mr.access().local_write
                     && s.mr.gpu_device_spec() is Some,
             },
@@ -4930,10 +5493,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             ),
             final(self).rdma.timeline_id == old(self).rdma.timeline_id,
             final(self).rdma.peer_node == old(self).rdma.peer_node,
-            final(self).rdma.host_mr == old(self).rdma.host_mr,
-            final(self).rdma.gpu_mr == old(self).rdma.gpu_mr,
-            final(self).rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-            final(self).rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
             final(self).rdma.qp.ready(),
             final(self).rdma.qp.state() is ReadyToSend,
             final(self).rdma.qp.source().well_formed(),
@@ -4946,6 +5507,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).pending_inbound_fetches == old(self).pending_inbound_fetches,
             final(self).pending_inbound_grants == old(self).pending_inbound_grants,
             final(self).pending_inbound_misses == old(self).pending_inbound_misses,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(self).pending_revoke_notices == old(self).pending_revoke_notices,
             final(self).pending_revoke_acks == old(self).pending_revoke_acks,
             final(self).pending_reconnect_barriers == old(self).pending_reconnect_barriers,
@@ -4962,13 +5524,17 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             r matches Ok(p) ==> {
                 &&& p.valid(&final(self).rdma, final(core), target)
                 &&& p.handle.frame.0 < old(core).frames_spec().metas_spec().len()
-                &&& old(core).frames_spec().meta(p.handle.frame).state != STATE_INITIALIZING
+                &&& old(core).frames_spec().meta(p.handle.frame).state == STATE_EMPTY
+                &&& p.handle.tier == dst_tier
+                &&& p.handle.key == key
                 &&& p.handle.version == meta.version
                 &&& p.source@ == cert
                 &&& p.share@ == share
                 &&& p.remote == cap
             },
             r matches Err((_, sh)) ==> sh@ == share,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
+            final(self).pending_pull_frames() == old(self).pending_pull_frames(),
     {
         hide(CacheCore::well_formed);
         hide(replica_valid);
@@ -5014,11 +5580,9 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             assert(core.frames_spec().same_layout(&before_merge.frames_spec())) by {
                 reveal(FrameTable::same_layout);
             }
-            lemma_rdma_all_slabs_same_directory(
-                &self.rdma.host_mr,
-                &self.rdma.gpu_mr,
-                self.rdma.shared_host_mr,
-                self.rdma.shared_gpu_mr,
+            lemma_rdma_slabs_same_directory(
+                self.rdma.host_mrs@,
+                self.rdma.gpu_mrs@,
                 &before_merge,
                 core,
                 self.rdma.window_pool.pd(),
@@ -5063,13 +5627,28 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 }
             }
             assert(transfer::transport::covers(orig_share_frontier, core.citations()));
+            assert(peer_core_step(&before_merge, core, self.rdma.timeline_id)) by {
+                reveal(peer_core_step_except);
+                reveal(core_transition);
+                reveal(FrameTable::preserves_in_flight);
+            }
+            Self::lemma_pending_pulls_valid_preserved(
+                &self.rdma,
+                &self.rdma,
+                &self.channel,
+                &self.channel,
+                &before_merge,
+                core,
+                self.pending_pulls@,
+                None,
+            );
         }
         if meta.frame_size != core.registered_tier_frame_size(dst_tier) as u64 {
             proof {
                 reveal(peer_core_step_except);
                 reveal(core_transition);
                 reveal(FrameTable::same_layout);
-                reveal(FrameTable::preserves_initializing);
+                reveal(FrameTable::preserves_in_flight);
                 lemma_foreign_shares_identical_leases(old(core), core, self.rdma.active_leases@);
             }
             return Err((CoreError::InvalidArgument, Tracked(share)));
@@ -5082,7 +5661,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                     reveal(peer_core_step_except);
                     reveal(core_transition);
                     reveal(FrameTable::same_layout);
-                    reveal(FrameTable::preserves_initializing);
+                    reveal(FrameTable::preserves_in_flight);
                     lemma_foreign_shares_identical_leases(
                         old(core),
                         core,
@@ -5104,11 +5683,9 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 &before_bw.ledger_spec()@,
                 &core.ledger_spec()@,
             );
-            lemma_rdma_all_slabs_same_directory(
-                &self.rdma.host_mr,
-                &self.rdma.gpu_mr,
-                self.rdma.shared_host_mr,
-                self.rdma.shared_gpu_mr,
+            lemma_rdma_slabs_same_directory(
+                self.rdma.host_mrs@,
+                self.rdma.gpu_mrs@,
                 &before_bw,
                 core,
                 self.rdma.window_pool.pd(),
@@ -5130,12 +5707,28 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             assert(peer_core_step(&before_merge, core, self.rdma.timeline_id)) by {
                 reveal(peer_core_step_except);
                 reveal(core_transition);
-                reveal(FrameTable::preserves_initializing);
+                reveal(FrameTable::preserves_in_flight);
             }
+            assert(peer_core_step(&before_bw, core, self.rdma.timeline_id)) by {
+                reveal(peer_core_step_except);
+                reveal(core_transition);
+                reveal(FrameTable::preserves_in_flight);
+            }
+            Self::lemma_pending_pulls_valid_preserved(
+                &self.rdma,
+                &self.rdma,
+                &self.channel,
+                &self.channel,
+                &before_bw,
+                core,
+                self.pending_pulls@,
+                None,
+            );
+            self.rdma.lemma_mr_frame_ownership_disjoint(core, handle.frame);
         }
         let owns = match target {
-            PullTarget::Host => self.rdma.effective_host_mr().unwrap().owns_frame(handle.frame),
-            PullTarget::GpuGdr => self.rdma.effective_gpu_mr().unwrap().owns_frame(handle.frame),
+            PullTarget::Host => self.rdma.host_mr_for_frame(handle.frame).is_some(),
+            PullTarget::GpuGdr => self.rdma.gpu_mr_for_frame(handle.frame).is_some(),
         };
         if !owns {
             let ghost before_ab = *core;
@@ -5153,11 +5746,9 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                     &before_ab.ledger_spec()@,
                     &core.ledger_spec()@,
                 );
-                lemma_rdma_all_slabs_same_directory(
-                    &self.rdma.host_mr,
-                    &self.rdma.gpu_mr,
-                    self.rdma.shared_host_mr,
-                    self.rdma.shared_gpu_mr,
+                lemma_rdma_slabs_same_directory(
+                    self.rdma.host_mrs@,
+                    self.rdma.gpu_mrs@,
                     &before_ab,
                     core,
                     self.rdma.window_pool.pd(),
@@ -5184,7 +5775,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 )) by {
                     reveal(peer_core_step_except);
                     reveal(core_transition);
-                    reveal(FrameTable::preserves_initializing);
+                    reveal(FrameTable::preserves_in_flight);
                 }
                 lemma_peer_core_step_trans_retire_new_init(
                     &before_merge,
@@ -5193,6 +5784,24 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                     self.rdma.timeline_id,
                     ab_frame,
                 );
+                assert forall|k: int| 0 <= k < self.pending_pulls@.len() implies (
+                #[trigger] self.pending_pulls@[k]).pull.handle.frame != ab_frame by {
+                    reveal(pending_pulls_valid_state);
+                    let pp = self.pending_pulls@[k];
+                    assert(pp.valid(&self.rdma, &self.channel, &before_bw));
+                    assert(before_bw.frames_spec().meta(pp.pull.handle.frame).state
+                        == STATE_SEALING);
+                }
+                Self::lemma_pending_pulls_valid_preserved(
+                    &self.rdma,
+                    &self.rdma,
+                    &self.channel,
+                    &self.channel,
+                    &before_ab,
+                    core,
+                    self.pending_pulls@,
+                    Some(ab_frame),
+                );
                 lemma_foreign_shares_identical_leases(old(core), core, self.rdma.active_leases@);
             }
             return Err((CoreError::UnsupportedTier, Tracked(share)));
@@ -5200,6 +5809,50 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         proof {
             reveal(FrameTable::same_layout);
             reveal(FrameTable::same_directory);
+            match target {
+                PullTarget::Host => {
+                    let sf = self.rdma.host_mr_for_frame_spec(handle.frame).unwrap();
+                    let st = self.rdma.host_mr_for_tier_spec(dst_tier).unwrap();
+                    let idx_f = choose|i: int|
+                        0 <= i < self.rdma.host_mrs@.len() && (
+                        #[trigger] self.rdma.host_mrs@[i]).owns(handle.frame);
+                    let idx_t = choose|i: int|
+                        0 <= i < self.rdma.host_mrs@.len() && (
+                        #[trigger] self.rdma.host_mrs@[i]).tier == dst_tier;
+                    crate::backends::lemma_slab_frame_slot(
+                        core,
+                        sf.tier,
+                        sf.first_frame,
+                        sf.num_frames,
+                        sf.mr.space(),
+                        handle.frame,
+                    );
+                    assert(sf.tier == dst_tier);
+                    assert(idx_f == idx_t);
+                    assert(sf == st);
+                },
+                PullTarget::GpuGdr => {
+                    let sf = self.rdma.gpu_mr_for_frame_spec(handle.frame).unwrap();
+                    let st = self.rdma.gpu_mr_for_tier_spec(dst_tier).unwrap();
+                    let idx_f = choose|i: int|
+                        0 <= i < self.rdma.gpu_mrs@.len() && (
+                        #[trigger] self.rdma.gpu_mrs@[i]).owns(handle.frame);
+                    let idx_t = choose|i: int|
+                        0 <= i < self.rdma.gpu_mrs@.len() && (#[trigger] self.rdma.gpu_mrs@[i]).tier
+                            == dst_tier;
+                    crate::backends::lemma_slab_frame_slot(
+                        core,
+                        sf.tier,
+                        sf.first_frame,
+                        sf.num_frames,
+                        sf.mr.space(),
+                        handle.frame,
+                    );
+                    assert(sf.tier == dst_tier);
+                    assert(idx_f == idx_t);
+                    assert(sf == st);
+                },
+            }
             lemma_foreign_shares_identical_leases(old(core), core, self.rdma.active_leases@);
         }
         Ok(
@@ -5213,10 +5866,332 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         )
     }
 
+    proof fn lemma_pending_key_implies_pull_tracked_or_done(
+        rdma: &RdmaBackend,
+        core: &CacheCore,
+        seq: u64,
+        writer: TransferEvent,
+    )
+        requires
+            core.well_formed(),
+            rdma.well_formed(core),
+            rdma.pending().contains_key(seq),
+            rdma.pending()[seq] == writer,
+        ensures
+            pull_tracked_or_done(rdma, seq, writer),
+    {
+        hide(CacheCore::well_formed);
+        reveal(RdmaBackend::well_formed);
+        reveal(rdma_window_wf);
+        reveal(pull_tracked_or_done_state);
+        assert forall|w: u64| #[trigger] rdma.pending().contains_key(w) && w != seq implies (w % (
+        BITMAP_CAPACITY as u64)) != (seq % (BITMAP_CAPACITY as u64)) by {
+            let op_w = rdma.in_flight_ops[(w % (BITMAP_CAPACITY as u64)) as int];
+            let op_s = rdma.in_flight_ops[(seq % (BITMAP_CAPACITY as u64)) as int];
+            assert(op_w is Some && op_w.unwrap().sequence == w);
+            assert(op_s is Some && op_s.unwrap().sequence == seq);
+        }
+    }
+
+    #[verifier::rlimit(40)]
+    proof fn lemma_session_wf_after_post_pull(
+        before_session: &Self,
+        after_session: &Self,
+        before_core: &CacheCore,
+        after_core: &CacheCore,
+    )
+        requires
+            before_core.well_formed(),
+            after_core.well_formed(),
+            before_session.well_formed(before_core),
+            after_session.rdma.well_formed(after_core),
+            after_core.frames_spec() == before_core.frames_spec(),
+            after_core.tiers_spec() == before_core.tiers_spec(),
+            after_core.node_id_spec() == before_core.node_id_spec(),
+            after_core.instance_id() == before_core.instance_id(),
+            peer_core_step(before_core, after_core, before_session.rdma.timeline_id),
+            after_core.timelines_spec().count_spec() == before_core.timelines_spec().count_spec(),
+            timeline_events_preserved(
+                &before_core.timelines_spec(),
+                &after_core.timelines_spec(),
+                before_session.rdma.timeline_id,
+            ),
+            before_session.rdma.pending().submap_of(after_session.rdma.pending()),
+            pending_pulls_reaped(before_session),
+            after_session.rdma.timeline_id == before_session.rdma.timeline_id,
+            after_session.rdma.peer_node == before_session.rdma.peer_node,
+            after_session.rdma.active_leases == before_session.rdma.active_leases,
+            after_session.rdma.host_mrs == before_session.rdma.host_mrs,
+            after_session.rdma.gpu_mrs == before_session.rdma.gpu_mrs,
+            after_session.rdma.completed_pulls == before_session.rdma.completed_pulls,
+            after_session.channel == before_session.channel,
+            after_session.next_grant_tag == before_session.next_grant_tag,
+            after_session.active_grants == before_session.active_grants,
+            after_session.pending_outbound_grants == before_session.pending_outbound_grants,
+            after_session.pending_inbound_grants == before_session.pending_inbound_grants,
+            after_session.pending_pulls == before_session.pending_pulls,
+        ensures
+            after_session.well_formed(after_core),
+            forall|k: int|
+                0 <= k < after_session.pending_pulls@.len() ==> {
+                    let pp = #[trigger] after_session.pending_pulls@[k];
+                    &&& before_core.timelines_spec().issued(
+                        before_session.rdma.timeline_id,
+                        pp.pull.wr_id,
+                    )
+                    &&& pp.pull.handle.frame.0 < before_core.frames_spec().metas_spec().len()
+                    &&& before_core.frames_spec().meta(pp.pull.handle.frame).state == STATE_SEALING
+                },
+    {
+        hide(CacheCore::well_formed);
+        hide(PeerSession::well_formed);
+        hide(RdmaBackend::well_formed);
+        hide(PeerSession::session_queues_valid);
+        hide(PendingOutboundGrant::valid);
+        hide(PendingInboundGrant::valid);
+        hide(ActiveRemoteLease::valid);
+        hide(super::protocol::statement_replica_valid);
+        hide(replica_valid);
+        hide(complete_receipts);
+        hide(FrameTable::same_layout);
+        hide(FrameTable::preserves_in_flight);
+        lemma_core_wf_facts(before_core);
+        lemma_core_wf_facts(after_core);
+        lemma_core_timelines_wf(before_core);
+        assert(after_core.frames_spec().same_layout(&before_core.frames_spec())) by {
+            reveal(FrameTable::same_layout);
+        }
+        assert(before_core.ledger_spec()@.submitted.map().submap_of(
+            after_core.ledger_spec()@.submitted.map(),
+        ) && before_core.ledger_spec()@.knows.set().subset_of(after_core.ledger_spec()@.knows.set())
+            && before_core.ledger_spec()@.succeeded.dom().subset_of(
+            after_core.ledger_spec()@.succeeded.dom(),
+        ) && revoked_submap(before_core.ledger_spec()@.revoked, after_core.ledger_spec()@.revoked))
+            by {
+            reveal(peer_core_step_except);
+            reveal(core_transition);
+        }
+        assert(rdma_leases_disjoint(after_session.rdma.active_leases@)) by {
+            reveal(RdmaBackend::well_formed);
+        }
+        assert(forall|i: int|
+            0 <= i < after_session.pending_outbound_grants@.len() ==> (
+            #[trigger] after_session.pending_outbound_grants@[i]).valid(
+                &before_session.rdma,
+                before_core,
+            )) by {
+            reveal(PeerSession::well_formed);
+            reveal(PeerSession::session_queues_valid);
+        }
+        reveal(PendingOutboundGrant::valid);
+        lemma_outbound_grants_preserved(
+            after_session.pending_outbound_grants@,
+            before_session.rdma.active_leases@,
+            after_session.rdma.active_leases@,
+            before_core,
+            after_core,
+        );
+        assert forall|k: int| 0 <= k < after_session.pending_pulls@.len() implies {
+            let pp = #[trigger] after_session.pending_pulls@[k];
+            &&& before_core.timelines_spec().issued(before_session.rdma.timeline_id, pp.pull.wr_id)
+            &&& pp.pull.handle.frame.0 < before_core.frames_spec().metas_spec().len()
+            &&& before_core.frames_spec().meta(pp.pull.handle.frame).state == STATE_SEALING
+            &&& (pp.status is None ==> pull_tracked_or_done(
+                &after_session.rdma,
+                pp.pull.wr_id,
+                pp.pull.writer@,
+            ))
+        } by {
+            broadcast use vstd::map::group_map_lemmas;
+
+            reveal(PeerSession::well_formed);
+            reveal(PeerSession::session_queues_valid);
+            reveal(pending_pulls_valid_state);
+            reveal(pull_tracked_or_done_state);
+            let pp = after_session.pending_pulls@[k];
+            assert(pp.valid_with(
+                before_session.rdma.timeline_id,
+                before_session.rdma.gpu_mrs@,
+                before_session.rdma.pending(),
+                before_session.rdma.completed_pulls,
+                before_session.channel.received(),
+                before_core,
+            ));
+            if pp.status is None {
+                reveal(pending_pulls_reaped);
+                assert(before_session.rdma.pending().contains_key(pp.pull.wr_id));
+                assert(before_session.rdma.pending()[pp.pull.wr_id] == pp.pull.writer@);
+                assert(after_session.rdma.pending().contains_key(pp.pull.wr_id));
+                assert(after_session.rdma.pending()[pp.pull.wr_id] == pp.pull.writer@);
+                Self::lemma_pending_key_implies_pull_tracked_or_done(
+                    &after_session.rdma,
+                    after_core,
+                    pp.pull.wr_id,
+                    pp.pull.writer@,
+                );
+            }
+        }
+        assert forall|s: u64| #[trigger]
+            before_core.timelines_spec().issued(
+                before_session.rdma.timeline_id,
+                s,
+            ) implies after_core.timelines_spec().issued(before_session.rdma.timeline_id, s)
+            && after_core.timelines_spec().events_spec()@[(before_session.rdma.timeline_id, s)]
+            == before_core.timelines_spec().events_spec()@[(
+            before_session.rdma.timeline_id,
+            s,
+        )] by {
+            reveal(timeline_events_preserved);
+            let tl = before_session.rdma.timeline_id;
+            assert(tl < after_core.timelines_spec().count_spec());
+            assert(1 <= s < after_core.timelines_spec().next_seq_spec()[tl as int]);
+        }
+        assert(pending_pulls_valid_state(
+            after_session.pending_pulls@,
+            before_session.rdma.timeline_id,
+            before_session.rdma.gpu_mrs@,
+            before_session.rdma.pending(),
+            before_session.rdma.completed_pulls,
+            before_session.channel.received(),
+            before_core,
+        )) by {
+            reveal(PeerSession::well_formed);
+            reveal(PeerSession::session_queues_valid);
+        }
+        Self::lemma_pending_pulls_valid_preserved_post(
+            &before_session.rdma,
+            &after_session.rdma,
+            &before_session.channel,
+            &after_session.channel,
+            before_core,
+            after_core,
+            after_session.pending_pulls@,
+            None,
+        );
+        assert(after_session.well_formed(after_core)) by {
+            reveal(PeerSession::well_formed);
+            reveal(PeerSession::session_queues_valid);
+            reveal(PendingInboundGrant::valid);
+        }
+    }
+
+    proof fn lemma_session_wf_after_post_pull_abort(
+        &self,
+        old_self: &Self,
+        before_merge: &CacheCore,
+        before_ab: &CacheCore,
+        after_core: &CacheCore,
+        ab_frame: FrameId,
+    )
+        requires
+            before_merge.well_formed(),
+            before_ab.well_formed(),
+            after_core.well_formed(),
+            old_self.well_formed(before_merge),
+            self.well_formed(before_ab),
+            self.pending_pulls@.len() == old_self.pending_pulls@.len(),
+            forall|k: int|
+                0 <= k < self.pending_pulls@.len() ==> (
+                #[trigger] self.pending_pulls@[k]).pull.handle.frame
+                    == old_self.pending_pulls@[k].pull.handle.frame,
+            peer_core_step(before_merge, before_ab, self.rdma.timeline_id),
+            ab_frame.0 < before_merge.frames_spec().metas_spec().len(),
+            before_merge.frames_spec().meta(ab_frame).state == STATE_EMPTY,
+            after_core.node_id_spec() == before_ab.node_id_spec(),
+            after_core.instance_id() == before_ab.instance_id(),
+            after_core.tiers_spec() == before_ab.tiers_spec(),
+            after_core.timelines_spec() == before_ab.timelines_spec(),
+            after_core.ledger_spec() == before_ab.ledger_spec(),
+            after_core.spec_spec() == before_ab.spec_spec(),
+            after_core.next_version_seq_spec() == before_ab.next_version_seq_spec(),
+            after_core.version_seq_limit_spec() == before_ab.version_seq_limit_spec(),
+            after_core.version_registry_spec() == before_ab.version_registry_spec(),
+            after_core.active_leases_spec() == before_ab.active_leases_spec(),
+            after_core.frames_spec().same_directory(&before_ab.frames_spec()),
+            after_core.frames_spec().same_layout(&before_ab.frames_spec()),
+            after_core.frames_spec().same_other_pins(&before_ab.frames_spec(), None),
+            after_core.frames_spec().preserves_fenced_leases(&before_ab.frames_spec()),
+            after_core.frames_spec().preserves_in_flight(&before_ab.frames_spec(), Some(ab_frame)),
+        ensures
+            self.well_formed(after_core),
+            peer_core_step(before_merge, after_core, self.rdma.timeline_id),
+    {
+        hide(CacheCore::well_formed);
+        hide(super::protocol::statement_replica_valid);
+        hide(replica_valid);
+        hide(complete_receipts);
+        reveal(PeerSession::well_formed);
+        reveal(RdmaBackend::well_formed);
+        reveal(PeerSession::session_queues_valid);
+        reveal(FrameTable::same_directory);
+        reveal(FrameTable::same_layout);
+        lemma_completed_pulls_after_step(
+            self.rdma.completed_pulls,
+            &before_ab.timelines_spec(),
+            &after_core.timelines_spec(),
+            self.rdma.timeline_id,
+            self.rdma.cq.observer(),
+            &before_ab.ledger_spec()@,
+            &after_core.ledger_spec()@,
+        );
+        lemma_rdma_slabs_same_directory(
+            self.rdma.host_mrs@,
+            self.rdma.gpu_mrs@,
+            before_ab,
+            after_core,
+            self.rdma.window_pool.pd(),
+        );
+        lemma_rdma_leases_after_begin_write(
+            self.rdma.active_leases@,
+            &self.rdma.window_pool,
+            &self.rdma.qp,
+            before_ab,
+            after_core,
+        );
+        lemma_outbound_grants_preserved(
+            self.pending_outbound_grants@,
+            self.rdma.active_leases@,
+            self.rdma.active_leases@,
+            before_ab,
+            after_core,
+        );
+        assert(peer_core_step_except(before_ab, after_core, self.rdma.timeline_id, Some(ab_frame)))
+            by {
+            reveal(peer_core_step_except);
+            reveal(core_transition);
+            reveal(FrameTable::preserves_in_flight);
+        }
+        lemma_peer_core_step_trans_retire_new_init(
+            before_merge,
+            before_ab,
+            after_core,
+            self.rdma.timeline_id,
+            ab_frame,
+        );
+        assert forall|k: int| 0 <= k < self.pending_pulls@.len() implies (
+        #[trigger] self.pending_pulls@[k]).pull.handle.frame != ab_frame by {
+            reveal(pending_pulls_valid_state);
+            let old_pp = old_self.pending_pulls@[k];
+            assert(old_pp.valid(&old_self.rdma, &old_self.channel, before_merge));
+            assert(before_merge.frames_spec().meta(old_pp.pull.handle.frame).state
+                == STATE_SEALING);
+        }
+        Self::lemma_pending_pulls_valid_preserved(
+            &self.rdma,
+            &self.rdma,
+            &self.channel,
+            &self.channel,
+            before_ab,
+            after_core,
+            self.pending_pulls@,
+            Some(ab_frame),
+        );
+    }
+
     /// Initiator helper: merge peer statement + revocations, reserve a destination
     /// frame in `dst_tier`, and post the RDMA READ pull (supporting both owned
     /// and shared host/GPU RDMA slabs).
-    #[verifier::rlimit(250)]
+    #[verifier::rlimit(80)]
     pub(crate) fn fetch_post_pull(
         &mut self,
         core: &mut CacheCore,
@@ -5230,11 +6205,12 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         Ghost(cert): Ghost<ValueCertificate>,
         Tracked(revoked): Tracked<RevokedMap>,
         Tracked(instance): Tracked<&TransferInstance>,
-    ) -> (r: Result<InFlightRdmaPull, CoreError>)
+    ) -> (r: Result<InFlightRdmaPull, (CoreError, Tracked<ShareCap>)>)
         requires
             old(core).well_formed(),
             old(core).all_versions_bound(),
             old(self).well_formed(old(core)),
+            pending_pulls_reaped(old(self)),
             old(self).rdma.qp.ready(),
             old(self).rdma.qp.state() is ReadyToSend,
             old(self).rdma.qp.source().well_formed(),
@@ -5267,10 +6243,10 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 cert,
             ),
             match target {
-                PullTarget::Host => old(self).rdma.effective_host_mr_spec() matches Some(s)
+                PullTarget::Host => old(self).rdma.host_mr_for_tier_spec(dst_tier) matches Some(s)
                     && s.tier == dst_tier && s.mr.access().local_write
                     && s.mr.gpu_device_spec().is_none(),
-                PullTarget::GpuGdr => old(self).rdma.effective_gpu_mr_spec() matches Some(s)
+                PullTarget::GpuGdr => old(self).rdma.gpu_mr_for_tier_spec(dst_tier) matches Some(s)
                     && s.tier == dst_tier && s.mr.access().local_write
                     && s.mr.gpu_device_spec() is Some,
             },
@@ -5290,10 +6266,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             ),
             final(self).rdma.timeline_id == old(self).rdma.timeline_id,
             final(self).rdma.peer_node == old(self).rdma.peer_node,
-            final(self).rdma.host_mr == old(self).rdma.host_mr,
-            final(self).rdma.gpu_mr == old(self).rdma.gpu_mr,
-            final(self).rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-            final(self).rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
             final(self).rdma.qp.ready(),
             final(self).rdma.qp.state() is ReadyToSend,
             final(self).rdma.qp.source().well_formed(),
@@ -5306,16 +6280,32 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).pending_inbound_fetches == old(self).pending_inbound_fetches,
             final(self).pending_inbound_grants == old(self).pending_inbound_grants,
             final(self).pending_inbound_misses == old(self).pending_inbound_misses,
+            final(self).pending_pulls@.len() == old(self).pending_pulls@.len(),
+            final(self).pending_pull_frames() == old(self).pending_pull_frames(),
+            forall|k: int|
+                0 <= k < final(self).pending_pulls@.len() ==> {
+                    let after_p = #[trigger] final(self).pending_pulls@[k];
+                    let before_p = old(self).pending_pulls@[k];
+                    &&& after_p.request_id == before_p.request_id
+                    &&& after_p.pull.handle.frame == before_p.pull.handle.frame
+                    &&& after_p.pull.wr_id == before_p.pull.wr_id
+                },
             final(self).pending_revoke_notices == old(self).pending_revoke_notices,
             final(self).pending_revoke_acks == old(self).pending_revoke_acks,
             final(self).pending_reconnect_barriers == old(self).pending_reconnect_barriers,
             final(self).quarantined_grants == old(self).quarantined_grants,
             final(self).reconnect_epoch == old(self).reconnect_epoch,
             final(self).peer_reconnect_epoch == old(self).peer_reconnect_epoch,
+            r matches Err((_, sh)) ==> {
+                &&& sh@ == share
+                &&& transfer::transport::covers(share.frontier(), final(core).citations())
+            },
             r matches Ok(pull) ==> {
                 &&& pull.valid(&final(self).rdma, final(core))
                 &&& pull.handle.frame.0 < old(core).frames_spec().metas_spec().len()
-                &&& old(core).frames_spec().meta(pull.handle.frame).state != STATE_INITIALIZING
+                &&& old(core).frames_spec().meta(pull.handle.frame).state == STATE_EMPTY
+                &&& pull.handle.tier == dst_tier
+                &&& pull.handle.key == key
                 &&& pull.handle.version == meta.version
                 &&& pull.copy@.source == cert
                 &&& pull.share_cap@.loc() == cap.slot_ref().loc
@@ -5329,11 +6319,28 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 &&& final(self).rdma.cq.in_flight()[pull.wr_id] == (rdma::PendingWorkRequest {
                     kind: rdma::PendingKind::DataTransfer { event: pull.writer@ },
                 })
+                &&& forall|k: int|
+                    0 <= k < final(self).pending_pulls@.len() ==> {
+                        let pp = #[trigger] final(self).pending_pulls@[k];
+                        &&& pp.pull.handle.frame != pull.handle.frame
+                        &&& pp.pull.wr_id != pull.wr_id
+                    }
             },
     {
         hide(CacheCore::well_formed);
+        hide(PeerSession::well_formed);
+        hide(RdmaBackend::well_formed);
+        hide(PeerSession::session_queues_valid);
+        hide(PendingOutboundGrant::valid);
+        hide(PendingInboundGrant::valid);
+        hide(ActiveRemoteLease::valid);
+        hide(pending_pulls_valid_state);
+        hide(pull_tracked_or_done_state);
+        hide(super::protocol::statement_replica_valid);
         hide(replica_valid);
         hide(complete_receipts);
+        hide(FrameTable::same_layout);
+        hide(FrameTable::preserves_in_flight);
         let ghost before_merge = *core;
         let PreparedPull { handle, dst: dst_tok, share, remote, source } =
             match self.fetch_prepare_pull(
@@ -5350,9 +6357,15 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             Tracked(instance),
         ) {
             Ok(p) => p,
-            Err((e, _)) => return Err(e),
+            Err((e, sh)) => return Err((e, sh)),
         };
         let ghost before_post = *core;
+        let ghost before_post_self = *self;
+        proof {
+            assert(self.rdma.well_formed(core)) by {
+                reveal(PeerSession::well_formed);
+            }
+        }
         match post_pull_read(
             &mut self.rdma,
             core,
@@ -5372,14 +6385,32 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                         core,
                         self.rdma.timeline_id,
                     );
-                    reveal(FrameTable::same_layout);
-                    lemma_outbound_grants_preserved(
-                        self.pending_outbound_grants@,
-                        self.rdma.active_leases@,
-                        self.rdma.active_leases@,
+                    assert(pending_pulls_reaped(&before_post_self)) by {
+                        reveal(pending_pulls_reaped);
+                    }
+                    Self::lemma_session_wf_after_post_pull(
+                        &before_post_self,
+                        self,
                         &before_post,
                         core,
                     );
+                    assert forall|k: int| 0 <= k < self.pending_pulls@.len() implies {
+                        let pp = #[trigger] self.pending_pulls@[k];
+                        &&& pp.pull.handle.frame != p.handle.frame
+                        &&& pp.pull.wr_id != p.wr_id
+                    } by {
+                        let pp = self.pending_pulls@[k];
+                        assert(before_post.timelines_spec().issued(
+                            before_post_self.rdma.timeline_id,
+                            pp.pull.wr_id,
+                        ));
+                        assert(before_post.frames_spec().meta(pp.pull.handle.frame).state
+                            == STATE_SEALING);
+                        if pp.pull.handle.frame == p.handle.frame {
+                            lemma_pending_pull_frame_is_sealing(old(self), &before_merge, k);
+                            assert(false);
+                        }
+                    }
                     lemma_foreign_shares_identical_leases(
                         &before_post,
                         core,
@@ -5396,60 +6427,25 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 }
                 Ok(p)
             },
-            Err((e, h, tok, _sh)) => {
+            Err((e, h, tok, sh)) => {
                 let ghost before_ab = *core;
                 let ghost ab_frame = h.frame;
+                proof {
+                    lemma_core_wf_facts(core);
+                    assert(before_ab == before_post);
+                    assert(transfer::transport::covers(share.frontier(), before_ab.citations()));
+                }
                 core.abort_write(h, tok);
                 proof {
-                    reveal(FrameTable::same_directory);
-                    reveal(FrameTable::same_layout);
-                    lemma_completed_pulls_after_step(
-                        self.rdma.completed_pulls,
-                        &before_ab.timelines_spec(),
-                        &core.timelines_spec(),
-                        self.rdma.timeline_id,
-                        self.rdma.cq.observer(),
-                        &before_ab.ledger_spec()@,
-                        &core.ledger_spec()@,
-                    );
-                    lemma_rdma_all_slabs_same_directory(
-                        &self.rdma.host_mr,
-                        &self.rdma.gpu_mr,
-                        self.rdma.shared_host_mr,
-                        self.rdma.shared_gpu_mr,
-                        &before_ab,
-                        core,
-                        self.rdma.window_pool.pd(),
-                    );
-                    lemma_rdma_leases_after_begin_write(
-                        self.rdma.active_leases@,
-                        &self.rdma.window_pool,
-                        &self.rdma.qp,
-                        &before_ab,
-                        core,
-                    );
-                    lemma_outbound_grants_preserved(
-                        self.pending_outbound_grants@,
-                        self.rdma.active_leases@,
-                        self.rdma.active_leases@,
-                        &before_ab,
-                        core,
-                    );
-                    assert(peer_core_step_except(
-                        &before_ab,
-                        core,
-                        self.rdma.timeline_id,
-                        Some(ab_frame),
-                    )) by {
-                        reveal(peer_core_step_except);
-                        reveal(core_transition);
-                        reveal(FrameTable::preserves_initializing);
-                    }
-                    lemma_peer_core_step_trans_retire_new_init(
+                    assert(core.ledger_spec() == before_ab.ledger_spec());
+                    assert(core.node() == before_ab.node());
+                    assert(core.citations() == before_ab.citations());
+                    assert(transfer::transport::covers(share.frontier(), core.citations()));
+                    self.lemma_session_wf_after_post_pull_abort(
+                        old(self),
                         &before_merge,
                         &before_ab,
                         core,
-                        self.rdma.timeline_id,
                         ab_frame,
                     );
                     lemma_foreign_shares_identical_leases(
@@ -5466,7 +6462,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                         self.rdma.active_leases@,
                     );
                 }
-                Err(e)
+                Err((e, sh))
             },
         }
     }
@@ -5487,11 +6483,16 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             plan.valid(&old(self).rdma, old(core), target),
             route.owns_grant(old(self).channel.received(), plan.share@),
             transfer::transport::covers(plan.share@.frontier(), old(core).citations()),
+            forall|k: int|
+                0 <= k < old(self).pending_pulls@.len() ==> (#[trigger] old(
+                    self,
+                ).pending_pulls@[k]).pull.handle.frame != plan.handle.frame,
         ensures
             final(core).well_formed(),
             final(core).all_versions_bound(),
             final(self).well_formed(final(core)),
             final(self).rdma == old(self).rdma,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(core).ledger_spec() == old(core).ledger_spec(),
             final(core).timelines_spec() == old(core).timelines_spec(),
             final(core).next_version_seq_spec() == old(core).next_version_seq_spec(),
@@ -5517,19 +6518,20 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         hide(complete_receipts);
         let ghost before = *core;
         let ghost rdma = self.rdma;
+        proof {
+            lemma_core_wf_facts(core);
+        }
         core.abort_write(plan.handle, plan.dst);
         proof {
             reveal(FrameTable::same_directory);
             reveal(FrameTable::same_layout);
-            reveal(FrameTable::preserves_initializing);
+            reveal(FrameTable::preserves_in_flight);
             reveal(peer_core_step_except);
             reveal(core_transition);
             lemma_core_wf_facts(core);
-            lemma_rdma_all_slabs_same_directory(
-                &self.rdma.host_mr,
-                &self.rdma.gpu_mr,
-                self.rdma.shared_host_mr,
-                self.rdma.shared_gpu_mr,
+            lemma_rdma_slabs_same_directory(
+                self.rdma.host_mrs@,
+                self.rdma.gpu_mrs@,
                 &before,
                 core,
                 self.rdma.window_pool.pd(),
@@ -5557,6 +6559,16 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 &before,
                 core,
             );
+            Self::lemma_pending_pulls_valid_preserved(
+                &rdma,
+                &self.rdma,
+                &self.channel,
+                &self.channel,
+                &before,
+                core,
+                self.pending_pulls@,
+                Some(plan.handle.frame),
+            );
             lemma_foreign_shares_identical_leases(&before, core, self.rdma.active_leases@);
         }
         self.fetch_release_grant(core, route.tag, route.request_id, plan.share, Tracked(instance));
@@ -5583,10 +6595,15 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             forall|a: int, b: int|
                 0 <= a < b < pulls.len() ==> (#[trigger] pulls@[a]).wr_id != (
                 #[trigger] pulls@[b]).wr_id,
+            forall|i: int, k: int|
+                0 <= i < pulls.len() && 0 <= k < old(self).pending_pulls@.len() ==> (#[trigger] old(
+                    self,
+                ).pending_pulls@[k]).pull.wr_id != (#[trigger] pulls@[i]).wr_id,
         ensures
             final(core).well_formed(),
             final(core).all_versions_bound(),
             final(self).well_formed(final(core)),
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(core).node_id_spec() == old(core).node_id_spec(),
             final(core).instance_id() == old(core).instance_id(),
             final(self).rdma.qp == old(self).rdma.qp,
@@ -5618,6 +6635,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                         p.writer@,
                     )
                 },
+            final(self).pending_pulls@ == old(self).pending_pulls@,
+            final(self).pending_pull_frames() == old(self).pending_pull_frames(),
     {
         hide(CacheCore::well_formed);
         hide(replica_valid);
@@ -5632,6 +6651,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             invariant
                 statuses.len() <= pulls.len(),
                 spins <= 1_000_000,
+                self.pending_pulls@ == old(self).pending_pulls@,
                 self.well_formed(core),
                 core.well_formed(),
                 core.all_versions_bound(),
@@ -5639,6 +6659,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 self.rdma.timeline_id == old(self).rdma.timeline_id,
                 self.rdma.peer_node == old(self).rdma.peer_node,
                 self.channel == old(self).channel,
+                self.pending_pulls@ == old(self).pending_pulls@,
                 core.timelines_spec().events_spec() == old(core).timelines_spec().events_spec(),
                 core.timelines_spec().next_seq_spec() == old(core).timelines_spec().next_seq_spec(),
                 instance.id() == core.instance_id(),
@@ -5666,6 +6687,9 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 forall|a: int, b: int|
                     0 <= a < b < pulls.len() ==> (#[trigger] pulls@[a]).wr_id != (
                     #[trigger] pulls@[b]).wr_id,
+                forall|j: int, k: int|
+                    0 <= j < pulls.len() && 0 <= k < self.pending_pulls@.len() ==> (
+                    #[trigger] self.pending_pulls@[k]).pull.wr_id != (#[trigger] pulls@[j]).wr_id,
             decreases 1_000_000 - spins, pulls.len() - statuses.len(),
         {
             let i = statuses.len();
@@ -5673,6 +6697,24 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             let ghost pre = *self;
             if let Some(status) = self.rdma.take_completed_pull(core, p.wr_id) {
                 proof {
+                    assert forall|k: int|
+                        0 <= k < pre.pending_pulls@.len() && (
+                        #[trigger] pre.pending_pulls@[k]).status is None implies pull_tracked_or_done(
+
+                        &self.rdma,
+                        pre.pending_pulls@[k].pull.wr_id,
+                        pre.pending_pulls@[k].pull.writer@,
+                    ) by {
+                        reveal(PeerSession::well_formed);
+                        reveal(PeerSession::session_queues_valid);
+                        reveal(pending_pulls_valid_state);
+                        reveal(pull_tracked_or_done_state);
+                        let pp = pre.pending_pulls@[k];
+                        assert(pp.valid(&pre.rdma, &self.channel, core));
+                        assert(pp.pull.wr_id != p.wr_id);
+                        assert(self.rdma.completed_pull_spec(pp.pull.wr_id)
+                            == pre.rdma.completed_pull_spec(pp.pull.wr_id));
+                    }
                     Self::lemma_session_wf_same_leases(&pre, self, core);
                     lemma_core_wf_facts(core);
                     lemma_core_timelines_wf(core);
@@ -5702,6 +6744,24 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 let ghost before = *core;
                 let ghost rdma = self.rdma;
                 proof {
+                    assert forall|k: int|
+                        0 <= k < pre.pending_pulls@.len() && (
+                        #[trigger] pre.pending_pulls@[k]).status is None implies pull_tracked_or_done(
+
+                        &self.rdma,
+                        pre.pending_pulls@[k].pull.wr_id,
+                        pre.pending_pulls@[k].pull.writer@,
+                    ) by {
+                        reveal(PeerSession::well_formed);
+                        reveal(PeerSession::session_queues_valid);
+                        reveal(pending_pulls_valid_state);
+                        reveal(pull_tracked_or_done_state);
+                        let pp = pre.pending_pulls@[k];
+                        assert(pp.valid(&pre.rdma, &self.channel, core));
+                        assert(pp.pull.wr_id != p.wr_id);
+                        assert(self.rdma.completed_pull_spec(pp.pull.wr_id)
+                            == pre.rdma.completed_pull_spec(pp.pull.wr_id));
+                    }
                     Self::lemma_session_wf_same_leases(&pre, self, core);
                     assert forall|j: int| i <= j < pulls.len() implies pull_tracked_or_done(
                         &self.rdma,
@@ -5804,6 +6864,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(core).all_versions_bound(),
             final(self).well_formed(final(core)),
             final(self).rdma == old(self).rdma,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(core).instance_id() == old(core).instance_id(),
             final(core).node_id_spec() == old(core).node_id_spec(),
             peer_core_step(old(core), final(core), old(self).rdma.timeline_id),
@@ -5821,7 +6882,10 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                     &&& p.valid(&final(self).rdma, final(core), target)
                     &&& out.1[j].matches_prepared(&p, final(self).channel.received(), final(core))
                     &&& p.handle.frame.0 < old(core).frames_spec().metas_spec().len()
-                    &&& old(core).frames_spec().meta(p.handle.frame).state != STATE_INITIALIZING
+                    &&& !FrameTable::is_in_flight_state(
+                        old(core).frames_spec().meta(p.handle.frame).state,
+                    )
+                    &&& p.handle.tier == dst_tier
                 },
             forall|a: int, b: int|
                 0 <= a < b < out.0.len() ==> {
@@ -5860,6 +6924,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 core.all_versions_bound(),
                 self.well_formed(core),
                 self.rdma == old(self).rdma,
+                self.pending_pulls@ == old(self).pending_pulls@,
                 instance.id() == core.instance_id(),
                 self.rdma.qp.ready(),
                 self.rdma.qp.state() is ReadyToSend,
@@ -5867,6 +6932,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 self.rdma.qp.effective_max_rd_atomic() > 0,
                 core.node() == old(core).node(),
                 core.frames_spec().metas_spec().len() == old(core).frames_spec().metas_spec().len(),
+                core.frames_spec().same_directory(&old(core).frames_spec()),
                 self.pull_tier_valid(dst_tier, target),
                 core.frames_spec().tier_frame_size(dst_tier) as u64 <= rdma::MAX_RDMA_MSG_LEN,
                 self.rdma.peer_node != core.node(),
@@ -5893,7 +6959,10 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                         &&& p.valid(&self.rdma, core, target)
                         &&& route.matches_prepared(&p, self.channel.received(), core)
                         &&& p.handle.frame.0 < old(core).frames_spec().metas_spec().len()
-                        &&& old(core).frames_spec().meta(p.handle.frame).state != STATE_INITIALIZING
+                        &&& !FrameTable::is_in_flight_state(
+                            old(core).frames_spec().meta(p.handle.frame).state,
+                        )
+                        &&& p.handle.tier == dst_tier
                         &&& exists|k: int| 0 <= k < i && (#[trigger] received[k]).tag == route.tag
                     },
                 forall|a: int, b: int|
@@ -5925,7 +6994,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             );
             proof {
                 reveal(FrameTable::same_layout);
-                reveal(FrameTable::preserves_initializing);
+                reveal(FrameTable::preserves_in_flight);
                 reveal(peer_core_step_except);
                 reveal(core_transition);
                 lemma_peer_core_step_trans(old(core), &before, core, self.rdma.timeline_id);
@@ -5953,8 +7022,13 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                         frontier: Ghost(frontier),
                     };
                     proof {
-                        if old(core).frames_spec().meta(plan.handle.frame).state
-                            == STATE_INITIALIZING {
+                        reveal(peer_core_step_except);
+                        reveal(core_transition);
+                        reveal(FrameTable::preserves_in_flight);
+                        assert(before.frames_spec().meta(plan.handle.frame).state == STATE_EMPTY);
+                        if FrameTable::is_in_flight_state(
+                            old(core).frames_spec().meta(plan.handle.frame).state,
+                        ) {
                             assert(before.frames_spec().meta(plan.handle.frame) == old(
                                 core,
                             ).frames_spec().meta(plan.handle.frame));
@@ -6004,7 +7078,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
     }
 
     /// Submit the prepared reads and preserve the channel's buffered grants.
-    #[verifier::rlimit(30)]
+    #[verifier::rlimit(80)]
     fn post_batch_pulls(
         &mut self,
         core: &mut CacheCore,
@@ -6017,6 +7091,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             old(core).well_formed(),
             old(core).all_versions_bound(),
             old(self).well_formed(old(core)),
+            pending_pulls_reaped(old(self)),
             instance.id() == old(core).instance_id(),
             old(self).rdma.qp.ready(),
             old(self).rdma.qp.state() is ReadyToSend,
@@ -6039,6 +7114,20 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).rdma.active_leases == old(self).rdma.active_leases,
             final(self).rdma.timeline_id == old(self).rdma.timeline_id,
             final(self).rdma.peer_node == old(self).rdma.peer_node,
+            final(self).pending_pulls@.len() == old(self).pending_pulls@.len(),
+            final(self).pending_pull_frames() == old(self).pending_pull_frames(),
+            forall|k: int|
+                0 <= k < final(self).pending_pulls@.len() ==> {
+                    let after_p = #[trigger] final(self).pending_pulls@[k];
+                    let before_p = old(self).pending_pulls@[k];
+                    &&& after_p.request_id == before_p.request_id
+                    &&& after_p.pull.handle.frame == before_p.pull.handle.frame
+                    &&& after_p.pull.wr_id == before_p.pull.wr_id
+                },
+            forall|k: int, j: int|
+                0 <= k < final(self).pending_pulls@.len() && 0 <= j < out.posted.len() ==> (
+                #[trigger] final(self).pending_pulls@[k]).pull.wr_id != (
+                #[trigger] out.posted[j]).wr_id,
             rdma::read_batch_qp_frame(&final(self).rdma.qp, &old(self).rdma.qp),
             peer_core_step(old(core), final(core), old(self).rdma.timeline_id),
             peer_foreign_shares_preserved(
@@ -6075,6 +7164,10 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         hide(CacheCore::all_versions_bound);
         hide(PeerSession::well_formed);
         hide(RdmaBackend::well_formed);
+        hide(PeerSession::session_queues_valid);
+        hide(PendingOutboundGrant::valid);
+        hide(PendingInboundGrant::valid);
+        hide(ActiveRemoteLease::valid);
         hide(InFlightRdmaPull::valid);
         hide(PreparedPull::valid);
         hide(PullGrantReturn::matches_posted);
@@ -6083,6 +7176,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         hide(replica_valid);
         hide(complete_receipts);
         hide(super::protocol::statement_replica_valid);
+        hide(FrameTable::same_layout);
+        hide(FrameTable::preserves_in_flight);
         let ghost plan_view = plans@;
         let ghost before = *core;
         let ghost prior = *self;
@@ -6094,18 +7189,20 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         let post = post_pull_read_batch(&mut self.rdma, core, Tracked(instance), target, plans);
         let n = post.posted.len();
         proof {
-            assert(self.well_formed(core)) by {
-                reveal(PeerSession::well_formed);
-                reveal(FrameTable::same_layout);
-                assert(rdma_leases_disjoint(self.rdma.active_leases@)) by {
-                    reveal(RdmaBackend::well_formed);
-                }
-                lemma_outbound_grants_preserved(
-                    self.pending_outbound_grants@,
-                    prior.rdma.active_leases@,
-                    self.rdma.active_leases@,
-                    &before,
+            Self::lemma_session_wf_after_post_pull(&prior, self, &before, core);
+            assert forall|k: int, j: int|
+                0 <= k < self.pending_pulls@.len() && 0 <= j < post.posted.len() implies (
+            #[trigger] self.pending_pulls@[k]).pull.wr_id != (#[trigger] post.posted[j]).wr_id by {
+                let pp = self.pending_pulls@[k];
+                assert(before.timelines_spec().issued(prior.rdma.timeline_id, pp.pull.wr_id));
+                lemma_posted_pull_batch_entry(
+                    post.posted@,
+                    plan_view,
+                    &self.rdma,
                     core,
+                    target,
+                    before.timelines_spec().next_seq_spec()[prior.rdma.timeline_id as int],
+                    j,
                 );
             }
             lemma_foreign_shares_identical_leases(&before, core, self.rdma.active_leases@);
@@ -6177,6 +7274,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
     }
 
     /// Return grants for unposted reads and append their posting errors.
+    #[verifier::rlimit(80)]
     fn cancel_unposted_pulls(
         &mut self,
         core: &mut CacheCore,
@@ -6187,7 +7285,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         post_error: CoreError,
         Tracked(instance): Tracked<&TransferInstance>,
         Ghost(batch_core): Ghost<CacheCore>,
-        Ghost(batch_rdma): Ghost<RdmaBackend<'a>>,
+        Ghost(batch_rdma): Ghost<RdmaBackend>,
         Ghost(plan_view): Ghost<Seq<PreparedPull>>,
         Ghost(posted): Ghost<Seq<InFlightRdmaPull>>,
     ) -> (out: (Vec<PullGrantReturn>, Vec<(u64, Result<FetchOutcome, CoreError>)>))
@@ -6210,8 +7308,12 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 0 <= j < routes.len() ==> {
                     let frame = (#[trigger] plan_view[j]).handle.frame;
                     &&& frame.0 < batch_core.frames_spec().metas_spec().len()
-                    &&& batch_core.frames_spec().meta(frame).state != STATE_INITIALIZING
+                    &&& !FrameTable::is_in_flight_state(batch_core.frames_spec().meta(frame).state)
                 },
+            forall|k: int, j: int|
+                0 <= k < old(self).pending_pulls@.len() && 0 <= j < routes.len() ==> (
+                #[trigger] old(self).pending_pulls@[k]).pull.handle.frame != (
+                #[trigger] plan_view[j]).handle.frame,
             forall|a: int, b: int|
                 0 <= a < b < routes.len() ==> (#[trigger] routes[a]).tag != (
                 #[trigger] routes[b]).tag && (#[trigger] plan_view[a]).handle.frame != (
@@ -6239,6 +7341,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(core).all_versions_bound(),
             final(self).well_formed(final(core)),
             final(self).rdma == old(self).rdma,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(core).node_id_spec() == batch_core.node_id_spec(),
             final(core).instance_id() == batch_core.instance_id(),
             peer_core_step(&batch_core, final(core), batch_rdma.timeline_id),
@@ -6259,6 +7362,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                     &&& out.0[j].matches_posted(&p, final(self).channel.received(), final(core))
                     &&& pull_tracked_or_done(&final(self).rdma, p.wr_id, p.writer@)
                 },
+            final(self).pending_pulls@ == old(self).pending_pulls@,
+            final(self).pending_pull_frames() == old(self).pending_pull_frames(),
     {
         hide(CacheCore::well_formed);
         hide(CacheCore::all_versions_bound);
@@ -6278,10 +7383,12 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             invariant
                 n + unposted.len() == routes.len() <= route_view.len() == plan_view.len(),
                 n == posted.len(),
+                self.pending_pulls@ == old(self).pending_pulls@,
                 results.len() + routes.len() == count,
                 routes@ == route_view.take(routes.len() as int),
                 unposted@ == plan_view.subrange(n as int, routes.len() as int),
                 self.rdma == after_post_rdma,
+                self.pending_pulls@ == old(self).pending_pulls@,
                 core.well_formed(),
                 core.all_versions_bound(),
                 self.well_formed(core),
@@ -6295,12 +7402,18 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 ),
                 forall|j: int|
                     0 <= j < routes.len() ==> {
-                        &&& batch_core.frames_spec().meta(
-                            (#[trigger] plan_view[j]).handle.frame,
-                        ).state != STATE_INITIALIZING
+                        &&& !FrameTable::is_in_flight_state(
+                            batch_core.frames_spec().meta(
+                                (#[trigger] plan_view[j]).handle.frame,
+                            ).state,
+                        )
                         &&& plan_view[j].handle.frame.0
                             < batch_core.frames_spec().metas_spec().len()
                     },
+                forall|k: int, j: int|
+                    0 <= k < self.pending_pulls@.len() && 0 <= j < route_view.len() ==> (
+                    #[trigger] self.pending_pulls@[k]).pull.handle.frame != (
+                    #[trigger] plan_view[j]).handle.frame,
                 forall|a: int, b: int|
                     0 <= a < b < route_view.len() ==> (#[trigger] route_view[a]).tag != (
                     #[trigger] route_view[b]).tag && (#[trigger] plan_view[a]).handle.frame != (
@@ -6358,6 +7471,13 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 } by {
                     assert(routes[j] == route_view[j]);
                     assert(routes[j].tag != tag);
+                    assert(before_cancel.timelines_spec().issued(
+                        self.rdma.timeline_id,
+                        posted[j].wr_id,
+                    )) by {
+                        reveal(InFlightRdmaPull::valid);
+                    }
+                    assert(core.timelines_spec().issued(self.rdma.timeline_id, posted[j].wr_id));
                     lemma_pull_valid_after_peer_step(
                         &self.rdma,
                         &self.rdma,
@@ -6448,6 +7568,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             ),
             r.pending.len() == 0 || r.wait_error.is_some(),
             r.results.len() + r.pending.len() == grants.len(),
+            final(self).pending_pull_frames() == old(self).pending_pull_frames(),
     {
         hide(CacheCore::well_formed);
         hide(CacheCore::all_versions_bound);
@@ -6465,6 +7586,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             grants,
             Tracked(instance),
         );
+        self.reap_pending_pull_completions(core);
         let ghost plan_view = plans@;
         let ghost route_view = routes@;
         let ghost before_post = *core;
@@ -6482,6 +7604,20 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             );
         }
         let posted = post.posted;
+        proof {
+            assert forall|k: int, j: int|
+                0 <= k < self.pending_pulls@.len() && 0 <= j < plan_view.len() implies (
+            #[trigger] self.pending_pulls@[k]).pull.handle.frame != (
+            #[trigger] plan_view[j]).handle.frame by {
+                reveal(PeerSession::well_formed);
+                reveal(PeerSession::session_queues_valid);
+                reveal(pending_pulls_valid_state);
+                let pp = old(self).pending_pulls@[k];
+                assert(pp.valid(&old(self).rdma, &old(self).channel, old(core)));
+                assert(self.pending_pulls@[k].pull.handle.frame == pp.pull.handle.frame);
+                assert(old(core).frames_spec().meta(pp.pull.handle.frame).state == STATE_SEALING);
+            }
+        }
         let (routes, results) = self.cancel_unposted_pulls(
             core,
             target,
@@ -6525,7 +7661,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
     }
 
     /// Await the posted reads, then publish completed destinations or return sealed pulls.
-    #[verifier::rlimit(30)]
+    #[verifier::rlimit(120)]
     fn finish_posted_pulls(
         &mut self,
         core: &mut CacheCore,
@@ -6535,7 +7671,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         mut results: Vec<(u64, Result<FetchOutcome, CoreError>)>,
         Tracked(instance): Tracked<&TransferInstance>,
         Ghost(batch_core): Ghost<CacheCore>,
-        Ghost(batch_rdma): Ghost<RdmaBackend<'a>>,
+        Ghost(batch_rdma): Ghost<RdmaBackend>,
         Ghost(plan_view): Ghost<Seq<PreparedPull>>,
     ) -> (r: FetchBatchPulls)
         requires
@@ -6564,10 +7700,20 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                     &&& p.valid(&old(self).rdma, old(core))
                     &&& p.target == target && !p.visibility_flushed
                     &&& p.handle == plan_view[j].handle
+                    &&& p.handle.tier == posted[0].handle.tier
                     &&& p.handle.frame.0 < batch_core.frames_spec().metas_spec().len()
-                    &&& batch_core.frames_spec().meta(p.handle.frame).state != STATE_INITIALIZING
+                    &&& !FrameTable::is_in_flight_state(
+                        batch_core.frames_spec().meta(p.handle.frame).state,
+                    )
                     &&& routes[j].matches_posted(&p, old(self).channel.received(), old(core))
                     &&& pull_tracked_or_done(&old(self).rdma, p.wr_id, p.writer@)
+                },
+            forall|k: int, j: int|
+                0 <= k < old(self).pending_pulls@.len() && 0 <= j < posted.len() ==> {
+                    let pp = #[trigger] old(self).pending_pulls@[k];
+                    let p = #[trigger] posted[j];
+                    &&& pp.pull.handle.frame != p.handle.frame
+                    &&& pp.pull.wr_id != p.wr_id
                 },
             forall|a: int, b: int|
                 0 <= a < b < posted.len() ==> {
@@ -6595,6 +7741,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             ),
             r.pending.len() == 0 || r.wait_error.is_some(),
             r.results.len() + r.pending.len() == results.len() + posted.len(),
+            final(self).pending_pulls@ == old(self).pending_pulls@,
+            final(self).pending_pull_frames() == old(self).pending_pull_frames(),
     {
         hide(CacheCore::well_formed);
         hide(CacheCore::all_versions_bound);
@@ -6742,6 +7890,21 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 reveal(peer_core_step_except);
                 reveal(core_transition);
             }
+            assert forall|pi: int, j: int|
+                0 <= pi < self.pending_pulls@.len() && 0 <= j < n implies (
+            #[trigger] self.pending_pulls@[pi]).pull.handle.frame != (
+            #[trigger] all_pulls[j]).handle.frame by {
+                lemma_observed_pull_batch_entry(
+                    all_pulls,
+                    pre_flush,
+                    &self.rdma,
+                    core,
+                    wait_error.is_none(),
+                    j,
+                );
+                assert(self.pending_pulls@[pi] == old(self).pending_pulls@[pi]);
+                assert(all_pulls[j].handle == pre_flush[j].handle);
+            }
         }
         while k < n
             invariant
@@ -6763,6 +7926,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 rdma::read_batch_qp_frame(&self.rdma.qp, &batch_rdma.qp),
                 self.rdma.timeline_id == batch_rdma.timeline_id,
                 self.rdma.peer_node == batch_rdma.peer_node,
+                self.pending_pulls@ == old(self).pending_pulls@,
+                self.pending_pull_frames() == old(self).pending_pull_frames(),
                 peer_core_step(&batch_core, core, self.rdma.timeline_id),
                 peer_foreign_shares_preserved(
                     &batch_core,
@@ -6783,6 +7948,10 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 }),
                 pull_batch_targets_distinct(all_pulls, all_routes),
                 batch.valid_suffix(k as int, self, core),
+                forall|pi: int, j: int|
+                    0 <= pi < self.pending_pulls@.len() && k <= j < n ==> (
+                    #[trigger] self.pending_pulls@[pi]).pull.handle.frame != (
+                    #[trigger] all_pulls[j]).handle.frame,
             decreases n - k,
         {
             let pull = pulls.next().unwrap();
@@ -6865,6 +8034,16 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                             batch.lemma_entry(k as int, j, &prior_session, &before_finish);
                             assert(all_pulls[j].handle.frame != frame);
                             assert(all_routes[j].tag != tag);
+                            assert(before_finish.timelines_spec().issued(
+                                prior_rdma.timeline_id,
+                                all_pulls[j].wr_id,
+                            )) by {
+                                reveal(InFlightRdmaPull::valid);
+                            }
+                            assert(core.timelines_spec().issued(
+                                prior_rdma.timeline_id,
+                                all_pulls[j].wr_id,
+                            ));
                             lemma_pull_valid_after_peer_step(
                                 &prior_rdma,
                                 &self.rdma,
@@ -6892,9 +8071,9 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
 
     pub open(crate) spec fn pull_tier_valid(&self, tier: TierId, target: PullTarget) -> bool {
         match target {
-            PullTarget::Host => self.rdma.effective_host_mr_spec() matches Some(s) && s.tier == tier
-                && s.mr.access().local_write && s.mr.gpu_device_spec().is_none(),
-            PullTarget::GpuGdr => self.rdma.effective_gpu_mr_spec() matches Some(s) && s.tier
+            PullTarget::Host => self.rdma.host_mr_for_tier_spec(tier) matches Some(s) && s.tier
+                == tier && s.mr.access().local_write && s.mr.gpu_device_spec().is_none(),
+            PullTarget::GpuGdr => self.rdma.gpu_mr_for_tier_spec(tier) matches Some(s) && s.tier
                 == tier && s.mr.access().local_write && s.mr.gpu_device_spec() is Some,
         }
     }
@@ -6937,6 +8116,12 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             vb.instance_id() == cluster_version_instance_id(),
             vb.key() == (pull.handle.version.origin_node as NodeId, pull.handle.version.seq),
             vb.value() == pull.copy@.source.bytes,
+            forall|k: int|
+                0 <= k < old(self).pending_pulls@.len() ==> {
+                    let pp = #[trigger] old(self).pending_pulls@[k];
+                    &&& pp.pull.handle.frame != pull.handle.frame
+                    &&& pp.pull.wr_id != pull.wr_id
+                },
         ensures
             final(core).well_formed(),
             final(core).all_versions_bound(),
@@ -6959,16 +8144,16 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).rdma.timeline_id == old(self).rdma.timeline_id,
             final(self).rdma.peer_node == old(self).rdma.peer_node,
             final(self).rdma.qp == old(self).rdma.qp,
-            final(self).rdma.host_mr == old(self).rdma.host_mr,
-            final(self).rdma.gpu_mr == old(self).rdma.gpu_mr,
-            final(self).rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-            final(self).rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+            final(self).rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
             final(self).next_grant_tag == old(self).next_grant_tag,
             final(self).next_request_id == old(self).next_request_id,
             final(self).active_grants == old(self).active_grants,
             final(self).pending_outbound_grants == old(self).pending_outbound_grants,
             final(self).pending_inbound_fetches == old(self).pending_inbound_fetches,
             final(self).pending_inbound_misses == old(self).pending_inbound_misses,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(self).pending_revoke_notices == old(self).pending_revoke_notices,
             final(self).pending_revoke_acks == old(self).pending_revoke_acks,
             final(self).pending_reconnect_barriers == old(self).pending_reconnect_barriers,
@@ -6986,7 +8171,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 proof {
                     reveal(peer_core_step_except);
                     reveal(core_transition);
-                    reveal(FrameTable::preserves_initializing);
+                    reveal(FrameTable::preserves_in_flight);
                 }
                 return Err(e);
             },
@@ -7061,6 +8246,10 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             vb.instance_id() == cluster_version_instance_id(),
             vb.key() == (pull.handle.version.origin_node as NodeId, pull.handle.version.seq),
             vb.value() == pull.copy@.source.bytes,
+            forall|k: int|
+                0 <= k < old(self).pending_pulls@.len() ==> (#[trigger] old(
+                    self,
+                ).pending_pulls@[k]).pull.handle.frame != pull.handle.frame,
         ensures
             final(core).well_formed(),
             final(core).all_versions_bound(),
@@ -7083,16 +8272,16 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).rdma.timeline_id == old(self).rdma.timeline_id,
             final(self).rdma.peer_node == old(self).rdma.peer_node,
             final(self).rdma.qp == old(self).rdma.qp,
-            final(self).rdma.host_mr == old(self).rdma.host_mr,
-            final(self).rdma.gpu_mr == old(self).rdma.gpu_mr,
-            final(self).rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-            final(self).rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+            final(self).rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
             final(self).next_grant_tag == old(self).next_grant_tag,
             final(self).next_request_id == old(self).next_request_id,
             final(self).active_grants == old(self).active_grants,
             final(self).pending_outbound_grants == old(self).pending_outbound_grants,
             final(self).pending_inbound_fetches == old(self).pending_inbound_fetches,
             final(self).pending_inbound_misses == old(self).pending_inbound_misses,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(self).pending_revoke_notices == old(self).pending_revoke_notices,
             final(self).pending_revoke_acks == old(self).pending_revoke_acks,
             final(self).pending_reconnect_barriers == old(self).pending_reconnect_barriers,
@@ -7162,6 +8351,16 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 &before_fin_core,
                 core,
             );
+            Self::lemma_pending_pulls_valid_preserved(
+                &self.rdma,
+                &self.rdma,
+                &self.channel,
+                &self.channel,
+                &before_fin_core,
+                core,
+                self.pending_pulls@,
+                Some(pull_frame),
+            );
             lemma_foreign_shares_identical_leases(&before_fin_core, core, self.rdma.active_leases@);
             lemma_foreign_shares_trans(
                 old(core),
@@ -7205,11 +8404,9 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                         &before_reg.ledger_spec()@,
                         &core.ledger_spec()@,
                     );
-                    lemma_rdma_all_slabs_same_directory(
-                        &self.rdma.host_mr,
-                        &self.rdma.gpu_mr,
-                        self.rdma.shared_host_mr,
-                        self.rdma.shared_gpu_mr,
+                    lemma_rdma_slabs_same_directory(
+                        self.rdma.host_mrs@,
+                        self.rdma.gpu_mrs@,
                         &before_reg,
                         core,
                         self.rdma.window_pool.pd(),
@@ -7232,8 +8429,18 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                         reveal(peer_core_step_except);
                         reveal(core_transition);
                         reveal(FrameTable::same_layout);
-                        reveal(FrameTable::preserves_initializing);
+                        reveal(FrameTable::preserves_in_flight);
                     }
+                    Self::lemma_pending_pulls_valid_preserved(
+                        &self.rdma,
+                        &self.rdma,
+                        &self.channel,
+                        &self.channel,
+                        &before_reg,
+                        core,
+                        self.pending_pulls@,
+                        None,
+                    );
                     lemma_peer_core_step_except_then(
                         old(core),
                         &before_reg,
@@ -7336,6 +8543,15 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 0 <= i < old(self).pending_inbound_grants@.len() ==> (#[trigger] old(
                     self,
                 ).pending_inbound_grants@[i]).valid(old(core), &pre_chan, old(self).rdma.peer_node),
+            pending_pulls_valid_state(
+                old(self).pending_pulls@,
+                old(self).rdma.timeline_id,
+                old(self).rdma.gpu_mrs@,
+                old(self).rdma.pending(),
+                old(self).rdma.completed_pulls,
+                pre_chan.received(),
+                old(core),
+            ),
         ensures
             final(core).well_formed(),
             final(self).well_formed(final(core)),
@@ -7361,10 +8577,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).rdma.peer_node == old(self).rdma.peer_node,
             final(self).rdma.qp == old(self).rdma.qp,
             final(self).rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
-            final(self).rdma.host_mr == old(self).rdma.host_mr,
-            final(self).rdma.gpu_mr == old(self).rdma.gpu_mr,
-            final(self).rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-            final(self).rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
             final(self).channel.same_session(old(self).channel),
             pre_chan.received().submap_of(final(self).channel.received()),
             forall|k: GrantTag| #[trigger]
@@ -7374,6 +8588,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 ) ==> inbound_tag_unbuffered(final(self).pending_inbound_grants@, k),
             final(self).next_grant_tag == old(self).next_grant_tag,
             final(self).next_request_id == old(self).next_request_id,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(self).active_grants@.len() < old(self).active_grants@.len()
                 || final(self).active_grants == old(self).active_grants,
             forall|seq: u64, writer: TransferEvent| #[trigger]
@@ -7389,21 +8604,31 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         proof {
             lemma_peer_core_step_refl(core, self.rdma.timeline_id);
             lemma_foreign_shares_refl(core, self.rdma.active_leases@);
+            lemma_pending_pulls_valid_submap_received(
+                self.pending_pulls@,
+                self.rdma.timeline_id,
+                self.rdma.gpu_mrs@,
+                self.rdma.pending(),
+                self.rdma.completed_pulls,
+                pre_chan.received(),
+                self.channel.received(),
+                core,
+            );
         }
         match frame {
             ReceivedFrame::Notice(rec) => {
                 let Received { user_bytes, .. } = rec;
                 match decode_control_payload(&user_bytes) {
-                    Some(ControlPayload::FetchRequest { request_id, key }) => {
-                        self.pending_inbound_fetches.push((request_id, key));
+                    Some(ControlPayload::FetchRequest { request_id, arena_id, key }) => {
+                        self.pending_inbound_fetches.push((request_id, ArenaId(arena_id), key));
                         Ok((true, false))
                     },
                     Some(ControlPayload::FetchBatch { entries }) => {
                         append_fetch_entries(&mut self.pending_inbound_fetches, entries.as_slice());
                         Ok((true, false))
                     },
-                    Some(ControlPayload::FetchMiss { request_id }) => {
-                        self.pending_inbound_misses.push(request_id);
+                    Some(ControlPayload::FetchMiss { request_id, arena_id }) => {
+                        self.pending_inbound_misses.push((request_id, ArenaId(arena_id)));
                         Ok((true, false))
                     },
                     Some(ControlPayload::RevokeNotice { grant_tag }) => {
@@ -7540,11 +8765,9 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                         assert(core.frames_spec().same_layout(&before_merge.frames_spec())) by {
                             reveal(FrameTable::same_layout);
                         }
-                        lemma_rdma_all_slabs_same_directory(
-                            &self.rdma.host_mr,
-                            &self.rdma.gpu_mr,
-                            self.rdma.shared_host_mr,
-                            self.rdma.shared_gpu_mr,
+                        lemma_rdma_slabs_same_directory(
+                            self.rdma.host_mrs@,
+                            self.rdma.gpu_mrs@,
                             &before_merge,
                             core,
                             self.rdma.window_pool.pd(),
@@ -7566,8 +8789,18 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                         assert(peer_core_step(&before_merge, core, self.rdma.timeline_id)) by {
                             reveal(peer_core_step_except);
                             reveal(core_transition);
-                            reveal(FrameTable::preserves_initializing);
+                            reveal(FrameTable::preserves_in_flight);
                         }
+                        Self::lemma_pending_pulls_valid_preserved(
+                            &self.rdma,
+                            &self.rdma,
+                            &self.channel,
+                            &self.channel,
+                            &before_merge,
+                            core,
+                            self.pending_pulls@,
+                            None,
+                        );
                         lemma_foreign_shares_identical_leases(
                             &before_merge,
                             core,
@@ -7618,10 +8851,9 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).rdma.timeline_id == old(self).rdma.timeline_id,
             final(self).rdma.peer_node == old(self).rdma.peer_node,
             final(self).rdma.qp == old(self).rdma.qp,
-            final(self).rdma.host_mr == old(self).rdma.host_mr,
-            final(self).rdma.gpu_mr == old(self).rdma.gpu_mr,
-            final(self).rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-            final(self).rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+            final(self).rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
             final(self).channel.same_session(old(self).channel),
             old(self).channel.received().submap_of(final(self).channel.received()),
             forall|k: GrantTag| #[trigger]
@@ -7631,6 +8863,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 ) ==> inbound_tag_unbuffered(final(self).pending_inbound_grants@, k),
             final(self).next_grant_tag == old(self).next_grant_tag,
             final(self).next_request_id == old(self).next_request_id,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(self).active_grants@.len() < old(self).active_grants@.len()
                 || final(self).active_grants == old(self).active_grants,
             forall|seq: u64, writer: TransferEvent| #[trigger]
@@ -7644,50 +8877,21 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         hide(replica_valid);
         hide(complete_receipts);
         let ghost step_core = *core;
-        let ghost step_leases = self.rdma.active_leases@;
+        let ghost step_self = *self;
         let ghost step_rdma = self.rdma;
         let cq_n = match self.rdma.pump_cq_all(core, Tracked(instance)) {
             Ok(n) => n,
             Err(e) => {
                 proof {
                     lemma_pump_cq_all_preserves_pull_tracked(&step_rdma, &self.rdma);
+                    Self::lemma_session_wf_after_pump_cq_step(&step_self, &*self, &step_core, core);
                 }
                 return Err(e);
             },
         };
         proof {
-            reveal(rdma_leases_valid);
-            assert forall|i: int| 0 <= i < self.active_grants@.len() implies {
-                let g = #[trigger] self.active_grants@[i];
-                &&& g.grant_tag < self.next_grant_tag
-                &&& g.frame.0 < core.frames_spec().metas_spec().len()
-                &&& self.rdma.lease_index_spec(g.handle) matches Some(idx) && {
-                    let lease = self.rdma.active_leases@[idx];
-                    &&& lease.frame == g.frame
-                    &&& lease.state == RemoteLeaseState::Bound
-                    &&& self.channel.sent().contains_key(g.grant_tag)
-                    &&& self.channel.sent()[g.grant_tag] == (GrantKind::ReadShare {
-                        slot: core.frames_spec().frame(g.frame).slot,
-                        share_id: lease.share@,
-                    })
-                }
-            } by {
-                let g = self.active_grants@[i];
-                let oidx = rdma_lease_index_spec(step_leases, g.handle).unwrap();
-                assert(step_leases[oidx].state == RemoteLeaseState::Bound);
-                assert(!step_leases[oidx].has_active_wr());
-            }
-            assert(core.frames_spec().same_layout(&step_core.frames_spec())) by {
-                reveal(FrameTable::same_layout);
-            }
-            lemma_outbound_grants_preserved(
-                self.pending_outbound_grants@,
-                step_leases,
-                self.rdma.active_leases@,
-                &step_core,
-                core,
-            );
             lemma_pump_cq_all_preserves_pull_tracked(&step_rdma, &self.rdma);
+            Self::lemma_session_wf_after_pump_cq_step(&step_self, &*self, &step_core, core);
         }
         let ghost pre_chan = self.channel;
         let ghost after_cq_core = *core;
@@ -7781,11 +8985,10 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).rdma.peer_node == old(self).rdma.peer_node,
             final(self).rdma.qp == old(self).rdma.qp,
             final(self).rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
-            final(self).rdma.host_mr == old(self).rdma.host_mr,
-            final(self).rdma.gpu_mr == old(self).rdma.gpu_mr,
-            final(self).rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-            final(self).rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
             final(self).channel.same_session(old(self).channel),
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(self).next_grant_tag == old(self).next_grant_tag,
             final(self).next_request_id == old(self).next_request_id,
             final(self).active_grants@.len() < old(self).active_grants@.len()
@@ -7838,16 +9041,16 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).rdma.timeline_id == old(self).rdma.timeline_id,
             final(self).rdma.peer_node == old(self).rdma.peer_node,
             final(self).rdma.qp == old(self).rdma.qp,
-            final(self).rdma.host_mr == old(self).rdma.host_mr,
-            final(self).rdma.gpu_mr == old(self).rdma.gpu_mr,
-            final(self).rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-            final(self).rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+            final(self).rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
             final(self).channel.same_session(old(self).channel),
             final(self).next_grant_tag == old(self).next_grant_tag,
             final(self).next_request_id == old(self).next_request_id,
             final(self).active_grants == old(self).active_grants,
             final(self).pending_outbound_grants == old(self).pending_outbound_grants,
             final(self).pending_inbound_grants == old(self).pending_inbound_grants,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(self).channel == old(self).channel,
             final(self).rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
             final(self).pending_inbound_fetches == old(self).pending_inbound_fetches,
@@ -7869,7 +9072,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         hide(complete_receipts);
         hide(super::protocol::statement_replica_valid);
         let ghost step_core = *core;
-        let ghost step_leases = self.rdma.active_leases@;
+        let ghost step_self = *self;
         let ghost step_rdma = self.rdma;
         proof {
             assert(self.rdma.well_formed(core)) by {
@@ -7878,46 +9081,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         }
         let result = self.rdma.pump_cq_all(core, Tracked(instance));
         proof {
-            assert(self.well_formed(core)) by {
-                reveal(PeerSession::well_formed);
-                assert forall|i: int| 0 <= i < self.active_grants@.len() implies {
-                    let g = #[trigger] self.active_grants@[i];
-                    &&& g.grant_tag < self.next_grant_tag
-                    &&& g.frame.0 < core.frames_spec().metas_spec().len()
-                    &&& self.rdma.lease_index_spec(g.handle) matches Some(idx) && {
-                        let lease = self.rdma.active_leases@[idx];
-                        &&& lease.frame == g.frame
-                        &&& lease.state == RemoteLeaseState::Bound
-                        &&& self.channel.sent().contains_key(g.grant_tag)
-                        &&& self.channel.sent()[g.grant_tag] == (GrantKind::ReadShare {
-                            slot: core.frames_spec().frame(g.frame).slot,
-                            share_id: lease.share@,
-                        })
-                    }
-                } by {
-                    let g = self.active_grants@[i];
-                    let before_idx = step_rdma.lease_index_spec(g.handle).unwrap();
-                    let before_lease = step_leases[before_idx];
-                    assert(before_lease.state == RemoteLeaseState::Bound);
-                    assert(!before_lease.has_active_wr());
-                    assert(self.rdma.lease_index_spec(g.handle) matches Some(idx)
-                        && self.rdma.active_leases@[idx] == before_lease);
-                }
-                assert(core.frames_spec().same_layout(&step_core.frames_spec())) by {
-                    reveal(FrameTable::same_layout);
-                }
-                assert(rdma_leases_disjoint(self.rdma.active_leases@)) by {
-                    reveal(RdmaBackend::well_formed);
-                }
-                lemma_outbound_grants_preserved(
-                    self.pending_outbound_grants@,
-                    step_leases,
-                    self.rdma.active_leases@,
-                    &step_core,
-                    core,
-                );
-            }
             lemma_pump_cq_all_preserves_pull_tracked(&step_rdma, &self.rdma);
+            Self::lemma_session_wf_after_pump_cq_step(&step_self, &*self, &step_core, core);
         }
         result
     }
@@ -7959,11 +9124,10 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).rdma.peer_node == old(self).rdma.peer_node,
             final(self).rdma.qp == old(self).rdma.qp,
             final(self).rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
-            final(self).rdma.host_mr == old(self).rdma.host_mr,
-            final(self).rdma.gpu_mr == old(self).rdma.gpu_mr,
-            final(self).rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-            final(self).rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
             final(self).channel.same_session(old(self).channel),
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(self).next_grant_tag == old(self).next_grant_tag,
             final(self).next_request_id == old(self).next_request_id,
             final(self).active_grants@.len() < old(self).active_grants@.len()
@@ -7986,6 +9150,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 budget <= 64,
                 core.well_formed(),
                 self.well_formed(core),
+                self.pending_pulls@ == old(self).pending_pulls@,
                 self.rdma.qp.ready(),
                 self.rdma.qp.state() is ReadyToSend,
                 instance.id() == core.instance_id(),
@@ -8009,10 +9174,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 self.rdma.peer_node == old(self).rdma.peer_node,
                 self.rdma.qp == old(self).rdma.qp,
                 self.rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
-                self.rdma.host_mr == old(self).rdma.host_mr,
-                self.rdma.gpu_mr == old(self).rdma.gpu_mr,
-                self.rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-                self.rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+                self.rdma.host_mrs == old(self).rdma.host_mrs,
+                self.rdma.gpu_mrs == old(self).rdma.gpu_mrs,
                 self.channel.same_session(old(self).channel),
                 self.next_grant_tag == old(self).next_grant_tag,
                 self.next_request_id == old(self).next_request_id,
@@ -8104,10 +9267,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).rdma.in_flight_ops == old(self).rdma.in_flight_ops,
             final(self).rdma.completed_pulls == old(self).rdma.completed_pulls,
             final(self).rdma.active_leases == old(self).rdma.active_leases,
-            final(self).rdma.host_mr == old(self).rdma.host_mr,
-            final(self).rdma.gpu_mr == old(self).rdma.gpu_mr,
-            final(self).rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-            final(self).rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
             final(self).rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
             final(self).channel == old(self).channel,
             final(self).next_grant_tag == old(self).next_grant_tag,
@@ -8117,6 +9278,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).pending_inbound_fetches == old(self).pending_inbound_fetches,
             final(self).pending_inbound_grants == old(self).pending_inbound_grants,
             final(self).pending_inbound_misses == old(self).pending_inbound_misses,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(self).pending_revoke_notices == old(self).pending_revoke_notices,
             final(self).pending_reconnect_barriers == old(self).pending_reconnect_barriers,
             final(self).reconnect_epoch == old(self).reconnect_epoch,
@@ -8144,16 +9306,15 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 self.rdma.in_flight_ops == old(self).rdma.in_flight_ops,
                 self.rdma.completed_pulls == old(self).rdma.completed_pulls,
                 self.rdma.active_leases == old(self).rdma.active_leases,
-                self.rdma.host_mr == old(self).rdma.host_mr,
-                self.rdma.gpu_mr == old(self).rdma.gpu_mr,
-                self.rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-                self.rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+                self.rdma.host_mrs == old(self).rdma.host_mrs,
+                self.rdma.gpu_mrs == old(self).rdma.gpu_mrs,
                 self.rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
                 self.channel == old(self).channel,
                 self.next_grant_tag == old(self).next_grant_tag,
                 self.next_request_id == old(self).next_request_id,
                 self.active_grants == old(self).active_grants,
                 self.pending_outbound_grants == old(self).pending_outbound_grants,
+                self.pending_pulls@ == old(self).pending_pulls@,
                 self.pending_inbound_fetches == old(self).pending_inbound_fetches,
                 self.pending_inbound_grants == old(self).pending_inbound_grants,
                 self.pending_inbound_misses == old(self).pending_inbound_misses,
@@ -8228,7 +9389,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
     pub(crate) fn replenish_acknowledged_windows(
         &mut self,
         core: &CacheCore,
-        pd: &'a rdma::ProtectionDomain<'a>,
+        pd: &rdma::ProtectionDomain,
         tokens: &mut Vec<Tracked<EventSourceToken>>,
     ) -> (n: usize)
         requires
@@ -8250,10 +9411,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).rdma.in_flight_ops == old(self).rdma.in_flight_ops,
             final(self).rdma.completed_pulls == old(self).rdma.completed_pulls,
             final(self).rdma.active_leases == old(self).rdma.active_leases,
-            final(self).rdma.host_mr == old(self).rdma.host_mr,
-            final(self).rdma.gpu_mr == old(self).rdma.gpu_mr,
-            final(self).rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-            final(self).rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
             final(self).rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
             final(self).channel == old(self).channel,
             final(self).next_grant_tag == old(self).next_grant_tag,
@@ -8263,6 +9422,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).pending_inbound_fetches == old(self).pending_inbound_fetches,
             final(self).pending_inbound_grants == old(self).pending_inbound_grants,
             final(self).pending_inbound_misses == old(self).pending_inbound_misses,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             final(self).pending_revoke_notices == old(self).pending_revoke_notices,
             final(self).pending_reconnect_barriers == old(self).pending_reconnect_barriers,
             final(self).reconnect_epoch == old(self).reconnect_epoch,
@@ -8301,16 +9461,15 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 self.rdma.in_flight_ops == old(self).rdma.in_flight_ops,
                 self.rdma.completed_pulls == old(self).rdma.completed_pulls,
                 self.rdma.active_leases == old(self).rdma.active_leases,
-                self.rdma.host_mr == old(self).rdma.host_mr,
-                self.rdma.gpu_mr == old(self).rdma.gpu_mr,
-                self.rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-                self.rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+                self.rdma.host_mrs == old(self).rdma.host_mrs,
+                self.rdma.gpu_mrs == old(self).rdma.gpu_mrs,
                 self.rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
                 self.channel == old(self).channel,
                 self.next_grant_tag == old(self).next_grant_tag,
                 self.next_request_id == old(self).next_request_id,
                 self.active_grants == old(self).active_grants,
                 self.pending_outbound_grants == old(self).pending_outbound_grants,
+                self.pending_pulls@ == old(self).pending_pulls@,
                 self.pending_inbound_fetches == old(self).pending_inbound_fetches,
                 self.pending_inbound_grants == old(self).pending_inbound_grants,
                 self.pending_inbound_misses == old(self).pending_inbound_misses,
@@ -8417,6 +9576,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).next_request_id == old(self).next_request_id,
             final(self).active_grants == old(self).active_grants,
             final(self).pending_outbound_grants == old(self).pending_outbound_grants,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
     {
         hide(CacheCore::well_formed);
         hide(replica_valid);
@@ -8458,6 +9618,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 self.next_request_id == old(self).next_request_id,
                 self.active_grants == old(self).active_grants,
                 self.pending_outbound_grants == old(self).pending_outbound_grants,
+                self.pending_pulls@ == old(self).pending_pulls@,
             decreases self.pending_revoke_notices@.len(),
         {
             let grant_tag = self.pending_revoke_notices.remove(0);
@@ -8523,11 +9684,9 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                     assert(core.frames_spec().same_layout(&step_core.frames_spec())) by {
                         reveal(FrameTable::same_layout);
                     }
-                    lemma_rdma_all_slabs_same_directory(
-                        &self.rdma.host_mr,
-                        &self.rdma.gpu_mr,
-                        self.rdma.shared_host_mr,
-                        self.rdma.shared_gpu_mr,
+                    lemma_rdma_slabs_same_directory(
+                        self.rdma.host_mrs@,
+                        self.rdma.gpu_mrs@,
                         &step_core,
                         core,
                         self.rdma.window_pool.pd(),
@@ -8549,8 +9708,18 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                     assert(peer_core_step(&step_core, core, self.rdma.timeline_id)) by {
                         reveal(peer_core_step_except);
                         reveal(core_transition);
-                        reveal(FrameTable::preserves_initializing);
+                        reveal(FrameTable::preserves_in_flight);
                     }
+                    Self::lemma_pending_pulls_valid_preserved(
+                        &self.rdma,
+                        &self.rdma,
+                        &self.channel,
+                        &self.channel,
+                        &step_core,
+                        core,
+                        self.pending_pulls@,
+                        None,
+                    );
                     lemma_peer_core_step_trans(old(core), &step_core, core, self.rdma.timeline_id);
                     assert(stmt_closure.subset_of(core.citations())) by {
                         assert forall|e: TransferEvent| #[trigger]
@@ -8624,17 +9793,19 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         Ok(sent_acks)
     }
 
-    pub closed spec fn inbound_fetches(&self) -> Seq<(u64, ObjectKey)> {
+    pub closed spec fn inbound_fetches(&self) -> Seq<(u64, ArenaId, ObjectKey)> {
         self.pending_inbound_fetches@
     }
 
     /// Drain received fetch requests so the caller can decide when to serve them.
-    pub fn take_inbound_fetches(&mut self, core: &CacheCore) -> (r: Vec<(u64, ObjectKey)>)
+    pub fn take_inbound_fetches(&mut self, core: &CacheCore) -> (r: Vec<(u64, ArenaId, ObjectKey)>)
         requires
             old(self).well_formed(core),
         ensures
             final(self).well_formed(core),
             final(self).rdma_spec() == old(self).rdma_spec(),
+            final(self).pending_pulls_spec()@ == old(self).pending_pulls_spec()@,
+            final(self).pending_pull_frames() == old(self).pending_pull_frames(),
             r@ == old(self).inbound_fetches(),
             final(self).inbound_fetches().len() == 0,
     {
@@ -8655,11 +9826,12 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         free.min(cq_avail)
     }
 
-    /// Reply to a fetch with an explicit miss.
+    /// Reply to a fetch with an explicit miss for `arena`.
     pub fn reject_fetch_request(
         &mut self,
         core: &CacheCore,
         request_id: u64,
+        arena: ArenaId,
         Tracked(instance): Tracked<&TransferInstance>,
     ) -> (r: Result<(), CoreError>)
         requires
@@ -8671,6 +9843,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).rdma_spec() == old(self).rdma_spec(),
             final(self).channel_spec().same_session(old(self).channel_spec()),
             final(self).pending_inbound_fetches_spec() == old(self).pending_inbound_fetches_spec(),
+            final(self).pending_pulls_spec()@ == old(self).pending_pulls_spec()@,
             final(self).channel_spec().sent() == old(self).channel_spec().sent(),
             final(self).channel_spec().received() == old(self).channel_spec().received(),
             final(self).next_grant_tag_spec() == old(self).next_grant_tag_spec(),
@@ -8679,7 +9852,11 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).pending_outbound_grants_spec() == old(self).pending_outbound_grants_spec(),
             final(self).pending_inbound_grants_spec() == old(self).pending_inbound_grants_spec(),
     {
-        match self.send_control(core, ControlPayload::FetchMiss { request_id }, Tracked(instance)) {
+        match self.send_control(
+            core,
+            ControlPayload::FetchMiss { request_id, arena_id: arena.0 },
+            Tracked(instance),
+        ) {
             Ok(()) => Ok(()),
             Err(_) => Err(rdma_error(rdma::RdmaError(-1))),
         }
@@ -8739,14 +9916,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).rdma_spec().window_pool_spec().pd() == old(
                 self,
             ).rdma_spec().window_pool_spec().pd(),
-            final(self).rdma_spec().host_mr_spec() == old(self).rdma_spec().host_mr_spec(),
-            final(self).rdma_spec().gpu_mr_spec() == old(self).rdma_spec().gpu_mr_spec(),
-            final(self).rdma_spec().shared_host_mr_spec() == old(
-                self,
-            ).rdma_spec().shared_host_mr_spec(),
-            final(self).rdma_spec().shared_gpu_mr_spec() == old(
-                self,
-            ).rdma_spec().shared_gpu_mr_spec(),
+            final(self).rdma_spec().host_mrs_spec() == old(self).rdma_spec().host_mrs_spec(),
+            final(self).rdma_spec().gpu_mrs_spec() == old(self).rdma_spec().gpu_mrs_spec(),
             final(self).rdma_spec().pending() == old(self).rdma_spec().pending(),
             final(self).rdma_spec().completed_pulls_spec() == old(
                 self,
@@ -8757,6 +9928,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).active_grants_spec() == old(self).active_grants_spec(),
             final(self).pending_inbound_grants_spec() == old(self).pending_inbound_grants_spec(),
             final(self).pending_inbound_fetches_spec() == old(self).pending_inbound_fetches_spec(),
+            final(self).pending_pulls_spec()@ == old(self).pending_pulls_spec()@,
             match r {
                 Err(_) => final(self).pending_outbound_grants_spec() == old(
                     self,
@@ -8847,10 +10019,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                     < final(self).rdma.next_control_wr_id)
             },
             final(self).rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
-            final(self).rdma.host_mr == old(self).rdma.host_mr,
-            final(self).rdma.gpu_mr == old(self).rdma.gpu_mr,
-            final(self).rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-            final(self).rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
             final(self).rdma.pending() == old(self).rdma.pending(),
             final(self).rdma.completed_pulls == old(self).rdma.completed_pulls,
             final(self).channel == old(self).channel,
@@ -8859,6 +10029,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).active_grants == old(self).active_grants,
             final(self).pending_inbound_grants == old(self).pending_inbound_grants,
             final(self).pending_inbound_fetches == old(self).pending_inbound_fetches,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             match r {
                 Err(_) => final(self).pending_outbound_grants == old(self).pending_outbound_grants,
                 Ok(()) => {
@@ -8917,10 +10088,11 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             lemma_core_wf_facts(core);
             lemma_published_frame_replica_valid(core, frame);
             lemma_published_frame_slot_valid(core, frame);
-            lemma_initializing_frame_slot_valid(core, frame);
+            lemma_in_flight_frame_slot_valid(core, frame);
             lemma_citations_closure(core);
         }
         let (_, frame_tier) = core.frame_binding(frame).unwrap();
+        let arena = core.catalog().tier_slot(frame_tier).0;
         let frame_size = core.registered_tier_frame_size(frame_tier) as u64;
         let ghost cert = core.frames_spec().published(frame).unwrap().2;
         let ghost bind_sub = core.ledger_spec()@.submitted;
@@ -8933,6 +10105,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         }
         let grant = PendingOutboundGrant {
             request_id,
+            arena,
             key,
             frame,
             version,
@@ -8956,18 +10129,18 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         Ok(())
     }
 
-    /// Admit the batch on this peer's PD and ring one doorbell for its binds.
-    /// Rejected entries get a miss. CQ processing sends grants and cleans up
-    /// failed binds using the usual lease state machine.
-    #[verifier::rlimit(80)]
-    pub fn grant_fetch_batch(
+    /// Admit the batch on this peer's PD, validate `arena_id`, and ring one
+    /// doorbell for its binds without implicitly transmitting `FetchMiss`.
+    /// Callers receive explicit per-item outcomes (`Granted | Miss | Busy`).
+    #[verifier::rlimit(100)]
+    pub fn grant_fetch_batch_explicit(
         &mut self,
         core: &mut CacheCore,
         serve_tier: TierId,
-        entries: &[(u64, ObjectKey)],
+        entries: &[(u64, ArenaId, ObjectKey)],
         Tracked(shares): Tracked<&mut ShareSource>,
         Tracked(instance): Tracked<&TransferInstance>,
-    ) -> (r: Result<usize, CoreError>)
+    ) -> (r: Result<Vec<FetchGrantOutcome>, CoreError>)
         requires
             old(core).well_formed(),
             old(core).all_versions_bound(),
@@ -8997,24 +10170,36 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(shares).well_formed(),
             final(shares).id() == old(shares).id(),
             final(shares).node() == old(shares).node(),
-            r matches Ok(n) ==> n <= entries.len(),
+            final(self).pending_pulls_spec()@ == old(self).pending_pulls_spec()@,
+            final(self).pending_pull_frames() == old(self).pending_pull_frames(),
+            r matches Ok(v) ==> v@.len() == entries@.len(),
     {
         hide(CacheCore::well_formed);
         hide(replica_valid);
         hide(complete_receipts);
         let mut binds: Vec<PreparedLeaseBind> = Vec::new();
+        let mut staged_indices: Vec<usize> = Vec::new();
+        let mut outcomes: Vec<FetchGrantOutcome> = Vec::new();
         let mut i = 0;
-        let mut reply_error = None;
         proof {
             lemma_peer_core_step_refl(core, self.rdma.timeline_id);
             lemma_foreign_shares_refl(core, self.rdma.active_leases@);
         }
-        if entries.is_empty() || entries.len() > super::protocol::MAX_FETCH_BATCH {
+        if entries.is_empty() || entries.len() > super::protocol::MAX_FETCH_BATCH
+            || serve_tier.as_index() >= core.tier_count() {
             return Err(CoreError::InvalidArgument);
         }
+        proof {
+            lemma_core_wf_facts(core);
+        }
+        let serve_arena = core.catalog().tier_slot(serve_tier).0;
         while i < entries.len()
             invariant
-                binds.len() <= i <= entries.len(),
+                binds.len() == staged_indices.len() <= i <= entries.len(),
+                outcomes.len() == i,
+                self.pending_pulls@ == old(self).pending_pulls@,
+                serve_tier.valid(core.tiers_spec().len()),
+                forall|k: int| 0 <= k < staged_indices.len() ==> (#[trigger] staged_indices[k]) < i,
                 self.well_formed(core),
                 core.well_formed(),
                 core.all_versions_bound(),
@@ -9047,13 +10232,15 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                     #[trigger] binds[k]).bind.id(),
             decreases entries.len() - i,
         {
-            let (request_id, key) = entries[i];
-            let chosen = Self::lookup_serve_frame(core, key, serve_tier, None);
+            let (request_id, arena, key) = entries[i];
             let mut staged = None;
-            if let Some((frame, _)) = chosen {
+            let mut is_miss = false;
+            if arena != serve_arena {
+                is_miss = true;
+            } else if let Some((frame, _)) = Self::lookup_serve_frame(core, key, serve_tier, None) {
                 let ghost before = *core;
                 let ghost before_rdma = self.rdma;
-                let _ = self.grant_fetch_from_frame_with(
+                let res = self.grant_fetch_from_frame_with(
                     core,
                     request_id,
                     key,
@@ -9063,6 +10250,9 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                     true,
                     &mut staged,
                 );
+                if matches!(res, Err(CoreError::StaleReplica)) {
+                    is_miss = true;
+                }
                 proof {
                     lemma_peer_core_step_trans(old(core), &before, core, self.rdma.timeline_id);
                     lemma_foreign_shares_trans(
@@ -9082,20 +10272,37 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                         binds[j].lemma_preserved(&before_rdma, &self.rdma, &before, core);
                     }
                 }
+            } else {
+                is_miss = true;
             }
             if let Some(bind) = staged {
                 binds.push(bind);
-            } else if let Err(e) = self.reject_fetch_request(core, request_id, Tracked(instance)) {
-                reply_error = Some(e);
+                staged_indices.push(i);
+                outcomes.push(FetchGrantOutcome::Granted);
+            } else if is_miss {
+                outcomes.push(FetchGrantOutcome::Miss);
+            } else {
+                outcomes.push(FetchGrantOutcome::Busy);
             }
             i += 1;
         }
         let (posted, _) = self.rdma.post_prepared_lease_binds(core, binds);
-        if let Some(e) = reply_error {
-            Err(e)
-        } else {
-            Ok(posted)
+        let mut k = posted;
+        while k < staged_indices.len()
+            invariant
+                posted <= k <= staged_indices.len(),
+                outcomes.len() == entries.len(),
+                self.pending_pulls@ == old(self).pending_pulls@,
+                forall|m: int|
+                    0 <= m < staged_indices.len() ==> (#[trigger] staged_indices[m])
+                        < entries.len(),
+            decreases staged_indices.len() - k,
+        {
+            let entry_idx = staged_indices[k];
+            outcomes.set(entry_idx, FetchGrantOutcome::Busy);
+            k += 1;
         }
+        Ok(outcomes)
     }
 
     /// Apply the built-in tier lookup policy used by the legacy duplex APIs.
@@ -9147,10 +10354,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).rdma.peer_node == old(self).rdma.peer_node,
             final(self).rdma.qp == old(self).rdma.qp,
             final(self).rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
-            final(self).rdma.host_mr == old(self).rdma.host_mr,
-            final(self).rdma.gpu_mr == old(self).rdma.gpu_mr,
-            final(self).rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-            final(self).rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
             final(self).rdma.pending() == old(self).rdma.pending(),
             final(self).rdma.completed_pulls == old(self).rdma.completed_pulls,
             final(self).channel.same_session(old(self).channel),
@@ -9159,6 +10364,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).next_request_id == old(self).next_request_id,
             final(self).active_grants == old(self).active_grants,
             final(self).pending_inbound_grants == old(self).pending_inbound_grants,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             forall|seq: u64, writer: TransferEvent| #[trigger]
                 pull_tracked_or_done(&old(self).rdma, seq, writer) ==> pull_tracked_or_done(
                     &final(self).rdma,
@@ -9204,10 +10410,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 self.rdma.peer_node == old(self).rdma.peer_node,
                 self.rdma.qp == old(self).rdma.qp,
                 self.rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
-                self.rdma.host_mr == old(self).rdma.host_mr,
-                self.rdma.gpu_mr == old(self).rdma.gpu_mr,
-                self.rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-                self.rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+                self.rdma.host_mrs == old(self).rdma.host_mrs,
+                self.rdma.gpu_mrs == old(self).rdma.gpu_mrs,
                 self.rdma.pending() == old(self).rdma.pending(),
                 self.rdma.completed_pulls == old(self).rdma.completed_pulls,
                 self.channel.same_session(old(self).channel),
@@ -9216,42 +10420,66 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 self.next_request_id == old(self).next_request_id,
                 self.active_grants == old(self).active_grants,
                 self.pending_inbound_grants == old(self).pending_inbound_grants,
+                self.pending_pulls@ == old(self).pending_pulls@,
             decreases self.pending_inbound_fetches@.len(),
         {
-            let (request_id, key) = self.pending_inbound_fetches.remove(0);
+            let (request_id, arena, key) = self.pending_inbound_fetches.remove(0);
             let grant_err = if let Some((frame, _)) = Self::lookup_serve_frame(
                 core,
                 key,
                 primary_tier,
                 fallback_tier,
             ) {
-                let ghost before = *core;
-                let ghost before_leases = self.rdma.active_leases@;
-                let result = self.grant_fetch_from_frame(
-                    core,
-                    request_id,
-                    key,
-                    frame,
-                    Tracked(shares),
-                    Tracked(instance),
-                );
                 proof {
-                    lemma_peer_core_step_trans(old(core), &before, core, self.rdma.timeline_id);
-                    lemma_foreign_shares_trans(
-                        old(core),
-                        &before,
-                        core,
-                        old(self).rdma.active_leases@,
-                        before_leases,
-                        self.rdma.active_leases@,
-                    );
+                    lemma_core_wf_facts(core);
+                    reveal(FrameTable::shape);
                 }
-                result.is_err()
+                if let Some((_, frame_tier)) = core.frame_binding(frame) {
+                    proof {
+                        assert(core.frames_spec().valid_frame(frame, core.kernel_view())) by {
+                            reveal(CacheCore::well_formed);
+                        }
+                        assert(frame_tier.valid(core.catalog_spec().num_tiers()));
+                    }
+                    if core.catalog().tier_slot(frame_tier).0.0 != arena.0 {
+                        true
+                    } else {
+                        let ghost before = *core;
+                        let ghost before_leases = self.rdma.active_leases@;
+                        let result = self.grant_fetch_from_frame(
+                            core,
+                            request_id,
+                            key,
+                            frame,
+                            Tracked(shares),
+                            Tracked(instance),
+                        );
+                        proof {
+                            lemma_peer_core_step_trans(
+                                old(core),
+                                &before,
+                                core,
+                                self.rdma.timeline_id,
+                            );
+                            lemma_foreign_shares_trans(
+                                old(core),
+                                &before,
+                                core,
+                                old(self).rdma.active_leases@,
+                                before_leases,
+                                self.rdma.active_leases@,
+                            );
+                        }
+                        result.is_err()
+                    }
+                } else {
+                    true
+                }
             } else {
                 true
             };
             if grant_err {
-                let _ = self.reject_fetch_request(core, request_id, Tracked(instance));
+                let _ = self.reject_fetch_request(core, request_id, arena, Tracked(instance));
             }
         }
         proof {
@@ -9293,6 +10521,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             after.next_grant_tag == before.next_grant_tag,
             after.active_grants == before.active_grants,
             after.pending_inbound_grants == before.pending_inbound_grants,
+            after.pending_pulls@ == before.pending_pulls@,
         ensures
             after.well_formed(core),
             after.rdma.well_formed(core),
@@ -9406,6 +10635,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         hidx: int,
     )
         requires
+            before_core.well_formed(),
+            after_core.well_formed(),
             before.well_formed(before_core),
             after.rdma.well_formed(after_core),
             after_core.node_id_spec() == before_core.node_id_spec(),
@@ -9422,6 +10653,16 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             after.active_grants == before.active_grants,
             after.pending_outbound_grants == before.pending_outbound_grants,
             after.pending_inbound_grants == before.pending_inbound_grants,
+            after.pending_pulls@ == before.pending_pulls@,
+            after.rdma.timeline_id == before.rdma.timeline_id,
+            after.rdma.gpu_mrs == before.rdma.gpu_mrs,
+            after.rdma.pending() == before.rdma.pending(),
+            after.rdma.completed_pulls == before.rdma.completed_pulls,
+            after_core.tiers_spec() == before_core.tiers_spec(),
+            after_core.timelines_spec().count_spec() == before_core.timelines_spec().count_spec(),
+            after_core.timelines_spec().events_spec() == before_core.timelines_spec().events_spec(),
+            after_core.timelines_spec().next_seq_spec()
+                == before_core.timelines_spec().next_seq_spec(),
             0 <= hidx < before.rdma.active_leases@.len(),
             before.rdma.lease_index_spec(handle) == Some(hidx),
             after.rdma.active_leases@.len() == before.rdma.active_leases@.len(),
@@ -9514,6 +10755,19 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             assert(after.pending_inbound_grants@[k] == g);
             assert(g.valid(before_core, &before.channel, before.rdma.peer_node));
         }
+        if *after_core == *before_core {
+            lemma_peer_core_step_refl(before_core, before.rdma.timeline_id);
+        }
+        Self::lemma_pending_pulls_valid_preserved(
+            &before.rdma,
+            &after.rdma,
+            &before.channel,
+            &after.channel,
+            before_core,
+            after_core,
+            after.pending_pulls@,
+            None,
+        );
     }
 
     proof fn lemma_session_wf_same_active_and_queues(before: &Self, after: &Self, core: &CacheCore)
@@ -9525,6 +10779,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             after.active_grants == before.active_grants,
             after.pending_outbound_grants == before.pending_outbound_grants,
             after.pending_inbound_grants == before.pending_inbound_grants,
+            after.pending_pulls@ == before.pending_pulls@,
         ensures
             after.well_formed(core),
     {
@@ -9547,6 +10802,17 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             after.active_grants == before.active_grants,
             after.pending_outbound_grants == before.pending_outbound_grants,
             after.pending_inbound_grants == before.pending_inbound_grants,
+            after.pending_pulls@ == before.pending_pulls@,
+            after.rdma.timeline_id == before.rdma.timeline_id,
+            after.rdma.gpu_mrs == before.rdma.gpu_mrs,
+            (after.rdma.pending() == before.rdma.pending() && after.rdma.completed_pulls
+                == before.rdma.completed_pulls) || forall|i: int|
+                0 <= i < before.pending_pulls@.len() && (
+                #[trigger] before.pending_pulls@[i]).status is None ==> pull_tracked_or_done(
+                    &after.rdma,
+                    before.pending_pulls@[i].pull.wr_id,
+                    before.pending_pulls@[i].pull.writer@,
+                ),
         ensures
             after.well_formed(core),
     {
@@ -9562,6 +10828,13 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             let p = before.pending_outbound_grants@[k];
             assert(after.pending_outbound_grants@[k] == p);
             assert(p.valid(&before.rdma, core));
+        }
+        reveal(pending_pulls_valid_state);
+        assert forall|k: int| 0 <= k < after.pending_pulls@.len() implies (
+        #[trigger] after.pending_pulls@[k]).valid(&after.rdma, &after.channel, core) by {
+            let p = before.pending_pulls@[k];
+            assert(after.pending_pulls@[k] == p);
+            assert(p.valid(&before.rdma, &before.channel, core));
         }
     }
 
@@ -9697,7 +10970,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         hide(PeerSession::session_queues_valid);
         reveal(PeerSession::well_formed);
         lemma_core_wf_facts(core);
-        lemma_initializing_frame_slot_valid(core, frame);
+        lemma_in_flight_frame_slot_valid(core, frame);
         lemma_citations_closure(core);
         assert(core.frames_spec().bindings_spec()[frame.0 as int].1 == core.frames_spec().frame(
             frame,
@@ -9772,6 +11045,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             ),
             after.pending_outbound_grants == before.pending_outbound_grants,
             after.pending_inbound_grants == before.pending_inbound_grants,
+            after.pending_pulls@ == before.pending_pulls@,
             frame.0 < core.frames_spec().metas_spec().len(),
             0 <= hidx < before.rdma.active_leases@.len(),
             before.rdma.lease_index_spec(handle) == Some(hidx),
@@ -9859,6 +11133,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             after.active_grants == before.active_grants,
             after.pending_outbound_grants == before.pending_outbound_grants,
             after.pending_inbound_grants == before.pending_inbound_grants,
+            after.pending_pulls@ == before.pending_pulls@,
         ensures
             after.well_formed(core),
     {
@@ -9935,11 +11210,14 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             after.next_grant_tag == before.next_grant_tag,
             after.active_grants == before.active_grants,
             after.pending_inbound_grants == before.pending_inbound_grants,
+            after.pending_pulls@ == before.pending_pulls@,
             after.pending_outbound_grants@ == before.pending_outbound_grants@.push(*item),
             forall|k: int|
                 0 <= k < before.pending_outbound_grants@.len() ==> (
                 #[trigger] before.pending_outbound_grants@[k]).handle != item.handle,
             item.frame.0 < core.frames_spec().metas_spec().len(),
+            core.catalog_spec().tier_arena_spec(core.frames_spec().frame(item.frame).tier)
+                == item.arena,
             item.frame_size == core.frames_spec().tier_frame_size(
                 core.frames_spec().frame(item.frame).tier,
             ) as u64,
@@ -10130,6 +11408,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             ).drop_last(),
             after.pending_outbound_grants == before.pending_outbound_grants,
             after.pending_inbound_grants == before.pending_inbound_grants,
+            after.pending_pulls@ == before.pending_pulls@,
         ensures
             after.well_formed(core),
             after.rdma.well_formed(core),
@@ -10280,11 +11559,9 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         assert(after_core.frames_spec().same_layout(&before_core.frames_spec())) by {
             reveal(FrameTable::same_layout);
         };
-        lemma_rdma_all_slabs_same_directory(
-            &self.rdma.host_mr,
-            &self.rdma.gpu_mr,
-            self.rdma.shared_host_mr,
-            self.rdma.shared_gpu_mr,
+        lemma_rdma_slabs_same_directory(
+            self.rdma.host_mrs@,
+            self.rdma.gpu_mrs@,
             before_core,
             after_core,
             self.rdma.window_pool.pd(),
@@ -10322,8 +11599,18 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         assert(peer_core_step(before_core, after_core, self.rdma.timeline_id)) by {
             reveal(peer_core_step_except);
             reveal(core_transition);
-            reveal(FrameTable::preserves_initializing);
+            reveal(FrameTable::preserves_in_flight);
         };
+        Self::lemma_pending_pulls_valid_preserved(
+            &self.rdma,
+            &self.rdma,
+            &self.channel,
+            &self.channel,
+            before_core,
+            after_core,
+            self.pending_pulls@,
+            None,
+        );
         assert(stmt_closure.subset_of(after_core.citations())) by {
             assert forall|e: TransferEvent| #[trigger]
                 stmt_closure.contains(e) implies after_core.citations().contains(e) by {
@@ -10363,6 +11650,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             ).drop_last(),
             after.pending_outbound_grants == before.pending_outbound_grants,
             after.pending_inbound_grants == before.pending_inbound_grants,
+            after.pending_pulls@ == before.pending_pulls@,
         ensures
             after.well_formed(core),
             after.rdma.well_formed(core),
@@ -10431,12 +11719,15 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         after_core: &CacheCore,
     )
         requires
+            before_core.well_formed(),
+            after_core.well_formed(),
             before.well_formed(before_core),
             after.rdma.well_formed(after_core),
             after_core.node_id_spec() == before_core.node_id_spec(),
             after_core.instance_id() == before_core.instance_id(),
             after_core.frames_spec() == before_core.frames_spec(),
             after_core.ledger_spec()@.submitted == before_core.ledger_spec()@.submitted,
+            after_core.ledger_spec()@.revoked == before_core.ledger_spec()@.revoked,
             init_core.ledger_spec()@.knows.set().subset_of(before_core.ledger_spec()@.knows.set()),
             before_core.ledger_spec()@.knows.set().subset_of(after_core.ledger_spec()@.knows.set()),
             init_core.ledger_spec()@.succeeded.dom().subset_of(
@@ -10445,12 +11736,27 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             before_core.ledger_spec()@.succeeded.dom().subset_of(
                 after_core.ledger_spec()@.succeeded.dom(),
             ),
+            peer_core_step(before_core, after_core, before.rdma.timeline_id),
             after.rdma.peer_node == before.rdma.peer_node,
             after.channel == before.channel,
             after.next_grant_tag == before.next_grant_tag,
             after.active_grants == before.active_grants,
             after.pending_outbound_grants == before.pending_outbound_grants,
             after.pending_inbound_grants == before.pending_inbound_grants,
+            after.pending_pulls@ == before.pending_pulls@,
+            after.rdma.timeline_id == before.rdma.timeline_id,
+            after.rdma.gpu_mrs == before.rdma.gpu_mrs,
+            forall|seq: u64, writer: TransferEvent| #[trigger]
+                pull_tracked_or_done(&before.rdma, seq, writer) ==> pull_tracked_or_done(
+                    &after.rdma,
+                    seq,
+                    writer,
+                ),
+            after_core.tiers_spec() == before_core.tiers_spec(),
+            after_core.timelines_spec().count_spec() == before_core.timelines_spec().count_spec(),
+            after_core.timelines_spec().events_spec() == before_core.timelines_spec().events_spec(),
+            after_core.timelines_spec().next_seq_spec()
+                == before_core.timelines_spec().next_seq_spec(),
             forall|h: RemoteLeaseHandle| #[trigger]
                 before.rdma.lease_index_spec(h) is Some && !(
                 before.rdma.active_leases@[before.rdma.lease_index_spec(h)->Some_0]).has_active_wr()
@@ -10567,6 +11873,16 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 before.rdma.peer_node,
             ));
         }
+        Self::lemma_pending_pulls_valid_preserved(
+            &before.rdma,
+            &after.rdma,
+            &before.channel,
+            &after.channel,
+            before_core,
+            after_core,
+            after.pending_pulls@,
+            None,
+        );
     }
 
     proof fn lemma_session_wf_after_outbound_lease_remove(
@@ -10577,6 +11893,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         handle: RemoteLeaseHandle,
     )
         requires
+            before_core.well_formed(),
+            after_core.well_formed(),
             before.well_formed(before_core),
             after.rdma.well_formed(after_core),
             after_core.node_id_spec() == before_core.node_id_spec(),
@@ -10586,19 +11904,23 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 before_core,
                 after_core,
                 before.rdma.timeline_id,
-            ) || (before_core.ledger_spec()@.submitted.map().submap_of(
-                after_core.ledger_spec()@.submitted.map(),
-            ) && before_core.ledger_spec()@.knows.set().subset_of(
-                after_core.ledger_spec()@.knows.set(),
-            ) && before_core.ledger_spec()@.succeeded.dom().subset_of(
-                after_core.ledger_spec()@.succeeded.dom(),
-            )),
+            ),
             after.rdma.peer_node == before.rdma.peer_node,
             after.channel == before.channel,
             after.next_grant_tag == before.next_grant_tag,
             after.active_grants == before.active_grants,
             after.pending_outbound_grants == before.pending_outbound_grants,
             after.pending_inbound_grants == before.pending_inbound_grants,
+            after.pending_pulls@ == before.pending_pulls@,
+            after.rdma.timeline_id == before.rdma.timeline_id,
+            after.rdma.gpu_mrs == before.rdma.gpu_mrs,
+            after.rdma.pending() == before.rdma.pending(),
+            after.rdma.completed_pulls == before.rdma.completed_pulls,
+            after_core.tiers_spec() == before_core.tiers_spec(),
+            after_core.timelines_spec().count_spec() == before_core.timelines_spec().count_spec(),
+            after_core.timelines_spec().events_spec() == before_core.timelines_spec().events_spec(),
+            after_core.timelines_spec().next_seq_spec()
+                == before_core.timelines_spec().next_seq_spec(),
             rdma_leases_preserved_except(
                 before.rdma.active_leases@,
                 after.rdma.active_leases@,
@@ -10680,6 +12002,19 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             assert(after.pending_inbound_grants@[k] == g);
             assert(g.valid(before_core, &before.channel, before.rdma.peer_node));
         }
+        if *after_core == *before_core {
+            lemma_peer_core_step_refl(before_core, before.rdma.timeline_id);
+        }
+        Self::lemma_pending_pulls_valid_preserved(
+            &before.rdma,
+            &after.rdma,
+            &before.channel,
+            &after.channel,
+            before_core,
+            after_core,
+            after.pending_pulls@,
+            None,
+        );
     }
 
     /// Donor helper: advance any `pending_outbound_grants` whose MW bind CQE
@@ -10722,13 +12057,13 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).rdma.timeline_id == old(self).rdma.timeline_id,
             final(self).rdma.peer_node == old(self).rdma.peer_node,
             final(self).rdma.qp == old(self).rdma.qp,
-            final(self).rdma.host_mr == old(self).rdma.host_mr,
-            final(self).rdma.gpu_mr == old(self).rdma.gpu_mr,
-            final(self).rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-            final(self).rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+            final(self).rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
             final(self).channel.same_session(old(self).channel),
             final(self).channel.received() == old(self).channel.received(),
             final(self).pending_inbound_grants == old(self).pending_inbound_grants,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             forall|seq: u64, writer: TransferEvent| #[trigger]
                 pull_tracked_or_done(&old(self).rdma, seq, writer) ==> pull_tracked_or_done(
                     &final(self).rdma,
@@ -10780,13 +12115,13 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 self.rdma.timeline_id == old(self).rdma.timeline_id,
                 self.rdma.peer_node == old(self).rdma.peer_node,
                 self.rdma.qp == old(self).rdma.qp,
-                self.rdma.host_mr == old(self).rdma.host_mr,
-                self.rdma.gpu_mr == old(self).rdma.gpu_mr,
-                self.rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-                self.rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+                self.rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
+                self.rdma.host_mrs == old(self).rdma.host_mrs,
+                self.rdma.gpu_mrs == old(self).rdma.gpu_mrs,
                 self.channel.same_session(old(self).channel),
                 self.channel.received() == old(self).channel.received(),
                 self.pending_inbound_grants == old(self).pending_inbound_grants,
+                self.pending_pulls@ == old(self).pending_pulls@,
                 forall|seq: u64, writer: TransferEvent| #[trigger]
                     pull_tracked_or_done(&old(self).rdma, seq, writer) ==> pull_tracked_or_done(
                         &self.rdma,
@@ -11033,7 +12368,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                             },
                         }
                         if p.send_on_ready {
-                            self.pending_inbound_fetches.push((p.request_id, p.key));
+                            self.pending_inbound_fetches.push((p.request_id, p.arena, p.key));
                             proof {
                                 assert(self.well_formed(core)) by {
                                     reveal(PeerSession::well_formed);
@@ -11077,6 +12412,13 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                                 vstd::iset::group_iset_lemmas,
                             };
 
+                            assert(peer_core_step(&pre_fail_core, core, self.rdma.timeline_id)) by {
+                                reveal(peer_core_step_except);
+                                reveal(core_transition);
+                                reveal(FrameTable::same_directory);
+                                reveal(FrameTable::same_layout);
+                                reveal(FrameTable::preserves_in_flight);
+                            }
                             Self::lemma_session_wf_after_outbound_lease_remove(
                                 &pre_fail_self,
                                 self,
@@ -11084,13 +12426,6 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                                 core,
                                 p.handle,
                             );
-                            assert(peer_core_step(&pre_fail_core, core, self.rdma.timeline_id)) by {
-                                reveal(peer_core_step_except);
-                                reveal(core_transition);
-                                reveal(FrameTable::same_directory);
-                                reveal(FrameTable::same_layout);
-                                reveal(FrameTable::preserves_initializing);
-                            }
                             lemma_peer_core_step_trans(
                                 old(core),
                                 &pre_fail_core,
@@ -11114,7 +12449,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                         }
                     }
                     if p.send_on_ready {
-                        self.pending_inbound_fetches.push((p.request_id, p.key));
+                        self.pending_inbound_fetches.push((p.request_id, p.arena, p.key));
                         proof {
                             assert(self.well_formed(core)) by {
                                 reveal(PeerSession::well_formed);
@@ -11173,11 +12508,10 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).rdma.peer_node == old(self).rdma.peer_node,
             final(self).rdma.qp == old(self).rdma.qp,
             final(self).rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
-            final(self).rdma.host_mr == old(self).rdma.host_mr,
-            final(self).rdma.gpu_mr == old(self).rdma.gpu_mr,
-            final(self).rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-            final(self).rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
             final(self).channel.same_session(old(self).channel),
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             forall|seq: u64, writer: TransferEvent| #[trigger]
                 pull_tracked_or_done(&old(self).rdma, seq, writer) ==> pull_tracked_or_done(
                     &final(self).rdma,
@@ -11221,7 +12555,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
     pub(crate) fn pump_outbound_nonblocking(
         &mut self,
         core: &mut CacheCore,
-        pd: Option<&'a rdma::ProtectionDomain<'a>>,
+        pd: Option<&rdma::ProtectionDomain>,
         tokens: &mut Vec<Tracked<EventSourceToken>>,
         Tracked(instance): Tracked<&TransferInstance>,
     ) -> (r: Result<PeerProgress, CoreError>)
@@ -11265,11 +12599,10 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).rdma.peer_node == old(self).rdma.peer_node,
             final(self).rdma.qp == old(self).rdma.qp,
             final(self).rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
-            final(self).rdma.host_mr == old(self).rdma.host_mr,
-            final(self).rdma.gpu_mr == old(self).rdma.gpu_mr,
-            final(self).rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-            final(self).rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
             final(self).channel.same_session(old(self).channel),
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             forall|k: int|
                 0 <= k < final(tokens)@.len() ==> (#[trigger] final(tokens)@[k])@.well_formed()
                     && final(tokens)@[k]@.source().is_rdma_qp() && final(tokens)@[k]@.node() == old(
@@ -11335,7 +12668,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
     pub(crate) fn pump_nonblocking(
         &mut self,
         core: &mut CacheCore,
-        pd: Option<&'a rdma::ProtectionDomain<'a>>,
+        pd: Option<&rdma::ProtectionDomain>,
         tokens: &mut Vec<Tracked<EventSourceToken>>,
         Tracked(instance): Tracked<&TransferInstance>,
     ) -> (r: Result<PeerProgress, CoreError>)
@@ -11379,11 +12712,10 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).rdma.peer_node == old(self).rdma.peer_node,
             final(self).rdma.qp == old(self).rdma.qp,
             final(self).rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
-            final(self).rdma.host_mr == old(self).rdma.host_mr,
-            final(self).rdma.gpu_mr == old(self).rdma.gpu_mr,
-            final(self).rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-            final(self).rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
             final(self).channel.same_session(old(self).channel),
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             forall|k: int|
                 0 <= k < final(tokens)@.len() ==> (#[trigger] final(tokens)@[k])@.well_formed()
                     && final(tokens)@[k]@.source().is_rdma_qp() && final(tokens)@[k]@.node() == old(
@@ -11436,7 +12768,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         core: &mut CacheCore,
         primary_tier: TierId,
         fallback_tier: Option<TierId>,
-        pd: Option<&'a rdma::ProtectionDomain<'a>>,
+        pd: Option<&rdma::ProtectionDomain>,
         tokens: &mut Vec<Tracked<EventSourceToken>>,
         Tracked(shares): Tracked<&mut ShareSource>,
         Tracked(instance): Tracked<&TransferInstance>,
@@ -11486,11 +12818,11 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).rdma.timeline_id == old(self).rdma.timeline_id,
             final(self).rdma.peer_node == old(self).rdma.peer_node,
             final(self).rdma.qp == old(self).rdma.qp,
-            final(self).rdma.host_mr == old(self).rdma.host_mr,
-            final(self).rdma.gpu_mr == old(self).rdma.gpu_mr,
-            final(self).rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-            final(self).rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+            final(self).rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
             final(self).channel.same_session(old(self).channel),
+            final(self).pending_pulls@ == old(self).pending_pulls@,
             forall|k: int|
                 0 <= k < final(tokens)@.len() ==> (#[trigger] final(tokens)@[k])@.well_formed()
                     && final(tokens)@[k]@.source().is_rdma_qp() && final(tokens)@[k]@.node() == old(
@@ -11589,11 +12921,13 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             old(core).frames_spec().tier_frame_size(dst_tier) as u64 <= rdma::MAX_RDMA_MSG_LEN,
             instance.id() == old(core).instance_id(),
             match target {
-                PullTarget::Host => old(self).rdma_spec().effective_host_mr_spec() matches Some(s)
-                    && s.tier_spec() == dst_tier && s.mr_spec().access().local_write
+                PullTarget::Host => old(self).rdma_spec().host_mr_for_tier_spec(
+                    dst_tier,
+                ) matches Some(s) && s.tier_spec() == dst_tier && s.mr_spec().access().local_write
                     && s.mr_spec().gpu_device_spec().is_none(),
-                PullTarget::GpuGdr => old(self).rdma_spec().effective_gpu_mr_spec() matches Some(s)
-                    && s.tier_spec() == dst_tier && s.mr_spec().access().local_write
+                PullTarget::GpuGdr => old(self).rdma_spec().gpu_mr_for_tier_spec(
+                    dst_tier,
+                ) matches Some(s) && s.tier_spec() == dst_tier && s.mr_spec().access().local_write
                     && s.mr_spec().gpu_device_spec() is Some,
             },
         ensures
@@ -11618,6 +12952,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).rdma_spec().qp_spec().source().source() == old(
                 self,
             ).rdma_spec().qp_spec().source().source(),
+            final(self).pending_pull_frames() == old(self).pending_pull_frames(),
     {
         hide(CacheCore::well_formed);
         hide(PeerSession::well_formed);
@@ -11629,7 +12964,11 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         hide(super::protocol::statement_replica_valid);
         hide(replica_valid);
         hide(complete_receipts);
-        let req_id = match self.send_fetch_request(core, key, Tracked(instance)) {
+        proof {
+            self.lemma_pull_tier_valid_implies_tier_valid(core, dst_tier, target);
+        }
+        let (dst_arena, _) = core.catalog().tier_slot(dst_tier);
+        let req_id = match self.send_fetch_request(core, dst_arena, key, Tracked(instance)) {
             Ok(id) => id,
             Err(_) => {
                 proof {
@@ -11651,11 +12990,13 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 core.well_formed(),
                 core.all_versions_bound(),
                 self.well_formed(core),
+                self.pending_pulls@ == old(self).pending_pulls@,
                 self.rdma.qp.ready(),
                 self.rdma.qp.state() is ReadyToSend,
                 self.rdma.qp.source().well_formed(),
                 self.rdma.qp.effective_max_rd_atomic() > 0,
                 self.rdma.peer_node != core.node(),
+                dst_tier.valid(core.tiers_spec().len()),
                 core.frames_spec().tier_frame_size(dst_tier) as u64 <= rdma::MAX_RDMA_MSG_LEN,
                 instance.id() == core.instance_id(),
                 core.node_id_spec() == old(core).node_id_spec(),
@@ -11677,15 +13018,13 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 self.rdma.timeline_id == old(self).rdma.timeline_id,
                 self.rdma.peer_node == old(self).rdma.peer_node,
                 self.rdma.qp == old(self).rdma.qp,
-                self.rdma.host_mr == old(self).rdma.host_mr,
-                self.rdma.gpu_mr == old(self).rdma.gpu_mr,
-                self.rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-                self.rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+                self.rdma.host_mrs == old(self).rdma.host_mrs,
+                self.rdma.gpu_mrs == old(self).rdma.gpu_mrs,
                 match target {
-                    PullTarget::Host => self.rdma.effective_host_mr_spec() matches Some(s) && s.tier
-                        == dst_tier && s.mr.access().local_write
+                    PullTarget::Host => self.rdma.host_mr_for_tier_spec(dst_tier) matches Some(s)
+                        && s.tier == dst_tier && s.mr.access().local_write
                         && s.mr.gpu_device_spec().is_none(),
-                    PullTarget::GpuGdr => self.rdma.effective_gpu_mr_spec() matches Some(s)
+                    PullTarget::GpuGdr => self.rdma.gpu_mr_for_tier_spec(dst_tier) matches Some(s)
                         && s.tier == dst_tier && s.mr.access().local_write
                         && s.mr.gpu_device_spec() is Some,
                 },
@@ -11705,7 +13044,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 chosen_grant = Some(g);
             } else {
                 let ghost pre_miss_self = *self;
-                let is_miss = self.take_inbound_miss(req_id);
+                let is_miss = self.take_inbound_miss(req_id, dst_arena);
                 proof {
                     Self::lemma_session_wf_same_active_and_queues(&pre_miss_self, &*self, core);
                 }
@@ -11766,7 +13105,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         };
         proof {
             self.lemma_peer_wf_lease_facts(core);
-            self.rdma.lemma_effective_slabs_wf(core);
+            reveal(RdmaBackend::well_formed);
             assert(dst_tier.valid(core.tiers_spec().len()));
             reveal(PendingInboundGrant::valid);
             assert(self.channel.id() == core.instance_id() && self.channel.local() == core.node())
@@ -11774,7 +13113,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 reveal(PeerSession::well_formed);
             };
         }
-        if g.meta.frame_size != core.registered_tier_frame_size(dst_tier) as u64 {
+        if g.meta.frame_size != core.registered_tier_frame_size(dst_tier) as u64 || g.meta.arena_id
+            != dst_arena.0 {
             let ghost before_m = *core;
             let ghost before_m_leases = self.rdma.active_leases@;
             let tracked stmt = g.statement.get();
@@ -11810,6 +13150,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             self.fetch_release_grant(core, g.tag, req_id, g.share, Tracked(instance));
             return Err(CoreError::InvalidArgument);
         }
+        self.reap_pending_pull_completions(core);
         let ghost before_post = *core;
         let ghost before_post_leases = self.rdma.active_leases@;
         let ghost orig_share_frontier = g.share@.frontier();
@@ -11827,8 +13168,11 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             Tracked(instance),
         ) {
             Ok(p) => p,
-            Err(e) => {
+            Err((e, sh)) => {
+                self.fetch_release_grant(core, g.tag, req_id, sh, Tracked(instance));
                 proof {
+                    reveal(PeerSession::well_formed);
+                    reveal(RdmaBackend::well_formed);
                     lemma_peer_core_step_trans(
                         old(core),
                         &before_post,
@@ -11904,7 +13248,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         core: &mut CacheCore,
         primary_tier: TierId,
         fallback_tier: Option<TierId>,
-        pd: Option<&'a rdma::ProtectionDomain<'a>>,
+        pd: Option<&rdma::ProtectionDomain>,
         tokens: &mut Vec<Tracked<EventSourceToken>>,
         key: ObjectKey,
         dst_tier: TierId,
@@ -11935,10 +13279,10 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                     tokens,
                 )@[k]@.source().is_rdma_qp() && old(tokens)@[k]@.node() == old(core).node(),
             match target {
-                PullTarget::Host => old(self).rdma.effective_host_mr_spec() matches Some(s)
+                PullTarget::Host => old(self).rdma.host_mr_for_tier_spec(dst_tier) matches Some(s)
                     && s.tier == dst_tier && s.mr.access().local_write
                     && s.mr.gpu_device_spec().is_none(),
-                PullTarget::GpuGdr => old(self).rdma.effective_gpu_mr_spec() matches Some(s)
+                PullTarget::GpuGdr => old(self).rdma.gpu_mr_for_tier_spec(dst_tier) matches Some(s)
                     && s.tier == dst_tier && s.mr.access().local_write
                     && s.mr.gpu_device_spec() is Some,
             },
@@ -11970,11 +13314,16 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                     && final(tokens)@[k]@.source().is_rdma_qp() && final(tokens)@[k]@.node() == old(
                     core,
                 ).node(),
+            final(self).pending_pull_frames() == old(self).pending_pull_frames(),
     {
         hide(CacheCore::well_formed);
         hide(replica_valid);
         hide(complete_receipts);
-        let req_id = match self.send_fetch_request(core, key, Tracked(instance)) {
+        proof {
+            self.lemma_pull_tier_valid_implies_tier_valid(core, dst_tier, target);
+        }
+        let (dst_arena, _) = core.catalog().tier_slot(dst_tier);
+        let req_id = match self.send_fetch_request(core, dst_arena, key, Tracked(instance)) {
             Ok(id) => id,
             Err(_) => {
                 proof {
@@ -11996,6 +13345,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 core.well_formed(),
                 core.all_versions_bound(),
                 self.well_formed(core),
+                self.pending_pulls@ == old(self).pending_pulls@,
                 shares.well_formed(),
                 shares.id() == old(shares).id(),
                 shares.node() == old(shares).node(),
@@ -12027,15 +13377,13 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 self.rdma.timeline_id == old(self).rdma.timeline_id,
                 self.rdma.peer_node == old(self).rdma.peer_node,
                 self.rdma.qp == old(self).rdma.qp,
-                self.rdma.host_mr == old(self).rdma.host_mr,
-                self.rdma.gpu_mr == old(self).rdma.gpu_mr,
-                self.rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-                self.rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+                self.rdma.host_mrs == old(self).rdma.host_mrs,
+                self.rdma.gpu_mrs == old(self).rdma.gpu_mrs,
                 match target {
-                    PullTarget::Host => self.rdma.effective_host_mr_spec() matches Some(s) && s.tier
-                        == dst_tier && s.mr.access().local_write
+                    PullTarget::Host => self.rdma.host_mr_for_tier_spec(dst_tier) matches Some(s)
+                        && s.tier == dst_tier && s.mr.access().local_write
                         && s.mr.gpu_device_spec().is_none(),
-                    PullTarget::GpuGdr => self.rdma.effective_gpu_mr_spec() matches Some(s)
+                    PullTarget::GpuGdr => self.rdma.gpu_mr_for_tier_spec(dst_tier) matches Some(s)
                         && s.tier == dst_tier && s.mr.access().local_write
                         && s.mr.gpu_device_spec() is Some,
                 },
@@ -12055,7 +13403,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 chosen_grant = Some(g);
                 spins += 1;
             } else {
-                if self.take_inbound_miss(req_id) {
+                if self.take_inbound_miss(req_id, dst_arena) {
                     return Ok(FetchOutcome::Miss);
                 }
                 let ghost step1_core = *core;
@@ -12111,6 +13459,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                     );
                 }
                 let ghost step3_core = *core;
+                let ghost step3_self = *self;
                 let ghost step3_leases = self.rdma.active_leases@;
                 if let Err(e) = self.rdma.pump_cq_all(core, Tracked(instance)) {
                     proof {
@@ -12128,11 +13477,17 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                             step3_leases,
                             self.rdma.active_leases@,
                         );
+                        lemma_pump_cq_all_preserves_pull_tracked(&step3_self.rdma, &self.rdma);
+                        Self::lemma_session_wf_after_pump_cq_step(
+                            &step3_self,
+                            &*self,
+                            &step3_core,
+                            core,
+                        );
                     }
                     return Err(e);
                 }
                 proof {
-                    reveal(rdma_leases_valid);
                     lemma_peer_core_step_trans(old(core), &step3_core, core, self.rdma.timeline_id);
                     lemma_foreign_shares_trans(
                         old(core),
@@ -12142,33 +13497,10 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                         step3_leases,
                         self.rdma.active_leases@,
                     );
-                    assert forall|i: int| 0 <= i < self.active_grants@.len() implies {
-                        let g = #[trigger] self.active_grants@[i];
-                        &&& g.grant_tag < self.next_grant_tag
-                        &&& g.frame.0 < core.frames_spec().metas_spec().len()
-                        &&& self.rdma.lease_index_spec(g.handle) matches Some(idx) && {
-                            let lease = self.rdma.active_leases@[idx];
-                            &&& lease.frame == g.frame
-                            &&& lease.state == RemoteLeaseState::Bound
-                            &&& self.channel.sent().contains_key(g.grant_tag)
-                            &&& self.channel.sent()[g.grant_tag] == (GrantKind::ReadShare {
-                                slot: core.frames_spec().frame(g.frame).slot,
-                                share_id: lease.share@,
-                            })
-                        }
-                    } by {
-                        let g = self.active_grants@[i];
-                        let oidx = rdma_lease_index_spec(step3_leases, g.handle).unwrap();
-                        assert(step3_leases[oidx].state == RemoteLeaseState::Bound);
-                        assert(!step3_leases[oidx].has_active_wr());
-                    }
-                    assert(core.frames_spec().same_layout(&step3_core.frames_spec())) by {
-                        reveal(FrameTable::same_layout);
-                    }
-                    lemma_outbound_grants_preserved(
-                        self.pending_outbound_grants@,
-                        step3_leases,
-                        self.rdma.active_leases@,
+                    lemma_pump_cq_all_preserves_pull_tracked(&step3_self.rdma, &self.rdma);
+                    Self::lemma_session_wf_after_pump_cq_step(
+                        &step3_self,
+                        &*self,
                         &step3_core,
                         core,
                     );
@@ -12249,10 +13581,11 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             return Err(rdma_error(rdma::RdmaError(11)));
         };
         proof {
-            self.rdma.lemma_effective_slabs_wf(core);
+            reveal(RdmaBackend::well_formed);
             assert(dst_tier.valid(core.tiers_spec().len()));
         }
-        if g.meta.frame_size != core.registered_tier_frame_size(dst_tier) as u64 {
+        if g.meta.frame_size != core.registered_tier_frame_size(dst_tier) as u64 || g.meta.arena_id
+            != dst_arena.0 {
             let ghost before_m = *core;
             let ghost before_m_leases = self.rdma.active_leases@;
             let tracked stmt = g.statement.get();
@@ -12292,11 +13625,9 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 assert(core.frames_spec().same_layout(&before_m.frames_spec())) by {
                     reveal(FrameTable::same_layout);
                 }
-                lemma_rdma_all_slabs_same_directory(
-                    &self.rdma.host_mr,
-                    &self.rdma.gpu_mr,
-                    self.rdma.shared_host_mr,
-                    self.rdma.shared_gpu_mr,
+                lemma_rdma_slabs_same_directory(
+                    self.rdma.host_mrs@,
+                    self.rdma.gpu_mrs@,
                     &before_m,
                     core,
                     self.rdma.window_pool.pd(),
@@ -12318,8 +13649,18 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 assert(peer_core_step(&before_m, core, self.rdma.timeline_id)) by {
                     reveal(peer_core_step_except);
                     reveal(core_transition);
-                    reveal(FrameTable::preserves_initializing);
+                    reveal(FrameTable::preserves_in_flight);
                 }
+                Self::lemma_pending_pulls_valid_preserved(
+                    &self.rdma,
+                    &self.rdma,
+                    &self.channel,
+                    &self.channel,
+                    &before_m,
+                    core,
+                    self.pending_pulls@,
+                    None,
+                );
                 lemma_peer_core_step_trans(old(core), &before_m, core, self.rdma.timeline_id);
                 lemma_foreign_shares_identical_leases(&before_m, core, before_m_leases);
                 lemma_foreign_shares_trans(
@@ -12349,9 +13690,29 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 assert(transfer::transport::covers(g.share@.frontier(), core.citations()));
             }
             self.fetch_release_grant(core, g.tag, req_id, g.share, Tracked(instance));
+            proof {
+                reveal(PeerSession::well_formed);
+                reveal(RdmaBackend::well_formed);
+            }
             return Err(CoreError::InvalidArgument);
         }
+        let ghost pre_rm_in = self.pending_inbound_grants@;
         self.remove_inbound_grants_by_tag(g.tag);
+        proof {
+            reveal(PeerSession::well_formed);
+            reveal(PeerSession::session_queues_valid);
+            assert forall|i: int| 0 <= i < self.pending_inbound_grants@.len() implies (
+            #[trigger] self.pending_inbound_grants@[i]).valid(
+                core,
+                &self.channel,
+                self.rdma.peer_node,
+            ) by {
+                let item = self.pending_inbound_grants@[i];
+                let j = choose|j: int| 0 <= j < pre_rm_in.len() && pre_rm_in[j] == item;
+                assert(pre_rm_in[j].valid(core, &self.channel, self.rdma.peer_node));
+            }
+        }
+        self.reap_pending_pull_completions(core);
         let ghost before_post = *core;
         let ghost before_post_leases = self.rdma.active_leases@;
         let ghost orig_share_frontier = g.share@.frontier();
@@ -12369,8 +13730,11 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             Tracked(instance),
         ) {
             Ok(p) => p,
-            Err(e) => {
+            Err((e, sh)) => {
+                self.fetch_release_grant(core, g.tag, g.meta.request_id, sh, Tracked(instance));
                 proof {
+                    reveal(PeerSession::well_formed);
+                    reveal(RdmaBackend::well_formed);
                     lemma_peer_core_step_trans(
                         old(core),
                         &before_post,
@@ -12403,6 +13767,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             lemma_peer_core_step_refl(core, self.rdma.timeline_id);
         }
         let ghost after_post = *core;
+        let ghost after_post_pulls = self.pending_pulls@;
         let ghost pull_frame = pull.handle.frame;
         let mut pull_spins: u32 = 0;
         while pull_spins < 1_000_000
@@ -12411,6 +13776,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 core.well_formed(),
                 core.all_versions_bound(),
                 self.well_formed(core),
+                self.pending_pulls@ == after_post_pulls,
                 shares.well_formed(),
                 shares.id() == old(shares).id(),
                 shares.node() == old(shares).node(),
@@ -12433,10 +13799,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 ),
                 self.rdma.timeline_id == old(self).rdma.timeline_id,
                 self.rdma.peer_node == old(self).rdma.peer_node,
-                self.rdma.host_mr == old(self).rdma.host_mr,
-                self.rdma.gpu_mr == old(self).rdma.gpu_mr,
-                self.rdma.shared_host_mr == old(self).rdma.shared_host_mr,
-                self.rdma.shared_gpu_mr == old(self).rdma.shared_gpu_mr,
+                self.rdma.host_mrs == old(self).rdma.host_mrs,
+                self.rdma.gpu_mrs == old(self).rdma.gpu_mrs,
                 pull.valid(&self.rdma, core),
                 pull_tracked_or_done(&self.rdma, pull.wr_id, pull.writer@),
                 self.channel.received().contains_key(g.tag),
@@ -12515,12 +13879,11 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 );
             }
             let ghost pstep3 = *core;
+            let ghost pstep3_self = *self;
             let ghost pstep3_leases = self.rdma.active_leases@;
             let ghost pstep3_rdma = self.rdma;
             let cq_res = self.rdma.pump_cq_all(core, Tracked(instance));
             proof {
-                reveal(rdma_leases_valid);
-                reveal(FrameTable::same_layout);
                 lemma_peer_core_step_trans(&after_post, &pstep3, core, self.rdma.timeline_id);
                 lemma_foreign_shares_trans(
                     old(core),
@@ -12538,34 +13901,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                     &pull,
                     None,
                 );
-                assert forall|i: int| 0 <= i < self.active_grants@.len() implies {
-                    let ag = #[trigger] self.active_grants@[i];
-                    &&& ag.grant_tag < self.next_grant_tag
-                    &&& ag.frame.0 < core.frames_spec().metas_spec().len()
-                    &&& self.rdma.lease_index_spec(ag.handle) matches Some(idx) && {
-                        let lease = self.rdma.active_leases@[idx];
-                        &&& lease.frame == ag.frame
-                        &&& lease.state == RemoteLeaseState::Bound
-                        &&& self.channel.sent().contains_key(ag.grant_tag)
-                        &&& self.channel.sent()[ag.grant_tag] == (GrantKind::ReadShare {
-                            slot: core.frames_spec().frame(ag.frame).slot,
-                            share_id: lease.share@,
-                        })
-                    }
-                } by {
-                    let ag = self.active_grants@[i];
-                    let oidx = rdma_lease_index_spec(pstep3_leases, ag.handle).unwrap();
-                    assert(pstep3_leases[oidx].state == RemoteLeaseState::Bound);
-                    assert(!pstep3_leases[oidx].has_active_wr());
-                }
-                lemma_outbound_grants_preserved(
-                    self.pending_outbound_grants@,
-                    pstep3_leases,
-                    self.rdma.active_leases@,
-                    &pstep3,
-                    core,
-                );
                 lemma_pump_cq_all_preserves_pull_tracked(&pstep3_rdma, &self.rdma);
+                Self::lemma_session_wf_after_pump_cq_step(&pstep3_self, &*self, &pstep3, core);
             }
             if cq_res.is_err() {
                 break;
@@ -12703,6 +14040,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                     &&& final(self).active_grants@[i].handle == old(self).active_grants@[i].handle
                     &&& final(self).active_grants@[i].frame == old(self).active_grants@[i].frame
                 },
+            final(self).pending_pulls@ == old(self).pending_pulls@,
+            final(self).pending_pull_frames() == old(self).pending_pull_frames(),
     {
         let Some(pos) = self.find_grant_index(grant_tag) else {
             return Err(CoreError::InvalidArgument);
@@ -12767,6 +14106,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             ),
             final(self).rdma.timeline_id == old(self).rdma.timeline_id,
             final(self).rdma.qp == old(self).rdma.qp,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
+            final(self).pending_pull_frames() == old(self).pending_pull_frames(),
             r.is_ok() ==> final(self).active_grants@.len() < old(self).active_grants@.len(),
     {
         hide(CacheCore::well_formed);
@@ -12791,6 +14132,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 post_notice_len == old(self).active_grants@.len(),
                 core.well_formed(),
                 self.well_formed(core),
+                self.pending_pulls@ == old(self).pending_pulls@,
                 self.rdma.qp.ready(),
                 self.rdma.qp.state() is ReadyToSend,
                 host.ready(core.instance_id(), core.node()),
@@ -12930,6 +14272,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             ),
             final(self).rdma.timeline_id == old(self).rdma.timeline_id,
             final(self).rdma.qp == old(self).rdma.qp,
+            final(self).pending_pulls@ == old(self).pending_pulls@,
+            final(self).pending_pull_frames() == old(self).pending_pull_frames(),
             r.is_ok() ==> forall|i: int|
                 0 <= i < final(self).active_grants@.len() ==> (
                 #[trigger] final(self).active_grants@[i]).frame != frame,
@@ -12949,6 +14293,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 core.well_formed(),
                 core.all_versions_bound(),
                 self.well_formed(core),
+                self.pending_pulls@ == old(self).pending_pulls@,
                 self.rdma.qp.ready(),
                 self.rdma.qp.state() is ReadyToSend,
                 host.ready(core.instance_id(), core.node()),
@@ -12976,7 +14321,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         {
             let grant = &self.pending_outbound_grants[p_idx];
             if grant.frame == frame && grant.send_on_ready {
-                self.pending_inbound_fetches.push((grant.request_id, grant.key));
+                self.pending_inbound_fetches.push((grant.request_id, grant.arena, grant.key));
                 self.pending_outbound_grants[p_idx].send_on_ready = false;
             }
             p_idx += 1;
@@ -12990,6 +14335,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 core.well_formed(),
                 core.all_versions_bound(),
                 self.well_formed(core),
+                self.pending_pulls@ == old(self).pending_pulls@,
                 self.rdma.qp.ready(),
                 self.rdma.qp.state() is ReadyToSend,
                 host.ready(core.instance_id(), core.node()),
@@ -13096,6 +14442,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 ),
                 self.rdma.timeline_id == old(self).rdma.timeline_id,
                 self.rdma.qp == old(self).rdma.qp,
+                self.pending_pulls@ == old(self).pending_pulls@,
             decreases self.active_grants@.len(),
         {
             let mut found_tag: Option<GrantTag> = None;
@@ -13245,6 +14592,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             ).rdma_spec().peer_node_spec(),
             r.is_ok() ==> final(self).rdma_spec().qp_spec().ready()
                 && final(self).rdma_spec().qp_spec().state() is ReadyToSend,
+            final(self).pending_pull_frames().subset_of(old(self).pending_pull_frames()),
     {
         hide(CacheCore::well_formed);
         hide(replica_valid);
@@ -13258,10 +14606,14 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         self.pending_outbound_grants.clear();
         self.pending_inbound_fetches.clear();
         self.pending_inbound_misses.clear();
+        self.pending_pulls.clear();
         self.pending_revoke_notices.clear();
         self.pending_revoke_acks.clear();
         self.pending_reconnect_barriers.clear();
         self.quarantined_grants.clear();
+        proof {
+            reveal(pending_pulls_valid_state);
+        }
         // Recover/revoke all active remote leases across all 8 `RemoteLeaseState` variants.
         self.rdma.recover_all_leases_on_qp_reset(
             core,
@@ -13329,6 +14681,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 self.rdma.qp.source().well_formed(),
                 self.rdma.qp.source().source().is_rdma_qp(),
                 self.rdma.qp.source().node() != self.rdma.peer_node,
+                self.pending_pulls@.len() == 0,
                 peer_ep_opt matches Some(ep) ==> ep.node() == self.rdma.peer_node,
             decreases 1_000_000 - spins,
         {
@@ -13438,10 +14791,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                 &&& final(self).rdma_spec().qp_spec().state() == rdma::QueuePairState::Reset
                 &&& final(self).rdma_spec().cq_spec().in_flight().is_empty()
                 &&& final(self).rdma_spec().window_pool_spec().free_spec()@.len() == 0
-                &&& final(self).rdma_spec().host_mr_spec() is None
-                &&& final(self).rdma_spec().gpu_mr_spec() is None
-                &&& final(self).rdma_spec().shared_host_mr_spec() is None
-                &&& final(self).rdma_spec().shared_gpu_mr_spec() is None
+                &&& final(self).rdma_spec().host_mrs_spec()@.len() == 0
+                &&& final(self).rdma_spec().gpu_mrs_spec()@.len() == 0
                 &&& final(self).active_grants_spec()@.len() == 0
                 &&& final(self).pending_outbound_grants_spec()@.len() == 0
                 &&& final(self).pending_inbound_grants_spec()@.len() == 0
@@ -13455,10 +14806,14 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         self.pending_outbound_grants.clear();
         self.pending_inbound_fetches.clear();
         self.pending_inbound_misses.clear();
+        self.pending_pulls.clear();
         self.pending_revoke_notices.clear();
         self.pending_revoke_acks.clear();
         self.pending_reconnect_barriers.clear();
         self.quarantined_grants.clear();
+        proof {
+            reveal(pending_pulls_valid_state);
+        }
         let ghost before_sd = *core;
         let ghost before_sd_leases = self.rdma.active_leases@;
         let res = self.rdma.shutdown(core, host, Tracked(instance));
@@ -13517,6 +14872,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             ),
             final(self).rdma_spec().timeline_id_spec() == old(self).rdma_spec().timeline_id_spec(),
             final(self).rdma_spec().qp_spec() == old(self).rdma_spec().qp_spec(),
+            final(self).pending_pulls_spec()@ == old(self).pending_pulls_spec()@,
+            final(self).pending_pull_frames() == old(self).pending_pull_frames(),
     {
         self.serve_fetch_request_multi(
             core,
@@ -13534,7 +14891,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         &mut self,
         core: &mut CacheCore,
         serve_tier: TierId,
-        pd: Option<&'a rdma::ProtectionDomain<'a>>,
+        pd: Option<&rdma::ProtectionDomain>,
         tokens: &mut Vec<Tracked<EventSourceToken>>,
         Tracked(shares): Tracked<&mut ShareSource>,
         Tracked(instance): Tracked<&TransferInstance>,
@@ -13583,14 +14940,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             final(self).rdma_spec().timeline_id_spec() == old(self).rdma_spec().timeline_id_spec(),
             final(self).rdma_spec().peer_node_spec() == old(self).rdma_spec().peer_node_spec(),
             final(self).rdma_spec().qp_spec() == old(self).rdma_spec().qp_spec(),
-            final(self).rdma_spec().host_mr_spec() == old(self).rdma_spec().host_mr_spec(),
-            final(self).rdma_spec().gpu_mr_spec() == old(self).rdma_spec().gpu_mr_spec(),
-            final(self).rdma_spec().shared_host_mr_spec() == old(
-                self,
-            ).rdma_spec().shared_host_mr_spec(),
-            final(self).rdma_spec().shared_gpu_mr_spec() == old(
-                self,
-            ).rdma_spec().shared_gpu_mr_spec(),
+            final(self).rdma_spec().host_mrs_spec() == old(self).rdma_spec().host_mrs_spec(),
+            final(self).rdma_spec().gpu_mrs_spec() == old(self).rdma_spec().gpu_mrs_spec(),
             final(self).channel_spec().same_session(old(self).channel_spec()),
             forall|k: int|
                 0 <= k < final(tokens)@.len() ==> (#[trigger] final(tokens)@[k])@.well_formed()
@@ -13603,6 +14954,8 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                     seq,
                     writer,
                 ),
+            final(self).pending_pulls_spec()@ == old(self).pending_pulls_spec()@,
+            final(self).pending_pull_frames() == old(self).pending_pull_frames(),
     {
         self.poll_progress_multi(
             core,
@@ -13620,7 +14973,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
         &mut self,
         core: &mut CacheCore,
         serve_tier: TierId,
-        pd: Option<&'a rdma::ProtectionDomain<'a>>,
+        pd: Option<&rdma::ProtectionDomain>,
         tokens: &mut Vec<Tracked<EventSourceToken>>,
         key: ObjectKey,
         dst_tier: TierId,
@@ -13651,10 +15004,10 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                     tokens,
                 )@[k]@.source().is_rdma_qp() && old(tokens)@[k]@.node() == old(core).node(),
             match target {
-                PullTarget::Host => old(self).rdma.effective_host_mr_spec() matches Some(s)
+                PullTarget::Host => old(self).rdma.host_mr_for_tier_spec(dst_tier) matches Some(s)
                     && s.tier == dst_tier && s.mr.access().local_write
                     && s.mr.gpu_device_spec().is_none(),
-                PullTarget::GpuGdr => old(self).rdma.effective_gpu_mr_spec() matches Some(s)
+                PullTarget::GpuGdr => old(self).rdma.gpu_mr_for_tier_spec(dst_tier) matches Some(s)
                     && s.tier == dst_tier && s.mr.access().local_write
                     && s.mr.gpu_device_spec() is Some,
             },
@@ -13686,6 +15039,7 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
                     && final(tokens)@[k]@.source().is_rdma_qp() && final(tokens)@[k]@.node() == old(
                     core,
                 ).node(),
+            final(self).pending_pull_frames() == old(self).pending_pull_frames(),
     {
         self.fetch_remote_frame_duplex_multi(
             core,
@@ -13699,6 +15053,1638 @@ impl<'a, T: ByteTransport> PeerSession<'a, T> {
             Tracked(shares),
             Tracked(instance),
         )
+    }
+
+    /// Preserve `pending_pulls_valid` across steps that keep `pending_pulls` intact,
+    /// preserve MR registrations/timeline ID, and only retire `retired`.
+    pub(crate) proof fn lemma_pending_pulls_preserved(
+        before_rdma: &RdmaBackend,
+        after_rdma: &RdmaBackend,
+        before_chan: &Channel<T, VeriCacheAttachment>,
+        after_chan: &Channel<T, VeriCacheAttachment>,
+        before_core: &CacheCore,
+        after_core: &CacheCore,
+        pulls: Seq<ParkedRdmaPull>,
+        retired: Option<FrameId>,
+    )
+        requires
+            before_core.well_formed(),
+            after_core.well_formed(),
+            peer_core_step_except(before_core, after_core, before_rdma.timeline_id, retired),
+            forall|i: int|
+                0 <= i < pulls.len() ==> retired != Some((#[trigger] pulls[i]).pull.handle.frame),
+            after_core.tiers_spec() == before_core.tiers_spec(),
+            after_core.timelines_spec().count_spec() >= before_core.timelines_spec().count_spec(),
+            forall|s: u64| #[trigger]
+                before_core.timelines_spec().issued(before_rdma.timeline_id, s) ==> (
+                after_core.timelines_spec().issued(before_rdma.timeline_id, s)
+                    && after_core.timelines_spec().events_spec()@[(before_rdma.timeline_id, s)]
+                    == before_core.timelines_spec().events_spec()@[(before_rdma.timeline_id, s)]),
+            after_rdma.timeline_id == before_rdma.timeline_id,
+            after_rdma.gpu_mrs == before_rdma.gpu_mrs,
+            forall|k: GrantTag| #[trigger]
+                before_chan.received().contains_key(k) ==> after_chan.received().contains_key(k)
+                    && after_chan.received()[k] == before_chan.received()[k],
+            forall|i: int|
+                0 <= i < pulls.len() && (#[trigger] pulls[i]).status is None
+                    ==> pull_tracked_or_done(
+                    after_rdma,
+                    pulls[i].pull.wr_id,
+                    pulls[i].pull.writer@,
+                ),
+            forall|i: int|
+                0 <= i < pulls.len() ==> (#[trigger] pulls[i]).valid(
+                    before_rdma,
+                    before_chan,
+                    before_core,
+                ),
+        ensures
+            forall|i: int|
+                0 <= i < pulls.len() ==> (#[trigger] pulls[i]).valid(
+                    after_rdma,
+                    after_chan,
+                    after_core,
+                ),
+            before_core.citations().subset_of(after_core.citations()),
+    {
+        hide(CacheCore::well_formed);
+        lemma_core_wf_facts(before_core);
+        lemma_core_wf_facts(after_core);
+        reveal(peer_core_step_except);
+        reveal(core_transition);
+        reveal(FrameTable::same_layout);
+        reveal(FrameTable::preserves_in_flight);
+        assert forall|i: int| 0 <= i < pulls.len() implies (#[trigger] pulls[i]).valid(
+            after_rdma,
+            after_chan,
+            after_core,
+        ) by {
+            let p = pulls[i];
+            assert(p.dst_tier.valid(before_core.tiers_spec().len()));
+            assert(after_core.catalog_spec().tier_slot_spec(p.dst_tier.index() as int)
+                == before_core.catalog_spec().tier_slot_spec(p.dst_tier.index() as int));
+            lemma_pull_valid_after_peer_step(
+                before_rdma,
+                after_rdma,
+                before_core,
+                after_core,
+                &p.pull,
+                retired,
+            );
+            assert(before_chan.received().contains_key(p.tag));
+            assert(after_chan.received().contains_key(p.tag));
+            assert(after_chan.received()[p.tag] == before_chan.received()[p.tag]);
+            match p.status {
+                None => {
+                    assert(pull_tracked_or_done(after_rdma, p.pull.wr_id, p.pull.writer@));
+                },
+                Some(st) => {
+                    assert(after_core.ledger_spec()@.knows.set().contains(
+                        (after_core.node(), p.pull.writer@),
+                    ));
+                    assert(after_core.citations().contains(p.pull.writer@));
+                    if st.is_ok() && !p.pull.writer@.source.succeeds_on_observe() {
+                        assert(before_core.ledger_spec()@.succeeded.dom().contains(p.pull.writer@));
+                        assert(after_core.ledger_spec()@.succeeded.dom().contains(p.pull.writer@));
+                    }
+                },
+            }
+            assert(transfer::transport::covers(p.orig_share_frontier@, after_core.citations()));
+        }
+    }
+
+    pub(crate) proof fn lemma_pending_pulls_valid_preserved(
+        before_rdma: &RdmaBackend,
+        after_rdma: &RdmaBackend,
+        before_chan: &Channel<T, VeriCacheAttachment>,
+        after_chan: &Channel<T, VeriCacheAttachment>,
+        before_core: &CacheCore,
+        after_core: &CacheCore,
+        pulls: Seq<ParkedRdmaPull>,
+        retired: Option<FrameId>,
+    )
+        requires
+            before_core.well_formed(),
+            after_core.well_formed(),
+            pending_pulls_valid_state(
+                pulls,
+                before_rdma.timeline_id,
+                before_rdma.gpu_mrs@,
+                before_rdma.pending(),
+                before_rdma.completed_pulls,
+                before_chan.received(),
+                before_core,
+            ),
+            peer_core_step_except(before_core, after_core, before_rdma.timeline_id, retired),
+            forall|i: int|
+                0 <= i < pulls.len() ==> retired != Some((#[trigger] pulls[i]).pull.handle.frame),
+            after_core.tiers_spec() == before_core.tiers_spec(),
+            after_core.timelines_spec().count_spec() == before_core.timelines_spec().count_spec(),
+            after_core.timelines_spec().events_spec() == before_core.timelines_spec().events_spec(),
+            after_core.timelines_spec().next_seq_spec()
+                == before_core.timelines_spec().next_seq_spec(),
+            after_rdma.timeline_id == before_rdma.timeline_id,
+            after_rdma.gpu_mrs == before_rdma.gpu_mrs,
+            forall|k: GrantTag| #[trigger]
+                before_chan.received().contains_key(k) ==> after_chan.received().contains_key(k)
+                    && after_chan.received()[k] == before_chan.received()[k],
+            (after_rdma.pending() == before_rdma.pending() && after_rdma.completed_pulls
+                == before_rdma.completed_pulls) || forall|seq: u64, writer: TransferEvent|
+             #[trigger]
+                pull_tracked_or_done(before_rdma, seq, writer) ==> pull_tracked_or_done(
+                    after_rdma,
+                    seq,
+                    writer,
+                ),
+        ensures
+            pending_pulls_valid_state(
+                pulls,
+                after_rdma.timeline_id,
+                after_rdma.gpu_mrs@,
+                after_rdma.pending(),
+                after_rdma.completed_pulls,
+                after_chan.received(),
+                after_core,
+            ),
+    {
+        reveal(pending_pulls_valid_state);
+        reveal(pull_tracked_or_done_state);
+        assert forall|i: int|
+            0 <= i < pulls.len() && (
+            #[trigger] pulls[i]).status is None implies pull_tracked_or_done(
+            after_rdma,
+            pulls[i].pull.wr_id,
+            pulls[i].pull.writer@,
+        ) by {
+            assert(pulls[i].valid(before_rdma, before_chan, before_core));
+            assert(pull_tracked_or_done(before_rdma, pulls[i].pull.wr_id, pulls[i].pull.writer@));
+        }
+        Self::lemma_pending_pulls_preserved(
+            before_rdma,
+            after_rdma,
+            before_chan,
+            after_chan,
+            before_core,
+            after_core,
+            pulls,
+            retired,
+        );
+    }
+
+    pub(crate) proof fn lemma_pending_pulls_valid_preserved_post(
+        before_rdma: &RdmaBackend,
+        after_rdma: &RdmaBackend,
+        before_chan: &Channel<T, VeriCacheAttachment>,
+        after_chan: &Channel<T, VeriCacheAttachment>,
+        before_core: &CacheCore,
+        after_core: &CacheCore,
+        pulls: Seq<ParkedRdmaPull>,
+        retired: Option<FrameId>,
+    )
+        requires
+            before_core.well_formed(),
+            after_core.well_formed(),
+            pending_pulls_valid_state(
+                pulls,
+                before_rdma.timeline_id,
+                before_rdma.gpu_mrs@,
+                before_rdma.pending(),
+                before_rdma.completed_pulls,
+                before_chan.received(),
+                before_core,
+            ),
+            peer_core_step_except(before_core, after_core, before_rdma.timeline_id, retired),
+            forall|i: int|
+                0 <= i < pulls.len() ==> retired != Some((#[trigger] pulls[i]).pull.handle.frame),
+            after_core.tiers_spec() == before_core.tiers_spec(),
+            after_core.timelines_spec().count_spec() >= before_core.timelines_spec().count_spec(),
+            forall|s: u64| #[trigger]
+                before_core.timelines_spec().issued(before_rdma.timeline_id, s) ==> (
+                after_core.timelines_spec().issued(before_rdma.timeline_id, s)
+                    && after_core.timelines_spec().events_spec()@[(before_rdma.timeline_id, s)]
+                    == before_core.timelines_spec().events_spec()@[(before_rdma.timeline_id, s)]),
+            after_rdma.timeline_id == before_rdma.timeline_id,
+            after_rdma.gpu_mrs == before_rdma.gpu_mrs,
+            forall|k: GrantTag| #[trigger]
+                before_chan.received().contains_key(k) ==> after_chan.received().contains_key(k)
+                    && after_chan.received()[k] == before_chan.received()[k],
+            forall|i: int|
+                0 <= i < pulls.len() && (#[trigger] pulls[i]).status is None
+                    ==> pull_tracked_or_done(
+                    after_rdma,
+                    pulls[i].pull.wr_id,
+                    pulls[i].pull.writer@,
+                ),
+        ensures
+            pending_pulls_valid_state(
+                pulls,
+                after_rdma.timeline_id,
+                after_rdma.gpu_mrs@,
+                after_rdma.pending(),
+                after_rdma.completed_pulls,
+                after_chan.received(),
+                after_core,
+            ),
+    {
+        reveal(pending_pulls_valid_state);
+        Self::lemma_pending_pulls_preserved(
+            before_rdma,
+            after_rdma,
+            before_chan,
+            after_chan,
+            before_core,
+            after_core,
+            pulls,
+            retired,
+        );
+    }
+
+    /// Reap any already-completed CQ data entries from `completed_pulls` into
+    /// `self.pending_pulls[i].status` without blocking.
+    pub(crate) fn reap_pending_pull_completions(&mut self, core: &CacheCore)
+        requires
+            core.well_formed(),
+            old(self).well_formed(core),
+        ensures
+            final(self).well_formed(core),
+            final(self).rdma.timeline_id == old(self).rdma.timeline_id,
+            final(self).rdma.peer_node == old(self).rdma.peer_node,
+            final(self).rdma.qp == old(self).rdma.qp,
+            final(self).rdma.window_pool == old(self).rdma.window_pool,
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
+            final(self).rdma.active_leases == old(self).rdma.active_leases,
+            final(self).rdma.next_control_wr_id == old(self).rdma.next_control_wr_id,
+            final(self).channel == old(self).channel,
+            final(self).next_grant_tag == old(self).next_grant_tag,
+            final(self).next_request_id == old(self).next_request_id,
+            final(self).active_grants == old(self).active_grants,
+            final(self).pending_outbound_grants == old(self).pending_outbound_grants,
+            final(self).pending_inbound_fetches == old(self).pending_inbound_fetches,
+            final(self).pending_inbound_grants == old(self).pending_inbound_grants,
+            final(self).pending_inbound_misses == old(self).pending_inbound_misses,
+            final(self).pending_revoke_notices == old(self).pending_revoke_notices,
+            final(self).pending_revoke_acks == old(self).pending_revoke_acks,
+            final(self).pending_reconnect_barriers == old(self).pending_reconnect_barriers,
+            final(self).quarantined_grants == old(self).quarantined_grants,
+            final(self).reconnect_epoch == old(self).reconnect_epoch,
+            final(self).peer_reconnect_epoch == old(self).peer_reconnect_epoch,
+            final(self).pending_pulls@.len() == old(self).pending_pulls@.len(),
+            forall|i: int|
+                0 <= i < final(self).pending_pulls@.len() ==> {
+                    let p = #[trigger] final(self).pending_pulls@[i];
+                    let op = old(self).pending_pulls@[i];
+                    &&& p.request_id == op.request_id
+                    &&& p.pull.handle.frame == op.pull.handle.frame
+                    &&& p.pull.wr_id == op.pull.wr_id
+                },
+            pending_pulls_reaped(final(self)),
+            final(self).pending_pull_frames() == old(self).pending_pull_frames(),
+    {
+        hide(CacheCore::well_formed);
+        reveal(PeerSession::well_formed);
+        reveal(PeerSession::session_queues_valid);
+        reveal(pending_pulls_valid_state);
+        reveal(pull_tracked_or_done_state);
+        let ghost orig_rdma = self.rdma;
+        let ghost orig_pulls = self.pending_pulls@;
+        let mut old_pulls = Vec::new();
+        core::mem::swap(&mut self.pending_pulls, &mut old_pulls);
+        let count = old_pulls.len();
+        let mut iter = old_pulls.into_iter();
+        let mut i: usize = 0;
+        while i < count
+            invariant
+                i <= count == orig_pulls.len(),
+                core.well_formed(),
+                self.rdma.well_formed(core),
+                self.rdma.timeline_id == orig_rdma.timeline_id,
+                self.rdma.peer_node == orig_rdma.peer_node,
+                self.rdma.qp == orig_rdma.qp,
+                self.rdma.cq == orig_rdma.cq,
+                self.rdma.bitmap == orig_rdma.bitmap,
+                self.rdma.in_flight_ops == orig_rdma.in_flight_ops,
+                self.rdma.window_pool == orig_rdma.window_pool,
+                self.rdma.host_mrs == orig_rdma.host_mrs,
+                self.rdma.gpu_mrs == orig_rdma.gpu_mrs,
+                self.rdma.active_leases == orig_rdma.active_leases,
+                self.rdma.next_control_wr_id == orig_rdma.next_control_wr_id,
+                vstd::std_specs::iter::IteratorSpec::remaining(&iter) == orig_pulls.skip(i as int),
+                self.pending_pulls@.len() == i,
+                forall|a: int, b: int|
+                    0 <= a < b < orig_pulls.len() ==> (#[trigger] orig_pulls[a]).pull.handle.frame
+                        != (#[trigger] orig_pulls[b]).pull.handle.frame && orig_pulls[a].request_id
+                        != orig_pulls[b].request_id && orig_pulls[a].pull.wr_id
+                        != orig_pulls[b].pull.wr_id,
+                forall|j: int|
+                    0 <= j < orig_pulls.len() ==> (#[trigger] orig_pulls[j]).valid(
+                        &orig_rdma,
+                        &self.channel,
+                        core,
+                    ),
+                forall|j: int|
+                    0 <= j < i ==> {
+                        let p = #[trigger] self.pending_pulls@[j];
+                        let op = orig_pulls[j];
+                        &&& p.request_id == op.request_id
+                        &&& p.pull.handle.frame == op.pull.handle.frame
+                        &&& p.pull.wr_id == op.pull.wr_id
+                        &&& p.pull.writer == op.pull.writer
+                        &&& p.valid(&self.rdma, &self.channel, core)
+                        &&& (p.status is None ==> self.rdma.pending().contains_key(p.pull.wr_id))
+                    },
+                forall|j: int|
+                    i <= j < orig_pulls.len() && (#[trigger] orig_pulls[j]).status is None ==> {
+                        let op = orig_pulls[j];
+                        &&& pull_tracked_or_done(&self.rdma, op.pull.wr_id, op.pull.writer@)
+                        &&& (self.rdma.pending().contains_key(op.pull.wr_id)
+                            || self.rdma.completed_pull_spec(op.pull.wr_id) is Some)
+                    },
+            decreases count - i,
+        {
+            let mut item = iter.next().unwrap();
+            let ghost prev_rdma = self.rdma;
+            if item.status.is_none() {
+                let wr_id = item.pull.wr_id;
+                if let Some(st) = self.rdma.take_completed_pull(core, wr_id) {
+                    item.status = Some(st);
+                }
+            }
+            self.pending_pulls.push(item);
+            proof {
+                reveal(pending_pulls_valid_state);
+                reveal(pull_tracked_or_done_state);
+                assert(item.valid(&self.rdma, &self.channel, core)) by {
+                    let op = orig_pulls[i as int];
+                    assert(op.valid(&orig_rdma, &self.channel, core));
+                    if op.status is None {
+                        assert(pull_tracked_or_done(&prev_rdma, op.pull.wr_id, op.pull.writer@));
+                        match item.status {
+                            None => {
+                                assert(prev_rdma.completed_pull_spec(op.pull.wr_id) is None);
+                                assert(prev_rdma.pending().contains_key(op.pull.wr_id));
+                                assert(self.rdma.pending() == prev_rdma.pending());
+                                assert(pull_tracked_or_done(
+                                    &self.rdma,
+                                    item.pull.wr_id,
+                                    item.pull.writer@,
+                                ));
+                            },
+                            Some(st) => {
+                                lemma_core_wf_facts(core);
+                                assert(core.timelines_spec().events_spec()@[(
+                                    self.rdma.timeline_id,
+                                    op.pull.wr_id,
+                                )] == op.pull.writer@);
+                                assert(core.ledger_spec()@.knows.set().contains(
+                                    (core.node(), op.pull.writer@),
+                                ));
+                                assert(core.citations().contains(op.pull.writer@));
+                                if st.is_ok() {
+                                    assert(core.ledger_spec()@.succeeded.dom().contains(
+                                        op.pull.writer@,
+                                    ));
+                                }
+                            },
+                        }
+                    }
+                }
+                assert forall|j: int| 0 <= j < i implies {
+                    let p = #[trigger] self.pending_pulls@[j];
+                    p.valid(&self.rdma, &self.channel, core)
+                } by {
+                    let p = self.pending_pulls@[j];
+                    if p.status is None {
+                        assert(pull_tracked_or_done(&prev_rdma, p.pull.wr_id, p.pull.writer@));
+                        assert(prev_rdma.pending().contains_key(p.pull.wr_id));
+                        assert(self.rdma.pending() == prev_rdma.pending());
+                        assert(pull_tracked_or_done(&self.rdma, p.pull.wr_id, p.pull.writer@));
+                    }
+                }
+                assert forall|j: int|
+                    (i + 1) <= j < orig_pulls.len() && (
+                    #[trigger] orig_pulls[j]).status is None implies {
+                    let op = orig_pulls[j];
+                    &&& pull_tracked_or_done(&self.rdma, op.pull.wr_id, op.pull.writer@)
+                    &&& (self.rdma.pending().contains_key(op.pull.wr_id)
+                        || self.rdma.completed_pull_spec(op.pull.wr_id) is Some)
+                } by {
+                    let op = orig_pulls[j];
+                    assert(pull_tracked_or_done(&prev_rdma, op.pull.wr_id, op.pull.writer@));
+                    assert(self.rdma.pending() == prev_rdma.pending());
+                    if !self.rdma.pending().contains_key(op.pull.wr_id) {
+                        assert(op.pull.wr_id != orig_pulls[i as int].pull.wr_id);
+                        assert(self.rdma.completed_pull_spec(op.pull.wr_id)
+                            == prev_rdma.completed_pull_spec(op.pull.wr_id));
+                    }
+                }
+            }
+            i += 1;
+        }
+        proof {
+            reveal(pending_pulls_reaped);
+            assert(self.pending_pull_frames() =~= old(self).pending_pull_frames()) by {
+                assert forall|f: FrameId| #[trigger]
+                    self.pending_pull_frames().contains(f) <==> old(
+                        self,
+                    ).pending_pull_frames().contains(f) by {
+                    if self.pending_pull_frames().contains(f) {
+                        let k = choose|k: int|
+                            0 <= k < self.pending_pulls@.len() && (
+                            #[trigger] self.pending_pulls@[k]).pull.handle.frame == f;
+                        assert(orig_pulls[k].pull.handle.frame == f);
+                    }
+                    if old(self).pending_pull_frames().contains(f) {
+                        let k = choose|k: int|
+                            0 <= k < orig_pulls.len() && (
+                            #[trigger] orig_pulls[k]).pull.handle.frame == f;
+                        assert(self.pending_pulls@[k].pull.handle.frame == f);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Initiate a non-blocking RDMA pull from a received `PendingInboundGrant`,
+    /// validating `arena_id`, target tier, and frame size, and parking the
+    /// in-flight pull in `self.pending_pulls` for asynchronous completion.
+    #[verifier::rlimit(250)]
+    pub(crate) fn start_pull_from_grant(
+        &mut self,
+        core: &mut CacheCore,
+        req_id: u64,
+        arena: ArenaId,
+        key: ObjectKey,
+        dst_tier: TierId,
+        target: PullTarget,
+        mut g: PendingInboundGrant,
+        Tracked(instance): Tracked<&TransferInstance>,
+    ) -> (r: Result<(), CoreError>)
+        requires
+            old(core).well_formed(),
+            old(core).all_versions_bound(),
+            old(self).well_formed(old(core)),
+            old(self).rdma.qp.ready(),
+            old(self).rdma.qp.state() is ReadyToSend,
+            old(self).rdma.qp.source().well_formed(),
+            old(self).rdma.qp.effective_max_rd_atomic() > 0,
+            old(self).rdma.peer_node != old(core).node(),
+            old(core).frames_spec().tier_frame_size(dst_tier) as u64 <= rdma::MAX_RDMA_MSG_LEN,
+            instance.id() == old(core).instance_id(),
+            old(self).pull_tier_valid(dst_tier, target),
+            g.valid(old(core), &old(self).channel, old(self).rdma.peer_node),
+        ensures
+            final(core).well_formed(),
+            final(core).all_versions_bound(),
+            final(self).well_formed(final(core)),
+            final(core).node_id_spec() == old(core).node_id_spec(),
+            final(core).instance_id() == old(core).instance_id(),
+            final(core).tiers_spec() == old(core).tiers_spec(),
+            peer_core_step(old(core), final(core), old(self).rdma.timeline_id),
+            peer_foreign_shares_preserved(
+                old(core),
+                final(core),
+                old(self).rdma.active_leases@,
+                final(self).rdma.active_leases@,
+            ),
+            final(self).rdma.timeline_id == old(self).rdma.timeline_id,
+            final(self).rdma.peer_node == old(self).rdma.peer_node,
+            final(self).rdma.qp.ready(),
+            final(self).rdma.qp.state() is ReadyToSend,
+            final(self).rdma.qp.peer() == final(self).rdma.peer_node,
+            final(self).rdma.qp.pd_id() == final(self).rdma.window_pool.pd(),
+            final(self).rdma.qp.source().well_formed(),
+            final(self).rdma.qp.source().source() == old(self).rdma.qp.source().source(),
+            final(self).rdma.qp.source().node() == old(self).rdma.qp.source().node(),
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
+            forall|i: int|
+                0 <= i < final(self).pending_pulls@.len() ==> {
+                    let f = (#[trigger] final(self).pending_pulls@[i]).pull.handle.frame;
+                    old(self).pending_pull_frames().contains(f) || (f.0 < old(
+                        core,
+                    ).frames_spec().metas_spec().len() && old(core).frames_spec().meta(f).state
+                        == STATE_EMPTY)
+                },
+    {
+        hide(CacheCore::well_formed);
+        hide(PeerSession::well_formed);
+        hide(RdmaBackend::well_formed);
+        hide(PeerSession::session_queues_valid);
+        hide(PendingOutboundGrant::valid);
+        hide(PendingInboundGrant::valid);
+        hide(ActiveRemoteLease::valid);
+        hide(super::protocol::statement_replica_valid);
+        hide(replica_valid);
+        hide(complete_receipts);
+        proof {
+            lemma_peer_core_step_refl(core, self.rdma.timeline_id);
+            lemma_foreign_shares_refl(core, self.rdma.active_leases@);
+            self.lemma_pull_tier_valid_implies_tier_valid(core, dst_tier, target);
+            reveal(PendingInboundGrant::valid);
+            assert(self.channel.id() == core.instance_id() && self.channel.local() == core.node())
+                by {
+                reveal(PeerSession::well_formed);
+            };
+        }
+        let mut dup_req = false;
+        let mut idx: usize = 0;
+        while idx < self.pending_pulls.len()
+            invariant
+                idx <= self.pending_pulls@.len(),
+                !dup_req ==> forall|j: int|
+                    0 <= j < idx ==> (#[trigger] self.pending_pulls@[j]).request_id != req_id,
+            decreases self.pending_pulls@.len() - idx,
+        {
+            if self.pending_pulls[idx].request_id == req_id {
+                dup_req = true;
+            }
+            idx += 1;
+        }
+        let (dst_arena, _) = core.catalog().tier_slot(dst_tier);
+        if dup_req || g.meta.request_id != req_id || g.meta.arena_id != arena.0 || dst_arena.0
+            != arena.0 || g.meta.key != key || g.meta.frame_size != core.registered_tier_frame_size(
+            dst_tier,
+        ) as u64 {
+            let ghost before_m = *core;
+            let ghost before_m_leases = self.rdma.active_leases@;
+            let tracked stmt = g.statement.get();
+            let ghost stmt_sub = stmt.submitted;
+            let ghost stmt_facts = stmt.facts;
+            let ghost stmt_closure = stmt.closure();
+            core.merge_peer_statement(
+                Tracked(stmt.submitted),
+                Tracked(stmt.knows),
+                Tracked(stmt.succeeded),
+                Tracked(instance),
+            );
+            proof {
+                self.lemma_session_wf_after_merge_statement(
+                    &before_m,
+                    core,
+                    stmt_sub,
+                    stmt_facts,
+                    stmt_closure,
+                );
+                lemma_peer_core_step_trans(old(core), &before_m, core, self.rdma.timeline_id);
+                lemma_foreign_shares_identical_leases(&before_m, core, before_m_leases);
+                lemma_foreign_shares_trans(
+                    old(core),
+                    &before_m,
+                    core,
+                    old(self).rdma.active_leases@,
+                    before_m_leases,
+                    self.rdma.active_leases@,
+                );
+                assert(transfer::transport::covers(g.share@.frontier(), core.citations()));
+            }
+            self.fetch_release_grant(core, g.tag, req_id, g.share, Tracked(instance));
+            proof {
+                reveal(PeerSession::well_formed);
+                reveal(RdmaBackend::well_formed);
+            }
+            return Err(CoreError::InvalidArgument);
+        }
+        let ghost pre_rm_in = self.pending_inbound_grants@;
+        self.remove_inbound_grants_by_tag(g.tag);
+        proof {
+            reveal(PeerSession::well_formed);
+            reveal(PeerSession::session_queues_valid);
+            assert forall|i: int| 0 <= i < self.pending_inbound_grants@.len() implies (
+            #[trigger] self.pending_inbound_grants@[i]).valid(
+                core,
+                &self.channel,
+                self.rdma.peer_node,
+            ) by {
+                let item = self.pending_inbound_grants@[i];
+                let j = choose|j: int| 0 <= j < pre_rm_in.len() && pre_rm_in[j] == item;
+                assert(pre_rm_in[j].valid(core, &self.channel, self.rdma.peer_node));
+            }
+        }
+        let ghost before_post = *core;
+        let ghost before_post_leases = self.rdma.active_leases@;
+        let ghost g_tag = g.tag;
+        let ghost g_cap_loc = g.cap.slot_ref().loc;
+        let ghost g_share_id = g.share@.share();
+        let ghost orig_share_frontier = g.share@.frontier();
+        let ghost g_cert = g.cert@;
+        let ghost g_meta = g.meta;
+        proof {
+            reveal(PendingInboundGrant::valid);
+            assert(self.channel.received().contains_key(g_tag));
+            assert(self.channel.received()[g_tag] == (GrantKind::ReadShare {
+                slot: g.cap.slot_ref(),
+                share_id: g_share_id,
+            }));
+            assert(g.version_binding@ matches Some(b) && b.instance_id()
+                == cluster_version_instance_id() && b.key() == (
+                g_meta.version.origin_node as NodeId,
+                g_meta.version.seq,
+            ) && b.value() == g_cert.bytes);
+        }
+        let tracked vb = g.version_binding.get().tracked_unwrap();
+        self.reap_pending_pull_completions(core);
+        let pull = match self.fetch_post_pull(
+            core,
+            key,
+            dst_tier,
+            target,
+            g.meta,
+            &g.cap,
+            g.share,
+            g.statement,
+            g.cert,
+            g.revoked,
+            Tracked(instance),
+        ) {
+            Ok(p) => p,
+            Err((e, sh)) => {
+                self.fetch_release_grant(core, g.tag, req_id, sh, Tracked(instance));
+                proof {
+                    reveal(PeerSession::well_formed);
+                    reveal(RdmaBackend::well_formed);
+                    lemma_peer_core_step_trans(
+                        old(core),
+                        &before_post,
+                        core,
+                        self.rdma.timeline_id,
+                    );
+                    lemma_foreign_shares_trans(
+                        old(core),
+                        &before_post,
+                        core,
+                        old(self).rdma.active_leases@,
+                        before_post_leases,
+                        self.rdma.active_leases@,
+                    );
+                    assert forall|i: int| 0 <= i < self.pending_pulls@.len() implies {
+                        let f = (#[trigger] self.pending_pulls@[i]).pull.handle.frame;
+                        old(self).pending_pull_frames().contains(f)
+                    } by {
+                        assert(self.pending_pulls@[i].pull.handle.frame == old(
+                            self,
+                        ).pending_pulls@[i].pull.handle.frame);
+                    }
+                }
+                return Err(e);
+            },
+        };
+        let ghost pre_push_pulls = self.pending_pulls@;
+        let entry = ParkedRdmaPull {
+            request_id: req_id,
+            arena,
+            key,
+            dst_tier,
+            tag: g.tag,
+            pull,
+            status: None,
+            version_binding: Tracked(vb),
+            orig_share_frontier: Ghost(orig_share_frontier),
+        };
+        self.pending_pulls.push(entry);
+        proof {
+            lemma_peer_core_step_trans(old(core), &before_post, core, self.rdma.timeline_id);
+            lemma_foreign_shares_trans(
+                old(core),
+                &before_post,
+                core,
+                old(self).rdma.active_leases@,
+                before_post_leases,
+                self.rdma.active_leases@,
+            );
+            reveal(PeerSession::well_formed);
+            reveal(RdmaBackend::well_formed);
+            reveal(PeerSession::session_queues_valid);
+            reveal(PendingInboundGrant::valid);
+            reveal(pending_pulls_valid_state);
+            reveal(pull_tracked_or_done_state);
+            lemma_core_wf_facts(&before_post);
+            lemma_core_wf_facts(core);
+            lemma_rdma_wf_implies_pull_tracked(
+                &self.rdma,
+                core,
+                entry.pull.wr_id,
+                entry.pull.writer@,
+            );
+            assert(core.catalog_spec().tier_slot_spec(dst_tier.index() as int)
+                == before_post.catalog_spec().tier_slot_spec(dst_tier.index() as int));
+            assert(core.catalog_spec().tier_arena_spec(dst_tier) == arena);
+            assert(entry.pull.valid(&self.rdma, core));
+            assert(self.channel.received().contains_key(g_tag));
+            assert(self.channel.received()[g_tag] is ReadShare);
+            assert(entry.pull.share_cap@.loc()
+                == self.channel.received()[g_tag]->ReadShare_slot.loc);
+            assert(entry.pull.share_cap@.share()
+                == self.channel.received()[g_tag]->ReadShare_share_id);
+            assert(entry.pull.share_cap@.frontier() == (foundation::tracked::Frontier {
+                last_writer: orig_share_frontier.last_writer,
+                readers: orig_share_frontier.readers.insert(entry.pull.writer@),
+            }));
+            assert(transfer::transport::covers(orig_share_frontier, core.citations()));
+            assert(vb.instance_id() == cluster_version_instance_id());
+            assert(vb.key() == (
+                entry.pull.handle.version.origin_node as NodeId,
+                entry.pull.handle.version.seq,
+            ));
+            assert(vb.value() == entry.pull.copy@.source.bytes);
+            assert(entry.valid(&self.rdma, &self.channel, core));
+            assert forall|i: int| 0 <= i < self.pending_pulls@.len() implies {
+                let p = #[trigger] self.pending_pulls@[i];
+                &&& p.valid(&self.rdma, &self.channel, core)
+                &&& (old(self).pending_pull_frames().contains(p.pull.handle.frame) || (
+                p.pull.handle.frame.0 < old(core).frames_spec().metas_spec().len() && old(
+                    core,
+                ).frames_spec().meta(p.pull.handle.frame).state == STATE_EMPTY))
+            } by {
+                if i < pre_push_pulls.len() {
+                    assert(self.pending_pulls@[i] == pre_push_pulls[i]);
+                    assert(old(self).pending_pulls@[i].pull.handle.frame
+                        == self.pending_pulls@[i].pull.handle.frame);
+                }
+            }
+            assert forall|a: int, b: int| 0 <= a < b < self.pending_pulls@.len() implies (
+            #[trigger] self.pending_pulls@[a]).pull.handle.frame != (
+            #[trigger] self.pending_pulls@[b]).pull.handle.frame
+                && self.pending_pulls@[a].request_id != self.pending_pulls@[b].request_id
+                && self.pending_pulls@[a].pull.wr_id != self.pending_pulls@[b].pull.wr_id by {
+                if b < pre_push_pulls.len() {
+                    assert(self.pending_pulls@[a] == pre_push_pulls[a]);
+                    assert(self.pending_pulls@[b] == pre_push_pulls[b]);
+                } else {
+                    assert(self.pending_pulls@[a] == pre_push_pulls[a]);
+                    assert(pre_push_pulls[a].request_id == old(self).pending_pulls@[a].request_id);
+                    assert(old(self).pending_pulls@[a].request_id != req_id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Non-blocking completion attempt for a parked pull identified by `request_id`.
+    /// Polls CQ without blocking, flushes BAR1 visibility via `complete_gdr_slot`
+    /// inside `finish_observed_pull` when targeting GPU memory, publishes on hit,
+    /// and transmits `READ_RELEASE`.
+    #[verifier::rlimit(250)]
+    pub(crate) fn try_complete_pull(
+        &mut self,
+        core: &mut CacheCore,
+        request_id: u64,
+        Tracked(instance): Tracked<&TransferInstance>,
+    ) -> (r: Result<Option<FetchOutcome>, CoreError>)
+        requires
+            old(core).well_formed(),
+            old(core).all_versions_bound(),
+            old(self).well_formed(old(core)),
+            instance.id() == old(core).instance_id(),
+        ensures
+            final(core).well_formed(),
+            final(core).all_versions_bound(),
+            final(self).well_formed(final(core)),
+            final(core).node_id_spec() == old(core).node_id_spec(),
+            final(core).instance_id() == old(core).instance_id(),
+            final(core).tiers_spec() == old(core).tiers_spec(),
+            peer_core_step_retiring(
+                old(core),
+                final(core),
+                old(self).rdma.timeline_id,
+                old(self).pending_pull_frames(),
+            ),
+            peer_foreign_shares_preserved(
+                old(core),
+                final(core),
+                old(self).rdma.active_leases@,
+                final(self).rdma.active_leases@,
+            ),
+            final(self).pending_pull_frames().subset_of(old(self).pending_pull_frames()),
+            final(self).rdma.timeline_id == old(self).rdma.timeline_id,
+            final(self).rdma.peer_node == old(self).rdma.peer_node,
+            final(self).rdma.qp == old(self).rdma.qp,
+            final(self).rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
+    {
+        hide(CacheCore::well_formed);
+        hide(PeerSession::well_formed);
+        hide(RdmaBackend::well_formed);
+        hide(PeerSession::session_queues_valid);
+        hide(PendingOutboundGrant::valid);
+        hide(PendingInboundGrant::valid);
+        hide(ActiveRemoteLease::valid);
+        hide(super::protocol::statement_replica_valid);
+        hide(replica_valid);
+        hide(complete_receipts);
+        let ghost orig_pulls = self.pending_pull_frames();
+        proof {
+            lemma_peer_core_step_refl(core, self.rdma.timeline_id);
+            lemma_peer_core_step_to_retiring(old(core), core, self.rdma.timeline_id, orig_pulls);
+            lemma_foreign_shares_refl(core, self.rdma.active_leases@);
+        }
+        let ghost before_cq_core = *core;
+        let ghost before_cq_self = *self;
+        let ghost before_cq_leases = self.rdma.active_leases@;
+        proof {
+            assert(self.rdma.well_formed(core)) by {
+                reveal(PeerSession::well_formed);
+            }
+        }
+        if let Err(e) = self.rdma.pump_cq_all(core, Tracked(instance)) {
+            proof {
+                lemma_peer_core_step_trans(old(core), &before_cq_core, core, self.rdma.timeline_id);
+                lemma_peer_core_step_to_retiring(
+                    old(core),
+                    core,
+                    self.rdma.timeline_id,
+                    orig_pulls,
+                );
+                lemma_foreign_shares_trans(
+                    old(core),
+                    &before_cq_core,
+                    core,
+                    old(self).rdma.active_leases@,
+                    before_cq_leases,
+                    self.rdma.active_leases@,
+                );
+                lemma_pump_cq_all_preserves_pull_tracked(&before_cq_self.rdma, &self.rdma);
+                Self::lemma_session_wf_after_pump_cq_step(
+                    &before_cq_self,
+                    &*self,
+                    &before_cq_core,
+                    core,
+                );
+            }
+            return Err(e);
+        }
+        proof {
+            lemma_peer_core_step_trans(old(core), &before_cq_core, core, self.rdma.timeline_id);
+            lemma_peer_core_step_to_retiring(old(core), core, self.rdma.timeline_id, orig_pulls);
+            lemma_foreign_shares_trans(
+                old(core),
+                &before_cq_core,
+                core,
+                old(self).rdma.active_leases@,
+                before_cq_leases,
+                self.rdma.active_leases@,
+            );
+            lemma_pump_cq_all_preserves_pull_tracked(&before_cq_self.rdma, &self.rdma);
+            Self::lemma_session_wf_after_pump_cq_step(
+                &before_cq_self,
+                &*self,
+                &before_cq_core,
+                core,
+            );
+        }
+        self.reap_pending_pull_completions(core);
+        let mut found: Option<usize> = None;
+        let mut i: usize = 0;
+        while i < self.pending_pulls.len()
+            invariant
+                i <= self.pending_pulls@.len(),
+                found matches Some(idx) ==> idx < self.pending_pulls@.len()
+                    && self.pending_pulls@[idx as int].status is Some,
+            decreases self.pending_pulls@.len() - i,
+        {
+            if self.pending_pulls[i].request_id == request_id
+                && self.pending_pulls[i].status.is_some() {
+                found = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let Some(idx) = found else {
+            return Ok(None);
+        };
+        let ghost before_fin = *core;
+        let ghost before_fin_leases = self.rdma.active_leases@;
+        let ghost before_rm_pulls = self.pending_pulls@;
+        let p = self.pending_pulls.swap_remove(idx);
+        let pull_frame = p.pull.handle.frame;
+        let status = p.status.unwrap();
+        let Tracked(vb) = p.version_binding;
+        proof {
+            reveal(PeerSession::well_formed);
+            reveal(RdmaBackend::well_formed);
+            reveal(PeerSession::session_queues_valid);
+            reveal(pending_pulls_valid_state);
+            assert(p == before_rm_pulls[idx as int]);
+            assert(p.valid(&self.rdma, &self.channel, core));
+            assert forall|k: int| 0 <= k < self.pending_pulls@.len() implies {
+                let q = #[trigger] self.pending_pulls@[k];
+                &&& q.valid(&self.rdma, &self.channel, core)
+                &&& q.pull.handle.frame != pull_frame
+            } by {
+                let ok = if k == idx as int {
+                    (before_rm_pulls.len() - 1) as int
+                } else {
+                    k
+                };
+                assert(self.pending_pulls@[k] == before_rm_pulls[ok]);
+                assert(ok != idx as int);
+            }
+            assert forall|a: int, b: int| 0 <= a < b < self.pending_pulls@.len() implies (
+            #[trigger] self.pending_pulls@[a]).pull.handle.frame != (
+            #[trigger] self.pending_pulls@[b]).pull.handle.frame
+                && self.pending_pulls@[a].request_id != self.pending_pulls@[b].request_id
+                && self.pending_pulls@[a].pull.wr_id != self.pending_pulls@[b].pull.wr_id by {
+                let oa = if a == idx as int {
+                    (before_rm_pulls.len() - 1) as int
+                } else {
+                    a
+                };
+                let ob = if b == idx as int {
+                    (before_rm_pulls.len() - 1) as int
+                } else {
+                    b
+                };
+                assert(self.pending_pulls@[a] == before_rm_pulls[oa]);
+                assert(self.pending_pulls@[b] == before_rm_pulls[ob]);
+                assert(oa != ob);
+            }
+            if status.is_ok() {
+                assert(event_succeeded(core.ledger_spec()@, core.node(), p.pull.writer@));
+            }
+        }
+        let res = self.finish_observed_pull(
+            core,
+            p.tag,
+            p.request_id,
+            p.pull,
+            status,
+            Tracked(vb),
+            p.orig_share_frontier,
+            Tracked(instance),
+        );
+        proof {
+            assert(orig_pulls.contains(pull_frame)) by {
+                assert(old(self).pending_pulls@[idx as int].pull.handle.frame == pull_frame);
+            }
+            assert(self.pending_pull_frames().subset_of(orig_pulls)) by {
+                assert forall|f: FrameId| #[trigger]
+                    self.pending_pull_frames().contains(f) implies orig_pulls.contains(f) by {
+                    let k = choose|k: int|
+                        0 <= k < self.pending_pulls@.len() && (
+                        #[trigger] self.pending_pulls@[k]).pull.handle.frame == f;
+                    let orig_k = if k == idx as int {
+                        (old(self).pending_pulls@.len() - 1) as int
+                    } else {
+                        k
+                    };
+                    assert(old(self).pending_pulls@[orig_k].pull.handle.frame == f);
+                }
+            }
+            lemma_peer_core_step_retiring_except(
+                &before_fin,
+                core,
+                self.rdma.timeline_id,
+                pull_frame,
+                orig_pulls,
+            );
+            lemma_peer_core_step_retiring_trans(
+                old(core),
+                &before_fin,
+                core,
+                self.rdma.timeline_id,
+                orig_pulls,
+            );
+            lemma_foreign_shares_trans(
+                old(core),
+                &before_fin,
+                core,
+                old(self).rdma.active_leases@,
+                before_fin_leases,
+                self.rdma.active_leases@,
+            );
+        }
+        Ok(Some(res?))
+    }
+
+    /// Poll CQ once and complete every parked pull whose RDMA READ has finished.
+    #[verifier::rlimit(250)]
+    pub(crate) fn try_complete_ready_pulls(
+        &mut self,
+        core: &mut CacheCore,
+        Tracked(instance): Tracked<&TransferInstance>,
+    ) -> (r: Result<Vec<(u64, ArenaId, ObjectKey, FetchOutcome)>, CoreError>)
+        requires
+            old(core).well_formed(),
+            old(core).all_versions_bound(),
+            old(self).well_formed(old(core)),
+            instance.id() == old(core).instance_id(),
+        ensures
+            final(core).well_formed(),
+            final(core).all_versions_bound(),
+            final(self).well_formed(final(core)),
+            final(core).node_id_spec() == old(core).node_id_spec(),
+            final(core).instance_id() == old(core).instance_id(),
+            final(core).tiers_spec() == old(core).tiers_spec(),
+            peer_core_step_retiring(
+                old(core),
+                final(core),
+                old(self).rdma.timeline_id,
+                old(self).pending_pull_frames(),
+            ),
+            peer_foreign_shares_preserved(
+                old(core),
+                final(core),
+                old(self).rdma.active_leases@,
+                final(self).rdma.active_leases@,
+            ),
+            final(self).pending_pull_frames().subset_of(old(self).pending_pull_frames()),
+            final(self).rdma.timeline_id == old(self).rdma.timeline_id,
+            final(self).rdma.peer_node == old(self).rdma.peer_node,
+            final(self).rdma.qp == old(self).rdma.qp,
+            final(self).rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
+            final(self).rdma.host_mrs == old(self).rdma.host_mrs,
+            final(self).rdma.gpu_mrs == old(self).rdma.gpu_mrs,
+    {
+        hide(CacheCore::well_formed);
+        hide(PeerSession::well_formed);
+        hide(RdmaBackend::well_formed);
+        hide(PeerSession::session_queues_valid);
+        hide(PendingOutboundGrant::valid);
+        hide(PendingInboundGrant::valid);
+        hide(ActiveRemoteLease::valid);
+        hide(super::protocol::statement_replica_valid);
+        hide(replica_valid);
+        hide(complete_receipts);
+        let ghost orig_pulls = self.pending_pull_frames();
+        proof {
+            lemma_peer_core_step_refl(core, self.rdma.timeline_id);
+            lemma_peer_core_step_to_retiring(old(core), core, self.rdma.timeline_id, orig_pulls);
+            lemma_foreign_shares_refl(core, self.rdma.active_leases@);
+        }
+        let mut completed: Vec<(u64, ArenaId, ObjectKey, FetchOutcome)> = Vec::new();
+        let ghost before_cq_core = *core;
+        let ghost before_cq_self = *self;
+        let ghost before_cq_leases = self.rdma.active_leases@;
+        proof {
+            assert(self.rdma.well_formed(core)) by {
+                reveal(PeerSession::well_formed);
+            }
+        }
+        if let Err(e) = self.rdma.pump_cq_all(core, Tracked(instance)) {
+            proof {
+                lemma_peer_core_step_trans(old(core), &before_cq_core, core, self.rdma.timeline_id);
+                lemma_peer_core_step_to_retiring(
+                    old(core),
+                    core,
+                    self.rdma.timeline_id,
+                    orig_pulls,
+                );
+                lemma_foreign_shares_trans(
+                    old(core),
+                    &before_cq_core,
+                    core,
+                    old(self).rdma.active_leases@,
+                    before_cq_leases,
+                    self.rdma.active_leases@,
+                );
+                lemma_pump_cq_all_preserves_pull_tracked(&before_cq_self.rdma, &self.rdma);
+                Self::lemma_session_wf_after_pump_cq_step(
+                    &before_cq_self,
+                    &*self,
+                    &before_cq_core,
+                    core,
+                );
+            }
+            return Err(e);
+        }
+        proof {
+            lemma_peer_core_step_trans(old(core), &before_cq_core, core, self.rdma.timeline_id);
+            lemma_peer_core_step_to_retiring(old(core), core, self.rdma.timeline_id, orig_pulls);
+            lemma_foreign_shares_trans(
+                old(core),
+                &before_cq_core,
+                core,
+                old(self).rdma.active_leases@,
+                before_cq_leases,
+                self.rdma.active_leases@,
+            );
+            lemma_pump_cq_all_preserves_pull_tracked(&before_cq_self.rdma, &self.rdma);
+            Self::lemma_session_wf_after_pump_cq_step(
+                &before_cq_self,
+                &*self,
+                &before_cq_core,
+                core,
+            );
+        }
+        self.reap_pending_pull_completions(core);
+        let mut i: usize = 0;
+        while i < self.pending_pulls.len()
+            invariant
+                i <= self.pending_pulls@.len(),
+                core.well_formed(),
+                core.all_versions_bound(),
+                self.well_formed(core),
+                instance.id() == core.instance_id(),
+                core.node_id_spec() == old(core).node_id_spec(),
+                core.instance_id() == old(core).instance_id(),
+                core.tiers_spec() == old(core).tiers_spec(),
+                peer_core_step_retiring(old(core), core, old(self).rdma.timeline_id, orig_pulls),
+                orig_pulls == old(self).pending_pull_frames(),
+                self.pending_pull_frames().subset_of(orig_pulls),
+                peer_foreign_shares_preserved(
+                    old(core),
+                    core,
+                    old(self).rdma.active_leases@,
+                    self.rdma.active_leases@,
+                ),
+                self.rdma.timeline_id == old(self).rdma.timeline_id,
+                self.rdma.peer_node == old(self).rdma.peer_node,
+                self.rdma.qp == old(self).rdma.qp,
+                self.rdma.window_pool.pd() == old(self).rdma.window_pool.pd(),
+                self.rdma.host_mrs == old(self).rdma.host_mrs,
+                self.rdma.gpu_mrs == old(self).rdma.gpu_mrs,
+            decreases self.pending_pulls@.len() - i,
+        {
+            if self.pending_pulls[i].status.is_some() {
+                let ghost before_fin = *core;
+                let ghost before_fin_leases = self.rdma.active_leases@;
+                let ghost before_pulls_seq = self.pending_pulls@;
+                let ghost before_pulls_set = self.pending_pull_frames();
+                let p = self.pending_pulls.swap_remove(i);
+                let pull_frame = p.pull.handle.frame;
+                let status = p.status.unwrap();
+                let Tracked(vb) = p.version_binding;
+                let req_id = p.request_id;
+                let arena = p.arena;
+                let key = p.key;
+                proof {
+                    reveal(PeerSession::well_formed);
+                    reveal(PeerSession::session_queues_valid);
+                    reveal(pending_pulls_valid_state);
+                    assert(p == before_pulls_seq[i as int]);
+                    assert(p.valid(&self.rdma, &self.channel, core));
+                    assert forall|k: int| 0 <= k < self.pending_pulls@.len() implies {
+                        let q = #[trigger] self.pending_pulls@[k];
+                        &&& q.valid(&self.rdma, &self.channel, core)
+                        &&& q.pull.handle.frame != pull_frame
+                    } by {
+                        let ok = if k == i as int {
+                            (before_pulls_seq.len() - 1) as int
+                        } else {
+                            k
+                        };
+                        assert(self.pending_pulls@[k] == before_pulls_seq[ok]);
+                        assert(ok != i as int);
+                    }
+                    assert forall|a: int, b: int| 0 <= a < b < self.pending_pulls@.len() implies (
+                    #[trigger] self.pending_pulls@[a]).pull.handle.frame != (
+                    #[trigger] self.pending_pulls@[b]).pull.handle.frame
+                        && self.pending_pulls@[a].request_id != self.pending_pulls@[b].request_id
+                        && self.pending_pulls@[a].pull.wr_id
+                        != self.pending_pulls@[b].pull.wr_id by {
+                        let oa = if a == i as int {
+                            (before_pulls_seq.len() - 1) as int
+                        } else {
+                            a
+                        };
+                        let ob = if b == i as int {
+                            (before_pulls_seq.len() - 1) as int
+                        } else {
+                            b
+                        };
+                        assert(self.pending_pulls@[a] == before_pulls_seq[oa]);
+                        assert(self.pending_pulls@[b] == before_pulls_seq[ob]);
+                        assert(oa != ob);
+                    }
+                    if status.is_ok() {
+                        assert(event_succeeded(core.ledger_spec()@, core.node(), p.pull.writer@));
+                    }
+                    assert(before_pulls_set.contains(pull_frame)) by {
+                        assert(before_pulls_seq[i as int].pull.handle.frame == pull_frame);
+                    }
+                    assert(self.pending_pull_frames().subset_of(before_pulls_set)) by {
+                        assert forall|f: FrameId| #[trigger]
+                            self.pending_pull_frames().contains(
+                                f,
+                            ) implies before_pulls_set.contains(f) by {
+                            let k = choose|k: int|
+                                0 <= k < self.pending_pulls@.len() && (
+                                #[trigger] self.pending_pulls@[k]).pull.handle.frame == f;
+                            let orig_k = if k == i as int {
+                                (before_pulls_seq.len() - 1) as int
+                            } else {
+                                k
+                            };
+                            assert(before_pulls_seq[orig_k].pull.handle.frame == f);
+                        }
+                    }
+                }
+                match self.finish_observed_pull(
+                    core,
+                    p.tag,
+                    req_id,
+                    p.pull,
+                    status,
+                    Tracked(vb),
+                    p.orig_share_frontier,
+                    Tracked(instance),
+                ) {
+                    Ok(outcome) => {
+                        completed.push((req_id, arena, key, outcome));
+                    },
+                    Err(e) => {
+                        proof {
+                            assert(before_pulls_set.contains(pull_frame));
+                            assert(orig_pulls.contains(pull_frame));
+                            assert(self.pending_pull_frames().subset_of(before_pulls_set)) by {
+                                assert forall|f: FrameId| #[trigger]
+                                    self.pending_pull_frames().contains(
+                                        f,
+                                    ) implies before_pulls_set.contains(f) by {
+                                    let k = choose|k: int|
+                                        0 <= k < self.pending_pulls@.len() && (
+                                        #[trigger] self.pending_pulls@[k]).pull.handle.frame == f;
+                                    let orig_k = if k == i as int {
+                                        (before_pulls_seq.len() - 1) as int
+                                    } else {
+                                        k
+                                    };
+                                    assert(before_pulls_seq[orig_k].pull.handle.frame == f);
+                                }
+                            }
+                            assert(self.pending_pull_frames().subset_of(orig_pulls));
+                            lemma_peer_core_step_retiring_except(
+                                &before_fin,
+                                core,
+                                self.rdma.timeline_id,
+                                pull_frame,
+                                orig_pulls,
+                            );
+                            lemma_peer_core_step_retiring_trans(
+                                old(core),
+                                &before_fin,
+                                core,
+                                self.rdma.timeline_id,
+                                orig_pulls,
+                            );
+                            lemma_foreign_shares_trans(
+                                old(core),
+                                &before_fin,
+                                core,
+                                old(self).rdma.active_leases@,
+                                before_fin_leases,
+                                self.rdma.active_leases@,
+                            );
+                        }
+                        return Err(e);
+                    },
+                }
+                proof {
+                    assert(before_pulls_set.contains(pull_frame));
+                    assert(orig_pulls.contains(pull_frame));
+                    assert(self.pending_pull_frames().subset_of(before_pulls_set)) by {
+                        assert forall|f: FrameId| #[trigger]
+                            self.pending_pull_frames().contains(
+                                f,
+                            ) implies before_pulls_set.contains(f) by {
+                            let k = choose|k: int|
+                                0 <= k < self.pending_pulls@.len() && (
+                                #[trigger] self.pending_pulls@[k]).pull.handle.frame == f;
+                            let orig_k = if k == i as int {
+                                (before_pulls_seq.len() - 1) as int
+                            } else {
+                                k
+                            };
+                            assert(before_pulls_seq[orig_k].pull.handle.frame == f);
+                        }
+                    }
+                    assert(self.pending_pull_frames().subset_of(orig_pulls));
+                    lemma_peer_core_step_retiring_except(
+                        &before_fin,
+                        core,
+                        self.rdma.timeline_id,
+                        pull_frame,
+                        orig_pulls,
+                    );
+                    lemma_peer_core_step_retiring_trans(
+                        old(core),
+                        &before_fin,
+                        core,
+                        self.rdma.timeline_id,
+                        orig_pulls,
+                    );
+                    lemma_foreign_shares_trans(
+                        old(core),
+                        &before_fin,
+                        core,
+                        old(self).rdma.active_leases@,
+                        before_fin_leases,
+                        self.rdma.active_leases@,
+                    );
+                }
+            } else {
+                i += 1;
+            }
+        }
+        Ok(completed)
+    }
+
+    /// Preserve `PeerSession::well_formed` across dynamic tier/arena registration (`core_tier_append`).
+    pub(crate) proof fn lemma_core_tier_append_preserves_peer(
+        &self,
+        before: &CacheCore,
+        after: &CacheCore,
+    )
+        requires
+            before.well_formed(),
+            after.well_formed(),
+            self.well_formed(before),
+            crate::backends::device::core_tier_append(before, after),
+        ensures
+            self.well_formed(after),
+    {
+        hide(CacheCore::well_formed);
+        hide(super::protocol::statement_replica_valid);
+        hide(replica_valid);
+        hide(complete_receipts);
+        hide(rdma_window_wf);
+        hide(rdma_pool_slots_owned_by_leases);
+        hide(rdma_control_leases_match_cq);
+        lemma_core_wf_facts(before);
+        lemma_core_wf_facts(after);
+        reveal(FrameTable::shape);
+        reveal(PeerSession::well_formed);
+        reveal(PeerSession::session_queues_valid);
+        reveal(pending_pulls_valid_state);
+        reveal(RdmaBackend::well_formed);
+        reveal(rdma_leases_valid);
+        reveal(PendingOutboundGrant::valid);
+        reveal(PendingInboundGrant::valid);
+        reveal(ActiveRemoteLease::valid);
+        assert forall|i: int| 0 <= i < self.rdma.host_mrs@.len() implies {
+            let s = #[trigger] self.rdma.host_mrs@[i];
+            s.well_formed(after, self.rdma.window_pool.pd())
+        } by {
+            let s = self.rdma.host_mrs@[i];
+            assert(s.well_formed(before, self.rdma.window_pool.pd()));
+            crate::backends::device::lemma_slab_bound_tier_append(
+                before,
+                after,
+                s.tier,
+                s.first_frame,
+                s.num_frames,
+                s.mr.space(),
+            );
+        }
+        assert forall|i: int| 0 <= i < self.rdma.gpu_mrs@.len() implies {
+            let s = #[trigger] self.rdma.gpu_mrs@[i];
+            s.well_formed(after, self.rdma.window_pool.pd())
+        } by {
+            let s = self.rdma.gpu_mrs@[i];
+            assert(s.well_formed(before, self.rdma.window_pool.pd()));
+            crate::backends::device::lemma_slab_bound_tier_append(
+                before,
+                after,
+                s.tier,
+                s.first_frame,
+                s.num_frames,
+                s.mr.space(),
+            );
+        }
+        assert(after.timelines_spec().kinds_spec()[self.rdma.timeline_id as int]
+            == before.timelines_spec().kinds_spec()[self.rdma.timeline_id as int]);
+        assert(rdma_window_wf(
+            self.rdma.in_flight_ops,
+            self.rdma.bitmap,
+            &after.timelines_spec(),
+            self.rdma.timeline_id,
+            &after.ledger_spec()@,
+            rdma::CqSnapshot::of(self.rdma.cq),
+            after.instance_id(),
+            self.rdma.next_control_wr_id,
+        )) by {
+            reveal(rdma_window_wf);
+            assert(after.timelines_spec().well_formed(
+                after.instance_id(),
+                after.node(),
+                &after.ledger_spec()@,
+            )) by {
+                reveal(CacheCore::well_formed);
+            }
+            let t = self.rdma.timeline_id;
+            assert(after.timelines_spec().next_seq_spec()[t as int]
+                == before.timelines_spec().next_seq_spec()[t as int]);
+            assert(after.timelines_spec().confirmed_seq_spec()[t as int]
+                == before.timelines_spec().confirmed_seq_spec()[t as int]);
+            assert(after.timelines_spec().events_spec()@ == before.timelines_spec().events_spec()@);
+        }
+        assert(completed_pulls_wf(
+            self.rdma.completed_pulls,
+            &after.timelines_spec(),
+            self.rdma.timeline_id,
+            self.rdma.cq.observer(),
+            &after.ledger_spec()@,
+        )) by {
+            let t = self.rdma.timeline_id;
+            assert(after.timelines_spec().next_seq_spec()[t as int]
+                == before.timelines_spec().next_seq_spec()[t as int]);
+            assert(after.timelines_spec().events_spec()@ == before.timelines_spec().events_spec()@);
+        }
+        assert forall|i: int| 0 <= i < self.active_grants@.len() implies {
+            let g = #[trigger] self.active_grants@[i];
+            &&& g.grant_tag < self.next_grant_tag
+            &&& g.frame.0 < after.frames_spec().metas_spec().len()
+            &&& self.rdma.lease_index_spec(g.handle) matches Some(idx) && {
+                let lease = self.rdma.active_leases@[idx];
+                &&& lease.frame == g.frame
+                &&& lease.state == RemoteLeaseState::Bound
+                &&& self.channel.sent().contains_key(g.grant_tag)
+                &&& self.channel.sent()[g.grant_tag] == (GrantKind::ReadShare {
+                    slot: after.frames_spec().frame(g.frame).slot,
+                    share_id: lease.share@,
+                })
+            }
+        } by {
+            let g = self.active_grants@[i];
+            assert(g.frame.0 < before.frames_spec().metas_spec().len());
+            assert(after.frames_spec().ghosts_spec()@[g.frame.0 as nat]
+                == before.frames_spec().ghosts_spec()@[g.frame.0 as nat]);
+        }
+        assert forall|i: int| 0 <= i < self.rdma.active_leases@.len() implies (
+        #[trigger] self.rdma.active_leases@[i]).valid(
+            &self.rdma.window_pool,
+            &self.rdma.qp,
+            after,
+        ) by {
+            let l = self.rdma.active_leases@[i];
+            assert(l.valid(&self.rdma.window_pool, &self.rdma.qp, before));
+            assert(l.frame.0 < before.frames_spec().metas_spec().len());
+            assert(after.frames_spec().ghosts_spec()@[l.frame.0 as nat]
+                == before.frames_spec().ghosts_spec()@[l.frame.0 as nat]);
+        }
+        assert forall|i: int| 0 <= i < self.pending_outbound_grants@.len() implies (
+        #[trigger] self.pending_outbound_grants@[i]).valid(&self.rdma, after) by {
+            let g = self.pending_outbound_grants@[i];
+            assert(g.valid(&self.rdma, before));
+            assert(g.frame.0 < before.frames_spec().metas_spec().len());
+            let t = before.frames_spec().frame(g.frame).tier;
+            assert(before.frames_spec().valid_frame(g.frame, before.kernel_view())) by {
+                reveal(CacheCore::well_formed);
+            };
+            assert(t.valid(before.tiers_spec().len()));
+            assert(after.catalog_spec().tier_slot_spec(t.index() as int)
+                == before.catalog_spec().tier_slot_spec(t.index() as int));
+        }
+        assert forall|i: int| 0 <= i < self.pending_pulls@.len() implies (
+        #[trigger] self.pending_pulls@[i]).valid(&self.rdma, &self.channel, after) by {
+            let p = self.pending_pulls@[i];
+            assert(p.valid(&self.rdma, &self.channel, before));
+            assert(p.pull.handle.frame.0 < before.frames_spec().metas_spec().len());
+            assert(after.frames_spec().ghosts_spec()@[p.pull.handle.frame.0 as nat]
+                == before.frames_spec().ghosts_spec()@[p.pull.handle.frame.0 as nat]);
+            assert(after.frames_spec().tier_frame_sizes_spec()@[p.dst_tier.index() as int]
+                == before.frames_spec().tier_frame_sizes_spec()@[p.dst_tier.index() as int]);
+            assert(after.catalog_spec().tier_slots_spec()[p.dst_tier.index() as int]
+                == before.catalog_spec().tier_slots_spec()[p.dst_tier.index() as int]);
+            assert(after.timelines_spec().kinds_spec()[self.rdma.timeline_id as int]
+                == before.timelines_spec().kinds_spec()[self.rdma.timeline_id as int]);
+            assert(after.timelines_spec().issued(self.rdma.timeline_id, p.pull.wr_id));
+            assert(after.timelines_spec().events_spec()@[(self.rdma.timeline_id, p.pull.wr_id)]
+                == before.timelines_spec().events_spec()@[(self.rdma.timeline_id, p.pull.wr_id)]);
+        }
+    }
+
+    pub(crate) fn attach_registered_host_slab(
+        &mut self,
+        core: &CacheCore,
+        slab: RegisteredSlab,
+    ) -> (r: BackendResult<()>)
+        requires
+            core.well_formed(),
+            old(self).well_formed(core),
+            old(self).rdma_spec().host_mr_for_tier_spec(slab.tier_spec()) is None,
+            slab.well_formed(core, old(self).rdma_spec().window_pool_spec().pd()),
+            slab.mr_spec().gpu_device_spec() is None,
+        ensures
+            final(self).well_formed(core),
+            final(self).rdma.timeline_id == old(self).rdma.timeline_id,
+            final(self).rdma.peer_node == old(self).rdma.peer_node,
+            final(self).rdma.qp == old(self).rdma.qp,
+            final(self).rdma.cq == old(self).rdma.cq,
+            final(self).rdma.window_pool == old(self).rdma.window_pool,
+            final(self).rdma.active_leases == old(self).rdma.active_leases,
+            final(self).pending_pulls == old(self).pending_pulls,
+            final(self).channel == old(self).channel,
+            r.is_ok() ==> final(self).rdma_spec().host_mr_for_tier_spec(slab.tier_spec()) == Some(
+                slab,
+            ),
+            r.is_err() ==> *final(self) == *old(self),
+    {
+        hide(CacheCore::well_formed);
+        hide(PeerSession::well_formed);
+        hide(RdmaBackend::well_formed);
+        hide(PeerSession::session_queues_valid);
+        hide(PendingOutboundGrant::valid);
+        hide(PendingInboundGrant::valid);
+        hide(pending_pulls_valid_state);
+        proof {
+            reveal(PeerSession::well_formed);
+            reveal(PeerSession::session_queues_valid);
+        }
+        let res = self.rdma.attach_registered_host_slab_inner(core, slab);
+        proof {
+            reveal(PeerSession::well_formed);
+            reveal(PeerSession::session_queues_valid);
+            assert forall|i: int| 0 <= i < self.pending_outbound_grants@.len() implies (
+            #[trigger] self.pending_outbound_grants@[i]).valid(&self.rdma, core) by {
+                reveal(PendingOutboundGrant::valid);
+                assert(old(self).pending_outbound_grants@[i].valid(&old(self).rdma, core));
+            }
+        }
+        res
+    }
+
+    pub(crate) fn attach_registered_gpu_slab(
+        &mut self,
+        core: &CacheCore,
+        slab: RegisteredSlab,
+    ) -> (r: BackendResult<()>)
+        requires
+            core.well_formed(),
+            old(self).well_formed(core),
+            old(self).rdma_spec().gpu_mr_for_tier_spec(slab.tier_spec()) is None,
+            slab.well_formed(core, old(self).rdma_spec().window_pool_spec().pd()),
+            slab.mr_spec().gpu_device_spec() is Some,
+        ensures
+            final(self).well_formed(core),
+            final(self).rdma.timeline_id == old(self).rdma.timeline_id,
+            final(self).rdma.peer_node == old(self).rdma.peer_node,
+            final(self).rdma.qp == old(self).rdma.qp,
+            final(self).rdma.cq == old(self).rdma.cq,
+            final(self).rdma.window_pool == old(self).rdma.window_pool,
+            final(self).rdma.active_leases == old(self).rdma.active_leases,
+            final(self).pending_pulls == old(self).pending_pulls,
+            final(self).channel == old(self).channel,
+            r.is_ok() ==> final(self).rdma_spec().gpu_mr_for_tier_spec(slab.tier_spec()) == Some(
+                slab,
+            ),
+            r.is_err() ==> *final(self) == *old(self),
+    {
+        hide(CacheCore::well_formed);
+        hide(PeerSession::well_formed);
+        hide(RdmaBackend::well_formed);
+        hide(PeerSession::session_queues_valid);
+        hide(PendingOutboundGrant::valid);
+        hide(PendingInboundGrant::valid);
+        hide(pending_pulls_valid_state);
+        let ghost prev_gpu_mrs = self.rdma.gpu_mrs@;
+        proof {
+            reveal(PeerSession::well_formed);
+            reveal(PeerSession::session_queues_valid);
+        }
+        let res = self.rdma.attach_registered_gpu_slab_inner(core, slab);
+        proof {
+            reveal(PeerSession::well_formed);
+            reveal(PeerSession::session_queues_valid);
+            reveal(pending_pulls_valid_state);
+            assert forall|i: int| 0 <= i < self.pending_outbound_grants@.len() implies (
+            #[trigger] self.pending_outbound_grants@[i]).valid(&self.rdma, core) by {
+                reveal(PendingOutboundGrant::valid);
+                assert(old(self).pending_outbound_grants@[i].valid(&old(self).rdma, core));
+            }
+            if res.is_ok() {
+                assert forall|i: int| 0 <= i < self.pending_pulls@.len() implies (
+                #[trigger] self.pending_pulls@[i]).valid_with(
+                    self.rdma.timeline_id,
+                    self.rdma.gpu_mrs@,
+                    self.rdma.pending(),
+                    self.rdma.completed_pulls,
+                    self.channel.received(),
+                    core,
+                ) by {
+                    let p = self.pending_pulls@[i];
+                    assert(p.valid_with(
+                        old(self).rdma.timeline_id,
+                        prev_gpu_mrs,
+                        old(self).rdma.pending(),
+                        old(self).rdma.completed_pulls,
+                        old(self).channel.received(),
+                        core,
+                    ));
+                    if p.pull.target is GpuGdr && p.pull.dst_token@ is GpuGdr {
+                        let f = p.pull.handle.frame;
+                        let old_s = RdmaBackend::slab_for_frame_spec(prev_gpu_mrs, f).unwrap();
+                        let k = choose|k: int|
+                            0 <= k < prev_gpu_mrs.len() && (#[trigger] prev_gpu_mrs[k]).owns(f);
+                        assert(self.rdma.gpu_mrs@[k] == prev_gpu_mrs[k]);
+                        assert(self.rdma.gpu_mrs@[k].owns(f));
+                        assert(exists|j: int|
+                            0 <= j < self.rdma.gpu_mrs@.len() && (
+                            #[trigger] self.rdma.gpu_mrs@[j]).owns(f));
+                        let idx = choose|j: int|
+                            0 <= j < self.rdma.gpu_mrs@.len() && (
+                            #[trigger] self.rdma.gpu_mrs@[j]).owns(f);
+                        self.rdma.lemma_mr_frame_ownership_disjoint(core, f);
+                        assert(idx == k);
+                        assert(RdmaBackend::slab_for_frame_spec(self.rdma.gpu_mrs@, f) == Some(
+                            old_s,
+                        ));
+                    }
+                }
+            }
+        }
+        res
     }
 }
 

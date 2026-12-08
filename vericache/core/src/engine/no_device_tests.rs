@@ -1,14 +1,11 @@
-#[cfg(feature = "rdma")]
-use super::DistributedEngine;
-use super::LocalEngine;
-#[cfg(feature = "rdma")]
-use crate::backends::DeviceAttachment;
+use super::nvme_storage::empty_nvme_storage;
+use super::{CacheEngine, NoTransport};
 use crate::backends::host::HostBackend;
 #[cfg(all(feature = "rdma", verus_only))]
 use crate::backends::lemma_core_wf_facts;
-use crate::backends::{BackendResult, NoDevice};
 #[cfg(verus_only)]
 use crate::backends::{alloc_fresh_for_core, source_fresh_for_ledger};
+use crate::backends::{BackendResult, NoDevice};
 #[cfg(verus_only)]
 use crate::frame::STATE_DRAINING;
 use crate::frame::STATE_EMPTY;
@@ -17,7 +14,6 @@ use crate::spec::{CoreError, ObjectKey, Ticket};
 use transfer_core::context::*;
 #[cfg(verus_only)]
 use transfer_core::domain::EventSourceKind;
-#[cfg(feature = "rdma")]
 use transfer_core::transport::ByteTransport;
 use vstd::prelude::*;
 
@@ -25,7 +21,7 @@ verus! {
 
 const FRAME_SIZE: usize = 4096;
 
-/// The distributed engine starts with an empty peer set.
+/// Test transport whose send/recv calls return `Err(())`.
 #[cfg(feature = "rdma")]
 struct ClosedTransport;
 
@@ -38,6 +34,10 @@ impl ByteTransport for ClosedTransport {
     }
 
     fn recv_frame(&mut self) -> Result<Vec<u8>, Self::Error> {
+        Err(())
+    }
+
+    fn try_recv_frame(&mut self) -> Result<Option<Vec<u8>>, Self::Error> {
         Err(())
     }
 }
@@ -62,7 +62,8 @@ fn attach_host(
         final(core).well_formed(),
         final(core).instance_id() == old(core).instance_id(),
         final(core).node() == old(core).node(),
-        final(core).spec_spec() == old(core).spec_spec(),
+        final(core).spec_spec()@.catalog == old(core).spec_spec()@.catalog,
+        final(core).spec_spec()@.versions == old(core).spec_spec()@.versions,
         final(core).version_registry_spec() == old(core).version_registry_spec(),
         final(alloc).well_formed(),
         final(alloc).id() == old(alloc).id(),
@@ -114,7 +115,13 @@ fn host_only_roundtrips() -> BackendResult<(Vec<u8>, Option<Vec<u8>>)> {
         Tracked(alloc.borrow_mut()),
         Tracked(events.borrow_mut()),
     )?;
-    let mut local = LocalEngine::<NoDevice>::new(local_core, &local_host, local_ctx, None, None)?;
+    let mut local = CacheEngine::<NoTransport, NoDevice>::new_local(
+        local_core,
+        local_host,
+        local_ctx,
+        None,
+        empty_nvme_storage(),
+    )?;
     assert(local.device_spec() is None);
     let local_data = vec![0x21u8; FRAME_SIZE];
     let (local_version, local_frame) = local.put_host(
@@ -149,7 +156,9 @@ fn host_only_roundtrips() -> BackendResult<(Vec<u8>, Option<Vec<u8>>)> {
     local.release_lease(Tracked(instance.borrow()), lease.handle, lease.cap, Ticket::NONE)?;
     local.evict_frame(local_frame)?;
     assert(local.core_spec().frame_state_spec(local_frame) == STATE_DRAINING);
-    let local_tier = local.host_tier();
+    let Some(local_tier) = local.host_tier() else {
+        return Err(CoreError::UnsupportedTier);
+    };
     if local.reclaim_draining(local_tier, 1)? != 1
         || !matches!(local.core().frame_state(local_frame), Some(STATE_EMPTY)) {
         return Err(CoreError::WouldConflict);
@@ -177,12 +186,14 @@ fn host_only_roundtrips() -> BackendResult<(Vec<u8>, Option<Vec<u8>>)> {
             lemma_core_wf_facts(&dist_core);
             assert(dist_core.all_versions_bound());
         }
-        let mut dist = DistributedEngine::<ClosedTransport, NoDevice>::new_multi_peer(
+        let mut dist_hosts = Vec::new();
+        dist_hosts.push(dist_host);
+        let mut dist = CacheEngine::<ClosedTransport, NoDevice>::new(
             dist_core,
-            &dist_host,
+            dist_hosts,
             dist_ctx,
-            DeviceAttachment::None,
-            None,
+            Vec::new(),
+            empty_nvme_storage(),
             Vec::new(),
         )?;
         assert(dist.device_spec() is None);
@@ -223,7 +234,9 @@ fn host_only_roundtrips() -> BackendResult<(Vec<u8>, Option<Vec<u8>>)> {
         dist.release_lease(Tracked(instance.borrow()), lease.handle, lease.cap, Ticket::NONE)?;
         dist.evict_frame(dist_frame)?;
         assert(dist.core_spec().frame_state_spec(dist_frame) == STATE_DRAINING);
-        let dist_tier = dist.host_tier();
+        let Some(dist_tier) = dist.host_tier() else {
+            return Err(CoreError::UnsupportedTier);
+        };
         if dist.reclaim_draining(dist_tier, 1)? != 1
             || !matches!(dist.core().frame_state(dist_frame), Some(STATE_EMPTY)) {
             return Err(CoreError::WouldConflict);

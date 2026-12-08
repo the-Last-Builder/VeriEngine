@@ -14,6 +14,8 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#define VC_DIO_ALIGN 4096u
+
 static int named_temp(const char *dir) {
     static _Atomic unsigned long counter;
     int parent = open(dir, O_DIRECTORY | O_PATH | O_CLOEXEC);
@@ -42,9 +44,9 @@ static int verify_dio_align(int fd) {
     if (statx(fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &stx) == 0 &&
         (stx.stx_mask & STATX_DIOALIGN)) {
         if ((stx.stx_dio_mem_align != 0 &&
-             (stx.stx_dio_mem_align > 4096 || 4096 % stx.stx_dio_mem_align != 0)) ||
+             (stx.stx_dio_mem_align > VC_DIO_ALIGN || VC_DIO_ALIGN % stx.stx_dio_mem_align != 0)) ||
             (stx.stx_dio_offset_align != 0 &&
-             (stx.stx_dio_offset_align > 4096 || 4096 % stx.stx_dio_offset_align != 0))) {
+             (stx.stx_dio_offset_align > VC_DIO_ALIGN || VC_DIO_ALIGN % stx.stx_dio_offset_align != 0))) {
             return -EINVAL;
         }
     }
@@ -58,9 +60,20 @@ static int ensure_regular_size(int fd, uint64_t len) {
     return -errno;
 }
 
-int vc_nvme_create(const char *dir, uint64_t len) {
+static int compute_required_end(uint64_t base_offset, uint64_t len, uint64_t *end_out) {
     if (len == 0) return -EINVAL;
-    if (len > INT64_MAX) return -EFBIG;
+    if ((base_offset % VC_DIO_ALIGN) != 0 || (len % VC_DIO_ALIGN) != 0) return -EINVAL;
+    if (base_offset > UINT64_MAX - len) return -EFBIG;
+    uint64_t required_end = base_offset + len;
+    if (required_end > (uint64_t)INT64_MAX) return -EFBIG;
+    *end_out = required_end;
+    return 0;
+}
+
+int vc_nvme_create(const char *dir, uint64_t len, uint64_t *dev_out, uint64_t *ino_out) {
+    if (!dir || !dev_out || !ino_out || len == 0) return -EINVAL;
+    if ((len % VC_DIO_ALIGN) != 0) return -EINVAL;
+    if (len > (uint64_t)INT64_MAX) return -EFBIG;
     int fd = open(dir, O_TMPFILE | O_RDWR | O_DIRECT | O_CLOEXEC, 0600);
     if (fd < 0 && (errno == EOPNOTSUPP || errno == EISDIR || errno == EINVAL))
         fd = named_temp(dir);
@@ -71,16 +84,27 @@ int vc_nvme_create(const char *dir, uint64_t len) {
         close(fd);
         return rc;
     }
+    struct stat st;
+    if (fstat(fd, &st) < 0) {
+        int error = errno;
+        close(fd);
+        return -error;
+    }
+    *dev_out = (uint64_t)st.st_dev;
+    *ino_out = (uint64_t)st.st_ino;
     return fd;
 }
 
-int vc_nvme_open_path(const char *path, uint64_t len, int create_if_missing) {
-    if (!path || len == 0) return -EINVAL;
-    if (len > INT64_MAX) return -EFBIG;
+int vc_nvme_open_path(const char *path, uint64_t base_offset, uint64_t len,
+                      int create_if_missing, uint64_t *dev_out, uint64_t *ino_out) {
+    if (!path || !dev_out || !ino_out) return -EINVAL;
+    uint64_t required_end = 0;
+    int rc = compute_required_end(base_offset, len, &required_end);
+    if (rc < 0) return rc;
     int flags = O_RDWR | O_DIRECT | O_CLOEXEC | (create_if_missing ? O_CREAT : 0);
     int fd = open(path, flags, 0600);
     if (fd < 0) return -errno;
-    int rc = verify_dio_align(fd);
+    rc = verify_dio_align(fd);
     if (rc < 0) {
         close(fd);
         return rc;
@@ -91,29 +115,31 @@ int vc_nvme_open_path(const char *path, uint64_t len, int create_if_missing) {
         close(fd);
         return -error;
     }
+    if (!S_ISBLK(st.st_mode) && !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -EINVAL;
+    }
+    *dev_out = (uint64_t)st.st_dev;
+    *ino_out = (uint64_t)st.st_ino;
+    return fd;
+}
+
+int vc_nvme_prepare_size(int fd, uint64_t base_offset, uint64_t len) {
+    uint64_t required_end = 0;
+    int rc = compute_required_end(base_offset, len, &required_end);
+    if (rc < 0) return rc;
+    struct stat st;
+    if (fstat(fd, &st) < 0) return -errno;
     if (S_ISBLK(st.st_mode)) {
         uint64_t dev_bytes = 0;
-        if (ioctl(fd, BLKGETSIZE64, &dev_bytes) < 0) {
-            int error = errno;
-            close(fd);
-            return -error;
-        }
-        if (dev_bytes < len) {
-            close(fd);
-            return -ENOSPC;
-        }
-        return fd;
+        if (ioctl(fd, BLKGETSIZE64, &dev_bytes) < 0) return -errno;
+        if (dev_bytes < required_end) return -ENOSPC;
+        return 0;
     }
     if (S_ISREG(st.st_mode)) {
-        if (st.st_size >= 0 && (uint64_t)st.st_size >= len) return fd;
-        rc = ensure_regular_size(fd, len);
-        if (rc < 0) {
-            close(fd);
-            return rc;
-        }
-        return fd;
+        if (st.st_size >= 0 && (uint64_t)st.st_size >= required_end) return 0;
+        return ensure_regular_size(fd, required_end);
     }
-    close(fd);
     return -EINVAL;
 }
 
@@ -191,8 +217,16 @@ static void publish(char *addr, unsigned value) {
     atomic_store_explicit((_Atomic unsigned *)addr, value, memory_order_release);
 }
 
-int vc_uring_stage_io(struct ring *r, int fd, uint64_t offset, void *buf,
-                      unsigned len, uint64_t id, int write) {
+int vc_uring_stage_io(struct ring *r, int fd, uint64_t base_offset,
+                      uint64_t slot_offset, uint64_t file_byte_len,
+                      void *buf, unsigned len, uint64_t id, int write) {
+    if (len == 0 || (len % VC_DIO_ALIGN) != 0) return EINVAL;
+    if ((base_offset % VC_DIO_ALIGN) != 0 || (slot_offset % VC_DIO_ALIGN) != 0) return EINVAL;
+    if (slot_offset > file_byte_len || (uint64_t)len > file_byte_len - slot_offset) return EINVAL;
+    if (base_offset > UINT64_MAX - slot_offset) return EOVERFLOW;
+    uint64_t abs_offset = base_offset + slot_offset;
+    if (abs_offset > (uint64_t)INT64_MAX - (uint64_t)len) return EOVERFLOW;
+
     unsigned head = acquire(r->sq + r->p.sq_off.head);
     if (r->tail - head >= r->p.sq_entries || r->free_cookie == r->p.cq_entries)
         return EAGAIN;
@@ -204,7 +238,7 @@ int vc_uring_stage_io(struct ring *r, int fd, uint64_t offset, void *buf,
     c->len = len;
     r->entries[slot] = (struct io_uring_sqe){
         .opcode = write ? IORING_OP_WRITE : IORING_OP_READ, .fd = fd,
-        .off = offset, .addr = (uintptr_t)buf, .len = len, .user_data = index
+        .off = abs_offset, .addr = (uintptr_t)buf, .len = len, .user_data = index
     };
     ((unsigned *)(r->sq + r->p.sq_off.array))[slot] = slot;
     ++r->tail;

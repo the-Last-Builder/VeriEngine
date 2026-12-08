@@ -21,7 +21,7 @@ impl HostBackend {
             data@.len() == old(core).frames_spec().tier_frame_size(old(self).tier),
             old(self).owns(frame),
             frame.0 < old(core).frames_spec().metas_spec().len(),
-            old(core).frames_spec().meta(frame).state == STATE_INITIALIZING,
+            old(core).frames_spec().meta(frame).state == STATE_SEALING,
             old(core).frames_spec().frame(frame).slot == slot,
             slot_is_owned(*old(tok), old(core).instance_id(), slot.loc),
             write_admitted(slot_frontier(*old(tok)), old(core).citations()),
@@ -63,7 +63,7 @@ impl HostBackend {
         let ghost writer = self.ctx.source@.next_event();
         proof {
             lemma_core_wf_facts(core);
-            lemma_initializing_frame_slot_valid(core, frame);
+            lemma_in_flight_frame_slot_valid(core, frame);
             lemma_slab_frame_slot(
                 core,
                 self.tier,
@@ -182,11 +182,13 @@ impl HostBackend {
                         data@,
                     )
                     &&& final(core).spec_spec()@.catalog == old(core).spec_spec()@.catalog.insert(
-                        key,
+                        (old(self).arena_spec(), key),
                         ver,
                     )
-                    &&& final(core).catalog_spec().slot(key, old(self).tier_spec().index() as int)
-                        == Some(frame)
+                    &&& final(core).catalog_spec().slot(
+                        ScopedKey::new(old(self).arena_spec(), key),
+                        old(self).local_slot_spec() as int,
+                    ) == Some(frame)
                     &&& final(core).frames_spec().meta(frame).state == STATE_PUBLISHED
                 },
             },
@@ -441,7 +443,7 @@ impl HostBackend {
             src_cap.share() == old(
                 core,
             ).active_leases_spec()[hop.src_lease.slot_spec() as int]->Some_0.share@,
-            old(core).frames_spec().meta(hop.dst_frame).state == STATE_INITIALIZING,
+            old(core).frames_spec().meta(hop.dst_frame).state == STATE_SEALING,
             !old(core).frames_spec().meta(hop.dst_frame).queued(),
             old(core).frames_spec().frame(hop.dst_frame).tier == dst_backend.tier,
             old(core).frames_spec().frame(hop.dst_frame).bound_key == Some(hop.key),
@@ -468,9 +470,10 @@ impl HostBackend {
             old(core).spec_spec()@.versions_monotonic(final(core).spec_spec()@),
             final(core).frames_spec().meta(hop.dst_frame).state == STATE_PUBLISHED,
             final(core).frames_spec().frame(hop.dst_frame).tier == dst_backend.tier,
-            final(core).catalog_spec().slot(hop.key, dst_backend.tier.index() as int) == Some(
-                hop.dst_frame,
-            ),
+            final(core).catalog_spec().slot(
+                ScopedKey::new(dst_backend.arena, hop.key),
+                dst_backend.local_slot as int,
+            ) == Some(hop.dst_frame),
     {
         hide(CacheCore::well_formed);
         hide(replica_valid);
@@ -485,7 +488,7 @@ impl HostBackend {
         proof {
             lemma_core_wf_facts(core);
             lemma_published_frame_slot_valid(core, hop.src_frame);
-            lemma_initializing_frame_slot_valid(core, hop.dst_frame);
+            lemma_in_flight_frame_slot_valid(core, hop.dst_frame);
             lemma_slab_frame_slot(
                 core,
                 self.tier,

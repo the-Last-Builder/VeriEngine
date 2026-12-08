@@ -81,9 +81,10 @@ pub(super) proof fn lemma_nvme_state_after_hop_rollback(
         after_core.version_seq_limit_spec() == before_core.version_seq_limit_spec(),
         after_core.timelines_spec().only_watermarks(&before_core.timelines_spec()),
         after_core.frames_spec().same_directory(&before_core.frames_spec()),
-        after_core.frames_spec().preserves_initializing(&before_core.frames_spec(), aborted_dst),
-        aborted_dst matches Some(d) ==> before_core.frames_spec().meta(d).state
-            != STATE_INITIALIZING,
+        after_core.frames_spec().preserves_in_flight(&before_core.frames_spec(), aborted_dst),
+        aborted_dst matches Some(d) ==> !FrameTable::is_in_flight_state(
+            before_core.frames_spec().meta(d).state,
+        ),
         aborted_lease_slot matches Some(sl) ==> (sl as usize)
             < before_core.active_leases_spec().len()
             && before_core.active_leases_spec()[sl as int].is_none(),

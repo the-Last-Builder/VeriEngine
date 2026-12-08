@@ -64,6 +64,8 @@ impl NvmeBackend {
             read_admitted(old(src_perm).frontier(), core.citations()),
             write_admitted(slot_frontier(*old(dst_tok)), core.citations()),
         ensures
+            final(self).arena == old(self).arena,
+            final(self).local_slot == old(self).local_slot,
             final(self).file == old(self).file,
             final(self).tier == old(self).tier,
             final(self).timeline == old(self).timeline,
@@ -233,6 +235,10 @@ impl NvmeBackend {
             old(self).ring.pending()[seq].event == before_ring.source().next_event(),
             old(self).tier.valid(old(core).tiers_spec().len()),
             old(core).tiers_spec()[old(self).tier.index() as int].kind == TierKind::LocalNvme,
+            old(core).tiers_spec()[old(self).tier.index() as int].arena == old(self).arena,
+            old(core).tiers_spec()[old(self).tier.index() as int].local_slot == old(
+                self,
+            ).local_slot,
             old(self).timeline < old(core).timelines_spec().count_spec() <= MAX_TIMELINES,
             old(core).timelines_spec().kinds_spec()[old(self).timeline as int]
                 == TimelineKind::IoUring,
@@ -271,9 +277,11 @@ impl NvmeBackend {
             old(core).version_seq_limit_spec() == before_hop_core.version_seq_limit_spec(),
             old(core).timelines_spec().only_watermarks(&before_hop_core.timelines_spec()),
             old(core).frames_spec().same_directory(&before_hop_core.frames_spec()),
-            old(core).frames_spec().preserves_initializing(&before_hop_core.frames_spec(), None),
+            old(core).frames_spec().preserves_in_flight(&before_hop_core.frames_spec(), None),
             old(core).frames_spec().preserves_fenced_leases(&before_hop_core.frames_spec()),
-            before_hop_core.frames_spec().meta(hop.dst_frame).state != STATE_INITIALIZING,
+            !FrameTable::is_in_flight_state(
+                before_hop_core.frames_spec().meta(hop.dst_frame).state,
+            ),
             (hop.src_lease.slot_spec() as usize) < before_hop_core.active_leases_spec().len(),
             before_hop_core.active_leases_spec()[hop.src_lease.slot_spec() as int].is_none(),
             old(core).active_leases_spec().len() == before_hop_core.active_leases_spec().len(),
@@ -304,8 +312,13 @@ impl NvmeBackend {
             src_cap.share() == old(
                 core,
             ).active_leases_spec()[hop.src_lease.slot_spec() as int]->Some_0.share@,
-            old(core).frames_spec().meta(hop.dst_frame).state == STATE_INITIALIZING,
+            old(core).frames_spec().meta(hop.dst_frame).state == STATE_SEALING,
             !old(core).frames_spec().meta(hop.dst_frame).queued(),
+            !old(core).frames_spec().meta(hop.dst_frame).overflow(),
+            forall|j: int|
+                0 <= j < 4 ==> #[trigger] old(core).frames_spec().meta(
+                    hop.dst_frame,
+                ).inline_read_tickets[j] == Ticket::NONE,
             old(core).frames_spec().frame(hop.dst_frame).tier == hop.dst_tier,
             old(core).frames_spec().frame(hop.dst_frame).bound_key == Some(hop.key),
             old(core).frames_spec().frame(hop.dst_frame).bound_version == Some(hop.version),
@@ -334,6 +347,8 @@ impl NvmeBackend {
         ensures
             final(core).well_formed(),
             final(self).well_formed(final(core)),
+            final(self).arena == old(self).arena,
+            final(self).local_slot == old(self).local_slot,
             final(self).tier == old(self).tier,
             final(self).timeline == old(self).timeline,
             final(self).first_frame == old(self).first_frame,
@@ -355,6 +370,18 @@ impl NvmeBackend {
             r.1.timeline_id() == old(self).timeline,
             r.1.sequence() == seq,
             final(core).timelines_spec().valid_ticket(r.1),
+            final(self).pending_transfers_spec().len() == old(self).pending_transfers_spec().len(),
+            forall|k: int|
+                0 <= k < final(self).pending_transfers_spec().len() ==> (
+                #[trigger] final(self).pending_transfers_spec()[k] == old(
+                    self,
+                ).pending_transfers_spec()[k] || (
+                final(self).pending_transfers_spec()[k] matches Some(op)
+                    && !FrameTable::is_in_flight_state(
+                    before_hop_core.frames_spec().meta(op.hop.dst_frame).state,
+                ) && (op.hop.src_lease.slot_spec() as usize)
+                    < before_hop_core.active_leases_spec().len()
+                    && before_hop_core.active_leases_spec()[op.hop.src_lease.slot_spec() as int].is_none())),
     {
         hide(CacheCore::well_formed);
         hide(replica_valid);
@@ -373,7 +400,7 @@ impl NvmeBackend {
         proof {
             lemma_core_wf_facts(core);
             lemma_published_frame_slot_valid(core, hop.src_frame);
-            lemma_initializing_frame_slot_valid(core, hop.dst_frame);
+            lemma_in_flight_frame_slot_valid(core, hop.dst_frame);
             lemma_nvme_stage_unfold_window(
                 self.bitmap,
                 self.in_flight_ops,
@@ -435,6 +462,7 @@ impl NvmeBackend {
             src_cap: Tracked(src_cap),
             dst_tok: Tracked(dst_tok),
             copy: Ghost(copy),
+            aborted: false,
         };
         self.pending_transfers.set(idx, Some(op));
         proof {
@@ -464,15 +492,15 @@ impl NvmeBackend {
             assert(core.frames_spec().same_layout(&before_hop_core.frames_spec())) by {
                 reveal(FrameTable::same_layout);
             }
-            assert(core.frames_spec().preserves_initializing(&before_hop_core.frames_spec(), None))
+            assert(core.frames_spec().preserves_in_flight(&before_hop_core.frames_spec(), None))
                 by {
-                reveal(FrameTable::preserves_initializing);
+                reveal(FrameTable::preserves_in_flight);
             }
             assert forall|f: FrameId|
-                f.0 < before_hop_core.frames_spec().metas_spec().len() && (
-                #[trigger] before_hop_core.frames_spec().meta(f)).state
-                    == STATE_INITIALIZING implies hop.dst_slot@.loc
-                != before_hop_core.frames_spec().frame(f).slot.loc by {
+                f.0 < before_hop_core.frames_spec().metas_spec().len()
+                    && FrameTable::is_in_flight_state(
+                    (#[trigger] before_hop_core.frames_spec().meta(f)).state,
+                ) implies hop.dst_slot@.loc != before_hop_core.frames_spec().frame(f).slot.loc by {
                 assert(dst_frame != f);
                 if dst_frame.0 < f.0 {
                     assert(before_hop_core.frames_spec().ghosts_spec()@[dst_frame.0 as nat].slot.loc

@@ -1,8 +1,8 @@
 #[cfg(verus_only)]
 use super::nvme_storage::nvme_well_formed;
-#[cfg(feature = "rdma")]
-use super::DistributedEngine;
-use super::NvmeStorage;
+#[cfg(verus_only)]
+use super::{devices_well_formed, hosts_well_formed};
+use super::{CacheEngine, NvmeStorage};
 use crate::backends::host::HostBackend;
 #[cfg(feature = "rdma")]
 use crate::backends::rdma::peer::PeerSession;
@@ -16,6 +16,7 @@ use crate::spec::{CoreError, TierId};
 use crate::timeline::TimelineKind;
 #[cfg(feature = "rdma")]
 use transfer::{rdma, transport::ByteTransport};
+use transfer_core::transport::ByteTransport as CoreByteTransport;
 use vstd::prelude::*;
 
 verus! {
@@ -91,56 +92,118 @@ pub(super) fn device_slices_cover_frame<S: DeviceSlice>(
     i != 0 && remaining == 0
 }
 
-pub(crate) fn matches_backends<'a, D: DeviceBackend<'a>>(
+pub(crate) fn matches_backends<D: DeviceBackend>(
     core: &CacheCore,
-    host: &HostBackend,
-    device: Option<&D>,
+    hosts: &[HostBackend],
+    devices: &[D],
     nvme: &NvmeStorage,
 ) -> bool
     requires
         core.well_formed(),
-        host.well_formed(core),
-        device matches Some(c) ==> c.well_formed(core),
+        forall|h: int| 0 <= h < hosts.len() ==> (#[trigger] hosts[h]).well_formed(core),
+        forall|d: int| 0 <= d < devices.len() ==> (#[trigger] devices[d]).well_formed(core),
         nvme_well_formed(nvme, core),
 {
     let kinds = core.timelines().kinds();
-    let ht = host.timeline as usize;
-    if core.runtime_id().is_none() || host.core_id != core.runtime_id() || ht >= kinds.len()
-        || !matches!(kinds[ht], TimelineKind::Host) || !core.matches_slab(
-        host.tier,
-        host.first_frame,
-        host.num_frames,
-        host.buffer.slot_len_val() as u64,
-    ) {
+    if core.runtime_id().is_none() {
         return false;
     }
-    if let Some(c) = device {
-        if !c.matches_core_host(core, host) {
-            return false;
-        }
-    }
-    #[cfg(feature = "nvme")]
-    if let Some(nvme) = nvme {
-        let nt = nvme.timeline as usize;
-        if nvme.core_id != core.runtime_id() || nt >= kinds.len()
-            || !matches!(kinds[nt], TimelineKind::IoUring) || host.buffer.alignment() % (
-        transfer::nvme::DIRECT_IO_ALIGNMENT as usize) != 0 || !core.matches_slab(
-            nvme.tier,
-            nvme.first_frame,
-            nvme.num_frames,
-            nvme.file.slot_len_val(),
+    let mut hi: usize = 0;
+    while hi < hosts.len()
+        invariant
+            hi <= hosts.len(),
+            core.well_formed(),
+            forall|h: int| 0 <= h < hosts.len() ==> (#[trigger] hosts[h]).well_formed(core),
+        decreases hosts.len() - hi,
+    {
+        let host = &hosts[hi];
+        let ht = host.timeline as usize;
+        if host.core_id != core.runtime_id() || ht >= kinds.len()
+            || !matches!(kinds[ht], TimelineKind::Host) || !core.matches_slab(
+            host.tier,
+            host.first_frame,
+            host.num_frames,
+            host.buffer.slot_len_val() as u64,
         ) {
             return false;
         }
+        hi += 1;
     }
-    #[cfg(not(feature = "nvme"))]
-    if nvme.is_some() {
-        return false;
+    let mut di: usize = 0;
+    while di < devices.len()
+        invariant
+            di <= devices.len(),
+            core.well_formed(),
+            forall|h: int| 0 <= h < hosts.len() ==> (#[trigger] hosts[h]).well_formed(core),
+            forall|d: int| 0 <= d < devices.len() ==> (#[trigger] devices[d]).well_formed(core),
+        decreases devices.len() - di,
+    {
+        let c = &devices[di];
+        let arena = c.device_arena_id();
+        let mut found_match = false;
+        let mut hj: usize = 0;
+        while hj < hosts.len()
+            invariant
+                hj <= hosts.len(),
+                core.well_formed(),
+                c.well_formed(core),
+                forall|h: int| 0 <= h < hosts.len() ==> (#[trigger] hosts[h]).well_formed(core),
+            decreases hosts.len() - hj,
+        {
+            if hosts[hj].arena_id().0 == arena.0 {
+                if !c.matches_core_host(core, &hosts[hj]) {
+                    return false;
+                }
+                found_match = true;
+            }
+            hj += 1;
+        }
+        if !found_match && c.has_pinned_host() {
+            return false;
+        }
+        di += 1;
+    }
+    #[cfg(feature = "nvme")]
+    {
+        let mut ni: usize = 0;
+        while ni < nvme.len()
+            invariant
+                ni <= nvme@.len(),
+                core.well_formed(),
+                nvme_well_formed(nvme, core),
+                forall|h: int| 0 <= h < hosts.len() ==> (#[trigger] hosts[h]).well_formed(core),
+            decreases nvme@.len() - ni,
+        {
+            let n = &nvme[ni];
+            let nt = n.timeline as usize;
+            if n.core_id != core.runtime_id() || nt >= kinds.len()
+                || !matches!(kinds[nt], TimelineKind::IoUring) || !core.matches_slab(
+                n.tier,
+                n.first_frame,
+                n.num_frames,
+                n.file.slot_len_val(),
+            ) {
+                return false;
+            }
+            let mut hk: usize = 0;
+            while hk < hosts.len()
+                invariant
+                    hk <= hosts.len(),
+                decreases hosts.len() - hk,
+            {
+                if hosts[hk].arena_id().0 == n.arena_id().0 && hosts[hk].buffer.alignment() % (
+                transfer::nvme::DIRECT_IO_ALIGNMENT as usize) != 0 {
+                    return false;
+                }
+                hk += 1;
+            }
+            ni += 1;
+        }
     }
     true
 }
 
-pub(crate) fn is_caller_device_timeline<'a, D: DeviceBackend<'a>>(
+pub(crate) fn is_caller_device_timeline<D: DeviceBackend>(
     core: &CacheCore,
     timeline: TimelineId,
     stream: &D::Stream,
@@ -154,8 +217,52 @@ pub(crate) fn is_caller_device_timeline<'a, D: DeviceBackend<'a>>(
     D::is_caller_timeline(core, timeline, stream)
 }
 
+impl<T: CoreByteTransport, D: DeviceBackend> CacheEngine<T, D> {
+    pub(crate) fn valid_configuration(&self) -> bool
+        requires
+            self.well_formed(),
+    {
+        if !matches_backends(&self.core, &self.hosts, &self.devices, &self.nvme) {
+            return false;
+        }
+        #[cfg(feature = "rdma")]
+        if self.peers.len() > 0 && !self.core.version_registry_enabled() {
+            return false;
+        }
+        #[cfg(feature = "rdma")]
+        {
+            let mut i = 0;
+            while i < self.peers.len()
+                invariant
+                    i <= self.peers@.len(),
+                decreases self.peers@.len() - i,
+            {
+                let peer = &self.peers[i];
+                if !self.matches_peer(peer) || peer.rdma.active_lease_count() != 0 {
+                    return false;
+                }
+                let mut j = 0;
+                while j < i
+                    invariant
+                        j <= i < self.peers@.len(),
+                    decreases i - j,
+                {
+                    let existing = &self.peers[j];
+                    if peer.rdma.timeline_id == existing.rdma.timeline_id || peer.rdma.peer_node
+                        == existing.rdma.peer_node {
+                        return false;
+                    }
+                    j += 1;
+                }
+                i += 1;
+            }
+        }
+        true
+    }
+}
+
 #[cfg(feature = "rdma")]
-impl<'a, T: ByteTransport, D: DeviceBackend<'a>> DistributedEngine<'a, T, D> {
+impl<T: ByteTransport, D: DeviceBackend> CacheEngine<T, D> {
     pub(crate) fn check_peer_ready(&self, peer_idx: usize) -> (r: Result<(), CoreError>)
         ensures
             peer_idx >= self.peers_spec().len() ==> r == Err(CoreError::InvalidArgument),
@@ -191,8 +298,8 @@ impl<'a, T: ByteTransport, D: DeviceBackend<'a>> DistributedEngine<'a, T, D> {
         }
         let rdma = &self.peers[peer_idx].rdma;
         let slab = match target {
-            PullTarget::Host => rdma.effective_host_mr(),
-            PullTarget::GpuGdr => rdma.effective_gpu_mr(),
+            PullTarget::Host => rdma.host_mr_for_tier(tier),
+            PullTarget::GpuGdr => rdma.gpu_mr_for_tier(tier),
         };
         let Some(slab) = slab else {
             return Err(CoreError::UnsupportedTier);
@@ -208,8 +315,10 @@ impl<'a, T: ByteTransport, D: DeviceBackend<'a>> DistributedEngine<'a, T, D> {
         }
     }
 
-    pub(crate) fn check_peer_pd(&self, peer_idx: usize, pd: &rdma::ProtectionDomain<'_>) -> (r:
-        Result<(), CoreError>)
+    pub(crate) fn check_peer_pd(&self, peer_idx: usize, pd: &rdma::ProtectionDomain) -> (r: Result<
+        (),
+        CoreError,
+    >)
         requires
             peer_idx < self.peers_spec().len(),
         ensures
@@ -234,47 +343,7 @@ impl<'a, T: ByteTransport, D: DeviceBackend<'a>> DistributedEngine<'a, T, D> {
         Ok(())
     }
 
-    pub(crate) fn valid_configuration(&self) -> bool
-        requires
-            self.well_formed(),
-    {
-        if !self.core.version_registry_enabled() || !matches_backends(
-            &self.core,
-            self.host,
-            self.device.as_ref(),
-            &self.nvme,
-        ) {
-            return false;
-        }
-        let mut i = 0;
-        while i < self.peers.len()
-            invariant
-                i <= self.peers@.len(),
-            decreases self.peers@.len() - i,
-        {
-            let peer = &self.peers[i];
-            if !self.matches_peer(peer) || peer.rdma.active_lease_count() != 0 {
-                return false;
-            }
-            let mut j = 0;
-            while j < i
-                invariant
-                    j <= i < self.peers@.len(),
-                decreases i - j,
-            {
-                let existing = &self.peers[j];
-                if peer.rdma.timeline_id == existing.rdma.timeline_id || peer.rdma.peer_node
-                    == existing.rdma.peer_node {
-                    return false;
-                }
-                j += 1;
-            }
-            i += 1;
-        }
-        true
-    }
-
-    pub(crate) fn matches_peer(&self, peer: &PeerSession<'a, T>) -> bool {
+    pub(crate) fn matches_peer(&self, peer: &PeerSession<T>) -> bool {
         let p = &peer.rdma;
         let tl = p.timeline_id as usize;
         let kinds = self.core.timelines().kinds();

@@ -3297,7 +3297,6 @@ name = "vericache-python"
 version = "0.1.0"
 dependencies = [
  "vericache",
- "vericache-core",
 ]
 
 [[package]]

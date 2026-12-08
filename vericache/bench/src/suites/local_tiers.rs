@@ -7,11 +7,11 @@ use transfer::context::*;
 use transfer::cuda::{self, CudaEvent, CudaSlice, CudaStream};
 use transfer::domain::DeviceId;
 use transfer::host::{self, HostContext};
+use vericache_core::backends::NoDevice;
 use vericache_core::backends::cuda::CudaBackend;
 use vericache_core::backends::host::HostBackend;
-use vericache_core::backends::NoDevice;
 use vericache_core::backends::nvme::NvmeBackend;
-use vericache_core::engine::LocalEngine;
+use vericache_core::engine::{CacheEngine, NoTransport};
 #[cfg(verus_only)]
 use vericache_core::provenance::{ValueCertificate, ValueProof};
 use vericache_core::spec::{ObjectKey, Ticket};
@@ -114,7 +114,14 @@ fn run_1a_gpu_to_host_scatter_inner(
         CudaEvent::new(dev, Ghost(0), Tracked(caps.instance.borrow())).expect("CudaEvent::new");
 
     let eng_ctx = HostContext::new(caps.mint_host());
-    let mut engine = LocalEngine::new(core, &host, eng_ctx, Some(cuda_backend), None).expect("assemble local engine");
+    let mut engine = CacheEngine::<NoTransport, CudaBackend>::new_local(
+        core,
+        host,
+        eng_ctx,
+        Some(cuda_backend),
+        Vec::new(),
+    )
+    .expect("assemble local engine");
 
     // Allocate 16 genuinely non-contiguous GPU Paged KV blocks (interleaved with spacer
     // allocations so blocks are non-adjacent in HBM, mimicking vLLM PagedAttention).
@@ -212,7 +219,7 @@ fn run_1a_gpu_to_host_scatter_inner(
         s_idx += 1;
     }
 
-    let host_tier = engine.host_tier();
+    let host_tier = engine.host_tier().unwrap();
     let gpu_tier = engine.gpu_tier().unwrap();
     let total_iters = job.warmup_iters + job.iters;
 
@@ -246,7 +253,7 @@ fn run_1a_gpu_to_host_scatter_inner(
 
         // D2H hop from gathered GPU VRAM frame -> Pinned Host Frame + CudaEvent sync.
         let (host_f, _t_hop, _sp_hop) = engine
-            .copy_hop_cuda(
+            .copy_hop(
                 Tracked(caps.instance.borrow()),
                 Tracked(caps.shares.borrow_mut()),
                 gpu_f,
@@ -322,7 +329,14 @@ fn run_1a_host_to_gpu_scatter_inner(
         CudaEvent::new(dev, Ghost(0), Tracked(caps.instance.borrow())).expect("CudaEvent::new");
 
     let eng_ctx = HostContext::new(caps.mint_host());
-    let mut engine = LocalEngine::new(core, &host, eng_ctx, Some(cuda_backend), None).expect("assemble local engine");
+    let mut engine = CacheEngine::<NoTransport, CudaBackend>::new_local(
+        core,
+        host,
+        eng_ctx,
+        Some(cuda_backend),
+        Vec::new(),
+    )
+    .expect("assemble local engine");
 
     // Publish a frame in Pinned Host DRAM (NOT in GPU VRAM, so get_into_gpu_scatter executes
     // a direct 1-hop Pinned Host Frame -> 16 non-contiguous GPU blocks H2D scatter!).
@@ -438,7 +452,14 @@ fn run_1b_nvme_write_spill_inner(
     )
     .expect("NvmeBackend::new");
     let eng_ctx = HostContext::new(caps.mint_host());
-    let mut engine = LocalEngine::<NoDevice>::new(core, &host, eng_ctx, None, Some(nvme)).expect("assemble local engine");
+    let mut engine = CacheEngine::<NoTransport, NoDevice>::new_local(
+        core,
+        host,
+        eng_ctx,
+        None,
+        vec![nvme],
+    )
+    .expect("assemble local engine");
     let nvme_tier = engine.nvme_tier().unwrap();
 
     // Pre-populate `qd` Host DRAM frames with deterministic payloads.
@@ -564,8 +585,15 @@ fn run_1b_nvme_read_cold_inner(
     )
     .expect("NvmeBackend::new");
     let eng_ctx = HostContext::new(caps.mint_host());
-    let mut engine = LocalEngine::<NoDevice>::new(core, &host, eng_ctx, None, Some(nvme)).expect("assemble local engine");
-    let host_tier = engine.host_tier();
+    let mut engine = CacheEngine::<NoTransport, NoDevice>::new_local(
+        core,
+        host,
+        eng_ctx,
+        None,
+        vec![nvme],
+    )
+    .expect("assemble local engine");
+    let host_tier = engine.host_tier().unwrap();
 
     // Seed `qd` frames onto NVMe, then evict their DRAM copies so they live ONLY on NVMe.
     let mut nvme_frames = Vec::with_capacity(qd);

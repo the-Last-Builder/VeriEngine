@@ -43,6 +43,7 @@ pub struct NvmeError(pub i32);
 #[cfg_attr(not(verus_only), allow(dead_code))]
 pub struct NvmeFile {
     fd: ffi::NvmeFdGuard,
+    base_offset: u64,
     num_slots: usize,
     slot_len: u64,
     len: u64,
@@ -66,6 +67,10 @@ impl NvmeFile {
 
     pub closed spec fn space(&self) -> MemorySpace {
         self.space@
+    }
+
+    pub closed spec fn base_offset_spec(&self) -> u64 {
+        self.base_offset
     }
 
     pub closed spec fn num_slots(&self) -> usize {
@@ -98,21 +103,27 @@ impl NvmeFile {
         &&& self.slot_len > 0 && self.slot_len % DIRECT_IO_ALIGNMENT == 0
         &&& self.len == (self.num_slots as nat) * (self.slot_len as nat)
         &&& self.len > 0 && self.len % DIRECT_IO_ALIGNMENT == 0
+        &&& self.base_offset % DIRECT_IO_ALIGNMENT == 0
+        &&& self.base_offset + self.len <= u64::MAX
     }
 
     fn finish_single(
         Tracked(instance): Tracked<&TransferInstance>,
         Tracked(source): Tracked<&mut AllocSource>,
-        fd: i32,
+        fd: ffi::NvmeFdGuard,
+        base_offset: u64,
         len: u64,
     ) -> (result: (NvmeFile, Tracked<SlotToken>))
         requires
             len > 0 && len % DIRECT_IO_ALIGNMENT == 0,
+            base_offset % DIRECT_IO_ALIGNMENT == 0,
+            base_offset + len <= u64::MAX,
             old(source).well_formed(),
             old(source).id() == instance.id(),
         ensures
             result.0.well_formed(),
             result.0.instance_id() == instance.id(),
+            result.0.base_offset_spec() == base_offset,
             result.0.num_slots() == 1,
             result.0.slot_len() == len,
             result.0.node() == old(source).node(),
@@ -120,13 +131,13 @@ impl NvmeFile {
             result.0.slot_ref(0) == old(source).slot_ref_for(SPACE_NVME, 0, len),
             final(source).allocated_slot(*old(source), result.0.slot_loc(0), result.1@),
     {
-        let fd = ffi::NvmeFdGuard::new(fd);
         let ghost node = source.node();
         let ghost space = MemorySpace::nvme(source.next_alloc_id());
         let tracked tok = source.allocate_slot_in(space);
         (
             Self {
                 fd,
+                base_offset,
                 num_slots: 1,
                 slot_len: len,
                 len,
@@ -163,7 +174,8 @@ impl NvmeFile {
     fn finish_slab(
         Tracked(instance): Tracked<&TransferInstance>,
         Tracked(source): Tracked<&mut AllocSource>,
-        fd: i32,
+        fd: ffi::NvmeFdGuard,
+        base_offset: u64,
         num_slots: usize,
         slot_len: u64,
         total: u64,
@@ -173,24 +185,27 @@ impl NvmeFile {
             slot_len > 0 && slot_len % DIRECT_IO_ALIGNMENT == 0,
             total == (num_slots as nat) * (slot_len as nat),
             total > 0 && total % DIRECT_IO_ALIGNMENT == 0,
+            base_offset % DIRECT_IO_ALIGNMENT == 0,
+            base_offset + total <= u64::MAX,
             old(source).well_formed(),
             old(source).id() == instance.id(),
         ensures
             result.0.well_formed(),
             result.0.instance_id() == instance.id(),
+            result.0.base_offset_spec() == base_offset,
             result.0.num_slots() == num_slots,
             result.0.slot_len() == slot_len,
             result.0.node() == old(source).node(),
             result.0.space() == old(source).space_for(SPACE_NVME, 0),
             final(source).allocated_slab(*old(source), result.0.space(), num_slots, result.1@),
     {
-        let fd = ffi::NvmeFdGuard::new(fd);
         let ghost node = source.node();
         let ghost space = MemorySpace::nvme(source.next_alloc_id());
         let tracked tokens = source.allocate_slab_in(space, num_slots);
         (
             Self {
                 fd,
+                base_offset,
                 num_slots,
                 slot_len,
                 len: total,
@@ -219,6 +234,7 @@ impl NvmeFile {
                 Err(_) => *final(source) == *old(source),
                 Ok((file, tok)) => {
                     &&& file.well_formed() && file.instance_id() == instance.id()
+                    &&& file.base_offset_spec() == 0
                     &&& file.num_slots() == 1 && file.slot_len() == len
                     &&& file.node() == old(source).node() && file.space() == old(source).space_for(
                         SPACE_NVME,
@@ -233,7 +249,7 @@ impl NvmeFile {
             return Err(NvmeError(22));
         }
         let fd = ffi::create(dir, len)?;
-        Ok(Self::finish_single(Tracked(instance), Tracked(source), fd, len))
+        Ok(Self::finish_single(Tracked(instance), Tracked(source), fd, 0, len))
     }
 
     pub fn open_path(
@@ -254,6 +270,7 @@ impl NvmeFile {
                 Err(_) => *final(source) == *old(source),
                 Ok((file, tok)) => {
                     &&& file.well_formed() && file.instance_id() == instance.id()
+                    &&& file.base_offset_spec() == 0
                     &&& file.num_slots() == 1 && file.slot_len() == len
                     &&& file.node() == old(source).node() && file.space() == old(source).space_for(
                         SPACE_NVME,
@@ -264,11 +281,55 @@ impl NvmeFile {
                 },
             },
     {
-        if len == 0 || len % DIRECT_IO_ALIGNMENT != 0 {
+        Self::open_path_or_block_device(
+            _ctx,
+            Tracked(instance),
+            Tracked(source),
+            path,
+            0,
+            len,
+            create_if_missing,
+        )
+    }
+
+    pub fn open_path_or_block_device(
+        _ctx: &SyncContext,
+        Tracked(instance): Tracked<&TransferInstance>,
+        Tracked(source): Tracked<&mut AllocSource>,
+        path: &str,
+        base_offset: u64,
+        byte_len: u64,
+        create_if_missing: bool,
+    ) -> (result: Result<(NvmeFile, Tracked<SlotToken>), NvmeError>)
+        requires
+            byte_len > 0 && byte_len % DIRECT_IO_ALIGNMENT == 0,
+            base_offset % DIRECT_IO_ALIGNMENT == 0,
+            base_offset + byte_len <= u64::MAX,
+            old(source).well_formed(),
+            _ctx.ready(instance.id(), old(source).node()),
+            old(source).id() == instance.id(),
+        ensures
+            match result {
+                Err(_) => *final(source) == *old(source),
+                Ok((file, tok)) => {
+                    &&& file.well_formed() && file.instance_id() == instance.id()
+                    &&& file.base_offset_spec() == base_offset
+                    &&& file.num_slots() == 1 && file.slot_len() == byte_len
+                    &&& file.node() == old(source).node() && file.space() == old(source).space_for(
+                        SPACE_NVME,
+                        0,
+                    )
+                    &&& file.slot_ref(0) == old(source).slot_ref_for(SPACE_NVME, 0, byte_len)
+                    &&& final(source).allocated_slot(*old(source), file.slot_loc(0), tok@)
+                },
+            },
+    {
+        if byte_len == 0 || byte_len % DIRECT_IO_ALIGNMENT != 0 || base_offset % DIRECT_IO_ALIGNMENT
+            != 0 || base_offset.checked_add(byte_len).is_none() {
             return Err(NvmeError(22));
         }
-        let fd = ffi::open_path(path, len, create_if_missing)?;
-        Ok(Self::finish_single(Tracked(instance), Tracked(source), fd, len))
+        let fd = ffi::open_path(path, base_offset, byte_len, create_if_missing)?;
+        Ok(Self::finish_single(Tracked(instance), Tracked(source), fd, base_offset, byte_len))
     }
 
     pub fn create_temp_slab(
@@ -291,6 +352,7 @@ impl NvmeFile {
                 Err(_) => *final(source) == *old(source),
                 Ok((file, tokens)) => {
                     &&& file.well_formed() && file.instance_id() == instance.id()
+                    &&& file.base_offset_spec() == 0
                     &&& file.num_slots() == num_slots && file.slot_len() == slot_len
                     &&& file.node() == old(source).node() && file.space() == old(source).space_for(
                         SPACE_NVME,
@@ -302,7 +364,7 @@ impl NvmeFile {
     {
         let total = Self::slab_total_len(num_slots, slot_len)?;
         let fd = ffi::create(dir, total)?;
-        Ok(Self::finish_slab(Tracked(instance), Tracked(source), fd, num_slots, slot_len, total))
+        Ok(Self::finish_slab(Tracked(instance), Tracked(source), fd, 0, num_slots, slot_len, total))
     }
 
     pub fn open_path_slab(
@@ -326,6 +388,53 @@ impl NvmeFile {
                 Err(_) => *final(source) == *old(source),
                 Ok((file, tokens)) => {
                     &&& file.well_formed() && file.instance_id() == instance.id()
+                    &&& file.base_offset_spec() == 0
+                    &&& file.num_slots() == num_slots && file.slot_len() == slot_len
+                    &&& file.node() == old(source).node() && file.space() == old(source).space_for(
+                        SPACE_NVME,
+                        0,
+                    )
+                    &&& final(source).allocated_slab(*old(source), file.space(), num_slots, tokens@)
+                },
+            },
+    {
+        Self::open_path_or_block_device_slab(
+            _ctx,
+            Tracked(instance),
+            Tracked(source),
+            path,
+            0,
+            num_slots,
+            slot_len,
+            create_if_missing,
+        )
+    }
+
+    pub fn open_path_or_block_device_slab(
+        _ctx: &SyncContext,
+        Tracked(instance): Tracked<&TransferInstance>,
+        Tracked(source): Tracked<&mut AllocSource>,
+        path: &str,
+        base_offset: u64,
+        num_slots: usize,
+        slot_len: u64,
+        create_if_missing: bool,
+    ) -> (result: Result<(NvmeFile, Tracked<Map<usize, SlotToken>>), NvmeError>)
+        requires
+            num_slots >= 1,
+            slot_len > 0 && slot_len % DIRECT_IO_ALIGNMENT == 0,
+            (num_slots as nat) * (slot_len as nat) <= u64::MAX,
+            base_offset % DIRECT_IO_ALIGNMENT == 0,
+            base_offset + (num_slots as nat) * (slot_len as nat) <= u64::MAX,
+            old(source).well_formed(),
+            _ctx.ready(instance.id(), old(source).node()),
+            old(source).id() == instance.id(),
+        ensures
+            match result {
+                Err(_) => *final(source) == *old(source),
+                Ok((file, tokens)) => {
+                    &&& file.well_formed() && file.instance_id() == instance.id()
+                    &&& file.base_offset_spec() == base_offset
                     &&& file.num_slots() == num_slots && file.slot_len() == slot_len
                     &&& file.node() == old(source).node() && file.space() == old(source).space_for(
                         SPACE_NVME,
@@ -336,8 +445,21 @@ impl NvmeFile {
             },
     {
         let total = Self::slab_total_len(num_slots, slot_len)?;
-        let fd = ffi::open_path(path, total, create_if_missing)?;
-        Ok(Self::finish_slab(Tracked(instance), Tracked(source), fd, num_slots, slot_len, total))
+        if base_offset % DIRECT_IO_ALIGNMENT != 0 || base_offset.checked_add(total).is_none() {
+            return Err(NvmeError(22));
+        }
+        let fd = ffi::open_path(path, base_offset, total, create_if_missing)?;
+        Ok(
+            Self::finish_slab(
+                Tracked(instance),
+                Tracked(source),
+                fd,
+                base_offset,
+                num_slots,
+                slot_len,
+                total,
+            ),
+        )
     }
 
     pub fn as_slice(&self) -> (r: NvmeSlice<'_>)
@@ -372,6 +494,16 @@ impl NvmeFile {
         }
         let start = (idx as u64) * self.slot_len;
         NvmeSlice { file: self, start, len: self.slot_len, slot: Ghost(self.slot_ref(idx as nat)) }
+    }
+
+    pub fn base_offset(&self) -> (r: u64)
+        requires
+            self.well_formed(),
+        ensures
+            r == self.base_offset_spec(),
+            r % DIRECT_IO_ALIGNMENT == 0,
+    {
+        self.base_offset
     }
 
     pub fn len(&self) -> (r: u64)

@@ -73,6 +73,11 @@ impl CudaStream {
         self.runtime_id
     }
 
+    /// Return the underlying `CUstream` handle address for external stream registration.
+    pub fn raw_handle(&self) -> usize {
+        self.raw.as_raw_addr()
+    }
+
     pub closed spec fn well_formed(&self) -> bool {
         &&& self.source@.well_formed() && self.source@.source().is_cuda_stream()
         &&& self.source@.id() == self.tail_infos@.instance_id()
@@ -157,6 +162,23 @@ impl CudaStream {
                 receipts: Tracked(Seq::tracked_empty()),
             },
         )
+    }
+
+    /// Adopt a validated `ExternalStream` handle on `device` without taking destroy ownership.
+    pub fn adopt_external(
+        device: DeviceId,
+        stream: ExternalStream,
+        Tracked(source): Tracked<EventSourceToken>,
+    ) -> (r: Result<Self, CudaError>)
+        requires
+            source.well_formed(),
+            source.source().is_cuda_stream(),
+            source.next_seq() == 0,
+        ensures
+            r matches Ok(s) ==> s.well_formed() && s.source() == source && s.device() == device
+                && s.tail() == ISet::empty() && s.infos().map() == IMap::empty(),
+    {
+        Self::adopt_raw(device, stream.as_usize(), Tracked(source))
     }
 
     pub fn destroy(self) -> Result<(), CudaError> {
@@ -387,6 +409,142 @@ pub open spec fn copy_admitted(
     &&& write_admitted(slot_frontier(dst_tok), ordered)
 }
 
+proof fn finish_memcpy_async_proof(
+    tracked instance: &TransferInstance,
+    tracked source: &mut EventSourceToken,
+    stream_tail: ISet<TransferEvent>,
+    tracked stream_tail_infos: &mut SubmittedMap,
+    tracked stream_receipts: &mut Seq<Submitted>,
+    tracked src_perm: &mut ReadPerm,
+    tracked dst_tok: &mut SlotToken,
+    tracked cited_infos: &mut SubmittedMap,
+    tracked knows: &Knows,
+    cited: ISet<TransferEvent>,
+    src_slot: SlotRef,
+    dst_slot: SlotRef,
+    copy: EnqueuedCopy,
+) -> (tracked receipt: Submitted)
+    requires
+        old(source).well_formed(),
+        old(source).id() == instance.id(),
+        old(stream_tail_infos).instance_id() == instance.id(),
+        stream_tail.subset_of(old(stream_tail_infos).dom()),
+        valid_receipts(*old(stream_receipts), *old(stream_tail_infos)),
+        src_slot.well_formed(),
+        dst_slot.well_formed(),
+        src_slot.sub_len == dst_slot.sub_len,
+        src_slot.loc.node == old(source).node(),
+        dst_slot.loc.node == src_slot.loc.node,
+        src_slot.loc != dst_slot.loc,
+        copy.access == copy_access(src_slot, dst_slot),
+        copy.effect == copy_effect(src_slot, dst_slot),
+        old(src_perm).valid_cooperative(instance.id(), src_slot.loc),
+        slot_is_owned(*old(dst_tok), instance.id(), dst_slot.loc),
+        old(cited_infos).instance_id() == instance.id(),
+        knows.instance_id() == instance.id(),
+        stream_tail.union(cited).subset_of(
+            old(stream_tail_infos).map().union_prefer_right(old(cited_infos).map()).dom(),
+        ),
+        knowledge_of(old(source).node(), cited).subset_of(knows.set()),
+        read_admitted(
+            old(src_perm).frontier(),
+            closure_from(
+                old(stream_tail_infos).map().union_prefer_right(old(cited_infos).map()),
+                stream_tail.union(cited),
+            ),
+        ),
+        write_admitted(
+            slot_frontier(*old(dst_tok)),
+            closure_from(
+                old(stream_tail_infos).map().union_prefer_right(old(cited_infos).map()),
+                stream_tail.union(cited),
+            ),
+        ),
+    ensures
+        final(source).source() == old(source).source(),
+        final(source).node() == old(source).node(),
+        final(source).id() == instance.id(),
+        final(source).well_formed(),
+        final(source).next_seq() == old(source).next_seq() + 1,
+        final(cited_infos).map() == old(cited_infos).map(),
+        final(cited_infos).instance_id() == old(cited_infos).instance_id(),
+        receipt.key() == old(source).next_event(),
+        receipt.instance_id() == instance.id(),
+        receipt.value() == (EventInfo {
+            access: copy_access(src_slot, dst_slot),
+            read_guards: old(src_perm).read_guards(),
+            effect: copy_effect(src_slot, dst_slot),
+            preds: closure_from(
+                old(stream_tail_infos).map().union_prefer_right(old(cited_infos).map()),
+                stream_tail.union(cited),
+            ),
+        }),
+        final(stream_tail_infos).instance_id() == instance.id(),
+        final(stream_tail_infos).map() == IMap::empty().insert(
+            old(source).next_event(),
+            receipt.value(),
+        ),
+        valid_receipts(*final(stream_receipts), *final(stream_tail_infos)),
+        final(src_perm).advanced_read(*old(src_perm), old(source).next_event()),
+        slot_owned(
+            *final(dst_tok),
+            instance.id(),
+            dst_slot.loc,
+            Frontier { last_writer: Some(old(source).next_event()), readers: ISet::empty() },
+        ),
+{
+    let ghost ev = source.next_event();
+    let tracked mut tail = SubmittedMap::empty(instance.id());
+    let tracked mut citations = SubmittedMap::empty(instance.id());
+    vstd::modes::tracked_swap(stream_tail_infos, &mut tail);
+    vstd::modes::tracked_swap(cited_infos, &mut citations);
+    let ghost keys = citations.dom();
+    let tracked mut entries = tail.into_map();
+    entries.tracked_union_prefer_right(citations.into_map());
+    let tracked infos = SubmittedMap::from_map(instance.id(), entries);
+    assert(infos.map() =~= old(stream_tail_infos).map().union_prefer_right(old(cited_infos).map()));
+    let tracked name = source.take_next();
+    let tracked submitted = instance.submit_2(
+        ev.observer,
+        copy.access,
+        copy.effect,
+        stream_tail,
+        cited,
+        &infos,
+        knows,
+        name,
+        src_perm,
+        dst_tok,
+    );
+    let tracked mut entries = infos.into_map();
+    *cited_infos = SubmittedMap::from_map(instance.id(), entries.tracked_remove_keys(keys));
+    assert(cited_infos.map() =~= old(cited_infos).map());
+    let tracked mut new_tail_infos = SubmittedMap::empty(instance.id());
+    new_tail_infos.insert(submitted);
+    let tracked mut receipts = Seq::tracked_empty();
+    receipts.tracked_push(submitted);
+    *stream_receipts = receipts;
+    *stream_tail_infos = new_tail_infos;
+    reveal_with_fuel(receipt_values, 2);
+    assert(valid_receipts(*stream_receipts, *stream_tail_infos));
+    assert(ISet::empty().insert(ev).subset_of(stream_tail_infos.dom()));
+    submitted
+}
+
+fn check_memcpy_kinds(device: DeviceId, src: CudaPointerKind, dst: CudaPointerKind) -> Result<
+    (),
+    CudaError,
+> {
+    match (src, dst) {
+        (CudaPointerKind::Device(a), CudaPointerKind::Device(b)) if device == a || device == b => {
+            Ok(())
+        },
+        (CudaPointerKind::Device(a), CudaPointerKind::PinnedHost) if device == a => Ok(()),
+        (CudaPointerKind::PinnedHost, CudaPointerKind::Device(a)) if device == a => Ok(()),
+        _ => Err(CudaError::INVALID_VALUE),
+    }
+}
+
 pub fn memcpy_async(
     stream: &mut CudaStream,
     Tracked(instance): Tracked<&TransferInstance>,
@@ -460,56 +618,29 @@ pub fn memcpy_async(
         },
 {
     assert!(src.memory.len == dst.memory.len);
-    match (src.memory.kind, dst.memory.kind) {
-        (CudaPointerKind::Device(a), CudaPointerKind::Device(b)) if stream.device == a
-            || stream.device == b => {},
-        (CudaPointerKind::Device(a), CudaPointerKind::PinnedHost) if stream.device == a => {},
-        (CudaPointerKind::PinnedHost, CudaPointerKind::Device(a)) if stream.device == a => {},
-        _ => return Err(CudaError::INVALID_VALUE),
-    }
+    check_memcpy_kinds(stream.device, src.memory.kind, dst.memory.kind)?;
     let Tracked(copy) = ffi::raw_memcpy_async(stream, dst, src)?;
     let ghost ev = stream.source@.next_event();
     let tracked receipt;
     proof {
-        // Borrow both maps for submission. Every original citation is put
-        // back after the step, including keys that also occur in the tail.
-        let tracked mut tail = SubmittedMap::empty(instance.id());
-        let tracked mut citations = SubmittedMap::empty(instance.id());
-        vstd::modes::tracked_swap(stream.tail_infos.borrow_mut(), &mut tail);
-        vstd::modes::tracked_swap(cited_infos, &mut citations);
-        let ghost keys = citations.dom();
-        let tracked mut entries = tail.into_map();
-        entries.tracked_union_prefer_right(citations.into_map());
-        let tracked infos = SubmittedMap::from_map(instance.id(), entries);
-        assert(infos.map() =~= old(stream).infos().map().union_prefer_right(
-            old(cited_infos).map(),
-        ));
-        let tracked name = stream.source.borrow_mut().take_next();
-        let tracked submitted = instance.submit_2(
-            ev.observer,
-            copy.access,
-            copy.effect,
+        receipt =
+        finish_memcpy_async_proof(
+            instance,
+            stream.source.borrow_mut(),
             stream.tail@,
-            cited,
-            &infos,
-            knows,
-            name,
+            stream.tail_infos.borrow_mut(),
+            stream.receipts.borrow_mut(),
             src_perm,
             dst_tok,
+            cited_infos,
+            knows,
+            cited,
+            src.slot_ref(),
+            dst.slot_ref(),
+            copy,
         );
-        let tracked mut entries = infos.into_map();
-        *cited_infos = SubmittedMap::from_map(instance.id(), entries.tracked_remove_keys(keys));
-        assert(cited_infos.map() =~= old(cited_infos).map());
-        receipt = submitted;
-        let tracked mut tail_infos = SubmittedMap::empty(instance.id());
-        tail_infos.insert(submitted);
-        let tracked mut receipts = Seq::tracked_empty();
-        receipts.tracked_push(submitted);
-        stream.receipts = Tracked(receipts);
-        stream.tail_infos = Tracked(tail_infos);
         stream.tail = Ghost(ISet::empty().insert(ev));
-        reveal_with_fuel(receipt_values, 2);
-        assert(valid_receipts(stream.receipts@, stream.tail_infos@));
+        assert(stream.tail@.subset_of(stream.tail_infos@.dom()));
         assert(stream.well_formed());
     }
     Ok((Ghost(ev), Tracked(receipt)))
