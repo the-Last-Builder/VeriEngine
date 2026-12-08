@@ -722,7 +722,8 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
             drop(ckpt);
             let _ = pool.poll(session.cache_mut()).unwrap();
             let all_pages: Vec<u32> = (0..16).collect();
-            let evicted = session.evict_all_cold_pages_and_wipe_vmm(&all_pages, &[src_slot])?;
+            let evicted =
+                makos_runtime::evict_all_cold_pages_and_wipe_vmm(session, &all_pages, &[src_slot])?;
             assert!(
                 evicted >= 5,
                 "expected all 4 GPU KV pages + 1 PerSeq slot demoted to Host DRAM, got {evicted}"

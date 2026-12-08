@@ -18,10 +18,10 @@ use makos_step::{
 };
 use sha2::{Digest, Sha256};
 use vericache::{
-    ArenaConfig, CacheConfig, CascadeTiering, DefaultInboundPolicy, DefaultManagedCache,
-    DeviceAddr, DramTierConfig, ExternalDeviceSlab, ExternalStream, GpuBacking, GpuDeviceConfig,
-    GpuTierConfig, HostBacking, HostPinning, LruEviction, ManagedCache, NvmeBacking, NvmeHubConfig,
-    NvmeTierConfig, ProbeAllPeers,
+    ArenaConfig, CacheConfig, CascadeTiering, DefaultInboundPolicy, DeviceAddr, DramTierConfig,
+    EvictionPolicy, ExternalDeviceSlab, ExternalStream, GpuBacking, GpuDeviceConfig, GpuTierConfig,
+    HostBacking, HostPinning, InboundPeerPolicy, LruEviction, ManagedCache, NvmeBacking,
+    NvmeHubConfig, NvmeTierConfig, PeerLocator, ProbeAllPeers, TieringPolicy,
 };
 
 use crate::error::{CudaError, cache_error};
@@ -123,18 +123,44 @@ impl ResidentCacheConfig {
     }
 }
 
-/// Non-generic scoped `VeriCache` session bound directly to [`ResidentResources`]'s permanent
-/// VMM paged and per-sequence pools (single lifetime `'r`, zero generics).
-///
-/// Wraps [`DefaultManagedCache`] for policy-driven maintenance (`poll`, `ensure_capacity`) while
-/// exposing [`Self::cache`] / [`Self::cache_mut`] strictly as a pass-through to `makos_pool::Pool`.
-pub struct ResidentCacheSession<'r> {
-    resident: &'r ResidentResources,
-    managed: Option<DefaultManagedCache>,
+/// Outcome of one non-blocking [`ResidentCacheSession::try_ensure_capacity`] call on a single
+/// `(arena, tier)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapacityOutcome {
+    /// Requested free-block count is immediately available.
+    Ready,
+    /// Tier is currently full; async demotion or retirement must progress before retry.
+    TierFull,
 }
 
-impl<'r> ResidentCacheSession<'r> {
-    fn managed_ref(&self) -> Result<&DefaultManagedCache, CudaError> {
+/// Scoped multi-arena `VeriCache` session bound directly to [`ResidentResources`]'s permanent
+/// VMM paged and per-sequence pools.
+///
+/// Defaults to `LruEviction` + `CascadeTiering` + `ProbeAllPeers` + `DefaultInboundPolicy` so
+/// callers that do not inject custom policies can write `ResidentCacheSession<'_>` without
+/// generic parameters, while policy layers can supply custom `E`/`T`/`L`/`I` via
+/// [`ResidentResources::with_managed_cache_session`].
+///
+/// Contains pure device/mechanism primitives only (zero busy-wait loops or blocking sleeps).
+pub struct ResidentCacheSession<
+    'r,
+    E: EvictionPolicy = LruEviction,
+    T: TieringPolicy = CascadeTiering,
+    L: PeerLocator = ProbeAllPeers,
+    I: InboundPeerPolicy = DefaultInboundPolicy,
+> {
+    resident: &'r ResidentResources,
+    managed: Option<ManagedCache<E, T, L, I>>,
+}
+
+impl<'r, E, T, L, I> ResidentCacheSession<'r, E, T, L, I>
+where
+    E: EvictionPolicy,
+    T: TieringPolicy,
+    L: PeerLocator,
+    I: InboundPeerPolicy,
+{
+    fn managed_ref(&self) -> Result<&ManagedCache<E, T, L, I>, CudaError> {
         self.managed.as_ref().ok_or_else(|| {
             CudaError::caller_api(
                 "ResidentCacheSession",
@@ -145,7 +171,7 @@ impl<'r> ResidentCacheSession<'r> {
         })
     }
 
-    fn managed_mut_inner(&mut self) -> Result<&mut DefaultManagedCache, CudaError> {
+    fn managed_mut_inner(&mut self) -> Result<&mut ManagedCache<E, T, L, I>, CudaError> {
         self.managed.as_mut().ok_or_else(|| {
             CudaError::caller_api(
                 "ResidentCacheSession",
@@ -173,16 +199,16 @@ impl<'r> ResidentCacheSession<'r> {
         }
     }
 
-    /// Shared reference to the policy-managed [`DefaultManagedCache`] wrapper.
-    pub fn managed(&self) -> &DefaultManagedCache {
+    /// Shared reference to the policy-managed [`ManagedCache`] wrapper.
+    pub fn managed(&self) -> &ManagedCache<E, T, L, I> {
         match self.managed.as_ref() {
             Some(m) => m,
             None => unreachable!("ResidentCacheSession is active for the duration of the closure"),
         }
     }
 
-    /// Mutable reference to the policy-managed [`DefaultManagedCache`] wrapper.
-    pub fn managed_mut(&mut self) -> &mut DefaultManagedCache {
+    /// Mutable reference to the policy-managed [`ManagedCache`] wrapper.
+    pub fn managed_mut(&mut self) -> &mut ManagedCache<E, T, L, I> {
         match self.managed.as_mut() {
             Some(m) => m,
             None => unreachable!("ResidentCacheSession is active for the duration of the closure"),
@@ -204,6 +230,41 @@ impl<'r> ResidentCacheSession<'r> {
         self.managed_mut_inner()?
             .ensure_capacity(arena, tier, needed)
             .map_err(cache_error)
+    }
+
+    /// Attempts a single O(1) non-blocking `ensure_capacity` step for `(arena, tier, needed)`.
+    ///
+    /// Returns [`CapacityOutcome::Ready`] if `needed` free blocks are available, or
+    /// [`CapacityOutcome::TierFull`] if the tier is currently full (letting upper policy layers
+    /// choose whether to defer admission, poll asynchronously, or retry).
+    pub fn try_ensure_capacity(
+        &mut self,
+        arena: ArenaId,
+        tier: TierKind,
+        needed: usize,
+    ) -> Result<CapacityOutcome, CudaError> {
+        match self
+            .managed_mut_inner()?
+            .ensure_capacity(arena, tier, needed)
+        {
+            Ok(()) => Ok(CapacityOutcome::Ready),
+            Err(vericache::CacheError::TierFull { .. }) => Ok(CapacityOutcome::TierFull),
+            Err(err) => Err(cache_error(err)),
+        }
+    }
+
+    /// Reclaims up to `max_blocks` retired (unlinked and unpinned) blocks on `(arena, tier)`
+    /// in a single non-blocking step.
+    pub fn reclaim_retired_blocks(
+        &mut self,
+        arena: ArenaId,
+        tier: TierKind,
+        max_blocks: usize,
+    ) -> Result<usize, CudaError> {
+        Ok(self
+            .managed_mut_inner()?
+            .core_mut()
+            .reclaim(arena, tier, max_blocks))
     }
 
     /// Frame byte size of `arena`, if configured on this session.
@@ -277,152 +338,18 @@ impl<'r> ResidentCacheSession<'r> {
         Ok(())
     }
 
-    /// When `arena` has resident `Nvme` blocks and `Dram` has zero free blocks, spills the coldest
-    /// LRU unpinned `Dram` block to `Nvme` (evicting coldest NVMe if needed) and frees its `Dram`
-    /// slot so 2-hop `Nvme -> Dram -> Gpu` hydration always has at least one staging block even
-    /// under tight `dram_frames == 1` budgets.
-    pub fn ensure_nvme_staging_slot(&mut self, arena: ArenaId) -> Result<(), CudaError> {
-        let nvme_has_resident = self
-            .managed_ref()?
-            .core()
-            .tier_stats(arena, TierKind::Nvme)
-            .is_some_and(|s| s.published_blocks > 0 || s.sealing_blocks > 0);
-        let dram_full = self
-            .managed_ref()?
-            .core()
-            .tier_stats(arena, TierKind::Dram)
-            .is_some_and(|s| s.free_blocks == 0 && s.total_blocks >= 1);
-        if !nvme_has_resident || !dram_full {
-            return Ok(());
-        }
-        for iter in 0..100_000usize {
-            let _ = self.poll()?;
-            let core_before = self.managed_ref()?.core();
-            if core_before
-                .tier_stats(arena, TierKind::Dram)
-                .is_some_and(|s| s.free_blocks > 0)
-            {
-                return Ok(());
-            }
-            let nvme_free_before = core_before
-                .tier_stats(arena, TierKind::Nvme)
-                .map_or(0, |s| s.free_blocks);
-            match self
-                .managed_mut_inner()?
-                .ensure_capacity(arena, TierKind::Dram, 1)
-            {
-                Ok(()) => return Ok(()),
-                Err(vericache::CacheError::TierFull { .. }) => {
-                    let poll_rep = self.poll()?;
-                    let core = self.managed_ref()?.core();
-                    let progressed = core
-                        .tier_stats(arena, TierKind::Dram)
-                        .is_some_and(|s| s.free_blocks > 0)
-                        || core
-                            .tier_stats(arena, TierKind::Nvme)
-                            .is_some_and(|s| s.free_blocks > nvme_free_before)
-                        || poll_rep.blocks_published > 0
-                        || poll_rep.blocks_reclaimed > 0
-                        || poll_rep.nvme_cqes > 0;
-                    let in_flight = [TierKind::Dram, TierKind::Nvme]
-                        .into_iter()
-                        .any(|t| core.has_reclaimable_in_flight(arena, t));
-                    if !progressed && !in_flight {
-                        break;
-                    }
-                    if iter < 64 {
-                        std::thread::yield_now();
-                    } else {
-                        std::thread::sleep(std::time::Duration::from_micros(50));
-                    }
-                }
-                Err(err) => return Err(cache_error(err)),
-            }
-        }
-        Ok(())
-    }
-
-    /// Reclaims or demotes unpinned cold GPU blocks on [`PAGED_ARENA`] and [`PER_SEQ_ARENA`]
-    /// until at least `needed_pages` / `needed_slots` are free, or no reclaimable blocks remain.
-    pub fn prepare_gpu_capacity(
-        &mut self,
-        needed_pages: usize,
-        needed_slots: usize,
-    ) -> Result<(), CudaError> {
-        for (arena, needed) in [(PAGED_ARENA, needed_pages), (PER_SEQ_ARENA, needed_slots)] {
-            if needed == 0 {
-                continue;
-            }
-            for iter in 0..100_000usize {
-                let _ = self.poll()?;
-                let core_before = self.managed_ref()?.core();
-                let Some(before) = core_before.tier_stats(arena, TierKind::Gpu) else {
-                    break;
-                };
-                if before.free_blocks as usize >= needed {
-                    break;
-                }
-                let dram_free_before = core_before
-                    .tier_stats(arena, TierKind::Dram)
-                    .map_or(0, |s| s.free_blocks);
-                match self
-                    .managed_mut_inner()?
-                    .ensure_capacity(arena, TierKind::Gpu, needed)
-                {
-                    Ok(()) => break,
-                    Err(vericache::CacheError::TierFull { .. }) => {
-                        let poll_rep = self.poll()?;
-                        let core = self.managed_ref()?.core();
-                        let after = core.tier_stats(arena, TierKind::Gpu);
-                        let dram_free_after = core
-                            .tier_stats(arena, TierKind::Dram)
-                            .map_or(0, |s| s.free_blocks);
-                        let progressed = after.is_some_and(|s| s.free_blocks > before.free_blocks)
-                            || dram_free_after > dram_free_before
-                            || poll_rep.blocks_published > 0
-                            || poll_rep.blocks_reclaimed > 0
-                            || poll_rep.nvme_cqes > 0
-                            || poll_rep.gpu_fences_completed > 0;
-                        let in_flight = [TierKind::Gpu, TierKind::Dram, TierKind::Nvme]
-                            .into_iter()
-                            .any(|t| core.has_reclaimable_in_flight(arena, t));
-                        if !progressed && !in_flight {
-                            break;
-                        }
-                        if iter < 64 {
-                            std::thread::yield_now();
-                        } else {
-                            std::thread::sleep(std::time::Duration::from_micros(50));
-                        }
-                    }
-                    Err(err) => return Err(cache_error(err)),
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Cascades all cold GPU VRAM blocks across both [`PAGED_ARENA`] and [`PER_SEQ_ARENA`] to
-    /// Host DRAM / Local NVMe and zeroes specified VMM pages and per-sequence slots on the
-    /// dedicated transfer stream.
+    /// Zeroes specified VMM pages and per-sequence slots on the dedicated transfer stream after
+    /// enforcing the mandatory safety interlock that EVERY configured GPU arena is 100% free
+    /// (`free_blocks == usable_blocks`).
     ///
-    /// Enforces a mandatory safety interlock: if any GPU block remains pinned or un-evicted on
-    /// either arena after cascade-evict + `poll` (`free_blocks != usable_blocks`), returns a
-    /// `CudaDriver` error and refuses to zero any GPU VMM memory.
-    pub fn evict_all_cold_pages_and_wipe_vmm(
+    /// If any GPU block remains pinned or un-evicted on either arena, returns a `CudaDriver`
+    /// error and refuses to zero any GPU VMM memory.
+    pub fn wipe_vmm_when_gpu_empty(
         &mut self,
         wipe_pages: &[u32],
         wipe_slots: &[u32],
-    ) -> Result<usize, CudaError> {
-        let mut evicted = 0usize;
-        {
-            let managed = self.managed_mut_inner()?;
-            evicted += cascade_evict_gpu_arena(managed, PAGED_ARENA)?;
-            evicted += cascade_evict_gpu_arena(managed, PER_SEQ_ARENA)?;
-        }
-        let _ = self.poll()?;
-
-        // Mandatory safety interlock: verify EVERY GPU arena is 100% free before zeroing VMM!
+    ) -> Result<(), CudaError> {
+        // Mandatory safety interlock: verify EVERY GPU arena is 100% free before zeroing VMM.
         for (arena, label) in [
             (PAGED_ARENA, "PAGED_ARENA"),
             (PER_SEQ_ARENA, "PER_SEQ_ARENA"),
@@ -433,7 +360,7 @@ impl<'r> ResidentCacheSession<'r> {
                     .saturating_sub(stats.reserved_prefix_blocks);
                 if stats.free_blocks != usable {
                     return Err(CudaError::cuda_driver(
-                        "ResidentCacheSession::evict_all_cold_pages_and_wipe_vmm",
+                        "ResidentCacheSession::wipe_vmm_when_gpu_empty",
                         format!("all {usable} GPU blocks evicted in {label} before VMM wipe"),
                         format!(
                             "{} free blocks ({} still resident/pinned)",
@@ -448,7 +375,7 @@ impl<'r> ResidentCacheSession<'r> {
 
         if !wipe_pages.is_empty() && self.resident.paged_pool().is_none() {
             return Err(CudaError::caller_api(
-                "ResidentCacheSession::evict_all_cold_pages_and_wipe_vmm",
+                "ResidentCacheSession::wipe_vmm_when_gpu_empty",
                 "empty wipe_pages for unpaged ResidentResources",
                 format!("{} page ids", wipe_pages.len()),
                 "cannot wipe paged VMM pages when ResidentResources has no paged pool",
@@ -456,7 +383,7 @@ impl<'r> ResidentCacheSession<'r> {
         }
         if !wipe_slots.is_empty() && self.resident.per_seq_pool().is_none() {
             return Err(CudaError::caller_api(
-                "ResidentCacheSession::evict_all_cold_pages_and_wipe_vmm",
+                "ResidentCacheSession::wipe_vmm_when_gpu_empty",
                 "empty wipe_slots for ResidentResources without PerSeq state",
                 format!("{} slot ids", wipe_slots.len()),
                 "cannot wipe PerSeq VMM slots when ResidentResources has no per-seq pool",
@@ -475,8 +402,7 @@ impl<'r> ResidentCacheSession<'r> {
                 }
             }
             stream.synchronize()
-        })?;
-        Ok(evicted)
+        })
     }
 
     fn shutdown(mut self) -> Result<(), CudaError> {
@@ -485,76 +411,6 @@ impl<'r> ResidentCacheSession<'r> {
         }
         Ok(())
     }
-}
-
-fn cascade_evict_gpu_arena(
-    managed: &mut DefaultManagedCache,
-    arena: ArenaId,
-) -> Result<usize, CudaError> {
-    let Some(stats_before) = managed.core().tier_stats(arena, TierKind::Gpu) else {
-        return Ok(0);
-    };
-    let usable = stats_before
-        .total_blocks
-        .saturating_sub(stats_before.reserved_prefix_blocks) as usize;
-    let mut evicted = 0usize;
-
-    for iter in 0..100_000usize {
-        let _ = managed.poll().map_err(cache_error)?;
-        let cur = managed.core().tier_stats(arena, TierKind::Gpu);
-        let free_now = cur.map_or(0, |s| s.free_blocks as usize);
-        if free_now >= usable {
-            break;
-        }
-        let dram_free_before = managed
-            .core()
-            .tier_stats(arena, TierKind::Dram)
-            .map_or(0, |s| s.free_blocks);
-        match managed.ensure_capacity(arena, TierKind::Gpu, usable) {
-            Ok(()) => break,
-            Err(vericache::CacheError::TierFull { .. }) => {
-                let poll_rep = managed.poll().map_err(cache_error)?;
-                let after = managed.core().tier_stats(arena, TierKind::Gpu);
-                let free_after = after.map_or(0, |s| s.free_blocks as usize);
-                if free_after > free_now {
-                    evicted += free_after - free_now;
-                }
-                let dram_free_after = managed
-                    .core()
-                    .tier_stats(arena, TierKind::Dram)
-                    .map_or(0, |s| s.free_blocks);
-                let progressed = free_after > free_now
-                    || dram_free_after > dram_free_before
-                    || poll_rep.blocks_published > 0
-                    || poll_rep.blocks_reclaimed > 0
-                    || poll_rep.nvme_cqes > 0
-                    || poll_rep.gpu_fences_completed > 0;
-                let in_flight = [TierKind::Gpu, TierKind::Dram, TierKind::Nvme]
-                    .into_iter()
-                    .any(|t| managed.core().has_reclaimable_in_flight(arena, t));
-                if !progressed && !in_flight {
-                    break;
-                }
-                if iter < 64 {
-                    std::thread::yield_now();
-                } else {
-                    std::thread::sleep(std::time::Duration::from_micros(50));
-                }
-            }
-            Err(err) => return Err(cache_error(err)),
-        }
-    }
-
-    let _ = managed.poll().map_err(cache_error)?;
-    let _ = managed
-        .core_mut()
-        .reclaim(arena, TierKind::Gpu, stats_before.total_blocks as usize);
-    let free_end = managed
-        .core()
-        .tier_stats(arena, TierKind::Gpu)
-        .map_or(0, |s| s.free_blocks as usize);
-    let delta = free_end.saturating_sub(stats_before.free_blocks as usize);
-    Ok(evicted.max(delta))
 }
 
 /// Long-lived resident GPU assets preserved untouched across `swap_graph` profile hot swaps.
@@ -1109,9 +965,8 @@ impl ResidentResources {
         Ok(())
     }
 
-    /// Executes `f` inside a scoped monomorphic multi-arena `VeriCache` session bound directly
-    /// over this instance's permanent fixed-address VMM paged ([`PAGED_ARENA`]) and per-sequence
-    /// ([`PER_SEQ_ARENA`], `reserved_prefix_blocks = 1`) pools.
+    /// Executes `f` inside a scoped multi-arena `VeriCache` session using default LRU eviction,
+    /// cascading tiering, full-peer probing, and default inbound admission policies.
     pub fn with_cache_session<F, Out>(
         &self,
         cfg: ResidentCacheConfig,
@@ -1120,15 +975,49 @@ impl ResidentResources {
     where
         F: FnOnce(&mut ResidentCacheSession<'_>) -> Result<Out, CudaError>,
     {
+        let uses_gpu = self.paged_pool.is_some() || self.per_seq_pool.is_some();
+        let mut tiering = CascadeTiering::new();
+        tiering.demote_gpu_to_dram = uses_gpu;
+        tiering.demote_dram_to_nvme = cfg.nvme_dir.is_some();
+        self.with_managed_cache_session(
+            cfg,
+            LruEviction::new(),
+            tiering,
+            ProbeAllPeers,
+            DefaultInboundPolicy::default(),
+            f,
+        )
+    }
+
+    /// Executes `f` inside a scoped multi-arena `VeriCache` session bound directly over this
+    /// instance's permanent fixed-address VMM paged ([`PAGED_ARENA`]) and per-sequence
+    /// ([`PER_SEQ_ARENA`], `reserved_prefix_blocks = 1`) pools with caller-supplied eviction,
+    /// tiering, peer-locator, and inbound admission policies.
+    pub fn with_managed_cache_session<E, T, L, I, F, Out>(
+        &self,
+        cfg: ResidentCacheConfig,
+        eviction: E,
+        tiering: T,
+        peers: L,
+        inbound: I,
+        f: F,
+    ) -> Result<Out, CudaError>
+    where
+        E: EvictionPolicy,
+        T: TieringPolicy,
+        L: PeerLocator,
+        I: InboundPeerPolicy,
+        F: FnOnce(&mut ResidentCacheSession<'_, E, T, L, I>) -> Result<Out, CudaError>,
+    {
         if self
             .cache_session_active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
             return Err(CudaError::caller_api(
-                "ResidentResources::with_cache_session",
+                "ResidentResources::with_managed_cache_session",
                 "at most one active VeriCache session per ResidentResources",
-                "concurrent or re-entrant with_cache_session call",
+                "concurrent or re-entrant cache session call",
                 "the permanent external VMM state slabs cannot be simultaneously borrowed by two VeriCache sessions",
             ));
         }
@@ -1148,7 +1037,7 @@ impl ResidentResources {
         {
             let base_addr = DeviceAddr::new(paged.base_ptr()).ok_or_else(|| {
                 CudaError::cuda_driver(
-                    "ResidentResources::with_cache_session",
+                    "ResidentResources::with_managed_cache_session",
                     "non-null VMM paged base pointer",
                     "0",
                     "paged VMM pool base pointer was null",
@@ -1201,7 +1090,7 @@ impl ResidentResources {
         {
             let base_addr = DeviceAddr::new(per_seq.base_ptr()).ok_or_else(|| {
                 CudaError::cuda_driver(
-                    "ResidentResources::with_cache_session",
+                    "ResidentResources::with_managed_cache_session",
                     "non-null VMM per-seq base pointer",
                     "0",
                     "per-seq VMM pool base pointer was null",
@@ -1279,16 +1168,7 @@ impl ResidentResources {
         }
 
         let core = VeriCache::open(cache_cfg).map_err(cache_error)?;
-        let mut tiering = CascadeTiering::new();
-        tiering.demote_gpu_to_dram = uses_gpu;
-        tiering.demote_dram_to_nvme = cfg.nvme_dir.is_some();
-        let managed = ManagedCache::new(
-            core,
-            LruEviction::new(),
-            tiering,
-            ProbeAllPeers,
-            DefaultInboundPolicy::default(),
-        );
+        let managed = ManagedCache::new(core, eviction, tiering, peers, inbound);
         let mut session = ResidentCacheSession {
             resident: self,
             managed: Some(managed),

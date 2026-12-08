@@ -16,6 +16,7 @@ use makos_pool::{Denied, Lease, PAGED_ARENA, PER_SEQ_ARENA, Pool, PoolError, Sta
 use makos_step::{Diagnostic, VerifiedStepGraph};
 
 use crate::ModelRuntimeBundle;
+use crate::cache_ops::{ensure_nvme_staging_slot, prepare_gpu_capacity};
 use crate::runner::GpuModelRunner;
 use crate::state_layout::StateRuntimeLayout;
 
@@ -159,17 +160,17 @@ impl<'s, 'b, 'r> GpuScheduler<'s, 'b, 'r> {
         cache_eligible: bool,
     ) -> Result<(Lease, usize), PoolError> {
         if cache_eligible && self.primary_tpp.is_some() {
-            self.session
-                .ensure_nvme_staging_slot(PAGED_ARENA)
-                .map_err(|err| PoolError::CacheBridge {
+            ensure_nvme_staging_slot(self.session, PAGED_ARENA).map_err(|err| {
+                PoolError::CacheBridge {
                     detail: err.to_string(),
-                })?;
+                }
+            })?;
             if self.has_per_seq {
-                self.session
-                    .ensure_nvme_staging_slot(PER_SEQ_ARENA)
-                    .map_err(|err| PoolError::CacheBridge {
+                ensure_nvme_staging_slot(self.session, PER_SEQ_ARENA).map_err(|err| {
+                    PoolError::CacheBridge {
                         detail: err.to_string(),
-                    })?;
+                    }
+                })?;
             }
             // Keep at least 1 trailing prompt token un-hydrated so next-token logits at
             // `prompt.len() - 1` are always produced by a real forward step.
@@ -188,11 +189,11 @@ impl<'s, 'b, 'r> GpuScheduler<'s, 'b, 'r> {
                     needed_slots,
                     ..
                 })) => {
-                    self.session
-                        .prepare_gpu_capacity(needed_pages, needed_slots)
-                        .map_err(|err| PoolError::CacheBridge {
+                    prepare_gpu_capacity(self.session, needed_pages, needed_slots).map_err(
+                        |err| PoolError::CacheBridge {
                             detail: err.to_string(),
-                        })?;
+                        },
+                    )?;
                     self.pool.hydrate_from_cache(
                         self.session.cache_mut(),
                         None,
@@ -235,11 +236,11 @@ impl<'s, 'b, 'r> GpuScheduler<'s, 'b, 'r> {
                     needed_slots,
                     ..
                 })) => {
-                    self.session
-                        .prepare_gpu_capacity(needed_pages, needed_slots)
-                        .map_err(|err| PoolError::CacheBridge {
+                    prepare_gpu_capacity(self.session, needed_pages, needed_slots).map_err(
+                        |err| PoolError::CacheBridge {
                             detail: err.to_string(),
-                        })?;
+                        },
+                    )?;
                     self.pool.lease(self.session.cache_mut(), max_len)?
                 }
                 Err(err) => return Err(err),

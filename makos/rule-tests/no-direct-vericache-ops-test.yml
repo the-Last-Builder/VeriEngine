@@ -29,7 +29,9 @@ valid:
         lease.record_read(session.cache_mut(), sync);
         let _ = session.poll();
         let _ = session.ensure_capacity(PAGED_ARENA, TierKind::Gpu, 1);
-        let _ = session.evict_all_cold_pages_and_wipe_vmm(&[0, 1], &[]);
+        let _ = session.try_ensure_capacity(PAGED_ARENA, TierKind::Gpu, 1);
+        let _ = session.reclaim_retired_blocks(PAGED_ARENA, TierKind::Gpu, 4);
+        let _ = session.wipe_vmm_when_gpu_empty(&[0, 1], &[]);
     }
 invalid:
   # Direct VeriCache stream/sync/eviction bypasses via session.cache_mut()

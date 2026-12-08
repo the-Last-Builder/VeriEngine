@@ -35,6 +35,7 @@ gpu gpus="0":
     script/dev gpu {{gpus}} bash -euo pipefail -c '\
         cargo test -p makos-cuda --lib ::gpu_tests:: -- --nocapture && \
         cargo test -p makos-cuda --test gpu_runtime -- --nocapture && \
+        cargo test -p makos-runtime --test gpu_cache_ops -- --nocapture && \
         cargo test -p makos-model-package-template --test gpu_toy -- --nocapture \
     '
 

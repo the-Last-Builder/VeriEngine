@@ -22,7 +22,8 @@ pub use makos_step::artifact::{
 };
 pub use memory::{DeviceBuffer, VmmStateLayout, VmmStatePool};
 pub use resident::{
-    ResidentCacheConfig, ResidentCacheSession, ResidentResources, ResidentWeight, StatePoolCapacity,
+    CapacityOutcome, ResidentCacheConfig, ResidentCacheSession, ResidentResources, ResidentWeight,
+    StatePoolCapacity,
 };
 pub use sys::CudaContext;
 pub use tensors::{

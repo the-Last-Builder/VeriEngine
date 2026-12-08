@@ -8,6 +8,7 @@
 //! CLI (`clap`), HTTP/SSE frontend, offline verification (`makos-verify` / Parquet), or
 //! synchronous debug readback API dependencies.
 
+pub mod cache_ops;
 pub mod gpu_scheduler;
 pub mod runner;
 pub mod state_layout;
@@ -19,6 +20,10 @@ use std::path::PathBuf;
 use makos_contract::ModelPackage;
 use makos_step::DType;
 
+pub use cache_ops::{
+    ReclaimStepOutcome, cascade_evict_gpu_arena, ensure_nvme_staging_slot,
+    evict_all_cold_pages_and_wipe_vmm, prepare_gpu_capacity, step_reclaim_capacity,
+};
 pub use gpu_scheduler::{GpuSchedulerConfig, spawn_gpu_scheduler};
 pub use runner::{
     GpuModelRunner, bytes_to_f32_into, bytes_to_f32_vec, map_pool_err, validate_dispatch_graph_name,

@@ -27,6 +27,9 @@ pub use spec::{
     PerSeqFrameLayout, PerSeqPlaneLayout, StateShard, StateSpec,
 };
 pub use vericache::{
-    ArenaId, BlockPresence, BlockRef, BlockState, EventFence, ObjectKey, PollReport, Readiness,
-    StreamId, SyncToken, TierKind, TierStats, VeriCache,
+    ArenaId, BlockPresence, BlockRef, BlockState, CascadeTiering, DataDomain, DefaultInboundPolicy,
+    DemoteMode, EventFence, EvictionPolicy, HitSource, InboundDecision, InboundFetch,
+    InboundPeerPolicy, LruEviction, ObjectKey, PeerId, PeerInfo, PeerLocator, PollReport,
+    ProbeAllPeers, Readiness, ResidentEntry, SpillWatermark, StreamId, SyncToken, TierKind,
+    TierMask, TierStats, TieringPolicy, VeriCache,
 };

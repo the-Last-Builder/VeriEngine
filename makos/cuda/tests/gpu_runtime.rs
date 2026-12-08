@@ -12,12 +12,14 @@ use std::process::Command;
 use std::sync::Arc;
 
 use makos_cuda::{
-    CudaContext, DeviceTensors, Engine, EngineConfig, RankAssignment, ResidentCacheConfig,
-    SafetensorsDir, StatePoolCapacity, scan_peer_sass_forbidden, sha256_hex, write_safetensors,
+    CapacityOutcome, CudaContext, DeviceTensors, Engine, EngineConfig, RankAssignment,
+    ResidentCacheConfig, ResidentCacheSession, SafetensorsDir, StatePoolCapacity,
+    scan_peer_sass_forbidden, sha256_hex, write_safetensors,
 };
 use makos_pool::{
-    CopyPlan, KeyNamespace, PAGED_ARENA, Pool, PoolConfig, PrefixHasher, StateSpec, TierKind,
-    layout_fingerprint,
+    ArenaId, CascadeTiering, CopyPlan, DefaultInboundPolicy, EvictionPolicy, KeyNamespace,
+    LruEviction, ObjectKey, PAGED_ARENA, Pool, PoolConfig, PrefixHasher, ProbeAllPeers,
+    ResidentEntry, StateSpec, TierKind, layout_fingerprint,
 };
 use makos_step::{
     BatchRole, BufferDecl, BufferKind, CallArg, CallDecl, DType, ErrorCategory, ExternOp,
@@ -2516,9 +2518,9 @@ extern "C" __global__ void fill_big_page_u32(
             }
             assert!(published, "frozen GPU page must transition to Published");
 
-            // Safety interlock: evict + wipe must refuse while a BlockRef is still pinned.
+            // Safety interlock: wipe_vmm_when_gpu_empty must refuse while a BlockRef is still pinned.
             let pinned_err = session
-                .evict_all_cold_pages_and_wipe_vmm(&[0, 1, 2, 3], &[])
+                .wipe_vmm_when_gpu_empty(&[0, 1, 2, 3], &[])
                 .expect_err("pinned BlockRef must block VMM wipe");
             assert_eq!(pinned_err.category, ErrorCategory::CudaDriver);
 
@@ -2526,8 +2528,7 @@ extern "C" __global__ void fill_big_page_u32(
             let _ = session.poll().expect("reap dropped BlockRef");
 
             // Evict GPU VRAM -> cascade demotes page into Host DRAM, then zero all VMM pages.
-            let evicted = session
-                .evict_all_cold_pages_and_wipe_vmm(&[0, 1, 2, 3], &[])
+            let evicted = drain_paged_gpu_and_wipe(session, &[0, 1, 2, 3])
                 .expect("evict cold GPU frames and wipe VMM");
             assert!(evicted >= 1);
             assert_eq!(
@@ -3517,8 +3518,7 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
             drop(ckpt);
             let _ = pool.poll(session.cache_mut()).expect("reap lease");
             assert!(
-                session
-                    .evict_all_cold_pages_and_wipe_vmm(&[0, 1, 2, 3], &[])
+                drain_paged_gpu_and_wipe(session, &[0, 1, 2, 3])
                     .expect("demote GPU -> DRAM and wipe VMM")
                     >= 1
             );
@@ -3552,15 +3552,78 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
         .expect("merged-frame VeriCache roundtrip");
 
     // Guard must release after the first session closes so a subsequent session succeeds.
-    // Also stress tight `dram_frames = 1` + full `nvme_frames = 2` + pinned/draining GPU blocks:
-    // `prepare_gpu_capacity` and `evict_all_cold_pages_and_wipe_vmm` must NOT spin for 100k iters
-    // or needlessly evict DRAM when all GPU blocks are pinned, and `dram_frames = 1` NVMe staging
-    // must hydrate cleanly.
-    let nvme_dir = dir.join("tight_nvme");
-    fs::create_dir_all(&nvme_dir).expect("create tight nvme dir");
+    // Exercise pluggable policy injection (`with_managed_cache_session`) with a custom counting
+    // `EvictionPolicy`, plus verify `wipe_vmm_when_gpu_empty` fails immediately with `CudaDriver`
+    // while GPU blocks remain pinned/draining.
+    struct CountingLru {
+        inner: LruEviction,
+        inserts: Arc<std::sync::atomic::AtomicUsize>,
+        victim_queries: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl EvictionPolicy for CountingLru {
+        fn on_insert(&mut self, arena: ArenaId, tier: TierKind, key: ObjectKey) {
+            self.inserts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.on_insert(arena, tier, key);
+        }
+
+        fn on_insert_cold(&mut self, arena: ArenaId, tier: TierKind, key: ObjectKey) {
+            self.inserts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.on_insert_cold(arena, tier, key);
+        }
+
+        fn on_hit(&mut self, arena: ArenaId, tier: TierKind, key: ObjectKey) {
+            self.inner.on_hit(arena, tier, key);
+        }
+
+        fn on_pin(&mut self, arena: ArenaId, tier: TierKind, key: ObjectKey) {
+            self.inner.on_pin(arena, tier, key);
+        }
+
+        fn on_unpin(&mut self, arena: ArenaId, tier: TierKind, key: ObjectKey) {
+            self.inner.on_unpin(arena, tier, key);
+        }
+
+        fn on_remove(&mut self, arena: ArenaId, tier: TierKind, key: ObjectKey) {
+            self.inner.on_remove(arena, tier, key);
+        }
+
+        fn select_victims(
+            &self,
+            arena: ArenaId,
+            tier: TierKind,
+            count: usize,
+            out: &mut Vec<ObjectKey>,
+        ) {
+            self.victim_queries
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.select_victims(arena, tier, count, out);
+        }
+
+        fn on_lag_resync(&mut self, arena: ArenaId, tier: TierKind, resident: &[ResidentEntry]) {
+            self.inner.on_lag_resync(arena, tier, resident);
+        }
+    }
+
+    let inserts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let victim_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let custom_evict = CountingLru {
+        inner: LruEviction::new(),
+        inserts: Arc::clone(&inserts),
+        victim_queries: Arc::clone(&victim_queries),
+    };
+    let mut custom_tiering = CascadeTiering::new();
+    custom_tiering.demote_gpu_to_dram = true;
+
     resident
-        .with_cache_session(
-            ResidentCacheConfig::new(1).with_nvme(&nvme_dir, 2),
+        .with_managed_cache_session(
+            ResidentCacheConfig::new(4),
+            custom_evict,
+            custom_tiering,
+            ProbeAllPeers,
+            DefaultInboundPolicy::default(),
             |session| {
                 let s0 = session
                     .register_engine_compute_stream(&eng)
@@ -3574,40 +3637,6 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
                     4
                 );
 
-                let frame_bytes = session.frame_size();
-                // Seed DRAM (1) + NVMe (2) with 3 keys, then verify pinned GPU blocks never spin
-                // or evict innocent DRAM blocks.
-                for tag in 1..=3u8 {
-                    let k = makos_pool::ObjectKey([tag as u64; 4]);
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                    let blk = loop {
-                        assert!(
-                            std::time::Instant::now() < deadline,
-                            "tight dram=1 nvme=2 put_host timed out for key {tag}"
-                        );
-                        match session.managed_mut().put_host(
-                            PAGED_ARENA,
-                            k,
-                            &vec![tag; frame_bytes],
-                        ) {
-                            Ok(out) => break out,
-                            Err(e) if e.is_tier_full() => {
-                                let _ = session.poll()?;
-                                std::thread::yield_now();
-                            }
-                            Err(e) => panic!("put_host failed: {e}"),
-                        }
-                    };
-                    drop(blk);
-                    let _ = session.poll()?;
-                }
-                let dram_before = session
-                    .cache()
-                    .tier_stats(PAGED_ARENA, TierKind::Dram)
-                    .unwrap()
-                    .published_blocks;
-                assert_eq!(dram_before, 1);
-
                 // Pin all 4 GPU pages (and unlink 1 while pinned so `draining_blocks == 1`).
                 let mut pinned = Vec::new();
                 for tag in 10..14u8 {
@@ -3617,12 +3646,7 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
                         .expect("alloc gpu page");
                     let frozen = session
                         .cache_mut()
-                        .freeze_async(
-                            g,
-                            makos_pool::ObjectKey([tag as u64; 4]),
-                            s0,
-                            SealMode::InsertIfAbsent,
-                        )
+                        .freeze_async(g, ObjectKey([tag as u64; 4]), s0, SealMode::InsertIfAbsent)
                         .expect("freeze_async gpu page");
                     pinned.push(frozen.block);
                 }
@@ -3634,56 +3658,85 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
                 }
                 let _ = session.cache_mut().evict(
                     PAGED_ARENA,
-                    makos_pool::ObjectKey([10u64; 4]),
+                    ObjectKey([10u64; 4]),
                     TierKind::Gpu,
                     vericache::EvictMode::Unlink,
                 );
 
-                // Must return quickly (< 500ms, zero 100k-iter spin) AND leave DRAM intact!
-                let t0 = std::time::Instant::now();
-                session.prepare_gpu_capacity(4, 0)?;
-                assert!(
-                    t0.elapsed() < std::time::Duration::from_millis(500),
-                    "prepare_gpu_capacity spun on pinned/draining GPU blocks: {:?}",
-                    t0.elapsed()
-                );
+                // Single-step try_ensure_capacity returns TierFull immediately without spinning.
                 assert_eq!(
-                    session
-                        .cache()
-                        .tier_stats(PAGED_ARENA, TierKind::Dram)
-                        .unwrap()
-                        .published_blocks,
-                    1,
-                    "prepare_gpu_capacity must not spill DRAM when all GPU victims are pinned"
-                );
-                let t1 = std::time::Instant::now();
-                let wipe_err = session
-                    .evict_all_cold_pages_and_wipe_vmm(&[0, 1, 2, 3], &[])
-                    .expect_err("pinned GPU pages must fail safety interlock");
-                assert_eq!(wipe_err.category, ErrorCategory::CudaDriver);
-                assert!(
-                    t1.elapsed() < std::time::Duration::from_millis(500),
-                    "evict_all_cold_pages_and_wipe_vmm spun on pinned/draining GPU blocks: {:?}",
-                    t1.elapsed()
+                    session.try_ensure_capacity(PAGED_ARENA, TierKind::Gpu, 4)?,
+                    CapacityOutcome::TierFull
                 );
 
-                // Drop GPU pins, ensure_nvme_staging_slot under `dram_frames == 1` frees the 1 DRAM slot!
+                // Mandatory VMM wipe safety interlock fails immediately while blocks are pinned.
+                let wipe_err = session
+                    .wipe_vmm_when_gpu_empty(&[0, 1, 2, 3], &[])
+                    .expect_err("pinned GPU pages must fail safety interlock");
+                assert_eq!(wipe_err.category, ErrorCategory::CudaDriver);
+
+                // Drop pins -> custom eviction policy drives GPU -> DRAM cascade and allows wipe.
                 drop(pinned);
                 let _ = session.poll()?;
-                session.ensure_nvme_staging_slot(PAGED_ARENA)?;
-                assert_eq!(
-                    session
-                        .cache()
-                        .tier_stats(PAGED_ARENA, TierKind::Dram)
-                        .unwrap()
-                        .free_blocks,
-                    1,
-                    "ensure_nvme_staging_slot must free 1 staging slot even when dram_frames == 1"
-                );
+                let evicted = drain_paged_gpu_and_wipe(session, &[0, 1, 2, 3])?;
+                assert!(evicted >= 3);
                 Ok(())
             },
         )
-        .expect("sequential tight-dram/pinned-draining stress session");
+        .expect("custom EvictionPolicy session and safety interlock");
+
+    assert!(
+        inserts.load(std::sync::atomic::Ordering::Relaxed) >= 4,
+        "custom EvictionPolicy must observe GPU block insertions"
+    );
+    assert!(
+        victim_queries.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+        "custom EvictionPolicy must be invoked to select eviction victims"
+    );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn drain_paged_gpu_and_wipe<E, T, L, I>(
+    session: &mut ResidentCacheSession<'_, E, T, L, I>,
+    wipe_pages: &[u32],
+) -> Result<usize, makos_cuda::CudaError>
+where
+    E: EvictionPolicy,
+    T: makos_pool::TieringPolicy,
+    L: makos_pool::PeerLocator,
+    I: makos_pool::InboundPeerPolicy,
+{
+    let Some(before) = session.cache().tier_stats(PAGED_ARENA, TierKind::Gpu) else {
+        return Ok(0);
+    };
+    let usable = before
+        .total_blocks
+        .saturating_sub(before.reserved_prefix_blocks) as usize;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        let _ = session.poll()?;
+        if session
+            .cache()
+            .tier_stats(PAGED_ARENA, TierKind::Gpu)
+            .is_some_and(|s| s.free_blocks as usize >= usable)
+        {
+            break;
+        }
+        if session.try_ensure_capacity(PAGED_ARENA, TierKind::Gpu, usable)?
+            == CapacityOutcome::Ready
+        {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    let _ = session.poll()?;
+    let _ =
+        session.reclaim_retired_blocks(PAGED_ARENA, TierKind::Gpu, before.total_blocks as usize)?;
+    let free_end = session
+        .cache()
+        .tier_stats(PAGED_ARENA, TierKind::Gpu)
+        .map_or(0, |s| s.free_blocks as usize);
+    session.wipe_vmm_when_gpu_empty(wipe_pages, &[])?;
+    Ok(free_end.saturating_sub(before.free_blocks as usize))
 }

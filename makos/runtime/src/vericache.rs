@@ -7,6 +7,9 @@ use makos_pool::{Denied, PAGED_ARENA, PER_SEQ_ARENA, PoolError, TierKind, recomm
 use makos_step::Diagnostic;
 use serde::{Deserialize, Serialize};
 
+use crate::cache_ops::{
+    ensure_nvme_staging_slot, evict_all_cold_pages_and_wipe_vmm, prepare_gpu_capacity,
+};
 use crate::runner::{GpuModelRunner, map_pool_err};
 use crate::state_layout::StateRuntimeLayout;
 
@@ -122,9 +125,9 @@ impl GpuModelRunner<'_> {
 
                 // Ensure at least one DRAM staging slot when NVMe is configured so 2-hop
                 // NVMe -> DRAM -> GPU hydration streams cleanly alongside resident DRAM hits.
-                session.ensure_nvme_staging_slot(PAGED_ARENA)?;
+                ensure_nvme_staging_slot(session, PAGED_ARENA)?;
                 if has_per_seq {
-                    session.ensure_nvme_staging_slot(PER_SEQ_ARENA)?;
+                    ensure_nvme_staging_slot(session, PER_SEQ_ARENA)?;
                 }
 
                 // Leave at least 1 trailing token un-hydrated so the model computes exact
@@ -144,10 +147,10 @@ impl GpuModelRunner<'_> {
                         needed_slots,
                         ..
                     })) => {
-                        session.prepare_gpu_capacity(needed_pages, needed_slots)?;
-                        session.ensure_nvme_staging_slot(PAGED_ARENA)?;
+                        prepare_gpu_capacity(session, needed_pages, needed_slots)?;
+                        ensure_nvme_staging_slot(session, PAGED_ARENA)?;
                         if has_per_seq {
-                            session.ensure_nvme_staging_slot(PER_SEQ_ARENA)?;
+                            ensure_nvme_staging_slot(session, PER_SEQ_ARENA)?;
                         }
                         turn_pool
                             .hydrate_from_cache(
@@ -227,7 +230,7 @@ impl GpuModelRunner<'_> {
                             needed_slots,
                             ..
                         })) => {
-                            session.prepare_gpu_capacity(needed_pages, needed_slots)?;
+                            prepare_gpu_capacity(session, needed_pages, needed_slots)?;
                             turn_pool
                                 .checkpoint(session.cache_mut(), &mut lease, Some(compute_stream))
                                 .map_err(map_pool_err)?
@@ -265,7 +268,7 @@ impl GpuModelRunner<'_> {
                                 needed_slots,
                                 ..
                             })) => {
-                                session.prepare_gpu_capacity(needed_pages, needed_slots)?;
+                                prepare_gpu_capacity(session, needed_pages, needed_slots)?;
                                 turn_pool
                                     .checkpoint(
                                         session.cache_mut(),
@@ -335,7 +338,7 @@ impl GpuModelRunner<'_> {
                                 needed_slots,
                                 ..
                             })) => {
-                                session.prepare_gpu_capacity(needed_pages, needed_slots)?;
+                                prepare_gpu_capacity(session, needed_pages, needed_slots)?;
                                 turn_pool
                                     .checkpoint(
                                         session.cache_mut(),
@@ -392,7 +395,7 @@ impl GpuModelRunner<'_> {
                 let _ = session.poll()?;
 
                 if vc_cfg.evict_gpu_between_turns {
-                    let _ = session.evict_all_cold_pages_and_wipe_vmm(&wipe_pages, &wipe_slots)?;
+                    let _ = evict_all_cold_pages_and_wipe_vmm(session, &wipe_pages, &wipe_slots)?;
                     let _ = session.poll()?;
                 }
 
