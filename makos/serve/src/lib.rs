@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 //! Optional OpenAI-compatible HTTP/SSE serving edge built over `makos-contract`.

@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 //! Frontend-free, model-agnostic CLI framework (`verify`, `run`, `record`, `test`, `diff`) and

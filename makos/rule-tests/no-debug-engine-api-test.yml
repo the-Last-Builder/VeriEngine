@@ -30,6 +30,10 @@ invalid:
         let _ = pool.read_plane_page_to_host("kv", 0);
     }
   - |
+    fn bad_read_plane_slot(pool: &VmmStatePool) {
+        let _ = pool.read_plane_slot_to_host("rec", 1);
+    }
+  - |
     fn bad_read_page(pool: &VmmStatePool) {
         let _ = pool.read_page_to_host(0);
     }
@@ -44,6 +48,10 @@ invalid:
   - |
     fn bad_write_plane_page(pool: &VmmStatePool, bytes: &[u8]) {
         let _ = pool.write_plane_page_slice_from_host("kv", 0, 0, bytes);
+    }
+  - |
+    fn bad_write_plane_slot(pool: &VmmStatePool, bytes: &[u8]) {
+        let _ = pool.write_plane_slot_slice_from_host("rec", 1, 0, bytes);
     }
   - |
     fn bad_write_page(pool: &VmmStatePool, bytes: &[u8]) {

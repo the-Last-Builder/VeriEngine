@@ -9,7 +9,7 @@ echo "[1/5] Checking Rust formatting..."
 cargo fmt --check
 
 echo "[2/5] Running clippy across all targets..."
-cargo clippy --all-targets --no-deps -- -D warnings
+cargo clippy --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods
 
 echo "[3/5] Running model-package architectural redline audit..."
 "$MAKOS_REPO_ROOT/makos/scripts/audit-package.sh" "$PKG_ROOT"

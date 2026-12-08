@@ -100,10 +100,22 @@ invalid:
     fn bad_ufcs_evict(cache: &mut VeriCache, key: ObjectKey) {
         let _ = VeriCache::evict(cache, PAGED_ARENA, key, TierKind::Gpu, EvictMode::IfUnpinned);
     }
-  # Direct VeriCache construction & hardware hub / slab configuration types
+  # Direct VeriCache / ManagedCache construction & hardware hub / slab configuration types
   - |
     fn bad_construct_open(cfg: CacheConfig) {
         let _ = VeriCache::open(cfg);
+    }
+  - |
+    fn bad_managed_defaults(core: VeriCache) {
+        let _ = ManagedCache::with_defaults(core);
+    }
+  - |
+    fn bad_managed_promote(managed: &mut DefaultManagedCache, key: ObjectKey) {
+        let _ = managed.pin_or_promote_async(PAGED_ARENA, key, TierKind::Gpu, &TransferOpts::new());
+    }
+  - |
+    fn bad_inbound_grant(cache: &mut VeriCache, req: InboundFetch) {
+        let _ = cache.grant_inbound_fetch(req);
     }
   - |
     use vericache::{NodeRuntime, CacheConfig, ArenaConfig, GpuTierConfig, ExternalDeviceSlab};

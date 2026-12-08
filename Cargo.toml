@@ -56,7 +56,7 @@ libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-fastrand = "2"
+fastrand = { version = "2", default-features = false, features = ["alloc"] }
 # Pinned Verus source baked into the development container image (/opt/makos).
 vstd = { path = "/opt/makos/verus/source/vstd" }
 verus_state_machines_macros = { path = "/opt/makos/verus/source/state_machines_macros" }

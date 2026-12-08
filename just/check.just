@@ -10,7 +10,7 @@ default:
 makos:
     script/dev exec bash -euo pipefail -c '\
         cargo fmt {{makos_pkgs}} -- --check && \
-        cargo clippy {{makos_pkgs}} --all-targets --no-deps -- -D warnings && \
+        cargo clippy {{makos_pkgs}} --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods && \
         ast-grep test -c makos/sgconfig.yml --skip-snapshot-tests && \
         ./makos/scripts/audit-redlines.sh && \
         cargo test -p makos-pool -p makos-step -p makos-contract -p makos-verify && \
@@ -25,7 +25,7 @@ makos:
 serve:
     script/dev exec bash -euo pipefail -c '\
         cargo fmt -p makos-serve -- --check && \
-        cargo clippy -p makos-serve --all-targets --no-deps -- -D warnings && \
+        cargo clippy -p makos-serve --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods && \
         ./makos/scripts/audit-redlines.sh && \
         cargo test -p makos-serve \
     '

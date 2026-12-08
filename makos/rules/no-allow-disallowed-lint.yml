@@ -1,0 +1,12 @@
+id: no-allow-disallowed-lint
+language: rust
+severity: error
+message: "Suppressing or downgrading clippy::disallowed_types / clippy::disallowed_methods (or clippy::style / clippy::all / warnings) is forbidden."
+rule:
+  any:
+    - kind: attribute_item
+      regex: '(?s)\b(allow|expect|warn)\s*\([^)]*\b(clippy::(disallowed[_-]types|disallowed[_-]methods|style|all)|warnings)\b'
+    - kind: inner_attribute_item
+      regex: '(?s)\b(allow|expect|warn)\s*\([^)]*\b(clippy::(disallowed[_-]types|disallowed[_-]methods|style|all)|warnings)\b'
+    - kind: macro_definition
+      regex: '(?s)\b(allow|expect|warn)\s*\([^)]*\b(clippy::(disallowed[_-]types|disallowed[_-]methods|style|all)|warnings)\b'

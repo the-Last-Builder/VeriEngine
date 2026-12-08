@@ -1,7 +1,7 @@
-id: no-unsafe
+id: unsafe-sites
 language: rust
 severity: error
-message: "`unsafe` blocks, items, attributes, and foreign ABI blocks are forbidden in pure-CPU makos crates."
+message: "Unsafe AST site located for `// SAFETY:` comment auditing (non-CUDA crates forbid `unsafe` directly via `#![forbid(unsafe_code)]`)."
 rule:
   any:
     - kind: unsafe_block

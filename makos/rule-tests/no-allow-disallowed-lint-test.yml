@@ -1,0 +1,45 @@
+id: no-allow-disallowed-lint
+valid:
+  - |
+    #![forbid(unsafe_code)]
+    #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
+    #[allow(clippy::too_many_arguments)]
+    #[allow(deprecated)]
+    fn ok() {}
+  - |
+    #![allow(non_camel_case_types, non_snake_case, dead_code)]
+    fn ffi_bindings() {}
+invalid:
+  - |
+    #[allow(clippy::disallowed_types)]
+    fn bad_allow_types() {}
+  - |
+    #[allow(clippy::disallowed-methods)]
+    fn bad_allow_methods_hyphen() {}
+  - |
+    #[expect(clippy::disallowed_methods)]
+    fn bad_expect_methods() {}
+  - |
+    #[warn(clippy::disallowed_types)]
+    fn bad_downgrade() {}
+  - |
+    #[allow(clippy::style)]
+    fn bad_style_group() {}
+  - |
+    #[allow(clippy::all)]
+    fn bad_all_group() {}
+  - |
+    #[allow(warnings)]
+    fn bad_warnings() {}
+  - |
+    #![allow(clippy::disallowed_types)]
+  - |
+    #[cfg_attr(test, allow(clippy::disallowed_methods))]
+    fn bad_cfg_attr() {}
+  - |
+    macro_rules! sneaky {
+        () => {
+            #[allow(clippy::disallowed_types)]
+            fn hidden() {}
+        };
+    }

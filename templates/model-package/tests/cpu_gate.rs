@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
 //! Pure-CPU integration gate for the standalone Toy model package covering multi-arena
 //! `VeriCache` (`PAGED_ARENA` + `PER_SEQ_ARENA`), `Pool` COW fork/retire invariants, and exact

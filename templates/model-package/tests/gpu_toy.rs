@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
 //! Explicit single-GPU end-to-end verification suite for the 2-layer exact-oracle Toy model.
 //!

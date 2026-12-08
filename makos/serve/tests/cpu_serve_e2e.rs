@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
 //! Pure-CPU end-to-end serving gate exercising `makos-serve` against in-memory `SimScheduler`
 //! implementations with zero GPU dependencies.

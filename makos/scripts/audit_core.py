@@ -1,5 +1,19 @@
 #!/usr/bin/env python3
-"""Declarative architectural redline auditor for makos workspace crates and standalone model packages."""
+"""Declarative architectural redline auditor for makos workspace crates and standalone model packages.
+
+Enforcement is partitioned across three orthogonal layers with zero duplicate checks:
+  1. rustc + Cargo DAG (`audit_core.py`): crate allowlists/denylists, feature isolation
+     (`vericache/cuda`, `vericache/internals`, `fastrand/std`), build-time CUDA link bans,
+     and active crate-root `#![forbid(unsafe_code)]` / `#![deny(clippy::disallowed_*)]`.
+  2. clippy (`clippy.toml`, structurally parsed with `tomllib`): type-aware, alias-proof,
+     crate-wide bans on `HashMap`/`HashSet`/`RandomState`, wall-clock reads, direct VeriCache
+     construction/ops, and synchronous Engine/VMM debug APIs.
+  3. ast-grep (`makos/rules/*.yml`): anti-suppression (`no-allow-disallowed-lint`), lexical/
+     string-literal rules, runtime `dlopen`/`dlsym` CUDA symbol checks, sub-crate whitelisted
+     scopes (`src/resident.rs`, `src/sys.rs`, `src/memory.rs`, `src/{span_driver,debug_driver}.rs`,
+     `model-package` `src/` vs `tests/`), and `// SAFETY:` AST site extraction (`unsafe-sites.yml`)
+     on `makos/cuda/src/`.
+"""
 
 from __future__ import annotations
 
@@ -10,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 
 
 CUDA_SYS_CRATES = frozenset(
@@ -31,6 +46,15 @@ VERICACHE_INTERNAL_CRATES = frozenset(
         "vericache-foundation",
         "transfer",
         "foundation",
+        "io-uring",
+        "io_uring",
+    }
+)
+
+UNSEEDED_RNG_CRATES = frozenset(
+    {
+        "rand",
+        "getrandom",
     }
 )
 
@@ -43,16 +67,113 @@ HTTP_FRONTEND_CRATES = frozenset(
     }
 )
 
-CLIPPY_HASH_ONLY = (
+CLIPPY_HASH_TYPES = (
     "std::collections::HashMap",
     "std::collections::HashSet",
+    "std::collections::hash_map::RandomState",
     "std::hash::RandomState",
 )
 
-CLIPPY_HASH_AND_CLOCK = CLIPPY_HASH_ONLY + (
+CLIPPY_CLOCK_TYPES = (
     "std::time::SystemTime",
     "std::time::Instant",
 )
+
+CLIPPY_CLOCK_METHODS = (
+    "std::time::SystemTime::now",
+    "std::time::SystemTime::elapsed",
+    "std::time::Instant::now",
+)
+
+CLIPPY_VERICACHE_DIRECT_TYPES = (
+    "vericache::NodeRuntime",
+    "vericache::CacheConfig",
+    "vericache::ArenaConfig",
+    "vericache::GpuTierConfig",
+    "vericache::DramTierConfig",
+    "vericache::NvmeTierConfig",
+    "vericache::GpuDeviceConfig",
+    "vericache::NvmeHubConfig",
+    "vericache::RdmaHubConfig",
+    "vericache::ExternalDeviceSlab",
+    "vericache::ExternalHostSlab",
+    "vericache::GpuBacking",
+    "vericache::HostBacking",
+    "vericache::NvmeBacking",
+    "vericache::HostPinning",
+)
+
+CLIPPY_VERICACHE_DIRECT_METHODS = (
+    "vericache::VeriCache::open",
+    "vericache::VeriCache::shutdown",
+    "vericache::VeriCache::add_arena",
+    "vericache::VeriCache::add_peer",
+    "vericache::VeriCache::remove_peer",
+    "vericache::VeriCache::register_stream",
+    "vericache::VeriCache::record_sync",
+    "vericache::VeriCache::record_fence",
+    "vericache::VeriCache::is_sync_retired",
+    "vericache::VeriCache::record_read",
+    "vericache::VeriCache::record_mut_access",
+    "vericache::VeriCache::record_in_flight_access",
+    "vericache::VeriCache::alloc_mut",
+    "vericache::VeriCache::free_mut",
+    "vericache::VeriCache::free_in_flight",
+    "vericache::VeriCache::write_mut_host",
+    "vericache::VeriCache::read_mut_host",
+    "vericache::VeriCache::freeze_async",
+    "vericache::VeriCache::freeze_sync",
+    "vericache::VeriCache::put_host",
+    "vericache::VeriCache::pin",
+    "vericache::VeriCache::pin_hottest",
+    "vericache::VeriCache::read_host",
+    "vericache::VeriCache::copy_to_tier_async",
+    "vericache::VeriCache::fetch_into_async",
+    "vericache::VeriCache::finish_mut",
+    "vericache::VeriCache::pull_from_peer_async",
+    "vericache::VeriCache::pull_batch_from_peer_async",
+    "vericache::VeriCache::poll_pull",
+    "vericache::VeriCache::flush_staged",
+    "vericache::VeriCache::grant_inbound_fetch",
+    "vericache::VeriCache::grant_inbound_fetch_batch",
+    "vericache::VeriCache::reject_inbound_fetch",
+    "vericache::VeriCache::evict",
+    "vericache::VeriCache::reclaim",
+    "vericache::ArenaView::alloc_mut",
+    "vericache::ArenaView::put_host",
+    "vericache::ArenaView::pin",
+    "vericache::ArenaView::pin_hottest",
+    "vericache::ArenaView::copy_to_tier_async",
+    "vericache::ArenaView::pull_from_peer_async",
+    "vericache::ArenaView::evict",
+    "vericache::ArenaView::reclaim",
+    "vericache::ManagedCache::with_defaults",
+    "vericache::ManagedCache::new",
+    "vericache::ManagedCache::alloc_mut",
+    "vericache::ManagedCache::put_host",
+    "vericache::ManagedCache::pin_or_promote_async",
+    "vericache::ManagedCache::shutdown",
+    "vericache::EventFence::raw_handle",
+)
+
+CLIPPY_DEBUG_ENGINE_METHODS = (
+    "makos_cuda::Engine::run_call_range_eager",
+    "makos_cuda::Engine::read_buffer_debug",
+    "makos_cuda::Engine::write_buffer_debug",
+    "makos_cuda::Engine::zero_workspaces",
+    "makos_cuda::VmmStatePool::read_plane_page_to_host",
+    "makos_cuda::VmmStatePool::write_plane_page_slice_from_host",
+    "makos_cuda::VmmStatePool::read_plane_slot_to_host",
+    "makos_cuda::VmmStatePool::write_plane_slot_slice_from_host",
+    "makos_cuda::VmmStatePool::read_page_to_host",
+    "makos_cuda::VmmStatePool::read_slot_to_host",
+    "makos_cuda::VmmStatePool::write_page_slice_from_host",
+    "makos_cuda::VmmStatePool::write_slot_slice_from_host",
+    "makos_cuda::VmmStatePool::read_fixed_to_host",
+    "makos_cuda::VmmStatePool::write_fixed_slice_from_host",
+)
+
+CLIPPY_HASH_AND_CLOCK_TYPES = CLIPPY_HASH_TYPES + CLIPPY_CLOCK_TYPES
 
 FORBIDDEN_LINK_RE = re.compile(
     r'#\[(?:cfg_attr\s*\([^)]*,\s*)?link\s*\([^)]*(?:cuda|cudart|cublas|nccl|cupti)[^)]*\)',
@@ -62,8 +183,11 @@ FORBIDDEN_CARGO_LINK_RE = re.compile(
     r'cargo:rustc-link-(?:lib|arg)\s*=\s*[^\n"]*(?:cuda|cudart|cublas|nccl|cupti)',
     re.I,
 )
-FORBID_UNSAFE_ATTR_RE = re.compile(r"(?m)^\s*#!\[forbid\(unsafe_code\)\]\s*$")
-VERICACHE_CUDA_TREE_RE = re.compile(r"vericache(-core|-transfer)? v[^[]+\[[^]]*\bcuda\b")
+CRATE_FORBID_ATTR_RE = re.compile(r"(?m)^\s*#!\[forbid\(([^)]+)\)\]\s*$")
+CRATE_DENY_OR_FORBID_ATTR_RE = re.compile(r"(?m)^\s*#!\[(?:deny|forbid)\(([^)]+)\)\]\s*$")
+VERICACHE_CUDA_TREE_RE = re.compile(r"vericache(-core|-transfer)?\s+v[^[]+\[[^]]*\bcuda\b")
+VERICACHE_INTERNALS_TREE_RE = re.compile(r"vericache\s+v[^[]+\[[^]]*\binternals\b")
+FASTRAND_UNSEEDED_TREE_RE = re.compile(r"fastrand\s+v[^[]+\[[^]]*\b(?:std|js)\b")
 
 
 @dataclass(frozen=True)
@@ -86,24 +210,20 @@ class TierPolicy:
     forbidden_direct_deps: frozenset[str]
     forbidden_transitive_deps: frozenset[str]
     forbid_vericache_cuda_per_pkg: bool
+    forbid_unseeded_rng_per_pkg: bool
     forbid_unsafe_targets: str  # "all" or "non-lib"
     require_safety_comments: bool
     forbid_build_time_cuda_link: bool
-    required_clippy_disallowed: tuple[str, ...]
+    required_clippy_disallowed_types: tuple[str, ...]
+    required_clippy_disallowed_methods: tuple[str, ...]
     ast_grep_scopes: tuple[AstGrepScope, ...]
 
 
-PURE_CPU_BASE_RULES = (
-    "no-unsafe",
+PURE_CPU_AST_GREP_RULES = (
+    "no-allow-disallowed-lint",
     "no-cuda-dep",
-    "no-vericache-internals",
-    "no-hashmap-hashset",
-    "no-wall-clock",
     "no-model-or-buffer-literals",
-    "no-debug-engine-api",
 )
-
-PURE_CPU_NON_POOL_RULES = PURE_CPU_BASE_RULES + ("no-direct-vericache-ops",)
 
 TIER_POLICIES: dict[str, TierPolicy] = {
     "pure-cpu-ir": TierPolicy(
@@ -111,56 +231,78 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         allowed_core_deps=frozenset(),
         allowed_core_dev_deps=frozenset(),
         allow_vericache_cuda_feature=False,
-        forbidden_direct_deps=VERICACHE_INTERNAL_CRATES | CUDA_SYS_CRATES | {"makos-cuda"},
+        forbidden_direct_deps=VERICACHE_INTERNAL_CRATES
+        | CUDA_SYS_CRATES
+        | UNSEEDED_RNG_CRATES
+        | {"makos-cuda"},
         forbidden_transitive_deps=CUDA_SYS_CRATES | {"makos-cuda"},
         forbid_vericache_cuda_per_pkg=True,
+        forbid_unseeded_rng_per_pkg=True,
         forbid_unsafe_targets="all",
         require_safety_comments=False,
         forbid_build_time_cuda_link=True,
-        required_clippy_disallowed=CLIPPY_HASH_AND_CLOCK,
-        ast_grep_scopes=(AstGrepScope((".",), PURE_CPU_NON_POOL_RULES),),
+        required_clippy_disallowed_types=CLIPPY_HASH_AND_CLOCK_TYPES,
+        required_clippy_disallowed_methods=CLIPPY_CLOCK_METHODS,
+        ast_grep_scopes=(AstGrepScope((".",), PURE_CPU_AST_GREP_RULES),),
     ),
     "pure-cpu-pool": TierPolicy(
         name="pure-cpu-pool",
         allowed_core_deps=frozenset({"vericache"}),
         allowed_core_dev_deps=frozenset({"vericache"}),
         allow_vericache_cuda_feature=False,
-        forbidden_direct_deps=VERICACHE_INTERNAL_CRATES | CUDA_SYS_CRATES | {"makos-cuda"},
+        forbidden_direct_deps=VERICACHE_INTERNAL_CRATES
+        | CUDA_SYS_CRATES
+        | UNSEEDED_RNG_CRATES
+        | {"makos-cuda"},
         forbidden_transitive_deps=CUDA_SYS_CRATES | {"makos-cuda"},
         forbid_vericache_cuda_per_pkg=True,
+        forbid_unseeded_rng_per_pkg=True,
         forbid_unsafe_targets="all",
         require_safety_comments=False,
         forbid_build_time_cuda_link=True,
-        required_clippy_disallowed=CLIPPY_HASH_AND_CLOCK,
-        ast_grep_scopes=(AstGrepScope((".",), PURE_CPU_BASE_RULES),),
+        required_clippy_disallowed_types=CLIPPY_HASH_AND_CLOCK_TYPES,
+        required_clippy_disallowed_methods=CLIPPY_CLOCK_METHODS,
+        ast_grep_scopes=(AstGrepScope((".",), PURE_CPU_AST_GREP_RULES),),
     ),
     "pure-cpu-contract": TierPolicy(
         name="pure-cpu-contract",
         allowed_core_deps=frozenset({"makos-step", "makos-pool"}),
         allowed_core_dev_deps=frozenset({"makos-step", "makos-pool"}),
         allow_vericache_cuda_feature=False,
-        forbidden_direct_deps=VERICACHE_INTERNAL_CRATES | CUDA_SYS_CRATES | {"makos-cuda"},
+        forbidden_direct_deps=VERICACHE_INTERNAL_CRATES
+        | CUDA_SYS_CRATES
+        | UNSEEDED_RNG_CRATES
+        | {"makos-cuda"},
         forbidden_transitive_deps=CUDA_SYS_CRATES | {"makos-cuda"},
         forbid_vericache_cuda_per_pkg=True,
+        forbid_unseeded_rng_per_pkg=True,
         forbid_unsafe_targets="all",
         require_safety_comments=False,
         forbid_build_time_cuda_link=True,
-        required_clippy_disallowed=CLIPPY_HASH_AND_CLOCK,
-        ast_grep_scopes=(AstGrepScope((".",), PURE_CPU_NON_POOL_RULES),),
+        required_clippy_disallowed_types=CLIPPY_HASH_AND_CLOCK_TYPES
+        + CLIPPY_VERICACHE_DIRECT_TYPES,
+        required_clippy_disallowed_methods=CLIPPY_CLOCK_METHODS + CLIPPY_VERICACHE_DIRECT_METHODS,
+        ast_grep_scopes=(AstGrepScope((".",), PURE_CPU_AST_GREP_RULES),),
     ),
     "pure-cpu-verify": TierPolicy(
         name="pure-cpu-verify",
         allowed_core_deps=frozenset({"makos-step", "makos-contract"}),
         allowed_core_dev_deps=frozenset({"makos-step", "makos-contract"}),
         allow_vericache_cuda_feature=False,
-        forbidden_direct_deps=VERICACHE_INTERNAL_CRATES | CUDA_SYS_CRATES | {"makos-cuda"},
+        forbidden_direct_deps=VERICACHE_INTERNAL_CRATES
+        | CUDA_SYS_CRATES
+        | UNSEEDED_RNG_CRATES
+        | {"makos-cuda"},
         forbidden_transitive_deps=CUDA_SYS_CRATES | {"makos-cuda"},
         forbid_vericache_cuda_per_pkg=True,
+        forbid_unseeded_rng_per_pkg=True,
         forbid_unsafe_targets="all",
         require_safety_comments=False,
         forbid_build_time_cuda_link=True,
-        required_clippy_disallowed=CLIPPY_HASH_AND_CLOCK,
-        ast_grep_scopes=(AstGrepScope((".",), PURE_CPU_NON_POOL_RULES),),
+        required_clippy_disallowed_types=CLIPPY_HASH_AND_CLOCK_TYPES
+        + CLIPPY_VERICACHE_DIRECT_TYPES,
+        required_clippy_disallowed_methods=CLIPPY_CLOCK_METHODS + CLIPPY_VERICACHE_DIRECT_METHODS,
+        ast_grep_scopes=(AstGrepScope((".",), PURE_CPU_AST_GREP_RULES),),
     ),
     "cuda-runtime": TierPolicy(
         name="cuda-runtime",
@@ -170,16 +312,17 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         forbidden_direct_deps=VERICACHE_INTERNAL_CRATES | CUDA_SYS_CRATES,
         forbidden_transitive_deps=CUDA_SYS_CRATES,
         forbid_vericache_cuda_per_pkg=False,
+        forbid_unseeded_rng_per_pkg=False,
         forbid_unsafe_targets="non-lib",
         require_safety_comments=True,
         forbid_build_time_cuda_link=True,
-        required_clippy_disallowed=CLIPPY_HASH_ONLY,
+        required_clippy_disallowed_types=CLIPPY_HASH_TYPES,
+        required_clippy_disallowed_methods=(),
         ast_grep_scopes=(
             AstGrepScope(
                 (".",),
                 (
-                    "no-vericache-internals",
-                    "no-hashmap-hashset",
+                    "no-allow-disallowed-lint",
                     "no-model-or-buffer-literals",
                     "no-dynamic-cuda-alloc",
                 ),
@@ -194,7 +337,6 @@ TIER_POLICIES: dict[str, TierPolicy] = {
                 ("no-direct-vericache-ops",),
                 exclude_paths=("src/resident.rs",),
             ),
-            AstGrepScope(("tests",), ("no-unsafe",)),
         ),
     ),
     "runtime-core": TierPolicy(
@@ -232,24 +374,23 @@ TIER_POLICIES: dict[str, TierPolicy] = {
             "parquet",
         },
         forbid_vericache_cuda_per_pkg=False,
+        forbid_unseeded_rng_per_pkg=False,
         forbid_unsafe_targets="all",
         require_safety_comments=False,
         forbid_build_time_cuda_link=True,
-        required_clippy_disallowed=CLIPPY_HASH_ONLY,
+        required_clippy_disallowed_types=CLIPPY_HASH_TYPES + CLIPPY_VERICACHE_DIRECT_TYPES,
+        required_clippy_disallowed_methods=CLIPPY_VERICACHE_DIRECT_METHODS
+        + CLIPPY_DEBUG_ENGINE_METHODS,
         ast_grep_scopes=(
             AstGrepScope(
                 (".",),
                 (
-                    "no-unsafe",
-                    "no-vericache-internals",
-                    "no-hashmap-hashset",
+                    "no-allow-disallowed-lint",
                     "no-model-or-buffer-literals",
                     "no-dynamic-cuda-alloc",
                     "no-raw-cuda-alloc",
-                    "no-debug-engine-api",
                 ),
             ),
-            AstGrepScope(("src",), ("no-direct-vericache-ops",)),
         ),
     ),
     "cli-driver": TierPolicy(
@@ -278,23 +419,22 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         forbidden_direct_deps=VERICACHE_INTERNAL_CRATES | CUDA_SYS_CRATES | HTTP_FRONTEND_CRATES,
         forbidden_transitive_deps=CUDA_SYS_CRATES | HTTP_FRONTEND_CRATES,
         forbid_vericache_cuda_per_pkg=False,
+        forbid_unseeded_rng_per_pkg=False,
         forbid_unsafe_targets="all",
         require_safety_comments=False,
         forbid_build_time_cuda_link=True,
-        required_clippy_disallowed=CLIPPY_HASH_ONLY,
+        required_clippy_disallowed_types=CLIPPY_HASH_TYPES + CLIPPY_VERICACHE_DIRECT_TYPES,
+        required_clippy_disallowed_methods=CLIPPY_VERICACHE_DIRECT_METHODS,
         ast_grep_scopes=(
             AstGrepScope(
                 (".",),
                 (
-                    "no-unsafe",
-                    "no-vericache-internals",
-                    "no-hashmap-hashset",
+                    "no-allow-disallowed-lint",
                     "no-model-or-buffer-literals",
                     "no-dynamic-cuda-alloc",
                     "no-raw-cuda-alloc",
                 ),
             ),
-            AstGrepScope(("src",), ("no-direct-vericache-ops",)),
             AstGrepScope(
                 ("src",),
                 ("no-debug-engine-api",),
@@ -326,22 +466,21 @@ TIER_POLICIES: dict[str, TierPolicy] = {
             "parquet",
         },
         forbid_vericache_cuda_per_pkg=False,
+        forbid_unseeded_rng_per_pkg=False,
         forbid_unsafe_targets="all",
         require_safety_comments=False,
         forbid_build_time_cuda_link=True,
-        required_clippy_disallowed=CLIPPY_HASH_ONLY,
+        required_clippy_disallowed_types=CLIPPY_HASH_TYPES + CLIPPY_VERICACHE_DIRECT_TYPES,
+        required_clippy_disallowed_methods=CLIPPY_VERICACHE_DIRECT_METHODS
+        + CLIPPY_DEBUG_ENGINE_METHODS,
         ast_grep_scopes=(
             AstGrepScope(
                 (".",),
                 (
-                    "no-unsafe",
-                    "no-vericache-internals",
-                    "no-hashmap-hashset",
+                    "no-allow-disallowed-lint",
                     "no-model-or-buffer-literals",
                     "no-dynamic-cuda-alloc",
                     "no-raw-cuda-alloc",
-                    "no-direct-vericache-ops",
-                    "no-debug-engine-api",
                 ),
             ),
         ),
@@ -376,18 +515,18 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         forbidden_direct_deps=VERICACHE_INTERNAL_CRATES | CUDA_SYS_CRATES,
         forbidden_transitive_deps=CUDA_SYS_CRATES,
         forbid_vericache_cuda_per_pkg=False,
+        forbid_unseeded_rng_per_pkg=False,
         forbid_unsafe_targets="all",
         require_safety_comments=False,
         forbid_build_time_cuda_link=True,
-        required_clippy_disallowed=CLIPPY_HASH_ONLY,
+        required_clippy_disallowed_types=CLIPPY_HASH_TYPES,
+        required_clippy_disallowed_methods=(),
         ast_grep_scopes=(
             AstGrepScope(
                 ("src",),
                 (
-                    "no-unsafe",
+                    "no-allow-disallowed-lint",
                     "no-cuda-dep",
-                    "no-hashmap-hashset",
-                    "no-vericache-internals",
                     "no-dynamic-cuda-alloc",
                     "no-raw-cuda-alloc",
                     "no-direct-vericache-ops",
@@ -397,9 +536,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
             AstGrepScope(
                 ("tests",),
                 (
-                    "no-unsafe",
-                    "no-hashmap-hashset",
-                    "no-vericache-internals",
+                    "no-allow-disallowed-lint",
                     "no-dynamic-cuda-alloc",
                     "no-raw-cuda-alloc",
                 ),
@@ -413,27 +550,18 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         allow_vericache_cuda_feature=False,
         forbidden_direct_deps=VERICACHE_INTERNAL_CRATES
         | CUDA_SYS_CRATES
+        | UNSEEDED_RNG_CRATES
         | {"makos-cuda", "makos-runtime", "makos-cli"},
         forbidden_transitive_deps=CUDA_SYS_CRATES | {"makos-cuda"},
         forbid_vericache_cuda_per_pkg=True,
+        forbid_unseeded_rng_per_pkg=True,
         forbid_unsafe_targets="all",
         require_safety_comments=False,
         forbid_build_time_cuda_link=True,
-        required_clippy_disallowed=CLIPPY_HASH_AND_CLOCK,
-        ast_grep_scopes=(
-            AstGrepScope(
-                (".",),
-                (
-                    "no-unsafe",
-                    "no-cuda-dep",
-                    "no-hashmap-hashset",
-                    "no-wall-clock",
-                    "no-vericache-internals",
-                    "no-direct-vericache-ops",
-                    "no-debug-engine-api",
-                ),
-            ),
-        ),
+        required_clippy_disallowed_types=CLIPPY_HASH_AND_CLOCK_TYPES
+        + CLIPPY_VERICACHE_DIRECT_TYPES,
+        required_clippy_disallowed_methods=CLIPPY_CLOCK_METHODS + CLIPPY_VERICACHE_DIRECT_METHODS,
+        ast_grep_scopes=(AstGrepScope((".",), ("no-allow-disallowed-lint", "no-cuda-dep")),),
     ),
 }
 
@@ -499,6 +627,54 @@ def format_path(path: pathlib.Path, base: pathlib.Path) -> str:
         return path.resolve().relative_to(base.resolve()).as_posix()
     except ValueError:
         return path.as_posix()
+
+
+def extract_active_crate_forbids(src_text: str) -> set[str]:
+    """Return all lint names declared inside unconditional crate-root `#![forbid(...)]` attributes."""
+    forbids: set[str] = set()
+    for match in CRATE_FORBID_ATTR_RE.finditer(src_text):
+        for token in match.group(1).split(","):
+            lint = token.strip()
+            if lint:
+                forbids.add(lint)
+    return forbids
+
+
+def extract_active_crate_denies_or_forbids(src_text: str) -> set[str]:
+    """Return all lint names declared inside unconditional `#![deny(...)]` or `#![forbid(...)]` attributes."""
+    lints: set[str] = set()
+    for match in CRATE_DENY_OR_FORBID_ATTR_RE.finditer(src_text):
+        for token in match.group(1).split(","):
+            lint = token.strip()
+            if lint:
+                lints.add(lint)
+    return lints
+
+
+def parse_clippy_disallowed_list(
+    doc: dict,
+    key: str,
+    clippy_label: str,
+    failures: list[str],
+) -> set[str]:
+    """Structurally extract disallowed paths from a parsed `clippy.toml` list."""
+    raw = doc.get(key)
+    if raw is None:
+        return set()
+    if not isinstance(raw, list):
+        failures.append(f"{clippy_label}: `{key}` must be a TOML array")
+        return set()
+    paths: set[str] = set()
+    for idx, entry in enumerate(raw):
+        if isinstance(entry, str):
+            paths.add(entry)
+        elif isinstance(entry, dict) and isinstance(entry.get("path"), str):
+            paths.add(entry["path"])
+        else:
+            failures.append(
+                f"{clippy_label}: `{key}[{idx}]` must be a string path or table with string `path`"
+            )
+    return paths
 
 
 def collect_rs_files(
@@ -596,7 +772,7 @@ def audit_safety_comments(
         failures.append(f"{pkg_name}: missing `src/` directory for `// SAFETY:` audit")
         return
     sgconfig = makos_root / "sgconfig.yml"
-    no_unsafe_rule = makos_root / "rules" / "no-unsafe.yml"
+    unsafe_sites_rule = makos_root / "rules" / "unsafe-sites.yml"
     proc = subprocess.run(
         [
             "ast-grep",
@@ -604,7 +780,7 @@ def audit_safety_comments(
             "-c",
             str(sgconfig),
             "-r",
-            str(no_unsafe_rule),
+            str(unsafe_sites_rule),
             "--json=compact",
             str(src_dir),
         ],
@@ -675,7 +851,7 @@ def audit_package(
     pkg_name = pkg["name"]
     crate_dir = pathlib.Path(pkg["manifest_path"]).resolve().parent
 
-    # 1. Direct dependencies: strict core DAG allowlist, forbidden crates, and vericache features.
+    # 1. Direct dependencies: strict core DAG allowlist, forbidden crates, and feature isolation.
     for dep in pkg["dependencies"]:
         dname = dep["name"]
         kind = dep.get("kind")  # None (normal), "dev", or "build"
@@ -708,12 +884,54 @@ def audit_package(
                 failures.append(
                     f"{pkg_name} [{tier.name}]: `vericache` dependency must set `default-features = false`"
                 )
-            if "cuda" in dep.get("features", []) and not tier.allow_vericache_cuda_feature:
+            dep_features = dep.get("features", [])
+            if "internals" in dep_features:
+                failures.append(
+                    f"{pkg_name} [{tier.name}]: must not enable `vericache/internals` feature"
+                )
+            if "cuda" in dep_features and not tier.allow_vericache_cuda_feature:
                 failures.append(
                     f"{pkg_name} [{tier.name}]: must not enable `vericache/cuda` feature"
                 )
 
-    # 2. Build scripts & target-level `#![forbid(unsafe_code)]`.
+        if dname == "fastrand" and tier.forbid_unseeded_rng_per_pkg:
+            if dep.get("uses_default_features", True):
+                failures.append(
+                    f"{pkg_name} [{tier.name}]: `fastrand` dependency must set `default-features = false`"
+                )
+            for bad_feat in ("std", "js"):
+                if bad_feat in dep.get("features", []):
+                    failures.append(
+                        f"{pkg_name} [{tier.name}]: must not enable unseeded `fastrand/{bad_feat}` feature"
+                    )
+
+    # 1b. Package `[features]` table must never forward forbidden dependency features.
+    for feat_name, targets in pkg.get("features", {}).items():
+        for target_feat in targets:
+            if target_feat in ("vericache/internals", "vericache?/internals"):
+                failures.append(
+                    f"{pkg_name} [{tier.name}]: feature `{feat_name}` must not forward `{target_feat}`"
+                )
+            if not tier.allow_vericache_cuda_feature and target_feat in (
+                "vericache/cuda",
+                "vericache?/cuda",
+            ):
+                failures.append(
+                    f"{pkg_name} [{tier.name}]: feature `{feat_name}` must not forward `{target_feat}`"
+                )
+            if tier.forbid_unseeded_rng_per_pkg and target_feat in (
+                "fastrand/std",
+                "fastrand?/std",
+                "fastrand/js",
+                "fastrand?/js",
+                "fastrand/default",
+                "fastrand?/default",
+            ):
+                failures.append(
+                    f"{pkg_name} [{tier.name}]: feature `{feat_name}` must not forward `{target_feat}`"
+                )
+
+    # 2. Build scripts & target-level `#![forbid(unsafe_code)]` + `#![forbid(clippy::disallowed_*)]`.
     if (crate_dir / "build.rs").exists():
         failures.append(
             f"{format_path(crate_dir / 'build.rs', display_base)}: build scripts are forbidden"
@@ -727,15 +945,22 @@ def audit_package(
                 f"{pkg_name} [{tier.name}]: custom build script `{format_path(src_path, display_base)}` is forbidden"
             )
             continue
-        must_forbid_unsafe = tier.forbid_unsafe_targets == "all" or (
-            tier.forbid_unsafe_targets == "non-lib" and "lib" not in kinds
-        )
-        if must_forbid_unsafe and src_path.suffix == ".rs" and src_path.exists():
+        if src_path.suffix == ".rs" and src_path.exists():
             src_text = src_path.read_text(encoding="utf-8")
-            if not FORBID_UNSAFE_ATTR_RE.search(src_text):
+            active_forbids = extract_active_crate_forbids(src_text)
+            active_denies = extract_active_crate_denies_or_forbids(src_text)
+            must_forbid_unsafe = tier.forbid_unsafe_targets == "all" or (
+                tier.forbid_unsafe_targets == "non-lib" and "lib" not in kinds
+            )
+            if must_forbid_unsafe and "unsafe_code" not in active_forbids:
                 failures.append(
                     f"{format_path(src_path, display_base)}: missing active `#![forbid(unsafe_code)]` crate attribute"
                 )
+            for required_lint in ("clippy::disallowed_types", "clippy::disallowed_methods"):
+                if required_lint not in active_denies:
+                    failures.append(
+                        f"{format_path(src_path, display_base)}: missing active `#![deny({required_lint})]` crate attribute"
+                    )
 
     # 3. Resolved transitive closure: forbidden crates & build-time CUDA linkage scan across local closure.
     packages_by_id = {p["id"]: p for p in metadata["packages"]}
@@ -785,52 +1010,75 @@ def audit_package(
                         "forbidden build-time CUDA `cargo:rustc-link-lib/arg` directive (runtime dlopen only)"
                     )
 
-    # 4. Single-package feature tree check (zero `vericache/cuda` under per-package resolution).
-    if tier.forbid_vericache_cuda_per_pkg:
-        proc = subprocess.run(
-            [
-                "cargo",
-                "tree",
-                "--manifest-path",
-                str(tree_manifest),
-                "-p",
-                pkg_name,
-                "--edges",
-                "normal,dev,build",
-                "--format",
-                "{p} [{f}]",
-            ],
-            capture_output=True,
-            text=True,
+    # 4. Single-package feature tree check (zero `vericache/internals` everywhere;
+    #    zero `vericache/cuda` and zero unseeded `fastrand/{std,js}` on pure-CPU tiers).
+    proc = subprocess.run(
+        [
+            "cargo",
+            "tree",
+            "--manifest-path",
+            str(tree_manifest),
+            "-p",
+            pkg_name,
+            "--edges",
+            "normal,dev,build",
+            "--format",
+            "{p} [{f}]",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        failures.append(
+            f"{pkg_name} [{tier.name}]: `cargo tree` failed: {proc.stderr.strip()}"
         )
-        if proc.returncode != 0:
+    else:
+        if VERICACHE_INTERNALS_TREE_RE.search(proc.stdout):
             failures.append(
-                f"{pkg_name} [{tier.name}]: `cargo tree` failed: {proc.stderr.strip()}"
+                f"{pkg_name} [{tier.name}]: dependency tree resolves `vericache` with forbidden feature `internals`"
             )
-        elif VERICACHE_CUDA_TREE_RE.search(proc.stdout):
+        if tier.forbid_vericache_cuda_per_pkg and VERICACHE_CUDA_TREE_RE.search(proc.stdout):
             failures.append(
                 f"{pkg_name} [{tier.name}]: single-package dependency tree resolves a `vericache` crate with feature `cuda`"
             )
+        if tier.forbid_unseeded_rng_per_pkg and FASTRAND_UNSEEDED_TREE_RE.search(proc.stdout):
+            failures.append(
+                f"{pkg_name} [{tier.name}]: single-package dependency tree resolves `fastrand` with unseeded `std`/`js` feature"
+            )
 
-    # 5. Crate-local `clippy.toml` invariants.
+    # 5. Crate-local `clippy.toml` invariants (parsed structurally via `tomllib`).
     clippy_toml = crate_dir / "clippy.toml"
+    clippy_label = format_path(clippy_toml, display_base)
     if not clippy_toml.exists():
-        failures.append(
-            f"{format_path(clippy_toml, display_base)}: missing crate-local `clippy.toml`"
-        )
+        failures.append(f"{clippy_label}: missing crate-local `clippy.toml`")
     else:
-        ctext = clippy_toml.read_text(encoding="utf-8")
-        for banned in tier.required_clippy_disallowed:
-            if banned not in ctext:
-                failures.append(
-                    f"{format_path(clippy_toml, display_base)}: missing disallowed-types entry for `{banned}`"
-                )
+        try:
+            doc = tomllib.loads(clippy_toml.read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError as err:
+            failures.append(f"{clippy_label}: invalid TOML syntax: {err}")
+        else:
+            actual_types = parse_clippy_disallowed_list(
+                doc, "disallowed-types", clippy_label, failures
+            )
+            actual_methods = parse_clippy_disallowed_list(
+                doc, "disallowed-methods", clippy_label, failures
+            )
+            for banned in tier.required_clippy_disallowed_types:
+                if banned not in actual_types:
+                    failures.append(
+                        f"{clippy_label}: missing active `disallowed-types` entry for `{banned}`"
+                    )
+            for banned in tier.required_clippy_disallowed_methods:
+                if banned not in actual_methods:
+                    failures.append(
+                        f"{clippy_label}: missing active `disallowed-methods` entry for `{banned}`"
+                    )
 
     # 6. AST-based `// SAFETY:` verification (sole CUDA unsafe boundary).
     if tier.require_safety_comments:
         audit_safety_comments(makos_root, crate_dir, pkg_name, display_base, failures)
 
-    # 7. Scoped `ast-grep` redline rules.
+    # 7. Scoped `ast-grep` redline rules (lexical, string-literal, and sub-crate exemptions only).
     audit_ast_grep_scopes(makos_root, crate_dir, pkg_name, tier, failures)
 
 
@@ -842,12 +1090,19 @@ def run_workspace_audit(repo_root: pathlib.Path) -> int:
 
     failures: list[str] = []
 
-    # Verify root workspace declares `vericache` with `default-features = false`.
-    root_cargo = root_manifest.read_text(encoding="utf-8")
-    if not re.search(r"vericache\s*=\s*\{[^}]*default-features\s*=\s*false", root_cargo, re.S):
-        failures.append(
-            "root Cargo.toml must declare `vericache` with `default-features = false`"
-        )
+    # Verify root workspace declares `vericache` and `fastrand` with `default-features = false`.
+    try:
+        root_doc = tomllib.loads(root_manifest.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as err:
+        failures.append(f"root Cargo.toml has invalid TOML syntax: {err}")
+        root_doc = {}
+    ws_deps = root_doc.get("workspace", {}).get("dependencies", {})
+    for dep_name in ("vericache", "fastrand"):
+        dep_spec = ws_deps.get(dep_name)
+        if not isinstance(dep_spec, dict) or dep_spec.get("default-features") is not False:
+            failures.append(
+                f"root Cargo.toml `[workspace.dependencies]` must declare `{dep_name}` with `default-features = false`"
+            )
 
     workspace_members = set(metadata["workspace_members"])
     discovered: list[tuple[dict, TierPolicy]] = []

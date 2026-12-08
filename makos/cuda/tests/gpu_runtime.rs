@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
 //! Explicit single-GPU integration tests for `makos-cuda`.
 //!

@@ -6,3 +6,9 @@ disallowed-types = [
     { path = "std::time::SystemTime", reason = "Pure host state machines must consume logical steps, not wall-clock time." },
     { path = "std::time::Instant", reason = "Pure host state machines must consume logical steps, not wall-clock time." },
 ]
+
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "Pure host state machines must not read wall-clock time." },
+    { path = "std::time::SystemTime::elapsed", reason = "Pure host state machines must not read wall-clock time." },
+    { path = "std::time::Instant::now", reason = "Pure host state machines must not read wall-clock time." },
+]
