@@ -8,11 +8,12 @@
 pub mod builder;
 pub mod candidate;
 pub mod ir;
+pub mod manifest;
 pub mod profile;
 pub mod verify;
 pub mod weights;
 
-pub use builder::StepBuilder;
+pub use builder::{CallBuilder, ProgramBuilder, StepBuilder};
 pub use candidate::{
     Candidate, CandidateProvenance, CandidateTarget, ProvenanceKind, splice_and_verify,
     splice_candidate, tile_and_verify, tile_op_when,
@@ -24,6 +25,13 @@ pub use ir::{
     ProgramKind, ScalarExpr, ScratchDecl, ShardAxis, StateDecl, StateKind, StateShardDecl,
     StepGraph, SwizzleMode, TensorMapBase, TensorMapDecl, TopologyDecl, VarDecl, VerifyErrors,
     WeightBind, WeightShard, WhenRange,
+};
+pub use manifest::{
+    CompoundExprSpec, ExprSpec, ExternSpec, LaunchArgSpec, LaunchSpec, ManifestBindings,
+    MaterializedManifest, ModuleManifestEntry, OffsetResourceArgSpec, OpManifest, OpManifestEntry,
+    OpParamSpec, PackArgSpec, PackFieldSpec, ScalarArgSpec, ScratchSpec, StructuredLaunchArgSpec,
+    TensorMapArgSpec, U64Spec, WhenSpec, load_op_manifest, parse_op_manifest_json,
+    parse_op_manifest_toml,
 };
 pub use profile::{
     BaselineSpec, BaselineTier, MAX_PROFILE_INHERITANCE_DEPTH, ProfileGates, ProfileHeader,

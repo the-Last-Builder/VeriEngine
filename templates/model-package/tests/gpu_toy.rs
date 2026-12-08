@@ -368,7 +368,7 @@ fn toy_swap_graph_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifact
         step: cubin_art.clone(),
     };
     let pkg = ToyModelPackage::try_new(cfg.clone(), base_bundle.clone()).unwrap();
-    let base_graph = build_toy_step_graph(&cfg, &base_bundle);
+    let base_graph = build_toy_step_graph(&cfg, &base_bundle).unwrap();
     let verified_base = verify(base_graph.clone()).unwrap();
 
     let mut engine = Engine::load(
@@ -455,7 +455,7 @@ fn toy_swap_graph_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifact
             let mut structural_cfg = cfg.clone();
             structural_cfg.tokens_per_page = 16;
             let bad_struct_graph =
-                verify(build_toy_step_graph(&structural_cfg, &base_bundle)).unwrap();
+                verify(build_toy_step_graph(&structural_cfg, &base_bundle).unwrap()).unwrap();
             let err_struct = engine
                 .swap_graph(bad_struct_graph, std::slice::from_ref(&dir))
                 .expect_err("changed state spec must be rejected by swap_graph");
@@ -465,7 +465,7 @@ fn toy_swap_graph_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifact
             let mut bad_derive_cfg = cfg.clone();
             bad_derive_cfg.derive_head_scale = 1.0;
             let bad_derive_graph =
-                verify(build_toy_step_graph(&bad_derive_cfg, &base_bundle)).unwrap();
+                verify(build_toy_step_graph(&bad_derive_cfg, &base_bundle).unwrap()).unwrap();
             let err_derive = engine
                 .swap_graph(bad_derive_graph, std::slice::from_ref(&dir))
                 .expect_err("modified Derive program must be rejected by swap_graph");
@@ -550,7 +550,7 @@ fn toy_swap_graph_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifact
                 init: init_art,
                 step: so_art,
             };
-            let verified_so = verify(build_toy_step_graph(&cfg, &so_bundle)).unwrap();
+            let verified_so = verify(build_toy_step_graph(&cfg, &so_bundle).unwrap()).unwrap();
             engine
                 .swap_graph(verified_so, std::slice::from_ref(&dir))
                 .expect(
@@ -859,7 +859,7 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
         step: cubin_art,
     };
     let pkg = ToyModelPackage::try_new(cfg.clone(), bundle_kernels.clone()).unwrap();
-    let base_graph = build_toy_step_graph(&cfg, &bundle_kernels);
+    let base_graph = build_toy_step_graph(&cfg, &bundle_kernels).unwrap();
     let verified_base = verify(base_graph.clone()).unwrap();
 
     let runtime_bundle = ModelRuntimeBundle {

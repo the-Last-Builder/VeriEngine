@@ -32,13 +32,20 @@ pub use weights::ToyWeights;
 pub struct ToyModelPackage {
     config: ToyModelConfig,
     kernels: ToyKernelBundle,
+    reference_graph: StepGraph,
 }
 
 impl ToyModelPackage {
-    /// Validates `config` and creates a new [`ToyModelPackage`].
+    /// Validates `config`, materializes the reference `StepGraph`, and creates a [`ToyModelPackage`].
     pub fn try_new(config: ToyModelConfig, kernels: ToyKernelBundle) -> Result<Self, String> {
         config.validate()?;
-        Ok(Self { config, kernels })
+        let reference_graph =
+            build_toy_step_graph(&config, &kernels).map_err(|err| err.to_string())?;
+        Ok(Self {
+            config,
+            kernels,
+            reference_graph,
+        })
     }
 
     /// Borrows the model configuration.
@@ -66,10 +73,7 @@ impl ModelPackage for ToyModelPackage {
     }
 
     fn build_reference_graphs(&self) -> BTreeMap<String, StepGraph> {
-        BTreeMap::from([(
-            TOY_GRAPH_NAME.to_owned(),
-            build_toy_step_graph(&self.config, &self.kernels),
-        )])
+        BTreeMap::from([(TOY_GRAPH_NAME.to_owned(), self.reference_graph.clone())])
     }
 
     fn plan_step(&self, batch: &StepBatch, out: &mut StepInputs) -> StepDispatch {
@@ -105,9 +109,14 @@ mod tests {
         let pkg = ToyModelPackage::try_new(cfg.clone(), ToyKernelBundle::cpu_placeholder("sm_120"))
             .expect("default ToyModelConfig must validate");
 
-        // 1. Exhaustive static verification + GraphRoleBindings role projection.
+        // 1. Exhaustive static verification + pinned digest equivalence + GraphRoleBindings projection.
         let graphs = pkg.build_reference_graphs();
         let verified = verify(graphs[TOY_GRAPH_NAME].clone()).expect("Toy StepGraph must verify");
+        assert_eq!(
+            verified.digest_hex(),
+            "04a967580f9d5b45d70601437ee39c95930f4e35892202d97c2315b4c861c43a",
+            "refactored OpManifest + StepBuilder Toy StepGraph digest must match exact canonical baseline"
+        );
         let projected = GraphRoleBindings::from_verified(&verified, cfg.max_context_tokens, None)
             .expect("Toy StepGraph must project cleanly without hardcoded names");
         assert_eq!(projected.inputs[&InputRole::TokenIds], BUF_TOK_IN);

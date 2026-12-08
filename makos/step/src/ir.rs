@@ -142,6 +142,14 @@ impl From<VerifyErrors> for Diagnostic {
     }
 }
 
+impl From<Diagnostic> for VerifyErrors {
+    fn from(diag: Diagnostic) -> Self {
+        Self {
+            diagnostics: vec![diag],
+        }
+    }
+}
+
 impl fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -298,25 +306,25 @@ impl ScalarExpr {
         Self::Var(name.into())
     }
 
-    /// Convenience constructor for `ceil_div(expr, divisor)`.
-    pub fn ceil_div(expr: ScalarExpr, divisor: u64) -> Self {
-        Self::CeilDiv(Box::new(expr), divisor)
+    /// Convenience constructor for `ceil_div(self, divisor)`.
+    pub fn ceil_div(self, divisor: u64) -> Self {
+        Self::CeilDiv(Box::new(self), divisor)
     }
 
-    /// Convenience constructor for `mul(expr, factor)`.
-    pub fn mul_const(expr: ScalarExpr, factor: u64) -> Self {
-        Self::Mul(Box::new(expr), factor)
+    /// Convenience constructor for `mul(self, factor)`.
+    pub fn mul_const(self, factor: u64) -> Self {
+        Self::Mul(Box::new(self), factor)
     }
 
-    /// Convenience constructor for `add(expr, offset)`.
-    pub fn add_const(expr: ScalarExpr, offset: u64) -> Self {
-        Self::Add(Box::new(expr), offset)
+    /// Convenience constructor for `add(self, offset)`.
+    pub fn add_const(self, offset: u64) -> Self {
+        Self::Add(Box::new(self), offset)
     }
 
-    /// Convenience constructor for `clamp(expr, start, len)` mapping into `[0, len]`.
-    pub fn clamp(expr: ScalarExpr, start: u64, len: u64) -> Self {
+    /// Convenience constructor for `clamp(self, start, len)` mapping into `[0, len]`.
+    pub fn clamp(self, start: u64, len: u64) -> Self {
         Self::Clamp {
-            expr: Box::new(expr),
+            expr: Box::new(self),
             start,
             len,
         }
@@ -452,6 +460,22 @@ impl ScalarExpr {
     }
 }
 
+impl std::ops::Mul<u64> for ScalarExpr {
+    type Output = Self;
+
+    fn mul(self, rhs: u64) -> Self::Output {
+        self.mul_const(rhs)
+    }
+}
+
+impl std::ops::Add<u64> for ScalarExpr {
+    type Output = Self;
+
+    fn add(self, rhs: u64) -> Self::Output {
+        self.add_const(rhs)
+    }
+}
+
 /// Declaration of a caller-supplied runtime scalar dimension with a static upper bound.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VarDecl {
@@ -499,6 +523,36 @@ pub enum WeightBind {
         group: String,
         per_rank: Vec<WeightBind>,
     },
+}
+
+impl WeightBind {
+    /// Direct unsharded binding of a single checkpoint tensor.
+    pub fn tensor(source_name: impl Into<String>) -> Self {
+        Self::Tensor {
+            source_name: source_name.into(),
+            shard: None,
+        }
+    }
+
+    /// Direct binding of a single checkpoint tensor sharded across topology `group`.
+    pub fn tensor_sharded(
+        source_name: impl Into<String>,
+        group: impl Into<String>,
+        axis: ShardAxis,
+    ) -> Self {
+        Self::Tensor {
+            source_name: source_name.into(),
+            shard: Some(WeightShard {
+                group: group.into(),
+                axis,
+            }),
+        }
+    }
+
+    /// Concatenates multiple checkpoint tensor bindings along `axis`.
+    pub fn concat(axis: u32, sources: Vec<WeightBind>) -> Self {
+        Self::Concat { sources, axis }
+    }
 }
 
 /// Semantic input buffer role projected by the model-agnostic serving/CLI driver.
@@ -840,6 +894,24 @@ pub struct BatchRole {
     pub tokens_var: String,
     /// Optional dynamic `var` representing active sequence count in the step.
     pub seqs_var: Option<String>,
+}
+
+impl BatchRole {
+    /// Declares a batch role tracked solely by a token-count variable.
+    pub fn tokens(tokens_var: impl Into<String>) -> Self {
+        Self {
+            tokens_var: tokens_var.into(),
+            seqs_var: None,
+        }
+    }
+
+    /// Declares a batch role tracked by both token-count and sequence-count variables.
+    pub fn tokens_and_seqs(tokens_var: impl Into<String>, seqs_var: impl Into<String>) -> Self {
+        Self {
+            tokens_var: tokens_var.into(),
+            seqs_var: Some(seqs_var.into()),
+        }
+    }
 }
 
 /// Execution phase of a declared program.

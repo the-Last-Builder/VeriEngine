@@ -1,6 +1,6 @@
 # Model Package Onboarding Skill
 
-This skill guides standalone model package authoring using the `makos` shared runtime contracts (`makos-pool`, `makos-step`, `makos-contract`, `makos-verify`, `makos-cli`) without reading shared-core internal implementations or coupling production code directly to `makos-cuda` or `vericache`.
+This skill guides standalone model package authoring using the `makos` shared runtime contracts (`makos-pool`, `makos-step`, `makos-contract`, `makos-verify`, `makos-cli`, and optional `makos-serve`) without reading shared-core internal implementations or coupling production code directly to `makos-cuda` or `vericache`.
 
 ---
 
@@ -22,12 +22,12 @@ This skill guides standalone model package authoring using the `makos` shared ru
 
 ```text
 my-model-sm120/
-├── Cargo.toml                           # [dependencies]: makos-{pool,step,contract,verify,cli}; [dev-dependencies]: makos-cuda & CPU-only vericache
+├── Cargo.toml                           # [dependencies]: makos-{pool,step,contract,verify,cli} (+ optional makos-serve); [dev-dependencies]: makos-cuda & CPU-only vericache
 ├── src/
 │   ├── config.rs                        # Model config JSON parser + Capabilities
 │   ├── weights.rs                       # Declarative WeightBind plan + makos_step::write_safetensors
 │   ├── state.rs                         # Opaque StateSpec (Paged / PerSeq / Fixed) declarations
-│   ├── steps.rs                         # StepBuilder reference StepGraph + dynamic plan_step
+│   ├── steps.rs                         # OpManifest + StepBuilder reference StepGraph + dynamic plan_step
 │   ├── oracle.rs                        # Optional small exact oracle (included for Toy reference)
 │   ├── main.rs                          # Standalone `makos` binary (3-stage: try_parse_cli_env -> pure-CPU verify -> ModelRuntimeBundle)
 │   └── lib.rs                           # Implements makos_contract::ModelPackage including package_id() (zero makos-cuda / vericache in src/)
@@ -36,6 +36,7 @@ my-model-sm120/
 │   └── gpu_toy.rs                       # Explicit GPU verification suite (#![forbid(unsafe_code)])
 ├── kernels/
 │   ├── *.cu                             # Minimal device kernels compiled for exact target_sm
+│   ├── ops.toml                         # Declarative OpManifest (op interfaces & launch ABIs; TOML or JSON)
 │   └── build_kernels.sh                 # Builds .cubin / .so (.nv_fatbin) + SHA-256 manifest
 ├── profiles/
 │   ├── reference.toml                   # Root anchor profile (`kind = "reference"`, `package`, `target_sm`, optional frozen `[baselines.*]` with mandatory `sha256`)
@@ -59,10 +60,10 @@ my-model-sm120/
 
 ## Implementing `ModelPackage`
 
-1. **`lib.rs` (`package_id`) & `config.rs`**: Return `env!("CARGO_PKG_NAME")` from `ModelPackage::package_id(&self)` so every `profiles/*.toml` manifest is statically bound to its owning package. Parse model configuration and return explicit `Capabilities` (unsupported features such as non-greedy sampling or `logit_mask` are rejected cleanly upstream).
+1. **`lib.rs` (`package_id`) & `config.rs`**: Return `env!("CARGO_PKG_NAME")` from `ModelPackage::package_id(&self)` so every `profiles/*.toml` manifest is statically bound to its owning package. Parse model configuration, validate all compiled kernel dimension/alignment bounds inside `validate()`, and return truthful `Capabilities` (set `supports_logprobs` / `supports_logit_mask` to `false` unless end-to-end supported, set `requires_turn_boundaries = true` when declaring any `PerSeq` state, and set `tool_parser_hint` when the model uses a registered upstream tool parser).
 2. **`state.rs`**: Register opaque byte sizes via `StateSpec::Paged`, `StateSpec::PerSeq`, or `StateSpec::Fixed`. All `Paged` states share a uniform `tokens_per_page` and are automatically packed into one Page-First merged VMM frame pool (`PAGED_ARENA`: 128 B plane alignment, 4096 B frame stride, strict 1 logical page = 1 `VeriCache` frame). All `PerSeq` states are likewise packed into one merged VMM frame pool (`PER_SEQ_ARENA`: 128 B plane alignment, 4096 B frame stride, slot `0` permanently reserved for `NULL_SLOT_ID = 0`, 1 logical slot = 1 `VeriCache` frame, so kernels index slots by `slot_id * per_seq_frame_stride`). If the model declares any `PerSeq` state, checkpoints may only be reused at exact `History::Boundary` token positions.
 3. **`weights.rs`**: Map HuggingFace `.safetensors` tensors with `WeightBind` and use pure-CPU helpers from `makos_step` (`SafetensorsDir`, `write_safetensors`, `RankAssignment`, `resolve_weight_bind`, `sha256_hex`). Use `BufferKind::Source` + `ProgramKind::Derive` for load-time weight transforms (temporary `Source` buffers are freed immediately after `Derive`) and `ProgramKind::Once` for GPU-initialized constant tables. Keep `Derive`/`Once` kernels in a dedicated init module separate from step kernels so step-kernel rebuilds remain `swap_graph`-compatible.
-4. **`steps.rs`**: Build `StepGraph` via `StepBuilder` with semantic `InputRole`, `OutputRole`, and `BatchRole` annotations so `GraphRoleBindings::from_verified` requires zero hardcoded names. Bind paged planes via `CallArg::State { name, byte_offset }` (where `byte_offset` offsets within the plane's merged frame slice and kernels index frames by `page_id * frame_stride`). Keep dynamic control flow inside `plan_step`, and prefer `Engine::stage_input_handle` / `Engine::stage_input` for zero-stall async input staging ahead of `Engine::enqueue`.
+4. **`steps.rs` & `kernels/ops.toml`**: Declare static op interfaces and launch ABIs in `kernels/ops.toml` (or `.json`), embedded via `include_str!("../kernels/ops.toml")` and materialized in one pass via `makos_step::parse_op_manifest_toml` / `parse_op_manifest_json` + `ManifestBindings` (keeping module `sha256` and `target_sm` decoupled in the kernel bundle). Assemble model topology (buffers, states, loops, and conditional branches) with `StepBuilder` (`input_buf`, `output_buf`, `workspace`, `weight_bound`, `weight_derived`, `source_buf`, `load_manifest`, `derive_program`, `once_program`, `step_program`), `ProgramBuilder`, and `CallBuilder`, tagging semantic `InputRole`, `OutputRole`, and `BatchRole` annotations so `GraphRoleBindings::from_verified` requires zero hardcoded names. Pre-build and cache the reference `StepGraph` inside `ModelPackage::try_new` so `build_reference_graphs(&self)` stays infallible without `.unwrap()`. Bind paged planes via `CallBuilder::state` / `state_at` (`CallArg::State { name, byte_offset }`, where `byte_offset` offsets within the plane's merged frame slice and kernels index frames by `page_id * frame_stride`). Keep dynamic control flow inside `plan_step`, and prefer `Engine::stage_input_handle` / `Engine::stage_input` for zero-stall async input staging ahead of `Engine::enqueue`.
 5. **Hot Reload (`swap_graph`), Session Interlocks & Unified `VeriCache` Runtime**: Keep resident `Weight`, `StateDecl`, and init (`Derive`/`Once`) declarations unchanged across kernel/step optimizations so `Engine::swap_graph` swaps kernels at step boundaries with identical weight device pointers and zero disk reads. In GPU integration tests (`tests/gpu_*.rs`), open `VeriCache` sessions directly over the permanent VMM `PAGED_ARENA` and `PER_SEQ_ARENA` pools via `ResidentResources::with_cache_session(ResidentCacheConfig, ...)` (passing `session.cache_mut()` directly to `makos_pool::Pool` while using `session.prepare_gpu_capacity` / `session.ensure_nvme_staging_slot` / `session.poll` for policy-managed capacity), register compute streams via `ResidentCacheSession::register_engine_compute_stream(&engine)`, record read watermarks via `ResidentCacheSession::record_engine_compute_sync`, synchronize turn/verification boundaries via `Engine::synchronize_compute`, cascade-evict and wipe VMM safely via `ResidentCacheSession::evict_all_cold_pages_and_wipe_vmm`, execute `CopyPlan` transitions asynchronously via `Engine::apply_copy_plan_async`, and use `Engine::refresh_weights_in_place` for RL weight updates on models with `Derive` weights. Keep `VeriCache` CPU integration tests in `tests/cpu_gate.rs` (with `#![forbid(unsafe_code)]`) so `src/` stays 100% free of `makos-cuda` and direct `vericache` operations.
 6. **Static Profile Manifests (`profiles/*.toml`) & Frontend-Free Verification CLI (`makos`)**:
    - Author pure static TOML manifests validated by `makos_step::resolve_profile`:
@@ -79,9 +80,13 @@ my-model-sm120/
      - `makos test [--profile <path.toml> [--tier smoke|standard|custom] | --baseline <ref.parquet>] [--baseline-sha256 <hex>] [--candidate <cand.json>] [--kl <budget>] [--batch-invariant]` — evaluates candidate KL/SE/flip-regret against the immutable baseline, inheriting profile gates;
      - `makos diff [--profile-a <a.toml> | --graph-a <a.json>] (--profile-b <b.toml> | --graph-b <b.json> | --candidate <cand.json>)` — performs A→`swap_graph`→B 64-byte write-set Span binary search to pinpoint the exact first diverging call.
 
+   - Optional OpenAI-compatible HTTP/SSE serving (`makos serve`):
+     - When exposing `serve`, delegate CLI parsing and Tokio server wiring to `makos_serve::{ServeCliDefaults, try_parse_serve_cli_from, run_serve_cli}` with `TextFrontend::from_dir(&model_dir)`, configuring the model's native upstream `reasoning_parser` and `tool_parser` defaults in `ServeCliDefaults` so typed reasoning/tool blocks are separated cleanly instead of leaking into `message.content`.
+     - Verify `conc=1` greedy parity against `makos-cli`, `conc=4` concurrent zero-crosstalk across **distinct** prompts, client mid-stream disconnect cleanup, `--trace-dir` overhead `< 1%`, and `VeriCache` `History::Boundary` prefix caching when `PerSeq` states are present.
+
 ---
 
 ## Lessons Learned Reference
 
-Before debugging multi-tier `VeriCache` hydration, NVMe `io_uring` environments, or BF16 logits tolerances, consult the repository-wide [`lessons.md`](../../../../lessons.md).
+Before debugging multi-tier `VeriCache` hydration, NVMe `io_uring` environments, BF16 logits tolerances, Blackwell (`sm_120a`) warp-level block-scaled MMA scale-factor mappings, or long-context attention / sparse-MoE alignment metrics, consult the repository-wide [`lessons.md`](../../../../lessons.md) (Lessons 1–7).
 
