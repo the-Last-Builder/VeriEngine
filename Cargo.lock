@@ -1557,6 +1557,7 @@ dependencies = [
  "makos-contract",
  "makos-cuda",
  "makos-pool",
+ "makos-runtime",
  "makos-step",
  "makos-verify",
  "serde",
@@ -1592,6 +1593,7 @@ dependencies = [
  "makos-contract",
  "makos-cuda",
  "makos-pool",
+ "makos-runtime",
  "makos-step",
  "makos-verify",
  "serde",
@@ -1610,14 +1612,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "makos-runtime"
+version = "0.1.0"
+dependencies = [
+ "makos-contract",
+ "makos-cuda",
+ "makos-pool",
+ "makos-step",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "makos-serve"
 version = "0.1.0"
 dependencies = [
  "axum",
  "clap",
  "http-body-util",
- "makos-cli",
  "makos-contract",
+ "makos-runtime",
  "minijinja",
  "minijinja-contrib",
  "openai-protocol",

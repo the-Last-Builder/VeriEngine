@@ -197,13 +197,80 @@ TIER_POLICIES: dict[str, TierPolicy] = {
             AstGrepScope(("tests",), ("no-unsafe",)),
         ),
     ),
+    "runtime-core": TierPolicy(
+        name="runtime-core",
+        allowed_core_deps=frozenset(
+            {"makos-step", "makos-pool", "makos-contract", "makos-cuda"}
+        ),
+        allowed_core_dev_deps=frozenset(
+            {"makos-step", "makos-pool", "makos-contract", "makos-cuda"}
+        ),
+        allow_vericache_cuda_feature=False,
+        forbidden_direct_deps=VERICACHE_INTERNAL_CRATES
+        | CUDA_SYS_CRATES
+        | HTTP_FRONTEND_CRATES
+        | {
+            "makos-verify",
+            "makos-cli",
+            "makos-serve",
+            "clap",
+            "arrow-array",
+            "arrow-schema",
+            "parquet",
+        },
+        forbidden_transitive_deps=CUDA_SYS_CRATES
+        | HTTP_FRONTEND_CRATES
+        | {
+            "makos-verify",
+            "makos-cli",
+            "makos-serve",
+            "clap",
+            "arrow-array",
+            "arrow-schema",
+            "parquet",
+        },
+        forbid_vericache_cuda_per_pkg=False,
+        forbid_unsafe_targets="all",
+        require_safety_comments=False,
+        forbid_build_time_cuda_link=True,
+        required_clippy_disallowed=CLIPPY_HASH_ONLY,
+        ast_grep_scopes=(
+            AstGrepScope(
+                (".",),
+                (
+                    "no-unsafe",
+                    "no-vericache-internals",
+                    "no-hashmap-hashset",
+                    "no-model-or-buffer-literals",
+                    "no-dynamic-cuda-alloc",
+                    "no-raw-cuda-alloc",
+                    "no-debug-engine-api",
+                ),
+            ),
+            AstGrepScope(("src",), ("no-direct-vericache-ops",)),
+        ),
+    ),
     "cli-driver": TierPolicy(
         name="cli-driver",
         allowed_core_deps=frozenset(
-            {"makos-step", "makos-pool", "makos-contract", "makos-verify", "makos-cuda"}
+            {
+                "makos-step",
+                "makos-pool",
+                "makos-contract",
+                "makos-verify",
+                "makos-runtime",
+                "makos-cuda",
+            }
         ),
         allowed_core_dev_deps=frozenset(
-            {"makos-step", "makos-pool", "makos-contract", "makos-verify", "makos-cuda"}
+            {
+                "makos-step",
+                "makos-pool",
+                "makos-contract",
+                "makos-verify",
+                "makos-runtime",
+                "makos-cuda",
+            }
         ),
         allow_vericache_cuda_feature=False,
         forbidden_direct_deps=VERICACHE_INTERNAL_CRATES | CUDA_SYS_CRATES | HTTP_FRONTEND_CRATES,
@@ -235,11 +302,27 @@ TIER_POLICIES: dict[str, TierPolicy] = {
     ),
     "edge-serve": TierPolicy(
         name="edge-serve",
-        allowed_core_deps=frozenset({"makos-contract", "makos-cli"}),
-        allowed_core_dev_deps=frozenset({"makos-contract", "makos-cli"}),
+        allowed_core_deps=frozenset({"makos-contract", "makos-runtime"}),
+        allowed_core_dev_deps=frozenset({"makos-contract", "makos-runtime"}),
         allow_vericache_cuda_feature=False,
-        forbidden_direct_deps=VERICACHE_INTERNAL_CRATES | CUDA_SYS_CRATES | {"makos-cuda"},
-        forbidden_transitive_deps=CUDA_SYS_CRATES,
+        forbidden_direct_deps=VERICACHE_INTERNAL_CRATES
+        | CUDA_SYS_CRATES
+        | {
+            "makos-cuda",
+            "makos-cli",
+            "makos-verify",
+            "arrow-array",
+            "arrow-schema",
+            "parquet",
+        },
+        forbidden_transitive_deps=CUDA_SYS_CRATES
+        | {
+            "makos-cli",
+            "makos-verify",
+            "arrow-array",
+            "arrow-schema",
+            "parquet",
+        },
         forbid_vericache_cuda_per_pkg=False,
         forbid_unsafe_targets="all",
         require_safety_comments=False,
@@ -269,6 +352,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
                 "makos-pool",
                 "makos-contract",
                 "makos-verify",
+                "makos-runtime",
                 "makos-cli",
                 "makos-serve",
             }
@@ -279,6 +363,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
                 "makos-pool",
                 "makos-contract",
                 "makos-verify",
+                "makos-runtime",
                 "makos-cli",
                 "makos-serve",
                 "makos-cuda",
@@ -326,7 +411,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         allow_vericache_cuda_feature=False,
         forbidden_direct_deps=VERICACHE_INTERNAL_CRATES
         | CUDA_SYS_CRATES
-        | {"makos-cuda", "makos-cli"},
+        | {"makos-cuda", "makos-runtime", "makos-cli"},
         forbidden_transitive_deps=CUDA_SYS_CRATES | {"makos-cuda"},
         forbid_vericache_cuda_per_pkg=True,
         forbid_unsafe_targets="all",
@@ -357,6 +442,7 @@ CRATE_TIER_MAP: dict[str, str] = {
     "makos-contract": "pure-cpu-contract",
     "makos-verify": "pure-cpu-verify",
     "makos-cuda": "cuda-runtime",
+    "makos-runtime": "runtime-core",
     "makos-cli": "cli-driver",
     "makos-serve": "edge-serve",
     "makos-model-package-template": "model-package",

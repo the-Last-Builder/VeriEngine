@@ -5,14 +5,19 @@
 //! HTTP/SSE bind flags, `VeriCache` options, Tokio runtime setup, and graceful shutdown wiring.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::Parser;
-use makos_cli::{GpuSchedulerConfig, ModelRuntimeBundle, spawn_gpu_scheduler};
+use makos_contract::{Diagnostic, StepTraceSink};
+use makos_runtime::{GpuSchedulerConfig, ModelRuntimeBundle, spawn_gpu_scheduler};
 use tokio::net::TcpListener;
 
 use crate::{DEFAULT_MAX_BODY_BYTES, ServeConfig, TextFrontend, serve_with_handle};
+
+/// Factory callback injected by model-package binaries when `--trace-dir` is enabled, keeping
+/// `makos-serve` and `makos-runtime` strictly free of Parquet/Arrow dependencies.
+pub type StepTraceSinkFactory = fn(&Path) -> Result<Box<dyn StepTraceSink>, Diagnostic>;
 
 /// Model-package defaults applied when corresponding `serve` CLI flags are omitted.
 #[must_use]
@@ -135,7 +140,6 @@ impl ServeCliArgs {
             vericache_dram_frames: self.vericache_dram_frames,
             vericache_nvme_dir: self.vericache_nvme_dir.clone(),
             vericache_nvme_frames: self.vericache_nvme_frames,
-            trace_dir: self.trace_dir.clone(),
             ..GpuSchedulerConfig::default()
         }
     }
@@ -163,16 +167,39 @@ where
 /// Spawns the GPU scheduler thread, starts the multi-threaded Tokio runtime, binds the HTTP
 /// listener, and runs the OpenAI-compatible HTTP/SSE server until `Ctrl-C` or fatal engine error.
 ///
-/// Returns exit code `0` on clean shutdown or `1` on startup/runtime error.
+/// When `--trace-dir` is passed on `args`, constructs the [`StepTraceSink`] via `trace_factory`
+/// (failing explicitly with exit code `2` if no factory was supplied).
+///
+/// Returns exit code `0` on clean shutdown or non-zero on startup/runtime error.
 pub fn run_serve_cli(
     bundle: ModelRuntimeBundle,
     frontend: Arc<TextFrontend>,
     args: &ServeCliArgs,
     defaults: &ServeCliDefaults,
+    trace_factory: Option<StepTraceSinkFactory>,
 ) -> i32 {
     let serve_cfg = args.to_serve_config(defaults);
     let gpu_cfg = args.to_gpu_scheduler_config();
     let model_id = serve_cfg.model_id.clone();
+
+    let trace_sink = match args.trace_dir.as_deref() {
+        Some(dir) => match trace_factory {
+            Some(factory) => match factory(dir) {
+                Ok(sink) => Some(sink),
+                Err(err) => {
+                    eprintln!("error: failed to initialize step trace sink: {err}");
+                    return 1;
+                }
+            },
+            None => {
+                eprintln!(
+                    "error: --trace-dir was requested, but this binary did not wire a StepTraceSinkFactory"
+                );
+                return 2;
+            }
+        },
+        None => None,
+    };
 
     eprintln!(
         "[makos-serve] loading model `{model_id}` from {} (max_context={}, kv_pool_pages={}, dram_frames={})...",
@@ -181,7 +208,7 @@ pub fn run_serve_cli(
         bundle.kv_pool_pages,
         gpu_cfg.vericache_dram_frames,
     );
-    let scheduler_handle = match spawn_gpu_scheduler(bundle, None, gpu_cfg) {
+    let scheduler_handle = match spawn_gpu_scheduler(bundle, None, gpu_cfg, trace_sink) {
         Ok(h) => h,
         Err(err) => {
             eprintln!("error: failed to initialize GPU scheduler: {err}");
@@ -297,7 +324,7 @@ mod tests {
             Some(PathBuf::from("/tmp/nvme"))
         );
         assert_eq!(custom_gpu.vericache_nvme_frames, 128);
-        assert_eq!(custom_gpu.trace_dir, Some(PathBuf::from("/tmp/traces")));
+        assert_eq!(custom.trace_dir, Some(PathBuf::from("/tmp/traces")));
     }
 
     #[test]

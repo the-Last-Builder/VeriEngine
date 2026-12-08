@@ -1,34 +1,27 @@
-//! Model-agnostic GPU execution driver implementing [`makos_verify::LogitsRunner`],
-//! intermediate call tensor dumping, and multi-turn `VeriCache` DRAM/NVMe prefix caching.
-
-mod logits_runner;
-mod state_layout;
-#[cfg(test)]
-mod tests;
-mod vericache;
+//! Model-agnostic GPU execution runner with cached flat engine handles and zero-allocation
+//! steady-state decode scratch buffers.
 
 use std::collections::BTreeMap;
 
-pub use makos_contract::pack_page_tables;
-use makos_contract::{GraphRoleBindings, StepBatch, StepDispatch, StepInputs, sample_from_logits};
+use makos_contract::{
+    GraphRoleBindings, SamplingParams, StepBatch, StepDispatch, StepInputs, log_softmax_top_k,
+    sample_from_logits_with_params,
+};
 use makos_cuda::{
-    BufferHandle, CudaContext, CudaError, Engine, EngineConfig, ProgramHandle, RankAssignment,
+    BufferHandle, CudaContext, Engine, EngineConfig, ProgramHandle, RankAssignment,
     ResidentCacheConfig, SafetensorsDir, StatePoolCapacity, VarHandle,
 };
 use makos_pool::{Lease, Pool, VeriCache};
 use makos_step::{
-    BufferKind, DType, OutputRole, ProgramKind, ScalarExpr, VerifiedStepGraph, bf16_to_f32,
-    f16_to_f32, verify,
+    BufferKind, DType, Diagnostic, OutputRole, ProgramKind, ScalarExpr, VerifiedStepGraph,
+    bf16_to_f32, f16_to_f32, sha256_hex, verify,
 };
-use makos_verify::{RecordSampling, VerifyError, log_softmax_top_k, sha256_hex_bytes};
 
 use crate::ModelRuntimeBundle;
+use crate::state_layout::StateRuntimeLayout;
+use crate::vericache::RunTurnOutput;
 
-pub use logits_runner::CallTensorDump;
-pub(crate) use state_layout::StateRuntimeLayout;
-pub use vericache::{MultiTurnVeriCacheReport, RunTurnOutput, VeriCacheRunConfig};
-
-pub(super) struct HotPathCache {
+struct HotPathCache {
     graph_gen: u64,
     logits_handle: BufferHandle,
     logits_size_expr: ScalarExpr,
@@ -42,13 +35,13 @@ pub(super) struct HotPathCache {
 }
 
 impl HotPathCache {
-    fn build(engine: &Engine, logits_buf_name: &str) -> Result<Self, VerifyError> {
+    fn build(engine: &Engine, logits_buf_name: &str) -> Result<Self, Diagnostic> {
         let graph = engine.active_graph();
         let logits_size_expr = graph
             .buffers
             .get(logits_buf_name)
             .ok_or_else(|| {
-                VerifyError::verify(
+                Diagnostic::verify(
                     format!("buffers.{logits_buf_name}"),
                     "declared logits buffer",
                     "missing",
@@ -93,18 +86,19 @@ impl HotPathCache {
     }
 }
 
-/// Model-agnostic GPU execution engine adapter implementing [`LogitsRunner`].
+/// Model-agnostic GPU execution runtime owning the loaded CUDA [`Engine`], pure-CPU [`Pool`],
+/// indexed [`StateRuntimeLayout`], and hot-path handle caches.
 #[must_use]
 pub struct GpuModelRunner<'a> {
     pub(crate) bundle: &'a ModelRuntimeBundle,
     pub(crate) engine: Engine,
     pub(crate) pool: Pool,
     pub(crate) state_layout: StateRuntimeLayout,
-    pub(super) logits_buf_name: String,
-    pub(super) logits_dtype: DType,
-    pub(super) manifest_sha256: String,
-    pub(super) max_context_tokens: usize,
-    pub(super) hot: HotPathCache,
+    logits_buf_name: String,
+    logits_dtype: DType,
+    manifest_sha256: String,
+    pub(crate) max_context_tokens: usize,
+    hot: HotPathCache,
 }
 
 impl<'a> GpuModelRunner<'a> {
@@ -115,13 +109,13 @@ impl<'a> GpuModelRunner<'a> {
         bundle: &'a ModelRuntimeBundle,
         verified_override: Option<VerifiedStepGraph>,
         eager_mode: bool,
-    ) -> Result<Self, VerifyError> {
+    ) -> Result<Self, Diagnostic> {
         let verified = match verified_override {
             Some(v) => v,
             None => {
                 let mut graphs = bundle.package.build_reference_graphs();
                 let raw = graphs.remove(&bundle.default_graph_name).ok_or_else(|| {
-                    VerifyError::verify(
+                    Diagnostic::verify(
                         format!("graphs.{}", bundle.default_graph_name),
                         "declared reference graph in ModelPackage",
                         &bundle.default_graph_name,
@@ -129,7 +123,7 @@ impl<'a> GpuModelRunner<'a> {
                     )
                 })?;
                 verify(raw).map_err(|errs| {
-                    VerifyError::verify(
+                    Diagnostic::verify(
                         "StepGraph",
                         "0 static verification errors",
                         format!("{} errors", errs.len()),
@@ -146,7 +140,7 @@ impl<'a> GpuModelRunner<'a> {
             caps.tool_parser_hint.clone(),
         )
         .map_err(|errs| {
-            VerifyError::verify(
+            Diagnostic::verify(
                 "GraphRoleBindings",
                 "valid role projection",
                 format!("{} errors", errs.errors.len()),
@@ -159,11 +153,11 @@ impl<'a> GpuModelRunner<'a> {
             .get(&OutputRole::Logits)
             .cloned()
             .ok_or_else(|| {
-                VerifyError::verify(
+                Diagnostic::verify(
                     "GraphRoleBindings.outputs",
                     "Output buffer with OutputRole::Logits",
                     "missing",
-                    "LogitsRunner requires an OutputRole::Logits buffer",
+                    "GpuModelRunner requires an OutputRole::Logits buffer",
                 )
             })?;
         let logits_dtype = verified
@@ -172,7 +166,7 @@ impl<'a> GpuModelRunner<'a> {
             .get(&logits_buf_name)
             .map(|b| b.dtype)
             .ok_or_else(|| {
-                VerifyError::verify(
+                Diagnostic::verify(
                     format!("buffers.{logits_buf_name}"),
                     "declared buffer",
                     "missing",
@@ -181,14 +175,14 @@ impl<'a> GpuModelRunner<'a> {
             })?;
 
         let graph_json = serde_json::to_vec(verified.graph()).map_err(|err| {
-            VerifyError::verify(
+            Diagnostic::verify(
                 "StepGraph.serialize",
                 "serializable StepGraph",
                 err.to_string(),
                 "failed to hash StepGraph manifest",
             )
         })?;
-        let manifest_sha256 = sha256_hex_bytes(&graph_json);
+        let manifest_sha256 = sha256_hex(&graph_json);
 
         let state_layout =
             StateRuntimeLayout::from_specs(bundle.package.state_specs(), caps.max_context_tokens)?;
@@ -228,26 +222,46 @@ impl<'a> GpuModelRunner<'a> {
         })
     }
 
-    /// Borrows the underlying [`Engine`].
-    pub fn engine(&self) -> &Engine {
+    /// Borrows the runtime bundle configuration.
+    pub fn bundle(&self) -> &'a ModelRuntimeBundle {
+        self.bundle
+    }
+
+    /// Borrows the underlying CUDA [`Engine`].
+    pub fn cuda_engine(&self) -> &Engine {
         &self.engine
     }
 
-    /// Mutably borrows the underlying [`Engine`].
-    pub fn engine_mut(&mut self) -> &mut Engine {
+    /// Mutably borrows the underlying CUDA [`Engine`].
+    pub fn cuda_engine_mut(&mut self) -> &mut Engine {
         &mut self.engine
     }
 
+    /// Borrows the pure-CPU [`Pool`] backing this runner.
+    pub fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
+    /// Borrows the pre-indexed [`StateRuntimeLayout`].
+    pub fn state_layout(&self) -> &StateRuntimeLayout {
+        &self.state_layout
+    }
+
+    /// Canonical SHA-256 digest of the active `StepGraph` JSON manifest.
+    pub fn manifest_sha256(&self) -> &str {
+        &self.manifest_sha256
+    }
+
     /// Runs a single prompt through chunked prompt ingestion + autoregressive generation
-    /// (without `VeriCache`), returning the generated tokens and step-0 raw logits.
+    /// (without persistent `VeriCache`), returning the generated tokens and step-0 raw logits.
     pub fn run_single_turn(
         &mut self,
         prompt: &[u32],
         max_output_tokens: usize,
-        sampling: &RecordSampling,
-    ) -> Result<RunTurnOutput, VerifyError> {
+        sampling: &SamplingParams,
+    ) -> Result<RunTurnOutput, Diagnostic> {
         if prompt.is_empty() {
-            return Err(VerifyError::caller_api(
+            return Err(Diagnostic::caller_api(
                 "run_single_turn.prompt",
                 "at least 1 prompt token",
                 "0 tokens",
@@ -268,16 +282,11 @@ impl<'a> GpuModelRunner<'a> {
             let first_logits = self.ingest_prompt_chunks(&mut lease, prompt, 0)?;
             let top5 = log_softmax_top_k(&first_logits, 5)?;
             let mut output_tokens = Vec::with_capacity(max_output_tokens);
-            let eos = self.bundle.tokenizer.eos_token_ids();
+            let eos = &self.bundle.eos_token_ids;
 
             let mut cur_logits = first_logits.clone();
             for step_idx in 0..max_output_tokens {
-                let tok = sample_from_logits(
-                    &cur_logits,
-                    sampling.temperature,
-                    sampling.seed,
-                    step_idx as u64,
-                )?;
+                let tok = sample_from_logits_with_params(&cur_logits, sampling, step_idx as u64)?;
                 output_tokens.push(tok);
                 if eos.contains(&tok) || step_idx + 1 == max_output_tokens {
                     break;
@@ -287,7 +296,7 @@ impl<'a> GpuModelRunner<'a> {
                 let mut rows = self.exec_batch_logits(&batch)?;
                 lease.advance_filled_tokens(&[tok]).map_err(map_pool_err)?;
                 cur_logits = rows.pop().ok_or_else(|| {
-                    CudaError::cuda_driver(
+                    Diagnostic::cuda_driver(
                         "exec_batch_logits",
                         "1 logits row",
                         "0 rows",
@@ -313,9 +322,9 @@ impl<'a> GpuModelRunner<'a> {
         })
     }
 
-    pub(super) fn check_context_fit(&self, required_len: usize) -> Result<(), VerifyError> {
+    pub(crate) fn check_context_fit(&self, required_len: usize) -> Result<(), Diagnostic> {
         if required_len > self.max_context_tokens {
-            return Err(VerifyError::caller_api(
+            return Err(Diagnostic::caller_api(
                 "context_length",
                 format!("<= max_context_tokens ({})", self.max_context_tokens),
                 required_len.to_string(),
@@ -325,14 +334,16 @@ impl<'a> GpuModelRunner<'a> {
         Ok(())
     }
 
-    pub(super) fn ingest_prompt_chunks(
+    /// Ingests `prompt[start_pos..]` in chunks up to `bundle.max_batch_tokens`, returning the
+    /// logits produced for the final prompt token.
+    pub fn ingest_prompt_chunks(
         &mut self,
         lease: &mut Lease,
         prompt: &[u32],
         start_pos: usize,
-    ) -> Result<Vec<f32>, VerifyError> {
+    ) -> Result<Vec<f32>, Diagnostic> {
         if start_pos >= prompt.len() {
-            return Err(VerifyError::caller_api(
+            return Err(Diagnostic::caller_api(
                 "ingest_prompt_chunks",
                 format!("start_pos < prompt.len() ({})", prompt.len()),
                 start_pos.to_string(),
@@ -350,7 +361,7 @@ impl<'a> GpuModelRunner<'a> {
                 .advance_filled_tokens(&prompt[cursor..end])
                 .map_err(map_pool_err)?;
             last_logits = rows.pop().ok_or_else(|| {
-                VerifyError::cuda_driver(
+                Diagnostic::cuda_driver(
                     "ingest_prompt_chunks",
                     "1 logits row",
                     "0 rows",
@@ -362,7 +373,8 @@ impl<'a> GpuModelRunner<'a> {
         Ok(last_logits)
     }
 
-    pub(crate) fn build_single_prompt_batch(
+    /// Builds a single-sequence [`StepBatch`] for `chunk` starting at `start_pos`.
+    pub fn build_single_prompt_batch(
         &self,
         lease: &Lease,
         chunk: &[u32],
@@ -372,7 +384,8 @@ impl<'a> GpuModelRunner<'a> {
             .build_single_prompt_batch(lease, chunk, start_pos)
     }
 
-    pub(crate) fn build_multi_prompt_batch(
+    /// Builds a multi-sequence [`StepBatch`] packing `(chunk, start_pos)` slices across `leases`.
+    pub fn build_multi_prompt_batch(
         &self,
         leases: &[&Lease],
         chunks: &[(&[u32], usize)],
@@ -405,7 +418,8 @@ impl<'a> GpuModelRunner<'a> {
         }
     }
 
-    pub(super) fn build_single_token_batch(
+    /// Builds a single-token-per-sequence [`StepBatch`] for autoregressive step execution.
+    pub fn build_single_token_batch(
         &self,
         leases: &[&Lease],
         tokens: &[u32],
@@ -426,11 +440,11 @@ impl<'a> GpuModelRunner<'a> {
 
     /// Executes `batch` using cached flat handles and reusable host scratch buffers, returning
     /// per-sequence logits slices borrowed directly from the internal scratch buffer (zero
-    /// per-step heap allocations for logits on steady-state decode).
-    pub(crate) fn exec_batch_logits_slices(
+    /// per-step heap allocations for logits on steady-state generation).
+    pub fn exec_batch_logits_slices(
         &mut self,
         batch: &StepBatch,
-    ) -> Result<Vec<&[f32]>, VerifyError> {
+    ) -> Result<Vec<&[f32]>, Diagnostic> {
         if self.hot.graph_gen != self.engine.active_graph_generation() {
             self.hot = HotPathCache::build(&self.engine, &self.logits_buf_name)?;
         }
@@ -472,7 +486,7 @@ impl<'a> GpuModelRunner<'a> {
             .logits_size_expr
             .eval(&self.hot.staged_inputs.vars)
             .map_err(|err| {
-                VerifyError::verify(
+                Diagnostic::verify(
                     format!("buffers.{}.size_bytes", self.logits_buf_name),
                     "evaluatable active byte count",
                     err.clone(),
@@ -482,24 +496,23 @@ impl<'a> GpuModelRunner<'a> {
         self.read_logits_slices_sized(batch, active_bytes)
     }
 
-    pub(crate) fn exec_batch_logits(
-        &mut self,
-        batch: &StepBatch,
-    ) -> Result<Vec<Vec<f32>>, VerifyError> {
+    /// Executes `batch` and returns owned `Vec<f32>` logits rows for each sequence.
+    pub fn exec_batch_logits(&mut self, batch: &StepBatch) -> Result<Vec<Vec<f32>>, Diagnostic> {
         let slices = self.exec_batch_logits_slices(batch)?;
         Ok(slices.into_iter().map(ToOwned::to_owned).collect())
     }
 
-    pub(crate) fn read_logits_for_batch(
+    /// Reads the active logits output buffer for an already-executed `batch` and variable map.
+    pub fn read_logits_for_batch(
         &mut self,
         batch: &StepBatch,
         vars: &BTreeMap<String, u64>,
-    ) -> Result<Vec<Vec<f32>>, VerifyError> {
+    ) -> Result<Vec<Vec<f32>>, Diagnostic> {
         if self.hot.graph_gen != self.engine.active_graph_generation() {
             self.hot = HotPathCache::build(&self.engine, &self.logits_buf_name)?;
         }
         let active_bytes = self.hot.logits_size_expr.eval(vars).map_err(|err| {
-            VerifyError::verify(
+            Diagnostic::verify(
                 format!("buffers.{}.size_bytes", self.logits_buf_name),
                 "evaluatable active byte count",
                 err.clone(),
@@ -514,7 +527,7 @@ impl<'a> GpuModelRunner<'a> {
         &mut self,
         batch: &StepBatch,
         active_bytes: usize,
-    ) -> Result<Vec<&[f32]>, VerifyError> {
+    ) -> Result<Vec<&[f32]>, Diagnostic> {
         self.hot.logits_raw.resize(active_bytes, 0);
         self.engine
             .read_output_handle(self.hot.logits_handle, &mut self.hot.logits_raw)?;
@@ -524,9 +537,9 @@ impl<'a> GpuModelRunner<'a> {
             &mut self.hot.logits_f32,
         )?;
         let all_f32 = &self.hot.logits_f32;
-        let v = self.bundle.tokenizer.vocab_size();
+        let v = self.bundle.vocab_size;
         if v == 0 || !all_f32.len().is_multiple_of(v) {
-            return Err(VerifyError::verify(
+            return Err(Diagnostic::verify(
                 format!("buffers.{}", self.logits_buf_name),
                 format!("multiple of vocab_size ({v})"),
                 all_f32.len().to_string(),
@@ -547,7 +560,7 @@ impl<'a> GpuModelRunner<'a> {
             for &ql in &batch.query_lens {
                 let q = ql as usize;
                 if q == 0 || acc + q > total_rows {
-                    return Err(VerifyError::caller_api(
+                    return Err(Diagnostic::caller_api(
                         "StepBatch.query_lens",
                         format!("positive query lengths summing to {total_rows}"),
                         format!("{:?}", batch.query_lens),
@@ -559,7 +572,7 @@ impl<'a> GpuModelRunner<'a> {
                 acc += q;
             }
         } else {
-            return Err(VerifyError::verify(
+            return Err(Diagnostic::verify(
                 format!("buffers.{}", self.logits_buf_name),
                 format!("rows == seqs ({num_seqs}) or rows == tokens ({num_toks})"),
                 total_rows.to_string(),
@@ -569,13 +582,15 @@ impl<'a> GpuModelRunner<'a> {
         Ok(per_seq)
     }
 
-    pub(super) fn plan_window_end(
+    /// Computes the largest contiguous window `start..end` of `required_lens` that fits in the
+    /// currently free GPU state pool pages/slots and `desired_bs`.
+    pub fn plan_window_end(
         &self,
         cache: &VeriCache,
         start: usize,
         required_lens: &[usize],
         desired_bs: usize,
-    ) -> Result<usize, VerifyError> {
+    ) -> Result<usize, Diagnostic> {
         let stats = self.pool.stats(cache);
         let cap_seqs = desired_bs
             .max(1)
@@ -586,7 +601,7 @@ impl<'a> GpuModelRunner<'a> {
                 stats.free_slots
             });
         if cap_seqs == 0 {
-            return Err(VerifyError::caller_api(
+            return Err(Diagnostic::caller_api(
                 "per_seq_slots",
                 ">= 1 free per-sequence slot",
                 format!(
@@ -611,7 +626,7 @@ impl<'a> GpuModelRunner<'a> {
             };
             if pages_used + need_pages > free_pages {
                 if end == start {
-                    return Err(VerifyError::caller_api(
+                    return Err(Diagnostic::caller_api(
                         "kv_pool_pages",
                         format!(">= {need_pages} pages for sequence length {req_len}"),
                         format!("{free_pages} free pages"),
@@ -626,15 +641,15 @@ impl<'a> GpuModelRunner<'a> {
         Ok(end)
     }
 
-    /// Prefills `prompts` into `leases` from position 0, greedily packing consecutive prompts
-    /// whose combined token length fits in `max_batch_tokens` into multi-sequence prefill steps
+    /// Ingests `prompts` into `leases` from position 0, greedily packing consecutive prompts
+    /// whose combined token length fits in `max_batch_tokens` into multi-sequence prompt steps
     /// when `batch_size > 1`, while keeping `batch_size <= 1` strictly single-sequence.
-    pub(super) fn prefill_window_packed(
+    pub fn prefill_window_packed(
         &mut self,
         leases: &mut [Lease],
         prompts: &[&[u32]],
         batch_size: usize,
-    ) -> Result<Vec<Vec<f32>>, CudaError> {
+    ) -> Result<Vec<Vec<f32>>, Diagnostic> {
         let mut rows = Vec::with_capacity(prompts.len());
         let max_bt = self.bundle.max_batch_tokens;
         if batch_size <= 1 {
@@ -685,12 +700,12 @@ impl<'a> GpuModelRunner<'a> {
 }
 
 /// Decodes little-endian `F32`, `BF16`, or `F16` bytes into a reusable `Vec<f32>`.
-pub fn bytes_to_f32_into(raw: &[u8], dtype: DType, out: &mut Vec<f32>) -> Result<(), VerifyError> {
+pub fn bytes_to_f32_into(raw: &[u8], dtype: DType, out: &mut Vec<f32>) -> Result<(), Diagnostic> {
     out.clear();
     match dtype {
         DType::F32 => {
             if !raw.len().is_multiple_of(4) {
-                return Err(VerifyError::verify(
+                return Err(Diagnostic::verify(
                     "bytes_to_f32_vec",
                     "multiple of 4 bytes",
                     raw.len().to_string(),
@@ -708,7 +723,7 @@ pub fn bytes_to_f32_into(raw: &[u8], dtype: DType, out: &mut Vec<f32>) -> Result
         }
         DType::BF16 => {
             if !raw.len().is_multiple_of(2) {
-                return Err(VerifyError::verify(
+                return Err(Diagnostic::verify(
                     "bytes_to_f32_vec",
                     "multiple of 2 bytes",
                     raw.len().to_string(),
@@ -726,7 +741,7 @@ pub fn bytes_to_f32_into(raw: &[u8], dtype: DType, out: &mut Vec<f32>) -> Result
         }
         DType::F16 => {
             if !raw.len().is_multiple_of(2) {
-                return Err(VerifyError::verify(
+                return Err(Diagnostic::verify(
                     "bytes_to_f32_vec",
                     "multiple of 2 bytes",
                     raw.len().to_string(),
@@ -742,7 +757,7 @@ pub fn bytes_to_f32_into(raw: &[u8], dtype: DType, out: &mut Vec<f32>) -> Result
             );
             Ok(())
         }
-        other => Err(VerifyError::verify(
+        other => Err(Diagnostic::verify(
             "bytes_to_f32_vec",
             "F32, BF16, or F16",
             format!("{other:?}"),
@@ -752,18 +767,19 @@ pub fn bytes_to_f32_into(raw: &[u8], dtype: DType, out: &mut Vec<f32>) -> Result
 }
 
 /// Decodes little-endian `F32`, `BF16`, or `F16` bytes into `Vec<f32>`.
-pub fn bytes_to_f32_vec(raw: &[u8], dtype: DType) -> Result<Vec<f32>, VerifyError> {
+pub fn bytes_to_f32_vec(raw: &[u8], dtype: DType) -> Result<Vec<f32>, Diagnostic> {
     let mut out = Vec::new();
     bytes_to_f32_into(raw, dtype, &mut out)?;
     Ok(out)
 }
 
-pub(crate) fn validate_dispatch_graph_name(
+/// Validates that `dispatch.graph_name` matches the active loaded `StepGraph`.
+pub fn validate_dispatch_graph_name(
     expected_graph: &str,
     dispatch: &StepDispatch,
-) -> Result<(), VerifyError> {
+) -> Result<(), Diagnostic> {
     if dispatch.graph_name != expected_graph {
-        return Err(VerifyError::caller_api(
+        return Err(Diagnostic::caller_api(
             "StepDispatch.graph_name",
             expected_graph,
             &dispatch.graph_name,
@@ -773,11 +789,72 @@ pub(crate) fn validate_dispatch_graph_name(
     Ok(())
 }
 
-pub(crate) fn map_pool_err<E: std::fmt::Display>(err: E) -> VerifyError {
-    VerifyError::caller_api(
+/// Converts a pure-CPU pool error into a `CallerApi`-attributed [`Diagnostic`].
+pub fn map_pool_err<E: std::fmt::Display>(err: E) -> Diagnostic {
+    Diagnostic::caller_api(
         "state_pool",
         "valid Pool operation",
         "PoolError",
         err.to_string(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use makos_step::f32_to_bf16;
+
+    use super::*;
+
+    #[test]
+    fn bytes_to_f32_vec_decodes_supported_dtypes_and_rejects_bad_lengths() {
+        let f32_bytes: Vec<u8> = [1.5f32, -2.25f32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        assert_eq!(
+            bytes_to_f32_vec(&f32_bytes, DType::F32).unwrap(),
+            vec![1.5, -2.25]
+        );
+        assert!(bytes_to_f32_vec(&[0u8; 3], DType::F32).is_err());
+
+        let bf16_bytes: Vec<u8> = [f32_to_bf16(3.0), f32_to_bf16(-0.5)]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(
+            bytes_to_f32_vec(&bf16_bytes, DType::BF16).unwrap(),
+            vec![3.0, -0.5]
+        );
+        assert!(bytes_to_f32_vec(&[0u8; 1], DType::BF16).is_err());
+
+        // IEEE-754 F16 1.0 = 0x3C00, -2.0 = 0xC000.
+        let f16_bytes: Vec<u8> = [0x3C00u16, 0xC000u16]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(
+            bytes_to_f32_vec(&f16_bytes, DType::F16).unwrap(),
+            vec![1.0, -2.0]
+        );
+        assert!(bytes_to_f32_vec(&[0u8; 3], DType::F16).is_err());
+        assert!(bytes_to_f32_vec(&[0u8; 4], DType::U32).is_err());
+    }
+
+    #[test]
+    fn validate_dispatch_graph_name_accepts_match_and_rejects_mismatch() {
+        let matching = StepDispatch {
+            graph_name: "main_graph".to_owned(),
+            program_name: "step_loops_3".to_owned(),
+        };
+        assert!(validate_dispatch_graph_name("main_graph", &matching).is_ok());
+
+        let mismatched = StepDispatch {
+            graph_name: "other_graph".to_owned(),
+            program_name: "step_loops_3".to_owned(),
+        };
+        let err = validate_dispatch_graph_name("main_graph", &mismatched).unwrap_err();
+        assert_eq!(err.category, makos_step::ErrorCategory::CallerApi);
+        assert_eq!(err.expected, "main_graph");
+        assert_eq!(err.actual, "other_graph");
+    }
 }

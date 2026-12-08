@@ -10,27 +10,23 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use makos_cli::{
-    CliCommand, ModelRuntimeBundle, ModelTokenizer, run_cli_args, run_verify_with_package,
-    try_parse_cli_env,
+    CliCommand, ModelTokenizer, run_cli_args, run_verify_with_package, try_parse_cli_env,
 };
+use makos_contract::ChatMessage;
 use makos_model_package_template::{
     KV_STATE_NAME, REC_STATE_NAME, TOY_GRAPH_NAME, ToyKernelArtifact, ToyKernelBundle,
     ToyModelConfig, ToyModelPackage, ToyWeights,
 };
-use makos_step::{DType, ModuleKind, sha256_hex};
-use makos_verify::{ChatMessage, VerifyError};
+use makos_runtime::ModelRuntimeBundle;
+use makos_step::{DType, Diagnostic, ModuleKind, sha256_hex};
 
 struct ToyByteTokenizer {
     vocab_size: usize,
-    eos: [u32; 1],
 }
 
 impl ToyByteTokenizer {
     fn new(vocab_size: usize) -> Self {
-        Self {
-            vocab_size,
-            eos: [0],
-        }
+        Self { vocab_size }
     }
 
     fn encode_bytes(&self, bytes: &[u8]) -> Vec<u32> {
@@ -48,7 +44,7 @@ impl ToyByteTokenizer {
 }
 
 impl ModelTokenizer for ToyByteTokenizer {
-    fn encode_conversation(&self, messages: &[ChatMessage]) -> Result<Vec<u32>, VerifyError> {
+    fn encode_conversation(&self, messages: &[ChatMessage]) -> Result<Vec<u32>, Diagnostic> {
         let mut raw = Vec::new();
         for m in messages {
             raw.extend_from_slice(m.role.as_str().as_bytes());
@@ -59,21 +55,13 @@ impl ModelTokenizer for ToyByteTokenizer {
         Ok(self.encode_bytes(&raw))
     }
 
-    fn encode_text(&self, text: &str) -> Result<Vec<u32>, VerifyError> {
+    fn encode_text(&self, text: &str) -> Result<Vec<u32>, Diagnostic> {
         Ok(self.encode_bytes(text.as_bytes()))
     }
 
-    fn decode_tokens(&self, tokens: &[u32]) -> Result<String, VerifyError> {
+    fn decode_tokens(&self, tokens: &[u32]) -> Result<String, Diagnostic> {
         let joined: Vec<String> = tokens.iter().map(u32::to_string).collect();
         Ok(format!("[{}]", joined.join(", ")))
-    }
-
-    fn eos_token_ids(&self) -> &[u32] {
-        &self.eos
-    }
-
-    fn vocab_size(&self) -> usize {
-        self.vocab_size
     }
 }
 
@@ -142,9 +130,11 @@ fn main() -> ExitCode {
         }
     }
 
+    let tokenizer = ToyByteTokenizer::new(cfg.vocab_size as usize);
     let bundle = ModelRuntimeBundle {
         package: Box::new(pkg),
-        tokenizer: Box::new(ToyByteTokenizer::new(cfg.vocab_size as usize)),
+        vocab_size: cfg.vocab_size as usize,
+        eos_token_ids: vec![0],
         default_graph_name: TOY_GRAPH_NAME.to_owned(),
         weights_path,
         artifact_roots: vec![artifact_dir],
@@ -160,6 +150,6 @@ fn main() -> ExitCode {
         device_ordinal: 0,
     };
 
-    let code = run_cli_args(&bundle, &cli_args);
+    let code = run_cli_args(&bundle, &tokenizer, &cli_args);
     ExitCode::from(code as u8)
 }

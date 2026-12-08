@@ -26,7 +26,9 @@ use tokio::task::JoinHandle;
 pub use crate::bridge::{
     DEFAULT_MAX_BODY_BYTES, EngineState, RequestStream, ServeConfig, ServeEngine,
 };
-pub use crate::cli::{ServeCliArgs, ServeCliDefaults, run_serve_cli, try_parse_serve_cli_from};
+pub use crate::cli::{
+    ServeCliArgs, ServeCliDefaults, StepTraceSinkFactory, run_serve_cli, try_parse_serve_cli_from,
+};
 pub use crate::error::ServeError;
 pub use crate::frontend::{
     ChatTemplateConfig, DefaultSampling, IncrementalDetokenizer, RenderedChat, TextFrontend,

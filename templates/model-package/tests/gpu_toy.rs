@@ -793,11 +793,11 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
 
 #[test]
 fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
-    use makos_cli::{
-        GpuModelRunner, GpuSpanDiffRunner, ModelRuntimeBundle, ModelTokenizer, VeriCacheRunConfig,
-    };
+    use makos_cli::{GpuLogitsRunner, GpuSpanDiffRunner, ModelTokenizer};
+    use makos_contract::{ChatMessage, SamplingParams};
+    use makos_runtime::{GpuModelRunner, ModelRuntimeBundle, VeriCacheRunConfig};
     use makos_verify::{
-        BatchInvariantConfig, ChatMessage, CorpusTier, E2eEvalConfig, RecordConfig, RecordSampling,
+        BatchInvariantConfig, CorpusTier, E2eEvalConfig, RecordConfig, RecordSampling,
         SpanDiffConfig, Verdict, VerifyError, evaluate_batch_invariant, evaluate_e2e_logits,
         load_builtin_corpus, read_baseline_parquet, record_baseline, run_span_diff,
         write_baseline_parquet,
@@ -805,7 +805,6 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
 
     struct ToyTestTokenizer {
         vocab_size: usize,
-        eos: [u32; 1],
     }
 
     impl ModelTokenizer for ToyTestTokenizer {
@@ -834,14 +833,6 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
         fn decode_tokens(&self, tokens: &[u32]) -> Result<String, VerifyError> {
             Ok(format!("{tokens:?}"))
         }
-
-        fn eos_token_ids(&self) -> &[u32] {
-            &self.eos
-        }
-
-        fn vocab_size(&self) -> usize {
-            self.vocab_size
-        }
     }
 
     let ctx = CudaContext::new(0).expect("GPU 0 must be available for gpu_toy tests");
@@ -862,12 +853,13 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
     let base_graph = build_toy_step_graph(&cfg, &bundle_kernels).unwrap();
     let verified_base = verify(base_graph.clone()).unwrap();
 
+    let tokenizer = ToyTestTokenizer {
+        vocab_size: cfg.vocab_size as usize,
+    };
     let runtime_bundle = ModelRuntimeBundle {
         package: Box::new(pkg),
-        tokenizer: Box::new(ToyTestTokenizer {
-            vocab_size: cfg.vocab_size as usize,
-            eos: [0],
-        }),
+        vocab_size: cfg.vocab_size as usize,
+        eos_token_ids: vec![0],
         default_graph_name: TOY_GRAPH_NAME.to_owned(),
         weights_path: st_path,
         artifact_roots: vec![dir.clone()],
@@ -888,17 +880,12 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
     let prompts: Vec<Vec<u32>> = corpus
         .entries
         .iter()
-        .map(|e| {
-            runtime_bundle
-                .tokenizer
-                .encode_conversation(&e.messages)
-                .unwrap()
-        })
+        .map(|e| tokenizer.encode_conversation(&e.messages).unwrap())
         .collect();
     let mut ref_side = GpuModelRunner::load(&runtime_bundle, Some(verified_base.clone()), false)
         .expect("load Toy GpuModelRunner");
     let rec = record_baseline(
-        &mut ref_side,
+        &mut GpuLogitsRunner::new(&mut ref_side),
         &corpus,
         &prompts,
         &RecordConfig {
@@ -921,8 +908,9 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
     let alt_cand = build_alt_residual_candidate(&cfg, &alt_art);
     let verified_alt = splice_and_verify(&base_graph, &alt_cand).unwrap();
     let mut alt_side = GpuModelRunner::load(&runtime_bundle, Some(verified_alt), false).unwrap();
+    let mut alt_logits = GpuLogitsRunner::new(&mut alt_side);
     let alt_eval =
-        evaluate_e2e_logits(&mut alt_side, &loaded_baseline, &E2eEvalConfig::default()).unwrap();
+        evaluate_e2e_logits(&mut alt_logits, &loaded_baseline, &E2eEvalConfig::default()).unwrap();
     assert_eq!(
         alt_eval.verdict,
         Verdict::Pass,
@@ -933,7 +921,7 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
         "bit-identical alternate residual kernel must report exact 0.0 KL"
     );
     let alt_eval_bs1 = evaluate_e2e_logits(
-        &mut alt_side,
+        &mut alt_logits,
         &loaded_baseline,
         &E2eEvalConfig {
             batch_size: 1,
@@ -956,8 +944,12 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
 
     let mut bad_side =
         GpuModelRunner::load(&runtime_bundle, Some(verified_tampered.clone()), false).unwrap();
-    let bad_eval =
-        evaluate_e2e_logits(&mut bad_side, &loaded_baseline, &E2eEvalConfig::default()).unwrap();
+    let bad_eval = evaluate_e2e_logits(
+        &mut GpuLogitsRunner::new(&mut bad_side),
+        &loaded_baseline,
+        &E2eEvalConfig::default(),
+    )
+    .unwrap();
     assert_eq!(
         bad_eval.verdict,
         Verdict::Fail,
@@ -996,11 +988,11 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
     let turn1_prompt: Vec<u32> = (1..=16).collect();
     let mut turn2_prompt = turn1_prompt.clone();
     turn2_prompt.extend_from_slice(&[25, 26, 27, 28]);
-    let greedy = RecordSampling {
+    let greedy = SamplingParams {
         temperature: 0.0,
+        top_p: 1.0,
+        top_k: 0,
         seed: 7,
-        record_batch_size: 1,
-        noise_batch_size: 1,
     };
     let baseline_t2 = ref_side
         .run_single_turn(&turn2_prompt, 4, &greedy)
@@ -1148,7 +1140,7 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
         .collect();
     let bi_prompt_refs: Vec<&[u32]> = bi_prompts.iter().map(Vec::as_slice).collect();
     let bi_report = evaluate_batch_invariant(
-        &mut ref_side,
+        &mut GpuLogitsRunner::new(&mut ref_side),
         &bi_prompt_refs,
         &BatchInvariantConfig {
             max_prompts: 8,

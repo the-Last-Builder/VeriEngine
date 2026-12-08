@@ -14,8 +14,9 @@ use makos_step::{BufferKind, VerifiedStepGraph};
 use makos_verify::{ResourceId, SpanDiffRunner, VerifyError};
 use serde::{Deserialize, Serialize};
 
-use crate::ModelRuntimeBundle;
-use crate::driver::{StateRuntimeLayout, map_pool_err, validate_dispatch_graph_name};
+use makos_runtime::{
+    ModelRuntimeBundle, StateRuntimeLayout, map_pool_err, validate_dispatch_graph_name,
+};
 
 /// Load-over resource reuse invariants verified during A→B swap.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

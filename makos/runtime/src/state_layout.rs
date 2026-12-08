@@ -1,33 +1,33 @@
 //! Shared runtime state-layout indexing, pure-CPU [`Pool`] construction, `VeriCache` session
-//! configuration, and [`StepBatch`] state-table packing reused across all `makos-cli` drivers.
+//! configuration, and [`StepBatch`] state-table packing reused across online and offline drivers.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use makos_contract::StepBatch;
+use makos_contract::{StepBatch, pack_page_tables};
 use makos_cuda::ResidentCacheConfig;
 use makos_pool::{KeyNamespace, Lease, Pool, PoolConfig, StateSpec, layout_fingerprint};
-use makos_verify::VerifyError;
+use makos_step::Diagnostic;
 
-use super::{map_pool_err, pack_page_tables};
+use crate::runner::map_pool_err;
 
 /// Pre-indexed persistent state layout derived once from `ModelPackage::state_specs()`.
 #[derive(Clone, Debug)]
-pub(crate) struct StateRuntimeLayout {
-    pub(crate) specs: Vec<StateSpec>,
-    pub(crate) paged_states: Vec<(String, u32)>,
-    pub(crate) per_seq_states: Vec<String>,
-    pub(crate) primary_tpp: Option<usize>,
-    pub(crate) max_pages_per_seq: usize,
+pub struct StateRuntimeLayout {
+    pub specs: Vec<StateSpec>,
+    pub paged_states: Vec<(String, u32)>,
+    pub per_seq_states: Vec<String>,
+    pub primary_tpp: Option<usize>,
+    pub max_pages_per_seq: usize,
 }
 
 impl StateRuntimeLayout {
     /// Indexes `specs` and validates that all `Paged` states share a uniform `tokens_per_page`.
-    pub(crate) fn from_specs(
+    pub fn from_specs(
         specs: Vec<StateSpec>,
         max_context_tokens: usize,
-    ) -> Result<Self, VerifyError> {
+    ) -> Result<Self, Diagnostic> {
         let mut paged_states = Vec::new();
         let mut per_seq_states = Vec::new();
         let mut primary_tpp: Option<usize> = None;
@@ -42,7 +42,7 @@ impl StateRuntimeLayout {
                 } => {
                     let tpp = *tokens_per_page as usize;
                     if tpp == 0 {
-                        return Err(VerifyError::verify(
+                        return Err(Diagnostic::verify(
                             format!("state_specs.{name}.tokens_per_page"),
                             ">= 1",
                             "0",
@@ -51,7 +51,7 @@ impl StateRuntimeLayout {
                     }
                     if let Some(first_tpp) = primary_tpp {
                         if tpp != first_tpp {
-                            return Err(VerifyError::verify(
+                            return Err(Diagnostic::verify(
                                 "state_specs.tokens_per_page",
                                 format!("uniform tokens_per_page={first_tpp}"),
                                 tpp.to_string(),
@@ -81,13 +81,13 @@ impl StateRuntimeLayout {
     }
 
     /// Constructs a validated pure-CPU [`Pool`] and [`KeyNamespace`] for `tenant_id`.
-    pub(crate) fn build_pool(
+    pub fn build_pool(
         &self,
         kv_pool_pages: u32,
         per_seq_slots: u32,
         layout_tag: &str,
         tenant_id: &str,
-    ) -> Result<(Pool, KeyNamespace), VerifyError> {
+    ) -> Result<(Pool, KeyNamespace), Diagnostic> {
         let pool_cfg = PoolConfig::from_specs(&self.specs, kv_pool_pages, per_seq_slots)
             .map_err(map_pool_err)?;
         let fp = layout_fingerprint(&self.specs, layout_tag).map_err(map_pool_err)?;
@@ -98,18 +98,18 @@ impl StateRuntimeLayout {
 
     /// Builds a [`ResidentCacheConfig`] (ephemeral when `dram_frames == 0`), creating the NVMe
     /// directory on demand when configured.
-    pub(crate) fn build_cache_config(
+    pub fn build_cache_config(
         dram_frames: u32,
         nvme_dir: Option<&Path>,
         nvme_frames: u32,
-    ) -> Result<ResidentCacheConfig, VerifyError> {
+    ) -> Result<ResidentCacheConfig, Diagnostic> {
         if dram_frames == 0 {
             return Ok(ResidentCacheConfig::ephemeral());
         }
         let mut cfg = ResidentCacheConfig::new(dram_frames);
         if let Some(dir) = nvme_dir {
             fs::create_dir_all(dir).map_err(|err| {
-                VerifyError::caller_api(
+                Diagnostic::caller_api(
                     dir.display().to_string(),
                     "creatable NVMe cache directory",
                     err.to_string(),
@@ -122,7 +122,7 @@ impl StateRuntimeLayout {
     }
 
     /// Packs flattened page tables and per-sequence slot IDs for `leases`.
-    pub(crate) fn pack_batch_states(
+    pub fn pack_batch_states(
         &self,
         leases: &[&Lease],
     ) -> (BTreeMap<String, Vec<u32>>, BTreeMap<String, Vec<u32>>) {
@@ -145,7 +145,7 @@ impl StateRuntimeLayout {
     }
 
     /// Builds a single-sequence [`StepBatch`] for `chunk` starting at `start_pos`.
-    pub(crate) fn build_single_prompt_batch(
+    pub fn build_single_prompt_batch(
         &self,
         lease: &Lease,
         chunk: &[u32],
@@ -162,5 +162,51 @@ impl StateRuntimeLayout {
             page_tables,
             slot_ids,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_runtime_layout_validates_uniform_tokens_per_page() {
+        let valid = vec![
+            StateSpec::Paged {
+                name: "kv_a".to_owned(),
+                bytes_per_token: 256,
+                tokens_per_page: 16,
+            },
+            StateSpec::Paged {
+                name: "kv_b".to_owned(),
+                bytes_per_token: 512,
+                tokens_per_page: 16,
+            },
+            StateSpec::PerSeq {
+                name: "recurrent".to_owned(),
+                bytes_per_seq: 128,
+            },
+        ];
+        let layout = StateRuntimeLayout::from_specs(valid, 40).unwrap();
+        assert_eq!(layout.primary_tpp, Some(16));
+        assert_eq!(layout.max_pages_per_seq, 3);
+        assert_eq!(layout.paged_states.len(), 2);
+        assert_eq!(layout.per_seq_states, vec!["recurrent".to_owned()]);
+
+        let mismatched = vec![
+            StateSpec::Paged {
+                name: "kv_a".to_owned(),
+                bytes_per_token: 256,
+                tokens_per_page: 16,
+            },
+            StateSpec::Paged {
+                name: "kv_b".to_owned(),
+                bytes_per_token: 512,
+                tokens_per_page: 32,
+            },
+        ];
+        let err = StateRuntimeLayout::from_specs(mismatched, 40).unwrap_err();
+        assert_eq!(err.category, makos_step::ErrorCategory::Verify);
+        assert_eq!(err.subject, "state_specs.tokens_per_page");
     }
 }

@@ -10,7 +10,7 @@ use makos_step::{
 };
 use makos_verify::{CorpusTier, FactLine, VerifyError, read_baseline_parquet};
 
-use crate::ModelRuntimeBundle;
+use crate::ModelTokenizer;
 
 use super::{DiffArgs, RunArgs};
 
@@ -188,14 +188,14 @@ pub(super) fn profile_fact_line(prof: &ResolvedProfile) -> FactLine {
 }
 
 pub(super) fn resolve_single_prompt(
-    bundle: &ModelRuntimeBundle,
+    tokenizer: &dyn ModelTokenizer,
     args: &RunArgs,
 ) -> Result<Vec<u32>, VerifyError> {
     if let Some(ref csv) = args.prompt_tokens {
         return parse_u32_csv(csv);
     }
     if let Some(ref text) = args.prompt {
-        return bundle.tokenizer.encode_text(text);
+        return tokenizer.encode_text(text);
     }
     Err(VerifyError::caller_api(
         "run",
@@ -206,7 +206,7 @@ pub(super) fn resolve_single_prompt(
 }
 
 pub(super) fn resolve_turns_input(
-    bundle: &ModelRuntimeBundle,
+    tokenizer: &dyn ModelTokenizer,
     args: &RunArgs,
 ) -> Result<Vec<Vec<u32>>, VerifyError> {
     if let Some(ref path) = args.turns_json {
@@ -228,7 +228,7 @@ pub(super) fn resolve_turns_input(
         })?;
         return Ok(turns);
     }
-    Ok(vec![resolve_single_prompt(bundle, args)?])
+    Ok(vec![resolve_single_prompt(tokenizer, args)?])
 }
 
 pub(super) fn resolve_diff_step_input(

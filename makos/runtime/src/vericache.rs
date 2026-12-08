@@ -2,12 +2,13 @@
 
 use std::path::PathBuf;
 
-use makos_cuda::CudaError;
+use makos_contract::{SamplingParams, log_softmax_top_k, sample_from_logits_with_params};
 use makos_pool::{Denied, PAGED_ARENA, PER_SEQ_ARENA, PoolError, TierKind, recommended_frame_size};
-use makos_verify::{RecordSampling, VerifyError, log_softmax_top_k, sample_from_logits};
+use makos_step::Diagnostic;
 use serde::{Deserialize, Serialize};
 
-use super::{GpuModelRunner, StateRuntimeLayout, map_pool_err};
+use crate::runner::{GpuModelRunner, map_pool_err};
+use crate::state_layout::StateRuntimeLayout;
 
 /// Configuration for optional `VeriCache` Host DRAM + Local NVMe prefix caching during `run`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,11 +58,11 @@ impl GpuModelRunner<'_> {
         &mut self,
         turns: &[Vec<u32>],
         max_output_tokens: usize,
-        sampling: &RecordSampling,
+        sampling: &SamplingParams,
         vc_cfg: &VeriCacheRunConfig,
-    ) -> Result<MultiTurnVeriCacheReport, VerifyError> {
+    ) -> Result<MultiTurnVeriCacheReport, Diagnostic> {
         if turns.is_empty() {
-            return Err(VerifyError::caller_api(
+            return Err(Diagnostic::caller_api(
                 "run_multi_turn_with_vericache.turns",
                 "at least 1 conversation turn",
                 "0 turns",
@@ -69,7 +70,7 @@ impl GpuModelRunner<'_> {
             ));
         }
         let Some(primary_tpp) = self.state_layout.primary_tpp else {
-            return Err(VerifyError::verify(
+            return Err(Diagnostic::verify(
                 "state_specs",
                 "at least 1 Paged state spec for VeriCache prefix caching",
                 "0 Paged states",
@@ -102,7 +103,7 @@ impl GpuModelRunner<'_> {
 
             for (turn_idx, prompt) in turns.iter().enumerate() {
                 if prompt.is_empty() {
-                    return Err(CudaError::caller_api(
+                    return Err(Diagnostic::caller_api(
                         format!("turns[{turn_idx}]"),
                         "non-empty turn prompt",
                         "0 tokens",
@@ -111,7 +112,7 @@ impl GpuModelRunner<'_> {
                 }
                 let max_len = prompt.len().saturating_add(max_output_tokens);
                 if max_len > self.max_context_tokens {
-                    return Err(CudaError::caller_api(
+                    return Err(Diagnostic::caller_api(
                         format!("turns[{turn_idx}].len"),
                         format!("<= {}", self.max_context_tokens),
                         max_len.to_string(),
@@ -299,7 +300,7 @@ impl GpuModelRunner<'_> {
                 let _ = session.poll()?;
 
                 // Generate turn output tokens.
-                let eos = self.bundle.tokenizer.eos_token_ids();
+                let eos = &self.bundle.eos_token_ids;
                 let mut output_tokens = Vec::with_capacity(max_output_tokens);
                 let mut filled_tokens = prompt.to_vec();
                 if let Some(sid) = lease.slot_id() {
@@ -307,10 +308,9 @@ impl GpuModelRunner<'_> {
                 }
                 let mut cur_logits = first_logits.clone();
                 for step_idx in 0..max_output_tokens {
-                    let tok = sample_from_logits(
+                    let tok = sample_from_logits_with_params(
                         &cur_logits,
-                        sampling.temperature,
-                        sampling.seed,
+                        sampling,
                         ((turn_idx as u64) << 32) | (step_idx as u64),
                     )?;
                     output_tokens.push(tok);
@@ -362,7 +362,7 @@ impl GpuModelRunner<'_> {
                         }
                     }
                     cur_logits = rows.pop().ok_or_else(|| {
-                        CudaError::cuda_driver(
+                        Diagnostic::cuda_driver(
                             "exec_batch_logits",
                             "1 row",
                             "0 rows",

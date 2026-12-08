@@ -17,9 +17,10 @@ use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand};
 use makos_contract::ModelPackage;
+use makos_runtime::ModelRuntimeBundle;
 use makos_verify::{CommandReport, FactLine, Verdict, VerifyError};
 
-use crate::ModelRuntimeBundle;
+use crate::ModelTokenizer;
 
 use diff::exec_diff;
 use record::exec_record;
@@ -378,19 +379,25 @@ pub fn run_verify_with_package(
     emit_report(args, &report)
 }
 
-/// Parses OS command-line arguments and executes the selected subcommand against `bundle`,
-/// printing the unified report to `stdout` and returning the contract exit code (`0`/`1`/`2`).
-pub fn run_cli_with_bundle(bundle: &ModelRuntimeBundle) -> i32 {
+/// Parses OS command-line arguments and executes the selected subcommand against `bundle`
+/// and `tokenizer`, printing the unified report to `stdout` and returning the contract exit code
+/// (`0`/`1`/`2`).
+pub fn run_cli_with_bundle(bundle: &ModelRuntimeBundle, tokenizer: &dyn ModelTokenizer) -> i32 {
     let args = match try_parse_cli_env() {
         Ok(a) => a,
         Err(code) => return code,
     };
-    run_cli_args(bundle, &args)
+    run_cli_args(bundle, tokenizer, &args)
 }
 
-/// Executes pre-parsed [`CliArgs`] against `bundle`, emits the formatted report to `stdout`
-/// (plus optional `--report-out`), and returns exit code `0` (`PASS`), `1` (`FAIL`), or `2` (`INCONCLUSIVE`).
-pub fn run_cli_args(bundle: &ModelRuntimeBundle, args: &CliArgs) -> i32 {
+/// Executes pre-parsed [`CliArgs`] against `bundle` and `tokenizer`, emits the formatted report
+/// to `stdout` (plus optional `--report-out`), and returns exit code `0` (`PASS`), `1` (`FAIL`),
+/// or `2` (`INCONCLUSIVE`).
+pub fn run_cli_args(
+    bundle: &ModelRuntimeBundle,
+    tokenizer: &dyn ModelTokenizer,
+    args: &CliArgs,
+) -> i32 {
     if matches!(args.command, CliCommand::Verify(_)) {
         return run_verify_with_package(
             bundle.package.as_ref(),
@@ -403,7 +410,7 @@ pub fn run_cli_args(bundle: &ModelRuntimeBundle, args: &CliArgs) -> i32 {
     let start = Instant::now();
     let cmd_name = command_name(&args.command);
 
-    let report = match execute_command(bundle, args, start) {
+    let report = match execute_command(bundle, tokenizer, args, start) {
         Ok(rep) => rep,
         Err(err) => inconclusive_report(cmd_name, err, start.elapsed().as_millis() as u64),
     };
@@ -478,6 +485,7 @@ fn emit_report(args: &CliArgs, report: &CommandReport) -> i32 {
 
 fn execute_command(
     bundle: &ModelRuntimeBundle,
+    tokenizer: &dyn ModelTokenizer,
     args: &CliArgs,
     start: Instant,
 ) -> Result<CommandReport, VerifyError> {
@@ -489,8 +497,8 @@ fn execute_command(
             verify_args,
             start,
         ),
-        CliCommand::Run(run_args) => exec_run(bundle, run_args, args.eager, start),
-        CliCommand::Record(rec_args) => exec_record(bundle, rec_args, args.eager, start),
+        CliCommand::Run(run_args) => exec_run(bundle, tokenizer, run_args, args.eager, start),
+        CliCommand::Record(rec_args) => exec_record(bundle, tokenizer, rec_args, args.eager, start),
         CliCommand::Test(test_args) => exec_test(bundle, test_args, args.eager, start),
         CliCommand::Diff(diff_args) => exec_diff(bundle, diff_args, start),
     }

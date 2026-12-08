@@ -12,6 +12,7 @@ path = "src/main.rs"
 makos-cli = { path = "../../makos/cli" }
 makos-contract = { path = "../../makos/contract" }
 makos-pool = { path = "../../makos/pool" }
+makos-runtime = { path = "../../makos/runtime" }
 makos-step = { path = "../../makos/step" }
 makos-verify = { path = "../../makos/verify" }
 serde = { version = "1", features = ["derive"] }

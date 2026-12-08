@@ -4,10 +4,10 @@ use std::fs;
 use std::time::Instant;
 
 use makos_contract::ModelPackage;
+use makos_runtime::ModelRuntimeBundle;
 use makos_step::{ResolvedProfile, VerifiedStepGraph, splice_and_verify};
 use makos_verify::{CommandReport, FactLine, SpanDiffConfig, VerifyError, run_span_diff};
 
-use crate::ModelRuntimeBundle;
 use crate::span_driver::GpuSpanDiffRunner;
 
 use super::DiffArgs;

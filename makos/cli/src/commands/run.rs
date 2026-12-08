@@ -3,10 +3,12 @@
 use std::fs;
 use std::time::Instant;
 
-use makos_verify::{CommandReport, FactLine, RecordSampling, Verdict, VerifyError};
+use makos_contract::SamplingParams;
+use makos_runtime::{GpuModelRunner, ModelRuntimeBundle, VeriCacheRunConfig};
+use makos_verify::{CommandReport, FactLine, Verdict, VerifyError};
 
-use crate::ModelRuntimeBundle;
-use crate::driver::{GpuModelRunner, VeriCacheRunConfig};
+use crate::ModelTokenizer;
+use crate::debug_driver::dump_prompt_call_tensors;
 
 use super::RunArgs;
 use super::resolve::{
@@ -16,6 +18,7 @@ use super::resolve::{
 
 pub(super) fn exec_run(
     bundle: &ModelRuntimeBundle,
+    tokenizer: &dyn ModelTokenizer,
     args: &RunArgs,
     eager: bool,
     start: Instant,
@@ -87,16 +90,16 @@ pub(super) fn exec_run(
     let mut side = GpuModelRunner::load(bundle, Some(verified), eager)?;
     let load_ms = load_t0.elapsed().as_millis() as u64;
 
-    let sampling = RecordSampling {
+    let sampling = SamplingParams {
         temperature: args.temperature,
+        top_p: 1.0,
+        top_k: 0,
         seed: args.seed,
-        record_batch_size: 1,
-        noise_batch_size: 1,
     };
 
     // Multi-turn VeriCache mode when `--vericache-dram-frames` is specified.
     if let Some(dram_frames) = args.vericache_dram_frames {
-        let turns = resolve_turns_input(bundle, args)?;
+        let turns = resolve_turns_input(tokenizer, args)?;
         let vc_cfg = VeriCacheRunConfig {
             dram_frames,
             nvme_dir: args.vericache_nvme_dir.clone(),
@@ -152,7 +155,7 @@ pub(super) fn exec_run(
         });
     }
 
-    let prompt_toks = resolve_single_prompt(bundle, args)?;
+    let prompt_toks = resolve_single_prompt(tokenizer, args)?;
     let run_t0 = Instant::now();
     let mut dumped_calls = Vec::new();
     let mut dumped_logits = None;
@@ -160,7 +163,7 @@ pub(super) fn exec_run(
     if let Some(ref dump_dir) = args.dump_call_tensors {
         let call_indices = parse_usize_csv(args.dump_calls.as_deref().unwrap_or(""))?;
         let (logits, dumps) =
-            side.dump_prompt_call_tensors(&prompt_toks, dump_dir, &call_indices)?;
+            dump_prompt_call_tensors(&mut side, &prompt_toks, dump_dir, &call_indices)?;
         dumped_calls = dumps;
         dumped_logits = Some(logits);
     }
@@ -175,7 +178,7 @@ pub(super) fn exec_run(
         write_f32_bin(logits_path, logits_ref)?;
     }
 
-    let decoded_text = bundle.tokenizer.decode_tokens(&turn_out.output_tokens)?;
+    let decoded_text = tokenizer.decode_tokens(&turn_out.output_tokens)?;
     let total_ms = start.elapsed().as_millis() as u64;
 
     let mut facts = Vec::new();

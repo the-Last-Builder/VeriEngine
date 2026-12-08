@@ -4,14 +4,15 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use makos_contract::ModelPackage;
+use makos_runtime::{GpuModelRunner, ModelRuntimeBundle};
 use makos_step::{ProfileKind, ResolvedProfile, VerifiedStepGraph};
 use makos_verify::{
     CommandReport, CorpusTier, FactLine, RecordConfig, RecordSampling, Verdict, VerifyError,
     load_corpus_with_extra, record_baseline, write_baseline_parquet,
 };
 
-use crate::ModelRuntimeBundle;
-use crate::driver::GpuModelRunner;
+use crate::ModelTokenizer;
+use crate::logits_runner::GpuLogitsRunner;
 
 use super::RecordArgs;
 use super::resolve::{corpus_tier_to_baseline_tier, profile_fact_line, resolve_command_graph};
@@ -80,6 +81,7 @@ pub(super) fn resolve_record_plan(
 
 pub(super) fn exec_record(
     bundle: &ModelRuntimeBundle,
+    tokenizer: &dyn ModelTokenizer,
     args: &RecordArgs,
     eager: bool,
     start: Instant,
@@ -95,7 +97,7 @@ pub(super) fn exec_record(
 
     let mut prompts = Vec::with_capacity(corpus.entries.len());
     for entry in &corpus.entries {
-        prompts.push(bundle.tokenizer.encode_conversation(&entry.messages)?);
+        prompts.push(tokenizer.encode_conversation(&entry.messages)?);
     }
 
     eprintln!(
@@ -110,8 +112,9 @@ pub(super) fn exec_record(
     let load_ms = load_t0.elapsed().as_millis() as u64;
 
     let rec_t0 = Instant::now();
+    let mut logits_runner = GpuLogitsRunner::new(&mut side);
     let outcome = record_baseline(
-        &mut side,
+        &mut logits_runner,
         &corpus,
         &prompts,
         &RecordConfig {

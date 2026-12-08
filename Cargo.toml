@@ -13,6 +13,7 @@ members = [
     "makos/step",
     "makos/contract",
     "makos/cuda",
+    "makos/runtime",
     "makos/verify",
     "makos/cli",
     "makos/serve",
@@ -42,6 +43,7 @@ makos-pool = { path = "makos/pool" }
 makos-step = { path = "makos/step" }
 makos-contract = { path = "makos/contract" }
 makos-cuda = { path = "makos/cuda" }
+makos-runtime = { path = "makos/runtime" }
 makos-verify = { path = "makos/verify" }
 makos-cli = { path = "makos/cli" }
 makos-serve = { path = "makos/serve" }

@@ -1,6 +1,6 @@
 set working-directory := '..'
 
-makos_pkgs := "-p makos-pool -p makos-step -p makos-contract -p makos-cuda -p makos-verify -p makos-cli -p makos-model-package-template"
+makos_pkgs := "-p makos-pool -p makos-step -p makos-contract -p makos-cuda -p makos-runtime -p makos-verify -p makos-cli -p makos-model-package-template"
 
 [private]
 default:
@@ -15,6 +15,7 @@ makos:
         ./makos/scripts/audit-redlines.sh && \
         cargo test -p makos-pool -p makos-step -p makos-contract -p makos-verify && \
         cargo test -p makos-cuda --lib -- --skip ::gpu_tests:: && \
+        cargo test -p makos-runtime --lib && \
         cargo test -p makos-cli --lib && \
         cargo test -p makos-model-package-template --lib && \
         cargo test -p makos-model-package-template --test cpu_gate \

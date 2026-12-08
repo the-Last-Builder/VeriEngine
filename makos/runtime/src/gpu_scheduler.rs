@@ -1,6 +1,6 @@
 //! Conservative model-agnostic continuous-batching GPU [`Scheduler`] implementing the northbound
-//! `makos-contract` step contract with optional `VeriCache` DRAM/NVMe prefix reuse and Parquet
-//! step-shape tracing.
+//! `makos-contract` step contract with optional `VeriCache` DRAM/NVMe prefix reuse and pluggable
+//! [`StepTraceSink`] step-shape recording.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -9,15 +9,15 @@ use std::sync::mpsc;
 use makos_contract::{
     Capabilities, ErrorCategory, FatalEngineError, FinishReason, History, QueuedRequest,
     RejectReason, RequestId, RequestLedger, Scheduler, SchedulerHandle, SchedulerMetrics,
-    TokenOutput, spawn_scheduler_with,
+    StepTraceSink, TokenOutput, sample_from_logits_with_params, spawn_scheduler_with,
 };
-use makos_cuda::{CudaError, ResidentCacheSession};
+use makos_cuda::ResidentCacheSession;
 use makos_pool::{Denied, Lease, PAGED_ARENA, PER_SEQ_ARENA, Pool, PoolError, StateSpec, StreamId};
-use makos_step::VerifiedStepGraph;
-use makos_verify::{StepTraceWriter, VerifyError, sample_from_logits_with_params};
+use makos_step::{Diagnostic, VerifiedStepGraph};
 
 use crate::ModelRuntimeBundle;
-use crate::driver::{GpuModelRunner, StateRuntimeLayout};
+use crate::runner::GpuModelRunner;
+use crate::state_layout::StateRuntimeLayout;
 
 const DEFAULT_MAX_QUEUE_DEPTH: usize = 256;
 
@@ -40,9 +40,6 @@ pub struct GpuSchedulerConfig {
     pub vericache_nvme_frames: u32,
     /// Namespace tenant identifier eligible for `VeriCache` prefix reuse and sealing.
     pub vericache_tenant_id: String,
-    /// Optional directory where per-step `(step, q_lens, seq_lens)` shapes are written to
-    /// `step_trace.parquet`.
-    pub trace_dir: Option<PathBuf>,
 }
 
 impl Default for GpuSchedulerConfig {
@@ -55,7 +52,6 @@ impl Default for GpuSchedulerConfig {
             vericache_nvme_dir: None,
             vericache_nvme_frames: 0,
             vericache_tenant_id: "default".to_owned(),
-            trace_dir: None,
         }
     }
 }
@@ -102,7 +98,7 @@ struct GpuScheduler<'s, 'b, 'r> {
     intake: VecDeque<QueuedRequest>,
     waiting: VecDeque<QueuedRequest>,
     active: BTreeMap<RequestId, ActiveGpuSeq>,
-    trace_writer: Option<StepTraceWriter>,
+    trace_sink: Option<Box<dyn StepTraceSink>>,
     metrics: SchedulerMetrics,
 }
 
@@ -344,8 +340,8 @@ impl<'s, 'b, 'r> GpuScheduler<'s, 'b, 'r> {
     }
 
     fn finish_trace(&mut self) {
-        if let Some(writer) = self.trace_writer.take() {
-            let _ = writer.finish();
+        if let Some(mut sink) = self.trace_sink.take() {
+            let _ = sink.finish();
         }
     }
 }
@@ -509,14 +505,13 @@ impl Scheduler for GpuScheduler<'_, '_, '_> {
             self.side.build_multi_prompt_batch(&lease_refs, &chunks)
         };
 
-        if let Some(ref mut writer) = self.trace_writer {
-            writer
-                .record_step(
-                    self.metrics.logical_step,
-                    &batch.query_lens,
-                    &batch.seq_lens,
-                )
-                .map_err(|err| FatalEngineError::new(err.category, err.to_string()))?;
+        if let Some(ref mut sink) = self.trace_sink {
+            sink.record_step(
+                self.metrics.logical_step,
+                &batch.query_lens,
+                &batch.seq_lens,
+            )
+            .map_err(|err| FatalEngineError::new(err.category, err.to_string()))?;
         }
 
         let has_per_seq = !self.side.state_layout.per_seq_states.is_empty();
@@ -664,7 +659,8 @@ pub fn spawn_gpu_scheduler(
     bundle: ModelRuntimeBundle,
     verified_override: Option<VerifiedStepGraph>,
     config: GpuSchedulerConfig,
-) -> Result<SchedulerHandle, VerifyError> {
+    trace_sink: Option<Box<dyn StepTraceSink>>,
+) -> Result<SchedulerHandle, Diagnostic> {
     let mut caps = bundle.package.capabilities();
     caps.supports_sampling = config.supports_sampling;
     caps.supports_logprobs = false;
@@ -678,7 +674,7 @@ pub fn spawn_gpu_scheduler(
         caps.requires_turn_boundaries = true;
     }
 
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), VerifyError>>(1);
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), Diagnostic>>(1);
     let worker_caps = caps.clone();
 
     let handle = spawn_scheduler_with(caps, move |runner| {
@@ -705,17 +701,6 @@ pub fn spawn_gpu_scheduler(
             }
         };
 
-        let trace_writer = match config.trace_dir {
-            Some(ref dir) => match StepTraceWriter::create_in_dir(dir) {
-                Ok(w) => Some(w),
-                Err(err) => {
-                    let _ = ready_tx.send(Err(err));
-                    return;
-                }
-            },
-            None => None,
-        };
-
         let cache_cfg = match StateRuntimeLayout::build_cache_config(
             config.vericache_dram_frames,
             config.vericache_nvme_dir.as_deref(),
@@ -728,19 +713,18 @@ pub fn spawn_gpu_scheduler(
             }
         };
 
-        let eos_token_ids: BTreeSet<u32> =
-            bundle.tokenizer.eos_token_ids().iter().copied().collect();
+        let eos_token_ids: BTreeSet<u32> = bundle.eos_token_ids.iter().copied().collect();
         let resident = side.engine.resident_arc();
 
         let mut ready_slot = Some(ready_tx);
         let mut runner_slot = Some(runner);
-        let mut trace_slot = trace_writer;
+        let mut trace_slot = trace_sink;
         let mut pool_slot = Some(pool);
 
         let session_res = resident.with_cache_session(cache_cfg, |session| {
             let compute_stream = session.register_engine_compute_stream(&side.engine)?;
             let Some(pool) = pool_slot.take() else {
-                return Err(CudaError::caller_api(
+                return Err(Diagnostic::caller_api(
                     "spawn_gpu_scheduler",
                     "single pool initialization",
                     "missing pool",
@@ -748,7 +732,7 @@ pub fn spawn_gpu_scheduler(
                 ));
             };
             let Some(runner) = runner_slot.take() else {
-                return Err(CudaError::caller_api(
+                return Err(Diagnostic::caller_api(
                     "spawn_gpu_scheduler",
                     "single runner initialization",
                     "missing runner",
@@ -769,7 +753,7 @@ pub fn spawn_gpu_scheduler(
                 intake: VecDeque::new(),
                 waiting: VecDeque::new(),
                 active: BTreeMap::new(),
-                trace_writer: trace_slot.take(),
+                trace_sink: trace_slot.take(),
                 metrics: SchedulerMetrics::default(),
             };
 
@@ -795,7 +779,7 @@ pub fn spawn_gpu_scheduler(
         }
         Err(_) => {
             handle.shutdown();
-            Err(VerifyError::cuda_driver(
+            Err(Diagnostic::cuda_driver(
                 "spawn_gpu_scheduler",
                 "scheduler startup handshake",
                 "channel disconnected",
@@ -845,7 +829,7 @@ mod tests {
     #[test]
     fn plan_per_seq_snapshot_targets_flat_snaps_only_final_full_page() {
         // A 64K single-turn prompt emits exactly one snapshot target (at 65536),
-        // rather than thrashing at every 1024-token prefill chunk.
+        // rather than thrashing at every 1024-token prompt chunk.
         let targets = plan_per_seq_snapshot_targets(&History::Flat, 65_536, 0, 64);
         assert_eq!(targets, BTreeSet::from([65_536]));
 

@@ -4,14 +4,14 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use makos_contract::ModelPackage;
+use makos_runtime::{GpuModelRunner, ModelRuntimeBundle};
 use makos_step::{BaselineTier, ResolvedProfile, VerifiedStepGraph};
 use makos_verify::{
     BatchInvariantConfig, CommandReport, E2eEvalConfig, FactLine, Verdict, VerifyError,
     evaluate_batch_invariant, evaluate_e2e_logits, read_baseline_parquet,
 };
 
-use crate::ModelRuntimeBundle;
-use crate::driver::GpuModelRunner;
+use crate::logits_runner::GpuLogitsRunner;
 
 use super::TestArgs;
 use super::resolve::{profile_fact_line, resolve_command_graph};
@@ -113,8 +113,9 @@ pub(super) fn exec_test(
     );
 
     let mut side = GpuModelRunner::load(bundle, Some(plan.verified), eager)?;
+    let mut logits_runner = GpuLogitsRunner::new(&mut side);
     let eval_report = evaluate_e2e_logits(
-        &mut side,
+        &mut logits_runner,
         &baseline,
         &E2eEvalConfig {
             batch_size: args.batch_size,
@@ -140,8 +141,11 @@ pub(super) fn exec_test(
 
     if plan.effective_batch_invariant {
         let prompt_refs: Vec<&[u32]> = baseline.rows.iter().map(|r| r.prompt.as_slice()).collect();
-        let bi_rep =
-            evaluate_batch_invariant(&mut side, &prompt_refs, &BatchInvariantConfig::default())?;
+        let bi_rep = evaluate_batch_invariant(
+            &mut logits_runner,
+            &prompt_refs,
+            &BatchInvariantConfig::default(),
+        )?;
         cmd_rep.facts.push(
             FactLine::new("batch_invariant", None)
                 .field("verdict", bi_rep.verdict)

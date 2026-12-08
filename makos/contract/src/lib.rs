@@ -15,7 +15,7 @@ pub mod types;
 
 pub use bindings::{GraphRoleBindings, ProgramRoleBindings, RoleBindingError, RoleBindingErrors};
 pub use ledger::{LedgerError, RequestLedger};
-pub use makos_step::ErrorCategory;
+pub use makos_step::{Diagnostic, ErrorCategory};
 pub use model::{
     ModelPackage, StepBatch, StepDispatch, StepInputs, WeightPlan, WeightSpec, pack_page_tables,
     state_spec_to_decl, state_spec_to_kind, state_specs_from_graph,

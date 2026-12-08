@@ -9,6 +9,7 @@ clap.workspace = true
 makos-contract.workspace = true
 makos-cuda.workspace = true
 makos-pool.workspace = true
+makos-runtime.workspace = true
 makos-step.workspace = true
 makos-verify.workspace = true
 serde.workspace = true

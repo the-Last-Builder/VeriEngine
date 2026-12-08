@@ -1,0 +1,13 @@
+[package]
+name = "makos-runtime"
+version.workspace = true
+edition.workspace = true
+description = "Model-agnostic online GPU execution runtime and continuous-batching scheduler (zero CLI, HTTP, Parquet, or debug APIs)."
+
+[dependencies]
+makos-contract.workspace = true
+makos-cuda.workspace = true
+makos-pool.workspace = true
+makos-step.workspace = true
+serde.workspace = true
+serde_json.workspace = true
