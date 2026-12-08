@@ -3,7 +3,10 @@
 
 use std::ops::Range;
 
-use makos_step::VerifiedStepGraph;
+pub use makos_contract::{
+    TopKStep, log_softmax_top_k, sample_from_logits, sample_from_logits_with_params,
+};
+pub use makos_step::{VerifiedStepGraph, bf16_to_f32, f16_to_f32, f32_to_bf16};
 use serde::{Deserialize, Serialize};
 
 use crate::error::VerifyError;
@@ -30,14 +33,6 @@ impl Default for RecordSampling {
             noise_batch_size: 1,
         }
     }
-}
-
-/// Top-K pre-temperature log-probability distribution captured for one generation step.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TopKStep {
-    pub top_ids: Vec<u32>,
-    pub top_logprobs: Vec<f32>,
-    pub non_finite_count: usize,
 }
 
 /// Complete trajectory recorded for one conversation during `record`.
@@ -191,80 +186,6 @@ pub trait SpanDiffRunner {
 // Exact f64 Log-Softmax, Top-K Selection, Deterministic Sampling & Float Codecs
 // ============================================================================
 
-/// Computes exact `f64` log-softmax over `logits` and extracts the top `k` `(token_id, logprob)`
-/// pairs ordered by descending logprob (ties broken deterministically by ascending `token_id`).
-pub fn log_softmax_top_k(logits: &[f32], top_k: usize) -> Result<TopKStep, VerifyError> {
-    if logits.is_empty() {
-        return Err(VerifyError::caller_api(
-            "log_softmax_top_k",
-            "non-empty logits slice",
-            "0 elements",
-            "logits slice must not be empty",
-        ));
-    }
-    if top_k == 0 {
-        return Err(VerifyError::caller_api(
-            "log_softmax_top_k",
-            "top_k >= 1",
-            "0",
-            "top_k must be positive",
-        ));
-    }
-    let k = top_k.min(logits.len());
-
-    let mut non_finite_count = 0usize;
-    let mut max_val = f64::NEG_INFINITY;
-    for &x in logits {
-        let v = f64::from(x);
-        if !v.is_finite() {
-            non_finite_count += 1;
-        } else if v > max_val {
-            max_val = v;
-        }
-    }
-
-    if non_finite_count > 0 || !max_val.is_finite() {
-        return Ok(TopKStep {
-            top_ids: (0..k as u32).collect(),
-            top_logprobs: vec![f32::NAN; k],
-            non_finite_count: non_finite_count.max(1),
-        });
-    }
-
-    let mut sum_exp = 0.0f64;
-    for &x in logits {
-        sum_exp += (f64::from(x) - max_val).exp();
-    }
-    let lse = max_val + sum_exp.ln();
-
-    // Maintain a small sorted top-k buffer in O(V * k) with zero heap churn for small k (e.g. 20).
-    let mut best: Vec<(u32, f64)> = Vec::with_capacity(k + 1);
-    for (idx, &x) in logits.iter().enumerate() {
-        let lp = f64::from(x) - lse;
-        let id = idx as u32;
-        if best.len() < k || better_pair((id, lp), best[best.len() - 1]) {
-            let pos = best.partition_point(|&entry| better_pair(entry, (id, lp)));
-            best.insert(pos, (id, lp));
-            if best.len() > k {
-                best.pop();
-            }
-        }
-    }
-
-    let mut top_ids = Vec::with_capacity(best.len());
-    let mut top_logprobs = Vec::with_capacity(best.len());
-    for (id, lp) in best {
-        top_ids.push(id);
-        top_logprobs.push(lp as f32);
-    }
-
-    Ok(TopKStep {
-        top_ids,
-        top_logprobs,
-        non_finite_count: 0,
-    })
-}
-
 /// Computes exact `f64` log-softmax over candidate `logits`, returning both candidate's own
 /// `top_k` distribution AND candidate's exact log-probabilities at every token in `reference_top_ids`.
 pub fn log_softmax_teacher_force(
@@ -322,250 +243,6 @@ pub fn log_softmax_teacher_force(
     })
 }
 
-/// Deterministic token sampler from raw `f32` logits:
-/// - `temperature <= 0.0`: exact greedy argmax (ties broken by lowest token ID);
-/// - `temperature > 0.0`: deterministic SplitMix64 inverse-CDF sampling over exact softmax.
-pub fn sample_from_logits(
-    logits: &[f32],
-    temperature: f32,
-    seed: u64,
-    step_nonce: u64,
-) -> Result<u32, VerifyError> {
-    if logits.is_empty() {
-        return Err(VerifyError::caller_api(
-            "sample_from_logits",
-            "non-empty logits slice",
-            "0 elements",
-            "cannot sample from empty logits",
-        ));
-    }
-    if temperature <= 0.0 {
-        let mut best_id = 0u32;
-        let mut best_val = f32::NEG_INFINITY;
-        for (idx, &v) in logits.iter().enumerate() {
-            if !v.is_finite() {
-                return Err(VerifyError::cuda_driver(
-                    "sample_from_logits",
-                    "finite logit value",
-                    format!("{v} at token {idx}"),
-                    "non-finite logit encountered during sampling",
-                ));
-            }
-            if v > best_val {
-                best_val = v;
-                best_id = idx as u32;
-            }
-        }
-        return Ok(best_id);
-    }
-
-    let inv_temp = 1.0f64 / f64::from(temperature);
-    let mut max_val = f64::NEG_INFINITY;
-    for (idx, &v) in logits.iter().enumerate() {
-        if !v.is_finite() {
-            return Err(VerifyError::cuda_driver(
-                "sample_from_logits",
-                "finite logit value",
-                format!("{v} at token {idx}"),
-                "non-finite logit encountered during temperature sampling",
-            ));
-        }
-        let scaled = f64::from(v) * inv_temp;
-        if scaled > max_val {
-            max_val = scaled;
-        }
-    }
-    let mut sum_exp = 0.0f64;
-    for &v in logits {
-        sum_exp += (f64::from(v) * inv_temp - max_val).exp();
-    }
-    let u = splitmix64_unit_f64(seed ^ step_nonce.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-    let target = u * sum_exp;
-    let mut acc = 0.0f64;
-    for (idx, &v) in logits.iter().enumerate() {
-        acc += (f64::from(v) * inv_temp - max_val).exp();
-        if acc >= target {
-            return Ok(idx as u32);
-        }
-    }
-    Ok((logits.len() - 1) as u32)
-}
-
-/// Deterministic token sampler supporting temperature, `top_k` (`0` = disabled), and nucleus
-/// `top_p` (`1.0` = disabled).
-///
-/// When `temperature <= 0.0`, delegates directly to exact greedy argmax in [`sample_from_logits`].
-/// When `top_k == 0` and `top_p >= 1.0`, delegates directly to [`sample_from_logits`].
-pub fn sample_from_logits_with_params(
-    logits: &[f32],
-    temperature: f32,
-    top_p: f32,
-    top_k: u32,
-    seed: u64,
-    step_nonce: u64,
-) -> Result<u32, VerifyError> {
-    if temperature <= 0.0 || (top_k == 0 && top_p >= 1.0) {
-        return sample_from_logits(logits, temperature, seed, step_nonce);
-    }
-    if logits.is_empty() {
-        return Err(VerifyError::caller_api(
-            "sample_from_logits_with_params",
-            "non-empty logits slice",
-            "0 elements",
-            "cannot sample from empty logits",
-        ));
-    }
-    if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
-        return Err(VerifyError::caller_api(
-            "sample_from_logits_with_params.top_p",
-            "finite value in (0.0, 1.0]",
-            top_p.to_string(),
-            "invalid top_p parameter",
-        ));
-    }
-
-    let inv_temp = 1.0f64 / f64::from(temperature);
-    let mut max_val = f64::NEG_INFINITY;
-    let mut candidates: Vec<(u32, f64)> = Vec::with_capacity(logits.len());
-    for (idx, &v) in logits.iter().enumerate() {
-        if !v.is_finite() {
-            return Err(VerifyError::cuda_driver(
-                "sample_from_logits_with_params",
-                "finite logit value",
-                format!("{v} at token {idx}"),
-                "non-finite logit encountered during sampling",
-            ));
-        }
-        let scaled = f64::from(v) * inv_temp;
-        if scaled > max_val {
-            max_val = scaled;
-        }
-        candidates.push((idx as u32, scaled));
-    }
-
-    // Sort descending by scaled logit (ties broken deterministically by lowest token ID).
-    let keep_k = if top_k > 0 {
-        (top_k as usize).min(candidates.len())
-    } else {
-        candidates.len()
-    };
-    if keep_k < candidates.len() {
-        candidates.select_nth_unstable_by(keep_k - 1, |a, b| {
-            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-        });
-        candidates.truncate(keep_k);
-    }
-    candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-    let mut weights: Vec<(u32, f64)> = Vec::with_capacity(candidates.len());
-    let mut total_w = 0.0f64;
-    for (id, scaled) in candidates {
-        let w = (scaled - max_val).exp();
-        total_w += w;
-        weights.push((id, w));
-    }
-
-    // Apply nucleus top-p cutoff while always retaining at least the top-1 token.
-    let mut filtered_total = total_w;
-    if top_p < 1.0 && total_w > 0.0 {
-        let threshold = f64::from(top_p) * total_w;
-        let mut cum = 0.0f64;
-        let mut keep = weights.len();
-        for (idx, &(_, w)) in weights.iter().enumerate() {
-            cum += w;
-            if cum >= threshold {
-                keep = idx + 1;
-                break;
-            }
-        }
-        weights.truncate(keep.max(1));
-        filtered_total = weights.iter().map(|&(_, w)| w).sum();
-    }
-
-    let u = splitmix64_unit_f64(seed ^ step_nonce.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-    let target = u * filtered_total;
-    let mut acc = 0.0f64;
-    for &(id, w) in &weights {
-        acc += w;
-        if acc >= target {
-            return Ok(id);
-        }
-    }
-    Ok(weights.last().map(|&(id, _)| id).unwrap_or(0))
-}
-
-fn better_pair(lhs: (u32, f64), rhs: (u32, f64)) -> bool {
-    match lhs.1.total_cmp(&rhs.1) {
-        std::cmp::Ordering::Greater => true,
-        std::cmp::Ordering::Less => false,
-        std::cmp::Ordering::Equal => lhs.0 < rhs.0,
-    }
-}
-
-fn splitmix64_unit_f64(mut x: u64) -> f64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^= x >> 31;
-    // Map top 53 bits to [0, 1).
-    ((x >> 11) as f64) * (1.0f64 / ((1u64 << 53) as f64))
-}
-
-/// Converts IEEE-754 `bfloat16` bits to `f32`.
-#[inline]
-pub fn bf16_to_f32(bits: u16) -> f32 {
-    f32::from_bits(u32::from(bits) << 16)
-}
-
-/// Converts `f32` to IEEE-754 `bfloat16` bits using round-to-nearest-even.
-#[inline]
-pub fn f32_to_bf16(val: f32) -> u16 {
-    let bits = val.to_bits();
-    let exp = bits & 0x7f80_0000;
-    let mant = bits & 0x007f_ffff;
-    if exp == 0x7f80_0000 && mant != 0 {
-        // Canonical quiet NaN.
-        return ((bits >> 16) as u16) | 0x0040;
-    }
-    let lsb = (bits >> 16) & 1;
-    let rounding_bias = 0x7fffu32 + lsb;
-    (bits.wrapping_add(rounding_bias) >> 16) as u16
-}
-
-/// Converts IEEE-754 `float16` bits to `f32`.
-#[inline]
-pub fn f16_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits & 0x8000) << 16;
-    let exp = u32::from((bits >> 10) & 0x1f);
-    let mant = u32::from(bits & 0x03ff);
-
-    if exp == 0 {
-        if mant == 0 {
-            return f32::from_bits(sign);
-        }
-        // Subnormal half-precision value.
-        let mut m = mant;
-        let mut e: i32 = -14;
-        while (m & 0x0400) == 0 {
-            m <<= 1;
-            e -= 1;
-        }
-        m &= 0x03ff;
-        let f32_exp = ((e + 127) as u32) << 23;
-        return f32::from_bits(sign | f32_exp | (m << 13));
-    }
-    if exp == 31 {
-        let f32_mant = if mant == 0 {
-            0
-        } else {
-            (mant << 13) | 0x0040_0000
-        };
-        return f32::from_bits(sign | 0x7f80_0000 | f32_mant);
-    }
-    let f32_exp = (exp + (127 - 15)) << 23;
-    f32::from_bits(sign | f32_exp | (mant << 13))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,20 +265,5 @@ mod tests {
         let s1 = sample_from_logits(&logits, 0.8, 123, 5).unwrap();
         let s2 = sample_from_logits(&logits, 0.8, 123, 5).unwrap();
         assert_eq!(s1, s2);
-    }
-
-    #[test]
-    fn bf16_and_f16_conversions_handle_special_values() {
-        for v in [0.0f32, -0.0, 1.0, -3.5, 65504.0, 1e-4] {
-            let b = f32_to_bf16(v);
-            let round = bf16_to_f32(b);
-            assert!((round - v).abs() <= v.abs() * 0.01 + 1e-6);
-        }
-        assert!(bf16_to_f32(f32_to_bf16(f32::NAN)).is_nan());
-        assert_eq!(f16_to_f32(0x3c00), 1.0);
-        assert_eq!(f16_to_f32(0xc000), -2.0);
-        assert_eq!(f16_to_f32(0x0000), 0.0);
-        assert!(f16_to_f32(0x7e00).is_nan());
-        assert!(f16_to_f32(0x7c00).is_infinite());
     }
 }

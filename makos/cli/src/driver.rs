@@ -9,19 +9,18 @@ mod vericache;
 
 use std::collections::BTreeMap;
 
-use makos_contract::{GraphRoleBindings, StepBatch, StepDispatch, StepInputs};
+pub use makos_contract::pack_page_tables;
+use makos_contract::{GraphRoleBindings, StepBatch, StepDispatch, StepInputs, sample_from_logits};
 use makos_cuda::{
     BufferHandle, CudaContext, CudaError, Engine, EngineConfig, ProgramHandle, RankAssignment,
     ResidentCacheConfig, SafetensorsDir, StatePoolCapacity, VarHandle,
 };
 use makos_pool::{Lease, Pool, VeriCache};
 use makos_step::{
-    BufferKind, DType, OutputRole, ProgramKind, ScalarExpr, VerifiedStepGraph, verify,
+    BufferKind, DType, OutputRole, ProgramKind, ScalarExpr, VerifiedStepGraph, bf16_to_f32,
+    f16_to_f32, verify,
 };
-use makos_verify::{
-    RecordSampling, VerifyError, bf16_to_f32, f16_to_f32, log_softmax_top_k, sample_from_logits,
-    sha256_hex_bytes,
-};
+use makos_verify::{RecordSampling, VerifyError, log_softmax_top_k, sha256_hex_bytes};
 
 use crate::ModelRuntimeBundle;
 
@@ -683,18 +682,6 @@ impl<'a> GpuModelRunner<'a> {
         }
         Ok(rows)
     }
-}
-
-/// Packs per-sequence page tables into a contiguous `[seqs, max_pages_per_seq]` buffer.
-#[must_use]
-pub fn pack_page_tables(tables: &[&[u32]], max_pages_per_seq: usize) -> Vec<u32> {
-    let mut flat = vec![0u32; tables.len() * max_pages_per_seq];
-    for (seq_idx, pt) in tables.iter().enumerate() {
-        let count = pt.len().min(max_pages_per_seq);
-        flat[seq_idx * max_pages_per_seq..seq_idx * max_pages_per_seq + count]
-            .copy_from_slice(&pt[..count]);
-    }
-    flat
 }
 
 /// Decodes little-endian `F32`, `BF16`, or `F16` bytes into a reusable `Vec<f32>`.

@@ -17,7 +17,7 @@ use makos_pool::StateSpec;
 use makos_step::StepGraph;
 
 pub use config::ToyModelConfig;
-pub use makos_cli::pack_page_tables;
+pub use makos_contract::pack_page_tables;
 pub use oracle::ToyOracle;
 pub use state::{KV_STATE_NAME, REC_STATE_NAME, toy_state_specs};
 pub use steps::{

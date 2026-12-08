@@ -5,19 +5,27 @@
 //! single-pass exhaustive static verifier (`VerifiedStepGraph`), and
 //! structured kernel `Candidate` splicing.
 
+pub mod artifact;
 pub mod builder;
 pub mod candidate;
+pub mod dtype_conv;
 pub mod ir;
 pub mod manifest;
 pub mod profile;
 pub mod verify;
 pub mod weights;
 
+pub use artifact::{
+    check_device_sm_compatibility, check_sass_text_for_peer_multicast, decode_sha256_hex,
+    extract_device_images, extract_nv_fatbin_images, load_verified_artifact_bytes,
+    scan_peer_sass_forbidden, verify_artifact_sha256,
+};
 pub use builder::{CallBuilder, ProgramBuilder, StepBuilder};
 pub use candidate::{
     Candidate, CandidateProvenance, CandidateTarget, ProvenanceKind, splice_and_verify,
     splice_candidate, tile_and_verify, tile_op_when,
 };
+pub use dtype_conv::{bf16_to_f32, f16_to_f32, f32_to_bf16};
 pub use ir::{
     BatchRole, BufferDecl, BufferKind, CallArg, CallDecl, DType, Diagnostic, ErrorCategory,
     ExternOp, InputRole, LaunchArg, LaunchDecl, LaunchTarget, ModuleDecl, ModuleKind, OpDecl,

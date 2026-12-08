@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use makos_step::ErrorCategory;
+use makos_step::{Diagnostic, ErrorCategory};
 use serde::{Deserialize, Serialize};
 
 /// Monotonic unique request identifier assigned by the frontend or driver.
@@ -392,3 +392,48 @@ impl fmt::Display for FatalEngineError {
 }
 
 impl std::error::Error for FatalEngineError {}
+
+/// Role of one message in a model-agnostic structured conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatRole {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+impl ChatRole {
+    /// Canonical lowercase role label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ChatRole::System => "system",
+            ChatRole::User => "user",
+            ChatRole::Assistant => "assistant",
+            ChatRole::Tool => "tool",
+        }
+    }
+}
+
+/// Single conversation message shared across chat rendering, CLI tooling, and corpora.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: ChatRole,
+    pub content: String,
+}
+
+/// Sink receiving per-step scheduled sequence shapes `(step, q_lens, seq_lens)` for offline
+/// trace recording without coupling online runtimes or servers to Parquet/Arrow crates.
+pub trait StepTraceSink: Send {
+    /// Records one scheduled batch's logical step and per-sequence `(query_len, seq_len)` vectors.
+    fn record_step(
+        &mut self,
+        step: u64,
+        q_lens: &[u32],
+        seq_lens: &[u32],
+    ) -> Result<(), Diagnostic>;
+
+    /// Flushes any buffered trace rows and finalizes the underlying sink (idempotent).
+    fn finish(&mut self) -> Result<(), Diagnostic>;
+}

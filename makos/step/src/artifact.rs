@@ -6,10 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub use makos_step::sha256_hex;
-use makos_step::{ModuleDecl, ModuleKind, target_sm_compatible_with_device};
-
-use crate::error::CudaError;
+use crate::ir::{Diagnostic, ModuleDecl, ModuleKind};
+use crate::verify::target_sm_compatible_with_device;
+pub use crate::weights::sha256_hex;
 
 static SASS_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -21,9 +20,9 @@ const ELFDATA2LSB: u8 = 1;
 const SHN_XINDEX: u16 = 0xffff;
 
 /// Decodes a validated 64-character lowercase hex SHA-256 string into 32 raw bytes.
-pub fn decode_sha256_hex(hex: &str, subject: &str) -> Result<[u8; 32], CudaError> {
+pub fn decode_sha256_hex(hex: &str, subject: &str) -> Result<[u8; 32], Diagnostic> {
     if hex.len() != 64 {
-        return Err(CudaError::kernel_artifact(
+        return Err(Diagnostic::kernel_artifact(
             subject,
             "64 lowercase hex characters",
             hex,
@@ -34,7 +33,7 @@ pub fn decode_sha256_hex(hex: &str, subject: &str) -> Result<[u8; 32], CudaError
     let bytes = hex.as_bytes();
     for (idx, slot) in out.iter_mut().enumerate() {
         let hi = hex_nibble(bytes[idx * 2]).ok_or_else(|| {
-            CudaError::kernel_artifact(
+            Diagnostic::kernel_artifact(
                 subject,
                 "lowercase hex SHA-256 digest",
                 hex,
@@ -42,7 +41,7 @@ pub fn decode_sha256_hex(hex: &str, subject: &str) -> Result<[u8; 32], CudaError
             )
         })?;
         let lo = hex_nibble(bytes[idx * 2 + 1]).ok_or_else(|| {
-            CudaError::kernel_artifact(
+            Diagnostic::kernel_artifact(
                 subject,
                 "lowercase hex SHA-256 digest",
                 hex,
@@ -68,9 +67,9 @@ pub fn check_device_sm_compatibility(
     target_sm: &str,
     device_major: u32,
     device_minor: u32,
-) -> Result<(), CudaError> {
+) -> Result<(), Diagnostic> {
     if !target_sm_compatible_with_device(target_sm, device_major, device_minor) {
-        return Err(CudaError::kernel_artifact(
+        return Err(Diagnostic::kernel_artifact(
             format!("modules.{module_name}.target_sm"),
             format!("target_sm compatible with active GPU sm_{device_major}{device_minor}"),
             target_sm,
@@ -87,10 +86,10 @@ pub fn load_verified_artifact_bytes(
     module_name: &str,
     decl: &ModuleDecl,
     roots: &[PathBuf],
-) -> Result<(PathBuf, Vec<u8>), CudaError> {
+) -> Result<(PathBuf, Vec<u8>), Diagnostic> {
     let resolved = resolve_artifact_path(module_name, decl, roots)?;
     let bytes = fs::read(&resolved).map_err(|err| {
-        CudaError::kernel_artifact(
+        Diagnostic::kernel_artifact(
             format!("modules.{module_name}"),
             format!("readable artifact at `{}`", resolved.display()),
             err.to_string(),
@@ -106,10 +105,10 @@ pub fn verify_artifact_sha256(
     module_name: &str,
     decl: &ModuleDecl,
     bytes: &[u8],
-) -> Result<(), CudaError> {
+) -> Result<(), Diagnostic> {
     let actual = sha256_hex(bytes);
     if actual != decl.sha256 {
-        return Err(CudaError::kernel_artifact(
+        return Err(Diagnostic::kernel_artifact(
             format!("modules.{module_name}.sha256"),
             &decl.sha256,
             actual,
@@ -126,7 +125,7 @@ fn resolve_artifact_path(
     module_name: &str,
     decl: &ModuleDecl,
     roots: &[PathBuf],
-) -> Result<PathBuf, CudaError> {
+) -> Result<PathBuf, Diagnostic> {
     let mut tried = Vec::new();
 
     // 1. Always prefer content-addressed `blobs/<sha256>` across all configured roots before
@@ -159,7 +158,7 @@ fn resolve_artifact_path(
         tried.push(decl.source.clone());
     }
 
-    Err(CudaError::kernel_artifact(
+    Err(Diagnostic::kernel_artifact(
         format!("modules.{module_name}"),
         format!(
             "existing file for `{}` (sha256 {})",
@@ -180,11 +179,11 @@ pub fn extract_device_images(
     module_name: &str,
     decl: &ModuleDecl,
     bytes: &[u8],
-) -> Result<Vec<Vec<u8>>, CudaError> {
+) -> Result<Vec<Vec<u8>>, Diagnostic> {
     match decl.kind {
         ModuleKind::Cubin => {
             if bytes.len() < 4 || &bytes[..4] != ELF_MAGIC {
-                return Err(CudaError::kernel_artifact(
+                return Err(Diagnostic::kernel_artifact(
                     format!("modules.{module_name}"),
                     "valid ELF .cubin binary starting with 0x7fELF",
                     format!("{} bytes without ELF header", bytes.len()),
@@ -203,10 +202,10 @@ pub fn extract_nv_fatbin_images(
     module_name: &str,
     source: &str,
     elf: &[u8],
-) -> Result<Vec<Vec<u8>>, CudaError> {
+) -> Result<Vec<Vec<u8>>, Diagnostic> {
     let subject = format!("modules.{module_name}({source})");
     if elf.len() < 64 || &elf[..4] != ELF_MAGIC {
-        return Err(CudaError::kernel_artifact(
+        return Err(Diagnostic::kernel_artifact(
             subject,
             "64-bit little-endian ELF shared object",
             format!("{} bytes without ELF header", elf.len()),
@@ -214,7 +213,7 @@ pub fn extract_nv_fatbin_images(
         ));
     }
     if elf[4] != ELFCLASS64 || elf[5] != ELFDATA2LSB {
-        return Err(CudaError::kernel_artifact(
+        return Err(Diagnostic::kernel_artifact(
             subject,
             "ELFCLASS64 (2) + ELFDATA2LSB (1)",
             format!("class={}, data={}", elf[4], elf[5]),
@@ -228,7 +227,7 @@ pub fn extract_nv_fatbin_images(
     let raw_shstrndx = read_u16_le(elf, 62, &subject)?;
 
     if e_shoff == 0 || e_shentsize < 64 {
-        return Err(CudaError::kernel_artifact(
+        return Err(Diagnostic::kernel_artifact(
             subject,
             "non-zero ELF64 section header table with entry size >= 64",
             format!("e_shoff={e_shoff}, e_shentsize={e_shentsize}"),
@@ -239,7 +238,7 @@ pub fn extract_nv_fatbin_images(
     let shnum = if raw_shnum == 0 {
         let off = checked_add_off(e_shoff, 32, &subject, "e_shoff + 32 overflow")?;
         usize::try_from(read_u64_le(elf, off, &subject)?).map_err(|_| {
-            CudaError::kernel_artifact(
+            Diagnostic::kernel_artifact(
                 &subject,
                 "shnum fitting in usize",
                 "overflow",
@@ -257,7 +256,7 @@ pub fn extract_nv_fatbin_images(
     };
 
     if shnum == 0 || shstrndx >= shnum {
-        return Err(CudaError::kernel_artifact(
+        return Err(Diagnostic::kernel_artifact(
             subject,
             "valid ELF section count and .shstrtab index",
             format!("shnum={shnum}, shstrndx={shstrndx}"),
@@ -267,7 +266,7 @@ pub fn extract_nv_fatbin_images(
 
     let shstr_off = e_shoff
         .checked_add(shstrndx.checked_mul(e_shentsize).ok_or_else(|| {
-            CudaError::kernel_artifact(
+            Diagnostic::kernel_artifact(
                 &subject,
                 "valid offset",
                 "overflow",
@@ -275,7 +274,7 @@ pub fn extract_nv_fatbin_images(
             )
         })?)
         .ok_or_else(|| {
-            CudaError::kernel_artifact(
+            Diagnostic::kernel_artifact(
                 &subject,
                 "valid offset",
                 "overflow",
@@ -288,7 +287,7 @@ pub fn extract_nv_fatbin_images(
         &subject,
     )?)
     .map_err(|_| {
-        CudaError::kernel_artifact(
+        Diagnostic::kernel_artifact(
             &subject,
             "strtab offset fitting in usize",
             "overflow",
@@ -301,7 +300,7 @@ pub fn extract_nv_fatbin_images(
         &subject,
     )?)
     .map_err(|_| {
-        CudaError::kernel_artifact(
+        Diagnostic::kernel_artifact(
             &subject,
             "strtab size fitting in usize",
             "overflow",
@@ -309,7 +308,7 @@ pub fn extract_nv_fatbin_images(
         )
     })?;
     let strtab_end = strtab_file_off.checked_add(strtab_size).ok_or_else(|| {
-        CudaError::kernel_artifact(
+        Diagnostic::kernel_artifact(
             &subject,
             "in-bounds .shstrtab",
             "overflow",
@@ -317,7 +316,7 @@ pub fn extract_nv_fatbin_images(
         )
     })?;
     let strtab = elf.get(strtab_file_off..strtab_end).ok_or_else(|| {
-        CudaError::kernel_artifact(
+        Diagnostic::kernel_artifact(
             &subject,
             format!("file size >= {strtab_end}"),
             format!("{} bytes", elf.len()),
@@ -329,7 +328,7 @@ pub fn extract_nv_fatbin_images(
     for idx in 0..shnum {
         let sh_off = e_shoff
             .checked_add(idx.checked_mul(e_shentsize).ok_or_else(|| {
-                CudaError::kernel_artifact(
+                Diagnostic::kernel_artifact(
                     &subject,
                     "valid section offset",
                     "overflow",
@@ -337,7 +336,7 @@ pub fn extract_nv_fatbin_images(
                 )
             })?)
             .ok_or_else(|| {
-                CudaError::kernel_artifact(
+                Diagnostic::kernel_artifact(
                     &subject,
                     "valid section offset",
                     "overflow",
@@ -353,7 +352,7 @@ pub fn extract_nv_fatbin_images(
                 &subject,
             )?)
             .map_err(|_| {
-                CudaError::kernel_artifact(
+                Diagnostic::kernel_artifact(
                     &subject,
                     "section offset fitting in usize",
                     "overflow",
@@ -366,7 +365,7 @@ pub fn extract_nv_fatbin_images(
                 &subject,
             )?)
             .map_err(|_| {
-                CudaError::kernel_artifact(
+                Diagnostic::kernel_artifact(
                     &subject,
                     "section size fitting in usize",
                     "overflow",
@@ -374,7 +373,7 @@ pub fn extract_nv_fatbin_images(
                 )
             })?;
             let sec_end = sec_off.checked_add(sec_size).ok_or_else(|| {
-                CudaError::kernel_artifact(
+                Diagnostic::kernel_artifact(
                     &subject,
                     "in-bounds fatbin section",
                     "overflow",
@@ -382,7 +381,7 @@ pub fn extract_nv_fatbin_images(
                 )
             })?;
             let sec_bytes = elf.get(sec_off..sec_end).ok_or_else(|| {
-                CudaError::kernel_artifact(
+                Diagnostic::kernel_artifact(
                     &subject,
                     format!("file size >= {sec_end}"),
                     format!("{} bytes", elf.len()),
@@ -396,7 +395,7 @@ pub fn extract_nv_fatbin_images(
     }
 
     if fatbin_sections.is_empty() {
-        return Err(CudaError::kernel_artifact(
+        return Err(Diagnostic::kernel_artifact(
             subject,
             "ELF section `.nv_fatbin` or `__nv_relfatbin`",
             "none found",
@@ -410,7 +409,7 @@ pub fn extract_nv_fatbin_images(
     }
 
     if images.is_empty() {
-        return Err(CudaError::kernel_artifact(
+        return Err(Diagnostic::kernel_artifact(
             subject,
             "at least one valid 0xba55ed50 fatbin container",
             "0 containers",
@@ -424,7 +423,7 @@ fn split_fatbin_containers(
     subject: &str,
     section: &[u8],
     out: &mut Vec<Vec<u8>>,
-) -> Result<(), CudaError> {
+) -> Result<(), Diagnostic> {
     let mut cursor = 0usize;
     while cursor + 16 <= section.len() {
         let magic = read_u32_le(section, cursor, subject)?;
@@ -434,7 +433,7 @@ fn split_fatbin_containers(
             continue;
         }
         if magic != NV_FATBIN_MAGIC {
-            return Err(CudaError::kernel_artifact(
+            return Err(Diagnostic::kernel_artifact(
                 subject,
                 format!("NVIDIA fatbin magic {NV_FATBIN_MAGIC:#010x}"),
                 format!("{magic:#010x} at section offset {cursor}"),
@@ -452,7 +451,7 @@ fn split_fatbin_containers(
             subject,
         )?;
         let payload_size = usize::try_from(payload_size_u64).map_err(|_| {
-            CudaError::kernel_artifact(
+            Diagnostic::kernel_artifact(
                 subject,
                 "fatbin payload_size fitting in usize",
                 payload_size_u64.to_string(),
@@ -460,7 +459,7 @@ fn split_fatbin_containers(
             )
         })?;
         if header_size < 16 {
-            return Err(CudaError::kernel_artifact(
+            return Err(Diagnostic::kernel_artifact(
                 subject,
                 "fatbin header_size >= 16",
                 header_size.to_string(),
@@ -468,7 +467,7 @@ fn split_fatbin_containers(
             ));
         }
         let total = header_size.checked_add(payload_size).ok_or_else(|| {
-            CudaError::kernel_artifact(
+            Diagnostic::kernel_artifact(
                 subject,
                 "valid fatbin size",
                 "overflow",
@@ -476,7 +475,7 @@ fn split_fatbin_containers(
             )
         })?;
         let end = cursor.checked_add(total).ok_or_else(|| {
-            CudaError::kernel_artifact(
+            Diagnostic::kernel_artifact(
                 subject,
                 "in-bounds fatbin",
                 "overflow",
@@ -484,7 +483,7 @@ fn split_fatbin_containers(
             )
         })?;
         let slice = section.get(cursor..end).ok_or_else(|| {
-            CudaError::kernel_artifact(
+            Diagnostic::kernel_artifact(
                 subject,
                 format!("fatbin end <= section len {}", section.len()),
                 end.to_string(),
@@ -494,7 +493,7 @@ fn split_fatbin_containers(
         out.push(slice.to_vec());
         // Fatbin records are 8-byte aligned when linked across object files.
         cursor = end.checked_next_multiple_of(8).ok_or_else(|| {
-            CudaError::kernel_artifact(
+            Diagnostic::kernel_artifact(
                 subject,
                 "8-byte aligned fatbin cursor",
                 "overflow",
@@ -511,13 +510,13 @@ pub fn scan_peer_sass_forbidden(
     module_name: &str,
     entry: &str,
     image_bytes: &[u8],
-) -> Result<(), CudaError> {
+) -> Result<(), Diagnostic> {
     let pid = std::process::id();
     let seq = SASS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let hash_prefix = &sha256_hex(image_bytes)[..16];
     let tmp_path = std::env::temp_dir().join(format!("makos-sass-{pid}-{seq}-{hash_prefix}.bin"));
     fs::write(&tmp_path, image_bytes).map_err(|err| {
-        CudaError::kernel_artifact(
+        Diagnostic::kernel_artifact(
             format!("modules.{module_name}::{entry}"),
             "writable temporary file for SASS scan",
             err.to_string(),
@@ -532,7 +531,7 @@ pub fn scan_peer_sass_forbidden(
     let _ = fs::remove_file(&tmp_path);
 
     let output = output.map_err(|err| {
-        CudaError::kernel_artifact(
+        Diagnostic::kernel_artifact(
             format!("modules.{module_name}::{entry}"),
             "available `cuobjdump` tool for peer kernel SASS verification",
             err.to_string(),
@@ -542,7 +541,7 @@ pub fn scan_peer_sass_forbidden(
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(CudaError::kernel_artifact(
+        return Err(Diagnostic::kernel_artifact(
             format!("modules.{module_name}::{entry}"),
             "cuobjdump exit status 0",
             format!("status {:?}: {}", output.status.code(), stderr.trim()),
@@ -568,10 +567,10 @@ pub fn check_sass_text_for_peer_multicast(
     module_name: &str,
     entry: &str,
     sass: &str,
-) -> Result<(), CudaError> {
+) -> Result<(), Diagnostic> {
     let subject = format!("modules.{module_name}::{entry}");
     if sass.trim().is_empty() {
-        return Err(CudaError::kernel_artifact(
+        return Err(Diagnostic::kernel_artifact(
             subject,
             "non-empty disassembled SASS for peer-accessing kernel",
             "empty cuobjdump -sass output",
@@ -602,7 +601,7 @@ pub fn check_sass_text_for_peer_multicast(
 
     if sections.is_empty() {
         if headerless_insts.is_empty() {
-            return Err(CudaError::kernel_artifact(
+            return Err(Diagnostic::kernel_artifact(
                 subject,
                 "at least one decoded SASS instruction",
                 "0 SASS instructions (metadata / PTX-only output)",
@@ -611,7 +610,7 @@ pub fn check_sass_text_for_peer_multicast(
         }
         for (raw_line, opcode) in &headerless_insts {
             if is_forbidden_peer_opcode(opcode) {
-                return Err(CudaError::kernel_artifact(
+                return Err(Diagnostic::kernel_artifact(
                     subject,
                     "no peer multicast TMA/bulk or multimem (LDGMC/STGMC/REDGMC/ATOMGMC) SASS instructions",
                     (*raw_line).to_owned(),
@@ -634,7 +633,7 @@ pub fn check_sass_text_for_peer_multicast(
         target_inst_count += insts.len();
         for (raw_line, opcode) in insts {
             if is_forbidden_peer_opcode(opcode) {
-                return Err(CudaError::kernel_artifact(
+                return Err(Diagnostic::kernel_artifact(
                     subject,
                     "no peer multicast TMA/bulk or multimem (LDGMC/STGMC/REDGMC/ATOMGMC) SASS instructions",
                     (*raw_line).to_owned(),
@@ -648,7 +647,7 @@ pub fn check_sass_text_for_peer_multicast(
     }
 
     if !found_target {
-        return Err(CudaError::kernel_artifact(
+        return Err(Diagnostic::kernel_artifact(
             subject,
             format!("`Function : {entry}` section in cuobjdump -sass output"),
             "entry function missing from SASS disassembly",
@@ -656,7 +655,7 @@ pub fn check_sass_text_for_peer_multicast(
         ));
     }
     if target_inst_count == 0 {
-        return Err(CudaError::kernel_artifact(
+        return Err(Diagnostic::kernel_artifact(
             subject,
             "at least one decoded SASS instruction inside target kernel",
             "0 SASS instructions",
@@ -673,7 +672,7 @@ pub fn check_sass_text_for_peer_multicast(
             }
             for (raw_line, opcode) in insts {
                 if is_forbidden_peer_opcode(opcode) {
-                    return Err(CudaError::kernel_artifact(
+                    return Err(Diagnostic::kernel_artifact(
                         format!("{subject} -> {fn_name}"),
                         "no forbidden multicast/multimem SASS in callees reachable from peer kernel",
                         (*raw_line).to_owned(),
@@ -746,15 +745,15 @@ fn checked_add_off(
     delta: usize,
     subject: &str,
     msg: &str,
-) -> Result<usize, CudaError> {
+) -> Result<usize, Diagnostic> {
     base.checked_add(delta)
-        .ok_or_else(|| CudaError::kernel_artifact(subject, "in-bounds offset", "overflow", msg))
+        .ok_or_else(|| Diagnostic::kernel_artifact(subject, "in-bounds offset", "overflow", msg))
 }
 
-fn read_u16_le(bytes: &[u8], off: usize, subject: &str) -> Result<u16, CudaError> {
+fn read_u16_le(bytes: &[u8], off: usize, subject: &str) -> Result<u16, Diagnostic> {
     let end = checked_add_off(off, 2, subject, "u16 offset overflow")?;
     let slice = bytes.get(off..end).ok_or_else(|| {
-        CudaError::kernel_artifact(
+        Diagnostic::kernel_artifact(
             subject,
             format!("at least {end} bytes"),
             format!("{} bytes", bytes.len()),
@@ -764,10 +763,10 @@ fn read_u16_le(bytes: &[u8], off: usize, subject: &str) -> Result<u16, CudaError
     Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
-fn read_u32_le(bytes: &[u8], off: usize, subject: &str) -> Result<u32, CudaError> {
+fn read_u32_le(bytes: &[u8], off: usize, subject: &str) -> Result<u32, Diagnostic> {
     let end = checked_add_off(off, 4, subject, "u32 offset overflow")?;
     let slice = bytes.get(off..end).ok_or_else(|| {
-        CudaError::kernel_artifact(
+        Diagnostic::kernel_artifact(
             subject,
             format!("at least {end} bytes"),
             format!("{} bytes", bytes.len()),
@@ -777,10 +776,10 @@ fn read_u32_le(bytes: &[u8], off: usize, subject: &str) -> Result<u32, CudaError
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-fn read_u64_le(bytes: &[u8], off: usize, subject: &str) -> Result<u64, CudaError> {
+fn read_u64_le(bytes: &[u8], off: usize, subject: &str) -> Result<u64, Diagnostic> {
     let end = checked_add_off(off, 8, subject, "u64 offset overflow")?;
     let slice = bytes.get(off..end).ok_or_else(|| {
-        CudaError::kernel_artifact(
+        Diagnostic::kernel_artifact(
             subject,
             format!("at least {end} bytes"),
             format!("{} bytes", bytes.len()),
@@ -800,7 +799,7 @@ fn read_cstr(table: &[u8], start: usize) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use makos_step::ErrorCategory;
+    use crate::ir::ErrorCategory;
 
     use super::*;
 

@@ -57,34 +57,7 @@ impl CorpusTier {
     }
 }
 
-/// Role of one message in a model-agnostic structured conversation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ChatRole {
-    System,
-    User,
-    Assistant,
-    Tool,
-}
-
-impl ChatRole {
-    /// Canonical lowercase role label.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            ChatRole::System => "system",
-            ChatRole::User => "user",
-            ChatRole::Assistant => "assistant",
-            ChatRole::Tool => "tool",
-        }
-    }
-}
-
-/// Single conversation message.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChatMessage {
-    pub role: ChatRole,
-    pub content: String,
-}
+pub use makos_contract::{ChatMessage, ChatRole};
 
 /// Single conversation item inside a verification corpus.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

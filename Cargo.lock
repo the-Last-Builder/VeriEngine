@@ -1648,6 +1648,7 @@ version = "0.1.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
+ "makos-contract",
  "makos-step",
  "parquet",
  "serde",

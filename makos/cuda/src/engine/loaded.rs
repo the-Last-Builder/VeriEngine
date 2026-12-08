@@ -23,16 +23,16 @@ use super::compiled::{
     SendCuFunction, resolve_base_ptr,
 };
 use super::cublaslt::{CublasLtState, GemmCacheKey};
-use crate::artifact::{
-    check_device_sm_compatibility, decode_sha256_hex, extract_device_images,
-    load_verified_artifact_bytes, scan_peer_sass_forbidden,
-};
 use crate::error::CudaError;
 use crate::memory::{CudaEvent, CudaStream, DeviceBuffer};
 use crate::resident::{ResidentResources, program_reads_weight};
 use crate::sys::{
     CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, CUfunction, CUlaunchAttribute, CUlaunchConfig,
     CUmodule, CudaContext,
+};
+use makos_step::artifact::{
+    check_device_sm_compatibility, decode_sha256_hex, extract_device_images,
+    load_verified_artifact_bytes, scan_peer_sass_forbidden,
 };
 
 /// Default static shared-memory threshold requiring opt-in `cuFuncSetAttribute`.

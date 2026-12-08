@@ -13,6 +13,9 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
 
+use makos_contract::StepTraceSink;
+use makos_step::Diagnostic;
+
 use crate::error::VerifyError;
 
 const DEFAULT_FLUSH_ROWS: usize = 4096;
@@ -168,6 +171,10 @@ impl StepTraceWriter {
 
     /// Flushes remaining rows, writes the Parquet footer, and returns total recorded rows.
     pub fn finish(mut self) -> Result<u64, VerifyError> {
+        self.finish_in_place()
+    }
+
+    fn finish_in_place(&mut self) -> Result<u64, VerifyError> {
         self.flush()?;
         if let Some(writer) = self.writer.take() {
             writer.close().map_err(|err| {
@@ -180,6 +187,21 @@ impl StepTraceWriter {
             })?;
         }
         Ok(self.written_rows)
+    }
+}
+
+impl StepTraceSink for StepTraceWriter {
+    fn record_step(
+        &mut self,
+        step: u64,
+        q_lens: &[u32],
+        seq_lens: &[u32],
+    ) -> Result<(), Diagnostic> {
+        StepTraceWriter::record_step(self, step, q_lens, seq_lens)
+    }
+
+    fn finish(&mut self) -> Result<(), Diagnostic> {
+        self.finish_in_place().map(|_| ())
     }
 }
 
@@ -382,5 +404,22 @@ mod tests {
         let drop_rows = read_step_trace_parquet(&drop_path).expect("read dropped");
         assert_eq!(drop_rows.len(), 1);
         assert_eq!(drop_rows[0].step, 7);
+
+        // Verify StepTraceSink trait object path records and finalizes cleanly.
+        let sink_path = dir.join("sink_trace.parquet");
+        let mut sink: Box<dyn StepTraceSink> =
+            Box::new(StepTraceWriter::create_with_flush_rows(&sink_path, 4).expect("create"));
+        sink.record_step(11, &[8, 1], &[8, 32]).expect("sink step");
+        sink.finish().expect("sink finish");
+        sink.finish().expect("sink finish is idempotent");
+        let sink_rows = read_step_trace_parquet(&sink_path).expect("read sink");
+        assert_eq!(
+            sink_rows,
+            vec![StepTraceRow {
+                step: 11,
+                q_lens: vec![8, 1],
+                seq_lens: vec![8, 32],
+            }]
+        );
     }
 }

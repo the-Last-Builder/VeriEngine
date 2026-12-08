@@ -197,6 +197,19 @@ pub fn state_specs_from_graph(graph: &StepGraph) -> Vec<StateSpec> {
         .collect()
 }
 
+/// Packs per-sequence page tables into a contiguous `[seqs, max_pages_per_seq]` buffer,
+/// zero-padding shorter tables and truncating tables exceeding `max_pages_per_seq`.
+#[must_use]
+pub fn pack_page_tables(tables: &[&[u32]], max_pages_per_seq: usize) -> Vec<u32> {
+    let mut flat = vec![0u32; tables.len() * max_pages_per_seq];
+    for (seq_idx, pt) in tables.iter().enumerate() {
+        let count = pt.len().min(max_pages_per_seq);
+        flat[seq_idx * max_pages_per_seq..seq_idx * max_pages_per_seq + count]
+            .copy_from_slice(&pt[..count]);
+    }
+    flat
+}
+
 /// Core pure-CPU contract implemented by every standalone model package.
 pub trait ModelPackage: Send + Sync {
     /// Stable model package identifier (typically `env!("CARGO_PKG_NAME")`) used to bind
@@ -485,5 +498,14 @@ mod tests {
         inputs.set_u32_slice("in_a", &[7, 9]);
         assert_eq!(inputs.vars["n_tok"], 2);
         assert_eq!(inputs.buffers["in_a"].len(), 8);
+    }
+
+    #[test]
+    fn pack_page_tables_pads_and_truncates_deterministically() {
+        let t0 = [5u32, 9];
+        let t1 = [1u32, 2, 3, 4];
+        assert_eq!(pack_page_tables(&[&t0, &t1], 3), vec![5, 9, 0, 1, 2, 3]);
+        assert!(pack_page_tables(&[], 4).is_empty());
+        assert!(pack_page_tables(&[&t0], 0).is_empty());
     }
 }

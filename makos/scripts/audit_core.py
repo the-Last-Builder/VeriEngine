@@ -150,8 +150,8 @@ TIER_POLICIES: dict[str, TierPolicy] = {
     ),
     "pure-cpu-verify": TierPolicy(
         name="pure-cpu-verify",
-        allowed_core_deps=frozenset({"makos-step"}),
-        allowed_core_dev_deps=frozenset({"makos-step"}),
+        allowed_core_deps=frozenset({"makos-step", "makos-contract"}),
+        allowed_core_dev_deps=frozenset({"makos-step", "makos-contract"}),
         allow_vericache_cuda_feature=False,
         forbidden_direct_deps=VERICACHE_INTERNAL_CRATES | CUDA_SYS_CRATES | {"makos-cuda"},
         forbidden_transitive_deps=CUDA_SYS_CRATES | {"makos-cuda"},

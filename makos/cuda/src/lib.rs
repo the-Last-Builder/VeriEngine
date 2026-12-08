@@ -6,7 +6,6 @@
 //! dynamically via runtime `dlopen` with zero build-time CUDA linking, allowing CPU-only hosts
 //! to compile the full workspace and execute pure-CPU unit tests cleanly.
 
-pub mod artifact;
 pub mod engine;
 pub mod error;
 pub mod memory;
@@ -14,13 +13,13 @@ pub mod resident;
 pub(crate) mod sys;
 pub mod tensors;
 
-pub use artifact::{
-    check_device_sm_compatibility, check_sass_text_for_peer_multicast, decode_sha256_hex,
+pub use engine::{BufferHandle, Engine, EngineConfig, PendingStep, ProgramHandle, VarHandle};
+pub use error::{CudaError, pool_error};
+pub use makos_step::artifact::{
+    self, check_device_sm_compatibility, check_sass_text_for_peer_multicast, decode_sha256_hex,
     extract_device_images, extract_nv_fatbin_images, load_verified_artifact_bytes,
     scan_peer_sass_forbidden, sha256_hex, verify_artifact_sha256,
 };
-pub use engine::{BufferHandle, Engine, EngineConfig, PendingStep, ProgramHandle, VarHandle};
-pub use error::{CudaError, pool_error};
 pub use memory::{DeviceBuffer, VmmStateLayout, VmmStatePool};
 pub use resident::{
     ResidentCacheConfig, ResidentCacheSession, ResidentResources, ResidentWeight, StatePoolCapacity,

@@ -570,15 +570,9 @@ impl Scheduler for GpuScheduler<'_, '_, '_> {
                 continue;
             }
 
-            let next_tok = sample_from_logits_with_params(
-                logits,
-                seq.req.sampling.temperature,
-                seq.req.sampling.top_p,
-                seq.req.sampling.top_k,
-                seq.req.sampling.seed,
-                seq.generated as u64,
-            )
-            .map_err(|err| FatalEngineError::new(err.category, err.to_string()))?;
+            let next_tok =
+                sample_from_logits_with_params(logits, &seq.req.sampling, seq.generated as u64)
+                    .map_err(|err| FatalEngineError::new(err.category, err.to_string()))?;
 
             ledger
                 .emit_token(

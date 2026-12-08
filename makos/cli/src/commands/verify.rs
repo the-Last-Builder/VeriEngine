@@ -6,12 +6,11 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use makos_contract::{GraphRoleBindings, ModelPackage, state_spec_to_kind};
-use makos_cuda::load_verified_artifact_bytes;
 use makos_pool::{PoolConfig, StateSpec, recommended_frame_size};
 use makos_step::{
     Candidate, Diagnostic, ErrorCategory, ProgramKind, ResolvedGraphSource, ResolvedProfile,
-    StateKind, StepGraph, VerifiedStepGraph, resolve_profile, sha256_hex, splice_and_verify,
-    verify,
+    StateKind, StepGraph, VerifiedStepGraph, load_verified_artifact_bytes, resolve_profile,
+    sha256_hex, splice_and_verify, verify,
 };
 use makos_verify::{CommandReport, FactLine, Verdict, VerifyError};
 
@@ -255,16 +254,9 @@ pub(super) fn exec_verify(
         if args.check_artifacts {
             let mut art_failed = 0usize;
             for (mod_name, decl) in &verified.graph().modules {
-                if let Err(cuda_err) = load_verified_artifact_bytes(mod_name, decl, artifact_roots)
-                {
+                if let Err(diag) = load_verified_artifact_bytes(mod_name, decl, artifact_roots) {
                     art_failed += 1;
-                    diagnostics.push(Diagnostic::new(
-                        cuda_err.category,
-                        cuda_err.subject,
-                        cuda_err.expected,
-                        cuda_err.actual,
-                        cuda_err.message,
-                    ));
+                    diagnostics.push(diag);
                 }
             }
             let mut fact = FactLine::new("artifacts", Some(art_t0.elapsed().as_millis() as u64))
