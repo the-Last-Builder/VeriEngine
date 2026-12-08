@@ -159,100 +159,122 @@ impl<'s, 'b, 'r> GpuScheduler<'s, 'b, 'r> {
         max_len: usize,
         cache_eligible: bool,
     ) -> Result<(Lease, usize), PoolError> {
+        const MAX_ADMIT_RETRIES: usize = 3;
+
         if cache_eligible && self.primary_tpp.is_some() {
-            ensure_nvme_staging_slot(self.session, PAGED_ARENA).map_err(|err| {
-                PoolError::CacheBridge {
-                    detail: err.to_string(),
-                }
-            })?;
-            if self.has_per_seq {
-                ensure_nvme_staging_slot(self.session, PER_SEQ_ARENA).map_err(|err| {
+            // Keep at least 1 trailing prompt token un-hydrated so next-token logits at
+            // `prompt.len() - 1` are always produced by a real forward step.
+            let max_hydrate_tokens = req.prompt_tokens.len().saturating_sub(1);
+            let mut hyd_opt = None;
+            let mut last_busy: Option<PoolError> = None;
+            for attempt in 0..MAX_ADMIT_RETRIES {
+                ensure_nvme_staging_slot(self.session, PAGED_ARENA).map_err(|err| {
                     PoolError::CacheBridge {
                         detail: err.to_string(),
                     }
                 })?;
-            }
-            // Keep at least 1 trailing prompt token un-hydrated so next-token logits at
-            // `prompt.len() - 1` are always produced by a real forward step.
-            let max_hydrate_tokens = req.prompt_tokens.len().saturating_sub(1);
-            let hyd = match self.pool.hydrate_from_cache(
-                self.session.cache_mut(),
-                None,
-                &req.prompt_tokens,
-                max_hydrate_tokens,
-                max_len,
-                Some(self.compute_stream),
-            ) {
-                Ok(h) => h,
-                Err(PoolError::Denied(Denied::Busy {
-                    needed_pages,
-                    needed_slots,
-                    ..
-                })) => {
-                    prepare_gpu_capacity(self.session, needed_pages, needed_slots).map_err(
-                        |err| PoolError::CacheBridge {
+                if self.has_per_seq {
+                    ensure_nvme_staging_slot(self.session, PER_SEQ_ARENA).map_err(|err| {
+                        PoolError::CacheBridge {
                             detail: err.to_string(),
-                        },
-                    )?;
-                    self.pool.hydrate_from_cache(
-                        self.session.cache_mut(),
-                        None,
-                        &req.prompt_tokens,
-                        max_hydrate_tokens,
-                        max_len,
-                        Some(self.compute_stream),
-                    )?
+                        }
+                    })?;
                 }
-                Err(err) => return Err(err),
-            };
+                match self.pool.hydrate_from_cache(
+                    self.session.cache_mut(),
+                    None,
+                    &req.prompt_tokens,
+                    max_hydrate_tokens,
+                    max_len,
+                    Some(self.compute_stream),
+                ) {
+                    Ok(h) => {
+                        hyd_opt = Some(h);
+                        break;
+                    }
+                    Err(PoolError::Denied(Denied::Busy {
+                        needed_pages,
+                        needed_slots,
+                        ..
+                    })) if attempt + 1 < MAX_ADMIT_RETRIES => {
+                        prepare_gpu_capacity(self.session, needed_pages, needed_slots).map_err(
+                            |err| PoolError::CacheBridge {
+                                detail: err.to_string(),
+                            },
+                        )?;
+                    }
+                    Err(err @ PoolError::Denied(Denied::Busy { .. })) => {
+                        last_busy = Some(err);
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
 
-            let mut lease = hyd.lease;
-            lease.set_in_flight_stream(Some(self.compute_stream));
-            self.side
-                .engine
-                .apply_copy_plan_async(&hyd.copy_plan)
-                .map_err(|err| PoolError::CacheBridge {
-                    detail: err.to_string(),
-                })?;
-            if !hyd.copy_plan.pinned_sources.is_empty() {
-                let copy_sync = self
-                    .session
-                    .record_engine_compute_sync(self.compute_stream)
+            if let Some(hyd) = hyd_opt {
+                let mut lease = hyd.lease;
+                lease.set_in_flight_stream(Some(self.compute_stream));
+                self.side
+                    .engine
+                    .apply_copy_plan_async(&hyd.copy_plan)
                     .map_err(|err| PoolError::CacheBridge {
                         detail: err.to_string(),
                     })?;
-                self.session
-                    .record_copy_plan_reads(&hyd.copy_plan, copy_sync)
-                    .map_err(|err| PoolError::CacheBridge {
-                        detail: err.to_string(),
-                    })?;
+                if !hyd.copy_plan.pinned_sources.is_empty() {
+                    let copy_sync = self
+                        .session
+                        .record_engine_compute_sync(self.compute_stream)
+                        .map_err(|err| PoolError::CacheBridge {
+                            detail: err.to_string(),
+                        })?;
+                    self.session
+                        .record_copy_plan_reads(&hyd.copy_plan, copy_sync)
+                        .map_err(|err| PoolError::CacheBridge {
+                            detail: err.to_string(),
+                        })?;
+                }
+                return Ok((lease, hyd.hydrated_tokens));
             }
-            Ok((lease, hyd.hydrated_tokens))
-        } else {
-            let (lease, plan) = match self.pool.lease(self.session.cache_mut(), max_len) {
-                Ok(pair) => pair,
+            // If other sequences are active, defer rather than discarding prefix reuse; when idle,
+            // fall through to a cold lease so transient cache pressure never rejects a valid prompt.
+            if !self.active.is_empty()
+                && let Some(err) = last_busy
+            {
+                return Err(err);
+            }
+        }
+
+        let mut lease_pair = None;
+        for attempt in 0..MAX_ADMIT_RETRIES {
+            match self.pool.lease(self.session.cache_mut(), max_len) {
+                Ok(pair) => {
+                    lease_pair = Some(pair);
+                    break;
+                }
                 Err(PoolError::Denied(Denied::Busy {
                     needed_pages,
                     needed_slots,
                     ..
-                })) => {
+                })) if attempt + 1 < MAX_ADMIT_RETRIES => {
                     prepare_gpu_capacity(self.session, needed_pages, needed_slots).map_err(
                         |err| PoolError::CacheBridge {
                             detail: err.to_string(),
                         },
                     )?;
-                    self.pool.lease(self.session.cache_mut(), max_len)?
                 }
                 Err(err) => return Err(err),
-            };
-            self.side
-                .engine
-                .apply_copy_plan_async(&plan)
-                .map_err(|err| PoolError::CacheBridge {
-                    detail: err.to_string(),
-                })?;
-            Ok((lease, 0))
+            }
         }
+        let (lease, plan) = lease_pair.ok_or_else(|| PoolError::CacheBridge {
+            detail: "state pool lease retries exhausted".to_owned(),
+        })?;
+        self.side
+            .engine
+            .apply_copy_plan_async(&plan)
+            .map_err(|err| PoolError::CacheBridge {
+                detail: err.to_string(),
+            })?;
+        Ok((lease, 0))
     }
 
     fn try_admit_request(
@@ -341,8 +363,10 @@ impl<'s, 'b, 'r> GpuScheduler<'s, 'b, 'r> {
     }
 
     fn finish_trace(&mut self) {
-        if let Some(mut sink) = self.trace_sink.take() {
-            let _ = sink.finish();
+        if let Some(mut sink) = self.trace_sink.take()
+            && let Err(err) = sink.finish()
+        {
+            eprintln!("[makos] warning: failed to finalize step trace: {err}");
         }
     }
 }
@@ -605,11 +629,33 @@ impl Scheduler for GpuScheduler<'_, '_, '_> {
             let Some(seq) = self.active.get_mut(&id) else {
                 continue;
             };
-            match self.pool.checkpoint(
+            let ckpt_res = match self.pool.checkpoint(
                 self.session.cache_mut(),
                 &mut seq.lease,
                 Some(self.compute_stream),
             ) {
+                Ok(pair) => Ok(pair),
+                Err(PoolError::Denied(Denied::Busy {
+                    needed_pages,
+                    needed_slots,
+                    ..
+                })) => {
+                    if let Err(err) = prepare_gpu_capacity(self.session, needed_pages, needed_slots)
+                    {
+                        Err(PoolError::CacheBridge {
+                            detail: err.to_string(),
+                        })
+                    } else {
+                        self.pool.checkpoint(
+                            self.session.cache_mut(),
+                            &mut seq.lease,
+                            Some(self.compute_stream),
+                        )
+                    }
+                }
+                Err(err) => Err(err),
+            };
+            match ckpt_res {
                 Ok((ckpt, ckpt_plan)) => {
                     self.side
                         .engine

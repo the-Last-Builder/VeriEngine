@@ -799,3 +799,48 @@ fn fenced_abort_drop_rollback_and_per_seq_sealing_lifecycle() {
     assert_eq!(pool.stats(&cache).free_slots, 5);
     cache.shutdown().unwrap();
 }
+
+#[test]
+fn hydrate_with_single_usable_per_seq_slot_falls_back_cleanly_without_busy_deadlock() {
+    let specs = vec![
+        StateSpec::Paged {
+            name: "kv".to_owned(),
+            bytes_per_token: 256,
+            tokens_per_page: 4,
+        },
+        StateSpec::PerSeq {
+            name: "rec".to_owned(),
+            bytes_per_seq: 1024,
+        },
+    ];
+    let frame_size = recommended_frame_size(&specs).unwrap();
+    let per_seq_size = recommended_per_seq_frame_size(&specs).unwrap();
+    let ns = test_namespace(&specs, "single-usable-slot-fallback");
+
+    // total_slots = 2 -> 1 reserved NULL_SLOT_ID + 1 usable slot (cannot hold src + dst at once).
+    let mut cache = open_cpu_cache(frame_size, 8, per_seq_size, 2);
+    let pool = Pool::new(PoolConfig::from_specs(&specs, 8, 2).unwrap(), ns).unwrap();
+
+    // Seed a published KV page + PerSeq snapshot into the single usable slot, then evict the cold
+    // PerSeq slot so the 1 usable slot is free for a new cold sequence.
+    let (mut l1, _) = pool.lease(&mut cache, 8).unwrap();
+    l1.advance_filled_tokens(&[1, 2, 3, 4]).unwrap();
+    let ckpt = pool.retire(&mut cache, l1, 4, None).unwrap();
+    drop(ckpt);
+    let _ = pool.poll(&mut cache).unwrap();
+    let _ = evict_cold(&mut cache, PER_SEQ_ARENA, 2);
+
+    // Hydrating a continuation when usable_slots == 1 must fall back to 0 hydrated tokens and
+    // succeed with a fresh zeroed mutable slot rather than failing on a 2-slot copy requirement.
+    let hyd = pool
+        .hydrate_from_cache(&mut cache, None, &[1, 2, 3, 4, 5], 4, 8, None)
+        .expect("single usable PerSeq slot must fall back cleanly to fresh lease");
+    assert_eq!(hyd.hydrated_tokens, 0);
+    assert!(hyd.copy_plan.slot_copy.is_none());
+    assert_eq!(hyd.copy_plan.zero_slots.len(), 1);
+    drop(hyd);
+    let _ = pool.poll(&mut cache).unwrap();
+    let _ = evict_cold(&mut cache, PAGED_ARENA, 8);
+    let _ = evict_cold(&mut cache, PER_SEQ_ARENA, 2);
+    cache.shutdown().unwrap();
+}

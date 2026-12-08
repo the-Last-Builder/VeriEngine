@@ -1,6 +1,6 @@
 set working-directory := '..'
 
-makos_pkgs := "-p makos-pool -p makos-step -p makos-contract -p makos-cuda -p makos-verify -p makos-cli -p makos-model-package-template"
+makos_pkgs := "-p makos-pool -p makos-step -p makos-contract -p makos-cuda -p makos-runtime -p makos-verify -p makos-cli -p makos-model-package-template"
 
 [private]
 default:

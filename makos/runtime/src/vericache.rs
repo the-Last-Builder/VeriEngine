@@ -123,48 +123,48 @@ impl GpuModelRunner<'_> {
                     ));
                 }
 
-                // Ensure at least one DRAM staging slot when NVMe is configured so 2-hop
-                // NVMe -> DRAM -> GPU hydration streams cleanly alongside resident DRAM hits.
-                ensure_nvme_staging_slot(session, PAGED_ARENA)?;
-                if has_per_seq {
-                    ensure_nvme_staging_slot(session, PER_SEQ_ARENA)?;
-                }
-
                 // Leave at least 1 trailing token un-hydrated so the model computes exact
                 // next-token logits at `prompt.len() - 1`.
+                const MAX_HYDRATE_RETRIES: usize = 3;
                 let max_hydrate_tokens = prompt.len().saturating_sub(1);
-                let hyd = match turn_pool.hydrate_from_cache(
-                    session.cache_mut(),
-                    None,
-                    prompt,
-                    max_hydrate_tokens,
-                    max_len,
-                    Some(compute_stream),
-                ) {
-                    Ok(h) => h,
-                    Err(PoolError::Denied(Denied::Busy {
-                        needed_pages,
-                        needed_slots,
-                        ..
-                    })) => {
-                        prepare_gpu_capacity(session, needed_pages, needed_slots)?;
-                        ensure_nvme_staging_slot(session, PAGED_ARENA)?;
-                        if has_per_seq {
-                            ensure_nvme_staging_slot(session, PER_SEQ_ARENA)?;
-                        }
-                        turn_pool
-                            .hydrate_from_cache(
-                                session.cache_mut(),
-                                None,
-                                prompt,
-                                max_hydrate_tokens,
-                                max_len,
-                                Some(compute_stream),
-                            )
-                            .map_err(map_pool_err)?
+                let mut hyd_opt = None;
+                for attempt in 0..MAX_HYDRATE_RETRIES {
+                    // Ensure at least one DRAM staging slot when NVMe is configured so 2-hop
+                    // NVMe -> DRAM -> GPU hydration streams cleanly alongside resident DRAM hits.
+                    ensure_nvme_staging_slot(session, PAGED_ARENA)?;
+                    if has_per_seq {
+                        ensure_nvme_staging_slot(session, PER_SEQ_ARENA)?;
                     }
-                    Err(err) => return Err(map_pool_err(err)),
-                };
+                    match turn_pool.hydrate_from_cache(
+                        session.cache_mut(),
+                        None,
+                        prompt,
+                        max_hydrate_tokens,
+                        max_len,
+                        Some(compute_stream),
+                    ) {
+                        Ok(h) => {
+                            hyd_opt = Some(h);
+                            break;
+                        }
+                        Err(PoolError::Denied(Denied::Busy {
+                            needed_pages,
+                            needed_slots,
+                            ..
+                        })) if attempt + 1 < MAX_HYDRATE_RETRIES => {
+                            prepare_gpu_capacity(session, needed_pages, needed_slots)?;
+                        }
+                        Err(err) => return Err(map_pool_err(err)),
+                    }
+                }
+                let hyd = hyd_opt.ok_or_else(|| {
+                    Diagnostic::caller_api(
+                        "run_multi_turn_with_vericache",
+                        "hydrated lease within retry bound",
+                        "exhausted retries",
+                        "state pool hydration retries exhausted",
+                    )
+                })?;
 
                 let mut dram_hits_turn = 0usize;
                 let mut nvme_hits_turn = 0usize;

@@ -164,6 +164,30 @@ where
     }
 }
 
+fn resolve_trace_sink(
+    trace_dir: Option<&Path>,
+    trace_factory: Option<StepTraceSinkFactory>,
+) -> Result<Option<Box<dyn StepTraceSink>>, i32> {
+    match trace_dir {
+        Some(dir) => match trace_factory {
+            Some(factory) => match factory(dir) {
+                Ok(sink) => Ok(Some(sink)),
+                Err(err) => {
+                    eprintln!("error: failed to initialize step trace sink: {err}");
+                    Err(1)
+                }
+            },
+            None => {
+                eprintln!(
+                    "error: --trace-dir was requested, but this binary did not wire a StepTraceSinkFactory"
+                );
+                Err(2)
+            }
+        },
+        None => Ok(None),
+    }
+}
+
 /// Spawns the GPU scheduler thread, starts the multi-threaded Tokio runtime, binds the HTTP
 /// listener, and runs the OpenAI-compatible HTTP/SSE server until `Ctrl-C` or fatal engine error.
 ///
@@ -182,23 +206,9 @@ pub fn run_serve_cli(
     let gpu_cfg = args.to_gpu_scheduler_config();
     let model_id = serve_cfg.model_id.clone();
 
-    let trace_sink = match args.trace_dir.as_deref() {
-        Some(dir) => match trace_factory {
-            Some(factory) => match factory(dir) {
-                Ok(sink) => Some(sink),
-                Err(err) => {
-                    eprintln!("error: failed to initialize step trace sink: {err}");
-                    return 1;
-                }
-            },
-            None => {
-                eprintln!(
-                    "error: --trace-dir was requested, but this binary did not wire a StepTraceSinkFactory"
-                );
-                return 2;
-            }
-        },
-        None => None,
+    let trace_sink = match resolve_trace_sink(args.trace_dir.as_deref(), trace_factory) {
+        Ok(sink) => sink,
+        Err(code) => return code,
     };
 
     eprintln!(
@@ -336,6 +346,61 @@ mod tests {
         assert_eq!(
             try_parse_serve_cli_from(["serve", "--unknown-serve-flag"]).unwrap_err(),
             2
+        );
+    }
+
+    #[test]
+    fn resolve_trace_sink_handles_disabled_missing_failing_and_valid_factories() {
+        struct NoopSink;
+        impl StepTraceSink for NoopSink {
+            fn record_step(
+                &mut self,
+                _step: u64,
+                _q_lens: &[u32],
+                _seq_lens: &[u32],
+            ) -> Result<(), Diagnostic> {
+                Ok(())
+            }
+
+            fn finish(&mut self) -> Result<(), Diagnostic> {
+                Ok(())
+            }
+        }
+
+        fn ok_factory(_dir: &Path) -> Result<Box<dyn StepTraceSink>, Diagnostic> {
+            Ok(Box::new(NoopSink))
+        }
+
+        fn failing_factory(_dir: &Path) -> Result<Box<dyn StepTraceSink>, Diagnostic> {
+            Err(Diagnostic::caller_api(
+                "trace_dir",
+                "writable trace directory",
+                "injected test error",
+                "synthetic factory failure",
+            ))
+        }
+
+        // Disabled `--trace-dir` returns Ok(None) regardless of factory presence.
+        assert!(resolve_trace_sink(None, None).unwrap().is_none());
+        assert!(
+            resolve_trace_sink(None, Some(failing_factory))
+                .unwrap()
+                .is_none()
+        );
+
+        let dir = Path::new("/tmp/unused-trace-dir");
+        // Missing factory fails closed with exit code 2.
+        assert_eq!(resolve_trace_sink(Some(dir), None).err(), Some(2));
+        // Failing factory returns exit code 1.
+        assert_eq!(
+            resolve_trace_sink(Some(dir), Some(failing_factory)).err(),
+            Some(1)
+        );
+        // Valid factory produces an active sink.
+        assert!(
+            resolve_trace_sink(Some(dir), Some(ok_factory))
+                .unwrap()
+                .is_some()
         );
     }
 }

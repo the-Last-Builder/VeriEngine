@@ -15,7 +15,7 @@ pub mod logits_runner;
 pub mod span_driver;
 
 use makos_contract::ChatMessage;
-use makos_verify::VerifyError;
+use makos_step::Diagnostic;
 
 pub use commands::{
     CliArgs, CliCommand, DiffArgs, RecordArgs, RunArgs, TestArgs, VerifyArgs, run_cli_args,
@@ -29,11 +29,11 @@ pub use span_driver::{GpuSpanDiffRunner, SpanDiffLoadStats};
 /// while keeping `makos-cli` 100% model-agnostic and frontend-free.
 pub trait ModelTokenizer: Send + Sync {
     /// Encodes a structured chat conversation into rendered model prompt tokens.
-    fn encode_conversation(&self, messages: &[ChatMessage]) -> Result<Vec<u32>, VerifyError>;
+    fn encode_conversation(&self, messages: &[ChatMessage]) -> Result<Vec<u32>, Diagnostic>;
 
     /// Encodes a plain user text string into rendered prompt tokens (for `run --prompt`).
-    fn encode_text(&self, text: &str) -> Result<Vec<u32>, VerifyError>;
+    fn encode_text(&self, text: &str) -> Result<Vec<u32>, Diagnostic>;
 
     /// Decodes generated token IDs back into human-readable text.
-    fn decode_tokens(&self, tokens: &[u32]) -> Result<String, VerifyError>;
+    fn decode_tokens(&self, tokens: &[u32]) -> Result<String, Diagnostic>;
 }

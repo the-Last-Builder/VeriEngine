@@ -191,7 +191,18 @@ pub fn sample_from_logits_with_params(
             "invalid non-finite temperature parameter",
         ));
     }
-    if params.temperature <= 0.0 || (params.top_k == 0 && params.top_p >= 1.0) {
+    if params.temperature <= 0.0 {
+        return sample_from_logits(logits, params.temperature, params.seed, step_nonce);
+    }
+    if !params.top_p.is_finite() || params.top_p <= 0.0 || params.top_p > 1.0 {
+        return Err(Diagnostic::caller_api(
+            "sample_from_logits_with_params.top_p",
+            "finite value in (0.0, 1.0]",
+            params.top_p.to_string(),
+            "invalid top_p parameter",
+        ));
+    }
+    if params.top_k == 0 && params.top_p == 1.0 {
         return sample_from_logits(logits, params.temperature, params.seed, step_nonce);
     }
     if logits.is_empty() {
@@ -200,14 +211,6 @@ pub fn sample_from_logits_with_params(
             "non-empty logits slice",
             "0 elements",
             "cannot sample from empty logits",
-        ));
-    }
-    if !params.top_p.is_finite() || params.top_p <= 0.0 || params.top_p > 1.0 {
-        return Err(Diagnostic::caller_api(
-            "sample_from_logits_with_params.top_p",
-            "finite value in (0.0, 1.0]",
-            params.top_p.to_string(),
-            "invalid top_p parameter",
         ));
     }
 
@@ -343,17 +346,20 @@ mod tests {
                 .category,
             ErrorCategory::CallerApi
         );
-        let bad_top_p = SamplingParams {
-            temperature: 1.0,
-            top_p: 0.0,
-            top_k: 0,
-            seed: 0,
-        };
-        assert_eq!(
-            sample_from_logits_with_params(&[1.0, 2.0], &bad_top_p, 0)
-                .unwrap_err()
-                .category,
-            ErrorCategory::CallerApi
-        );
+        for bad_top_p in [0.0f32, -0.5, 1.5, f32::INFINITY, f32::NAN] {
+            let params = SamplingParams {
+                temperature: 1.0,
+                top_p: bad_top_p,
+                top_k: 0,
+                seed: 0,
+            };
+            assert_eq!(
+                sample_from_logits_with_params(&[1.0, 2.0], &params, 0)
+                    .unwrap_err()
+                    .category,
+                ErrorCategory::CallerApi,
+                "expected CallerApi error for top_p={bad_top_p}"
+            );
+        }
     }
 }

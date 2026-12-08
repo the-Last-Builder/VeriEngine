@@ -1169,5 +1169,232 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
     };
     assert_eq!(bi_report.verdict, expected_bi_verdict);
 
+    // 9. Exercise extracted `makos_cli::dump_prompt_call_tensors` free function on GPU.
+    let dump_prompt: Vec<u32> = vec![3, 7, 11, 15, 19];
+    let dump_baseline = ref_side
+        .run_single_turn(&dump_prompt, 1, &greedy)
+        .expect("single-turn baseline for dump_prompt_call_tensors");
+    let dump_dir = dir.join("call_tensor_dumps");
+    let (dump_logits, dumps) =
+        makos_cli::dump_prompt_call_tensors(&mut ref_side, &dump_prompt, &dump_dir, &[0, 2])
+            .expect("dump_prompt_call_tensors must succeed on GPU");
+    assert!(
+        !dumps.is_empty(),
+        "dump_prompt_call_tensors must emit at least one call tensor dump"
+    );
+    assert!(
+        dump_dir.join("manifest.json").is_file(),
+        "dump_prompt_call_tensors must write manifest.json"
+    );
+    for entry in &dumps {
+        assert!(
+            dump_dir.join(&entry.file_name).is_file(),
+            "dumped tensor file {} must exist",
+            entry.file_name
+        );
+    }
+    assert!(
+        max_abs_diff(&dump_logits, &dump_baseline.first_step_logits) < 1e-5,
+        "dump_prompt_call_tensors logits must match run_single_turn"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn toy_gpu_scheduler_vericache_per_seq_checkpoint_pressure_and_step_trace_sink() {
+    use makos_contract::{
+        AbortFlag, FinishReason, History, QueuedRequest, RequestId, SamplingParams, StepTraceSink,
+        TenantId, TerminalState,
+    };
+    use makos_runtime::{
+        GpuModelRunner, GpuSchedulerConfig, ModelRuntimeBundle, spawn_gpu_scheduler,
+    };
+    use makos_verify::{StepTraceWriter, read_step_trace_parquet};
+
+    let ctx = CudaContext::new(0).expect("GPU 0 must be available for gpu_toy tests");
+    let target_sm = ctx.sm_tag();
+    let dir = work_dir("gpu_scheduler_trace");
+    let (init_art, cubin_art, _, _) = compile_toy_kernels(&dir, &target_sm);
+
+    let cfg = ToyModelConfig::default();
+    let weights = ToyWeights::deterministic(&cfg);
+    let st_path = dir.join("model.safetensors");
+    weights.write_safetensors_file(&cfg, &st_path).unwrap();
+
+    let bundle_kernels = ToyKernelBundle {
+        init: init_art,
+        step: cubin_art,
+    };
+    let make_bundle = |per_seq_slots: u32| -> ModelRuntimeBundle {
+        let pkg = ToyModelPackage::try_new(cfg.clone(), bundle_kernels.clone()).unwrap();
+        ModelRuntimeBundle {
+            package: Box::new(pkg),
+            vocab_size: cfg.vocab_size as usize,
+            eos_token_ids: vec![0],
+            default_graph_name: TOY_GRAPH_NAME.to_owned(),
+            weights_path: st_path.clone(),
+            artifact_roots: vec![dir.clone()],
+            layout_tag: "toy-f32-scheduler".to_owned(),
+            max_batch_tokens: cfg.max_batch_tokens as usize,
+            max_batch_seqs: cfg.max_batch_seqs as usize,
+            kv_pool_pages: 32,
+            per_seq_slots,
+            state_dtypes: BTreeMap::from([
+                (KV_STATE_NAME.to_owned(), DType::F32),
+                (REC_STATE_NAME.to_owned(), DType::F32),
+            ]),
+            device_ordinal: 0,
+        }
+    };
+
+    // Offline single-turn greedy baselines for two distinct prompts and a multi-turn continuation.
+    let prompt_a: Vec<u32> = (1..=16).collect();
+    let mut prompt_a_turn2 = prompt_a.clone();
+    prompt_a_turn2.extend_from_slice(&[25, 26, 27, 28]);
+    let prompt_b: Vec<u32> = (20..=37).collect();
+    let prompt_c: Vec<u32> = (30..=47).collect();
+    let prompt_d: Vec<u32> = (40..=57).collect();
+    let max_out = 4usize;
+
+    let (expected_a, expected_a_t2, expected_b) = {
+        let ref_bundle = make_bundle(8);
+        let mut runner =
+            GpuModelRunner::load(&ref_bundle, None, false).expect("load baseline runner");
+        let greedy = SamplingParams::greedy();
+        let out_a = runner
+            .run_single_turn(&prompt_a, max_out, &greedy)
+            .expect("baseline prompt_a")
+            .output_tokens;
+        let out_a_t2 = runner
+            .run_single_turn(&prompt_a_turn2, max_out, &greedy)
+            .expect("baseline prompt_a_turn2")
+            .output_tokens;
+        let out_b = runner
+            .run_single_turn(&prompt_b, max_out, &greedy)
+            .expect("baseline prompt_b")
+            .output_tokens;
+        (out_a, out_a_t2, out_b)
+    };
+
+    // Spawn GpuScheduler with tight `per_seq_slots = 4` (3 usable slots after NULL_SLOT_ID=0)
+    // and VeriCache DRAM enabled + StepTraceWriter injected via Box<dyn StepTraceSink>.
+    let trace_dir = dir.join("step_trace");
+    let trace_sink: Box<dyn StepTraceSink> =
+        Box::new(StepTraceWriter::create_in_dir(&trace_dir).expect("create StepTraceWriter"));
+    let sched_bundle = make_bundle(4);
+    let handle = spawn_gpu_scheduler(
+        sched_bundle,
+        None,
+        GpuSchedulerConfig {
+            eager_mode: false,
+            supports_sampling: true,
+            vericache_dram_frames: 16,
+            vericache_tenant_id: "toy-sched-tenant".to_owned(),
+            ..GpuSchedulerConfig::default()
+        },
+        Some(trace_sink),
+    )
+    .expect("spawn_gpu_scheduler must succeed on Toy");
+    assert!(
+        handle.capabilities().requires_turn_boundaries,
+        "Toy declares PerSeq state so GpuScheduler must advertise requires_turn_boundaries=true"
+    );
+
+    let run_requests = |reqs: Vec<QueuedRequest>| -> BTreeMap<RequestId, Vec<u32>> {
+        let mut remaining: BTreeMap<RequestId, Vec<u32>> =
+            reqs.iter().map(|r| (r.id, Vec::new())).collect();
+        let mut completed: BTreeMap<RequestId, Vec<u32>> = BTreeMap::new();
+        for req in reqs {
+            handle.submit(req).expect("submit request");
+        }
+        while !remaining.is_empty() {
+            let step = handle
+                .recv_step()
+                .expect("scheduler must stay alive while requests are pending");
+            for upd in step.updates {
+                if let Some(buf) = remaining.get_mut(&upd.id) {
+                    buf.extend(upd.tokens.iter().map(|t| t.token_id));
+                }
+                if let Some(term) = upd.terminal {
+                    assert!(
+                        matches!(
+                            term,
+                            TerminalState::Finished(FinishReason::Length | FinishReason::Stop)
+                        ),
+                        "unexpected terminal state for {}: {term:?}",
+                        upd.id
+                    );
+                    if let Some(tokens) = remaining.remove(&upd.id) {
+                        completed.insert(upd.id, tokens);
+                    }
+                }
+            }
+        }
+        completed
+    };
+
+    let make_req = |id: u64, prompt: Vec<u32>, history: History| QueuedRequest {
+        id: RequestId(id),
+        tenant_id: TenantId("toy-sched-tenant".to_owned()),
+        prompt_tokens: prompt,
+        max_tokens: max_out,
+        history,
+        sampling: SamplingParams::greedy(),
+        want_logprobs: false,
+        logit_mask: None,
+        abort: AbortFlag::new(),
+    };
+
+    // 1. Seed multiple distinct prompts sequentially under tight `per_seq_slots = 4` so
+    //    PER_SEQ_ARENA fills with cold snapshots and exercises checkpoint capacity reclamation.
+    let r1 = run_requests(vec![make_req(1, prompt_a.clone(), History::Flat)]);
+    assert_eq!(r1[&RequestId(1)], expected_a);
+
+    let _ = run_requests(vec![make_req(2, prompt_c, History::Flat)]);
+    let _ = run_requests(vec![make_req(3, prompt_d, History::Flat)]);
+
+    // 2. Concurrent batch of turn-2 continuation (reusing prompt_a's 16-token History::Boundary
+    //    KV + PerSeq prefix from VeriCache DRAM) alongside distinct prompt_b!
+    let conc = run_requests(vec![
+        make_req(
+            4,
+            prompt_a_turn2,
+            History::Boundary {
+                turn_end_tokens: vec![prompt_a.len()],
+            },
+        ),
+        make_req(5, prompt_b, History::Flat),
+    ]);
+    assert_eq!(
+        conc[&RequestId(4)],
+        expected_a_t2,
+        "multi-turn History::Boundary continuation in GpuScheduler must match single-turn baseline"
+    );
+    assert_eq!(
+        conc[&RequestId(5)],
+        expected_b,
+        "concurrent distinct prompt in GpuScheduler must have zero crosstalk"
+    );
+
+    // 3. Shutdown scheduler cleanly and verify GpuScheduler::drop finalized step_trace.parquet.
+    handle.shutdown();
+    let trace_path = trace_dir.join("step_trace.parquet");
+    let rows = read_step_trace_parquet(&trace_path)
+        .expect("step_trace.parquet must be flushed cleanly on GpuScheduler shutdown");
+    assert!(
+        rows.len() >= 10,
+        "expected >= 10 recorded scheduler steps, got {}",
+        rows.len()
+    );
+    for row in &rows {
+        assert_eq!(row.q_lens.len(), row.seq_lens.len());
+        assert!(!row.q_lens.is_empty());
+    }
+    assert!(
+        rows.iter().any(|r| r.q_lens.len() >= 2),
+        "concurrent batch must record at least one multi-sequence step in step_trace.parquet"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }

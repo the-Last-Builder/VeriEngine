@@ -126,6 +126,14 @@ impl StepTraceWriter {
         q_lens: &[u32],
         seq_lens: &[u32],
     ) -> Result<(), VerifyError> {
+        if self.writer.is_none() {
+            return Err(VerifyError::caller_api(
+                "StepTraceWriter::record_step",
+                "open StepTraceWriter before finish()",
+                "already finalized",
+                "cannot record step rows after StepTraceWriter::finish() has closed the Parquet file",
+            ));
+        }
         if q_lens.len() != seq_lens.len() {
             return Err(VerifyError::caller_api(
                 "StepTraceWriter::record_step",
@@ -412,6 +420,13 @@ mod tests {
         sink.record_step(11, &[8, 1], &[8, 32]).expect("sink step");
         sink.finish().expect("sink finish");
         sink.finish().expect("sink finish is idempotent");
+        let after_finish_err = sink
+            .record_step(12, &[1], &[9])
+            .expect_err("record_step after finish must fail explicitly");
+        assert_eq!(
+            after_finish_err.category,
+            makos_step::ErrorCategory::CallerApi
+        );
         let sink_rows = read_step_trace_parquet(&sink_path).expect("read sink");
         assert_eq!(
             sink_rows,

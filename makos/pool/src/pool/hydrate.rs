@@ -282,10 +282,15 @@ impl Pool {
                         drop(promoted);
                         drop(shared_chain);
                         if is_tier_full(&err) {
+                            let need_slots = if self.config.has_per_seq {
+                                usable_slots.min(2)
+                            } else {
+                                0
+                            };
                             return Err(self.make_busy(
                                 cache,
                                 total_pages.saturating_sub(shared_pages),
-                                usize::from(self.config.has_per_seq),
+                                need_slots,
                             ));
                         }
                         return Err(map_cache_err(err));
@@ -331,7 +336,9 @@ impl Pool {
                     hasher.update_tokens(&prompt_tokens[..local_len]);
                 }
             } else if self.is_unpaged() {
-                if max_hydrate_tokens > 0 {
+                // Hydrating a cached PerSeq snapshot requires 2 usable slots simultaneously
+                // (1 pinned source snapshot + 1 mutable destination slot for D2D copy).
+                if max_hydrate_tokens > 0 && usable_slots >= 2 {
                     let digest = prefix_hash(&prompt_tokens[..max_hydrate_tokens]);
                     let key = self
                         .namespace
@@ -350,7 +357,7 @@ impl Pool {
                         Err(err) => {
                             drop(shared_chain);
                             if is_tier_full(&err) {
-                                return Err(self.make_busy(cache, 0, 1));
+                                return Err(self.make_busy(cache, 0, 2));
                             }
                             return Err(map_cache_err(err));
                         }
@@ -361,31 +368,33 @@ impl Pool {
                 // that has a matching PerSeq state on PER_SEQ_ARENA so KV and recurrent state
                 // always stay at the exact same token boundary.
                 let mut matched_k: Option<usize> = None;
-                for k in (1..=shared_pages).rev() {
-                    let boundary_len = k * tpp;
-                    let digest = prefix_hash(&prompt_tokens[..boundary_len]);
-                    let key = self
-                        .namespace
-                        .derive_per_seq_key(digest, boundary_len as u64);
-                    if cache.locate(PER_SEQ_ARENA, key).hottest_local().is_some() {
-                        match promote_key_to_hot(cache, PER_SEQ_ARENA, key, stream) {
-                            Ok(Some((blk, tier))) => {
-                                resolved_per_seq_block = Some(blk);
-                                per_seq_hit_tier = Some(tier);
-                                matched_k = Some(k);
-                                break;
-                            }
-                            Ok(None) => {}
-                            Err(err) => {
-                                drop(shared_chain);
-                                if is_tier_full(&err) {
-                                    return Err(self.make_busy(
-                                        cache,
-                                        total_pages.saturating_sub(shared_pages),
-                                        1,
-                                    ));
+                if usable_slots >= 2 {
+                    for k in (1..=shared_pages).rev() {
+                        let boundary_len = k * tpp;
+                        let digest = prefix_hash(&prompt_tokens[..boundary_len]);
+                        let key = self
+                            .namespace
+                            .derive_per_seq_key(digest, boundary_len as u64);
+                        if cache.locate(PER_SEQ_ARENA, key).hottest_local().is_some() {
+                            match promote_key_to_hot(cache, PER_SEQ_ARENA, key, stream) {
+                                Ok(Some((blk, tier))) => {
+                                    resolved_per_seq_block = Some(blk);
+                                    per_seq_hit_tier = Some(tier);
+                                    matched_k = Some(k);
+                                    break;
                                 }
-                                return Err(map_cache_err(err));
+                                Ok(None) => {}
+                                Err(err) => {
+                                    drop(shared_chain);
+                                    if is_tier_full(&err) {
+                                        return Err(self.make_busy(
+                                            cache,
+                                            total_pages.saturating_sub(shared_pages),
+                                            2,
+                                        ));
+                                    }
+                                    return Err(map_cache_err(err));
+                                }
                             }
                         }
                     }
