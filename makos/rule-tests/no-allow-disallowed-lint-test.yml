@@ -23,8 +23,17 @@ invalid:
     #[warn(clippy::disallowed_types)]
     fn bad_downgrade() {}
   - |
+    #[allow(clippy::undocumented_unsafe_blocks)]
+    fn bad_undoc_unsafe() {}
+  - |
+    #[allow(clippy::multiple_unsafe_ops_per_block)]
+    fn bad_multi_unsafe() {}
+  - |
     #[allow(clippy::style)]
     fn bad_style_group() {}
+  - |
+    #[allow(clippy::restriction)]
+    fn bad_restriction_group() {}
   - |
     #[allow(clippy::all)]
     fn bad_all_group() {}

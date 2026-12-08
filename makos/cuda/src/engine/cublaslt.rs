@@ -47,15 +47,41 @@ pub(super) struct CachedGemmPlan {
 // may be transferred across threads together with their owning `CublasLtState`.
 unsafe impl Send for CachedGemmPlan {}
 
+/// Destroys any non-null cuBLASLt matrix layout and matmul descriptors once.
+fn destroy_gemm_descriptors(
+    lib: &CublasLtLib,
+    layout_d: cublasLtMatrixLayout_t,
+    layout_b: cublasLtMatrixLayout_t,
+    layout_a: cublasLtMatrixLayout_t,
+    matmul_desc: cublasLtMatmulDesc_t,
+) {
+    if !layout_d.is_null() {
+        // SAFETY: `layout_d` was created by `cublasLtMatrixLayoutCreate` and is destroyed once.
+        let _ = unsafe { (lib.cublasLtMatrixLayoutDestroy)(layout_d) };
+    }
+    if !layout_b.is_null() {
+        // SAFETY: `layout_b` was created by `cublasLtMatrixLayoutCreate` and is destroyed once.
+        let _ = unsafe { (lib.cublasLtMatrixLayoutDestroy)(layout_b) };
+    }
+    if !layout_a.is_null() {
+        // SAFETY: `layout_a` was created by `cublasLtMatrixLayoutCreate` and is destroyed once.
+        let _ = unsafe { (lib.cublasLtMatrixLayoutDestroy)(layout_a) };
+    }
+    if !matmul_desc.is_null() {
+        // SAFETY: `matmul_desc` was created by `cublasLtMatmulDescCreate` and is destroyed once.
+        let _ = unsafe { (lib.cublasLtMatmulDescDestroy)(matmul_desc) };
+    }
+}
+
 impl Drop for CachedGemmPlan {
     fn drop(&mut self) {
-        // SAFETY: All four descriptors were created by `cublasLt*Create` and are destroyed once.
-        unsafe {
-            let _ = (self.lib.cublasLtMatrixLayoutDestroy)(self.layout_d);
-            let _ = (self.lib.cublasLtMatrixLayoutDestroy)(self.layout_b);
-            let _ = (self.lib.cublasLtMatrixLayoutDestroy)(self.layout_a);
-            let _ = (self.lib.cublasLtMatmulDescDestroy)(self.matmul_desc);
-        }
+        destroy_gemm_descriptors(
+            self.lib,
+            self.layout_d,
+            self.layout_b,
+            self.layout_a,
+            self.matmul_desc,
+        );
     }
 }
 
@@ -202,19 +228,7 @@ impl CublasLtState {
             Ok(())
         })();
         if let Err(err) = layouts_res {
-            // SAFETY: Destroy any allocated descriptors before propagating error.
-            unsafe {
-                if !layout_d.is_null() {
-                    let _ = (lib.cublasLtMatrixLayoutDestroy)(layout_d);
-                }
-                if !layout_b.is_null() {
-                    let _ = (lib.cublasLtMatrixLayoutDestroy)(layout_b);
-                }
-                if !layout_a.is_null() {
-                    let _ = (lib.cublasLtMatrixLayoutDestroy)(layout_a);
-                }
-                let _ = (lib.cublasLtMatmulDescDestroy)(matmul_desc);
-            }
+            destroy_gemm_descriptors(lib, layout_d, layout_b, layout_a, matmul_desc);
             return Err(err);
         }
 
@@ -222,13 +236,7 @@ impl CublasLtState {
         // SAFETY: Valid stack out-pointer.
         let rc = unsafe { (lib.cublasLtMatmulPreferenceCreate)(&mut pref) };
         if let Err(err) = lib.check(rc, "cublasLtMatmulPreferenceCreate") {
-            // SAFETY: Clean up created descriptors on error.
-            unsafe {
-                let _ = (lib.cublasLtMatrixLayoutDestroy)(layout_d);
-                let _ = (lib.cublasLtMatrixLayoutDestroy)(layout_b);
-                let _ = (lib.cublasLtMatrixLayoutDestroy)(layout_a);
-                let _ = (lib.cublasLtMatmulDescDestroy)(matmul_desc);
-            }
+            destroy_gemm_descriptors(lib, layout_d, layout_b, layout_a, matmul_desc);
             return Err(err);
         }
 
@@ -289,13 +297,7 @@ impl CublasLtState {
         }
 
         if let Err(err) = heur_res {
-            // SAFETY: Clean up created descriptors on heuristic error.
-            unsafe {
-                let _ = (lib.cublasLtMatrixLayoutDestroy)(layout_d);
-                let _ = (lib.cublasLtMatrixLayoutDestroy)(layout_b);
-                let _ = (lib.cublasLtMatrixLayoutDestroy)(layout_a);
-                let _ = (lib.cublasLtMatmulDescDestroy)(matmul_desc);
-            }
+            destroy_gemm_descriptors(lib, layout_d, layout_b, layout_a, matmul_desc);
             return Err(err);
         }
 

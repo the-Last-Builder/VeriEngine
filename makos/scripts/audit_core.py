@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Declarative architectural redline auditor for makos workspace crates and standalone model packages.
+"""Declarative architectural redline auditor and single-source `clippy.toml` generator for makos.
 
 Enforcement is partitioned across three orthogonal layers with zero duplicate checks:
   1. rustc + Cargo DAG (`audit_core.py`): crate allowlists/denylists, feature isolation
      (`vericache/cuda`, `vericache/internals`, `fastrand/std`), build-time CUDA link bans,
-     and active crate-root `#![forbid(unsafe_code)]` / `#![deny(clippy::disallowed_*)]`.
-  2. clippy (`clippy.toml`, structurally parsed with `tomllib`): type-aware, alias-proof,
-     crate-wide bans on `HashMap`/`HashSet`/`RandomState`, wall-clock reads, direct VeriCache
-     construction/ops, and synchronous Engine/VMM debug APIs.
+     and active crate-root lint attributes (`#![forbid(unsafe_code)]`,
+     `#![deny(clippy::disallowed_*)]`, `#![cfg_attr(not(test), deny(...))]`).
+  2. clippy (`clippy.toml`, generated from this file and structurally parsed with `tomllib`):
+     type-aware, alias-proof, crate-wide bans on `HashMap`/`HashSet`/`RandomState`, wall-clock
+     reads, direct VeriCache construction/ops, and synchronous Engine/VMM debug APIs.
   3. ast-grep (`makos/rules/*.yml`): anti-suppression (`no-allow-disallowed-lint`), lexical/
      string-literal rules, runtime `dlopen`/`dlsym` CUDA symbol checks, sub-crate whitelisted
      scopes (`src/resident.rs`, `src/sys.rs`, `src/memory.rs`, `src/{span_driver,debug_driver}.rs`,
@@ -25,6 +26,14 @@ import shutil
 import subprocess
 import sys
 import tomllib
+
+
+@dataclass(frozen=True)
+class ClippyRule:
+    """Single canonical `clippy.toml` disallowed type or method entry."""
+
+    path: str
+    reason: str
 
 
 CUDA_SYS_CRATES = frozenset(
@@ -67,113 +76,178 @@ HTTP_FRONTEND_CRATES = frozenset(
     }
 )
 
-CLIPPY_HASH_TYPES = (
-    "std::collections::HashMap",
-    "std::collections::HashSet",
-    "std::collections::hash_map::RandomState",
-    "std::hash::RandomState",
+_REASON_VERICACHE_CFG = (
+    "Direct VeriCache configuration is confined to makos-pool and makos/cuda/src/resident.rs."
+)
+_REASON_VERICACHE_OP = (
+    "Direct VeriCache ops are confined to makos-pool and makos/cuda/src/resident.rs."
+)
+_REASON_DEBUG_ENGINE = (
+    "Synchronous Engine debug APIs are confined to makos-cuda, offline CLI debug/span drivers, "
+    "and integration tests."
+)
+_REASON_DEBUG_VMM = (
+    "Synchronous VMM host I/O APIs are confined to makos-cuda, offline CLI debug/span drivers, "
+    "and integration tests."
 )
 
-CLIPPY_CLOCK_TYPES = (
-    "std::time::SystemTime",
-    "std::time::Instant",
+CLIPPY_HASH_TYPES: tuple[ClippyRule, ...] = (
+    ClippyRule(
+        "std::collections::HashMap",
+        "Use BTreeMap for deterministic iteration order across processes.",
+    ),
+    ClippyRule(
+        "std::collections::HashSet",
+        "Use BTreeSet for deterministic iteration order across processes.",
+    ),
+    ClippyRule(
+        "std::collections::hash_map::RandomState",
+        "Avoid non-deterministic hash seeds.",
+    ),
+    ClippyRule(
+        "std::hash::RandomState",
+        "Avoid non-deterministic hash seeds.",
+    ),
 )
 
-CLIPPY_CLOCK_METHODS = (
-    "std::time::SystemTime::now",
-    "std::time::SystemTime::elapsed",
-    "std::time::Instant::now",
+CLIPPY_CLOCK_TYPES: tuple[ClippyRule, ...] = (
+    ClippyRule(
+        "std::time::SystemTime",
+        "Pure host state machines must consume logical steps, not wall-clock time.",
+    ),
+    ClippyRule(
+        "std::time::Instant",
+        "Pure host state machines must consume logical steps, not wall-clock time.",
+    ),
 )
 
-CLIPPY_VERICACHE_DIRECT_TYPES = (
-    "vericache::NodeRuntime",
-    "vericache::CacheConfig",
-    "vericache::ArenaConfig",
-    "vericache::GpuTierConfig",
-    "vericache::DramTierConfig",
-    "vericache::NvmeTierConfig",
-    "vericache::GpuDeviceConfig",
-    "vericache::NvmeHubConfig",
-    "vericache::RdmaHubConfig",
-    "vericache::ExternalDeviceSlab",
-    "vericache::ExternalHostSlab",
-    "vericache::GpuBacking",
-    "vericache::HostBacking",
-    "vericache::NvmeBacking",
-    "vericache::HostPinning",
+CLIPPY_CLOCK_METHODS: tuple[ClippyRule, ...] = (
+    ClippyRule(
+        "std::time::SystemTime::now",
+        "Pure host state machines must not read wall-clock time.",
+    ),
+    ClippyRule(
+        "std::time::SystemTime::elapsed",
+        "Pure host state machines must not read wall-clock time.",
+    ),
+    ClippyRule(
+        "std::time::Instant::now",
+        "Pure host state machines must not read wall-clock time.",
+    ),
 )
 
-CLIPPY_VERICACHE_DIRECT_METHODS = (
-    "vericache::VeriCache::open",
-    "vericache::VeriCache::shutdown",
-    "vericache::VeriCache::add_arena",
-    "vericache::VeriCache::add_peer",
-    "vericache::VeriCache::remove_peer",
-    "vericache::VeriCache::register_stream",
-    "vericache::VeriCache::record_sync",
-    "vericache::VeriCache::record_fence",
-    "vericache::VeriCache::is_sync_retired",
-    "vericache::VeriCache::record_read",
-    "vericache::VeriCache::record_mut_access",
-    "vericache::VeriCache::record_in_flight_access",
-    "vericache::VeriCache::alloc_mut",
-    "vericache::VeriCache::free_mut",
-    "vericache::VeriCache::free_in_flight",
-    "vericache::VeriCache::write_mut_host",
-    "vericache::VeriCache::read_mut_host",
-    "vericache::VeriCache::freeze_async",
-    "vericache::VeriCache::freeze_sync",
-    "vericache::VeriCache::put_host",
-    "vericache::VeriCache::pin",
-    "vericache::VeriCache::pin_hottest",
-    "vericache::VeriCache::read_host",
-    "vericache::VeriCache::copy_to_tier_async",
-    "vericache::VeriCache::fetch_into_async",
-    "vericache::VeriCache::finish_mut",
-    "vericache::VeriCache::pull_from_peer_async",
-    "vericache::VeriCache::pull_batch_from_peer_async",
-    "vericache::VeriCache::poll_pull",
-    "vericache::VeriCache::flush_staged",
-    "vericache::VeriCache::grant_inbound_fetch",
-    "vericache::VeriCache::grant_inbound_fetch_batch",
-    "vericache::VeriCache::reject_inbound_fetch",
-    "vericache::VeriCache::evict",
-    "vericache::VeriCache::reclaim",
-    "vericache::ArenaView::alloc_mut",
-    "vericache::ArenaView::put_host",
-    "vericache::ArenaView::pin",
-    "vericache::ArenaView::pin_hottest",
-    "vericache::ArenaView::copy_to_tier_async",
-    "vericache::ArenaView::pull_from_peer_async",
-    "vericache::ArenaView::evict",
-    "vericache::ArenaView::reclaim",
-    "vericache::ManagedCache::with_defaults",
-    "vericache::ManagedCache::new",
-    "vericache::ManagedCache::alloc_mut",
-    "vericache::ManagedCache::put_host",
-    "vericache::ManagedCache::pin_or_promote_async",
-    "vericache::ManagedCache::shutdown",
-    "vericache::EventFence::raw_handle",
+CLIPPY_VERICACHE_DIRECT_TYPES: tuple[ClippyRule, ...] = tuple(
+    ClippyRule(path, _REASON_VERICACHE_CFG)
+    for path in (
+        "vericache::NodeRuntime",
+        "vericache::CacheConfig",
+        "vericache::ArenaConfig",
+        "vericache::GpuTierConfig",
+        "vericache::DramTierConfig",
+        "vericache::NvmeTierConfig",
+        "vericache::GpuDeviceConfig",
+        "vericache::NvmeHubConfig",
+        "vericache::RdmaHubConfig",
+        "vericache::ExternalDeviceSlab",
+        "vericache::ExternalHostSlab",
+        "vericache::GpuBacking",
+        "vericache::HostBacking",
+        "vericache::NvmeBacking",
+        "vericache::HostPinning",
+    )
 )
 
-CLIPPY_DEBUG_ENGINE_METHODS = (
-    "makos_cuda::Engine::run_call_range_eager",
-    "makos_cuda::Engine::read_buffer_debug",
-    "makos_cuda::Engine::write_buffer_debug",
-    "makos_cuda::Engine::zero_workspaces",
-    "makos_cuda::VmmStatePool::read_plane_page_to_host",
-    "makos_cuda::VmmStatePool::write_plane_page_slice_from_host",
-    "makos_cuda::VmmStatePool::read_plane_slot_to_host",
-    "makos_cuda::VmmStatePool::write_plane_slot_slice_from_host",
-    "makos_cuda::VmmStatePool::read_page_to_host",
-    "makos_cuda::VmmStatePool::read_slot_to_host",
-    "makos_cuda::VmmStatePool::write_page_slice_from_host",
-    "makos_cuda::VmmStatePool::write_slot_slice_from_host",
-    "makos_cuda::VmmStatePool::read_fixed_to_host",
-    "makos_cuda::VmmStatePool::write_fixed_slice_from_host",
+CLIPPY_VERICACHE_DIRECT_METHODS: tuple[ClippyRule, ...] = (
+    ClippyRule("vericache::VeriCache::open", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::shutdown", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::add_arena", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::add_peer", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::remove_peer", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::register_stream", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::record_sync", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::record_fence", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::is_sync_retired", _REASON_VERICACHE_OP),
+    ClippyRule(
+        "vericache::VeriCache::record_read",
+        "Use Lease::record_read or Checkpoint::record_read instead of direct VeriCache::record_read.",
+    ),
+    ClippyRule("vericache::VeriCache::record_mut_access", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::record_in_flight_access", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::alloc_mut", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::free_mut", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::free_in_flight", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::write_mut_host", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::read_mut_host", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::freeze_async", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::freeze_sync", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::put_host", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::pin", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::pin_hottest", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::read_host", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::copy_to_tier_async", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::fetch_into_async", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::finish_mut", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::pull_from_peer_async", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::pull_batch_from_peer_async", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::poll_pull", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::flush_staged", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::grant_inbound_fetch", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::grant_inbound_fetch_batch", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::reject_inbound_fetch", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::evict", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::reclaim", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::ArenaView::alloc_mut", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::ArenaView::put_host", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::ArenaView::pin", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::ArenaView::pin_hottest", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::ArenaView::copy_to_tier_async", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::ArenaView::pull_from_peer_async", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::ArenaView::evict", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::ArenaView::reclaim", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::ManagedCache::with_defaults", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::ManagedCache::new", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::ManagedCache::alloc_mut", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::ManagedCache::put_host", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::ManagedCache::pin_or_promote_async", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::ManagedCache::shutdown", _REASON_VERICACHE_OP),
+    ClippyRule(
+        "vericache::EventFence::raw_handle",
+        "Raw CUevent handle bridges are confined to makos/cuda/src/resident.rs.",
+    ),
+)
+
+CLIPPY_DEBUG_ENGINE_METHODS: tuple[ClippyRule, ...] = (
+    ClippyRule("makos_cuda::Engine::run_call_range_eager", _REASON_DEBUG_ENGINE),
+    ClippyRule("makos_cuda::Engine::read_buffer_debug", _REASON_DEBUG_ENGINE),
+    ClippyRule("makos_cuda::Engine::write_buffer_debug", _REASON_DEBUG_ENGINE),
+    ClippyRule("makos_cuda::Engine::zero_workspaces", _REASON_DEBUG_ENGINE),
+    ClippyRule("makos_cuda::VmmStatePool::read_plane_page_to_host", _REASON_DEBUG_VMM),
+    ClippyRule("makos_cuda::VmmStatePool::write_plane_page_slice_from_host", _REASON_DEBUG_VMM),
+    ClippyRule("makos_cuda::VmmStatePool::read_plane_slot_to_host", _REASON_DEBUG_VMM),
+    ClippyRule("makos_cuda::VmmStatePool::write_plane_slot_slice_from_host", _REASON_DEBUG_VMM),
+    ClippyRule("makos_cuda::VmmStatePool::read_page_to_host", _REASON_DEBUG_VMM),
+    ClippyRule("makos_cuda::VmmStatePool::read_slot_to_host", _REASON_DEBUG_VMM),
+    ClippyRule("makos_cuda::VmmStatePool::write_page_slice_from_host", _REASON_DEBUG_VMM),
+    ClippyRule("makos_cuda::VmmStatePool::write_slot_slice_from_host", _REASON_DEBUG_VMM),
+    ClippyRule("makos_cuda::VmmStatePool::read_fixed_to_host", _REASON_DEBUG_VMM),
+    ClippyRule("makos_cuda::VmmStatePool::write_fixed_slice_from_host", _REASON_DEBUG_VMM),
 )
 
 CLIPPY_HASH_AND_CLOCK_TYPES = CLIPPY_HASH_TYPES + CLIPPY_CLOCK_TYPES
+
+REQUIRED_PROD_RESTRICTION_LINTS = (
+    "clippy::unwrap_used",
+    "clippy::expect_used",
+    "clippy::panic",
+    "clippy::todo",
+    "clippy::unimplemented",
+    "clippy::dbg_macro",
+)
+
+REQUIRED_CUDA_UNSAFE_LINTS = (
+    "clippy::undocumented_unsafe_blocks",
+    "clippy::multiple_unsafe_ops_per_block",
+)
 
 FORBIDDEN_LINK_RE = re.compile(
     r'#\[(?:cfg_attr\s*\([^)]*,\s*)?link\s*\([^)]*(?:cuda|cudart|cublas|nccl|cupti)[^)]*\)',
@@ -185,6 +259,9 @@ FORBIDDEN_CARGO_LINK_RE = re.compile(
 )
 CRATE_FORBID_ATTR_RE = re.compile(r"(?m)^\s*#!\[forbid\(([^)]+)\)\]\s*$")
 CRATE_DENY_OR_FORBID_ATTR_RE = re.compile(r"(?m)^\s*#!\[(?:deny|forbid)\(([^)]+)\)\]\s*$")
+CRATE_NOT_TEST_DENY_RE = re.compile(
+    r"(?m)^\s*#!\[cfg_attr\(\s*not\(\s*test\s*\)\s*,\s*(?:deny|forbid)\(([^)]+)\)\s*,?\s*\)\]\s*$"
+)
 VERICACHE_CUDA_TREE_RE = re.compile(r"vericache(-core|-transfer)?\s+v[^[]+\[[^]]*\bcuda\b")
 VERICACHE_INTERNALS_TREE_RE = re.compile(r"vericache\s+v[^[]+\[[^]]*\binternals\b")
 FASTRAND_UNSEEDED_TREE_RE = re.compile(r"fastrand\s+v[^[]+\[[^]]*\b(?:std|js)\b")
@@ -212,10 +289,11 @@ class TierPolicy:
     forbid_vericache_cuda_per_pkg: bool
     forbid_unseeded_rng_per_pkg: bool
     forbid_unsafe_targets: str  # "all" or "non-lib"
+    forbid_stdout_in_lib: bool
     require_safety_comments: bool
     forbid_build_time_cuda_link: bool
-    required_clippy_disallowed_types: tuple[str, ...]
-    required_clippy_disallowed_methods: tuple[str, ...]
+    required_clippy_disallowed_types: tuple[ClippyRule, ...]
+    required_clippy_disallowed_methods: tuple[ClippyRule, ...]
     ast_grep_scopes: tuple[AstGrepScope, ...]
 
 
@@ -239,6 +317,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         forbid_vericache_cuda_per_pkg=True,
         forbid_unseeded_rng_per_pkg=True,
         forbid_unsafe_targets="all",
+        forbid_stdout_in_lib=True,
         require_safety_comments=False,
         forbid_build_time_cuda_link=True,
         required_clippy_disallowed_types=CLIPPY_HASH_AND_CLOCK_TYPES,
@@ -258,6 +337,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         forbid_vericache_cuda_per_pkg=True,
         forbid_unseeded_rng_per_pkg=True,
         forbid_unsafe_targets="all",
+        forbid_stdout_in_lib=True,
         require_safety_comments=False,
         forbid_build_time_cuda_link=True,
         required_clippy_disallowed_types=CLIPPY_HASH_AND_CLOCK_TYPES,
@@ -277,6 +357,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         forbid_vericache_cuda_per_pkg=True,
         forbid_unseeded_rng_per_pkg=True,
         forbid_unsafe_targets="all",
+        forbid_stdout_in_lib=True,
         require_safety_comments=False,
         forbid_build_time_cuda_link=True,
         required_clippy_disallowed_types=CLIPPY_HASH_AND_CLOCK_TYPES
@@ -297,6 +378,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         forbid_vericache_cuda_per_pkg=True,
         forbid_unseeded_rng_per_pkg=True,
         forbid_unsafe_targets="all",
+        forbid_stdout_in_lib=True,
         require_safety_comments=False,
         forbid_build_time_cuda_link=True,
         required_clippy_disallowed_types=CLIPPY_HASH_AND_CLOCK_TYPES
@@ -314,6 +396,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         forbid_vericache_cuda_per_pkg=False,
         forbid_unseeded_rng_per_pkg=False,
         forbid_unsafe_targets="non-lib",
+        forbid_stdout_in_lib=True,
         require_safety_comments=True,
         forbid_build_time_cuda_link=True,
         required_clippy_disallowed_types=CLIPPY_HASH_TYPES,
@@ -376,6 +459,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         forbid_vericache_cuda_per_pkg=False,
         forbid_unseeded_rng_per_pkg=False,
         forbid_unsafe_targets="all",
+        forbid_stdout_in_lib=True,
         require_safety_comments=False,
         forbid_build_time_cuda_link=True,
         required_clippy_disallowed_types=CLIPPY_HASH_TYPES + CLIPPY_VERICACHE_DIRECT_TYPES,
@@ -421,6 +505,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         forbid_vericache_cuda_per_pkg=False,
         forbid_unseeded_rng_per_pkg=False,
         forbid_unsafe_targets="all",
+        forbid_stdout_in_lib=False,
         require_safety_comments=False,
         forbid_build_time_cuda_link=True,
         required_clippy_disallowed_types=CLIPPY_HASH_TYPES + CLIPPY_VERICACHE_DIRECT_TYPES,
@@ -468,6 +553,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         forbid_vericache_cuda_per_pkg=False,
         forbid_unseeded_rng_per_pkg=False,
         forbid_unsafe_targets="all",
+        forbid_stdout_in_lib=True,
         require_safety_comments=False,
         forbid_build_time_cuda_link=True,
         required_clippy_disallowed_types=CLIPPY_HASH_TYPES + CLIPPY_VERICACHE_DIRECT_TYPES,
@@ -517,6 +603,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         forbid_vericache_cuda_per_pkg=False,
         forbid_unseeded_rng_per_pkg=False,
         forbid_unsafe_targets="all",
+        forbid_stdout_in_lib=True,
         require_safety_comments=False,
         forbid_build_time_cuda_link=True,
         required_clippy_disallowed_types=CLIPPY_HASH_TYPES,
@@ -556,6 +643,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         forbid_vericache_cuda_per_pkg=True,
         forbid_unseeded_rng_per_pkg=True,
         forbid_unsafe_targets="all",
+        forbid_stdout_in_lib=True,
         require_safety_comments=False,
         forbid_build_time_cuda_link=True,
         required_clippy_disallowed_types=CLIPPY_HASH_AND_CLOCK_TYPES
@@ -629,14 +717,50 @@ def format_path(path: pathlib.Path, base: pathlib.Path) -> str:
         return path.as_posix()
 
 
+def _toml_str(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def render_clippy_toml(tier: TierPolicy) -> str:
+    """Render the canonical single-source `clippy.toml` for a given `TierPolicy`."""
+    lines: list[str] = [
+        f"# Generated by `just audit sync-clippy` (`makos/scripts/audit_core.py`) for tier `{tier.name}`.",
+        "# Edit `TIER_POLICIES` in `makos/scripts/audit_core.py` and re-run `just audit sync-clippy`.",
+        "",
+        "disallowed-types = [",
+    ]
+    for rule in tier.required_clippy_disallowed_types:
+        lines.append(
+            f"    {{ path = {_toml_str(rule.path)}, reason = {_toml_str(rule.reason)} }},"
+        )
+    lines.append("]")
+    if tier.required_clippy_disallowed_methods:
+        lines.append("")
+        lines.append("disallowed-methods = [")
+        for rule in tier.required_clippy_disallowed_methods:
+            lines.append(
+                f"    {{ path = {_toml_str(rule.path)}, reason = {_toml_str(rule.reason)} }},"
+            )
+        lines.append("]")
+    return "\n".join(lines) + "\n"
+
+
+def _parse_lint_list(body: str) -> set[str]:
+    lints: set[str] = set()
+    cleaned_lines = [line.split("//", 1)[0] for line in body.splitlines()]
+    for token in "\n".join(cleaned_lines).split(","):
+        lint = token.strip()
+        if lint:
+            lints.add(lint)
+    return lints
+
+
 def extract_active_crate_forbids(src_text: str) -> set[str]:
     """Return all lint names declared inside unconditional crate-root `#![forbid(...)]` attributes."""
     forbids: set[str] = set()
     for match in CRATE_FORBID_ATTR_RE.finditer(src_text):
-        for token in match.group(1).split(","):
-            lint = token.strip()
-            if lint:
-                forbids.add(lint)
+        forbids.update(_parse_lint_list(match.group(1)))
     return forbids
 
 
@@ -644,10 +768,15 @@ def extract_active_crate_denies_or_forbids(src_text: str) -> set[str]:
     """Return all lint names declared inside unconditional `#![deny(...)]` or `#![forbid(...)]` attributes."""
     lints: set[str] = set()
     for match in CRATE_DENY_OR_FORBID_ATTR_RE.finditer(src_text):
-        for token in match.group(1).split(","):
-            lint = token.strip()
-            if lint:
-                lints.add(lint)
+        lints.update(_parse_lint_list(match.group(1)))
+    return lints
+
+
+def extract_not_test_crate_denies(src_text: str) -> set[str]:
+    """Return all lint names denied unconditionally or under `#![cfg_attr(not(test), deny(...))]`."""
+    lints = extract_active_crate_denies_or_forbids(src_text)
+    for match in CRATE_NOT_TEST_DENY_RE.finditer(src_text):
+        lints.update(_parse_lint_list(match.group(1)))
     return lints
 
 
@@ -847,6 +976,8 @@ def audit_package(
     display_base: pathlib.Path,
     tree_manifest: pathlib.Path,
     failures: list[str],
+    *,
+    strict_clippy_exact: bool,
 ) -> None:
     pkg_name = pkg["name"]
     crate_dir = pathlib.Path(pkg["manifest_path"]).resolve().parent
@@ -931,7 +1062,10 @@ def audit_package(
                     f"{pkg_name} [{tier.name}]: feature `{feat_name}` must not forward `{target_feat}`"
                 )
 
-    # 2. Build scripts & target-level `#![forbid(unsafe_code)]` + `#![forbid(clippy::disallowed_*)]`.
+    # 2. Build scripts & target-level `#![forbid(unsafe_code)]`, `#![deny(clippy::disallowed_*)]`,
+    #    and production restriction lints (`unwrap_used`, `expect_used`, `panic`, `todo`,
+    #    `unimplemented`, `dbg_macro`, `print_stdout`, `undocumented_unsafe_blocks`,
+    #    `multiple_unsafe_ops_per_block`).
     if (crate_dir / "build.rs").exists():
         failures.append(
             f"{format_path(crate_dir / 'build.rs', display_base)}: build scripts are forbidden"
@@ -949,6 +1083,7 @@ def audit_package(
             src_text = src_path.read_text(encoding="utf-8")
             active_forbids = extract_active_crate_forbids(src_text)
             active_denies = extract_active_crate_denies_or_forbids(src_text)
+            not_test_denies = extract_not_test_crate_denies(src_text)
             must_forbid_unsafe = tier.forbid_unsafe_targets == "all" or (
                 tier.forbid_unsafe_targets == "non-lib" and "lib" not in kinds
             )
@@ -960,6 +1095,23 @@ def audit_package(
                 if required_lint not in active_denies:
                     failures.append(
                         f"{format_path(src_path, display_base)}: missing active `#![deny({required_lint})]` crate attribute"
+                    )
+            if tier.require_safety_comments and "lib" in kinds:
+                for unsafe_lint in REQUIRED_CUDA_UNSAFE_LINTS:
+                    if unsafe_lint not in active_denies:
+                        failures.append(
+                            f"{format_path(src_path, display_base)}: missing active `#![deny({unsafe_lint})]` crate attribute"
+                        )
+            if "lib" in kinds or "bin" in kinds:
+                for prod_lint in REQUIRED_PROD_RESTRICTION_LINTS:
+                    if prod_lint not in not_test_denies:
+                        failures.append(
+                            f"{format_path(src_path, display_base)}: missing `#![cfg_attr(not(test), deny({prod_lint}))]` crate attribute"
+                        )
+            if "lib" in kinds and tier.forbid_stdout_in_lib:
+                if "clippy::print_stdout" not in not_test_denies:
+                    failures.append(
+                        f"{format_path(src_path, display_base)}: missing `#![cfg_attr(not(test), deny(clippy::print_stdout))]` crate attribute"
                     )
 
     # 3. Resolved transitive closure: forbidden crates & build-time CUDA linkage scan across local closure.
@@ -1063,47 +1215,45 @@ def audit_package(
             actual_methods = parse_clippy_disallowed_list(
                 doc, "disallowed-methods", clippy_label, failures
             )
-            for banned in tier.required_clippy_disallowed_types:
-                if banned not in actual_types:
+            required_types = {r.path for r in tier.required_clippy_disallowed_types}
+            required_methods = {r.path for r in tier.required_clippy_disallowed_methods}
+            for banned in sorted(required_types - actual_types):
+                failures.append(
+                    f"{clippy_label}: missing active `disallowed-types` entry for `{banned}` "
+                    "(run `just audit sync-clippy`)"
+                )
+            for banned in sorted(required_methods - actual_methods):
+                failures.append(
+                    f"{clippy_label}: missing active `disallowed-methods` entry for `{banned}` "
+                    "(run `just audit sync-clippy`)"
+                )
+            if strict_clippy_exact:
+                for extra in sorted(actual_types - required_types):
                     failures.append(
-                        f"{clippy_label}: missing active `disallowed-types` entry for `{banned}`"
+                        f"{clippy_label}: unexpected `disallowed-types` entry `{extra}` "
+                        "not registered in `TIER_POLICIES` (run `just audit sync-clippy`)"
                     )
-            for banned in tier.required_clippy_disallowed_methods:
-                if banned not in actual_methods:
+                for extra in sorted(actual_methods - required_methods):
                     failures.append(
-                        f"{clippy_label}: missing active `disallowed-methods` entry for `{banned}`"
+                        f"{clippy_label}: unexpected `disallowed-methods` entry `{extra}` "
+                        "not registered in `TIER_POLICIES` (run `just audit sync-clippy`)"
                     )
 
     # 6. AST-based `// SAFETY:` verification (sole CUDA unsafe boundary).
     if tier.require_safety_comments:
         audit_safety_comments(makos_root, crate_dir, pkg_name, display_base, failures)
 
-    # 7. Scoped `ast-grep` redline rules (lexical, string-literal, and sub-crate exemptions only).
+    # 7. Scoped `ast-grep` redline rules (anti-suppression, lexical, string-literal, and sub-crate exemptions).
     audit_ast_grep_scopes(makos_root, crate_dir, pkg_name, tier, failures)
 
 
-def run_workspace_audit(repo_root: pathlib.Path) -> int:
+def discover_workspace_crates(
+    repo_root: pathlib.Path,
+    metadata: dict,
+    failures: list[str],
+) -> list[tuple[dict, TierPolicy]]:
     makos_root = (repo_root / "makos").resolve()
     templates_root = (repo_root / "templates").resolve()
-    root_manifest = (repo_root / "Cargo.toml").resolve()
-    metadata = load_cargo_metadata(root_manifest)
-
-    failures: list[str] = []
-
-    # Verify root workspace declares `vericache` and `fastrand` with `default-features = false`.
-    try:
-        root_doc = tomllib.loads(root_manifest.read_text(encoding="utf-8"))
-    except tomllib.TOMLDecodeError as err:
-        failures.append(f"root Cargo.toml has invalid TOML syntax: {err}")
-        root_doc = {}
-    ws_deps = root_doc.get("workspace", {}).get("dependencies", {})
-    for dep_name in ("vericache", "fastrand"):
-        dep_spec = ws_deps.get(dep_name)
-        if not isinstance(dep_spec, dict) or dep_spec.get("default-features") is not False:
-            failures.append(
-                f"root Cargo.toml `[workspace.dependencies]` must declare `{dep_name}` with `default-features = false`"
-            )
-
     workspace_members = set(metadata["workspace_members"])
     discovered: list[tuple[dict, TierPolicy]] = []
     for pkg in sorted(metadata["packages"], key=lambda p: p["name"]):
@@ -1123,12 +1273,45 @@ def run_workspace_audit(repo_root: pathlib.Path) -> int:
             )
             continue
         discovered.append((pkg, TIER_POLICIES[tier_name]))
+    return discovered
 
+
+def run_workspace_audit(repo_root: pathlib.Path) -> int:
+    makos_root = (repo_root / "makos").resolve()
+    root_manifest = (repo_root / "Cargo.toml").resolve()
+    metadata = load_cargo_metadata(root_manifest)
+
+    failures: list[str] = []
+
+    # Verify root workspace declares `vericache` and `fastrand` with `default-features = false`.
+    try:
+        root_doc = tomllib.loads(root_manifest.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as err:
+        failures.append(f"root Cargo.toml has invalid TOML syntax: {err}")
+        root_doc = {}
+    ws_deps = root_doc.get("workspace", {}).get("dependencies", {})
+    for dep_name in ("vericache", "fastrand"):
+        dep_spec = ws_deps.get(dep_name)
+        if not isinstance(dep_spec, dict) or dep_spec.get("default-features") is not False:
+            failures.append(
+                f"root Cargo.toml `[workspace.dependencies]` must declare `{dep_name}` with `default-features = false`"
+            )
+
+    discovered = discover_workspace_crates(repo_root, metadata, failures)
     if not discovered:
         failures.append("fail-closed: zero workspace crates discovered under `makos/` or `templates/`")
 
     for pkg, tier in discovered:
-        audit_package(pkg, tier, metadata, makos_root, repo_root, root_manifest, failures)
+        audit_package(
+            pkg,
+            tier,
+            metadata,
+            makos_root,
+            repo_root,
+            root_manifest,
+            failures,
+            strict_clippy_exact=True,
+        )
 
     if failures:
         print("MAKOS REDLINE AUDIT FAILED:", file=sys.stderr)
@@ -1138,6 +1321,52 @@ def run_workspace_audit(repo_root: pathlib.Path) -> int:
 
     summary = ", ".join(f"{pkg['name']}[{tier.name}]" for pkg, tier in discovered)
     print(f"makos redline audit OK: {len(discovered)} crates verified ({summary})")
+    return 0
+
+
+def run_sync_clippy(repo_root: pathlib.Path) -> int:
+    root_manifest = (repo_root / "Cargo.toml").resolve()
+    metadata = load_cargo_metadata(root_manifest)
+    failures: list[str] = []
+    discovered = discover_workspace_crates(repo_root, metadata, failures)
+    if failures:
+        print("SYNC CLIPPY FAILED:", file=sys.stderr)
+        for item in failures:
+            print(f"  - {item}", file=sys.stderr)
+        return 1
+
+    updated = 0
+    for pkg, tier in discovered:
+        crate_dir = pathlib.Path(pkg["manifest_path"]).resolve().parent
+        clippy_toml = crate_dir / "clippy.toml"
+        rendered = render_clippy_toml(tier)
+        prev = clippy_toml.read_text(encoding="utf-8") if clippy_toml.exists() else None
+        if prev != rendered:
+            clippy_toml.write_text(rendered, encoding="utf-8")
+            updated += 1
+            print(f"updated {format_path(clippy_toml, repo_root)} [{tier.name}]")
+
+    print(
+        f"clippy.toml sync OK: {len(discovered)} workspace crates checked, {updated} updated"
+    )
+    return 0
+
+
+def run_sync_package_clippy(target_dir: pathlib.Path) -> int:
+    pkg_dir = target_dir.resolve()
+    manifest_path = (pkg_dir / "Cargo.toml").resolve()
+    if not manifest_path.is_file():
+        print(f"SYNC PACKAGE CLIPPY FAILED: missing `{manifest_path}`", file=sys.stderr)
+        return 1
+    tier = TIER_POLICIES["model-package"]
+    clippy_toml = pkg_dir / "clippy.toml"
+    rendered = render_clippy_toml(tier)
+    prev = clippy_toml.read_text(encoding="utf-8") if clippy_toml.exists() else None
+    if prev != rendered:
+        clippy_toml.write_text(rendered, encoding="utf-8")
+        print(f"updated {clippy_toml} [{tier.name}]")
+    else:
+        print(f"clippy.toml already up to date: {clippy_toml} [{tier.name}]")
     return 0
 
 
@@ -1170,7 +1399,16 @@ def run_package_audit(repo_root: pathlib.Path, target_dir: pathlib.Path) -> int:
 
     failures: list[str] = []
     tier = TIER_POLICIES["model-package"]
-    audit_package(pkg, tier, metadata, makos_root, pkg_dir, manifest_path, failures)
+    audit_package(
+        pkg,
+        tier,
+        metadata,
+        makos_root,
+        pkg_dir,
+        manifest_path,
+        failures,
+        strict_clippy_exact=False,
+    )
 
     if failures:
         print(f"PACKAGE REDLINE AUDIT FAILED ({pkg['name']}):", file=sys.stderr)
@@ -1187,20 +1425,27 @@ def run_package_audit(repo_root: pathlib.Path, target_dir: pathlib.Path) -> int:
 
 def main(argv: list[str]) -> int:
     require_tool("cargo")
-    require_tool("ast-grep")
 
     if len(argv) == 3 and argv[1] == "workspace":
+        require_tool("ast-grep")
         return run_workspace_audit(pathlib.Path(argv[2]).resolve())
     if len(argv) == 4 and argv[1] == "package":
+        require_tool("ast-grep")
         return run_package_audit(
             pathlib.Path(argv[2]).resolve(),
             pathlib.Path(argv[3]).resolve(),
         )
+    if len(argv) == 3 and argv[1] == "sync-clippy":
+        return run_sync_clippy(pathlib.Path(argv[2]).resolve())
+    if len(argv) == 3 and argv[1] == "sync-package-clippy":
+        return run_sync_package_clippy(pathlib.Path(argv[2]).resolve())
 
     print(
         "Usage:\n"
         "  audit_core.py workspace <makos-repo-root>\n"
-        "  audit_core.py package <makos-repo-root> <target-model-package-dir>",
+        "  audit_core.py package <makos-repo-root> <target-model-package-dir>\n"
+        "  audit_core.py sync-clippy <makos-repo-root>\n"
+        "  audit_core.py sync-package-clippy <target-model-package-dir>",
         file=sys.stderr,
     )
     return 2

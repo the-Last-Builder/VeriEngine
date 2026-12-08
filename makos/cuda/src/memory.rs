@@ -723,11 +723,7 @@ impl VmmStatePool {
             // SAFETY: `base_ptr` and `phys_handle` are both `reserved_bytes` aligned to `granularity`.
             let rc = unsafe { (driver.cuMemMap)(base_ptr, reserved_bytes, 0, phys_handle, 0) };
             if let Err(err) = driver.check(rc, "cuMemMap") {
-                // SAFETY: Release physical allocation and VA reservation on map failure.
-                unsafe {
-                    let _ = (driver.cuMemRelease)(phys_handle);
-                    let _ = (driver.cuMemAddressFree)(base_ptr, reserved_bytes);
-                }
+                release_vmm_allocation(driver, base_ptr, reserved_bytes, phys_handle, false);
                 return Err(err);
             }
 
@@ -741,12 +737,7 @@ impl VmmStatePool {
             // SAFETY: Granting RW access to the mapped `[base_ptr, base_ptr + reserved_bytes)` range.
             let rc = unsafe { (driver.cuMemSetAccess)(base_ptr, reserved_bytes, &access, 1) };
             if let Err(err) = driver.check(rc, "cuMemSetAccess") {
-                // SAFETY: Unmap, release handle, and free VA range on failure.
-                unsafe {
-                    let _ = (driver.cuMemUnmap)(base_ptr, reserved_bytes);
-                    let _ = (driver.cuMemRelease)(phys_handle);
-                    let _ = (driver.cuMemAddressFree)(base_ptr, reserved_bytes);
-                }
+                release_vmm_allocation(driver, base_ptr, reserved_bytes, phys_handle, true);
                 return Err(err);
             }
             (base_ptr, reserved_bytes, phys_handle)
@@ -762,12 +753,7 @@ impl VmmStatePool {
         if let Err(err) = zero_res {
             let _lifecycle = ctx.lock_context_lifecycle();
             let _ = ctx.bind_current();
-            // SAFETY: Tear down VMM mapping on failure.
-            unsafe {
-                let _ = (driver.cuMemUnmap)(base_ptr, reserved_bytes);
-                let _ = (driver.cuMemRelease)(phys_handle);
-                let _ = (driver.cuMemAddressFree)(base_ptr, reserved_bytes);
-            }
+            release_vmm_allocation(driver, base_ptr, reserved_bytes, phys_handle, true);
             return Err(err);
         }
 
@@ -1343,17 +1329,35 @@ impl VmmStatePool {
     }
 }
 
+/// Tears down a VMM allocation in exact reverse order (optional unmap -> release -> free VA).
+fn release_vmm_allocation(
+    driver: &crate::sys::CudaDriver,
+    base_ptr: CUdeviceptr,
+    reserved_bytes: usize,
+    phys_handle: CUmemGenericAllocationHandle,
+    mapped: bool,
+) {
+    if mapped {
+        // SAFETY: `[base_ptr, base_ptr + reserved_bytes)` was mapped by `cuMemMap` on the active context.
+        let _ = unsafe { (driver.cuMemUnmap)(base_ptr, reserved_bytes) };
+    }
+    // SAFETY: `phys_handle` was created by `cuMemCreate` and is released once.
+    let _ = unsafe { (driver.cuMemRelease)(phys_handle) };
+    // SAFETY: `[base_ptr, base_ptr + reserved_bytes)` was reserved by `cuMemAddressReserve` and is now unmapped.
+    let _ = unsafe { (driver.cuMemAddressFree)(base_ptr, reserved_bytes) };
+}
+
 impl Drop for VmmStatePool {
     fn drop(&mut self) {
         let _lifecycle = self.ctx.lock_context_lifecycle();
         if self.ctx.bind_current().is_ok() {
-            let driver = self.ctx.driver();
-            // SAFETY: Unmap, release physical handle, and free reserved VA range in exact reverse order.
-            unsafe {
-                let _ = (driver.cuMemUnmap)(self.base_ptr, self.reserved_bytes);
-                let _ = (driver.cuMemRelease)(self.phys_handle);
-                let _ = (driver.cuMemAddressFree)(self.base_ptr, self.reserved_bytes);
-            }
+            release_vmm_allocation(
+                self.ctx.driver(),
+                self.base_ptr,
+                self.reserved_bytes,
+                self.phys_handle,
+                true,
+            );
         }
     }
 }

@@ -313,17 +313,18 @@ impl InputStagingRing {
 
         let cur = self.active;
         let offset = self.slots[cur].cursor;
-        self.slots[cur].buf.as_mut_slice()[offset..offset + len].copy_from_slice(src);
-        let pinned_ptr = self.slots[cur].buf.as_ptr();
+        let staged = &mut self.slots[cur].buf.as_mut_slice()[offset..offset + len];
+        staged.copy_from_slice(src);
+        let pinned_src_ptr = staged.as_ptr();
         ctx.bind_current()?;
-        // SAFETY: `pinned_ptr + offset` lies inside `self.slots[cur].buf` (pinned host memory
-        // whose `h2d_done` event will be synchronized before reuse, and `LoadedGraph::drop`
-        // synchronizes `stream` before `input_staging` drops); `dst_dev_ptr` is caller-validated
-        // within a live `DeviceBuffer` of at least `len` bytes.
+        // SAFETY: `pinned_src_ptr` points to `len` initialized bytes inside `self.slots[cur].buf`
+        // (pinned host memory whose `h2d_done` event will be synchronized before reuse, and
+        // `LoadedGraph::drop` synchronizes `stream` before `input_staging` drops); `dst_dev_ptr`
+        // is caller-validated within a live `DeviceBuffer` of at least `len` bytes.
         let rc = unsafe {
             (ctx.driver().cuMemcpyHtoDAsync)(
                 dst_dev_ptr,
-                pinned_ptr.add(offset) as *const c_void,
+                pinned_src_ptr as *const c_void,
                 len,
                 stream.raw(),
             )

@@ -8,6 +8,10 @@ default:
 makos:
     script/dev exec bash -lc 'ast-grep test -c makos/sgconfig.yml --skip-snapshot-tests && ./makos/scripts/audit-redlines.sh'
 
+# Regenerate all workspace crate-local `clippy.toml` files from `TIER_POLICIES` in `makos/scripts/audit_core.py`.
+sync-clippy:
+    script/dev exec python3 makos/scripts/audit_core.py sync-clippy .
+
 # Run tree-sitter-verus ast-grep rule tests and TCB whitelist audits across VeriCache (runs in makos-verify).
 vericache:
     script/verify exec just --justfile vericache/Justfile audit

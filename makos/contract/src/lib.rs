@@ -1,6 +1,17 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::dbg_macro,
+        clippy::print_stdout,
+    )
+)]
 
 //! Token-level northbound serving contract (`Scheduler`, `RequestLedger`, `StepOutputs`,
 //! `Capabilities`, `History::Boundary`), model-agnostic driver projection, and zero-GPU

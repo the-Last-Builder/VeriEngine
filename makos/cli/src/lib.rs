@@ -1,6 +1,16 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::dbg_macro,
+    )
+)]
 
 //! Frontend-free, model-agnostic CLI framework (`verify`, `run`, `record`, `test`, `diff`) and
 //! offline verification/debug adapters ([`GpuLogitsRunner`], [`GpuSpanDiffRunner`],

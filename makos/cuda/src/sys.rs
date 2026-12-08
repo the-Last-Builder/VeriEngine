@@ -152,14 +152,12 @@ impl CUlaunchAttribute {
             _pad: 0,
             value: [0u64; 8],
         };
-        let bytes = attr.value.as_mut_ptr() as *mut u32;
-        // SAFETY: `attr.value` is `[u64; 8]` (64 bytes, 8-byte aligned), which holds
-        // the 3-element `u32` cluster dimension struct (`struct { unsigned x, y, z; }`) at offset 0.
-        unsafe {
-            *bytes = dims[0];
-            *bytes.add(1) = dims[1];
-            *bytes.add(2) = dims[2];
-        }
+        let d0 = dims[0].to_ne_bytes();
+        let d1 = dims[1].to_ne_bytes();
+        let d2 = dims[2].to_ne_bytes();
+        attr.value[0] =
+            u64::from_ne_bytes([d0[0], d0[1], d0[2], d0[3], d1[0], d1[1], d1[2], d1[3]]);
+        attr.value[1] = u64::from_ne_bytes([d2[0], d2[1], d2[2], d2[3], 0, 0, 0, 0]);
         attr
     }
 
@@ -323,15 +321,16 @@ impl DynLib {
                     name: cand.to_owned(),
                 });
             }
-            // SAFETY: `libc::dlerror` returns either null or a valid NUL-terminated error string
-            // owned by the dynamic linker until the next dl* call on this thread.
-            let err_str = unsafe {
-                let ptr = libc::dlerror();
-                if ptr.is_null() {
-                    "unknown dlopen error".to_owned()
-                } else {
-                    CStr::from_ptr(ptr).to_string_lossy().into_owned()
-                }
+            // SAFETY: `libc::dlerror` is safe to invoke on the thread that just called `dlopen`.
+            let err_ptr = unsafe { libc::dlerror() };
+            let err_str = if err_ptr.is_null() {
+                "unknown dlopen error".to_owned()
+            } else {
+                // SAFETY: Non-null `err_ptr` from `libc::dlerror` is a valid NUL-terminated C string
+                // owned by the dynamic linker until the next dl* call on this thread.
+                unsafe { CStr::from_ptr(err_ptr) }
+                    .to_string_lossy()
+                    .into_owned()
             };
             errors.push(format!("{cand}: {err_str}"));
         }
@@ -577,12 +576,10 @@ impl CudaDriver {
         }
         let mut name_ptr: *const c_char = std::ptr::null();
         let mut desc_ptr: *const c_char = std::ptr::null();
-        // SAFETY: `cuGetErrorName` and `cuGetErrorString` write static C string pointers into
-        // valid stack out-parameters and never fail fatally.
-        unsafe {
-            let _ = (self.cuGetErrorName)(rc, &mut name_ptr);
-            let _ = (self.cuGetErrorString)(rc, &mut desc_ptr);
-        }
+        // SAFETY: `cuGetErrorName` writes a static C string pointer into a valid stack out-parameter.
+        let _ = unsafe { (self.cuGetErrorName)(rc, &mut name_ptr) };
+        // SAFETY: `cuGetErrorString` writes a static C string pointer into a valid stack out-parameter.
+        let _ = unsafe { (self.cuGetErrorString)(rc, &mut desc_ptr) };
         // SAFETY: Pointers returned by `cuGetErrorName` / `cuGetErrorString` are static
         // NUL-terminated strings when non-null.
         let name = unsafe {
@@ -719,28 +716,26 @@ impl CublasLtLib {
         let name = self
             .cublasLtGetStatusName
             .map(|f| {
-                // SAFETY: `cublasLtGetStatusName` returns a static NUL-terminated string or null.
-                unsafe {
-                    let p = f(rc);
-                    if p.is_null() {
-                        format!("cublasStatus({rc})")
-                    } else {
-                        CStr::from_ptr(p).to_string_lossy().into_owned()
-                    }
+                // SAFETY: `cublasLtGetStatusName` accepts any `cublasStatus_t` and returns a static string or null.
+                let p = unsafe { f(rc) };
+                if p.is_null() {
+                    format!("cublasStatus({rc})")
+                } else {
+                    // SAFETY: Non-null pointer returned by `cublasLtGetStatusName` is a static NUL-terminated C string.
+                    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
                 }
             })
             .unwrap_or_else(|| format!("cublasStatus({rc})"));
         let desc = self
             .cublasLtGetStatusString
             .map(|f| {
-                // SAFETY: `cublasLtGetStatusString` returns a static NUL-terminated string or null.
-                unsafe {
-                    let p = f(rc);
-                    if p.is_null() {
-                        "cuBLASLt call failed".to_owned()
-                    } else {
-                        CStr::from_ptr(p).to_string_lossy().into_owned()
-                    }
+                // SAFETY: `cublasLtGetStatusString` accepts any `cublasStatus_t` and returns a static string or null.
+                let p = unsafe { f(rc) };
+                if p.is_null() {
+                    "cuBLASLt call failed".to_owned()
+                } else {
+                    // SAFETY: Non-null pointer returned by `cublasLtGetStatusString` is a static NUL-terminated C string.
+                    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
                 }
             })
             .unwrap_or_else(|| "cuBLASLt call failed".to_owned());

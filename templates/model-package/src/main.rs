@@ -1,6 +1,16 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::dbg_macro,
+    )
+)]
 
 //! Minimal standalone CLI binary entrypoint wiring the 2-layer exact-oracle Toy model
 //! into the frontend-free `makos-cli` runner (`verify`, `run`, `record`, `test`, `diff`).
