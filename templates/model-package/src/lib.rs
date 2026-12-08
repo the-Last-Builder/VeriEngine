@@ -24,12 +24,11 @@ pub mod weights;
 
 use std::collections::BTreeMap;
 
-use makos_contract::{Capabilities, ModelPackage, StepBatch, StepDispatch, StepInputs};
-use makos_pool::StateSpec;
-use makos_step::StepGraph;
+use makos::ir::StepGraph;
+use makos::model::{Capabilities, ModelPackage, StateSpec, StepBatch, StepDispatch, StepInputs};
 
 pub use config::ToyModelConfig;
-pub use makos_contract::pack_page_tables;
+pub use makos::model::pack_page_tables;
 pub use oracle::ToyOracle;
 pub use state::{KV_STATE_NAME, REC_STATE_NAME, toy_state_specs};
 pub use steps::{
@@ -97,13 +96,13 @@ impl ModelPackage for ToyModelPackage {
 mod tests {
     use std::fs;
 
-    use makos_contract::{
-        AbortFlag, GraphRoleBindings, History, QueuedRequest, RequestId, SamplingParams,
-        SchedulerDriver, SimConfig, SimScheduler, TenantId, TerminalState,
+    use makos::ir::{InputRole, ModuleKind, OutputRole, RankAssignment, splice_and_verify, verify};
+    use makos::model::{
+        AbortFlag, GraphRoleBindings, History, QueuedRequest, RequestId, SamplingParams, TenantId,
     };
-    use makos_step::{
-        InputRole, OutputRole, RankAssignment, SafetensorsDir, resolve_weight_bind,
-        splice_and_verify, verify,
+    use makos_testing::gpu::TerminalState;
+    use makos_testing::sim::{
+        SafetensorsDir, SchedulerDriver, SimConfig, SimScheduler, resolve_weight_bind,
     };
 
     use super::*;
@@ -168,7 +167,7 @@ mod tests {
         let alt_kernel = ToyKernelArtifact {
             sha256: std::iter::repeat_n('f', 64).collect(),
             source: "toy_kernels_alt.cubin".to_owned(),
-            kind: makos_step::ModuleKind::Cubin,
+            kind: ModuleKind::Cubin,
             target_sm: "sm_120".to_owned(),
         };
         let cand = build_alt_residual_candidate(&cfg, &alt_kernel);

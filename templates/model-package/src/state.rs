@@ -1,8 +1,7 @@
 //! Opaque byte-level persistent state declarations (`Paged` KV + `PerSeq` recurrent slot).
 
-use makos_contract::state_spec_to_decl;
-use makos_pool::StateSpec;
-use makos_step::StateDecl;
+use makos::ir::StateDecl;
+use makos::model::{StateSpec, state_spec_to_decl};
 
 use crate::config::ToyModelConfig;
 

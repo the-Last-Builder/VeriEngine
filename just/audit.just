@@ -4,13 +4,21 @@ set working-directory := '..'
 default:
     @just --list audit
 
-# Run ast-grep rule self-tests, redline scans, and Cargo dependency audits for makos.
+# Run ast-grep rule self-tests, redline scans, Cargo dependency audits, and PUBLIC_API.rs drift check for makos.
 makos:
-    script/dev exec bash -lc 'ast-grep test -c makos/sgconfig.yml --skip-snapshot-tests && ./makos/scripts/audit-redlines.sh'
+    script/dev exec bash -euo pipefail -c 'ast-grep test -c makos/sgconfig.yml --skip-snapshot-tests && ./makos/scripts/audit-redlines.sh && python3 makos/scripts/gen_public_api.py check .'
 
 # Regenerate all workspace crate-local `clippy.toml` files from `TIER_POLICIES` in `makos/scripts/audit_core.py`.
 sync-clippy:
     script/dev exec python3 makos/scripts/audit_core.py sync-clippy .
+
+# Regenerate `makos/sdk/PUBLIC_API.rs` from compiler `rustdoc` JSON.
+sync-api:
+    script/dev exec python3 makos/scripts/gen_public_api.py write .
+
+# Verify `makos/sdk/PUBLIC_API.rs` matches compiler `rustdoc` JSON byte-for-byte with zero internal leaks.
+api:
+    script/dev exec python3 makos/scripts/gen_public_api.py check .
 
 # Run tree-sitter-verus ast-grep rule tests and TCB whitelist audits across VeriCache (runs in makos-verify).
 vericache:

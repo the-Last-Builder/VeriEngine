@@ -3,13 +3,14 @@
 
 use std::collections::BTreeMap;
 
-use makos_contract::{StepBatch, StepDispatch, StepInputs};
-use makos_pool::{recommended_frame_size, recommended_per_seq_frame_size};
-use makos_step::{
+use makos::ir::{
     BatchRole, Candidate, CandidateProvenance, CandidateTarget, DType, InputRole, LaunchArg,
     LaunchDecl, LaunchTarget, ManifestBindings, ModuleDecl, ModuleKind, OpImpl, OutputRole,
     ProvenanceKind, ScalarExpr, StepBuilder, StepGraph, VerifyErrors, WeightBind,
     parse_op_manifest_toml,
+};
+use makos::model::{
+    StepBatch, StepDispatch, StepInputs, recommended_frame_size, recommended_per_seq_frame_size,
 };
 
 use crate::config::ToyModelConfig;
@@ -18,7 +19,7 @@ use crate::weights::l0_qkv_weight_bind;
 
 const TOY_OPS_TOML: &str = include_str!("../kernels/ops.toml");
 
-/// Canonical graph key inside [`makos_contract::ModelPackage::build_reference_graphs`].
+/// Canonical graph key inside [`makos::model::ModelPackage::build_reference_graphs`].
 pub const TOY_GRAPH_NAME: &str = "reference";
 /// Canonical `ProgramKind::Step` name inside the Toy `StepGraph`.
 pub const TOY_STEP_PROGRAM: &str = "forward_step";

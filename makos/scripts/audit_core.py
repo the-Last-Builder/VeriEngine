@@ -571,8 +571,8 @@ TIER_POLICIES: dict[str, TierPolicy] = {
             ),
         ),
     ),
-    "model-package": TierPolicy(
-        name="model-package",
+    "sdk-facade": TierPolicy(
+        name="sdk-facade",
         allowed_core_deps=frozenset(
             {
                 "makos-step",
@@ -582,6 +582,58 @@ TIER_POLICIES: dict[str, TierPolicy] = {
                 "makos-runtime",
                 "makos-cli",
                 "makos-serve",
+            }
+        ),
+        allowed_core_dev_deps=frozenset(
+            {
+                "makos-step",
+                "makos-pool",
+                "makos-contract",
+                "makos-verify",
+                "makos-runtime",
+                "makos-cli",
+                "makos-serve",
+            }
+        ),
+        allow_vericache_cuda_feature=False,
+        forbidden_direct_deps=VERICACHE_INTERNAL_CRATES
+        | CUDA_SYS_CRATES
+        | {"makos-cuda", "vericache"},
+        forbidden_transitive_deps=CUDA_SYS_CRATES,
+        forbid_vericache_cuda_per_pkg=False,
+        forbid_unseeded_rng_per_pkg=False,
+        forbid_unsafe_targets="all",
+        forbid_stdout_in_lib=True,
+        require_safety_comments=False,
+        forbid_build_time_cuda_link=True,
+        required_clippy_disallowed_types=CLIPPY_HASH_TYPES + CLIPPY_VERICACHE_DIRECT_TYPES,
+        required_clippy_disallowed_methods=CLIPPY_VERICACHE_DIRECT_METHODS
+        + CLIPPY_DEBUG_ENGINE_METHODS,
+        ast_grep_scopes=(
+            AstGrepScope(
+                ("src",),
+                (
+                    "no-allow-disallowed-lint",
+                    "no-model-or-buffer-literals",
+                    "no-dynamic-cuda-alloc",
+                    "no-raw-cuda-alloc",
+                ),
+            ),
+        ),
+    ),
+    "testing-facade": TierPolicy(
+        name="testing-facade",
+        allowed_core_deps=frozenset(
+            {
+                "makos-step",
+                "makos-pool",
+                "makos-contract",
+                "makos-verify",
+                "makos-runtime",
+                "makos-cli",
+                "makos-serve",
+                "makos-cuda",
+                "vericache",
             }
         ),
         allowed_core_dev_deps=frozenset(
@@ -610,14 +662,41 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         required_clippy_disallowed_methods=(),
         ast_grep_scopes=(
             AstGrepScope(
+                (".",),
+                (
+                    "no-allow-disallowed-lint",
+                    "no-model-or-buffer-literals",
+                    "no-dynamic-cuda-alloc",
+                    "no-raw-cuda-alloc",
+                ),
+            ),
+        ),
+    ),
+    "model-package": TierPolicy(
+        name="model-package",
+        allowed_core_deps=frozenset({"makos"}),
+        allowed_core_dev_deps=frozenset({"makos", "makos-testing"}),
+        allow_vericache_cuda_feature=False,
+        forbidden_direct_deps=VERICACHE_INTERNAL_CRATES
+        | CUDA_SYS_CRATES
+        | {"makos-cuda", "vericache"},
+        forbidden_transitive_deps=CUDA_SYS_CRATES,
+        forbid_vericache_cuda_per_pkg=False,
+        forbid_unseeded_rng_per_pkg=False,
+        forbid_unsafe_targets="all",
+        forbid_stdout_in_lib=True,
+        require_safety_comments=False,
+        forbid_build_time_cuda_link=True,
+        required_clippy_disallowed_types=CLIPPY_HASH_TYPES,
+        required_clippy_disallowed_methods=(),
+        ast_grep_scopes=(
+            AstGrepScope(
                 ("src",),
                 (
                     "no-allow-disallowed-lint",
                     "no-cuda-dep",
                     "no-dynamic-cuda-alloc",
                     "no-raw-cuda-alloc",
-                    "no-direct-vericache-ops",
-                    "no-debug-engine-api",
                 ),
             ),
             AstGrepScope(
@@ -663,13 +742,16 @@ CRATE_TIER_MAP: dict[str, str] = {
     "makos-runtime": "runtime-core",
     "makos-cli": "cli-driver",
     "makos-serve": "edge-serve",
+    "makos": "sdk-facade",
+    "makos-testing": "testing-facade",
     "makos-model-package-template": "model-package",
 }
 
 
 def is_core_dep(dep_name: str) -> bool:
     return (
-        dep_name.startswith("makos-")
+        dep_name == "makos"
+        or dep_name.startswith("makos-")
         or dep_name.startswith("vericache")
         or dep_name in {"transfer", "foundation"}
     )

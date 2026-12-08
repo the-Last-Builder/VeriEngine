@@ -1550,6 +1550,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
+name = "makos"
+version = "0.1.0"
+dependencies = [
+ "makos-cli",
+ "makos-contract",
+ "makos-pool",
+ "makos-runtime",
+ "makos-serve",
+ "makos-step",
+ "makos-verify",
+]
+
+[[package]]
 name = "makos-cli"
 version = "0.1.0"
 dependencies = [
@@ -1589,16 +1602,10 @@ dependencies = [
 name = "makos-model-package-template"
 version = "0.1.0"
 dependencies = [
- "makos-cli",
- "makos-contract",
- "makos-cuda",
- "makos-pool",
- "makos-runtime",
- "makos-step",
- "makos-verify",
+ "makos",
+ "makos-testing",
  "serde",
  "serde_json",
- "vericache",
 ]
 
 [[package]]
@@ -1654,6 +1661,21 @@ dependencies = [
  "serde_json",
  "sha2",
  "toml",
+]
+
+[[package]]
+name = "makos-testing"
+version = "0.1.0"
+dependencies = [
+ "makos-cli",
+ "makos-contract",
+ "makos-cuda",
+ "makos-pool",
+ "makos-runtime",
+ "makos-serve",
+ "makos-step",
+ "makos-verify",
+ "vericache",
 ]
 
 [[package]]

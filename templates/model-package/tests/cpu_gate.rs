@@ -8,20 +8,19 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use makos_cli::{run_verify_with_package, try_parse_cli_from};
-use makos_contract::{GraphRoleBindings, ModelPackage, StepBatch, StepInputs};
+use makos::app::{run_verify_with_package, try_parse_cli_from};
+use makos::ir::{ProfileKind, StateKind, resolve_profile};
+use makos::model::{
+    GraphRoleBindings, ModelPackage, PoolError, StateSpec, StepBatch, StepInputs,
+    recommended_frame_size, recommended_per_seq_frame_size,
+};
 use makos_model_package_template::{
     KV_STATE_NAME, REC_STATE_NAME, TOY_GRAPH_NAME, TOY_STEP_PROGRAM, ToyKernelBundle,
     ToyModelConfig, ToyModelPackage, ToyOracle, ToyWeights, pack_page_tables,
 };
-use makos_pool::{
-    KeyNamespace, Lease, PAGED_ARENA, PER_SEQ_ARENA, Pool, PoolConfig, PoolError, StateSpec,
-    TierKind, layout_fingerprint, recommended_frame_size, recommended_per_seq_frame_size,
-};
-use makos_step::{ProfileKind, StateKind, resolve_profile};
-use vericache::{
-    ArenaConfig, CacheConfig, DramTierConfig, EvictMode, ExternalStream, HostBacking, HostPinning,
-    VeriCache,
+use makos_testing::pool::{
+    ExternalStream, KeyNamespace, Lease, PAGED_ARENA, PER_SEQ_ARENA, Pool, PoolConfig,
+    evict_and_reclaim_cpu_dram, layout_fingerprint, open_cpu_test_cache,
 };
 
 #[test]
@@ -41,47 +40,14 @@ fn toy_model_passes_cpu_vericache_pool_and_oracle_gate() {
     let pool = Pool::new(PoolConfig::from_specs(&specs, 16, 4).unwrap(), ns).unwrap();
     let mut oracle = ToyOracle::new(cfg.clone(), weights);
 
-    let vc_cfg = CacheConfig::multi_arena(
-        0,
-        vec![
-            ArenaConfig {
-                id: PAGED_ARENA,
-                name: "paged".to_owned(),
-                block_size: frame_size,
-                reserved_prefix_blocks: 0,
-                gpu: None,
-                dram: Some(DramTierConfig {
-                    num_blocks: 16,
-                    backing: HostBacking::Owned { alignment: 4096 },
-                    pinning: HostPinning::None,
-                    rdma_capable: false,
-                }),
-                nvme: None,
-            },
-            ArenaConfig {
-                id: PER_SEQ_ARENA,
-                name: "per_seq".to_owned(),
-                block_size: per_seq_frame_size,
-                reserved_prefix_blocks: 1,
-                gpu: None,
-                dram: Some(DramTierConfig {
-                    num_blocks: 4,
-                    backing: HostBacking::Owned { alignment: 4096 },
-                    pinning: HostPinning::None,
-                    rdma_capable: false,
-                }),
-                nvme: None,
-            },
-        ],
-    )
-    .with_version_quota(1 << 20);
-    let mut cache = VeriCache::open(vc_cfg).expect("open CPU VeriCache");
+    let mut cache = open_cpu_test_cache(frame_size, 16, Some((per_seq_frame_size, 4)))
+        .expect("open CPU VeriCache");
     let s0 = cache
         .register_stream(ExternalStream::new(0x1000).unwrap())
         .unwrap();
     let (mut lease_a, plan_a) = pool.lease(&mut cache, 16).unwrap();
     assert!(lease_a.slot_id().unwrap() >= 1);
-    oracle.apply_copy_plan(&plan_a);
+    oracle.apply_state_copies(&plan_a.page_copies, plan_a.slot_copy, &plan_a.zero_slots);
 
     // Multi-token prompt step (length 10, crossing 8-token page boundary).
     let prompt: Vec<u32> = (1..=10).collect();
@@ -112,7 +78,11 @@ fn toy_model_passes_cpu_vericache_pool_and_oracle_gate() {
         .unwrap();
     assert_eq!(fork_plan.page_copies.len(), 1);
     assert!(fork_plan.slot_copy.is_some());
-    oracle.apply_copy_plan(&fork_plan);
+    oracle.apply_state_copies(
+        &fork_plan.page_copies,
+        fork_plan.slot_copy,
+        &fork_plan.zero_slots,
+    );
 
     // Next token step on both branches must produce bit-identical logits.
     let make_single = |lease: &Lease, tok: u32, pos: u32| StepBatch {
@@ -141,14 +111,7 @@ fn toy_model_passes_cpu_vericache_pool_and_oracle_gate() {
     drop(ckpt_b);
     drop(lease_a);
     let _ = pool.poll(&mut cache).unwrap();
-    for arena in [PAGED_ARENA, PER_SEQ_ARENA] {
-        let mut entries = Vec::new();
-        cache.snapshot_resident(arena, TierKind::Dram, &mut entries);
-        for entry in entries {
-            let _ = cache.evict(arena, entry.key, TierKind::Dram, EvictMode::IfUnpinned);
-        }
-        let _ = cache.reclaim(arena, TierKind::Dram, 32);
-    }
+    evict_and_reclaim_cpu_dram(&mut cache, &[PAGED_ARENA, PER_SEQ_ARENA]);
     assert_eq!(pool.stats(&cache).free_pages, 16);
     assert_eq!(pool.stats(&cache).free_slots, 3);
     cache.shutdown().unwrap();

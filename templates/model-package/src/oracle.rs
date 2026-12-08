@@ -3,8 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use makos_contract::StepBatch;
-use makos_pool::NULL_SLOT_ID;
+use makos::model::{NULL_SLOT_ID, StepBatch};
 
 use crate::config::ToyModelConfig;
 use crate::state::{KV_STATE_NAME, REC_STATE_NAME};
@@ -56,10 +55,15 @@ impl ToyOracle {
         }
     }
 
-    /// Mirrors a `makos_pool::CopyPlan` in the oracle's physical page/slot tables.
-    pub fn apply_copy_plan(&mut self, plan: &makos_pool::CopyPlan) {
+    /// Mirrors page/slot copy and zeroing actions in the oracle's physical page/slot tables.
+    pub fn apply_state_copies(
+        &mut self,
+        page_copies: &[(u32, u32)],
+        slot_copy: Option<(u32, u32)>,
+        zero_slots: &[u32],
+    ) {
         let page_elems = (self.cfg.tokens_per_page as usize) * 2 * (self.cfg.hidden_size as usize);
-        for &(src_page, dst_page) in &plan.page_copies {
+        for &(src_page, dst_page) in page_copies {
             let copied = self
                 .kv_pages
                 .get(&src_page)
@@ -67,7 +71,7 @@ impl ToyOracle {
                 .unwrap_or_else(|| vec![0.0f32; page_elems]);
             self.kv_pages.insert(dst_page, copied);
         }
-        if let Some((src_slot, dst_slot)) = plan.slot_copy {
+        if let Some((src_slot, dst_slot)) = slot_copy {
             let copied = self
                 .rec_slots
                 .get(&src_slot)
@@ -75,7 +79,7 @@ impl ToyOracle {
                 .unwrap_or_else(|| vec![0.0f32; self.cfg.hidden_size as usize]);
             self.rec_slots.insert(dst_slot, copied);
         }
-        for &slot_id in &plan.zero_slots {
+        for &slot_id in zero_slots {
             if slot_id != NULL_SLOT_ID {
                 self.rec_slots
                     .insert(slot_id, vec![0.0f32; self.cfg.hidden_size as usize]);

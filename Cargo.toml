@@ -17,6 +17,8 @@ members = [
     "makos/verify",
     "makos/cli",
     "makos/serve",
+    "makos/sdk",
+    "makos/testing",
     "templates/model-package",
 ]
 # Keep the verified core fast to check by default; use --workspace for edge crates.
@@ -47,6 +49,8 @@ makos-runtime = { path = "makos/runtime" }
 makos-verify = { path = "makos/verify" }
 makos-cli = { path = "makos/cli" }
 makos-serve = { path = "makos/serve" }
+makos = { path = "makos/sdk" }
+makos-testing = { path = "makos/testing" }
 arrow-array = { version = "54", default-features = false }
 arrow-schema = { version = "54", default-features = false }
 parquet = { version = "54", default-features = false, features = ["arrow", "snap"] }

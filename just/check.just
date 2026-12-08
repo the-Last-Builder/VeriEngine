@@ -1,6 +1,6 @@
 set working-directory := '..'
 
-makos_pkgs := "-p makos-pool -p makos-step -p makos-contract -p makos-cuda -p makos-runtime -p makos-verify -p makos-cli -p makos-model-package-template"
+makos_pkgs := "-p makos-pool -p makos-step -p makos-contract -p makos-cuda -p makos-runtime -p makos-verify -p makos-cli -p makos -p makos-testing -p makos-model-package-template"
 
 [private]
 default:
@@ -13,6 +13,7 @@ makos:
         cargo clippy {{makos_pkgs}} --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods && \
         ast-grep test -c makos/sgconfig.yml --skip-snapshot-tests && \
         ./makos/scripts/audit-redlines.sh && \
+        python3 makos/scripts/gen_public_api.py check . && \
         cargo test -p makos-pool -p makos-step -p makos-contract -p makos-verify && \
         cargo test -p makos-cuda --lib -- --skip ::gpu_tests:: && \
         cargo test -p makos-runtime --lib && \
@@ -25,7 +26,7 @@ makos:
 serve:
     script/dev exec bash -euo pipefail -c '\
         cargo fmt -p makos-serve -- --check && \
-        cargo clippy -p makos-serve --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods && \
+        cargo clippy -p makos-serve -p makos -p makos-testing --features makos/serve,makos-testing/serve --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods && \
         ./makos/scripts/audit-redlines.sh && \
         cargo test -p makos-serve \
     '

@@ -20,16 +20,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use makos_cli::{
-    CliCommand, ModelTokenizer, run_cli_args, run_verify_with_package, try_parse_cli_env,
+use makos::app::{
+    CliCommand, ModelRuntimeBundle, ModelTokenizer, run_cli_args, run_verify_with_package,
+    try_parse_cli_env,
 };
-use makos_contract::ChatMessage;
+use makos::ir::{DType, Diagnostic, ModuleKind, sha256_hex};
+use makos::model::ChatMessage;
 use makos_model_package_template::{
     KV_STATE_NAME, REC_STATE_NAME, TOY_GRAPH_NAME, ToyKernelArtifact, ToyKernelBundle,
     ToyModelConfig, ToyModelPackage, ToyWeights,
 };
-use makos_runtime::ModelRuntimeBundle;
-use makos_step::{DType, Diagnostic, ModuleKind, sha256_hex};
 
 struct ToyByteTokenizer {
     vocab_size: usize,

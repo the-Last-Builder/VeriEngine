@@ -17,21 +17,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use makos_contract::{ModelPackage, StepBatch, StepInputs};
-use makos_cuda::{
-    CudaContext, Engine, EngineConfig, RankAssignment, ResidentCacheConfig, SafetensorsDir,
-    StatePoolCapacity, sha256_hex,
+use makos::ir::{
+    DType, ErrorCategory, LaunchArg, ModuleKind, RankAssignment, ScalarExpr, sha256_hex,
+    splice_and_verify, verify,
 };
+use makos::model::{ModelPackage, StepBatch, StepInputs, recommended_frame_size};
 use makos_model_package_template::{
     BUF_LOGITS_OUT, KV_STATE_NAME, REC_STATE_NAME, TOY_GRAPH_NAME, TOY_STEP_PROGRAM,
     ToyKernelArtifact, ToyKernelBundle, ToyModelConfig, ToyModelPackage, ToyOracle, ToyWeights,
     build_alt_residual_candidate, build_toy_step_graph, pack_page_tables,
 };
-use makos_pool::{
-    KeyNamespace, Pool, PoolConfig, TierKind, layout_fingerprint, recommended_frame_size,
-};
-use makos_step::{
-    DType, ErrorCategory, LaunchArg, ModuleKind, ScalarExpr, splice_and_verify, verify,
+use makos_testing::pool::{KeyNamespace, Pool, PoolConfig, TierKind, layout_fingerprint};
+use makos_testing::whitebox::{
+    CudaContext, Engine, EngineConfig, ResidentCacheConfig, SafetensorsDir, StatePoolCapacity,
 };
 
 fn work_dir(tag: &str) -> PathBuf {
@@ -226,7 +224,11 @@ fn toy_eager_vs_cuda_graph_parity_and_oracle_match() {
                 let prompt_toks = vec![1, 5, 9, 13, 17, 21, 25, 29, 33, 37];
                 let (mut lease_a, plan_a) = pool.lease(cache, 24).unwrap();
                 engine.apply_copy_plan_async(&plan_a)?;
-                oracle.apply_copy_plan(&plan_a);
+                oracle.apply_state_copies(
+                    &plan_a.page_copies,
+                    plan_a.slot_copy,
+                    &plan_a.zero_slots,
+                );
                 let b1 = make_batch(
                     &cfg,
                     prompt_toks.clone(),
@@ -254,7 +256,11 @@ fn toy_eager_vs_cuda_graph_parity_and_oracle_match() {
                     "forking partial tail + PerSeq slot on active stream must emit GPU event fence"
                 );
                 engine.apply_copy_plan_async(&fork_plan)?;
-                oracle.apply_copy_plan(&fork_plan);
+                oracle.apply_state_copies(
+                    &fork_plan.page_copies,
+                    fork_plan.slot_copy,
+                    &fork_plan.zero_slots,
+                );
 
                 // Step 2: Batched 2-sequence single-token step (exercises seqs=2, tokens=2 CUDA Graph bucket).
                 let b2 = make_batch(
@@ -404,7 +410,7 @@ fn toy_swap_graph_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifact
         .with_cache_session(ResidentCacheConfig::ephemeral(), |session| {
             let (mut lease, plan) = pool.lease(session.cache_mut(), 24).unwrap();
             engine.apply_copy_plan_async(&plan)?;
-            oracle.apply_copy_plan(&plan);
+            oracle.apply_state_copies(&plan.page_copies, plan.slot_copy, &plan.zero_slots);
 
             // Run step 1 on original kernel.
             let b1 = make_batch(
@@ -638,7 +644,11 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
             //    reference next-token logits before GPU -> Host DRAM cascade demotion.
             let (mut lease_orig, plan_orig) = pool.lease(session.cache_mut(), 40).unwrap();
             engine.apply_copy_plan_async(&plan_orig)?;
-            oracle.apply_copy_plan(&plan_orig);
+            oracle.apply_state_copies(
+                &plan_orig.page_copies,
+                plan_orig.slot_copy,
+                &plan_orig.zero_slots,
+            );
             let b_prompt = make_batch(
                 &cfg,
                 prompt_tokens.clone(),
@@ -723,8 +733,11 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
             drop(ckpt);
             let _ = pool.poll(session.cache_mut()).unwrap();
             let all_pages: Vec<u32> = (0..16).collect();
-            let evicted =
-                makos_runtime::evict_all_cold_pages_and_wipe_vmm(session, &all_pages, &[src_slot])?;
+            let evicted = makos_testing::gpu::evict_all_cold_pages_and_wipe_vmm(
+                session,
+                &all_pages,
+                &[src_slot],
+            )?;
             assert!(
                 evicted >= 5,
                 "expected all 4 GPU KV pages + 1 PerSeq slot demoted to Host DRAM, got {evicted}"
@@ -795,12 +808,15 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
 
 #[test]
 fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
-    use makos_cli::{GpuLogitsRunner, GpuSpanDiffRunner, ModelTokenizer};
-    use makos_contract::{ChatMessage, SamplingParams};
-    use makos_runtime::{GpuModelRunner, ModelRuntimeBundle, VeriCacheRunConfig};
-    use makos_verify::{
+    use makos::app::{ModelRuntimeBundle, ModelTokenizer, VerifyError};
+    use makos::model::{ChatMessage, SamplingParams};
+    use makos_testing::gpu::{
+        GpuLogitsRunner, GpuModelRunner, GpuSpanDiffRunner, VeriCacheRunConfig,
+        dump_prompt_call_tensors,
+    };
+    use makos_testing::verify::{
         BatchInvariantConfig, CorpusTier, E2eEvalConfig, RecordConfig, RecordSampling,
-        SpanDiffConfig, Verdict, VerifyError, evaluate_batch_invariant, evaluate_e2e_logits,
+        SpanDiffConfig, Verdict, evaluate_batch_invariant, evaluate_e2e_logits,
         load_builtin_corpus, read_baseline_parquet, record_baseline, run_span_diff,
         write_baseline_parquet,
     };
@@ -1177,7 +1193,7 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
         .expect("single-turn baseline for dump_prompt_call_tensors");
     let dump_dir = dir.join("call_tensor_dumps");
     let (dump_logits, dumps) =
-        makos_cli::dump_prompt_call_tensors(&mut ref_side, &dump_prompt, &dump_dir, &[0, 2])
+        dump_prompt_call_tensors(&mut ref_side, &dump_prompt, &dump_dir, &[0, 2])
             .expect("dump_prompt_call_tensors must succeed on GPU");
     assert!(
         !dumps.is_empty(),
@@ -1204,14 +1220,12 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
 
 #[test]
 fn toy_gpu_scheduler_vericache_per_seq_checkpoint_pressure_and_step_trace_sink() {
-    use makos_contract::{
-        AbortFlag, FinishReason, History, QueuedRequest, RequestId, SamplingParams, StepTraceSink,
-        TenantId, TerminalState,
+    use makos::app::{GpuSchedulerConfig, ModelRuntimeBundle, StepTraceWriter};
+    use makos::model::{
+        AbortFlag, History, QueuedRequest, RequestId, SamplingParams, StepTraceSink, TenantId,
     };
-    use makos_runtime::{
-        GpuModelRunner, GpuSchedulerConfig, ModelRuntimeBundle, spawn_gpu_scheduler,
-    };
-    use makos_verify::{StepTraceWriter, read_step_trace_parquet};
+    use makos_testing::gpu::{FinishReason, GpuModelRunner, TerminalState, spawn_gpu_scheduler};
+    use makos_testing::verify::read_step_trace_parquet;
 
     let ctx = CudaContext::new(0).expect("GPU 0 must be available for gpu_toy tests");
     let target_sm = ctx.sm_tag();
