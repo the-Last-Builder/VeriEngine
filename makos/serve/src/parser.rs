@@ -205,6 +205,20 @@ impl ParserFactories {
         self.create_reasoning(name)
             .is_some_and(|parser| parser.requires_special_tokens())
     }
+
+    /// Returns whether the selected tool parser relies on any special token declared by the
+    /// loaded tokenizer as a tool-call marker.
+    pub fn tool_requires_special_tokens(
+        &self,
+        name: Option<&str>,
+        special_tokens: &BTreeSet<String>,
+    ) -> bool {
+        self.create_tool(name).is_some_and(|parser| {
+            special_tokens
+                .iter()
+                .any(|tok| parser.has_tool_markers(tok))
+        })
+    }
 }
 
 /// Incremental parsed delta for one chat streaming step.

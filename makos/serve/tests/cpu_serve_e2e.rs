@@ -1397,3 +1397,324 @@ async fn body_limit_accepts_over_2mib_payload_and_enforces_configured_cap() {
     assert_eq!(tight_status, StatusCode::PAYLOAD_TOO_LARGE);
     tight_engine.shutdown();
 }
+
+#[tokio::test]
+async fn chat_reasoning_effort_and_multiturn_tool_call_arguments_reach_template() {
+    let tpl = r#"{%- if reasoning_effort is defined and reasoning_effort is not none -%}
+{%- if reasoning_effort is string -%}EFF_STR:{{ reasoning_effort }};
+{%- else -%}EFF_NUM:{{ reasoning_effort }};
+{%- endif -%}
+{%- endif -%}
+{%- for m in messages -%}
+{{ m.role }}:{{ m.content if m.content is string else '' }};
+{%- if m.tool_calls -%}
+{%- for tc in m.tool_calls -%}
+{%- if tc.function.arguments is string -%}{{ raise_exception("arguments must be mapping") }}{%- endif -%}
+{%- if tc.function.arguments is not mapping -%}{{ raise_exception("arguments must be object") }}{%- endif -%}
+CALL:{{ tc.function.name }}={{ tc.function.arguments | tojson(sort_keys=true, separators=(',', ':')) }};
+{%- endfor -%}
+{%- endif -%}
+{%- endfor -%}"#;
+
+    let tokenizer = build_test_tokenizer();
+    let eos_id = tokenizer.token_to_id(EOS_TOKEN).expect("eos id");
+    let frontend = Arc::new(
+        TextFrontend::from_parts(
+            tokenizer,
+            ChatTemplateConfig {
+                template: Some(tpl.to_owned()),
+                eos_token: Some(EOS_TOKEN.to_owned()),
+                eos_token_ids: vec![eos_id],
+                ..ChatTemplateConfig::default()
+            },
+        )
+        .expect("frontend builds"),
+    );
+
+    let recorded = Arc::new(Mutex::new(Vec::<QueuedRequest>::new()));
+    let sched = SimScheduler::new(default_caps(), SimBehavior::Scripted(vec![eos_id]))
+        .with_recorded(Arc::clone(&recorded));
+    let engine = ServeEngine::new(
+        spawn_scheduler(sched),
+        Arc::clone(&frontend),
+        ServeConfig::new("effort-model"),
+    )
+    .expect("engine starts");
+    let router = build_router(engine.clone());
+
+    // 1. Named string reasoning_effort ("low") reaches template.
+    let (s1, b1) = send_json_request(
+        &router,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "effort-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "low",
+            "max_tokens": 4
+        })),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "body: {b1}");
+
+    // 2. Numeric reasoning_effort (0.2) is restored to JSON number for templates expecting numbers.
+    let (s2, b2) = send_json_request(
+        &router,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "effort-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": 0.2,
+            "max_tokens": 4
+        })),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "body: {b2}");
+
+    // 3. Multi-turn OpenAI tool_calls JSON string arguments are canonicalized into a mapping.
+    let (s3, b3) = send_json_request(
+        &router,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "effort-model",
+            "messages": [
+                {"role": "user", "content": "find docs"},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "search", "arguments": "{\"b\":2,\"a\":1}"}
+                    }]
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "ok"}
+            ],
+            "max_tokens": 4
+        })),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK, "body: {b3}");
+
+    let reqs = recorded.lock().expect("recorded lock");
+    assert_eq!(reqs.len(), 3);
+    let p0 = frontend.detokenize(&reqs[0].prompt_tokens, false).unwrap();
+    let p1 = frontend.detokenize(&reqs[1].prompt_tokens, false).unwrap();
+    let p2 = frontend.detokenize(&reqs[2].prompt_tokens, false).unwrap();
+    assert!(p0.starts_with("EFF_STR:low;"), "unexpected p0: {p0}");
+    assert!(p1.starts_with("EFF_NUM:0.2;"), "unexpected p1: {p1}");
+    assert!(
+        p2.contains(r#"CALL:search={"a":1,"b":2};"#),
+        "unexpected p2: {p2}"
+    );
+    drop(reqs);
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn eos_stop_token_flushes_pending_stop_prefix_in_non_stream_and_sse() {
+    let frontend = build_test_frontend();
+    let eos_id = frontend.tokenizer().token_to_id(EOS_TOKEN).expect("eos id");
+    let mut script = frontend.encode("HelFO", false).expect("encode HelFO");
+    script.push(eos_id);
+
+    let engine = ServeEngine::new(
+        spawn_scheduler(SimScheduler::new(
+            default_caps(),
+            SimBehavior::Scripted(script),
+        )),
+        Arc::clone(&frontend),
+        ServeConfig::new("stop-flush-model"),
+    )
+    .expect("engine starts");
+    let router = build_router(engine.clone());
+
+    // 1. Non-stream /v1/completions: "FO" is a partial prefix of stop "FOO" right before EOS.
+    let (s1, b1) = send_json_request(
+        &router,
+        "POST",
+        "/v1/completions",
+        Some(json!({
+            "model": "stop-flush-model",
+            "prompt": "p",
+            "stop": ["FOO"],
+            "max_tokens": 16,
+            "stream": false
+        })),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK, "body: {b1}");
+    let r1: JsonValue = serde_json::from_str(&b1).unwrap();
+    assert_eq!(r1["choices"][0]["text"], "HelFO");
+    assert_eq!(r1["choices"][0]["finish_reason"], "stop");
+    assert_eq!(r1["choices"][0]["matched_stop"], eos_id);
+
+    // 2. SSE /v1/completions: must also flush "FO" before final chunk.
+    let (s2, b2) = send_json_request(
+        &router,
+        "POST",
+        "/v1/completions",
+        Some(json!({
+            "model": "stop-flush-model",
+            "prompt": "p",
+            "stop": ["FOO"],
+            "max_tokens": 16,
+            "stream": true
+        })),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "body: {b2}");
+    let mut comp_sse_text = String::new();
+    for line in parse_sse_data_lines(&b2) {
+        if line == "[DONE]" {
+            continue;
+        }
+        let frame: JsonValue = serde_json::from_str(&line).expect("sse json");
+        if let Some(t) = frame["choices"][0]["text"].as_str() {
+            comp_sse_text.push_str(t);
+        }
+    }
+    assert_eq!(comp_sse_text, "HelFO");
+
+    // 3. Non-stream /v1/chat/completions.
+    let (s3, b3) = send_json_request(
+        &router,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "stop-flush-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stop": ["FOO"],
+            "max_tokens": 16,
+            "stream": false
+        })),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK, "body: {b3}");
+    let r3: JsonValue = serde_json::from_str(&b3).unwrap();
+    assert_eq!(r3["choices"][0]["message"]["content"], "HelFO");
+    assert_eq!(r3["choices"][0]["matched_stop"], eos_id);
+
+    // 4. SSE /v1/chat/completions.
+    let (s4, b4) = send_json_request(
+        &router,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "stop-flush-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stop": ["FOO"],
+            "max_tokens": 16,
+            "stream": true
+        })),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::OK, "body: {b4}");
+    let mut chat_sse_text = String::new();
+    for line in parse_sse_data_lines(&b4) {
+        if line == "[DONE]" {
+            continue;
+        }
+        let frame: JsonValue = serde_json::from_str(&line).expect("sse json");
+        if let Some(c) = frame["choices"][0]["delta"]["content"].as_str() {
+            chat_sse_text.push_str(c);
+        }
+    }
+    assert_eq!(chat_sse_text, "HelFO");
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn tool_parser_special_token_markers_preserved_without_reasoning_parser() {
+    // Build a tokenizer where `[TOOL_CALLS]` is marked `special: true` so default
+    // `skip_special_tokens=true` would strip it unless `tool_requires_special_tokens()` triggers.
+    let base_tok = build_test_tokenizer();
+    let mut spec: JsonValue =
+        serde_json::from_str(&base_tok.to_string(false).expect("serialize tokenizer"))
+            .expect("parse tokenizer json");
+    let next_id = spec["model"]["vocab"].as_object().expect("vocab map").len() as u64;
+    spec["model"]["vocab"]
+        .as_object_mut()
+        .expect("vocab map")
+        .insert("[TOOL_CALLS]".to_owned(), JsonValue::from(next_id));
+    spec["added_tokens"]
+        .as_array_mut()
+        .expect("added_tokens array")
+        .push(json!({
+            "id": next_id,
+            "content": "[TOOL_CALLS]",
+            "single_word": false,
+            "lstrip": false,
+            "rstrip": false,
+            "normalized": false,
+            "special": true
+        }));
+    let special_tok = Tokenizer::from_str(&spec.to_string()).expect("rebuild tokenizer");
+    let eos_id = special_tok.token_to_id(EOS_TOKEN).expect("eos id");
+    let frontend = Arc::new(
+        TextFrontend::from_parts(
+            special_tok,
+            ChatTemplateConfig {
+                template: Some(TEST_CHAT_TEMPLATE.to_owned()),
+                eos_token: Some(EOS_TOKEN.to_owned()),
+                eos_token_ids: vec![eos_id],
+                ..ChatTemplateConfig::default()
+            },
+        )
+        .expect("frontend builds"),
+    );
+
+    let mut script = frontend
+        .encode(
+            r#"[TOOL_CALLS] [{"name":"lookup","arguments":{"k":"v"}}]"#,
+            false,
+        )
+        .expect("encode tool call");
+    script.push(eos_id);
+
+    let mut cfg = ServeConfig::new("special-tool-model");
+    cfg.reasoning_parser = None;
+    cfg.tool_parser = Some("mistral".to_owned());
+    let engine = ServeEngine::new(
+        spawn_scheduler(SimScheduler::new(
+            default_caps(),
+            SimBehavior::Scripted(script),
+        )),
+        Arc::clone(&frontend),
+        cfg,
+    )
+    .expect("engine starts");
+    assert!(engine.tool_requires_special_tokens());
+    let router = build_router(engine.clone());
+
+    let (status, body) = send_json_request(
+        &router,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "special-tool-model",
+            "messages": [{"role": "user", "content": "call tool"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "description": "lookup value",
+                    "parameters": {"type": "object", "properties": {"k": {"type": "string"}}}
+                }
+            }],
+            "max_tokens": 64,
+            "stream": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let resp: JsonValue = serde_json::from_str(&body).unwrap();
+    assert_eq!(resp["choices"][0]["finish_reason"], "tool_calls");
+    assert_eq!(
+        resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        "lookup"
+    );
+    engine.shutdown();
+}

@@ -72,7 +72,11 @@ pub(super) async fn chat_completions_handler(
             .entry("enable_thinking".to_owned())
             .or_insert_with(|| enable_val.clone());
     }
-    if let Some(effort_val) = req.other.get("reasoning_effort") {
+    if let Some(ref effort) = req.reasoning_effort {
+        extra_kwargs
+            .entry("reasoning_effort".to_owned())
+            .or_insert_with(|| parse_reasoning_effort_value(effort));
+    } else if let Some(effort_val) = req.other.get("reasoning_effort") {
         extra_kwargs
             .entry("reasoning_effort".to_owned())
             .or_insert_with(|| effort_val.clone());
@@ -166,6 +170,9 @@ pub(super) async fn chat_completions_handler(
         max_tokens,
         "accepted chat completion request"
     );
+    let preserve_special_tokens = (req.separate_reasoning
+        && engine.reasoning_requires_special_tokens())
+        || (parse_tools && engine.tool_requires_special_tokens());
     let stop = StopConfig {
         stop_strings: collect_stop_strings(req.stop.as_ref()),
         stop_ids: collect_stop_ids(
@@ -173,7 +180,7 @@ pub(super) async fn chat_completions_handler(
             req.stop_token_ids.as_deref(),
             req.ignore_eos,
         ),
-        skip_special_tokens: req.skip_special_tokens && !engine.reasoning_requires_special_tokens(),
+        skip_special_tokens: req.skip_special_tokens && !preserve_special_tokens,
         no_stop_trim: req.no_stop_trim,
     };
     let chat_opts = ChatParseOptions {
@@ -427,4 +434,18 @@ fn should_parse_tools(tool_choice: Option<&ToolChoice>, has_tools: bool) -> bool
         return false;
     }
     !matches!(tool_choice, Some(ToolChoice::Value(ToolChoiceValue::None)))
+}
+
+fn parse_reasoning_effort_value(raw: &str) -> JsonValue {
+    let trimmed = raw.trim();
+    if let Ok(int_val) = trimmed.parse::<i64>() {
+        return JsonValue::from(int_val);
+    }
+    if let Ok(float_val) = trimmed.parse::<f64>()
+        && float_val.is_finite()
+        && let Some(num) = serde_json::Number::from_f64(float_val)
+    {
+        return JsonValue::Number(num);
+    }
+    JsonValue::String(raw.to_owned())
 }

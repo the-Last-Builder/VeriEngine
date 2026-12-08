@@ -129,6 +129,7 @@ pub struct TextFrontend {
     tokenizer: Arc<Tokenizer>,
     chat_template: Option<CompiledChatTemplate>,
     eos_token_ids: BTreeSet<u32>,
+    special_tokens: BTreeSet<String>,
     default_enable_thinking: Option<bool>,
     default_sampling: DefaultSampling,
 }
@@ -271,10 +272,18 @@ impl TextFrontend {
             None => None,
         };
 
+        let special_tokens: BTreeSet<String> = tokenizer
+            .get_added_tokens_decoder()
+            .values()
+            .filter(|tok| tok.special)
+            .map(|tok| tok.content.clone())
+            .collect();
+
         Ok(Self {
             tokenizer: Arc::new(tokenizer),
             chat_template,
             eos_token_ids,
+            special_tokens,
             default_enable_thinking: config.default_enable_thinking,
             default_sampling: config.default_sampling,
         })
@@ -293,6 +302,11 @@ impl TextFrontend {
     /// Returns the set of recognized natural EOS token IDs.
     pub fn eos_token_ids(&self) -> &BTreeSet<u32> {
         &self.eos_token_ids
+    }
+
+    /// Returns the set of special token strings declared by the loaded tokenizer.
+    pub fn special_tokens(&self) -> &BTreeSet<String> {
+        &self.special_tokens
     }
 
     /// Returns `true` if a Jinja chat template is configured.
@@ -577,10 +591,11 @@ fn normalize_chat_message(msg: &ChatMessage, index: usize) -> Result<JsonValue, 
                 );
             }
             if let Some(calls) = tool_calls {
-                let calls_json =
+                let mut calls_json =
                     serde_json::to_value(calls).map_err(|err| ServeError::Internal {
                         message: format!("failed to serialize assistant tool calls: {err}"),
                     })?;
+                canonicalize_tool_call_arguments(&mut calls_json);
                 obj.insert("tool_calls".to_owned(), calls_json);
             }
         }
@@ -728,6 +743,30 @@ fn common_char_prefix_bytes(a: &str, b: &str) -> usize {
     byte_len
 }
 
+fn canonicalize_tool_call_arguments(calls_json: &mut JsonValue) {
+    let Some(items) = calls_json.as_array_mut() else {
+        return;
+    };
+    for call in items {
+        let Some(func) = call.get_mut("function").and_then(JsonValue::as_object_mut) else {
+            continue;
+        };
+        let Some(args_val) = func.get_mut("arguments") else {
+            continue;
+        };
+        let Some(raw) = args_val.as_str() else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            *args_val = JsonValue::Object(JsonMap::new());
+        } else if let Ok(parsed @ JsonValue::Object(_)) = serde_json::from_str::<JsonValue>(trimmed)
+        {
+            *args_val = parsed;
+        }
+    }
+}
+
 /// Strips Jinja `{% generation %}` / `{% endgeneration %}` training-mask directives (including
 /// optional whitespace-trim markers `{%- ... -%}`) so standard inference templates compile cleanly.
 fn strip_generation_tags(source: &str) -> String {
@@ -741,16 +780,27 @@ fn strip_generation_tags(source: &str) -> String {
             return out;
         };
         let raw_inner = &after_open[..close_rel];
+        let trim_before = raw_inner.starts_with('-');
+        let trim_after = raw_inner.ends_with('-');
         let trimmed = raw_inner
             .trim_start_matches(['-', '+'])
             .trim_end_matches(['-', '+'])
             .trim();
+        let after_tag = &after_open[close_rel + 2..];
         if trimmed == "generation" || trimmed == "endgeneration" {
-            // Drop only the marker tag itself; preserve surrounding template content.
+            if trim_before {
+                let new_len = out.trim_end_matches(char::is_whitespace).len();
+                out.truncate(new_len);
+            }
+            rest = if trim_after {
+                after_tag.trim_start_matches(char::is_whitespace)
+            } else {
+                after_tag
+            };
         } else {
             out.push_str(&rest[open_idx..open_idx + 2 + close_rel + 2]);
+            rest = after_tag;
         }
-        rest = &after_open[close_rel + 2..];
     }
     out.push_str(rest);
     out
@@ -967,6 +1017,32 @@ mod tests {
             stripped,
             "{%- if role == 'assistant' -%}{{- body -}}{%- endif -%}"
         );
+
+        let spaced =
+            "{% if x %}\n  {%- generation -%}\n  hello\n  {%- endgeneration -%}\n{% endif %}";
+        assert_eq!(strip_generation_tags(spaced), "{% if x %}hello{% endif %}");
+    }
+
+    #[test]
+    fn canonicalize_tool_call_arguments_parses_json_object_strings() {
+        let mut calls = serde_json::json!([
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "search", "arguments": "{\"q\":\"rust\",\"n\":2}"}
+            },
+            {
+                "id": "call_2",
+                "type": "function",
+                "function": {"name": "ping", "arguments": "  "}
+            }
+        ]);
+        canonicalize_tool_call_arguments(&mut calls);
+        assert_eq!(
+            calls[0]["function"]["arguments"],
+            serde_json::json!({"q": "rust", "n": 2})
+        );
+        assert_eq!(calls[1]["function"]["arguments"], serde_json::json!({}));
     }
 
     #[test]

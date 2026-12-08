@@ -47,7 +47,7 @@ pub(super) struct SseDriveOutcome {
     pub(super) completion_tokens: usize,
     pub(super) finish_reason: String,
     pub(super) matched_stop: Option<JsonValue>,
-    pub(super) stopped_early: bool,
+    pub(super) stopped_by_string: bool,
 }
 
 pub(super) trait SseTextSink {
@@ -80,6 +80,7 @@ pub(super) async fn collect_non_stream_text(
     let mut completion_tokens = 0usize;
     let mut finish_reason = "stop".to_owned();
     let mut matched_stop: Option<JsonValue> = None;
+    let mut matched_stop_string = false;
     let mut settled = false;
 
     'outer: while let Some(update) = req_stream.recv().await {
@@ -90,8 +91,14 @@ pub(super) async fn collect_non_stream_text(
                     let chunk = detok.push(tok.token_id)?;
                     let step = stop_tracker.push(&chunk);
                     text.push_str(&step.emit);
+                    if let Some(matched) = step.matched {
+                        matched_stop = Some(JsonValue::String(matched));
+                        matched_stop_string = true;
+                    }
                 }
-                matched_stop = Some(JsonValue::from(tok.token_id));
+                if matched_stop.is_none() {
+                    matched_stop = Some(JsonValue::from(tok.token_id));
+                }
                 finish_reason = "stop".to_owned();
                 settled = true;
                 req_stream.abort();
@@ -104,6 +111,7 @@ pub(super) async fn collect_non_stream_text(
                 text.push_str(&step.emit);
                 if let Some(matched) = step.matched {
                     matched_stop = Some(JsonValue::String(matched));
+                    matched_stop_string = true;
                     finish_reason = "stop".to_owned();
                     settled = true;
                     req_stream.abort();
@@ -156,13 +164,15 @@ pub(super) async fn collect_non_stream_text(
         });
     }
 
-    if matched_stop.is_none() {
+    if !matched_stop_string {
         let trailing = detok.finish()?;
         if !trailing.is_empty() {
             let step = stop_tracker.push(&trailing);
             text.push_str(&step.emit);
             if let Some(matched) = step.matched {
-                matched_stop = Some(JsonValue::String(matched));
+                if matched_stop.is_none() {
+                    matched_stop = Some(JsonValue::String(matched));
+                }
                 finish_reason = "stop".to_owned();
             }
         }
@@ -196,6 +206,7 @@ pub(super) async fn drive_sse_tokens<S: SseTextSink>(
     let mut finish_reason = "stop".to_owned();
     let mut matched_stop: Option<JsonValue> = None;
     let mut stopped_early = false;
+    let mut stopped_by_string = false;
 
     loop {
         let update = match next_sse_update(tx, &mut req_stream).await {
@@ -210,7 +221,11 @@ pub(super) async fn drive_sse_tokens<S: SseTextSink>(
                     match detok.push(tok.token_id) {
                         Ok(chunk) if !chunk.is_empty() => match sink.feed_chunk(&chunk).await {
                             Ok(SseChunkAction::Disconnected) => return None,
-                            Ok(SseChunkAction::Continue | SseChunkAction::MatchedStop(_)) => {}
+                            Ok(SseChunkAction::Continue) => {}
+                            Ok(SseChunkAction::MatchedStop(matched)) => {
+                                matched_stop = Some(JsonValue::String(matched));
+                                stopped_by_string = true;
+                            }
                             Err(err) => {
                                 let _ = send_sse_error(tx, &err).await;
                                 return None;
@@ -223,7 +238,9 @@ pub(super) async fn drive_sse_tokens<S: SseTextSink>(
                         }
                     }
                 }
-                matched_stop = Some(JsonValue::from(tok.token_id));
+                if matched_stop.is_none() {
+                    matched_stop = Some(JsonValue::from(tok.token_id));
+                }
                 finish_reason = "stop".to_owned();
                 stopped_early = true;
                 req_stream.abort();
@@ -245,6 +262,7 @@ pub(super) async fn drive_sse_tokens<S: SseTextSink>(
                         matched_stop = Some(JsonValue::String(matched));
                         finish_reason = "stop".to_owned();
                         stopped_early = true;
+                        stopped_by_string = true;
                         req_stream.abort();
                         break;
                     }
@@ -272,13 +290,16 @@ pub(super) async fn drive_sse_tokens<S: SseTextSink>(
         }
     }
 
-    if !stopped_early {
+    if !stopped_by_string {
         match detok.finish() {
             Ok(trailing) if !trailing.is_empty() => match sink.feed_chunk(&trailing).await {
                 Ok(SseChunkAction::Continue) => {}
                 Ok(SseChunkAction::MatchedStop(matched)) => {
-                    matched_stop = Some(JsonValue::String(matched));
+                    if matched_stop.is_none() {
+                        matched_stop = Some(JsonValue::String(matched));
+                    }
                     finish_reason = "stop".to_owned();
+                    stopped_by_string = true;
                 }
                 Ok(SseChunkAction::Disconnected) => return None,
                 Err(err) => {
@@ -298,7 +319,7 @@ pub(super) async fn drive_sse_tokens<S: SseTextSink>(
         completion_tokens,
         finish_reason,
         matched_stop,
-        stopped_early,
+        stopped_by_string,
     })
 }
 

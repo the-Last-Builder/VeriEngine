@@ -247,7 +247,7 @@ async fn run_completion_sse(
         return;
     };
 
-    if !outcome.stopped_early {
+    if !outcome.stopped_by_string {
         let flushed = sink.stop_tracker.flush();
         if !flushed.is_empty() && !send_completion_chunk(&tx, &meta, flushed, None).await {
             return;

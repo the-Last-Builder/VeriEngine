@@ -82,6 +82,7 @@ struct ServeEngineInner {
     reasoning_parser_name: Option<String>,
     tool_parser_name: Option<String>,
     reasoning_requires_special_tokens: bool,
+    tool_requires_special_tokens: bool,
     submit_handle: SubmitHandle,
     next_request_id: AtomicU64,
     pending: Mutex<BTreeMap<RequestId, mpsc::UnboundedSender<RequestUpdate>>>,
@@ -132,6 +133,8 @@ impl ServeEngine {
         factories.validate_tool_parser(tool_parser_name.as_deref())?;
         let reasoning_requires_special_tokens =
             factories.reasoning_requires_special_tokens(reasoning_parser_name.as_deref());
+        let tool_requires_special_tokens = factories
+            .tool_requires_special_tokens(tool_parser_name.as_deref(), frontend.special_tokens());
 
         let submit_handle = scheduler_handle.submitter();
         let (state_tx, _state_rx) = watch::channel(EngineState::Running);
@@ -147,6 +150,7 @@ impl ServeEngine {
             reasoning_parser_name,
             tool_parser_name,
             reasoning_requires_special_tokens,
+            tool_requires_special_tokens,
             submit_handle,
             next_request_id: AtomicU64::new(1),
             pending: Mutex::new(BTreeMap::new()),
@@ -233,6 +237,11 @@ impl ServeEngine {
     /// Whether the active reasoning parser requires preserving special tokens during detokenization.
     pub fn reasoning_requires_special_tokens(&self) -> bool {
         self.inner.reasoning_requires_special_tokens
+    }
+
+    /// Whether the active tool parser relies on tokenizer special tokens as tool-call markers.
+    pub fn tool_requires_special_tokens(&self) -> bool {
+        self.inner.tool_requires_special_tokens
     }
 
     /// Most recently observed scheduler metrics snapshot.
