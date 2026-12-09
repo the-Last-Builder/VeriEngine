@@ -9,7 +9,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use makos::app::{run_verify_with_package, try_parse_cli_from};
-use makos::ir::{ProfileKind, StateKind, resolve_profile};
+use makos::ir::{
+    Candidate, ProfileKind, StateKind, StepGraph, compile_recipe, load_recipe_file,
+    resolve_profile, splice_and_verify, verify, verify_swap_graph_compatible_cpu,
+};
 use makos::model::{
     GraphRoleBindings, ModelPackage, PoolError, StateSpec, StepBatch, StepInputs,
     recommended_frame_size, recommended_per_seq_frame_size,
@@ -215,4 +218,65 @@ fn toy_model_profiles_resolve_project_and_pass_cli_verify() {
         run_verify_with_package(&pkg, TOY_GRAPH_NAME, &[empty_dir], &args_art),
         1
     );
+}
+
+#[test]
+fn kernel_and_step_graph_template_artifacts_validate_against_real_ir_and_verifiers() {
+    let templates_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("templates parent directory");
+
+    // 1. Validate templates/kernel/candidate.json splices cleanly onto Toy's StepGraph!
+    let cand_raw = std::fs::read_to_string(templates_root.join("kernel/candidate.json"))
+        .expect("read templates/kernel/candidate.json");
+    let cand: Candidate =
+        serde_json::from_str(&cand_raw).expect("parse templates/kernel/candidate.json");
+    let toy_pkg = ToyModelPackage::try_new(
+        ToyModelConfig::default(),
+        ToyKernelBundle::cpu_placeholder("sm_120"),
+    )
+    .expect("toy package");
+    let toy_graph = toy_pkg
+        .build_reference_graphs()
+        .remove(TOY_GRAPH_NAME)
+        .expect("toy graph");
+    let spliced = splice_and_verify(&toy_graph, &cand)
+        .expect("templates/kernel/candidate.json must splice cleanly onto Toy StepGraph");
+    verify_swap_graph_compatible_cpu(&toy_graph, spliced.graph())
+        .expect("kernel candidate splice must remain swap_graph compatible");
+
+    // 2. Validate templates/kernel/kernel_index/starter.toml via validate_kernel_index.
+    let ki_raw = std::fs::read_to_string(templates_root.join("kernel/kernel_index/starter.toml"))
+        .expect("read starter.toml");
+    let ki = makos_testing::verify::parse_kernel_index_toml(&ki_raw, "starter.toml")
+        .expect("parse starter.toml");
+    makos_testing::verify::validate_kernel_index(&ki, "starter.toml", None)
+        .expect("validate starter.toml");
+
+    // 3. Validate templates/step-graph/starter_graph.json, profiles/*.toml, and recipes/optimize.toml.
+    let sg_dir = templates_root.join("step-graph");
+    let sg_raw = std::fs::read_to_string(sg_dir.join("starter_graph.json"))
+        .expect("read starter_graph.json");
+    let starter_graph: StepGraph = serde_json::from_str(&sg_raw).expect("parse starter_graph.json");
+    let verified_starter = verify(starter_graph.clone()).expect("verify starter_graph.json");
+
+    let recipe = load_recipe_file(&sg_dir.join("recipes/optimize.toml"))
+        .expect("load templates/step-graph/recipes/optimize.toml");
+    let compiled = compile_recipe(
+        verified_starter.graph(),
+        &recipe,
+        Some(&sg_dir.join("recipes")),
+    )
+    .expect("compile templates/step-graph/recipes/optimize.toml");
+    verify_swap_graph_compatible_cpu(verified_starter.graph(), compiled.graph())
+        .expect("compiled step-graph recipe must stay swap_graph compatible");
+    let fwd = &compiled.graph().programs["forward"];
+    assert_eq!(fwd.calls[1].lane, 1);
+    assert_eq!(fwd.calls[2].after, vec![1]);
+
+    for prof_name in ["reference.toml", "optimized.toml", "batch_invariant.toml"] {
+        let prof_path = sg_dir.join("profiles").join(prof_name);
+        resolve_profile(&prof_path, "starter-step-graph", &starter_graph)
+            .unwrap_or_else(|e| panic!("failed to resolve {prof_name}: {e}"));
+    }
 }

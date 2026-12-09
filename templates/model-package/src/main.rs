@@ -21,8 +21,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use makos::app::{
-    CliCommand, ModelRuntimeBundle, ModelTokenizer, run_cli_args, run_verify_with_package,
-    try_parse_cli_env,
+    ModelRuntimeBundle, ModelTokenizer, is_weightless_command, run_cli_args,
+    run_weightless_with_package, try_parse_cli_env,
 };
 use makos::ir::{DType, Diagnostic, ModuleKind, sha256_hex};
 use makos::model::ChatMessage;
@@ -117,9 +117,10 @@ fn main() -> ExitCode {
         }
     };
 
-    // Stage 2: Execute `makos verify` purely on CPU without creating or opening safetensors weights.
-    if matches!(cli_args.command, CliCommand::Verify(_)) {
-        let code = run_verify_with_package(&pkg, TOY_GRAPH_NAME, &[artifact_dir], &cli_args);
+    // Stage 2: Execute weightless subcommands (`verify`, `workload`, `recipe`, `sandbox`,
+    // `sandbox-worker`) without creating or opening safetensors weights.
+    if is_weightless_command(&cli_args.command) {
+        let code = run_weightless_with_package(&pkg, TOY_GRAPH_NAME, &[artifact_dir], &cli_args);
         return ExitCode::from(code as u8);
     }
 

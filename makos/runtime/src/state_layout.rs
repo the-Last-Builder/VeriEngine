@@ -103,10 +103,25 @@ impl StateRuntimeLayout {
         nvme_dir: Option<&Path>,
         nvme_frames: u32,
     ) -> Result<ResidentCacheConfig, Diagnostic> {
+        Self::build_cache_config_with_per_seq(dram_frames, None, nvme_dir, nvme_frames, None)
+    }
+
+    /// Builds a [`ResidentCacheConfig`] with optional per-sequence arena DRAM and NVMe frame
+    /// overrides (ephemeral when `dram_frames == 0`).
+    pub fn build_cache_config_with_per_seq(
+        dram_frames: u32,
+        per_seq_dram_frames: Option<u32>,
+        nvme_dir: Option<&Path>,
+        nvme_frames: u32,
+        per_seq_nvme_frames: Option<u32>,
+    ) -> Result<ResidentCacheConfig, Diagnostic> {
         if dram_frames == 0 {
             return Ok(ResidentCacheConfig::ephemeral());
         }
         let mut cfg = ResidentCacheConfig::new(dram_frames);
+        if let Some(frames) = per_seq_dram_frames {
+            cfg = cfg.with_per_seq_dram_frames(frames);
+        }
         if let Some(dir) = nvme_dir {
             fs::create_dir_all(dir).map_err(|err| {
                 Diagnostic::caller_api(
@@ -117,6 +132,9 @@ impl StateRuntimeLayout {
                 )
             })?;
             cfg = cfg.with_nvme(dir, nvme_frames);
+            if let Some(frames) = per_seq_nvme_frames {
+                cfg = cfg.with_per_seq_nvme_frames(frames);
+            }
         }
         Ok(cfg)
     }
@@ -208,5 +226,20 @@ mod tests {
         let err = StateRuntimeLayout::from_specs(mismatched, 40).unwrap_err();
         assert_eq!(err.category, makos_step::ErrorCategory::Verify);
         assert_eq!(err.subject, "state_specs.tokens_per_page");
+    }
+
+    #[test]
+    fn build_cache_config_preserves_per_seq_overrides() {
+        let eph = StateRuntimeLayout::build_cache_config_with_per_seq(0, Some(8), None, 0, None)
+            .expect("ephemeral");
+        assert_eq!(eph.dram_frames, 2);
+        assert_eq!(eph.per_seq_dram_frames, None);
+
+        let cfg =
+            StateRuntimeLayout::build_cache_config_with_per_seq(4096, Some(16), None, 0, Some(4))
+                .expect("paged+per_seq");
+        assert_eq!(cfg.dram_frames, 4096);
+        assert_eq!(cfg.per_seq_dram_frames, Some(16));
+        assert_eq!(cfg.per_seq_nvme_frames, None);
     }
 }

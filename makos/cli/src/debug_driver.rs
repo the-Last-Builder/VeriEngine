@@ -4,15 +4,70 @@
 //! (`Engine::run_call_range_eager`, `Engine::read_buffer_debug`, `Engine::zero_workspaces`)
 //! remain strictly confined outside the inference hot path.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use makos_contract::StepInputs;
-use makos_cuda::{CudaError, ResidentCacheConfig};
+use makos_cuda::{CudaError, Engine, ResidentCacheConfig};
+use makos_pool::Lease;
 use makos_runtime::{GpuModelRunner, bytes_to_f32_vec, map_pool_err, validate_dispatch_graph_name};
+use makos_step::BufferKind;
 use makos_verify::VerifyError;
 
 use crate::logits_runner::CallTensorDump;
+
+/// Snapshot of mutable `PerSeq` state slots and `Carry` buffers restored before each in-situ
+/// benchmark sample so repeated iterations always start from identical writable state.
+pub(crate) struct BenchStateSnapshot {
+    per_seq_slots: Vec<(String, u32, Vec<u8>)>,
+    carry_buffers: BTreeMap<String, Vec<u8>>,
+}
+
+impl BenchStateSnapshot {
+    pub(crate) fn capture(
+        engine: &Engine,
+        per_seq_state_names: &[String],
+        leases: &[Lease],
+    ) -> Result<Self, VerifyError> {
+        let mut per_seq_slots = Vec::new();
+        for sname in per_seq_state_names {
+            if let Some(pool) = engine.resident().state(sname) {
+                for lease in leases {
+                    if let Some(slot_id) = lease.slot_id() {
+                        let bytes = pool.read_plane_slot_to_host(sname, slot_id)?;
+                        per_seq_slots.push((sname.clone(), slot_id, bytes));
+                    }
+                }
+            }
+        }
+        let mut carry_buffers = BTreeMap::new();
+        for (bname, bdecl) in &engine.active_graph().buffers {
+            if matches!(bdecl.kind, BufferKind::Carry) {
+                let len = engine.buffer_size_bytes(bname)?;
+                let mut raw = vec![0u8; len];
+                engine.read_buffer_debug(bname, 0, &mut raw)?;
+                carry_buffers.insert(bname.clone(), raw);
+            }
+        }
+        Ok(Self {
+            per_seq_slots,
+            carry_buffers,
+        })
+    }
+
+    pub(crate) fn restore(&self, engine: &Engine) -> Result<(), VerifyError> {
+        for (sname, slot_id, bytes) in &self.per_seq_slots {
+            if let Some(pool) = engine.resident().state(sname) {
+                pool.write_plane_slot_slice_from_host(sname, *slot_id, 0, bytes)?;
+            }
+        }
+        for (bname, bytes) in &self.carry_buffers {
+            engine.write_buffer_debug(bname, 0, bytes)?;
+        }
+        Ok(())
+    }
+}
 
 /// Runs a prompt eagerly call-by-call on `runner`, dumping requested intermediate output/workspace
 /// tensors (converted to little-endian `f32` `.bin` files + `manifest.json`) alongside final

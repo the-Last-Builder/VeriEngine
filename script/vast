@@ -81,19 +81,27 @@ def search_offers(
     disk: int,
     min_reliability: float,
     limit: int,
+    gpu_name: str | None = None,
+    min_ram: int | None = None,
 ) -> list[dict]:
     if min_reliability < MIN_RELIABILITY_FLOOR:
         raise ValueError(
             f"--min-reliability must be >= {MIN_RELIABILITY_FLOOR:.2f} (strictly > 0.99 enforced), got {min_reliability}"
         )
     rel_expr = f"reliability>{min_reliability:.4f}" if min_reliability == MIN_RELIABILITY_FLOOR else f"reliability>={min_reliability:.4f}"
+    extra_filters = []
+    if gpu_name:
+        extra_filters.append(f"gpu_name={gpu_name}")
+    if min_ram is not None and min_ram > 0:
+        extra_filters.append(f"cpu_ram>={min_ram}")
+    extra_clause = (" " + " ".join(extra_filters)) if extra_filters else ""
     query = (
         f"{rel_expr} "
         f"verified=true rentable=true external=false "
         f"num_gpus=1 gpu_ram>={min_vram} "
         f"compute_cap>={min_cc} "
         f"cuda_vers>={min_cuda} disk_space>={disk} "
-        f"dph_total<={max_dph}"
+        f"dph_total<={max_dph}{extra_clause}"
     )
     offers = run_vastai(
         [
@@ -187,22 +195,25 @@ def cmd_offers(args: argparse.Namespace) -> int:
         disk=args.disk,
         min_reliability=args.min_reliability,
         limit=args.limit,
+        gpu_name=args.gpu_name,
+        min_ram=args.min_ram,
     )
     if not offers:
         print("No matching Vast.AI offers found.", file=sys.stderr)
         return 1
     print(
-        f"{'OFFER_ID':>10}  {'GPU':<22}  {'CC':>4}  {'VRAM_GB':>7}  {'CUDA':>5}  {'REL':>7}  {'$/HR':>7}"
+        f"{'OFFER_ID':>10}  {'GPU':<22}  {'CC':>4}  {'VRAM_GB':>7}  {'RAM_GB':>6}  {'CUDA':>5}  {'REL':>7}  {'$/HR':>7}"
     )
     for o in offers:
         vram_gb = float(o.get("gpu_ram") or 0.0) / 1024.0
+        ram_gb = float(o.get("cpu_ram") or 0.0) / 1024.0
         rel = float(o.get("reliability") or 0.0) * 100.0
         cuda = float(o.get("cuda_max_good") or 0.0)
         cc = int(o.get("compute_cap") or 0)
         dph = float(o.get("dph_total") or 0.0)
         print(
             f"{o['id']:>10}  {str(o.get('gpu_name', '?')):<22}  "
-            f"{cc:>4}  {vram_gb:>7.1f}  {cuda:>5.1f}  {rel:>6.2f}%  ${dph:>6.3f}"
+            f"{cc:>4}  {vram_gb:>7.1f}  {ram_gb:>6.1f}  {cuda:>5.1f}  {rel:>6.2f}%  ${dph:>6.3f}"
         )
     return 0
 
@@ -227,6 +238,8 @@ def cmd_up(args: argparse.Namespace) -> int:
             disk=args.disk,
             min_reliability=args.min_reliability,
             limit=15,
+            gpu_name=args.gpu_name,
+            min_ram=args.min_ram,
         )
         if not offers:
             raise RuntimeError(
@@ -436,6 +449,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_offers.add_argument("--min-cc", type=int, default=800)
     p_offers.add_argument("--disk", type=int, default=40)
     p_offers.add_argument("--min-reliability", type=float, default=MIN_RELIABILITY_FLOOR)
+    p_offers.add_argument("--gpu-name", default=None)
+    p_offers.add_argument("--min-ram", type=int, default=None)
     p_offers.add_argument("--limit", type=int, default=10)
     p_offers.set_defaults(func=cmd_offers)
 
@@ -446,6 +461,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--min-cc", type=int, default=800)
     p_up.add_argument("--disk", type=int, default=40)
     p_up.add_argument("--min-reliability", type=float, default=MIN_RELIABILITY_FLOOR)
+    p_up.add_argument("--gpu-name", default=None)
+    p_up.add_argument("--min-ram", type=int, default=None)
     p_up.add_argument("--image", default=DEFAULT_IMAGE)
     p_up.add_argument("--template-hash", default=None)
     p_up.add_argument("--label", default="makos-gpu")

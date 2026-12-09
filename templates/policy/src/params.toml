@@ -1,0 +1,12 @@
+# Tuned starter parameters for `StarterScheduler` (step-boundary hot-reloadable in live GPU serving).
+max_batch_tokens = 256
+max_batch_seqs = 16
+max_prompt_chunk_tokens = 64
+max_queue_depth = 256
+prioritize_generating = true
+min_prefix_cache_tokens = 32
+fetch_vs_recompute_ratio = 0.85
+max_waiting_steps_before_boost = 16
+per_tenant_max_active = 0
+evict_batch_pages = 8
+prefer_prefix_hit_admission = true

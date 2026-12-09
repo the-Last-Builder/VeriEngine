@@ -43,6 +43,8 @@ impl Drop for LoadedModule {
 pub(super) struct CapturedGraph {
     pub(super) ctx: Arc<CudaContext>,
     pub(super) exec: CUgraphExec,
+    /// `true` when this graph bucket was captured while CUPTI graph-node callbacks were active.
+    pub(super) cupti_attributed: bool,
 }
 
 // SAFETY: `CUgraphExec` belongs to `self.ctx` (`Send + Sync`) and is exclusively owned by
@@ -211,6 +213,7 @@ pub(super) struct CompiledLaunch {
 
 #[derive(Clone)]
 pub(super) struct CompiledCall {
+    pub(super) op_name: String,
     pub(super) lane: usize,
     pub(super) after: Vec<usize>,
     pub(super) launches: Vec<CompiledLaunch>,
@@ -235,10 +238,37 @@ pub(super) struct GraphKey {
     pub(super) var_values: Vec<u64>,
 }
 
+pub(super) enum GraphBufferBacking {
+    Owned(DeviceBuffer),
+    /// Slice inside `LoadedGraph::workspace_arena` assigned by pure-CPU lifetime packing.
+    WorkspaceSlice {
+        arena_offset: usize,
+        size_bytes: usize,
+    },
+}
+
 pub(super) struct GraphBufferEntry {
     pub(super) name: String,
     pub(super) kind: BufferKind,
-    pub(super) buffer: DeviceBuffer,
+    pub(super) backing: GraphBufferBacking,
+}
+
+impl GraphBufferEntry {
+    pub(super) fn size_bytes(&self) -> usize {
+        match &self.backing {
+            GraphBufferBacking::Owned(buf) => buf.size_bytes(),
+            GraphBufferBacking::WorkspaceSlice { size_bytes, .. } => *size_bytes,
+        }
+    }
+
+    pub(super) fn device_ptr(&self, workspace_arena: Option<&DeviceBuffer>) -> u64 {
+        match &self.backing {
+            GraphBufferBacking::Owned(buf) => buf.device_ptr(),
+            GraphBufferBacking::WorkspaceSlice { arena_offset, .. } => {
+                workspace_arena.map_or(0, |arena| arena.device_ptr() + (*arena_offset as u64))
+            }
+        }
+    }
 }
 
 pub(super) struct InputStagingSlot {

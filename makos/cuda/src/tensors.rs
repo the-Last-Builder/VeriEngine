@@ -31,6 +31,42 @@ pub trait Tensors: HostTensors {
 
 impl Tensors for SafetensorsDir {}
 
+/// Zero-weight [`Tensors`] source for isolated single-op sandbox graphs that declare no bound
+/// `Weight` or `Source` buffers (zero disk I/O).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EmptyTensors;
+
+impl HostTensors for EmptyTensors {
+    fn meta(&self, name: &str) -> Result<TensorMeta, Diagnostic> {
+        Err(Diagnostic::weight_artifact(
+            name,
+            "graph without bound checkpoint tensors",
+            name,
+            "EmptyTensors contains no checkpoint tensors",
+        ))
+    }
+
+    fn read_into_host(
+        &self,
+        name: &str,
+        _byte_offset: u64,
+        _dst: &mut [u8],
+    ) -> Result<(), Diagnostic> {
+        Err(Diagnostic::weight_artifact(
+            name,
+            "graph without bound checkpoint tensors",
+            name,
+            "EmptyTensors contains no checkpoint tensors",
+        ))
+    }
+
+    fn bytes_read_from_disk(&self) -> u64 {
+        0
+    }
+}
+
+impl Tensors for EmptyTensors {}
+
 // ============================================================================
 // Device-Resident Tensor Source (Direct D2D for RL Weight Refresh & Tests)
 // ============================================================================

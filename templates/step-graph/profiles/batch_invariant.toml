@@ -1,0 +1,4 @@
+[profile]
+name = "batch_invariant"
+kind = "batch_invariant"
+inherits = "reference.toml"

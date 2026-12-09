@@ -1,0 +1,17 @@
+{
+  "op_name": "residual_add",
+  "entry_reference": "toy_residual_add",
+  "description": "Elementwise FP32 residual addition matching the Toy reference model ABI.",
+  "params": [
+    { "name": "a", "kind": "buffer", "dtype": "F32", "access": "in" },
+    { "name": "b", "kind": "buffer", "dtype": "F32", "access": "in" },
+    { "name": "out", "kind": "buffer", "dtype": "F32", "access": "out" },
+    { "name": "count", "kind": "scalar", "dtype": "U32", "access": "in" }
+  ],
+  "tolerances": {
+    "atol": 1e-6,
+    "rtol": 1e-5,
+    "allow_nan_or_inf": false
+  },
+  "boundary_counts": [1, 3, 16, 17, 64, 512, 4096]
+}

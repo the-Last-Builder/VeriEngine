@@ -2,14 +2,18 @@
 //! unified machine-friendly output contract (`stderr` progress, `stdout` facts + final
 //! `PASS` / `FAIL` / `INCONCLUSIVE` verdict token and `--json` / `--report-out` support).
 
+mod bench;
 mod diff;
+mod recipe;
 mod record;
 mod resolve;
 mod run;
+mod sandbox;
 mod test;
 #[cfg(test)]
 mod tests;
 mod verify;
+mod workload;
 
 use std::fs;
 use std::path::PathBuf;
@@ -22,11 +26,17 @@ use makos_verify::{CommandReport, FactLine, Verdict, VerifyError};
 
 use crate::ModelTokenizer;
 
+use bench::exec_bench;
 use diff::exec_diff;
+use recipe::exec_recipe;
 use record::exec_record;
 use run::exec_run;
+use sandbox::{exec_sandbox, exec_sandbox_worker};
 use test::exec_test;
 use verify::exec_verify;
+use workload::exec_workload;
+
+pub use bench::GpuBenchSide;
 
 /// Top-level CLI arguments accepted by standalone `makos` model package binaries.
 #[derive(Clone, Debug, Parser)]
@@ -54,7 +64,7 @@ pub struct CliArgs {
 /// Supported CLI subcommands.
 #[derive(Clone, Debug, Subcommand)]
 pub enum CliCommand {
-    /// Verify a static profile/graph, driver role projection, state specs, and optional assets on CPU.
+    /// Verify a static profile/graph, driver role projection, state specs, kernel_index, and assets on CPU.
     Verify(VerifyArgs),
     /// Run single-turn or multi-turn generation, optional tensor dumps, or VeriCache DRAM/NVMe turns.
     Run(RunArgs),
@@ -64,6 +74,17 @@ pub enum CliCommand {
     Test(TestArgs),
     /// Localize the first diverging call between two StepGraphs via 64B write-set Span replay.
     Diff(DiffArgs),
+    /// Synthesize `workload.toml` from a recorded step_trace Parquet with fidelity self-check.
+    Workload(WorkloadArgs),
+    /// Compile and verify a declarative step-graph optimization `StepRecipe` on CPU.
+    Recipe(RecipeArgs),
+    /// Screen an untrusted kernel `Candidate` inside an isolated disposable GPU subprocess.
+    Sandbox(SandboxArgs),
+    /// In-situ GPU benchmark: sandbox screen, independent prefixes, 8x L2 flush, CUPTI, `when` DP, `confirm`, and `guard`.
+    Bench(BenchArgs),
+    /// Internal disposable subprocess worker invoked by `makos sandbox` and `makos bench`.
+    #[command(hide = true)]
+    SandboxWorker(SandboxWorkerArgs),
 }
 
 /// Arguments for `makos verify`.
@@ -80,6 +101,18 @@ pub struct VerifyArgs {
     /// Optional serialized `Candidate` JSON spliced onto the resolved base graph.
     #[arg(long)]
     pub candidate: Option<PathBuf>,
+
+    /// Optional declarative `StepRecipe` TOML/JSON compiled and swap_graph-checked onto the base graph.
+    #[arg(long)]
+    pub recipe: Option<PathBuf>,
+
+    /// Optional `kernel_index/<family>.toml` manifest to validate exhaustively on CPU.
+    #[arg(long)]
+    pub kernel_index: Option<PathBuf>,
+
+    /// Optional content-addressed `blobs/` root verified alongside `--kernel-index`.
+    #[arg(long)]
+    pub blobs_dir: Option<PathBuf>,
 
     /// Verify on-disk kernel artifact existence and SHA-256 digests (pure CPU, no CUDA).
     #[arg(long)]
@@ -149,6 +182,10 @@ pub struct RunArgs {
     #[arg(long)]
     pub vericache_dram_frames: Option<u32>,
 
+    /// Optional Host DRAM frame override for `PER_SEQ_ARENA` (defaults to `--vericache-dram-frames`).
+    #[arg(long)]
+    pub vericache_per_seq_dram_frames: Option<u32>,
+
     /// Optional local NVMe directory for `VeriCache` cascade spill tier.
     #[arg(long)]
     pub vericache_nvme_dir: Option<PathBuf>,
@@ -156,6 +193,10 @@ pub struct RunArgs {
     /// Number of NVMe frames when `--vericache-nvme-dir` is set.
     #[arg(long, default_value_t = 64)]
     pub vericache_nvme_frames: u32,
+
+    /// Optional NVMe frame override for `PER_SEQ_ARENA` (defaults to `--vericache-nvme-frames`).
+    #[arg(long)]
+    pub vericache_per_seq_nvme_frames: Option<u32>,
 
     /// Tenant identifier for `VeriCache` object key isolation.
     #[arg(long, default_value = "cli-default")]
@@ -314,6 +355,154 @@ pub struct DiffArgs {
     pub export_dir: Option<PathBuf>,
 }
 
+/// Arguments for `makos workload`.
+#[derive(Clone, Debug, Args)]
+pub struct WorkloadArgs {
+    /// Path to recorded `step_trace.parquet`.
+    #[arg(long)]
+    pub trace: PathBuf,
+
+    /// Output path for synthesized `workload.toml`.
+    #[arg(long)]
+    pub out: PathBuf,
+
+    /// Maximum tolerated relative total-time fidelity error (default `0.05` = 5%).
+    #[arg(long, default_value_t = 0.05)]
+    pub max_fidelity_error: f64,
+
+    /// Allow exiting `PASS` even when observed trace fidelity exceeds `--max-fidelity-error`.
+    #[arg(long)]
+    pub allow_low_fidelity: bool,
+}
+
+/// Arguments for `makos recipe`.
+#[derive(Clone, Debug, Args)]
+pub struct RecipeArgs {
+    /// Optional static profile TOML manifest selecting the base graph.
+    #[arg(long)]
+    pub profile: Option<PathBuf>,
+
+    /// Optional serialized `StepGraph` JSON selecting the base graph.
+    #[arg(long)]
+    pub graph: Option<PathBuf>,
+
+    /// Path to declarative `StepRecipe` TOML or JSON file.
+    #[arg(long)]
+    pub recipe: PathBuf,
+
+    /// Optional path to write the compiled, verified `StepGraph` JSON.
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+}
+
+/// Arguments for `makos sandbox`.
+#[derive(Clone, Debug, Args)]
+pub struct SandboxArgs {
+    /// Optional static profile TOML manifest selecting the base graph.
+    #[arg(long)]
+    pub profile: Option<PathBuf>,
+
+    /// Optional serialized `StepGraph` JSON selecting the base graph.
+    #[arg(long)]
+    pub graph: Option<PathBuf>,
+
+    /// Serialized `Candidate` JSON to screen inside the isolated subprocess.
+    #[arg(long)]
+    pub candidate: PathBuf,
+
+    /// Wall-clock kill timeout in seconds (catches infinite loops / GPU hangs).
+    #[arg(long, default_value_t = 30)]
+    pub timeout_secs: u64,
+
+    /// CUDA device ordinal for sandbox execution.
+    #[arg(long, default_value_t = 0)]
+    pub device: i32,
+
+    /// Extra artifact search roots for candidate `.cubin` blobs.
+    #[arg(long)]
+    pub artifact_root: Vec<PathBuf>,
+}
+
+/// Arguments for `makos bench`.
+#[derive(Clone, Debug, Args)]
+pub struct BenchArgs {
+    /// Optional static profile TOML manifest selecting the base graph.
+    #[arg(long)]
+    pub profile: Option<PathBuf>,
+
+    /// Optional serialized `StepGraph` JSON selecting the base graph.
+    #[arg(long)]
+    pub graph: Option<PathBuf>,
+
+    /// Optional `workload.toml` (defaults to synthetic coverage across model bounds).
+    #[arg(long)]
+    pub workload: Option<PathBuf>,
+
+    /// One or more serialized `Candidate` JSON files to screen, solve `when`, confirm, and guard.
+    #[arg(long)]
+    pub candidate: Vec<PathBuf>,
+
+    /// Optional declarative `StepRecipe` TOML/JSON compiled and evaluated against the base graph.
+    #[arg(long)]
+    pub recipe: Option<PathBuf>,
+
+    /// Number of timed samples per bucket (default `5`).
+    #[arg(long, default_value_t = 5)]
+    pub samples: usize,
+
+    /// Number of unmeasured warmup steps per bucket (default `2`).
+    #[arg(long, default_value_t = 2)]
+    pub warmup: usize,
+
+    /// Subprocess sandbox kill timeout per candidate in seconds (default `30`).
+    #[arg(long, default_value_t = 30)]
+    pub sandbox_timeout_secs: u64,
+
+    /// Skip subprocess sandbox pre-screening (only for already-trusted candidates).
+    #[arg(long)]
+    pub skip_sandbox: bool,
+
+    /// Maximum allowed elementwise `max_abs` diff from baseline logits before disqualification.
+    #[arg(long, default_value_t = 1e-2)]
+    pub correctness_max_abs: f32,
+
+    /// Maximum allowed tail `guard` latency regression ratio (`1.10` = +10%).
+    #[arg(long, default_value_t = 1.10)]
+    pub guard_max_regression: f64,
+
+    /// Optional shape variable name (`tokens` or `seqs`) for `when` interval solving.
+    #[arg(long)]
+    pub when_var: Option<String>,
+
+    /// Export GPU-calibrated `BenchLatencyTable` JSON for policy trace replay simulation.
+    #[arg(long)]
+    pub export_table: Option<PathBuf>,
+
+    /// Write the confirmed verified `StepGraph` JSON to this path.
+    #[arg(long)]
+    pub out_graph: Option<PathBuf>,
+
+    /// Write the CUPTI bottleneck/bubble/fusion ROI `ProfileAnalysisReport` JSON to this path.
+    #[arg(long)]
+    pub out_profile_analysis: Option<PathBuf>,
+}
+
+/// Hidden worker arguments used internally by `makos sandbox-worker`.
+#[derive(Clone, Debug, Args)]
+pub struct SandboxWorkerArgs {
+    #[arg(long)]
+    pub graph: PathBuf,
+
+    #[arg(long)]
+    pub candidate: PathBuf,
+
+    #[arg(long, default_value_t = 0)]
+    pub device: i32,
+
+    #[arg(long)]
+    pub artifact_root: Vec<PathBuf>,
+}
+
 /// Parses CLI arguments from an explicit argv iterator without requiring model packages
 /// to depend directly on `clap`.
 ///
@@ -342,6 +531,61 @@ pub fn try_parse_cli_env() -> Result<CliArgs, i32> {
     try_parse_cli_from(std::env::args_os())
 }
 
+/// Returns `true` for subcommands that do not require loading model safetensors weights
+/// (`verify`, `workload`, `recipe`, `sandbox`, `sandbox-worker`).
+#[must_use]
+pub const fn is_weightless_command(cmd: &CliCommand) -> bool {
+    matches!(
+        cmd,
+        CliCommand::Verify(_)
+            | CliCommand::Workload(_)
+            | CliCommand::Recipe(_)
+            | CliCommand::Sandbox(_)
+            | CliCommand::SandboxWorker(_)
+    )
+}
+
+/// Executes any weightless subcommand (`verify`, `workload`, `recipe`, `sandbox`, or hidden
+/// `sandbox-worker`) without opening or materializing model safetensors weights.
+pub fn run_weightless_with_package(
+    package: &dyn ModelPackage,
+    default_graph_name: &str,
+    artifact_roots: &[PathBuf],
+    args: &CliArgs,
+) -> i32 {
+    if let CliCommand::SandboxWorker(ref worker_args) = args.command {
+        return exec_sandbox_worker(worker_args);
+    }
+
+    let start = Instant::now();
+    let cmd_name = command_name(&args.command);
+    let report = match &args.command {
+        CliCommand::Verify(verify_args) => exec_verify(
+            package,
+            default_graph_name,
+            artifact_roots,
+            verify_args,
+            start,
+        ),
+        CliCommand::Workload(wl_args) => exec_workload(wl_args, start),
+        CliCommand::Recipe(rec_args) => exec_recipe(package, default_graph_name, rec_args, start),
+        CliCommand::Sandbox(sb_args) => {
+            exec_sandbox(package, default_graph_name, artifact_roots, sb_args, start)
+        }
+        other => Err(VerifyError::caller_api(
+            "run_weightless_with_package",
+            "weightless subcommand (verify/workload/recipe/sandbox/sandbox-worker)",
+            command_name(other),
+            "command requires a loaded ModelRuntimeBundle with model weights",
+        )),
+    };
+    let report = match report {
+        Ok(rep) => rep,
+        Err(err) => inconclusive_report(cmd_name, err, start.elapsed().as_millis() as u64),
+    };
+    emit_report(args, &report)
+}
+
 /// Executes `CliCommand::Verify` purely on CPU (zero GPU, zero tokenizer, zero safetensors weights),
 /// emits the formatted report to `stdout` (plus optional `--report-out`), and returns exit code
 /// `0` (`PASS`), `1` (`FAIL`), or `2` (`INCONCLUSIVE`).
@@ -351,32 +595,7 @@ pub fn run_verify_with_package(
     artifact_roots: &[PathBuf],
     args: &CliArgs,
 ) -> i32 {
-    let start = Instant::now();
-    let report = match &args.command {
-        CliCommand::Verify(verify_args) => {
-            match exec_verify(
-                package,
-                default_graph_name,
-                artifact_roots,
-                verify_args,
-                start,
-            ) {
-                Ok(rep) => rep,
-                Err(err) => inconclusive_report("verify", err, start.elapsed().as_millis() as u64),
-            }
-        }
-        other => inconclusive_report(
-            command_name(other),
-            VerifyError::caller_api(
-                "run_verify_with_package",
-                "CliCommand::Verify",
-                command_name(other),
-                "run_verify_with_package only executes the `verify` subcommand",
-            ),
-            start.elapsed().as_millis() as u64,
-        ),
-    };
-    emit_report(args, &report)
+    run_weightless_with_package(package, default_graph_name, artifact_roots, args)
 }
 
 /// Parses OS command-line arguments and executes the selected subcommand against `bundle`
@@ -398,8 +617,8 @@ pub fn run_cli_args(
     tokenizer: &dyn ModelTokenizer,
     args: &CliArgs,
 ) -> i32 {
-    if matches!(args.command, CliCommand::Verify(_)) {
-        return run_verify_with_package(
+    if is_weightless_command(&args.command) {
+        return run_weightless_with_package(
             bundle.package.as_ref(),
             &bundle.default_graph_name,
             &bundle.artifact_roots,
@@ -425,6 +644,11 @@ fn command_name(cmd: &CliCommand) -> &'static str {
         CliCommand::Record(_) => "record",
         CliCommand::Test(_) => "test",
         CliCommand::Diff(_) => "diff",
+        CliCommand::Workload(_) => "workload",
+        CliCommand::Recipe(_) => "recipe",
+        CliCommand::Sandbox(_) => "sandbox",
+        CliCommand::Bench(_) => "bench",
+        CliCommand::SandboxWorker(_) => "sandbox-worker",
     }
 }
 
@@ -501,5 +725,26 @@ fn execute_command(
         CliCommand::Record(rec_args) => exec_record(bundle, tokenizer, rec_args, args.eager, start),
         CliCommand::Test(test_args) => exec_test(bundle, test_args, args.eager, start),
         CliCommand::Diff(diff_args) => exec_diff(bundle, diff_args, start),
+        CliCommand::Bench(bench_args) => exec_bench(bundle, bench_args, args.eager, start),
+        CliCommand::Workload(wl_args) => exec_workload(wl_args, start),
+        CliCommand::Recipe(rec_args) => exec_recipe(
+            bundle.package.as_ref(),
+            &bundle.default_graph_name,
+            rec_args,
+            start,
+        ),
+        CliCommand::Sandbox(sb_args) => exec_sandbox(
+            bundle.package.as_ref(),
+            &bundle.default_graph_name,
+            &bundle.artifact_roots,
+            sb_args,
+            start,
+        ),
+        CliCommand::SandboxWorker(_) => Err(VerifyError::caller_api(
+            "sandbox-worker",
+            "weightless dispatch",
+            "execute_command",
+            "sandbox-worker should be dispatched via run_weightless_with_package",
+        )),
     }
 }

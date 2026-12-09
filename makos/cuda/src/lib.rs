@@ -23,6 +23,7 @@
 //! dynamically via runtime `dlopen` with zero build-time CUDA linking, allowing CPU-only hosts
 //! to compile the full workspace and execute pure-CPU unit tests cleanly.
 
+pub mod cupti;
 pub mod engine;
 pub mod error;
 pub mod memory;
@@ -30,6 +31,7 @@ pub mod resident;
 pub(crate) mod sys;
 pub mod tensors;
 
+pub use cupti::{CuptiTimestampSource, CuptiTraceCapture, KernelTimingRecord};
 pub use engine::{BufferHandle, Engine, EngineConfig, PendingStep, ProgramHandle, VarHandle};
 pub use error::{CudaError, pool_error};
 pub use makos_step::artifact::{
@@ -44,6 +46,7 @@ pub use resident::{
 };
 pub use sys::CudaContext;
 pub use tensors::{
-    CopySegment, DeviceTensors, HostTensors, RankAssignment, ResolvedWeightPlan, SafetensorsDir,
-    TensorMeta, Tensors, materialize_plan_to_host, resolve_weight_bind, write_safetensors,
+    CopySegment, DeviceTensors, EmptyTensors, HostTensors, RankAssignment, ResolvedWeightPlan,
+    SafetensorsDir, TensorMeta, Tensors, materialize_plan_to_host, resolve_weight_bind,
+    write_safetensors,
 };

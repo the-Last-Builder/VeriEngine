@@ -9,10 +9,13 @@ use makos_contract::{GraphRoleBindings, ModelPackage, state_spec_to_kind};
 use makos_pool::{PoolConfig, StateSpec, recommended_frame_size};
 use makos_step::{
     Candidate, Diagnostic, ErrorCategory, ProgramKind, ResolvedGraphSource, ResolvedProfile,
-    StateKind, StepGraph, VerifiedStepGraph, load_verified_artifact_bytes, resolve_profile,
-    sha256_hex, splice_and_verify, verify,
+    StateKind, StepGraph, VerifiedStepGraph, compile_recipe, load_recipe_file,
+    load_verified_artifact_bytes, resolve_profile, sha256_hex, splice_and_verify, verify,
+    verify_swap_graph_compatible_cpu,
 };
-use makos_verify::{CommandReport, FactLine, Verdict, VerifyError};
+use makos_verify::{
+    CommandReport, FactLine, Verdict, VerifyError, parse_kernel_index_toml, validate_kernel_index,
+};
 
 use super::VerifyArgs;
 use super::resolve::read_text_file;
@@ -124,8 +127,8 @@ pub(super) fn exec_verify(
         }
     }
 
-    // 2. Optional candidate splicing (and SM re-verification when stacked on --profile).
-    let active_verified = match (&args.candidate, base_verified) {
+    // 2. Optional candidate splicing (and SM re-verification when stacked on --profile) or recipe compilation.
+    let mut active_verified = match (&args.candidate, base_verified) {
         (Some(cand_path), Some(base)) => {
             let raw = read_text_file(
                 cand_path,
@@ -160,6 +163,41 @@ pub(super) fn exec_verify(
         }
         (_, base_verified) => base_verified,
     };
+
+    if let Some(ref recipe_path) = args.recipe
+        && let Some(base) = active_verified.take()
+    {
+        let rec_t0 = Instant::now();
+        match load_recipe_file(recipe_path) {
+            Ok(recipe) => {
+                let recipe_dir = recipe_path
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                match compile_recipe(base.graph(), &recipe, Some(recipe_dir)) {
+                    Ok(compiled) => {
+                        if let Err(swap_errs) =
+                            verify_swap_graph_compatible_cpu(base.graph(), compiled.graph())
+                        {
+                            diagnostics.extend(swap_errs.diagnostics);
+                        }
+                        if let Some(ref prof) = resolved_profile
+                            && let Err(sm_errs) = prof.check_graph_target_sm(&compiled)
+                        {
+                            diagnostics.extend(sm_errs.diagnostics);
+                        }
+                        facts.push(
+                            FactLine::new("recipe", Some(rec_t0.elapsed().as_millis() as u64))
+                                .field("name", &recipe.name)
+                                .field("transforms", recipe.transforms.len()),
+                        );
+                        active_verified = Some(compiled);
+                    }
+                    Err(errs) => diagnostics.extend(errs.diagnostics),
+                }
+            }
+            Err(diag) => diagnostics.push(diag),
+        }
+    }
 
     let graph_ms = step1_t0.elapsed().as_millis() as u64;
     let mut step_calls_total: Option<usize> = None;
@@ -325,6 +363,40 @@ pub(super) fn exec_verify(
                     .field("checked", false)
                     .field("tiers", tier_count),
             );
+        }
+    }
+
+    // 7. Optional pure-CPU `kernel_index/<family>.toml` + content-addressed blob validation.
+    if let Some(ref ki_path) = args.kernel_index {
+        let ki_t0 = Instant::now();
+        let raw = read_text_file(
+            ki_path,
+            "readable kernel_index TOML manifest",
+            "failed to read --kernel-index file",
+        )?;
+        match parse_kernel_index_toml(&raw, &ki_path.display().to_string()) {
+            Ok(manifest) => {
+                let variant_count = manifest.variants.len();
+                let pick_count = manifest.picks.len();
+                let blobs_root = args.blobs_dir.as_deref();
+                let mut ki_errs = 0usize;
+                let ki_subject = ki_path.display().to_string();
+                if let Err(errs) = validate_kernel_index(&manifest, &ki_subject, blobs_root) {
+                    ki_errs = errs.len();
+                    diagnostics.extend(errs.diagnostics);
+                }
+                let mut fact =
+                    FactLine::new("kernel_index", Some(ki_t0.elapsed().as_millis() as u64))
+                        .field("family", &manifest.family.name)
+                        .field("variants", variant_count)
+                        .field("picks", pick_count)
+                        .field("blobs_checked", blobs_root.is_some());
+                if ki_errs > 0 {
+                    fact = fact.field("failed", ki_errs);
+                }
+                facts.push(fact);
+            }
+            Err(diag) => diagnostics.push(diag),
         }
     }
 

@@ -24,8 +24,10 @@ pub mod dtype_conv;
 pub mod ir;
 pub mod manifest;
 pub mod profile;
+pub mod recipe;
 pub mod verify;
 pub mod weights;
+pub mod workspace_plan;
 
 pub use artifact::{
     check_device_sm_compatibility, check_sass_text_for_peer_multicast, decode_sha256_hex,
@@ -34,8 +36,8 @@ pub use artifact::{
 };
 pub use builder::{CallBuilder, ProgramBuilder, StepBuilder};
 pub use candidate::{
-    Candidate, CandidateProvenance, CandidateTarget, ProvenanceKind, splice_and_verify,
-    splice_candidate, tile_and_verify, tile_op_when,
+    Candidate, CandidateProvenance, CandidateTarget, ProvenanceKind, baseline_candidate_for_op,
+    splice_and_verify, splice_candidate, tile_and_verify, tile_op_when,
 };
 pub use dtype_conv::{bf16_to_f32, f16_to_f32, f32_to_bf16};
 pub use ir::{
@@ -58,6 +60,11 @@ pub use profile::{
     ProfileKind, ProfileManifest, ResolvedBaseline, ResolvedGraphSource, ResolvedProfile,
     parse_profile_str, resolve_profile,
 };
+pub use recipe::{
+    CandidateSource, FusePatternSpec, PatternArgBinding, RecipeTransform, StepRecipe,
+    WhenTileEntry, compile_recipe, load_recipe_file, parse_recipe_json, parse_recipe_toml,
+    verify_swap_graph_compatible_cpu,
+};
 pub use verify::{
     VerifiedStepGraph, parse_target_sm, target_sm_compatible_with_device,
     tensormap_footprint_bytes, verify,
@@ -66,6 +73,9 @@ pub use weights::{
     CopySegment, HostTensors, RankAssignment, ResolvedWeightPlan, SafetensorsDir, TensorMeta,
     checked_shape_product, materialize_plan_to_host, read_disjoint_ops_to_host,
     resolve_weight_bind, sha256_hex, write_safetensors,
+};
+pub use workspace_plan::{
+    WORKSPACE_ALIGNMENT_BYTES, WorkspacePlan, WorkspaceSlot, plan_workspace_reuse,
 };
 
 #[cfg(test)]

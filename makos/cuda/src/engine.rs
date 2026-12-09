@@ -19,12 +19,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use makos_step::{BufferKind, ProgramKind, StepGraph, VerifiedStepGraph};
 
+use crate::cupti::{
+    self, CuptiTimestampSource, CuptiTraceCapture, GraphCaptureFlagGuard, is_tracing_active,
+};
 use crate::error::CudaError;
-use crate::memory::CudaEvent;
+use crate::memory::{CudaEvent, DeviceBuffer};
 use crate::resident::{ResidentResources, StatePoolCapacity};
 use crate::sys::{CU_STREAM_CAPTURE_MODE_THREAD_LOCAL, CUgraph, CUgraphExec, CudaContext};
 use crate::tensors::{RankAssignment, Tensors};
-use compiled::{CapturedGraph, GraphBufferEntry, GraphKey, InputStagingRing};
+use compiled::{CapturedGraph, GraphBufferBacking, GraphBufferEntry, GraphKey, InputStagingRing};
 use derive::{DeriveLivenessMap, DeriveSourceMap, extract_derive_metadata, run_derive_programs};
 use loaded::LoadedGraph;
 
@@ -84,6 +87,9 @@ pub struct EngineConfig {
     pub ranks: RankAssignment,
     /// When `true`, disables CUDA Graph capture and executes every step eagerly.
     pub eager_mode: bool,
+    /// When `true`, allocates each `BufferKind::Workspace` separately rather than packing
+    /// lifetime-disjoint workspaces into a shared GPU arena (used for differential span debugging).
+    pub disable_workspace_reuse: bool,
 }
 
 /// Upper bound on simultaneously live `PendingStep` handles to catch leaked handles cleanly.
@@ -99,9 +105,13 @@ pub struct Engine {
     // and frees resident weights).
     loaded: LoadedGraph,
     resident: Arc<ResidentResources>,
+    /// Lazily allocated 8×L2 cache flush buffer (allocated only on first `flush_l2_cache()`).
+    l2_flush_buf: Option<DeviceBuffer>,
+    l2_flush_pattern: u8,
     derive_sources: DeriveSourceMap,
     derive_liveness: DeriveLivenessMap,
     eager_mode: bool,
+    disable_workspace_reuse: bool,
     next_generation: u64,
     /// Cumulative number of temporary `Source` buffers freed after `Derive` calls.
     freed_derive_sources: usize,
@@ -137,6 +147,7 @@ impl Engine {
             &verified,
             &resident,
             &config.artifact_roots,
+            config.disable_workspace_reuse,
         )?;
 
         let graph = verified.graph();
@@ -168,9 +179,12 @@ impl Engine {
         Ok(Self {
             loaded,
             resident,
+            l2_flush_buf: None,
+            l2_flush_pattern: 0xA5,
             derive_sources,
             derive_liveness,
             eager_mode: config.eager_mode,
+            disable_workspace_reuse: config.disable_workspace_reuse,
             next_generation: 2,
             freed_derive_sources,
             peak_live_derive_source_bytes,
@@ -196,6 +210,7 @@ impl Engine {
             &new_verified,
             &self.resident,
             artifact_roots,
+            self.disable_workspace_reuse,
         )?;
         // Synchronize EVERY active compute lane before dropping the previous profile so no
         // secondary lane can still reference unloaded modules or freed scratch buffers.
@@ -322,6 +337,68 @@ impl Engine {
         self.loaded.graphs.len()
     }
 
+    /// Returns `(allocated_workspace_bytes, unshared_workspace_bytes)` for the active graph.
+    #[must_use]
+    pub fn workspace_memory_stats(&self) -> (usize, usize) {
+        (
+            self.loaded.workspace_allocated_bytes,
+            self.loaded.workspace_unshared_bytes,
+        )
+    }
+
+    /// Evicts the GPU L2 cache by streaming an alternating byte pattern across an `8 × L2`
+    /// device buffer on `lanes[0]` and synchronizing, returning the flushed byte count.
+    ///
+    /// Intended for cold-cache in-situ benchmarking; the scratch buffer is allocated lazily on
+    /// first invocation so normal online serving pays zero memory or runtime cost.
+    pub fn flush_l2_cache(&mut self) -> Result<usize, CudaError> {
+        let l2_bytes = self.loaded.ctx.l2_cache_size_bytes();
+        let flush_bytes = l2_bytes.saturating_mul(8).max(8 * 1024 * 1024);
+        if self
+            .l2_flush_buf
+            .as_ref()
+            .is_none_or(|b| b.size_bytes() < flush_bytes)
+        {
+            self.l2_flush_buf = Some(DeviceBuffer::alloc_zeroed(
+                Arc::clone(&self.loaded.ctx),
+                flush_bytes,
+            )?);
+        }
+        self.l2_flush_pattern = self.l2_flush_pattern.wrapping_add(0x5A);
+        if let Some(ref buf) = self.l2_flush_buf {
+            buf.fill_byte_on_stream(self.l2_flush_pattern, &self.loaded.lanes[0])?;
+            self.loaded.lanes[0].synchronize()?;
+        }
+        Ok(flush_bytes)
+    }
+
+    /// Enables built-in on-demand CUPTI kernel timing (runtime `dlopen` of `libcupti.so`).
+    ///
+    /// Automatically negotiates Blackwell Hardware Event System (`HES`) timestamps when available
+    /// and falls back cleanly to CUPTI Activity software timestamps on Hopper (`sm_90a`) and older
+    /// GPUs. When inactive (default), `Engine` incurs zero CUPTI overhead.
+    pub fn begin_cupti_trace(&mut self) -> Result<CuptiTimestampSource, CudaError> {
+        for lane in &self.loaded.lanes {
+            lane.synchronize()?;
+        }
+        cupti::begin_session(&self.loaded.ctx)
+    }
+
+    /// Synchronizes all active compute lanes, flushes buffered CUPTI records, disables CUPTI
+    /// collection, and returns attributed per-kernel timing records.
+    pub fn end_cupti_trace(&mut self) -> Result<CuptiTraceCapture, CudaError> {
+        for lane in &self.loaded.lanes {
+            lane.synchronize()?;
+        }
+        cupti::end_session(&self.loaded.ctx)
+    }
+
+    /// Returns `true` when an on-demand CUPTI trace session is currently active.
+    #[must_use]
+    pub fn is_cupti_tracing(&self) -> bool {
+        is_tracing_active()
+    }
+
     /// Resolves a `Step` program name to a flat [`ProgramHandle`] (call once after load / `swap_graph`).
     pub fn program_handle(&self, name: &str) -> Result<ProgramHandle, CudaError> {
         let &index = self.loaded.program_index_map.get(name).ok_or_else(|| {
@@ -396,8 +473,8 @@ impl Engine {
                 "cannot stage host input to non-input buffer",
             ));
         }
-        let dst_cap = entry.buffer.size_bytes();
-        let dst_ptr = entry.buffer.device_ptr();
+        let dst_cap = entry.size_bytes();
+        let dst_ptr = entry.device_ptr(self.loaded.workspace_arena.as_ref());
         if bytes.len() > dst_cap {
             return Err(CudaError::caller_api(
                 format!("buffers.{}", entry.name),
@@ -440,9 +517,7 @@ impl Engine {
                 "cannot write host input to non-input buffer",
             ));
         }
-        entry
-            .buffer
-            .copy_from_host_on_stream(0, bytes, &self.loaded.lanes[0])
+        self.copy_to_profile_entry(handle.index, 0, bytes)
     }
 
     /// Copies host input bytes into an `Input` or `InOut` buffer by name.
@@ -467,9 +542,7 @@ impl Engine {
                 "cannot read host output from non-output buffer",
             ));
         }
-        entry
-            .buffer
-            .copy_to_host_on_stream(0, dst, &self.loaded.lanes[0])
+        self.copy_from_profile_entry(handle.index, 0, dst)
     }
 
     /// Reads device bytes back from an `Output` or `InOut` buffer by name.
@@ -559,7 +632,11 @@ impl Engine {
                     var_values: bucket_vars,
                 };
 
-                if !self.loaded.graphs.contains_key(&key) {
+                let need_capture = match self.loaded.graphs.get(&key) {
+                    None => true,
+                    Some(existing) => is_tracing_active() && !existing.cupti_attributed,
+                };
+                if need_capture {
                     let captured = self.capture_graph_bucket(prog_idx, var_vals, &empty_sources)?;
                     self.loaded.graphs.insert(key.clone(), captured);
                 }
@@ -686,7 +763,7 @@ impl Engine {
     /// `InOut`, `Workspace`) or resident `Carry` buffer.
     pub fn buffer_size_bytes(&self, name: &str) -> Result<usize, CudaError> {
         if let Some(&idx) = self.loaded.buffer_index_map.get(name) {
-            return Ok(self.loaded.profile_buffers[idx].buffer.size_bytes());
+            return Ok(self.loaded.profile_buffers[idx].size_bytes());
         }
         if let Some(carry) = self.resident.carry_buffer(name) {
             return Ok(carry.size_bytes());
@@ -717,9 +794,7 @@ impl Engine {
                     "cannot debug-read Peer table buffer",
                 ));
             }
-            return entry
-                .buffer
-                .copy_to_host_on_stream(byte_offset, dst, &self.loaded.lanes[0]);
+            return self.copy_from_profile_entry(idx, byte_offset, dst);
         }
         if let Some(carry) = self.resident.carry_buffer(name) {
             return carry.copy_to_host_on_stream(byte_offset, dst, &self.loaded.lanes[0]);
@@ -756,9 +831,7 @@ impl Engine {
                     "cannot debug-write read-only Peer buffer",
                 ));
             }
-            return entry
-                .buffer
-                .copy_from_host_on_stream(byte_offset, src, &self.loaded.lanes[0]);
+            return self.copy_to_profile_entry(idx, byte_offset, src);
         }
         if let Some(carry) = self.resident.carry_buffer(name) {
             return carry.copy_from_host_on_stream(byte_offset, src, &self.loaded.lanes[0]);
@@ -782,15 +855,107 @@ impl Engine {
     /// Zero-fills all `Workspace` and `Output` buffers in the active graph on `lanes[0]` and
     /// synchronizes so differential replay trials start from clean device memory.
     pub fn zero_workspaces(&self) -> Result<(), CudaError> {
+        if let Some(ref arena) = self.loaded.workspace_arena {
+            arena.zero_on_stream(&self.loaded.lanes[0])?;
+        }
         for entry in &self.loaded.profile_buffers {
             if matches!(
                 entry.kind,
                 BufferKind::Workspace | BufferKind::Output { .. }
-            ) {
-                entry.buffer.zero_on_stream(&self.loaded.lanes[0])?;
+            ) && let GraphBufferBacking::Owned(ref buf) = entry.backing
+            {
+                buf.zero_on_stream(&self.loaded.lanes[0])?;
             }
         }
         self.loaded.lanes[0].synchronize()
+    }
+
+    fn copy_to_profile_entry(
+        &self,
+        entry_idx: usize,
+        byte_offset: usize,
+        src: &[u8],
+    ) -> Result<(), CudaError> {
+        let entry = &self.loaded.profile_buffers[entry_idx];
+        let cap = entry.size_bytes();
+        let end = byte_offset.checked_add(src.len()).ok_or_else(|| {
+            CudaError::caller_api(
+                format!("buffers.{}", entry.name),
+                "in-bounds offset",
+                "overflow",
+                "offset overflow",
+            )
+        })?;
+        if end > cap {
+            return Err(CudaError::caller_api(
+                format!("buffers.{}", entry.name),
+                format!("<= {cap} bytes"),
+                format!("{byte_offset} + {} bytes", src.len()),
+                "host-to-device copy exceeds buffer capacity",
+            ));
+        }
+        match &entry.backing {
+            GraphBufferBacking::Owned(buf) => {
+                buf.copy_from_host_on_stream(byte_offset, src, &self.loaded.lanes[0])
+            }
+            GraphBufferBacking::WorkspaceSlice { arena_offset, .. } => {
+                let arena = self.loaded.workspace_arena.as_ref().ok_or_else(|| {
+                    CudaError::cuda_driver(
+                        format!("buffers.{}", entry.name),
+                        "allocated shared workspace arena",
+                        "None",
+                        "workspace slice missing backing arena",
+                    )
+                })?;
+                arena.copy_from_host_on_stream(
+                    arena_offset + byte_offset,
+                    src,
+                    &self.loaded.lanes[0],
+                )
+            }
+        }
+    }
+
+    fn copy_from_profile_entry(
+        &self,
+        entry_idx: usize,
+        byte_offset: usize,
+        dst: &mut [u8],
+    ) -> Result<(), CudaError> {
+        let entry = &self.loaded.profile_buffers[entry_idx];
+        let cap = entry.size_bytes();
+        let end = byte_offset.checked_add(dst.len()).ok_or_else(|| {
+            CudaError::caller_api(
+                format!("buffers.{}", entry.name),
+                "in-bounds offset",
+                "overflow",
+                "offset overflow",
+            )
+        })?;
+        if end > cap {
+            return Err(CudaError::caller_api(
+                format!("buffers.{}", entry.name),
+                format!("<= {cap} bytes"),
+                format!("{byte_offset} + {} bytes", dst.len()),
+                "device-to-host copy exceeds buffer capacity",
+            ));
+        }
+        match &entry.backing {
+            GraphBufferBacking::Owned(buf) => {
+                buf.copy_to_host_on_stream(byte_offset, dst, &self.loaded.lanes[0])
+            }
+            GraphBufferBacking::WorkspaceSlice { arena_offset, .. } => {
+                let arena = self.loaded.workspace_arena.as_ref().ok_or_else(|| {
+                    CudaError::cuda_driver(
+                        format!("buffers.{}", entry.name),
+                        "allocated shared workspace arena",
+                        "None",
+                        "workspace slice missing backing arena",
+                    )
+                })?;
+                arena.copy_to_host_on_stream(arena_offset + byte_offset, dst, &self.loaded.lanes[0])
+            }
+        }
     }
 
     fn capture_graph_bucket(
@@ -808,6 +973,7 @@ impl Engine {
             // cannot run `cuModuleUnload` / `cuMemFree` / VMM teardown / `cublasLtDestroy`
             // and invalidate the stream capture (`CUDA_ERROR_STREAM_CAPTURE_INVALIDATED`).
             let _capture_guard = ctx.lock_graph_capture();
+            let _cupti_capture_flag = GraphCaptureFlagGuard::enter();
             ctx.bind_current()?;
 
             // SAFETY: Beginning thread-local stream capture on `stream0` (non-blocking stream).
@@ -855,9 +1021,11 @@ impl Engine {
         }
         driver.check(inst_rc, "cuGraphInstantiateWithFlags")?;
 
+        let cupti_attributed = is_tracing_active();
         Ok(CapturedGraph {
             ctx: Arc::clone(ctx),
             exec,
+            cupti_attributed,
         })
     }
 

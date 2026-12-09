@@ -102,8 +102,10 @@ pub(super) fn exec_run(
         let turns = resolve_turns_input(tokenizer, args)?;
         let vc_cfg = VeriCacheRunConfig {
             dram_frames,
+            per_seq_dram_frames: args.vericache_per_seq_dram_frames,
             nvme_dir: args.vericache_nvme_dir.clone(),
             nvme_frames: args.vericache_nvme_frames,
+            per_seq_nvme_frames: args.vericache_per_seq_nvme_frames,
             tenant_id: args.vericache_tenant.clone(),
             evict_gpu_between_turns: args.evict_gpu_between_turns,
         };

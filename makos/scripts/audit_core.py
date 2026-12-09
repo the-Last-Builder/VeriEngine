@@ -233,6 +233,21 @@ CLIPPY_DEBUG_ENGINE_METHODS: tuple[ClippyRule, ...] = (
     ClippyRule("makos_cuda::VmmStatePool::write_fixed_slice_from_host", _REASON_DEBUG_VMM),
 )
 
+_REASON_SIM_CACHE = (
+    "CPU simulation VeriCache helpers are confined to makos-verify::policy_sim; policy crates "
+    "implement Scheduler<B: ExecutionBackend> without constructing caches directly."
+)
+
+CLIPPY_SIM_CACHE_TYPES: tuple[ClippyRule, ...] = (
+    ClippyRule("makos_pool::sim_cache::CpuSimCacheConfig", _REASON_SIM_CACHE),
+)
+
+CLIPPY_SIM_CACHE_METHODS: tuple[ClippyRule, ...] = (
+    ClippyRule("makos_pool::sim_cache::open_cpu_sim_cache", _REASON_SIM_CACHE),
+    ClippyRule("makos_pool::sim_cache::evict_cold_cpu_dram", _REASON_SIM_CACHE),
+    ClippyRule("makos_pool::sim_cache::close_cpu_sim_cache", _REASON_SIM_CACHE),
+)
+
 CLIPPY_HASH_AND_CLOCK_TYPES = CLIPPY_HASH_TYPES + CLIPPY_CLOCK_TYPES
 
 REQUIRED_PROD_RESTRICTION_LINTS = (
@@ -367,8 +382,8 @@ TIER_POLICIES: dict[str, TierPolicy] = {
     ),
     "pure-cpu-verify": TierPolicy(
         name="pure-cpu-verify",
-        allowed_core_deps=frozenset({"makos-step", "makos-contract"}),
-        allowed_core_dev_deps=frozenset({"makos-step", "makos-contract"}),
+        allowed_core_deps=frozenset({"makos-step", "makos-contract", "makos-pool"}),
+        allowed_core_dev_deps=frozenset({"makos-step", "makos-contract", "makos-pool"}),
         allow_vericache_cuda_feature=False,
         forbidden_direct_deps=VERICACHE_INTERNAL_CRATES
         | CUDA_SYS_CRATES
@@ -712,7 +727,9 @@ TIER_POLICIES: dict[str, TierPolicy] = {
     "policy-template": TierPolicy(
         name="policy-template",
         allowed_core_deps=frozenset({"makos-contract", "makos-pool", "makos-step"}),
-        allowed_core_dev_deps=frozenset({"makos-contract", "makos-pool", "makos-step"}),
+        allowed_core_dev_deps=frozenset(
+            {"makos-contract", "makos-pool", "makos-step", "makos-verify"}
+        ),
         allow_vericache_cuda_feature=False,
         forbidden_direct_deps=VERICACHE_INTERNAL_CRATES
         | CUDA_SYS_CRATES
@@ -726,8 +743,11 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         require_safety_comments=False,
         forbid_build_time_cuda_link=True,
         required_clippy_disallowed_types=CLIPPY_HASH_AND_CLOCK_TYPES
-        + CLIPPY_VERICACHE_DIRECT_TYPES,
-        required_clippy_disallowed_methods=CLIPPY_CLOCK_METHODS + CLIPPY_VERICACHE_DIRECT_METHODS,
+        + CLIPPY_VERICACHE_DIRECT_TYPES
+        + CLIPPY_SIM_CACHE_TYPES,
+        required_clippy_disallowed_methods=CLIPPY_CLOCK_METHODS
+        + CLIPPY_VERICACHE_DIRECT_METHODS
+        + CLIPPY_SIM_CACHE_METHODS,
         ast_grep_scopes=(AstGrepScope((".",), ("no-allow-disallowed-lint", "no-cuda-dep")),),
     ),
 }
@@ -745,6 +765,7 @@ CRATE_TIER_MAP: dict[str, str] = {
     "makos": "sdk-facade",
     "makos-testing": "testing-facade",
     "makos-model-package-template": "model-package",
+    "makos-policy-template": "policy-template",
 }
 
 

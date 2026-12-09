@@ -9,8 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::Parser;
-use makos_contract::{Diagnostic, StepTraceSink};
-use makos_runtime::{GpuSchedulerConfig, ModelRuntimeBundle, spawn_gpu_scheduler};
+use makos_contract::{
+    BaselineParams, BaselineSchedulerFactory, Diagnostic, RequestTraceSink, SchedulerFactory,
+    StepTraceSink,
+};
+use makos_runtime::{
+    GpuSchedulerConfig, ModelRuntimeBundle, resolve_graph_override, spawn_gpu_scheduler_with,
+};
 use tokio::net::TcpListener;
 
 use crate::{DEFAULT_MAX_BODY_BYTES, ServeConfig, TextFrontend, serve_with_handle};
@@ -18,6 +23,10 @@ use crate::{DEFAULT_MAX_BODY_BYTES, ServeConfig, TextFrontend, serve_with_handle
 /// Factory callback injected by model-package binaries when `--trace-dir` is enabled, keeping
 /// `makos-serve` and `makos-runtime` strictly free of Parquet/Arrow dependencies.
 pub type StepTraceSinkFactory = fn(&Path) -> Result<Box<dyn StepTraceSink>, Diagnostic>;
+
+/// Factory callback injected by model-package binaries to record anonymized request arrival traces
+/// (`request_trace.jsonl`) when `--trace-dir` is enabled.
+pub type RequestTraceSinkFactory = fn(&Path) -> Result<Box<dyn RequestTraceSink>, Diagnostic>;
 
 /// Model-package defaults applied when corresponding `serve` CLI flags are omitted.
 #[must_use]
@@ -80,6 +89,14 @@ pub struct ServeCliArgs {
     #[arg(long, default_value_t = DEFAULT_MAX_BODY_BYTES)]
     pub max_body_bytes: usize,
 
+    /// Optional static profile TOML manifest selecting the serving `StepGraph` (mutually exclusive with `--graph`).
+    #[arg(long)]
+    pub profile: Option<PathBuf>,
+
+    /// Optional serialized `StepGraph` JSON overriding the package default reference graph.
+    #[arg(long)]
+    pub graph: Option<PathBuf>,
+
     /// Disable CUDA Graph capture and execute every step eagerly.
     #[arg(long)]
     pub eager: bool,
@@ -92,6 +109,10 @@ pub struct ServeCliArgs {
     #[arg(long, default_value_t = 0)]
     pub vericache_dram_frames: u32,
 
+    /// Optional `VeriCache` Host DRAM frame override for `PER_SEQ_ARENA` (defaults to `--vericache-dram-frames`).
+    #[arg(long)]
+    pub vericache_per_seq_dram_frames: Option<u32>,
+
     /// Optional `VeriCache` NVMe spill directory.
     #[arg(long)]
     pub vericache_nvme_dir: Option<PathBuf>,
@@ -100,9 +121,22 @@ pub struct ServeCliArgs {
     #[arg(long, default_value_t = 0)]
     pub vericache_nvme_frames: u32,
 
-    /// Write `(step, q_lens, seq_lens)` Parquet trace files to this directory.
+    /// Optional `VeriCache` NVMe frame override for `PER_SEQ_ARENA` (defaults to `--vericache-nvme-frames`).
+    #[arg(long)]
+    pub vericache_per_seq_nvme_frames: Option<u32>,
+
+    /// Write `(step, program, q_lens, seq_lens, step_us)` Parquet trace files to this directory.
     #[arg(long)]
     pub trace_dir: Option<PathBuf>,
+
+    /// Optional hot-reloadable policy `params.toml` checked at step boundaries.
+    #[arg(long)]
+    pub policy_params: Option<PathBuf>,
+
+    /// Optional comma-separated CUDA Graph shape buckets for single-token autoregressive steps
+    /// (e.g., `1,2,4,8,16`).
+    #[arg(long, value_delimiter = ',')]
+    pub single_token_buckets: Vec<usize>,
 }
 
 impl ServeCliArgs {
@@ -138,8 +172,12 @@ impl ServeCliArgs {
             eager_mode: self.eager,
             supports_sampling: !self.disable_sampling,
             vericache_dram_frames: self.vericache_dram_frames,
+            vericache_per_seq_dram_frames: self.vericache_per_seq_dram_frames,
             vericache_nvme_dir: self.vericache_nvme_dir.clone(),
             vericache_nvme_frames: self.vericache_nvme_frames,
+            vericache_per_seq_nvme_frames: self.vericache_per_seq_nvme_frames,
+            policy_params_path: self.policy_params.clone(),
+            single_token_batch_buckets: self.single_token_buckets.clone(),
             ..GpuSchedulerConfig::default()
         }
     }
@@ -188,19 +226,49 @@ fn resolve_trace_sink(
     }
 }
 
-/// Spawns the GPU scheduler thread, starts the multi-threaded Tokio runtime, binds the HTTP
-/// listener, and runs the OpenAI-compatible HTTP/SSE server until `Ctrl-C` or fatal engine error.
-///
-/// When `--trace-dir` is passed on `args`, constructs the [`StepTraceSink`] via `trace_factory`
-/// (failing explicitly with exit code `2` if no factory was supplied).
-///
-/// Returns exit code `0` on clean shutdown or non-zero on startup/runtime error.
-pub fn run_serve_cli(
+/// Awaits either `SIGINT` (`Ctrl-C`) or (on Unix) `SIGTERM` so orchestrators and `kill` trigger
+/// graceful HTTP draining, scheduler shutdown, and `StepTraceSink` Parquet footer finalization.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        eprintln!("[makos-serve] SIGINT received; draining...");
+                    }
+                    _ = sigterm.recv() => {
+                        eprintln!("[makos-serve] SIGTERM received; draining...");
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "[makos-serve] warning: failed to install SIGTERM handler ({err}); listening for SIGINT only"
+                );
+                let _ = tokio::signal::ctrl_c().await;
+                eprintln!("[makos-serve] SIGINT received; draining...");
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        eprintln!("[makos-serve] shutdown signal received; draining...");
+    }
+}
+
+/// Spawns the GPU scheduler thread using a custom generic [`SchedulerFactory`], optional
+/// step-trace and anonymized request-trace factories when `--trace-dir` is passed, and runs the
+/// OpenAI-compatible HTTP/SSE server until `SIGINT`/`SIGTERM` or fatal engine error.
+pub fn run_serve_cli_with_scheduler<F: SchedulerFactory>(
     bundle: ModelRuntimeBundle,
     frontend: Arc<TextFrontend>,
     args: &ServeCliArgs,
     defaults: &ServeCliDefaults,
+    scheduler_factory: F,
     trace_factory: Option<StepTraceSinkFactory>,
+    request_trace_factory: Option<RequestTraceSinkFactory>,
 ) -> i32 {
     let serve_cfg = args.to_serve_config(defaults);
     let gpu_cfg = args.to_gpu_scheduler_config();
@@ -210,6 +278,25 @@ pub fn run_serve_cli(
         Ok(sink) => sink,
         Err(code) => return code,
     };
+    let request_trace_sink = match (args.trace_dir.as_deref(), request_trace_factory) {
+        (Some(dir), Some(factory)) => match factory(dir) {
+            Ok(sink) => Some(sink),
+            Err(err) => {
+                eprintln!("error: failed to initialize request trace sink: {err}");
+                return 1;
+            }
+        },
+        _ => None,
+    };
+
+    let override_graph =
+        match resolve_graph_override(&bundle, args.profile.as_deref(), args.graph.as_deref()) {
+            Ok(g) => g,
+            Err(err) => {
+                eprintln!("error: failed to resolve serve graph override: {err}");
+                return 2;
+            }
+        };
 
     eprintln!(
         "[makos-serve] loading model `{model_id}` from {} (max_context={}, kv_pool_pages={}, dram_frames={})...",
@@ -218,7 +305,14 @@ pub fn run_serve_cli(
         bundle.kv_pool_pages,
         gpu_cfg.vericache_dram_frames,
     );
-    let scheduler_handle = match spawn_gpu_scheduler(bundle, None, gpu_cfg, trace_sink) {
+    let scheduler_handle = match spawn_gpu_scheduler_with(
+        bundle,
+        override_graph,
+        gpu_cfg,
+        scheduler_factory,
+        trace_sink,
+        request_trace_sink,
+    ) {
         Ok(h) => h,
         Err(err) => {
             eprintln!("error: failed to initialize GPU scheduler: {err}");
@@ -248,13 +342,15 @@ pub fn run_serve_cli(
             .map_err(|err| format!("failed to inspect local address: {err}"))?;
         eprintln!("[makos-serve] ready: http://{local_addr}/v1 (model={model_id})");
 
-        let shutdown = async {
-            let _ = tokio::signal::ctrl_c().await;
-            eprintln!("[makos-serve] shutdown signal received; draining...");
-        };
-        serve_with_handle(listener, scheduler_handle, frontend, serve_cfg, shutdown)
-            .await
-            .map_err(|err| err.to_string())
+        serve_with_handle(
+            listener,
+            scheduler_handle,
+            frontend,
+            serve_cfg,
+            shutdown_signal(),
+        )
+        .await
+        .map_err(|err| err.to_string())
     });
 
     match res {
@@ -264,6 +360,48 @@ pub fn run_serve_cli(
             1
         }
     }
+}
+
+/// Spawns the GPU scheduler thread, starts the multi-threaded Tokio runtime, binds the HTTP
+/// listener, and runs the OpenAI-compatible HTTP/SSE server until `Ctrl-C` or fatal engine error.
+///
+/// When `--trace-dir` is passed on `args`, constructs the [`StepTraceSink`] via `trace_factory`
+/// (failing explicitly with exit code `2` if no factory was supplied).
+///
+/// Returns exit code `0` on clean shutdown or non-zero on startup/runtime error.
+pub fn run_serve_cli(
+    bundle: ModelRuntimeBundle,
+    frontend: Arc<TextFrontend>,
+    args: &ServeCliArgs,
+    defaults: &ServeCliDefaults,
+    trace_factory: Option<StepTraceSinkFactory>,
+) -> i32 {
+    let gpu_cfg = args.to_gpu_scheduler_config();
+    let default_params = BaselineParams {
+        max_batch_tokens: bundle.max_batch_tokens.max(1),
+        max_batch_seqs: bundle.max_batch_seqs.max(1),
+        max_prompt_chunk_tokens: bundle.max_batch_tokens.max(1),
+        max_queue_depth: gpu_cfg.max_queue_depth.max(1),
+        prioritize_generating: true,
+        min_prefix_cache_tokens: 1,
+        ..BaselineParams::default()
+    };
+    let factory = match BaselineSchedulerFactory::new(default_params) {
+        Ok(f) => f,
+        Err(err) => {
+            eprintln!("error: failed to construct baseline scheduler parameters: {err}");
+            return 1;
+        }
+    };
+    run_serve_cli_with_scheduler(
+        bundle,
+        frontend,
+        args,
+        defaults,
+        factory,
+        trace_factory,
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -311,10 +449,16 @@ mod tests {
             "--disable-sampling",
             "--vericache-dram-frames",
             "64",
+            "--vericache-per-seq-dram-frames",
+            "16",
             "--vericache-nvme-dir",
             "/tmp/nvme",
             "--vericache-nvme-frames",
             "128",
+            "--vericache-per-seq-nvme-frames",
+            "8",
+            "--profile",
+            "profiles/optimized.toml",
             "--trace-dir",
             "/tmp/traces",
         ])
@@ -329,11 +473,17 @@ mod tests {
         assert!(custom_gpu.eager_mode);
         assert!(!custom_gpu.supports_sampling);
         assert_eq!(custom_gpu.vericache_dram_frames, 64);
+        assert_eq!(custom_gpu.vericache_per_seq_dram_frames, Some(16));
         assert_eq!(
             custom_gpu.vericache_nvme_dir,
             Some(PathBuf::from("/tmp/nvme"))
         );
         assert_eq!(custom_gpu.vericache_nvme_frames, 128);
+        assert_eq!(custom_gpu.vericache_per_seq_nvme_frames, Some(8));
+        assert_eq!(
+            custom.profile,
+            Some(PathBuf::from("profiles/optimized.toml"))
+        );
         assert_eq!(custom.trace_dir, Some(PathBuf::from("/tmp/traces")));
     }
 
@@ -356,8 +506,10 @@ mod tests {
             fn record_step(
                 &mut self,
                 _step: u64,
+                _program: &str,
                 _q_lens: &[u32],
                 _seq_lens: &[u32],
+                _step_us: u64,
             ) -> Result<(), Diagnostic> {
                 Ok(())
             }

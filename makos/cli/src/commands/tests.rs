@@ -514,6 +514,9 @@ inherits = "reference.toml"
             profile: Some(opt_path.clone()),
             graph: None,
             candidate: None,
+            recipe: None,
+            kernel_index: None,
+            blobs_dir: None,
             check_artifacts: true,
             check_baselines: true,
         },
@@ -543,6 +546,9 @@ inherits = "reference.toml"
             profile: Some(opt_path.clone()),
             graph: None,
             candidate: None,
+            recipe: None,
+            kernel_index: None,
+            blobs_dir: None,
             check_artifacts: true,
             check_baselines: false,
         },
@@ -567,6 +573,9 @@ inherits = "reference.toml"
             profile: Some(opt_path.clone()),
             graph: None,
             candidate: None,
+            recipe: None,
+            kernel_index: None,
+            blobs_dir: None,
             check_artifacts: false,
             check_baselines: false,
         },
@@ -595,6 +604,9 @@ inherits = "reference.toml"
             profile: None,
             graph: Some(tampered_graph_path),
             candidate: None,
+            recipe: None,
+            kernel_index: None,
+            blobs_dir: None,
             check_artifacts: false,
             check_baselines: false,
         },
@@ -619,6 +631,9 @@ inherits = "reference.toml"
             profile: Some(ref_path.clone()),
             graph: None,
             candidate: None,
+            recipe: None,
+            kernel_index: None,
+            blobs_dir: None,
             check_artifacts: false,
             check_baselines: true,
         },
@@ -642,6 +657,9 @@ inherits = "reference.toml"
             profile: Some(ref_path),
             graph: Some(dir.path.join("any.json")),
             candidate: None,
+            recipe: None,
+            kernel_index: None,
+            blobs_dir: None,
             check_artifacts: false,
             check_baselines: false,
         },
@@ -658,6 +676,9 @@ inherits = "reference.toml"
             profile: None,
             graph: None,
             candidate: None,
+            recipe: None,
+            kernel_index: None,
+            blobs_dir: None,
             check_artifacts: false,
             check_baselines: true,
         },
@@ -955,4 +976,225 @@ inherits = "ref_frozen.toml"
     );
     // Zero B choices rejected.
     assert!(resolve_diff_graphs(&pkg, "reference", &base_diff).is_err());
+}
+
+#[test]
+fn workload_recipe_kernel_index_and_new_cli_subcommands_work_on_cpu() {
+    let dir = TempDir::new("new_cmds");
+    let mod_sha = sha256_hex(b"blob-bytes");
+    let pkg = stub_pkg(mod_sha.clone());
+
+    // 1. Parse all new subcommands cleanly.
+    let wl_cli = try_parse_cli_from([
+        "makos",
+        "workload",
+        "--trace",
+        "step_trace.parquet",
+        "--out",
+        "workload.toml",
+    ])
+    .unwrap();
+    assert!(is_weightless_command(&wl_cli.command));
+
+    let bench_cli = try_parse_cli_from([
+        "makos",
+        "bench",
+        "--workload",
+        "workload.toml",
+        "--candidate",
+        "c1.json",
+        "--candidate",
+        "c2.json",
+        "--export-table",
+        "table.json",
+    ])
+    .unwrap();
+    assert!(!is_weightless_command(&bench_cli.command));
+    match bench_cli.command {
+        CliCommand::Bench(b) => {
+            assert_eq!(b.candidate.len(), 2);
+            assert_eq!(b.export_table, Some(PathBuf::from("table.json")));
+        }
+        _ => panic!("expected Bench subcommand"),
+    }
+
+    let sb_cli = try_parse_cli_from([
+        "makos",
+        "sandbox",
+        "--candidate",
+        "c1.json",
+        "--timeout-secs",
+        "10",
+    ])
+    .unwrap();
+    assert!(is_weightless_command(&sb_cli.command));
+
+    // 2. End-to-end `makos workload` on CPU (StepTraceWriter -> workload.toml + fidelity PASS).
+    let trace_path = dir.path.join("step_trace.parquet");
+    let mut tw = makos_verify::StepTraceWriter::create(&trace_path).unwrap();
+    for step in 0..8u64 {
+        tw.record_step(step, "forward_step", &[1, 1], &[16, 16], 500)
+            .unwrap();
+    }
+    tw.finish().unwrap();
+
+    let wl_out = dir.path.join("workload.toml");
+    let wl_rep = exec_workload(
+        &WorkloadArgs {
+            trace: trace_path,
+            out: wl_out.clone(),
+            max_fidelity_error: 0.05,
+            allow_low_fidelity: false,
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(wl_rep.verdict, Verdict::Pass);
+    assert!(wl_out.exists());
+
+    // 3. End-to-end `makos recipe` on CPU (`set_pdl` + swap_graph check + JSON out).
+    let recipe_path = dir.write(
+        "opt.toml",
+        r#"
+name = "enable_pdl"
+
+[[transforms]]
+kind = "set_pdl"
+op = "step_op"
+enable = true
+"#,
+    );
+    let out_graph = dir.path.join("compiled.json");
+    let rec_rep = exec_recipe(
+        &pkg,
+        "reference",
+        &RecipeArgs {
+            profile: None,
+            graph: None,
+            recipe: recipe_path.clone(),
+            out: Some(out_graph.clone()),
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(rec_rep.verdict, Verdict::Pass);
+    assert!(out_graph.exists());
+
+    // 4. `makos verify --recipe --kernel-index --blobs-dir` on CPU.
+    let blob_dir = dir.path.join("blobs");
+    fs::create_dir_all(&blob_dir).unwrap();
+    fs::write(blob_dir.join(&mod_sha), b"blob-bytes").unwrap();
+    let ki_path = dir.write(
+        "kernel_index/demo.toml",
+        format!(
+            r#"
+[family]
+name = "demo"
+upstream = "internal"
+version = "0.1"
+license = "Apache-2.0"
+abi_evidence_sha256 = "{evi}"
+
+[[variant]]
+name = "v_main"
+sha256 = "{mod_sha}"
+entry = "step_run"
+target_sm = "sm_120"
+block = [32, 1, 1]
+
+[[pick]]
+op = "step_op"
+shape = "tokens=1..=16"
+variant = "v_main"
+bench_report_sha256 = "{rep}"
+"#,
+            evi = "a".repeat(64),
+            rep = "b".repeat(64),
+        ),
+    );
+    let ver_rep = exec_verify(
+        &pkg,
+        "reference",
+        &[],
+        &VerifyArgs {
+            profile: None,
+            graph: None,
+            candidate: None,
+            recipe: Some(recipe_path),
+            kernel_index: Some(ki_path),
+            blobs_dir: Some(blob_dir),
+            check_artifacts: false,
+            check_baselines: false,
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(ver_rep.verdict, Verdict::Pass);
+    assert!(
+        ver_rep
+            .facts
+            .iter()
+            .any(|f| f.section == "kernel_index" && f.fields["blobs_checked"] == "true")
+    );
+
+    // 5. `--profile` (sm_120) + `--recipe` replacing the sole module with sm_100a must FAIL
+    //    target_sm verification in both `makos recipe` and `makos verify`.
+    let ref_prof_path = dir.write(
+        "profiles/reference.toml",
+        r#"
+[profile]
+name = "reference"
+kind = "reference"
+package = "stub-model-pkg"
+target_sm = "sm_120"
+"#,
+    );
+    let bad_sm_cand = build_candidate("m_sm100", std::iter::repeat_n('e', 64).collect(), "sm_100a");
+    dir.write(
+        "recipes/bad_sm_cand.json",
+        serde_json::to_string_pretty(&bad_sm_cand).unwrap(),
+    );
+    let bad_sm_recipe = dir.write(
+        "recipes/bad_sm.toml",
+        r#"
+name = "wrong_sm_replace"
+
+[[transforms]]
+kind = "replace_op"
+op = "step_op"
+candidate_path = "bad_sm_cand.json"
+"#,
+    );
+    let bad_rec_rep = exec_recipe(
+        &pkg,
+        "reference",
+        &RecipeArgs {
+            profile: Some(ref_prof_path.clone()),
+            graph: None,
+            recipe: bad_sm_recipe.clone(),
+            out: None,
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(bad_rec_rep.verdict, Verdict::Fail);
+
+    let bad_ver_rep = exec_verify(
+        &pkg,
+        "reference",
+        &[],
+        &VerifyArgs {
+            profile: Some(ref_prof_path),
+            graph: None,
+            candidate: None,
+            recipe: Some(bad_sm_recipe),
+            kernel_index: None,
+            blobs_dir: None,
+            check_artifacts: false,
+            check_baselines: false,
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(bad_ver_rep.verdict, Verdict::Fail);
 }

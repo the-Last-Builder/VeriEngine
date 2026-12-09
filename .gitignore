@@ -1,6 +1,9 @@
 # Local archives (excluded from git and agent search)
 /archive/
 
+# Standalone local model packages (developed in independent workspaces)
+/models/
+
 # Build artifacts
 target/
 **/target/

@@ -78,12 +78,16 @@ impl Drop for CacheSessionGuard<'_> {
 #[must_use]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResidentCacheConfig {
-    /// Host DRAM frame capacity per arena (must be `>= 1`).
+    /// Host DRAM frame capacity for the primary paged arena (and fallback for per-seq arena; must be `>= 1`).
     pub dram_frames: u32,
+    /// Optional Host DRAM frame capacity override for `PER_SEQ_ARENA` (defaults to `dram_frames`).
+    pub per_seq_dram_frames: Option<u32>,
     /// Optional local NVMe directory for `O_DIRECT` spill/promotion.
     pub nvme_dir: Option<PathBuf>,
-    /// Local NVMe frame capacity per arena (used when `nvme_dir` is `Some`).
+    /// Local NVMe frame capacity for the primary paged arena (used when `nvme_dir` is `Some`).
     pub nvme_frames: u32,
+    /// Optional local NVMe frame capacity override for `PER_SEQ_ARENA` (defaults to `nvme_frames`).
+    pub per_seq_nvme_frames: Option<u32>,
     /// Per-session `VeriCache` version quota carved from the process shard allocator.
     pub version_quota: u64,
 }
@@ -93,26 +97,42 @@ impl ResidentCacheConfig {
     pub fn ephemeral() -> Self {
         Self {
             dram_frames: 2,
+            per_seq_dram_frames: None,
             nvme_dir: None,
             nvme_frames: 0,
+            per_seq_nvme_frames: None,
             version_quota: 1 << 24,
         }
     }
 
-    /// Creates a multi-tier session configuration with `dram_frames` Host DRAM frames per arena.
+    /// Creates a multi-tier session configuration with `dram_frames` Host DRAM frames.
     pub fn new(dram_frames: u32) -> Self {
         Self {
             dram_frames: dram_frames.max(1),
+            per_seq_dram_frames: None,
             nvme_dir: None,
             nvme_frames: 0,
+            per_seq_nvme_frames: None,
             version_quota: 1 << 24,
         }
     }
 
-    /// Attaches a local NVMe tier (`nvme_frames` frames per arena under `nvme_dir`).
+    /// Sets an explicit Host DRAM frame capacity for `PER_SEQ_ARENA`.
+    pub fn with_per_seq_dram_frames(mut self, frames: u32) -> Self {
+        self.per_seq_dram_frames = Some(frames.max(1));
+        self
+    }
+
+    /// Attaches a local NVMe tier (`nvme_frames` frames under `nvme_dir`).
     pub fn with_nvme(mut self, nvme_dir: impl Into<PathBuf>, nvme_frames: u32) -> Self {
         self.nvme_dir = Some(nvme_dir.into());
         self.nvme_frames = nvme_frames;
+        self
+    }
+
+    /// Sets an explicit local NVMe frame capacity for `PER_SEQ_ARENA`.
+    pub fn with_per_seq_nvme_frames(mut self, frames: u32) -> Self {
+        self.per_seq_nvme_frames = Some(frames.max(1));
         self
     }
 
@@ -1109,8 +1129,9 @@ impl ResidentResources {
                         "failed to construct ExternalDeviceSlab over per-seq VMM pool",
                     )
                 })?;
+            let per_seq_dram_blocks = cfg.per_seq_dram_frames.unwrap_or(dram_blocks).max(1);
             let nvme = cfg.nvme_dir.as_ref().map(|dir| NvmeTierConfig {
-                num_blocks: cfg.nvme_frames.max(1),
+                num_blocks: cfg.per_seq_nvme_frames.unwrap_or(cfg.nvme_frames).max(1),
                 backing: NvmeBacking::TempDir(dir.clone()),
             });
             arenas.push(ArenaConfig {
@@ -1124,7 +1145,7 @@ impl ResidentResources {
                     rdma_capable: false,
                 }),
                 dram: Some(DramTierConfig {
-                    num_blocks: dram_blocks,
+                    num_blocks: per_seq_dram_blocks,
                     backing: HostBacking::Owned { alignment: 4096 },
                     pinning: HostPinning::CudaRegister,
                     rdma_capable: false,

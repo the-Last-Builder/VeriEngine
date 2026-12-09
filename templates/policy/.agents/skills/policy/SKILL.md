@@ -1,0 +1,40 @@
+---
+name: policy
+description: Pure-CPU Sans-IO Scheduler<B: ExecutionBackend> authoring, custom hot-reloadable params.toml schemas, seeded property testing, and calibrated trace replay simulation.
+---
+
+# Scheduling & Cache Policy Skill (`templates/policy/`)
+
+## 1. Scope & Allowed Paths
+
+Operate strictly within a policy workspace (`templates/policy/` or a downstream policy crate adhering to the `policy-template` tier). Production `[dependencies]` are limited to `makos-contract`, `makos-pool`, and `makos-step` (zero CUDA, zero wall-clock time, zero `HashMap`/`HashSet`, zero unseeded randomness, and zero direct `VeriCache` or `sim_cache` calls). The exact same generic `Scheduler<B: ExecutionBackend>` implementation runs identically on live GPUs (`spawn_gpu_scheduler_with` / `run_serve_cli_with_scheduler` over `GpuBackend`) and in pure-CPU calibrated simulation (`makos_verify::policy_sim` over `SimBackend`).
+
+## 2. Sans-IO `Scheduler<B: ExecutionBackend>` & Custom `params.toml`
+
+1. Implement a generic scheduler struct `MyScheduler<B: ExecutionBackend>` implementing `makos_contract::Scheduler` alongside a lifetime-free `makos_contract::SchedulerFactory`:
+   - Full lossless access to raw `QueuedRequest`s (`prompt_tokens`, `History::Boundary`, `tenant_id`, `abort`), `BackendInfo` (including `graph_buckets`), per-page `PrefixProbe` tier distributions (`HotGpu`, `HostDram`, `LocalNvme`, `Remote`), and all state-pool lifecycle primitives (`lease_cold`, `hydrate_prefix`, `grow_lease`, `fork_lease`, `seal_full_pages`, `checkpoint_lease`, `release_lease`, `evict_cold`, `poll_cache`).
+   - Copy or directly edit `StarterScheduler<B>` (`src/lib.rs`) to introduce radix prefix trees, custom admission priorities, dynamic `grow_lease` + preemption, or speculative batching with zero information truncation.
+2. Define your own TOML parameter schema (e.g., `StarterParams` in `src/lib.rs` paired with `src/params.toml`):
+   - `ExecutionBackend::poll_params_toml(&mut self) -> Option<String>` delivers raw `params.toml` text at startup and step boundaries.
+   - Parse and validate strictly (`#[serde(deny_unknown_fields)]`): fail fast if startup TOML is invalid, and reject invalid step-boundary updates atomically while preserving the previous valid parameters.
+   - If you only need parameter tuning without changing scheduling logic, pass `--policy-params params.toml` directly to `BaselineScheduler<GpuBackend>`.
+
+## 3. Pure-CPU Simulation & Verification Workflow
+
+1. **Calibrate Inputs** (from hardware `makos bench` + online `RequestTraceSink`):
+   - `BenchLatencyTable` JSON exported via `makos bench --export-table bench_table.json`
+   - `AnonymizedRequestEvent` JSONL recorded during serving
+   - `VeriCacheCurve` DRAM/NVMe measured throughput & overhead
+2. **Run Property & Replay Gate** (budget: <= 60 s on CPU):
+   `./checks/pre_commit_gate.sh` (or `cargo test -p makos-policy-template`)
+   - `tests/property_tests.rs`: invokes `makos_verify::policy_sim::run_scheduler_property_suite` over tight hybrid `Paged + PerSeq` pools, multi-tenant arrivals, `History::Boundary` checkpoints, and mid-flight client aborts, with automatic minimal counterexample shrinking on failure.
+   - `tests/replay_trace.rs`: invokes `makos_verify::policy_sim::run_trace_replay` for A/B latency, throughput, DRAM hit-rate, and zero-leak regression checks against `BaselineSchedulerFactory`.
+3. **Deploy**: Pass `--policy-params src/params.toml` to `makos-serve` for default tuning, or inject your `SchedulerFactory` into `makos::serve::run_serve_cli_with_scheduler` / `makos_runtime::spawn_gpu_scheduler_with`.
+
+## 4. Five Non-Negotiable Engineering Rules
+
+1. **Strict determinism**: NEVER use `HashMap`/`HashSet`, `SystemTime`/`Instant`, or unseeded randomness (`fastrand` must stay `default-features = false`). Drive all aging and anti-starvation heuristics solely from logical steps (`enqueued_step` vs `logical_step`) and `StepExecOutput.step_us`.
+2. **Respect `Denied::Busy` recovery order**: always follow `poll_cache()` -> `evict_cold(...)` -> `poll_cache()` -> re-run `probe_prefix(...)` before retrying admission. Never reuse stale prefix probes captured prior to eviction, and never drop active sequences on transient pool pressure.
+3. **Honor `StateCheckpoint::is_published()` & `PerSeq` turn boundaries**: never assume a checkpoint is reusable across nodes until publication completes, and cap prompt chunks at aligned `History::Boundary` lengths so recurrent snapshots land on exact boundaries.
+4. **Never touch `VeriCache` or `sim_cache` directly**: drive all pool and cache operations exclusively through `ExecutionBackend`, and run offline verification exclusively through `makos_verify::policy_sim` in `[dev-dependencies]`.
+5. **Check `lessons.md` before debugging**: consult the **Policy** section of the repository root `lessons.md` (including Lessons 1, 4, 10, and 15 covering LRU hydration ordering, cascade eviction pinning, shape-bucketing `NULL_SLOT_ID = 0` isolation, and avoiding mid-generation `PerSeq` checkpoint thrashing on large recurrent slots).

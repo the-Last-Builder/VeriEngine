@@ -1,0 +1,7 @@
+[profile]
+name = "optimized"
+kind = "optimized"
+inherits = "reference.toml"
+
+[gates]
+kl_budget = 0.002

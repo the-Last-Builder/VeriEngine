@@ -415,16 +415,25 @@ impl DeviceBuffer {
 
     /// Zero-fills this entire device buffer asynchronously on `stream`.
     pub(crate) fn zero_on_stream(&self, stream: &CudaStream) -> Result<(), CudaError> {
-        ensure_same_device(&self.ctx, &stream.ctx, "DeviceBuffer::zero_on_stream")?;
+        self.fill_byte_on_stream(0, stream)
+    }
+
+    /// Fills this entire device buffer with `byte_value` asynchronously on `stream`.
+    pub(crate) fn fill_byte_on_stream(
+        &self,
+        byte_value: u8,
+        stream: &CudaStream,
+    ) -> Result<(), CudaError> {
+        ensure_same_device(&self.ctx, &stream.ctx, "DeviceBuffer::fill_byte_on_stream")?;
         self.ctx.bind_current()?;
         // SAFETY: `self.ptr` points to `self.size_bytes` valid allocated device bytes and `stream`
         // is a live stream on `self.ctx`.
         let rc = unsafe {
-            (self.ctx.driver().cuMemsetD8Async)(self.ptr, 0, self.size_bytes, stream.raw())
+            (self.ctx.driver().cuMemsetD8Async)(self.ptr, byte_value, self.size_bytes, stream.raw())
         };
         self.ctx
             .driver()
-            .check(rc, "cuMemsetD8Async(DeviceBuffer::zero_on_stream)")
+            .check(rc, "cuMemsetD8Async(DeviceBuffer::fill_byte_on_stream)")
     }
 }
 

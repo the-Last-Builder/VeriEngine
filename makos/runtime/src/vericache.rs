@@ -17,8 +17,12 @@ use crate::state_layout::StateRuntimeLayout;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VeriCacheRunConfig {
     pub dram_frames: u32,
+    #[serde(default)]
+    pub per_seq_dram_frames: Option<u32>,
     pub nvme_dir: Option<PathBuf>,
     pub nvme_frames: u32,
+    #[serde(default)]
+    pub per_seq_nvme_frames: Option<u32>,
     pub tenant_id: String,
     /// When `true`, demotes cold GPU blocks to DRAM / NVMe then wipes GPU VMM pages and slots
     /// between turns so subsequent turns must rehydrate strictly from `VeriCache` DRAM / NVMe.
@@ -88,10 +92,12 @@ impl GpuModelRunner<'_> {
             &self.bundle.layout_tag,
             &vc_cfg.tenant_id,
         )?;
-        let cache_cfg = StateRuntimeLayout::build_cache_config(
+        let cache_cfg = StateRuntimeLayout::build_cache_config_with_per_seq(
             vc_cfg.dram_frames.max(1),
+            vc_cfg.per_seq_dram_frames,
             vc_cfg.nvme_dir.as_deref(),
             vc_cfg.nvme_frames,
+            vc_cfg.per_seq_nvme_frames,
         )?;
 
         let resident = self.engine.resident_arc();

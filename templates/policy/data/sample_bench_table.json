@@ -1,0 +1,62 @@
+{
+  "target_sm": "sm_90a",
+  "profile_name": "starter-reference",
+  "entries": [
+    {
+      "program": "forward",
+      "is_single_token_step": true,
+      "batch_seqs": 1,
+      "query_tokens": 1,
+      "context_tokens": 128,
+      "p50_us": 420.0
+    },
+    {
+      "program": "forward",
+      "is_single_token_step": true,
+      "batch_seqs": 4,
+      "query_tokens": 4,
+      "context_tokens": 256,
+      "p50_us": 560.0
+    },
+    {
+      "program": "forward",
+      "is_single_token_step": true,
+      "batch_seqs": 8,
+      "query_tokens": 8,
+      "context_tokens": 512,
+      "p50_us": 780.0
+    },
+    {
+      "program": "forward",
+      "is_single_token_step": false,
+      "batch_seqs": 1,
+      "query_tokens": 64,
+      "context_tokens": 256,
+      "p50_us": 1800.0
+    },
+    {
+      "program": "forward",
+      "is_single_token_step": false,
+      "batch_seqs": 2,
+      "query_tokens": 128,
+      "context_tokens": 512,
+      "p50_us": 3400.0
+    },
+    {
+      "program": "forward",
+      "is_single_token_step": false,
+      "batch_seqs": 2,
+      "query_tokens": 256,
+      "context_tokens": 512,
+      "p50_us": 6800.0
+    },
+    {
+      "program": "forward",
+      "is_single_token_step": false,
+      "batch_seqs": 1,
+      "query_tokens": 512,
+      "context_tokens": 1024,
+      "p50_us": 15500.0
+    }
+  ]
+}

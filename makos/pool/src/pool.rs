@@ -143,6 +143,80 @@ impl Pool {
         }
     }
 
+    /// Metadata-only local tier probe for the longest contiguous hydratable full-page prefix of
+    /// `prompt_tokens[..max_tokens.min(prompt_tokens.len())]` across [`PAGED_ARENA`] (and aligned
+    /// [`PER_SEQ_ARENA`] checkpoints when `has_per_seq` is enabled), triggering zero data movement.
+    ///
+    /// Returns one [`TierKind`] per contiguous full page that [`Pool::hydrate_from_cache`] can
+    /// reuse from local storage tiers (`Gpu`, `Dram`, `Nvme`).
+    #[must_use]
+    pub fn probe_prefix(
+        &self,
+        cache: &VeriCache,
+        prompt_tokens: &[u32],
+        max_tokens: usize,
+    ) -> Vec<TierKind> {
+        if self.is_unpaged() {
+            return Vec::new();
+        }
+        let tpp = self.config.tokens_per_page as usize;
+        let effective_tokens = max_tokens.min(prompt_tokens.len());
+        let full_pages = effective_tokens / tpp;
+        if full_pages == 0 {
+            return Vec::new();
+        }
+
+        let mut hasher = PrefixHasher::new();
+        let mut page_keys = Vec::with_capacity(full_pages);
+        let mut digests = if self.config.has_per_seq {
+            Vec::with_capacity(full_pages)
+        } else {
+            Vec::new()
+        };
+        for page_idx in 0..full_pages {
+            let start = page_idx * tpp;
+            hasher.update_tokens(&prompt_tokens[start..start + tpp]);
+            let digest = hasher.digest();
+            page_keys.push(self.namespace.derive_full_page_key(digest, page_idx as u64));
+            if self.config.has_per_seq {
+                digests.push(digest);
+            }
+        }
+
+        let paged_hits = crate::keys::probe_local(cache, PAGED_ARENA, &page_keys);
+        let mut tiers: Vec<TierKind> = paged_hits
+            .into_iter()
+            .take_while(Option::is_some)
+            .flatten()
+            .collect();
+        if tiers.is_empty() || !self.config.has_per_seq {
+            return tiers;
+        }
+
+        // Hybrid Paged + PerSeq: hydrating requires `usable_slots >= 2` and a matching PerSeq
+        // checkpoint at some full-page boundary `k` in `1..=tiers.len()`.
+        if self.effective_usable_slots(cache) < 2 {
+            return Vec::new();
+        }
+        let per_seq_keys: Vec<ObjectKey> = digests[..tiers.len()]
+            .iter()
+            .enumerate()
+            .map(|(idx, &digest)| {
+                let boundary_len = ((idx + 1) * tpp) as u64;
+                self.namespace.derive_per_seq_key(digest, boundary_len)
+            })
+            .collect();
+        let per_seq_hits = crate::keys::probe_local(cache, PER_SEQ_ARENA, &per_seq_keys);
+        let matched_k = per_seq_hits
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, hit)| hit.is_some().then_some(idx + 1))
+            .unwrap_or(0);
+        tiers.truncate(matched_k);
+        tiers
+    }
+
     pub(super) fn is_unpaged(&self) -> bool {
         self.config.total_pages == 0
     }
@@ -307,6 +381,33 @@ impl Pool {
             in_flight_stream: None,
         };
         Ok((lease, plan))
+    }
+
+    /// Allocates a paged-only writable [`Lease`] with capacity for `initial_tokens` tokens
+    /// without reserving a [`PER_SEQ_ARENA`] slot (intended for isolated CUDA Graph shape-bucketing
+    /// padding leases whose padded rows pass `NULL_SLOT_ID = 0`).
+    pub fn lease_paged_only(
+        &self,
+        cache: &mut VeriCache,
+        initial_tokens: usize,
+    ) -> Result<Lease, PoolError> {
+        let needed_pages = self.pages_for_tokens(initial_tokens);
+        let (reserved, slot) = self.reserve_atomic(cache, needed_pages, needed_pages, 0, false)?;
+        let page_table: Vec<u32> = reserved.iter().map(MutBlock::slot_index).collect();
+        Ok(Lease {
+            pool_id: self.id,
+            tokens_per_page: self.config.tokens_per_page,
+            unpaged: self.is_unpaged(),
+            shared_chain: None,
+            shared_pages: 0,
+            reserved,
+            page_table,
+            slot,
+            filled_len: 0,
+            sealed_hasher: PrefixHasher::new(),
+            unsealed_tokens: Vec::new(),
+            in_flight_stream: None,
+        })
     }
 
     /// Allocates a writable [`Lease`] starting from a frozen [`Checkpoint`] at `prefix_len`,

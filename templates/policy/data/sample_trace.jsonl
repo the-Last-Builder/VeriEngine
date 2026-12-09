@@ -1,0 +1,8 @@
+{"request_id":1,"arrival_us":0,"tenant_id":"interactive","prompt_tokens":48,"output_tokens":12,"shared_prefix_id":101,"shared_prefix_tokens":32}
+{"request_id":2,"arrival_us":500,"tenant_id":"interactive","prompt_tokens":48,"output_tokens":12,"shared_prefix_id":101,"shared_prefix_tokens":32}
+{"request_id":3,"arrival_us":1000,"tenant_id":"batch","prompt_tokens":256,"output_tokens":4,"shared_prefix_id":201,"shared_prefix_tokens":64}
+{"request_id":4,"arrival_us":1200,"tenant_id":"interactive","prompt_tokens":48,"output_tokens":10,"shared_prefix_id":101,"shared_prefix_tokens":32}
+{"request_id":5,"arrival_us":1500,"tenant_id":"batch","prompt_tokens":256,"output_tokens":4,"shared_prefix_id":201,"shared_prefix_tokens":64}
+{"request_id":6,"arrival_us":2000,"tenant_id":"interactive","prompt_tokens":48,"output_tokens":10,"shared_prefix_id":101,"shared_prefix_tokens":32}
+{"request_id":7,"arrival_us":2600,"tenant_id":"batch","prompt_tokens":240,"output_tokens":4,"shared_prefix_id":301,"shared_prefix_tokens":32}
+{"request_id":8,"arrival_us":3000,"tenant_id":"interactive","prompt_tokens":48,"output_tokens":8,"shared_prefix_id":101,"shared_prefix_tokens":32}

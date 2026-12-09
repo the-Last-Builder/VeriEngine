@@ -17,14 +17,24 @@
 //! `Capabilities`, `History::Boundary`), model-agnostic driver projection, and zero-GPU
 //! deterministic [`SimScheduler`].
 
+pub mod backend;
+pub mod baseline_scheduler;
 pub mod bindings;
 pub mod ledger;
 pub mod model;
 pub mod sampling;
 pub mod scheduler;
 pub mod sim;
+pub mod trace;
 pub mod types;
 
+pub use backend::{
+    BackendInfo, BackendPoolStats, ExecutionBackend, PageTier, PrefixProbe, SchedulerFactory,
+    StateCheckpoint, StateLease, StepExecOutput, StepItem,
+};
+pub use baseline_scheduler::{
+    BaselineParams, BaselineScheduler, BaselineSchedulerFactory, plan_per_seq_snapshot_targets,
+};
 pub use bindings::{GraphRoleBindings, ProgramRoleBindings, RoleBindingError, RoleBindingErrors};
 pub use ledger::{LedgerError, RequestLedger};
 pub use makos_step::{Diagnostic, ErrorCategory};
@@ -40,8 +50,12 @@ pub use scheduler::{
     spawn_scheduler_with,
 };
 pub use sim::{SimConfig, SimScheduler};
+pub use trace::{
+    AnonymizedRequestEvent, BenchLatencyEntry, BenchLatencyTable, VeriCacheCurve,
+    format_request_trace_jsonl, parse_request_trace_jsonl,
+};
 pub use types::{
     AbortFlag, Capabilities, ChatMessage, ChatRole, FatalEngineError, FinishReason, History,
-    QueuedRequest, RejectReason, RequestId, RequestUpdate, SamplingParams, SchedulerMetrics,
-    StepOutputs, StepTraceSink, TenantId, TerminalState, TokenOutput,
+    QueuedRequest, RejectReason, RequestId, RequestTraceSink, RequestUpdate, SamplingParams,
+    SchedulerMetrics, StepOutputs, StepTraceSink, TenantId, TerminalState, TokenOutput,
 };

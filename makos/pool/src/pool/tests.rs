@@ -844,3 +844,104 @@ fn hydrate_with_single_usable_per_seq_slot_falls_back_cleanly_without_busy_deadl
     let _ = evict_cold(&mut cache, PER_SEQ_ARENA, 2);
     cache.shutdown().unwrap();
 }
+
+#[test]
+fn probe_prefix_respects_paged_contiguity_and_hybrid_per_seq_alignment() {
+    let specs = vec![
+        StateSpec::Paged {
+            name: "kv".to_owned(),
+            bytes_per_token: 256,
+            tokens_per_page: 4,
+        },
+        StateSpec::PerSeq {
+            name: "rec".to_owned(),
+            bytes_per_seq: 1024,
+        },
+    ];
+    let frame_size = recommended_frame_size(&specs).unwrap();
+    let per_seq_size = recommended_per_seq_frame_size(&specs).unwrap();
+    let ns = test_namespace(&specs, "probe-prefix-hybrid");
+    let mut cache = open_cpu_cache(frame_size, 12, per_seq_size, 4);
+    let pool = Pool::new(PoolConfig::from_specs(&specs, 12, 4).unwrap(), ns).unwrap();
+
+    let tokens: Vec<u32> = (1..=16).collect();
+    // Cold pool returns empty probe.
+    assert!(pool.probe_prefix(&cache, &tokens, 16).is_empty());
+
+    // Seal 2 full KV pages WITHOUT a PerSeq checkpoint -> hybrid probe must report 0 hits
+    // because hydrate_from_cache cannot resume PerSeq state without a matching slot snapshot.
+    let (mut lease, _) = pool.lease(&mut cache, 16).unwrap();
+    lease.advance_filled_tokens(&tokens[..8]).unwrap();
+    assert_eq!(
+        pool.seal_full_pages(&mut cache, &mut lease, None).unwrap(),
+        2
+    );
+    assert!(pool.probe_prefix(&cache, &tokens, 16).is_empty());
+
+    // Capture a PerSeq checkpoint at token 8 (page 2), then seal page 3 (token 12) without
+    // another PerSeq checkpoint -> probe must truncate to 2 pages (token 8), matching hydrate.
+    let (ckpt, _) = pool.checkpoint(&mut cache, &mut lease, None).unwrap();
+    drop(ckpt);
+    lease.advance_filled_tokens(&tokens[8..12]).unwrap();
+    assert_eq!(
+        pool.seal_full_pages(&mut cache, &mut lease, None).unwrap(),
+        1
+    );
+    assert_eq!(
+        pool.probe_prefix(&cache, &tokens, 16),
+        vec![TierKind::Dram, TierKind::Dram]
+    );
+    assert_eq!(pool.probe_prefix(&cache, &tokens, 7), vec![]);
+
+    pool.abort(&mut cache, lease, None).unwrap();
+    let _ = pool.poll(&mut cache).unwrap();
+    let _ = evict_cold(&mut cache, PAGED_ARENA, 12);
+    let _ = evict_cold(&mut cache, PER_SEQ_ARENA, 4);
+    cache.shutdown().unwrap();
+}
+
+#[test]
+fn lease_paged_only_preserves_all_per_seq_slots_even_when_single_usable_slot() {
+    let specs = vec![
+        StateSpec::Paged {
+            name: "kv".to_owned(),
+            bytes_per_token: 256,
+            tokens_per_page: 4,
+        },
+        StateSpec::PerSeq {
+            name: "rec".to_owned(),
+            bytes_per_seq: 1024,
+        },
+    ];
+    let frame_size = recommended_frame_size(&specs).unwrap();
+    let per_seq_size = recommended_per_seq_frame_size(&specs).unwrap();
+    let ns = test_namespace(&specs, "paged-only-pad");
+    // total_slots = 2 -> slot 0 reserved, exactly 1 usable PerSeq slot.
+    let mut cache = open_cpu_cache(frame_size, 8, per_seq_size, 2);
+    let pool = Pool::new(PoolConfig::from_specs(&specs, 8, 2).unwrap(), ns).unwrap();
+
+    let pad_lease = pool
+        .lease_paged_only(&mut cache, 1)
+        .expect("paged-only padding lease must succeed");
+    assert_eq!(pad_lease.page_table().len(), 1);
+    assert_eq!(pad_lease.slot_id(), None);
+    let stats_with_pad = pool.stats(&cache);
+    assert_eq!(stats_with_pad.free_pages, 7);
+    assert_eq!(stats_with_pad.usable_slots, 1);
+    assert_eq!(stats_with_pad.free_slots, 1);
+
+    // The sole usable PerSeq slot remains available for an active request lease!
+    let (req_lease, _) = pool
+        .lease(&mut cache, 4)
+        .expect("sole usable PerSeq slot must remain free alongside pad_lease");
+    assert_eq!(req_lease.slot_id(), Some(1));
+    assert_eq!(pool.stats(&cache).free_slots, 0);
+
+    drop(req_lease);
+    drop(pad_lease);
+    let _ = pool.poll(&mut cache).unwrap();
+    let stats_after = pool.stats(&cache);
+    assert_eq!(stats_after.free_pages, 8);
+    assert_eq!(stats_after.free_slots, 1);
+    cache.shutdown().unwrap();
+}

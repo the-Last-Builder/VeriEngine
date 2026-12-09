@@ -387,7 +387,7 @@ class HeaderRenderer:
             self_ty = self.render_type(crate, qp["self_type"], context)
             tr = qp.get("trait")
             args = self.render_generic_args(crate, qp.get("args"), context)
-            if tr:
+            if tr and tr.get("path"):
                 tr_str = self.render_path(crate, tr, context)
                 return f"<{self_ty} as {tr_str}>::{qp['name']}{args}"
             return f"{self_ty}::{qp['name']}{args}"
@@ -511,7 +511,8 @@ class HeaderRenderer:
         indent: str,
         out: list[str],
     ) -> None:
-        method_lines: list[tuple[str, str | None, str]] = []
+        groups: dict[str, list[tuple[str, str | None, str]]] = {}
+        group_order: list[str] = []
         for iid in impl_ids:
             imp_item = crate.item(iid)
             if imp_item is None or "impl" not in imp_item["inner"]:
@@ -519,6 +520,12 @@ class HeaderRenderer:
             imp = imp_item["inner"]["impl"]
             if imp.get("trait") is not None:
                 continue
+            g_str, w_str = self.render_generics(crate, imp.get("generics", {}), type_name)
+            for_ty = imp.get("for")
+            target_str = (
+                self.render_type(crate, for_ty, type_name) if for_ty is not None else type_name
+            )
+            header = f"impl{g_str} {target_str}{w_str}"
             for mid in imp.get("items", []):
                 mitem = crate.item(mid)
                 if mitem is None or mitem.get("visibility") != "public":
@@ -528,19 +535,24 @@ class HeaderRenderer:
                 ctx = f"{type_name}::{mname}"
                 if "function" in minner:
                     sig = self.render_fn_sig(crate, mname, mitem, ctx, is_pub=True)
-                    method_lines.append((mname, mitem.get("docs"), sig))
+                    entry = (mname, mitem.get("docs"), sig)
                 elif "assoc_const" in minner:
                     ac = minner["assoc_const"]
                     tstr = self.render_type(crate, ac["type"], ctx)
                     val = f" = {ac['value']}" if ac.get("value") else ""
-                    method_lines.append((mname, mitem.get("docs"), f"pub const {mname}: {tstr}{val};"))
-        if not method_lines:
-            return
-        out.append(f"{indent}impl {type_name} {{")
-        for _, mdocs, sig in method_lines:
-            emit_doc_lines(mdocs, f"{indent}    ", out)
-            out.append(f"{indent}    {sig}")
-        out.append(f"{indent}}}")
+                    entry = (mname, mitem.get("docs"), f"pub const {mname}: {tstr}{val};")
+                else:
+                    continue
+                if header not in groups:
+                    groups[header] = []
+                    group_order.append(header)
+                groups[header].append(entry)
+        for header in group_order:
+            out.append(f"{indent}{header} {{")
+            for _, mdocs, sig in groups[header]:
+                emit_doc_lines(mdocs, f"{indent}    ", out)
+                out.append(f"{indent}    {sig}")
+            out.append(f"{indent}}}")
 
     def render_item(
         self,
@@ -669,9 +681,10 @@ class HeaderRenderer:
                 ctx = f"{export_name}::{tname}"
                 if "assoc_type" in tinner:
                     at = tinner["assoc_type"]
+                    ag_str, aw_str = self.render_generics(crate, at.get("generics", {}), ctx)
                     ab = at.get("bounds") or []
                     bstr = f": {self.render_bounds(crate, ab, ctx)}" if ab else ""
-                    out.append(f"{indent}    type {tname}{bstr};")
+                    out.append(f"{indent}    type {tname}{ag_str}{bstr}{aw_str};")
                 elif "function" in tinner:
                     emit_doc_lines(titem.get("docs"), f"{indent}    ", out)
                     sig = self.render_fn_sig(crate, tname, titem, ctx, is_pub=False)

@@ -224,6 +224,7 @@ fn cache_ops_tight_dram_nvme_and_pinned_gpu_non_spinning_reclamation() {
             artifact_roots: vec![dir.clone()],
             ranks: RankAssignment::single_gpu(),
             eager_mode: true,
+            ..EngineConfig::default()
         },
     )
     .expect("load Engine");

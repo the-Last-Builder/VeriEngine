@@ -450,6 +450,99 @@ impl TextFrontend {
         })
     }
 
+    /// Renders a model-agnostic [`makos_contract::ChatMessage`] conversation through the loaded
+    /// chat template and tokenizer (used by standalone model packages bridging `ModelTokenizer`).
+    pub fn render_contract_chat(
+        &self,
+        messages: &[makos_contract::ChatMessage],
+        add_generation_prompt: bool,
+        compute_turn_boundaries: bool,
+    ) -> Result<RenderedChat, ServeError> {
+        if messages.is_empty() {
+            return Err(ServeError::bad_request(
+                Some("messages"),
+                "empty_messages",
+                "messages must contain at least one message",
+            ));
+        }
+
+        let normalized_messages: Vec<JsonValue> = messages
+            .iter()
+            .map(|msg| {
+                serde_json::json!({
+                    "role": msg.role.as_str(),
+                    "content": msg.content,
+                })
+            })
+            .collect();
+
+        let mut merged_kwargs = BTreeMap::new();
+        if let Some(default_thinking) = self.default_enable_thinking {
+            merged_kwargs.insert(
+                "enable_thinking".to_owned(),
+                JsonValue::Bool(default_thinking),
+            );
+        }
+
+        let prompt_text = self.render_messages_raw(
+            &normalized_messages,
+            None,
+            add_generation_prompt,
+            &merged_kwargs,
+        )?;
+        let add_special_tokens = !self.has_chat_template();
+        let prompt_tokens = self.encode(&prompt_text, add_special_tokens)?;
+
+        let history = if compute_turn_boundaries {
+            let mut turn_end_tokens = Vec::new();
+            let mut prev_boundary = 0usize;
+            for (idx, msg) in messages.iter().enumerate() {
+                if idx + 1 >= messages.len() {
+                    break;
+                }
+                if msg.role != makos_contract::ChatRole::Assistant {
+                    continue;
+                }
+                let prefix_text = match self.render_messages_raw(
+                    &normalized_messages[..=idx],
+                    None,
+                    false,
+                    &merged_kwargs,
+                ) {
+                    Ok(text) => text,
+                    Err(_) => continue,
+                };
+                let Ok(prefix_tokens) = self.encode(&prefix_text, add_special_tokens) else {
+                    continue;
+                };
+                let len = prefix_tokens.len();
+                if len > prev_boundary
+                    && len < prompt_tokens.len()
+                    && prompt_tokens.starts_with(&prefix_tokens)
+                {
+                    turn_end_tokens.push(len);
+                    prev_boundary = len;
+                }
+            }
+            if turn_end_tokens.is_empty() {
+                History::Flat
+            } else {
+                History::Boundary { turn_end_tokens }
+            }
+        } else {
+            History::Flat
+        };
+
+        let prompt_starts_reasoning = prompt_text.trim_end().ends_with("<think>");
+
+        Ok(RenderedChat {
+            prompt_text,
+            prompt_tokens,
+            history,
+            prompt_starts_reasoning,
+        })
+    }
+
     fn render_messages_raw(
         &self,
         messages: &[JsonValue],
@@ -1073,5 +1166,72 @@ mod tests {
         assert_eq!(parts[1], "A=1;a=3;b=2;");
         assert!(parts[2].contains("\n  \"A\": 1"));
         assert_eq!(parts[3], "42");
+    }
+
+    #[test]
+    fn render_contract_chat_renders_template_and_computes_turn_boundaries() {
+        let mut vocab: Vec<(&str, u32)> = vec![
+            ("<unk>", 0),
+            ("user", 1),
+            ("assistant", 2),
+            ("hello", 3),
+            ("world", 4),
+            ("followup", 5),
+        ];
+        let vocab_json: serde_json::Value = serde_json::Value::Object(
+            vocab
+                .drain(..)
+                .map(|(k, v)| (k.to_owned(), serde_json::Value::from(v)))
+                .collect(),
+        );
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": { "type": "Whitespace" },
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": vocab_json,
+                "unk_token": "<unk>"
+            }
+        });
+        let tokenizer = Tokenizer::from_bytes(tok_json.to_string().as_bytes()).unwrap();
+        let cfg = ChatTemplateConfig {
+            template: Some(
+                "{% for m in messages %}{{ m.role }} {{ m.content }} {% endfor %}{% if add_generation_prompt %}assistant {% endif %}"
+                    .to_owned(),
+            ),
+            ..ChatTemplateConfig::default()
+        };
+        let frontend = TextFrontend::from_parts(tokenizer, cfg).unwrap();
+
+        assert!(frontend.render_contract_chat(&[], true, false).is_err());
+
+        let msgs = vec![
+            makos_contract::ChatMessage {
+                role: makos_contract::ChatRole::User,
+                content: "hello".to_owned(),
+            },
+            makos_contract::ChatMessage {
+                role: makos_contract::ChatRole::Assistant,
+                content: "world".to_owned(),
+            },
+            makos_contract::ChatMessage {
+                role: makos_contract::ChatRole::User,
+                content: "followup".to_owned(),
+            },
+        ];
+        let rendered = frontend.render_contract_chat(&msgs, true, true).unwrap();
+        assert_eq!(rendered.prompt_tokens, vec![1, 3, 2, 4, 1, 5, 2]);
+        assert_eq!(
+            rendered.history,
+            History::Boundary {
+                turn_end_tokens: vec![4],
+            }
+        );
     }
 }

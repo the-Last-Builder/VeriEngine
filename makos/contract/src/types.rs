@@ -423,17 +423,33 @@ pub struct ChatMessage {
     pub content: String,
 }
 
-/// Sink receiving per-step scheduled sequence shapes `(step, q_lens, seq_lens)` for offline
-/// trace recording without coupling online runtimes or servers to Parquet/Arrow crates.
+/// Sink receiving per-step scheduled sequence shapes `(step, program, q_lens, seq_lens, step_us)`
+/// for offline workload synthesis and fidelity self-checking without coupling online runtimes or
+/// servers to Parquet/Arrow crates.
 pub trait StepTraceSink: Send {
-    /// Records one scheduled batch's logical step and per-sequence `(query_len, seq_len)` vectors.
+    /// Records one scheduled batch's logical step, dispatched program name, per-sequence
+    /// `(query_len, seq_len)` vectors, and measured GPU step latency in microseconds.
     fn record_step(
         &mut self,
         step: u64,
+        program: &str,
         q_lens: &[u32],
         seq_lens: &[u32],
+        step_us: u64,
     ) -> Result<(), Diagnostic>;
 
     /// Flushes any buffered trace rows and finalizes the underlying sink (idempotent).
+    fn finish(&mut self) -> Result<(), Diagnostic>;
+}
+
+/// Sink receiving anonymized request lifecycle events for offline deterministic policy replay.
+pub trait RequestTraceSink: Send {
+    /// Records one anonymized request event (zero raw prompt text).
+    fn record_request(
+        &mut self,
+        event: &crate::trace::AnonymizedRequestEvent,
+    ) -> Result<(), Diagnostic>;
+
+    /// Flushes and finalizes the underlying trace file (idempotent).
     fn finish(&mut self) -> Result<(), Diagnostic>;
 }

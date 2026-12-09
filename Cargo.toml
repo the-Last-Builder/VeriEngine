@@ -20,6 +20,7 @@ members = [
     "makos/sdk",
     "makos/testing",
     "templates/model-package",
+    "templates/policy",
 ]
 # Keep the verified core fast to check by default; use --workspace for edge crates.
 default-members = [

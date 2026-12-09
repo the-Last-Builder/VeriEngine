@@ -1,0 +1,6 @@
+[profile]
+name = "reference"
+kind = "reference"
+package = "starter-step-graph"
+target_sm = "sm_120"
+graph = "../starter_graph.json"

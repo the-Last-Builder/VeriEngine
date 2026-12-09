@@ -1,9 +1,12 @@
 //! Pure-CPU northbound [`Scheduler`] trait, synchronous driver, and threaded channel driver.
 
 use std::collections::BTreeSet;
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+const PENDING_BACKEND_POLL_INTERVAL: Duration = Duration::from_micros(200);
 
 use crate::ledger::{LedgerError, RequestLedger};
 use crate::types::{
@@ -28,6 +31,13 @@ pub trait Scheduler {
 
     /// Reports current queue depth, active batch size, and cache counters.
     fn metrics(&self) -> SchedulerMetrics;
+
+    /// Returns `true` when the scheduler has queued requests blocked solely on asynchronous
+    /// backend work (such as draining GPU stream fences / quarantined state slots) while
+    /// `metrics().active == 0`, signaling event-driven loops to re-poll rather than sleep forever.
+    fn has_pending_backend_work(&self) -> bool {
+        false
+    }
 }
 
 /// Synchronous deterministic driver pairing a [`Scheduler`] with its single-writer [`RequestLedger`].
@@ -383,22 +393,44 @@ fn run_scheduler_loop<S: Scheduler>(
     let mut driver = SchedulerDriver::new(scheduler);
     let mut shutting_down = false;
     let mut wait_for_event = false;
+    let mut poll_pending_backend = false;
 
     loop {
         // Block event-driven whenever completely idle or when live requests are waiting with
         // zero active compute progress (e.g., pending async hydration or client abort).
         // Flipping any submitted `AbortFlag`, calling `SubmitHandle::wake()`, submitting a new
-        // request, or shutting down wakes `ctrl_rx.recv()` immediately without polling or
-        // advancing `logical_step` while stalled.
-        if driver.live_requests() == 0 || wait_for_event {
+        // request, or shutting down wakes `ctrl_rx` immediately without spinning. When the
+        // scheduler reports pending asynchronous backend work (e.g. quarantined GPU slots awaiting
+        // stream fence retirement), bound the wait so cache polling resumes automatically.
+        if driver.live_requests() == 0 || wait_for_event || poll_pending_backend {
             if shutting_down {
                 settle_and_exit_on_shutdown(&mut driver, &worker_tx, &ctrl_rx, &out_tx);
                 break;
             }
             let was_idle = driver.live_requests() == 0;
+            let bounded_wait = poll_pending_backend && !was_idle;
             wait_for_event = false;
-            match ctrl_rx.recv() {
-                Ok(ControlMsg::Submit(req)) => {
+            poll_pending_backend = false;
+            let msg = if bounded_wait {
+                match ctrl_rx.recv_timeout(PENDING_BACKEND_POLL_INTERVAL) {
+                    Ok(m) => Some(m),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        settle_and_exit_on_shutdown(&mut driver, &worker_tx, &ctrl_rx, &out_tx);
+                        break;
+                    }
+                }
+            } else {
+                match ctrl_rx.recv() {
+                    Ok(m) => Some(m),
+                    Err(_) => {
+                        settle_and_exit_on_shutdown(&mut driver, &worker_tx, &ctrl_rx, &out_tx);
+                        break;
+                    }
+                }
+            };
+            match msg {
+                Some(ControlMsg::Submit(req)) => {
                     if let Err(err) = driver.submit(req) {
                         let extra = close_intake_and_drain(&worker_tx, &ctrl_rx);
                         let fatal = FatalEngineError::new(
@@ -410,15 +442,16 @@ fn run_scheduler_loop<S: Scheduler>(
                         break;
                     }
                 }
-                Ok(ControlMsg::Wake) => {
+                Some(ControlMsg::Wake) => {
                     if was_idle {
                         continue;
                     }
                 }
-                Ok(ControlMsg::Shutdown) | Err(_) => {
+                Some(ControlMsg::Shutdown) => {
                     settle_and_exit_on_shutdown(&mut driver, &worker_tx, &ctrl_rx, &out_tx);
                     break;
                 }
+                None => {}
             }
         }
 
@@ -489,7 +522,11 @@ fn run_scheduler_loop<S: Scheduler>(
             break;
         }
         if no_progress && driver.live_requests() > 0 {
-            wait_for_event = true;
+            if driver.scheduler().has_pending_backend_work() {
+                poll_pending_backend = true;
+            } else {
+                wait_for_event = true;
+            }
         }
     }
 }

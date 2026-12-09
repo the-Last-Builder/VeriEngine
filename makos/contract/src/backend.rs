@@ -1,0 +1,312 @@
+//! Inverted-dependency execution backend contract (`ExecutionBackend`, `SchedulerFactory`)
+//! enabling generic pure-CPU `Scheduler<B>` implementations to execute identically across
+//! live GPU runtimes and offline pure-CPU simulation without information loss.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use makos_pool::{Checkpoint, Lease, PoolError, StateSpec};
+use makos_step::Diagnostic;
+
+use crate::scheduler::Scheduler;
+use crate::trace::AnonymizedRequestEvent;
+use crate::types::{
+    Capabilities, FatalEngineError, RequestId, SamplingParams, TenantId, TokenOutput,
+};
+
+/// Static model and execution-backend metadata exposed to a [`Scheduler`] from step 0.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackendInfo {
+    pub capabilities: Capabilities,
+    pub state_specs: Vec<StateSpec>,
+    pub primary_tpp: Option<usize>,
+    pub has_per_seq: bool,
+    pub cache_enabled: bool,
+    /// Optional single-tenant cache namespace restriction.
+    ///
+    /// When `Some(tenant)`, only requests whose `tenant_id` matches `tenant` are eligible for
+    /// prefix cache hydration and sealing on this backend's namespace. When `None`, all tenants
+    /// are cache-eligible whenever `cache_enabled` is `true`.
+    pub cache_tenant_id: Option<String>,
+    pub max_batch_tokens: usize,
+    pub max_batch_seqs: usize,
+    /// Configured single-token CUDA Graph shape buckets (e.g., `[1, 2, 4, 8, 16]`).
+    pub graph_buckets: Vec<usize>,
+    pub eos_token_ids: BTreeSet<u32>,
+}
+
+impl BackendInfo {
+    /// Returns `true` when `tenant_id` is eligible for prefix cache hydration and sealing.
+    #[must_use]
+    pub fn is_cache_eligible(&self, tenant_id: &TenantId) -> bool {
+        self.cache_enabled
+            && self
+                .cache_tenant_id
+                .as_deref()
+                .is_none_or(|allowed| tenant_id.0 == allowed)
+    }
+}
+
+/// Storage tier where a cached prefix page currently resides (ordered hottest-first).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum PageTier {
+    HotGpu,
+    HostDram,
+    LocalNvme,
+    Remote,
+}
+
+/// Per-page prefix cache residency probe result preserving each page's hottest storage tier.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefixProbe {
+    pub hit_pages: usize,
+    pub hit_tokens: usize,
+    pub page_tiers: Vec<PageTier>,
+}
+
+/// State-pool capacity snapshot with permanently reserved padding leases and `NULL_SLOT_ID`
+/// already excluded from `total_pages` and `total_slots`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendPoolStats {
+    pub total_pages: usize,
+    pub free_pages: usize,
+    pub cached_pages: usize,
+    pub total_slots: usize,
+    pub free_slots: usize,
+    pub quarantined_slots: usize,
+}
+
+/// Safe logical view and monotonic token cursor over a backend-owned active state lease.
+///
+/// Exposes token and page capacity invariants without leaking raw physical page IDs, stream
+/// handles, or storage cache internals into scheduler logic.
+pub trait StateLease: fmt::Debug {
+    /// Logical token count already populated in this sequence.
+    fn filled_len(&self) -> usize;
+
+    /// Number of immutable prefix pages shared at the front of this lease.
+    fn shared_pages(&self) -> usize;
+
+    /// Number of tokens covered by immutable shared prefix pages.
+    fn frozen_tokens(&self) -> usize;
+
+    /// Total physical pages currently mapped by this lease (shared + writable).
+    fn capacity_pages(&self) -> usize;
+
+    /// Total logical token capacity currently leased.
+    fn capacity_tokens(&self) -> usize;
+
+    /// Returns `true` when this lease belongs to an unpaged per-sequence-only pool.
+    fn is_unpaged(&self) -> bool;
+
+    /// Tokens per physical page.
+    fn tokens_per_page(&self) -> u32;
+
+    /// Monotonically appends newly computed token IDs after a forward step completes.
+    fn advance_filled_tokens(&mut self, tokens: &[u32]) -> Result<(), PoolError>;
+}
+
+impl StateLease for Lease {
+    fn filled_len(&self) -> usize {
+        Lease::filled_len(self)
+    }
+
+    fn shared_pages(&self) -> usize {
+        Lease::shared_pages(self)
+    }
+
+    fn frozen_tokens(&self) -> usize {
+        Lease::frozen_tokens(self)
+    }
+
+    fn capacity_pages(&self) -> usize {
+        Lease::capacity_pages(self)
+    }
+
+    fn capacity_tokens(&self) -> usize {
+        Lease::capacity_tokens(self)
+    }
+
+    fn is_unpaged(&self) -> bool {
+        Lease::is_unpaged(self)
+    }
+
+    fn tokens_per_page(&self) -> u32 {
+        Lease::tokens_per_page(self)
+    }
+
+    fn advance_filled_tokens(&mut self, tokens: &[u32]) -> Result<(), PoolError> {
+        Lease::advance_filled_tokens(self, tokens)
+    }
+}
+
+/// Safe logical view over a backend-owned immutable frozen prefix checkpoint.
+pub trait StateCheckpoint: Clone + fmt::Debug {
+    /// Exact logical token length captured by this checkpoint.
+    fn token_len(&self) -> usize;
+
+    /// Number of completely filled frozen pages captured by this checkpoint.
+    fn full_pages(&self) -> usize;
+
+    /// Total number of frozen pages pinned by this checkpoint.
+    fn total_pages(&self) -> usize;
+
+    /// Returns `true` once every page and optional per-sequence slot in this checkpoint has
+    /// retired its write fence and entered the published cache catalog.
+    fn is_published(&self) -> bool;
+
+    /// Returns `true` when this checkpoint captures a per-sequence recurrent state slot.
+    fn has_slot(&self) -> bool;
+}
+
+impl StateCheckpoint for Checkpoint {
+    fn token_len(&self) -> usize {
+        Checkpoint::token_len(self)
+    }
+
+    fn full_pages(&self) -> usize {
+        Checkpoint::full_pages(self)
+    }
+
+    fn total_pages(&self) -> usize {
+        Checkpoint::total_pages(self)
+    }
+
+    fn is_published(&self) -> bool {
+        Checkpoint::is_published(self)
+    }
+
+    fn has_slot(&self) -> bool {
+        Checkpoint::has_slot(self)
+    }
+}
+
+/// Single sequence chunk scheduled for one forward step, borrowing its active lease.
+pub struct StepItem<'a, L> {
+    pub id: RequestId,
+    pub lease: &'a L,
+    pub chunk_tokens: &'a [u32],
+    pub start_pos: usize,
+    pub produces_output: bool,
+    pub sampling: SamplingParams,
+    pub generated_so_far: usize,
+}
+
+/// Execution result of one forward + sampling step.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StepExecOutput {
+    /// Sampled token per scheduled item (`Some` when `item.produces_output` is `true`).
+    pub sampled_tokens: Vec<Option<TokenOutput>>,
+    /// Measured (GPU) or interpolated (simulation) step duration in microseconds.
+    pub step_us: u64,
+    /// Dispatched `StepGraph` program name.
+    pub program_name: String,
+}
+
+/// Pure mechanism backend inverted beneath generic [`Scheduler`] implementations.
+///
+/// Encapsulates CUDA Graph execution, shape bucketing, async `CopyPlan` dispatch, stream fence
+/// tracking, step/request trace recording, and `VeriCache` tier transfers while giving schedulers
+/// lossless access to request queues, per-page prefix tier probes, and full state-pool primitives.
+pub trait ExecutionBackend {
+    /// Exclusive active-sequence state lease type managed by this backend.
+    type Lease: StateLease;
+    /// Immutable frozen prefix checkpoint type managed by this backend.
+    type Checkpoint: StateCheckpoint;
+
+    /// Static model, pool, and bucketing metadata.
+    fn info(&self) -> &BackendInfo;
+
+    /// Read-only snapshot of current pool occupancy, free capacity, and cached cold pages.
+    fn pool_stats(&self, active_leases: &[&Self::Lease]) -> BackendPoolStats;
+
+    /// Metadata-only local tier probe for the longest contiguous cached prefix of
+    /// `prompt_tokens[..max_tokens.min(prompt_tokens.len())]`.
+    fn probe_prefix(&self, prompt_tokens: &[u32], max_tokens: usize) -> PrefixProbe;
+
+    /// Advances retired stream fences and asynchronous cache completions.
+    fn poll_cache(&mut self) -> Result<(), FatalEngineError>;
+
+    /// Evicts cold unpinned cached pages/slots to reclaim capacity, returning the count freed.
+    fn evict_cold(
+        &mut self,
+        target_pages: usize,
+        target_slots: usize,
+    ) -> Result<usize, FatalEngineError>;
+
+    /// Allocates a fresh writable lease with capacity for `capacity_tokens` tokens.
+    fn lease_cold(&mut self, capacity_tokens: usize) -> Result<Self::Lease, PoolError>;
+
+    /// Hydrates the longest cached prefix up to `max_hydrate_tokens` into a writable lease with
+    /// total capacity `capacity_tokens`, returning `(lease, hydrated_tokens)`.
+    fn hydrate_prefix(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_hydrate_tokens: usize,
+        capacity_tokens: usize,
+    ) -> Result<(Self::Lease, usize), PoolError>;
+
+    /// Extends an existing lease so it holds capacity for at least `new_capacity_tokens` tokens.
+    fn grow_lease(
+        &mut self,
+        lease: &mut Self::Lease,
+        new_capacity_tokens: usize,
+    ) -> Result<(), PoolError>;
+
+    /// Forks a writable child lease sharing `src`'s prefix up to `prefix_tokens` with capacity
+    /// `new_capacity_tokens`.
+    fn fork_lease(
+        &mut self,
+        src: &mut Self::Lease,
+        prefix_tokens: usize,
+        new_capacity_tokens: usize,
+    ) -> Result<Self::Lease, PoolError>;
+
+    /// Seals newly completed full pages on `lease` into the prefix cache, returning sealed count.
+    fn seal_full_pages(&mut self, lease: &mut Self::Lease) -> Result<usize, FatalEngineError>;
+
+    /// Captures an immutable checkpoint of `lease` at `token_len` (must match `lease.filled_len()`).
+    fn checkpoint_lease(
+        &mut self,
+        lease: &mut Self::Lease,
+        token_len: usize,
+    ) -> Result<Self::Checkpoint, PoolError>;
+
+    /// Releases an owned lease back to the backend, optionally sealing completed full pages first
+    /// and recording all required compute-stream read fences before drop.
+    fn release_lease(
+        &mut self,
+        lease: Self::Lease,
+        seal_before_release: bool,
+    ) -> Result<(), FatalEngineError>;
+
+    /// Executes one forward + sampling step across `items` and records any configured step trace.
+    fn execute_step(
+        &mut self,
+        items: &[StepItem<'_, Self::Lease>],
+    ) -> Result<StepExecOutput, FatalEngineError>;
+
+    /// Polls for updated raw `params.toml` text at a step boundary (schema owned by each scheduler).
+    fn poll_params_toml(&mut self) -> Option<String> {
+        None
+    }
+
+    /// Optional callback recording anonymized request arrival/lifecycle events.
+    fn record_request_event(
+        &mut self,
+        _event: AnonymizedRequestEvent,
+    ) -> Result<(), FatalEngineError> {
+        Ok(())
+    }
+}
+
+/// Lifetime-free generic scheduler factory utilizing GATs to construct any `S<B: ExecutionBackend>`
+/// over stack-scoped live GPU backends or pure-CPU simulation backends.
+pub trait SchedulerFactory: Send + 'static {
+    type Scheduler<B: ExecutionBackend>: Scheduler;
+
+    /// Builds a scheduler instance over `backend`, failing cleanly on invalid startup parameters.
+    fn build<B: ExecutionBackend>(self, backend: B) -> Result<Self::Scheduler<B>, Diagnostic>;
+}

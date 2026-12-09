@@ -99,6 +99,7 @@ impl<'a> GpuSpanDiffRunner<'a> {
                 artifact_roots: bundle.artifact_roots.clone(),
                 ranks: RankAssignment::single_gpu(),
                 eager_mode: true,
+                disable_workspace_reuse: true,
             },
         )?;
         let disk_after_a = store.bytes_read_from_disk();

@@ -10,7 +10,7 @@ use std::sync::atomic::AtomicBool;
 
 use makos_step::{
     BufferKind, CallArg, ExternOp, LaunchTarget, OpParam, ProgramKind, StepGraph,
-    VerifiedStepGraph, WhenRange,
+    VerifiedStepGraph, WhenRange, plan_workspace_reuse,
 };
 
 use super::abi::{
@@ -19,10 +19,11 @@ use super::abi::{
 };
 use super::compiled::{
     ArgStorage, BasePtrSource, CapturedGraph, CompiledCall, CompiledLaunch, CompiledLaunchKind,
-    CompiledProgram, CompiledWhen, GraphBufferEntry, GraphKey, InputStagingRing, LoadedModule,
-    SendCuFunction, resolve_base_ptr,
+    CompiledProgram, CompiledWhen, GraphBufferBacking, GraphBufferEntry, GraphKey,
+    InputStagingRing, LoadedModule, SendCuFunction, resolve_base_ptr,
 };
 use super::cublaslt::{CublasLtState, GemmCacheKey};
+use crate::cupti::{CallAttribution, CallScopeGuard, is_tracing_active};
 use crate::error::CudaError;
 use crate::memory::{CudaEvent, CudaStream, DeviceBuffer};
 use crate::resident::{ResidentResources, program_reads_weight};
@@ -61,8 +62,12 @@ pub(super) struct LoadedGraph {
     /// Lazily initialized double-buffered pinned host staging ring for zero-stall async input upload.
     pub(super) input_staging: Option<InputStagingRing>,
     pub(super) lanes: Vec<CudaStream>,
-    /// Step-local Input / Output / InOut / Workspace buffers owned by this profile.
+    /// Step-local Input / Output / InOut / Workspace / Peer entries owned by this profile.
     pub(super) profile_buffers: Vec<GraphBufferEntry>,
+    /// Shared GPU arena backing lifetime-packed `BufferKind::Workspace` slices.
+    pub(super) workspace_arena: Option<DeviceBuffer>,
+    pub(super) workspace_allocated_bytes: usize,
+    pub(super) workspace_unshared_bytes: usize,
     /// Op-private scratch allocations (keyed by `(op_name, scratch_name)`).
     pub(super) _op_scratches: BTreeMap<(String, String), DeviceBuffer>,
     pub(super) _modules: BTreeMap<[u8; 32], LoadedModule>,
@@ -94,6 +99,7 @@ impl LoadedGraph {
         verified: &VerifiedStepGraph,
         resident: &ResidentResources,
         artifact_roots: &[PathBuf],
+        disable_workspace_reuse: bool,
     ) -> Result<Self, CudaError> {
         let graph = verified.graph();
         ctx.bind_current()?;
@@ -108,7 +114,33 @@ impl LoadedGraph {
             var_index_map.insert(name.clone(), idx);
         }
 
-        // 2. Allocate profile-owned buffers (Input, Output, InOut, Workspace, Peer) at fixed addresses.
+        // 2. Plan shared workspace arena (unless explicitly disabled for differential debug isolation)
+        //    and allocate profile-owned buffers at fixed device addresses.
+        let ws_plan = if disable_workspace_reuse {
+            None
+        } else {
+            Some(plan_workspace_reuse(verified))
+        };
+        let workspace_arena = match ws_plan.as_ref() {
+            Some(plan) if plan.total_arena_bytes > 0 => {
+                let arena_usize = usize::try_from(plan.total_arena_bytes).map_err(|_| {
+                    CudaError::verify(
+                        "workspace_arena.size_bytes",
+                        "shared workspace arena fitting in usize",
+                        plan.total_arena_bytes.to_string(),
+                        "shared workspace arena byte size exceeds usize",
+                    )
+                })?;
+                Some(DeviceBuffer::alloc_zeroed(Arc::clone(&ctx), arena_usize)?)
+            }
+            _ => None,
+        };
+        let mut workspace_allocated_bytes =
+            workspace_arena.as_ref().map_or(0, DeviceBuffer::size_bytes);
+        let mut workspace_unshared_bytes = ws_plan.as_ref().map_or(0, |p| {
+            usize::try_from(p.unshared_total_bytes).unwrap_or(usize::MAX)
+        });
+
         let mut profile_buffers = Vec::new();
         let mut buffer_index_map = BTreeMap::new();
         let mut buffer_base_ptrs: BTreeMap<String, BasePtrSource> = BTreeMap::new();
@@ -160,10 +192,50 @@ impl LoadedGraph {
                     buffer_base_ptrs
                         .insert(name.clone(), BasePtrSource::DeriveSource(name.clone()));
                 }
+                BufferKind::Workspace => {
+                    if let (Some(plan), Some(arena)) = (ws_plan.as_ref(), workspace_arena.as_ref())
+                        && let Some(slot) = plan.slots.get(name)
+                    {
+                        let arena_offset = usize::try_from(slot.offset_bytes).map_err(|_| {
+                            CudaError::verify(
+                                format!("buffers.{name}.arena_offset"),
+                                "offset fitting in usize",
+                                slot.offset_bytes.to_string(),
+                                "workspace arena offset exceeds usize",
+                            )
+                        })?;
+                        let ptr = arena.device_ptr() + slot.offset_bytes;
+                        let idx = profile_buffers.len();
+                        profile_buffers.push(GraphBufferEntry {
+                            name: name.clone(),
+                            kind: decl.kind.clone(),
+                            backing: GraphBufferBacking::WorkspaceSlice {
+                                arena_offset,
+                                size_bytes: size_usize,
+                            },
+                        });
+                        buffer_index_map.insert(name.clone(), idx);
+                        buffer_base_ptrs.insert(name.clone(), BasePtrSource::Fixed(ptr));
+                    } else {
+                        let buf = DeviceBuffer::alloc_zeroed(Arc::clone(&ctx), size_usize)?;
+                        let ptr = buf.device_ptr();
+                        workspace_allocated_bytes =
+                            workspace_allocated_bytes.saturating_add(size_usize);
+                        workspace_unshared_bytes =
+                            workspace_unshared_bytes.saturating_add(size_usize);
+                        let idx = profile_buffers.len();
+                        profile_buffers.push(GraphBufferEntry {
+                            name: name.clone(),
+                            kind: decl.kind.clone(),
+                            backing: GraphBufferBacking::Owned(buf),
+                        });
+                        buffer_index_map.insert(name.clone(), idx);
+                        buffer_base_ptrs.insert(name.clone(), BasePtrSource::Fixed(ptr));
+                    }
+                }
                 BufferKind::Input { .. }
                 | BufferKind::Output { .. }
                 | BufferKind::InOut
-                | BufferKind::Workspace
                 | BufferKind::Peer { .. } => {
                     let buf = DeviceBuffer::alloc_zeroed(Arc::clone(&ctx), size_usize)?;
                     let ptr = buf.device_ptr();
@@ -171,7 +243,7 @@ impl LoadedGraph {
                     profile_buffers.push(GraphBufferEntry {
                         name: name.clone(),
                         kind: decl.kind.clone(),
-                        buffer: buf,
+                        backing: GraphBufferBacking::Owned(buf),
                     });
                     buffer_index_map.insert(name.clone(), idx);
                     buffer_base_ptrs.insert(name.clone(), BasePtrSource::Fixed(ptr));
@@ -599,6 +671,7 @@ impl LoadedGraph {
                 }
 
                 compiled_calls.push(CompiledCall {
+                    op_name: call.op.clone(),
                     lane,
                     after: call.after.clone(),
                     launches: compiled_launches,
@@ -670,6 +743,9 @@ impl LoadedGraph {
             input_staging: None,
             lanes,
             profile_buffers,
+            workspace_arena,
+            workspace_allocated_bytes,
+            workspace_unshared_bytes,
             _op_scratches: op_scratches,
             _modules: modules_by_sha,
             generation,
@@ -852,6 +928,16 @@ impl LoadedGraph {
         var_vals: &[u64],
         derive_sources: &BTreeMap<String, u64>,
     ) -> Result<(), CudaError> {
+        let _cupti_scope = if is_tracing_active() {
+            Some(CallScopeGuard::enter(CallAttribution {
+                program_name: prog_name.to_owned(),
+                call_idx,
+                op_name: call.op_name.clone(),
+                lane: lane_idx,
+            }))
+        } else {
+            None
+        };
         let driver = self.ctx.driver();
         for launch in &call.launches {
             if let Some(ref w) = launch.when {

@@ -117,6 +117,21 @@ pub mod ir {
         pub fn cuda_driver(subject: impl Into<String>, expected: impl Into<String>, actual: impl Into<String>, message: impl Into<String>) -> Self;
     }
 
+    /// Specification for fusing contiguous occurrences of `op_sequence` inside `program` into
+    /// `fused_op` via [`RecipeTransform::FusePattern`].
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct FusePatternSpec {
+        pub program: String,
+        pub op_sequence: Vec<String>,
+        pub fused_op: String,
+        pub params: Vec<OpParam>,
+        pub arg_bindings: BTreeMap<String, PatternArgBinding>,
+        pub provenance: CandidateProvenance,
+        pub modules: BTreeMap<String, ModuleDecl>,
+        pub implementation: OpImpl,
+        pub all_occurrences: bool,
+    }
+
     /// Single GPU launch inside an `OpImpl`.
     // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct LaunchDecl {
@@ -476,6 +491,14 @@ pub mod ir {
         pub programs: BTreeMap<String, ProgramDecl>,
     }
 
+    /// Declarative optimization recipe compiled over a base [`StepGraph`].
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct StepRecipe {
+        pub name: String,
+        pub description: String,
+        pub transforms: Vec<RecipeTransform>,
+    }
+
     /// Structured TMA `CUtensorMap` descriptor specification.
     // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct TensorMapArgSpec {
@@ -563,6 +586,33 @@ pub mod ir {
         pub max: U64Spec,
     }
 
+    /// One inclusive shape tile entry for [`RecipeTransform::TileWhen`].
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct WhenTileEntry {
+        pub min: u64,
+        pub max: u64,
+        pub source: CandidateSource,
+    }
+
+    /// Complete deterministic shared-arena layout for all `BufferKind::Workspace` buffers in a graph.
+    // traits: Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct WorkspacePlan {
+        pub total_arena_bytes: u64,
+        pub unshared_total_bytes: u64,
+        pub slots: BTreeMap<String, WorkspaceSlot>,
+    }
+    impl WorkspacePlan {
+        /// Bytes saved by lifetime-based workspace sharing compared to separate allocations.
+        pub fn saved_bytes(&self) -> u64;
+    }
+
+    /// Packed byte range assigned to one `BufferKind::Workspace` inside the shared workspace arena.
+    // traits: Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct WorkspaceSlot {
+        pub offset_bytes: u64,
+        pub size_bytes: u64,
+    }
+
     /// Closed set of frozen verification baseline tiers aligned with built-in corpus tiers.
     // traits: Clone, Copy, Debug, Display, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Send, Sync
     pub enum BaselineTier {
@@ -612,6 +662,18 @@ pub mod ir {
             byte_offset: ScalarExpr,
         },
         Scalar(ScalarExpr),
+    }
+
+    /// Declarative source of a [`Candidate`] inside a [`StepRecipe`].
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub enum CandidateSource {
+        Inline(Box<Candidate>),
+        File {
+            candidate_path: String,
+        },
+        Baseline {
+            use_baseline: bool,
+        },
     }
 
     /// Target location in a [`StepGraph`] replaced by a [`Candidate`].
@@ -843,6 +905,18 @@ pub mod ir {
         },
     }
 
+    /// Argument binding rule for a fused call produced by [`RecipeTransform::FusePattern`].
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub enum PatternArgBinding {
+        FromCall {
+            step_offset: usize,
+            param: String,
+        },
+        Literal {
+            arg: CallArg,
+        },
+    }
+
     /// Role of a static profile manifest inside a model package's profile tree.
     // traits: Clone, Copy, Debug, Display, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Send, Sync
     pub enum ProfileKind {
@@ -874,6 +948,31 @@ pub mod ir {
             upstream: String,
             license: String,
             evidence_sha256: String,
+        },
+    }
+
+    /// Single composable step-graph optimization transform.
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub enum RecipeTransform {
+        ReplaceOp {
+            op: String,
+            source: CandidateSource,
+        },
+        TileWhen {
+            op: String,
+            var: String,
+            tiles: Vec<WhenTileEntry>,
+        },
+        FusePattern(Box<FusePatternSpec>),
+        ParallelLanes {
+            program: String,
+            lane_assignments: BTreeMap<usize, u32>,
+            auto_derive_after: bool,
+        },
+        SetPdl {
+            op: Option<String>,
+            launch_index: Option<usize>,
+            enable: bool,
         },
     }
 
@@ -1020,8 +1119,23 @@ pub mod ir {
         pub fn concat(axis: u32, sources: Vec<WeightBind>) -> Self;
     }
 
+    /// Byte alignment enforced for every packed workspace slice (satisfies TMA 16B and coalesced 256B loads).
+    pub const WORKSPACE_ALIGNMENT_BYTES: u64 = 256u64;
+
+    /// Extracts a standalone [`Candidate`] representing `op_name`'s current implementation inside
+    /// `base` (useful for combining the existing baseline implementation with new candidates inside
+    /// `tile_op_when`).
+    pub fn baseline_candidate_for_op(base: &StepGraph, op_name: &str) -> Result<Candidate, VerifyErrors>;
+
+    /// Compiles `recipe` onto `base`, enforcing strict `swap_graph` compatibility and running
+    /// single-pass static verification on the resulting graph.
+    pub fn compile_recipe(base: &StepGraph, recipe: &StepRecipe, base_dir: Option<&Path>) -> Result<VerifiedStepGraph, VerifyErrors>;
+
     /// Loads and parses an [`OpManifest`] from a `.toml` or `.json` file on disk.
     pub fn load_op_manifest(path: &Path) -> Result<OpManifest, Diagnostic>;
+
+    /// Loads a [`StepRecipe`] from a `.toml` or `.json` file on disk.
+    pub fn load_recipe_file(path: &Path) -> Result<StepRecipe, Diagnostic>;
 
     /// Parses an [`OpManifest`] from JSON with strict unknown-field rejection.
     pub fn parse_op_manifest_json(raw: &str, subject: &str) -> Result<OpManifest, Diagnostic>;
@@ -1031,6 +1145,15 @@ pub mod ir {
 
     /// Parses a raw TOML profile string with strict unknown-field and closed-tier-key rejection.
     pub fn parse_profile_str(raw_toml: &str, subject: &str) -> Result<ProfileManifest, Diagnostic>;
+
+    /// Parses a [`StepRecipe`] from JSON text.
+    pub fn parse_recipe_json(raw: &str, subject: &str) -> Result<StepRecipe, Diagnostic>;
+
+    /// Parses a [`StepRecipe`] from TOML text.
+    pub fn parse_recipe_toml(raw: &str, subject: &str) -> Result<StepRecipe, Diagnostic>;
+
+    /// Computes a deterministic, multi-lane-safe shared-arena [`WorkspacePlan`] for `verified`.
+    pub fn plan_workspace_reuse(verified: &VerifiedStepGraph) -> WorkspacePlan;
 
     /// Resolves `profile_path` and its inheritance chain against `expected_package_id` and
     /// `default_graph`, collecting all static violations in a single pass.
@@ -1057,6 +1180,11 @@ pub mod ir {
     /// rather than stopping at the first failure.
     pub fn verify(graph: StepGraph) -> Result<VerifiedStepGraph, VerifyErrors>;
 
+    /// Checks purely on CPU that `candidate` preserves every `swap_graph` invariant relative to `base`:
+    /// identical `topology`, `states`, resident `Weight`/`Source`/`Carry` buffers, and `Derive`/`Once`
+    /// programs (including their referenced ops and modules).
+    pub fn verify_swap_graph_compatible_cpu(base: &StepGraph, candidate: &StepGraph) -> Result<(), VerifyErrors>;
+
     /// Writes a deterministic `.safetensors` file to `path` (used by tests and fixture generators).
     pub fn write_safetensors(path: impl AsRef<Path>, tensors: &BTreeMap<String, (DType, Vec<u64>, Vec<u8>)>) -> Result<(), Diagnostic>;
 }
@@ -1064,6 +1192,46 @@ pub mod ir {
 /// Model-package trait contract, step batch I/O types, role projection, and state pool
 /// layout specifications.
 pub mod model {
+    /// Pure mechanism backend inverted beneath generic [`Scheduler`] implementations.
+    pub trait ExecutionBackend {
+        type Lease: StateLease;
+        type Checkpoint: StateCheckpoint;
+        /// Static model, pool, and bucketing metadata.
+        fn info(&self) -> &BackendInfo;
+        /// Read-only snapshot of current pool occupancy, free capacity, and cached cold pages.
+        fn pool_stats(&self, active_leases: &[&Self::Lease]) -> BackendPoolStats;
+        /// Metadata-only local tier probe for the longest contiguous cached prefix of
+        /// `prompt_tokens[..max_tokens.min(prompt_tokens.len())]`.
+        fn probe_prefix(&self, prompt_tokens: &[u32], max_tokens: usize) -> PrefixProbe;
+        /// Advances retired stream fences and asynchronous cache completions.
+        fn poll_cache(&mut self) -> Result<(), FatalEngineError>;
+        /// Evicts cold unpinned cached pages/slots to reclaim capacity, returning the count freed.
+        fn evict_cold(&mut self, target_pages: usize, target_slots: usize) -> Result<usize, FatalEngineError>;
+        /// Allocates a fresh writable lease with capacity for `capacity_tokens` tokens.
+        fn lease_cold(&mut self, capacity_tokens: usize) -> Result<Self::Lease, PoolError>;
+        /// Hydrates the longest cached prefix up to `max_hydrate_tokens` into a writable lease with
+        /// total capacity `capacity_tokens`, returning `(lease, hydrated_tokens)`.
+        fn hydrate_prefix(&mut self, prompt_tokens: &[u32], max_hydrate_tokens: usize, capacity_tokens: usize) -> Result<(Self::Lease, usize), PoolError>;
+        /// Extends an existing lease so it holds capacity for at least `new_capacity_tokens` tokens.
+        fn grow_lease(&mut self, lease: &mut Self::Lease, new_capacity_tokens: usize) -> Result<(), PoolError>;
+        /// Forks a writable child lease sharing `src`'s prefix up to `prefix_tokens` with capacity
+        /// `new_capacity_tokens`.
+        fn fork_lease(&mut self, src: &mut Self::Lease, prefix_tokens: usize, new_capacity_tokens: usize) -> Result<Self::Lease, PoolError>;
+        /// Seals newly completed full pages on `lease` into the prefix cache, returning sealed count.
+        fn seal_full_pages(&mut self, lease: &mut Self::Lease) -> Result<usize, FatalEngineError>;
+        /// Captures an immutable checkpoint of `lease` at `token_len` (must match `lease.filled_len()`).
+        fn checkpoint_lease(&mut self, lease: &mut Self::Lease, token_len: usize) -> Result<Self::Checkpoint, PoolError>;
+        /// Releases an owned lease back to the backend, optionally sealing completed full pages first
+        /// and recording all required compute-stream read fences before drop.
+        fn release_lease(&mut self, lease: Self::Lease, seal_before_release: bool) -> Result<(), FatalEngineError>;
+        /// Executes one forward + sampling step across `items` and records any configured step trace.
+        fn execute_step(&mut self, items: &[StepItem<'_, Self::Lease>]) -> Result<StepExecOutput, FatalEngineError>;
+        /// Polls for updated raw `params.toml` text at a step boundary (schema owned by each scheduler).
+        fn poll_params_toml(&mut self) -> Option<String>;
+        /// Optional callback recording anonymized request arrival/lifecycle events.
+        fn record_request_event(&mut self, _event: AnonymizedRequestEvent) -> Result<(), FatalEngineError>;
+    }
+
     /// Core pure-CPU contract implemented by every standalone model package.
     pub trait ModelPackage: Send + Sync {
         /// Stable model package identifier (typically `env!("CARGO_PKG_NAME")`) used to bind
@@ -1081,11 +1249,80 @@ pub mod model {
         fn plan_step(&self, batch: &StepBatch, out: &mut StepInputs) -> StepDispatch;
     }
 
-    /// Sink receiving per-step scheduled sequence shapes `(step, q_lens, seq_lens)` for offline
-    /// trace recording without coupling online runtimes or servers to Parquet/Arrow crates.
+    /// Sink receiving anonymized request lifecycle events for offline deterministic policy replay.
+    pub trait RequestTraceSink: Send {
+        /// Records one anonymized request event (zero raw prompt text).
+        fn record_request(&mut self, event: &AnonymizedRequestEvent) -> Result<(), Diagnostic>;
+        /// Flushes and finalizes the underlying trace file (idempotent).
+        fn finish(&mut self) -> Result<(), Diagnostic>;
+    }
+
+    /// Single token-level scheduler interface exposed to frontends and CLIs (pure host, zero CUDA).
+    pub trait Scheduler {
+        /// Advertised engine capabilities for upfront request validation.
+        fn capabilities(&self) -> Capabilities;
+        /// Accepts ownership of a newly submitted request without performing blocking admission.
+        fn submit(&mut self, req: QueuedRequest);
+        /// Advances the engine by one logical step, recording all lifecycle transitions in `ledger`.
+        fn step(&mut self, ledger: &mut RequestLedger) -> Result<(), FatalEngineError>;
+        /// Reports current queue depth, active batch size, and cache counters.
+        fn metrics(&self) -> SchedulerMetrics;
+        /// Returns `true` when the scheduler has queued requests blocked solely on asynchronous
+        /// backend work (such as draining GPU stream fences / quarantined state slots) while
+        /// `metrics().active == 0`, signaling event-driven loops to re-poll rather than sleep forever.
+        fn has_pending_backend_work(&self) -> bool;
+    }
+
+    /// Lifetime-free generic scheduler factory utilizing GATs to construct any `S<B: ExecutionBackend>`
+    /// over stack-scoped live GPU backends or pure-CPU simulation backends.
+    pub trait SchedulerFactory: Send + 'static {
+        type Scheduler<B: ExecutionBackend>: Scheduler;
+        /// Builds a scheduler instance over `backend`, failing cleanly on invalid startup parameters.
+        fn build<B: ExecutionBackend>(self, backend: B) -> Result<Self::Scheduler<B>, Diagnostic>;
+    }
+
+    /// Safe logical view over a backend-owned immutable frozen prefix checkpoint.
+    pub trait StateCheckpoint: Clone + Debug {
+        /// Exact logical token length captured by this checkpoint.
+        fn token_len(&self) -> usize;
+        /// Number of completely filled frozen pages captured by this checkpoint.
+        fn full_pages(&self) -> usize;
+        /// Total number of frozen pages pinned by this checkpoint.
+        fn total_pages(&self) -> usize;
+        /// Returns `true` once every page and optional per-sequence slot in this checkpoint has
+        /// retired its write fence and entered the published cache catalog.
+        fn is_published(&self) -> bool;
+        /// Returns `true` when this checkpoint captures a per-sequence recurrent state slot.
+        fn has_slot(&self) -> bool;
+    }
+
+    /// Safe logical view and monotonic token cursor over a backend-owned active state lease.
+    pub trait StateLease: Debug {
+        /// Logical token count already populated in this sequence.
+        fn filled_len(&self) -> usize;
+        /// Number of immutable prefix pages shared at the front of this lease.
+        fn shared_pages(&self) -> usize;
+        /// Number of tokens covered by immutable shared prefix pages.
+        fn frozen_tokens(&self) -> usize;
+        /// Total physical pages currently mapped by this lease (shared + writable).
+        fn capacity_pages(&self) -> usize;
+        /// Total logical token capacity currently leased.
+        fn capacity_tokens(&self) -> usize;
+        /// Returns `true` when this lease belongs to an unpaged per-sequence-only pool.
+        fn is_unpaged(&self) -> bool;
+        /// Tokens per physical page.
+        fn tokens_per_page(&self) -> u32;
+        /// Monotonically appends newly computed token IDs after a forward step completes.
+        fn advance_filled_tokens(&mut self, tokens: &[u32]) -> Result<(), PoolError>;
+    }
+
+    /// Sink receiving per-step scheduled sequence shapes `(step, program, q_lens, seq_lens, step_us)`
+    /// for offline workload synthesis and fidelity self-checking without coupling online runtimes or
+    /// servers to Parquet/Arrow crates.
     pub trait StepTraceSink: Send {
-        /// Records one scheduled batch's logical step and per-sequence `(query_len, seq_len)` vectors.
-        fn record_step(&mut self, step: u64, q_lens: &[u32], seq_lens: &[u32]) -> Result<(), Diagnostic>;
+        /// Records one scheduled batch's logical step, dispatched program name, per-sequence
+        /// `(query_len, seq_len)` vectors, and measured GPU step latency in microseconds.
+        fn record_step(&mut self, step: u64, program: &str, q_lens: &[u32], seq_lens: &[u32], step_us: u64) -> Result<(), Diagnostic>;
         /// Flushes any buffered trace rows and finalizes the underlying sink (idempotent).
         fn finish(&mut self) -> Result<(), Diagnostic>;
     }
@@ -1101,6 +1338,134 @@ pub mod model {
         pub fn abort(&self);
         /// Returns `true` if cancellation has been requested.
         pub fn is_aborted(&self) -> bool;
+    }
+
+    /// Single anonymized request arrival event recorded for deterministic offline policy replay.
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct AnonymizedRequestEvent {
+        pub request_id: u64,
+        pub arrival_us: u64,
+        pub tenant_id: String,
+        pub prompt_tokens: usize,
+        pub output_tokens: usize,
+        pub shared_prefix_id: Option<u64>,
+        pub shared_prefix_tokens: usize,
+        pub turn_end_tokens: Vec<usize>,
+        pub abort_after_tokens: Option<usize>,
+    }
+    impl AnonymizedRequestEvent {
+        /// Generates deterministic synthetic token IDs matching `prompt_tokens` and sharing identical
+        /// leading tokens across all requests with the same `shared_prefix_id`.
+        pub fn synthesize_prompt_tokens(&self, vocab_size: u32) -> Vec<u32>;
+    }
+
+    /// Static model and execution-backend metadata exposed to a [`Scheduler`] from step 0.
+    // traits: Clone, Debug, Eq, PartialEq, Send, Sync
+    pub struct BackendInfo {
+        pub capabilities: Capabilities,
+        pub state_specs: Vec<StateSpec>,
+        pub primary_tpp: Option<usize>,
+        pub has_per_seq: bool,
+        pub cache_enabled: bool,
+        pub cache_tenant_id: Option<String>,
+        pub max_batch_tokens: usize,
+        pub max_batch_seqs: usize,
+        pub graph_buckets: Vec<usize>,
+        pub eos_token_ids: BTreeSet<u32>,
+    }
+    impl BackendInfo {
+        /// Returns `true` when `tenant_id` is eligible for prefix cache hydration and sealing.
+        pub fn is_cache_eligible(&self, tenant_id: &TenantId) -> bool;
+    }
+
+    /// State-pool capacity snapshot with permanently reserved padding leases and `NULL_SLOT_ID`
+    /// already excluded from `total_pages` and `total_slots`.
+    // traits: Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct BackendPoolStats {
+        pub total_pages: usize,
+        pub free_pages: usize,
+        pub cached_pages: usize,
+        pub total_slots: usize,
+        pub free_slots: usize,
+        pub quarantined_slots: usize,
+    }
+
+    /// Step-boundary hot-reloadable scheduling and cache tuning parameters for [`BaselineScheduler`].
+    // traits: Clone, Debug, Default, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct BaselineParams {
+        pub max_batch_tokens: usize,
+        pub max_batch_seqs: usize,
+        pub max_prompt_chunk_tokens: usize,
+        pub max_queue_depth: usize,
+        pub prioritize_generating: bool,
+        pub min_prefix_cache_tokens: usize,
+        pub fetch_vs_recompute_ratio: f64,
+        pub max_waiting_steps_before_boost: u64,
+        pub per_tenant_max_active: usize,
+        pub evict_batch_pages: usize,
+    }
+    impl BaselineParams {
+        /// Parses `params.toml` strictly (rejecting unknown fields) and validates all numeric bounds.
+        pub fn from_toml_str(raw: &str, subject: &str) -> Result<Self, Diagnostic>;
+        /// Validates parameter ranges so invalid hot-reloaded configs are rejected atomically.
+        pub fn validate(&self, subject: &str) -> Result<(), Diagnostic>;
+    }
+
+    /// Reference continuous-batching [`Scheduler`] generic over any [`ExecutionBackend`].
+    // traits: Send, Sync
+    pub struct BaselineScheduler<B: ExecutionBackend> { /* opaque */ }
+    impl<B: ExecutionBackend> BaselineScheduler<B> {
+        /// Constructs a [`BaselineScheduler`] over `backend` with validated `params`.
+        pub fn new(backend: B, params: BaselineParams) -> Result<Self, Diagnostic>;
+        /// Returns the currently active [`BaselineParams`].
+        pub fn params(&self) -> &BaselineParams;
+        /// Atomically parses, validates, and replaces active parameters from raw TOML text.
+        pub fn reload_params_toml(&mut self, raw: &str) -> Result<(), Diagnostic>;
+        /// Returns the most recent hot-reload diagnostic error, if a step-boundary reload failed.
+        pub fn last_reload_error(&self) -> Option<&Diagnostic>;
+        /// Measured or simulated duration of the previous forward step in microseconds.
+        pub fn last_step_us(&self) -> u64;
+        /// Borrows the underlying [`ExecutionBackend`].
+        pub fn backend(&self) -> &B;
+    }
+
+    /// [`SchedulerFactory`] constructing a [`BaselineScheduler`] configured with [`BaselineParams`].
+    // traits: Clone, Debug, Default, Send, Sync
+    pub struct BaselineSchedulerFactory {
+        pub params: BaselineParams,
+    }
+    impl BaselineSchedulerFactory {
+        /// Creates a factory with validated [`BaselineParams`].
+        pub fn new(params: BaselineParams) -> Result<Self, Diagnostic>;
+        /// Creates a factory with default conservative [`BaselineParams`].
+        pub fn with_defaults() -> Self;
+    }
+
+    /// Single measured bucket row inside a GPU-calibrated [`BenchLatencyTable`].
+    // traits: Clone, Debug, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct BenchLatencyEntry {
+        pub program: String,
+        pub is_single_token_step: bool,
+        pub batch_seqs: usize,
+        pub query_tokens: usize,
+        pub context_tokens: usize,
+        pub p50_us: f64,
+    }
+
+    /// GPU-measured step latency lookup table exported by `makos bench` and consumed directly by
+    /// offline pure-CPU policy replay simulators (zero theoretical cost formulas).
+    // traits: Clone, Debug, Default, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct BenchLatencyTable {
+        pub target_sm: String,
+        pub profile_name: String,
+        pub entries: Vec<BenchLatencyEntry>,
+    }
+    impl BenchLatencyTable {
+        /// Estimates step latency in microseconds for `(is_single_token_step, batch_seqs, query_tokens,
+        /// mean_context_tokens)` by distance-weighted inverse interpolation over measured GPU buckets.
+        pub fn estimate_step_us(&self, is_single_token_step: bool, batch_seqs: usize, query_tokens: usize, mean_context_tokens: usize) -> f64;
+        /// Parses a [`BenchLatencyTable`] from JSON text.
+        pub fn from_json_str(raw: &str, subject: &str) -> Result<Self, Diagnostic>;
     }
 
     /// Engine capability advertisement inspected by frontends before accepting requests.
@@ -1125,6 +1490,17 @@ pub mod model {
         pub content: String,
     }
 
+    /// Unrecoverable engine error triggering deterministic settlement of all live requests.
+    // traits: Clone, Debug, Display, Error, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct FatalEngineError {
+        pub category: ErrorCategory,
+        pub message: String,
+    }
+    impl FatalEngineError {
+        /// Creates a fatal engine error with explicit blame attribution.
+        pub fn new(category: ErrorCategory, message: impl Into<String>) -> Self;
+    }
+
     /// Driver bindings, persistent state specs, and capabilities projected mechanically from a
     /// [`VerifiedStepGraph`].
     // traits: Clone, Debug, Eq, PartialEq, Send, Sync
@@ -1139,6 +1515,23 @@ pub mod model {
         /// Projects driver buffer bindings, persistent states, step programs, and [`Capabilities`]
         /// from `verified`, collecting all projection errors in a single pass.
         pub fn from_verified(verified: &VerifiedStepGraph, max_context_tokens: usize, tool_parser_hint: Option<String>) -> Result<Self, RoleBindingErrors>;
+    }
+
+    /// Error raised when a scheduler attempts an out-of-order lifecycle transition on [`RequestLedger`].
+    // traits: Clone, Debug, Display, Error, Eq, PartialEq, Send, Sync
+    pub struct LedgerError {
+        pub request_id: RequestId,
+        pub expected: &'static str,
+        pub actual: &'static str,
+        pub detail: String,
+    }
+
+    /// Per-page prefix cache residency probe result preserving each page's hottest storage tier.
+    // traits: Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct PrefixProbe {
+        pub hit_pages: usize,
+        pub hit_tokens: usize,
+        pub page_tiers: Vec<PageTier>,
     }
 
     /// Projected compute program discovered from a verified graph, including the exact subset
@@ -1174,6 +1567,43 @@ pub mod model {
     // traits: Clone, Copy, Debug, Display, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Send, Sync
     pub struct RequestId(pub u64);
 
+    /// Single-writer lifecycle ledger guaranteeing every request follows:
+    /// `Submitted -> (Admitted + 0..N tokens + Finished | Cancelled) | Rejected | Cancelled`.
+    // traits: Clone, Debug, Default, Send, Sync
+    pub struct RequestLedger { /* opaque */ }
+    impl RequestLedger {
+        /// Creates an empty ledger.
+        pub fn new() -> Self;
+        /// Number of currently non-terminal requests tracked by the ledger.
+        pub fn live_count(&self) -> usize;
+        /// Registers a newly submitted request before passing it to the scheduler.
+        pub fn register(&mut self, id: RequestId) -> Result<(), LedgerError>;
+        /// Transitions a `Submitted` request to `Admitted`.
+        pub fn admit(&mut self, id: RequestId) -> Result<(), LedgerError>;
+        /// Appends one emitted token to an `Admitted` request in the current step batch.
+        pub fn emit_token(&mut self, id: RequestId, token: TokenOutput) -> Result<(), LedgerError>;
+        /// Completes an `Admitted` request with `reason` and closes its lifecycle.
+        pub fn finish(&mut self, id: RequestId, reason: FinishReason) -> Result<(), LedgerError>;
+        /// Directly rejects a `Submitted` (not yet admitted) request with `reason`.
+        pub fn reject(&mut self, id: RequestId, reason: RejectReason) -> Result<(), LedgerError>;
+        /// Silently cancels a `Submitted` or `Admitted` request after client abort.
+        pub fn cancel(&mut self, id: RequestId) -> Result<(), LedgerError>;
+        /// Flushes all coalesced per-request updates for `step` into a batched [`StepOutputs`].
+        pub fn flush_step(&mut self, step: u64, metrics: SchedulerMetrics) -> StepOutputs;
+        /// Deterministically settles every remaining non-terminal request with an engine error so
+        /// no client can ever hang if the scheduler thread terminates abnormally.
+        pub fn settle_fatal(&mut self, step: u64, fatal: &FatalEngineError, metrics: SchedulerMetrics) -> StepOutputs;
+    }
+
+    /// Coalesced per-step delta for a single touched request.
+    // traits: Clone, Debug, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct RequestUpdate {
+        pub id: RequestId,
+        pub admitted: bool,
+        pub tokens: Vec<TokenOutput>,
+        pub terminal: Option<TerminalState>,
+    }
+
     /// Single-pass collection of all projection diagnostics discovered on a [`VerifiedStepGraph`].
     // traits: Clone, Debug, Default, Display, Error, Eq, PartialEq, Send, Sync
     pub struct RoleBindingErrors {
@@ -1198,6 +1628,19 @@ pub mod model {
         pub fn validate(&self) -> Result<(), RejectReason>;
     }
 
+    /// Logical scheduler counters exported on every step for routing and graceful shutdown.
+    // traits: Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct SchedulerMetrics {
+        pub logical_step: u64,
+        pub queued: usize,
+        pub active: usize,
+        pub finished_total: u64,
+        pub rejected_total: u64,
+        pub aborted_total: u64,
+        pub active_pages: usize,
+        pub cached_pages: usize,
+    }
+
     /// Host-side batch metadata handed to [`ModelPackage::plan_step`] before GPU enqueue.
     // traits: Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct StepBatch {
@@ -1214,6 +1657,14 @@ pub mod model {
     // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct StepDispatch {
         pub graph_name: String,
+        pub program_name: String,
+    }
+
+    /// Execution result of one forward + sampling step.
+    // traits: Clone, Debug, PartialEq, Send, Sync
+    pub struct StepExecOutput {
+        pub sampled_tokens: Vec<Option<TokenOutput>>,
+        pub step_us: u64,
         pub program_name: String,
     }
 
@@ -1236,9 +1687,57 @@ pub mod model {
         pub fn set_bytes(&mut self, name: impl Into<String>, bytes: Vec<u8>);
     }
 
+    /// Single sequence chunk scheduled for one forward step, borrowing its active lease.
+    // traits: Send, Sync
+    pub struct StepItem<'a, L> {
+        pub id: RequestId,
+        pub lease: &'a L,
+        pub chunk_tokens: &'a [u32],
+        pub start_pos: usize,
+        pub produces_output: bool,
+        pub sampling: SamplingParams,
+        pub generated_so_far: usize,
+    }
+
+    /// Batched outputs emitted once per scheduler step toward the frontend demultiplexer.
+    // traits: Clone, Debug, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct StepOutputs {
+        pub step: u64,
+        pub updates: Vec<RequestUpdate>,
+        pub metrics: SchedulerMetrics,
+    }
+
     /// Multi-tenant isolation identifier forwarded to state-pool key derivation.
     // traits: Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Send, Sync
     pub struct TenantId(pub String);
+
+    /// Single emitted token and optional log-probability.
+    // traits: Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct TokenOutput {
+        pub token_id: u32,
+        pub logprob: Option<f32>,
+    }
+
+    /// Measured `VeriCache` tier transfer latency and bandwidth curves used by offline policy
+    /// simulation and `fetch-vs-recompute` gating.
+    // traits: Clone, Debug, Default, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct VeriCacheCurve {
+        pub real_page_bytes: usize,
+        pub dram_fetch_fixed_us: f64,
+        pub dram_fetch_gbps: f64,
+        pub dram_publish_fixed_us: f64,
+        pub dram_publish_gbps: f64,
+        pub nvme_fetch_fixed_us: f64,
+        pub nvme_fetch_gbps: f64,
+    }
+    impl VeriCacheCurve {
+        /// Estimates microseconds to hydrate `pages` from Host DRAM into GPU VRAM.
+        pub fn estimate_dram_fetch_us(&self, pages: usize) -> f64;
+        /// Estimates microseconds to publish/demote `pages` from GPU VRAM to Host DRAM.
+        pub fn estimate_dram_publish_us(&self, pages: usize) -> f64;
+        /// Estimates microseconds to hydrate `pages` from Local NVMe into GPU VRAM.
+        pub fn estimate_nvme_fetch_us(&self, pages: usize) -> f64;
+    }
 
     /// Complete weight and load-time source plan derived from or paired with a model's `StepGraph`.
     // traits: Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Send, Sync
@@ -1292,6 +1791,15 @@ pub mod model {
         },
     }
 
+    /// Reason an admitted request reached completion.
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    #[non_exhaustive]
+    pub enum FinishReason {
+        Stop,
+        Length,
+        EngineError(String),
+    }
+
     /// Conversation turn-boundary metadata forwarded from chat rendering.
     // traits: Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub enum History {
@@ -1303,6 +1811,15 @@ pub mod model {
     impl History {
         /// Validates that turn boundaries are strictly ascending and within `prompt_tokens`.
         pub fn validate(&self, prompt_tokens: usize) -> Result<(), RejectReason>;
+    }
+
+    /// Storage tier where a cached prefix page currently resides (ordered hottest-first).
+    // traits: Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Send, Sync
+    pub enum PageTier {
+        HotGpu,
+        HostDram,
+        LocalNvme,
+        Remote,
     }
 
     /// Errors surfaced by [`Pool`], [`Lease`], [`crate::PrefixIndex`], and key derivation.
@@ -1464,12 +1981,32 @@ pub mod model {
         pub fn unit_bytes(&self) -> Result<u64, PoolError>;
     }
 
+    /// Terminal disposition for a request inside a [`RequestUpdate`].
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    #[non_exhaustive]
+    pub enum TerminalState {
+        Finished(FinishReason),
+        Rejected(RejectReason),
+        Aborted,
+    }
+
     /// Permanently reserved slot index used by kernels for invalid or padded rows.
     pub const NULL_SLOT_ID: u32 = 0u32;
+
+    /// Formats anonymized request events as deterministic newline-delimited JSON.
+    pub fn format_request_trace_jsonl(events: &[AnonymizedRequestEvent]) -> Result<String, Diagnostic>;
 
     /// Packs per-sequence page tables into a contiguous `[seqs, max_pages_per_seq]` buffer,
     /// zero-padding shorter tables and truncating tables exceeding `max_pages_per_seq`.
     pub fn pack_page_tables(tables: &[&[u32]], max_pages_per_seq: usize) -> Vec<u32>;
+
+    /// Parses newline-delimited JSON ([`AnonymizedRequestEvent`] per non-empty line).
+    pub fn parse_request_trace_jsonl(raw: &str, subject: &str) -> Result<Vec<AnonymizedRequestEvent>, Diagnostic>;
+
+    /// Computes aligned full-page token lengths where a `PerSeq` recurrent-state checkpoint should be
+    /// captured for a prompt, honoring explicit [`History::Boundary`] turn positions and skipping
+    /// positions already covered by `hydrated_tokens`.
+    pub fn plan_per_seq_snapshot_targets(history: &History, prompt_len: usize, hydrated_tokens: usize, tokens_per_page: usize) -> BTreeSet<usize>;
 
     /// Computes the recommended `VeriCache` `frame_size` for a model's paged [`StateSpec`] set.
     pub fn recommended_frame_size(specs: &[StateSpec]) -> Result<usize, PoolError>;
@@ -1504,6 +2041,40 @@ pub mod app {
         fn decode_tokens(&self, tokens: &[u32]) -> Result<String, Diagnostic>;
     }
 
+    /// Buffered JSONL writer implementing [`RequestTraceSink`] for anonymized request traces.
+    // traits: Send, Sync
+    pub struct AnonymizedRequestTraceWriter { /* opaque */ }
+    impl AnonymizedRequestTraceWriter {
+        /// Creates an anonymized request-trace JSONL file at `path`.
+        pub fn create(path: impl Into<PathBuf>) -> Result<Self, VerifyError>;
+        /// Creates `request_trace.jsonl` inside `dir`.
+        pub fn create_in_dir(dir: &Path) -> Result<Self, VerifyError>;
+        /// Output file path.
+        pub fn path(&self) -> &Path;
+        /// Total anonymized request rows written.
+        pub fn total_rows(&self) -> u64;
+    }
+
+    /// Arguments for `makos bench`.
+    // traits: Clone, Debug, Send, Sync
+    pub struct BenchArgs {
+        pub profile: Option<PathBuf>,
+        pub graph: Option<PathBuf>,
+        pub workload: Option<PathBuf>,
+        pub candidate: Vec<PathBuf>,
+        pub recipe: Option<PathBuf>,
+        pub samples: usize,
+        pub warmup: usize,
+        pub sandbox_timeout_secs: u64,
+        pub skip_sandbox: bool,
+        pub correctness_max_abs: f32,
+        pub guard_max_regression: f64,
+        pub when_var: Option<String>,
+        pub export_table: Option<PathBuf>,
+        pub out_graph: Option<PathBuf>,
+        pub out_profile_analysis: Option<PathBuf>,
+    }
+
     /// Top-level CLI arguments accepted by standalone `makos` model package binaries.
     // traits: Clone, Debug, Send, Sync
     pub struct CliArgs {
@@ -1532,16 +2103,20 @@ pub mod app {
         pub export_dir: Option<PathBuf>,
     }
 
-    /// Configuration for [`spawn_gpu_scheduler`].
+    /// Configuration for [`spawn_gpu_scheduler`] and [`spawn_gpu_scheduler_with`].
     // traits: Clone, Debug, Default, Send, Sync
     pub struct GpuSchedulerConfig {
         pub max_queue_depth: usize,
         pub eager_mode: bool,
         pub supports_sampling: bool,
         pub vericache_dram_frames: u32,
+        pub vericache_per_seq_dram_frames: Option<u32>,
         pub vericache_nvme_dir: Option<PathBuf>,
         pub vericache_nvme_frames: u32,
+        pub vericache_per_seq_nvme_frames: Option<u32>,
         pub vericache_tenant_id: String,
+        pub policy_params_path: Option<PathBuf>,
+        pub single_token_batch_buckets: Vec<usize>,
     }
 
     /// Complete standalone model runtime configuration shared across online serving and CLI drivers.
@@ -1560,6 +2135,15 @@ pub mod app {
         pub per_seq_slots: u32,
         pub state_dtypes: BTreeMap<String, DType>,
         pub device_ordinal: i32,
+    }
+
+    /// Arguments for `makos recipe`.
+    // traits: Clone, Debug, Send, Sync
+    pub struct RecipeArgs {
+        pub profile: Option<PathBuf>,
+        pub graph: Option<PathBuf>,
+        pub recipe: PathBuf,
+        pub out: Option<PathBuf>,
     }
 
     /// Arguments for `makos record`.
@@ -1595,14 +2179,46 @@ pub mod app {
         pub dump_call_tensors: Option<PathBuf>,
         pub dump_calls: Option<String>,
         pub vericache_dram_frames: Option<u32>,
+        pub vericache_per_seq_dram_frames: Option<u32>,
         pub vericache_nvme_dir: Option<PathBuf>,
         pub vericache_nvme_frames: u32,
+        pub vericache_per_seq_nvme_frames: Option<u32>,
         pub vericache_tenant: String,
         pub evict_gpu_between_turns: bool,
     }
 
-    /// Buffered Parquet writer recording per-step `(step, q_lens, seq_lens)` shapes with minimal
-    /// per-step CPU overhead.
+    /// Arguments for `makos sandbox`.
+    // traits: Clone, Debug, Send, Sync
+    pub struct SandboxArgs {
+        pub profile: Option<PathBuf>,
+        pub graph: Option<PathBuf>,
+        pub candidate: PathBuf,
+        pub timeout_secs: u64,
+        pub device: i32,
+        pub artifact_root: Vec<PathBuf>,
+    }
+
+    /// Hidden worker arguments used internally by `makos sandbox-worker`.
+    // traits: Clone, Debug, Send, Sync
+    pub struct SandboxWorkerArgs {
+        pub graph: PathBuf,
+        pub candidate: PathBuf,
+        pub device: i32,
+        pub artifact_root: Vec<PathBuf>,
+    }
+
+    /// Optional CUDA Graph shape bucketing configuration for pure single-token autoregressive steps.
+    // traits: Clone, Debug, Default, Eq, PartialEq, Send, Sync
+    pub struct ShapeBucketingConfig {
+        pub single_token_batch_buckets: Vec<usize>,
+    }
+    impl ShapeBucketingConfig {
+        /// Selects the smallest configured bucket `B` satisfying `actual_seqs <= B <= max_batch_seqs`.
+        pub fn select_bucket(&self, actual_seqs: usize, max_batch_seqs: usize) -> Option<usize>;
+    }
+
+    /// Buffered Parquet writer recording per-step `(step, program, q_lens, seq_lens, step_us)` shapes
+    /// with minimal per-step CPU overhead.
     // traits: Send
     pub struct StepTraceWriter { /* opaque */ }
     impl StepTraceWriter {
@@ -1617,7 +2233,7 @@ pub mod app {
         /// Total rows recorded (flushed + buffered).
         pub fn total_rows(&self) -> u64;
         /// Appends one scheduled step shape, flushing automatically once the in-memory batch fills.
-        pub fn record_step(&mut self, step: u64, q_lens: &[u32], seq_lens: &[u32]) -> Result<(), VerifyError>;
+        pub fn record_step(&mut self, step: u64, program: &str, q_lens: &[u32], seq_lens: &[u32], step_us: u64) -> Result<(), VerifyError>;
         /// Flushes all buffered step rows into a Parquet row group.
         pub fn flush(&mut self) -> Result<(), VerifyError>;
         /// Flushes remaining rows, writes the Parquet footer, and returns total recorded rows.
@@ -1644,8 +2260,20 @@ pub mod app {
         pub profile: Option<PathBuf>,
         pub graph: Option<PathBuf>,
         pub candidate: Option<PathBuf>,
+        pub recipe: Option<PathBuf>,
+        pub kernel_index: Option<PathBuf>,
+        pub blobs_dir: Option<PathBuf>,
         pub check_artifacts: bool,
         pub check_baselines: bool,
+    }
+
+    /// Arguments for `makos workload`.
+    // traits: Clone, Debug, Send, Sync
+    pub struct WorkloadArgs {
+        pub trace: PathBuf,
+        pub out: PathBuf,
+        pub max_fidelity_error: f64,
+        pub allow_low_fidelity: bool,
     }
 
     /// Supported CLI subcommands.
@@ -1656,10 +2284,19 @@ pub mod app {
         Record(RecordArgs),
         Test(TestArgs),
         Diff(DiffArgs),
+        Workload(WorkloadArgs),
+        Recipe(RecipeArgs),
+        Sandbox(SandboxArgs),
+        Bench(BenchArgs),
+        SandboxWorker(SandboxWorkerArgs),
     }
 
     /// Error returned by pure-CPU verification, Parquet I/O, or runner backends.
     pub type VerifyError = Diagnostic;
+
+    /// Returns `true` for subcommands that do not require loading model safetensors weights
+    /// (`verify`, `workload`, `recipe`, `sandbox`, `sandbox-worker`).
+    pub const fn is_weightless_command(cmd: &CliCommand) -> bool;
 
     /// Executes pre-parsed [`CliArgs`] against `bundle` and `tokenizer`, emits the formatted report
     /// to `stdout` (plus optional `--report-out`), and returns exit code `0` (`PASS`), `1` (`FAIL`),
@@ -1675,6 +2312,10 @@ pub mod app {
     /// emits the formatted report to `stdout` (plus optional `--report-out`), and returns exit code
     /// `0` (`PASS`), `1` (`FAIL`), or `2` (`INCONCLUSIVE`).
     pub fn run_verify_with_package(package: &dyn ModelPackage, default_graph_name: &str, artifact_roots: &[PathBuf], args: &CliArgs) -> i32;
+
+    /// Executes any weightless subcommand (`verify`, `workload`, `recipe`, `sandbox`, or hidden
+    /// `sandbox-worker`) without opening or materializing model safetensors weights.
+    pub fn run_weightless_with_package(package: &dyn ModelPackage, default_graph_name: &str, artifact_roots: &[PathBuf], args: &CliArgs) -> i32;
 
     /// Convenience wrapper calling [`try_parse_cli_from`] on `std::env::args_os()`.
     pub fn try_parse_cli_env() -> Result<CliArgs, i32>;
@@ -1740,12 +2381,18 @@ pub mod serve {
         pub tool_parser: Option<String>,
         pub default_max_tokens: Option<usize>,
         pub max_body_bytes: usize,
+        pub profile: Option<PathBuf>,
+        pub graph: Option<PathBuf>,
         pub eager: bool,
         pub disable_sampling: bool,
         pub vericache_dram_frames: u32,
+        pub vericache_per_seq_dram_frames: Option<u32>,
         pub vericache_nvme_dir: Option<PathBuf>,
         pub vericache_nvme_frames: u32,
+        pub vericache_per_seq_nvme_frames: Option<u32>,
         pub trace_dir: Option<PathBuf>,
+        pub policy_params: Option<PathBuf>,
+        pub single_token_buckets: Vec<usize>,
     }
     impl ServeCliArgs {
         /// Resolves a [`ServeConfig`] by overlaying explicit CLI flags onto `defaults`.
@@ -1811,6 +2458,9 @@ pub mod serve {
         /// [`History::Boundary`] offsets for completed prior assistant turns when
         /// `compute_turn_boundaries` is enabled (required only by engines carrying `PerSeq` state).
         pub fn render_chat(&self, messages: &[ChatMessage], tools: Option<&[Tool]>, add_generation_prompt: bool, continue_final_message: bool, extra_kwargs: &BTreeMap<String, JsonValue>, compute_turn_boundaries: bool) -> Result<RenderedChat, ServeError>;
+        /// Renders a model-agnostic [`makos_contract::ChatMessage`] conversation through the loaded
+        /// chat template and tokenizer (used by standalone model packages bridging `ModelTokenizer`).
+        pub fn render_contract_chat(&self, messages: &[ChatMessage], add_generation_prompt: bool, compute_turn_boundaries: bool) -> Result<RenderedChat, ServeError>;
     }
 
     /// Error surfaced by configuration loading, request validation, or backend execution.
@@ -1846,6 +2496,10 @@ pub mod serve {
         pub fn to_error_response(&self) -> ErrorResponse;
     }
 
+    /// Factory callback injected by model-package binaries to record anonymized request arrival traces
+    /// (`request_trace.jsonl`) when `--trace-dir` is enabled.
+    pub type RequestTraceSinkFactory = fn(&Path) -> Result<Box<dyn RequestTraceSink>, Diagnostic>;
+
     /// Factory callback injected by model-package binaries when `--trace-dir` is enabled, keeping
     /// `makos-serve` and `makos-runtime` strictly free of Parquet/Arrow dependencies.
     pub type StepTraceSinkFactory = fn(&Path) -> Result<Box<dyn StepTraceSink>, Diagnostic>;
@@ -1853,6 +2507,11 @@ pub mod serve {
     /// Spawns the GPU scheduler thread, starts the multi-threaded Tokio runtime, binds the HTTP
     /// listener, and runs the OpenAI-compatible HTTP/SSE server until `Ctrl-C` or fatal engine error.
     pub fn run_serve_cli(bundle: ModelRuntimeBundle, frontend: Arc<TextFrontend>, args: &ServeCliArgs, defaults: &ServeCliDefaults, trace_factory: Option<StepTraceSinkFactory>) -> i32;
+
+    /// Spawns the GPU scheduler thread using a custom generic [`SchedulerFactory`], optional
+    /// step-trace and anonymized request-trace factories when `--trace-dir` is passed, and runs the
+    /// OpenAI-compatible HTTP/SSE server until `SIGINT`/`SIGTERM` or fatal engine error.
+    pub fn run_serve_cli_with_scheduler<F: SchedulerFactory>(bundle: ModelRuntimeBundle, frontend: Arc<TextFrontend>, args: &ServeCliArgs, defaults: &ServeCliDefaults, scheduler_factory: F, trace_factory: Option<StepTraceSinkFactory>, request_trace_factory: Option<RequestTraceSinkFactory>) -> i32;
 
     /// Parses `serve` CLI arguments from an explicit argv iterator (with argv[0] as the command name,
     /// e.g. `&["serve", "--port", "8080"]`) without requiring model packages to depend on `clap`.

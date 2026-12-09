@@ -93,20 +93,25 @@ pub mod pool {
 pub mod gpu {
     #[doc(inline)]
     pub use makos_cli::{
-        CallTensorDump, GpuLogitsRunner, GpuSpanDiffRunner, SpanDiffLoadStats,
-        dump_prompt_call_tensors,
+        CallTensorDump, GpuBenchSide, GpuLogitsRunner, GpuSpanDiffRunner, SANDBOX_OUTCOME_PREFIX,
+        SpanDiffLoadStats, dump_prompt_call_tensors, run_candidate_sandbox_subprocess,
+        run_isolated_op_sandbox_in_process, run_sandbox_subprocess, run_sandbox_subprocess_ms,
     };
     #[doc(inline)]
     pub use makos_contract::{
-        AbortFlag, FatalEngineError, FinishReason, History, QueuedRequest, RejectReason, RequestId,
-        RequestUpdate, SchedulerHandle, SchedulerMetrics, StepOutputs, TenantId, TerminalState,
-        TokenOutput,
+        AbortFlag, BackendInfo, BackendPoolStats, BaselineParams, BaselineScheduler,
+        BaselineSchedulerFactory, ExecutionBackend, FatalEngineError, FinishReason, History,
+        PageTier, PrefixProbe, QueuedRequest, RejectReason, RequestId, RequestLedger,
+        RequestUpdate, Scheduler, SchedulerFactory, SchedulerHandle, SchedulerMetrics,
+        StateCheckpoint, StateLease, StepExecOutput, StepItem, StepOutputs, TenantId,
+        TerminalState, TokenOutput,
     };
     #[doc(inline)]
     pub use makos_runtime::{
-        GpuModelRunner, GpuSchedulerConfig, MultiTurnVeriCacheReport, ReclaimStepOutcome,
-        RunTurnOutput, VeriCacheRunConfig, evict_all_cold_pages_and_wipe_vmm, prepare_gpu_capacity,
-        spawn_gpu_scheduler,
+        GpuBackend, GpuModelRunner, GpuSchedulerConfig, MultiTurnVeriCacheReport,
+        ReclaimStepOutcome, RunTurnOutput, ShapeBucketingConfig, VeriCacheRunConfig,
+        evict_all_cold_pages_and_wipe_vmm, prepare_gpu_capacity, spawn_gpu_scheduler,
+        spawn_gpu_scheduler_with,
     };
 }
 
@@ -114,20 +119,33 @@ pub mod gpu {
 pub mod verify {
     #[doc(inline)]
     pub use makos_verify::{
-        AlignedRegion, BatchInvariantConfig, BatchInvariantReport, BucketStats, CommandReport,
-        Corpus, CorpusEntry, CorpusTier, DeltaChunk64, DeltaSnapshot64, E2eEvalConfig,
-        E2eEvalReport, FactLine, FlipRecord, FlipRegretSummary, GeneratedTrajectory, GraphDiffPlan,
-        LogitsBaseline, LogitsBaselineMeta, LogitsConversationRow, LogitsRunner, RecordConfig,
-        RecordOutcome, RecordSampling, ResourceDiffMetrics, ResourceId, SMOKE_CORPUS_SHA256,
-        STANDARD_CORPUS_SHA256, SpanDiffConfig, SpanDiffOutcome, SpanDiffReport, SpanDiffRunner,
+        AlignedRegion, AnonymizedRequestTraceWriter, BatchInvariantConfig, BatchInvariantReport,
+        BenchConfig, BenchSide, BenchSuiteReport, BucketMeasurement, BucketStats,
+        CandidateBenchOutcome, CommandReport, Corpus, CorpusEntry, CorpusTier,
+        DEFAULT_MAX_FIDELITY_REL_ERROR, DeltaChunk64, DeltaSnapshot64, E2eEvalConfig,
+        E2eEvalReport, FactLine, FlipRecord, FlipRegretSummary, FusionRoiCandidate,
+        GeneratedTrajectory, GraphDiffPlan, GuardCheckSummary, GuardMeasurement, IsolatedOpProbe,
+        KernelBubble, KernelIndexFamily, KernelIndexManifest, KernelPickEntry, KernelVariantEntry,
+        LogitsBaseline, LogitsBaselineMeta, LogitsConversationRow, LogitsRunner, OpHotspotSummary,
+        ParallelOpportunity, ProfileAnalysisReport, ProfileKernelEvent, PropertyFailure,
+        PropertySuiteConfig, PropertySuiteReport, RecordConfig, RecordOutcome, RecordSampling,
+        ResourceDiffMetrics, ResourceId, SMOKE_CORPUS_SHA256, STANDARD_CORPUS_SHA256,
+        SandboxOutcome, SandboxReport, ShapeGapWarning, SimBackend, SimReport, SimRunConfig,
+        SolvedWhenInterval, SpanDiffConfig, SpanDiffOutcome, SpanDiffReport, SpanDiffRunner,
         StepTraceRow, StepTraceWriter, TeacherForceItem, TeacherForceResult, TeacherForceStep,
-        TopKStep, Verdict, VerifyError, bf16_to_f32, compute_range_io_sets,
+        TopKStep, Verdict, VerifyError, WorkloadBucket, WorkloadHeader, WorkloadSpec,
+        WorkloadSynthConfig, analyze_profile, bf16_to_f32, boundary_var_assignments,
+        build_isolated_op_probe_graph, check_buffer_bytes_finite, compute_range_io_sets,
         compute_step_kl_and_regret, diff_step_graphs, dtype_diff_metrics, evaluate_batch_invariant,
-        evaluate_e2e_logits, f16_to_f32, f32_to_bf16, load_builtin_corpus, load_corpus_with_extra,
-        log_softmax_teacher_force, log_softmax_top_k, parse_jsonl_entries, read_baseline_parquet,
-        read_step_trace_parquet, record_baseline, run_span_diff, sample_from_logits,
-        sample_from_logits_with_params, sha256_hex_bytes, verify_file_sha256,
-        write_baseline_parquet,
+        evaluate_e2e_logits, f16_to_f32, f32_to_bf16, fill_finite_sandbox_bytes,
+        format_kernel_index_toml, format_workload_toml, generate_stress_trace, load_builtin_corpus,
+        load_corpus_with_extra, log_softmax_teacher_force, log_softmax_top_k, median_f64,
+        parse_jsonl_entries, parse_kernel_index_toml, parse_workload_toml, read_baseline_parquet,
+        read_step_trace_parquet, record_baseline, run_bench_suite, run_bench_suite_with_graphs,
+        run_scheduler_property_suite, run_span_diff, run_trace_replay, sample_from_logits,
+        sample_from_logits_with_params, sha256_hex_bytes, shrink_counterexample,
+        solve_minimal_when_intervals, synthesize_workload, validate_kernel_index,
+        verify_file_sha256, weighted_gpu_seconds, write_baseline_parquet,
     };
 }
 
@@ -136,7 +154,8 @@ pub mod verify {
 pub mod whitebox {
     #[doc(inline)]
     pub use makos_cuda::{
-        BufferHandle, CudaContext, CudaError, Engine, EngineConfig, PendingStep, ProgramHandle,
+        BufferHandle, CudaContext, CudaError, CuptiTimestampSource, CuptiTraceCapture,
+        EmptyTensors, Engine, EngineConfig, KernelTimingRecord, PendingStep, ProgramHandle,
         RankAssignment, ResidentCacheConfig, ResidentCacheSession, ResidentResources,
         SafetensorsDir, StatePoolCapacity, VarHandle, VmmStateLayout, VmmStatePool,
     };

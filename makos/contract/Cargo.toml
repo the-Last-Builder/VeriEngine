@@ -8,3 +8,5 @@ description = "Pure-CPU token-level northbound serving contract, single-writer R
 makos-pool.workspace = true
 makos-step.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true

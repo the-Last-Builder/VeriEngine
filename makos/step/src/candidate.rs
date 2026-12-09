@@ -645,9 +645,55 @@ fn splice_call_span(
     );
 }
 
+/// Extracts a standalone [`Candidate`] representing `op_name`'s current implementation inside
+/// `base` (useful for combining the existing baseline implementation with new candidates inside
+/// `tile_op_when`).
+pub fn baseline_candidate_for_op(
+    base: &StepGraph,
+    op_name: &str,
+) -> Result<Candidate, VerifyErrors> {
+    let Some(op_decl) = base.ops.get(op_name) else {
+        return Err(VerifyErrors::from(Diagnostic::verify(
+            format!("baseline_candidate.{op_name}"),
+            "declared op in base StepGraph",
+            op_name,
+            "cannot extract baseline candidate for an undeclared op",
+        )));
+    };
+    let mut modules = BTreeMap::new();
+    let mut target_sm: Option<String> = None;
+    for launch in &op_decl.implementation.launches {
+        if let LaunchTarget::Kernel { module, .. } = &launch.target
+            && let Some(mdecl) = base.modules.get(module)
+        {
+            if target_sm.is_none() {
+                target_sm = Some(mdecl.target_sm.clone());
+            }
+            modules.insert(module.clone(), mdecl.clone());
+        }
+    }
+    let resolved_sm = target_sm
+        .or_else(|| base.modules.values().next().map(|m| m.target_sm.clone()))
+        .unwrap_or_else(|| "sm_90a".to_owned());
+    Ok(Candidate {
+        target: CandidateTarget::Op(op_name.to_owned()),
+        provenance: CandidateProvenance {
+            kind: ProvenanceKind::Authored,
+            target_sm: resolved_sm,
+            repro_cmd: "baseline".to_owned(),
+        },
+        modules,
+        implementation: op_decl.implementation.clone(),
+    })
+}
+
 /// Removes ops, modules, and workspace buffers that existed in `base` and became
 /// completely unreferenced after candidate replacement.
-fn prune_orphans(graph: &mut StepGraph, base: &StepGraph, candidate_modules: &BTreeSet<String>) {
+pub(crate) fn prune_orphans(
+    graph: &mut StepGraph,
+    base: &StepGraph,
+    candidate_modules: &BTreeSet<String>,
+) {
     let mut live_ops = BTreeSet::new();
     let mut live_buffers = BTreeSet::new();
     for prog in graph.programs.values() {

@@ -32,6 +32,7 @@ pub const CUDA_ERROR_NOT_FOUND: CUresult = 500;
 
 pub const CU_DEVICE_ATTRIBUTE_PCI_BUS_ID: c_int = 33;
 pub const CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID: c_int = 34;
+pub const CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE: c_int = 38;
 pub const CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID: c_int = 50;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
@@ -293,19 +294,19 @@ pub const fn swizzle_to_tma(swizzle: SwizzleMode) -> c_uint {
 // Dynamic library loader (POSIX dlopen / dlsym)
 // ============================================================================
 
-struct DynLib {
+pub(crate) struct DynLib {
     handle: *mut c_void,
     name: String,
 }
 
 // SAFETY: A shared library handle opened via `dlopen` is process-global and thread-safe for
-// concurrent `dlsym` lookups; our global driver/cuBLASLt singletons never unload it while in use.
+// concurrent `dlsym` lookups; our global driver/cuBLASLt/CUPTI singletons never unload it while in use.
 unsafe impl Send for DynLib {}
 // SAFETY: Shared library symbol tables are immutable after `dlopen(RTLD_NOW)` completes.
 unsafe impl Sync for DynLib {}
 
 impl DynLib {
-    fn open_any(candidates: &[&str], subject: &str) -> Result<Self, CudaError> {
+    pub(crate) fn open_any(candidates: &[&str], subject: &str) -> Result<Self, CudaError> {
         let mut errors = Vec::new();
         for &cand in candidates {
             let Ok(c_name) = CString::new(cand) else {
@@ -342,7 +343,7 @@ impl DynLib {
         ))
     }
 
-    fn symbol<T: Copy>(&self, sym_name: &str) -> Result<T, CudaError> {
+    pub(crate) fn symbol<T: Copy>(&self, sym_name: &str) -> Result<T, CudaError> {
         let c_sym = CString::new(sym_name).map_err(|_| {
             CudaError::cuda_driver(
                 format!("{}:{sym_name}", self.name),
@@ -367,7 +368,7 @@ impl DynLib {
         Ok(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&ptr) })
     }
 
-    fn optional_symbol<T: Copy>(&self, sym_name: &str) -> Option<T> {
+    pub(crate) fn optional_symbol<T: Copy>(&self, sym_name: &str) -> Option<T> {
         self.symbol(sym_name).ok()
     }
 }
@@ -789,6 +790,7 @@ pub struct CudaContext {
     vmm_supported: bool,
     gdr_vmm_supported: bool,
     max_optin_shared_mem: u32,
+    l2_cache_size_bytes: usize,
     numa_node: Option<i32>,
 }
 
@@ -857,6 +859,13 @@ impl CudaContext {
         )
         .unwrap_or(49_152)
         .max(0) as u32;
+        let l2_raw = query_device_attr(driver, device, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)
+            .unwrap_or(64 * 1024 * 1024);
+        let l2_cache_size_bytes = if l2_raw > 0 {
+            l2_raw as usize
+        } else {
+            64 * 1024 * 1024
+        };
 
         let numa_node = detect_gpu_numa_node(driver, device);
         let capture_lock = device_capture_rwlock(device_ordinal);
@@ -906,6 +915,7 @@ impl CudaContext {
             vmm_supported,
             gdr_vmm_supported,
             max_optin_shared_mem,
+            l2_cache_size_bytes,
             numa_node,
         }))
     }
@@ -1004,6 +1014,11 @@ impl CudaContext {
     /// Maximum opt-in dynamic shared memory per block in bytes.
     pub fn max_optin_shared_mem(&self) -> u32 {
         self.max_optin_shared_mem
+    }
+
+    /// Device L2 cache capacity in bytes (`CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE`).
+    pub fn l2_cache_size_bytes(&self) -> usize {
+        self.l2_cache_size_bytes
     }
 
     /// Linux NUMA node local to this GPU's PCIe root complex, if discoverable.

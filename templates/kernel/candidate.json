@@ -1,0 +1,67 @@
+{
+  "target": {
+    "Op": "residual_add"
+  },
+  "provenance": {
+    "kind": "Authored",
+    "target_sm": "sm_120",
+    "repro_cmd": "python3 build.py --arch sm_120 --src src/residual_add.cu --entry toy_residual_add_vec4 --target-op residual_add --block-x 128 --hidden 16"
+  },
+  "modules": {
+    "cand_residual_add_vec4": {
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "source": "1111111111111111111111111111111111111111111111111111111111111111",
+      "kind": "Cubin",
+      "target_sm": "sm_120"
+    }
+  },
+  "implementation": {
+    "scratch": {},
+    "launches": [
+      {
+        "target": {
+          "Kernel": {
+            "module": "cand_residual_add_vec4",
+            "entry": "toy_residual_add_vec4"
+          }
+        },
+        "grid": [
+          {
+            "CeilDiv": [
+              {
+                "Mul": [
+                  { "Var": "tokens" },
+                  16
+                ]
+              },
+              128
+            ]
+          },
+          { "Const": 1 },
+          { "Const": 1 }
+        ],
+        "block": [128, 1, 1],
+        "shared_mem": { "Const": 0 },
+        "cluster": null,
+        "pdl": false,
+        "when": null,
+        "args": [
+          { "Param": { "name": "a", "byte_offset": { "Const": 0 } } },
+          { "Param": { "name": "b", "byte_offset": { "Const": 0 } } },
+          { "Param": { "name": "out", "byte_offset": { "Const": 0 } } },
+          {
+            "Scalar": {
+              "expr": {
+                "Mul": [
+                  { "Var": "tokens" },
+                  16
+                ]
+              },
+              "dtype": "U32"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

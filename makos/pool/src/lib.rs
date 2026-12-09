@@ -22,6 +22,7 @@
 pub mod keys;
 pub mod pool;
 pub mod prefix;
+pub mod sim_cache;
 pub mod spec;
 
 pub use keys::{
@@ -34,6 +35,9 @@ pub use pool::{
     PoolError, PoolStats,
 };
 pub use prefix::{PrefixIndex, PrefixMatch};
+pub use sim_cache::{
+    CpuSimCacheConfig, close_cpu_sim_cache, evict_cold_cpu_dram, open_cpu_sim_cache,
+};
 pub use spec::{
     PAGE_PLANE_ALIGN, PAGED_ARENA, PER_SEQ_ARENA, PagedFrameLayout, PagedPlaneLayout,
     PerSeqFrameLayout, PerSeqPlaneLayout, StateShard, StateSpec,

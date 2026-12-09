@@ -28,21 +28,24 @@ pub mod ir {
     #[doc(inline)]
     pub use makos_step::{
         BaselineSpec, BaselineTier, BatchRole, BufferDecl, BufferKind, CallArg, CallBuilder,
-        CallDecl, Candidate, CandidateProvenance, CandidateTarget, CompoundExprSpec, DType,
-        Diagnostic, ErrorCategory, ExprSpec, ExternOp, ExternSpec, InputRole, LaunchArg,
-        LaunchArgSpec, LaunchDecl, LaunchSpec, LaunchTarget, ManifestBindings,
-        MaterializedManifest, ModuleDecl, ModuleKind, ModuleManifestEntry, OffsetResourceArgSpec,
-        OpDecl, OpImpl, OpManifest, OpManifestEntry, OpParam, OpParamSpec, OutputRole, PackArgSpec,
-        PackField, PackFieldSpec, PackStruct, ParamAccess, ParamKind, ProfileGates, ProfileHeader,
-        ProfileKind, ProfileManifest, ProgramBuilder, ProgramDecl, ProgramKind, ProvenanceKind,
-        RankAssignment, ResolvedBaseline, ResolvedGraphSource, ResolvedProfile, ScalarArgSpec,
-        ScalarExpr, ScratchDecl, ScratchSpec, ShardAxis, StateDecl, StateKind, StateShardDecl,
-        StepBuilder, StepGraph, StructuredLaunchArgSpec, SwizzleMode, TensorMapArgSpec,
+        CallDecl, Candidate, CandidateProvenance, CandidateSource, CandidateTarget,
+        CompoundExprSpec, DType, Diagnostic, ErrorCategory, ExprSpec, ExternOp, ExternSpec,
+        FusePatternSpec, InputRole, LaunchArg, LaunchArgSpec, LaunchDecl, LaunchSpec, LaunchTarget,
+        ManifestBindings, MaterializedManifest, ModuleDecl, ModuleKind, ModuleManifestEntry,
+        OffsetResourceArgSpec, OpDecl, OpImpl, OpManifest, OpManifestEntry, OpParam, OpParamSpec,
+        OutputRole, PackArgSpec, PackField, PackFieldSpec, PackStruct, ParamAccess, ParamKind,
+        PatternArgBinding, ProfileGates, ProfileHeader, ProfileKind, ProfileManifest,
+        ProgramBuilder, ProgramDecl, ProgramKind, ProvenanceKind, RankAssignment, RecipeTransform,
+        ResolvedBaseline, ResolvedGraphSource, ResolvedProfile, ScalarArgSpec, ScalarExpr,
+        ScratchDecl, ScratchSpec, ShardAxis, StateDecl, StateKind, StateShardDecl, StepBuilder,
+        StepGraph, StepRecipe, StructuredLaunchArgSpec, SwizzleMode, TensorMapArgSpec,
         TensorMapBase, TensorMapDecl, TopologyDecl, U64Spec, VarDecl, VerifiedStepGraph,
-        VerifyErrors, WeightBind, WeightShard, WhenRange, WhenSpec, load_op_manifest,
-        parse_op_manifest_json, parse_op_manifest_toml, parse_profile_str, resolve_profile,
-        sha256_hex, splice_and_verify, splice_candidate, tile_and_verify, tile_op_when, verify,
-        write_safetensors,
+        VerifyErrors, WORKSPACE_ALIGNMENT_BYTES, WeightBind, WeightShard, WhenRange, WhenSpec,
+        WhenTileEntry, WorkspacePlan, WorkspaceSlot, baseline_candidate_for_op, compile_recipe,
+        load_op_manifest, load_recipe_file, parse_op_manifest_json, parse_op_manifest_toml,
+        parse_profile_str, parse_recipe_json, parse_recipe_toml, plan_workspace_reuse,
+        resolve_profile, sha256_hex, splice_and_verify, splice_candidate, tile_and_verify,
+        tile_op_when, verify, verify_swap_graph_compatible_cpu, write_safetensors,
     };
 }
 
@@ -51,10 +54,17 @@ pub mod ir {
 pub mod model {
     #[doc(inline)]
     pub use makos_contract::{
-        AbortFlag, Capabilities, ChatMessage, ChatRole, GraphRoleBindings, History, ModelPackage,
-        ProgramRoleBindings, QueuedRequest, RejectReason, RequestId, RoleBindingError,
-        RoleBindingErrors, SamplingParams, StepBatch, StepDispatch, StepInputs, StepTraceSink,
-        TenantId, WeightPlan, WeightSpec, pack_page_tables, state_spec_to_decl, state_spec_to_kind,
+        AbortFlag, AnonymizedRequestEvent, BackendInfo, BackendPoolStats, BaselineParams,
+        BaselineScheduler, BaselineSchedulerFactory, BenchLatencyEntry, BenchLatencyTable,
+        Capabilities, ChatMessage, ChatRole, ExecutionBackend, FatalEngineError, FinishReason,
+        GraphRoleBindings, History, LedgerError, ModelPackage, PageTier, PrefixProbe,
+        ProgramRoleBindings, QueuedRequest, RejectReason, RequestId, RequestLedger,
+        RequestTraceSink, RequestUpdate, RoleBindingError, RoleBindingErrors, SamplingParams,
+        Scheduler, SchedulerFactory, SchedulerMetrics, StateCheckpoint, StateLease, StepBatch,
+        StepDispatch, StepExecOutput, StepInputs, StepItem, StepOutputs, StepTraceSink, TenantId,
+        TerminalState, TokenOutput, VeriCacheCurve, WeightPlan, WeightSpec,
+        format_request_trace_jsonl, pack_page_tables, parse_request_trace_jsonl,
+        plan_per_seq_snapshot_targets, state_spec_to_decl, state_spec_to_kind,
         state_specs_from_graph,
     };
     #[doc(inline)]
@@ -70,14 +80,15 @@ pub mod model {
 pub mod app {
     #[doc(inline)]
     pub use makos_cli::{
-        CliArgs, CliCommand, DiffArgs, ModelTokenizer, RecordArgs, RunArgs, TestArgs, VerifyArgs,
-        run_cli_args, run_cli_with_bundle, run_verify_with_package, try_parse_cli_env,
-        try_parse_cli_from,
+        BenchArgs, CliArgs, CliCommand, DiffArgs, ModelTokenizer, RecipeArgs, RecordArgs, RunArgs,
+        SandboxArgs, SandboxWorkerArgs, TestArgs, VerifyArgs, WorkloadArgs, is_weightless_command,
+        run_cli_args, run_cli_with_bundle, run_verify_with_package, run_weightless_with_package,
+        try_parse_cli_env, try_parse_cli_from,
     };
     #[doc(inline)]
-    pub use makos_runtime::{GpuSchedulerConfig, ModelRuntimeBundle};
+    pub use makos_runtime::{GpuSchedulerConfig, ModelRuntimeBundle, ShapeBucketingConfig};
     #[doc(inline)]
-    pub use makos_verify::{StepTraceWriter, VerifyError};
+    pub use makos_verify::{AnonymizedRequestTraceWriter, StepTraceWriter, VerifyError};
 }
 
 /// Optional OpenAI-compatible HTTP/SSE serving CLI and text frontend (`feature = "serve"`).
@@ -85,8 +96,9 @@ pub mod app {
 pub mod serve {
     #[doc(inline)]
     pub use makos_serve::{
-        ChatTemplateConfig, DefaultSampling, IncrementalDetokenizer, RenderedChat, ServeCliArgs,
-        ServeCliDefaults, ServeConfig, ServeError, StepTraceSinkFactory, TextFrontend,
-        run_serve_cli, try_parse_serve_cli_from,
+        ChatTemplateConfig, DefaultSampling, IncrementalDetokenizer, RenderedChat,
+        RequestTraceSinkFactory, ServeCliArgs, ServeCliDefaults, ServeConfig, ServeError,
+        StepTraceSinkFactory, TextFrontend, run_serve_cli, run_serve_cli_with_scheduler,
+        try_parse_serve_cli_from,
     };
 }

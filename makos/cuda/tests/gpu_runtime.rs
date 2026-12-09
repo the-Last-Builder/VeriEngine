@@ -13,9 +13,9 @@ use std::process::Command;
 use std::sync::Arc;
 
 use makos_cuda::{
-    CapacityOutcome, CudaContext, DeviceTensors, Engine, EngineConfig, RankAssignment,
-    ResidentCacheConfig, ResidentCacheSession, SafetensorsDir, StatePoolCapacity,
-    scan_peer_sass_forbidden, sha256_hex, write_safetensors,
+    CapacityOutcome, CudaContext, CuptiTimestampSource, DeviceTensors, EmptyTensors, Engine,
+    EngineConfig, RankAssignment, ResidentCacheConfig, ResidentCacheSession, SafetensorsDir,
+    StatePoolCapacity, scan_peer_sass_forbidden, sha256_hex, write_safetensors,
 };
 use makos_pool::{
     ArenaId, CascadeTiering, CopyPlan, DefaultInboundPolicy, EvictionPolicy, KeyNamespace,
@@ -371,6 +371,8 @@ fn cubin_and_fatbin_parity_plus_sha256_abi_and_sm_rejections() {
         artifact_roots: vec![dir.clone()],
         ranks: RankAssignment::single_gpu(),
         eager_mode: false,
+
+        ..EngineConfig::default()
     };
 
     // 1. Bare .cubin execution.
@@ -1034,6 +1036,8 @@ fn eager_vs_cuda_graph_single_and_dual_lane_with_cublaslt_f32_bf16_pack_and_when
                         artifact_roots: vec![dir.clone()],
                         ranks: RankAssignment::single_gpu(),
                         eager_mode: eager,
+
+                        ..EngineConfig::default()
                     },
                 )
                 .expect("load multilane engine");
@@ -1254,6 +1258,8 @@ fn vmm_copy_plan_and_device_tensors_in_place_weight_refresh() {
             artifact_roots: vec![dir.clone()],
             ranks: RankAssignment::single_gpu(),
             eager_mode: false,
+
+            ..EngineConfig::default()
         },
     )
     .unwrap();
@@ -1588,6 +1594,8 @@ fn derive_per_call_source_liveness_var_handles_and_cuobjdump_sass() {
             artifact_roots: vec![dir.clone()],
             ranks: RankAssignment::single_gpu(),
             eager_mode: false,
+
+            ..EngineConfig::default()
         },
     )
     .expect("load 3-layer derive engine");
@@ -1898,6 +1906,8 @@ fn extended_smem_max_sharded_5mib_double_buf_engine_send_and_pending_limit_no_mu
             artifact_roots: vec![dir.clone()],
             ranks: RankAssignment::single_gpu(),
             eager_mode: false,
+
+            ..EngineConfig::default()
         },
     )
     .err()
@@ -1914,6 +1924,8 @@ fn extended_smem_max_sharded_5mib_double_buf_engine_send_and_pending_limit_no_mu
             artifact_roots: vec![dir.clone()],
             ranks: RankAssignment::single_gpu(),
             eager_mode: false,
+
+            ..EngineConfig::default()
         },
     )
     .expect("tp=1 sharded 5 MiB weight + 64 KiB/52 KiB smem graph must load");
@@ -2430,6 +2442,8 @@ extern "C" __global__ void fill_big_page_u32(
             artifact_roots: vec![dir.clone()],
             ranks: RankAssignment::single_gpu(),
             eager_mode: false,
+
+            ..EngineConfig::default()
         },
     )
     .expect("load multi-TU engine");
@@ -2724,6 +2738,8 @@ extern "C" __global__ void peer_multimem_bad(const uint64_t* peer_tbl, uint32_t*
                 artifact_roots: vec![dir.clone()],
                 ranks: RankAssignment::single_gpu(),
                 eager_mode: true,
+
+                ..EngineConfig::default()
             },
         )
         .err()
@@ -3097,6 +3113,8 @@ fn call_range_eager_debug_buffers_and_vmm_slice_writeback() {
             artifact_roots: vec![dir.clone()],
             ranks: RankAssignment::single_gpu(),
             eager_mode: false,
+
+            ..EngineConfig::default()
         },
     )
     .expect("load call-range debug engine");
@@ -3407,6 +3425,8 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
             artifact_roots: vec![dir.clone()],
             ranks: RankAssignment::single_gpu(),
             eager_mode: false,
+
+            ..EngineConfig::default()
         },
     )
     .expect("load multi-plane engine");
@@ -3740,4 +3760,390 @@ where
         .map_or(0, |s| s.free_blocks as usize);
     session.wipe_vmm_when_gpu_empty(wipe_pages, &[])?;
     Ok(free_end.saturating_sub(before.free_blocks as usize))
+}
+
+#[test]
+fn gpu_cupti_eager_graph_multilane_l2_flush_and_workspace_reuse() {
+    let ctx = CudaContext::new(0).expect("CUDA device 0 required");
+    let target_sm = ctx.sm_tag();
+    let l2_size = ctx.l2_cache_size_bytes();
+    assert!(l2_size > 0, "device L2 cache size must be > 0");
+    let dir = work_dir("cupti_l2_ws");
+    let (_, cubin_sha, _, _) = compile_cubin_and_fatbin(&dir, &target_sm);
+
+    let n_expr = || ScalarExpr::var("n");
+    let bytes_expr = || ScalarExpr::mul_const(n_expr(), 4);
+    let grid_expr = || ScalarExpr::ceil_div(n_expr(), 32);
+
+    let copy_op = |entry: &str, factor: f32| OpDecl {
+        params: vec![
+            OpParam {
+                name: "src".to_owned(),
+                kind: ParamKind::Buffer { dtype: DType::F32 },
+                access: ParamAccess::In,
+            },
+            OpParam {
+                name: "dst".to_owned(),
+                kind: ParamKind::Buffer { dtype: DType::F32 },
+                access: ParamAccess::Out,
+            },
+        ],
+        implementation: OpImpl {
+            scratch: BTreeMap::new(),
+            launches: vec![LaunchDecl {
+                target: LaunchTarget::Kernel {
+                    module: "k".to_owned(),
+                    entry: entry.to_owned(),
+                },
+                grid: [
+                    grid_expr(),
+                    ScalarExpr::constant(1),
+                    ScalarExpr::constant(1),
+                ],
+                block: [32, 1, 1],
+                shared_mem: ScalarExpr::constant(0),
+                cluster: None,
+                pdl: false,
+                when: None,
+                args: vec![
+                    LaunchArg::Param {
+                        name: "src".to_owned(),
+                        byte_offset: ScalarExpr::constant(0),
+                    },
+                    LaunchArg::Param {
+                        name: "dst".to_owned(),
+                        byte_offset: ScalarExpr::constant(0),
+                    },
+                    LaunchArg::scalar_u32(n_expr()),
+                    LaunchArg::Scalar {
+                        expr: ScalarExpr::constant(factor.to_bits() as u64),
+                        dtype: DType::F32,
+                    },
+                ],
+            }],
+        },
+    };
+
+    let pack_add_op = OpDecl {
+        params: vec![
+            OpParam {
+                name: "a".to_owned(),
+                kind: ParamKind::Buffer { dtype: DType::F32 },
+                access: ParamAccess::In,
+            },
+            OpParam {
+                name: "b".to_owned(),
+                kind: ParamKind::Buffer { dtype: DType::F32 },
+                access: ParamAccess::In,
+            },
+            OpParam {
+                name: "out".to_owned(),
+                kind: ParamKind::Buffer { dtype: DType::F32 },
+                access: ParamAccess::Out,
+            },
+        ],
+        implementation: OpImpl {
+            scratch: BTreeMap::new(),
+            launches: vec![LaunchDecl {
+                target: LaunchTarget::Kernel {
+                    module: "k".to_owned(),
+                    entry: "pack_add_f32".to_owned(),
+                },
+                grid: [
+                    grid_expr(),
+                    ScalarExpr::constant(1),
+                    ScalarExpr::constant(1),
+                ],
+                block: [32, 1, 1],
+                shared_mem: ScalarExpr::constant(0),
+                cluster: None,
+                pdl: false,
+                when: None,
+                args: vec![LaunchArg::Pack(PackStruct {
+                    total_bytes: 32,
+                    fields: vec![
+                        PackField {
+                            byte_offset: 0,
+                            width_bytes: 8,
+                            value: Box::new(LaunchArg::Param {
+                                name: "a".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            }),
+                        },
+                        PackField {
+                            byte_offset: 8,
+                            width_bytes: 8,
+                            value: Box::new(LaunchArg::Param {
+                                name: "b".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            }),
+                        },
+                        PackField {
+                            byte_offset: 16,
+                            width_bytes: 8,
+                            value: Box::new(LaunchArg::Param {
+                                name: "out".to_owned(),
+                                byte_offset: ScalarExpr::constant(0),
+                            }),
+                        },
+                        PackField {
+                            byte_offset: 24,
+                            width_bytes: 4,
+                            value: Box::new(LaunchArg::scalar_u32(n_expr())),
+                        },
+                        PackField {
+                            byte_offset: 28,
+                            width_bytes: 4,
+                            value: Box::new(LaunchArg::scalar_u32(ScalarExpr::constant(0))),
+                        },
+                    ],
+                })],
+            }],
+        },
+    };
+
+    // Multi-lane graph with 4 workspaces: ws_a & ws_b live concurrently across lanes 0 and 1
+    // through call 2 (which writes ws_c); at call 3 ws_a and ws_b are completely dead so ws_d
+    // safely reuses ws_a's arena slot (`ws_arena < ws_unshared`) without aliasing call 2's I/O.
+    let graph = makos_step::verify(
+        StepBuilder::new()
+            .var("n", 1024)
+            .input_buf("in_x", InputRole::TokenIds, DType::F32, bytes_expr())
+            .workspace("ws_a", DType::F32, bytes_expr())
+            .workspace("ws_b", DType::F32, bytes_expr())
+            .workspace("ws_c", DType::F32, bytes_expr())
+            .workspace("ws_d", DType::F32, bytes_expr())
+            .output_buf("out_y", OutputRole::Logits, DType::F32, bytes_expr())
+            .module(
+                "k",
+                ModuleDecl {
+                    sha256: cubin_sha,
+                    source: "kernels.cubin".to_owned(),
+                    kind: ModuleKind::Cubin,
+                    target_sm: target_sm.clone(),
+                },
+            )
+            .op("op_left", copy_op("copy_scale_f32", 2.0))
+            .op("op_right", copy_op("copy_scale_f32", 3.0))
+            .op("op_merge", pack_add_op)
+            .op("op_post", copy_op("copy_scale_f32", 0.5))
+            .op("op_final", copy_op("copy_scale_f32", 1.25))
+            .step_program(
+                "cupti_probe_main",
+                true,
+                Some(BatchRole::tokens("n")),
+                |p| {
+                    p.call("op_left", |c| c.bufs([("src", "in_x"), ("dst", "ws_a")]));
+                    p.call("op_right", |c| {
+                        c.lane(1).bufs([("src", "in_x"), ("dst", "ws_b")])
+                    });
+                    p.call("op_merge", |c| {
+                        c.after([1])
+                            .bufs([("a", "ws_a"), ("b", "ws_b"), ("out", "ws_c")])
+                    });
+                    p.call("op_post", |c| c.bufs([("src", "ws_c"), ("dst", "ws_d")]));
+                    p.call("op_final", |c| c.bufs([("src", "ws_d"), ("dst", "out_y")]));
+                },
+            )
+            .build(),
+    )
+    .expect("verify multi-lane graph");
+
+    let input_vals: Vec<f32> = (0..1024).map(|i| (i as f32) * 0.25 + 1.0).collect();
+    let input_bytes = f32_to_bytes(&input_vals);
+    let vars = BTreeMap::from([("n".to_owned(), 1024u64)]);
+
+    // 1. Compare workspace-reused Engine vs unshared Engine (exact bit-identical output + real savings).
+    let mut eng_unshared = Engine::load(
+        ctx.clone(),
+        graph.clone(),
+        &StatePoolCapacity::new(0, 0),
+        &EmptyTensors,
+        EngineConfig {
+            artifact_roots: vec![dir.clone()],
+            ranks: RankAssignment::single_gpu(),
+            eager_mode: true,
+            disable_workspace_reuse: true,
+        },
+    )
+    .expect("load unshared eager engine");
+    let (u_arena, u_unshared) = eng_unshared.workspace_memory_stats();
+    assert_eq!(
+        u_unshared, u_arena,
+        "disabled reuse allocates unshared bytes"
+    );
+    eng_unshared.write_input("in_x", &input_bytes).unwrap();
+    let ph_u = eng_unshared.program_handle("cupti_probe_main").unwrap();
+    let p_u = eng_unshared.enqueue(ph_u, &vars).unwrap();
+    eng_unshared.synchronize(p_u).unwrap();
+    let mut out_unshared = vec![0u8; input_bytes.len()];
+    eng_unshared
+        .read_output("out_y", &mut out_unshared)
+        .unwrap();
+
+    // 2. Eager mode CUPTI trace + 8x L2 flush + workspace lifetime reuse.
+    let mut eng_eager = Engine::load(
+        ctx.clone(),
+        graph.clone(),
+        &StatePoolCapacity::new(0, 0),
+        &EmptyTensors,
+        EngineConfig {
+            artifact_roots: vec![dir.clone()],
+            ranks: RankAssignment::single_gpu(),
+            eager_mode: true,
+            disable_workspace_reuse: false,
+        },
+    )
+    .expect("load reused eager engine");
+    let (ws_arena, ws_unshared) = eng_eager.workspace_memory_stats();
+    assert!(
+        ws_arena < ws_unshared,
+        "workspace reuse must shrink arena ({ws_arena}) below unshared total ({ws_unshared})"
+    );
+    let flushed = eng_eager.flush_l2_cache().expect("8x L2 flush");
+    assert!(
+        flushed >= l2_size * 8,
+        "flush_l2_cache ({flushed}) must be >= 8 * l2_cache_size ({})",
+        l2_size * 8
+    );
+
+    assert!(!eng_eager.is_cupti_tracing());
+    eng_eager.write_input("in_x", &input_bytes).unwrap();
+    let ph_e = eng_eager.program_handle("cupti_probe_main").unwrap();
+    eng_eager
+        .begin_cupti_trace()
+        .expect("begin CUPTI eager trace");
+    assert!(eng_eager.is_cupti_tracing());
+    let p_e = eng_eager.enqueue(ph_e, &vars).unwrap();
+    eng_eager.synchronize(p_e).unwrap();
+    let eager_cap = eng_eager.end_cupti_trace().expect("end CUPTI eager trace");
+    assert!(!eng_eager.is_cupti_tracing());
+    let mut out_eager = vec![0u8; input_bytes.len()];
+    eng_eager.read_output("out_y", &mut out_eager).unwrap();
+    assert_eq!(
+        out_eager, out_unshared,
+        "workspace reuse output must be bit-identical"
+    );
+
+    eprintln!(
+        "CUPTI eager ({}): records={} dropped={}",
+        eager_cap.timestamp_source.as_str(),
+        eager_cap.records.len(),
+        eager_cap.dropped_records
+    );
+    assert_eq!(eager_cap.dropped_records, 0);
+    if target_sm.starts_with("sm_90") {
+        assert_eq!(
+            eager_cap.timestamp_source,
+            CuptiTimestampSource::ActivitySoftware,
+            "Hopper sm_90a must automatically fall back from Blackwell HES to ActivitySoftware"
+        );
+    }
+    let eager_ours: Vec<_> = eager_cap
+        .records
+        .iter()
+        .filter(|r| r.program_name.as_deref() == Some("cupti_probe_main"))
+        .collect();
+    assert_eq!(
+        eager_ours.len(),
+        5,
+        "all 5 multi-lane calls must be captured in eager mode"
+    );
+    let mut eager_calls: BTreeMap<usize, (Option<usize>, Option<String>)> = BTreeMap::new();
+    for rec in &eager_ours {
+        assert!(
+            rec.end_ns > rec.start_ns,
+            "kernel must have positive duration: {rec:?}"
+        );
+        let idx = rec.call_idx.expect("eager record must carry call_idx");
+        eager_calls.insert(idx, (rec.lane, rec.op_name.clone()));
+    }
+    assert_eq!(eager_calls.len(), 5);
+    assert_eq!(eager_calls[&0], (Some(0), Some("op_left".to_owned())));
+    assert_eq!(eager_calls[&1], (Some(1), Some("op_right".to_owned())));
+    assert_eq!(eager_calls[&2], (Some(0), Some("op_merge".to_owned())));
+    assert_eq!(eager_calls[&3], (Some(0), Some("op_post".to_owned())));
+    assert_eq!(eager_calls[&4], (Some(0), Some("op_final".to_owned())));
+
+    // 3. CUDA Graph mode: first capture WITHOUT CUPTI (default-off zero overhead), then enable
+    //    CUPTI and verify automatic one-time recapture produces exact multi-lane node attribution!
+    let mut eng_graph = Engine::load(
+        ctx,
+        graph,
+        &StatePoolCapacity::new(0, 0),
+        &EmptyTensors,
+        EngineConfig {
+            artifact_roots: vec![dir.clone()],
+            ranks: RankAssignment::single_gpu(),
+            eager_mode: false,
+            disable_workspace_reuse: false,
+        },
+    )
+    .expect("load CUDA Graph engine");
+    eng_graph.write_input("in_x", &input_bytes).unwrap();
+    let ph_g = eng_graph.program_handle("cupti_probe_main").unwrap();
+    // Pre-capture while CUPTI is OFF.
+    let p_pre = eng_graph.enqueue(ph_g, &vars).unwrap();
+    eng_graph.synchronize(p_pre).unwrap();
+
+    // Now enable CUPTI -> Engine must recapture automatically for exact graphNodeId attribution!
+    let _ = eng_graph
+        .flush_l2_cache()
+        .expect("8x L2 flush before graph");
+    eng_graph
+        .begin_cupti_trace()
+        .expect("begin CUPTI graph trace");
+    let p_g = eng_graph.enqueue(ph_g, &vars).unwrap();
+    eng_graph.synchronize(p_g).unwrap();
+    let graph_cap = eng_graph.end_cupti_trace().expect("end CUPTI graph trace");
+
+    let mut out_graph = vec![0u8; input_bytes.len()];
+    eng_graph.read_output("out_y", &mut out_graph).unwrap();
+    assert_eq!(
+        out_graph, out_unshared,
+        "CUDA Graph output must be bit-identical"
+    );
+
+    eprintln!(
+        "CUPTI graph ({}): records={} dropped={}",
+        graph_cap.timestamp_source.as_str(),
+        graph_cap.records.len(),
+        graph_cap.dropped_records
+    );
+    assert_eq!(graph_cap.dropped_records, 0);
+    let graph_ours: Vec<_> = graph_cap
+        .records
+        .iter()
+        .filter(|r| r.program_name.as_deref() == Some("cupti_probe_main"))
+        .collect();
+    assert_eq!(
+        graph_ours.len(),
+        5,
+        "all 5 multi-lane CUDA Graph nodes must be captured"
+    );
+    let mut graph_calls: BTreeMap<usize, (Option<usize>, Option<String>)> = BTreeMap::new();
+    for rec in &graph_ours {
+        assert!(
+            rec.end_ns > rec.start_ns,
+            "graph node must have positive duration: {rec:?}"
+        );
+        assert!(
+            rec.graph_node_id != 0,
+            "CUDA Graph record must carry non-zero graph_node_id: {rec:?}"
+        );
+        let idx = rec
+            .call_idx
+            .expect("CUDA Graph record must carry attributed call_idx");
+        graph_calls.insert(idx, (rec.lane, rec.op_name.clone()));
+    }
+    assert_eq!(
+        graph_calls, eager_calls,
+        "CUDA Graph multi-lane attribution must match eager mode"
+    );
+
+    // Verify default-off replay continues cleanly after ending CUPTI trace.
+    let p_after = eng_graph.enqueue(ph_g, &vars).unwrap();
+    eng_graph.synchronize(p_after).unwrap();
+
+    let _ = fs::remove_dir_all(&dir);
 }
