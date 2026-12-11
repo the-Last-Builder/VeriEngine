@@ -1,0 +1,92 @@
+[
+  {
+    "name": "tcgen05_on_sm120",
+    "expected_domain": "contract",
+    "expected_code": "ForbiddenTcgen05OnSm120"
+  },
+  {
+    "name": "null_slot_state_guard",
+    "expected_domain": "memory",
+    "expected_code": "NullSlotExcluded"
+  },
+  {
+    "name": "pdl_wait_dominance",
+    "expected_domain": "contract",
+    "expected_code": "PdlReadBeforeWait"
+  },
+  {
+    "name": "u32_offset_overflow",
+    "expected_domain": "memory",
+    "expected_code": "U32OffsetNoOverflow"
+  },
+  {
+    "name": "its_subwarp_shuffle_mask",
+    "expected_domain": "sync",
+    "expected_code": "ShuffleMaskMismatch"
+  },
+  {
+    "name": "shared_reduction_war_hazard",
+    "expected_domain": "sync",
+    "expected_code": "SharedMemoryDataRace"
+  },
+  {
+    "name": "swa_window_bound",
+    "expected_domain": "functional",
+    "expected_code": "MissingSwaWindowBound"
+  },
+  {
+    "name": "fp8_fp16_acc_overflow",
+    "expected_domain": "numerics",
+    "expected_code": "LowPrecisionAccumulatorOverflow"
+  },
+  {
+    "name": "divergent_collective_branch",
+    "expected_domain": "sync",
+    "expected_code": "CollectiveMaskMismatch"
+  },
+  {
+    "name": "ldmatrix_linear_bank_conflict",
+    "expected_domain": "memory",
+    "expected_code": "InvalidSwizzleGeometry"
+  },
+  {
+    "name": "smem_exceeds_limit",
+    "expected_domain": "contract",
+    "expected_code": "SharedMemoryExceedsLimit"
+  },
+  {
+    "name": "cluster_non_portable_optin",
+    "expected_domain": "contract",
+    "expected_code": "ClusterExceedsPortableLimit"
+  },
+  {
+    "name": "partial_tile_oob_load",
+    "expected_domain": "memory",
+    "expected_code": "GlobalInBounds2D"
+  },
+  {
+    "name": "l2_cache_hint_pre_cuda134",
+    "expected_domain": "contract",
+    "expected_code": "UnsafeL2CacheHintPreCuda134"
+  },
+  {
+    "name": "cp_async_stage_swap_race",
+    "expected_domain": "sync",
+    "expected_code": "SharedMemoryInFlightAccess"
+  },
+  {
+    "name": "online_softmax_missing_o_rescale",
+    "expected_domain": "functional",
+    "expected_code": "OnlineSoftmaxRescaleViolation"
+  },
+  {
+    "name": "readonly_buffer_clobber",
+    "expected_domain": "memory",
+    "expected_code": "ReadOnlyBufferWrite"
+  },
+  {
+    "name": "mbarrier_tx_bytes_mismatch",
+    "expected_domain": "sync",
+    "expected_code": "MbarrierTxBytesMismatch"
+  }
+]

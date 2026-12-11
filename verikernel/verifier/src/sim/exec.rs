@@ -8,8 +8,8 @@ use super::numerics::{
     f32_to_bf16_rn, f32_to_f16_rn, ue4m3_to_f32, ue8m0_to_f32,
 };
 use crate::ptx::ast::{
-    ptx_elem_bytes, ptx_type_bytes, ptx_vec_len, MmaDescriptor, Operand, PtxInst, PtxModule,
-    PtxStmt,
+    MmaDescriptor, Operand, PtxInst, PtxModule, PtxStmt, ptx_elem_bytes, ptx_type_bytes,
+    ptx_vec_len,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -101,7 +101,10 @@ impl GlobalMemory {
             name_to_base.insert(name.clone(), base);
             regions.push((base, name.clone(), bytes.clone(), pdl_dep));
         }
-        Self { regions, name_to_base }
+        Self {
+            regions,
+            name_to_base,
+        }
     }
 
     fn read_bytes(
@@ -175,7 +178,10 @@ impl GlobalMemory {
     }
 
     fn into_map(self) -> BTreeMap<String, Vec<u8>> {
-        self.regions.into_iter().map(|(_, n, d, _)| (n, d)).collect()
+        self.regions
+            .into_iter()
+            .map(|(_, n, d, _)| (n, d))
+            .collect()
     }
 }
 
@@ -224,13 +230,16 @@ impl<'a> ExecCtx<'a> {
             Operand::ImmInt(v) => Ok(*v as u64),
             Operand::ImmF32Bits(b) => Ok(u64::from(*b)),
             Operand::ImmF64Bits(b) => Ok(*b),
-            Operand::Ident(name) => self.smem_syms.get(name).map(|&o| u64::from(o)).ok_or_else(
-                || SimError {
-                    line,
-                    kind: SimErrorKind::InvalidOperand,
-                    message: format!("unknown shared/symbol identifier `{name}`"),
-                },
-            ),
+            Operand::Ident(name) => {
+                self.smem_syms
+                    .get(name)
+                    .map(|&o| u64::from(o))
+                    .ok_or_else(|| SimError {
+                        line,
+                        kind: SimErrorKind::InvalidOperand,
+                        message: format!("unknown shared/symbol identifier `{name}`"),
+                    })
+            }
             _ => Err(SimError {
                 line,
                 kind: SimErrorKind::InvalidOperand,
@@ -258,14 +267,17 @@ impl<'a> ExecCtx<'a> {
                 let b = if base.starts_with('%') {
                     self.get_u64(t, base)
                 } else {
-                    self.smem_syms.get(base).map(|&s| u64::from(s)).ok_or_else(|| SimError {
-                        line,
-                        kind: SimErrorKind::InvalidOperand,
-                        message: format!("unknown memory base symbol `{base}`"),
-                    })?
+                    self.smem_syms
+                        .get(base)
+                        .map(|&s| u64::from(s))
+                        .ok_or_else(|| SimError {
+                            line,
+                            kind: SimErrorKind::InvalidOperand,
+                            message: format!("unknown memory base symbol `{base}`"),
+                        })?
                 };
                 Ok(b.wrapping_add(*offset as u64))
-            },
+            }
             _ => self.eval_u64(op, t, line),
         }
     }
@@ -275,7 +287,10 @@ fn req_op(inst: &PtxInst, idx: usize) -> Result<&Operand, SimError> {
     inst.operands.get(idx).ok_or_else(|| SimError {
         line: inst.line,
         kind: SimErrorKind::InvalidOperand,
-        message: format!("instruction `{}` missing operand {idx}", inst.full_mnemonic()),
+        message: format!(
+            "instruction `{}` missing operand {idx}",
+            inst.full_mnemonic()
+        ),
     })
 }
 
@@ -285,7 +300,10 @@ fn req_reg(inst: &PtxInst, idx: usize) -> Result<&str, SimError> {
         other => Err(SimError {
             line: inst.line,
             kind: SimErrorKind::InvalidOperand,
-            message: format!("expected register at operand {idx} of `{}`, got `{other}`", inst.full_mnemonic()),
+            message: format!(
+                "expected register at operand {idx} of `{}`, got `{other}`",
+                inst.full_mnemonic()
+            ),
         }),
     }
 }
@@ -403,7 +421,7 @@ pub fn simulate_grid(
         match st {
             PtxStmt::Label { name, .. } => {
                 labels.insert(name.clone(), insts.len());
-            },
+            }
             PtxStmt::Inst(inst) => insts.push(inst),
         }
     }
@@ -532,8 +550,12 @@ pub fn simulate_grid(
             let mut any_progress = false;
             for c_idx in 0..ctas.len() {
                 // Check if all active threads in this CTA are parked at the same `bar.sync`.
-                let active_pcs: BTreeSet<usize> =
-                    ctas[c_idx].threads.iter().filter(|t| !t.done).map(|t| t.pc).collect();
+                let active_pcs: BTreeSet<usize> = ctas[c_idx]
+                    .threads
+                    .iter()
+                    .filter(|t| !t.done)
+                    .map(|t| t.pc)
+                    .collect();
                 if active_pcs.len() == 1
                     && let Some(&pc) = active_pcs.iter().next()
                     && let Some(ins) = insts.get(pc)
@@ -617,7 +639,7 @@ pub fn simulate_grid(
                                 Some(g) => {
                                     let pv = t.preds.get(&g.pred_reg).copied().unwrap_or(false);
                                     if g.negated { !pv } else { pv }
-                                },
+                                }
                             };
                             if pred_ok {
                                 exec_lanes.push(lane);
@@ -628,34 +650,48 @@ pub fn simulate_grid(
 
                     match inst.opcode.as_str() {
                         "elect" => {
-                            execute_elect(inst, &mut ctas[c_idx], w_start, &exec_lanes, active_mask, &ctx)?;
+                            execute_elect(
+                                inst,
+                                &mut ctas[c_idx],
+                                w_start,
+                                &exec_lanes,
+                                active_mask,
+                                &ctx,
+                            )?;
                             advance_lanes(&mut ctas[c_idx].threads, w_start, &at_pc_lanes);
                             total_instructions += at_pc_lanes.len();
                             any_progress = true;
                             continue;
-                        },
+                        }
                         "shfl" => {
-                            execute_shfl(inst, &mut ctas[c_idx], w_start, &exec_lanes, active_mask, &ctx)?;
+                            execute_shfl(
+                                inst,
+                                &mut ctas[c_idx],
+                                w_start,
+                                &exec_lanes,
+                                active_mask,
+                                &ctx,
+                            )?;
                             advance_lanes(&mut ctas[c_idx].threads, w_start, &at_pc_lanes);
                             total_instructions += at_pc_lanes.len();
                             any_progress = true;
                             continue;
-                        },
+                        }
                         "ldmatrix" => {
                             execute_ldmatrix(inst, &mut ctas[c_idx], w_start, active_mask, &ctx)?;
                             advance_lanes(&mut ctas[c_idx].threads, w_start, &at_pc_lanes);
                             total_instructions += at_pc_lanes.len();
                             any_progress = true;
                             continue;
-                        },
+                        }
                         "mma" => {
                             execute_mma(inst, &mut ctas[c_idx], w_start, active_mask, &ctx)?;
                             advance_lanes(&mut ctas[c_idx].threads, w_start, &at_pc_lanes);
                             total_instructions += at_pc_lanes.len();
                             any_progress = true;
                             continue;
-                        },
-                        _ => {},
+                        }
+                        _ => {}
                     }
 
                     for &lane in &at_pc_lanes {
@@ -666,14 +702,8 @@ pub fn simulate_grid(
                             any_progress = true;
                             continue;
                         }
-                        let jumped = execute_scalar_inst(
-                            inst,
-                            &mut ctas,
-                            c_idx,
-                            tidx,
-                            &mut gmem,
-                            &ctx,
-                        )?;
+                        let jumped =
+                            execute_scalar_inst(inst, &mut ctas, c_idx, tidx, &mut gmem, &ctx)?;
                         if !jumped && !ctas[c_idx].threads[tidx].done {
                             ctas[c_idx].threads[tidx].pc += 1;
                         }
@@ -701,7 +731,10 @@ pub fn simulate_grid(
         }
     }
 
-    Ok(SimOutput { buffers: gmem.into_map(), total_instructions })
+    Ok(SimOutput {
+        buffers: gmem.into_map(),
+        total_instructions,
+    })
 }
 
 fn advance_lanes(threads: &mut [ThreadState], w_start: usize, lanes: &[usize]) {
@@ -727,7 +760,9 @@ fn execute_elect(
         return Err(SimError {
             line: inst.line,
             kind: SimErrorKind::ItsMaskMismatch,
-            message: format!("elect.sync membermask 0x{mask:08x} mismatches active 0x{active_mask:08x}"),
+            message: format!(
+                "elect.sync membermask 0x{mask:08x} mismatches active 0x{active_mask:08x}"
+            ),
         });
     }
     let elected_lane = mask.trailing_zeros() as usize;
@@ -743,17 +778,17 @@ fn execute_elect(
                 if p != "_" {
                     th.preds.insert(p.clone(), is_leader);
                 }
-            },
+            }
             Operand::Reg(p) => {
                 th.preds.insert(p.clone(), is_leader);
-            },
+            }
             _ => {
                 return Err(SimError {
                     line: inst.line,
                     kind: SimErrorKind::InvalidOperand,
                     message: "elect.sync invalid destination operand".to_string(),
                 });
-            },
+            }
         }
     }
     Ok(())
@@ -821,12 +856,20 @@ fn execute_shfl(
         let (src_lane, in_bounds) = match mode {
             "bfly" => {
                 let j = lane ^ bval;
-                if j <= max_lane { (j, true) } else { (lane, false) }
-            },
+                if j <= max_lane {
+                    (j, true)
+                } else {
+                    (lane, false)
+                }
+            }
             "down" => {
                 let j = lane + bval;
-                if j <= max_lane { (j, true) } else { (lane, false) }
-            },
+                if j <= max_lane {
+                    (j, true)
+                } else {
+                    (lane, false)
+                }
+            }
             "up" => {
                 let low_clamp = clamp | min_lane;
                 if lane >= bval && lane - bval >= low_clamp {
@@ -834,11 +877,15 @@ fn execute_shfl(
                 } else {
                     (lane, false)
                 }
-            },
+            }
             _ => {
                 let j = min_lane | (bval & !segmask);
-                if j <= max_lane { (j, true) } else { (lane, false) }
-            },
+                if j <= max_lane {
+                    (j, true)
+                } else {
+                    (lane, false)
+                }
+            }
         };
         let out_val = src_vals[src_lane];
         let th_mut = &mut cta.threads[w_start + lane];
@@ -851,14 +898,14 @@ fn execute_shfl(
                 if p != "_" {
                     th_mut.preds.insert(p.clone(), in_bounds);
                 }
-            },
+            }
             _ => {
                 return Err(SimError {
                     line: inst.line,
                     kind: SimErrorKind::InvalidOperand,
                     message: "shfl.sync invalid destination operand".to_string(),
                 });
-            },
+            }
         }
     }
     Ok(())
@@ -891,7 +938,10 @@ fn execute_ldmatrix(
         return Err(SimError {
             line: inst.line,
             kind: SimErrorKind::InvalidOperand,
-            message: format!("ldmatrix expected {count} dest regs, got {}", dst_regs.len()),
+            message: format!(
+                "ldmatrix expected {count} dest regs, got {}",
+                dst_regs.len()
+            ),
         });
     }
     let addr_op = req_op(inst, 1)?;
@@ -899,12 +949,15 @@ fn execute_ldmatrix(
     for (m, mat) in mats.iter_mut().enumerate().take(count) {
         for (r, row) in mat.iter_mut().enumerate() {
             let src_lane = m * 8 + r;
-            let base = ctx.eval_mem_addr(addr_op, &cta.threads[w_start + src_lane], inst.line)?
-                as usize;
+            let base =
+                ctx.eval_mem_addr(addr_op, &cta.threads[w_start + src_lane], inst.line)? as usize;
             let slice = cta.smem.get(base..base + 16).ok_or_else(|| SimError {
                 line: inst.line,
                 kind: SimErrorKind::SharedOob,
-                message: format!("ldmatrix OOB at smem offset {base} + 16 > {}", cta.smem.len()),
+                message: format!(
+                    "ldmatrix OOB at smem offset {base} + 16 > {}",
+                    cta.smem.len()
+                ),
             })?;
             for (c, cell) in row.iter_mut().enumerate() {
                 *cell = u16::from_le_bytes([slice[2 * c], slice[2 * c + 1]]);
@@ -931,7 +984,13 @@ fn extract_tuple_regs(op: &Operand) -> Vec<String> {
     match op {
         Operand::Tuple(v) => v
             .iter()
-            .filter_map(|o| if let Operand::Reg(r) = o { Some(r.clone()) } else { None })
+            .filter_map(|o| {
+                if let Operand::Reg(r) = o {
+                    Some(r.clone())
+                } else {
+                    None
+                }
+            })
             .collect(),
         _ => Vec::new(),
     }
@@ -948,7 +1007,7 @@ fn extract_selector_pair(op: &Operand, line: u32) -> Result<(usize, usize), SimE
                         kind: SimErrorKind::InvalidOperand,
                         message: "invalid MMA scale selector byte_id".to_string(),
                     });
-                },
+                }
             };
             let b = match v[1] {
                 Operand::ImmInt(x) if x >= 0 => x as usize,
@@ -958,10 +1017,10 @@ fn extract_selector_pair(op: &Operand, line: u32) -> Result<(usize, usize), SimE
                         kind: SimErrorKind::InvalidOperand,
                         message: "invalid MMA scale selector tid".to_string(),
                     });
-                },
+                }
             };
             Ok((a, b))
-        },
+        }
         _ => Err(SimError {
             line,
             kind: SimErrorKind::InvalidOperand,
@@ -1033,12 +1092,18 @@ fn execute_mma(
                 let g = lane / 4;
                 let t = lane % 4;
                 for nib in 0..8 {
-                    a_mat[g][t * 8 + nib] = e2m1_to_f32(((a_raw[lane][0] >> (4 * nib)) & 0xf) as u8);
-                    a_mat[g + 8][t * 8 + nib] = e2m1_to_f32(((a_raw[lane][1] >> (4 * nib)) & 0xf) as u8);
-                    a_mat[g][32 + t * 8 + nib] = e2m1_to_f32(((a_raw[lane][2] >> (4 * nib)) & 0xf) as u8);
-                    a_mat[g + 8][32 + t * 8 + nib] = e2m1_to_f32(((a_raw[lane][3] >> (4 * nib)) & 0xf) as u8);
-                    b_mat[g][t * 8 + nib] = e2m1_to_f32(((b_raw[lane][0] >> (4 * nib)) & 0xf) as u8);
-                    b_mat[g][32 + t * 8 + nib] = e2m1_to_f32(((b_raw[lane][1] >> (4 * nib)) & 0xf) as u8);
+                    a_mat[g][t * 8 + nib] =
+                        e2m1_to_f32(((a_raw[lane][0] >> (4 * nib)) & 0xf) as u8);
+                    a_mat[g + 8][t * 8 + nib] =
+                        e2m1_to_f32(((a_raw[lane][1] >> (4 * nib)) & 0xf) as u8);
+                    a_mat[g][32 + t * 8 + nib] =
+                        e2m1_to_f32(((a_raw[lane][2] >> (4 * nib)) & 0xf) as u8);
+                    a_mat[g + 8][32 + t * 8 + nib] =
+                        e2m1_to_f32(((a_raw[lane][3] >> (4 * nib)) & 0xf) as u8);
+                    b_mat[g][t * 8 + nib] =
+                        e2m1_to_f32(((b_raw[lane][0] >> (4 * nib)) & 0xf) as u8);
+                    b_mat[g][32 + t * 8 + nib] =
+                        e2m1_to_f32(((b_raw[lane][1] >> (4 * nib)) & 0xf) as u8);
                 }
             }
             let sfa_reg = req_reg(inst, 4)?;
@@ -1069,7 +1134,7 @@ fn execute_mma(
                     d_mat[r][n] += sum;
                 }
             }
-        },
+        }
         MmaKind::M16N8K32MxFp8 => {
             let mut a_mat = [[0.0f32; 32]; 16];
             let mut b_mat = [[0.0f32; 32]; 8];
@@ -1078,11 +1143,15 @@ fn execute_mma(
                 let t = lane % 4;
                 for b in 0..4 {
                     a_mat[g][t * 4 + b] = e4m3_to_f32(((a_raw[lane][0] >> (8 * b)) & 0xff) as u8);
-                    a_mat[g + 8][t * 4 + b] = e4m3_to_f32(((a_raw[lane][1] >> (8 * b)) & 0xff) as u8);
-                    a_mat[g][16 + t * 4 + b] = e4m3_to_f32(((a_raw[lane][2] >> (8 * b)) & 0xff) as u8);
-                    a_mat[g + 8][16 + t * 4 + b] = e4m3_to_f32(((a_raw[lane][3] >> (8 * b)) & 0xff) as u8);
+                    a_mat[g + 8][t * 4 + b] =
+                        e4m3_to_f32(((a_raw[lane][1] >> (8 * b)) & 0xff) as u8);
+                    a_mat[g][16 + t * 4 + b] =
+                        e4m3_to_f32(((a_raw[lane][2] >> (8 * b)) & 0xff) as u8);
+                    a_mat[g + 8][16 + t * 4 + b] =
+                        e4m3_to_f32(((a_raw[lane][3] >> (8 * b)) & 0xff) as u8);
                     b_mat[g][t * 4 + b] = e4m3_to_f32(((b_raw[lane][0] >> (8 * b)) & 0xff) as u8);
-                    b_mat[g][16 + t * 4 + b] = e4m3_to_f32(((b_raw[lane][1] >> (8 * b)) & 0xff) as u8);
+                    b_mat[g][16 + t * 4 + b] =
+                        e4m3_to_f32(((b_raw[lane][1] >> (8 * b)) & 0xff) as u8);
                 }
             }
             let sfa_reg = req_reg(inst, 4)?;
@@ -1101,7 +1170,8 @@ fn execute_mma(
                 let sa = ue8m0_to_f32(((sfa_words[sfa_lane] >> (8 * (byte_a & 3))) & 0xff) as u8);
                 for n in 0..8 {
                     let sfb_lane = n * 4 + (tid_b & 3);
-                    let sb_v = ue8m0_to_f32(((sfb_words[sfb_lane] >> (8 * (byte_b & 3))) & 0xff) as u8);
+                    let sb_v =
+                        ue8m0_to_f32(((sfb_words[sfb_lane] >> (8 * (byte_b & 3))) & 0xff) as u8);
                     let mut dot = 0.0f32;
                     for kk in 0..32 {
                         dot += a_mat[r][kk] * b_mat[n][kk];
@@ -1109,10 +1179,16 @@ fn execute_mma(
                     d_mat[r][n] += dot * (sa * sb_v);
                 }
             }
-        },
+        }
         MmaKind::M16N8K16Bf16 | MmaKind::M16N8K16F16 => {
             let is_f16 = desc.kind == MmaKind::M16N8K16F16;
-            let decode16 = |u: u16| if is_f16 { f16_to_f32(u) } else { bf16_to_f32(u) };
+            let decode16 = |u: u16| {
+                if is_f16 {
+                    f16_to_f32(u)
+                } else {
+                    bf16_to_f32(u)
+                }
+            };
             let mut a_mat = [[0.0f32; 16]; 16];
             let mut b_mat = [[0.0f32; 16]; 8];
             for lane in 0..32 {
@@ -1140,7 +1216,7 @@ fn execute_mma(
                     d_mat[r][n] += dot;
                 }
             }
-        },
+        }
     }
 
     for lane in 0..32 {
@@ -1167,7 +1243,7 @@ fn execute_scalar_inst(
         "ret" | "exit" => {
             ctas[c_idx].threads[tidx].done = true;
             return Ok(true);
-        },
+        }
         "bra" => {
             let lbl = match req_op(inst, 0)? {
                 Operand::Ident(l) | Operand::Reg(l) => l.as_str(),
@@ -1177,7 +1253,7 @@ fn execute_scalar_inst(
                         kind: SimErrorKind::InvalidOperand,
                         message: format!("invalid branch target `{other}`"),
                     });
-                },
+                }
             };
             let &target_pc = ctx.labels.get(lbl).ok_or_else(|| SimError {
                 line: inst.line,
@@ -1186,14 +1262,14 @@ fn execute_scalar_inst(
             })?;
             ctas[c_idx].threads[tidx].pc = target_pc;
             return Ok(true);
-        },
+        }
         "griddepcontrol" => {
             if inst.has_modifier("wait") {
                 ctas[c_idx].threads[tidx].pdl_waited = true;
             }
-        },
-        "fence" => {},
-        "barrier" if inst.has_modifier("cluster") && inst.has_modifier("arrive") => {},
+        }
+        "fence" => {}
+        "barrier" if inst.has_modifier("cluster") && inst.has_modifier("arrive") => {}
         "mov" => {
             let dst_op = req_op(inst, 0)?;
             let src_op = req_op(inst, 1)?;
@@ -1207,21 +1283,21 @@ fn execute_scalar_inst(
                     if let Operand::Reg(r1) = &regs[1] {
                         ctas[c_idx].threads[tidx].set_u64(r1, val >> 32);
                     }
-                },
+                }
                 _ => {
                     return Err(SimError {
                         line: inst.line,
                         kind: SimErrorKind::InvalidOperand,
                         message: format!("unsupported mov destination `{dst_op}`"),
                     });
-                },
+                }
             }
-        },
+        }
         "cvta" => {
             let dst = req_reg(inst, 0)?.to_string();
             let val = ctx.eval_u64(req_op(inst, 1)?, &ctas[c_idx].threads[tidx], inst.line)?;
             ctas[c_idx].threads[tidx].set_u64(&dst, val);
-        },
+        }
         "mapa" => {
             let dst = req_reg(inst, 0)?.to_string();
             let src = ctx.eval_u64(req_op(inst, 1)?, &ctas[c_idx].threads[tidx], inst.line)? as u32;
@@ -1231,14 +1307,17 @@ fn execute_scalar_inst(
                 return Err(SimError {
                     line: inst.line,
                     kind: SimErrorKind::SharedOob,
-                    message: format!("mapa target rank {target_rank} >= cluster size {}", ctas.len()),
+                    message: format!(
+                        "mapa target rank {target_rank} >= cluster size {}",
+                        ctas.len()
+                    ),
                 });
             }
             let encoded = target_rank
                 .saturating_mul(CLUSTER_SMEM_STRIDE)
                 .saturating_add(src % CLUSTER_SMEM_STRIDE);
             ctas[c_idx].threads[tidx].set_u64(&dst, u64::from(encoded));
-        },
+        }
         "ld" => {
             if inst.has_modifier("param") {
                 let dst = req_reg(inst, 0)?.to_string();
@@ -1255,16 +1334,27 @@ fn execute_scalar_inst(
                 let elem_bytes = ptx_elem_bytes(inst).unwrap_or(4) as usize;
                 let vec_len = ptx_vec_len(inst) as usize;
                 let total = elem_bytes * vec_len;
-                let addr = ctx.eval_mem_addr(req_op(inst, 1)?, &ctas[c_idx].threads[tidx], inst.line)?;
+                let addr =
+                    ctx.eval_mem_addr(req_op(inst, 1)?, &ctas[c_idx].threads[tidx], inst.line)?;
                 let waited = ctas[c_idx].threads[tidx].pdl_waited;
                 let bytes = gmem.read_bytes(addr, total, waited, inst.line)?;
-                write_loaded_operand(req_op(inst, 0)?, &bytes, elem_bytes, &mut ctas[c_idx].threads[tidx]);
-            } else if inst.modifiers.iter().any(|m| m == "shared" || m.starts_with("shared::")) {
+                write_loaded_operand(
+                    req_op(inst, 0)?,
+                    &bytes,
+                    elem_bytes,
+                    &mut ctas[c_idx].threads[tidx],
+                );
+            } else if inst
+                .modifiers
+                .iter()
+                .any(|m| m == "shared" || m.starts_with("shared::"))
+            {
                 let elem_bytes = ptx_elem_bytes(inst).unwrap_or(4) as usize;
                 let vec_len = ptx_vec_len(inst) as usize;
                 let total = elem_bytes * vec_len;
                 let raw_addr =
-                    ctx.eval_mem_addr(req_op(inst, 1)?, &ctas[c_idx].threads[tidx], inst.line)? as u32;
+                    ctx.eval_mem_addr(req_op(inst, 1)?, &ctas[c_idx].threads[tidx], inst.line)?
+                        as u32;
                 let (target_cta, off) = decode_smem_addr(
                     raw_addr,
                     c_idx,
@@ -1278,10 +1368,19 @@ fn execute_scalar_inst(
                     .ok_or_else(|| SimError {
                         line: inst.line,
                         kind: SimErrorKind::SharedOob,
-                        message: format!("shared load OOB [{off}..{}) > {}", off + total, smem.len()),
+                        message: format!(
+                            "shared load OOB [{off}..{}) > {}",
+                            off + total,
+                            smem.len()
+                        ),
                     })?
                     .to_vec();
-                write_loaded_operand(req_op(inst, 0)?, &bytes, elem_bytes, &mut ctas[c_idx].threads[tidx]);
+                write_loaded_operand(
+                    req_op(inst, 0)?,
+                    &bytes,
+                    elem_bytes,
+                    &mut ctas[c_idx].threads[tidx],
+                );
             } else {
                 return Err(SimError {
                     line: inst.line,
@@ -1289,7 +1388,7 @@ fn execute_scalar_inst(
                     message: format!("unsupported ld space `{}`", inst.full_mnemonic()),
                 });
             }
-        },
+        }
         "st" => {
             let elem_bytes = ptx_elem_bytes(inst).unwrap_or(4) as usize;
             let vec_len = ptx_vec_len(inst) as usize;
@@ -1302,11 +1401,17 @@ fn execute_scalar_inst(
                 inst.line,
             )?;
             if inst.has_modifier("global") {
-                let addr = ctx.eval_mem_addr(req_op(inst, 0)?, &ctas[c_idx].threads[tidx], inst.line)?;
+                let addr =
+                    ctx.eval_mem_addr(req_op(inst, 0)?, &ctas[c_idx].threads[tidx], inst.line)?;
                 gmem.write_bytes(addr, &bytes, inst.line)?;
-            } else if inst.modifiers.iter().any(|m| m == "shared" || m.starts_with("shared::")) {
+            } else if inst
+                .modifiers
+                .iter()
+                .any(|m| m == "shared" || m.starts_with("shared::"))
+            {
                 let raw_addr =
-                    ctx.eval_mem_addr(req_op(inst, 0)?, &ctas[c_idx].threads[tidx], inst.line)? as u32;
+                    ctx.eval_mem_addr(req_op(inst, 0)?, &ctas[c_idx].threads[tidx], inst.line)?
+                        as u32;
                 let is_cluster = inst.has_modifier("shared::cluster");
                 let (target_cta, off) =
                     decode_smem_addr(raw_addr, c_idx, ctas.len(), is_cluster, inst.line)?;
@@ -1317,15 +1422,16 @@ fn execute_scalar_inst(
                     .ok_or_else(|| SimError {
                         line: inst.line,
                         kind: SimErrorKind::SharedOob,
-                        message: format!("shared store OOB [{off}..{}) > {smem_len}", off + bytes.len()),
+                        message: format!(
+                            "shared store OOB [{off}..{}) > {smem_len}",
+                            off + bytes.len()
+                        ),
                     })?;
                 dst.copy_from_slice(&bytes);
                 if inst.has_modifier("async") && inst.operands.len() >= 3 {
-                    let mb_raw = ctx.eval_mem_addr(
-                        req_op(inst, 2)?,
-                        &ctas[c_idx].threads[tidx],
-                        inst.line,
-                    )? as u32;
+                    let mb_raw =
+                        ctx.eval_mem_addr(req_op(inst, 2)?, &ctas[c_idx].threads[tidx], inst.line)?
+                            as u32;
                     let (mb_cta, mb_off) =
                         decode_smem_addr(mb_raw, c_idx, ctas.len(), is_cluster, inst.line)?;
                     let mb = ctas[mb_cta].mbarriers.entry(mb_off).or_default();
@@ -1339,7 +1445,7 @@ fn execute_scalar_inst(
                     message: format!("unsupported st space `{}`", inst.full_mnemonic()),
                 });
             }
-        },
+        }
         "cp" if inst.has_modifier("async") => {
             if inst.has_modifier("commit_group") {
                 let grp = std::mem::take(&mut ctas[c_idx].threads[tidx].open_cp);
@@ -1367,9 +1473,11 @@ fn execute_scalar_inst(
                     }
                 }
             } else {
-                let dst = ctx.eval_mem_addr(req_op(inst, 0)?, &ctas[c_idx].threads[tidx], inst.line)?
-                    as usize;
-                let src = ctx.eval_mem_addr(req_op(inst, 1)?, &ctas[c_idx].threads[tidx], inst.line)?;
+                let dst =
+                    ctx.eval_mem_addr(req_op(inst, 0)?, &ctas[c_idx].threads[tidx], inst.line)?
+                        as usize;
+                let src =
+                    ctx.eval_mem_addr(req_op(inst, 1)?, &ctas[c_idx].threads[tidx], inst.line)?;
                 let cp_size =
                     ctx.eval_u64(req_op(inst, 2)?, &ctas[c_idx].threads[tidx], inst.line)? as usize;
                 let src_size = match inst.operands.get(3) {
@@ -1382,13 +1490,17 @@ fn execute_scalar_inst(
                     let loaded = gmem.read_bytes(src, src_size.min(cp_size), waited, inst.line)?;
                     data[..loaded.len()].copy_from_slice(&loaded);
                 }
-                ctas[c_idx].threads[tidx].open_cp.push(PendingCopy { dst_smem: dst, data });
+                ctas[c_idx].threads[tidx].open_cp.push(PendingCopy {
+                    dst_smem: dst,
+                    data,
+                });
             }
-        },
+        }
         "mbarrier" => {
             if inst.has_modifier("init") {
-                let mb_off = ctx.eval_mem_addr(req_op(inst, 0)?, &ctas[c_idx].threads[tidx], inst.line)?
-                    as usize;
+                let mb_off =
+                    ctx.eval_mem_addr(req_op(inst, 0)?, &ctas[c_idx].threads[tidx], inst.line)?
+                        as usize;
                 let arrive_cnt =
                     ctx.eval_u64(req_op(inst, 1)?, &ctas[c_idx].threads[tidx], inst.line)?;
                 if arrive_cnt != 1 {
@@ -1411,27 +1523,34 @@ fn execute_scalar_inst(
                     },
                 );
             } else if inst.has_modifier("arrive") && inst.has_modifier("expect_tx") {
-                let mb_off = ctx.eval_mem_addr(req_op(inst, 1)?, &ctas[c_idx].threads[tidx], inst.line)?
-                    as usize;
-                let tx = ctx.eval_u64(req_op(inst, 2)?, &ctas[c_idx].threads[tidx], inst.line)? as u32;
-                let mb = ctas[c_idx].mbarriers.get_mut(&mb_off).ok_or_else(|| SimError {
-                    line: inst.line,
-                    kind: SimErrorKind::MbarrierProtocol,
-                    message: "mbarrier.arrive.expect_tx on uninitialized barrier".to_string(),
-                })?;
+                let mb_off =
+                    ctx.eval_mem_addr(req_op(inst, 1)?, &ctas[c_idx].threads[tidx], inst.line)?
+                        as usize;
+                let tx =
+                    ctx.eval_u64(req_op(inst, 2)?, &ctas[c_idx].threads[tidx], inst.line)? as u32;
+                let mb = ctas[c_idx]
+                    .mbarriers
+                    .get_mut(&mb_off)
+                    .ok_or_else(|| SimError {
+                        line: inst.line,
+                        kind: SimErrorKind::MbarrierProtocol,
+                        message: "mbarrier.arrive.expect_tx on uninitialized barrier".to_string(),
+                    })?;
                 mb.expected_tx = mb.expected_tx.saturating_add(tx);
                 mb.phase_armed = true;
                 mb.maybe_complete_phase();
             } else if inst.has_modifier("try_wait") {
                 let pred_dst = req_reg(inst, 0)?.to_string();
-                let mb_off = ctx.eval_mem_addr(req_op(inst, 1)?, &ctas[c_idx].threads[tidx], inst.line)?
-                    as usize;
+                let mb_off =
+                    ctx.eval_mem_addr(req_op(inst, 1)?, &ctas[c_idx].threads[tidx], inst.line)?
+                        as usize;
                 let want_parity =
-                    (ctx.eval_u64(req_op(inst, 2)?, &ctas[c_idx].threads[tidx], inst.line)? & 1) as u8;
+                    (ctx.eval_u64(req_op(inst, 2)?, &ctas[c_idx].threads[tidx], inst.line)? & 1)
+                        as u8;
                 let ready = match ctas[c_idx].mbarriers.get(&mb_off) {
                     Some(mb) if mb.initialized && mb.completed_phases > 0 => {
                         (((mb.completed_phases - 1) & 1) as u8) == want_parity
-                    },
+                    }
                     _ => false,
                 };
                 ctas[c_idx].threads[tidx].preds.insert(pred_dst, ready);
@@ -1442,11 +1561,11 @@ fn execute_scalar_inst(
                     message: format!("unsupported mbarrier `{}`", inst.full_mnemonic()),
                 });
             }
-        },
+        }
         "add" | "sub" | "mul" | "div" | "rem" | "and" | "or" | "xor" | "shl" | "shr" | "min"
         | "max" => {
             execute_alu_bin(inst, &mut ctas[c_idx].threads[tidx], ctx)?;
-        },
+        }
         "not" => {
             let dst = req_reg(inst, 0)?.to_string();
             let th = &mut ctas[c_idx].threads[tidx];
@@ -1457,13 +1576,13 @@ fn execute_scalar_inst(
                 let v = ctx.eval_u64(req_op(inst, 1)?, th, inst.line)?;
                 th.set_u64(&dst, !v);
             }
-        },
+        }
         "mad" | "fma" => {
             execute_fma_mad(inst, &mut ctas[c_idx].threads[tidx], ctx)?;
-        },
+        }
         "setp" => {
             execute_setp(inst, &mut ctas[c_idx].threads[tidx], ctx)?;
-        },
+        }
         "selp" => {
             let dst = req_reg(inst, 0)?.to_string();
             let th = &mut ctas[c_idx].threads[tidx];
@@ -1471,35 +1590,35 @@ fn execute_scalar_inst(
             let b = ctx.eval_u64(req_op(inst, 2)?, th, inst.line)?;
             let p = eval_pred_op(req_op(inst, 3)?, th, inst.line)?;
             th.set_u64(&dst, if p { a } else { b });
-        },
+        }
         "cvt" => {
             execute_cvt(inst, &mut ctas[c_idx].threads[tidx], ctx)?;
-        },
+        }
         "rsqrt" => {
             let dst = req_reg(inst, 0)?.to_string();
             let x = ctx.eval_f32(req_op(inst, 1)?, &ctas[c_idx].threads[tidx], inst.line)?;
             ctas[c_idx].threads[tidx].set_f32(&dst, 1.0f32 / x.sqrt());
-        },
+        }
         "sqrt" => {
             let dst = req_reg(inst, 0)?.to_string();
             let x = ctx.eval_f32(req_op(inst, 1)?, &ctas[c_idx].threads[tidx], inst.line)?;
             ctas[c_idx].threads[tidx].set_f32(&dst, x.sqrt());
-        },
+        }
         "rcp" => {
             let dst = req_reg(inst, 0)?.to_string();
             let x = ctx.eval_f32(req_op(inst, 1)?, &ctas[c_idx].threads[tidx], inst.line)?;
             ctas[c_idx].threads[tidx].set_f32(&dst, 1.0f32 / x);
-        },
+        }
         "ex2" => {
             let dst = req_reg(inst, 0)?.to_string();
             let x = ctx.eval_f32(req_op(inst, 1)?, &ctas[c_idx].threads[tidx], inst.line)?;
             ctas[c_idx].threads[tidx].set_f32(&dst, x.exp2());
-        },
+        }
         "tanh" => {
             let dst = req_reg(inst, 0)?.to_string();
             let x = ctx.eval_f32(req_op(inst, 1)?, &ctas[c_idx].threads[tidx], inst.line)?;
             ctas[c_idx].threads[tidx].set_f32(&dst, x.tanh());
-        },
+        }
         "neg" => {
             let dst = req_reg(inst, 0)?.to_string();
             let th = &mut ctas[c_idx].threads[tidx];
@@ -1510,7 +1629,7 @@ fn execute_scalar_inst(
                 let x = ctx.eval_u64(req_op(inst, 1)?, th, inst.line)? as i64;
                 th.set_u64(&dst, x.wrapping_neg() as u64);
             }
-        },
+        }
         "abs" => {
             let dst = req_reg(inst, 0)?.to_string();
             let th = &mut ctas[c_idx].threads[tidx];
@@ -1530,7 +1649,7 @@ fn execute_scalar_inst(
                     message: format!("unsupported abs variant `{}`", inst.full_mnemonic()),
                 });
             }
-        },
+        }
         "prmt" => {
             let dst = req_reg(inst, 0)?.to_string();
             let th = &mut ctas[c_idx].threads[tidx];
@@ -1553,14 +1672,17 @@ fn execute_scalar_inst(
                 out |= u32::from(src_bytes[s]) << (8 * i);
             }
             th.set_u64(&dst, u64::from(out));
-        },
+        }
         _ => {
             return Err(SimError {
                 line: inst.line,
                 kind: SimErrorKind::UnsupportedInstruction,
-                message: format!("unsupported instruction `{}` in simulator", inst.full_mnemonic()),
+                message: format!(
+                    "unsupported instruction `{}` in simulator",
+                    inst.full_mnemonic()
+                ),
             });
-        },
+        }
     }
     Ok(false)
 }
@@ -1582,7 +1704,13 @@ fn write_loaded_operand(op: &Operand, bytes: &[u8], elem_bytes: usize, t: &mut T
         Operand::Reg(r) => vec![r.as_str()],
         Operand::Tuple(v) => v
             .iter()
-            .filter_map(|o| if let Operand::Reg(r) = o { Some(r.as_str()) } else { None })
+            .filter_map(|o| {
+                if let Operand::Reg(r) = o {
+                    Some(r.as_str())
+                } else {
+                    None
+                }
+            })
             .collect(),
         _ => Vec::new(),
     };
@@ -1633,7 +1761,7 @@ fn execute_alu_bin(inst: &PtxInst, t: &mut ThreadState, ctx: &ExecCtx<'_>) -> Re
                     kind: SimErrorKind::UnsupportedInstruction,
                     message: format!("unsupported pred op `{}`", inst.full_mnemonic()),
                 });
-            },
+            }
         };
         t.preds.insert(dst, res);
         return Ok(());
@@ -1654,7 +1782,7 @@ fn execute_alu_bin(inst: &PtxInst, t: &mut ThreadState, ctx: &ExecCtx<'_>) -> Re
                     kind: SimErrorKind::UnsupportedInstruction,
                     message: format!("unsupported f32 ALU `{}`", inst.full_mnemonic()),
                 });
-            },
+            }
         };
         t.set_f32(&dst, res);
         return Ok(());
@@ -1682,7 +1810,7 @@ fn execute_alu_bin(inst: &PtxInst, t: &mut ThreadState, ctx: &ExecCtx<'_>) -> Re
                 } else {
                     a / b
                 }
-            },
+            }
             "rem" => {
                 if b == 0 {
                     0
@@ -1691,7 +1819,7 @@ fn execute_alu_bin(inst: &PtxInst, t: &mut ThreadState, ctx: &ExecCtx<'_>) -> Re
                 } else {
                     a % b
                 }
-            },
+            }
             "and" => a & b,
             "or" => a | b,
             "xor" => a ^ b,
@@ -1702,21 +1830,21 @@ fn execute_alu_bin(inst: &PtxInst, t: &mut ThreadState, ctx: &ExecCtx<'_>) -> Re
                 } else {
                     a.wrapping_shr(b as u32)
                 }
-            },
+            }
             "min" => {
                 if is_signed {
                     (a as i64).min(b as i64) as u64
                 } else {
                     a.min(b)
                 }
-            },
+            }
             "max" => {
                 if is_signed {
                     (a as i64).max(b as i64) as u64
                 } else {
                     a.max(b)
                 }
-            },
+            }
             _ => 0,
         }
     } else {
@@ -1734,7 +1862,7 @@ fn execute_alu_bin(inst: &PtxInst, t: &mut ThreadState, ctx: &ExecCtx<'_>) -> Re
                 } else {
                     a32 / b32
                 }
-            },
+            }
             "rem" => {
                 if b32 == 0 {
                     0
@@ -1743,7 +1871,7 @@ fn execute_alu_bin(inst: &PtxInst, t: &mut ThreadState, ctx: &ExecCtx<'_>) -> Re
                 } else {
                     a32 % b32
                 }
-            },
+            }
             "and" => a32 & b32,
             "or" => a32 | b32,
             "xor" => a32 ^ b32,
@@ -1754,21 +1882,21 @@ fn execute_alu_bin(inst: &PtxInst, t: &mut ThreadState, ctx: &ExecCtx<'_>) -> Re
                 } else {
                     a32.wrapping_shr(b32)
                 }
-            },
+            }
             "min" => {
                 if is_signed {
                     (a32 as i32).min(b32 as i32) as u32
                 } else {
                     a32.min(b32)
                 }
-            },
+            }
             "max" => {
                 if is_signed {
                     (a32 as i32).max(b32 as i32) as u32
                 } else {
                     a32.max(b32)
                 }
-            },
+            }
             _ => 0,
         };
         u64::from(r32)
@@ -1791,9 +1919,13 @@ fn execute_fma_mad(inst: &PtxInst, t: &mut ThreadState, ctx: &ExecCtx<'_>) -> Re
     let c = ctx.eval_u64(req_op(inst, 3)?, t, inst.line)?;
     let res = if inst.has_modifier("wide") {
         if inst.has_modifier("s32") {
-            i64::from(a as i32).wrapping_mul(i64::from(b as i32)).wrapping_add(c as i64) as u64
+            i64::from(a as i32)
+                .wrapping_mul(i64::from(b as i32))
+                .wrapping_add(c as i64) as u64
         } else {
-            u64::from(a as u32).wrapping_mul(u64::from(b as u32)).wrapping_add(c)
+            u64::from(a as u32)
+                .wrapping_mul(u64::from(b as u32))
+                .wrapping_add(c)
         }
     } else if inst.has_modifier("u64") || inst.has_modifier("s64") {
         a.wrapping_mul(b).wrapping_add(c)
@@ -1822,7 +1954,8 @@ fn execute_setp(inst: &PtxInst, t: &mut ThreadState, ctx: &ExecCtx<'_>) -> Resul
     } else {
         let a = ctx.eval_u64(req_op(inst, 1)?, t, inst.line)?;
         let b = ctx.eval_u64(req_op(inst, 2)?, t, inst.line)?;
-        let is_64 = inst.has_modifier("u64") || inst.has_modifier("s64") || inst.has_modifier("b64");
+        let is_64 =
+            inst.has_modifier("u64") || inst.has_modifier("s64") || inst.has_modifier("b64");
         let is_signed = inst.has_modifier("s32") || inst.has_modifier("s64");
         if is_signed {
             let (sa, sb) = if is_64 {
@@ -1840,7 +1973,11 @@ fn execute_setp(inst: &PtxInst, t: &mut ThreadState, ctx: &ExecCtx<'_>) -> Resul
                 _ => false,
             }
         } else {
-            let (ua, ub) = if is_64 { (a, b) } else { (u64::from(a as u32), u64::from(b as u32)) };
+            let (ua, ub) = if is_64 {
+                (a, b)
+            } else {
+                (u64::from(a as u32), u64::from(b as u32))
+            };
             match cmp {
                 "eq" => ua == ub,
                 "ne" => ua != ub,
@@ -1869,7 +2006,10 @@ fn execute_cvt(inst: &PtxInst, t: &mut ThreadState, ctx: &ExecCtx<'_>) -> Result
     if full.contains("f16x2.e2m1x2") {
         t.set_u64(&dst, u64::from(cvt_e2m1x2_to_f16x2((src_u & 0xff) as u8)));
     } else if full.contains("f16x2.e4m3x2") {
-        t.set_u64(&dst, u64::from(cvt_e4m3x2_to_f16x2((src_u & 0xffff) as u16)));
+        t.set_u64(
+            &dst,
+            u64::from(cvt_e4m3x2_to_f16x2((src_u & 0xffff) as u16)),
+        );
     } else if full.contains("bf16.f32") {
         let f = ctx.eval_f32(src_op, t, inst.line)?;
         t.set_u64(&dst, u64::from(f32_to_bf16_rn(f)));

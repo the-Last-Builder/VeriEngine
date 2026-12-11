@@ -2,8 +2,8 @@
 //! directly over `CoreProgram` (`Vec<CoreStmt>`) and `LaunchContract`.
 use crate::ir::{
     duplicate_guards, AddrWidth, ArithObligation, BranchCond, BufferContract, CacheHint,
-    CheckDomain, CoreInst, CoreProgram, CoreStmt, LaunchContract, LinearCmp, ParityMode,
-    TargetArch, Violation, ViolationKind,
+    CheckDomain, CoreInst, CoreProgram, CoreStmt, LaunchContract, LinearCmp, LinearExpr,
+    ParityMode, TargetArch, Violation, ViolationKind,
 };
 #[cfg(verus_only)]
 use crate::ir::{guards_eq, linear_expr_eq};
@@ -41,8 +41,21 @@ struct RegionState {
     wait_needs_barrier: bool,
 }
 
+/// Recorded shared-memory write in the current synchronization phase for pairwise WAW
+/// disjointness checks (kept flat on `AbstractState` so `RegionState` remains `Copy`).
+#[derive(PartialEq, Eq, Debug)]
+struct PhaseWrite {
+    site_id: u32,
+    region_id: u32,
+    byte_offset: LinearExpr,
+    width_bytes: u32,
+    guards: Vec<LinearCmp>,
+    is_cluster: bool,
+    is_async: bool,
+}
+
 /// Abstract verification state separating per-thread state (`pdl_waited`, `terminated`, `open_cp`,
-/// `cp_fifo`) from CTA-shared state (`mbs`, `regions`) and control-flow uniformity flags.
+/// `cp_fifo`) from CTA-shared state (`mbs`, `regions`, `phase_writes`) and control-flow uniformity flags.
 #[derive(PartialEq, Eq, Debug)]
 struct AbstractState {
     pdl_waited: bool,
@@ -54,6 +67,7 @@ struct AbstractState {
     cp_fifo: Vec<Vec<u32>>,
     mbs: Vec<MbarrierState>,
     regions: Vec<RegionState>,
+    phase_writes: Vec<PhaseWrite>,
 }
 
 // --- Pure Specification Predicates ---
@@ -240,6 +254,273 @@ fn dup_regions(regions: &Vec<RegionState>) -> (res: Vec<RegionState>)
     out
 }
 
+fn dup_phase_write(pw: &PhaseWrite) -> (res: PhaseWrite) {
+    PhaseWrite {
+        site_id: pw.site_id,
+        region_id: pw.region_id,
+        byte_offset: pw.byte_offset.duplicate(),
+        width_bytes: pw.width_bytes,
+        guards: duplicate_guards(&pw.guards),
+        is_cluster: pw.is_cluster,
+        is_async: pw.is_async,
+    }
+}
+
+fn dup_phase_writes(pws: &Vec<PhaseWrite>) -> (res: Vec<PhaseWrite>) {
+    let mut out: Vec<PhaseWrite> = Vec::new();
+    let mut i: usize = 0;
+    while i < pws.len()
+        invariant
+            0 <= i <= pws@.len(),
+        decreases pws@.len() - i,
+    {
+        out.push(dup_phase_write(&pws[i]));
+        i = i + 1;
+    }
+    out
+}
+
+fn has_phase_write(pws: &Vec<PhaseWrite>, site_id: u32, region_id: u32) -> (res: bool) {
+    let mut i: usize = 0;
+    while i < pws.len()
+        invariant
+            0 <= i <= pws@.len(),
+        decreases pws@.len() - i,
+    {
+        if pws[i].site_id == site_id && pws[i].region_id == region_id {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn push_phase_write_unique(pws: &mut Vec<PhaseWrite>, pw: PhaseWrite) {
+    if !has_phase_write(pws, pw.site_id, pw.region_id) {
+        pws.push(pw);
+    }
+}
+
+fn merge_phase_writes(dst: &mut Vec<PhaseWrite>, src: &Vec<PhaseWrite>) {
+    let mut i: usize = 0;
+    while i < src.len()
+        invariant
+            0 <= i <= src@.len(),
+        decreases src@.len() - i,
+    {
+        push_phase_write_unique(dst, dup_phase_write(&src[i]));
+        i = i + 1;
+    }
+}
+
+fn phase_writes_subset(sub: &Vec<PhaseWrite>, sup: &Vec<PhaseWrite>) -> (res: bool) {
+    let mut i: usize = 0;
+    while i < sub.len()
+        invariant
+            0 <= i <= sub@.len(),
+        decreases sub@.len() - i,
+    {
+        if !has_phase_write(sup, sub[i].site_id, sub[i].region_id) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn clear_sync_phase_writes(pws: &mut Vec<PhaseWrite>) {
+    let mut kept: Vec<PhaseWrite> = Vec::new();
+    let mut i: usize = 0;
+    while i < pws.len()
+        invariant
+            0 <= i <= pws@.len(),
+        decreases pws@.len() - i,
+    {
+        if pws[i].is_async {
+            kept.push(dup_phase_write(&pws[i]));
+        }
+        i = i + 1;
+    }
+    *pws = kept;
+}
+
+fn clear_cluster_barrier_phase_writes(pws: &mut Vec<PhaseWrite>, mbs: &Vec<MbarrierState>) {
+    let mut kept: Vec<PhaseWrite> = Vec::new();
+    let mut i: usize = 0;
+    while i < pws.len()
+        invariant
+            0 <= i <= pws@.len(),
+        decreases pws@.len() - i,
+    {
+        let keep = if !pws[i].is_async {
+            false
+        } else if pws[i].is_cluster {
+            is_region_owned_by_mbs(mbs, pws[i].region_id)
+        } else {
+            true
+        };
+        if keep {
+            kept.push(dup_phase_write(&pws[i]));
+        }
+        i = i + 1;
+    }
+    *pws = kept;
+}
+
+fn is_region_owned_by_mbs(mbs: &Vec<MbarrierState>, region_id: u32) -> (res: bool) {
+    let mut i: usize = 0;
+    while i < mbs.len()
+        invariant
+            0 <= i <= mbs@.len(),
+        decreases mbs@.len() - i,
+    {
+        if vec_u32_has(&mbs[i].owned_regions, region_id) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn clear_cp_async_phase_writes(pws: &mut Vec<PhaseWrite>) {
+    let mut kept: Vec<PhaseWrite> = Vec::new();
+    let mut i: usize = 0;
+    while i < pws.len()
+        invariant
+            0 <= i <= pws@.len(),
+        decreases pws@.len() - i,
+    {
+        if !(pws[i].is_async && !pws[i].is_cluster) {
+            kept.push(dup_phase_write(&pws[i]));
+        }
+        i = i + 1;
+    }
+    *pws = kept;
+}
+
+fn clear_mbarrier_region_phase_writes(pws: &mut Vec<PhaseWrite>, region_id: u32) {
+    let mut kept: Vec<PhaseWrite> = Vec::new();
+    let mut i: usize = 0;
+    while i < pws.len()
+        invariant
+            0 <= i <= pws@.len(),
+        decreases pws@.len() - i,
+    {
+        if !(pws[i].is_cluster && pws[i].region_id == region_id) {
+            kept.push(dup_phase_write(&pws[i]));
+        }
+        i = i + 1;
+    }
+    *pws = kept;
+}
+
+fn emit_pairwise_write_disjoint(
+    cur: &PhaseWrite,
+    existing: &Vec<PhaseWrite>,
+    obligations: &mut Vec<ArithObligation>,
+)
+    ensures
+        old(obligations)@.len() <= final(obligations)@.len(),
+        forall|oi: int|
+            0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
+                obligations,
+            )@[oi],
+{
+    let ghost init_len = obligations@.len();
+    let mut i: usize = 0;
+    while i < existing.len()
+        invariant
+            0 <= i <= existing@.len(),
+            init_len <= obligations@.len(),
+            forall|oi: int|
+                0 <= oi < init_len ==> #[trigger] obligations@[oi] == old(obligations)@[oi],
+        decreases existing@.len() - i,
+    {
+        let pw = &existing[i];
+        if pw.region_id == cur.region_id {
+            obligations.push(
+                ArithObligation::SharedWriteDisjoint {
+                    site_id: cur.site_id,
+                    region_id: cur.region_id,
+                    byte_offset: cur.byte_offset.duplicate(),
+                    width_bytes: cur.width_bytes,
+                    guards: duplicate_guards(&cur.guards),
+                    other_byte_offset: pw.byte_offset.duplicate(),
+                    other_width_bytes: pw.width_bytes,
+                    other_guards: duplicate_guards(&pw.guards),
+                    is_cluster: cur.is_cluster || pw.is_cluster,
+                    require_distinct_threads: !(cur.is_async && pw.is_async),
+                },
+            );
+        }
+        i = i + 1;
+    }
+}
+
+fn emit_cross_branch_write_disjoint(
+    base: &AbstractState,
+    then_st: &AbstractState,
+    else_st: &AbstractState,
+    site_id: u32,
+    obligations: &mut Vec<ArithObligation>,
+)
+    ensures
+        old(obligations)@.len() <= final(obligations)@.len(),
+        forall|oi: int|
+            0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
+                obligations,
+            )@[oi],
+{
+    let ghost init_len = obligations@.len();
+    let mut ti: usize = 0;
+    while ti < then_st.phase_writes.len()
+        invariant
+            0 <= ti <= then_st.phase_writes@.len(),
+            init_len <= obligations@.len(),
+            forall|oi: int|
+                0 <= oi < init_len ==> #[trigger] obligations@[oi] == old(obligations)@[oi],
+        decreases then_st.phase_writes@.len() - ti,
+    {
+        let wt = &then_st.phase_writes[ti];
+        if !has_phase_write(&base.phase_writes, wt.site_id, wt.region_id) {
+            let mut ei: usize = 0;
+            while ei < else_st.phase_writes.len()
+                invariant
+                    0 <= ei <= else_st.phase_writes@.len(),
+                    ti < then_st.phase_writes@.len(),
+                    init_len <= obligations@.len(),
+                    forall|oi: int|
+                        0 <= oi < init_len ==> #[trigger] obligations@[oi] == old(obligations)@[oi],
+                decreases else_st.phase_writes@.len() - ei,
+            {
+                let we = &else_st.phase_writes[ei];
+                if we.region_id == wt.region_id && !has_phase_write(
+                    &base.phase_writes,
+                    we.site_id,
+                    we.region_id,
+                ) {
+                    obligations.push(
+                        ArithObligation::SharedWriteDisjoint {
+                            site_id,
+                            region_id: wt.region_id,
+                            byte_offset: wt.byte_offset.duplicate(),
+                            width_bytes: wt.width_bytes,
+                            guards: duplicate_guards(&wt.guards),
+                            other_byte_offset: we.byte_offset.duplicate(),
+                            other_width_bytes: we.width_bytes,
+                            other_guards: duplicate_guards(&we.guards),
+                            is_cluster: wt.is_cluster || we.is_cluster,
+                            require_distinct_threads: !(wt.is_async && we.is_async),
+                        },
+                    );
+                }
+                ei = ei + 1;
+            }
+        }
+        ti = ti + 1;
+    }
+}
+
 impl AbstractState {
     fn initial() -> (res: Self)
         ensures
@@ -260,6 +541,7 @@ impl AbstractState {
             cp_fifo: Vec::new(),
             mbs: Vec::new(),
             regions: Vec::new(),
+            phase_writes: Vec::new(),
         }
     }
 
@@ -274,6 +556,7 @@ impl AbstractState {
             cp_fifo: dup_cp_fifo(&self.cp_fifo),
             mbs: dup_mbs(&self.mbs),
             regions: dup_regions(&self.regions),
+            phase_writes: dup_phase_writes(&self.phase_writes),
         }
     }
 }
@@ -585,9 +868,24 @@ fn check_shared_write(st: &mut AbstractState, region_id: u32, site_id: u32) -> (
     Ok(())
 }
 
+fn is_cp_fifo_in_flight(st: &AbstractState, region_id: u32) -> (res: bool) {
+    let mut g: usize = 0;
+    while g < st.cp_fifo.len()
+        invariant
+            0 <= g <= st.cp_fifo@.len(),
+        decreases st.cp_fifo@.len() - g,
+    {
+        if vec_u32_has(&st.cp_fifo[g], region_id) {
+            return true;
+        }
+        g = g + 1;
+    }
+    false
+}
+
 /// Checks whether a region can safely accept a new `cp.async` staging write (permits multiple
-/// cooperative `cp.async`s into the same open group, rejects WAR against `phase_read` or an
-/// active `mbarrier` / awaiting-barrier state).
+/// cooperative `cp.async`s into the same open group, rejects committed in-flight `cp_fifo`,
+/// WAR against `phase_read`, WAW against `sync_written`, or active `mbarrier` / awaiting-barrier state).
 fn check_cp_async_target(st: &AbstractState, region_id: u32, site_id: u32) -> (res: Result<
     (),
     Violation,
@@ -595,7 +893,7 @@ fn check_cp_async_target(st: &AbstractState, region_id: u32, site_id: u32) -> (r
     ensures
         res is Ok ==> !spec_is_mb_in_flight(st, region_id),
 {
-    if is_mb_in_flight(st, region_id) {
+    if is_mb_in_flight(st, region_id) || is_cp_fifo_in_flight(st, region_id) {
         return Err(
             Violation {
                 domain: CheckDomain::Sync,
@@ -615,7 +913,7 @@ fn check_cp_async_target(st: &AbstractState, region_id: u32, site_id: u32) -> (r
                 },
             );
         }
-        if cur.phase_read {
+        if cur.phase_read || cur.sync_written {
             return Err(
                 Violation {
                     domain: CheckDomain::Sync,
@@ -806,6 +1104,9 @@ fn join_states(a: &AbstractState, b: &AbstractState) -> (res: AbstractState)
         m = m + 1;
     }
 
+    let mut phase_writes = dup_phase_writes(&a.phase_writes);
+    merge_phase_writes(&mut phase_writes, &b.phase_writes);
+
     AbstractState {
         pdl_waited: a.pdl_waited && b.pdl_waited,
         terminated: a.terminated && b.terminated,
@@ -816,6 +1117,7 @@ fn join_states(a: &AbstractState, b: &AbstractState) -> (res: AbstractState)
         cp_fifo,
         mbs,
         regions,
+        phase_writes,
     }
 }
 
@@ -906,6 +1208,9 @@ fn state_leq(after: &AbstractState, inv: &AbstractState) -> (res: bool) {
             },
         }
         m = m + 1;
+    }
+    if !phase_writes_subset(&after.phase_writes, &inv.phase_writes) {
+        return false;
     }
     true
 }
@@ -1062,7 +1367,7 @@ spec fn inst_emits_exact_payloads(
         },
         CoreInst::SharedStore { region_id, byte_offset, width_bytes }
         | CoreInst::ClusterStoreAsync { region_id, byte_offset, width_bytes, .. } => {
-            new_obs.len() == n + 2 && match (new_obs[n], new_obs[n + 1]) {
+            new_obs.len() >= n + 2 && match (new_obs[n], new_obs[n + 1]) {
                 (
                     ArithObligation::SharedInBounds {
                         site_id: s1,
@@ -1078,11 +1383,16 @@ spec fn inst_emits_exact_payloads(
                         byte_offset: o2,
                         width_bytes: w2,
                         guards: g2,
+                        other_byte_offset: oo2,
+                        other_width_bytes: ow2,
+                        other_guards: og2,
+                        ..
                     },
                 ) => s1 == site_id && r1 == *region_id && linear_expr_eq(o1, *byte_offset) && w1
                     == *width_bytes && lim == launch.max_smem_limit && guards_eq(g1@, guards) && s2
                     == site_id && r2 == *region_id && linear_expr_eq(o2, *byte_offset) && w2
-                    == *width_bytes && guards_eq(g2@, guards),
+                    == *width_bytes && guards_eq(g2@, guards) && linear_expr_eq(oo2, *byte_offset)
+                    && ow2 == *width_bytes && guards_eq(og2@, guards),
                 _ => false,
             }
         },
@@ -1103,7 +1413,7 @@ spec fn inst_emits_exact_payloads(
                     } else {
                         n + 1
                     };
-                    new_obs.len() == s_idx + 2 && match new_obs[n] {
+                    new_obs.len() >= s_idx + 2 && match new_obs[n] {
                         ArithObligation::GlobalInBounds2D {
                             site_id: s,
                             buf_id: b,
@@ -1138,6 +1448,10 @@ spec fn inst_emits_exact_payloads(
                                 byte_offset: o2,
                                 width_bytes: w2,
                                 guards: g2,
+                                other_byte_offset: oo2,
+                                other_width_bytes: ow2,
+                                other_guards: og2,
+                                ..
                             },
                         ) => s1 == site_id && r1 == *dst_region_id && linear_expr_eq(
                             o1,
@@ -1148,7 +1462,10 @@ spec fn inst_emits_exact_payloads(
                         ) && s2 == site_id && r2 == *dst_region_id && linear_expr_eq(
                             o2,
                             *dst_byte_offset,
-                        ) && w2 == *dst_width_bytes && guards_eq(g2@, guards),
+                        ) && w2 == *dst_width_bytes && guards_eq(g2@, guards) && linear_expr_eq(
+                            oo2,
+                            *dst_byte_offset,
+                        ) && ow2 == *dst_width_bytes && guards_eq(og2@, guards),
                         _ => false,
                     }
                 }
@@ -1389,8 +1706,24 @@ fn check_inst(
                     byte_offset: byte_offset.duplicate(),
                     width_bytes: *width_bytes,
                     guards: duplicate_guards(guards),
+                    other_byte_offset: byte_offset.duplicate(),
+                    other_width_bytes: *width_bytes,
+                    other_guards: duplicate_guards(guards),
+                    is_cluster: false,
+                    require_distinct_threads: true,
                 },
             );
+            let cur_pw = PhaseWrite {
+                site_id,
+                region_id: *region_id,
+                byte_offset: byte_offset.duplicate(),
+                width_bytes: *width_bytes,
+                guards: duplicate_guards(guards),
+                is_cluster: false,
+                is_async: false,
+            };
+            emit_pairwise_write_disjoint(&cur_pw, &st.phase_writes, obligations);
+            push_phase_write_unique(&mut st.phase_writes, cur_pw);
         },
         CoreInst::ClusterStoreAsync { region_id, mb_id, byte_offset, width_bytes } => {
             if st.in_divergent_if && !st.in_elect_one {
@@ -1463,8 +1796,24 @@ fn check_inst(
                     byte_offset: byte_offset.duplicate(),
                     width_bytes: *width_bytes,
                     guards: duplicate_guards(guards),
+                    other_byte_offset: byte_offset.duplicate(),
+                    other_width_bytes: *width_bytes,
+                    other_guards: duplicate_guards(guards),
+                    is_cluster: true,
+                    require_distinct_threads: true,
                 },
             );
+            let cur_pw = PhaseWrite {
+                site_id,
+                region_id: *region_id,
+                byte_offset: byte_offset.duplicate(),
+                width_bytes: *width_bytes,
+                guards: duplicate_guards(guards),
+                is_cluster: true,
+                is_async: true,
+            };
+            emit_pairwise_write_disjoint(&cur_pw, &st.phase_writes, obligations);
+            push_phase_write_unique(&mut st.phase_writes, cur_pw);
         },
         CoreInst::CpAsync {
             buf_id,
@@ -1541,8 +1890,24 @@ fn check_inst(
                     byte_offset: dst_byte_offset.duplicate(),
                     width_bytes: *dst_width_bytes,
                     guards: duplicate_guards(guards),
+                    other_byte_offset: dst_byte_offset.duplicate(),
+                    other_width_bytes: *dst_width_bytes,
+                    other_guards: duplicate_guards(guards),
+                    is_cluster: false,
+                    require_distinct_threads: true,
                 },
             );
+            let cur_pw = PhaseWrite {
+                site_id,
+                region_id: *dst_region_id,
+                byte_offset: dst_byte_offset.duplicate(),
+                width_bytes: *dst_width_bytes,
+                guards: duplicate_guards(guards),
+                is_cluster: false,
+                is_async: true,
+            };
+            emit_pairwise_write_disjoint(&cur_pw, &st.phase_writes, obligations);
+            push_phase_write_unique(&mut st.phase_writes, cur_pw);
         },
         CoreInst::CpAsyncCommit => {
             if !st.open_cp.is_empty() {
@@ -1550,6 +1915,7 @@ fn check_inst(
                 st.open_cp.clear();
                 st.cp_fifo.push(grp);
             }
+            clear_cp_async_phase_writes(&mut st.phase_writes);
         },
         CoreInst::CpAsyncWaitGroup { max_pending } => {
             let keep = *max_pending as usize;
@@ -1602,7 +1968,7 @@ fn check_inst(
                 }
             }
         },
-        CoreInst::BarSync | CoreInst::ClusterBarrierWait => {
+        CoreInst::BarSync => {
             if !st.in_uniform_ctx {
                 return Err(
                     Violation {
@@ -1612,10 +1978,24 @@ fn check_inst(
                     },
                 );
             }
-            // Retires `WaitCompletedNeedsBarrier` and phase flags while preserving in-flight
+            // Retires `WaitCompletedNeedsBarrier` and sync phase flags while preserving in-flight
             // `cp_fifo` and `mbarrier` regions untouched.
 
             clear_all_barrier_regions(&mut st.regions);
+            clear_sync_phase_writes(&mut st.phase_writes);
+        },
+        CoreInst::ClusterBarrierWait => {
+            if !st.in_uniform_ctx {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Sync,
+                        kind: ViolationKind::BarrierDivergence,
+                        site_id,
+                    },
+                );
+            }
+            clear_all_barrier_regions(&mut st.regions);
+            clear_cluster_barrier_phase_writes(&mut st.phase_writes, &st.mbs);
         },
         CoreInst::ClusterBarrierArrive => {
             if !st.in_uniform_ctx {
@@ -1795,6 +2175,7 @@ fn check_inst(
             {
                 let rid = retired_regions[ri];
                 if !is_mb_in_flight(st, rid) {
+                    clear_mbarrier_region_phase_writes(&mut st.phase_writes, rid);
                     if st.in_uniform_ctx {
                         clean_region(&mut st.regions, rid);
                     } else {
@@ -1956,6 +2337,7 @@ fn check_stmt(
                 cp_fifo: Vec::new(),
                 mbs: dup_mbs(&st.mbs),
                 regions: dup_regions(&st.regions),
+                phase_writes: dup_phase_writes(&st.phase_writes),
             };
             check_block(body, launch, &mut inner_guards, &mut inner_st, obligations, fuel - 1)?;
             if !inner_st.open_cp.is_empty() || !inner_st.cp_fifo.is_empty() {
@@ -1967,10 +2349,11 @@ fn check_stmt(
                     },
                 );
             }
-            // Merge ONLY CTA-shared `mbs` and `regions`; per-thread `pdl_waited`/`cp_fifo` do not leak.
+            // Merge ONLY CTA-shared `mbs`, `regions`, and `phase_writes`; per-thread `pdl_waited`/`cp_fifo` do not leak.
 
             st.mbs = inner_st.mbs;
             st.regions = inner_st.regions;
+            merge_phase_writes(&mut st.phase_writes, &inner_st.phase_writes);
             Ok(())
         },
         CoreStmt::If { site_id, cond, then_body, else_body } => {
@@ -2009,6 +2392,13 @@ fn check_stmt(
 
             if !cond_uniform {
                 check_cross_branch_regions(&base_st, &then_st, &else_st, *site_id)?;
+                emit_cross_branch_write_disjoint(
+                    &base_st,
+                    &then_st,
+                    &else_st,
+                    *site_id,
+                    obligations,
+                );
             }
             if then_st.terminated && else_st.terminated {
                 st.terminated = true;
@@ -2531,6 +2921,116 @@ mod tests {
                 .unwrap_err()
                 .kind,
             ViolationKind::InvalidMmaAccumulatorDtype
+        );
+    }
+
+    #[test]
+    fn pairwise_same_phase_and_cross_branch_waw_and_committed_cp_async_overwrite_checked() {
+        let launch = sample_launch(false, 1);
+
+        // 1. Two distinct SharedStores in the same phase emit self + pairwise SharedWriteDisjoint.
+        let two_stores = CoreProgram {
+            body: vec![
+                CoreStmt::Inst {
+                    site_id: 10,
+                    inst: CoreInst::SharedStore {
+                        region_id: 0,
+                        byte_offset: LinearExpr::single_var(0, VarScope::ThreadLocal),
+                        width_bytes: 4,
+                    },
+                },
+                CoreStmt::Inst {
+                    site_id: 11,
+                    inst: CoreInst::SharedStore {
+                        region_id: 0,
+                        byte_offset: LinearExpr::constant(4),
+                        width_bytes: 4,
+                    },
+                },
+            ],
+        };
+        let obs = emit_verified_obligations(&two_stores, &launch).expect("emits pairwise VC");
+        let disjoint_obs: Vec<&ArithObligation> = obs
+            .iter()
+            .filter(|o| matches!(o, ArithObligation::SharedWriteDisjoint { .. }))
+            .collect();
+        // 1 self for site 10 + 1 self for site 11 + 1 pairwise (site 11 vs site 10) = 3.
+        assert_eq!(disjoint_obs.len(), 3);
+
+        // 2. Divergent If cross-branch WAW emits pairwise SharedWriteDisjoint.
+        let div_waw = CoreProgram {
+            body: vec![CoreStmt::If {
+                site_id: 20,
+                cond: BranchCond::Linear(LinearCmp {
+                    lhs: LinearExpr::single_var(0, VarScope::ThreadLocal),
+                    op: CmpOp::Lt,
+                    rhs: LinearExpr::constant(16),
+                }),
+                then_body: vec![CoreStmt::Inst {
+                    site_id: 21,
+                    inst: CoreInst::SharedStore {
+                        region_id: 0,
+                        byte_offset: LinearExpr::constant(0),
+                        width_bytes: 4,
+                    },
+                }],
+                else_body: vec![CoreStmt::Inst {
+                    site_id: 22,
+                    inst: CoreInst::SharedStore {
+                        region_id: 0,
+                        byte_offset: LinearExpr::constant(0),
+                        width_bytes: 4,
+                    },
+                }],
+            }],
+        };
+        let obs_waw = emit_verified_obligations(&div_waw, &launch).expect("emits cross-branch VC");
+        let cross_waw = obs_waw
+            .iter()
+            .filter(|o| matches!(o, ArithObligation::SharedWriteDisjoint { site_id: 20, .. }))
+            .count();
+        assert_eq!(cross_waw, 1);
+
+        // 3. Issuing a second cp.async into a region already committed in cp_fifo MUST fail.
+        let cp_overwrite = CoreProgram {
+            body: vec![
+                CoreStmt::Inst {
+                    site_id: 30,
+                    inst: CoreInst::CpAsync {
+                        buf_id: 0,
+                        src_row: LinearExpr::constant(0),
+                        src_col: LinearExpr::constant(0),
+                        width_elems: 4,
+                        addr_width: AddrWidth::U64Offset,
+                        dst_region_id: 0,
+                        dst_byte_offset: LinearExpr::constant(0),
+                        dst_width_bytes: 16,
+                    },
+                },
+                CoreStmt::Inst {
+                    site_id: 31,
+                    inst: CoreInst::CpAsyncCommit,
+                },
+                CoreStmt::Inst {
+                    site_id: 32,
+                    inst: CoreInst::CpAsync {
+                        buf_id: 0,
+                        src_row: LinearExpr::constant(1),
+                        src_col: LinearExpr::constant(0),
+                        width_elems: 4,
+                        addr_width: AddrWidth::U64Offset,
+                        dst_region_id: 0,
+                        dst_byte_offset: LinearExpr::constant(0),
+                        dst_width_bytes: 16,
+                    },
+                },
+            ],
+        };
+        assert_eq!(
+            emit_verified_obligations(&cp_overwrite, &launch)
+                .unwrap_err()
+                .kind,
+            ViolationKind::SharedMemoryInFlightAccess
         );
     }
 }

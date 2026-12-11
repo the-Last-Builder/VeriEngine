@@ -1,0 +1,32 @@
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry k(.param .u64 a, .param .u64 b, .param .u64 c)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<6>;
+    .reg .f32 %f<8>;
+    ld.param.u64 %rd0, [a];
+    ld.param.u64 %rd1, [b];
+    ld.param.u64 %rd2, [c];
+    ld.global.u32 %r0, [%rd0];
+    ld.global.u32 %r4, [%rd1];
+    mov.b32 %r1, %r0;
+    mov.b32 %r2, %r0;
+    mov.b32 %r3, %r0;
+    mov.b32 %r5, %r4;
+    mov.f32 %f0, 0f00000000;
+    mov.f32 %f1, 0f00000000;
+    mov.f32 %f2, 0f00000000;
+    mov.f32 %f3, 0f00000000;
+    mov.u32 %r6, %laneid;
+    setp.lt.u32 %p0, %r6, 16;
+    @%p0 mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32
+        {%f4, %f5, %f6, %f7},
+        {%r0, %r1, %r2, %r3},
+        {%r4, %r5},
+        {%f0, %f1, %f2, %f3};
+    st.global.f32 [%rd2], %f4;
+    ret;
+}

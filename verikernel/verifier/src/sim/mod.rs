@@ -3,4 +3,4 @@
 pub mod exec;
 pub mod numerics;
 
-pub use exec::{simulate_grid, SimConfig, SimError, SimOutput};
+pub use exec::{SimConfig, SimError, SimOutput, simulate_grid};

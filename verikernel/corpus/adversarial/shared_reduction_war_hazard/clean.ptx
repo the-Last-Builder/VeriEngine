@@ -1,0 +1,100 @@
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry k(.param .u64 x, .param .u64 y, .param .u32 n_rows)
+{
+    .reg .pred %p<8>;
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<8>;
+    .reg .f32 %f<4>;
+    .shared .align 16 .b32 buf[32];
+    ld.param.u64 %rd0, [x];
+    ld.param.u64 %rd1, [y];
+    ld.param.u32 %r0, [n_rows];
+    mov.u32 %r1, %ctaid.x;
+    setp.ge.u32 %p0, %r1, %r0;
+    @%p0 bra L_DONE;
+    mov.u32 %r2, %tid.x;
+    mul.wide.u32 %rd5, %r1, 128;
+    mad.wide.u32 %rd2, %r2, 4, %rd5;
+    add.u64 %rd3, %rd0, %rd2;
+    ld.global.f32 %f0, [%rd3];
+    mov.u32 %r3, buf;
+    mul.lo.u32 %r4, %r2, 4;
+    add.u32 %r5, %r3, %r4;
+    st.shared.f32 [%r5], %f0;
+    bar.sync 0;
+    // Stride 16 (read -> WAR bar.sync -> write -> RAW bar.sync)
+    mov.f32 %f1, 0f00000000;
+    setp.lt.u32 %p1, %r2, 16;
+    @!%p1 bra L_R16;
+    add.u32 %r6, %r5, 64;
+    ld.shared.f32 %f1, [%r6];
+L_R16:
+    bar.sync 0;
+    @!%p1 bra L_W16;
+    add.f32 %f0, %f0, %f1;
+    st.shared.f32 [%r5], %f0;
+L_W16:
+    bar.sync 0;
+    // Stride 8
+    mov.f32 %f1, 0f00000000;
+    setp.lt.u32 %p2, %r2, 8;
+    @!%p2 bra L_R8;
+    add.u32 %r6, %r5, 32;
+    ld.shared.f32 %f1, [%r6];
+L_R8:
+    bar.sync 0;
+    @!%p2 bra L_W8;
+    add.f32 %f0, %f0, %f1;
+    st.shared.f32 [%r5], %f0;
+L_W8:
+    bar.sync 0;
+    // Stride 4
+    mov.f32 %f1, 0f00000000;
+    setp.lt.u32 %p3, %r2, 4;
+    @!%p3 bra L_R4;
+    add.u32 %r6, %r5, 16;
+    ld.shared.f32 %f1, [%r6];
+L_R4:
+    bar.sync 0;
+    @!%p3 bra L_W4;
+    add.f32 %f0, %f0, %f1;
+    st.shared.f32 [%r5], %f0;
+L_W4:
+    bar.sync 0;
+    // Stride 2
+    mov.f32 %f1, 0f00000000;
+    setp.lt.u32 %p4, %r2, 2;
+    @!%p4 bra L_R2;
+    add.u32 %r6, %r5, 8;
+    ld.shared.f32 %f1, [%r6];
+L_R2:
+    bar.sync 0;
+    @!%p4 bra L_W2;
+    add.f32 %f0, %f0, %f1;
+    st.shared.f32 [%r5], %f0;
+L_W2:
+    bar.sync 0;
+    // Stride 1
+    mov.f32 %f1, 0f00000000;
+    setp.lt.u32 %p5, %r2, 1;
+    @!%p5 bra L_R1;
+    add.u32 %r6, %r5, 4;
+    ld.shared.f32 %f1, [%r6];
+L_R1:
+    bar.sync 0;
+    @!%p5 bra L_W1;
+    add.f32 %f0, %f0, %f1;
+    st.shared.f32 [%r5], %f0;
+L_W1:
+    bar.sync 0;
+    setp.ne.u32 %p6, %r2, 0;
+    @%p6 bra L_DONE;
+    ld.shared.f32 %f2, [buf];
+    mul.wide.u32 %rd6, %r1, 4;
+    add.u64 %rd4, %rd1, %rd6;
+    st.global.f32 [%rd4], %f2;
+L_DONE:
+    ret;
+}

@@ -44,7 +44,11 @@ pub fn f16_to_f32(bits: u16) -> f32 {
         return f32::from_bits(sign | f32_exp | (m << 13));
     }
     if exp == 0x1f {
-        let f32_frac = if frac == 0 { 0 } else { (frac << 13) | 0x0040_0000 };
+        let f32_frac = if frac == 0 {
+            0
+        } else {
+            (frac << 13) | 0x0040_0000
+        };
         return f32::from_bits(sign | 0x7f80_0000 | f32_frac);
     }
     let f32_exp = (exp + 112) << 23;

@@ -509,6 +509,11 @@ pub enum ArithObligation {
         byte_offset: LinearExpr,
         width_bytes: u32,
         guards: Vec<LinearCmp>,
+        other_byte_offset: LinearExpr,
+        other_width_bytes: u32,
+        other_guards: Vec<LinearCmp>,
+        is_cluster: bool,
+        require_distinct_threads: bool,
     },
     ElectOneUnique { site_id: u32, guard: LinearCmp, guards: Vec<LinearCmp> },
     MmaScaleMapping {

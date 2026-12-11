@@ -103,7 +103,7 @@ impl fmt::Display for Operand {
                 } else {
                     write!(f, "[{base} - {}]", offset.unsigned_abs())
                 }
-            },
+            }
             Self::Tuple(items) => {
                 write!(f, "{{")?;
                 for (i, item) in items.iter().enumerate() {
@@ -113,7 +113,7 @@ impl fmt::Display for Operand {
                     write!(f, "{item}")?;
                 }
                 write!(f, "}}")
-            },
+            }
             Self::DualReg(a, b) => write!(f, "{a}|{b}"),
             Self::Discard => write!(f, "_"),
         }
@@ -241,7 +241,10 @@ fn format_smem(sm: &PtxSmemDecl) -> String {
         Some(n) => format!("[{n}]"),
         None => "[]".to_string(),
     };
-    format!("{ext}.shared .align {} .{} {}{cnt};", sm.align, sm.elem_type, sm.name)
+    format!(
+        "{ext}.shared .align {} .{} {}{cnt};",
+        sm.align, sm.elem_type, sm.name
+    )
 }
 
 /// Shared PTX storage-type byte width decoder (single source of truth for lifter and simulator).
@@ -305,7 +308,10 @@ impl MmaDescriptor {
     /// Fails closed (`Err`) on unknown MMA shapes, layouts, or missing positional dtypes.
     pub fn parse(inst: &PtxInst) -> Result<Self, String> {
         if inst.opcode != "mma" || !inst.has_modifier("sync") || !inst.has_modifier("aligned") {
-            return Err(format!("non-canonical MMA mnemonic `{}`", inst.full_mnemonic()));
+            return Err(format!(
+                "non-canonical MMA mnemonic `{}`",
+                inst.full_mnemonic()
+            ));
         }
         // Locate `.row` followed immediately by `.col` to extract positional `<D>.<A>.<B>.<C>`.
         let layout_idx = inst
@@ -328,14 +334,14 @@ impl MmaDescriptor {
                 inst.full_mnemonic()
             ));
         };
-        let d_dtype = parse_mma_dtype(d_s)
-            .ok_or_else(|| format!("unsupported MMA D dtype `{d_s}`"))?;
-        let a_dtype = parse_mma_dtype(a_s)
-            .ok_or_else(|| format!("unsupported MMA A dtype `{a_s}`"))?;
-        let b_dtype = parse_mma_dtype(b_s)
-            .ok_or_else(|| format!("unsupported MMA B dtype `{b_s}`"))?;
-        let c_dtype = parse_mma_dtype(c_s)
-            .ok_or_else(|| format!("unsupported MMA C dtype `{c_s}`"))?;
+        let d_dtype =
+            parse_mma_dtype(d_s).ok_or_else(|| format!("unsupported MMA D dtype `{d_s}`"))?;
+        let a_dtype =
+            parse_mma_dtype(a_s).ok_or_else(|| format!("unsupported MMA A dtype `{a_s}`"))?;
+        let b_dtype =
+            parse_mma_dtype(b_s).ok_or_else(|| format!("unsupported MMA B dtype `{b_s}`"))?;
+        let c_dtype =
+            parse_mma_dtype(c_s).ok_or_else(|| format!("unsupported MMA C dtype `{c_s}`"))?;
 
         let kind = if inst.has_modifier("m16n8k64")
             && inst.has_modifier("kind::mxf4nvf4")
@@ -374,6 +380,12 @@ impl MmaDescriptor {
             ));
         };
 
-        Ok(Self { kind, d_dtype, a_dtype, b_dtype, c_dtype })
+        Ok(Self {
+            kind,
+            d_dtype,
+            a_dtype,
+            b_dtype,
+            c_dtype,
+        })
     }
 }

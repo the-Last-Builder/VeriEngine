@@ -5,11 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use verikernel::ptx::{lower_entry_to_core, parse_ptx};
 use verikernel::sim::exec::SimErrorKind;
 use verikernel::sim::numerics::{bf16_to_f32, f32_to_bf16_rn, ue8m0_to_f32};
-use verikernel::sim::{simulate_grid, SimConfig};
+use verikernel::sim::{SimConfig, simulate_grid};
 use verikernel::spec::{
-    eval_op_spec, BlockQuantFormat, BufferAccess, ConcreteInputs, DimBound, LaunchBinding,
-    NumericsMode, NumericsPolicy, OpSpec, ParamSpec, PointwiseOp, ReduceKind, SpecDType,
-    TensorNode,
+    BlockQuantFormat, BufferAccess, ConcreteInputs, DimBound, LaunchBinding, NumericsMode,
+    NumericsPolicy, OpSpec, ParamSpec, PointwiseOp, ReduceKind, SpecDType, TensorNode,
+    eval_op_spec,
 };
 use verikernel_core::checker::emit_verified_obligations;
 use verikernel_core::ir::{ArithObligation, CheckDomain, ViolationKind};
@@ -36,7 +36,12 @@ fn vec_add_spec() -> OpSpec {
     let mut dims = BTreeMap::new();
     dims.insert(
         "rows".to_string(),
-        DimBound { min: Some(1), max: Some(4096), eq: None, multiple_of: None },
+        DimBound {
+            min: Some(1),
+            max: Some(4096),
+            eq: None,
+            multiple_of: None,
+        },
     );
     OpSpec {
         op_name: "vec_add".to_string(),
@@ -116,7 +121,10 @@ fn ptx_parse_format_roundtrip_dual_reg_and_collect_all_errors() {
     // Malformed PTX collects multiple errors and rejects bogus memory offsets fail-closed.
     let bad_ptx = ".version 8.7\n.target sm_120a\n.address_size 64\n.visible .entry b() { ld.global.f32 %f0, [%rd0 + bogus]; }";
     let errs = parse_ptx(bad_ptx).expect_err("malformed memory offset must fail");
-    assert!(errs.iter().any(|e| e.message.contains("invalid integer memory offset")));
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("invalid integer memory offset"))
+    );
 }
 
 #[test]
@@ -159,11 +167,15 @@ L_DONE:
     let obs = emit_verified_obligations(&lowered.core_prog, &lowered.launch_contract)
         .expect("core check");
     assert_eq!(
-        obs.iter().filter(|o| matches!(o, ArithObligation::GlobalInBounds2D { .. })).count(),
+        obs.iter()
+            .filter(|o| matches!(o, ArithObligation::GlobalInBounds2D { .. }))
+            .count(),
         2
     );
     assert_eq!(
-        obs.iter().filter(|o| matches!(o, ArithObligation::U32OffsetNoOverflow { .. })).count(),
+        obs.iter()
+            .filter(|o| matches!(o, ArithObligation::U32OffsetNoOverflow { .. }))
+            .count(),
         0
     );
 
@@ -204,7 +216,10 @@ L_DONE:
     let obs32 = emit_verified_obligations(&lowered32.core_prog, &lowered32.launch_contract)
         .expect("core check");
     assert_eq!(
-        obs32.iter().filter(|o| matches!(o, ArithObligation::U32OffsetNoOverflow { .. })).count(),
+        obs32
+            .iter()
+            .filter(|o| matches!(o, ArithObligation::U32OffsetNoOverflow { .. }))
+            .count(),
         1,
         "32-bit mul.lo/add.u32 offset must emit U32OffsetNoOverflow"
     );
@@ -254,12 +269,24 @@ fn frontend_tcb_fail_closed_regressions() {
 
     // 1. Unknown/unallowed opcodes (`atom`, `wgmma`, `stmatrix`) MUST fail closed at lowering.
     for (name, body) in [
-        ("atom_global", "ld.param.u64 %rd0, [y]; atom.global.add.u32 %r0, [%rd0], 1; ret;"),
+        (
+            "atom_global",
+            "ld.param.u64 %rd0, [y]; atom.global.add.u32 %r0, [%rd0], 1; ret;",
+        ),
         ("wgmma_hopper", "wgmma.fence.sync.aligned; ret;"),
-        ("bare_try_wait", ".shared .align 16 .b64 mb[1]; mbarrier.try_wait.parity.shared::cta.b64 %p0, [mb], 0; ret;"),
+        (
+            "bare_try_wait",
+            ".shared .align 16 .b64 mb[1]; mbarrier.try_wait.parity.shared::cta.b64 %p0, [mb], 0; ret;",
+        ),
         ("bar_arrive", "bar.arrive 0, 32; ret;"),
-        ("non_spin_do_while", "mov.u32 %r0, 0; L_DO: add.u32 %r0, %r0, 1; setp.lt.u32 %p0, %r0, 4; @%p0 bra L_DO; ret;"),
-        ("createpolicy_pre134", "createpolicy.fractional.L2::evict_first.b64 %rd0, 0f3f800000; ret;"),
+        (
+            "non_spin_do_while",
+            "mov.u32 %r0, 0; L_DO: add.u32 %r0, %r0, 1; setp.lt.u32 %p0, %r0, 4; @%p0 bra L_DO; ret;",
+        ),
+        (
+            "createpolicy_pre134",
+            "createpolicy.fractional.L2::evict_first.b64 %rd0, 0f3f800000; ret;",
+        ),
     ] {
         let ptx = format!(
             ".version 8.7\n.target sm_120a\n.address_size 64\n.visible .entry {name}(.param .u64 x, .param .u64 y, .param .u32 n_rows) {{\n.reg .pred %p<2>;\n.reg .b32 %r<4>;\n.reg .b64 %rd<4>;\n{body}\n}}"
@@ -394,7 +421,11 @@ L_AFTER:
     let lowered_e = lower_entry_to_core(&me, &spec, &le).expect("lower");
     let obs_e = emit_verified_obligations(&lowered_e.core_prog, &lowered_e.launch_contract)
         .expect("warpid==0 && elect.sync must fold into ElectOne");
-    assert!(obs_e.iter().any(|o| matches!(o, ArithObligation::ElectOneUnique { .. })));
+    assert!(
+        obs_e
+            .iter()
+            .any(|o| matches!(o, ArithObligation::ElectOneUnique { .. }))
+    );
 
     // 6. Irreducible CFG rejected fail-closed.
     let ptx_irred = r#"
@@ -420,7 +451,11 @@ L_EXIT:
     let mi = parse_ptx(ptx_irred).expect("parse");
     let li = simple_launch("k_irred", "sm_120a", 32);
     let err_i = lower_entry_to_core(&mi, &spec, &li).expect_err("irreducible CFG must fail");
-    assert!(err_i.message.contains("irreducible"), "got: {}", err_i.message);
+    assert!(
+        err_i.message.contains("irreducible"),
+        "got: {}",
+        err_i.message
+    );
 
     // 7. Forbidden tcgen05 rejected by core.
     let ptx_tcgen = r#"
@@ -447,9 +482,27 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
     // 1. Dequant -> Contract (orthogonal composition, zero duplication!) with ue8m0 == 0 -> 2^-127.
     assert_eq!(ue8m0_to_f32(0).to_bits(), 0x0040_0000);
     let mut mx_dims = BTreeMap::new();
-    mx_dims.insert("M".to_string(), DimBound { eq: Some(1), ..Default::default() });
-    mx_dims.insert("N".to_string(), DimBound { eq: Some(1), ..Default::default() });
-    mx_dims.insert("K".to_string(), DimBound { eq: Some(32), ..Default::default() });
+    mx_dims.insert(
+        "M".to_string(),
+        DimBound {
+            eq: Some(1),
+            ..Default::default()
+        },
+    );
+    mx_dims.insert(
+        "N".to_string(),
+        DimBound {
+            eq: Some(1),
+            ..Default::default()
+        },
+    );
+    mx_dims.insert(
+        "K".to_string(),
+        DimBound {
+            eq: Some(32),
+            ..Default::default()
+        },
+    );
     let mx_spec = OpSpec {
         op_name: "mxfp8_dot".to_string(),
         dims: mx_dims,
@@ -532,9 +585,27 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
 
     // 2. Decode Attention (`q_len = 1, kv_len = 3`) attends over all 3 KV positions!
     let mut dec_dims = BTreeMap::new();
-    dec_dims.insert("Q".to_string(), DimBound { eq: Some(1), ..Default::default() });
-    dec_dims.insert("KV".to_string(), DimBound { eq: Some(3), ..Default::default() });
-    dec_dims.insert("D".to_string(), DimBound { eq: Some(2), ..Default::default() });
+    dec_dims.insert(
+        "Q".to_string(),
+        DimBound {
+            eq: Some(1),
+            ..Default::default()
+        },
+    );
+    dec_dims.insert(
+        "KV".to_string(),
+        DimBound {
+            eq: Some(3),
+            ..Default::default()
+        },
+    );
+    dec_dims.insert(
+        "D".to_string(),
+        DimBound {
+            eq: Some(2),
+            ..Default::default()
+        },
+    );
     let dec_spec = OpSpec {
         op_name: "decode_attn".to_string(),
         dims: dec_dims,
@@ -594,11 +665,17 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
     );
     dec_inp.raw_buffers.insert(
         "k".to_string(),
-        [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect(),
+        [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect(),
     );
     dec_inp.raw_buffers.insert(
         "v".to_string(),
-        [3.0f32, 6.0, 9.0, 12.0, 15.0, 18.0].iter().flat_map(|v| v.to_le_bytes()).collect(),
+        [3.0f32, 6.0, 9.0, 12.0, 15.0, 18.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect(),
     );
     let dec_out = eval_op_spec(&dec_spec, &dec_inp).expect("eval decode attention");
     // Uniform weights (1/3 each) over [3, 9, 15] = 9.0 and [6, 12, 18] = 12.0!
@@ -607,9 +684,27 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
 
     // 3. CausalConv1d pure weights (zero hardcoded `+1.0`) and `null_slot_id == 0` untouched.
     let mut cc_dims = BTreeMap::new();
-    cc_dims.insert("T".to_string(), DimBound { eq: Some(2), ..Default::default() });
-    cc_dims.insert("S".to_string(), DimBound { eq: Some(2), ..Default::default() });
-    cc_dims.insert("H".to_string(), DimBound { eq: Some(2), ..Default::default() });
+    cc_dims.insert(
+        "T".to_string(),
+        DimBound {
+            eq: Some(2),
+            ..Default::default()
+        },
+    );
+    cc_dims.insert(
+        "S".to_string(),
+        DimBound {
+            eq: Some(2),
+            ..Default::default()
+        },
+    );
+    cc_dims.insert(
+        "H".to_string(),
+        DimBound {
+            eq: Some(2),
+            ..Default::default()
+        },
+    );
     let cc_spec = OpSpec {
         op_name: "causal_conv1d".to_string(),
         dims: cc_dims,
@@ -680,15 +775,24 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
     cc_inp.dims.insert("H".to_string(), 2);
     cc_inp.raw_buffers.insert(
         "x".to_string(),
-        [10.0f32, 20.0, 3.0, 4.0].iter().flat_map(|v| v.to_le_bytes()).collect(),
+        [10.0f32, 20.0, 3.0, 4.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect(),
     );
     cc_inp.raw_buffers.insert(
         "w".to_string(),
-        [1.0f32, 2.0, 1.0, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect(),
+        [1.0f32, 2.0, 1.0, 2.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect(),
     );
     cc_inp.raw_buffers.insert(
         "state".to_string(),
-        [99.0f32, 99.0, 5.0, 6.0].iter().flat_map(|v| v.to_le_bytes()).collect(),
+        [99.0f32, 99.0, 5.0, 6.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect(),
     );
     cc_inp.raw_buffers.insert(
         "slot_ids".to_string(),
@@ -821,7 +925,11 @@ L_END:
 }
 "#;
     let mc = parse_ptx(ptx_cluster).expect("parse cluster");
-    let mut ccfg = SimConfig { grid: [2, 1, 1], cluster_ctas: 2, ..Default::default() };
+    let mut ccfg = SimConfig {
+        grid: [2, 1, 1],
+        cluster_ctas: 2,
+        ..Default::default()
+    };
     ccfg.buffers.insert("out".to_string(), vec![0u8; 4]);
     let cres = simulate_grid(&mc, "k_cluster", &ccfg).expect("sim cluster");
     let got = f32::from_le_bytes([

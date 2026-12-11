@@ -4,7 +4,7 @@
 use serde::Deserialize;
 use std::path::PathBuf;
 use verikernel::ptx::parse_ptx;
-use verikernel::sim::{simulate_grid, SimConfig};
+use verikernel::sim::{SimConfig, simulate_grid};
 
 #[derive(Debug, Deserialize)]
 struct SiliconReport {
@@ -24,8 +24,8 @@ struct SiliconCase {
 
 #[test]
 fn simulator_matches_real_sm120_silicon_bit_for_bit() {
-    let json_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/data/sm120_silicon_vectors.json");
+    let json_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/sm120_silicon_vectors.json");
     let raw = std::fs::read_to_string(&json_path)
         .expect("missing golden sm_120 silicon calibration vectors JSON");
     let report: SiliconReport =
@@ -38,7 +38,11 @@ fn simulator_matches_real_sm120_silicon_bit_for_bit() {
         report.device_name,
         report.driver_version
     );
-    assert_eq!(report.cases.len(), 7, "expected all 7 calibrated micro-kernels");
+    assert_eq!(
+        report.cases.len(),
+        7,
+        "expected all 7 calibrated micro-kernels"
+    );
 
     for case in &report.cases {
         let module = parse_ptx(&case.ptx)
@@ -49,7 +53,8 @@ fn simulator_matches_real_sm120_silicon_bit_for_bit() {
             block: [32, 1, 1],
             ..Default::default()
         };
-        cfg.buffers.insert("out_ptr".to_string(), vec![0u8; case.out_bytes]);
+        cfg.buffers
+            .insert("out_ptr".to_string(), vec![0u8; case.out_bytes]);
 
         let sim_out = simulate_grid(&module, &case.name, &cfg)
             .unwrap_or_else(|e| panic!("simulator trapped on silicon case `{}`: {e}", case.name));

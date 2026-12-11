@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use verikernel_core::ir::{DType, TargetArch};
 
-pub use eval::{eval_op_spec, ConcreteInputs, EvalError};
+pub use eval::{ConcreteInputs, EvalError, eval_op_spec};
 
 /// Immutable mathematical and framing specification owned by the operator author.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -163,7 +163,7 @@ pub enum ReduceKind {
 }
 
 /// Block-scaled quantization format for `TensorNode::Dequant`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockQuantFormat {
     /// NVFP4 `e2m1` (2 elems/byte) with `ue4m3` scale per 16 elements + optional tensor scale.
@@ -307,13 +307,17 @@ impl fmt::Display for SpecError {
 
 impl OpSpec {
     pub fn from_toml_str(s: &str) -> Result<Self, SpecError> {
-        let spec: Self = toml::from_str(s).map_err(|e| SpecError { message: e.to_string() })?;
+        let spec: Self = toml::from_str(s).map_err(|e| SpecError {
+            message: e.to_string(),
+        })?;
         spec.validate()?;
         Ok(spec)
     }
 
     pub fn from_json_str(s: &str) -> Result<Self, SpecError> {
-        let spec: Self = serde_json::from_str(s).map_err(|e| SpecError { message: e.to_string() })?;
+        let spec: Self = serde_json::from_str(s).map_err(|e| SpecError {
+            message: e.to_string(),
+        })?;
         spec.validate()?;
         Ok(spec)
     }
@@ -334,16 +338,61 @@ impl OpSpec {
             ));
         }
 
+        const MAX_DIM_BOUND: u64 = 1u64 << 48;
         for (dim, b) in &self.dims {
-            if let (Some(mn), Some(mx)) = (b.min, b.max)
-                && mn > mx
-            {
-                errs.push(format!("dim `{dim}` has min ({mn}) > max ({mx})"));
+            for (label, val) in [
+                ("min", b.min),
+                ("max", b.max),
+                ("eq", b.eq),
+                ("multiple_of", b.multiple_of),
+            ] {
+                if let Some(v) = val
+                    && v > MAX_DIM_BOUND
+                {
+                    errs.push(format!(
+                        "dim `{dim}` {label} ({v}) exceeds maximum safe symbolic bound ({MAX_DIM_BOUND})"
+                    ));
+                }
             }
             if let Some(m) = b.multiple_of
                 && m == 0
             {
                 errs.push(format!("dim `{dim}` multiple_of cannot be 0"));
+            }
+            if let (Some(mn), Some(mx)) = (b.min, b.max)
+                && mn > mx
+            {
+                errs.push(format!("dim `{dim}` has min ({mn}) > max ({mx})"));
+            }
+            if let Some(eq_v) = b.eq {
+                if let Some(mn) = b.min
+                    && eq_v < mn
+                {
+                    errs.push(format!("dim `{dim}` eq ({eq_v}) < min ({mn})"));
+                }
+                if let Some(mx) = b.max
+                    && eq_v > mx
+                {
+                    errs.push(format!("dim `{dim}` eq ({eq_v}) > max ({mx})"));
+                }
+                if let Some(m) = b.multiple_of
+                    && m > 0
+                    && eq_v % m != 0
+                {
+                    errs.push(format!(
+                        "dim `{dim}` eq ({eq_v}) is not divisible by multiple_of ({m})"
+                    ));
+                }
+            } else if let (Some(mx), Some(m)) = (b.max, b.multiple_of)
+                && m > 0
+            {
+                let lo = b.min.unwrap_or(0);
+                let first_mult = lo.div_ceil(m).saturating_mul(m);
+                if first_mult > mx {
+                    errs.push(format!(
+                        "dim `{dim}` has no multiple of {m} in [{lo}, {mx}]"
+                    ));
+                }
             }
         }
 
@@ -357,9 +406,16 @@ impl OpSpec {
                 errs.push(format!("duplicate param `{}`", p.name()));
             }
             match p {
-                ParamSpec::Buffer { name, shape, access, .. } => {
+                ParamSpec::Buffer {
+                    name,
+                    shape,
+                    access,
+                    ..
+                } => {
                     if shape.is_empty() {
-                        errs.push(format!("buffer `{name}` must declare at least one dimension"));
+                        errs.push(format!(
+                            "buffer `{name}` must declare at least one dimension"
+                        ));
                     }
                     for tok in shape {
                         let t = tok.trim();
@@ -373,25 +429,27 @@ impl OpSpec {
                     match access {
                         BufferAccess::In => {
                             available_tensors.insert(name.clone());
-                        },
+                        }
                         BufferAccess::InOut => {
                             available_tensors.insert(name.clone());
                             writable_outputs.insert(name.clone());
                             inout_buffers.insert(name.clone());
-                        },
+                        }
                         BufferAccess::Out => {
                             writable_outputs.insert(name.clone());
-                        },
+                        }
                     }
-                },
-                ParamSpec::Scalar { name, binds_dim, .. } => {
+                }
+                ParamSpec::Scalar {
+                    name, binds_dim, ..
+                } => {
                     available_tensors.insert(name.clone());
                     if let Some(d) = binds_dim
                         && !self.dims.contains_key(d)
                     {
                         errs.push(format!("scalar `{name}` binds undeclared dim `{d}`"));
                     }
-                },
+                }
             }
         }
 
@@ -405,25 +463,38 @@ impl OpSpec {
             let (out_name, inputs): (&str, Vec<&str>) = match node {
                 TensorNode::Pointwise { out, inputs, .. } => {
                     (out.as_str(), inputs.iter().map(String::as_str).collect())
-                },
+                }
                 TensorNode::Reduce { out, input, .. } => (out.as_str(), vec![input.as_str()]),
                 TensorNode::Contract { out, lhs, rhs, .. } => {
                     (out.as_str(), vec![lhs.as_str(), rhs.as_str()])
-                },
-                TensorNode::Dequant { out, codes, scales, tensor_scale, .. } => {
+                }
+                TensorNode::Dequant {
+                    out,
+                    codes,
+                    scales,
+                    tensor_scale,
+                    ..
+                } => {
                     let mut v = vec![codes.as_str(), scales.as_str()];
                     if let Some(ts) = tensor_scale {
                         v.push(ts.as_str());
                     }
                     (out.as_str(), v)
-                },
-                TensorNode::Attention { out, q, k, v, varlen_cu_seqlens, .. } => {
+                }
+                TensorNode::Attention {
+                    out,
+                    q,
+                    k,
+                    v,
+                    varlen_cu_seqlens,
+                    ..
+                } => {
                     let mut ins = vec![q.as_str(), k.as_str(), v.as_str()];
                     if let Some(cu) = varlen_cu_seqlens {
                         ins.push(cu.as_str());
                     }
                     (out.as_str(), ins)
-                },
+                }
                 TensorNode::CausalConv1d {
                     out,
                     state_inout,
@@ -452,10 +523,12 @@ impl OpSpec {
                             positions.as_str(),
                         ],
                     )
-                },
-                TensorNode::Gather { out, table, indices } => {
-                    (out.as_str(), vec![table.as_str(), indices.as_str()])
-                },
+                }
+                TensorNode::Gather {
+                    out,
+                    table,
+                    indices,
+                } => (out.as_str(), vec![table.as_str(), indices.as_str()]),
             };
 
             for inp in inputs {
@@ -479,17 +552,23 @@ impl OpSpec {
         if errs.is_empty() {
             Ok(())
         } else {
-            Err(SpecError { message: errs.join("; ") })
+            Err(SpecError {
+                message: errs.join("; "),
+            })
         }
     }
 }
 
 impl LaunchBinding {
     pub fn from_json_str(s: &str) -> Result<Self, SpecError> {
-        serde_json::from_str(s).map_err(|e| SpecError { message: e.to_string() })
+        serde_json::from_str(s).map_err(|e| SpecError {
+            message: e.to_string(),
+        })
     }
 
     pub fn from_toml_str(s: &str) -> Result<Self, SpecError> {
-        toml::from_str(s).map_err(|e| SpecError { message: e.to_string() })
+        toml::from_str(s).map_err(|e| SpecError {
+            message: e.to_string(),
+        })
     }
 }

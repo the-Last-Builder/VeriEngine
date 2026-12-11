@@ -1,0 +1,56 @@
+{
+  "op_name": "dsmem_mb",
+  "dims": {
+    "rows": {
+      "min": 1,
+      "max": 4096
+    }
+  },
+  "params": [
+    {
+      "kind": "buffer",
+      "name": "x",
+      "dtype": "f32",
+      "shape": [
+        "rows",
+        "4"
+      ],
+      "access": "in",
+      "null_slot_protected": false
+    },
+    {
+      "kind": "buffer",
+      "name": "y",
+      "dtype": "f32",
+      "shape": [
+        "rows",
+        "4"
+      ],
+      "access": "out",
+      "null_slot_protected": false
+    },
+    {
+      "kind": "scalar",
+      "name": "n_rows",
+      "dtype": "u32",
+      "binds_dim": "rows",
+      "positive": true
+    }
+  ],
+  "numerics": {
+    "mode": "exact_algebraic",
+    "min_acc_dtype": "f32",
+    "require_finite": true
+  },
+  "math": [
+    {
+      "op": "pointwise",
+      "out": "y",
+      "func": "scale",
+      "inputs": [
+        "x"
+      ],
+      "const_f64": 2.0
+    }
+  ]
+}

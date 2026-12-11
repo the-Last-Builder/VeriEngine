@@ -1,0 +1,23 @@
+{
+  "entry": "k",
+  "target_sm": "sm_120a",
+  "cuda_minor_version": 0,
+  "block": [
+    32,
+    1,
+    1
+  ],
+  "grid": [
+    "rows",
+    "1",
+    "1"
+  ],
+  "static_smem_bytes": 32768,
+  "dynamic_smem_bytes": 32768,
+  "max_smem_limit": 49152,
+  "cluster_ctas": 1,
+  "non_portable_cluster_optin": false,
+  "pdl": false,
+  "pdl_dependent": [],
+  "arg_map": []
+}

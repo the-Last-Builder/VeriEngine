@@ -2,27 +2,94 @@
 //! Verus-verified structured IR (`CoreProgram` + `LaunchContract`).
 
 use super::ast::{
-    ptx_load_store_bytes, ptx_type_bytes, MmaDescriptor, Operand, PredGuard, PtxEntry, PtxInst,
-    PtxModule, PtxSmemDecl, PtxStmt, PtxTarget,
+    MmaDescriptor, Operand, PredGuard, PtxEntry, PtxInst, PtxModule, PtxSmemDecl, PtxStmt,
+    PtxTarget, ptx_load_store_bytes, ptx_type_bytes,
 };
-use super::cfg::{build_and_validate_cfg, match_mbarrier_spin_loop, Cfg, Terminator};
+use super::cfg::{Cfg, Terminator, build_and_validate_cfg, match_mbarrier_spin_loop};
 use super::sym::{
-    combine_scopes, combine_width, expr_add, expr_as_const, expr_const, expr_div_exact,
-    expr_scale, expr_scope, expr_sub, expr_var, fold_bounded_eq_conjunction,
-    infer_linear_smem_row_bytes, join_sym_envs, sym_scope, sym_scope_opt, verify_xor_swizzle,
-    PredVal, SymEnv, SymVal, VarTable,
+    PredVal, SymEnv, SymVal, VarTable, combine_scopes, combine_width, expr_add, expr_as_const,
+    expr_const, expr_div_exact, expr_scale, expr_scope, expr_sub, expr_var,
+    fold_bounded_eq_conjunction, infer_linear_smem_row_bytes, join_sym_envs, sym_scope,
+    sym_scope_opt, verify_xor_swizzle,
 };
 use crate::spec::{BufferAccess, DimBound, LaunchBinding, OpSpec, ParamSpec, SpecDType};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use verikernel_core::ir::{
-    AddrWidth, BranchCond, BufferContract, CacheHint, CmpOp, CoreInst, CoreProgram, CoreStmt,
-    DType, LaunchContract, LinearCmp, LinearExpr, LinearTerm, MmaKind, ParityMode, SwizzleKind,
-    TargetArch, VarScope,
+    AddrWidth, BranchCond, BufferContract, CacheHint, CheckDomain, CmpOp, CoreInst, CoreProgram,
+    CoreStmt, DType, LaunchContract, LinearCmp, LinearExpr, LinearTerm, MmaKind, ParityMode,
+    SwizzleKind, TargetArch, VarScope,
 };
 
-/// Complete lowered artifact ready for `verikernel_core::checker::emit_verified_obligations`
-/// and subsequent dual-SMT discharge.
+/// Recorded global memory access metadata emitted once by `ptx::lower`.
+#[derive(Debug)]
+pub struct GlobalSiteMeta {
+    pub buf_id: u32,
+    pub buf_name: String,
+    pub row: LinearExpr,
+    pub col: LinearExpr,
+    pub width_elems: u32,
+    pub guards: Vec<LinearCmp>,
+    pub is_store: bool,
+}
+
+/// Recorded shared memory load/store/ldmatrix metadata emitted once by `ptx::lower`.
+#[derive(Debug)]
+pub struct SharedSiteMeta {
+    pub region_id: u32,
+    pub byte_offset: LinearExpr,
+    pub width_bytes: u32,
+    pub swizzle: Option<(SwizzleKind, u32, u32)>,
+    pub is_store: bool,
+    pub is_cluster_async: bool,
+}
+
+/// Recorded `cp.async` staging metadata emitted once by `ptx::lower`.
+#[derive(Debug)]
+pub struct CpAsyncSiteMeta {
+    pub src_buf_id: u32,
+    pub src_buf_name: String,
+    pub src_row: LinearExpr,
+    pub src_col: LinearExpr,
+    pub width_elems: u32,
+    pub dst_region_id: u32,
+    pub dst_byte_offset: LinearExpr,
+    pub dst_width_bytes: u32,
+    pub guards: Vec<LinearCmp>,
+}
+
+/// Recorded canonical loop induction & exit metadata emitted once by `ptx::lower`.
+#[derive(Debug)]
+pub struct LoopHeaderMeta {
+    pub header_bb: usize,
+    pub body_entry: usize,
+    pub exit_bb: usize,
+    /// Continuation condition (holds while inside the loop body).
+    pub cond: Option<LinearCmp>,
+    /// Primary integer loop induction variables (`reg -> (init_expr, step, var_id)`).
+    pub induction_vars: BTreeMap<String, (LinearExpr, i64, u32)>,
+}
+
+/// Single-source lowering side-table populated once during `lower_entry_to_core` and consumed
+/// by `verify::numerics` and `verify::functional` (eliminating duplicate frontends).
+#[derive(Debug, Default)]
+pub struct SiteLoweringTable {
+    /// PTX parameter name -> `OpSpec` param name (or `"zero"`), honoring `launch.arg_map`.
+    pub param_to_spec: BTreeMap<String, String>,
+    /// Shared-memory symbol name -> `(region_id, size_bytes)` including `module.extern_shared`.
+    pub smem_by_name: BTreeMap<String, (u32, u32)>,
+    pub global_sites: BTreeMap<u32, GlobalSiteMeta>,
+    pub shared_sites: BTreeMap<u32, SharedSiteMeta>,
+    pub cp_async_sites: BTreeMap<u32, CpAsyncSiteMeta>,
+    pub loop_headers: BTreeMap<usize, LoopHeaderMeta>,
+    /// Linear predicate comparisons extracted for `setp` instructions (`inst.line -> LinearCmp`).
+    pub setp_cmps: BTreeMap<u32, LinearCmp>,
+    /// Maps fresh non-negative clamp variable IDs (`max.s32(ea, 0)`) to their unclamped `ea`.
+    pub clamp_raw_lower: BTreeMap<u32, LinearExpr>,
+}
+
+/// Complete lowered artifact ready for `verikernel_core::checker::emit_verified_obligations`,
+/// dual-SMT discharge, CFG numerics analysis, and coordinate-aware functional verification.
 #[derive(Debug)]
 pub struct LoweredKernel {
     pub core_prog: CoreProgram,
@@ -33,14 +100,50 @@ pub struct LoweredKernel {
     pub buffer_elem_bytes: BTreeMap<u32, u32>,
     pub region_names: BTreeMap<u32, String>,
     pub region_limits: BTreeMap<u32, u32>,
+    pub sites: SiteLoweringTable,
     pub entry: PtxEntry,
 }
 
-/// Structured fail-closed lowering error.
+/// Structured fail-closed lowering error with explicit domain attribution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LowerError {
+    pub domain: CheckDomain,
     pub line: u32,
     pub message: String,
+}
+
+impl LowerError {
+    pub fn contract(line: u32, message: impl Into<String>) -> Self {
+        Self {
+            domain: CheckDomain::Contract,
+            line,
+            message: message.into(),
+        }
+    }
+
+    pub fn memory(line: u32, message: impl Into<String>) -> Self {
+        Self {
+            domain: CheckDomain::Memory,
+            line,
+            message: message.into(),
+        }
+    }
+
+    pub fn sync(line: u32, message: impl Into<String>) -> Self {
+        Self {
+            domain: CheckDomain::Sync,
+            line,
+            message: message.into(),
+        }
+    }
+
+    pub fn numerics(line: u32, message: impl Into<String>) -> Self {
+        Self {
+            domain: CheckDomain::Numerics,
+            line,
+            message: message.into(),
+        }
+    }
 }
 
 impl fmt::Display for LowerError {
@@ -89,6 +192,8 @@ struct LowerCtx<'a> {
     lane_bit0_var: u32,
     ctaid_vars: [u32; 3],
     cluster_rank_var: u32,
+    path_guards: Vec<LinearCmp>,
+    sites: SiteLoweringTable,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -98,51 +203,50 @@ impl<'a> LowerCtx<'a> {
         spec: &'a OpSpec,
         launch: &'a LaunchBinding,
     ) -> Result<(Self, LaunchContract), LowerError> {
-        spec.validate().map_err(|e| LowerError { line: 1, message: e.message })?;
+        spec.validate()
+            .map_err(|e| LowerError::contract(1, e.message))?;
 
         let target_arch = match (&module.target, launch.parsed_target_arch()) {
             (PtxTarget::Sm120, Some(TargetArch::Sm120)) => TargetArch::Sm120,
             (PtxTarget::Sm120a, Some(TargetArch::Sm120a)) => TargetArch::Sm120a,
             (ptx_t, Some(launch_t)) => {
-                return Err(LowerError {
-                    line: 1,
-                    message: format!(
-                        "PTX `.target {ptx_t}` disagrees with launch target `{launch_t:?}`"
-                    ),
-                });
-            },
+                return Err(LowerError::contract(
+                    1,
+                    format!("PTX `.target {ptx_t}` disagrees with launch target `{launch_t:?}`"),
+                ));
+            }
             (ptx_t, None) => {
-                return Err(LowerError {
-                    line: 1,
-                    message: format!(
+                return Err(LowerError::contract(
+                    1,
+                    format!(
                         "unsupported target architecture: PTX `{ptx_t}`, launch `{}`",
                         launch.target_sm
                     ),
-                });
-            },
+                ));
+            }
         };
 
         let block_threads = launch.block_threads();
         if let Some([rx, ry, rz]) = entry.reqntid
             && [rx, ry, rz] != launch.block
         {
-            return Err(LowerError {
-                line: 1,
-                message: format!(
+            return Err(LowerError::contract(
+                1,
+                format!(
                     "PTX `.reqntid {rx},{ry},{rz}` disagrees with launch block {:?}",
                     launch.block
                 ),
-            });
+            ));
         }
         if let Some([mx, my, mz]) = entry.maxntid {
             let max_t = mx.saturating_mul(my).saturating_mul(mz);
             if block_threads > max_t {
-                return Err(LowerError {
-                    line: 1,
-                    message: format!(
+                return Err(LowerError::contract(
+                    1,
+                    format!(
                         "launch block threads ({block_threads}) exceed PTX `.maxntid` ({max_t})"
                     ),
-                });
+                ));
             }
         }
 
@@ -184,19 +288,49 @@ impl<'a> LowerCtx<'a> {
             None,
             true,
         );
-        let lane_group_var =
-            var_table.intern("lane_group", VarScope::ThreadLocal, Some(0), Some(7), None, true);
-        let lane_bit1_var =
-            var_table.intern("lane_bit1", VarScope::ThreadLocal, Some(0), Some(1), None, true);
-        let lane_bit0_var =
-            var_table.intern("lane_bit0", VarScope::ThreadLocal, Some(0), Some(1), None, true);
+        let lane_group_var = var_table.intern(
+            "lane_group",
+            VarScope::ThreadLocal,
+            Some(0),
+            Some(7),
+            None,
+            true,
+        );
+        let lane_bit1_var = var_table.intern(
+            "lane_bit1",
+            VarScope::ThreadLocal,
+            Some(0),
+            Some(1),
+            None,
+            true,
+        );
+        let lane_bit0_var = var_table.intern(
+            "lane_bit0",
+            VarScope::ThreadLocal,
+            Some(0),
+            Some(1),
+            None,
+            true,
+        );
         var_table.set_linear_def(
             laneid_var,
             LinearExpr {
                 terms: vec![
-                    LinearTerm { coeff: 4, var_id: lane_group_var, scope: VarScope::ThreadLocal },
-                    LinearTerm { coeff: 2, var_id: lane_bit1_var, scope: VarScope::ThreadLocal },
-                    LinearTerm { coeff: 1, var_id: lane_bit0_var, scope: VarScope::ThreadLocal },
+                    LinearTerm {
+                        coeff: 4,
+                        var_id: lane_group_var,
+                        scope: VarScope::ThreadLocal,
+                    },
+                    LinearTerm {
+                        coeff: 2,
+                        var_id: lane_bit1_var,
+                        scope: VarScope::ThreadLocal,
+                    },
+                    LinearTerm {
+                        coeff: 1,
+                        var_id: lane_bit0_var,
+                        scope: VarScope::ThreadLocal,
+                    },
                 ],
                 constant: 0,
             },
@@ -216,12 +350,60 @@ impl<'a> LowerCtx<'a> {
                 tid_x_var,
                 LinearExpr {
                     terms: vec![
-                        LinearTerm { coeff: 32, var_id: warpid_var, scope: VarScope::ThreadLocal },
-                        LinearTerm { coeff: 1, var_id: laneid_var, scope: VarScope::ThreadLocal },
+                        LinearTerm {
+                            coeff: 32,
+                            var_id: warpid_var,
+                            scope: VarScope::ThreadLocal,
+                        },
+                        LinearTerm {
+                            coeff: 1,
+                            var_id: laneid_var,
+                            scope: VarScope::ThreadLocal,
+                        },
                     ],
                     constant: 0,
                 },
             );
+        } else {
+            // Unconditionally bind 2D/3D CTA coordinates: `tid.x + bx*tid.y + bx*by*tid.z == 32*warpid + laneid`.
+            let bx = i64::from(launch.block[0].max(1));
+            let bxy = bx.saturating_mul(i64::from(launch.block[1].max(1)));
+            let flat_tid = LinearExpr {
+                terms: vec![
+                    LinearTerm {
+                        coeff: 1,
+                        var_id: tid_x_var,
+                        scope: VarScope::ThreadLocal,
+                    },
+                    LinearTerm {
+                        coeff: bx,
+                        var_id: tid_y_var,
+                        scope: VarScope::ThreadLocal,
+                    },
+                    LinearTerm {
+                        coeff: bxy,
+                        var_id: tid_z_var,
+                        scope: VarScope::ThreadLocal,
+                    },
+                ],
+                constant: 0,
+            };
+            let warp_lane = LinearExpr {
+                terms: vec![
+                    LinearTerm {
+                        coeff: 32,
+                        var_id: warpid_var,
+                        scope: VarScope::ThreadLocal,
+                    },
+                    LinearTerm {
+                        coeff: 1,
+                        var_id: laneid_var,
+                        scope: VarScope::ThreadLocal,
+                    },
+                ],
+                constant: 0,
+            };
+            var_table.add_equality(flat_tid, warp_lane);
         }
 
         // Intern named dimensions from `OpSpec.dims`.
@@ -267,24 +449,24 @@ impl<'a> LowerCtx<'a> {
 
         // Fail-closed parameter mapping: every PTX `.param` must bind to `OpSpec.params` or `"zero"`.
         if !launch.arg_map.is_empty() && launch.arg_map.len() != entry.params.len() {
-            return Err(LowerError {
-                line: 1,
-                message: format!(
+            return Err(LowerError::contract(
+                1,
+                format!(
                     "launch.arg_map length ({}) disagrees with PTX `.entry {}` param count ({})",
                     launch.arg_map.len(),
                     entry.name,
                     entry.params.len()
                 ),
-            });
+            ));
         }
         let spec_by_name: BTreeMap<&str, &ParamSpec> =
             spec.params.iter().map(|p| (p.name(), p)).collect();
-        let pdl_dep_set: BTreeSet<&str> =
-            launch.pdl_dependent.iter().map(String::as_str).collect();
+        let pdl_dep_set: BTreeSet<&str> = launch.pdl_dependent.iter().map(String::as_str).collect();
 
         let mut buffers_by_param = BTreeMap::new();
         let mut buffers_by_id = BTreeMap::new();
         let mut scalars_by_param = BTreeMap::new();
+        let mut param_to_spec = BTreeMap::new();
         let mut buffer_contracts = Vec::new();
         let mut next_buf_id: u32 = 0;
 
@@ -294,21 +476,28 @@ impl<'a> LowerCtx<'a> {
             } else {
                 ptx_param.name.as_str()
             };
+            param_to_spec.insert(ptx_param.name.clone(), mapped_name.to_string());
             if mapped_name == "zero" {
                 scalars_by_param.insert(ptx_param.name.clone(), expr_const(0));
                 continue;
             }
             let Some(pspec) = spec_by_name.get(mapped_name) else {
-                return Err(LowerError {
-                    line: 1,
-                    message: format!(
+                return Err(LowerError::contract(
+                    1,
+                    format!(
                         "PTX parameter `{}` (mapped to `{mapped_name}`) is not declared in OpSpec.params",
                         ptx_param.name
                     ),
-                });
+                ));
             };
             match pspec {
-                ParamSpec::Buffer { name, dtype, shape, access, null_slot_protected } => {
+                ParamSpec::Buffer {
+                    name,
+                    dtype,
+                    shape,
+                    access,
+                    null_slot_protected,
+                } => {
                     let (dim_rows, dim_cols, outer_stride_elems) =
                         resolve_buffer_2d_shape(shape, &dim_exprs, &mut var_table)?;
                     let dim_cols_const = expr_as_const(&dim_cols);
@@ -342,27 +531,35 @@ impl<'a> LowerCtx<'a> {
                         is_nd_gt2: shape.len() > 2,
                         null_slot_protected: *null_slot_protected,
                     };
-                    buffers_by_param.insert(ptx_param.name.clone(), BufferMeta {
-                        buf_id: meta.buf_id,
-                        name: meta.name.clone(),
-                        elem_bytes: meta.elem_bytes,
-                        dim_cols_const: meta.dim_cols_const,
-                        dim_cols_var: meta.dim_cols_var,
-                        outer_stride_elems: meta.outer_stride_elems,
-                        is_nd_gt2: meta.is_nd_gt2,
-                        null_slot_protected: meta.null_slot_protected,
-                    });
+                    buffers_by_param.insert(
+                        ptx_param.name.clone(),
+                        BufferMeta {
+                            buf_id: meta.buf_id,
+                            name: meta.name.clone(),
+                            elem_bytes: meta.elem_bytes,
+                            dim_cols_const: meta.dim_cols_const,
+                            dim_cols_var: meta.dim_cols_var,
+                            outer_stride_elems: meta.outer_stride_elems,
+                            is_nd_gt2: meta.is_nd_gt2,
+                            null_slot_protected: meta.null_slot_protected,
+                        },
+                    );
                     buffers_by_id.insert(buf_id, meta);
-                },
-                ParamSpec::Scalar { name, dtype, binds_dim, positive } => {
+                }
+                ParamSpec::Scalar {
+                    name,
+                    dtype,
+                    binds_dim,
+                    positive,
+                } => {
                     let expr = if let Some(dname) = binds_dim {
                         if let Some(dexpr) = dim_exprs.get(dname) {
                             dexpr.duplicate()
                         } else {
-                            return Err(LowerError {
-                                line: 1,
-                                message: format!("scalar `{name}` binds undeclared dim `{dname}`"),
-                            });
+                            return Err(LowerError::contract(
+                                1,
+                                format!("scalar `{name}` binds undeclared dim `{dname}`"),
+                            ));
                         }
                     } else {
                         let min_v = if *positive {
@@ -386,21 +583,24 @@ impl<'a> LowerCtx<'a> {
                         expr_var(id, VarScope::CtaUniform)
                     };
                     scalars_by_param.insert(ptx_param.name.clone(), expr);
-                },
+                }
             }
         }
 
         // Collect all shared memory declarations (module-level + entry-level) and compute static size.
         let mut smem_by_name = BTreeMap::new();
         let mut computed_static_smem: u32 = 0;
-        let all_smem: Vec<&PtxSmemDecl> =
-            module.extern_shared.iter().chain(entry.shared.iter()).collect();
+        let all_smem: Vec<&PtxSmemDecl> = module
+            .extern_shared
+            .iter()
+            .chain(entry.shared.iter())
+            .collect();
         for (next_region_id, sm) in (0_u32..).zip(all_smem) {
             let Some(elem_bytes) = ptx_type_bytes(&sm.elem_type) else {
-                return Err(LowerError {
-                    line: 1,
-                    message: format!("unsupported `.shared` element type `.{}`", sm.elem_type),
-                });
+                return Err(LowerError::memory(
+                    1,
+                    format!("unsupported `.shared` element type `.{}`", sm.elem_type),
+                ));
             };
             let region_size = if sm.is_extern {
                 launch.dynamic_smem_bytes
@@ -414,7 +614,11 @@ impl<'a> LowerCtx<'a> {
             };
             smem_by_name.insert(
                 sm.name.clone(),
-                SmemMeta { region_id: next_region_id, name: sm.name.clone(), size_bytes: region_size },
+                SmemMeta {
+                    region_id: next_region_id,
+                    name: sm.name.clone(),
+                    size_bytes: region_size,
+                },
             );
         }
 
@@ -429,6 +633,16 @@ impl<'a> LowerCtx<'a> {
             non_portable_cluster_optin: launch.non_portable_cluster_optin,
             pdl_enabled: launch.pdl,
             buffers: buffer_contracts,
+        };
+
+        let smem_table: BTreeMap<String, (u32, u32)> = smem_by_name
+            .iter()
+            .map(|(k, v)| (k.clone(), (v.region_id, v.size_bytes)))
+            .collect();
+        let sites = SiteLoweringTable {
+            param_to_spec,
+            smem_by_name: smem_table,
+            ..SiteLoweringTable::default()
         };
 
         let ctx = Self {
@@ -451,6 +665,8 @@ impl<'a> LowerCtx<'a> {
             lane_bit0_var,
             ctaid_vars,
             cluster_rank_var,
+            path_guards: Vec::new(),
+            sites,
         };
         Ok((ctx, launch_contract))
     }
@@ -462,17 +678,16 @@ impl<'a> LowerCtx<'a> {
         line: u32,
     ) -> Result<u32, LowerError> {
         let Some(const_off) = expr_as_const(byte_offset) else {
-            return Err(LowerError {
+            return Err(LowerError::sync(
                 line,
-                message: "canonical mbarrier address must have a static constant shared-memory offset"
-                    .to_string(),
-            });
+                "canonical mbarrier address must have a static constant shared-memory offset",
+            ));
         };
         if const_off < 0 || const_off % 8 != 0 {
-            return Err(LowerError {
+            return Err(LowerError::sync(
                 line,
-                message: format!("mbarrier offset `{const_off}` must be non-negative and 8-byte aligned"),
-            });
+                format!("mbarrier offset `{const_off}` must be non-negative and 8-byte aligned"),
+            ));
         }
         if let Some(&id) = self.mbarriers_by_key.get(&(region_id, const_off)) {
             return Ok(id);
@@ -485,12 +700,17 @@ impl<'a> LowerCtx<'a> {
 
     fn eval_operand(&self, op: &Operand, env: &SymEnv) -> SymVal {
         match op {
-            Operand::ImmInt(v) => SymVal::Linear { expr: expr_const(*v), width: AddrWidth::U64Offset },
+            Operand::ImmInt(v) => SymVal::Linear {
+                expr: expr_const(*v),
+                width: AddrWidth::U64Offset,
+            },
             Operand::ImmF32Bits(_)
             | Operand::ImmF64Bits(_)
             | Operand::Tuple(_)
             | Operand::DualReg(_, _)
-            | Operand::Discard => SymVal::Opaque { scope: VarScope::CtaUniform },
+            | Operand::Discard => SymVal::Opaque {
+                scope: VarScope::CtaUniform,
+            },
             Operand::Ident(name) => {
                 if let Some(sm) = self.smem_by_name.get(name) {
                     SymVal::SharedPtr {
@@ -507,11 +727,16 @@ impl<'a> LowerCtx<'a> {
                         slot_expr: None,
                     }
                 } else if let Some(e) = self.scalars_by_param.get(name) {
-                    SymVal::Linear { expr: e.duplicate(), width: AddrWidth::U64Offset }
+                    SymVal::Linear {
+                        expr: e.duplicate(),
+                        width: AddrWidth::U64Offset,
+                    }
                 } else {
-                    SymVal::Opaque { scope: VarScope::CtaUniform }
+                    SymVal::Opaque {
+                        scope: VarScope::CtaUniform,
+                    }
                 }
-            },
+            }
             Operand::Reg(r) => self.eval_reg(r, env),
             Operand::Mem { base, offset } => {
                 let base_val = if base.starts_with('%') {
@@ -531,15 +756,20 @@ impl<'a> LowerCtx<'a> {
                         slot_expr: None,
                     }
                 } else {
-                    SymVal::Opaque { scope: VarScope::ThreadLocal }
+                    SymVal::Opaque {
+                        scope: VarScope::ThreadLocal,
+                    }
                 };
                 self.offset_sym(base_val, *offset)
-            },
+            }
         }
     }
 
     fn eval_reg(&self, r: &str, env: &SymEnv) -> SymVal {
-        let u64_lin = |id, scope| SymVal::Linear { expr: expr_var(id, scope), width: AddrWidth::U64Offset };
+        let u64_lin = |id, scope| SymVal::Linear {
+            expr: expr_var(id, scope),
+            width: AddrWidth::U64Offset,
+        };
         match r {
             "%tid.x" => u64_lin(self.tid_x_var, VarScope::ThreadLocal),
             "%tid.y" => u64_lin(self.tid_y_var, VarScope::ThreadLocal),
@@ -566,20 +796,20 @@ impl<'a> LowerCtx<'a> {
                 expr: expr_const(i64::from(self.launch.cluster_ctas.max(1))),
                 width: AddrWidth::U64Offset,
             },
-            _ => env
-                .regs
-                .get(r)
-                .cloned()
-                .unwrap_or(SymVal::Opaque { scope: VarScope::ThreadLocal }),
+            _ => env.regs.get(r).cloned().unwrap_or(SymVal::Opaque {
+                scope: VarScope::ThreadLocal,
+            }),
         }
     }
 
     fn sym_as_linear(&self, v: &SymVal) -> Option<(LinearExpr, AddrWidth)> {
         match v {
             SymVal::Linear { expr, width } => Some((expr.duplicate(), *width)),
-            SymVal::LoadedVal { scope, sym_var: Some(vid), .. } => {
-                Some((expr_var(*vid, *scope), AddrWidth::U64Offset))
-            },
+            SymVal::LoadedVal {
+                scope,
+                sym_var: Some(vid),
+                ..
+            } => Some((expr_var(*vid, *scope), AddrWidth::U64Offset)),
             _ => None,
         }
     }
@@ -589,17 +819,35 @@ impl<'a> LowerCtx<'a> {
             return base;
         }
         match base {
-            SymVal::Linear { expr, width } => {
-                SymVal::Linear { expr: expr_add(&expr, &expr_const(delta)), width }
+            SymVal::Linear { expr, width } => SymVal::Linear {
+                expr: expr_add(&expr, &expr_const(delta)),
+                width,
             },
-            SymVal::SharedPtr { region_id, byte_offset, swizzle } => SymVal::SharedPtr {
+            SymVal::SharedPtr {
+                region_id,
+                byte_offset,
+                swizzle,
+            } => SymVal::SharedPtr {
                 region_id,
                 byte_offset: expr_add(&byte_offset, &expr_const(delta)),
-                swizzle: if swizzle.is_some() && delta % 16 != 0 { None } else { swizzle },
+                swizzle: if swizzle.is_some() && delta % 16 != 0 {
+                    None
+                } else {
+                    swizzle
+                },
             },
-            SymVal::GlobalPtr { buf_id, byte_offset, row_col, addr_width, slot_expr } => {
+            SymVal::GlobalPtr {
+                buf_id,
+                byte_offset,
+                row_col,
+                addr_width,
+                slot_expr,
+            } => {
                 let elem_b = i64::from(
-                    self.buffers_by_id.get(&buf_id).map(|m| m.elem_bytes).unwrap_or(1),
+                    self.buffers_by_id
+                        .get(&buf_id)
+                        .map(|m| m.elem_bytes)
+                        .unwrap_or(1),
                 );
                 let next_rc = row_col.and_then(|(r, c)| {
                     if delta % elem_b == 0 {
@@ -615,7 +863,7 @@ impl<'a> LowerCtx<'a> {
                     addr_width,
                     slot_expr,
                 }
-            },
+            }
             other => other,
         }
     }
@@ -625,7 +873,9 @@ impl<'a> LowerCtx<'a> {
             .preds
             .get(&guard.pred_reg)
             .cloned()
-            .unwrap_or(PredVal::Opaque { scope: VarScope::ThreadLocal });
+            .unwrap_or(PredVal::Opaque {
+                scope: VarScope::ThreadLocal,
+            });
         if guard.negated { base.negated() } else { base }
     }
 
@@ -644,25 +894,25 @@ impl<'a> LowerCtx<'a> {
             PredVal::Const(_) => true,
             PredVal::Cmp(c) => {
                 self.expr_is_warp_uniform(&c.lhs) && self.expr_is_warp_uniform(&c.rhs)
-            },
+            }
             PredVal::And(a, b) | PredVal::Or(a, b) => {
                 self.is_warp_uniform(a) && self.is_warp_uniform(b)
-            },
+            }
             PredVal::Opaque { .. } => false,
         }
     }
 
     fn expr_is_warp_uniform(&self, e: &LinearExpr) -> bool {
-        e.terms.iter().all(|t| t.scope == VarScope::CtaUniform || t.var_id == self.warpid_var)
+        e.terms
+            .iter()
+            .all(|t| t.scope == VarScope::CtaUniform || t.var_id == self.warpid_var)
     }
 
     fn eval_lane_only_pred(&self, pred: &PredVal) -> Option<u32> {
         match pred {
             PredVal::Const(true) => Some(0xFFFF_FFFF),
             PredVal::Const(false) => Some(0),
-            PredVal::And(a, b) => {
-                Some(self.eval_lane_only_pred(a)? & self.eval_lane_only_pred(b)?)
-            },
+            PredVal::And(a, b) => Some(self.eval_lane_only_pred(a)? & self.eval_lane_only_pred(b)?),
             PredVal::Or(a, b) => Some(self.eval_lane_only_pred(a)? | self.eval_lane_only_pred(b)?),
             PredVal::Cmp(c) => {
                 let mut mask = 0u32;
@@ -682,7 +932,7 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
                 Some(mask)
-            },
+            }
             PredVal::Opaque { .. } => None,
         }
     }
@@ -692,18 +942,18 @@ impl<'a> LowerCtx<'a> {
             self.launch.block[1] == 1 && self.launch.block[2] == 1 && self.launch.block[0] <= 32;
         let mut val = e.constant;
         for t in &e.terms {
-            let term_v = if t.var_id == self.laneid_var || (single_warp && t.var_id == self.tid_x_var)
-            {
-                lane
-            } else if t.var_id == self.lane_group_var {
-                lane >> 2
-            } else if t.var_id == self.lane_bit1_var {
-                (lane >> 1) & 1
-            } else if t.var_id == self.lane_bit0_var {
-                lane & 1
-            } else {
-                return None;
-            };
+            let term_v =
+                if t.var_id == self.laneid_var || (single_warp && t.var_id == self.tid_x_var) {
+                    lane
+                } else if t.var_id == self.lane_group_var {
+                    lane >> 2
+                } else if t.var_id == self.lane_bit1_var {
+                    (lane >> 1) & 1
+                } else if t.var_id == self.lane_bit0_var {
+                    lane & 1
+                } else {
+                    return None;
+                };
             val = val.checked_add(t.coeff.checked_mul(term_v)?)?;
         }
         Some(val)
@@ -722,71 +972,95 @@ impl<'a> LowerCtx<'a> {
 
         // 1. Explicit forbidden-ISA markers forwarded directly to verikernel-core.
         if op.starts_with("tcgen05") {
-            out.push(CoreStmt::Inst { site_id, inst: CoreInst::ForbiddenTcgen05 });
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::ForbiddenTcgen05,
+            });
             return Ok(());
         }
         if op == "alloca" {
-            out.push(CoreStmt::Inst { site_id, inst: CoreInst::ForbiddenDynamicAlloca });
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::ForbiddenDynamicAlloca,
+            });
             return Ok(());
         }
 
         // 2. Return / exit.
         if op == "ret" || op == "exit" {
-            out.push(CoreStmt::Inst { site_id, inst: CoreInst::Return });
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::Return,
+            });
             return Ok(());
         }
 
         // 3. PDL griddepcontrol.
         if op == "griddepcontrol" {
             if inst.has_modifier("wait") {
-                out.push(CoreStmt::Inst { site_id, inst: CoreInst::GridDepWait });
+                out.push(CoreStmt::Inst {
+                    site_id,
+                    inst: CoreInst::GridDepWait,
+                });
                 return Ok(());
             }
             if inst.has_modifier("launch_dependents") {
                 return Ok(());
             }
-            return Err(LowerError {
-                line: site_id,
-                message: format!("unsupported griddepcontrol modifier `{}`", inst.full_mnemonic()),
-            });
+            return Err(LowerError::contract(
+                site_id,
+                format!(
+                    "unsupported griddepcontrol modifier `{}`",
+                    inst.full_mnemonic()
+                ),
+            ));
         }
 
         // 4. CTA & Cluster barriers (strict: reject bar.arrive, bar.warp.sync, partial thread count).
         if op == "bar" || op == "barrier" {
             if inst.has_modifier("cluster") {
                 if inst.has_modifier("arrive") {
-                    out.push(CoreStmt::Inst { site_id, inst: CoreInst::ClusterBarrierArrive });
+                    out.push(CoreStmt::Inst {
+                        site_id,
+                        inst: CoreInst::ClusterBarrierArrive,
+                    });
                     return Ok(());
                 }
                 if inst.has_modifier("wait") {
-                    out.push(CoreStmt::Inst { site_id, inst: CoreInst::ClusterBarrierWait });
+                    out.push(CoreStmt::Inst {
+                        site_id,
+                        inst: CoreInst::ClusterBarrierWait,
+                    });
                     return Ok(());
                 }
-                return Err(LowerError {
-                    line: site_id,
-                    message: format!("unsupported cluster barrier `{}`", inst.full_mnemonic()),
-                });
+                return Err(LowerError::sync(
+                    site_id,
+                    format!("unsupported cluster barrier `{}`", inst.full_mnemonic()),
+                ));
             }
-            if inst.has_modifier("sync")
-                && !inst.has_modifier("warp")
-                && inst.operands.len() == 1
-            {
-                out.push(CoreStmt::Inst { site_id, inst: CoreInst::BarSync });
+            if inst.has_modifier("sync") && !inst.has_modifier("warp") && inst.operands.len() == 1 {
+                out.push(CoreStmt::Inst {
+                    site_id,
+                    inst: CoreInst::BarSync,
+                });
                 return Ok(());
             }
-            return Err(LowerError {
-                line: site_id,
-                message: format!(
+            return Err(LowerError::sync(
+                site_id,
+                format!(
                     "non-CTA or partial-count barrier `{}` is forbidden in canonical PTX",
                     inst.full_mnemonic()
                 ),
-            });
+            ));
         }
 
         // 5. Fence (`fence.mbarrier_init.release.cluster` or memory fence).
         if op == "fence" {
             if inst.has_modifier("mbarrier_init") {
-                out.push(CoreStmt::Inst { site_id, inst: CoreInst::MbarrierInitFence });
+                out.push(CoreStmt::Inst {
+                    site_id,
+                    inst: CoreInst::MbarrierInitFence,
+                });
             }
             return Ok(());
         }
@@ -794,23 +1068,22 @@ impl<'a> LowerCtx<'a> {
         // 6. `elect.sync dst_reg|dst_pred, membermask;`
         if op == "elect" {
             if !inst.has_modifier("sync") {
-                return Err(LowerError {
-                    line: site_id,
-                    message: format!("unsupported elect variant `{}`", inst.full_mnemonic()),
-                });
+                return Err(LowerError::sync(
+                    site_id,
+                    format!("unsupported elect variant `{}`", inst.full_mnemonic()),
+                ));
             }
-            let mask = self.extract_last_u32_imm(inst, env).ok_or_else(|| LowerError {
-                line: site_id,
-                message: "elect.sync requires a constant 32-bit membermask".to_string(),
+            let mask = self.extract_last_u32_imm(inst, env).ok_or_else(|| {
+                LowerError::sync(site_id, "elect.sync requires a constant 32-bit membermask")
             })?;
             if mask == 0 || (env.active_lanes_mask & mask) != mask {
-                return Err(LowerError {
-                    line: site_id,
-                    message: format!(
+                return Err(LowerError::sync(
+                    site_id,
+                    format!(
                         "elect.sync membermask 0x{mask:08x} is not a non-empty subset of active lanes 0x{:08x}",
                         env.active_lanes_mask
                     ),
-                });
+                ));
             }
             let elected_lane = i64::from(mask.trailing_zeros());
             let elected_pred = PredVal::Cmp(LinearCmp {
@@ -832,16 +1105,16 @@ impl<'a> LowerCtx<'a> {
                     if p_elect != "_" {
                         env.preds.insert(p_elect.clone(), elected_pred);
                     }
-                },
+                }
                 Some(Operand::Reg(p_elect)) => {
                     env.preds.insert(p_elect.clone(), elected_pred);
-                },
+                }
                 _ => {
-                    return Err(LowerError {
-                        line: site_id,
-                        message: "elect.sync missing destination register/predicate operand".to_string(),
-                    });
-                },
+                    return Err(LowerError::sync(
+                        site_id,
+                        "elect.sync missing destination register/predicate operand",
+                    ));
+                }
             }
             return Ok(());
         }
@@ -854,10 +1127,13 @@ impl<'a> LowerCtx<'a> {
         // 8. `cp.async.*` family (reject `cp.async.bulk*` TMA fail-closed).
         if op == "cp" {
             if !inst.has_modifier("async") || inst.has_modifier("bulk") {
-                return Err(LowerError {
-                    line: site_id,
-                    message: format!("unsupported cp variant `{}` in canonical PTX", inst.full_mnemonic()),
-                });
+                return Err(LowerError::contract(
+                    site_id,
+                    format!(
+                        "unsupported cp variant `{}` in canonical PTX",
+                        inst.full_mnemonic()
+                    ),
+                ));
             }
             return self.lower_cp_async(inst, env, out);
         }
@@ -873,14 +1149,16 @@ impl<'a> LowerCtx<'a> {
         // 10. `shfl.sync.*`
         if op == "shfl" {
             if !inst.has_modifier("sync") {
-                return Err(LowerError {
-                    line: site_id,
-                    message: format!("non-sync shuffle `{}` is forbidden on Blackwell ITS", inst.full_mnemonic()),
-                });
+                return Err(LowerError::sync(
+                    site_id,
+                    format!(
+                        "non-sync shuffle `{}` is forbidden on Blackwell ITS",
+                        inst.full_mnemonic()
+                    ),
+                ));
             }
-            let membermask = self.extract_last_u32_imm(inst, env).ok_or_else(|| LowerError {
-                line: site_id,
-                message: "shfl.sync requires a constant 32-bit membermask".to_string(),
+            let membermask = self.extract_last_u32_imm(inst, env).ok_or_else(|| {
+                LowerError::sync(site_id, "shfl.sync requires a constant 32-bit membermask")
             })?;
             let subwarp_width = self.extract_shfl_subwarp_width(inst, env)?;
             out.push(CoreStmt::Inst {
@@ -911,20 +1189,20 @@ impl<'a> LowerCtx<'a> {
         if op == "createpolicy" {
             if inst.modifiers.iter().any(|m| m.contains("L2::evict_first")) {
                 if self.launch.cuda_minor_version < 4 {
-                    return Err(LowerError {
-                        line: site_id,
-                        message: "createpolicy L2::evict_first is unsafe before CUDA 13.4".to_string(),
-                    });
+                    return Err(LowerError::contract(
+                        site_id,
+                        "createpolicy L2::evict_first is unsafe before CUDA 13.4",
+                    ));
                 }
                 if let Some(Operand::Reg(dst)) = inst.operands.first() {
                     env.regs.insert(dst.clone(), SymVal::CachePolicyEvictFirst);
                 }
                 return Ok(());
             }
-            return Err(LowerError {
-                line: site_id,
-                message: format!("unsupported createpolicy `{}`", inst.full_mnemonic()),
-            });
+            return Err(LowerError::contract(
+                site_id,
+                format!("unsupported createpolicy `{}`", inst.full_mnemonic()),
+            ));
         }
 
         // 14. Strict pure-ALU allowlist (ANY other opcode fails closed!).
@@ -933,13 +1211,13 @@ impl<'a> LowerCtx<'a> {
             return Ok(());
         }
 
-        Err(LowerError {
-            line: site_id,
-            message: format!(
+        Err(LowerError::contract(
+            site_id,
+            format!(
                 "instruction `{}` is outside the canonical sm_120/sm_120a PTX subset",
                 inst.full_mnemonic()
             ),
-        })
+        ))
     }
 
     fn lower_mbarrier(
@@ -959,14 +1237,17 @@ impl<'a> LowerCtx<'a> {
                 .and_then(|o| self.sym_as_linear(&self.eval_operand(o, env)))
                 .and_then(|(e, _)| expr_as_const(&e));
             if arrive_cnt != Some(1) {
-                return Err(LowerError {
-                    line: site_id,
-                    message: "canonical mbarrier.init requires constant arrive count 1".to_string(),
-                });
+                return Err(LowerError::sync(
+                    site_id,
+                    "canonical mbarrier.init requires constant arrive count 1",
+                ));
             }
             let mb_id = self.alloc_mbarrier_id(region_id, &byte_offset, site_id)?;
             // Never overwrite the base register's `SharedPtr`! Other offsets from the same base stay distinct.
-            out.push(CoreStmt::Inst { site_id, inst: CoreInst::MbarrierInit { mb_id } });
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::MbarrierInit { mb_id },
+            });
             return Ok(());
         }
         if inst.has_modifier("arrive") && inst.has_modifier("expect_tx") {
@@ -977,9 +1258,11 @@ impl<'a> LowerCtx<'a> {
                 .or_else(|| inst.operands.get(1));
             let (region_id, byte_offset, _) = self.resolve_shared_addr_op(addr_op, env, site_id)?;
             let mb_id = self.alloc_mbarrier_id(region_id, &byte_offset, site_id)?;
-            let tx_bytes = self.extract_last_u32_imm(inst, env).ok_or_else(|| LowerError {
-                line: site_id,
-                message: "mbarrier.arrive.expect_tx requires a constant byte count".to_string(),
+            let tx_bytes = self.extract_last_u32_imm(inst, env).ok_or_else(|| {
+                LowerError::sync(
+                    site_id,
+                    "mbarrier.arrive.expect_tx requires a constant byte count",
+                )
             })?;
             out.push(CoreStmt::Inst {
                 site_id,
@@ -989,11 +1272,10 @@ impl<'a> LowerCtx<'a> {
         }
         if inst.has_modifier("try_wait") {
             if !in_mbarrier_spin {
-                return Err(LowerError {
-                    line: site_id,
-                    message: "bare mbarrier.try_wait outside a verified spin-wait loop is forbidden"
-                        .to_string(),
-                });
+                return Err(LowerError::sync(
+                    site_id,
+                    "bare mbarrier.try_wait outside a verified spin-wait loop is forbidden",
+                ));
             }
             let addr_op = inst
                 .operands
@@ -1008,31 +1290,37 @@ impl<'a> LowerCtx<'a> {
                     Some(0) => ParityMode::Fixed(0),
                     Some(1) => ParityMode::Fixed(1),
                     _ => {
-                        return Err(LowerError {
-                            line: site_id,
-                            message: "mbarrier.try_wait.parity requires constant 0/1 or loop-toggled parity"
-                                .to_string(),
-                        });
-                    },
+                        return Err(LowerError::sync(
+                            site_id,
+                            "mbarrier.try_wait.parity requires constant 0/1 or loop-toggled parity",
+                        ));
+                    }
                 },
                 _ => {
-                    return Err(LowerError {
-                        line: site_id,
-                        message: "mbarrier.try_wait.parity has non-canonical parity operand"
-                            .to_string(),
-                    });
-                },
+                    return Err(LowerError::sync(
+                        site_id,
+                        "mbarrier.try_wait.parity has non-canonical parity operand",
+                    ));
+                }
             };
             if let Some(Operand::Reg(p)) = inst.operands.first() {
-                env.preds.insert(p.clone(), PredVal::Opaque { scope: VarScope::CtaUniform });
+                env.preds.insert(
+                    p.clone(),
+                    PredVal::Opaque {
+                        scope: VarScope::CtaUniform,
+                    },
+                );
             }
-            out.push(CoreStmt::Inst { site_id, inst: CoreInst::MbarrierTryWait { mb_id, parity } });
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::MbarrierTryWait { mb_id, parity },
+            });
             return Ok(());
         }
-        Err(LowerError {
-            line: site_id,
-            message: format!("unsupported mbarrier variant `{}`", inst.full_mnemonic()),
-        })
+        Err(LowerError::sync(
+            site_id,
+            format!("unsupported mbarrier variant `{}`", inst.full_mnemonic()),
+        ))
     }
 
     fn lower_cp_async(
@@ -1043,28 +1331,39 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<(), LowerError> {
         let site_id = inst.line;
         if inst.has_modifier("commit_group") {
-            out.push(CoreStmt::Inst { site_id, inst: CoreInst::CpAsyncCommit });
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::CpAsyncCommit,
+            });
             return Ok(());
         }
         if inst.has_modifier("wait_group") {
-            let max_pending = self.extract_last_u32_imm(inst, env).ok_or_else(|| LowerError {
-                line: site_id,
-                message: "cp.async.wait_group requires a constant pending-group count".to_string(),
+            let max_pending = self.extract_last_u32_imm(inst, env).ok_or_else(|| {
+                LowerError::sync(
+                    site_id,
+                    "cp.async.wait_group requires a constant pending-group count",
+                )
             })?;
-            out.push(CoreStmt::Inst { site_id, inst: CoreInst::CpAsyncWaitGroup { max_pending } });
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::CpAsyncWaitGroup { max_pending },
+            });
             return Ok(());
         }
         if inst.has_modifier("wait_all") {
-            out.push(CoreStmt::Inst { site_id, inst: CoreInst::CpAsyncWaitGroup { max_pending: 0 } });
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::CpAsyncWaitGroup { max_pending: 0 },
+            });
             return Ok(());
         }
         if inst.modifiers.iter().any(|m| m.contains("L2::cache_hint"))
             && self.launch.cuda_minor_version < 4
         {
-            return Err(LowerError {
-                line: site_id,
-                message: "cp.async L2::cache_hint is unsafe before CUDA 13.4".to_string(),
-            });
+            return Err(LowerError::contract(
+                site_id,
+                "cp.async L2::cache_hint is unsafe before CUDA 13.4",
+            ));
         }
         let (dst_region_id, dst_byte_offset, _) =
             self.resolve_shared_addr_op(inst.operands.first(), env, site_id)?;
@@ -1072,20 +1371,41 @@ impl<'a> LowerCtx<'a> {
             Some(SymVal::Linear { expr, .. }) => expr_as_const(&expr)
                 .and_then(|v| u32::try_from(v).ok())
                 .filter(|&v| matches!(v, 4 | 8 | 16))
-                .ok_or_else(|| LowerError {
-                    line: site_id,
-                    message: "cp.async transfer size must be constant 4, 8, or 16 bytes".to_string(),
+                .ok_or_else(|| {
+                    LowerError::contract(
+                        site_id,
+                        "cp.async transfer size must be constant 4, 8, or 16 bytes",
+                    )
                 })?,
             _ => {
-                return Err(LowerError {
-                    line: site_id,
-                    message: "cp.async requires constant byte size operand".to_string(),
-                });
-            },
+                return Err(LowerError::contract(
+                    site_id,
+                    "cp.async requires constant byte size operand",
+                ));
+            }
         };
         let src_sym = inst.operands.get(1).map(|o| self.eval_operand(o, env));
         let (buf_id, src_row, src_col, width_elems, addr_width, _) =
             self.decompose_global_ptr(src_sym, dst_width_bytes);
+        let src_buf_name = self
+            .buffers_by_id
+            .get(&buf_id)
+            .map(|m| m.name.clone())
+            .unwrap_or_default();
+        self.sites.cp_async_sites.insert(
+            site_id,
+            CpAsyncSiteMeta {
+                src_buf_id: buf_id,
+                src_buf_name,
+                src_row: src_row.duplicate(),
+                src_col: src_col.duplicate(),
+                width_elems,
+                dst_region_id,
+                dst_byte_offset: dst_byte_offset.duplicate(),
+                dst_width_bytes,
+                guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
+            },
+        );
         out.push(CoreStmt::Inst {
             site_id,
             inst: CoreInst::CpAsync {
@@ -1113,10 +1433,10 @@ impl<'a> LowerCtx<'a> {
             let (Some(Operand::Reg(dst)), Some(Operand::Mem { base, offset })) =
                 (inst.operands.first(), inst.operands.get(1))
             else {
-                return Err(LowerError {
-                    line: site_id,
-                    message: "malformed ld.param instruction".to_string(),
-                });
+                return Err(LowerError::contract(
+                    site_id,
+                    "malformed ld.param instruction",
+                ));
             };
             let base_sym = if let Some(b) = self.buffers_by_param.get(base) {
                 SymVal::GlobalPtr {
@@ -1127,12 +1447,15 @@ impl<'a> LowerCtx<'a> {
                     slot_expr: None,
                 }
             } else if let Some(sc) = self.scalars_by_param.get(base) {
-                SymVal::Linear { expr: sc.duplicate(), width: AddrWidth::U64Offset }
+                SymVal::Linear {
+                    expr: sc.duplicate(),
+                    width: AddrWidth::U64Offset,
+                }
             } else {
-                return Err(LowerError {
-                    line: site_id,
-                    message: format!("ld.param references unknown parameter `{base}`"),
-                });
+                return Err(LowerError::contract(
+                    site_id,
+                    format!("ld.param references unknown parameter `{base}`"),
+                ));
             };
             env.regs.insert(dst.clone(), base_sym);
             return Ok(());
@@ -1144,29 +1467,38 @@ impl<'a> LowerCtx<'a> {
             .iter()
             .any(|m| m == "shared" || m.starts_with("shared::"));
         if inst.has_modifier("local") || inst.has_modifier("const") {
-            return Err(LowerError {
-                line: site_id,
-                message: format!(
+            return Err(LowerError::contract(
+                site_id,
+                format!(
                     "memory space in `{}` is outside canonical sm_120 PTX subset",
                     inst.full_mnemonic()
                 ),
-            });
+            ));
         }
         if !is_global && !is_shared {
-            out.push(CoreStmt::Inst { site_id, inst: CoreInst::ForbiddenGenericPointer });
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::ForbiddenGenericPointer,
+            });
             return Ok(());
         }
 
-        let width_bytes = ptx_load_store_bytes(inst).ok_or_else(|| LowerError {
-            line: site_id,
-            message: format!("cannot decode load byte width for `{}`", inst.full_mnemonic()),
+        let width_bytes = ptx_load_store_bytes(inst).ok_or_else(|| {
+            LowerError::contract(
+                site_id,
+                format!(
+                    "cannot decode load byte width for `{}`",
+                    inst.full_mnemonic()
+                ),
+            )
         })?;
 
         if is_global {
-            let has_evict_policy = inst.modifiers.iter().any(|m| m.contains("L2::cache_hint"))
-                || inst.operands.iter().skip(2).any(|o| {
-                    matches!(self.eval_operand(o, env), SymVal::CachePolicyEvictFirst)
-                });
+            let has_evict_policy =
+                inst.modifiers.iter().any(|m| m.contains("L2::cache_hint"))
+                    || inst.operands.iter().skip(2).any(|o| {
+                        matches!(self.eval_operand(o, env), SymVal::CachePolicyEvictFirst)
+                    });
             let cache_hint = if has_evict_policy {
                 CacheHint::L2EvictFirst
             } else if inst.modifiers.iter().any(|m| m.contains("L2::256B")) {
@@ -1180,6 +1512,23 @@ impl<'a> LowerCtx<'a> {
             let addr_uniform = sym_scope_opt(addr_sym.as_ref()) == VarScope::CtaUniform;
             let (buf_id, row, col, width_elems, addr_width, _) =
                 self.decompose_global_ptr(addr_sym, width_bytes);
+            let buf_name = self
+                .buffers_by_id
+                .get(&buf_id)
+                .map(|m| m.name.clone())
+                .unwrap_or_default();
+            self.sites.global_sites.insert(
+                site_id,
+                GlobalSiteMeta {
+                    buf_id,
+                    buf_name,
+                    row: row.duplicate(),
+                    col: col.duplicate(),
+                    width_elems,
+                    guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
+                    is_store: false,
+                },
+            );
             let load_coord = row.duplicate();
             out.push(CoreStmt::Inst {
                 site_id,
@@ -1192,21 +1541,33 @@ impl<'a> LowerCtx<'a> {
                     cache_hint,
                 },
             });
-            let scope = if addr_uniform { VarScope::CtaUniform } else { VarScope::ThreadLocal };
+            let scope = if addr_uniform {
+                VarScope::CtaUniform
+            } else {
+                VarScope::ThreadLocal
+            };
             if let Some(dst_op) = inst.operands.first() {
                 match dst_op {
                     Operand::Reg(dst) => {
                         let sym_var = if is_integer_ptx_inst(inst) {
-                            let min_v = if is_unsigned_ptx_inst(inst) { Some(0) } else { None };
+                            let min_v = if is_unsigned_ptx_inst(inst) {
+                                Some(0)
+                            } else {
+                                None
+                            };
                             Some(self.var_table.fresh("load", scope, min_v, None, None))
                         } else {
                             None
                         };
                         env.regs.insert(
                             dst.clone(),
-                            SymVal::LoadedVal { scope, coord: Some(load_coord), sym_var },
+                            SymVal::LoadedVal {
+                                scope,
+                                coord: Some(load_coord),
+                                sym_var,
+                            },
                         );
-                    },
+                    }
                     other => env.invalidate_dst(other, scope),
                 }
             }
@@ -1214,23 +1575,46 @@ impl<'a> LowerCtx<'a> {
         }
 
         // Shared load
-        let (region_id, byte_offset, _) =
+        let (region_id, byte_offset, inferred_swizzle) =
             self.resolve_shared_addr_op(inst.operands.get(1), env, site_id)?;
         let addr_uniform = byte_offset.is_cta_uniform();
         let load_coord = byte_offset.duplicate();
+        self.sites.shared_sites.insert(
+            site_id,
+            SharedSiteMeta {
+                region_id,
+                byte_offset: byte_offset.duplicate(),
+                width_bytes,
+                swizzle: inferred_swizzle.map(|s| (s.kind, 0, s.row_bytes)),
+                is_store: false,
+                is_cluster_async: false,
+            },
+        );
         out.push(CoreStmt::Inst {
             site_id,
-            inst: CoreInst::SharedLoad { region_id, byte_offset, width_bytes },
+            inst: CoreInst::SharedLoad {
+                region_id,
+                byte_offset,
+                width_bytes,
+            },
         });
-        let scope = if addr_uniform { VarScope::CtaUniform } else { VarScope::ThreadLocal };
+        let scope = if addr_uniform {
+            VarScope::CtaUniform
+        } else {
+            VarScope::ThreadLocal
+        };
         if let Some(dst_op) = inst.operands.first() {
             match dst_op {
                 Operand::Reg(dst) => {
                     env.regs.insert(
                         dst.clone(),
-                        SymVal::LoadedVal { scope, coord: Some(load_coord), sym_var: None },
+                        SymVal::LoadedVal {
+                            scope,
+                            coord: Some(load_coord),
+                            sym_var: None,
+                        },
                     );
-                },
+                }
                 other => env.invalidate_dst(other, scope),
             }
         }
@@ -1245,41 +1629,65 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<(), LowerError> {
         let site_id = inst.line;
         let is_global = inst.has_modifier("global");
-        let is_cluster_async = inst.has_modifier("async")
-            && inst.modifiers.iter().any(|m| m == "shared::cluster");
+        let is_cluster_async =
+            inst.has_modifier("async") && inst.modifiers.iter().any(|m| m == "shared::cluster");
         let is_shared = inst
             .modifiers
             .iter()
             .any(|m| m == "shared" || m.starts_with("shared::"));
 
         if inst.has_modifier("local") {
-            return Err(LowerError {
-                line: site_id,
-                message: format!(
+            return Err(LowerError::contract(
+                site_id,
+                format!(
                     "local store `{}` is outside canonical sm_120 PTX subset",
                     inst.full_mnemonic()
                 ),
-            });
+            ));
         }
         if !is_global && !is_shared {
-            out.push(CoreStmt::Inst { site_id, inst: CoreInst::ForbiddenGenericPointer });
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::ForbiddenGenericPointer,
+            });
             return Ok(());
         }
 
-        let width_bytes = ptx_load_store_bytes(inst).ok_or_else(|| LowerError {
-            line: site_id,
-            message: format!("cannot decode store byte width for `{}`", inst.full_mnemonic()),
+        let width_bytes = ptx_load_store_bytes(inst).ok_or_else(|| {
+            LowerError::contract(
+                site_id,
+                format!(
+                    "cannot decode store byte width for `{}`",
+                    inst.full_mnemonic()
+                ),
+            )
         })?;
 
         if is_cluster_async {
-            let (region_id, byte_offset, _) =
+            let (region_id, byte_offset, inferred_swizzle) =
                 self.resolve_shared_addr_op(inst.operands.first(), env, site_id)?;
             let (mb_region, mb_off, _) =
                 self.resolve_shared_addr_op(inst.operands.last(), env, site_id)?;
             let mb_id = self.alloc_mbarrier_id(mb_region, &mb_off, site_id)?;
+            self.sites.shared_sites.insert(
+                site_id,
+                SharedSiteMeta {
+                    region_id,
+                    byte_offset: byte_offset.duplicate(),
+                    width_bytes,
+                    swizzle: inferred_swizzle.map(|s| (s.kind, 0, s.row_bytes)),
+                    is_store: true,
+                    is_cluster_async: true,
+                },
+            );
             out.push(CoreStmt::Inst {
                 site_id,
-                inst: CoreInst::ClusterStoreAsync { region_id, mb_id, byte_offset, width_bytes },
+                inst: CoreInst::ClusterStoreAsync {
+                    region_id,
+                    mb_id,
+                    byte_offset,
+                    width_bytes,
+                },
             });
             return Ok(());
         }
@@ -1288,14 +1696,31 @@ impl<'a> LowerCtx<'a> {
             if inst.modifiers.iter().any(|m| m.contains("L2::cache_hint"))
                 && self.launch.cuda_minor_version < 4
             {
-                return Err(LowerError {
-                    line: site_id,
-                    message: "st.global L2::cache_hint is unsafe before CUDA 13.4".to_string(),
-                });
+                return Err(LowerError::contract(
+                    site_id,
+                    "st.global L2::cache_hint is unsafe before CUDA 13.4",
+                ));
             }
             let addr_sym = inst.operands.first().map(|o| self.eval_operand(o, env));
             let (buf_id, row, col, width_elems, addr_width, slot_expr) =
                 self.decompose_global_ptr(addr_sym, width_bytes);
+            let buf_name = self
+                .buffers_by_id
+                .get(&buf_id)
+                .map(|m| m.name.clone())
+                .unwrap_or_default();
+            self.sites.global_sites.insert(
+                site_id,
+                GlobalSiteMeta {
+                    buf_id,
+                    buf_name,
+                    row: row.duplicate(),
+                    col: col.duplicate(),
+                    width_elems,
+                    guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
+                    is_store: true,
+                },
+            );
             out.push(CoreStmt::Inst {
                 site_id,
                 inst: CoreInst::GlobalStore {
@@ -1310,11 +1735,26 @@ impl<'a> LowerCtx<'a> {
             return Ok(());
         }
 
-        let (region_id, byte_offset, _) =
+        let (region_id, byte_offset, inferred_swizzle) =
             self.resolve_shared_addr_op(inst.operands.first(), env, site_id)?;
+        self.sites.shared_sites.insert(
+            site_id,
+            SharedSiteMeta {
+                region_id,
+                byte_offset: byte_offset.duplicate(),
+                width_bytes,
+                swizzle: inferred_swizzle.map(|s| (s.kind, 0, s.row_bytes)),
+                is_store: true,
+                is_cluster_async: false,
+            },
+        );
         out.push(CoreStmt::Inst {
             site_id,
-            inst: CoreInst::SharedStore { region_id, byte_offset, width_bytes },
+            inst: CoreInst::SharedStore {
+                region_id,
+                byte_offset,
+                width_bytes,
+            },
         });
         Ok(())
     }
@@ -1327,10 +1767,10 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<(), LowerError> {
         let site_id = inst.line;
         if !inst.has_modifier("sync") || !inst.has_modifier("aligned") {
-            return Err(LowerError {
-                line: site_id,
-                message: format!("non-canonical ldmatrix `{}`", inst.full_mnemonic()),
-            });
+            return Err(LowerError::sync(
+                site_id,
+                format!("non-canonical ldmatrix `{}`", inst.full_mnemonic()),
+            ));
         }
         let (region_id, byte_offset, inferred_swizzle) =
             self.resolve_shared_addr_op(inst.operands.get(1), env, site_id)?;
@@ -1341,13 +1781,27 @@ impl<'a> LowerCtx<'a> {
         } else if let Some(rb) = infer_linear_smem_row_bytes(&byte_offset) {
             (SwizzleKind::Linear, rb)
         } else {
-            return Err(LowerError {
-                line: site_id,
-                message: "ldmatrix shared address has unproven row stride or unverified swizzle formula"
-                    .to_string(),
-            });
+            return Err(LowerError::memory(
+                site_id,
+                "ldmatrix shared address has unproven row stride or unverified swizzle formula",
+            ));
         };
-        let tile_rows = if inst.has_modifier("x4") || inst.has_modifier("x2") { 16 } else { 8 };
+        let tile_rows = if inst.has_modifier("x4") || inst.has_modifier("x2") {
+            16
+        } else {
+            8
+        };
+        self.sites.shared_sites.insert(
+            site_id,
+            SharedSiteMeta {
+                region_id,
+                byte_offset: byte_offset.duplicate(),
+                width_bytes: 16,
+                swizzle: Some((swizzle, tile_rows, row_bytes)),
+                is_store: false,
+                is_cluster_async: false,
+            },
+        );
 
         out.push(CoreStmt::Inst {
             site_id,
@@ -1375,18 +1829,18 @@ impl<'a> LowerCtx<'a> {
         out: &mut Vec<CoreStmt>,
     ) -> Result<(), LowerError> {
         let site_id = inst.line;
-        let desc = MmaDescriptor::parse(inst)
-            .map_err(|message| LowerError { line: site_id, message })?;
+        let desc =
+            MmaDescriptor::parse(inst).map_err(|message| LowerError::contract(site_id, message))?;
 
         // Enforce `OpSpec.numerics.min_acc_dtype` policy against the positional D accumulator type.
         if self.spec.numerics.min_acc_dtype == SpecDType::F32 && desc.d_dtype != DType::F32 {
-            return Err(LowerError {
-                line: site_id,
-                message: format!(
+            return Err(LowerError::numerics(
+                site_id,
+                format!(
                     "MMA accumulator dtype `{:?}` is narrower than OpSpec.numerics.min_acc_dtype (f32)",
                     desc.d_dtype
                 ),
-            });
+            ));
         }
 
         let lane_expr = expr_var(self.laneid_var, VarScope::ThreadLocal);
@@ -1426,17 +1880,21 @@ impl<'a> LowerCtx<'a> {
             Some(SymVal::LoadedVal { coord: Some(c), .. }) => c,
             Some(SymVal::Linear { expr, .. }) => expr,
             _ => {
-                let id = self.var_table.fresh("unk_sfa_row", VarScope::ThreadLocal, None, None, None);
+                let id =
+                    self.var_table
+                        .fresh("unk_sfa_row", VarScope::ThreadLocal, None, None, None);
                 expr_var(id, VarScope::ThreadLocal)
-            },
+            }
         };
         let sfb_col = match inst.operands.get(6).map(|o| self.eval_operand(o, env)) {
             Some(SymVal::LoadedVal { coord: Some(c), .. }) => c,
             Some(SymVal::Linear { expr, .. }) => expr,
             _ => {
-                let id = self.var_table.fresh("unk_sfb_col", VarScope::ThreadLocal, None, None, None);
+                let id =
+                    self.var_table
+                        .fresh("unk_sfb_col", VarScope::ThreadLocal, None, None, None);
                 expr_var(id, VarScope::ThreadLocal)
-            },
+            }
         };
         (sfa_row, sfb_col)
     }
@@ -1462,7 +1920,12 @@ impl<'a> LowerCtx<'a> {
                     return;
                 }
                 let Some(src_op) = inst.operands.get(1) else {
-                    env.regs.insert(dst, SymVal::Opaque { scope: VarScope::ThreadLocal });
+                    env.regs.insert(
+                        dst,
+                        SymVal::Opaque {
+                            scope: VarScope::ThreadLocal,
+                        },
+                    );
                     return;
                 };
                 let v = self.eval_operand(src_op, env);
@@ -1471,12 +1934,14 @@ impl<'a> LowerCtx<'a> {
                     return;
                 }
                 if op == "cvt" {
-                    let is_widening_u64 = inst.modifiers.windows(2).any(|w| {
-                        w[0] == "u64" && matches!(w[1].as_str(), "u32" | "u16" | "u8")
-                    });
-                    let is_widening_s64 = inst.modifiers.windows(2).any(|w| {
-                        w[0] == "s64" && matches!(w[1].as_str(), "s32" | "s16" | "s8")
-                    });
+                    let is_widening_u64 = inst
+                        .modifiers
+                        .windows(2)
+                        .any(|w| w[0] == "u64" && matches!(w[1].as_str(), "u32" | "u16" | "u8"));
+                    let is_widening_s64 = inst
+                        .modifiers
+                        .windows(2)
+                        .any(|w| w[0] == "s64" && matches!(w[1].as_str(), "s32" | "s16" | "s8"));
                     let is_narrowing_32 = inst.modifiers.first().is_some_and(|m| {
                         matches!(m.as_str(), "u32" | "s32" | "u16" | "s16" | "u8" | "s8")
                     });
@@ -1488,7 +1953,12 @@ impl<'a> LowerCtx<'a> {
                         {
                             env.regs.insert(dst, SymVal::Linear { expr: e, width: w });
                         } else {
-                            env.regs.insert(dst, SymVal::Opaque { scope: sym_scope(&v) });
+                            env.regs.insert(
+                                dst,
+                                SymVal::Opaque {
+                                    scope: sym_scope(&v),
+                                },
+                            );
                         }
                         return;
                     }
@@ -1496,7 +1966,12 @@ impl<'a> LowerCtx<'a> {
                         if let Some((e, w)) = self.sym_as_linear(&v) {
                             env.regs.insert(dst, SymVal::Linear { expr: e, width: w });
                         } else {
-                            env.regs.insert(dst, SymVal::Opaque { scope: sym_scope(&v) });
+                            env.regs.insert(
+                                dst,
+                                SymVal::Opaque {
+                                    scope: sym_scope(&v),
+                                },
+                            );
                         }
                         return;
                     }
@@ -1505,28 +1980,50 @@ impl<'a> LowerCtx<'a> {
                         if let Some((e, _)) = self.sym_as_linear(&v)
                             && expr_as_const(&e).is_some()
                         {
-                            env.regs.insert(dst, SymVal::Linear { expr: e, width: AddrWidth::U32Offset });
+                            env.regs.insert(
+                                dst,
+                                SymVal::Linear {
+                                    expr: e,
+                                    width: AddrWidth::U32Offset,
+                                },
+                            );
                         } else {
-                            env.regs.insert(dst, SymVal::Opaque { scope: sym_scope(&v) });
+                            env.regs.insert(
+                                dst,
+                                SymVal::Opaque {
+                                    scope: sym_scope(&v),
+                                },
+                            );
                         }
                         return;
                     }
-                    env.regs.insert(dst, SymVal::Opaque { scope: sym_scope(&v) });
+                    env.regs.insert(
+                        dst,
+                        SymVal::Opaque {
+                            scope: sym_scope(&v),
+                        },
+                    );
                     return;
                 }
-                env.regs.insert(dst, SymVal::Opaque { scope: sym_scope(&v) });
-            },
+                env.regs.insert(
+                    dst,
+                    SymVal::Opaque {
+                        scope: sym_scope(&v),
+                    },
+                );
+            }
             "mapa" => {
                 if let Some(src_op) = inst.operands.get(1) {
                     let v = self.eval_operand(src_op, env);
                     env.regs.insert(dst, v);
                 }
-            },
+            }
             "add" => {
                 if !is_integer_ptx_inst(inst) {
                     let s1 = inst.operands.get(1).map(|o| self.eval_operand(o, env));
                     let s2 = inst.operands.get(2).map(|o| self.eval_operand(o, env));
-                    let scope = combine_scopes(sym_scope_opt(s1.as_ref()), sym_scope_opt(s2.as_ref()));
+                    let scope =
+                        combine_scopes(sym_scope_opt(s1.as_ref()), sym_scope_opt(s2.as_ref()));
                     env.regs.insert(dst, SymVal::Opaque { scope });
                     return;
                 }
@@ -1535,10 +2032,15 @@ impl<'a> LowerCtx<'a> {
                 let is_u64 = inst.has_modifier("u64") || inst.has_modifier("s64");
                 let res = self.combine_add(a, b, is_u64);
                 env.regs.insert(dst, res);
-            },
+            }
             "sub" => {
                 if !is_integer_ptx_inst(inst) {
-                    env.regs.insert(dst, SymVal::Opaque { scope: VarScope::ThreadLocal });
+                    env.regs.insert(
+                        dst,
+                        SymVal::Opaque {
+                            scope: VarScope::ThreadLocal,
+                        },
+                    );
                     return;
                 }
                 let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
@@ -1549,18 +2051,30 @@ impl<'a> LowerCtx<'a> {
                     b.as_ref().and_then(|v| self.sym_as_linear(v)),
                 ) {
                     (Some((ea, wa)), Some((eb, wb))) => {
-                        let w = if is_u64 { combine_width(wa, wb) } else { AddrWidth::U32Offset };
-                        SymVal::Linear { expr: expr_sub(&ea, &eb), width: w }
-                    },
+                        let w = if is_u64 {
+                            combine_width(wa, wb)
+                        } else {
+                            AddrWidth::U32Offset
+                        };
+                        SymVal::Linear {
+                            expr: expr_sub(&ea, &eb),
+                            width: w,
+                        }
+                    }
                     _ => SymVal::Opaque {
                         scope: combine_scopes(sym_scope_opt(a.as_ref()), sym_scope_opt(b.as_ref())),
                     },
                 };
                 env.regs.insert(dst, res);
-            },
+            }
             "mul" => {
                 if !is_integer_ptx_inst(inst) {
-                    env.regs.insert(dst, SymVal::Opaque { scope: VarScope::ThreadLocal });
+                    env.regs.insert(
+                        dst,
+                        SymVal::Opaque {
+                            scope: VarScope::ThreadLocal,
+                        },
+                    );
                     return;
                 }
                 let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
@@ -1569,10 +2083,15 @@ impl<'a> LowerCtx<'a> {
                 let is_64 = inst.has_modifier("u64") || inst.has_modifier("s64");
                 let res = self.combine_mul(a, b, is_wide, is_64, is_unsigned_ptx_inst(inst));
                 env.regs.insert(dst, res);
-            },
+            }
             "mad" => {
                 if !is_integer_ptx_inst(inst) {
-                    env.regs.insert(dst, SymVal::Opaque { scope: VarScope::ThreadLocal });
+                    env.regs.insert(
+                        dst,
+                        SymVal::Opaque {
+                            scope: VarScope::ThreadLocal,
+                        },
+                    );
                     return;
                 }
                 let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
@@ -1583,7 +2102,7 @@ impl<'a> LowerCtx<'a> {
                 let prod = self.combine_mul(a, b, is_wide, is_64, is_unsigned_ptx_inst(inst));
                 let res = self.combine_add(Some(prod), c, is_wide || is_64);
                 env.regs.insert(dst, res);
-            },
+            }
             "shl" => {
                 let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
                 let b = inst.operands.get(2).map(|o| self.eval_operand(o, env));
@@ -1602,7 +2121,10 @@ impl<'a> LowerCtx<'a> {
                         let factor = 1i64 << shift;
                         let res = self.combine_mul(
                             a,
-                            Some(SymVal::Linear { expr: expr_const(factor), width: AddrWidth::U64Offset }),
+                            Some(SymVal::Linear {
+                                expr: expr_const(factor),
+                                width: AddrWidth::U64Offset,
+                            }),
                             false,
                             is_64,
                             true,
@@ -1611,8 +2133,13 @@ impl<'a> LowerCtx<'a> {
                         return;
                     }
                 }
-                env.regs.insert(dst, SymVal::Opaque { scope: sym_scope_opt(a.as_ref()) });
-            },
+                env.regs.insert(
+                    dst,
+                    SymVal::Opaque {
+                        scope: sym_scope_opt(a.as_ref()),
+                    },
+                );
+            }
             "shr" => {
                 let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
                 let b = inst.operands.get(2).map(|o| self.eval_operand(o, env));
@@ -1664,17 +2191,29 @@ impl<'a> LowerCtx<'a> {
                             ],
                             constant: 0,
                         };
-                        env.regs.insert(dst, SymVal::Linear { expr: e, width: AddrWidth::U64Offset });
+                        env.regs.insert(
+                            dst,
+                            SymVal::Linear {
+                                expr: e,
+                                width: AddrWidth::U64Offset,
+                            },
+                        );
                         return;
                     }
                 }
-                env.regs.insert(dst, SymVal::Opaque { scope: sym_scope_opt(a.as_ref()) });
-            },
+                env.regs.insert(
+                    dst,
+                    SymVal::Opaque {
+                        scope: sym_scope_opt(a.as_ref()),
+                    },
+                );
+            }
             "and" => {
                 if inst.has_modifier("pred") {
                     let pa = self.eval_pred_op(inst.operands.get(1), env);
                     let pb = self.eval_pred_op(inst.operands.get(2), env);
-                    env.preds.insert(dst, PredVal::And(Box::new(pa), Box::new(pb)));
+                    env.preds
+                        .insert(dst, PredVal::And(Box::new(pa), Box::new(pb)));
                     return;
                 }
                 let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
@@ -1727,37 +2266,65 @@ impl<'a> LowerCtx<'a> {
                             ],
                             constant: 0,
                         };
-                        env.regs.insert(dst, SymVal::Linear { expr: e, width: AddrWidth::U64Offset });
+                        env.regs.insert(
+                            dst,
+                            SymVal::Linear {
+                                expr: e,
+                                width: AddrWidth::U64Offset,
+                            },
+                        );
                         return;
                     }
                     // Recognize XOR swizzle mask `row & {1, 3, 7}`!
                     if let Some(m @ (1 | 3 | 7)) = mask {
-                        env.regs.insert(dst, SymVal::XorSwizzleTerm { row: ea, mask: m });
+                        env.regs
+                            .insert(dst, SymVal::XorSwizzleTerm { row: ea, mask: m });
                         return;
                     }
                 }
-                env.regs.insert(dst, SymVal::Opaque { scope: sym_scope_opt(a.as_ref()) });
-            },
+                env.regs.insert(
+                    dst,
+                    SymVal::Opaque {
+                        scope: sym_scope_opt(a.as_ref()),
+                    },
+                );
+            }
             "or" => {
                 if inst.has_modifier("pred") {
                     let pa = self.eval_pred_op(inst.operands.get(1), env);
                     let pb = self.eval_pred_op(inst.operands.get(2), env);
-                    env.preds.insert(dst, PredVal::Or(Box::new(pa), Box::new(pb)));
+                    env.preds
+                        .insert(dst, PredVal::Or(Box::new(pa), Box::new(pb)));
                     return;
                 }
-                env.regs.insert(dst, SymVal::Opaque { scope: VarScope::ThreadLocal });
-            },
+                env.regs.insert(
+                    dst,
+                    SymVal::Opaque {
+                        scope: VarScope::ThreadLocal,
+                    },
+                );
+            }
             "not" => {
                 if inst.has_modifier("pred") {
                     let pa = self.eval_pred_op(inst.operands.get(1), env);
                     env.preds.insert(dst, pa.negated());
                     return;
                 }
-                env.regs.insert(dst, SymVal::Opaque { scope: VarScope::ThreadLocal });
-            },
+                env.regs.insert(
+                    dst,
+                    SymVal::Opaque {
+                        scope: VarScope::ThreadLocal,
+                    },
+                );
+            }
             "xor" => {
                 if inst.has_modifier("pred") {
-                    env.preds.insert(dst, PredVal::Opaque { scope: VarScope::ThreadLocal });
+                    env.preds.insert(
+                        dst,
+                        PredVal::Opaque {
+                            scope: VarScope::ThreadLocal,
+                        },
+                    );
                     return;
                 }
                 let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
@@ -1769,12 +2336,20 @@ impl<'a> LowerCtx<'a> {
                 // Recognize verified shared-memory XOR swizzle: `SharedPtr ^ XorSwizzleTerm`!
                 match (&a, &b) {
                     (
-                        Some(SymVal::SharedPtr { region_id, byte_offset, .. }),
+                        Some(SymVal::SharedPtr {
+                            region_id,
+                            byte_offset,
+                            ..
+                        }),
                         Some(SymVal::XorSwizzleTerm { mask, .. }),
                     )
                     | (
                         Some(SymVal::XorSwizzleTerm { mask, .. }),
-                        Some(SymVal::SharedPtr { region_id, byte_offset, .. }),
+                        Some(SymVal::SharedPtr {
+                            region_id,
+                            byte_offset,
+                            ..
+                        }),
                     ) => {
                         if let Some(sw) = verify_xor_swizzle(byte_offset, *mask) {
                             env.regs.insert(
@@ -1791,12 +2366,15 @@ impl<'a> LowerCtx<'a> {
                         env.regs.insert(
                             dst,
                             SymVal::Opaque {
-                                scope: combine_scopes(sym_scope_opt(a.as_ref()), sym_scope_opt(b.as_ref())),
+                                scope: combine_scopes(
+                                    sym_scope_opt(a.as_ref()),
+                                    sym_scope_opt(b.as_ref()),
+                                ),
                             },
                         );
                         return;
-                    },
-                    _ => {},
+                    }
+                    _ => {}
                 }
                 if let (Some((ea, wa)), Some((eb, wb))) = (
                     a.as_ref().and_then(|v| self.sym_as_linear(v)),
@@ -1805,13 +2383,16 @@ impl<'a> LowerCtx<'a> {
                 {
                     env.regs.insert(
                         dst,
-                        SymVal::Linear { expr: expr_const(ca ^ cb), width: combine_width(wa, wb) },
+                        SymVal::Linear {
+                            expr: expr_const(ca ^ cb),
+                            width: combine_width(wa, wb),
+                        },
                     );
                     return;
                 }
                 let scope = combine_scopes(sym_scope_opt(a.as_ref()), sym_scope_opt(b.as_ref()));
                 env.regs.insert(dst, SymVal::Opaque { scope });
-            },
+            }
             "setp" => {
                 let cmp_op = parse_setp_cmp(&inst.modifiers);
                 let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
@@ -1829,16 +2410,24 @@ impl<'a> LowerCtx<'a> {
                             || (self.var_table.expr_is_provably_nonneg(&ea)
                                 && self.var_table.expr_is_provably_nonneg(&eb))
                         {
-                            PredVal::Cmp(LinearCmp { lhs: ea, op: op_k, rhs: eb })
+                            let cmp = LinearCmp {
+                                lhs: ea,
+                                op: op_k,
+                                rhs: eb,
+                            };
+                            self.sites.setp_cmps.insert(inst.line, cmp.duplicate());
+                            PredVal::Cmp(cmp)
                         } else {
-                            PredVal::Opaque { scope: combine_scopes(expr_scope(&ea), expr_scope(&eb)) }
+                            PredVal::Opaque {
+                                scope: combine_scopes(expr_scope(&ea), expr_scope(&eb)),
+                            }
                         }
-                    },
+                    }
                     _ => {
                         let scope =
                             combine_scopes(sym_scope_opt(a.as_ref()), sym_scope_opt(b.as_ref()));
                         PredVal::Opaque { scope }
-                    },
+                    }
                 };
                 let pv = if inst.has_modifier("and") {
                     let q = self.eval_pred_op(inst.operands.get(3), env);
@@ -1850,7 +2439,61 @@ impl<'a> LowerCtx<'a> {
                     pv
                 };
                 env.preds.insert(dst, pv);
-            },
+            }
+            "max" if is_integer_ptx_inst(inst) => {
+                let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+                let b = inst.operands.get(2).map(|o| self.eval_operand(o, env));
+                if let (Some((ea, wa)), Some((eb, wb))) = (
+                    a.as_ref().and_then(|v| self.sym_as_linear(v)),
+                    b.as_ref().and_then(|v| self.sym_as_linear(v)),
+                ) {
+                    let clamp_expr = if expr_as_const(&eb) == Some(0) {
+                        Some((ea, wa))
+                    } else if expr_as_const(&ea) == Some(0) {
+                        Some((eb, wb))
+                    } else {
+                        None
+                    };
+                    if let Some((raw_e, width)) = clamp_expr {
+                        let scope = expr_scope(&raw_e);
+                        let cid = self
+                            .var_table
+                            .fresh("clamp_nonneg", scope, Some(0), None, None);
+                        self.var_table.add_cmp(LinearCmp {
+                            lhs: expr_var(cid, scope),
+                            op: CmpOp::Ge,
+                            rhs: raw_e.duplicate(),
+                        });
+                        if raw_e.terms.len() == 1
+                            && raw_e.terms[0].coeff == 1
+                            && raw_e.constant <= 0
+                            && self
+                                .var_table
+                                .get(raw_e.terms[0].var_id)
+                                .and_then(|v| v.min_val)
+                                .is_some_and(|mn| mn >= 0)
+                        {
+                            let t = raw_e.terms[0];
+                            self.var_table.add_cmp(LinearCmp {
+                                lhs: expr_var(cid, scope),
+                                op: CmpOp::Le,
+                                rhs: expr_var(t.var_id, t.scope),
+                            });
+                        }
+                        self.sites.clamp_raw_lower.insert(cid, raw_e);
+                        env.regs.insert(
+                            dst,
+                            SymVal::Linear {
+                                expr: expr_var(cid, scope),
+                                width,
+                            },
+                        );
+                        return;
+                    }
+                }
+                let scope = combine_scopes(sym_scope_opt(a.as_ref()), sym_scope_opt(b.as_ref()));
+                env.regs.insert(dst, SymVal::Opaque { scope });
+            }
             _ => {
                 // Other explicitly allowlisted pure ALU opcodes (`fma`, `div`, `rsqrt`, `ex2`, etc.).
                 let mut scope = VarScope::CtaUniform;
@@ -1859,7 +2502,7 @@ impl<'a> LowerCtx<'a> {
                     scope = combine_scopes(scope, sym_scope(&sv));
                 }
                 env.regs.insert(dst, SymVal::Opaque { scope });
-            },
+            }
         }
     }
 
@@ -1867,22 +2510,47 @@ impl<'a> LowerCtx<'a> {
         let la = a.as_ref().and_then(|v| self.sym_as_linear(v));
         let lb = b.as_ref().and_then(|v| self.sym_as_linear(v));
         if let (Some((ea, wa)), Some((eb, wb))) = (la, lb) {
-            let w = if is_u64 { combine_width(wa, wb) } else { AddrWidth::U32Offset };
-            return SymVal::Linear { expr: expr_add(&ea, &eb), width: w };
+            let w = if is_u64 {
+                combine_width(wa, wb)
+            } else {
+                AddrWidth::U32Offset
+            };
+            return SymVal::Linear {
+                expr: expr_add(&ea, &eb),
+                width: w,
+            };
         }
         match (a, b) {
             (
-                Some(SymVal::RowCol { row, stride_var, col, scale_bytes, addr_width }),
+                Some(SymVal::RowCol {
+                    row,
+                    stride_var,
+                    col,
+                    scale_bytes,
+                    addr_width,
+                }),
                 Some(ref other),
             )
             | (
                 Some(ref other),
-                Some(SymVal::RowCol { row, stride_var, col, scale_bytes, addr_width }),
+                Some(SymVal::RowCol {
+                    row,
+                    stride_var,
+                    col,
+                    scale_bytes,
+                    addr_width,
+                }),
             ) if self.sym_as_linear(other).is_some() => {
                 let Some((ec, wc)) = self.sym_as_linear(other) else {
-                    return SymVal::Opaque { scope: VarScope::ThreadLocal };
+                    return SymVal::Opaque {
+                        scope: VarScope::ThreadLocal,
+                    };
                 };
-                let w = if is_u64 { combine_width(addr_width, wc) } else { AddrWidth::U32Offset };
+                let w = if is_u64 {
+                    combine_width(addr_width, wc)
+                } else {
+                    AddrWidth::U32Offset
+                };
                 if let Some(scaled_c) = expr_div_exact(&ec, scale_bytes) {
                     SymVal::RowCol {
                         row,
@@ -1892,19 +2560,35 @@ impl<'a> LowerCtx<'a> {
                         addr_width: w,
                     }
                 } else {
-                    SymVal::Opaque { scope: combine_scopes(expr_scope(&row), expr_scope(&ec)) }
+                    SymVal::Opaque {
+                        scope: combine_scopes(expr_scope(&row), expr_scope(&ec)),
+                    }
                 }
-            },
+            }
             (
-                Some(SymVal::GlobalPtr { buf_id, byte_offset, row_col, addr_width, slot_expr }),
+                Some(SymVal::GlobalPtr {
+                    buf_id,
+                    byte_offset,
+                    row_col,
+                    addr_width,
+                    slot_expr,
+                }),
                 Some(ref other),
             )
             | (
                 Some(ref other),
-                Some(SymVal::GlobalPtr { buf_id, byte_offset, row_col, addr_width, slot_expr }),
+                Some(SymVal::GlobalPtr {
+                    buf_id,
+                    byte_offset,
+                    row_col,
+                    addr_width,
+                    slot_expr,
+                }),
             ) if self.sym_as_linear(other).is_some() => {
                 let Some((off, ow)) = self.sym_as_linear(other) else {
-                    return SymVal::Opaque { scope: VarScope::ThreadLocal };
+                    return SymVal::Opaque {
+                        scope: VarScope::ThreadLocal,
+                    };
                 };
                 let next_width = if !is_u64 {
                     AddrWidth::U32Offset
@@ -1912,7 +2596,10 @@ impl<'a> LowerCtx<'a> {
                     combine_width(addr_width, ow)
                 };
                 let elem_b = i64::from(
-                    self.buffers_by_id.get(&buf_id).map(|m| m.elem_bytes).unwrap_or(1),
+                    self.buffers_by_id
+                        .get(&buf_id)
+                        .map(|m| m.elem_bytes)
+                        .unwrap_or(1),
                 );
                 let next_rc = row_col.and_then(|(r, c)| {
                     expr_div_exact(&off, elem_b).map(|dc| (r, expr_add(&c, &dc)))
@@ -1924,14 +2611,38 @@ impl<'a> LowerCtx<'a> {
                     addr_width: next_width,
                     slot_expr,
                 }
-            },
+            }
             (
-                Some(SymVal::GlobalPtr { buf_id, byte_offset, addr_width: base_w, slot_expr, .. }),
-                Some(SymVal::RowCol { row, stride_var, col, scale_bytes, addr_width: idx_w }),
+                Some(SymVal::GlobalPtr {
+                    buf_id,
+                    byte_offset,
+                    addr_width: base_w,
+                    slot_expr,
+                    ..
+                }),
+                Some(SymVal::RowCol {
+                    row,
+                    stride_var,
+                    col,
+                    scale_bytes,
+                    addr_width: idx_w,
+                }),
             )
             | (
-                Some(SymVal::RowCol { row, stride_var, col, scale_bytes, addr_width: idx_w }),
-                Some(SymVal::GlobalPtr { buf_id, byte_offset, addr_width: base_w, slot_expr, .. }),
+                Some(SymVal::RowCol {
+                    row,
+                    stride_var,
+                    col,
+                    scale_bytes,
+                    addr_width: idx_w,
+                }),
+                Some(SymVal::GlobalPtr {
+                    buf_id,
+                    byte_offset,
+                    addr_width: base_w,
+                    slot_expr,
+                    ..
+                }),
             ) => {
                 let meta = self.buffers_by_id.get(&buf_id);
                 let elem_b = i64::from(meta.map(|m| m.elem_bytes).unwrap_or(1));
@@ -1963,28 +2674,40 @@ impl<'a> LowerCtx<'a> {
                         slot_expr: None,
                     }
                 }
-            },
+            }
             (
-                Some(SymVal::SharedPtr { region_id, byte_offset, swizzle }),
+                Some(SymVal::SharedPtr {
+                    region_id,
+                    byte_offset,
+                    swizzle,
+                }),
                 Some(ref other),
             )
             | (
                 Some(ref other),
-                Some(SymVal::SharedPtr { region_id, byte_offset, swizzle }),
+                Some(SymVal::SharedPtr {
+                    region_id,
+                    byte_offset,
+                    swizzle,
+                }),
             ) if self.sym_as_linear(other).is_some() => {
                 let Some((off, _)) = self.sym_as_linear(other) else {
-                    return SymVal::Opaque { scope: VarScope::ThreadLocal };
+                    return SymVal::Opaque {
+                        scope: VarScope::ThreadLocal,
+                    };
                 };
                 SymVal::SharedPtr {
                     region_id,
                     byte_offset: expr_add(&byte_offset, &off),
-                    swizzle: if swizzle.is_some() && expr_as_const(&off).is_some_and(|c| c % 16 == 0) {
+                    swizzle: if swizzle.is_some()
+                        && expr_as_const(&off).is_some_and(|c| c % 16 == 0)
+                    {
                         swizzle
                     } else {
                         None
                     },
                 }
-            },
+            }
             (a, b) => SymVal::Opaque {
                 scope: combine_scopes(sym_scope_opt(a.as_ref()), sym_scope_opt(b.as_ref())),
             },
@@ -2008,7 +2731,9 @@ impl<'a> LowerCtx<'a> {
                 && (!self.var_table.expr_is_provably_nonneg(&ea)
                     || !self.var_table.expr_is_provably_nonneg(&eb))
             {
-                return SymVal::Opaque { scope: combine_scopes(expr_scope(&ea), expr_scope(&eb)) };
+                return SymVal::Opaque {
+                    scope: combine_scopes(expr_scope(&ea), expr_scope(&eb)),
+                };
             }
             let width = if is_wide || is_64 {
                 combine_width(wa, wb)
@@ -2016,10 +2741,16 @@ impl<'a> LowerCtx<'a> {
                 AddrWidth::U32Offset
             };
             if let Some(ca) = expr_as_const(&ea) {
-                return SymVal::Linear { expr: expr_scale(&eb, ca), width };
+                return SymVal::Linear {
+                    expr: expr_scale(&eb, ca),
+                    width,
+                };
             }
             if let Some(cb) = expr_as_const(&eb) {
-                return SymVal::Linear { expr: expr_scale(&ea, cb), width };
+                return SymVal::Linear {
+                    expr: expr_scale(&ea, cb),
+                    width,
+                };
             }
             if let Some((row, stride_var, scale_bytes)) = self.match_stride_mul(&ea, &eb) {
                 return SymVal::RowCol {
@@ -2039,19 +2770,35 @@ impl<'a> LowerCtx<'a> {
                     addr_width: width,
                 };
             }
-            return SymVal::Opaque { scope: combine_scopes(expr_scope(&ea), expr_scope(&eb)) };
+            return SymVal::Opaque {
+                scope: combine_scopes(expr_scope(&ea), expr_scope(&eb)),
+            };
         }
         match (a, b) {
             (
-                Some(SymVal::RowCol { row, stride_var, col, scale_bytes, addr_width }),
+                Some(SymVal::RowCol {
+                    row,
+                    stride_var,
+                    col,
+                    scale_bytes,
+                    addr_width,
+                }),
                 Some(ref other),
             )
             | (
                 Some(ref other),
-                Some(SymVal::RowCol { row, stride_var, col, scale_bytes, addr_width }),
+                Some(SymVal::RowCol {
+                    row,
+                    stride_var,
+                    col,
+                    scale_bytes,
+                    addr_width,
+                }),
             ) if self.sym_as_linear(other).is_some() => {
                 let Some((ef, wf)) = self.sym_as_linear(other) else {
-                    return SymVal::Opaque { scope: VarScope::ThreadLocal };
+                    return SymVal::Opaque {
+                        scope: VarScope::ThreadLocal,
+                    };
                 };
                 if let Some(f) = expr_as_const(&ef) {
                     let next_w = if is_wide || is_64 {
@@ -2067,9 +2814,11 @@ impl<'a> LowerCtx<'a> {
                         addr_width: next_w,
                     }
                 } else {
-                    SymVal::Opaque { scope: combine_scopes(expr_scope(&row), expr_scope(&ef)) }
+                    SymVal::Opaque {
+                        scope: combine_scopes(expr_scope(&row), expr_scope(&ef)),
+                    }
                 }
-            },
+            }
             (a, b) => SymVal::Opaque {
                 scope: combine_scopes(sym_scope_opt(a.as_ref()), sym_scope_opt(b.as_ref())),
             },
@@ -2098,13 +2847,13 @@ impl<'a> LowerCtx<'a> {
 
     fn eval_pred_op(&self, op: Option<&Operand>, env: &SymEnv) -> PredVal {
         match op {
-            Some(Operand::Reg(r)) => env
-                .preds
-                .get(r)
-                .cloned()
-                .unwrap_or(PredVal::Opaque { scope: VarScope::ThreadLocal }),
+            Some(Operand::Reg(r)) => env.preds.get(r).cloned().unwrap_or(PredVal::Opaque {
+                scope: VarScope::ThreadLocal,
+            }),
             Some(Operand::ImmInt(v)) => PredVal::Const(*v != 0),
-            _ => PredVal::Opaque { scope: VarScope::ThreadLocal },
+            _ => PredVal::Opaque {
+                scope: VarScope::ThreadLocal,
+            },
         }
     }
 
@@ -2112,9 +2861,22 @@ impl<'a> LowerCtx<'a> {
         &mut self,
         sym: Option<SymVal>,
         width_bytes: u32,
-    ) -> (u32, LinearExpr, LinearExpr, u32, AddrWidth, Option<LinearExpr>) {
+    ) -> (
+        u32,
+        LinearExpr,
+        LinearExpr,
+        u32,
+        AddrWidth,
+        Option<LinearExpr>,
+    ) {
         match sym {
-            Some(SymVal::GlobalPtr { buf_id, byte_offset, row_col, addr_width, slot_expr }) => {
+            Some(SymVal::GlobalPtr {
+                buf_id,
+                byte_offset,
+                row_col,
+                addr_width,
+                slot_expr,
+            }) => {
                 let Some(meta) = self.buffers_by_id.get(&buf_id) else {
                     return (
                         buf_id,
@@ -2134,26 +2896,27 @@ impl<'a> LowerCtx<'a> {
 
                 // Extract true outermost slot coordinate for 3D+ `null_slot_protected` buffers
                 // (never conflating `hist * slot + k` with `slot`!).
-                let extract_slot = |elem_off: Option<&LinearExpr>, r_2d: &LinearExpr| -> Option<LinearExpr> {
-                    if !null_prot {
-                        return None;
-                    }
-                    if let Some(se) = slot_expr.as_ref() {
-                        return Some(se.duplicate());
-                    }
-                    if is_nd_gt2 {
-                        let stride = outer_stride?;
-                        let eo = elem_off?;
-                        let (outer_q, _) = split_by_constant_stride(eo, stride);
-                        if outer_q.terms.is_empty() && outer_q.constant == 0 {
-                            None
-                        } else {
-                            Some(outer_q)
+                let extract_slot =
+                    |elem_off: Option<&LinearExpr>, r_2d: &LinearExpr| -> Option<LinearExpr> {
+                        if !null_prot {
+                            return None;
                         }
-                    } else {
-                        Some(r_2d.duplicate())
-                    }
-                };
+                        if let Some(se) = slot_expr.as_ref() {
+                            return Some(se.duplicate());
+                        }
+                        if is_nd_gt2 {
+                            let stride = outer_stride?;
+                            let eo = elem_off?;
+                            let (outer_q, _) = split_by_constant_stride(eo, stride);
+                            if outer_q.terms.is_empty() && outer_q.constant == 0 {
+                                None
+                            } else {
+                                Some(outer_q)
+                            }
+                        } else {
+                            Some(r_2d.duplicate())
+                        }
+                    };
 
                 let elem_off_opt = byte_offset
                     .as_ref()
@@ -2186,7 +2949,9 @@ impl<'a> LowerCtx<'a> {
                 }
 
                 // Unresolved offset: fail closed via unconstrained fresh col variable (and `None` slot).
-                let unk = self.var_table.fresh("unk_col", VarScope::ThreadLocal, None, None, None);
+                let unk = self
+                    .var_table
+                    .fresh("unk_col", VarScope::ThreadLocal, None, None, None);
                 (
                     buf_id,
                     expr_const(0),
@@ -2195,7 +2960,7 @@ impl<'a> LowerCtx<'a> {
                     addr_width,
                     None,
                 )
-            },
+            }
             _ => (
                 u32::MAX,
                 expr_const(0),
@@ -2214,21 +2979,23 @@ impl<'a> LowerCtx<'a> {
         line: u32,
     ) -> Result<(u32, LinearExpr, Option<super::sym::InferredSwizzle>), LowerError> {
         let Some(op) = op else {
-            return Err(LowerError {
+            return Err(LowerError::memory(
                 line,
-                message: "missing shared-memory address operand".to_string(),
-            });
+                "missing shared-memory address operand",
+            ));
         };
         match self.eval_operand(op, env) {
-            SymVal::SharedPtr { region_id, byte_offset, swizzle } => {
-                Ok((region_id, byte_offset, swizzle))
-            },
-            _ => Err(LowerError {
+            SymVal::SharedPtr {
+                region_id,
+                byte_offset,
+                swizzle,
+            } => Ok((region_id, byte_offset, swizzle)),
+            _ => Err(LowerError::memory(
                 line,
-                message: format!(
+                format!(
                     "shared-memory operand `{op}` does not derive from a declared `.shared` symbol"
                 ),
-            }),
+            )),
         }
     }
 
@@ -2240,22 +3007,22 @@ impl<'a> LowerCtx<'a> {
 
     fn extract_shfl_subwarp_width(&self, inst: &PtxInst, env: &SymEnv) -> Result<u32, LowerError> {
         let Some(op) = inst.operands.get(3) else {
-            return Err(LowerError {
-                line: inst.line,
-                message: "shfl.sync missing clamp/segmask operand".to_string(),
-            });
+            return Err(LowerError::sync(
+                inst.line,
+                "shfl.sync missing clamp/segmask operand",
+            ));
         };
         let Some((e, _)) = self.sym_as_linear(&self.eval_operand(op, env)) else {
-            return Err(LowerError {
-                line: inst.line,
-                message: "shfl.sync requires a constant clamp/segmask operand".to_string(),
-            });
+            return Err(LowerError::sync(
+                inst.line,
+                "shfl.sync requires a constant clamp/segmask operand",
+            ));
         };
         let Some(c) = expr_as_const(&e) else {
-            return Err(LowerError {
-                line: inst.line,
-                message: "shfl.sync requires a constant clamp/segmask operand".to_string(),
-            });
+            return Err(LowerError::sync(
+                inst.line,
+                "shfl.sync requires a constant clamp/segmask operand",
+            ));
         };
         let segmask = ((c >> 8) & 0x1f) as u32;
         Ok(32u32.saturating_sub(segmask))
@@ -2274,18 +3041,20 @@ impl<'a> LowerCtx<'a> {
         depth: usize,
     ) -> Result<(), LowerError> {
         if depth > 64 {
-            return Err(LowerError {
-                line: 1,
-                message: "control-flow nesting exceeds canonical depth limit (64)".to_string(),
-            });
+            return Err(LowerError::contract(
+                1,
+                "control-flow nesting exceeds canonical depth limit (64)",
+            ));
         }
+        let region_guard_mark = self.path_guards.len();
         let mut visited_in_region = BTreeSet::new();
         while Some(cur) != stop {
             if !visited_in_region.insert(cur) {
-                return Err(LowerError {
-                    line: 1,
-                    message: format!("unexpected cycle revisit at basic block {cur}"),
-                });
+                self.path_guards.truncate(region_guard_mark);
+                return Err(LowerError::contract(
+                    1,
+                    format!("unexpected cycle revisit at basic block {cur}"),
+                ));
             }
 
             // 1. Check if `cur` is a natural loop header not yet entered.
@@ -2318,9 +3087,13 @@ impl<'a> LowerCtx<'a> {
                 if let Some(guard) = &inst.guard {
                     let pred = self.eval_pred(guard, env);
                     let mut then_env = env.clone();
-                    then_env.active_lanes_mask = self.refine_lane_mask(&pred, env.active_lanes_mask);
+                    then_env.active_lanes_mask =
+                        self.refine_lane_mask(&pred, env.active_lanes_mask);
                     let mut then_body = Vec::new();
+                    let gmark = self.path_guards.len();
+                    push_pred_guards(&pred, &mut self.path_guards);
                     self.lower_inst(inst, &mut then_env, &mut then_body, false)?;
+                    self.path_guards.truncate(gmark);
                     if !then_body.is_empty() {
                         self.emit_guarded_if(inst.line, &pred, then_body, Vec::new(), out);
                     }
@@ -2328,6 +3101,7 @@ impl<'a> LowerCtx<'a> {
                     if inst.opcode == "ret" || inst.opcode == "exit" {
                         let neg = pred.negated();
                         env.active_lanes_mask = self.refine_lane_mask(&neg, env.active_lanes_mask);
+                        push_pred_guards(&neg, &mut self.path_guards);
                     } else {
                         // Conservatively join register/predicate updates from the guarded inst!
                         let saved_mask = env.active_lanes_mask;
@@ -2347,21 +3121,33 @@ impl<'a> LowerCtx<'a> {
                         break;
                     }
                     cur = *nxt;
-                },
-                Terminator::CondBranch { guard, line, target, fallthrough } => {
+                }
+                Terminator::CondBranch {
+                    guard,
+                    line,
+                    target,
+                    fallthrough,
+                } => {
                     let pred = self.eval_pred(guard, env);
                     let merge = cfg.immediate_postdom(cur);
                     let branch_stop = match (merge, stop) {
                         (Some(m), Some(s)) => {
-                            if cfg.dag_postdom[m].contains(&s) { Some(m) } else { Some(s) }
-                        },
+                            if cfg.dag_postdom[m].contains(&s) {
+                                Some(m)
+                            } else {
+                                Some(s)
+                            }
+                        }
                         (Some(m), None) => Some(m),
                         (None, s) => s,
                     };
 
+                    let gmark = self.path_guards.len();
                     let mut then_env = env.clone();
-                    then_env.active_lanes_mask = self.refine_lane_mask(&pred, env.active_lanes_mask);
+                    then_env.active_lanes_mask =
+                        self.refine_lane_mask(&pred, env.active_lanes_mask);
                     let mut then_body = Vec::new();
+                    push_pred_guards(&pred, &mut self.path_guards);
                     self.lower_region(
                         cfg,
                         *target,
@@ -2371,12 +3157,14 @@ impl<'a> LowerCtx<'a> {
                         &mut then_body,
                         depth + 1,
                     )?;
+                    self.path_guards.truncate(gmark);
 
                     let neg_pred = pred.negated();
                     let mut else_env = env.clone();
                     else_env.active_lanes_mask =
                         self.refine_lane_mask(&neg_pred, env.active_lanes_mask);
                     let mut else_body = Vec::new();
+                    push_pred_guards(&neg_pred, &mut self.path_guards);
                     self.lower_region(
                         cfg,
                         *fallthrough,
@@ -2386,6 +3174,7 @@ impl<'a> LowerCtx<'a> {
                         &mut else_body,
                         depth + 1,
                     )?;
+                    self.path_guards.truncate(gmark);
 
                     let then_rets = body_always_returns(&then_body);
                     let else_rets = body_always_returns(&else_body);
@@ -2393,8 +3182,10 @@ impl<'a> LowerCtx<'a> {
 
                     if then_rets && !else_rets {
                         *env = else_env;
+                        push_pred_guards(&neg_pred, &mut self.path_guards);
                     } else if !then_rets && else_rets {
                         *env = then_env;
+                        push_pred_guards(&pred, &mut self.path_guards);
                     } else {
                         *env = join_sym_envs(env, &then_env, &else_env);
                     }
@@ -2402,9 +3193,10 @@ impl<'a> LowerCtx<'a> {
                         Some(m) => cur = m,
                         None => break,
                     }
-                },
+                }
             }
         }
+        self.path_guards.truncate(region_guard_mark);
         Ok(())
     }
 
@@ -2428,13 +3220,10 @@ impl<'a> LowerCtx<'a> {
             }
         }
         let Some(&exit_bb) = exits.iter().next() else {
-            return Err(LowerError {
-                line: 1,
-                message: "natural loop missing exit block".to_string(),
-            });
+            return Err(LowerError::contract(1, "natural loop missing exit block"));
         };
 
-        self.prepare_loop_induction_env(cfg, header, loop_nodes, env);
+        let induction_vars = self.prepare_loop_induction_env(cfg, header, loop_nodes, env);
 
         let mut next_active = active_loops.clone();
         next_active.insert(header);
@@ -2447,29 +3236,52 @@ impl<'a> LowerCtx<'a> {
             self.update_dataflow(inst, &mut body_env);
         }
 
-        let (site_id, loop_cond, body_start) = match &hdr_bb.term {
-            Terminator::CondBranch { guard, line, target, fallthrough } => {
+        let (site_id, cont_pred, loop_cond, body_start) = match &hdr_bb.term {
+            Terminator::CondBranch {
+                guard,
+                line,
+                target,
+                fallthrough,
+            } => {
                 let pred = self.eval_pred(guard, &body_env);
                 if *target == exit_bb {
-                    let cont_pred = pred.negated();
+                    let cont = pred.negated();
                     body_env.active_lanes_mask =
-                        self.refine_lane_mask(&cont_pred, body_env.active_lanes_mask);
-                    (*line, pred_to_branch_cond(&cont_pred), *fallthrough)
+                        self.refine_lane_mask(&cont, body_env.active_lanes_mask);
+                    let bc = pred_to_branch_cond(&cont);
+                    (*line, cont, bc, *fallthrough)
                 } else {
                     body_env.active_lanes_mask =
                         self.refine_lane_mask(&pred, body_env.active_lanes_mask);
-                    (*line, pred_to_branch_cond(&pred), *target)
+                    let bc = pred_to_branch_cond(&pred);
+                    (*line, pred, bc, *target)
                 }
-            },
+            }
             _ => {
-                return Err(LowerError {
-                    line: 1,
-                    message: "expected pre-tested conditional branch in canonical loop header"
-                        .to_string(),
-                });
-            },
+                return Err(LowerError::contract(
+                    1,
+                    "expected pre-tested conditional branch in canonical loop header",
+                ));
+            }
         };
 
+        let cond_cmp = match &loop_cond {
+            BranchCond::Linear(c) => Some(c.duplicate()),
+            BranchCond::OpaqueNonUniform => None,
+        };
+        self.sites.loop_headers.insert(
+            header,
+            LoopHeaderMeta {
+                header_bb: header,
+                body_entry: body_start,
+                exit_bb,
+                cond: cond_cmp,
+                induction_vars,
+            },
+        );
+
+        let gmark = self.path_guards.len();
+        push_pred_guards(&cont_pred, &mut self.path_guards);
         let mut loop_body = Vec::new();
         self.lower_region(
             cfg,
@@ -2480,8 +3292,13 @@ impl<'a> LowerCtx<'a> {
             &mut loop_body,
             depth + 1,
         )?;
+        self.path_guards.truncate(gmark);
 
-        out.push(CoreStmt::Loop { site_id, cond: loop_cond, body: loop_body });
+        out.push(CoreStmt::Loop {
+            site_id,
+            cond: loop_cond,
+            body: loop_body,
+        });
         Ok(exit_bb)
     }
 
@@ -2491,7 +3308,8 @@ impl<'a> LowerCtx<'a> {
         header: usize,
         loop_nodes: &BTreeSet<usize>,
         env: &mut SymEnv,
-    ) {
+    ) -> BTreeMap<String, (LinearExpr, i64, u32)> {
+        let mut recorded_ivs: BTreeMap<String, (LinearExpr, i64, u32)> = BTreeMap::new();
         let mut step_by_reg: BTreeMap<String, Option<i64>> = BTreeMap::new();
         let mut parity_regs: BTreeSet<String> = BTreeSet::new();
         let mut all_modified_regs: BTreeSet<String> = BTreeSet::new();
@@ -2567,16 +3385,21 @@ impl<'a> LowerCtx<'a> {
                         } else {
                             step_by_reg.insert(dst.clone(), None);
                         }
-                    },
+                    }
                     other => {
                         collect_dst_names(other, &mut all_modified_regs);
-                    },
+                    }
                 }
             }
         }
 
         for p in all_modified_preds {
-            env.preds.insert(p, PredVal::Opaque { scope: VarScope::ThreadLocal });
+            env.preds.insert(
+                p,
+                PredVal::Opaque {
+                    scope: VarScope::ThreadLocal,
+                },
+            );
         }
 
         for reg in all_modified_regs {
@@ -2595,7 +3418,10 @@ impl<'a> LowerCtx<'a> {
                 && step != 0
             {
                 match prev {
-                    Some(SymVal::Linear { expr: init_e, width: init_w }) => {
+                    Some(SymVal::Linear {
+                        expr: init_e,
+                        width: init_w,
+                    }) => {
                         let scope = expr_scope(&init_e);
                         let init_const = expr_as_const(&init_e);
                         let (min_v, mult) = if step > 0 {
@@ -2607,17 +3433,35 @@ impl<'a> LowerCtx<'a> {
                             } else {
                                 None
                             };
-                            (init_const, safe_mult)
+                            let mn = if let Some(ic) = init_const {
+                                Some(ic)
+                            } else if self.var_table.expr_is_provably_nonneg(&init_e) {
+                                Some(0)
+                            } else {
+                                None
+                            };
+                            (mn, safe_mult)
                         } else {
                             (None, None)
                         };
                         let iv = self.var_table.fresh("loop_iv", scope, min_v, None, mult);
+                        if step > 0 {
+                            self.var_table.add_cmp(LinearCmp {
+                                lhs: expr_var(iv, scope),
+                                op: CmpOp::Ge,
+                                rhs: init_e.duplicate(),
+                            });
+                        }
+                        recorded_ivs.insert(reg.clone(), (init_e, step, iv));
                         env.regs.insert(
                             reg,
-                            SymVal::Linear { expr: expr_var(iv, scope), width: init_w },
+                            SymVal::Linear {
+                                expr: expr_var(iv, scope),
+                                width: init_w,
+                            },
                         );
                         continue;
-                    },
+                    }
                     Some(SymVal::GlobalPtr {
                         buf_id,
                         byte_offset: Some(bo),
@@ -2630,7 +3474,10 @@ impl<'a> LowerCtx<'a> {
                         let delta = expr_scale(&expr_var(iter_var, scope), step);
                         let next_off = expr_add(&bo, &delta);
                         let elem_b = i64::from(
-                            self.buffers_by_id.get(&buf_id).map(|m| m.elem_bytes).unwrap_or(1),
+                            self.buffers_by_id
+                                .get(&buf_id)
+                                .map(|m| m.elem_bytes)
+                                .unwrap_or(1),
                         );
                         let next_rc = row_col.and_then(|(r, c)| {
                             expr_div_exact(&delta, elem_b).map(|dc| (r, expr_add(&c, &dc)))
@@ -2646,13 +3493,14 @@ impl<'a> LowerCtx<'a> {
                             },
                         );
                         continue;
-                    },
-                    _ => {},
+                    }
+                    _ => {}
                 }
             }
             let scope = sym_scope_opt(prev.as_ref());
             env.regs.insert(reg, SymVal::Opaque { scope });
         }
+        recorded_ivs
     }
 
     fn emit_guarded_if(
@@ -2670,7 +3518,11 @@ impl<'a> LowerCtx<'a> {
         // (e.g., `warpid == 0 && laneid == 0`, `tid.x == 0 && tid.y == 0`) via exact bijection folding!
         if else_body.is_empty() && body_contains_mbarrier_or_cluster_async(&then_body) {
             if let Some(folded) = fold_bounded_eq_conjunction(pred, &self.var_table) {
-                out.push(CoreStmt::ElectOne { site_id, guard: folded, body: then_body });
+                out.push(CoreStmt::ElectOne {
+                    site_id,
+                    guard: folded,
+                    body: then_body,
+                });
                 return;
             }
             if let PredVal::Cmp(cmp) = pred
@@ -2687,7 +3539,11 @@ impl<'a> LowerCtx<'a> {
         if then_body.is_empty() && body_contains_mbarrier_or_cluster_async(&else_body) {
             let neg = pred.negated();
             if let Some(folded) = fold_bounded_eq_conjunction(&neg, &self.var_table) {
-                out.push(CoreStmt::ElectOne { site_id, guard: folded, body: else_body });
+                out.push(CoreStmt::ElectOne {
+                    site_id,
+                    guard: folded,
+                    body: else_body,
+                });
                 return;
             }
             if let PredVal::Cmp(cmp) = &neg
@@ -2716,14 +3572,20 @@ impl<'a> LowerCtx<'a> {
                 self.emit_guarded_if(
                     site_id,
                     a,
-                    vec![CoreStmt::Inst { site_id, inst: CoreInst::Return }],
+                    vec![CoreStmt::Inst {
+                        site_id,
+                        inst: CoreInst::Return,
+                    }],
                     Vec::new(),
                     out,
                 );
                 self.emit_guarded_if(
                     site_id,
                     b,
-                    vec![CoreStmt::Inst { site_id, inst: CoreInst::Return }],
+                    vec![CoreStmt::Inst {
+                        site_id,
+                        inst: CoreInst::Return,
+                    }],
                     Vec::new(),
                     out,
                 );
@@ -2737,7 +3599,12 @@ impl<'a> LowerCtx<'a> {
         }
 
         let cond = pred_to_branch_cond(pred);
-        out.push(CoreStmt::If { site_id, cond, then_body, else_body });
+        out.push(CoreStmt::If {
+            site_id,
+            cond,
+            then_body,
+            else_body,
+        });
     }
 }
 
@@ -2747,9 +3614,11 @@ pub fn lower_entry_to_core(
     spec: &OpSpec,
     launch: &LaunchBinding,
 ) -> Result<LoweredKernel, LowerError> {
-    let entry = module.entry(&launch.entry).ok_or_else(|| LowerError {
-        line: 1,
-        message: format!("PTX module does not contain `.entry {}`", launch.entry),
+    let entry = module.entry(&launch.entry).ok_or_else(|| {
+        LowerError::contract(
+            1,
+            format!("PTX module does not contain `.entry {}`", launch.entry),
+        )
     })?;
 
     let cfg = build_and_validate_cfg(entry)?;
@@ -2797,8 +3666,20 @@ pub fn lower_entry_to_core(
         buffer_elem_bytes,
         region_names,
         region_limits,
+        sites: ctx.sites,
         entry: entry.clone(),
     })
+}
+
+fn push_pred_guards(pred: &PredVal, guards: &mut Vec<LinearCmp>) {
+    match pred {
+        PredVal::Cmp(c) => guards.push(c.duplicate()),
+        PredVal::And(a, b) => {
+            push_pred_guards(a, guards);
+            push_pred_guards(b, guards);
+        }
+        _ => {}
+    }
 }
 
 // --- Pure helpers ---
@@ -2852,7 +3733,7 @@ fn collect_dst_names(op: &Operand, out: &mut BTreeSet<String>) {
     match op {
         Operand::Reg(r) => {
             out.insert(r.clone());
-        },
+        }
         Operand::DualReg(a, b) => {
             if a != "_" {
                 out.insert(a.clone());
@@ -2860,13 +3741,13 @@ fn collect_dst_names(op: &Operand, out: &mut BTreeSet<String>) {
             if b != "_" {
                 out.insert(b.clone());
             }
-        },
+        }
         Operand::Tuple(items) => {
             for item in items {
                 collect_dst_names(item, out);
             }
-        },
-        _ => {},
+        }
+        _ => {}
     }
 }
 
@@ -2892,7 +3773,14 @@ fn resolve_dim_token(
     if let Some(e) = dim_exprs.get(t) {
         return e.duplicate();
     }
-    let id = var_table.intern(t.to_string(), VarScope::CtaUniform, Some(1), None, None, false);
+    let id = var_table.intern(
+        t.to_string(),
+        VarScope::CtaUniform,
+        Some(1),
+        None,
+        None,
+        false,
+    );
     expr_var(id, VarScope::CtaUniform)
 }
 
@@ -2902,7 +3790,7 @@ fn resolve_buffer_2d_shape(
     var_table: &mut VarTable,
 ) -> Result<(LinearExpr, LinearExpr, Option<i64>), LowerError> {
     if shape.is_empty() {
-        return Err(LowerError { line: 1, message: "buffer shape cannot be empty".to_string() });
+        return Err(LowerError::contract(1, "buffer shape cannot be empty"));
     }
     if shape.len() == 1 {
         let cols = resolve_dim_token(&shape[0], dim_exprs, var_table);
@@ -2929,7 +3817,7 @@ fn resolve_buffer_2d_shape(
         _ => {
             let id = var_table.fresh("dim_rows_prod", VarScope::CtaUniform, Some(1), None, None);
             expr_var(id, VarScope::CtaUniform)
-        },
+        }
     };
     // For 3D+ buffers (`shape.len() > 2`), compute constant inner stride `prod(shape[1..])`
     // to cleanly extract the true outermost `slot` index for `null_slot_protected` buffers.
@@ -2991,34 +3879,50 @@ fn body_contains_mbarrier_or_cluster_async(stmts: &[CoreStmt]) -> bool {
                 ) {
                     return true;
                 }
-            },
-            CoreStmt::If { then_body, else_body, .. } => {
+            }
+            CoreStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
                 if body_contains_mbarrier_or_cluster_async(then_body)
                     || body_contains_mbarrier_or_cluster_async(else_body)
                 {
                     return true;
                 }
-            },
+            }
             CoreStmt::Loop { body, .. } | CoreStmt::ElectOne { body, .. } => {
                 if body_contains_mbarrier_or_cluster_async(body) {
                     return true;
                 }
-            },
+            }
         }
     }
     false
 }
 
 fn is_pure_return_body(stmts: &[CoreStmt]) -> bool {
-    stmts.len() == 1 && matches!(stmts[0], CoreStmt::Inst { inst: CoreInst::Return, .. })
+    stmts.len() == 1
+        && matches!(
+            stmts[0],
+            CoreStmt::Inst {
+                inst: CoreInst::Return,
+                ..
+            }
+        )
 }
 
 fn body_always_returns(stmts: &[CoreStmt]) -> bool {
     stmts.iter().any(|s| match s {
-        CoreStmt::Inst { inst: CoreInst::Return, .. } => true,
-        CoreStmt::If { then_body, else_body, .. } => {
-            body_always_returns(then_body) && body_always_returns(else_body)
-        },
+        CoreStmt::Inst {
+            inst: CoreInst::Return,
+            ..
+        } => true,
+        CoreStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => body_always_returns(then_body) && body_always_returns(else_body),
         _ => false,
     })
 }
@@ -3057,7 +3961,7 @@ fn parse_setp_cmp(mods: &[String]) -> Option<CmpOp> {
             "le" | "leu" | "ls" => return Some(CmpOp::Le),
             "gt" | "gtu" | "hi" => return Some(CmpOp::Gt),
             "ge" | "geu" | "hs" => return Some(CmpOp::Ge),
-            _ => {},
+            _ => {}
         }
     }
     None

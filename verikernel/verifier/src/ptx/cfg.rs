@@ -37,13 +37,17 @@ impl<'a> BasicBlock<'a> {
     pub fn successors(&self) -> Vec<usize> {
         match &self.term {
             Terminator::Fallthrough(n) | Terminator::Goto(n) => vec![*n],
-            Terminator::CondBranch { target, fallthrough, .. } => {
+            Terminator::CondBranch {
+                target,
+                fallthrough,
+                ..
+            } => {
                 if target == fallthrough {
                     vec![*target]
                 } else {
                     vec![*target, *fallthrough]
                 }
-            },
+            }
             Terminator::Ret | Terminator::Exit => Vec::new(),
         }
     }
@@ -115,7 +119,13 @@ pub fn match_mbarrier_spin_loop<'a>(
     let Operand::Reg(done_pred) = inst.operands.first()? else {
         return None;
     };
-    let Terminator::CondBranch { guard, target, fallthrough, .. } = &bb.term else {
+    let Terminator::CondBranch {
+        guard,
+        target,
+        fallthrough,
+        ..
+    } = &bb.term
+    else {
         return None;
     };
     if &guard.pred_reg != done_pred {
@@ -136,10 +146,10 @@ pub fn build_and_validate_cfg<'a>(entry: &'a PtxEntry) -> Result<Cfg<'a>, LowerE
         if let PtxStmt::Label { line, name } = st
             && label_to_stmt.insert(name.clone(), idx).is_some()
         {
-            return Err(LowerError {
-                line: *line,
-                message: format!("duplicate PTX label `{name}`"),
-            });
+            return Err(LowerError::contract(
+                *line,
+                format!("duplicate PTX label `{name}`"),
+            ));
         }
     }
 
@@ -151,37 +161,41 @@ pub fn build_and_validate_cfg<'a>(entry: &'a PtxEntry) -> Result<Cfg<'a>, LowerE
         match st {
             PtxStmt::Label { .. } => {
                 leaders.insert(idx);
-            },
+            }
             PtxStmt::Inst(inst) => {
                 if inst.opcode == "bra" || inst.opcode == "ret" || inst.opcode == "exit" {
                     if idx + 1 < entry.stmts.len() {
                         leaders.insert(idx + 1);
                     }
                     if inst.opcode == "bra" {
-                        if let Some(Operand::Ident(lbl) | Operand::Reg(lbl)) = inst.operands.first() {
+                        if let Some(Operand::Ident(lbl) | Operand::Reg(lbl)) = inst.operands.first()
+                        {
                             if let Some(&target_idx) = label_to_stmt.get(lbl) {
                                 leaders.insert(target_idx);
                             } else {
-                                return Err(LowerError {
-                                    line: inst.line,
-                                    message: format!("unknown branch target label `{lbl}`"),
-                                });
+                                return Err(LowerError::contract(
+                                    inst.line,
+                                    format!("unknown branch target label `{lbl}`"),
+                                ));
                             }
                         } else {
-                            return Err(LowerError {
-                                line: inst.line,
-                                message: "bra instruction missing target label operand".to_string(),
-                            });
+                            return Err(LowerError::contract(
+                                inst.line,
+                                "bra instruction missing target label operand",
+                            ));
                         }
                     }
                 }
-            },
+            }
         }
     }
 
     let leader_list: Vec<usize> = leaders.into_iter().collect();
     if leader_list.is_empty() {
-        let blocks = vec![BasicBlock { insts: Vec::new(), term: Terminator::Exit }];
+        let blocks = vec![BasicBlock {
+            insts: Vec::new(),
+            term: Terminator::Exit,
+        }];
         return Ok(Cfg {
             blocks,
             back_edges: BTreeSet::new(),
@@ -199,38 +213,40 @@ pub fn build_and_validate_cfg<'a>(entry: &'a PtxEntry) -> Result<Cfg<'a>, LowerE
 
     let mut blocks: Vec<BasicBlock<'a>> = Vec::with_capacity(leader_list.len());
     for (bb_id, &start) in leader_list.iter().enumerate() {
-        let end = leader_list.get(bb_id + 1).copied().unwrap_or(entry.stmts.len());
+        let end = leader_list
+            .get(bb_id + 1)
+            .copied()
+            .unwrap_or(entry.stmts.len());
         let mut insts: Vec<&'a PtxInst> = Vec::new();
         let mut term: Option<Terminator> = None;
 
         for st in &entry.stmts[start..end] {
             match st {
-                PtxStmt::Label { .. } => {},
+                PtxStmt::Label { .. } => {}
                 PtxStmt::Inst(inst) => {
                     if inst.opcode == "bra" {
                         let lbl = match inst.operands.first() {
                             Some(Operand::Ident(l) | Operand::Reg(l)) => l,
                             _ => {
-                                return Err(LowerError {
-                                    line: inst.line,
-                                    message: "bra missing target label".to_string(),
-                                });
-                            },
+                                return Err(LowerError::contract(
+                                    inst.line,
+                                    "bra missing target label",
+                                ));
+                            }
                         };
                         let Some(&target_bb) = label_to_bb.get(lbl) else {
-                            return Err(LowerError {
-                                line: inst.line,
-                                message: format!("unknown branch target `{lbl}`"),
-                            });
+                            return Err(LowerError::contract(
+                                inst.line,
+                                format!("unknown branch target `{lbl}`"),
+                            ));
                         };
                         if let Some(guard) = &inst.guard {
                             let next_bb = bb_id + 1;
                             if next_bb >= leader_list.len() {
-                                return Err(LowerError {
-                                    line: inst.line,
-                                    message: "conditional branch at end of kernel has no fallthrough block"
-                                        .to_string(),
-                                });
+                                return Err(LowerError::contract(
+                                    inst.line,
+                                    "conditional branch at end of kernel has no fallthrough block",
+                                ));
                             }
                             term = Some(Terminator::CondBranch {
                                 guard: guard.clone(),
@@ -241,14 +257,15 @@ pub fn build_and_validate_cfg<'a>(entry: &'a PtxEntry) -> Result<Cfg<'a>, LowerE
                         } else {
                             term = Some(Terminator::Goto(target_bb));
                         }
-                    } else if (inst.opcode == "ret" || inst.opcode == "exit") && inst.guard.is_none()
+                    } else if (inst.opcode == "ret" || inst.opcode == "exit")
+                        && inst.guard.is_none()
                     {
                         insts.push(inst);
                         term = Some(Terminator::Ret);
                     } else {
                         insts.push(inst);
                     }
-                },
+                }
             }
         }
         let final_term = match term {
@@ -259,9 +276,12 @@ pub fn build_and_validate_cfg<'a>(entry: &'a PtxEntry) -> Result<Cfg<'a>, LowerE
                 } else {
                     Terminator::Exit
                 }
-            },
+            }
         };
-        blocks.push(BasicBlock { insts, term: final_term });
+        blocks.push(BasicBlock {
+            insts,
+            term: final_term,
+        });
     }
 
     let n = blocks.len();
@@ -358,11 +378,10 @@ pub fn build_and_validate_cfg<'a>(entry: &'a PtxEntry) -> Result<Cfg<'a>, LowerE
         }
     }
     if visited_count != reachable.len() {
-        return Err(LowerError {
-            line: 1,
-            message: "irreducible control-flow graph detected (multi-entry cycle); canonical PTX requires reducible loops"
-                .to_string(),
-        });
+        return Err(LowerError::contract(
+            1,
+            "irreducible control-flow graph detected (multi-entry cycle); canonical PTX requires reducible loops",
+        ));
     }
 
     // Natural loop bodies for each loop header `h`.
@@ -399,7 +418,13 @@ pub fn build_and_validate_cfg<'a>(entry: &'a PtxEntry) -> Result<Cfg<'a>, LowerE
         for &u in reachable.iter().rev() {
             let succs: Vec<usize> = dag_succ
                 .get(&u)
-                .map(|s| if s.is_empty() { vec![exit_node] } else { s.clone() })
+                .map(|s| {
+                    if s.is_empty() {
+                        vec![exit_node]
+                    } else {
+                        s.clone()
+                    }
+                })
                 .unwrap_or_else(|| vec![exit_node]);
             let mut inter = pdom[succs[0]].clone();
             for &s in &succs[1..] {
@@ -413,7 +438,12 @@ pub fn build_and_validate_cfg<'a>(entry: &'a PtxEntry) -> Result<Cfg<'a>, LowerE
         }
     }
 
-    let cfg = Cfg { blocks, back_edges, loops, dag_postdom: pdom };
+    let cfg = Cfg {
+        blocks,
+        back_edges,
+        loops,
+        dag_postdom: pdom,
+    };
     validate_canonical_loops(&cfg)?;
     Ok(cfg)
 }
@@ -436,51 +466,51 @@ fn validate_canonical_loops(cfg: &Cfg<'_>) -> Result<(), LowerError> {
             }
         }
         if exits.is_empty() {
-            return Err(LowerError {
-                line: hdr_line,
-                message: "zero-exit (infinite) loop is forbidden in canonical PTX".to_string(),
-            });
+            return Err(LowerError::contract(
+                hdr_line,
+                "zero-exit (infinite) loop is forbidden in canonical PTX",
+            ));
         }
         if exits.len() > 1 {
-            return Err(LowerError {
-                line: hdr_line,
-                message: "multi-exit loop is forbidden in canonical PTX; use a single pre-tested exit"
-                    .to_string(),
-            });
+            return Err(LowerError::contract(
+                hdr_line,
+                "multi-exit loop is forbidden in canonical PTX; use a single pre-tested exit",
+            ));
         }
         let Some(&exit_bb) = exits.iter().next() else {
-            return Err(LowerError {
-                line: hdr_line,
-                message: "loop missing exit block".to_string(),
-            });
+            return Err(LowerError::contract(hdr_line, "loop missing exit block"));
         };
 
         // 2. Require pre-tested `while` header: header terminator MUST branch between `exit_bb` and body.
         match &hdr_bb.term {
-            Terminator::CondBranch { target, fallthrough, .. }
-                if (*target == exit_bb && loop_nodes.contains(fallthrough) && *fallthrough != header)
-                    || (*fallthrough == exit_bb
-                        && loop_nodes.contains(target)
-                        && *target != header) => {},
+            Terminator::CondBranch {
+                target,
+                fallthrough,
+                ..
+            } if (*target == exit_bb
+                && loop_nodes.contains(fallthrough)
+                && *fallthrough != header)
+                || (*fallthrough == exit_bb
+                    && loop_nodes.contains(target)
+                    && *target != header) => {}
             _ => {
-                return Err(LowerError {
-                    line: hdr_line,
-                    message: "non-spin do-while or non-pretested loop is forbidden in canonical PTX; use a pre-tested while header"
-                        .to_string(),
-                });
-            },
+                return Err(LowerError::contract(
+                    hdr_line,
+                    "non-spin do-while or non-pretested loop is forbidden in canonical PTX; use a pre-tested while header",
+                ));
+            }
         }
 
         // 3. Header instructions prior to exit test must be pure scalar/ALU/setp (no side effects).
         for inst in &hdr_bb.insts {
             if !is_pure_header_inst(inst) {
-                return Err(LowerError {
-                    line: inst.line,
-                    message: format!(
+                return Err(LowerError::contract(
+                    inst.line,
+                    format!(
                         "side-effecting instruction `{}` in loop header before exit test is forbidden",
                         inst.full_mnemonic()
                     ),
-                });
+                ));
             }
         }
 
@@ -489,15 +519,14 @@ fn validate_canonical_loops(cfg: &Cfg<'_>) -> Result<(), LowerError> {
         for &(u, h) in &cfg.back_edges {
             if h == header {
                 match &cfg.blocks[u].term {
-                    Terminator::Goto(t) | Terminator::Fallthrough(t) if *t == header => {},
+                    Terminator::Goto(t) | Terminator::Fallthrough(t) if *t == header => {}
                     Terminator::CondBranch { line, .. } => {
-                        return Err(LowerError {
-                            line: *line,
-                            message: "conditional back-edge (mid-body continue or do-while latch) is forbidden in canonical PTX"
-                                .to_string(),
-                        });
-                    },
-                    _ => {},
+                        return Err(LowerError::contract(
+                            *line,
+                            "conditional back-edge (mid-body continue or do-while latch) is forbidden in canonical PTX",
+                        ));
+                    }
+                    _ => {}
                 }
             }
         }

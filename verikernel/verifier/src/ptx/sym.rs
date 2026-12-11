@@ -3,7 +3,9 @@
 
 use super::ast::Operand;
 use std::collections::BTreeMap;
-use verikernel_core::ir::{AddrWidth, CmpOp, LinearCmp, LinearExpr, LinearTerm, SwizzleKind, VarScope};
+use verikernel_core::ir::{
+    AddrWidth, CmpOp, LinearCmp, LinearExpr, LinearTerm, SwizzleKind, VarScope,
+};
 
 /// Symbolic variable metadata used by the dual-SMT discharge engine to emit domain axioms.
 #[derive(Debug, PartialEq, Eq)]
@@ -36,15 +38,48 @@ impl Clone for VarInfo {
 }
 
 /// Deterministic table of symbolic integer variables referenced by `LinearExpr` terms.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct VarTable {
     vars: Vec<VarInfo>,
     by_name: BTreeMap<String, u32>,
+    extra_equalities: Vec<(LinearExpr, LinearExpr)>,
+    extra_cmps: Vec<LinearCmp>,
+}
+
+impl Clone for VarTable {
+    fn clone(&self) -> Self {
+        Self {
+            vars: self.vars.clone(),
+            by_name: self.by_name.clone(),
+            extra_equalities: self
+                .extra_equalities
+                .iter()
+                .map(|(l, r)| (l.duplicate(), r.duplicate()))
+                .collect(),
+            extra_cmps: self.extra_cmps.iter().map(LinearCmp::duplicate).collect(),
+        }
+    }
 }
 
 impl VarTable {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn add_equality(&mut self, lhs: LinearExpr, rhs: LinearExpr) {
+        self.extra_equalities.push((lhs, rhs));
+    }
+
+    pub fn equalities(&self) -> &[(LinearExpr, LinearExpr)] {
+        &self.extra_equalities
+    }
+
+    pub fn add_cmp(&mut self, cmp: LinearCmp) {
+        self.extra_cmps.push(cmp);
+    }
+
+    pub fn extra_cmps(&self) -> &[LinearCmp] {
+        &self.extra_cmps
     }
 
     pub fn intern(
@@ -128,7 +163,7 @@ impl VarTable {
                 return false;
             }
             match self.get(t.var_id).and_then(|v| v.min_val) {
-                Some(min_v) if min_v >= 0 => {},
+                Some(min_v) if min_v >= 0 => {}
                 _ => return false,
             }
         }
@@ -153,10 +188,7 @@ pub struct InferredSwizzle {
 #[derive(Debug)]
 pub enum SymVal {
     /// Affine integer expression carrying address-width taint (`U32Offset` vs `U64Offset`).
-    Linear {
-        expr: LinearExpr,
-        width: AddrWidth,
-    },
+    Linear { expr: LinearExpr, width: AddrWidth },
     /// Bilinear index `row * stride_var + col` preserved in split-domain form for 2D bounds.
     RowCol {
         row: LinearExpr,
@@ -180,10 +212,7 @@ pub enum SymVal {
         swizzle: Option<InferredSwizzle>,
     },
     /// Intermediate XOR swizzle offset `((row & mask) << 4)` awaiting `xor.b32` with a `SharedPtr`.
-    XorSwizzleTerm {
-        row: LinearExpr,
-        mask: i64,
-    },
+    XorSwizzleTerm { row: LinearExpr, mask: i64 },
     /// Value loaded from memory, preserving its load-coordinate provenance (for MMA scale checks)
     /// and optional fresh symbolic variable (for scalar integer guards like `slot != 0`).
     LoadedVal {
@@ -196,40 +225,62 @@ pub enum SymVal {
     /// Loop-carried parity bit initialized to `0` and toggled once per iteration (`xor p, p, 1`).
     ParityToggle,
     /// Non-affine value retaining uniformity scope.
-    Opaque {
-        scope: VarScope,
-    },
+    Opaque { scope: VarScope },
 }
 
 impl Clone for SymVal {
     fn clone(&self) -> Self {
         match self {
-            Self::Linear { expr, width } => Self::Linear { expr: expr.duplicate(), width: *width },
-            Self::RowCol { row, stride_var, col, scale_bytes, addr_width } => Self::RowCol {
+            Self::Linear { expr, width } => Self::Linear {
+                expr: expr.duplicate(),
+                width: *width,
+            },
+            Self::RowCol {
+                row,
+                stride_var,
+                col,
+                scale_bytes,
+                addr_width,
+            } => Self::RowCol {
                 row: row.duplicate(),
                 stride_var: *stride_var,
                 col: col.duplicate(),
                 scale_bytes: *scale_bytes,
                 addr_width: *addr_width,
             },
-            Self::GlobalPtr { buf_id, byte_offset, row_col, addr_width, slot_expr } => {
-                Self::GlobalPtr {
-                    buf_id: *buf_id,
-                    byte_offset: byte_offset.as_ref().map(LinearExpr::duplicate),
-                    row_col: row_col.as_ref().map(|(r, c)| (r.duplicate(), c.duplicate())),
-                    addr_width: *addr_width,
-                    slot_expr: slot_expr.as_ref().map(LinearExpr::duplicate),
-                }
+            Self::GlobalPtr {
+                buf_id,
+                byte_offset,
+                row_col,
+                addr_width,
+                slot_expr,
+            } => Self::GlobalPtr {
+                buf_id: *buf_id,
+                byte_offset: byte_offset.as_ref().map(LinearExpr::duplicate),
+                row_col: row_col
+                    .as_ref()
+                    .map(|(r, c)| (r.duplicate(), c.duplicate())),
+                addr_width: *addr_width,
+                slot_expr: slot_expr.as_ref().map(LinearExpr::duplicate),
             },
-            Self::SharedPtr { region_id, byte_offset, swizzle } => Self::SharedPtr {
+            Self::SharedPtr {
+                region_id,
+                byte_offset,
+                swizzle,
+            } => Self::SharedPtr {
                 region_id: *region_id,
                 byte_offset: byte_offset.duplicate(),
                 swizzle: *swizzle,
             },
-            Self::XorSwizzleTerm { row, mask } => {
-                Self::XorSwizzleTerm { row: row.duplicate(), mask: *mask }
+            Self::XorSwizzleTerm { row, mask } => Self::XorSwizzleTerm {
+                row: row.duplicate(),
+                mask: *mask,
             },
-            Self::LoadedVal { scope, coord, sym_var } => Self::LoadedVal {
+            Self::LoadedVal {
+                scope,
+                coord,
+                sym_var,
+            } => Self::LoadedVal {
                 scope: *scope,
                 coord: coord.as_ref().map(LinearExpr::duplicate),
                 sym_var: *sym_var,
@@ -248,9 +299,7 @@ pub enum PredVal {
     Cmp(LinearCmp),
     And(Box<PredVal>, Box<PredVal>),
     Or(Box<PredVal>, Box<PredVal>),
-    Opaque {
-        scope: VarScope,
-    },
+    Opaque { scope: VarScope },
 }
 
 impl Clone for PredVal {
@@ -311,7 +360,7 @@ impl SymEnv {
                 } else {
                     self.regs.insert(r.clone(), SymVal::Opaque { scope });
                 }
-            },
+            }
             Operand::DualReg(a, b) => {
                 if a != "_" {
                     self.invalidate_dst(&Operand::Reg(a.clone()), scope);
@@ -319,13 +368,13 @@ impl SymEnv {
                 if b != "_" {
                     self.invalidate_dst(&Operand::Reg(b.clone()), scope);
                 }
-            },
+            }
             Operand::Tuple(items) => {
                 for item in items {
                     self.invalidate_dst(item, scope);
                 }
-            },
-            _ => {},
+            }
+            _ => {}
         }
     }
 }
@@ -367,7 +416,11 @@ pub fn expr_normalize(terms_in: &[LinearTerm], constant: i64) -> LinearExpr {
     let mut terms = Vec::new();
     for (var_id, (coeff, scope)) in acc {
         if coeff != 0 {
-            terms.push(LinearTerm { coeff, var_id, scope });
+            terms.push(LinearTerm {
+                coeff,
+                var_id,
+                scope,
+            });
         }
     }
     LinearExpr { terms, constant }
@@ -424,7 +477,10 @@ pub fn expr_div_exact(a: &LinearExpr, divisor: i64) -> Option<LinearExpr> {
             scope: t.scope,
         });
     }
-    Some(LinearExpr { terms, constant: a.constant / divisor })
+    Some(LinearExpr {
+        terms,
+        constant: a.constant / divisor,
+    })
 }
 
 pub fn expr_scope(e: &LinearExpr) -> VarScope {
@@ -455,7 +511,12 @@ pub fn sym_scope(v: &SymVal) -> VarScope {
     match v {
         SymVal::Linear { expr, .. } => expr_scope(expr),
         SymVal::RowCol { row, col, .. } => combine_scopes(expr_scope(row), expr_scope(col)),
-        SymVal::GlobalPtr { byte_offset, row_col, slot_expr, .. } => {
+        SymVal::GlobalPtr {
+            byte_offset,
+            row_col,
+            slot_expr,
+            ..
+        } => {
             let mut s = byte_offset
                 .as_ref()
                 .map(expr_scope)
@@ -467,7 +528,7 @@ pub fn sym_scope(v: &SymVal) -> VarScope {
                 s = combine_scopes(s, expr_scope(se));
             }
             s
-        },
+        }
         SymVal::SharedPtr { byte_offset, .. } => expr_scope(byte_offset),
         SymVal::XorSwizzleTerm { row, .. } => expr_scope(row),
         SymVal::LoadedVal { scope, .. } | SymVal::Opaque { scope } => *scope,
@@ -482,16 +543,42 @@ pub fn sym_scope_opt(v: Option<&SymVal>) -> VarScope {
 pub fn same_sym_val(a: &SymVal, b: &SymVal) -> bool {
     match (a, b) {
         (
-            SymVal::Linear { expr: ea, width: wa },
-            SymVal::Linear { expr: eb, width: wb },
+            SymVal::Linear {
+                expr: ea,
+                width: wa,
+            },
+            SymVal::Linear {
+                expr: eb,
+                width: wb,
+            },
         ) => ea == eb && wa == wb,
         (
-            SymVal::RowCol { row: r1, stride_var: s1, col: c1, scale_bytes: sc1, addr_width: w1 },
-            SymVal::RowCol { row: r2, stride_var: s2, col: c2, scale_bytes: sc2, addr_width: w2 },
+            SymVal::RowCol {
+                row: r1,
+                stride_var: s1,
+                col: c1,
+                scale_bytes: sc1,
+                addr_width: w1,
+            },
+            SymVal::RowCol {
+                row: r2,
+                stride_var: s2,
+                col: c2,
+                scale_bytes: sc2,
+                addr_width: w2,
+            },
         ) => r1 == r2 && s1 == s2 && c1 == c2 && sc1 == sc2 && w1 == w2,
         (
-            SymVal::SharedPtr { region_id: r1, byte_offset: o1, swizzle: sw1 },
-            SymVal::SharedPtr { region_id: r2, byte_offset: o2, swizzle: sw2 },
+            SymVal::SharedPtr {
+                region_id: r1,
+                byte_offset: o1,
+                swizzle: sw1,
+            },
+            SymVal::SharedPtr {
+                region_id: r2,
+                byte_offset: o2,
+                swizzle: sw2,
+            },
         ) => r1 == r2 && o1 == o2 && sw1 == sw2,
         (
             SymVal::GlobalPtr {
@@ -514,8 +601,16 @@ pub fn same_sym_val(a: &SymVal, b: &SymVal) -> bool {
             SymVal::XorSwizzleTerm { row: r2, mask: m2 },
         ) => r1 == r2 && m1 == m2,
         (
-            SymVal::LoadedVal { scope: s1, coord: c1, sym_var: v1 },
-            SymVal::LoadedVal { scope: s2, coord: c2, sym_var: v2 },
+            SymVal::LoadedVal {
+                scope: s1,
+                coord: c1,
+                sym_var: v1,
+            },
+            SymVal::LoadedVal {
+                scope: s2,
+                coord: c2,
+                sym_var: v2,
+            },
         ) => s1 == s2 && c1 == c2 && v1 == v2,
         (SymVal::CachePolicyEvictFirst, SymVal::CachePolicyEvictFirst) => true,
         (SymVal::ParityToggle, SymVal::ParityToggle) => true,
@@ -530,7 +625,7 @@ pub fn same_pred_val(a: &PredVal, b: &PredVal) -> bool {
         (PredVal::And(a1, a2), PredVal::And(b1, b2))
         | (PredVal::Or(a1, a2), PredVal::Or(b1, b2)) => {
             same_pred_val(a1, b1) && same_pred_val(a2, b2)
-        },
+        }
         (PredVal::Opaque { scope: s1 }, PredVal::Opaque { scope: s2 }) => s1 == s2,
         _ => false,
     }
@@ -546,7 +641,9 @@ pub fn join_sym_envs(base: &SymEnv, a: &SymEnv, b: &SymEnv) -> SymEnv {
             } else {
                 regs.insert(
                     k.clone(),
-                    SymVal::Opaque { scope: combine_scopes(sym_scope(va), sym_scope(vb)) },
+                    SymVal::Opaque {
+                        scope: combine_scopes(sym_scope(va), sym_scope(vb)),
+                    },
                 );
             }
         }
@@ -557,13 +654,27 @@ pub fn join_sym_envs(base: &SymEnv, a: &SymEnv, b: &SymEnv) -> SymEnv {
             if same_pred_val(pa, pb) {
                 preds.insert(k.clone(), pa.clone());
             } else if pa.is_cta_uniform() && pb.is_cta_uniform() {
-                preds.insert(k.clone(), PredVal::Opaque { scope: VarScope::CtaUniform });
+                preds.insert(
+                    k.clone(),
+                    PredVal::Opaque {
+                        scope: VarScope::CtaUniform,
+                    },
+                );
             } else {
-                preds.insert(k.clone(), PredVal::Opaque { scope: VarScope::ThreadLocal });
+                preds.insert(
+                    k.clone(),
+                    PredVal::Opaque {
+                        scope: VarScope::ThreadLocal,
+                    },
+                );
             }
         }
     }
-    SymEnv { regs, preds, active_lanes_mask: base.active_lanes_mask }
+    SymEnv {
+        regs,
+        preds,
+        active_lanes_mask: base.active_lanes_mask,
+    }
 }
 
 /// Attempts to infer a verified linear row stride `row_bytes` from an affine shared-memory
@@ -584,10 +695,7 @@ pub fn infer_linear_smem_row_bytes(byte_offset: &LinearExpr) -> Option<u32> {
 /// (`Xor32B` for mask=1, `Xor64B` for mask=3, `Xor128B` for mask=7), checking BOTH:
 /// - `base_const % period == 0`, AND
 /// - every row stride coefficient in `base_off` is divisible by `period` (or `16` for sub-row col).
-pub fn verify_xor_swizzle(
-    byte_offset: &LinearExpr,
-    mask: i64,
-) -> Option<InferredSwizzle> {
+pub fn verify_xor_swizzle(byte_offset: &LinearExpr, mask: i64) -> Option<InferredSwizzle> {
     let (kind, period) = match mask {
         1 => (SwizzleKind::Xor32B, 32i64),
         3 => (SwizzleKind::Xor64B, 64i64),
@@ -616,7 +724,11 @@ pub fn fold_bounded_eq_conjunction(pred: &PredVal, vars: &VarTable) -> Option<Li
     let mut rhs_val: i64 = 0;
     let mut radix: i64 = 1;
     for (vid, scope, target_c, max_v) in eqs {
-        terms.push(LinearTerm { coeff: radix, var_id: vid, scope });
+        terms.push(LinearTerm {
+            coeff: radix,
+            var_id: vid,
+            scope,
+        });
         rhs_val = rhs_val.checked_add(radix.checked_mul(target_c)?)?;
         let base = max_v.checked_add(1)?;
         radix = radix.checked_mul(base)?;
@@ -636,7 +748,7 @@ fn collect_bounded_var_eqs(
     match pred {
         PredVal::And(a, b) => {
             collect_bounded_var_eqs(a, vars, out) && collect_bounded_var_eqs(b, vars, out)
-        },
+        }
         PredVal::Cmp(cmp) if matches!(cmp.op, CmpOp::Eq) => {
             if let Some((vid, scope, c, max_v)) = extract_var_eq_const(&cmp.lhs, &cmp.rhs, vars)
                 .or_else(|| extract_var_eq_const(&cmp.rhs, &cmp.lhs, vars))
@@ -646,7 +758,7 @@ fn collect_bounded_var_eqs(
             } else {
                 false
             }
-        },
+        }
         _ => false,
     }
 }
