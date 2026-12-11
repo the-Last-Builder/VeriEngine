@@ -109,8 +109,7 @@ mod tests {
     };
     use makos::weights::RankAssignment;
     use makos_testing::opt::{
-        GraphRoleBindings, OpCandidate, OpPatch, PatchProvenance, ProvenanceKind, WeightPlan,
-        apply_patch,
+        GraphRoleBindings, OpCandidate, OpPatch, PatchProvenance, WeightPlan, apply_patch,
     };
     use makos_testing::sim::{
         SafetensorsDir, SchedulerDriver, SimConfig, SimScheduler, resolve_weight_bind,
@@ -127,7 +126,6 @@ mod tests {
             op: "residual_add".to_owned(),
             patch: OpPatch {
                 provenance: PatchProvenance {
-                    kind: ProvenanceKind::Authored,
                     target_sm: alt_kernel.target_sm.clone(),
                     repro_cmd: format!("kernels/build_kernels.sh {}", alt_kernel.target_sm),
                 },

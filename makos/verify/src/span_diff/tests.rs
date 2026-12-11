@@ -1,6 +1,5 @@
 use makos_opt::{
-    FusePatternSpec, GraphPass, OpPatch, PatchProvenance, PatternArgBinding, ProvenanceKind,
-    apply_passes,
+    FusePatternSpec, GraphPass, OpPatch, PatchProvenance, PatternArgBinding, apply_passes,
 };
 use makos_step::{
     Access, DType, DimExpr, KernelArg, LaunchAction, LaunchSpec, ModuleDecl, ModuleId, ModuleKind,
@@ -361,7 +360,6 @@ fn span_diff_handles_fused_call_span_pass_and_fail() {
         ]),
         patch: OpPatch {
             provenance: PatchProvenance {
-                kind: ProvenanceKind::Authored,
                 target_sm: "sm_120".to_owned(),
                 repro_cmd: "nvcc".to_owned(),
             },

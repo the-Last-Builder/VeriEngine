@@ -95,21 +95,19 @@ pub mod pool {
     }
 }
 
-/// Offline `StepGraph` optimization passes (`OpPatch`, `OptRecipe`), profile/kernel-index
-/// validators, driver role projection, weight plan derivation, and workspace planning helpers.
+/// Offline `StepGraph` optimization passes (`OpPatch`, `OptRecipe`), profile manifest resolution,
+/// driver role projection, weight plan derivation, and workspace planning helpers.
 pub mod opt {
     #[doc(inline)]
     pub use makos_contract::{GraphRoleBindings, ProgramRoleBindings, WeightPlan, WeightSpec};
     #[doc(inline)]
     pub use makos_opt::{
-        BaselineSpec, BaselineTier, CallSelector, FusePatternSpec, GraphPass, KernelIndexFamily,
-        KernelIndexManifest, KernelPickEntry, KernelVariantEntry, LaneRule, OpCandidate, OpPatch,
-        OptRecipe, PatchProvenance, PatchSource, PatternArgBinding, ProfileGates, ProfileHeader,
-        ProfileKind, ProfileManifest, ProvenanceKind, ResolvedBaseline, ResolvedGraphSource,
-        ResolvedProfile, WhenTile, apply_passes, apply_patch, baseline_patch_for_op,
-        compile_recipe, format_kernel_index_toml, load_recipe_file, parse_kernel_index_toml,
-        parse_profile_str, parse_recipe_json, parse_recipe_toml, resolve_profile, tile_op,
-        validate_kernel_index,
+        BaselineSpec, BaselineTier, CallSelector, FusePatternSpec, GraphPass, LaneRule,
+        OpCandidate, OpPatch, OptRecipe, PatchProvenance, PatchSource, PatternArgBinding,
+        ProfileGates, ProfileHeader, ProfileKind, ProfileManifest, ResolvedBaseline,
+        ResolvedGraphSource, ResolvedProfile, WhenTile, apply_passes, apply_patch,
+        baseline_patch_for_op, compile_recipe, load_recipe_file, parse_profile_str,
+        parse_recipe_json, parse_recipe_toml, resolve_profile, tile_op,
     };
     #[doc(inline)]
     pub use makos_step::{

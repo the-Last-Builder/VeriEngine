@@ -505,7 +505,7 @@ pub fn check_buffer_bytes_finite(raw: &[u8], dtype: DType) -> Result<(), (usize,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use makos_opt::{OpPatch, PatchProvenance, ProvenanceKind};
+    use makos_opt::{OpPatch, PatchProvenance};
     use makos_step::{KernelArg, ModuleDecl, ModuleKind, StepBuilder};
 
     #[test]
@@ -544,7 +544,6 @@ mod tests {
             op: "scale".to_owned(),
             patch: OpPatch {
                 provenance: PatchProvenance {
-                    kind: ProvenanceKind::Authored,
                     target_sm: "sm_90a".to_owned(),
                     repro_cmd: "nvcc scale.cu".to_owned(),
                 },

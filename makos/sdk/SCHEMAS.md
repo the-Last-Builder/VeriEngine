@@ -4,12 +4,12 @@
 # Makos Wire Schemas (Kernel & Step-Graph Agent Reference)
 
 Authoritative compiler-verified JSON/TOML schemas for `OpCandidate`, `OpPatch`,
-`OptRecipe`, `GraphPass`, `ProfileManifest`, and `KernelIndexManifest`, together with
-the exact `#[serde(...)]` wire attributes extracted from `makos-opt` and `makos-step`.
+`OptRecipe`, `GraphPass`, and `ProfileManifest`, together with the exact
+`#[serde(...)]` wire attributes extracted from `makos-opt` and `makos-step`.
 
 ## 1. OpCandidate & OpPatch JSON Schema
 
-Authored or mined single-op kernel candidate payload consumed by `makos sandbox --candidate`, `makos bench --candidate`, `makos verify --candidate`, and `OptRecipe` patch passes.
+Single-op kernel candidate payload consumed by `makos sandbox --candidate`, `makos bench --candidate`, `makos verify --candidate`, and `OptRecipe` patch passes.
 
 ```rust
 /// Standalone target-bound [`OpPatch`] artifact (for example, `candidate.json` passed to CLI
@@ -31,21 +31,8 @@ pub struct OpPatch {
 
 /// Reproducibility metadata attached to an [`OpPatch`].
 pub struct PatchProvenance {
-    pub kind: ProvenanceKind,
     pub target_sm: String,
     pub repro_cmd: String,
-}
-
-/// Provenance metadata recording how a replacement kernel artifact was produced.
-pub enum ProvenanceKind {
-    /// Authored and compiled from source.
-    Authored,
-    /// Extracted from an upstream library binary with capture evidence.
-    Mined {
-        upstream: String,
-        license: String,
-        evidence_sha256: String,
-    },
 }
 ```
 
@@ -232,58 +219,7 @@ pub struct ProfileGates {
 }
 ```
 
-## 4. KernelIndexManifest (`kernel_index/*.toml`) Schema
-
-Indexed catalog of mined or authored kernel blobs and shape-selection rules validated by `makos verify --kernel-index`.
-
-```rust
-/// Complete deserialized `kernel_index/<family>.toml` manifest.
-#[serde(deny_unknown_fields)]
-pub struct KernelIndexManifest {
-    pub family: KernelIndexFamily,
-    #[serde(default, rename = "variant")]
-    pub variants: Vec<KernelVariantEntry>,
-    #[serde(default, rename = "pick")]
-    pub picks: Vec<KernelPickEntry>,
-}
-
-/// `[family]` provenance header inside `kernel_index/<family>.toml`.
-#[serde(deny_unknown_fields)]
-pub struct KernelIndexFamily {
-    pub name: String,
-    pub upstream: String,
-    pub version: String,
-    pub license: String,
-    pub abi_evidence_sha256: String,
-}
-
-/// One `[[variant]]` kernel binary artifact inside `kernel_index/<family>.toml`.
-#[serde(deny_unknown_fields)]
-pub struct KernelVariantEntry {
-    pub name: String,
-    pub sha256: String,
-    pub entry: String,
-    pub target_sm: String,
-    pub block: [u32; 3],
-    #[serde(default)]
-    pub shared_mem: u32,
-    #[serde(default)]
-    pub cluster: Option<[u32; 3]>,
-    #[serde(default)]
-    pub tags: BTreeMap<String, String>,
-}
-
-/// One `[[pick]]` shape selection entry inside `kernel_index/<family>.toml`.
-#[serde(deny_unknown_fields)]
-pub struct KernelPickEntry {
-    pub op: String,
-    pub shape: String,
-    pub variant: String,
-    pub bench_report_sha256: String,
-}
-```
-
-## 5. Embedded StepGraph IR Wire Types (Referenced by `OpPatch`)
+## 4. Embedded StepGraph IR Wire Types (Referenced by `OpPatch`)
 
 Core `makos::step` types serialized directly inside `OpPatch` (`modules`, `locals`, `launches`).
 

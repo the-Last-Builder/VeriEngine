@@ -1,7 +1,6 @@
 {
   "op": "residual_add",
   "provenance": {
-    "kind": "Authored",
     "target_sm": "sm_120",
     "repro_cmd": "python3 build.py --arch sm_120 --src src/residual_add.cu --entry toy_residual_add_vec4 --target-op residual_add --block-x 128 --hidden 16"
   },

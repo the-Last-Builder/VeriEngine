@@ -7,7 +7,7 @@
 //
 // Default features are 100% pure-CPU (`step`, `weights`, `model`, `policy`).
 // Optional features: `cli` (`app`), `serve` (`serve`).
-// For JSON/TOML wire schemas (`OpCandidate`, `OptRecipe`, `ProfileManifest`, `KernelIndex`),
+// For JSON/TOML wire schemas (`OpCandidate`, `OptRecipe`, `ProfileManifest`),
 // see `makos/sdk/SCHEMAS.md`. For dev-only test harnesses, see `makos/testing/TESTING_API.rs`.
 
 /// Minimal orthogonal single-step GPU command buffer IR, typed-ID builders, and static verification.

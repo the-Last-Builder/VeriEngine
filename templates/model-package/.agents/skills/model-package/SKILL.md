@@ -77,7 +77,7 @@ my-model-sm120/
      2. Short-circuit weightless subcommands (`verify`, `workload`, `sandbox`, hidden `sandbox-worker`) via `cli_args.is_weightless()` + `makos::app::run_weightless_with_package(&pkg, &[artifact_dir], &cli_args)` without reading tokenizers or safetensors weights.
      3. Assemble `makos::app::ModelRuntimeBundle::new(Box::new(pkg), weights_path, vocab_size).with_eos_token_ids(...).with_artifact_roots(...).with_layout_tag(...).with_batch_limits(...).with_state_capacity(...).with_state_dtypes(...).with_device(0)` alongside a `makos::model::ModelTokenizer` and call `makos::app::run_cli_args(&bundle, &tokenizer, &cli_args)`.
    - Seven unified CLI subcommands (`stderr` progress, `stdout` structured facts + `PASS`/`FAIL`/`INCONCLUSIVE`, `--json`, `--report-out`):
-     - `makos verify [--profile <path.toml> | --graph <path.json>] [--candidate <cand.json>] [--recipe <recipe.toml>] [--emit-graph <compiled.json>] [--kernel-index <idx.toml> [--blobs-dir <dir>]] [--check-artifacts] [--check-baselines]` — pure-CPU static profile/graph/recipe/kernel_index verification, role projection, pool layout check, optional graph emission, and optional artifact/baseline SHA-256 verification;
+     - `makos verify [--profile <path.toml> | --graph <path.json>] [--candidate <cand.json>] [--recipe <recipe.toml>] [--emit-graph <compiled.json>] [--check-artifacts] [--check-baselines]` — pure-CPU static profile/graph/recipe verification, role projection, pool layout check, optional graph emission, and optional artifact/baseline SHA-256 verification;
      - `makos logits record [--profile <ref.toml>] --corpus smoke|standard --out <ref.logits>` — records frozen `.logits` baselines with self-calibrated batch-size noise (lock `baseline_sha256` into `profiles/reference.toml`);
      - `makos logits check [--profile <path.toml> [--tier smoke|standard|custom] | --baseline <ref.logits>] [--baseline-sha256 <hex>] [--candidate <cand.json>] [--kl <budget>] [--batch-invariant]` — evaluates KL/SE/flip-regret against the immutable `.logits` baseline;
      - `makos diff [--profile-a <a.toml> | --graph-a <a.json>] (--profile-b <b.toml> | --graph-b <b.json> | --candidate <cand.json>)` — A→`swap_graph`→B 64-byte write-set Span binary search pinpointing the exact first diverging call;
@@ -93,7 +93,7 @@ my-model-sm120/
 
 ## Companion Optimization Skills
 
-- **Kernel authoring & mining**: `templates/kernel/.agents/skills/kernel/SKILL.md`
+- **Kernel authoring & verification**: `templates/kernel/.agents/skills/kernel/SKILL.md`
 - **StepGraph recipes, tiling, multi-lane & PDL**: `templates/step-graph/.agents/skills/step-graph/SKILL.md`
 - **Scheduling & VeriCache policies**: `templates/policy/.agents/skills/policy/SKILL.md`
 

@@ -105,7 +105,6 @@ def build_candidate_dict(
     return {
         "op": target_op,
         "provenance": {
-            "kind": "Authored",
             "target_sm": target_sm,
             "repro_cmd": repro_cmd,
         },

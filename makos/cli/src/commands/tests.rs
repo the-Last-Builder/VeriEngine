@@ -6,7 +6,7 @@ use makos_contract::{
     BatchRole, Capabilities, InputRole, OutputRole, ServingBindings, StepBatch, StepDispatch,
     StepInputs,
 };
-use makos_opt::{OpCandidate, OpPatch, PatchProvenance, ProvenanceKind};
+use makos_opt::{OpCandidate, OpPatch, PatchProvenance};
 use makos_step::{
     Access, DType, DimExpr, ErrorCategory, KernelArg, LaunchAction, LaunchSpec, ModuleDecl,
     ModuleId, ModuleKind, ParamIdx, StateKind, StepBuilder, StepGraph, sha256_hex,
@@ -192,7 +192,6 @@ fn build_candidate(mod_name: &str, mod_sha: String, target_sm: &str) -> OpCandid
         op: "step_op".to_owned(),
         patch: OpPatch {
             provenance: PatchProvenance {
-                kind: ProvenanceKind::Authored,
                 target_sm: target_sm.to_owned(),
                 repro_cmd: format!("nvcc -arch={target_sm} -cubin alt.cu"),
             },
@@ -806,7 +805,7 @@ inherits = "ref_frozen.toml"
 }
 
 #[test]
-fn workload_recipe_kernel_index_and_new_cli_subcommands_work_on_cpu() {
+fn workload_recipe_and_cli_subcommands_work_on_cpu() {
     let dir = TempDir::new("new_cmds");
     let mod_sha = sha256_hex(b"blob-bytes");
     let pkg = stub_pkg(mod_sha.clone());
@@ -909,62 +908,7 @@ enable = true
     assert_eq!(rec_rep.verdict, Verdict::Pass);
     assert!(out_graph.exists());
 
-    // 4. `makos verify --recipe --kernel-index --blobs-dir` on CPU.
-    let blob_dir = dir.path.join("blobs");
-    fs::create_dir_all(&blob_dir).unwrap();
-    fs::write(blob_dir.join(&mod_sha), b"blob-bytes").unwrap();
-    let ki_path = dir.write(
-        "kernel_index/demo.toml",
-        format!(
-            r#"
-[family]
-name = "demo"
-upstream = "internal"
-version = "0.1"
-license = "Apache-2.0"
-abi_evidence_sha256 = "{evi}"
-
-[[variant]]
-name = "v_main"
-sha256 = "{mod_sha}"
-entry = "step_run"
-target_sm = "sm_120"
-block = [32, 1, 1]
-
-[[pick]]
-op = "step_op"
-shape = "tokens=1..=16"
-variant = "v_main"
-bench_report_sha256 = "{rep}"
-"#,
-            evi = "a".repeat(64),
-            rep = "b".repeat(64),
-        ),
-    );
-    let ver_rep = exec_verify(
-        &pkg,
-        &[],
-        &VerifyArgs {
-            target: GraphTargetArgs {
-                recipe: Some(recipe_path),
-                ..GraphTargetArgs::default()
-            },
-            kernel_index: Some(ki_path),
-            blobs_dir: Some(blob_dir),
-            ..VerifyArgs::default()
-        },
-        Instant::now(),
-    )
-    .unwrap();
-    assert_eq!(ver_rep.verdict, Verdict::Pass);
-    assert!(
-        ver_rep
-            .facts
-            .iter()
-            .any(|f| f.section == "kernel_index" && f.fields["blobs_checked"] == "true")
-    );
-
-    // 5. `--profile` (sm_120) + `--recipe` replacing the sole module with sm_100a must FAIL
+    // 4. `--profile` (sm_120) + `--recipe` replacing the sole module with sm_100a must FAIL
     //    target_sm verification in `makos verify`.
     let ref_prof_path = dir.write(
         "profiles/reference.toml",

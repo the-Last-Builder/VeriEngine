@@ -7,7 +7,6 @@ import json
 import pathlib
 import subprocess
 import sys
-import tomllib
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -20,23 +19,16 @@ def main() -> int:
 
     cand = json.loads((ROOT / "candidate.json").read_text(encoding="utf-8"))
     assert cand["op"] == "residual_add"
-    assert cand["provenance"]["kind"] == "Authored"
+    assert cand["provenance"]["target_sm"] == "sm_120"
+    assert cand["provenance"]["repro_cmd"]
     assert len(cand["modules"]) == 1
 
-    ki = tomllib.loads((ROOT / "kernel_index" / "starter.toml").read_text(encoding="utf-8"))
-    assert ki["family"]["name"] == "starter_elementwise"
-    assert len(ki["variant"]) == 1
-    assert len(ki["pick"]) == 1
-
-    # Verify build.py dry-run and mine.py --help cleanly execute on CPU.
-    for cmd in (
-        [sys.executable, str(ROOT / "build.py"), "--dry-run"],
-        [sys.executable, str(ROOT / "mine.py"), "--help"],
-    ):
-        proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
-        if proc.returncode != 0:
-            print(f"command failed: {cmd}\n{proc.stderr}", file=sys.stderr)
-            return proc.returncode
+    # Verify build.py --dry-run cleanly executes on CPU.
+    cmd = [sys.executable, str(ROOT / "build.py"), "--dry-run"]
+    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    if proc.returncode != 0:
+        print(f"command failed: {cmd}\n{proc.stderr}", file=sys.stderr)
+        return proc.returncode
 
     print("templates/kernel local_unit PASS")
     return 0

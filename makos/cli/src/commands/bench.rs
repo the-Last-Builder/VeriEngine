@@ -868,7 +868,6 @@ mod tests {
 
         use makos_opt::{
             FusePatternSpec, GraphPass, OpPatch, OptRecipe, PatchProvenance, PatternArgBinding,
-            ProvenanceKind,
         };
         use makos_step::{
             Access, DType, DimExpr, KernelArg, LaunchAction, LaunchSpec, ModuleDecl, ModuleId,
@@ -879,7 +878,6 @@ mod tests {
             op: op_name.to_owned(),
             patch: OpPatch {
                 provenance: PatchProvenance {
-                    kind: ProvenanceKind::Authored,
                     target_sm: "sm_120".to_owned(),
                     repro_cmd: "build".to_owned(),
                 },

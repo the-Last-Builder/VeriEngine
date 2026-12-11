@@ -97,7 +97,7 @@ pub(crate) struct CliArgs {
 /// Supported CLI subcommands.
 #[derive(Clone, Debug, Subcommand)]
 pub(crate) enum CliCommand {
-    /// Verify a static profile/graph, OpCandidate, OptRecipe, kernel_index, and assets on CPU.
+    /// Verify a static profile/graph, OpCandidate, OptRecipe, and assets on CPU.
     Verify(VerifyArgs),
     /// Record or evaluate frozen `.logits` baselines (including strict batch-invariance checks).
     Logits(LogitsArgs),
@@ -121,14 +121,6 @@ pub(crate) enum CliCommand {
 pub(crate) struct VerifyArgs {
     #[command(flatten)]
     pub(crate) target: GraphTargetArgs,
-
-    /// Optional `kernel_index/<family>.toml` manifest to validate exhaustively on CPU.
-    #[arg(long)]
-    pub(crate) kernel_index: Option<PathBuf>,
-
-    /// Optional content-addressed `blobs/` root verified alongside `--kernel-index`.
-    #[arg(long)]
-    pub(crate) blobs_dir: Option<PathBuf>,
 
     /// Verify on-disk kernel artifact existence and SHA-256 digests (pure CPU, no CUDA).
     #[arg(long)]

@@ -13,7 +13,7 @@ This file is the authoritative engineering specification for all human developer
 │   ├── pool/             # makos-pool     — Pure CPU byte-level state pool & VeriCache bridge
 │   ├── step/             # makos-step     — Pure CPU typed-ID StepGraph IR, static verifier, schedule & workspace planner (zero IO/TOML)
 │   ├── weights/          # makos-weights  — Pure CPU safetensors pread I/O, WeightBind/WeightBindings & RankAssignment
-│   ├── opt/              # makos-opt      — Pure CPU unified OpPatch, OpCandidate, GraphPass, OptRecipe, Profile & kernel_index compiler
+│   ├── opt/              # makos-opt      — Pure CPU unified OpPatch, OpCandidate, GraphPass, OptRecipe & Profile compiler
 │   ├── cuda/             # makos-cuda     — Sole CUDA crate in the repo (runtime dlopen, .cubin/.nv_fatbin loader & peer SASS scan)
 │   ├── runtime/          # makos-runtime  — Online GPU execution runtime & continuous-batching scheduler (zero CLI/HTTP/debug APIs)
 │   ├── verify/           # makos-verify   — Pure CPU correctness verification (.logits baselines, corpora, 64B write-set span diff, op sandbox)
@@ -26,7 +26,7 @@ This file is the authoritative engineering specification for all human developer
 │   ├── testing/          # makos-testing  — Dev-only pure-CPU-default integration, verification, simulation & whitebox test facade (`[dev-dependencies]` only; optional `gpu`/`serve`) + `TESTING_API.rs`
 │   └── rules/            # ast-grep architectural redline rules
 ├── templates/            # Layered executable Agent templates (gated in main CI)
-│   ├── kernel/           # Single/fused kernel authoring & CUPTI mining template
+│   ├── kernel/           # Single/fused kernel authoring & verification template
 │   ├── step-graph/       # StepGraph splicing, when-tiling, multi-lane/PDL & Profile optimization template
 │   ├── model-package/    # One-Shot standalone model package scaffold (includes exact-oracle Toy model)
 │   ├── policy/           # Pure functional scheduling & VeriCache policy template (CPU simulation gated)

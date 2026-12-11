@@ -8,7 +8,7 @@ use makos_contract::{GraphRoleBindings, ModelPackage, state_specs_from_graph};
 use makos_cuda::artifact::load_verified_artifact_bytes;
 use makos_opt::{
     OpCandidate, ResolvedGraphSource, ResolvedProfile, apply_patch, compile_recipe,
-    load_recipe_file, parse_kernel_index_toml, resolve_profile, validate_kernel_index,
+    load_recipe_file, resolve_profile,
 };
 use makos_pool::{PoolConfig, StateSpec, recommended_frame_size};
 use makos_step::{
@@ -355,41 +355,7 @@ pub(super) fn exec_verify(
         }
     }
 
-    // 7. Optional pure-CPU `kernel_index/<family>.toml` + content-addressed blob validation.
-    if let Some(ref ki_path) = args.kernel_index {
-        let ki_t0 = Instant::now();
-        let raw = read_text_file(
-            ki_path,
-            "readable kernel_index TOML manifest",
-            "failed to read --kernel-index file",
-        )?;
-        match parse_kernel_index_toml(&raw, &ki_path.display().to_string()) {
-            Ok(manifest) => {
-                let variant_count = manifest.variants.len();
-                let pick_count = manifest.picks.len();
-                let blobs_root = args.blobs_dir.as_deref();
-                let mut ki_errs = 0usize;
-                let ki_subject = ki_path.display().to_string();
-                if let Err(errs) = validate_kernel_index(&manifest, &ki_subject, blobs_root) {
-                    ki_errs = errs.len();
-                    diagnostics.extend(errs.diagnostics);
-                }
-                let mut fact =
-                    FactLine::new("kernel_index", Some(ki_t0.elapsed().as_millis() as u64))
-                        .field("family", &manifest.family.name)
-                        .field("variants", variant_count)
-                        .field("picks", pick_count)
-                        .field("blobs_checked", blobs_root.is_some());
-                if ki_errs > 0 {
-                    fact = fact.field("failed", ki_errs);
-                }
-                facts.push(fact);
-            }
-            Err(diag) => diagnostics.push(diag),
-        }
-    }
-
-    // 8. Optional verified StepGraph JSON emission (only when verification succeeded with 0 errors).
+    // 7. Optional verified StepGraph JSON emission (only when verification succeeded with 0 errors).
     if diagnostics.is_empty()
         && let Some(ref emit_path) = args.emit_graph
         && let Some(ref verified) = active_verified

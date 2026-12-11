@@ -1,5 +1,5 @@
 use super::*;
-use crate::patch::{OpPatch, PatchProvenance, ProvenanceKind};
+use crate::patch::{OpPatch, PatchProvenance};
 use crate::test_util::TestTempDir as TempDir;
 use makos_step::{
     Access, DType, DimExpr, ErrorCategory, KernelArg, LaunchAction, LaunchSpec, ModuleDecl,
@@ -602,7 +602,6 @@ target_sm = "sm_90a"
     let ok_ref = resolve_profile(&ref_path, "demo-model-pkg", &default_graph).unwrap();
     let bad_patch = OpPatch {
         provenance: PatchProvenance {
-            kind: ProvenanceKind::Authored,
             target_sm: "sm_100a".to_owned(),
             repro_cmd: "nvcc -arch=sm_100a -cubin bad.cu".to_owned(),
         },

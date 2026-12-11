@@ -601,8 +601,8 @@ pub mod pool {
     pub fn state_specs_from_graph(graph: &StepGraph) -> Vec<StateSpec>;
 }
 
-/// Offline `StepGraph` optimization passes (`OpPatch`, `OptRecipe`), profile/kernel-index
-/// validators, driver role projection, weight plan derivation, and workspace planning helpers.
+/// Offline `StepGraph` optimization passes (`OpPatch`, `OptRecipe`), profile manifest resolution,
+/// driver role projection, weight plan derivation, and workspace planning helpers.
 pub mod opt {
     /// Raw `[baselines.<tier>]` entry requiring both a path and a pinned lowercase 64-hex SHA-256.
     // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
@@ -647,46 +647,6 @@ pub mod opt {
         pub fn project(verified: &VerifiedStepGraph, serving: &ServingBindings, max_context_tokens: usize, tool_parser_hint: Option<String>) -> Result<Self, VerifyErrors>;
     }
 
-    /// `[family]` provenance header inside `kernel_index/<family>.toml`.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct KernelIndexFamily {
-        pub name: String,
-        pub upstream: String,
-        pub version: String,
-        pub license: String,
-        pub abi_evidence_sha256: String,
-    }
-
-    /// Complete deserialized `kernel_index/<family>.toml` manifest.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct KernelIndexManifest {
-        pub family: KernelIndexFamily,
-        pub variants: Vec<KernelVariantEntry>,
-        pub picks: Vec<KernelPickEntry>,
-    }
-
-    /// One `[[pick]]` shape selection entry inside `kernel_index/<family>.toml`.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct KernelPickEntry {
-        pub op: String,
-        pub shape: String,
-        pub variant: String,
-        pub bench_report_sha256: String,
-    }
-
-    /// One `[[variant]]` kernel binary artifact inside `kernel_index/<family>.toml`.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct KernelVariantEntry {
-        pub name: String,
-        pub sha256: String,
-        pub entry: String,
-        pub target_sm: String,
-        pub block: [u32; 3],
-        pub shared_mem: u32,
-        pub cluster: Option<[u32; 3]>,
-        pub tags: BTreeMap<String, String>,
-    }
-
     /// One lane assignment rule inside [`GraphPass::ScheduleLanes`].
     // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct LaneRule {
@@ -722,7 +682,6 @@ pub mod opt {
     /// Reproducibility metadata attached to an [`OpPatch`].
     // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct PatchProvenance {
-        pub kind: ProvenanceKind,
         pub target_sm: String,
         pub repro_cmd: String,
     }
@@ -939,17 +898,6 @@ pub mod opt {
         pub const fn as_str(self) -> &'static str;
     }
 
-    /// Provenance metadata recording how a replacement kernel artifact was produced.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub enum ProvenanceKind {
-        Authored,
-        Mined {
-            upstream: String,
-            license: String,
-            evidence_sha256: String,
-        },
-    }
-
     /// Provenance of the active [`VerifiedStepGraph`] selected by a resolved profile.
     // traits: Clone, Debug, Eq, PartialEq, Send, Sync
     pub enum ResolvedGraphSource {
@@ -975,14 +923,8 @@ pub mod opt {
     /// Compiles an [`OptRecipe`] over `base`, resolving relative external patch files against `base_dir`.
     pub fn compile_recipe(base: &StepGraph, recipe: &OptRecipe, base_dir: Option<&Path>) -> Result<VerifiedStepGraph, VerifyErrors>;
 
-    /// Formats a [`KernelIndexManifest`] as canonical deterministic TOML.
-    pub fn format_kernel_index_toml(manifest: &KernelIndexManifest) -> Result<String, Diagnostic>;
-
     /// Loads an [`OptRecipe`] from a `.toml` or `.json` file on disk.
     pub fn load_recipe_file(path: &Path) -> Result<OptRecipe, Diagnostic>;
-
-    /// Parses a `kernel_index/<family>.toml` string strictly.
-    pub fn parse_kernel_index_toml(raw: &str, subject: &str) -> Result<KernelIndexManifest, Diagnostic>;
 
     /// Parses a raw TOML profile string with strict unknown-field and closed-tier-key rejection.
     pub fn parse_profile_str(raw_toml: &str, subject: &str) -> Result<ProfileManifest, Diagnostic>;
@@ -1003,10 +945,6 @@ pub mod opt {
     /// Tiles `op_name` across disjoint inclusive `(min, max, OpPatch)` ranges on `dim_param`,
     /// verifying static correctness and `swap_graph` compatibility.
     pub fn tile_op(base: &StepGraph, op_name: &str, dim_param: &str, tiles: &[(u64, u64, OpPatch)]) -> Result<VerifiedStepGraph, VerifyErrors>;
-
-    /// Runs single-pass exhaustive validation over `manifest`, optionally verifying on-disk blobs
-    /// under `blobs_root` (`<blobs_root>/<sha256>`).
-    pub fn validate_kernel_index(manifest: &KernelIndexManifest, subject: &str, blobs_root: Option<&Path>) -> Result<(), VerifyErrors>;
 }
 
 /// Correctness verification corpora, `.logits` baseline recording/evaluation, Span diffing, and

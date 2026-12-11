@@ -16,25 +16,19 @@
 )]
 
 //! Pure-CPU unified `StepGraph` optimization engine (`OpPatch`, `GraphPass`, `OptRecipe`),
-//! swap-graph compatibility enforcement, static `profiles/*.toml` inheritance resolution, and
-//! content-addressed `kernel_index/<family>.toml` validation.
+//! swap-graph compatibility enforcement, and static `profiles/*.toml` inheritance resolution.
 
-pub mod kernel_index;
 pub mod pass;
 pub mod patch;
 pub mod profile;
 
-pub use kernel_index::{
-    KernelIndexFamily, KernelIndexManifest, KernelPickEntry, KernelVariantEntry,
-    format_kernel_index_toml, parse_kernel_index_toml, validate_kernel_index,
-};
 pub use makos_step::verify_swap_graph_compatible;
 pub use pass::{
     CallSelector, FusePatternSpec, GraphPass, LaneRule, OptRecipe, PatchSource, PatternArgBinding,
     WhenTile, apply_passes, apply_patch, compile_recipe, load_recipe_file, parse_recipe_json,
     parse_recipe_toml, tile_op,
 };
-pub use patch::{OpCandidate, OpPatch, PatchProvenance, ProvenanceKind, baseline_patch_for_op};
+pub use patch::{OpCandidate, OpPatch, PatchProvenance, baseline_patch_for_op};
 pub use profile::{
     BaselineSpec, BaselineTier, MAX_PROFILE_INHERITANCE_DEPTH, ProfileGates, ProfileHeader,
     ProfileKind, ProfileManifest, ResolvedBaseline, ResolvedGraphSource, ResolvedProfile,

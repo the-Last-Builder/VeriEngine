@@ -28,7 +28,7 @@ use makos_model_package_template::{
     ToyKernelBundle, ToyModelConfig, ToyModelPackage, ToyOracle, ToyWeights, build_toy_step_graph,
     pack_page_tables,
 };
-use makos_testing::opt::{OpCandidate, OpPatch, PatchProvenance, ProvenanceKind, apply_patch};
+use makos_testing::opt::{OpCandidate, OpPatch, PatchProvenance, apply_patch};
 use makos_testing::pool::{
     KeyNamespace, Pool, PoolConfig, TierKind, layout_fingerprint, recommended_frame_size,
     state_specs_from_graph,
@@ -47,7 +47,6 @@ fn build_alt_residual_candidate(
         op: "residual_add".to_owned(),
         patch: OpPatch {
             provenance: PatchProvenance {
-                kind: ProvenanceKind::Authored,
                 target_sm: alt_kernel.target_sm.clone(),
                 repro_cmd: format!("kernels/build_kernels.sh {}", alt_kernel.target_sm),
             },
@@ -2083,7 +2082,6 @@ extern "C" __global__ void bad_res_{tag}(const float* a, const float* b, float* 
             op: "residual_add".to_owned(),
             patch: OpPatch {
                 provenance: PatchProvenance {
-                    kind: ProvenanceKind::Authored,
                     target_sm: target_sm.clone(),
                     repro_cmd: format!("bad_{tag}"),
                 },
@@ -2200,7 +2198,7 @@ extern "C" __global__ void bad_res_{tag}(const float* a, const float* b, float* 
 }
 
 #[test]
-fn toy_cli_e2e_stateful_sandbox_grid_truncation_bench_and_mine_elf() {
+fn toy_cli_e2e_stateful_sandbox_grid_truncation_and_bench() {
     use makos::step::ModuleDecl;
     use makos_testing::opt::baseline_patch_for_op;
 
@@ -2547,7 +2545,6 @@ extern "C" __global__ void trunc_residual_add(const float* a, const float* b, fl
         op: "residual_add".to_owned(),
         patch: OpPatch {
             provenance: PatchProvenance {
-                kind: ProvenanceKind::Authored,
                 target_sm: target_sm.clone(),
                 repro_cmd: "trunc_res".to_owned(),
             },
@@ -2612,113 +2609,6 @@ extern "C" __global__ void trunc_residual_add(const float* a, const float* b, fl
         Some(1),
         "makos bench MUST fail (exit 1) when seq >= 1 logits are corrupted:\nstdout: {}",
         String::from_utf8_lossy(&bench_trunc.stdout)
-    );
-
-    // 3. Real `templates/kernel/mine.py --from-elf` on a live compiled `.so` shared library:
-    //    succeeds on exact `target_sm`, rejects wrong SM, and passes `makos verify --kernel-index`!
-    let so_path = dir.join("libstarter_mine.so");
-    let nv_so = Command::new("nvcc")
-        .args([
-            "-shared",
-            "-Xcompiler",
-            "-fPIC",
-            &format!("-arch={target_sm}"),
-            "-o",
-        ])
-        .arg(&so_path)
-        .arg(templates_root.join("kernel/src/residual_add.cu"))
-        .output()
-        .expect("compile shared .so for mine.py --from-elf");
-    assert!(
-        nv_so.status.success(),
-        "nvcc -shared failed: {}",
-        String::from_utf8_lossy(&nv_so.stderr)
-    );
-
-    let mined_blobs = dir.join("mined_blobs");
-    let mined_index = dir.join("mined_index.toml");
-    let mined_cand = dir.join("mined_cand.json");
-    let mine_ok = Command::new("python3")
-        .arg(templates_root.join("kernel/mine.py"))
-        .args([
-            "--from-elf",
-            so_path.to_str().unwrap(),
-            "--family",
-            "mined_demo",
-            "--variant",
-            "vec4_mined",
-            "--entry",
-            "toy_residual_add_vec4",
-            "--arch",
-            &target_sm,
-            "--out-dir",
-            mined_blobs.to_str().unwrap(),
-            "--index-out",
-            mined_index.to_str().unwrap(),
-            "--candidate-out",
-            mined_cand.to_str().unwrap(),
-            "--target-op",
-            "residual_add",
-        ])
-        .output()
-        .expect("run mine.py --from-elf");
-    assert!(
-        mine_ok.status.success(),
-        "mine.py --from-elf failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&mine_ok.stdout),
-        String::from_utf8_lossy(&mine_ok.stderr)
-    );
-    assert!(mined_cand.is_file());
-
-    // Validate the mined kernel_index + on-disk blob via `makos verify --kernel-index --blobs-dir`!
-    let ver_ki = Command::new(makos_bin)
-        .env("MAKOS_TARGET_ARCH", &target_sm)
-        .env("MAKOS_TOY_ARTIFACTS", &dir)
-        .args([
-            "verify",
-            "--graph",
-            base_graph_path.to_str().unwrap(),
-            "--kernel-index",
-            mined_index.to_str().unwrap(),
-            "--blobs-dir",
-            mined_blobs.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run makos verify --kernel-index");
-    assert!(
-        ver_ki.status.success(),
-        "makos verify --kernel-index on mined ELF index failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&ver_ki.stdout),
-        String::from_utf8_lossy(&ver_ki.stderr)
-    );
-
-    // Requesting a mismatched SM arch from `--from-elf` MUST fail explicitly (never silently pick wrong arch)!
-    let wrong_sm = if target_sm == "sm_120" {
-        "sm_90a"
-    } else {
-        "sm_120"
-    };
-    let mine_bad_sm = Command::new("python3")
-        .arg(templates_root.join("kernel/mine.py"))
-        .args([
-            "--from-elf",
-            so_path.to_str().unwrap(),
-            "--family",
-            "mined_bad",
-            "--variant",
-            "vec4_bad",
-            "--entry",
-            "toy_residual_add_vec4",
-            "--arch",
-            wrong_sm,
-            "--out-dir",
-            mined_blobs.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run mine.py --from-elf wrong sm");
-    assert!(
-        !mine_bad_sm.status.success(),
-        "mine.py --from-elf must reject mismatched target_sm `{wrong_sm}` on `{target_sm}` .so"
     );
 
     let _ = fs::remove_dir_all(&dir);

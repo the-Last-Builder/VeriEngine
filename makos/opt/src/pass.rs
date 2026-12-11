@@ -936,7 +936,7 @@ fn apply_set_pdl(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::patch::{PatchProvenance, ProvenanceKind};
+    use crate::patch::PatchProvenance;
     use makos_step::{DType, DimExpr, KernelArg, ModuleDecl, ModuleKind, StepBuilder};
 
     fn sha(ch: char) -> String {
@@ -1015,7 +1015,6 @@ mod tests {
         let base = two_branch_graph();
         let fast_patch = OpPatch {
             provenance: PatchProvenance {
-                kind: ProvenanceKind::Authored,
                 target_sm: "sm_120".to_owned(),
                 repro_cmd: "nvcc -arch=sm_120".to_owned(),
             },
@@ -1149,7 +1148,6 @@ mod tests {
 
         let fused_patch = OpPatch {
             provenance: PatchProvenance {
-                kind: ProvenanceKind::Authored,
                 target_sm: "sm_120".to_owned(),
                 repro_cmd: "nvcc".to_owned(),
             },

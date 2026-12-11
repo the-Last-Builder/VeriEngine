@@ -87,13 +87,12 @@ TESTING_MODULE_ORDER = (
 SCHEMA_SECTIONS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
     (
         "1. OpCandidate & OpPatch JSON Schema",
-        "Authored or mined single-op kernel candidate payload consumed by `makos sandbox --candidate`, "
+        "Single-op kernel candidate payload consumed by `makos sandbox --candidate`, "
         "`makos bench --candidate`, `makos verify --candidate`, and `OptRecipe` patch passes.",
         (
             ("makos_opt", "OpCandidate"),
             ("makos_opt", "OpPatch"),
             ("makos_opt", "PatchProvenance"),
-            ("makos_opt", "ProvenanceKind"),
         ),
     ),
     (
@@ -125,18 +124,7 @@ SCHEMA_SECTIONS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
         ),
     ),
     (
-        "4. KernelIndexManifest (`kernel_index/*.toml`) Schema",
-        "Indexed catalog of mined or authored kernel blobs and shape-selection rules validated by "
-        "`makos verify --kernel-index`.",
-        (
-            ("makos_opt", "KernelIndexManifest"),
-            ("makos_opt", "KernelIndexFamily"),
-            ("makos_opt", "KernelVariantEntry"),
-            ("makos_opt", "KernelPickEntry"),
-        ),
-    ),
-    (
-        "5. Embedded StepGraph IR Wire Types (Referenced by `OpPatch`)",
+        "4. Embedded StepGraph IR Wire Types (Referenced by `OpPatch`)",
         "Core `makos::step` types serialized directly inside `OpPatch` (`modules`, `locals`, `launches`).",
         (
             ("makos_step", "ModuleDecl"),
@@ -1293,8 +1281,8 @@ def render_schemas_md(
         "# Makos Wire Schemas (Kernel & Step-Graph Agent Reference)",
         "",
         "Authoritative compiler-verified JSON/TOML schemas for `OpCandidate`, `OpPatch`,",
-        "`OptRecipe`, `GraphPass`, `ProfileManifest`, and `KernelIndexManifest`, together with",
-        "the exact `#[serde(...)]` wire attributes extracted from `makos-opt` and `makos-step`.",
+        "`OptRecipe`, `GraphPass`, and `ProfileManifest`, together with the exact",
+        "`#[serde(...)]` wire attributes extracted from `makos-opt` and `makos-step`.",
         "",
     ]
 
@@ -1453,7 +1441,7 @@ def generate_all(
             "//",
             "// Default features are 100% pure-CPU (`step`, `weights`, `model`, `policy`).",
             "// Optional features: `cli` (`app`), `serve` (`serve`).",
-            "// For JSON/TOML wire schemas (`OpCandidate`, `OptRecipe`, `ProfileManifest`, `KernelIndex`),",
+            "// For JSON/TOML wire schemas (`OpCandidate`, `OptRecipe`, `ProfileManifest`),",
             "// see `makos/sdk/SCHEMAS.md`. For dev-only test harnesses, see `makos/testing/TESTING_API.rs`.",
             "",
         ],

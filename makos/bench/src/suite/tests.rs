@@ -1,5 +1,5 @@
 use super::*;
-use makos_opt::{OpPatch, PatchProvenance, ProvenanceKind};
+use makos_opt::{OpPatch, PatchProvenance};
 use makos_step::{
     Access, DType, DimExpr, KernelArg, LaunchAction, LaunchSpec, ModuleDecl, ModuleId, ModuleKind,
     OpParam, ParamIdx, ParamKind, StepBuilder,
@@ -91,7 +91,6 @@ fn make_cand(mod_name: &str, ch: char) -> OpCandidate {
         op: "op0".to_owned(),
         patch: OpPatch {
             provenance: PatchProvenance {
-                kind: ProvenanceKind::Authored,
                 target_sm: "sm_90a".to_owned(),
                 repro_cmd: "build".to_owned(),
             },
@@ -746,7 +745,6 @@ fn bench_suite_with_graphs_confirms_whole_graphs_and_composes_fused_recipe_candi
         op: op_name.to_owned(),
         patch: OpPatch {
             provenance: PatchProvenance {
-                kind: ProvenanceKind::Authored,
                 target_sm: "sm_120".to_owned(),
                 repro_cmd: "build".to_owned(),
             },

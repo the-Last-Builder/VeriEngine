@@ -18,7 +18,7 @@ use makos_model_package_template::{
 };
 use makos_testing::opt::{
     GraphRoleBindings, OpCandidate, ProfileKind, apply_patch, compile_recipe, load_recipe_file,
-    parse_kernel_index_toml, resolve_profile, validate_kernel_index,
+    resolve_profile,
 };
 use makos_testing::pool::{
     ExternalStream, KeyNamespace, Lease, PAGED_ARENA, PER_SEQ_ARENA, Pool, PoolConfig,
@@ -234,13 +234,7 @@ fn kernel_and_step_graph_template_artifacts_validate_against_real_ir_and_verifie
     verify_swap_graph_compatible(&toy_graph, spliced.graph())
         .expect("kernel candidate splice must remain swap_graph compatible");
 
-    // 2. Validate templates/kernel/kernel_index/starter.toml via validate_kernel_index.
-    let ki_raw = std::fs::read_to_string(templates_root.join("kernel/kernel_index/starter.toml"))
-        .expect("read starter.toml");
-    let ki = parse_kernel_index_toml(&ki_raw, "starter.toml").expect("parse starter.toml");
-    validate_kernel_index(&ki, "starter.toml", None).expect("validate starter.toml");
-
-    // 3. Validate templates/step-graph/starter_graph.json, profiles/*.toml, and recipes/optimize.toml.
+    // 2. Validate templates/step-graph/starter_graph.json, profiles/*.toml, and recipes/optimize.toml.
     let sg_dir = templates_root.join("step-graph");
     let sg_raw = std::fs::read_to_string(sg_dir.join("starter_graph.json"))
         .expect("read starter_graph.json");

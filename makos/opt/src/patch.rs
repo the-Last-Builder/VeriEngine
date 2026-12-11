@@ -9,23 +9,9 @@ use makos_step::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Provenance metadata recording how a replacement kernel artifact was produced.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ProvenanceKind {
-    /// Authored and compiled from source.
-    Authored,
-    /// Extracted from an upstream library binary with capture evidence.
-    Mined {
-        upstream: String,
-        license: String,
-        evidence_sha256: String,
-    },
-}
-
 /// Reproducibility metadata attached to an [`OpPatch`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PatchProvenance {
-    pub kind: ProvenanceKind,
     pub target_sm: String,
     pub repro_cmd: String,
 }
@@ -89,7 +75,6 @@ pub fn baseline_patch_for_op(base: &StepGraph, op_name: &str) -> Option<OpPatch>
 
     Some(OpPatch {
         provenance: PatchProvenance {
-            kind: ProvenanceKind::Authored,
             target_sm,
             repro_cmd: format!("baseline:{op_name}"),
         },
@@ -116,37 +101,6 @@ pub(crate) fn validate_patch_provenance(subject: &str, patch: &OpPatch, errors: 
             "empty string",
             "OpPatch provenance repro_cmd must not be empty",
         ));
-    }
-    if let ProvenanceKind::Mined {
-        upstream,
-        license,
-        evidence_sha256,
-    } = &prov.kind
-    {
-        if upstream.trim().is_empty() {
-            errors.push(Diagnostic::verify(
-                format!("{subject}.provenance.upstream"),
-                "non-empty upstream name",
-                "empty string",
-                "Mined provenance must specify upstream library",
-            ));
-        }
-        if license.trim().is_empty() {
-            errors.push(Diagnostic::verify(
-                format!("{subject}.provenance.license"),
-                "non-empty license identifier",
-                "empty string",
-                "Mined provenance must specify license",
-            ));
-        }
-        if !is_valid_sha256(evidence_sha256) {
-            errors.push(Diagnostic::verify(
-                format!("{subject}.provenance.evidence_sha256"),
-                "64 lowercase hex characters",
-                evidence_sha256,
-                "invalid Mined provenance evidence_sha256",
-            ));
-        }
     }
 
     for (idx, m) in patch.modules.iter().enumerate() {
