@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use makos_contract::ModelPackage;
+use makos_opt::{ProfileKind, ResolvedProfile};
 use makos_runtime::{GpuModelRunner, ModelRuntimeBundle};
-use makos_step::{ProfileKind, ResolvedProfile, VerifiedStepGraph};
+use makos_step::VerifiedStepGraph;
 use makos_verify::{
     CommandReport, CorpusTier, FactLine, RecordConfig, RecordSampling, Verdict, VerifyError,
     load_corpus_with_extra, record_baseline, write_baseline_parquet,

@@ -2,7 +2,7 @@
 //! ([`spawn_gpu_scheduler`] / [`spawn_gpu_scheduler_with`]).
 //!
 //! Encapsulates `GpuModelRunner`, single-token CUDA Graph shape bucketing with an isolated
-//! padding lease, `ResidentCacheSession` + `Pool`, async `CopyPlan` execution, stream read
+//! padding lease, `CacheSession` + `Pool`, async `CopyPlan` execution, stream read
 //! watermarks, step-boundary `params.toml` file watching, and [`StepTraceSink`] /
 //! [`RequestTraceSink`] recording so any generic [`makos_contract::SchedulerFactory`] executes
 //! identically on live GPUs and in pure-CPU simulation.
@@ -19,7 +19,7 @@ use makos_contract::{
     PrefixProbe, RequestTraceSink, SchedulerFactory, SchedulerHandle, StepExecOutput, StepItem,
     StepTraceSink, TokenOutput, sample_from_logits_with_params, spawn_scheduler_with,
 };
-use makos_cuda::ResidentCacheSession;
+use makos_cuda::CacheSession;
 use makos_pool::{
     Checkpoint, Lease, PAGED_ARENA, PER_SEQ_ARENA, Pool, PoolError, StateSpec, StreamId, TierKind,
 };
@@ -172,15 +172,15 @@ impl ParamsHotReloader {
     }
 }
 
-/// Live GPU [`ExecutionBackend`] backed by a scoped `ResidentCacheSession` and `GpuModelRunner`.
-pub struct GpuBackend<'s, 'b, 'r> {
+/// Live GPU [`ExecutionBackend`] backed by an owned `CacheSession` and `GpuModelRunner`.
+pub struct GpuBackend<'s, 'b> {
     side: &'s mut GpuModelRunner<'b>,
-    session: &'s mut ResidentCacheSession<'r>,
+    pad_lease: Option<Lease>,
+    session: CacheSession,
     pool: Pool,
     info: BackendInfo,
     params_reloader: Option<ParamsHotReloader>,
     bucketing: ShapeBucketingConfig,
-    pad_lease: Option<Lease>,
     compute_stream: StreamId,
     trace_sink: Option<Box<dyn StepTraceSink>>,
     request_trace_sink: Option<Box<dyn RequestTraceSink>>,
@@ -188,7 +188,7 @@ pub struct GpuBackend<'s, 'b, 'r> {
     step_counter: u64,
 }
 
-impl GpuBackend<'_, '_, '_> {
+impl GpuBackend<'_, '_> {
     fn finish_traces(&mut self) {
         if let Some(mut sink) = self.trace_sink.take()
             && let Err(err) = sink.finish()
@@ -203,7 +203,7 @@ impl GpuBackend<'_, '_, '_> {
     }
 }
 
-impl Drop for GpuBackend<'_, '_, '_> {
+impl Drop for GpuBackend<'_, '_> {
     fn drop(&mut self) {
         self.pad_lease = None;
         let _ = self.session.poll();
@@ -211,7 +211,7 @@ impl Drop for GpuBackend<'_, '_, '_> {
     }
 }
 
-impl ExecutionBackend for GpuBackend<'_, '_, '_> {
+impl ExecutionBackend for GpuBackend<'_, '_> {
     type Lease = Lease;
     type Checkpoint = Checkpoint;
 
@@ -330,7 +330,7 @@ impl ExecutionBackend for GpuBackend<'_, '_, '_> {
         } else {
             0
         };
-        prepare_gpu_capacity(self.session, desired_free_pages, desired_free_slots)
+        prepare_gpu_capacity(&mut self.session, desired_free_pages, desired_free_slots)
             .map_err(|err| FatalEngineError::new(err.category, err.to_string()))?;
         let _ = self
             .session
@@ -360,13 +360,13 @@ impl ExecutionBackend for GpuBackend<'_, '_, '_> {
         max_hydrate_tokens: usize,
         capacity_tokens: usize,
     ) -> Result<(Lease, usize), PoolError> {
-        ensure_nvme_staging_slot(self.session, PAGED_ARENA).map_err(|err| {
+        ensure_nvme_staging_slot(&mut self.session, PAGED_ARENA).map_err(|err| {
             PoolError::CacheBridge {
                 detail: err.to_string(),
             }
         })?;
         if self.info.has_per_seq {
-            ensure_nvme_staging_slot(self.session, PER_SEQ_ARENA).map_err(|err| {
+            ensure_nvme_staging_slot(&mut self.session, PER_SEQ_ARENA).map_err(|err| {
                 PoolError::CacheBridge {
                     detail: err.to_string(),
                 }
@@ -391,7 +391,7 @@ impl ExecutionBackend for GpuBackend<'_, '_, '_> {
         if !hyd.copy_plan.pinned_sources.is_empty() {
             let copy_sync = self
                 .session
-                .record_engine_compute_sync(self.compute_stream)
+                .record_compute_sync(self.compute_stream)
                 .map_err(|err| PoolError::CacheBridge {
                     detail: err.to_string(),
                 })?;
@@ -436,7 +436,7 @@ impl ExecutionBackend for GpuBackend<'_, '_, '_> {
         if !plan.pinned_sources.is_empty() {
             let copy_sync = self
                 .session
-                .record_engine_compute_sync(self.compute_stream)
+                .record_compute_sync(self.compute_stream)
                 .map_err(|err| PoolError::CacheBridge {
                     detail: err.to_string(),
                 })?;
@@ -479,7 +479,7 @@ impl ExecutionBackend for GpuBackend<'_, '_, '_> {
             })?;
         let snap_sync = self
             .session
-            .record_engine_compute_sync(self.compute_stream)
+            .record_compute_sync(self.compute_stream)
             .map_err(|err| PoolError::CacheBridge {
                 detail: err.to_string(),
             })?;
@@ -509,7 +509,7 @@ impl ExecutionBackend for GpuBackend<'_, '_, '_> {
         }
         let read_sync = self
             .session
-            .record_engine_compute_sync(self.compute_stream)
+            .record_compute_sync(self.compute_stream)
             .map_err(|err| fatal_cuda(err.to_string()))?;
         lease.record_read(self.session.cache_mut(), read_sync);
         drop(lease);
@@ -742,51 +742,12 @@ pub fn spawn_gpu_scheduler_with<F: SchedulerFactory>(
             graph_buckets: config.single_token_batch_buckets.clone(),
             eos_token_ids,
         };
-        let resident = side.engine.resident_arc();
-
         let mut ready_slot = Some(ready_tx);
-        let mut runner_slot = Some(runner);
-        let mut trace_slot = trace_sink;
-        let mut req_trace_slot = request_trace_sink;
-        let mut pool_slot = Some(pool);
-        let mut factory_slot = Some(factory);
-        let mut reloader_slot = params_reloader;
-        let mut info_slot = Some(info);
 
-        let session_res = resident.with_cache_session(cache_cfg, |session| {
-            let compute_stream = session.register_engine_compute_stream(&side.engine)?;
-            let Some(pool) = pool_slot.take() else {
-                return Err(Diagnostic::caller_api(
-                    "spawn_gpu_scheduler",
-                    "single pool initialization",
-                    "missing pool",
-                    "internal initialization error",
-                ));
-            };
-            let Some(runner) = runner_slot.take() else {
-                return Err(Diagnostic::caller_api(
-                    "spawn_gpu_scheduler",
-                    "single runner initialization",
-                    "missing runner",
-                    "internal initialization error",
-                ));
-            };
-            let Some(factory) = factory_slot.take() else {
-                return Err(Diagnostic::caller_api(
-                    "spawn_gpu_scheduler",
-                    "single scheduler factory initialization",
-                    "missing scheduler factory",
-                    "internal initialization error",
-                ));
-            };
-            let Some(info) = info_slot.take() else {
-                return Err(Diagnostic::caller_api(
-                    "spawn_gpu_scheduler",
-                    "single backend info initialization",
-                    "missing backend info",
-                    "internal initialization error",
-                ));
-            };
+        let session_res: Result<(), Diagnostic> = (|| {
+            let mut session = CacheSession::open(side.engine.state_pools_arc(), cache_cfg)?;
+            let compute_stream =
+                session.register_compute_stream(side.engine.compute_stream_ref())?;
 
             let bucketing = ShapeBucketingConfig {
                 single_token_batch_buckets: config.single_token_batch_buckets.clone(),
@@ -811,15 +772,15 @@ pub fn spawn_gpu_scheduler_with<F: SchedulerFactory>(
 
             let backend = GpuBackend {
                 side: &mut side,
+                pad_lease,
                 session,
                 pool,
                 info,
-                params_reloader: reloader_slot.take(),
+                params_reloader,
                 bucketing,
-                pad_lease,
                 compute_stream,
-                trace_sink: trace_slot.take(),
-                request_trace_sink: req_trace_slot.take(),
+                trace_sink,
+                request_trace_sink,
                 started_at: Instant::now(),
                 step_counter: 0,
             };
@@ -830,7 +791,7 @@ pub fn spawn_gpu_scheduler_with<F: SchedulerFactory>(
             }
             runner.run(scheduler);
             Ok(())
-        });
+        })();
 
         if let Err(err) = session_res
             && let Some(tx) = ready_slot.take()

@@ -77,7 +77,7 @@ impl ServeError {
     }
 
     /// Returns the HTTP status code associated with this error.
-    pub fn status_code(&self) -> StatusCode {
+    pub(crate) fn status_code(&self) -> StatusCode {
         match self {
             Self::BadRequest { .. } => StatusCode::BAD_REQUEST,
             Self::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
@@ -87,7 +87,7 @@ impl ServeError {
     }
 
     /// Converts this error into an OpenAI-compatible JSON [`ErrorResponse`].
-    pub fn to_error_response(&self) -> ErrorResponse {
+    pub(crate) fn to_error_response(&self) -> ErrorResponse {
         match self {
             Self::BadRequest {
                 param,

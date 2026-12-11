@@ -554,7 +554,7 @@ pub fn run_weightless_with_package(
     args: &CliArgs,
 ) -> i32 {
     if let CliCommand::SandboxWorker(ref worker_args) = args.command {
-        return exec_sandbox_worker(worker_args);
+        return exec_sandbox_worker(package, worker_args);
     }
 
     let start = Instant::now();

@@ -95,7 +95,7 @@ impl Pool {
             let stats = cache.tier_stats(PAGED_ARENA, tier);
             let total = stats.map_or(0, |s| {
                 self.config
-                    .total_pages
+                    .total_pages()
                     .min(s.total_blocks.saturating_sub(s.reserved_prefix_blocks))
                     as usize
             });
@@ -103,7 +103,7 @@ impl Pool {
             (total, free)
         };
 
-        let (usable_slots, free_slots, quarantined_slots) = if !self.config.has_per_seq {
+        let (usable_slots, free_slots, quarantined_slots) = if !self.config.has_per_seq() {
             (0, 0, 0)
         } else {
             let tier = hot_tier(cache, PER_SEQ_ARENA);
@@ -136,10 +136,10 @@ impl Pool {
     /// Computes pages required to hold `tokens` tokens (`0` for unpaged per-sequence-only pools).
     #[must_use]
     pub fn pages_for_tokens(&self, tokens: usize) -> usize {
-        if self.config.total_pages == 0 {
+        if self.config.total_pages() == 0 {
             0
         } else {
-            tokens.div_ceil(self.config.tokens_per_page as usize)
+            tokens.div_ceil(self.config.tokens_per_page() as usize)
         }
     }
 
@@ -159,7 +159,7 @@ impl Pool {
         if self.is_unpaged() {
             return Vec::new();
         }
-        let tpp = self.config.tokens_per_page as usize;
+        let tpp = self.config.tokens_per_page() as usize;
         let effective_tokens = max_tokens.min(prompt_tokens.len());
         let full_pages = effective_tokens / tpp;
         if full_pages == 0 {
@@ -168,7 +168,7 @@ impl Pool {
 
         let mut hasher = PrefixHasher::new();
         let mut page_keys = Vec::with_capacity(full_pages);
-        let mut digests = if self.config.has_per_seq {
+        let mut digests = if self.config.has_per_seq() {
             Vec::with_capacity(full_pages)
         } else {
             Vec::new()
@@ -178,7 +178,7 @@ impl Pool {
             hasher.update_tokens(&prompt_tokens[start..start + tpp]);
             let digest = hasher.digest();
             page_keys.push(self.namespace.derive_full_page_key(digest, page_idx as u64));
-            if self.config.has_per_seq {
+            if self.config.has_per_seq() {
                 digests.push(digest);
             }
         }
@@ -189,7 +189,7 @@ impl Pool {
             .take_while(Option::is_some)
             .flatten()
             .collect();
-        if tiers.is_empty() || !self.config.has_per_seq {
+        if tiers.is_empty() || !self.config.has_per_seq() {
             return tiers;
         }
 
@@ -218,7 +218,7 @@ impl Pool {
     }
 
     pub(super) fn is_unpaged(&self) -> bool {
-        self.config.total_pages == 0
+        self.config.total_pages() == 0
     }
 
     pub(super) fn effective_total_pages(&self, cache: &VeriCache) -> usize {
@@ -228,13 +228,13 @@ impl Pool {
         let tier = hot_tier(cache, PAGED_ARENA);
         cache.tier_stats(PAGED_ARENA, tier).map_or(0, |s| {
             self.config
-                .total_pages
+                .total_pages()
                 .min(s.total_blocks.saturating_sub(s.reserved_prefix_blocks)) as usize
         })
     }
 
     pub(super) fn effective_usable_slots(&self, cache: &VeriCache) -> usize {
-        if !self.config.has_per_seq {
+        if !self.config.has_per_seq() {
             return 0;
         }
         let tier = hot_tier(cache, PER_SEQ_ARENA);
@@ -358,8 +358,8 @@ impl Pool {
             cache,
             needed_pages,
             needed_pages,
-            usize::from(self.config.has_per_seq),
-            self.config.has_per_seq,
+            usize::from(self.config.has_per_seq()),
+            self.config.has_per_seq(),
         )?;
         let mut plan = CopyPlan::default();
         if let Some(ref owned) = slot {
@@ -368,7 +368,7 @@ impl Pool {
         let page_table: Vec<u32> = reserved.iter().map(MutBlock::slot_index).collect();
         let lease = Lease {
             pool_id: self.id,
-            tokens_per_page: self.config.tokens_per_page,
+            tokens_per_page: self.config.tokens_per_page(),
             unpaged: self.is_unpaged(),
             shared_chain: None,
             shared_pages: 0,
@@ -396,7 +396,7 @@ impl Pool {
         let page_table: Vec<u32> = reserved.iter().map(MutBlock::slot_index).collect();
         Ok(Lease {
             pool_id: self.id,
-            tokens_per_page: self.config.tokens_per_page,
+            tokens_per_page: self.config.tokens_per_page(),
             unpaged: self.is_unpaged(),
             shared_chain: None,
             shared_pages: 0,
@@ -446,7 +446,7 @@ impl Pool {
             });
         }
 
-        let tpp = self.config.tokens_per_page as usize;
+        let tpp = self.config.tokens_per_page() as usize;
         let (full_pages, rem) = if self.is_unpaged() {
             (0, 0)
         } else {
@@ -473,8 +473,8 @@ impl Pool {
             cache,
             total_pages,
             needed_writable,
-            usize::from(self.config.has_per_seq),
-            self.config.has_per_seq,
+            usize::from(self.config.has_per_seq()),
+            self.config.has_per_seq(),
         )?;
 
         let shared_chain = PageNode::ancestor_at_depth(&checkpoint.chain, full_pages);
@@ -524,7 +524,7 @@ impl Pool {
 
         let lease = Lease {
             pool_id: self.id,
-            tokens_per_page: self.config.tokens_per_page,
+            tokens_per_page: self.config.tokens_per_page(),
             unpaged: self.is_unpaged(),
             shared_chain,
             shared_pages: full_pages,
@@ -598,7 +598,7 @@ impl Pool {
         if self.is_unpaged() {
             return Ok(0);
         }
-        let target_full = lease.filled_len / self.config.tokens_per_page as usize;
+        let target_full = lease.filled_len / self.config.tokens_per_page() as usize;
         self.seal_full_pages_up_to(cache, lease, target_full, stream)
     }
 
@@ -612,7 +612,7 @@ impl Pool {
         if self.is_unpaged() || target_full <= lease.shared_pages {
             return Ok(0);
         }
-        let tpp = self.config.tokens_per_page as usize;
+        let tpp = self.config.tokens_per_page() as usize;
         let count = target_full - lease.shared_pages;
         if lease.unsealed_tokens.len() < count * tpp || lease.reserved.len() < count {
             return Err(PoolError::InvalidLength {

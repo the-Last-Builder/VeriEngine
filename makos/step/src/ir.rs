@@ -1,9 +1,13 @@
-//! Five-layer single-step GPU command buffer IR (`StepGraph`) and error taxonomy.
+//! Minimal orthogonal single-step GPU command buffer IR (`StepGraph`) and error taxonomy.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+
+// ============================================================================
+// Structured Error Attribution
+// ============================================================================
 
 /// Explicit runtime blame categories across all `makos` crates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -72,7 +76,7 @@ impl Diagnostic {
         Self::new(ErrorCategory::Verify, subject, expected, actual, message)
     }
 
-    /// Creates a `KernelArtifact`-category diagnostic (missing binary, digest mismatch, ABI mismatch, forbidden SASS).
+    /// Creates a `KernelArtifact`-category diagnostic.
     pub fn kernel_artifact(
         subject: impl Into<String>,
         expected: impl Into<String>,
@@ -114,7 +118,7 @@ impl Diagnostic {
         Self::new(ErrorCategory::CallerApi, subject, expected, actual, message)
     }
 
-    /// Creates a `CudaDriver`-category diagnostic (driver, runtime library, or device failure).
+    /// Creates a `CudaDriver`-category diagnostic.
     pub fn cuda_driver(
         subject: impl Into<String>,
         expected: impl Into<String>,
@@ -209,6 +213,90 @@ impl fmt::Display for VerifyErrors {
 
 impl std::error::Error for VerifyErrors {}
 
+// ============================================================================
+// Strongly Typed Arena Handle IDs
+// ============================================================================
+
+macro_rules! define_id {
+    ($name:ident, $inner:ty, $doc:expr) => {
+        #[doc = $doc]
+        #[derive(
+            Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+        )]
+        #[serde(transparent)]
+        pub struct $name(pub $inner);
+
+        impl $name {
+            /// Returns the dense zero-based index backing this handle.
+            #[must_use]
+            pub const fn index(self) -> usize {
+                self.0 as usize
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}({})", stringify!($name), self.0)
+            }
+        }
+    };
+}
+
+define_id!(
+    VarId,
+    u32,
+    "Typed handle referencing a [`VarDecl`] in [`StepGraph::vars`]."
+);
+define_id!(
+    GroupId,
+    u32,
+    "Typed handle referencing a [`GroupDecl`] in [`StepGraph::groups`]."
+);
+define_id!(
+    BufId,
+    u32,
+    "Typed handle referencing a [`BufferDecl`] in [`StepGraph::buffers`]."
+);
+define_id!(
+    StateId,
+    u32,
+    "Typed handle referencing a [`StateDecl`] in [`StepGraph::states`]."
+);
+define_id!(
+    ModuleId,
+    u32,
+    "Typed handle referencing a [`ModuleDecl`] in [`StepGraph::modules`]."
+);
+define_id!(
+    OpId,
+    u32,
+    "Typed handle referencing an [`OpDecl`] in [`StepGraph::ops`]."
+);
+define_id!(
+    ProgramId,
+    u32,
+    "Typed handle referencing a [`ProgramDecl`] in [`StepGraph::programs`]."
+);
+define_id!(
+    CallId,
+    u32,
+    "Stable typed handle identifying a [`CallDecl`] within a [`ProgramDecl`]."
+);
+define_id!(
+    ParamIdx,
+    u16,
+    "Typed index referencing an [`OpParam`] inside an [`OpDecl`]."
+);
+define_id!(
+    LocalIdx,
+    u16,
+    "Typed index referencing a [`LocalTempDecl`] inside an [`OpDecl`]."
+);
+
+// ============================================================================
+// Element Data Types & Typed Kernel Constants
+// ============================================================================
+
 /// Strongly typed buffer, scalar, and TMA element data types.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum DType {
@@ -242,24 +330,25 @@ impl DType {
 
     /// Exact byte width for byte-addressable scalar types (`None` for sub-byte FP4).
     pub const fn scalar_bytes(self) -> Option<u32> {
-        let bits = self.element_bits();
-        if bits.is_multiple_of(8) {
-            Some((bits / 8) as u32)
-        } else {
-            None
+        match self {
+            DType::FP4E2M1 => None,
+            DType::FP8E4M3 | DType::FP8E5M2 | DType::FP8E8M0 | DType::I8 | DType::U8 => Some(1),
+            DType::F16 | DType::BF16 | DType::U16 => Some(2),
+            DType::F32 | DType::I32 | DType::U32 => Some(4),
+            DType::I64 | DType::U64 => Some(8),
         }
     }
 
     /// Maximum unsigned value representable by an integer scalar dtype (`None` for floats / sub-byte).
     pub const fn max_int_value(self) -> Option<u64> {
         match self {
-            DType::U8 => Some(u8::MAX as u64),
-            DType::U16 => Some(u16::MAX as u64),
-            DType::U32 => Some(u32::MAX as u64),
+            DType::U8 => Some(0xFF),
+            DType::U16 => Some(0xFFFF),
+            DType::U32 => Some(0xFFFF_FFFF),
             DType::U64 => Some(u64::MAX),
-            DType::I8 => Some(i8::MAX as u64),
-            DType::I32 => Some(i32::MAX as u64),
-            DType::I64 => Some(i64::MAX as u64),
+            DType::I8 => Some(0x7F),
+            DType::I32 => Some(0x7FFF_FFFF),
+            DType::I64 => Some(0x7FFF_FFFF_FFFF_FFFF),
             DType::F32
             | DType::F16
             | DType::BF16
@@ -277,51 +366,210 @@ impl DType {
     }
 }
 
-/// Closed arithmetic expression language for launch grids, shared memory, offsets, and sizes.
+/// Strongly typed scalar constant passed to a bare CUDA kernel or op `Const` parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ScalarConst {
+    /// IEEE-754 `f32` stored as exact raw bits for deterministic equality and hashing.
+    F32(u32),
+    /// IEEE-754 `f16` stored as raw bits.
+    F16(u16),
+    /// `bf16` stored as raw bits.
+    BF16(u16),
+    I8(i8),
+    I32(i32),
+    I64(i64),
+    U8(u8),
+    U16(u16),
+    U32(u32),
+    U64(u64),
+}
+
+impl ScalarConst {
+    /// Constructs a [`ScalarConst::F32`] from an `f32` value.
+    #[must_use]
+    pub fn f32(v: f32) -> Self {
+        Self::F32(v.to_bits())
+    }
+
+    /// Returns the matching [`DType`].
+    #[must_use]
+    pub const fn dtype(self) -> DType {
+        match self {
+            ScalarConst::F32(_) => DType::F32,
+            ScalarConst::F16(_) => DType::F16,
+            ScalarConst::BF16(_) => DType::BF16,
+            ScalarConst::I8(_) => DType::I8,
+            ScalarConst::I32(_) => DType::I32,
+            ScalarConst::I64(_) => DType::I64,
+            ScalarConst::U8(_) => DType::U8,
+            ScalarConst::U16(_) => DType::U16,
+            ScalarConst::U32(_) => DType::U32,
+            ScalarConst::U64(_) => DType::U64,
+        }
+    }
+
+    /// Returns the exact little-endian ABI byte width.
+    #[must_use]
+    pub const fn byte_width(self) -> usize {
+        match self {
+            ScalarConst::I8(_) | ScalarConst::U8(_) => 1,
+            ScalarConst::F16(_) | ScalarConst::BF16(_) | ScalarConst::U16(_) => 2,
+            ScalarConst::F32(_) | ScalarConst::I32(_) | ScalarConst::U32(_) => 4,
+            ScalarConst::I64(_) | ScalarConst::U64(_) => 8,
+        }
+    }
+
+    /// Encodes the raw little-endian bytes of this constant into `out` (returning bytes written).
+    pub fn write_le_bytes(self, out: &mut [u8; 8]) -> usize {
+        match self {
+            ScalarConst::I8(v) => {
+                out[..1].copy_from_slice(&v.to_le_bytes());
+                1
+            }
+            ScalarConst::U8(v) => {
+                out[0] = v;
+                1
+            }
+            ScalarConst::F16(v) | ScalarConst::BF16(v) | ScalarConst::U16(v) => {
+                out[..2].copy_from_slice(&v.to_le_bytes());
+                2
+            }
+            ScalarConst::F32(v) | ScalarConst::U32(v) => {
+                out[..4].copy_from_slice(&v.to_le_bytes());
+                4
+            }
+            ScalarConst::I32(v) => {
+                out[..4].copy_from_slice(&v.to_le_bytes());
+                4
+            }
+            ScalarConst::I64(v) => {
+                out[..8].copy_from_slice(&v.to_le_bytes());
+                8
+            }
+            ScalarConst::U64(v) => {
+                out[..8].copy_from_slice(&v.to_le_bytes());
+                8
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Closed Monotone Dimension Expressions (`DimExpr`)
+// ============================================================================
+
+/// Closed monotone unsigned arithmetic expression for buffer shapes, launch grids, shared memory,
+/// byte offsets, and kernel integer dimensions.
 ///
-/// Branches and loops are intentionally excluded; host control flow computes dynamic values
-/// and passes them as `vars` or `input` buffers.
+/// Branches and loops are excluded by design so every expression admits exact static upper and
+/// lower bounds at verification time.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ScalarExpr {
+pub enum DimExpr {
     Const(u64),
-    Var(String),
-    CeilDiv(Box<ScalarExpr>, u64),
-    Mul(Box<ScalarExpr>, u64),
-    Add(Box<ScalarExpr>, u64),
+    /// References a graph-level runtime variable (valid in `StepGraph` buffers and `Program` calls).
+    Var(VarId),
+    /// References an op's own `ParamKind::Dim` parameter (valid only inside `OpDecl`).
+    Param(ParamIdx),
+    Add(Box<DimExpr>, Box<DimExpr>),
+    Mul(Box<DimExpr>, Box<DimExpr>),
+    CeilDiv(Box<DimExpr>, u64),
     Clamp {
-        expr: Box<ScalarExpr>,
+        expr: Box<DimExpr>,
         start: u64,
         len: u64,
     },
 }
 
-impl ScalarExpr {
-    /// Convenience constructor for `ScalarExpr::Const`.
-    pub fn constant(v: u64) -> Self {
+/// Structured error returned when evaluating a [`DimExpr`] or computing its static bounds.
+#[must_use]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DimExprError {
+    /// Referenced variable ID was out of range.
+    UnboundVar { id: VarId },
+    /// Referenced op parameter index was out of range or not a `Dim` param.
+    UnboundParam { idx: ParamIdx },
+    /// `Var` appeared inside an `OpDecl` or `Param` appeared outside an `OpDecl`.
+    IllegalScope { detail: String },
+    /// `CeilDiv` divisor evaluated to zero.
+    DivisionByZero,
+    /// `Mul` overflowed `u64::MAX`.
+    MulOverflow { lhs: u64, rhs: u64 },
+    /// `Add` overflowed `u64::MAX`.
+    AddOverflow { lhs: u64, rhs: u64 },
+}
+
+impl fmt::Display for DimExprError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DimExprError::UnboundVar { id } => write!(f, "unbound var `{id}`"),
+            DimExprError::UnboundParam { idx } => write!(f, "unbound dim param `{idx}`"),
+            DimExprError::IllegalScope { detail } => f.write_str(detail),
+            DimExprError::DivisionByZero => f.write_str("ceil_div divisor must be >= 1, got 0"),
+            DimExprError::MulOverflow { lhs, rhs } => write!(f, "overflow in mul({lhs}, {rhs})"),
+            DimExprError::AddOverflow { lhs, rhs } => write!(f, "overflow in add({lhs}, {rhs})"),
+        }
+    }
+}
+
+impl std::error::Error for DimExprError {}
+
+impl DimExpr {
+    /// Constant `u64` expression.
+    #[must_use]
+    pub const fn constant(v: u64) -> Self {
         Self::Const(v)
     }
 
-    /// Convenience constructor for `ScalarExpr::Var`.
-    pub fn var(name: impl Into<String>) -> Self {
-        Self::Var(name.into())
+    /// Reference to graph-level runtime variable `id`.
+    #[must_use]
+    pub const fn var(id: VarId) -> Self {
+        Self::Var(id)
     }
 
-    /// Convenience constructor for `ceil_div(self, divisor)`.
+    /// Reference to op-local `ParamKind::Dim` parameter `idx`.
+    #[must_use]
+    pub const fn param(idx: ParamIdx) -> Self {
+        Self::Param(idx)
+    }
+
+    /// Computes `ceil_div(self, divisor)`.
+    #[must_use]
     pub fn ceil_div(self, divisor: u64) -> Self {
         Self::CeilDiv(Box::new(self), divisor)
     }
 
-    /// Convenience constructor for `mul(self, factor)`.
-    pub fn mul_const(self, factor: u64) -> Self {
-        Self::Mul(Box::new(self), factor)
+    /// Computes `self * rhs` with constant-folding when both sides are constants.
+    #[must_use]
+    pub fn mul_expr(self, rhs: impl Into<DimExpr>) -> Self {
+        let rhs = rhs.into();
+        match (&self, &rhs) {
+            (DimExpr::Const(1), _) => rhs,
+            (_, DimExpr::Const(1)) => self,
+            (DimExpr::Const(a), DimExpr::Const(b)) => match a.checked_mul(*b) {
+                Some(prod) => DimExpr::Const(prod),
+                None => DimExpr::Mul(Box::new(self), Box::new(rhs)),
+            },
+            _ => DimExpr::Mul(Box::new(self), Box::new(rhs)),
+        }
     }
 
-    /// Convenience constructor for `add(self, offset)`.
-    pub fn add_const(self, offset: u64) -> Self {
-        Self::Add(Box::new(self), offset)
+    /// Computes `self + rhs` with constant-folding when both sides are constants.
+    #[must_use]
+    pub fn add_expr(self, rhs: impl Into<DimExpr>) -> Self {
+        let rhs = rhs.into();
+        match (&self, &rhs) {
+            (DimExpr::Const(0), _) => rhs,
+            (_, DimExpr::Const(0)) => self,
+            (DimExpr::Const(a), DimExpr::Const(b)) => match a.checked_add(*b) {
+                Some(sum) => DimExpr::Const(sum),
+                None => DimExpr::Add(Box::new(self), Box::new(rhs)),
+            },
+            _ => DimExpr::Add(Box::new(self), Box::new(rhs)),
+        }
     }
 
-    /// Convenience constructor for `clamp(self, start, len)` mapping into `[0, len]`.
+    /// Computes `clamp(self, start, len)` mapping into `[0, len]`.
+    #[must_use]
     pub fn clamp(self, start: u64, len: u64) -> Self {
         Self::Clamp {
             expr: Box::new(self),
@@ -330,289 +578,364 @@ impl ScalarExpr {
         }
     }
 
-    /// Returns `true` when this expression contains no dynamic `var` references.
+    /// Builds the product of a list of shape dimensions (`1` when empty).
+    #[must_use]
+    pub fn product(dims: &[DimExpr]) -> Self {
+        let mut acc = DimExpr::Const(1);
+        for dim in dims {
+            acc = acc.mul_expr(dim.clone());
+        }
+        acc
+    }
+
+    /// Returns `true` when this expression contains neither `Var` nor `Param` references.
+    #[must_use]
     pub fn is_const(&self) -> bool {
         match self {
-            ScalarExpr::Const(_) => true,
-            ScalarExpr::Var(_) => false,
-            ScalarExpr::CeilDiv(inner, _)
-            | ScalarExpr::Mul(inner, _)
-            | ScalarExpr::Add(inner, _)
-            | ScalarExpr::Clamp { expr: inner, .. } => inner.is_const(),
+            DimExpr::Const(_) => true,
+            DimExpr::Var(_) | DimExpr::Param(_) => false,
+            DimExpr::Add(a, b) | DimExpr::Mul(a, b) => a.is_const() && b.is_const(),
+            DimExpr::CeilDiv(inner, _) | DimExpr::Clamp { expr: inner, .. } => inner.is_const(),
         }
     }
 
-    /// Collects all dynamic `var` names referenced by this expression.
-    pub fn collect_vars(&self, out: &mut BTreeSet<String>) {
+    /// Collects all graph-level `VarId` references in this expression.
+    pub fn collect_vars(&self, out: &mut BTreeSet<VarId>) {
         match self {
-            ScalarExpr::Const(_) => {}
-            ScalarExpr::Var(name) => {
-                out.insert(name.clone());
+            DimExpr::Const(_) | DimExpr::Param(_) => {}
+            DimExpr::Var(id) => {
+                out.insert(*id);
             }
-            ScalarExpr::CeilDiv(inner, _)
-            | ScalarExpr::Mul(inner, _)
-            | ScalarExpr::Add(inner, _)
-            | ScalarExpr::Clamp { expr: inner, .. } => inner.collect_vars(out),
+            DimExpr::Add(a, b) | DimExpr::Mul(a, b) => {
+                a.collect_vars(out);
+                b.collect_vars(out);
+            }
+            DimExpr::CeilDiv(inner, _) | DimExpr::Clamp { expr: inner, .. } => {
+                inner.collect_vars(out);
+            }
         }
     }
 
-    /// Evaluates this expression against concrete runtime variable bindings.
-    pub fn eval(&self, vars: &BTreeMap<String, u64>) -> Result<u64, String> {
+    /// Collects all op-local `ParamIdx` references in this expression.
+    pub fn collect_params(&self, out: &mut BTreeSet<ParamIdx>) {
         match self {
-            ScalarExpr::Const(v) => Ok(*v),
-            ScalarExpr::Var(name) => vars
-                .get(name)
-                .copied()
-                .ok_or_else(|| format!("unbound var `{name}`")),
-            ScalarExpr::CeilDiv(inner, divisor) => {
-                if *divisor == 0 {
-                    return Err("ceil_div divisor must be >= 1, got 0".to_owned());
-                }
-                let val = inner.eval(vars)?;
-                Ok(val.div_ceil(*divisor))
+            DimExpr::Const(_) | DimExpr::Var(_) => {}
+            DimExpr::Param(idx) => {
+                out.insert(*idx);
             }
-            ScalarExpr::Mul(inner, factor) => {
-                let val = inner.eval(vars)?;
-                val.checked_mul(*factor)
-                    .ok_or_else(|| format!("overflow in mul({val}, {factor})"))
+            DimExpr::Add(a, b) | DimExpr::Mul(a, b) => {
+                a.collect_params(out);
+                b.collect_params(out);
             }
-            ScalarExpr::Add(inner, offset) => {
-                let val = inner.eval(vars)?;
-                val.checked_add(*offset)
-                    .ok_or_else(|| format!("overflow in add({val}, {offset})"))
-            }
-            ScalarExpr::Clamp { expr, start, len } => {
-                let val = expr.eval(vars)?;
-                Ok(val.saturating_sub(*start).min(*len))
+            DimExpr::CeilDiv(inner, _) | DimExpr::Clamp { expr: inner, .. } => {
+                inner.collect_params(out);
             }
         }
     }
 
-    /// Evaluates the tight static upper bound using each declared variable's `max`.
-    pub fn max_bound(&self, var_decls: &BTreeMap<String, VarDecl>) -> Result<u64, String> {
-        match self {
-            ScalarExpr::Const(v) => Ok(*v),
-            ScalarExpr::Var(name) => var_decls
-                .get(name)
-                .map(|decl| decl.max)
-                .ok_or_else(|| format!("undeclared var `{name}`")),
-            ScalarExpr::CeilDiv(inner, divisor) => {
-                if *divisor == 0 {
-                    return Err("ceil_div divisor must be >= 1, got 0".to_owned());
-                }
-                let val = inner.max_bound(var_decls)?;
-                Ok(val.div_ceil(*divisor))
-            }
-            ScalarExpr::Mul(inner, factor) => {
-                let val = inner.max_bound(var_decls)?;
-                val.checked_mul(*factor)
-                    .ok_or_else(|| format!("static upper bound overflow in mul({val}, {factor})"))
-            }
-            ScalarExpr::Add(inner, offset) => {
-                let val = inner.max_bound(var_decls)?;
-                val.checked_add(*offset)
-                    .ok_or_else(|| format!("static upper bound overflow in add({val}, {offset})"))
-            }
-            ScalarExpr::Clamp { expr, start, len } => {
-                let val = expr.max_bound(var_decls)?;
-                Ok(val.saturating_sub(*start).min(*len))
-            }
-        }
-    }
-
-    /// Evaluates the tight static lower bound using per-var lower bounds (defaulting to `1`
-    /// for every declared runtime var unless overridden in `var_mins`, e.g., from `when.min`).
-    pub fn min_bound(
+    /// Substitutes every `DimExpr::Param(idx)` with its call-site `DimExpr`.
+    pub fn substitute_params(
         &self,
-        var_decls: &BTreeMap<String, VarDecl>,
-        var_mins: &BTreeMap<String, u64>,
-    ) -> Result<u64, String> {
+        bindings: &[Option<&DimExpr>],
+    ) -> Result<DimExpr, DimExprError> {
         match self {
-            ScalarExpr::Const(v) => Ok(*v),
-            ScalarExpr::Var(name) => {
-                if !var_decls.contains_key(name) {
-                    return Err(format!("undeclared var `{name}`"));
+            DimExpr::Const(v) => Ok(DimExpr::Const(*v)),
+            DimExpr::Var(id) => Err(DimExprError::IllegalScope {
+                detail: format!("op-scoped DimExpr must not reference graph var `{id}`"),
+            }),
+            DimExpr::Param(idx) => match bindings.get(idx.index()).and_then(|opt| *opt) {
+                Some(bound) => Ok(bound.clone()),
+                None => Err(DimExprError::UnboundParam { idx: *idx }),
+            },
+            DimExpr::Add(a, b) => Ok(a
+                .substitute_params(bindings)?
+                .add_expr(b.substitute_params(bindings)?)),
+            DimExpr::Mul(a, b) => Ok(a
+                .substitute_params(bindings)?
+                .mul_expr(b.substitute_params(bindings)?)),
+            DimExpr::CeilDiv(inner, d) => {
+                if *d == 0 {
+                    return Err(DimExprError::DivisionByZero);
                 }
-                Ok(var_mins.get(name).copied().unwrap_or(1))
+                Ok(inner.substitute_params(bindings)?.ceil_div(*d))
             }
-            ScalarExpr::CeilDiv(inner, divisor) => {
+            DimExpr::Clamp { expr, start, len } => {
+                Ok(expr.substitute_params(bindings)?.clamp(*start, *len))
+            }
+        }
+    }
+
+    fn eval_with<FV, FP>(&self, resolve_var: &FV, resolve_param: &FP) -> Result<u64, DimExprError>
+    where
+        FV: Fn(VarId) -> Result<u64, DimExprError>,
+        FP: Fn(ParamIdx) -> Result<u64, DimExprError>,
+    {
+        match self {
+            DimExpr::Const(v) => Ok(*v),
+            DimExpr::Var(id) => resolve_var(*id),
+            DimExpr::Param(idx) => resolve_param(*idx),
+            DimExpr::Add(a, b) => {
+                let lhs = a.eval_with(resolve_var, resolve_param)?;
+                let rhs = b.eval_with(resolve_var, resolve_param)?;
+                lhs.checked_add(rhs)
+                    .ok_or(DimExprError::AddOverflow { lhs, rhs })
+            }
+            DimExpr::Mul(a, b) => {
+                let lhs = a.eval_with(resolve_var, resolve_param)?;
+                let rhs = b.eval_with(resolve_var, resolve_param)?;
+                lhs.checked_mul(rhs)
+                    .ok_or(DimExprError::MulOverflow { lhs, rhs })
+            }
+            DimExpr::CeilDiv(inner, divisor) => {
                 if *divisor == 0 {
-                    return Err("ceil_div divisor must be >= 1, got 0".to_owned());
+                    return Err(DimExprError::DivisionByZero);
                 }
-                let val = inner.min_bound(var_decls, var_mins)?;
+                let val = inner.eval_with(resolve_var, resolve_param)?;
                 Ok(val.div_ceil(*divisor))
             }
-            ScalarExpr::Mul(inner, factor) => {
-                let val = inner.min_bound(var_decls, var_mins)?;
-                val.checked_mul(*factor)
-                    .ok_or_else(|| format!("static lower bound overflow in mul({val}, {factor})"))
-            }
-            ScalarExpr::Add(inner, offset) => {
-                let val = inner.min_bound(var_decls, var_mins)?;
-                val.checked_add(*offset)
-                    .ok_or_else(|| format!("static lower bound overflow in add({val}, {offset})"))
-            }
-            ScalarExpr::Clamp { expr, start, len } => {
-                let val = expr.min_bound(var_decls, var_mins)?;
+            DimExpr::Clamp { expr, start, len } => {
+                let val = expr.eval_with(resolve_var, resolve_param)?;
                 Ok(val.saturating_sub(*start).min(*len))
             }
         }
     }
+
+    /// Evaluates a graph-scoped expression against dense runtime variable values indexed by `VarId`.
+    pub fn eval_vars(&self, var_vals: &[u64]) -> Result<u64, DimExprError> {
+        self.eval_with(
+            &|id| {
+                var_vals
+                    .get(id.index())
+                    .copied()
+                    .ok_or(DimExprError::UnboundVar { id })
+            },
+            &|idx| {
+                Err(DimExprError::IllegalScope {
+                    detail: format!("graph-scoped DimExpr must not reference op param `{idx}`"),
+                })
+            },
+        )
+    }
+
+    /// Evaluates the exact static upper bound using each variable's declared `max`.
+    pub fn max_bound(&self, vars: &[VarDecl]) -> Result<u64, DimExprError> {
+        self.eval_with(
+            &|id| {
+                vars.get(id.index())
+                    .map(|v| v.max)
+                    .ok_or(DimExprError::UnboundVar { id })
+            },
+            &|idx| {
+                Err(DimExprError::IllegalScope {
+                    detail: format!("graph-scoped DimExpr must not reference op param `{idx}`"),
+                })
+            },
+        )
+    }
+
+    /// Evaluates the exact static lower bound using `1` for every declared runtime variable.
+    pub fn min_bound(&self, vars: &[VarDecl]) -> Result<u64, DimExprError> {
+        self.eval_with(
+            &|id| {
+                if id.index() < vars.len() {
+                    Ok(1)
+                } else {
+                    Err(DimExprError::UnboundVar { id })
+                }
+            },
+            &|idx| {
+                Err(DimExprError::IllegalScope {
+                    detail: format!("graph-scoped DimExpr must not reference op param `{idx}`"),
+                })
+            },
+        )
+    }
 }
 
-impl std::ops::Mul<u64> for ScalarExpr {
-    type Output = Self;
+impl From<u64> for DimExpr {
+    fn from(value: u64) -> Self {
+        Self::Const(value)
+    }
+}
 
+impl From<VarId> for DimExpr {
+    fn from(id: VarId) -> Self {
+        Self::Var(id)
+    }
+}
+
+impl From<ParamIdx> for DimExpr {
+    fn from(idx: ParamIdx) -> Self {
+        Self::Param(idx)
+    }
+}
+
+impl std::ops::Mul<u64> for DimExpr {
+    type Output = Self;
     fn mul(self, rhs: u64) -> Self::Output {
-        self.mul_const(rhs)
+        DimExpr::mul_expr(self, rhs)
     }
 }
 
-impl std::ops::Add<u64> for ScalarExpr {
+impl std::ops::Mul<DimExpr> for DimExpr {
     type Output = Self;
-
-    fn add(self, rhs: u64) -> Self::Output {
-        self.add_const(rhs)
+    fn mul(self, rhs: DimExpr) -> Self::Output {
+        DimExpr::mul_expr(self, rhs)
     }
 }
 
-/// Declaration of a caller-supplied runtime scalar dimension with a static upper bound.
+impl std::ops::Add<u64> for DimExpr {
+    type Output = Self;
+    fn add(self, rhs: u64) -> Self::Output {
+        DimExpr::add_expr(self, rhs)
+    }
+}
+
+impl std::ops::Add<DimExpr> for DimExpr {
+    type Output = Self;
+    fn add(self, rhs: DimExpr) -> Self::Output {
+        DimExpr::add_expr(self, rhs)
+    }
+}
+
+impl std::ops::Mul<u64> for VarId {
+    type Output = DimExpr;
+    fn mul(self, rhs: u64) -> Self::Output {
+        DimExpr::Var(self).mul_expr(rhs)
+    }
+}
+
+impl std::ops::Add<u64> for VarId {
+    type Output = DimExpr;
+    fn add(self, rhs: u64) -> Self::Output {
+        DimExpr::Var(self).add_expr(rhs)
+    }
+}
+
+impl std::ops::Mul<u64> for ParamIdx {
+    type Output = DimExpr;
+    fn mul(self, rhs: u64) -> Self::Output {
+        DimExpr::Param(self).mul_expr(rhs)
+    }
+}
+
+impl std::ops::Add<u64> for ParamIdx {
+    type Output = DimExpr;
+    fn add(self, rhs: u64) -> Self::Output {
+        DimExpr::Param(self).add_expr(rhs)
+    }
+}
+
+// ============================================================================
+// Graph Resources: Vars, Topology Groups, Buffers, States, Modules
+// ============================================================================
+
+/// Caller-supplied runtime scalar dimension with static upper bound `max >= 1`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VarDecl {
+    pub name: String,
     pub max: u64,
 }
 
 /// SPMD rank-group topology declaration shared across all ranks.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TopologyDecl {
-    /// Named rank groups and their sizes (for example, tensor-parallel or expert-parallel groups).
-    pub groups: BTreeMap<String, u32>,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupDecl {
+    pub name: String,
+    pub size: u32,
 }
 
-/// Sharding axis for a bound weight tensor.
+/// Access direction shared by `BufferKind::Io` and `OpParam`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum ShardAxis {
-    Row,
-    Col,
-}
-
-/// Group-sharded slice rule attached to a bound weight tensor.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WeightShard {
-    pub group: String,
-    pub axis: ShardAxis,
-}
-
-/// Declarative checkpoint weight binding syntax supporting both single-GPU and multi-GPU loaders.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum WeightBind {
-    /// Direct binding of one checkpoint tensor with optional row/column group sharding.
-    Tensor {
-        source_name: String,
-        shard: Option<WeightShard>,
-    },
-    /// Concatenate multiple tensors along `axis`.
-    Concat { sources: Vec<WeightBind>, axis: u32 },
-    /// Interleave multiple tensors in fixed `group_size` blocks.
-    Interleave {
-        sources: Vec<WeightBind>,
-        group_size: u32,
-    },
-    /// Select a distinct tensor binding for each rank in topology `group`.
-    ByGroup {
-        group: String,
-        per_rank: Vec<WeightBind>,
-    },
-}
-
-impl WeightBind {
-    /// Direct unsharded binding of a single checkpoint tensor.
-    pub fn tensor(source_name: impl Into<String>) -> Self {
-        Self::Tensor {
-            source_name: source_name.into(),
-            shard: None,
-        }
-    }
-
-    /// Direct binding of a single checkpoint tensor sharded across topology `group`.
-    pub fn tensor_sharded(
-        source_name: impl Into<String>,
-        group: impl Into<String>,
-        axis: ShardAxis,
-    ) -> Self {
-        Self::Tensor {
-            source_name: source_name.into(),
-            shard: Some(WeightShard {
-                group: group.into(),
-                axis,
-            }),
-        }
-    }
-
-    /// Concatenates multiple checkpoint tensor bindings along `axis`.
-    pub fn concat(axis: u32, sources: Vec<WeightBind>) -> Self {
-        Self::Concat { sources, axis }
-    }
-}
-
-/// Semantic input buffer role projected by the model-agnostic serving/CLI driver.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum InputRole {
-    TokenIds,
-    Positions,
-    PageTable { state: String },
-    SlotIds { state: String },
-    SeqLens,
-    QueryLens,
-    SamplingSeeds,
-    SamplingTemps,
-    LogitMask,
-    Custom(String),
-}
-
-/// Semantic output buffer role projected by the model-agnostic serving/CLI driver.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum OutputRole {
-    Logits,
-    SampledTokens,
-    Logprobs,
-    Custom(String),
-}
-
-/// Lifecycle and ownership kind of a declared GPU/host buffer.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BufferKind {
-    /// Step input populated by the caller before step enqueue.
-    Input { fill: Option<InputRole> },
-    /// Step output read by the caller after step synchronize.
-    Output { role: Option<OutputRole> },
-    /// Caller-owned buffer both read and written during a step.
+pub enum Access {
+    In,
+    Out,
     InOut,
-    /// Resident model weight bound from checkpoint tensors or derived at load time
-    /// (writable only in `Derive`/`Once`; `bind: None` must be initialized by `Derive`/`Once`).
-    Weight { bind: Option<WeightBind> },
-    /// Load-time temporary checkpoint buffer readable only in `Derive` and freed immediately after.
-    Source { bind: WeightBind },
-    /// Step-local scratch buffer unwritten at step entry.
-    Workspace,
-    /// Persistent scratch buffer preserved across steps.
-    Carry,
-    /// Read-only multi-GPU base-address table (`u64[group_size]`) populated during peer connect.
-    Peer { group: String },
 }
 
-/// Strongly typed buffer declaration.
+impl Access {
+    /// Returns `true` when this access reads the resource.
+    #[must_use]
+    pub const fn is_read(self) -> bool {
+        matches!(self, Access::In | Access::InOut)
+    }
+
+    /// Returns `true` when this access writes the resource.
+    #[must_use]
+    pub const fn is_write(self) -> bool {
+        matches!(self, Access::Out | Access::InOut)
+    }
+}
+
+/// Initialization origin of a resident `BufferKind::Weight` buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum WeightOrigin {
+    /// Loaded from an external checkpoint binding before `Init`/`Step`.
+    External,
+    /// Produced on GPU by a `ProgramKind::Init` program.
+    Derived,
+}
+
+/// Orthogonal lifecycle and ownership kind of a declared GPU/host buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum BufferKind {
+    /// Caller-exchanged step I/O buffer (`In`, `Out`, or `InOut`).
+    Io(Access),
+    /// Resident read-only model weight (writable only in `ProgramKind::Init`).
+    Weight { origin: WeightOrigin },
+    /// Load-time temporary checkpoint buffer readable only in `ProgramKind::Init` and freed after last use.
+    Staging,
+    /// Step-local scratch buffer unwritten at step entry (eligible for shared workspace arena reuse).
+    Workspace,
+    /// Persistent fixed-size read-write buffer preserved across steps and graph swaps.
+    Carry,
+    /// Read-only multi-GPU base-address table (`u64[group.size]`) populated during peer connect.
+    Peer { group: GroupId },
+}
+
+/// Strongly typed buffer declaration with explicit element shape.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BufferDecl {
+    pub name: String,
     pub kind: BufferKind,
     pub dtype: DType,
-    pub size_bytes: ScalarExpr,
+    /// Non-empty element shape dimensions; byte capacity is derived automatically via `dtype`.
+    pub shape: Vec<DimExpr>,
     /// Whether this buffer is exported via VMM/Fabric for peer access.
     pub export: bool,
 }
 
-/// Opaque byte-level persistent state layout kind declared in a `StepGraph`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl BufferDecl {
+    /// Returns the total element count expression (`product(shape)`).
+    #[must_use]
+    pub fn element_count_expr(&self) -> DimExpr {
+        DimExpr::product(&self.shape)
+    }
+
+    /// Evaluates the exact static maximum byte size of this buffer.
+    pub fn max_bytes(&self, vars: &[VarDecl]) -> Result<u64, DimExprError> {
+        let max_elems = self.element_count_expr().max_bound(vars)?;
+        self.dtype
+            .bytes_for_elements(max_elems)
+            .ok_or(DimExprError::MulOverflow {
+                lhs: max_elems,
+                rhs: self.dtype.element_bits(),
+            })
+    }
+
+    /// Evaluates the runtime byte size of this buffer for concrete variable values.
+    pub fn eval_bytes(&self, var_vals: &[u64]) -> Result<u64, DimExprError> {
+        let elems = self.element_count_expr().eval_vars(var_vals)?;
+        self.dtype
+            .bytes_for_elements(elems)
+            .ok_or(DimExprError::MulOverflow {
+                lhs: elems,
+                rhs: self.dtype.element_bits(),
+            })
+    }
+}
+
+/// Opaque dynamic persistent state pool layout managed by `VeriCache` / `makos-pool`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StateKind {
     Paged {
         bytes_per_token: u64,
@@ -621,21 +944,19 @@ pub enum StateKind {
     PerSeq {
         bytes_per_seq: u64,
     },
-    Fixed {
-        bytes: u64,
-    },
 }
 
 /// Distributed sharding mode referencing a topology group.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StateShardDecl {
-    ByPosition { group: String },
-    ByHeads { group: String, segments: u32 },
+    ByPosition { group: GroupId },
+    ByHeads { group: GroupId, segments: u32 },
 }
 
-/// Persistent fixed-address state pool declaration referenced by kernels.
+/// Persistent fixed-address dynamic state pool declaration referenced by kernels.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateDecl {
+    pub name: String,
     pub kind: StateKind,
     pub export: bool,
     pub shard: Option<StateShardDecl>,
@@ -653,6 +974,7 @@ pub enum ModuleKind {
 /// Content-addressed GPU kernel binary artifact declaration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModuleDecl {
+    pub name: String,
     /// Lowercase 64-character hex SHA-256 content digest.
     pub sha256: String,
     /// Relative path or fetch location for loading the artifact.
@@ -662,119 +984,80 @@ pub struct ModuleDecl {
     pub target_sm: String,
 }
 
-/// Access direction of an op parameter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum ParamAccess {
-    In,
-    Out,
-    InOut,
-}
-
-impl ParamAccess {
-    /// Returns `true` if this parameter writes to its bound resource.
-    pub const fn is_write(self) -> bool {
-        matches!(self, ParamAccess::Out | ParamAccess::InOut)
-    }
-
-    /// Returns `true` if this parameter reads from its bound resource.
-    pub const fn is_read(self) -> bool {
-        matches!(self, ParamAccess::In | ParamAccess::InOut)
-    }
-}
+// ============================================================================
+// Self-Contained Ops & Typed Launch Actions
+// ============================================================================
 
 /// Type category of an op formal parameter.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ParamKind {
-    Buffer { dtype: DType },
+    Buffer {
+        dtype: DType,
+    },
     State,
-    Scalar { dtype: DType },
+    /// Unsigned integer dimension bound to a [`DimExpr`] at the call site.
+    Dim,
+    /// Per-call typed scalar constant (e.g., `f32` scale) bound to a [`ScalarConst`].
+    Const {
+        dtype: DType,
+    },
 }
 
-/// Formal parameter in an `OpDecl` interface.
+/// Formal parameter in an [`OpDecl`] interface.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpParam {
     pub name: String,
     pub kind: ParamKind,
-    pub access: ParamAccess,
+    pub access: Access,
 }
 
-/// Op-private temporary scratch buffer shared across launches inside one op invocation.
+/// Op-local temporary buffer declaration unified into the shared workspace arena during planning.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScratchDecl {
+pub struct LocalTempDecl {
+    pub name: String,
     pub dtype: DType,
-    pub size_bytes: ScalarExpr,
+    pub shape: Vec<DimExpr>,
 }
 
-/// Built-in external library operations with no stable bare-cubin ABI.
+/// Resource handle inside an [`OpDecl`] (either a formal parameter or an op-local temporary).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum OpResource {
+    Param(ParamIdx),
+    Local(LocalIdx),
+}
+
+/// Byte-offset slice into an [`OpResource`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ExternOp {
-    /// Row-major matrix multiply `D = op(A) @ op(B)` (plus `D` when `accumulate` is `true`).
-    ///
-    /// Launch arguments must follow the exact 6-argument contract `[A, B, D, m, n, k]`:
-    /// - `A`: `[m, k]` when `!trans_a` else `[k, m]` (`F32`/`F16`/`BF16`)
-    /// - `B`: `[k, n]` when `!trans_b` else `[n, k]` (same dtype as `A`)
-    /// - `D`: `[m, n]` (same dtype as `A` or `F32`; `InOut` required when `accumulate`)
-    /// - `m`, `n`, `k`: positive integer dimensions
-    CublasLtGemm {
-        trans_a: bool,
-        trans_b: bool,
-        accumulate: bool,
-    },
-    NcclAllReduce {
-        group: String,
-    },
-    NcclAllGather {
-        group: String,
-    },
-    NcclReduceScatter {
-        group: String,
-    },
-    NcclAllToAll {
-        group: String,
-    },
+pub struct ResourceSlice {
+    pub resource: OpResource,
+    pub byte_offset: DimExpr,
 }
 
-impl ExternOp {
-    /// Returns the topology group name if this external op is a cross-GPU collective.
-    pub fn collective_group(&self) -> Option<&str> {
-        match self {
-            ExternOp::CublasLtGemm { .. } => None,
-            ExternOp::NcclAllReduce { group }
-            | ExternOp::NcclAllGather { group }
-            | ExternOp::NcclReduceScatter { group }
-            | ExternOp::NcclAllToAll { group } => Some(group.as_str()),
+impl ResourceSlice {
+    /// Zero-offset slice referencing formal parameter `idx`.
+    #[must_use]
+    pub const fn param(idx: ParamIdx) -> Self {
+        Self {
+            resource: OpResource::Param(idx),
+            byte_offset: DimExpr::Const(0),
         }
     }
-}
 
-/// Target executable of a single GPU launch.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LaunchTarget {
-    Kernel { module: String, entry: String },
-    Extern(ExternOp),
-}
+    /// Zero-offset slice referencing op-local temporary `idx`.
+    #[must_use]
+    pub const fn local(idx: LocalIdx) -> Self {
+        Self {
+            resource: OpResource::Local(idx),
+            byte_offset: DimExpr::Const(0),
+        }
+    }
 
-/// Inclusive runtime shape interval selecting a launch specialization (`min <= var <= max`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WhenRange {
-    pub var: String,
-    pub min: u64,
-    pub max: u64,
-}
-
-/// Field packed at a fixed byte offset inside a C-ABI kernel parameter struct.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PackField {
-    pub byte_offset: u32,
-    pub width_bytes: u32,
-    pub value: Box<LaunchArg>,
-}
-
-/// Declarative byte-packed parameter struct for direct bare-kernel ABI binding.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PackStruct {
-    pub total_bytes: u32,
-    pub fields: Vec<PackField>,
+    /// Attaches a byte offset expression to this resource slice.
+    #[must_use]
+    pub fn at_byte_offset(mut self, byte_offset: impl Into<DimExpr>) -> Self {
+        self.byte_offset = byte_offset.into();
+        self
+    }
 }
 
 /// TMA swizzle pattern for `cuTensorMapEncodeTiled`.
@@ -786,17 +1069,10 @@ pub enum SwizzleMode {
     B128,
 }
 
-/// Underlying memory base for a TMA `CUtensorMap` descriptor.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TensorMapBase {
-    Param(String),
-    Scratch(String),
-}
-
 /// Declarative 128-byte TMA tensor map encoded at load time via `cuTensorMapEncodeTiled`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TensorMapDecl {
-    pub base: TensorMapBase,
+    pub base: OpResource,
     pub dtype: DType,
     /// Global tensor dimensions (innermost dimension first; rank 1..=5).
     pub dims: Vec<u64>,
@@ -807,168 +1083,349 @@ pub struct TensorMapDecl {
     pub swizzle: SwizzleMode,
 }
 
-/// Argument passed to a single GPU kernel launch.
+/// Field packed at a fixed byte offset inside a C-ABI kernel parameter struct.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LaunchArg {
-    Param {
-        name: String,
-        byte_offset: ScalarExpr,
-    },
-    Scratch {
-        name: String,
-        byte_offset: ScalarExpr,
-    },
-    Scalar {
-        expr: ScalarExpr,
-        dtype: DType,
-    },
+pub struct PackField {
+    pub byte_offset: u32,
+    pub width_bytes: u32,
+    pub value: Box<KernelArg>,
+}
+
+/// Declarative byte-packed parameter struct for direct bare-kernel ABI binding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackStruct {
+    pub total_bytes: u32,
+    pub fields: Vec<PackField>,
+}
+
+/// Strongly typed argument passed to a bare CUDA kernel launch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KernelArg {
+    /// Device pointer to an op parameter or op-local temporary plus byte offset.
+    Slice(ResourceSlice),
+    /// Dynamic or constant integer scalar expression narrowed/encoded as `dtype`.
+    Dim { expr: DimExpr, dtype: DType },
+    /// Immediate typed scalar constant (e.g., `ScalarConst::f32(...)`).
+    Const(ScalarConst),
+    /// Reference to an op `ParamKind::Const` parameter.
+    ParamConst(ParamIdx),
+    /// Byte-packed C-ABI struct.
     Pack(PackStruct),
+    /// Load-time encoded 128-byte TMA descriptor.
     TensorMap(TensorMapDecl),
 }
 
-impl LaunchArg {
-    /// Convenience constructor for a 32-bit unsigned scalar launch argument.
-    pub fn scalar_u32(expr: ScalarExpr) -> Self {
-        Self::Scalar {
-            expr,
+impl KernelArg {
+    /// Zero-offset device pointer argument referencing formal parameter `idx`.
+    #[must_use]
+    pub const fn param(idx: ParamIdx) -> Self {
+        Self::Slice(ResourceSlice::param(idx))
+    }
+
+    /// Zero-offset device pointer argument referencing op-local temporary `idx`.
+    #[must_use]
+    pub const fn local(idx: LocalIdx) -> Self {
+        Self::Slice(ResourceSlice::local(idx))
+    }
+
+    /// 32-bit unsigned integer dimension argument.
+    #[must_use]
+    pub fn dim_u32(expr: impl Into<DimExpr>) -> Self {
+        Self::Dim {
+            expr: expr.into(),
             dtype: DType::U32,
         }
     }
 
-    /// Convenience constructor for a 32-bit signed scalar launch argument.
-    pub fn scalar_i32(expr: ScalarExpr) -> Self {
-        Self::Scalar {
-            expr,
+    /// 32-bit signed integer dimension argument.
+    #[must_use]
+    pub fn dim_i32(expr: impl Into<DimExpr>) -> Self {
+        Self::Dim {
+            expr: expr.into(),
             dtype: DType::I32,
         }
     }
 
-    /// Convenience constructor for a 64-bit unsigned scalar launch argument.
-    pub fn scalar_u64(expr: ScalarExpr) -> Self {
-        Self::Scalar {
-            expr,
+    /// 64-bit unsigned integer dimension argument.
+    #[must_use]
+    pub fn dim_u64(expr: impl Into<DimExpr>) -> Self {
+        Self::Dim {
+            expr: expr.into(),
             dtype: DType::U64,
         }
     }
 
-    /// Convenience constructor for a constant IEEE-754 `f32` scalar launch argument.
+    /// Constant `f32` argument.
+    #[must_use]
     pub fn const_f32(value: f32) -> Self {
-        Self::Scalar {
-            expr: ScalarExpr::Const(u64::from(value.to_bits())),
-            dtype: DType::F32,
-        }
+        Self::Const(ScalarConst::f32(value))
     }
 }
 
-/// Single GPU launch inside an `OpImpl`.
+/// Built-in cross-GPU collective operation executed via NCCL on `lane == 0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum CollectiveOp {
+    AllReduce,
+    AllGather,
+    ReduceScatter,
+    AllToAll,
+}
+
+/// Typed GPU execution action eliminating invalid field combinations at compile time.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LaunchDecl {
-    pub target: LaunchTarget,
-    pub grid: [ScalarExpr; 3],
-    pub block: [u32; 3],
-    pub shared_mem: ScalarExpr,
-    pub cluster: Option<[u32; 3]>,
-    pub pdl: bool,
+pub enum LaunchAction {
+    /// Bare CUDA kernel launch from a content-addressed `.cubin` / `.nv_fatbin` module.
+    Kernel {
+        module: ModuleId,
+        entry: String,
+        grid: [DimExpr; 3],
+        block: [u32; 3],
+        shared_mem: DimExpr,
+        cluster: Option<[u32; 3]>,
+        pdl: bool,
+        args: Vec<KernelArg>,
+    },
+    /// Row-major cuBLASLt matrix multiply `D = op(A) @ op(B)` (+ `D` when `accumulate`).
+    Gemm {
+        a: ResourceSlice,
+        b: ResourceSlice,
+        d: ResourceSlice,
+        m: DimExpr,
+        n: DimExpr,
+        k: DimExpr,
+        trans_a: bool,
+        trans_b: bool,
+        accumulate: bool,
+    },
+    /// Cross-GPU collective communication (statically restricted to `lane == 0`).
+    Collective {
+        op: CollectiveOp,
+        group: GroupId,
+        src: ResourceSlice,
+        dst: ResourceSlice,
+        count: DimExpr,
+    },
+}
+
+/// Inclusive runtime dimension interval selecting a launch specialization (`min <= param <= max`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhenRange {
+    /// References an op's own `ParamKind::Dim` parameter.
+    pub param: ParamIdx,
+    pub min: u64,
+    pub max: u64,
+}
+
+/// One conditional or unconditional GPU action inside an [`OpDecl`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchSpec {
     pub when: Option<WhenRange>,
-    pub args: Vec<LaunchArg>,
+    pub action: LaunchAction,
 }
 
-/// Concrete implementation body of an op (replaceable without modifying call sites).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OpImpl {
-    pub scratch: BTreeMap<String, ScratchDecl>,
-    pub launches: Vec<LaunchDecl>,
-}
-
-/// Op declaration separating formal interface from replaceable implementation.
+/// Self-contained reusable op separating formal interface (`params`) from replaceable
+/// implementation (`locals` + `launches`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpDecl {
+    pub name: String,
     pub params: Vec<OpParam>,
-    pub implementation: OpImpl,
+    pub locals: Vec<LocalTempDecl>,
+    pub launches: Vec<LaunchSpec>,
 }
 
-/// Batch role metadata attached to a `Step` program for model-agnostic driver projection.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BatchRole {
-    /// Dynamic `var` representing total active tokens in the step.
-    pub tokens_var: String,
-    /// Optional dynamic `var` representing active sequence count in the step.
-    pub seqs_var: Option<String>,
-}
-
-impl BatchRole {
-    /// Declares a batch role tracked solely by a token-count variable.
-    pub fn tokens(tokens_var: impl Into<String>) -> Self {
-        Self {
-            tokens_var: tokens_var.into(),
-            seqs_var: None,
-        }
-    }
-
-    /// Declares a batch role tracked by both token-count and sequence-count variables.
-    pub fn tokens_and_seqs(tokens_var: impl Into<String>, seqs_var: impl Into<String>) -> Self {
-        Self {
-            tokens_var: tokens_var.into(),
-            seqs_var: Some(seqs_var.into()),
-        }
-    }
-}
+// ============================================================================
+// Programs & StepGraph
+// ============================================================================
 
 /// Execution phase of a declared program.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProgramKind {
+    /// Load-time one-shot initialization and weight derivation program (automatically stages and
+    /// frees any referenced `BufferKind::Staging` buffers after their last use).
+    Init,
     /// Repeated per-step GPU computation program.
-    Step {
-        graph_capture: bool,
-        batch_role: Option<BatchRole>,
-    },
-    /// Load-time weight derivation program consuming `Source` buffers into `Weight` buffers.
-    Derive,
-    /// Load-time one-shot initialization program (for example, constant table generation).
-    Once,
+    Step { graph_capture: bool },
 }
 
-/// Actual argument bound to an op parameter at a program call site.
+/// Actual argument bound to an op formal parameter at a program call site.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CallArg {
     Buffer {
-        name: String,
-        byte_offset: ScalarExpr,
+        buf: BufId,
+        byte_offset: DimExpr,
     },
     State {
-        name: String,
-        byte_offset: ScalarExpr,
+        state: StateId,
+        byte_offset: DimExpr,
     },
-    Scalar(ScalarExpr),
+    Dim(DimExpr),
+    Const(ScalarConst),
 }
 
-/// Single op invocation within a program, with optional concurrency `lane` and `after` edges.
+impl CallArg {
+    /// Zero-offset buffer argument.
+    #[must_use]
+    pub const fn buf(buf: BufId) -> Self {
+        Self::Buffer {
+            buf,
+            byte_offset: DimExpr::Const(0),
+        }
+    }
+
+    /// Zero-offset state argument.
+    #[must_use]
+    pub const fn state(state: StateId) -> Self {
+        Self::State {
+            state,
+            byte_offset: DimExpr::Const(0),
+        }
+    }
+}
+
+/// Single op invocation within a program, with stable [`CallId`], concurrency `lane`, and `after` edges.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallDecl {
-    pub op: String,
-    pub args: BTreeMap<String, CallArg>,
+    pub id: CallId,
+    pub op: OpId,
+    /// Actual arguments aligned 1:1 with `StepGraph::ops[op].params`.
+    pub args: Vec<CallArg>,
     pub lane: u32,
-    pub after: Vec<usize>,
+    pub after: Vec<CallId>,
 }
 
-/// Ordered sequence of op calls with explicit concurrency lanes and dependencies.
+/// Ordered sequence of op calls with explicit concurrency lanes and typed `CallId` dependencies.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramDecl {
+    pub name: String,
     pub kind: ProgramKind,
     pub calls: Vec<CallDecl>,
 }
 
 /// Complete single-step GPU command buffer specification.
 ///
-/// Every map is a [`BTreeMap`] so serialization and canonical digest computation are
-/// strictly deterministic across processes and platforms.
+/// All entity tables are dense deterministic `Vec` arenas indexed by typed handle IDs, so
+/// serialization and canonical digest computation are strictly deterministic across processes.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepGraph {
-    pub vars: BTreeMap<String, VarDecl>,
-    pub topology: TopologyDecl,
-    pub buffers: BTreeMap<String, BufferDecl>,
-    pub states: BTreeMap<String, StateDecl>,
-    pub modules: BTreeMap<String, ModuleDecl>,
-    pub ops: BTreeMap<String, OpDecl>,
-    pub programs: BTreeMap<String, ProgramDecl>,
+    pub vars: Vec<VarDecl>,
+    pub groups: Vec<GroupDecl>,
+    pub buffers: Vec<BufferDecl>,
+    pub states: Vec<StateDecl>,
+    pub modules: Vec<ModuleDecl>,
+    pub ops: Vec<OpDecl>,
+    pub programs: Vec<ProgramDecl>,
+}
+
+impl StepGraph {
+    /// Looks up a variable ID by declared name.
+    #[must_use]
+    pub fn var_id(&self, name: &str) -> Option<VarId> {
+        self.vars
+            .iter()
+            .position(|v| v.name == name)
+            .and_then(|i| u32::try_from(i).ok())
+            .map(VarId)
+    }
+
+    /// Looks up a topology group ID by declared name.
+    #[must_use]
+    pub fn group_id(&self, name: &str) -> Option<GroupId> {
+        self.groups
+            .iter()
+            .position(|g| g.name == name)
+            .and_then(|i| u32::try_from(i).ok())
+            .map(GroupId)
+    }
+
+    /// Looks up a buffer ID by declared name.
+    #[must_use]
+    pub fn buf_id(&self, name: &str) -> Option<BufId> {
+        self.buffers
+            .iter()
+            .position(|b| b.name == name)
+            .and_then(|i| u32::try_from(i).ok())
+            .map(BufId)
+    }
+
+    /// Looks up a state ID by declared name.
+    #[must_use]
+    pub fn state_id(&self, name: &str) -> Option<StateId> {
+        self.states
+            .iter()
+            .position(|s| s.name == name)
+            .and_then(|i| u32::try_from(i).ok())
+            .map(StateId)
+    }
+
+    /// Looks up a module ID by declared name.
+    #[must_use]
+    pub fn module_id(&self, name: &str) -> Option<ModuleId> {
+        self.modules
+            .iter()
+            .position(|m| m.name == name)
+            .and_then(|i| u32::try_from(i).ok())
+            .map(ModuleId)
+    }
+
+    /// Looks up an op ID by declared name.
+    #[must_use]
+    pub fn op_id(&self, name: &str) -> Option<OpId> {
+        self.ops
+            .iter()
+            .position(|o| o.name == name)
+            .and_then(|i| u32::try_from(i).ok())
+            .map(OpId)
+    }
+
+    /// Looks up a program ID by declared name.
+    #[must_use]
+    pub fn program_id(&self, name: &str) -> Option<ProgramId> {
+        self.programs
+            .iter()
+            .position(|p| p.name == name)
+            .and_then(|i| u32::try_from(i).ok())
+            .map(ProgramId)
+    }
+
+    /// Borrows a [`VarDecl`] by [`VarId`].
+    #[must_use]
+    pub fn var(&self, id: VarId) -> Option<&VarDecl> {
+        self.vars.get(id.index())
+    }
+
+    /// Borrows a [`GroupDecl`] by [`GroupId`].
+    #[must_use]
+    pub fn group(&self, id: GroupId) -> Option<&GroupDecl> {
+        self.groups.get(id.index())
+    }
+
+    /// Borrows a [`BufferDecl`] by [`BufId`].
+    #[must_use]
+    pub fn buf(&self, id: BufId) -> Option<&BufferDecl> {
+        self.buffers.get(id.index())
+    }
+
+    /// Borrows a [`StateDecl`] by [`StateId`].
+    #[must_use]
+    pub fn state(&self, id: StateId) -> Option<&StateDecl> {
+        self.states.get(id.index())
+    }
+
+    /// Borrows a [`ModuleDecl`] by [`ModuleId`].
+    #[must_use]
+    pub fn module(&self, id: ModuleId) -> Option<&ModuleDecl> {
+        self.modules.get(id.index())
+    }
+
+    /// Borrows an [`OpDecl`] by [`OpId`].
+    #[must_use]
+    pub fn op(&self, id: OpId) -> Option<&OpDecl> {
+        self.ops.get(id.index())
+    }
+
+    /// Borrows a [`ProgramDecl`] by [`ProgramId`].
+    #[must_use]
+    pub fn program(&self, id: ProgramId) -> Option<&ProgramDecl> {
+        self.programs.get(id.index())
+    }
 }

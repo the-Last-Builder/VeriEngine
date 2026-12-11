@@ -8,6 +8,8 @@
         clippy::panic,
         clippy::todo,
         clippy::unimplemented,
+        clippy::unreachable,
+        clippy::fn_params_excessive_bools,
         clippy::dbg_macro,
     )
 )]

@@ -1,7 +1,7 @@
 id: no-raw-cuda-alloc
 language: rust
 severity: error
-message: "Raw CUDA memory allocation, VMM mapping, and host-pinning symbols are confined strictly to makos/cuda/src/sys.rs and makos/cuda/src/memory.rs; allocate GPU state through StepGraph, ResidentResources, makos-pool, and VeriCache."
+message: "Raw CUDA memory allocation, VMM mapping, and host-pinning symbols are confined strictly to makos/cuda/src/sys/dlopen.rs and makos/cuda/src/sys/memory.rs; allocate GPU state through StepGraph, StatePools, makos-pool, and VeriCache."
 rule:
   any:
     - kind: identifier

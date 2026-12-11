@@ -8,6 +8,8 @@
         clippy::panic,
         clippy::todo,
         clippy::unimplemented,
+        clippy::unreachable,
+        clippy::fn_params_excessive_bools,
         clippy::dbg_macro,
         clippy::print_stdout,
     )
@@ -22,50 +24,63 @@
 //! For a single-file, compiler-verified signature overview (analogous to a C/C++ public header),
 //! see `makos/sdk/PUBLIC_API.rs`.
 
-/// Declarative single-step GPU command buffer IR, builders, op manifests, profiles, and static
-/// verification.
-pub mod ir {
+/// Minimal orthogonal single-step GPU command buffer IR, typed-ID builders, static verification,
+/// dependency scheduling, and workspace arena planning.
+pub mod step {
     #[doc(inline)]
     pub use makos_step::{
-        BaselineSpec, BaselineTier, BatchRole, BufferDecl, BufferKind, CallArg, CallBuilder,
-        CallDecl, Candidate, CandidateProvenance, CandidateSource, CandidateTarget,
-        CompoundExprSpec, DType, Diagnostic, ErrorCategory, ExprSpec, ExternOp, ExternSpec,
-        FusePatternSpec, InputRole, LaunchArg, LaunchArgSpec, LaunchDecl, LaunchSpec, LaunchTarget,
-        ManifestBindings, MaterializedManifest, ModuleDecl, ModuleKind, ModuleManifestEntry,
-        OffsetResourceArgSpec, OpDecl, OpImpl, OpManifest, OpManifestEntry, OpParam, OpParamSpec,
-        OutputRole, PackArgSpec, PackField, PackFieldSpec, PackStruct, ParamAccess, ParamKind,
-        PatternArgBinding, ProfileGates, ProfileHeader, ProfileKind, ProfileManifest,
-        ProgramBuilder, ProgramDecl, ProgramKind, ProvenanceKind, RankAssignment, RecipeTransform,
-        ResolvedBaseline, ResolvedGraphSource, ResolvedProfile, ScalarArgSpec, ScalarExpr,
-        ScratchDecl, ScratchSpec, ShardAxis, StateDecl, StateKind, StateShardDecl, StepBuilder,
-        StepGraph, StepRecipe, StructuredLaunchArgSpec, SwizzleMode, TensorMapArgSpec,
-        TensorMapBase, TensorMapDecl, TopologyDecl, U64Spec, VarDecl, VerifiedStepGraph,
-        VerifyErrors, WORKSPACE_ALIGNMENT_BYTES, WeightBind, WeightShard, WhenRange, WhenSpec,
-        WhenTileEntry, WorkspacePlan, WorkspaceSlot, baseline_candidate_for_op, compile_recipe,
-        load_op_manifest, load_recipe_file, parse_op_manifest_json, parse_op_manifest_toml,
-        parse_profile_str, parse_recipe_json, parse_recipe_toml, plan_workspace_reuse,
-        resolve_profile, sha256_hex, splice_and_verify, splice_candidate, tile_and_verify,
-        tile_op_when, verify, verify_swap_graph_compatible_cpu, write_safetensors,
+        Access, BufId, BufferDecl, BufferKind, CallArg, CallBuilder, CallDecl, CallId,
+        CallLocalKey, CollectiveOp, DType, Diagnostic, DimExpr, DimExprError, ErrorCategory,
+        GroupDecl, GroupId, KernelArg, LaunchAction, LaunchSpec, LocalIdx, LocalTempDecl,
+        ModuleDecl, ModuleId, ModuleKind, OpBuilder, OpDecl, OpId, OpParam, OpResource, PackField,
+        PackStruct, ParamIdx, ParamKind, ProgramBuilder, ProgramDecl, ProgramId, ProgramKind,
+        ResourceSlice, ScalarConst, ScheduleAnalysis, StateDecl, StateId, StateKind,
+        StateShardDecl, StepBuilder, StepGraph, SwizzleMode, TensorMapDecl, VarDecl, VarId,
+        VectorClock, VerifiedStepGraph, VerifyErrors, WORKSPACE_ALIGNMENT_BYTES, WeightOrigin,
+        WhenRange, WorkspacePlan, WorkspaceSlot, derive_minimal_after, plan_workspace_reuse,
+        sha256_hex, verify, verify_swap_graph_compatible_cpu,
     };
 }
 
-/// Model-package trait contract, step batch I/O types, role projection, and state pool
-/// layout specifications.
+/// Declarative checkpoint weight bindings, SPMD rank sharding, and safetensors utilities.
+pub mod weights {
+    #[doc(inline)]
+    pub use makos_weights::{
+        RankAssignment, ShardAxis, WeightBind, WeightBindings, WeightShard, write_safetensors,
+    };
+}
+
+/// Composable `StepGraph` optimization passes (`OpPatch`, `GraphPass`, `OptRecipe`) and static
+/// `profiles/*.toml` inheritance resolution.
+pub mod opt {
+    #[doc(inline)]
+    pub use makos_opt::{
+        BaselineSpec, BaselineTier, CallSelector, FusePatternSpec, GraphPass, LaneRule,
+        OpCandidate, OpPatch, OptRecipe, PatchProvenance, PatchSource, PatternArgBinding,
+        ProfileGates, ProfileHeader, ProfileKind, ProfileManifest, ProvenanceKind,
+        ResolvedBaseline, ResolvedGraphSource, ResolvedProfile, WhenTile, apply_passes,
+        apply_patch, baseline_patch_for_op, compile_recipe, load_recipe_file, parse_profile_str,
+        parse_recipe_json, parse_recipe_toml, resolve_profile, tile_op,
+    };
+}
+
+/// Model-package trait contract, serving-role bindings, step batch I/O types, role projection,
+/// and persistent state pool specifications.
 pub mod model {
     #[doc(inline)]
     pub use makos_contract::{
         AbortFlag, AnonymizedRequestEvent, BackendInfo, BackendPoolStats, BaselineParams,
-        BaselineScheduler, BaselineSchedulerFactory, BenchLatencyEntry, BenchLatencyTable,
-        Capabilities, ChatMessage, ChatRole, ExecutionBackend, FatalEngineError, FinishReason,
-        GraphRoleBindings, History, LedgerError, ModelPackage, PageTier, PrefixProbe,
-        ProgramRoleBindings, QueuedRequest, RejectReason, RequestId, RequestLedger,
-        RequestTraceSink, RequestUpdate, RoleBindingError, RoleBindingErrors, SamplingParams,
-        Scheduler, SchedulerFactory, SchedulerMetrics, StateCheckpoint, StateLease, StepBatch,
-        StepDispatch, StepExecOutput, StepInputs, StepItem, StepOutputs, StepTraceSink, TenantId,
-        TerminalState, TokenOutput, VeriCacheCurve, WeightPlan, WeightSpec,
-        format_request_trace_jsonl, pack_page_tables, parse_request_trace_jsonl,
-        plan_per_seq_snapshot_targets, state_spec_to_decl, state_spec_to_kind,
-        state_specs_from_graph,
+        BaselineScheduler, BaselineSchedulerFactory, BatchRole, BenchLatencyEntry,
+        BenchLatencyTable, Capabilities, ChatMessage, ChatRole, ExecutionBackend, FatalEngineError,
+        FinishReason, GraphRoleBindings, History, InputRole, LedgerError, ModelPackage, OutputRole,
+        PageTier, PrefixProbe, ProgramRoleBindings, QueuedRequest, RejectReason, RequestId,
+        RequestLedger, RequestTraceSink, RequestUpdate, RoleBindingError, RoleBindingErrors,
+        SamplingParams, Scheduler, SchedulerFactory, SchedulerMetrics, ServingBindings,
+        StateCheckpoint, StateLease, StepBatch, StepDispatch, StepExecOutput, StepInputs, StepItem,
+        StepOutputs, StepTraceSink, TenantId, TerminalState, TokenOutput, VeriCacheCurve,
+        WeightPlan, WeightSpec, format_request_trace_jsonl, pack_page_tables,
+        parse_request_trace_jsonl, plan_per_seq_snapshot_targets, state_spec_to_decl,
+        state_spec_to_kind, state_specs_from_graph,
     };
     #[doc(inline)]
     pub use makos_pool::{

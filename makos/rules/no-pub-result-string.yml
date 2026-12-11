@@ -1,0 +1,13 @@
+id: no-pub-result-string
+language: rust
+severity: error
+message: "Public functions must not return stringly-typed `Result<_, String>`; return a structured error type implementing `std::error::Error` (e.g. `Diagnostic`, `VerifyError`, `PoolError`)."
+rule:
+  all:
+    - kind: function_item
+    - has:
+        kind: visibility_modifier
+        regex: '^pub$'
+    - has:
+        field: return_type
+        regex: '(?s)^(?:std::result::|core::result::)?Result\s*<.*,\s*(?:std::string::|alloc::string::)?String\s*>$'

@@ -6,12 +6,15 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use makos_contract::{GraphRoleBindings, ModelPackage, state_spec_to_kind};
+use makos_cuda::artifact::load_verified_artifact_bytes;
+use makos_opt::{
+    OpCandidate, ResolvedGraphSource, ResolvedProfile, apply_patch, compile_recipe,
+    load_recipe_file, resolve_profile,
+};
 use makos_pool::{PoolConfig, StateSpec, recommended_frame_size};
 use makos_step::{
-    Candidate, Diagnostic, ErrorCategory, ProgramKind, ResolvedGraphSource, ResolvedProfile,
-    StateKind, StepGraph, VerifiedStepGraph, compile_recipe, load_recipe_file,
-    load_verified_artifact_bytes, resolve_profile, sha256_hex, splice_and_verify, verify,
-    verify_swap_graph_compatible_cpu,
+    Diagnostic, ErrorCategory, ProgramKind, StateKind, StepGraph, VerifiedStepGraph, sha256_hex,
+    verify, verify_swap_graph_compatible_cpu,
 };
 use makos_verify::{
     CommandReport, FactLine, Verdict, VerifyError, parse_kernel_index_toml, validate_kernel_index,
@@ -132,15 +135,15 @@ pub(super) fn exec_verify(
         (Some(cand_path), Some(base)) => {
             let raw = read_text_file(
                 cand_path,
-                "readable Candidate JSON file",
-                "failed to read Candidate JSON file",
+                "readable OpCandidate JSON file",
+                "failed to read OpCandidate JSON file",
             )?;
-            match serde_json::from_str::<Candidate>(&raw) {
+            match serde_json::from_str::<OpCandidate>(&raw) {
                 Ok(cand) => {
                     let spliced_res = if let Some(ref prof) = resolved_profile {
-                        prof.splice_candidate(&cand)
+                        prof.apply_patch(&cand.op, &cand.patch)
                     } else {
-                        splice_and_verify(base.graph(), &cand)
+                        apply_patch(base.graph(), &cand.op, &cand.patch)
                     };
                     match spliced_res {
                         Ok(v) => Some(v),
@@ -153,9 +156,9 @@ pub(super) fn exec_verify(
                 Err(err) => {
                     diagnostics.push(Diagnostic::verify(
                         cand_path.display().to_string(),
-                        "valid Candidate JSON",
+                        "valid OpCandidate JSON",
                         err.to_string(),
-                        "failed to deserialize Candidate JSON",
+                        "failed to deserialize OpCandidate JSON",
                     ));
                     None
                 }
@@ -188,7 +191,7 @@ pub(super) fn exec_verify(
                         facts.push(
                             FactLine::new("recipe", Some(rec_t0.elapsed().as_millis() as u64))
                                 .field("name", &recipe.name)
-                                .field("transforms", recipe.transforms.len()),
+                                .field("passes", recipe.passes.len()),
                         );
                         active_verified = Some(compiled);
                     }
@@ -216,11 +219,13 @@ pub(super) fn exec_verify(
         }
         facts.push(graph_fact);
 
-        // 3. GraphRoleBindings semantic role projection.
+        // 3. GraphRoleBindings semantic role projection + WeightBindings validation.
         let proj_t0 = Instant::now();
         let caps = package.capabilities();
-        match GraphRoleBindings::from_verified(
+        let serving = package.serving_bindings();
+        match GraphRoleBindings::project(
             verified,
+            &serving,
             caps.max_context_tokens,
             caps.tool_parser_hint,
         ) {
@@ -291,8 +296,8 @@ pub(super) fn exec_verify(
         let module_count = verified.graph().modules.len();
         if args.check_artifacts {
             let mut art_failed = 0usize;
-            for (mod_name, decl) in &verified.graph().modules {
-                if let Err(diag) = load_verified_artifact_bytes(mod_name, decl, artifact_roots) {
+            for decl in &verified.graph().modules {
+                if let Err(diag) = load_verified_artifact_bytes(&decl.name, decl, artifact_roots) {
                     art_failed += 1;
                     diagnostics.push(diag);
                 }
@@ -490,7 +495,7 @@ fn finalize_verify_report(
 fn count_step_calls(graph: &StepGraph) -> usize {
     graph
         .programs
-        .values()
+        .iter()
         .filter(|prog| matches!(prog.kind, ProgramKind::Step { .. }))
         .map(|prog| prog.calls.len())
         .sum()
@@ -513,7 +518,7 @@ fn validate_state_specs_match_graph(specs: &[StateSpec], graph: &StepGraph) -> V
     }
 
     for (name, expected_kind) in &spec_map {
-        match graph.states.get(*name) {
+        match graph.state_id(name).and_then(|id| graph.state(id)) {
             None => diags.push(Diagnostic::verify(
                 format!("states.{name}"),
                 format!(
@@ -532,10 +537,10 @@ fn validate_state_specs_match_graph(specs: &[StateSpec], graph: &StepGraph) -> V
         }
     }
 
-    for (name, decl) in &graph.states {
-        if !spec_map.contains_key(name.as_str()) {
+    for decl in &graph.states {
+        if !spec_map.contains_key(decl.name.as_str()) {
             diags.push(Diagnostic::verify(
-                format!("states.{name}"),
+                format!("states.{}", decl.name),
                 "state declared in ModelPackage::state_specs()",
                 format!("{:?}", decl.kind),
                 "StepGraph declares an unexpected persistent state absent from ModelPackage::state_specs()",

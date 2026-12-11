@@ -304,6 +304,8 @@ impl fmt::Display for RejectReason {
     }
 }
 
+impl std::error::Error for RejectReason {}
+
 /// Reason an admitted request reached completion.
 ///
 /// Client cancellations are represented exclusively by [`TerminalState::Aborted`].
@@ -392,6 +394,18 @@ impl fmt::Display for FatalEngineError {
 }
 
 impl std::error::Error for FatalEngineError {}
+
+impl From<makos_step::Diagnostic> for FatalEngineError {
+    fn from(diag: makos_step::Diagnostic) -> Self {
+        Self::new(diag.category, diag.to_string())
+    }
+}
+
+impl From<crate::ledger::LedgerError> for FatalEngineError {
+    fn from(err: crate::ledger::LedgerError) -> Self {
+        Self::new(ErrorCategory::CallerApi, err.to_string())
+    }
+}
 
 /// Role of one message in a model-agnostic structured conversation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

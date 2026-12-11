@@ -1,0 +1,24 @@
+id: no-transmute
+valid:
+  - |
+    fn ok(x: u32) -> f32 {
+        f32::from_bits(x)
+    }
+  - |
+    fn ptr_cast(p: *mut u8) -> *mut std::ffi::c_void {
+        p.cast::<std::ffi::c_void>()
+    }
+invalid:
+  - |
+    unsafe fn bad(x: u32) -> f32 {
+        std::mem::transmute::<u32, f32>(x)
+    }
+  - |
+    unsafe fn bad_copy<T>(x: &usize) -> T {
+        core::mem::transmute_copy(x)
+    }
+  - |
+    use std::mem::transmute;
+    unsafe fn bad_import(x: u32) -> f32 {
+        transmute(x)
+    }

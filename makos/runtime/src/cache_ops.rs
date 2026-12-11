@@ -1,5 +1,5 @@
 //! Policy-driven `VeriCache` capacity reclamation, staging-slot preparation, and GPU VMM
-//! eviction/wipe orchestration over [`makos_cuda::ResidentCacheSession`].
+//! eviction/wipe orchestration over [`makos_cuda::CacheSession`].
 //!
 //! Separated from the CUDA device mechanism layer (`makos-cuda`) so eviction/reclamation loops
 //! live in the runtime/policy plane and expose a non-blocking single-step primitive
@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use makos_cuda::{CapacityOutcome, ResidentCacheSession};
+use makos_cuda::{CacheSession, CapacityOutcome};
 use makos_pool::{
     ArenaId, EvictionPolicy, InboundPeerPolicy, PAGED_ARENA, PER_SEQ_ARENA, PeerLocator,
     PollReport, TierKind, TieringPolicy,
@@ -81,7 +81,7 @@ fn in_flight_tiers(tier: TierKind) -> &'static [TierKind] {
 /// Designed for direct invocation inside continuous-batching scheduler ticks so async demotions
 /// advance incrementally without blocking active decode latencies.
 pub fn step_reclaim_capacity<E, T, L, I>(
-    session: &mut ResidentCacheSession<'_, E, T, L, I>,
+    session: &mut CacheSession<E, T, L, I>,
     arena: ArenaId,
     tier: TierKind,
     needed: usize,
@@ -137,7 +137,7 @@ where
 }
 
 fn drive_reclaim_bounded<E, T, L, I>(
-    session: &mut ResidentCacheSession<'_, E, T, L, I>,
+    session: &mut CacheSession<E, T, L, I>,
     arena: ArenaId,
     tier: TierKind,
     needed: usize,
@@ -168,7 +168,7 @@ where
 /// so 2-hop `Nvme -> Dram -> Gpu` hydration always has at least one staging block even under
 /// tight `dram_frames == 1` budgets.
 pub fn ensure_nvme_staging_slot<E, T, L, I>(
-    session: &mut ResidentCacheSession<'_, E, T, L, I>,
+    session: &mut CacheSession<E, T, L, I>,
     arena: ArenaId,
 ) -> Result<(), Diagnostic>
 where
@@ -195,7 +195,7 @@ where
 /// Reclaims or demotes unpinned cold GPU blocks on [`PAGED_ARENA`] and [`PER_SEQ_ARENA`]
 /// until at least `needed_pages` / `needed_slots` are free, or no reclaimable blocks remain.
 pub fn prepare_gpu_capacity<E, T, L, I>(
-    session: &mut ResidentCacheSession<'_, E, T, L, I>,
+    session: &mut CacheSession<E, T, L, I>,
     needed_pages: usize,
     needed_slots: usize,
 ) -> Result<(), Diagnostic>
@@ -217,7 +217,7 @@ where
 /// Cascades all unpinned cold GPU blocks on `arena` to Host DRAM / Local NVMe and reclaims
 /// retired GPU blocks, returning the number of freed GPU blocks.
 pub fn cascade_evict_gpu_arena<E, T, L, I>(
-    session: &mut ResidentCacheSession<'_, E, T, L, I>,
+    session: &mut CacheSession<E, T, L, I>,
     arena: ArenaId,
 ) -> Result<usize, Diagnostic>
 where
@@ -246,10 +246,10 @@ where
 }
 
 /// Cascades all cold GPU VRAM blocks across both [`PAGED_ARENA`] and [`PER_SEQ_ARENA`] to
-/// Host DRAM / Local NVMe and delegates to [`ResidentCacheSession::wipe_vmm_when_gpu_empty`] to
+/// Host DRAM / Local NVMe and delegates to [`CacheSession::wipe_vmm_when_gpu_empty`] to
 /// enforce the mandatory all-empty safety interlock and zero the requested VMM pages/slots.
 pub fn evict_all_cold_pages_and_wipe_vmm<E, T, L, I>(
-    session: &mut ResidentCacheSession<'_, E, T, L, I>,
+    session: &mut CacheSession<E, T, L, I>,
     wipe_pages: &[u32],
     wipe_slots: &[u32],
 ) -> Result<usize, Diagnostic>

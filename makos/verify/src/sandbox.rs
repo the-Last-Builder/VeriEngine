@@ -9,10 +9,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use makos_opt::{OpCandidate, apply_patch};
 use makos_step::{
-    BufferDecl, BufferKind, CallArg, CallDecl, Candidate, CandidateTarget, DType, Diagnostic,
-    LaunchArg, LaunchTarget, OpParam, ParamAccess, ParamKind, ProgramDecl, ProgramKind, StepGraph,
-    VerifiedStepGraph, VerifyErrors, bf16_to_f32, f16_to_f32, splice_candidate, verify,
+    Access, BufId, BufferDecl, BufferKind, CallArg, CallDecl, CallId, DType, Diagnostic, DimExpr,
+    GroupId, LaunchAction, LaunchSpec, ModuleId, OpDecl, OpId, ParamKind, ProgramDecl, ProgramKind,
+    StateId, StateShardDecl, StepGraph, VarId, VerifiedStepGraph, VerifyErrors, bf16_to_f32,
+    f16_to_f32, verify,
 };
 
 /// Result classification returned by the sandbox supervisor after executing a worker subprocess.
@@ -44,8 +46,8 @@ pub struct SandboxReport {
     pub duration_ms: u64,
 }
 
-/// Minimal isolated 1-call probe graph built from a base [`StepGraph`] + [`Candidate`] without
-/// carrying any bound `Weight` or `Source` tensors (zero weight loading in sandbox worker).
+/// Minimal isolated 1-call probe graph built from a base [`StepGraph`] + [`OpCandidate`] without
+/// carrying any bound `Weight` or `Staging` tensors (zero weight loading in sandbox worker).
 #[must_use]
 #[derive(Clone, Debug)]
 pub struct IsolatedOpProbe {
@@ -60,20 +62,72 @@ pub struct IsolatedOpProbe {
     pub output_buffers: BTreeMap<String, DType>,
 }
 
+fn remap_dim_vars(expr: &DimExpr, var_map: &BTreeMap<VarId, VarId>) -> DimExpr {
+    match expr {
+        DimExpr::Const(c) => DimExpr::Const(*c),
+        DimExpr::Var(v) => DimExpr::Var(var_map.get(v).copied().unwrap_or(*v)),
+        DimExpr::Param(p) => DimExpr::Param(*p),
+        DimExpr::Add(a, b) => DimExpr::Add(
+            Box::new(remap_dim_vars(a, var_map)),
+            Box::new(remap_dim_vars(b, var_map)),
+        ),
+        DimExpr::Mul(a, b) => DimExpr::Mul(
+            Box::new(remap_dim_vars(a, var_map)),
+            Box::new(remap_dim_vars(b, var_map)),
+        ),
+        DimExpr::CeilDiv(expr, divisor) => {
+            DimExpr::CeilDiv(Box::new(remap_dim_vars(expr, var_map)), *divisor)
+        }
+        DimExpr::Clamp { expr, start, len } => DimExpr::Clamp {
+            expr: Box::new(remap_dim_vars(expr, var_map)),
+            start: *start,
+            len: *len,
+        },
+    }
+}
+
+fn remap_launch_for_probe(
+    spec: &LaunchSpec,
+    mod_map: &BTreeMap<ModuleId, ModuleId>,
+    group_map: &BTreeMap<GroupId, GroupId>,
+) -> LaunchSpec {
+    let mut cloned = spec.clone();
+    match &mut cloned.action {
+        LaunchAction::Kernel { module, .. } => {
+            if let Some(&mapped) = mod_map.get(module) {
+                *module = mapped;
+            }
+        }
+        LaunchAction::Collective { group, .. } => {
+            if let Some(&mapped) = group_map.get(group) {
+                *group = mapped;
+            }
+        }
+        LaunchAction::Gemm { .. } => {}
+    }
+    cloned
+}
+
 /// Builds a minimal standalone 1-call [`IsolatedOpProbe`] graph targeting `candidate` without
-/// retaining any `Weight` or `Source` buffers (all weight arguments are converted to standalone
-/// `Input` buffers sized identically to their original declarations).
+/// retaining any `Weight` or `Staging` buffers (all weight arguments are converted to standalone
+/// `Io` buffers sized identically to their original declarations).
 pub fn build_isolated_op_probe_graph(
     base: &StepGraph,
-    candidate: &Candidate,
+    candidate: &OpCandidate,
 ) -> Result<IsolatedOpProbe, VerifyErrors> {
-    let spliced = splice_candidate(base, candidate)?;
-    let target_op_name = match &candidate.target {
-        CandidateTarget::Op(name) => name.clone(),
-        CandidateTarget::CallSpan { op_name, .. } => op_name.clone(),
-    };
+    let spliced_verified = apply_patch(base, &candidate.op, &candidate.patch)?;
+    let spliced = spliced_verified.graph();
+    let target_op_name = candidate.op.clone();
 
-    let Some(op_decl) = spliced.ops.get(&target_op_name) else {
+    let Some(op_id) = spliced.op_id(&target_op_name) else {
+        return Err(VerifyErrors::from(Diagnostic::verify(
+            format!("sandbox.op.{target_op_name}"),
+            "present spliced op in StepGraph",
+            "missing",
+            "spliced candidate op not found when building isolated sandbox probe",
+        )));
+    };
+    let Some(op_decl) = spliced.op(op_id) else {
         return Err(VerifyErrors::from(Diagnostic::verify(
             format!("sandbox.op.{target_op_name}"),
             "present spliced op in StepGraph",
@@ -82,14 +136,14 @@ pub fn build_isolated_op_probe_graph(
         )));
     };
 
-    // Locate the first call invoking `target_op_name` inside a `Step` program to mirror its
-    // exact buffer/state/scalar bindings and offsets.
+    // Locate the first call invoking `op_id` inside a `Step` program to mirror its exact
+    // buffer/state/dim/const bindings and offsets.
     let mut matched_call: Option<&CallDecl> = None;
-    for prog in spliced.programs.values() {
+    for prog in &spliced.programs {
         if !matches!(prog.kind, ProgramKind::Step { .. }) {
             continue;
         }
-        if let Some(call) = prog.calls.iter().find(|c| c.op == target_op_name) {
+        if let Some(call) = prog.calls.iter().find(|c| c.op == op_id) {
             matched_call = Some(call);
             break;
         }
@@ -103,180 +157,226 @@ pub fn build_isolated_op_probe_graph(
         )));
     };
 
-    let mut probe = StepGraph {
-        vars: BTreeMap::new(),
-        topology: spliced.topology.clone(),
-        buffers: BTreeMap::new(),
-        states: BTreeMap::new(),
-        modules: BTreeMap::new(),
-        ops: BTreeMap::new(),
-        programs: BTreeMap::new(),
-    };
-
-    // Copy modules referenced by `op_decl`.
-    for launch in &op_decl.implementation.launches {
-        if let LaunchTarget::Kernel { module, .. } = &launch.target
-            && let Some(mdecl) = spliced.modules.get(module)
-        {
-            probe.modules.insert(module.clone(), mdecl.clone());
-        }
-    }
-
-    // Collect buffers, states, and vars touched by `call` and `op_decl`.
-    let mut used_vars: BTreeSet<String> = BTreeSet::new();
-    let mut input_buffers: BTreeMap<String, DType> = BTreeMap::new();
-    let mut output_buffers: BTreeMap<String, DType> = BTreeMap::new();
-    let param_map: BTreeMap<&str, &OpParam> = op_decl
-        .params
-        .iter()
-        .map(|p| (p.name.as_str(), p))
-        .collect();
-
-    for (pname, arg) in &call.args {
-        let access = param_map
-            .get(pname.as_str())
-            .map(|p| p.access)
-            .unwrap_or(ParamAccess::In);
-        match arg {
-            CallArg::Buffer { name, byte_offset } => {
-                byte_offset.collect_vars(&mut used_vars);
-                if let Some(orig) = spliced.buffers.get(name) {
-                    orig.size_bytes.collect_vars(&mut used_vars);
-                    let orig_fill = match &orig.kind {
-                        BufferKind::Input { fill } => fill.clone(),
-                        _ => None,
-                    };
-                    if let BufferKind::Peer { group } = &orig.kind {
-                        probe
-                            .buffers
-                            .entry(name.clone())
-                            .or_insert_with(|| BufferDecl {
-                                kind: BufferKind::Peer {
-                                    group: group.clone(),
-                                },
-                                dtype: orig.dtype,
-                                size_bytes: orig.size_bytes.clone(),
-                                export: false,
-                            });
-                        continue;
-                    }
-                    let probe_kind = match access {
-                        ParamAccess::In => {
-                            input_buffers.insert(name.clone(), orig.dtype);
-                            BufferKind::Input { fill: orig_fill }
-                        }
-                        ParamAccess::Out => {
-                            output_buffers.insert(name.clone(), orig.dtype);
-                            BufferKind::Output { role: None }
-                        }
-                        ParamAccess::InOut => {
-                            input_buffers.insert(name.clone(), orig.dtype);
-                            output_buffers.insert(name.clone(), orig.dtype);
-                            BufferKind::InOut
-                        }
-                    };
-                    // If the same buffer is bound across multiple params, keep `InOut` if both read and written.
-                    probe
-                        .buffers
-                        .entry(name.clone())
-                        .and_modify(|existing| {
-                            if existing.kind != probe_kind {
-                                existing.kind = BufferKind::InOut;
-                                input_buffers.insert(name.clone(), orig.dtype);
-                                output_buffers.insert(name.clone(), orig.dtype);
-                            }
-                        })
-                        .or_insert(BufferDecl {
-                            kind: probe_kind,
-                            dtype: orig.dtype,
-                            size_bytes: orig.size_bytes.clone(),
-                            export: false,
-                        });
-                }
-            }
-            CallArg::State { name, byte_offset } => {
-                byte_offset.collect_vars(&mut used_vars);
-                if let Some(st) = spliced.states.get(name) {
-                    probe.states.insert(name.clone(), st.clone());
-                }
-            }
-            CallArg::Scalar(expr) => {
-                expr.collect_vars(&mut used_vars);
-            }
-        }
-    }
-
-    for scratch in op_decl.implementation.scratch.values() {
-        scratch.size_bytes.collect_vars(&mut used_vars);
-    }
-    for launch in &op_decl.implementation.launches {
-        for g in &launch.grid {
-            g.collect_vars(&mut used_vars);
-        }
-        launch.shared_mem.collect_vars(&mut used_vars);
-        if let Some(ref w) = launch.when {
-            used_vars.insert(w.var.clone());
-        }
-        collect_launch_arg_vars(&launch.args, &mut used_vars);
-    }
-
-    let mut var_maxes = BTreeMap::new();
-    for vname in &used_vars {
-        if let Some(vdecl) = spliced.vars.get(vname) {
-            probe.vars.insert(vname.clone(), vdecl.clone());
-            var_maxes.insert(vname.clone(), vdecl.max);
-        }
-    }
-    // Prune unused topology groups from the isolated probe (preserving groups needed by states or Peer buffers).
-    let mut used_groups = BTreeSet::new();
-    for st in probe.states.values() {
-        if let Some(ref sh) = st.shard {
-            match sh {
-                makos_step::StateShardDecl::ByPosition { group }
-                | makos_step::StateShardDecl::ByHeads { group, .. } => {
-                    used_groups.insert(group.clone());
-                }
-            }
-        }
-    }
-    for b in probe.buffers.values() {
-        if let BufferKind::Peer { group } = &b.kind {
-            used_groups.insert(group.clone());
-        }
-    }
-    probe.topology.groups.retain(|g, _| used_groups.contains(g));
-
-    probe.ops.insert(target_op_name.clone(), op_decl.clone());
-    let program_name = "sandbox_probe".to_owned();
-    probe.programs.insert(
-        program_name.clone(),
-        ProgramDecl {
-            kind: ProgramKind::Step {
-                graph_capture: false,
-                batch_role: None,
-            },
-            calls: vec![CallDecl {
-                op: target_op_name.clone(),
-                args: call.args.clone(),
-                lane: 0,
-                after: Vec::new(),
-            }],
-        },
-    );
-
-    // Ensure at least one observable write exists (already true if output/inout/state is written).
-    let has_param_write = op_decl
-        .params
-        .iter()
-        .any(|p| p.access.is_write() && !matches!(p.kind, ParamKind::Scalar { .. }));
+    // Ensure at least one observable write exists (output/inout buffer or writable state).
+    let has_param_write = op_decl.params.iter().any(|p| {
+        p.access.is_write() && matches!(p.kind, ParamKind::Buffer { .. } | ParamKind::State)
+    });
     if !has_param_write {
         return Err(VerifyErrors::from(Diagnostic::verify(
             format!("sandbox.op.{target_op_name}"),
-            "op with at least one writable output/inout/state parameter",
+            "op with at least one writable buffer or state parameter",
             "read-only op",
             "isolated sandbox probe requires an op with an observable write",
         )));
     }
+
+    // Collect referenced VarIds, GroupIds, ModuleIds, BufIds, StateIds.
+    let mut used_vars: BTreeSet<VarId> = BTreeSet::new();
+    let mut used_groups: BTreeSet<GroupId> = BTreeSet::new();
+    let mut used_modules: BTreeSet<ModuleId> = BTreeSet::new();
+
+    for spec in &op_decl.launches {
+        match &spec.action {
+            LaunchAction::Kernel { module, .. } => {
+                used_modules.insert(*module);
+            }
+            LaunchAction::Collective { group, .. } => {
+                used_groups.insert(*group);
+            }
+            LaunchAction::Gemm { .. } => {}
+        }
+    }
+
+    for arg in &call.args {
+        match arg {
+            CallArg::Buffer { buf, byte_offset } => {
+                byte_offset.collect_vars(&mut used_vars);
+                if let Some(orig) = spliced.buf(*buf) {
+                    for dim in &orig.shape {
+                        dim.collect_vars(&mut used_vars);
+                    }
+                    if let BufferKind::Peer { group } = orig.kind {
+                        used_groups.insert(group);
+                    }
+                }
+            }
+            CallArg::State { state, byte_offset } => {
+                byte_offset.collect_vars(&mut used_vars);
+                if let Some(st) = spliced.state(*state)
+                    && let Some(sh) = st.shard
+                {
+                    match sh {
+                        StateShardDecl::ByPosition { group }
+                        | StateShardDecl::ByHeads { group, .. } => {
+                            used_groups.insert(group);
+                        }
+                    }
+                }
+            }
+            CallArg::Dim(expr) => expr.collect_vars(&mut used_vars),
+            CallArg::Const(_) => {}
+        }
+    }
+
+    let mut probe = StepGraph::default();
+
+    // Populate vars.
+    let mut var_map: BTreeMap<VarId, VarId> = BTreeMap::new();
+    let mut var_maxes: BTreeMap<String, u64> = BTreeMap::new();
+    for old_vid in used_vars {
+        if let Some(vdecl) = spliced.var(old_vid) {
+            let new_vid = VarId(probe.vars.len() as u32);
+            var_map.insert(old_vid, new_vid);
+            var_maxes.insert(vdecl.name.clone(), vdecl.max);
+            probe.vars.push(vdecl.clone());
+        }
+    }
+
+    // Populate groups.
+    let mut group_map: BTreeMap<GroupId, GroupId> = BTreeMap::new();
+    for old_gid in used_groups {
+        if let Some(gdecl) = spliced.group(old_gid) {
+            let new_gid = GroupId(probe.groups.len() as u32);
+            group_map.insert(old_gid, new_gid);
+            probe.groups.push(gdecl.clone());
+        }
+    }
+
+    // Populate modules.
+    let mut mod_map: BTreeMap<ModuleId, ModuleId> = BTreeMap::new();
+    for old_mid in used_modules {
+        if let Some(mdecl) = spliced.module(old_mid) {
+            let new_mid = ModuleId(probe.modules.len() as u32);
+            mod_map.insert(old_mid, new_mid);
+            probe.modules.push(mdecl.clone());
+        }
+    }
+
+    // Populate buffers, states, and remapped call args.
+    let mut buf_map: BTreeMap<BufId, BufId> = BTreeMap::new();
+    let mut state_map: BTreeMap<StateId, StateId> = BTreeMap::new();
+    let mut input_buffers: BTreeMap<String, DType> = BTreeMap::new();
+    let mut output_buffers: BTreeMap<String, DType> = BTreeMap::new();
+    let mut probe_args: Vec<CallArg> = Vec::with_capacity(call.args.len());
+
+    for (param, arg) in op_decl.params.iter().zip(&call.args) {
+        match arg {
+            CallArg::Buffer { buf, byte_offset } => {
+                let mapped_offset = remap_dim_vars(byte_offset, &var_map);
+                let new_bid = if let Some(&existing_id) = buf_map.get(buf) {
+                    if let Some(existing) = probe.buffers.get_mut(existing_id.index())
+                        && let BufferKind::Io(cur_acc) = existing.kind
+                    {
+                        let merged = merge_access(cur_acc, param.access);
+                        existing.kind = BufferKind::Io(merged);
+                        if merged.is_read() {
+                            input_buffers.insert(existing.name.clone(), existing.dtype);
+                        }
+                        if merged.is_write() {
+                            output_buffers.insert(existing.name.clone(), existing.dtype);
+                        }
+                    }
+                    existing_id
+                } else if let Some(orig) = spliced.buf(*buf) {
+                    let shape = orig
+                        .shape
+                        .iter()
+                        .map(|d| remap_dim_vars(d, &var_map))
+                        .collect();
+                    let kind = match orig.kind {
+                        BufferKind::Peer { group } => BufferKind::Peer {
+                            group: group_map.get(&group).copied().unwrap_or(group),
+                        },
+                        _ => {
+                            if param.access.is_read() {
+                                input_buffers.insert(orig.name.clone(), orig.dtype);
+                            }
+                            if param.access.is_write() {
+                                output_buffers.insert(orig.name.clone(), orig.dtype);
+                            }
+                            BufferKind::Io(param.access)
+                        }
+                    };
+                    let id = BufId(probe.buffers.len() as u32);
+                    buf_map.insert(*buf, id);
+                    probe.buffers.push(BufferDecl {
+                        name: orig.name.clone(),
+                        kind,
+                        dtype: orig.dtype,
+                        shape,
+                        export: false,
+                    });
+                    id
+                } else {
+                    *buf
+                };
+                probe_args.push(CallArg::Buffer {
+                    buf: new_bid,
+                    byte_offset: mapped_offset,
+                });
+            }
+            CallArg::State { state, byte_offset } => {
+                let mapped_offset = remap_dim_vars(byte_offset, &var_map);
+                let new_sid = if let Some(&existing_id) = state_map.get(state) {
+                    existing_id
+                } else if let Some(st) = spliced.state(*state) {
+                    let mut st_clone = st.clone();
+                    if let Some(ref mut sh) = st_clone.shard {
+                        match sh {
+                            StateShardDecl::ByPosition { group }
+                            | StateShardDecl::ByHeads { group, .. } => {
+                                *group = group_map.get(group).copied().unwrap_or(*group);
+                            }
+                        }
+                    }
+                    let id = StateId(probe.states.len() as u32);
+                    state_map.insert(*state, id);
+                    probe.states.push(st_clone);
+                    id
+                } else {
+                    *state
+                };
+                probe_args.push(CallArg::State {
+                    state: new_sid,
+                    byte_offset: mapped_offset,
+                });
+            }
+            CallArg::Dim(expr) => {
+                probe_args.push(CallArg::Dim(remap_dim_vars(expr, &var_map)));
+            }
+            CallArg::Const(val) => {
+                probe_args.push(CallArg::Const(*val));
+            }
+        }
+    }
+
+    let remapped_launches = op_decl
+        .launches
+        .iter()
+        .map(|spec| remap_launch_for_probe(spec, &mod_map, &group_map))
+        .collect();
+    let probe_op_id = OpId(0);
+    probe.ops.push(OpDecl {
+        name: target_op_name.clone(),
+        params: op_decl.params.clone(),
+        locals: op_decl.locals.clone(),
+        launches: remapped_launches,
+    });
+
+    let program_name = "sandbox_probe".to_owned();
+    probe.programs.push(ProgramDecl {
+        name: program_name.clone(),
+        kind: ProgramKind::Step {
+            graph_capture: false,
+        },
+        calls: vec![CallDecl {
+            id: CallId(0),
+            op: probe_op_id,
+            args: probe_args,
+            lane: 0,
+            after: Vec::new(),
+        }],
+    });
 
     let verified_graph = verify(probe)?;
     Ok(IsolatedOpProbe {
@@ -289,6 +389,14 @@ pub fn build_isolated_op_probe_graph(
     })
 }
 
+const fn merge_access(a: Access, b: Access) -> Access {
+    match (a, b) {
+        (Access::In, Access::In) => Access::In,
+        (Access::Out, Access::Out) => Access::Out,
+        _ => Access::InOut,
+    }
+}
+
 /// Generates deterministic boundary variable assignments `(min=1, odd/mid, max)` covering a
 /// probe's declared dynamic variables for edge-case safety screening.
 #[must_use]
@@ -299,7 +407,7 @@ pub fn boundary_var_assignments(var_maxes: &BTreeMap<String, u64>) -> Vec<BTreeM
     let mut points: Vec<BTreeMap<String, u64>> = Vec::new();
     // 1. Minimum corner (all vars = 1).
     points.push(var_maxes.keys().map(|k| (k.clone(), 1u64)).collect());
-    // 2. Non-aligned odd interior shape (min(7, max) / min(3, max)).
+    // 2. Non-aligned odd interior shape (min(7, max)).
     let odd: BTreeMap<String, u64> = var_maxes
         .iter()
         .map(|(k, &m)| (k.clone(), 7u64.min(m).max(1)))
@@ -344,7 +452,7 @@ pub fn fill_finite_sandbox_bytes(dtype: DType, byte_len: usize, seed: u32) -> Ve
             }
         }
         DType::U32 | DType::I32 => {
-            // Small valid indices (`0`) so page_table / slot_ids / token indices stay safely in bounds!
+            // Small valid indices (`0`) so page_table / slot_ids / token indices stay safely in bounds.
             for chunk in out.as_chunks_mut::<4>().0 {
                 *chunk = 0u32.to_le_bytes();
             }
@@ -394,126 +502,76 @@ pub fn check_buffer_bytes_finite(raw: &[u8], dtype: DType) -> Result<(), (usize,
     }
 }
 
-fn collect_launch_arg_vars(args: &[LaunchArg], out: &mut BTreeSet<String>) {
-    for arg in args {
-        match arg {
-            LaunchArg::Param { byte_offset, .. } | LaunchArg::Scratch { byte_offset, .. } => {
-                byte_offset.collect_vars(out);
-            }
-            LaunchArg::Scalar { expr, .. } => expr.collect_vars(out),
-            LaunchArg::Pack(pack) => {
-                for field in &pack.fields {
-                    collect_launch_arg_vars(std::slice::from_ref(field.value.as_ref()), out);
-                }
-            }
-            LaunchArg::TensorMap(_) => {}
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use makos_step::{
-        BatchRole, CandidateProvenance, InputRole, LaunchDecl, ModuleDecl, ModuleKind, OpDecl,
-        OpImpl, OutputRole, ProvenanceKind, ScalarExpr, StepBuilder, WeightBind,
-    };
+    use makos_opt::{OpPatch, PatchProvenance, ProvenanceKind};
+    use makos_step::{KernelArg, ModuleDecl, ModuleKind, StepBuilder};
 
     #[test]
     fn isolated_op_probe_strips_model_weights_and_checks_nan_inf() {
-        let tok = || ScalarExpr::var("tokens");
-        let m = ModuleDecl {
-            sha256: "a".repeat(64),
-            source: "k.cubin".to_owned(),
-            kind: ModuleKind::Cubin,
-            target_sm: "sm_90a".to_owned(),
-        };
-        let op = OpDecl {
-            params: vec![
-                OpParam {
-                    name: "x".to_owned(),
-                    kind: ParamKind::Buffer { dtype: DType::F32 },
-                    access: ParamAccess::In,
-                },
-                OpParam {
-                    name: "w".to_owned(),
-                    kind: ParamKind::Buffer { dtype: DType::F32 },
-                    access: ParamAccess::In,
-                },
-                OpParam {
-                    name: "out".to_owned(),
-                    kind: ParamKind::Buffer { dtype: DType::F32 },
-                    access: ParamAccess::Out,
-                },
-            ],
-            implementation: OpImpl {
-                scratch: BTreeMap::new(),
-                launches: vec![LaunchDecl {
-                    target: LaunchTarget::Kernel {
-                        module: "m".to_owned(),
-                        entry: "scale".to_owned(),
-                    },
-                    grid: [tok(), ScalarExpr::constant(1), ScalarExpr::constant(1)],
-                    block: [32, 1, 1],
-                    shared_mem: ScalarExpr::constant(0),
-                    cluster: None,
-                    pdl: false,
-                    when: None,
-                    args: vec![
-                        LaunchArg::Param {
-                            name: "x".to_owned(),
-                            byte_offset: ScalarExpr::constant(0),
-                        },
-                        LaunchArg::Param {
-                            name: "w".to_owned(),
-                            byte_offset: ScalarExpr::constant(0),
-                        },
-                        LaunchArg::Param {
-                            name: "out".to_owned(),
-                            byte_offset: ScalarExpr::constant(0),
-                        },
-                    ],
-                }],
-            },
-        };
-        let base = StepBuilder::new()
-            .var("tokens", 32)
-            .input_buf("in_x", InputRole::TokenIds, DType::F32, tok() * 64)
-            .weight_bound("w_big", DType::F32, 64, WeightBind::tensor("w"))
-            .output_buf("out_y", OutputRole::Logits, DType::F32, tok() * 64)
-            .module("m", m.clone())
-            .op("scale", op.clone())
-            .step_program("main", true, Some(BatchRole::tokens("tokens")), |p| {
-                p.call("scale", |c| {
-                    c.bufs([("x", "in_x"), ("w", "w_big"), ("out", "out_y")])
-                });
-            })
-            .build();
+        let mut b = StepBuilder::new();
+        let v_tok = b.var("tokens", 32);
+        let in_x = b.input("in_x", DType::F32, [DimExpr::from(v_tok), 16.into()]);
+        let w_big = b.weight("w_big", DType::F32, [16]);
+        let out_y = b.output("out_y", DType::F32, [DimExpr::from(v_tok), 16.into()]);
+        let m = b.module("m", "a".repeat(64), "k.cubin", ModuleKind::Cubin, "sm_90a");
+        let scale = b.op("scale", |o| {
+            let x = o.buf("x", DType::F32, Access::In);
+            let w = o.buf("w", DType::F32, Access::In);
+            let out = o.buf("out", DType::F32, Access::Out);
+            let n = o.dim("n");
+            o.kernel_1d(
+                m,
+                "scale",
+                n,
+                32,
+                vec![
+                    KernelArg::param(x),
+                    KernelArg::param(w),
+                    KernelArg::param(out),
+                ],
+            );
+        });
+        b.step_program("main", true, |p| {
+            p.call(scale, |c| {
+                c.buf(in_x).buf(w_big).buf(out_y).dim(v_tok);
+            });
+        });
+        let base = b.build();
 
-        let cand = Candidate {
-            target: CandidateTarget::Op("scale".to_owned()),
-            provenance: CandidateProvenance {
-                kind: ProvenanceKind::Authored,
-                target_sm: "sm_90a".to_owned(),
-                repro_cmd: "nvcc scale.cu".to_owned(),
+        let cand = OpCandidate {
+            op: "scale".to_owned(),
+            patch: OpPatch {
+                provenance: PatchProvenance {
+                    kind: ProvenanceKind::Authored,
+                    target_sm: "sm_90a".to_owned(),
+                    repro_cmd: "nvcc scale.cu".to_owned(),
+                },
+                modules: vec![ModuleDecl {
+                    name: "m".to_owned(),
+                    sha256: "a".repeat(64),
+                    source: "k.cubin".to_owned(),
+                    kind: ModuleKind::Cubin,
+                    target_sm: "sm_90a".to_owned(),
+                }],
+                locals: Vec::new(),
+                launches: base.ops[0].launches.clone(),
             },
-            modules: BTreeMap::from([("m".to_owned(), m)]),
-            implementation: op.implementation,
         };
 
         let probe = build_isolated_op_probe_graph(&base, &cand).expect("probe builds");
-        // Verify zero Weight or Source buffers exist in the isolated probe, while InputRole is preserved!
-        for b in probe.verified_graph.graph().buffers.values() {
+        // Verify zero Weight or Staging buffers exist in the isolated probe.
+        for b in &probe.verified_graph.graph().buffers {
             assert!(!matches!(
                 b.kind,
-                BufferKind::Weight { .. } | BufferKind::Source { .. }
+                BufferKind::Weight { .. } | BufferKind::Staging
             ));
         }
+        let in_x_id = probe.verified_graph.graph().buf_id("in_x").unwrap();
         assert_eq!(
-            probe.verified_graph.graph().buffers["in_x"].kind,
-            BufferKind::Input {
-                fill: Some(InputRole::TokenIds)
-            }
+            probe.verified_graph.graph().buffers[in_x_id.index()].kind,
+            BufferKind::Io(Access::In)
         );
         assert_eq!(boundary_var_assignments(&probe.var_maxes).len(), 3);
 

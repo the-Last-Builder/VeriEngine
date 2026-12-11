@@ -8,115 +8,60 @@
         clippy::panic,
         clippy::todo,
         clippy::unimplemented,
+        clippy::unreachable,
+        clippy::fn_params_excessive_bools,
         clippy::dbg_macro,
         clippy::print_stdout,
     )
 )]
 
-//! Pure-CPU single-step GPU command buffer representation (`StepGraph`),
-//! single-pass exhaustive static verifier (`VerifiedStepGraph`), and
-//! structured kernel `Candidate` splicing.
+//! Pure-CPU minimal orthogonal single-step GPU command buffer IR (`StepGraph`),
+//! single-pass exhaustive static verifier (`VerifiedStepGraph`), shared multi-lane
+//! dependency analysis (`ScheduleAnalysis`), and unified workspace/local-temp arena planner.
 
-pub mod artifact;
 pub mod builder;
-pub mod candidate;
 pub mod dtype_conv;
 pub mod ir;
-pub mod manifest;
-pub mod profile;
-pub mod recipe;
+pub mod schedule;
 pub mod verify;
-pub mod weights;
 pub mod workspace_plan;
 
-pub use artifact::{
-    check_device_sm_compatibility, check_sass_text_for_peer_multicast, decode_sha256_hex,
-    extract_device_images, extract_nv_fatbin_images, load_verified_artifact_bytes,
-    scan_peer_sass_forbidden, verify_artifact_sha256,
-};
-pub use builder::{CallBuilder, ProgramBuilder, StepBuilder};
-pub use candidate::{
-    Candidate, CandidateProvenance, CandidateTarget, ProvenanceKind, baseline_candidate_for_op,
-    splice_and_verify, splice_candidate, tile_and_verify, tile_op_when,
-};
+use sha2::{Digest, Sha256};
+
+pub use builder::{CallBuilder, OpBuilder, ProgramBuilder, StepBuilder};
 pub use dtype_conv::{bf16_to_f32, f16_to_f32, f32_to_bf16};
 pub use ir::{
-    BatchRole, BufferDecl, BufferKind, CallArg, CallDecl, DType, Diagnostic, ErrorCategory,
-    ExternOp, InputRole, LaunchArg, LaunchDecl, LaunchTarget, ModuleDecl, ModuleKind, OpDecl,
-    OpImpl, OpParam, OutputRole, PackField, PackStruct, ParamAccess, ParamKind, ProgramDecl,
-    ProgramKind, ScalarExpr, ScratchDecl, ShardAxis, StateDecl, StateKind, StateShardDecl,
-    StepGraph, SwizzleMode, TensorMapBase, TensorMapDecl, TopologyDecl, VarDecl, VerifyErrors,
-    WeightBind, WeightShard, WhenRange,
+    Access, BufId, BufferDecl, BufferKind, CallArg, CallDecl, CallId, CollectiveOp, DType,
+    Diagnostic, DimExpr, DimExprError, ErrorCategory, GroupDecl, GroupId, KernelArg, LaunchAction,
+    LaunchSpec, LocalIdx, LocalTempDecl, ModuleDecl, ModuleId, ModuleKind, OpDecl, OpId, OpParam,
+    OpResource, PackField, PackStruct, ParamIdx, ParamKind, ProgramDecl, ProgramId, ProgramKind,
+    ResourceSlice, ScalarConst, StateDecl, StateId, StateKind, StateShardDecl, StepGraph,
+    SwizzleMode, TensorMapDecl, VarDecl, VarId, VerifyErrors, WeightOrigin, WhenRange,
 };
-pub use manifest::{
-    CompoundExprSpec, ExprSpec, ExternSpec, LaunchArgSpec, LaunchSpec, ManifestBindings,
-    MaterializedManifest, ModuleManifestEntry, OffsetResourceArgSpec, OpManifest, OpManifestEntry,
-    OpParamSpec, PackArgSpec, PackFieldSpec, ScalarArgSpec, ScratchSpec, StructuredLaunchArgSpec,
-    TensorMapArgSpec, U64Spec, WhenSpec, load_op_manifest, parse_op_manifest_json,
-    parse_op_manifest_toml,
-};
-pub use profile::{
-    BaselineSpec, BaselineTier, MAX_PROFILE_INHERITANCE_DEPTH, ProfileGates, ProfileHeader,
-    ProfileKind, ProfileManifest, ResolvedBaseline, ResolvedGraphSource, ResolvedProfile,
-    parse_profile_str, resolve_profile,
-};
-pub use recipe::{
-    CandidateSource, FusePatternSpec, PatternArgBinding, RecipeTransform, StepRecipe,
-    WhenTileEntry, compile_recipe, load_recipe_file, parse_recipe_json, parse_recipe_toml,
+pub use schedule::{ScheduleAnalysis, VectorClock, derive_minimal_after};
+pub use verify::{
+    VerifiedStepGraph, is_valid_sha256, is_valid_target_sm, parse_target_sm,
+    target_sm_compatible_with_device, target_sms_compatible, tensormap_footprint_bytes, verify,
     verify_swap_graph_compatible_cpu,
 };
-pub use verify::{
-    VerifiedStepGraph, parse_target_sm, target_sm_compatible_with_device,
-    tensormap_footprint_bytes, verify,
-};
-pub use weights::{
-    CopySegment, HostTensors, RankAssignment, ResolvedWeightPlan, SafetensorsDir, TensorMeta,
-    checked_shape_product, materialize_plan_to_host, read_disjoint_ops_to_host,
-    resolve_weight_bind, sha256_hex, write_safetensors,
-};
 pub use workspace_plan::{
-    WORKSPACE_ALIGNMENT_BYTES, WorkspacePlan, WorkspaceSlot, plan_workspace_reuse,
+    CallLocalKey, WORKSPACE_ALIGNMENT_BYTES, WorkspacePlan, WorkspaceSlot, plan_workspace_reuse,
 };
 
-#[cfg(test)]
-pub(crate) mod test_util {
-    use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    pub(crate) struct TestTempDir {
-        pub(crate) path: PathBuf,
+/// Encodes a 32-byte digest as a lowercase 64-character hex string.
+pub(crate) fn encode_hex_32(digest: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &byte in digest {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
     }
+    out
+}
 
-    impl TestTempDir {
-        pub(crate) fn new(label: &str) -> Self {
-            let seq = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("makos-step-{label}-{}-{seq}", std::process::id()));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap();
-            Self { path }
-        }
-
-        pub(crate) fn join(&self, rel: impl AsRef<Path>) -> PathBuf {
-            self.path.join(rel)
-        }
-
-        pub(crate) fn write(&self, rel: &str, content: &str) -> PathBuf {
-            let full = self.path.join(rel);
-            if let Some(parent) = full.parent() {
-                fs::create_dir_all(parent).unwrap();
-            }
-            fs::write(&full, content).unwrap();
-            full
-        }
-    }
-
-    impl Drop for TestTempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
+/// Computes a lowercase 64-character hex SHA-256 digest of `bytes`.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    encode_hex_32(&digest)
 }

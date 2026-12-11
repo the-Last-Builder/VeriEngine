@@ -4,10 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use makos_contract::ModelPackage;
-use makos_step::{
-    BaselineTier, Candidate, ErrorCategory, ResolvedProfile, StepGraph, VerifiedStepGraph,
-    resolve_profile, splice_and_verify, verify,
-};
+use makos_opt::{BaselineTier, OpCandidate, ResolvedProfile, apply_patch, resolve_profile};
+use makos_step::{ErrorCategory, StepGraph, VerifiedStepGraph, verify};
 use makos_verify::{CorpusTier, FactLine, VerifyError, read_baseline_parquet};
 
 use crate::ModelTokenizer;
@@ -68,14 +66,14 @@ pub(super) fn resolve_command_graph(
     if let Some(cp) = candidate_path {
         let cand = load_candidate_file(cp)?;
         let spliced = if let Some(ref prof) = resolved_profile {
-            prof.splice_candidate(&cand)
+            prof.apply_patch(&cand.op, &cand.patch)
         } else {
-            splice_and_verify(base_verified.graph(), &cand)
+            apply_patch(base_verified.graph(), &cand.op, &cand.patch)
         }
         .map_err(|errs| {
             VerifyError::verify(
                 cp.display().to_string(),
-                "valid spliceable Candidate",
+                "valid spliceable OpCandidate",
                 format!("{} errors", errs.len()),
                 errs.to_string(),
             )
@@ -156,18 +154,18 @@ pub(super) fn load_verified_graph_file(path: &Path) -> Result<VerifiedStepGraph,
     })
 }
 
-pub(super) fn load_candidate_file(path: &Path) -> Result<Candidate, VerifyError> {
+pub(super) fn load_candidate_file(path: &Path) -> Result<OpCandidate, VerifyError> {
     let raw = read_text_file(
         path,
-        "readable Candidate JSON file",
-        "failed to read Candidate JSON file",
+        "readable OpCandidate JSON file",
+        "failed to read OpCandidate JSON file",
     )?;
     serde_json::from_str(&raw).map_err(|err| {
         VerifyError::verify(
             path.display().to_string(),
-            "valid Candidate JSON",
+            "valid OpCandidate JSON",
             err.to_string(),
-            "failed to deserialize Candidate JSON",
+            "failed to deserialize OpCandidate JSON",
         )
     })
 }

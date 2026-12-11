@@ -9,6 +9,7 @@ arrow-array.workspace = true
 arrow-schema.workspace = true
 fastrand.workspace = true
 makos-contract.workspace = true
+makos-opt.workspace = true
 makos-pool.workspace = true
 makos-step.workspace = true
 parquet.workspace = true

@@ -231,8 +231,19 @@ impl TextFrontend {
         Self::from_parts(tokenizer, cfg)
     }
 
+    /// Constructs a [`TextFrontend`] directly from a HuggingFace `tokenizer.json` payload and
+    /// template config without exposing `tokenizers::Tokenizer` across the public SDK boundary.
+    pub fn from_tokenizer_json(
+        tokenizer_json: &str,
+        config: ChatTemplateConfig,
+    ) -> Result<Self, ServeError> {
+        let tokenizer = Tokenizer::from_bytes(tokenizer_json.as_bytes())
+            .map_err(|err| ServeError::config(format!("failed to parse tokenizer JSON: {err}")))?;
+        Self::from_parts(tokenizer, config)
+    }
+
     /// Constructs a [`TextFrontend`] directly from an in-memory tokenizer and template config.
-    pub fn from_parts(
+    pub(crate) fn from_parts(
         tokenizer: Tokenizer,
         config: ChatTemplateConfig,
     ) -> Result<Self, ServeError> {
@@ -294,9 +305,9 @@ impl TextFrontend {
         self.default_sampling
     }
 
-    /// Returns a cloned handle to the underlying tokenizer.
-    pub fn tokenizer(&self) -> Arc<Tokenizer> {
-        Arc::clone(&self.tokenizer)
+    /// Looks up the numeric token ID for `token`, if present in the tokenizer vocabulary.
+    pub fn token_to_id(&self, token: &str) -> Option<u32> {
+        self.tokenizer.token_to_id(token)
     }
 
     /// Returns the set of recognized natural EOS token IDs.
@@ -346,7 +357,7 @@ impl TextFrontend {
     /// Renders a chat conversation, tokenizes it, and optionally computes exact
     /// [`History::Boundary`] offsets for completed prior assistant turns when
     /// `compute_turn_boundaries` is enabled (required only by engines carrying `PerSeq` state).
-    pub fn render_chat(
+    pub(crate) fn render_chat(
         &self,
         messages: &[ChatMessage],
         tools: Option<&[Tool]>,
@@ -755,7 +766,7 @@ pub struct IncrementalDetokenizer {
 
 impl IncrementalDetokenizer {
     /// Creates a new empty incremental detokenizer.
-    pub fn new(tokenizer: Arc<Tokenizer>, skip_special_tokens: bool) -> Self {
+    pub(crate) fn new(tokenizer: Arc<Tokenizer>, skip_special_tokens: bool) -> Self {
         Self {
             tokenizer,
             skip_special_tokens,

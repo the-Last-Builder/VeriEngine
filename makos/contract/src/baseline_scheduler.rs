@@ -9,10 +9,10 @@ use makos_pool::{Denied, PoolError};
 use makos_step::{Diagnostic, ErrorCategory};
 
 use crate::backend::{
-    BackendPoolStats, ExecutionBackend, PageTier, PrefixProbe, SchedulerFactory, StateLease,
-    StepItem,
+    BackendInfo, BackendPoolStats, ExecutionBackend, PageTier, PrefixProbe, SchedulerFactory,
+    StateLease, StepItem,
 };
-use crate::ledger::{LedgerError, RequestLedger};
+use crate::ledger::RequestLedger;
 use crate::scheduler::Scheduler;
 use crate::trace::AnonymizedRequestEvent;
 use crate::types::{
@@ -225,6 +225,8 @@ impl SchedulerFactory for BaselineSchedulerFactory {
 #[must_use]
 pub struct BaselineScheduler<B: ExecutionBackend> {
     backend: B,
+    /// Immutable backend metadata cached once at construction to avoid per-step deep clones.
+    info: BackendInfo,
     params: BaselineParams,
     intake: VecDeque<QueuedRequest>,
     waiting: VecDeque<WaitingEntry>,
@@ -232,6 +234,12 @@ pub struct BaselineScheduler<B: ExecutionBackend> {
     last_step_us: u64,
     metrics: SchedulerMetrics,
     last_reload_error: Option<Diagnostic>,
+}
+
+enum AllocOutcome<L> {
+    Allocated(L, usize),
+    ExceedsPool,
+    Busy { quarantined_slots: usize },
 }
 
 impl<B: ExecutionBackend> BaselineScheduler<B> {
@@ -245,8 +253,10 @@ impl<B: ExecutionBackend> BaselineScheduler<B> {
             Some(raw) => BaselineParams::from_toml_str(&raw, "baseline_scheduler.initial_params")?,
             None => params,
         };
+        let info = backend.info().clone();
         Ok(Self {
             backend,
+            info,
             params: active_params,
             intake: VecDeque::new(),
             waiting: VecDeque::new(),
@@ -301,11 +311,6 @@ impl<B: ExecutionBackend> BaselineScheduler<B> {
         self.metrics.cached_pages = stats.cached_pages;
     }
 
-    fn remove_waiting_by_id(&mut self, id: RequestId) -> Option<WaitingEntry> {
-        let pos = self.waiting.iter().position(|e| e.req.id == id)?;
-        self.waiting.remove(pos)
-    }
-
     fn should_hydrate_probe(&self, probe: &PrefixProbe) -> bool {
         if probe.hit_pages == 0 || probe.hit_tokens == 0 {
             return false;
@@ -346,14 +351,27 @@ impl<B: ExecutionBackend> BaselineScheduler<B> {
         req: &QueuedRequest,
         total_tokens: usize,
         cache_eligible: bool,
-    ) -> Result<(B::Lease, usize), PoolError> {
+    ) -> Result<AllocOutcome<B::Lease>, FatalEngineError> {
         const MAX_ATTEMPTS: usize = 3;
         let max_hydrate_tokens = req.prompt_tokens.len().saturating_sub(1);
         let can_probe = cache_eligible
             && req.prompt_tokens.len() >= self.params.min_prefix_cache_tokens
             && max_hydrate_tokens > 0;
-        let info = self.backend.info().clone();
-        let tpp = info.primary_tpp.unwrap_or(1).max(1);
+        let tpp = self.info.primary_tpp.unwrap_or(1).max(1);
+        let has_per_seq = self.info.has_per_seq;
+
+        let map_alloc_err = |err: PoolError| -> Result<AllocOutcome<B::Lease>, FatalEngineError> {
+            match err {
+                PoolError::Denied(Denied::ExceedsPool { .. }) => Ok(AllocOutcome::ExceedsPool),
+                PoolError::Denied(Denied::Busy {
+                    quarantined_slots, ..
+                }) => Ok(AllocOutcome::Busy { quarantined_slots }),
+                other => Err(FatalEngineError::new(
+                    ErrorCategory::CudaDriver,
+                    format!("state pool admission failed: {other}"),
+                )),
+            }
+        };
 
         for attempt in 0..MAX_ATTEMPTS {
             // Re-probe fresh on every attempt so we never reuse stale hit info after eviction.
@@ -372,18 +390,16 @@ impl<B: ExecutionBackend> BaselineScheduler<B> {
             };
 
             match res {
-                Ok(pair) => return Ok(pair),
-                Err(
-                    err @ PoolError::Denied(Denied::Busy {
-                        needed_pages,
-                        free_pages,
-                        needed_slots,
-                        free_slots,
-                        quarantined_slots,
-                    }),
-                ) if attempt + 1 < MAX_ATTEMPTS => {
+                Ok((lease, hydrated)) => return Ok(AllocOutcome::Allocated(lease, hydrated)),
+                Err(PoolError::Denied(Denied::Busy {
+                    needed_pages,
+                    free_pages,
+                    needed_slots,
+                    free_slots,
+                    quarantined_slots,
+                })) if attempt + 1 < MAX_ATTEMPTS => {
                     let stats = self.current_pool_stats();
-                    let cold_slots = if info.has_per_seq {
+                    let cold_slots = if has_per_seq {
                         stats
                             .total_slots
                             .saturating_sub(stats.free_slots)
@@ -397,7 +413,7 @@ impl<B: ExecutionBackend> BaselineScheduler<B> {
                         && quarantined_slots == 0
                         && stats.quarantined_slots == 0
                     {
-                        return Err(err);
+                        return Ok(AllocOutcome::Busy { quarantined_slots });
                     }
 
                     let deficit_pages = needed_pages.saturating_sub(free_pages);
@@ -423,26 +439,13 @@ impl<B: ExecutionBackend> BaselineScheduler<B> {
                         evict_slots = needed_slots;
                     }
 
-                    self.backend
-                        .poll_cache()
-                        .map_err(|e| PoolError::CacheBridge {
-                            detail: e.to_string(),
-                        })?;
+                    self.backend.poll_cache()?;
                     if evict_pages > 0 || evict_slots > 0 {
-                        let _ = self
-                            .backend
-                            .evict_cold(evict_pages, evict_slots)
-                            .map_err(|e| PoolError::CacheBridge {
-                                detail: e.to_string(),
-                            })?;
-                        self.backend
-                            .poll_cache()
-                            .map_err(|e| PoolError::CacheBridge {
-                                detail: e.to_string(),
-                            })?;
+                        let _ = self.backend.evict_cold(evict_pages, evict_slots)?;
+                        self.backend.poll_cache()?;
                     }
                 }
-                Err(err @ PoolError::Denied(Denied::Busy { .. }))
+                Err(PoolError::Denied(Denied::Busy { .. }))
                     if try_hydrate && self.active.is_empty() =>
                 {
                     // Last-resort cold allocation on an idle pool: evict any cold blocks (including
@@ -454,52 +457,47 @@ impl<B: ExecutionBackend> BaselineScheduler<B> {
                     } else {
                         total_tokens.div_ceil(tpp).saturating_sub(stats.free_pages)
                     };
-                    let cold_slots = if info.has_per_seq {
+                    let cold_slots = if has_per_seq {
                         1usize.saturating_sub(stats.free_slots)
                     } else {
                         0
                     };
-                    self.backend
-                        .poll_cache()
-                        .map_err(|e| PoolError::CacheBridge {
-                            detail: e.to_string(),
-                        })?;
+                    self.backend.poll_cache()?;
                     if cold_pages > 0 || cold_slots > 0 {
-                        let _ = self
-                            .backend
-                            .evict_cold(
-                                if cold_pages > 0 {
-                                    cold_pages.max(self.params.evict_batch_pages)
-                                } else {
-                                    0
-                                },
-                                cold_slots,
-                            )
-                            .map_err(|e| PoolError::CacheBridge {
-                                detail: e.to_string(),
-                            })?;
-                        self.backend
-                            .poll_cache()
-                            .map_err(|e| PoolError::CacheBridge {
-                                detail: e.to_string(),
-                            })?;
+                        let _ = self.backend.evict_cold(
+                            if cold_pages > 0 {
+                                cold_pages.max(self.params.evict_batch_pages)
+                            } else {
+                                0
+                            },
+                            cold_slots,
+                        )?;
+                        self.backend.poll_cache()?;
                     }
                     return match self.backend.lease_cold(total_tokens) {
-                        Ok(lease) => Ok((lease, 0)),
-                        Err(_) => Err(err),
+                        Ok(lease) => Ok(AllocOutcome::Allocated(lease, 0)),
+                        Err(cold_err) => map_alloc_err(cold_err),
                     };
                 }
-                Err(err) => return Err(err),
+                Err(err) => return map_alloc_err(err),
             }
         }
 
-        self.backend.lease_cold(total_tokens).map(|l| (l, 0))
+        match self.backend.lease_cold(total_tokens) {
+            Ok(lease) => Ok(AllocOutcome::Allocated(lease, 0)),
+            Err(err) => map_alloc_err(err),
+        }
     }
 
     fn admit_waiting(&mut self, ledger: &mut RequestLedger) -> Result<(), FatalEngineError> {
-        let info = self.backend.info().clone();
-        let effective_max_seqs = self.params.max_batch_seqs.min(info.max_batch_seqs).max(1);
-        let tpp = info.primary_tpp.unwrap_or(1).max(1);
+        let effective_max_seqs = self
+            .params
+            .max_batch_seqs
+            .min(self.info.max_batch_seqs)
+            .max(1);
+        let tpp = self.info.primary_tpp.unwrap_or(1).max(1);
+        let has_per_seq = self.info.has_per_seq;
+        let max_context_tokens = self.info.capabilities.max_context_tokens;
         let boost_age = self.params.max_waiting_steps_before_boost;
         let step = self.metrics.logical_step;
 
@@ -508,40 +506,44 @@ impl<B: ExecutionBackend> BaselineScheduler<B> {
             self.backend.poll_cache()?;
         }
 
+        if self.waiting.is_empty() {
+            return Ok(());
+        }
+
         // Prioritize aged waiting requests (>= boost_age) ahead of younger ones, preserving FIFO
-        // within each priority tier.
-        let mut candidate_order: Vec<(RequestId, u64, bool)> = self
+        // within each priority tier in O(W log W) rather than repeated linear queue removals.
+        let mut candidates: Vec<(bool, WaitingEntry)> = self
             .waiting
-            .iter()
+            .drain(..)
             .map(|e| {
                 let age = step.saturating_sub(e.enqueued_step);
                 let boosted = boost_age > 0 && age >= boost_age;
-                (e.req.id, e.enqueued_step, boosted)
+                (boosted, e)
             })
             .collect();
-        candidate_order.sort_by_key(|&(id, enq, boosted)| (!boosted, enq, id));
+        candidates.sort_by_key(|(boosted, e)| (!*boosted, e.enqueued_step, e.req.id));
 
         let mut active_per_tenant: BTreeMap<String, usize> = BTreeMap::new();
-        for seq in self.active.values() {
-            *active_per_tenant
-                .entry(seq.req.tenant_id.0.clone())
-                .or_insert(0) += 1;
+        if self.params.per_tenant_max_active > 0 {
+            for seq in self.active.values() {
+                *active_per_tenant
+                    .entry(seq.req.tenant_id.0.clone())
+                    .or_insert(0) += 1;
+            }
         }
 
-        for (req_id, _enq_step, boosted) in candidate_order {
-            let Some(entry) = self.remove_waiting_by_id(req_id) else {
-                continue;
-            };
+        let mut deferred_back: Vec<WaitingEntry> = Vec::new();
+        let mut iter = candidates.into_iter();
+        while let Some((boosted, entry)) = iter.next() {
+            let req_id = entry.req.id;
             if entry.req.abort.is_aborted() {
-                ledger.cancel(req_id).map_err(fatal_ledger)?;
+                ledger.cancel(req_id)?;
                 self.metrics.aborted_total = self.metrics.aborted_total.saturating_add(1);
                 continue;
             }
             if entry.req.max_tokens == 0 {
-                ledger.admit(req_id).map_err(fatal_ledger)?;
-                ledger
-                    .finish(req_id, FinishReason::Length)
-                    .map_err(fatal_ledger)?;
+                ledger.admit(req_id)?;
+                ledger.finish(req_id, FinishReason::Length)?;
                 self.metrics.finished_total = self.metrics.finished_total.saturating_add(1);
                 continue;
             }
@@ -557,27 +559,26 @@ impl<B: ExecutionBackend> BaselineScheduler<B> {
             } else {
                 total_tokens.div_ceil(tpp)
             };
-            let slots_needed = usize::from(info.has_per_seq);
+            let slots_needed = usize::from(has_per_seq);
 
-            if total_tokens > info.capabilities.max_context_tokens
+            if total_tokens > max_context_tokens
                 || (stats.total_pages > 0 && pages_needed > stats.total_pages)
-                || (info.has_per_seq && slots_needed > stats.total_slots)
+                || (has_per_seq && slots_needed > stats.total_slots)
             {
-                ledger
-                    .reject(
-                        req_id,
-                        RejectReason::ContextLength {
-                            requested_tokens: total_tokens,
-                            max_context_tokens: info.capabilities.max_context_tokens,
-                        },
-                    )
-                    .map_err(fatal_ledger)?;
+                ledger.reject(
+                    req_id,
+                    RejectReason::ContextLength {
+                        requested_tokens: total_tokens,
+                        max_context_tokens,
+                    },
+                )?;
                 self.metrics.rejected_total = self.metrics.rejected_total.saturating_add(1);
                 continue;
             }
 
             if self.active.len() >= effective_max_seqs {
-                self.waiting.push_front(entry);
+                self.waiting.push_back(entry);
+                self.waiting.extend(iter.map(|(_, e)| e));
                 break;
             }
 
@@ -587,14 +588,14 @@ impl<B: ExecutionBackend> BaselineScheduler<B> {
                     .copied()
                     .unwrap_or(0);
                 if t_active >= self.params.per_tenant_max_active {
-                    self.waiting.push_back(entry);
+                    deferred_back.push(entry);
                     continue;
                 }
             }
 
-            let cache_eligible = info.is_cache_eligible(&entry.req.tenant_id);
-            match self.allocate_for_request(&entry.req, total_tokens, cache_eligible) {
-                Ok((lease, hydrated_tokens)) => {
+            let cache_eligible = self.info.is_cache_eligible(&entry.req.tenant_id);
+            match self.allocate_for_request(&entry.req, total_tokens, cache_eligible)? {
+                AllocOutcome::Allocated(lease, hydrated_tokens) => {
                     if hydrated_tokens >= entry.req.prompt_tokens.len() {
                         let _ = self.backend.release_lease(lease, false);
                         return Err(FatalEngineError::new(
@@ -606,8 +607,8 @@ impl<B: ExecutionBackend> BaselineScheduler<B> {
                         ));
                     }
                     let per_seq_snapshot_targets = if cache_eligible
-                        && info.has_per_seq
-                        && let Some(primary_tpp) = info.primary_tpp
+                        && has_per_seq
+                        && let Some(primary_tpp) = self.info.primary_tpp
                     {
                         plan_per_seq_snapshot_targets(
                             &entry.req.history,
@@ -618,10 +619,12 @@ impl<B: ExecutionBackend> BaselineScheduler<B> {
                     } else {
                         BTreeSet::new()
                     };
-                    ledger.admit(req_id).map_err(fatal_ledger)?;
-                    *active_per_tenant
-                        .entry(entry.req.tenant_id.0.clone())
-                        .or_insert(0) += 1;
+                    ledger.admit(req_id)?;
+                    if self.params.per_tenant_max_active > 0 {
+                        *active_per_tenant
+                            .entry(entry.req.tenant_id.0.clone())
+                            .or_insert(0) += 1;
+                    }
                     self.active.insert(
                         req_id,
                         ActiveSeq {
@@ -637,54 +640,44 @@ impl<B: ExecutionBackend> BaselineScheduler<B> {
                         },
                     );
                 }
-                Err(PoolError::Denied(Denied::ExceedsPool { .. })) => {
-                    ledger
-                        .reject(
-                            req_id,
-                            RejectReason::ContextLength {
-                                requested_tokens: total_tokens,
-                                max_context_tokens: info.capabilities.max_context_tokens,
-                            },
-                        )
-                        .map_err(fatal_ledger)?;
+                AllocOutcome::ExceedsPool => {
+                    ledger.reject(
+                        req_id,
+                        RejectReason::ContextLength {
+                            requested_tokens: total_tokens,
+                            max_context_tokens,
+                        },
+                    )?;
                     self.metrics.rejected_total = self.metrics.rejected_total.saturating_add(1);
                 }
-                Err(PoolError::Denied(Denied::Busy {
-                    quarantined_slots, ..
-                })) => {
+                AllocOutcome::Busy { quarantined_slots } => {
                     let post_stats = self.current_pool_stats();
                     if self.active.is_empty()
                         && quarantined_slots == 0
                         && post_stats.quarantined_slots == 0
                     {
-                        ledger
-                            .reject(
-                                req_id,
-                                RejectReason::ContextLength {
-                                    requested_tokens: total_tokens,
-                                    max_context_tokens: info.capabilities.max_context_tokens,
-                                },
-                            )
-                            .map_err(fatal_ledger)?;
+                        ledger.reject(
+                            req_id,
+                            RejectReason::ContextLength {
+                                requested_tokens: total_tokens,
+                                max_context_tokens,
+                            },
+                        )?;
                         self.metrics.rejected_total = self.metrics.rejected_total.saturating_add(1);
                     } else {
-                        self.waiting.push_front(entry);
+                        self.waiting.push_back(entry);
+                        self.waiting.extend(iter.map(|(_, e)| e));
                         break;
                     }
                 }
-                Err(err) => {
-                    return Err(FatalEngineError::new(
-                        ErrorCategory::CudaDriver,
-                        format!("state pool admission failed: {err}"),
-                    ));
-                }
             }
         }
+        self.waiting.extend(deferred_back);
         Ok(())
     }
 
     fn plan_batch(&self) -> Vec<ScheduledPlan> {
-        let info = self.backend.info();
+        let info = &self.info;
         let effective_max_tokens = self
             .params
             .max_batch_tokens
@@ -787,7 +780,7 @@ impl<B: ExecutionBackend> Drop for BaselineScheduler<B> {
 
 impl<B: ExecutionBackend> Scheduler for BaselineScheduler<B> {
     fn capabilities(&self) -> Capabilities {
-        self.backend.info().capabilities.clone()
+        self.info.capabilities.clone()
     }
 
     fn submit(&mut self, req: QueuedRequest) {
@@ -813,7 +806,7 @@ impl<B: ExecutionBackend> Scheduler for BaselineScheduler<B> {
         for id in aborted_active {
             if let Some(seq) = self.active.remove(&id) {
                 self.backend.release_lease(seq.lease, false)?;
-                ledger.cancel(id).map_err(fatal_ledger)?;
+                ledger.cancel(id)?;
                 self.metrics.aborted_total = self.metrics.aborted_total.saturating_add(1);
             }
         }
@@ -823,7 +816,7 @@ impl<B: ExecutionBackend> Scheduler for BaselineScheduler<B> {
         for _ in 0..waiting_len {
             if let Some(entry) = self.waiting.pop_front() {
                 if entry.req.abort.is_aborted() {
-                    ledger.cancel(entry.req.id).map_err(fatal_ledger)?;
+                    ledger.cancel(entry.req.id)?;
                     self.metrics.aborted_total = self.metrics.aborted_total.saturating_add(1);
                 } else {
                     self.waiting.push_back(entry);
@@ -832,23 +825,20 @@ impl<B: ExecutionBackend> Scheduler for BaselineScheduler<B> {
         }
 
         // 3. Drain intake, validate capabilities and queue bounds, and optionally log arrivals.
-        let caps = self.backend.info().capabilities.clone();
         let max_q = self.params.max_queue_depth.max(1);
         while let Some(req) = self.intake.pop_front() {
             if req.abort.is_aborted() {
-                ledger.cancel(req.id).map_err(fatal_ledger)?;
+                ledger.cancel(req.id)?;
                 self.metrics.aborted_total = self.metrics.aborted_total.saturating_add(1);
                 continue;
             }
-            if let Err(reason) = caps.validate_request(&req) {
-                ledger.reject(req.id, reason).map_err(fatal_ledger)?;
+            if let Err(reason) = self.info.capabilities.validate_request(&req) {
+                ledger.reject(req.id, reason)?;
                 self.metrics.rejected_total = self.metrics.rejected_total.saturating_add(1);
                 continue;
             }
             if self.waiting.len() >= max_q {
-                ledger
-                    .reject(req.id, RejectReason::QueueFull)
-                    .map_err(fatal_ledger)?;
+                ledger.reject(req.id, RejectReason::QueueFull)?;
                 self.metrics.rejected_total = self.metrics.rejected_total.saturating_add(1);
                 continue;
             }
@@ -931,9 +921,8 @@ impl<B: ExecutionBackend> Scheduler for BaselineScheduler<B> {
 
         // 6. Advance leases, seal newly completed full pages, emit sampled tokens, and collect
         //    PerSeq checkpoint targets and finished sequences.
-        let has_per_seq = self.backend.info().has_per_seq;
-        let primary_tpp = self.backend.info().primary_tpp.unwrap_or(0);
-        let eos_ids = self.backend.info().eos_token_ids.clone();
+        let has_per_seq = self.info.has_per_seq;
+        let primary_tpp = self.info.primary_tpp.unwrap_or(0);
         let min_prefix = self.params.min_prefix_cache_tokens;
         let mut per_seq_ckpt_ids = Vec::new();
         let mut finished_ids = Vec::new();
@@ -989,19 +978,15 @@ impl<B: ExecutionBackend> Scheduler for BaselineScheduler<B> {
                     ),
                 ));
             };
-            ledger.emit_token(p.id, tok_out).map_err(fatal_ledger)?;
+            ledger.emit_token(p.id, tok_out)?;
             seq.generated = seq.generated.saturating_add(1);
 
-            if eos_ids.contains(&tok_out.token_id) {
-                ledger
-                    .finish(p.id, FinishReason::Stop)
-                    .map_err(fatal_ledger)?;
+            if self.info.eos_token_ids.contains(&tok_out.token_id) {
+                ledger.finish(p.id, FinishReason::Stop)?;
                 self.metrics.finished_total = self.metrics.finished_total.saturating_add(1);
                 finished_ids.push(p.id);
             } else if seq.generated >= seq.req.max_tokens {
-                ledger
-                    .finish(p.id, FinishReason::Length)
-                    .map_err(fatal_ledger)?;
+                ledger.finish(p.id, FinishReason::Length)?;
                 self.metrics.finished_total = self.metrics.finished_total.saturating_add(1);
                 finished_ids.push(p.id);
             } else {
@@ -1036,16 +1021,30 @@ impl<B: ExecutionBackend> Scheduler for BaselineScheduler<B> {
                     self.backend.poll_cache()?;
                     let _ = self.backend.evict_cold(evict_p, evict_s)?;
                     self.backend.poll_cache()?;
-                    if let Some(seq_retry) = self.active.get_mut(&id)
-                        && let Ok(ckpt) = self
+                    if let Some(seq_retry) = self.active.get_mut(&id) {
+                        match self
                             .backend
                             .checkpoint_lease(&mut seq_retry.lease, target_len)
-                    {
-                        drop(ckpt);
+                        {
+                            Ok(ckpt) => drop(ckpt),
+                            Err(PoolError::Denied(_)) => {}
+                            Err(err) => {
+                                return Err(FatalEngineError::new(
+                                    ErrorCategory::CudaDriver,
+                                    format!("PerSeq checkpoint retry failed for {id}: {err}"),
+                                ));
+                            }
+                        }
                     }
                 }
-                Err(_) => {
-                    // Optional cache checkpoint failure never interrupts active generation.
+                Err(PoolError::Denied(_)) => {
+                    // Best-effort cache checkpoint capacity denial never interrupts generation.
+                }
+                Err(err) => {
+                    return Err(FatalEngineError::new(
+                        ErrorCategory::CudaDriver,
+                        format!("PerSeq checkpoint failed for {id}: {err}"),
+                    ));
                 }
             }
         }
@@ -1071,10 +1070,6 @@ impl<B: ExecutionBackend> Scheduler for BaselineScheduler<B> {
             && self.active.is_empty()
             && self.current_pool_stats().quarantined_slots > 0
     }
-}
-
-fn fatal_ledger(err: LedgerError) -> FatalEngineError {
-    FatalEngineError::new(ErrorCategory::CallerApi, err.to_string())
 }
 
 #[cfg(test)]
@@ -1182,6 +1177,7 @@ mod tests {
         quarantined_slots_polls_remaining: usize,
         fail_hydrate_and_fill_cache: bool,
         hydrate_calls: usize,
+        info_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl MockBackend {
@@ -1222,6 +1218,7 @@ mod tests {
                 quarantined_slots_polls_remaining: 0,
                 fail_hydrate_and_fill_cache: false,
                 hydrate_calls: 0,
+                info_calls: std::sync::atomic::AtomicUsize::new(0),
             }
         }
 
@@ -1236,6 +1233,8 @@ mod tests {
         type Checkpoint = MockCheckpoint;
 
         fn info(&self) -> &BackendInfo {
+            self.info_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             &self.info
         }
 
@@ -2000,5 +1999,66 @@ evict_batch_pages = 8
             "must checkpoint generated full page 16: {:?}",
             gen_driver.scheduler().backend().checkpoint_lens
         );
+    }
+
+    #[test]
+    fn steady_state_decode_caches_backend_info_and_scales_waiting_queue() {
+        let backend = MockBackend::new(64, 8, 8);
+        let sched = BaselineScheduler::new(backend, BaselineParams::default()).unwrap();
+        assert_eq!(
+            sched
+                .backend()
+                .info_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "BaselineScheduler::new should snapshot BackendInfo exactly once"
+        );
+        let mut driver = SchedulerDriver::new(sched);
+        for id in 1..=4 {
+            driver
+                .submit(make_req(id, "t1", 8, 32, History::Flat))
+                .unwrap();
+        }
+        for _ in 0..40 {
+            if driver.live_requests() == 0 {
+                break;
+            }
+            let _ = driver.step().unwrap();
+        }
+        assert_eq!(driver.live_requests(), 0);
+        assert_eq!(
+            driver
+                .scheduler()
+                .backend()
+                .info_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "steady-state scheduler steps must use cached BackendInfo without re-querying backend.info()"
+        );
+
+        // Large waiting-queue admission regression (O(W log W) sort-once admission).
+        let big_backend = MockBackend::new(64, 8, 8);
+        let big_sched = BaselineScheduler::new(big_backend, BaselineParams::default()).unwrap();
+        let mut big_driver = SchedulerDriver::new(big_sched);
+        for id in 1..=256 {
+            let tenant = if id % 2 == 0 { "t_even" } else { "t_odd" };
+            big_driver
+                .submit(make_req(id, tenant, 8, 2, History::Flat))
+                .unwrap();
+        }
+        let mut completed = 0usize;
+        for _ in 0..200 {
+            if big_driver.live_requests() == 0 {
+                break;
+            }
+            let out = big_driver.step().unwrap();
+            completed += out
+                .updates
+                .iter()
+                .filter(|u| matches!(u.terminal, Some(TerminalState::Finished(_))))
+                .count();
+        }
+        assert_eq!(completed, 256);
+        assert_eq!(big_driver.live_requests(), 0);
     }
 }

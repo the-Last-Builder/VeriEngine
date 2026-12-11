@@ -10,7 +10,7 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use makos_step::{BufferKind, CallArg, DType, LaunchTarget, ParamAccess, ScalarExpr, StepGraph};
+use makos_step::{Access, BufferKind, CallArg, DType, DimExpr, LaunchAction, StepGraph};
 use serde::{Deserialize, Serialize};
 
 use crate::error::VerifyError;
@@ -394,14 +394,40 @@ pub fn run_span_diff(
     }
 
     let isolated_replay_confirmed = isolated_resources.iter().any(|m| m.exceeds_tolerance);
-    let a_ops: Vec<String> = graph_a.graph().programs[&config.program].calls[a_start..a_end]
-        .iter()
-        .map(|c| c.op.clone())
-        .collect();
-    let b_ops: Vec<String> = graph_b.graph().programs[&config.program].calls[b_start..b_end]
-        .iter()
-        .map(|c| c.op.clone())
-        .collect();
+    let a_ops: Vec<String> = graph_a
+        .graph()
+        .program_id(&config.program)
+        .and_then(|id| graph_a.graph().program(id))
+        .map(|p| {
+            p.calls[a_start..a_end]
+                .iter()
+                .map(|c| {
+                    graph_a
+                        .graph()
+                        .op(c.op)
+                        .map_or("<missing>", |o| o.name.as_str())
+                        .to_owned()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let b_ops: Vec<String> = graph_b
+        .graph()
+        .program_id(&config.program)
+        .and_then(|id| graph_b.graph().program(id))
+        .map(|p| {
+            p.calls[b_start..b_end]
+                .iter()
+                .map(|c| {
+                    graph_b
+                        .graph()
+                        .op(c.op)
+                        .map_or("<missing>", |o| o.name.as_str())
+                        .to_owned()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let b_entries = collect_launch_targets(graph_b.graph(), &config.program, b_start..b_end);
 
     let report = SpanDiffReport {
@@ -485,8 +511,8 @@ fn evaluate_b_prefix(
 
 fn resource_exists_in_graph(graph: &StepGraph, res: &ResourceId) -> bool {
     match res {
-        ResourceId::Buffer(name) => graph.buffers.contains_key(name),
-        ResourceId::State(name) => graph.states.contains_key(name),
+        ResourceId::Buffer(name) => graph.buf_id(name).is_some(),
+        ResourceId::State(name) => graph.state_id(name).is_some(),
     }
 }
 
@@ -494,8 +520,11 @@ fn is_externally_observable(graph: &StepGraph, res: &ResourceId) -> bool {
     match res {
         ResourceId::State(_) => true,
         ResourceId::Buffer(name) => matches!(
-            graph.buffers.get(name).map(|b| &b.kind),
-            Some(BufferKind::Output { .. } | BufferKind::InOut | BufferKind::Carry)
+            graph
+                .buf_id(name)
+                .and_then(|id| graph.buf(id))
+                .map(|b| &b.kind),
+            Some(BufferKind::Io(Access::Out | Access::InOut) | BufferKind::Carry)
         ),
     }
 }
@@ -503,20 +532,23 @@ fn is_externally_observable(graph: &StepGraph, res: &ResourceId) -> bool {
 /// Computes resources live-out at `bound` via kill-aware forward scan over `calls[bound..]`.
 ///
 /// A resource is live-out if any call in `bound..` reads it before a guaranteed full-buffer
-/// overwrite (`ParamAccess::Out` at `byte_offset == Const(0)` on an unconditional `Workspace`).
+/// overwrite (`Access::Out` at `byte_offset == Const(0)` on an unconditional `Workspace`).
 fn compute_live_out_resources(
     graph: &StepGraph,
     program: &str,
     bound: usize,
 ) -> Result<BTreeSet<ResourceId>, VerifyError> {
-    let prog = graph.programs.get(program).ok_or_else(|| {
-        VerifyError::verify(
-            format!("programs.{program}"),
-            "declared program in StepGraph",
-            program,
-            "program not found in StepGraph",
-        )
-    })?;
+    let prog = graph
+        .program_id(program)
+        .and_then(|id| graph.program(id))
+        .ok_or_else(|| {
+            VerifyError::verify(
+                format!("programs.{program}"),
+                "declared program in StepGraph",
+                program,
+                "program not found in StepGraph",
+            )
+        })?;
     if bound > prog.calls.len() {
         return Err(VerifyError::caller_api(
             format!("programs.{program}.bound"),
@@ -531,15 +563,13 @@ fn compute_live_out_resources(
     // still be live for subsequent reads.
     let mut sub_sliced_workspaces: BTreeSet<String> = BTreeSet::new();
     for call in &prog.calls {
-        for arg in call.args.values() {
-            if let CallArg::Buffer { name, byte_offset } = arg
-                && !matches!(byte_offset, ScalarExpr::Const(0))
-                && matches!(
-                    graph.buffers.get(name).map(|b| &b.kind),
-                    Some(BufferKind::Workspace)
-                )
+        for arg in &call.args {
+            if let CallArg::Buffer { buf, byte_offset } = arg
+                && !matches!(byte_offset, DimExpr::Const(0))
+                && let Some(bdecl) = graph.buf(*buf)
+                && matches!(bdecl.kind, BufferKind::Workspace)
             {
-                sub_sliced_workspaces.insert(name.clone());
+                sub_sliced_workspaces.insert(bdecl.name.clone());
             }
         }
     }
@@ -548,66 +578,61 @@ fn compute_live_out_resources(
     let mut live: BTreeSet<ResourceId> = BTreeSet::new();
 
     for call in &prog.calls[bound..] {
-        let Some(op_decl) = graph.ops.get(&call.op) else {
+        let Some(op_decl) = graph.op(call.op) else {
             continue;
         };
         let mut call_reads: BTreeSet<ResourceId> = BTreeSet::new();
-        for param in &op_decl.params {
+        for (param, arg) in op_decl.params.iter().zip(&call.args) {
             if !param.access.is_read() {
                 continue;
             }
-            match call.args.get(&param.name) {
-                Some(CallArg::Buffer { name, .. }) => {
-                    let Some(buf_decl) = graph.buffers.get(name) else {
+            match arg {
+                CallArg::Buffer { buf, .. } => {
+                    let Some(buf_decl) = graph.buf(*buf) else {
                         continue;
                     };
                     if matches!(
                         buf_decl.kind,
-                        BufferKind::Weight { .. }
-                            | BufferKind::Source { .. }
-                            | BufferKind::Peer { .. }
+                        BufferKind::Weight { .. } | BufferKind::Staging | BufferKind::Peer { .. }
                     ) {
                         continue;
                     }
-                    let id = ResourceId::Buffer(name.clone());
+                    let id = ResourceId::Buffer(buf_decl.name.clone());
                     if !killed.contains(&id) {
                         live.insert(id.clone());
                     }
                     call_reads.insert(id);
                 }
-                Some(CallArg::State { name, .. }) => {
-                    let id = ResourceId::State(name.clone());
+                CallArg::State { state, .. } => {
+                    let Some(st_decl) = graph.state(*state) else {
+                        continue;
+                    };
+                    let id = ResourceId::State(st_decl.name.clone());
                     if !killed.contains(&id) {
                         live.insert(id.clone());
                     }
                     call_reads.insert(id);
                 }
-                _ => {}
+                CallArg::Dim(_) | CallArg::Const(_) => {}
             }
         }
 
-        let unconditional_op = !op_decl.implementation.launches.is_empty()
-            && op_decl
-                .implementation
-                .launches
-                .iter()
-                .all(|l| l.when.is_none());
+        let unconditional_op =
+            !op_decl.launches.is_empty() && op_decl.launches.iter().all(|l| l.when.is_none());
         if !unconditional_op {
             continue;
         }
-        for param in &op_decl.params {
-            if param.access != ParamAccess::Out {
+        for (param, arg) in op_decl.params.iter().zip(&call.args) {
+            if param.access != Access::Out {
                 continue;
             }
-            if let Some(CallArg::Buffer { name, byte_offset }) = call.args.get(&param.name)
-                && matches!(byte_offset, ScalarExpr::Const(0))
-                && !sub_sliced_workspaces.contains(name)
-                && matches!(
-                    graph.buffers.get(name).map(|b| &b.kind),
-                    Some(BufferKind::Workspace)
-                )
+            if let CallArg::Buffer { buf, byte_offset } = arg
+                && matches!(byte_offset, DimExpr::Const(0))
+                && let Some(bdecl) = graph.buf(*buf)
+                && !sub_sliced_workspaces.contains(&bdecl.name)
+                && matches!(bdecl.kind, BufferKind::Workspace)
             {
-                let id = ResourceId::Buffer(name.clone());
+                let id = ResourceId::Buffer(bdecl.name.clone());
                 if !call_reads.contains(&id) {
                     killed.insert(id);
                 }
@@ -653,22 +678,39 @@ fn resource_dtype(
     state_dtypes: &BTreeMap<String, DType>,
 ) -> Option<DType> {
     match res {
-        ResourceId::Buffer(name) => graph.buffers.get(name).map(|b| b.dtype),
+        ResourceId::Buffer(name) => graph
+            .buf_id(name)
+            .and_then(|id| graph.buf(id))
+            .map(|b| b.dtype),
         ResourceId::State(name) => state_dtypes.get(name).copied(),
     }
 }
 
 fn collect_launch_targets(graph: &StepGraph, program: &str, range: Range<usize>) -> Vec<String> {
     let mut out = Vec::new();
-    let Some(prog) = graph.programs.get(program) else {
+    let Some(prog) = graph.program_id(program).and_then(|id| graph.program(id)) else {
         return out;
     };
     for call in &prog.calls[range] {
-        if let Some(op) = graph.ops.get(&call.op) {
-            for launch in &op.implementation.launches {
-                let label = match &launch.target {
-                    LaunchTarget::Kernel { module, entry } => format!("{module}::{entry}"),
-                    LaunchTarget::Extern(ext) => format!("extern:{ext:?}"),
+        if let Some(op) = graph.op(call.op) {
+            for launch in &op.launches {
+                let label = match &launch.action {
+                    LaunchAction::Kernel { module, entry, .. } => {
+                        let mname = graph
+                            .module(*module)
+                            .map_or("<missing>", |m| m.name.as_str());
+                        format!("{mname}::{entry}")
+                    }
+                    LaunchAction::Gemm {
+                        trans_a,
+                        trans_b,
+                        accumulate,
+                        ..
+                    } => format!("gemm(ta={trans_a},tb={trans_b},acc={accumulate})"),
+                    LaunchAction::Collective { op, group, .. } => {
+                        let gname = graph.group(*group).map_or("<missing>", |g| g.name.as_str());
+                        format!("collective:{op:?}({gname})")
+                    }
                 };
                 if !out.contains(&label) {
                     out.push(label);

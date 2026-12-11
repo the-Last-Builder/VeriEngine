@@ -7,7 +7,9 @@ description = "Model-agnostic online GPU execution runtime and continuous-batchi
 [dependencies]
 makos-contract.workspace = true
 makos-cuda.workspace = true
+makos-opt.workspace = true
 makos-pool.workspace = true
 makos-step.workspace = true
+makos-weights.workspace = true
 serde.workspace = true
 serde_json.workspace = true

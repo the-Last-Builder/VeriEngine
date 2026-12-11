@@ -339,10 +339,8 @@ fn greedy_ignores_seed_context_overflow_rejected_and_stalled_abort_wakes_and_fat
         }
         fn step(&mut self, ledger: &mut RequestLedger) -> Result<(), FatalEngineError> {
             if let Some(req) = self.q.pop() {
-                ledger.admit(req.id).map_err(ledger_fatal)?;
-                ledger
-                    .finish(req.id, FinishReason::Stop)
-                    .map_err(ledger_fatal)?;
+                ledger.admit(req.id)?;
+                ledger.finish(req.id, FinishReason::Stop)?;
             }
             self.entered.wait();
             self.release.wait();
@@ -437,7 +435,7 @@ fn submit_handle_is_send_sync_concurrent_and_shutdown_unblocks_silent_active_sch
         }
         fn step(&mut self, ledger: &mut RequestLedger) -> Result<(), FatalEngineError> {
             while let Some(req) = self.intake.pop() {
-                ledger.admit(req.id).map_err(ledger_fatal)?;
+                ledger.admit(req.id)?;
                 self.active += 1;
             }
             if !self.signaled {

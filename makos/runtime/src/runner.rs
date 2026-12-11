@@ -4,18 +4,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use makos_contract::{
-    GraphRoleBindings, SamplingParams, StepBatch, StepDispatch, StepInputs, log_softmax_top_k,
-    sample_from_logits_with_params,
+    GraphRoleBindings, OutputRole, SamplingParams, ServingBindings, StepBatch, StepDispatch,
+    StepInputs, log_softmax_top_k, sample_from_logits_with_params,
 };
 use makos_cuda::{
-    BufferHandle, CudaContext, Engine, EngineConfig, ProgramHandle, RankAssignment,
-    ResidentCacheConfig, SafetensorsDir, StatePoolCapacity, VarHandle,
+    BufferHandle, CacheSession, CacheSessionConfig, CudaContext, Engine, EngineConfig,
+    ProgramHandle, RankAssignment, StatePoolCapacity, VarHandle,
 };
 use makos_pool::{Lease, NULL_SLOT_ID, Pool, VeriCache};
 use makos_step::{
-    BufferKind, CallArg, DType, Diagnostic, OutputRole, ProgramKind, ScalarExpr, StepGraph,
+    Access, BufferDecl, BufferKind, CallArg, DType, Diagnostic, ProgramKind, StepGraph,
     VerifiedStepGraph, bf16_to_f32, f16_to_f32, sha256_hex, verify,
 };
+use makos_weights::SafetensorsDir;
 
 use crate::ModelRuntimeBundle;
 use crate::state_layout::StateRuntimeLayout;
@@ -47,17 +48,23 @@ impl ShapeBucketingConfig {
     }
 }
 
+struct SampledTokensBinding {
+    buf_name: String,
+    handle: BufferHandle,
+    decl: BufferDecl,
+    programs: BTreeSet<String>,
+}
+
 struct HotPathCache {
     graph_gen: u64,
     logits_handle: BufferHandle,
-    logits_size_expr: ScalarExpr,
-    sampled_tokens_buf_name: Option<String>,
-    sampled_tokens_handle: Option<BufferHandle>,
-    sampled_tokens_size_expr: Option<ScalarExpr>,
-    sampled_tokens_programs: BTreeSet<String>,
+    logits_decl: BufferDecl,
+    sampled_tokens: Option<SampledTokensBinding>,
     program_handles: BTreeMap<String, ProgramHandle>,
     input_handles: BTreeMap<String, BufferHandle>,
     var_handles: BTreeMap<String, VarHandle>,
+    var_names: Vec<String>,
+    var_vals_buf: Vec<u64>,
     staged_inputs: StepInputs,
     staged_vars: Vec<(VarHandle, u64)>,
     last_program_name: String,
@@ -66,52 +73,78 @@ struct HotPathCache {
     sampled_tokens_raw: Vec<u8>,
 }
 
+fn eval_buffer_bytes(
+    decl: &BufferDecl,
+    var_names: &[String],
+    vars: &BTreeMap<String, u64>,
+    scratch_vals: &mut Vec<u64>,
+) -> Result<usize, Diagnostic> {
+    scratch_vals.clear();
+    scratch_vals.reserve(var_names.len());
+    for name in var_names {
+        let val = vars.get(name).copied().unwrap_or(0);
+        scratch_vals.push(val);
+    }
+    let bytes = decl.eval_bytes(scratch_vals).map_err(|err| {
+        Diagnostic::verify(
+            format!("buffers.{}.shape", decl.name),
+            "evaluatable active byte count",
+            err.to_string(),
+            err.to_string(),
+        )
+    })?;
+    Ok(bytes as usize)
+}
+
 fn discover_sampled_tokens_binding(
     graph: &StepGraph,
-) -> Option<(String, ScalarExpr, BTreeSet<String>)> {
-    let (buf_name, decl) = graph.buffers.iter().find(|(_, decl)| {
-        matches!(
-            decl.kind,
-            BufferKind::Output {
-                role: Some(OutputRole::SampledTokens)
-            }
-        ) && matches!(decl.dtype, DType::U32 | DType::I32)
-    })?;
+    serving: &ServingBindings,
+) -> Option<(String, BufferDecl, BTreeSet<String>)> {
+    let buf_name = serving.outputs.get(&OutputRole::SampledTokens)?;
+    let buf_id = graph.buf_id(buf_name)?;
+    let decl = graph.buf(buf_id)?;
+    if !matches!(decl.kind, BufferKind::Io(Access::Out | Access::InOut))
+        || !matches!(decl.dtype, DType::U32 | DType::I32)
+    {
+        return None;
+    }
 
     let mut writers = BTreeSet::new();
-    for (prog_name, prog) in &graph.programs {
+    for prog in &graph.programs {
         if !matches!(prog.kind, ProgramKind::Step { .. }) {
             continue;
         }
         let writes_buf = prog.calls.iter().any(|call| {
-            let Some(op_decl) = graph.ops.get(&call.op) else {
+            let Some(op_decl) = graph.op(call.op) else {
                 return false;
             };
-            op_decl.params.iter().any(|param| {
+            op_decl.params.iter().zip(&call.args).any(|(param, arg)| {
                 param.access.is_write()
-                    && matches!(
-                        call.args.get(&param.name),
-                        Some(CallArg::Buffer { name, .. }) if name == buf_name
-                    )
+                    && matches!(arg, CallArg::Buffer { buf, .. } if *buf == buf_id)
             })
         });
         if writes_buf {
-            writers.insert(prog_name.clone());
+            writers.insert(prog.name.clone());
         }
     }
 
     if writers.is_empty() {
         return None;
     }
-    Some((buf_name.clone(), decl.size_bytes.clone(), writers))
+    Some((buf_name.clone(), decl.clone(), writers))
 }
 
 impl HotPathCache {
-    fn build(engine: &Engine, logits_buf_name: &str) -> Result<Self, Diagnostic> {
+    fn build(
+        engine: &Engine,
+        serving: &ServingBindings,
+        logits_buf_name: &str,
+    ) -> Result<Self, Diagnostic> {
         let graph = engine.active_graph();
-        let logits_size_expr = graph
-            .buffers
-            .get(logits_buf_name)
+        let logits_decl = graph
+            .buf_id(logits_buf_name)
+            .and_then(|id| graph.buf(id))
+            .cloned()
             .ok_or_else(|| {
                 Diagnostic::verify(
                     format!("buffers.{logits_buf_name}"),
@@ -119,56 +152,53 @@ impl HotPathCache {
                     "missing",
                     "logits buffer absent from active graph",
                 )
-            })?
-            .size_bytes
-            .clone();
+            })?;
         let logits_handle = engine.buffer_handle(logits_buf_name)?;
 
-        let (
-            sampled_tokens_buf_name,
-            sampled_tokens_handle,
-            sampled_tokens_size_expr,
-            sampled_tokens_programs,
-        ) = match discover_sampled_tokens_binding(graph) {
-            Some((buf_name, expr, writers)) => (
-                Some(buf_name.clone()),
-                Some(engine.buffer_handle(&buf_name)?),
-                Some(expr),
-                writers,
-            ),
-            None => (None, None, None, BTreeSet::new()),
+        let sampled_tokens = match discover_sampled_tokens_binding(graph, serving) {
+            Some((buf_name, decl, programs)) => {
+                let handle = engine.buffer_handle(&buf_name)?;
+                Some(SampledTokensBinding {
+                    buf_name,
+                    handle,
+                    decl,
+                    programs,
+                })
+            }
+            None => None,
         };
 
         let mut program_handles = BTreeMap::new();
-        for (name, prog) in &graph.programs {
+        for prog in &graph.programs {
             if matches!(prog.kind, ProgramKind::Step { .. }) {
-                program_handles.insert(name.clone(), engine.program_handle(name)?);
+                program_handles.insert(prog.name.clone(), engine.program_handle(&prog.name)?);
             }
         }
 
         let mut input_handles = BTreeMap::new();
-        for (name, decl) in &graph.buffers {
-            if matches!(decl.kind, BufferKind::Input { .. } | BufferKind::InOut) {
-                input_handles.insert(name.clone(), engine.buffer_handle(name)?);
+        for decl in &graph.buffers {
+            if matches!(decl.kind, BufferKind::Io(Access::In | Access::InOut)) {
+                input_handles.insert(decl.name.clone(), engine.buffer_handle(&decl.name)?);
             }
         }
 
         let mut var_handles = BTreeMap::new();
-        for name in graph.vars.keys() {
-            var_handles.insert(name.clone(), engine.var_handle(name)?);
+        let mut var_names = Vec::with_capacity(graph.vars.len());
+        for var in &graph.vars {
+            var_handles.insert(var.name.clone(), engine.var_handle(&var.name)?);
+            var_names.push(var.name.clone());
         }
 
         Ok(Self {
             graph_gen: engine.active_graph_generation(),
             logits_handle,
-            logits_size_expr,
-            sampled_tokens_buf_name,
-            sampled_tokens_handle,
-            sampled_tokens_size_expr,
-            sampled_tokens_programs,
+            logits_decl,
+            sampled_tokens,
             program_handles,
             input_handles,
             var_handles,
+            var_vals_buf: Vec::with_capacity(var_names.len()),
+            var_names,
             staged_inputs: StepInputs::default(),
             staged_vars: Vec::with_capacity(graph.vars.len()),
             last_program_name: String::new(),
@@ -187,6 +217,7 @@ pub struct GpuModelRunner<'a> {
     pub(crate) engine: Engine,
     pub(crate) pool: Pool,
     pub(crate) state_layout: StateRuntimeLayout,
+    serving: ServingBindings,
     logits_buf_name: String,
     logits_dtype: DType,
     manifest_sha256: String,
@@ -227,8 +258,11 @@ impl<'a> GpuModelRunner<'a> {
         };
 
         let caps = bundle.package.capabilities();
-        let projected = GraphRoleBindings::from_verified(
+        let serving = bundle.package.serving_bindings();
+        let weight_bindings = bundle.package.weight_bindings();
+        let projected = GraphRoleBindings::project(
             &verified,
+            &serving,
             caps.max_context_tokens,
             caps.tool_parser_hint.clone(),
         )
@@ -255,8 +289,8 @@ impl<'a> GpuModelRunner<'a> {
             })?;
         let logits_dtype = verified
             .graph()
-            .buffers
-            .get(&logits_buf_name)
+            .buf_id(&logits_buf_name)
+            .and_then(|id| verified.graph().buf(id))
             .map(|b| b.dtype)
             .ok_or_else(|| {
                 Diagnostic::verify(
@@ -298,16 +332,18 @@ impl<'a> GpuModelRunner<'a> {
                 ranks: RankAssignment::single_gpu(),
                 eager_mode,
                 disable_workspace_reuse: false,
+                weight_bindings,
             },
         )?;
 
-        let hot = HotPathCache::build(&engine, &logits_buf_name)?;
+        let hot = HotPathCache::build(&engine, &serving, &logits_buf_name)?;
 
         Ok(Self {
             bundle,
             engine,
             pool,
             state_layout,
+            serving,
             logits_buf_name,
             logits_dtype,
             manifest_sha256,
@@ -357,7 +393,7 @@ impl<'a> GpuModelRunner<'a> {
     /// greedy token readback instead of full logits D2H copies on those programs.
     #[must_use]
     pub fn supports_in_graph_sampled_tokens(&self) -> bool {
-        !self.hot.sampled_tokens_programs.is_empty()
+        self.hot.sampled_tokens.is_some()
     }
 
     /// Runs a single prompt through chunked prompt ingestion + autoregressive generation
@@ -379,77 +415,75 @@ impl<'a> GpuModelRunner<'a> {
         let max_len = prompt.len().saturating_add(max_output_tokens);
         self.check_context_fit(max_len)?;
 
-        let resident = self.engine.resident_arc();
-        resident.with_cache_session(ResidentCacheConfig::ephemeral(), |session| {
-            let (mut lease, plan) = self
-                .pool
-                .lease(session.cache_mut(), max_len)
-                .map_err(map_pool_err)?;
-            self.engine.apply_copy_plan_async(&plan)?;
+        let mut session = CacheSession::open(
+            self.engine.state_pools_arc(),
+            CacheSessionConfig::ephemeral(),
+        )?;
+        let (mut lease, plan) = self
+            .pool
+            .lease(session.cache_mut(), max_len)
+            .map_err(map_pool_err)?;
+        self.engine.apply_copy_plan_async(&plan)?;
 
-            let first_logits = self.ingest_prompt_chunks(&mut lease, prompt, 0)?;
-            let top5 = log_softmax_top_k(&first_logits, 5)?;
-            let mut output_tokens = Vec::with_capacity(max_output_tokens);
-            let eos = &self.bundle.eos_token_ids;
+        let first_logits = self.ingest_prompt_chunks(&mut lease, prompt, 0)?;
+        let top5 = log_softmax_top_k(&first_logits, 5)?;
+        let mut output_tokens = Vec::with_capacity(max_output_tokens);
+        let eos = &self.bundle.eos_token_ids;
 
-            let use_in_graph_greedy =
-                sampling.is_greedy() && self.supports_in_graph_sampled_tokens();
-            let mut next_tok = sample_from_logits_with_params(&first_logits, sampling, 0)?;
-            for step_idx in 0..max_output_tokens {
-                output_tokens.push(next_tok);
-                if eos.contains(&next_tok) || step_idx + 1 == max_output_tokens {
-                    break;
-                }
-                let pos = prompt.len() + step_idx;
-                let batch = self.build_single_token_batch(&[&lease], &[next_tok], &[pos as u32]);
-                if use_in_graph_greedy {
-                    let toks = self.exec_batch_greedy_tokens(&batch)?;
-                    lease
-                        .advance_filled_tokens(&[next_tok])
-                        .map_err(map_pool_err)?;
-                    next_tok = toks.first().copied().ok_or_else(|| {
-                        Diagnostic::cuda_driver(
-                            "exec_batch_greedy_tokens",
-                            "1 sampled token",
-                            "0 tokens",
-                            "missing sampled token during generation",
-                        )
-                    })?;
-                } else {
-                    let mut rows = self.exec_batch_logits(&batch)?;
-                    lease
-                        .advance_filled_tokens(&[next_tok])
-                        .map_err(map_pool_err)?;
-                    let cur_logits = rows.pop().ok_or_else(|| {
-                        Diagnostic::cuda_driver(
-                            "exec_batch_logits",
-                            "1 logits row",
-                            "0 rows",
-                            "missing logits row during generation",
-                        )
-                    })?;
-                    next_tok = sample_from_logits_with_params(
-                        &cur_logits,
-                        sampling,
-                        (step_idx + 1) as u64,
-                    )?;
-                }
+        let use_in_graph_greedy = sampling.is_greedy() && self.supports_in_graph_sampled_tokens();
+        let mut next_tok = sample_from_logits_with_params(&first_logits, sampling, 0)?;
+        for step_idx in 0..max_output_tokens {
+            output_tokens.push(next_tok);
+            if eos.contains(&next_tok) || step_idx + 1 == max_output_tokens {
+                break;
             }
+            let pos = prompt.len() + step_idx;
+            let batch = self.build_single_token_batch(&[&lease], &[next_tok], &[pos as u32]);
+            if use_in_graph_greedy {
+                let toks = self.exec_batch_greedy_tokens(&batch)?;
+                lease
+                    .advance_filled_tokens(&[next_tok])
+                    .map_err(map_pool_err)?;
+                next_tok = toks.first().copied().ok_or_else(|| {
+                    Diagnostic::cuda_driver(
+                        "exec_batch_greedy_tokens",
+                        "1 sampled token",
+                        "0 tokens",
+                        "missing sampled token during generation",
+                    )
+                })?;
+            } else {
+                let mut rows = self.exec_batch_logits(&batch)?;
+                lease
+                    .advance_filled_tokens(&[next_tok])
+                    .map_err(map_pool_err)?;
+                let cur_logits = rows.pop().ok_or_else(|| {
+                    Diagnostic::cuda_driver(
+                        "exec_batch_logits",
+                        "1 logits row",
+                        "0 rows",
+                        "missing logits row during generation",
+                    )
+                })?;
+                next_tok =
+                    sample_from_logits_with_params(&cur_logits, sampling, (step_idx + 1) as u64)?;
+            }
+        }
 
-            drop(lease);
-            let _ = self.pool.poll(session.cache_mut()).map_err(map_pool_err)?;
-            Ok(RunTurnOutput {
-                turn_index: 0,
-                prompt_len: prompt.len(),
-                hydrated_tokens: 0,
-                dram_hit_pages: 0,
-                nvme_hit_pages: 0,
-                published_pages: 0,
-                output_tokens,
-                first_step_top5_ids: top5.top_ids,
-                first_step_top5_logprobs: top5.top_logprobs,
-                first_step_logits: first_logits,
-            })
+        drop(lease);
+        let _ = self.pool.poll(session.cache_mut()).map_err(map_pool_err)?;
+        session.shutdown()?;
+        Ok(RunTurnOutput {
+            turn_index: 0,
+            prompt_len: prompt.len(),
+            hydrated_tokens: 0,
+            dram_hit_pages: 0,
+            nvme_hit_pages: 0,
+            published_pages: 0,
+            output_tokens,
+            first_step_top5_ids: top5.top_ids,
+            first_step_top5_logprobs: top5.top_logprobs,
+            first_step_logits: first_logits,
         })
     }
 
@@ -571,7 +605,7 @@ impl<'a> GpuModelRunner<'a> {
 
     fn enqueue_and_sync_batch(&mut self, batch: &StepBatch) -> Result<(), Diagnostic> {
         if self.hot.graph_gen != self.engine.active_graph_generation() {
-            self.hot = HotPathCache::build(&self.engine, &self.logits_buf_name)?;
+            self.hot = HotPathCache::build(&self.engine, &self.serving, &self.logits_buf_name)?;
         }
 
         self.hot.staged_inputs.clear();
@@ -619,27 +653,17 @@ impl<'a> GpuModelRunner<'a> {
     ) -> Result<Vec<&[f32]>, Diagnostic> {
         self.enqueue_and_sync_batch(batch)?;
 
-        let active_bytes = self
-            .hot
-            .logits_size_expr
-            .eval(&self.hot.staged_inputs.vars)
-            .map_err(|err| {
-                Diagnostic::verify(
-                    format!("buffers.{}.size_bytes", self.logits_buf_name),
-                    "evaluatable active byte count",
-                    err.clone(),
-                    err,
-                )
-            })? as usize;
+        let active_bytes = eval_buffer_bytes(
+            &self.hot.logits_decl,
+            &self.hot.var_names,
+            &self.hot.staged_inputs.vars,
+            &mut self.hot.var_vals_buf,
+        )?;
         self.read_logits_slices_sized(batch, active_bytes)
     }
 
     fn read_active_sampled_tokens(&mut self, batch: &StepBatch) -> Result<Vec<u32>, Diagnostic> {
-        let (Some(buf_name), Some(handle), Some(size_expr)) = (
-            self.hot.sampled_tokens_buf_name.as_deref(),
-            self.hot.sampled_tokens_handle,
-            self.hot.sampled_tokens_size_expr.as_ref(),
-        ) else {
+        let Some(ref binding) = self.hot.sampled_tokens else {
             return Err(Diagnostic::verify(
                 "OutputRole::SampledTokens",
                 "declared OutputRole::SampledTokens buffer",
@@ -647,11 +671,9 @@ impl<'a> GpuModelRunner<'a> {
                 "exec_batch_sampled_tokens requires an OutputRole::SampledTokens buffer",
             ));
         };
-        if !self
-            .hot
-            .sampled_tokens_programs
-            .contains(&self.hot.last_program_name)
-        {
+        let buf_name = binding.buf_name.as_str();
+        let handle = binding.handle;
+        if !binding.programs.contains(&self.hot.last_program_name) {
             return Err(Diagnostic::verify(
                 format!("programs.{}", self.hot.last_program_name),
                 format!("Step program writing OutputRole::SampledTokens buffer `{buf_name}`"),
@@ -660,16 +682,12 @@ impl<'a> GpuModelRunner<'a> {
             ));
         }
 
-        let active_bytes = size_expr
-            .eval(&self.hot.staged_inputs.vars)
-            .map_err(|err| {
-                Diagnostic::verify(
-                    format!("buffers.{buf_name}.size_bytes"),
-                    "evaluatable active byte count",
-                    err.clone(),
-                    err,
-                )
-            })? as usize;
+        let active_bytes = eval_buffer_bytes(
+            &binding.decl,
+            &self.hot.var_names,
+            &self.hot.staged_inputs.vars,
+            &mut self.hot.var_vals_buf,
+        )?;
         self.hot.sampled_tokens_raw.resize(active_bytes, 0);
         self.engine
             .read_output_handle(handle, &mut self.hot.sampled_tokens_raw)?;
@@ -699,23 +717,18 @@ impl<'a> GpuModelRunner<'a> {
         self.enqueue_and_sync_batch(batch)?;
         if self
             .hot
-            .sampled_tokens_programs
-            .contains(&self.hot.last_program_name)
+            .sampled_tokens
+            .as_ref()
+            .is_some_and(|b| b.programs.contains(&self.hot.last_program_name))
         {
             return self.read_active_sampled_tokens(batch);
         }
-        let active_bytes = self
-            .hot
-            .logits_size_expr
-            .eval(&self.hot.staged_inputs.vars)
-            .map_err(|err| {
-                Diagnostic::verify(
-                    format!("buffers.{}.size_bytes", self.logits_buf_name),
-                    "evaluatable active byte count",
-                    err.clone(),
-                    err,
-                )
-            })? as usize;
+        let active_bytes = eval_buffer_bytes(
+            &self.hot.logits_decl,
+            &self.hot.var_names,
+            &self.hot.staged_inputs.vars,
+            &mut self.hot.var_vals_buf,
+        )?;
         let rows = self.read_logits_slices_sized(batch, active_bytes)?;
         let greedy = SamplingParams::greedy();
         let mut out = Vec::with_capacity(rows.len());
@@ -868,16 +881,14 @@ impl<'a> GpuModelRunner<'a> {
         vars: &BTreeMap<String, u64>,
     ) -> Result<Vec<Vec<f32>>, Diagnostic> {
         if self.hot.graph_gen != self.engine.active_graph_generation() {
-            self.hot = HotPathCache::build(&self.engine, &self.logits_buf_name)?;
+            self.hot = HotPathCache::build(&self.engine, &self.serving, &self.logits_buf_name)?;
         }
-        let active_bytes = self.hot.logits_size_expr.eval(vars).map_err(|err| {
-            Diagnostic::verify(
-                format!("buffers.{}.size_bytes", self.logits_buf_name),
-                "evaluatable active byte count",
-                err.clone(),
-                err,
-            )
-        })? as usize;
+        let active_bytes = eval_buffer_bytes(
+            &self.hot.logits_decl,
+            &self.hot.var_names,
+            vars,
+            &mut self.hot.var_vals_buf,
+        )?;
         let slices = self.read_logits_slices_sized(batch, active_bytes)?;
         Ok(slices.into_iter().map(ToOwned::to_owned).collect())
     }
@@ -915,6 +926,14 @@ impl<'a> GpuModelRunner<'a> {
                 per_seq.push(&all_f32[s * v..(s + 1) * v]);
             }
         } else if total_rows == num_toks {
+            if batch.query_lens.len() != num_seqs {
+                return Err(Diagnostic::caller_api(
+                    "StepBatch.query_lens",
+                    format!("query_lens length == num_seqs ({num_seqs})"),
+                    format!("{}", batch.query_lens.len()),
+                    "mismatched query_lens length for per-token logits indexing",
+                ));
+            }
             let mut acc = 0usize;
             for &ql in &batch.query_lens {
                 let q = ql as usize;
@@ -1212,14 +1231,22 @@ pub fn validate_dispatch_graph_name(
     Ok(())
 }
 
-/// Converts a pure-CPU pool error into a `CallerApi`-attributed [`Diagnostic`].
-pub fn map_pool_err<E: std::fmt::Display>(err: E) -> Diagnostic {
-    Diagnostic::caller_api(
-        "state_pool",
-        "valid Pool operation",
-        "PoolError",
-        err.to_string(),
-    )
+/// Converts a pure-CPU [`makos_pool::PoolError`] into a blame-attributed [`Diagnostic`].
+pub fn map_pool_err(err: makos_pool::PoolError) -> Diagnostic {
+    match err {
+        makos_pool::PoolError::CacheBridge { .. } => Diagnostic::cuda_driver(
+            "state_pool",
+            "successful VeriCache operation",
+            "PoolError::CacheBridge",
+            err.to_string(),
+        ),
+        other => Diagnostic::caller_api(
+            "state_pool",
+            "valid Pool operation",
+            "PoolError",
+            other.to_string(),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -1309,101 +1336,68 @@ mod tests {
 
     #[test]
     fn discover_sampled_tokens_binding_tracks_exact_writing_programs() {
-        use makos_step::{
-            BatchRole, InputRole, LaunchArg, LaunchDecl, LaunchTarget, ModuleDecl, ModuleKind,
-            OpDecl, OpImpl, OpParam, ParamAccess, ParamKind, StepBuilder,
-        };
+        use makos_contract::{BatchRole, InputRole};
+        use makos_step::{DimExpr, KernelArg, ModuleKind, StepBuilder};
 
-        let tok = || ScalarExpr::var("tokens");
-        let seq = || ScalarExpr::var("seqs");
-        let make_op = |entry: &str, out_dt: DType| OpDecl {
-            params: vec![
-                OpParam {
-                    name: "in_tok".to_owned(),
-                    kind: ParamKind::Buffer { dtype: DType::U32 },
-                    access: ParamAccess::In,
-                },
-                OpParam {
-                    name: "out".to_owned(),
-                    kind: ParamKind::Buffer { dtype: out_dt },
-                    access: ParamAccess::Out,
-                },
-            ],
-            implementation: OpImpl {
-                scratch: BTreeMap::new(),
-                launches: vec![LaunchDecl {
-                    target: LaunchTarget::Kernel {
-                        module: "m".to_owned(),
-                        entry: entry.to_owned(),
-                    },
-                    grid: [
-                        ScalarExpr::constant(1),
-                        ScalarExpr::constant(1),
-                        ScalarExpr::constant(1),
-                    ],
-                    block: [32, 1, 1],
-                    shared_mem: ScalarExpr::constant(0),
-                    cluster: None,
-                    pdl: false,
-                    when: None,
-                    args: vec![
-                        LaunchArg::Param {
-                            name: "in_tok".to_owned(),
-                            byte_offset: ScalarExpr::constant(0),
-                        },
-                        LaunchArg::Param {
-                            name: "out".to_owned(),
-                            byte_offset: ScalarExpr::constant(0),
-                        },
-                    ],
-                }],
-            },
-        };
+        let mut b = StepBuilder::new();
+        let v_tok = b.var("tokens", 16);
+        let v_seq = b.var("seqs", 4);
+        let tok = b.input("tok", DType::U32, [v_tok]);
+        let logits = b.output("logits", DType::F32, [DimExpr::from(v_seq), 8.into()]);
+        let sampled = b.output("sampled", DType::U32, [v_seq]);
+        let m = b.module("m", "0".repeat(64), "m.cubin", ModuleKind::Cubin, "sm_120");
+        let emit_logits = b.op("emit_logits", |o| {
+            let in_tok = o.buf("in_tok", DType::U32, Access::In);
+            let out = o.buf("out", DType::F32, Access::Out);
+            o.kernel_1d(
+                m,
+                "k_logits",
+                1,
+                32,
+                vec![KernelArg::param(in_tok), KernelArg::param(out)],
+            );
+        });
+        let emit_sampled = b.op("emit_sampled", |o| {
+            let in_tok = o.buf("in_tok", DType::U32, Access::In);
+            let out = o.buf("out", DType::U32, Access::Out);
+            o.kernel_1d(
+                m,
+                "k_sampled",
+                1,
+                32,
+                vec![KernelArg::param(in_tok), KernelArg::param(out)],
+            );
+        });
+        b.step_program("ingest_only_logits", false, |p| {
+            p.call(emit_logits, |c| {
+                c.buf(tok).buf(logits);
+            });
+        });
+        b.step_program("step_with_sampled", true, |p| {
+            p.call(emit_logits, |c| {
+                c.buf(tok).buf(logits);
+            });
+            p.call(emit_sampled, |c| {
+                c.buf(tok).buf(sampled);
+            });
+        });
+        let graph = b.build();
 
-        let graph = StepBuilder::new()
-            .var("tokens", 16)
-            .var("seqs", 4)
-            .input_buf("tok", InputRole::TokenIds, DType::U32, tok() * 4)
-            .output_buf("logits", OutputRole::Logits, DType::F32, seq() * 32)
-            .output_buf("sampled", OutputRole::SampledTokens, DType::U32, seq() * 4)
-            .module(
-                "m",
-                ModuleDecl {
-                    sha256: "0".repeat(64),
-                    source: "m.cubin".to_owned(),
-                    kind: ModuleKind::Cubin,
-                    target_sm: "sm_120".to_owned(),
-                },
-            )
-            .op("emit_logits", make_op("k_logits", DType::F32))
-            .op("emit_sampled", make_op("k_sampled", DType::U32))
-            .step_program(
+        let serving = ServingBindings::new()
+            .input(InputRole::TokenIds, "tok")
+            .output(OutputRole::Logits, "logits")
+            .output(OutputRole::SampledTokens, "sampled")
+            .program_batch(
                 "ingest_only_logits",
-                false,
-                Some(BatchRole::tokens_and_seqs("tokens", "seqs")),
-                |p| {
-                    p.call("emit_logits", |c| {
-                        c.bufs([("in_tok", "tok"), ("out", "logits")])
-                    });
-                },
+                BatchRole::tokens_and_seqs("tokens", "seqs"),
             )
-            .step_program(
+            .program_batch(
                 "step_with_sampled",
-                true,
-                Some(BatchRole::tokens_and_seqs("tokens", "seqs")),
-                |p| {
-                    p.call("emit_logits", |c| {
-                        c.bufs([("in_tok", "tok"), ("out", "logits")])
-                    });
-                    p.call("emit_sampled", |c| {
-                        c.bufs([("in_tok", "tok"), ("out", "sampled")])
-                    });
-                },
-            )
-            .build();
+                BatchRole::tokens_and_seqs("tokens", "seqs"),
+            );
 
         let (buf, _, writers) =
-            discover_sampled_tokens_binding(&graph).expect("sampled_tokens binding");
+            discover_sampled_tokens_binding(&graph, &serving).expect("sampled_tokens binding");
         assert_eq!(buf, "sampled");
         assert!(writers.contains("step_with_sampled"));
         assert!(!writers.contains("ingest_only_logits"));

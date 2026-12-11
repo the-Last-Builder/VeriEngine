@@ -11,7 +11,7 @@ Enforcement is partitioned across three orthogonal layers with zero duplicate ch
      reads, direct VeriCache construction/ops, and synchronous Engine/VMM debug APIs.
   3. ast-grep (`makos/rules/*.yml`): anti-suppression (`no-allow-disallowed-lint`), lexical/
      string-literal rules, runtime `dlopen`/`dlsym` CUDA symbol checks, sub-crate whitelisted
-     scopes (`src/resident.rs`, `src/sys.rs`, `src/memory.rs`, `src/{span_driver,debug_driver}.rs`,
+     scopes (`src/cache.rs`, `src/sys/*.rs`, `src/{span_driver,debug_driver}.rs`,
      `model-package` `src/` vs `tests/`), and `// SAFETY:` AST site extraction (`unsafe-sites.yml`)
      on `makos/cuda/src/`.
 """
@@ -77,17 +77,17 @@ HTTP_FRONTEND_CRATES = frozenset(
 )
 
 _REASON_VERICACHE_CFG = (
-    "Direct VeriCache configuration is confined to makos-pool and makos/cuda/src/resident.rs."
+    "Direct VeriCache configuration is confined to makos-pool and makos/cuda/src/cache.rs."
 )
 _REASON_VERICACHE_OP = (
-    "Direct VeriCache ops are confined to makos-pool and makos/cuda/src/resident.rs."
+    "Direct VeriCache ops are confined to makos-pool and makos/cuda/src/cache.rs."
 )
 _REASON_DEBUG_ENGINE = (
-    "Synchronous Engine debug APIs are confined to makos-cuda, offline CLI debug/span drivers, "
-    "and integration tests."
+    "Synchronous Engine debug and benchmark helpers are confined to makos-cuda, offline CLI "
+    "debug/span/bench drivers, and integration tests."
 )
 _REASON_DEBUG_VMM = (
-    "Synchronous VMM host I/O APIs are confined to makos-cuda, offline CLI debug/span drivers, "
+    "Synchronous VMM host I/O helpers are confined to makos-cuda, offline CLI debug/span drivers, "
     "and integration tests."
 )
 
@@ -212,25 +212,14 @@ CLIPPY_VERICACHE_DIRECT_METHODS: tuple[ClippyRule, ...] = (
     ClippyRule("vericache::ManagedCache::shutdown", _REASON_VERICACHE_OP),
     ClippyRule(
         "vericache::EventFence::raw_handle",
-        "Raw CUevent handle bridges are confined to makos/cuda/src/resident.rs.",
+        "Raw CUevent handle bridges are confined to makos/cuda/src/cache.rs.",
     ),
 )
 
-CLIPPY_DEBUG_ENGINE_METHODS: tuple[ClippyRule, ...] = (
-    ClippyRule("makos_cuda::Engine::run_call_range_eager", _REASON_DEBUG_ENGINE),
-    ClippyRule("makos_cuda::Engine::read_buffer_debug", _REASON_DEBUG_ENGINE),
-    ClippyRule("makos_cuda::Engine::write_buffer_debug", _REASON_DEBUG_ENGINE),
-    ClippyRule("makos_cuda::Engine::zero_workspaces", _REASON_DEBUG_ENGINE),
-    ClippyRule("makos_cuda::VmmStatePool::read_plane_page_to_host", _REASON_DEBUG_VMM),
-    ClippyRule("makos_cuda::VmmStatePool::write_plane_page_slice_from_host", _REASON_DEBUG_VMM),
-    ClippyRule("makos_cuda::VmmStatePool::read_plane_slot_to_host", _REASON_DEBUG_VMM),
-    ClippyRule("makos_cuda::VmmStatePool::write_plane_slot_slice_from_host", _REASON_DEBUG_VMM),
-    ClippyRule("makos_cuda::VmmStatePool::read_page_to_host", _REASON_DEBUG_VMM),
-    ClippyRule("makos_cuda::VmmStatePool::read_slot_to_host", _REASON_DEBUG_VMM),
-    ClippyRule("makos_cuda::VmmStatePool::write_page_slice_from_host", _REASON_DEBUG_VMM),
-    ClippyRule("makos_cuda::VmmStatePool::write_slot_slice_from_host", _REASON_DEBUG_VMM),
-    ClippyRule("makos_cuda::VmmStatePool::read_fixed_to_host", _REASON_DEBUG_VMM),
-    ClippyRule("makos_cuda::VmmStatePool::write_fixed_slice_from_host", _REASON_DEBUG_VMM),
+CLIPPY_DEBUG_ENGINE_TYPES: tuple[ClippyRule, ...] = (
+    ClippyRule("makos_cuda::debug::EngineDebug", _REASON_DEBUG_ENGINE),
+    ClippyRule("makos_cuda::debug::StatePoolDebug", _REASON_DEBUG_VMM),
+    ClippyRule("makos_cuda::debug::L2CacheFlusher", _REASON_DEBUG_ENGINE),
 )
 
 _REASON_SIM_CACHE = (
@@ -257,12 +246,22 @@ REQUIRED_PROD_RESTRICTION_LINTS = (
     "clippy::todo",
     "clippy::unimplemented",
     "clippy::dbg_macro",
+    "clippy::unreachable",
+    "clippy::fn_params_excessive_bools",
 )
 
 REQUIRED_CUDA_UNSAFE_LINTS = (
     "clippy::undocumented_unsafe_blocks",
     "clippy::multiple_unsafe_ops_per_block",
 )
+
+REQUIRED_CUDA_CAST_LINTS = (
+    "clippy::cast_possible_truncation",
+    "clippy::cast_sign_loss",
+    "clippy::cast_possible_wrap",
+)
+
+METRICS_BASELINE_REL = pathlib.Path("makos/scripts/metrics_baseline.json")
 
 FORBIDDEN_LINK_RE = re.compile(
     r'#\[(?:cfg_attr\s*\([^)]*,\s*)?link\s*\([^)]*(?:cuda|cudart|cublas|nccl|cupti)[^)]*\)',
@@ -337,7 +336,56 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         forbid_build_time_cuda_link=True,
         required_clippy_disallowed_types=CLIPPY_HASH_AND_CLOCK_TYPES,
         required_clippy_disallowed_methods=CLIPPY_CLOCK_METHODS,
-        ast_grep_scopes=(AstGrepScope((".",), PURE_CPU_AST_GREP_RULES),),
+        ast_grep_scopes=(
+            AstGrepScope((".",), PURE_CPU_AST_GREP_RULES),
+            AstGrepScope(("src",), ("no-pub-result-string",)),
+        ),
+    ),
+    "pure-cpu-weights": TierPolicy(
+        name="pure-cpu-weights",
+        allowed_core_deps=frozenset({"makos-step"}),
+        allowed_core_dev_deps=frozenset({"makos-step"}),
+        allow_vericache_cuda_feature=False,
+        forbidden_direct_deps=VERICACHE_INTERNAL_CRATES
+        | CUDA_SYS_CRATES
+        | UNSEEDED_RNG_CRATES
+        | {"makos-cuda"},
+        forbidden_transitive_deps=CUDA_SYS_CRATES | {"makos-cuda"},
+        forbid_vericache_cuda_per_pkg=True,
+        forbid_unseeded_rng_per_pkg=True,
+        forbid_unsafe_targets="all",
+        forbid_stdout_in_lib=True,
+        require_safety_comments=False,
+        forbid_build_time_cuda_link=True,
+        required_clippy_disallowed_types=CLIPPY_HASH_AND_CLOCK_TYPES,
+        required_clippy_disallowed_methods=CLIPPY_CLOCK_METHODS,
+        ast_grep_scopes=(
+            AstGrepScope((".",), PURE_CPU_AST_GREP_RULES),
+            AstGrepScope(("src",), ("no-pub-result-string",)),
+        ),
+    ),
+    "pure-cpu-opt": TierPolicy(
+        name="pure-cpu-opt",
+        allowed_core_deps=frozenset({"makos-step"}),
+        allowed_core_dev_deps=frozenset({"makos-step"}),
+        allow_vericache_cuda_feature=False,
+        forbidden_direct_deps=VERICACHE_INTERNAL_CRATES
+        | CUDA_SYS_CRATES
+        | UNSEEDED_RNG_CRATES
+        | {"makos-cuda"},
+        forbidden_transitive_deps=CUDA_SYS_CRATES | {"makos-cuda"},
+        forbid_vericache_cuda_per_pkg=True,
+        forbid_unseeded_rng_per_pkg=True,
+        forbid_unsafe_targets="all",
+        forbid_stdout_in_lib=True,
+        require_safety_comments=False,
+        forbid_build_time_cuda_link=True,
+        required_clippy_disallowed_types=CLIPPY_HASH_AND_CLOCK_TYPES,
+        required_clippy_disallowed_methods=CLIPPY_CLOCK_METHODS,
+        ast_grep_scopes=(
+            AstGrepScope((".",), PURE_CPU_AST_GREP_RULES),
+            AstGrepScope(("src",), ("no-pub-result-string",)),
+        ),
     ),
     "pure-cpu-pool": TierPolicy(
         name="pure-cpu-pool",
@@ -357,12 +405,15 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         forbid_build_time_cuda_link=True,
         required_clippy_disallowed_types=CLIPPY_HASH_AND_CLOCK_TYPES,
         required_clippy_disallowed_methods=CLIPPY_CLOCK_METHODS,
-        ast_grep_scopes=(AstGrepScope((".",), PURE_CPU_AST_GREP_RULES),),
+        ast_grep_scopes=(
+            AstGrepScope((".",), PURE_CPU_AST_GREP_RULES),
+            AstGrepScope(("src",), ("no-pub-result-string",)),
+        ),
     ),
     "pure-cpu-contract": TierPolicy(
         name="pure-cpu-contract",
-        allowed_core_deps=frozenset({"makos-step", "makos-pool"}),
-        allowed_core_dev_deps=frozenset({"makos-step", "makos-pool"}),
+        allowed_core_deps=frozenset({"makos-step", "makos-weights", "makos-pool"}),
+        allowed_core_dev_deps=frozenset({"makos-step", "makos-weights", "makos-pool"}),
         allow_vericache_cuda_feature=False,
         forbidden_direct_deps=VERICACHE_INTERNAL_CRATES
         | CUDA_SYS_CRATES
@@ -378,12 +429,17 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         required_clippy_disallowed_types=CLIPPY_HASH_AND_CLOCK_TYPES
         + CLIPPY_VERICACHE_DIRECT_TYPES,
         required_clippy_disallowed_methods=CLIPPY_CLOCK_METHODS + CLIPPY_VERICACHE_DIRECT_METHODS,
-        ast_grep_scopes=(AstGrepScope((".",), PURE_CPU_AST_GREP_RULES),),
+        ast_grep_scopes=(
+            AstGrepScope((".",), PURE_CPU_AST_GREP_RULES),
+            AstGrepScope(("src",), ("no-pub-result-string",)),
+        ),
     ),
     "pure-cpu-verify": TierPolicy(
         name="pure-cpu-verify",
-        allowed_core_deps=frozenset({"makos-step", "makos-contract", "makos-pool"}),
-        allowed_core_dev_deps=frozenset({"makos-step", "makos-contract", "makos-pool"}),
+        allowed_core_deps=frozenset({"makos-step", "makos-opt", "makos-contract", "makos-pool"}),
+        allowed_core_dev_deps=frozenset(
+            {"makos-step", "makos-opt", "makos-contract", "makos-pool"}
+        ),
         allow_vericache_cuda_feature=False,
         forbidden_direct_deps=VERICACHE_INTERNAL_CRATES
         | CUDA_SYS_CRATES
@@ -399,12 +455,15 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         required_clippy_disallowed_types=CLIPPY_HASH_AND_CLOCK_TYPES
         + CLIPPY_VERICACHE_DIRECT_TYPES,
         required_clippy_disallowed_methods=CLIPPY_CLOCK_METHODS + CLIPPY_VERICACHE_DIRECT_METHODS,
-        ast_grep_scopes=(AstGrepScope((".",), PURE_CPU_AST_GREP_RULES),),
+        ast_grep_scopes=(
+            AstGrepScope((".",), PURE_CPU_AST_GREP_RULES),
+            AstGrepScope(("src",), ("no-pub-result-string",)),
+        ),
     ),
     "cuda-runtime": TierPolicy(
         name="cuda-runtime",
-        allowed_core_deps=frozenset({"makos-step", "makos-pool", "vericache"}),
-        allowed_core_dev_deps=frozenset({"makos-step", "makos-pool", "vericache"}),
+        allowed_core_deps=frozenset({"makos-step", "makos-weights", "makos-pool", "vericache"}),
+        allowed_core_dev_deps=frozenset({"makos-step", "makos-weights", "makos-pool", "vericache"}),
         allow_vericache_cuda_feature=True,
         forbidden_direct_deps=VERICACHE_INTERNAL_CRATES | CUDA_SYS_CRATES,
         forbidden_transitive_deps=CUDA_SYS_CRATES,
@@ -428,22 +487,65 @@ TIER_POLICIES: dict[str, TierPolicy] = {
             AstGrepScope(
                 (".",),
                 ("no-raw-cuda-alloc",),
-                exclude_paths=("src/sys.rs", "src/memory.rs"),
+                exclude_paths=("src/sys/dlopen.rs", "src/sys/memory.rs"),
             ),
             AstGrepScope(
                 ("src",),
                 ("no-direct-vericache-ops",),
-                exclude_paths=("src/resident.rs",),
+                exclude_paths=("src/cache.rs",),
+            ),
+            AstGrepScope(
+                ("src",),
+                ("unsafe-sites",),
+                exclude_paths=(
+                    "src/sys/dlopen.rs",
+                    "src/sys/context.rs",
+                    "src/sys/memory.rs",
+                    "src/sys/stream.rs",
+                    "src/sys/module.rs",
+                    "src/sys/graph.rs",
+                    "src/sys/cublaslt.rs",
+                    "src/sys/cupti.rs",
+                    "src/cache.rs",
+                ),
+            ),
+            AstGrepScope(
+                ("src",),
+                (
+                    "no-pub-result-string",
+                    "no-raw-c-void-handle-alias",
+                    "no-i8-c-char-buf",
+                    "extern-c-must-catch-unwind",
+                ),
+            ),
+            AstGrepScope(
+                ("src",),
+                ("no-transmute",),
+                exclude_paths=("src/sys/dlopen.rs",),
             ),
         ),
     ),
     "runtime-core": TierPolicy(
         name="runtime-core",
         allowed_core_deps=frozenset(
-            {"makos-step", "makos-pool", "makos-contract", "makos-cuda"}
+            {
+                "makos-step",
+                "makos-weights",
+                "makos-opt",
+                "makos-pool",
+                "makos-contract",
+                "makos-cuda",
+            }
         ),
         allowed_core_dev_deps=frozenset(
-            {"makos-step", "makos-pool", "makos-contract", "makos-cuda"}
+            {
+                "makos-step",
+                "makos-weights",
+                "makos-opt",
+                "makos-pool",
+                "makos-contract",
+                "makos-cuda",
+            }
         ),
         allow_vericache_cuda_feature=False,
         forbidden_direct_deps=VERICACHE_INTERNAL_CRATES
@@ -477,9 +579,10 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         forbid_stdout_in_lib=True,
         require_safety_comments=False,
         forbid_build_time_cuda_link=True,
-        required_clippy_disallowed_types=CLIPPY_HASH_TYPES + CLIPPY_VERICACHE_DIRECT_TYPES,
-        required_clippy_disallowed_methods=CLIPPY_VERICACHE_DIRECT_METHODS
-        + CLIPPY_DEBUG_ENGINE_METHODS,
+        required_clippy_disallowed_types=CLIPPY_HASH_TYPES
+        + CLIPPY_VERICACHE_DIRECT_TYPES
+        + CLIPPY_DEBUG_ENGINE_TYPES,
+        required_clippy_disallowed_methods=CLIPPY_VERICACHE_DIRECT_METHODS,
         ast_grep_scopes=(
             AstGrepScope(
                 (".",),
@@ -490,6 +593,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
                     "no-raw-cuda-alloc",
                 ),
             ),
+            AstGrepScope(("src",), ("no-pub-result-string",)),
         ),
     ),
     "cli-driver": TierPolicy(
@@ -497,6 +601,8 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         allowed_core_deps=frozenset(
             {
                 "makos-step",
+                "makos-weights",
+                "makos-opt",
                 "makos-pool",
                 "makos-contract",
                 "makos-verify",
@@ -507,6 +613,8 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         allowed_core_dev_deps=frozenset(
             {
                 "makos-step",
+                "makos-weights",
+                "makos-opt",
                 "makos-pool",
                 "makos-contract",
                 "makos-verify",
@@ -540,6 +648,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
                 ("no-debug-engine-api",),
                 exclude_paths=("src/span_driver.rs", "src/debug_driver.rs"),
             ),
+            AstGrepScope(("src",), ("no-pub-result-string",)),
         ),
     ),
     "edge-serve": TierPolicy(
@@ -571,9 +680,10 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         forbid_stdout_in_lib=True,
         require_safety_comments=False,
         forbid_build_time_cuda_link=True,
-        required_clippy_disallowed_types=CLIPPY_HASH_TYPES + CLIPPY_VERICACHE_DIRECT_TYPES,
-        required_clippy_disallowed_methods=CLIPPY_VERICACHE_DIRECT_METHODS
-        + CLIPPY_DEBUG_ENGINE_METHODS,
+        required_clippy_disallowed_types=CLIPPY_HASH_TYPES
+        + CLIPPY_VERICACHE_DIRECT_TYPES
+        + CLIPPY_DEBUG_ENGINE_TYPES,
+        required_clippy_disallowed_methods=CLIPPY_VERICACHE_DIRECT_METHODS,
         ast_grep_scopes=(
             AstGrepScope(
                 (".",),
@@ -584,6 +694,10 @@ TIER_POLICIES: dict[str, TierPolicy] = {
                     "no-raw-cuda-alloc",
                 ),
             ),
+            AstGrepScope(
+                ("src",),
+                ("no-pub-result-string", "no-blocking-join-in-drop", "no-thread-sleep"),
+            ),
         ),
     ),
     "sdk-facade": TierPolicy(
@@ -591,6 +705,8 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         allowed_core_deps=frozenset(
             {
                 "makos-step",
+                "makos-weights",
+                "makos-opt",
                 "makos-pool",
                 "makos-contract",
                 "makos-verify",
@@ -602,6 +718,8 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         allowed_core_dev_deps=frozenset(
             {
                 "makos-step",
+                "makos-weights",
+                "makos-opt",
                 "makos-pool",
                 "makos-contract",
                 "makos-verify",
@@ -621,9 +739,10 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         forbid_stdout_in_lib=True,
         require_safety_comments=False,
         forbid_build_time_cuda_link=True,
-        required_clippy_disallowed_types=CLIPPY_HASH_TYPES + CLIPPY_VERICACHE_DIRECT_TYPES,
-        required_clippy_disallowed_methods=CLIPPY_VERICACHE_DIRECT_METHODS
-        + CLIPPY_DEBUG_ENGINE_METHODS,
+        required_clippy_disallowed_types=CLIPPY_HASH_TYPES
+        + CLIPPY_VERICACHE_DIRECT_TYPES
+        + CLIPPY_DEBUG_ENGINE_TYPES,
+        required_clippy_disallowed_methods=CLIPPY_VERICACHE_DIRECT_METHODS,
         ast_grep_scopes=(
             AstGrepScope(
                 ("src",),
@@ -632,6 +751,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
                     "no-model-or-buffer-literals",
                     "no-dynamic-cuda-alloc",
                     "no-raw-cuda-alloc",
+                    "no-pub-result-string",
                 ),
             ),
         ),
@@ -641,6 +761,8 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         allowed_core_deps=frozenset(
             {
                 "makos-step",
+                "makos-weights",
+                "makos-opt",
                 "makos-pool",
                 "makos-contract",
                 "makos-verify",
@@ -654,6 +776,8 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         allowed_core_dev_deps=frozenset(
             {
                 "makos-step",
+                "makos-weights",
+                "makos-opt",
                 "makos-pool",
                 "makos-contract",
                 "makos-verify",
@@ -685,6 +809,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
                     "no-raw-cuda-alloc",
                 ),
             ),
+            AstGrepScope(("src",), ("no-pub-result-string",)),
         ),
     ),
     "model-package": TierPolicy(
@@ -712,6 +837,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
                     "no-cuda-dep",
                     "no-dynamic-cuda-alloc",
                     "no-raw-cuda-alloc",
+                    "no-pub-result-string",
                 ),
             ),
             AstGrepScope(
@@ -748,13 +874,18 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         required_clippy_disallowed_methods=CLIPPY_CLOCK_METHODS
         + CLIPPY_VERICACHE_DIRECT_METHODS
         + CLIPPY_SIM_CACHE_METHODS,
-        ast_grep_scopes=(AstGrepScope((".",), ("no-allow-disallowed-lint", "no-cuda-dep")),),
+        ast_grep_scopes=(
+            AstGrepScope((".",), ("no-allow-disallowed-lint", "no-cuda-dep")),
+            AstGrepScope(("src",), ("no-pub-result-string",)),
+        ),
     ),
 }
 
 # Explicit fail-closed registration of every workspace crate under makos/* and templates/*.
 CRATE_TIER_MAP: dict[str, str] = {
     "makos-step": "pure-cpu-ir",
+    "makos-weights": "pure-cpu-weights",
+    "makos-opt": "pure-cpu-opt",
     "makos-pool": "pure-cpu-pool",
     "makos-contract": "pure-cpu-contract",
     "makos-verify": "pure-cpu-verify",
@@ -1205,6 +1336,11 @@ def audit_package(
                         failures.append(
                             f"{format_path(src_path, display_base)}: missing active `#![deny({unsafe_lint})]` crate attribute"
                         )
+                for cast_lint in REQUIRED_CUDA_CAST_LINTS:
+                    if cast_lint not in not_test_denies:
+                        failures.append(
+                            f"{format_path(src_path, display_base)}: missing `#![cfg_attr(not(test), deny({cast_lint}))]` crate attribute"
+                        )
             if "lib" in kinds or "bin" in kinds:
                 for prod_lint in REQUIRED_PROD_RESTRICTION_LINTS:
                     if prod_lint not in not_test_denies:
@@ -1379,6 +1515,250 @@ def discover_workspace_crates(
     return discovered
 
 
+ALLOW_ATTR_RE = re.compile(r"^\s*#!?\[allow\(")
+INT_AS_CAST_RE = re.compile(
+    r"\bas\s+(?:u8|u16|u32|u64|usize|i8|i16|i32|i64|isize)\b"
+)
+FN_DEF_RE = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+\"[^\"]*\"\s+)?fn\s+([a-zA-Z_][a-zA-Z0-9_]*)\b"
+)
+STRING_LIT_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+CHAR_LIT_RE = re.compile(r"'(?:\\.|[^'\\])'")
+
+
+def _strip_comments_and_strings(line: str) -> str:
+    """Remove `//` comments and quoted string/char literals from a single Rust source line."""
+    no_str = STRING_LIT_RE.sub('""', line)
+    no_chr = CHAR_LIT_RE.sub("''", no_str)
+    return no_chr.split("//", 1)[0]
+
+
+def _is_test_only_src_file(src_dir: pathlib.Path, rs_file: pathlib.Path) -> bool:
+    rel_parts = rs_file.relative_to(src_dir).parts
+    if "tests" in rel_parts:
+        return True
+    name = rs_file.name
+    return name == "tests.rs" or name.endswith("_tests.rs")
+
+
+def _strip_cfg_test_lines(lines: list[str]) -> list[str]:
+    """Blank out items annotated with `#[cfg(test)]` while preserving 1-based line alignment."""
+    out: list[str] = []
+    skip_mode: str | None = None  # "await_body" or "in_block"
+    brace_depth = 0
+    for line in lines:
+        stripped = line.strip()
+        if skip_mode is None:
+            if stripped == "#[cfg(test)]" or stripped.startswith("#[cfg(test)] "):
+                skip_mode = "await_body"
+                brace_depth = 0
+                out.append("")
+                continue
+            out.append(line)
+            continue
+
+        out.append("")
+        code = _strip_comments_and_strings(line)
+        opens = code.count("{")
+        closes = code.count("}")
+        if skip_mode == "await_body":
+            if opens > 0:
+                brace_depth += opens - closes
+                if brace_depth <= 0:
+                    skip_mode = None
+                else:
+                    skip_mode = "in_block"
+            elif ";" in code:
+                skip_mode = None
+        else:
+            brace_depth += opens - closes
+            if brace_depth <= 0:
+                skip_mode = None
+    return out
+
+
+def compute_workspace_metrics(
+    makos_root: pathlib.Path,
+    discovered: list[tuple[dict, TierPolicy]],
+    failures: list[str],
+) -> dict[str, int]:
+    """Compute deterministic static code-health metrics across production `src/` files."""
+    allow_attrs = 0
+    non_cuda_int_as_casts = 0
+    long_fns_over_200 = 0
+    max_fn_lines = 0
+
+    for pkg, _tier in discovered:
+        pkg_name = pkg["name"]
+        crate_dir = pathlib.Path(pkg["manifest_path"]).resolve().parent
+        src_dir = (crate_dir / "src").resolve()
+        if not src_dir.is_dir():
+            continue
+        is_cuda = pkg_name == "makos-cuda"
+        for rs_file in sorted(src_dir.rglob("*.rs")):
+            if _is_test_only_src_file(src_dir, rs_file):
+                continue
+            raw_lines = rs_file.read_text(encoding="utf-8").splitlines()
+            prod_lines = _strip_cfg_test_lines(raw_lines)
+
+            # Track production function line spans via brace depth.
+            in_fn = False
+            fn_await_brace = False
+            fn_start = 0
+            fn_depth = 0
+
+            for idx, line in enumerate(prod_lines):
+                if not line:
+                    continue
+                if ALLOW_ATTR_RE.match(line):
+                    allow_attrs += 1
+                code = _strip_comments_and_strings(line)
+                if not is_cuda and INT_AS_CAST_RE.search(code):
+                    non_cuda_int_as_casts += len(INT_AS_CAST_RE.findall(code))
+
+                opens = code.count("{")
+                closes = code.count("}")
+
+                if not in_fn:
+                    if FN_DEF_RE.match(code):
+                        fn_start = idx
+                        if opens > 0:
+                            fn_depth = opens - closes
+                            if fn_depth <= 0:
+                                span = 1
+                                max_fn_lines = max(max_fn_lines, span)
+                                if span > 200:
+                                    long_fns_over_200 += 1
+                            else:
+                                in_fn = True
+                                fn_await_brace = False
+                        elif ";" not in code:
+                            in_fn = True
+                            fn_await_brace = True
+                            fn_depth = 0
+                else:
+                    if fn_await_brace:
+                        if opens > 0:
+                            fn_depth = opens - closes
+                            fn_await_brace = False
+                            if fn_depth <= 0:
+                                span = idx - fn_start + 1
+                                max_fn_lines = max(max_fn_lines, span)
+                                if span > 200:
+                                    long_fns_over_200 += 1
+                                in_fn = False
+                        elif ";" in code:
+                            in_fn = False
+                            fn_await_brace = False
+                    else:
+                        fn_depth += opens - closes
+                        if fn_depth <= 0:
+                            span = idx - fn_start + 1
+                            max_fn_lines = max(max_fn_lines, span)
+                            if span > 200:
+                                long_fns_over_200 += 1
+                            in_fn = False
+
+    # Count unique AST `unsafe` sites in `makos/cuda/src` via `unsafe-sites.yml`.
+    unsafe_sites = 0
+    cuda_src_dir = (makos_root / "cuda" / "src").resolve()
+    sgconfig = makos_root / "sgconfig.yml"
+    unsafe_sites_rule = makos_root / "rules" / "unsafe-sites.yml"
+    proc = subprocess.run(
+        [
+            "ast-grep",
+            "scan",
+            "-c",
+            str(sgconfig),
+            "-r",
+            str(unsafe_sites_rule),
+            "--json=compact",
+            str(cuda_src_dir),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode not in (0, 1):
+        failures.append(
+            f"static metrics ratchet: `ast-grep` failed counting unsafe sites: {proc.stderr.strip()}"
+        )
+    else:
+        try:
+            matches = json.loads(proc.stdout) if proc.stdout.strip() else []
+        except json.JSONDecodeError as err:
+            failures.append(f"static metrics ratchet: invalid ast-grep JSON: {err}")
+        else:
+            unique_sites = {
+                (pathlib.Path(m["file"]).resolve(), int(m["range"]["start"]["line"]))
+                for m in matches
+            }
+            unsafe_sites = len(unique_sites)
+
+    return {
+        "allow_attrs": allow_attrs,
+        "unsafe_sites": unsafe_sites,
+        "non_cuda_int_as_casts": non_cuda_int_as_casts,
+        "long_fns_over_200": long_fns_over_200,
+        "max_fn_lines": max_fn_lines,
+    }
+
+
+def audit_metrics_ratchet(
+    repo_root: pathlib.Path,
+    makos_root: pathlib.Path,
+    discovered: list[tuple[dict, TierPolicy]],
+    failures: list[str],
+) -> dict[str, int]:
+    """Fail-closed debt ratchet: production debt metrics may decrease but never exceed baseline."""
+    current = compute_workspace_metrics(makos_root, discovered, failures)
+    baseline_path = (repo_root / METRICS_BASELINE_REL).resolve()
+    if not baseline_path.is_file():
+        failures.append(
+            f"missing static debt ratchet baseline `{METRICS_BASELINE_REL}` "
+            "(run `just audit sync-metrics`)"
+        )
+        return current
+    try:
+        baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as err:
+        failures.append(f"invalid JSON in `{METRICS_BASELINE_REL}`: {err}")
+        return current
+
+    for key, actual in current.items():
+        if key not in baseline or not isinstance(baseline[key], int):
+            failures.append(
+                f"`{METRICS_BASELINE_REL}` missing integer baseline for `{key}` "
+                "(run `just audit sync-metrics`)"
+            )
+            continue
+        limit = baseline[key]
+        if actual > limit:
+            failures.append(
+                f"static debt ratchet regression: `{key}` increased from {limit} to {actual} "
+                f"(reduce debt before merging; baseline in `{METRICS_BASELINE_REL}`)"
+            )
+    return current
+
+
+def run_sync_metrics(repo_root: pathlib.Path) -> int:
+    makos_root = (repo_root / "makos").resolve()
+    root_manifest = (repo_root / "Cargo.toml").resolve()
+    metadata = load_cargo_metadata(root_manifest)
+    failures: list[str] = []
+    discovered = discover_workspace_crates(repo_root, metadata, failures)
+    current = compute_workspace_metrics(makos_root, discovered, failures)
+    if failures:
+        print("SYNC METRICS FAILED:", file=sys.stderr)
+        for item in failures:
+            print(f"  - {item}", file=sys.stderr)
+        return 1
+    baseline_path = (repo_root / METRICS_BASELINE_REL).resolve()
+    rendered = json.dumps(current, indent=2, sort_keys=True) + "\n"
+    baseline_path.write_text(rendered, encoding="utf-8")
+    print(f"updated {METRICS_BASELINE_REL}: {json.dumps(current, sort_keys=True)}")
+    return 0
+
+
 def run_workspace_audit(repo_root: pathlib.Path) -> int:
     makos_root = (repo_root / "makos").resolve()
     root_manifest = (repo_root / "Cargo.toml").resolve()
@@ -1416,6 +1796,8 @@ def run_workspace_audit(repo_root: pathlib.Path) -> int:
             strict_clippy_exact=True,
         )
 
+    metrics = audit_metrics_ratchet(repo_root, makos_root, discovered, failures)
+
     if failures:
         print("MAKOS REDLINE AUDIT FAILED:", file=sys.stderr)
         for item in failures:
@@ -1423,7 +1805,8 @@ def run_workspace_audit(repo_root: pathlib.Path) -> int:
         return 1
 
     summary = ", ".join(f"{pkg['name']}[{tier.name}]" for pkg, tier in discovered)
-    print(f"makos redline audit OK: {len(discovered)} crates verified ({summary})")
+    metrics_str = ", ".join(f"{k}={v}" for k, v in sorted(metrics.items()))
+    print(f"makos redline audit OK: {len(discovered)} crates verified ({summary}); metrics({metrics_str})")
     return 0
 
 
@@ -1542,13 +1925,17 @@ def main(argv: list[str]) -> int:
         return run_sync_clippy(pathlib.Path(argv[2]).resolve())
     if len(argv) == 3 and argv[1] == "sync-package-clippy":
         return run_sync_package_clippy(pathlib.Path(argv[2]).resolve())
+    if len(argv) == 3 and argv[1] == "sync-metrics":
+        require_tool("ast-grep")
+        return run_sync_metrics(pathlib.Path(argv[2]).resolve())
 
     print(
         "Usage:\n"
         "  audit_core.py workspace <makos-repo-root>\n"
         "  audit_core.py package <makos-repo-root> <target-model-package-dir>\n"
         "  audit_core.py sync-clippy <makos-repo-root>\n"
-        "  audit_core.py sync-package-clippy <target-model-package-dir>",
+        "  audit_core.py sync-package-clippy <target-model-package-dir>\n"
+        "  audit_core.py sync-metrics <makos-repo-root>",
         file=sys.stderr,
     )
     return 2

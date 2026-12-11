@@ -10,7 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest, Sha256};
 
-use crate::ir::{BufferKind, Diagnostic, ScalarExpr, StepGraph, TensorMapDecl, VerifyErrors};
+use crate::ir::{
+    Access, BufId, BufferKind, Diagnostic, DimExpr, LaunchAction, ModuleId, OpId, ProgramId,
+    ProgramKind, StateId, StepGraph, TensorMapDecl, VarId, VerifyErrors, WeightOrigin,
+};
 
 const MAX_THREADS_PER_BLOCK: u64 = 1024;
 const MAX_BLOCK_DIM_Z: u32 = 64;
@@ -48,16 +51,12 @@ impl VerifiedStepGraph {
     }
 
     /// Deterministic SHA-256 content digest over the canonical JSON serialization of the graph.
-    ///
-    /// Because all maps in [`StepGraph`] are [`BTreeMap`]s, this digest is identical across
-    /// processes and ranks for peer handshake verification.
     #[must_use]
     pub fn digest(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(GRAPH_DIGEST_DOMAIN);
-        // Serialization of `StepGraph` only involves standard deterministic primitives and BTreeMaps.
         if let Ok(bytes) = serde_json::to_vec(&self.0) {
-            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
             hasher.update(&bytes);
         }
         hasher.finalize().into()
@@ -66,7 +65,7 @@ impl VerifiedStepGraph {
     /// Lowercase 64-character hex encoding of [`VerifiedStepGraph::digest`].
     #[must_use]
     pub fn digest_hex(&self) -> String {
-        crate::weights::encode_hex_32(&self.digest())
+        crate::encode_hex_32(&self.digest())
     }
 }
 
@@ -75,7 +74,7 @@ impl VerifiedStepGraph {
 pub fn verify(graph: StepGraph) -> Result<VerifiedStepGraph, VerifyErrors> {
     let mut ctx = VerifyCtx::new(&graph);
     ctx.check_vars();
-    ctx.check_topology();
+    ctx.check_groups();
     ctx.check_modules();
     ctx.check_states();
     ctx.check_buffers();
@@ -93,22 +92,17 @@ pub fn verify(graph: StepGraph) -> Result<VerifiedStepGraph, VerifyErrors> {
 struct VerifyCtx<'a> {
     graph: &'a StepGraph,
     errors: VerifyErrors,
-    buffer_max_bytes: BTreeMap<String, u64>,
-    buffer_has_vars: BTreeSet<String>,
-    used_vars: BTreeSet<String>,
-    used_topology_groups: BTreeSet<String>,
-    used_states: BTreeSet<String>,
-    used_modules: BTreeSet<String>,
-    used_ops: BTreeSet<String>,
-    used_buffers: BTreeSet<String>,
-    step_written_buffers: BTreeSet<String>,
-    per_step_has_observable_write: BTreeMap<String, bool>,
-    load_written_weights: BTreeSet<String>,
-    written_carry_buffers: BTreeSet<String>,
-    op_is_collective: BTreeMap<String, bool>,
-    op_uses_vars: BTreeMap<String, BTreeSet<String>>,
-    op_param_max_offsets: BTreeMap<String, BTreeMap<String, u64>>,
-    op_param_launch_offsets: BTreeMap<String, BTreeMap<String, Option<BTreeSet<u64>>>>,
+    buffer_max_bytes: BTreeMap<BufId, u64>,
+    used_vars: BTreeSet<VarId>,
+    used_states: BTreeSet<StateId>,
+    used_modules: BTreeSet<ModuleId>,
+    used_ops: BTreeSet<OpId>,
+    used_buffers: BTreeSet<BufId>,
+    step_written_buffers: BTreeSet<BufId>,
+    per_step_has_observable_write: BTreeMap<ProgramId, bool>,
+    init_written_weights: BTreeSet<BufId>,
+    written_carry_buffers: BTreeSet<BufId>,
+    op_is_collective: BTreeMap<OpId, bool>,
 }
 
 impl<'a> VerifyCtx<'a> {
@@ -117,34 +111,36 @@ impl<'a> VerifyCtx<'a> {
             graph,
             errors: VerifyErrors::new(),
             buffer_max_bytes: BTreeMap::new(),
-            buffer_has_vars: BTreeSet::new(),
             used_vars: BTreeSet::new(),
-            used_topology_groups: BTreeSet::new(),
             used_states: BTreeSet::new(),
             used_modules: BTreeSet::new(),
             used_ops: BTreeSet::new(),
             used_buffers: BTreeSet::new(),
             step_written_buffers: BTreeSet::new(),
             per_step_has_observable_write: BTreeMap::new(),
-            load_written_weights: BTreeSet::new(),
+            init_written_weights: BTreeSet::new(),
             written_carry_buffers: BTreeSet::new(),
             op_is_collective: BTreeMap::new(),
-            op_uses_vars: BTreeMap::new(),
-            op_param_max_offsets: BTreeMap::new(),
-            op_param_launch_offsets: BTreeMap::new(),
         }
     }
 
-    fn check_expr(&mut self, subject: &str, expr: &ScalarExpr) -> Option<u64> {
-        expr.collect_vars(&mut self.used_vars);
+    /// Validates a graph-scoped [`DimExpr`] (only `VarId`, never `ParamIdx`) and returns its max bound.
+    fn check_graph_expr(&mut self, subject: &str, expr: &DimExpr) -> Option<u64> {
+        let mut referenced_vars = BTreeSet::new();
+        expr.collect_vars(&mut referenced_vars);
+        for id in referenced_vars {
+            if id.index() < self.graph.vars.len() {
+                self.used_vars.insert(id);
+            }
+        }
         match expr.max_bound(&self.graph.vars) {
             Ok(bound) => Some(bound),
             Err(err) => {
                 self.errors.push(Diagnostic::verify(
                     subject,
-                    "valid scalar expression over declared vars without overflow",
-                    err.clone(),
-                    err,
+                    "valid bounded graph-scoped DimExpr",
+                    err.to_string(),
+                    "invalid graph dimension expression",
                 ));
                 None
             }
@@ -152,187 +148,169 @@ impl<'a> VerifyCtx<'a> {
     }
 
     fn check_vars(&mut self) {
-        for (name, decl) in &self.graph.vars {
-            if name.is_empty() {
+        let mut seen = BTreeSet::new();
+        for (idx, var) in self.graph.vars.iter().enumerate() {
+            if var.name.is_empty() {
                 self.errors.push(Diagnostic::verify(
-                    "vars.<empty>",
+                    format!("vars[{idx}].name"),
                     "non-empty var name",
                     "empty string",
                     "var name must not be empty",
                 ));
-            }
-            if decl.max == 0 {
+            } else if !seen.insert(var.name.clone()) {
                 self.errors.push(Diagnostic::verify(
-                    format!("vars.{name}"),
-                    "max >= 1",
+                    format!("vars.{}", var.name),
+                    "unique var name",
+                    &var.name,
+                    "duplicate var name in StepGraph",
+                ));
+            }
+            if var.max == 0 {
+                self.errors.push(Diagnostic::verify(
+                    format!("vars.{}.max", var.name),
+                    ">= 1",
                     "0",
-                    "var upper bound must be at least 1",
+                    "var max upper bound must be positive",
                 ));
             }
         }
     }
 
-    fn check_topology(&mut self) {
-        for (group, &size) in &self.graph.topology.groups {
-            if group.is_empty() {
+    fn check_groups(&mut self) {
+        let mut seen = BTreeSet::new();
+        for (idx, group) in self.graph.groups.iter().enumerate() {
+            if group.name.is_empty() {
                 self.errors.push(Diagnostic::verify(
-                    "topology.groups.<empty>",
+                    format!("groups[{idx}].name"),
                     "non-empty group name",
                     "empty string",
                     "topology group name must not be empty",
                 ));
-            }
-            if size == 0 {
+            } else if !seen.insert(group.name.clone()) {
                 self.errors.push(Diagnostic::verify(
-                    format!("topology.groups.{group}"),
-                    "group size >= 1",
+                    format!("groups.{}", group.name),
+                    "unique topology group name",
+                    &group.name,
+                    "duplicate topology group name",
+                ));
+            }
+            if group.size == 0 {
+                self.errors.push(Diagnostic::verify(
+                    format!("groups.{}.size", group.name),
+                    ">= 1",
                     "0",
-                    "topology group size must be at least 1",
+                    "topology group size must be positive",
                 ));
             }
         }
     }
 
     fn check_unused(&mut self) {
-        for name in self.graph.vars.keys() {
-            if !self.used_vars.contains(name) {
+        for (idx, var) in (0u32..).zip(&self.graph.vars) {
+            let id = VarId(idx);
+            if !self.used_vars.contains(&id) {
                 self.errors.push(Diagnostic::verify(
-                    format!("vars.{name}"),
-                    "referenced by at least one buffer, launch, or program",
+                    format!("vars.{}", var.name),
+                    "referenced by at least one buffer or program call",
                     "unused",
-                    "declared var is never referenced",
+                    "declared var is never used",
                 ));
             }
         }
-        for group in self.graph.topology.groups.keys() {
-            if !self.used_topology_groups.contains(group) {
+        // Note: declared topology `groups` are intentionally allowed without in-graph
+        // StateShard/Peer/Collective references because external `WeightBindings` validate
+        // group-sharded weight bindings (`WeightShard` / `ByGroup`) against `graph.groups`.
+        for (idx, module) in (0u32..).zip(&self.graph.modules) {
+            let id = ModuleId(idx);
+            if !self.used_modules.contains(&id) {
                 self.errors.push(Diagnostic::verify(
-                    format!("topology.groups.{group}"),
-                    "referenced by at least one shard, peer buffer, or collective",
+                    format!("modules.{}", module.name),
+                    "referenced by at least one op kernel launch",
                     "unused",
-                    "declared topology group is never referenced",
+                    "declared module is never used",
                 ));
             }
         }
-        for name in self.graph.states.keys() {
-            if !self.used_states.contains(name) {
+        for (idx, state) in (0u32..).zip(&self.graph.states) {
+            let id = StateId(idx);
+            if !self.used_states.contains(&id) {
                 self.errors.push(Diagnostic::verify(
-                    format!("states.{name}"),
+                    format!("states.{}", state.name),
                     "referenced by at least one program call",
                     "unused",
                     "declared state is never used",
                 ));
             }
         }
-        for name in self.graph.modules.keys() {
-            if !self.used_modules.contains(name) {
+        for (idx, op) in (0u32..).zip(&self.graph.ops) {
+            let id = OpId(idx);
+            if !self.used_ops.contains(&id) {
                 self.errors.push(Diagnostic::verify(
-                    format!("modules.{name}"),
-                    "referenced by at least one kernel launch",
-                    "unused",
-                    "declared module is never referenced",
-                ));
-            }
-        }
-        for name in self.graph.ops.keys() {
-            if !self.used_ops.contains(name) {
-                self.errors.push(Diagnostic::verify(
-                    format!("ops.{name}"),
-                    "invoked by at least one program call",
+                    format!("ops.{}", op.name),
+                    "called by at least one program",
                     "unused",
                     "declared op is never called",
                 ));
             }
         }
-        for (prog_name, &has_write) in &self.per_step_has_observable_write {
-            if !has_write {
+        for (idx, buf) in (0u32..).zip(&self.graph.buffers) {
+            let id = BufId(idx);
+            if !self.used_buffers.contains(&id) {
                 self.errors.push(Diagnostic::verify(
-                    format!("programs.{prog_name}"),
-                    "at least one Output, InOut, Carry, or State write in Step program",
-                    "no observable writes",
-                    "Step program writes no Output, InOut, Carry, or State",
+                    format!("buffers.{}", buf.name),
+                    "referenced by at least one program call",
+                    "unused",
+                    "declared buffer is never used",
+                ));
+            }
+            if matches!(
+                buf.kind,
+                BufferKind::Weight {
+                    origin: WeightOrigin::Derived
+                }
+            ) && !self.init_written_weights.contains(&id)
+            {
+                self.errors.push(Diagnostic::verify(
+                    format!("buffers.{}", buf.name),
+                    "written by at least one Init program",
+                    "never written in Init",
+                    "Derived Weight buffer must be initialized by an Init program",
+                ));
+            }
+            if matches!(buf.kind, BufferKind::Io(Access::Out))
+                && !self.step_written_buffers.contains(&id)
+            {
+                self.errors.push(Diagnostic::verify(
+                    format!("buffers.{}", buf.name),
+                    "written by at least one Step program",
+                    "never written in Step",
+                    "Output buffer is never written by any Step program",
+                ));
+            }
+            if matches!(buf.kind, BufferKind::Carry) && !self.written_carry_buffers.contains(&id) {
+                self.errors.push(Diagnostic::verify(
+                    format!("buffers.{}", buf.name),
+                    "written by at least one Init or Step program",
+                    "never written",
+                    "Carry buffer is never written by any program",
                 ));
             }
         }
-        for (name, buf) in &self.graph.buffers {
-            if matches!(buf.kind, BufferKind::Weight { bind: None })
-                && !self.load_written_weights.contains(name)
+        for (idx, prog) in (0u32..).zip(&self.graph.programs) {
+            let pid = ProgramId(idx);
+            if matches!(prog.kind, ProgramKind::Step { .. })
+                && !self
+                    .per_step_has_observable_write
+                    .get(&pid)
+                    .copied()
+                    .unwrap_or(false)
             {
                 self.errors.push(Diagnostic::verify(
-                    format!("buffers.{name}"),
-                    "initialized by at least one Derive or Once program call",
-                    "uninitialized derived Weight",
-                    "derived Weight buffer with bind = None is never written by any Derive or Once program",
+                    format!("programs.{}", prog.name),
+                    "at least one write to Io(Out|InOut), Carry, or State",
+                    "no observable writes",
+                    "Step program produces no observable output or persistent state mutation",
                 ));
-            }
-            if matches!(buf.kind, BufferKind::Output { .. })
-                && !self.step_written_buffers.contains(name)
-            {
-                self.errors.push(Diagnostic::verify(
-                    format!("buffers.{name}"),
-                    "written by at least one Step program call",
-                    "unwritten",
-                    "declared Output buffer is never written by any Step program",
-                ));
-                continue;
-            }
-            if matches!(buf.kind, BufferKind::Carry)
-                && self.used_buffers.contains(name)
-                && !self.written_carry_buffers.contains(name)
-            {
-                self.errors.push(Diagnostic::verify(
-                    format!("buffers.{name}"),
-                    "written or initialized by at least one program call",
-                    "read-only without any writer",
-                    "declared Carry buffer is read but never written or initialized by any program",
-                ));
-            }
-            if self.used_buffers.contains(name) {
-                continue;
-            }
-            match buf.kind {
-                BufferKind::Input { .. } => {
-                    self.errors.push(Diagnostic::verify(
-                        format!("buffers.{name}"),
-                        "referenced by at least one Step program call",
-                        "unused",
-                        "declared Input buffer is never used",
-                    ));
-                }
-                BufferKind::InOut | BufferKind::Carry => {
-                    self.errors.push(Diagnostic::verify(
-                        format!("buffers.{name}"),
-                        "referenced by at least one program call",
-                        "unused",
-                        "declared InOut or Carry buffer is never used",
-                    ));
-                }
-                BufferKind::Workspace => {
-                    self.errors.push(Diagnostic::verify(
-                        format!("buffers.{name}"),
-                        "referenced by at least one program call",
-                        "unused",
-                        "declared Workspace buffer is never used",
-                    ));
-                }
-                BufferKind::Source { .. } => {
-                    self.errors.push(Diagnostic::verify(
-                        format!("buffers.{name}"),
-                        "consumed by at least one Derive program call",
-                        "unused",
-                        "declared Source buffer is never used",
-                    ));
-                }
-                BufferKind::Peer { .. } => {
-                    self.errors.push(Diagnostic::verify(
-                        format!("buffers.{name}"),
-                        "referenced by at least one lane-0 program call",
-                        "unused",
-                        "declared Peer buffer is never used",
-                    ));
-                }
-                // Resident Weight buffers may remain declared across hot-reload profile swaps.
-                BufferKind::Weight { .. } | BufferKind::Output { .. } => {}
             }
         }
     }
@@ -381,10 +359,6 @@ pub fn parse_target_sm(s: &str) -> Option<(u32, Option<char>)> {
 
 /// Checks whether a compiled module `target_sm` can execute on a GPU with compute capability
 /// `(device_major, device_minor)`.
-///
-/// Architecture-specific `sm_XXa` artifacts execute only on exact `sm_XX` (for example,
-/// `sm_100a` is rejected on `sm_120`); non-`a` tags require matching major SM family and
-/// `device_arch >= target_arch`.
 pub fn target_sm_compatible_with_device(tag: &str, device_major: u32, device_minor: u32) -> bool {
     let Some((arch, suffix)) = parse_target_sm(tag) else {
         return false;
@@ -398,15 +372,13 @@ pub fn target_sm_compatible_with_device(tag: &str, device_major: u32, device_min
     }
 }
 
-pub(crate) fn is_valid_target_sm(s: &str) -> bool {
+/// Returns `true` when `s` is a valid NVIDIA SM architecture tag.
+pub fn is_valid_target_sm(s: &str) -> bool {
     parse_target_sm(s).is_some()
 }
 
 /// Checks whether a set of `target_sm` tags can all execute on at least one common NVIDIA GPU.
-///
-/// Compiled cubins are binary-compatible only within the same major SM family (`arch / 10`),
-/// and architecture-specific `sm_XXa` artifacts execute only on exact `sm_XX`.
-pub(crate) fn target_sms_compatible<'a>(tags: impl IntoIterator<Item = &'a str>) -> bool {
+pub fn target_sms_compatible<'a>(tags: impl IntoIterator<Item = &'a str>) -> bool {
     let mut major: Option<u32> = None;
     let mut min_arch = 0u32;
     let mut max_arch = u32::MAX;
@@ -435,7 +407,255 @@ pub(crate) fn target_sms_compatible<'a>(tags: impl IntoIterator<Item = &'a str>)
     true
 }
 
-/// Validates a standalone lowercase 64-hex SHA-256 digest (used by candidate utilities).
-pub(crate) fn is_valid_sha256(s: &str) -> bool {
+/// Validates a standalone lowercase 64-hex SHA-256 digest.
+pub fn is_valid_sha256(s: &str) -> bool {
     is_valid_sha256_hex(s)
+}
+
+/// Statically verifies that `candidate` preserves all `Engine::swap_graph` compatibility
+/// invariants relative to `base`: identical topology groups, dynamic states, resident
+/// `Weight`/`Staging`/`Carry` buffers, and `Init` programs (with their invoked ops and modules).
+pub fn verify_swap_graph_compatible_cpu(
+    base: &StepGraph,
+    candidate: &StepGraph,
+) -> Result<(), VerifyErrors> {
+    let mut errors = VerifyErrors::new();
+
+    if base.groups != candidate.groups {
+        errors.push(Diagnostic::verify(
+            "swap_graph.groups",
+            format!("{:?}", base.groups),
+            format!("{:?}", candidate.groups),
+            "candidate altered topology groups (breaks swap_graph compatibility)",
+        ));
+    }
+    if base.states != candidate.states {
+        errors.push(Diagnostic::verify(
+            "swap_graph.states",
+            "identical StateDecl layout",
+            "modified states",
+            "candidate altered persistent state declarations (breaks swap_graph compatibility)",
+        ));
+    }
+
+    let base_resident: BTreeMap<&str, &crate::ir::BufferDecl> = base
+        .buffers
+        .iter()
+        .filter(|b| {
+            matches!(
+                b.kind,
+                BufferKind::Weight { .. } | BufferKind::Staging | BufferKind::Carry
+            )
+        })
+        .map(|b| (b.name.as_str(), b))
+        .collect();
+    let cand_resident: BTreeMap<&str, &crate::ir::BufferDecl> = candidate
+        .buffers
+        .iter()
+        .filter(|b| {
+            matches!(
+                b.kind,
+                BufferKind::Weight { .. } | BufferKind::Staging | BufferKind::Carry
+            )
+        })
+        .map(|b| (b.name.as_str(), b))
+        .collect();
+
+    for (name, base_buf) in &base_resident {
+        match cand_resident.get(name) {
+            Some(cand_buf) if *cand_buf == *base_buf => {}
+            Some(_) => errors.push(Diagnostic::verify(
+                format!("swap_graph.buffers.{name}"),
+                "unchanged resident Weight/Staging/Carry declaration",
+                "modified buffer declaration",
+                "candidate modified a resident buffer (breaks swap_graph compatibility)",
+            )),
+            None => errors.push(Diagnostic::verify(
+                format!("swap_graph.buffers.{name}"),
+                "present resident Weight/Staging/Carry buffer",
+                "removed",
+                "candidate removed a resident buffer (breaks swap_graph compatibility)",
+            )),
+        }
+    }
+    for name in cand_resident.keys() {
+        if !base_resident.contains_key(name) {
+            errors.push(Diagnostic::verify(
+                format!("swap_graph.buffers.{name}"),
+                "no newly introduced resident Weight/Staging/Carry buffers",
+                *name,
+                "candidate introduced a new resident buffer (breaks swap_graph compatibility)",
+            ));
+        }
+    }
+
+    // Init programs (plus all ops and modules they invoke) must remain semantically identical.
+    let cand_inits: BTreeMap<&str, &crate::ir::ProgramDecl> = candidate
+        .programs
+        .iter()
+        .filter(|p| matches!(p.kind, ProgramKind::Init))
+        .map(|p| (p.name.as_str(), p))
+        .collect();
+
+    for base_prog in base
+        .programs
+        .iter()
+        .filter(|p| matches!(p.kind, ProgramKind::Init))
+    {
+        let Some(cand_prog) = cand_inits.get(base_prog.name.as_str()) else {
+            errors.push(Diagnostic::verify(
+                format!("swap_graph.programs.{}", base_prog.name),
+                "unchanged load-time Init program",
+                "removed",
+                "candidate removed a load-time Init program (breaks swap_graph compatibility)",
+            ));
+            continue;
+        };
+        if !init_programs_equivalent(base, base_prog, candidate, cand_prog) {
+            errors.push(Diagnostic::verify(
+                format!("swap_graph.programs.{}", base_prog.name),
+                "unchanged load-time Init program, ops, and modules",
+                "modified",
+                "candidate altered a load-time Init program or its invoked ops/modules",
+            ));
+        }
+    }
+    for name in cand_inits.keys() {
+        if !base
+            .programs
+            .iter()
+            .any(|p| matches!(p.kind, ProgramKind::Init) && p.name == *name)
+        {
+            errors.push(Diagnostic::verify(
+                format!("swap_graph.programs.{name}"),
+                "no newly introduced Init program",
+                *name,
+                "candidate introduced a new load-time Init program",
+            ));
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+fn init_programs_equivalent(
+    base: &StepGraph,
+    base_prog: &crate::ir::ProgramDecl,
+    cand: &StepGraph,
+    cand_prog: &crate::ir::ProgramDecl,
+) -> bool {
+    if base_prog.calls.len() != cand_prog.calls.len() {
+        return false;
+    }
+    for (bc, cc) in base_prog.calls.iter().zip(cand_prog.calls.iter()) {
+        if bc.lane != cc.lane || bc.after != cc.after || bc.args.len() != cc.args.len() {
+            return false;
+        }
+        let (Some(bo), Some(co)) = (base.op(bc.op), cand.op(cc.op)) else {
+            return false;
+        };
+        if bo.name != co.name || bo.params != co.params || bo.locals != co.locals {
+            return false;
+        }
+        if bo.launches.len() != co.launches.len() {
+            return false;
+        }
+        for (bl, cl) in bo.launches.iter().zip(co.launches.iter()) {
+            if bl.when != cl.when {
+                return false;
+            }
+            match (&bl.action, &cl.action) {
+                (
+                    LaunchAction::Kernel {
+                        module: bm,
+                        entry: be,
+                        grid: bg,
+                        block: bb,
+                        shared_mem: bs,
+                        cluster: bcl,
+                        pdl: bpdl,
+                        args: bargs,
+                    },
+                    LaunchAction::Kernel {
+                        module: cm,
+                        entry: ce,
+                        grid: cg,
+                        block: cb,
+                        shared_mem: cs,
+                        cluster: ccl,
+                        pdl: cpdl,
+                        args: cargs,
+                    },
+                ) => {
+                    if be != ce
+                        || bg != cg
+                        || bb != cb
+                        || bs != cs
+                        || bcl != ccl
+                        || bpdl != cpdl
+                        || bargs != cargs
+                    {
+                        return false;
+                    }
+                    if base.module(*bm) != cand.module(*cm) {
+                        return false;
+                    }
+                }
+                (a, b) if a == b => {}
+                _ => return false,
+            }
+        }
+        for (ba, ca) in bc.args.iter().zip(cc.args.iter()) {
+            match (ba, ca) {
+                (
+                    crate::ir::CallArg::Buffer {
+                        buf: bb,
+                        byte_offset: boff,
+                    },
+                    crate::ir::CallArg::Buffer {
+                        buf: cb,
+                        byte_offset: coff,
+                    },
+                ) => {
+                    if boff != coff
+                        || base.buf(*bb).map(|b| &b.name) != cand.buf(*cb).map(|b| &b.name)
+                    {
+                        return false;
+                    }
+                }
+                (
+                    crate::ir::CallArg::State {
+                        state: bs,
+                        byte_offset: boff,
+                    },
+                    crate::ir::CallArg::State {
+                        state: cs,
+                        byte_offset: coff,
+                    },
+                ) => {
+                    if boff != coff
+                        || base.state(*bs).map(|s| &s.name) != cand.state(*cs).map(|s| &s.name)
+                    {
+                        return false;
+                    }
+                }
+                (crate::ir::CallArg::Dim(bd), crate::ir::CallArg::Dim(cd)) => {
+                    if bd != cd {
+                        return false;
+                    }
+                }
+                (crate::ir::CallArg::Const(bc), crate::ir::CallArg::Const(cc)) => {
+                    if bc != cc {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
 }

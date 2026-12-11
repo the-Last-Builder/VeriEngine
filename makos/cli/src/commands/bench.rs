@@ -9,13 +9,12 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use makos_cuda::{KernelTimingRecord, ResidentCacheConfig};
+use makos_cuda::debug::L2CacheFlusher;
+use makos_cuda::{CacheSession, CacheSessionConfig, CuptiSession, KernelTimingRecord};
+use makos_opt::{OpCandidate, apply_patch, compile_recipe, load_recipe_file};
 use makos_pool::{Lease, StateSpec};
 use makos_runtime::{GpuModelRunner, ModelRuntimeBundle, map_pool_err};
-use makos_step::{
-    Candidate, StepGraph, VerifiedStepGraph, compile_recipe, load_recipe_file, splice_candidate,
-    verify_swap_graph_compatible_cpu,
-};
+use makos_step::{StepGraph, VerifiedStepGraph, verify_swap_graph_compatible_cpu};
 use makos_verify::{
     BenchConfig, BenchSide, BucketMeasurement, CommandReport, FactLine, GuardMeasurement,
     ProfileKernelEvent, SandboxOutcome, Verdict, VerifyError, WorkloadBucket, WorkloadSpec,
@@ -38,6 +37,7 @@ pub struct GpuBenchSide<'r, 'b> {
     profile_name: String,
     warmup: usize,
     samples: usize,
+    l2_flusher: Option<L2CacheFlusher>,
     last_l2_flush_bytes: usize,
     cupti_source: String,
 }
@@ -59,6 +59,7 @@ impl<'r, 'b> GpuBenchSide<'r, 'b> {
             profile_name,
             warmup,
             samples: samples.max(1),
+            l2_flusher: None,
             last_l2_flush_bytes: 0,
             cupti_source: "none".to_owned(),
         }
@@ -147,135 +148,143 @@ impl<'r, 'b> GpuBenchSide<'r, 'b> {
         };
         let prefix_len = ctx_tokens.saturating_sub(max_q_per_seq);
 
-        let resident = self.runner.cuda_engine().resident_arc();
-        resident.with_cache_session(ResidentCacheConfig::ephemeral(), |session| {
-            // 1. Allocate strictly independent physical KV leases per sequence.
-            let mut leases: Vec<Lease> = Vec::with_capacity(actual_seqs);
-            for _ in 0..actual_seqs {
-                let (lease, plan) = self
-                    .runner
-                    .pool()
-                    .lease(session.cache_mut(), ctx_tokens)
-                    .map_err(map_pool_err)?;
-                self.runner.cuda_engine().apply_copy_plan_async(&plan)?;
-                leases.push(lease);
-            }
-
-            // 2. Populate each independent sequence's KV prefix using deterministic real tokens.
-            if prefix_len > 0 {
-                for (seq_idx, lease) in leases.iter_mut().enumerate() {
-                    let prefix_toks = deterministic_tokens(seq_idx, 0, prefix_len, vocab);
-                    let _ = self.runner.ingest_prompt_chunks(lease, &prefix_toks, 0)?;
-                }
-            }
-
-            // Snapshot mutable PerSeq / Carry state after prefix population so every warmup and
-            // timed iteration starts from identical writable state.
-            let per_seq_names = self.runner.state_layout().per_seq_states.clone();
-            let state_snapshot =
-                BenchStateSnapshot::capture(self.runner.cuda_engine(), &per_seq_names, &leases)?;
-
-            // 3. Build the exact step batch for this bucket.
-            let lease_refs: Vec<&Lease> = leases.iter().collect();
-            let owned_chunks: Vec<Vec<u32>>;
-            let batch = if is_single_token_step {
-                let toks: Vec<u32> = (0..actual_seqs)
-                    .map(|s| deterministic_token(s, prefix_len, vocab))
-                    .collect();
-                let positions: Vec<u32> = vec![prefix_len as u32; actual_seqs];
-                self.runner
-                    .build_single_token_batch(&lease_refs, &toks, &positions)
-            } else {
-                let base_q = query_tokens / actual_seqs;
-                let rem_q = query_tokens % actual_seqs;
-                owned_chunks = (0..actual_seqs)
-                    .map(|s| {
-                        let q = base_q + usize::from(s < rem_q);
-                        deterministic_tokens(s, prefix_len, q, vocab)
-                    })
-                    .collect();
-                let chunk_refs: Vec<(&[u32], usize)> = owned_chunks
-                    .iter()
-                    .map(|c| (c.as_slice(), prefix_len))
-                    .collect();
-                self.runner
-                    .build_multi_prompt_batch(&lease_refs, &chunk_refs)
-            };
-
-            // 4. Warmup runs: capture CUDA Graph under CUPTI on the final warmup pass so
-            //    `sample_idx == 0` replays an already-attributed graph with zero capture skew.
-            for w_idx in 0..self.warmup {
-                state_snapshot.restore(self.runner.cuda_engine())?;
-                let capture_warmup_cupti = w_idx + 1 == self.warmup;
-                let cupti_on = capture_warmup_cupti
-                    && self.runner.cuda_engine_mut().begin_cupti_trace().is_ok();
-                let res = self.runner.exec_batch_logits(&batch);
-                if cupti_on {
-                    let _ = self.runner.cuda_engine_mut().end_cupti_trace();
-                }
-                let _ = res?;
-            }
-
-            // 5. Timed runs with state restoration + 8x L2 cache flush + CUPTI timing.
-            let mut sample_us = Vec::with_capacity(self.samples);
-            let mut repr_logits = Vec::new();
-            let mut repr_events = Vec::new();
-
-            for sample_idx in 0..self.samples {
-                state_snapshot.restore(self.runner.cuda_engine())?;
-                let flushed = self.runner.cuda_engine_mut().flush_l2_cache()?;
-                self.last_l2_flush_bytes = flushed;
-
-                let cupti_active = self.runner.cuda_engine_mut().begin_cupti_trace().is_ok();
-                let wall_t0 = Instant::now();
-                let exec_res = self.runner.exec_batch_logits(&batch);
-                let wall_us = wall_t0.elapsed().as_secs_f64() * 1e6;
-
-                let cupti_capture = if cupti_active {
-                    self.runner.cuda_engine_mut().end_cupti_trace().ok()
-                } else {
-                    None
-                };
-                let logits_rows = exec_res?;
-
-                let mut measured_us = wall_us;
-                if let Some(capture) = cupti_capture {
-                    self.cupti_source = capture.timestamp_source.as_str().to_owned();
-                    if let Some(gpu_us) = cupti_span_us(&capture.records) {
-                        measured_us = gpu_us;
-                    }
-                    if sample_idx == 0 {
-                        repr_events = capture
-                            .records
-                            .iter()
-                            .map(kernel_timing_to_profile_event)
-                            .collect();
-                    }
-                }
-
-                sample_us.push(measured_us);
-                if sample_idx == 0 {
-                    // Concatenate ALL sequences' logits so grid-truncation bugs on seq >= 1 are caught.
-                    repr_logits = logits_rows.into_iter().flatten().collect();
-                }
-            }
-
-            drop(leases);
-            let _ = self
+        let mut session = CacheSession::open(
+            self.runner.cuda_engine().state_pools_arc(),
+            CacheSessionConfig::ephemeral(),
+        )?;
+        // 1. Allocate strictly independent physical KV leases per sequence.
+        let mut leases: Vec<Lease> = Vec::with_capacity(actual_seqs);
+        for _ in 0..actual_seqs {
+            let (lease, plan) = self
                 .runner
                 .pool()
-                .poll(session.cache_mut())
+                .lease(session.cache_mut(), ctx_tokens)
                 .map_err(map_pool_err)?;
+            self.runner.cuda_engine().apply_copy_plan_async(&plan)?;
+            leases.push(lease);
+        }
 
-            let p50 = median_f64(&sample_us);
-            Ok(BucketMeasurement {
-                bucket_id: bucket_id.to_owned(),
-                p50_us: p50,
-                sample_us,
-                actual_shape: Some((actual_seqs, query_tokens, ctx_tokens)),
-                output_logits: repr_logits,
-                cupti_events: repr_events,
-            })
+        // 2. Populate each independent sequence's KV prefix using deterministic real tokens.
+        if prefix_len > 0 {
+            for (seq_idx, lease) in leases.iter_mut().enumerate() {
+                let prefix_toks = deterministic_tokens(seq_idx, 0, prefix_len, vocab);
+                let _ = self.runner.ingest_prompt_chunks(lease, &prefix_toks, 0)?;
+            }
+        }
+
+        // Snapshot mutable PerSeq / Carry state after prefix population so every warmup and
+        // timed iteration starts from identical writable state.
+        let per_seq_names = self.runner.state_layout().per_seq_states.clone();
+        let state_snapshot =
+            BenchStateSnapshot::capture(self.runner.cuda_engine(), &per_seq_names, &leases)?;
+
+        // 3. Build the exact step batch for this bucket.
+        let lease_refs: Vec<&Lease> = leases.iter().collect();
+        let owned_chunks: Vec<Vec<u32>>;
+        let batch = if is_single_token_step {
+            let toks: Vec<u32> = (0..actual_seqs)
+                .map(|s| deterministic_token(s, prefix_len, vocab))
+                .collect();
+            let positions: Vec<u32> = vec![prefix_len as u32; actual_seqs];
+            self.runner
+                .build_single_token_batch(&lease_refs, &toks, &positions)
+        } else {
+            let base_q = query_tokens / actual_seqs;
+            let rem_q = query_tokens % actual_seqs;
+            owned_chunks = (0..actual_seqs)
+                .map(|s| {
+                    let q = base_q + usize::from(s < rem_q);
+                    deterministic_tokens(s, prefix_len, q, vocab)
+                })
+                .collect();
+            let chunk_refs: Vec<(&[u32], usize)> = owned_chunks
+                .iter()
+                .map(|c| (c.as_slice(), prefix_len))
+                .collect();
+            self.runner
+                .build_multi_prompt_batch(&lease_refs, &chunk_refs)
+        };
+
+        // 4. Warmup runs: capture CUDA Graph under CUPTI on the final warmup pass so
+        //    `sample_idx == 0` replays an already-attributed graph with zero capture skew.
+        for w_idx in 0..self.warmup {
+            state_snapshot.restore(self.runner.cuda_engine())?;
+            let capture_warmup_cupti = w_idx + 1 == self.warmup;
+            let cupti_session = if capture_warmup_cupti {
+                CuptiSession::start(self.runner.cuda_engine()).ok()
+            } else {
+                None
+            };
+            let res = self.runner.exec_batch_logits(&batch);
+            if let Some(cupti) = cupti_session {
+                let _ = cupti.finish(self.runner.cuda_engine());
+            }
+            let _ = res?;
+        }
+
+        // 5. Timed runs with state restoration + 8x L2 cache flush + CUPTI timing.
+        let mut sample_us = Vec::with_capacity(self.samples);
+        let mut repr_logits = Vec::new();
+        let mut repr_events = Vec::new();
+        if self.l2_flusher.is_none() {
+            self.l2_flusher = Some(L2CacheFlusher::new(std::sync::Arc::clone(
+                self.runner.cuda_engine().context(),
+            ))?);
+        }
+
+        for sample_idx in 0..self.samples {
+            state_snapshot.restore(self.runner.cuda_engine())?;
+            if let Some(ref mut flusher) = self.l2_flusher {
+                self.last_l2_flush_bytes = flusher.flush(self.runner.cuda_engine())?;
+            }
+
+            let cupti_session = CuptiSession::start(self.runner.cuda_engine()).ok();
+            let wall_t0 = Instant::now();
+            let exec_res = self.runner.exec_batch_logits(&batch);
+            let wall_us = wall_t0.elapsed().as_secs_f64() * 1e6;
+
+            let cupti_capture =
+                cupti_session.and_then(|cupti| cupti.finish(self.runner.cuda_engine()).ok());
+            let logits_rows = exec_res?;
+
+            let mut measured_us = wall_us;
+            if let Some(capture) = cupti_capture {
+                self.cupti_source = capture.timestamp_source.as_str().to_owned();
+                if let Some(gpu_us) = cupti_span_us(&capture.records) {
+                    measured_us = gpu_us;
+                }
+                if sample_idx == 0 {
+                    repr_events = capture
+                        .records
+                        .iter()
+                        .map(kernel_timing_to_profile_event)
+                        .collect();
+                }
+            }
+
+            sample_us.push(measured_us);
+            if sample_idx == 0 {
+                // Concatenate ALL sequences' logits so grid-truncation bugs on seq >= 1 are caught.
+                repr_logits = logits_rows.into_iter().flatten().collect();
+            }
+        }
+
+        drop(leases);
+        let _ = self
+            .runner
+            .pool()
+            .poll(session.cache_mut())
+            .map_err(map_pool_err)?;
+        session.shutdown()?;
+
+        let p50 = median_f64(&sample_us);
+        Ok(BucketMeasurement {
+            bucket_id: bucket_id.to_owned(),
+            p50_us: p50,
+            sample_us,
+            actual_shape: Some((actual_seqs, query_tokens, ctx_tokens)),
+            output_logits: repr_logits,
+            cupti_events: repr_events,
         })
     }
 }
@@ -411,8 +420,7 @@ pub(super) fn exec_bench(
             base_verified
                 .graph()
                 .modules
-                .values()
-                .next()
+                .first()
                 .map(|m| m.target_sm.clone())
         })
         .unwrap_or_else(|| "unknown".to_owned());
@@ -433,8 +441,8 @@ pub(super) fn exec_bench(
             .graph()
             .programs
             .iter()
-            .find(|(_, p)| matches!(p.kind, makos_step::ProgramKind::Step { .. }))
-            .map(|(k, _)| k.as_str())
+            .find(|p| matches!(p.kind, makos_step::ProgramKind::Step { .. }))
+            .map(|p| p.name.as_str())
             .unwrap_or("step");
         let caps = bundle.package.capabilities();
         let has_per_seq = has_per_seq_state(&bundle.package.state_specs());
@@ -449,7 +457,7 @@ pub(super) fn exec_bench(
     };
 
     let mut facts: Vec<FactLine> = Vec::new();
-    let mut safe_candidates: Vec<(String, Candidate)> = Vec::new();
+    let mut safe_candidates: Vec<(String, OpCandidate)> = Vec::new();
     let mut sandbox_rejected: Vec<(String, SandboxOutcome)> = Vec::new();
     let recipe_graph_opt = whole_graph_candidates.first().map(|(_, g)| g.graph());
 
@@ -521,10 +529,23 @@ pub(super) fn exec_bench(
         args.warmup,
         args.samples,
     );
+    let serving = bundle.package.serving_bindings();
+    let first_role = serving.program_batches.values().next();
+    let when_var = args
+        .when_var
+        .clone()
+        .or_else(|| first_role.map(|r| r.tokens_var.clone()));
+    let when_var_is_seqs = when_var.as_deref().is_some_and(|w| {
+        serving
+            .program_batches
+            .values()
+            .any(|r| r.seqs_var.as_deref() == Some(w))
+    });
     let bench_cfg = BenchConfig {
         correctness_max_abs: args.correctness_max_abs,
         guard_max_regression_ratio: args.guard_max_regression,
-        when_var: args.when_var.clone(),
+        when_var,
+        when_var_is_seqs,
         ..BenchConfig::default()
     };
     let (report, confirmed_graph) = run_bench_suite_with_graphs(
@@ -563,7 +584,7 @@ pub(super) fn exec_bench(
         facts.push(
             FactLine::new("candidate", None)
                 .field("name", &cand.name)
-                .field("status", &cand.status)
+                .field("status", cand.status.as_str())
                 .field("speedup_pct", format!("{:.2}", cand.speedup_pct))
                 .field("max_abs_diff", format!("{:.3e}", cand.max_abs_diff)),
         );
@@ -754,10 +775,10 @@ fn effective_max_batch_seqs(max_batch_seqs: usize, per_seq_slots: u32, has_per_s
 fn select_sandbox_base_graph<'a>(
     base: &'a StepGraph,
     recipe_graph: Option<&'a StepGraph>,
-    candidate: &Candidate,
+    candidate: &OpCandidate,
 ) -> &'a StepGraph {
     if let Some(rec) = recipe_graph
-        && splice_candidate(rec, candidate).is_ok()
+        && apply_patch(rec, &candidate.op, &candidate.patch).is_ok()
     {
         return rec;
     }
@@ -821,19 +842,6 @@ mod tests {
         }];
         assert!(!has_per_seq_state(&paged_only));
 
-        let paged_and_fixed = vec![
-            StateSpec::Paged {
-                name: "kv".to_owned(),
-                bytes_per_token: 256,
-                tokens_per_page: 16,
-            },
-            StateSpec::Fixed {
-                name: "global".to_owned(),
-                bytes: 64,
-            },
-        ];
-        assert!(!has_per_seq_state(&paged_and_fixed));
-
         let hybrid = vec![
             StateSpec::Paged {
                 name: "kv".to_owned(),
@@ -865,53 +873,47 @@ mod tests {
     fn select_sandbox_base_graph_handles_fused_and_pruned_ops() {
         use std::collections::BTreeMap;
 
+        use makos_opt::{
+            FusePatternSpec, GraphPass, OpPatch, OptRecipe, PatchProvenance, PatternArgBinding,
+            ProvenanceKind,
+        };
         use makos_step::{
-            BatchRole, CandidateProvenance, CandidateTarget, DType, FusePatternSpec, InputRole,
-            LaunchArg, LaunchDecl, LaunchTarget, ModuleDecl, ModuleKind, OpDecl, OpImpl, OpParam,
-            OutputRole, ParamAccess, ParamKind, PatternArgBinding, ProvenanceKind, RecipeTransform,
-            ScalarExpr, StepBuilder, StepRecipe,
+            Access, DType, DimExpr, KernelArg, LaunchAction, LaunchSpec, ModuleDecl, ModuleId,
+            ModuleKind, OpParam, ParamIdx, ParamKind, StepBuilder,
         };
 
-        let tok = || ScalarExpr::var("tokens");
-        let make_cand = |op_name: &str, mod_name: &str, ch: char| Candidate {
-            target: CandidateTarget::Op(op_name.to_owned()),
-            provenance: CandidateProvenance {
-                kind: ProvenanceKind::Authored,
-                target_sm: "sm_120".to_owned(),
-                repro_cmd: "build".to_owned(),
-            },
-            modules: BTreeMap::from([(
-                mod_name.to_owned(),
-                ModuleDecl {
+        let make_cand = |op_name: &str, mod_name: &str, ch: char| OpCandidate {
+            op: op_name.to_owned(),
+            patch: OpPatch {
+                provenance: PatchProvenance {
+                    kind: ProvenanceKind::Authored,
+                    target_sm: "sm_120".to_owned(),
+                    repro_cmd: "build".to_owned(),
+                },
+                modules: vec![ModuleDecl {
+                    name: mod_name.to_owned(),
                     sha256: std::iter::repeat_n(ch, 64).collect(),
                     source: format!("{mod_name}.cubin"),
                     kind: ModuleKind::Cubin,
                     target_sm: "sm_120".to_owned(),
-                },
-            )]),
-            implementation: OpImpl {
-                scratch: BTreeMap::new(),
-                launches: vec![LaunchDecl {
-                    target: LaunchTarget::Kernel {
-                        module: mod_name.to_owned(),
+                }],
+                locals: Vec::new(),
+                launches: vec![LaunchSpec {
+                    action: LaunchAction::Kernel {
+                        module: ModuleId(0),
                         entry: "k_u".to_owned(),
+                        grid: [
+                            DimExpr::Param(ParamIdx(2)),
+                            DimExpr::Const(1),
+                            DimExpr::Const(1),
+                        ],
+                        block: [32, 1, 1],
+                        shared_mem: DimExpr::Const(0),
+                        cluster: None,
+                        pdl: false,
+                        args: vec![KernelArg::param(ParamIdx(0)), KernelArg::param(ParamIdx(1))],
                     },
-                    grid: [tok(), ScalarExpr::constant(1), ScalarExpr::constant(1)],
-                    block: [32, 1, 1],
-                    shared_mem: ScalarExpr::constant(0),
-                    cluster: None,
-                    pdl: false,
                     when: None,
-                    args: vec![
-                        LaunchArg::Param {
-                            name: "src".to_owned(),
-                            byte_offset: ScalarExpr::constant(0),
-                        },
-                        LaunchArg::Param {
-                            name: "dst".to_owned(),
-                            byte_offset: ScalarExpr::constant(0),
-                        },
-                    ],
                 }],
             },
         };
@@ -919,47 +921,72 @@ mod tests {
             OpParam {
                 name: "src".to_owned(),
                 kind: ParamKind::Buffer { dtype: DType::F32 },
-                access: ParamAccess::In,
+                access: Access::In,
             },
             OpParam {
                 name: "dst".to_owned(),
                 kind: ParamKind::Buffer { dtype: DType::F32 },
-                access: ParamAccess::Out,
+                access: Access::Out,
+            },
+            OpParam {
+                name: "n".to_owned(),
+                kind: ParamKind::Dim,
+                access: Access::In,
             },
         ];
-        let base_a = make_cand("op_a", "base_m", 'a');
-        let base_b = make_cand("op_b", "base_m", 'a');
-        let base = StepBuilder::new()
-            .var("tokens", 16)
-            .input_buf("in_x", InputRole::TokenIds, DType::F32, tok() * 64)
-            .output_buf("out_y", OutputRole::Logits, DType::F32, tok() * 64)
-            .workspace("ws_mid", DType::F32, tok() * 64)
-            .module("base_m", base_a.modules["base_m"].clone())
-            .op(
-                "op_a",
-                OpDecl {
-                    params: params.clone(),
-                    implementation: base_a.implementation,
-                },
-            )
-            .op(
-                "op_b",
-                OpDecl {
-                    params: params.clone(),
-                    implementation: base_b.implementation,
-                },
-            )
-            .step_program("main", true, Some(BatchRole::tokens("tokens")), |p| {
-                p.call("op_a", |c| c.bufs([("src", "in_x"), ("dst", "ws_mid")]));
-                p.call("op_b", |c| c.bufs([("src", "ws_mid"), ("dst", "out_y")]));
-            })
-            .build();
+        let base = {
+            let mut b = StepBuilder::new();
+            let v_tok = b.var("tokens", 16);
+            let in_x = b.input("in_x", DType::F32, [DimExpr::from(v_tok), 16.into()]);
+            let out_y = b.output("out_y", DType::F32, [DimExpr::from(v_tok), 16.into()]);
+            let ws_mid = b.workspace("ws_mid", DType::F32, [DimExpr::from(v_tok), 16.into()]);
+            let m = b.module(
+                "base_m",
+                "a".repeat(64),
+                "base_m.cubin",
+                ModuleKind::Cubin,
+                "sm_120",
+            );
+            let op_a = b.op("op_a", |o| {
+                let src = o.buf("src", DType::F32, Access::In);
+                let dst = o.buf("dst", DType::F32, Access::Out);
+                let n = o.dim("n");
+                o.kernel_1d(
+                    m,
+                    "k_u",
+                    n,
+                    32,
+                    vec![KernelArg::param(src), KernelArg::param(dst)],
+                );
+            });
+            let op_b = b.op("op_b", |o| {
+                let src = o.buf("src", DType::F32, Access::In);
+                let dst = o.buf("dst", DType::F32, Access::Out);
+                let n = o.dim("n");
+                o.kernel_1d(
+                    m,
+                    "k_u",
+                    n,
+                    32,
+                    vec![KernelArg::param(src), KernelArg::param(dst)],
+                );
+            });
+            b.step_program("main", true, |p| {
+                p.call(op_a, |c| {
+                    c.buf(in_x).buf(ws_mid).dim(v_tok);
+                });
+                p.call(op_b, |c| {
+                    c.buf(ws_mid).buf(out_y).dim(v_tok);
+                });
+            });
+            b.build()
+        };
 
         let fused_ref = make_cand("fused_ab", "fused_m", 'b');
-        let recipe = StepRecipe {
+        let recipe = OptRecipe {
             name: "fuse".to_owned(),
             description: String::new(),
-            transforms: vec![RecipeTransform::FusePattern(Box::new(FusePatternSpec {
+            passes: vec![GraphPass::FusePattern(Box::new(FusePatternSpec {
                 program: "main".to_owned(),
                 op_sequence: vec!["op_a".to_owned(), "op_b".to_owned()],
                 fused_op: "fused_ab".to_owned(),
@@ -979,10 +1006,15 @@ mod tests {
                             param: "dst".to_owned(),
                         },
                     ),
+                    (
+                        "n".to_owned(),
+                        PatternArgBinding::FromCall {
+                            step_offset: 0,
+                            param: "n".to_owned(),
+                        },
+                    ),
                 ]),
-                provenance: fused_ref.provenance.clone(),
-                modules: fused_ref.modules.clone(),
-                implementation: fused_ref.implementation.clone(),
+                patch: fused_ref.patch.clone(),
                 all_occurrences: true,
             }))],
         };

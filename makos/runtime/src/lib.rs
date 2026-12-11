@@ -8,6 +8,8 @@
         clippy::panic,
         clippy::todo,
         clippy::unimplemented,
+        clippy::unreachable,
+        clippy::fn_params_excessive_bools,
         clippy::dbg_macro,
         clippy::print_stdout,
     )
@@ -31,7 +33,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use makos_contract::{Diagnostic, ModelPackage};
-use makos_step::{DType, StepGraph, VerifiedStepGraph, resolve_profile, verify};
+use makos_opt::resolve_profile;
+use makos_step::{DType, StepGraph, VerifiedStepGraph, verify};
 
 pub use cache_ops::{
     ReclaimStepOutcome, cascade_evict_gpu_arena, ensure_nvme_staging_slot,
@@ -149,13 +152,12 @@ pub fn resolve_graph_override(
 mod tests {
     use super::*;
     use makos_contract::{
-        Capabilities, ModelPackage, StepBatch, StepDispatch, StepInputs, WeightPlan,
+        BatchRole, Capabilities, InputRole, ModelPackage, OutputRole, ServingBindings, StepBatch,
+        StepDispatch, StepInputs,
     };
     use makos_pool::StateSpec;
-    use makos_step::{
-        BatchRole, InputRole, LaunchArg, LaunchDecl, LaunchTarget, ModuleDecl, ModuleKind, OpDecl,
-        OpImpl, OpParam, OutputRole, ParamAccess, ParamKind, ScalarExpr, StepBuilder,
-    };
+    use makos_step::{Access, DimExpr, KernelArg, ModuleKind, StepBuilder};
+    use makos_weights::WeightBindings;
 
     struct DummyPkg {
         graph: StepGraph,
@@ -181,11 +183,15 @@ mod tests {
             Vec::new()
         }
 
-        fn weight_plan(&self) -> WeightPlan {
-            WeightPlan {
-                sources: BTreeMap::new(),
-                weights: BTreeMap::new(),
-            }
+        fn serving_bindings(&self) -> ServingBindings {
+            ServingBindings::new()
+                .input(InputRole::TokenIds, "tok")
+                .output(OutputRole::Logits, "logits")
+                .program_batch("step", BatchRole::tokens("tokens"))
+        }
+
+        fn weight_bindings(&self) -> WeightBindings {
+            WeightBindings::new()
         }
 
         fn build_reference_graphs(&self) -> BTreeMap<String, StepGraph> {
@@ -201,70 +207,28 @@ mod tests {
     }
 
     fn minimal_bundle() -> ModelRuntimeBundle {
-        let tok = || ScalarExpr::var("tokens");
-        let graph = StepBuilder::new()
-            .var("tokens", 8)
-            .input_buf("tok", InputRole::TokenIds, DType::U32, tok() * 4)
-            .output_buf("logits", OutputRole::Logits, DType::F32, tok() * 16)
-            .module(
-                "m",
-                ModuleDecl {
-                    sha256: "0".repeat(64),
-                    source: "m.cubin".to_owned(),
-                    kind: ModuleKind::Cubin,
-                    target_sm: "sm_120".to_owned(),
-                },
-            )
-            .op(
-                "emit",
-                OpDecl {
-                    params: vec![
-                        OpParam {
-                            name: "in_tok".to_owned(),
-                            kind: ParamKind::Buffer { dtype: DType::U32 },
-                            access: ParamAccess::In,
-                        },
-                        OpParam {
-                            name: "out".to_owned(),
-                            kind: ParamKind::Buffer { dtype: DType::F32 },
-                            access: ParamAccess::Out,
-                        },
-                    ],
-                    implementation: OpImpl {
-                        scratch: BTreeMap::new(),
-                        launches: vec![LaunchDecl {
-                            target: LaunchTarget::Kernel {
-                                module: "m".to_owned(),
-                                entry: "k".to_owned(),
-                            },
-                            grid: [
-                                ScalarExpr::constant(1),
-                                ScalarExpr::constant(1),
-                                ScalarExpr::constant(1),
-                            ],
-                            block: [32, 1, 1],
-                            shared_mem: ScalarExpr::constant(0),
-                            cluster: None,
-                            pdl: false,
-                            when: None,
-                            args: vec![
-                                LaunchArg::Param {
-                                    name: "in_tok".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                                LaunchArg::Param {
-                                    name: "out".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ],
-                        }],
-                    },
-                },
-            )
-            .step_program("step", true, Some(BatchRole::tokens("tokens")), |p| {
-                p.call("emit", |c| c.bufs([("in_tok", "tok"), ("out", "logits")]));
-            })
-            .build();
+        let mut b = StepBuilder::new();
+        let v_tok = b.var("tokens", 8);
+        let tok = b.input("tok", DType::U32, [v_tok]);
+        let logits = b.output("logits", DType::F32, [DimExpr::from(v_tok), 4.into()]);
+        let m = b.module("m", "0".repeat(64), "m.cubin", ModuleKind::Cubin, "sm_120");
+        let emit = b.op("emit", |o| {
+            let in_tok = o.buf("in_tok", DType::U32, Access::In);
+            let out = o.buf("out", DType::F32, Access::Out);
+            o.kernel_1d(
+                m,
+                "k",
+                1,
+                32,
+                vec![KernelArg::param(in_tok), KernelArg::param(out)],
+            );
+        });
+        b.step_program("step", true, |p| {
+            p.call(emit, |c| {
+                c.buf(tok).buf(logits);
+            });
+        });
+        let graph = b.build();
 
         ModelRuntimeBundle {
             package: Box::new(DummyPkg { graph }),

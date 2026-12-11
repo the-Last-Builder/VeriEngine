@@ -1,6 +1,7 @@
 //! Toy model configuration parsing and northbound [`Capabilities`] advertisement.
 
 use makos::model::Capabilities;
+use makos::step::Diagnostic;
 use serde::{Deserialize, Serialize};
 
 /// Configuration for the 2-layer exact-oracle Toy reference model.
@@ -39,27 +40,63 @@ impl ToyModelConfig {
     }
 
     /// Validates configuration invariants required by the Toy `StepGraph` and kernels.
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), Diagnostic> {
         if self.vocab_size == 0 {
-            return Err("vocab_size must be >= 1".to_owned());
+            return Err(Diagnostic::verify(
+                "ToyModelConfig.vocab_size",
+                ">= 1",
+                "0",
+                "vocab_size must be >= 1",
+            ));
         }
         if self.hidden_size == 0 || self.hidden_size > 1024 {
-            return Err(format!(
-                "hidden_size must be in 1..=1024 (one thread per hidden dim), got {}",
-                self.hidden_size
+            return Err(Diagnostic::verify(
+                "ToyModelConfig.hidden_size",
+                "1..=1024 (one thread per hidden dim)",
+                self.hidden_size.to_string(),
+                format!(
+                    "hidden_size must be in 1..=1024 (one thread per hidden dim), got {}",
+                    self.hidden_size
+                ),
             ));
         }
         if self.tokens_per_page == 0 {
-            return Err("tokens_per_page must be >= 1".to_owned());
+            return Err(Diagnostic::verify(
+                "ToyModelConfig.tokens_per_page",
+                ">= 1",
+                "0",
+                "tokens_per_page must be >= 1",
+            ));
         }
         if self.max_context_tokens == 0 || u32::try_from(self.max_context_tokens).is_err() {
-            return Err("max_context_tokens must be in 1..=u32::MAX".to_owned());
+            return Err(Diagnostic::verify(
+                "ToyModelConfig.max_context_tokens",
+                "1..=u32::MAX",
+                self.max_context_tokens.to_string(),
+                "max_context_tokens must be in 1..=u32::MAX",
+            ));
         }
         if self.max_batch_tokens == 0 || self.max_batch_seqs == 0 {
-            return Err("max_batch_tokens and max_batch_seqs must be >= 1".to_owned());
+            return Err(Diagnostic::verify(
+                "ToyModelConfig.max_batch",
+                "max_batch_tokens >= 1 and max_batch_seqs >= 1",
+                format!(
+                    "max_batch_tokens={}, max_batch_seqs={}",
+                    self.max_batch_tokens, self.max_batch_seqs
+                ),
+                "max_batch_tokens and max_batch_seqs must be >= 1",
+            ));
         }
         if !self.rec_decay.is_finite() || !self.derive_head_scale.is_finite() {
-            return Err("rec_decay and derive_head_scale must be finite".to_owned());
+            return Err(Diagnostic::verify(
+                "ToyModelConfig.scales",
+                "finite rec_decay and derive_head_scale",
+                format!(
+                    "rec_decay={}, derive_head_scale={}",
+                    self.rec_decay, self.derive_head_scale
+                ),
+                "rec_decay and derive_head_scale must be finite",
+            ));
         }
         Ok(())
     }

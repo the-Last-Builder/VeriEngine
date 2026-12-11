@@ -12,6 +12,10 @@ makos:
 sync-clippy:
     script/dev exec python3 makos/scripts/audit_core.py sync-clippy .
 
+# Refresh `makos/scripts/metrics_baseline.json` static debt ratchet thresholds.
+sync-metrics:
+    script/dev exec python3 makos/scripts/audit_core.py sync-metrics .
+
 # Regenerate `makos/sdk/PUBLIC_API.rs` from compiler `rustdoc` JSON.
 sync-api:
     script/dev exec python3 makos/scripts/gen_public_api.py write .

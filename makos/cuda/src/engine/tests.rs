@@ -1,16 +1,15 @@
-use std::collections::BTreeMap;
-
-use makos_step::ErrorCategory;
-
 use makos_step::{
-    DType, LaunchArg, LaunchDecl, LaunchTarget, OpParam, PackStruct, ParamKind, ScalarExpr,
-    TensorMapBase, TensorMapDecl,
+    Access, DType, DimExpr, ErrorCategory, KernelArg, LaunchAction, LaunchSpec, ModuleId, OpDecl,
+    OpParam, OpResource, PackField, PackStruct, ParamIdx, ParamKind, SwizzleMode, TensorMapDecl,
+    VarDecl, VarId, WhenRange,
 };
 
 use super::abi::{ExpectedParamSpec, check_param_abi_match, expected_kernel_param_layout};
+use super::compile::{effective_launch_shared_mem_bound, requires_non_portable_cluster_optin};
 use super::compiled::AlignedPackBuf;
 use super::*;
-use crate::resident::ResidentResources;
+use crate::cache::CacheSession;
+use crate::state_pool::StatePools;
 
 #[test]
 fn abi_layout_checker_reports_exact_param_count_width_and_alignment_mismatches() {
@@ -77,14 +76,16 @@ fn abi_layout_checker_reports_exact_param_count_width_and_alignment_mismatches()
 
 #[test]
 fn packed_struct_with_tensormap_enforces_64b_abi_align_and_128b_host_storage() {
-    use makos_step::{PackField, ParamAccess, SwizzleMode};
-
-    let p_buf = OpParam {
-        name: "x".to_owned(),
-        kind: ParamKind::Buffer { dtype: DType::F32 },
-        access: ParamAccess::In,
+    let op = OpDecl {
+        name: "op_tm".to_owned(),
+        params: vec![OpParam {
+            name: "x".to_owned(),
+            kind: ParamKind::Buffer { dtype: DType::F32 },
+            access: Access::In,
+        }],
+        locals: Vec::new(),
+        launches: Vec::new(),
     };
-    let param_map = BTreeMap::from([("x", &p_buf)]);
 
     let pack_with_tm = PackStruct {
         total_bytes: 192,
@@ -92,16 +93,13 @@ fn packed_struct_with_tensormap_enforces_64b_abi_align_and_128b_host_storage() {
             PackField {
                 byte_offset: 0,
                 width_bytes: 8,
-                value: Box::new(LaunchArg::Param {
-                    name: "x".to_owned(),
-                    byte_offset: ScalarExpr::constant(0),
-                }),
+                value: Box::new(KernelArg::param(ParamIdx(0))),
             },
             PackField {
                 byte_offset: 64,
                 width_bytes: 128,
-                value: Box::new(LaunchArg::TensorMap(TensorMapDecl {
-                    base: TensorMapBase::Param("x".to_owned()),
+                value: Box::new(KernelArg::TensorMap(TensorMapDecl {
+                    base: OpResource::Param(ParamIdx(0)),
                     dtype: DType::F32,
                     dims: vec![16, 16],
                     strides: vec![64],
@@ -111,25 +109,8 @@ fn packed_struct_with_tensormap_enforces_64b_abi_align_and_128b_host_storage() {
             },
         ],
     };
-    let launch = LaunchDecl {
-        target: LaunchTarget::Kernel {
-            module: "m0".to_owned(),
-            entry: "k_tm".to_owned(),
-        },
-        grid: [
-            ScalarExpr::constant(1),
-            ScalarExpr::constant(1),
-            ScalarExpr::constant(1),
-        ],
-        block: [32, 1, 1],
-        shared_mem: ScalarExpr::constant(0),
-        cluster: None,
-        pdl: false,
-        when: None,
-        args: vec![LaunchArg::Pack(pack_with_tm)],
-    };
-
-    let expected = expected_kernel_param_layout("op_tm", 0, &launch, &param_map).unwrap();
+    let args = vec![KernelArg::Pack(pack_with_tm)];
+    let expected = expected_kernel_param_layout(&op, 0, &args).unwrap();
     assert_eq!(expected.len(), 1);
     assert_eq!(expected[0].size_bytes, 192);
     assert_eq!(expected[0].require_align, 64);
@@ -169,11 +150,62 @@ fn packed_struct_with_tensormap_enforces_64b_abi_align_and_128b_host_storage() {
 }
 
 #[test]
-fn engine_and_resident_resources_satisfy_thread_transfer_bounds() {
+fn engine_and_state_pools_satisfy_thread_transfer_bounds() {
     fn assert_send<T: Send>() {}
     fn assert_send_sync<T: Send + Sync>() {}
 
     assert_send::<Engine>();
-    assert_send_sync::<ResidentResources>();
+    assert_send::<CacheSession>();
+    assert_send_sync::<StatePools>();
     assert_send_sync::<PendingStep>();
+}
+
+#[test]
+fn effective_launch_shared_mem_bound_respects_when_range_and_cluster_optin_threshold() {
+    let vars = vec![VarDecl {
+        name: "tokens".to_owned(),
+        max: 2048,
+    }];
+    let tok_expr = DimExpr::var(VarId(0));
+    let dim_bindings = [Some(&tok_expr)];
+    let base_launch = LaunchSpec {
+        when: Some(WhenRange {
+            param: ParamIdx(0),
+            min: 1,
+            max: 16,
+        }),
+        action: LaunchAction::Kernel {
+            module: ModuleId(0),
+            entry: "k_smem".to_owned(),
+            grid: [DimExpr::Const(16), DimExpr::Const(1), DimExpr::Const(1)],
+            block: [256, 1, 1],
+            shared_mem: ParamIdx(0) * 4096,
+            cluster: Some([16, 1, 1]),
+            pdl: false,
+            args: Vec::new(),
+        },
+    };
+
+    // Clamped by `when` (`1..=16`): 16 * 4096 = 65536 (NOT 2048 * 4096 = 8 MiB).
+    assert_eq!(
+        effective_launch_shared_mem_bound(&base_launch, &dim_bindings, &vars).unwrap(),
+        65_536
+    );
+
+    // Unconstrained launch inherits global `tokens.max = 2048`.
+    let mut unconstrained = base_launch.clone();
+    unconstrained.when = None;
+    assert_eq!(
+        effective_launch_shared_mem_bound(&unconstrained, &dim_bindings, &vars).unwrap(),
+        2048 * 4096
+    );
+
+    // Non-portable cluster opt-in triggers strictly above 8 CTAs per cluster.
+    assert!(!requires_non_portable_cluster_optin(None));
+    assert!(!requires_non_portable_cluster_optin(Some([1, 1, 1])));
+    assert!(!requires_non_portable_cluster_optin(Some([8, 1, 1])));
+    assert!(!requires_non_portable_cluster_optin(Some([2, 2, 2])));
+    assert!(requires_non_portable_cluster_optin(Some([16, 1, 1])));
+    assert!(requires_non_portable_cluster_optin(Some([4, 4, 1])));
+    assert!(requires_non_portable_cluster_optin(Some([3, 3, 1])));
 }

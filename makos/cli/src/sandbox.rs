@@ -16,10 +16,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use makos_contract::{InputRole, ServingBindings};
 use makos_cuda::{
     CudaContext, EmptyTensors, Engine, EngineConfig, RankAssignment, StatePoolCapacity,
 };
-use makos_step::{BufferKind, Candidate, CandidateTarget, DType, InputRole, StepGraph};
+use makos_opt::OpCandidate;
+use makos_step::{DType, StepGraph};
 use makos_verify::{
     SandboxOutcome, SandboxReport, VerifyError, boundary_var_assignments,
     build_isolated_op_probe_graph, check_buffer_bytes_finite, fill_finite_sandbox_bytes,
@@ -252,11 +254,8 @@ pub fn run_candidate_sandbox_subprocess(
 
     let target_op = fs::read_to_string(candidate_path)
         .ok()
-        .and_then(|raw| serde_json::from_str::<Candidate>(&raw).ok())
-        .map(|cand| match cand.target {
-            CandidateTarget::Op(op) => op,
-            CandidateTarget::CallSpan { op_name, .. } => op_name,
-        });
+        .and_then(|raw| serde_json::from_str::<OpCandidate>(&raw).ok())
+        .map(|cand| cand.op);
 
     run_sandbox_subprocess(&exe, &args, "isolated_op", target_op, timeout_secs)
 }
@@ -266,7 +265,8 @@ pub fn run_candidate_sandbox_subprocess(
 /// finiteness.
 pub fn run_isolated_op_sandbox_in_process(
     base: &StepGraph,
-    candidate: &Candidate,
+    candidate: &OpCandidate,
+    serving: Option<&ServingBindings>,
     artifact_roots: &[PathBuf],
     device_ordinal: i32,
 ) -> SandboxOutcome {
@@ -304,6 +304,7 @@ pub fn run_isolated_op_sandbox_in_process(
             ranks: RankAssignment::single_gpu(),
             eager_mode: true,
             disable_workspace_reuse: true,
+            ..EngineConfig::default()
         },
     ) {
         Ok(e) => e,
@@ -329,47 +330,63 @@ pub fn run_isolated_op_sandbox_in_process(
         }
     };
 
+    let ones_bufs: std::collections::BTreeSet<&str> = serving
+        .map(|s| {
+            s.inputs
+                .iter()
+                .filter_map(|(role, bname)| {
+                    matches!(
+                        role,
+                        InputRole::SeqLens | InputRole::QueryLens | InputRole::SlotIds { .. }
+                    )
+                    .then_some(bname.as_str())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     for (shape_idx, vars) in shapes.iter().enumerate() {
+        let var_vals: Vec<u64> = engine
+            .active_graph()
+            .vars
+            .iter()
+            .map(|v| vars.get(&v.name).copied().unwrap_or(0))
+            .collect();
         for (buf_name, dtype) in &probe.input_buffers {
-            let Some(buf_decl) = engine.active_graph().buffers.get(buf_name) else {
+            let Some(buf_decl) = engine
+                .active_graph()
+                .buf_id(buf_name)
+                .and_then(|id| engine.active_graph().buf(id))
+            else {
                 continue;
             };
-            let byte_len = match buf_decl.size_bytes.eval(vars) {
+            let byte_len = match buf_decl.eval_bytes(&var_vals) {
                 Ok(n) => n as usize,
                 Err(err) => {
                     return SandboxOutcome::Rejected {
                         category: "Verify".to_owned(),
-                        subject: format!("buffers.{buf_name}.size_bytes"),
-                        detail: err,
+                        subject: format!("buffers.{buf_name}.shape"),
+                        detail: err.to_string(),
                     };
                 }
             };
             if byte_len == 0 {
                 continue;
             }
-            let payload = match (&buf_decl.kind, *dtype) {
-                (
-                    BufferKind::Input {
-                        fill:
-                            Some(
-                                InputRole::SeqLens
-                                | InputRole::QueryLens
-                                | InputRole::SlotIds { .. },
-                            ),
-                    },
-                    DType::U32 | DType::I32,
-                ) => {
-                    // Valid non-zero length / active slot 1 (avoids `seq_len - 1` underflow and
-                    // exercises active `PerSeq` kernel logic instead of `NULL_SLOT_ID == 0` no-op).
-                    let mut ones = vec![0u8; byte_len];
-                    for chunk in ones.as_chunks_mut::<4>().0 {
-                        *chunk = 1u32.to_le_bytes();
-                    }
-                    ones
+            let payload = if ones_bufs.contains(buf_name.as_str())
+                && matches!(*dtype, DType::U32 | DType::I32)
+            {
+                // Valid non-zero length / active slot 1 (avoids `seq_len - 1` underflow and
+                // exercises active `PerSeq` kernel logic instead of `NULL_SLOT_ID == 0` no-op).
+                let mut ones = vec![0u8; byte_len];
+                for chunk in ones.as_chunks_mut::<4>().0 {
+                    *chunk = 1u32.to_le_bytes();
                 }
-                _ => fill_finite_sandbox_bytes(*dtype, byte_len, shape_idx as u32),
+                ones
+            } else {
+                fill_finite_sandbox_bytes(*dtype, byte_len, shape_idx as u32)
             };
-            if let Err(err) = engine.write_input(buf_name, &payload) {
+            if let Err(err) = engine.stage_input(buf_name, &payload) {
                 let detail = err.to_string();
                 return SandboxOutcome::Rejected {
                     category: err.category.to_string(),
@@ -400,16 +417,20 @@ pub fn run_isolated_op_sandbox_in_process(
         }
 
         for (buf_name, dtype) in &probe.output_buffers {
-            let Some(buf_decl) = engine.active_graph().buffers.get(buf_name) else {
+            let Some(buf_decl) = engine
+                .active_graph()
+                .buf_id(buf_name)
+                .and_then(|id| engine.active_graph().buf(id))
+            else {
                 continue;
             };
-            let byte_len = match buf_decl.size_bytes.eval(vars) {
+            let byte_len = match buf_decl.eval_bytes(&var_vals) {
                 Ok(n) => n as usize,
                 Err(err) => {
                     return SandboxOutcome::Rejected {
                         category: "Verify".to_owned(),
-                        subject: format!("buffers.{buf_name}.size_bytes"),
-                        detail: err,
+                        subject: format!("buffers.{buf_name}.shape"),
+                        detail: err.to_string(),
                     };
                 }
             };

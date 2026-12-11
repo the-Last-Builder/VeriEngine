@@ -3,12 +3,18 @@
 
 Generates a concise, deterministic, C/C++-header-style Rust interface view directly from
 `rustdoc` JSON output, stripping all function bodies and private implementation details while
-verifying two strict SDK boundary invariants:
+verifying five strict SDK boundary invariants:
   1. Zero unnameable internal leaks: every `makos_*` type referenced in any public field,
      variant, trait item, or function/method signature of `makos` must itself be exported by
      `makos`.
   2. Zero forbidden runtime/cache leaks: neither `vericache` nor `makos_cuda` types may appear
      anywhere in the public signature closure of `makos`.
+  3. Fail-closed third-party boundary: only `std`/`core`/`alloc` and exported `makos` types may
+     appear in the public signature closure (no accidental third-party crate leakage).
+  4. Zero ambiguous short-name collisions within a module, and zero `Result<_, String>` return
+     types in public SDK signatures.
+  5. Every exported error type (`*Error` or `impl Error`) implements `Debug`, `Display`, `Error`,
+     `Send`, and `Sync`.
 """
 
 from __future__ import annotations
@@ -26,6 +32,8 @@ SDK_HEADER_REL = pathlib.Path("makos/sdk/PUBLIC_API.rs")
 DOC_PACKAGES = (
     "makos",
     "makos-step",
+    "makos-weights",
+    "makos-opt",
     "makos-pool",
     "makos-contract",
     "makos-verify",
@@ -34,7 +42,9 @@ DOC_PACKAGES = (
     "makos-serve",
 )
 MODULE_ORDER = (
-    ("ir", None),
+    ("step", None),
+    ("weights", None),
+    ("opt", None),
     ("model", None),
     ("app", "cli"),
     ("serve", "serve"),
@@ -50,6 +60,8 @@ FORBIDDEN_CLOSURE_CRATES = frozenset(
         "makos_cuda",
     }
 )
+ALLOWED_EXTERNAL_CLOSURE_CRATES = frozenset({"std", "core", "alloc"})
+REQUIRED_ERROR_TRAITS = ("Debug", "Display", "Error", "Send", "Sync")
 SUMMARY_TRAITS = (
     "Clone",
     "Copy",
@@ -174,6 +186,9 @@ class HeaderRenderer:
         # Map `(defining_crate, canonical_path_tuple)` -> exported alias name in `makos`.
         self.exported_names: dict[tuple[str, tuple[str, ...]], str] = {}
         self.closure_errors: list[str] = []
+        self._current_mod: str = ""
+        # Map rendered short type name -> set of `(canonical_crate, canonical_path)` seen in current module.
+        self._module_short_names: dict[str, set[tuple[str, tuple[str, ...]]]] = {}
 
     def _collect_module_exports(
         self, mod_item: dict
@@ -241,25 +256,36 @@ class HeaderRenderer:
 
     def _check_path_ref(
         self, crate: CrateDoc, item_id: int | str, context: str
-    ) -> None:
+    ) -> tuple[str, tuple[str, ...], str] | None:
         pinfo = crate.resolve_path_info(item_id)
         if pinfo is None:
-            return
+            return None
         target_crate, target_path, kind = pinfo
         if kind in ("primitive", "assoc_type", "assoc_const", "variant", "macro", "module"):
-            return
+            return pinfo
         if target_crate in FORBIDDEN_CLOSURE_CRATES:
             self.closure_errors.append(
                 f"{context}: forbidden internal type `{'::'.join(target_path)}` "
                 "leaked into `makos` public API"
             )
-            return
+            return pinfo
         if target_crate.startswith("makos_") or target_crate == "makos":
             if (target_crate, target_path) not in self.exported_keys:
                 self.closure_errors.append(
                     f"{context}: unexported internal type `{'::'.join(target_path)}` "
                     "referenced in `makos` public signature"
                 )
+        elif target_crate not in ALLOWED_EXTERNAL_CLOSURE_CRATES:
+            self.closure_errors.append(
+                f"{context}: third-party type `{'::'.join(target_path)}` from crate "
+                f"`{target_crate}` leaked into `makos` public API"
+            )
+        # Track short-name collisions across distinct canonical types/traits in the same module.
+        if self._current_mod and kind in ("struct", "enum", "trait", "type_alias"):
+            short = target_path[-1]
+            canon_crate = "std" if target_crate in ("std", "core", "alloc") else target_crate
+            self._module_short_names.setdefault(short, set()).add((canon_crate, target_path[1:]))
+        return pinfo
 
     def _short_path(self, path_str: str) -> str:
         return path_str.rsplit("::", 1)[-1]
@@ -306,9 +332,36 @@ class HeaderRenderer:
             return f"({ins})"
         return ""
 
+    def _is_std_string_type(self, crate: CrateDoc, ty: dict) -> bool:
+        rp = ty.get("resolved_path")
+        if not rp or rp.get("id") is None:
+            return False
+        pinfo = crate.resolve_path_info(rp["id"])
+        if pinfo is None:
+            return False
+        target_crate, target_path, _ = pinfo
+        return target_crate in ("alloc", "std") and target_path[-1] == "String"
+
+    def _check_result_not_string(
+        self, crate: CrateDoc, pinfo: tuple[str, tuple[str, ...], str] | None, args: dict | None, context: str
+    ) -> None:
+        if pinfo is None or not args or "angle_bracketed" not in args:
+            return
+        target_crate, target_path, _ = pinfo
+        if target_crate not in ("core", "std") or target_path[-1] != "Result":
+            return
+        type_args = [a["type"] for a in args["angle_bracketed"].get("args", []) if "type" in a]
+        if len(type_args) >= 2 and self._is_std_string_type(crate, type_args[1]):
+            self.closure_errors.append(
+                f"{context}: public SDK signature must not expose `Result<_, String>`; "
+                "use a structured error type"
+            )
+
     def render_path(self, crate: CrateDoc, p: dict, context: str) -> str:
+        pinfo = None
         if "id" in p and p["id"] is not None:
-            self._check_path_ref(crate, p["id"], context)
+            pinfo = self._check_path_ref(crate, p["id"], context)
+        self._check_result_not_string(crate, pinfo, p.get("args"), context)
         name = self._short_path(p["path"])
         args = self.render_generic_args(crate, p.get("args"), context)
         return f"{name}{args}"
@@ -554,6 +607,16 @@ class HeaderRenderer:
                 out.append(f"{indent}    {sig}")
             out.append(f"{indent}}}")
 
+    def _check_error_traits(self, export_name: str, traits: list[str]) -> None:
+        if not (export_name.endswith("Error") or "Error" in traits):
+            return
+        missing = [t for t in REQUIRED_ERROR_TRAITS if t not in traits]
+        if missing:
+            self.closure_errors.append(
+                f"makos::{self._current_mod}::{export_name}: public error type is missing "
+                f"required trait impl(s): {', '.join(missing)}"
+            )
+
     def render_item(
         self,
         export_name: str,
@@ -569,6 +632,7 @@ class HeaderRenderer:
         if kind == "struct":
             st = inner["struct"]
             traits = self.collect_trait_summary(crate, st.get("impls", []))
+            self._check_error_traits(export_name, traits)
             if traits:
                 out.append(f"{indent}// traits: {', '.join(traits)}")
             if "non_exhaustive" in item.get("attrs", []):
@@ -617,6 +681,7 @@ class HeaderRenderer:
         elif kind == "enum":
             en = inner["enum"]
             traits = self.collect_trait_summary(crate, en.get("impls", []))
+            self._check_error_traits(export_name, traits)
             if traits:
                 out.append(f"{indent}// traits: {', '.join(traits)}")
             if "non_exhaustive" in item.get("attrs", []):
@@ -751,6 +816,8 @@ class HeaderRenderer:
 
         # Pass 2: render each module and verify public reachability closure.
         for mod_name, feat, mod_item, exports in mod_exports:
+            self._current_mod = mod_name
+            self._module_short_names = {}
             emit_doc_lines(mod_item.get("docs"), "", out)
             if feat is not None:
                 out.append(f'#[cfg(feature = "{feat}")]')
@@ -761,6 +828,16 @@ class HeaderRenderer:
                 self.render_item(export_name, kind, def_crate, def_item, "    ", out)
             out.append("}")
             out.append("")
+            for short, targets in sorted(self._module_short_names.items()):
+                if len(targets) > 1:
+                    rendered = ", ".join(
+                        f"{c}::{'::'.join(p)}" for c, p in sorted(targets)
+                    )
+                    self.closure_errors.append(
+                        f"makos::{mod_name}: ambiguous short name `{short}` refers to multiple "
+                        f"distinct types ({rendered})"
+                    )
+        self._current_mod = ""
 
         return "\n".join(out)
 

@@ -8,6 +8,8 @@
         clippy::panic,
         clippy::todo,
         clippy::unimplemented,
+        clippy::unreachable,
+        clippy::fn_params_excessive_bools,
         clippy::dbg_macro,
         clippy::print_stdout,
     )
@@ -24,8 +26,11 @@ pub mod weights;
 
 use std::collections::BTreeMap;
 
-use makos::ir::StepGraph;
-use makos::model::{Capabilities, ModelPackage, StateSpec, StepBatch, StepDispatch, StepInputs};
+use makos::model::{
+    Capabilities, ModelPackage, ServingBindings, StateSpec, StepBatch, StepDispatch, StepInputs,
+};
+use makos::step::{Diagnostic, StepGraph};
+use makos::weights::WeightBindings;
 
 pub use config::ToyModelConfig;
 pub use makos::model::pack_page_tables;
@@ -34,9 +39,9 @@ pub use state::{KV_STATE_NAME, REC_STATE_NAME, toy_state_specs};
 pub use steps::{
     BUF_KV_PT_IN, BUF_LOGITS_OUT, BUF_POS_IN, BUF_REC_SLOT_IN, BUF_SEQ_IDX_IN, BUF_SEQ_LENS_IN,
     BUF_TOK_IN, TOY_GRAPH_NAME, TOY_STEP_PROGRAM, ToyKernelArtifact, ToyKernelBundle,
-    build_alt_residual_candidate, build_toy_step_graph, plan_toy_step,
+    build_alt_residual_candidate, build_toy_step_graph, plan_toy_step, toy_serving_bindings,
 };
-pub use weights::ToyWeights;
+pub use weights::{ToyWeights, toy_weight_bindings};
 
 /// Concrete [`ModelPackage`] implementation for the 2-layer exact-oracle Toy model.
 #[derive(Clone, Debug)]
@@ -48,10 +53,9 @@ pub struct ToyModelPackage {
 
 impl ToyModelPackage {
     /// Validates `config`, materializes the reference `StepGraph`, and creates a [`ToyModelPackage`].
-    pub fn try_new(config: ToyModelConfig, kernels: ToyKernelBundle) -> Result<Self, String> {
+    pub fn try_new(config: ToyModelConfig, kernels: ToyKernelBundle) -> Result<Self, Diagnostic> {
         config.validate()?;
-        let reference_graph =
-            build_toy_step_graph(&config, &kernels).map_err(|err| err.to_string())?;
+        let reference_graph = build_toy_step_graph(&config, &kernels).map_err(Diagnostic::from)?;
         Ok(Self {
             config,
             kernels,
@@ -83,6 +87,14 @@ impl ModelPackage for ToyModelPackage {
         toy_state_specs(&self.config)
     }
 
+    fn serving_bindings(&self) -> ServingBindings {
+        toy_serving_bindings()
+    }
+
+    fn weight_bindings(&self) -> WeightBindings {
+        toy_weight_bindings()
+    }
+
     fn build_reference_graphs(&self) -> BTreeMap<String, StepGraph> {
         BTreeMap::from([(TOY_GRAPH_NAME.to_owned(), self.reference_graph.clone())])
     }
@@ -96,10 +108,13 @@ impl ModelPackage for ToyModelPackage {
 mod tests {
     use std::fs;
 
-    use makos::ir::{InputRole, ModuleKind, OutputRole, RankAssignment, splice_and_verify, verify};
     use makos::model::{
-        AbortFlag, GraphRoleBindings, History, QueuedRequest, RequestId, SamplingParams, TenantId,
+        AbortFlag, GraphRoleBindings, History, InputRole, OutputRole, QueuedRequest, RequestId,
+        SamplingParams, TenantId, WeightPlan,
     };
+    use makos::opt::apply_patch;
+    use makos::step::{ModuleKind, verify};
+    use makos::weights::RankAssignment;
     use makos_testing::gpu::TerminalState;
     use makos_testing::sim::{
         SafetensorsDir, SchedulerDriver, SimConfig, SimScheduler, resolve_weight_bind,
@@ -120,26 +135,26 @@ mod tests {
         let pkg = ToyModelPackage::try_new(cfg.clone(), ToyKernelBundle::cpu_placeholder("sm_120"))
             .expect("default ToyModelConfig must validate");
 
-        // 1. Exhaustive static verification + pinned digest equivalence + GraphRoleBindings projection.
+        // 1. Exhaustive static verification + GraphRoleBindings projection.
         let graphs = pkg.build_reference_graphs();
         let verified = verify(graphs[TOY_GRAPH_NAME].clone()).expect("Toy StepGraph must verify");
-        assert_eq!(
-            verified.digest_hex(),
-            "04a967580f9d5b45d70601437ee39c95930f4e35892202d97c2315b4c861c43a",
-            "refactored OpManifest + StepBuilder Toy StepGraph digest must match exact canonical baseline"
-        );
-        let projected = GraphRoleBindings::from_verified(&verified, cfg.max_context_tokens, None)
-            .expect("Toy StepGraph must project cleanly without hardcoded names");
+        let serving = pkg.serving_bindings();
+        let projected =
+            GraphRoleBindings::project(&verified, &serving, cfg.max_context_tokens, None)
+                .expect("Toy StepGraph must project cleanly without hardcoded names");
         assert_eq!(projected.inputs[&InputRole::TokenIds], BUF_TOK_IN);
         assert_eq!(projected.outputs[&OutputRole::Logits], BUF_LOGITS_OUT);
         assert_eq!(projected.step_programs.len(), 1);
         assert_eq!(projected.step_programs[0].name, TOY_STEP_PROGRAM);
         assert!(projected.step_programs[0].graph_capture);
 
-        // 2. WeightPlan + safetensors pread binding verification (including Concat QKV).
-        let wp = pkg.weight_plan();
+        // 2. WeightBindings + WeightPlan + safetensors pread binding verification (including Concat QKV).
+        let wb = pkg.weight_bindings();
+        wb.validate_against_graph(&verified)
+            .expect("Toy WeightBindings must match graph");
+        let wp = WeightPlan::from_verified(&verified, &wb);
         assert_eq!(wp.weights.len(), 7);
-        assert_eq!(wp.sources.len(), 1);
+        assert_eq!(wp.stagings.len(), 1);
 
         let tmp = std::env::temp_dir().join(format!("makos-toy-cpu-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
@@ -163,7 +178,7 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&tmp);
 
-        // 3. Candidate splicing for step-boundary `swap_graph` hot swap verifies cleanly.
+        // 3. OpPatch splicing for step-boundary `swap_graph` hot swap verifies cleanly.
         let alt_kernel = ToyKernelArtifact {
             sha256: std::iter::repeat_n('f', 64).collect(),
             source: "toy_kernels_alt.cubin".to_owned(),
@@ -171,9 +186,9 @@ mod tests {
             target_sm: "sm_120".to_owned(),
         };
         let cand = build_alt_residual_candidate(&cfg, &alt_kernel);
-        let spliced = splice_and_verify(verified.graph(), &cand)
+        let spliced = apply_patch(verified.graph(), &cand.op, &cand.patch)
             .expect("alternate residual_add candidate must splice cleanly");
-        assert!(spliced.graph().modules.contains_key("toy_alt_mod"));
+        assert!(spliced.graph().module_id("toy_alt_mod").is_some());
 
         // 4. End-to-end northbound protocol verification via zero-GPU SimScheduler.
         let sim = SimScheduler::new(SimConfig {

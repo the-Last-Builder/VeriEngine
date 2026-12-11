@@ -8,6 +8,8 @@
         clippy::panic,
         clippy::todo,
         clippy::unimplemented,
+        clippy::unreachable,
+        clippy::fn_params_excessive_bools,
         clippy::dbg_macro,
         clippy::print_stdout,
     )
@@ -121,7 +123,7 @@ pub mod verify {
     pub use makos_verify::{
         AlignedRegion, AnonymizedRequestTraceWriter, BatchInvariantConfig, BatchInvariantReport,
         BenchConfig, BenchSide, BenchSuiteReport, BucketMeasurement, BucketStats,
-        CandidateBenchOutcome, CommandReport, Corpus, CorpusEntry, CorpusTier,
+        CandidateBenchOutcome, CandidateStatus, CommandReport, Corpus, CorpusEntry, CorpusTier,
         DEFAULT_MAX_FIDELITY_REL_ERROR, DeltaChunk64, DeltaSnapshot64, E2eEvalConfig,
         E2eEvalReport, FactLine, FlipRecord, FlipRegretSummary, FusionRoiCandidate,
         GeneratedTrajectory, GraphDiffPlan, GuardCheckSummary, GuardMeasurement, IsolatedOpProbe,
@@ -153,12 +155,16 @@ pub mod verify {
 /// (e.g., eager vs CUDA Graph parity, `swap_graph` atomicity, and per-page SHA-256 verification).
 pub mod whitebox {
     #[doc(inline)]
+    pub use makos_cuda::debug::{EngineDebug, L2CacheFlusher, StatePoolDebug};
+    #[doc(inline)]
     pub use makos_cuda::{
-        BufferHandle, CudaContext, CudaError, CuptiTimestampSource, CuptiTraceCapture,
-        EmptyTensors, Engine, EngineConfig, KernelTimingRecord, PendingStep, ProgramHandle,
-        RankAssignment, ResidentCacheConfig, ResidentCacheSession, ResidentResources,
-        SafetensorsDir, StatePoolCapacity, VarHandle, VmmStateLayout, VmmStatePool,
+        BufferHandle, CacheSession, CacheSessionConfig, ComputeStreamRef, CudaContext, CudaError,
+        CuptiSession, CuptiTimestampSource, CuptiTraceCapture, EmptyTensors, Engine, EngineConfig,
+        KernelTimingRecord, PendingStep, ProgramHandle, RankAssignment, StatePoolCapacity,
+        StatePools, StateSpan, VarHandle, VmmStateLayout, VmmStatePool,
     };
+    #[doc(inline)]
+    pub use makos_weights::SafetensorsDir;
 }
 
 /// Pure-CPU scheduler simulator and safetensors weight-binding verification helpers.
@@ -166,7 +172,7 @@ pub mod sim {
     #[doc(inline)]
     pub use makos_contract::{SchedulerDriver, SimConfig, SimScheduler};
     #[doc(inline)]
-    pub use makos_step::{SafetensorsDir, resolve_weight_bind};
+    pub use makos_weights::{SafetensorsDir, resolve_weight_bind};
 }
 
 /// Optional HTTP/SSE serving test harness (`feature = "serve"`).

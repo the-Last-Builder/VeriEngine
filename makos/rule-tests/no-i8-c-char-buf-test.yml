@@ -1,0 +1,23 @@
+id: no-i8-c-char-buf
+valid:
+  - |
+    fn device_name() {
+        let mut buf = [0 as c_char; 256];
+        let _ = buf;
+    }
+  - |
+    fn raw_bytes() {
+        let mut buf = [0u8; 256];
+        let _ = buf;
+    }
+invalid:
+  - |
+    fn bad_name() {
+        let mut buf = [0i8; 256];
+        let _ = buf;
+    }
+  - |
+    fn bad_name_underscore() {
+        let mut buf = [0_i8; 64];
+        let _ = buf;
+    }

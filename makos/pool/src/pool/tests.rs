@@ -945,3 +945,79 @@ fn lease_paged_only_preserves_all_per_seq_slots_even_when_single_usable_slot() {
     assert_eq!(stats_after.free_slots, 1);
     cache.shutdown().unwrap();
 }
+
+#[test]
+fn hydrate_hybrid_paged_and_per_seq_long_prefix_scales_linearly() {
+    let specs = vec![
+        StateSpec::Paged {
+            name: "kv".to_owned(),
+            bytes_per_token: 64,
+            tokens_per_page: 4,
+        },
+        StateSpec::PerSeq {
+            name: "rec".to_owned(),
+            bytes_per_seq: 256,
+        },
+    ];
+    let frame_size = recommended_frame_size(&specs).unwrap();
+    let per_seq_size = recommended_per_seq_frame_size(&specs).unwrap();
+    let ns = test_namespace(&specs, "hybrid-long-prefix");
+    let total_pages = 320u32;
+    let total_slots = 16u32;
+    let mut cache = open_cpu_cache(frame_size, total_pages, per_seq_size, total_slots);
+    let pool = Pool::new(
+        PoolConfig::from_specs(&specs, total_pages, total_slots).unwrap(),
+        ns,
+    )
+    .unwrap();
+
+    // Populate a 200-page (800-token) prompt, capturing a PerSeq checkpoint at page 150 (token 600)
+    // and sealing all 200 KV pages.
+    let prefix_pages = 200usize;
+    let ckpt_pages = 150usize;
+    let prompt: Vec<u32> = (1..=(prefix_pages * 4) as u32).collect();
+    let (mut seed_lease, _) = pool.lease(&mut cache, prompt.len() + 8).unwrap();
+    seed_lease
+        .advance_filled_tokens(&prompt[..ckpt_pages * 4])
+        .unwrap();
+    assert_eq!(
+        pool.seal_full_pages(&mut cache, &mut seed_lease, None)
+            .unwrap(),
+        ckpt_pages
+    );
+    let (ckpt, _) = pool.checkpoint(&mut cache, &mut seed_lease, None).unwrap();
+    drop(ckpt);
+    seed_lease
+        .advance_filled_tokens(&prompt[ckpt_pages * 4..])
+        .unwrap();
+    assert_eq!(
+        pool.seal_full_pages(&mut cache, &mut seed_lease, None)
+            .unwrap(),
+        prefix_pages - ckpt_pages
+    );
+    pool.abort(&mut cache, seed_lease, None).unwrap();
+    let _ = pool.poll(&mut cache).unwrap();
+
+    // Query with a prompt that shares all 200 pages and appends 4 new tokens.
+    // Streaming PrefixHasher + locate_batch must resolve in O(N) and truncate cleanly to the
+    // latest PerSeq checkpoint at 150 pages (600 tokens).
+    let mut query = prompt.clone();
+    query.extend_from_slice(&[99_001, 99_002, 99_003, 99_004]);
+    let probe = pool.probe_prefix(&cache, &query, query.len());
+    assert_eq!(probe.len(), ckpt_pages);
+
+    let hyd = pool
+        .hydrate_from_cache(&mut cache, None, &query, query.len(), query.len() + 8, None)
+        .unwrap();
+    assert_eq!(hyd.hydrated_tokens, ckpt_pages * 4);
+    assert_eq!(hyd.lease.shared_pages(), ckpt_pages);
+    assert_eq!(hyd.lease.filled_len(), ckpt_pages * 4);
+    assert!(hyd.lease.slot_id().is_some());
+    assert!(hyd.copy_plan.slot_copy.is_some());
+
+    pool.abort(&mut cache, hyd.lease, None).unwrap();
+    let _ = pool.poll(&mut cache).unwrap();
+    let _ = evict_cold(&mut cache, PAGED_ARENA, total_pages as usize);
+    let _ = evict_cold(&mut cache, PER_SEQ_ARENA, total_slots as usize);
+    cache.shutdown().unwrap();
+}

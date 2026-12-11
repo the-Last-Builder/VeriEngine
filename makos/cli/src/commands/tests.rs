@@ -3,19 +3,21 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use makos_contract::{Capabilities, StepBatch, StepDispatch, StepInputs, WeightPlan};
+use makos_contract::{
+    BatchRole, Capabilities, InputRole, OutputRole, ServingBindings, StepBatch, StepDispatch,
+    StepInputs,
+};
+use makos_opt::{OpCandidate, OpPatch, PatchProvenance, ProvenanceKind};
 use makos_pool::StateSpec;
 use makos_step::{
-    BatchRole, BufferDecl, BufferKind, CallArg, CallDecl, Candidate, CandidateProvenance,
-    CandidateTarget, DType, ErrorCategory, InputRole, LaunchArg, LaunchDecl, LaunchTarget,
-    ModuleDecl, ModuleKind, OpDecl, OpImpl, OpParam, OutputRole, ParamAccess, ParamKind,
-    ProgramDecl, ProgramKind, ProvenanceKind, ScalarExpr, StateDecl, StateKind, StepBuilder,
-    StepGraph, sha256_hex,
+    Access, DType, DimExpr, ErrorCategory, KernelArg, LaunchAction, LaunchSpec, ModuleDecl,
+    ModuleId, ModuleKind, ParamIdx, StateKind, StepBuilder, StepGraph, sha256_hex,
 };
 use makos_verify::{
     CorpusTier, LogitsBaseline, LogitsBaselineMeta, LogitsConversationRow, RecordSampling, Verdict,
     write_baseline_parquet,
 };
+use makos_weights::WeightBindings;
 
 use super::diff::resolve_diff_graphs;
 use super::record::resolve_record_plan;
@@ -85,8 +87,21 @@ impl ModelPackage for StubPackage {
         self.specs.clone()
     }
 
-    fn weight_plan(&self) -> WeightPlan {
-        WeightPlan::default()
+    fn serving_bindings(&self) -> ServingBindings {
+        ServingBindings::new()
+            .input(InputRole::TokenIds, "in_ids")
+            .input(
+                InputRole::PageTable {
+                    state: "kv".to_owned(),
+                },
+                "in_pt",
+            )
+            .output(OutputRole::Logits, "out_logits")
+            .program_batch("forward_step", BatchRole::tokens_and_seqs("n_tok", "n_seq"))
+    }
+
+    fn weight_bindings(&self) -> WeightBindings {
+        WeightBindings::new()
     }
 
     fn build_reference_graphs(&self) -> BTreeMap<String, StepGraph> {
@@ -102,176 +117,51 @@ impl ModelPackage for StubPackage {
 }
 
 fn build_stub_graph(mod_sha: String, target_sm: &str, state_bpt: u64) -> StepGraph {
-    StepBuilder::new()
-        .var("n_tok", 16)
-        .var("n_seq", 4)
-        .buffer(
-            "in_ids",
-            BufferDecl {
-                kind: BufferKind::Input {
-                    fill: Some(InputRole::TokenIds),
-                },
-                dtype: DType::U32,
-                size_bytes: ScalarExpr::mul_const(ScalarExpr::var("n_tok"), 4),
-                export: false,
-            },
-        )
-        .buffer(
-            "in_pt",
-            BufferDecl {
-                kind: BufferKind::Input {
-                    fill: Some(InputRole::PageTable {
-                        state: "kv".to_owned(),
-                    }),
-                },
-                dtype: DType::U32,
-                size_bytes: ScalarExpr::mul_const(ScalarExpr::var("n_seq"), 32),
-                export: false,
-            },
-        )
-        .buffer(
-            "out_logits",
-            BufferDecl {
-                kind: BufferKind::Output {
-                    role: Some(OutputRole::Logits),
-                },
-                dtype: DType::F32,
-                size_bytes: ScalarExpr::mul_const(ScalarExpr::var("n_tok"), 32),
-                export: false,
-            },
-        )
-        .state(
-            "kv",
-            StateDecl {
-                kind: StateKind::Paged {
-                    bytes_per_token: state_bpt,
-                    tokens_per_page: 8,
-                },
-                export: false,
-                shard: None,
-            },
-        )
-        .module(
-            "m0",
-            ModuleDecl {
-                sha256: mod_sha,
-                source: "m0.cubin".to_owned(),
-                kind: ModuleKind::Cubin,
-                target_sm: target_sm.to_owned(),
-            },
-        )
-        .op(
-            "step_op",
-            OpDecl {
-                params: vec![
-                    OpParam {
-                        name: "ids".to_owned(),
-                        kind: ParamKind::Buffer { dtype: DType::U32 },
-                        access: ParamAccess::In,
-                    },
-                    OpParam {
-                        name: "pt".to_owned(),
-                        kind: ParamKind::Buffer { dtype: DType::U32 },
-                        access: ParamAccess::In,
-                    },
-                    OpParam {
-                        name: "kv".to_owned(),
-                        kind: ParamKind::State,
-                        access: ParamAccess::InOut,
-                    },
-                    OpParam {
-                        name: "out".to_owned(),
-                        kind: ParamKind::Buffer { dtype: DType::F32 },
-                        access: ParamAccess::Out,
-                    },
-                ],
-                implementation: OpImpl {
-                    scratch: BTreeMap::new(),
-                    launches: vec![LaunchDecl {
-                        target: LaunchTarget::Kernel {
-                            module: "m0".to_owned(),
-                            entry: "step_run".to_owned(),
-                        },
-                        grid: [
-                            ScalarExpr::var("n_tok"),
-                            ScalarExpr::constant(1),
-                            ScalarExpr::constant(1),
-                        ],
-                        block: [32, 1, 1],
-                        shared_mem: ScalarExpr::constant(0),
-                        cluster: None,
-                        pdl: false,
-                        when: None,
-                        args: vec![
-                            LaunchArg::Param {
-                                name: "ids".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                            LaunchArg::Param {
-                                name: "pt".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                            LaunchArg::Param {
-                                name: "kv".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                            LaunchArg::Param {
-                                name: "out".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                        ],
-                    }],
-                },
-            },
-        )
-        .program(
-            "forward_step",
-            ProgramDecl {
-                kind: ProgramKind::Step {
-                    graph_capture: true,
-                    batch_role: Some(BatchRole {
-                        tokens_var: "n_tok".to_owned(),
-                        seqs_var: Some("n_seq".to_owned()),
-                    }),
-                },
-                calls: vec![CallDecl {
-                    op: "step_op".to_owned(),
-                    args: BTreeMap::from([
-                        (
-                            "ids".to_owned(),
-                            CallArg::Buffer {
-                                name: "in_ids".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                        ),
-                        (
-                            "pt".to_owned(),
-                            CallArg::Buffer {
-                                name: "in_pt".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                        ),
-                        (
-                            "kv".to_owned(),
-                            CallArg::State {
-                                name: "kv".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                        ),
-                        (
-                            "out".to_owned(),
-                            CallArg::Buffer {
-                                name: "out_logits".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                        ),
-                    ]),
-                    lane: 0,
-                    after: vec![],
-                }],
-            },
-        )
-        .build()
+    let mut b = StepBuilder::new();
+    let v_tok = b.var("n_tok", 16);
+    let v_seq = b.var("n_seq", 4);
+    let in_ids = b.input("in_ids", DType::U32, [v_tok]);
+    let in_pt = b.input("in_pt", DType::U32, [DimExpr::from(v_seq), 8.into()]);
+    let out_logits = b.output("out_logits", DType::F32, [DimExpr::from(v_tok), 8.into()]);
+    let kv = b.state(
+        "kv",
+        StateKind::Paged {
+            bytes_per_token: state_bpt,
+            tokens_per_page: 8,
+        },
+        false,
+        None,
+    );
+    let m0 = b.module("m0", mod_sha, "m0.cubin", ModuleKind::Cubin, target_sm);
+    let step_op = b.op("step_op", |o| {
+        let ids = o.buf("ids", DType::U32, Access::In);
+        let pt = o.buf("pt", DType::U32, Access::In);
+        let st = o.state("kv", Access::InOut);
+        let out = o.buf("out", DType::F32, Access::Out);
+        let n = o.dim("n_tok");
+        o.kernel_1d(
+            m0,
+            "step_run",
+            n,
+            32,
+            vec![
+                KernelArg::param(ids),
+                KernelArg::param(pt),
+                KernelArg::param(st),
+                KernelArg::param(out),
+            ],
+        );
+    });
+    b.step_program("forward_step", true, |p| {
+        p.call(step_op, |c| {
+            c.buf(in_ids)
+                .buf(in_pt)
+                .state(kv)
+                .buf(out_logits)
+                .dim(v_tok);
+        });
+    });
+    b.build()
 }
 
 fn stub_pkg(mod_sha: String) -> StubPackage {
@@ -313,58 +203,44 @@ fn write_sample_baseline(path: &Path) -> String {
     write_baseline_parquet(path, &baseline).unwrap()
 }
 
-fn build_candidate(mod_name: &str, mod_sha: String, target_sm: &str) -> Candidate {
-    Candidate {
-        target: CandidateTarget::Op("step_op".to_owned()),
-        provenance: CandidateProvenance {
-            kind: ProvenanceKind::Authored,
-            target_sm: target_sm.to_owned(),
-            repro_cmd: format!("nvcc -arch={target_sm} -cubin alt.cu"),
-        },
-        modules: BTreeMap::from([(
-            mod_name.to_owned(),
-            ModuleDecl {
+fn build_candidate(mod_name: &str, mod_sha: String, target_sm: &str) -> OpCandidate {
+    OpCandidate {
+        op: "step_op".to_owned(),
+        patch: OpPatch {
+            provenance: PatchProvenance {
+                kind: ProvenanceKind::Authored,
+                target_sm: target_sm.to_owned(),
+                repro_cmd: format!("nvcc -arch={target_sm} -cubin alt.cu"),
+            },
+            modules: vec![ModuleDecl {
+                name: mod_name.to_owned(),
                 sha256: mod_sha,
                 source: format!("{mod_name}.cubin"),
                 kind: ModuleKind::Cubin,
                 target_sm: target_sm.to_owned(),
-            },
-        )]),
-        implementation: OpImpl {
-            scratch: BTreeMap::new(),
-            launches: vec![LaunchDecl {
-                target: LaunchTarget::Kernel {
-                    module: mod_name.to_owned(),
+            }],
+            locals: Vec::new(),
+            launches: vec![LaunchSpec {
+                action: LaunchAction::Kernel {
+                    module: ModuleId(0),
                     entry: "step_run_alt".to_owned(),
+                    grid: [
+                        DimExpr::Param(ParamIdx(4)),
+                        DimExpr::Const(1),
+                        DimExpr::Const(1),
+                    ],
+                    block: [32, 1, 1],
+                    shared_mem: DimExpr::Const(0),
+                    cluster: None,
+                    pdl: false,
+                    args: vec![
+                        KernelArg::param(ParamIdx(0)),
+                        KernelArg::param(ParamIdx(1)),
+                        KernelArg::param(ParamIdx(2)),
+                        KernelArg::param(ParamIdx(3)),
+                    ],
                 },
-                grid: [
-                    ScalarExpr::var("n_tok"),
-                    ScalarExpr::constant(1),
-                    ScalarExpr::constant(1),
-                ],
-                block: [32, 1, 1],
-                shared_mem: ScalarExpr::constant(0),
-                cluster: None,
-                pdl: false,
                 when: None,
-                args: vec![
-                    LaunchArg::Param {
-                        name: "ids".to_owned(),
-                        byte_offset: ScalarExpr::constant(0),
-                    },
-                    LaunchArg::Param {
-                        name: "pt".to_owned(),
-                        byte_offset: ScalarExpr::constant(0),
-                    },
-                    LaunchArg::Param {
-                        name: "kv".to_owned(),
-                        byte_offset: ScalarExpr::constant(0),
-                    },
-                    LaunchArg::Param {
-                        name: "out".to_owned(),
-                        byte_offset: ScalarExpr::constant(0),
-                    },
-                ],
             }],
         },
     }
@@ -769,12 +645,12 @@ inherits = "ref_frozen.toml"
         Some(&ok_cand_path),
     )
     .unwrap();
-    assert!(spliced_from_graph.graph().modules.contains_key("m_alt"));
+    assert!(spliced_from_graph.graph().module_id("m_alt").is_some());
 
     let (spliced_from_prof, _) =
         resolve_command_graph(&pkg, "reference", Some(&opt_fp8), None, Some(&ok_cand_path))
             .unwrap();
-    assert!(spliced_from_prof.graph().modules.contains_key("m_alt"));
+    assert!(spliced_from_prof.graph().module_id("m_alt").is_some());
 
     assert!(
         resolve_command_graph(
@@ -1058,7 +934,7 @@ fn workload_recipe_kernel_index_and_new_cli_subcommands_work_on_cpu() {
         r#"
 name = "enable_pdl"
 
-[[transforms]]
+[[passes]]
 kind = "set_pdl"
 op = "step_op"
 enable = true
@@ -1159,10 +1035,10 @@ target_sm = "sm_120"
         r#"
 name = "wrong_sm_replace"
 
-[[transforms]]
+[[passes]]
 kind = "replace_op"
 op = "step_op"
-candidate_path = "bad_sm_cand.json"
+patch_path = "bad_sm_cand.json"
 "#,
     );
     let bad_rec_rep = exec_recipe(

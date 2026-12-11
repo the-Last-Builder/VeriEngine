@@ -7,9 +7,8 @@ use std::fs;
 use std::time::Instant;
 
 use makos_contract::{GraphRoleBindings, ModelPackage};
-use makos_step::{
-    compile_recipe, load_recipe_file, plan_workspace_reuse, verify_swap_graph_compatible_cpu,
-};
+use makos_opt::{compile_recipe, load_recipe_file};
+use makos_step::{plan_workspace_reuse, verify_swap_graph_compatible_cpu};
 use makos_verify::{CommandReport, FactLine, Verdict, VerifyError};
 
 use super::RecipeArgs;
@@ -48,7 +47,7 @@ pub(super) fn exec_recipe(
     let mut facts = vec![
         FactLine::new("recipe", Some(compile_ms))
             .field("name", &recipe.name)
-            .field("transforms", recipe.transforms.len()),
+            .field("passes", recipe.passes.len()),
     ];
     if let Some(ref prof) = resolved_profile {
         facts.push(
@@ -72,8 +71,10 @@ pub(super) fn exec_recipe(
 
         // Verify driver role projection still holds.
         let caps = package.capabilities();
-        if let Err(proj_errs) = GraphRoleBindings::from_verified(
+        let serving = package.serving_bindings();
+        if let Err(proj_errs) = GraphRoleBindings::project(
             verified,
+            &serving,
             caps.max_context_tokens,
             caps.tool_parser_hint,
         ) {
@@ -144,15 +145,15 @@ pub(super) fn exec_recipe(
             command: "recipe".to_owned(),
             verdict: Verdict::Pass,
             summary: format!(
-                "compiled recipe `{}` ({} transforms, swap_graph compatible)",
+                "compiled recipe `{}` ({} passes, swap_graph compatible)",
                 recipe.name,
-                recipe.transforms.len()
+                recipe.passes.len()
             ),
             facts,
             total_duration_ms: Some(total_ms),
             details: serde_json::json!({
                 "recipe": recipe.name,
-                "transforms": recipe.transforms.len(),
+                "passes": recipe.passes.len(),
                 "graph_digest": digest,
                 "out": args.out.as_ref().map(|p| p.display().to_string()),
             }),

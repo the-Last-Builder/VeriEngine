@@ -1,0 +1,15 @@
+id: no-raw-c-void-handle-alias
+valid:
+  - |
+    #[repr(C)]
+    pub struct CUstreamOpaque { _private: [u8; 0] }
+    pub type CUstream = *mut CUstreamOpaque;
+  - |
+    pub type CUdeviceptr = u64;
+invalid:
+  - |
+    pub type CUstream = *mut c_void;
+  - |
+    pub type CUcontext = *mut std::ffi::c_void;
+  - |
+    pub type cublasLtMatmulDesc_t = *mut c_void;

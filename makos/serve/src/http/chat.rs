@@ -22,7 +22,9 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::bridge::{RequestStream, ServeEngine};
 use crate::error::ServeError;
-use crate::parser::{ChatStreamParser, ParsedChatDelta, StopTracker, parse_chat_complete};
+use crate::parser::{
+    ChatStreamParser, ChatStreamParserConfig, ParsedChatDelta, StopTracker, parse_chat_complete,
+};
 
 use super::driver::{
     ResponseMeta, SSE_CHANNEL_CAPACITY, SseChunkAction, SseTextSink, StopConfig,
@@ -294,16 +296,18 @@ async fn run_chat_sse(
     chat_opts: ChatParseOptions,
 ) {
     let mut parser = ChatStreamParser::new(
-        req_stream.id().0,
-        StopTracker::new(stop.stop_strings.clone(), stop.no_stop_trim),
         engine.factories(),
-        engine.reasoning_parser_name(),
-        chat_opts.separate_reasoning,
-        chat_opts.stream_reasoning,
-        chat_opts.prompt_starts_reasoning,
-        engine.tool_parser_name(),
-        chat_opts.tools,
-        chat_opts.parse_tools,
+        ChatStreamParserConfig {
+            request_tag: req_stream.id().0,
+            stop: StopTracker::new(stop.stop_strings.clone(), stop.no_stop_trim),
+            reasoning_parser_name: engine.reasoning_parser_name(),
+            separate_reasoning: chat_opts.separate_reasoning,
+            stream_reasoning: chat_opts.stream_reasoning,
+            prompt_starts_reasoning: chat_opts.prompt_starts_reasoning,
+            tool_parser_name: engine.tool_parser_name(),
+            tools: chat_opts.tools,
+            parse_tools: chat_opts.parse_tools,
+        },
     );
     let mut sent_role = false;
 

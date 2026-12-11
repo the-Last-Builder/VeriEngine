@@ -8,6 +8,8 @@
         clippy::panic,
         clippy::todo,
         clippy::unimplemented,
+        clippy::unreachable,
+        clippy::fn_params_excessive_bools,
         clippy::dbg_macro,
         clippy::print_stdout,
     )
@@ -40,8 +42,8 @@ pub mod workload;
 
 pub use bench::{
     BenchConfig, BenchSide, BenchSuiteReport, BucketMeasurement, CandidateBenchOutcome,
-    GuardCheckSummary, GuardMeasurement, ShapeGapWarning, SolvedWhenInterval, median_f64,
-    run_bench_suite, run_bench_suite_with_graphs, solve_minimal_when_intervals,
+    CandidateStatus, GuardCheckSummary, GuardMeasurement, ShapeGapWarning, SolvedWhenInterval,
+    median_f64, run_bench_suite, run_bench_suite_with_graphs, solve_minimal_when_intervals,
     weighted_gpu_seconds,
 };
 pub use corpus::{

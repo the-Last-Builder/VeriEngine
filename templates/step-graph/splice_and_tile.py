@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Convert `makos bench --json` minimal `when_intervals` output into a declarative
-`StepRecipe` (`tile_when`) TOML file.
+`OptRecipe` (`tile_op`) TOML file.
 """
 
 from __future__ import annotations
@@ -61,23 +61,23 @@ def render_tile_when_recipe(
         f"name = {json.dumps(recipe_name)}",
         f"description = {json.dumps(f'Auto-generated minimal when tiles for {op_name} over {var}')}",
         "",
-        "[[transforms]]",
-        'kind = "tile_when"',
+        "[[passes]]",
+        'kind = "tile_op"',
         f"op = {json.dumps(op_name)}",
-        f"var = {json.dumps(var)}",
+        f"dim_param = {json.dumps(var)}",
         "",
     ]
     for tile in selected:
         winner = tile["winner"]
         lines.extend(
             [
-                "[[transforms.tiles]]",
+                "[[passes.tiles]]",
                 f'min = {int(tile["min"])}',
                 f'max = {int(tile["max"])}',
             ]
         )
         if winner in cand_map:
-            lines.append(f"candidate_path = {json.dumps(cand_map[winner])}")
+            lines.append(f"patch_path = {json.dumps(cand_map[winner])}")
         elif winner == "baseline":
             lines.append("use_baseline = true")
         else:

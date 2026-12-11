@@ -1,0 +1,12 @@
+id: no-thread-sleep
+language: rust
+severity: error
+message: "Async edge server production code must not block tokio worker threads with `std::thread::sleep`; use `tokio::time::sleep` instead."
+rule:
+  any:
+    - kind: call_expression
+      has:
+        field: function
+        regex: '(^|::)thread::sleep$'
+    - kind: use_declaration
+      regex: 'thread::sleep\b'

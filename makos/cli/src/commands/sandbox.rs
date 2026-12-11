@@ -90,7 +90,8 @@ pub(super) fn exec_sandbox(
 
 /// Runs inside the disposable child worker subprocess (`makos sandbox-worker`) without loading
 /// full model weights, printing a single structured `MAKOS_SANDBOX_OUTCOME:<json>` line.
-pub(super) fn exec_sandbox_worker(args: &SandboxWorkerArgs) -> i32 {
+pub(super) fn exec_sandbox_worker(package: &dyn ModelPackage, args: &SandboxWorkerArgs) -> i32 {
+    let serving = package.serving_bindings();
     let outcome = match (
         load_verified_graph_file(&args.graph),
         load_candidate_file(&args.candidate),
@@ -98,6 +99,7 @@ pub(super) fn exec_sandbox_worker(args: &SandboxWorkerArgs) -> i32 {
         (Ok(base), Ok(cand)) => run_isolated_op_sandbox_in_process(
             base.graph(),
             &cand,
+            Some(&serving),
             &args.artifact_root,
             args.device,
         ),

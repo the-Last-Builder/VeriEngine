@@ -433,10 +433,7 @@ fn run_scheduler_loop<S: Scheduler>(
                 Some(ControlMsg::Submit(req)) => {
                     if let Err(err) = driver.submit(req) {
                         let extra = close_intake_and_drain(&worker_tx, &ctrl_rx);
-                        let fatal = FatalEngineError::new(
-                            makos_step::ErrorCategory::CallerApi,
-                            err.to_string(),
-                        );
+                        let fatal = FatalEngineError::from(err);
                         let settled = driver.force_fatal(fatal, &extra);
                         let _ = out_tx.send(settled);
                         break;
@@ -461,10 +458,7 @@ fn run_scheduler_loop<S: Scheduler>(
             match ctrl_rx.try_recv() {
                 Ok(ControlMsg::Submit(req)) => {
                     if let Err(err) = driver.submit(req) {
-                        submit_fatal = Some(FatalEngineError::new(
-                            makos_step::ErrorCategory::CallerApi,
-                            err.to_string(),
-                        ));
+                        submit_fatal = Some(FatalEngineError::from(err));
                         break;
                     }
                 }

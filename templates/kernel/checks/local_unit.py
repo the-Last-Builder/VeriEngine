@@ -19,7 +19,7 @@ def main() -> int:
     assert len(contract["params"]) == 4
 
     cand = json.loads((ROOT / "candidate.json").read_text(encoding="utf-8"))
-    assert cand["target"] == {"Op": "residual_add"}
+    assert cand["op"] == "residual_add"
     assert cand["provenance"]["kind"] == "Authored"
     assert len(cand["modules"]) == 1
 

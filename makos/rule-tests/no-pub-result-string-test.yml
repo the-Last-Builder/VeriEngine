@@ -1,0 +1,21 @@
+id: no-pub-result-string
+valid:
+  - |
+    pub fn good_api() -> Result<u64, Diagnostic> { Ok(1) }
+  - |
+    pub fn good_string_ok() -> Result<String, Diagnostic> { Ok(String::new()) }
+  - |
+    fn private_helper() -> Result<u64, String> { Ok(1) }
+  - |
+    pub(crate) fn crate_helper() -> Result<u64, String> { Ok(1) }
+invalid:
+  - |
+    pub fn bad_api() -> Result<u64, String> { Ok(1) }
+  - |
+    pub async fn bad_async() -> Result<(), std::string::String> { Ok(()) }
+  - |
+    pub fn bad_multiline(
+        a: usize,
+    ) -> Result<Vec<u8>, String> {
+        Ok(vec![0; a])
+    }

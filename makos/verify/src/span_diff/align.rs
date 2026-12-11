@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use makos_step::{
-    BufferKind, CallArg, LaunchTarget, ModuleDecl, OpDecl, StepGraph, VerifiedStepGraph,
+    BufferKind, CallArg, DimExpr, LaunchAction, ModuleDecl, OpDecl, ScalarConst, StepGraph,
+    VerifiedStepGraph,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -47,20 +48,23 @@ pub struct RangeIoSets {
 }
 
 /// Computes the exact mutable `reads` and `writes` sets for `graph.programs[program].calls[range]`.
-/// Read-only `Weight` and `Peer` buffers are excluded because they cannot mutate during a step.
+/// Read-only `Weight`, `Staging`, and `Peer` buffers are excluded because they cannot mutate during a step.
 pub fn compute_range_io_sets(
     graph: &StepGraph,
     program: &str,
     range: Range<usize>,
 ) -> Result<RangeIoSets, VerifyError> {
-    let prog = graph.programs.get(program).ok_or_else(|| {
-        VerifyError::verify(
-            format!("programs.{program}"),
-            "declared program in StepGraph",
-            program,
-            "program not found in StepGraph",
-        )
-    })?;
+    let prog = graph
+        .program_id(program)
+        .and_then(|id| graph.program(id))
+        .ok_or_else(|| {
+            VerifyError::verify(
+                format!("programs.{program}"),
+                "declared program in StepGraph",
+                program,
+                "program not found in StepGraph",
+            )
+        })?;
     if range.start > range.end || range.end > prog.calls.len() {
         return Err(VerifyError::caller_api(
             format!("programs.{program}.call_range"),
@@ -72,24 +76,22 @@ pub fn compute_range_io_sets(
 
     let mut io = RangeIoSets::default();
     for call in &prog.calls[range] {
-        let Some(op_decl) = graph.ops.get(&call.op) else {
+        let Some(op_decl) = graph.op(call.op) else {
             continue;
         };
-        for param in &op_decl.params {
-            match call.args.get(&param.name) {
-                Some(CallArg::Buffer { name, .. }) => {
-                    let Some(buf_decl) = graph.buffers.get(name) else {
+        for (param, arg) in op_decl.params.iter().zip(&call.args) {
+            match arg {
+                CallArg::Buffer { buf, .. } => {
+                    let Some(buf_decl) = graph.buf(*buf) else {
                         continue;
                     };
                     if matches!(
                         buf_decl.kind,
-                        BufferKind::Weight { .. }
-                            | BufferKind::Source { .. }
-                            | BufferKind::Peer { .. }
+                        BufferKind::Weight { .. } | BufferKind::Staging | BufferKind::Peer { .. }
                     ) {
                         continue;
                     }
-                    let id = ResourceId::Buffer(name.clone());
+                    let id = ResourceId::Buffer(buf_decl.name.clone());
                     if param.access.is_read() {
                         io.reads.insert(id.clone());
                     }
@@ -97,8 +99,11 @@ pub fn compute_range_io_sets(
                         io.writes.insert(id);
                     }
                 }
-                Some(CallArg::State { name, .. }) => {
-                    let id = ResourceId::State(name.clone());
+                CallArg::State { state, .. } => {
+                    let Some(st_decl) = graph.state(*state) else {
+                        continue;
+                    };
+                    let id = ResourceId::State(st_decl.name.clone());
                     if param.access.is_read() {
                         io.reads.insert(id.clone());
                     }
@@ -106,7 +111,7 @@ pub fn compute_range_io_sets(
                         io.writes.insert(id);
                     }
                 }
-                _ => {}
+                CallArg::Dim(_) | CallArg::Const(_) => {}
             }
         }
     }
@@ -121,22 +126,28 @@ pub fn diff_step_graphs(
 ) -> Result<GraphDiffPlan, VerifyError> {
     let ga = graph_a.graph();
     let gb = graph_b.graph();
-    let prog_a = ga.programs.get(program).ok_or_else(|| {
-        VerifyError::verify(
-            format!("graph_a.programs.{program}"),
-            "declared program",
-            program,
-            "program missing in reference graph A",
-        )
-    })?;
-    let prog_b = gb.programs.get(program).ok_or_else(|| {
-        VerifyError::verify(
-            format!("graph_b.programs.{program}"),
-            "declared program",
-            program,
-            "program missing in candidate graph B",
-        )
-    })?;
+    let prog_a = ga
+        .program_id(program)
+        .and_then(|id| ga.program(id))
+        .ok_or_else(|| {
+            VerifyError::verify(
+                format!("graph_a.programs.{program}"),
+                "declared program",
+                program,
+                "program missing in reference graph A",
+            )
+        })?;
+    let prog_b = gb
+        .program_id(program)
+        .and_then(|id| gb.program(id))
+        .ok_or_else(|| {
+            VerifyError::verify(
+                format!("graph_b.programs.{program}"),
+                "declared program",
+                program,
+                "program missing in candidate graph B",
+            )
+        })?;
 
     let sigs_a: Vec<[u8; 32]> = prog_a
         .calls
@@ -249,14 +260,26 @@ fn emit_changed_region(
     regions: &mut Vec<AlignedRegion>,
     boundaries: &mut Vec<(usize, usize)>,
 ) {
-    let ops_a: Vec<&str> = ga.programs[program].calls[a_range.clone()]
-        .iter()
-        .map(|c| c.op.as_str())
-        .collect();
-    let ops_b: Vec<&str> = gb.programs[program].calls[b_range.clone()]
-        .iter()
-        .map(|c| c.op.as_str())
-        .collect();
+    let ops_a: Vec<&str> = ga
+        .program_id(program)
+        .and_then(|id| ga.program(id))
+        .map(|p| {
+            p.calls[a_range.clone()]
+                .iter()
+                .map(|c| ga.op(c.op).map_or("<missing>", |o| o.name.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let ops_b: Vec<&str> = gb
+        .program_id(program)
+        .and_then(|id| gb.program(id))
+        .map(|p| {
+            p.calls[b_range.clone()]
+                .iter()
+                .map(|c| gb.op(c.op).map_or("<missing>", |o| o.name.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
 
     // Split an equal-length changed hunk 1-to-1 ONLY when it is a single call OR every aligned
     // pair writes the exact same resource set (e.g., global kernel replacement across layers).
@@ -301,44 +324,135 @@ fn emit_changed_region(
 }
 
 #[derive(Serialize)]
+enum CanonicalDimExpr<'a> {
+    Const(u64),
+    Var(&'a str),
+    Param(u16),
+    Add(Box<CanonicalDimExpr<'a>>, Box<CanonicalDimExpr<'a>>),
+    Mul(Box<CanonicalDimExpr<'a>>, Box<CanonicalDimExpr<'a>>),
+    CeilDiv(Box<CanonicalDimExpr<'a>>, u64),
+    Clamp(Box<CanonicalDimExpr<'a>>, u64, u64),
+}
+
+fn canonicalize_dim<'a>(graph: &'a StepGraph, expr: &'a DimExpr) -> CanonicalDimExpr<'a> {
+    match expr {
+        DimExpr::Const(c) => CanonicalDimExpr::Const(*c),
+        DimExpr::Var(v) => {
+            CanonicalDimExpr::Var(graph.var(*v).map_or("<missing>", |d| d.name.as_str()))
+        }
+        DimExpr::Param(p) => CanonicalDimExpr::Param(p.0),
+        DimExpr::Add(a, b) => CanonicalDimExpr::Add(
+            Box::new(canonicalize_dim(graph, a)),
+            Box::new(canonicalize_dim(graph, b)),
+        ),
+        DimExpr::Mul(a, b) => CanonicalDimExpr::Mul(
+            Box::new(canonicalize_dim(graph, a)),
+            Box::new(canonicalize_dim(graph, b)),
+        ),
+        DimExpr::CeilDiv(expr, divisor) => {
+            CanonicalDimExpr::CeilDiv(Box::new(canonicalize_dim(graph, expr)), *divisor)
+        }
+        DimExpr::Clamp { expr, start, len } => {
+            CanonicalDimExpr::Clamp(Box::new(canonicalize_dim(graph, expr)), *start, *len)
+        }
+    }
+}
+
+#[derive(Serialize)]
+enum CanonicalCallArg<'a> {
+    Buffer {
+        name: &'a str,
+        byte_offset: CanonicalDimExpr<'a>,
+    },
+    State {
+        name: &'a str,
+        byte_offset: CanonicalDimExpr<'a>,
+    },
+    Dim(CanonicalDimExpr<'a>),
+    ScalarConst(ScalarConst),
+}
+
+#[derive(Serialize)]
 struct CanonicalCall<'a> {
     op: &'a str,
-    args: &'a BTreeMap<String, CallArg>,
+    args: Vec<(&'a str, CanonicalCallArg<'a>)>,
     lane: u32,
     op_decl: &'a OpDecl,
-    modules: BTreeMap<String, &'a ModuleDecl>,
+    /// Resolved modules in the exact order referenced by `op_decl.launches`, making the digest
+    /// invariant to `ModuleId` compaction across orphan pruning.
+    launch_modules: Vec<Option<&'a ModuleDecl>>,
+    /// Resolved topology group names for collective launches.
+    launch_groups: Vec<Option<&'a str>>,
 }
 
 fn canonical_call_digest(
     graph: &StepGraph,
     call: &makos_step::CallDecl,
 ) -> Result<[u8; 32], VerifyError> {
-    let op_decl = graph.ops.get(&call.op).ok_or_else(|| {
+    let op_decl = graph.op(call.op).ok_or_else(|| {
         VerifyError::verify(
-            format!("ops.{}", call.op),
+            format!("ops.{}", call.op.0),
             "declared op",
-            &call.op,
+            call.op.0.to_string(),
             "call references missing op",
         )
     })?;
-    let mut modules = BTreeMap::new();
-    for launch in &op_decl.implementation.launches {
-        if let LaunchTarget::Kernel { module, .. } = &launch.target
-            && let Some(mdecl) = graph.modules.get(module)
-        {
-            modules.insert(module.clone(), mdecl);
+
+    let mut args = Vec::with_capacity(call.args.len());
+    for (param, arg) in op_decl.params.iter().zip(&call.args) {
+        let carg = match arg {
+            CallArg::Buffer { buf, byte_offset } => CanonicalCallArg::Buffer {
+                name: graph.buf(*buf).map_or("<missing>", |b| b.name.as_str()),
+                byte_offset: canonicalize_dim(graph, byte_offset),
+            },
+            CallArg::State { state, byte_offset } => CanonicalCallArg::State {
+                name: graph.state(*state).map_or("<missing>", |s| s.name.as_str()),
+                byte_offset: canonicalize_dim(graph, byte_offset),
+            },
+            CallArg::Dim(expr) => CanonicalCallArg::Dim(canonicalize_dim(graph, expr)),
+            CallArg::Const(c) => CanonicalCallArg::ScalarConst(*c),
+        };
+        args.push((param.name.as_str(), carg));
+    }
+
+    let mut launch_modules = Vec::with_capacity(op_decl.launches.len());
+    let mut launch_groups = Vec::with_capacity(op_decl.launches.len());
+    let mut module_index_remap: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut normalized_op = op_decl.clone();
+    for spec in &mut normalized_op.launches {
+        match &mut spec.action {
+            LaunchAction::Kernel { module, .. } => {
+                let mdecl = graph.module(*module);
+                let next_idx = module_index_remap.len() as u32;
+                let norm = *module_index_remap.entry(module.0).or_insert(next_idx);
+                module.0 = norm;
+                launch_modules.push(mdecl);
+                launch_groups.push(None);
+            }
+            LaunchAction::Collective { group, .. } => {
+                let gname = graph.group(*group).map(|g| g.name.as_str());
+                group.0 = 0;
+                launch_modules.push(None);
+                launch_groups.push(gname);
+            }
+            LaunchAction::Gemm { .. } => {
+                launch_modules.push(None);
+                launch_groups.push(None);
+            }
         }
     }
+
     let canon = CanonicalCall {
-        op: &call.op,
-        args: &call.args,
+        op: &op_decl.name,
+        args,
         lane: call.lane,
-        op_decl,
-        modules,
+        op_decl: &normalized_op,
+        launch_modules,
+        launch_groups,
     };
     let bytes = serde_json::to_vec(&canon).map_err(|err| {
         VerifyError::verify(
-            format!("canonical_call.{}", call.op),
+            format!("canonical_call.{}", op_decl.name),
             "serializable call",
             err.to_string(),
             "failed to serialize canonical call signature",

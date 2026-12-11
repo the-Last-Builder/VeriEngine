@@ -1,7 +1,7 @@
 id: no-direct-vericache-ops
 language: rust
 severity: error
-message: "Direct VeriCache construction, direct cache mutation/eviction/transfer/stream operations, and raw CUevent handle bridges are confined strictly to makos-pool, makos/cuda/src/resident.rs, and integration tests."
+message: "Direct VeriCache construction, direct cache mutation/eviction/transfer/stream operations, and raw CUevent handle bridges are confined strictly to makos-pool, makos/cuda/src/cache.rs, and integration tests."
 rule:
   any:
     # 1. Direct method calls on VeriCache / ManagedCache mutation, eviction, transfer, stream, and raw event bridge APIs

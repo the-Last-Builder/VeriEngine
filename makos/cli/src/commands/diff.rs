@@ -4,8 +4,9 @@ use std::fs;
 use std::time::Instant;
 
 use makos_contract::ModelPackage;
+use makos_opt::{ResolvedProfile, apply_patch};
 use makos_runtime::ModelRuntimeBundle;
-use makos_step::{ResolvedProfile, VerifiedStepGraph, splice_and_verify};
+use makos_step::VerifiedStepGraph;
 use makos_verify::{CommandReport, FactLine, SpanDiffConfig, VerifyError, run_span_diff};
 
 use crate::span_driver::GpuSpanDiffRunner;
@@ -69,10 +70,10 @@ pub(super) fn resolve_diff_graphs(
         (load_verified_graph_file(path_b)?, None)
     } else if let Some(ref cand_path) = args.candidate {
         let cand = load_candidate_file(cand_path)?;
-        let spliced = splice_and_verify(graph_a.graph(), &cand).map_err(|errs| {
+        let spliced = apply_patch(graph_a.graph(), &cand.op, &cand.patch).map_err(|errs| {
             VerifyError::verify(
                 cand_path.display().to_string(),
-                "valid spliceable Candidate",
+                "valid spliceable OpCandidate",
                 format!("{} errors", errs.len()),
                 errs.to_string(),
             )

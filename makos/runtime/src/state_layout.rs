@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 
 use makos_contract::{StepBatch, pack_page_tables};
-use makos_cuda::ResidentCacheConfig;
+use makos_cuda::CacheSessionConfig;
 use makos_pool::{KeyNamespace, Lease, Pool, PoolConfig, StateSpec, layout_fingerprint};
 use makos_step::Diagnostic;
 
@@ -67,7 +67,6 @@ impl StateRuntimeLayout {
                 StateSpec::PerSeq { name, .. } => {
                     per_seq_states.push(name.clone());
                 }
-                StateSpec::Fixed { .. } => {}
             }
         }
 
@@ -96,17 +95,17 @@ impl StateRuntimeLayout {
         Ok((pool, ns))
     }
 
-    /// Builds a [`ResidentCacheConfig`] (ephemeral when `dram_frames == 0`), creating the NVMe
+    /// Builds a [`CacheSessionConfig`] (ephemeral when `dram_frames == 0`), creating the NVMe
     /// directory on demand when configured.
     pub fn build_cache_config(
         dram_frames: u32,
         nvme_dir: Option<&Path>,
         nvme_frames: u32,
-    ) -> Result<ResidentCacheConfig, Diagnostic> {
+    ) -> Result<CacheSessionConfig, Diagnostic> {
         Self::build_cache_config_with_per_seq(dram_frames, None, nvme_dir, nvme_frames, None)
     }
 
-    /// Builds a [`ResidentCacheConfig`] with optional per-sequence arena DRAM and NVMe frame
+    /// Builds a [`CacheSessionConfig`] with optional per-sequence arena DRAM and NVMe frame
     /// overrides (ephemeral when `dram_frames == 0`).
     pub fn build_cache_config_with_per_seq(
         dram_frames: u32,
@@ -114,11 +113,11 @@ impl StateRuntimeLayout {
         nvme_dir: Option<&Path>,
         nvme_frames: u32,
         per_seq_nvme_frames: Option<u32>,
-    ) -> Result<ResidentCacheConfig, Diagnostic> {
+    ) -> Result<CacheSessionConfig, Diagnostic> {
         if dram_frames == 0 {
-            return Ok(ResidentCacheConfig::ephemeral());
+            return Ok(CacheSessionConfig::ephemeral());
         }
-        let mut cfg = ResidentCacheConfig::new(dram_frames);
+        let mut cfg = CacheSessionConfig::new(dram_frames);
         if let Some(frames) = per_seq_dram_frames {
             cfg = cfg.with_per_seq_dram_frames(frames);
         }
@@ -144,18 +143,33 @@ impl StateRuntimeLayout {
         &self,
         leases: &[&Lease],
     ) -> (BTreeMap<String, Vec<u32>>, BTreeMap<String, Vec<u32>>) {
-        let pt_refs: Vec<&[u32]> = leases.iter().map(|l| l.page_table()).collect();
         let mut page_tables = BTreeMap::new();
-        for (state_name, _) in &self.paged_states {
-            page_tables.insert(
-                state_name.clone(),
-                pack_page_tables(&pt_refs, self.max_pages_per_seq),
-            );
+        if !self.paged_states.is_empty() {
+            let pt_refs: Vec<&[u32]> = leases.iter().map(|l| l.page_table()).collect();
+            let packed = pack_page_tables(&pt_refs, self.max_pages_per_seq);
+            let mut iter = self.paged_states.iter().peekable();
+            while let Some((state_name, _)) = iter.next() {
+                if iter.peek().is_none() {
+                    page_tables.insert(state_name.clone(), packed);
+                    break;
+                }
+                page_tables.insert(state_name.clone(), packed.clone());
+            }
         }
         let mut slot_ids = BTreeMap::new();
         if !self.per_seq_states.is_empty() {
-            let sids: Vec<u32> = leases.iter().filter_map(|l| l.slot_id()).collect();
-            for state_name in &self.per_seq_states {
+            // Preserve exact 1:1 row alignment with `leases` (mapping any paged-only padding
+            // lease to `NULL_SLOT_ID = 0` rather than silently truncating `slot_ids`).
+            let sids: Vec<u32> = leases
+                .iter()
+                .map(|l| l.slot_id().unwrap_or(makos_pool::NULL_SLOT_ID))
+                .collect();
+            let mut iter = self.per_seq_states.iter().peekable();
+            while let Some(state_name) = iter.next() {
+                if iter.peek().is_none() {
+                    slot_ids.insert(state_name.clone(), sids);
+                    break;
+                }
                 slot_ids.insert(state_name.clone(), sids.clone());
             }
         }

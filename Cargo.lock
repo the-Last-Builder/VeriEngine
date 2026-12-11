@@ -1085,9 +1085,9 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "hyper"
-version = "1.13.0"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3"
+checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -1555,11 +1555,13 @@ version = "0.1.0"
 dependencies = [
  "makos-cli",
  "makos-contract",
+ "makos-opt",
  "makos-pool",
  "makos-runtime",
  "makos-serve",
  "makos-step",
  "makos-verify",
+ "makos-weights",
 ]
 
 [[package]]
@@ -1569,10 +1571,12 @@ dependencies = [
  "clap",
  "makos-contract",
  "makos-cuda",
+ "makos-opt",
  "makos-pool",
  "makos-runtime",
  "makos-step",
  "makos-verify",
+ "makos-weights",
  "serde",
  "serde_json",
 ]
@@ -1583,6 +1587,7 @@ version = "0.1.0"
 dependencies = [
  "makos-pool",
  "makos-step",
+ "makos-weights",
  "serde",
  "serde_json",
  "toml",
@@ -1595,9 +1600,8 @@ dependencies = [
  "libc",
  "makos-pool",
  "makos-step",
+ "makos-weights",
  "serde",
- "serde_json",
- "sha2",
  "vericache",
 ]
 
@@ -1609,6 +1613,16 @@ dependencies = [
  "makos-testing",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "makos-opt"
+version = "0.1.0"
+dependencies = [
+ "makos-step",
+ "serde",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]
@@ -1639,8 +1653,10 @@ version = "0.1.0"
 dependencies = [
  "makos-contract",
  "makos-cuda",
+ "makos-opt",
  "makos-pool",
  "makos-step",
+ "makos-weights",
  "serde",
  "serde_json",
 ]
@@ -1675,7 +1691,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "toml",
 ]
 
 [[package]]
@@ -1685,11 +1700,13 @@ dependencies = [
  "makos-cli",
  "makos-contract",
  "makos-cuda",
+ "makos-opt",
  "makos-pool",
  "makos-runtime",
  "makos-serve",
  "makos-step",
  "makos-verify",
+ "makos-weights",
  "vericache",
 ]
 
@@ -1701,6 +1718,7 @@ dependencies = [
  "arrow-schema",
  "fastrand",
  "makos-contract",
+ "makos-opt",
  "makos-pool",
  "makos-step",
  "parquet",
@@ -1708,6 +1726,16 @@ dependencies = [
  "serde_json",
  "sha2",
  "toml",
+]
+
+[[package]]
+name = "makos-weights"
+version = "0.1.0"
+dependencies = [
+ "makos-step",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

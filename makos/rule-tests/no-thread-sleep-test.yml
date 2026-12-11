@@ -1,0 +1,16 @@
+id: no-thread-sleep
+valid:
+  - |
+    async fn ok() {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+invalid:
+  - |
+    fn bad() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+  - |
+    use std::thread::sleep;
+    fn bad_import() {
+        sleep(std::time::Duration::from_millis(1));
+    }

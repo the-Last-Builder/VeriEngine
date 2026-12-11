@@ -17,11 +17,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use makos::ir::{
-    DType, ErrorCategory, LaunchArg, ModuleKind, RankAssignment, ScalarExpr, sha256_hex,
-    splice_and_verify, verify,
-};
 use makos::model::{ModelPackage, StepBatch, StepInputs, recommended_frame_size};
+use makos::opt::apply_patch;
+use makos::step::{
+    DType, Diagnostic, DimExpr, ErrorCategory, KernelArg, LaunchAction, ModuleKind, ParamIdx,
+    sha256_hex, verify,
+};
+use makos::weights::RankAssignment;
 use makos_model_package_template::{
     BUF_LOGITS_OUT, KV_STATE_NAME, REC_STATE_NAME, TOY_GRAPH_NAME, TOY_STEP_PROGRAM,
     ToyKernelArtifact, ToyKernelBundle, ToyModelConfig, ToyModelPackage, ToyOracle, ToyWeights,
@@ -29,7 +31,8 @@ use makos_model_package_template::{
 };
 use makos_testing::pool::{KeyNamespace, Pool, PoolConfig, TierKind, layout_fingerprint};
 use makos_testing::whitebox::{
-    CudaContext, Engine, EngineConfig, ResidentCacheConfig, SafetensorsDir, StatePoolCapacity,
+    CacheSession, CacheSessionConfig, CudaContext, Engine, EngineConfig, EngineDebug,
+    SafetensorsDir, StatePoolCapacity, StatePoolDebug, StateSpan,
 };
 
 fn work_dir(tag: &str) -> PathBuf {
@@ -198,12 +201,13 @@ fn toy_eager_vs_cuda_graph_parity_and_oracle_match() {
                 artifact_roots: vec![dir.clone()],
                 ranks: RankAssignment::single_gpu(),
                 eager_mode: eager,
+                weight_bindings: pkg.weight_bindings(),
                 ..EngineConfig::default()
             },
         )
         .expect("load Toy engine");
         assert_eq!(
-            engine.freed_derive_source_count(),
+            EngineDebug::new(&engine).derive_stats().0,
             1,
             "Derive must load and immediately free the temporary lm_head_src buffer"
         );
@@ -214,129 +218,128 @@ fn toy_eager_vs_cuda_graph_parity_and_oracle_match() {
         let pool = Pool::new(PoolConfig::from_specs(&specs, 16, 4).unwrap(), ns).unwrap();
         let mut oracle = ToyOracle::new(cfg.clone(), weights.clone());
         let mut step_bytes = Vec::new();
-        let resident = engine.resident_arc();
+        let mut session =
+            CacheSession::open(engine.state_pools_arc(), CacheSessionConfig::ephemeral())
+                .expect("open eager/graph parity cache session");
+        let s0 = session
+            .register_compute_stream(engine.compute_stream_ref())
+            .expect("register compute stream");
+        {
+            let cache = session.cache_mut();
 
-        resident
-            .with_cache_session(ResidentCacheConfig::ephemeral(), |session| {
-                let s0 = session.register_engine_compute_stream(&engine)?;
-                let cache = session.cache_mut();
+            // Step 1: 10-token prompt crossing the 8-token KV page boundary.
+            let prompt_toks = vec![1, 5, 9, 13, 17, 21, 25, 29, 33, 37];
+            let (mut lease_a, plan_a) = pool.lease(cache, 24).unwrap();
+            engine.apply_copy_plan_async(&plan_a).unwrap();
+            oracle.apply_state_copies(&plan_a.page_copies, plan_a.slot_copy, &plan_a.zero_slots);
+            let b1 = make_batch(
+                &cfg,
+                prompt_toks.clone(),
+                (0..10).collect(),
+                vec![0; 10],
+                vec![10],
+                vec![10],
+                &[lease_a.page_table()],
+                vec![lease_a.slot_id().unwrap()],
+            );
+            let out1 = run_engine_step(&pkg, &mut engine, &b1);
+            let ref1 = oracle.forward_step(&b1);
+            assert!(max_abs_diff(&bytes_to_f32(&out1), &ref1) < 1e-5);
+            lease_a.advance_filled_tokens(&prompt_toks).unwrap();
+            step_bytes.push(out1);
+            if mode_idx == 0 {
+                oracle_outputs.push(ref1);
+            }
 
-                // Step 1: 10-token prompt crossing the 8-token KV page boundary.
-                let prompt_toks = vec![1, 5, 9, 13, 17, 21, 25, 29, 33, 37];
-                let (mut lease_a, plan_a) = pool.lease(cache, 24).unwrap();
-                engine.apply_copy_plan_async(&plan_a)?;
-                oracle.apply_state_copies(
-                    &plan_a.page_copies,
-                    plan_a.slot_copy,
-                    &plan_a.zero_slots,
-                );
-                let b1 = make_batch(
-                    &cfg,
-                    prompt_toks.clone(),
-                    (0..10).collect(),
-                    vec![0; 10],
-                    vec![10],
-                    vec![10],
-                    &[lease_a.page_table()],
-                    vec![lease_a.slot_id().unwrap()],
-                );
-                let out1 = run_engine_step(&pkg, &mut engine, &b1);
-                let ref1 = oracle.forward_step(&b1);
-                assert!(max_abs_diff(&bytes_to_f32(&out1), &ref1) < 1e-5);
-                lease_a.advance_filled_tokens(&prompt_toks).unwrap();
-                step_bytes.push(out1);
-                if mode_idx == 0 {
-                    oracle_outputs.push(ref1);
-                }
+            // Fork lease_a at length 10 -> lease_b (shares sealed page 0, copies partial page 1 + PerSeq slot).
+            let (mut lease_b, fork_plan) =
+                pool.fork(cache, &mut lease_a, 10, 24, Some(s0)).unwrap();
+            assert!(
+                !fork_plan.wait_events.is_empty(),
+                "forking partial tail + PerSeq slot on active stream must emit GPU event fence"
+            );
+            engine.apply_copy_plan_async(&fork_plan).unwrap();
+            oracle.apply_state_copies(
+                &fork_plan.page_copies,
+                fork_plan.slot_copy,
+                &fork_plan.zero_slots,
+            );
 
-                // Fork lease_a at length 10 -> lease_b (shares sealed page 0, copies partial page 1 + PerSeq slot).
-                let (mut lease_b, fork_plan) =
-                    pool.fork(cache, &mut lease_a, 10, 24, Some(s0)).unwrap();
-                assert!(
-                    !fork_plan.wait_events.is_empty(),
-                    "forking partial tail + PerSeq slot on active stream must emit GPU event fence"
-                );
-                engine.apply_copy_plan_async(&fork_plan)?;
-                oracle.apply_state_copies(
-                    &fork_plan.page_copies,
-                    fork_plan.slot_copy,
-                    &fork_plan.zero_slots,
-                );
+            // Step 2: Batched 2-sequence single-token step (exercises seqs=2, tokens=2 CUDA Graph bucket).
+            let b2 = make_batch(
+                &cfg,
+                vec![41, 41],
+                vec![10, 10],
+                vec![0, 1],
+                vec![11, 11],
+                vec![1, 1],
+                &[lease_a.page_table(), lease_b.page_table()],
+                vec![lease_a.slot_id().unwrap(), lease_b.slot_id().unwrap()],
+            );
+            let out2 = run_engine_step(&pkg, &mut engine, &b2);
+            let ref2 = oracle.forward_step(&b2);
+            let f2 = bytes_to_f32(&out2);
+            assert!(max_abs_diff(&f2, &ref2) < 1e-5);
+            let v = cfg.vocab_size as usize;
+            assert_eq!(
+                out2[..v * 4],
+                out2[v * 4..],
+                "forked sequences must match byte-for-byte"
+            );
+            lease_a.advance_filled_tokens(&[41]).unwrap();
+            lease_b.advance_filled_tokens(&[41]).unwrap();
+            step_bytes.push(out2);
+            if mode_idx == 0 {
+                oracle_outputs.push(ref2);
+            }
 
-                // Step 2: Batched 2-sequence single-token step (exercises seqs=2, tokens=2 CUDA Graph bucket).
-                let b2 = make_batch(
-                    &cfg,
-                    vec![41, 41],
-                    vec![10, 10],
-                    vec![0, 1],
-                    vec![11, 11],
-                    vec![1, 1],
-                    &[lease_a.page_table(), lease_b.page_table()],
-                    vec![lease_a.slot_id().unwrap(), lease_b.slot_id().unwrap()],
-                );
-                let out2 = run_engine_step(&pkg, &mut engine, &b2);
-                let ref2 = oracle.forward_step(&b2);
-                let f2 = bytes_to_f32(&out2);
-                assert!(max_abs_diff(&f2, &ref2) < 1e-5);
-                let v = cfg.vocab_size as usize;
-                assert_eq!(
-                    out2[..v * 4],
-                    out2[v * 4..],
-                    "forked sequences must match byte-for-byte"
-                );
-                lease_a.advance_filled_tokens(&[41]).unwrap();
-                lease_b.advance_filled_tokens(&[41]).unwrap();
-                step_bytes.push(out2);
-                if mode_idx == 0 {
-                    oracle_outputs.push(ref2);
-                }
+            // Step 3: Diverging batched 2-sequence step (reuses the cached tokens=2, seqs=2 CUDA Graph bucket!).
+            let b3 = make_batch(
+                &cfg,
+                vec![7, 55],
+                vec![11, 11],
+                vec![0, 1],
+                vec![12, 12],
+                vec![1, 1],
+                &[lease_a.page_table(), lease_b.page_table()],
+                vec![lease_a.slot_id().unwrap(), lease_b.slot_id().unwrap()],
+            );
+            let out3 = run_engine_step(&pkg, &mut engine, &b3);
+            let ref3 = oracle.forward_step(&b3);
+            assert!(max_abs_diff(&bytes_to_f32(&out3), &ref3) < 1e-5);
+            step_bytes.push(out3);
+            if mode_idx == 0 {
+                oracle_outputs.push(ref3);
+            }
 
-                // Step 3: Diverging batched 2-sequence step (reuses the cached tokens=2, seqs=2 CUDA Graph bucket!).
-                let b3 = make_batch(
-                    &cfg,
-                    vec![7, 55],
-                    vec![11, 11],
-                    vec![0, 1],
-                    vec![12, 12],
-                    vec![1, 1],
-                    &[lease_a.page_table(), lease_b.page_table()],
-                    vec![lease_a.slot_id().unwrap(), lease_b.slot_id().unwrap()],
-                );
-                let out3 = run_engine_step(&pkg, &mut engine, &b3);
-                let ref3 = oracle.forward_step(&b3);
-                assert!(max_abs_diff(&bytes_to_f32(&out3), &ref3) < 1e-5);
-                step_bytes.push(out3);
-                if mode_idx == 0 {
-                    oracle_outputs.push(ref3);
-                }
-
-                drop(lease_a);
-                let _ = pool.poll(cache).unwrap();
-                // Checkpoint lease_b on active stream and verify PerSeq slot_fence propagates to lease_from!
-                let (ckpt_b, ckpt_plan) = pool.checkpoint(cache, &mut lease_b, Some(s0)).unwrap();
-                assert!(
-                    ckpt_b.slot_fence().is_some(),
-                    "GPU PerSeq checkpoint on active stream must carry a live EventFence"
-                );
-                assert!(!ckpt_plan.wait_events.is_empty());
-                let (lease_c, from_plan) = pool
-                    .lease_from(cache, &ckpt_b, lease_b.filled_len(), 16)
-                    .unwrap();
-                assert!(
-                    !from_plan.wait_events.is_empty(),
-                    "lease_from a PerSeq checkpoint must propagate slot_fence into CopyPlan.wait_events"
-                );
-                drop(lease_c);
-                drop(ckpt_b);
-                drop(lease_b);
-                let _ = pool.poll(cache).unwrap();
-                Ok(())
-            })
-            .expect("eager/graph parity cache session");
+            drop(lease_a);
+            let _ = pool.poll(cache).unwrap();
+            // Checkpoint lease_b on active stream and verify PerSeq slot_fence propagates to lease_from!
+            let (ckpt_b, ckpt_plan) = pool.checkpoint(cache, &mut lease_b, Some(s0)).unwrap();
+            assert!(
+                ckpt_b.slot_fence().is_some(),
+                "GPU PerSeq checkpoint on active stream must carry a live EventFence"
+            );
+            assert!(!ckpt_plan.wait_events.is_empty());
+            let (lease_c, from_plan) = pool
+                .lease_from(cache, &ckpt_b, lease_b.filled_len(), 16)
+                .unwrap();
+            assert!(
+                !from_plan.wait_events.is_empty(),
+                "lease_from a PerSeq checkpoint must propagate slot_fence into CopyPlan.wait_events"
+            );
+            drop(lease_c);
+            drop(ckpt_b);
+            drop(lease_b);
+            let _ = pool.poll(cache).unwrap();
+        }
+        session
+            .shutdown()
+            .expect("shutdown eager/graph parity cache session");
 
         if !eager {
             assert_eq!(
-                engine.captured_graph_count(),
+                EngineDebug::new(&engine).captured_graph_count(),
                 2,
                 "expected exactly 2 graph buckets: (tokens=10,seqs=1) and (tokens=2,seqs=2)"
             );
@@ -388,6 +391,7 @@ fn toy_swap_graph_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifact
             artifact_roots: vec![dir.clone()],
             ranks: RankAssignment::single_gpu(),
             eager_mode: false,
+            weight_bindings: pkg.weight_bindings(),
             ..EngineConfig::default()
         },
     )
@@ -398,196 +402,195 @@ fn toy_swap_graph_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifact
         disk_after_load > 0,
         "initial load must read weights from safetensors"
     );
-    let weight_ptrs_before = engine.resident().weight_device_ptrs();
-    let state_ptrs_before = engine.resident().state_device_ptrs();
+    let weight_ptrs_before = engine.weight_device_ptrs();
+    let state_ptrs_before = engine.state_pools().state_device_ptrs();
 
     let specs = pkg.state_specs();
     let fp = layout_fingerprint(&specs, "toy-load-over").unwrap();
     let ns = KeyNamespace::new("tenant-load-over", fp).unwrap();
     let pool = Pool::new(PoolConfig::from_specs(&specs, 16, 4).unwrap(), ns).unwrap();
     let mut oracle = ToyOracle::new(cfg.clone(), weights);
-    let resident = engine.resident_arc();
 
-    resident
-        .with_cache_session(ResidentCacheConfig::ephemeral(), |session| {
-            let (mut lease, plan) = pool.lease(session.cache_mut(), 24).unwrap();
-            engine.apply_copy_plan_async(&plan)?;
-            oracle.apply_state_copies(&plan.page_copies, plan.slot_copy, &plan.zero_slots);
+    let mut session = CacheSession::open(engine.state_pools_arc(), CacheSessionConfig::ephemeral())
+        .expect("open swap_graph cache session");
+    let (mut lease, plan) = pool.lease(session.cache_mut(), 24).unwrap();
+    engine.apply_copy_plan_async(&plan).unwrap();
+    oracle.apply_state_copies(&plan.page_copies, plan.slot_copy, &plan.zero_slots);
 
-            // Run step 1 on original kernel.
-            let b1 = make_batch(
-                &cfg,
-                vec![2, 4, 6, 8, 10, 12],
-                (0..6).collect(),
-                vec![0; 6],
-                vec![6],
-                vec![6],
-                &[lease.page_table()],
-                vec![lease.slot_id().unwrap()],
-            );
-            let out1 = run_engine_step(&pkg, &mut engine, &b1);
-            let ref1 = oracle.forward_step(&b1);
-            assert!(max_abs_diff(&bytes_to_f32(&out1), &ref1) < 1e-5);
-            lease.advance_filled_tokens(&[2, 4, 6, 8, 10, 12]).unwrap();
+    // Run step 1 on original kernel.
+    let b1 = make_batch(
+        &cfg,
+        vec![2, 4, 6, 8, 10, 12],
+        (0..6).collect(),
+        vec![0; 6],
+        vec![6],
+        vec![6],
+        &[lease.page_table()],
+        vec![lease.slot_id().unwrap()],
+    );
+    let out1 = run_engine_step(&pkg, &mut engine, &b1);
+    let ref1 = oracle.forward_step(&b1);
+    assert!(max_abs_diff(&bytes_to_f32(&out1), &ref1) < 1e-5);
+    lease.advance_filled_tokens(&[2, 4, 6, 8, 10, 12]).unwrap();
 
-            // Negative check 1: swap_graph with 1-byte corrupted sha256 must fail cleanly and leave engine intact!
-            let mut bad_sha_art = alt_art.clone();
-            bad_sha_art.sha256.replace_range(
-                0..1,
-                if alt_art.sha256.starts_with('a') {
-                    "b"
-                } else {
-                    "a"
-                },
-            );
-            let bad_sha_cand = build_alt_residual_candidate(&cfg, &bad_sha_art);
-            let bad_sha_graph = splice_and_verify(&base_graph, &bad_sha_cand).unwrap();
-            let err_sha = engine
-                .swap_graph(bad_sha_graph, std::slice::from_ref(&dir))
-                .expect_err("corrupted sha256 must be rejected by swap_graph");
-            assert_eq!(err_sha.category, ErrorCategory::KernelArtifact);
+    // Negative check 1: swap_graph with 1-byte corrupted sha256 must fail cleanly and leave engine intact!
+    let mut bad_sha_art = alt_art.clone();
+    bad_sha_art.sha256.replace_range(
+        0..1,
+        if alt_art.sha256.starts_with('a') {
+            "b"
+        } else {
+            "a"
+        },
+    );
+    let bad_sha_cand = build_alt_residual_candidate(&cfg, &bad_sha_art);
+    let bad_sha_graph = apply_patch(&base_graph, &bad_sha_cand.op, &bad_sha_cand.patch).unwrap();
+    let err_sha = engine
+        .swap_graph(bad_sha_graph, std::slice::from_ref(&dir))
+        .expect_err("corrupted sha256 must be rejected by swap_graph");
+    assert_eq!(err_sha.category, ErrorCategory::KernelArtifact);
 
-            // Negative check 2: swap_graph with tampered parameter width (U64 instead of U32) must fail via cuFuncGetParamInfo!
-            let mut bad_abi_cand = build_alt_residual_candidate(&cfg, &alt_art);
-            bad_abi_cand.implementation.launches[0].args[3] = LaunchArg::Scalar {
-                expr: ScalarExpr::mul_const(ScalarExpr::var("tokens"), u64::from(cfg.hidden_size)),
-                dtype: DType::U64,
-            };
-            let bad_abi_graph = splice_and_verify(&base_graph, &bad_abi_cand).unwrap();
-            let err_abi = engine
-                .swap_graph(bad_abi_graph, std::slice::from_ref(&dir))
-                .expect_err("tampered param width must be rejected by cuFuncGetParamInfo");
-            assert_eq!(err_abi.category, ErrorCategory::KernelArtifact);
-            assert!(err_abi.to_string().contains("param[3]"));
+    // Negative check 2: swap_graph with tampered parameter width (U64 instead of U32) must fail via cuFuncGetParamInfo!
+    let mut bad_abi_cand = build_alt_residual_candidate(&cfg, &alt_art);
+    if let LaunchAction::Kernel { ref mut args, .. } = bad_abi_cand.patch.launches[0].action {
+        args[3] = KernelArg::Dim {
+            expr: DimExpr::Param(ParamIdx(3)) * u64::from(cfg.hidden_size),
+            dtype: DType::U64,
+        };
+    }
+    let bad_abi_graph = apply_patch(&base_graph, &bad_abi_cand.op, &bad_abi_cand.patch).unwrap();
+    let err_abi = engine
+        .swap_graph(bad_abi_graph, std::slice::from_ref(&dir))
+        .expect_err("tampered param width must be rejected by cuFuncGetParamInfo");
+    assert_eq!(err_abi.category, ErrorCategory::KernelArtifact);
+    assert!(err_abi.to_string().contains("param[3]"));
 
-            // Negative check 3: structural state-layout change must be rejected by swap_graph.
-            let mut structural_cfg = cfg.clone();
-            structural_cfg.tokens_per_page = 16;
-            let bad_struct_graph =
-                verify(build_toy_step_graph(&structural_cfg, &base_bundle).unwrap()).unwrap();
-            let err_struct = engine
-                .swap_graph(bad_struct_graph, std::slice::from_ref(&dir))
-                .expect_err("changed state spec must be rejected by swap_graph");
-            assert_eq!(err_struct.category, ErrorCategory::Verify);
+    // Negative check 3: structural state-layout change must be rejected by swap_graph.
+    let mut structural_cfg = cfg.clone();
+    structural_cfg.tokens_per_page = 16;
+    let bad_struct_graph =
+        verify(build_toy_step_graph(&structural_cfg, &base_bundle).unwrap()).unwrap();
+    let err_struct = engine
+        .swap_graph(bad_struct_graph, std::slice::from_ref(&dir))
+        .expect_err("changed state spec must be rejected by swap_graph");
+    assert_eq!(err_struct.category, ErrorCategory::Verify);
 
-            // Negative check 4: modified load-time Derive initialization must be rejected by swap_graph.
-            let mut bad_derive_cfg = cfg.clone();
-            bad_derive_cfg.derive_head_scale = 1.0;
-            let bad_derive_graph =
-                verify(build_toy_step_graph(&bad_derive_cfg, &base_bundle).unwrap()).unwrap();
-            let err_derive = engine
-                .swap_graph(bad_derive_graph, std::slice::from_ref(&dir))
-                .expect_err("modified Derive program must be rejected by swap_graph");
-            assert_eq!(err_derive.category, ErrorCategory::Verify);
+    // Negative check 4: modified load-time Derive initialization must be rejected by swap_graph.
+    let mut bad_derive_cfg = cfg.clone();
+    bad_derive_cfg.derive_head_scale = 1.0;
+    let bad_derive_graph =
+        verify(build_toy_step_graph(&bad_derive_cfg, &base_bundle).unwrap()).unwrap();
+    let err_derive = engine
+        .swap_graph(bad_derive_graph, std::slice::from_ref(&dir))
+        .expect_err("modified Derive program must be rejected by swap_graph");
+    assert_eq!(err_derive.category, ErrorCategory::Verify);
 
-            // Atomicity check: after 4 rejected swap_graph attempts, the original profile must still run cleanly!
-            let b_mid = make_batch(
-                &cfg,
-                vec![14],
-                vec![6],
-                vec![0],
-                vec![7],
-                vec![1],
-                &[lease.page_table()],
-                vec![lease.slot_id().unwrap()],
-            );
-            let out_mid = run_engine_step(&pkg, &mut engine, &b_mid);
-            let ref_mid = oracle.forward_step(&b_mid);
-            assert!(max_abs_diff(&bytes_to_f32(&out_mid), &ref_mid) < 1e-5);
-            lease.advance_filled_tokens(&[14]).unwrap();
+    // Atomicity check: after 4 rejected swap_graph attempts, the original profile must still run cleanly!
+    let b_mid = make_batch(
+        &cfg,
+        vec![14],
+        vec![6],
+        vec![0],
+        vec![7],
+        vec![1],
+        &[lease.page_table()],
+        vec![lease.slot_id().unwrap()],
+    );
+    let out_mid = run_engine_step(&pkg, &mut engine, &b_mid);
+    let ref_mid = oracle.forward_step(&b_mid);
+    assert!(max_abs_diff(&bytes_to_f32(&out_mid), &ref_mid) < 1e-5);
+    lease.advance_filled_tokens(&[14]).unwrap();
 
-            let stale_prog = engine.program_handle(TOY_STEP_PROGRAM).unwrap();
-            let stale_buf = engine.buffer_handle(BUF_LOGITS_OUT).unwrap();
-            let stale_var = engine.var_handle("tokens").unwrap();
+    let stale_prog = engine.program_handle(TOY_STEP_PROGRAM).unwrap();
+    let stale_buf = engine.buffer_handle(BUF_LOGITS_OUT).unwrap();
+    let stale_var = engine.var_handle("tokens").unwrap();
 
-            // Valid step-boundary `swap_graph` with alternate residual_add kernel!
-            let good_cand = build_alt_residual_candidate(&cfg, &alt_art);
-            let spliced = splice_and_verify(&base_graph, &good_cand).unwrap();
-            engine
-                .swap_graph(spliced, std::slice::from_ref(&dir))
-                .expect("valid swap_graph must succeed");
+    // Valid step-boundary `swap_graph` with alternate residual_add kernel!
+    let good_cand = build_alt_residual_candidate(&cfg, &alt_art);
+    let spliced = apply_patch(&base_graph, &good_cand.op, &good_cand.patch).unwrap();
+    engine
+        .swap_graph(spliced, std::slice::from_ref(&dir))
+        .expect("valid swap_graph must succeed");
 
-            let fresh_prog = engine.program_handle(TOY_STEP_PROGRAM).unwrap();
-            assert_eq!(
-                engine
-                    .enqueue(
-                        stale_prog,
-                        &BTreeMap::from([("tokens".to_owned(), 1), ("seqs".to_owned(), 1)]),
-                    )
-                    .err()
-                    .expect("stale ProgramHandle must be rejected")
-                    .category,
-                ErrorCategory::CallerApi
-            );
-            let mut dummy = [0u8; 4];
-            assert_eq!(
-                engine
-                    .read_output_handle(stale_buf, &mut dummy)
-                    .expect_err("stale BufferHandle must be rejected")
-                    .category,
-                ErrorCategory::CallerApi
-            );
-            assert_eq!(
-                engine
-                    .enqueue_handles(fresh_prog, &[(stale_var, 1)])
-                    .err()
-                    .expect("stale VarHandle must be rejected")
-                    .category,
-                ErrorCategory::CallerApi
-            );
+    let fresh_prog = engine.program_handle(TOY_STEP_PROGRAM).unwrap();
+    assert_eq!(
+        engine
+            .enqueue(
+                stale_prog,
+                &BTreeMap::from([("tokens".to_owned(), 1), ("seqs".to_owned(), 1)]),
+            )
+            .err()
+            .expect("stale ProgramHandle must be rejected")
+            .category,
+        ErrorCategory::CallerApi
+    );
+    let mut dummy = [0u8; 4];
+    assert_eq!(
+        engine
+            .read_output_handle(stale_buf, &mut dummy)
+            .expect_err("stale BufferHandle must be rejected")
+            .category,
+        ErrorCategory::CallerApi
+    );
+    assert_eq!(
+        engine
+            .enqueue_handles(fresh_prog, &[(stale_var, 1)])
+            .err()
+            .expect("stale VarHandle must be rejected")
+            .category,
+        ErrorCategory::CallerApi
+    );
 
-            assert_eq!(engine.resident().weight_device_ptrs(), weight_ptrs_before);
-            assert_eq!(engine.resident().state_device_ptrs(), state_ptrs_before);
-            assert_eq!(store.bytes_read_from_disk(), disk_after_load);
+    assert_eq!(engine.weight_device_ptrs(), weight_ptrs_before);
+    assert_eq!(engine.state_pools().state_device_ptrs(), state_ptrs_before);
+    assert_eq!(store.bytes_read_from_disk(), disk_after_load);
 
-            let b2 = make_batch(
-                &cfg,
-                vec![15],
-                vec![7],
-                vec![0],
-                vec![8],
-                vec![1],
-                &[lease.page_table()],
-                vec![lease.slot_id().unwrap()],
-            );
-            let out2 = run_engine_step(&pkg, &mut engine, &b2);
-            let ref2 = oracle.forward_step(&b2);
-            assert!(max_abs_diff(&bytes_to_f32(&out2), &ref2) < 1e-5);
-            lease.advance_filled_tokens(&[15]).unwrap();
+    let b2 = make_batch(
+        &cfg,
+        vec![15],
+        vec![7],
+        vec![0],
+        vec![8],
+        vec![1],
+        &[lease.page_table()],
+        vec![lease.slot_id().unwrap()],
+    );
+    let out2 = run_engine_step(&pkg, &mut engine, &b2);
+    let ref2 = oracle.forward_step(&b2);
+    assert!(max_abs_diff(&bytes_to_f32(&out2), &ref2) < 1e-5);
+    lease.advance_filled_tokens(&[15]).unwrap();
 
-            let so_bundle = ToyKernelBundle {
-                init: init_art,
-                step: so_art,
-            };
-            let verified_so = verify(build_toy_step_graph(&cfg, &so_bundle).unwrap()).unwrap();
-            engine
-                .swap_graph(verified_so, std::slice::from_ref(&dir))
-                .expect(
-                    "recompiled step module with unchanged init module must swap_graph cleanly",
-                );
-            assert_eq!(engine.resident().weight_device_ptrs(), weight_ptrs_before);
-            assert_eq!(engine.resident().state_device_ptrs(), state_ptrs_before);
-            assert_eq!(store.bytes_read_from_disk(), disk_after_load);
+    let so_bundle = ToyKernelBundle {
+        init: init_art,
+        step: so_art,
+    };
+    let verified_so = verify(build_toy_step_graph(&cfg, &so_bundle).unwrap()).unwrap();
+    engine
+        .swap_graph(verified_so, std::slice::from_ref(&dir))
+        .expect("recompiled step module with unchanged init module must swap_graph cleanly");
+    assert_eq!(engine.weight_device_ptrs(), weight_ptrs_before);
+    assert_eq!(engine.state_pools().state_device_ptrs(), state_ptrs_before);
+    assert_eq!(store.bytes_read_from_disk(), disk_after_load);
 
-            let b3 = make_batch(
-                &cfg,
-                vec![19],
-                vec![8],
-                vec![0],
-                vec![9],
-                vec![1],
-                &[lease.page_table()],
-                vec![lease.slot_id().unwrap()],
-            );
-            let out3 = run_engine_step(&pkg, &mut engine, &b3);
-            let ref3 = oracle.forward_step(&b3);
-            assert!(max_abs_diff(&bytes_to_f32(&out3), &ref3) < 1e-5);
+    let b3 = make_batch(
+        &cfg,
+        vec![19],
+        vec![8],
+        vec![0],
+        vec![9],
+        vec![1],
+        &[lease.page_table()],
+        vec![lease.slot_id().unwrap()],
+    );
+    let out3 = run_engine_step(&pkg, &mut engine, &b3);
+    let ref3 = oracle.forward_step(&b3);
+    assert!(max_abs_diff(&bytes_to_f32(&out3), &ref3) < 1e-5);
 
-            drop(lease);
-            let _ = pool.poll(session.cache_mut()).unwrap();
-            Ok(())
-        })
-        .expect("swap_graph cache session");
+    drop(lease);
+    let _ = pool.poll(session.cache_mut()).unwrap();
+    session
+        .shutdown()
+        .expect("shutdown swap_graph cache session");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -623,6 +626,7 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
             artifact_roots: vec![dir.clone()],
             ranks: RankAssignment::single_gpu(),
             eager_mode: false,
+            weight_bindings: pkg.weight_bindings(),
             ..EngineConfig::default()
         },
     )
@@ -638,172 +642,184 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
     let mut oracle = ToyOracle::new(cfg.clone(), weights);
     let prompt_tokens: Vec<u32> = (1..=32).collect();
 
-    let resident = engine.resident_arc();
-    resident
-        .with_cache_session(ResidentCacheConfig::new(8), |session| {
-            let s0 = session.register_engine_compute_stream(&engine)?;
+    let state_pools = engine.state_pools_arc();
+    let mut session = CacheSession::open(
+        std::sync::Arc::clone(&state_pools),
+        CacheSessionConfig::new(8),
+    )
+    .expect("open vericache h2d session");
+    let s0 = session
+        .register_compute_stream(engine.compute_stream_ref())
+        .expect("register compute stream");
 
-            // 1. Run 32-token prompt (= 4 full KV pages + 1 PerSeq slot) and capture continuous
-            //    reference next-token logits before GPU -> Host DRAM cascade demotion.
-            let (mut lease_orig, plan_orig) = pool.lease(session.cache_mut(), 40).unwrap();
-            engine.apply_copy_plan_async(&plan_orig)?;
-            oracle.apply_state_copies(
-                &plan_orig.page_copies,
-                plan_orig.slot_copy,
-                &plan_orig.zero_slots,
-            );
-            let b_prompt = make_batch(
-                &cfg,
-                prompt_tokens.clone(),
-                (0..32).collect(),
-                vec![0; 32],
-                vec![32],
-                vec![32],
-                &[lease_orig.page_table()],
-                vec![lease_orig.slot_id().unwrap()],
-            );
-            let out_prompt = run_engine_step(&pkg, &mut engine, &b_prompt);
-            let ref_prompt = oracle.forward_step(&b_prompt);
-            assert!(max_abs_diff(&bytes_to_f32(&out_prompt), &ref_prompt) < 1e-5);
-            lease_orig.advance_filled_tokens(&prompt_tokens).unwrap();
+    // 1. Run 32-token prompt (= 4 full KV pages + 1 PerSeq slot) and capture continuous
+    //    reference next-token logits before GPU -> Host DRAM cascade demotion.
+    let (mut lease_orig, plan_orig) = pool.lease(session.cache_mut(), 40).unwrap();
+    engine.apply_copy_plan_async(&plan_orig).unwrap();
+    oracle.apply_state_copies(
+        &plan_orig.page_copies,
+        plan_orig.slot_copy,
+        &plan_orig.zero_slots,
+    );
+    let b_prompt = make_batch(
+        &cfg,
+        prompt_tokens.clone(),
+        (0..32).collect(),
+        vec![0; 32],
+        vec![32],
+        vec![32],
+        &[lease_orig.page_table()],
+        vec![lease_orig.slot_id().unwrap()],
+    );
+    let out_prompt = run_engine_step(&pkg, &mut engine, &b_prompt);
+    let ref_prompt = oracle.forward_step(&b_prompt);
+    assert!(max_abs_diff(&bytes_to_f32(&out_prompt), &ref_prompt) < 1e-5);
+    lease_orig.advance_filled_tokens(&prompt_tokens).unwrap();
 
-            // Capture reference next-token logits at position 32.
-            let b_next_orig = make_batch(
-                &cfg,
-                vec![27],
-                vec![32],
-                vec![0],
-                vec![33],
-                vec![1],
-                &[lease_orig.page_table()],
-                vec![lease_orig.slot_id().unwrap()],
-            );
-            let expected_next_logits_bytes = run_engine_step(&pkg, &mut engine, &b_next_orig);
-            let ref_next = oracle.forward_step(&b_next_orig);
-            assert!(max_abs_diff(&bytes_to_f32(&expected_next_logits_bytes), &ref_next) < 1e-5);
-            drop(lease_orig);
-            let _ = pool.poll(session.cache_mut()).unwrap();
+    // Capture reference next-token logits at position 32.
+    let b_next_orig = make_batch(
+        &cfg,
+        vec![27],
+        vec![32],
+        vec![0],
+        vec![33],
+        vec![1],
+        &[lease_orig.page_table()],
+        vec![lease_orig.slot_id().unwrap()],
+    );
+    let expected_next_logits_bytes = run_engine_step(&pkg, &mut engine, &b_next_orig);
+    let ref_next = oracle.forward_step(&b_next_orig);
+    assert!(max_abs_diff(&bytes_to_f32(&expected_next_logits_bytes), &ref_next) < 1e-5);
+    drop(lease_orig);
+    let _ = pool.poll(session.cache_mut()).unwrap();
 
-            // 2. Run clean 32-token prompt, freeze all 4 full KV pages + PerSeq slot natively on
-            //    GPU VMM via multi-arena VeriCache (`PAGED_ARENA` + `PER_SEQ_ARENA`)!
-            let (mut lease_src, plan_src) = pool.lease(session.cache_mut(), 40).unwrap();
-            engine.apply_copy_plan_async(&plan_src)?;
-            let b_prompt2 = make_batch(
-                &cfg,
-                prompt_tokens.clone(),
-                (0..32).collect(),
-                vec![0; 32],
-                vec![32],
-                vec![32],
-                &[lease_src.page_table()],
-                vec![lease_src.slot_id().unwrap()],
-            );
-            let _ = run_engine_step(&pkg, &mut engine, &b_prompt2);
-            lease_src.advance_filled_tokens(&prompt_tokens).unwrap();
+    // 2. Run clean 32-token prompt, freeze all 4 full KV pages + PerSeq slot natively on
+    //    GPU VMM via multi-arena VeriCache (`PAGED_ARENA` + `PER_SEQ_ARENA`)!
+    let (mut lease_src, plan_src) = pool.lease(session.cache_mut(), 40).unwrap();
+    engine.apply_copy_plan_async(&plan_src).unwrap();
+    let b_prompt2 = make_batch(
+        &cfg,
+        prompt_tokens.clone(),
+        (0..32).collect(),
+        vec![0; 32],
+        vec![32],
+        vec![32],
+        &[lease_src.page_table()],
+        vec![lease_src.slot_id().unwrap()],
+    );
+    let _ = run_engine_step(&pkg, &mut engine, &b_prompt2);
+    lease_src.advance_filled_tokens(&prompt_tokens).unwrap();
 
-            let src_pages: Vec<u32> = lease_src.page_table()[..4].to_vec();
-            let src_slot = lease_src.slot_id().unwrap();
-            let (orig_page_shas, orig_slot_sha) = {
-                let kv_pool = resident.state(KV_STATE_NAME).unwrap();
-                let rec_pool = resident.state(REC_STATE_NAME).unwrap();
-                let orig_page_shas: Vec<String> = src_pages
-                    .iter()
-                    .map(|&pid| sha256_hex(&kv_pool.read_page_to_host(pid).unwrap()))
-                    .collect();
-                let orig_slot_sha = sha256_hex(
-                    &rec_pool
-                        .read_plane_slot_to_host(REC_STATE_NAME, src_slot)
-                        .unwrap(),
-                );
-                (orig_page_shas, orig_slot_sha)
-            };
+    let src_pages: Vec<u32> = lease_src.page_table()[..4].to_vec();
+    let src_slot = lease_src.slot_id().unwrap();
+    let (orig_page_shas, orig_slot_sha) = {
+        let kv_pool = StatePoolDebug::new(state_pools.state(KV_STATE_NAME).unwrap());
+        let rec_pool = StatePoolDebug::new(state_pools.state(REC_STATE_NAME).unwrap());
+        let orig_page_shas: Vec<String> = src_pages
+            .iter()
+            .map(|&pid| sha256_hex(&kv_pool.read_span(StateSpan::PagedFrame(pid)).unwrap()))
+            .collect();
+        let orig_slot_sha = sha256_hex(
+            &rec_pool
+                .read_span(StateSpan::PerSeqPlane {
+                    plane: REC_STATE_NAME,
+                    slot: src_slot,
+                })
+                .unwrap(),
+        );
+        (orig_page_shas, orig_slot_sha)
+    };
 
-            // Retire lease zero-copy -> freezes all 4 KV pages AND PerSeq slot in place on GPU VMM!
-            let ckpt = pool
-                .retire(session.cache_mut(), lease_src, 32, Some(s0))
-                .expect("retire 32-token Toy prompt");
-            engine.synchronize_compute()?;
-            for _ in 0..10_000 {
-                let _ = pool.poll(session.cache_mut()).unwrap();
-                if ckpt.is_published() {
-                    break;
-                }
-                std::thread::yield_now();
-            }
-            assert!(ckpt.is_published());
+    // Retire lease zero-copy -> freezes all 4 KV pages AND PerSeq slot in place on GPU VMM!
+    let ckpt = pool
+        .retire(session.cache_mut(), lease_src, 32, Some(s0))
+        .expect("retire 32-token Toy prompt");
+    engine.synchronize_compute().unwrap();
+    for _ in 0..10_000 {
+        let _ = pool.poll(session.cache_mut()).unwrap();
+        if ckpt.is_published() {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(ckpt.is_published());
 
-            // Drop checkpoint, cascade-evict GPU HBM pages & PerSeq slot into Host DRAM, and wipe ALL GPU VMM memory!
-            drop(ckpt);
-            let _ = pool.poll(session.cache_mut()).unwrap();
-            let all_pages: Vec<u32> = (0..16).collect();
-            let evicted = makos_testing::gpu::evict_all_cold_pages_and_wipe_vmm(
-                session,
-                &all_pages,
-                &[src_slot],
-            )?;
-            assert!(
-                evicted >= 5,
-                "expected all 4 GPU KV pages + 1 PerSeq slot demoted to Host DRAM, got {evicted}"
-            );
+    // Drop checkpoint, cascade-evict GPU HBM pages & PerSeq slot into Host DRAM, and wipe ALL GPU VMM memory!
+    drop(ckpt);
+    let _ = pool.poll(session.cache_mut()).unwrap();
+    let all_pages: Vec<u32> = (0..16).collect();
+    let evicted = makos_testing::gpu::evict_all_cold_pages_and_wipe_vmm(
+        &mut session,
+        &all_pages,
+        &[src_slot],
+    )
+    .expect("evict cold pages and wipe VMM");
+    assert!(
+        evicted >= 5,
+        "expected all 4 GPU KV pages + 1 PerSeq slot demoted to Host DRAM, got {evicted}"
+    );
 
-            // 3. Rehydrate all 4 KV pages + PerSeq slot natively via Pool::hydrate_from_cache (Host DRAM -> GPU VMM),
-            //    verify exact per-page & per-slot SHA-256 parity and byte-for-byte logits!
-            let hyd = pool
-                .hydrate_from_cache(session.cache_mut(), None, &prompt_tokens, 32, 40, Some(s0))
-                .expect("hydrate 4 KV pages + PerSeq slot from Host DRAM");
-            assert_eq!(hyd.hydrated_tokens, 32);
-            assert_eq!(hyd.cache_hit_pages, 4);
-            assert_eq!(hyd.hit_tiers, vec![Some(TierKind::Dram); 4]);
-            assert_eq!(hyd.per_seq_hit_tier, Some(TierKind::Dram));
-            engine.apply_copy_plan_async(&hyd.copy_plan)?;
-            engine.synchronize_compute()?;
+    // 3. Rehydrate all 4 KV pages + PerSeq slot natively via Pool::hydrate_from_cache (Host DRAM -> GPU VMM),
+    //    verify exact per-page & per-slot SHA-256 parity and byte-for-byte logits!
+    let hyd = pool
+        .hydrate_from_cache(session.cache_mut(), None, &prompt_tokens, 32, 40, Some(s0))
+        .expect("hydrate 4 KV pages + PerSeq slot from Host DRAM");
+    assert_eq!(hyd.hydrated_tokens, 32);
+    assert_eq!(hyd.cache_hit_pages, 4);
+    assert_eq!(hyd.hit_tiers, vec![Some(TierKind::Dram); 4]);
+    assert_eq!(hyd.per_seq_hit_tier, Some(TierKind::Dram));
+    engine.apply_copy_plan_async(&hyd.copy_plan).unwrap();
+    engine.synchronize_compute().unwrap();
 
-            let lease_hydrated = hyd.lease;
-            let dst_pages = &lease_hydrated.page_table()[..4];
-            let dst_slot = lease_hydrated.slot_id().expect("PerSeq destination slot");
+    let lease_hydrated = hyd.lease;
+    let dst_pages = &lease_hydrated.page_table()[..4];
+    let dst_slot = lease_hydrated.slot_id().expect("PerSeq destination slot");
 
-            {
-                let kv_pool = resident.state(KV_STATE_NAME).unwrap();
-                let rec_pool = resident.state(REC_STATE_NAME).unwrap();
-                let hydrated_page_shas: Vec<String> = dst_pages
-                    .iter()
-                    .map(|&pid| sha256_hex(&kv_pool.read_page_to_host(pid).unwrap()))
-                    .collect();
-                let hydrated_slot_sha = sha256_hex(
-                    &rec_pool
-                        .read_plane_slot_to_host(REC_STATE_NAME, dst_slot)
-                        .unwrap(),
-                );
-                assert_eq!(
-                    hydrated_page_shas, orig_page_shas,
-                    "every hydrated KV page SHA-256 must match original GPU page exactly"
-                );
-                assert_eq!(
-                    hydrated_slot_sha, orig_slot_sha,
-                    "hydrated PerSeq slot SHA-256 must match original GPU slot exactly"
-                );
-            }
+    {
+        let kv_pool = StatePoolDebug::new(state_pools.state(KV_STATE_NAME).unwrap());
+        let rec_pool = StatePoolDebug::new(state_pools.state(REC_STATE_NAME).unwrap());
+        let hydrated_page_shas: Vec<String> = dst_pages
+            .iter()
+            .map(|&pid| sha256_hex(&kv_pool.read_span(StateSpan::PagedFrame(pid)).unwrap()))
+            .collect();
+        let hydrated_slot_sha = sha256_hex(
+            &rec_pool
+                .read_span(StateSpan::PerSeqPlane {
+                    plane: REC_STATE_NAME,
+                    slot: dst_slot,
+                })
+                .unwrap(),
+        );
+        assert_eq!(
+            hydrated_page_shas, orig_page_shas,
+            "every hydrated KV page SHA-256 must match original GPU page exactly"
+        );
+        assert_eq!(
+            hydrated_slot_sha, orig_slot_sha,
+            "hydrated PerSeq slot SHA-256 must match original GPU slot exactly"
+        );
+    }
 
-            let b_next_hyd = make_batch(
-                &cfg,
-                vec![27],
-                vec![32],
-                vec![0],
-                vec![33],
-                vec![1],
-                &[lease_hydrated.page_table()],
-                vec![dst_slot],
-            );
-            let hydrated_next_logits_bytes = run_engine_step(&pkg, &mut engine, &b_next_hyd);
-            assert_eq!(
-                hydrated_next_logits_bytes, expected_next_logits_bytes,
-                "post-hydration next-token logits must match continuous GPU run byte-for-byte"
-            );
+    let b_next_hyd = make_batch(
+        &cfg,
+        vec![27],
+        vec![32],
+        vec![0],
+        vec![33],
+        vec![1],
+        &[lease_hydrated.page_table()],
+        vec![dst_slot],
+    );
+    let hydrated_next_logits_bytes = run_engine_step(&pkg, &mut engine, &b_next_hyd);
+    assert_eq!(
+        hydrated_next_logits_bytes, expected_next_logits_bytes,
+        "post-hydration next-token logits must match continuous GPU run byte-for-byte"
+    );
 
-            drop(lease_hydrated);
-            let _ = pool.poll(session.cache_mut()).unwrap();
-            Ok(())
-        })
+    drop(lease_hydrated);
+    let _ = pool.poll(session.cache_mut()).unwrap();
+    session
+        .shutdown()
         .expect("VeriCache external-VMM cascade roundtrip session must succeed");
 
     let _ = fs::remove_dir_all(&dir);
@@ -927,7 +943,7 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
 
     // 2. Equivalent alternate residual kernel -> e2e-logits PASS!
     let alt_cand = build_alt_residual_candidate(&cfg, &alt_art);
-    let verified_alt = splice_and_verify(&base_graph, &alt_cand).unwrap();
+    let verified_alt = apply_patch(&base_graph, &alt_cand.op, &alt_cand.patch).unwrap();
     let mut alt_side = GpuModelRunner::load(&runtime_bundle, Some(verified_alt), false).unwrap();
     let mut alt_logits = GpuLogitsRunner::new(&mut alt_side);
     let alt_eval =
@@ -958,9 +974,11 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
 
     // 3. Tamper 1 scalar constant (`inv_sqrt_d`) inside `paged_attn` launch 1 (`toy_paged_attn`, call index 2)!
     let mut tampered_graph = base_graph.clone();
-    let attn_op = tampered_graph.ops.get_mut("paged_attn").unwrap();
-    let last_arg = attn_op.implementation.launches[1].args.last_mut().unwrap();
-    *last_arg = LaunchArg::const_f32(3.5);
+    let attn_id = tampered_graph.op_id("paged_attn").unwrap();
+    let attn_op = &mut tampered_graph.ops[attn_id.index()];
+    if let LaunchAction::Kernel { ref mut args, .. } = attn_op.launches[1].action {
+        *args.last_mut().unwrap() = KernelArg::const_f32(3.5);
+    }
     let verified_tampered = verify(tampered_graph).unwrap();
 
     let mut bad_side =
@@ -1232,7 +1250,6 @@ fn toy_gpu_scheduler_vericache_per_seq_checkpoint_pressure_and_step_trace_sink()
     use std::sync::{Arc, Mutex};
 
     use makos::app::{GpuSchedulerConfig, ModelRuntimeBundle, StepTraceWriter};
-    use makos::ir::Diagnostic;
     use makos::model::{
         AbortFlag, AnonymizedRequestEvent, BackendInfo, BackendPoolStats, BaselineParams,
         BaselineScheduler, ExecutionBackend, FatalEngineError, History, PoolError, PrefixProbe,
@@ -1587,12 +1604,11 @@ fn toy_gpu_scheduler_vericache_per_seq_checkpoint_pressure_and_step_trace_sink()
 #[test]
 fn toy_workspace_reuse_bucketing_policy_hot_reload_workload_bench_and_sandbox() {
     use makos::app::ModelRuntimeBundle;
-    use makos::ir::{
-        Candidate, CandidateProvenance, CandidateTarget, LaunchDecl, LaunchTarget, ModuleDecl,
-        OpImpl, ProvenanceKind, RecipeTransform, StepRecipe, compile_recipe,
-        verify_swap_graph_compatible_cpu,
-    };
     use makos::model::{History, SamplingParams, StepTraceSink};
+    use makos::opt::{
+        GraphPass, OpCandidate, OpPatch, OptRecipe, PatchProvenance, ProvenanceKind, compile_recipe,
+    };
+    use makos::step::{LaunchSpec, ModuleDecl, ModuleId, verify_swap_graph_compatible_cpu};
     use makos_testing::gpu::{
         AbortFlag, FinishReason, GpuBenchSide, GpuModelRunner, GpuSchedulerConfig, QueuedRequest,
         RequestId, TenantId, TerminalState, run_candidate_sandbox_subprocess, spawn_gpu_scheduler,
@@ -1669,6 +1685,7 @@ fn toy_workspace_reuse_bucketing_policy_hot_reload_workload_bench_and_sandbox() 
             ranks: RankAssignment::single_gpu(),
             eager_mode: false,
             disable_workspace_reuse: false,
+            weight_bindings: ref_pkg.weight_bindings(),
         },
     )
     .expect("load reused Toy Engine");
@@ -1682,6 +1699,7 @@ fn toy_workspace_reuse_bucketing_policy_hot_reload_workload_bench_and_sandbox() 
             ranks: RankAssignment::single_gpu(),
             eager_mode: false,
             disable_workspace_reuse: true,
+            weight_bindings: ref_pkg.weight_bindings(),
         },
     )
     .expect("load unshared Toy Engine");
@@ -1937,11 +1955,11 @@ evict_batch_pages = 8
         good_sb.outcome
     );
 
-    // Also compile a StepRecipe enabling PDL and verify `swap_graph` compatibility!
-    let pdl_recipe = StepRecipe {
+    // Also compile an OptRecipe enabling PDL and verify `swap_graph` compatibility!
+    let pdl_recipe = OptRecipe {
         name: "toy_pdl".to_owned(),
         description: "Enable PDL on Toy step kernels".to_owned(),
-        transforms: vec![RecipeTransform::SetPdl {
+        passes: vec![GraphPass::SetPdl {
             op: None,
             launch_index: None,
             enable: true,
@@ -1964,7 +1982,7 @@ evict_batch_pages = 8
         1,
         3,
     );
-    let vec4_cand: Candidate =
+    let vec4_cand: OpCandidate =
         serde_json::from_str(&fs::read_to_string(&cand_json_path).unwrap()).unwrap();
     let (bench_rep, _confirmed) = run_bench_suite(
         &mut side,
@@ -2040,55 +2058,44 @@ extern "C" __global__ void bad_res_{tag}(const float* a, const float* b, float* 
             String::from_utf8_lossy(&nv.stderr)
         );
         let sha = sha256_hex(&fs::read(&cubin).unwrap());
-        let total = ScalarExpr::mul_const(ScalarExpr::var("tokens"), cfg.hidden_size as u64);
-        let cand = Candidate {
-            target: CandidateTarget::Op("residual_add".to_owned()),
-            provenance: CandidateProvenance {
-                kind: ProvenanceKind::Authored,
-                target_sm: target_sm.clone(),
-                repro_cmd: format!("bad_{tag}"),
-            },
-            modules: BTreeMap::from([(
-                format!("bad_mod_{tag}"),
-                ModuleDecl {
+        let total = DimExpr::Param(ParamIdx(3)) * u64::from(cfg.hidden_size);
+        let cand = OpCandidate {
+            op: "residual_add".to_owned(),
+            patch: OpPatch {
+                provenance: PatchProvenance {
+                    kind: ProvenanceKind::Authored,
+                    target_sm: target_sm.clone(),
+                    repro_cmd: format!("bad_{tag}"),
+                },
+                modules: vec![ModuleDecl {
+                    name: format!("bad_mod_{tag}"),
                     sha256: sha,
                     source: format!("bad_{tag}.cubin"),
                     kind: ModuleKind::Cubin,
                     target_sm: target_sm.clone(),
-                },
-            )]),
-            implementation: OpImpl {
-                scratch: BTreeMap::new(),
-                launches: vec![LaunchDecl {
-                    target: LaunchTarget::Kernel {
-                        module: format!("bad_mod_{tag}"),
+                }],
+                locals: Vec::new(),
+                launches: vec![LaunchSpec {
+                    action: LaunchAction::Kernel {
+                        module: ModuleId(0),
                         entry: format!("bad_res_{tag}"),
+                        grid: [
+                            total.clone().ceil_div(32),
+                            DimExpr::Const(1),
+                            DimExpr::Const(1),
+                        ],
+                        block: [32, 1, 1],
+                        shared_mem: DimExpr::Const(0),
+                        cluster: None,
+                        pdl: false,
+                        args: vec![
+                            KernelArg::param(ParamIdx(0)),
+                            KernelArg::param(ParamIdx(1)),
+                            KernelArg::param(ParamIdx(2)),
+                            KernelArg::dim_u32(total),
+                        ],
                     },
-                    grid: [
-                        ScalarExpr::ceil_div(total.clone(), 32),
-                        ScalarExpr::constant(1),
-                        ScalarExpr::constant(1),
-                    ],
-                    block: [32, 1, 1],
-                    shared_mem: ScalarExpr::constant(0),
-                    cluster: None,
-                    pdl: false,
                     when: None,
-                    args: vec![
-                        LaunchArg::Param {
-                            name: "a".to_owned(),
-                            byte_offset: ScalarExpr::constant(0),
-                        },
-                        LaunchArg::Param {
-                            name: "b".to_owned(),
-                            byte_offset: ScalarExpr::constant(0),
-                        },
-                        LaunchArg::Param {
-                            name: "out".to_owned(),
-                            byte_offset: ScalarExpr::constant(0),
-                        },
-                        LaunchArg::scalar_u32(total),
-                    ],
                 }],
             },
         };
@@ -2174,10 +2181,10 @@ extern "C" __global__ void bad_res_{tag}(const float* a, const float* b, float* 
 
 #[test]
 fn toy_cli_e2e_stateful_sandbox_grid_truncation_bench_and_mine_elf() {
-    use makos::ir::{
-        Candidate, CandidateProvenance, CandidateTarget, LaunchDecl, LaunchTarget, ModuleDecl,
-        OpImpl, ProvenanceKind, baseline_candidate_for_op,
+    use makos::opt::{
+        OpCandidate, OpPatch, PatchProvenance, ProvenanceKind, baseline_patch_for_op,
     };
+    use makos::step::{LaunchSpec, ModuleDecl, ModuleId};
 
     let ctx = CudaContext::new(0).expect("CUDA device 0 required");
     let target_sm = ctx.sm_tag();
@@ -2220,7 +2227,10 @@ fn toy_cli_e2e_stateful_sandbox_grid_truncation_bench_and_mine_elf() {
 
     // 1. Stateful op sandboxing via real `makos sandbox` CLI binary:
     //    `paged_attn` (Paged KV + SeqLens) and `recurrent_mix` (PerSeq + SlotIds).
-    let attn_cand = baseline_candidate_for_op(&base_graph, "paged_attn").expect("attn cand");
+    let attn_cand = OpCandidate {
+        op: "paged_attn".to_owned(),
+        patch: baseline_patch_for_op(&base_graph, "paged_attn").expect("attn patch"),
+    };
     let attn_cand_path = dir.join("paged_attn_cand.json");
     fs::write(
         &attn_cand_path,
@@ -2250,7 +2260,10 @@ fn toy_cli_e2e_stateful_sandbox_grid_truncation_bench_and_mine_elf() {
         String::from_utf8_lossy(&sb_attn.stderr)
     );
 
-    let rec_cand = baseline_candidate_for_op(&base_graph, "recurrent_mix").expect("rec cand");
+    let rec_cand = OpCandidate {
+        op: "recurrent_mix".to_owned(),
+        patch: baseline_patch_for_op(&base_graph, "recurrent_mix").expect("rec patch"),
+    };
     let rec_cand_path = dir.join("recurrent_mix_cand.json");
     fs::write(
         &rec_cand_path,
@@ -2324,19 +2337,22 @@ extern "C" __global__ void bad_rec_active(
     assert!(nv_rec.status.success());
     let mut bad_rec_cand = rec_cand;
     let bad_rec_sha = sha256_hex(&fs::read(&bad_rec_cubin).unwrap());
-    bad_rec_cand.modules = BTreeMap::from([(
-        "bad_rec_mod".to_owned(),
-        ModuleDecl {
-            sha256: bad_rec_sha,
-            source: "bad_rec_active_slot.cubin".to_owned(),
-            kind: ModuleKind::Cubin,
-            target_sm: target_sm.clone(),
-        },
-    )]);
-    bad_rec_cand.implementation.launches[0].target = LaunchTarget::Kernel {
-        module: "bad_rec_mod".to_owned(),
-        entry: "bad_rec_active".to_owned(),
-    };
+    bad_rec_cand.patch.modules = vec![ModuleDecl {
+        name: "bad_rec_mod".to_owned(),
+        sha256: bad_rec_sha,
+        source: "bad_rec_active_slot.cubin".to_owned(),
+        kind: ModuleKind::Cubin,
+        target_sm: target_sm.clone(),
+    }];
+    if let LaunchAction::Kernel {
+        ref mut module,
+        ref mut entry,
+        ..
+    } = bad_rec_cand.patch.launches[0].action
+    {
+        *module = ModuleId(0);
+        *entry = "bad_rec_active".to_owned();
+    }
     let bad_rec_path = dir.join("bad_rec_cand.json");
     fs::write(
         &bad_rec_path,
@@ -2398,9 +2414,9 @@ extern "C" __global__ void bad_rec_active(
     assert!(build_out.status.success());
 
     // Copy vec4 blob into `dir` so `MAKOS_TOY_ARTIFACTS` resolves it cleanly.
-    let vec4_parsed: Candidate =
+    let vec4_parsed: OpCandidate =
         serde_json::from_str(&fs::read_to_string(&vec4_cand_path).unwrap()).unwrap();
-    let vec4_sha = &vec4_parsed.modules.values().next().unwrap().sha256;
+    let vec4_sha = &vec4_parsed.patch.modules[0].sha256;
     fs::copy(cand_blobs_dir.join(vec4_sha), dir.join(vec4_sha)).unwrap();
 
     let table_path = dir.join("bench_table.json");
@@ -2511,55 +2527,44 @@ extern "C" __global__ void trunc_residual_add(const float* a, const float* b, fl
         .expect("nvcc trunc_res");
     assert!(nv_trunc.status.success());
     let trunc_sha = sha256_hex(&fs::read(&trunc_cubin).unwrap());
-    let total = ScalarExpr::mul_const(ScalarExpr::var("tokens"), cfg.hidden_size as u64);
-    let trunc_cand = Candidate {
-        target: CandidateTarget::Op("residual_add".to_owned()),
-        provenance: CandidateProvenance {
-            kind: ProvenanceKind::Authored,
-            target_sm: target_sm.clone(),
-            repro_cmd: "trunc_res".to_owned(),
-        },
-        modules: BTreeMap::from([(
-            "trunc_mod".to_owned(),
-            ModuleDecl {
+    let total = DimExpr::Param(ParamIdx(3)) * u64::from(cfg.hidden_size);
+    let trunc_cand = OpCandidate {
+        op: "residual_add".to_owned(),
+        patch: OpPatch {
+            provenance: PatchProvenance {
+                kind: ProvenanceKind::Authored,
+                target_sm: target_sm.clone(),
+                repro_cmd: "trunc_res".to_owned(),
+            },
+            modules: vec![ModuleDecl {
+                name: "trunc_mod".to_owned(),
                 sha256: trunc_sha,
                 source: "trunc_res.cubin".to_owned(),
                 kind: ModuleKind::Cubin,
                 target_sm: target_sm.clone(),
-            },
-        )]),
-        implementation: OpImpl {
-            scratch: BTreeMap::new(),
-            launches: vec![LaunchDecl {
-                target: LaunchTarget::Kernel {
-                    module: "trunc_mod".to_owned(),
+            }],
+            locals: Vec::new(),
+            launches: vec![LaunchSpec {
+                action: LaunchAction::Kernel {
+                    module: ModuleId(0),
                     entry: "trunc_residual_add".to_owned(),
+                    grid: [
+                        total.clone().ceil_div(32),
+                        DimExpr::Const(1),
+                        DimExpr::Const(1),
+                    ],
+                    block: [32, 1, 1],
+                    shared_mem: DimExpr::Const(0),
+                    cluster: None,
+                    pdl: false,
+                    args: vec![
+                        KernelArg::param(ParamIdx(0)),
+                        KernelArg::param(ParamIdx(1)),
+                        KernelArg::param(ParamIdx(2)),
+                        KernelArg::dim_u32(total),
+                    ],
                 },
-                grid: [
-                    ScalarExpr::ceil_div(total.clone(), 32),
-                    ScalarExpr::constant(1),
-                    ScalarExpr::constant(1),
-                ],
-                block: [32, 1, 1],
-                shared_mem: ScalarExpr::constant(0),
-                cluster: None,
-                pdl: false,
                 when: None,
-                args: vec![
-                    LaunchArg::Param {
-                        name: "a".to_owned(),
-                        byte_offset: ScalarExpr::constant(0),
-                    },
-                    LaunchArg::Param {
-                        name: "b".to_owned(),
-                        byte_offset: ScalarExpr::constant(0),
-                    },
-                    LaunchArg::Param {
-                        name: "out".to_owned(),
-                        byte_offset: ScalarExpr::constant(0),
-                    },
-                    LaunchArg::scalar_u32(total),
-                ],
             }],
         },
     };
@@ -2709,7 +2714,6 @@ fn toy_gpu_backend_grow_fork_evict_nvme_and_request_trace() {
     use std::sync::{Arc, Mutex};
 
     use makos::app::{AnonymizedRequestTraceWriter, GpuSchedulerConfig, ModelRuntimeBundle};
-    use makos::ir::{Diagnostic, ErrorCategory};
     use makos::model::{
         AbortFlag, AnonymizedRequestEvent, BackendInfo, BackendPoolStats, BaselineParams,
         BaselineScheduler, Capabilities, ExecutionBackend, FatalEngineError, FinishReason, History,

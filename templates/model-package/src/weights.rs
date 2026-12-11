@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use makos::ir::{DType, Diagnostic, ShardAxis, WeightBind, WeightShard, write_safetensors};
+use makos::step::{DType, Diagnostic};
+use makos::weights::{ShardAxis, WeightBind, WeightBindings, WeightShard, write_safetensors};
 
 use crate::config::ToyModelConfig;
 
@@ -116,6 +117,27 @@ pub fn l0_qkv_weight_bind() -> WeightBind {
         ],
         axis: 0,
     }
+}
+
+/// External checkpoint weight bindings for every `Weight(External)` and `Staging` buffer in
+/// the Toy `StepGraph`.
+pub fn toy_weight_bindings() -> WeightBindings {
+    WeightBindings::new()
+        .bind("lm_head_src", WeightBind::tensor("lm_head.weight"))
+        .bind("embed_w", WeightBind::tensor("model.embed.weight"))
+        .bind("l0_qkv_w", l0_qkv_weight_bind())
+        .bind(
+            "l0_o_w",
+            WeightBind::tensor("model.layers.0.attn.w_o.weight"),
+        )
+        .bind(
+            "l1_in_w",
+            WeightBind::tensor("model.layers.1.rec.w_in.weight"),
+        )
+        .bind(
+            "l1_out_w",
+            WeightBind::tensor("model.layers.1.rec.w_out.weight"),
+        )
 }
 
 /// Deterministic dyadic-fraction matrix values in `[-0.25, +0.21875]` keeping activations well-scaled.

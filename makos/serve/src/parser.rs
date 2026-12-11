@@ -265,47 +265,48 @@ pub struct ChatStreamParser {
     emitted_tool_calls: bool,
 }
 
+/// Configuration for constructing a [`ChatStreamParser`].
+pub struct ChatStreamParserConfig<'a> {
+    pub request_tag: u64,
+    pub stop: StopTracker,
+    pub reasoning_parser_name: Option<&'a str>,
+    pub separate_reasoning: bool,
+    pub stream_reasoning: bool,
+    pub prompt_starts_reasoning: bool,
+    pub tool_parser_name: Option<&'a str>,
+    pub tools: Arc<[Tool]>,
+    pub parse_tools: bool,
+}
+
 impl ChatStreamParser {
     /// Builds a streaming chat output processor for one request.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        request_tag: u64,
-        stop: StopTracker,
-        factories: &ParserFactories,
-        reasoning_parser_name: Option<&str>,
-        separate_reasoning: bool,
-        stream_reasoning: bool,
-        prompt_starts_reasoning: bool,
-        tool_parser_name: Option<&str>,
-        tools: Arc<[Tool]>,
-        parse_tools: bool,
-    ) -> Self {
-        let mut reasoning = if separate_reasoning {
-            factories.create_reasoning(reasoning_parser_name)
+    pub fn new(factories: &ParserFactories, cfg: ChatStreamParserConfig<'_>) -> Self {
+        let mut reasoning = if cfg.separate_reasoning {
+            factories.create_reasoning(cfg.reasoning_parser_name)
         } else {
             None
         };
         if let Some(ref mut parser) = reasoning
-            && prompt_starts_reasoning
+            && cfg.prompt_starts_reasoning
         {
             parser.mark_reasoning_started();
             parser.mark_think_start_stripped();
         }
 
-        let tool = if parse_tools && !tools.is_empty() {
-            factories.create_tool(tool_parser_name)
+        let tool = if cfg.parse_tools && !cfg.tools.is_empty() {
+            factories.create_tool(cfg.tool_parser_name)
         } else {
             None
         };
 
         Self {
-            request_tag,
-            stop,
+            request_tag: cfg.request_tag,
+            stop: cfg.stop,
             reasoning,
-            stream_reasoning,
+            stream_reasoning: cfg.stream_reasoning,
             buffered_reasoning: String::new(),
             tool,
-            tools,
+            tools: cfg.tools,
             seen_tool_indices: BTreeSet::new(),
             emitted_tool_calls: false,
         }

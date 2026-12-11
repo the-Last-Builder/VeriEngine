@@ -1,0 +1,7 @@
+{
+  "allow_attrs": 11,
+  "long_fns_over_200": 26,
+  "max_fn_lines": 681,
+  "non_cuda_int_as_casts": 249,
+  "unsafe_sites": 173
+}

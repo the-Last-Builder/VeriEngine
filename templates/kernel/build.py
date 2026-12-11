@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Compile a CUDA kernel source file into a content-addressed `.cubin` blob and emit a
-`makos_step::Candidate` JSON ready for `makos sandbox`, `makos bench`, and `makos verify`.
+`makos::opt::OpCandidate` JSON ready for `makos sandbox`, `makos bench`, and `makos verify`.
 """
 
 from __future__ import annotations
@@ -92,8 +92,8 @@ def build_candidate_dict(
 ) -> dict:
     total_elems = {
         "Mul": [
-            {"Var": "tokens"},
-            hidden,
+            {"Param": 3},
+            {"Const": hidden},
         ]
     }
     grid_x = {
@@ -103,45 +103,44 @@ def build_candidate_dict(
         ]
     }
     return {
-        "target": {"Op": target_op},
+        "op": target_op,
         "provenance": {
             "kind": "Authored",
             "target_sm": target_sm,
             "repro_cmd": repro_cmd,
         },
-        "modules": {
-            module_name: {
+        "modules": [
+            {
+                "name": module_name,
                 "sha256": sha256_hex,
                 "source": blob_rel,
                 "kind": "Cubin",
                 "target_sm": target_sm,
             }
-        },
-        "implementation": {
-            "scratch": {},
-            "launches": [
-                {
-                    "target": {
-                        "Kernel": {
-                            "module": module_name,
-                            "entry": entry,
-                        }
-                    },
-                    "grid": [grid_x, {"Const": 1}, {"Const": 1}],
-                    "block": [block_x, 1, 1],
-                    "shared_mem": {"Const": 0},
-                    "cluster": None,
-                    "pdl": False,
-                    "when": None,
-                    "args": [
-                        {"Param": {"name": "a", "byte_offset": {"Const": 0}}},
-                        {"Param": {"name": "b", "byte_offset": {"Const": 0}}},
-                        {"Param": {"name": "out", "byte_offset": {"Const": 0}}},
-                        {"Scalar": {"expr": total_elems, "dtype": "U32"}},
-                    ],
-                }
-            ],
-        },
+        ],
+        "locals": [],
+        "launches": [
+            {
+                "when": None,
+                "action": {
+                    "Kernel": {
+                        "module": 0,
+                        "entry": entry,
+                        "grid": [grid_x, {"Const": 1}, {"Const": 1}],
+                        "block": [block_x, 1, 1],
+                        "shared_mem": {"Const": 0},
+                        "cluster": None,
+                        "pdl": False,
+                        "args": [
+                            {"Slice": {"resource": {"Param": 0}, "byte_offset": {"Const": 0}}},
+                            {"Slice": {"resource": {"Param": 1}, "byte_offset": {"Const": 0}}},
+                            {"Slice": {"resource": {"Param": 2}, "byte_offset": {"Const": 0}}},
+                            {"Dim": {"expr": total_elems, "dtype": "U32"}},
+                        ],
+                    }
+                },
+            }
+        ],
     }
 
 

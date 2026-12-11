@@ -116,7 +116,7 @@ struct SimReqTiming {
 
 struct SimState {
     pool: Pool,
-    cache: Option<VeriCache>,
+    cache: VeriCache,
     has_paged: bool,
     has_per_seq: bool,
     tokens_per_page: usize,
@@ -136,9 +136,16 @@ struct SimState {
 }
 
 impl SimState {
-    fn open(cfg: &SimRunConfig) -> Result<(Self, BackendInfo), String> {
+    fn open(cfg: &SimRunConfig) -> Result<(Self, BackendInfo), crate::error::VerifyError> {
         let pool_cfg = PoolConfig::from_specs(&cfg.specs, cfg.paged_pool_pages, cfg.per_seq_slots)
-            .map_err(|e| format!("invalid PoolConfig: {e}"))?;
+            .map_err(|e| {
+                crate::error::VerifyError::verify(
+                    "SimRunConfig.specs",
+                    "valid PoolConfig",
+                    "PoolError",
+                    format!("invalid PoolConfig: {e}"),
+                )
+            })?;
         let has_paged = cfg
             .specs
             .iter()
@@ -155,10 +162,22 @@ impl SimState {
         });
         let tokens_per_page = primary_tpp.unwrap_or(1).max(1);
 
-        let fp = layout_fingerprint(&cfg.specs, "policy-sim")
-            .map_err(|e| format!("layout_fingerprint failed: {e}"))?;
-        let ns = KeyNamespace::new("policy-sim", fp)
-            .map_err(|e| format!("KeyNamespace::new failed: {e}"))?;
+        let fp = layout_fingerprint(&cfg.specs, "policy-sim").map_err(|e| {
+            crate::error::VerifyError::verify(
+                "SimRunConfig.specs",
+                "valid layout fingerprint",
+                "PoolError",
+                format!("layout_fingerprint failed: {e}"),
+            )
+        })?;
+        let ns = KeyNamespace::new("policy-sim", fp).map_err(|e| {
+            crate::error::VerifyError::verify(
+                "SimRunConfig.namespace",
+                "valid KeyNamespace",
+                "PoolError",
+                format!("KeyNamespace::new failed: {e}"),
+            )
+        })?;
         let sim_cache_cfg = CpuSimCacheConfig::new(
             cfg.paged_pool_pages.max(1),
             if has_per_seq {
@@ -167,9 +186,22 @@ impl SimState {
                 0
             },
         );
-        let cache = open_cpu_sim_cache(&cfg.specs, &sim_cache_cfg)
-            .map_err(|e| format!("open_cpu_sim_cache failed: {e}"))?;
-        let pool = Pool::new(pool_cfg, ns).map_err(|e| format!("Pool::new failed: {e}"))?;
+        let cache = open_cpu_sim_cache(&cfg.specs, &sim_cache_cfg).map_err(|e| {
+            crate::error::VerifyError::verify(
+                "SimRunConfig.cache",
+                "open CPU simulation VeriCache",
+                "PoolError",
+                format!("open_cpu_sim_cache failed: {e}"),
+            )
+        })?;
+        let pool = Pool::new(pool_cfg, ns).map_err(|e| {
+            crate::error::VerifyError::verify(
+                "SimRunConfig.pool",
+                "valid Pool",
+                "PoolError",
+                format!("Pool::new failed: {e}"),
+            )
+        })?;
 
         let info = BackendInfo {
             capabilities: Capabilities {
@@ -194,7 +226,7 @@ impl SimState {
 
         let state = Self {
             pool,
-            cache: Some(cache),
+            cache,
             has_paged,
             has_per_seq,
             tokens_per_page,
@@ -215,47 +247,32 @@ impl SimState {
         Ok((state, info))
     }
 
-    fn cache(&self) -> Result<&VeriCache, FatalEngineError> {
-        self.cache
-            .as_ref()
-            .ok_or_else(|| FatalEngineError::new(ErrorCategory::CallerApi, "sim cache closed"))
-    }
-
-    fn cache_mut(&mut self) -> Result<&mut VeriCache, FatalEngineError> {
-        self.cache
-            .as_mut()
-            .ok_or_else(|| FatalEngineError::new(ErrorCategory::CallerApi, "sim cache closed"))
-    }
-
-    fn finalize(mut self) -> Result<SimReport, String> {
-        if let Some(mut cache) = self.cache.take() {
-            let _ = self.pool.poll(&mut cache);
-            if self.has_paged {
-                let _ = evict_cold_cpu_dram(
-                    &mut cache,
-                    PAGED_ARENA,
-                    (self.paged_pool_pages as usize).saturating_mul(4),
-                );
-            }
-            if self.has_per_seq {
-                let _ = evict_cold_cpu_dram(
-                    &mut cache,
-                    PER_SEQ_ARENA,
-                    (self.per_seq_slots as usize).saturating_mul(4),
-                );
-            }
-            let _ = self.pool.poll(&mut cache);
-            let final_stats = self.pool.stats(&cache);
-            self.report.leaked_pages = final_stats
-                .total_pages
-                .saturating_sub(final_stats.free_pages)
-                as u32;
-            self.report.leaked_slots = final_stats
-                .usable_slots
-                .saturating_sub(final_stats.free_slots)
-                as u32;
-            let _ = close_cpu_sim_cache(cache);
+    fn finalize(mut self) -> Result<SimReport, crate::error::VerifyError> {
+        let mut cache = self.cache;
+        let _ = self.pool.poll(&mut cache);
+        if self.has_paged {
+            let _ = evict_cold_cpu_dram(
+                &mut cache,
+                PAGED_ARENA,
+                (self.paged_pool_pages as usize).saturating_mul(4),
+            );
         }
+        if self.has_per_seq {
+            let _ = evict_cold_cpu_dram(
+                &mut cache,
+                PER_SEQ_ARENA,
+                (self.per_seq_slots as usize).saturating_mul(4),
+            );
+        }
+        let _ = self.pool.poll(&mut cache);
+        let final_stats = self.pool.stats(&cache);
+        self.report.leaked_pages = final_stats
+            .total_pages
+            .saturating_sub(final_stats.free_pages) as u32;
+        self.report.leaked_slots = final_stats
+            .usable_slots
+            .saturating_sub(final_stats.free_slots) as u32;
+        let _ = close_cpu_sim_cache(cache);
 
         self.report.ttft_p50_us = percentile(&mut self.ttfts, 0.50);
         self.report.ttft_p99_us = percentile(&mut self.ttfts, 0.99);
@@ -294,10 +311,7 @@ impl ExecutionBackend for SimBackend {
 
     fn pool_stats(&self, active_leases: &[&Lease]) -> BackendPoolStats {
         let guard = lock_unpoisoned(&self.state);
-        let Ok(cache) = guard.cache() else {
-            return BackendPoolStats::default();
-        };
-        let stats = guard.pool.stats(cache);
+        let stats = guard.pool.stats(&guard.cache);
         let occupied = stats.total_pages.saturating_sub(stats.free_pages);
         let mut unique_active_pages = BTreeSet::new();
         for lease in active_leases {
@@ -319,10 +333,9 @@ impl ExecutionBackend for SimBackend {
             return PrefixProbe::default();
         }
         let guard = lock_unpoisoned(&self.state);
-        let Ok(cache) = guard.cache() else {
-            return PrefixProbe::default();
-        };
-        let tiers = guard.pool.probe_prefix(cache, prompt_tokens, max_tokens);
+        let tiers = guard
+            .pool
+            .probe_prefix(&guard.cache, prompt_tokens, max_tokens);
         let page_tiers: Vec<PageTier> = tiers
             .into_iter()
             .map(|tier| match tier {
@@ -342,9 +355,6 @@ impl ExecutionBackend for SimBackend {
     fn poll_cache(&mut self) -> Result<(), FatalEngineError> {
         let mut guard = lock_unpoisoned(&self.state);
         let SimState { pool, cache, .. } = &mut *guard;
-        let cache = cache
-            .as_mut()
-            .ok_or_else(|| FatalEngineError::new(ErrorCategory::CallerApi, "sim cache closed"))?;
         let _ = pool
             .poll(cache)
             .map_err(|err| FatalEngineError::new(ErrorCategory::CallerApi, err.to_string()))?;
@@ -357,18 +367,22 @@ impl ExecutionBackend for SimBackend {
         target_slots: usize,
     ) -> Result<usize, FatalEngineError> {
         let mut guard = lock_unpoisoned(&self.state);
-        let has_paged = guard.has_paged;
-        let has_per_seq = guard.has_per_seq;
-        let cache = guard.cache_mut()?;
+        let SimState {
+            cache,
+            has_paged,
+            has_per_seq,
+            report,
+            ..
+        } = &mut *guard;
         let mut evicted_pages = 0usize;
         let mut evicted_slots = 0usize;
-        if has_paged && target_pages > 0 {
+        if *has_paged && target_pages > 0 {
             evicted_pages = evict_cold_cpu_dram(cache, PAGED_ARENA, target_pages);
         }
-        if has_per_seq && target_slots > 0 {
+        if *has_per_seq && target_slots > 0 {
             evicted_slots = evict_cold_cpu_dram(cache, PER_SEQ_ARENA, target_slots);
         }
-        guard.report.evicted_pages = guard.report.evicted_pages.saturating_add(evicted_pages);
+        report.evicted_pages = report.evicted_pages.saturating_add(evicted_pages);
         Ok(evicted_pages.saturating_add(evicted_slots))
     }
 
@@ -380,9 +394,6 @@ impl ExecutionBackend for SimBackend {
             report,
             ..
         } = &mut *guard;
-        let cache = cache.as_mut().ok_or_else(|| PoolError::CacheBridge {
-            detail: "sim cache closed".to_owned(),
-        })?;
         match pool.lease(cache, capacity_tokens) {
             Ok((lease, _plan)) => Ok(lease),
             Err(err @ PoolError::Denied(Denied::Busy { .. })) => {
@@ -408,9 +419,6 @@ impl ExecutionBackend for SimBackend {
             report,
             ..
         } = &mut *guard;
-        let cache = cache.as_mut().ok_or_else(|| PoolError::CacheBridge {
-            detail: "sim cache closed".to_owned(),
-        })?;
         match pool.hydrate_from_cache(
             cache,
             None,
@@ -448,9 +456,6 @@ impl ExecutionBackend for SimBackend {
             report,
             ..
         } = &mut *guard;
-        let cache = cache.as_mut().ok_or_else(|| PoolError::CacheBridge {
-            detail: "sim cache closed".to_owned(),
-        })?;
         match pool.ensure_capacity(cache, lease, new_capacity_tokens) {
             Ok(()) => Ok(()),
             Err(err @ PoolError::Denied(Denied::Busy { .. })) => {
@@ -474,9 +479,6 @@ impl ExecutionBackend for SimBackend {
             report,
             ..
         } = &mut *guard;
-        let cache = cache.as_mut().ok_or_else(|| PoolError::CacheBridge {
-            detail: "sim cache closed".to_owned(),
-        })?;
         match pool.fork(cache, src, prefix_tokens, new_capacity_tokens, None) {
             Ok((child, _plan)) => Ok(child),
             Err(err @ PoolError::Denied(Denied::Busy { .. })) => {
@@ -497,9 +499,6 @@ impl ExecutionBackend for SimBackend {
             report,
             ..
         } = &mut *guard;
-        let cache = cache
-            .as_mut()
-            .ok_or_else(|| FatalEngineError::new(ErrorCategory::CallerApi, "sim cache closed"))?;
         let sealed = pool
             .seal_full_pages(cache, lease, None)
             .map_err(|err| FatalEngineError::new(ErrorCategory::CallerApi, err.to_string()))?;
@@ -534,9 +533,6 @@ impl ExecutionBackend for SimBackend {
             report,
             ..
         } = &mut *guard;
-        let cache = cache.as_mut().ok_or_else(|| PoolError::CacheBridge {
-            detail: "sim cache closed".to_owned(),
-        })?;
         let shared_before = lease.shared_pages();
         match pool.checkpoint(cache, lease, None) {
             Ok((ckpt, _plan)) => {
@@ -572,9 +568,6 @@ impl ExecutionBackend for SimBackend {
             report,
             ..
         } = &mut *guard;
-        let cache = cache
-            .as_mut()
-            .ok_or_else(|| FatalEngineError::new(ErrorCategory::CallerApi, "sim cache closed"))?;
         if seal_before_release && has_paged {
             let sealed = pool
                 .seal_full_pages(cache, &mut lease, None)
@@ -704,7 +697,7 @@ pub fn run_trace_replay<F: SchedulerFactory>(
     factory: F,
     events: &[AnonymizedRequestEvent],
     cfg: &SimRunConfig,
-) -> Result<SimReport, String> {
+) -> Result<SimReport, crate::error::VerifyError> {
     let (mut state, info) = SimState::open(cfg)?;
 
     let mut arrivals: Vec<PendingArrival> = events
@@ -743,9 +736,7 @@ pub fn run_trace_replay<F: SchedulerFactory>(
 
     {
         let backend = SimBackend::new(info, Arc::clone(&shared_state));
-        let scheduler = factory
-            .build(backend)
-            .map_err(|err| format!("scheduler startup failed: {err}"))?;
+        let scheduler = factory.build(backend)?;
         let mut driver = SchedulerDriver::new(scheduler);
 
         let mut next_arrival_cursor = 0usize;
@@ -783,9 +774,14 @@ pub fn run_trace_replay<F: SchedulerFactory>(
                     logit_mask: None,
                     abort: AbortFlag::new(),
                 };
-                let abort_flag = driver
-                    .submit(req)
-                    .map_err(|err| format!("driver.submit failed: {err}"))?;
+                let abort_flag = driver.submit(req).map_err(|err| {
+                    crate::error::VerifyError::caller_api(
+                        "policy_sim.submit",
+                        "valid request submission",
+                        "LedgerError",
+                        format!("driver.submit failed: {err}"),
+                    )
+                })?;
                 if a.abort_after_tokens == Some(0) {
                     abort_flag.abort();
                 }
@@ -814,10 +810,21 @@ pub fn run_trace_replay<F: SchedulerFactory>(
             }
 
             let Some(outputs) = driver.step() else {
-                return Err("scheduler driver terminated unexpectedly".to_owned());
+                return Err(crate::error::VerifyError::caller_api(
+                    "policy_sim.step",
+                    "live scheduler driver",
+                    "None",
+                    "scheduler driver terminated unexpectedly",
+                ));
             };
             if let Some(fatal) = driver.fatal_error() {
-                return Err(format!("scheduler fatal error: {fatal}"));
+                return Err(crate::error::VerifyError::new(
+                    fatal.category,
+                    "policy_sim.step",
+                    "error-free scheduler step",
+                    fatal.to_string(),
+                    format!("scheduler fatal error: {fatal}"),
+                ));
             }
 
             let mut completed_delta = 0usize;
@@ -843,18 +850,25 @@ pub fn run_trace_replay<F: SchedulerFactory>(
                     waiting_since.remove(&upd.id);
                     match term {
                         TerminalState::Finished(FinishReason::EngineError(msg)) => {
-                            return Err(format!(
-                                "request {} failed with engine error: {msg}",
-                                upd.id
+                            return Err(crate::error::VerifyError::cuda_driver(
+                                format!("policy_sim.request({})", upd.id),
+                                "clean request termination",
+                                msg.clone(),
+                                format!("request {} failed with engine error: {msg}", upd.id),
                             ));
                         }
                         TerminalState::Finished(_) => completed_delta += 1,
                         TerminalState::Rejected(_) => rejected_delta += 1,
                         TerminalState::Aborted => aborted_delta += 1,
                         other => {
-                            return Err(format!(
-                                "request {} ended with unsupported terminal state: {other:?}",
-                                upd.id
+                            return Err(crate::error::VerifyError::verify(
+                                format!("policy_sim.request({})", upd.id),
+                                "supported TerminalState",
+                                format!("{other:?}"),
+                                format!(
+                                    "request {} ended with unsupported terminal state: {other:?}",
+                                    upd.id
+                                ),
                             ));
                         }
                     }
@@ -876,7 +890,14 @@ pub fn run_trace_replay<F: SchedulerFactory>(
     }
 
     let final_state = Arc::try_unwrap(shared_state)
-        .map_err(|_| "internal simulation state still referenced after driver drop".to_owned())?
+        .map_err(|_| {
+            crate::error::VerifyError::caller_api(
+                "policy_sim.finalize",
+                "unique SimState ownership after driver drop",
+                "shared Arc",
+                "internal simulation state still referenced after driver drop",
+            )
+        })?
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     final_state.finalize()
@@ -1033,10 +1054,10 @@ where
     };
 
     let factory_a = make_factory().map_err(|e| e.to_string())?;
-    let rep_a = run_trace_replay(factory_a, events, &sim_cfg)?;
+    let rep_a = run_trace_replay(factory_a, events, &sim_cfg).map_err(|e| e.to_string())?;
 
     let factory_b = make_factory().map_err(|e| e.to_string())?;
-    let rep_b = run_trace_replay(factory_b, events, &sim_cfg)?;
+    let rep_b = run_trace_replay(factory_b, events, &sim_cfg).map_err(|e| e.to_string())?;
     if rep_a != rep_b {
         return Err(format!(
             "nondeterminism detected across identical replays: run_a={rep_a:?} != run_b={rep_b:?}"

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use makos_step::ErrorCategory;
 
-use crate::ledger::{LedgerError, RequestLedger};
+use crate::ledger::RequestLedger;
 use crate::scheduler::Scheduler;
 use crate::types::{
     Capabilities, FatalEngineError, FinishReason, QueuedRequest, RejectReason, RequestId,
@@ -94,10 +94,6 @@ fn hash_prompt(tokens: &[u32]) -> u64 {
     acc
 }
 
-fn ledger_fatal(err: LedgerError) -> FatalEngineError {
-    FatalEngineError::new(ErrorCategory::CallerApi, err.to_string())
-}
-
 impl Scheduler for SimScheduler {
     fn capabilities(&self) -> Capabilities {
         self.config.capabilities.clone()
@@ -125,7 +121,7 @@ impl Scheduler for SimScheduler {
         for _ in 0..waiting_len {
             if let Some(req) = self.waiting.pop_front() {
                 if req.abort.is_aborted() {
-                    ledger.cancel(req.id).map_err(ledger_fatal)?;
+                    ledger.cancel(req.id)?;
                     self.metrics.aborted_total = self.metrics.aborted_total.saturating_add(1);
                 } else {
                     self.waiting.push_back(req);
@@ -140,7 +136,7 @@ impl Scheduler for SimScheduler {
             };
             let id = req.id;
             let digest = hash_prompt(&req.prompt_tokens);
-            ledger.admit(id).map_err(ledger_fatal)?;
+            ledger.admit(id)?;
             self.active.insert(
                 id,
                 ActiveSimRequest {
@@ -155,19 +151,19 @@ impl Scheduler for SimScheduler {
         //    otherwise enqueue up to `max_queue_depth`.
         while let Some(req) = self.intake.pop_front() {
             if req.abort.is_aborted() {
-                ledger.cancel(req.id).map_err(ledger_fatal)?;
+                ledger.cancel(req.id)?;
                 self.metrics.aborted_total = self.metrics.aborted_total.saturating_add(1);
                 continue;
             }
             if let Err(reason) = self.config.capabilities.validate_request(&req) {
-                ledger.reject(req.id, reason).map_err(ledger_fatal)?;
+                ledger.reject(req.id, reason)?;
                 self.metrics.rejected_total = self.metrics.rejected_total.saturating_add(1);
                 continue;
             }
             if self.active.len() < self.config.max_active_batch {
                 let id = req.id;
                 let digest = hash_prompt(&req.prompt_tokens);
-                ledger.admit(id).map_err(ledger_fatal)?;
+                ledger.admit(id)?;
                 self.active.insert(
                     id,
                     ActiveSimRequest {
@@ -179,9 +175,7 @@ impl Scheduler for SimScheduler {
             } else if self.waiting.len() < self.config.max_queue_depth {
                 self.waiting.push_back(req);
             } else {
-                ledger
-                    .reject(req.id, RejectReason::QueueFull)
-                    .map_err(ledger_fatal)?;
+                ledger.reject(req.id, RejectReason::QueueFull)?;
                 self.metrics.rejected_total = self.metrics.rejected_total.saturating_add(1);
             }
         }
@@ -194,15 +188,13 @@ impl Scheduler for SimScheduler {
                 continue;
             };
             if entry.req.abort.is_aborted() {
-                ledger.cancel(id).map_err(ledger_fatal)?;
+                ledger.cancel(id)?;
                 self.metrics.aborted_total = self.metrics.aborted_total.saturating_add(1);
                 to_remove.push(id);
                 continue;
             }
             if entry.req.max_tokens == 0 {
-                ledger
-                    .finish(id, FinishReason::Length)
-                    .map_err(ledger_fatal)?;
+                ledger.finish(id, FinishReason::Length)?;
                 self.metrics.finished_total = self.metrics.finished_total.saturating_add(1);
                 to_remove.push(id);
                 continue;
@@ -224,21 +216,15 @@ impl Scheduler for SimScheduler {
             } else {
                 None
             };
-            ledger
-                .emit_token(id, TokenOutput { token_id, logprob })
-                .map_err(ledger_fatal)?;
+            ledger.emit_token(id, TokenOutput { token_id, logprob })?;
             entry.generated += 1;
 
             if self.config.stop_token == Some(token_id) {
-                ledger
-                    .finish(id, FinishReason::Stop)
-                    .map_err(ledger_fatal)?;
+                ledger.finish(id, FinishReason::Stop)?;
                 self.metrics.finished_total = self.metrics.finished_total.saturating_add(1);
                 to_remove.push(id);
             } else if entry.generated >= entry.req.max_tokens {
-                ledger
-                    .finish(id, FinishReason::Length)
-                    .map_err(ledger_fatal)?;
+                ledger.finish(id, FinishReason::Length)?;
                 self.metrics.finished_total = self.metrics.finished_total.saturating_add(1);
                 to_remove.push(id);
             }

@@ -6,7 +6,7 @@ valid:
         let _ = driver.cuMemcpyDtoHAsync;
         let _ = driver.cuMemcpyDtoDAsync;
         let _ = driver.cuMemsetD8Async;
-        let _ = eng.resident().state("kv_st");
+        let _ = eng.state_pools().state("kv_st");
     }
 invalid:
   - |

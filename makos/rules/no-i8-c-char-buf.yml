@@ -1,0 +1,7 @@
+id: no-i8-c-char-buf
+language: rust
+severity: error
+message: "Use `[0 as c_char; N]` instead of `[0i8; N]` for C string FFI buffers so aarch64-unknown-linux-gnu (`c_char = u8`) builds cleanly."
+rule:
+  kind: array_expression
+  regex: '^\[\s*0_?i8\s*;\s*[^]]+\]$'

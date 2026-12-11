@@ -8,6 +8,8 @@
         clippy::panic,
         clippy::todo,
         clippy::unimplemented,
+        clippy::unreachable,
+        clippy::fn_params_excessive_bools,
         clippy::dbg_macro,
         clippy::print_stdout,
     )
@@ -35,9 +37,13 @@ pub use backend::{
 pub use baseline_scheduler::{
     BaselineParams, BaselineScheduler, BaselineSchedulerFactory, plan_per_seq_snapshot_targets,
 };
-pub use bindings::{GraphRoleBindings, ProgramRoleBindings, RoleBindingError, RoleBindingErrors};
+pub use bindings::{
+    BatchRole, GraphRoleBindings, InputRole, OutputRole, ProgramRoleBindings, RoleBindingError,
+    RoleBindingErrors, ServingBindings,
+};
 pub use ledger::{LedgerError, RequestLedger};
 pub use makos_step::{Diagnostic, ErrorCategory};
+pub use makos_weights::WeightBindings;
 pub use model::{
     ModelPackage, StepBatch, StepDispatch, StepInputs, WeightPlan, WeightSpec, pack_page_tables,
     state_spec_to_decl, state_spec_to_kind, state_specs_from_graph,

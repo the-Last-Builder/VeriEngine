@@ -1,14 +1,17 @@
 name = "starter_parallel_and_pdl"
 description = "Move independent branch_right call onto lane 1 with auto-derived join dependency and enable PDL."
 
-[[transforms]]
-kind = "parallel_lanes"
+[[passes]]
+kind = "schedule_lanes"
 program = "forward"
 auto_derive_after = true
 
-[transforms.lane_assignments]
-"1" = 1
+[[passes.rules]]
+by = "op_occurrence"
+op = "branch_right"
+occurrence = 0
+lane = 1
 
-[[transforms]]
+[[passes]]
 kind = "set_pdl"
 enable = true

@@ -2,7 +2,7 @@ id: no-direct-vericache-ops
 valid:
   - |
     fn allowed_session_and_pool_usage(
-        session: &mut ResidentCacheSession<'_>,
+        session: &mut CacheSession,
         pool: &Pool,
         stats: &PoolStats,
         cap: &StatePoolCapacity,
@@ -19,13 +19,13 @@ valid:
     }
   - |
     fn allowed_session_interlocks(
-        session: &mut ResidentCacheSession<'_>,
+        session: &mut CacheSession,
         engine: &Engine,
         s0: StreamId,
         lease: &Lease,
     ) {
-        let _ = session.register_engine_compute_stream(engine);
-        let sync = session.record_engine_compute_sync(s0).unwrap();
+        let _ = session.register_compute_stream(engine.compute_stream_ref());
+        let sync = session.record_compute_sync(s0).unwrap();
         lease.record_read(session.cache_mut(), sync);
         let _ = session.poll();
         let _ = session.ensure_capacity(PAGED_ARENA, TierKind::Gpu, 1);
@@ -36,27 +36,27 @@ valid:
 invalid:
   # Direct VeriCache stream/sync/eviction bypasses via session.cache_mut()
   - |
-    fn bad_cli_register(session: &mut ResidentCacheSession<'_>, ext: ExternalStream) {
+    fn bad_cli_register(session: &mut CacheSession, ext: ExternalStream) {
         let _ = session.cache_mut().register_stream(ext);
     }
   - |
-    fn bad_cli_sync(session: &mut ResidentCacheSession<'_>, s0: StreamId) {
+    fn bad_cli_sync(session: &mut CacheSession, s0: StreamId) {
         let _ = session.cache_mut().record_sync(s0);
     }
   - |
-    fn bad_cli_fence(session: &mut ResidentCacheSession<'_>, s0: StreamId) {
+    fn bad_cli_fence(session: &mut CacheSession, s0: StreamId) {
         let _ = session.cache_mut().record_fence(s0);
     }
   - |
-    fn bad_cli_retired(session: &ResidentCacheSession<'_>, tok: SyncToken) {
+    fn bad_cli_retired(session: &CacheSession, tok: SyncToken) {
         let _ = session.cache().is_sync_retired(tok);
     }
   - |
-    fn bad_cli_evict(session: &mut ResidentCacheSession<'_>, key: ObjectKey) {
+    fn bad_cli_evict(session: &mut CacheSession, key: ObjectKey) {
         let _ = session.cache_mut().evict(PAGED_ARENA, key, TierKind::Gpu, EvictMode::IfUnpinned);
     }
   - |
-    fn bad_cli_reclaim(session: &mut ResidentCacheSession<'_>) {
+    fn bad_cli_reclaim(session: &mut CacheSession) {
         let _ = session.cache_mut().reclaim(PAGED_ARENA, TierKind::Gpu, 4);
     }
   # Direct VeriCache block mutation, freeze, and transfer operations

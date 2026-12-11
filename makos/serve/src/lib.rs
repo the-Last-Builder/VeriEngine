@@ -8,6 +8,8 @@
         clippy::panic,
         clippy::todo,
         clippy::unimplemented,
+        clippy::unreachable,
+        clippy::fn_params_excessive_bools,
         clippy::dbg_macro,
         clippy::print_stdout,
     )
@@ -48,8 +50,8 @@ pub use crate::frontend::{
 };
 pub use crate::http::build_router;
 pub use crate::parser::{
-    ChatFeedOutcome, ChatStreamParser, ParsedChatComplete, ParsedChatDelta, ParserFactories,
-    StopStep, StopTracker,
+    ChatFeedOutcome, ChatStreamParser, ChatStreamParserConfig, ParsedChatComplete, ParsedChatDelta,
+    ParserFactories, StopStep, StopTracker,
 };
 
 /// Handle to a running HTTP/SSE server bound to a local TCP socket.
@@ -85,7 +87,7 @@ impl RunningServer {
         let res = self.task.await.map_err(|err| ServeError::Internal {
             message: format!("server task join failed: {err}"),
         })?;
-        self.engine.shutdown();
+        self.engine.shutdown().await;
         res
     }
 
@@ -95,7 +97,7 @@ impl RunningServer {
         let res = self.task.await.map_err(|err| ServeError::Internal {
             message: format!("server task join failed: {err}"),
         })?;
-        engine.shutdown();
+        engine.shutdown().await;
         res
     }
 }
@@ -204,7 +206,7 @@ where
         .map_err(|err| ServeError::Internal {
             message: format!("HTTP server error: {err}"),
         });
-    engine.shutdown();
+    engine.shutdown().await;
     res
 }
 

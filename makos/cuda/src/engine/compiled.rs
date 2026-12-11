@@ -5,71 +5,30 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use makos_step::{BufferKind, DType, ProgramKind, ScalarExpr};
+use makos_step::{BufferKind, DType, DimExpr, ProgramKind, ScalarConst};
 
 use crate::error::CudaError;
-use crate::memory::{CudaEvent, CudaStream, DeviceBuffer, PinnedHostBuffer};
-use crate::sys::{CUfunction, CUgraphExec, CUmodule, CUtensorMap, CudaContext};
+use crate::sys::{
+    CUtensorMap, CudaContext, CudaEvent, CudaFunction, CudaGraphExec, CudaStream, DeviceBuffer,
+    PinnedHostBuffer,
+};
 
 /// Initial pinned host staging slot size for zero-stall `Engine::stage_input*` uploads (64 KiB).
 const INITIAL_INPUT_STAGING_BYTES: usize = 64 * 1024;
 
-pub(super) struct LoadedModule {
-    pub(super) ctx: Arc<CudaContext>,
-    /// One or more `CUmodule`s (raw `.cubin` yields 1; multi-TU `.nv_fatbin` may yield N).
-    pub(super) handles: Vec<CUmodule>,
-    /// Raw device images retained only during compilation for optional peer SASS scan.
-    pub(super) raw_images: Vec<Vec<u8>>,
-}
-
-// SAFETY: `CUmodule` handles owned by `LoadedModule` belong to `self.ctx` (which is `Send + Sync`)
-// and every CUDA Driver call on them (including `cuModuleUnload` in `Drop`) binds `self.ctx`.
-unsafe impl Send for LoadedModule {}
-
-impl Drop for LoadedModule {
-    fn drop(&mut self) {
-        let _lifecycle = self.ctx.lock_context_lifecycle();
-        if self.ctx.bind_current().is_ok() {
-            for &m in &self.handles {
-                // SAFETY: Each `CUmodule` handle was created by `cuModuleLoadData` and is unloaded once.
-                unsafe {
-                    let _ = (self.ctx.driver().cuModuleUnload)(m);
-                }
-            }
-        }
-    }
-}
-
 pub(super) struct CapturedGraph {
-    pub(super) ctx: Arc<CudaContext>,
-    pub(super) exec: CUgraphExec,
+    pub(super) exec: CudaGraphExec,
     /// `true` when this graph bucket was captured while CUPTI graph-node callbacks were active.
     pub(super) cupti_attributed: bool,
-}
-
-// SAFETY: `CUgraphExec` belongs to `self.ctx` (`Send + Sync`) and is exclusively owned by
-// `CapturedGraph`; every launch and `cuGraphExecDestroy` binds `self.ctx`.
-unsafe impl Send for CapturedGraph {}
-
-impl Drop for CapturedGraph {
-    fn drop(&mut self) {
-        let _lifecycle = self.ctx.lock_context_lifecycle();
-        if self.ctx.bind_current().is_ok() {
-            // SAFETY: `self.exec` was created by `cuGraphInstantiateWithFlags` and destroyed once.
-            unsafe {
-                let _ = (self.ctx.driver().cuGraphExecDestroy)(self.exec);
-            }
-        }
-    }
 }
 
 #[derive(Clone)]
 pub(super) enum CompiledScalarExpr {
     Const(u64),
     Var(usize),
+    Add(Box<CompiledScalarExpr>, Box<CompiledScalarExpr>),
+    Mul(Box<CompiledScalarExpr>, Box<CompiledScalarExpr>),
     CeilDiv(Box<CompiledScalarExpr>, u64),
-    Mul(Box<CompiledScalarExpr>, u64),
-    Add(Box<CompiledScalarExpr>, u64),
     Clamp {
         expr: Box<CompiledScalarExpr>,
         start: u64,
@@ -78,34 +37,42 @@ pub(super) enum CompiledScalarExpr {
 }
 
 impl CompiledScalarExpr {
-    pub(super) fn compile(
-        expr: &ScalarExpr,
-        var_indices: &BTreeMap<String, usize>,
-    ) -> Result<Self, CudaError> {
+    pub(super) fn compile(expr: &DimExpr, num_vars: usize) -> Result<Self, CudaError> {
         Ok(match expr {
-            ScalarExpr::Const(v) => Self::Const(*v),
-            ScalarExpr::Var(name) => {
-                let &idx = var_indices.get(name).ok_or_else(|| {
-                    CudaError::verify(
-                        format!("vars.{name}"),
-                        "declared var",
-                        name,
-                        "unbound var during profile compilation",
-                    )
-                })?;
+            DimExpr::Const(v) => Self::Const(*v),
+            DimExpr::Var(id) => {
+                let idx = id.index();
+                if idx >= num_vars {
+                    return Err(CudaError::verify(
+                        format!("vars.{id}"),
+                        format!("VarId in 0..{num_vars}"),
+                        id.to_string(),
+                        "unbound var during graph compilation",
+                    ));
+                }
                 Self::Var(idx)
             }
-            ScalarExpr::CeilDiv(inner, d) => {
-                Self::CeilDiv(Box::new(Self::compile(inner, var_indices)?), *d)
+            DimExpr::Param(p) => {
+                return Err(CudaError::verify(
+                    format!("param.{p}"),
+                    "substituted graph-scoped DimExpr",
+                    p.to_string(),
+                    "unsubstituted op Param reached CUDA graph compilation",
+                ));
             }
-            ScalarExpr::Mul(inner, f) => {
-                Self::Mul(Box::new(Self::compile(inner, var_indices)?), *f)
+            DimExpr::Add(a, b) => Self::Add(
+                Box::new(Self::compile(a, num_vars)?),
+                Box::new(Self::compile(b, num_vars)?),
+            ),
+            DimExpr::Mul(a, b) => Self::Mul(
+                Box::new(Self::compile(a, num_vars)?),
+                Box::new(Self::compile(b, num_vars)?),
+            ),
+            DimExpr::CeilDiv(inner, d) => {
+                Self::CeilDiv(Box::new(Self::compile(inner, num_vars)?), *d)
             }
-            ScalarExpr::Add(inner, o) => {
-                Self::Add(Box::new(Self::compile(inner, var_indices)?), *o)
-            }
-            ScalarExpr::Clamp { expr, start, len } => Self::Clamp {
-                expr: Box::new(Self::compile(expr, var_indices)?),
+            DimExpr::Clamp { expr, start, len } => Self::Clamp {
+                expr: Box::new(Self::compile(expr, num_vars)?),
                 start: *start,
                 len: *len,
             },
@@ -116,9 +83,9 @@ impl CompiledScalarExpr {
         match self {
             Self::Const(v) => *v,
             Self::Var(idx) => var_vals[*idx],
+            Self::Add(a, b) => a.eval(var_vals).saturating_add(b.eval(var_vals)),
+            Self::Mul(a, b) => a.eval(var_vals).saturating_mul(b.eval(var_vals)),
             Self::CeilDiv(inner, d) => inner.eval(var_vals).div_ceil(*d),
-            Self::Mul(inner, f) => inner.eval(var_vals).saturating_mul(*f),
-            Self::Add(inner, o) => inner.eval(var_vals).saturating_add(*o),
             Self::Clamp { expr, start, len } => {
                 expr.eval(var_vals).saturating_sub(*start).min(*len)
             }
@@ -128,7 +95,7 @@ impl CompiledScalarExpr {
 
 #[derive(Clone)]
 pub(super) struct CompiledWhen {
-    pub(super) var_idx: usize,
+    pub(super) expr: CompiledScalarExpr,
     pub(super) min: u64,
     pub(super) max: u64,
 }
@@ -159,6 +126,7 @@ pub(super) enum CompiledArg {
         expr: CompiledScalarExpr,
         width_bytes: usize,
     },
+    Const(ScalarConst),
     Pack {
         total_bytes: usize,
         fields: Vec<CompiledPackField>,
@@ -174,17 +142,10 @@ pub(super) struct CompiledGemmArg {
     pub(super) dtype: DType,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct SendCuFunction(pub(super) CUfunction);
-
-// SAFETY: `CUfunction` handles remain valid on the owning `CudaContext` across OS threads for
-// the lifetime of `LoadedGraph::_modules` (dropped strictly after graphs and streams).
-unsafe impl Send for SendCuFunction {}
-
 #[derive(Clone)]
 pub(super) enum CompiledLaunchKind {
     Kernel {
-        func: SendCuFunction,
+        func: CudaFunction,
         grid: [CompiledScalarExpr; 3],
         block: [u32; 3],
         shared_mem: CompiledScalarExpr,
@@ -223,19 +184,13 @@ pub(super) struct CompiledProgram {
     pub(super) name: String,
     pub(super) kind: ProgramKind,
     pub(super) graph_capture: bool,
-    /// For `ProgramKind::Once`, whether this program reads any resident `Weight` buffer.
-    pub(super) weight_dependent_once: bool,
+    /// For `ProgramKind::Init`, whether this program reads any resident `Weight` or `Staging` buffer.
+    pub(super) refresh_on_weight_reload: bool,
     /// Indices of `StepGraph::vars` actually referenced by this program (for minimal Graph bucket keys).
     pub(super) used_var_indices: Vec<usize>,
     /// Precomputed per-call flag indicating whether another lane depends on `calls[idx]` via `after`.
     pub(super) cross_lane_dep_targets: Vec<bool>,
     pub(super) calls: Vec<CompiledCall>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct GraphKey {
-    pub(super) program_idx: usize,
-    pub(super) var_values: Vec<u64>,
 }
 
 pub(super) enum GraphBufferBacking {
@@ -345,22 +300,13 @@ impl InputStagingRing {
         let offset = self.slots[cur].cursor;
         let staged = &mut self.slots[cur].buf.as_mut_slice()[offset..offset + len];
         staged.copy_from_slice(src);
-        let pinned_src_ptr = staged.as_ptr();
-        ctx.bind_current()?;
-        // SAFETY: `pinned_src_ptr` points to `len` initialized bytes inside `self.slots[cur].buf`
-        // (pinned host memory whose `h2d_done` event will be synchronized before reuse, and
-        // `LoadedGraph::drop` synchronizes `stream` before `input_staging` drops); `dst_dev_ptr`
-        // is caller-validated within a live `DeviceBuffer` of at least `len` bytes.
-        let rc = unsafe {
-            (ctx.driver().cuMemcpyHtoDAsync)(
-                dst_dev_ptr,
-                pinned_src_ptr as *const c_void,
-                len,
-                stream.raw(),
-            )
-        };
-        ctx.driver()
-            .check(rc, "cuMemcpyHtoDAsync(Engine::stage_input)")?;
+        stream.copy_pinned_to_dev_ptr_async(
+            dst_dev_ptr,
+            &self.slots[cur].buf,
+            offset,
+            len,
+            "cuMemcpyHtoDAsync(Engine::stage_input)",
+        )?;
         self.slots[cur].cursor = offset + len;
         Ok(())
     }
@@ -438,7 +384,9 @@ pub(super) enum ArgValue {
     U16(u16),
     U8(u8),
     Packed(AlignedPackBuf),
-    TensorMap(Box<AlignedSlot>),
+    /// Borrowed pointer into an immutable `CompiledArg::TensorMap(Box<CUtensorMap>)` which is
+    /// already 128-byte aligned and outlives the `cuLaunchKernel` call.
+    TensorMap(*const CUtensorMap),
 }
 
 pub(super) struct ArgStorage {
@@ -467,9 +415,39 @@ impl ArgStorage {
                 CompiledArg::Scalar { expr, width_bytes } => {
                     let val = expr.eval(var_vals);
                     match *width_bytes {
-                        1 => values.push(ArgValue::U8(val as u8)),
-                        2 => values.push(ArgValue::U16(val as u16)),
-                        4 => values.push(ArgValue::U32(val as u32)),
+                        1 => {
+                            let narrow = u8::try_from(val).map_err(|_| {
+                                CudaError::caller_api(
+                                    "kernel_arg.scalar",
+                                    "value in 0..=u8::MAX",
+                                    val.to_string(),
+                                    "runtime 1-byte scalar kernel argument overflows u8",
+                                )
+                            })?;
+                            values.push(ArgValue::U8(narrow));
+                        }
+                        2 => {
+                            let narrow = u16::try_from(val).map_err(|_| {
+                                CudaError::caller_api(
+                                    "kernel_arg.scalar",
+                                    "value in 0..=u16::MAX",
+                                    val.to_string(),
+                                    "runtime 2-byte scalar kernel argument overflows u16",
+                                )
+                            })?;
+                            values.push(ArgValue::U16(narrow));
+                        }
+                        4 => {
+                            let narrow = u32::try_from(val).map_err(|_| {
+                                CudaError::caller_api(
+                                    "kernel_arg.scalar",
+                                    "value in 0..=u32::MAX",
+                                    val.to_string(),
+                                    "runtime 4-byte scalar kernel argument overflows u32",
+                                )
+                            })?;
+                            values.push(ArgValue::U32(narrow));
+                        }
                         8 => values.push(ArgValue::U64(val)),
                         other => {
                             return Err(CudaError::verify(
@@ -477,6 +455,25 @@ impl ArgStorage {
                                 "width in {1, 2, 4, 8}",
                                 other.to_string(),
                                 "unsupported scalar argument width",
+                            ));
+                        }
+                    }
+                }
+                CompiledArg::Const(val) => {
+                    let mut raw = [0u8; 8];
+                    match val.write_le_bytes(&mut raw) {
+                        1 => values.push(ArgValue::U8(raw[0])),
+                        2 => values.push(ArgValue::U16(u16::from_le_bytes([raw[0], raw[1]]))),
+                        4 => values.push(ArgValue::U32(u32::from_le_bytes([
+                            raw[0], raw[1], raw[2], raw[3],
+                        ]))),
+                        8 => values.push(ArgValue::U64(u64::from_le_bytes(raw))),
+                        other => {
+                            return Err(CudaError::verify(
+                                "kernel_arg.const",
+                                "width in {1, 2, 4, 8}",
+                                other.to_string(),
+                                "unsupported scalar constant width",
                             ));
                         }
                     }
@@ -499,11 +496,7 @@ impl ArgStorage {
                     values.push(ArgValue::Packed(buf));
                 }
                 CompiledArg::TensorMap(tm) => {
-                    let mut raw = [0u8; 128];
-                    for (i, &word) in tm.opaque.iter().enumerate() {
-                        raw[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
-                    }
-                    values.push(ArgValue::TensorMap(Box::new(AlignedSlot(raw))));
+                    values.push(ArgValue::TensorMap(std::ptr::from_ref(tm.as_ref())));
                 }
             }
         }
@@ -519,7 +512,7 @@ impl ArgStorage {
                 ArgValue::U16(x) => (x as *mut u16) as *mut c_void,
                 ArgValue::U8(x) => (x as *mut u8) as *mut c_void,
                 ArgValue::Packed(buf) => buf.as_mut_void_ptr(),
-                ArgValue::TensorMap(slot) => slot.0.as_mut_ptr() as *mut c_void,
+                ArgValue::TensorMap(ptr) => (*ptr) as *mut c_void,
             })
             .collect()
     }
@@ -566,9 +559,39 @@ pub(super) fn write_packed_field(
             }
             let val = expr.eval(var_vals);
             match *scalar_width {
-                1 => dst.write_at(byte_offset, &[val as u8])?,
-                2 => dst.write_at(byte_offset, &(val as u16).to_le_bytes())?,
-                4 => dst.write_at(byte_offset, &(val as u32).to_le_bytes())?,
+                1 => {
+                    let narrow = u8::try_from(val).map_err(|_| {
+                        CudaError::caller_api(
+                            "pack.scalar",
+                            "value in 0..=u8::MAX",
+                            val.to_string(),
+                            "runtime packed 1-byte scalar field overflows u8",
+                        )
+                    })?;
+                    dst.write_at(byte_offset, &[narrow])?;
+                }
+                2 => {
+                    let narrow = u16::try_from(val).map_err(|_| {
+                        CudaError::caller_api(
+                            "pack.scalar",
+                            "value in 0..=u16::MAX",
+                            val.to_string(),
+                            "runtime packed 2-byte scalar field overflows u16",
+                        )
+                    })?;
+                    dst.write_at(byte_offset, &narrow.to_le_bytes())?;
+                }
+                4 => {
+                    let narrow = u32::try_from(val).map_err(|_| {
+                        CudaError::caller_api(
+                            "pack.scalar",
+                            "value in 0..=u32::MAX",
+                            val.to_string(),
+                            "runtime packed 4-byte scalar field overflows u32",
+                        )
+                    })?;
+                    dst.write_at(byte_offset, &narrow.to_le_bytes())?;
+                }
                 8 => dst.write_at(byte_offset, &val.to_le_bytes())?,
                 other => {
                     return Err(CudaError::verify(
@@ -579,6 +602,19 @@ pub(super) fn write_packed_field(
                     ));
                 }
             }
+        }
+        CompiledArg::Const(val) => {
+            let mut raw = [0u8; 8];
+            let w = val.write_le_bytes(&mut raw);
+            if width_bytes != w {
+                return Err(CudaError::verify(
+                    "pack.const",
+                    format!("{w} bytes"),
+                    width_bytes.to_string(),
+                    "packed constant field width mismatch",
+                ));
+            }
+            dst.write_at(byte_offset, &raw[..w])?;
         }
         CompiledArg::TensorMap(tm) => {
             if width_bytes != 128 {

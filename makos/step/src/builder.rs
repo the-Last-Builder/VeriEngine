@@ -1,17 +1,24 @@
-//! Fluent Rust builders for constructing [`StepGraph`], [`ProgramDecl`], and [`CallDecl`]
-//! specifications.
-
-use std::collections::BTreeMap;
+//! Ergonomic typed-ID Rust builders for constructing [`StepGraph`], [`OpDecl`],
+//! [`ProgramDecl`], and [`CallDecl`] specifications with compile-time handle safety.
 
 use crate::ir::{
-    BatchRole, BufferDecl, BufferKind, CallArg, CallDecl, DType, InputRole, ModuleDecl, OpDecl,
-    OutputRole, ProgramDecl, ProgramKind, ScalarExpr, StateDecl, StepGraph, VarDecl, VerifyErrors,
-    WeightBind,
+    Access, BufId, BufferDecl, BufferKind, CallArg, CallDecl, CallId, CollectiveOp, DType, DimExpr,
+    GroupDecl, GroupId, KernelArg, LaunchAction, LaunchSpec, LocalIdx, LocalTempDecl, ModuleDecl,
+    ModuleId, ModuleKind, OpDecl, OpId, OpParam, ParamIdx, ParamKind, ProgramDecl, ProgramId,
+    ProgramKind, ResourceSlice, ScalarConst, StateDecl, StateId, StateKind, StateShardDecl,
+    StepGraph, VarDecl, VarId, VerifyErrors, WeightOrigin, WhenRange,
 };
-use crate::manifest::MaterializedManifest;
 use crate::verify::{VerifiedStepGraph, verify};
 
-/// Ergonomic builder for assembling [`StepGraph`] objects programmatically.
+fn next_u32(len: usize) -> u32 {
+    u32::try_from(len).unwrap_or(u32::MAX)
+}
+
+fn next_u16(len: usize) -> u16 {
+    u16::try_from(len).unwrap_or(u16::MAX)
+}
+
+/// Ergonomic typed-ID builder for assembling [`StepGraph`] objects programmatically.
 #[must_use]
 #[derive(Clone, Debug, Default)]
 pub struct StepBuilder {
@@ -26,424 +33,643 @@ impl StepBuilder {
         }
     }
 
-    /// Declares a dynamic runtime scalar variable with upper bound `max`.
-    pub fn var(mut self, name: impl Into<String>, max: u64) -> Self {
-        self.graph.vars.insert(name.into(), VarDecl { max });
-        self
+    /// Declares a dynamic runtime scalar dimension with upper bound `max` and returns its [`VarId`].
+    pub fn var(&mut self, name: impl Into<String>, max: u64) -> VarId {
+        let id = VarId(next_u32(self.graph.vars.len()));
+        self.graph.vars.push(VarDecl {
+            name: name.into(),
+            max,
+        });
+        id
     }
 
-    /// Declares an SPMD rank topology group.
-    pub fn topology_group(mut self, name: impl Into<String>, size: u32) -> Self {
-        self.graph.topology.groups.insert(name.into(), size);
-        self
+    /// Declares an SPMD topology rank group and returns its [`GroupId`].
+    pub fn group(&mut self, name: impl Into<String>, size: u32) -> GroupId {
+        let id = GroupId(next_u32(self.graph.groups.len()));
+        self.graph.groups.push(GroupDecl {
+            name: name.into(),
+            size,
+        });
+        id
     }
 
-    /// Declares a typed GPU/host buffer.
-    pub fn buffer(mut self, name: impl Into<String>, decl: BufferDecl) -> Self {
-        self.graph.buffers.insert(name.into(), decl);
-        self
-    }
-
-    /// Inserts multiple typed GPU/host buffers from an iterator.
-    pub fn buffers<K, I>(mut self, iter: I) -> Self
-    where
-        K: Into<String>,
-        I: IntoIterator<Item = (K, BufferDecl)>,
-    {
-        for (name, decl) in iter {
-            self.graph.buffers.insert(name.into(), decl);
-        }
-        self
-    }
-
-    /// Declares an opaque persistent state pool reference.
-    pub fn state(mut self, name: impl Into<String>, decl: StateDecl) -> Self {
-        self.graph.states.insert(name.into(), decl);
-        self
-    }
-
-    /// Inserts multiple opaque persistent state pool references from an iterator.
-    pub fn states<K, I>(mut self, iter: I) -> Self
-    where
-        K: Into<String>,
-        I: IntoIterator<Item = (K, StateDecl)>,
-    {
-        for (name, decl) in iter {
-            self.graph.states.insert(name.into(), decl);
-        }
-        self
-    }
-
-    /// Declares a content-addressed `.cubin` or `.nv_fatbin` module artifact.
-    pub fn module(mut self, name: impl Into<String>, decl: ModuleDecl) -> Self {
-        self.graph.modules.insert(name.into(), decl);
-        self
-    }
-
-    /// Inserts multiple module artifacts from an iterator.
-    pub fn modules<K, I>(mut self, iter: I) -> Self
-    where
-        K: Into<String>,
-        I: IntoIterator<Item = (K, ModuleDecl)>,
-    {
-        for (name, decl) in iter {
-            self.graph.modules.insert(name.into(), decl);
-        }
-        self
-    }
-
-    /// Declares an op interface and implementation.
-    pub fn op(mut self, name: impl Into<String>, decl: OpDecl) -> Self {
-        self.graph.ops.insert(name.into(), decl);
-        self
-    }
-
-    /// Inserts multiple op declarations from an iterator.
-    pub fn ops<K, I>(mut self, iter: I) -> Self
-    where
-        K: Into<String>,
-        I: IntoIterator<Item = (K, OpDecl)>,
-    {
-        for (name, decl) in iter {
-            self.graph.ops.insert(name.into(), decl);
-        }
-        self
-    }
-
-    /// Inserts all modules and ops from a [`MaterializedManifest`].
-    pub fn load_manifest(self, manifest: MaterializedManifest) -> Self {
-        self.modules(manifest.modules).ops(manifest.ops)
-    }
-
-    /// Declares a non-exported role-annotated `Input` buffer.
-    pub fn input_buf(
-        self,
+    /// Declares a typed GPU/host buffer and returns its [`BufId`].
+    pub fn buffer(
+        &mut self,
         name: impl Into<String>,
-        fill: InputRole,
+        kind: BufferKind,
         dtype: DType,
-        size_bytes: ScalarExpr,
-    ) -> Self {
-        self.buffer(
-            name,
-            BufferDecl {
-                kind: BufferKind::Input { fill: Some(fill) },
-                dtype,
-                size_bytes,
-                export: false,
-            },
-        )
+        shape: impl IntoIterator<Item = impl Into<DimExpr>>,
+    ) -> BufId {
+        let id = BufId(next_u32(self.graph.buffers.len()));
+        self.graph.buffers.push(BufferDecl {
+            name: name.into(),
+            kind,
+            dtype,
+            shape: shape.into_iter().map(Into::into).collect(),
+            export: false,
+        });
+        id
     }
 
-    /// Declares a non-exported role-annotated `Output` buffer.
-    pub fn output_buf(
-        self,
+    /// Declares an exported (`export = true`) GPU buffer and returns its [`BufId`].
+    pub fn exported_buffer(
+        &mut self,
         name: impl Into<String>,
-        role: OutputRole,
+        kind: BufferKind,
         dtype: DType,
-        size_bytes: ScalarExpr,
-    ) -> Self {
-        self.buffer(
-            name,
-            BufferDecl {
-                kind: BufferKind::Output { role: Some(role) },
-                dtype,
-                size_bytes,
-                export: false,
-            },
-        )
+        shape: impl IntoIterator<Item = impl Into<DimExpr>>,
+    ) -> BufId {
+        let id = BufId(next_u32(self.graph.buffers.len()));
+        self.graph.buffers.push(BufferDecl {
+            name: name.into(),
+            kind,
+            dtype,
+            shape: shape.into_iter().map(Into::into).collect(),
+            export: true,
+        });
+        id
     }
 
-    /// Declares a non-exported step-local `Workspace` buffer.
-    pub fn workspace(self, name: impl Into<String>, dtype: DType, size_bytes: ScalarExpr) -> Self {
-        self.buffer(
-            name,
-            BufferDecl {
-                kind: BufferKind::Workspace,
-                dtype,
-                size_bytes,
-                export: false,
-            },
-        )
-    }
-
-    /// Declares a non-exported resident `Weight` buffer bound directly from checkpoint tensors.
-    pub fn weight_bound(
-        self,
+    /// Declares a read-only `Io(In)` step input buffer.
+    pub fn input(
+        &mut self,
         name: impl Into<String>,
         dtype: DType,
-        size_bytes: u64,
-        bind: WeightBind,
-    ) -> Self {
-        self.buffer(
-            name,
-            BufferDecl {
-                kind: BufferKind::Weight { bind: Some(bind) },
-                dtype,
-                size_bytes: ScalarExpr::constant(size_bytes),
-                export: false,
-            },
-        )
+        shape: impl IntoIterator<Item = impl Into<DimExpr>>,
+    ) -> BufId {
+        self.buffer(name, BufferKind::Io(Access::In), dtype, shape)
     }
 
-    /// Declares a non-exported resident `Weight` buffer initialized at load time by `Derive`/`Once`.
-    pub fn weight_derived(self, name: impl Into<String>, dtype: DType, size_bytes: u64) -> Self {
-        self.buffer(
-            name,
-            BufferDecl {
-                kind: BufferKind::Weight { bind: None },
-                dtype,
-                size_bytes: ScalarExpr::constant(size_bytes),
-                export: false,
-            },
-        )
-    }
-
-    /// Declares a non-exported load-time temporary `Source` buffer consumed by `Derive`.
-    pub fn source_buf(
-        self,
+    /// Declares a write-only `Io(Out)` step output buffer.
+    pub fn output(
+        &mut self,
         name: impl Into<String>,
         dtype: DType,
-        size_bytes: u64,
-        bind: WeightBind,
-    ) -> Self {
+        shape: impl IntoIterator<Item = impl Into<DimExpr>>,
+    ) -> BufId {
+        self.buffer(name, BufferKind::Io(Access::Out), dtype, shape)
+    }
+
+    /// Declares a read-write `Io(InOut)` step buffer.
+    pub fn inout(
+        &mut self,
+        name: impl Into<String>,
+        dtype: DType,
+        shape: impl IntoIterator<Item = impl Into<DimExpr>>,
+    ) -> BufId {
+        self.buffer(name, BufferKind::Io(Access::InOut), dtype, shape)
+    }
+
+    /// Declares an externally loaded resident `Weight` buffer with static shape.
+    pub fn weight(
+        &mut self,
+        name: impl Into<String>,
+        dtype: DType,
+        shape: impl IntoIterator<Item = u64>,
+    ) -> BufId {
         self.buffer(
             name,
-            BufferDecl {
-                kind: BufferKind::Source { bind },
-                dtype,
-                size_bytes: ScalarExpr::constant(size_bytes),
-                export: false,
+            BufferKind::Weight {
+                origin: WeightOrigin::External,
             },
+            dtype,
+            shape.into_iter().map(DimExpr::Const),
         )
     }
 
-    /// Declares a `Step`, `Derive`, or `Once` program.
-    pub fn program(mut self, name: impl Into<String>, decl: ProgramDecl) -> Self {
-        self.graph.programs.insert(name.into(), decl);
-        self
-    }
-
-    /// Declares a `ProgramKind::Derive` program built via [`ProgramBuilder`].
-    pub fn derive_program(
-        self,
+    /// Declares a GPU-derived resident `Weight` buffer initialized by a `ProgramKind::Init` program.
+    pub fn weight_derived(
+        &mut self,
         name: impl Into<String>,
-        f: impl FnOnce(&mut ProgramBuilder),
-    ) -> Self {
-        let mut pb = ProgramBuilder::new();
-        f(&mut pb);
-        self.program(
+        dtype: DType,
+        shape: impl IntoIterator<Item = u64>,
+    ) -> BufId {
+        self.buffer(
             name,
-            ProgramDecl {
-                kind: ProgramKind::Derive,
-                calls: pb.into_calls(),
+            BufferKind::Weight {
+                origin: WeightOrigin::Derived,
             },
+            dtype,
+            shape.into_iter().map(DimExpr::Const),
         )
     }
 
-    /// Declares a `ProgramKind::Once` program built via [`ProgramBuilder`].
-    pub fn once_program(
-        self,
+    /// Declares a load-time temporary `Staging` checkpoint buffer (readable only in `Init`).
+    pub fn staging(
+        &mut self,
         name: impl Into<String>,
-        f: impl FnOnce(&mut ProgramBuilder),
-    ) -> Self {
-        let mut pb = ProgramBuilder::new();
-        f(&mut pb);
-        self.program(
+        dtype: DType,
+        shape: impl IntoIterator<Item = u64>,
+    ) -> BufId {
+        self.buffer(
             name,
-            ProgramDecl {
-                kind: ProgramKind::Once,
-                calls: pb.into_calls(),
-            },
+            BufferKind::Staging,
+            dtype,
+            shape.into_iter().map(DimExpr::Const),
         )
     }
 
-    /// Declares a `ProgramKind::Step` program built via [`ProgramBuilder`].
+    /// Declares a step-local `Workspace` scratch buffer eligible for shared-arena reuse.
+    pub fn workspace(
+        &mut self,
+        name: impl Into<String>,
+        dtype: DType,
+        shape: impl IntoIterator<Item = impl Into<DimExpr>>,
+    ) -> BufId {
+        self.buffer(name, BufferKind::Workspace, dtype, shape)
+    }
+
+    /// Declares a persistent cross-step `Carry` buffer with static shape.
+    pub fn carry(
+        &mut self,
+        name: impl Into<String>,
+        dtype: DType,
+        shape: impl IntoIterator<Item = u64>,
+    ) -> BufId {
+        self.buffer(
+            name,
+            BufferKind::Carry,
+            dtype,
+            shape.into_iter().map(DimExpr::Const),
+        )
+    }
+
+    /// Declares a read-only multi-GPU `Peer` base-address table (`u64[group.size]`).
+    pub fn peer_table(&mut self, name: impl Into<String>, group: GroupId) -> BufId {
+        let size = self.graph.group(group).map_or(1, |g| u64::from(g.size));
+        self.buffer(
+            name,
+            BufferKind::Peer { group },
+            DType::U64,
+            [DimExpr::Const(size)],
+        )
+    }
+
+    /// Declares an opaque dynamic persistent state pool (`Paged` or `PerSeq`).
+    pub fn state(
+        &mut self,
+        name: impl Into<String>,
+        kind: StateKind,
+        export: bool,
+        shard: Option<StateShardDecl>,
+    ) -> StateId {
+        let id = StateId(next_u32(self.graph.states.len()));
+        self.graph.states.push(StateDecl {
+            name: name.into(),
+            kind,
+            export,
+            shard,
+        });
+        id
+    }
+
+    /// Declares a content-addressed `.cubin` or `.nv_fatbin` device module.
+    pub fn module(
+        &mut self,
+        name: impl Into<String>,
+        sha256: impl Into<String>,
+        source: impl Into<String>,
+        kind: ModuleKind,
+        target_sm: impl Into<String>,
+    ) -> ModuleId {
+        let id = ModuleId(next_u32(self.graph.modules.len()));
+        self.graph.modules.push(ModuleDecl {
+            name: name.into(),
+            sha256: sha256.into(),
+            source: source.into(),
+            kind,
+            target_sm: target_sm.into(),
+        });
+        id
+    }
+
+    /// Declares a self-contained reusable op using an [`OpBuilder`] closure and returns its [`OpId`].
+    pub fn op(&mut self, name: impl Into<String>, build: impl FnOnce(&mut OpBuilder)) -> OpId {
+        let mut ob = OpBuilder::new(name.into());
+        build(&mut ob);
+        let id = OpId(next_u32(self.graph.ops.len()));
+        self.graph.ops.push(ob.finish());
+        id
+    }
+
+    /// Declares a load-time `ProgramKind::Init` program and returns its [`ProgramId`].
+    pub fn init_program(
+        &mut self,
+        name: impl Into<String>,
+        build: impl FnOnce(&mut ProgramBuilder),
+    ) -> ProgramId {
+        let mut pb = ProgramBuilder::new(name.into(), ProgramKind::Init);
+        build(&mut pb);
+        let id = ProgramId(next_u32(self.graph.programs.len()));
+        self.graph.programs.push(pb.finish());
+        id
+    }
+
+    /// Declares a per-step `ProgramKind::Step` program and returns its [`ProgramId`].
     pub fn step_program(
-        self,
+        &mut self,
         name: impl Into<String>,
         graph_capture: bool,
-        batch_role: Option<BatchRole>,
-        f: impl FnOnce(&mut ProgramBuilder),
-    ) -> Self {
-        let mut pb = ProgramBuilder::new();
-        f(&mut pb);
-        self.program(
-            name,
-            ProgramDecl {
-                kind: ProgramKind::Step {
-                    graph_capture,
-                    batch_role,
-                },
-                calls: pb.into_calls(),
-            },
-        )
+        build: impl FnOnce(&mut ProgramBuilder),
+    ) -> ProgramId {
+        let mut pb = ProgramBuilder::new(name.into(), ProgramKind::Step { graph_capture });
+        build(&mut pb);
+        let id = ProgramId(next_u32(self.graph.programs.len()));
+        self.graph.programs.push(pb.finish());
+        id
     }
 
-    /// Consumes the builder and returns the unverified [`StepGraph`].
+    /// Returns the built unverified [`StepGraph`].
+    #[must_use]
     pub fn build(self) -> StepGraph {
         self.graph
     }
 
-    /// Consumes the builder and runs exhaustive static verification.
+    /// Builds and runs exhaustive static verification, returning [`VerifiedStepGraph`].
     pub fn verify(self) -> Result<VerifiedStepGraph, VerifyErrors> {
         verify(self.graph)
     }
 }
 
-/// Accumulates calls within a program and returns each call's index for bug-free `after` edges.
-#[derive(Clone, Debug, Default)]
-pub struct ProgramBuilder {
-    calls: Vec<CallDecl>,
+/// Fluent builder for constructing a self-contained [`OpDecl`].
+#[must_use]
+#[derive(Clone, Debug)]
+pub struct OpBuilder {
+    name: String,
+    params: Vec<OpParam>,
+    locals: Vec<LocalTempDecl>,
+    launches: Vec<LaunchSpec>,
 }
 
-impl ProgramBuilder {
-    /// Creates an empty [`ProgramBuilder`].
-    pub fn new() -> Self {
-        Self::default()
+impl OpBuilder {
+    fn new(name: String) -> Self {
+        Self {
+            name,
+            params: Vec::new(),
+            locals: Vec::new(),
+            launches: Vec::new(),
+        }
     }
 
-    /// Appends one op invocation configured via [`CallBuilder`] and returns its call index.
-    pub fn call(
-        &mut self,
-        op: impl Into<String>,
-        f: impl FnOnce(&mut CallBuilder) -> &mut CallBuilder,
-    ) -> usize {
-        let mut cb = CallBuilder::new(op);
-        let _ = f(&mut cb);
-        self.push(cb.build())
-    }
-
-    /// Appends a pre-constructed [`CallDecl`] and returns its call index.
-    pub fn push(&mut self, call: CallDecl) -> usize {
-        let idx = self.calls.len();
-        self.calls.push(call);
+    /// Adds a typed `Buffer` formal parameter and returns its [`ParamIdx`].
+    pub fn buf(&mut self, name: impl Into<String>, dtype: DType, access: Access) -> ParamIdx {
+        let idx = ParamIdx(next_u16(self.params.len()));
+        self.params.push(OpParam {
+            name: name.into(),
+            kind: ParamKind::Buffer { dtype },
+            access,
+        });
         idx
     }
 
-    /// Number of calls recorded so far.
+    /// Adds a `State` formal parameter and returns its [`ParamIdx`].
+    pub fn state(&mut self, name: impl Into<String>, access: Access) -> ParamIdx {
+        let idx = ParamIdx(next_u16(self.params.len()));
+        self.params.push(OpParam {
+            name: name.into(),
+            kind: ParamKind::State,
+            access,
+        });
+        idx
+    }
+
+    /// Adds an unsigned `Dim` formal parameter and returns its [`ParamIdx`].
+    pub fn dim(&mut self, name: impl Into<String>) -> ParamIdx {
+        let idx = ParamIdx(next_u16(self.params.len()));
+        self.params.push(OpParam {
+            name: name.into(),
+            kind: ParamKind::Dim,
+            access: Access::In,
+        });
+        idx
+    }
+
+    /// Adds a per-call typed scalar `Const` parameter and returns its [`ParamIdx`].
+    pub fn scalar_const(&mut self, name: impl Into<String>, dtype: DType) -> ParamIdx {
+        let idx = ParamIdx(next_u16(self.params.len()));
+        self.params.push(OpParam {
+            name: name.into(),
+            kind: ParamKind::Const { dtype },
+            access: Access::In,
+        });
+        idx
+    }
+
+    /// Declares an op-local temporary buffer unified into the shared workspace arena.
+    pub fn local(
+        &mut self,
+        name: impl Into<String>,
+        dtype: DType,
+        shape: impl IntoIterator<Item = impl Into<DimExpr>>,
+    ) -> LocalIdx {
+        let idx = LocalIdx(next_u16(self.locals.len()));
+        self.locals.push(LocalTempDecl {
+            name: name.into(),
+            dtype,
+            shape: shape.into_iter().map(Into::into).collect(),
+        });
+        idx
+    }
+
+    /// Appends a bare CUDA kernel launch.
+    pub fn kernel(
+        &mut self,
+        module: ModuleId,
+        entry: impl Into<String>,
+        grid: [DimExpr; 3],
+        block: [u32; 3],
+        args: Vec<KernelArg>,
+    ) -> &mut LaunchSpec {
+        self.launches.push(LaunchSpec {
+            when: None,
+            action: LaunchAction::Kernel {
+                module,
+                entry: entry.into(),
+                grid,
+                block,
+                shared_mem: DimExpr::Const(0),
+                cluster: None,
+                pdl: false,
+                args,
+            },
+        });
+        let last = self.launches.len() - 1;
+        &mut self.launches[last]
+    }
+
+    /// Appends a 1D-grid/1D-block bare CUDA kernel launch (`grid = [gx, 1, 1]`, `block = [bx, 1, 1]`).
+    pub fn kernel_1d(
+        &mut self,
+        module: ModuleId,
+        entry: impl Into<String>,
+        grid_x: impl Into<DimExpr>,
+        block_x: u32,
+        args: Vec<KernelArg>,
+    ) -> &mut LaunchSpec {
+        self.kernel(
+            module,
+            entry,
+            [grid_x.into(), DimExpr::Const(1), DimExpr::Const(1)],
+            [block_x, 1, 1],
+            args,
+        )
+    }
+
+    /// Appends a structured cuBLASLt GEMM action (`D = op(A) @ op(B)`).
+    pub fn gemm(
+        &mut self,
+        a: ResourceSlice,
+        b: ResourceSlice,
+        d: ResourceSlice,
+        m: impl Into<DimExpr>,
+        n: impl Into<DimExpr>,
+        k: impl Into<DimExpr>,
+    ) -> &mut LaunchSpec {
+        self.launches.push(LaunchSpec {
+            when: None,
+            action: LaunchAction::Gemm {
+                a,
+                b,
+                d,
+                m: m.into(),
+                n: n.into(),
+                k: k.into(),
+                trans_a: false,
+                trans_b: false,
+                accumulate: false,
+            },
+        });
+        let last = self.launches.len() - 1;
+        &mut self.launches[last]
+    }
+
+    /// Appends a structured cross-GPU collective action (`lane 0` enforced by verifier).
+    pub fn collective(
+        &mut self,
+        op: CollectiveOp,
+        group: GroupId,
+        src: ResourceSlice,
+        dst: ResourceSlice,
+        count: impl Into<DimExpr>,
+    ) -> &mut LaunchSpec {
+        self.launches.push(LaunchSpec {
+            when: None,
+            action: LaunchAction::Collective {
+                op,
+                group,
+                src,
+                dst,
+                count: count.into(),
+            },
+        });
+        let last = self.launches.len() - 1;
+        &mut self.launches[last]
+    }
+
+    /// Appends a pre-built [`LaunchSpec`].
+    pub fn launch(&mut self, spec: LaunchSpec) {
+        self.launches.push(spec);
+    }
+
+    fn finish(self) -> OpDecl {
+        OpDecl {
+            name: self.name,
+            params: self.params,
+            locals: self.locals,
+            launches: self.launches,
+        }
+    }
+}
+
+impl LaunchSpec {
+    /// Attaches an inclusive `when` range on op `Dim` parameter `param`.
+    pub fn with_when(&mut self, param: ParamIdx, min: u64, max: u64) -> &mut Self {
+        self.when = Some(WhenRange { param, min, max });
+        self
+    }
+
+    /// Configures dynamic shared memory bytes on a `Kernel` action.
+    pub fn with_shared_mem(&mut self, bytes: impl Into<DimExpr>) -> &mut Self {
+        if let LaunchAction::Kernel { shared_mem, .. } = &mut self.action {
+            *shared_mem = bytes.into();
+        }
+        self
+    }
+
+    /// Configures thread-block cluster dimensions on a `Kernel` action.
+    pub fn with_cluster(&mut self, dims: [u32; 3]) -> &mut Self {
+        if let LaunchAction::Kernel { cluster, .. } = &mut self.action {
+            *cluster = Some(dims);
+        }
+        self
+    }
+
+    /// Enables or disables Programmatic Dependent Launch (`pdl`) on a `Kernel` action.
+    pub fn with_pdl(&mut self, enable: bool) -> &mut Self {
+        if let LaunchAction::Kernel { pdl, .. } = &mut self.action {
+            *pdl = enable;
+        }
+        self
+    }
+
+    /// Configures transpose / accumulate flags on a `Gemm` action.
+    pub fn with_gemm_flags(
+        &mut self,
+        trans_a_flag: bool,
+        trans_b_flag: bool,
+        accumulate_flag: bool,
+    ) -> &mut Self {
+        if let LaunchAction::Gemm {
+            trans_a,
+            trans_b,
+            accumulate,
+            ..
+        } = &mut self.action
+        {
+            *trans_a = trans_a_flag;
+            *trans_b = trans_b_flag;
+            *accumulate = accumulate_flag;
+        }
+        self
+    }
+}
+
+/// Fluent builder for constructing a [`ProgramDecl`]'s call DAG.
+#[must_use]
+#[derive(Clone, Debug)]
+pub struct ProgramBuilder {
+    name: String,
+    kind: ProgramKind,
+    calls: Vec<CallDecl>,
+    next_call_id: u32,
+}
+
+impl ProgramBuilder {
+    fn new(name: String, kind: ProgramKind) -> Self {
+        Self {
+            name,
+            kind,
+            calls: Vec::new(),
+            next_call_id: 0,
+        }
+    }
+
+    /// Returns the number of calls appended so far.
+    #[must_use]
     pub fn len(&self) -> usize {
         self.calls.len()
     }
 
-    /// Returns `true` if no calls have been added yet.
+    /// Returns `true` when no calls have been appended yet.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.calls.is_empty()
     }
 
-    /// Consumes the builder and returns the accumulated call list.
-    pub fn into_calls(self) -> Vec<CallDecl> {
-        self.calls
+    /// Appends one op invocation configured via [`CallBuilder`] and returns its stable [`CallId`].
+    pub fn call(&mut self, op: OpId, build: impl FnOnce(&mut CallBuilder)) -> CallId {
+        let id = CallId(self.next_call_id);
+        self.next_call_id += 1;
+        let mut cb = CallBuilder::new(id, op);
+        build(&mut cb);
+        self.calls.push(cb.finish());
+        id
+    }
+
+    fn finish(self) -> ProgramDecl {
+        ProgramDecl {
+            name: self.name,
+            kind: self.kind,
+            calls: self.calls,
+        }
     }
 }
 
-/// Fluent call-site argument and lane/dependency builder.
+/// Fluent builder for one [`CallDecl`].
+#[must_use]
 #[derive(Clone, Debug)]
 pub struct CallBuilder {
-    op: String,
-    args: BTreeMap<String, CallArg>,
+    id: CallId,
+    op: OpId,
+    args: Vec<CallArg>,
     lane: u32,
-    after: Vec<usize>,
+    after: Vec<CallId>,
 }
 
 impl CallBuilder {
-    /// Creates a [`CallBuilder`] targeting `op` on lane `0` with no explicit `after` edges.
-    pub fn new(op: impl Into<String>) -> Self {
+    fn new(id: CallId, op: OpId) -> Self {
         Self {
-            op: op.into(),
-            args: BTreeMap::new(),
+            id,
+            op,
+            args: Vec::new(),
             lane: 0,
             after: Vec::new(),
         }
     }
 
-    /// Binds formal parameter `param` to `buffer` at byte offset `0`.
-    pub fn buf(&mut self, param: impl Into<String>, buffer: impl Into<String>) -> &mut Self {
-        self.buf_at(param, buffer, ScalarExpr::constant(0))
-    }
-
-    /// Binds formal parameter `param` to `buffer` at `byte_offset`.
-    pub fn buf_at(
-        &mut self,
-        param: impl Into<String>,
-        buffer: impl Into<String>,
-        byte_offset: ScalarExpr,
-    ) -> &mut Self {
-        self.args.insert(
-            param.into(),
-            CallArg::Buffer {
-                name: buffer.into(),
-                byte_offset,
-            },
-        );
+    /// Appends a zero-offset buffer argument.
+    pub fn buf(&mut self, buf: BufId) -> &mut Self {
+        self.args.push(CallArg::buf(buf));
         self
     }
 
-    /// Binds multiple `(param, buffer)` pairs at byte offset `0`.
-    pub fn bufs<P, B, I>(&mut self, pairs: I) -> &mut Self
-    where
-        P: Into<String>,
-        B: Into<String>,
-        I: IntoIterator<Item = (P, B)>,
-    {
-        for (param, buffer) in pairs {
-            self.buf(param, buffer);
-        }
+    /// Appends a byte-offset buffer argument.
+    pub fn buf_at(&mut self, buf: BufId, byte_offset: impl Into<DimExpr>) -> &mut Self {
+        self.args.push(CallArg::Buffer {
+            buf,
+            byte_offset: byte_offset.into(),
+        });
         self
     }
 
-    /// Binds formal parameter `param` to persistent `state` at byte offset `0`.
-    pub fn state(&mut self, param: impl Into<String>, state: impl Into<String>) -> &mut Self {
-        self.state_at(param, state, ScalarExpr::constant(0))
-    }
-
-    /// Binds formal parameter `param` to persistent `state` at `byte_offset`.
-    pub fn state_at(
-        &mut self,
-        param: impl Into<String>,
-        state: impl Into<String>,
-        byte_offset: ScalarExpr,
-    ) -> &mut Self {
-        self.args.insert(
-            param.into(),
-            CallArg::State {
-                name: state.into(),
-                byte_offset,
-            },
-        );
+    /// Appends a zero-offset persistent state pool argument.
+    pub fn state(&mut self, state: StateId) -> &mut Self {
+        self.args.push(CallArg::state(state));
         self
     }
 
-    /// Binds scalar formal parameter `param` to `expr`.
-    pub fn scalar(&mut self, param: impl Into<String>, expr: ScalarExpr) -> &mut Self {
-        self.args.insert(param.into(), CallArg::Scalar(expr));
+    /// Appends a byte-offset persistent state pool argument.
+    pub fn state_at(&mut self, state: StateId, byte_offset: impl Into<DimExpr>) -> &mut Self {
+        self.args.push(CallArg::State {
+            state,
+            byte_offset: byte_offset.into(),
+        });
         self
     }
 
-    /// Binds scalar formal parameter `param` to constant `value`.
-    pub fn scalar_const(&mut self, param: impl Into<String>, value: u64) -> &mut Self {
-        self.scalar(param, ScalarExpr::constant(value))
+    /// Appends a `Dim` argument.
+    pub fn dim(&mut self, expr: impl Into<DimExpr>) -> &mut Self {
+        self.args.push(CallArg::Dim(expr.into()));
+        self
     }
 
-    /// Binds scalar formal parameter `param` to raw IEEE-754 bit pattern of `value`.
-    pub fn scalar_f32(&mut self, param: impl Into<String>, value: f32) -> &mut Self {
-        self.scalar_const(param, u64::from(value.to_bits()))
+    /// Appends a typed scalar constant argument.
+    pub fn scalar_const(&mut self, val: ScalarConst) -> &mut Self {
+        self.args.push(CallArg::Const(val));
+        self
     }
 
-    /// Sets the concurrency lane for this call.
+    /// Appends an `f32` constant argument.
+    pub fn const_f32(&mut self, val: f32) -> &mut Self {
+        self.scalar_const(ScalarConst::f32(val))
+    }
+
+    /// Sets the concurrency lane for this call (default `0`).
     pub fn lane(&mut self, lane: u32) -> &mut Self {
         self.lane = lane;
         self
     }
 
-    /// Adds explicit dependency edges pointing to earlier call indices.
-    pub fn after(&mut self, deps: impl IntoIterator<Item = usize>) -> &mut Self {
+    /// Adds explicit cross-lane happens-before dependencies on earlier [`CallId`]s.
+    pub fn after(&mut self, deps: impl IntoIterator<Item = CallId>) -> &mut Self {
         self.after.extend(deps);
         self
     }
 
-    /// Consumes the builder and returns the constructed [`CallDecl`].
-    pub fn build(self) -> CallDecl {
+    fn finish(self) -> CallDecl {
         CallDecl {
+            id: self.id,
             op: self.op,
             args: self.args,
             lane: self.lane,
@@ -455,198 +681,144 @@ impl CallBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{ShardAxis, StateKind, WeightShard};
-    use crate::manifest::{ManifestBindings, parse_op_manifest_toml};
+    use crate::workspace_plan::plan_workspace_reuse;
 
     #[test]
-    fn ergonomic_builders_and_ir_constructors_produce_verified_multi_lane_graph() {
+    fn typed_id_builder_constructs_and_verifies_multi_lane_graph_with_shared_locals() {
         let sha = "c".repeat(64);
-        let manifest = parse_op_manifest_toml(
-            &format!(
-                r#"
-[modules.main_mod]
-source = "main.cubin"
-sha256 = "{sha}"
-target_sm = "sm_120"
+        let mut g = StepBuilder::new();
+        let n = g.var("n", 32);
+        let tp = g.group("tp", 2);
+        let in_a = g.input("in_a", DType::F32, [DimExpr::var(n), DimExpr::Const(4)]);
+        let src_w = g.staging("src_w", DType::F32, [16]);
+        let derived_w = g.weight_derived("derived_w", DType::F32, [16]);
+        let once_w = g.weight_derived("once_w", DType::F32, [16]);
+        let carry_buf = g.carry("carry_state", DType::F32, [64]);
+        let ws_a = g.workspace("ws_a", DType::F32, [DimExpr::var(n), DimExpr::Const(4)]);
+        let ws_b = g.workspace("ws_b", DType::F32, [DimExpr::var(n), DimExpr::Const(4)]);
+        let out_y = g.output("out_y", DType::F32, [DimExpr::var(n), DimExpr::Const(4)]);
+        let st_kv = g.state(
+            "st_kv",
+            StateKind::Paged {
+                bytes_per_token: 64,
+                tokens_per_page: 2,
+            },
+            false,
+            Some(StateShardDecl::ByHeads {
+                group: tp,
+                segments: 2,
+            }),
+        );
+        let m0 = g.module("main_mod", sha, "main.cubin", ModuleKind::Cubin, "sm_120");
 
-[ops.init_w]
-params = [{{ name = "dst", kind = "buffer", dtype = "f32", access = "out" }}]
-[[ops.init_w.launches]]
-module = "main_mod"
-entry = "k_init"
-grid = [1, 1, 1]
-block = [64, 1, 1]
-args = ["param:dst"]
-
-[ops.derive_w]
-params = [
-  {{ name = "src", kind = "buffer", dtype = "f32", access = "in" }},
-  {{ name = "dst", kind = "buffer", dtype = "f32", access = "out" }},
-]
-[[ops.derive_w.launches]]
-module = "main_mod"
-entry = "k_derive"
-grid = [1, 1, 1]
-block = [64, 1, 1]
-args = ["param:src", "param:dst"]
-
-[ops.branch_op]
-params = [
-  {{ name = "x", kind = "buffer", dtype = "f32", access = "in" }},
-  {{ name = "w", kind = "buffer", dtype = "f32", access = "in" }},
-  {{ name = "st", kind = "state", access = "inout" }},
-  {{ name = "y", kind = "buffer", dtype = "f32", access = "out" }},
-  {{ name = "scale_bits", kind = "scalar", dtype = "u32" }},
-]
-[[ops.branch_op.launches]]
-module = "main_mod"
-entry = "k_branch"
-grid = ["var:n", 1, 1]
-block = [64, 1, 1]
-args = ["param:x", "param:w", "param:st", "param:y", "param:scale_bits"]
-
-[ops.merge_op]
-params = [
-  {{ name = "a", kind = "buffer", dtype = "f32", access = "in" }},
-  {{ name = "b", kind = "buffer", dtype = "f32", access = "in" }},
-  {{ name = "out", kind = "buffer", dtype = "f32", access = "out" }},
-]
-[[ops.merge_op.launches]]
-module = "main_mod"
-entry = "k_merge"
-grid = ["var:n", 1, 1]
-block = [64, 1, 1]
-args = ["param:a", "param:b", "param:out"]
-"#
-            ),
-            "builder_test.toml",
-        )
-        .unwrap()
-        .materialize(&ManifestBindings::new())
-        .unwrap();
-
-        let verified = StepBuilder::new()
-            .var("n", 32)
-            .var("s", 4)
-            .topology_group("tp", 2)
-            .input_buf(
-                "in_a",
-                InputRole::Custom("x".to_owned()),
-                DType::F32,
-                ScalarExpr::var("n") * 16,
-            )
-            .source_buf("src_w", DType::F32, 64, WeightBind::tensor("raw.w"))
-            .weight_derived("derived_w", DType::F32, 64)
-            .weight_derived("once_w", DType::F32, 64)
-            .weight_bound(
-                "sharded_w",
-                DType::F32,
+        let init_w = g.op("init_w", |op| {
+            let dst = op.buf("dst", DType::F32, Access::Out);
+            op.kernel_1d(m0, "k_init", 1u64, 64, vec![KernelArg::param(dst)]);
+        });
+        let derive_w = g.op("derive_w", |op| {
+            let src = op.buf("src", DType::F32, Access::In);
+            let dst = op.buf("dst", DType::F32, Access::Out);
+            op.kernel_1d(
+                m0,
+                "k_derive",
+                1u64,
                 64,
-                WeightBind::tensor_sharded("layer.w", "tp", ShardAxis::Col),
-            )
-            .workspace("ws_a", DType::F32, ScalarExpr::var("n") * 16)
-            .workspace("ws_b", DType::F32, ScalarExpr::var("n") * 16)
-            .output_buf(
-                "out_y",
-                OutputRole::Logits,
+                vec![KernelArg::param(src), KernelArg::param(dst)],
+            );
+        });
+        let branch_op = g.op("branch_op", |op| {
+            let x = op.buf("x", DType::F32, Access::In);
+            let w = op.buf("w", DType::F32, Access::In);
+            let st = op.state("st", Access::InOut);
+            let y = op.buf("y", DType::F32, Access::Out);
+            let count = op.dim("count");
+            let scale = op.scalar_const("scale", DType::F32);
+            let tmp = op.local(
+                "tmp",
                 DType::F32,
-                ScalarExpr::var("n") * 16,
-            )
-            .states([
-                (
-                    "st_a",
-                    StateDecl {
-                        kind: StateKind::Fixed { bytes: 256 },
-                        export: false,
-                        shard: None,
-                    },
-                ),
-                (
-                    "st_b",
-                    StateDecl {
-                        kind: StateKind::Fixed { bytes: 256 },
-                        export: false,
-                        shard: None,
-                    },
-                ),
-            ])
-            .load_manifest(manifest)
-            .once_program("init_once", |p| {
-                assert!(p.is_empty());
-                p.call("init_w", |c| c.buf("dst", "once_w"));
-                assert_eq!(p.len(), 1);
-            })
-            .derive_program("derive_init", |p| {
-                p.call("derive_w", |c| {
-                    c.bufs([("src", "src_w"), ("dst", "derived_w")])
-                });
-            })
-            .step_program(
-                "forward",
-                true,
-                Some(BatchRole::tokens_and_seqs("n", "s")),
-                |p| {
-                    let c0 = p.call("branch_op", |c| {
-                        c.bufs([("x", "in_a"), ("w", "once_w"), ("y", "ws_a")])
-                            .state("st", "st_a")
-                            .scalar_f32("scale_bits", 1.0)
-                            .lane(0)
-                    });
-                    let c1 = p.call("branch_op", |c| {
-                        c.buf("x", "in_a")
-                            .buf_at("w", "derived_w", ScalarExpr::constant(0))
-                            .state_at("st", "st_b", ScalarExpr::constant(128))
-                            .buf("y", "ws_b")
-                            .scalar_const("scale_bits", 0x3f80_0000)
-                            .lane(1)
-                    });
-                    let c2 = p.call("merge_op", |c| {
-                        c.bufs([("a", "ws_a"), ("b", "ws_b"), ("out", "out_y")])
-                            .lane(0)
-                            .after([c0, c1])
-                    });
-                    assert_eq!((c0, c1, c2), (0, 1, 2));
-                },
-            )
-            .verify()
-            .expect("multi-lane builder StepGraph must verify");
-
-        let g = verified.graph();
-        assert_eq!(g.programs["forward"].calls[2].after, vec![0, 1]);
-        assert_eq!(
-            g.buffers["sharded_w"].kind,
-            BufferKind::Weight {
-                bind: Some(WeightBind::Tensor {
-                    source_name: "layer.w".to_owned(),
-                    shard: Some(WeightShard {
-                        group: "tp".to_owned(),
-                        axis: ShardAxis::Col,
-                    }),
-                }),
-            }
-        );
-        assert_eq!(
-            WeightBind::concat(0, vec![WeightBind::tensor("a"), WeightBind::tensor("b")]),
-            WeightBind::Concat {
-                axis: 0,
-                sources: vec![
-                    WeightBind::Tensor {
-                        source_name: "a".to_owned(),
-                        shard: None,
-                    },
-                    WeightBind::Tensor {
-                        source_name: "b".to_owned(),
-                        shard: None,
-                    },
+                [DimExpr::param(count), DimExpr::Const(4)],
+            );
+            op.kernel_1d(
+                m0,
+                "k_branch",
+                count,
+                64,
+                vec![
+                    KernelArg::param(x),
+                    KernelArg::param(w),
+                    KernelArg::param(st),
+                    KernelArg::local(tmp),
+                    KernelArg::param(y),
+                    KernelArg::dim_u32(count),
+                    KernelArg::ParamConst(scale),
                 ],
-            }
-        );
-        assert_eq!(
-            (ScalarExpr::var("n") * 4 + 8).ceil_div(16),
-            ScalarExpr::ceil_div(
-                ScalarExpr::add_const(ScalarExpr::mul_const(ScalarExpr::var("n"), 4), 8),
-                16
-            )
-        );
+            );
+        });
+        let merge_op = g.op("merge_op", |op| {
+            let a = op.buf("a", DType::F32, Access::In);
+            let b = op.buf("b", DType::F32, Access::In);
+            let carry = op.buf("carry", DType::F32, Access::InOut);
+            let out = op.buf("out", DType::F32, Access::Out);
+            let count = op.dim("count");
+            op.kernel_1d(
+                m0,
+                "k_merge",
+                count,
+                64,
+                vec![
+                    KernelArg::param(a),
+                    KernelArg::param(b),
+                    KernelArg::param(carry),
+                    KernelArg::param(out),
+                ],
+            );
+        });
+
+        g.init_program("init", |p| {
+            p.call(init_w, |c| {
+                c.buf(once_w);
+            });
+            p.call(derive_w, |c| {
+                c.buf(src_w).buf(derived_w);
+            });
+        });
+
+        g.step_program("forward", true, |p| {
+            let c0 = p.call(branch_op, |c| {
+                c.buf(in_a)
+                    .buf(once_w)
+                    .state(st_kv)
+                    .buf(ws_a)
+                    .dim(n)
+                    .const_f32(1.0)
+                    .lane(0);
+            });
+            let c1 = p.call(branch_op, |c| {
+                c.buf(in_a)
+                    .buf(derived_w)
+                    .state(st_kv)
+                    .buf(ws_b)
+                    .dim(n)
+                    .const_f32(2.0)
+                    .lane(1)
+                    .after([c0]);
+            });
+            p.call(merge_op, |c| {
+                c.buf(ws_a)
+                    .buf(ws_b)
+                    .buf(carry_buf)
+                    .buf(out_y)
+                    .dim(n)
+                    .lane(0)
+                    .after([c0, c1]);
+            });
+        });
+
+        let verified = g.verify().expect("typed-ID StepGraph must verify");
+        let plan = plan_workspace_reuse(&verified);
+        // ws_a and ws_b interfere across c0/c1->c2, while the two serial call-locals can share!
+        assert_eq!(plan.slots.len(), 2);
+        assert_eq!(plan.local_slots.len(), 2);
+        assert!(plan.saved_bytes() > 0);
     }
 }

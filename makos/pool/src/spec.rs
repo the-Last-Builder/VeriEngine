@@ -243,17 +243,13 @@ pub enum StateSpec {
     },
     /// Fixed-size per-sequence state slot (for example, recurrent or convolutional state).
     PerSeq { name: String, bytes_per_seq: u64 },
-    /// Model-global fixed-size persistent state.
-    Fixed { name: String, bytes: u64 },
 }
 
 impl StateSpec {
     /// Returns the declared state identifier.
     pub fn name(&self) -> &str {
         match self {
-            StateSpec::Paged { name, .. }
-            | StateSpec::PerSeq { name, .. }
-            | StateSpec::Fixed { name, .. } => name,
+            StateSpec::Paged { name, .. } | StateSpec::PerSeq { name, .. } => name,
         }
     }
 
@@ -303,14 +299,6 @@ impl StateSpec {
                     });
                 }
             }
-            StateSpec::Fixed { name, bytes } => {
-                if *bytes == 0 {
-                    return Err(PoolError::InvalidSpec {
-                        name: name.clone(),
-                        detail: "bytes must be >= 1, got 0".to_owned(),
-                    });
-                }
-            }
         }
         Ok(())
     }
@@ -326,12 +314,11 @@ impl StateSpec {
             } => Ok(Some(
                 bytes_per_token.saturating_mul(u64::from(*tokens_per_page)),
             )),
-            StateSpec::PerSeq { .. } | StateSpec::Fixed { .. } => Ok(None),
+            StateSpec::PerSeq { .. } => Ok(None),
         }
     }
 
-    /// Returns the unit payload byte size (one page for `Paged`, one slot for `PerSeq`,
-    /// or the full blob size for `Fixed`).
+    /// Returns the unit payload byte size (one page for `Paged`, or one slot for `PerSeq`).
     pub fn unit_bytes(&self) -> Result<u64, PoolError> {
         self.validate()?;
         match self {
@@ -341,7 +328,6 @@ impl StateSpec {
                 ..
             } => Ok(bytes_per_token.saturating_mul(u64::from(*tokens_per_page))),
             StateSpec::PerSeq { bytes_per_seq, .. } => Ok(*bytes_per_seq),
-            StateSpec::Fixed { bytes, .. } => Ok(*bytes),
         }
     }
 }
@@ -463,9 +449,9 @@ mod tests {
 
     #[test]
     fn state_spec_validation_rejects_zero_and_overflow() {
-        let bad_empty = StateSpec::Fixed {
+        let bad_empty = StateSpec::PerSeq {
             name: String::new(),
-            bytes: 64,
+            bytes_per_seq: 64,
         };
         assert!(bad_empty.validate().is_err());
 

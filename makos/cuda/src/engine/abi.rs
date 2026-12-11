@@ -1,24 +1,20 @@
-//! Load-time `cuFuncGetParamInfo` ABI verification, launch argument compilation,
+//! Load-time `cuFuncGetParamInfo` ABI verification, typed `KernelArg` / `Gemm` compilation,
 //! and static `CUtensorMap` encoding.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{CString, c_uint, c_void};
 
 use makos_step::{
-    CallArg, LaunchArg, LaunchDecl, OpDecl, OpParam, PackStruct, ParamKind, ScalarExpr, StepGraph,
-    TensorMapBase, TensorMapDecl,
+    BufId, CallArg, CallId, CallLocalKey, DimExpr, KernelArg, OpDecl, OpResource, PackStruct,
+    ParamKind, ProgramId, ResourceSlice, StepGraph, TensorMapDecl,
 };
 
 use super::compiled::{
     BasePtrSource, CompiledArg, CompiledGemmArg, CompiledPackField, CompiledScalarExpr,
-    LoadedModule,
 };
 use crate::error::CudaError;
-use crate::resident::ResidentResources;
+use crate::state_pool::StatePools;
 use crate::sys::{
-    CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE, CU_TENSOR_MAP_INTERLEAVE_NONE,
-    CU_TENSOR_MAP_L2_PROMOTION_NONE, CUDA_ERROR_INVALID_VALUE, CUDA_ERROR_NOT_FOUND, CUfunction,
-    CUtensorMap, CudaContext, dtype_to_tma_data_type, swizzle_to_tma,
+    CUtensorMap, CudaContext, CudaFunction, CudaModule, TiledTensorMapSpec, encode_tiled_tensor_map,
 };
 
 pub(super) struct ExpectedParamSpec {
@@ -27,55 +23,24 @@ pub(super) struct ExpectedParamSpec {
 }
 
 pub(super) fn expected_kernel_param_layout(
-    op_name: &str,
+    op: &OpDecl,
     launch_idx: usize,
-    launch: &LaunchDecl,
-    param_map: &BTreeMap<&str, &OpParam>,
+    args: &[KernelArg],
 ) -> Result<Vec<ExpectedParamSpec>, CudaError> {
-    let mut specs = Vec::with_capacity(launch.args.len());
-    for (arg_idx, arg) in launch.args.iter().enumerate() {
+    let mut specs = Vec::with_capacity(args.len());
+    for (arg_idx, arg) in args.iter().enumerate() {
         let spec = match arg {
-            LaunchArg::Param { name, .. } => {
-                let param = param_map.get(name.as_str()).ok_or_else(|| {
-                    CudaError::verify(
-                        format!("ops.{op_name}.launches[{launch_idx}].args[{arg_idx}]"),
-                        "declared op param",
-                        name,
-                        "unknown op param",
-                    )
-                })?;
-                match param.kind {
-                    ParamKind::Buffer { .. } | ParamKind::State => ExpectedParamSpec {
-                        size_bytes: 8,
-                        require_align: 8,
-                    },
-                    ParamKind::Scalar { dtype } => {
-                        let w = dtype.scalar_bytes().ok_or_else(|| {
-                            CudaError::verify(
-                                format!("ops.{op_name}.params.{name}"),
-                                "byte-addressable scalar dtype",
-                                format!("{dtype:?}"),
-                                "invalid scalar width",
-                            )
-                        })? as usize;
-                        ExpectedParamSpec {
-                            size_bytes: w,
-                            require_align: w,
-                        }
-                    }
-                }
-            }
-            LaunchArg::Scratch { .. } => ExpectedParamSpec {
+            KernelArg::Slice(_) => ExpectedParamSpec {
                 size_bytes: 8,
                 require_align: 8,
             },
-            LaunchArg::Scalar { dtype, .. } => {
+            KernelArg::Dim { dtype, .. } => {
                 let w = dtype.scalar_bytes().ok_or_else(|| {
                     CudaError::verify(
-                        format!("ops.{op_name}.launches[{launch_idx}].args[{arg_idx}]"),
-                        "byte-addressable scalar dtype",
+                        format!("ops.{}.launches[{launch_idx}].args[{arg_idx}]", op.name),
+                        "byte-addressable integer scalar dtype",
                         format!("{dtype:?}"),
-                        "invalid scalar width",
+                        "invalid scalar dim width",
                     )
                 })? as usize;
                 ExpectedParamSpec {
@@ -83,11 +48,41 @@ pub(super) fn expected_kernel_param_layout(
                     require_align: w,
                 }
             }
-            LaunchArg::Pack(pack) => ExpectedParamSpec {
+            KernelArg::Const(val) => {
+                let w = val.byte_width();
+                ExpectedParamSpec {
+                    size_bytes: w,
+                    require_align: w,
+                }
+            }
+            KernelArg::ParamConst(p_idx) => {
+                let p = op.params.get(p_idx.index()).ok_or_else(|| {
+                    CudaError::verify(
+                        format!("ops.{}.launches[{launch_idx}].args[{arg_idx}]", op.name),
+                        "declared Const param",
+                        p_idx.to_string(),
+                        "unknown op Const param",
+                    )
+                })?;
+                let ParamKind::Const { dtype } = p.kind else {
+                    return Err(CudaError::verify(
+                        format!("ops.{}.params.{}", op.name, p.name),
+                        "ParamKind::Const",
+                        format!("{:?}", p.kind),
+                        "ParamConst must reference ParamKind::Const",
+                    ));
+                };
+                let w = dtype.scalar_bytes().unwrap_or(4) as usize;
+                ExpectedParamSpec {
+                    size_bytes: w,
+                    require_align: w,
+                }
+            }
+            KernelArg::Pack(pack) => ExpectedParamSpec {
                 size_bytes: pack.total_bytes as usize,
-                require_align: required_pack_align(op_name, launch_idx, arg_idx, pack, param_map)?,
+                require_align: required_pack_align(op, launch_idx, arg_idx, pack)?,
             },
-            LaunchArg::TensorMap(_) => ExpectedParamSpec {
+            KernelArg::TensorMap(_) => ExpectedParamSpec {
                 size_bytes: 128,
                 require_align: 64,
             },
@@ -97,44 +92,7 @@ pub(super) fn expected_kernel_param_layout(
     Ok(specs)
 }
 
-pub(super) fn query_func_param_info(
-    ctx: &CudaContext,
-    func: CUfunction,
-    subject: &str,
-) -> Result<Vec<(usize, usize)>, CudaError> {
-    let driver = ctx.driver();
-    let mut params = Vec::new();
-    let mut idx = 0usize;
-    loop {
-        let mut offset: usize = 0;
-        let mut size: usize = 0;
-        // SAFETY: `func` is a valid resolved `CUfunction` and `offset`/`size` are valid stack out-ptrs.
-        let rc = unsafe { (driver.cuFuncGetParamInfo)(func, idx, &mut offset, &mut size) };
-        if rc == CUDA_ERROR_INVALID_VALUE {
-            break;
-        }
-        driver.check(rc, &format!("cuFuncGetParamInfo({subject}, param[{idx}])"))?;
-        params.push((offset, size));
-        idx += 1;
-        if idx > 1024 {
-            return Err(CudaError::kernel_artifact(
-                subject,
-                "<= 1024 kernel parameters",
-                "> 1024",
-                "cuFuncGetParamInfo exceeded sanity limit",
-            ));
-        }
-    }
-    Ok(params)
-}
-
 /// Known constant-bank-0 base offset (`EIATTR_PARAM_CBANK`) for kernel parameters on NVIDIA SMs.
-///
-/// `cuFuncGetParamInfo` reports each parameter's offset relative to this cbank base, while
-/// `ptxas` aligns over-aligned parameters (such as 128-byte-aligned `CUtensorMap`) against the
-/// absolute cbank address `cbank_base + param_offset`. For example, on Hopper (`sm_90`),
-/// `cbank_base == 0x210`, so a leading `CUtensorMap` resides at `param_offset == 0x70`
-/// (`0x210 + 0x70 == 0x280`, 128-byte aligned).
 pub(super) fn known_param_cbank_base(dev_major: u32) -> Option<usize> {
     match dev_major {
         7 | 8 => Some(0x160),
@@ -185,9 +143,6 @@ pub(super) fn check_param_abi_match(
                     }
                 }
                 None => {
-                    // Parameter cbank bases on every NVIDIA SM are at least 16-byte aligned;
-                    // for unknown future SM generations, verify alignment up to 16 bytes so
-                    // over-aligned descriptors never trigger false-positive rejections.
                     let guaranteed_align = exp.require_align.min(16);
                     if !act_off.is_multiple_of(guaranteed_align) {
                         return Err(CudaError::kernel_artifact(
@@ -204,44 +159,26 @@ pub(super) fn check_param_abi_match(
     Ok(())
 }
 
-/// Resolves `entry` across all loaded sub-modules of `loaded_mod` (supporting multi-TU `.nv_fatbin`
-/// libraries and disambiguating identically named specialized kernels by exact parameter layout).
+/// Resolves `entry` across all loaded sub-modules of `loaded_mod`, disambiguating multi-TU
+/// `.nv_fatbin` libraries by exact parameter layout.
 pub(super) fn resolve_and_verify_kernel_abi(
     ctx: &CudaContext,
     module_name: &str,
     entry: &str,
-    loaded_mod: &LoadedModule,
+    loaded_mod: &CudaModule,
     expected: &[ExpectedParamSpec],
-) -> Result<(CUfunction, usize), CudaError> {
+) -> Result<(CudaFunction, usize), CudaError> {
     let subject = format!("modules.{module_name}::{entry}");
-    let c_entry = CString::new(entry).map_err(|_| {
-        CudaError::kernel_artifact(
-            &subject,
-            "valid NUL-free C kernel symbol",
-            entry,
-            "kernel entry symbol contains interior NUL byte",
-        )
-    })?;
-
     let mut last_abi_err: Option<CudaError> = None;
     let mut found_any = false;
 
-    for (img_idx, &cu_mod) in loaded_mod.handles.iter().enumerate() {
-        let mut func: CUfunction = std::ptr::null_mut();
-        let rc = {
-            let _lifecycle = ctx.lock_context_lifecycle();
-            ctx.bind_current()?;
-            // SAFETY: `cu_mod` is a valid loaded `CUmodule` and `c_entry` is a valid C string.
-            unsafe { (ctx.driver().cuModuleGetFunction)(&mut func, cu_mod, c_entry.as_ptr()) }
-        };
-        if rc == CUDA_ERROR_NOT_FOUND {
+    for img_idx in 0..loaded_mod.sub_module_count() {
+        let Some(func) = loaded_mod.get_function_in(img_idx, entry, &subject)? else {
             continue;
-        }
-        ctx.driver()
-            .check(rc, &format!("cuModuleGetFunction({subject})"))?;
+        };
         found_any = true;
 
-        let actual = query_func_param_info(ctx, func, &subject)?;
+        let actual = func.param_info(ctx, &subject)?;
         let (dev_major, _) = ctx.compute_capability();
         match check_param_abi_match(&subject, expected, &actual, dev_major) {
             Ok(()) => return Ok((func, img_idx)),
@@ -262,17 +199,39 @@ pub(super) fn resolve_and_verify_kernel_abi(
             "kernel entry symbol not found in loaded module",
         ));
     }
-    unreachable!()
+    Err(CudaError::kernel_artifact(
+        subject,
+        format!("ABI-verified kernel `{entry}` in module `{module_name}`"),
+        "unresolved",
+        "kernel symbol resolution completed without a verified entry",
+    ))
 }
 
 pub(super) fn compile_expr_track(
-    expr: &ScalarExpr,
-    var_index_map: &BTreeMap<String, usize>,
+    expr: &DimExpr,
+    num_vars: usize,
     used_vars: &mut BTreeSet<usize>,
 ) -> Result<CompiledScalarExpr, CudaError> {
-    let compiled = CompiledScalarExpr::compile(expr, var_index_map)?;
+    let compiled = CompiledScalarExpr::compile(expr, num_vars)?;
     collect_compiled_expr_vars(&compiled, used_vars);
     Ok(compiled)
+}
+
+pub(super) fn substitute_and_compile(
+    expr: &DimExpr,
+    dim_bindings: &[Option<&DimExpr>],
+    num_vars: usize,
+    used_vars: &mut BTreeSet<usize>,
+) -> Result<CompiledScalarExpr, CudaError> {
+    let substituted = expr.substitute_params(dim_bindings).map_err(|err| {
+        CudaError::verify(
+            "dim_expr.substitute",
+            "valid op Dim param substitution",
+            err.to_string(),
+            "failed to substitute op Dim param at call site",
+        )
+    })?;
+    compile_expr_track(&substituted, num_vars, used_vars)
 }
 
 pub(super) fn collect_compiled_expr_vars(expr: &CompiledScalarExpr, out: &mut BTreeSet<usize>) {
@@ -281,101 +240,58 @@ pub(super) fn collect_compiled_expr_vars(expr: &CompiledScalarExpr, out: &mut BT
         CompiledScalarExpr::Var(idx) => {
             out.insert(*idx);
         }
-        CompiledScalarExpr::CeilDiv(inner, _)
-        | CompiledScalarExpr::Mul(inner, _)
-        | CompiledScalarExpr::Add(inner, _)
-        | CompiledScalarExpr::Clamp { expr: inner, .. } => collect_compiled_expr_vars(inner, out),
+        CompiledScalarExpr::Add(a, b) | CompiledScalarExpr::Mul(a, b) => {
+            collect_compiled_expr_vars(a, out);
+            collect_compiled_expr_vars(b, out);
+        }
+        CompiledScalarExpr::CeilDiv(inner, _) | CompiledScalarExpr::Clamp { expr: inner, .. } => {
+            collect_compiled_expr_vars(inner, out);
+        }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn compile_launch_arg(
-    ctx: &CudaContext,
-    op_name: &str,
-    param_map: &BTreeMap<&str, &OpParam>,
-    call_args: &BTreeMap<String, CallArg>,
-    arg: &LaunchArg,
-    buffer_base_ptrs: &BTreeMap<String, BasePtrSource>,
-    resident: &ResidentResources,
-    scratch_ptrs: &BTreeMap<(String, String), u64>,
-    var_index_map: &BTreeMap<String, usize>,
+pub(super) struct CallCompileEnv<'a> {
+    pub(super) ctx: &'a CudaContext,
+    pub(super) graph: &'a StepGraph,
+    pub(super) pid: ProgramId,
+    pub(super) call_id: CallId,
+    pub(super) op: &'a OpDecl,
+    pub(super) call_args: &'a [CallArg],
+    pub(super) dim_bindings: &'a [Option<&'a DimExpr>],
+    pub(super) buffer_base_ptrs: &'a BTreeMap<BufId, BasePtrSource>,
+    pub(super) local_ptrs: &'a BTreeMap<CallLocalKey, u64>,
+    pub(super) state_pools: &'a StatePools,
+}
+
+pub(super) fn compile_kernel_arg(
+    env: &CallCompileEnv<'_>,
+    arg: &KernelArg,
     used_vars: &mut BTreeSet<usize>,
 ) -> Result<CompiledArg, CudaError> {
+    let num_vars = env.graph.vars.len();
     match arg {
-        LaunchArg::Param { name, byte_offset } => {
-            let param = param_map[name.as_str()];
-            let call_arg = &call_args[name];
-            match (&param.kind, call_arg) {
-                (
-                    ParamKind::Buffer { .. },
-                    CallArg::Buffer {
-                        name: buf_name,
-                        byte_offset: call_off,
-                    },
-                ) => Ok(CompiledArg::Pointer {
-                    base: buffer_base_ptrs[buf_name].clone(),
-                    call_offset: compile_expr_track(call_off, var_index_map, used_vars)?,
-                    launch_offset: compile_expr_track(byte_offset, var_index_map, used_vars)?,
-                }),
-                (
-                    ParamKind::State,
-                    CallArg::State {
-                        name: state_name,
-                        byte_offset: call_off,
-                    },
-                ) => {
-                    let base_ptr = resident.state_base_ptr(state_name)?;
-                    Ok(CompiledArg::Pointer {
-                        base: BasePtrSource::Fixed(base_ptr),
-                        call_offset: compile_expr_track(call_off, var_index_map, used_vars)?,
-                        launch_offset: compile_expr_track(byte_offset, var_index_map, used_vars)?,
-                    })
-                }
-                (ParamKind::Scalar { dtype }, CallArg::Scalar(expr)) => {
-                    let width_bytes = dtype.scalar_bytes().unwrap_or(8) as usize;
-                    Ok(CompiledArg::Scalar {
-                        expr: compile_expr_track(expr, var_index_map, used_vars)?,
-                        width_bytes,
-                    })
-                }
-                _ => Err(CudaError::verify(
-                    format!("ops.{op_name}.param.{name}"),
-                    "matching call argument kind",
-                    format!("{call_arg:?}"),
-                    "unexpected call argument kind during profile compilation",
-                )),
-            }
-        }
-        LaunchArg::Scratch { name, byte_offset } => {
-            let ptr = scratch_ptrs[&(op_name.to_owned(), name.clone())];
-            Ok(CompiledArg::Pointer {
-                base: BasePtrSource::Fixed(ptr),
-                call_offset: CompiledScalarExpr::Const(0),
-                launch_offset: compile_expr_track(byte_offset, var_index_map, used_vars)?,
-            })
-        }
-        LaunchArg::Scalar { expr, dtype } => {
+        KernelArg::Slice(slice) => compile_resource_slice(env, slice, used_vars),
+        KernelArg::Dim { expr, dtype } => {
             let width_bytes = dtype.scalar_bytes().unwrap_or(8) as usize;
             Ok(CompiledArg::Scalar {
-                expr: compile_expr_track(expr, var_index_map, used_vars)?,
+                expr: substitute_and_compile(expr, env.dim_bindings, num_vars, used_vars)?,
                 width_bytes,
             })
         }
-        LaunchArg::Pack(pack) => {
+        KernelArg::Const(val) => Ok(CompiledArg::Const(*val)),
+        KernelArg::ParamConst(p_idx) => match env.call_args.get(p_idx.index()) {
+            Some(CallArg::Const(val)) => Ok(CompiledArg::Const(*val)),
+            other => Err(CudaError::verify(
+                format!("ops.{}.param[{p_idx}]", env.op.name),
+                "CallArg::Const",
+                format!("{other:?}"),
+                "unexpected call argument kind for ParamConst",
+            )),
+        },
+        KernelArg::Pack(pack) => {
             let mut fields = Vec::with_capacity(pack.fields.len());
             for f in &pack.fields {
-                let compiled_val = compile_launch_arg(
-                    ctx,
-                    op_name,
-                    param_map,
-                    call_args,
-                    &f.value,
-                    buffer_base_ptrs,
-                    resident,
-                    scratch_ptrs,
-                    var_index_map,
-                    used_vars,
-                )?;
+                let compiled_val = compile_kernel_arg(env, &f.value, used_vars)?;
                 fields.push(CompiledPackField {
                     byte_offset: f.byte_offset as usize,
                     width_bytes: f.width_bytes as usize,
@@ -387,105 +303,198 @@ pub(super) fn compile_launch_arg(
                 fields,
             })
         }
-        LaunchArg::TensorMap(tm) => {
-            let encoded = encode_tensormap_at_load(
-                ctx,
-                op_name,
-                tm,
-                call_args,
-                buffer_base_ptrs,
-                resident,
-                scratch_ptrs,
-            )?;
+        KernelArg::TensorMap(tm) => {
+            let encoded = encode_tensormap_at_load(env, tm)?;
             Ok(CompiledArg::TensorMap(Box::new(encoded)))
         }
     }
 }
 
-pub(super) fn encode_tensormap_at_load(
-    ctx: &CudaContext,
-    op_name: &str,
+fn compile_resource_slice(
+    env: &CallCompileEnv<'_>,
+    slice: &ResourceSlice,
+    used_vars: &mut BTreeSet<usize>,
+) -> Result<CompiledArg, CudaError> {
+    let num_vars = env.graph.vars.len();
+    let launch_offset =
+        substitute_and_compile(&slice.byte_offset, env.dim_bindings, num_vars, used_vars)?;
+    match slice.resource {
+        OpResource::Param(p_idx) => match env.call_args.get(p_idx.index()) {
+            Some(CallArg::Buffer {
+                buf,
+                byte_offset: call_off,
+            }) => Ok(CompiledArg::Pointer {
+                base: env.buffer_base_ptrs[buf].clone(),
+                call_offset: compile_expr_track(call_off, num_vars, used_vars)?,
+                launch_offset,
+            }),
+            Some(CallArg::State {
+                state,
+                byte_offset: call_off,
+            }) => {
+                let state_name = &env.graph.states[state.index()].name;
+                let base_ptr = env.state_pools.state_base_ptr(state_name)?;
+                Ok(CompiledArg::Pointer {
+                    base: BasePtrSource::Fixed(base_ptr),
+                    call_offset: compile_expr_track(call_off, num_vars, used_vars)?,
+                    launch_offset,
+                })
+            }
+            other => Err(CudaError::verify(
+                format!("ops.{}.param[{p_idx}]", env.op.name),
+                "Buffer or State call argument",
+                format!("{other:?}"),
+                "unexpected call argument kind for ResourceSlice",
+            )),
+        },
+        OpResource::Local(local) => {
+            let key = CallLocalKey {
+                program: env.pid,
+                call: env.call_id,
+                local,
+            };
+            let ptr = env.local_ptrs.get(&key).copied().ok_or_else(|| {
+                CudaError::verify(
+                    format!("ops.{}.local[{local}]", env.op.name),
+                    "allocated workspace arena slot for op-local temporary",
+                    "missing",
+                    "op-local temporary missing from compiled workspace arena",
+                )
+            })?;
+            Ok(CompiledArg::Pointer {
+                base: BasePtrSource::Fixed(ptr),
+                call_offset: CompiledScalarExpr::Const(0),
+                launch_offset,
+            })
+        }
+    }
+}
+
+pub(super) fn compile_gemm_slice(
+    env: &CallCompileEnv<'_>,
+    slice: &ResourceSlice,
+    used_vars: &mut BTreeSet<usize>,
+) -> Result<CompiledGemmArg, CudaError> {
+    let num_vars = env.graph.vars.len();
+    let launch_offset =
+        substitute_and_compile(&slice.byte_offset, env.dim_bindings, num_vars, used_vars)?;
+    match slice.resource {
+        OpResource::Param(p_idx) => match env.call_args.get(p_idx.index()) {
+            Some(CallArg::Buffer {
+                buf,
+                byte_offset: call_off,
+            }) => Ok(CompiledGemmArg {
+                base: env.buffer_base_ptrs[buf].clone(),
+                call_offset: compile_expr_track(call_off, num_vars, used_vars)?,
+                launch_offset,
+                dtype: env.graph.buffers[buf.index()].dtype,
+            }),
+            other => Err(CudaError::verify(
+                format!("ops.{}.gemm.param[{p_idx}]", env.op.name),
+                "Buffer call argument",
+                format!("{other:?}"),
+                "GEMM matrix argument must bind a Buffer",
+            )),
+        },
+        OpResource::Local(local) => {
+            let key = CallLocalKey {
+                program: env.pid,
+                call: env.call_id,
+                local,
+            };
+            let ptr = env.local_ptrs.get(&key).copied().ok_or_else(|| {
+                CudaError::verify(
+                    format!("ops.{}.gemm.local[{local}]", env.op.name),
+                    "allocated workspace arena slot",
+                    "missing",
+                    "op-local GEMM buffer missing from workspace arena",
+                )
+            })?;
+            Ok(CompiledGemmArg {
+                base: BasePtrSource::Fixed(ptr),
+                call_offset: CompiledScalarExpr::Const(0),
+                launch_offset,
+                dtype: env.op.locals[local.index()].dtype,
+            })
+        }
+    }
+}
+
+fn encode_tensormap_at_load(
+    env: &CallCompileEnv<'_>,
     tm: &TensorMapDecl,
-    call_args: &BTreeMap<String, CallArg>,
-    buffer_base_ptrs: &BTreeMap<String, BasePtrSource>,
-    resident: &ResidentResources,
-    scratch_ptrs: &BTreeMap<(String, String), u64>,
 ) -> Result<CUtensorMap, CudaError> {
-    let (dev_major, _) = ctx.compute_capability();
+    let (dev_major, _) = env.ctx.compute_capability();
     if dev_major < 9 {
         return Err(CudaError::cuda_driver(
-            format!("ops.{op_name}.tensormap"),
+            format!("ops.{}.tensormap", env.op.name),
             "GPU compute capability >= sm_90",
-            ctx.sm_tag(),
+            env.ctx.sm_tag(),
             "TMA tensor map descriptors require sm_90 or newer",
         ));
     }
-    let Some(encode_fn) = ctx.driver().cuTensorMapEncodeTiled else {
-        return Err(CudaError::cuda_driver(
-            format!("ops.{op_name}.tensormap"),
-            "CUDA driver exporting cuTensorMapEncodeTiled",
-            "unavailable",
-            "driver does not export cuTensorMapEncodeTiled",
-        ));
-    };
 
-    let global_addr = match &tm.base {
-        TensorMapBase::Param(pname) => match &call_args[pname] {
-            CallArg::Buffer { name, byte_offset } => {
-                let BasePtrSource::Fixed(base) = buffer_base_ptrs[name] else {
+    let global_addr = match tm.base {
+        OpResource::Param(p_idx) => match env.call_args.get(p_idx.index()) {
+            Some(CallArg::Buffer { buf, byte_offset }) => {
+                let BasePtrSource::Fixed(base) = env.buffer_base_ptrs[buf] else {
                     return Err(CudaError::verify(
-                        format!("ops.{op_name}.tensormap({pname})"),
+                        format!("ops.{}.tensormap({p_idx})", env.op.name),
                         "fixed-address buffer for load-time TMA encoding",
-                        format!("temporary Derive Source `{name}`"),
-                        "TMA TensorMap cannot target temporary Derive Source buffers",
+                        format!(
+                            "temporary Staging `{}`",
+                            env.graph.buffers[buf.index()].name
+                        ),
+                        "TMA TensorMap cannot target temporary Staging buffers",
                     ));
                 };
                 if !byte_offset.is_const() {
                     return Err(CudaError::verify(
-                        format!("ops.{op_name}.tensormap({pname}).byte_offset"),
+                        format!("ops.{}.tensormap({p_idx}).byte_offset", env.op.name),
                         "constant byte_offset for load-time TMA encoding",
                         format!("{byte_offset:?}"),
                         "load-time TMA TensorMap encoding requires a constant buffer byte_offset",
                     ));
                 }
-                let off = byte_offset.eval(&BTreeMap::new()).map_err(|err| {
+                let off = byte_offset.eval_vars(&[]).map_err(|err| {
                     CudaError::verify(
-                        format!("ops.{op_name}.tensormap({pname}).byte_offset"),
+                        format!("ops.{}.tensormap({p_idx}).byte_offset", env.op.name),
                         "evaluatable constant byte_offset",
-                        err.clone(),
-                        err,
+                        err.to_string(),
+                        err.to_string(),
                     )
                 })?;
                 base.checked_add(off).ok_or_else(|| {
                     CudaError::verify(
-                        format!("ops.{op_name}.tensormap({pname})"),
+                        format!("ops.{}.tensormap({p_idx})", env.op.name),
                         "valid device pointer",
                         "overflow",
                         "TMA base address + offset overflow",
                     )
                 })?
             }
-            CallArg::State { name, byte_offset } => {
-                let base = resident.state_base_ptr(name)?;
+            Some(CallArg::State { state, byte_offset }) => {
+                let st_name = &env.graph.states[state.index()].name;
+                let base = env.state_pools.state_base_ptr(st_name)?;
                 if !byte_offset.is_const() {
                     return Err(CudaError::verify(
-                        format!("ops.{op_name}.tensormap({pname}).byte_offset"),
+                        format!("ops.{}.tensormap({p_idx}).byte_offset", env.op.name),
                         "constant byte_offset for load-time TMA encoding",
                         format!("{byte_offset:?}"),
                         "load-time TMA TensorMap encoding requires a constant state byte_offset",
                     ));
                 }
-                let off = byte_offset.eval(&BTreeMap::new()).map_err(|err| {
+                let off = byte_offset.eval_vars(&[]).map_err(|err| {
                     CudaError::verify(
-                        format!("ops.{op_name}.tensormap({pname}).byte_offset"),
+                        format!("ops.{}.tensormap({p_idx}).byte_offset", env.op.name),
                         "evaluatable constant byte_offset",
-                        err.clone(),
-                        err,
+                        err.to_string(),
+                        err.to_string(),
                     )
                 })?;
                 base.checked_add(off).ok_or_else(|| {
                     CudaError::verify(
-                        format!("ops.{op_name}.tensormap({pname})"),
+                        format!("ops.{}.tensormap({p_idx})", env.op.name),
                         "valid device pointer",
                         "overflow",
                         "TMA state base address + offset overflow",
@@ -494,157 +503,71 @@ pub(super) fn encode_tensormap_at_load(
             }
             other => {
                 return Err(CudaError::verify(
-                    format!("ops.{op_name}.tensormap({pname})"),
+                    format!("ops.{}.tensormap({p_idx})", env.op.name),
                     "Buffer or State call argument",
                     format!("{other:?}"),
                     "TMA TensorMap base must be a Buffer or State",
                 ));
             }
         },
-        TensorMapBase::Scratch(sname) => scratch_ptrs[&(op_name.to_owned(), sname.clone())],
-    };
-
-    let tma_dt = dtype_to_tma_data_type(tm.dtype)?;
-    let swizzle = swizzle_to_tma(tm.swizzle);
-    let rank = tm.dims.len() as c_uint;
-    let element_strides = vec![1u32; tm.dims.len()];
-    let mut out = CUtensorMap::default();
-    let strides_ptr = if tm.strides.is_empty() {
-        std::ptr::null()
-    } else {
-        tm.strides.as_ptr()
-    };
-
-    // SAFETY: `out` is 128-byte aligned (`#[repr(C, align(128))]`), `dims`/`box_dims`/`element_strides`
-    // have length `rank`, `strides` has length `rank - 1`, and `global_addr` is a verified fixed GPU pointer.
-    let rc = unsafe {
-        encode_fn(
-            &mut out,
-            tma_dt,
-            rank,
-            global_addr as *mut c_void,
-            tm.dims.as_ptr(),
-            strides_ptr,
-            tm.box_dims.as_ptr(),
-            element_strides.as_ptr(),
-            CU_TENSOR_MAP_INTERLEAVE_NONE,
-            swizzle,
-            CU_TENSOR_MAP_L2_PROMOTION_NONE,
-            CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
-        )
-    };
-    ctx.driver()
-        .check(rc, &format!("cuTensorMapEncodeTiled(ops.{op_name})"))?;
-    Ok(out)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn compile_gemm_matrix_arg(
-    graph: &StepGraph,
-    op_name: &str,
-    op_decl: &OpDecl,
-    call_args: &BTreeMap<String, CallArg>,
-    arg: &LaunchArg,
-    buffer_base_ptrs: &BTreeMap<String, BasePtrSource>,
-    scratch_ptrs: &BTreeMap<(String, String), u64>,
-    var_index_map: &BTreeMap<String, usize>,
-    used_vars: &mut BTreeSet<usize>,
-) -> Result<CompiledGemmArg, CudaError> {
-    match arg {
-        LaunchArg::Param { name, byte_offset } => match &call_args[name] {
-            CallArg::Buffer {
-                name: buf_name,
-                byte_offset: call_off,
-            } => Ok(CompiledGemmArg {
-                base: buffer_base_ptrs[buf_name].clone(),
-                call_offset: compile_expr_track(call_off, var_index_map, used_vars)?,
-                launch_offset: compile_expr_track(byte_offset, var_index_map, used_vars)?,
-                dtype: graph.buffers[buf_name].dtype,
-            }),
-            other => Err(CudaError::verify(
-                format!("ops.{op_name}.gemm.{name}"),
-                "Buffer call argument",
-                format!("{other:?}"),
-                "CublasLtGemm matrix argument must be a Buffer",
-            )),
-        },
-        LaunchArg::Scratch { name, byte_offset } => {
-            let ptr = scratch_ptrs[&(op_name.to_owned(), name.clone())];
-            let dt = op_decl.implementation.scratch[name].dtype;
-            Ok(CompiledGemmArg {
-                base: BasePtrSource::Fixed(ptr),
-                call_offset: CompiledScalarExpr::Const(0),
-                launch_offset: compile_expr_track(byte_offset, var_index_map, used_vars)?,
-                dtype: dt,
-            })
+        OpResource::Local(local) => {
+            let key = CallLocalKey {
+                program: env.pid,
+                call: env.call_id,
+                local,
+            };
+            env.local_ptrs.get(&key).copied().ok_or_else(|| {
+                CudaError::verify(
+                    format!("ops.{}.tensormap(local[{local}])", env.op.name),
+                    "allocated workspace arena slot",
+                    "missing",
+                    "op-local TMA base missing from workspace arena",
+                )
+            })?
         }
-        other => Err(CudaError::verify(
-            format!("ops.{op_name}.gemm"),
-            "Buffer Param or Scratch",
-            format!("{other:?}"),
-            "CublasLtGemm matrix argument must be a Buffer Param or Scratch",
-        )),
-    }
-}
+    };
 
-pub(super) fn compile_gemm_dim_arg(
-    call_args: &BTreeMap<String, CallArg>,
-    arg: &LaunchArg,
-    var_index_map: &BTreeMap<String, usize>,
-    used_vars: &mut BTreeSet<usize>,
-) -> Result<CompiledScalarExpr, CudaError> {
-    match arg {
-        LaunchArg::Scalar { expr, .. } => compile_expr_track(expr, var_index_map, used_vars),
-        LaunchArg::Param { name, .. } => match &call_args[name] {
-            CallArg::Scalar(expr) => compile_expr_track(expr, var_index_map, used_vars),
-            other => Err(CudaError::verify(
-                format!("gemm.dim.{name}"),
-                "CallArg::Scalar",
-                format!("{other:?}"),
-                "CublasLtGemm dimension param must be Scalar",
-            )),
+    encode_tiled_tensor_map(
+        env.ctx,
+        &TiledTensorMapSpec {
+            dtype: tm.dtype,
+            swizzle: tm.swizzle,
+            global_addr,
+            dims: &tm.dims,
+            strides: &tm.strides,
+            box_dims: &tm.box_dims,
+            op_name: &env.op.name,
         },
-        other => Err(CudaError::verify(
-            "gemm.dim",
-            "Scalar launch argument",
-            format!("{other:?}"),
-            "CublasLtGemm dimension must be Scalar",
-        )),
-    }
+    )
 }
 
-/// Computes the natural CUDA parameter alignment required for a `PackStruct` from its fields
-/// (`64` when containing a `TensorMap`, `8` for pointers/64-bit scalars, etc.).
 pub(super) fn required_pack_align(
-    op_name: &str,
+    op: &OpDecl,
     launch_idx: usize,
     arg_idx: usize,
     pack: &PackStruct,
-    param_map: &BTreeMap<&str, &OpParam>,
 ) -> Result<usize, CudaError> {
     let mut max_align = 1usize;
     for field in &pack.fields {
         let field_align = match field.value.as_ref() {
-            LaunchArg::Param { name, .. } => {
-                let param = param_map.get(name.as_str()).ok_or_else(|| {
-                    CudaError::verify(
-                        format!("ops.{op_name}.launches[{launch_idx}].args[{arg_idx}]"),
-                        "declared op param",
-                        name,
-                        "unknown op param inside PackStruct",
-                    )
-                })?;
-                match param.kind {
-                    ParamKind::Buffer { .. } | ParamKind::State => 8,
-                    ParamKind::Scalar { dtype } => dtype.scalar_bytes().unwrap_or(1) as usize,
+            KernelArg::Slice(_) => 8,
+            KernelArg::Dim { dtype, .. } => dtype.scalar_bytes().unwrap_or(1) as usize,
+            KernelArg::Const(val) => val.byte_width(),
+            KernelArg::ParamConst(p_idx) => match op.params.get(p_idx.index()).map(|p| p.kind) {
+                Some(ParamKind::Const { dtype }) => dtype.scalar_bytes().unwrap_or(1) as usize,
+                _ => {
+                    return Err(CudaError::verify(
+                        format!("ops.{}.launches[{launch_idx}].args[{arg_idx}]", op.name),
+                        "declared Const param",
+                        p_idx.to_string(),
+                        "unknown op Const param inside PackStruct",
+                    ));
                 }
-            }
-            LaunchArg::Scratch { .. } => 8,
-            LaunchArg::Scalar { dtype, .. } => dtype.scalar_bytes().unwrap_or(1) as usize,
-            LaunchArg::TensorMap(_) => 64,
-            LaunchArg::Pack(_) => {
+            },
+            KernelArg::TensorMap(_) => 64,
+            KernelArg::Pack(_) => {
                 return Err(CudaError::verify(
-                    format!("ops.{op_name}.launches[{launch_idx}].args[{arg_idx}]"),
+                    format!("ops.{}.launches[{launch_idx}].args[{arg_idx}]", op.name),
                     "flat packed field",
                     "nested Pack",
                     "nested PackStruct is unsupported",

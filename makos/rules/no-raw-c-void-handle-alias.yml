@@ -1,0 +1,7 @@
+id: no-raw-c-void-handle-alias
+language: rust
+severity: error
+message: "CUDA/cuBLASLt opaque handles must use distinct #[repr(C)] ZST pointer types rather than interchangeable `*mut c_void` type aliases."
+rule:
+  kind: type_item
+  regex: 'type\s+(CU[a-zA-Z0-9_]+|cublasLt[a-zA-Z0-9_]+)\s*=\s*\*\s*(mut|const)\s+(std::ffi::|core::ffi::)?c_void\s*;'

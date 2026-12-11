@@ -11,8 +11,10 @@ serve = ["cli", "dep:makos-serve"]
 
 [dependencies]
 makos-contract.workspace = true
+makos-opt.workspace = true
 makos-pool.workspace = true
 makos-step.workspace = true
+makos-weights.workspace = true
 makos-cli = { workspace = true, optional = true }
 makos-runtime = { workspace = true, optional = true }
 makos-verify = { workspace = true, optional = true }

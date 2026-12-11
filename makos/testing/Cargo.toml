@@ -12,9 +12,11 @@ serve = ["dep:makos-serve"]
 makos-cli.workspace = true
 makos-contract.workspace = true
 makos-cuda.workspace = true
+makos-opt.workspace = true
 makos-pool.workspace = true
 makos-runtime.workspace = true
 makos-step.workspace = true
 makos-verify.workspace = true
+makos-weights.workspace = true
 makos-serve = { workspace = true, optional = true }
 vericache = { workspace = true, features = ["rdma"] }

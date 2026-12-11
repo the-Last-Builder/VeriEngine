@@ -11,6 +11,8 @@ members = [
     "vericache/python",
     "makos/pool",
     "makos/step",
+    "makos/weights",
+    "makos/opt",
     "makos/contract",
     "makos/cuda",
     "makos/runtime",
@@ -44,6 +46,8 @@ vericache-core = { path = "vericache/core", default-features = false }
 vericache = { path = "vericache/api", default-features = false }
 makos-pool = { path = "makos/pool" }
 makos-step = { path = "makos/step" }
+makos-weights = { path = "makos/weights" }
+makos-opt = { path = "makos/opt" }
 makos-contract = { path = "makos/contract" }
 makos-cuda = { path = "makos/cuda" }
 makos-runtime = { path = "makos/runtime" }

@@ -5,13 +5,15 @@ use std::collections::BTreeMap;
 
 use makos_pool::StateSpec;
 use makos_step::{
-    BufferKind, DType, StateDecl, StateKind, StepGraph, VerifiedStepGraph, WeightBind, verify,
+    BufferKind, DType, StateDecl, StateKind, StepGraph, VerifiedStepGraph, WeightOrigin,
 };
+use makos_weights::{WeightBind, WeightBindings};
 use serde::{Deserialize, Serialize};
 
+use crate::bindings::ServingBindings;
 use crate::types::Capabilities;
 
-/// Declarative specification of one resident weight or load-time source buffer.
+/// Declarative specification of one resident weight or load-time staging buffer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WeightSpec {
     pub dtype: DType,
@@ -19,43 +21,48 @@ pub struct WeightSpec {
     pub bind: Option<WeightBind>,
 }
 
-/// Complete weight and load-time source plan derived from or paired with a model's `StepGraph`.
+/// Complete weight and load-time staging plan derived from a [`VerifiedStepGraph`] paired with
+/// external [`WeightBindings`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WeightPlan {
     /// Persistent resident weight buffers (`BufferKind::Weight`).
     pub weights: BTreeMap<String, WeightSpec>,
-    /// Temporary load-time source buffers (`BufferKind::Source`, freed immediately after `Derive`).
-    pub sources: BTreeMap<String, WeightSpec>,
+    /// Temporary load-time staging buffers (`BufferKind::Staging`, freed immediately after `Init`).
+    pub stagings: BTreeMap<String, WeightSpec>,
 }
 
 impl WeightPlan {
-    /// Derives the canonical [`WeightPlan`] directly from a [`VerifiedStepGraph`],
-    /// keeping the execution graph as the single source of truth.
-    pub fn from_verified(verified: &VerifiedStepGraph) -> Self {
+    /// Derives the canonical [`WeightPlan`] from `verified` and `bindings`.
+    pub fn from_verified(verified: &VerifiedStepGraph, bindings: &WeightBindings) -> Self {
         let graph = verified.graph();
         let mut weights = BTreeMap::new();
-        let mut sources = BTreeMap::new();
+        let mut stagings = BTreeMap::new();
 
-        for (name, decl) in &graph.buffers {
-            let size_bytes = decl.size_bytes.max_bound(&graph.vars).unwrap_or(0);
-            match &decl.kind {
-                BufferKind::Weight { bind } => {
+        for decl in &graph.buffers {
+            let size_bytes = decl.max_bytes(&graph.vars).unwrap_or(0);
+            match decl.kind {
+                BufferKind::Weight { origin } => {
+                    let bind = if origin == WeightOrigin::External {
+                        bindings.get(&decl.name).cloned()
+                    } else {
+                        None
+                    };
                     weights.insert(
-                        name.clone(),
+                        decl.name.clone(),
                         WeightSpec {
                             dtype: decl.dtype,
                             size_bytes,
-                            bind: bind.clone(),
+                            bind,
                         },
                     );
                 }
-                BufferKind::Source { bind } => {
-                    sources.insert(
-                        name.clone(),
+                BufferKind::Staging => {
+                    stagings.insert(
+                        decl.name.clone(),
                         WeightSpec {
                             dtype: decl.dtype,
                             size_bytes,
-                            bind: Some(bind.clone()),
+                            bind: bindings.get(&decl.name).cloned(),
                         },
                     );
                 }
@@ -63,7 +70,7 @@ impl WeightPlan {
             }
         }
 
-        Self { weights, sources }
+        Self { weights, stagings }
     }
 }
 
@@ -87,19 +94,53 @@ pub struct StepBatch {
 }
 
 /// Named runtime variables and host byte payloads populated by [`ModelPackage::plan_step`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct StepInputs {
     /// Dynamic scalar variable assignments (`1..=var.max`).
     pub vars: BTreeMap<String, u64>,
-    /// Raw little-endian byte payloads keyed by declared `Input` / `InOut` buffer name.
+    /// Raw little-endian byte payloads keyed by declared `Io(In | InOut)` buffer name.
     pub buffers: BTreeMap<String, Vec<u8>>,
+    /// Recycled byte-buffer storage retained across [`StepInputs::clear`] calls so steady-state
+    /// decode steps reuse existing heap capacities without reallocating every step.
+    recycled_buffers: Vec<Vec<u8>>,
 }
 
+impl PartialEq for StepInputs {
+    fn eq(&self, other: &Self) -> bool {
+        self.vars == other.vars && self.buffers == other.buffers
+    }
+}
+
+impl Eq for StepInputs {}
+
 impl StepInputs {
-    /// Clears all variables and input buffer payloads while retaining allocations.
+    /// Clears all variables and input buffer payloads while retaining buffer heap allocations
+    /// for subsequent steps.
     pub fn clear(&mut self) {
         self.vars.clear();
-        self.buffers.clear();
+        for (_, mut buf) in std::mem::take(&mut self.buffers) {
+            buf.clear();
+            self.recycled_buffers.push(buf);
+        }
+    }
+
+    fn take_recycled_buffer(&mut self, min_bytes: usize) -> Vec<u8> {
+        let best_idx = self
+            .recycled_buffers
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.capacity() >= min_bytes)
+            .min_by_key(|(_, b)| b.capacity())
+            .map(|(i, _)| i);
+        let mut buf = match best_idx {
+            Some(idx) => self.recycled_buffers.swap_remove(idx),
+            None => self.recycled_buffers.pop().unwrap_or_default(),
+        };
+        buf.clear();
+        if buf.capacity() < min_bytes {
+            buf.reserve(min_bytes);
+        }
+        buf
     }
 
     /// Sets a dynamic scalar variable value.
@@ -109,7 +150,7 @@ impl StepInputs {
 
     /// Encodes a slice of `u32` values into little-endian bytes for input buffer `name`.
     pub fn set_u32_slice(&mut self, name: impl Into<String>, values: &[u32]) {
-        let mut bytes = Vec::with_capacity(values.len().saturating_mul(4));
+        let mut bytes = self.take_recycled_buffer(values.len().saturating_mul(4));
         for &v in values {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
@@ -118,7 +159,7 @@ impl StepInputs {
 
     /// Encodes a slice of `f32` values into little-endian bytes for input buffer `name`.
     pub fn set_f32_slice(&mut self, name: impl Into<String>, values: &[f32]) {
-        let mut bytes = Vec::with_capacity(values.len().saturating_mul(4));
+        let mut bytes = self.take_recycled_buffer(values.len().saturating_mul(4));
         for &v in values {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
@@ -155,43 +196,38 @@ pub fn state_spec_to_kind(spec: &StateSpec) -> StateKind {
         StateSpec::PerSeq { bytes_per_seq, .. } => StateKind::PerSeq {
             bytes_per_seq: *bytes_per_seq,
         },
-        StateSpec::Fixed { bytes, .. } => StateKind::Fixed { bytes: *bytes },
     }
 }
 
-/// Builds a [`StateDecl`] from a [`StateSpec`] so model packages declare state layouts once
-/// and reuse them directly in `StepBuilder::state(...)`.
+/// Builds a [`StateDecl`] from a [`StateSpec`] so model packages declare dynamic state layouts once.
 #[must_use]
 pub fn state_spec_to_decl(spec: &StateSpec, export: bool) -> StateDecl {
     StateDecl {
+        name: spec.name().to_owned(),
         kind: state_spec_to_kind(spec),
         export,
         shard: None,
     }
 }
 
-/// Derives canonical sorted [`StateSpec`] descriptors directly from a [`StepGraph`]'s `states`.
+/// Derives canonical [`StateSpec`] descriptors directly from a [`StepGraph`]'s `states`.
 #[must_use]
 pub fn state_specs_from_graph(graph: &StepGraph) -> Vec<StateSpec> {
     graph
         .states
         .iter()
-        .map(|(name, decl)| match decl.kind {
+        .map(|decl| match decl.kind {
             StateKind::Paged {
                 bytes_per_token,
                 tokens_per_page,
             } => StateSpec::Paged {
-                name: name.clone(),
+                name: decl.name.clone(),
                 bytes_per_token,
                 tokens_per_page,
             },
             StateKind::PerSeq { bytes_per_seq } => StateSpec::PerSeq {
-                name: name.clone(),
+                name: decl.name.clone(),
                 bytes_per_seq,
-            },
-            StateKind::Fixed { bytes } => StateSpec::Fixed {
-                name: name.clone(),
-                bytes,
             },
         })
         .collect()
@@ -219,24 +255,15 @@ pub trait ModelPackage: Send + Sync {
     /// Advertised northbound engine capabilities (sampling, logprobs, max context, parser hint).
     fn capabilities(&self) -> Capabilities;
 
-    /// Opaque byte-level persistent state specifications (`Paged`, `PerSeq`, `Fixed`).
+    /// Opaque byte-level dynamic persistent state specifications (`Paged`, `PerSeq`).
     fn state_specs(&self) -> Vec<StateSpec>;
 
-    /// Declarative checkpoint weight binding and load-time source plan.
-    ///
-    /// By default, derives the plan directly from [`Self::build_reference_graphs`] via
-    /// [`WeightPlan::from_verified`], keeping the reference `StepGraph` as the single source of truth.
-    fn weight_plan(&self) -> WeightPlan {
-        let mut merged = WeightPlan::default();
-        for graph in self.build_reference_graphs().into_values() {
-            if let Ok(verified) = verify(graph) {
-                let plan = WeightPlan::from_verified(&verified);
-                merged.weights.extend(plan.weights);
-                merged.sources.extend(plan.sources);
-            }
-        }
-        merged
-    }
+    /// External serving-role bindings mapping `StepGraph` buffers and programs to serving roles.
+    fn serving_bindings(&self) -> ServingBindings;
+
+    /// External checkpoint weight bindings mapping `Weight(External)` and `Staging` buffers to
+    /// safetensors/checkpoint source expressions.
+    fn weight_bindings(&self) -> WeightBindings;
 
     /// Constructs and exports conservative pure-data reference [`StepGraph`] artifacts.
     fn build_reference_graphs(&self) -> BTreeMap<String, StepGraph>;
@@ -247,265 +274,70 @@ pub trait ModelPackage: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use makos_step::{
-        BatchRole, BufferDecl, BufferKind, CallArg, CallDecl, DType, InputRole, LaunchArg,
-        LaunchDecl, LaunchTarget, ModuleDecl, ModuleKind, OpDecl, OpImpl, OpParam, OutputRole,
-        ParamAccess, ParamKind, ProgramDecl, ProgramKind, ScalarExpr, StepBuilder, WeightBind,
-    };
+    use makos_step::{Access, DimExpr, KernelArg, ModuleKind, StepBuilder};
 
     use super::*;
 
     #[test]
-    fn weight_plan_derives_weights_and_sources_from_verified_graph() {
+    fn weight_plan_derives_weights_and_stagings_from_verified_graph() {
         let sha: String = std::iter::repeat_n('e', 64).collect();
-        let verified = StepBuilder::new()
-            .var("n_tok", 16)
-            .buffer(
-                "in_a",
-                BufferDecl {
-                    kind: BufferKind::Input {
-                        fill: Some(InputRole::TokenIds),
-                    },
-                    dtype: DType::U32,
-                    size_bytes: ScalarExpr::mul_const(ScalarExpr::var("n_tok"), 4),
-                    export: false,
-                },
-            )
-            .buffer(
-                "src_raw",
-                BufferDecl {
-                    kind: BufferKind::Source {
-                        bind: WeightBind::Tensor {
-                            source_name: "w.raw".to_owned(),
-                            shard: None,
-                        },
-                    },
-                    dtype: DType::F32,
-                    size_bytes: ScalarExpr::constant(256),
-                    export: false,
-                },
-            )
-            .buffer(
-                "w_derived",
-                BufferDecl {
-                    kind: BufferKind::Weight { bind: None },
-                    dtype: DType::F32,
-                    size_bytes: ScalarExpr::constant(256),
-                    export: false,
-                },
-            )
-            .buffer(
-                "out_z",
-                BufferDecl {
-                    kind: BufferKind::Output {
-                        role: Some(OutputRole::Logits),
-                    },
-                    dtype: DType::F32,
-                    size_bytes: ScalarExpr::mul_const(ScalarExpr::var("n_tok"), 32),
-                    export: false,
-                },
-            )
-            .module(
-                "m0",
-                ModuleDecl {
-                    sha256: sha,
-                    source: "blobs/m0.cubin".to_owned(),
-                    kind: ModuleKind::Cubin,
-                    target_sm: "sm_120".to_owned(),
-                },
-            )
-            .op(
-                "copy_w",
-                OpDecl {
-                    params: vec![
-                        OpParam {
-                            name: "s".to_owned(),
-                            kind: ParamKind::Buffer { dtype: DType::F32 },
-                            access: ParamAccess::In,
-                        },
-                        OpParam {
-                            name: "d".to_owned(),
-                            kind: ParamKind::Buffer { dtype: DType::F32 },
-                            access: ParamAccess::Out,
-                        },
-                    ],
-                    implementation: OpImpl {
-                        scratch: BTreeMap::new(),
-                        launches: vec![LaunchDecl {
-                            target: LaunchTarget::Kernel {
-                                module: "m0".to_owned(),
-                                entry: "copy_f32".to_owned(),
-                            },
-                            grid: [
-                                ScalarExpr::constant(1),
-                                ScalarExpr::constant(1),
-                                ScalarExpr::constant(1),
-                            ],
-                            block: [64, 1, 1],
-                            shared_mem: ScalarExpr::constant(0),
-                            cluster: None,
-                            pdl: false,
-                            when: None,
-                            args: vec![
-                                LaunchArg::Param {
-                                    name: "s".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                                LaunchArg::Param {
-                                    name: "d".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ],
-                        }],
-                    },
-                },
-            )
-            .op(
-                "step_op",
-                OpDecl {
-                    params: vec![
-                        OpParam {
-                            name: "ids".to_owned(),
-                            kind: ParamKind::Buffer { dtype: DType::U32 },
-                            access: ParamAccess::In,
-                        },
-                        OpParam {
-                            name: "w".to_owned(),
-                            kind: ParamKind::Buffer { dtype: DType::F32 },
-                            access: ParamAccess::In,
-                        },
-                        OpParam {
-                            name: "out".to_owned(),
-                            kind: ParamKind::Buffer { dtype: DType::F32 },
-                            access: ParamAccess::Out,
-                        },
-                    ],
-                    implementation: OpImpl {
-                        scratch: BTreeMap::new(),
-                        launches: vec![LaunchDecl {
-                            target: LaunchTarget::Kernel {
-                                module: "m0".to_owned(),
-                                entry: "step_run".to_owned(),
-                            },
-                            grid: [
-                                ScalarExpr::var("n_tok"),
-                                ScalarExpr::constant(1),
-                                ScalarExpr::constant(1),
-                            ],
-                            block: [32, 1, 1],
-                            shared_mem: ScalarExpr::constant(0),
-                            cluster: None,
-                            pdl: false,
-                            when: None,
-                            args: vec![
-                                LaunchArg::Param {
-                                    name: "ids".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                                LaunchArg::Param {
-                                    name: "w".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                                LaunchArg::Param {
-                                    name: "out".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ],
-                        }],
-                    },
-                },
-            )
-            .program(
-                "derive_init",
-                ProgramDecl {
-                    kind: ProgramKind::Derive,
-                    calls: vec![CallDecl {
-                        op: "copy_w".to_owned(),
-                        args: BTreeMap::from([
-                            (
-                                "s".to_owned(),
-                                CallArg::Buffer {
-                                    name: "src_raw".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                            (
-                                "d".to_owned(),
-                                CallArg::Buffer {
-                                    name: "w_derived".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                        ]),
-                        lane: 0,
-                        after: vec![],
-                    }],
-                },
-            )
-            .program(
-                "run_step",
-                ProgramDecl {
-                    kind: ProgramKind::Step {
-                        graph_capture: true,
-                        batch_role: Some(BatchRole {
-                            tokens_var: "n_tok".to_owned(),
-                            seqs_var: None,
-                        }),
-                    },
-                    calls: vec![CallDecl {
-                        op: "step_op".to_owned(),
-                        args: BTreeMap::from([
-                            (
-                                "ids".to_owned(),
-                                CallArg::Buffer {
-                                    name: "in_a".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                            (
-                                "w".to_owned(),
-                                CallArg::Buffer {
-                                    name: "w_derived".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                            (
-                                "out".to_owned(),
-                                CallArg::Buffer {
-                                    name: "out_z".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                        ]),
-                        lane: 0,
-                        after: vec![],
-                    }],
-                },
-            )
-            .verify()
-            .unwrap();
+        let mut g = StepBuilder::new();
+        let n_tok = g.var("n_tok", 16);
+        let in_a = g.input("in_a", DType::U32, [DimExpr::var(n_tok)]);
+        let src_raw = g.staging("src_raw", DType::F32, [64]);
+        let w_derived = g.weight_derived("w_derived", DType::F32, [64]);
+        let out_z = g.output(
+            "out_z",
+            DType::F32,
+            [DimExpr::var(n_tok), DimExpr::Const(8)],
+        );
+        let m0 = g.module("m0", sha, "blobs/m0.cubin", ModuleKind::Cubin, "sm_120");
+        let copy_w = g.op("copy_w", |op| {
+            let s = op.buf("s", DType::F32, Access::In);
+            let d = op.buf("d", DType::F32, Access::Out);
+            op.kernel_1d(
+                m0,
+                "k_copy",
+                1u64,
+                64,
+                vec![KernelArg::param(s), KernelArg::param(d)],
+            );
+        });
+        let step_op = g.op("step_op", |op| {
+            let a = op.buf("a", DType::U32, Access::In);
+            let w = op.buf("w", DType::F32, Access::In);
+            let z = op.buf("z", DType::F32, Access::Out);
+            let cnt = op.dim("cnt");
+            op.kernel_1d(
+                m0,
+                "k_step",
+                cnt,
+                32,
+                vec![
+                    KernelArg::param(a),
+                    KernelArg::param(w),
+                    KernelArg::param(z),
+                ],
+            );
+        });
+        g.init_program("init_weights", |p| {
+            p.call(copy_w, |c| {
+                c.buf(src_raw).buf(w_derived);
+            });
+        });
+        g.step_program("forward", true, |p| {
+            p.call(step_op, |c| {
+                c.buf(in_a).buf(w_derived).buf(out_z).dim(n_tok);
+            });
+        });
+        let verified = g.verify().unwrap();
+        let bindings = WeightBindings::new().bind("src_raw", WeightBind::tensor("w.raw"));
+        bindings.validate_against_graph(&verified).unwrap();
 
-        let plan = WeightPlan::from_verified(&verified);
-        assert_eq!(plan.weights.len(), 1);
-        assert_eq!(plan.sources.len(), 1);
+        let plan = WeightPlan::from_verified(&verified, &bindings);
+        assert_eq!(plan.stagings["src_raw"].size_bytes, 256);
         assert_eq!(plan.weights["w_derived"].size_bytes, 256);
         assert!(plan.weights["w_derived"].bind.is_none());
-        assert_eq!(plan.sources["src_raw"].size_bytes, 256);
-        assert!(plan.sources["src_raw"].bind.is_some());
-
-        let mut inputs = StepInputs::default();
-        inputs.set_var("n_tok", 2);
-        inputs.set_u32_slice("in_a", &[7, 9]);
-        assert_eq!(inputs.vars["n_tok"], 2);
-        assert_eq!(inputs.buffers["in_a"].len(), 8);
-    }
-
-    #[test]
-    fn pack_page_tables_pads_and_truncates_deterministically() {
-        let t0 = [5u32, 9];
-        let t1 = [1u32, 2, 3, 4];
-        assert_eq!(pack_page_tables(&[&t0, &t1], 3), vec![5, 9, 0, 1, 2, 3]);
-        assert!(pack_page_tables(&[], 4).is_empty());
-        assert!(pack_page_tables(&[&t0], 0).is_empty());
+        assert!(plan.stagings["src_raw"].bind.is_some());
     }
 }

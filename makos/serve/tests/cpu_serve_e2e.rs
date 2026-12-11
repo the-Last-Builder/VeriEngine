@@ -154,7 +154,13 @@ fn build_test_frontend() -> Arc<TextFrontend> {
         default_enable_thinking: None,
         ..ChatTemplateConfig::default()
     };
-    Arc::new(TextFrontend::from_parts(tokenizer, cfg).expect("frontend builds"))
+    Arc::new(
+        TextFrontend::from_tokenizer_json(
+            &tokenizer.to_string(false).expect("serialize tokenizer"),
+            cfg,
+        )
+        .expect("frontend builds"),
+    )
 }
 
 struct ActiveSimSeq {
@@ -471,7 +477,7 @@ async fn health_and_models_endpoints() {
     assert_eq!(models["data"][0]["id"], "reference-model-a");
     assert_eq!(models["data"][0]["owned_by"], "makos");
 
-    engine.shutdown();
+    engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -557,13 +563,13 @@ async fn completions_non_streaming_sse_utf8_and_stop_trim() {
     assert!(saw_finish, "missing finish_reason chunk");
     assert!(saw_usage, "missing stream_options usage chunk");
 
-    engine.shutdown();
+    engine.shutdown().await;
 }
 
 #[tokio::test]
 async fn chat_completions_multi_turn_history_boundary() {
     let frontend = build_test_frontend();
-    let eos_id = frontend.tokenizer().token_to_id(EOS_TOKEN).expect("eos id");
+    let eos_id = frontend.token_to_id(EOS_TOKEN).expect("eos id");
     let mut script = frontend.encode("Third answer", false).expect("encode");
     script.push(eos_id);
 
@@ -636,7 +642,7 @@ async fn chat_completions_multi_turn_history_boundary() {
         }
     }
 
-    engine.shutdown();
+    engine.shutdown().await;
 
     // Pure paged-KV engines (`requires_turn_boundaries == false`) skip prefix boundary
     // re-rendering and emit `History::Flat`.
@@ -668,16 +674,18 @@ async fn chat_completions_multi_turn_history_boundary() {
     )
     .await;
     assert_eq!(flat_status, StatusCode::OK, "body: {flat_body}");
-    let flat_captured = flat_recorded.lock().expect("lock");
-    assert_eq!(flat_captured.len(), 1);
-    assert_eq!(flat_captured[0].history, History::Flat);
-    flat_engine.shutdown();
+    {
+        let flat_captured = flat_recorded.lock().expect("lock");
+        assert_eq!(flat_captured.len(), 1);
+        assert_eq!(flat_captured[0].history, History::Flat);
+    }
+    flat_engine.shutdown().await;
 }
 
 #[tokio::test]
 async fn chat_streaming_and_complete_reasoning_plus_tool_calls() {
     let frontend = build_test_frontend();
-    let eos_id = frontend.tokenizer().token_to_id(EOS_TOKEN).expect("eos id");
+    let eos_id = frontend.token_to_id(EOS_TOKEN).expect("eos id");
     let full_output = concat!(
         "<think>Need current temperature for Tokyo.</think>",
         "Checking weather now.",
@@ -824,7 +832,7 @@ async fn chat_streaming_and_complete_reasoning_plus_tool_calls() {
     .expect("valid json args");
     assert_eq!(non_stream_args, json!({"city": "Tokyo", "unit": "celsius"}));
 
-    engine.shutdown();
+    engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -954,7 +962,7 @@ async fn unsupported_capabilities_rejected_upfront_http_400() {
         "rejected requests must never reach the scheduler"
     );
 
-    engine.shutdown();
+    engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -1182,7 +1190,7 @@ async fn queue_full_returns_429_and_unknown_parsers_fail_fast() {
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "body: {body}");
     let parsed: JsonValue = serde_json::from_str(&body).expect("429 json");
     assert_eq!(parsed["error"]["code"], "queue_full");
-    engine.shutdown();
+    engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -1237,7 +1245,7 @@ async fn contract_sim_scheduler_end_to_end_chat_and_completions() {
     assert_eq!(r1["choices"][0]["finish_reason"], "length");
     assert_eq!(r1["usage"]["completion_tokens"], 12);
 
-    engine.shutdown();
+    engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -1329,14 +1337,14 @@ async fn non_stream_returns_500_when_scheduler_closes_stream_without_terminal() 
                 .contains("closed stream unexpectedly"),
             "unexpected error body for {path}: {body}"
         );
-        engine.shutdown();
+        engine.shutdown().await;
     }
 }
 
 #[tokio::test]
 async fn body_limit_accepts_over_2mib_payload_and_enforces_configured_cap() {
     let frontend = build_test_frontend();
-    let eos_id = frontend.tokenizer().token_to_id(EOS_TOKEN).expect("eos id");
+    let eos_id = frontend.token_to_id(EOS_TOKEN).expect("eos id");
 
     // 1. Default 64 MiB limit accepts a >2.5 MiB JSON request body without 413 Payload Too Large
     //    (Axum's built-in 2 MiB default would reject this before reaching our handler).
@@ -1369,7 +1377,7 @@ async fn body_limit_accepts_over_2mib_payload_and_enforces_configured_cap() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
     let parsed: JsonValue = serde_json::from_str(&body).expect("400 json");
     assert_eq!(parsed["error"]["code"], "context_length_exceeded");
-    engine.shutdown();
+    engine.shutdown().await;
 
     // 2. Custom tight max_body_bytes enforces 413 Payload Too Large cleanly.
     let mut small_cfg = ServeConfig::new("small-body-model");
@@ -1396,7 +1404,7 @@ async fn body_limit_accepts_over_2mib_payload_and_enforces_configured_cap() {
     )
     .await;
     assert_eq!(tight_status, StatusCode::PAYLOAD_TOO_LARGE);
-    tight_engine.shutdown();
+    tight_engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -1420,8 +1428,8 @@ CALL:{{ tc.function.name }}={{ tc.function.arguments | tojson(sort_keys=true, se
     let tokenizer = build_test_tokenizer();
     let eos_id = tokenizer.token_to_id(EOS_TOKEN).expect("eos id");
     let frontend = Arc::new(
-        TextFrontend::from_parts(
-            tokenizer,
+        TextFrontend::from_tokenizer_json(
+            &tokenizer.to_string(false).expect("serialize tokenizer"),
             ChatTemplateConfig {
                 template: Some(tpl.to_owned()),
                 eos_token: Some(EOS_TOKEN.to_owned()),
@@ -1499,25 +1507,26 @@ CALL:{{ tc.function.name }}={{ tc.function.arguments | tojson(sort_keys=true, se
     .await;
     assert_eq!(s3, StatusCode::OK, "body: {b3}");
 
-    let reqs = recorded.lock().expect("recorded lock");
-    assert_eq!(reqs.len(), 3);
-    let p0 = frontend.detokenize(&reqs[0].prompt_tokens, false).unwrap();
-    let p1 = frontend.detokenize(&reqs[1].prompt_tokens, false).unwrap();
-    let p2 = frontend.detokenize(&reqs[2].prompt_tokens, false).unwrap();
-    assert!(p0.starts_with("EFF_STR:low;"), "unexpected p0: {p0}");
-    assert!(p1.starts_with("EFF_NUM:0.2;"), "unexpected p1: {p1}");
-    assert!(
-        p2.contains(r#"CALL:search={"a":1,"b":2};"#),
-        "unexpected p2: {p2}"
-    );
-    drop(reqs);
-    engine.shutdown();
+    {
+        let reqs = recorded.lock().expect("recorded lock");
+        assert_eq!(reqs.len(), 3);
+        let p0 = frontend.detokenize(&reqs[0].prompt_tokens, false).unwrap();
+        let p1 = frontend.detokenize(&reqs[1].prompt_tokens, false).unwrap();
+        let p2 = frontend.detokenize(&reqs[2].prompt_tokens, false).unwrap();
+        assert!(p0.starts_with("EFF_STR:low;"), "unexpected p0: {p0}");
+        assert!(p1.starts_with("EFF_NUM:0.2;"), "unexpected p1: {p1}");
+        assert!(
+            p2.contains(r#"CALL:search={"a":1,"b":2};"#),
+            "unexpected p2: {p2}"
+        );
+    }
+    engine.shutdown().await;
 }
 
 #[tokio::test]
 async fn eos_stop_token_flushes_pending_stop_prefix_in_non_stream_and_sse() {
     let frontend = build_test_frontend();
-    let eos_id = frontend.tokenizer().token_to_id(EOS_TOKEN).expect("eos id");
+    let eos_id = frontend.token_to_id(EOS_TOKEN).expect("eos id");
     let mut script = frontend.encode("HelFO", false).expect("encode HelFO");
     script.push(eos_id);
 
@@ -1624,7 +1633,7 @@ async fn eos_stop_token_flushes_pending_stop_prefix_in_non_stream_and_sse() {
         }
     }
     assert_eq!(chat_sse_text, "HelFO");
-    engine.shutdown();
+    engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -1655,8 +1664,8 @@ async fn tool_parser_special_token_markers_preserved_without_reasoning_parser() 
     let special_tok = Tokenizer::from_str(&spec.to_string()).expect("rebuild tokenizer");
     let eos_id = special_tok.token_to_id(EOS_TOKEN).expect("eos id");
     let frontend = Arc::new(
-        TextFrontend::from_parts(
-            special_tok,
+        TextFrontend::from_tokenizer_json(
+            &special_tok.to_string(false).expect("serialize tokenizer"),
             ChatTemplateConfig {
                 template: Some(TEST_CHAT_TEMPLATE.to_owned()),
                 eos_token: Some(EOS_TOKEN.to_owned()),
@@ -1717,5 +1726,5 @@ async fn tool_parser_special_token_markers_preserved_without_reasoning_parser() 
         resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
         "lookup"
     );
-    engine.shutdown();
+    engine.shutdown().await;
 }

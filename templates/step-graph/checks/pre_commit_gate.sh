@@ -8,12 +8,12 @@ import json, pathlib, subprocess, tempfile, tomllib, sys
 
 root = pathlib.Path(sys.argv[1])
 graph = json.loads((root / "starter_graph.json").read_text(encoding="utf-8"))
-assert "forward" in graph["programs"]
-assert len(graph["programs"]["forward"]["calls"]) == 3
+fwd = next(p for p in graph["programs"] if p["name"] == "forward")
+assert len(fwd["calls"]) == 3
 
 recipe = tomllib.loads((root / "recipes" / "optimize.toml").read_text(encoding="utf-8"))
 assert recipe["name"] == "starter_parallel_and_pdl"
-assert len(recipe["transforms"]) == 2
+assert len(recipe["passes"]) == 2
 
 for name in ("reference.toml", "optimized.toml", "batch_invariant.toml"):
     prof = tomllib.loads((root / "profiles" / name).read_text(encoding="utf-8"))
@@ -73,9 +73,9 @@ with tempfile.TemporaryDirectory(prefix="makos-sg-gate-") as tmp:
     )
     assert proc.returncode == 0, f"splice_and_tile.py failed: {proc.stderr}"
     parsed = tomllib.loads(out_toml.read_text(encoding="utf-8"))
-    tiles = parsed["transforms"][0]["tiles"]
+    tiles = parsed["passes"][0]["tiles"]
     assert len(tiles) == 2
-    assert tiles[0]["candidate_path"] == "cands/small.json"
+    assert tiles[0]["patch_path"] == "cands/small.json"
     assert tiles[1]["use_baseline"] is True
 
 print("templates/step-graph structural check PASS")

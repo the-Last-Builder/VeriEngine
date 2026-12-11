@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use makos_step::{BufferKind, CallArg, LaunchTarget, ParamAccess, StepGraph};
+use makos_step::{Access, BufferKind, CallArg, LaunchAction, StepGraph};
 
 /// Pure-CPU kernel execution record (decoupled from `makos-cuda` so analysis runs on any host).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,21 +241,19 @@ pub fn analyze_profile_segments(
 }
 
 fn call_requires_lane_zero(graph: &StepGraph, call: &makos_step::CallDecl) -> bool {
-    if let Some(op) = graph.ops.get(&call.op)
-        && op.implementation.launches.iter().any(|l| {
-            matches!(
-                l.target,
-                LaunchTarget::Extern(ref ext) if ext.collective_group().is_some()
-            )
-        })
+    if let Some(op) = graph.op(call.op)
+        && op
+            .launches
+            .iter()
+            .any(|l| matches!(l.action, LaunchAction::Collective { .. }))
     {
         return true;
     }
-    call.args.values().any(|arg| {
+    call.args.iter().any(|arg| {
         matches!(
             arg,
-            CallArg::Buffer { name, .. }
-                if matches!(graph.buffers.get(name).map(|b| &b.kind), Some(BufferKind::Peer { .. }))
+            CallArg::Buffer { buf, .. }
+                if matches!(graph.buf(*buf).map(|b| &b.kind), Some(BufferKind::Peer { .. }))
         )
     })
 }
@@ -293,33 +291,36 @@ fn find_graph_opportunities(
     let mut fusions = Vec::new();
     let mut parallels = Vec::new();
 
-    for (prog_name, prog) in &graph.programs {
+    for prog in &graph.programs {
+        let prog_name = &prog.name;
         // Count how many calls access each workspace so we detect private producer->consumer edges.
         let mut ws_readers: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
-        let mut call_io: Vec<Vec<(String, ParamAccess)>> = Vec::with_capacity(prog.calls.len());
+        let mut call_io: Vec<Vec<(String, Access)>> = Vec::with_capacity(prog.calls.len());
 
         for (idx, call) in prog.calls.iter().enumerate() {
             let mut io = Vec::new();
-            if let Some(op_decl) = graph.ops.get(&call.op) {
-                for param in &op_decl.params {
-                    if let Some(arg) = call.args.get(&param.name) {
-                        match arg {
-                            CallArg::Buffer { name, .. } => {
+            if let Some(op_decl) = graph.op(call.op) {
+                for (param, arg) in op_decl.params.iter().zip(&call.args) {
+                    match arg {
+                        CallArg::Buffer { buf, .. } => {
+                            if let Some(bdecl) = graph.buf(*buf) {
                                 if param.access.is_read()
-                                    && matches!(
-                                        graph.buffers.get(name).map(|b| &b.kind),
-                                        Some(BufferKind::Workspace)
-                                    )
+                                    && matches!(bdecl.kind, BufferKind::Workspace)
                                 {
-                                    ws_readers.entry(name.as_str()).or_default().insert(idx);
+                                    ws_readers
+                                        .entry(bdecl.name.as_str())
+                                        .or_default()
+                                        .insert(idx);
                                 }
-                                io.push((format!("buf:{name}"), param.access));
+                                io.push((format!("buf:{}", bdecl.name), param.access));
                             }
-                            CallArg::State { name, .. } => {
-                                io.push((format!("state:{name}"), param.access));
-                            }
-                            CallArg::Scalar(_) => {}
                         }
+                        CallArg::State { state, .. } => {
+                            if let Some(sdecl) = graph.state(*state) {
+                                io.push((format!("state:{}", sdecl.name), param.access));
+                            }
+                        }
+                        CallArg::Dim(_) | CallArg::Const(_) => {}
                     }
                 }
             }
@@ -341,6 +342,8 @@ fn find_graph_opportunities(
             };
             let d_i = mean_duration_ns(inv_i);
             let d_j = mean_duration_ns(inv_j);
+            let op_i_name = graph.op(ci.op).map_or("<missing>", |o| o.name.as_str());
+            let op_j_name = graph.op(cj.op).map_or("<missing>", |o| o.name.as_str());
 
             // Check if call i writes a Workspace exclusively consumed by call j (fusion candidate).
             let mut shared_ws: Option<(String, u64)> = None;
@@ -349,14 +352,14 @@ fn find_graph_opportunities(
                     continue;
                 }
                 if let Some(ws_name) = res_i.strip_prefix("buf:")
-                    && let Some(bdecl) = graph.buffers.get(ws_name)
+                    && let Some(bdecl) = graph.buf_id(ws_name).and_then(|id| graph.buf(id))
                     && matches!(bdecl.kind, BufferKind::Workspace)
                     && call_io[j].iter().any(|(r, a)| r == res_i && a.is_read())
                     && ws_readers
                         .get(ws_name)
                         .is_some_and(|set| set.len() == 1 && set.contains(&j))
                 {
-                    let max_bytes = bdecl.size_bytes.max_bound(&graph.vars).unwrap_or(0);
+                    let max_bytes = bdecl.max_bytes(&graph.vars).unwrap_or(0);
                     shared_ws = Some((ws_name.to_owned(), max_bytes));
                     break;
                 }
@@ -372,8 +375,8 @@ fn find_graph_opportunities(
                     program: prog_name.clone(),
                     first_call_idx: i,
                     second_call_idx: j,
-                    first_op: ci.op.clone(),
-                    second_op: cj.op.clone(),
+                    first_op: op_i_name.to_owned(),
+                    second_op: op_j_name.to_owned(),
                     shared_workspace: ws_name,
                     workspace_max_bytes: ws_bytes,
                     combined_kernel_ns: d_i.saturating_add(d_j),
@@ -394,20 +397,15 @@ fn find_graph_opportunities(
                         .iter()
                         .any(|(rb, ab)| ra == rb && (aa.is_write() || ab.is_write()))
                 });
-                let scratch_conflict = ci.op == cj.op
-                    && graph
-                        .ops
-                        .get(&ci.op)
-                        .is_some_and(|o| !o.implementation.scratch.is_empty());
-                if !has_hazard && !scratch_conflict {
+                if !has_hazard {
                     let overlap_potential_ns = d_i.min(d_j);
                     if overlap_potential_ns > 0 {
                         parallels.push(ParallelOpportunity {
                             program: prog_name.clone(),
                             first_call_idx: i,
                             second_call_idx: j,
-                            first_op: ci.op.clone(),
-                            second_op: cj.op.clone(),
+                            first_op: op_i_name.to_owned(),
+                            second_op: op_j_name.to_owned(),
                             first_ns: d_i,
                             second_ns: d_j,
                             overlap_potential_ns,
@@ -426,90 +424,46 @@ fn find_graph_opportunities(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use makos_step::{
-        BatchRole, DType, InputRole, LaunchArg, LaunchDecl, LaunchTarget, ModuleDecl, ModuleKind,
-        OpDecl, OpImpl, OpParam, OutputRole, ParamKind, ScalarExpr, StepBuilder,
-    };
-
-    fn dummy_mod() -> ModuleDecl {
-        ModuleDecl {
-            sha256: "a".repeat(64),
-            source: "k.cubin".to_owned(),
-            kind: ModuleKind::Cubin,
-            target_sm: "sm_90a".to_owned(),
-        }
-    }
-
-    fn unary_op(entry: &str) -> OpDecl {
-        OpDecl {
-            params: vec![
-                OpParam {
-                    name: "src".to_owned(),
-                    kind: ParamKind::Buffer { dtype: DType::F32 },
-                    access: ParamAccess::In,
-                },
-                OpParam {
-                    name: "dst".to_owned(),
-                    kind: ParamKind::Buffer { dtype: DType::F32 },
-                    access: ParamAccess::Out,
-                },
-            ],
-            implementation: OpImpl {
-                scratch: BTreeMap::new(),
-                launches: vec![LaunchDecl {
-                    target: LaunchTarget::Kernel {
-                        module: "m".to_owned(),
-                        entry: entry.to_owned(),
-                    },
-                    grid: [
-                        ScalarExpr::var("tokens"),
-                        ScalarExpr::constant(1),
-                        ScalarExpr::constant(1),
-                    ],
-                    block: [32, 1, 1],
-                    shared_mem: ScalarExpr::constant(0),
-                    cluster: None,
-                    pdl: false,
-                    when: None,
-                    args: vec![
-                        LaunchArg::Param {
-                            name: "src".to_owned(),
-                            byte_offset: ScalarExpr::constant(0),
-                        },
-                        LaunchArg::Param {
-                            name: "dst".to_owned(),
-                            byte_offset: ScalarExpr::constant(0),
-                        },
-                    ],
-                }],
-            },
-        }
-    }
+    use makos_step::{DType, DimExpr, KernelArg, ModuleKind, StepBuilder};
 
     #[test]
     fn profile_analysis_detects_hotspots_bubbles_fusion_roi_and_parallel_branches() {
-        let tok = || ScalarExpr::var("tokens");
-        let graph = StepBuilder::new()
-            .var("tokens", 32)
-            .input_buf("in_x", InputRole::TokenIds, DType::F32, tok() * 1024)
-            .output_buf("out_a", OutputRole::Logits, DType::F32, tok() * 1024)
-            .output_buf(
-                "out_b",
-                OutputRole::Custom("aux".to_owned()),
-                DType::F32,
-                tok() * 1024,
-            )
-            .workspace("ws_mid", DType::F32, tok() * 1024)
-            .module("m", dummy_mod())
-            .op("op_norm", unary_op("k_norm"))
-            .op("op_act", unary_op("k_act"))
-            .op("op_side", unary_op("k_side"))
-            .step_program("main", true, Some(BatchRole::tokens("tokens")), |p| {
-                p.call("op_norm", |c| c.bufs([("src", "in_x"), ("dst", "ws_mid")]));
-                p.call("op_act", |c| c.bufs([("src", "ws_mid"), ("dst", "out_a")]));
-                p.call("op_side", |c| c.bufs([("src", "in_x"), ("dst", "out_b")]));
+        let mut b = StepBuilder::new();
+        let v_tok = b.var("tokens", 32);
+        let in_x = b.input("in_x", DType::F32, [DimExpr::from(v_tok), 256.into()]);
+        let out_a = b.output("out_a", DType::F32, [DimExpr::from(v_tok), 256.into()]);
+        let out_b = b.output("out_b", DType::F32, [DimExpr::from(v_tok), 256.into()]);
+        let ws_mid = b.workspace("ws_mid", DType::F32, [DimExpr::from(v_tok), 256.into()]);
+        let m = b.module("m", "a".repeat(64), "k.cubin", ModuleKind::Cubin, "sm_90a");
+        let make_op = |b: &mut StepBuilder, name: &str, entry: &str| {
+            b.op(name, |o| {
+                let src = o.buf("src", DType::F32, Access::In);
+                let dst = o.buf("dst", DType::F32, Access::Out);
+                let n = o.dim("n");
+                o.kernel_1d(
+                    m,
+                    entry,
+                    n,
+                    32,
+                    vec![KernelArg::param(src), KernelArg::param(dst)],
+                );
             })
-            .build();
+        };
+        let op_norm = make_op(&mut b, "op_norm", "k_norm");
+        let op_act = make_op(&mut b, "op_act", "k_act");
+        let op_side = make_op(&mut b, "op_side", "k_side");
+        b.step_program("main", true, |p| {
+            p.call(op_norm, |c| {
+                c.buf(in_x).buf(ws_mid).dim(v_tok);
+            });
+            p.call(op_act, |c| {
+                c.buf(ws_mid).buf(out_a).dim(v_tok);
+            });
+            p.call(op_side, |c| {
+                c.buf(in_x).buf(out_b).dim(v_tok);
+            });
+        });
+        let graph = b.build();
 
         let events = vec![
             ProfileKernelEvent {

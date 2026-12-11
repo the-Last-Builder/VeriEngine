@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 use vericache::{BlockRef, CacheError, EventFence, TierKind};
@@ -16,19 +17,44 @@ use super::Lease;
 /// on [`crate::PER_SEQ_ARENA`]).
 pub const NULL_SLOT_ID: u32 = 0;
 
+#[derive(Deserialize)]
+struct PoolConfigWire {
+    total_pages: u32,
+    tokens_per_page: u32,
+    total_slots: u32,
+    has_per_seq: bool,
+}
+
+impl TryFrom<PoolConfigWire> for PoolConfig {
+    type Error = PoolError;
+
+    fn try_from(wire: PoolConfigWire) -> Result<Self, Self::Error> {
+        Self::new(
+            wire.total_pages,
+            wire.tokens_per_page,
+            wire.total_slots,
+            wire.has_per_seq,
+        )
+    }
+}
+
 /// Fixed-capacity configuration for a single-device active state pool.
+///
+/// Invariants are enforced once at construction (and deserialization) so callers cannot observe
+/// `tokens_per_page == 0`, an empty unpaged/no-per-seq pool, or `has_per_seq` with `< 2` slots.
 #[must_use]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "PoolConfigWire")]
 pub struct PoolConfig {
     /// Total number of physical pages managed in [`crate::PAGED_ARENA`] (`0` for unpaged pools).
-    pub total_pages: u32,
+    total_pages: u32,
     /// Number of tokens stored per physical page (`>= 1`).
-    pub tokens_per_page: u32,
+    tokens_per_page: NonZeroU32,
     /// Total physical per-sequence slots (`0..total_slots`) in [`crate::PER_SEQ_ARENA`],
     /// including permanently reserved slot `0`.
-    pub total_slots: u32,
+    total_slots: u32,
     /// Whether this pool allocates an exclusive per-sequence slot for each active sequence.
-    pub has_per_seq: bool,
+    has_per_seq: bool,
 }
 
 impl PoolConfig {
@@ -39,14 +65,28 @@ impl PoolConfig {
         total_slots: u32,
         has_per_seq: bool,
     ) -> Result<Self, PoolError> {
-        let cfg = Self {
+        if total_pages == 0 && !has_per_seq {
+            return Err(PoolError::InvalidConfig {
+                detail: "total_pages must be >= 1 when has_per_seq is false, got 0".to_owned(),
+            });
+        }
+        let tokens_per_page =
+            NonZeroU32::new(tokens_per_page).ok_or_else(|| PoolError::InvalidConfig {
+                detail: "tokens_per_page must be >= 1, got 0".to_owned(),
+            })?;
+        if has_per_seq && total_slots < 2 {
+            return Err(PoolError::InvalidConfig {
+                detail: format!(
+                    "has_per_seq requires total_slots >= 2 (slot 0 is permanently reserved), got {total_slots}"
+                ),
+            });
+        }
+        Ok(Self {
             total_pages,
             tokens_per_page,
             total_slots,
             has_per_seq,
-        };
-        cfg.validate()?;
-        Ok(cfg)
+        })
     }
 
     /// Derives a pool configuration from registered [`StateSpec`] declarations.
@@ -95,7 +135,6 @@ impl PoolConfig {
                 StateSpec::PerSeq { .. } => {
                     has_per_seq = true;
                 }
-                StateSpec::Fixed { .. } => {}
             }
         }
 
@@ -107,7 +146,7 @@ impl PoolConfig {
         }
         if tokens_per_page.is_none() && !has_per_seq {
             return Err(PoolError::InvalidConfig {
-                detail: "state specs must include at least one Paged or PerSeq state to construct a Pool (Fixed states are allocated statically outside Pool)".to_owned(),
+                detail: "state specs must include at least one Paged or PerSeq state to construct a Pool".to_owned(),
             });
         }
 
@@ -115,16 +154,11 @@ impl PoolConfig {
         Self::new(total_pages, tpp, total_slots, has_per_seq)
     }
 
-    /// Validates capacity and slot reservation invariants.
+    /// Validates capacity and slot reservation invariants (always `Ok(())` for constructed configs).
     pub fn validate(&self) -> Result<(), PoolError> {
         if self.total_pages == 0 && !self.has_per_seq {
             return Err(PoolError::InvalidConfig {
                 detail: "total_pages must be >= 1 when has_per_seq is false, got 0".to_owned(),
-            });
-        }
-        if self.tokens_per_page == 0 {
-            return Err(PoolError::InvalidConfig {
-                detail: "tokens_per_page must be >= 1, got 0".to_owned(),
             });
         }
         if self.has_per_seq && self.total_slots < 2 {
@@ -138,8 +172,28 @@ impl PoolConfig {
         Ok(())
     }
 
+    /// Total number of physical pages managed in [`crate::PAGED_ARENA`] (`0` for unpaged pools).
+    pub const fn total_pages(&self) -> u32 {
+        self.total_pages
+    }
+
+    /// Number of tokens stored per physical page (guaranteed `>= 1`).
+    pub const fn tokens_per_page(&self) -> u32 {
+        self.tokens_per_page.get()
+    }
+
+    /// Total physical per-sequence slots (`0..total_slots`), including reserved slot `0`.
+    pub const fn total_slots(&self) -> u32 {
+        self.total_slots
+    }
+
+    /// Whether this pool allocates an exclusive per-sequence slot for each active sequence.
+    pub const fn has_per_seq(&self) -> bool {
+        self.has_per_seq
+    }
+
     /// Number of rentable per-sequence slots (excluding permanently reserved slot `0`).
-    pub fn usable_slots(&self) -> u32 {
+    pub const fn usable_slots(&self) -> u32 {
         if self.has_per_seq {
             self.total_slots.saturating_sub(1)
         } else {
@@ -296,7 +350,14 @@ impl fmt::Display for PoolError {
     }
 }
 
-impl std::error::Error for PoolError {}
+impl std::error::Error for PoolError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            PoolError::Denied(denied) => Some(denied),
+            _ => None,
+        }
+    }
+}
 
 pub(super) fn is_tier_full(err: &CacheError) -> bool {
     matches!(err, CacheError::TierFull { .. })

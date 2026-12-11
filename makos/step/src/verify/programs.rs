@@ -1,34 +1,26 @@
-//! Program call, buffer lifecycle, aliasing, TMA/GEMM call-site bounds, and data-race passes.
+//! Static verification for `ProgramDecl` calls, phase access rules, multi-lane data-race
+//! detection (via shared `ScheduleAnalysis`), and call-site substituted bounds checking.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::ir::{
-    BatchRole, BufferDecl, BufferKind, CallArg, CallDecl, DType, Diagnostic, ExternOp, LaunchArg,
-    LaunchDecl, LaunchTarget, OpDecl, OpParam, ParamAccess, ParamKind, ProgramDecl, ProgramKind,
-    ScalarExpr, StateKind, TensorMapBase, VerifyErrors,
+    Access, BufId, BufferDecl, BufferKind, CallArg, CallDecl, DType, Diagnostic, DimExpr,
+    KernelArg, LaunchAction, OpDecl, OpResource, ParamKind, ProgramDecl, ProgramId, ProgramKind,
+    ResourceSlice, StateId, TensorMapDecl, WeightOrigin,
 };
+use crate::schedule::ScheduleAnalysis;
 
-use super::{TMA_ALIGNMENT_BYTES, VerifyCtx, tensormap_footprint_bytes};
+use super::{MAX_GRID_DIM_X, MAX_GRID_DIM_YZ, VerifyCtx, tensormap_footprint_bytes};
 
-type BoundResourceMap<'a> = BTreeMap<&'a str, (String, bool, u64, u64)>;
-
-struct CallCheckState<'a, 'b> {
-    c_subj: String,
-    prog_kind: &'b ProgramKind,
-    call: &'b CallDecl,
-    summary: CallAccessSummary,
-    param_bound_buf_bounds: BoundResourceMap<'a>,
-    param_bound_state_bounds: BoundResourceMap<'a>,
-    seen_bindings: Vec<CallBinding>,
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ResourceKey {
+    Buffer(BufId),
+    State(StateId),
 }
 
-struct BufferAccessCheck<'b> {
-    subject: &'b str,
-    prog_kind: &'b ProgramKind,
+struct CallAccessSummary {
     lane: u32,
-    buf_name: &'b str,
-    buf: &'b BufferDecl,
-    access: ParamAccess,
+    resources: Vec<(ResourceKey, Access, String)>,
 }
 
 impl<'a> VerifyCtx<'a> {
@@ -42,21 +34,30 @@ impl<'a> VerifyCtx<'a> {
             ));
             return;
         }
-        for (prog_name, prog) in &self.graph.programs {
-            if prog_name.is_empty() {
+        let mut seen = BTreeSet::new();
+        for (idx, prog) in self.graph.programs.iter().enumerate() {
+            let pid = ProgramId(idx as u32);
+            if prog.name.is_empty() {
                 self.errors.push(Diagnostic::verify(
-                    "programs.<empty>",
+                    format!("programs[{idx}].name"),
                     "non-empty program name",
                     "empty string",
                     "program name must not be empty",
                 ));
+            } else if !seen.insert(prog.name.clone()) {
+                self.errors.push(Diagnostic::verify(
+                    format!("programs.{}", prog.name),
+                    "unique program name",
+                    &prog.name,
+                    "duplicate program name in StepGraph",
+                ));
             }
-            self.check_program_decl(prog_name, prog);
+            self.check_program_decl(pid, prog);
         }
     }
 
-    fn check_program_decl(&mut self, prog_name: &str, prog: &ProgramDecl) {
-        let p_subj = format!("programs.{prog_name}");
+    fn check_program_decl(&mut self, pid: ProgramId, prog: &ProgramDecl) {
+        let p_subj = format!("programs.{}", prog.name);
         if prog.calls.is_empty() {
             self.errors.push(Diagnostic::verify(
                 format!("{p_subj}.calls"),
@@ -65,252 +66,101 @@ impl<'a> VerifyCtx<'a> {
                 "program must contain at least one call",
             ));
         }
-        if let ProgramKind::Step {
-            batch_role:
-                Some(BatchRole {
-                    tokens_var,
-                    seqs_var,
-                }),
-            ..
-        } = &prog.kind
-        {
-            self.used_vars.insert(tokens_var.clone());
-            if !self.graph.vars.contains_key(tokens_var) {
-                self.errors.push(Diagnostic::verify(
-                    format!("{p_subj}.batch_role.tokens_var"),
-                    "declared var name",
-                    tokens_var,
-                    "program batch_role tokens_var references undeclared var",
-                ));
-            }
-            if let Some(sv) = seqs_var {
-                self.used_vars.insert(sv.clone());
-                if !self.graph.vars.contains_key(sv) {
-                    self.errors.push(Diagnostic::verify(
-                        format!("{p_subj}.batch_role.seqs_var"),
-                        "declared var name",
-                        sv,
-                        "program batch_role seqs_var references undeclared var",
-                    ));
-                }
-            }
-        }
 
-        // Buffers written so far in serial program order (for read-before-write in Step programs).
-        let mut written_buffers: BTreeSet<String> = BTreeSet::new();
-        // Per-call resource accesses for vector-clock race detection.
+        let schedule = ScheduleAnalysis::build(&p_subj, &prog.calls, &mut self.errors.diagnostics);
+        let mut written_workspaces: BTreeSet<BufId> = BTreeSet::new();
         let mut call_accesses: Vec<CallAccessSummary> = Vec::with_capacity(prog.calls.len());
-        // Vector clocks: vc[i] maps lane_id -> 1-based call index of latest happens-before event.
-        let mut clocks: Vec<BTreeMap<u32, usize>> = Vec::with_capacity(prog.calls.len());
-        let mut last_on_lane: BTreeMap<u32, usize> = BTreeMap::new();
 
         for (call_idx, call) in prog.calls.iter().enumerate() {
             let c_subj = format!("{p_subj}.calls[{call_idx}]");
-            let summary = CallAccessSummary {
-                op: call.op.clone(),
+            let mut summary = CallAccessSummary {
                 lane: call.lane,
                 resources: Vec::new(),
             };
 
-            // Build vector clock from same-lane predecessor and explicit `after` edges.
-            let mut vc: BTreeMap<u32, usize> = BTreeMap::new();
-            if let Some(&prev_idx) = last_on_lane.get(&call.lane) {
-                merge_clock(&mut vc, &clocks[prev_idx]);
-            }
-            for &dep in &call.after {
-                if dep >= call_idx {
-                    self.errors.push(Diagnostic::verify(
-                        format!("{c_subj}.after"),
-                        format!("call index < {call_idx}"),
-                        dep.to_string(),
-                        "call `after` dependency must reference an earlier call index",
-                    ));
-                } else {
-                    merge_clock(&mut vc, &clocks[dep]);
-                }
-            }
-            vc.insert(call.lane, call_idx + 1);
-            clocks.push(vc);
-            last_on_lane.insert(call.lane, call_idx);
-
-            let Some(op_decl) = self.graph.ops.get(&call.op) else {
+            let Some(op_decl) = self.graph.op(call.op) else {
                 self.errors.push(Diagnostic::verify(
                     format!("{c_subj}.op"),
-                    "declared op name",
-                    &call.op,
-                    "call references undeclared op",
+                    format!("OpId in 0..{}", self.graph.ops.len()),
+                    call.op.to_string(),
+                    "call references undeclared OpId",
                 ));
                 call_accesses.push(summary);
                 continue;
             };
-            self.used_ops.insert(call.op.clone());
+            self.used_ops.insert(call.op);
 
-            let is_collective = self
+            if self
                 .op_is_collective
                 .get(&call.op)
                 .copied()
-                .unwrap_or(false);
-            if is_collective && call.lane != 0 {
-                self.errors.push(Diagnostic::verify(
-                    format!("{c_subj}.lane"),
-                    "lane 0 for cross-GPU collectives",
-                    format!("lane {}", call.lane),
-                    "all cross-GPU collective ops must execute on lane 0",
-                ));
-            }
-
-            let is_load_time = matches!(prog.kind, ProgramKind::Derive | ProgramKind::Once);
-            if is_collective && is_load_time {
-                self.errors.push(Diagnostic::verify(
-                    format!("{c_subj}.op"),
-                    "cross-GPU collectives only in ProgramKind::Step",
-                    format!("collective op `{}` in {:?}", call.op, prog.kind),
-                    "cross-GPU collective ops are not available in load-time Derive/Once programs",
-                ));
-            }
-            if is_load_time
-                && let Some(op_vars) = self.op_uses_vars.get(&call.op)
-                && !op_vars.is_empty()
+                .unwrap_or(false)
+                && call.lane != 0
             {
                 self.errors.push(Diagnostic::verify(
-                    format!("{c_subj}.op"),
-                    "no runtime step vars in load-time Derive/Once program",
-                    format!("op `{}` references vars {op_vars:?}", call.op),
-                    "load-time Derive and Once programs cannot depend on runtime step vars",
+                    format!("{c_subj}.lane"),
+                    "lane 0 (required for all cross-GPU collectives)",
+                    format!("lane {}", call.lane),
+                    "collective op must execute on lane 0",
                 ));
             }
 
-            let mut expected_params: BTreeSet<&str> = BTreeSet::new();
-            let mut call_state = CallCheckState {
-                c_subj: c_subj.clone(),
-                prog_kind: &prog.kind,
-                call,
-                summary,
-                param_bound_buf_bounds: BTreeMap::new(),
-                param_bound_state_bounds: BTreeMap::new(),
-                seen_bindings: Vec::new(),
-            };
-
-            for param in &op_decl.params {
-                expected_params.insert(param.name.as_str());
-                let Some(arg) = call.args.get(&param.name) else {
-                    self.errors.push(Diagnostic::verify(
-                        format!("{c_subj}.args.{}", param.name),
-                        format!("argument for param `{}`", param.name),
-                        "missing",
-                        "call is missing a required op parameter",
-                    ));
-                    continue;
-                };
-                self.check_call_arg(param, arg, &written_buffers, &mut call_state);
+            if call.args.len() != op_decl.params.len() {
+                self.errors.push(Diagnostic::verify(
+                    format!("{c_subj}.args"),
+                    format!(
+                        "{} arguments matching op `{}`",
+                        op_decl.params.len(),
+                        op_decl.name
+                    ),
+                    format!("{} arguments", call.args.len()),
+                    "call argument count does not match op parameter count",
+                ));
+                call_accesses.push(summary);
+                continue;
             }
 
-            let CallCheckState {
-                summary,
-                param_bound_buf_bounds,
-                param_bound_state_bounds,
-                seen_bindings,
-                ..
-            } = call_state;
+            // Collect per-parameter dim bindings and buffer/offset metadata for call-site checks.
+            let mut dim_bindings: Vec<Option<&DimExpr>> = vec![None; op_decl.params.len()];
+            let mut param_buf_info: Vec<Option<(BufId, u64)>> = vec![None; op_decl.params.len()];
 
-            // Detect intra-call write aliasing on the same resource: both call-site base
-            // offsets (op-interface contract) and effective `call_offset + launch_offset` sets
-            // (implementation shifts), plus any dynamic offset, must remain disjoint.
-            for i in 0..seen_bindings.len() {
-                for j in (i + 1)..seen_bindings.len() {
-                    let b_i = &seen_bindings[i];
-                    let b_j = &seen_bindings[j];
-                    let base_overlap = b_i.base_offset.is_none()
-                        || b_j.base_offset.is_none()
-                        || b_i.base_offset == b_j.base_offset;
-                    let eff_overlap = match (&b_i.effective_offsets, &b_j.effective_offsets) {
-                        (Some(s1), Some(s2)) => !s1.is_disjoint(s2),
-                        _ => true,
-                    };
-                    let may_overlap = b_i.resource == b_j.resource && (base_overlap || eff_overlap);
-                    if may_overlap && (b_i.access.is_write() || b_j.access.is_write()) {
-                        self.errors.push(Diagnostic::verify(
-                            format!("{c_subj}.args[{},{}]", b_i.param_name, b_j.param_name),
-                            "non-aliasing bindings when writing (use ParamAccess::InOut for in-place)",
-                            format!(
-                                "{:?} bound as {:?} and {:?}",
-                                b_i.resource, b_i.access, b_j.access
-                            ),
-                            "call aliases the same resource across multiple parameters with write access",
-                        ));
-                    }
-                }
-            }
-
-            for arg_name in call.args.keys() {
-                if !expected_params.contains(arg_name.as_str()) {
-                    self.errors.push(Diagnostic::verify(
-                        format!("{c_subj}.args.{arg_name}"),
-                        "declared parameter on target op",
-                        arg_name,
-                        "call supplies unexpected argument not declared on op",
-                    ));
-                }
-            }
-
-            // Call-site TMA footprint checks and CublasLtGemm capacity checks.
-            for (l_idx, launch) in op_decl.implementation.launches.iter().enumerate() {
-                let l_call_subj = format!("{c_subj} (op `{}` launch[{l_idx}])", call.op);
-                self.check_call_tensormap_bounds(
-                    &l_call_subj,
-                    &launch.args,
-                    &param_bound_buf_bounds,
-                    &param_bound_state_bounds,
+            for (p_idx, (param, arg)) in op_decl.params.iter().zip(call.args.iter()).enumerate() {
+                let a_subj = format!("{c_subj}.args[{p_idx}] ({})", param.name);
+                self.check_call_arg(
+                    &a_subj,
+                    pid,
+                    prog.kind,
+                    call,
+                    param.kind,
+                    param.access,
+                    arg,
+                    &mut written_workspaces,
+                    &mut summary,
+                    &mut dim_bindings[p_idx],
+                    &mut param_buf_info[p_idx],
                 );
-                if matches!(
-                    launch.target,
-                    LaunchTarget::Extern(ExternOp::CublasLtGemm { .. })
-                ) {
-                    self.check_call_cublaslt_bounds(
-                        &l_call_subj,
-                        call,
-                        op_decl,
-                        launch,
-                        &param_bound_buf_bounds,
-                    );
-                }
             }
 
-            // Record writes performed by this call for subsequent read-before-write checks.
-            for (res, access) in &summary.resources {
-                if !access.is_write() {
+            // Check call-site substituted op bounds (grids, locals, when coverage, offsets, GEMM, TMA).
+            self.check_call_op_bounds(&c_subj, prog.kind, op_decl, &dim_bindings, &param_buf_info);
+
+            // Detect multi-lane data races against all earlier calls.
+            for (prev_idx, prev) in call_accesses.iter().enumerate() {
+                if schedule.happens_before(prev_idx, call_idx) {
                     continue;
                 }
-                match res {
-                    ResourceId::Buffer(buf_name) => {
-                        written_buffers.insert(buf_name.clone());
-                        if let Some(buf) = self.graph.buffers.get(buf_name) {
-                            if matches!(buf.kind, BufferKind::Carry) {
-                                self.written_carry_buffers.insert(buf_name.clone());
-                            }
-                            if is_load_time && matches!(buf.kind, BufferKind::Weight { .. }) {
-                                self.load_written_weights.insert(buf_name.clone());
-                            }
-                            if matches!(prog.kind, ProgramKind::Step { .. }) {
-                                self.step_written_buffers.insert(buf_name.clone());
-                                if matches!(
-                                    buf.kind,
-                                    BufferKind::Output { .. }
-                                        | BufferKind::InOut
-                                        | BufferKind::Carry
-                                ) {
-                                    self.per_step_has_observable_write
-                                        .insert(prog_name.to_owned(), true);
-                                }
-                            }
-                        } else if matches!(prog.kind, ProgramKind::Step { .. }) {
-                            self.step_written_buffers.insert(buf_name.clone());
-                        }
-                    }
-                    ResourceId::State(_) => {
-                        if matches!(prog.kind, ProgramKind::Step { .. }) {
-                            self.per_step_has_observable_write
-                                .insert(prog_name.to_owned(), true);
+                for (res_a, acc_a, label_a) in &prev.resources {
+                    for (res_b, acc_b, _) in &summary.resources {
+                        if res_a == res_b && (acc_a.is_write() || acc_b.is_write()) {
+                            self.errors.push(Diagnostic::verify(
+                                format!("{p_subj}.calls[{prev_idx},{call_idx}]"),
+                                "happens-before ordering via same lane or `after` edge",
+                                format!(
+                                    "concurrent access on `{label_a}` (lane {} vs lane {})",
+                                    prev.lane, summary.lane
+                                ),
+                                "unordered multi-lane data race on shared resource",
+                            ));
                         }
                     }
                 }
@@ -318,627 +168,685 @@ impl<'a> VerifyCtx<'a> {
 
             call_accesses.push(summary);
         }
-
-        if matches!(prog.kind, ProgramKind::Step { .. }) {
-            self.per_step_has_observable_write
-                .entry(prog_name.to_owned())
-                .or_insert(false);
-        }
-
-        // Vector-clock data-race detection across every pair of calls `(a, b)` with `a < b`.
-        for a in 0..call_accesses.len() {
-            for b in (a + 1)..call_accesses.len() {
-                let lane_a = call_accesses[a].lane;
-                let a_hb_b = clocks[b].get(&lane_a).copied().unwrap_or(0) > a;
-                if a_hb_b {
-                    continue;
-                }
-
-                // Concurrent calls across distinct lanes without transitive happens-before!
-                let mut reported_res: BTreeSet<ResourceId> = BTreeSet::new();
-                for (res_a, acc_a) in &call_accesses[a].resources {
-                    for (res_b, acc_b) in &call_accesses[b].resources {
-                        if res_a == res_b
-                            && (acc_a.is_write() || acc_b.is_write())
-                            && reported_res.insert(res_a.clone())
-                        {
-                            self.errors.push(Diagnostic::verify(
-                                format!("{p_subj}.calls[{a},{b}]"),
-                                "ordered via same lane or `after` dependency",
-                                format!(
-                                    "concurrent access to {res_a:?} on lane {} ({acc_a:?}) and lane {} ({acc_b:?})",
-                                    call_accesses[a].lane, call_accesses[b].lane
-                                ),
-                                "multi-lane data race detected without happens-before ordering",
-                            ));
-                        }
-                    }
-                }
-
-                // Concurrent calls to the same op with non-empty op-private scratch race on scratch.
-                if call_accesses[a].op == call_accesses[b].op
-                    && let Some(op_decl) = self.graph.ops.get(&call_accesses[a].op)
-                    && !op_decl.implementation.scratch.is_empty()
-                {
-                    self.errors.push(Diagnostic::verify(
-                        format!("{p_subj}.calls[{a},{b}]"),
-                        "ordered invocations when op declares private scratch",
-                        format!(
-                            "concurrent calls to op `{}` on lane {} and lane {}",
-                            call_accesses[a].op, call_accesses[a].lane, call_accesses[b].lane
-                        ),
-                        "multi-lane op-private scratch race detected",
-                    ));
-                }
-            }
-        }
     }
 
-    fn check_load_time_const_expr(
+    #[allow(clippy::too_many_arguments)]
+    fn check_call_arg<'b>(
         &mut self,
-        is_load_time: bool,
         subject: &str,
-        expected: &str,
-        expr: &ScalarExpr,
+        pid: ProgramId,
+        prog_kind: ProgramKind,
+        call: &CallDecl,
+        expected_kind: ParamKind,
+        access: Access,
+        arg: &'b CallArg,
+        written_workspaces: &mut BTreeSet<BufId>,
+        summary: &mut CallAccessSummary,
+        out_dim: &mut Option<&'b DimExpr>,
+        out_buf_info: &mut Option<(BufId, u64)>,
     ) {
-        if !is_load_time {
-            return;
-        }
-        let mut arg_vars = BTreeSet::new();
-        expr.collect_vars(&mut arg_vars);
-        if !arg_vars.is_empty() {
-            self.errors.push(Diagnostic::verify(
-                subject,
-                expected,
-                format!("depends on vars {arg_vars:?}"),
-                "load-time Derive and Once programs cannot depend on runtime step vars",
-            ));
-        }
-    }
+        match (expected_kind, arg) {
+            (ParamKind::Buffer { dtype: exp_dt }, CallArg::Buffer { buf, byte_offset }) => {
+                let Some(buf_decl) = self.graph.buf(*buf) else {
+                    self.errors.push(Diagnostic::verify(
+                        subject,
+                        format!("BufId in 0..{}", self.graph.buffers.len()),
+                        buf.to_string(),
+                        "call argument references undeclared BufId",
+                    ));
+                    return;
+                };
+                self.used_buffers.insert(*buf);
 
-    fn check_resource_offset_bounds(
-        &mut self,
-        a_subj: &str,
-        op_name: &str,
-        param_name: &str,
-        resource_label: &str,
-        (kind_label, bound_desc): (&str, &str),
-        (off, cap): (u64, u64),
-    ) {
-        let launch_off = self
-            .op_param_max_offsets
-            .get(op_name)
-            .and_then(|m| m.get(param_name))
-            .copied()
-            .unwrap_or(0);
-        let combined_off = off.checked_add(launch_off);
-        if off >= cap {
-            self.errors.push(Diagnostic::verify(
-                format!("{a_subj}.byte_offset"),
-                format!("< {resource_label} ({cap} bytes)"),
-                format!("{off} bytes"),
-                format!("call {kind_label} byte_offset reaches or exceeds {bound_desc}"),
-            ));
-        } else if combined_off.is_none_or(|sum| sum >= cap) {
-            self.errors.push(Diagnostic::verify(
-                format!("{a_subj}.byte_offset"),
-                format!("call + launch byte_offset < {resource_label} ({cap} bytes)"),
-                format!("{off} + {launch_off} bytes"),
-                format!("combined call and launch byte_offset reaches or exceeds {bound_desc}"),
-            ));
-        }
-    }
+                if buf_decl.dtype != exp_dt {
+                    self.errors.push(Diagnostic::verify(
+                        format!("{subject}.dtype"),
+                        format!("{exp_dt:?}"),
+                        format!("{:?}", buf_decl.dtype),
+                        "buffer dtype does not match op parameter dtype",
+                    ));
+                }
 
-    fn record_resource_binding(
-        &self,
-        op_name: &str,
-        param: &OpParam,
-        res: ResourceId,
-        is_const_offset: bool,
-        offset_max: Option<u64>,
-        call_state: &mut CallCheckState<'a, '_>,
-    ) {
-        let exact_const_offset = if is_const_offset { offset_max } else { None };
-        let effective_offsets = if let Some(call_off) = exact_const_offset {
-            match self
-                .op_param_launch_offsets
-                .get(op_name)
-                .and_then(|m| m.get(&param.name))
-            {
-                Some(None) => None,
-                Some(Some(launch_offs)) if !launch_offs.is_empty() => {
-                    let mut combined = BTreeSet::new();
-                    let mut overflowed = false;
-                    for &l_off in launch_offs {
-                        if let Some(sum) = call_off.checked_add(l_off) {
-                            combined.insert(sum);
-                        } else {
-                            overflowed = true;
-                            break;
-                        }
+                if matches!(prog_kind, ProgramKind::Init) && !byte_offset.is_const() {
+                    self.errors.push(Diagnostic::verify(
+                        format!("{subject}.byte_offset"),
+                        "constant DimExpr in Init program",
+                        "dynamic expr",
+                        "Init programs cannot use runtime vars in byte_offset",
+                    ));
+                }
+                let max_off = self.check_graph_expr(&format!("{subject}.byte_offset"), byte_offset);
+                if let (Some(off), Some(&cap)) = (max_off, self.buffer_max_bytes.get(buf)) {
+                    if off >= cap {
+                        self.errors.push(Diagnostic::verify(
+                            format!("{subject}.byte_offset"),
+                            format!("< buffer max size {cap}"),
+                            format!("{off}"),
+                            "call byte_offset reaches or exceeds buffer capacity",
+                        ));
                     }
-                    if overflowed { None } else { Some(combined) }
-                }
-                _ => Some(BTreeSet::from([call_off])),
-            }
-        } else {
-            None
-        };
-        call_state.seen_bindings.push(CallBinding {
-            resource: res.clone(),
-            base_offset: exact_const_offset,
-            effective_offsets,
-            access: param.access,
-            param_name: param.name.clone(),
-        });
-        call_state.summary.resources.push((res, param.access));
-    }
-
-    fn check_call_arg(
-        &mut self,
-        param: &'a OpParam,
-        arg: &CallArg,
-        written_buffers: &BTreeSet<String>,
-        call_state: &mut CallCheckState<'a, '_>,
-    ) {
-        let prog_kind = call_state.prog_kind;
-        let call = call_state.call;
-        let a_subj = format!("{}.args.{}", call_state.c_subj, param.name);
-        let is_load_time = matches!(prog_kind, ProgramKind::Derive | ProgramKind::Once);
-        match (&param.kind, arg) {
-            (ParamKind::Buffer { dtype: expected_dt }, CallArg::Buffer { name, byte_offset }) => {
-                self.check_load_time_const_expr(
-                    is_load_time,
-                    &format!("{a_subj}.byte_offset"),
-                    "constant byte_offset in load-time Derive/Once program",
-                    byte_offset,
-                );
-                let offset_max = self.check_expr(&format!("{a_subj}.byte_offset"), byte_offset);
-                let Some(buf) = self.graph.buffers.get(name) else {
-                    self.errors.push(Diagnostic::verify(
-                        a_subj,
-                        "declared buffer name",
-                        name,
-                        "call argument references undeclared buffer",
-                    ));
-                    return;
-                };
-                if is_load_time && self.buffer_has_vars.contains(name) {
-                    self.errors.push(Diagnostic::verify(
-                        a_subj.clone(),
-                        "constant-sized buffer in load-time Derive/Once program",
-                        format!("buffer `{name}` size_bytes depends on runtime step vars"),
-                        "load-time Derive and Once programs cannot bind buffers whose size_bytes depends on runtime step vars",
-                    ));
-                }
-                if buf.dtype != *expected_dt {
-                    self.errors.push(Diagnostic::verify(
-                        format!("{a_subj}.dtype"),
-                        format!("{expected_dt:?}"),
-                        format!("{:?}", buf.dtype),
-                        format!(
-                            "buffer `{name}` dtype does not match parameter `{}`",
-                            param.name
-                        ),
-                    ));
-                }
-                let is_const_offset = byte_offset.is_const();
-                if let (Some(off), Some(&cap)) = (offset_max, self.buffer_max_bytes.get(name)) {
-                    self.check_resource_offset_bounds(
-                        &a_subj,
-                        &call.op,
-                        &param.name,
-                        &format!("buffer `{name}` size"),
-                        ("buffer", "buffer size bound"),
-                        (off, cap),
-                    );
-                    call_state.param_bound_buf_bounds.insert(
-                        param.name.as_str(),
-                        (name.clone(), is_const_offset, off, cap),
-                    );
+                    *out_buf_info = Some((*buf, off));
                 }
 
-                // Buffer lifecycle & mutability checks.
                 self.check_buffer_access_rules(
-                    &BufferAccessCheck {
-                        subject: &a_subj,
-                        prog_kind,
-                        lane: call.lane,
-                        buf_name: name,
-                        buf,
-                        access: param.access,
-                    },
-                    written_buffers,
+                    subject,
+                    pid,
+                    prog_kind,
+                    call.lane,
+                    *buf,
+                    buf_decl,
+                    access,
+                    written_workspaces,
                 );
-                self.used_buffers.insert(name.clone());
-                self.record_resource_binding(
-                    &call.op,
-                    param,
-                    ResourceId::Buffer(name.clone()),
-                    is_const_offset,
-                    offset_max,
-                    call_state,
-                );
+                summary.resources.push((
+                    ResourceKey::Buffer(*buf),
+                    access,
+                    format!("buffer `{}`", buf_decl.name),
+                ));
             }
-            (ParamKind::State, CallArg::State { name, byte_offset }) => {
-                self.check_load_time_const_expr(
-                    is_load_time,
-                    &format!("{a_subj}.byte_offset"),
-                    "constant byte_offset in load-time Derive/Once program",
-                    byte_offset,
-                );
-                let offset_max = self.check_expr(&format!("{a_subj}.byte_offset"), byte_offset);
-                let Some(state_decl) = self.graph.states.get(name) else {
+            (ParamKind::State, CallArg::State { state, byte_offset }) => {
+                let Some(st_decl) = self.graph.state(*state) else {
                     self.errors.push(Diagnostic::verify(
-                        a_subj,
-                        "declared state name",
-                        name,
-                        "call argument references undeclared state",
+                        subject,
+                        format!("StateId in 0..{}", self.graph.states.len()),
+                        state.to_string(),
+                        "call argument references undeclared StateId",
                     ));
                     return;
                 };
-                let is_const_offset = byte_offset.is_const();
-                let unit_bytes = match state_decl.kind {
-                    StateKind::Paged {
-                        bytes_per_token,
-                        tokens_per_page,
-                    } => bytes_per_token.checked_mul(u64::from(tokens_per_page)),
-                    StateKind::PerSeq { bytes_per_seq } => Some(bytes_per_seq),
-                    StateKind::Fixed { bytes } => Some(bytes),
-                };
-                if let (Some(off), Some(cap)) = (offset_max, unit_bytes) {
-                    self.check_resource_offset_bounds(
-                        &a_subj,
-                        &call.op,
-                        &param.name,
-                        &format!("state `{name}` unit size"),
-                        ("state", "state unit byte size"),
-                        (off, cap),
-                    );
-                    call_state.param_bound_state_bounds.insert(
-                        param.name.as_str(),
-                        (name.clone(), is_const_offset, off, cap),
-                    );
-                }
-                self.used_states.insert(name.clone());
-                self.record_resource_binding(
-                    &call.op,
-                    param,
-                    ResourceId::State(name.clone()),
-                    is_const_offset,
-                    offset_max,
-                    call_state,
-                );
-            }
-            (ParamKind::Scalar { dtype }, CallArg::Scalar(expr)) => {
-                self.check_load_time_const_expr(
-                    is_load_time,
-                    &a_subj,
-                    "constant scalar in load-time Derive/Once program",
-                    expr,
-                );
-                if let (Some(bound), Some(max_val)) =
-                    (self.check_expr(&a_subj, expr), dtype.max_int_value())
-                    && bound > max_val
-                {
+                self.used_states.insert(*state);
+                if matches!(prog_kind, ProgramKind::Init) && !byte_offset.is_const() {
                     self.errors.push(Diagnostic::verify(
-                        a_subj,
-                        format!("<= {max_val} for {dtype:?}"),
-                        bound.to_string(),
-                        "scalar expression upper bound exceeds parameter dtype range",
+                        format!("{subject}.byte_offset"),
+                        "constant DimExpr in Init program",
+                        "dynamic expr",
+                        "Init programs cannot use runtime vars in state byte_offset",
+                    ));
+                }
+                let _ = self.check_graph_expr(&format!("{subject}.byte_offset"), byte_offset);
+                if matches!(prog_kind, ProgramKind::Step { .. }) && access.is_write() {
+                    self.per_step_has_observable_write.insert(pid, true);
+                }
+                summary.resources.push((
+                    ResourceKey::State(*state),
+                    access,
+                    format!("state `{}`", st_decl.name),
+                ));
+            }
+            (ParamKind::Dim, CallArg::Dim(expr)) => {
+                if matches!(prog_kind, ProgramKind::Init) && !expr.is_const() {
+                    self.errors.push(Diagnostic::verify(
+                        subject,
+                        "constant DimExpr in Init program",
+                        "dynamic expr",
+                        "Init programs cannot bind runtime vars to Dim parameters",
+                    ));
+                }
+                let _ = self.check_graph_expr(subject, expr);
+                *out_dim = Some(expr);
+            }
+            (ParamKind::Const { dtype: exp_dt }, CallArg::Const(val)) => {
+                if val.dtype() != exp_dt {
+                    self.errors.push(Diagnostic::verify(
+                        subject,
+                        format!("ScalarConst of dtype {exp_dt:?}"),
+                        format!("{:?}", val.dtype()),
+                        "constant scalar argument dtype does not match op parameter",
                     ));
                 }
             }
-            (expected_kind, actual_arg) => {
+            (expected, actual) => {
                 self.errors.push(Diagnostic::verify(
-                    a_subj,
-                    format!("{expected_kind:?}"),
-                    call_arg_kind_label(actual_arg),
-                    format!("argument kind mismatch for parameter `{}`", param.name),
+                    subject,
+                    format!("{expected:?}"),
+                    format!("{actual:?}"),
+                    "call argument kind does not match op parameter kind",
                 ));
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_buffer_access_rules(
         &mut self,
-        check: &BufferAccessCheck<'_>,
-        written_buffers: &BTreeSet<String>,
+        subject: &str,
+        pid: ProgramId,
+        prog_kind: ProgramKind,
+        lane: u32,
+        buf_id: BufId,
+        buf: &BufferDecl,
+        access: Access,
+        written_workspaces: &mut BTreeSet<BufId>,
     ) {
-        let BufferAccessCheck {
-            subject,
-            prog_kind,
-            lane,
-            buf_name,
-            buf,
-            access,
-        } = *check;
-        match &buf.kind {
-            BufferKind::Input { .. } => {
-                if !matches!(prog_kind, ProgramKind::Step { .. }) {
+        match prog_kind {
+            ProgramKind::Init => match buf.kind {
+                BufferKind::Staging => {
+                    if access.is_write() {
+                        self.errors.push(Diagnostic::verify(
+                            subject,
+                            "read-only access on Staging buffer",
+                            format!("{access:?}"),
+                            "Staging buffer is read-only inside Init programs",
+                        ));
+                    }
+                }
+                BufferKind::Weight { origin } => {
+                    if access.is_write() {
+                        if origin == WeightOrigin::External {
+                            self.errors.push(Diagnostic::verify(
+                                subject,
+                                "read-only access on External Weight buffer",
+                                format!("{access:?}"),
+                                "External Weight buffer cannot be overwritten in Init",
+                            ));
+                        } else {
+                            self.init_written_weights.insert(buf_id);
+                        }
+                    }
+                }
+                BufferKind::Carry => {
+                    if access.is_write() {
+                        self.written_carry_buffers.insert(buf_id);
+                    }
+                }
+                BufferKind::Peer { .. } => {
+                    if access.is_write() {
+                        self.errors.push(Diagnostic::verify(
+                            subject,
+                            "read-only access on Peer table",
+                            format!("{access:?}"),
+                            "Peer table buffer is read-only",
+                        ));
+                    }
+                    if lane != 0 {
+                        self.errors.push(Diagnostic::verify(
+                            subject,
+                            "lane 0",
+                            format!("lane {lane}"),
+                            "Peer table access is restricted to lane 0",
+                        ));
+                    }
+                }
+                BufferKind::Workspace => {
+                    if access.is_read() && !written_workspaces.contains(&buf_id) {
+                        self.errors.push(Diagnostic::verify(
+                            subject,
+                            "Workspace written before read",
+                            format!("read of unwritten `{}`", buf.name),
+                            "Workspace buffer read before any write in Init program",
+                        ));
+                    }
+                    if access.is_write() {
+                        written_workspaces.insert(buf_id);
+                    }
+                }
+                BufferKind::Io(_) => {
                     self.errors.push(Diagnostic::verify(
                         subject,
-                        "Input buffer accessed only in ProgramKind::Step",
-                        format!("`{buf_name}` in {prog_kind:?}"),
-                        "step Input buffers are not available in load-time Derive/Once programs",
+                        "Weight, Staging, Carry, Workspace, or Peer buffer in Init",
+                        format!("Io buffer `{}`", buf.name),
+                        "Init programs cannot access per-step Io buffers",
                     ));
                 }
-                if access.is_write() {
+            },
+            ProgramKind::Step { .. } => match buf.kind {
+                BufferKind::Io(Access::In) => {
+                    if access.is_write() {
+                        self.errors.push(Diagnostic::verify(
+                            subject,
+                            "read-only access on Io(In) buffer",
+                            format!("{access:?}"),
+                            "cannot write to read-only Io(In) buffer",
+                        ));
+                    }
+                }
+                BufferKind::Io(Access::Out) => {
+                    if access.is_read() && !written_workspaces.contains(&buf_id) {
+                        self.errors.push(Diagnostic::verify(
+                            subject,
+                            "write-only (or written-before-read) access on Io(Out) buffer",
+                            format!("{access:?}"),
+                            "cannot read unwritten Io(Out) buffer in Step",
+                        ));
+                    }
+                    if access.is_write() {
+                        written_workspaces.insert(buf_id);
+                        self.step_written_buffers.insert(buf_id);
+                        self.per_step_has_observable_write.insert(pid, true);
+                    }
+                }
+                BufferKind::Io(Access::InOut) => {
+                    if access.is_write() {
+                        self.step_written_buffers.insert(buf_id);
+                        self.per_step_has_observable_write.insert(pid, true);
+                    }
+                }
+                BufferKind::Weight { .. } => {
+                    if access.is_write() {
+                        self.errors.push(Diagnostic::verify(
+                            subject,
+                            "read-only access on Weight in Step",
+                            format!("{access:?}"),
+                            "Step programs cannot write to Weight buffers",
+                        ));
+                    }
+                }
+                BufferKind::Staging => {
                     self.errors.push(Diagnostic::verify(
                         subject,
-                        "ParamAccess::In for Input buffer",
-                        format!("{access:?} on `{buf_name}`"),
-                        "cannot write to read-only Input buffer",
+                        "Staging used only in Init",
+                        format!("Staging `{}` in Step", buf.name),
+                        "Staging buffers are freed after Init and cannot be accessed in Step",
+                    ));
+                }
+                BufferKind::Workspace => {
+                    if access.is_read() && !written_workspaces.contains(&buf_id) {
+                        self.errors.push(Diagnostic::verify(
+                            subject,
+                            "Workspace written before read",
+                            format!("read of unwritten `{}`", buf.name),
+                            "Workspace buffer read before any write in Step program",
+                        ));
+                    }
+                    if access.is_write() {
+                        written_workspaces.insert(buf_id);
+                    }
+                }
+                BufferKind::Carry => {
+                    if access.is_write() {
+                        self.written_carry_buffers.insert(buf_id);
+                        self.per_step_has_observable_write.insert(pid, true);
+                    }
+                }
+                BufferKind::Peer { .. } => {
+                    if access.is_write() {
+                        self.errors.push(Diagnostic::verify(
+                            subject,
+                            "read-only access on Peer table",
+                            format!("{access:?}"),
+                            "Peer table buffer is read-only",
+                        ));
+                    }
+                    if lane != 0 {
+                        self.errors.push(Diagnostic::verify(
+                            subject,
+                            "lane 0",
+                            format!("lane {lane}"),
+                            "Peer table access is restricted to lane 0",
+                        ));
+                    }
+                }
+            },
+        }
+    }
+
+    fn check_call_op_bounds(
+        &mut self,
+        c_subj: &str,
+        prog_kind: ProgramKind,
+        op: &OpDecl,
+        dim_bindings: &[Option<&DimExpr>],
+        param_buf_info: &[Option<(BufId, u64)>],
+    ) {
+        // Compute static upper bounds for each op-local temp at this call site.
+        let mut local_max_bytes: Vec<Option<u64>> = Vec::with_capacity(op.locals.len());
+        for (l_idx, local) in op.locals.iter().enumerate() {
+            let total_expr = DimExpr::product(&local.shape);
+            let sub = total_expr
+                .substitute_params(dim_bindings)
+                .ok()
+                .and_then(|e| {
+                    if matches!(prog_kind, ProgramKind::Init) && !e.is_const() {
+                        None
+                    } else {
+                        e.max_bound(&self.graph.vars).ok()
+                    }
+                })
+                .and_then(|elems| local.dtype.bytes_for_elements(elems));
+            if sub == Some(0) {
+                self.errors.push(Diagnostic::verify(
+                    format!("{c_subj}.locals[{l_idx}]"),
+                    ">= 1 byte",
+                    "0 bytes",
+                    "op local temp evaluates to 0 bytes at call site",
+                ));
+            }
+            local_max_bytes.push(sub);
+        }
+
+        // Check `when` coverage against the call-site Dim parameter upper bound.
+        let mut when_ranges: Vec<(u64, u64)> = Vec::new();
+        let mut when_param = None;
+        for spec in &op.launches {
+            if let Some(w) = spec.when {
+                when_param = Some(w.param);
+                if w.min >= 1 && w.min <= w.max {
+                    when_ranges.push((w.min, w.max));
+                }
+            }
+        }
+        if let Some(p_idx) = when_param
+            && let Some(Some(bound_expr)) = dim_bindings.get(p_idx.index())
+            && let Ok(p_max) = bound_expr.max_bound(&self.graph.vars)
+            && !when_ranges.is_empty()
+        {
+            when_ranges.sort_unstable();
+            when_ranges.dedup();
+            let mut covered_up_to = 0u64;
+            for (lo, hi) in when_ranges {
+                if lo > covered_up_to + 1 {
+                    self.errors.push(Diagnostic::verify(
+                        format!("{c_subj}.when"),
+                        format!("contiguous coverage of 1..={p_max}"),
+                        format!("gap at {}..={}", covered_up_to + 1, lo - 1),
+                        "when-tiled launches leave a gap within call-site Dim range",
+                    ));
+                    break;
+                }
+                covered_up_to = covered_up_to.max(hi);
+            }
+            if covered_up_to < p_max {
+                self.errors.push(Diagnostic::verify(
+                    format!("{c_subj}.when"),
+                    format!("coverage up to {p_max}"),
+                    format!("covered only up to {covered_up_to}"),
+                    "when-tiled launches do not cover full call-site Dim upper bound",
+                ));
+            }
+        }
+
+        // Check each launch action's substituted grid, scalar bounds, offsets, GEMM & TMA footprints.
+        for (l_idx, spec) in op.launches.iter().enumerate() {
+            let l_subj = format!("{c_subj}.launches[{l_idx}]");
+            match &spec.action {
+                LaunchAction::Kernel {
+                    grid,
+                    shared_mem,
+                    args,
+                    ..
+                } => {
+                    let limits = [MAX_GRID_DIM_X, MAX_GRID_DIM_YZ, MAX_GRID_DIM_YZ];
+                    for (axis, g_expr) in grid.iter().enumerate() {
+                        if let Ok(sub) = g_expr.substitute_params(dim_bindings) {
+                            if let Ok(max_g) = sub.max_bound(&self.graph.vars)
+                                && max_g > limits[axis]
+                            {
+                                self.errors.push(Diagnostic::verify(
+                                    format!("{l_subj}.grid[{axis}]"),
+                                    format!("<= {}", limits[axis]),
+                                    max_g.to_string(),
+                                    "grid dimension upper bound exceeds CUDA hardware limit",
+                                ));
+                            }
+                            if let Ok(min_g) = sub.min_bound(&self.graph.vars)
+                                && min_g == 0
+                            {
+                                self.errors.push(Diagnostic::verify(
+                                    format!("{l_subj}.grid[{axis}]"),
+                                    ">= 1",
+                                    "0",
+                                    "grid dimension lower bound can evaluate to 0",
+                                ));
+                            }
+                        }
+                    }
+                    if let Ok(sub) = shared_mem.substitute_params(dim_bindings)
+                        && let Err(err) = sub.max_bound(&self.graph.vars)
+                    {
+                        self.errors.push(Diagnostic::verify(
+                            format!("{l_subj}.shared_mem"),
+                            "bounded u64 shared memory size",
+                            err.to_string(),
+                            "shared memory expression overflows at call site",
+                        ));
+                    }
+                    for (a_idx, arg) in args.iter().enumerate() {
+                        self.check_call_kernel_arg(
+                            &format!("{l_subj}.args[{a_idx}]"),
+                            arg,
+                            dim_bindings,
+                            param_buf_info,
+                            &local_max_bytes,
+                        );
+                    }
+                }
+                LaunchAction::Gemm {
+                    a, b, d, m, n, k, ..
+                } => {
+                    let m_max = m
+                        .substitute_params(dim_bindings)
+                        .ok()
+                        .and_then(|e| e.max_bound(&self.graph.vars).ok());
+                    let n_max = n
+                        .substitute_params(dim_bindings)
+                        .ok()
+                        .and_then(|e| e.max_bound(&self.graph.vars).ok());
+                    let k_max = k
+                        .substitute_params(dim_bindings)
+                        .ok()
+                        .and_then(|e| e.max_bound(&self.graph.vars).ok());
+                    if let (Some(mv), Some(nv), Some(kv)) = (m_max, n_max, k_max) {
+                        if mv == 0 || nv == 0 || kv == 0 {
+                            self.errors.push(Diagnostic::verify(
+                                &l_subj,
+                                "positive GEMM dimensions m, n, k",
+                                format!("m={mv}, n={nv}, k={kv}"),
+                                "GEMM dimensions must be positive",
+                            ));
+                        }
+                        if let Some(a_dt) = resource_dtype(op, a.resource)
+                            && let Some(bytes) =
+                                mv.checked_mul(kv).and_then(|c| a_dt.bytes_for_elements(c))
+                        {
+                            self.check_slice_footprint(
+                                &format!("{l_subj}.a"),
+                                a,
+                                bytes,
+                                dim_bindings,
+                                param_buf_info,
+                                &local_max_bytes,
+                            );
+                        }
+                        if let Some(b_dt) = resource_dtype(op, b.resource)
+                            && let Some(bytes) =
+                                kv.checked_mul(nv).and_then(|c| b_dt.bytes_for_elements(c))
+                        {
+                            self.check_slice_footprint(
+                                &format!("{l_subj}.b"),
+                                b,
+                                bytes,
+                                dim_bindings,
+                                param_buf_info,
+                                &local_max_bytes,
+                            );
+                        }
+                        if let Some(d_dt) = resource_dtype(op, d.resource)
+                            && let Some(bytes) =
+                                mv.checked_mul(nv).and_then(|c| d_dt.bytes_for_elements(c))
+                        {
+                            self.check_slice_footprint(
+                                &format!("{l_subj}.d"),
+                                d,
+                                bytes,
+                                dim_bindings,
+                                param_buf_info,
+                                &local_max_bytes,
+                            );
+                        }
+                    }
+                }
+                LaunchAction::Collective {
+                    src, dst, count, ..
+                } => {
+                    if let Ok(sub) = count.substitute_params(dim_bindings)
+                        && let Ok(c_max) = sub.max_bound(&self.graph.vars)
+                    {
+                        if let Some(dt) = resource_dtype(op, src.resource)
+                            && let Some(bytes) = dt.bytes_for_elements(c_max)
+                        {
+                            self.check_slice_footprint(
+                                &format!("{l_subj}.src"),
+                                src,
+                                bytes,
+                                dim_bindings,
+                                param_buf_info,
+                                &local_max_bytes,
+                            );
+                        }
+                        if let Some(dt) = resource_dtype(op, dst.resource)
+                            && let Some(bytes) = dt.bytes_for_elements(c_max)
+                        {
+                            self.check_slice_footprint(
+                                &format!("{l_subj}.dst"),
+                                dst,
+                                bytes,
+                                dim_bindings,
+                                param_buf_info,
+                                &local_max_bytes,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_call_kernel_arg(
+        &mut self,
+        subject: &str,
+        arg: &KernelArg,
+        dim_bindings: &[Option<&DimExpr>],
+        param_buf_info: &[Option<(BufId, u64)>],
+        local_max_bytes: &[Option<u64>],
+    ) {
+        match arg {
+            KernelArg::Slice(slice) => {
+                self.check_slice_footprint(
+                    subject,
+                    slice,
+                    1,
+                    dim_bindings,
+                    param_buf_info,
+                    local_max_bytes,
+                );
+            }
+            KernelArg::Dim { expr, dtype } => {
+                if let Ok(sub) = expr.substitute_params(dim_bindings)
+                    && let Ok(max_val) = sub.max_bound(&self.graph.vars)
+                    && let Some(max_int) = dtype.max_int_value()
+                    && max_val > max_int
+                {
+                    self.errors.push(Diagnostic::verify(
+                        subject,
+                        format!("<= {max_int} (for {dtype:?})"),
+                        max_val.to_string(),
+                        "scalar dimension upper bound overflows target integer dtype",
                     ));
                 }
             }
-            BufferKind::Source { .. } => {
-                if !matches!(prog_kind, ProgramKind::Derive) {
-                    self.errors.push(Diagnostic::verify(
-                        subject,
-                        "Source buffer accessed only in ProgramKind::Derive",
-                        format!("`{buf_name}` in {prog_kind:?}"),
-                        "load-time Source buffers may only be read in Derive programs",
-                    ));
-                }
-                if access.is_write() {
-                    self.errors.push(Diagnostic::verify(
-                        subject,
-                        "ParamAccess::In for Source buffer",
-                        format!("{access:?} on `{buf_name}`"),
-                        "cannot write to read-only Source buffer",
-                    ));
+            KernelArg::Const(_) | KernelArg::ParamConst(_) => {}
+            KernelArg::Pack(pack) => {
+                for (f_idx, field) in pack.fields.iter().enumerate() {
+                    self.check_call_kernel_arg(
+                        &format!("{subject}.fields[{f_idx}]"),
+                        &field.value,
+                        dim_bindings,
+                        param_buf_info,
+                        local_max_bytes,
+                    );
                 }
             }
-            BufferKind::Weight { .. } => {
-                if access.is_write() && matches!(prog_kind, ProgramKind::Step { .. }) {
-                    self.errors.push(Diagnostic::verify(
-                        subject,
-                        "ParamAccess::In for Weight buffer in Step program",
-                        format!("{access:?} on `{buf_name}`"),
-                        "Weight buffers are read-only during Step execution (writable only in Derive/Once)",
-                    ));
+            KernelArg::TensorMap(tm) => {
+                self.check_call_tensormap_bounds(subject, tm, param_buf_info, local_max_bytes);
+            }
+        }
+    }
+
+    fn check_slice_footprint(
+        &mut self,
+        subject: &str,
+        slice: &ResourceSlice,
+        required_bytes: u64,
+        dim_bindings: &[Option<&DimExpr>],
+        param_buf_info: &[Option<(BufId, u64)>],
+        local_max_bytes: &[Option<u64>],
+    ) {
+        let Some(launch_off) = slice
+            .byte_offset
+            .substitute_params(dim_bindings)
+            .ok()
+            .and_then(|e| e.max_bound(&self.graph.vars).ok())
+        else {
+            return;
+        };
+
+        match slice.resource {
+            OpResource::Param(p_idx) => {
+                if let Some(Some((buf_id, call_off))) = param_buf_info.get(p_idx.index())
+                    && let Some(&cap) = self.buffer_max_bytes.get(buf_id)
+                {
+                    let end = call_off
+                        .checked_add(launch_off)
+                        .and_then(|o| o.checked_add(required_bytes));
+                    if end.is_none_or(|e| e > cap) {
+                        self.errors.push(Diagnostic::verify(
+                            subject,
+                            format!("end <= buffer capacity {cap} bytes"),
+                            format!("offset {} + {} + {required_bytes}", call_off, launch_off),
+                            "resource slice exceeds bound buffer capacity at call site",
+                        ));
+                    }
                 }
             }
-            BufferKind::Peer { .. } => {
-                if !matches!(prog_kind, ProgramKind::Step { .. }) {
-                    self.errors.push(Diagnostic::verify(
-                        subject,
-                        "Peer buffer accessed only in ProgramKind::Step",
-                        format!("`{buf_name}` in {prog_kind:?}"),
-                        "Peer base-address table buffers are not available in load-time Derive/Once programs",
-                    ));
-                }
-                if lane != 0 {
-                    self.errors.push(Diagnostic::verify(
-                        subject,
-                        "lane 0 for Peer buffer access",
-                        format!("lane {lane} accessing `{buf_name}`"),
-                        "all Peer buffer accesses must execute on lane 0",
-                    ));
-                }
-                if access.is_write() {
-                    self.errors.push(Diagnostic::verify(
-                        subject,
-                        "ParamAccess::In for Peer address table buffer",
-                        format!("{access:?} on `{buf_name}`"),
-                        "Peer base-address table buffer is read-only",
-                    ));
+            OpResource::Local(l_idx) => {
+                if let Some(Some(cap)) = local_max_bytes.get(l_idx.index()) {
+                    let end = launch_off.checked_add(required_bytes);
+                    if end.is_none_or(|e| e > *cap) {
+                        self.errors.push(Diagnostic::verify(
+                            subject,
+                            format!("end <= local temp capacity {cap} bytes"),
+                            format!("offset {launch_off} + {required_bytes}"),
+                            "resource slice exceeds op-local temp capacity at call site",
+                        ));
+                    }
                 }
             }
-            BufferKind::Output { .. } => {
-                if !matches!(prog_kind, ProgramKind::Step { .. }) {
-                    self.errors.push(Diagnostic::verify(
-                        subject,
-                        "Output buffer accessed only in ProgramKind::Step",
-                        format!("`{buf_name}` in {prog_kind:?}"),
-                        "step Output buffers are not available in load-time Derive/Once programs",
-                    ));
-                }
-                if access.is_read() && !written_buffers.contains(buf_name) {
-                    self.errors.push(Diagnostic::verify(
-                        subject,
-                        format!("buffer `{buf_name}` written before read"),
-                        format!("read ({access:?}) before first write"),
-                        "read-before-write on uninitialized Workspace or Output buffer",
-                    ));
-                }
-            }
-            BufferKind::Workspace => {
-                if access.is_read() && !written_buffers.contains(buf_name) {
-                    self.errors.push(Diagnostic::verify(
-                        subject,
-                        format!("buffer `{buf_name}` written before read"),
-                        format!("read ({access:?}) before first write"),
-                        "read-before-write on uninitialized Workspace or Output buffer",
-                    ));
-                }
-            }
-            BufferKind::InOut => {
-                if !matches!(prog_kind, ProgramKind::Step { .. }) {
-                    self.errors.push(Diagnostic::verify(
-                        subject,
-                        "InOut buffer accessed only in ProgramKind::Step",
-                        format!("`{buf_name}` in {prog_kind:?}"),
-                        "step InOut buffers are not available in load-time Derive/Once programs",
-                    ));
-                }
-            }
-            BufferKind::Carry => {}
         }
     }
 
     fn check_call_tensormap_bounds(
         &mut self,
         subject: &str,
-        args: &[LaunchArg],
-        bound_bufs: &BTreeMap<&str, (String, bool, u64, u64)>,
-        bound_states: &BTreeMap<&str, (String, bool, u64, u64)>,
+        tm: &TensorMapDecl,
+        param_buf_info: &[Option<(BufId, u64)>],
+        local_max_bytes: &[Option<u64>],
     ) {
-        for arg in args {
-            match arg {
-                LaunchArg::TensorMap(tm) => {
-                    if let TensorMapBase::Param(ref pname) = tm.base {
-                        if let Some((buf_name, is_const_offset, off_max, buf_cap)) =
-                            bound_bufs.get(pname.as_str())
-                        {
-                            if !is_const_offset {
-                                self.errors.push(Diagnostic::verify(
-                                    format!("{subject}.tensormap({pname}).offset"),
-                                    "constant 16-byte aligned byte_offset",
-                                    format!("dynamic byte_offset on buffer `{buf_name}`"),
-                                    "TMA tensor map base buffer byte_offset must be constant for load-time descriptor encoding",
-                                ));
-                            } else if !off_max.is_multiple_of(TMA_ALIGNMENT_BYTES) {
-                                self.errors.push(Diagnostic::verify(
-                                    format!("{subject}.tensormap({pname}).offset"),
-                                    format!("multiple of {TMA_ALIGNMENT_BYTES} bytes"),
-                                    format!("{off_max} bytes"),
-                                    "TMA tensor map base buffer byte_offset must be 16-byte aligned",
-                                ));
-                            }
-                            if let Some(footprint) = tensormap_footprint_bytes(tm) {
-                                let end = off_max.checked_add(footprint);
-                                if end.is_none_or(|e| e > *buf_cap) {
-                                    self.errors.push(Diagnostic::verify(
-                                        format!("{subject}.tensormap({pname})"),
-                                        format!("offset + footprint <= buffer `{buf_name}` size ({buf_cap} bytes)"),
-                                        format!("{off_max} + {footprint} bytes"),
-                                        "TMA tensor map footprint exceeds bound buffer capacity",
-                                    ));
-                                }
-                            }
-                        } else if let Some((state_name, is_const_offset, off_max, _unit_cap)) =
-                            bound_states.get(pname.as_str())
-                        {
-                            if !is_const_offset {
-                                self.errors.push(Diagnostic::verify(
-                                    format!("{subject}.tensormap({pname}).offset"),
-                                    "constant 16-byte aligned byte_offset",
-                                    format!("dynamic byte_offset on state `{state_name}`"),
-                                    "TMA tensor map base state byte_offset must be constant for load-time descriptor encoding",
-                                ));
-                            } else if !off_max.is_multiple_of(TMA_ALIGNMENT_BYTES) {
-                                self.errors.push(Diagnostic::verify(
-                                    format!("{subject}.tensormap({pname}).offset"),
-                                    format!("multiple of {TMA_ALIGNMENT_BYTES} bytes"),
-                                    format!("{off_max} bytes"),
-                                    "TMA tensor map base state byte_offset must be 16-byte aligned",
-                                ));
-                            }
-                        }
-                    }
-                }
-                LaunchArg::Pack(pack) => {
-                    for field in &pack.fields {
-                        self.check_call_tensormap_bounds(
-                            subject,
-                            std::slice::from_ref(field.value.as_ref()),
-                            bound_bufs,
-                            bound_states,
-                        );
-                    }
-                }
-                LaunchArg::Param { .. } | LaunchArg::Scratch { .. } | LaunchArg::Scalar { .. } => {}
-            }
-        }
-    }
-
-    fn check_call_cublaslt_bounds(
-        &mut self,
-        subject: &str,
-        call: &CallDecl,
-        op_decl: &OpDecl,
-        launch: &LaunchDecl,
-        bound_bufs: &BTreeMap<&str, (String, bool, u64, u64)>,
-    ) {
-        if launch.args.len() != 6 {
-            return;
-        }
-        let mut var_mins: BTreeMap<String, u64> = BTreeMap::new();
-        if let Some(ref when) = launch.when
-            && when.min >= 1
-            && when.min <= when.max
-        {
-            var_mins.insert(when.var.clone(), when.min);
-        }
-
-        let resolve_dim =
-            |arg: &LaunchArg, dim_label: &str, errors: &mut VerifyErrors| -> Option<u64> {
-                let expr = match arg {
-                    LaunchArg::Scalar { expr, .. } => expr,
-                    LaunchArg::Param { name, .. } => match call.args.get(name) {
-                        Some(CallArg::Scalar(e)) => e,
-                        _ => return None,
-                    },
-                    _ => return None,
-                };
-                if matches!(expr.min_bound(&self.graph.vars, &var_mins), Ok(0)) {
-                    errors.push(Diagnostic::verify(
-                        format!("{subject}.{dim_label}"),
-                        "runtime minimum >= 1",
-                        "0",
-                        "CublasLtGemm call dimension can evaluate to 0 at runtime",
-                    ));
-                }
-                expr.max_bound(&self.graph.vars).ok()
-            };
-
-        let m_max = resolve_dim(&launch.args[3], "m", &mut self.errors);
-        let n_max = resolve_dim(&launch.args[4], "n", &mut self.errors);
-        let k_max = resolve_dim(&launch.args[5], "k", &mut self.errors);
-        let (Some(m), Some(n), Some(k)) = (m_max, n_max, k_max) else {
+        let Some(footprint) = tensormap_footprint_bytes(tm) else {
             return;
         };
-
-        let expected_elems = [
-            ("A", m.checked_mul(k)),
-            ("B", k.checked_mul(n)),
-            ("D", m.checked_mul(n)),
-        ];
-        for (idx, (label, elems_opt)) in expected_elems.into_iter().enumerate() {
-            let Some(elems) = elems_opt else {
-                self.errors.push(Diagnostic::verify(
-                    format!("{subject}.{label}"),
-                    "element count fitting in u64",
-                    "overflow",
-                    "CublasLtGemm matrix element count overflows u64",
-                ));
-                continue;
-            };
-            let mat_info: Option<(String, DType, u64, u64)> = (|| match &launch.args[idx] {
-                LaunchArg::Param { name, byte_offset } => {
-                    let launch_off = byte_offset.max_bound(&self.graph.vars).ok()?;
-                    let (buf_name, _, call_off, cap) = bound_bufs.get(name.as_str())?;
-                    let dt = self.graph.buffers.get(buf_name)?.dtype;
-                    Some((
-                        buf_name.clone(),
-                        dt,
-                        call_off.checked_add(launch_off)?,
-                        *cap,
-                    ))
-                }
-                LaunchArg::Scratch { name, byte_offset } => {
-                    let launch_off = byte_offset.max_bound(&self.graph.vars).ok()?;
-                    let scratch = op_decl.implementation.scratch.get(name)?;
-                    let cap = scratch.size_bytes.max_bound(&self.graph.vars).ok()?;
-                    Some((format!("scratch.{name}"), scratch.dtype, launch_off, cap))
-                }
-                _ => None,
-            })();
-            if let Some((buf_label, dt, total_off, cap)) = mat_info {
-                let needed = dt
-                    .bytes_for_elements(elems)
-                    .and_then(|b| total_off.checked_add(b));
-                if needed.is_none_or(|end| end > cap) {
+        match tm.base {
+            OpResource::Param(p_idx) => {
+                if let Some(Some((buf_id, call_off))) = param_buf_info.get(p_idx.index())
+                    && let Some(&cap) = self.buffer_max_bytes.get(buf_id)
+                    && call_off.checked_add(footprint).is_none_or(|end| end > cap)
+                {
                     self.errors.push(Diagnostic::verify(
-                        format!("{subject}.{label}"),
-                        format!("offset + matrix bytes <= `{buf_label}` size ({cap} bytes)"),
-                        format!(
-                            "offset={total_off} + {elems} {:?} elements (end={needed:?})",
-                            dt
-                        ),
-                        "CublasLtGemm matrix footprint exceeds bound buffer capacity",
+                        subject,
+                        format!("TMA footprint <= buffer capacity {cap} bytes"),
+                        format!("offset {call_off} + footprint {footprint}"),
+                        "TensorMap footprint exceeds bound buffer capacity",
+                    ));
+                }
+            }
+            OpResource::Local(l_idx) => {
+                if let Some(Some(cap)) = local_max_bytes.get(l_idx.index())
+                    && footprint > *cap
+                {
+                    self.errors.push(Diagnostic::verify(
+                        subject,
+                        format!("TMA footprint <= local temp capacity {cap} bytes"),
+                        format!("footprint {footprint}"),
+                        "TensorMap footprint exceeds op-local temp capacity",
                     ));
                 }
             }
@@ -946,39 +854,12 @@ impl<'a> VerifyCtx<'a> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum ResourceId {
-    Buffer(String),
-    State(String),
-}
-
-struct CallBinding {
-    resource: ResourceId,
-    base_offset: Option<u64>,
-    effective_offsets: Option<BTreeSet<u64>>,
-    access: ParamAccess,
-    param_name: String,
-}
-
-struct CallAccessSummary {
-    op: String,
-    lane: u32,
-    resources: Vec<(ResourceId, ParamAccess)>,
-}
-
-fn merge_clock(dst: &mut BTreeMap<u32, usize>, src: &BTreeMap<u32, usize>) {
-    for (&lane, &tick) in src {
-        let entry = dst.entry(lane).or_insert(0);
-        if tick > *entry {
-            *entry = tick;
-        }
-    }
-}
-
-fn call_arg_kind_label(arg: &CallArg) -> &'static str {
-    match arg {
-        CallArg::Buffer { .. } => "Buffer",
-        CallArg::State { .. } => "State",
-        CallArg::Scalar(_) => "Scalar",
+fn resource_dtype(op: &OpDecl, res: OpResource) -> Option<DType> {
+    match res {
+        OpResource::Param(p_idx) => match op.params.get(p_idx.index())?.kind {
+            ParamKind::Buffer { dtype } => Some(dtype),
+            _ => None,
+        },
+        OpResource::Local(l_idx) => Some(op.locals.get(l_idx.index())?.dtype),
     }
 }

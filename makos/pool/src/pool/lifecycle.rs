@@ -27,7 +27,7 @@ impl Pool {
         stream: Option<StreamId>,
     ) -> Result<(Checkpoint, CopyPlan), PoolError> {
         self.check_pool_id(lease.pool_id)?;
-        let tpp = self.config.tokens_per_page as usize;
+        let tpp = self.config.tokens_per_page() as usize;
         let (full_pages, rem) = if self.is_unpaged() {
             (0, 0)
         } else {
@@ -151,7 +151,7 @@ impl Pool {
 
         let ckpt = Checkpoint {
             pool_id: self.id,
-            tokens_per_page: self.config.tokens_per_page,
+            tokens_per_page: self.config.tokens_per_page(),
             token_len: lease.filled_len,
             chain: ckpt_chain,
             slot: ckpt_slot,
@@ -190,14 +190,14 @@ impl Pool {
                 ),
             });
         }
-        if self.config.has_per_seq && split_len != parent.filled_len {
+        if self.config.has_per_seq() && split_len != parent.filled_len {
             return Err(PoolError::PerSeqTruncationForbidden {
                 requested_len: split_len,
                 exact_len: parent.filled_len,
             });
         }
 
-        let tpp = self.config.tokens_per_page as usize;
+        let tpp = self.config.tokens_per_page() as usize;
         let (full_pages, rem) = if self.is_unpaged() {
             (0, 0)
         } else {
@@ -209,14 +209,14 @@ impl Pool {
             .page_table
             .len()
             .saturating_add(child_needed_writable);
-        let combined_slots = if self.config.has_per_seq { 2 } else { 0 };
+        let combined_slots = if self.config.has_per_seq() { 2 } else { 0 };
 
         let (child_reserved, child_slot) = self.reserve_atomic(
             cache,
             combined_pages.max(child_total_pages),
             child_needed_writable,
             combined_slots,
-            self.config.has_per_seq,
+            self.config.has_per_seq(),
         )?;
 
         if full_pages > parent.shared_pages
@@ -288,7 +288,7 @@ impl Pool {
 
         let child = Lease {
             pool_id: self.id,
-            tokens_per_page: self.config.tokens_per_page,
+            tokens_per_page: self.config.tokens_per_page(),
             unpaged: self.is_unpaged(),
             shared_chain: child_shared_chain,
             shared_pages: full_pages,
@@ -316,7 +316,7 @@ impl Pool {
         self.check_pool_id(lease.pool_id)?;
         self.check_pool_id(checkpoint.pool_id)?;
 
-        let tpp = self.config.tokens_per_page as usize;
+        let tpp = self.config.tokens_per_page() as usize;
         let (full_pages, rem) = if self.is_unpaged() {
             (0, 0)
         } else {
@@ -338,11 +338,11 @@ impl Pool {
         };
 
         let need_fresh_tail = rem > 0 && lease.reserved.is_empty();
-        let need_fresh_slot = self.config.has_per_seq && lease.slot.is_none();
+        let need_fresh_slot = self.config.has_per_seq() && lease.slot.is_none();
 
         let (mut fresh_pages, fresh_slot) = if need_fresh_tail || need_fresh_slot {
             let min_combined_pages = full_pages + if rem > 0 { 2 } else { 0 };
-            let min_combined_slots = if self.config.has_per_seq {
+            let min_combined_slots = if self.config.has_per_seq() {
                 1 + usize::from(checkpoint.slot.is_some())
             } else {
                 0
@@ -371,6 +371,20 @@ impl Pool {
         } else {
             None
         };
+        // Validate partial-tail destination availability BEFORE draining `lease.reserved` so an
+        // invariant error can never leave `lease.reserved` empty while `lease.page_table` still
+        // references the old pages.
+        if src_tail_node.is_some() && reuse_rel_idx.is_none() && fresh_pages.is_empty() {
+            for p in fresh_pages {
+                let _ = cache.free_mut(p, FreeFence::None);
+            }
+            if let Some(slot_handle) = fresh_slot {
+                let _ = cache.free_mut(slot_handle, FreeFence::None);
+            }
+            return Err(PoolError::InvalidLength {
+                detail: "missing destination page for rollback partial tail".to_owned(),
+            });
+        }
         let reused_tail_was_written =
             reuse_rel_idx.is_some_and(|rel| old_shared_pages + rel < written_end_page);
         let reused_existing_slot = fresh_slot.is_none() && lease.slot.is_some();
@@ -535,14 +549,14 @@ impl Pool {
                 ),
             });
         }
-        if self.config.has_per_seq && final_len != lease.filled_len {
+        if self.config.has_per_seq() && final_len != lease.filled_len {
             return Err(PoolError::PerSeqTruncationForbidden {
                 requested_len: final_len,
                 exact_len: lease.filled_len,
             });
         }
 
-        let tpp = self.config.tokens_per_page as usize;
+        let tpp = self.config.tokens_per_page() as usize;
         let (full_pages, rem) = if self.is_unpaged() {
             (0, 0)
         } else {
@@ -646,7 +660,7 @@ impl Pool {
 
         Ok(Checkpoint {
             pool_id: self.id,
-            tokens_per_page: self.config.tokens_per_page,
+            tokens_per_page: self.config.tokens_per_page(),
             token_len: final_len,
             chain,
             slot,

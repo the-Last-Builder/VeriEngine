@@ -10,6 +10,7 @@ use vericache::{
 };
 
 use crate::keys::{recommended_frame_size, recommended_per_seq_frame_size};
+use crate::pool::PoolError;
 use crate::spec::{PAGED_ARENA, PER_SEQ_ARENA, StateSpec};
 
 /// Configuration for opening a pure-CPU HostDram `VeriCache` instance matching a set of
@@ -41,13 +42,23 @@ impl CpuSimCacheConfig {
 pub fn open_cpu_sim_cache(
     specs: &[StateSpec],
     config: &CpuSimCacheConfig,
-) -> Result<VeriCache, CacheError> {
+) -> Result<VeriCache, PoolError> {
+    if specs.is_empty() {
+        return Err(PoolError::InvalidConfig {
+            detail: "state specs must not be empty".to_owned(),
+        });
+    }
     let has_paged = specs.iter().any(|s| matches!(s, StateSpec::Paged { .. }));
     let has_per_seq = specs.iter().any(|s| matches!(s, StateSpec::PerSeq { .. }));
+    if !has_paged && !has_per_seq {
+        return Err(PoolError::InvalidConfig {
+            detail: "state specs must include at least one Paged or PerSeq state".to_owned(),
+        });
+    }
 
     let mut arenas = Vec::new();
     if has_paged {
-        let frame_size = recommended_frame_size(specs).unwrap_or(4096);
+        let frame_size = recommended_frame_size(specs)?;
         arenas.push(ArenaConfig {
             id: PAGED_ARENA,
             name: "paged".to_owned(),
@@ -64,10 +75,10 @@ pub fn open_cpu_sim_cache(
         });
     }
     if has_per_seq {
-        let slot_size = recommended_per_seq_frame_size(specs)
-            .ok()
-            .flatten()
-            .unwrap_or(4096);
+        let slot_size =
+            recommended_per_seq_frame_size(specs)?.ok_or_else(|| PoolError::InvalidConfig {
+                detail: "missing PerSeq frame size for PerSeq state specs".to_owned(),
+            })?;
         arenas.push(ArenaConfig {
             id: PER_SEQ_ARENA,
             name: "per_seq".to_owned(),
@@ -84,7 +95,9 @@ pub fn open_cpu_sim_cache(
         });
     }
     let cfg = CacheConfig::multi_arena(0, arenas).with_version_quota(config.version_quota.max(1));
-    VeriCache::open(cfg)
+    VeriCache::open(cfg).map_err(|err| PoolError::CacheBridge {
+        detail: err.to_string(),
+    })
 }
 
 /// Evicts up to `max_evict` cold (unpinned) HostDram blocks in `arena` (oldest snapshot order)

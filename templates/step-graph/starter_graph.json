@@ -1,162 +1,183 @@
 {
-  "vars": {
-    "tokens": { "max": 64 }
-  },
-  "topology": {
-    "groups": {}
-  },
-  "buffers": {
-    "in_x": {
-      "kind": { "Input": { "fill": "TokenIds" } },
+  "vars": [
+    { "name": "tokens", "max": 64 }
+  ],
+  "groups": [],
+  "buffers": [
+    {
+      "name": "in_x",
+      "kind": { "Io": "In" },
       "dtype": "F32",
-      "size_bytes": { "Mul": [{ "Var": "tokens" }, 64] },
+      "shape": [{ "Var": 0 }, { "Const": 16 }],
       "export": false
     },
-    "ws_left": {
+    {
+      "name": "ws_left",
       "kind": "Workspace",
       "dtype": "F32",
-      "size_bytes": { "Mul": [{ "Var": "tokens" }, 64] },
+      "shape": [{ "Var": 0 }, { "Const": 16 }],
       "export": false
     },
-    "ws_right": {
+    {
+      "name": "ws_right",
       "kind": "Workspace",
       "dtype": "F32",
-      "size_bytes": { "Mul": [{ "Var": "tokens" }, 64] },
+      "shape": [{ "Var": 0 }, { "Const": 16 }],
       "export": false
     },
-    "out_y": {
-      "kind": { "Output": { "role": "Logits" } },
+    {
+      "name": "out_y",
+      "kind": { "Io": "Out" },
       "dtype": "F32",
-      "size_bytes": { "Mul": [{ "Var": "tokens" }, 64] },
+      "shape": [{ "Var": 0 }, { "Const": 16 }],
       "export": false
     }
-  },
-  "states": {},
-  "modules": {
-    "starter_mod": {
+  ],
+  "states": [],
+  "modules": [
+    {
+      "name": "starter_mod",
       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "source": "starter_mod.cubin",
       "kind": "Cubin",
       "target_sm": "sm_120"
     }
-  },
-  "ops": {
-    "branch_left": {
+  ],
+  "ops": [
+    {
+      "name": "branch_left",
       "params": [
         { "name": "src", "kind": { "Buffer": { "dtype": "F32" } }, "access": "In" },
-        { "name": "dst", "kind": { "Buffer": { "dtype": "F32" } }, "access": "Out" }
+        { "name": "dst", "kind": { "Buffer": { "dtype": "F32" } }, "access": "Out" },
+        { "name": "tokens", "kind": "Dim", "access": "In" }
       ],
-      "implementation": {
-        "scratch": {},
-        "launches": [
-          {
-            "target": { "Kernel": { "module": "starter_mod", "entry": "k_left" } },
-            "grid": [{ "Var": "tokens" }, { "Const": 1 }, { "Const": 1 }],
-            "block": [32, 1, 1],
-            "shared_mem": { "Const": 0 },
-            "cluster": null,
-            "pdl": false,
-            "when": null,
-            "args": [
-              { "Param": { "name": "src", "byte_offset": { "Const": 0 } } },
-              { "Param": { "name": "dst", "byte_offset": { "Const": 0 } } }
-            ]
+      "locals": [],
+      "launches": [
+        {
+          "when": null,
+          "action": {
+            "Kernel": {
+              "module": 0,
+              "entry": "k_left",
+              "grid": [{ "Param": 2 }, { "Const": 1 }, { "Const": 1 }],
+              "block": [32, 1, 1],
+              "shared_mem": { "Const": 0 },
+              "cluster": null,
+              "pdl": false,
+              "args": [
+                { "Slice": { "resource": { "Param": 0 }, "byte_offset": { "Const": 0 } } },
+                { "Slice": { "resource": { "Param": 1 }, "byte_offset": { "Const": 0 } } }
+              ]
+            }
           }
-        ]
-      }
+        }
+      ]
     },
-    "branch_right": {
+    {
+      "name": "branch_right",
       "params": [
         { "name": "src", "kind": { "Buffer": { "dtype": "F32" } }, "access": "In" },
-        { "name": "dst", "kind": { "Buffer": { "dtype": "F32" } }, "access": "Out" }
+        { "name": "dst", "kind": { "Buffer": { "dtype": "F32" } }, "access": "Out" },
+        { "name": "tokens", "kind": "Dim", "access": "In" }
       ],
-      "implementation": {
-        "scratch": {},
-        "launches": [
-          {
-            "target": { "Kernel": { "module": "starter_mod", "entry": "k_right" } },
-            "grid": [{ "Var": "tokens" }, { "Const": 1 }, { "Const": 1 }],
-            "block": [32, 1, 1],
-            "shared_mem": { "Const": 0 },
-            "cluster": null,
-            "pdl": false,
-            "when": null,
-            "args": [
-              { "Param": { "name": "src", "byte_offset": { "Const": 0 } } },
-              { "Param": { "name": "dst", "byte_offset": { "Const": 0 } } }
-            ]
+      "locals": [],
+      "launches": [
+        {
+          "when": null,
+          "action": {
+            "Kernel": {
+              "module": 0,
+              "entry": "k_right",
+              "grid": [{ "Param": 2 }, { "Const": 1 }, { "Const": 1 }],
+              "block": [32, 1, 1],
+              "shared_mem": { "Const": 0 },
+              "cluster": null,
+              "pdl": false,
+              "args": [
+                { "Slice": { "resource": { "Param": 0 }, "byte_offset": { "Const": 0 } } },
+                { "Slice": { "resource": { "Param": 1 }, "byte_offset": { "Const": 0 } } }
+              ]
+            }
           }
-        ]
-      }
+        }
+      ]
     },
-    "merge_add": {
+    {
+      "name": "merge_add",
       "params": [
         { "name": "a", "kind": { "Buffer": { "dtype": "F32" } }, "access": "In" },
         { "name": "b", "kind": { "Buffer": { "dtype": "F32" } }, "access": "In" },
-        { "name": "out", "kind": { "Buffer": { "dtype": "F32" } }, "access": "Out" }
+        { "name": "out", "kind": { "Buffer": { "dtype": "F32" } }, "access": "Out" },
+        { "name": "tokens", "kind": "Dim", "access": "In" }
       ],
-      "implementation": {
-        "scratch": {},
-        "launches": [
-          {
-            "target": { "Kernel": { "module": "starter_mod", "entry": "k_merge" } },
-            "grid": [{ "Var": "tokens" }, { "Const": 1 }, { "Const": 1 }],
-            "block": [32, 1, 1],
-            "shared_mem": { "Const": 0 },
-            "cluster": null,
-            "pdl": false,
-            "when": null,
-            "args": [
-              { "Param": { "name": "a", "byte_offset": { "Const": 0 } } },
-              { "Param": { "name": "b", "byte_offset": { "Const": 0 } } },
-              { "Param": { "name": "out", "byte_offset": { "Const": 0 } } }
-            ]
+      "locals": [],
+      "launches": [
+        {
+          "when": null,
+          "action": {
+            "Kernel": {
+              "module": 0,
+              "entry": "k_merge",
+              "grid": [{ "Param": 3 }, { "Const": 1 }, { "Const": 1 }],
+              "block": [32, 1, 1],
+              "shared_mem": { "Const": 0 },
+              "cluster": null,
+              "pdl": false,
+              "args": [
+                { "Slice": { "resource": { "Param": 0 }, "byte_offset": { "Const": 0 } } },
+                { "Slice": { "resource": { "Param": 1 }, "byte_offset": { "Const": 0 } } },
+                { "Slice": { "resource": { "Param": 2 }, "byte_offset": { "Const": 0 } } }
+              ]
+            }
           }
-        ]
-      }
+        }
+      ]
     }
-  },
-  "programs": {
-    "forward": {
+  ],
+  "programs": [
+    {
+      "name": "forward",
       "kind": {
         "Step": {
-          "graph_capture": true,
-          "batch_role": {
-            "tokens_var": "tokens",
-            "seqs_var": null
-          }
+          "graph_capture": true
         }
       },
       "calls": [
         {
-          "op": "branch_left",
-          "args": {
-            "src": { "Buffer": { "name": "in_x", "byte_offset": { "Const": 0 } } },
-            "dst": { "Buffer": { "name": "ws_left", "byte_offset": { "Const": 0 } } }
-          },
+          "id": 0,
+          "op": 0,
+          "args": [
+            { "Buffer": { "buf": 0, "byte_offset": { "Const": 0 } } },
+            { "Buffer": { "buf": 1, "byte_offset": { "Const": 0 } } },
+            { "Dim": { "Var": 0 } }
+          ],
           "lane": 0,
           "after": []
         },
         {
-          "op": "branch_right",
-          "args": {
-            "src": { "Buffer": { "name": "in_x", "byte_offset": { "Const": 0 } } },
-            "dst": { "Buffer": { "name": "ws_right", "byte_offset": { "Const": 0 } } }
-          },
+          "id": 1,
+          "op": 1,
+          "args": [
+            { "Buffer": { "buf": 0, "byte_offset": { "Const": 0 } } },
+            { "Buffer": { "buf": 2, "byte_offset": { "Const": 0 } } },
+            { "Dim": { "Var": 0 } }
+          ],
           "lane": 0,
           "after": []
         },
         {
-          "op": "merge_add",
-          "args": {
-            "a": { "Buffer": { "name": "ws_left", "byte_offset": { "Const": 0 } } },
-            "b": { "Buffer": { "name": "ws_right", "byte_offset": { "Const": 0 } } },
-            "out": { "Buffer": { "name": "out_y", "byte_offset": { "Const": 0 } } }
-          },
+          "id": 2,
+          "op": 2,
+          "args": [
+            { "Buffer": { "buf": 1, "byte_offset": { "Const": 0 } } },
+            { "Buffer": { "buf": 2, "byte_offset": { "Const": 0 } } },
+            { "Buffer": { "buf": 3, "byte_offset": { "Const": 0 } } },
+            { "Dim": { "Var": 0 } }
+          ],
           "lane": 0,
           "after": []
         }
       ]
     }
-  }
+  ]
 }

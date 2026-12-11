@@ -9,14 +9,14 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use makos::app::{run_verify_with_package, try_parse_cli_from};
-use makos::ir::{
-    Candidate, ProfileKind, StateKind, StepGraph, compile_recipe, load_recipe_file,
-    resolve_profile, splice_and_verify, verify, verify_swap_graph_compatible_cpu,
-};
 use makos::model::{
     GraphRoleBindings, ModelPackage, PoolError, StateSpec, StepBatch, StepInputs,
     recommended_frame_size, recommended_per_seq_frame_size,
 };
+use makos::opt::{
+    OpCandidate, ProfileKind, apply_patch, compile_recipe, load_recipe_file, resolve_profile,
+};
+use makos::step::{CallId, StateKind, StepGraph, verify, verify_swap_graph_compatible_cpu};
 use makos_model_package_template::{
     KV_STATE_NAME, REC_STATE_NAME, TOY_GRAPH_NAME, TOY_STEP_PROGRAM, ToyKernelBundle,
     ToyModelConfig, ToyModelPackage, ToyOracle, ToyWeights, pack_page_tables,
@@ -153,8 +153,10 @@ fn toy_model_profiles_resolve_project_and_pass_cli_verify() {
 
     // Role projection and exact StateSpec <-> StepGraph.states agreement.
     let caps = pkg.capabilities();
-    let projected = GraphRoleBindings::from_verified(
+    let serving = pkg.serving_bindings();
+    let projected = GraphRoleBindings::project(
         &resolved_opt.verified_graph,
+        &serving,
         caps.max_context_tokens,
         caps.tool_parser_hint,
     )
@@ -167,11 +169,10 @@ fn toy_model_profiles_resolve_project_and_pass_cli_verify() {
         resolved_opt.verified_graph.graph().states.len()
     );
     for spec in &specs {
-        let decl = resolved_opt
-            .verified_graph
-            .graph()
-            .states
-            .get(spec.name())
+        let g = resolved_opt.verified_graph.graph();
+        let decl = g
+            .state_id(spec.name())
+            .and_then(|id| g.state(id))
             .expect("state spec must exist in StepGraph");
         let expected_kind = match spec {
             StateSpec::Paged {
@@ -185,7 +186,6 @@ fn toy_model_profiles_resolve_project_and_pass_cli_verify() {
             StateSpec::PerSeq { bytes_per_seq, .. } => StateKind::PerSeq {
                 bytes_per_seq: *bytes_per_seq,
             },
-            StateSpec::Fixed { bytes, .. } => StateKind::Fixed { bytes: *bytes },
         };
         assert_eq!(decl.kind, expected_kind);
     }
@@ -229,7 +229,7 @@ fn kernel_and_step_graph_template_artifacts_validate_against_real_ir_and_verifie
     // 1. Validate templates/kernel/candidate.json splices cleanly onto Toy's StepGraph!
     let cand_raw = std::fs::read_to_string(templates_root.join("kernel/candidate.json"))
         .expect("read templates/kernel/candidate.json");
-    let cand: Candidate =
+    let cand: OpCandidate =
         serde_json::from_str(&cand_raw).expect("parse templates/kernel/candidate.json");
     let toy_pkg = ToyModelPackage::try_new(
         ToyModelConfig::default(),
@@ -240,7 +240,7 @@ fn kernel_and_step_graph_template_artifacts_validate_against_real_ir_and_verifie
         .build_reference_graphs()
         .remove(TOY_GRAPH_NAME)
         .expect("toy graph");
-    let spliced = splice_and_verify(&toy_graph, &cand)
+    let spliced = apply_patch(&toy_graph, &cand.op, &cand.patch)
         .expect("templates/kernel/candidate.json must splice cleanly onto Toy StepGraph");
     verify_swap_graph_compatible_cpu(&toy_graph, spliced.graph())
         .expect("kernel candidate splice must remain swap_graph compatible");
@@ -270,9 +270,13 @@ fn kernel_and_step_graph_template_artifacts_validate_against_real_ir_and_verifie
     .expect("compile templates/step-graph/recipes/optimize.toml");
     verify_swap_graph_compatible_cpu(verified_starter.graph(), compiled.graph())
         .expect("compiled step-graph recipe must stay swap_graph compatible");
-    let fwd = &compiled.graph().programs["forward"];
+    let fwd = compiled
+        .graph()
+        .program_id("forward")
+        .and_then(|id| compiled.graph().program(id))
+        .expect("forward program");
     assert_eq!(fwd.calls[1].lane, 1);
-    assert_eq!(fwd.calls[2].after, vec![1]);
+    assert_eq!(fwd.calls[2].after, vec![CallId(1)]);
 
     for prof_name in ["reference.toml", "optimized.toml", "batch_invariant.toml"] {
         let prof_path = sg_dir.join("profiles").join(prof_name);

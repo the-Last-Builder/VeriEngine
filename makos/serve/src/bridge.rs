@@ -93,11 +93,9 @@ struct ServeEngineInner {
 
 impl Drop for ServeEngineInner {
     fn drop(&mut self) {
+        // Signal the demux/scheduler pipeline to wind down without blocking the caller's thread
+        // (which may be a Tokio async worker dropping the last `Arc<ServeEngineInner>`).
         self.submit_handle.request_shutdown();
-        let handle = lock_unpoisoned(&self.demux_thread).take();
-        if let Some(join) = handle {
-            let _ = join.join();
-        }
     }
 }
 
@@ -315,8 +313,9 @@ impl ServeEngine {
         }
     }
 
-    /// Initiates graceful shutdown of the underlying scheduler and waits for the demux thread.
-    pub fn shutdown(&self) {
+    /// Initiates graceful shutdown of the underlying scheduler and asynchronously awaits the
+    /// demux OS thread via `tokio::task::spawn_blocking` so Tokio worker threads never block.
+    pub async fn shutdown(&self) {
         tracing::info!(model_id = %self.inner.model_id, "serve engine shutdown requested");
         let _ = self.inner.state_tx.send_if_modified(|state| {
             if *state == EngineState::Running {
@@ -329,7 +328,10 @@ impl ServeEngine {
         self.inner.submit_handle.request_shutdown();
         let handle = lock_unpoisoned(&self.inner.demux_thread).take();
         if let Some(join) = handle {
-            let _ = join.join();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = join.join();
+            })
+            .await;
         }
     }
 }

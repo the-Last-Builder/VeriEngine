@@ -12,10 +12,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use makos_cuda::artifact::scan_peer_sass_forbidden;
+use makos_cuda::cupti::{CuptiSession, CuptiTimestampSource, is_tracing_active};
+use makos_cuda::debug::{EngineDebug, L2CacheFlusher, StatePoolDebug};
 use makos_cuda::{
-    CapacityOutcome, CudaContext, CuptiTimestampSource, DeviceTensors, EmptyTensors, Engine,
-    EngineConfig, RankAssignment, ResidentCacheConfig, ResidentCacheSession, SafetensorsDir,
-    StatePoolCapacity, scan_peer_sass_forbidden, sha256_hex, write_safetensors,
+    CacheSession, CacheSessionConfig, CapacityOutcome, CudaContext, DeviceTensors, EmptyTensors,
+    Engine, EngineConfig, RankAssignment, StatePoolCapacity, StateSpan,
 };
 use makos_pool::{
     ArenaId, CascadeTiering, CopyPlan, DefaultInboundPolicy, EvictionPolicy, KeyNamespace,
@@ -23,11 +25,11 @@ use makos_pool::{
     ResidentEntry, StateSpec, TierKind, layout_fingerprint,
 };
 use makos_step::{
-    BatchRole, BufferDecl, BufferKind, CallArg, CallDecl, DType, ErrorCategory, ExternOp,
-    InputRole, LaunchArg, LaunchDecl, LaunchTarget, ModuleDecl, ModuleKind, OpDecl, OpImpl,
-    OpParam, OutputRole, PackField, PackStruct, ParamAccess, ParamKind, ProgramDecl, ProgramKind,
-    ScalarExpr, ShardAxis, StateDecl, StateKind, StepBuilder, SwizzleMode, TensorMapBase,
-    TensorMapDecl, WeightBind, WeightShard, WhenRange,
+    Access, DType, DimExpr, ErrorCategory, KernelArg, ModuleKind, OpResource, PackField,
+    PackStruct, ResourceSlice, StateKind, StepBuilder, SwizzleMode, TensorMapDecl, sha256_hex,
+};
+use makos_weights::{
+    SafetensorsDir, ShardAxis, WeightBind, WeightBindings, WeightShard, write_safetensors,
 };
 use vericache::{SealMode, TransferOpts};
 
@@ -211,165 +213,54 @@ fn cubin_and_fatbin_parity_plus_sha256_abi_and_sm_rejections() {
                        mod_sm: &str,
                        n_dtype: DType,
                        drop_last_arg: bool| {
-        let mut args = vec![
-            LaunchArg::Param {
-                name: "x".to_owned(),
-                byte_offset: ScalarExpr::constant(0),
-            },
-            LaunchArg::Param {
-                name: "w".to_owned(),
-                byte_offset: ScalarExpr::constant(0),
-            },
-            LaunchArg::Param {
-                name: "y".to_owned(),
-                byte_offset: ScalarExpr::constant(0),
-            },
-            LaunchArg::Scalar {
-                expr: ScalarExpr::var("elems"),
-                dtype: n_dtype,
-            },
-            LaunchArg::const_f32(2.5),
-        ];
-        if drop_last_arg {
-            args.pop();
-        }
-        StepBuilder::new()
-            .var("elems", 16)
-            .buffer(
-                "in_x",
-                BufferDecl {
-                    kind: BufferKind::Input { fill: None },
-                    dtype: DType::F32,
-                    size_bytes: ScalarExpr::mul_const(ScalarExpr::var("elems"), 4),
-                    export: false,
+        let mut b = StepBuilder::new();
+        let elems = b.var("elems", 16);
+        let in_x = b.input("in_x", DType::F32, [elems]);
+        let w_bias = b.weight("w_bias", DType::F32, [16]);
+        let out_y = b.output("out_y", DType::F32, [elems]);
+        let m0 = b.module(
+            "m0",
+            mod_sha,
+            mod_path.file_name().unwrap().to_string_lossy().into_owned(),
+            mod_kind,
+            mod_sm,
+        );
+        let scale_add = b.op("scale_add", |o| {
+            let x = o.buf("x", DType::F32, Access::In);
+            let w = o.buf("w", DType::F32, Access::In);
+            let y = o.buf("y", DType::F32, Access::Out);
+            let n = o.dim("n");
+            let mut args = vec![
+                KernelArg::param(x),
+                KernelArg::param(w),
+                KernelArg::param(y),
+                KernelArg::Dim {
+                    expr: DimExpr::param(n),
+                    dtype: n_dtype,
                 },
-            )
-            .buffer(
-                "w_bias",
-                BufferDecl {
-                    kind: BufferKind::Weight {
-                        bind: Some(WeightBind::Tensor {
-                            source_name: "w.vec".to_owned(),
-                            shard: None,
-                        }),
-                    },
-                    dtype: DType::F32,
-                    size_bytes: ScalarExpr::constant(64),
-                    export: false,
-                },
-            )
-            .buffer(
-                "out_y",
-                BufferDecl {
-                    kind: BufferKind::Output {
-                        role: Some(OutputRole::Logits),
-                    },
-                    dtype: DType::F32,
-                    size_bytes: ScalarExpr::mul_const(ScalarExpr::var("elems"), 4),
-                    export: false,
-                },
-            )
-            .module(
-                "m0",
-                ModuleDecl {
-                    sha256: mod_sha.to_owned(),
-                    source: mod_path.file_name().unwrap().to_string_lossy().into_owned(),
-                    kind: mod_kind,
-                    target_sm: mod_sm.to_owned(),
-                },
-            )
-            .op(
-                "scale_add",
-                OpDecl {
-                    params: vec![
-                        OpParam {
-                            name: "x".to_owned(),
-                            kind: ParamKind::Buffer { dtype: DType::F32 },
-                            access: ParamAccess::In,
-                        },
-                        OpParam {
-                            name: "w".to_owned(),
-                            kind: ParamKind::Buffer { dtype: DType::F32 },
-                            access: ParamAccess::In,
-                        },
-                        OpParam {
-                            name: "y".to_owned(),
-                            kind: ParamKind::Buffer { dtype: DType::F32 },
-                            access: ParamAccess::Out,
-                        },
-                    ],
-                    implementation: OpImpl {
-                        scratch: BTreeMap::new(),
-                        launches: vec![LaunchDecl {
-                            target: LaunchTarget::Kernel {
-                                module: "m0".to_owned(),
-                                entry: "scale_add_f32".to_owned(),
-                            },
-                            grid: [
-                                ScalarExpr::constant(1),
-                                ScalarExpr::constant(1),
-                                ScalarExpr::constant(1),
-                            ],
-                            block: [32, 1, 1],
-                            shared_mem: ScalarExpr::constant(0),
-                            cluster: None,
-                            pdl: false,
-                            when: None,
-                            args,
-                        }],
-                    },
-                },
-            )
-            .program(
-                "run",
-                ProgramDecl {
-                    kind: ProgramKind::Step {
-                        graph_capture: true,
-                        batch_role: Some(BatchRole {
-                            tokens_var: "elems".to_owned(),
-                            seqs_var: None,
-                        }),
-                    },
-                    calls: vec![CallDecl {
-                        op: "scale_add".to_owned(),
-                        args: BTreeMap::from([
-                            (
-                                "x".to_owned(),
-                                CallArg::Buffer {
-                                    name: "in_x".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                            (
-                                "w".to_owned(),
-                                CallArg::Buffer {
-                                    name: "w_bias".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                            (
-                                "y".to_owned(),
-                                CallArg::Buffer {
-                                    name: "out_y".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                        ]),
-                        lane: 0,
-                        after: vec![],
-                    }],
-                },
-            )
-            .verify()
-            .expect("graph verifies")
+                KernelArg::const_f32(2.5),
+            ];
+            if drop_last_arg {
+                args.pop();
+            }
+            o.kernel_1d(m0, "scale_add_f32", 1, 32, args);
+        });
+        b.step_program("run", true, |p| {
+            p.call(scale_add, |c| {
+                c.buf(in_x).buf(w_bias).buf(out_y).dim(elems);
+            });
+        });
+        b.verify().expect("graph verifies")
     };
 
     let x_vals: Vec<f32> = (0..16).map(|i| (i as f32) * 0.5 - 3.0).collect();
     let x_bytes = f32_to_bytes(&x_vals);
     let vars = BTreeMap::from([("elems".to_owned(), 16u64)]);
+    let weight_bindings = WeightBindings::new().bind("w_bias", WeightBind::tensor("w.vec"));
     let cfg = EngineConfig {
         artifact_roots: vec![dir.clone()],
         ranks: RankAssignment::single_gpu(),
+        weight_bindings,
         eager_mode: false,
 
         ..EngineConfig::default()
@@ -392,7 +283,7 @@ fn cubin_and_fatbin_parity_plus_sha256_abi_and_sm_rejections() {
         cfg.clone(),
     )
     .expect("load cubin engine");
-    eng_cubin.write_input("in_x", &x_bytes).unwrap();
+    eng_cubin.stage_input("in_x", &x_bytes).unwrap();
     let prog = eng_cubin.program_handle("run").unwrap();
     let pending = eng_cubin.enqueue(prog, &vars).unwrap();
     eng_cubin.synchronize(pending).unwrap();
@@ -416,7 +307,7 @@ fn cubin_and_fatbin_parity_plus_sha256_abi_and_sm_rejections() {
         cfg.clone(),
     )
     .expect("load .nv_fatbin engine");
-    eng_so.write_input("in_x", &x_bytes).unwrap();
+    eng_so.stage_input("in_x", &x_bytes).unwrap();
     let prog_so = eng_so.program_handle("run").unwrap();
     let pending_so = eng_so.enqueue(prog_so, &vars).unwrap();
     eng_so.synchronize(pending_so).unwrap();
@@ -545,475 +436,121 @@ fn eager_vs_cuda_graph_single_and_dual_lane_with_cublaslt_f32_bf16_pack_and_when
     write_safetensors(&st_path, &st_map).unwrap();
     let store = SafetensorsDir::open(&st_path).unwrap();
 
+    let weight_bindings = WeightBindings::new()
+        .bind("w1", WeightBind::tensor("w1"))
+        .bind("w2", WeightBind::tensor("w2"))
+        .bind("w_bf16", WeightBind::tensor("w_bf16"));
+
     // Build a graph executing two independent cuBLASLt GEMMs on lane 0 and lane 1 (or both on lane 0),
     // joining into a `PackStruct` + `when`-tiled `pack_add` kernel on lane 0!
     let make_graph = |second_lane: u32| {
-        let pack_args = vec![LaunchArg::Pack(PackStruct {
-            total_bytes: 32,
-            fields: vec![
-                PackField {
-                    byte_offset: 0,
-                    width_bytes: 8,
-                    value: Box::new(LaunchArg::Param {
-                        name: "a".to_owned(),
-                        byte_offset: ScalarExpr::constant(0),
-                    }),
-                },
-                PackField {
-                    byte_offset: 8,
-                    width_bytes: 8,
-                    value: Box::new(LaunchArg::Param {
-                        name: "b".to_owned(),
-                        byte_offset: ScalarExpr::constant(0),
-                    }),
-                },
-                PackField {
-                    byte_offset: 16,
-                    width_bytes: 8,
-                    value: Box::new(LaunchArg::Param {
-                        name: "out".to_owned(),
-                        byte_offset: ScalarExpr::constant(0),
-                    }),
-                },
-                PackField {
-                    byte_offset: 24,
-                    width_bytes: 4,
-                    value: Box::new(LaunchArg::scalar_u32(ScalarExpr::mul_const(
-                        ScalarExpr::var("rows"),
-                        8,
-                    ))),
-                },
-            ],
-        })];
-
-        StepBuilder::new()
-            .var("rows", 8)
-            .buffer(
-                "in_a",
-                BufferDecl {
-                    kind: BufferKind::Input { fill: None },
-                    dtype: DType::F32,
-                    size_bytes: ScalarExpr::mul_const(ScalarExpr::var("rows"), 32),
-                    export: false,
-                },
+        let mut b = StepBuilder::new();
+        let rows = b.var("rows", 8);
+        let in_a = b.input("in_a", DType::F32, [DimExpr::from(rows), 8.into()]);
+        let in_bf16 = b.input("in_bf16", DType::BF16, [DimExpr::from(rows), 8.into()]);
+        let w1_buf = b.weight("w1", DType::F32, [8, 8]);
+        let w2_buf = b.weight("w2", DType::F32, [8, 8]);
+        let w_bf16_buf = b.weight("w_bf16", DType::BF16, [8, 8]);
+        let ws1 = b.workspace("ws1", DType::F32, [DimExpr::from(rows), 8.into()]);
+        let ws2 = b.workspace("ws2", DType::F32, [DimExpr::from(rows), 8.into()]);
+        let out_f32 = b.output("out_f32", DType::F32, [DimExpr::from(rows), 8.into()]);
+        let out_bf16 = b.output("out_bf16", DType::BF16, [DimExpr::from(rows), 8.into()]);
+        let m0 = b.module(
+            "m0",
+            cubin_sha.clone(),
+            cubin_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            ModuleKind::Cubin,
+            target_sm.clone(),
+        );
+        let gemm_f32 = b.op("gemm_f32", |o| {
+            let x = o.buf("x", DType::F32, Access::In);
+            let w = o.buf("w", DType::F32, Access::In);
+            let y = o.buf("y", DType::F32, Access::Out);
+            let m = o.dim("m");
+            o.gemm(
+                ResourceSlice::param(x),
+                ResourceSlice::param(w),
+                ResourceSlice::param(y),
+                DimExpr::param(m),
+                8,
+                8,
             )
-            .buffer(
-                "in_bf16",
-                BufferDecl {
-                    kind: BufferKind::Input { fill: None },
-                    dtype: DType::BF16,
-                    size_bytes: ScalarExpr::mul_const(ScalarExpr::var("rows"), 16),
-                    export: false,
-                },
+            .with_gemm_flags(false, true, false);
+        });
+        let gemm_bf16 = b.op("gemm_bf16", |o| {
+            let x = o.buf("x", DType::BF16, Access::In);
+            let w = o.buf("w", DType::BF16, Access::In);
+            let y = o.buf("y", DType::BF16, Access::Out);
+            let m = o.dim("m");
+            o.gemm(
+                ResourceSlice::param(x),
+                ResourceSlice::param(w),
+                ResourceSlice::param(y),
+                DimExpr::param(m),
+                8,
+                8,
             )
-            .buffer(
-                "w1",
-                BufferDecl {
-                    kind: BufferKind::Weight {
-                        bind: Some(WeightBind::Tensor {
-                            source_name: "w1".to_owned(),
-                            shard: None,
-                        }),
+            .with_gemm_flags(false, true, false);
+        });
+        let add_packed = b.op("add_packed", |o| {
+            let a = o.buf("a", DType::F32, Access::In);
+            let pb = o.buf("b", DType::F32, Access::In);
+            let out = o.buf("out", DType::F32, Access::Out);
+            let r = o.dim("rows");
+            let pack_args = vec![KernelArg::Pack(PackStruct {
+                total_bytes: 32,
+                fields: vec![
+                    PackField {
+                        byte_offset: 0,
+                        width_bytes: 8,
+                        value: Box::new(KernelArg::param(a)),
                     },
-                    dtype: DType::F32,
-                    size_bytes: ScalarExpr::constant(256),
-                    export: false,
-                },
-            )
-            .buffer(
-                "w2",
-                BufferDecl {
-                    kind: BufferKind::Weight {
-                        bind: Some(WeightBind::Tensor {
-                            source_name: "w2".to_owned(),
-                            shard: None,
-                        }),
+                    PackField {
+                        byte_offset: 8,
+                        width_bytes: 8,
+                        value: Box::new(KernelArg::param(pb)),
                     },
-                    dtype: DType::F32,
-                    size_bytes: ScalarExpr::constant(256),
-                    export: false,
-                },
-            )
-            .buffer(
-                "w_bf16",
-                BufferDecl {
-                    kind: BufferKind::Weight {
-                        bind: Some(WeightBind::Tensor {
-                            source_name: "w_bf16".to_owned(),
-                            shard: None,
-                        }),
+                    PackField {
+                        byte_offset: 16,
+                        width_bytes: 8,
+                        value: Box::new(KernelArg::param(out)),
                     },
-                    dtype: DType::BF16,
-                    size_bytes: ScalarExpr::constant(128),
-                    export: false,
-                },
-            )
-            .buffer(
-                "ws1",
-                BufferDecl {
-                    kind: BufferKind::Workspace,
-                    dtype: DType::F32,
-                    size_bytes: ScalarExpr::mul_const(ScalarExpr::var("rows"), 32),
-                    export: false,
-                },
-            )
-            .buffer(
-                "ws2",
-                BufferDecl {
-                    kind: BufferKind::Workspace,
-                    dtype: DType::F32,
-                    size_bytes: ScalarExpr::mul_const(ScalarExpr::var("rows"), 32),
-                    export: false,
-                },
-            )
-            .buffer(
-                "out_f32",
-                BufferDecl {
-                    kind: BufferKind::Output {
-                        role: Some(OutputRole::Logits),
+                    PackField {
+                        byte_offset: 24,
+                        width_bytes: 4,
+                        value: Box::new(KernelArg::dim_u32(DimExpr::param(r) * 8)),
                     },
-                    dtype: DType::F32,
-                    size_bytes: ScalarExpr::mul_const(ScalarExpr::var("rows"), 32),
-                    export: false,
-                },
-            )
-            .buffer(
-                "out_bf16",
-                BufferDecl {
-                    kind: BufferKind::Output { role: None },
-                    dtype: DType::BF16,
-                    size_bytes: ScalarExpr::mul_const(ScalarExpr::var("rows"), 16),
-                    export: false,
-                },
-            )
-            .module(
-                "m0",
-                ModuleDecl {
-                    sha256: cubin_sha.clone(),
-                    source: cubin_path
-                        .file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned(),
-                    kind: ModuleKind::Cubin,
-                    target_sm: target_sm.clone(),
-                },
-            )
-            .op(
-                "gemm_f32",
-                OpDecl {
-                    params: vec![
-                        OpParam {
-                            name: "x".to_owned(),
-                            kind: ParamKind::Buffer { dtype: DType::F32 },
-                            access: ParamAccess::In,
-                        },
-                        OpParam {
-                            name: "w".to_owned(),
-                            kind: ParamKind::Buffer { dtype: DType::F32 },
-                            access: ParamAccess::In,
-                        },
-                        OpParam {
-                            name: "y".to_owned(),
-                            kind: ParamKind::Buffer { dtype: DType::F32 },
-                            access: ParamAccess::Out,
-                        },
-                    ],
-                    implementation: OpImpl {
-                        scratch: BTreeMap::new(),
-                        launches: vec![LaunchDecl {
-                            target: LaunchTarget::Extern(ExternOp::CublasLtGemm {
-                                trans_a: false,
-                                trans_b: true,
-                                accumulate: false,
-                            }),
-                            grid: [
-                                ScalarExpr::constant(1),
-                                ScalarExpr::constant(1),
-                                ScalarExpr::constant(1),
-                            ],
-                            block: [1, 1, 1],
-                            shared_mem: ScalarExpr::constant(0),
-                            cluster: None,
-                            pdl: false,
-                            when: None,
-                            args: vec![
-                                LaunchArg::Param {
-                                    name: "x".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                                LaunchArg::Param {
-                                    name: "w".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                                LaunchArg::Param {
-                                    name: "y".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                                LaunchArg::scalar_u32(ScalarExpr::var("rows")),
-                                LaunchArg::scalar_u32(ScalarExpr::constant(8)),
-                                LaunchArg::scalar_u32(ScalarExpr::constant(8)),
-                            ],
-                        }],
-                    },
-                },
-            )
-            .op(
-                "gemm_bf16",
-                OpDecl {
-                    params: vec![
-                        OpParam {
-                            name: "x".to_owned(),
-                            kind: ParamKind::Buffer { dtype: DType::BF16 },
-                            access: ParamAccess::In,
-                        },
-                        OpParam {
-                            name: "w".to_owned(),
-                            kind: ParamKind::Buffer { dtype: DType::BF16 },
-                            access: ParamAccess::In,
-                        },
-                        OpParam {
-                            name: "y".to_owned(),
-                            kind: ParamKind::Buffer { dtype: DType::BF16 },
-                            access: ParamAccess::Out,
-                        },
-                    ],
-                    implementation: OpImpl {
-                        scratch: BTreeMap::new(),
-                        launches: vec![LaunchDecl {
-                            target: LaunchTarget::Extern(ExternOp::CublasLtGemm {
-                                trans_a: false,
-                                trans_b: true,
-                                accumulate: false,
-                            }),
-                            grid: [
-                                ScalarExpr::constant(1),
-                                ScalarExpr::constant(1),
-                                ScalarExpr::constant(1),
-                            ],
-                            block: [1, 1, 1],
-                            shared_mem: ScalarExpr::constant(0),
-                            cluster: None,
-                            pdl: false,
-                            when: None,
-                            args: vec![
-                                LaunchArg::Param {
-                                    name: "x".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                                LaunchArg::Param {
-                                    name: "w".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                                LaunchArg::Param {
-                                    name: "y".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                                LaunchArg::scalar_u32(ScalarExpr::var("rows")),
-                                LaunchArg::scalar_u32(ScalarExpr::constant(8)),
-                                LaunchArg::scalar_u32(ScalarExpr::constant(8)),
-                            ],
-                        }],
-                    },
-                },
-            )
-            .op(
-                "add_packed",
-                OpDecl {
-                    params: vec![
-                        OpParam {
-                            name: "a".to_owned(),
-                            kind: ParamKind::Buffer { dtype: DType::F32 },
-                            access: ParamAccess::In,
-                        },
-                        OpParam {
-                            name: "b".to_owned(),
-                            kind: ParamKind::Buffer { dtype: DType::F32 },
-                            access: ParamAccess::In,
-                        },
-                        OpParam {
-                            name: "out".to_owned(),
-                            kind: ParamKind::Buffer { dtype: DType::F32 },
-                            access: ParamAccess::Out,
-                        },
-                    ],
-                    implementation: OpImpl {
-                        scratch: BTreeMap::new(),
-                        launches: vec![
-                            LaunchDecl {
-                                target: LaunchTarget::Kernel {
-                                    module: "m0".to_owned(),
-                                    entry: "pack_add_f32".to_owned(),
-                                },
-                                grid: [
-                                    ScalarExpr::constant(1),
-                                    ScalarExpr::constant(1),
-                                    ScalarExpr::constant(1),
-                                ],
-                                block: [64, 1, 1],
-                                shared_mem: ScalarExpr::constant(0),
-                                cluster: None,
-                                pdl: false,
-                                when: Some(WhenRange {
-                                    var: "rows".to_owned(),
-                                    min: 1,
-                                    max: 3,
-                                }),
-                                args: pack_args.clone(),
-                            },
-                            LaunchDecl {
-                                target: LaunchTarget::Kernel {
-                                    module: "m0".to_owned(),
-                                    entry: "pack_add_alt_f32".to_owned(),
-                                },
-                                grid: [
-                                    ScalarExpr::constant(1),
-                                    ScalarExpr::constant(1),
-                                    ScalarExpr::constant(1),
-                                ],
-                                block: [64, 1, 1],
-                                shared_mem: ScalarExpr::constant(0),
-                                cluster: None,
-                                pdl: false,
-                                when: Some(WhenRange {
-                                    var: "rows".to_owned(),
-                                    min: 4,
-                                    max: 8,
-                                }),
-                                args: pack_args,
-                            },
-                        ],
-                    },
-                },
-            )
-            .program(
-                "run",
-                ProgramDecl {
-                    kind: ProgramKind::Step {
-                        graph_capture: true,
-                        batch_role: Some(BatchRole {
-                            tokens_var: "rows".to_owned(),
-                            seqs_var: None,
-                        }),
-                    },
-                    calls: vec![
-                        CallDecl {
-                            op: "gemm_f32".to_owned(),
-                            args: BTreeMap::from([
-                                (
-                                    "x".to_owned(),
-                                    CallArg::Buffer {
-                                        name: "in_a".to_owned(),
-                                        byte_offset: ScalarExpr::constant(0),
-                                    },
-                                ),
-                                (
-                                    "w".to_owned(),
-                                    CallArg::Buffer {
-                                        name: "w1".to_owned(),
-                                        byte_offset: ScalarExpr::constant(0),
-                                    },
-                                ),
-                                (
-                                    "y".to_owned(),
-                                    CallArg::Buffer {
-                                        name: "ws1".to_owned(),
-                                        byte_offset: ScalarExpr::constant(0),
-                                    },
-                                ),
-                            ]),
-                            lane: 0,
-                            after: vec![],
-                        },
-                        CallDecl {
-                            op: "gemm_f32".to_owned(),
-                            args: BTreeMap::from([
-                                (
-                                    "x".to_owned(),
-                                    CallArg::Buffer {
-                                        name: "in_a".to_owned(),
-                                        byte_offset: ScalarExpr::constant(0),
-                                    },
-                                ),
-                                (
-                                    "w".to_owned(),
-                                    CallArg::Buffer {
-                                        name: "w2".to_owned(),
-                                        byte_offset: ScalarExpr::constant(0),
-                                    },
-                                ),
-                                (
-                                    "y".to_owned(),
-                                    CallArg::Buffer {
-                                        name: "ws2".to_owned(),
-                                        byte_offset: ScalarExpr::constant(0),
-                                    },
-                                ),
-                            ]),
-                            lane: second_lane,
-                            after: vec![],
-                        },
-                        CallDecl {
-                            op: "add_packed".to_owned(),
-                            args: BTreeMap::from([
-                                (
-                                    "a".to_owned(),
-                                    CallArg::Buffer {
-                                        name: "ws1".to_owned(),
-                                        byte_offset: ScalarExpr::constant(0),
-                                    },
-                                ),
-                                (
-                                    "b".to_owned(),
-                                    CallArg::Buffer {
-                                        name: "ws2".to_owned(),
-                                        byte_offset: ScalarExpr::constant(0),
-                                    },
-                                ),
-                                (
-                                    "out".to_owned(),
-                                    CallArg::Buffer {
-                                        name: "out_f32".to_owned(),
-                                        byte_offset: ScalarExpr::constant(0),
-                                    },
-                                ),
-                            ]),
-                            lane: 0,
-                            after: vec![0, 1],
-                        },
-                        CallDecl {
-                            op: "gemm_bf16".to_owned(),
-                            args: BTreeMap::from([
-                                (
-                                    "x".to_owned(),
-                                    CallArg::Buffer {
-                                        name: "in_bf16".to_owned(),
-                                        byte_offset: ScalarExpr::constant(0),
-                                    },
-                                ),
-                                (
-                                    "w".to_owned(),
-                                    CallArg::Buffer {
-                                        name: "w_bf16".to_owned(),
-                                        byte_offset: ScalarExpr::constant(0),
-                                    },
-                                ),
-                                (
-                                    "y".to_owned(),
-                                    CallArg::Buffer {
-                                        name: "out_bf16".to_owned(),
-                                        byte_offset: ScalarExpr::constant(0),
-                                    },
-                                ),
-                            ]),
-                            lane: second_lane,
-                            after: vec![2],
-                        },
-                    ],
-                },
-            )
-            .verify()
-            .expect("multilane graph verifies")
+                ],
+            })];
+            o.kernel_1d(m0, "pack_add_f32", 1, 64, pack_args.clone())
+                .with_when(r, 1, 3);
+            o.kernel_1d(m0, "pack_add_alt_f32", 1, 64, pack_args)
+                .with_when(r, 4, 8);
+        });
+        b.step_program("run", true, |p| {
+            let c0 = p.call(gemm_f32, |c| {
+                c.buf(in_a).buf(w1_buf).buf(ws1).dim(rows);
+            });
+            let c1 = p.call(gemm_f32, |c| {
+                c.lane(second_lane).buf(in_a).buf(w2_buf).buf(ws2).dim(rows);
+            });
+            let c2 = p.call(add_packed, |c| {
+                c.after([c0, c1]).buf(ws1).buf(ws2).buf(out_f32).dim(rows);
+            });
+            p.call(gemm_bf16, |c| {
+                c.lane(second_lane)
+                    .after([c2])
+                    .buf(in_bf16)
+                    .buf(w_bf16_buf)
+                    .buf(out_bf16)
+                    .dim(rows);
+            });
+        });
+        b.verify().expect("multilane graph verifies")
     };
 
     for rows in [2usize, 5usize] {
@@ -1035,6 +572,7 @@ fn eager_vs_cuda_graph_single_and_dual_lane_with_cublaslt_f32_bf16_pack_and_when
                     EngineConfig {
                         artifact_roots: vec![dir.clone()],
                         ranks: RankAssignment::single_gpu(),
+                        weight_bindings: weight_bindings.clone(),
                         eager_mode: eager,
 
                         ..EngineConfig::default()
@@ -1043,17 +581,17 @@ fn eager_vs_cuda_graph_single_and_dual_lane_with_cublaslt_f32_bf16_pack_and_when
                 .expect("load multilane engine");
 
                 let prog = eng.program_handle("run").unwrap();
-                eng.write_input("in_a", &x_bytes).unwrap();
-                eng.write_input("in_bf16", &x_bf16_bytes).unwrap();
+                eng.stage_input("in_a", &x_bytes).unwrap();
+                eng.stage_input("in_bf16", &x_bf16_bytes).unwrap();
                 let pending = eng.enqueue(prog, &vars).unwrap();
                 eng.synchronize(pending).unwrap();
 
                 if !eager {
-                    assert_eq!(eng.captured_graph_count(), 1);
+                    assert_eq!(EngineDebug::new(&eng).captured_graph_count(), 1);
                     // Replay cached CUDA Graph a second time to verify graph bucket reuse.
                     let pending2 = eng.enqueue(prog, &vars).unwrap();
                     eng.synchronize(pending2).unwrap();
-                    assert_eq!(eng.captured_graph_count(), 1);
+                    assert_eq!(EngineDebug::new(&eng).captured_graph_count(), 1);
                 }
 
                 let mut out_f32 = vec![0u8; rows * 32];
@@ -1111,143 +649,77 @@ fn vmm_copy_plan_and_device_tensors_in_place_weight_refresh() {
         .unwrap();
     assert_eq!(dev_tensors.bytes_read_from_disk(), 0);
 
-    let graph = StepBuilder::new()
-        .var("n", 8)
-        .buffer(
-            "page_ids",
-            BufferDecl {
-                kind: BufferKind::Input {
-                    fill: Some(InputRole::PageTable {
-                        state: "kv_pool".to_owned(),
-                    }),
-                },
-                dtype: DType::U32,
-                size_bytes: ScalarExpr::constant(4),
-                export: false,
-            },
-        )
-        .buffer(
-            "w_vec",
-            BufferDecl {
-                kind: BufferKind::Weight {
-                    bind: Some(WeightBind::Tensor {
-                        source_name: "w.vec".to_owned(),
-                        shard: None,
-                    }),
-                },
-                dtype: DType::F32,
-                size_bytes: ScalarExpr::constant(32),
-                export: false,
-            },
-        )
-        .state(
-            "kv_pool",
-            StateDecl {
-                kind: StateKind::Paged {
-                    bytes_per_token: 16,
-                    tokens_per_page: 4,
-                },
-                export: false,
-                shard: None,
-            },
-        )
-        .module(
-            "m0",
-            ModuleDecl {
-                sha256: cubin_sha,
-                source: cubin_path
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned(),
-                kind: ModuleKind::Cubin,
-                target_sm,
-            },
-        )
-        .op(
-            "fill_page",
-            OpDecl {
-                params: vec![
-                    OpParam {
-                        name: "st".to_owned(),
-                        kind: ParamKind::State,
-                        access: ParamAccess::InOut,
-                    },
-                    OpParam {
-                        name: "pt".to_owned(),
-                        kind: ParamKind::Buffer { dtype: DType::U32 },
-                        access: ParamAccess::In,
-                    },
-                ],
-                implementation: OpImpl {
-                    scratch: BTreeMap::new(),
-                    launches: vec![LaunchDecl {
-                        target: LaunchTarget::Kernel {
-                            module: "m0".to_owned(),
-                            entry: "fill_state_u32".to_owned(),
-                        },
-                        grid: [
-                            ScalarExpr::constant(1),
-                            ScalarExpr::constant(1),
-                            ScalarExpr::constant(1),
-                        ],
-                        block: [32, 1, 1],
-                        shared_mem: ScalarExpr::constant(0),
-                        cluster: None,
-                        pdl: false,
-                        when: None,
-                        args: vec![
-                            LaunchArg::Param {
-                                name: "st".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                            LaunchArg::Param {
-                                name: "pt".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                            LaunchArg::scalar_u32(ScalarExpr::constant(16)),
-                            LaunchArg::scalar_u32(ScalarExpr::constant(1024)),
-                            LaunchArg::scalar_u32(ScalarExpr::constant(42)),
-                        ],
-                    }],
-                },
-            },
-        )
-        .program(
-            "fill",
-            ProgramDecl {
-                kind: ProgramKind::Step {
-                    graph_capture: true,
-                    batch_role: Some(BatchRole {
-                        tokens_var: "n".to_owned(),
-                        seqs_var: None,
-                    }),
-                },
-                calls: vec![CallDecl {
-                    op: "fill_page".to_owned(),
-                    args: BTreeMap::from([
-                        (
-                            "st".to_owned(),
-                            CallArg::State {
-                                name: "kv_pool".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                        ),
-                        (
-                            "pt".to_owned(),
-                            CallArg::Buffer {
-                                name: "page_ids".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                        ),
-                    ]),
-                    lane: 0,
-                    after: vec![],
-                }],
-            },
-        )
-        .verify()
-        .unwrap();
+    let mut b = StepBuilder::new();
+    let n = b.var("n", 8);
+    let page_ids = b.input("page_ids", DType::U32, [n]);
+    let w_vec = b.weight("w_vec", DType::F32, [8]);
+    let w_out = b.output("w_out", DType::F32, [8]);
+    let kv_pool = b.state(
+        "kv_pool",
+        StateKind::Paged {
+            bytes_per_token: 16,
+            tokens_per_page: 4,
+        },
+        false,
+        None,
+    );
+    let m0 = b.module(
+        "m0",
+        cubin_sha,
+        cubin_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        ModuleKind::Cubin,
+        target_sm,
+    );
+    let fill_page = b.op("fill_page", |o| {
+        let st = o.state("st", Access::InOut);
+        let pt = o.buf("pt", DType::U32, Access::In);
+        o.kernel_1d(
+            m0,
+            "fill_state_u32",
+            1,
+            32,
+            vec![
+                KernelArg::param(st),
+                KernelArg::param(pt),
+                KernelArg::dim_u32(16),
+                KernelArg::dim_u32(1024),
+                KernelArg::dim_u32(42),
+            ],
+        );
+    });
+    let copy_w = b.op("copy_w", |o| {
+        let src = o.buf("src", DType::F32, Access::In);
+        let dst = o.buf("dst", DType::F32, Access::Out);
+        o.kernel_1d(
+            m0,
+            "copy_scale_f32",
+            1,
+            32,
+            vec![
+                KernelArg::param(src),
+                KernelArg::param(dst),
+                KernelArg::dim_u32(8),
+                KernelArg::const_f32(1.0),
+            ],
+        );
+    });
+    b.step_program("fill", true, |p| {
+        p.call(fill_page, |c| {
+            c.state(kv_pool).buf(page_ids);
+        });
+    });
+    b.step_program("touch_w", false, |p| {
+        p.call(copy_w, |c| {
+            c.buf(w_vec).buf(w_out);
+        });
+    });
+    let graph = b.verify().unwrap();
+
+    let weight_bindings = WeightBindings::new().bind("w_vec", WeightBind::tensor("w.vec"));
 
     let mut eng = Engine::load(
         ctx.clone(),
@@ -1257,6 +729,7 @@ fn vmm_copy_plan_and_device_tensors_in_place_weight_refresh() {
         EngineConfig {
             artifact_roots: vec![dir.clone()],
             ranks: RankAssignment::single_gpu(),
+            weight_bindings,
             eager_mode: false,
 
             ..EngineConfig::default()
@@ -1264,13 +737,13 @@ fn vmm_copy_plan_and_device_tensors_in_place_weight_refresh() {
     )
     .unwrap();
 
-    let orig_w_ptr = eng.resident().weight_device_ptrs()["w_vec"];
-    let orig_st_ptr = eng.resident().state_device_ptrs()["kv_pool"];
+    let orig_w_ptr = eng.weight_device_ptrs()["w_vec"];
+    let orig_st_ptr = eng.state_pools().state_device_ptrs()["kv_pool"];
     assert_ne!(orig_w_ptr, 0);
     assert_ne!(orig_st_ptr, 0);
 
     // Fill page 1 via kernel, then D2D copy page 1 -> page 3 via CopyPlan.
-    eng.write_input("page_ids", &1u32.to_le_bytes()).unwrap();
+    eng.stage_input("page_ids", &1u32.to_le_bytes()).unwrap();
     let prog = eng.program_handle("fill").unwrap();
     let pending = eng
         .enqueue(prog, &BTreeMap::from([("n".to_owned(), 1u64)]))
@@ -1281,18 +754,13 @@ fn vmm_copy_plan_and_device_tensors_in_place_weight_refresh() {
         page_copies: vec![(1, 3)],
         ..CopyPlan::default()
     };
-    eng.resident().apply_copy_plan(&plan).unwrap();
-    let p1 = eng
-        .resident()
-        .state("kv_pool")
-        .unwrap()
-        .read_page_to_host(1)
+    eng.state_pools().apply_copy_plan(&plan).unwrap();
+    let kv_pool = eng.state_pools().state("kv_pool").unwrap();
+    let p1 = StatePoolDebug::new(kv_pool)
+        .read_span(StateSpan::PagedFrame(1))
         .unwrap();
-    let p3 = eng
-        .resident()
-        .state("kv_pool")
-        .unwrap()
-        .read_page_to_host(3)
+    let p3 = StatePoolDebug::new(kv_pool)
+        .read_span(StateSpan::PagedFrame(3))
         .unwrap();
     assert_eq!(p1, p3);
     assert_eq!(u32::from_le_bytes([p3[0], p3[1], p3[2], p3[3]]), 42);
@@ -1302,12 +770,13 @@ fn vmm_copy_plan_and_device_tensors_in_place_weight_refresh() {
     updated
         .insert_from_host("w.vec", DType::F32, vec![8], &f32_to_bytes(&[7.5; 8]))
         .unwrap();
-    eng.resident()
-        .refresh_weights_in_place(&updated, &RankAssignment::single_gpu())
+    eng.refresh_weights_in_place(&updated, &RankAssignment::single_gpu())
         .unwrap();
-    assert_eq!(eng.resident().weight_device_ptrs()["w_vec"], orig_w_ptr);
+    assert_eq!(eng.weight_device_ptrs()["w_vec"], orig_w_ptr);
     let mut w_host = vec![0u8; 32];
-    eng.read_buffer_debug("w_vec", 0, &mut w_host).unwrap();
+    EngineDebug::new(&eng)
+        .read_buffer("w_vec", 0, &mut w_host)
+        .unwrap();
     assert_eq!(bytes_to_f32(&w_host), vec![7.5; 8]);
 
     let _ = fs::remove_dir_all(&dir);
@@ -1344,246 +813,82 @@ fn derive_per_call_source_liveness_var_handles_and_cuobjdump_sass() {
     write_safetensors(&st_path, &st_map).unwrap();
     let store = SafetensorsDir::open(&st_path).unwrap();
 
-    let mut builder = StepBuilder::new()
-        .var("elems", layer_elems as u64)
-        .buffer(
-            "in_x",
-            BufferDecl {
-                kind: BufferKind::Input { fill: None },
-                dtype: DType::F32,
-                size_bytes: ScalarExpr::mul_const(ScalarExpr::var("elems"), 4),
-                export: false,
-            },
-        )
-        .buffer(
-            "out_y",
-            BufferDecl {
-                kind: BufferKind::Output {
-                    role: Some(OutputRole::Logits),
-                },
-                dtype: DType::F32,
-                size_bytes: ScalarExpr::mul_const(ScalarExpr::var("elems"), 4),
-                export: false,
-            },
-        )
-        .module(
-            "m0",
-            ModuleDecl {
-                sha256: cubin_sha,
-                source: cubin_path
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned(),
-                kind: ModuleKind::Cubin,
-                target_sm,
-            },
-        )
-        .op(
-            "derive_copy",
-            OpDecl {
-                params: vec![
-                    OpParam {
-                        name: "src".to_owned(),
-                        kind: ParamKind::Buffer { dtype: DType::F32 },
-                        access: ParamAccess::In,
-                    },
-                    OpParam {
-                        name: "dst".to_owned(),
-                        kind: ParamKind::Buffer { dtype: DType::F32 },
-                        access: ParamAccess::Out,
-                    },
-                ],
-                implementation: OpImpl {
-                    scratch: BTreeMap::new(),
-                    launches: vec![LaunchDecl {
-                        target: LaunchTarget::Kernel {
-                            module: "m0".to_owned(),
-                            entry: "copy_scale_f32".to_owned(),
-                        },
-                        grid: [
-                            ScalarExpr::constant(2),
-                            ScalarExpr::constant(1),
-                            ScalarExpr::constant(1),
-                        ],
-                        block: [128, 1, 1],
-                        shared_mem: ScalarExpr::constant(0),
-                        cluster: None,
-                        pdl: false,
-                        when: None,
-                        args: vec![
-                            LaunchArg::Param {
-                                name: "src".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                            LaunchArg::Param {
-                                name: "dst".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                            LaunchArg::scalar_u32(ScalarExpr::constant(layer_elems as u64)),
-                            LaunchArg::const_f32(2.0),
-                        ],
-                    }],
-                },
-            },
-        )
-        .op(
-            "scale_add",
-            OpDecl {
-                params: vec![
-                    OpParam {
-                        name: "x".to_owned(),
-                        kind: ParamKind::Buffer { dtype: DType::F32 },
-                        access: ParamAccess::In,
-                    },
-                    OpParam {
-                        name: "w".to_owned(),
-                        kind: ParamKind::Buffer { dtype: DType::F32 },
-                        access: ParamAccess::In,
-                    },
-                    OpParam {
-                        name: "y".to_owned(),
-                        kind: ParamKind::Buffer { dtype: DType::F32 },
-                        access: ParamAccess::Out,
-                    },
-                ],
-                implementation: OpImpl {
-                    scratch: BTreeMap::new(),
-                    launches: vec![LaunchDecl {
-                        target: LaunchTarget::Kernel {
-                            module: "m0".to_owned(),
-                            entry: "scale_add_f32".to_owned(),
-                        },
-                        grid: [
-                            ScalarExpr::ceil_div(ScalarExpr::var("elems"), 128),
-                            ScalarExpr::constant(1),
-                            ScalarExpr::constant(1),
-                        ],
-                        block: [128, 1, 1],
-                        shared_mem: ScalarExpr::constant(0),
-                        cluster: None,
-                        pdl: false,
-                        when: None,
-                        args: vec![
-                            LaunchArg::Param {
-                                name: "x".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                            LaunchArg::Param {
-                                name: "w".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                            LaunchArg::Param {
-                                name: "y".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                            LaunchArg::scalar_u32(ScalarExpr::var("elems")),
-                            LaunchArg::const_f32(1.0),
-                        ],
-                    }],
-                },
-            },
+    let mut b = StepBuilder::new();
+    let elems = b.var("elems", layer_elems as u64);
+    let in_x = b.input("in_x", DType::F32, [elems]);
+    let out_y = b.output("out_y", DType::F32, [elems]);
+    let m0 = b.module(
+        "m0",
+        cubin_sha,
+        cubin_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        ModuleKind::Cubin,
+        target_sm,
+    );
+    let derive_copy = b.op("derive_copy", |o| {
+        let src = o.buf("src", DType::F32, Access::In);
+        let dst = o.buf("dst", DType::F32, Access::Out);
+        o.kernel_1d(
+            m0,
+            "copy_scale_f32",
+            2,
+            128,
+            vec![
+                KernelArg::param(src),
+                KernelArg::param(dst),
+                KernelArg::dim_u32(layer_elems as u64),
+                KernelArg::const_f32(2.0),
+            ],
         );
+    });
+    let scale_add = b.op("scale_add", |o| {
+        let x = o.buf("x", DType::F32, Access::In);
+        let w = o.buf("w", DType::F32, Access::In);
+        let y = o.buf("y", DType::F32, Access::Out);
+        let n = o.dim("n");
+        o.kernel_1d(
+            m0,
+            "scale_add_f32",
+            DimExpr::ceil_div(DimExpr::param(n), 128),
+            128,
+            vec![
+                KernelArg::param(x),
+                KernelArg::param(w),
+                KernelArg::param(y),
+                KernelArg::dim_u32(DimExpr::param(n)),
+                KernelArg::const_f32(1.0),
+            ],
+        );
+    });
 
-    let mut derive_calls = Vec::new();
+    let mut weight_bindings = WeightBindings::new();
+    let mut layer_pairs = Vec::new();
     for l in 0..3usize {
-        builder = builder
-            .buffer(
-                format!("src_{l}"),
-                BufferDecl {
-                    kind: BufferKind::Source {
-                        bind: WeightBind::Tensor {
-                            source_name: format!("layer{l}.raw"),
-                            shard: None,
-                        },
-                    },
-                    dtype: DType::F32,
-                    size_bytes: ScalarExpr::constant(layer_bytes),
-                    export: false,
-                },
-            )
-            .buffer(
-                format!("w_{l}"),
-                BufferDecl {
-                    kind: BufferKind::Weight { bind: None },
-                    dtype: DType::F32,
-                    size_bytes: ScalarExpr::constant(layer_bytes),
-                    export: false,
-                },
-            );
-        derive_calls.push(CallDecl {
-            op: "derive_copy".to_owned(),
-            args: BTreeMap::from([
-                (
-                    "src".to_owned(),
-                    CallArg::Buffer {
-                        name: format!("src_{l}"),
-                        byte_offset: ScalarExpr::constant(0),
-                    },
-                ),
-                (
-                    "dst".to_owned(),
-                    CallArg::Buffer {
-                        name: format!("w_{l}"),
-                        byte_offset: ScalarExpr::constant(0),
-                    },
-                ),
-            ]),
-            lane: 0,
-            after: vec![],
-        });
+        let src_name = format!("src_{l}");
+        let src = b.staging(&src_name, DType::F32, [layer_elems as u64]);
+        let dst = b.weight_derived(format!("w_{l}"), DType::F32, [layer_elems as u64]);
+        weight_bindings
+            .bindings
+            .insert(src_name, WeightBind::tensor(format!("layer{l}.raw")));
+        layer_pairs.push((src, dst));
     }
-
-    let verified = builder
-        .program(
-            "derive_all",
-            ProgramDecl {
-                kind: ProgramKind::Derive,
-                calls: derive_calls,
-            },
-        )
-        .program(
-            "run",
-            ProgramDecl {
-                kind: ProgramKind::Step {
-                    graph_capture: true,
-                    batch_role: Some(BatchRole {
-                        tokens_var: "elems".to_owned(),
-                        seqs_var: None,
-                    }),
-                },
-                calls: vec![CallDecl {
-                    op: "scale_add".to_owned(),
-                    args: BTreeMap::from([
-                        (
-                            "x".to_owned(),
-                            CallArg::Buffer {
-                                name: "in_x".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                        ),
-                        (
-                            "w".to_owned(),
-                            CallArg::Buffer {
-                                name: "w_2".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                        ),
-                        (
-                            "y".to_owned(),
-                            CallArg::Buffer {
-                                name: "out_y".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                        ),
-                    ]),
-                    lane: 0,
-                    after: vec![],
-                }],
-            },
-        )
-        .verify()
-        .expect("3-layer derive graph verifies");
+    let w_2 = layer_pairs[2].1;
+    b.init_program("derive_all", |p| {
+        for &(src, dst) in &layer_pairs {
+            p.call(derive_copy, |c| {
+                c.buf(src).buf(dst);
+            });
+        }
+    });
+    b.step_program("run", true, |p| {
+        p.call(scale_add, |c| {
+            c.buf(in_x).buf(w_2).buf(out_y).dim(elems);
+        });
+    });
+    let verified = b.verify().expect("3-layer derive graph verifies");
 
     let mut eng = Engine::load(
         ctx,
@@ -1593,6 +898,7 @@ fn derive_per_call_source_liveness_var_handles_and_cuobjdump_sass() {
         EngineConfig {
             artifact_roots: vec![dir.clone()],
             ranks: RankAssignment::single_gpu(),
+            weight_bindings,
             eager_mode: false,
 
             ..EngineConfig::default()
@@ -1600,17 +906,18 @@ fn derive_per_call_source_liveness_var_handles_and_cuobjdump_sass() {
     )
     .expect("load 3-layer derive engine");
 
-    assert_eq!(eng.freed_derive_source_count(), 3);
+    let (freed_sources, peak_source_bytes) = EngineDebug::new(&eng).derive_stats();
+    assert_eq!(freed_sources, 3);
     assert_eq!(
-        eng.peak_live_derive_source_bytes(),
-        layer_bytes as usize,
+        peak_source_bytes, layer_bytes as usize,
         "peak live Derive Source VRAM must equal a single layer, never 3x"
     );
 
     // Verify every derived weight buffer holds exact `src * 2.0`.
     for l in 0..3usize {
         let mut host = vec![0u8; layer_bytes as usize];
-        eng.read_buffer_debug(&format!("w_{l}"), 0, &mut host)
+        EngineDebug::new(&eng)
+            .read_buffer(&format!("w_{l}"), 0, &mut host)
             .unwrap();
         let got = bytes_to_f32(&host);
         for (i, &v) in got.iter().enumerate() {
@@ -1658,10 +965,9 @@ fn derive_per_call_source_liveness_var_handles_and_cuobjdump_sass() {
         assert!((v - expected).abs() < 1e-5);
     }
 
-    // 5. Verify ResidentResources::refresh_weights_in_place refuses stale Derive graphs,
-    //    whereas Engine::refresh_weights_in_place recomputes derived weights at identical addresses!
-    let w_ptrs_before = eng.resident().weight_device_ptrs();
-    let mut updated_dev = DeviceTensors::new(Arc::clone(eng.resident().context()));
+    // 5. Verify Engine::refresh_weights_in_place recomputes derived weights at identical addresses!
+    let w_ptrs_before = eng.weight_device_ptrs();
+    let mut updated_dev = DeviceTensors::new(Arc::clone(eng.context()));
     for l in 0..3usize {
         let vals: Vec<f32> = (0..layer_elems)
             .map(|i| ((l + 10) as f32) + (i as f32) * 0.5)
@@ -1675,18 +981,13 @@ fn derive_per_call_source_liveness_var_handles_and_cuobjdump_sass() {
             )
             .unwrap();
     }
-    assert_eq!(
-        eng.resident()
-            .refresh_weights_in_place(&updated_dev, &RankAssignment::single_gpu())
-            .expect_err("direct resident refresh must refuse graphs with Derive programs")
-            .category,
-        ErrorCategory::CallerApi
-    );
     eng.refresh_weights_in_place(&updated_dev, &RankAssignment::single_gpu())
         .expect("Engine::refresh_weights_in_place must re-run Derive programs");
-    assert_eq!(eng.resident().weight_device_ptrs(), w_ptrs_before);
+    assert_eq!(eng.weight_device_ptrs(), w_ptrs_before);
     let mut w2_host = vec![0u8; layer_bytes as usize];
-    eng.read_buffer_debug("w_2", 0, &mut w2_host).unwrap();
+    EngineDebug::new(&eng)
+        .read_buffer("w_2", 0, &mut w2_host)
+        .unwrap();
     let w2_got = bytes_to_f32(&w2_host);
     for (i, &v) in w2_got.iter().enumerate() {
         let expected = (12.0 + (i as f32) * 0.5) * 2.0;
@@ -1724,176 +1025,89 @@ fn extended_smem_max_sharded_5mib_double_buf_engine_send_and_pending_limit_no_mu
     write_safetensors(&st_path, &st_map).unwrap();
     let store = SafetensorsDir::open(&st_path).unwrap();
 
-    // Two ops targeting the SAME `CUfunction` (`smem_probe_f32`): `op_a_64k` (64 KiB) is visited
-    // BEFORE `op_z_52k` (52 KiB) in alphabetical BTreeMap order; max aggregation must preserve 64 KiB.
-    let build_graph = |tp_size: u32| {
-        let make_smem_op = |smem_bytes: u64| OpDecl {
-            params: vec![
-                OpParam {
-                    name: "x".to_owned(),
-                    kind: ParamKind::Buffer { dtype: DType::F32 },
-                    access: ParamAccess::In,
-                },
-                OpParam {
-                    name: "y".to_owned(),
-                    kind: ParamKind::Buffer { dtype: DType::F32 },
-                    access: ParamAccess::Out,
-                },
-            ],
-            implementation: OpImpl {
-                scratch: BTreeMap::new(),
-                launches: vec![LaunchDecl {
-                    target: LaunchTarget::Kernel {
-                        module: "m0".to_owned(),
-                        entry: "smem_probe_f32".to_owned(),
-                    },
-                    grid: [
-                        ScalarExpr::constant(1),
-                        ScalarExpr::constant(1),
-                        ScalarExpr::constant(1),
-                    ],
-                    block: [32, 1, 1],
-                    shared_mem: ScalarExpr::constant(smem_bytes),
-                    cluster: None,
-                    pdl: false,
-                    when: None,
-                    args: vec![
-                        LaunchArg::Param {
-                            name: "x".to_owned(),
-                            byte_offset: ScalarExpr::constant(0),
-                        },
-                        LaunchArg::Param {
-                            name: "y".to_owned(),
-                            byte_offset: ScalarExpr::constant(0),
-                        },
-                        LaunchArg::scalar_u32(ScalarExpr::constant(smem_bytes / 4)),
-                    ],
-                }],
-            },
-        };
+    let weight_bindings = WeightBindings::new().bind(
+        "w_big",
+        WeightBind::Tensor {
+            source_name: "big.w".to_owned(),
+            shard: Some(WeightShard {
+                group: "tp".to_owned(),
+                axis: ShardAxis::Row,
+            }),
+        },
+    );
 
-        StepBuilder::new()
-            .var("n", 1)
-            .topology_group("tp", tp_size)
-            .buffer(
-                "in_x",
-                BufferDecl {
-                    kind: BufferKind::Input { fill: None },
-                    dtype: DType::F32,
-                    size_bytes: ScalarExpr::constant(4),
-                    export: false,
-                },
+    // Two ops targeting the SAME `CUfunction` (`smem_probe_f32`): `op_a_64k` (64 KiB) is visited
+    // BEFORE `op_z_52k` (52 KiB) in alphabetical order; max aggregation must preserve 64 KiB.
+    let build_graph = |tp_size: u32| {
+        let mut b = StepBuilder::new();
+        let _tp = b.group("tp", tp_size);
+        let in_x = b.input("in_x", DType::F32, [1]);
+        let w_big = b.weight(
+            "w_big",
+            DType::F32,
+            [(big_elems as u64) / u64::from(tp_size)],
+        );
+        let out_a = b.output("out_a", DType::F32, [1]);
+        let out_z = b.output("out_z", DType::F32, [1]);
+        let m0 = b.module(
+            "m0",
+            cubin_sha.clone(),
+            cubin_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            ModuleKind::Cubin,
+            target_sm.clone(),
+        );
+        let op_a_64k = b.op("op_a_64k", |o| {
+            let x = o.buf("x", DType::F32, Access::In);
+            let y = o.buf("y", DType::F32, Access::Out);
+            let smem_bytes = 64 * 1024u64;
+            o.kernel_1d(
+                m0,
+                "smem_probe_f32",
+                1,
+                32,
+                vec![
+                    KernelArg::param(x),
+                    KernelArg::param(y),
+                    KernelArg::dim_u32(smem_bytes / 4),
+                ],
             )
-            .buffer(
-                "w_big",
-                BufferDecl {
-                    kind: BufferKind::Weight {
-                        bind: Some(WeightBind::Tensor {
-                            source_name: "big.w".to_owned(),
-                            shard: Some(WeightShard {
-                                group: "tp".to_owned(),
-                                axis: ShardAxis::Row,
-                            }),
-                        }),
-                    },
-                    dtype: DType::F32,
-                    size_bytes: ScalarExpr::constant(big_bytes / u64::from(tp_size)),
-                    export: false,
-                },
+            .with_shared_mem(smem_bytes);
+        });
+        let op_z_52k = b.op("op_z_52k", |o| {
+            let x = o.buf("x", DType::F32, Access::In);
+            let y = o.buf("y", DType::F32, Access::Out);
+            let smem_bytes = 52 * 1024u64;
+            o.kernel_1d(
+                m0,
+                "smem_probe_f32",
+                1,
+                32,
+                vec![
+                    KernelArg::param(x),
+                    KernelArg::param(y),
+                    KernelArg::dim_u32(smem_bytes / 4),
+                ],
             )
-            .buffer(
-                "out_a",
-                BufferDecl {
-                    kind: BufferKind::Output {
-                        role: Some(OutputRole::Logits),
-                    },
-                    dtype: DType::F32,
-                    size_bytes: ScalarExpr::constant(4),
-                    export: false,
-                },
-            )
-            .buffer(
-                "out_z",
-                BufferDecl {
-                    kind: BufferKind::Output { role: None },
-                    dtype: DType::F32,
-                    size_bytes: ScalarExpr::constant(4),
-                    export: false,
-                },
-            )
-            .module(
-                "m0",
-                ModuleDecl {
-                    sha256: cubin_sha.clone(),
-                    source: cubin_path
-                        .file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned(),
-                    kind: ModuleKind::Cubin,
-                    target_sm: target_sm.clone(),
-                },
-            )
-            .op("op_a_64k", make_smem_op(64 * 1024))
-            .op("op_z_52k", make_smem_op(52 * 1024))
-            .program(
-                "run",
-                ProgramDecl {
-                    kind: ProgramKind::Step {
-                        graph_capture: true,
-                        batch_role: Some(BatchRole {
-                            tokens_var: "n".to_owned(),
-                            seqs_var: None,
-                        }),
-                    },
-                    calls: vec![
-                        CallDecl {
-                            op: "op_a_64k".to_owned(),
-                            args: BTreeMap::from([
-                                (
-                                    "x".to_owned(),
-                                    CallArg::Buffer {
-                                        name: "in_x".to_owned(),
-                                        byte_offset: ScalarExpr::constant(0),
-                                    },
-                                ),
-                                (
-                                    "y".to_owned(),
-                                    CallArg::Buffer {
-                                        name: "out_a".to_owned(),
-                                        byte_offset: ScalarExpr::constant(0),
-                                    },
-                                ),
-                            ]),
-                            lane: 0,
-                            after: vec![],
-                        },
-                        CallDecl {
-                            op: "op_z_52k".to_owned(),
-                            args: BTreeMap::from([
-                                (
-                                    "x".to_owned(),
-                                    CallArg::Buffer {
-                                        name: "in_x".to_owned(),
-                                        byte_offset: ScalarExpr::constant(0),
-                                    },
-                                ),
-                                (
-                                    "y".to_owned(),
-                                    CallArg::Buffer {
-                                        name: "out_z".to_owned(),
-                                        byte_offset: ScalarExpr::constant(0),
-                                    },
-                                ),
-                            ]),
-                            lane: 0,
-                            after: vec![],
-                        },
-                    ],
-                },
-            )
-            .verify()
-            .expect("smem + sharded weight graph must verify")
+            .with_shared_mem(smem_bytes);
+        });
+        b.step_program("run", true, |p| {
+            p.call(op_a_64k, |c| {
+                c.buf(in_x).buf(out_a);
+            });
+            p.call(op_z_52k, |c| {
+                c.buf(in_x).buf(out_z);
+            });
+        });
+        b.step_program("touch_w", false, |p| {
+            p.call(op_z_52k, |c| {
+                c.buf(w_big).buf(out_z);
+            });
+        });
+        b.verify().expect("smem + sharded weight graph must verify")
     };
 
     // Multi-GPU topology (`tp = 2`) with `RankAssignment::single_gpu()` MUST fail cleanly.
@@ -1905,6 +1119,7 @@ fn extended_smem_max_sharded_5mib_double_buf_engine_send_and_pending_limit_no_mu
         EngineConfig {
             artifact_roots: vec![dir.clone()],
             ranks: RankAssignment::single_gpu(),
+            weight_bindings: weight_bindings.clone(),
             eager_mode: false,
 
             ..EngineConfig::default()
@@ -1923,6 +1138,7 @@ fn extended_smem_max_sharded_5mib_double_buf_engine_send_and_pending_limit_no_mu
         EngineConfig {
             artifact_roots: vec![dir.clone()],
             ranks: RankAssignment::single_gpu(),
+            weight_bindings,
             eager_mode: false,
 
             ..EngineConfig::default()
@@ -1934,7 +1150,9 @@ fn extended_smem_max_sharded_5mib_double_buf_engine_send_and_pending_limit_no_mu
     // Spot-check first, middle (past 4 MiB boundary), and last floats of the 5 MiB resident weight.
     for idx in [0usize, 1_048_576, big_elems - 1] {
         let mut raw = [0u8; 4];
-        eng.read_buffer_debug("w_big", idx * 4, &mut raw).unwrap();
+        EngineDebug::new(&eng)
+            .read_buffer("w_big", idx * 4, &mut raw)
+            .unwrap();
         assert_eq!(f32::from_le_bytes(raw), big_vals[idx]);
     }
 
@@ -2089,349 +1307,110 @@ extern "C" __global__ void fill_big_page_u32(
         .unwrap();
 
     let use_sm90 = major >= 9;
-    let (probe_entry, probe_cluster, probe_pdl, probe_args) = if use_sm90 {
-        (
-            "tma_pdl_probe",
-            Some([1, 1, 1]),
-            true,
+    let mut b = StepBuilder::new();
+    let page_id = b.input("page_id", DType::U32, [1]);
+    let w_base = b.weight("w_base", DType::F32, [4, 4]);
+    let c_from_w = b.carry("c_from_w", DType::F32, [16]);
+    let out_y = b.output("out_y", DType::F32, [1]);
+    // 8192 bytes per page (= 2 x 4096 VeriCache frames -> multi-chunk GPU hydration!).
+    let big_kv = b.state(
+        "big_kv",
+        StateKind::Paged {
+            bytes_per_token: 1024,
+            tokens_per_page: 8,
+        },
+        false,
+        None,
+    );
+    let m_multi = b.module(
+        "m_multi",
+        so_sha,
+        multi_so.file_name().unwrap().to_string_lossy().into_owned(),
+        ModuleKind::NvFatbin,
+        target_sm.clone(),
+    );
+    let once_init = b.op("once_init", |o| {
+        let w = o.buf("w", DType::F32, Access::In);
+        let c = o.buf("c", DType::F32, Access::Out);
+        o.kernel_1d(
+            m_multi,
+            "once_from_weight",
+            1,
+            32,
+            vec![KernelArg::param(w), KernelArg::param(c)],
+        );
+    });
+    let tma_probe = b.op("tma_probe", |o| {
+        let w = o.buf("w", DType::F32, Access::In);
+        let c = o.buf("c", DType::F32, Access::In);
+        let y = o.buf("y", DType::F32, Access::Out);
+        if use_sm90 {
+            let launch = o.kernel_1d(
+                m_multi,
+                "tma_pdl_probe",
+                1,
+                32,
+                vec![
+                    KernelArg::TensorMap(TensorMapDecl {
+                        base: OpResource::Param(w),
+                        dtype: DType::F32,
+                        dims: vec![4, 4],
+                        box_dims: vec![4, 4],
+                        strides: vec![16],
+                        swizzle: SwizzleMode::None,
+                    }),
+                    KernelArg::param(c),
+                    KernelArg::param(y),
+                ],
+            );
+            launch.with_cluster([1, 1, 1]).with_pdl(true);
+        } else {
+            o.kernel_1d(
+                m_multi,
+                "basic_probe",
+                1,
+                32,
+                vec![
+                    KernelArg::param(w),
+                    KernelArg::param(c),
+                    KernelArg::param(y),
+                ],
+            );
+        }
+    });
+    let fill_big_kv = b.op("fill_big_kv", |o| {
+        let st = o.state("st", Access::InOut);
+        let pid = o.buf("pid", DType::U32, Access::In);
+        o.kernel_1d(
+            m_multi,
+            "fill_big_page_u32",
+            16,
+            128,
             vec![
-                LaunchArg::TensorMap(TensorMapDecl {
-                    base: TensorMapBase::Param("w".to_owned()),
-                    dtype: DType::F32,
-                    dims: vec![4, 4],
-                    box_dims: vec![4, 4],
-                    strides: vec![16],
-                    swizzle: SwizzleMode::None,
-                }),
-                LaunchArg::Param {
-                    name: "c".to_owned(),
-                    byte_offset: ScalarExpr::constant(0),
-                },
-                LaunchArg::Param {
-                    name: "y".to_owned(),
-                    byte_offset: ScalarExpr::constant(0),
-                },
+                KernelArg::param(st),
+                KernelArg::param(pid),
+                KernelArg::dim_u32(2048),
             ],
-        )
-    } else {
-        (
-            "basic_probe",
-            None,
-            false,
-            vec![
-                LaunchArg::Param {
-                    name: "w".to_owned(),
-                    byte_offset: ScalarExpr::constant(0),
-                },
-                LaunchArg::Param {
-                    name: "c".to_owned(),
-                    byte_offset: ScalarExpr::constant(0),
-                },
-                LaunchArg::Param {
-                    name: "y".to_owned(),
-                    byte_offset: ScalarExpr::constant(0),
-                },
-            ],
-        )
-    };
-
-    let verified = StepBuilder::new()
-        .var("n", 1)
-        .buffer(
-            "page_id",
-            BufferDecl {
-                kind: BufferKind::Input {
-                    fill: Some(InputRole::PageTable {
-                        state: "big_kv".to_owned(),
-                    }),
-                },
-                dtype: DType::U32,
-                size_bytes: ScalarExpr::constant(4),
-                export: false,
-            },
-        )
-        .buffer(
-            "w_base",
-            BufferDecl {
-                kind: BufferKind::Weight {
-                    bind: Some(WeightBind::Tensor {
-                        source_name: "w.base".to_owned(),
-                        shard: None,
-                    }),
-                },
-                dtype: DType::F32,
-                size_bytes: ScalarExpr::constant(64),
-                export: false,
-            },
-        )
-        .buffer(
-            "c_from_w",
-            BufferDecl {
-                kind: BufferKind::Carry,
-                dtype: DType::F32,
-                size_bytes: ScalarExpr::constant(64),
-                export: false,
-            },
-        )
-        .buffer(
-            "out_y",
-            BufferDecl {
-                kind: BufferKind::Output {
-                    role: Some(OutputRole::Logits),
-                },
-                dtype: DType::F32,
-                size_bytes: ScalarExpr::constant(4),
-                export: false,
-            },
-        )
-        .state(
-            "big_kv",
-            StateDecl {
-                // 8192 bytes per page (= 2 x 4096 VeriCache frames -> multi-chunk GPU hydration!).
-                kind: StateKind::Paged {
-                    bytes_per_token: 1024,
-                    tokens_per_page: 8,
-                },
-                export: false,
-                shard: None,
-            },
-        )
-        .module(
-            "m_multi",
-            ModuleDecl {
-                sha256: so_sha,
-                source: multi_so.file_name().unwrap().to_string_lossy().into_owned(),
-                kind: ModuleKind::NvFatbin,
-                target_sm: target_sm.clone(),
-            },
-        )
-        .op(
-            "once_init",
-            OpDecl {
-                params: vec![
-                    OpParam {
-                        name: "w".to_owned(),
-                        kind: ParamKind::Buffer { dtype: DType::F32 },
-                        access: ParamAccess::In,
-                    },
-                    OpParam {
-                        name: "c".to_owned(),
-                        kind: ParamKind::Buffer { dtype: DType::F32 },
-                        access: ParamAccess::Out,
-                    },
-                ],
-                implementation: OpImpl {
-                    scratch: BTreeMap::new(),
-                    launches: vec![LaunchDecl {
-                        target: LaunchTarget::Kernel {
-                            module: "m_multi".to_owned(),
-                            entry: "once_from_weight".to_owned(),
-                        },
-                        grid: [
-                            ScalarExpr::constant(1),
-                            ScalarExpr::constant(1),
-                            ScalarExpr::constant(1),
-                        ],
-                        block: [32, 1, 1],
-                        shared_mem: ScalarExpr::constant(0),
-                        cluster: None,
-                        pdl: false,
-                        when: None,
-                        args: vec![
-                            LaunchArg::Param {
-                                name: "w".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                            LaunchArg::Param {
-                                name: "c".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                        ],
-                    }],
-                },
-            },
-        )
-        .op(
-            "tma_probe",
-            OpDecl {
-                params: vec![
-                    OpParam {
-                        name: "w".to_owned(),
-                        kind: ParamKind::Buffer { dtype: DType::F32 },
-                        access: ParamAccess::In,
-                    },
-                    OpParam {
-                        name: "c".to_owned(),
-                        kind: ParamKind::Buffer { dtype: DType::F32 },
-                        access: ParamAccess::In,
-                    },
-                    OpParam {
-                        name: "y".to_owned(),
-                        kind: ParamKind::Buffer { dtype: DType::F32 },
-                        access: ParamAccess::Out,
-                    },
-                ],
-                implementation: OpImpl {
-                    scratch: BTreeMap::new(),
-                    launches: vec![LaunchDecl {
-                        target: LaunchTarget::Kernel {
-                            module: "m_multi".to_owned(),
-                            entry: probe_entry.to_owned(),
-                        },
-                        grid: [
-                            ScalarExpr::constant(1),
-                            ScalarExpr::constant(1),
-                            ScalarExpr::constant(1),
-                        ],
-                        block: [32, 1, 1],
-                        shared_mem: ScalarExpr::constant(0),
-                        cluster: probe_cluster,
-                        pdl: probe_pdl,
-                        when: None,
-                        args: probe_args,
-                    }],
-                },
-            },
-        )
-        .op(
-            "fill_big_kv",
-            OpDecl {
-                params: vec![
-                    OpParam {
-                        name: "st".to_owned(),
-                        kind: ParamKind::State,
-                        access: ParamAccess::InOut,
-                    },
-                    OpParam {
-                        name: "pid".to_owned(),
-                        kind: ParamKind::Buffer { dtype: DType::U32 },
-                        access: ParamAccess::In,
-                    },
-                ],
-                implementation: OpImpl {
-                    scratch: BTreeMap::new(),
-                    launches: vec![LaunchDecl {
-                        target: LaunchTarget::Kernel {
-                            module: "m_multi".to_owned(),
-                            entry: "fill_big_page_u32".to_owned(),
-                        },
-                        grid: [
-                            ScalarExpr::constant(16),
-                            ScalarExpr::constant(1),
-                            ScalarExpr::constant(1),
-                        ],
-                        block: [128, 1, 1],
-                        shared_mem: ScalarExpr::constant(0),
-                        cluster: None,
-                        pdl: false,
-                        when: None,
-                        args: vec![
-                            LaunchArg::Param {
-                                name: "st".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                            LaunchArg::Param {
-                                name: "pid".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                            LaunchArg::scalar_u32(ScalarExpr::constant(2048)),
-                        ],
-                    }],
-                },
-            },
-        )
-        .program(
-            "init_once",
-            ProgramDecl {
-                kind: ProgramKind::Once,
-                calls: vec![CallDecl {
-                    op: "once_init".to_owned(),
-                    args: BTreeMap::from([
-                        (
-                            "w".to_owned(),
-                            CallArg::Buffer {
-                                name: "w_base".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                        ),
-                        (
-                            "c".to_owned(),
-                            CallArg::Buffer {
-                                name: "c_from_w".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                        ),
-                    ]),
-                    lane: 0,
-                    after: vec![],
-                }],
-            },
-        )
-        .program(
-            "step_tma",
-            ProgramDecl {
-                kind: ProgramKind::Step {
-                    graph_capture: true,
-                    batch_role: Some(BatchRole {
-                        tokens_var: "n".to_owned(),
-                        seqs_var: None,
-                    }),
-                },
-                calls: vec![
-                    CallDecl {
-                        op: "tma_probe".to_owned(),
-                        args: BTreeMap::from([
-                            (
-                                "w".to_owned(),
-                                CallArg::Buffer {
-                                    name: "w_base".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                            (
-                                "c".to_owned(),
-                                CallArg::Buffer {
-                                    name: "c_from_w".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                            (
-                                "y".to_owned(),
-                                CallArg::Buffer {
-                                    name: "out_y".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                        ]),
-                        lane: 0,
-                        after: vec![],
-                    },
-                    CallDecl {
-                        op: "fill_big_kv".to_owned(),
-                        args: BTreeMap::from([
-                            (
-                                "st".to_owned(),
-                                CallArg::State {
-                                    name: "big_kv".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                            (
-                                "pid".to_owned(),
-                                CallArg::Buffer {
-                                    name: "page_id".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                        ]),
-                        lane: 0,
-                        after: vec![],
-                    },
-                ],
-            },
-        )
+        );
+    });
+    b.init_program("init_once", |p| {
+        p.call(once_init, |c| {
+            c.buf(w_base).buf(c_from_w);
+        });
+    });
+    b.step_program("step_tma", true, |p| {
+        p.call(tma_probe, |c| {
+            c.buf(w_base).buf(c_from_w).buf(out_y);
+        });
+        p.call(fill_big_kv, |c| {
+            c.state(big_kv).buf(page_id);
+        });
+    });
+    let verified = b
         .verify()
-        .expect("multi-TU TMA/PDL/cluster + Once graph must verify");
+        .expect("multi-TU TMA/PDL/cluster + Init graph must verify");
+
+    let weight_bindings = WeightBindings::new().bind("w_base", WeightBind::tensor("w.base"));
 
     let mut eng = Engine::load(
         ctx.clone(),
@@ -2441,6 +1420,7 @@ extern "C" __global__ void fill_big_page_u32(
         EngineConfig {
             artifact_roots: vec![dir.clone()],
             ranks: RankAssignment::single_gpu(),
+            weight_bindings,
             eager_mode: false,
 
             ..EngineConfig::default()
@@ -2448,7 +1428,6 @@ extern "C" __global__ void fill_big_page_u32(
     )
     .expect("load multi-TU engine");
 
-    assert!(eng.resident().has_weight_dependent_once());
     eng.stage_input("page_id", &0u32.to_le_bytes()).unwrap();
     let prog = eng.program_handle("step_tma").unwrap();
     let p = eng.enqueue_handles(prog, &[]).unwrap();
@@ -2458,19 +1437,11 @@ extern "C" __global__ void fill_big_page_u32(
     let expected_first = if use_sm90 { 7.0 + 128.0 } else { 7.0 + 2.0 };
     assert!((f32::from_le_bytes(y_bytes) - expected_first).abs() < 1e-6);
 
-    // Direct resident refresh must refuse graphs with weight-dependent `Once`, while
     // `Engine::refresh_weights_in_place` updates BOTH `w_base` and `c_from_w` in place!
     let mut updated = DeviceTensors::new(ctx.clone());
     updated
         .insert_from_host("w.base", DType::F32, vec![4, 4], &f32_to_bytes(&[5.0; 16]))
         .unwrap();
-    assert_eq!(
-        eng.resident()
-            .refresh_weights_in_place(&updated, &RankAssignment::single_gpu())
-            .expect_err("resident refresh must refuse weight-dependent Once")
-            .category,
-        ErrorCategory::CallerApi
-    );
     eng.refresh_weights_in_place(&updated, &RankAssignment::single_gpu())
         .expect("Engine::refresh_weights_in_place must re-run weight-dependent Once");
     let p2 = eng.enqueue_handles(prog, &[]).unwrap();
@@ -2480,11 +1451,9 @@ extern "C" __global__ void fill_big_page_u32(
     assert!((f32::from_le_bytes(y_bytes) - expected_second).abs() < 1e-6);
 
     // External-VMM 1:1 VeriCache roundtrip (8192-byte frame -> GPU VRAM -> Host DRAM cascade -> GPU VRAM)!
-    let orig_page0 = eng
-        .resident()
-        .state("big_kv")
-        .unwrap()
-        .read_page_to_host(0)
+    let big_kv = eng.state_pools().state("big_kv").unwrap();
+    let orig_page0 = StatePoolDebug::new(big_kv)
+        .read_span(StateSpan::PagedFrame(0))
         .unwrap();
     assert_eq!(orig_page0.len(), 8192);
     let orig_sha = sha256_hex(&orig_page0);
@@ -2497,89 +1466,88 @@ extern "C" __global__ void fill_big_page_u32(
     let ns = KeyNamespace::new("tenant-mf", fp).unwrap();
     let key0 = ns.derive_full_page_key(PrefixHasher::digest_of(&[1, 2, 3, 4, 5, 6, 7, 8]), 0);
 
-    let resident = eng.resident_arc();
-    resident
-        .with_cache_session(ResidentCacheConfig::new(4), |session| {
-            assert_eq!(session.frame_size(), 8192);
-            let s0 = session
-                .register_engine_compute_stream(&eng)
-                .expect("register compute stream");
-            let res = session
-                .cache_mut()
-                .alloc_mut(PAGED_ARENA, TierKind::Gpu)
-                .expect("alloc GPU page");
-            let src_pid = res.slot_index();
-            if src_pid != 0 {
-                let copy = CopyPlan {
-                    page_copies: vec![(0, src_pid)],
-                    ..CopyPlan::default()
-                };
-                eng.apply_copy_plan_async(&copy)?;
-            }
-            let outcome = session
-                .cache_mut()
-                .freeze_async(res, key0, s0, SealMode::InsertIfAbsent)
-                .map_err(|(e, _)| e)
-                .expect("freeze external GPU page");
-            assert!(!outcome.deduplicated);
-            let mut published = false;
-            for _ in 0..10_000 {
-                let _ = session.poll().expect("poll");
-                if outcome.block.is_published() {
-                    published = true;
-                    break;
-                }
-                std::thread::yield_now();
-            }
-            assert!(published, "frozen GPU page must transition to Published");
+    let state_pools = eng.state_pools_arc();
+    let mut session = CacheSession::open(Arc::clone(&state_pools), CacheSessionConfig::new(4))
+        .expect("open external-VMM VeriCache session");
+    assert_eq!(session.frame_size(), 8192);
+    let s0 = session
+        .register_compute_stream(eng.compute_stream_ref())
+        .expect("register compute stream");
+    let res = session
+        .cache_mut()
+        .alloc_mut(PAGED_ARENA, TierKind::Gpu)
+        .expect("alloc GPU page");
+    let src_pid = res.slot_index();
+    if src_pid != 0 {
+        let copy = CopyPlan {
+            page_copies: vec![(0, src_pid)],
+            ..CopyPlan::default()
+        };
+        eng.apply_copy_plan_async(&copy).unwrap();
+    }
+    let outcome = session
+        .cache_mut()
+        .freeze_async(res, key0, s0, SealMode::InsertIfAbsent)
+        .map_err(|(e, _)| e)
+        .expect("freeze external GPU page");
+    assert!(!outcome.deduplicated);
+    let mut published = false;
+    for _ in 0..10_000 {
+        let _ = session.poll().expect("poll");
+        if outcome.block.is_published() {
+            published = true;
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(published, "frozen GPU page must transition to Published");
 
-            // Safety interlock: wipe_vmm_when_gpu_empty must refuse while a BlockRef is still pinned.
-            let pinned_err = session
-                .wipe_vmm_when_gpu_empty(&[0, 1, 2, 3], &[])
-                .expect_err("pinned BlockRef must block VMM wipe");
-            assert_eq!(pinned_err.category, ErrorCategory::CudaDriver);
+    // Safety interlock: wipe_vmm_when_gpu_empty must refuse while a BlockRef is still pinned.
+    let pinned_err = session
+        .wipe_vmm_when_gpu_empty(&[0, 1, 2, 3], &[])
+        .expect_err("pinned BlockRef must block VMM wipe");
+    assert_eq!(pinned_err.category, ErrorCategory::CudaDriver);
 
-            drop(outcome);
-            let _ = session.poll().expect("reap dropped BlockRef");
+    drop(outcome);
+    let _ = session.poll().expect("reap dropped BlockRef");
 
-            // Evict GPU VRAM -> cascade demotes page into Host DRAM, then zero all VMM pages.
-            let evicted = drain_paged_gpu_and_wipe(session, &[0, 1, 2, 3])
-                .expect("evict cold GPU frames and wipe VMM");
-            assert!(evicted >= 1);
-            assert_eq!(
-                session.probe_local(PAGED_ARENA, &[key0]),
-                vec![Some(TierKind::Dram)]
-            );
+    // Evict GPU VRAM -> cascade demotes page into Host DRAM, then zero all VMM pages.
+    let evicted = drain_paged_gpu_and_wipe(&mut session, &[0, 1, 2, 3])
+        .expect("evict cold GPU frames and wipe VMM");
+    assert!(evicted >= 1);
+    assert_eq!(
+        session.probe_local(PAGED_ARENA, &[key0]),
+        vec![Some(TierKind::Dram)]
+    );
 
-            // Promote from Host DRAM back into external VMM GPU pool and verify SHA-256 parity.
-            let promoted = session
-                .cache_mut()
-                .copy_to_tier_async(
-                    PAGED_ARENA,
-                    key0,
-                    TierKind::Dram,
-                    TierKind::Gpu,
-                    &TransferOpts::on_stream(s0),
-                )
-                .expect("promote Dram -> Gpu");
-            for _ in 0..10_000 {
-                let _ = session.poll().expect("poll H2D");
-                if promoted.block.is_published() {
-                    break;
-                }
-                std::thread::yield_now();
-            }
-            assert!(promoted.block.is_published());
-            let hydrated_bytes = resident
-                .state("big_kv")
-                .unwrap()
-                .read_page_to_host(promoted.block.slot_index())?;
-            assert_eq!(sha256_hex(&hydrated_bytes), orig_sha);
-            drop(promoted);
-            let _ = session.poll().expect("cleanup reap");
-            Ok(())
-        })
-        .expect("external-VMM VeriCache cascade roundtrip");
+    // Promote from Host DRAM back into external VMM GPU pool and verify SHA-256 parity.
+    let promoted = session
+        .cache_mut()
+        .copy_to_tier_async(
+            PAGED_ARENA,
+            key0,
+            TierKind::Dram,
+            TierKind::Gpu,
+            &TransferOpts::on_stream(s0),
+        )
+        .expect("promote Dram -> Gpu");
+    for _ in 0..10_000 {
+        let _ = session.poll().expect("poll H2D");
+        if promoted.block.is_published() {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(promoted.block.is_published());
+    let hydrated_bytes = StatePoolDebug::new(state_pools.state("big_kv").unwrap())
+        .read_span(StateSpan::PagedFrame(promoted.block.slot_index()))
+        .unwrap();
+    assert_eq!(sha256_hex(&hydrated_bytes), orig_sha);
+    drop(promoted);
+    let _ = session.poll().expect("cleanup reap");
+    session
+        .shutdown()
+        .expect("external-VMM VeriCache cascade roundtrip shutdown");
 
     // 2. End-to-end `Engine::load` rejecting a real `nvcc`-compiled `multimem.ld_reduce`
     //    (`LDGMC`) peer kernel via `cuobjdump -sass` on sm_90+ GPUs!
@@ -2611,123 +1579,38 @@ extern "C" __global__ void peer_multimem_bad(const uint64_t* peer_tbl, uint32_t*
             String::from_utf8_lossy(&out_peer.stderr)
         );
         let peer_sha = sha256_hex(&fs::read(&peer_cubin).unwrap());
-        let peer_graph = StepBuilder::new()
-            .var("n", 1)
-            .topology_group("tp", 1)
-            .buffer(
-                "peer_tbl",
-                BufferDecl {
-                    kind: BufferKind::Peer {
-                        group: "tp".to_owned(),
-                    },
-                    dtype: DType::U64,
-                    size_bytes: ScalarExpr::constant(8),
-                    export: false,
-                },
-            )
-            .buffer(
-                "out_u32",
-                BufferDecl {
-                    kind: BufferKind::Output { role: None },
-                    dtype: DType::U32,
-                    size_bytes: ScalarExpr::constant(4),
-                    export: false,
-                },
-            )
-            .module(
-                "m_peer",
-                ModuleDecl {
-                    sha256: peer_sha,
-                    source: peer_cubin
-                        .file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned(),
-                    kind: ModuleKind::Cubin,
-                    target_sm: sm_accel,
-                },
-            )
-            .op(
-                "bad_peer_op",
-                OpDecl {
-                    params: vec![
-                        OpParam {
-                            name: "pt".to_owned(),
-                            kind: ParamKind::Buffer { dtype: DType::U64 },
-                            access: ParamAccess::In,
-                        },
-                        OpParam {
-                            name: "o".to_owned(),
-                            kind: ParamKind::Buffer { dtype: DType::U32 },
-                            access: ParamAccess::Out,
-                        },
-                    ],
-                    implementation: OpImpl {
-                        scratch: BTreeMap::new(),
-                        launches: vec![LaunchDecl {
-                            target: LaunchTarget::Kernel {
-                                module: "m_peer".to_owned(),
-                                entry: "peer_multimem_bad".to_owned(),
-                            },
-                            grid: [
-                                ScalarExpr::constant(1),
-                                ScalarExpr::constant(1),
-                                ScalarExpr::constant(1),
-                            ],
-                            block: [32, 1, 1],
-                            shared_mem: ScalarExpr::constant(0),
-                            cluster: None,
-                            pdl: false,
-                            when: None,
-                            args: vec![
-                                LaunchArg::Param {
-                                    name: "pt".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                                LaunchArg::Param {
-                                    name: "o".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ],
-                        }],
-                    },
-                },
-            )
-            .program(
-                "run_peer",
-                ProgramDecl {
-                    kind: ProgramKind::Step {
-                        graph_capture: false,
-                        batch_role: Some(BatchRole {
-                            tokens_var: "n".to_owned(),
-                            seqs_var: None,
-                        }),
-                    },
-                    calls: vec![CallDecl {
-                        op: "bad_peer_op".to_owned(),
-                        args: BTreeMap::from([
-                            (
-                                "pt".to_owned(),
-                                CallArg::Buffer {
-                                    name: "peer_tbl".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                            (
-                                "o".to_owned(),
-                                CallArg::Buffer {
-                                    name: "out_u32".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                        ]),
-                        lane: 0,
-                        after: vec![],
-                    }],
-                },
-            )
-            .verify()
-            .expect("peer_bad graph verifies statically");
+        let mut pb = StepBuilder::new();
+        let tp = pb.group("tp", 1);
+        let peer_tbl = pb.peer_table("peer_tbl", tp);
+        let out_u32 = pb.output("out_u32", DType::U32, [1]);
+        let m_peer = pb.module(
+            "m_peer",
+            peer_sha,
+            peer_cubin
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            ModuleKind::Cubin,
+            sm_accel,
+        );
+        let bad_peer_op = pb.op("bad_peer_op", |o| {
+            let pt = o.buf("pt", DType::U64, Access::In);
+            let out = o.buf("o", DType::U32, Access::Out);
+            o.kernel_1d(
+                m_peer,
+                "peer_multimem_bad",
+                1,
+                32,
+                vec![KernelArg::param(pt), KernelArg::param(out)],
+            );
+        });
+        pb.step_program("run_peer", false, |p| {
+            p.call(bad_peer_op, |c| {
+                c.buf(peer_tbl).buf(out_u32);
+            });
+        });
+        let peer_graph = pb.verify().expect("peer_bad graph verifies statically");
 
         let peer_err = Engine::load(
             ctx,
@@ -2765,344 +1648,98 @@ fn call_range_eager_debug_buffers_and_vmm_slice_writeback() {
         .insert_from_host("w.m1", DType::F32, vec![8, 8], &f32_to_bytes(&w1))
         .unwrap();
 
-    let graph = StepBuilder::new()
-        .var("rows", 4)
-        .buffer(
-            "in_a",
-            BufferDecl {
-                kind: BufferKind::Input { fill: None },
-                dtype: DType::F32,
-                size_bytes: ScalarExpr::mul_const(ScalarExpr::var("rows"), 32),
-                export: false,
-            },
+    let mut b = StepBuilder::new();
+    let rows = b.var("rows", 4);
+    let in_a = b.input("in_a", DType::F32, [DimExpr::from(rows), 8.into()]);
+    let w1_buf = b.weight("w1", DType::F32, [8, 8]);
+    let ws1 = b.workspace("ws1", DType::F32, [DimExpr::from(rows), 8.into()]);
+    let out_y = b.output("out_y", DType::F32, [DimExpr::from(rows), 8.into()]);
+    let kv_st = b.state(
+        "kv_st",
+        StateKind::Paged {
+            bytes_per_token: 32,
+            tokens_per_page: 4,
+        },
+        false,
+        None,
+    );
+    let m0 = b.module(
+        "m0",
+        cubin_sha,
+        cubin_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        ModuleKind::Cubin,
+        target_sm,
+    );
+    let gemm_f32 = b.op("gemm_f32", |o| {
+        let x = o.buf("x", DType::F32, Access::In);
+        let w = o.buf("w", DType::F32, Access::In);
+        let y = o.buf("y", DType::F32, Access::Out);
+        let m = o.dim("m");
+        o.gemm(
+            ResourceSlice::param(x),
+            ResourceSlice::param(w),
+            ResourceSlice::param(y),
+            DimExpr::param(m),
+            8,
+            8,
         )
-        .buffer(
-            "w1",
-            BufferDecl {
-                kind: BufferKind::Weight {
-                    bind: Some(WeightBind::Tensor {
-                        source_name: "w.m1".to_owned(),
-                        shard: None,
-                    }),
-                },
-                dtype: DType::F32,
-                size_bytes: ScalarExpr::constant(256),
-                export: false,
-            },
-        )
-        .buffer(
-            "ws1",
-            BufferDecl {
-                kind: BufferKind::Workspace,
-                dtype: DType::F32,
-                size_bytes: ScalarExpr::mul_const(ScalarExpr::var("rows"), 32),
-                export: false,
-            },
-        )
-        .buffer(
-            "out_y",
-            BufferDecl {
-                kind: BufferKind::Output {
-                    role: Some(OutputRole::Logits),
-                },
-                dtype: DType::F32,
-                size_bytes: ScalarExpr::mul_const(ScalarExpr::var("rows"), 32),
-                export: false,
-            },
-        )
-        .state(
-            "kv_st",
-            StateDecl {
-                kind: StateKind::Paged {
-                    bytes_per_token: 32,
-                    tokens_per_page: 4,
-                },
-                export: false,
-                shard: None,
-            },
-        )
-        .module(
-            "m0",
-            ModuleDecl {
-                sha256: cubin_sha,
-                source: cubin_path
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned(),
-                kind: ModuleKind::Cubin,
-                target_sm,
-            },
-        )
-        .op(
-            "gemm_f32",
-            OpDecl {
-                params: vec![
-                    OpParam {
-                        name: "x".to_owned(),
-                        kind: ParamKind::Buffer { dtype: DType::F32 },
-                        access: ParamAccess::In,
-                    },
-                    OpParam {
-                        name: "w".to_owned(),
-                        kind: ParamKind::Buffer { dtype: DType::F32 },
-                        access: ParamAccess::In,
-                    },
-                    OpParam {
-                        name: "y".to_owned(),
-                        kind: ParamKind::Buffer { dtype: DType::F32 },
-                        access: ParamAccess::Out,
-                    },
-                ],
-                implementation: OpImpl {
-                    scratch: BTreeMap::new(),
-                    launches: vec![LaunchDecl {
-                        target: LaunchTarget::Extern(ExternOp::CublasLtGemm {
-                            trans_a: false,
-                            trans_b: true,
-                            accumulate: false,
-                        }),
-                        grid: [
-                            ScalarExpr::constant(1),
-                            ScalarExpr::constant(1),
-                            ScalarExpr::constant(1),
-                        ],
-                        block: [1, 1, 1],
-                        shared_mem: ScalarExpr::constant(0),
-                        cluster: None,
-                        pdl: false,
-                        when: None,
-                        args: vec![
-                            LaunchArg::Param {
-                                name: "x".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                            LaunchArg::Param {
-                                name: "w".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                            LaunchArg::Param {
-                                name: "y".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                            LaunchArg::scalar_u32(ScalarExpr::var("rows")),
-                            LaunchArg::scalar_u32(ScalarExpr::constant(8)),
-                            LaunchArg::scalar_u32(ScalarExpr::constant(8)),
-                        ],
-                    }],
-                },
-            },
-        )
-        .op(
-            "add_bias",
-            OpDecl {
-                params: vec![
-                    OpParam {
-                        name: "a".to_owned(),
-                        kind: ParamKind::Buffer { dtype: DType::F32 },
-                        access: ParamAccess::In,
-                    },
-                    OpParam {
-                        name: "b".to_owned(),
-                        kind: ParamKind::Buffer { dtype: DType::F32 },
-                        access: ParamAccess::In,
-                    },
-                    OpParam {
-                        name: "out".to_owned(),
-                        kind: ParamKind::Buffer { dtype: DType::F32 },
-                        access: ParamAccess::Out,
-                    },
-                ],
-                implementation: OpImpl {
-                    scratch: BTreeMap::new(),
-                    launches: vec![LaunchDecl {
-                        target: LaunchTarget::Kernel {
-                            module: "m0".to_owned(),
-                            entry: "scale_add_f32".to_owned(),
-                        },
-                        grid: [
-                            ScalarExpr::constant(1),
-                            ScalarExpr::constant(1),
-                            ScalarExpr::constant(1),
-                        ],
-                        block: [64, 1, 1],
-                        shared_mem: ScalarExpr::constant(0),
-                        cluster: None,
-                        pdl: false,
-                        when: None,
-                        args: vec![
-                            LaunchArg::Param {
-                                name: "a".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                            LaunchArg::Param {
-                                name: "b".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                            LaunchArg::Param {
-                                name: "out".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                            LaunchArg::scalar_u32(ScalarExpr::mul_const(
-                                ScalarExpr::var("rows"),
-                                8,
-                            )),
-                            LaunchArg::const_f32(1.0),
-                        ],
-                    }],
-                },
-            },
-        )
-        .op(
-            "touch_kv",
-            OpDecl {
-                params: vec![
-                    OpParam {
-                        name: "x".to_owned(),
-                        kind: ParamKind::Buffer { dtype: DType::F32 },
-                        access: ParamAccess::In,
-                    },
-                    OpParam {
-                        name: "st".to_owned(),
-                        kind: ParamKind::State,
-                        access: ParamAccess::InOut,
-                    },
-                ],
-                implementation: OpImpl {
-                    scratch: BTreeMap::new(),
-                    launches: vec![LaunchDecl {
-                        target: LaunchTarget::Kernel {
-                            module: "m0".to_owned(),
-                            entry: "copy_scale_f32".to_owned(),
-                        },
-                        grid: [
-                            ScalarExpr::constant(1),
-                            ScalarExpr::constant(1),
-                            ScalarExpr::constant(1),
-                        ],
-                        block: [32, 1, 1],
-                        shared_mem: ScalarExpr::constant(0),
-                        cluster: None,
-                        pdl: false,
-                        when: None,
-                        args: vec![
-                            LaunchArg::Param {
-                                name: "x".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                            LaunchArg::Param {
-                                name: "st".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                            LaunchArg::scalar_u32(ScalarExpr::constant(0)),
-                            LaunchArg::const_f32(1.0),
-                        ],
-                    }],
-                },
-            },
-        )
-        .program(
-            "run",
-            ProgramDecl {
-                kind: ProgramKind::Step {
-                    graph_capture: true,
-                    batch_role: Some(BatchRole {
-                        tokens_var: "rows".to_owned(),
-                        seqs_var: None,
-                    }),
-                },
-                calls: vec![
-                    CallDecl {
-                        op: "gemm_f32".to_owned(),
-                        args: BTreeMap::from([
-                            (
-                                "x".to_owned(),
-                                CallArg::Buffer {
-                                    name: "in_a".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                            (
-                                "w".to_owned(),
-                                CallArg::Buffer {
-                                    name: "w1".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                            (
-                                "y".to_owned(),
-                                CallArg::Buffer {
-                                    name: "ws1".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                        ]),
-                        lane: 0,
-                        after: vec![],
-                    },
-                    CallDecl {
-                        op: "add_bias".to_owned(),
-                        args: BTreeMap::from([
-                            (
-                                "a".to_owned(),
-                                CallArg::Buffer {
-                                    name: "ws1".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                            (
-                                "b".to_owned(),
-                                CallArg::Buffer {
-                                    name: "in_a".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                            (
-                                "out".to_owned(),
-                                CallArg::Buffer {
-                                    name: "out_y".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                        ]),
-                        lane: 0,
-                        after: vec![0],
-                    },
-                ],
-            },
-        )
-        .program(
-            "touch_kv",
-            ProgramDecl {
-                kind: ProgramKind::Step {
-                    graph_capture: false,
-                    batch_role: None,
-                },
-                calls: vec![CallDecl {
-                    op: "touch_kv".to_owned(),
-                    args: BTreeMap::from([
-                        (
-                            "x".to_owned(),
-                            CallArg::Buffer {
-                                name: "in_a".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                        ),
-                        (
-                            "st".to_owned(),
-                            CallArg::State {
-                                name: "kv_st".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                        ),
-                    ]),
-                    lane: 0,
-                    after: vec![],
-                }],
-            },
-        )
-        .verify()
-        .unwrap();
+        .with_gemm_flags(false, true, false);
+    });
+    let add_bias = b.op("add_bias", |o| {
+        let a = o.buf("a", DType::F32, Access::In);
+        let pb = o.buf("b", DType::F32, Access::In);
+        let out = o.buf("out", DType::F32, Access::Out);
+        let r = o.dim("rows");
+        o.kernel_1d(
+            m0,
+            "scale_add_f32",
+            1,
+            64,
+            vec![
+                KernelArg::param(a),
+                KernelArg::param(pb),
+                KernelArg::param(out),
+                KernelArg::dim_u32(DimExpr::param(r) * 8),
+                KernelArg::const_f32(1.0),
+            ],
+        );
+    });
+    let touch_kv = b.op("touch_kv", |o| {
+        let x = o.buf("x", DType::F32, Access::In);
+        let st = o.state("st", Access::InOut);
+        o.kernel_1d(
+            m0,
+            "copy_scale_f32",
+            1,
+            32,
+            vec![
+                KernelArg::param(x),
+                KernelArg::param(st),
+                KernelArg::dim_u32(0),
+                KernelArg::const_f32(1.0),
+            ],
+        );
+    });
+    b.step_program("run", true, |p| {
+        let c0 = p.call(gemm_f32, |c| {
+            c.buf(in_a).buf(w1_buf).buf(ws1).dim(rows);
+        });
+        p.call(add_bias, |c| {
+            c.after([c0]).buf(ws1).buf(in_a).buf(out_y).dim(rows);
+        });
+    });
+    b.step_program("touch_kv", false, |p| {
+        p.call(touch_kv, |c| {
+            c.buf(in_a).state(kv_st);
+        });
+    });
+    let graph = b.verify().unwrap();
+
+    let weight_bindings = WeightBindings::new().bind("w1", WeightBind::tensor("w.m1"));
 
     let mut eng = Engine::load(
         ctx,
@@ -3112,6 +1749,7 @@ fn call_range_eager_debug_buffers_and_vmm_slice_writeback() {
         EngineConfig {
             artifact_roots: vec![dir.clone()],
             ranks: RankAssignment::single_gpu(),
+            weight_bindings,
             eager_mode: false,
 
             ..EngineConfig::default()
@@ -3119,12 +1757,17 @@ fn call_range_eager_debug_buffers_and_vmm_slice_writeback() {
     )
     .expect("load call-range debug engine");
 
-    assert_eq!(eng.active_graph().programs["run"].calls.len(), 2);
-    assert_eq!(eng.buffer_size_bytes("ws1").unwrap(), 128);
+    let run_pid = eng.active_graph().program_id("run").unwrap();
+    assert_eq!(eng.active_graph().program(run_pid).unwrap().calls.len(), 2);
+    assert_eq!(
+        EngineDebug::new(&eng).buffer_size_bytes("ws1").unwrap(),
+        128
+    );
 
     // Writing immutable resident Weight via debug API must be rejected cleanly.
     assert_eq!(
-        eng.write_buffer_debug("w1", 0, &[0u8; 4])
+        EngineDebug::new(&eng)
+            .write_buffer("w1", 0, &[0u8; 4])
             .expect_err("Weight debug write must be rejected")
             .category,
         ErrorCategory::CallerApi
@@ -3133,7 +1776,7 @@ fn call_range_eager_debug_buffers_and_vmm_slice_writeback() {
     let prog = eng.program_handle("run").unwrap();
     let x: Vec<f32> = (1..=16).map(|i| i as f32 * 0.5).collect();
     let vars = BTreeMap::from([("rows".to_owned(), 2u64)]);
-    eng.write_input("in_a", &f32_to_bytes(&x)).unwrap();
+    eng.stage_input("in_a", &f32_to_bytes(&x)).unwrap();
 
     // Full execution reference.
     let pending = eng.enqueue(prog, &vars).unwrap();
@@ -3142,34 +1785,44 @@ fn call_range_eager_debug_buffers_and_vmm_slice_writeback() {
     eng.read_output("out_y", &mut expected_out).unwrap();
 
     // Split execution via run_call_range_eager (0..1 -> read ws1 -> zero -> restore ws1 -> 1..2).
-    eng.zero_workspaces().unwrap();
+    EngineDebug::new(&eng).zero_workspaces().unwrap();
     let mut zero_check = vec![1u8; 64];
-    eng.read_buffer_debug("ws1", 0, &mut zero_check).unwrap();
+    EngineDebug::new(&eng)
+        .read_buffer("ws1", 0, &mut zero_check)
+        .unwrap();
     assert!(zero_check.iter().all(|&b| b == 0));
 
-    eng.run_call_range_eager(prog, &vars, 0..1).unwrap();
+    EngineDebug::run_call_range_eager(&mut eng, prog, &vars, 0..1).unwrap();
     let mut ws1_bytes = vec![0u8; 64];
-    eng.read_buffer_debug("ws1", 0, &mut ws1_bytes).unwrap();
+    EngineDebug::new(&eng)
+        .read_buffer("ws1", 0, &mut ws1_bytes)
+        .unwrap();
     let ws1_f32 = bytes_to_f32(&ws1_bytes);
     for (i, &val) in ws1_f32.iter().enumerate() {
         assert!((val - x[i] * 2.0).abs() < 1e-5);
     }
 
-    // Zero workspaces, re-inject saved ws1 via write_buffer_debug, run call 1..2 in isolation!
-    eng.zero_workspaces().unwrap();
-    eng.write_buffer_debug("ws1", 0, &ws1_bytes).unwrap();
-    eng.run_call_range_eager(prog, &vars, 1..2).unwrap();
+    // Zero workspaces, re-inject saved ws1 via write_buffer, run call 1..2 in isolation!
+    EngineDebug::new(&eng).zero_workspaces().unwrap();
+    EngineDebug::new(&eng)
+        .write_buffer("ws1", 0, &ws1_bytes)
+        .unwrap();
+    EngineDebug::run_call_range_eager(&mut eng, prog, &vars, 1..2).unwrap();
     let mut isolated_out = vec![0u8; 64];
     eng.read_output("out_y", &mut isolated_out).unwrap();
     assert_eq!(isolated_out, expected_out);
 
-    // Verify VmmStatePool slice writeback roundtrip on page 1 at offset 64 via ResidentResources.
-    let kv = eng.resident().state("kv_st").unwrap();
+    // Verify VmmStatePool slice writeback roundtrip on page 1 at offset 64 via StatePoolDebug.
+    let kv = eng.state_pools().state("kv_st").unwrap();
     let patch: Vec<u8> = (0..64u8)
         .map(|i| i.wrapping_mul(7).wrapping_add(3))
         .collect();
-    kv.write_page_slice_from_host(1, 64, &patch).unwrap();
-    let page_bytes = kv.read_page_to_host(1).unwrap();
+    StatePoolDebug::new(kv)
+        .write_span_slice(StateSpan::PagedFrame(1), 64, &patch)
+        .unwrap();
+    let page_bytes = StatePoolDebug::new(kv)
+        .read_span(StateSpan::PagedFrame(1))
+        .unwrap();
     assert_eq!(&page_bytes[64..128], patch.as_slice());
 
     let _ = fs::remove_dir_all(&dir);
@@ -3201,218 +1854,69 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
     let stride_words = (frame_size / 4) as u64;
 
     let dev_tensors = DeviceTensors::new(ctx.clone());
-    let graph = StepBuilder::new()
-        .var("n", 1)
-        .buffer(
-            "page_ids",
-            BufferDecl {
-                kind: BufferKind::Input { fill: None },
-                dtype: DType::U32,
-                size_bytes: ScalarExpr::constant(4),
-                export: false,
-            },
-        )
-        .state(
-            "plane_b",
-            StateDecl {
-                kind: StateKind::Paged {
-                    bytes_per_token: 48,
-                    tokens_per_page: 4,
-                },
-                export: false,
-                shard: None,
-            },
-        )
-        .state(
-            "plane_a",
-            StateDecl {
-                kind: StateKind::Paged {
-                    bytes_per_token: 32,
-                    tokens_per_page: 4,
-                },
-                export: false,
-                shard: None,
-            },
-        )
-        .module(
-            "m0",
-            ModuleDecl {
-                sha256: cubin_sha,
-                source: cubin_path
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned(),
-                kind: ModuleKind::Cubin,
-                target_sm,
-            },
-        )
-        .op(
-            "fill_plane_slice",
-            OpDecl {
-                params: vec![
-                    OpParam {
-                        name: "st".to_owned(),
-                        kind: ParamKind::State,
-                        access: ParamAccess::InOut,
-                    },
-                    OpParam {
-                        name: "pt".to_owned(),
-                        kind: ParamKind::Buffer { dtype: DType::U32 },
-                        access: ParamAccess::In,
-                    },
-                    OpParam {
-                        name: "words".to_owned(),
-                        kind: ParamKind::Scalar { dtype: DType::U32 },
-                        access: ParamAccess::In,
-                    },
-                    OpParam {
-                        name: "base_val".to_owned(),
-                        kind: ParamKind::Scalar { dtype: DType::U32 },
-                        access: ParamAccess::In,
-                    },
-                ],
-                implementation: OpImpl {
-                    scratch: BTreeMap::new(),
-                    launches: vec![LaunchDecl {
-                        target: LaunchTarget::Kernel {
-                            module: "m0".to_owned(),
-                            entry: "fill_state_u32".to_owned(),
-                        },
-                        grid: [
-                            ScalarExpr::constant(1),
-                            ScalarExpr::constant(1),
-                            ScalarExpr::constant(1),
-                        ],
-                        block: [64, 1, 1],
-                        shared_mem: ScalarExpr::constant(0),
-                        cluster: None,
-                        pdl: false,
-                        when: None,
-                        args: vec![
-                            LaunchArg::Param {
-                                name: "st".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                            LaunchArg::Param {
-                                name: "pt".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                            LaunchArg::Param {
-                                name: "words".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                            LaunchArg::scalar_u32(ScalarExpr::constant(stride_words)),
-                            LaunchArg::Param {
-                                name: "base_val".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            },
-                        ],
-                    }],
-                },
-            },
-        )
-        .program(
-            "fill_planes",
-            ProgramDecl {
-                kind: ProgramKind::Step {
-                    graph_capture: true,
-                    batch_role: Some(BatchRole {
-                        tokens_var: "n".to_owned(),
-                        seqs_var: None,
-                    }),
-                },
-                calls: vec![
-                    CallDecl {
-                        op: "fill_plane_slice".to_owned(),
-                        args: BTreeMap::from([
-                            (
-                                "st".to_owned(),
-                                CallArg::State {
-                                    name: "plane_a".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                            (
-                                "pt".to_owned(),
-                                CallArg::Buffer {
-                                    name: "page_ids".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                            (
-                                "words".to_owned(),
-                                CallArg::Scalar(ScalarExpr::constant(32)),
-                            ),
-                            (
-                                "base_val".to_owned(),
-                                CallArg::Scalar(ScalarExpr::constant(100)),
-                            ),
-                        ]),
-                        lane: 0,
-                        after: vec![],
-                    },
-                    CallDecl {
-                        op: "fill_plane_slice".to_owned(),
-                        args: BTreeMap::from([
-                            (
-                                "st".to_owned(),
-                                CallArg::State {
-                                    name: "plane_b".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                            (
-                                "pt".to_owned(),
-                                CallArg::Buffer {
-                                    name: "page_ids".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                            (
-                                "words".to_owned(),
-                                CallArg::Scalar(ScalarExpr::constant(16)),
-                            ),
-                            (
-                                "base_val".to_owned(),
-                                CallArg::Scalar(ScalarExpr::constant(200)),
-                            ),
-                        ]),
-                        lane: 0,
-                        after: vec![],
-                    },
-                    CallDecl {
-                        op: "fill_plane_slice".to_owned(),
-                        args: BTreeMap::from([
-                            (
-                                "st".to_owned(),
-                                CallArg::State {
-                                    name: "plane_b".to_owned(),
-                                    byte_offset: ScalarExpr::constant(64),
-                                },
-                            ),
-                            (
-                                "pt".to_owned(),
-                                CallArg::Buffer {
-                                    name: "page_ids".to_owned(),
-                                    byte_offset: ScalarExpr::constant(0),
-                                },
-                            ),
-                            (
-                                "words".to_owned(),
-                                CallArg::Scalar(ScalarExpr::constant(32)),
-                            ),
-                            (
-                                "base_val".to_owned(),
-                                CallArg::Scalar(ScalarExpr::constant(300)),
-                            ),
-                        ]),
-                        lane: 0,
-                        after: vec![],
-                    },
-                ],
-            },
-        )
+    let mut b = StepBuilder::new();
+    let n = b.var("n", 1);
+    let page_ids = b.input("page_ids", DType::U32, [n]);
+    let plane_b = b.state(
+        "plane_b",
+        StateKind::Paged {
+            bytes_per_token: 48,
+            tokens_per_page: 4,
+        },
+        false,
+        None,
+    );
+    let plane_a = b.state(
+        "plane_a",
+        StateKind::Paged {
+            bytes_per_token: 32,
+            tokens_per_page: 4,
+        },
+        false,
+        None,
+    );
+    let m0 = b.module(
+        "m0",
+        cubin_sha,
+        cubin_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        ModuleKind::Cubin,
+        target_sm,
+    );
+    let fill_plane_slice = b.op("fill_plane_slice", |o| {
+        let st = o.state("st", Access::InOut);
+        let pt = o.buf("pt", DType::U32, Access::In);
+        let words = o.dim("words");
+        let base_val = o.dim("base_val");
+        o.kernel_1d(
+            m0,
+            "fill_state_u32",
+            1,
+            64,
+            vec![
+                KernelArg::param(st),
+                KernelArg::param(pt),
+                KernelArg::dim_u32(DimExpr::param(words)),
+                KernelArg::dim_u32(stride_words),
+                KernelArg::dim_u32(DimExpr::param(base_val)),
+            ],
+        );
+    });
+    b.step_program("fill_planes", true, |p| {
+        p.call(fill_plane_slice, |c| {
+            c.state(plane_a).buf(page_ids).dim(32).dim(100);
+        });
+        p.call(fill_plane_slice, |c| {
+            c.state(plane_b).buf(page_ids).dim(16).dim(200);
+        });
+        p.call(fill_plane_slice, |c| {
+            c.state_at(plane_b, 64).buf(page_ids).dim(32).dim(300);
+        });
+    });
+    let graph = b
         .verify()
         .expect("multi-plane paged StepGraph with CallArg::State.byte_offset must verify");
 
@@ -3431,15 +1935,15 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
     )
     .expect("load multi-plane engine");
 
-    let ptr_a = eng.resident().state_base_ptr("plane_a").unwrap();
-    let ptr_b = eng.resident().state_base_ptr("plane_b").unwrap();
+    let ptr_a = eng.state_pools().state_base_ptr("plane_a").unwrap();
+    let ptr_b = eng.state_pools().state_base_ptr("plane_b").unwrap();
     assert_eq!(
         ptr_b,
         ptr_a + 128,
         "canonical plane packing must place plane_b at 128B offset inside the single merged VMM pool"
     );
     match eng
-        .resident()
+        .state_pools()
         .paged_pool()
         .expect("merged paged VMM pool")
         .layout()
@@ -3462,24 +1966,37 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
     }
 
     // Write page 0 across both planes + sub-plane byte_offset=64 inside plane_b.
-    eng.write_input("page_ids", &0u32.to_le_bytes()).unwrap();
+    eng.stage_input("page_ids", &0u32.to_le_bytes()).unwrap();
     let prog = eng.program_handle("fill_planes").unwrap();
     let pending = eng
         .enqueue(prog, &BTreeMap::from([("n".to_owned(), 1u64)]))
         .unwrap();
     eng.synchronize(pending).unwrap();
 
-    let paged = eng.resident().paged_pool().expect("merged paged VMM pool");
+    let paged = eng
+        .state_pools()
+        .paged_pool()
+        .expect("merged paged VMM pool");
 
     let expected_a: Vec<u8> = (0u32..32).flat_map(|i| (100 + i).to_le_bytes()).collect();
     let mut expected_b: Vec<u8> = (0u32..16).flat_map(|i| (200 + i).to_le_bytes()).collect();
     expected_b.extend((0u32..32).flat_map(|i| (300 + i).to_le_bytes()));
     assert_eq!(
-        paged.read_plane_page_to_host("plane_a", 0).unwrap(),
+        StatePoolDebug::new(paged)
+            .read_span(StateSpan::PagedPlane {
+                plane: "plane_a",
+                page: 0
+            })
+            .unwrap(),
         expected_a
     );
     assert_eq!(
-        paged.read_plane_page_to_host("plane_b", 0).unwrap(),
+        StatePoolDebug::new(paged)
+            .read_span(StateSpan::PagedPlane {
+                plane: "plane_b",
+                page: 0
+            })
+            .unwrap(),
         expected_b
     );
 
@@ -3491,89 +2008,110 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
     eng.apply_copy_plan_async(&plan).unwrap();
     eng.synchronize_compute().unwrap();
     assert_eq!(
-        paged.read_plane_page_to_host("plane_a", 1).unwrap(),
+        StatePoolDebug::new(paged)
+            .read_span(StateSpan::PagedPlane {
+                plane: "plane_a",
+                page: 1
+            })
+            .unwrap(),
         expected_a
     );
     assert_eq!(
-        paged.read_plane_page_to_host("plane_b", 1).unwrap(),
+        StatePoolDebug::new(paged)
+            .read_span(StateSpan::PagedPlane {
+                plane: "plane_b",
+                page: 1
+            })
+            .unwrap(),
         expected_b
     );
 
-    // Unified Pool over ResidentCacheSession: seal merged page -> evict to Host DRAM -> wipe GPU
+    // Unified Pool over CacheSession: seal merged page -> evict to Host DRAM -> wipe GPU
     // -> hydrate_from_ledger -> verify BOTH planes match byte-for-byte!
     let fp = layout_fingerprint(&specs, "multi-plane-test").unwrap();
     let ns = KeyNamespace::new("tenant-mp", fp).unwrap();
     let pool = Pool::new(PoolConfig::from_specs(&specs, 4, 0).unwrap(), ns).unwrap();
-    let resident = eng.resident_arc();
-    resident
-        .with_cache_session(ResidentCacheConfig::new(4), |session| {
-            // Re-entrant / concurrent session on the same external VMM slab must be rejected.
-            let nested_err = resident
-                .with_cache_session(ResidentCacheConfig::new(2), |_| Ok(()))
-                .expect_err("nested with_cache_session must fail with CallerApi");
-            assert_eq!(nested_err.category, ErrorCategory::CallerApi);
+    let state_pools = eng.state_pools_arc();
+    {
+        let mut session = CacheSession::open(Arc::clone(&state_pools), CacheSessionConfig::new(4))
+            .expect("open merged-frame VeriCache session");
+        // Re-entrant / concurrent session on the same external VMM slab must be rejected.
+        let nested_err =
+            match CacheSession::open(Arc::clone(&state_pools), CacheSessionConfig::new(2)) {
+                Ok(_) => panic!("nested CacheSession::open must fail with CallerApi"),
+                Err(err) => err,
+            };
+        assert_eq!(nested_err.category, ErrorCategory::CallerApi);
 
-            let s0 = session
-                .register_engine_compute_stream(&eng)
-                .expect("register compute stream");
-            let (mut lease, _) = pool.lease(session.cache_mut(), 4).expect("lease 1 page");
-            let pid = lease.page_table()[0];
-            if pid != 0 {
-                eng.apply_copy_plan_async(&CopyPlan {
-                    page_copies: vec![(0, pid)],
-                    ..CopyPlan::default()
-                })?;
+        let s0 = session
+            .register_compute_stream(eng.compute_stream_ref())
+            .expect("register compute stream");
+        let (mut lease, _) = pool.lease(session.cache_mut(), 4).expect("lease 1 page");
+        let pid = lease.page_table()[0];
+        if pid != 0 {
+            eng.apply_copy_plan_async(&CopyPlan {
+                page_copies: vec![(0, pid)],
+                ..CopyPlan::default()
+            })
+            .unwrap();
+        }
+        lease.advance_filled_tokens(&[10, 20, 30, 40]).unwrap();
+        let ckpt = pool
+            .retire(session.cache_mut(), lease, 4, Some(s0))
+            .expect("retire merged page");
+        for _ in 0..10_000 {
+            let _ = pool.poll(session.cache_mut()).expect("poll");
+            if ckpt.is_published() {
+                break;
             }
-            lease.advance_filled_tokens(&[10, 20, 30, 40]).unwrap();
-            let ckpt = pool
-                .retire(session.cache_mut(), lease, 4, Some(s0))
-                .expect("retire merged page");
-            for _ in 0..10_000 {
-                let _ = pool.poll(session.cache_mut()).expect("poll");
-                if ckpt.is_published() {
-                    break;
-                }
-                std::thread::yield_now();
-            }
-            assert!(ckpt.is_published());
-            drop(ckpt);
-            let _ = pool.poll(session.cache_mut()).expect("reap lease");
-            assert!(
-                drain_paged_gpu_and_wipe(session, &[0, 1, 2, 3])
-                    .expect("demote GPU -> DRAM and wipe VMM")
-                    >= 1
-            );
+            std::thread::yield_now();
+        }
+        assert!(ckpt.is_published());
+        drop(ckpt);
+        let _ = pool.poll(session.cache_mut()).expect("reap lease");
+        assert!(
+            drain_paged_gpu_and_wipe(&mut session, &[0, 1, 2, 3])
+                .expect("demote GPU -> DRAM and wipe VMM")
+                >= 1
+        );
 
-            let hyd = pool
-                .hydrate_from_cache(session.cache_mut(), None, &[10, 20, 30, 40], 4, 4, Some(s0))
-                .expect("hydrate merged page from Host DRAM");
-            assert_eq!(hyd.hydrated_tokens, 4);
-            assert_eq!(hyd.cache_hit_pages, 1);
-            assert_eq!(hyd.hit_tiers, vec![Some(TierKind::Dram)]);
-            eng.apply_copy_plan_async(&hyd.copy_plan)?;
-            eng.synchronize_compute()?;
-            let restored_pid = hyd.lease.page_table()[0];
-            let paged_after = resident.paged_pool().unwrap();
-            assert_eq!(
-                paged_after
-                    .read_plane_page_to_host("plane_a", restored_pid)
-                    .unwrap(),
-                expected_a
-            );
-            assert_eq!(
-                paged_after
-                    .read_plane_page_to_host("plane_b", restored_pid)
-                    .unwrap(),
-                expected_b
-            );
-            drop(hyd);
-            let _ = pool.poll(session.cache_mut()).expect("cleanup");
-            Ok(())
-        })
-        .expect("merged-frame VeriCache roundtrip");
+        let hyd = pool
+            .hydrate_from_cache(session.cache_mut(), None, &[10, 20, 30, 40], 4, 4, Some(s0))
+            .expect("hydrate merged page from Host DRAM");
+        assert_eq!(hyd.hydrated_tokens, 4);
+        assert_eq!(hyd.cache_hit_pages, 1);
+        assert_eq!(hyd.hit_tiers, vec![Some(TierKind::Dram)]);
+        eng.apply_copy_plan_async(&hyd.copy_plan).unwrap();
+        eng.synchronize_compute().unwrap();
+        let restored_pid = hyd.lease.page_table()[0];
+        let paged_after = state_pools.paged_pool().unwrap();
+        assert_eq!(
+            StatePoolDebug::new(paged_after)
+                .read_span(StateSpan::PagedPlane {
+                    plane: "plane_a",
+                    page: restored_pid
+                })
+                .unwrap(),
+            expected_a
+        );
+        assert_eq!(
+            StatePoolDebug::new(paged_after)
+                .read_span(StateSpan::PagedPlane {
+                    plane: "plane_b",
+                    page: restored_pid
+                })
+                .unwrap(),
+            expected_b
+        );
+        drop(hyd);
+        let _ = pool.poll(session.cache_mut()).expect("cleanup");
+        session
+            .shutdown()
+            .expect("merged-frame VeriCache roundtrip shutdown");
+    }
 
     // Guard must release after the first session closes so a subsequent session succeeds.
-    // Exercise pluggable policy injection (`with_managed_cache_session`) with a custom counting
+    // Exercise pluggable policy injection (`CacheSession::open_managed`) with a custom counting
     // `EvictionPolicy`, plus verify `wipe_vmm_when_gpu_empty` fails immediately with `CudaDriver`
     // while GPU blocks remain pinned/draining.
     struct CountingLru {
@@ -3638,73 +2176,77 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
     let mut custom_tiering = CascadeTiering::new();
     custom_tiering.demote_gpu_to_dram = true;
 
-    resident
-        .with_managed_cache_session(
-            ResidentCacheConfig::new(4),
+    {
+        let mut session = CacheSession::open_managed(
+            Arc::clone(&state_pools),
+            CacheSessionConfig::new(4),
             custom_evict,
             custom_tiering,
             ProbeAllPeers,
             DefaultInboundPolicy::default(),
-            |session| {
-                let s0 = session
-                    .register_engine_compute_stream(&eng)
-                    .expect("register compute stream");
-                assert_eq!(
-                    session
-                        .cache()
-                        .tier_stats(PAGED_ARENA, TierKind::Gpu)
-                        .unwrap()
-                        .total_blocks,
-                    4
-                );
-
-                // Pin all 4 GPU pages (and unlink 1 while pinned so `draining_blocks == 1`).
-                let mut pinned = Vec::new();
-                for tag in 10..14u8 {
-                    let g = session
-                        .cache_mut()
-                        .alloc_mut(PAGED_ARENA, TierKind::Gpu)
-                        .expect("alloc gpu page");
-                    let frozen = session
-                        .cache_mut()
-                        .freeze_async(g, ObjectKey([tag as u64; 4]), s0, SealMode::InsertIfAbsent)
-                        .expect("freeze_async gpu page");
-                    pinned.push(frozen.block);
-                }
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                while pinned.iter().any(|b| !b.is_published()) {
-                    assert!(std::time::Instant::now() < deadline);
-                    let _ = session.poll()?;
-                    std::thread::yield_now();
-                }
-                let _ = session.cache_mut().evict(
-                    PAGED_ARENA,
-                    ObjectKey([10u64; 4]),
-                    TierKind::Gpu,
-                    vericache::EvictMode::Unlink,
-                );
-
-                // Single-step try_ensure_capacity returns TierFull immediately without spinning.
-                assert_eq!(
-                    session.try_ensure_capacity(PAGED_ARENA, TierKind::Gpu, 4)?,
-                    CapacityOutcome::TierFull
-                );
-
-                // Mandatory VMM wipe safety interlock fails immediately while blocks are pinned.
-                let wipe_err = session
-                    .wipe_vmm_when_gpu_empty(&[0, 1, 2, 3], &[])
-                    .expect_err("pinned GPU pages must fail safety interlock");
-                assert_eq!(wipe_err.category, ErrorCategory::CudaDriver);
-
-                // Drop pins -> custom eviction policy drives GPU -> DRAM cascade and allows wipe.
-                drop(pinned);
-                let _ = session.poll()?;
-                let evicted = drain_paged_gpu_and_wipe(session, &[0, 1, 2, 3])?;
-                assert!(evicted >= 3);
-                Ok(())
-            },
         )
-        .expect("custom EvictionPolicy session and safety interlock");
+        .expect("open custom EvictionPolicy session");
+        let s0 = session
+            .register_compute_stream(eng.compute_stream_ref())
+            .expect("register compute stream");
+        assert_eq!(
+            session
+                .cache()
+                .tier_stats(PAGED_ARENA, TierKind::Gpu)
+                .unwrap()
+                .total_blocks,
+            4
+        );
+
+        // Pin all 4 GPU pages (and unlink 1 while pinned so `draining_blocks == 1`).
+        let mut pinned = Vec::new();
+        for tag in 10..14u8 {
+            let g = session
+                .cache_mut()
+                .alloc_mut(PAGED_ARENA, TierKind::Gpu)
+                .expect("alloc gpu page");
+            let frozen = session
+                .cache_mut()
+                .freeze_async(g, ObjectKey([tag as u64; 4]), s0, SealMode::InsertIfAbsent)
+                .expect("freeze_async gpu page");
+            pinned.push(frozen.block);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while pinned.iter().any(|b| !b.is_published()) {
+            assert!(std::time::Instant::now() < deadline);
+            let _ = session.poll().unwrap();
+            std::thread::yield_now();
+        }
+        let _ = session.cache_mut().evict(
+            PAGED_ARENA,
+            ObjectKey([10u64; 4]),
+            TierKind::Gpu,
+            vericache::EvictMode::Unlink,
+        );
+
+        // Single-step try_ensure_capacity returns TierFull immediately without spinning.
+        assert_eq!(
+            session
+                .try_ensure_capacity(PAGED_ARENA, TierKind::Gpu, 4)
+                .unwrap(),
+            CapacityOutcome::TierFull
+        );
+
+        // Mandatory VMM wipe safety interlock fails immediately while blocks are pinned.
+        let wipe_err = session
+            .wipe_vmm_when_gpu_empty(&[0, 1, 2, 3], &[])
+            .expect_err("pinned GPU pages must fail safety interlock");
+        assert_eq!(wipe_err.category, ErrorCategory::CudaDriver);
+
+        // Drop pins -> custom eviction policy drives GPU -> DRAM cascade and allows wipe.
+        drop(pinned);
+        let _ = session.poll().unwrap();
+        let evicted = drain_paged_gpu_and_wipe(&mut session, &[0, 1, 2, 3]).unwrap();
+        assert!(evicted >= 3);
+        session
+            .shutdown()
+            .expect("custom EvictionPolicy session shutdown");
+    }
 
     assert!(
         inserts.load(std::sync::atomic::Ordering::Relaxed) >= 4,
@@ -3719,7 +2261,7 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
 }
 
 fn drain_paged_gpu_and_wipe<E, T, L, I>(
-    session: &mut ResidentCacheSession<'_, E, T, L, I>,
+    session: &mut CacheSession<E, T, L, I>,
     wipe_pages: &[u32],
 ) -> Result<usize, makos_cuda::CudaError>
 where
@@ -3771,183 +2313,107 @@ fn gpu_cupti_eager_graph_multilane_l2_flush_and_workspace_reuse() {
     let dir = work_dir("cupti_l2_ws");
     let (_, cubin_sha, _, _) = compile_cubin_and_fatbin(&dir, &target_sm);
 
-    let n_expr = || ScalarExpr::var("n");
-    let bytes_expr = || ScalarExpr::mul_const(n_expr(), 4);
-    let grid_expr = || ScalarExpr::ceil_div(n_expr(), 32);
-
-    let copy_op = |entry: &str, factor: f32| OpDecl {
-        params: vec![
-            OpParam {
-                name: "src".to_owned(),
-                kind: ParamKind::Buffer { dtype: DType::F32 },
-                access: ParamAccess::In,
-            },
-            OpParam {
-                name: "dst".to_owned(),
-                kind: ParamKind::Buffer { dtype: DType::F32 },
-                access: ParamAccess::Out,
-            },
-        ],
-        implementation: OpImpl {
-            scratch: BTreeMap::new(),
-            launches: vec![LaunchDecl {
-                target: LaunchTarget::Kernel {
-                    module: "k".to_owned(),
-                    entry: entry.to_owned(),
-                },
-                grid: [
-                    grid_expr(),
-                    ScalarExpr::constant(1),
-                    ScalarExpr::constant(1),
-                ],
-                block: [32, 1, 1],
-                shared_mem: ScalarExpr::constant(0),
-                cluster: None,
-                pdl: false,
-                when: None,
-                args: vec![
-                    LaunchArg::Param {
-                        name: "src".to_owned(),
-                        byte_offset: ScalarExpr::constant(0),
-                    },
-                    LaunchArg::Param {
-                        name: "dst".to_owned(),
-                        byte_offset: ScalarExpr::constant(0),
-                    },
-                    LaunchArg::scalar_u32(n_expr()),
-                    LaunchArg::Scalar {
-                        expr: ScalarExpr::constant(factor.to_bits() as u64),
-                        dtype: DType::F32,
-                    },
-                ],
-            }],
-        },
-    };
-
-    let pack_add_op = OpDecl {
-        params: vec![
-            OpParam {
-                name: "a".to_owned(),
-                kind: ParamKind::Buffer { dtype: DType::F32 },
-                access: ParamAccess::In,
-            },
-            OpParam {
-                name: "b".to_owned(),
-                kind: ParamKind::Buffer { dtype: DType::F32 },
-                access: ParamAccess::In,
-            },
-            OpParam {
-                name: "out".to_owned(),
-                kind: ParamKind::Buffer { dtype: DType::F32 },
-                access: ParamAccess::Out,
-            },
-        ],
-        implementation: OpImpl {
-            scratch: BTreeMap::new(),
-            launches: vec![LaunchDecl {
-                target: LaunchTarget::Kernel {
-                    module: "k".to_owned(),
-                    entry: "pack_add_f32".to_owned(),
-                },
-                grid: [
-                    grid_expr(),
-                    ScalarExpr::constant(1),
-                    ScalarExpr::constant(1),
-                ],
-                block: [32, 1, 1],
-                shared_mem: ScalarExpr::constant(0),
-                cluster: None,
-                pdl: false,
-                when: None,
-                args: vec![LaunchArg::Pack(PackStruct {
-                    total_bytes: 32,
-                    fields: vec![
-                        PackField {
-                            byte_offset: 0,
-                            width_bytes: 8,
-                            value: Box::new(LaunchArg::Param {
-                                name: "a".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            }),
-                        },
-                        PackField {
-                            byte_offset: 8,
-                            width_bytes: 8,
-                            value: Box::new(LaunchArg::Param {
-                                name: "b".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            }),
-                        },
-                        PackField {
-                            byte_offset: 16,
-                            width_bytes: 8,
-                            value: Box::new(LaunchArg::Param {
-                                name: "out".to_owned(),
-                                byte_offset: ScalarExpr::constant(0),
-                            }),
-                        },
-                        PackField {
-                            byte_offset: 24,
-                            width_bytes: 4,
-                            value: Box::new(LaunchArg::scalar_u32(n_expr())),
-                        },
-                        PackField {
-                            byte_offset: 28,
-                            width_bytes: 4,
-                            value: Box::new(LaunchArg::scalar_u32(ScalarExpr::constant(0))),
-                        },
-                    ],
-                })],
-            }],
-        },
-    };
-
     // Multi-lane graph with 4 workspaces: ws_a & ws_b live concurrently across lanes 0 and 1
     // through call 2 (which writes ws_c); at call 3 ws_a and ws_b are completely dead so ws_d
     // safely reuses ws_a's arena slot (`ws_arena < ws_unshared`) without aliasing call 2's I/O.
-    let graph = makos_step::verify(
-        StepBuilder::new()
-            .var("n", 1024)
-            .input_buf("in_x", InputRole::TokenIds, DType::F32, bytes_expr())
-            .workspace("ws_a", DType::F32, bytes_expr())
-            .workspace("ws_b", DType::F32, bytes_expr())
-            .workspace("ws_c", DType::F32, bytes_expr())
-            .workspace("ws_d", DType::F32, bytes_expr())
-            .output_buf("out_y", OutputRole::Logits, DType::F32, bytes_expr())
-            .module(
-                "k",
-                ModuleDecl {
-                    sha256: cubin_sha,
-                    source: "kernels.cubin".to_owned(),
-                    kind: ModuleKind::Cubin,
-                    target_sm: target_sm.clone(),
-                },
-            )
-            .op("op_left", copy_op("copy_scale_f32", 2.0))
-            .op("op_right", copy_op("copy_scale_f32", 3.0))
-            .op("op_merge", pack_add_op)
-            .op("op_post", copy_op("copy_scale_f32", 0.5))
-            .op("op_final", copy_op("copy_scale_f32", 1.25))
-            .step_program(
-                "cupti_probe_main",
-                true,
-                Some(BatchRole::tokens("n")),
-                |p| {
-                    p.call("op_left", |c| c.bufs([("src", "in_x"), ("dst", "ws_a")]));
-                    p.call("op_right", |c| {
-                        c.lane(1).bufs([("src", "in_x"), ("dst", "ws_b")])
-                    });
-                    p.call("op_merge", |c| {
-                        c.after([1])
-                            .bufs([("a", "ws_a"), ("b", "ws_b"), ("out", "ws_c")])
-                    });
-                    p.call("op_post", |c| c.bufs([("src", "ws_c"), ("dst", "ws_d")]));
-                    p.call("op_final", |c| c.bufs([("src", "ws_d"), ("dst", "out_y")]));
-                },
-            )
-            .build(),
-    )
-    .expect("verify multi-lane graph");
+    let mut b = StepBuilder::new();
+    let n = b.var("n", 1024);
+    let in_x = b.input("in_x", DType::F32, [n]);
+    let ws_a = b.workspace("ws_a", DType::F32, [n]);
+    let ws_b = b.workspace("ws_b", DType::F32, [n]);
+    let ws_c = b.workspace("ws_c", DType::F32, [n]);
+    let ws_d = b.workspace("ws_d", DType::F32, [n]);
+    let out_y = b.output("out_y", DType::F32, [n]);
+    let k = b.module(
+        "k",
+        cubin_sha,
+        "kernels.cubin",
+        ModuleKind::Cubin,
+        target_sm.clone(),
+    );
+    let add_copy_op = |b: &mut StepBuilder, name: &str, factor: f32| {
+        b.op(name, |o| {
+            let src = o.buf("src", DType::F32, Access::In);
+            let dst = o.buf("dst", DType::F32, Access::Out);
+            let count = o.dim("n");
+            o.kernel_1d(
+                k,
+                "copy_scale_f32",
+                DimExpr::ceil_div(DimExpr::param(count), 32),
+                32,
+                vec![
+                    KernelArg::param(src),
+                    KernelArg::param(dst),
+                    KernelArg::dim_u32(DimExpr::param(count)),
+                    KernelArg::const_f32(factor),
+                ],
+            );
+        })
+    };
+    let op_left = add_copy_op(&mut b, "op_left", 2.0);
+    let op_right = add_copy_op(&mut b, "op_right", 3.0);
+    let op_merge = b.op("op_merge", |o| {
+        let a = o.buf("a", DType::F32, Access::In);
+        let pb = o.buf("b", DType::F32, Access::In);
+        let out = o.buf("out", DType::F32, Access::Out);
+        let count = o.dim("n");
+        o.kernel_1d(
+            k,
+            "pack_add_f32",
+            DimExpr::ceil_div(DimExpr::param(count), 32),
+            32,
+            vec![KernelArg::Pack(PackStruct {
+                total_bytes: 32,
+                fields: vec![
+                    PackField {
+                        byte_offset: 0,
+                        width_bytes: 8,
+                        value: Box::new(KernelArg::param(a)),
+                    },
+                    PackField {
+                        byte_offset: 8,
+                        width_bytes: 8,
+                        value: Box::new(KernelArg::param(pb)),
+                    },
+                    PackField {
+                        byte_offset: 16,
+                        width_bytes: 8,
+                        value: Box::new(KernelArg::param(out)),
+                    },
+                    PackField {
+                        byte_offset: 24,
+                        width_bytes: 4,
+                        value: Box::new(KernelArg::dim_u32(DimExpr::param(count))),
+                    },
+                    PackField {
+                        byte_offset: 28,
+                        width_bytes: 4,
+                        value: Box::new(KernelArg::dim_u32(0)),
+                    },
+                ],
+            })],
+        );
+    });
+    let op_post = add_copy_op(&mut b, "op_post", 0.5);
+    let op_final = add_copy_op(&mut b, "op_final", 1.25);
+    b.step_program("cupti_probe_main", true, |p| {
+        p.call(op_left, |c| {
+            c.buf(in_x).buf(ws_a).dim(n);
+        });
+        let c1 = p.call(op_right, |c| {
+            c.lane(1).buf(in_x).buf(ws_b).dim(n);
+        });
+        p.call(op_merge, |c| {
+            c.after([c1]).buf(ws_a).buf(ws_b).buf(ws_c).dim(n);
+        });
+        p.call(op_post, |c| {
+            c.buf(ws_c).buf(ws_d).dim(n);
+        });
+        p.call(op_final, |c| {
+            c.buf(ws_d).buf(out_y).dim(n);
+        });
+    });
+    let graph = b.verify().expect("verify multi-lane graph");
 
     let input_vals: Vec<f32> = (0..1024).map(|i| (i as f32) * 0.25 + 1.0).collect();
     let input_bytes = f32_to_bytes(&input_vals);
@@ -3964,6 +2430,7 @@ fn gpu_cupti_eager_graph_multilane_l2_flush_and_workspace_reuse() {
             ranks: RankAssignment::single_gpu(),
             eager_mode: true,
             disable_workspace_reuse: true,
+            ..EngineConfig::default()
         },
     )
     .expect("load unshared eager engine");
@@ -3972,7 +2439,7 @@ fn gpu_cupti_eager_graph_multilane_l2_flush_and_workspace_reuse() {
         u_unshared, u_arena,
         "disabled reuse allocates unshared bytes"
     );
-    eng_unshared.write_input("in_x", &input_bytes).unwrap();
+    eng_unshared.stage_input("in_x", &input_bytes).unwrap();
     let ph_u = eng_unshared.program_handle("cupti_probe_main").unwrap();
     let p_u = eng_unshared.enqueue(ph_u, &vars).unwrap();
     eng_unshared.synchronize(p_u).unwrap();
@@ -3992,6 +2459,7 @@ fn gpu_cupti_eager_graph_multilane_l2_flush_and_workspace_reuse() {
             ranks: RankAssignment::single_gpu(),
             eager_mode: true,
             disable_workspace_reuse: false,
+            ..EngineConfig::default()
         },
     )
     .expect("load reused eager engine");
@@ -4000,24 +2468,25 @@ fn gpu_cupti_eager_graph_multilane_l2_flush_and_workspace_reuse() {
         ws_arena < ws_unshared,
         "workspace reuse must shrink arena ({ws_arena}) below unshared total ({ws_unshared})"
     );
-    let flushed = eng_eager.flush_l2_cache().expect("8x L2 flush");
+    let mut flusher = L2CacheFlusher::new(ctx.clone()).expect("alloc L2CacheFlusher");
+    let flushed = flusher.flush(&eng_eager).expect("8x L2 flush");
     assert!(
         flushed >= l2_size * 8,
-        "flush_l2_cache ({flushed}) must be >= 8 * l2_cache_size ({})",
+        "L2CacheFlusher::flush ({flushed}) must be >= 8 * l2_cache_size ({})",
         l2_size * 8
     );
 
-    assert!(!eng_eager.is_cupti_tracing());
-    eng_eager.write_input("in_x", &input_bytes).unwrap();
+    assert!(!is_tracing_active());
+    eng_eager.stage_input("in_x", &input_bytes).unwrap();
     let ph_e = eng_eager.program_handle("cupti_probe_main").unwrap();
-    eng_eager
-        .begin_cupti_trace()
-        .expect("begin CUPTI eager trace");
-    assert!(eng_eager.is_cupti_tracing());
+    let eager_session = CuptiSession::start(&eng_eager).expect("begin CUPTI eager trace");
+    assert!(is_tracing_active());
     let p_e = eng_eager.enqueue(ph_e, &vars).unwrap();
     eng_eager.synchronize(p_e).unwrap();
-    let eager_cap = eng_eager.end_cupti_trace().expect("end CUPTI eager trace");
-    assert!(!eng_eager.is_cupti_tracing());
+    let eager_cap = eager_session
+        .finish(&eng_eager)
+        .expect("end CUPTI eager trace");
+    assert!(!is_tracing_active());
     let mut out_eager = vec![0u8; input_bytes.len()];
     eng_eager.read_output("out_y", &mut out_eager).unwrap();
     assert_eq!(
@@ -4077,25 +2546,24 @@ fn gpu_cupti_eager_graph_multilane_l2_flush_and_workspace_reuse() {
             ranks: RankAssignment::single_gpu(),
             eager_mode: false,
             disable_workspace_reuse: false,
+            ..EngineConfig::default()
         },
     )
     .expect("load CUDA Graph engine");
-    eng_graph.write_input("in_x", &input_bytes).unwrap();
+    eng_graph.stage_input("in_x", &input_bytes).unwrap();
     let ph_g = eng_graph.program_handle("cupti_probe_main").unwrap();
     // Pre-capture while CUPTI is OFF.
     let p_pre = eng_graph.enqueue(ph_g, &vars).unwrap();
     eng_graph.synchronize(p_pre).unwrap();
 
     // Now enable CUPTI -> Engine must recapture automatically for exact graphNodeId attribution!
-    let _ = eng_graph
-        .flush_l2_cache()
-        .expect("8x L2 flush before graph");
-    eng_graph
-        .begin_cupti_trace()
-        .expect("begin CUPTI graph trace");
+    let _ = flusher.flush(&eng_graph).expect("8x L2 flush before graph");
+    let graph_session = CuptiSession::start(&eng_graph).expect("begin CUPTI graph trace");
     let p_g = eng_graph.enqueue(ph_g, &vars).unwrap();
     eng_graph.synchronize(p_g).unwrap();
-    let graph_cap = eng_graph.end_cupti_trace().expect("end CUPTI graph trace");
+    let graph_cap = graph_session
+        .finish(&eng_graph)
+        .expect("end CUPTI graph trace");
 
     let mut out_graph = vec![0u8; input_bytes.len()];
     eng_graph.read_output("out_y", &mut out_graph).unwrap();

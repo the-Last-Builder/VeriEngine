@@ -1,0 +1,25 @@
+id: no-blocking-join-in-drop
+valid:
+  - |
+    impl Drop for ServerInner {
+        fn drop(&mut self) {
+            self.submit_handle.request_shutdown();
+        }
+    }
+  - |
+    impl Server {
+        pub async fn shutdown(&self) {
+            if let Some(h) = self.thread.take() {
+                let _ = tokio::task::spawn_blocking(move || { let _ = h.join(); }).await;
+            }
+        }
+    }
+invalid:
+  - |
+    impl Drop for BadServerInner {
+        fn drop(&mut self) {
+            if let Some(h) = self.thread.take() {
+                let _ = h.join();
+            }
+        }
+    }

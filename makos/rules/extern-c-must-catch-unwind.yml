@@ -1,0 +1,14 @@
+id: extern-c-must-catch-unwind
+language: rust
+severity: error
+message: "Every `extern \"C\" fn` callback must wrap its body in `std::panic::catch_unwind` to prevent unwinding across the C FFI boundary (immediate UB)."
+rule:
+  kind: function_item
+  has:
+    kind: function_modifiers
+    regex: 'extern\s+"C"'
+  not:
+    has:
+      kind: identifier
+      regex: '^catch_unwind$'
+      stopBy: end

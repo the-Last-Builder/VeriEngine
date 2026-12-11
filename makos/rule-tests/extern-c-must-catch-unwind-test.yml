@@ -1,0 +1,21 @@
+id: extern-c-must-catch-unwind
+valid:
+  - |
+    extern "C" fn safe_cb(x: i32) {
+        let _ = std::panic::catch_unwind(|| {
+            let _ = x;
+        });
+    }
+  - |
+    fn regular_rust_fn(x: i32) {
+        let _ = x;
+    }
+invalid:
+  - |
+    extern "C" fn unsafe_cb(x: i32) {
+        let _ = x;
+    }
+  - |
+    unsafe extern "C" fn unsafe_cb2(ptr: *mut u8) {
+        let _ = ptr;
+    }

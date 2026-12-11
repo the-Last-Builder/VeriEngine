@@ -140,7 +140,7 @@ impl Pool {
             });
         }
 
-        let tpp = self.config.tokens_per_page as usize;
+        let tpp = self.config.tokens_per_page() as usize;
         let (mut shared_chain, local_prefix_pages, local_exact_tail, local_exact_slot, local_len) =
             match local_prefix {
                 Some((ckpt, local_prefix_len)) => {
@@ -213,11 +213,11 @@ impl Pool {
         let total_pages = self.pages_for_tokens(target_tokens);
         let cap_pages = self.effective_total_pages(cache);
         let usable_slots = self.effective_usable_slots(cache);
-        if total_pages > cap_pages || usize::from(self.config.has_per_seq) > usable_slots {
+        if total_pages > cap_pages || usize::from(self.config.has_per_seq()) > usable_slots {
             return Err(PoolError::Denied(Denied::ExceedsPool {
                 requested_pages: total_pages,
                 total_pages: cap_pages,
-                needed_slots: usize::from(self.config.has_per_seq),
+                needed_slots: usize::from(self.config.has_per_seq()),
                 usable_slots,
             }));
         }
@@ -282,7 +282,7 @@ impl Pool {
                         drop(promoted);
                         drop(shared_chain);
                         if is_tier_full(&err) {
-                            let need_slots = if self.config.has_per_seq {
+                            let need_slots = if self.config.has_per_seq() {
                                 usable_slots.min(2)
                             } else {
                                 0
@@ -327,7 +327,7 @@ impl Pool {
             shared_pages * tpp
         };
 
-        if self.config.has_per_seq {
+        if self.config.has_per_seq() {
             if let Some(local_slot) = local_exact_slot {
                 per_seq_hit_tier = Some(hot_tier(cache, PER_SEQ_ARENA));
                 resolved_per_seq_block = Some(local_slot);
@@ -364,23 +364,39 @@ impl Pool {
                     }
                 }
             } else if shared_pages > 0 {
-                // Hybrid Paged + PerSeq: find the longest page boundary `k` in `1..=shared_pages`
-                // that has a matching PerSeq state on PER_SEQ_ARENA so KV and recurrent state
-                // always stay at the exact same token boundary.
-                let mut matched_k: Option<usize> = None;
+                // Hybrid Paged + PerSeq: compute every page-boundary digest once in O(N) via a
+                // streaming `PrefixHasher` and probe `PER_SEQ_ARENA` in a single batch so KV and
+                // recurrent state stay at the exact same token boundary without O(P^2) re-hashing.
+                let mut matched_k: Option<(usize, PrefixHasher)> = None;
                 if usable_slots >= 2 {
-                    for k in (1..=shared_pages).rev() {
-                        let boundary_len = k * tpp;
-                        let digest = prefix_hash(&prompt_tokens[..boundary_len]);
+                    let mut boundary_hashers = Vec::with_capacity(shared_pages);
+                    let mut boundary_keys = Vec::with_capacity(shared_pages);
+                    let mut stream_hasher = PrefixHasher::new();
+                    for k in 1..=shared_pages {
+                        let start = (k - 1) * tpp;
+                        let end = k * tpp;
+                        stream_hasher.update_tokens(&prompt_tokens[start..end]);
                         let key = self
                             .namespace
-                            .derive_per_seq_key(digest, boundary_len as u64);
-                        if cache.locate(PER_SEQ_ARENA, key).hottest_local().is_some() {
-                            match promote_key_to_hot(cache, PER_SEQ_ARENA, key, stream) {
+                            .derive_per_seq_key(stream_hasher.digest(), end as u64);
+                        boundary_keys.push(key);
+                        boundary_hashers.push(stream_hasher.clone());
+                    }
+                    let mut per_seq_presences = Vec::with_capacity(boundary_keys.len());
+                    cache.locate_batch(PER_SEQ_ARENA, &boundary_keys, &mut per_seq_presences);
+
+                    for idx in (0..shared_pages).rev() {
+                        if per_seq_presences[idx].hottest_local().is_some() {
+                            match promote_key_to_hot(
+                                cache,
+                                PER_SEQ_ARENA,
+                                boundary_keys[idx],
+                                stream,
+                            ) {
                                 Ok(Some((blk, tier))) => {
                                     resolved_per_seq_block = Some(blk);
                                     per_seq_hit_tier = Some(tier);
-                                    matched_k = Some(k);
+                                    matched_k = Some((idx + 1, boundary_hashers[idx].clone()));
                                     break;
                                 }
                                 Ok(None) => {}
@@ -400,15 +416,14 @@ impl Pool {
                     }
                 }
 
-                if let Some(k) = matched_k {
+                if let Some((k, matched_hasher)) = matched_k {
                     if k < shared_pages {
                         shared_chain = PageNode::ancestor_at_depth(&shared_chain, k);
                         effective_local_prefix_pages = effective_local_prefix_pages.min(k);
                         cache_hit_pages = k.saturating_sub(effective_local_prefix_pages);
                         hit_tiers.truncate(cache_hit_pages);
                         shared_pages = k;
-                        hasher = PrefixHasher::new();
-                        hasher.update_tokens(&prompt_tokens[..k * tpp]);
+                        hasher = matched_hasher;
                     }
                     hydrated_tokens = k * tpp;
                 } else {
@@ -431,8 +446,8 @@ impl Pool {
             cache,
             total_pages,
             needed_writable,
-            usize::from(self.config.has_per_seq),
-            self.config.has_per_seq,
+            usize::from(self.config.has_per_seq()),
+            self.config.has_per_seq(),
         ) {
             Ok(pair) => pair,
             Err(err) => {
@@ -476,7 +491,7 @@ impl Pool {
 
         let lease = Lease {
             pool_id: self.id,
-            tokens_per_page: self.config.tokens_per_page,
+            tokens_per_page: self.config.tokens_per_page(),
             unpaged: self.is_unpaged(),
             shared_chain,
             shared_pages,

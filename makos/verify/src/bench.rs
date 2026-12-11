@@ -10,10 +10,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use makos_contract::{BenchLatencyEntry, BenchLatencyTable};
-use makos_step::{
-    Candidate, CandidateTarget, ProgramKind, StepGraph, VerifiedStepGraph,
-    baseline_candidate_for_op, splice_and_verify, tile_and_verify,
-};
+use makos_opt::{OpCandidate, OpPatch, apply_patch, baseline_patch_for_op, tile_op};
+use makos_step::{CallArg, DimExpr, ParamKind, ProgramKind, StepGraph, VerifiedStepGraph};
 
 use crate::error::VerifyError;
 use crate::profile_analysis::{
@@ -93,6 +91,8 @@ pub struct BenchConfig {
     pub guard_max_regression_ratio: f64,
     /// Shape variable name used for `when`-interval solving (e.g., `"tokens"` or `"seqs"`).
     pub when_var: Option<String>,
+    /// Whether `when_var` tracks sequence count (`batch_seqs`) rather than `query_tokens`.
+    pub when_var_is_seqs: bool,
     /// Upper bound for `when_var` (`1..=when_var_max`).
     pub when_var_max: Option<u64>,
 }
@@ -104,6 +104,7 @@ impl Default for BenchConfig {
             min_relative_noise: 0.005,
             guard_max_regression_ratio: 1.10,
             when_var: None,
+            when_var_is_seqs: false,
             when_var_max: None,
         }
     }
@@ -215,9 +216,10 @@ pub fn solve_minimal_when_intervals(
                 let costs = &candidate_costs[lbl];
                 let mut total_c = 0.0f64;
                 let mut regret = 0.0f64;
-                for i in l..=r {
-                    total_c += costs[i];
-                    regret += (costs[i] - best_point[i]).max(0.0);
+                for (i, &bp) in best_point.iter().enumerate().take(r + 1).skip(l) {
+                    let c = costs.get(i).copied().unwrap_or(f64::INFINITY);
+                    total_c += c;
+                    regret += (c - bp).max(0.0);
                 }
                 if regret + 1e-12 < best_r {
                     best_r = regret;
@@ -283,7 +285,7 @@ pub fn solve_minimal_when_intervals(
             break;
         }
         let is_last = idx + 1 == merged.len();
-        let remaining_after = (merged.len() - 1 - idx) as u64;
+        let remaining_after = u64::try_from(merged.len() - 1 - idx).unwrap_or(u64::MAX);
         let max_bound = if is_last {
             var_max
         } else {
@@ -314,6 +316,37 @@ pub fn solve_minimal_when_intervals(
     (intervals, gaps)
 }
 
+/// Final disposition of a benchmarked candidate after screening, `confirm`, and `guard`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateStatus {
+    Accepted,
+    RejectedCorrectness,
+    RejectedNoGain,
+    RejectedOnConfirm,
+    RejectedGuard,
+}
+
+impl CandidateStatus {
+    /// Canonical snake_case status label matching the JSON wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CandidateStatus::Accepted => "accepted",
+            CandidateStatus::RejectedCorrectness => "rejected_correctness",
+            CandidateStatus::RejectedNoGain => "rejected_no_gain",
+            CandidateStatus::RejectedOnConfirm => "rejected_on_confirm",
+            CandidateStatus::RejectedGuard => "rejected_guard",
+        }
+    }
+}
+
+impl std::fmt::Display for CandidateStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Evaluation outcome of one candidate during individual screening and greedy whole-graph `confirm`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CandidateBenchOutcome {
@@ -323,8 +356,7 @@ pub struct CandidateBenchOutcome {
     pub gpu_seconds: f64,
     pub delta_gpu_seconds: f64,
     pub speedup_pct: f64,
-    /// `"accepted"`, `"rejected_correctness"`, `"rejected_no_gain"`, `"rejected_on_confirm"`, or `"rejected_guard"`.
-    pub status: String,
+    pub status: CandidateStatus,
 }
 
 /// Tail `guard` evaluation summary across the full declared batch range.
@@ -364,14 +396,125 @@ pub struct BenchSuiteReport {
 pub fn run_bench_suite<S: BenchSide>(
     side: &mut S,
     workload: &WorkloadSpec,
-    candidates: &[(String, Candidate)],
+    candidates: &[(String, OpCandidate)],
     config: &BenchConfig,
 ) -> Result<(BenchSuiteReport, VerifiedStepGraph), VerifyError> {
     run_bench_suite_with_graphs(side, workload, &[], candidates, config)
 }
 
+struct WholeScreenCtx<'a> {
+    workload: &'a WorkloadSpec,
+    base_run_a: &'a [BucketMeasurement],
+    guard_shapes: &'a [(usize, usize, usize)],
+    base_guard: &'a [GuardMeasurement],
+    baseline_gpu_seconds: f64,
+    baseline_noise_gpu_seconds: f64,
+    config: &'a BenchConfig,
+}
+
+struct WholeScreenResult {
+    outcomes: Vec<CandidateBenchOutcome>,
+    profitable: Vec<(usize, f64)>,
+}
+
+fn screen_whole_graph_candidates<S: BenchSide>(
+    side: &mut S,
+    ctx: &WholeScreenCtx<'_>,
+    whole_graph_candidates: &[(String, VerifiedStepGraph)],
+    worst_failed_guard: &mut Option<GuardCheckSummary>,
+) -> Result<WholeScreenResult, VerifyError> {
+    let mut whole_outcomes: Vec<CandidateBenchOutcome> =
+        Vec::with_capacity(whole_graph_candidates.len());
+    let mut profitable_whole: Vec<(usize, f64)> = Vec::new();
+
+    for (idx, (name, graph)) in whole_graph_candidates.iter().enumerate() {
+        side.load_graph(graph)?;
+        let meas = side.measure_workload(&ctx.workload.buckets)?;
+        let (ok, max_diff) =
+            check_bucket_correctness(ctx.base_run_a, &meas, ctx.config.correctness_max_abs);
+        let gpu_secs = weighted_gpu_seconds(&ctx.workload.buckets, &meas);
+        let delta = ctx.baseline_gpu_seconds - gpu_secs;
+        let speedup_pct = if ctx.baseline_gpu_seconds > 0.0 {
+            delta * 100.0 / ctx.baseline_gpu_seconds
+        } else {
+            0.0
+        };
+
+        if !ok {
+            whole_outcomes.push(CandidateBenchOutcome {
+                name: name.clone(),
+                correctness_ok: false,
+                max_abs_diff: max_diff,
+                gpu_seconds: gpu_secs,
+                delta_gpu_seconds: delta,
+                speedup_pct,
+                status: CandidateStatus::RejectedCorrectness,
+            });
+            continue;
+        }
+
+        let trial_guard = side.measure_guard_shapes(ctx.guard_shapes)?;
+        let guard_res = evaluate_guard(
+            ctx.guard_shapes,
+            ctx.base_guard,
+            &trial_guard,
+            ctx.config.guard_max_regression_ratio,
+            ctx.config.correctness_max_abs,
+        );
+        let combined_diff = max_diff.max(guard_res.max_abs_diff);
+        let guard_math_ok = guard_res.max_abs_diff.is_finite()
+            && guard_res.max_abs_diff <= ctx.config.correctness_max_abs;
+
+        if !guard_res.passed {
+            update_worst_failed_guard(
+                worst_failed_guard,
+                guard_res,
+                ctx.config.correctness_max_abs,
+            );
+            whole_outcomes.push(CandidateBenchOutcome {
+                name: name.clone(),
+                correctness_ok: guard_math_ok,
+                max_abs_diff: combined_diff,
+                gpu_seconds: gpu_secs,
+                delta_gpu_seconds: delta,
+                speedup_pct,
+                status: CandidateStatus::RejectedGuard,
+            });
+            continue;
+        }
+
+        if delta > ctx.baseline_noise_gpu_seconds {
+            whole_outcomes.push(CandidateBenchOutcome {
+                name: name.clone(),
+                correctness_ok: true,
+                max_abs_diff: combined_diff,
+                gpu_seconds: gpu_secs,
+                delta_gpu_seconds: delta,
+                speedup_pct,
+                status: CandidateStatus::RejectedOnConfirm,
+            });
+            profitable_whole.push((idx, delta));
+        } else {
+            whole_outcomes.push(CandidateBenchOutcome {
+                name: name.clone(),
+                correctness_ok: true,
+                max_abs_diff: combined_diff,
+                gpu_seconds: gpu_secs,
+                delta_gpu_seconds: delta,
+                speedup_pct,
+                status: CandidateStatus::RejectedNoGain,
+            });
+        }
+    }
+
+    Ok(WholeScreenResult {
+        outcomes: whole_outcomes,
+        profitable: profitable_whole,
+    })
+}
+
 /// Runs the full in-situ benchmark protocol over `side`, evaluating optional whole-graph
-/// candidates (such as compiled `StepRecipe` graphs) **against `side.base_graph()` as the
+/// candidates (such as compiled `OptRecipe` graphs) **against `side.base_graph()` as the
 /// baseline** before screening and composing any op-level `candidates` on top of the confirmed
 /// graph (still validating numerical correctness and full-range tail `guard` against the true
 /// `base_graph()` baseline).
@@ -379,7 +522,7 @@ pub fn run_bench_suite_with_graphs<S: BenchSide>(
     side: &mut S,
     workload: &WorkloadSpec,
     whole_graph_candidates: &[(String, VerifiedStepGraph)],
-    candidates: &[(String, Candidate)],
+    candidates: &[(String, OpCandidate)],
     config: &BenchConfig,
 ) -> Result<(BenchSuiteReport, VerifiedStepGraph), VerifyError> {
     if workload.buckets.is_empty() {
@@ -421,91 +564,24 @@ pub fn run_bench_suite_with_graphs<S: BenchSide>(
     // 2a. Whole-graph / recipe candidate screening and greedy whole-graph `confirm` against the
     //     true `base_verified` baseline.
     let mut worst_failed_guard: Option<GuardCheckSummary> = None;
-    let mut whole_outcomes: Vec<CandidateBenchOutcome> =
-        Vec::with_capacity(whole_graph_candidates.len());
-    let mut profitable_whole: Vec<(usize, f64)> = Vec::new();
-
-    for (idx, (name, graph)) in whole_graph_candidates.iter().enumerate() {
-        side.load_graph(graph)?;
-        let meas = side.measure_workload(&workload.buckets)?;
-        let (ok, max_diff) =
-            check_bucket_correctness(&base_run_a, &meas, config.correctness_max_abs);
-        let gpu_secs = weighted_gpu_seconds(&workload.buckets, &meas);
-        let delta = baseline_gpu_seconds - gpu_secs;
-        let speedup_pct = if baseline_gpu_seconds > 0.0 {
-            delta * 100.0 / baseline_gpu_seconds
-        } else {
-            0.0
-        };
-
-        if !ok {
-            whole_outcomes.push(CandidateBenchOutcome {
-                name: name.clone(),
-                correctness_ok: false,
-                max_abs_diff: max_diff,
-                gpu_seconds: gpu_secs,
-                delta_gpu_seconds: delta,
-                speedup_pct,
-                status: "rejected_correctness".to_owned(),
-            });
-            continue;
-        }
-
-        // Always verify tail `guard` against the true baseline for whole-graph candidates so tail
-        // regressions or tail numerical corruption are never masked by neutral workload deltas.
-        let trial_guard = side.measure_guard_shapes(&guard_shapes)?;
-        let guard_res = evaluate_guard(
-            &guard_shapes,
-            &base_guard,
-            &trial_guard,
-            config.guard_max_regression_ratio,
-            config.correctness_max_abs,
-        );
-        let combined_diff = max_diff.max(guard_res.max_abs_diff);
-        let guard_math_ok = guard_res.max_abs_diff.is_finite()
-            && guard_res.max_abs_diff <= config.correctness_max_abs;
-
-        if !guard_res.passed {
-            update_worst_failed_guard(
-                &mut worst_failed_guard,
-                guard_res,
-                config.correctness_max_abs,
-            );
-            whole_outcomes.push(CandidateBenchOutcome {
-                name: name.clone(),
-                correctness_ok: guard_math_ok,
-                max_abs_diff: combined_diff,
-                gpu_seconds: gpu_secs,
-                delta_gpu_seconds: delta,
-                speedup_pct,
-                status: "rejected_guard".to_owned(),
-            });
-            continue;
-        }
-
-        if delta > baseline_noise_gpu_seconds {
-            whole_outcomes.push(CandidateBenchOutcome {
-                name: name.clone(),
-                correctness_ok: true,
-                max_abs_diff: combined_diff,
-                gpu_seconds: gpu_secs,
-                delta_gpu_seconds: delta,
-                speedup_pct,
-                status: "pending_confirm".to_owned(),
-            });
-            profitable_whole.push((idx, delta));
-        } else {
-            whole_outcomes.push(CandidateBenchOutcome {
-                name: name.clone(),
-                correctness_ok: true,
-                max_abs_diff: combined_diff,
-                gpu_seconds: gpu_secs,
-                delta_gpu_seconds: delta,
-                speedup_pct,
-                status: "rejected_no_gain".to_owned(),
-            });
-        }
-    }
+    let screen_ctx = WholeScreenCtx {
+        workload,
+        base_run_a: &base_run_a,
+        guard_shapes: &guard_shapes,
+        base_guard: &base_guard,
+        baseline_gpu_seconds,
+        baseline_noise_gpu_seconds,
+        config,
+    };
+    let WholeScreenResult {
+        outcomes: mut whole_outcomes,
+        profitable: mut profitable_whole,
+    } = screen_whole_graph_candidates(
+        side,
+        &screen_ctx,
+        whole_graph_candidates,
+        &mut worst_failed_guard,
+    )?;
 
     // Independent descending-savings whole-graph `confirm` pass so transient screening spikes are
     // rejected and rolled back (falling through to the next profitable whole-graph candidate).
@@ -513,7 +589,7 @@ pub fn run_bench_suite_with_graphs<S: BenchSide>(
     let mut confirmed_whole_idx: Option<usize> = None;
     for (w_idx, _) in profitable_whole {
         if confirmed_whole_idx.is_some() {
-            whole_outcomes[w_idx].status = "rejected_on_confirm".to_owned();
+            whole_outcomes[w_idx].status = CandidateStatus::RejectedOnConfirm;
             continue;
         }
         let (_, ref trial_graph) = whole_graph_candidates[w_idx];
@@ -535,7 +611,7 @@ pub fn run_bench_suite_with_graphs<S: BenchSide>(
             whole_outcomes[w_idx].gpu_seconds = confirm_secs;
             whole_outcomes[w_idx].delta_gpu_seconds = confirm_delta;
             whole_outcomes[w_idx].speedup_pct = confirm_speedup;
-            whole_outcomes[w_idx].status = "rejected_correctness".to_owned();
+            whole_outcomes[w_idx].status = CandidateStatus::RejectedCorrectness;
             continue;
         }
 
@@ -562,14 +638,14 @@ pub fn run_bench_suite_with_graphs<S: BenchSide>(
                 whole_outcomes[w_idx].gpu_seconds = confirm_secs;
                 whole_outcomes[w_idx].delta_gpu_seconds = confirm_delta;
                 whole_outcomes[w_idx].speedup_pct = confirm_speedup;
-                whole_outcomes[w_idx].status = "accepted".to_owned();
+                whole_outcomes[w_idx].status = CandidateStatus::Accepted;
             } else {
                 whole_outcomes[w_idx].correctness_ok =
                     whole_outcomes[w_idx].correctness_ok && guard_math_ok;
                 whole_outcomes[w_idx].gpu_seconds = confirm_secs;
                 whole_outcomes[w_idx].delta_gpu_seconds = confirm_delta;
                 whole_outcomes[w_idx].speedup_pct = confirm_speedup;
-                whole_outcomes[w_idx].status = "rejected_guard".to_owned();
+                whole_outcomes[w_idx].status = CandidateStatus::RejectedGuard;
                 update_worst_failed_guard(
                     &mut worst_failed_guard,
                     confirm_guard,
@@ -580,7 +656,7 @@ pub fn run_bench_suite_with_graphs<S: BenchSide>(
             whole_outcomes[w_idx].gpu_seconds = confirm_secs;
             whole_outcomes[w_idx].delta_gpu_seconds = confirm_delta;
             whole_outcomes[w_idx].speedup_pct = confirm_speedup;
-            whole_outcomes[w_idx].status = "rejected_on_confirm".to_owned();
+            whole_outcomes[w_idx].status = CandidateStatus::RejectedOnConfirm;
         }
     }
 
@@ -613,25 +689,27 @@ pub fn run_bench_suite_with_graphs<S: BenchSide>(
     let mut cand_name_to_idx: BTreeMap<String, usize> = BTreeMap::new();
 
     for (idx, (name, cand)) in candidates.iter().enumerate() {
-        let (spliced, splice_mode) = match splice_and_verify(cand_base.graph(), cand) {
+        let (spliced, splice_mode) = match apply_patch(cand_base.graph(), &cand.op, &cand.patch) {
             Ok(g) => (g, CandidateSpliceMode::OntoCandBase),
             Err(cand_base_errs) => {
                 if whole_graph_candidates.is_empty() {
                     return Err(VerifyError::verify(
                         format!("bench.candidate.{name}"),
-                        "valid spliceable Candidate",
+                        "valid spliceable OpCandidate",
                         format!("{} errors", cand_base_errs.len()),
                         cand_base_errs.to_string(),
                     ));
                 }
                 if cand_base != base_verified
-                    && let Ok(alt) = splice_and_verify(base_verified.graph(), cand)
+                    && let Ok(alt) = apply_patch(base_verified.graph(), &cand.op, &cand.patch)
                 {
                     (alt.clone(), CandidateSpliceMode::Standalone(alt))
                 } else {
                     let mut matched_recipe: Option<(usize, VerifiedStepGraph)> = None;
                     for (w_idx, (_, rec_graph)) in whole_graph_candidates.iter().enumerate() {
-                        if let Ok(rec_spliced) = splice_and_verify(rec_graph.graph(), cand) {
+                        if let Ok(rec_spliced) =
+                            apply_patch(rec_graph.graph(), &cand.op, &cand.patch)
+                        {
                             matched_recipe = Some((w_idx, rec_spliced));
                             break;
                         }
@@ -639,7 +717,7 @@ pub fn run_bench_suite_with_graphs<S: BenchSide>(
                     match matched_recipe {
                         Some((w_idx, rec_spliced)) => {
                             let recipe_failed_safety = !whole_outcomes[w_idx].correctness_ok
-                                || whole_outcomes[w_idx].status == "rejected_guard";
+                                || whole_outcomes[w_idx].status == CandidateStatus::RejectedGuard;
                             if recipe_failed_safety {
                                 cand_splice_modes.push(None);
                                 cand_outcomes.push(CandidateBenchOutcome {
@@ -649,7 +727,7 @@ pub fn run_bench_suite_with_graphs<S: BenchSide>(
                                     gpu_seconds: baseline_gpu_seconds,
                                     delta_gpu_seconds: 0.0,
                                     speedup_pct: 0.0,
-                                    status: "rejected_on_confirm".to_owned(),
+                                    status: CandidateStatus::RejectedOnConfirm,
                                 });
                                 continue;
                             }
@@ -661,7 +739,7 @@ pub fn run_bench_suite_with_graphs<S: BenchSide>(
                         None => {
                             return Err(VerifyError::verify(
                                 format!("bench.candidate.{name}"),
-                                "valid spliceable Candidate",
+                                "valid spliceable OpCandidate",
                                 format!("{} errors", cand_base_errs.len()),
                                 cand_base_errs.to_string(),
                             ));
@@ -692,21 +770,17 @@ pub fn run_bench_suite_with_graphs<S: BenchSide>(
                 gpu_seconds: gpu_secs,
                 delta_gpu_seconds: delta,
                 speedup_pct,
-                status: "rejected_correctness".to_owned(),
+                status: CandidateStatus::RejectedCorrectness,
             });
             continue;
         }
 
         if matches!(splice_mode, CandidateSpliceMode::OntoCandBase) {
             cand_name_to_idx.insert(name.clone(), idx);
-            if let CandidateTarget::Op(ref target_op) = cand.target {
-                let op_map = per_op_bucket_us
-                    .entry(target_op.clone())
-                    .or_insert_with(|| {
-                        BTreeMap::from([("baseline".to_owned(), cand_base_bucket_us.clone())])
-                    });
-                op_map.insert(name.clone(), meas.iter().map(|m| m.p50_us).collect());
-            }
+            let op_map = per_op_bucket_us.entry(cand.op.clone()).or_insert_with(|| {
+                BTreeMap::from([("baseline".to_owned(), cand_base_bucket_us.clone())])
+            });
+            op_map.insert(name.clone(), meas.iter().map(|m| m.p50_us).collect());
         }
         cand_splice_modes.push(Some(splice_mode));
 
@@ -719,7 +793,7 @@ pub fn run_bench_suite_with_graphs<S: BenchSide>(
                 gpu_seconds: gpu_secs,
                 delta_gpu_seconds: delta,
                 speedup_pct,
-                status: "pending_confirm".to_owned(),
+                status: CandidateStatus::RejectedOnConfirm,
             });
         } else {
             cand_outcomes.push(CandidateBenchOutcome {
@@ -729,7 +803,7 @@ pub fn run_bench_suite_with_graphs<S: BenchSide>(
                 gpu_seconds: gpu_secs,
                 delta_gpu_seconds: delta,
                 speedup_pct,
-                status: "rejected_no_gain".to_owned(),
+                status: CandidateStatus::RejectedNoGain,
             });
         }
     }
@@ -817,21 +891,26 @@ pub fn run_bench_suite_with_graphs<S: BenchSide>(
                 if tiled_accepted_ops.contains(&op_name) {
                     continue;
                 }
-                let mut tiles: Vec<(u64, u64, Candidate)> = Vec::with_capacity(intervals.len());
+                let Some(dim_param) =
+                    find_op_dim_param_for_var(confirmed_graph.graph(), &op_name, &when_var_name)
+                else {
+                    continue;
+                };
+                let mut tiles: Vec<(u64, u64, OpPatch)> = Vec::with_capacity(intervals.len());
                 let mut contributing_indices: Vec<usize> = Vec::new();
                 let mut build_ok = true;
                 for iv in &intervals {
                     if iv.winner == "baseline" {
-                        match baseline_candidate_for_op(confirmed_graph.graph(), &op_name) {
-                            Ok(base_c) => tiles.push((iv.min, iv.max, base_c)),
-                            Err(_) => {
+                        match baseline_patch_for_op(confirmed_graph.graph(), &op_name) {
+                            Some(base_p) => tiles.push((iv.min, iv.max, base_p)),
+                            None => {
                                 build_ok = false;
                                 break;
                             }
                         }
                     } else if let Some(&cidx) = cand_name_to_idx.get(&iv.winner) {
                         contributing_indices.push(cidx);
-                        tiles.push((iv.min, iv.max, candidates[cidx].1.clone()));
+                        tiles.push((iv.min, iv.max, candidates[cidx].1.patch.clone()));
                     } else {
                         build_ok = false;
                         break;
@@ -841,7 +920,7 @@ pub fn run_bench_suite_with_graphs<S: BenchSide>(
                     continue;
                 }
                 let Ok(trial_graph) =
-                    tile_and_verify(confirmed_graph.graph(), &op_name, &when_var_name, &tiles)
+                    tile_op(confirmed_graph.graph(), &op_name, &dim_param, &tiles)
                 else {
                     continue;
                 };
@@ -856,7 +935,7 @@ pub fn run_bench_suite_with_graphs<S: BenchSide>(
                         cand_outcomes[cidx].correctness_ok = false;
                         cand_outcomes[cidx].max_abs_diff =
                             cand_outcomes[cidx].max_abs_diff.max(confirm_diff);
-                        cand_outcomes[cidx].status = "rejected_correctness".to_owned();
+                        cand_outcomes[cidx].status = CandidateStatus::RejectedCorrectness;
                     }
                 } else if (confirmed_gpu_seconds - trial_secs) > baseline_noise_gpu_seconds {
                     let trial_guard = side.measure_guard_shapes(&guard_shapes)?;
@@ -873,7 +952,7 @@ pub fn run_bench_suite_with_graphs<S: BenchSide>(
                         confirmed_meas = trial_meas;
                         tiled_accepted_ops.insert(op_name);
                         for cidx in contributing_indices {
-                            cand_outcomes[cidx].status = "accepted".to_owned();
+                            cand_outcomes[cidx].status = CandidateStatus::Accepted;
                         }
                     } else {
                         let guard_math_ok = guard_res.max_abs_diff.is_finite()
@@ -885,34 +964,30 @@ pub fn run_bench_suite_with_graphs<S: BenchSide>(
                             config.correctness_max_abs,
                         );
                         for cidx in contributing_indices {
-                            if cand_outcomes[cidx].status != "accepted" {
+                            if cand_outcomes[cidx].status != CandidateStatus::Accepted {
                                 cand_outcomes[cidx].correctness_ok =
                                     cand_outcomes[cidx].correctness_ok && guard_math_ok;
                                 cand_outcomes[cidx].max_abs_diff =
                                     cand_outcomes[cidx].max_abs_diff.max(guard_diff);
-                                cand_outcomes[cidx].status = "rejected_guard".to_owned();
+                                cand_outcomes[cidx].status = CandidateStatus::RejectedGuard;
                             }
                         }
                     }
                 }
             }
             ConfirmProposal::SingleCandidate { cand_idx } => {
-                if cand_outcomes[cand_idx].status == "accepted" {
+                if cand_outcomes[cand_idx].status == CandidateStatus::Accepted {
                     continue;
                 }
                 let (_, ref cand) = candidates[cand_idx];
                 let (trial_graph, replaces_confirmed_base) = match &cand_splice_modes[cand_idx] {
                     Some(CandidateSpliceMode::OntoCandBase) => {
-                        if let CandidateTarget::Op(ref target_op) = cand.target
-                            && tiled_accepted_ops.contains(target_op)
-                        {
-                            if cand_outcomes[cand_idx].status == "pending_confirm" {
-                                cand_outcomes[cand_idx].status = "rejected_on_confirm".to_owned();
-                            }
+                        if tiled_accepted_ops.contains(&cand.op) {
                             continue;
                         }
-                        let Ok(g) = splice_and_verify(confirmed_graph.graph(), cand) else {
-                            cand_outcomes[cand_idx].status = "rejected_on_confirm".to_owned();
+                        let Ok(g) = apply_patch(confirmed_graph.graph(), &cand.op, &cand.patch)
+                        else {
+                            cand_outcomes[cand_idx].status = CandidateStatus::RejectedOnConfirm;
                             continue;
                         };
                         (g, false)
@@ -930,7 +1005,7 @@ pub fn run_bench_suite_with_graphs<S: BenchSide>(
 
                 if !ok {
                     cand_outcomes[cand_idx].correctness_ok = false;
-                    cand_outcomes[cand_idx].status = "rejected_correctness".to_owned();
+                    cand_outcomes[cand_idx].status = CandidateStatus::RejectedCorrectness;
                 } else if (confirmed_gpu_seconds - trial_secs) > baseline_noise_gpu_seconds {
                     let trial_guard = side.measure_guard_shapes(&guard_shapes)?;
                     let guard_res = evaluate_guard(
@@ -943,20 +1018,20 @@ pub fn run_bench_suite_with_graphs<S: BenchSide>(
                     if guard_res.passed {
                         if replaces_confirmed_base {
                             if let Some(w_idx) = confirmed_whole_idx.take()
-                                && whole_outcomes[w_idx].status == "accepted"
+                                && whole_outcomes[w_idx].status == CandidateStatus::Accepted
                             {
-                                whole_outcomes[w_idx].status = "rejected_on_confirm".to_owned();
+                                whole_outcomes[w_idx].status = CandidateStatus::RejectedOnConfirm;
                             }
                             for prev in &mut cand_outcomes {
-                                if prev.status == "accepted" {
-                                    prev.status = "rejected_on_confirm".to_owned();
+                                if prev.status == CandidateStatus::Accepted {
+                                    prev.status = CandidateStatus::RejectedOnConfirm;
                                 }
                             }
                         }
                         confirmed_graph = trial_graph;
                         confirmed_gpu_seconds = trial_secs;
                         confirmed_meas = trial_meas;
-                        cand_outcomes[cand_idx].status = "accepted".to_owned();
+                        cand_outcomes[cand_idx].status = CandidateStatus::Accepted;
                     } else {
                         let guard_math_ok = guard_res.max_abs_diff.is_finite()
                             && guard_res.max_abs_diff <= config.correctness_max_abs;
@@ -965,7 +1040,7 @@ pub fn run_bench_suite_with_graphs<S: BenchSide>(
                         cand_outcomes[cand_idx].max_abs_diff = cand_outcomes[cand_idx]
                             .max_abs_diff
                             .max(guard_res.max_abs_diff);
-                        cand_outcomes[cand_idx].status = "rejected_guard".to_owned();
+                        cand_outcomes[cand_idx].status = CandidateStatus::RejectedGuard;
                         update_worst_failed_guard(
                             &mut worst_failed_guard,
                             guard_res,
@@ -973,7 +1048,7 @@ pub fn run_bench_suite_with_graphs<S: BenchSide>(
                         );
                     }
                 } else {
-                    cand_outcomes[cand_idx].status = "rejected_on_confirm".to_owned();
+                    cand_outcomes[cand_idx].status = CandidateStatus::RejectedOnConfirm;
                 }
             }
         }
@@ -1037,7 +1112,9 @@ pub fn run_bench_suite_with_graphs<S: BenchSide>(
     let mut all_outcomes = whole_outcomes;
     all_outcomes.extend(cand_outcomes);
     let any_correctness_fail = all_outcomes.iter().any(|c| !c.correctness_ok);
-    let any_guard_fail = all_outcomes.iter().any(|c| c.status == "rejected_guard");
+    let any_guard_fail = all_outcomes
+        .iter()
+        .any(|c| c.status == CandidateStatus::RejectedGuard);
     let passed = guard_summary.passed && !any_correctness_fail && !any_guard_fail;
 
     Ok((
@@ -1210,44 +1287,66 @@ fn evaluate_guard(
 }
 
 /// Resolves the dynamic shape variable name, declared upper bound, and whether it maps to
-/// `batch_seqs` purely from the `StepGraph`'s `BatchRole` metadata (zero hardcoded var literals).
+/// `batch_seqs` from `BenchConfig` or the `StepGraph`'s declared dynamic variables.
 fn resolve_when_var(
     graph: &StepGraph,
     config: &BenchConfig,
     max_seqs: usize,
     max_tokens: usize,
 ) -> (String, u64, bool) {
-    let mut role_tokens_var: Option<String> = None;
-    let mut role_seqs_var: Option<String> = None;
-    for prog in graph.programs.values() {
-        if let ProgramKind::Step {
-            batch_role: Some(ref role),
-            ..
-        } = prog.kind
-        {
-            role_tokens_var = Some(role.tokens_var.clone());
-            role_seqs_var = role.seqs_var.clone();
-            break;
-        }
-    }
     let var_name = config
         .when_var
         .clone()
-        .or(role_tokens_var)
-        .or_else(|| graph.vars.keys().next().cloned())
+        .or_else(|| graph.vars.first().map(|v| v.name.clone()))
         .unwrap_or_else(|| "x".to_owned());
-    let uses_seqs = role_seqs_var.as_deref() == Some(var_name.as_str());
+    let uses_seqs = config.when_var_is_seqs;
     let default_bound = if uses_seqs {
-        max_seqs as u64
+        u64::try_from(max_seqs).unwrap_or(u64::MAX)
     } else {
-        max_tokens as u64
+        u64::try_from(max_tokens).unwrap_or(u64::MAX)
     };
     let var_max = config
         .when_var_max
-        .or_else(|| graph.vars.get(&var_name).map(|v| v.max))
+        .or_else(|| {
+            graph
+                .var_id(&var_name)
+                .and_then(|id| graph.var(id))
+                .map(|v| v.max)
+        })
         .unwrap_or(default_bound)
         .max(1);
     (var_name, var_max, uses_seqs)
+}
+
+/// Locates the `ParamKind::Dim` parameter on `op_name` that receives `DimExpr::Var(var_name)`
+/// in a `ProgramKind::Step` call site (falling back to a matching `Dim` param name).
+fn find_op_dim_param_for_var(graph: &StepGraph, op_name: &str, var_name: &str) -> Option<String> {
+    let op_id = graph.op_id(op_name)?;
+    let op_decl = graph.op(op_id)?;
+    if let Some(var_id) = graph.var_id(var_name) {
+        for prog in &graph.programs {
+            if !matches!(prog.kind, ProgramKind::Step { .. }) {
+                continue;
+            }
+            for call in &prog.calls {
+                if call.op != op_id {
+                    continue;
+                }
+                for (param, arg) in op_decl.params.iter().zip(&call.args) {
+                    if matches!(param.kind, ParamKind::Dim)
+                        && matches!(arg, CallArg::Dim(DimExpr::Var(v)) if *v == var_id)
+                    {
+                        return Some(param.name.clone());
+                    }
+                }
+            }
+        }
+    }
+    op_decl
+        .params
+        .iter()
+        .find(|p| matches!(p.kind, ParamKind::Dim) && p.name == var_name)
+        .map(|p| p.name.clone())
 }
 
 fn solve_workload_when(
@@ -1262,9 +1361,9 @@ fn solve_workload_when(
     let mut point_map: BTreeMap<u64, BTreeMap<String, f64>> = BTreeMap::new();
     for (b_idx, bucket) in workload.buckets.iter().enumerate() {
         let raw_x = if uses_seqs {
-            bucket.batch_seqs as u64
+            u64::try_from(bucket.batch_seqs).unwrap_or(u64::MAX)
         } else {
-            bucket.query_tokens as u64
+            u64::try_from(bucket.query_tokens).unwrap_or(u64::MAX)
         };
         let x = raw_x.clamp(1, var_max);
         let entry = point_map.entry(x).or_default();
@@ -1319,10 +1418,10 @@ pub fn confirmed_graph_ref(v: &VerifiedStepGraph) -> &StepGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use makos_opt::{OpPatch, PatchProvenance, ProvenanceKind};
     use makos_step::{
-        BatchRole, CandidateProvenance, CandidateTarget, DType, InputRole, LaunchArg, LaunchDecl,
-        LaunchTarget, ModuleDecl, ModuleKind, OpDecl, OpImpl, OpParam, OutputRole, ParamAccess,
-        ParamKind, ProvenanceKind, ScalarExpr, StepBuilder, verify,
+        Access, DType, DimExpr, KernelArg, LaunchAction, LaunchSpec, ModuleDecl, ModuleId,
+        ModuleKind, OpParam, ParamIdx, ParamKind, StepBuilder,
     };
 
     #[test]
@@ -1383,8 +1482,10 @@ mod tests {
             (8, 32, 64)
         }
         fn load_graph(&mut self, graph: &VerifiedStepGraph) -> Result<(), VerifyError> {
-            self.active_mod = match &graph.graph().ops["op0"].implementation.launches[0].target {
-                LaunchTarget::Kernel { module, .. } => module.clone(),
+            let g = graph.graph();
+            let op0 = g.op(g.op_id("op0").unwrap()).unwrap();
+            self.active_mod = match &op0.launches[0].action {
+                LaunchAction::Kernel { module, .. } => g.module(*module).unwrap().name.clone(),
                 _ => String::new(),
             };
             Ok(())
@@ -1445,86 +1546,79 @@ mod tests {
         }
     }
 
-    fn make_cand(mod_name: &str, ch: char) -> Candidate {
-        let tok = ScalarExpr::var("tokens");
-        Candidate {
-            target: CandidateTarget::Op("op0".to_owned()),
-            provenance: CandidateProvenance {
-                kind: ProvenanceKind::Authored,
-                target_sm: "sm_90a".to_owned(),
-                repro_cmd: "build".to_owned(),
-            },
-            modules: BTreeMap::from([(
-                mod_name.to_owned(),
-                ModuleDecl {
+    fn make_cand(mod_name: &str, ch: char) -> OpCandidate {
+        OpCandidate {
+            op: "op0".to_owned(),
+            patch: OpPatch {
+                provenance: PatchProvenance {
+                    kind: ProvenanceKind::Authored,
+                    target_sm: "sm_90a".to_owned(),
+                    repro_cmd: "build".to_owned(),
+                },
+                modules: vec![ModuleDecl {
+                    name: mod_name.to_owned(),
                     sha256: std::iter::repeat_n(ch, 64).collect(),
                     source: format!("{mod_name}.cubin"),
                     kind: ModuleKind::Cubin,
                     target_sm: "sm_90a".to_owned(),
-                },
-            )]),
-            implementation: OpImpl {
-                scratch: BTreeMap::new(),
-                launches: vec![LaunchDecl {
-                    target: LaunchTarget::Kernel {
-                        module: mod_name.to_owned(),
+                }],
+                locals: Vec::new(),
+                launches: vec![LaunchSpec {
+                    action: LaunchAction::Kernel {
+                        module: ModuleId(0),
                         entry: "k0".to_owned(),
+                        grid: [
+                            DimExpr::Param(ParamIdx(2)),
+                            DimExpr::Const(1),
+                            DimExpr::Const(1),
+                        ],
+                        block: [32, 1, 1],
+                        shared_mem: DimExpr::Const(0),
+                        cluster: None,
+                        pdl: false,
+                        args: vec![KernelArg::param(ParamIdx(0)), KernelArg::param(ParamIdx(1))],
                     },
-                    grid: [tok, ScalarExpr::constant(1), ScalarExpr::constant(1)],
-                    block: [32, 1, 1],
-                    shared_mem: ScalarExpr::constant(0),
-                    cluster: None,
-                    pdl: false,
                     when: None,
-                    args: vec![
-                        LaunchArg::Param {
-                            name: "x".to_owned(),
-                            byte_offset: ScalarExpr::constant(0),
-                        },
-                        LaunchArg::Param {
-                            name: "y".to_owned(),
-                            byte_offset: ScalarExpr::constant(0),
-                        },
-                    ],
                 }],
             },
         }
     }
 
+    fn build_single_op_base(max_tokens: u64) -> VerifiedStepGraph {
+        let mut b = StepBuilder::new();
+        let v_tok = b.var("tokens", max_tokens);
+        let in_x = b.input("in_x", DType::F32, [DimExpr::from(v_tok), 16.into()]);
+        let out_y = b.output("out_y", DType::F32, [DimExpr::from(v_tok), 16.into()]);
+        let m = b.module(
+            "base_m",
+            "a".repeat(64),
+            "base_m.cubin",
+            ModuleKind::Cubin,
+            "sm_90a",
+        );
+        let op0 = b.op("op0", |o| {
+            let x = o.buf("x", DType::F32, Access::In);
+            let y = o.buf("y", DType::F32, Access::Out);
+            let n = o.dim("tokens");
+            o.kernel_1d(
+                m,
+                "k0",
+                n,
+                32,
+                vec![KernelArg::param(x), KernelArg::param(y)],
+            );
+        });
+        b.step_program("main", true, |p| {
+            p.call(op0, |c| {
+                c.buf(in_x).buf(out_y).dim(v_tok);
+            });
+        });
+        b.verify().expect("base graph")
+    }
+
     #[test]
     fn bench_suite_disqualifies_bad_math_rejects_tail_regression_and_confirms_winner() {
-        let tok = || ScalarExpr::var("tokens");
-        let base_cand = make_cand("base_m", 'a');
-        let base = verify(
-            StepBuilder::new()
-                .var("tokens", 32)
-                .input_buf("in_x", InputRole::TokenIds, DType::F32, tok() * 64)
-                .output_buf("out_y", OutputRole::Logits, DType::F32, tok() * 64)
-                .module("base_m", base_cand.modules["base_m"].clone())
-                .op(
-                    "op0",
-                    OpDecl {
-                        params: vec![
-                            OpParam {
-                                name: "x".to_owned(),
-                                kind: ParamKind::Buffer { dtype: DType::F32 },
-                                access: ParamAccess::In,
-                            },
-                            OpParam {
-                                name: "y".to_owned(),
-                                kind: ParamKind::Buffer { dtype: DType::F32 },
-                                access: ParamAccess::Out,
-                            },
-                        ],
-                        implementation: base_cand.implementation,
-                    },
-                )
-                .step_program("main", true, Some(BatchRole::tokens("tokens")), |p| {
-                    p.call("op0", |c| c.bufs([("x", "in_x"), ("y", "out_y")]));
-                })
-                .build(),
-        )
-        .expect("base graph");
+        let base = build_single_op_base(32);
 
         let mut side = FakeBenchSide {
             base,
@@ -1541,12 +1635,15 @@ mod tests {
             run_bench_suite(&mut side, &workload, &cands, &BenchConfig::default())
                 .expect("bench suite");
 
-        assert_eq!(report.candidates[0].status, "rejected_correctness");
-        assert_eq!(report.candidates[1].status, "rejected_guard");
-        assert_eq!(report.candidates[2].status, "accepted");
+        assert_eq!(
+            report.candidates[0].status,
+            CandidateStatus::RejectedCorrectness
+        );
+        assert_eq!(report.candidates[1].status, CandidateStatus::RejectedGuard);
+        assert_eq!(report.candidates[2].status, CandidateStatus::Accepted);
         assert!(report.guard.passed);
         assert!(report.confirmed_speedup_pct > 20.0);
-        assert!(confirmed.graph().modules.contains_key("fast_good"));
+        assert!(confirmed.graph().module_id("fast_good").is_some());
         assert_eq!(report.latency_table.entries.len(), workload.buckets.len());
     }
 
@@ -1615,13 +1712,16 @@ mod tests {
                 (8, 32, 64)
             }
             fn load_graph(&mut self, graph: &VerifiedStepGraph) -> Result<(), VerifyError> {
-                self.launches = graph.graph().ops["op0"]
-                    .implementation
+                let g = graph.graph();
+                let op0 = g.op(g.op_id("op0").unwrap()).unwrap();
+                self.launches = op0
                     .launches
                     .iter()
                     .map(|l| {
-                        let m = match &l.target {
-                            LaunchTarget::Kernel { module, .. } => module.clone(),
+                        let m = match &l.action {
+                            LaunchAction::Kernel { module, .. } => {
+                                g.module(*module).unwrap().name.clone()
+                            }
                             _ => String::new(),
                         };
                         let w = l.when.as_ref().map(|r| (r.min, r.max));
@@ -1666,38 +1766,7 @@ mod tests {
             }
         }
 
-        let tok = || ScalarExpr::var("tokens");
-        let base_cand = make_cand("base_m", 'a');
-        let base = verify(
-            StepBuilder::new()
-                .var("tokens", 32)
-                .input_buf("in_x", InputRole::TokenIds, DType::F32, tok() * 64)
-                .output_buf("out_y", OutputRole::Logits, DType::F32, tok() * 64)
-                .module("base_m", base_cand.modules["base_m"].clone())
-                .op(
-                    "op0",
-                    OpDecl {
-                        params: vec![
-                            OpParam {
-                                name: "x".to_owned(),
-                                kind: ParamKind::Buffer { dtype: DType::F32 },
-                                access: ParamAccess::In,
-                            },
-                            OpParam {
-                                name: "y".to_owned(),
-                                kind: ParamKind::Buffer { dtype: DType::F32 },
-                                access: ParamAccess::Out,
-                            },
-                        ],
-                        implementation: base_cand.implementation,
-                    },
-                )
-                .step_program("main", true, Some(BatchRole::tokens("tokens")), |p| {
-                    p.call("op0", |c| c.bufs([("x", "in_x"), ("y", "out_y")]));
-                })
-                .build(),
-        )
-        .expect("base graph");
+        let base = build_single_op_base(32);
 
         let workload = WorkloadSpec::default_synthetic("main", 8, 32, 64);
 
@@ -1718,10 +1787,15 @@ mod tests {
         assert_eq!(report.when_intervals[0].target_op.as_deref(), Some("op0"));
         assert_eq!(report.when_intervals[0].winner, "small_opt");
         assert_eq!(report.when_intervals[1].winner, "large_opt");
-        assert_eq!(report.candidates[0].status, "accepted");
-        assert_eq!(report.candidates[1].status, "accepted");
+        assert_eq!(report.candidates[0].status, CandidateStatus::Accepted);
+        assert_eq!(report.candidates[1].status, CandidateStatus::Accepted);
         assert_eq!(
-            confirmed.graph().ops["op0"].implementation.launches.len(),
+            confirmed
+                .graph()
+                .op(confirmed.graph().op_id("op0").unwrap())
+                .unwrap()
+                .launches
+                .len(),
             2,
             "confirmed graph must actually contain the 2 when-tiled launches"
         );
@@ -1745,7 +1819,7 @@ mod tests {
             &BenchConfig::default(),
         )
         .expect("tail guard bench");
-        assert_eq!(bad_rep.candidates[0].status, "rejected_guard");
+        assert_eq!(bad_rep.candidates[0].status, CandidateStatus::RejectedGuard);
         assert!(
             !bad_rep.passed,
             "candidate rejected by tail guard must cause report.passed == false"
@@ -1760,7 +1834,7 @@ mod tests {
 
     #[test]
     fn bench_suite_with_graphs_evaluates_recipe_against_true_baseline_for_pass_and_fail_cases() {
-        use makos_step::{RecipeTransform, StepRecipe, compile_recipe};
+        use makos_opt::{GraphPass, OptRecipe, compile_recipe};
 
         #[derive(Clone, Copy)]
         enum RecipeBehavior {
@@ -1791,12 +1865,18 @@ mod tests {
                 (8, 32, 64)
             }
             fn load_graph(&mut self, graph: &VerifiedStepGraph) -> Result<(), VerifyError> {
-                let launch = &graph.graph().ops["op0"].implementation.launches[0];
-                self.active_pdl = launch.pdl;
-                self.active_mod = match &launch.target {
-                    LaunchTarget::Kernel { module, .. } => module.clone(),
-                    _ => String::new(),
-                };
+                let g = graph.graph();
+                let launch = &g.op(g.op_id("op0").unwrap()).unwrap().launches[0];
+                match &launch.action {
+                    LaunchAction::Kernel { module, pdl, .. } => {
+                        self.active_pdl = *pdl;
+                        self.active_mod = g.module(*module).unwrap().name.clone();
+                    }
+                    _ => {
+                        self.active_pdl = false;
+                        self.active_mod = String::new();
+                    }
+                }
                 Ok(())
             }
             fn measure_workload(
@@ -1892,43 +1972,12 @@ mod tests {
             }
         }
 
-        let tok = || ScalarExpr::var("tokens");
-        let base_cand = make_cand("base_m", 'a');
-        let base = verify(
-            StepBuilder::new()
-                .var("tokens", 32)
-                .input_buf("in_x", InputRole::TokenIds, DType::F32, tok() * 64)
-                .output_buf("out_y", OutputRole::Logits, DType::F32, tok() * 64)
-                .module("base_m", base_cand.modules["base_m"].clone())
-                .op(
-                    "op0",
-                    OpDecl {
-                        params: vec![
-                            OpParam {
-                                name: "x".to_owned(),
-                                kind: ParamKind::Buffer { dtype: DType::F32 },
-                                access: ParamAccess::In,
-                            },
-                            OpParam {
-                                name: "y".to_owned(),
-                                kind: ParamKind::Buffer { dtype: DType::F32 },
-                                access: ParamAccess::Out,
-                            },
-                        ],
-                        implementation: base_cand.implementation,
-                    },
-                )
-                .step_program("main", true, Some(BatchRole::tokens("tokens")), |p| {
-                    p.call("op0", |c| c.bufs([("x", "in_x"), ("y", "out_y")]));
-                })
-                .build(),
-        )
-        .expect("base graph");
+        let base = build_single_op_base(32);
 
-        let pdl_recipe = StepRecipe {
+        let pdl_recipe = OptRecipe {
             name: "enable_pdl".to_owned(),
             description: "Enable PDL on op0".to_owned(),
-            transforms: vec![RecipeTransform::SetPdl {
+            passes: vec![GraphPass::SetPdl {
                 op: Some("op0".to_owned()),
                 launch_index: None,
                 enable: true,
@@ -1957,7 +2006,7 @@ mod tests {
         assert!(rep_ok.passed, "fast, accurate recipe must PASS");
         assert_eq!(rep_ok.candidates.len(), 1);
         assert_eq!(rep_ok.candidates[0].name, "recipe:enable_pdl");
-        assert_eq!(rep_ok.candidates[0].status, "accepted");
+        assert_eq!(rep_ok.candidates[0].status, CandidateStatus::Accepted);
         assert!(
             (rep_ok.confirmed_speedup_pct - 25.0).abs() < 1e-6,
             "expected +25% speedup against baseline, got {}",
@@ -2004,7 +2053,10 @@ mod tests {
         )
         .expect("recipe bad math bench");
         assert!(!rep_math.passed, "numerically broken recipe must FAIL");
-        assert_eq!(rep_math.candidates[0].status, "rejected_correctness");
+        assert_eq!(
+            rep_math.candidates[0].status,
+            CandidateStatus::RejectedCorrectness
+        );
         assert!(!rep_math.candidates[0].correctness_ok);
         assert_eq!(confirmed_math, base, "broken recipe must roll back to base");
 
@@ -2028,7 +2080,10 @@ mod tests {
             !rep_tail.passed,
             "tail-regressing recipe must FAIL against baseline"
         );
-        assert_eq!(rep_tail.candidates[0].status, "rejected_guard");
+        assert_eq!(
+            rep_tail.candidates[0].status,
+            CandidateStatus::RejectedGuard
+        );
         assert_eq!(confirmed_tail, base);
         assert!(
             !rep_tail.guard.passed,
@@ -2060,7 +2115,10 @@ mod tests {
             !rep_tail_logits.passed,
             "neutral recipe with bad tail logits must FAIL"
         );
-        assert_eq!(rep_tail_logits.candidates[0].status, "rejected_guard");
+        assert_eq!(
+            rep_tail_logits.candidates[0].status,
+            CandidateStatus::RejectedGuard
+        );
         assert!(!rep_tail_logits.candidates[0].correctness_ok);
         assert_eq!(confirmed_tail_logits, base);
         assert!(!rep_tail_logits.guard.passed);
@@ -2076,9 +2134,13 @@ mod tests {
             recipe_behavior: RecipeBehavior::FastGood,
         };
         let mut fast_pdl_cand = make_cand("cand_faster", 'f');
-        fast_pdl_cand.implementation.launches[0].pdl = true;
+        if let LaunchAction::Kernel { ref mut pdl, .. } = fast_pdl_cand.patch.launches[0].action {
+            *pdl = true;
+        }
         let mut slower_pdl_cand = make_cand("cand_slower_than_recipe", '1');
-        slower_pdl_cand.implementation.launches[0].pdl = true;
+        if let LaunchAction::Kernel { ref mut pdl, .. } = slower_pdl_cand.patch.launches[0].action {
+            *pdl = true;
+        }
 
         let (rep_comp, confirmed_comp) = run_bench_suite_with_graphs(
             &mut side_comp,
@@ -2093,25 +2155,24 @@ mod tests {
         .expect("recipe + candidates composition bench");
         assert!(rep_comp.passed, "composed recipe + candidate must PASS");
         assert_eq!(rep_comp.candidates.len(), 3);
-        assert_eq!(rep_comp.candidates[0].status, "accepted");
+        assert_eq!(rep_comp.candidates[0].status, CandidateStatus::Accepted);
         assert_eq!(
-            rep_comp.candidates[1].status, "rejected_no_gain",
+            rep_comp.candidates[1].status,
+            CandidateStatus::RejectedNoGain,
             "candidate slower than accepted recipe must not be accepted"
         );
-        assert_eq!(rep_comp.candidates[2].status, "accepted");
+        assert_eq!(rep_comp.candidates[2].status, CandidateStatus::Accepted);
         assert!(
             (rep_comp.confirmed_speedup_pct - 40.0).abs() < 1e-6,
             "cumulative speedup vs baseline must be 40%, got {}",
             rep_comp.confirmed_speedup_pct
         );
-        assert!(confirmed_comp.graph().modules.contains_key("cand_faster"));
+        assert!(confirmed_comp.graph().module_id("cand_faster").is_some());
     }
 
     #[test]
     fn bench_suite_with_graphs_confirms_whole_graphs_and_composes_fused_recipe_candidates() {
-        use makos_step::{
-            FusePatternSpec, PatternArgBinding, RecipeTransform, StepRecipe, compile_recipe,
-        };
+        use makos_opt::{FusePatternSpec, GraphPass, OptRecipe, PatternArgBinding, compile_recipe};
 
         // 1. Whole-graph `confirm` re-measurement rejects a transient screening spike and falls
         //    through to confirm a genuinely repeatable second whole-graph candidate.
@@ -2135,9 +2196,10 @@ mod tests {
                 (4, 16, 32)
             }
             fn load_graph(&mut self, graph: &VerifiedStepGraph) -> Result<(), VerifyError> {
-                self.active_mod = match &graph.graph().ops["op0"].implementation.launches[0].target
-                {
-                    LaunchTarget::Kernel { module, .. } => module.clone(),
+                let g = graph.graph();
+                let op0 = g.op(g.op_id("op0").unwrap()).unwrap();
+                self.active_mod = match &op0.launches[0].action {
+                    LaunchAction::Kernel { module, .. } => g.module(*module).unwrap().name.clone(),
                     _ => String::new(),
                 };
                 Ok(())
@@ -2187,43 +2249,13 @@ mod tests {
             }
         }
 
-        let tok = || ScalarExpr::var("tokens");
-        let base_cand = make_cand("base_m", 'a');
-        let single_op_base = verify(
-            StepBuilder::new()
-                .var("tokens", 16)
-                .input_buf("in_x", InputRole::TokenIds, DType::F32, tok() * 64)
-                .output_buf("out_y", OutputRole::Logits, DType::F32, tok() * 64)
-                .module("base_m", base_cand.modules["base_m"].clone())
-                .op(
-                    "op0",
-                    OpDecl {
-                        params: vec![
-                            OpParam {
-                                name: "x".to_owned(),
-                                kind: ParamKind::Buffer { dtype: DType::F32 },
-                                access: ParamAccess::In,
-                            },
-                            OpParam {
-                                name: "y".to_owned(),
-                                kind: ParamKind::Buffer { dtype: DType::F32 },
-                                access: ParamAccess::Out,
-                            },
-                        ],
-                        implementation: base_cand.implementation,
-                    },
-                )
-                .step_program("main", true, Some(BatchRole::tokens("tokens")), |p| {
-                    p.call("op0", |c| c.bufs([("x", "in_x"), ("y", "out_y")]));
-                })
-                .build(),
-        )
-        .expect("single_op_base");
+        let single_op_base = build_single_op_base(16);
 
-        let spike_graph =
-            splice_and_verify(single_op_base.graph(), &make_cand("spike_mod", 'b')).unwrap();
+        let spike_c = make_cand("spike_mod", 'b');
+        let steady_c = make_cand("steady_mod", 'c');
+        let spike_graph = apply_patch(single_op_base.graph(), &spike_c.op, &spike_c.patch).unwrap();
         let steady_graph =
-            splice_and_verify(single_op_base.graph(), &make_cand("steady_mod", 'c')).unwrap();
+            apply_patch(single_op_base.graph(), &steady_c.op, &steady_c.patch).unwrap();
         let wl_small = WorkloadSpec::default_synthetic("main", 4, 16, 32);
 
         let mut spike_side = TransientWholeSide {
@@ -2247,52 +2279,48 @@ mod tests {
             spike_side.spike_calls, 2,
             "whole-graph candidate must be re-measured on confirm"
         );
-        assert_eq!(rep_confirm.candidates[0].status, "rejected_on_confirm");
-        assert_eq!(rep_confirm.candidates[1].status, "accepted");
+        assert_eq!(
+            rep_confirm.candidates[0].status,
+            CandidateStatus::RejectedOnConfirm
+        );
+        assert_eq!(rep_confirm.candidates[1].status, CandidateStatus::Accepted);
         assert_eq!(confirmed_steady, steady_graph);
         assert!((rep_confirm.confirmed_speedup_pct - 20.0).abs() < 1e-6);
 
         // 2. FusePattern recipe (`op_a + op_b -> fused_ab`, pruning `op_a` and `op_b`) paired with
         //    op-level candidates targeting either `fused_ab` or `op_a`.
-        let make_unary_cand = |op_name: &str, mod_name: &str, ch: char| Candidate {
-            target: CandidateTarget::Op(op_name.to_owned()),
-            provenance: CandidateProvenance {
-                kind: ProvenanceKind::Authored,
-                target_sm: "sm_120".to_owned(),
-                repro_cmd: "build".to_owned(),
-            },
-            modules: BTreeMap::from([(
-                mod_name.to_owned(),
-                ModuleDecl {
+        let make_unary_cand = |op_name: &str, mod_name: &str, ch: char| OpCandidate {
+            op: op_name.to_owned(),
+            patch: OpPatch {
+                provenance: PatchProvenance {
+                    kind: ProvenanceKind::Authored,
+                    target_sm: "sm_120".to_owned(),
+                    repro_cmd: "build".to_owned(),
+                },
+                modules: vec![ModuleDecl {
+                    name: mod_name.to_owned(),
                     sha256: std::iter::repeat_n(ch, 64).collect(),
                     source: format!("{mod_name}.cubin"),
                     kind: ModuleKind::Cubin,
                     target_sm: "sm_120".to_owned(),
-                },
-            )]),
-            implementation: OpImpl {
-                scratch: BTreeMap::new(),
-                launches: vec![LaunchDecl {
-                    target: LaunchTarget::Kernel {
-                        module: mod_name.to_owned(),
+                }],
+                locals: Vec::new(),
+                launches: vec![LaunchSpec {
+                    action: LaunchAction::Kernel {
+                        module: ModuleId(0),
                         entry: "k_u".to_owned(),
+                        grid: [
+                            DimExpr::Param(ParamIdx(2)),
+                            DimExpr::Const(1),
+                            DimExpr::Const(1),
+                        ],
+                        block: [32, 1, 1],
+                        shared_mem: DimExpr::Const(0),
+                        cluster: None,
+                        pdl: false,
+                        args: vec![KernelArg::param(ParamIdx(0)), KernelArg::param(ParamIdx(1))],
                     },
-                    grid: [tok(), ScalarExpr::constant(1), ScalarExpr::constant(1)],
-                    block: [32, 1, 1],
-                    shared_mem: ScalarExpr::constant(0),
-                    cluster: None,
-                    pdl: false,
                     when: None,
-                    args: vec![
-                        LaunchArg::Param {
-                            name: "src".to_owned(),
-                            byte_offset: ScalarExpr::constant(0),
-                        },
-                        LaunchArg::Param {
-                            name: "dst".to_owned(),
-                            byte_offset: ScalarExpr::constant(0),
-                        },
-                    ],
                 }],
             },
         };
@@ -2300,50 +2328,72 @@ mod tests {
             OpParam {
                 name: "src".to_owned(),
                 kind: ParamKind::Buffer { dtype: DType::F32 },
-                access: ParamAccess::In,
+                access: Access::In,
             },
             OpParam {
                 name: "dst".to_owned(),
                 kind: ParamKind::Buffer { dtype: DType::F32 },
-                access: ParamAccess::Out,
+                access: Access::Out,
+            },
+            OpParam {
+                name: "n".to_owned(),
+                kind: ParamKind::Dim,
+                access: Access::In,
             },
         ];
-        let base_a = make_unary_cand("op_a", "base_ab", 'a');
-        let base_b = make_unary_cand("op_b", "base_ab", 'a');
-        let two_op_base = verify(
-            StepBuilder::new()
-                .var("tokens", 16)
-                .input_buf("in_x", InputRole::TokenIds, DType::F32, tok() * 64)
-                .output_buf("out_y", OutputRole::Logits, DType::F32, tok() * 64)
-                .workspace("ws_mid", DType::F32, tok() * 64)
-                .module("base_ab", base_a.modules["base_ab"].clone())
-                .op(
-                    "op_a",
-                    OpDecl {
-                        params: unary_params.clone(),
-                        implementation: base_a.implementation,
-                    },
-                )
-                .op(
-                    "op_b",
-                    OpDecl {
-                        params: unary_params.clone(),
-                        implementation: base_b.implementation,
-                    },
-                )
-                .step_program("main", true, Some(BatchRole::tokens("tokens")), |p| {
-                    p.call("op_a", |c| c.bufs([("src", "in_x"), ("dst", "ws_mid")]));
-                    p.call("op_b", |c| c.bufs([("src", "ws_mid"), ("dst", "out_y")]));
-                })
-                .build(),
-        )
-        .expect("two_op_base");
+        let two_op_base = {
+            let mut b = StepBuilder::new();
+            let v_tok = b.var("tokens", 16);
+            let in_x = b.input("in_x", DType::F32, [DimExpr::from(v_tok), 16.into()]);
+            let out_y = b.output("out_y", DType::F32, [DimExpr::from(v_tok), 16.into()]);
+            let ws_mid = b.workspace("ws_mid", DType::F32, [DimExpr::from(v_tok), 16.into()]);
+            let m = b.module(
+                "base_ab",
+                "a".repeat(64),
+                "base_ab.cubin",
+                ModuleKind::Cubin,
+                "sm_120",
+            );
+            let op_a = b.op("op_a", |o| {
+                let src = o.buf("src", DType::F32, Access::In);
+                let dst = o.buf("dst", DType::F32, Access::Out);
+                let n = o.dim("n");
+                o.kernel_1d(
+                    m,
+                    "k_u",
+                    n,
+                    32,
+                    vec![KernelArg::param(src), KernelArg::param(dst)],
+                );
+            });
+            let op_b = b.op("op_b", |o| {
+                let src = o.buf("src", DType::F32, Access::In);
+                let dst = o.buf("dst", DType::F32, Access::Out);
+                let n = o.dim("n");
+                o.kernel_1d(
+                    m,
+                    "k_u",
+                    n,
+                    32,
+                    vec![KernelArg::param(src), KernelArg::param(dst)],
+                );
+            });
+            b.step_program("main", true, |p| {
+                p.call(op_a, |c| {
+                    c.buf(in_x).buf(ws_mid).dim(v_tok);
+                });
+                p.call(op_b, |c| {
+                    c.buf(ws_mid).buf(out_y).dim(v_tok);
+                });
+            });
+            b.verify().expect("two_op_base")
+        };
 
         let fused_ref = make_unary_cand("fused_ab", "fused_ref_mod", 'd');
-        let fuse_recipe = StepRecipe {
+        let fuse_recipe = OptRecipe {
             name: "fuse_ab".to_owned(),
             description: "Fuse op_a + op_b into fused_ab".to_owned(),
-            transforms: vec![RecipeTransform::FusePattern(Box::new(FusePatternSpec {
+            passes: vec![GraphPass::FusePattern(Box::new(FusePatternSpec {
                 program: "main".to_owned(),
                 op_sequence: vec!["op_a".to_owned(), "op_b".to_owned()],
                 fused_op: "fused_ab".to_owned(),
@@ -2363,17 +2413,22 @@ mod tests {
                             param: "dst".to_owned(),
                         },
                     ),
+                    (
+                        "n".to_owned(),
+                        PatternArgBinding::FromCall {
+                            step_offset: 0,
+                            param: "n".to_owned(),
+                        },
+                    ),
                 ]),
-                provenance: fused_ref.provenance.clone(),
-                modules: fused_ref.modules.clone(),
-                implementation: fused_ref.implementation.clone(),
+                patch: fused_ref.patch.clone(),
                 all_occurrences: true,
             }))],
         };
         let compiled_fuse =
             compile_recipe(two_op_base.graph(), &fuse_recipe, None).expect("compile fuse recipe");
-        assert!(!compiled_fuse.graph().ops.contains_key("op_a"));
-        assert!(compiled_fuse.graph().ops.contains_key("fused_ab"));
+        assert!(compiled_fuse.graph().op_id("op_a").is_none());
+        assert!(compiled_fuse.graph().op_id("fused_ab").is_some());
 
         #[derive(Clone, Copy)]
         enum FuseMode {
@@ -2402,7 +2457,12 @@ mod tests {
                 (4, 16, 32)
             }
             fn load_graph(&mut self, graph: &VerifiedStepGraph) -> Result<(), VerifyError> {
-                self.active_mods = graph.graph().modules.keys().cloned().collect();
+                self.active_mods = graph
+                    .graph()
+                    .modules
+                    .iter()
+                    .map(|m| m.name.clone())
+                    .collect();
                 Ok(())
             }
             fn measure_workload(
@@ -2478,8 +2538,14 @@ mod tests {
         )
         .expect("failed recipe + fused-op candidate must not abort with VerifyError");
         assert!(!rep_2a.passed, "broken recipe must produce FAIL verdict");
-        assert_eq!(rep_2a.candidates[0].status, "rejected_correctness");
-        assert_eq!(rep_2a.candidates[1].status, "rejected_on_confirm");
+        assert_eq!(
+            rep_2a.candidates[0].status,
+            CandidateStatus::RejectedCorrectness
+        );
+        assert_eq!(
+            rep_2a.candidates[1].status,
+            CandidateStatus::RejectedOnConfirm
+        );
         assert_eq!(conf_2a, two_op_base);
 
         // (2b) Recipe accepted (pruning `op_a`) + candidate targets `op_a`:
@@ -2498,8 +2564,8 @@ mod tests {
         )
         .expect("accepted fusing recipe + base-op candidate must not abort with VerifyError");
         assert!(rep_2b.passed);
-        assert_eq!(rep_2b.candidates[0].status, "accepted");
-        assert_eq!(rep_2b.candidates[1].status, "rejected_no_gain");
+        assert_eq!(rep_2b.candidates[0].status, CandidateStatus::Accepted);
+        assert_eq!(rep_2b.candidates[1].status, CandidateStatus::RejectedNoGain);
         assert_eq!(conf_2b, compiled_fuse);
 
         // (2c) Neutral structural fuse recipe (`rejected_no_gain`) + fast candidate for `fused_ab`:
@@ -2518,10 +2584,10 @@ mod tests {
         )
         .expect("neutral fuse recipe + fast fused candidate must compose cleanly");
         assert!(rep_2c.passed);
-        assert_eq!(rep_2c.candidates[0].status, "rejected_no_gain");
-        assert_eq!(rep_2c.candidates[1].status, "accepted");
+        assert_eq!(rep_2c.candidates[0].status, CandidateStatus::RejectedNoGain);
+        assert_eq!(rep_2c.candidates[1].status, CandidateStatus::Accepted);
         assert!((rep_2c.confirmed_speedup_pct - 35.0).abs() < 1e-6);
-        assert!(conf_2c.graph().modules.contains_key("fast_fused_mod"));
+        assert!(conf_2c.graph().module_id("fast_fused_mod").is_some());
 
         // (2d) Candidate targeting an op absent from BOTH base and recipe still returns VerifyError.
         let mut side_2d = FuseFakeSide {

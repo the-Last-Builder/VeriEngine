@@ -126,11 +126,6 @@ pub fn layout_fingerprint_with_sharding(
                 update_len_prefixed(&mut hasher, name.as_bytes());
                 hasher.update(bytes_per_seq.to_le_bytes());
             }
-            StateSpec::Fixed { name, bytes } => {
-                hasher.update([3u8]);
-                update_len_prefixed(&mut hasher, name.as_bytes());
-                hasher.update(bytes.to_le_bytes());
-            }
         }
     }
 

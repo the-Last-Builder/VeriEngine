@@ -12,6 +12,11 @@
         clippy::panic,
         clippy::todo,
         clippy::unimplemented,
+        clippy::unreachable,
+        clippy::fn_params_excessive_bools,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
         clippy::dbg_macro,
         clippy::print_stdout,
     )
@@ -19,34 +24,38 @@
 
 //! Sole NVIDIA CUDA device runtime crate for `makos`.
 //!
-//! All CUDA Driver API (`libcuda.so.1`) and `cuBLASLt` (`libcublasLt.so`) symbols are loaded
-//! dynamically via runtime `dlopen` with zero build-time CUDA linking, allowing CPU-only hosts
-//! to compile the full workspace and execute pure-CPU unit tests cleanly.
+//! All CUDA Driver API (`libcuda.so.1`), `cuBLASLt` (`libcublasLt.so`), and `CUPTI`
+//! (`libcupti.so`) symbols are loaded dynamically via runtime `dlopen` with zero build-time CUDA
+//! linking, allowing CPU-only hosts to compile the full workspace and execute pure-CPU unit tests
+//! cleanly.
+//!
+//! Public runtime architecture centers on four irreducible concepts:
+//! 1. [`CudaContext`] — retained primary GPU device context;
+//! 2. [`StatePools`] — permanent fixed-address CUDA VMM state pools + `CopyPlan` transfer engine;
+//! 3. [`CacheSession`] — owned RAII `VeriCache` session bound over `Arc<StatePools>`;
+//! 4. [`Engine`] — single-GPU online graph execution engine (`load`, `swap_graph`, `enqueue`,
+//!    `synchronize`).
+//!
+//! Offline span debugging, buffer/VMM inspection, cold-L2 cache flushing, and on-demand CUPTI
+//! profiling live in [`debug`] and [`cupti`].
 
+pub mod artifact;
+pub mod cache;
 pub mod cupti;
+pub mod debug;
 pub mod engine;
 pub mod error;
-pub mod memory;
-pub mod resident;
+pub mod state_pool;
 pub(crate) mod sys;
-pub mod tensors;
+pub mod weights;
 
-pub use cupti::{CuptiTimestampSource, CuptiTraceCapture, KernelTimingRecord};
+pub use cache::{CacheSession, CacheSessionConfig, CapacityOutcome};
+pub use cupti::{CuptiSession, CuptiTimestampSource, CuptiTraceCapture, KernelTimingRecord};
 pub use engine::{BufferHandle, Engine, EngineConfig, PendingStep, ProgramHandle, VarHandle};
 pub use error::{CudaError, pool_error};
-pub use makos_step::artifact::{
-    self, check_device_sm_compatibility, check_sass_text_for_peer_multicast, decode_sha256_hex,
-    extract_device_images, extract_nv_fatbin_images, load_verified_artifact_bytes,
-    scan_peer_sass_forbidden, sha256_hex, verify_artifact_sha256,
+pub use makos_weights::RankAssignment;
+pub use state_pool::{
+    ComputeStreamRef, StatePoolCapacity, StatePools, StateSpan, VmmStateLayout, VmmStatePool,
 };
-pub use memory::{DeviceBuffer, VmmStateLayout, VmmStatePool};
-pub use resident::{
-    CapacityOutcome, ResidentCacheConfig, ResidentCacheSession, ResidentResources, ResidentWeight,
-    StatePoolCapacity,
-};
-pub use sys::CudaContext;
-pub use tensors::{
-    CopySegment, DeviceTensors, EmptyTensors, HostTensors, RankAssignment, ResolvedWeightPlan,
-    SafetensorsDir, TensorMeta, Tensors, materialize_plan_to_host, resolve_weight_bind,
-    write_safetensors,
-};
+pub use sys::{CudaContext, DeviceBuffer};
+pub use weights::{DeviceTensors, EmptyTensors, Tensors};

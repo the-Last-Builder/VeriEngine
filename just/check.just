@@ -1,6 +1,6 @@
 set working-directory := '..'
 
-makos_pkgs := "-p makos-pool -p makos-step -p makos-contract -p makos-cuda -p makos-runtime -p makos-verify -p makos-cli -p makos -p makos-testing -p makos-model-package-template -p makos-policy-template"
+makos_pkgs := "-p makos-pool -p makos-step -p makos-weights -p makos-opt -p makos-contract -p makos-cuda -p makos-runtime -p makos-verify -p makos-cli -p makos -p makos-testing -p makos-model-package-template -p makos-policy-template"
 
 [private]
 default:
@@ -14,7 +14,7 @@ makos:
         ast-grep test -c makos/sgconfig.yml --skip-snapshot-tests && \
         ./makos/scripts/audit-redlines.sh && \
         python3 makos/scripts/gen_public_api.py check . && \
-        cargo test -p makos-pool -p makos-step -p makos-contract -p makos-verify && \
+        cargo test -p makos-pool -p makos-step -p makos-weights -p makos-opt -p makos-contract -p makos-verify && \
         cargo test -p makos-cuda --lib -- --skip ::gpu_tests:: && \
         cargo test -p makos-runtime --lib && \
         cargo test -p makos-cli --lib && \
@@ -35,12 +35,14 @@ serve:
     '
 
 # Explicit single-GPU makos integration gate (fails explicitly if GPU or nvcc is unavailable).
+# Run integration suites with `--test-threads=1` because process-global Blackwell CUPTI HES
+# tracing (`cuptiActivityEnableHWTrace`) can deadlock concurrent CUDA Graph captures across threads.
 gpu gpus="0":
     script/dev gpu {{gpus}} bash -euo pipefail -c '\
         cargo test -p makos-cuda --lib ::gpu_tests:: -- --nocapture && \
-        cargo test -p makos-cuda --test gpu_runtime -- --nocapture && \
-        cargo test -p makos-runtime --test gpu_cache_ops -- --nocapture && \
-        cargo test -p makos-model-package-template --test gpu_toy -- --nocapture \
+        cargo test -p makos-cuda --test gpu_runtime -- --test-threads=1 --nocapture && \
+        cargo test -p makos-runtime --test gpu_cache_ops -- --test-threads=1 --nocapture && \
+        cargo test -p makos-model-package-template --test gpu_toy -- --test-threads=1 --nocapture \
     '
 
 # VeriCache formal fast gate (runs in makos-verify): Z3 verify + --no-cheating + AST/TCB audit + verusfmt check.

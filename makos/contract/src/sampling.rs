@@ -247,12 +247,13 @@ pub fn sample_from_logits_with_params(
     }
     candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    let mut weights: Vec<(u32, f64)> = Vec::with_capacity(candidates.len());
+    // Convert scaled logits to unnormalized softmax weights in place to avoid allocating a
+    // second `vocab_size`-length vector on every sampled token.
     let mut total_w = 0.0f64;
-    for (id, scaled) in candidates {
-        let w = (scaled - max_val).exp();
+    for (_, val) in &mut candidates {
+        let w = (*val - max_val).exp();
+        *val = w;
         total_w += w;
-        weights.push((id, w));
     }
 
     // Apply nucleus top-p cutoff while always retaining at least the top-1 token.
@@ -260,28 +261,28 @@ pub fn sample_from_logits_with_params(
     if params.top_p < 1.0 && total_w > 0.0 {
         let threshold = f64::from(params.top_p) * total_w;
         let mut cum = 0.0f64;
-        let mut keep = weights.len();
-        for (idx, &(_, w)) in weights.iter().enumerate() {
+        let mut keep = candidates.len();
+        for (idx, &(_, w)) in candidates.iter().enumerate() {
             cum += w;
             if cum >= threshold {
                 keep = idx + 1;
                 break;
             }
         }
-        weights.truncate(keep.max(1));
-        filtered_total = weights.iter().map(|&(_, w)| w).sum();
+        candidates.truncate(keep.max(1));
+        filtered_total = candidates.iter().map(|&(_, w)| w).sum();
     }
 
     let u = splitmix64_unit_f64(params.seed ^ step_nonce.wrapping_mul(0x9e37_79b9_7f4a_7c15));
     let target = u * filtered_total;
     let mut acc = 0.0f64;
-    for &(id, w) in &weights {
+    for &(id, w) in &candidates {
         acc += w;
         if acc >= target {
             return Ok(id);
         }
     }
-    Ok(weights.last().map(|&(id, _)| id).unwrap_or(0))
+    Ok(candidates.last().map(|&(id, _)| id).unwrap_or(0))
 }
 
 fn splitmix64_unit_f64(mut x: u64) -> f64 {

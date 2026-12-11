@@ -8,6 +8,8 @@
         clippy::panic,
         clippy::todo,
         clippy::unimplemented,
+        clippy::unreachable,
+        clippy::fn_params_excessive_bools,
         clippy::dbg_macro,
         clippy::print_stdout,
     )
@@ -16,7 +18,7 @@
 //! Pure-CPU byte-level state pool backed directly by [`vericache::VeriCache`], deterministic
 //! radix prefix index, and domain-separated key derivation.
 //!
-//! This crate manages opaque persistent inference state (`Paged`, `PerSeq`, and `Fixed`
+//! This crate manages opaque persistent dynamic inference state (`Paged` and `PerSeq`
 //! byte specifications) strictly on the host without touching CUDA or wall-clock time.
 
 pub mod keys;

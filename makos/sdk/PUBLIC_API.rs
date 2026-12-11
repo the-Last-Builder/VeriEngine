@@ -5,92 +5,83 @@
 // listing every public module, struct field, enum variant, trait, constant, and function
 // exposed to standalone model packages, with all implementation bodies stripped.
 
-/// Declarative single-step GPU command buffer IR, builders, op manifests, profiles, and static
-/// verification.
-pub mod ir {
-    /// Raw `[baselines.<tier>]` entry requiring both a path and a pinned lowercase 64-hex SHA-256.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct BaselineSpec {
-        pub path: String,
-        pub sha256: String,
+/// Minimal orthogonal single-step GPU command buffer IR, typed-ID builders, static verification,
+/// dependency scheduling, and workspace arena planning.
+pub mod step {
+    /// Typed handle referencing a [`BufferDecl`] in [`StepGraph::buffers`].
+    // traits: Clone, Copy, Debug, Display, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize, Send, Sync
+    pub struct BufId(pub u32);
+    impl BufId {
+        /// Returns the dense zero-based index backing this handle.
+        pub const fn index(self) -> usize;
     }
 
-    /// Batch role metadata attached to a `Step` program for model-agnostic driver projection.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct BatchRole {
-        pub tokens_var: String,
-        pub seqs_var: Option<String>,
-    }
-    impl BatchRole {
-        /// Declares a batch role tracked solely by a token-count variable.
-        pub fn tokens(tokens_var: impl Into<String>) -> Self;
-        /// Declares a batch role tracked by both token-count and sequence-count variables.
-        pub fn tokens_and_seqs(tokens_var: impl Into<String>, seqs_var: impl Into<String>) -> Self;
-    }
-
-    /// Strongly typed buffer declaration.
+    /// Strongly typed buffer declaration with explicit element shape.
     // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct BufferDecl {
+        pub name: String,
         pub kind: BufferKind,
         pub dtype: DType,
-        pub size_bytes: ScalarExpr,
+        pub shape: Vec<DimExpr>,
         pub export: bool,
     }
+    impl BufferDecl {
+        /// Returns the total element count expression (`product(shape)`).
+        pub fn element_count_expr(&self) -> DimExpr;
+        /// Evaluates the exact static maximum byte size of this buffer.
+        pub fn max_bytes(&self, vars: &[VarDecl]) -> Result<u64, DimExprError>;
+        /// Evaluates the runtime byte size of this buffer for concrete variable values.
+        pub fn eval_bytes(&self, var_vals: &[u64]) -> Result<u64, DimExprError>;
+    }
 
-    /// Fluent call-site argument and lane/dependency builder.
+    /// Fluent builder for one [`CallDecl`].
     // traits: Clone, Debug, Send, Sync
     pub struct CallBuilder { /* opaque */ }
     impl CallBuilder {
-        /// Creates a [`CallBuilder`] targeting `op` on lane `0` with no explicit `after` edges.
-        pub fn new(op: impl Into<String>) -> Self;
-        /// Binds formal parameter `param` to `buffer` at byte offset `0`.
-        pub fn buf(&mut self, param: impl Into<String>, buffer: impl Into<String>) -> &mut Self;
-        /// Binds formal parameter `param` to `buffer` at `byte_offset`.
-        pub fn buf_at(&mut self, param: impl Into<String>, buffer: impl Into<String>, byte_offset: ScalarExpr) -> &mut Self;
-        /// Binds multiple `(param, buffer)` pairs at byte offset `0`.
-        pub fn bufs<P, B, I>(&mut self, pairs: I) -> &mut Self where P: Into<String>, B: Into<String>, I: IntoIterator<Item = (P, B)>;
-        /// Binds formal parameter `param` to persistent `state` at byte offset `0`.
-        pub fn state(&mut self, param: impl Into<String>, state: impl Into<String>) -> &mut Self;
-        /// Binds formal parameter `param` to persistent `state` at `byte_offset`.
-        pub fn state_at(&mut self, param: impl Into<String>, state: impl Into<String>, byte_offset: ScalarExpr) -> &mut Self;
-        /// Binds scalar formal parameter `param` to `expr`.
-        pub fn scalar(&mut self, param: impl Into<String>, expr: ScalarExpr) -> &mut Self;
-        /// Binds scalar formal parameter `param` to constant `value`.
-        pub fn scalar_const(&mut self, param: impl Into<String>, value: u64) -> &mut Self;
-        /// Binds scalar formal parameter `param` to raw IEEE-754 bit pattern of `value`.
-        pub fn scalar_f32(&mut self, param: impl Into<String>, value: f32) -> &mut Self;
-        /// Sets the concurrency lane for this call.
+        /// Appends a zero-offset buffer argument.
+        pub fn buf(&mut self, buf: BufId) -> &mut Self;
+        /// Appends a byte-offset buffer argument.
+        pub fn buf_at(&mut self, buf: BufId, byte_offset: impl Into<DimExpr>) -> &mut Self;
+        /// Appends a zero-offset persistent state pool argument.
+        pub fn state(&mut self, state: StateId) -> &mut Self;
+        /// Appends a byte-offset persistent state pool argument.
+        pub fn state_at(&mut self, state: StateId, byte_offset: impl Into<DimExpr>) -> &mut Self;
+        /// Appends a `Dim` argument.
+        pub fn dim(&mut self, expr: impl Into<DimExpr>) -> &mut Self;
+        /// Appends a typed scalar constant argument.
+        pub fn scalar_const(&mut self, val: ScalarConst) -> &mut Self;
+        /// Appends an `f32` constant argument.
+        pub fn const_f32(&mut self, val: f32) -> &mut Self;
+        /// Sets the concurrency lane for this call (default `0`).
         pub fn lane(&mut self, lane: u32) -> &mut Self;
-        /// Adds explicit dependency edges pointing to earlier call indices.
-        pub fn after(&mut self, deps: impl IntoIterator<Item = usize>) -> &mut Self;
-        /// Consumes the builder and returns the constructed [`CallDecl`].
-        pub fn build(self) -> CallDecl;
+        /// Adds explicit cross-lane happens-before dependencies on earlier [`CallId`]s.
+        pub fn after(&mut self, deps: impl IntoIterator<Item = CallId>) -> &mut Self;
     }
 
-    /// Single op invocation within a program, with optional concurrency `lane` and `after` edges.
+    /// Single op invocation within a program, with stable [`CallId`], concurrency `lane`, and `after` edges.
     // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct CallDecl {
-        pub op: String,
-        pub args: BTreeMap<String, CallArg>,
+        pub id: CallId,
+        pub op: OpId,
+        pub args: Vec<CallArg>,
         pub lane: u32,
-        pub after: Vec<usize>,
+        pub after: Vec<CallId>,
     }
 
-    /// Code-free replacement fragment delivered by kernel authors or mining pipelines.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct Candidate {
-        pub target: CandidateTarget,
-        pub provenance: CandidateProvenance,
-        pub modules: BTreeMap<String, ModuleDecl>,
-        pub implementation: OpImpl,
+    /// Stable typed handle identifying a [`CallDecl`] within a [`ProgramDecl`].
+    // traits: Clone, Copy, Debug, Display, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize, Send, Sync
+    pub struct CallId(pub u32);
+    impl CallId {
+        /// Returns the dense zero-based index backing this handle.
+        pub const fn index(self) -> usize;
     }
 
-    /// Reproducibility metadata attached to a [`Candidate`] replacement fragment.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct CandidateProvenance {
-        pub kind: ProvenanceKind,
-        pub target_sm: String,
-        pub repro_cmd: String,
+    /// Unique key identifying one call-scoped op-local temporary in the shared workspace arena.
+    // traits: Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Send, Sync
+    pub struct CallLocalKey {
+        pub program: ProgramId,
+        pub call: CallId,
+        pub local: LocalIdx,
     }
 
     /// Structured diagnostic naming the offending object along with expected vs actual values.
@@ -107,166 +98,134 @@ pub mod ir {
         pub fn new(category: ErrorCategory, subject: impl Into<String>, expected: impl Into<String>, actual: impl Into<String>, message: impl Into<String>) -> Self;
         /// Creates a `Verify`-category diagnostic.
         pub fn verify(subject: impl Into<String>, expected: impl Into<String>, actual: impl Into<String>, message: impl Into<String>) -> Self;
-        /// Creates a `KernelArtifact`-category diagnostic (missing binary, digest mismatch, ABI mismatch, forbidden SASS).
+        /// Creates a `KernelArtifact`-category diagnostic.
         pub fn kernel_artifact(subject: impl Into<String>, expected: impl Into<String>, actual: impl Into<String>, message: impl Into<String>) -> Self;
         /// Creates a `WeightArtifact`-category diagnostic.
         pub fn weight_artifact(subject: impl Into<String>, expected: impl Into<String>, actual: impl Into<String>, message: impl Into<String>) -> Self;
         /// Creates a `CallerApi`-category diagnostic.
         pub fn caller_api(subject: impl Into<String>, expected: impl Into<String>, actual: impl Into<String>, message: impl Into<String>) -> Self;
-        /// Creates a `CudaDriver`-category diagnostic (driver, runtime library, or device failure).
+        /// Creates a `CudaDriver`-category diagnostic.
         pub fn cuda_driver(subject: impl Into<String>, expected: impl Into<String>, actual: impl Into<String>, message: impl Into<String>) -> Self;
     }
 
-    /// Specification for fusing contiguous occurrences of `op_sequence` inside `program` into
-    /// `fused_op` via [`RecipeTransform::FusePattern`].
+    /// SPMD rank-group topology declaration shared across all ranks.
     // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct FusePatternSpec {
-        pub program: String,
-        pub op_sequence: Vec<String>,
-        pub fused_op: String,
-        pub params: Vec<OpParam>,
-        pub arg_bindings: BTreeMap<String, PatternArgBinding>,
-        pub provenance: CandidateProvenance,
-        pub modules: BTreeMap<String, ModuleDecl>,
-        pub implementation: OpImpl,
-        pub all_occurrences: bool,
+    pub struct GroupDecl {
+        pub name: String,
+        pub size: u32,
     }
 
-    /// Single GPU launch inside an `OpImpl`.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct LaunchDecl {
-        pub target: LaunchTarget,
-        pub grid: [ScalarExpr; 3],
-        pub block: [u32; 3],
-        pub shared_mem: ScalarExpr,
-        pub cluster: Option<[u32; 3]>,
-        pub pdl: bool,
-        pub when: Option<WhenRange>,
-        pub args: Vec<LaunchArg>,
+    /// Typed handle referencing a [`GroupDecl`] in [`StepGraph::groups`].
+    // traits: Clone, Copy, Debug, Display, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize, Send, Sync
+    pub struct GroupId(pub u32);
+    impl GroupId {
+        /// Returns the dense zero-based index backing this handle.
+        pub const fn index(self) -> usize;
     }
 
-    /// Raw single launch specification inside an [`OpManifestEntry`].
-    // traits: Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    /// One conditional or unconditional GPU action inside an [`OpDecl`].
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct LaunchSpec {
-        pub module: Option<String>,
-        pub entry: Option<String>,
-        pub extern_op: Option<ExternSpec>,
-        pub grid: Option<[ExprSpec; 3]>,
-        pub block: Option<[U64Spec; 3]>,
-        pub shared_mem: Option<ExprSpec>,
-        pub cluster: Option<[U64Spec; 3]>,
-        pub pdl: bool,
-        pub when: Option<WhenSpec>,
-        pub args: Vec<LaunchArgSpec>,
+        pub when: Option<WhenRange>,
+        pub action: LaunchAction,
+    }
+    impl LaunchSpec {
+        /// Attaches an inclusive `when` range on op `Dim` parameter `param`.
+        pub fn with_when(&mut self, param: ParamIdx, min: u64, max: u64) -> &mut Self;
+        /// Configures dynamic shared memory bytes on a `Kernel` action.
+        pub fn with_shared_mem(&mut self, bytes: impl Into<DimExpr>) -> &mut Self;
+        /// Configures thread-block cluster dimensions on a `Kernel` action.
+        pub fn with_cluster(&mut self, dims: [u32; 3]) -> &mut Self;
+        /// Enables or disables Programmatic Dependent Launch (`pdl`) on a `Kernel` action.
+        pub fn with_pdl(&mut self, enable: bool) -> &mut Self;
+        /// Configures transpose / accumulate flags on a `Gemm` action.
+        pub fn with_gemm_flags(&mut self, trans_a_flag: bool, trans_b_flag: bool, accumulate_flag: bool) -> &mut Self;
     }
 
-    /// Flat caller-supplied configuration constants resolved during [`OpManifest`] materialization.
-    // traits: Clone, Debug, Default, Eq, PartialEq, Send, Sync
-    pub struct ManifestBindings { /* opaque */ }
-    impl ManifestBindings {
-        /// Creates an empty binding map.
-        pub fn new() -> Self;
-        /// Binds an unsigned 64-bit integer constant under `name`.
-        pub fn u64(self, name: impl Into<String>, value: u64) -> Self;
-        /// Binds an unsigned 32-bit integer constant under `name`.
-        pub fn u32(self, name: impl Into<String>, value: u32) -> Self;
-        /// Binds an IEEE-754 `f32` constant (stored as exact raw bit pattern) under `name`.
-        pub fn f32(self, name: impl Into<String>, value: f32) -> Self;
-        /// Looks up a bound `u64` constant by name.
-        pub fn get_u64(&self, name: &str) -> Option<u64>;
-        /// Looks up raw IEEE-754 `f32` bits by name.
-        pub fn get_f32_bits(&self, name: &str) -> Option<u32>;
+    /// Typed index referencing a [`LocalTempDecl`] inside an [`OpDecl`].
+    // traits: Clone, Copy, Debug, Display, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize, Send, Sync
+    pub struct LocalIdx(pub u16);
+    impl LocalIdx {
+        /// Returns the dense zero-based index backing this handle.
+        pub const fn index(self) -> usize;
     }
 
-    /// Concrete [`ModuleDecl`]s and [`OpDecl`]s produced by materializing an [`OpManifest`].
-    // traits: Clone, Debug, Default, Eq, PartialEq, Send, Sync
-    pub struct MaterializedManifest {
-        pub modules: BTreeMap<String, ModuleDecl>,
-        pub ops: BTreeMap<String, OpDecl>,
+    /// Op-local temporary buffer declaration unified into the shared workspace arena during planning.
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct LocalTempDecl {
+        pub name: String,
+        pub dtype: DType,
+        pub shape: Vec<DimExpr>,
     }
 
     /// Content-addressed GPU kernel binary artifact declaration.
     // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct ModuleDecl {
+        pub name: String,
         pub sha256: String,
         pub source: String,
         pub kind: ModuleKind,
         pub target_sm: String,
     }
 
-    /// Raw `[modules.<name>]` artifact entry inside an [`OpManifest`].
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct ModuleManifestEntry {
-        pub source: String,
-        pub sha256: String,
-        pub kind: Option<String>,
-        pub target_sm: String,
+    /// Typed handle referencing a [`ModuleDecl`] in [`StepGraph::modules`].
+    // traits: Clone, Copy, Debug, Display, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize, Send, Sync
+    pub struct ModuleId(pub u32);
+    impl ModuleId {
+        /// Returns the dense zero-based index backing this handle.
+        pub const fn index(self) -> usize;
     }
 
-    /// Structured `param` or `scratch` launch argument with optional `byte_offset`.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct OffsetResourceArgSpec {
-        pub name: String,
-        pub byte_offset: Option<ExprSpec>,
+    /// Fluent builder for constructing a self-contained [`OpDecl`].
+    // traits: Clone, Debug, Send, Sync
+    pub struct OpBuilder { /* opaque */ }
+    impl OpBuilder {
+        /// Adds a typed `Buffer` formal parameter and returns its [`ParamIdx`].
+        pub fn buf(&mut self, name: impl Into<String>, dtype: DType, access: Access) -> ParamIdx;
+        /// Adds a `State` formal parameter and returns its [`ParamIdx`].
+        pub fn state(&mut self, name: impl Into<String>, access: Access) -> ParamIdx;
+        /// Adds an unsigned `Dim` formal parameter and returns its [`ParamIdx`].
+        pub fn dim(&mut self, name: impl Into<String>) -> ParamIdx;
+        /// Adds a per-call typed scalar `Const` parameter and returns its [`ParamIdx`].
+        pub fn scalar_const(&mut self, name: impl Into<String>, dtype: DType) -> ParamIdx;
+        /// Declares an op-local temporary buffer unified into the shared workspace arena.
+        pub fn local(&mut self, name: impl Into<String>, dtype: DType, shape: impl IntoIterator<Item = impl Into<DimExpr>>) -> LocalIdx;
+        /// Appends a bare CUDA kernel launch.
+        pub fn kernel(&mut self, module: ModuleId, entry: impl Into<String>, grid: [DimExpr; 3], block: [u32; 3], args: Vec<KernelArg>) -> &mut LaunchSpec;
+        /// Appends a 1D-grid/1D-block bare CUDA kernel launch (`grid = [gx, 1, 1]`, `block = [bx, 1, 1]`).
+        pub fn kernel_1d(&mut self, module: ModuleId, entry: impl Into<String>, grid_x: impl Into<DimExpr>, block_x: u32, args: Vec<KernelArg>) -> &mut LaunchSpec;
+        /// Appends a structured cuBLASLt GEMM action (`D = op(A) @ op(B)`).
+        pub fn gemm(&mut self, a: ResourceSlice, b: ResourceSlice, d: ResourceSlice, m: impl Into<DimExpr>, n: impl Into<DimExpr>, k: impl Into<DimExpr>) -> &mut LaunchSpec;
+        /// Appends a structured cross-GPU collective action (`lane 0` enforced by verifier).
+        pub fn collective(&mut self, op: CollectiveOp, group: GroupId, src: ResourceSlice, dst: ResourceSlice, count: impl Into<DimExpr>) -> &mut LaunchSpec;
+        /// Appends a pre-built [`LaunchSpec`].
+        pub fn launch(&mut self, spec: LaunchSpec);
     }
 
-    /// Op declaration separating formal interface from replaceable implementation.
+    /// Self-contained reusable op separating formal interface (`params`) from replaceable
+    /// implementation (`locals` + `launches`).
     // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct OpDecl {
+        pub name: String,
         pub params: Vec<OpParam>,
-        pub implementation: OpImpl,
-    }
-
-    /// Concrete implementation body of an op (replaceable without modifying call sites).
-    // traits: Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct OpImpl {
-        pub scratch: BTreeMap<String, ScratchDecl>,
-        pub launches: Vec<LaunchDecl>,
-    }
-
-    /// Declarative manifest describing optional `[modules]` and `[ops]` entries in TOML or JSON.
-    // traits: Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct OpManifest {
-        pub modules: BTreeMap<String, ModuleManifestEntry>,
-        pub ops: BTreeMap<String, OpManifestEntry>,
-    }
-    impl OpManifest {
-        /// Materializes every module and op in this manifest, collecting all diagnostics in one pass.
-        pub fn materialize(&self, bindings: &ManifestBindings) -> Result<MaterializedManifest, VerifyErrors>;
-        /// Materializes a single named op (useful for selective loading or `Candidate` assembly).
-        pub fn materialize_op(&self, name: &str, bindings: &ManifestBindings) -> Result<OpDecl, VerifyErrors>;
-    }
-
-    /// Raw `[ops.<name>]` entry inside an [`OpManifest`].
-    // traits: Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct OpManifestEntry {
-        pub params: Vec<OpParamSpec>,
-        pub scratch: BTreeMap<String, ScratchSpec>,
+        pub locals: Vec<LocalTempDecl>,
         pub launches: Vec<LaunchSpec>,
     }
 
-    /// Formal parameter in an `OpDecl` interface.
+    /// Typed handle referencing an [`OpDecl`] in [`StepGraph::ops`].
+    // traits: Clone, Copy, Debug, Display, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize, Send, Sync
+    pub struct OpId(pub u32);
+    impl OpId {
+        /// Returns the dense zero-based index backing this handle.
+        pub const fn index(self) -> usize;
+    }
+
+    /// Formal parameter in an [`OpDecl`] interface.
     // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct OpParam {
         pub name: String,
         pub kind: ParamKind,
-        pub access: ParamAccess,
-    }
-
-    /// Raw formal parameter declaration inside an [`OpManifestEntry`].
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct OpParamSpec {
-        pub name: String,
-        pub kind: String,
-        pub dtype: Option<String>,
-        pub access: Option<String>,
-    }
-
-    /// Structured byte-packed C-ABI parameter struct specification.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct PackArgSpec {
-        pub total_bytes: U64Spec,
-        pub fields: Vec<PackFieldSpec>,
+        pub access: Access,
     }
 
     /// Field packed at a fixed byte offset inside a C-ABI kernel parameter struct.
@@ -274,15 +233,7 @@ pub mod ir {
     pub struct PackField {
         pub byte_offset: u32,
         pub width_bytes: u32,
-        pub value: Box<LaunchArg>,
-    }
-
-    /// Structured byte-packed C-ABI parameter field specification.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct PackFieldSpec {
-        pub byte_offset: U64Spec,
-        pub width_bytes: U64Spec,
-        pub value: Box<LaunchArgSpec>,
+        pub value: Box<KernelArg>,
     }
 
     /// Declarative byte-packed parameter struct for direct bare-kernel ABI binding.
@@ -292,228 +243,185 @@ pub mod ir {
         pub fields: Vec<PackField>,
     }
 
-    /// Raw `[gates]` verification policy overrides declared in a profile manifest.
-    // traits: Clone, Debug, Default, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct ProfileGates {
-        pub batch_invariant: Option<bool>,
-        pub kl_budget: Option<f64>,
+    /// Typed index referencing an [`OpParam`] inside an [`OpDecl`].
+    // traits: Clone, Copy, Debug, Display, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize, Send, Sync
+    pub struct ParamIdx(pub u16);
+    impl ParamIdx {
+        /// Returns the dense zero-based index backing this handle.
+        pub const fn index(self) -> usize;
     }
 
-    /// Raw `[profile]` header table parsed from a `profiles/*.toml` manifest.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct ProfileHeader {
-        pub name: String,
-        pub kind: ProfileKind,
-        pub package: Option<String>,
-        pub inherits: Option<String>,
-        pub target_sm: Option<String>,
-        pub graph: Option<String>,
-        pub graph_digest: Option<String>,
-    }
-
-    /// Complete deserialized TOML profile manifest before inheritance resolution.
-    // traits: Clone, Debug, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct ProfileManifest {
-        pub profile: ProfileHeader,
-        pub baselines: BTreeMap<BaselineTier, BaselineSpec>,
-        pub gates: ProfileGates,
-        pub metadata: BTreeMap<String, String>,
-    }
-
-    /// Accumulates calls within a program and returns each call's index for bug-free `after` edges.
-    // traits: Clone, Debug, Default, Send, Sync
+    /// Fluent builder for constructing a [`ProgramDecl`]'s call DAG.
+    // traits: Clone, Debug, Send, Sync
     pub struct ProgramBuilder { /* opaque */ }
     impl ProgramBuilder {
-        /// Creates an empty [`ProgramBuilder`].
-        pub fn new() -> Self;
-        /// Appends one op invocation configured via [`CallBuilder`] and returns its call index.
-        pub fn call(&mut self, op: impl Into<String>, f: impl FnOnce(&mut CallBuilder) -> &mut CallBuilder) -> usize;
-        /// Appends a pre-constructed [`CallDecl`] and returns its call index.
-        pub fn push(&mut self, call: CallDecl) -> usize;
-        /// Number of calls recorded so far.
+        /// Returns the number of calls appended so far.
         pub fn len(&self) -> usize;
-        /// Returns `true` if no calls have been added yet.
+        /// Returns `true` when no calls have been appended yet.
         pub fn is_empty(&self) -> bool;
-        /// Consumes the builder and returns the accumulated call list.
-        pub fn into_calls(self) -> Vec<CallDecl>;
+        /// Appends one op invocation configured via [`CallBuilder`] and returns its stable [`CallId`].
+        pub fn call(&mut self, op: OpId, build: impl FnOnce(&mut CallBuilder)) -> CallId;
     }
 
-    /// Ordered sequence of op calls with explicit concurrency lanes and dependencies.
+    /// Ordered sequence of op calls with explicit concurrency lanes and typed `CallId` dependencies.
     // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct ProgramDecl {
+        pub name: String,
         pub kind: ProgramKind,
         pub calls: Vec<CallDecl>,
     }
 
-    /// Per-rank group assignment for SPMD weight sharding (`WeightShard` and `WeightBind::ByGroup`).
-    // traits: Clone, Debug, Default, Eq, PartialEq, Send, Sync
-    pub struct RankAssignment { /* opaque */ }
-    impl RankAssignment {
-        /// Creates an empty single-device assignment (every group defaults to rank 0 of 1).
-        pub fn single_gpu() -> Self;
-        /// Assigns `(rank, world_size)` for topology `group`.
-        pub fn with_group(self, group: impl Into<String>, rank: u32, world_size: u32) -> Result<Self, Diagnostic>;
-        /// Resolves `(rank, world_size)` for `group`.
-        pub fn resolve(&self, group: &str) -> Result<(u32, u32), Diagnostic>;
-        /// Validates this rank assignment against a `StepGraph`'s declared [`TopologyDecl`] and
-        /// materializes an explicit per-group assignment map:
-        /// - Topology groups of size `1` default to `(rank = 0, world_size = 1)` when omitted;
-        /// - Topology groups of size `> 1` MUST be explicitly assigned with matching `world_size`.
-        pub fn for_topology(&self, topology: &TopologyDecl) -> Result<Self, Diagnostic>;
+    /// Typed handle referencing a [`ProgramDecl`] in [`StepGraph::programs`].
+    // traits: Clone, Copy, Debug, Display, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize, Send, Sync
+    pub struct ProgramId(pub u32);
+    impl ProgramId {
+        /// Returns the dense zero-based index backing this handle.
+        pub const fn index(self) -> usize;
     }
 
-    /// Frozen baseline Parquet reference resolved relative to its declaring `reference` profile.
-    // traits: Clone, Debug, Eq, PartialEq, Send, Sync
-    pub struct ResolvedBaseline {
-        pub path: PathBuf,
-        pub sha256: String,
-        pub declared_in: PathBuf,
+    /// Byte-offset slice into an [`OpResource`].
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct ResourceSlice {
+        pub resource: OpResource,
+        pub byte_offset: DimExpr,
+    }
+    impl ResourceSlice {
+        /// Zero-offset slice referencing formal parameter `idx`.
+        pub const fn param(idx: ParamIdx) -> Self;
+        /// Zero-offset slice referencing op-local temporary `idx`.
+        pub const fn local(idx: LocalIdx) -> Self;
+        /// Attaches a byte offset expression to this resource slice.
+        pub fn at_byte_offset(self, byte_offset: impl Into<DimExpr>) -> Self;
     }
 
-    /// Fully resolved, statically verified profile ready for pure-CPU or GPU CLI consumption.
+    /// Complete happens-before analysis for a single [`crate::ir::ProgramDecl`]'s call list.
     // traits: Clone, Debug, Send, Sync
-    pub struct ResolvedProfile {
-        pub name: String,
-        pub kind: ProfileKind,
-        pub package: String,
-        pub target_sm: String,
-        pub source_path: PathBuf,
-        pub inheritance_chain: Vec<PathBuf>,
-        pub graph_source: ResolvedGraphSource,
-        pub verified_graph: VerifiedStepGraph,
-        pub graph_digest: String,
-        pub baselines: BTreeMap<BaselineTier, ResolvedBaseline>,
-        pub batch_invariant: bool,
-        pub kl_budget: Option<f64>,
-        pub metadata: BTreeMap<String, String>,
-    }
-    impl ResolvedProfile {
-        /// Verifies that every module declared in `verified` is binary-compatible with this profile's
-        /// `target_sm`, collecting all incompatibilities in a single pass.
-        pub fn check_graph_target_sm(&self, verified: &VerifiedStepGraph) -> Result<(), VerifyErrors>;
-        /// Splices `candidate` onto this profile's verified graph, re-runs full static verification,
-        /// and verifies that all resulting modules remain compatible with this profile's `target_sm`.
-        pub fn splice_candidate(&self, candidate: &Candidate) -> Result<VerifiedStepGraph, VerifyErrors>;
+    pub struct ScheduleAnalysis { /* opaque */ }
+    impl ScheduleAnalysis {
+        /// Builds a [`ScheduleAnalysis`] for `calls`, collecting any duplicate `CallId` or invalid /
+        /// non-topological `after` edge diagnostics into `errors`.
+        pub fn build(prog_subject: &str, calls: &[CallDecl], errors: &mut Vec<Diagnostic>) -> Self;
+        /// Builds a [`ScheduleAnalysis`] for an already-verified call slice (ignoring diagnostics).
+        pub fn from_verified(calls: &[CallDecl]) -> Self;
+        /// Resolves a [`CallId`] to its 0-based position in the program.
+        pub fn index_of(&self, id: CallId) -> Option<usize>;
+        /// Returns `true` when call at `earlier_idx` transitively happens-before call at `later_idx`.
+        pub fn happens_before(&self, earlier_idx: usize, later_idx: usize) -> bool;
+        /// Returns `true` when every index in `earlier` strictly happens-before every index in `later`.
+        pub fn all_happens_before(&self, earlier: &[usize], later: &[usize]) -> bool;
     }
 
-    /// Structured typed scalar launch argument.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct ScalarArgSpec {
-        pub dtype: String,
-        pub expr: ExprSpec,
-    }
-
-    /// Op-private temporary scratch buffer shared across launches inside one op invocation.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct ScratchDecl {
-        pub dtype: DType,
-        pub size_bytes: ScalarExpr,
-    }
-
-    /// Raw op-private scratch buffer declaration inside an [`OpManifestEntry`].
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct ScratchSpec {
-        pub dtype: String,
-        pub size_bytes: ExprSpec,
-    }
-
-    /// Persistent fixed-address state pool declaration referenced by kernels.
+    /// Persistent fixed-address dynamic state pool declaration referenced by kernels.
     // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct StateDecl {
+        pub name: String,
         pub kind: StateKind,
         pub export: bool,
         pub shard: Option<StateShardDecl>,
     }
 
-    /// Ergonomic builder for assembling [`StepGraph`] objects programmatically.
+    /// Typed handle referencing a [`StateDecl`] in [`StepGraph::states`].
+    // traits: Clone, Copy, Debug, Display, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize, Send, Sync
+    pub struct StateId(pub u32);
+    impl StateId {
+        /// Returns the dense zero-based index backing this handle.
+        pub const fn index(self) -> usize;
+    }
+
+    /// Ergonomic typed-ID builder for assembling [`StepGraph`] objects programmatically.
     // traits: Clone, Debug, Default, Send, Sync
     pub struct StepBuilder { /* opaque */ }
     impl StepBuilder {
         /// Creates an empty [`StepBuilder`].
         pub fn new() -> Self;
-        /// Declares a dynamic runtime scalar variable with upper bound `max`.
-        pub fn var(self, name: impl Into<String>, max: u64) -> Self;
-        /// Declares an SPMD rank topology group.
-        pub fn topology_group(self, name: impl Into<String>, size: u32) -> Self;
-        /// Declares a typed GPU/host buffer.
-        pub fn buffer(self, name: impl Into<String>, decl: BufferDecl) -> Self;
-        /// Inserts multiple typed GPU/host buffers from an iterator.
-        pub fn buffers<K, I>(self, iter: I) -> Self where K: Into<String>, I: IntoIterator<Item = (K, BufferDecl)>;
-        /// Declares an opaque persistent state pool reference.
-        pub fn state(self, name: impl Into<String>, decl: StateDecl) -> Self;
-        /// Inserts multiple opaque persistent state pool references from an iterator.
-        pub fn states<K, I>(self, iter: I) -> Self where K: Into<String>, I: IntoIterator<Item = (K, StateDecl)>;
-        /// Declares a content-addressed `.cubin` or `.nv_fatbin` module artifact.
-        pub fn module(self, name: impl Into<String>, decl: ModuleDecl) -> Self;
-        /// Inserts multiple module artifacts from an iterator.
-        pub fn modules<K, I>(self, iter: I) -> Self where K: Into<String>, I: IntoIterator<Item = (K, ModuleDecl)>;
-        /// Declares an op interface and implementation.
-        pub fn op(self, name: impl Into<String>, decl: OpDecl) -> Self;
-        /// Inserts multiple op declarations from an iterator.
-        pub fn ops<K, I>(self, iter: I) -> Self where K: Into<String>, I: IntoIterator<Item = (K, OpDecl)>;
-        /// Inserts all modules and ops from a [`MaterializedManifest`].
-        pub fn load_manifest(self, manifest: MaterializedManifest) -> Self;
-        /// Declares a non-exported role-annotated `Input` buffer.
-        pub fn input_buf(self, name: impl Into<String>, fill: InputRole, dtype: DType, size_bytes: ScalarExpr) -> Self;
-        /// Declares a non-exported role-annotated `Output` buffer.
-        pub fn output_buf(self, name: impl Into<String>, role: OutputRole, dtype: DType, size_bytes: ScalarExpr) -> Self;
-        /// Declares a non-exported step-local `Workspace` buffer.
-        pub fn workspace(self, name: impl Into<String>, dtype: DType, size_bytes: ScalarExpr) -> Self;
-        /// Declares a non-exported resident `Weight` buffer bound directly from checkpoint tensors.
-        pub fn weight_bound(self, name: impl Into<String>, dtype: DType, size_bytes: u64, bind: WeightBind) -> Self;
-        /// Declares a non-exported resident `Weight` buffer initialized at load time by `Derive`/`Once`.
-        pub fn weight_derived(self, name: impl Into<String>, dtype: DType, size_bytes: u64) -> Self;
-        /// Declares a non-exported load-time temporary `Source` buffer consumed by `Derive`.
-        pub fn source_buf(self, name: impl Into<String>, dtype: DType, size_bytes: u64, bind: WeightBind) -> Self;
-        /// Declares a `Step`, `Derive`, or `Once` program.
-        pub fn program(self, name: impl Into<String>, decl: ProgramDecl) -> Self;
-        /// Declares a `ProgramKind::Derive` program built via [`ProgramBuilder`].
-        pub fn derive_program(self, name: impl Into<String>, f: impl FnOnce(&mut ProgramBuilder)) -> Self;
-        /// Declares a `ProgramKind::Once` program built via [`ProgramBuilder`].
-        pub fn once_program(self, name: impl Into<String>, f: impl FnOnce(&mut ProgramBuilder)) -> Self;
-        /// Declares a `ProgramKind::Step` program built via [`ProgramBuilder`].
-        pub fn step_program(self, name: impl Into<String>, graph_capture: bool, batch_role: Option<BatchRole>, f: impl FnOnce(&mut ProgramBuilder)) -> Self;
-        /// Consumes the builder and returns the unverified [`StepGraph`].
+        /// Declares a dynamic runtime scalar dimension with upper bound `max` and returns its [`VarId`].
+        pub fn var(&mut self, name: impl Into<String>, max: u64) -> VarId;
+        /// Declares an SPMD topology rank group and returns its [`GroupId`].
+        pub fn group(&mut self, name: impl Into<String>, size: u32) -> GroupId;
+        /// Declares a typed GPU/host buffer and returns its [`BufId`].
+        pub fn buffer(&mut self, name: impl Into<String>, kind: BufferKind, dtype: DType, shape: impl IntoIterator<Item = impl Into<DimExpr>>) -> BufId;
+        /// Declares an exported (`export = true`) GPU buffer and returns its [`BufId`].
+        pub fn exported_buffer(&mut self, name: impl Into<String>, kind: BufferKind, dtype: DType, shape: impl IntoIterator<Item = impl Into<DimExpr>>) -> BufId;
+        /// Declares a read-only `Io(In)` step input buffer.
+        pub fn input(&mut self, name: impl Into<String>, dtype: DType, shape: impl IntoIterator<Item = impl Into<DimExpr>>) -> BufId;
+        /// Declares a write-only `Io(Out)` step output buffer.
+        pub fn output(&mut self, name: impl Into<String>, dtype: DType, shape: impl IntoIterator<Item = impl Into<DimExpr>>) -> BufId;
+        /// Declares a read-write `Io(InOut)` step buffer.
+        pub fn inout(&mut self, name: impl Into<String>, dtype: DType, shape: impl IntoIterator<Item = impl Into<DimExpr>>) -> BufId;
+        /// Declares an externally loaded resident `Weight` buffer with static shape.
+        pub fn weight(&mut self, name: impl Into<String>, dtype: DType, shape: impl IntoIterator<Item = u64>) -> BufId;
+        /// Declares a GPU-derived resident `Weight` buffer initialized by a `ProgramKind::Init` program.
+        pub fn weight_derived(&mut self, name: impl Into<String>, dtype: DType, shape: impl IntoIterator<Item = u64>) -> BufId;
+        /// Declares a load-time temporary `Staging` checkpoint buffer (readable only in `Init`).
+        pub fn staging(&mut self, name: impl Into<String>, dtype: DType, shape: impl IntoIterator<Item = u64>) -> BufId;
+        /// Declares a step-local `Workspace` scratch buffer eligible for shared-arena reuse.
+        pub fn workspace(&mut self, name: impl Into<String>, dtype: DType, shape: impl IntoIterator<Item = impl Into<DimExpr>>) -> BufId;
+        /// Declares a persistent cross-step `Carry` buffer with static shape.
+        pub fn carry(&mut self, name: impl Into<String>, dtype: DType, shape: impl IntoIterator<Item = u64>) -> BufId;
+        /// Declares a read-only multi-GPU `Peer` base-address table (`u64[group.size]`).
+        pub fn peer_table(&mut self, name: impl Into<String>, group: GroupId) -> BufId;
+        /// Declares an opaque dynamic persistent state pool (`Paged` or `PerSeq`).
+        pub fn state(&mut self, name: impl Into<String>, kind: StateKind, export: bool, shard: Option<StateShardDecl>) -> StateId;
+        /// Declares a content-addressed `.cubin` or `.nv_fatbin` device module.
+        pub fn module(&mut self, name: impl Into<String>, sha256: impl Into<String>, source: impl Into<String>, kind: ModuleKind, target_sm: impl Into<String>) -> ModuleId;
+        /// Declares a self-contained reusable op using an [`OpBuilder`] closure and returns its [`OpId`].
+        pub fn op(&mut self, name: impl Into<String>, build: impl FnOnce(&mut OpBuilder)) -> OpId;
+        /// Declares a load-time `ProgramKind::Init` program and returns its [`ProgramId`].
+        pub fn init_program(&mut self, name: impl Into<String>, build: impl FnOnce(&mut ProgramBuilder)) -> ProgramId;
+        /// Declares a per-step `ProgramKind::Step` program and returns its [`ProgramId`].
+        pub fn step_program(&mut self, name: impl Into<String>, graph_capture: bool, build: impl FnOnce(&mut ProgramBuilder)) -> ProgramId;
+        /// Returns the built unverified [`StepGraph`].
         pub fn build(self) -> StepGraph;
-        /// Consumes the builder and runs exhaustive static verification.
+        /// Builds and runs exhaustive static verification, returning [`VerifiedStepGraph`].
         pub fn verify(self) -> Result<VerifiedStepGraph, VerifyErrors>;
     }
 
     /// Complete single-step GPU command buffer specification.
     // traits: Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct StepGraph {
-        pub vars: BTreeMap<String, VarDecl>,
-        pub topology: TopologyDecl,
-        pub buffers: BTreeMap<String, BufferDecl>,
-        pub states: BTreeMap<String, StateDecl>,
-        pub modules: BTreeMap<String, ModuleDecl>,
-        pub ops: BTreeMap<String, OpDecl>,
-        pub programs: BTreeMap<String, ProgramDecl>,
+        pub vars: Vec<VarDecl>,
+        pub groups: Vec<GroupDecl>,
+        pub buffers: Vec<BufferDecl>,
+        pub states: Vec<StateDecl>,
+        pub modules: Vec<ModuleDecl>,
+        pub ops: Vec<OpDecl>,
+        pub programs: Vec<ProgramDecl>,
     }
-
-    /// Declarative optimization recipe compiled over a base [`StepGraph`].
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct StepRecipe {
-        pub name: String,
-        pub description: String,
-        pub transforms: Vec<RecipeTransform>,
-    }
-
-    /// Structured TMA `CUtensorMap` descriptor specification.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct TensorMapArgSpec {
-        pub base: String,
-        pub dtype: String,
-        pub dims: Vec<U64Spec>,
-        pub box_dims: Vec<U64Spec>,
-        pub strides: Vec<U64Spec>,
-        pub swizzle: Option<String>,
+    impl StepGraph {
+        /// Looks up a variable ID by declared name.
+        pub fn var_id(&self, name: &str) -> Option<VarId>;
+        /// Looks up a topology group ID by declared name.
+        pub fn group_id(&self, name: &str) -> Option<GroupId>;
+        /// Looks up a buffer ID by declared name.
+        pub fn buf_id(&self, name: &str) -> Option<BufId>;
+        /// Looks up a state ID by declared name.
+        pub fn state_id(&self, name: &str) -> Option<StateId>;
+        /// Looks up a module ID by declared name.
+        pub fn module_id(&self, name: &str) -> Option<ModuleId>;
+        /// Looks up an op ID by declared name.
+        pub fn op_id(&self, name: &str) -> Option<OpId>;
+        /// Looks up a program ID by declared name.
+        pub fn program_id(&self, name: &str) -> Option<ProgramId>;
+        /// Borrows a [`VarDecl`] by [`VarId`].
+        pub fn var(&self, id: VarId) -> Option<&VarDecl>;
+        /// Borrows a [`GroupDecl`] by [`GroupId`].
+        pub fn group(&self, id: GroupId) -> Option<&GroupDecl>;
+        /// Borrows a [`BufferDecl`] by [`BufId`].
+        pub fn buf(&self, id: BufId) -> Option<&BufferDecl>;
+        /// Borrows a [`StateDecl`] by [`StateId`].
+        pub fn state(&self, id: StateId) -> Option<&StateDecl>;
+        /// Borrows a [`ModuleDecl`] by [`ModuleId`].
+        pub fn module(&self, id: ModuleId) -> Option<&ModuleDecl>;
+        /// Borrows an [`OpDecl`] by [`OpId`].
+        pub fn op(&self, id: OpId) -> Option<&OpDecl>;
+        /// Borrows a [`ProgramDecl`] by [`ProgramId`].
+        pub fn program(&self, id: ProgramId) -> Option<&ProgramDecl>;
     }
 
     /// Declarative 128-byte TMA tensor map encoded at load time via `cuTensorMapEncodeTiled`.
     // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct TensorMapDecl {
-        pub base: TensorMapBase,
+        pub base: OpResource,
         pub dtype: DType,
         pub dims: Vec<u64>,
         pub box_dims: Vec<u32>,
@@ -521,16 +429,33 @@ pub mod ir {
         pub swizzle: SwizzleMode,
     }
 
-    /// SPMD rank-group topology declaration shared across all ranks.
-    // traits: Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct TopologyDecl {
-        pub groups: BTreeMap<String, u32>,
-    }
-
-    /// Declaration of a caller-supplied runtime scalar dimension with a static upper bound.
+    /// Caller-supplied runtime scalar dimension with static upper bound `max >= 1`.
     // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct VarDecl {
+        pub name: String,
         pub max: u64,
+    }
+
+    /// Typed handle referencing a [`VarDecl`] in [`StepGraph::vars`].
+    // traits: Clone, Copy, Debug, Display, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize, Send, Sync
+    pub struct VarId(pub u32);
+    impl VarId {
+        /// Returns the dense zero-based index backing this handle.
+        pub const fn index(self) -> usize;
+    }
+
+    /// Per-call happens-before vector clock mapping `lane_id -> 1-based latest call index`.
+    // traits: Clone, Debug, Default, Eq, PartialEq, Send, Sync
+    pub struct VectorClock(/* private */);
+    impl VectorClock {
+        /// Creates an empty vector clock.
+        pub fn new() -> Self;
+        /// Pointwise-max merges `other` into `self`.
+        pub fn merge(&mut self, other: &Self);
+        /// Advances `lane` to record 0-based call index `call_idx`.
+        pub fn record_call(&mut self, lane: u32, call_idx: usize);
+        /// Returns `true` when `(earlier_idx, earlier_lane)` transitively happens-before this clock.
+        pub fn happens_after(&self, earlier_idx: usize, earlier_lane: u32) -> bool;
     }
 
     /// Proof-carrying wrapper around a [`StepGraph`] that has passed full static verification.
@@ -563,144 +488,92 @@ pub mod ir {
         pub fn len(&self) -> usize;
     }
 
-    /// Group-sharded slice rule attached to a bound weight tensor.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct WeightShard {
-        pub group: String,
-        pub axis: ShardAxis,
-    }
-
-    /// Inclusive runtime shape interval selecting a launch specialization (`min <= var <= max`).
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    /// Inclusive runtime dimension interval selecting a launch specialization (`min <= param <= max`).
+    // traits: Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct WhenRange {
-        pub var: String,
+        pub param: ParamIdx,
         pub min: u64,
         pub max: u64,
     }
 
-    /// Raw `when` dispatch range specification (`min <= var <= max`).
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct WhenSpec {
-        pub var: String,
-        pub min: U64Spec,
-        pub max: U64Spec,
-    }
-
-    /// One inclusive shape tile entry for [`RecipeTransform::TileWhen`].
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub struct WhenTileEntry {
-        pub min: u64,
-        pub max: u64,
-        pub source: CandidateSource,
-    }
-
-    /// Complete deterministic shared-arena layout for all `BufferKind::Workspace` buffers in a graph.
+    /// Complete deterministic shared-arena layout for all `BufferKind::Workspace` buffers and
+    /// call-scoped `OpDecl.locals` temporaries in a graph.
     // traits: Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct WorkspacePlan {
         pub total_arena_bytes: u64,
         pub unshared_total_bytes: u64,
-        pub slots: BTreeMap<String, WorkspaceSlot>,
+        pub slots: BTreeMap<BufId, WorkspaceSlot>,
+        pub local_slots: BTreeMap<CallLocalKey, WorkspaceSlot>,
     }
     impl WorkspacePlan {
         /// Bytes saved by lifetime-based workspace sharing compared to separate allocations.
         pub fn saved_bytes(&self) -> u64;
     }
 
-    /// Packed byte range assigned to one `BufferKind::Workspace` inside the shared workspace arena.
+    /// Packed byte range assigned to one temporary allocation inside the shared workspace arena.
     // traits: Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct WorkspaceSlot {
         pub offset_bytes: u64,
         pub size_bytes: u64,
     }
 
-    /// Closed set of frozen verification baseline tiers aligned with built-in corpus tiers.
-    // traits: Clone, Copy, Debug, Display, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Send, Sync
-    pub enum BaselineTier {
-        Smoke,
-        Standard,
-        Custom,
+    /// Access direction shared by `BufferKind::Io` and `OpParam`.
+    // traits: Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Send, Sync
+    pub enum Access {
+        In,
+        Out,
+        InOut,
     }
-    impl BaselineTier {
-        /// Canonical lowercase tier identifier.
-        pub const fn as_str(self) -> &'static str;
-        /// Parses a baseline tier string (`"smoke"`, `"standard"`, or `"custom"`).
-        pub fn parse(raw: &str) -> Result<Self, Diagnostic>;
+    impl Access {
+        /// Returns `true` when this access reads the resource.
+        pub const fn is_read(self) -> bool;
+        /// Returns `true` when this access writes the resource.
+        pub const fn is_write(self) -> bool;
     }
 
-    /// Lifecycle and ownership kind of a declared GPU/host buffer.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    /// Orthogonal lifecycle and ownership kind of a declared GPU/host buffer.
+    // traits: Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Send, Sync
     pub enum BufferKind {
-        Input {
-            fill: Option<InputRole>,
-        },
-        Output {
-            role: Option<OutputRole>,
-        },
-        InOut,
+        Io(Access),
         Weight {
-            bind: Option<WeightBind>,
+            origin: WeightOrigin,
         },
-        Source {
-            bind: WeightBind,
-        },
+        Staging,
         Workspace,
         Carry,
         Peer {
-            group: String,
+            group: GroupId,
         },
     }
 
-    /// Actual argument bound to an op parameter at a program call site.
+    /// Actual argument bound to an op formal parameter at a program call site.
     // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub enum CallArg {
         Buffer {
-            name: String,
-            byte_offset: ScalarExpr,
+            buf: BufId,
+            byte_offset: DimExpr,
         },
         State {
-            name: String,
-            byte_offset: ScalarExpr,
+            state: StateId,
+            byte_offset: DimExpr,
         },
-        Scalar(ScalarExpr),
+        Dim(DimExpr),
+        Const(ScalarConst),
+    }
+    impl CallArg {
+        /// Zero-offset buffer argument.
+        pub const fn buf(buf: BufId) -> Self;
+        /// Zero-offset state argument.
+        pub const fn state(state: StateId) -> Self;
     }
 
-    /// Declarative source of a [`Candidate`] inside a [`StepRecipe`].
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub enum CandidateSource {
-        Inline(Box<Candidate>),
-        File {
-            candidate_path: String,
-        },
-        Baseline {
-            use_baseline: bool,
-        },
-    }
-
-    /// Target location in a [`StepGraph`] replaced by a [`Candidate`].
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub enum CandidateTarget {
-        Op(String),
-        CallSpan {
-            program: String,
-            start: usize,
-            end: usize,
-            op_name: String,
-            params: Vec<OpParam>,
-            args: BTreeMap<String, CallArg>,
-        },
-    }
-
-    /// Compound arithmetic operators in [`ExprSpec`].
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub enum CompoundExprSpec {
-        CeilDiv(Box<ExprSpec>, U64Spec),
-        Mul(Box<ExprSpec>, U64Spec),
-        Add(Box<ExprSpec>, U64Spec),
-        Clamp {
-            expr: Box<ExprSpec>,
-            start: U64Spec,
-            len: U64Spec,
-        },
+    /// Built-in cross-GPU collective operation executed via NCCL on `lane == 0`.
+    // traits: Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Send, Sync
+    pub enum CollectiveOp {
+        AllReduce,
+        AllGather,
+        ReduceScatter,
+        AllToAll,
     }
 
     /// Strongly typed buffer, scalar, and TMA element data types.
@@ -732,6 +605,78 @@ pub mod ir {
         pub fn bytes_for_elements(self, count: u64) -> Option<u64>;
     }
 
+    /// Closed monotone unsigned arithmetic expression for buffer shapes, launch grids, shared memory,
+    /// byte offsets, and kernel integer dimensions.
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub enum DimExpr {
+        Const(u64),
+        Var(VarId),
+        Param(ParamIdx),
+        Add(Box<DimExpr>, Box<DimExpr>),
+        Mul(Box<DimExpr>, Box<DimExpr>),
+        CeilDiv(Box<DimExpr>, u64),
+        Clamp {
+            expr: Box<DimExpr>,
+            start: u64,
+            len: u64,
+        },
+    }
+    impl DimExpr {
+        /// Constant `u64` expression.
+        pub const fn constant(v: u64) -> Self;
+        /// Reference to graph-level runtime variable `id`.
+        pub const fn var(id: VarId) -> Self;
+        /// Reference to op-local `ParamKind::Dim` parameter `idx`.
+        pub const fn param(idx: ParamIdx) -> Self;
+        /// Computes `ceil_div(self, divisor)`.
+        pub fn ceil_div(self, divisor: u64) -> Self;
+        /// Computes `self * rhs` with constant-folding when both sides are constants.
+        pub fn mul_expr(self, rhs: impl Into<DimExpr>) -> Self;
+        /// Computes `self + rhs` with constant-folding when both sides are constants.
+        pub fn add_expr(self, rhs: impl Into<DimExpr>) -> Self;
+        /// Computes `clamp(self, start, len)` mapping into `[0, len]`.
+        pub fn clamp(self, start: u64, len: u64) -> Self;
+        /// Builds the product of a list of shape dimensions (`1` when empty).
+        pub fn product(dims: &[DimExpr]) -> Self;
+        /// Returns `true` when this expression contains neither `Var` nor `Param` references.
+        pub fn is_const(&self) -> bool;
+        /// Collects all graph-level `VarId` references in this expression.
+        pub fn collect_vars(&self, out: &mut BTreeSet<VarId>);
+        /// Collects all op-local `ParamIdx` references in this expression.
+        pub fn collect_params(&self, out: &mut BTreeSet<ParamIdx>);
+        /// Substitutes every `DimExpr::Param(idx)` with its call-site `DimExpr`.
+        pub fn substitute_params(&self, bindings: &[Option<&DimExpr>]) -> Result<DimExpr, DimExprError>;
+        /// Evaluates a graph-scoped expression against dense runtime variable values indexed by `VarId`.
+        pub fn eval_vars(&self, var_vals: &[u64]) -> Result<u64, DimExprError>;
+        /// Evaluates the exact static upper bound using each variable's declared `max`.
+        pub fn max_bound(&self, vars: &[VarDecl]) -> Result<u64, DimExprError>;
+        /// Evaluates the exact static lower bound using `1` for every declared runtime variable.
+        pub fn min_bound(&self, vars: &[VarDecl]) -> Result<u64, DimExprError>;
+    }
+
+    /// Structured error returned when evaluating a [`DimExpr`] or computing its static bounds.
+    // traits: Clone, Debug, Display, Error, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub enum DimExprError {
+        UnboundVar {
+            id: VarId,
+        },
+        UnboundParam {
+            idx: ParamIdx,
+        },
+        IllegalScope {
+            detail: String,
+        },
+        DivisionByZero,
+        MulOverflow {
+            lhs: u64,
+            rhs: u64,
+        },
+        AddOverflow {
+            lhs: u64,
+            rhs: u64,
+        },
+    }
+
     /// Explicit runtime blame categories across all `makos` crates.
     // traits: Clone, Copy, Debug, Display, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Send, Sync
     pub enum ErrorCategory {
@@ -742,125 +687,65 @@ pub mod ir {
         CudaDriver,
     }
 
-    /// Closed arithmetic expression specification supporting constant folding and runtime `var:` refs.
+    /// Strongly typed argument passed to a bare CUDA kernel launch.
     // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub enum ExprSpec {
-        Literal(u64),
-        Ref(String),
-        Compound(CompoundExprSpec),
-    }
-
-    /// Built-in external library operations with no stable bare-cubin ABI.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub enum ExternOp {
-        CublasLtGemm {
-            trans_a: bool,
-            trans_b: bool,
-            accumulate: bool,
-        },
-        NcclAllReduce {
-            group: String,
-        },
-        NcclAllGather {
-            group: String,
-        },
-        NcclReduceScatter {
-            group: String,
-        },
-        NcclAllToAll {
-            group: String,
-        },
-    }
-    impl ExternOp {
-        /// Returns the topology group name if this external op is a cross-GPU collective.
-        pub fn collective_group(&self) -> Option<&str>;
-    }
-
-    /// Raw external library target (`extern = { kind = "...", ... }`).
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub enum ExternSpec {
-        CublasLtGemm {
-            trans_a: bool,
-            trans_b: bool,
-            accumulate: bool,
-        },
-        NcclAllReduce {
-            group: String,
-        },
-        NcclAllGather {
-            group: String,
-        },
-        NcclReduceScatter {
-            group: String,
-        },
-        NcclAllToAll {
-            group: String,
-        },
-    }
-
-    /// Semantic input buffer role projected by the model-agnostic serving/CLI driver.
-    // traits: Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Send, Sync
-    pub enum InputRole {
-        TokenIds,
-        Positions,
-        PageTable {
-            state: String,
-        },
-        SlotIds {
-            state: String,
-        },
-        SeqLens,
-        QueryLens,
-        SamplingSeeds,
-        SamplingTemps,
-        LogitMask,
-        Custom(String),
-    }
-
-    /// Argument passed to a single GPU kernel launch.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub enum LaunchArg {
-        Param {
-            name: String,
-            byte_offset: ScalarExpr,
-        },
-        Scratch {
-            name: String,
-            byte_offset: ScalarExpr,
-        },
-        Scalar {
-            expr: ScalarExpr,
+    pub enum KernelArg {
+        Slice(ResourceSlice),
+        Dim {
+            expr: DimExpr,
             dtype: DType,
         },
+        Const(ScalarConst),
+        ParamConst(ParamIdx),
         Pack(PackStruct),
         TensorMap(TensorMapDecl),
     }
-    impl LaunchArg {
-        /// Convenience constructor for a 32-bit unsigned scalar launch argument.
-        pub fn scalar_u32(expr: ScalarExpr) -> Self;
-        /// Convenience constructor for a 32-bit signed scalar launch argument.
-        pub fn scalar_i32(expr: ScalarExpr) -> Self;
-        /// Convenience constructor for a 64-bit unsigned scalar launch argument.
-        pub fn scalar_u64(expr: ScalarExpr) -> Self;
-        /// Convenience constructor for a constant IEEE-754 `f32` scalar launch argument.
+    impl KernelArg {
+        /// Zero-offset device pointer argument referencing formal parameter `idx`.
+        pub const fn param(idx: ParamIdx) -> Self;
+        /// Zero-offset device pointer argument referencing op-local temporary `idx`.
+        pub const fn local(idx: LocalIdx) -> Self;
+        /// 32-bit unsigned integer dimension argument.
+        pub fn dim_u32(expr: impl Into<DimExpr>) -> Self;
+        /// 32-bit signed integer dimension argument.
+        pub fn dim_i32(expr: impl Into<DimExpr>) -> Self;
+        /// 64-bit unsigned integer dimension argument.
+        pub fn dim_u64(expr: impl Into<DimExpr>) -> Self;
+        /// Constant `f32` argument.
         pub fn const_f32(value: f32) -> Self;
     }
 
-    /// Raw launch argument specification supporting both compact shorthands and structured tables.
+    /// Typed GPU execution action eliminating invalid field combinations at compile time.
     // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub enum LaunchArgSpec {
-        Shorthand(String),
-        Structured(StructuredLaunchArgSpec),
-    }
-
-    /// Target executable of a single GPU launch.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub enum LaunchTarget {
+    pub enum LaunchAction {
         Kernel {
-            module: String,
+            module: ModuleId,
             entry: String,
+            grid: [DimExpr; 3],
+            block: [u32; 3],
+            shared_mem: DimExpr,
+            cluster: Option<[u32; 3]>,
+            pdl: bool,
+            args: Vec<KernelArg>,
         },
-        Extern(ExternOp),
+        Gemm {
+            a: ResourceSlice,
+            b: ResourceSlice,
+            d: ResourceSlice,
+            m: DimExpr,
+            n: DimExpr,
+            k: DimExpr,
+            trans_a: bool,
+            trans_b: bool,
+            accumulate: bool,
+        },
+        Collective {
+            op: CollectiveOp,
+            group: GroupId,
+            src: ResourceSlice,
+            dst: ResourceSlice,
+            count: DimExpr,
+        },
     }
 
     /// Binary format of an offline-compiled device module artifact.
@@ -870,168 +755,62 @@ pub mod ir {
         NvFatbin,
     }
 
-    /// Semantic output buffer role projected by the model-agnostic serving/CLI driver.
-    // traits: Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Send, Sync
-    pub enum OutputRole {
-        Logits,
-        SampledTokens,
-        Logprobs,
-        Custom(String),
-    }
-
-    /// Access direction of an op parameter.
+    /// Resource handle inside an [`OpDecl`] (either a formal parameter or an op-local temporary).
     // traits: Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Send, Sync
-    pub enum ParamAccess {
-        In,
-        Out,
-        InOut,
-    }
-    impl ParamAccess {
-        /// Returns `true` if this parameter writes to its bound resource.
-        pub const fn is_write(self) -> bool;
-        /// Returns `true` if this parameter reads from its bound resource.
-        pub const fn is_read(self) -> bool;
+    pub enum OpResource {
+        Param(ParamIdx),
+        Local(LocalIdx),
     }
 
     /// Type category of an op formal parameter.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    // traits: Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub enum ParamKind {
         Buffer {
             dtype: DType,
         },
         State,
-        Scalar {
+        Dim,
+        Const {
             dtype: DType,
         },
     }
 
-    /// Argument binding rule for a fused call produced by [`RecipeTransform::FusePattern`].
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub enum PatternArgBinding {
-        FromCall {
-            step_offset: usize,
-            param: String,
-        },
-        Literal {
-            arg: CallArg,
-        },
-    }
-
-    /// Role of a static profile manifest inside a model package's profile tree.
-    // traits: Clone, Copy, Debug, Display, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Send, Sync
-    pub enum ProfileKind {
-        Reference,
-        Optimized,
-        BatchInvariant,
-    }
-    impl ProfileKind {
-        /// Canonical lowercase snake_case representation used in TOML and CLI reports.
-        pub const fn as_str(self) -> &'static str;
-    }
-
     /// Execution phase of a declared program.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    // traits: Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub enum ProgramKind {
+        Init,
         Step {
             graph_capture: bool,
-            batch_role: Option<BatchRole>,
-        },
-        Derive,
-        Once,
-    }
-
-    /// Provenance metadata recording how a candidate kernel artifact was produced.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub enum ProvenanceKind {
-        Authored,
-        Mined {
-            upstream: String,
-            license: String,
-            evidence_sha256: String,
         },
     }
 
-    /// Single composable step-graph optimization transform.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub enum RecipeTransform {
-        ReplaceOp {
-            op: String,
-            source: CandidateSource,
-        },
-        TileWhen {
-            op: String,
-            var: String,
-            tiles: Vec<WhenTileEntry>,
-        },
-        FusePattern(Box<FusePatternSpec>),
-        ParallelLanes {
-            program: String,
-            lane_assignments: BTreeMap<usize, u32>,
-            auto_derive_after: bool,
-        },
-        SetPdl {
-            op: Option<String>,
-            launch_index: Option<usize>,
-            enable: bool,
-        },
-    }
-
-    /// Provenance of the active [`VerifiedStepGraph`] selected by a resolved profile.
-    // traits: Clone, Debug, Eq, PartialEq, Send, Sync
-    pub enum ResolvedGraphSource {
-        PackageDefault,
-        File(PathBuf),
-    }
-
-    /// Closed arithmetic expression language for launch grids, shared memory, offsets, and sizes.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub enum ScalarExpr {
-        Const(u64),
-        Var(String),
-        CeilDiv(Box<ScalarExpr>, u64),
-        Mul(Box<ScalarExpr>, u64),
-        Add(Box<ScalarExpr>, u64),
-        Clamp {
-            expr: Box<ScalarExpr>,
-            start: u64,
-            len: u64,
-        },
-    }
-    impl ScalarExpr {
-        /// Convenience constructor for `ScalarExpr::Const`.
-        pub fn constant(v: u64) -> Self;
-        /// Convenience constructor for `ScalarExpr::Var`.
-        pub fn var(name: impl Into<String>) -> Self;
-        /// Convenience constructor for `ceil_div(self, divisor)`.
-        pub fn ceil_div(self, divisor: u64) -> Self;
-        /// Convenience constructor for `mul(self, factor)`.
-        pub fn mul_const(self, factor: u64) -> Self;
-        /// Convenience constructor for `add(self, offset)`.
-        pub fn add_const(self, offset: u64) -> Self;
-        /// Convenience constructor for `clamp(self, start, len)` mapping into `[0, len]`.
-        pub fn clamp(self, start: u64, len: u64) -> Self;
-        /// Returns `true` when this expression contains no dynamic `var` references.
-        pub fn is_const(&self) -> bool;
-        /// Collects all dynamic `var` names referenced by this expression.
-        pub fn collect_vars(&self, out: &mut BTreeSet<String>);
-        /// Evaluates this expression against concrete runtime variable bindings.
-        pub fn eval(&self, vars: &BTreeMap<String, u64>) -> Result<u64, String>;
-        /// Evaluates the tight static upper bound using each declared variable's `max`.
-        pub fn max_bound(&self, var_decls: &BTreeMap<String, VarDecl>) -> Result<u64, String>;
-        /// Evaluates the tight static lower bound using per-var lower bounds (defaulting to `1`
-        /// for every declared runtime var unless overridden in `var_mins`, e.g., from `when.min`).
-        pub fn min_bound(&self, var_decls: &BTreeMap<String, VarDecl>, var_mins: &BTreeMap<String, u64>) -> Result<u64, String>;
-    }
-
-    /// Sharding axis for a bound weight tensor.
+    /// Strongly typed scalar constant passed to a bare CUDA kernel or op `Const` parameter.
     // traits: Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Send, Sync
-    pub enum ShardAxis {
-        Row,
-        Col,
+    pub enum ScalarConst {
+        F32(u32),
+        F16(u16),
+        BF16(u16),
+        I8(i8),
+        I32(i32),
+        I64(i64),
+        U8(u8),
+        U16(u16),
+        U32(u32),
+        U64(u64),
+    }
+    impl ScalarConst {
+        /// Constructs a [`ScalarConst::F32`] from an `f32` value.
+        pub fn f32(v: f32) -> Self;
+        /// Returns the matching [`DType`].
+        pub const fn dtype(self) -> DType;
+        /// Returns the exact little-endian ABI byte width.
+        pub const fn byte_width(self) -> usize;
+        /// Encodes the raw little-endian bytes of this constant into `out` (returning bytes written).
+        pub fn write_le_bytes(self, out: &mut [u8; 8]) -> usize;
     }
 
-    /// Opaque byte-level persistent state layout kind declared in a `StepGraph`.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    /// Opaque dynamic persistent state pool layout managed by `VeriCache` / `makos-pool`.
+    // traits: Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub enum StateKind {
         Paged {
             bytes_per_token: u64,
@@ -1040,31 +819,18 @@ pub mod ir {
         PerSeq {
             bytes_per_seq: u64,
         },
-        Fixed {
-            bytes: u64,
-        },
     }
 
     /// Distributed sharding mode referencing a topology group.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    // traits: Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub enum StateShardDecl {
         ByPosition {
-            group: String,
+            group: GroupId,
         },
         ByHeads {
-            group: String,
+            group: GroupId,
             segments: u32,
         },
-    }
-
-    /// Structured launch argument covering 100% of [`crate::ir::LaunchArg`].
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub enum StructuredLaunchArgSpec {
-        Param(OffsetResourceArgSpec),
-        Scratch(OffsetResourceArgSpec),
-        Scalar(ScalarArgSpec),
-        Pack(PackArgSpec),
-        Tensormap(TensorMapArgSpec),
     }
 
     /// TMA swizzle pattern for `cuTensorMapEncodeTiled`.
@@ -1076,18 +842,84 @@ pub mod ir {
         B128,
     }
 
-    /// Underlying memory base for a TMA `CUtensorMap` descriptor.
-    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub enum TensorMapBase {
-        Param(String),
-        Scratch(String),
+    /// Initialization origin of a resident `BufferKind::Weight` buffer.
+    // traits: Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Send, Sync
+    pub enum WeightOrigin {
+        External,
+        Derived,
     }
 
-    /// Compile-time unsigned constant literal or `"const:<name>"` reference.
+    /// Byte alignment enforced for every packed workspace slice (satisfies TMA 16B and coalesced 256B loads).
+    pub const WORKSPACE_ALIGNMENT_BYTES: u64 = 256u64;
+
+    /// Computes minimal transitive-reduced cross-lane `after` dependency edges (`Vec<CallId>` per call)
+    /// given each call's `(CallId, lane)` and required hazard predecessors (`hazard_preds[i]` contains
+    /// indices `j < i` that must finish before call `i`).
+    pub fn derive_minimal_after(call_ids: &[CallId], lanes: &[u32], hazard_preds: &[Vec<usize>]) -> Vec<Vec<CallId>>;
+
+    /// Computes a deterministic, multi-lane-safe shared-arena [`WorkspacePlan`] for `verified`.
+    pub fn plan_workspace_reuse(verified: &VerifiedStepGraph) -> WorkspacePlan;
+
+    /// Computes a lowercase 64-character hex SHA-256 digest of `bytes`.
+    pub fn sha256_hex(bytes: &[u8]) -> String;
+
+    /// Runs exhaustive single-pass static verification over `graph`, collecting every error
+    /// rather than stopping at the first failure.
+    pub fn verify(graph: StepGraph) -> Result<VerifiedStepGraph, VerifyErrors>;
+
+    /// Statically verifies that `candidate` preserves all `Engine::swap_graph` compatibility
+    /// invariants relative to `base`: identical topology groups, dynamic states, resident
+    /// `Weight`/`Staging`/`Carry` buffers, and `Init` programs (with their invoked ops and modules).
+    pub fn verify_swap_graph_compatible_cpu(base: &StepGraph, candidate: &StepGraph) -> Result<(), VerifyErrors>;
+}
+
+/// Declarative checkpoint weight bindings, SPMD rank sharding, and safetensors utilities.
+pub mod weights {
+    /// Per-rank group assignment for SPMD weight sharding (`WeightShard` and `WeightBind::ByGroup`).
+    // traits: Clone, Debug, Default, Eq, PartialEq, Send, Sync
+    pub struct RankAssignment { /* opaque */ }
+    impl RankAssignment {
+        /// Creates an empty single-device assignment (every group defaults to rank 0 of 1).
+        pub fn single_gpu() -> Self;
+        /// Assigns `(rank, world_size)` for topology `group`.
+        pub fn with_group(self, group: impl Into<String>, rank: u32, world_size: u32) -> Result<Self, Diagnostic>;
+        /// Resolves `(rank, world_size)` for `group`.
+        pub fn resolve(&self, group: &str) -> Result<(u32, u32), Diagnostic>;
+        /// Validates this rank assignment against a `StepGraph`'s declared [`GroupDecl`] slice.
+        pub fn for_groups(&self, groups: &[GroupDecl]) -> Result<Self, Diagnostic>;
+    }
+
+    /// External checkpoint binding map associating `StepGraph` `Weight(External)` and `Staging`
+    /// buffer names with their [`WeightBind`] source expressions.
+    // traits: Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct WeightBindings {
+        pub bindings: BTreeMap<String, WeightBind>,
+    }
+    impl WeightBindings {
+        /// Creates an empty [`WeightBindings`] map.
+        pub fn new() -> Self;
+        /// Binds buffer `buffer_name` to `bind`.
+        pub fn bind(self, buffer_name: impl Into<String>, bind: WeightBind) -> Self;
+        /// Looks up the [`WeightBind`] for `buffer_name`.
+        pub fn get(&self, buffer_name: &str) -> Option<&WeightBind>;
+        /// Statically validates that `self` covers every `Weight { origin: External }` and `Staging`
+        /// buffer in `verified`, rejects bindings on non-checkpoint buffers, and validates every
+        /// recursive `WeightBind` node against `verified.graph().groups`.
+        pub fn validate_against_graph(&self, verified: &VerifiedStepGraph) -> Result<(), VerifyErrors>;
+    }
+
+    /// Group-sharded slice rule attached to a bound checkpoint weight tensor.
     // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
-    pub enum U64Spec {
-        Literal(u64),
-        Ref(String),
+    pub struct WeightShard {
+        pub group: String,
+        pub axis: ShardAxis,
+    }
+
+    /// Sharding axis for a bound checkpoint weight tensor.
+    // traits: Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Send, Sync
+    pub enum ShardAxis {
+        Row,
+        Col,
     }
 
     /// Declarative checkpoint weight binding syntax supporting both single-GPU and multi-GPU loaders.
@@ -1119,78 +951,285 @@ pub mod ir {
         pub fn concat(axis: u32, sources: Vec<WeightBind>) -> Self;
     }
 
-    /// Byte alignment enforced for every packed workspace slice (satisfies TMA 16B and coalesced 256B loads).
-    pub const WORKSPACE_ALIGNMENT_BYTES: u64 = 256u64;
+    /// Writes a deterministic `.safetensors` file to `path` (used by tests and fixture generators).
+    pub fn write_safetensors(path: impl AsRef<Path>, tensors: &BTreeMap<String, (DType, Vec<u64>, Vec<u8>)>) -> Result<(), Diagnostic>;
+}
 
-    /// Extracts a standalone [`Candidate`] representing `op_name`'s current implementation inside
-    /// `base` (useful for combining the existing baseline implementation with new candidates inside
-    /// `tile_op_when`).
-    pub fn baseline_candidate_for_op(base: &StepGraph, op_name: &str) -> Result<Candidate, VerifyErrors>;
+/// Composable `StepGraph` optimization passes (`OpPatch`, `GraphPass`, `OptRecipe`) and static
+/// `profiles/*.toml` inheritance resolution.
+pub mod opt {
+    /// Raw `[baselines.<tier>]` entry requiring both a path and a pinned lowercase 64-hex SHA-256.
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct BaselineSpec {
+        pub path: String,
+        pub sha256: String,
+    }
 
-    /// Compiles `recipe` onto `base`, enforcing strict `swap_graph` compatibility and running
-    /// single-pass static verification on the resulting graph.
-    pub fn compile_recipe(base: &StepGraph, recipe: &StepRecipe, base_dir: Option<&Path>) -> Result<VerifiedStepGraph, VerifyErrors>;
+    /// Specification for fusing contiguous occurrences of `op_sequence` inside `program`.
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct FusePatternSpec {
+        pub program: String,
+        pub op_sequence: Vec<String>,
+        pub fused_op: String,
+        pub params: Vec<OpParam>,
+        pub arg_bindings: BTreeMap<String, PatternArgBinding>,
+        pub patch: OpPatch,
+        pub all_occurrences: bool,
+    }
 
-    /// Loads and parses an [`OpManifest`] from a `.toml` or `.json` file on disk.
-    pub fn load_op_manifest(path: &Path) -> Result<OpManifest, Diagnostic>;
+    /// One lane assignment rule inside [`GraphPass::ScheduleLanes`].
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct LaneRule {
+        pub selector: CallSelector,
+        pub lane: u32,
+    }
 
-    /// Loads a [`StepRecipe`] from a `.toml` or `.json` file on disk.
-    pub fn load_recipe_file(path: &Path) -> Result<StepRecipe, Diagnostic>;
+    /// Standalone target-bound [`OpPatch`] artifact (for example, `candidate.json` passed to CLI
+    /// verification, sandboxing, diffing, or in-situ benchmarking).
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct OpCandidate {
+        pub op: String,
+        pub patch: OpPatch,
+    }
 
-    /// Parses an [`OpManifest`] from JSON with strict unknown-field rejection.
-    pub fn parse_op_manifest_json(raw: &str, subject: &str) -> Result<OpManifest, Diagnostic>;
+    /// Self-contained operator implementation replacement package.
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct OpPatch {
+        pub provenance: PatchProvenance,
+        pub modules: Vec<ModuleDecl>,
+        pub locals: Vec<LocalTempDecl>,
+        pub launches: Vec<LaunchSpec>,
+    }
 
-    /// Parses an [`OpManifest`] from TOML with strict unknown-field rejection.
-    pub fn parse_op_manifest_toml(raw: &str, subject: &str) -> Result<OpManifest, Diagnostic>;
+    /// Declarative optimization recipe compiled over a base [`StepGraph`].
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct OptRecipe {
+        pub name: String,
+        pub description: String,
+        pub passes: Vec<GraphPass>,
+    }
+
+    /// Reproducibility metadata attached to an [`OpPatch`].
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct PatchProvenance {
+        pub kind: ProvenanceKind,
+        pub target_sm: String,
+        pub repro_cmd: String,
+    }
+
+    /// Raw `[gates]` verification policy overrides declared in a profile manifest.
+    // traits: Clone, Debug, Default, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct ProfileGates {
+        pub batch_invariant: Option<bool>,
+        pub kl_budget: Option<f64>,
+    }
+
+    /// Raw `[profile]` header table parsed from a `profiles/*.toml` manifest.
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct ProfileHeader {
+        pub name: String,
+        pub kind: ProfileKind,
+        pub package: Option<String>,
+        pub inherits: Option<String>,
+        pub target_sm: Option<String>,
+        pub graph: Option<String>,
+        pub graph_digest: Option<String>,
+    }
+
+    /// Complete deserialized TOML profile manifest before inheritance resolution.
+    // traits: Clone, Debug, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct ProfileManifest {
+        pub profile: ProfileHeader,
+        pub baselines: BTreeMap<BaselineTier, BaselineSpec>,
+        pub gates: ProfileGates,
+        pub metadata: BTreeMap<String, String>,
+    }
+
+    /// Frozen baseline Parquet reference resolved relative to its declaring `reference` profile.
+    // traits: Clone, Debug, Eq, PartialEq, Send, Sync
+    pub struct ResolvedBaseline {
+        pub path: PathBuf,
+        pub sha256: String,
+        pub declared_in: PathBuf,
+    }
+
+    /// Fully resolved, statically verified profile ready for pure-CPU or GPU CLI consumption.
+    // traits: Clone, Debug, Send, Sync
+    pub struct ResolvedProfile {
+        pub name: String,
+        pub kind: ProfileKind,
+        pub package: String,
+        pub target_sm: String,
+        pub source_path: PathBuf,
+        pub inheritance_chain: Vec<PathBuf>,
+        pub graph_source: ResolvedGraphSource,
+        pub verified_graph: VerifiedStepGraph,
+        pub graph_digest: String,
+        pub baselines: BTreeMap<BaselineTier, ResolvedBaseline>,
+        pub batch_invariant: bool,
+        pub kl_budget: Option<f64>,
+        pub metadata: BTreeMap<String, String>,
+    }
+    impl ResolvedProfile {
+        /// Verifies that every module declared in `verified` is binary-compatible with this profile's
+        /// `target_sm`, collecting all incompatibilities in a single pass.
+        pub fn check_graph_target_sm(&self, verified: &VerifiedStepGraph) -> Result<(), VerifyErrors>;
+        /// Applies `patch` onto `op_name` in this profile's verified graph, re-runs full static
+        /// verification, and verifies that all resulting modules remain compatible with `self.target_sm`.
+        pub fn apply_patch(&self, op_name: &str, patch: &OpPatch) -> Result<VerifiedStepGraph, VerifyErrors>;
+    }
+
+    /// One inclusive shape tile entry for [`GraphPass::TileOp`].
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct WhenTile {
+        pub min: u64,
+        pub max: u64,
+        pub source: PatchSource,
+    }
+
+    /// Closed set of frozen verification baseline tiers aligned with built-in corpus tiers.
+    // traits: Clone, Copy, Debug, Display, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Send, Sync
+    pub enum BaselineTier {
+        Smoke,
+        Standard,
+        Custom,
+    }
+    impl BaselineTier {
+        /// Canonical lowercase tier identifier.
+        pub const fn as_str(self) -> &'static str;
+        /// Parses a baseline tier string (`"smoke"`, `"standard"`, or `"custom"`).
+        pub fn parse(raw: &str) -> Result<Self, Diagnostic>;
+    }
+
+    /// Stable call selector immune to index shifting across earlier fusion passes.
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub enum CallSelector {
+        Id {
+            id: CallId,
+        },
+        OpOccurrence {
+            op: String,
+            occurrence: usize,
+        },
+    }
+
+    /// Single composable `StepGraph` optimization pass.
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub enum GraphPass {
+        ReplaceOp {
+            op: String,
+            source: PatchSource,
+        },
+        TileOp {
+            op: String,
+            dim_param: String,
+            tiles: Vec<WhenTile>,
+        },
+        FusePattern(Box<FusePatternSpec>),
+        ScheduleLanes {
+            program: String,
+            rules: Vec<LaneRule>,
+            auto_derive_after: bool,
+        },
+        SetPdl {
+            op: Option<String>,
+            launch_index: Option<usize>,
+            enable: bool,
+        },
+    }
+
+    /// Declarative source of an [`OpPatch`] inside a [`GraphPass`].
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub enum PatchSource {
+        Inline(Box<OpPatch>),
+        File {
+            patch_path: String,
+        },
+        Baseline {
+            use_baseline: bool,
+        },
+    }
+
+    /// Argument binding rule for a fused call produced by [`GraphPass::FusePattern`].
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub enum PatternArgBinding {
+        FromCall {
+            step_offset: usize,
+            param: String,
+        },
+        Literal {
+            arg: CallArg,
+        },
+    }
+
+    /// Role of a static profile manifest inside a model package's profile tree.
+    // traits: Clone, Copy, Debug, Display, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Send, Sync
+    pub enum ProfileKind {
+        Reference,
+        Optimized,
+        BatchInvariant,
+    }
+    impl ProfileKind {
+        /// Canonical lowercase snake_case representation used in TOML and CLI reports.
+        pub const fn as_str(self) -> &'static str;
+    }
+
+    /// Provenance metadata recording how a replacement kernel artifact was produced.
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub enum ProvenanceKind {
+        Authored,
+        Mined {
+            upstream: String,
+            license: String,
+            evidence_sha256: String,
+        },
+    }
+
+    /// Provenance of the active [`VerifiedStepGraph`] selected by a resolved profile.
+    // traits: Clone, Debug, Eq, PartialEq, Send, Sync
+    pub enum ResolvedGraphSource {
+        PackageDefault,
+        File(PathBuf),
+    }
+
+    /// Applies an ordered list of [`GraphPass`] transforms to `base`, prunes orphaned entities,
+    /// runs full static verification, and checks `swap_graph` compatibility against `base`.
+    pub fn apply_passes(base: &StepGraph, passes: &[GraphPass], base_dir: Option<&Path>) -> Result<VerifiedStepGraph, VerifyErrors>;
+
+    /// Applies a single [`OpPatch`] to `op_name` on `base`, prunes orphans, verifies static
+    /// correctness, and verifies `swap_graph` compatibility.
+    pub fn apply_patch(base: &StepGraph, op_name: &str, patch: &OpPatch) -> Result<VerifiedStepGraph, VerifyErrors>;
+
+    /// Extracts an existing op's current implementation and referenced modules from `base` into a
+    /// self-contained [`OpPatch`] (for example, as a baseline fallback tile in `TileOp`).
+    pub fn baseline_patch_for_op(base: &StepGraph, op_name: &str) -> Option<OpPatch>;
+
+    /// Compiles an [`OptRecipe`] over `base`, resolving relative external patch files against `base_dir`.
+    pub fn compile_recipe(base: &StepGraph, recipe: &OptRecipe, base_dir: Option<&Path>) -> Result<VerifiedStepGraph, VerifyErrors>;
+
+    /// Loads an [`OptRecipe`] from a `.toml` or `.json` file on disk.
+    pub fn load_recipe_file(path: &Path) -> Result<OptRecipe, Diagnostic>;
 
     /// Parses a raw TOML profile string with strict unknown-field and closed-tier-key rejection.
     pub fn parse_profile_str(raw_toml: &str, subject: &str) -> Result<ProfileManifest, Diagnostic>;
 
-    /// Parses a [`StepRecipe`] from JSON text.
-    pub fn parse_recipe_json(raw: &str, subject: &str) -> Result<StepRecipe, Diagnostic>;
+    /// Parses an [`OptRecipe`] from JSON text.
+    pub fn parse_recipe_json(raw: &str, subject: &str) -> Result<OptRecipe, Diagnostic>;
 
-    /// Parses a [`StepRecipe`] from TOML text.
-    pub fn parse_recipe_toml(raw: &str, subject: &str) -> Result<StepRecipe, Diagnostic>;
-
-    /// Computes a deterministic, multi-lane-safe shared-arena [`WorkspacePlan`] for `verified`.
-    pub fn plan_workspace_reuse(verified: &VerifiedStepGraph) -> WorkspacePlan;
+    /// Parses an [`OptRecipe`] from TOML text.
+    pub fn parse_recipe_toml(raw: &str, subject: &str) -> Result<OptRecipe, Diagnostic>;
 
     /// Resolves `profile_path` and its inheritance chain against `expected_package_id` and
     /// `default_graph`, collecting all static violations in a single pass.
     pub fn resolve_profile(profile_path: &Path, expected_package_id: &str, default_graph: &StepGraph) -> Result<ResolvedProfile, VerifyErrors>;
 
-    /// Computes a lowercase 64-character hex SHA-256 digest of `bytes`.
-    pub fn sha256_hex(bytes: &[u8]) -> String;
-
-    /// Splices a [`Candidate`] and runs full static verification on the resulting graph.
-    pub fn splice_and_verify(base: &StepGraph, candidate: &Candidate) -> Result<VerifiedStepGraph, VerifyErrors>;
-
-    /// Splices a single [`Candidate`] into a clone of `base`, merging modules and pruning
-    /// any modules or ops orphaned by the replacement.
-    pub fn splice_candidate(base: &StepGraph, candidate: &Candidate) -> Result<StepGraph, VerifyErrors>;
-
-    /// Tiles an op across `when` intervals and runs full static verification.
-    pub fn tile_and_verify(base: &StepGraph, op_name: &str, var: &str, tiles: &[(u64, u64, Candidate)]) -> Result<VerifiedStepGraph, VerifyErrors>;
-
-    /// Combines multiple `(min, max, Candidate)` tiles over `var` into a single `when`-tiled
-    /// implementation on `op_name`.
-    pub fn tile_op_when(base: &StepGraph, op_name: &str, var: &str, tiles: &[(u64, u64, Candidate)]) -> Result<StepGraph, VerifyErrors>;
-
-    /// Runs exhaustive single-pass static verification over `graph`, collecting every error
-    /// rather than stopping at the first failure.
-    pub fn verify(graph: StepGraph) -> Result<VerifiedStepGraph, VerifyErrors>;
-
-    /// Checks purely on CPU that `candidate` preserves every `swap_graph` invariant relative to `base`:
-    /// identical `topology`, `states`, resident `Weight`/`Source`/`Carry` buffers, and `Derive`/`Once`
-    /// programs (including their referenced ops and modules).
-    pub fn verify_swap_graph_compatible_cpu(base: &StepGraph, candidate: &StepGraph) -> Result<(), VerifyErrors>;
-
-    /// Writes a deterministic `.safetensors` file to `path` (used by tests and fixture generators).
-    pub fn write_safetensors(path: impl AsRef<Path>, tensors: &BTreeMap<String, (DType, Vec<u64>, Vec<u8>)>) -> Result<(), Diagnostic>;
+    /// Tiles `op_name` across disjoint inclusive `(min, max, OpPatch)` ranges on `dim_param`,
+    /// verifying static correctness and `swap_graph` compatibility.
+    pub fn tile_op(base: &StepGraph, op_name: &str, dim_param: &str, tiles: &[(u64, u64, OpPatch)]) -> Result<VerifiedStepGraph, VerifyErrors>;
 }
 
-/// Model-package trait contract, step batch I/O types, role projection, and state pool
-/// layout specifications.
+/// Model-package trait contract, serving-role bindings, step batch I/O types, role projection,
+/// and persistent state pool specifications.
 pub mod model {
     /// Pure mechanism backend inverted beneath generic [`Scheduler`] implementations.
     pub trait ExecutionBackend {
@@ -1239,10 +1278,13 @@ pub mod model {
         fn package_id(&self) -> &str;
         /// Advertised northbound engine capabilities (sampling, logprobs, max context, parser hint).
         fn capabilities(&self) -> Capabilities;
-        /// Opaque byte-level persistent state specifications (`Paged`, `PerSeq`, `Fixed`).
+        /// Opaque byte-level dynamic persistent state specifications (`Paged`, `PerSeq`).
         fn state_specs(&self) -> Vec<StateSpec>;
-        /// Declarative checkpoint weight binding and load-time source plan.
-        fn weight_plan(&self) -> WeightPlan;
+        /// External serving-role bindings mapping `StepGraph` buffers and programs to serving roles.
+        fn serving_bindings(&self) -> ServingBindings;
+        /// External checkpoint weight bindings mapping `Weight(External)` and `Staging` buffers to
+        /// safetensors/checkpoint source expressions.
+        fn weight_bindings(&self) -> WeightBindings;
         /// Constructs and exports conservative pure-data reference [`StepGraph`] artifacts.
         fn build_reference_graphs(&self) -> BTreeMap<String, StepGraph>;
         /// Host-side dynamic control flow selecting the active step program and staging inputs.
@@ -1441,6 +1483,19 @@ pub mod model {
         pub fn with_defaults() -> Self;
     }
 
+    /// Batch role metadata attached to a `Step` program for model-agnostic driver projection.
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct BatchRole {
+        pub tokens_var: String,
+        pub seqs_var: Option<String>,
+    }
+    impl BatchRole {
+        /// Declares a batch role tracked solely by a token-count variable.
+        pub fn tokens(tokens_var: impl Into<String>) -> Self;
+        /// Declares a batch role tracked by both token-count and sequence-count variables.
+        pub fn tokens_and_seqs(tokens_var: impl Into<String>, seqs_var: impl Into<String>) -> Self;
+    }
+
     /// Single measured bucket row inside a GPU-calibrated [`BenchLatencyTable`].
     // traits: Clone, Debug, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct BenchLatencyEntry {
@@ -1502,7 +1557,7 @@ pub mod model {
     }
 
     /// Driver bindings, persistent state specs, and capabilities projected mechanically from a
-    /// [`VerifiedStepGraph`].
+    /// [`VerifiedStepGraph`] and [`ServingBindings`].
     // traits: Clone, Debug, Eq, PartialEq, Send, Sync
     pub struct GraphRoleBindings {
         pub inputs: BTreeMap<InputRole, String>,
@@ -1513,8 +1568,8 @@ pub mod model {
     }
     impl GraphRoleBindings {
         /// Projects driver buffer bindings, persistent states, step programs, and [`Capabilities`]
-        /// from `verified`, collecting all projection errors in a single pass.
-        pub fn from_verified(verified: &VerifiedStepGraph, max_context_tokens: usize, tool_parser_hint: Option<String>) -> Result<Self, RoleBindingErrors>;
+        /// from `verified` and `serving`, collecting all projection errors in a single pass.
+        pub fn project(verified: &VerifiedStepGraph, serving: &ServingBindings, max_context_tokens: usize, tool_parser_hint: Option<String>) -> Result<Self, RoleBindingErrors>;
     }
 
     /// Error raised when a scheduler attempts an out-of-order lifecycle transition on [`RequestLedger`].
@@ -1534,8 +1589,7 @@ pub mod model {
         pub page_tiers: Vec<PageTier>,
     }
 
-    /// Projected compute program discovered from a verified graph, including the exact subset
-    /// of semantic roles and capabilities exercised by this program.
+    /// Projected compute program discovered from a verified graph and [`ServingBindings`].
     // traits: Clone, Debug, Eq, PartialEq, Send, Sync
     pub struct ProgramRoleBindings {
         pub name: String,
@@ -1604,7 +1658,7 @@ pub mod model {
         pub terminal: Option<TerminalState>,
     }
 
-    /// Single-pass collection of all projection diagnostics discovered on a [`VerifiedStepGraph`].
+    /// Single-pass collection of all projection diagnostics.
     // traits: Clone, Debug, Default, Display, Error, Eq, PartialEq, Send, Sync
     pub struct RoleBindingErrors {
         pub errors: Vec<RoleBindingError>,
@@ -1641,6 +1695,25 @@ pub mod model {
         pub cached_pages: usize,
     }
 
+    /// External serving-role binding map pairing a model package's `StepGraph` buffer and program
+    /// names with northbound serving roles.
+    // traits: Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct ServingBindings {
+        pub inputs: BTreeMap<InputRole, String>,
+        pub outputs: BTreeMap<OutputRole, String>,
+        pub program_batches: BTreeMap<String, BatchRole>,
+    }
+    impl ServingBindings {
+        /// Creates an empty [`ServingBindings`] table.
+        pub fn new() -> Self;
+        /// Binds an [`InputRole`] to buffer `buffer_name`.
+        pub fn input(self, role: InputRole, buffer_name: impl Into<String>) -> Self;
+        /// Binds an [`OutputRole`] to buffer `buffer_name`.
+        pub fn output(self, role: OutputRole, buffer_name: impl Into<String>) -> Self;
+        /// Binds a `Step` program `program_name` to `batch_role`.
+        pub fn program_batch(self, program_name: impl Into<String>, batch_role: BatchRole) -> Self;
+    }
+
     /// Host-side batch metadata handed to [`ModelPackage::plan_step`] before GPU enqueue.
     // traits: Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct StepBatch {
@@ -1673,9 +1746,11 @@ pub mod model {
     pub struct StepInputs {
         pub vars: BTreeMap<String, u64>,
         pub buffers: BTreeMap<String, Vec<u8>>,
+        // ... private fields
     }
     impl StepInputs {
-        /// Clears all variables and input buffer payloads while retaining allocations.
+        /// Clears all variables and input buffer payloads while retaining buffer heap allocations
+        /// for subsequent steps.
         pub fn clear(&mut self);
         /// Sets a dynamic scalar variable value.
         pub fn set_var(&mut self, name: impl Into<String>, value: u64);
@@ -1739,19 +1814,19 @@ pub mod model {
         pub fn estimate_nvme_fetch_us(&self, pages: usize) -> f64;
     }
 
-    /// Complete weight and load-time source plan derived from or paired with a model's `StepGraph`.
+    /// Complete weight and load-time staging plan derived from a [`VerifiedStepGraph`] paired with
+    /// external [`WeightBindings`].
     // traits: Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct WeightPlan {
         pub weights: BTreeMap<String, WeightSpec>,
-        pub sources: BTreeMap<String, WeightSpec>,
+        pub stagings: BTreeMap<String, WeightSpec>,
     }
     impl WeightPlan {
-        /// Derives the canonical [`WeightPlan`] directly from a [`VerifiedStepGraph`],
-        /// keeping the execution graph as the single source of truth.
-        pub fn from_verified(verified: &VerifiedStepGraph) -> Self;
+        /// Derives the canonical [`WeightPlan`] from `verified` and `bindings`.
+        pub fn from_verified(verified: &VerifiedStepGraph, bindings: &WeightBindings) -> Self;
     }
 
-    /// Declarative specification of one resident weight or load-time source buffer.
+    /// Declarative specification of one resident weight or load-time staging buffer.
     // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     pub struct WeightSpec {
         pub dtype: DType,
@@ -1813,6 +1888,34 @@ pub mod model {
         pub fn validate(&self, prompt_tokens: usize) -> Result<(), RejectReason>;
     }
 
+    /// Semantic input buffer role projected by the model-agnostic serving/CLI driver.
+    // traits: Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Send, Sync
+    pub enum InputRole {
+        TokenIds,
+        Positions,
+        PageTable {
+            state: String,
+        },
+        SlotIds {
+            state: String,
+        },
+        SeqLens,
+        QueryLens,
+        SamplingSeeds,
+        SamplingTemps,
+        LogitMask,
+        Custom(String),
+    }
+
+    /// Semantic output buffer role projected by the model-agnostic serving/CLI driver.
+    // traits: Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Send, Sync
+    pub enum OutputRole {
+        Logits,
+        SampledTokens,
+        Logprobs,
+        Custom(String),
+    }
+
     /// Storage tier where a cached prefix page currently resides (ordered hottest-first).
     // traits: Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, Send, Sync
     pub enum PageTier {
@@ -1862,7 +1965,7 @@ pub mod model {
     }
 
     /// Explicit rejection reason returned before admission without blocking HTTP intake.
-    // traits: Clone, Debug, Display, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    // traits: Clone, Debug, Display, Error, Eq, PartialEq, Serialize, Deserialize, Send, Sync
     #[non_exhaustive]
     pub enum RejectReason {
         EmptyPrompt,
@@ -1883,22 +1986,25 @@ pub mod model {
         },
     }
 
-    /// Errors reported when a [`VerifiedStepGraph`] lacks required driver roles or has ambiguous duplicates.
+    /// Errors reported when projecting [`ServingBindings`] onto a [`VerifiedStepGraph`].
     // traits: Clone, Debug, Display, Error, Eq, PartialEq, Send, Sync
     #[non_exhaustive]
     pub enum RoleBindingError {
         InvalidMaxContextTokens {
             actual: usize,
         },
-        DuplicateInputRole {
-            role: InputRole,
-            first_buffer: String,
-            second_buffer: String,
+        UnknownBoundBuffer {
+            role: String,
+            buffer: String,
         },
-        DuplicateOutputRole {
-            role: OutputRole,
-            first_buffer: String,
-            second_buffer: String,
+        InvalidBufferKind {
+            role: String,
+            buffer: String,
+            expected: &'static str,
+        },
+        UnknownBatchVar {
+            program: String,
+            var: String,
         },
         MissingRequiredRole {
             detail: String,
@@ -1964,10 +2070,6 @@ pub mod model {
             name: String,
             bytes_per_seq: u64,
         },
-        Fixed {
-            name: String,
-            bytes: u64,
-        },
     }
     impl StateSpec {
         /// Returns the declared state identifier.
@@ -1976,8 +2078,7 @@ pub mod model {
         pub fn validate(&self) -> Result<(), PoolError>;
         /// Returns bytes per page for [`StateSpec::Paged`], or `None` for non-paged states.
         pub fn bytes_per_page(&self) -> Result<Option<u64>, PoolError>;
-        /// Returns the unit payload byte size (one page for `Paged`, one slot for `PerSeq`,
-        /// or the full blob size for `Fixed`).
+        /// Returns the unit payload byte size (one page for `Paged`, or one slot for `PerSeq`).
         pub fn unit_bytes(&self) -> Result<u64, PoolError>;
     }
 
@@ -2015,14 +2116,13 @@ pub mod model {
     /// arena, or `Ok(None)` when no per-sequence state is declared.
     pub fn recommended_per_seq_frame_size(specs: &[StateSpec]) -> Result<Option<usize>, PoolError>;
 
-    /// Builds a [`StateDecl`] from a [`StateSpec`] so model packages declare state layouts once
-    /// and reuse them directly in `StepBuilder::state(...)`.
+    /// Builds a [`StateDecl`] from a [`StateSpec`] so model packages declare dynamic state layouts once.
     pub fn state_spec_to_decl(spec: &StateSpec, export: bool) -> StateDecl;
 
     /// Converts a pure-CPU [`StateSpec`] into its matching [`StateKind`].
     pub fn state_spec_to_kind(spec: &StateSpec) -> StateKind;
 
-    /// Derives canonical sorted [`StateSpec`] descriptors directly from a [`StepGraph`]'s `states`.
+    /// Derives canonical [`StateSpec`] descriptors directly from a [`StepGraph`]'s `states`.
     pub fn state_specs_from_graph(graph: &StepGraph) -> Vec<StateSpec>;
 }
 
@@ -2352,8 +2452,6 @@ pub mod serve {
     // traits: Send, Sync
     pub struct IncrementalDetokenizer { /* opaque */ }
     impl IncrementalDetokenizer {
-        /// Creates a new empty incremental detokenizer.
-        pub fn new(tokenizer: Arc<Tokenizer>, skip_special_tokens: bool) -> Self;
         /// Appends one generated token and returns any newly completed UTF-8 text chunk.
         pub fn push(&mut self, token_id: u32) -> Result<String, ServeError>;
         /// Flushes any trailing buffered tokens at end of generation.
@@ -2436,12 +2534,13 @@ pub mod serve {
         /// Loads `tokenizer.json` and optional `tokenizer_config.json` / `chat_template.jinja` /
         /// `config.json` from `dir`.
         pub fn from_dir(dir: &Path) -> Result<Self, ServeError>;
-        /// Constructs a [`TextFrontend`] directly from an in-memory tokenizer and template config.
-        pub fn from_parts(tokenizer: Tokenizer, config: ChatTemplateConfig) -> Result<Self, ServeError>;
+        /// Constructs a [`TextFrontend`] directly from a HuggingFace `tokenizer.json` payload and
+        /// template config without exposing `tokenizers::Tokenizer` across the public SDK boundary.
+        pub fn from_tokenizer_json(tokenizer_json: &str, config: ChatTemplateConfig) -> Result<Self, ServeError>;
         /// Default sampling hyperparameters loaded from `generation_config.json` (if any).
         pub fn default_sampling(&self) -> DefaultSampling;
-        /// Returns a cloned handle to the underlying tokenizer.
-        pub fn tokenizer(&self) -> Arc<Tokenizer>;
+        /// Looks up the numeric token ID for `token`, if present in the tokenizer vocabulary.
+        pub fn token_to_id(&self, token: &str) -> Option<u32>;
         /// Returns the set of recognized natural EOS token IDs.
         pub fn eos_token_ids(&self) -> &BTreeSet<u32>;
         /// Returns the set of special token strings declared by the loaded tokenizer.
@@ -2454,10 +2553,6 @@ pub mod serve {
         pub fn detokenize(&self, tokens: &[u32], skip_special_tokens: bool) -> Result<String, ServeError>;
         /// Creates a stateful UTF-8 safe incremental detokenizer.
         pub fn incremental_detokenizer(&self, skip_special_tokens: bool) -> IncrementalDetokenizer;
-        /// Renders a chat conversation, tokenizes it, and optionally computes exact
-        /// [`History::Boundary`] offsets for completed prior assistant turns when
-        /// `compute_turn_boundaries` is enabled (required only by engines carrying `PerSeq` state).
-        pub fn render_chat(&self, messages: &[ChatMessage], tools: Option<&[Tool]>, add_generation_prompt: bool, continue_final_message: bool, extra_kwargs: &BTreeMap<String, JsonValue>, compute_turn_boundaries: bool) -> Result<RenderedChat, ServeError>;
         /// Renders a model-agnostic [`makos_contract::ChatMessage`] conversation through the loaded
         /// chat template and tokenizer (used by standalone model packages bridging `ModelTokenizer`).
         pub fn render_contract_chat(&self, messages: &[ChatMessage], add_generation_prompt: bool, compute_turn_boundaries: bool) -> Result<RenderedChat, ServeError>;
@@ -2490,10 +2585,6 @@ pub mod serve {
         pub fn config(message: impl Into<String>) -> Self;
         /// Maps a northbound contract [`RejectReason`] into the corresponding HTTP error.
         pub fn from_reject(reason: RejectReason) -> Self;
-        /// Returns the HTTP status code associated with this error.
-        pub fn status_code(&self) -> StatusCode;
-        /// Converts this error into an OpenAI-compatible JSON [`ErrorResponse`].
-        pub fn to_error_response(&self) -> ErrorResponse;
     }
 
     /// Factory callback injected by model-package binaries to record anonymized request arrival traces

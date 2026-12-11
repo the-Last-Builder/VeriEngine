@@ -8,6 +8,8 @@
         clippy::panic,
         clippy::todo,
         clippy::unimplemented,
+        clippy::unreachable,
+        clippy::fn_params_excessive_bools,
         clippy::dbg_macro,
     )
 )]
@@ -24,8 +26,8 @@ use makos::app::{
     ModelRuntimeBundle, ModelTokenizer, is_weightless_command, run_cli_args,
     run_weightless_with_package, try_parse_cli_env,
 };
-use makos::ir::{DType, Diagnostic, ModuleKind, sha256_hex};
 use makos::model::ChatMessage;
+use makos::step::{DType, Diagnostic, ModuleKind, sha256_hex};
 use makos_model_package_template::{
     KV_STATE_NAME, REC_STATE_NAME, TOY_GRAPH_NAME, ToyKernelArtifact, ToyKernelBundle,
     ToyModelConfig, ToyModelPackage, ToyWeights,
