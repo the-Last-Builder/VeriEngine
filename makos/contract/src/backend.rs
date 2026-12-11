@@ -11,7 +11,6 @@ use makos_pool::{Checkpoint, Lease, PoolError, StateSpec};
 use makos_step::Diagnostic;
 
 use crate::scheduler::Scheduler;
-use crate::trace::AnonymizedRequestEvent;
 use crate::types::{
     Capabilities, FatalEngineError, RequestId, SamplingParams, TenantId, TokenOutput,
 };
@@ -291,14 +290,6 @@ pub trait ExecutionBackend {
     /// Polls for updated raw `params.toml` text at a step boundary (schema owned by each scheduler).
     fn poll_params_toml(&mut self) -> Option<String> {
         None
-    }
-
-    /// Optional callback recording anonymized request arrival/lifecycle events.
-    fn record_request_event(
-        &mut self,
-        _event: AnonymizedRequestEvent,
-    ) -> Result<(), FatalEngineError> {
-        Ok(())
     }
 }
 

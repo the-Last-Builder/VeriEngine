@@ -4,9 +4,7 @@
 use std::collections::BTreeMap;
 
 use makos_pool::StateSpec;
-use makos_step::{
-    BufferKind, DType, StateDecl, StateKind, StepGraph, VerifiedStepGraph, WeightOrigin,
-};
+use makos_step::{BufferKind, DType, StateKind, StepGraph, VerifiedStepGraph, WeightOrigin};
 use makos_weights::{WeightBind, WeightBindings};
 use serde::{Deserialize, Serialize};
 
@@ -175,38 +173,17 @@ impl StepInputs {
 /// Program selection returned by [`ModelPackage::plan_step`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepDispatch {
-    /// Key inside [`ModelPackage::build_reference_graphs`] identifying the active graph.
-    pub graph_name: String,
-    /// Declared `ProgramKind::Step` name inside the selected graph.
+    /// Declared `ProgramKind::Step` name inside the active graph.
     pub program_name: String,
 }
 
-/// Converts a pure-CPU [`StateSpec`] into its matching [`StateKind`].
-#[must_use]
-pub fn state_spec_to_kind(spec: &StateSpec) -> StateKind {
-    match spec {
-        StateSpec::Paged {
-            bytes_per_token,
-            tokens_per_page,
-            ..
-        } => StateKind::Paged {
-            bytes_per_token: *bytes_per_token,
-            tokens_per_page: *tokens_per_page,
-        },
-        StateSpec::PerSeq { bytes_per_seq, .. } => StateKind::PerSeq {
-            bytes_per_seq: *bytes_per_seq,
-        },
-    }
-}
-
-/// Builds a [`StateDecl`] from a [`StateSpec`] so model packages declare dynamic state layouts once.
-#[must_use]
-pub fn state_spec_to_decl(spec: &StateSpec, export: bool) -> StateDecl {
-    StateDecl {
-        name: spec.name().to_owned(),
-        kind: state_spec_to_kind(spec),
-        export,
-        shard: None,
+impl StepDispatch {
+    /// Selects `program_name` inside the active graph.
+    #[must_use]
+    pub fn program(program_name: impl Into<String>) -> Self {
+        Self {
+            program_name: program_name.into(),
+        }
     }
 }
 
@@ -255,9 +232,6 @@ pub trait ModelPackage: Send + Sync {
     /// Advertised northbound engine capabilities (sampling, logprobs, max context, parser hint).
     fn capabilities(&self) -> Capabilities;
 
-    /// Opaque byte-level dynamic persistent state specifications (`Paged`, `PerSeq`).
-    fn state_specs(&self) -> Vec<StateSpec>;
-
     /// External serving-role bindings mapping `StepGraph` buffers and programs to serving roles.
     fn serving_bindings(&self) -> ServingBindings;
 
@@ -265,8 +239,12 @@ pub trait ModelPackage: Send + Sync {
     /// safetensors/checkpoint source expressions.
     fn weight_bindings(&self) -> WeightBindings;
 
-    /// Constructs and exports conservative pure-data reference [`StepGraph`] artifacts.
-    fn build_reference_graphs(&self) -> BTreeMap<String, StepGraph>;
+    /// Returns the package's conservative pure-data reference [`StepGraph`].
+    ///
+    /// Declare distinct execution modes (such as prefill vs decode) as separate
+    /// `ProgramKind::Step` programs inside this single graph; persistent state specs are derived
+    /// directly from `graph.states`.
+    fn reference_graph(&self) -> StepGraph;
 
     /// Host-side dynamic control flow selecting the active step program and staging inputs.
     fn plan_step(&self, batch: &StepBatch, out: &mut StepInputs) -> StepDispatch;
@@ -339,5 +317,24 @@ mod tests {
         assert_eq!(plan.weights["w_derived"].size_bytes, 256);
         assert!(plan.weights["w_derived"].bind.is_none());
         assert!(plan.stagings["src_raw"].bind.is_some());
+    }
+
+    #[test]
+    fn step_graph_frame_bytes_match_makos_pool_recommended_frame_sizes() {
+        let mut b = StepBuilder::new();
+        b.paged_state("kv_l1", 1024, 16); // 16384 B
+        b.paged_state("kv_l0", 300, 16); // 4800 B -> aligned to 4864 B
+        b.per_seq_state("rec_a", 700); // aligned to 768 B
+        b.per_seq_state("rec_b", 5000); // aligned to 5120 B
+        let graph = b.build();
+
+        let specs = state_specs_from_graph(&graph);
+        let pool_paged = makos_pool::recommended_frame_size(&specs).unwrap() as u64;
+        let pool_per_seq = makos_pool::recommended_per_seq_frame_size(&specs)
+            .unwrap()
+            .unwrap() as u64;
+
+        assert_eq!(graph.paged_frame_bytes().unwrap(), Some(pool_paged));
+        assert_eq!(graph.per_seq_frame_bytes().unwrap(), Some(pool_per_seq));
     }
 }

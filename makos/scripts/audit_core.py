@@ -787,11 +787,8 @@ TIER_POLICIES: dict[str, TierPolicy] = {
             {
                 "makos-step",
                 "makos-weights",
-                "makos-opt",
                 "makos-pool",
                 "makos-contract",
-                "makos-bench",
-                "makos-sim",
                 "makos-runtime",
                 "makos-cli",
                 "makos-serve",
@@ -801,11 +798,8 @@ TIER_POLICIES: dict[str, TierPolicy] = {
             {
                 "makos-step",
                 "makos-weights",
-                "makos-opt",
                 "makos-pool",
                 "makos-contract",
-                "makos-bench",
-                "makos-sim",
                 "makos-runtime",
                 "makos-cli",
                 "makos-serve",
@@ -814,7 +808,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         allow_vericache_cuda_feature=False,
         forbidden_direct_deps=VERICACHE_INTERNAL_CRATES
         | CUDA_SYS_CRATES
-        | {"makos-cuda", "vericache"},
+        | {"makos-cuda", "vericache", "makos-opt", "makos-bench", "makos-sim"},
         forbidden_transitive_deps=CUDA_SYS_CRATES,
         forbid_vericache_cuda_per_pkg=False,
         forbid_unseeded_rng_per_pkg=False,
@@ -939,15 +933,13 @@ TIER_POLICIES: dict[str, TierPolicy] = {
     ),
     "policy-template": TierPolicy(
         name="policy-template",
-        allowed_core_deps=frozenset({"makos-contract", "makos-pool", "makos-step"}),
-        allowed_core_dev_deps=frozenset(
-            {"makos-contract", "makos-pool", "makos-step", "makos-sim"}
-        ),
+        allowed_core_deps=frozenset({"makos"}),
+        allowed_core_dev_deps=frozenset({"makos", "makos-testing"}),
         allow_vericache_cuda_feature=False,
         forbidden_direct_deps=VERICACHE_INTERNAL_CRATES
         | CUDA_SYS_CRATES
         | UNSEEDED_RNG_CRATES
-        | {"makos-cuda", "makos-runtime", "makos-cli"},
+        | {"makos-cuda", "makos-runtime", "makos-cli", "vericache"},
         forbidden_transitive_deps=CUDA_SYS_CRATES | {"makos-cuda"},
         forbid_vericache_cuda_per_pkg=True,
         forbid_unseeded_rng_per_pkg=True,
@@ -1458,10 +1450,6 @@ def audit_package(
         cur_pkg = packages_by_id.get(nid)
         if cur_pkg is not None:
             cname = cur_pkg["name"]
-            if cname in tier.forbidden_transitive_deps:
-                failures.append(
-                    f"{pkg_name} [{tier.name}]: forbidden transitive dependency `{cname}`"
-                )
             # Include both workspace members and local path dependencies (source is None) so
             # external model packages also audit path-linked makos-cuda and vericache-transfer.
             if nid in workspace_members or cur_pkg.get("source") is None:
@@ -1513,6 +1501,15 @@ def audit_package(
             f"{pkg_name} [{tier.name}]: `cargo tree` failed: {proc.stderr.strip()}"
         )
     else:
+        tree_crates: set[str] = set()
+        for line in proc.stdout.splitlines():
+            m = re.search(r"([A-Za-z0-9_-]+)\s+v\d", line)
+            if m:
+                tree_crates.add(m.group(1))
+        for banned in sorted(tree_crates & tier.forbidden_transitive_deps):
+            failures.append(
+                f"{pkg_name} [{tier.name}]: forbidden transitive dependency `{banned}`"
+            )
         if VERICACHE_INTERNALS_TREE_RE.search(proc.stdout):
             failures.append(
                 f"{pkg_name} [{tier.name}]: dependency tree resolves `vericache` with forbidden feature `internals`"

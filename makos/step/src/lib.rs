@@ -28,21 +28,25 @@ pub mod workspace_plan;
 
 use sha2::{Digest, Sha256};
 
-pub use builder::{CallBuilder, OpBuilder, ProgramBuilder, StepBuilder};
+pub use builder::{
+    CallBuilder, CollectiveLaunchBuilder, GemmLaunchBuilder, KernelLaunchBuilder, OpBuilder,
+    ProgramBuilder, StepBuilder,
+};
 pub use dtype_conv::{bf16_to_f32, f16_to_f32, f32_to_bf16};
 pub use ir::{
     Access, BufId, BufferDecl, BufferKind, CallArg, CallDecl, CallId, CollectiveOp, DType,
     Diagnostic, DimExpr, DimExprError, ErrorCategory, GroupDecl, GroupId, KernelArg, LaunchAction,
     LaunchSpec, LocalIdx, LocalTempDecl, ModuleDecl, ModuleId, ModuleKind, OpDecl, OpId, OpParam,
     OpResource, PackField, PackStruct, ParamIdx, ParamKind, ProgramDecl, ProgramId, ProgramKind,
-    ResourceSlice, ScalarConst, StateDecl, StateId, StateKind, StateShardDecl, StepGraph,
-    SwizzleMode, TensorMapDecl, VarDecl, VarId, VerifyErrors, WeightOrigin, WhenRange,
+    ResourceSlice, STATE_FRAME_ALIGNMENT_BYTES, STATE_PLANE_ALIGNMENT_BYTES, ScalarConst,
+    StateDecl, StateId, StateKind, StateShardDecl, StepGraph, SwizzleMode, TensorMapDecl, VarDecl,
+    VarId, VerifyErrors, WeightOrigin, WhenRange,
 };
 pub use schedule::{ScheduleAnalysis, VectorClock, derive_minimal_after};
 pub use verify::{
     VerifiedStepGraph, is_valid_sha256, is_valid_target_sm, parse_target_sm,
     target_sm_compatible_with_device, target_sms_compatible, tensormap_footprint_bytes, verify,
-    verify_swap_graph_compatible_cpu,
+    verify_swap_graph_compatible,
 };
 pub use workspace_plan::{
     CallLocalKey, WORKSPACE_ALIGNMENT_BYTES, WorkspacePlan, WorkspaceSlot, plan_workspace_reuse,

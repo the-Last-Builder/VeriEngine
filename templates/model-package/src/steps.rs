@@ -1,24 +1,17 @@
 //! Pure-Rust typed-ID `StepBuilder` construction of the 2-layer Toy `StepGraph` (`Init` + `Step`),
-//! external [`ServingBindings`], dynamic `plan_step` input staging, and [`OpCandidate`] builder
-//! for `swap_graph` hot reload.
+//! external [`ServingBindings`], and dynamic `plan_step` input staging.
 
 use makos::model::{
     BatchRole, InputRole, OutputRole, ServingBindings, StepBatch, StepDispatch, StepInputs,
-    recommended_frame_size, recommended_per_seq_frame_size,
 };
-use makos::opt::{OpCandidate, OpPatch, PatchProvenance, ProvenanceKind};
 use makos::step::{
-    Access, DType, DimExpr, KernelArg, LaunchAction, LaunchSpec, ModuleDecl, ModuleId, ModuleKind,
-    ParamIdx, ResourceSlice, StateKind, StepBuilder, StepGraph, VerifyErrors,
+    Access, DType, Diagnostic, DimExpr, KernelArg, ModuleDecl, ModuleKind, ResourceSlice,
+    StepBuilder, StepGraph,
 };
 
 use crate::config::ToyModelConfig;
-use crate::state::{
-    KV_STATE_NAME, REC_STATE_NAME, kv_bytes_per_token, rec_bytes_per_seq, toy_state_specs,
-};
+use crate::state::{KV_STATE_NAME, REC_STATE_NAME, kv_bytes_per_token, rec_bytes_per_seq};
 
-/// Canonical graph key inside [`makos::model::ModelPackage::build_reference_graphs`].
-pub const TOY_GRAPH_NAME: &str = "reference";
 /// Canonical `ProgramKind::Step` name inside the Toy `StepGraph`.
 pub const TOY_STEP_PROGRAM: &str = "forward_step";
 
@@ -51,7 +44,7 @@ impl ToyKernelArtifact {
         }
     }
 
-    fn to_module_decl(&self, name: &str) -> ModuleDecl {
+    pub fn to_module_decl(&self, name: &str) -> ModuleDecl {
         ModuleDecl {
             name: name.to_owned(),
             sha256: self.sha256.clone(),
@@ -93,10 +86,7 @@ pub fn toy_serving_bindings() -> ServingBindings {
     ServingBindings::new()
         .input(InputRole::TokenIds, BUF_TOK_IN)
         .input(InputRole::Positions, BUF_POS_IN)
-        .input(
-            InputRole::Custom("token_seq_indices".to_owned()),
-            BUF_SEQ_IDX_IN,
-        )
+        .input(InputRole::TokenSeqIndices, BUF_SEQ_IDX_IN)
         .input(
             InputRole::PageTable {
                 state: KV_STATE_NAME.to_owned(),
@@ -121,23 +111,12 @@ pub fn toy_serving_bindings() -> ServingBindings {
 pub fn build_toy_step_graph(
     cfg: &ToyModelConfig,
     kernels: &ToyKernelBundle,
-) -> Result<StepGraph, VerifyErrors> {
+) -> Result<StepGraph, Diagnostic> {
     let d = u64::from(cfg.hidden_size);
     let v = u64::from(cfg.vocab_size);
     let max_ctx = cfg.max_context_tokens as u64;
     let max_pages = u64::from(cfg.max_pages_per_seq());
     let tpp = u64::from(cfg.tokens_per_page);
-    let specs = toy_state_specs(cfg);
-    let page_stride_bytes = recommended_frame_size(&specs)
-        .map(|sz| sz as u64)
-        .unwrap_or_else(|_| (tpp * 2 * d * 4).next_multiple_of(4096));
-    let page_stride_elems = page_stride_bytes / 4;
-    let slot_stride_bytes = recommended_per_seq_frame_size(&specs)
-        .ok()
-        .flatten()
-        .map(|sz| sz as u64)
-        .unwrap_or_else(|| (d * 4).next_multiple_of(4096));
-    let slot_stride_elems = slot_stride_bytes / 4;
     let inv_sqrt_d = 1.0f32 / (cfg.hidden_size as f32).sqrt();
     let d_u32 = cfg.hidden_size;
 
@@ -181,24 +160,13 @@ pub fn build_toy_step_graph(
     let ws_rec = b.workspace("ws_rec", DType::F32, [DimExpr::from(v_tok), d.into()]);
     let ws_h2 = b.workspace("ws_h2", DType::F32, [DimExpr::from(v_tok), d.into()]);
 
-    // Persistent opaque dynamic state pools.
-    let kv_state = b.state(
-        KV_STATE_NAME,
-        StateKind::Paged {
-            bytes_per_token: kv_bytes_per_token(cfg),
-            tokens_per_page: cfg.tokens_per_page,
-        },
-        false,
-        None,
-    );
-    let rec_state = b.state(
-        REC_STATE_NAME,
-        StateKind::PerSeq {
-            bytes_per_seq: rec_bytes_per_seq(cfg),
-        },
-        false,
-        None,
-    );
+    // Persistent opaque dynamic state pools (single source of truth for VMM & VeriCache framing).
+    let kv_state = b.paged_state(KV_STATE_NAME, kv_bytes_per_token(cfg), cfg.tokens_per_page);
+    let rec_state = b.per_seq_state(REC_STATE_NAME, rec_bytes_per_seq(cfg));
+    let page_stride_bytes = b.paged_frame_bytes()?.unwrap_or(0);
+    let page_stride_elems = page_stride_bytes / 4;
+    let slot_stride_bytes = b.per_seq_frame_bytes()?.unwrap_or(0);
+    let slot_stride_elems = slot_stride_bytes / 4;
 
     // Modules.
     let init_mod = b.module(
@@ -285,7 +253,7 @@ pub fn build_toy_step_graph(
             n,
             k,
         )
-        .with_gemm_flags(false, true, false);
+        .trans_b(true);
     });
     let paged_attn = b.op("paged_attn", |o| {
         let qkv = o.buf("qkv", DType::F32, Access::In);
@@ -484,49 +452,6 @@ pub fn build_toy_step_graph(
     Ok(b.build())
 }
 
-/// Builds an [`OpCandidate`] splicing an alternate `residual_add` kernel module for step-boundary
-/// `Engine::swap_graph` weight-reusing hot reload.
-pub fn build_alt_residual_candidate(
-    cfg: &ToyModelConfig,
-    alt_kernel: &ToyKernelArtifact,
-) -> OpCandidate {
-    let d = u64::from(cfg.hidden_size);
-    OpCandidate {
-        op: "residual_add".to_owned(),
-        patch: OpPatch {
-            provenance: PatchProvenance {
-                kind: ProvenanceKind::Authored,
-                target_sm: alt_kernel.target_sm.clone(),
-                repro_cmd: format!("kernels/build_kernels.sh {}", alt_kernel.target_sm),
-            },
-            modules: vec![alt_kernel.to_module_decl("toy_alt_mod")],
-            locals: Vec::new(),
-            launches: vec![LaunchSpec {
-                action: LaunchAction::Kernel {
-                    module: ModuleId(0),
-                    entry: "toy_residual_add_alt".to_owned(),
-                    grid: [
-                        DimExpr::Param(ParamIdx(3)),
-                        DimExpr::Const(1),
-                        DimExpr::Const(1),
-                    ],
-                    block: [cfg.hidden_size, 1, 1],
-                    shared_mem: DimExpr::Const(0),
-                    cluster: None,
-                    pdl: false,
-                    args: vec![
-                        KernelArg::param(ParamIdx(0)),
-                        KernelArg::param(ParamIdx(1)),
-                        KernelArg::param(ParamIdx(2)),
-                        KernelArg::dim_u32(DimExpr::Param(ParamIdx(3)) * d),
-                    ],
-                },
-                when: None,
-            }],
-        },
-    }
-}
-
 /// Host-side dynamic step planner populating `StepInputs` from a [`StepBatch`].
 pub fn plan_toy_step(batch: &StepBatch, out: &mut StepInputs) -> StepDispatch {
     out.clear();
@@ -542,8 +467,5 @@ pub fn plan_toy_step(batch: &StepBatch, out: &mut StepInputs) -> StepDispatch {
     if let Some(slots) = batch.slot_ids.get(REC_STATE_NAME) {
         out.set_u32_slice(BUF_REC_SLOT_IN, slots);
     }
-    StepDispatch {
-        graph_name: TOY_GRAPH_NAME.to_owned(),
-        program_name: TOY_STEP_PROGRAM.to_owned(),
-    }
+    StepDispatch::program(TOY_STEP_PROGRAM)
 }

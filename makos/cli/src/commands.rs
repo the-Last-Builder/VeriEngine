@@ -539,7 +539,6 @@ const fn is_weightless_command(cmd: &CliCommand) -> bool {
 /// `sandbox-worker`) without opening or materializing model safetensors weights.
 pub fn run_weightless_with_package(
     package: &dyn ModelPackage,
-    default_graph_name: &str,
     artifact_roots: &[PathBuf],
     cli: &ParsedCli,
 ) -> i32 {
@@ -551,17 +550,9 @@ pub fn run_weightless_with_package(
     let start = Instant::now();
     let cmd_name = command_name(&args.command);
     let report = match &args.command {
-        CliCommand::Verify(verify_args) => exec_verify(
-            package,
-            default_graph_name,
-            artifact_roots,
-            verify_args,
-            start,
-        ),
+        CliCommand::Verify(verify_args) => exec_verify(package, artifact_roots, verify_args, start),
         CliCommand::Workload(wl_args) => exec_workload(wl_args, start),
-        CliCommand::Sandbox(sb_args) => {
-            exec_sandbox(package, default_graph_name, artifact_roots, sb_args, start)
-        }
+        CliCommand::Sandbox(sb_args) => exec_sandbox(package, artifact_roots, sb_args, start),
         other => Err(Diagnostic::caller_api(
             "run_weightless_with_package",
             "weightless subcommand (verify/workload/sandbox/sandbox-worker)",
@@ -596,12 +587,7 @@ pub fn run_cli_args(
     cli: &ParsedCli,
 ) -> i32 {
     if cli.is_weightless() {
-        return run_weightless_with_package(
-            bundle.package.as_ref(),
-            &bundle.default_graph_name,
-            &bundle.artifact_roots,
-            cli,
-        );
+        return run_weightless_with_package(bundle.package.as_ref(), &bundle.artifact_roots, cli);
     }
 
     let args = &cli.0;
@@ -696,7 +682,6 @@ fn execute_command(
     match &args.command {
         CliCommand::Verify(verify_args) => exec_verify(
             bundle.package.as_ref(),
-            &bundle.default_graph_name,
             &bundle.artifact_roots,
             verify_args,
             start,
@@ -714,7 +699,6 @@ fn execute_command(
         CliCommand::Workload(wl_args) => exec_workload(wl_args, start),
         CliCommand::Sandbox(sb_args) => exec_sandbox(
             bundle.package.as_ref(),
-            &bundle.default_graph_name,
             &bundle.artifact_roots,
             sb_args,
             start,

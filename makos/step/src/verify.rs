@@ -412,10 +412,10 @@ pub fn is_valid_sha256(s: &str) -> bool {
     is_valid_sha256_hex(s)
 }
 
-/// Statically verifies that `candidate` preserves all `Engine::swap_graph` compatibility
+/// Statically verifies that `candidate` preserves all hot-swap (`swap_graph`) compatibility
 /// invariants relative to `base`: identical topology groups, dynamic states, resident
 /// `Weight`/`Staging`/`Carry` buffers, and `Init` programs (with their invoked ops and modules).
-pub fn verify_swap_graph_compatible_cpu(
+pub fn verify_swap_graph_compatible(
     base: &StepGraph,
     candidate: &StepGraph,
 ) -> Result<(), VerifyErrors> {

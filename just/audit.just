@@ -4,7 +4,7 @@ set working-directory := '..'
 default:
     @just --list audit
 
-# Run ast-grep rule self-tests, redline scans, Cargo dependency audits, and PUBLIC_API.rs drift check for makos.
+# Run ast-grep rule self-tests, redline scans, Cargo dependency audits, and API/schema drift checks for makos.
 makos:
     script/dev exec bash -euo pipefail -c 'ast-grep test -c makos/sgconfig.yml --skip-snapshot-tests && ./makos/scripts/audit-redlines.sh && python3 makos/scripts/gen_public_api.py check .'
 
@@ -16,11 +16,11 @@ sync-clippy:
 sync-metrics:
     script/dev exec python3 makos/scripts/audit_core.py sync-metrics .
 
-# Regenerate `makos/sdk/PUBLIC_API.rs` from compiler `rustdoc` JSON.
+# Regenerate `makos/sdk/PUBLIC_API.rs`, `makos/sdk/SCHEMAS.md`, and `makos/testing/TESTING_API.rs` from compiler `rustdoc` JSON.
 sync-api:
     script/dev exec python3 makos/scripts/gen_public_api.py write .
 
-# Verify `makos/sdk/PUBLIC_API.rs` matches compiler `rustdoc` JSON byte-for-byte with zero internal leaks.
+# Verify `PUBLIC_API.rs`, `SCHEMAS.md`, and `TESTING_API.rs` match compiler `rustdoc` JSON byte-for-byte with zero leaks or doc drift.
 api:
     script/dev exec python3 makos/scripts/gen_public_api.py check .
 

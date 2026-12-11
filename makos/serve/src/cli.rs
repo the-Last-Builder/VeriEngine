@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use clap::Parser;
 use makos_contract::{
-    BaselineParams, BaselineSchedulerFactory, Diagnostic, RequestTraceSink, SchedulerFactory,
-    StepTraceSink,
+    AnonymizedRequestTraceWriter, BaselineParams, BaselineSchedulerFactory, RequestTraceSink,
+    SchedulerFactory, StepTraceSink, StepTraceWriter,
 };
 use makos_runtime::{
     GpuSchedulerConfig, ModelRuntimeBundle, resolve_graph_override, spawn_gpu_scheduler_with,
@@ -19,14 +19,6 @@ use makos_runtime::{
 use tokio::net::TcpListener;
 
 use crate::{DEFAULT_MAX_BODY_BYTES, ServeConfig, TextFrontend, serve_with_handle};
-
-/// Factory callback injected by model-package binaries when `--trace-dir` is enabled, keeping
-/// `makos-serve` and `makos-runtime` strictly free of Parquet/Arrow dependencies.
-pub type StepTraceSinkFactory = fn(&Path) -> Result<Box<dyn StepTraceSink>, Diagnostic>;
-
-/// Factory callback injected by model-package binaries to record anonymized request arrival traces
-/// (`request_trace.jsonl`) when `--trace-dir` is enabled.
-pub type RequestTraceSinkFactory = fn(&Path) -> Result<Box<dyn RequestTraceSink>, Diagnostic>;
 
 /// Model-package defaults applied when corresponding `serve` CLI flags are omitted.
 #[must_use]
@@ -125,7 +117,7 @@ pub struct ServeCliArgs {
     #[arg(long)]
     pub vericache_per_seq_nvme_frames: Option<u32>,
 
-    /// Write `(step, program, q_lens, seq_lens, step_us)` Parquet trace files to this directory.
+    /// Write `step_trace.jsonl` and `request_trace.jsonl` trace files to this directory.
     #[arg(long)]
     pub trace_dir: Option<PathBuf>,
 
@@ -141,7 +133,7 @@ pub struct ServeCliArgs {
 
 impl ServeCliArgs {
     /// Resolves a [`ServeConfig`] by overlaying explicit CLI flags onto `defaults`.
-    pub fn to_serve_config(&self, defaults: &ServeCliDefaults) -> ServeConfig {
+    pub(crate) fn to_serve_config(&self, defaults: &ServeCliDefaults) -> ServeConfig {
         let model_id = self
             .model_id
             .clone()
@@ -167,7 +159,7 @@ impl ServeCliArgs {
 
     /// Translates runtime and caching flags into a [`GpuSchedulerConfig`].
     #[must_use]
-    pub fn to_gpu_scheduler_config(&self) -> GpuSchedulerConfig {
+    pub(crate) fn to_gpu_scheduler_config(&self) -> GpuSchedulerConfig {
         GpuSchedulerConfig {
             eager_mode: self.eager,
             supports_sampling: !self.disable_sampling,
@@ -202,32 +194,34 @@ where
     }
 }
 
-fn resolve_trace_sink(
-    trace_dir: Option<&Path>,
-    trace_factory: Option<StepTraceSinkFactory>,
-) -> Result<Option<Box<dyn StepTraceSink>>, i32> {
-    match trace_dir {
-        Some(dir) => match trace_factory {
-            Some(factory) => match factory(dir) {
-                Ok(sink) => Ok(Some(sink)),
-                Err(err) => {
-                    eprintln!("error: failed to initialize step trace sink: {err}");
-                    Err(1)
-                }
-            },
-            None => {
-                eprintln!(
-                    "error: --trace-dir was requested, but this binary did not wire a StepTraceSinkFactory"
-                );
-                Err(2)
-            }
-        },
-        None => Ok(None),
-    }
+type TraceSinks = (
+    Option<Box<dyn StepTraceSink>>,
+    Option<Box<dyn RequestTraceSink>>,
+);
+
+fn open_trace_sinks(trace_dir: Option<&Path>) -> Result<TraceSinks, i32> {
+    let Some(dir) = trace_dir else {
+        return Ok((None, None));
+    };
+    let step_sink = match StepTraceWriter::create_in_dir(dir) {
+        Ok(writer) => Box::new(writer) as Box<dyn StepTraceSink>,
+        Err(err) => {
+            eprintln!("error: failed to initialize step trace writer: {err}");
+            return Err(1);
+        }
+    };
+    let req_sink = match AnonymizedRequestTraceWriter::create_in_dir(dir) {
+        Ok(writer) => Box::new(writer) as Box<dyn RequestTraceSink>,
+        Err(err) => {
+            eprintln!("error: failed to initialize request trace writer: {err}");
+            return Err(1);
+        }
+    };
+    Ok((Some(step_sink), Some(req_sink)))
 }
 
 /// Awaits either `SIGINT` (`Ctrl-C`) or (on Unix) `SIGTERM` so orchestrators and `kill` trigger
-/// graceful HTTP draining, scheduler shutdown, and `StepTraceSink` Parquet footer finalization.
+/// graceful HTTP draining, scheduler shutdown, and JSONL trace finalization.
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -258,35 +252,23 @@ async fn shutdown_signal() {
     }
 }
 
-/// Spawns the GPU scheduler thread using a custom generic [`SchedulerFactory`], optional
-/// step-trace and anonymized request-trace factories when `--trace-dir` is passed, and runs the
-/// OpenAI-compatible HTTP/SSE server until `SIGINT`/`SIGTERM` or fatal engine error.
+/// Spawns the GPU scheduler thread using a custom generic [`SchedulerFactory`], automatically
+/// writes `step_trace.jsonl` and `request_trace.jsonl` when `--trace-dir` is passed, and runs
+/// the OpenAI-compatible HTTP/SSE server until `SIGINT`/`SIGTERM` or fatal engine error.
 pub fn run_serve_cli_with_scheduler<F: SchedulerFactory>(
     bundle: ModelRuntimeBundle,
     frontend: Arc<TextFrontend>,
     args: &ServeCliArgs,
     defaults: &ServeCliDefaults,
     scheduler_factory: F,
-    trace_factory: Option<StepTraceSinkFactory>,
-    request_trace_factory: Option<RequestTraceSinkFactory>,
 ) -> i32 {
     let serve_cfg = args.to_serve_config(defaults);
     let gpu_cfg = args.to_gpu_scheduler_config();
     let model_id = serve_cfg.model_id.clone();
 
-    let trace_sink = match resolve_trace_sink(args.trace_dir.as_deref(), trace_factory) {
-        Ok(sink) => sink,
+    let (trace_sink, request_trace_sink) = match open_trace_sinks(args.trace_dir.as_deref()) {
+        Ok(sinks) => sinks,
         Err(code) => return code,
-    };
-    let request_trace_sink = match (args.trace_dir.as_deref(), request_trace_factory) {
-        (Some(dir), Some(factory)) => match factory(dir) {
-            Ok(sink) => Some(sink),
-            Err(err) => {
-                eprintln!("error: failed to initialize request trace sink: {err}");
-                return 1;
-            }
-        },
-        _ => None,
     };
 
     let override_graph =
@@ -363,10 +345,11 @@ pub fn run_serve_cli_with_scheduler<F: SchedulerFactory>(
 }
 
 /// Spawns the GPU scheduler thread, starts the multi-threaded Tokio runtime, binds the HTTP
-/// listener, and runs the OpenAI-compatible HTTP/SSE server until `Ctrl-C` or fatal engine error.
+/// listener, and runs the OpenAI-compatible HTTP/SSE server until `SIGINT`/`SIGTERM` or fatal
+/// engine error.
 ///
-/// When `--trace-dir` is passed on `args`, constructs the [`StepTraceSink`] via `trace_factory`
-/// (failing explicitly with exit code `2` if no factory was supplied).
+/// When `--trace-dir` is passed on `args`, automatically records `step_trace.jsonl` and
+/// `request_trace.jsonl` inside that directory.
 ///
 /// Returns exit code `0` on clean shutdown or non-zero on startup/runtime error.
 pub fn run_serve_cli(
@@ -374,7 +357,6 @@ pub fn run_serve_cli(
     frontend: Arc<TextFrontend>,
     args: &ServeCliArgs,
     defaults: &ServeCliDefaults,
-    trace_factory: Option<StepTraceSinkFactory>,
 ) -> i32 {
     let gpu_cfg = args.to_gpu_scheduler_config();
     let default_params = BaselineParams {
@@ -393,15 +375,7 @@ pub fn run_serve_cli(
             return 1;
         }
     };
-    run_serve_cli_with_scheduler(
-        bundle,
-        frontend,
-        args,
-        defaults,
-        factory,
-        trace_factory,
-        None,
-    )
+    run_serve_cli_with_scheduler(bundle, frontend, args, defaults, factory)
 }
 
 #[cfg(test)]
@@ -500,59 +474,18 @@ mod tests {
     }
 
     #[test]
-    fn resolve_trace_sink_handles_disabled_missing_failing_and_valid_factories() {
-        struct NoopSink;
-        impl StepTraceSink for NoopSink {
-            fn record_step(
-                &mut self,
-                _step: u64,
-                _program: &str,
-                _q_lens: &[u32],
-                _seq_lens: &[u32],
-                _step_us: u64,
-            ) -> Result<(), Diagnostic> {
-                Ok(())
-            }
+    fn open_trace_sinks_creates_step_and_request_jsonl_writers_when_enabled() {
+        assert!(matches!(open_trace_sinks(None), Ok((None, None))));
 
-            fn finish(&mut self) -> Result<(), Diagnostic> {
-                Ok(())
-            }
-        }
-
-        fn ok_factory(_dir: &Path) -> Result<Box<dyn StepTraceSink>, Diagnostic> {
-            Ok(Box::new(NoopSink))
-        }
-
-        fn failing_factory(_dir: &Path) -> Result<Box<dyn StepTraceSink>, Diagnostic> {
-            Err(Diagnostic::caller_api(
-                "trace_dir",
-                "writable trace directory",
-                "injected test error",
-                "synthetic factory failure",
-            ))
-        }
-
-        // Disabled `--trace-dir` returns Ok(None) regardless of factory presence.
-        assert!(resolve_trace_sink(None, None).unwrap().is_none());
-        assert!(
-            resolve_trace_sink(None, Some(failing_factory))
-                .unwrap()
-                .is_none()
-        );
-
-        let dir = Path::new("/tmp/unused-trace-dir");
-        // Missing factory fails closed with exit code 2.
-        assert_eq!(resolve_trace_sink(Some(dir), None).err(), Some(2));
-        // Failing factory returns exit code 1.
-        assert_eq!(
-            resolve_trace_sink(Some(dir), Some(failing_factory)).err(),
-            Some(1)
-        );
-        // Valid factory produces an active sink.
-        assert!(
-            resolve_trace_sink(Some(dir), Some(ok_factory))
-                .unwrap()
-                .is_some()
-        );
+        let dir = std::env::temp_dir().join(format!("makos-serve-trace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (step_sink, req_sink) = open_trace_sinks(Some(&dir)).expect("open trace sinks");
+        assert!(step_sink.is_some());
+        assert!(req_sink.is_some());
+        drop(step_sink);
+        drop(req_sink);
+        assert!(dir.join("step_trace.jsonl").is_file());
+        assert!(dir.join("request_trace.jsonl").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

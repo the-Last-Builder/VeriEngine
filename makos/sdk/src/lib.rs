@@ -15,30 +15,30 @@
     )
 )]
 
-//! Curated public SDK facade for standalone `makos` model packages.
+//! Curated public SDK facade for standalone `makos` model packages and pure-CPU scheduling
+//! policies.
 //!
-//! Model-package production code (`src/`) depends exclusively on this crate (`makos`) rather than
-//! internal `makos-*` workspace crates, keeping runtime internals (`VeriCache`, `Pool`, `Engine`,
-//! `VmmStatePool`, `GpuModelRunner`) physically inaccessible at compile time.
+//! Default features are 100% pure-CPU and zero-CUDA (`step`, `weights`, `model`, `policy`).
+//! Opt into `feature = "cli"` for standalone `makos` CLI binaries (`app`) and `feature = "serve"`
+//! for OpenAI-compatible HTTP/SSE serving (`serve`).
 //!
-//! For a single-file, compiler-verified signature overview (analogous to a C/C++ public header),
-//! see `makos/sdk/PUBLIC_API.rs`.
+//! For compiler-verified single-file interface references, see `makos/sdk/PUBLIC_API.rs` and
+//! `makos/sdk/SCHEMAS.md`.
 
-/// Minimal orthogonal single-step GPU command buffer IR, typed-ID builders, static verification,
-/// dependency scheduling, and workspace arena planning.
+/// Minimal orthogonal single-step GPU command buffer IR, typed-ID builders, and static verification.
 pub mod step {
     #[doc(inline)]
     pub use makos_step::{
         Access, BufId, BufferDecl, BufferKind, CallArg, CallBuilder, CallDecl, CallId,
-        CallLocalKey, CollectiveOp, DType, Diagnostic, DimExpr, DimExprError, ErrorCategory,
-        GroupDecl, GroupId, KernelArg, LaunchAction, LaunchSpec, LocalIdx, LocalTempDecl,
-        ModuleDecl, ModuleId, ModuleKind, OpBuilder, OpDecl, OpId, OpParam, OpResource, PackField,
-        PackStruct, ParamIdx, ParamKind, ProgramBuilder, ProgramDecl, ProgramId, ProgramKind,
-        ResourceSlice, ScalarConst, ScheduleAnalysis, StateDecl, StateId, StateKind,
-        StateShardDecl, StepBuilder, StepGraph, SwizzleMode, TensorMapDecl, VarDecl, VarId,
-        VectorClock, VerifiedStepGraph, VerifyErrors, WORKSPACE_ALIGNMENT_BYTES, WeightOrigin,
-        WhenRange, WorkspacePlan, WorkspaceSlot, derive_minimal_after, plan_workspace_reuse,
-        sha256_hex, verify, verify_swap_graph_compatible_cpu,
+        CollectiveLaunchBuilder, CollectiveOp, DType, Diagnostic, DimExpr, DimExprError,
+        ErrorCategory, GemmLaunchBuilder, GroupDecl, GroupId, KernelArg, KernelLaunchBuilder,
+        LaunchAction, LaunchSpec, LocalIdx, LocalTempDecl, ModuleDecl, ModuleId, ModuleKind,
+        OpBuilder, OpDecl, OpId, OpParam, OpResource, PackField, PackStruct, ParamIdx, ParamKind,
+        ProgramBuilder, ProgramDecl, ProgramId, ProgramKind, ResourceSlice,
+        STATE_FRAME_ALIGNMENT_BYTES, STATE_PLANE_ALIGNMENT_BYTES, ScalarConst, StateDecl, StateId,
+        StateKind, StateShardDecl, StepBuilder, StepGraph, SwizzleMode, TensorMapDecl, VarDecl,
+        VarId, VerifiedStepGraph, VerifyErrors, WeightOrigin, WhenRange, sha256_hex, verify,
+        verify_swap_graph_compatible,
     };
 }
 
@@ -50,62 +50,43 @@ pub mod weights {
     };
 }
 
-/// Composable `StepGraph` optimization passes (`OpPatch`, `GraphPass`, `OptRecipe`), static
-/// `profiles/*.toml` inheritance resolution, and `kernel_index/<family>.toml` validation.
-pub mod opt {
-    #[doc(inline)]
-    pub use makos_opt::{
-        BaselineSpec, BaselineTier, CallSelector, FusePatternSpec, GraphPass, KernelIndexFamily,
-        KernelIndexManifest, KernelPickEntry, KernelVariantEntry, LaneRule, OpCandidate, OpPatch,
-        OptRecipe, PatchProvenance, PatchSource, PatternArgBinding, ProfileGates, ProfileHeader,
-        ProfileKind, ProfileManifest, ProvenanceKind, ResolvedBaseline, ResolvedGraphSource,
-        ResolvedProfile, WhenTile, apply_passes, apply_patch, baseline_patch_for_op,
-        compile_recipe, format_kernel_index_toml, load_recipe_file, parse_kernel_index_toml,
-        parse_profile_str, parse_recipe_json, parse_recipe_toml, resolve_profile, tile_op,
-        validate_kernel_index,
-    };
-}
-
-/// Model-package trait contract, serving-role bindings, step batch I/O types, role projection,
-/// and persistent state pool specifications.
+/// Model-package contract, serving-role bindings, step batch I/O, and tokenizer hooks.
 pub mod model {
     #[doc(inline)]
     pub use makos_contract::{
-        AbortFlag, AnonymizedRequestEvent, BackendInfo, BackendPoolStats, BaselineParams,
-        BaselineScheduler, BaselineSchedulerFactory, BatchRole, BenchLatencyEntry,
-        BenchLatencyTable, Capabilities, ChatMessage, ChatRole, ExecutionBackend, FatalEngineError,
-        FinishReason, GraphRoleBindings, History, InputRole, LedgerError, ModelPackage, OutputRole,
-        PageTier, PrefixProbe, ProgramRoleBindings, QueuedRequest, RejectReason, RequestId,
-        RequestLedger, RequestTraceSink, RequestUpdate, RoleBindingError, RoleBindingErrors,
-        SamplingParams, Scheduler, SchedulerFactory, SchedulerMetrics, ServingBindings,
-        StateCheckpoint, StateLease, StepBatch, StepDispatch, StepExecOutput, StepInputs, StepItem,
-        StepOutputs, StepTraceSink, TenantId, TerminalState, TokenOutput, VeriCacheCurve,
-        WeightPlan, WeightSpec, format_request_trace_jsonl, pack_page_tables,
-        parse_request_trace_jsonl, plan_per_seq_snapshot_targets, state_spec_to_decl,
-        state_spec_to_kind, state_specs_from_graph,
+        BatchRole, Capabilities, ChatMessage, ChatRole, History, InputRole, ModelPackage,
+        ModelTokenizer, OutputRole, SamplingParams, ServingBindings, StepBatch, StepDispatch,
+        StepInputs, pack_page_tables,
     };
     #[doc(inline)]
-    pub use makos_pool::{
-        Denied, NULL_SLOT_ID, PoolError, StateShard, StateSpec, recommended_frame_size,
-        recommended_per_seq_frame_size,
-    };
+    pub use makos_pool::NULL_SLOT_ID;
 }
 
-/// Standalone CLI runner entrypoints, runtime bundle configuration, offline tokenizer hook, and
-/// JSONL trace recording.
+/// Pure-CPU Sans-IO scheduling and persistent-cache policy contract (`Scheduler<B: ExecutionBackend>`).
+pub mod policy {
+    #[doc(inline)]
+    pub use makos_contract::{
+        AbortFlag, BackendInfo, BackendPoolStats, BaselineParams, BaselineScheduler,
+        BaselineSchedulerFactory, ExecutionBackend, FatalEngineError, FinishReason, LedgerError,
+        PageTier, PrefixProbe, QueuedRequest, RejectReason, RequestId, RequestLedger,
+        RequestUpdate, Scheduler, SchedulerFactory, SchedulerMetrics, StateCheckpoint, StateLease,
+        StepExecOutput, StepItem, StepOutputs, TenantId, TerminalState, TokenOutput,
+        plan_per_seq_snapshot_targets,
+    };
+    #[doc(inline)]
+    pub use makos_pool::{Denied, PoolError, StateSpec};
+}
+
+/// Standalone CLI runner entrypoints and runtime bundle configuration (`feature = "cli"`).
 #[cfg(feature = "cli")]
 pub mod app {
     #[doc(inline)]
-    pub use makos_bench::StepTraceWriter;
-    #[doc(inline)]
     pub use makos_cli::{
-        ModelTokenizer, ParsedCli, run_cli_args, run_cli_with_bundle, run_weightless_with_package,
+        ParsedCli, run_cli_args, run_cli_with_bundle, run_weightless_with_package,
         try_parse_cli_env, try_parse_cli_from,
     };
     #[doc(inline)]
-    pub use makos_runtime::{GpuSchedulerConfig, ModelRuntimeBundle, ShapeBucketingConfig};
-    #[doc(inline)]
-    pub use makos_sim::AnonymizedRequestTraceWriter;
+    pub use makos_runtime::ModelRuntimeBundle;
 }
 
 /// Optional OpenAI-compatible HTTP/SSE serving CLI and text frontend (`feature = "serve"`).
@@ -113,9 +94,8 @@ pub mod app {
 pub mod serve {
     #[doc(inline)]
     pub use makos_serve::{
-        ChatTemplateConfig, DefaultSampling, IncrementalDetokenizer, RenderedChat,
-        RequestTraceSinkFactory, ServeCliArgs, ServeCliDefaults, ServeConfig, ServeError,
-        StepTraceSinkFactory, TextFrontend, run_serve_cli, run_serve_cli_with_scheduler,
+        ChatTemplateConfig, DefaultSampling, IncrementalDetokenizer, RenderedChat, ServeCliArgs,
+        ServeCliDefaults, ServeError, TextFrontend, run_serve_cli, run_serve_cli_with_scheduler,
         try_parse_serve_cli_from,
     };
 }

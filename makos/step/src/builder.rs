@@ -2,11 +2,11 @@
 //! [`ProgramDecl`], and [`CallDecl`] specifications with compile-time handle safety.
 
 use crate::ir::{
-    Access, BufId, BufferDecl, BufferKind, CallArg, CallDecl, CallId, CollectiveOp, DType, DimExpr,
-    GroupDecl, GroupId, KernelArg, LaunchAction, LaunchSpec, LocalIdx, LocalTempDecl, ModuleDecl,
-    ModuleId, ModuleKind, OpDecl, OpId, OpParam, ParamIdx, ParamKind, ProgramDecl, ProgramId,
-    ProgramKind, ResourceSlice, ScalarConst, StateDecl, StateId, StateKind, StateShardDecl,
-    StepGraph, VarDecl, VarId, VerifyErrors, WeightOrigin, WhenRange,
+    Access, BufId, BufferDecl, BufferKind, CallArg, CallDecl, CallId, CollectiveOp, DType,
+    Diagnostic, DimExpr, GroupDecl, GroupId, KernelArg, LaunchAction, LaunchSpec, LocalIdx,
+    LocalTempDecl, ModuleDecl, ModuleId, ModuleKind, OpDecl, OpId, OpParam, ParamIdx, ParamKind,
+    ProgramDecl, ProgramId, ProgramKind, ResourceSlice, ScalarConst, StateDecl, StateId, StateKind,
+    StateShardDecl, StepGraph, VarDecl, VarId, VerifyErrors, WeightOrigin, WhenRange,
 };
 use crate::verify::{VerifiedStepGraph, verify};
 
@@ -224,6 +224,41 @@ impl StepBuilder {
         id
     }
 
+    /// Declares a local non-exported, unsharded [`StateKind::Paged`] persistent state pool.
+    pub fn paged_state(
+        &mut self,
+        name: impl Into<String>,
+        bytes_per_token: u64,
+        tokens_per_page: u32,
+    ) -> StateId {
+        self.state(
+            name,
+            StateKind::Paged {
+                bytes_per_token,
+                tokens_per_page,
+            },
+            false,
+            None,
+        )
+    }
+
+    /// Declares a local non-exported, unsharded [`StateKind::PerSeq`] persistent state pool.
+    pub fn per_seq_state(&mut self, name: impl Into<String>, bytes_per_seq: u64) -> StateId {
+        self.state(name, StateKind::PerSeq { bytes_per_seq }, false, None)
+    }
+
+    /// Computes the merged physical frame stride in bytes across all [`StateKind::Paged`] states
+    /// declared so far (128 B plane alignment, 4096 B frame alignment).
+    pub fn paged_frame_bytes(&self) -> Result<Option<u64>, Diagnostic> {
+        self.graph.paged_frame_bytes()
+    }
+
+    /// Computes the merged physical frame stride in bytes across all [`StateKind::PerSeq`] states
+    /// declared so far (128 B plane alignment, 4096 B frame alignment).
+    pub fn per_seq_frame_bytes(&self) -> Result<Option<u64>, Diagnostic> {
+        self.graph.per_seq_frame_bytes()
+    }
+
     /// Declares a content-addressed `.cubin` or `.nv_fatbin` device module.
     pub fn module(
         &mut self,
@@ -372,7 +407,7 @@ impl OpBuilder {
         idx
     }
 
-    /// Appends a bare CUDA kernel launch.
+    /// Appends a bare CUDA kernel launch and returns a typed [`KernelLaunchBuilder`].
     pub fn kernel(
         &mut self,
         module: ModuleId,
@@ -380,7 +415,7 @@ impl OpBuilder {
         grid: [DimExpr; 3],
         block: [u32; 3],
         args: Vec<KernelArg>,
-    ) -> &mut LaunchSpec {
+    ) -> KernelLaunchBuilder<'_> {
         self.launches.push(LaunchSpec {
             when: None,
             action: LaunchAction::Kernel {
@@ -395,7 +430,7 @@ impl OpBuilder {
             },
         });
         let last = self.launches.len() - 1;
-        &mut self.launches[last]
+        KernelLaunchBuilder(&mut self.launches[last])
     }
 
     /// Appends a 1D-grid/1D-block bare CUDA kernel launch (`grid = [gx, 1, 1]`, `block = [bx, 1, 1]`).
@@ -406,7 +441,7 @@ impl OpBuilder {
         grid_x: impl Into<DimExpr>,
         block_x: u32,
         args: Vec<KernelArg>,
-    ) -> &mut LaunchSpec {
+    ) -> KernelLaunchBuilder<'_> {
         self.kernel(
             module,
             entry,
@@ -416,7 +451,8 @@ impl OpBuilder {
         )
     }
 
-    /// Appends a structured cuBLASLt GEMM action (`D = op(A) @ op(B)`).
+    /// Appends a structured cuBLASLt GEMM action (`D = op(A) @ op(B)`) and returns a typed
+    /// [`GemmLaunchBuilder`].
     pub fn gemm(
         &mut self,
         a: ResourceSlice,
@@ -425,7 +461,7 @@ impl OpBuilder {
         m: impl Into<DimExpr>,
         n: impl Into<DimExpr>,
         k: impl Into<DimExpr>,
-    ) -> &mut LaunchSpec {
+    ) -> GemmLaunchBuilder<'_> {
         self.launches.push(LaunchSpec {
             when: None,
             action: LaunchAction::Gemm {
@@ -441,10 +477,11 @@ impl OpBuilder {
             },
         });
         let last = self.launches.len() - 1;
-        &mut self.launches[last]
+        GemmLaunchBuilder(&mut self.launches[last])
     }
 
-    /// Appends a structured cross-GPU collective action (`lane 0` enforced by verifier).
+    /// Appends a structured cross-GPU collective action (`lane 0` enforced by verifier) and
+    /// returns a typed [`CollectiveLaunchBuilder`].
     pub fn collective(
         &mut self,
         op: CollectiveOp,
@@ -452,7 +489,7 @@ impl OpBuilder {
         src: ResourceSlice,
         dst: ResourceSlice,
         count: impl Into<DimExpr>,
-    ) -> &mut LaunchSpec {
+    ) -> CollectiveLaunchBuilder<'_> {
         self.launches.push(LaunchSpec {
             when: None,
             action: LaunchAction::Collective {
@@ -464,7 +501,7 @@ impl OpBuilder {
             },
         });
         let last = self.launches.len() - 1;
-        &mut self.launches[last]
+        CollectiveLaunchBuilder(&mut self.launches[last])
     }
 
     /// Appends a pre-built [`LaunchSpec`].
@@ -482,55 +519,91 @@ impl OpBuilder {
     }
 }
 
-impl LaunchSpec {
+/// Typed configurator for a bare CUDA kernel [`LaunchSpec`] appended via [`OpBuilder::kernel`].
+pub struct KernelLaunchBuilder<'a>(&'a mut LaunchSpec);
+
+impl KernelLaunchBuilder<'_> {
     /// Attaches an inclusive `when` range on op `Dim` parameter `param`.
-    pub fn with_when(&mut self, param: ParamIdx, min: u64, max: u64) -> &mut Self {
-        self.when = Some(WhenRange { param, min, max });
+    pub fn when(&mut self, param: ParamIdx, min: u64, max: u64) -> &mut Self {
+        self.0.when = Some(WhenRange { param, min, max });
         self
     }
 
-    /// Configures dynamic shared memory bytes on a `Kernel` action.
-    pub fn with_shared_mem(&mut self, bytes: impl Into<DimExpr>) -> &mut Self {
-        if let LaunchAction::Kernel { shared_mem, .. } = &mut self.action {
+    /// Configures dynamic shared memory bytes on this kernel launch.
+    pub fn shared_mem(&mut self, bytes: impl Into<DimExpr>) -> &mut Self {
+        if let LaunchAction::Kernel { shared_mem, .. } = &mut self.0.action {
             *shared_mem = bytes.into();
         }
         self
     }
 
-    /// Configures thread-block cluster dimensions on a `Kernel` action.
-    pub fn with_cluster(&mut self, dims: [u32; 3]) -> &mut Self {
-        if let LaunchAction::Kernel { cluster, .. } = &mut self.action {
+    /// Configures thread-block cluster dimensions on this kernel launch.
+    pub fn cluster(&mut self, dims: [u32; 3]) -> &mut Self {
+        if let LaunchAction::Kernel { cluster, .. } = &mut self.0.action {
             *cluster = Some(dims);
         }
         self
     }
 
-    /// Enables or disables Programmatic Dependent Launch (`pdl`) on a `Kernel` action.
-    pub fn with_pdl(&mut self, enable: bool) -> &mut Self {
-        if let LaunchAction::Kernel { pdl, .. } = &mut self.action {
+    /// Enables or disables Programmatic Dependent Launch (`pdl`) on this kernel launch.
+    pub fn pdl(&mut self, enable: bool) -> &mut Self {
+        if let LaunchAction::Kernel { pdl, .. } = &mut self.0.action {
             *pdl = enable;
         }
         self
     }
+}
 
-    /// Configures transpose / accumulate flags on a `Gemm` action.
-    pub fn with_gemm_flags(
-        &mut self,
-        trans_a_flag: bool,
-        trans_b_flag: bool,
-        accumulate_flag: bool,
-    ) -> &mut Self {
-        if let LaunchAction::Gemm {
-            trans_a,
-            trans_b,
-            accumulate,
-            ..
-        } = &mut self.action
-        {
-            *trans_a = trans_a_flag;
-            *trans_b = trans_b_flag;
-            *accumulate = accumulate_flag;
+/// Typed configurator for a cuBLASLt GEMM [`LaunchSpec`] appended via [`OpBuilder::gemm`].
+pub struct GemmLaunchBuilder<'a>(&'a mut LaunchSpec);
+
+impl GemmLaunchBuilder<'_> {
+    /// Attaches an inclusive `when` range on op `Dim` parameter `param`.
+    pub fn when(&mut self, param: ParamIdx, min: u64, max: u64) -> &mut Self {
+        self.0.when = Some(WhenRange { param, min, max });
+        self
+    }
+
+    /// Enables or disables transposition of operand `A`.
+    pub fn trans_a(&mut self, enable: bool) -> &mut Self {
+        if let LaunchAction::Gemm { trans_a, .. } = &mut self.0.action {
+            *trans_a = enable;
         }
+        self
+    }
+
+    /// Enables or disables transposition of operand `B`.
+    pub fn trans_b(&mut self, enable: bool) -> &mut Self {
+        if let LaunchAction::Gemm { trans_b, .. } = &mut self.0.action {
+            *trans_b = enable;
+        }
+        self
+    }
+
+    /// Enables or disables accumulation into output `D` (`D += op(A) @ op(B)`).
+    pub fn accumulate(&mut self, enable: bool) -> &mut Self {
+        if let LaunchAction::Gemm { accumulate, .. } = &mut self.0.action {
+            *accumulate = enable;
+        }
+        self
+    }
+}
+
+/// Typed configurator for a cross-GPU collective [`LaunchSpec`] appended via [`OpBuilder::collective`].
+pub struct CollectiveLaunchBuilder<'a>(&'a mut LaunchSpec);
+
+impl CollectiveLaunchBuilder<'_> {
+    /// Attaches an inclusive `when` range on op `Dim` parameter `param`.
+    pub fn when(&mut self, param: ParamIdx, min: u64, max: u64) -> &mut Self {
+        self.0.when = Some(WhenRange { param, min, max });
+        self
+    }
+}
+
+impl LaunchSpec {
+    /// Attaches an inclusive `when` range on op `Dim` parameter `param`.
+    pub fn with_when(&mut self, param: ParamIdx, min: u64, max: u64) -> &mut Self {
+        self.when = Some(WhenRange { param, min, max });
         self
     }
 }
@@ -820,5 +893,65 @@ mod tests {
         assert_eq!(plan.slots.len(), 2);
         assert_eq!(plan.local_slots.len(), 2);
         assert!(plan.saved_bytes() > 0);
+    }
+
+    #[test]
+    fn builder_state_frame_strides_and_typed_launch_builders_match_expected_ir() {
+        let sha = "a".repeat(64);
+        let mut g = StepBuilder::new();
+        assert_eq!(g.paged_frame_bytes().unwrap(), None);
+        assert_eq!(g.per_seq_frame_bytes().unwrap(), None);
+
+        g.paged_state("kv_b", 256, 8); // 2048 B
+        g.paged_state("kv_a", 64, 8); // 512 B
+        g.per_seq_state("rec", 128);
+        assert_eq!(g.paged_frame_bytes().unwrap(), Some(4096));
+        assert_eq!(g.per_seq_frame_bytes().unwrap(), Some(4096));
+
+        let m0 = g.module("m0", sha, "m0.cubin", ModuleKind::Cubin, "sm_120");
+        let op = g.op("typed_launches", |o| {
+            let a = o.buf("a", DType::F32, Access::In);
+            let b = o.buf("b", DType::F32, Access::In);
+            let d = o.buf("d", DType::F32, Access::Out);
+            let m = o.dim("m");
+            o.kernel_1d(m0, "k", m, 64, vec![KernelArg::param(a)])
+                .when(m, 1, 16)
+                .shared_mem(1024u64)
+                .cluster([2, 1, 1])
+                .pdl(true);
+            o.gemm(
+                ResourceSlice::param(a),
+                ResourceSlice::param(b),
+                ResourceSlice::param(d),
+                m,
+                8,
+                8,
+            )
+            .when(m, 17, 64)
+            .trans_a(false)
+            .trans_b(true)
+            .accumulate(true);
+        });
+        let graph = g.build();
+        let decl = graph.op(op).expect("op decl");
+        assert_eq!(decl.launches.len(), 2);
+        assert!(matches!(
+            &decl.launches[0].action,
+            LaunchAction::Kernel {
+                shared_mem: DimExpr::Const(1024),
+                cluster: Some([2, 1, 1]),
+                pdl: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &decl.launches[1].action,
+            LaunchAction::Gemm {
+                trans_a: false,
+                trans_b: true,
+                accumulate: true,
+                ..
+            }
+        ));
     }
 }

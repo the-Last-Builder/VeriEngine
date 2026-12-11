@@ -437,9 +437,21 @@ pub struct ChatMessage {
     pub content: String,
 }
 
+/// Minimal model-supplied tokenizer hook bridging CLI/corpus text inputs and token IDs
+/// while keeping the shared core 100% model-agnostic and frontend-free.
+pub trait ModelTokenizer: Send + Sync {
+    /// Encodes a structured chat conversation into rendered model prompt tokens.
+    fn encode_conversation(&self, messages: &[ChatMessage]) -> Result<Vec<u32>, Diagnostic>;
+
+    /// Encodes a plain user text string into rendered prompt tokens (for `run --prompt`).
+    fn encode_text(&self, text: &str) -> Result<Vec<u32>, Diagnostic>;
+
+    /// Decodes generated token IDs back into human-readable text.
+    fn decode_tokens(&self, tokens: &[u32]) -> Result<String, Diagnostic>;
+}
+
 /// Sink receiving per-step scheduled sequence shapes `(step, program, q_lens, seq_lens, step_us)`
-/// for offline workload synthesis and fidelity self-checking without coupling online runtimes or
-/// servers to Parquet/Arrow crates.
+/// for offline workload synthesis and fidelity self-checking.
 pub trait StepTraceSink: Send {
     /// Records one scheduled batch's logical step, dispatched program name, per-sequence
     /// `(query_len, seq_len)` vectors, and measured GPU step latency in microseconds.

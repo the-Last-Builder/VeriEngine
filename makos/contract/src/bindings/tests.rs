@@ -105,8 +105,9 @@ fn projects_serving_bindings_and_capabilities_from_verified_graph() {
         state: "kv".to_owned(),
     });
     let errs = GraphRoleBindings::project(&verified, &bad_serving, 2048, None).unwrap_err();
-    assert!(errs.errors.iter().any(|e| matches!(
-        e,
-        RoleBindingError::MissingRequiredRole { detail } if detail.contains("PageTable")
-    )));
+    assert!(
+        errs.diagnostics
+            .iter()
+            .any(|d| d.message.contains("PageTable"))
+    );
 }

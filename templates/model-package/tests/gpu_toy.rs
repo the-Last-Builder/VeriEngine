@@ -17,23 +17,67 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use makos::model::{ModelPackage, StepBatch, StepInputs, recommended_frame_size};
-use makos::opt::apply_patch;
+use makos::model::{ModelPackage, StepBatch, StepInputs};
 use makos::step::{
-    DType, Diagnostic, DimExpr, ErrorCategory, KernelArg, LaunchAction, ModuleKind, ParamIdx,
-    sha256_hex, verify,
+    DType, Diagnostic, DimExpr, ErrorCategory, KernelArg, LaunchAction, LaunchSpec, ModuleId,
+    ModuleKind, ParamIdx, sha256_hex, verify,
 };
 use makos::weights::RankAssignment;
 use makos_model_package_template::{
-    BUF_LOGITS_OUT, KV_STATE_NAME, REC_STATE_NAME, TOY_GRAPH_NAME, TOY_STEP_PROGRAM,
-    ToyKernelArtifact, ToyKernelBundle, ToyModelConfig, ToyModelPackage, ToyOracle, ToyWeights,
-    build_alt_residual_candidate, build_toy_step_graph, pack_page_tables,
+    BUF_LOGITS_OUT, KV_STATE_NAME, REC_STATE_NAME, TOY_STEP_PROGRAM, ToyKernelArtifact,
+    ToyKernelBundle, ToyModelConfig, ToyModelPackage, ToyOracle, ToyWeights, build_toy_step_graph,
+    pack_page_tables,
 };
-use makos_testing::pool::{KeyNamespace, Pool, PoolConfig, TierKind, layout_fingerprint};
+use makos_testing::opt::{OpCandidate, OpPatch, PatchProvenance, ProvenanceKind, apply_patch};
+use makos_testing::pool::{
+    KeyNamespace, Pool, PoolConfig, TierKind, layout_fingerprint, recommended_frame_size,
+    state_specs_from_graph,
+};
 use makos_testing::whitebox::{
     CacheSession, CacheSessionConfig, CudaContext, Engine, EngineConfig, EngineDebug,
     SafetensorsDir, StatePoolCapacity, StatePoolDebug, StateSpan,
 };
+
+fn build_alt_residual_candidate(
+    cfg: &ToyModelConfig,
+    alt_kernel: &ToyKernelArtifact,
+) -> OpCandidate {
+    let d = u64::from(cfg.hidden_size);
+    OpCandidate {
+        op: "residual_add".to_owned(),
+        patch: OpPatch {
+            provenance: PatchProvenance {
+                kind: ProvenanceKind::Authored,
+                target_sm: alt_kernel.target_sm.clone(),
+                repro_cmd: format!("kernels/build_kernels.sh {}", alt_kernel.target_sm),
+            },
+            modules: vec![alt_kernel.to_module_decl("toy_alt_mod")],
+            locals: Vec::new(),
+            launches: vec![LaunchSpec {
+                action: LaunchAction::Kernel {
+                    module: ModuleId(0),
+                    entry: "toy_residual_add_alt".to_owned(),
+                    grid: [
+                        DimExpr::Param(ParamIdx(3)),
+                        DimExpr::Const(1),
+                        DimExpr::Const(1),
+                    ],
+                    block: [cfg.hidden_size, 1, 1],
+                    shared_mem: DimExpr::Const(0),
+                    cluster: None,
+                    pdl: false,
+                    args: vec![
+                        KernelArg::param(ParamIdx(0)),
+                        KernelArg::param(ParamIdx(1)),
+                        KernelArg::param(ParamIdx(2)),
+                        KernelArg::dim_u32(DimExpr::Param(ParamIdx(3)) * d),
+                    ],
+                },
+                when: None,
+            }],
+        },
+    }
+}
 
 fn work_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("makos-toy-gpu-{}-{tag}", std::process::id()));
@@ -191,7 +235,7 @@ fn toy_eager_vs_cuda_graph_parity_and_oracle_match() {
             step: step_art.clone(),
         };
         let pkg = ToyModelPackage::try_new(cfg.clone(), bundle).unwrap();
-        let verified = verify(pkg.build_reference_graphs()[TOY_GRAPH_NAME].clone()).unwrap();
+        let verified = verify(pkg.reference_graph()).unwrap();
         let mut engine = Engine::load(
             ctx.clone(),
             verified,
@@ -212,7 +256,7 @@ fn toy_eager_vs_cuda_graph_parity_and_oracle_match() {
             "Derive must load and immediately free the temporary lm_head_src buffer"
         );
 
-        let specs = pkg.state_specs();
+        let specs = state_specs_from_graph(&pkg.reference_graph());
         let fp = layout_fingerprint(&specs, "toy-eager-graph").unwrap();
         let ns = KeyNamespace::new("tenant-eager-graph", fp).unwrap();
         let pool = Pool::new(PoolConfig::from_specs(&specs, 16, 4).unwrap(), ns).unwrap();
@@ -405,7 +449,7 @@ fn toy_swap_graph_preserves_weight_ptrs_zero_disk_reads_and_rejects_bad_artifact
     let weight_ptrs_before = engine.weight_device_ptrs();
     let state_ptrs_before = engine.state_pools().state_device_ptrs();
 
-    let specs = pkg.state_specs();
+    let specs = state_specs_from_graph(&pkg.reference_graph());
     let fp = layout_fingerprint(&specs, "toy-load-over").unwrap();
     let ns = KeyNamespace::new("tenant-load-over", fp).unwrap();
     let pool = Pool::new(PoolConfig::from_specs(&specs, 16, 4).unwrap(), ns).unwrap();
@@ -616,7 +660,7 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
         },
     )
     .unwrap();
-    let verified = verify(pkg.build_reference_graphs()[TOY_GRAPH_NAME].clone()).unwrap();
+    let verified = verify(pkg.reference_graph()).unwrap();
     let mut engine = Engine::load(
         ctx,
         verified,
@@ -632,7 +676,7 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
     )
     .expect("load Toy engine");
 
-    let specs = pkg.state_specs();
+    let specs = state_specs_from_graph(&pkg.reference_graph());
     let frame_size = recommended_frame_size(&specs).unwrap();
     assert_eq!(frame_size, 4096);
     let fp = layout_fingerprint(&specs, "toy-f32-ref").unwrap();
@@ -827,8 +871,8 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
 
 #[test]
 fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
-    use makos::app::{ModelRuntimeBundle, ModelTokenizer};
-    use makos::model::{ChatMessage, SamplingParams};
+    use makos::app::ModelRuntimeBundle;
+    use makos::model::{ChatMessage, ModelTokenizer, SamplingParams};
     use makos::step::Diagnostic;
     use makos_testing::gpu::{
         GpuLogitsRunner, GpuModelRunner, GpuSpanDiffRunner, VeriCacheRunConfig,
@@ -893,26 +937,19 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
     let tokenizer = ToyTestTokenizer {
         vocab_size: cfg.vocab_size as usize,
     };
-    let runtime_bundle = ModelRuntimeBundle {
-        package: Box::new(pkg),
-        vocab_size: cfg.vocab_size as usize,
-        eos_token_ids: vec![0],
-        default_graph_name: TOY_GRAPH_NAME.to_owned(),
-        weights_path: st_path,
-        artifact_roots: vec![dir.clone()],
-        layout_tag: "toy-f32-ref".to_owned(),
-        max_batch_tokens: cfg.max_batch_tokens as usize,
-        max_batch_seqs: cfg.max_batch_seqs as usize,
-        kv_pool_pages: 32,
-        per_seq_slots: 8,
-        state_dtypes: BTreeMap::from([
+    let runtime_bundle = ModelRuntimeBundle::new(Box::new(pkg), st_path, cfg.vocab_size as usize)
+        .with_eos_token_ids(vec![0])
+        .with_artifact_roots(vec![dir.clone()])
+        .with_layout_tag("toy-f32-ref")
+        .with_batch_limits(cfg.max_batch_tokens as usize, cfg.max_batch_seqs as usize)
+        .with_state_capacity(32, 8)
+        .with_state_dtypes(BTreeMap::from([
             (KV_STATE_NAME.to_owned(), DType::F32),
             (REC_STATE_NAME.to_owned(), DType::F32),
-        ]),
-        device_ordinal: 0,
-    };
+        ]))
+        .with_device(0);
 
-    // 1. Record frozen Parquet baseline over built-in smoke corpus (16 conversations).
+    // 1. Record frozen `.logits` baseline over built-in smoke corpus (16 conversations).
     let corpus = load_builtin_corpus(CorpusTier::Smoke).unwrap();
     let prompts: Vec<Vec<u32>> = corpus
         .entries
@@ -1253,17 +1290,15 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
 fn toy_gpu_scheduler_vericache_per_seq_checkpoint_pressure_and_step_trace_sink() {
     use std::sync::{Arc, Mutex};
 
-    use makos::app::{GpuSchedulerConfig, ModelRuntimeBundle, StepTraceWriter};
-    use makos::model::{
-        AbortFlag, AnonymizedRequestEvent, BackendInfo, BackendPoolStats, BaselineParams,
-        BaselineScheduler, ExecutionBackend, FatalEngineError, History, PoolError, PrefixProbe,
-        QueuedRequest, RequestId, SamplingParams, SchedulerFactory, StepExecOutput, StepItem,
-        StepTraceSink, TenantId,
+    use makos::app::ModelRuntimeBundle;
+    use makos::model::{History, SamplingParams};
+    use makos::policy::{
+        AbortFlag, BackendInfo, BackendPoolStats, BaselineParams, BaselineScheduler,
+        ExecutionBackend, FatalEngineError, FinishReason, PoolError, PrefixProbe, QueuedRequest,
+        RequestId, SchedulerFactory, StepExecOutput, StepItem, TenantId, TerminalState,
     };
-    use makos_testing::bench::read_step_trace;
-    use makos_testing::gpu::{
-        FinishReason, GpuModelRunner, TerminalState, spawn_gpu_scheduler_with,
-    };
+    use makos_testing::bench::{StepTraceSink, StepTraceWriter, read_step_trace};
+    use makos_testing::gpu::{GpuModelRunner, GpuSchedulerConfig, spawn_gpu_scheduler_with};
 
     struct ProbeSpyBackend<B> {
         inner: B,
@@ -1364,13 +1399,6 @@ fn toy_gpu_scheduler_vericache_per_seq_checkpoint_pressure_and_step_trace_sink()
         fn poll_params_toml(&mut self) -> Option<String> {
             self.inner.poll_params_toml()
         }
-
-        fn record_request_event(
-            &mut self,
-            event: AnonymizedRequestEvent,
-        ) -> Result<(), FatalEngineError> {
-            self.inner.record_request_event(event)
-        }
     }
 
     struct ProbeSpyFactory {
@@ -1408,24 +1436,17 @@ fn toy_gpu_scheduler_vericache_per_seq_checkpoint_pressure_and_step_trace_sink()
     };
     let make_bundle = |per_seq_slots: u32| -> ModelRuntimeBundle {
         let pkg = ToyModelPackage::try_new(cfg.clone(), bundle_kernels.clone()).unwrap();
-        ModelRuntimeBundle {
-            package: Box::new(pkg),
-            vocab_size: cfg.vocab_size as usize,
-            eos_token_ids: vec![0],
-            default_graph_name: TOY_GRAPH_NAME.to_owned(),
-            weights_path: st_path.clone(),
-            artifact_roots: vec![dir.clone()],
-            layout_tag: "toy-f32-scheduler".to_owned(),
-            max_batch_tokens: cfg.max_batch_tokens as usize,
-            max_batch_seqs: cfg.max_batch_seqs as usize,
-            kv_pool_pages: 32,
-            per_seq_slots,
-            state_dtypes: BTreeMap::from([
+        ModelRuntimeBundle::new(Box::new(pkg), st_path.clone(), cfg.vocab_size as usize)
+            .with_eos_token_ids(vec![0])
+            .with_artifact_roots(vec![dir.clone()])
+            .with_layout_tag("toy-f32-scheduler")
+            .with_batch_limits(cfg.max_batch_tokens as usize, cfg.max_batch_seqs as usize)
+            .with_state_capacity(32, per_seq_slots)
+            .with_state_dtypes(BTreeMap::from([
                 (KV_STATE_NAME.to_owned(), DType::F32),
                 (REC_STATE_NAME.to_owned(), DType::F32),
-            ]),
-            device_ordinal: 0,
-        }
+            ]))
+            .with_device(0)
     };
 
     // Offline single-turn greedy baselines for two distinct prompts and a multi-turn continuation.
@@ -1572,7 +1593,7 @@ fn toy_gpu_scheduler_vericache_per_seq_checkpoint_pressure_and_step_trace_sink()
     );
 
     // 3. Shutdown scheduler cleanly, verify live `GpuBackend::probe_prefix` hit the 16-token
-    //    (2-page) cached prefix on Turn 2, and verify step_trace.parquet was finalized.
+    //    (2-page) cached prefix on Turn 2, and verify step_trace.jsonl was finalized.
     handle.shutdown();
     let max_probe_hit_tokens = observed_probes
         .lock()
@@ -1608,19 +1629,20 @@ fn toy_gpu_scheduler_vericache_per_seq_checkpoint_pressure_and_step_trace_sink()
 #[test]
 fn toy_workspace_reuse_bucketing_policy_hot_reload_workload_bench_and_sandbox() {
     use makos::app::ModelRuntimeBundle;
-    use makos::model::{History, SamplingParams, StepTraceSink};
-    use makos::opt::{
-        GraphPass, OpCandidate, OpPatch, OptRecipe, PatchProvenance, ProvenanceKind, compile_recipe,
+    use makos::model::{History, SamplingParams};
+    use makos::policy::{
+        AbortFlag, FinishReason, QueuedRequest, RequestId, TenantId, TerminalState,
     };
-    use makos::step::{LaunchSpec, ModuleDecl, ModuleId, verify_swap_graph_compatible_cpu};
+    use makos::step::{ModuleDecl, verify_swap_graph_compatible};
     use makos_testing::bench::{
-        BenchConfig, StepTraceWriter, WorkloadSynthConfig, format_workload_toml,
+        BenchConfig, StepTraceSink, StepTraceWriter, WorkloadSynthConfig, format_workload_toml,
         parse_workload_toml, read_step_trace, run_bench_suite, synthesize_workload,
     };
     use makos_testing::gpu::{
-        AbortFlag, FinishReason, GpuBenchSide, GpuModelRunner, GpuSchedulerConfig, QueuedRequest,
-        RequestId, TenantId, TerminalState, run_candidate_sandbox_subprocess, spawn_gpu_scheduler,
+        GpuBenchSide, GpuModelRunner, GpuSchedulerConfig, run_candidate_sandbox_subprocess,
+        spawn_gpu_scheduler,
     };
+    use makos_testing::opt::{GraphPass, OptRecipe, compile_recipe};
     use makos_testing::verify::SandboxOutcome;
 
     let ctx = CudaContext::new(0).expect("CUDA device 0 required");
@@ -1651,34 +1673,27 @@ fn toy_workspace_reuse_bucketing_policy_hot_reload_workload_bench_and_sandbox() 
         )
         .expect("build ToyModelPackage")
     };
-    let make_bundle = || ModelRuntimeBundle {
-        package: Box::new(make_pkg()),
-        vocab_size: cfg.vocab_size as usize,
-        eos_token_ids: vec![0],
-        default_graph_name: TOY_GRAPH_NAME.to_owned(),
-        weights_path: st_path.clone(),
-        artifact_roots: vec![dir.clone()],
-        layout_tag: "toy-f32-bench".to_owned(),
-        max_batch_tokens: cfg.max_batch_tokens as usize,
-        max_batch_seqs: cfg.max_batch_seqs as usize,
-        kv_pool_pages: 64,
-        per_seq_slots: 12,
-        state_dtypes: BTreeMap::from([
+    let make_bundle = || {
+        ModelRuntimeBundle::new(
+            Box::new(make_pkg()),
+            st_path.clone(),
+            cfg.vocab_size as usize,
+        )
+        .with_eos_token_ids(vec![0])
+        .with_artifact_roots(vec![dir.clone()])
+        .with_layout_tag("toy-f32-bench")
+        .with_batch_limits(cfg.max_batch_tokens as usize, cfg.max_batch_seqs as usize)
+        .with_state_capacity(64, 12)
+        .with_state_dtypes(BTreeMap::from([
             (KV_STATE_NAME.to_owned(), DType::F32),
             (REC_STATE_NAME.to_owned(), DType::F32),
-        ]),
-        device_ordinal: 0,
+        ]))
+        .with_device(0)
     };
 
     // 1. Workspace lifetime reuse on Toy: verify real arena shrinkage & exact bit-identical logits.
     let ref_pkg = make_pkg();
-    let base_graph = verify(
-        ref_pkg
-            .build_reference_graphs()
-            .remove(TOY_GRAPH_NAME)
-            .unwrap(),
-    )
-    .expect("verify Toy reference graph");
+    let base_graph = verify(ref_pkg.reference_graph()).expect("verify Toy reference graph");
     let store = SafetensorsDir::open(&st_path).expect("open Toy safetensors");
     let mut eng_reused = Engine::load(
         ctx.clone(),
@@ -1972,7 +1987,7 @@ evict_batch_pages = 8
     };
     let pdl_graph =
         compile_recipe(base_graph.graph(), &pdl_recipe, None).expect("compile PDL recipe");
-    verify_swap_graph_compatible_cpu(base_graph.graph(), pdl_graph.graph())
+    verify_swap_graph_compatible(base_graph.graph(), pdl_graph.graph())
         .expect("PDL recipe must stay swap_graph compatible");
 
     let mut bench_bundle = make_bundle();
@@ -2186,10 +2201,8 @@ extern "C" __global__ void bad_res_{tag}(const float* a, const float* b, float* 
 
 #[test]
 fn toy_cli_e2e_stateful_sandbox_grid_truncation_bench_and_mine_elf() {
-    use makos::opt::{
-        OpCandidate, OpPatch, PatchProvenance, ProvenanceKind, baseline_patch_for_op,
-    };
-    use makos::step::{LaunchSpec, ModuleDecl, ModuleId};
+    use makos::step::ModuleDecl;
+    use makos_testing::opt::baseline_patch_for_op;
 
     let ctx = CudaContext::new(0).expect("CUDA device 0 required");
     let target_sm = ctx.sm_tag();
@@ -2214,10 +2227,7 @@ fn toy_cli_e2e_stateful_sandbox_grid_truncation_bench_and_mine_elf() {
         },
     )
     .expect("ToyModelPackage");
-    let base_graph = pkg
-        .build_reference_graphs()
-        .remove(TOY_GRAPH_NAME)
-        .expect("Toy reference graph");
+    let base_graph = pkg.reference_graph();
     let base_graph_path = dir.join("base_graph.json");
     fs::write(
         &base_graph_path,
@@ -2718,15 +2728,18 @@ extern "C" __global__ void trunc_residual_add(const float* a, const float* b, fl
 fn toy_gpu_backend_grow_fork_evict_nvme_and_request_trace() {
     use std::sync::{Arc, Mutex};
 
-    use makos::app::{AnonymizedRequestTraceWriter, GpuSchedulerConfig, ModelRuntimeBundle};
-    use makos::model::{
-        AbortFlag, AnonymizedRequestEvent, BackendInfo, BackendPoolStats, BaselineParams,
-        BaselineScheduler, Capabilities, ExecutionBackend, FatalEngineError, FinishReason, History,
-        PageTier, PoolError, PrefixProbe, QueuedRequest, RequestId, RequestLedger,
-        RequestTraceSink, SamplingParams, Scheduler, SchedulerFactory, SchedulerMetrics,
-        StateLease, StepExecOutput, StepItem, TenantId, TerminalState, parse_request_trace_jsonl,
+    use makos::app::ModelRuntimeBundle;
+    use makos::model::{Capabilities, History, SamplingParams};
+    use makos::policy::{
+        AbortFlag, BackendInfo, BackendPoolStats, BaselineParams, BaselineScheduler,
+        ExecutionBackend, FatalEngineError, FinishReason, PageTier, PoolError, PrefixProbe,
+        QueuedRequest, RequestId, RequestLedger, Scheduler, SchedulerFactory, SchedulerMetrics,
+        StateLease, StepExecOutput, StepItem, TenantId, TerminalState,
     };
-    use makos_testing::gpu::{GpuModelRunner, spawn_gpu_scheduler_with};
+    use makos_testing::gpu::{GpuModelRunner, GpuSchedulerConfig, spawn_gpu_scheduler_with};
+    use makos_testing::sim::{
+        AnonymizedRequestTraceWriter, RequestTraceSink, parse_request_trace_jsonl,
+    };
 
     let ctx = CudaContext::new(0).expect("GPU 0 must be available for gpu_toy tests");
     let target_sm = ctx.sm_tag();
@@ -2744,24 +2757,17 @@ fn toy_gpu_backend_grow_fork_evict_nvme_and_request_trace() {
     };
     let make_bundle = |kv_pool_pages: u32, per_seq_slots: u32| -> ModelRuntimeBundle {
         let pkg = ToyModelPackage::try_new(cfg.clone(), bundle_kernels.clone()).unwrap();
-        ModelRuntimeBundle {
-            package: Box::new(pkg),
-            vocab_size: cfg.vocab_size as usize,
-            eos_token_ids: vec![0],
-            default_graph_name: TOY_GRAPH_NAME.to_owned(),
-            weights_path: st_path.clone(),
-            artifact_roots: vec![dir.clone()],
-            layout_tag: "toy-f32-backend-prim".to_owned(),
-            max_batch_tokens: cfg.max_batch_tokens as usize,
-            max_batch_seqs: cfg.max_batch_seqs as usize,
-            kv_pool_pages,
-            per_seq_slots,
-            state_dtypes: BTreeMap::from([
+        ModelRuntimeBundle::new(Box::new(pkg), st_path.clone(), cfg.vocab_size as usize)
+            .with_eos_token_ids(vec![0])
+            .with_artifact_roots(vec![dir.clone()])
+            .with_layout_tag("toy-f32-backend-prim")
+            .with_batch_limits(cfg.max_batch_tokens as usize, cfg.max_batch_seqs as usize)
+            .with_state_capacity(kv_pool_pages, per_seq_slots)
+            .with_state_dtypes(BTreeMap::from([
                 (KV_STATE_NAME.to_owned(), DType::F32),
                 (REC_STATE_NAME.to_owned(), DType::F32),
-            ]),
-            device_ordinal: 0,
-        }
+            ]))
+            .with_device(0)
     };
 
     // Part A: Exercise `GpuBackend::{grow_lease, fork_lease, evict_cold (delta semantics)}`
@@ -3190,13 +3196,6 @@ fn toy_gpu_backend_grow_fork_evict_nvme_and_request_trace() {
         fn poll_params_toml(&mut self) -> Option<String> {
             self.inner.poll_params_toml()
         }
-
-        fn record_request_event(
-            &mut self,
-            event: AnonymizedRequestEvent,
-        ) -> Result<(), FatalEngineError> {
-            self.inner.record_request_event(event)
-        }
     }
 
     struct HydrateSpyFactory {
@@ -3386,7 +3385,7 @@ fn toy_gpu_backend_grow_fork_evict_nvme_and_request_trace() {
     );
     assert!(
         parsed_events.last().unwrap().arrival_us > 0,
-        "GpuBackend::record_request_event must stamp real elapsed arrival_us > 0"
+        "SchedulerLoop request observer must stamp real elapsed arrival_us > 0"
     );
 
     let _ = fs::remove_dir_all(&dir);

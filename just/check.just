@@ -10,6 +10,7 @@ default:
 makos:
     script/dev exec bash -euo pipefail -c '\
         cargo fmt {{makos_pkgs}} -- --check && \
+        cargo clippy -p makos -p makos-testing --no-default-features --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods && \
         cargo clippy {{makos_pkgs}} --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods && \
         ast-grep test -c makos/sgconfig.yml --skip-snapshot-tests && \
         ./makos/scripts/audit-redlines.sh && \

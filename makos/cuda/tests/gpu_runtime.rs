@@ -479,7 +479,7 @@ fn eager_vs_cuda_graph_single_and_dual_lane_with_cublaslt_f32_bf16_pack_and_when
                 8,
                 8,
             )
-            .with_gemm_flags(false, true, false);
+            .trans_b(true);
         });
         let gemm_bf16 = b.op("gemm_bf16", |o| {
             let x = o.buf("x", DType::BF16, Access::In);
@@ -494,7 +494,7 @@ fn eager_vs_cuda_graph_single_and_dual_lane_with_cublaslt_f32_bf16_pack_and_when
                 8,
                 8,
             )
-            .with_gemm_flags(false, true, false);
+            .trans_b(true);
         });
         let add_packed = b.op("add_packed", |o| {
             let a = o.buf("a", DType::F32, Access::In);
@@ -527,9 +527,9 @@ fn eager_vs_cuda_graph_single_and_dual_lane_with_cublaslt_f32_bf16_pack_and_when
                 ],
             })];
             o.kernel_1d(m0, "pack_add_f32", 1, 64, pack_args.clone())
-                .with_when(r, 1, 3);
+                .when(r, 1, 3);
             o.kernel_1d(m0, "pack_add_alt_f32", 1, 64, pack_args)
-                .with_when(r, 4, 8);
+                .when(r, 4, 8);
         });
         b.step_program("run", true, |p| {
             let c0 = p.call(gemm_f32, |c| {
@@ -1075,7 +1075,7 @@ fn extended_smem_max_sharded_5mib_double_buf_engine_send_and_pending_limit_no_mu
                     KernelArg::dim_u32(smem_bytes / 4),
                 ],
             )
-            .with_shared_mem(smem_bytes);
+            .shared_mem(smem_bytes);
         });
         let op_z_52k = b.op("op_z_52k", |o| {
             let x = o.buf("x", DType::F32, Access::In);
@@ -1092,7 +1092,7 @@ fn extended_smem_max_sharded_5mib_double_buf_engine_send_and_pending_limit_no_mu
                     KernelArg::dim_u32(smem_bytes / 4),
                 ],
             )
-            .with_shared_mem(smem_bytes);
+            .shared_mem(smem_bytes);
         });
         b.step_program("run", true, |p| {
             p.call(op_a_64k, |c| {
@@ -1345,7 +1345,7 @@ extern "C" __global__ void fill_big_page_u32(
         let c = o.buf("c", DType::F32, Access::In);
         let y = o.buf("y", DType::F32, Access::Out);
         if use_sm90 {
-            let launch = o.kernel_1d(
+            let mut launch = o.kernel_1d(
                 m_multi,
                 "tma_pdl_probe",
                 1,
@@ -1363,7 +1363,7 @@ extern "C" __global__ void fill_big_page_u32(
                     KernelArg::param(y),
                 ],
             );
-            launch.with_cluster([1, 1, 1]).with_pdl(true);
+            launch.cluster([1, 1, 1]).pdl(true);
         } else {
             o.kernel_1d(
                 m_multi,
@@ -1687,7 +1687,7 @@ fn call_range_eager_debug_buffers_and_vmm_slice_writeback() {
             8,
             8,
         )
-        .with_gemm_flags(false, true, false);
+        .trans_b(true);
     });
     let add_bias = b.op("add_bias", |o| {
         let a = o.buf("a", DType::F32, Access::In);

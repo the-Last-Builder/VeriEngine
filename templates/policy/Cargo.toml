@@ -5,11 +5,9 @@ edition.workspace = true
 description = "Pure-CPU Sans-IO scheduling and VeriCache policy template evaluated by makos-sim."
 
 [dependencies]
-makos-contract.workspace = true
-makos-pool.workspace = true
-makos-step.workspace = true
+makos.workspace = true
 serde.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
-makos-sim.workspace = true
+makos-testing.workspace = true

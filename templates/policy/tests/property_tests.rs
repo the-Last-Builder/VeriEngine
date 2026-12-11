@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
-//! Pure-CPU seeded randomized property tests for [`StarterScheduler`] powered by [`makos_sim`].
+//! Pure-CPU seeded randomized property tests for [`StarterScheduler`] powered by
+//! [`makos_testing::sim`].
 //!
 //! Asserts zero deadlocks/livelocks, zero page/slot leaks, and bit-exact determinism across
 //! tight pools, multi-tenant arrivals, `PerSeq` turn boundaries, and random mid-flight aborts —
@@ -9,11 +10,11 @@
 
 use std::collections::BTreeMap;
 
-use makos_contract::{AnonymizedRequestEvent, BenchLatencyTable, VeriCacheCurve};
+use makos::policy::StateSpec;
 use makos_policy_template::{STARTER_PARAMS_TOML, StarterParams, StarterSchedulerFactory};
-use makos_pool::StateSpec;
-use makos_sim::{
-    PropertySuiteConfig, SimRunConfig, run_scheduler_property_suite, run_trace_replay,
+use makos_testing::sim::{
+    AnonymizedRequestEvent, BenchLatencyTable, PropertySuiteConfig, SimRunConfig, VeriCacheCurve,
+    run_scheduler_property_suite, run_trace_replay,
 };
 
 #[test]

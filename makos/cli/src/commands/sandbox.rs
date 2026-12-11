@@ -17,14 +17,12 @@ use super::{SandboxArgs, SandboxWorkerArgs};
 
 pub(super) fn exec_sandbox(
     package: &dyn ModelPackage,
-    default_graph_name: &str,
     default_artifact_roots: &[PathBuf],
     args: &SandboxArgs,
     start: Instant,
 ) -> Result<CommandReport, Diagnostic> {
     let (base_verified, _) = resolve_command_graph(
         package,
-        default_graph_name,
         args.profile.as_deref(),
         args.graph.as_deref(),
         None,

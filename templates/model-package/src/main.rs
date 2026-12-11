@@ -24,14 +24,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use makos::app::{
-    ModelRuntimeBundle, ModelTokenizer, run_cli_args, run_weightless_with_package,
-    try_parse_cli_env,
+    ModelRuntimeBundle, run_cli_args, run_weightless_with_package, try_parse_cli_env,
 };
-use makos::model::ChatMessage;
+use makos::model::{ChatMessage, ModelTokenizer};
 use makos::step::{DType, Diagnostic, ModuleKind, sha256_hex};
 use makos_model_package_template::{
-    KV_STATE_NAME, REC_STATE_NAME, TOY_GRAPH_NAME, ToyKernelArtifact, ToyKernelBundle,
-    ToyModelConfig, ToyModelPackage, ToyWeights,
+    KV_STATE_NAME, REC_STATE_NAME, ToyKernelArtifact, ToyKernelBundle, ToyModelConfig,
+    ToyModelPackage, ToyWeights,
 };
 
 struct ToyByteTokenizer {
@@ -123,7 +122,7 @@ fn main() -> ExitCode {
     // Stage 2: Execute weightless subcommands (`verify`, `workload`, `sandbox`,
     // `sandbox-worker`) without creating or opening safetensors weights.
     if cli_args.is_weightless() {
-        let code = run_weightless_with_package(&pkg, TOY_GRAPH_NAME, &[artifact_dir], &cli_args);
+        let code = run_weightless_with_package(&pkg, &[artifact_dir], &cli_args);
         return ExitCode::from(code as u8);
     }
 
@@ -146,24 +145,17 @@ fn main() -> ExitCode {
     }
 
     let tokenizer = ToyByteTokenizer::new(cfg.vocab_size as usize);
-    let bundle = ModelRuntimeBundle {
-        package: Box::new(pkg),
-        vocab_size: cfg.vocab_size as usize,
-        eos_token_ids: vec![0],
-        default_graph_name: TOY_GRAPH_NAME.to_owned(),
-        weights_path,
-        artifact_roots: vec![artifact_dir],
-        layout_tag: "toy-f32-ref".to_owned(),
-        max_batch_tokens: cfg.max_batch_tokens as usize,
-        max_batch_seqs: cfg.max_batch_seqs as usize,
-        kv_pool_pages: 64,
-        per_seq_slots: 8,
-        state_dtypes: BTreeMap::from([
+    let bundle = ModelRuntimeBundle::new(Box::new(pkg), weights_path, cfg.vocab_size as usize)
+        .with_eos_token_ids(vec![0])
+        .with_artifact_roots(vec![artifact_dir])
+        .with_layout_tag("toy-f32-ref")
+        .with_batch_limits(cfg.max_batch_tokens as usize, cfg.max_batch_seqs as usize)
+        .with_state_capacity(64, 8)
+        .with_state_dtypes(BTreeMap::from([
             (KV_STATE_NAME.to_owned(), DType::F32),
             (REC_STATE_NAME.to_owned(), DType::F32),
-        ]),
-        device_ordinal: 0,
-    };
+        ]))
+        .with_device(0);
 
     let code = run_cli_args(&bundle, &tokenizer, &cli_args);
     ExitCode::from(code as u8)

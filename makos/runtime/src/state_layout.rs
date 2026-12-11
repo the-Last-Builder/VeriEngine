@@ -12,7 +12,7 @@ use makos_step::Diagnostic;
 
 use crate::runner::map_pool_err;
 
-/// Pre-indexed persistent state layout derived once from `ModelPackage::state_specs()`.
+/// Pre-indexed persistent state layout derived once from `StepGraph::states`.
 #[derive(Clone, Debug)]
 pub struct StateRuntimeLayout {
     pub specs: Vec<StateSpec>,

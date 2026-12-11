@@ -1,6 +1,6 @@
 //! Minimal orthogonal single-step GPU command buffer IR (`StepGraph`) and error taxonomy.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -934,7 +934,13 @@ impl BufferDecl {
     }
 }
 
-/// Opaque dynamic persistent state pool layout managed by `VeriCache` / `makos-pool`.
+/// Plane byte alignment inside a merged persistent state frame (128 B).
+pub const STATE_PLANE_ALIGNMENT_BYTES: u64 = 128;
+
+/// Physical frame stride alignment for persistent state arenas (4096 B).
+pub const STATE_FRAME_ALIGNMENT_BYTES: u64 = 4096;
+
+/// Opaque dynamic persistent state pool layout managed by the runtime state pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StateKind {
     Paged {
@@ -1428,4 +1434,162 @@ impl StepGraph {
     pub fn program(&self, id: ProgramId) -> Option<&ProgramDecl> {
         self.programs.get(id.index())
     }
+
+    /// Computes the merged physical frame stride in bytes across all declared
+    /// [`StateKind::Paged`] states (128 B plane alignment, 4096 B frame alignment), or `Ok(None)`
+    /// when no paged state is declared.
+    pub fn paged_frame_bytes(&self) -> Result<Option<u64>, Diagnostic> {
+        let mut seen = BTreeSet::new();
+        let mut paged_planes: BTreeMap<&str, u64> = BTreeMap::new();
+        let mut tokens_per_page: Option<u32> = None;
+
+        for decl in &self.states {
+            if decl.name.is_empty() {
+                return Err(Diagnostic::verify(
+                    "states",
+                    "non-empty state name",
+                    "empty string",
+                    "state name must not be empty",
+                ));
+            }
+            if !seen.insert(decl.name.as_str()) {
+                return Err(Diagnostic::verify(
+                    format!("states.{}", decl.name),
+                    "unique state name",
+                    &decl.name,
+                    "duplicate state name",
+                ));
+            }
+            if let StateKind::Paged {
+                bytes_per_token,
+                tokens_per_page: tpp,
+            } = decl.kind
+            {
+                if bytes_per_token == 0 || tpp == 0 {
+                    return Err(Diagnostic::verify(
+                        format!("states.{}", decl.name),
+                        "bytes_per_token >= 1 and tokens_per_page >= 1",
+                        format!("bytes_per_token={bytes_per_token}, tokens_per_page={tpp}"),
+                        "paged state dimensions must be non-zero",
+                    ));
+                }
+                if let Some(existing) = tokens_per_page {
+                    if existing != tpp {
+                        return Err(Diagnostic::verify(
+                            format!("states.{}", decl.name),
+                            format!("uniform tokens_per_page={existing}"),
+                            tpp.to_string(),
+                            "all Paged states in a graph must share identical tokens_per_page",
+                        ));
+                    }
+                } else {
+                    tokens_per_page = Some(tpp);
+                }
+                let page_bytes = bytes_per_token.checked_mul(u64::from(tpp)).ok_or_else(|| {
+                    Diagnostic::verify(
+                        format!("states.{}", decl.name),
+                        "non-overflowing u64 page byte size",
+                        format!("{bytes_per_token} * {tpp}"),
+                        "paged state bytes_per_page overflow",
+                    )
+                })?;
+                paged_planes.insert(decl.name.as_str(), page_bytes);
+            }
+        }
+
+        if paged_planes.is_empty() {
+            return Ok(None);
+        }
+
+        align_merged_frame_bytes(&paged_planes, "paged").map(Some)
+    }
+
+    /// Computes the merged physical frame stride in bytes across all declared
+    /// [`StateKind::PerSeq`] states (128 B plane alignment, 4096 B frame alignment), or `Ok(None)`
+    /// when no per-sequence state is declared.
+    pub fn per_seq_frame_bytes(&self) -> Result<Option<u64>, Diagnostic> {
+        let mut seen = BTreeSet::new();
+        let mut per_seq_planes: BTreeMap<&str, u64> = BTreeMap::new();
+
+        for decl in &self.states {
+            if decl.name.is_empty() {
+                return Err(Diagnostic::verify(
+                    "states",
+                    "non-empty state name",
+                    "empty string",
+                    "state name must not be empty",
+                ));
+            }
+            if !seen.insert(decl.name.as_str()) {
+                return Err(Diagnostic::verify(
+                    format!("states.{}", decl.name),
+                    "unique state name",
+                    &decl.name,
+                    "duplicate state name",
+                ));
+            }
+            if let StateKind::PerSeq { bytes_per_seq } = decl.kind {
+                if bytes_per_seq == 0 {
+                    return Err(Diagnostic::verify(
+                        format!("states.{}", decl.name),
+                        "bytes_per_seq >= 1",
+                        "0",
+                        "per-sequence state bytes_per_seq must be non-zero",
+                    ));
+                }
+                per_seq_planes.insert(decl.name.as_str(), bytes_per_seq);
+            }
+        }
+
+        if per_seq_planes.is_empty() {
+            return Ok(None);
+        }
+
+        align_merged_frame_bytes(&per_seq_planes, "per_seq").map(Some)
+    }
+}
+
+fn align_up_u64(value: u64, align: u64) -> Option<u64> {
+    value.checked_add(align - 1).map(|v| (v / align) * align)
+}
+
+fn align_merged_frame_bytes(
+    planes: &BTreeMap<&str, u64>,
+    kind_label: &str,
+) -> Result<u64, Diagnostic> {
+    let mut cursor: u64 = 0;
+    for (&name, &logical_bytes) in planes {
+        let offset = align_up_u64(cursor, STATE_PLANE_ALIGNMENT_BYTES).ok_or_else(|| {
+            Diagnostic::verify(
+                format!("states.{name}"),
+                "non-overflowing plane offset",
+                cursor.to_string(),
+                format!("merged {kind_label} frame offset overflow"),
+            )
+        })?;
+        let end = offset.checked_add(logical_bytes).ok_or_else(|| {
+            Diagnostic::verify(
+                format!("states.{name}"),
+                "non-overflowing plane byte span",
+                format!("{offset} + {logical_bytes}"),
+                format!("merged {kind_label} frame byte length overflow"),
+            )
+        })?;
+        cursor = align_up_u64(end, STATE_PLANE_ALIGNMENT_BYTES).ok_or_else(|| {
+            Diagnostic::verify(
+                format!("states.{name}"),
+                "non-overflowing aligned plane end",
+                end.to_string(),
+                format!("merged {kind_label} frame aligned size overflow"),
+            )
+        })?;
+    }
+    align_up_u64(cursor, STATE_FRAME_ALIGNMENT_BYTES).ok_or_else(|| {
+        Diagnostic::verify(
+            format!("states.{kind_label}"),
+            "non-overflowing aligned frame stride",
+            cursor.to_string(),
+            format!("merged {kind_label} frame stride alignment overflow"),
+        )
+    })
 }

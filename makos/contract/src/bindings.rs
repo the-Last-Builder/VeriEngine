@@ -6,9 +6,11 @@
 //! to discover buffer bindings, compute programs, and [`Capabilities`] mechanically.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 
-use makos_step::{Access, BufferKind, CallArg, DType, ProgramKind, StateKind, VerifiedStepGraph};
+use makos_step::{
+    Access, BufferKind, CallArg, DType, Diagnostic, ProgramKind, StateKind, VerifiedStepGraph,
+    VerifyErrors,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::types::Capabilities;
@@ -18,6 +20,7 @@ use crate::types::Capabilities;
 pub enum InputRole {
     TokenIds,
     Positions,
+    TokenSeqIndices,
     PageTable { state: String },
     SlotIds { state: String },
     SeqLens,
@@ -118,153 +121,6 @@ pub struct ProgramRoleBindings {
     pub supports_logit_mask: bool,
 }
 
-/// Errors reported when projecting [`ServingBindings`] onto a [`VerifiedStepGraph`].
-#[must_use]
-#[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RoleBindingError {
-    InvalidMaxContextTokens {
-        actual: usize,
-    },
-    UnknownBoundBuffer {
-        role: String,
-        buffer: String,
-    },
-    InvalidBufferKind {
-        role: String,
-        buffer: String,
-        expected: &'static str,
-    },
-    UnknownBatchVar {
-        program: String,
-        var: String,
-    },
-    MissingRequiredRole {
-        detail: String,
-    },
-    IncompleteSamplingRoles {
-        has_seeds: bool,
-        has_temps: bool,
-    },
-    InvalidRoleDType {
-        role: String,
-        buffer: String,
-        expected: &'static str,
-        actual: DType,
-    },
-    InactiveBoundRole {
-        role: String,
-        buffer: String,
-        expected_access: &'static str,
-    },
-    ProgramMissingRole {
-        program: String,
-        role: String,
-        buffer: String,
-        expected_access: &'static str,
-    },
-    MissingBatchRole {
-        program: String,
-    },
-    NoStepProgram,
-}
-
-impl fmt::Display for RoleBindingError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            RoleBindingError::InvalidMaxContextTokens { actual } => {
-                write!(f, "max_context_tokens must be >= 1, got {actual}")
-            }
-            RoleBindingError::UnknownBoundBuffer { role, buffer } => {
-                write!(f, "role {role} references undeclared buffer `{buffer}`")
-            }
-            RoleBindingError::InvalidBufferKind {
-                role,
-                buffer,
-                expected,
-            } => write!(
-                f,
-                "role {role} bound to buffer `{buffer}` has invalid buffer kind (expected {expected})"
-            ),
-            RoleBindingError::UnknownBatchVar { program, var } => {
-                write!(
-                    f,
-                    "Step program `{program}` batch_role references undeclared var `{var}`"
-                )
-            }
-            RoleBindingError::MissingRequiredRole { detail } => {
-                write!(f, "missing required driver role: {detail}")
-            }
-            RoleBindingError::IncompleteSamplingRoles {
-                has_seeds,
-                has_temps,
-            } => write!(
-                f,
-                "incomplete sampling roles: SamplingSeeds={has_seeds}, SamplingTemps={has_temps} (declare both or neither)"
-            ),
-            RoleBindingError::InvalidRoleDType {
-                role,
-                buffer,
-                expected,
-                actual,
-            } => write!(
-                f,
-                "role {role} bound to buffer `{buffer}` has invalid dtype {actual:?} (expected {expected})"
-            ),
-            RoleBindingError::InactiveBoundRole {
-                role,
-                buffer,
-                expected_access,
-            } => write!(
-                f,
-                "role {role} bound to buffer `{buffer}` is never {expected_access} by any Step program"
-            ),
-            RoleBindingError::ProgramMissingRole {
-                program,
-                role,
-                buffer,
-                expected_access,
-            } => write!(
-                f,
-                "Step program `{program}` does not {expected_access} projected role {role} buffer `{buffer}`"
-            ),
-            RoleBindingError::MissingBatchRole { program } => {
-                write!(
-                    f,
-                    "Step program `{program}` has no BatchRole entry in ServingBindings"
-                )
-            }
-            RoleBindingError::NoStepProgram => {
-                write!(f, "verified StepGraph declares no Step program")
-            }
-        }
-    }
-}
-
-impl std::error::Error for RoleBindingError {}
-
-/// Single-pass collection of all projection diagnostics.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RoleBindingErrors {
-    pub errors: Vec<RoleBindingError>,
-}
-
-impl fmt::Display for RoleBindingErrors {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(
-            f,
-            "driver projection failed with {} error(s):",
-            self.errors.len()
-        )?;
-        for err in &self.errors {
-            writeln!(f, "  - {err}")?;
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for RoleBindingErrors {}
-
 /// Driver bindings, persistent state specs, and capabilities projected mechanically from a
 /// [`VerifiedStepGraph`] and [`ServingBindings`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -278,22 +134,25 @@ pub struct GraphRoleBindings {
 
 impl GraphRoleBindings {
     /// Projects driver buffer bindings, persistent states, step programs, and [`Capabilities`]
-    /// from `verified` and `serving`, collecting all projection errors in a single pass.
+    /// from `verified` and `serving`, collecting all projection diagnostics in a single pass.
     pub fn project(
         verified: &VerifiedStepGraph,
         serving: &ServingBindings,
         max_context_tokens: usize,
         tool_parser_hint: Option<String>,
-    ) -> Result<Self, RoleBindingErrors> {
+    ) -> Result<Self, VerifyErrors> {
         let graph = verified.graph();
-        let mut errors: Vec<RoleBindingError> = Vec::new();
+        let mut errors = VerifyErrors::new();
         let mut inputs: BTreeMap<InputRole, String> = BTreeMap::new();
         let mut outputs: BTreeMap<OutputRole, String> = BTreeMap::new();
 
         if max_context_tokens == 0 {
-            errors.push(RoleBindingError::InvalidMaxContextTokens {
-                actual: max_context_tokens,
-            });
+            errors.push(Diagnostic::verify(
+                "serving.max_context_tokens",
+                ">= 1",
+                "0",
+                "max_context_tokens must be >= 1",
+            ));
         }
 
         let mut step_read_buffers: BTreeSet<String> = BTreeSet::new();
@@ -340,84 +199,97 @@ impl GraphRoleBindings {
 
         for (role, buf_name) in &serving.inputs {
             let Some(buf_id) = graph.buf_id(buf_name) else {
-                errors.push(RoleBindingError::UnknownBoundBuffer {
-                    role: format!("{role:?}"),
-                    buffer: buf_name.clone(),
-                });
+                errors.push(Diagnostic::verify(
+                    format!("serving.inputs.{role:?}"),
+                    "declared StepGraph buffer",
+                    buf_name,
+                    format!("role {role:?} references undeclared buffer `{buf_name}`"),
+                ));
                 continue;
             };
             let decl = &graph.buffers[buf_id.index()];
             if !matches!(decl.kind, BufferKind::Io(Access::In | Access::InOut)) {
-                errors.push(RoleBindingError::InvalidBufferKind {
-                    role: format!("{role:?}"),
-                    buffer: buf_name.clone(),
-                    expected: "BufferKind::Io(In | InOut)",
-                });
+                errors.push(Diagnostic::verify(
+                    format!("serving.inputs.{role:?}"),
+                    "BufferKind::Io(In | InOut)",
+                    format!("{:?}", decl.kind),
+                    format!("role {role:?} bound to buffer `{buf_name}` has invalid buffer kind"),
+                ));
             }
             if let Some(expected) = expected_input_role_dtype(role, decl.dtype) {
-                errors.push(RoleBindingError::InvalidRoleDType {
-                    role: format!("{role:?}"),
-                    buffer: buf_name.clone(),
+                errors.push(Diagnostic::verify(
+                    format!("serving.inputs.{role:?}"),
                     expected,
-                    actual: decl.dtype,
-                });
+                    format!("{:?}", decl.dtype),
+                    format!("role {role:?} bound to buffer `{buf_name}` has invalid dtype"),
+                ));
             }
             if !step_read_buffers.contains(buf_name) {
-                errors.push(RoleBindingError::InactiveBoundRole {
-                    role: format!("{role:?}"),
-                    buffer: buf_name.clone(),
-                    expected_access: "read",
-                });
+                errors.push(Diagnostic::verify(
+                    format!("serving.inputs.{role:?}"),
+                    "read by at least one Step program",
+                    buf_name,
+                    format!("role {role:?} bound to buffer `{buf_name}` is never read by any Step program"),
+                ));
             }
             inputs.insert(role.clone(), buf_name.clone());
         }
 
         for (role, buf_name) in &serving.outputs {
             let Some(buf_id) = graph.buf_id(buf_name) else {
-                errors.push(RoleBindingError::UnknownBoundBuffer {
-                    role: format!("{role:?}"),
-                    buffer: buf_name.clone(),
-                });
+                errors.push(Diagnostic::verify(
+                    format!("serving.outputs.{role:?}"),
+                    "declared StepGraph buffer",
+                    buf_name,
+                    format!("role {role:?} references undeclared buffer `{buf_name}`"),
+                ));
                 continue;
             };
             let decl = &graph.buffers[buf_id.index()];
             if !matches!(decl.kind, BufferKind::Io(Access::Out | Access::InOut)) {
-                errors.push(RoleBindingError::InvalidBufferKind {
-                    role: format!("{role:?}"),
-                    buffer: buf_name.clone(),
-                    expected: "BufferKind::Io(Out | InOut)",
-                });
+                errors.push(Diagnostic::verify(
+                    format!("serving.outputs.{role:?}"),
+                    "BufferKind::Io(Out | InOut)",
+                    format!("{:?}", decl.kind),
+                    format!("role {role:?} bound to buffer `{buf_name}` has invalid buffer kind"),
+                ));
             }
             if let Some(expected) = expected_output_role_dtype(role, decl.dtype) {
-                errors.push(RoleBindingError::InvalidRoleDType {
-                    role: format!("{role:?}"),
-                    buffer: buf_name.clone(),
+                errors.push(Diagnostic::verify(
+                    format!("serving.outputs.{role:?}"),
                     expected,
-                    actual: decl.dtype,
-                });
+                    format!("{:?}", decl.dtype),
+                    format!("role {role:?} bound to buffer `{buf_name}` has invalid dtype"),
+                ));
             }
             if !step_written_buffers.contains(buf_name) {
-                errors.push(RoleBindingError::InactiveBoundRole {
-                    role: format!("{role:?}"),
-                    buffer: buf_name.clone(),
-                    expected_access: "written",
-                });
+                errors.push(Diagnostic::verify(
+                    format!("serving.outputs.{role:?}"),
+                    "written by at least one Step program",
+                    buf_name,
+                    format!("role {role:?} bound to buffer `{buf_name}` is never written by any Step program"),
+                ));
             }
             outputs.insert(role.clone(), buf_name.clone());
         }
 
         if !inputs.contains_key(&InputRole::TokenIds) {
-            errors.push(RoleBindingError::MissingRequiredRole {
-                detail: "no Input buffer bound to InputRole::TokenIds".to_owned(),
-            });
+            errors.push(Diagnostic::verify(
+                "serving.inputs.TokenIds",
+                "InputRole::TokenIds binding",
+                "missing",
+                "no Input buffer bound to InputRole::TokenIds",
+            ));
         }
         if !outputs.contains_key(&OutputRole::Logits)
             && !outputs.contains_key(&OutputRole::SampledTokens)
         {
-            errors.push(RoleBindingError::MissingRequiredRole {
-                detail: "no Output buffer bound to OutputRole::Logits or OutputRole::SampledTokens"
-                    .to_owned(),
-            });
+            errors.push(Diagnostic::verify(
+                "serving.outputs",
+                "OutputRole::Logits or OutputRole::SampledTokens binding",
+                "missing",
+                "no Output buffer bound to OutputRole::Logits or OutputRole::SampledTokens",
+            ));
         }
 
         let mut states = BTreeMap::new();
@@ -428,24 +300,30 @@ impl GraphRoleBindings {
                     if !inputs.contains_key(&InputRole::PageTable {
                         state: state_decl.name.clone(),
                     }) {
-                        errors.push(RoleBindingError::MissingRequiredRole {
-                            detail: format!(
+                        errors.push(Diagnostic::verify(
+                            format!("serving.states.{}", state_decl.name),
+                            "InputRole::PageTable binding",
+                            "missing",
+                            format!(
                                 "paged state `{}` has no InputRole::PageTable binding",
                                 state_decl.name
                             ),
-                        });
+                        ));
                     }
                 }
                 StateKind::PerSeq { .. } => {
                     if !inputs.contains_key(&InputRole::SlotIds {
                         state: state_decl.name.clone(),
                     }) {
-                        errors.push(RoleBindingError::MissingRequiredRole {
-                            detail: format!(
+                        errors.push(Diagnostic::verify(
+                            format!("serving.states.{}", state_decl.name),
+                            "InputRole::SlotIds binding",
+                            "missing",
+                            format!(
                                 "per-sequence state `{}` has no InputRole::SlotIds binding",
                                 state_decl.name
                             ),
-                        });
+                        ));
                     }
                 }
             }
@@ -468,18 +346,28 @@ impl GraphRoleBindings {
                 match serving.program_batches.get(&prog.name) {
                     Some(role) => {
                         if graph.var_id(&role.tokens_var).is_none() {
-                            errors.push(RoleBindingError::UnknownBatchVar {
-                                program: prog.name.clone(),
-                                var: role.tokens_var.clone(),
-                            });
+                            errors.push(Diagnostic::verify(
+                                format!("serving.programs.{}.tokens_var", prog.name),
+                                "declared StepGraph var",
+                                &role.tokens_var,
+                                format!(
+                                    "Step program `{}` batch_role references undeclared var `{}`",
+                                    prog.name, role.tokens_var
+                                ),
+                            ));
                         }
                         if let Some(ref sv) = role.seqs_var
                             && graph.var_id(sv).is_none()
                         {
-                            errors.push(RoleBindingError::UnknownBatchVar {
-                                program: prog.name.clone(),
-                                var: sv.clone(),
-                            });
+                            errors.push(Diagnostic::verify(
+                                format!("serving.programs.{}.seqs_var", prog.name),
+                                "declared StepGraph var",
+                                sv,
+                                format!(
+                                    "Step program `{}` batch_role references undeclared var `{sv}`",
+                                    prog.name
+                                ),
+                            ));
                         }
                         let reads_inputs: BTreeSet<InputRole> = per_prog_reads
                             .get(&prog.name)
@@ -513,24 +401,37 @@ impl GraphRoleBindings {
                         });
                     }
                     None => {
-                        errors.push(RoleBindingError::MissingBatchRole {
-                            program: prog.name.clone(),
-                        });
+                        errors.push(Diagnostic::verify(
+                            format!("serving.programs.{}", prog.name),
+                            "BatchRole entry in ServingBindings",
+                            "missing",
+                            format!(
+                                "Step program `{}` has no BatchRole entry in ServingBindings",
+                                prog.name
+                            ),
+                        ));
                     }
                 }
             }
         }
         if !saw_step_program {
-            errors.push(RoleBindingError::NoStepProgram);
+            errors.push(Diagnostic::verify(
+                "serving.programs",
+                "at least one ProgramKind::Step program",
+                "0 Step programs",
+                "verified StepGraph declares no Step program",
+            ));
         }
 
         let has_seeds = inputs.contains_key(&InputRole::SamplingSeeds);
         let has_temps = inputs.contains_key(&InputRole::SamplingTemps);
         if has_seeds != has_temps {
-            errors.push(RoleBindingError::IncompleteSamplingRoles {
-                has_seeds,
-                has_temps,
-            });
+            errors.push(Diagnostic::verify(
+                "serving.sampling",
+                "both SamplingSeeds and SamplingTemps, or neither",
+                format!("SamplingSeeds={has_seeds}, SamplingTemps={has_temps}"),
+                "incomplete sampling role bindings",
+            ));
         }
 
         for prog in &step_programs {
@@ -541,12 +442,15 @@ impl GraphRoleBindings {
             if let Some(tok_buf) = inputs.get(&InputRole::TokenIds)
                 && !reads.contains(tok_buf)
             {
-                errors.push(RoleBindingError::ProgramMissingRole {
-                    program: prog.name.clone(),
-                    role: format!("{:?}", InputRole::TokenIds),
-                    buffer: tok_buf.clone(),
-                    expected_access: "read",
-                });
+                errors.push(Diagnostic::verify(
+                    format!("serving.programs.{}.TokenIds", prog.name),
+                    format!("read buffer `{tok_buf}`"),
+                    "not read",
+                    format!(
+                        "Step program `{}` does not read projected role TokenIds buffer `{tok_buf}`",
+                        prog.name
+                    ),
+                ));
             }
 
             let prog_seeds = prog.reads_inputs.contains(&InputRole::SamplingSeeds);
@@ -558,12 +462,15 @@ impl GraphRoleBindings {
                     InputRole::SamplingSeeds
                 };
                 if let Some(buf) = inputs.get(&missing_role) {
-                    errors.push(RoleBindingError::ProgramMissingRole {
-                        program: prog.name.clone(),
-                        role: format!("{missing_role:?}"),
-                        buffer: buf.clone(),
-                        expected_access: "read",
-                    });
+                    errors.push(Diagnostic::verify(
+                        format!("serving.programs.{}.{missing_role:?}", prog.name),
+                        format!("read buffer `{buf}`"),
+                        "not read",
+                        format!(
+                            "Step program `{}` does not read projected role {missing_role:?} buffer `{buf}`",
+                            prog.name
+                        ),
+                    ));
                 }
             }
 
@@ -576,12 +483,15 @@ impl GraphRoleBindings {
                         if let Some(buf) = inputs.get(&role)
                             && !reads.contains(buf)
                         {
-                            errors.push(RoleBindingError::ProgramMissingRole {
-                                program: prog.name.clone(),
-                                role: format!("{role:?}"),
-                                buffer: buf.clone(),
-                                expected_access: "read",
-                            });
+                            errors.push(Diagnostic::verify(
+                                format!("serving.programs.{}.{role:?}", prog.name),
+                                format!("read buffer `{buf}`"),
+                                "not read",
+                                format!(
+                                    "Step program `{}` does not read projected role {role:?} buffer `{buf}`",
+                                    prog.name
+                                ),
+                            ));
                         }
                     }
                     Some(StateKind::PerSeq { .. }) => {
@@ -591,12 +501,15 @@ impl GraphRoleBindings {
                         if let Some(buf) = inputs.get(&role)
                             && !reads.contains(buf)
                         {
-                            errors.push(RoleBindingError::ProgramMissingRole {
-                                program: prog.name.clone(),
-                                role: format!("{role:?}"),
-                                buffer: buf.clone(),
-                                expected_access: "read",
-                            });
+                            errors.push(Diagnostic::verify(
+                                format!("serving.programs.{}.{role:?}", prog.name),
+                                format!("read buffer `{buf}`"),
+                                "not read",
+                                format!(
+                                    "Step program `{}` does not read projected role {role:?} buffer `{buf}`",
+                                    prog.name
+                                ),
+                            ));
                         }
                     }
                     None => {}
@@ -605,7 +518,7 @@ impl GraphRoleBindings {
         }
 
         if !errors.is_empty() {
-            return Err(RoleBindingErrors { errors });
+            return Err(errors);
         }
 
         let supports_sampling = has_seeds && has_temps;
@@ -638,6 +551,7 @@ fn expected_input_role_dtype(role: &InputRole, actual: DType) -> Option<&'static
     match role {
         InputRole::TokenIds
         | InputRole::Positions
+        | InputRole::TokenSeqIndices
         | InputRole::PageTable { .. }
         | InputRole::SlotIds { .. }
         | InputRole::SeqLens

@@ -19,7 +19,7 @@
 //!
 //! All buffer bindings, state pools, and compute programs are projected purely from
 //! [`makos_contract::GraphRoleBindings`] and [`makos_contract::ModelPackage`], with zero
-//! CLI (`clap`), HTTP/SSE frontend, offline verification (`makos-verify` / Parquet), or
+//! CLI (`clap`), HTTP/SSE frontend, offline verification (`makos-verify`), or
 //! synchronous debug readback API dependencies.
 
 pub mod cache_ops;
@@ -45,7 +45,6 @@ pub use gpu_scheduler::{
 };
 pub use runner::{
     GpuModelRunner, ShapeBucketingConfig, bytes_to_f32_into, bytes_to_f32_vec, map_pool_err,
-    validate_dispatch_graph_name,
 };
 pub use state_layout::StateRuntimeLayout;
 pub use vericache::{MultiTurnVeriCacheReport, RunTurnOutput, VeriCacheRunConfig};
@@ -54,14 +53,13 @@ pub use vericache::{MultiTurnVeriCacheReport, RunTurnOutput, VeriCacheRunConfig}
 ///
 /// Carries only token-level metadata required on the GPU execution path (`vocab_size`,
 /// `eos_token_ids`) without coupling the runtime to any offline text tokenizer trait.
+#[non_exhaustive]
 pub struct ModelRuntimeBundle {
     pub package: Box<dyn ModelPackage>,
     /// Vocabulary size matching the model's logits output dimension.
     pub vocab_size: usize,
     /// End-of-sequence token IDs stopping generation.
     pub eos_token_ids: Vec<u32>,
-    /// Key inside `package.build_reference_graphs()` selecting the default reference graph.
-    pub default_graph_name: String,
     /// Path to safetensors checkpoint file or directory.
     pub weights_path: PathBuf,
     /// Search roots for `.cubin` / `.nv_fatbin` kernel binaries.
@@ -82,6 +80,84 @@ pub struct ModelRuntimeBundle {
     pub device_ordinal: i32,
 }
 
+impl ModelRuntimeBundle {
+    /// Creates a runtime bundle with conservative defaults for `package`, `weights_path`, and
+    /// `vocab_size`.
+    #[must_use]
+    pub fn new(
+        package: Box<dyn ModelPackage>,
+        weights_path: impl Into<PathBuf>,
+        vocab_size: usize,
+    ) -> Self {
+        let layout_tag = package.package_id().to_owned();
+        Self {
+            package,
+            vocab_size,
+            eos_token_ids: Vec::new(),
+            weights_path: weights_path.into(),
+            artifact_roots: Vec::new(),
+            layout_tag,
+            max_batch_tokens: 256,
+            max_batch_seqs: 16,
+            kv_pool_pages: 0,
+            per_seq_slots: 0,
+            state_dtypes: BTreeMap::new(),
+            device_ordinal: 0,
+        }
+    }
+
+    /// Configures natural end-of-sequence token IDs stopping generation.
+    #[must_use]
+    pub fn with_eos_token_ids(mut self, eos_token_ids: Vec<u32>) -> Self {
+        self.eos_token_ids = eos_token_ids;
+        self
+    }
+
+    /// Configures search roots for `.cubin` / `.nv_fatbin` kernel binaries.
+    #[must_use]
+    pub fn with_artifact_roots(mut self, artifact_roots: Vec<PathBuf>) -> Self {
+        self.artifact_roots = artifact_roots;
+        self
+    }
+
+    /// Sets the cache layout fingerprint tag isolating keys across model precisions.
+    #[must_use]
+    pub fn with_layout_tag(mut self, layout_tag: impl Into<String>) -> Self {
+        self.layout_tag = layout_tag.into();
+        self
+    }
+
+    /// Configures per-step batch limits `(max_batch_tokens, max_batch_seqs)`.
+    #[must_use]
+    pub fn with_batch_limits(mut self, max_batch_tokens: usize, max_batch_seqs: usize) -> Self {
+        self.max_batch_tokens = max_batch_tokens;
+        self.max_batch_seqs = max_batch_seqs;
+        self
+    }
+
+    /// Configures physical pool capacities `(kv_pool_pages, per_seq_slots)`.
+    #[must_use]
+    pub fn with_state_capacity(mut self, kv_pool_pages: u32, per_seq_slots: u32) -> Self {
+        self.kv_pool_pages = kv_pool_pages;
+        self.per_seq_slots = per_seq_slots;
+        self
+    }
+
+    /// Sets optional dtype hints for opaque persistent state pools during differential reporting.
+    #[must_use]
+    pub fn with_state_dtypes(mut self, state_dtypes: BTreeMap<String, DType>) -> Self {
+        self.state_dtypes = state_dtypes;
+        self
+    }
+
+    /// Selects the target CUDA device ordinal.
+    #[must_use]
+    pub fn with_device(mut self, device_ordinal: i32) -> Self {
+        self.device_ordinal = device_ordinal;
+        self
+    }
+}
+
 /// Resolves an optional `--profile` manifest or `--graph` JSON override against `bundle` into a
 /// statically verified [`VerifiedStepGraph`], preserving strict crate layering for `makos-serve`.
 pub fn resolve_graph_override(
@@ -98,17 +174,9 @@ pub fn resolve_graph_override(
         ));
     }
     if let Some(prof) = profile_path {
-        let graphs = bundle.package.build_reference_graphs();
-        let default_graph = graphs.get(&bundle.default_graph_name).ok_or_else(|| {
-            Diagnostic::verify(
-                &bundle.default_graph_name,
-                "existing default graph name",
-                "not found",
-                "default reference graph missing from package",
-            )
-        })?;
+        let default_graph = bundle.package.reference_graph();
         let resolved =
-            resolve_profile(prof, bundle.package.package_id(), default_graph).map_err(|errs| {
+            resolve_profile(prof, bundle.package.package_id(), &default_graph).map_err(|errs| {
                 Diagnostic::verify(
                     prof.display().to_string(),
                     "valid verified profile manifest",
@@ -155,7 +223,6 @@ mod tests {
         BatchRole, Capabilities, InputRole, ModelPackage, OutputRole, ServingBindings, StepBatch,
         StepDispatch, StepInputs,
     };
-    use makos_pool::StateSpec;
     use makos_step::{Access, DimExpr, KernelArg, ModuleKind, StepBuilder};
     use makos_weights::WeightBindings;
 
@@ -179,10 +246,6 @@ mod tests {
             }
         }
 
-        fn state_specs(&self) -> Vec<StateSpec> {
-            Vec::new()
-        }
-
         fn serving_bindings(&self) -> ServingBindings {
             ServingBindings::new()
                 .input(InputRole::TokenIds, "tok")
@@ -194,15 +257,12 @@ mod tests {
             WeightBindings::new()
         }
 
-        fn build_reference_graphs(&self) -> BTreeMap<String, StepGraph> {
-            BTreeMap::from([("ref".to_owned(), self.graph.clone())])
+        fn reference_graph(&self) -> StepGraph {
+            self.graph.clone()
         }
 
         fn plan_step(&self, _batch: &StepBatch, _out: &mut StepInputs) -> StepDispatch {
-            StepDispatch {
-                graph_name: "ref".to_owned(),
-                program_name: "step".to_owned(),
-            }
+            StepDispatch::program("step")
         }
     }
 
@@ -230,21 +290,10 @@ mod tests {
         });
         let graph = b.build();
 
-        ModelRuntimeBundle {
-            package: Box::new(DummyPkg { graph }),
-            vocab_size: 4,
-            eos_token_ids: vec![0],
-            default_graph_name: "ref".to_owned(),
-            weights_path: PathBuf::from("/nonexistent"),
-            artifact_roots: Vec::new(),
-            layout_tag: "test".to_owned(),
-            max_batch_tokens: 8,
-            max_batch_seqs: 4,
-            kv_pool_pages: 0,
-            per_seq_slots: 0,
-            state_dtypes: BTreeMap::new(),
-            device_ordinal: 0,
-        }
+        ModelRuntimeBundle::new(Box::new(DummyPkg { graph }), "/nonexistent", 4)
+            .with_eos_token_ids(vec![0])
+            .with_layout_tag("test")
+            .with_batch_limits(8, 4)
     }
 
     #[test]
@@ -268,11 +317,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let gpath = dir.join("graph.json");
-        let graph = bundle
-            .package
-            .build_reference_graphs()
-            .remove("ref")
-            .unwrap();
+        let graph = bundle.package.reference_graph();
         fs::write(&gpath, serde_json::to_vec(&graph).unwrap()).unwrap();
 
         let loaded = resolve_graph_override(&bundle, None, Some(&gpath))

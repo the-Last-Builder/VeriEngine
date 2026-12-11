@@ -1,11 +1,10 @@
 //! `makos verify` subcommand implementation: static graph, artifact, state, and baseline checks.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use makos_contract::{GraphRoleBindings, ModelPackage, state_spec_to_kind};
+use makos_contract::{GraphRoleBindings, ModelPackage, state_specs_from_graph};
 use makos_cuda::artifact::load_verified_artifact_bytes;
 use makos_opt::{
     OpCandidate, ResolvedGraphSource, ResolvedProfile, apply_patch, compile_recipe,
@@ -13,8 +12,8 @@ use makos_opt::{
 };
 use makos_pool::{PoolConfig, StateSpec, recommended_frame_size};
 use makos_step::{
-    Diagnostic, ErrorCategory, ProgramKind, StateKind, StepGraph, VerifiedStepGraph,
-    plan_workspace_reuse, sha256_hex, verify, verify_swap_graph_compatible_cpu,
+    Diagnostic, ErrorCategory, ProgramKind, StepGraph, VerifiedStepGraph, plan_workspace_reuse,
+    sha256_hex, verify, verify_swap_graph_compatible,
 };
 use makos_verify::{CommandReport, FactLine, Verdict};
 
@@ -23,7 +22,6 @@ use super::resolve::read_text_file;
 
 pub(super) fn exec_verify(
     package: &dyn ModelPackage,
-    default_graph_name: &str,
     artifact_roots: &[PathBuf],
     args: &VerifyArgs,
     start: Instant,
@@ -48,23 +46,7 @@ pub(super) fn exec_verify(
     let mut facts: Vec<FactLine> = Vec::new();
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
 
-    let mut graphs = package.build_reference_graphs();
-    let Some(default_graph) = graphs.remove(default_graph_name) else {
-        diagnostics.push(Diagnostic::verify(
-            format!("graphs.{default_graph_name}"),
-            "declared reference graph",
-            default_graph_name,
-            "default reference graph missing from ModelPackage::build_reference_graphs()",
-        ));
-        return Ok(finalize_verify_report(
-            facts,
-            diagnostics,
-            None,
-            None,
-            args,
-            start,
-        ));
-    };
+    let default_graph = package.reference_graph();
 
     // 1. Resolve base graph (via --profile, --graph, or default package graph).
     let step1_t0 = Instant::now();
@@ -122,7 +104,7 @@ pub(super) fn exec_verify(
             )),
         }
     } else {
-        match verify(default_graph) {
+        match verify(default_graph.clone()) {
             Ok(v) => base_verified = Some(v),
             Err(errs) => diagnostics.extend(errs.diagnostics),
         }
@@ -177,7 +159,7 @@ pub(super) fn exec_verify(
                 match compile_recipe(base.graph(), &recipe, Some(recipe_dir)) {
                     Ok(compiled) => {
                         if let Err(swap_errs) =
-                            verify_swap_graph_compatible_cpu(base.graph(), compiled.graph())
+                            verify_swap_graph_compatible(base.graph(), compiled.graph())
                         {
                             diagnostics.extend(swap_errs.diagnostics);
                         }
@@ -245,21 +227,17 @@ pub(super) fn exec_verify(
                 );
             }
             Err(proj_errs) => {
-                for err in proj_errs.errors {
-                    diagnostics.push(Diagnostic::verify(
-                        "GraphRoleBindings",
-                        "valid driver role projection",
-                        err.to_string(),
-                        "StepGraph failed driver role projection",
-                    ));
-                }
+                diagnostics.extend(proj_errs.diagnostics);
             }
         }
 
-        // 4. Exact StateSpec <-> graph.states agreement + PoolConfig + recommended_frame_size.
+        // 4. Verify external graphs preserve package reference states + validate PoolConfig.
         let pool_t0 = Instant::now();
-        let specs = package.state_specs();
-        diagnostics.extend(validate_state_specs_match_graph(&specs, verified.graph()));
+        diagnostics.extend(validate_states_match_reference(
+            &default_graph,
+            verified.graph(),
+        ));
+        let specs = state_specs_from_graph(verified.graph());
 
         let has_paged = specs.iter().any(|s| matches!(s, StateSpec::Paged { .. }));
         let has_per_seq = specs.iter().any(|s| matches!(s, StateSpec::PerSeq { .. }));
@@ -271,7 +249,7 @@ pub(super) fn exec_verify(
                     "state_pool",
                     "valid pure-CPU PoolConfig",
                     err.to_string(),
-                    "ModelPackage::state_specs() failed PoolConfig validation",
+                    "StepGraph states failed PoolConfig validation",
                 ));
             }
         }
@@ -285,7 +263,7 @@ pub(super) fn exec_verify(
                         "state_pool.frame_size",
                         "valid 4096-byte aligned frame size",
                         err.to_string(),
-                        "ModelPackage::state_specs() failed recommended_frame_size validation",
+                        "StepGraph states failed recommended_frame_size validation",
                     ));
                     0
                 }
@@ -547,52 +525,40 @@ fn count_step_calls(graph: &StepGraph) -> usize {
         .sum()
 }
 
-fn validate_state_specs_match_graph(specs: &[StateSpec], graph: &StepGraph) -> Vec<Diagnostic> {
+fn validate_states_match_reference(
+    reference: &StepGraph,
+    candidate: &StepGraph,
+) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
-    let mut spec_map: BTreeMap<&str, StateKind> = BTreeMap::new();
-
-    for spec in specs {
-        let kind = state_spec_to_kind(spec);
-        if spec_map.insert(spec.name(), kind).is_some() {
-            diags.push(Diagnostic::verify(
-                format!("state_specs.{}", spec.name()),
-                "unique state name in ModelPackage::state_specs()",
-                spec.name(),
-                "duplicate state name returned by ModelPackage::state_specs()",
-            ));
-        }
-    }
-
-    for (name, expected_kind) in &spec_map {
-        match graph.state_id(name).and_then(|id| graph.state(id)) {
+    for decl in &reference.states {
+        match candidate
+            .state_id(&decl.name)
+            .and_then(|id| candidate.state(id))
+        {
             None => diags.push(Diagnostic::verify(
-                format!("states.{name}"),
-                format!(
-                    "declared graph state matching ModelPackage::state_specs() ({expected_kind:?})"
-                ),
+                format!("states.{}", decl.name),
+                format!("declared graph state matching reference ({:?})", decl.kind),
                 "missing",
-                "StepGraph is missing a persistent state declared by ModelPackage::state_specs()",
+                "StepGraph is missing a persistent state declared by the package reference graph",
             )),
-            Some(decl) if &decl.kind != expected_kind => diags.push(Diagnostic::verify(
-                format!("states.{name}"),
-                format!("{expected_kind:?}"),
+            Some(cand_decl) if cand_decl.kind != decl.kind => diags.push(Diagnostic::verify(
+                format!("states.{}", decl.name),
                 format!("{:?}", decl.kind),
-                "StepGraph state layout does not match ModelPackage::state_specs()",
+                format!("{:?}", cand_decl.kind),
+                "StepGraph state layout does not match the package reference graph",
             )),
             Some(_) => {}
         }
     }
-
-    for decl in &graph.states {
-        if !spec_map.contains_key(decl.name.as_str()) {
+    for cand_decl in &candidate.states {
+        if reference.state_id(&cand_decl.name).is_none() {
             diags.push(Diagnostic::verify(
-                format!("states.{}", decl.name),
-                "state declared in ModelPackage::state_specs()",
-                format!("{:?}", decl.kind),
-                "StepGraph declares an unexpected persistent state absent from ModelPackage::state_specs()",
+                format!("states.{}", cand_decl.name),
+                "state declared in package reference graph",
+                format!("{:?}", cand_decl.kind),
+                "StepGraph declares an unexpected persistent state absent from the package reference graph",
             ));
         }
     }
-
     diags
 }

@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use makos_pool::CopyPlan;
 use makos_step::{
-    Access, BufferKind, ProgramKind, StepGraph, VerifiedStepGraph, verify_swap_graph_compatible_cpu,
+    Access, BufferKind, ProgramKind, StepGraph, VerifiedStepGraph, verify_swap_graph_compatible,
 };
 use makos_weights::{RankAssignment, WeightBindings};
 
@@ -196,7 +196,7 @@ impl Engine {
         artifact_roots: &[PathBuf],
     ) -> Result<(), CudaError> {
         if let Err(mut errs) =
-            verify_swap_graph_compatible_cpu(&self.compiled.graph, new_verified.graph())
+            verify_swap_graph_compatible(&self.compiled.graph, new_verified.graph())
         {
             return Err(errs.diagnostics.remove(0));
         }

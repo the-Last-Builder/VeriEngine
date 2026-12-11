@@ -9,8 +9,7 @@ use makos_opt::{
     resolve_profile,
 };
 use makos_step::{
-    Diagnostic, ErrorCategory, StepGraph, VerifiedStepGraph, verify,
-    verify_swap_graph_compatible_cpu,
+    Diagnostic, ErrorCategory, StepGraph, VerifiedStepGraph, verify, verify_swap_graph_compatible,
 };
 use makos_verify::{CorpusTier, FactLine, read_logits_baseline};
 
@@ -20,12 +19,10 @@ use super::{DiffArgs, GraphTargetArgs, RunArgs};
 
 pub(super) fn resolve_target_graph(
     package: &dyn ModelPackage,
-    default_graph_name: &str,
     target: &GraphTargetArgs,
 ) -> Result<(VerifiedStepGraph, Option<ResolvedProfile>), Diagnostic> {
     let (mut verified, resolved_profile) = resolve_command_graph(
         package,
-        default_graph_name,
         target.profile.as_deref(),
         target.graph.as_deref(),
         target.candidate.as_deref(),
@@ -45,7 +42,7 @@ pub(super) fn resolve_target_graph(
                     e.to_string(),
                 )
             })?;
-        verify_swap_graph_compatible_cpu(verified.graph(), compiled.graph()).map_err(|e| {
+        verify_swap_graph_compatible(verified.graph(), compiled.graph()).map_err(|e| {
             Diagnostic::verify(
                 recipe_path.display().to_string(),
                 "swap_graph compatible OptRecipe",
@@ -71,7 +68,6 @@ pub(super) fn resolve_target_graph(
 
 pub(super) fn resolve_command_graph(
     package: &dyn ModelPackage,
-    default_graph_name: &str,
     profile_path: Option<&Path>,
     graph_path: Option<&Path>,
     candidate_path: Option<&Path>,
@@ -86,7 +82,7 @@ pub(super) fn resolve_command_graph(
     }
 
     let (base_verified, resolved_profile) = if let Some(pp) = profile_path {
-        let default_graph = extract_default_graph(package, default_graph_name)?;
+        let default_graph = package.reference_graph();
         let prof = resolve_profile(pp, package.package_id(), &default_graph).map_err(|errs| {
             if let Some(caller_diag) = errs
                 .diagnostics
@@ -108,7 +104,7 @@ pub(super) fn resolve_command_graph(
     } else if let Some(gp) = graph_path {
         (load_verified_graph_file(gp)?, None)
     } else {
-        let base = extract_default_graph(package, default_graph_name)?;
+        let base = package.reference_graph();
         let verified = verify(base).map_err(|errs| {
             Diagnostic::verify(
                 "StepGraph",
@@ -139,21 +135,6 @@ pub(super) fn resolve_command_graph(
     }
 
     Ok((base_verified, resolved_profile))
-}
-
-pub(super) fn extract_default_graph(
-    package: &dyn ModelPackage,
-    default_graph_name: &str,
-) -> Result<StepGraph, Diagnostic> {
-    let mut graphs = package.build_reference_graphs();
-    graphs.remove(default_graph_name).ok_or_else(|| {
-        Diagnostic::verify(
-            format!("graphs.{default_graph_name}"),
-            "declared reference graph",
-            default_graph_name,
-            "default reference graph missing",
-        )
-    })
 }
 
 pub(super) fn read_text_file(

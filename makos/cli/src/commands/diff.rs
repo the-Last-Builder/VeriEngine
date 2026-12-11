@@ -26,12 +26,10 @@ pub(super) type ResolvedDiffGraphs = (
 
 pub(super) fn resolve_diff_graphs(
     package: &dyn ModelPackage,
-    default_graph_name: &str,
     args: &DiffArgs,
 ) -> Result<ResolvedDiffGraphs, Diagnostic> {
     let (graph_a, profile_a) = resolve_command_graph(
         package,
-        default_graph_name,
         args.profile_a.as_deref(),
         args.graph_a.as_deref(),
         None,
@@ -58,13 +56,7 @@ pub(super) fn resolve_diff_graphs(
     }
 
     let (graph_b, profile_b) = if let Some(ref prof_b_path) = args.profile_b {
-        let (vb, pb) = resolve_command_graph(
-            package,
-            default_graph_name,
-            Some(prof_b_path.as_path()),
-            None,
-            None,
-        )?;
+        let (vb, pb) = resolve_command_graph(package, Some(prof_b_path.as_path()), None, None)?;
         (vb, pb)
     } else if let Some(ref path_b) = args.graph_b {
         (load_verified_graph_file(path_b)?, None)
@@ -110,7 +102,7 @@ pub(super) fn exec_diff(
     start: Instant,
 ) -> Result<CommandReport, Diagnostic> {
     let (graph_a, profile_a, graph_b, profile_b) =
-        resolve_diff_graphs(bundle.package.as_ref(), &bundle.default_graph_name, args)?;
+        resolve_diff_graphs(bundle.package.as_ref(), args)?;
 
     let (prompt_tokens, output_prefix) =
         resolve_diff_step_input(args, profile_a.as_ref(), profile_b.as_ref())?;

@@ -24,10 +24,8 @@ pub mod state;
 pub mod steps;
 pub mod weights;
 
-use std::collections::BTreeMap;
-
 use makos::model::{
-    Capabilities, ModelPackage, ServingBindings, StateSpec, StepBatch, StepDispatch, StepInputs,
+    Capabilities, ModelPackage, ServingBindings, StepBatch, StepDispatch, StepInputs,
 };
 use makos::step::{Diagnostic, StepGraph};
 use makos::weights::WeightBindings;
@@ -35,11 +33,11 @@ use makos::weights::WeightBindings;
 pub use config::ToyModelConfig;
 pub use makos::model::pack_page_tables;
 pub use oracle::ToyOracle;
-pub use state::{KV_STATE_NAME, REC_STATE_NAME, toy_state_specs};
+pub use state::{KV_STATE_NAME, REC_STATE_NAME};
 pub use steps::{
     BUF_KV_PT_IN, BUF_LOGITS_OUT, BUF_POS_IN, BUF_REC_SLOT_IN, BUF_SEQ_IDX_IN, BUF_SEQ_LENS_IN,
-    BUF_TOK_IN, TOY_GRAPH_NAME, TOY_STEP_PROGRAM, ToyKernelArtifact, ToyKernelBundle,
-    build_alt_residual_candidate, build_toy_step_graph, plan_toy_step, toy_serving_bindings,
+    BUF_TOK_IN, TOY_STEP_PROGRAM, ToyKernelArtifact, ToyKernelBundle, build_toy_step_graph,
+    plan_toy_step, toy_serving_bindings,
 };
 pub use weights::{ToyWeights, toy_weight_bindings};
 
@@ -55,7 +53,7 @@ impl ToyModelPackage {
     /// Validates `config`, materializes the reference `StepGraph`, and creates a [`ToyModelPackage`].
     pub fn try_new(config: ToyModelConfig, kernels: ToyKernelBundle) -> Result<Self, Diagnostic> {
         config.validate()?;
-        let reference_graph = build_toy_step_graph(&config, &kernels).map_err(Diagnostic::from)?;
+        let reference_graph = build_toy_step_graph(&config, &kernels)?;
         Ok(Self {
             config,
             kernels,
@@ -83,10 +81,6 @@ impl ModelPackage for ToyModelPackage {
         self.config.capabilities()
     }
 
-    fn state_specs(&self) -> Vec<StateSpec> {
-        toy_state_specs(&self.config)
-    }
-
     fn serving_bindings(&self) -> ServingBindings {
         toy_serving_bindings()
     }
@@ -95,8 +89,8 @@ impl ModelPackage for ToyModelPackage {
         toy_weight_bindings()
     }
 
-    fn build_reference_graphs(&self) -> BTreeMap<String, StepGraph> {
-        BTreeMap::from([(TOY_GRAPH_NAME.to_owned(), self.reference_graph.clone())])
+    fn reference_graph(&self) -> StepGraph {
+        self.reference_graph.clone()
     }
 
     fn plan_step(&self, batch: &StepBatch, out: &mut StepInputs) -> StepDispatch {
@@ -108,19 +102,62 @@ impl ModelPackage for ToyModelPackage {
 mod tests {
     use std::fs;
 
-    use makos::model::{
-        AbortFlag, GraphRoleBindings, History, InputRole, OutputRole, QueuedRequest, RequestId,
-        SamplingParams, TenantId, WeightPlan,
+    use makos::model::{History, InputRole, OutputRole, SamplingParams};
+    use makos::policy::{AbortFlag, QueuedRequest, RequestId, TenantId, TerminalState};
+    use makos::step::{
+        DimExpr, KernelArg, LaunchAction, LaunchSpec, ModuleId, ModuleKind, ParamIdx, verify,
     };
-    use makos::opt::apply_patch;
-    use makos::step::{ModuleKind, verify};
     use makos::weights::RankAssignment;
-    use makos_testing::gpu::TerminalState;
+    use makos_testing::opt::{
+        GraphRoleBindings, OpCandidate, OpPatch, PatchProvenance, ProvenanceKind, WeightPlan,
+        apply_patch,
+    };
     use makos_testing::sim::{
         SafetensorsDir, SchedulerDriver, SimConfig, SimScheduler, resolve_weight_bind,
     };
 
     use super::*;
+
+    fn build_alt_residual_candidate(
+        cfg: &ToyModelConfig,
+        alt_kernel: &ToyKernelArtifact,
+    ) -> OpCandidate {
+        let d = u64::from(cfg.hidden_size);
+        OpCandidate {
+            op: "residual_add".to_owned(),
+            patch: OpPatch {
+                provenance: PatchProvenance {
+                    kind: ProvenanceKind::Authored,
+                    target_sm: alt_kernel.target_sm.clone(),
+                    repro_cmd: format!("kernels/build_kernels.sh {}", alt_kernel.target_sm),
+                },
+                modules: vec![alt_kernel.to_module_decl("toy_alt_mod")],
+                locals: Vec::new(),
+                launches: vec![LaunchSpec {
+                    action: LaunchAction::Kernel {
+                        module: ModuleId(0),
+                        entry: "toy_residual_add_alt".to_owned(),
+                        grid: [
+                            DimExpr::Param(ParamIdx(3)),
+                            DimExpr::Const(1),
+                            DimExpr::Const(1),
+                        ],
+                        block: [cfg.hidden_size, 1, 1],
+                        shared_mem: DimExpr::Const(0),
+                        cluster: None,
+                        pdl: false,
+                        args: vec![
+                            KernelArg::param(ParamIdx(0)),
+                            KernelArg::param(ParamIdx(1)),
+                            KernelArg::param(ParamIdx(2)),
+                            KernelArg::dim_u32(DimExpr::Param(ParamIdx(3)) * d),
+                        ],
+                    },
+                    when: None,
+                }],
+            },
+        }
+    }
 
     #[test]
     fn toy_model_passes_cpu_static_verify_projection_splicing_and_sim_gates() {
@@ -136,8 +173,7 @@ mod tests {
             .expect("default ToyModelConfig must validate");
 
         // 1. Exhaustive static verification + GraphRoleBindings projection.
-        let graphs = pkg.build_reference_graphs();
-        let verified = verify(graphs[TOY_GRAPH_NAME].clone()).expect("Toy StepGraph must verify");
+        let verified = verify(pkg.reference_graph()).expect("Toy StepGraph must verify");
         let serving = pkg.serving_bindings();
         let projected =
             GraphRoleBindings::project(&verified, &serving, cfg.max_context_tokens, None)

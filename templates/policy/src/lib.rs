@@ -19,22 +19,22 @@
 //!
 //! [`StarterScheduler<B>`] owns the full request queue, active sequence map, prefix-hit scoring,
 //! state-pool lease lifecycle, and its own hot-reloadable [`StarterParams`] schema directly over
-//! [`makos_contract::ExecutionBackend`]. The exact same implementation executes identically in
-//! live GPU serving (`spawn_gpu_scheduler_with` / `run_serve_cli_with_scheduler`) and in pure-CPU
-//! calibrated simulation (`makos_sim`).
+//! [`makos::policy::ExecutionBackend`]. The exact same implementation executes identically in
+//! live GPU serving (`makos::serve::run_serve_cli_with_scheduler`) and in pure-CPU calibrated
+//! simulation (`makos_testing::sim`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use makos_contract::{
-    AnonymizedRequestEvent, BackendPoolStats, Capabilities, ErrorCategory, ExecutionBackend,
-    FatalEngineError, FinishReason, History, LedgerError, PageTier, PrefixProbe, QueuedRequest,
-    RejectReason, RequestId, RequestLedger, Scheduler, SchedulerFactory, SchedulerMetrics,
-    StateLease, StepItem, plan_per_seq_snapshot_targets,
+use makos::model::Capabilities;
+use makos::policy::{
+    BackendPoolStats, Denied, ExecutionBackend, FatalEngineError, FinishReason, LedgerError,
+    PageTier, PoolError, PrefixProbe, QueuedRequest, RejectReason, RequestId, RequestLedger,
+    Scheduler, SchedulerFactory, SchedulerMetrics, StateLease, StepItem,
+    plan_per_seq_snapshot_targets,
 };
-use makos_pool::{Denied, PoolError};
-use makos_step::Diagnostic;
+use makos::step::{Diagnostic, ErrorCategory};
 
 /// Embedded starter `params.toml` loaded by [`StarterSchedulerFactory::default_starter`].
 pub const STARTER_PARAMS_TOML: &str = include_str!("params.toml");
@@ -804,7 +804,7 @@ impl<B: ExecutionBackend> Scheduler for StarterScheduler<B> {
             }
         }
 
-        // 3. Drain intake, validate capabilities and queue bounds, and notify arrival trace.
+        // 3. Drain intake and validate capabilities and queue bounds.
         let caps = self.backend.info().capabilities.clone();
         let max_q = self.params.max_queue_depth.max(1);
         while let Some(req) = self.intake.pop_front() {
@@ -825,21 +825,6 @@ impl<B: ExecutionBackend> Scheduler for StarterScheduler<B> {
                 self.metrics.rejected_total = self.metrics.rejected_total.saturating_add(1);
                 continue;
             }
-            let turn_end_tokens = match &req.history {
-                History::Flat => Vec::new(),
-                History::Boundary { turn_end_tokens } => turn_end_tokens.clone(),
-            };
-            self.backend.record_request_event(AnonymizedRequestEvent {
-                request_id: req.id.0,
-                arrival_us: 0,
-                tenant_id: req.tenant_id.0.clone(),
-                prompt_tokens: req.prompt_tokens.len(),
-                output_tokens: req.max_tokens,
-                shared_prefix_id: None,
-                shared_prefix_tokens: 0,
-                turn_end_tokens,
-                abort_after_tokens: None,
-            })?;
             self.waiting.push_back(WaitingEntry {
                 req,
                 enqueued_step: self.metrics.logical_step,

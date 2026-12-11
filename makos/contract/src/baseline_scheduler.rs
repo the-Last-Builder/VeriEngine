@@ -14,7 +14,6 @@ use crate::backend::{
 };
 use crate::ledger::RequestLedger;
 use crate::scheduler::Scheduler;
-use crate::trace::AnonymizedRequestEvent;
 use crate::types::{
     Capabilities, FatalEngineError, FinishReason, History, QueuedRequest, RejectReason, RequestId,
     SchedulerMetrics,
@@ -824,7 +823,7 @@ impl<B: ExecutionBackend> Scheduler for BaselineScheduler<B> {
             }
         }
 
-        // 3. Drain intake, validate capabilities and queue bounds, and optionally log arrivals.
+        // 3. Drain intake and validate capabilities and queue bounds.
         let max_q = self.params.max_queue_depth.max(1);
         while let Some(req) = self.intake.pop_front() {
             if req.abort.is_aborted() {
@@ -842,21 +841,6 @@ impl<B: ExecutionBackend> Scheduler for BaselineScheduler<B> {
                 self.metrics.rejected_total = self.metrics.rejected_total.saturating_add(1);
                 continue;
             }
-            let turn_end_tokens = match &req.history {
-                History::Flat => Vec::new(),
-                History::Boundary { turn_end_tokens } => turn_end_tokens.clone(),
-            };
-            self.backend.record_request_event(AnonymizedRequestEvent {
-                request_id: req.id.0,
-                arrival_us: 0,
-                tenant_id: req.tenant_id.0.clone(),
-                prompt_tokens: req.prompt_tokens.len(),
-                output_tokens: req.max_tokens,
-                shared_prefix_id: None,
-                shared_prefix_tokens: 0,
-                turn_end_tokens,
-                abort_after_tokens: None,
-            })?;
             self.waiting.push_back(WaitingEntry {
                 req,
                 enqueued_step: self.metrics.logical_step,

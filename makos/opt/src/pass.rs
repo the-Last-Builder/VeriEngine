@@ -1,7 +1,7 @@
 //! Unified composable `StepGraph` optimization passes (`GraphPass`, `OptRecipe`, `apply_passes`).
 //!
 //! Replaces separate candidate-splicing and recipe pipelines with one typed-ID pass engine
-//! backed by [`makos_step::derive_minimal_after`] and [`makos_step::verify_swap_graph_compatible_cpu`].
+//! backed by [`makos_step::derive_minimal_after`] and [`makos_step::verify_swap_graph_compatible`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -11,7 +11,7 @@ use makos_step::{
     Access, BufId, BufferKind, CallArg, CallDecl, CallId, Diagnostic, LaunchAction, LaunchSpec,
     LocalIdx, OpDecl, OpId, OpParam, OpResource, ParamIdx, ProgramKind, StateId, StepGraph,
     VerifiedStepGraph, VerifyErrors, WhenRange, derive_minimal_after, verify,
-    verify_swap_graph_compatible_cpu,
+    verify_swap_graph_compatible,
 };
 use serde::{Deserialize, Serialize};
 
@@ -105,7 +105,7 @@ pub enum GraphPass {
     /// Fuses contiguous occurrences of `op_sequence` inside a `Step` program into `fused_op`.
     FusePattern(Box<FusePatternSpec>),
     /// Assigns selected calls to parallel lanes and optionally derives minimal transitive-reduced
-    /// `after` dependencies automatically via [`makos_step::derive_minimal_after`].
+    /// `after` dependencies automatically.
     ScheduleLanes {
         program: String,
         #[serde(default)]
@@ -301,7 +301,7 @@ pub fn apply_passes(
 
     prune_orphans(&mut current);
 
-    if let Err(compat_errs) = verify_swap_graph_compatible_cpu(base, &current) {
+    if let Err(compat_errs) = verify_swap_graph_compatible(base, &current) {
         errors.diagnostics.extend(compat_errs.diagnostics);
     }
 

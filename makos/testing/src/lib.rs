@@ -15,21 +15,25 @@
     )
 )]
 
-//! Dev-only integration, verification, and whitebox testing facade for standalone `makos` model
-//! packages (`[dev-dependencies]` only).
+//! Dev-only integration, verification, simulation, and whitebox testing facade for standalone
+//! `makos` model packages and pure-CPU scheduling policies (`[dev-dependencies]` only).
 //!
-//! Keeping this crate physically separate from `makos` prevents Cargo feature unification from
-//! leaking `VeriCache`, `Pool`, `Engine`, `VmmStatePool`, or offline verification drivers into
-//! model-package production `src/` targets during `cargo test`.
+//! Default features are 100% pure-CPU and zero-CUDA (`pool`, `opt`, `verify`, `bench`, `sim`).
+//! Opt into `feature = "gpu"` for live GPU integration and whitebox tests (`gpu`, `whitebox`)
+//! and `feature = "serve"` for HTTP/SSE server integration tests (`serve`).
+//!
+//! For a compiler-verified single-file interface reference, see `makos/testing/TESTING_API.rs`.
 
 /// Pure-CPU `Pool` and `VeriCache` integration test helpers.
 pub mod pool {
     #[doc(inline)]
+    pub use makos_contract::state_specs_from_graph;
+    #[doc(inline)]
     pub use makos_pool::{
-        ArenaId, Checkpoint, CopyPlan, Denied, HydrateResult, KeyNamespace, Lease, NULL_SLOT_ID,
-        PAGED_ARENA, PER_SEQ_ARENA, PageNode, Pool, PoolConfig, PoolError, PoolStats, PrefixIndex,
-        PrefixMatch, StateSpec, TierKind, layout_fingerprint, layout_fingerprint_with_sharding,
-        recommended_frame_size, recommended_per_seq_frame_size,
+        ArenaId, Checkpoint, CopyPlan, HydrateResult, KeyNamespace, Lease, PAGED_ARENA,
+        PER_SEQ_ARENA, PageNode, Pool, PoolConfig, PoolStats, PrefixIndex, PrefixMatch, StateShard,
+        TierKind, layout_fingerprint, layout_fingerprint_with_sharding, recommended_frame_size,
+        recommended_per_seq_frame_size,
     };
     #[doc(inline)]
     pub use vericache::{
@@ -91,29 +95,25 @@ pub mod pool {
     }
 }
 
-/// GPU end-to-end runners, scheduler harness, and VeriCache cascade helpers for `tests/gpu_*.rs`.
-pub mod gpu {
+/// Offline `StepGraph` optimization passes (`OpPatch`, `OptRecipe`), profile/kernel-index
+/// validators, driver role projection, weight plan derivation, and workspace planning helpers.
+pub mod opt {
     #[doc(inline)]
-    pub use makos_cli::{
-        CallTensorDump, GpuBenchSide, GpuLogitsRunner, GpuSpanDiffRunner, SANDBOX_OUTCOME_PREFIX,
-        SpanDiffLoadStats, dump_prompt_call_tensors, run_candidate_sandbox_subprocess,
-        run_isolated_op_sandbox_in_process, run_sandbox_subprocess, run_sandbox_subprocess_ms,
+    pub use makos_contract::{GraphRoleBindings, ProgramRoleBindings, WeightPlan, WeightSpec};
+    #[doc(inline)]
+    pub use makos_opt::{
+        BaselineSpec, BaselineTier, CallSelector, FusePatternSpec, GraphPass, KernelIndexFamily,
+        KernelIndexManifest, KernelPickEntry, KernelVariantEntry, LaneRule, OpCandidate, OpPatch,
+        OptRecipe, PatchProvenance, PatchSource, PatternArgBinding, ProfileGates, ProfileHeader,
+        ProfileKind, ProfileManifest, ProvenanceKind, ResolvedBaseline, ResolvedGraphSource,
+        ResolvedProfile, WhenTile, apply_passes, apply_patch, baseline_patch_for_op,
+        compile_recipe, format_kernel_index_toml, load_recipe_file, parse_kernel_index_toml,
+        parse_profile_str, parse_recipe_json, parse_recipe_toml, resolve_profile, tile_op,
+        validate_kernel_index,
     };
     #[doc(inline)]
-    pub use makos_contract::{
-        AbortFlag, BackendInfo, BackendPoolStats, BaselineParams, BaselineScheduler,
-        BaselineSchedulerFactory, ExecutionBackend, FatalEngineError, FinishReason, History,
-        PageTier, PrefixProbe, QueuedRequest, RejectReason, RequestId, RequestLedger,
-        RequestUpdate, Scheduler, SchedulerFactory, SchedulerHandle, SchedulerMetrics,
-        StateCheckpoint, StateLease, StepExecOutput, StepItem, StepOutputs, TenantId,
-        TerminalState, TokenOutput,
-    };
-    #[doc(inline)]
-    pub use makos_runtime::{
-        GpuBackend, GpuModelRunner, GpuSchedulerConfig, MultiTurnVeriCacheReport,
-        ReclaimStepOutcome, RunTurnOutput, ShapeBucketingConfig, VeriCacheRunConfig,
-        evict_all_cold_pages_and_wipe_vmm, prepare_gpu_capacity, spawn_gpu_scheduler,
-        spawn_gpu_scheduler_with,
+    pub use makos_step::{
+        CallLocalKey, WORKSPACE_ALIGNMENT_BYTES, WorkspacePlan, WorkspaceSlot, plan_workspace_reuse,
     };
 }
 
@@ -153,25 +153,50 @@ pub mod bench {
         run_bench_suite_with_graphs, solve_minimal_when_intervals, synthesize_workload,
         weighted_gpu_seconds,
     };
+    #[doc(inline)]
+    pub use makos_contract::StepTraceSink;
 }
 
 /// Pure-CPU scheduler trace-replay simulation, randomized property testing, anonymized
-/// request-trace recording, and safetensors weight-binding verification helpers.
+/// request-trace recording, calibration tables, and safetensors weight-binding verification helpers.
 pub mod sim {
     #[doc(inline)]
-    pub use makos_contract::{SchedulerDriver, SimConfig, SimScheduler};
+    pub use makos_contract::{
+        AnonymizedRequestEvent, AnonymizedRequestTraceWriter, BenchLatencyEntry, BenchLatencyTable,
+        RequestTraceSink, SchedulerDriver, SchedulerHandle, SimConfig, SimScheduler,
+        VeriCacheCurve, format_request_trace_jsonl, parse_request_trace_jsonl,
+    };
     #[doc(inline)]
     pub use makos_sim::{
-        AnonymizedRequestTraceWriter, PropertyFailure, PropertySuiteConfig, PropertySuiteReport,
-        SimBackend, SimReport, SimRunConfig, generate_stress_trace, run_scheduler_property_suite,
-        run_trace_replay, shrink_counterexample,
+        PropertyFailure, PropertySuiteConfig, PropertySuiteReport, SimBackend, SimReport,
+        SimRunConfig, generate_stress_trace, run_scheduler_property_suite, run_trace_replay,
+        shrink_counterexample,
     };
     #[doc(inline)]
     pub use makos_weights::{SafetensorsDir, resolve_weight_bind};
 }
 
+/// GPU end-to-end runners, scheduler harness, and VeriCache cascade helpers (`feature = "gpu"`).
+#[cfg(feature = "gpu")]
+pub mod gpu {
+    #[doc(inline)]
+    pub use makos_cli::{
+        CallTensorDump, GpuBenchSide, GpuLogitsRunner, GpuSpanDiffRunner, SANDBOX_OUTCOME_PREFIX,
+        SpanDiffLoadStats, dump_prompt_call_tensors, run_candidate_sandbox_subprocess,
+        run_isolated_op_sandbox_in_process, run_sandbox_subprocess, run_sandbox_subprocess_ms,
+    };
+    #[doc(inline)]
+    pub use makos_runtime::{
+        GpuBackend, GpuModelRunner, GpuSchedulerConfig, MultiTurnVeriCacheReport,
+        ReclaimStepOutcome, RunTurnOutput, ShapeBucketingConfig, VeriCacheRunConfig,
+        evict_all_cold_pages_and_wipe_vmm, prepare_gpu_capacity, spawn_gpu_scheduler,
+        spawn_gpu_scheduler_with,
+    };
+}
+
 /// Whitebox CUDA engine and VMM inspection primitives for low-level reference-model GPU tests
-/// (e.g., eager vs CUDA Graph parity, `swap_graph` atomicity, and per-page SHA-256 verification).
+/// (`feature = "gpu"`).
+#[cfg(feature = "gpu")]
 pub mod whitebox {
     #[doc(inline)]
     pub use makos_cuda::debug::{EngineDebug, L2CacheFlusher, StatePoolDebug};
@@ -191,8 +216,8 @@ pub mod whitebox {
 pub mod serve {
     #[doc(inline)]
     pub use makos_serve::{
-        DEFAULT_MAX_BODY_BYTES, EngineState, RunningServer, ServeConfig, ServeEngine, ServeError,
-        TextFrontend, build_router, serve_with_handle, serve_with_scheduler,
-        start_server_with_handle, start_server_with_scheduler,
+        DEFAULT_MAX_BODY_BYTES, EngineState, RunningServer, ServeConfig, ServeEngine, build_router,
+        serve_with_handle, serve_with_scheduler, start_server_with_handle,
+        start_server_with_scheduler,
     };
 }

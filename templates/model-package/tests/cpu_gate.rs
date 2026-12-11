@@ -9,22 +9,21 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use makos::app::{run_weightless_with_package, try_parse_cli_from};
-use makos::model::{
-    GraphRoleBindings, ModelPackage, PoolError, StateSpec, StepBatch, StepInputs,
-    recommended_frame_size, recommended_per_seq_frame_size,
-};
-use makos::opt::{
-    OpCandidate, ProfileKind, apply_patch, compile_recipe, load_recipe_file,
-    parse_kernel_index_toml, resolve_profile, validate_kernel_index,
-};
-use makos::step::{CallId, StateKind, StepGraph, verify, verify_swap_graph_compatible_cpu};
+use makos::model::{ModelPackage, StepBatch, StepInputs};
+use makos::policy::{PoolError, StateSpec};
+use makos::step::{CallId, StateKind, StepGraph, verify, verify_swap_graph_compatible};
 use makos_model_package_template::{
-    KV_STATE_NAME, REC_STATE_NAME, TOY_GRAPH_NAME, TOY_STEP_PROGRAM, ToyKernelBundle,
-    ToyModelConfig, ToyModelPackage, ToyOracle, ToyWeights, pack_page_tables,
+    KV_STATE_NAME, REC_STATE_NAME, TOY_STEP_PROGRAM, ToyKernelBundle, ToyModelConfig,
+    ToyModelPackage, ToyOracle, ToyWeights, pack_page_tables,
+};
+use makos_testing::opt::{
+    GraphRoleBindings, OpCandidate, ProfileKind, apply_patch, compile_recipe, load_recipe_file,
+    parse_kernel_index_toml, resolve_profile, validate_kernel_index,
 };
 use makos_testing::pool::{
     ExternalStream, KeyNamespace, Lease, PAGED_ARENA, PER_SEQ_ARENA, Pool, PoolConfig,
-    evict_and_reclaim_cpu_dram, layout_fingerprint, open_cpu_test_cache,
+    evict_and_reclaim_cpu_dram, layout_fingerprint, open_cpu_test_cache, recommended_frame_size,
+    recommended_per_seq_frame_size, state_specs_from_graph,
 };
 
 #[test]
@@ -34,7 +33,7 @@ fn toy_model_passes_cpu_vericache_pool_and_oracle_gate() {
         .expect("default ToyModelConfig must validate");
     let weights = ToyWeights::deterministic(&cfg);
 
-    let specs = pkg.state_specs();
+    let specs = state_specs_from_graph(&pkg.reference_graph());
     let frame_size = recommended_frame_size(&specs).unwrap();
     let per_seq_frame_size = recommended_per_seq_frame_size(&specs).unwrap().unwrap();
     assert_eq!(frame_size, 4096);
@@ -128,10 +127,7 @@ fn toy_model_profiles_resolve_project_and_pass_cli_verify() {
         .expect("default ToyModelConfig must validate");
     assert_eq!(pkg.package_id(), "makos-model-package-template");
 
-    let default_graph = pkg
-        .build_reference_graphs()
-        .remove(TOY_GRAPH_NAME)
-        .expect("reference graph must exist");
+    let default_graph = pkg.reference_graph();
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let ref_path = manifest_dir.join("profiles/reference.toml");
     let opt_path = manifest_dir.join("profiles/optimized.toml");
@@ -164,7 +160,7 @@ fn toy_model_profiles_resolve_project_and_pass_cli_verify() {
     .expect("profile graph must project cleanly");
     assert_eq!(projected.step_programs.len(), 1);
 
-    let specs = pkg.state_specs();
+    let specs = state_specs_from_graph(&default_graph);
     assert_eq!(
         specs.len(),
         resolved_opt.verified_graph.graph().states.len()
@@ -197,12 +193,7 @@ fn toy_model_profiles_resolve_project_and_pass_cli_verify() {
     let empty_dir =
         std::env::temp_dir().join(format!("makos-toy-empty-artifacts-{}", std::process::id()));
     assert_eq!(
-        run_weightless_with_package(
-            &pkg,
-            TOY_GRAPH_NAME,
-            std::slice::from_ref(&empty_dir),
-            &args_ok
-        ),
+        run_weightless_with_package(&pkg, std::slice::from_ref(&empty_dir), &args_ok),
         0
     );
 
@@ -216,7 +207,7 @@ fn toy_model_profiles_resolve_project_and_pass_cli_verify() {
     ])
     .expect("verify --check-artifacts args must parse");
     assert_eq!(
-        run_weightless_with_package(&pkg, TOY_GRAPH_NAME, &[empty_dir], &args_art),
+        run_weightless_with_package(&pkg, &[empty_dir], &args_art),
         1
     );
 }
@@ -237,13 +228,10 @@ fn kernel_and_step_graph_template_artifacts_validate_against_real_ir_and_verifie
         ToyKernelBundle::cpu_placeholder("sm_120"),
     )
     .expect("toy package");
-    let toy_graph = toy_pkg
-        .build_reference_graphs()
-        .remove(TOY_GRAPH_NAME)
-        .expect("toy graph");
+    let toy_graph = toy_pkg.reference_graph();
     let spliced = apply_patch(&toy_graph, &cand.op, &cand.patch)
         .expect("templates/kernel/candidate.json must splice cleanly onto Toy StepGraph");
-    verify_swap_graph_compatible_cpu(&toy_graph, spliced.graph())
+    verify_swap_graph_compatible(&toy_graph, spliced.graph())
         .expect("kernel candidate splice must remain swap_graph compatible");
 
     // 2. Validate templates/kernel/kernel_index/starter.toml via validate_kernel_index.
@@ -267,7 +255,7 @@ fn kernel_and_step_graph_template_artifacts_validate_against_real_ir_and_verifie
         Some(&sg_dir.join("recipes")),
     )
     .expect("compile templates/step-graph/recipes/optimize.toml");
-    verify_swap_graph_compatible_cpu(verified_starter.graph(), compiled.graph())
+    verify_swap_graph_compatible(verified_starter.graph(), compiled.graph())
         .expect("compiled step-graph recipe must stay swap_graph compatible");
     let fwd = compiled
         .graph()

@@ -12,7 +12,7 @@ use makos_contract::StepInputs;
 use makos_cuda::debug::{EngineDebug, StatePoolDebug};
 use makos_cuda::{CacheSession, CacheSessionConfig, CudaError, Engine, StateSpan};
 use makos_pool::Lease;
-use makos_runtime::{GpuModelRunner, bytes_to_f32_vec, map_pool_err, validate_dispatch_graph_name};
+use makos_runtime::{GpuModelRunner, bytes_to_f32_vec, map_pool_err};
 use makos_step::BufferKind;
 use makos_step::Diagnostic;
 
@@ -123,7 +123,6 @@ pub fn dump_prompt_call_tensors(
     let batch = runner.build_single_prompt_batch(&lease, prompt, 0);
     let mut staged = StepInputs::default();
     let dispatch = runner.bundle().package.plan_step(&batch, &mut staged);
-    validate_dispatch_graph_name(&runner.bundle().default_graph_name, &dispatch)?;
 
     EngineDebug::new(runner.cuda_engine()).zero_workspaces()?;
     for (buf_name, payload) in &staged.buffers {

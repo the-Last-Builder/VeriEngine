@@ -4,23 +4,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use makos_contract::{StepBatch, StepInputs};
+use makos_contract::{StepBatch, StepInputs, state_specs_from_graph};
 use makos_cuda::debug::{EngineDebug, StatePoolDebug};
 use makos_cuda::{
     CacheSession, CacheSessionConfig, CudaContext, Engine, EngineConfig, RankAssignment,
     StatePoolCapacity, StateSpan, VmmStateLayout,
 };
 use makos_pool::PagedPlaneLayout;
-use makos_step::{
-    Access, BufferKind, Diagnostic, VerifiedStepGraph, verify_swap_graph_compatible_cpu,
-};
+use makos_step::{Access, BufferKind, Diagnostic, VerifiedStepGraph, verify_swap_graph_compatible};
 use makos_verify::{ResourceId, SpanDiffRunner};
 use makos_weights::SafetensorsDir;
 use serde::{Deserialize, Serialize};
 
-use makos_runtime::{
-    ModelRuntimeBundle, StateRuntimeLayout, map_pool_err, validate_dispatch_graph_name,
-};
+use makos_runtime::{ModelRuntimeBundle, StateRuntimeLayout, map_pool_err};
 
 /// Load-over resource reuse invariants verified during A→B swap.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,8 +68,10 @@ impl<'a> GpuSpanDiffRunner<'a> {
         }
 
         let caps = bundle.package.capabilities();
-        let state_layout =
-            StateRuntimeLayout::from_specs(bundle.package.state_specs(), caps.max_context_tokens)?;
+        let state_layout = StateRuntimeLayout::from_specs(
+            state_specs_from_graph(graph_a.graph()),
+            caps.max_context_tokens,
+        )?;
 
         let total_len = prompt_tokens.len().saturating_add(output_prefix.len());
         if total_len > caps.max_context_tokens {
@@ -110,8 +108,7 @@ impl<'a> GpuSpanDiffRunner<'a> {
         let disk_after_a = store.bytes_read_from_disk();
 
         // Pre-validate `swap_graph` compatibility before spending time running graph A.
-        if let Err(mut errs) =
-            verify_swap_graph_compatible_cpu(engine.active_graph(), graph_b.graph())
+        if let Err(mut errs) = verify_swap_graph_compatible(engine.active_graph(), graph_b.graph())
         {
             return Err(errs.diagnostics.remove(0));
         }
@@ -170,7 +167,6 @@ impl<'a> GpuSpanDiffRunner<'a> {
 
         let mut staged = StepInputs::default();
         let dispatch = bundle.package.plan_step(&target_batch, &mut staged);
-        validate_dispatch_graph_name(&bundle.default_graph_name, &dispatch)?;
         let dispatched_program = dispatch.program_name;
 
         let mut active_pages = BTreeMap::new();
@@ -425,7 +421,6 @@ fn run_warmup_step(
 ) -> Result<(), Diagnostic> {
     let mut staged = StepInputs::default();
     let dispatch = bundle.package.plan_step(batch, &mut staged);
-    validate_dispatch_graph_name(&bundle.default_graph_name, &dispatch)?;
     for (buf_name, payload) in &staged.buffers {
         engine.stage_input(buf_name, payload)?;
     }

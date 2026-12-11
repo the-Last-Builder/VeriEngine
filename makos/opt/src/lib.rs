@@ -28,7 +28,7 @@ pub use kernel_index::{
     KernelIndexFamily, KernelIndexManifest, KernelPickEntry, KernelVariantEntry,
     format_kernel_index_toml, parse_kernel_index_toml, validate_kernel_index,
 };
-pub use makos_step::verify_swap_graph_compatible_cpu;
+pub use makos_step::verify_swap_graph_compatible;
 pub use pass::{
     CallSelector, FusePatternSpec, GraphPass, LaneRule, OptRecipe, PatchSource, PatternArgBinding,
     WhenTile, apply_passes, apply_patch, compile_recipe, load_recipe_file, parse_recipe_json,

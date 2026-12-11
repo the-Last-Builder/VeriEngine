@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use makos_contract::History;
+use makos_contract::{Diagnostic, History, ModelTokenizer};
 use minijinja::value::Kwargs;
 use minijinja::{
     Environment, Error as JinjaError, ErrorKind as JinjaErrorKind, Value as JinjaValue,
@@ -461,8 +461,8 @@ impl TextFrontend {
         })
     }
 
-    /// Renders a model-agnostic [`makos_contract::ChatMessage`] conversation through the loaded
-    /// chat template and tokenizer (used by standalone model packages bridging `ModelTokenizer`).
+    /// Renders a model-agnostic `ChatMessage` conversation through the loaded chat template
+    /// and tokenizer.
     pub fn render_contract_chat(
         &self,
         messages: &[makos_contract::ChatMessage],
@@ -599,6 +599,46 @@ impl TextFrontend {
                     format!("failed to render chat template: {err}"),
                 )
             })
+    }
+}
+
+impl ModelTokenizer for TextFrontend {
+    fn encode_conversation(
+        &self,
+        messages: &[makos_contract::ChatMessage],
+    ) -> Result<Vec<u32>, Diagnostic> {
+        self.render_contract_chat(messages, true, false)
+            .map(|rendered| rendered.prompt_tokens)
+            .map_err(|err| {
+                Diagnostic::caller_api(
+                    "TextFrontend::encode_conversation",
+                    "valid chat conversation",
+                    err.to_string(),
+                    "failed to render and tokenize chat conversation",
+                )
+            })
+    }
+
+    fn encode_text(&self, text: &str) -> Result<Vec<u32>, Diagnostic> {
+        self.encode(text, true).map_err(|err| {
+            Diagnostic::caller_api(
+                "TextFrontend::encode_text",
+                "valid UTF-8 text input",
+                err.to_string(),
+                "failed to tokenize text input",
+            )
+        })
+    }
+
+    fn decode_tokens(&self, tokens: &[u32]) -> Result<String, Diagnostic> {
+        self.detokenize(tokens, true).map_err(|err| {
+            Diagnostic::caller_api(
+                "TextFrontend::detokenize",
+                "valid token ID sequence",
+                err.to_string(),
+                "failed to detokenize token IDs",
+            )
+        })
     }
 }
 
@@ -1244,5 +1284,13 @@ mod tests {
                 turn_end_tokens: vec![4],
             }
         );
+
+        let tok: &dyn ModelTokenizer = &frontend;
+        assert_eq!(
+            tok.encode_conversation(&msgs).unwrap(),
+            rendered.prompt_tokens
+        );
+        assert_eq!(tok.encode_text("hello world").unwrap(), vec![3, 4]);
+        assert_eq!(tok.decode_tokens(&[3, 4]).unwrap(), "hello world");
     }
 }

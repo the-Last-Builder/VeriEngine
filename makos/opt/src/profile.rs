@@ -2,7 +2,7 @@
 //!
 //! `profiles/*.toml` files are purely declarative manifests anchoring a standalone model package
 //! to its target GPU architecture, optional offline-materialized [`StepGraph`] JSON artifact,
-//! immutable frozen baseline Parquet digests (declared only on `reference` root profiles), and
+//! immutable frozen `.logits` baseline digests (declared only on `reference` root profiles), and
 //! verification gates (`batch_invariant`, `kl_budget`).
 
 use std::collections::BTreeMap;
@@ -143,7 +143,7 @@ pub enum ResolvedGraphSource {
     File(PathBuf),
 }
 
-/// Frozen baseline Parquet reference resolved relative to its declaring `reference` profile.
+/// Frozen `.logits` baseline reference resolved relative to its declaring `reference` profile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedBaseline {
     pub path: PathBuf,
@@ -505,7 +505,7 @@ pub fn resolve_profile(
                 entry_valid = false;
                 errors.push(Diagnostic::verify(
                     format!("{prefix}.baselines.{tier}.path"),
-                    "non-empty path to frozen baseline Parquet file",
+                    "non-empty path to frozen .logits baseline file",
                     format!("{:?}", spec.path),
                     "baseline path must not be empty",
                 ));

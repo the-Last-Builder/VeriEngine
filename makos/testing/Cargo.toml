@@ -2,23 +2,24 @@
 name = "makos-testing"
 version.workspace = true
 edition.workspace = true
-description = "Dev-only integration, verification, benchmarking, simulation, and whitebox testing facade for standalone makos model packages."
+description = "Dev-only integration, verification, benchmarking, simulation, and whitebox testing facade for standalone makos model packages and policies."
 
 [features]
 default = []
-serve = ["dep:makos-serve"]
+gpu = ["dep:makos-cli", "dep:makos-cuda", "dep:makos-runtime"]
+serve = ["gpu", "dep:makos-serve"]
 
 [dependencies]
 makos-bench.workspace = true
-makos-cli.workspace = true
 makos-contract.workspace = true
-makos-cuda.workspace = true
 makos-opt.workspace = true
 makos-pool.workspace = true
-makos-runtime.workspace = true
 makos-sim.workspace = true
 makos-step.workspace = true
 makos-verify.workspace = true
 makos-weights.workspace = true
+vericache.workspace = true
+makos-cli = { workspace = true, optional = true }
+makos-cuda = { workspace = true, optional = true }
+makos-runtime = { workspace = true, optional = true }
 makos-serve = { workspace = true, optional = true }
-vericache = { workspace = true, features = ["rdma"] }

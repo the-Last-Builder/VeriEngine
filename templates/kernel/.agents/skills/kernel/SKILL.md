@@ -5,6 +5,9 @@ description: Single-operator and fused CUDA kernel authoring, upstream `.cubin` 
 
 # Kernel Engineering Skill (`templates/kernel/`)
 
+**Read the compiler-verified wire schema reference first**:
+- `makos/sdk/SCHEMAS.md` — Section 1 (`OpCandidate` / `OpPatch`), Section 4 (`KernelIndexManifest`), and Section 5 (embedded `StepGraph` IR wire types: `ModuleDecl`, `LocalTempDecl`, `LaunchSpec`, `LaunchAction`, `KernelArg`, `DimExpr`).
+
 ## 1. Scope & Allowed Paths
 
 Operate strictly within a single kernel workspace (cloned from `templates/kernel/` or inside an external `(model x hardware)` repository's `kernels/` and `kernel_index/` directories). Never modify shared runtime internals (`makos/*` or `vericache/*`) from a kernel optimization task. If an operator requires a missing IR primitive or runtime capability, stop and report the contract gap.
@@ -12,25 +15,25 @@ Operate strictly within a single kernel workspace (cloned from `templates/kernel
 ## 2. ABI & Launch Contract
 
 1. Every kernel entry point MUST be declared `extern "C" __global__`.
-2. Kernel parameters MUST match the exact order and byte sizes declared in `OpDecl.params` and `LaunchDecl.args`:
-   - Device pointers (`Buffer` / `State` / `Scratch`) pass as 8-byte pointers (with optional `byte_offset`).
-   - Scalar expressions pass as `U32`, `I32`, `U64`, or `F32` matching `ScalarArg`.
-   - Struct arguments (`LaunchArg::Pack`) MUST use explicit C layout matching `PackStruct` alignment and padding.
-   - TMA descriptors (`LaunchArg::TensorMap`) are created and cached once per shape by the runtime from `TensorMapDecl`.
+2. Kernel parameters MUST match the exact order and byte sizes declared in `OpDecl.params` and `LaunchAction::Kernel.args`:
+   - Device pointers (`KernelArg::Param` / `KernelArg::Local`) pass as 8-byte pointers (with optional `byte_offset`).
+   - Scalar expressions pass as `U32`, `I32`, `U64`, or `F32` via `KernelArg::Dim { expr, dtype }` or `KernelArg::Const(ScalarConst)`.
+   - Struct arguments (`KernelArg::Pack(PackStruct)`) MUST use explicit C layout matching `PackStruct` alignment and padding.
+   - TMA descriptors (`KernelArg::TensorMap(TensorMapDecl)`) are created and cached once per shape by the runtime.
 3. **Architecture specificity**: Tag every `.cubin` module with its exact `target_sm` (`sm_90a` for Hopper H20/H100, `sm_120` for RTX PRO 6000 Blackwell). Never deploy `sm_100a`-only instructions (`tcgen05` / 2-CTA clusters) onto `sm_120` or `sm_90a`.
-4. **No dynamic GPU allocations**: Never call `malloc` / `cuMemAlloc` / device-side heap allocation inside kernels. Request temporary memory via `OpImpl.scratch` so the runtime allocates it inside the static workspace arena.
+4. **No dynamic GPU allocations**: Never call `malloc` / `cuMemAlloc` / device-side heap allocation inside kernels. Request temporary memory via `OpPatch.locals` (`LocalTempDecl`) so the runtime allocates it inside the static workspace arena.
 
 ## 3. Authoring & Mining Workflow
 
-1. **Inspect contract & hotspot**: Read `op_contract.json` and CUPTI `ProfileAnalysisReport` from `makos bench` to verify target shapes, dominant bottleneck (bandwidth vs compute vs launch bubble), and required numerical tolerances.
+1. **Inspect contract & hotspot**: Read `op_contract.json` and CUPTI `ProfileSummary` from `makos bench` to verify target shapes, dominant bottleneck (bandwidth vs compute vs launch bubble), and required numerical tolerances.
 2. **Build or Mine**:
-   - Authored CUDA source: `python3 build.py --arch sm_120 --src src/residual_add.cu --out-dir blobs` compiles a `.cubin`, stores it content-addressed at `blobs/<sha256>`, and emits `candidate.json`.
-   - Upstream binary mining: `python3 mine.py --from-cubin <path.cubin> --family <name> --variant <variant> --entry <sym> --arch <sm> --out-dir blobs` (add `--candidate-out candidate.json --target-op <op>` to also emit a `Mined` provenance `Candidate` JSON) hashes `.cubin` bytes, records ABI evidence, and generates a `kernel_index/<family>.toml` entry.
+   - Authored CUDA source: `python3 build.py --arch sm_120 --src src/residual_add.cu --out-dir blobs` compiles a `.cubin`, stores it content-addressed at `blobs/<sha256>`, and emits `candidate.json` (`OpCandidate`).
+   - Upstream binary mining: `python3 mine.py --from-cubin <path.cubin> --family <name> --variant <variant> --entry <sym> --arch <sm> --out-dir blobs` (add `--candidate-out candidate.json --target-op <op>` to also emit a `Mined` provenance `OpCandidate` JSON) hashes `.cubin` bytes, records ABI evidence, and generates a `kernel_index/<family>.toml` entry.
 3. **Static & Local Gate** (budget: <= 2 min): Run `python3 checks/local_unit.py` and `makos verify --candidate candidate.json --kernel-index kernel_index/<family>.toml --blobs-dir blobs`.
 4. **Subprocess Sandbox Screen** (budget: <= 30 s): Run `makos sandbox --candidate candidate.json --timeout-secs 30`. The disposable worker validates ELF/ABI/SASS and tests boundary shapes (`1`, mid, `max`) for crashes, illegal memory accesses, hangs, and `NaN`/`Inf` without loading model weights.
 5. **In-Situ Benchmark & Numerical Gate** (budget: <= 5 min):
    - `makos bench --workload workload.toml --candidate candidate.json` (8x L2 flush + CUPTI hardware/activity timing + `when` interval solve + greedy `confirm` + tail `guard`).
-   - `makos test --profile profiles/optimized.toml --candidate candidate.json` (frozen `e2e-logits` KL / flip-regret gate).
+   - `makos logits check --profile profiles/optimized.toml --candidate candidate.json` (frozen `.logits` KL / flip-regret gate).
    - On numerical failure, localize immediately via `makos diff --profile-a profiles/reference.toml --candidate candidate.json`.
 
 ## 4. Five Non-Negotiable Engineering Rules

@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,7 +7,6 @@ use makos_contract::{
     StepInputs,
 };
 use makos_opt::{OpCandidate, OpPatch, PatchProvenance, ProvenanceKind};
-use makos_pool::StateSpec;
 use makos_step::{
     Access, DType, DimExpr, ErrorCategory, KernelArg, LaunchAction, LaunchSpec, ModuleDecl,
     ModuleId, ModuleKind, ParamIdx, StateKind, StepBuilder, StepGraph, sha256_hex,
@@ -63,7 +61,6 @@ impl Drop for TempDir {
 struct StubPackage {
     id: String,
     graph: StepGraph,
-    specs: Vec<StateSpec>,
 }
 
 impl ModelPackage for StubPackage {
@@ -80,10 +77,6 @@ impl ModelPackage for StubPackage {
             tool_parser_hint: None,
             requires_turn_boundaries: false,
         }
-    }
-
-    fn state_specs(&self) -> Vec<StateSpec> {
-        self.specs.clone()
     }
 
     fn serving_bindings(&self) -> ServingBindings {
@@ -103,15 +96,12 @@ impl ModelPackage for StubPackage {
         WeightBindings::new()
     }
 
-    fn build_reference_graphs(&self) -> BTreeMap<String, StepGraph> {
-        BTreeMap::from([("reference".to_owned(), self.graph.clone())])
+    fn reference_graph(&self) -> StepGraph {
+        self.graph.clone()
     }
 
     fn plan_step(&self, _batch: &StepBatch, _out: &mut StepInputs) -> StepDispatch {
-        StepDispatch {
-            graph_name: "reference".to_owned(),
-            program_name: "forward_step".to_owned(),
-        }
+        StepDispatch::program("forward_step")
     }
 }
 
@@ -167,11 +157,6 @@ fn stub_pkg(mod_sha: String) -> StubPackage {
     StubPackage {
         id: "stub-model-pkg".to_owned(),
         graph: build_stub_graph(mod_sha, "sm_120", 128),
-        specs: vec![StateSpec::Paged {
-            name: "kv".to_owned(),
-            bytes_per_token: 128,
-            tokens_per_page: 8,
-        }],
     }
 }
 
@@ -393,7 +378,6 @@ inherits = "reference.toml"
     // 1. Full PASS with --check-artifacts and --check-baselines.
     let ok_rep = exec_verify(
         &pkg,
-        "reference",
         &artifact_roots,
         &VerifyArgs {
             target: GraphTargetArgs {
@@ -424,7 +408,6 @@ inherits = "reference.toml"
     // 2. Missing cubin with --check-artifacts returns FAIL (exit 1) attributed to KernelArtifact.
     let missing_art_rep = exec_verify(
         &pkg,
-        "reference",
         &[dir.path.join("empty_artifacts")],
         &VerifyArgs {
             target: GraphTargetArgs {
@@ -449,7 +432,6 @@ inherits = "reference.toml"
     // 3. Without --check-artifacts, missing cubin still returns PASS with checked=false.
     let unchecked_rep = exec_verify(
         &pkg,
-        "reference",
         &[dir.path.join("empty_artifacts")],
         &VerifyArgs {
             target: GraphTargetArgs {
@@ -469,7 +451,7 @@ inherits = "reference.toml"
             .any(|f| f.section == "artifacts" && f.fields["checked"] == "false")
     );
 
-    // 4. External graph tampering StateDecl bytes_per_token fails StateSpec consistency check.
+    // 4. External graph tampering StateDecl bytes_per_token fails reference state consistency check.
     let tampered_state_graph = build_stub_graph(cubin_sha.clone(), "sm_120", 256);
     let tampered_graph_path = dir.write(
         "graphs/bad_state.json",
@@ -477,7 +459,6 @@ inherits = "reference.toml"
     );
     let state_fail = exec_verify(
         &pkg,
-        "reference",
         &artifact_roots,
         &VerifyArgs {
             target: GraphTargetArgs {
@@ -501,7 +482,6 @@ inherits = "reference.toml"
     fs::write(&smoke_path, b"corrupted").unwrap();
     let bl_fail = exec_verify(
         &pkg,
-        "reference",
         &artifact_roots,
         &VerifyArgs {
             target: GraphTargetArgs {
@@ -525,7 +505,6 @@ inherits = "reference.toml"
     // 6. Conflict errors return Err (CallerApi -> INCONCLUSIVE exit 2).
     let err_both = exec_verify(
         &pkg,
-        "reference",
         &artifact_roots,
         &VerifyArgs {
             target: GraphTargetArgs {
@@ -542,7 +521,6 @@ inherits = "reference.toml"
 
     let err_bl_no_prof = exec_verify(
         &pkg,
-        "reference",
         &artifact_roots,
         &VerifyArgs {
             check_baselines: true,
@@ -627,31 +605,15 @@ inherits = "ref_frozen.toml"
     );
 
     // --graph + --candidate and --profile + --candidate both work; bad SM candidate rejected on --profile.
-    let (spliced_from_graph, _) = resolve_command_graph(
-        &pkg,
-        "reference",
-        None,
-        Some(&graph_file),
-        Some(&ok_cand_path),
-    )
-    .unwrap();
+    let (spliced_from_graph, _) =
+        resolve_command_graph(&pkg, None, Some(&graph_file), Some(&ok_cand_path)).unwrap();
     assert!(spliced_from_graph.graph().module_id("m_alt").is_some());
 
     let (spliced_from_prof, _) =
-        resolve_command_graph(&pkg, "reference", Some(&opt_fp8), None, Some(&ok_cand_path))
-            .unwrap();
+        resolve_command_graph(&pkg, Some(&opt_fp8), None, Some(&ok_cand_path)).unwrap();
     assert!(spliced_from_prof.graph().module_id("m_alt").is_some());
 
-    assert!(
-        resolve_command_graph(
-            &pkg,
-            "reference",
-            Some(&opt_fp8),
-            None,
-            Some(&bad_sm_cand_path),
-        )
-        .is_err()
-    );
+    assert!(resolve_command_graph(&pkg, Some(&opt_fp8), None, Some(&bad_sm_cand_path)).is_err());
 
     // Record plan: rejects non-reference, rejects already-frozen tier, requires --out, allows unfrozen reference.
     let base_rec = LogitsRecordArgs {
@@ -669,7 +631,6 @@ inherits = "ref_frozen.toml"
     };
     let err_non_ref = resolve_record_plan(
         &pkg,
-        "reference",
         &LogitsRecordArgs {
             profile: Some(opt_fp8.clone()),
             ..base_rec.clone()
@@ -681,7 +642,6 @@ inherits = "ref_frozen.toml"
 
     let err_frozen = resolve_record_plan(
         &pkg,
-        "reference",
         &LogitsRecordArgs {
             profile: Some(ref_frozen.clone()),
             ..base_rec.clone()
@@ -693,7 +653,6 @@ inherits = "ref_frozen.toml"
 
     let err_missing_out = resolve_record_plan(
         &pkg,
-        "reference",
         &LogitsRecordArgs {
             profile: Some(ref_unfrozen.clone()),
             out: None,
@@ -707,7 +666,6 @@ inherits = "ref_frozen.toml"
     assert!(
         resolve_record_plan(
             &pkg,
-            "reference",
             &LogitsRecordArgs {
                 profile: Some(ref_unfrozen.clone()),
                 ..base_rec
@@ -728,7 +686,6 @@ inherits = "ref_frozen.toml"
     };
     let tp_fp8 = resolve_check_plan(
         &pkg,
-        "reference",
         &LogitsCheckArgs {
             target: GraphTargetArgs {
                 profile: Some(opt_fp8.clone()),
@@ -744,7 +701,6 @@ inherits = "ref_frozen.toml"
 
     let tp_bi = resolve_check_plan(
         &pkg,
-        "reference",
         &LogitsCheckArgs {
             target: GraphTargetArgs {
                 profile: Some(bi_profile.clone()),
@@ -762,7 +718,6 @@ inherits = "ref_frozen.toml"
     assert!(
         resolve_check_plan(
             &pkg,
-            "reference",
             &LogitsCheckArgs {
                 target: GraphTargetArgs {
                     profile: Some(opt_fp8.clone()),
@@ -778,7 +733,6 @@ inherits = "ref_frozen.toml"
     assert!(
         resolve_check_plan(
             &pkg,
-            "reference",
             &LogitsCheckArgs {
                 baseline: Some(smoke_path.clone()),
                 tier: Some("smoke".to_owned()),
@@ -791,7 +745,6 @@ inherits = "ref_frozen.toml"
     assert!(
         resolve_check_plan(
             &pkg,
-            "reference",
             &LogitsCheckArgs {
                 target: GraphTargetArgs {
                     profile: Some(opt_fp8.clone()),
@@ -804,7 +757,7 @@ inherits = "ref_frozen.toml"
         .is_err()
     );
     // Missing both --baseline and --profile fails.
-    assert!(resolve_check_plan(&pkg, "reference", &base_check).is_err());
+    assert!(resolve_check_plan(&pkg, &base_check).is_err());
 
     // Diff plan: 3-way B choice, profile_a + graph_a conflict, and profile baseline fallback.
     let base_diff = DiffArgs {
@@ -825,7 +778,6 @@ inherits = "ref_frozen.toml"
     };
     let (_, pa, _, pb) = resolve_diff_graphs(
         &pkg,
-        "reference",
         &DiffArgs {
             profile_a: Some(ref_frozen.clone()),
             profile_b: Some(opt_fp8.clone()),
@@ -841,7 +793,6 @@ inherits = "ref_frozen.toml"
     assert!(
         resolve_diff_graphs(
             &pkg,
-            "reference",
             &DiffArgs {
                 profile_b: Some(opt_fp8),
                 candidate: Some(ok_cand_path),
@@ -851,7 +802,7 @@ inherits = "ref_frozen.toml"
         .is_err()
     );
     // Zero B choices rejected.
-    assert!(resolve_diff_graphs(&pkg, "reference", &base_diff).is_err());
+    assert!(resolve_diff_graphs(&pkg, &base_diff).is_err());
 }
 
 #[test]
@@ -943,7 +894,6 @@ enable = true
     let out_graph = dir.path.join("compiled.json");
     let rec_rep = exec_verify(
         &pkg,
-        "reference",
         &[],
         &VerifyArgs {
             target: GraphTargetArgs {
@@ -993,7 +943,6 @@ bench_report_sha256 = "{rep}"
     );
     let ver_rep = exec_verify(
         &pkg,
-        "reference",
         &[],
         &VerifyArgs {
             target: GraphTargetArgs {
@@ -1045,7 +994,6 @@ patch_path = "bad_sm_cand.json"
     );
     let bad_ver_rep = exec_verify(
         &pkg,
-        "reference",
         &[],
         &VerifyArgs {
             target: GraphTargetArgs {

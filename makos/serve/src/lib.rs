@@ -41,8 +41,8 @@ pub use crate::bridge::{
     DEFAULT_MAX_BODY_BYTES, EngineState, RequestStream, ServeConfig, ServeEngine,
 };
 pub use crate::cli::{
-    RequestTraceSinkFactory, ServeCliArgs, ServeCliDefaults, StepTraceSinkFactory, run_serve_cli,
-    run_serve_cli_with_scheduler, try_parse_serve_cli_from,
+    ServeCliArgs, ServeCliDefaults, run_serve_cli, run_serve_cli_with_scheduler,
+    try_parse_serve_cli_from,
 };
 pub use crate::error::ServeError;
 pub use crate::frontend::{

@@ -2,21 +2,18 @@
 name = "makos"
 version.workspace = true
 edition.workspace = true
-description = "Curated public SDK facade for standalone makos model packages."
+description = "Curated public SDK facade for standalone makos model packages and pure-CPU scheduling policies."
 
 [features]
-default = ["cli"]
-cli = ["dep:makos-cli", "dep:makos-runtime", "dep:makos-bench", "dep:makos-sim"]
+default = []
+cli = ["dep:makos-cli", "dep:makos-runtime"]
 serve = ["cli", "dep:makos-serve"]
 
 [dependencies]
 makos-contract.workspace = true
-makos-opt.workspace = true
 makos-pool.workspace = true
 makos-step.workspace = true
 makos-weights.workspace = true
-makos-bench = { workspace = true, optional = true }
 makos-cli = { workspace = true, optional = true }
 makos-runtime = { workspace = true, optional = true }
-makos-sim = { workspace = true, optional = true }
 makos-serve = { workspace = true, optional = true }

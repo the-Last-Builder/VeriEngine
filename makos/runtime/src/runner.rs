@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use makos_contract::{
-    GraphRoleBindings, OutputRole, SamplingParams, ServingBindings, StepBatch, StepDispatch,
-    StepInputs, log_softmax_top_k, sample_from_logits_with_params,
+    GraphRoleBindings, OutputRole, SamplingParams, ServingBindings, StepBatch, StepInputs,
+    log_softmax_top_k, sample_from_logits_with_params, state_specs_from_graph,
 };
 use makos_cuda::{
     BufferHandle, CacheSession, CacheSessionConfig, CudaContext, Engine, EngineConfig,
@@ -236,25 +236,14 @@ impl<'a> GpuModelRunner<'a> {
     ) -> Result<Self, Diagnostic> {
         let verified = match verified_override {
             Some(v) => v,
-            None => {
-                let mut graphs = bundle.package.build_reference_graphs();
-                let raw = graphs.remove(&bundle.default_graph_name).ok_or_else(|| {
-                    Diagnostic::verify(
-                        format!("graphs.{}", bundle.default_graph_name),
-                        "declared reference graph in ModelPackage",
-                        &bundle.default_graph_name,
-                        "default graph missing from ModelPackage::build_reference_graphs",
-                    )
-                })?;
-                verify(raw).map_err(|errs| {
-                    Diagnostic::verify(
-                        "StepGraph",
-                        "0 static verification errors",
-                        format!("{} errors", errs.len()),
-                        errs.to_string(),
-                    )
-                })?
-            }
+            None => verify(bundle.package.reference_graph()).map_err(|errs| {
+                Diagnostic::verify(
+                    "StepGraph",
+                    "0 static verification errors",
+                    format!("{} errors", errs.len()),
+                    errs.to_string(),
+                )
+            })?,
         };
 
         let caps = bundle.package.capabilities();
@@ -270,7 +259,7 @@ impl<'a> GpuModelRunner<'a> {
             Diagnostic::verify(
                 "GraphRoleBindings",
                 "valid role projection",
-                format!("{} errors", errs.errors.len()),
+                format!("{} errors", errs.len()),
                 errs.to_string(),
             )
         })?;
@@ -311,8 +300,10 @@ impl<'a> GpuModelRunner<'a> {
         })?;
         let manifest_sha256 = sha256_hex(&graph_json);
 
-        let state_layout =
-            StateRuntimeLayout::from_specs(bundle.package.state_specs(), caps.max_context_tokens)?;
+        let state_layout = StateRuntimeLayout::from_specs(
+            state_specs_from_graph(verified.graph()),
+            caps.max_context_tokens,
+        )?;
         let (pool, _) = state_layout.build_pool(
             bundle.kv_pool_pages,
             bundle.per_seq_slots,
@@ -613,7 +604,6 @@ impl<'a> GpuModelRunner<'a> {
             .bundle
             .package
             .plan_step(batch, &mut self.hot.staged_inputs);
-        validate_dispatch_graph_name(&self.bundle.default_graph_name, &dispatch)?;
         self.hot.last_program_name.clear();
         self.hot.last_program_name.push_str(&dispatch.program_name);
 
@@ -1215,22 +1205,6 @@ pub fn bytes_to_f32_vec(raw: &[u8], dtype: DType) -> Result<Vec<f32>, Diagnostic
     Ok(out)
 }
 
-/// Validates that `dispatch.graph_name` matches the active loaded `StepGraph`.
-pub fn validate_dispatch_graph_name(
-    expected_graph: &str,
-    dispatch: &StepDispatch,
-) -> Result<(), Diagnostic> {
-    if dispatch.graph_name != expected_graph {
-        return Err(Diagnostic::caller_api(
-            "StepDispatch.graph_name",
-            expected_graph,
-            &dispatch.graph_name,
-            "dispatched graph does not match the loaded StepGraph; declare step variants as distinct Step programs inside one graph",
-        ));
-    }
-    Ok(())
-}
-
 /// Converts a pure-CPU [`makos_pool::PoolError`] into a blame-attributed [`Diagnostic`].
 pub fn map_pool_err(err: makos_pool::PoolError) -> Diagnostic {
     match err {
@@ -1288,24 +1262,6 @@ mod tests {
         );
         assert!(bytes_to_f32_vec(&[0u8; 3], DType::F16).is_err());
         assert!(bytes_to_f32_vec(&[0u8; 4], DType::U32).is_err());
-    }
-
-    #[test]
-    fn validate_dispatch_graph_name_accepts_match_and_rejects_mismatch() {
-        let matching = StepDispatch {
-            graph_name: "main_graph".to_owned(),
-            program_name: "step_loops_3".to_owned(),
-        };
-        assert!(validate_dispatch_graph_name("main_graph", &matching).is_ok());
-
-        let mismatched = StepDispatch {
-            graph_name: "other_graph".to_owned(),
-            program_name: "step_loops_3".to_owned(),
-        };
-        let err = validate_dispatch_graph_name("main_graph", &mismatched).unwrap_err();
-        assert_eq!(err.category, makos_step::ErrorCategory::CallerApi);
-        assert_eq!(err.expected, "main_graph");
-        assert_eq!(err.actual, "other_graph");
     }
 
     #[test]

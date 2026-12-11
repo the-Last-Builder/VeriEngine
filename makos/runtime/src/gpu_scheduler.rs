@@ -15,9 +15,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use makos_contract::{
     AnonymizedRequestEvent, BackendInfo, BackendPoolStats, BaselineParams,
-    BaselineSchedulerFactory, ErrorCategory, ExecutionBackend, FatalEngineError, PageTier,
+    BaselineSchedulerFactory, ErrorCategory, ExecutionBackend, FatalEngineError, History, PageTier,
     PrefixProbe, RequestTraceSink, SchedulerFactory, SchedulerHandle, StepExecOutput, StepItem,
     StepTraceSink, TokenOutput, sample_from_logits_with_params, spawn_scheduler_with,
+    state_specs_from_graph,
 };
 use makos_cuda::CacheSession;
 use makos_pool::{
@@ -183,8 +184,6 @@ pub struct GpuBackend<'s, 'b> {
     bucketing: ShapeBucketingConfig,
     compute_stream: StreamId,
     trace_sink: Option<Box<dyn StepTraceSink>>,
-    request_trace_sink: Option<Box<dyn RequestTraceSink>>,
-    started_at: Instant,
     step_counter: u64,
 }
 
@@ -194,11 +193,6 @@ impl GpuBackend<'_, '_> {
             && let Err(err) = sink.finish()
         {
             eprintln!("[makos] warning: failed to finalize step trace: {err}");
-        }
-        if let Some(mut sink) = self.request_trace_sink.take()
-            && let Err(err) = sink.finish()
-        {
-            eprintln!("[makos] warning: failed to finalize request trace: {err}");
         }
     }
 }
@@ -623,20 +617,6 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
             .as_mut()
             .and_then(ParamsHotReloader::poll_raw)
     }
-
-    fn record_request_event(
-        &mut self,
-        mut event: AnonymizedRequestEvent,
-    ) -> Result<(), FatalEngineError> {
-        if let Some(ref mut sink) = self.request_trace_sink {
-            if event.arrival_us == 0 {
-                event.arrival_us = self.started_at.elapsed().as_micros() as u64;
-            }
-            sink.record_request(&event)
-                .map_err(|err| FatalEngineError::new(err.category, err.to_string()))?;
-        }
-        Ok(())
-    }
 }
 
 /// Spawns a dedicated GPU scheduler thread using the default [`BaselineSchedulerFactory`]
@@ -675,7 +655,10 @@ pub fn spawn_gpu_scheduler_with<F: SchedulerFactory>(
         None => None,
     };
 
-    let state_specs = bundle.package.state_specs();
+    let state_specs = match verified_override.as_ref() {
+        Some(verified) => state_specs_from_graph(verified.graph()),
+        None => state_specs_from_graph(&bundle.package.reference_graph()),
+    };
     let mut caps = bundle.package.capabilities();
     caps.supports_sampling = config.supports_sampling;
     caps.supports_logprobs = false;
@@ -780,8 +763,6 @@ pub fn spawn_gpu_scheduler_with<F: SchedulerFactory>(
                 bucketing,
                 compute_stream,
                 trace_sink,
-                request_trace_sink,
-                started_at: Instant::now(),
                 step_counter: 0,
             };
 
@@ -789,7 +770,38 @@ pub fn spawn_gpu_scheduler_with<F: SchedulerFactory>(
             if let Some(tx) = ready_slot.take() {
                 let _ = tx.send(Ok(()));
             }
-            runner.run(scheduler);
+            let started_at = Instant::now();
+            let mut req_sink = request_trace_sink;
+            runner.run_with_request_observer(scheduler, |req| {
+                if let Some(ref mut sink) = req_sink
+                    && !req.abort.is_aborted()
+                    && !req.prompt_tokens.is_empty()
+                {
+                    let turn_end_tokens = match &req.history {
+                        History::Flat => Vec::new(),
+                        History::Boundary { turn_end_tokens } => turn_end_tokens.clone(),
+                    };
+                    let event = AnonymizedRequestEvent {
+                        request_id: req.id.0,
+                        arrival_us: started_at.elapsed().as_micros() as u64,
+                        tenant_id: req.tenant_id.0.clone(),
+                        prompt_tokens: req.prompt_tokens.len(),
+                        output_tokens: req.max_tokens,
+                        shared_prefix_id: None,
+                        shared_prefix_tokens: 0,
+                        turn_end_tokens,
+                        abort_after_tokens: None,
+                    };
+                    sink.record_request(&event)
+                        .map_err(|err| FatalEngineError::new(err.category, err.to_string()))?;
+                }
+                Ok(())
+            });
+            if let Some(mut sink) = req_sink
+                && let Err(err) = sink.finish()
+            {
+                eprintln!("[makos] warning: failed to finalize request trace: {err}");
+            }
             Ok(())
         })();
 

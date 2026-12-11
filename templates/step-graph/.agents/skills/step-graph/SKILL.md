@@ -1,9 +1,12 @@
 ---
 name: step-graph
-description: StepGraph topology optimization, declarative StepRecipe authoring, shape-tiled `when` dispatch, multi-lane parallelism, PDL, and Profile manifest management.
+description: StepGraph topology optimization, declarative OptRecipe authoring, shape-tiled `when` dispatch, multi-lane parallelism, PDL, and Profile manifest management.
 ---
 
 # StepGraph Optimization Skill (`templates/step-graph/`)
+
+**Read the compiler-verified wire schema reference first**:
+- `makos/sdk/SCHEMAS.md` — Section 2 (`OptRecipe` / `GraphPass`), Section 3 (`ProfileManifest`), and Section 5 (embedded `StepGraph` IR wire types).
 
 ## 1. Scope & Allowed Paths
 
@@ -11,42 +14,42 @@ Operate strictly within a step-graph optimization workspace (`recipes/`, `profil
 
 ## 2. Non-Negotiable `swap_graph` Compatibility Contract
 
-A compiled `StepRecipe` or optimized `StepGraph` is `swap_graph`-compatible if and only if it leaves the following identical to the reference graph:
-- All `BufferKind::Weight` and `BufferKind::Source` declarations (dtype, size, `WeightBind`).
-- All `StateDecl` declarations (`Paged` / `PerSeq` / `Fixed` geometry and sharding).
-- All `ProgramKind::Derive` and `ProgramKind::Once` programs.
+A compiled `OptRecipe` or optimized `StepGraph` is `swap_graph`-compatible (`makos::step::verify_swap_graph_compatible`) if and only if it leaves the following identical to the reference graph:
+- All `BufferKind::Weight` and `BufferKind::Staging` declarations (dtype, shape, `WeightOrigin`).
+- All `StateDecl` declarations (`StateKind::{Paged, PerSeq}` geometry, export flag, and sharding).
+- All `ProgramKind::Init` programs (and their referenced init ops/modules).
 
-Only `Step` programs, `Workspace` buffers, `OpDecl` implementations, and `ModuleDecl` kernel sets may change.
+Only `ProgramKind::Step` programs, `Workspace` buffers, step `OpDecl` implementations, and step `ModuleDecl` kernel sets may change.
 
-## 3. Declarative `StepRecipe` DSL
+## 3. Declarative `OptRecipe` DSL
 
-Compile recipes with `makos recipe --profile profiles/reference.toml --recipe recipes/optimize.toml --out graphs/optimized.json` or validate directly via `makos verify --recipe recipes/optimize.toml`.
+Compile and verify recipes with `makos verify --profile profiles/reference.toml --recipe recipes/optimize.toml --emit-graph graphs/optimized.json` (or validate without emitting via `makos verify --recipe recipes/optimize.toml`).
 
-Supported transforms (`[[transforms]]`):
-1. `replace_op`: splice a `Candidate` (inline or external `candidate_path`) onto an existing op.
-2. `tile_when`: partition one op across contiguous disjoint inclusive `when` intervals (`min..=max`) over a dynamic shape variable (e.g. `tokens` or `seqs`).
-3. `fuse_pattern`: replace contiguous `op_sequence` call spans with a fused op, remapping call arguments (`source = "from_call"` or `source = "literal"`) and automatically pruning orphaned intermediate `Workspace` buffers.
-4. `parallel_lanes`: assign independent calls to non-zero lanes (`lane_assignments = { "<call_idx>" = <lane> }`) and set `auto_derive_after = true` so the compiler derives minimal transitive-reduced cross-lane `after` barriers from buffer/state/scratch hazards.
-5. `set_pdl`: toggle Programmatic Dependent Launch (`pdl = true`) on targeted or all `Step` kernels (Hopper `sm_90a` / Blackwell `sm_120`).
+Supported passes (`[[passes]]`, tagged by `kind`, snake_case):
+1. `replace_op`: splice an `OpPatch` (inline, `patch_path`, or `use_baseline = true`) onto an existing op.
+2. `tile_op`: partition one op across contiguous disjoint inclusive `when` intervals (`min..=max`) over a dynamic `dim_param` (e.g., `tokens` or `seqs`).
+3. `fuse_pattern`: replace contiguous `op_sequence` call spans inside `program` with `fused_op`, remapping call arguments (`source = "from_call"` or `source = "literal"`) and automatically pruning orphaned intermediate `Workspace` buffers.
+4. `schedule_lanes`: assign selected calls (`by = "id"` or `by = "op_occurrence"`) to parallel lanes (`lane`) and set `auto_derive_after = true` so the compiler derives minimal transitive-reduced cross-lane `after` barriers from buffer/state/local hazards.
+5. `set_pdl`: toggle Programmatic Dependent Launch (`pdl = true`) on targeted or all `Step` kernel launches (Hopper `sm_90a` / Blackwell `sm_120`).
 
 ## 4. End-to-End Optimization Loop
 
 1. **Synthesize Traffic Pricing** (budget: <= 30 s):
-   `makos workload --trace step_trace.parquet --out workload.toml` (verifies `fidelity` self-check before benchmarking).
+   `makos workload --trace step_trace.jsonl --out workload.toml` (verifies `fidelity` self-check before benchmarking).
 2. **Profile & Screen** (budget: <= 5 min):
    `makos bench --profile profiles/reference.toml --workload workload.toml --candidate c1.json --candidate c2.json --out-profile-analysis profile.json --json > bench.json`
-   Inspect `profile.json` for:
+   Inspect `profile.json` (`ProfileSummary`) for:
    - `op_hotspots`: dominant kernel time;
    - `top_bubbles` / `bubble_pct`: launch gaps addressable by CUDA Graph capture or `set_pdl`;
    - `fusion_candidates`: adjacent workspace-coupled calls ranked by estimated saved nanoseconds;
-   - `parallel_opportunities`: independent `lane 0` branches eligible for `parallel_lanes`.
+   - `parallel_opportunities`: independent `lane 0` branches eligible for `schedule_lanes`.
 3. **Generate `when` Tiles**:
-   `python3 splice_and_tile.py --bench-json bench.json --op <op_name> --candidate-map candidates.json --out recipes/tiled.toml` converts minimal DP `when_intervals` (including `baseline` fallback intervals via `use_baseline = true`) into a declarative `StepRecipe`.
+   `python3 splice_and_tile.py --bench-json bench.json --op <op_name> --candidate-map candidates.json --out recipes/tiled.toml` converts minimal DP `when_intervals` (including `baseline` fallback intervals via `use_baseline = true`) into a declarative `OptRecipe`.
 4. **Compile, Verify & Gate** (budget: <= 5 min):
-   - `makos recipe --profile profiles/reference.toml --recipe recipes/optimize.toml --out graphs/optimized.json`
+   - `makos verify --profile profiles/reference.toml --recipe recipes/optimize.toml --emit-graph graphs/optimized.json`
    - `makos verify --profile profiles/optimized.toml --check-artifacts --check-baselines`
    - `makos bench --profile profiles/reference.toml --recipe recipes/optimize.toml --workload workload.toml --export-table bench_table.json`
-   - `makos test --profile profiles/optimized.toml` (frozen `e2e-logits` gate)
+   - `makos logits check --profile profiles/optimized.toml` (frozen `.logits` gate)
    - On any numerical mismatch: `makos diff --profile-a profiles/reference.toml --profile-b profiles/optimized.toml` localizes the exact first diverging call via 64-byte write-set Span replay.
 
 ## 5. Five Non-Negotiable Engineering Rules

@@ -31,13 +31,11 @@ pub(super) struct ResolvedRecordPlan {
 
 pub(super) fn resolve_record_plan(
     package: &dyn ModelPackage,
-    default_graph_name: &str,
     args: &LogitsRecordArgs,
 ) -> Result<ResolvedRecordPlan, Diagnostic> {
     let tier = CorpusTier::parse(&args.corpus)?;
     let (verified, profile) = resolve_command_graph(
         package,
-        default_graph_name,
         args.profile.as_deref(),
         args.graph.as_deref(),
         None,
@@ -91,7 +89,7 @@ pub(super) fn exec_logits_record(
     eager: bool,
     start: Instant,
 ) -> Result<CommandReport, Diagnostic> {
-    let plan = resolve_record_plan(bundle.package.as_ref(), &bundle.default_graph_name, args)?;
+    let plan = resolve_record_plan(bundle.package.as_ref(), args)?;
     let extra_refs: Vec<&Path> = args.extra_corpus.iter().map(PathBuf::as_path).collect();
     let base_tier = if plan.tier == CorpusTier::Custom {
         None
@@ -215,10 +213,9 @@ pub(super) struct ResolvedCheckPlan {
 
 pub(super) fn resolve_check_plan(
     package: &dyn ModelPackage,
-    default_graph_name: &str,
     args: &LogitsCheckArgs,
 ) -> Result<ResolvedCheckPlan, Diagnostic> {
-    let (verified, profile) = resolve_target_graph(package, default_graph_name, &args.target)?;
+    let (verified, profile) = resolve_target_graph(package, &args.target)?;
 
     let (baseline_path, baseline_sha256) = if let Some(ref explicit_path) = args.baseline {
         if args.tier.is_some() {
@@ -284,7 +281,7 @@ pub(super) fn exec_logits_check(
     eager: bool,
     start: Instant,
 ) -> Result<CommandReport, Diagnostic> {
-    let plan = resolve_check_plan(bundle.package.as_ref(), &bundle.default_graph_name, args)?;
+    let plan = resolve_check_plan(bundle.package.as_ref(), args)?;
     let (baseline, baseline_sha) =
         read_logits_baseline(&plan.baseline_path, plan.baseline_sha256.as_deref())?;
 

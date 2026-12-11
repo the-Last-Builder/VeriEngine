@@ -346,7 +346,23 @@ impl SchedulerLoop {
     /// Drives `scheduler` until shutdown or a [`FatalEngineError`], settling all live requests
     /// deterministically before returning.
     pub fn run<S: Scheduler>(self, scheduler: S) {
-        run_scheduler_loop(scheduler, self.worker_tx, self.ctrl_rx, self.out_tx);
+        self.run_with_request_observer(scheduler, |_| Ok(()));
+    }
+
+    /// Drives `scheduler` until shutdown or a [`FatalEngineError`], invoking `on_submit` for every
+    /// incoming [`QueuedRequest`] before forwarding it to `scheduler`.
+    pub fn run_with_request_observer<S, F>(self, scheduler: S, on_submit: F)
+    where
+        S: Scheduler,
+        F: FnMut(&QueuedRequest) -> Result<(), FatalEngineError>,
+    {
+        run_scheduler_loop(
+            scheduler,
+            self.worker_tx,
+            self.ctrl_rx,
+            self.out_tx,
+            on_submit,
+        );
     }
 }
 
@@ -384,12 +400,16 @@ pub fn spawn_scheduler<S: Scheduler + Send + 'static>(scheduler: S) -> Scheduler
     spawn_scheduler_with(capabilities, move |runner| runner.run(scheduler))
 }
 
-fn run_scheduler_loop<S: Scheduler>(
+fn run_scheduler_loop<S, F>(
     scheduler: S,
     worker_tx: Arc<Mutex<Option<Sender<ControlMsg>>>>,
     ctrl_rx: Receiver<ControlMsg>,
     out_tx: Sender<StepOutputs>,
-) {
+    mut on_submit: F,
+) where
+    S: Scheduler,
+    F: FnMut(&QueuedRequest) -> Result<(), FatalEngineError>,
+{
     let mut driver = SchedulerDriver::new(scheduler);
     let mut shutting_down = false;
     let mut wait_for_event = false;
@@ -431,9 +451,12 @@ fn run_scheduler_loop<S: Scheduler>(
             };
             match msg {
                 Some(ControlMsg::Submit(req)) => {
-                    if let Err(err) = driver.submit(req) {
-                        let extra = close_intake_and_drain(&worker_tx, &ctrl_rx);
-                        let fatal = FatalEngineError::from(err);
+                    let req_id = req.id;
+                    let submit_res = on_submit(&req)
+                        .and_then(|()| driver.submit(req).map_err(FatalEngineError::from));
+                    if let Err(fatal) = submit_res {
+                        let mut extra = close_intake_and_drain(&worker_tx, &ctrl_rx);
+                        extra.push(req_id);
                         let settled = driver.force_fatal(fatal, &extra);
                         let _ = out_tx.send(settled);
                         break;
@@ -453,12 +476,15 @@ fn run_scheduler_loop<S: Scheduler>(
         }
 
         // Drain all queued submissions non-blockingly before running this step.
-        let mut submit_fatal: Option<FatalEngineError> = None;
+        let mut submit_fatal: Option<(FatalEngineError, RequestId)> = None;
         loop {
             match ctrl_rx.try_recv() {
                 Ok(ControlMsg::Submit(req)) => {
-                    if let Err(err) = driver.submit(req) {
-                        submit_fatal = Some(FatalEngineError::from(err));
+                    let req_id = req.id;
+                    let submit_res = on_submit(&req)
+                        .and_then(|()| driver.submit(req).map_err(FatalEngineError::from));
+                    if let Err(fatal) = submit_res {
+                        submit_fatal = Some((fatal, req_id));
                         break;
                     }
                 }
@@ -474,8 +500,9 @@ fn run_scheduler_loop<S: Scheduler>(
                 }
             }
         }
-        if let Some(fatal) = submit_fatal {
-            let extra = close_intake_and_drain(&worker_tx, &ctrl_rx);
+        if let Some((fatal, failed_id)) = submit_fatal {
+            let mut extra = close_intake_and_drain(&worker_tx, &ctrl_rx);
+            extra.push(failed_id);
             let settled = driver.force_fatal(fatal, &extra);
             let _ = out_tx.send(settled);
             break;
@@ -522,5 +549,66 @@ fn run_scheduler_loop<S: Scheduler>(
                 wait_for_event = true;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::{SimConfig, SimScheduler};
+    use crate::types::{History, SamplingParams, TenantId, TerminalState};
+
+    #[test]
+    fn scheduler_loop_request_observer_captures_submitted_requests() {
+        let observed = Arc::new(Mutex::new(Vec::<(u64, usize)>::new()));
+        let obs_clone = Arc::clone(&observed);
+        let sim = SimScheduler::new(SimConfig {
+            capabilities: Capabilities {
+                supports_sampling: false,
+                supports_logprobs: false,
+                supports_logit_mask: false,
+                max_context_tokens: 64,
+                tool_parser_hint: None,
+                requires_turn_boundaries: false,
+            },
+            max_active_batch: 2,
+            max_queue_depth: 8,
+            vocab_size: 32,
+            stop_token: Some(0),
+            fail_at_step: None,
+        });
+        let handle = spawn_scheduler_with(sim.capabilities(), move |runner| {
+            runner.run_with_request_observer(sim, move |req| {
+                obs_clone
+                    .lock()
+                    .unwrap()
+                    .push((req.id.0, req.prompt_tokens.len()));
+                Ok(())
+            });
+        });
+        handle
+            .submit(QueuedRequest {
+                id: RequestId(7),
+                tenant_id: TenantId::default(),
+                prompt_tokens: vec![1, 2, 3],
+                max_tokens: 2,
+                history: History::Flat,
+                sampling: SamplingParams::greedy(),
+                want_logprobs: false,
+                logit_mask: None,
+                abort: AbortFlag::new(),
+            })
+            .unwrap();
+        while let Some(out) = handle.recv_step() {
+            if out
+                .updates
+                .iter()
+                .any(|u| matches!(u.terminal, Some(TerminalState::Finished(_))))
+            {
+                break;
+            }
+        }
+        handle.shutdown();
+        assert_eq!(*observed.lock().unwrap(), vec![(7, 3)]);
     }
 }

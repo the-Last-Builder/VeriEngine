@@ -42,7 +42,7 @@ impl VectorClock {
     }
 }
 
-/// Complete happens-before analysis for a single [`crate::ir::ProgramDecl`]'s call list.
+/// Complete happens-before analysis for a single [`ProgramDecl`]'s call list.
 #[derive(Clone, Debug)]
 pub struct ScheduleAnalysis {
     /// Maps stable [`CallId`] to its 0-based position in `calls`.

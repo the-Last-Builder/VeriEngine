@@ -264,7 +264,7 @@ impl fmt::Display for Denied {
 
 impl std::error::Error for Denied {}
 
-/// Errors surfaced by [`Pool`], [`Lease`], [`crate::PrefixIndex`], and key derivation.
+/// Errors surfaced by persistent state pool allocation, lease operations, and key derivation.
 #[must_use]
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]

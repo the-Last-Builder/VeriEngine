@@ -23,11 +23,7 @@ pub(super) fn exec_run(
     eager: bool,
     start: Instant,
 ) -> Result<CommandReport, Diagnostic> {
-    let (verified, resolved_profile) = resolve_target_graph(
-        bundle.package.as_ref(),
-        &bundle.default_graph_name,
-        &args.target,
-    )?;
+    let (verified, resolved_profile) = resolve_target_graph(bundle.package.as_ref(), &args.target)?;
 
     eprintln!("[makos] loading model engine (eager={eager})...");
     let load_t0 = Instant::now();

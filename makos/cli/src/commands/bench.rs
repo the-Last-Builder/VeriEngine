@@ -18,7 +18,7 @@ use makos_cuda::{CacheSession, CacheSessionConfig, CuptiSession, KernelTimingRec
 use makos_opt::{OpCandidate, apply_patch, compile_recipe, load_recipe_file};
 use makos_pool::{Lease, StateSpec};
 use makos_runtime::{GpuModelRunner, ModelRuntimeBundle, map_pool_err};
-use makos_step::{Diagnostic, StepGraph, VerifiedStepGraph, verify_swap_graph_compatible_cpu};
+use makos_step::{Diagnostic, StepGraph, VerifiedStepGraph, verify_swap_graph_compatible};
 use makos_verify::{CommandReport, FactLine, SandboxOutcome, Verdict};
 
 use crate::debug_driver::BenchStateSnapshot;
@@ -367,7 +367,6 @@ pub(super) fn exec_bench(
 ) -> Result<CommandReport, Diagnostic> {
     let (base_verified, resolved_profile) = resolve_command_graph(
         bundle.package.as_ref(),
-        &bundle.default_graph_name,
         args.profile.as_deref(),
         args.graph.as_deref(),
         None,
@@ -387,7 +386,7 @@ pub(super) fn exec_bench(
                     e.to_string(),
                 )
             })?;
-        verify_swap_graph_compatible_cpu(base_verified.graph(), compiled.graph()).map_err(|e| {
+        verify_swap_graph_compatible(base_verified.graph(), compiled.graph()).map_err(|e| {
             Diagnostic::verify(
                 recipe_path.display().to_string(),
                 "swap_graph-compatible StepRecipe",
@@ -427,7 +426,7 @@ pub(super) fn exec_bench(
     let profile_name = resolved_profile
         .as_ref()
         .map(|p| p.name.clone())
-        .unwrap_or_else(|| bundle.default_graph_name.clone());
+        .unwrap_or_else(|| bundle.package.package_id().to_owned());
 
     let workload = if let Some(ref wl_path) = args.workload {
         let raw = read_text_file(
@@ -445,7 +444,9 @@ pub(super) fn exec_bench(
             .map(|p| p.name.as_str())
             .unwrap_or("step");
         let caps = bundle.package.capabilities();
-        let has_per_seq = has_per_seq_state(&bundle.package.state_specs());
+        let has_per_seq = has_per_seq_state(&makos_contract::state_specs_from_graph(
+            base_verified.graph(),
+        ));
         let max_seqs =
             effective_max_batch_seqs(bundle.max_batch_seqs, bundle.per_seq_slots, has_per_seq);
         WorkloadSpec::default_synthetic(

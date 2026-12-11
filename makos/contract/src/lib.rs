@@ -38,15 +38,14 @@ pub use baseline_scheduler::{
     BaselineParams, BaselineScheduler, BaselineSchedulerFactory, plan_per_seq_snapshot_targets,
 };
 pub use bindings::{
-    BatchRole, GraphRoleBindings, InputRole, OutputRole, ProgramRoleBindings, RoleBindingError,
-    RoleBindingErrors, ServingBindings,
+    BatchRole, GraphRoleBindings, InputRole, OutputRole, ProgramRoleBindings, ServingBindings,
 };
 pub use ledger::{LedgerError, RequestLedger};
 pub use makos_step::{Diagnostic, ErrorCategory};
 pub use makos_weights::WeightBindings;
 pub use model::{
     ModelPackage, StepBatch, StepDispatch, StepInputs, WeightPlan, WeightSpec, pack_page_tables,
-    state_spec_to_decl, state_spec_to_kind, state_specs_from_graph,
+    state_specs_from_graph,
 };
 pub use sampling::{
     TopKStep, log_softmax_top_k, sample_from_logits, sample_from_logits_with_params,
@@ -57,11 +56,13 @@ pub use scheduler::{
 };
 pub use sim::{SimConfig, SimScheduler};
 pub use trace::{
-    AnonymizedRequestEvent, BenchLatencyEntry, BenchLatencyTable, VeriCacheCurve,
-    format_request_trace_jsonl, parse_request_trace_jsonl,
+    AnonymizedRequestEvent, AnonymizedRequestTraceWriter, BenchLatencyEntry, BenchLatencyTable,
+    StepTraceRow, StepTraceWriter, VeriCacheCurve, format_request_trace_jsonl,
+    parse_request_trace_jsonl, read_step_trace,
 };
 pub use types::{
     AbortFlag, Capabilities, ChatMessage, ChatRole, FatalEngineError, FinishReason, History,
-    QueuedRequest, RejectReason, RequestId, RequestTraceSink, RequestUpdate, SamplingParams,
-    SchedulerMetrics, StepOutputs, StepTraceSink, TenantId, TerminalState, TokenOutput,
+    ModelTokenizer, QueuedRequest, RejectReason, RequestId, RequestTraceSink, RequestUpdate,
+    SamplingParams, SchedulerMetrics, StepOutputs, StepTraceSink, TenantId, TerminalState,
+    TokenOutput,
 };

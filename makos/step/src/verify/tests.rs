@@ -8,7 +8,7 @@ use crate::ir::{
 use crate::schedule::{ScheduleAnalysis, derive_minimal_after};
 use crate::verify::{
     parse_target_sm, target_sm_compatible_with_device, target_sms_compatible,
-    tensormap_footprint_bytes, verify, verify_swap_graph_compatible_cpu,
+    tensormap_footprint_bytes, verify, verify_swap_graph_compatible,
 };
 use crate::workspace_plan::{WORKSPACE_ALIGNMENT_BYTES, plan_workspace_reuse};
 
@@ -164,7 +164,7 @@ fn init_program_merges_once_and_derive_and_frees_staging_semantics() {
     });
 
     let verified = g.verify().expect("unified Init + Gemm + Kernel verifies");
-    assert!(verify_swap_graph_compatible_cpu(verified.graph(), verified.graph()).is_ok());
+    assert!(verify_swap_graph_compatible(verified.graph(), verified.graph()).is_ok());
 }
 
 #[test]
@@ -242,7 +242,7 @@ fn verifies_when_tiling_coverage_and_detects_gap() {
                 32,
                 vec![KernelArg::param(s), KernelArg::param(d)],
             )
-            .with_when(cnt, 1, hi_first);
+            .when(cnt, 1, hi_first);
             op.kernel_1d(
                 m0,
                 "k_large",
@@ -250,7 +250,7 @@ fn verifies_when_tiling_coverage_and_detects_gap() {
                 64,
                 vec![KernelArg::param(s), KernelArg::param(d)],
             )
-            .with_when(cnt, 17, 64);
+            .when(cnt, 17, 64);
         });
         g.step_program("forward", true, |p| {
             p.call(op, |c| {
