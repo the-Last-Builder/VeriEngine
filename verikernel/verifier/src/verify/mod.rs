@@ -6,11 +6,15 @@ pub mod functional;
 pub mod numerics;
 
 use crate::ptx::{lower_entry_to_core, parse_ptx};
-use crate::smt::{ObligationContext, SmtResult, SolverMode, discharge_obligations};
+use crate::smt::{
+    ObligationContext, SmtResult, SolverMode, check_checked_smt2_with_witness,
+    discharge_obligations, emit_var_preamble, fmt_linear_cmp, fmt_linear_expr,
+};
 use crate::spec::{LaunchBinding, OpSpec};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fmt::Write as _;
 use verikernel_core::checker::emit_verified_obligations;
 use verikernel_core::ir::{ArithObligation, CheckDomain, CoreProgram, ViolationKind};
 
@@ -296,6 +300,68 @@ pub fn verify_ptx(
             }
             SmtResult::Unknown { reason } => {
                 record_inconclusive(&mut domains, &mut failures, dom, code, line, reason);
+            }
+        }
+    }
+
+    // 5b. Discharge `mapa.shared::cluster` target CTA rank bounds (`0 <= target_rank < cluster_ctas`).
+    if cfg.required_domains.contains(&Domain::Memory) && !lowered.sites.mapa_sites.is_empty() {
+        let cluster_ctas = i64::from(lowered.launch_contract.cluster_ctas.max(1));
+        let preamble = emit_var_preamble(&lowered.var_table, "QF_LIA", false);
+        for (&site_id, (rank_expr, guards)) in &lowered.sites.mapa_sites {
+            obligations_checked += 1;
+            let mut neg = String::new();
+            for g in guards {
+                let _ = writeln!(neg, "(assert {})", fmt_linear_cmp(g, ""));
+            }
+            let r_smt = fmt_linear_expr(rank_expr, "");
+            let _ = writeln!(
+                neg,
+                "(assert (or (< {r_smt} 0) (>= {r_smt} {cluster_ctas})))"
+            );
+            match check_checked_smt2_with_witness(
+                &preamble,
+                &neg,
+                &lowered.var_table,
+                cfg.solver_mode,
+                cfg.timeout_ms,
+            ) {
+                SmtResult::Proved => {}
+                SmtResult::Refuted { solver, witness } => {
+                    record_failure(
+                        &mut domains,
+                        &mut failures,
+                        Domain::Memory,
+                        "ClusterRankOutOfBounds",
+                        site_id,
+                        format!(
+                            "mapa target CTA rank may fall outside 0..{cluster_ctas} (counterexample from {solver})"
+                        ),
+                        witness,
+                    );
+                }
+                SmtResult::Disagreement { z3, cvc5 } => {
+                    record_inconclusive(
+                        &mut domains,
+                        &mut failures,
+                        Domain::Memory,
+                        "SolverDisagreement",
+                        site_id,
+                        format!(
+                            "mapa target CTA rank bounds: dual-SMT disagreement (z3={z3}, cvc5={cvc5})"
+                        ),
+                    );
+                }
+                SmtResult::Unknown { reason } => {
+                    record_inconclusive(
+                        &mut domains,
+                        &mut failures,
+                        Domain::Memory,
+                        "ClusterRankOutOfBounds",
+                        site_id,
+                        reason,
+                    );
+                }
             }
         }
     }

@@ -32,8 +32,8 @@ fmt-check:
 
 # Erased Rust compile, clippy, and CPU test check for verikernel crates.
 cargo-check:
-    cargo clippy --offline -p verikernel-core -p verikernel --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods
-    cargo test --offline -p verikernel-core -p verikernel
+    cargo clippy --offline -p verikernel-core -p verikernel -p verikernel-dsl --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods
+    cargo test --offline -p verikernel-core -p verikernel -p verikernel-dsl
 
 # Fast daily gate: Z3 verify + --no-cheating + audit + fmt-check + clippy.
 check: verify audit fmt-check cargo-check

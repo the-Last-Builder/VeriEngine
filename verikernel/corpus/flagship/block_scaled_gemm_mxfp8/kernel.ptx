@@ -1,0 +1,65 @@
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry block_scaled_gemm_mxfp8(.param .u64 a_codes, .param .u64 a_scales, .param .u64 b_codes, .param .u64 b_scales, .param .u64 c)
+{
+    .reg .b32 %r<20>;
+    .reg .b64 %rd<26>;
+    .reg .f32 %f<4>;
+    ld.param.u64 %rd0, [a_codes];
+    ld.param.u64 %rd1, [a_scales];
+    ld.param.u64 %rd2, [b_codes];
+    ld.param.u64 %rd3, [b_scales];
+    ld.param.u64 %rd4, [c];
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ctaid.y;
+    mul.lo.u32 %r2, %r1, 16;
+    mul.lo.u32 %r3, %r0, 8;
+    mov.u32 %r4, %laneid;
+    shr.u32 %r5, %r4, 2;
+    and.b32 %r6, %r4, 3;
+    and.b32 %r7, %r4, 1;
+    add.u32 %r8, %r2, %r5;
+    add.u32 %r9, %r3, %r5;
+    mul.wide.u32 %rd5, %r8, 32;
+    mad.wide.u32 %rd6, %r6, 4, %rd5;
+    add.u64 %rd7, %rd0, %rd6;
+    ld.global.u32 %r10, [%rd7];
+    add.u64 %rd8, %rd7, 256;
+    ld.global.u32 %r11, [%rd8];
+    add.u64 %rd9, %rd7, 16;
+    ld.global.u32 %r12, [%rd9];
+    add.u64 %rd10, %rd7, 272;
+    ld.global.u32 %r13, [%rd10];
+    mul.wide.u32 %rd11, %r9, 32;
+    mad.wide.u32 %rd12, %r6, 4, %rd11;
+    add.u64 %rd13, %rd2, %rd12;
+    ld.global.u32 %r14, [%rd13];
+    add.u64 %rd14, %rd13, 16;
+    ld.global.u32 %r15, [%rd14];
+    mad.lo.u32 %r16, %r7, 8, %r8;
+    cvt.u64.u32 %rd15, %r16;
+    add.u64 %rd16, %rd1, %rd15;
+    ld.global.u8 %r17, [%rd16];
+    cvt.u64.u32 %rd17, %r9;
+    add.u64 %rd18, %rd3, %rd17;
+    ld.global.u8 %r18, [%rd18];
+    mov.f32 %f0, 0f00000000;
+    mov.f32 %f1, 0f00000000;
+    mov.f32 %f2, 0f00000000;
+    mov.f32 %f3, 0f00000000;
+    mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 {%f0, %f1, %f2, %f3}, {%r10, %r11, %r12, %r13}, {%r14, %r15}, {%f0, %f1, %f2, %f3}, %r17, {0, 0}, %r18, {0, 0};
+    add.u32 %r19, %r2, %r5;
+    mul.wide.u32 %rd19, %r19, 64;
+    mad.wide.u32 %rd20, %r3, 4, %rd19;
+    mad.wide.u32 %rd21, %r6, 8, %rd20;
+    add.u64 %rd22, %rd4, %rd21;
+    st.global.f32 [%rd22], %f0;
+    add.u64 %rd23, %rd22, 4;
+    st.global.f32 [%rd23], %f1;
+    add.u64 %rd24, %rd22, 512;
+    st.global.f32 [%rd24], %f2;
+    add.u64 %rd25, %rd22, 516;
+    st.global.f32 [%rd25], %f3;
+    ret;
+}

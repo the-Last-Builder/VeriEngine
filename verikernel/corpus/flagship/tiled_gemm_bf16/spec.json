@@ -1,0 +1,63 @@
+{
+  "op_name": "tiled_gemm_bf16",
+  "dims": {
+    "K": {
+      "eq": 32
+    },
+    "M": {
+      "eq": 32
+    },
+    "N": {
+      "eq": 16
+    }
+  },
+  "params": [
+    {
+      "kind": "buffer",
+      "name": "a",
+      "dtype": "bf16",
+      "shape": [
+        "M",
+        "K"
+      ],
+      "access": "in",
+      "null_slot_protected": false
+    },
+    {
+      "kind": "buffer",
+      "name": "b",
+      "dtype": "bf16",
+      "shape": [
+        "N",
+        "K"
+      ],
+      "access": "in",
+      "null_slot_protected": false
+    },
+    {
+      "kind": "buffer",
+      "name": "c",
+      "dtype": "f32",
+      "shape": [
+        "M",
+        "N"
+      ],
+      "access": "out",
+      "null_slot_protected": false
+    }
+  ],
+  "numerics": {
+    "mode": "exact_algebraic",
+    "min_acc_dtype": "f32",
+    "require_finite": true
+  },
+  "math": [
+    {
+      "op": "contract",
+      "out": "c",
+      "lhs": "a",
+      "rhs": "b",
+      "transpose_rhs": true
+    }
+  ]
+}

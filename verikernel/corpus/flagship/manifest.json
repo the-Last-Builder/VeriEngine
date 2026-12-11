@@ -1,0 +1,10 @@
+[
+  "residual_rmsnorm_bf16",
+  "causal_conv1d_pdl",
+  "decode_gemv_bf16_pdl",
+  "cluster_decode_gemv_dsmem",
+  "tiled_gemm_bf16",
+  "block_scaled_gemm_nvfp4",
+  "block_scaled_gemm_mxfp8",
+  "online_softmax_swa_attn_bf16"
+]

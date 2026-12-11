@@ -205,11 +205,13 @@ pub enum SymVal {
         addr_width: AddrWidth,
         slot_expr: Option<LinearExpr>,
     },
-    /// Shared-memory pointer inside region `region_id` with verified swizzle provenance.
+    /// Shared-memory pointer inside region `region_id` with verified swizzle provenance
+    /// and optional cluster target rank from `mapa.shared::cluster`.
     SharedPtr {
         region_id: u32,
         byte_offset: LinearExpr,
         swizzle: Option<InferredSwizzle>,
+        target_rank: Option<LinearExpr>,
     },
     /// Intermediate XOR swizzle offset `((row & mask) << 4)` awaiting `xor.b32` with a `SharedPtr`.
     XorSwizzleTerm { row: LinearExpr, mask: i64 },
@@ -267,10 +269,12 @@ impl Clone for SymVal {
                 region_id,
                 byte_offset,
                 swizzle,
+                target_rank,
             } => Self::SharedPtr {
                 region_id: *region_id,
                 byte_offset: byte_offset.duplicate(),
                 swizzle: *swizzle,
+                target_rank: target_rank.as_ref().map(LinearExpr::duplicate),
             },
             Self::XorSwizzleTerm { row, mask } => Self::XorSwizzleTerm {
                 row: row.duplicate(),
@@ -529,7 +533,17 @@ pub fn sym_scope(v: &SymVal) -> VarScope {
             }
             s
         }
-        SymVal::SharedPtr { byte_offset, .. } => expr_scope(byte_offset),
+        SymVal::SharedPtr {
+            byte_offset,
+            target_rank,
+            ..
+        } => {
+            let s = expr_scope(byte_offset);
+            match target_rank {
+                Some(r) => combine_scopes(s, expr_scope(r)),
+                None => s,
+            }
+        }
         SymVal::XorSwizzleTerm { row, .. } => expr_scope(row),
         SymVal::LoadedVal { scope, .. } | SymVal::Opaque { scope } => *scope,
         SymVal::CachePolicyEvictFirst | SymVal::ParityToggle => VarScope::CtaUniform,
@@ -573,13 +587,15 @@ pub fn same_sym_val(a: &SymVal, b: &SymVal) -> bool {
                 region_id: r1,
                 byte_offset: o1,
                 swizzle: sw1,
+                target_rank: tr1,
             },
             SymVal::SharedPtr {
                 region_id: r2,
                 byte_offset: o2,
                 swizzle: sw2,
+                target_rank: tr2,
             },
-        ) => r1 == r2 && o1 == o2 && sw1 == sw2,
+        ) => r1 == r2 && o1 == o2 && sw1 == sw2 && tr1 == tr2,
         (
             SymVal::GlobalPtr {
                 buf_id: b1,

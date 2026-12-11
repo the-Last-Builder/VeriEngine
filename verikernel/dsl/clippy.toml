@@ -1,0 +1,14 @@
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "Use BTreeMap for deterministic PTX codegen." },
+    { path = "std::collections::HashSet", reason = "Use BTreeSet for deterministic PTX codegen." },
+    { path = "std::collections::hash_map::RandomState", reason = "Avoid non-deterministic hash seeds." },
+    { path = "std::hash::RandomState", reason = "Avoid non-deterministic hash seeds." },
+    { path = "std::time::SystemTime", reason = "Pure DSL emitter must not read wall-clock time." },
+    { path = "std::time::Instant", reason = "Pure DSL emitter must not read wall-clock time." },
+]
+
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "Pure DSL emitter must not read wall-clock time." },
+    { path = "std::time::SystemTime::elapsed", reason = "Pure DSL emitter must not read wall-clock time." },
+    { path = "std::time::Instant::now", reason = "Pure DSL emitter must not read wall-clock time." },
+]

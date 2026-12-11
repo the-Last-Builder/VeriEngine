@@ -27,6 +27,7 @@ members = [
     "templates/policy",
     "verikernel/core",
     "verikernel/verifier",
+    "verikernel/dsl",
 ]
 # Keep the verified core fast to check by default; use --workspace for edge crates.
 default-members = [
@@ -64,6 +65,7 @@ makos = { path = "makos/sdk" }
 makos-testing = { path = "makos/testing" }
 verikernel-core = { path = "verikernel/core" }
 verikernel = { path = "verikernel/verifier" }
+verikernel-dsl = { path = "verikernel/dsl" }
 clap = { version = "4", features = ["derive"] }
 toml = "0.8"
 libc = "0.2"

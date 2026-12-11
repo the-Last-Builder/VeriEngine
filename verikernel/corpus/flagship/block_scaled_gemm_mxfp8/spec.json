@@ -1,0 +1,99 @@
+{
+  "op_name": "block_scaled_gemm_mxfp8",
+  "dims": {
+    "K": {
+      "eq": 32
+    },
+    "M": {
+      "eq": 32
+    },
+    "N": {
+      "eq": 16
+    }
+  },
+  "params": [
+    {
+      "kind": "buffer",
+      "name": "a_codes",
+      "dtype": "e4m3",
+      "shape": [
+        "M",
+        "K"
+      ],
+      "access": "in",
+      "null_slot_protected": false
+    },
+    {
+      "kind": "buffer",
+      "name": "a_scales",
+      "dtype": "ue8m0",
+      "shape": [
+        "M",
+        "1"
+      ],
+      "access": "in",
+      "null_slot_protected": false
+    },
+    {
+      "kind": "buffer",
+      "name": "b_codes",
+      "dtype": "e4m3",
+      "shape": [
+        "N",
+        "K"
+      ],
+      "access": "in",
+      "null_slot_protected": false
+    },
+    {
+      "kind": "buffer",
+      "name": "b_scales",
+      "dtype": "ue8m0",
+      "shape": [
+        "N",
+        "1"
+      ],
+      "access": "in",
+      "null_slot_protected": false
+    },
+    {
+      "kind": "buffer",
+      "name": "c",
+      "dtype": "f32",
+      "shape": [
+        "M",
+        "N"
+      ],
+      "access": "out",
+      "null_slot_protected": false
+    }
+  ],
+  "numerics": {
+    "mode": "exact_algebraic",
+    "min_acc_dtype": "f32",
+    "require_finite": true
+  },
+  "math": [
+    {
+      "op": "dequant",
+      "out": "a_dq",
+      "codes": "a_codes",
+      "scales": "a_scales",
+      "format": "mxfp8_ue8m0_b32"
+    },
+    {
+      "op": "dequant",
+      "out": "b_dq",
+      "codes": "b_codes",
+      "scales": "b_scales",
+      "format": "mxfp8_ue8m0_b32"
+    },
+    {
+      "op": "contract",
+      "out": "c",
+      "lhs": "a_dq",
+      "rhs": "b_dq",
+      "transpose_rhs": true
+    }
+  ]
+}

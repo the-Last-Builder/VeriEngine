@@ -56,7 +56,7 @@ if [[ -n "$actual_custom_build" ]]; then
   fail=1
 fi
 
-# 5. Enforce zero dependency from verikernel-dsl on verikernel-core, verikernel, or makos-* (when dsl crate exists)
+# 5. Enforce strict zero-dependency pure-std isolation on verikernel-dsl (TOML + cargo tree)
 if [[ -f "dsl/Cargo.toml" ]]; then
   dsl_leak="$(
     python3 - <<'PY'
@@ -65,33 +65,42 @@ doc = tomllib.loads(pathlib.Path("dsl/Cargo.toml").read_text())
 bad = []
 for sec in ("dependencies", "dev-dependencies", "build-dependencies"):
     for dep in doc.get(sec, {}):
-        if dep in ("verikernel-core", "verikernel") or dep.startswith("makos"):
-            bad.append(f"dsl/Cargo.toml [{sec}]: forbidden dependency `{dep}`")
+        bad.append(f"dsl/Cargo.toml [{sec}]: dependency `{dep}` violates zero-dependency isolation")
+for target_cfg, tbl in doc.get("target", {}).items():
+    if isinstance(tbl, dict):
+        for sec in ("dependencies", "dev-dependencies", "build-dependencies"):
+            for dep in tbl.get(sec, {}):
+                bad.append(f"dsl/Cargo.toml [target.{target_cfg}.{sec}]: dependency `{dep}` violates zero-dependency isolation")
 if bad:
     print("\n".join(bad))
 PY
   )"
   if [[ -n "$dsl_leak" ]]; then
-    echo "TCB AUDIT FAILED [dsl-isolation]:" >&2
+    echo "TCB AUDIT FAILED [dsl-isolation-toml]:" >&2
     echo "$dsl_leak" >&2
+    fail=1
+  fi
+  tree_pkgs="$(cargo tree --offline --locked -p verikernel-dsl --edges all --prefix none --format '{p}' | LC_ALL=C sort -u)"
+  tree_count="$(printf '%s\n' "$tree_pkgs" | grep -c . || true)"
+  if [[ "$tree_count" -ne 1 ]] || [[ "$tree_pkgs" != verikernel-dsl\ * ]]; then
+    echo "TCB AUDIT FAILED [dsl-isolation-cargo-tree]: expected sole package verikernel-dsl, got:" >&2
+    echo "$tree_pkgs" >&2
     fail=1
   fi
 fi
 
 # 6. Run tree-sitter-verus ast-grep security scans across verikernel-core (Zero TCB, zero exclusions)
-for rule in no-assume-admit-truncate no-external-escape no-external-body no-unsafe no-unverified-code no-panicking-stubs; do
+for rule in no-assume-admit-truncate no-external-escape no-external-body no-unsafe no-unverified-code no-panicking-stubs no-allow-disallowed-lint; do
   ast-grep scan --custom-languages allow -c sgconfig.yml -r "rules/${rule}.yml" core/src
 done
 
-# 7. Enforce zero `unsafe`, mandatory root lints, and no-allow-disallowed-lint across all crates & tests
+# 7. Enforce zero `unsafe`, AST no-allow-disallowed-lint, and mandatory root lints across all crate targets
 for dir in verifier dsl cli; do
   if [[ -d "${dir}/src" ]]; then
     ast-grep scan --custom-languages allow -c sgconfig.yml -r "rules/no-unsafe.yml" "${dir}/src"
-    root_rs="${dir}/src/lib.rs"
-    if [[ ! -f "$root_rs" && -f "${dir}/src/main.rs" ]]; then
-      root_rs="${dir}/src/main.rs"
-    fi
-    if [[ -f "$root_rs" ]]; then
+    ast-grep scan --custom-languages allow -c sgconfig.yml -r "rules/no-allow-disallowed-lint.yml" "${dir}/src"
+    for root_rs in "${dir}/src/lib.rs" "${dir}/src/main.rs" "${dir}"/src/bin/*.rs; do
+      [[ -f "$root_rs" ]] || continue
       if ! grep -q '^#!\[forbid(unsafe_code)\]' "$root_rs"; then
         echo "TCB AUDIT FAILED [missing-forbid-unsafe]: $root_rs missing #![forbid(unsafe_code)]" >&2
         fail=1
@@ -100,34 +109,29 @@ for dir in verifier dsl cli; do
         echo "TCB AUDIT FAILED [missing-disallowed-deny]: $root_rs missing #![deny(clippy::disallowed_types, clippy::disallowed_methods)]" >&2
         fail=1
       fi
-    fi
-    if grep -rnE '(allow|expect)\([^)]*clippy::disallowed_' "${dir}/src"; then
-      echo "TCB AUDIT FAILED [allow-disallowed-lint]: found suppression in ${dir}/src" >&2
-      fail=1
-    fi
-  fi
-  if [[ -d "${dir}/tests" ]]; then
-    ast-grep scan --custom-languages allow -c sgconfig.yml -r "rules/no-unsafe.yml" "${dir}/tests"
-    for tf in "${dir}"/tests/*.rs; do
-      [[ -f "$tf" ]] || continue
-      if ! grep -q '^#!\[forbid(unsafe_code)\]' "$tf"; then
-        echo "TCB AUDIT FAILED [missing-forbid-unsafe]: $tf missing #![forbid(unsafe_code)]" >&2
-        fail=1
-      fi
-      if ! grep -q '^#!\[deny(clippy::disallowed_types, clippy::disallowed_methods)\]' "$tf"; then
-        echo "TCB AUDIT FAILED [missing-disallowed-deny]: $tf missing #![deny(clippy::disallowed_types, clippy::disallowed_methods)]" >&2
-        fail=1
-      fi
-      if grep -nE '(allow|expect)\([^)]*clippy::disallowed_' "$tf"; then
-        echo "TCB AUDIT FAILED [allow-disallowed-lint]: found suppression in $tf" >&2
-        fail=1
-      fi
     done
   fi
+  for sub in tests examples; do
+    if [[ -d "${dir}/${sub}" ]]; then
+      ast-grep scan --custom-languages allow -c sgconfig.yml -r "rules/no-unsafe.yml" "${dir}/${sub}"
+      ast-grep scan --custom-languages allow -c sgconfig.yml -r "rules/no-allow-disallowed-lint.yml" "${dir}/${sub}"
+      while IFS= read -r tf; do
+        [[ -f "$tf" ]] || continue
+        if ! grep -q '^#!\[forbid(unsafe_code)\]' "$tf"; then
+          echo "TCB AUDIT FAILED [missing-forbid-unsafe]: $tf missing #![forbid(unsafe_code)]" >&2
+          fail=1
+        fi
+        if ! grep -q '^#!\[deny(clippy::disallowed_types, clippy::disallowed_methods)\]' "$tf"; then
+          echo "TCB AUDIT FAILED [missing-disallowed-deny]: $tf missing #![deny(clippy::disallowed_types, clippy::disallowed_methods)]" >&2
+          fail=1
+        fi
+      done < <(find "${dir}/${sub}" -maxdepth 2 -type f -name '*.rs' | LC_ALL=C sort)
+    fi
+  done
 done
 
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi
 
-echo "TCB audit OK: verikernel-core Zero-TCB (0 ffi.rs, 0 external_body, 0 unsafe, 0 build.rs, strict dsl isolation)"
+echo "TCB audit OK: verikernel-core Zero-TCB (0 ffi.rs, 0 external_body, 0 unsafe, 0 build.rs, zero-dep pure-std dsl isolation)"

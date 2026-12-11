@@ -29,6 +29,7 @@ pub struct GlobalSiteMeta {
     pub row: LinearExpr,
     pub col: LinearExpr,
     pub width_elems: u32,
+    pub width_bytes: u32,
     pub guards: Vec<LinearCmp>,
     pub is_store: bool,
 }
@@ -40,6 +41,8 @@ pub struct SharedSiteMeta {
     pub byte_offset: LinearExpr,
     pub width_bytes: u32,
     pub swizzle: Option<(SwizzleKind, u32, u32)>,
+    pub dest_rank: Option<LinearExpr>,
+    pub mbar_dest_rank: Option<LinearExpr>,
     pub is_store: bool,
     pub is_cluster_async: bool,
 }
@@ -55,6 +58,7 @@ pub struct CpAsyncSiteMeta {
     pub dst_region_id: u32,
     pub dst_byte_offset: LinearExpr,
     pub dst_width_bytes: u32,
+    pub dst_swizzle: Option<(SwizzleKind, u32)>,
     pub guards: Vec<LinearCmp>,
 }
 
@@ -86,6 +90,8 @@ pub struct SiteLoweringTable {
     pub setp_cmps: BTreeMap<u32, LinearCmp>,
     /// Maps fresh non-negative clamp variable IDs (`max.s32(ea, 0)`) to their unclamped `ea`.
     pub clamp_raw_lower: BTreeMap<u32, LinearExpr>,
+    /// Recorded `mapa.shared::cluster` target CTA rank expressions and active path guards (`inst.line -> (rank, guards)`).
+    pub mapa_sites: BTreeMap<u32, (LinearExpr, Vec<LinearCmp>)>,
 }
 
 /// Complete lowered artifact ready for `verikernel_core::checker::emit_verified_obligations`,
@@ -180,6 +186,7 @@ struct LowerCtx<'a> {
     buffers_by_id: BTreeMap<u32, BufferMeta>,
     scalars_by_param: BTreeMap<String, LinearExpr>,
     smem_by_name: BTreeMap<String, SmemMeta>,
+    smem_align_by_id: BTreeMap<u32, u32>,
     mbarriers_by_key: BTreeMap<(u32, i64), u32>,
     next_mb_id: u32,
     tid_x_var: u32,
@@ -589,6 +596,7 @@ impl<'a> LowerCtx<'a> {
 
         // Collect all shared memory declarations (module-level + entry-level) and compute static size.
         let mut smem_by_name = BTreeMap::new();
+        let mut smem_align_by_id = BTreeMap::new();
         let mut computed_static_smem: u32 = 0;
         let all_smem: Vec<&PtxSmemDecl> = module
             .extern_shared
@@ -602,16 +610,17 @@ impl<'a> LowerCtx<'a> {
                     format!("unsupported `.shared` element type `.{}`", sm.elem_type),
                 ));
             };
+            let align = if sm.is_extern { 128 } else { sm.align.max(1) };
             let region_size = if sm.is_extern {
                 launch.dynamic_smem_bytes
             } else {
                 let sz = sm.count.unwrap_or(0).saturating_mul(elem_bytes);
-                let align = sm.align.max(1);
                 computed_static_smem =
                     (computed_static_smem.saturating_add(align - 1)) & !(align - 1);
                 computed_static_smem = computed_static_smem.saturating_add(sz);
                 sz
             };
+            smem_align_by_id.insert(next_region_id, align);
             smem_by_name.insert(
                 sm.name.clone(),
                 SmemMeta {
@@ -653,6 +662,7 @@ impl<'a> LowerCtx<'a> {
             buffers_by_id,
             scalars_by_param,
             smem_by_name,
+            smem_align_by_id,
             mbarriers_by_key: BTreeMap::new(),
             next_mb_id: 0,
             tid_x_var,
@@ -717,6 +727,7 @@ impl<'a> LowerCtx<'a> {
                         region_id: sm.region_id,
                         byte_offset: expr_const(0),
                         swizzle: None,
+                        target_rank: None,
                     }
                 } else if let Some(b) = self.buffers_by_param.get(name) {
                     SymVal::GlobalPtr {
@@ -746,6 +757,7 @@ impl<'a> LowerCtx<'a> {
                         region_id: sm.region_id,
                         byte_offset: expr_const(0),
                         swizzle: None,
+                        target_rank: None,
                     }
                 } else if let Some(b) = self.buffers_by_param.get(base) {
                     SymVal::GlobalPtr {
@@ -827,6 +839,7 @@ impl<'a> LowerCtx<'a> {
                 region_id,
                 byte_offset,
                 swizzle,
+                target_rank,
             } => SymVal::SharedPtr {
                 region_id,
                 byte_offset: expr_add(&byte_offset, &expr_const(delta)),
@@ -835,6 +848,7 @@ impl<'a> LowerCtx<'a> {
                 } else {
                     swizzle
                 },
+                target_rank,
             },
             SymVal::GlobalPtr {
                 buf_id,
@@ -1185,7 +1199,12 @@ impl<'a> LowerCtx<'a> {
             return self.lower_mma(inst, env, out);
         }
 
-        // 13. `createpolicy` (CUDA L2 cache-hint policy — unsafe pre-CUDA 13.4).
+        // 13. `mapa.shared::cluster` (fail-closed target rank lowering & bounds recording).
+        if op == "mapa" {
+            return self.lower_mapa(inst, env);
+        }
+
+        // 14. `createpolicy` (CUDA L2 cache-hint policy — unsafe pre-CUDA 13.4).
         if op == "createpolicy" {
             if inst.modifiers.iter().any(|m| m.contains("L2::evict_first")) {
                 if self.launch.cuda_minor_version < 4 {
@@ -1229,7 +1248,7 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<(), LowerError> {
         let site_id = inst.line;
         if inst.has_modifier("init") {
-            let (region_id, byte_offset, _) =
+            let (region_id, byte_offset, _, _) =
                 self.resolve_shared_addr_op(inst.operands.first(), env, site_id)?;
             let arrive_cnt = inst
                 .operands
@@ -1256,7 +1275,8 @@ impl<'a> LowerCtx<'a> {
                 .iter()
                 .find(|o| matches!(o, Operand::Mem { .. }))
                 .or_else(|| inst.operands.get(1));
-            let (region_id, byte_offset, _) = self.resolve_shared_addr_op(addr_op, env, site_id)?;
+            let (region_id, byte_offset, _, _) =
+                self.resolve_shared_addr_op(addr_op, env, site_id)?;
             let mb_id = self.alloc_mbarrier_id(region_id, &byte_offset, site_id)?;
             let tx_bytes = self.extract_last_u32_imm(inst, env).ok_or_else(|| {
                 LowerError::sync(
@@ -1282,7 +1302,8 @@ impl<'a> LowerCtx<'a> {
                 .iter()
                 .find(|o| matches!(o, Operand::Mem { .. }))
                 .or_else(|| inst.operands.get(1));
-            let (region_id, byte_offset, _) = self.resolve_shared_addr_op(addr_op, env, site_id)?;
+            let (region_id, byte_offset, _, _) =
+                self.resolve_shared_addr_op(addr_op, env, site_id)?;
             let mb_id = self.alloc_mbarrier_id(region_id, &byte_offset, site_id)?;
             let parity = match inst.operands.last().map(|o| self.eval_operand(o, env)) {
                 Some(SymVal::ParityToggle) => ParityMode::Toggle,
@@ -1365,7 +1386,7 @@ impl<'a> LowerCtx<'a> {
                 "cp.async L2::cache_hint is unsafe before CUDA 13.4",
             ));
         }
-        let (dst_region_id, dst_byte_offset, _) =
+        let (dst_region_id, dst_byte_offset, dst_sw, _) =
             self.resolve_shared_addr_op(inst.operands.first(), env, site_id)?;
         let dst_width_bytes = match inst.operands.get(2).map(|o| self.eval_operand(o, env)) {
             Some(SymVal::Linear { expr, .. }) => expr_as_const(&expr)
@@ -1403,6 +1424,7 @@ impl<'a> LowerCtx<'a> {
                 dst_region_id,
                 dst_byte_offset: dst_byte_offset.duplicate(),
                 dst_width_bytes,
+                dst_swizzle: dst_sw.map(|s| (s.kind, s.row_bytes)),
                 guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
             },
         );
@@ -1525,6 +1547,7 @@ impl<'a> LowerCtx<'a> {
                     row: row.duplicate(),
                     col: col.duplicate(),
                     width_elems,
+                    width_bytes,
                     guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
                     is_store: false,
                 },
@@ -1575,7 +1598,7 @@ impl<'a> LowerCtx<'a> {
         }
 
         // Shared load
-        let (region_id, byte_offset, inferred_swizzle) =
+        let (region_id, byte_offset, inferred_swizzle, target_rank) =
             self.resolve_shared_addr_op(inst.operands.get(1), env, site_id)?;
         let addr_uniform = byte_offset.is_cta_uniform();
         let load_coord = byte_offset.duplicate();
@@ -1586,6 +1609,8 @@ impl<'a> LowerCtx<'a> {
                 byte_offset: byte_offset.duplicate(),
                 width_bytes,
                 swizzle: inferred_swizzle.map(|s| (s.kind, 0, s.row_bytes)),
+                dest_rank: target_rank,
+                mbar_dest_rank: None,
                 is_store: false,
                 is_cluster_async: false,
             },
@@ -1664,10 +1689,16 @@ impl<'a> LowerCtx<'a> {
         })?;
 
         if is_cluster_async {
-            let (region_id, byte_offset, inferred_swizzle) =
+            let (region_id, byte_offset, inferred_swizzle, dest_rank) =
                 self.resolve_shared_addr_op(inst.operands.first(), env, site_id)?;
-            let (mb_region, mb_off, _) =
+            let (mb_region, mb_off, _, mbar_dest_rank) =
                 self.resolve_shared_addr_op(inst.operands.last(), env, site_id)?;
+            if dest_rank != mbar_dest_rank {
+                return Err(LowerError::sync(
+                    site_id,
+                    "st.async.shared::cluster payload and mbarrier target CTA ranks disagree",
+                ));
+            }
             let mb_id = self.alloc_mbarrier_id(mb_region, &mb_off, site_id)?;
             self.sites.shared_sites.insert(
                 site_id,
@@ -1676,6 +1707,8 @@ impl<'a> LowerCtx<'a> {
                     byte_offset: byte_offset.duplicate(),
                     width_bytes,
                     swizzle: inferred_swizzle.map(|s| (s.kind, 0, s.row_bytes)),
+                    dest_rank,
+                    mbar_dest_rank,
                     is_store: true,
                     is_cluster_async: true,
                 },
@@ -1717,6 +1750,7 @@ impl<'a> LowerCtx<'a> {
                     row: row.duplicate(),
                     col: col.duplicate(),
                     width_elems,
+                    width_bytes,
                     guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
                     is_store: true,
                 },
@@ -1735,7 +1769,7 @@ impl<'a> LowerCtx<'a> {
             return Ok(());
         }
 
-        let (region_id, byte_offset, inferred_swizzle) =
+        let (region_id, byte_offset, inferred_swizzle, target_rank) =
             self.resolve_shared_addr_op(inst.operands.first(), env, site_id)?;
         self.sites.shared_sites.insert(
             site_id,
@@ -1744,6 +1778,8 @@ impl<'a> LowerCtx<'a> {
                 byte_offset: byte_offset.duplicate(),
                 width_bytes,
                 swizzle: inferred_swizzle.map(|s| (s.kind, 0, s.row_bytes)),
+                dest_rank: target_rank,
+                mbar_dest_rank: None,
                 is_store: true,
                 is_cluster_async: false,
             },
@@ -1772,7 +1808,7 @@ impl<'a> LowerCtx<'a> {
                 format!("non-canonical ldmatrix `{}`", inst.full_mnemonic()),
             ));
         }
-        let (region_id, byte_offset, inferred_swizzle) =
+        let (region_id, byte_offset, inferred_swizzle, target_rank) =
             self.resolve_shared_addr_op(inst.operands.get(1), env, site_id)?;
 
         // Derive swizzle strictly from PTX address arithmetic (NEVER default to Xor128B or trust hints).
@@ -1798,6 +1834,8 @@ impl<'a> LowerCtx<'a> {
                 byte_offset: byte_offset.duplicate(),
                 width_bytes: 16,
                 swizzle: Some((swizzle, tile_rows, row_bytes)),
+                dest_rank: target_rank,
+                mbar_dest_rank: None,
                 is_store: false,
                 is_cluster_async: false,
             },
@@ -1897,6 +1935,63 @@ impl<'a> LowerCtx<'a> {
             }
         };
         (sfa_row, sfb_col)
+    }
+
+    fn lower_mapa(&mut self, inst: &PtxInst, env: &mut SymEnv) -> Result<(), LowerError> {
+        let site_id = inst.line;
+        let Some(Operand::Reg(dst)) = inst.operands.first() else {
+            return Err(LowerError::memory(
+                site_id,
+                "mapa requires a destination register operand",
+            ));
+        };
+        let Some(src_op) = inst.operands.get(1) else {
+            return Err(LowerError::memory(
+                site_id,
+                "mapa missing source shared-memory pointer operand",
+            ));
+        };
+        let Some(rank_op) = inst.operands.get(2) else {
+            return Err(LowerError::memory(
+                site_id,
+                "mapa missing target cluster CTA rank operand",
+            ));
+        };
+        let SymVal::SharedPtr {
+            region_id,
+            byte_offset,
+            swizzle,
+            ..
+        } = self.eval_operand(src_op, env)
+        else {
+            return Err(LowerError::memory(
+                site_id,
+                format!("mapa source `{src_op}` does not derive from a declared .shared symbol"),
+            ));
+        };
+        let Some((rank_expr, _)) = self.sym_as_linear(&self.eval_operand(rank_op, env)) else {
+            return Err(LowerError::memory(
+                site_id,
+                format!("mapa target CTA rank `{rank_op}` is non-affine or opaque"),
+            ));
+        };
+        self.sites.mapa_sites.insert(
+            site_id,
+            (
+                rank_expr.duplicate(),
+                self.path_guards.iter().map(LinearCmp::duplicate).collect(),
+            ),
+        );
+        env.regs.insert(
+            dst.clone(),
+            SymVal::SharedPtr {
+                region_id,
+                byte_offset,
+                swizzle,
+                target_rank: Some(rank_expr),
+            },
+        );
+        Ok(())
     }
 
     fn update_dataflow(&mut self, inst: &PtxInst, env: &mut SymEnv) {
@@ -2011,12 +2106,6 @@ impl<'a> LowerCtx<'a> {
                         scope: sym_scope(&v),
                     },
                 );
-            }
-            "mapa" => {
-                if let Some(src_op) = inst.operands.get(1) {
-                    let v = self.eval_operand(src_op, env);
-                    env.regs.insert(dst, v);
-                }
             }
             "add" => {
                 if !is_integer_ptx_inst(inst) {
@@ -2339,6 +2428,7 @@ impl<'a> LowerCtx<'a> {
                         Some(SymVal::SharedPtr {
                             region_id,
                             byte_offset,
+                            target_rank,
                             ..
                         }),
                         Some(SymVal::XorSwizzleTerm { mask, .. }),
@@ -2348,19 +2438,33 @@ impl<'a> LowerCtx<'a> {
                         Some(SymVal::SharedPtr {
                             region_id,
                             byte_offset,
+                            target_rank,
                             ..
                         }),
                     ) => {
                         if let Some(sw) = verify_xor_swizzle(byte_offset, *mask) {
-                            env.regs.insert(
-                                dst,
-                                SymVal::SharedPtr {
-                                    region_id: *region_id,
-                                    byte_offset: byte_offset.duplicate(),
-                                    swizzle: Some(sw),
-                                },
-                            );
-                            return;
+                            let period: u32 = match sw.kind {
+                                SwizzleKind::Xor32B => 32,
+                                SwizzleKind::Xor64B => 64,
+                                SwizzleKind::Xor128B => 128,
+                                SwizzleKind::Linear | SwizzleKind::Pad16B => 1,
+                            };
+                            let region_align =
+                                self.smem_align_by_id.get(region_id).copied().unwrap_or(1);
+                            if region_align >= period {
+                                env.regs.insert(
+                                    dst,
+                                    SymVal::SharedPtr {
+                                        region_id: *region_id,
+                                        byte_offset: byte_offset.duplicate(),
+                                        swizzle: Some(sw),
+                                        target_rank: target_rank
+                                            .as_ref()
+                                            .map(LinearExpr::duplicate),
+                                    },
+                                );
+                                return;
+                            }
                         }
                         // Unaligned or mismatched XOR swizzle fails closed as Opaque!
                         env.regs.insert(
@@ -2680,6 +2784,7 @@ impl<'a> LowerCtx<'a> {
                     region_id,
                     byte_offset,
                     swizzle,
+                    target_rank,
                 }),
                 Some(ref other),
             )
@@ -2689,6 +2794,7 @@ impl<'a> LowerCtx<'a> {
                     region_id,
                     byte_offset,
                     swizzle,
+                    target_rank,
                 }),
             ) if self.sym_as_linear(other).is_some() => {
                 let Some((off, _)) = self.sym_as_linear(other) else {
@@ -2706,6 +2812,7 @@ impl<'a> LowerCtx<'a> {
                     } else {
                         None
                     },
+                    target_rank,
                 }
             }
             (a, b) => SymVal::Opaque {
@@ -2977,7 +3084,15 @@ impl<'a> LowerCtx<'a> {
         op: Option<&Operand>,
         env: &SymEnv,
         line: u32,
-    ) -> Result<(u32, LinearExpr, Option<super::sym::InferredSwizzle>), LowerError> {
+    ) -> Result<
+        (
+            u32,
+            LinearExpr,
+            Option<super::sym::InferredSwizzle>,
+            Option<LinearExpr>,
+        ),
+        LowerError,
+    > {
         let Some(op) = op else {
             return Err(LowerError::memory(
                 line,
@@ -2989,7 +3104,8 @@ impl<'a> LowerCtx<'a> {
                 region_id,
                 byte_offset,
                 swizzle,
-            } => Ok((region_id, byte_offset, swizzle)),
+                target_rank,
+            } => Ok((region_id, byte_offset, swizzle, target_rank)),
             _ => Err(LowerError::memory(
                 line,
                 format!(
@@ -3690,7 +3806,6 @@ fn is_allowed_pure_alu(op: &str) -> bool {
         "mov"
             | "cvt"
             | "cvta"
-            | "mapa"
             | "add"
             | "sub"
             | "mul"

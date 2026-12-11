@@ -1,0 +1,84 @@
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry cluster_decode_gemv_dsmem(.param .u64 x, .param .u64 w, .param .u64 y, .param .u32 n_out)
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<14>;
+    .reg .b64 %rd<10>;
+    .reg .f32 %f<13>;
+    .shared .align 16 .b64 mbar[1];
+    .shared .align 16 .b32 peer_buf[4];
+    ld.param.u64 %rd0, [x];
+    ld.param.u64 %rd1, [w];
+    ld.param.u64 %rd2, [y];
+    ld.param.u32 %r0, [n_out];
+    mov.u32 %r1, %ctaid.y;
+    setp.lt.u32 %p0, %r1, %r0;
+    mov.u32 %r2, %tid.x;
+    mov.u32 %r3, %cluster_ctarank;
+    setp.eq.u32 %p1, %r2, 0;
+    @!%p1 bra L_ENDIF_0;
+    mbarrier.init.shared::cta.b64 [mbar], 1;
+    fence.mbarrier_init.release.cluster;
+L_ENDIF_0:
+    barrier.cluster.arrive;
+    barrier.cluster.wait;
+    mov.f32 %f0, 0f00000000;
+    mov.f32 %f1, 0f00000000;
+    @!%p0 bra L_ENDIF_1;
+    mad.lo.u32 %r4, %r3, 32, %r2;
+    mul.wide.u32 %rd3, %r4, 4;
+    add.u64 %rd4, %rd0, %rd3;
+    mul.wide.u32 %rd5, %r1, 256;
+    mad.wide.u32 %rd6, %r4, 4, %rd5;
+    add.u64 %rd7, %rd1, %rd6;
+    ld.global.f32 %f2, [%rd4];
+    ld.global.f32 %f3, [%rd7];
+    mov.f32 %f0, %f2;
+    mov.f32 %f1, %f3;
+L_ENDIF_1:
+    mul.f32 %f4, %f0, %f1;
+    shfl.sync.bfly.b32 %f5, %f4, 16, 31, 0xffffffff;
+    add.f32 %f6, %f4, %f5;
+    shfl.sync.bfly.b32 %f5, %f6, 8, 31, 0xffffffff;
+    add.f32 %f7, %f6, %f5;
+    shfl.sync.bfly.b32 %f5, %f7, 4, 31, 0xffffffff;
+    add.f32 %f8, %f7, %f5;
+    shfl.sync.bfly.b32 %f5, %f8, 2, 31, 0xffffffff;
+    add.f32 %f9, %f8, %f5;
+    shfl.sync.bfly.b32 %f5, %f9, 1, 31, 0xffffffff;
+    add.f32 %f10, %f9, %f5;
+    mov.u32 %r5, peer_buf;
+    @!%p1 bra L_ENDIF_2;
+    mbarrier.arrive.expect_tx.shared::cta.b64 _, [mbar], 4;
+    mov.u32 %r6, 1;
+    sub.u32 %r7, %r6, %r3;
+    mul.lo.u32 %r8, %r3, 4;
+    add.u32 %r9, %r5, %r8;
+    mapa.shared::cluster.u32 %r10, %r9, %r7;
+    mov.u32 %r11, mbar;
+    mapa.shared::cluster.u32 %r12, %r11, %r7;
+    st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.f32 [%r10], %f10, [%r12];
+L_ENDIF_2:
+L_MBWAIT_3:
+    mbarrier.try_wait.parity.shared::cta.b64 %p2, [mbar], 0;
+    @!%p2 bra L_MBWAIT_3;
+    bar.sync 0;
+    setp.eq.u32 %p3, %r3, 0;
+    @!%p3 bra L_ENDIF_4;
+    @!%p1 bra L_ENDIF_5;
+    @!%p0 bra L_ENDIF_6;
+    add.u32 %r13, %r5, 4;
+    ld.shared.f32 %f11, [%r13];
+    add.f32 %f12, %f10, %f11;
+    mul.wide.u32 %rd8, %r1, 4;
+    add.u64 %rd9, %rd2, %rd8;
+    st.global.f32 [%rd9], %f12;
+L_ENDIF_6:
+L_ENDIF_5:
+L_ENDIF_4:
+    barrier.cluster.arrive;
+    barrier.cluster.wait;
+    ret;
+}

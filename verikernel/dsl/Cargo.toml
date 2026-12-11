@@ -1,0 +1,13 @@
+[package]
+name = "verikernel-dsl"
+version.workspace = true
+edition.workspace = true
+description = "Zero-dependency pure-std sm_120a canonical PTX authoring eDSL (strictly isolated from verifier and core)."
+
+[lib]
+name = "verikernel_dsl"
+
+[dependencies]
+
+[lints]
+workspace = true

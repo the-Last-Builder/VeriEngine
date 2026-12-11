@@ -7,7 +7,7 @@
 
 use super::{Domain, FailureDiagnostic};
 use crate::ptx::VarTable;
-use crate::ptx::ast::{Operand, PtxInst};
+use crate::ptx::ast::{Operand, PtxInst, ptx_load_store_bytes};
 use crate::ptx::cfg::{build_and_validate_cfg, match_mbarrier_spin_loop};
 use crate::ptx::lower::{LoopHeaderMeta, LoweredKernel};
 use crate::ptx::sym::expr_as_const;
@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use verikernel_core::ir::{CmpOp, LinearExpr};
 
 const MIN_POS_NORMAL_F64: f64 = f32::MIN_POSITIVE as f64;
+const MIN_POS_NORMAL_F16: f64 = 6.103_515_625e-5;
 
 /// Conservative IEEE-754 floating-point abstract domain.
 ///
@@ -28,6 +29,8 @@ const MIN_POS_NORMAL_F64: f64 = f32::MIN_POSITIVE as f64;
 struct FloatBound {
     /// Guaranteed not NaN and `>= 0.0` (may be `+Inf` unless `is_finite`).
     non_neg: bool,
+    /// Guaranteed not NaN (may be finite or `+/-Inf`).
+    not_nan: bool,
     /// Guaranteed finite (neither NaN nor `+/-Inf`).
     is_finite: bool,
     /// Guaranteed lower bound `v >= lb >= f32::MIN_POSITIVE` (never NaN; may be `+Inf` if `!is_finite`).
@@ -36,26 +39,33 @@ struct FloatBound {
     non_zero_finite: bool,
     /// True if initialized to `-Inf` or a finite negative sentinel (`<= -1e10`, e.g. online-softmax `m_init`).
     is_neg_sentinel: bool,
+    /// When set, holds raw bits loaded from a `require_finite` global float buffer of this dtype,
+    /// awaiting a matching `cvt.<dst>.<src>` before being promoted to `finite_any()`.
+    loaded_dtype: Option<SpecDType>,
 }
 
 impl FloatBound {
     fn unknown() -> Self {
         Self {
             non_neg: false,
+            not_nan: false,
             is_finite: false,
             pos_lb: None,
             non_zero_finite: false,
             is_neg_sentinel: false,
+            loaded_dtype: None,
         }
     }
 
     fn finite_any() -> Self {
         Self {
             non_neg: false,
+            not_nan: true,
             is_finite: true,
             pos_lb: None,
             non_zero_finite: false,
             is_neg_sentinel: false,
+            loaded_dtype: None,
         }
     }
 
@@ -66,27 +76,33 @@ impl FloatBound {
         if v == f64::NEG_INFINITY {
             return Self {
                 non_neg: false,
+                not_nan: true,
                 is_finite: false,
                 pos_lb: None,
                 non_zero_finite: false,
                 is_neg_sentinel: true,
+                loaded_dtype: None,
             };
         }
         if v == f64::INFINITY {
             return Self {
                 non_neg: true,
+                not_nan: true,
                 is_finite: false,
                 pos_lb: Some(1.0),
                 non_zero_finite: false,
                 is_neg_sentinel: false,
+                loaded_dtype: None,
             };
         }
         Self {
             non_neg: v >= 0.0,
+            not_nan: true,
             is_finite: true,
             pos_lb: (v >= MIN_POS_NORMAL_F64).then_some(v),
             non_zero_finite: v.abs() >= MIN_POS_NORMAL_F64,
             is_neg_sentinel: v <= -1e10,
+            loaded_dtype: None,
         }
     }
 
@@ -99,12 +115,19 @@ impl FloatBound {
         // Conservative meet for non-zero finite: preserved when both are strictly positive finite
         // or identical negative finite constants.
         let non_zero_finite = (pos_lb.is_some() && is_finite) || (a == b && a.non_zero_finite);
+        let loaded_dtype = if a.loaded_dtype == b.loaded_dtype {
+            a.loaded_dtype
+        } else {
+            None
+        };
         Self {
             non_neg: a.non_neg && b.non_neg,
+            not_nan: a.not_nan && b.not_nan,
             is_finite,
             pos_lb,
             non_zero_finite,
             is_neg_sentinel: a.is_neg_sentinel && b.is_neg_sentinel,
+            loaded_dtype,
         }
     }
 
@@ -248,7 +271,7 @@ pub fn check_numerics(lowered: &LoweredKernel, spec: &OpSpec) -> Vec<FailureDiag
         };
 
         for inst in &cfg.blocks[bb_idx].insts {
-            transfer_inst(inst, &mut st, spec);
+            transfer_inst(inst, &mut st, lowered, spec);
         }
 
         for succ in cfg.blocks[bb_idx].successors() {
@@ -257,7 +280,7 @@ pub fn check_numerics(lowered: &LoweredKernel, spec: &OpSpec) -> Vec<FailureDiag
                 // Only propagate post-body state (evaluated through header insts) into `exit_bb`!
                 if let Some(mut exit_st) = non_empty_post_body.get(&bb_idx).cloned() {
                     for inst in &cfg.blocks[bb_idx].insts {
-                        transfer_inst(inst, &mut exit_st, spec);
+                        transfer_inst(inst, &mut exit_st, lowered, spec);
                     }
                     let changed = match &in_states[succ] {
                         None => {
@@ -455,7 +478,7 @@ pub fn check_numerics(lowered: &LoweredKernel, spec: &OpSpec) -> Vec<FailureDiag
                 }
             }
 
-            transfer_inst(inst, &mut st, spec);
+            transfer_inst(inst, &mut st, lowered, spec);
         }
     }
 
@@ -580,7 +603,50 @@ fn is_float_inst(inst: &PtxInst) -> bool {
     })
 }
 
-fn transfer_inst(inst: &PtxInst, st: &mut BlockState, spec: &OpSpec) {
+fn is_f16_inst(inst: &PtxInst) -> bool {
+    inst.modifiers
+        .iter()
+        .any(|m| matches!(m.as_str(), "f16" | "f16x2"))
+}
+
+fn min_pos_normal_for(inst: &PtxInst) -> f64 {
+    if is_f16_inst(inst) {
+        MIN_POS_NORMAL_F16
+    } else {
+        MIN_POS_NORMAL_F64
+    }
+}
+
+fn global_float_buffer_dtype(
+    inst: &PtxInst,
+    lane_count: u32,
+    lowered: &LoweredKernel,
+    spec: &OpSpec,
+) -> Option<SpecDType> {
+    let site = lowered.sites.global_sites.get(&inst.line)?;
+    let dtype = spec.params.iter().find_map(|p| match p {
+        crate::spec::ParamSpec::Buffer { name, dtype, .. }
+            if name == &site.buf_name
+                && matches!(dtype, SpecDType::F32 | SpecDType::F16 | SpecDType::Bf16) =>
+        {
+            Some(*dtype)
+        }
+        _ => None,
+    })?;
+    let expected_bytes = dtype.elem_bytes().saturating_mul(lane_count.max(1));
+    (ptx_load_store_bytes(inst) == Some(expected_bytes)).then_some(dtype)
+}
+
+fn ptx_float_mod_matches_dtype(inst: &PtxInst, dt: SpecDType) -> bool {
+    match dt {
+        SpecDType::F32 => inst.has_modifier("f32"),
+        SpecDType::F16 => inst.has_modifier("f16"),
+        SpecDType::Bf16 => inst.has_modifier("bf16"),
+        _ => false,
+    }
+}
+
+fn transfer_inst(inst: &PtxInst, st: &mut BlockState, lowered: &LoweredKernel, spec: &OpSpec) {
     let Some(dst_op) = inst.operands.first() else {
         return;
     };
@@ -612,17 +678,27 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, spec: &OpSpec) {
     }
 
     let mut new_tag: Option<SoftmaxTag> = None;
+    let min_norm = min_pos_normal_for(inst);
     let computed = match op {
         "ld" if inst.has_modifier("global") => {
-            if spec.numerics.require_finite && is_float_inst(inst) {
-                FloatBound::finite_any()
-            } else {
-                FloatBound::unknown()
-            }
-        }
-        "ld" if inst.has_modifier("shared") => {
-            if spec.numerics.require_finite && is_float_inst(inst) {
-                FloatBound::finite_any()
+            if spec.numerics.require_finite
+                && let Some(dt) =
+                    global_float_buffer_dtype(inst, dst_regs.len() as u32, lowered, spec)
+            {
+                if is_float_inst(inst) {
+                    if ptx_float_mod_matches_dtype(inst, dt) {
+                        FloatBound::finite_any()
+                    } else {
+                        FloatBound::unknown()
+                    }
+                } else {
+                    // Raw bit load (e.g. `ld.global.b16`) requires a matching `cvt.<dst>.<src>` before
+                    // being promoted to finite float (prevents silent bf16 <-> f16 bit punning).
+                    FloatBound {
+                        loaded_dtype: Some(dt),
+                        ..FloatBound::unknown()
+                    }
+                }
             } else {
                 FloatBound::unknown()
             }
@@ -632,21 +708,60 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, spec: &OpSpec) {
             .get(1)
             .map_or_else(FloatBound::unknown, |o| eval_operand_bound(o, st)),
         "cvt" => {
-            if is_float_inst(inst)
-                && let Some(src) = inst.operands.get(1)
+            let dtypes: Vec<&str> = inst
+                .modifiers
+                .iter()
+                .map(String::as_str)
+                .filter(|m| {
+                    matches!(
+                        *m,
+                        "f16"
+                            | "bf16"
+                            | "f32"
+                            | "f64"
+                            | "u8"
+                            | "u16"
+                            | "u32"
+                            | "u64"
+                            | "s8"
+                            | "s16"
+                            | "s32"
+                            | "s64"
+                            | "e4m3"
+                            | "e2m1"
+                    )
+                })
+                .collect();
+            if let (Some(&dst_ty), Some(&src_ty), Some(src)) =
+                (dtypes.first(), dtypes.get(1), inst.operands.get(1))
             {
                 let b = eval_operand_bound(src, st);
-                // Widening cast preserves `non_neg` and `is_finite`; narrowing may overflow to Inf.
-                let widens = inst
-                    .modifiers
-                    .first()
-                    .is_some_and(|m| m == "f32" || m == "f64");
-                FloatBound {
-                    non_neg: b.non_neg,
-                    is_finite: b.is_finite && widens,
-                    pos_lb: if widens { b.pos_lb } else { None },
-                    non_zero_finite: if widens { b.non_zero_finite } else { false },
-                    is_neg_sentinel: b.is_neg_sentinel && widens,
+                if let Some(dt) = b.loaded_dtype {
+                    let src_matches = matches!(
+                        (dt, src_ty),
+                        (SpecDType::Bf16, "bf16")
+                            | (SpecDType::F16, "f16")
+                            | (SpecDType::F32, "f32")
+                    );
+                    let widens = matches!(dst_ty, "f32" | "f64") || dst_ty == src_ty;
+                    if src_matches && widens {
+                        FloatBound::finite_any()
+                    } else {
+                        FloatBound::unknown()
+                    }
+                } else {
+                    let widens = (dst_ty == "f64"
+                        && matches!(src_ty, "f16" | "bf16" | "f32" | "f64"))
+                        || (dst_ty == "f32" && matches!(src_ty, "f16" | "bf16" | "f32"));
+                    FloatBound {
+                        non_neg: b.non_neg,
+                        not_nan: b.not_nan,
+                        is_finite: b.is_finite && widens,
+                        pos_lb: if widens { b.pos_lb } else { None },
+                        non_zero_finite: if widens { b.non_zero_finite } else { false },
+                        is_neg_sentinel: b.is_neg_sentinel && widens,
+                        loaded_dtype: None,
+                    }
                 }
             } else {
                 FloatBound::unknown()
@@ -658,36 +773,59 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, spec: &OpSpec) {
                 .get(1)
                 .map_or_else(FloatBound::unknown, |o| eval_operand_bound(o, st));
             FloatBound {
-                non_neg: b.is_finite || b.non_neg,
+                non_neg: b.not_nan || b.is_finite || b.non_neg,
+                not_nan: b.not_nan || b.is_finite || b.non_neg,
                 is_finite: b.is_finite,
-                pos_lb: b.pos_lb,
-                non_zero_finite: b.non_zero_finite,
+                pos_lb: b.pos_lb.filter(|&v| v >= min_norm),
+                non_zero_finite: b.non_zero_finite && !is_f16_inst(inst),
                 is_neg_sentinel: false,
+                loaded_dtype: None,
             }
         }
         "max" if is_float_inst(inst) => {
             if let (Some(a), Some(b)) = (inst.operands.get(1), inst.operands.get(2)) {
                 let ba = eval_operand_bound(a, st);
                 let bb = eval_operand_bound(b, st);
-                if let (Operand::Reg(ra), Operand::Reg(rb)) = (a, b) {
+                let nan_prop = inst.modifiers.iter().any(|m| m == "NaN");
+                if (!nan_prop || (ba.not_nan && bb.not_nan))
+                    && let (Operand::Reg(ra), Operand::Reg(rb)) = (a, b)
+                {
                     new_tag = Some(SoftmaxTag::MaxOf {
                         m_old: ra.clone(),
                         score: rb.clone(),
                     });
                 }
-                FloatBound {
-                    non_neg: ba.non_neg || bb.non_neg,
-                    is_finite: ba.is_finite && bb.is_finite,
-                    pos_lb: match (ba.pos_lb, bb.pos_lb) {
+                let not_nan = if nan_prop {
+                    ba.not_nan && bb.not_nan
+                } else {
+                    ba.not_nan || bb.not_nan
+                };
+                let non_neg = if nan_prop {
+                    (ba.non_neg || bb.non_neg) && not_nan
+                } else {
+                    ba.non_neg || bb.non_neg
+                };
+                let pos_lb = if nan_prop && !not_nan {
+                    None
+                } else {
+                    match (ba.pos_lb, bb.pos_lb) {
                         (Some(x), Some(y)) => Some(x.max(y)),
                         (Some(x), None) if bb.is_finite || bb.non_neg => Some(x),
                         (None, Some(y)) if ba.is_finite || ba.non_neg => Some(y),
                         _ => None,
-                    },
+                    }
+                    .filter(|&v| v >= min_norm)
+                };
+                FloatBound {
+                    non_neg,
+                    not_nan,
+                    is_finite: ba.is_finite && bb.is_finite,
+                    pos_lb,
                     non_zero_finite: false,
                     // Preserves `is_neg_sentinel` provenance across running `max(m_old, s)` so
                     // online-softmax denominator proof verifies `-Inf` / negative sentinel init!
-                    is_neg_sentinel: ba.is_neg_sentinel || bb.is_neg_sentinel,
+                    is_neg_sentinel: not_nan && (ba.is_neg_sentinel || bb.is_neg_sentinel),
+                    loaded_dtype: None,
                 }
             } else {
                 FloatBound::unknown()
@@ -726,12 +864,15 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, spec: &OpSpec) {
             }
             // Unbounded `ex2(x)` can underflow to `0.0` (e.g. `ex2(-1000.0) == 0.0`) or overflow to `+Inf`,
             // so it is `non_neg = true, pos_lb = None` (NEVER blindly `Pos`!).
+            let nn = src_b.not_nan || src_b.is_finite || src_b.non_neg || new_tag.is_some();
             FloatBound {
-                non_neg: src_b.is_finite || src_b.non_neg || new_tag.is_some(),
+                non_neg: nn,
+                not_nan: nn,
                 is_finite: false,
                 pos_lb: None,
                 non_zero_finite: false,
                 is_neg_sentinel: false,
+                loaded_dtype: None,
             }
         }
         "rsqrt" => {
@@ -742,11 +883,13 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, spec: &OpSpec) {
             if b.pos_lb.is_some() {
                 FloatBound {
                     non_neg: true,
+                    not_nan: true,
                     is_finite: true,
                     // `rsqrt(+Inf) == 0.0`, so output is strictly positive ONLY if input is also finite!
                     pos_lb: None,
                     non_zero_finite: false,
                     is_neg_sentinel: false,
+                    loaded_dtype: None,
                 }
             } else {
                 FloatBound::unknown()
@@ -760,11 +903,13 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, spec: &OpSpec) {
             if b.pos_lb.is_some() {
                 FloatBound {
                     non_neg: true,
+                    not_nan: true,
                     is_finite: true,
                     // `rcp(+Inf) == 0.0`, so `pos_lb` is NOT preserved unless input was also bounded above!
                     pos_lb: None,
                     non_zero_finite: false,
                     is_neg_sentinel: false,
+                    loaded_dtype: None,
                 }
             } else {
                 FloatBound::unknown()
@@ -777,10 +922,12 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, spec: &OpSpec) {
                 .map_or_else(FloatBound::unknown, |o| eval_operand_bound(o, st));
             FloatBound {
                 non_neg: b.non_neg,
+                not_nan: b.non_neg,
                 is_finite: b.is_finite && b.non_neg,
-                pos_lb: b.pos_lb.map(f64::sqrt).filter(|&v| v >= MIN_POS_NORMAL_F64),
+                pos_lb: b.pos_lb.map(f64::sqrt).filter(|&v| v >= min_norm),
                 non_zero_finite: false,
                 is_neg_sentinel: false,
+                loaded_dtype: None,
             }
         }
         "mul" if is_float_inst(inst) => {
@@ -820,7 +967,7 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, spec: &OpSpec) {
                             .or_else(|| check_scaled(ra, rb))
                             .or_else(|| check_scaled(rb, ra));
                     }
-                    eval_mul_bound(a, b, st)
+                    eval_mul_bound(a, b, st, min_norm)
                 }
                 _ => FloatBound::unknown(),
             }
@@ -830,7 +977,11 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, spec: &OpSpec) {
                 if let Some(sb) = try_online_softmax_denom_add(a, b, st) {
                     sb
                 } else {
-                    eval_add_bound(eval_operand_bound(a, st), eval_operand_bound(b, st))
+                    eval_add_bound(
+                        eval_operand_bound(a, st),
+                        eval_operand_bound(b, st),
+                        min_norm,
+                    )
                 }
             }
             _ => FloatBound::unknown(),
@@ -845,8 +996,8 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, spec: &OpSpec) {
                     if let Some(sb) = try_online_softmax_denom_fma(a, b, c, st) {
                         sb
                     } else {
-                        let prod = eval_mul_bound(a, b, st);
-                        eval_add_bound(prod, eval_operand_bound(c, st))
+                        let prod = eval_mul_bound(a, b, st, min_norm);
+                        eval_add_bound(prod, eval_operand_bound(c, st), min_norm)
                     }
                 }
                 _ => FloatBound::unknown(),
@@ -892,58 +1043,72 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, spec: &OpSpec) {
     }
 }
 
-fn eval_mul_bound(a: &Operand, b: &Operand, st: &BlockState) -> FloatBound {
+fn eval_mul_bound(a: &Operand, b: &Operand, st: &BlockState, min_norm: f64) -> FloatBound {
     if a == b {
         let ba = eval_operand_bound(a, st);
-        if ba.is_finite {
-            // `x * x` for finite `x` is guaranteed `>= 0.0` (never `NaN`), but may overflow to `+Inf`!
-            let sq_lb = ba
-                .pos_lb
-                .map(|lb| lb * lb)
-                .filter(|&v| v >= MIN_POS_NORMAL_F64);
+        if ba.is_finite || ba.not_nan {
+            // `x * x` for any non-NaN `x` (finite or `+/-Inf`) is guaranteed `>= 0.0` and never `NaN`!
+            let sq_lb = ba.pos_lb.map(|lb| lb * lb).filter(|&v| v >= min_norm);
             return FloatBound {
                 non_neg: true,
+                not_nan: true,
                 is_finite: false,
                 pos_lb: sq_lb,
                 non_zero_finite: false,
                 is_neg_sentinel: false,
+                loaded_dtype: None,
             };
         }
         return FloatBound::unknown();
     }
     let ba = eval_operand_bound(a, st);
     let bb = eval_operand_bound(b, st);
-    // Avoid `0.0 * +Inf = NaN`: require each factor to be either finite OR strictly positive.
+    // Avoid `0.0 * +Inf = NaN`: neither factor can be `0` while the other can be `+Inf`.
     let no_zero_inf_nan =
-        (ba.is_finite || ba.pos_lb.is_some()) && (bb.is_finite || bb.pos_lb.is_some());
+        (ba.pos_lb.is_some() || bb.is_finite) && (bb.pos_lb.is_some() || ba.is_finite);
     if ba.non_neg && bb.non_neg && no_zero_inf_nan {
         let lb = match (ba.pos_lb, bb.pos_lb) {
-            (Some(x), Some(y)) if x * y >= MIN_POS_NORMAL_F64 => Some(x * y),
+            (Some(x), Some(y)) if x * y >= min_norm => Some(x * y),
             _ => None,
         };
         FloatBound {
             non_neg: true,
+            not_nan: true,
             is_finite: false,
             pos_lb: lb,
             non_zero_finite: false,
             is_neg_sentinel: false,
+            loaded_dtype: None,
         }
     } else {
         FloatBound::unknown()
     }
 }
 
-fn eval_add_bound(a: FloatBound, b: FloatBound) -> FloatBound {
+fn eval_add_bound(a: FloatBound, b: FloatBound, min_norm: f64) -> FloatBound {
     if a.non_neg && b.non_neg {
         // Non-negative `+` non-negative can never produce `NaN` (`+Inf + +Inf = +Inf`), and
         // `pos_lb` is lower-bounded by `lb_a + lb_b`!
         let lb_sum = a.pos_lb.unwrap_or(0.0) + b.pos_lb.unwrap_or(0.0);
         FloatBound {
             non_neg: true,
+            not_nan: true,
             is_finite: false,
-            pos_lb: (lb_sum >= MIN_POS_NORMAL_F64).then_some(lb_sum),
+            pos_lb: (lb_sum >= min_norm).then_some(lb_sum),
             non_zero_finite: false,
             is_neg_sentinel: false,
+            loaded_dtype: None,
+        }
+    } else if a.is_finite && b.is_finite {
+        // `finite + finite` can overflow to `+/-Inf` but NEVER produces `NaN`!
+        FloatBound {
+            non_neg: false,
+            not_nan: true,
+            is_finite: false,
+            pos_lb: None,
+            non_zero_finite: false,
+            is_neg_sentinel: false,
+            loaded_dtype: None,
         }
     } else {
         FloatBound::unknown()
@@ -980,10 +1145,12 @@ fn try_online_softmax_denom_fma(
             if lb.pos_lb.is_some() || (lb.non_neg && m_neg) {
                 return Some(FloatBound {
                     non_neg: true,
+                    not_nan: true,
                     is_finite: false,
                     pos_lb: Some(1.0),
                     non_zero_finite: false,
                     is_neg_sentinel: false,
+                    loaded_dtype: None,
                 });
             }
         }
@@ -1008,10 +1175,12 @@ fn try_online_softmax_denom_add(a: &Operand, b: &Operand, st: &BlockState) -> Op
         {
             return Some(FloatBound {
                 non_neg: true,
+                not_nan: true,
                 is_finite: false,
                 pos_lb: Some(1.0),
                 non_zero_finite: false,
                 is_neg_sentinel: false,
+                loaded_dtype: None,
             });
         }
         None

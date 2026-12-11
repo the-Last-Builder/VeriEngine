@@ -1,0 +1,653 @@
+//! Typed-register canonical `.version 8.7` `.target sm_120a` PTX builder with structured
+//! control flow and compile-time power-of-2 shared-memory alignment.
+
+use std::fmt::{self, Write as _};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamType {
+    U64,
+    U32,
+}
+
+impl ParamType {
+    fn ptx_str(self) -> &'static str {
+        match self {
+            Self::U64 => ".u64",
+            Self::U32 => ".u32",
+        }
+    }
+}
+
+/// Compile-time power-of-2 shared-memory alignment in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SmemAlign {
+    B4 = 4,
+    B8 = 8,
+    B16 = 16,
+    B32 = 32,
+    B64 = 64,
+    B128 = 128,
+}
+
+impl SmemAlign {
+    pub const fn bytes(self) -> u32 {
+        self as u32
+    }
+}
+
+macro_rules! define_reg {
+    ($name:ident, $prefix:literal) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        pub struct $name(u32);
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}{}", $prefix, self.0)
+            }
+        }
+    };
+}
+
+define_reg!(Pred, "%p");
+define_reg!(Reg16, "%h");
+define_reg!(Reg32, "%r");
+define_reg!(Reg64, "%rd");
+define_reg!(RegF32, "%f");
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmemRegion {
+    pub name: String,
+    pub align: SmemAlign,
+    pub elem_type: String,
+    pub count: u32,
+    pub size_bytes: u32,
+}
+
+/// Deterministic structured builder for canonical `.version 8.7` `.target sm_120a` PTX kernels.
+#[derive(Clone, Debug)]
+pub struct KernelBuilder {
+    entry_name: String,
+    params: Vec<(ParamType, String)>,
+    shared: Vec<SmemRegion>,
+    static_smem_bytes: u32,
+    body: Vec<String>,
+    next_p: u32,
+    next_h: u32,
+    next_r: u32,
+    next_rd: u32,
+    next_f: u32,
+    next_label: u32,
+    done_label: String,
+    has_done_label: bool,
+}
+
+impl KernelBuilder {
+    pub fn new(entry_name: impl Into<String>) -> Self {
+        Self {
+            entry_name: entry_name.into(),
+            params: Vec::new(),
+            shared: Vec::new(),
+            static_smem_bytes: 0,
+            body: Vec::new(),
+            next_p: 0,
+            next_h: 0,
+            next_r: 0,
+            next_rd: 0,
+            next_f: 0,
+            next_label: 0,
+            done_label: "L_DONE".to_string(),
+            has_done_label: false,
+        }
+    }
+
+    pub fn param_ptr(&mut self, name: impl Into<String>) -> Reg64 {
+        let name = name.into();
+        self.params.push((ParamType::U64, name.clone()));
+        let r = self.alloc_rd();
+        self.emit_raw(format!("ld.param.u64 {r}, [{name}];"));
+        r
+    }
+
+    pub fn param_u32(&mut self, name: impl Into<String>) -> Reg32 {
+        let name = name.into();
+        self.params.push((ParamType::U32, name.clone()));
+        let r = self.alloc_r();
+        self.emit_raw(format!("ld.param.u32 {r}, [{name}];"));
+        r
+    }
+
+    pub fn declare_shared(
+        &mut self,
+        name: impl Into<String>,
+        align: SmemAlign,
+        elem_type: impl Into<String>,
+        elem_bytes: u32,
+        count: u32,
+    ) -> SmemRegion {
+        let a = align.bytes();
+        let size_bytes = count.saturating_mul(elem_bytes);
+        let aligned = (self.static_smem_bytes.saturating_add(a - 1)) & !(a - 1);
+        self.static_smem_bytes = aligned.saturating_add(size_bytes);
+        let reg = SmemRegion {
+            name: name.into(),
+            align,
+            elem_type: elem_type.into(),
+            count,
+            size_bytes,
+        };
+        self.shared.push(reg.clone());
+        reg
+    }
+
+    pub fn static_smem_bytes(&self) -> u32 {
+        self.static_smem_bytes
+    }
+
+    pub(crate) fn alloc_p(&mut self) -> Pred {
+        let id = self.next_p;
+        self.next_p += 1;
+        Pred(id)
+    }
+
+    pub(crate) fn alloc_h(&mut self) -> Reg16 {
+        let id = self.next_h;
+        self.next_h += 1;
+        Reg16(id)
+    }
+
+    pub(crate) fn alloc_r(&mut self) -> Reg32 {
+        let id = self.next_r;
+        self.next_r += 1;
+        Reg32(id)
+    }
+
+    pub(crate) fn alloc_rd(&mut self) -> Reg64 {
+        let id = self.next_rd;
+        self.next_rd += 1;
+        Reg64(id)
+    }
+
+    pub(crate) fn alloc_f(&mut self) -> RegF32 {
+        let id = self.next_f;
+        self.next_f += 1;
+        RegF32(id)
+    }
+
+    pub(crate) fn fresh_label(&mut self, prefix: &str) -> String {
+        let id = self.next_label;
+        self.next_label += 1;
+        format!("L_{prefix}_{id}")
+    }
+
+    pub(crate) fn emit_raw(&mut self, line: impl Into<String>) {
+        self.body.push(format!("    {}", line.into()));
+    }
+
+    pub(crate) fn emit_label(&mut self, label: &str) {
+        self.body.push(format!("{label}:"));
+    }
+
+    // --- Hardware coordinate readers ---
+
+    pub fn tid_x(&mut self) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("mov.u32 {r}, %tid.x;"));
+        r
+    }
+
+    pub fn laneid(&mut self) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("mov.u32 {r}, %laneid;"));
+        r
+    }
+
+    pub fn ctaid_x(&mut self) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("mov.u32 {r}, %ctaid.x;"));
+        r
+    }
+
+    pub fn ctaid_y(&mut self) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("mov.u32 {r}, %ctaid.y;"));
+        r
+    }
+
+    pub fn cluster_ctarank(&mut self) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("mov.u32 {r}, %cluster_ctarank;"));
+        r
+    }
+
+    // --- Integer & 64-bit address arithmetic ---
+
+    pub fn const_u32(&mut self, v: u32) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("mov.u32 {r}, {v};"));
+        r
+    }
+
+    pub fn smem_base(&mut self, region: &SmemRegion) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("mov.u32 {r}, {};", region.name));
+        r
+    }
+
+    pub fn add_u32(&mut self, a: Reg32, b: Reg32) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("add.u32 {r}, {a}, {b};"));
+        r
+    }
+
+    pub fn add_u32_imm(&mut self, a: Reg32, c: u32) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("add.u32 {r}, {a}, {c};"));
+        r
+    }
+
+    pub fn sub_u32(&mut self, a: Reg32, b: Reg32) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("sub.u32 {r}, {a}, {b};"));
+        r
+    }
+
+    pub fn sub_s32_imm(&mut self, a: Reg32, c: i32) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("sub.s32 {r}, {a}, {c};"));
+        r
+    }
+
+    pub fn max_s32_zero(&mut self, a: Reg32) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("max.s32 {r}, {a}, 0;"));
+        r
+    }
+
+    pub fn mul_lo_u32_imm(&mut self, a: Reg32, c: u32) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("mul.lo.u32 {r}, {a}, {c};"));
+        r
+    }
+
+    pub fn mad_lo_u32_imm(&mut self, a: Reg32, c: u32, b: Reg32) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("mad.lo.u32 {r}, {a}, {c}, {b};"));
+        r
+    }
+
+    pub fn shr_u32_imm(&mut self, a: Reg32, bits: u32) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("shr.u32 {r}, {a}, {bits};"));
+        r
+    }
+
+    pub fn shl_b32_imm(&mut self, a: Reg32, bits: u32) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("shl.b32 {r}, {a}, {bits};"));
+        r
+    }
+
+    pub fn and_b32_imm(&mut self, a: Reg32, mask: u32) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("and.b32 {r}, {a}, {mask};"));
+        r
+    }
+
+    pub fn xor_b32(&mut self, a: Reg32, b: Reg32) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("xor.b32 {r}, {a}, {b};"));
+        r
+    }
+
+    pub fn mul_wide_u32_imm(&mut self, a: Reg32, c: u32) -> Reg64 {
+        let rd = self.alloc_rd();
+        if c == 1 {
+            self.emit_raw(format!("cvt.u64.u32 {rd}, {a};"));
+        } else {
+            self.emit_raw(format!("mul.wide.u32 {rd}, {a}, {c};"));
+        }
+        rd
+    }
+
+    pub fn mul_wide_s32_imm(&mut self, a: Reg32, c: i32) -> Reg64 {
+        let rd = self.alloc_rd();
+        self.emit_raw(format!("mul.wide.s32 {rd}, {a}, {c};"));
+        rd
+    }
+
+    pub fn mad_wide_u32_imm(&mut self, a: Reg32, c: u32, acc: Reg64) -> Reg64 {
+        let rd = self.alloc_rd();
+        self.emit_raw(format!("mad.wide.u32 {rd}, {a}, {c}, {acc};"));
+        rd
+    }
+
+    pub fn add_u64(&mut self, a: Reg64, b: Reg64) -> Reg64 {
+        let rd = self.alloc_rd();
+        self.emit_raw(format!("add.u64 {rd}, {a}, {b};"));
+        rd
+    }
+
+    pub fn add_u64_imm(&mut self, a: Reg64, c: u64) -> Reg64 {
+        let rd = self.alloc_rd();
+        self.emit_raw(format!("add.u64 {rd}, {a}, {c};"));
+        rd
+    }
+
+    /// Computes reusable 64-bit byte offset `row * row_bytes + col * elem_bytes`.
+    pub fn byte_offset_2d(
+        &mut self,
+        row: Reg32,
+        row_bytes: u32,
+        col: Reg32,
+        elem_bytes: u32,
+    ) -> Reg64 {
+        let r_off = self.mul_wide_u32_imm(row, row_bytes);
+        self.mad_wide_u32_imm(col, elem_bytes, r_off)
+    }
+
+    /// Computes overflow-free 64-bit byte address `base + row * row_bytes + col * elem_bytes`.
+    pub fn global_addr_2d(
+        &mut self,
+        base: Reg64,
+        row: Reg32,
+        row_bytes: u32,
+        col: Reg32,
+        elem_bytes: u32,
+    ) -> Reg64 {
+        let off = self.byte_offset_2d(row, row_bytes, col, elem_bytes);
+        self.add_u64(base, off)
+    }
+
+    /// Computes overflow-free 64-bit byte address `base + idx * elem_bytes`.
+    pub fn global_addr_1d(&mut self, base: Reg64, idx: Reg32, elem_bytes: u32) -> Reg64 {
+        let off = self.mul_wide_u32_imm(idx, elem_bytes);
+        self.add_u64(base, off)
+    }
+
+    // --- Global & shared memory loads / stores ---
+
+    pub fn ld_global_f32(&mut self, addr: Reg64) -> RegF32 {
+        let f = self.alloc_f();
+        self.emit_raw(format!("ld.global.f32 {f}, [{addr}];"));
+        f
+    }
+
+    pub fn ld_global_bf16_as_f32(&mut self, addr: Reg64) -> RegF32 {
+        let h = self.alloc_h();
+        let f = self.alloc_f();
+        self.emit_raw(format!("ld.global.b16 {h}, [{addr}];"));
+        self.emit_raw(format!("cvt.f32.bf16 {f}, {h};"));
+        f
+    }
+
+    pub fn ld_global_u32(&mut self, addr: Reg64) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("ld.global.u32 {r}, [{addr}];"));
+        r
+    }
+
+    pub fn ld_global_u8_u32(&mut self, addr: Reg64) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("ld.global.u8 {r}, [{addr}];"));
+        r
+    }
+
+    pub fn ld_shared_f32(&mut self, addr: Reg32) -> RegF32 {
+        let f = self.alloc_f();
+        self.emit_raw(format!("ld.shared.f32 {f}, [{addr}];"));
+        f
+    }
+
+    pub fn st_global_f32(&mut self, addr: Reg64, val: RegF32) {
+        self.emit_raw(format!("st.global.f32 [{addr}], {val};"));
+    }
+
+    pub fn st_global_f32_as_bf16(&mut self, addr: Reg64, val: RegF32) {
+        let h = self.alloc_h();
+        self.emit_raw(format!("cvt.rn.bf16.f32 {h}, {val};"));
+        self.emit_raw(format!("st.global.b16 [{addr}], {h};"));
+    }
+
+    // --- Floating-point math ---
+
+    pub fn const_f32(&mut self, val: f32) -> RegF32 {
+        let f = self.alloc_f();
+        let bits = val.to_bits();
+        self.emit_raw(format!("mov.f32 {f}, 0f{bits:08x};"));
+        f
+    }
+
+    pub fn assign_f32(&mut self, dst: RegF32, src: RegF32) {
+        self.emit_raw(format!("mov.f32 {dst}, {src};"));
+    }
+
+    pub fn add_f32(&mut self, a: RegF32, b: RegF32) -> RegF32 {
+        let f = self.alloc_f();
+        self.emit_raw(format!("add.f32 {f}, {a}, {b};"));
+        f
+    }
+
+    pub fn add_f32_imm(&mut self, a: RegF32, c: f32) -> RegF32 {
+        let f = self.alloc_f();
+        let bits = c.to_bits();
+        self.emit_raw(format!("add.f32 {f}, {a}, 0f{bits:08x};"));
+        f
+    }
+
+    pub fn sub_f32(&mut self, a: RegF32, b: RegF32) -> RegF32 {
+        let f = self.alloc_f();
+        self.emit_raw(format!("sub.f32 {f}, {a}, {b};"));
+        f
+    }
+
+    pub fn mul_f32(&mut self, a: RegF32, b: RegF32) -> RegF32 {
+        let f = self.alloc_f();
+        self.emit_raw(format!("mul.f32 {f}, {a}, {b};"));
+        f
+    }
+
+    pub fn mul_f32_imm(&mut self, a: RegF32, c: f32) -> RegF32 {
+        let f = self.alloc_f();
+        let bits = c.to_bits();
+        self.emit_raw(format!("mul.f32 {f}, {a}, 0f{bits:08x};"));
+        f
+    }
+
+    pub fn fma_f32(&mut self, a: RegF32, b: RegF32, c: RegF32) -> RegF32 {
+        let f = self.alloc_f();
+        self.emit_raw(format!("fma.rn.f32 {f}, {a}, {b}, {c};"));
+        f
+    }
+
+    pub fn fma_f32_into(&mut self, dst: RegF32, a: RegF32, b: RegF32, c: RegF32) {
+        self.emit_raw(format!("fma.rn.f32 {dst}, {a}, {b}, {c};"));
+    }
+
+    pub fn max_f32(&mut self, a: RegF32, b: RegF32) -> RegF32 {
+        let f = self.alloc_f();
+        self.emit_raw(format!("max.f32 {f}, {a}, {b};"));
+        f
+    }
+
+    pub fn div_rn_f32(&mut self, a: RegF32, b: RegF32) -> RegF32 {
+        let f = self.alloc_f();
+        self.emit_raw(format!("div.rn.f32 {f}, {a}, {b};"));
+        f
+    }
+
+    pub fn rsqrt_approx_f32(&mut self, a: RegF32) -> RegF32 {
+        let f = self.alloc_f();
+        self.emit_raw(format!("rsqrt.approx.f32 {f}, {a};"));
+        f
+    }
+
+    pub fn ex2_approx_f32(&mut self, a: RegF32) -> RegF32 {
+        let f = self.alloc_f();
+        self.emit_raw(format!("ex2.approx.f32 {f}, {a};"));
+        f
+    }
+
+    // --- Warp collectives, pipeline & PDL synchronization ---
+
+    /// Full-warp (`0xffffffff`) 5-step butterfly sum reduction across all 32 lanes.
+    pub fn warp_reduce_sum_f32(&mut self, mut val: RegF32) -> RegF32 {
+        let peer = self.alloc_f();
+        for offset in [16u32, 8, 4, 2, 1] {
+            self.emit_raw(format!(
+                "shfl.sync.bfly.b32 {peer}, {val}, {offset}, 31, 0xffffffff;"
+            ));
+            val = self.add_f32(val, peer);
+        }
+        val
+    }
+
+    pub fn cp_async_commit_group(&mut self) {
+        self.emit_raw("cp.async.commit_group;");
+    }
+
+    pub fn cp_async_wait_group(&mut self, pending: u32) {
+        self.emit_raw(format!("cp.async.wait_group {pending};"));
+    }
+
+    pub fn pdl_wait(&mut self) {
+        self.emit_raw("griddepcontrol.wait;");
+    }
+
+    pub fn pdl_launch_dependents(&mut self) {
+        self.emit_raw("griddepcontrol.launch_dependents;");
+    }
+
+    pub fn bar_sync(&mut self) {
+        self.emit_raw("bar.sync 0;");
+    }
+
+    pub fn cluster_sync(&mut self) {
+        self.emit_raw("barrier.cluster.arrive;");
+        self.emit_raw("barrier.cluster.wait;");
+    }
+
+    // --- Predicates & structured control flow ---
+
+    pub fn setp_ge_u32(&mut self, a: Reg32, b: Reg32) -> Pred {
+        let p = self.alloc_p();
+        self.emit_raw(format!("setp.ge.u32 {p}, {a}, {b};"));
+        p
+    }
+
+    pub fn setp_lt_u32(&mut self, a: Reg32, b: Reg32) -> Pred {
+        let p = self.alloc_p();
+        self.emit_raw(format!("setp.lt.u32 {p}, {a}, {b};"));
+        p
+    }
+
+    pub fn setp_lt_u32_imm(&mut self, a: Reg32, c: u32) -> Pred {
+        let p = self.alloc_p();
+        self.emit_raw(format!("setp.lt.u32 {p}, {a}, {c};"));
+        p
+    }
+
+    pub fn setp_eq_u32_imm(&mut self, a: Reg32, c: u32) -> Pred {
+        let p = self.alloc_p();
+        self.emit_raw(format!("setp.eq.u32 {p}, {a}, {c};"));
+        p
+    }
+
+    pub fn setp_ne_u32_imm(&mut self, a: Reg32, c: u32) -> Pred {
+        let p = self.alloc_p();
+        self.emit_raw(format!("setp.ne.u32 {p}, {a}, {c};"));
+        p
+    }
+
+    pub fn return_if(&mut self, cond: Pred) {
+        self.has_done_label = true;
+        let done = self.done_label.clone();
+        self.emit_raw(format!("@{cond} bra {done};"));
+    }
+
+    pub fn if_then(&mut self, cond: Pred, body: impl FnOnce(&mut Self)) {
+        let end_lbl = self.fresh_label("ENDIF");
+        self.emit_raw(format!("@!{cond} bra {end_lbl};"));
+        body(self);
+        self.emit_label(&end_lbl);
+    }
+
+    pub fn if_else(
+        &mut self,
+        cond: Pred,
+        then_body: impl FnOnce(&mut Self),
+        else_body: impl FnOnce(&mut Self),
+    ) {
+        let else_lbl = self.fresh_label("ELSE");
+        let end_lbl = self.fresh_label("ENDIF");
+        self.emit_raw(format!("@!{cond} bra {else_lbl};"));
+        then_body(self);
+        self.emit_raw(format!("bra {end_lbl};"));
+        self.emit_label(&else_lbl);
+        else_body(self);
+        self.emit_label(&end_lbl);
+    }
+
+    /// Emits a canonical `while (iv <= bound)` signed loop with `iv += 1` back-edge.
+    pub fn while_le_s32(&mut self, iv: Reg32, bound: Reg32, body: impl FnOnce(&mut Self, Reg32)) {
+        let hdr = self.fresh_label("LOOP");
+        let exit = self.fresh_label("EXIT");
+        let p_exit = self.alloc_p();
+        self.emit_label(&hdr);
+        self.emit_raw(format!("setp.gt.s32 {p_exit}, {iv}, {bound};"));
+        self.emit_raw(format!("@{p_exit} bra {exit};"));
+        body(self, iv);
+        self.emit_raw(format!("add.s32 {iv}, {iv}, 1;"));
+        self.emit_raw(format!("bra {hdr};"));
+        self.emit_label(&exit);
+    }
+
+    /// Finishes construction and emits deterministic canonical `.version 8.7` `.target sm_120a` PTX.
+    pub fn finish(self) -> (String, u32) {
+        let static_smem = self.static_smem_bytes;
+        let mut out = String::new();
+        out.push_str(".version 8.7\n.target sm_120a\n.address_size 64\n");
+        let _ = write!(out, ".visible .entry {}(", self.entry_name);
+        for (idx, (ty, name)) in self.params.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, ".param {} {}", ty.ptx_str(), name);
+        }
+        out.push_str(")\n{\n");
+
+        if self.next_p > 0 {
+            let _ = writeln!(out, "    .reg .pred %p<{}>;", self.next_p);
+        }
+        if self.next_h > 0 {
+            let _ = writeln!(out, "    .reg .b16 %h<{}>;", self.next_h);
+        }
+        if self.next_r > 0 {
+            let _ = writeln!(out, "    .reg .b32 %r<{}>;", self.next_r);
+        }
+        if self.next_rd > 0 {
+            let _ = writeln!(out, "    .reg .b64 %rd<{}>;", self.next_rd);
+        }
+        if self.next_f > 0 {
+            let _ = writeln!(out, "    .reg .f32 %f<{}>;", self.next_f);
+        }
+        for sm in &self.shared {
+            let _ = writeln!(
+                out,
+                "    .shared .align {} .{} {}[{}];",
+                sm.align.bytes(),
+                sm.elem_type,
+                sm.name,
+                sm.count
+            );
+        }
+        for line in &self.body {
+            out.push_str(line);
+            out.push('\n');
+        }
+        if self.has_done_label {
+            let _ = writeln!(out, "{}:", self.done_label);
+        }
+        out.push_str("    ret;\n}\n");
+        (out, static_smem)
+    }
+}

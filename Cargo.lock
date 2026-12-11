@@ -3065,6 +3065,7 @@ dependencies = [
  "serde_json",
  "toml",
  "verikernel-core",
+ "verikernel-dsl",
 ]
 
 [[package]]
@@ -3073,6 +3074,10 @@ version = "0.1.0"
 dependencies = [
  "vstd",
 ]
+
+[[package]]
+name = "verikernel-dsl"
+version = "0.1.0"
 
 [[package]]
 name = "version_check"

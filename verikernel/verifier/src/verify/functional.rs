@@ -28,7 +28,7 @@ use crate::spec::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fmt::Write as _;
-use verikernel_core::ir::{CmpOp, LinearExpr};
+use verikernel_core::ir::{CmpOp, LinearExpr, SwizzleKind};
 
 const LOG2_E: f32 = std::f32::consts::LOG2_E;
 
@@ -102,6 +102,88 @@ impl LinKey {
         }
     }
 
+    fn const_val(c: i64) -> Self {
+        Self {
+            terms: Vec::new(),
+            constant: c,
+        }
+    }
+
+    fn var(var_id: u32) -> Self {
+        Self {
+            terms: vec![(var_id, 1)],
+            constant: 0,
+        }
+    }
+
+    fn scale(&self, factor: i64) -> Self {
+        if factor == 0 {
+            return Self::const_val(0);
+        }
+        Self {
+            terms: self
+                .terms
+                .iter()
+                .map(|&(v, c)| (v, c.saturating_mul(factor)))
+                .collect(),
+            constant: self.constant.saturating_mul(factor),
+        }
+    }
+
+    fn add(&self, other: &Self) -> Self {
+        let mut by_var: BTreeMap<u32, i64> = BTreeMap::new();
+        for &(v, c) in &self.terms {
+            *by_var.entry(v).or_insert(0) += c;
+        }
+        for &(v, c) in &other.terms {
+            *by_var.entry(v).or_insert(0) += c;
+        }
+        Self {
+            terms: by_var.into_iter().filter(|&(_, c)| c != 0).collect(),
+            constant: self.constant.saturating_add(other.constant),
+        }
+    }
+
+    /// Expands `VarTable` `linear_def` relations (e.g. `tid.x -> 32*warpid + laneid`,
+    /// `laneid -> 4*lane_group + 2*lane_bit1 + lane_bit0`) and collapses zero-range variables
+    /// (`min_val == 0 && max_val == 0`) to a canonical atomic coordinate basis.
+    fn normalize_atomic(&self, vars: &VarTable) -> Self {
+        let mut cur = self.clone();
+        for _ in 0..4 {
+            let mut next = Self::const_val(cur.constant);
+            let mut changed = false;
+            for &(v, c) in &cur.terms {
+                if let Some(info) = vars.get(v) {
+                    if info.min_val == Some(0) && info.max_val == Some(0) {
+                        changed = true;
+                        continue;
+                    }
+                    if let Some(ref def) = info.linear_def {
+                        let def_key = Self::from_expr(def).scale(c);
+                        next = next.add(&def_key);
+                        changed = true;
+                        continue;
+                    }
+                }
+                next = next.add(&Self {
+                    terms: vec![(v, c)],
+                    constant: 0,
+                });
+            }
+            cur = next;
+            if !changed {
+                break;
+            }
+        }
+        cur
+    }
+
+    fn is_cta_uniform(&self, vars: &VarTable) -> bool {
+        self.terms
+            .iter()
+            .all(|&(vid, _)| vars.get(vid).is_some_and(|vi| !vi.is_thread_coord))
+    }
+
     fn single_var_affine(&self) -> Option<(u32, i64, i64)> {
         if self.terms.len() == 1 {
             Some((self.terms[0].0, self.terms[0].1, self.constant))
@@ -170,10 +252,25 @@ enum AlgExpr {
         buf: String,
         row: LinKey,
         col: LinKey,
+        /// Loaded byte width (`0` wildcard on expected spec ASTs; exact byte width on lifted PTX loads).
+        width_bytes: u32,
     },
-    /// Staged 2D tile fragment loaded via `ldmatrix` (retains buffer identity for MMA).
-    TileFrag {
+    /// Verified `ldmatrix.m8n8.x4.shared.b16` fragment register `slot in 0..4` from `MmaTileA`.
+    LdmatrixFragA {
         buf: String,
+        m_base: LinKey,
+        k_base: i64,
+        slot: u8,
+    },
+    /// Verified `mma.sync.aligned.m16n8k*` output accumulator fragment `slot in 0..4`
+    /// carrying exact `(m_base, n_base)` tile origin and disjoint accumulated K-ranges.
+    MmaAccFrag {
+        lhs: Box<AlgExpr>,
+        rhs: Box<AlgExpr>,
+        m_base: LinKey,
+        n_base: LinKey,
+        k_ranges: BTreeSet<(i64, i64)>,
+        slot: u8,
     },
     Gather {
         table: String,
@@ -193,10 +290,12 @@ enum AlgExpr {
         t_val: Box<AlgExpr>,
         f_val: Box<AlgExpr>,
     },
-    /// Partial butterfly or shared-memory tree reduction tracking exact covered stride bitmask.
+    /// Partial butterfly or shared-memory tree reduction tracking exact covered stride bitmask
+    /// and bound reduction variable (`laneid` or `tid.x`).
     PartialReduce {
         kind: ReduceAlg,
         base: Box<AlgExpr>,
+        reduced_var: Option<u32>,
         covered_mask: u32,
     },
     Reduce {
@@ -208,7 +307,6 @@ enum AlgExpr {
     Contract {
         lhs: Box<AlgExpr>,
         rhs: Box<AlgExpr>,
-        mma_tile: bool,
     },
     Dequant {
         codes: Box<AlgExpr>,
@@ -250,9 +348,9 @@ impl AlgExpr {
             Self::Unary(_, a)
             | Self::PartialReduce { base: a, .. }
             | Self::Reduce { base: a, .. } => a.has_opaque(),
-            Self::Binary(_, a, b) | Self::Contract { lhs: a, rhs: b, .. } => {
-                a.has_opaque().or_else(|| b.has_opaque())
-            }
+            Self::Binary(_, a, b)
+            | Self::Contract { lhs: a, rhs: b }
+            | Self::MmaAccFrag { lhs: a, rhs: b, .. } => a.has_opaque().or_else(|| b.has_opaque()),
             Self::Select { t_val, f_val, .. } => t_val.has_opaque().or_else(|| f_val.has_opaque()),
             Self::Dequant {
                 codes,
@@ -264,7 +362,7 @@ impl AlgExpr {
                 .or_else(|| scales.has_opaque())
                 .or_else(|| tensor_scale.as_deref().and_then(Self::has_opaque)),
             Self::Load { .. }
-            | Self::TileFrag { .. }
+            | Self::LdmatrixFragA { .. }
             | Self::Gather { .. }
             | Self::ConstF32(_)
             | Self::Scalar(_)
@@ -276,10 +374,16 @@ impl AlgExpr {
 
     fn subst_coord_var(&self, var_id: u32, repl: &LinKey) -> Self {
         match self {
-            Self::Load { buf, row, col } => Self::Load {
+            Self::Load {
+                buf,
+                row,
+                col,
+                width_bytes,
+            } => Self::Load {
                 buf: buf.clone(),
                 row: row.subst_var(var_id, repl),
                 col: col.subst_var(var_id, repl),
+                width_bytes: *width_bytes,
             },
             Self::Gather {
                 table,
@@ -306,19 +410,33 @@ impl AlgExpr {
             Self::PartialReduce {
                 kind,
                 base,
+                reduced_var,
                 covered_mask,
-            } => Self::PartialReduce {
-                kind: *kind,
-                base: Box::new(base.subst_coord_var(var_id, repl)),
-                covered_mask: *covered_mask,
-            },
+            } => {
+                // If `var_id` is the bound summation variable and `repl` does not contain `var_id`
+                // (e.g. reading a shared tree reduction at constant index `c`), shift the start
+                // offset to `c + var_id` while keeping `var_id` as the bound summation dummy!
+                let eff_repl = if *reduced_var == Some(var_id)
+                    && !repl.terms.iter().any(|&(v, _)| v == var_id)
+                {
+                    repl.add(&LinKey::var(var_id))
+                } else {
+                    repl.clone()
+                };
+                Self::PartialReduce {
+                    kind: *kind,
+                    base: Box::new(base.subst_coord_var(var_id, &eff_repl)),
+                    reduced_var: *reduced_var,
+                    covered_mask: *covered_mask,
+                }
+            }
             other => other.clone(),
         }
     }
 
     fn collect_bufs<'a>(&'a self, out: &mut BTreeSet<&'a str>) {
         match self {
-            Self::Load { buf, .. } | Self::TileFrag { buf } => {
+            Self::Load { buf, .. } | Self::LdmatrixFragA { buf, .. } => {
                 out.insert(buf.as_str());
             }
             Self::Gather { table, indices, .. } => {
@@ -330,7 +448,9 @@ impl AlgExpr {
             | Self::Reduce { base: a, .. } => {
                 a.collect_bufs(out);
             }
-            Self::Binary(_, a, b) | Self::Contract { lhs: a, rhs: b, .. } => {
+            Self::Binary(_, a, b)
+            | Self::Contract { lhs: a, rhs: b }
+            | Self::MmaAccFrag { lhs: a, rhs: b, .. } => {
                 a.collect_bufs(out);
                 b.collect_bufs(out);
             }
@@ -373,8 +493,24 @@ impl AlgExpr {
 impl fmt::Display for AlgExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Load { buf, row, col } => write!(f, "{buf}[{row}, {col}]"),
-            Self::TileFrag { buf } => write!(f, "Tile({buf})"),
+            Self::Load { buf, row, col, .. } => write!(f, "{buf}[{row}, {col}]"),
+            Self::LdmatrixFragA {
+                buf,
+                m_base,
+                k_base,
+                slot,
+            } => write!(f, "LdmatrixFragA({buf}[{m_base}, {k_base}], slot={slot})"),
+            Self::MmaAccFrag {
+                lhs,
+                rhs,
+                m_base,
+                n_base,
+                k_ranges,
+                slot,
+            } => write!(
+                f,
+                "MmaAcc({lhs}, {rhs}, tile=({m_base},{n_base}), k={k_ranges:?}, slot={slot})"
+            ),
             Self::Gather {
                 table,
                 indices,
@@ -393,6 +529,7 @@ impl fmt::Display for AlgExpr {
                 kind,
                 base,
                 covered_mask,
+                ..
             } => {
                 write!(
                     f,
@@ -400,7 +537,7 @@ impl fmt::Display for AlgExpr {
                 )
             }
             Self::Reduce { kind, base, .. } => write!(f, "Reduce::{kind:?}({base})"),
-            Self::Contract { lhs, rhs, .. } => write!(f, "Contract({lhs}, {rhs})"),
+            Self::Contract { lhs, rhs } => write!(f, "Contract({lhs}, {rhs})"),
             Self::Dequant {
                 codes,
                 scales,
@@ -611,6 +748,20 @@ fn expr_equal_approx(a: &AlgExpr, b: &AlgExpr) -> bool {
         return true;
     }
     match (a, b) {
+        (
+            AlgExpr::Load {
+                buf: b1,
+                row: r1,
+                col: c1,
+                ..
+            },
+            AlgExpr::Load {
+                buf: b2,
+                row: r2,
+                col: c2,
+                ..
+            },
+        ) => b1 == b2 && r1 == r2 && c1 == c2,
         (AlgExpr::ConstF32(x), AlgExpr::ConstF32(y)) => {
             approx_f32(f32::from_bits(*x), f32::from_bits(*y))
         }
@@ -626,20 +777,22 @@ fn expr_equal_approx(a: &AlgExpr, b: &AlgExpr) -> bool {
             AlgExpr::PartialReduce {
                 kind: k1,
                 base: b1,
+                reduced_var: v1,
                 covered_mask: m1,
             },
             AlgExpr::PartialReduce {
                 kind: k2,
                 base: b2,
+                reduced_var: v2,
                 covered_mask: m2,
             },
-        ) => k1 == k2 && m1 == m2 && expr_equal_approx(b1, b2),
+        ) => k1 == k2 && v1 == v2 && m1 == m2 && expr_equal_approx(b1, b2),
         _ => false,
     }
 }
 
 /// Region-level cooperative shared-memory content representation (zero scalar-aliasing!).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum SmemRegionContent {
     /// Small constant byte-offset map (e.g. `ElectOne` `st.async.v4.f32 [buf]`).
     ConstSlots {
@@ -657,9 +810,29 @@ enum SmemRegionContent {
         valid_lt: Option<i64>,
         synced: bool,
     },
-    /// Cooperative 2D tile staged from a global buffer for `ldmatrix` / tiled reads.
-    Tile2D {
+    /// Cross-CTA DSMEM slot map written via `mapa.shared::cluster` + `st.async.weak.shared::cluster`.
+    /// Each CTA `rank_var` sends `expr(rank_var)` to CTA `dest_rank(rank_var)` at byte offset
+    /// `stride_bytes * rank_var + base_bytes`.
+    ClusterSlotMap {
+        rank_var: u32,
+        dest_rank: LinKey,
+        stride_bytes: i64,
+        base_bytes: i64,
+        expr: AlgExpr,
+        synced: bool,
+    },
+    /// Coordinate-exact 16x16 BF16/FP16 A-operand tile staged for `ldmatrix.sync.aligned.m8n8.x4.shared.b16`.
+    /// Both `has_lo` (lanes 0..15 -> `A[m_base + lane, k_base..+8]`) and `has_hi`
+    /// (lanes 16..31 -> `A[m_base + lane - 16, k_base + 8..+8]`) must be populated and synced,
+    /// and `ldmatrix` must read the exact same `(dst_offset, swizzle)`.
+    MmaTileA {
         buf: String,
+        m_base: LinKey,
+        k_base: i64,
+        dst_offset: LinKey,
+        swizzle: Option<(SwizzleKind, u32)>,
+        has_lo: bool,
+        has_hi: bool,
         synced: bool,
     },
     Opaque(String),
@@ -670,7 +843,8 @@ impl SmemRegionContent {
         match self {
             Self::ConstSlots { synced, .. }
             | Self::ThreadArray1D { synced, .. }
-            | Self::Tile2D { synced, .. } => *synced = true,
+            | Self::ClusterSlotMap { synced, .. }
+            | Self::MmaTileA { synced, .. } => *synced = true,
             Self::Opaque(_) => {}
         }
     }
@@ -768,6 +942,8 @@ struct LiftState {
     known_preds: BTreeMap<String, bool>,
     /// Linear comparisons known to hold on the current CFG path (for sound `Select` & slice checks).
     known_cmps: Vec<CmpKey>,
+    /// Path-scoped `CmpKey` defining each predicate register (`"%p1" -> CmpKey`).
+    pred_cmps: BTreeMap<String, CmpKey>,
 }
 
 impl LiftState {
@@ -776,6 +952,25 @@ impl LiftState {
             .iter()
             .filter_map(|c| c.strict_upper_bound(var_id))
             .min()
+    }
+
+    fn proven_var_const(&self, var_id: u32) -> Option<i64> {
+        let target = LinKey::var(var_id);
+        for c in &self.known_cmps {
+            if c.op == CmpOp::Eq {
+                if c.lhs == target
+                    && let Some(v) = c.rhs.as_const()
+                {
+                    return Some(v);
+                }
+                if c.rhs == target
+                    && let Some(v) = c.lhs.as_const()
+                {
+                    return Some(v);
+                }
+            }
+        }
+        None
     }
 
     fn eval_pred_label(&self, label: &str) -> Option<bool> {
@@ -810,8 +1005,67 @@ impl LiftState {
                 Box::new(self.simplify_expr(a)),
                 Box::new(self.simplify_expr(b)),
             ),
+            AlgExpr::PartialReduce {
+                kind,
+                base,
+                reduced_var,
+                covered_mask,
+            } => AlgExpr::PartialReduce {
+                kind: *kind,
+                base: Box::new(self.simplify_expr(base)),
+                reduced_var: *reduced_var,
+                covered_mask: *covered_mask,
+            },
             other => other.clone(),
         }
+    }
+
+    fn cta_const_eqs(&self, vars: &VarTable) -> Vec<(u32, i64)> {
+        let mut out = Vec::new();
+        for c in &self.known_cmps {
+            if c.op != CmpOp::Eq {
+                continue;
+            }
+            let pair = if c.lhs.terms.len() == 1
+                && c.lhs.terms[0].1 == 1
+                && c.lhs.constant == 0
+                && let Some(val) = c.rhs.as_const()
+            {
+                Some((c.lhs.terms[0].0, val))
+            } else if c.rhs.terms.len() == 1
+                && c.rhs.terms[0].1 == 1
+                && c.rhs.constant == 0
+                && let Some(val) = c.lhs.as_const()
+            {
+                Some((c.rhs.terms[0].0, val))
+            } else {
+                None
+            };
+            if let Some((vid, val)) = pair
+                && vars
+                    .get(vid)
+                    .is_some_and(|vi| vi.name == "cluster_ctarank" || vi.name.starts_with("ctaid."))
+            {
+                out.push((vid, val));
+            }
+        }
+        out
+    }
+
+    fn simplify_linkey_with_cta_eqs(&self, k: &LinKey, vars: &VarTable) -> LinKey {
+        let mut out = k.clone();
+        for (vid, val) in self.cta_const_eqs(vars) {
+            out = out.subst_var(vid, &LinKey::const_val(val));
+        }
+        out
+    }
+
+    fn simplify_with_cta_eqs(&self, e: &AlgExpr, vars: &VarTable) -> AlgExpr {
+        let mut out = self.simplify_expr(e);
+        for (vid, val) in self.cta_const_eqs(vars) {
+            out = out.subst_coord_var(vid, &LinKey::const_val(val));
+        }
+        out
     }
 }
 
@@ -830,8 +1084,6 @@ struct LiftCtx<'a> {
     stores: BTreeMap<String, Vec<RecordedStore>>,
     /// Maps integer `Load` destination registers (e.g. `slots[0]`) to the index buffer name for Gather.
     int_load_bufs: BTreeMap<u32, String>,
-    /// Tracks latest `CmpKey` defining each predicate register (`"%p1" -> CmpKey`).
-    pred_cmps: BTreeMap<String, CmpKey>,
     budget_exhausted: bool,
 }
 
@@ -1033,7 +1285,6 @@ pub fn check_functional(
         buffer_cols,
         stores: BTreeMap::new(),
         int_load_bufs,
-        pred_cmps: BTreeMap::new(),
         budget_exhausted: false,
     };
 
@@ -1134,6 +1385,7 @@ pub fn check_functional(
                 node,
                 &nodes_by_out,
                 spec,
+                &lowered.var_table,
             ) {
                 MatchVerdict::Matched => {}
                 MatchVerdict::Opaque(reason) => {
@@ -1249,6 +1501,32 @@ enum MatchVerdict {
     Mismatch(String),
 }
 
+fn infer_tensor_cols(
+    name: &str,
+    nodes_by_out: &BTreeMap<&str, &TensorNode>,
+    spec: &OpSpec,
+    depth: usize,
+) -> Option<u64> {
+    if depth > 16 {
+        return None;
+    }
+    if let Some(w) = spec.params.iter().find_map(|p| match p {
+        ParamSpec::Buffer {
+            name: bn, shape, ..
+        } if bn == name => shape.last().and_then(|t| resolve_static_dim(t, spec)),
+        _ => None,
+    }) {
+        return Some(w);
+    }
+    match nodes_by_out.get(name)? {
+        TensorNode::Pointwise { inputs, .. } => inputs
+            .iter()
+            .filter_map(|inp| infer_tensor_cols(inp, nodes_by_out, spec, depth + 1))
+            .max(),
+        _ => None,
+    }
+}
+
 fn build_expected_at(
     name: &str,
     dst_row: &LinKey,
@@ -1257,10 +1535,16 @@ fn build_expected_at(
     spec: &OpSpec,
 ) -> AlgExpr {
     let Some(&node) = nodes_by_out.get(name) else {
+        let row = if is_single_row_broadcast_buf(name, spec) {
+            LinKey::const_val(0)
+        } else {
+            dst_row.clone()
+        };
         return AlgExpr::Load {
             buf: name.to_string(),
-            row: dst_row.clone(),
+            row,
             col: dst_col.clone(),
+            width_bytes: 0,
         };
     };
     match node {
@@ -1312,12 +1596,7 @@ fn build_expected_at(
             input, kind, eps, ..
         } => {
             let base = build_expected_at(input, dst_row, dst_col, nodes_by_out, spec);
-            let width = spec.params.iter().find_map(|p| match p {
-                ParamSpec::Buffer {
-                    name: bn, shape, ..
-                } if bn == input => shape.last().and_then(|t| resolve_static_dim(t, spec)),
-                _ => None,
-            });
+            let width = infer_tensor_cols(input, nodes_by_out, spec, 0);
             let red = AlgExpr::Reduce {
                 kind: match kind {
                     ReduceKind::Sum => ReduceAlg::Sum,
@@ -1343,14 +1622,27 @@ fn build_expected_at(
             tensor_scale,
             ..
         } => AlgExpr::Dequant {
-            codes: Box::new(AlgExpr::TileFrag { buf: codes.clone() }),
-            scales: Box::new(AlgExpr::TileFrag {
+            codes: Box::new(AlgExpr::Load {
+                buf: codes.clone(),
+                row: LinKey::const_val(0),
+                col: LinKey::const_val(0),
+                width_bytes: 0,
+            }),
+            scales: Box::new(AlgExpr::Load {
                 buf: scales.clone(),
+                row: LinKey::const_val(0),
+                col: LinKey::const_val(0),
+                width_bytes: 0,
             }),
             format: *format,
-            tensor_scale: tensor_scale
-                .as_ref()
-                .map(|ts| Box::new(AlgExpr::TileFrag { buf: ts.clone() })),
+            tensor_scale: tensor_scale.as_ref().map(|ts| {
+                Box::new(AlgExpr::Load {
+                    buf: ts.clone(),
+                    row: LinKey::const_val(0),
+                    col: LinKey::const_val(0),
+                    width_bytes: 0,
+                })
+            }),
         },
         TensorNode::Contract { lhs, rhs, .. } => {
             let l = build_expected_at(lhs, dst_row, dst_col, nodes_by_out, spec);
@@ -1358,7 +1650,6 @@ fn build_expected_at(
             AlgExpr::Contract {
                 lhs: Box::new(l),
                 rhs: Box::new(r),
-                mma_tile: false,
             }
         }
         TensorNode::CausalConv1d {
@@ -1389,16 +1680,22 @@ fn check_stored_matches_node(
     node: &TensorNode,
     nodes_by_out: &BTreeMap<&str, &TensorNode>,
     spec: &OpSpec,
+    vars: &VarTable,
 ) -> MatchVerdict {
     if let Some(reason) = actual.has_opaque() {
         return MatchVerdict::Opaque(reason.to_string());
     }
     let expected = build_expected_at(node_out_name(node), dst_row, dst_col, nodes_by_out, spec);
-    if alg_matches(actual, &expected, dst_row, dst_col, spec) {
+    if alg_matches(actual, &expected, dst_row, dst_col, spec, vars) {
         MatchVerdict::Matched
     } else {
         MatchVerdict::Mismatch(format!("disagrees with OpSpec `{expected}`"))
     }
+}
+
+fn atomic_var_key(vars: &VarTable, name: &str) -> Option<LinKey> {
+    let id = vars.id_of(name)?;
+    Some(LinKey::var(id).normalize_atomic(vars))
 }
 
 fn alg_matches(
@@ -1407,6 +1704,7 @@ fn alg_matches(
     dst_row: &LinKey,
     dst_col: &LinKey,
     spec: &OpSpec,
+    vars: &VarTable,
 ) -> bool {
     if expr_equal_approx(actual, expected) {
         return true;
@@ -1416,25 +1714,27 @@ fn alg_matches(
             approx_f32(f32::from_bits(*a), f32::from_bits(*b))
         }
         (AlgExpr::Unary(o1, a1), AlgExpr::Unary(o2, a2)) => {
-            o1 == o2 && alg_matches(a1, a2, dst_row, dst_col, spec)
+            o1 == o2 && alg_matches(a1, a2, dst_row, dst_col, spec, vars)
         }
         (AlgExpr::Binary(o1, a1, b1), AlgExpr::Binary(o2, a2, b2)) if o1 == o2 => match o1 {
             BinOp::Add | BinOp::Mul | BinOp::Max | BinOp::Min => {
-                (alg_matches(a1, a2, dst_row, dst_col, spec)
-                    && alg_matches(b1, b2, dst_row, dst_col, spec))
-                    || (alg_matches(a1, b2, dst_row, dst_col, spec)
-                        && alg_matches(b1, a2, dst_row, dst_col, spec))
+                (alg_matches(a1, a2, dst_row, dst_col, spec, vars)
+                    && alg_matches(b1, b2, dst_row, dst_col, spec, vars))
+                    || (alg_matches(a1, b2, dst_row, dst_col, spec, vars)
+                        && alg_matches(b1, a2, dst_row, dst_col, spec, vars))
             }
             BinOp::Sub | BinOp::Div => {
-                alg_matches(a1, a2, dst_row, dst_col, spec)
-                    && alg_matches(b1, b2, dst_row, dst_col, spec)
+                alg_matches(a1, a2, dst_row, dst_col, spec, vars)
+                    && alg_matches(b1, b2, dst_row, dst_col, spec, vars)
             }
         },
-        // Full `PartialReduce` promotes to `Reduce` ONLY when `covered_mask == width - 1`!
+        // Full `PartialReduce` promotes to `Reduce` ONLY when `covered_mask == width - 1`
+        // AND the reduced base indexes unit-stride along the bound reduction variable!
         (
             AlgExpr::PartialReduce {
                 kind: k1,
                 base: a_base,
+                reduced_var,
                 covered_mask,
             },
             AlgExpr::Reduce {
@@ -1444,14 +1744,18 @@ fn alg_matches(
                 ..
             },
         ) if k1 == k2 && w.is_power_of_two() && u64::from(*covered_mask) == *w - 1 => {
-            match_reduced_base(a_base, e_base, dst_row)
+            let Some(rv) = reduced_var else {
+                return false;
+            };
+            let basis = LinKey::var(*rv).normalize_atomic(vars);
+            match_reduced_base(a_base, e_base, &basis, dst_row, vars)
         }
         (
             AlgExpr::Reduce {
                 kind: k1,
                 base: a_base,
+                reduced_var,
                 width: aw,
-                ..
             },
             AlgExpr::Reduce {
                 kind: k2,
@@ -1462,12 +1766,17 @@ fn alg_matches(
         ) if k1 == k2 => {
             let width_ok = match (aw, ew) {
                 (Some(a), Some(e)) => a == e,
-                (None, Some(_)) => false,
-                _ => true,
+                (None, None) => true,
+                _ => false,
             };
-            width_ok && match_reduced_base(a_base, e_base, dst_row)
+            let Some(rv) = reduced_var else {
+                return false;
+            };
+            let basis = LinKey::var(*rv).normalize_atomic(vars);
+            width_ok && match_reduced_base(a_base, e_base, &basis, dst_row, vars)
         }
-        // `MeanSq`: requires EXACT `1.0 / width` (no arbitrary `(0, 1]` constant!).
+        // `MeanSq`: requires EXACT `1.0 / width` (no arbitrary `(0, 1]` constant!)
+        // AND exact unit-stride reduction along the bound lane/thread/loop variable!
         (
             AlgExpr::Binary(BinOp::Mul, lhs, rhs),
             AlgExpr::Reduce {
@@ -1480,34 +1789,48 @@ fn alg_matches(
             let inv_w = 1.0_f32 / (*w as f32);
             let check = |sum_e: &AlgExpr, scale_e: &AlgExpr| {
                 scale_e.as_f32().is_some_and(|c| approx_f32(c, inv_w))
-                    && matches_sum_of_squares(sum_e, e_base, dst_row, *w)
+                    && matches_sum_of_squares(sum_e, e_base, dst_row, *w, vars)
             };
             check(lhs, rhs) || check(rhs, lhs)
         }
-        // `Contract`: either verified MMA tile OR verified K-loop FMA contraction matching `transpose_rhs`!
+        // Loop-based FMA contraction matching exact `transpose_rhs`!
+        (AlgExpr::Contract { lhs: al, rhs: ar }, AlgExpr::Contract { lhs: el, rhs: er }) => {
+            extract_contract_k(al, ar, el, er, dst_row, dst_col, spec).is_some()
+        }
+        // Coordinate-exact MMA accumulator fragment verifying slot `(dst_row, dst_col)`,
+        // disjoint contiguous K-tile cover `[0, K)`, and `transpose_rhs == true`.
         (
-            AlgExpr::Contract {
+            AlgExpr::MmaAccFrag {
                 lhs: al,
                 rhs: ar,
-                mma_tile,
+                m_base,
+                n_base,
+                k_ranges,
+                slot,
             },
-            AlgExpr::Contract {
-                lhs: el, rhs: er, ..
-            },
-        ) => {
-            if *mma_tile {
-                match_buf_or_dequant(al, el) && match_buf_or_dequant(ar, er)
-            } else {
-                match_contract_operands(al, ar, el, er, dst_row, dst_col, spec)
-            }
+            AlgExpr::Contract { lhs: el, rhs: er },
+        ) => match_mma_acc_contract(
+            al, ar, m_base, n_base, k_ranges, *slot, el, er, dst_row, dst_col, spec, vars,
+        ),
+        // `(mma_tile) * tensor_scale` for NVFP4 global tensor scale (checking exact `[0, 0]` load!).
+        (AlgExpr::Binary(BinOp::Mul, a, b), AlgExpr::Contract { lhs: el, rhs: er }) => {
+            match_scaled_mma_contract(a, b, el, er, dst_row, dst_col, spec, vars)
+                || match_scaled_mma_contract(b, a, el, er, dst_row, dst_col, spec, vars)
         }
-        // `(lhs @ rhs) * tensor_scale` for NVFP4 global tensor scale.
+        // Warp butterfly GEMV contraction (`PartialReduce(Sum, lhs * rhs, mask = K - 1)`).
         (
-            AlgExpr::Binary(BinOp::Mul, a, b),
-            AlgExpr::Contract {
-                lhs: el, rhs: er, ..
+            AlgExpr::PartialReduce {
+                kind: ReduceAlg::Sum,
+                base,
+                covered_mask,
+                ..
             },
-        ) => match_scaled_contract(a, b, el, er) || match_scaled_contract(b, a, el, er),
+            AlgExpr::Contract { lhs: el, rhs: er },
+        ) => match_warp_contract(base, *covered_mask, el, er, dst_row, dst_col, spec, vars),
+        // 2-CTA Split-K Cluster DSMEM GEMV contraction (`half_sum[0..K/2] + half_sum[K/2..K]`).
+        (AlgExpr::Binary(BinOp::Add, h0, h1), AlgExpr::Contract { lhs: el, rhs: er }) => {
+            match_split_k_contract(h0, h1, el, er, dst_row, dst_col, spec, vars)
+        }
         // `CausalConv1d`: verify exact tap sum + scale combining `state`, `input`, `weight` (handling guarded `pos >= 1` / `slot != 0` `Select`!).
         (
             actual_e,
@@ -1530,18 +1853,34 @@ fn alg_matches(
     }
 }
 
-fn match_reduced_base(actual_base: &AlgExpr, expected_base: &AlgExpr, dst_row: &LinKey) -> bool {
+fn match_reduced_base(
+    actual_base: &AlgExpr,
+    expected_base: &AlgExpr,
+    basis_norm: &LinKey,
+    dst_row: &LinKey,
+    vars: &VarTable,
+) -> bool {
     match (actual_base, expected_base) {
         (
             AlgExpr::Load {
-                buf: ab, row: ar, ..
+                buf: ab,
+                row: ar,
+                col: ac,
+                ..
             },
             AlgExpr::Load { buf: eb, .. },
-        ) => ab == eb && ar == dst_row,
-        (AlgExpr::Binary(o1, a1, b1), AlgExpr::Binary(o2, a2, b2)) if o1 == o2 => {
-            match_reduced_base(a1, a2, dst_row) && match_reduced_base(b1, b2, dst_row)
+        ) => {
+            let col_ok = ac.normalize_atomic(vars).sub(basis_norm).as_const() == Some(0);
+            ab == eb && ar == dst_row && col_ok
         }
-        _ => expr_equal_approx(actual_base, expected_base),
+        (AlgExpr::Binary(o1, a1, b1), AlgExpr::Binary(o2, a2, b2)) if o1 == o2 => {
+            match_reduced_base(a1, a2, basis_norm, dst_row, vars)
+                && match_reduced_base(b1, b2, basis_norm, dst_row, vars)
+        }
+        (AlgExpr::Unary(o1, a1), AlgExpr::Unary(o2, a2)) if o1 == o2 => {
+            match_reduced_base(a1, a2, basis_norm, dst_row, vars)
+        }
+        _ => false,
     }
 }
 
@@ -1550,33 +1889,33 @@ fn matches_sum_of_squares(
     target_base: &AlgExpr,
     dst_row: &LinKey,
     w: u64,
+    vars: &VarTable,
 ) -> bool {
-    let inner = match sum_e {
+    let (inner, rv) = match sum_e {
         AlgExpr::PartialReduce {
             kind: ReduceAlg::Sum,
             base,
+            reduced_var: Some(rv),
             covered_mask,
-        } if w.is_power_of_two() && u64::from(*covered_mask) == w - 1 => base.as_ref(),
+        } if w.is_power_of_two() && u64::from(*covered_mask) == w - 1 => (base.as_ref(), *rv),
         AlgExpr::Reduce {
             kind: ReduceAlg::Sum,
             base,
+            reduced_var: Some(rv),
             width: Some(aw),
-            ..
-        } if *aw == w => base.as_ref(),
+        } if *aw == w => (base.as_ref(), *rv),
         _ => return false,
     };
     let AlgExpr::Binary(BinOp::Mul, a, b) = inner else {
         return false;
     };
-    expr_equal_approx(a, b) && match_reduced_base(a, target_base, dst_row)
+    let basis = LinKey::var(rv).normalize_atomic(vars);
+    expr_equal_approx(a, b) && match_reduced_base(a, target_base, &basis, dst_row, vars)
 }
 
-fn match_buf_or_dequant(actual: &AlgExpr, expected: &AlgExpr) -> bool {
+fn match_mma_side(actual: &AlgExpr, expected: &AlgExpr) -> bool {
     match (actual, expected) {
-        (
-            AlgExpr::Load { buf: a, .. } | AlgExpr::TileFrag { buf: a },
-            AlgExpr::Load { buf: e, .. } | AlgExpr::TileFrag { buf: e },
-        ) => a == e,
+        (AlgExpr::Load { buf: a, .. }, AlgExpr::Load { buf: e, .. }) => a == e,
         (
             AlgExpr::Dequant {
                 codes: ac,
@@ -1592,11 +1931,11 @@ fn match_buf_or_dequant(actual: &AlgExpr, expected: &AlgExpr) -> bool {
             },
         ) => {
             af == ef
-                && match_buf_or_dequant(ac, ec)
-                && match_buf_or_dequant(as_, es)
+                && match_mma_side(ac, ec)
+                && match_mma_side(as_, es)
                 && match (ats, ets) {
                     (None, None) => true,
-                    (Some(x), Some(y)) => match_buf_or_dequant(x, y),
+                    (Some(x), Some(y)) => match_mma_side(x, y),
                     _ => false,
                 }
         }
@@ -1604,44 +1943,64 @@ fn match_buf_or_dequant(actual: &AlgExpr, expected: &AlgExpr) -> bool {
     }
 }
 
-fn match_scaled_contract(cand: &AlgExpr, scale_cand: &AlgExpr, el: &AlgExpr, er: &AlgExpr) -> bool {
-    let AlgExpr::Contract {
-        lhs: al, rhs: ar, ..
-    } = cand
-    else {
-        return false;
-    };
-    let check_side = |a_side: &AlgExpr, e_side: &AlgExpr, a_other: &AlgExpr, e_other: &AlgExpr| {
-        if let AlgExpr::Dequant {
-            codes,
-            scales,
-            format,
-            tensor_scale: Some(ts),
-        } = e_side
-            && match_buf_or_dequant(scale_cand, ts)
-        {
-            let stripped = AlgExpr::Dequant {
-                codes: codes.clone(),
-                scales: scales.clone(),
-                format: *format,
-                tensor_scale: None,
-            };
-            return match_buf_or_dequant(a_side, &stripped)
-                && match_buf_or_dequant(a_other, e_other);
+fn is_single_row_broadcast_buf(name: &str, spec: &OpSpec) -> bool {
+    spec.params.iter().any(|p| match p {
+        ParamSpec::Buffer {
+            name: bn, shape, ..
+        } if bn == name => {
+            shape.len() == 1
+                || (shape.len() == 2
+                    && shape.first().and_then(|t| resolve_static_dim(t, spec)) == Some(1))
         }
-        false
-    };
-    check_side(al, el, ar, er) || check_side(ar, er, al, el)
+        _ => false,
+    })
 }
 
-fn match_contract_operands(
+fn contract_k_width(el: &AlgExpr, spec: &OpSpec) -> Option<u64> {
+    let buf = match el {
+        AlgExpr::Load { buf, .. } => buf.as_str(),
+        AlgExpr::Dequant { codes, .. } => match codes.as_ref() {
+            AlgExpr::Load { buf, .. } => buf.as_str(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    spec.params.iter().find_map(|p| match p {
+        ParamSpec::Buffer {
+            name: bn, shape, ..
+        } if bn == buf => shape.last().and_then(|t| resolve_static_dim(t, spec)),
+        _ => None,
+    })
+}
+
+fn k_ranges_cover_exact(ranges: &BTreeSet<(i64, i64)>, expected_k: i64) -> bool {
+    if expected_k <= 0 || ranges.is_empty() {
+        return false;
+    }
+    let mut cursor = 0i64;
+    for &(lo, hi) in ranges {
+        if lo != cursor || hi <= lo {
+            return false;
+        }
+        cursor = hi;
+    }
+    cursor == expected_k
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_mma_acc_contract(
     al: &AlgExpr,
     ar: &AlgExpr,
+    m_base: &LinKey,
+    n_base: &LinKey,
+    k_ranges: &BTreeSet<(i64, i64)>,
+    slot: u8,
     el: &AlgExpr,
     er: &AlgExpr,
     dst_row: &LinKey,
     dst_col: &LinKey,
     spec: &OpSpec,
+    vars: &VarTable,
 ) -> bool {
     let transpose_rhs = spec
         .math
@@ -1651,34 +2010,238 @@ fn match_contract_operands(
             _ => None,
         })
         .unwrap_or(false);
-    let check_pair = |lhs_a: &AlgExpr, rhs_a: &AlgExpr| -> bool {
+    if !transpose_rhs || slot >= 4 {
+        return false;
+    }
+    if !match_mma_side(al, el) || !match_mma_side(ar, er) {
+        return false;
+    }
+    let Some(k_units) = contract_k_width(el, spec).and_then(|k| i64::try_from(k).ok()) else {
+        return false;
+    };
+    if !k_ranges_cover_exact(k_ranges, k_units) {
+        return false;
+    }
+    let Some(gid) = atomic_var_key(vars, "lane_group") else {
+        return false;
+    };
+    let Some(b1) = atomic_var_key(vars, "lane_bit1") else {
+        return false;
+    };
+    let Some(b0) = atomic_var_key(vars, "lane_bit0") else {
+        return false;
+    };
+    let tid4 = b1.scale(2).add(&b0);
+    let exp_row = m_base
+        .normalize_atomic(vars)
+        .add(&gid)
+        .add_const(if slot >= 2 { 8 } else { 0 });
+    let exp_col = n_base
+        .normalize_atomic(vars)
+        .add(&tid4.scale(2))
+        .add_const(i64::from(slot % 2));
+    dst_row.normalize_atomic(vars) == exp_row && dst_col.normalize_atomic(vars) == exp_col
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_scaled_mma_contract(
+    cand: &AlgExpr,
+    scale_cand: &AlgExpr,
+    el: &AlgExpr,
+    er: &AlgExpr,
+    dst_row: &LinKey,
+    dst_col: &LinKey,
+    spec: &OpSpec,
+    vars: &VarTable,
+) -> bool {
+    let AlgExpr::MmaAccFrag {
+        lhs: al,
+        rhs: ar,
+        m_base,
+        n_base,
+        k_ranges,
+        slot,
+    } = cand
+    else {
+        return false;
+    };
+    let AlgExpr::Load {
+        buf: ts_buf,
+        row: ts_row,
+        col: ts_col,
+        width_bytes: ts_w,
+    } = scale_cand
+    else {
+        return false;
+    };
+    if *ts_w != 4 || ts_row.as_const() != Some(0) || ts_col.as_const() != Some(0) {
+        return false;
+    }
+    let check_side = |e_side: &AlgExpr, is_lhs: bool| {
+        if let AlgExpr::Dequant {
+            codes,
+            scales,
+            format,
+            tensor_scale: Some(ts),
+        } = e_side
+            && matches!(ts.as_ref(), AlgExpr::Load { buf, .. } if buf == ts_buf)
+        {
+            let stripped = AlgExpr::Dequant {
+                codes: codes.clone(),
+                scales: scales.clone(),
+                format: *format,
+                tensor_scale: None,
+            };
+            let (new_el, new_er) = if is_lhs {
+                (&stripped, er)
+            } else {
+                (el, &stripped)
+            };
+            return match_mma_acc_contract(
+                al, ar, m_base, n_base, k_ranges, *slot, new_el, new_er, dst_row, dst_col, spec,
+                vars,
+            );
+        }
+        false
+    };
+    check_side(el, true) || check_side(er, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_warp_contract(
+    base: &AlgExpr,
+    covered_mask: u32,
+    el: &AlgExpr,
+    er: &AlgExpr,
+    dst_row: &LinKey,
+    dst_col: &LinKey,
+    spec: &OpSpec,
+    vars: &VarTable,
+) -> bool {
+    let width = u64::from(covered_mask).saturating_add(1);
+    if !width.is_power_of_two() || contract_k_width(el, spec) != Some(width) {
+        return false;
+    }
+    let AlgExpr::Binary(BinOp::Mul, al, ar) = base else {
+        return false;
+    };
+    let Some(k_col) = extract_contract_k(al, ar, el, er, dst_row, dst_col, spec) else {
+        return false;
+    };
+    let Some(lane_basis) = atomic_var_key(vars, "laneid") else {
+        return false;
+    };
+    k_col.normalize_atomic(vars).sub(&lane_basis).as_const() == Some(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_split_k_contract(
+    h0: &AlgExpr,
+    h1: &AlgExpr,
+    el: &AlgExpr,
+    er: &AlgExpr,
+    dst_row: &LinKey,
+    dst_col: &LinKey,
+    spec: &OpSpec,
+    vars: &VarTable,
+) -> bool {
+    let (
+        AlgExpr::PartialReduce {
+            kind: ReduceAlg::Sum,
+            base: b0,
+            covered_mask: m0,
+            ..
+        },
+        AlgExpr::PartialReduce {
+            kind: ReduceAlg::Sum,
+            base: b1,
+            covered_mask: m1,
+            ..
+        },
+    ) = (h0, h1)
+    else {
+        return false;
+    };
+    if m0 != m1 {
+        return false;
+    }
+    let half_k = u64::from(*m0).saturating_add(1);
+    if !half_k.is_power_of_two() || contract_k_width(el, spec) != Some(half_k.saturating_mul(2)) {
+        return false;
+    }
+    let (AlgExpr::Binary(BinOp::Mul, a0l, a0r), AlgExpr::Binary(BinOp::Mul, a1l, a1r)) =
+        (b0.as_ref(), b1.as_ref())
+    else {
+        return false;
+    };
+    let Some(lane_basis) = atomic_var_key(vars, "laneid") else {
+        return false;
+    };
+    let (Some(k0), Some(k1)) = (
+        extract_contract_k(a0l, a0r, el, er, dst_row, dst_col, spec),
+        extract_contract_k(a1l, a1r, el, er, dst_row, dst_col, spec),
+    ) else {
+        return false;
+    };
+    // Require exact unit-stride lane indexing with disjoint half-K offsets `{0, half_k}`!
+    let Some(o0) = k0.normalize_atomic(vars).sub(&lane_basis).as_const() else {
+        return false;
+    };
+    let Some(o1) = k1.normalize_atomic(vars).sub(&lane_basis).as_const() else {
+        return false;
+    };
+    let hk = half_k as i64;
+    (o0 == 0 && o1 == hk) || (o0 == hk && o1 == 0)
+}
+
+fn extract_contract_k(
+    al: &AlgExpr,
+    ar: &AlgExpr,
+    el: &AlgExpr,
+    er: &AlgExpr,
+    dst_row: &LinKey,
+    dst_col: &LinKey,
+    spec: &OpSpec,
+) -> Option<LinKey> {
+    let transpose_rhs = spec
+        .math
+        .iter()
+        .find_map(|n| match n {
+            TensorNode::Contract { transpose_rhs, .. } => Some(*transpose_rhs),
+            _ => None,
+        })
+        .unwrap_or(false);
+    let check_pair = |lhs_a: &AlgExpr, rhs_a: &AlgExpr| -> Option<LinKey> {
         let (
             AlgExpr::Load {
                 buf: lb,
                 row: lr,
                 col: lc,
+                ..
             },
             AlgExpr::Load {
                 buf: rb,
                 row: rr,
                 col: rc,
+                ..
             },
             AlgExpr::Load { buf: elb, .. },
             AlgExpr::Load { buf: erb, .. },
         ) = (lhs_a, rhs_a, el, er)
         else {
-            return false;
+            return None;
         };
         if lb != elb || rb != erb || lr != dst_row {
-            return false;
+            return None;
         }
-        if transpose_rhs {
+        let ok = if transpose_rhs {
             rr == dst_col && rc == lc
         } else {
             rc == dst_col && rr == lc
-        }
+        };
+        ok.then(|| lc.clone())
     };
-    check_pair(al, ar) || check_pair(ar, al)
+    check_pair(al, ar).or_else(|| check_pair(ar, al))
 }
 
 /// Strictly verifies a `CausalConv1d` tap-sum expression: must be a weighted sum of
@@ -1728,7 +2291,7 @@ fn match_causal_conv_strict(
                     return (false, false);
                 }
                 let v_unw = unwrap_zero_select(v);
-                let cur = matches!(v_unw, AlgExpr::Load { buf, row, col } if buf == input_name && row == dst_row && col == dst_col);
+                let cur = matches!(v_unw, AlgExpr::Load { buf, row, col, .. } if buf == input_name && row == dst_row && col == dst_col);
                 let hist = matches!(
                     v_unw,
                     AlgExpr::Load { buf, col, .. } | AlgExpr::Gather { table: buf, col, .. }
@@ -1850,18 +2413,8 @@ fn walk_region(
                 let join = cfg.immediate_postdom(cur).or(stop_bb);
                 let mut s_then = state.clone();
                 let mut s_else = state.clone();
-                record_branch_pred_facts(
-                    &mut s_then,
-                    &guard.pred_reg,
-                    !guard.negated,
-                    &ctx.pred_cmps,
-                );
-                record_branch_pred_facts(
-                    &mut s_else,
-                    &guard.pred_reg,
-                    guard.negated,
-                    &ctx.pred_cmps,
-                );
+                record_branch_pred_facts(&mut s_then, &guard.pred_reg, !guard.negated);
+                record_branch_pred_facts(&mut s_else, &guard.pred_reg, guard.negated);
                 let then_live = walk_region(
                     cfg,
                     *target,
@@ -1954,30 +2507,42 @@ fn join_lift_states(pre: &LiftState, a: &LiftState, b: &LiftState, pred_label: &
         }
     }
 
-    // Shared memory: if one branch (e.g. `ElectOne` thread-0 producer or `tid < stride` tree-reduction
-    // slice) updated a region while the sibling left it identical to `pre`, preserve the update
-    // (narrowing `ThreadArray1D::valid_lt` to the writer branch's proven upper bound); if both wrote
-    // different contents, fail closed as Opaque!
+    // Shared memory:
+    // - Single-thread `ElectOne` producers (`ConstSlots`, `ClusterSlotMap`) written on one branch
+    //   while `pre` was unwritten are preserved across the `if (tid == 0)` join.
+    // - Tree-reduction `ThreadArray1D` slice updates narrow `valid_lt` to the writer's proven upper bound.
+    // - Half-tile `MmaTileA` staging (`lane < 16` vs `lane >= 16`) merges ONLY when `(buf, m_base,
+    //   k_base, dst_offset, swizzle)` are identical and the two branches populate `has_lo` and `has_hi`.
+    // - Any other divergent or partial shared-memory write fails closed as `Opaque`.
     let mut smem = BTreeMap::new();
     let mut skeys = BTreeSet::new();
     skeys.extend(a.smem.keys());
     skeys.extend(b.smem.keys());
     for &rid in &skeys {
         let pre_entry = pre.smem.get(&rid);
-        let pre_repr = pre_entry.map(|s| format!("{s:?}"));
         match (a.smem.get(&rid), b.smem.get(&rid)) {
-            (Some(sa), None) if pre_entry.is_none() => {
+            (
+                Some(
+                    sa @ (SmemRegionContent::ConstSlots { .. }
+                    | SmemRegionContent::ClusterSlotMap { .. }),
+                ),
+                None,
+            ) if pre_entry.is_none() => {
                 smem.insert(rid, sa.clone());
             }
-            (None, Some(sb)) if pre_entry.is_none() => {
+            (
+                None,
+                Some(
+                    sb @ (SmemRegionContent::ConstSlots { .. }
+                    | SmemRegionContent::ClusterSlotMap { .. }),
+                ),
+            ) if pre_entry.is_none() => {
                 smem.insert(rid, sb.clone());
             }
             (Some(sa), Some(sb)) => {
-                let sa_repr = format!("{sa:?}");
-                let sb_repr = format!("{sb:?}");
-                if sa_repr == sb_repr {
+                if sa == sb {
                     smem.insert(rid, sa.clone());
-                } else if pre_repr.as_deref() == Some(sb_repr.as_str())
+                } else if pre_entry == Some(sb)
                     && let SmemRegionContent::ThreadArray1D {
                         writer_var,
                         stride_bytes,
@@ -2000,7 +2565,7 @@ fn join_lift_states(pre: &LiftState, a: &LiftState, b: &LiftState, pred_label: &
                             synced: *synced,
                         },
                     );
-                } else if pre_repr.as_deref() == Some(sa_repr.as_str())
+                } else if pre_entry == Some(sa)
                     && let SmemRegionContent::ThreadArray1D {
                         writer_var,
                         stride_bytes,
@@ -2023,6 +2588,47 @@ fn join_lift_states(pre: &LiftState, a: &LiftState, b: &LiftState, pred_label: &
                             synced: *synced,
                         },
                     );
+                } else if let (
+                    SmemRegionContent::MmaTileA {
+                        buf: ba,
+                        m_base: ma,
+                        k_base: ka,
+                        dst_offset: oa,
+                        swizzle: swa,
+                        has_lo: lo_a,
+                        has_hi: hi_a,
+                        synced: sync_a,
+                    },
+                    SmemRegionContent::MmaTileA {
+                        buf: bb,
+                        m_base: mb,
+                        k_base: kb,
+                        dst_offset: ob,
+                        swizzle: swb,
+                        has_lo: lo_b,
+                        has_hi: hi_b,
+                        synced: sync_b,
+                    },
+                ) = (sa, sb)
+                    && ba == bb
+                    && ma == mb
+                    && ka == kb
+                    && oa == ob
+                    && swa == swb
+                {
+                    smem.insert(
+                        rid,
+                        SmemRegionContent::MmaTileA {
+                            buf: ba.clone(),
+                            m_base: ma.clone(),
+                            k_base: *ka,
+                            dst_offset: oa.clone(),
+                            swizzle: *swa,
+                            has_lo: *lo_a || *lo_b,
+                            has_hi: *hi_a || *hi_b,
+                            synced: *sync_a && *sync_b,
+                        },
+                    );
                 } else {
                     smem.insert(
                         rid,
@@ -2038,41 +2644,42 @@ fn join_lift_states(pre: &LiftState, a: &LiftState, b: &LiftState, pred_label: &
             }
         }
     }
+    let mut pred_cmps = BTreeMap::new();
+    for (p, ca) in &a.pred_cmps {
+        if b.pred_cmps.get(p) == Some(ca) {
+            pred_cmps.insert(p.clone(), ca.clone());
+        }
+    }
     LiftState {
         regs,
         smem,
         known_preds: pre.known_preds.clone(),
         known_cmps: pre.known_cmps.clone(),
+        pred_cmps,
     }
 }
 
 /// Records proven boolean values for `pred_reg` AND any other predicates strictly implied by its
 /// `CmpKey` (e.g., `tid == 0` implies `tid < 16`, `tid < 8` implies `tid < 16`).
-fn record_branch_pred_facts(
-    st: &mut LiftState,
-    pred_reg: &str,
-    truth: bool,
-    pred_cmps: &BTreeMap<String, CmpKey>,
-) {
+fn record_branch_pred_facts(st: &mut LiftState, pred_reg: &str, truth: bool) {
     st.known_preds.insert(pred_reg.to_string(), truth);
-    let Some(base_cmp) = pred_cmps.get(pred_reg) else {
+    let Some(base_cmp) = st.pred_cmps.get(pred_reg).cloned() else {
         return;
     };
-    let active_cmp = if truth {
-        base_cmp.clone()
-    } else {
-        base_cmp.negated()
-    };
+    let active_cmp = if truth { base_cmp } else { base_cmp.negated() };
     st.known_cmps.push(active_cmp.clone());
 
     // Propagate simple monotone single-variable upper-bound implications (`v == 0` or `v < c1` => `v < c2` / `!(v >= c2)`).
-    for (other_p, other_cmp) in pred_cmps {
-        if other_p == pred_reg {
-            continue;
-        }
-        if let Some(implied) = cmp_implies_other(&active_cmp, other_cmp) {
-            st.known_preds.insert(other_p.clone(), implied);
-        }
+    let implied_updates: Vec<(String, bool)> = st
+        .pred_cmps
+        .iter()
+        .filter(|(other_p, _)| other_p.as_str() != pred_reg)
+        .filter_map(|(other_p, other_cmp)| {
+            cmp_implies_other(&active_cmp, other_cmp).map(|imp| (other_p.clone(), imp))
+        })
+        .collect();
+    for (other_p, implied) in implied_updates {
+        st.known_preds.insert(other_p, implied);
     }
 }
 
@@ -2128,7 +2735,6 @@ fn lift_canonical_loop(
         buffer_cols: ctx.buffer_cols.clone(),
         stores: BTreeMap::new(),
         int_load_bufs: ctx.int_load_bufs.clone(),
-        pred_cmps: ctx.pred_cmps.clone(),
         budget_exhausted: false,
     };
 
@@ -2317,7 +2923,6 @@ fn fold_additive_recurrence(
         AlgExpr::Binary(BinOp::Mul, a, b) if a != b => AlgExpr::Contract {
             lhs: a.clone(),
             rhs: b.clone(),
-            mma_tile: false,
         },
         _ => AlgExpr::Reduce {
             kind: ReduceAlg::Sum,
@@ -2425,8 +3030,8 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                 .iter()
                 .find_map(|&(vid, _)| ctx.int_load_bufs.get(&vid).cloned());
 
-            let make_lane = |lane: i64| -> RegState {
-                let col_k = base_col.add_const(lane);
+            let make_lane = |lane_col_offset: i64, lane_width_bytes: u32| -> RegState {
+                let col_k = base_col.add_const(lane_col_offset);
                 let expr = if let Some(ref idx_b) = gather_idx_buf {
                     AlgExpr::Gather {
                         table: site.buf_name.clone(),
@@ -2439,17 +3044,28 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                         buf: site.buf_name.clone(),
                         row: base_row.clone(),
                         col: col_k,
+                        width_bytes: lane_width_bytes,
                     }
                 };
                 RegState::from_expr(expr)
             };
 
             match inst.operands.first() {
-                Some(Operand::Reg(dst)) => write_reg(dst, make_lane(0), inst, state),
-                Some(Operand::Tuple(items)) => {
+                Some(Operand::Reg(dst)) => {
+                    write_reg(dst, make_lane(0, site.width_bytes), inst, state);
+                }
+                Some(Operand::Tuple(items)) if !items.is_empty() => {
+                    let n = items.len() as i64;
+                    let per_item_elems = (i64::from(site.width_elems) / n).max(1);
+                    let per_item_bytes = (site.width_bytes / (items.len() as u32)).max(1);
                     for (k, it) in items.iter().enumerate() {
                         if let Operand::Reg(dst) = it {
-                            write_reg(dst, make_lane(k as i64), inst, state);
+                            write_reg(
+                                dst,
+                                make_lane((k as i64) * per_item_elems, per_item_bytes),
+                                inst,
+                                state,
+                            );
                         }
                     }
                 }
@@ -2463,8 +3079,14 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
             let Some(site) = ctx.lowered.sites.global_sites.get(&inst.line) else {
                 return;
             };
-            let base_row = LinKey::from_expr(&site.row);
-            let base_col = LinKey::from_expr(&site.col);
+            let base_row = state.simplify_linkey_with_cta_eqs(
+                &LinKey::from_expr(&site.row),
+                &ctx.lowered.var_table,
+            );
+            let base_col = state.simplify_linkey_with_cta_eqs(
+                &LinKey::from_expr(&site.col),
+                &ctx.lowered.var_table,
+            );
             let guard_wrap = |e: AlgExpr| -> AlgExpr {
                 if let Some(g) = &inst.guard {
                     let pred = if g.negated {
@@ -2484,23 +3106,33 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                 }
             };
             match inst.operands.get(1) {
-                Some(Operand::Tuple(items)) => {
+                Some(Operand::Tuple(items)) if !items.is_empty() => {
+                    let per_item_elems =
+                        (i64::from(site.width_elems) / (items.len() as i64)).max(1);
                     // Check EVERY vector lane `k in 0..vec_len` distinctly!
                     for (k, it) in items.iter().enumerate() {
-                        let e = guard_wrap(eval_operand(it, state).expr);
+                        let raw = state.simplify_with_cta_eqs(
+                            &eval_operand(it, state).expr,
+                            &ctx.lowered.var_table,
+                        );
+                        let e = guard_wrap(raw);
                         ctx.stores
                             .entry(site.buf_name.clone())
                             .or_default()
                             .push(RecordedStore {
                                 line: inst.line,
                                 dst_row: base_row.clone(),
-                                dst_col: base_col.add_const(k as i64),
+                                dst_col: base_col.add_const((k as i64) * per_item_elems),
                                 expr: e,
                             });
                     }
                 }
                 Some(val_op) => {
-                    let e = guard_wrap(eval_operand(val_op, state).expr);
+                    let raw = state.simplify_with_cta_eqs(
+                        &eval_operand(val_op, state).expr,
+                        &ctx.lowered.var_table,
+                    );
+                    let e = guard_wrap(raw);
                     ctx.stores
                         .entry(site.buf_name.clone())
                         .or_default()
@@ -2521,33 +3153,36 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
         {
             if let Some(cp) = ctx.lowered.sites.cp_async_sites.get(&inst.line) {
                 let off_key = LinKey::from_expr(&cp.dst_byte_offset);
-                let src_expr = AlgExpr::Load {
-                    buf: cp.src_buf_name.clone(),
-                    row: LinKey::from_expr(&cp.src_row),
-                    col: LinKey::from_expr(&cp.src_col),
-                };
-                if let Some((v, stride, base)) = off_key.single_var_affine()
-                    && stride > 0
-                {
-                    state.smem.insert(
-                        cp.dst_region_id,
-                        SmemRegionContent::ThreadArray1D {
-                            writer_var: v,
-                            stride_bytes: stride,
-                            base_bytes: base,
-                            expr: src_expr,
-                            valid_lt: None,
-                            synced: false,
-                        },
-                    );
+                let vars = &ctx.lowered.var_table;
+                if let Some(tile) = try_lift_cp_async_mma_tile_a(cp, &off_key, state, vars) {
+                    state.smem.insert(cp.dst_region_id, tile);
                 } else {
-                    state.smem.insert(
-                        cp.dst_region_id,
-                        SmemRegionContent::Tile2D {
-                            buf: cp.src_buf_name.clone(),
-                            synced: false,
-                        },
-                    );
+                    let src_expr = AlgExpr::Load {
+                        buf: cp.src_buf_name.clone(),
+                        row: LinKey::from_expr(&cp.src_row),
+                        col: LinKey::from_expr(&cp.src_col),
+                        width_bytes: cp.dst_width_bytes,
+                    };
+                    if let Some((v, stride, base)) = off_key.single_var_affine()
+                        && stride > 0
+                    {
+                        state.smem.insert(
+                            cp.dst_region_id,
+                            SmemRegionContent::ThreadArray1D {
+                                writer_var: v,
+                                stride_bytes: stride,
+                                base_bytes: base,
+                                expr: src_expr,
+                                valid_lt: None,
+                                synced: false,
+                            },
+                        );
+                    } else {
+                        state.smem.insert(
+                            cp.dst_region_id,
+                            SmemRegionContent::Opaque("unrecognized cp.async layout".to_string()),
+                        );
+                    }
                 }
             }
         }
@@ -2558,7 +3193,40 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
         {
             if let Some(sm) = ctx.lowered.sites.shared_sites.get(&inst.line) {
                 let off_key = LinKey::from_expr(&sm.byte_offset);
-                let synced = sm.is_cluster_async;
+                let vars = &ctx.lowered.var_table;
+                // Async cluster stores remain unsynced until `mbarrier.try_wait` + `bar.sync`!
+                let synced = false;
+                if let Some(ref dest_rank_expr) = sm.dest_rank {
+                    let dest_rank = LinKey::from_expr(dest_rank_expr);
+                    let content = match inst.operands.get(1) {
+                        Some(val_op) => {
+                            let expr = eval_operand(val_op, state).expr;
+                            if let Some(rank_var) = vars.id_of("cluster_ctarank")
+                                && let Some((v, stride, base)) = off_key.single_var_affine()
+                                && v == rank_var
+                                && stride >= i64::from(sm.width_bytes)
+                            {
+                                SmemRegionContent::ClusterSlotMap {
+                                    rank_var,
+                                    dest_rank,
+                                    stride_bytes: stride,
+                                    base_bytes: base,
+                                    expr,
+                                    synced: false,
+                                }
+                            } else {
+                                SmemRegionContent::Opaque(
+                                    "non-canonical cluster DSMEM slot offset".to_string(),
+                                )
+                            }
+                        }
+                        None => {
+                            SmemRegionContent::Opaque("missing cluster store value".to_string())
+                        }
+                    };
+                    state.smem.insert(sm.region_id, content);
+                    return;
+                }
                 match inst.operands.get(1) {
                     Some(Operand::Tuple(items)) if !items.is_empty() => {
                         let elem_b = i64::from(sm.width_bytes) / (items.len() as i64).max(1);
@@ -2578,21 +3246,17 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                                     synced,
                                 },
                             );
+                        } else if let Some(tile) =
+                            try_lift_st_shared_v4_mma_tile_a(items, sm, &off_key, state, vars)
+                        {
+                            state.smem.insert(sm.region_id, tile);
                         } else {
-                            let first_e = eval_operand(&items[0], state).expr;
-                            let mut bufs = BTreeSet::new();
-                            first_e.collect_bufs(&mut bufs);
-                            let content = if bufs.len() == 1 {
-                                SmemRegionContent::Tile2D {
-                                    buf: bufs.into_iter().next().unwrap_or_default().to_string(),
-                                    synced,
-                                }
-                            } else {
+                            state.smem.insert(
+                                sm.region_id,
                                 SmemRegionContent::Opaque(
                                     "uninvertible vector smem store".to_string(),
-                                )
-                            };
-                            state.smem.insert(sm.region_id, content);
+                                ),
+                            );
                         }
                     }
                     Some(val_op) => {
@@ -2627,17 +3291,10 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                                     SmemRegionContent::Opaque("mixed smem store modes".to_string());
                             }
                         } else {
-                            let mut bufs = BTreeSet::new();
-                            expr.collect_bufs(&mut bufs);
-                            let content = if bufs.len() == 1 {
-                                SmemRegionContent::Tile2D {
-                                    buf: bufs.into_iter().next().unwrap_or_default().to_string(),
-                                    synced,
-                                }
-                            } else {
-                                SmemRegionContent::Opaque("non-affine smem store".to_string())
-                            };
-                            state.smem.insert(sm.region_id, content);
+                            state.smem.insert(
+                                sm.region_id,
+                                SmemRegionContent::Opaque("non-affine smem store".to_string()),
+                            );
                         }
                     }
                     None => {}
@@ -2661,35 +3318,40 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
             }
         }
         "ldmatrix" => {
-            let rv = if let Some(sm) = ctx.lowered.sites.shared_sites.get(&inst.line)
-                && let Some(content) = state.smem.get(&sm.region_id)
+            let frags: Option<[AlgExpr; 4]> = if let Some(sm) =
+                ctx.lowered.sites.shared_sites.get(&inst.line)
+                && let Some(SmemRegionContent::MmaTileA {
+                    buf,
+                    m_base,
+                    k_base,
+                    dst_offset,
+                    swizzle,
+                    has_lo: true,
+                    has_hi: true,
+                    synced: true,
+                }) = state.smem.get(&sm.region_id)
+                && LinKey::from_expr(&sm.byte_offset) == *dst_offset
+                && sm.swizzle.map(|(k, _, rb)| (k, rb)) == *swizzle
             {
-                match content {
-                    SmemRegionContent::Tile2D {
-                        buf, synced: true, ..
-                    } => RegState::from_expr(AlgExpr::TileFrag { buf: buf.clone() }),
-                    SmemRegionContent::ThreadArray1D {
-                        expr, synced: true, ..
-                    } => {
-                        let mut bufs = BTreeSet::new();
-                        expr.collect_bufs(&mut bufs);
-                        if bufs.len() == 1 {
-                            RegState::from_expr(AlgExpr::TileFrag {
-                                buf: bufs.into_iter().next().unwrap_or_default().to_string(),
-                            })
-                        } else {
-                            RegState::opaque("ldmatrix from multi-buffer smem")
-                        }
-                    }
-                    _ => RegState::opaque("ldmatrix from unsynced or uninitialized region"),
-                }
+                Some([0u8, 1, 2, 3].map(|slot| AlgExpr::LdmatrixFragA {
+                    buf: buf.clone(),
+                    m_base: m_base.clone(),
+                    k_base: *k_base,
+                    slot,
+                }))
             } else {
-                RegState::opaque("ldmatrix from unwritten region")
+                None
             };
             if let Some(Operand::Tuple(items)) = inst.operands.first() {
-                for it in items {
+                for (idx, it) in items.iter().enumerate() {
                     if let Operand::Reg(dst) = it {
-                        write_reg(dst, rv.clone(), inst, state);
+                        let rv = match (&frags, items.len()) {
+                            (Some(fs), 4) => RegState::from_expr(fs[idx].clone()),
+                            _ => RegState::opaque(
+                                "ldmatrix missing verified synced MmaTileA or swizzle/offset match",
+                            ),
+                        };
+                        write_reg(dst, rv, inst, state);
                     }
                 }
             }
@@ -2775,7 +3437,7 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
             ) {
                 let va = eval_operand(a, state);
                 let vb = eval_operand(b, state);
-                let expr = try_fold_peer_reduce(&va, &vb, ReduceAlg::Sum)
+                let expr = try_fold_peer_reduce(&va, &vb, ReduceAlg::Sum, &ctx.lowered.var_table)
                     .unwrap_or_else(|| mk_add(va.expr, vb.expr));
                 write_reg(dst, RegState::from_expr(expr), inst, state);
             }
@@ -2909,7 +3571,7 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
             ) {
                 let va = eval_operand(a, state);
                 let vb = eval_operand(b, state);
-                let expr = try_fold_peer_reduce(&va, &vb, ReduceAlg::Max)
+                let expr = try_fold_peer_reduce(&va, &vb, ReduceAlg::Max, &ctx.lowered.var_table)
                     .unwrap_or_else(|| mk_max(va.expr, vb.expr));
                 write_reg(dst, RegState::from_expr(expr), inst, state);
             }
@@ -2953,14 +3615,15 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
             }
         }
         "mma" => {
-            eval_mma(inst, state);
+            eval_mma(inst, state, ctx);
         }
         "setp" => {
             if let (Some(Operand::Reg(p)), Some(cmp)) = (
                 inst.operands.first(),
                 ctx.lowered.sites.setp_cmps.get(&inst.line),
             ) {
-                ctx.pred_cmps
+                state
+                    .pred_cmps
                     .insert(p.clone(), CmpKey::from_linear_cmp(cmp));
                 state.known_preds.remove(p);
             }
@@ -3004,31 +3667,34 @@ fn read_smem_region(content: &SmemRegionContent, read_off: &LinKey, state: &Lift
                 && base == 0
                 && !slots.is_empty()
             {
-                let mut ref_buf: Option<(String, LinKey)> = None;
+                let mut ref_buf: Option<(String, LinKey, u32)> = None;
                 let mut uniform_ok = true;
                 for k in 0..(slots.len() as i64) {
                     let expected_off = k * *elem_bytes;
                     match slots.get(&expected_off) {
-                        Some(AlgExpr::Load { buf, row, col }) if col.as_const() == Some(k) => {
-                            if let Some((rb, rr)) = &ref_buf {
-                                if rb != buf || rr != row {
+                        Some(AlgExpr::Load {
+                            buf,
+                            row,
+                            col,
+                            width_bytes,
+                        }) if col.as_const() == Some(k) => {
+                            if let Some((rb, rr, rw)) = &ref_buf {
+                                if rb != buf || rr != row || rw != width_bytes {
                                     uniform_ok = false;
                                 }
                             } else {
-                                ref_buf = Some((buf.clone(), row.clone()));
+                                ref_buf = Some((buf.clone(), row.clone(), *width_bytes));
                             }
                         }
                         _ => uniform_ok = false,
                     }
                 }
-                if uniform_ok && let Some((buf, row)) = ref_buf {
+                if uniform_ok && let Some((buf, row, width_bytes)) = ref_buf {
                     return RegState::from_expr(AlgExpr::Load {
                         buf,
                         row,
-                        col: LinKey {
-                            terms: vec![(idx_var, 1)],
-                            constant: 0,
-                        },
+                        col: LinKey::var(idx_var),
+                        width_bytes,
                     });
                 }
             }
@@ -3061,10 +3727,7 @@ fn read_smem_region(content: &SmemRegionContent, read_off: &LinKey, state: &Lift
                 terms: idx_terms,
                 constant: rel.constant / *stride_bytes,
             };
-            let writer_key = LinKey {
-                terms: vec![(*writer_var, 1)],
-                constant: 0,
-            };
+            let writer_key = LinKey::var(*writer_var);
             let diff = idx.sub(&writer_key);
             if let Some(limit) = *valid_lt {
                 let in_slice = if let Some(c) = idx.as_const() {
@@ -3091,19 +3754,56 @@ fn read_smem_region(content: &SmemRegionContent, read_off: &LinKey, state: &Lift
             }
             rv
         }
-        SmemRegionContent::Tile2D {
-            buf, synced: true, ..
-        } => RegState::from_expr(AlgExpr::TileFrag { buf: buf.clone() }),
-        SmemRegionContent::Tile2D { synced: false, .. } => {
-            RegState::opaque("tile read before sync")
+        SmemRegionContent::ClusterSlotMap {
+            rank_var,
+            dest_rank,
+            stride_bytes,
+            base_bytes,
+            expr,
+            synced,
+        } => {
+            if !synced {
+                return RegState::opaque("cluster DSMEM load before mbarrier wait and bar.sync");
+            }
+            let Some(c) = read_off.as_const() else {
+                return RegState::opaque("dynamic offset read from cluster DSMEM slot map");
+            };
+            let rel = c - *base_bytes;
+            if *stride_bytes <= 0 || rel < 0 || rel % *stride_bytes != 0 {
+                return RegState::opaque("misaligned cluster DSMEM slot read");
+            }
+            let writer_rank = rel / *stride_bytes;
+            let Some(reader_rank) = state.proven_var_const(*rank_var) else {
+                return RegState::opaque(
+                    "cluster DSMEM read without proven reader cluster_ctarank",
+                );
+            };
+            let routed_to = dest_rank
+                .subst_var(*rank_var, &LinKey::const_val(writer_rank))
+                .as_const();
+            if routed_to != Some(reader_rank) {
+                return RegState::opaque(format!(
+                    "cluster DSMEM slot for writer rank {writer_rank} targets {routed_to:?}, not reader rank {reader_rank}"
+                ));
+            }
+            RegState::from_expr(expr.subst_coord_var(*rank_var, &LinKey::const_val(writer_rank)))
+        }
+        SmemRegionContent::MmaTileA { .. } => {
+            RegState::opaque("scalar ld.shared from MmaTileA region (expected ldmatrix)")
         }
         SmemRegionContent::Opaque(r) => RegState::opaque(r.clone()),
     }
 }
 
 /// Folds ONLY genuine cross-lane butterfly XOR or power-of-2 tree reductions (tracking exact
-/// `covered_mask`; rejects same-lane `x + x`!).
-fn try_fold_peer_reduce(a: &RegState, b: &RegState, kind: ReduceAlg) -> Option<AlgExpr> {
+/// `covered_mask` and `reduced_var`; rejects same-lane `x + x` and constant-slot tree adds!).
+fn try_fold_peer_reduce(
+    a: &RegState,
+    b: &RegState,
+    kind: ReduceAlg,
+    vars: &VarTable,
+) -> Option<AlgExpr> {
+    let lane_var = vars.id_of("laneid");
     // 1. Warp butterfly `shfl.sync.bfly` with power-of-2 XOR distance `d`.
     let try_shfl = |local: &RegState, peer: &RegState| -> Option<AlgExpr> {
         let d = peer.shfl_bfly_xor?;
@@ -3112,15 +3812,18 @@ fn try_fold_peer_reduce(a: &RegState, b: &RegState, kind: ReduceAlg) -> Option<A
                 AlgExpr::PartialReduce {
                     kind: k1,
                     base: b1,
+                    reduced_var: v1,
                     covered_mask: m1,
                 },
                 AlgExpr::PartialReduce {
                     kind: k2,
                     base: b2,
+                    reduced_var: v2,
                     covered_mask: m2,
                 },
             ) if *k1 == kind
                 && *k2 == kind
+                && *v1 == *v2
                 && *m1 == *m2
                 && (*m1 & d) == 0
                 && expr_equal_approx(b1, b2) =>
@@ -3128,6 +3831,7 @@ fn try_fold_peer_reduce(a: &RegState, b: &RegState, kind: ReduceAlg) -> Option<A
                 Some(AlgExpr::PartialReduce {
                     kind,
                     base: b1.clone(),
+                    reduced_var: *v1,
                     covered_mask: *m1 | d,
                 })
             }
@@ -3137,6 +3841,7 @@ fn try_fold_peer_reduce(a: &RegState, b: &RegState, kind: ReduceAlg) -> Option<A
                 Some(AlgExpr::PartialReduce {
                     kind,
                     base: Box::new(e1.clone()),
+                    reduced_var: lane_var,
                     covered_mask: d,
                 })
             }
@@ -3163,23 +3868,31 @@ fn try_fold_peer_reduce(a: &RegState, b: &RegState, kind: ReduceAlg) -> Option<A
                 constant: delta,
             },
         );
-        if !expr_equal_approx(&shifted_local, &peer.expr) {
+        // Reject constant expressions that do not actually vary along `var_id`!
+        if expr_equal_approx(&local.expr, &shifted_local)
+            || !expr_equal_approx(&shifted_local, &peer.expr)
+        {
             return None;
         }
         match &local.expr {
             AlgExpr::PartialReduce {
                 kind: k1,
                 base,
+                reduced_var,
                 covered_mask,
-            } if *k1 == kind && (*covered_mask & d) == 0 => Some(AlgExpr::PartialReduce {
-                kind,
-                base: base.clone(),
-                covered_mask: *covered_mask | d,
-            }),
+            } if *k1 == kind && *reduced_var == Some(var_id) && (*covered_mask & d) == 0 => {
+                Some(AlgExpr::PartialReduce {
+                    kind,
+                    base: base.clone(),
+                    reduced_var: Some(var_id),
+                    covered_mask: *covered_mask | d,
+                })
+            }
             other if !matches!(other, AlgExpr::PartialReduce { .. }) => {
                 Some(AlgExpr::PartialReduce {
                     kind,
                     base: Box::new(other.clone()),
+                    reduced_var: Some(var_id),
                     covered_mask: d,
                 })
             }
@@ -3189,90 +3902,695 @@ fn try_fold_peer_reduce(a: &RegState, b: &RegState, kind: ReduceAlg) -> Option<A
     try_tree(a, b).or_else(|| try_tree(b, a))
 }
 
-fn eval_mma(inst: &PtxInst, state: &mut LiftState) {
-    let (Some(d_op), Some(a_op), Some(b_op), Some(c_op)) = (
-        inst.operands.first(),
-        inst.operands.get(1),
-        inst.operands.get(2),
-        inst.operands.get(3),
-    ) else {
+/// Returns `Some(true)` if `cmp` is exact `laneid < 16`, `Some(false)` if exact `laneid >= 16`.
+fn is_lane_lt_16_cmp(cmp: &CmpKey, vars: &VarTable) -> Option<bool> {
+    let lane_norm = atomic_var_key(vars, "laneid")?;
+    let lhs_n = cmp.lhs.normalize_atomic(vars);
+    let rhs_n = cmp.rhs.normalize_atomic(vars);
+    if lhs_n == lane_norm && rhs_n.as_const() == Some(16) {
+        return match cmp.op {
+            CmpOp::Lt => Some(true),
+            CmpOp::Ge => Some(false),
+            _ => None,
+        };
+    }
+    if rhs_n == lane_norm && lhs_n.as_const() == Some(16) {
+        return match cmp.op {
+            CmpOp::Gt => Some(true),
+            CmpOp::Le => Some(false),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn try_lift_cp_async_mma_tile_a(
+    cp: &crate::ptx::lower::CpAsyncSiteMeta,
+    off_key: &LinKey,
+    state: &LiftState,
+    vars: &VarTable,
+) -> Option<SmemRegionContent> {
+    if cp.dst_width_bytes != 16 || cp.width_elems != 8 {
+        return None;
+    }
+    let lane_norm = atomic_var_key(vars, "laneid")?;
+    let half = state
+        .known_cmps
+        .iter()
+        .find_map(|c| is_lane_lt_16_cmp(c, vars))?;
+    let src_row_n = LinKey::from_expr(&cp.src_row).normalize_atomic(vars);
+    let src_col_c = LinKey::from_expr(&cp.src_col)
+        .normalize_atomic(vars)
+        .as_const()?;
+    if half {
+        let m_base = src_row_n.sub(&lane_norm);
+        if !m_base.is_cta_uniform(vars) || src_col_c < 0 {
+            return None;
+        }
+        Some(SmemRegionContent::MmaTileA {
+            buf: cp.src_buf_name.clone(),
+            m_base,
+            k_base: src_col_c,
+            dst_offset: off_key.clone(),
+            swizzle: cp.dst_swizzle,
+            has_lo: true,
+            has_hi: false,
+            synced: false,
+        })
+    } else {
+        let m_base = src_row_n.sub(&lane_norm).add_const(16);
+        let k_base = src_col_c - 8;
+        if !m_base.is_cta_uniform(vars) || k_base < 0 {
+            return None;
+        }
+        Some(SmemRegionContent::MmaTileA {
+            buf: cp.src_buf_name.clone(),
+            m_base,
+            k_base,
+            dst_offset: off_key.clone(),
+            swizzle: cp.dst_swizzle,
+            has_lo: false,
+            has_hi: true,
+            synced: false,
+        })
+    }
+}
+
+fn try_lift_st_shared_v4_mma_tile_a(
+    items: &[Operand],
+    sm: &crate::ptx::lower::SharedSiteMeta,
+    off_key: &LinKey,
+    state: &LiftState,
+    vars: &VarTable,
+) -> Option<SmemRegionContent> {
+    if sm.width_bytes != 16 || items.len() != 4 {
+        return None;
+    }
+    let lane_norm = atomic_var_key(vars, "laneid")?;
+    let mut tile_key: Option<(String, LinKey, i64)> = None;
+    for (k, it) in items.iter().enumerate() {
+        let AlgExpr::Select { pred, t_val, f_val } = eval_operand(it, state).expr else {
+            return None;
+        };
+        let (neg, base_p) = match pred.strip_prefix('!') {
+            Some(b) => (true, b),
+            None => (false, pred.as_str()),
+        };
+        let base_cmp = state.pred_cmps.get(base_p)?;
+        let eff_cmp = if neg {
+            base_cmp.negated()
+        } else {
+            base_cmp.clone()
+        };
+        let is_lo_true = is_lane_lt_16_cmp(&eff_cmp, vars)?;
+        let (lo_e, hi_e) = if is_lo_true {
+            (t_val.as_ref(), f_val.as_ref())
+        } else {
+            (f_val.as_ref(), t_val.as_ref())
+        };
+        let (
+            AlgExpr::Load {
+                buf: b_lo,
+                row: r_lo,
+                col: c_lo,
+                width_bytes: 4,
+            },
+            AlgExpr::Load {
+                buf: b_hi,
+                row: r_hi,
+                col: c_hi,
+                width_bytes: 4,
+            },
+        ) = (lo_e, hi_e)
+        else {
+            return None;
+        };
+        if b_lo != b_hi {
+            return None;
+        }
+        let m_lo = r_lo.normalize_atomic(vars).sub(&lane_norm);
+        let m_hi = r_hi.normalize_atomic(vars).sub(&lane_norm).add_const(16);
+        if m_lo != m_hi || !m_lo.is_cta_uniform(vars) {
+            return None;
+        }
+        let k_lo = c_lo.normalize_atomic(vars).as_const()?;
+        let k_hi = c_hi.normalize_atomic(vars).as_const()?;
+        let k_base = k_lo - 2 * (k as i64);
+        if k_base < 0 || k_hi != k_base + 8 + 2 * (k as i64) {
+            return None;
+        }
+        if let Some((ref eb, ref em, ek)) = tile_key {
+            if eb != b_lo || em != &m_lo || ek != k_base {
+                return None;
+            }
+        } else {
+            tile_key = Some((b_lo.clone(), m_lo, k_base));
+        }
+    }
+    let (buf, m_base, k_base) = tile_key?;
+    Some(SmemRegionContent::MmaTileA {
+        buf,
+        m_base,
+        k_base,
+        dst_offset: off_key.clone(),
+        swizzle: sm.swizzle.map(|(k, _, rb)| (k, rb)),
+        has_lo: true,
+        has_hi: true,
+        synced: false,
+    })
+}
+
+fn spec_buf_dtype(name: &str, spec: &OpSpec) -> Option<SpecDType> {
+    spec.params.iter().find_map(|p| match p {
+        ParamSpec::Buffer {
+            name: bn, dtype, ..
+        } if bn == name => Some(*dtype),
+        _ => None,
+    })
+}
+
+fn is_zero_zero_scale_selector(op: Option<&Operand>) -> bool {
+    matches!(
+        op,
+        Some(Operand::Tuple(items))
+            if items.len() == 2
+                && matches!(items[0], Operand::ImmInt(0))
+                && matches!(items[1], Operand::ImmInt(0))
+    )
+}
+
+fn eval_mma(inst: &PtxInst, state: &mut LiftState, ctx: &LiftCtx<'_>) {
+    let Some(Operand::Tuple(d_items)) = inst.operands.first() else {
         return;
     };
-    let extract_tuple_buf = |op: &Operand| -> AlgExpr {
-        match op {
-            Operand::Tuple(items) if !items.is_empty() => {
-                // Verify ALL fragment registers in the tuple carry the same buffer provenance!
-                let first = eval_operand(&items[0], state).expr;
-                let mut first_bufs = BTreeSet::new();
-                first.collect_bufs(&mut first_bufs);
-                for it in &items[1..] {
-                    let e = eval_operand(it, state).expr;
-                    let mut bs = BTreeSet::new();
-                    e.collect_bufs(&mut bs);
-                    if bs != first_bufs || e.has_opaque().is_some() {
-                        return AlgExpr::Opaque("inconsistent MMA fragment tuple".to_string());
-                    }
-                }
-                first
+    let fail_d = |st: &mut LiftState, reason: &str| {
+        for it in d_items {
+            if let Operand::Reg(r) = it {
+                write_reg(r, RegState::opaque(reason), inst, st);
             }
-            _ => eval_operand(op, state).expr,
         }
     };
 
-    let mut lhs = extract_tuple_buf(a_op);
-    let mut rhs = extract_tuple_buf(b_op);
-    let acc = match c_op {
-        Operand::Tuple(items) if !items.is_empty() => eval_operand(&items[0], state).expr,
-        _ => eval_operand(c_op, state).expr,
+    if d_items.len() != 4 {
+        fail_d(state, "mma output tuple must have 4 registers");
+        return;
+    }
+    let (
+        Some(Operand::Tuple(a_items)),
+        Some(Operand::Tuple(b_items)),
+        Some(Operand::Tuple(c_items)),
+    ) = (
+        inst.operands.get(1),
+        inst.operands.get(2),
+        inst.operands.get(3),
+    )
+    else {
+        fail_d(state, "mma requires tuple A, B, and C operands");
+        return;
     };
+    if a_items.len() != 4 || b_items.len() != 2 || c_items.len() != 4 {
+        fail_d(state, "mma operand tuple arity mismatch for m16n8");
+        return;
+    }
+    if !inst.has_modifier("row") || !inst.has_modifier("col") {
+        fail_d(state, "mma must use canonical .row.col layout");
+        return;
+    }
 
+    let vars = &ctx.lowered.var_table;
+    let (Some(gid), Some(b1), Some(b0)) = (
+        atomic_var_key(vars, "lane_group"),
+        atomic_var_key(vars, "lane_bit1"),
+        atomic_var_key(vars, "lane_bit0"),
+    ) else {
+        fail_d(state, "missing lane coordinate basis for mma");
+        return;
+    };
+    let tid4 = b1.scale(2).add(&b0);
+
+    // 1. Validate MMA instruction variant and modifier contract.
     let quant_fmt = if inst.modifiers.iter().any(|m| m.contains("mxf4nvf4")) {
+        let ok = inst.has_modifier("block_scale")
+            && inst.modifiers.iter().any(|m| m == "scale_vec::4X")
+            && inst.has_modifier("m16n8k64")
+            && inst
+                .modifiers
+                .iter()
+                .filter(|m| m.as_str() == "e2m1")
+                .count()
+                == 2
+            && inst.has_modifier("ue4m3");
+        if !ok {
+            fail_d(state, "nvfp4 mma modifier mismatch");
+            return;
+        }
         Some(BlockQuantFormat::Nvfp4Ue4m3B16)
     } else if inst.modifiers.iter().any(|m| m.contains("mxf8f6f4")) {
+        let ok = inst.has_modifier("block_scale")
+            && inst.modifiers.iter().any(|m| m == "scale_vec::1X")
+            && inst.has_modifier("m16n8k32")
+            && inst
+                .modifiers
+                .iter()
+                .filter(|m| m.as_str() == "e4m3")
+                .count()
+                == 2
+            && inst.has_modifier("ue8m0");
+        if !ok {
+            fail_d(state, "mxfp8 mma modifier mismatch");
+            return;
+        }
         Some(BlockQuantFormat::Mxfp8Ue8m0B32)
     } else {
+        let ok = inst.has_modifier("m16n8k16")
+            && (inst
+                .modifiers
+                .iter()
+                .filter(|m| m.as_str() == "bf16")
+                .count()
+                == 2
+                || inst
+                    .modifiers
+                    .iter()
+                    .filter(|m| m.as_str() == "f16")
+                    .count()
+                    == 2);
+        if !ok {
+            fail_d(
+                state,
+                "unsupported or malformed non-block-scaled mma modifiers",
+            );
+            return;
+        }
         None
     };
-    if let Some(fmt) = quant_fmt {
-        let sfa = inst
+
+    let (expected_elem_bytes, col_stride_tid4, col_half_step, k_tile_units) = match quant_fmt {
+        None => (2u32, 2i64, 8i64, 16i64),
+        Some(BlockQuantFormat::Nvfp4Ue4m3B16) | Some(BlockQuantFormat::Mxfp8Ue8m0B32) => {
+            (1u32, 4i64, 16i64, 32i64)
+        }
+    };
+
+    // 2. Verify all 4 A fragment registers (either exact `LdmatrixFragA[0..4]` or exact 4B global Loads).
+    let a_exprs: Vec<AlgExpr> = a_items
+        .iter()
+        .map(|o| eval_operand(o, state).expr)
+        .collect();
+    let (a_buf, m_base, k_base) =
+        if quant_fmt.is_none() && matches!(a_exprs[0], AlgExpr::LdmatrixFragA { .. }) {
+            let AlgExpr::LdmatrixFragA {
+                buf,
+                m_base,
+                k_base,
+                slot: 0,
+            } = &a_exprs[0]
+            else {
+                fail_d(state, "ldmatrix A fragment slot 0 mismatch");
+                return;
+            };
+            for (idx, e) in a_exprs.iter().enumerate() {
+                match e {
+                    AlgExpr::LdmatrixFragA {
+                        buf: b,
+                        m_base: mb,
+                        k_base: kb,
+                        slot,
+                    } if b == buf && mb == m_base && kb == k_base && usize::from(*slot) == idx => {}
+                    _ => {
+                        fail_d(state, "ldmatrix A fragment tuple order or tile mismatch");
+                        return;
+                    }
+                }
+            }
+            (buf.clone(), m_base.clone(), *k_base)
+        } else {
+            let AlgExpr::Load {
+                buf,
+                row: r0,
+                col: c0,
+                width_bytes: 4,
+            } = &a_exprs[0]
+            else {
+                fail_d(
+                    state,
+                    "mma A[0] must be a 4-byte global load or ldmatrix fragment",
+                );
+                return;
+            };
+            let m_base = r0.normalize_atomic(vars).sub(&gid);
+            if !m_base.is_cta_uniform(vars) {
+                fail_d(
+                    state,
+                    "mma A[0] row does not decompose as m_base + lane_group",
+                );
+                return;
+            }
+            let Some(k_base) = c0
+                .normalize_atomic(vars)
+                .sub(&tid4.scale(col_stride_tid4))
+                .as_const()
+            else {
+                fail_d(
+                    state,
+                    "mma A[0] col does not decompose as k_base + stride*tid4",
+                );
+                return;
+            };
+            if k_base < 0 || k_base % k_tile_units != 0 {
+                fail_d(state, "mma A[0] k_base is negative or unaligned to K-tile");
+                return;
+            }
+            let expected_a = [
+                (
+                    m_base.add(&gid),
+                    tid4.scale(col_stride_tid4).add_const(k_base),
+                ),
+                (
+                    m_base.add(&gid).add_const(8),
+                    tid4.scale(col_stride_tid4).add_const(k_base),
+                ),
+                (
+                    m_base.add(&gid),
+                    tid4.scale(col_stride_tid4)
+                        .add_const(k_base + col_half_step),
+                ),
+                (
+                    m_base.add(&gid).add_const(8),
+                    tid4.scale(col_stride_tid4)
+                        .add_const(k_base + col_half_step),
+                ),
+            ];
+            for (idx, (e, (er, ec))) in a_exprs.iter().zip(&expected_a).enumerate() {
+                match e {
+                    AlgExpr::Load {
+                        buf: b,
+                        row,
+                        col,
+                        width_bytes: 4,
+                    } if b == buf
+                        && row.normalize_atomic(vars) == *er
+                        && col.normalize_atomic(vars) == *ec => {}
+                    _ => {
+                        fail_d(
+                            state,
+                            &format!("mma A[{idx}] coordinate/buffer/width mismatch"),
+                        );
+                        return;
+                    }
+                }
+            }
+            (buf.clone(), m_base, k_base)
+        };
+
+    // Verify A buffer storage dtype matches MMA format.
+    let Some(a_dtype) = spec_buf_dtype(&a_buf, ctx.spec) else {
+        fail_d(state, "mma A buffer missing from OpSpec");
+        return;
+    };
+    if a_dtype.elem_bytes() != expected_elem_bytes {
+        fail_d(
+            state,
+            "mma A buffer element width disagrees with instruction",
+        );
+        return;
+    }
+
+    // 3. Verify both B fragment registers (exact 4B global Loads matching A's `k_base`!).
+    let b_exprs: Vec<AlgExpr> = b_items
+        .iter()
+        .map(|o| eval_operand(o, state).expr)
+        .collect();
+    let AlgExpr::Load {
+        buf: b_buf,
+        row: br0,
+        col: bc0,
+        width_bytes: 4,
+    } = &b_exprs[0]
+    else {
+        fail_d(state, "mma B[0] must be a 4-byte global load");
+        return;
+    };
+    let n_base = br0.normalize_atomic(vars).sub(&gid);
+    if !n_base.is_cta_uniform(vars) {
+        fail_d(
+            state,
+            "mma B[0] row does not decompose as n_base + lane_group",
+        );
+        return;
+    }
+    let expected_b = [
+        (
+            n_base.add(&gid),
+            tid4.scale(col_stride_tid4).add_const(k_base),
+        ),
+        (
+            n_base.add(&gid),
+            tid4.scale(col_stride_tid4)
+                .add_const(k_base + col_half_step),
+        ),
+    ];
+    if bc0.normalize_atomic(vars) != expected_b[0].1 {
+        fail_d(state, "mma B[0] column disagrees with A k_base");
+        return;
+    }
+    for (idx, (e, (er, ec))) in b_exprs.iter().zip(&expected_b).enumerate() {
+        match e {
+            AlgExpr::Load {
+                buf: b,
+                row,
+                col,
+                width_bytes: 4,
+            } if b == b_buf
+                && row.normalize_atomic(vars) == *er
+                && col.normalize_atomic(vars) == *ec => {}
+            _ => {
+                fail_d(
+                    state,
+                    &format!("mma B[{idx}] coordinate/buffer/width mismatch"),
+                );
+                return;
+            }
+        }
+    }
+    let Some(b_dtype) = spec_buf_dtype(b_buf, ctx.spec) else {
+        fail_d(state, "mma B buffer missing from OpSpec");
+        return;
+    };
+    if b_dtype.elem_bytes() != expected_elem_bytes {
+        fail_d(
+            state,
+            "mma B buffer element width disagrees with instruction",
+        );
+        return;
+    }
+
+    // 4. Construct verified LHS / RHS operands (including exact block-scale provenance & `{0, 0}` selectors).
+    let (lhs_op, rhs_op) = if let Some(fmt) = quant_fmt {
+        if !is_zero_zero_scale_selector(inst.operands.get(5))
+            || !is_zero_zero_scale_selector(inst.operands.get(7))
+        {
+            fail_d(
+                state,
+                "block-scaled mma requires exact {0, 0} scale selectors",
+            );
+            return;
+        }
+        let (exp_code_dt, exp_scale_dt, exp_scale_w, scale_cols_per_tile) = match fmt {
+            BlockQuantFormat::Nvfp4Ue4m3B16 => (SpecDType::E2m1x2, SpecDType::Ue4m3, 4u32, 4i64),
+            BlockQuantFormat::Mxfp8Ue8m0B32 => (SpecDType::E4m3, SpecDType::Ue8m0, 1u32, 1i64),
+        };
+        if a_dtype != exp_code_dt || b_dtype != exp_code_dt {
+            fail_d(state, "block-scaled mma code buffer dtype mismatch");
+            return;
+        }
+        let sfa_e = inst
             .operands
             .get(4)
             .map(|o| eval_operand(o, state).expr)
             .unwrap_or_else(|| AlgExpr::Opaque("missing mma sfa".to_string()));
-        let sfb = inst
+        let sfb_e = inst
             .operands
             .get(6)
             .map(|o| eval_operand(o, state).expr)
             .unwrap_or_else(|| AlgExpr::Opaque("missing mma sfb".to_string()));
-        lhs = AlgExpr::Dequant {
-            codes: Box::new(lhs),
-            scales: Box::new(sfa),
-            format: fmt,
-            tensor_scale: None,
+        let exp_sfa_row = m_base.add(&gid).add(&b0.scale(8));
+        let exp_sfb_row = n_base.add(&gid);
+        let exp_scale_col = LinKey::const_val((k_base / 32) * scale_cols_per_tile);
+        let AlgExpr::Load {
+            buf: sfa_buf,
+            row: sfa_row,
+            col: sfa_col,
+            width_bytes: sfa_w,
+        } = &sfa_e
+        else {
+            fail_d(state, "block-scaled mma sfa must be a global load");
+            return;
         };
-        rhs = AlgExpr::Dequant {
-            codes: Box::new(rhs),
-            scales: Box::new(sfb),
-            format: fmt,
-            tensor_scale: None,
+        if *sfa_w != exp_scale_w
+            || spec_buf_dtype(sfa_buf, ctx.spec) != Some(exp_scale_dt)
+            || sfa_row.normalize_atomic(vars) != exp_sfa_row
+            || sfa_col.normalize_atomic(vars) != exp_scale_col
+        {
+            fail_d(
+                state,
+                "block-scaled mma sfa coordinate/dtype/width mismatch",
+            );
+            return;
+        }
+        let AlgExpr::Load {
+            buf: sfb_buf,
+            row: sfb_row,
+            col: sfb_col,
+            width_bytes: sfb_w,
+        } = &sfb_e
+        else {
+            fail_d(state, "block-scaled mma sfb must be a global load");
+            return;
         };
-    }
-
-    let prod = AlgExpr::Contract {
-        lhs: Box::new(lhs),
-        rhs: Box::new(rhs),
-        mma_tile: true,
-    };
-    let out_expr = if acc.as_f32() == Some(0.0) || acc == prod {
-        prod
+        if *sfb_w != exp_scale_w
+            || spec_buf_dtype(sfb_buf, ctx.spec) != Some(exp_scale_dt)
+            || sfb_row.normalize_atomic(vars) != exp_sfb_row
+            || sfb_col.normalize_atomic(vars) != exp_scale_col
+        {
+            fail_d(
+                state,
+                "block-scaled mma sfb coordinate/dtype/width mismatch",
+            );
+            return;
+        }
+        let mk_ref = |b: String| AlgExpr::Load {
+            buf: b,
+            row: LinKey::const_val(0),
+            col: LinKey::const_val(0),
+            width_bytes: 0,
+        };
+        (
+            AlgExpr::Dequant {
+                codes: Box::new(mk_ref(a_buf)),
+                scales: Box::new(mk_ref(sfa_buf.clone())),
+                format: fmt,
+                tensor_scale: None,
+            },
+            AlgExpr::Dequant {
+                codes: Box::new(mk_ref(b_buf.clone())),
+                scales: Box::new(mk_ref(sfb_buf.clone())),
+                format: fmt,
+                tensor_scale: None,
+            },
+        )
     } else {
-        mk_add(prod, acc)
+        let expected_float_dt = if inst.has_modifier("bf16") {
+            SpecDType::Bf16
+        } else {
+            SpecDType::F16
+        };
+        if a_dtype != expected_float_dt || b_dtype != expected_float_dt {
+            fail_d(state, "mma A/B buffer dtype disagrees with instruction");
+            return;
+        }
+        (
+            AlgExpr::Load {
+                buf: a_buf,
+                row: LinKey::const_val(0),
+                col: LinKey::const_val(0),
+                width_bytes: 0,
+            },
+            AlgExpr::Load {
+                buf: b_buf.clone(),
+                row: LinKey::const_val(0),
+                col: LinKey::const_val(0),
+                width_bytes: 0,
+            },
+        )
     };
-    if let Operand::Tuple(items) = d_op {
-        for it in items {
-            if let Operand::Reg(r) = it {
-                write_reg(r, RegState::from_expr(out_expr.clone()), inst, state);
+
+    // 5. Inspect ALL 4 C accumulator registers (`c[0..4]`) and enforce strictly disjoint K-ranges!
+    let c_exprs: Vec<AlgExpr> = c_items
+        .iter()
+        .map(|o| eval_operand(o, state).expr)
+        .collect();
+    let new_range = (k_base, k_base + k_tile_units);
+    let k_ranges = if c_exprs.iter().all(|e| e.as_f32() == Some(0.0)) {
+        let mut s = BTreeSet::new();
+        s.insert(new_range);
+        s
+    } else {
+        let AlgExpr::MmaAccFrag {
+            lhs: c_lhs,
+            rhs: c_rhs,
+            m_base: c_m,
+            n_base: c_n,
+            k_ranges: prev_ranges,
+            slot: 0,
+        } = &c_exprs[0]
+        else {
+            fail_d(
+                state,
+                "mma C accumulator registers are neither zero nor matching prior MmaAccFrag",
+            );
+            return;
+        };
+        if c_lhs.as_ref() != &lhs_op
+            || c_rhs.as_ref() != &rhs_op
+            || c_m != &m_base
+            || c_n != &n_base
+        {
+            fail_d(
+                state,
+                "mma C[0] accumulator tile/operands disagree with current mma",
+            );
+            return;
+        }
+        for (idx, ce) in c_exprs.iter().enumerate() {
+            match ce {
+                AlgExpr::MmaAccFrag {
+                    lhs,
+                    rhs,
+                    m_base: mb,
+                    n_base: nb,
+                    k_ranges: kr,
+                    slot,
+                } if lhs.as_ref() == &lhs_op
+                    && rhs.as_ref() == &rhs_op
+                    && mb == &m_base
+                    && nb == &n_base
+                    && kr == prev_ranges
+                    && usize::from(*slot) == idx => {}
+                _ => {
+                    fail_d(
+                        state,
+                        &format!("mma C[{idx}] accumulator register corrupted or slot-mismatched"),
+                    );
+                    return;
+                }
             }
+        }
+        // Reject duplicate or overlapping K-ranges!
+        if prev_ranges
+            .iter()
+            .any(|&(lo, hi)| !(new_range.1 <= lo || new_range.0 >= hi))
+        {
+            fail_d(state, "duplicate or overlapping MMA K-tile range");
+            return;
+        }
+        let mut merged = prev_ranges.clone();
+        merged.insert(new_range);
+        merged
+    };
+
+    // 6. Write distinct slot-tagged `MmaAccFrag` (`slot = 0..4`) into `d[0..4]`.
+    for (idx, it) in d_items.iter().enumerate() {
+        if let Operand::Reg(r) = it {
+            let frag = AlgExpr::MmaAccFrag {
+                lhs: Box::new(lhs_op.clone()),
+                rhs: Box::new(rhs_op.clone()),
+                m_base: m_base.clone(),
+                n_base: n_base.clone(),
+                k_ranges: k_ranges.clone(),
+                slot: idx as u8,
+            };
+            write_reg(r, RegState::from_expr(frag), inst, state);
         }
     }
 }
@@ -4191,6 +5509,7 @@ fn eval_loop_body_sym(
                         buf: site.buf_name.clone(),
                         row: LinKey::from_expr(&site.row),
                         col: LinKey::from_expr(&site.col),
+                        width_bytes: site.width_bytes,
                     }
                 };
                 regs.insert(dst.clone(), expr);

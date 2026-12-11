@@ -1,0 +1,19 @@
+id: no-allow-disallowed-lint
+valid:
+  - |
+    #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn ok() {}
+invalid:
+  - |
+    #[allow(clippy::disallowed_types)]
+    pub fn bad1() {}
+  - |
+    #[expect(clippy::disallowed_methods)]
+    pub fn bad2() {}
+  - |
+    #![allow(clippy::all)]
+    pub fn bad3() {}
+  - |
+    #[allow(warnings)]
+    pub fn bad4() {}
