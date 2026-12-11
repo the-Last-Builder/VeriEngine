@@ -3058,6 +3058,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "verikernel"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "toml",
+ "verikernel-core",
+]
+
+[[package]]
 name = "verikernel-core"
 version = "0.1.0"
 dependencies = [

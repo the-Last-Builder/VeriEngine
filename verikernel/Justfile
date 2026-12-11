@@ -30,9 +30,10 @@ fmt:
 fmt-check:
     find core/src -name '*.rs' -exec verusfmt --check {} +
 
-# Erased Rust compile & clippy check for verikernel-core.
+# Erased Rust compile, clippy, and CPU test check for verikernel crates.
 cargo-check:
-    cargo clippy -p verikernel-core --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods
+    cargo clippy --offline -p verikernel-core -p verikernel --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods
+    cargo test --offline -p verikernel-core -p verikernel
 
 # Fast daily gate: Z3 verify + --no-cheating + audit + fmt-check + clippy.
 check: verify audit fmt-check cargo-check

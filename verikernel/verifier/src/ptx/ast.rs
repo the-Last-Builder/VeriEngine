@@ -1,0 +1,379 @@
+//! Typed AST for the canonical `sm_120`/`sm_120a` PTX subset.
+
+use std::fmt;
+use verikernel_core::ir::{DType, MmaKind};
+
+/// Parsed `.target` architecture directive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PtxTarget {
+    Sm120,
+    Sm120a,
+    Other(String),
+}
+
+impl fmt::Display for PtxTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sm120 => write!(f, "sm_120"),
+            Self::Sm120a => write!(f, "sm_120a"),
+            Self::Other(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+/// Complete parsed PTX module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PtxModule {
+    pub version: String,
+    pub target: PtxTarget,
+    pub address_size: u32,
+    pub extern_shared: Vec<PtxSmemDecl>,
+    pub entries: Vec<PtxEntry>,
+}
+
+/// Static or `.extern` shared-memory symbol declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PtxSmemDecl {
+    pub is_extern: bool,
+    pub align: u32,
+    pub elem_type: String,
+    pub name: String,
+    pub count: Option<u32>,
+}
+
+/// `.entry` parameter declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PtxParam {
+    pub dtype: String,
+    pub name: String,
+    pub align: Option<u32>,
+    pub array_len: Option<u32>,
+}
+
+/// `.reg` declaration inside an entry body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PtxRegDecl {
+    pub dtype: String,
+    pub prefix: String,
+    pub count: Option<u32>,
+}
+
+/// Guard predicate on a PTX instruction (`@%p0` or `@!%p0`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PredGuard {
+    pub negated: bool,
+    pub pred_reg: String,
+}
+
+/// Typed PTX operand.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Operand {
+    Reg(String),
+    ImmInt(i64),
+    /// Raw IEEE-754 bit literal (`0f3f800000` -> `0x3f80_0000`).
+    ImmF32Bits(u32),
+    /// Raw IEEE-754 double bit literal (`0d...`).
+    ImmF64Bits(u64),
+    Ident(String),
+    /// Memory operand `[base]` or `[base + offset]`.
+    Mem {
+        base: String,
+        offset: i64,
+    },
+    /// Brace-enclosed vector registers `{%r0, %r1, ...}` or scale selector `{0, 1}`.
+    Tuple(Vec<Operand>),
+    /// Dual-output operand `%r0|%p0` used by `elect.sync` and `shfl.sync`.
+    DualReg(String, String),
+    /// Bit-sink discard operand `_`.
+    Discard,
+}
+
+impl fmt::Display for Operand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Reg(r) | Self::Ident(r) => write!(f, "{r}"),
+            Self::ImmInt(v) => write!(f, "{v}"),
+            Self::ImmF32Bits(bits) => write!(f, "0f{bits:08x}"),
+            Self::ImmF64Bits(bits) => write!(f, "0d{bits:016x}"),
+            Self::Mem { base, offset } => {
+                if *offset == 0 {
+                    write!(f, "[{base}]")
+                } else if *offset > 0 {
+                    write!(f, "[{base} + {offset}]")
+                } else {
+                    write!(f, "[{base} - {}]", offset.unsigned_abs())
+                }
+            },
+            Self::Tuple(items) => {
+                write!(f, "{{")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                write!(f, "}}")
+            },
+            Self::DualReg(a, b) => write!(f, "{a}|{b}"),
+            Self::Discard => write!(f, "_"),
+        }
+    }
+}
+
+/// Single parsed PTX instruction with 1-based source line number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PtxInst {
+    pub line: u32,
+    pub guard: Option<PredGuard>,
+    pub opcode: String,
+    pub modifiers: Vec<String>,
+    pub operands: Vec<Operand>,
+}
+
+impl PtxInst {
+    pub fn full_mnemonic(&self) -> String {
+        if self.modifiers.is_empty() {
+            self.opcode.clone()
+        } else {
+            format!("{}.{}", self.opcode, self.modifiers.join("."))
+        }
+    }
+
+    pub fn has_modifier(&self, m: &str) -> bool {
+        self.modifiers.iter().any(|x| x == m)
+    }
+}
+
+impl fmt::Display for PtxInst {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(g) = &self.guard {
+            write!(f, "@{}{} ", if g.negated { "!" } else { "" }, g.pred_reg)?;
+        }
+        write!(f, "{}", self.full_mnemonic())?;
+        if !self.operands.is_empty() {
+            write!(f, " ")?;
+            for (i, op) in self.operands.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{op}")?;
+            }
+        }
+        write!(f, ";")
+    }
+}
+
+/// Statement inside a `.entry` body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PtxStmt {
+    Label { line: u32, name: String },
+    Inst(PtxInst),
+}
+
+/// Parsed `.entry` kernel definition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PtxEntry {
+    pub name: String,
+    pub params: Vec<PtxParam>,
+    pub maxntid: Option<[u32; 3]>,
+    pub reqntid: Option<[u32; 3]>,
+    pub regs: Vec<PtxRegDecl>,
+    pub shared: Vec<PtxSmemDecl>,
+    pub stmts: Vec<PtxStmt>,
+}
+
+impl PtxModule {
+    /// Formats this module back into valid `ptxas`-compatible canonical PTX text.
+    pub fn format_ptx(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(".version {}\n", self.version));
+        out.push_str(&format!(".target {}\n", self.target));
+        out.push_str(&format!(".address_size {}\n\n", self.address_size));
+        for sm in &self.extern_shared {
+            out.push_str(&format_smem(sm));
+            out.push('\n');
+        }
+        for entry in &self.entries {
+            out.push_str(&format!(".visible .entry {}(\n", entry.name));
+            for (i, p) in entry.params.iter().enumerate() {
+                let comma = if i + 1 < entry.params.len() { "," } else { "" };
+                out.push_str(&format!("    .param .{} {}{}\n", p.dtype, p.name, comma));
+            }
+            out.push_str(")\n");
+            if let Some([x, y, z]) = entry.maxntid {
+                out.push_str(&format!(".maxntid {x}, {y}, {z}\n"));
+            }
+            if let Some([x, y, z]) = entry.reqntid {
+                out.push_str(&format!(".reqntid {x}, {y}, {z}\n"));
+            }
+            out.push_str("{\n");
+            for r in &entry.regs {
+                if let Some(cnt) = r.count {
+                    out.push_str(&format!("    .reg .{} {}<{}>;\n", r.dtype, r.prefix, cnt));
+                } else {
+                    out.push_str(&format!("    .reg .{} {};\n", r.dtype, r.prefix));
+                }
+            }
+            for sm in &entry.shared {
+                out.push_str("    ");
+                out.push_str(&format_smem(sm));
+                out.push('\n');
+            }
+            for st in &entry.stmts {
+                match st {
+                    PtxStmt::Label { name, .. } => out.push_str(&format!("{name}:\n")),
+                    PtxStmt::Inst(inst) => out.push_str(&format!("    {inst}\n")),
+                }
+            }
+            out.push_str("}\n");
+        }
+        out
+    }
+
+    pub fn entry(&self, name: &str) -> Option<&PtxEntry> {
+        self.entries.iter().find(|e| e.name == name)
+    }
+}
+
+fn format_smem(sm: &PtxSmemDecl) -> String {
+    let ext = if sm.is_extern { ".extern " } else { "" };
+    let cnt = match sm.count {
+        Some(n) => format!("[{n}]"),
+        None => "[]".to_string(),
+    };
+    format!("{ext}.shared .align {} .{} {}{cnt};", sm.align, sm.elem_type, sm.name)
+}
+
+/// Shared PTX storage-type byte width decoder (single source of truth for lifter and simulator).
+pub fn ptx_type_bytes(ty: &str) -> Option<u32> {
+    match ty {
+        "b8" | "u8" | "s8" => Some(1),
+        "b16" | "u16" | "s16" | "f16" | "bf16" => Some(2),
+        "b32" | "u32" | "s32" | "f32" => Some(4),
+        "b64" | "u64" | "s64" | "f64" => Some(8),
+        "b128" => Some(16),
+        _ => None,
+    }
+}
+
+/// Shared PTX load/store vector element count (`v4` -> 4, `v2` -> 2, scalar -> 1).
+pub fn ptx_vec_len(inst: &PtxInst) -> u32 {
+    if inst.has_modifier("v4") {
+        4
+    } else if inst.has_modifier("v2") {
+        2
+    } else {
+        1
+    }
+}
+
+/// Shared PTX load/store element byte width decoded from the trailing type modifier.
+pub fn ptx_elem_bytes(inst: &PtxInst) -> Option<u32> {
+    inst.modifiers.iter().rev().find_map(|m| ptx_type_bytes(m))
+}
+
+/// Shared PTX load/store total transfer byte width (`vec_len * elem_bytes`).
+pub fn ptx_load_store_bytes(inst: &PtxInst) -> Option<u32> {
+    ptx_elem_bytes(inst).map(|e| e * ptx_vec_len(inst))
+}
+
+/// Positively parsed canonical `sm_120`/`sm_120a` `mma.sync.aligned` instruction descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MmaDescriptor {
+    pub kind: MmaKind,
+    pub d_dtype: DType,
+    pub a_dtype: DType,
+    pub b_dtype: DType,
+    pub c_dtype: DType,
+}
+
+fn parse_mma_dtype(tok: &str) -> Option<DType> {
+    match tok {
+        "f16" => Some(DType::F16),
+        "bf16" => Some(DType::BF16),
+        "f32" => Some(DType::F32),
+        "e4m3" => Some(DType::E4M3),
+        "e2m1" => Some(DType::E2M1),
+        "ue4m3" => Some(DType::UE4M3),
+        "ue8m0" => Some(DType::UE8M0),
+        _ => None,
+    }
+}
+
+impl MmaDescriptor {
+    /// Strictly parses canonical `sm_120`/`sm_120a` `mma.sync.aligned...row.col.<D>.<A>.<B>.<C>[.<S>]`.
+    /// Fails closed (`Err`) on unknown MMA shapes, layouts, or missing positional dtypes.
+    pub fn parse(inst: &PtxInst) -> Result<Self, String> {
+        if inst.opcode != "mma" || !inst.has_modifier("sync") || !inst.has_modifier("aligned") {
+            return Err(format!("non-canonical MMA mnemonic `{}`", inst.full_mnemonic()));
+        }
+        // Locate `.row` followed immediately by `.col` to extract positional `<D>.<A>.<B>.<C>`.
+        let layout_idx = inst
+            .modifiers
+            .windows(2)
+            .position(|w| w[0] == "row" && w[1] == "col")
+            .ok_or_else(|| {
+                format!(
+                    "canonical sm_120a MMA requires `.row.col` layout in `{}`",
+                    inst.full_mnemonic()
+                )
+            })?;
+        let d_tok = inst.modifiers.get(layout_idx + 2).map(String::as_str);
+        let a_tok = inst.modifiers.get(layout_idx + 3).map(String::as_str);
+        let b_tok = inst.modifiers.get(layout_idx + 4).map(String::as_str);
+        let c_tok = inst.modifiers.get(layout_idx + 5).map(String::as_str);
+        let (Some(d_s), Some(a_s), Some(b_s), Some(c_s)) = (d_tok, a_tok, b_tok, c_tok) else {
+            return Err(format!(
+                "MMA `{}` missing positional `.D.A.B.C` dtype modifiers after `.row.col`",
+                inst.full_mnemonic()
+            ));
+        };
+        let d_dtype = parse_mma_dtype(d_s)
+            .ok_or_else(|| format!("unsupported MMA D dtype `{d_s}`"))?;
+        let a_dtype = parse_mma_dtype(a_s)
+            .ok_or_else(|| format!("unsupported MMA A dtype `{a_s}`"))?;
+        let b_dtype = parse_mma_dtype(b_s)
+            .ok_or_else(|| format!("unsupported MMA B dtype `{b_s}`"))?;
+        let c_dtype = parse_mma_dtype(c_s)
+            .ok_or_else(|| format!("unsupported MMA C dtype `{c_s}`"))?;
+
+        let kind = if inst.has_modifier("m16n8k64")
+            && inst.has_modifier("kind::mxf4nvf4")
+            && inst.has_modifier("block_scale")
+            && inst.has_modifier("scale_vec::4X")
+            && a_dtype == DType::E2M1
+            && b_dtype == DType::E2M1
+            && inst.modifiers.get(layout_idx + 6).map(String::as_str) == Some("ue4m3")
+        {
+            MmaKind::M16N8K64NvFp4
+        } else if inst.has_modifier("m16n8k32")
+            && inst.has_modifier("kind::mxf8f6f4")
+            && inst.has_modifier("block_scale")
+            && inst.has_modifier("scale_vec::1X")
+            && a_dtype == DType::E4M3
+            && b_dtype == DType::E4M3
+            && inst.modifiers.get(layout_idx + 6).map(String::as_str) == Some("ue8m0")
+        {
+            MmaKind::M16N8K32MxFp8
+        } else if inst.has_modifier("m16n8k16")
+            && a_dtype == DType::BF16
+            && b_dtype == DType::BF16
+            && !inst.has_modifier("block_scale")
+        {
+            MmaKind::M16N8K16Bf16
+        } else if inst.has_modifier("m16n8k16")
+            && a_dtype == DType::F16
+            && b_dtype == DType::F16
+            && !inst.has_modifier("block_scale")
+        {
+            MmaKind::M16N8K16F16
+        } else {
+            return Err(format!(
+                "unsupported canonical sm_120/sm_120a MMA variant `{}`",
+                inst.full_mnemonic()
+            ));
+        };
+
+        Ok(Self { kind, d_dtype, a_dtype, b_dtype, c_dtype })
+    }
+}

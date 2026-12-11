@@ -333,10 +333,113 @@ pub proof fn lemma_pad16b_zero_bank_conflict(r1: int, r2: int, row_bytes: int)
     lemma_delta_mul_16k(delta, k);
 }
 
+/// 4-byte bank index (modulo 32) for a linear shared-memory row (`row_bytes % 32 == 16`).
+pub open spec fn linear_bank_group(row: int, row_bytes: int) -> int {
+    ((row * row_bytes) / 4) % 32
+}
+
+proof fn lemma_row8_linear_stride(r: int, k: int)
+    requires
+        0 <= r < 8,
+    ensures
+        r * (32 * k + 16) == 4 * (r * (8 * k) + 4 * r),
+{
+    if r == 0 {
+    } else if r == 1 {
+    } else if r == 2 {
+    } else if r == 3 {
+    } else if r == 4 {
+    } else if r == 5 {
+    } else if r == 6 {
+    } else {
+        assert(r == 7);
+    }
+}
+
+proof fn lemma_delta_mul_8k(delta: int, k: int)
+    requires
+        -7 <= delta <= 7,
+        delta != 0,
+    ensures
+        (delta * (8 * k) + 4 * delta) % 32 != 0,
+{
+    lemma_mul_is_associative(delta, 8, k);
+    if delta == -7 {
+        assert(delta * (8 * k) + 4 * delta == -56 * k - 28);
+        assert((-56 * k - 28) % 8 == 4);
+    } else if delta == -6 {
+        assert(delta * (8 * k) + 4 * delta == -48 * k - 24);
+        assert((-48 * k - 24) % 16 == 8);
+    } else if delta == -5 {
+        assert(delta * (8 * k) + 4 * delta == -40 * k - 20);
+        assert((-40 * k - 20) % 8 == 4);
+    } else if delta == -4 {
+        assert(delta * (8 * k) + 4 * delta == -32 * k - 16);
+        assert((-32 * k - 16) % 32 == 16);
+    } else if delta == -3 {
+        assert(delta * (8 * k) + 4 * delta == -24 * k - 12);
+        assert((-24 * k - 12) % 8 == 4);
+    } else if delta == -2 {
+        assert(delta * (8 * k) + 4 * delta == -16 * k - 8);
+        assert((-16 * k - 8) % 16 == 8);
+    } else if delta == -1 {
+        assert(delta * (8 * k) + 4 * delta == -8 * k - 4);
+        assert((-8 * k - 4) % 8 == 4);
+    } else if delta == 1 {
+        assert(delta * (8 * k) + 4 * delta == 8 * k + 4);
+        assert((8 * k + 4) % 8 == 4);
+    } else if delta == 2 {
+        assert(delta * (8 * k) + 4 * delta == 16 * k + 8);
+        assert((16 * k + 8) % 16 == 8);
+    } else if delta == 3 {
+        assert(delta * (8 * k) + 4 * delta == 24 * k + 12);
+        assert((24 * k + 12) % 8 == 4);
+    } else if delta == 4 {
+        assert(delta * (8 * k) + 4 * delta == 32 * k + 16);
+        assert((32 * k + 16) % 32 == 16);
+    } else if delta == 5 {
+        assert(delta * (8 * k) + 4 * delta == 40 * k + 20);
+        assert((40 * k + 20) % 8 == 4);
+    } else if delta == 6 {
+        assert(delta * (8 * k) + 4 * delta == 48 * k + 24);
+        assert((48 * k + 24) % 16 == 8);
+    } else {
+        assert(delta == 7);
+        assert(delta * (8 * k) + 4 * delta == 56 * k + 28);
+        assert((56 * k + 28) % 8 == 4);
+    }
+}
+
+pub proof fn lemma_linear_zero_bank_conflict(r1: int, r2: int, row_bytes: int)
+    requires
+        row_bytes > 0,
+        row_bytes % 32 == 16,
+        0 <= r1 < 8,
+        0 <= r2 < 8,
+        r1 != r2,
+    ensures
+        linear_bank_group(r1, row_bytes) != linear_bank_group(r2, row_bytes),
+{
+    let k = row_bytes / 32;
+    assert(row_bytes == 32 * k + 16);
+    let d1 = r1 * (8 * k) + 4 * r1;
+    let d2 = r2 * (8 * k) + 4 * r2;
+    assert(r1 * row_bytes == r1 * (32 * k + 16));
+    assert(r2 * row_bytes == r2 * (32 * k + 16));
+    lemma_row8_linear_stride(r1, k);
+    lemma_row8_linear_stride(r2, k);
+    assert((r1 * row_bytes) / 4 == d1);
+    assert((r2 * row_bytes) / 4 == d2);
+    let delta = r1 - r2;
+    lemma_mul_is_distributive_sub_other_way(8 * k, r1, r2);
+    assert(d1 - d2 == delta * (8 * k) + 4 * delta);
+    lemma_delta_mul_8k(delta, k);
+}
+
 /// Byte-denominated geometry validity predicate for all canonical swizzle layouts.
 pub open spec fn swizzle_geometry_valid(kind: SwizzleKind, rows: int, row_bytes: int) -> bool {
     rows > 0 && row_bytes > 0 && match kind {
-        SwizzleKind::Linear => row_bytes % 16 == 0,
+        SwizzleKind::Linear => row_bytes % 32 == 16,
         SwizzleKind::Pad16B => row_bytes % 64 == 0,
         SwizzleKind::Xor32B => row_bytes % 32 == 0,
         SwizzleKind::Xor64B => row_bytes % 64 == 0,
@@ -350,6 +453,11 @@ pub fn check_swizzle_layout(kind: SwizzleKind, rows: u32, row_bytes: u32, site_i
     Result<(), Violation>)
     ensures
         res is Ok <==> swizzle_geometry_valid(kind, rows as int, row_bytes as int),
+        res is Ok && matches!(kind, SwizzleKind::Linear) ==> (forall|r1: int, r2: int|
+            0 <= r1 < 8 && 0 <= r2 < 8 && r1 != r2 ==> #[trigger] linear_bank_group(
+                r1,
+                row_bytes as int,
+            ) != #[trigger] linear_bank_group(r2, row_bytes as int)),
         res is Ok && matches!(kind, SwizzleKind::Xor32B) ==> (forall|r1: int, r2: int, c: int|
             0 <= r1 < 2 && 0 <= r2 < 2 && r1 != r2 && 0 <= c < 2 ==> xor1(c, r1) != xor1(c, r2)),
         res is Ok && matches!(kind, SwizzleKind::Xor64B) ==> (forall|r1: int, r2: int, c: int|
@@ -380,7 +488,7 @@ pub fn check_swizzle_layout(kind: SwizzleKind, rows: u32, row_bytes: u32, site_i
         );
     }
     let ok = match kind {
-        SwizzleKind::Linear => row_bytes % 16 == 0,
+        SwizzleKind::Linear => row_bytes % 32 == 16,
         SwizzleKind::Pad16B => row_bytes % 64 == 0,
         SwizzleKind::Xor32B => row_bytes % 32 == 0,
         SwizzleKind::Xor64B => row_bytes % 64 == 0,
@@ -397,7 +505,15 @@ pub fn check_swizzle_layout(kind: SwizzleKind, rows: u32, row_bytes: u32, site_i
     }
     proof {
         match kind {
-            SwizzleKind::Linear => {},
+            SwizzleKind::Linear => {
+                assert forall|r1: int, r2: int|
+                    0 <= r1 < 8 && 0 <= r2 < 8 && r1 != r2 implies #[trigger] linear_bank_group(
+                    r1,
+                    row_bytes as int,
+                ) != #[trigger] linear_bank_group(r2, row_bytes as int) by {
+                    lemma_linear_zero_bank_conflict(r1, r2, row_bytes as int);
+                }
+            },
             SwizzleKind::Xor32B => {
                 assert forall|r1: int, r2: int, c: int|
                     0 <= r1 < 2 && 0 <= r2 < 2 && r1 != r2 && 0 <= c < 2 implies xor1(c, r1)

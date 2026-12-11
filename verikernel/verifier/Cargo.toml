@@ -1,0 +1,17 @@
+[package]
+name = "verikernel"
+version.workspace = true
+edition.workspace = true
+description = "Pure-CPU canonical sm_120a PTX parser, declarative OpSpec, silicon-calibrated simulator, and dual-SMT verifier."
+
+[lib]
+name = "verikernel"
+
+[dependencies]
+verikernel-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

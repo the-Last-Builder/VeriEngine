@@ -83,10 +83,46 @@ for rule in no-assume-admit-truncate no-external-escape no-external-body no-unsa
   ast-grep scan --custom-languages allow -c sgconfig.yml -r "rules/${rule}.yml" core/src
 done
 
-# 7. Enforce zero `unsafe` across all remaining verikernel crates
+# 7. Enforce zero `unsafe`, mandatory root lints, and no-allow-disallowed-lint across all crates & tests
 for dir in verifier dsl cli; do
   if [[ -d "${dir}/src" ]]; then
     ast-grep scan --custom-languages allow -c sgconfig.yml -r "rules/no-unsafe.yml" "${dir}/src"
+    root_rs="${dir}/src/lib.rs"
+    if [[ ! -f "$root_rs" && -f "${dir}/src/main.rs" ]]; then
+      root_rs="${dir}/src/main.rs"
+    fi
+    if [[ -f "$root_rs" ]]; then
+      if ! grep -q '^#!\[forbid(unsafe_code)\]' "$root_rs"; then
+        echo "TCB AUDIT FAILED [missing-forbid-unsafe]: $root_rs missing #![forbid(unsafe_code)]" >&2
+        fail=1
+      fi
+      if ! grep -q '^#!\[deny(clippy::disallowed_types, clippy::disallowed_methods)\]' "$root_rs"; then
+        echo "TCB AUDIT FAILED [missing-disallowed-deny]: $root_rs missing #![deny(clippy::disallowed_types, clippy::disallowed_methods)]" >&2
+        fail=1
+      fi
+    fi
+    if grep -rnE '(allow|expect)\([^)]*clippy::disallowed_' "${dir}/src"; then
+      echo "TCB AUDIT FAILED [allow-disallowed-lint]: found suppression in ${dir}/src" >&2
+      fail=1
+    fi
+  fi
+  if [[ -d "${dir}/tests" ]]; then
+    ast-grep scan --custom-languages allow -c sgconfig.yml -r "rules/no-unsafe.yml" "${dir}/tests"
+    for tf in "${dir}"/tests/*.rs; do
+      [[ -f "$tf" ]] || continue
+      if ! grep -q '^#!\[forbid(unsafe_code)\]' "$tf"; then
+        echo "TCB AUDIT FAILED [missing-forbid-unsafe]: $tf missing #![forbid(unsafe_code)]" >&2
+        fail=1
+      fi
+      if ! grep -q '^#!\[deny(clippy::disallowed_types, clippy::disallowed_methods)\]' "$tf"; then
+        echo "TCB AUDIT FAILED [missing-disallowed-deny]: $tf missing #![deny(clippy::disallowed_types, clippy::disallowed_methods)]" >&2
+        fail=1
+      fi
+      if grep -nE '(allow|expect)\([^)]*clippy::disallowed_' "$tf"; then
+        echo "TCB AUDIT FAILED [allow-disallowed-lint]: found suppression in $tf" >&2
+        fail=1
+      fi
+    done
   fi
 done
 
