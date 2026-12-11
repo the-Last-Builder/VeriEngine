@@ -15,6 +15,7 @@ toml.workspace = true
 
 [dev-dependencies]
 verikernel-dsl.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true

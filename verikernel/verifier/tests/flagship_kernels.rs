@@ -1,213 +1,25 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
-use std::collections::{BTreeMap, BTreeSet};
+mod common;
+
 use std::path::PathBuf;
 use std::process::Command;
 use verikernel::ptx::parse_ptx;
-use verikernel::sim::numerics::{bf16_to_f32, f16_to_f32, f32_to_bf16_rn, f32_to_f16_rn};
-use verikernel::sim::{SimConfig, simulate_grid};
+use verikernel::sim::numerics::{bf16_to_f32, f16_to_f32};
+use verikernel::sim::simulate_grid;
 use verikernel::smt::SolverMode;
-use verikernel::spec::{
-    BufferAccess, ConcreteInputs, LaunchBinding, OpSpec, ParamSpec, SpecDType, eval_op_spec,
-};
+use verikernel::spec::{BufferAccess, LaunchBinding, OpSpec, ParamSpec, SpecDType, eval_op_spec};
 use verikernel::verify::{Domain, DomainStatus, Verdict, VerifyConfig, verify_ptx};
 use verikernel_dsl::flagship::all_flagship_kernels;
 
-struct DetRng(u64);
-
-impl DetRng {
-    fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn next_f32_unit(&mut self) -> f32 {
-        let bits = (self.next_u64() >> 40) as f32 / ((1u32 << 24) as f32);
-        bits * 2.0 - 1.0
-    }
-}
-
-fn choose_dims(spec: &OpSpec) -> BTreeMap<String, usize> {
-    let mut dims = BTreeMap::new();
-    for (name, b) in &spec.dims {
-        let v = if let Some(eq) = b.eq {
-            eq as usize
-        } else {
-            let lo = b.min.unwrap_or(1) as usize;
-            let hi = b.max.unwrap_or(16).min(16) as usize;
-            let target = match name.as_str() {
-                "T" => 10,
-                "tokens" => 5,
-                "slots" => 6,
-                "N" => 4,
-                _ => 4,
-            };
-            target.clamp(lo, hi.max(lo))
-        };
-        dims.insert(name.clone(), v);
-    }
-    dims
-}
-
-fn resolve_grid_dim(tok: &str, dims: &BTreeMap<String, usize>) -> u32 {
-    if let Ok(v) = tok.trim().parse::<u32>() {
-        return v;
-    }
-    *dims.get(tok.trim()).expect("resolve grid dim") as u32
-}
-
 fn verify_sim_parity(name: &str, ptx: &str, spec: &OpSpec, launch: &LaunchBinding) {
     let module = parse_ptx(ptx).unwrap_or_else(|e| panic!("parse flagship `{name}`: {e:?}"));
-    let dims = choose_dims(spec);
-    let mut rng = DetRng::new(0x0f1a_65a1_0007 ^ (name.len() as u64));
+    let fixture = common::synthesize_flagship_inputs(name, spec, launch);
 
-    let mut concrete = ConcreteInputs {
-        dims: dims.clone(),
-        raw_buffers: BTreeMap::new(),
-        scalars_f64: BTreeMap::new(),
-        scalars_u64: BTreeMap::new(),
-    };
-    let mut sim_cfg = SimConfig {
-        grid: [
-            resolve_grid_dim(&launch.grid[0], &dims),
-            resolve_grid_dim(&launch.grid[1], &dims),
-            resolve_grid_dim(&launch.grid[2], &dims),
-        ],
-        block: launch.block,
-        cluster_ctas: launch.cluster_ctas,
-        smem_bytes: ((launch.static_smem_bytes + launch.dynamic_smem_bytes) as usize).max(4096),
-        pdl_enabled: launch.pdl,
-        pdl_dependent_params: launch
-            .pdl_dependent
-            .iter()
-            .cloned()
-            .collect::<BTreeSet<_>>(),
-        buffers: BTreeMap::new(),
-        scalars: BTreeMap::new(),
-        max_steps_per_cta: 300_000,
-    };
-
-    let mut saved_null_slot_bytes: Option<Vec<u8>> = None;
-    const E4M3_POOL: [u8; 8] = [0x38, 0x3c, 0x34, 0x30, 0xb8, 0xb4, 0xb0, 0x28];
-    const UE4M3_POOL: [u8; 4] = [0x38, 0x30, 0x3c, 0x40];
-    const UE8M0_POOL: [u8; 3] = [126, 127, 128];
-
-    for p in &spec.params {
-        match p {
-            ParamSpec::Buffer {
-                name: bname,
-                dtype,
-                shape,
-                access,
-                null_slot_protected,
-            } => {
-                let mut total_elems: usize = 1;
-                for tok in shape {
-                    let d = tok
-                        .trim()
-                        .parse::<usize>()
-                        .unwrap_or_else(|_| *dims.get(tok.trim()).expect("dim"));
-                    total_elems *= d;
-                }
-                let elem_b = dtype.elem_bytes() as usize;
-                let mut bytes = vec![0u8; total_elems * elem_b];
-                if matches!(access, BufferAccess::In | BufferAccess::InOut) {
-                    if bname == "slot_ids" {
-                        let slots = *dims.get("slots").unwrap_or(&4);
-                        for i in 0..total_elems {
-                            let s = if i == 0 {
-                                0u32
-                            } else {
-                                ((i % (slots - 1)) + 1) as u32
-                            };
-                            bytes[i * 4..(i + 1) * 4].copy_from_slice(&s.to_le_bytes());
-                        }
-                    } else if bname == "positions" {
-                        for i in 0..total_elems {
-                            let pos = (i % 3) as u32;
-                            bytes[i * 4..(i + 1) * 4].copy_from_slice(&pos.to_le_bytes());
-                        }
-                    } else if bname == "tensor_scale" {
-                        let ts = 0.75_f32;
-                        bytes[0..4].copy_from_slice(&ts.to_le_bytes());
-                    } else {
-                        for i in 0..total_elems {
-                            let v = rng.next_f32_unit() * 0.75;
-                            match dtype {
-                                SpecDType::F32 => {
-                                    bytes[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
-                                }
-                                SpecDType::Bf16 => {
-                                    let b16 = f32_to_bf16_rn(v);
-                                    bytes[i * 2..(i + 1) * 2].copy_from_slice(&b16.to_le_bytes());
-                                }
-                                SpecDType::F16 => {
-                                    let h16 = f32_to_f16_rn(v);
-                                    bytes[i * 2..(i + 1) * 2].copy_from_slice(&h16.to_le_bytes());
-                                }
-                                SpecDType::E2m1x2 => {
-                                    let lo = (rng.next_u64() & 0x0f) as u8;
-                                    let hi = ((rng.next_u64() >> 4) & 0x0f) as u8;
-                                    bytes[i] = lo | (hi << 4);
-                                }
-                                SpecDType::E4m3 => {
-                                    bytes[i] =
-                                        E4M3_POOL[(rng.next_u64() as usize) % E4M3_POOL.len()];
-                                }
-                                SpecDType::Ue4m3 => {
-                                    bytes[i] =
-                                        UE4M3_POOL[(rng.next_u64() as usize) % UE4M3_POOL.len()];
-                                }
-                                SpecDType::Ue8m0 => {
-                                    bytes[i] =
-                                        UE8M0_POOL[(rng.next_u64() as usize) % UE8M0_POOL.len()];
-                                }
-                                SpecDType::U32 => {
-                                    let u = (rng.next_u64() % 7) as u32;
-                                    bytes[i * 4..(i + 1) * 4].copy_from_slice(&u.to_le_bytes());
-                                }
-                                other => {
-                                    panic!(
-                                        "unsupported input dtype `{other:?}` in flagship `{name}`"
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    if *null_slot_protected && shape.len() >= 2 {
-                        let row_bytes = (total_elems / dims[&shape[0]]) * elem_b;
-                        saved_null_slot_bytes = Some(bytes[..row_bytes].to_vec());
-                    }
-                }
-                concrete.raw_buffers.insert(bname.clone(), bytes.clone());
-                sim_cfg.buffers.insert(bname.clone(), bytes);
-            }
-            ParamSpec::Scalar {
-                name: sname,
-                binds_dim,
-                ..
-            } => {
-                let val = binds_dim
-                    .as_ref()
-                    .and_then(|d| dims.get(d).copied())
-                    .unwrap_or(1) as u64;
-                concrete.scalars_u64.insert(sname.clone(), val);
-                sim_cfg.scalars.insert(sname.clone(), val);
-            }
-        }
-    }
-
-    let expected = eval_op_spec(spec, &concrete)
+    let expected = eval_op_spec(spec, &fixture.concrete)
         .unwrap_or_else(|e| panic!("eval_op_spec failed for flagship `{name}`: {e}"));
-    let sim_out = simulate_grid(&module, &launch.entry, &sim_cfg)
+    let sim_out = simulate_grid(&module, &launch.entry, &fixture.sim_cfg)
         .unwrap_or_else(|e| panic!("simulate_grid failed for flagship `{name}`: {e}"));
 
     for p in &spec.params {
@@ -224,7 +36,10 @@ fn verify_sim_parity(name: &str, ptx: &str, spec: &OpSpec, launch: &LaunchBindin
                 .buffers
                 .get(bname)
                 .unwrap_or_else(|| panic!("missing output `{bname}` in flagship `{name}`"));
-            if *null_slot_protected && let Some(ref orig_slot0) = saved_null_slot_bytes {
+            if *null_slot_protected
+                && let Some((ref ns_name, ref orig_slot0)) = fixture.initial_null_slot_bytes
+                && ns_name == bname
+            {
                 assert_eq!(
                     &got_bytes[..orig_slot0.len()],
                     orig_slot0.as_slice(),
@@ -296,22 +111,8 @@ fn verify_ptxas_zero_spills(name: &str, ptx_path: &std::path::Path) {
     );
 }
 
-fn flagship_dir(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../corpus/flagship")
-        .join(name)
-}
-
 fn load_flagship_bundle(name: &str) -> (String, OpSpec, LaunchBinding) {
-    let dir = flagship_dir(name);
-    let ptx = std::fs::read_to_string(dir.join("kernel.ptx"))
-        .unwrap_or_else(|e| panic!("read `{name}` kernel.ptx: {e}"));
-    let spec_str = std::fs::read_to_string(dir.join("spec.json"))
-        .unwrap_or_else(|e| panic!("read `{name}` spec.json: {e}"));
-    let launch_str = std::fs::read_to_string(dir.join("launch.json"))
-        .unwrap_or_else(|e| panic!("read `{name}` launch.json: {e}"));
-    let spec = OpSpec::from_json_str(&spec_str).expect("valid flagship spec");
-    let launch = LaunchBinding::from_json_str(&launch_str).expect("valid flagship launch");
+    let (_, ptx, spec, launch) = common::load_flagship_artifacts(name);
     (ptx, spec, launch)
 }
 
@@ -339,24 +140,15 @@ fn flagship_sm120a_kernels_pass_dual_smt_sim_parity_and_ptxas_zero_spills() {
         }
     }
 
-    let manifest_raw = std::fs::read_to_string(flagship_root.join("manifest.json"))
-        .expect("missing flagship manifest.json");
-    let manifest_names: Vec<String> =
-        serde_json::from_str(&manifest_raw).expect("valid flagship manifest.json");
+    let manifest_names = common::flagship_manifest();
     let expected_names: Vec<String> = emitted.iter().map(|k| k.name.to_string()).collect();
     assert_eq!(manifest_names, expected_names, "flagship manifest mismatch");
 
     let cfg = VerifyConfig::all_domains(SolverMode::Dual);
 
     for k in &emitted {
-        let dir = flagship_root.join(k.name);
+        let (dir, disk_ptx, spec, launch) = common::load_flagship_artifacts(k.name);
         let ptx_path = dir.join("kernel.ptx");
-        let disk_ptx = std::fs::read_to_string(&ptx_path)
-            .unwrap_or_else(|e| panic!("missing checked-in `{}` kernel.ptx: {e}", k.name));
-        let disk_spec = std::fs::read_to_string(dir.join("spec.json"))
-            .unwrap_or_else(|e| panic!("missing checked-in `{}` spec.json: {e}", k.name));
-        let disk_launch = std::fs::read_to_string(dir.join("launch.json"))
-            .unwrap_or_else(|e| panic!("missing checked-in `{}` launch.json: {e}", k.name));
 
         // 1. Checked-in PTX & static SMEM must match isolated pure-std DSL output byte-for-byte.
         assert_eq!(
@@ -364,11 +156,6 @@ fn flagship_sm120a_kernels_pass_dual_smt_sim_parity_and_ptxas_zero_spills() {
             "checked-in kernel.ptx drifted for `{}`",
             k.name
         );
-
-        let spec = OpSpec::from_json_str(&disk_spec)
-            .unwrap_or_else(|e| panic!("invalid flagship spec `{}`: {e}", k.name));
-        let launch = LaunchBinding::from_json_str(&disk_launch)
-            .unwrap_or_else(|e| panic!("invalid flagship launch `{}`: {e}", k.name));
         assert_eq!(
             launch.static_smem_bytes, k.static_smem_bytes,
             "launch.static_smem_bytes drifted for `{}`",

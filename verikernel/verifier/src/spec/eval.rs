@@ -658,6 +658,9 @@ pub fn eval_op_spec(
 
                 let h = (*x.shape.last().unwrap_or(&1)).max(1);
                 let tokens = x.data.len() / h;
+                let n_slots = *state.shape.first().ok_or_else(|| EvalError {
+                    message: format!("state buffer `{state_inout}` must have non-empty shape"),
+                })?;
                 let win = (*window as usize).max(1);
                 let hist = win.saturating_sub(1);
                 let mut out_data = vec![0.0f64; tokens * h];
@@ -668,7 +671,7 @@ pub fn eval_op_spec(
                     for c in 0..h {
                         let cur_x = get_f64(&x.data, t * h + c, input)?;
                         let mut acc = get_f64(&w.data, c * win + hist, weight)? * cur_x;
-                        if slot != *null_slot_id {
+                        if slot != *null_slot_id && (slot as usize) < n_slots {
                             let s_base = (slot as usize) * hist * h;
                             for k in 0..hist {
                                 let valid_hist = p >= (hist - k);
@@ -765,4 +768,141 @@ pub fn eval_op_spec(
         }
     }
     Ok(out_map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spec::{DimBound, NumericsMode, NumericsPolicy, SpecDType};
+
+    #[test]
+    fn causal_conv1d_suppresses_null_and_oob_slots_even_when_pos_positive() {
+        let mut dims = BTreeMap::new();
+        dims.insert(
+            "tokens".into(),
+            DimBound {
+                eq: None,
+                min: Some(1),
+                max: Some(8),
+                multiple_of: None,
+            },
+        );
+        dims.insert(
+            "slots".into(),
+            DimBound {
+                eq: None,
+                min: Some(2),
+                max: Some(8),
+                multiple_of: None,
+            },
+        );
+        let spec = OpSpec {
+            op_name: "causal_conv1d_guard_test".into(),
+            dims,
+            params: vec![
+                ParamSpec::Buffer {
+                    name: "x".into(),
+                    dtype: SpecDType::F32,
+                    shape: vec!["tokens".into(), "2".into()],
+                    access: BufferAccess::In,
+                    null_slot_protected: false,
+                },
+                ParamSpec::Buffer {
+                    name: "w".into(),
+                    dtype: SpecDType::F32,
+                    shape: vec!["2".into(), "2".into()],
+                    access: BufferAccess::In,
+                    null_slot_protected: false,
+                },
+                ParamSpec::Buffer {
+                    name: "state".into(),
+                    dtype: SpecDType::F32,
+                    shape: vec!["slots".into(), "2".into()],
+                    access: BufferAccess::InOut,
+                    null_slot_protected: true,
+                },
+                ParamSpec::Buffer {
+                    name: "slot_ids".into(),
+                    dtype: SpecDType::U32,
+                    shape: vec!["tokens".into()],
+                    access: BufferAccess::In,
+                    null_slot_protected: false,
+                },
+                ParamSpec::Buffer {
+                    name: "positions".into(),
+                    dtype: SpecDType::U32,
+                    shape: vec!["tokens".into()],
+                    access: BufferAccess::In,
+                    null_slot_protected: false,
+                },
+                ParamSpec::Buffer {
+                    name: "y".into(),
+                    dtype: SpecDType::F32,
+                    shape: vec!["tokens".into(), "2".into()],
+                    access: BufferAccess::Out,
+                    null_slot_protected: false,
+                },
+            ],
+            math: vec![TensorNode::CausalConv1d {
+                out: "y".into(),
+                state_inout: "state".into(),
+                input: "x".into(),
+                weight: "w".into(),
+                slot_ids: "slot_ids".into(),
+                positions: "positions".into(),
+                window: 2,
+                null_slot_id: 0,
+                scale: 1.0,
+            }],
+            numerics: NumericsPolicy {
+                mode: NumericsMode::ExactAlgebraic,
+                min_acc_dtype: SpecDType::F32,
+                require_finite: true,
+            },
+        };
+
+        let f32_bytes =
+            |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let u32_bytes =
+            |vals: &[u32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+
+        // tokens = 3:
+        //  t=0: slot=0 (null), pos=2 -> ignores state[0] and preserves state[0]
+        //  t=1: slot=5 (OOB >= slots=3), pos=2 -> ignores state and leaves all slots untouched
+        //  t=2: slot=2 (active), pos=1 -> reads state[2] and updates state[2] = x[2]
+        let mut raw_buffers = BTreeMap::new();
+        raw_buffers.insert("x".into(), f32_bytes(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]));
+        raw_buffers.insert("w".into(), f32_bytes(&[10.0, 1.0, 20.0, 1.0]));
+        raw_buffers.insert(
+            "state".into(),
+            f32_bytes(&[100.0, 200.0, 7.0, 8.0, 9.0, 10.0]),
+        );
+        raw_buffers.insert("slot_ids".into(), u32_bytes(&[0, 5, 2]));
+        raw_buffers.insert("positions".into(), u32_bytes(&[2, 2, 1]));
+        raw_buffers.insert("y".into(), vec![0u8; 3 * 2 * 4]);
+
+        let mut in_dims = BTreeMap::new();
+        in_dims.insert("tokens".into(), 3);
+        in_dims.insert("slots".into(), 3);
+
+        let out = eval_op_spec(
+            &spec,
+            &ConcreteInputs {
+                dims: in_dims,
+                raw_buffers,
+                scalars_f64: BTreeMap::new(),
+                scalars_u64: BTreeMap::new(),
+            },
+        )
+        .expect("eval_op_spec must suppress OOB and null slots cleanly");
+
+        let y = &out["y"];
+        assert_eq!(
+            y,
+            &[1.0, 2.0, 3.0, 4.0, 5.0 + 10.0 * 9.0, 6.0 + 20.0 * 10.0]
+        );
+        let st = &out["state"];
+        // Slot 0 and idle slot 1 untouched; slot 2 updated to x[2] = [5.0, 6.0].
+        assert_eq!(st, &[100.0, 200.0, 7.0, 8.0, 5.0, 6.0]);
+    }
 }
