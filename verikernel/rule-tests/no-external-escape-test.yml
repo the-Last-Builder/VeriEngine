@@ -1,0 +1,12 @@
+id: no-external-escape
+valid:
+  - |
+    verus! {
+      pub fn ok(x: u32) -> u32 { x }
+    }
+invalid:
+  - |
+    verus! {
+      #[verifier::external]
+      pub fn bad(x: u32) -> u32 { x }
+    }

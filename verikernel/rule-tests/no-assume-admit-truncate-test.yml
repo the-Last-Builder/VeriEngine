@@ -1,0 +1,20 @@
+id: no-assume-admit-truncate
+valid:
+  - |
+    verus! {
+      pub proof fn ok(x: int) ensures x + 0 == x {}
+    }
+invalid:
+  - |
+    verus! {
+      pub proof fn bad(x: int) { assume(x == 0); }
+    }
+  - |
+    verus! {
+      pub proof fn bad2(x: int) { admit(); }
+    }
+  - |
+    verus! {
+      #[verifier::rlimit(infinity)]
+      pub proof fn bad3() {}
+    }

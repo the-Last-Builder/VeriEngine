@@ -1,0 +1,11 @@
+id: no-unsafe
+valid:
+  - |
+    verus! {
+      pub fn ok(x: u32) -> u32 { x }
+    }
+invalid:
+  - |
+    verus! {
+      pub fn bad() { unsafe {} }
+    }

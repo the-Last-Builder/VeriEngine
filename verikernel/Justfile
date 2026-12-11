@@ -1,0 +1,41 @@
+# All verification commands run inside the pinned verification container (`./script/verify exec ...`).
+
+default:
+    @just --list
+
+# Verify verikernel-core under Z3 4.16.0 with --no-cheating.
+verify:
+    cargo verus verify --fwd-verus-args-to roots -p verikernel-core -- -V spinoff-all --no-cheating
+
+# Verify verikernel-core under CVC5 1.3.4 with --no-cheating (isolated target dir).
+verify-cvc5:
+    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p verikernel-core -- -V cvc5 -V spinoff-all --rlimit 160 --no-cheating
+
+# Dual-SMT AND cross-verification (Z3 AND CVC5).
+verify-dual: verify verify-cvc5
+
+# Run tree-sitter-verus ast-grep rule regression tests.
+audit-rules:
+    ast-grep test --custom-languages allow --skip-snapshot-tests
+
+# Run full AST-level Zero-TCB & isolation audit.
+audit: audit-rules
+    ./scripts/audit-tcb.sh
+
+# Format verikernel-core with verusfmt.
+fmt:
+    find core/src -name '*.rs' -exec verusfmt {} +
+
+# Check formatting of verikernel-core with verusfmt.
+fmt-check:
+    find core/src -name '*.rs' -exec verusfmt --check {} +
+
+# Erased Rust compile & clippy check for verikernel-core.
+cargo-check:
+    cargo clippy -p verikernel-core --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods
+
+# Fast daily gate: Z3 verify + --no-cheating + audit + fmt-check + clippy.
+check: verify audit fmt-check cargo-check
+
+# High-assurance dual-SMT gate: (Z3 AND CVC5) verify + --no-cheating + audit + fmt-check + clippy.
+check-dual: verify-dual audit fmt-check cargo-check

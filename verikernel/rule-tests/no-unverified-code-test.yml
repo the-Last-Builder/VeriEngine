@@ -1,0 +1,11 @@
+id: no-unverified-code
+valid:
+  - |
+    verus! {
+      pub fn ok(x: u32) -> u32 { x }
+    }
+invalid:
+  - |
+    pub fn outside_verus(x: u32) -> u32 { x }
+  - |
+    macro_rules! bad_macro { () => {} }

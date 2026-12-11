@@ -1,0 +1,12 @@
+id: no-external-body
+valid:
+  - |
+    verus! {
+      pub fn ok(x: u32) -> u32 { x }
+    }
+invalid:
+  - |
+    verus! {
+      #[verifier::external_body]
+      pub fn bad(x: u32) -> u32 { x }
+    }

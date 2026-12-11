@@ -1,0 +1,17 @@
+[package]
+name = "verikernel-core"
+version.workspace = true
+edition.workspace = true
+description = "Verus-verified canonical sm_120a PTX IR, certified VC generator, and soundness theorems for VeriKernel."
+
+[package.metadata.verus]
+verify = true
+
+[lib]
+name = "verikernel_core"
+
+[dependencies]
+vstd.workspace = true
+
+[lints]
+workspace = true

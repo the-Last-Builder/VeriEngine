@@ -1,0 +1,15 @@
+id: no-panicking-stubs
+valid:
+  - |
+    verus! {
+      pub fn ok(x: u32) -> u32 { x }
+    }
+invalid:
+  - |
+    verus! {
+      pub fn bad() { todo!(); }
+    }
+  - |
+    verus! {
+      pub fn bad2(x: Option<u32>) -> u32 { x.expect("boom") }
+    }
