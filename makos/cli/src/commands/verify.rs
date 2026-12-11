@@ -9,16 +9,14 @@ use makos_contract::{GraphRoleBindings, ModelPackage, state_spec_to_kind};
 use makos_cuda::artifact::load_verified_artifact_bytes;
 use makos_opt::{
     OpCandidate, ResolvedGraphSource, ResolvedProfile, apply_patch, compile_recipe,
-    load_recipe_file, resolve_profile,
+    load_recipe_file, parse_kernel_index_toml, resolve_profile, validate_kernel_index,
 };
 use makos_pool::{PoolConfig, StateSpec, recommended_frame_size};
 use makos_step::{
-    Diagnostic, ErrorCategory, ProgramKind, StateKind, StepGraph, VerifiedStepGraph, sha256_hex,
-    verify, verify_swap_graph_compatible_cpu,
+    Diagnostic, ErrorCategory, ProgramKind, StateKind, StepGraph, VerifiedStepGraph,
+    plan_workspace_reuse, sha256_hex, verify, verify_swap_graph_compatible_cpu,
 };
-use makos_verify::{
-    CommandReport, FactLine, Verdict, VerifyError, parse_kernel_index_toml, validate_kernel_index,
-};
+use makos_verify::{CommandReport, FactLine, Verdict};
 
 use super::VerifyArgs;
 use super::resolve::read_text_file;
@@ -29,17 +27,17 @@ pub(super) fn exec_verify(
     artifact_roots: &[PathBuf],
     args: &VerifyArgs,
     start: Instant,
-) -> Result<CommandReport, VerifyError> {
-    if args.profile.is_some() && args.graph.is_some() {
-        return Err(VerifyError::caller_api(
+) -> Result<CommandReport, Diagnostic> {
+    if args.target.profile.is_some() && args.target.graph.is_some() {
+        return Err(Diagnostic::caller_api(
             "verify",
             "at most one of --profile or --graph",
             "both provided",
             "cannot combine --profile and --graph simultaneously",
         ));
     }
-    if args.check_baselines && args.profile.is_none() {
-        return Err(VerifyError::caller_api(
+    if args.check_baselines && args.target.profile.is_none() {
+        return Err(Diagnostic::caller_api(
             "verify.check_baselines",
             "--profile <path.toml>",
             "missing --profile",
@@ -74,7 +72,7 @@ pub(super) fn exec_verify(
     let mut base_verified: Option<VerifiedStepGraph> = None;
     let mut source_label = "package_default";
 
-    if let Some(ref profile_path) = args.profile {
+    if let Some(ref profile_path) = args.target.profile {
         match resolve_profile(profile_path, package.package_id(), &default_graph) {
             Ok(prof) => {
                 let profile_ms = step1_t0.elapsed().as_millis() as u64;
@@ -104,7 +102,7 @@ pub(super) fn exec_verify(
                 diagnostics.extend(errs.diagnostics);
             }
         }
-    } else if let Some(ref graph_path) = args.graph {
+    } else if let Some(ref graph_path) = args.target.graph {
         source_label = "file";
         let raw = read_text_file(
             graph_path,
@@ -131,7 +129,7 @@ pub(super) fn exec_verify(
     }
 
     // 2. Optional candidate splicing (and SM re-verification when stacked on --profile) or recipe compilation.
-    let mut active_verified = match (&args.candidate, base_verified) {
+    let mut active_verified = match (&args.target.candidate, base_verified) {
         (Some(cand_path), Some(base)) => {
             let raw = read_text_file(
                 cand_path,
@@ -167,7 +165,7 @@ pub(super) fn exec_verify(
         (_, base_verified) => base_verified,
     };
 
-    if let Some(ref recipe_path) = args.recipe
+    if let Some(ref recipe_path) = args.target.recipe
         && let Some(base) = active_verified.take()
     {
         let rec_t0 = Instant::now();
@@ -214,10 +212,18 @@ pub(super) fn exec_verify(
             .field("calls", step_calls)
             .field("modules", verified.graph().modules.len())
             .field("digest", verified.digest_hex());
-        if args.candidate.is_some() {
+        if args.target.candidate.is_some() {
             graph_fact = graph_fact.field("candidate", true);
         }
         facts.push(graph_fact);
+
+        let ws_plan = plan_workspace_reuse(verified);
+        facts.push(
+            FactLine::new("workspace", None)
+                .field("unshared_bytes", ws_plan.unshared_total_bytes)
+                .field("arena_bytes", ws_plan.total_arena_bytes)
+                .field("saved_bytes", ws_plan.saved_bytes()),
+        );
 
         // 3. GraphRoleBindings semantic role projection + WeightBindings validation.
         let proj_t0 = Instant::now();
@@ -317,7 +323,7 @@ pub(super) fn exec_verify(
             );
         }
 
-        // 6. Optional pure-CPU frozen baseline Parquet existence + SHA-256 check.
+        // 6. Optional pure-CPU frozen `.logits` baseline existence + SHA-256 check.
         let bl_t0 = Instant::now();
         let tier_count = resolved_profile.as_ref().map_or(0, |p| p.baselines.len());
         if args.check_baselines {
@@ -334,7 +340,7 @@ pub(super) fn exec_verify(
                                     &baseline.sha256,
                                     actual,
                                     format!(
-                                        "frozen baseline Parquet SHA-256 mismatch at `{}`",
+                                        "frozen .logits baseline SHA-256 mismatch at `{}`",
                                         baseline.path.display()
                                     ),
                                 ));
@@ -345,11 +351,11 @@ pub(super) fn exec_verify(
                             diagnostics.push(Diagnostic::verify(
                                 format!("baselines.{tier}"),
                                 format!(
-                                    "readable baseline Parquet at `{}`",
+                                    "readable .logits baseline at `{}`",
                                     baseline.path.display()
                                 ),
                                 err.to_string(),
-                                "frozen baseline Parquet file not found or unreadable",
+                                "frozen .logits baseline file not found or unreadable",
                             ));
                         }
                     }
@@ -403,6 +409,46 @@ pub(super) fn exec_verify(
             }
             Err(diag) => diagnostics.push(diag),
         }
+    }
+
+    // 8. Optional verified StepGraph JSON emission (only when verification succeeded with 0 errors).
+    if diagnostics.is_empty()
+        && let Some(ref emit_path) = args.emit_graph
+        && let Some(ref verified) = active_verified
+    {
+        if let Some(parent) = emit_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|err| {
+                Diagnostic::caller_api(
+                    parent.display().to_string(),
+                    "creatable directory for --emit-graph",
+                    err.to_string(),
+                    "failed to create output directory for verified StepGraph JSON",
+                )
+            })?;
+        }
+        let pretty = serde_json::to_string_pretty(verified.graph()).map_err(|err| {
+            Diagnostic::verify(
+                "verify.emit_graph",
+                "serializable StepGraph JSON",
+                err.to_string(),
+                "failed to serialize verified StepGraph JSON",
+            )
+        })?;
+        fs::write(emit_path, pretty).map_err(|err| {
+            Diagnostic::caller_api(
+                emit_path.display().to_string(),
+                "writable StepGraph JSON path",
+                err.to_string(),
+                "failed to write verified StepGraph JSON",
+            )
+        })?;
+        facts.push(
+            FactLine::new("emit_graph", None)
+                .field("path", emit_path.display().to_string())
+                .field("digest", verified.digest_hex()),
+        );
     }
 
     Ok(finalize_verify_report(

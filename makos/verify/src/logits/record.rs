@@ -1,7 +1,8 @@
-//! Self-calibrated reference `e2e-logits` Parquet baseline recording.
+//! Self-calibrated reference `.logits` baseline recording.
+
+use makos_step::Diagnostic;
 
 use crate::corpus::Corpus;
-use crate::error::VerifyError;
 use crate::runner::{LogitsRunner, RecordSampling, TeacherForceItem};
 
 use super::{
@@ -38,17 +39,17 @@ pub struct RecordOutcome {
     pub noise_max: f64,
 }
 
-/// Records a frozen reference `e2e-logits` baseline on `side` over pre-tokenized `prompts`
-/// matching `corpus.entries`, then replays the exact recorded `(prompt, output)` tokens at
+/// Records a frozen reference logits baseline on `side` over pre-tokenized `prompts` matching
+/// `corpus.entries`, then replays the exact recorded `(prompt, output)` tokens at
 /// `noise_batch_size` to measure per-step self-calibrated rounding `noise`.
 pub fn record_baseline(
     side: &mut dyn LogitsRunner,
     corpus: &Corpus,
     prompts: &[Vec<u32>],
     config: &RecordConfig,
-) -> Result<RecordOutcome, VerifyError> {
+) -> Result<RecordOutcome, Diagnostic> {
     if corpus.entries.len() != prompts.len() {
-        return Err(VerifyError::caller_api(
+        return Err(Diagnostic::caller_api(
             "record_baseline.prompts",
             format!("{} tokenized prompts matching corpus", corpus.entries.len()),
             prompts.len().to_string(),
@@ -56,7 +57,7 @@ pub fn record_baseline(
         ));
     }
     if prompts.is_empty() {
-        return Err(VerifyError::caller_api(
+        return Err(Diagnostic::caller_api(
             "record_baseline.prompts",
             "at least 1 prompt",
             "0 prompts",
@@ -64,7 +65,7 @@ pub fn record_baseline(
         ));
     }
     if config.top_k == 0 {
-        return Err(VerifyError::caller_api(
+        return Err(Diagnostic::caller_api(
             "record_baseline.top_k",
             "top_k >= 1",
             "0",
@@ -94,7 +95,6 @@ pub fn record_baseline(
         })
         .collect();
 
-    // Primary pass: generate baseline trajectories at `record_bs`.
     let trajectories = side.generate_batch(
         &prompt_slices,
         &max_outputs,
@@ -103,7 +103,7 @@ pub fn record_baseline(
         effective_k,
     )?;
     if trajectories.len() != prompts.len() {
-        return Err(VerifyError::cuda_driver(
+        return Err(Diagnostic::cuda_driver(
             "LogitsRunner::generate_batch",
             format!("{} trajectories", prompts.len()),
             trajectories.len().to_string(),
@@ -115,7 +115,7 @@ pub fn record_baseline(
     let mut raw_top_lps: Vec<Vec<Vec<f32>>> = Vec::with_capacity(trajectories.len());
     for (idx, traj) in trajectories.iter().enumerate() {
         if traj.output_tokens.is_empty() || traj.output_tokens.len() != traj.steps.len() {
-            return Err(VerifyError::cuda_driver(
+            return Err(Diagnostic::cuda_driver(
                 format!("record_baseline.trajectory[{idx}]"),
                 "non-empty trajectory with steps.len() == output_tokens.len()",
                 format!(
@@ -130,7 +130,7 @@ pub fn record_baseline(
         let mut lps = Vec::with_capacity(traj.steps.len());
         for (s, step) in traj.steps.iter().enumerate() {
             if step.non_finite_count > 0 {
-                return Err(VerifyError::cuda_driver(
+                return Err(Diagnostic::cuda_driver(
                     format!("record_baseline.trajectory[{idx}].step[{s}]"),
                     "0 non-finite logits",
                     format!("{} non-finite logits", step.non_finite_count),
@@ -144,7 +144,6 @@ pub fn record_baseline(
         raw_top_lps.push(lps);
     }
 
-    // Self-calibration pass: teacher-force exact baseline tokens at `noise_bs`.
     let tf_items: Vec<TeacherForceItem<'_>> = (0..prompts.len())
         .map(|i| TeacherForceItem {
             prompt: &prompts[i],
@@ -155,7 +154,7 @@ pub fn record_baseline(
 
     let noise_results = side.teacher_force_batch(&tf_items, noise_bs, effective_k)?;
     if noise_results.len() != prompts.len() {
-        return Err(VerifyError::cuda_driver(
+        return Err(Diagnostic::cuda_driver(
             "LogitsRunner::teacher_force_batch",
             format!("{} teacher-force results", prompts.len()),
             noise_results.len().to_string(),
@@ -171,7 +170,7 @@ pub fn record_baseline(
         let traj = &trajectories[idx];
         let noise_res = &noise_results[idx];
         if noise_res.steps.len() != traj.steps.len() {
-            return Err(VerifyError::cuda_driver(
+            return Err(Diagnostic::cuda_driver(
                 format!("record_baseline.noise_replay[{idx}]"),
                 format!("{} steps", traj.steps.len()),
                 noise_res.steps.len().to_string(),
@@ -184,7 +183,7 @@ pub fn record_baseline(
         for s in 0..traj.steps.len() {
             let nstep = &noise_res.steps[s];
             if nstep.non_finite_count > 0 {
-                return Err(VerifyError::cuda_driver(
+                return Err(Diagnostic::cuda_driver(
                     format!("record_baseline.noise_replay[{idx}].step[{s}]"),
                     "0 non-finite logits",
                     format!("{} non-finite logits", nstep.non_finite_count),
@@ -193,7 +192,7 @@ pub fn record_baseline(
             }
             let (kl, _) = compute_step_kl_and_regret(&traj.steps[s], nstep)?;
             if !kl.is_finite() {
-                return Err(VerifyError::cuda_driver(
+                return Err(Diagnostic::cuda_driver(
                     format!("record_baseline.noise_replay[{idx}].step[{s}]"),
                     "finite KL divergence",
                     format!("{kl}"),

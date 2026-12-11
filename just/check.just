@@ -1,6 +1,6 @@
 set working-directory := '..'
 
-makos_pkgs := "-p makos-pool -p makos-step -p makos-weights -p makos-opt -p makos-contract -p makos-cuda -p makos-runtime -p makos-verify -p makos-cli -p makos -p makos-testing -p makos-model-package-template -p makos-policy-template"
+makos_pkgs := "-p makos-pool -p makos-step -p makos-weights -p makos-opt -p makos-contract -p makos-cuda -p makos-runtime -p makos-verify -p makos-bench -p makos-sim -p makos-cli -p makos -p makos-testing -p makos-model-package-template -p makos-policy-template"
 
 [private]
 default:
@@ -14,7 +14,7 @@ makos:
         ast-grep test -c makos/sgconfig.yml --skip-snapshot-tests && \
         ./makos/scripts/audit-redlines.sh && \
         python3 makos/scripts/gen_public_api.py check . && \
-        cargo test -p makos-pool -p makos-step -p makos-weights -p makos-opt -p makos-contract -p makos-verify && \
+        cargo test -p makos-pool -p makos-step -p makos-weights -p makos-opt -p makos-contract -p makos-verify -p makos-bench -p makos-sim && \
         cargo test -p makos-cuda --lib -- --skip ::gpu_tests:: && \
         cargo test -p makos-runtime --lib && \
         cargo test -p makos-cli --lib && \

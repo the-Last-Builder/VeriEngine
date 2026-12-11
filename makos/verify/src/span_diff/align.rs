@@ -4,13 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use makos_step::{
-    BufferKind, CallArg, DimExpr, LaunchAction, ModuleDecl, OpDecl, ScalarConst, StepGraph,
-    VerifiedStepGraph,
+    BufferKind, CallArg, Diagnostic, DimExpr, LaunchAction, ModuleDecl, OpDecl, ScalarConst,
+    StepGraph, VerifiedStepGraph,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::error::VerifyError;
 use crate::runner::ResourceId;
 
 /// Static alignment region between reference program A and candidate program B.
@@ -53,12 +52,12 @@ pub fn compute_range_io_sets(
     graph: &StepGraph,
     program: &str,
     range: Range<usize>,
-) -> Result<RangeIoSets, VerifyError> {
+) -> Result<RangeIoSets, Diagnostic> {
     let prog = graph
         .program_id(program)
         .and_then(|id| graph.program(id))
         .ok_or_else(|| {
-            VerifyError::verify(
+            Diagnostic::verify(
                 format!("programs.{program}"),
                 "declared program in StepGraph",
                 program,
@@ -66,7 +65,7 @@ pub fn compute_range_io_sets(
             )
         })?;
     if range.start > range.end || range.end > prog.calls.len() {
-        return Err(VerifyError::caller_api(
+        return Err(Diagnostic::caller_api(
             format!("programs.{program}.call_range"),
             format!("0 <= start <= end <= {}", prog.calls.len()),
             format!("{}..{}", range.start, range.end),
@@ -123,14 +122,14 @@ pub fn diff_step_graphs(
     graph_a: &VerifiedStepGraph,
     graph_b: &VerifiedStepGraph,
     program: &str,
-) -> Result<GraphDiffPlan, VerifyError> {
+) -> Result<GraphDiffPlan, Diagnostic> {
     let ga = graph_a.graph();
     let gb = graph_b.graph();
     let prog_a = ga
         .program_id(program)
         .and_then(|id| ga.program(id))
         .ok_or_else(|| {
-            VerifyError::verify(
+            Diagnostic::verify(
                 format!("graph_a.programs.{program}"),
                 "declared program",
                 program,
@@ -141,7 +140,7 @@ pub fn diff_step_graphs(
         .program_id(program)
         .and_then(|id| gb.program(id))
         .ok_or_else(|| {
-            VerifyError::verify(
+            Diagnostic::verify(
                 format!("graph_b.programs.{program}"),
                 "declared program",
                 program,
@@ -388,9 +387,9 @@ struct CanonicalCall<'a> {
 fn canonical_call_digest(
     graph: &StepGraph,
     call: &makos_step::CallDecl,
-) -> Result<[u8; 32], VerifyError> {
+) -> Result<[u8; 32], Diagnostic> {
     let op_decl = graph.op(call.op).ok_or_else(|| {
-        VerifyError::verify(
+        Diagnostic::verify(
             format!("ops.{}", call.op.0),
             "declared op",
             call.op.0.to_string(),
@@ -451,7 +450,7 @@ fn canonical_call_digest(
         launch_groups,
     };
     let bytes = serde_json::to_vec(&canon).map_err(|err| {
-        VerifyError::verify(
+        Diagnostic::verify(
             format!("canonical_call.{}", op_decl.name),
             "serializable call",
             err.to_string(),

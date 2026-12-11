@@ -955,8 +955,8 @@ pub mod weights {
     pub fn write_safetensors(path: impl AsRef<Path>, tensors: &BTreeMap<String, (DType, Vec<u64>, Vec<u8>)>) -> Result<(), Diagnostic>;
 }
 
-/// Composable `StepGraph` optimization passes (`OpPatch`, `GraphPass`, `OptRecipe`) and static
-/// `profiles/*.toml` inheritance resolution.
+/// Composable `StepGraph` optimization passes (`OpPatch`, `GraphPass`, `OptRecipe`), static
+/// `profiles/*.toml` inheritance resolution, and `kernel_index/<family>.toml` validation.
 pub mod opt {
     /// Raw `[baselines.<tier>]` entry requiring both a path and a pinned lowercase 64-hex SHA-256.
     // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
@@ -975,6 +975,46 @@ pub mod opt {
         pub arg_bindings: BTreeMap<String, PatternArgBinding>,
         pub patch: OpPatch,
         pub all_occurrences: bool,
+    }
+
+    /// `[family]` provenance header inside `kernel_index/<family>.toml`.
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct KernelIndexFamily {
+        pub name: String,
+        pub upstream: String,
+        pub version: String,
+        pub license: String,
+        pub abi_evidence_sha256: String,
+    }
+
+    /// Complete deserialized `kernel_index/<family>.toml` manifest.
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct KernelIndexManifest {
+        pub family: KernelIndexFamily,
+        pub variants: Vec<KernelVariantEntry>,
+        pub picks: Vec<KernelPickEntry>,
+    }
+
+    /// One `[[pick]]` shape selection entry inside `kernel_index/<family>.toml`.
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct KernelPickEntry {
+        pub op: String,
+        pub shape: String,
+        pub variant: String,
+        pub bench_report_sha256: String,
+    }
+
+    /// One `[[variant]]` kernel binary artifact inside `kernel_index/<family>.toml`.
+    // traits: Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Send, Sync
+    pub struct KernelVariantEntry {
+        pub name: String,
+        pub sha256: String,
+        pub entry: String,
+        pub target_sm: String,
+        pub block: [u32; 3],
+        pub shared_mem: u32,
+        pub cluster: Option<[u32; 3]>,
+        pub tags: BTreeMap<String, String>,
     }
 
     /// One lane assignment rule inside [`GraphPass::ScheduleLanes`].
@@ -1207,8 +1247,14 @@ pub mod opt {
     /// Compiles an [`OptRecipe`] over `base`, resolving relative external patch files against `base_dir`.
     pub fn compile_recipe(base: &StepGraph, recipe: &OptRecipe, base_dir: Option<&Path>) -> Result<VerifiedStepGraph, VerifyErrors>;
 
+    /// Formats a [`KernelIndexManifest`] as canonical deterministic TOML.
+    pub fn format_kernel_index_toml(manifest: &KernelIndexManifest) -> Result<String, Diagnostic>;
+
     /// Loads an [`OptRecipe`] from a `.toml` or `.json` file on disk.
     pub fn load_recipe_file(path: &Path) -> Result<OptRecipe, Diagnostic>;
+
+    /// Parses a `kernel_index/<family>.toml` string strictly.
+    pub fn parse_kernel_index_toml(raw: &str, subject: &str) -> Result<KernelIndexManifest, Diagnostic>;
 
     /// Parses a raw TOML profile string with strict unknown-field and closed-tier-key rejection.
     pub fn parse_profile_str(raw_toml: &str, subject: &str) -> Result<ProfileManifest, Diagnostic>;
@@ -1226,6 +1272,10 @@ pub mod opt {
     /// Tiles `op_name` across disjoint inclusive `(min, max, OpPatch)` ranges on `dim_param`,
     /// verifying static correctness and `swap_graph` compatibility.
     pub fn tile_op(base: &StepGraph, op_name: &str, dim_param: &str, tiles: &[(u64, u64, OpPatch)]) -> Result<VerifiedStepGraph, VerifyErrors>;
+
+    /// Runs single-pass exhaustive validation over `manifest`, optionally verifying on-disk blobs
+    /// under `blobs_root` (`<blobs_root>/<sha256>`).
+    pub fn validate_kernel_index(manifest: &KernelIndexManifest, subject: &str, blobs_root: Option<&Path>) -> Result<(), VerifyErrors>;
 }
 
 /// Model-package trait contract, serving-role bindings, step batch I/O types, role projection,
@@ -2127,7 +2177,7 @@ pub mod model {
 }
 
 /// Standalone CLI runner entrypoints, runtime bundle configuration, offline tokenizer hook, and
-/// step-trace recording.
+/// JSONL trace recording.
 #[cfg(feature = "cli")]
 pub mod app {
     /// Minimal model-supplied offline tokenizer hook bridging CLI text/corpus inputs and token IDs
@@ -2146,61 +2196,13 @@ pub mod app {
     pub struct AnonymizedRequestTraceWriter { /* opaque */ }
     impl AnonymizedRequestTraceWriter {
         /// Creates an anonymized request-trace JSONL file at `path`.
-        pub fn create(path: impl Into<PathBuf>) -> Result<Self, VerifyError>;
+        pub fn create(path: impl Into<PathBuf>) -> Result<Self, Diagnostic>;
         /// Creates `request_trace.jsonl` inside `dir`.
-        pub fn create_in_dir(dir: &Path) -> Result<Self, VerifyError>;
+        pub fn create_in_dir(dir: &Path) -> Result<Self, Diagnostic>;
         /// Output file path.
         pub fn path(&self) -> &Path;
         /// Total anonymized request rows written.
         pub fn total_rows(&self) -> u64;
-    }
-
-    /// Arguments for `makos bench`.
-    // traits: Clone, Debug, Send, Sync
-    pub struct BenchArgs {
-        pub profile: Option<PathBuf>,
-        pub graph: Option<PathBuf>,
-        pub workload: Option<PathBuf>,
-        pub candidate: Vec<PathBuf>,
-        pub recipe: Option<PathBuf>,
-        pub samples: usize,
-        pub warmup: usize,
-        pub sandbox_timeout_secs: u64,
-        pub skip_sandbox: bool,
-        pub correctness_max_abs: f32,
-        pub guard_max_regression: f64,
-        pub when_var: Option<String>,
-        pub export_table: Option<PathBuf>,
-        pub out_graph: Option<PathBuf>,
-        pub out_profile_analysis: Option<PathBuf>,
-    }
-
-    /// Top-level CLI arguments accepted by standalone `makos` model package binaries.
-    // traits: Clone, Debug, Send, Sync
-    pub struct CliArgs {
-        pub json: bool,
-        pub report_out: Option<PathBuf>,
-        pub eager: bool,
-        pub command: CliCommand,
-    }
-
-    /// Arguments for `makos diff`.
-    // traits: Clone, Debug, Send, Sync
-    pub struct DiffArgs {
-        pub profile_a: Option<PathBuf>,
-        pub graph_a: Option<PathBuf>,
-        pub profile_b: Option<PathBuf>,
-        pub graph_b: Option<PathBuf>,
-        pub candidate: Option<PathBuf>,
-        pub tier: Option<String>,
-        pub program: Option<String>,
-        pub prompt_tokens: Option<String>,
-        pub baseline: Option<PathBuf>,
-        pub source: Option<String>,
-        pub step_index: usize,
-        pub atol: f64,
-        pub rtol: f64,
-        pub export_dir: Option<PathBuf>,
     }
 
     /// Configuration for [`spawn_gpu_scheduler`] and [`spawn_gpu_scheduler_with`].
@@ -2237,74 +2239,13 @@ pub mod app {
         pub device_ordinal: i32,
     }
 
-    /// Arguments for `makos recipe`.
+    /// Opaque parsed CLI invocation returned by [`try_parse_cli_env`] and [`try_parse_cli_from`].
     // traits: Clone, Debug, Send, Sync
-    pub struct RecipeArgs {
-        pub profile: Option<PathBuf>,
-        pub graph: Option<PathBuf>,
-        pub recipe: PathBuf,
-        pub out: Option<PathBuf>,
-    }
-
-    /// Arguments for `makos record`.
-    // traits: Clone, Debug, Send, Sync
-    pub struct RecordArgs {
-        pub corpus: String,
-        pub extra_corpus: Vec<PathBuf>,
-        pub out: Option<PathBuf>,
-        pub top_k: usize,
-        pub batch_size: usize,
-        pub noise_batch_size: usize,
-        pub temperature: f32,
-        pub seed: u64,
-        pub max_tokens: Option<usize>,
-        pub profile: Option<PathBuf>,
-        pub graph: Option<PathBuf>,
-    }
-
-    /// Arguments for `makos run`.
-    // traits: Clone, Debug, Send, Sync
-    pub struct RunArgs {
-        pub prompt: Option<String>,
-        pub prompt_tokens: Option<String>,
-        pub turns_json: Option<PathBuf>,
-        pub max_tokens: usize,
-        pub temperature: f32,
-        pub seed: u64,
-        pub profile: Option<PathBuf>,
-        pub graph: Option<PathBuf>,
-        pub candidate: Option<PathBuf>,
-        pub export_graph: Option<PathBuf>,
-        pub dump_logits: Option<PathBuf>,
-        pub dump_call_tensors: Option<PathBuf>,
-        pub dump_calls: Option<String>,
-        pub vericache_dram_frames: Option<u32>,
-        pub vericache_per_seq_dram_frames: Option<u32>,
-        pub vericache_nvme_dir: Option<PathBuf>,
-        pub vericache_nvme_frames: u32,
-        pub vericache_per_seq_nvme_frames: Option<u32>,
-        pub vericache_tenant: String,
-        pub evict_gpu_between_turns: bool,
-    }
-
-    /// Arguments for `makos sandbox`.
-    // traits: Clone, Debug, Send, Sync
-    pub struct SandboxArgs {
-        pub profile: Option<PathBuf>,
-        pub graph: Option<PathBuf>,
-        pub candidate: PathBuf,
-        pub timeout_secs: u64,
-        pub device: i32,
-        pub artifact_root: Vec<PathBuf>,
-    }
-
-    /// Hidden worker arguments used internally by `makos sandbox-worker`.
-    // traits: Clone, Debug, Send, Sync
-    pub struct SandboxWorkerArgs {
-        pub graph: PathBuf,
-        pub candidate: PathBuf,
-        pub device: i32,
-        pub artifact_root: Vec<PathBuf>,
+    pub struct ParsedCli(/* private */);
+    impl ParsedCli {
+        /// Returns `true` for subcommands that execute without loading model safetensors weights
+        /// (`verify`, `workload`, `sandbox`, `sandbox-worker`).
+        pub const fn is_weightless(&self) -> bool;
     }
 
     /// Optional CUDA Graph shape bucketing configuration for pure single-token autoregressive steps.
@@ -2317,112 +2258,47 @@ pub mod app {
         pub fn select_bucket(&self, actual_seqs: usize, max_batch_seqs: usize) -> Option<usize>;
     }
 
-    /// Buffered Parquet writer recording per-step `(step, program, q_lens, seq_lens, step_us)` shapes
+    /// Buffered JSONL writer recording per-step `(step, program, q_lens, seq_lens, step_us)` shapes
     /// with minimal per-step CPU overhead.
-    // traits: Send
+    // traits: Send, Sync
     pub struct StepTraceWriter { /* opaque */ }
     impl StepTraceWriter {
-        /// Creates a new step-trace Parquet file at `path` (creating parent directories if needed).
-        pub fn create(path: impl Into<PathBuf>) -> Result<Self, VerifyError>;
-        /// Creates a new step-trace Parquet file inside `dir` named `step_trace.parquet`.
-        pub fn create_in_dir(dir: &Path) -> Result<Self, VerifyError>;
-        /// Creates a new step-trace Parquet file with an explicit row-group flush threshold.
-        pub fn create_with_flush_rows(path: impl Into<PathBuf>, flush_rows: usize) -> Result<Self, VerifyError>;
-        /// Output Parquet file path.
+        /// Creates a new step-trace JSONL file at `path` (creating parent directories if needed).
+        pub fn create(path: impl Into<PathBuf>) -> Result<Self, Diagnostic>;
+        /// Creates `step_trace.jsonl` inside `dir`.
+        pub fn create_in_dir(dir: &Path) -> Result<Self, Diagnostic>;
+        /// Output JSONL file path.
         pub fn path(&self) -> &Path;
-        /// Total rows recorded (flushed + buffered).
+        /// Total rows written so far.
         pub fn total_rows(&self) -> u64;
-        /// Appends one scheduled step shape, flushing automatically once the in-memory batch fills.
-        pub fn record_step(&mut self, step: u64, program: &str, q_lens: &[u32], seq_lens: &[u32], step_us: u64) -> Result<(), VerifyError>;
-        /// Flushes all buffered step rows into a Parquet row group.
-        pub fn flush(&mut self) -> Result<(), VerifyError>;
-        /// Flushes remaining rows, writes the Parquet footer, and returns total recorded rows.
-        pub fn finish(self) -> Result<u64, VerifyError>;
+        /// Appends one scheduled step shape as a JSONL line.
+        pub fn record_step(&mut self, step: u64, program: &str, q_lens: &[u32], seq_lens: &[u32], step_us: u64) -> Result<(), Diagnostic>;
+        /// Flushes buffered lines to disk.
+        pub fn flush(&mut self) -> Result<(), Diagnostic>;
+        /// Flushes remaining rows, closes the file, and returns total recorded rows.
+        pub fn finish(self) -> Result<u64, Diagnostic>;
     }
 
-    /// Arguments for `makos test`.
-    // traits: Clone, Debug, Send, Sync
-    pub struct TestArgs {
-        pub profile: Option<PathBuf>,
-        pub tier: Option<String>,
-        pub baseline: Option<PathBuf>,
-        pub baseline_sha256: Option<String>,
-        pub graph: Option<PathBuf>,
-        pub candidate: Option<PathBuf>,
-        pub batch_size: usize,
-        pub kl: Option<f64>,
-        pub batch_invariant: bool,
-    }
-
-    /// Arguments for `makos verify`.
-    // traits: Clone, Debug, Send, Sync
-    pub struct VerifyArgs {
-        pub profile: Option<PathBuf>,
-        pub graph: Option<PathBuf>,
-        pub candidate: Option<PathBuf>,
-        pub recipe: Option<PathBuf>,
-        pub kernel_index: Option<PathBuf>,
-        pub blobs_dir: Option<PathBuf>,
-        pub check_artifacts: bool,
-        pub check_baselines: bool,
-    }
-
-    /// Arguments for `makos workload`.
-    // traits: Clone, Debug, Send, Sync
-    pub struct WorkloadArgs {
-        pub trace: PathBuf,
-        pub out: PathBuf,
-        pub max_fidelity_error: f64,
-        pub allow_low_fidelity: bool,
-    }
-
-    /// Supported CLI subcommands.
-    // traits: Clone, Debug, Send, Sync
-    pub enum CliCommand {
-        Verify(VerifyArgs),
-        Run(RunArgs),
-        Record(RecordArgs),
-        Test(TestArgs),
-        Diff(DiffArgs),
-        Workload(WorkloadArgs),
-        Recipe(RecipeArgs),
-        Sandbox(SandboxArgs),
-        Bench(BenchArgs),
-        SandboxWorker(SandboxWorkerArgs),
-    }
-
-    /// Error returned by pure-CPU verification, Parquet I/O, or runner backends.
-    pub type VerifyError = Diagnostic;
-
-    /// Returns `true` for subcommands that do not require loading model safetensors weights
-    /// (`verify`, `workload`, `recipe`, `sandbox`, `sandbox-worker`).
-    pub const fn is_weightless_command(cmd: &CliCommand) -> bool;
-
-    /// Executes pre-parsed [`CliArgs`] against `bundle` and `tokenizer`, emits the formatted report
+    /// Executes pre-parsed [`ParsedCli`] against `bundle` and `tokenizer`, emits the formatted report
     /// to `stdout` (plus optional `--report-out`), and returns exit code `0` (`PASS`), `1` (`FAIL`),
     /// or `2` (`INCONCLUSIVE`).
-    pub fn run_cli_args(bundle: &ModelRuntimeBundle, tokenizer: &dyn ModelTokenizer, args: &CliArgs) -> i32;
+    pub fn run_cli_args(bundle: &ModelRuntimeBundle, tokenizer: &dyn ModelTokenizer, cli: &ParsedCli) -> i32;
 
     /// Parses OS command-line arguments and executes the selected subcommand against `bundle`
     /// and `tokenizer`, printing the unified report to `stdout` and returning the contract exit code
     /// (`0`/`1`/`2`).
     pub fn run_cli_with_bundle(bundle: &ModelRuntimeBundle, tokenizer: &dyn ModelTokenizer) -> i32;
 
-    /// Executes `CliCommand::Verify` purely on CPU (zero GPU, zero tokenizer, zero safetensors weights),
-    /// emits the formatted report to `stdout` (plus optional `--report-out`), and returns exit code
-    /// `0` (`PASS`), `1` (`FAIL`), or `2` (`INCONCLUSIVE`).
-    pub fn run_verify_with_package(package: &dyn ModelPackage, default_graph_name: &str, artifact_roots: &[PathBuf], args: &CliArgs) -> i32;
-
-    /// Executes any weightless subcommand (`verify`, `workload`, `recipe`, `sandbox`, or hidden
+    /// Executes any weightless subcommand (`verify`, `workload`, `sandbox`, or hidden
     /// `sandbox-worker`) without opening or materializing model safetensors weights.
-    pub fn run_weightless_with_package(package: &dyn ModelPackage, default_graph_name: &str, artifact_roots: &[PathBuf], args: &CliArgs) -> i32;
+    pub fn run_weightless_with_package(package: &dyn ModelPackage, default_graph_name: &str, artifact_roots: &[PathBuf], cli: &ParsedCli) -> i32;
 
     /// Convenience wrapper calling [`try_parse_cli_from`] on `std::env::args_os()`.
-    pub fn try_parse_cli_env() -> Result<CliArgs, i32>;
+    pub fn try_parse_cli_env() -> Result<ParsedCli, i32>;
 
     /// Parses CLI arguments from an explicit argv iterator without requiring model packages
     /// to depend directly on `clap`.
-    pub fn try_parse_cli_from<I, T>(args: I) -> Result<CliArgs, i32> where I: IntoIterator<Item = T>, T: Into<OsString> + Clone;
+    pub fn try_parse_cli_from<I, T>(args: I) -> Result<ParsedCli, i32> where I: IntoIterator<Item = T>, T: Into<OsString> + Clone;
 }
 
 /// Optional OpenAI-compatible HTTP/SSE serving CLI and text frontend (`feature = "serve"`).

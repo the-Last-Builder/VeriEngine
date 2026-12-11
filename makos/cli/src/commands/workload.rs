@@ -1,33 +1,33 @@
-//! `makos workload` subcommand: synthesizes `workload.toml` from a recorded `step_trace.parquet`
+//! `makos workload` subcommand: synthesizes `workload.toml` from a recorded `step_trace.jsonl`
 //! with automatic `fidelity` self-checking.
 
 use std::fs;
 use std::time::Instant;
 
-use makos_step::sha256_hex;
-use makos_verify::{
-    CommandReport, FactLine, Verdict, VerifyError, WorkloadSynthConfig, format_workload_toml,
-    read_step_trace_parquet, synthesize_workload,
+use makos_bench::{
+    WorkloadSynthConfig, format_workload_toml, read_step_trace, synthesize_workload,
 };
+use makos_step::{Diagnostic, sha256_hex};
+use makos_verify::{CommandReport, FactLine, Verdict};
 
 use super::WorkloadArgs;
 
 pub(super) fn exec_workload(
     args: &WorkloadArgs,
     start: Instant,
-) -> Result<CommandReport, VerifyError> {
+) -> Result<CommandReport, Diagnostic> {
     let raw_bytes = fs::read(&args.trace).map_err(|err| {
-        VerifyError::caller_api(
+        Diagnostic::caller_api(
             args.trace.display().to_string(),
-            "readable step_trace.parquet file",
+            "readable step_trace.jsonl file",
             err.to_string(),
-            "failed to read step trace Parquet file",
+            "failed to read step trace JSONL file",
         )
     })?;
     let trace_sha = sha256_hex(&raw_bytes);
 
     let read_t0 = Instant::now();
-    let rows = read_step_trace_parquet(&args.trace)?;
+    let rows = read_step_trace(&args.trace)?;
     let read_ms = read_t0.elapsed().as_millis() as u64;
 
     let synth_t0 = Instant::now();
@@ -43,7 +43,7 @@ pub(super) fn exec_workload(
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent).map_err(|err| {
-            VerifyError::caller_api(
+            Diagnostic::caller_api(
                 parent.display().to_string(),
                 "creatable workload output directory",
                 err.to_string(),
@@ -52,7 +52,7 @@ pub(super) fn exec_workload(
         })?;
     }
     fs::write(&args.out, &toml_text).map_err(|err| {
-        VerifyError::caller_api(
+        Diagnostic::caller_api(
             args.out.display().to_string(),
             "writable workload.toml path",
             err.to_string(),

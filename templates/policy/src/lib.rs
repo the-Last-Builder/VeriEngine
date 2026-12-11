@@ -21,7 +21,7 @@
 //! state-pool lease lifecycle, and its own hot-reloadable [`StarterParams`] schema directly over
 //! [`makos_contract::ExecutionBackend`]. The exact same implementation executes identically in
 //! live GPU serving (`spawn_gpu_scheduler_with` / `run_serve_cli_with_scheduler`) and in pure-CPU
-//! calibrated simulation (`makos_verify::policy_sim`).
+//! calibrated simulation (`makos_sim`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 

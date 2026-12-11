@@ -8,11 +8,10 @@
 
 use std::collections::BTreeMap;
 
+use makos_step::{Diagnostic, sha256_hex};
 use serde::{Deserialize, Serialize};
 
-use crate::corpus::sha256_hex_bytes;
-use crate::error::VerifyError;
-use crate::step_trace::StepTraceRow;
+use crate::trace::StepTraceRow;
 
 /// Default maximum allowed relative total-time error (`5%`) for `workload.toml` fidelity checks.
 pub const DEFAULT_MAX_FIDELITY_REL_ERROR: f64 = 0.05;
@@ -23,7 +22,7 @@ pub struct WorkloadSynthConfig {
     /// Maximum tolerated relative difference between bucket-predicted total time and observed
     /// trace total time (`|T_pred - T_actual| / T_actual`).
     pub max_fidelity_rel_error: f64,
-    /// Optional explicit quantization bin edges for sequence counts (defaults to power-of-two + half-steps).
+    /// Optional explicit quantization bin edges for sequence counts.
     pub seq_bins: Vec<usize>,
     /// Optional explicit quantization bin edges for total query tokens per step.
     pub query_bins: Vec<usize>,
@@ -113,7 +112,7 @@ impl WorkloadSpec {
     }
 
     /// Synthesizes a compact representative default workload directly from model bounds when no
-    /// online serving trace Parquet has been captured yet.
+    /// online serving trace has been captured yet.
     pub fn default_synthetic(
         program: &str,
         max_batch_seqs: usize,
@@ -126,7 +125,6 @@ impl WorkloadSpec {
         let ctx_short = (max_context_tokens / 4).clamp(4, max_context_tokens.max(4));
         let ctx_mid = (max_context_tokens / 2).clamp(ctx_short, max_context_tokens.max(4));
 
-        // Representative single-token autoregressive steps across batch sizes up to max_s.
         let mut seq_points = vec![1usize];
         let mut s = 2usize;
         while s < max_s && s <= max_t {
@@ -150,7 +148,6 @@ impl WorkloadSpec {
             });
         }
 
-        // Representative multi-token prompt chunk steps.
         let mut chunk_points = Vec::new();
         let mut q = 8usize.min(max_t).max(2);
         while q < max_t {
@@ -216,9 +213,9 @@ pub fn synthesize_workload(
     rows: &[StepTraceRow],
     source_trace_bytes: Option<&[u8]>,
     config: &WorkloadSynthConfig,
-) -> Result<WorkloadSpec, VerifyError> {
+) -> Result<WorkloadSpec, Diagnostic> {
     if rows.is_empty() {
-        return Err(VerifyError::verify(
+        return Err(Diagnostic::verify(
             "workload.trace",
             "at least 1 recorded StepTraceRow",
             "0 rows",
@@ -226,7 +223,7 @@ pub fn synthesize_workload(
         ));
     }
     if !config.max_fidelity_rel_error.is_finite() || config.max_fidelity_rel_error <= 0.0 {
-        return Err(VerifyError::caller_api(
+        return Err(Diagnostic::caller_api(
             "workload.max_fidelity_rel_error",
             "finite positive f64",
             config.max_fidelity_rel_error.to_string(),
@@ -235,7 +232,7 @@ pub fn synthesize_workload(
     }
 
     let source_trace_sha256 = match source_trace_bytes {
-        Some(bytes) => sha256_hex_bytes(bytes),
+        Some(bytes) => sha256_hex(bytes),
         None => {
             let mut canonical = Vec::new();
             for r in rows {
@@ -250,7 +247,7 @@ pub fn synthesize_workload(
                 }
                 canonical.extend_from_slice(&r.step_us.to_le_bytes());
             }
-            sha256_hex_bytes(&canonical)
+            sha256_hex(&canonical)
         }
     };
 
@@ -300,7 +297,7 @@ pub fn synthesize_workload(
     }
 
     if groups.is_empty() {
-        return Err(VerifyError::verify(
+        return Err(Diagnostic::verify(
             "workload.trace",
             "at least 1 non-empty scheduled step row",
             "0 valid rows",
@@ -382,9 +379,9 @@ pub fn synthesize_workload(
 }
 
 /// Parses a `workload.toml` string strictly.
-pub fn parse_workload_toml(raw: &str, subject: &str) -> Result<WorkloadSpec, VerifyError> {
+pub fn parse_workload_toml(raw: &str, subject: &str) -> Result<WorkloadSpec, Diagnostic> {
     let spec: WorkloadSpec = toml::from_str(raw).map_err(|err| {
-        VerifyError::verify(
+        Diagnostic::verify(
             subject,
             "valid workload.toml document",
             err.to_string(),
@@ -392,7 +389,7 @@ pub fn parse_workload_toml(raw: &str, subject: &str) -> Result<WorkloadSpec, Ver
         )
     })?;
     if spec.buckets.is_empty() {
-        return Err(VerifyError::verify(
+        return Err(Diagnostic::verify(
             format!("{subject}.bucket"),
             "at least 1 workload bucket",
             "0 buckets",
@@ -401,7 +398,7 @@ pub fn parse_workload_toml(raw: &str, subject: &str) -> Result<WorkloadSpec, Ver
     }
     for (idx, b) in spec.buckets.iter().enumerate() {
         if b.batch_seqs == 0 || b.query_tokens == 0 || b.context_tokens == 0 || b.weight == 0 {
-            return Err(VerifyError::verify(
+            return Err(Diagnostic::verify(
                 format!("{subject}.bucket[{idx}]"),
                 "positive batch_seqs, query_tokens, context_tokens, and weight",
                 format!(
@@ -416,9 +413,9 @@ pub fn parse_workload_toml(raw: &str, subject: &str) -> Result<WorkloadSpec, Ver
 }
 
 /// Serializes a [`WorkloadSpec`] to deterministic TOML text.
-pub fn format_workload_toml(spec: &WorkloadSpec) -> Result<String, VerifyError> {
+pub fn format_workload_toml(spec: &WorkloadSpec) -> Result<String, Diagnostic> {
     toml::to_string_pretty(spec).map_err(|err| {
-        VerifyError::verify(
+        Diagnostic::verify(
             "workload.toml",
             "serializable WorkloadSpec",
             err.to_string(),
@@ -491,7 +488,6 @@ mod tests {
 
     #[test]
     fn workload_fidelity_flags_skewed_bucket_outlier() {
-        // Put wildly different latencies into the same bin so median diverges from mean/sum!
         let rows = vec![
             StepTraceRow {
                 step: 1,

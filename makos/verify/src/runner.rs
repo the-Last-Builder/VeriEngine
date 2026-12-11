@@ -9,9 +9,9 @@ pub use makos_contract::{
 pub use makos_step::{VerifiedStepGraph, bf16_to_f32, f16_to_f32, f32_to_bf16};
 use serde::{Deserialize, Serialize};
 
-use crate::error::VerifyError;
+use makos_step::Diagnostic;
 
-/// Sampling and batching parameters recorded in a frozen `e2e-logits` Parquet baseline.
+/// Sampling and batching parameters recorded in a frozen `.logits` baseline.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RecordSampling {
     /// Sampling temperature (`0.0` = deterministic greedy argmax).
@@ -70,7 +70,7 @@ pub struct TeacherForceResult {
     pub steps: Vec<TeacherForceStep>,
 }
 
-/// Pure-CPU execution backend abstraction for `e2e-logits` recording, evaluation, and
+/// Pure-CPU execution backend abstraction for logits baseline recording, evaluation, and
 /// `batch_invariant` verification.
 ///
 /// Real GPU commands wrap `ModelPackage` + `Engine` + `Pool`; pure-CPU unit tests plug in a
@@ -94,7 +94,7 @@ pub trait LogitsRunner {
         sampling: &RecordSampling,
         batch_size: usize,
         top_k: usize,
-    ) -> Result<Vec<GeneratedTrajectory>, VerifyError>;
+    ) -> Result<Vec<GeneratedTrajectory>, Diagnostic>;
 
     /// Replays each `(prompt, output)` pair via teacher-forcing through the real prompt and
     /// autoregressive step paths at concurrency `batch_size`, returning candidate `top_k`
@@ -104,7 +104,7 @@ pub trait LogitsRunner {
         items: &[TeacherForceItem<'_>],
         batch_size: usize,
         top_k: usize,
-    ) -> Result<Vec<TeacherForceResult>, VerifyError>;
+    ) -> Result<Vec<TeacherForceResult>, Diagnostic>;
 
     /// Evaluates the next-token raw `f32` logits vector for each prompt at concurrency
     /// `batch_size` (used by the strict bit-identical `batch_invariant` verification gate).
@@ -112,7 +112,7 @@ pub trait LogitsRunner {
         &mut self,
         prompts: &[&[u32]],
         batch_size: usize,
-    ) -> Result<Vec<Vec<f32>>, VerifyError>;
+    ) -> Result<Vec<Vec<f32>>, Diagnostic>;
 
     /// Evaluates the next-token raw `f32` logits vector for each `(prefix, next_token)` single-token
     /// autoregressive step pair at concurrency `batch_size` (ingests `prefix`, then runs a
@@ -121,7 +121,7 @@ pub trait LogitsRunner {
         &mut self,
         items: &[(&[u32], u32)],
         batch_size: usize,
-    ) -> Result<Vec<Vec<f32>>, VerifyError>;
+    ) -> Result<Vec<Vec<f32>>, Diagnostic>;
 }
 
 /// Identifier of one mutable GPU/host resource tracked by 64-byte write-set snapshots.
@@ -155,19 +155,16 @@ pub trait SpanDiffRunner {
 
     /// Resets all mutable buffers and touched state pages/slots back to the exact initial state
     /// at the start of the target step (before call 0 executes).
-    fn reset_to_step_start(&mut self) -> Result<(), VerifyError>;
+    fn reset_to_step_start(&mut self) -> Result<(), Diagnostic>;
 
     /// Executes calls `call_range` (`start..end`) of `program` on the currently loaded graph
     /// (graph A before [`SpanDiffRunner::switch_to_candidate`], graph B after) in eager mode and
     /// synchronizes before returning.
-    fn run_call_range(
-        &mut self,
-        program: &str,
-        call_range: Range<usize>,
-    ) -> Result<(), VerifyError>;
+    fn run_call_range(&mut self, program: &str, call_range: Range<usize>)
+    -> Result<(), Diagnostic>;
 
     /// Reads the active byte view of mutable resource `res` for the target step.
-    fn read_resource(&self, res: &ResourceId) -> Result<Vec<u8>, VerifyError>;
+    fn read_resource(&self, res: &ResourceId) -> Result<Vec<u8>, Diagnostic>;
 
     /// Writes `bytes` at `byte_offset` into the active byte view of mutable resource `res`.
     fn write_resource_slice(
@@ -175,11 +172,11 @@ pub trait SpanDiffRunner {
         res: &ResourceId,
         byte_offset: u64,
         bytes: &[u8],
-    ) -> Result<(), VerifyError>;
+    ) -> Result<(), Diagnostic>;
 
     /// Unloads graph A's execution profile and loads graph B via `swap_graph` (reusing resident
     /// weights at identical addresses with zero disk reads).
-    fn switch_to_candidate(&mut self) -> Result<(), VerifyError>;
+    fn switch_to_candidate(&mut self) -> Result<(), Diagnostic>;
 }
 
 // ============================================================================
@@ -192,7 +189,7 @@ pub fn log_softmax_teacher_force(
     logits: &[f32],
     reference_top_ids: &[u32],
     top_k: usize,
-) -> Result<TeacherForceStep, VerifyError> {
+) -> Result<TeacherForceStep, Diagnostic> {
     let top = log_softmax_top_k(logits, top_k)?;
     if top.non_finite_count > 0 {
         return Ok(TeacherForceStep {
@@ -222,7 +219,7 @@ pub fn log_softmax_teacher_force(
     for &tok_id in reference_top_ids {
         let idx = tok_id as usize;
         let Some(&raw_logit) = logits.get(idx) else {
-            return Err(VerifyError::verify(
+            return Err(Diagnostic::verify(
                 "teacher_force.reference_top_id",
                 format!("token id < vocab_size ({})", logits.len()),
                 tok_id.to_string(),

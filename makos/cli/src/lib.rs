@@ -14,9 +14,10 @@
     )
 )]
 
-//! Frontend-free, model-agnostic CLI framework (`verify`, `run`, `record`, `test`, `diff`) and
-//! offline verification/debug adapters ([`GpuLogitsRunner`], [`GpuSpanDiffRunner`],
-//! [`dump_prompt_call_tensors`]) for standalone `makos` model package binaries.
+//! Frontend-free, model-agnostic CLI framework (`verify`, `logits`, `diff`, `sandbox`, `workload`,
+//! `bench`, `run`) and offline verification/debug adapters ([`GpuLogitsRunner`],
+//! [`GpuSpanDiffRunner`], [`GpuBenchSide`], [`dump_prompt_call_tensors`]) for standalone `makos`
+//! model package binaries.
 //!
 //! All buffer bindings, state pools, and compute programs are discovered purely from
 //! [`makos_contract::GraphRoleBindings`] and [`makos_contract::ModelPackage`], with zero
@@ -32,9 +33,7 @@ use makos_contract::ChatMessage;
 use makos_step::Diagnostic;
 
 pub use commands::{
-    BenchArgs, CliArgs, CliCommand, DiffArgs, GpuBenchSide, RecipeArgs, RecordArgs, RunArgs,
-    SandboxArgs, SandboxWorkerArgs, TestArgs, VerifyArgs, WorkloadArgs, is_weightless_command,
-    run_cli_args, run_cli_with_bundle, run_verify_with_package, run_weightless_with_package,
+    GpuBenchSide, ParsedCli, run_cli_args, run_cli_with_bundle, run_weightless_with_package,
     try_parse_cli_env, try_parse_cli_from,
 };
 pub use debug_driver::dump_prompt_call_tensors;

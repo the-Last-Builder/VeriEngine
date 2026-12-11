@@ -2,18 +2,12 @@
 name = "makos-verify"
 version.workspace = true
 edition.workspace = true
-description = "Pure-CPU verification core: self-calibrated e2e-logits, Parquet baselines, standard corpora, and 64-byte write-set Span differential replay."
+description = "Pure-CPU correctness verification core: self-calibrated logits baselines (.logits), pinned corpora, 64-byte write-set Span differential replay, and isolated op sandboxing."
 
 [dependencies]
-arrow-array.workspace = true
-arrow-schema.workspace = true
-fastrand.workspace = true
 makos-contract.workspace = true
 makos-opt.workspace = true
-makos-pool.workspace = true
 makos-step.workspace = true
-parquet.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-toml.workspace = true

@@ -10,10 +10,11 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use makos_step::{Access, BufferKind, CallArg, DType, DimExpr, LaunchAction, StepGraph};
+use makos_step::{
+    Access, BufferKind, CallArg, DType, Diagnostic, DimExpr, LaunchAction, StepGraph,
+};
 use serde::{Deserialize, Serialize};
 
-use crate::error::VerifyError;
 use crate::report::{CommandReport, FactLine, Verdict};
 use crate::runner::{ResourceId, SpanDiffRunner};
 
@@ -176,7 +177,7 @@ pub struct SpanDiffOutcome {
 pub fn run_span_diff(
     side: &mut dyn SpanDiffRunner,
     config: &SpanDiffConfig,
-) -> Result<SpanDiffOutcome, VerifyError> {
+) -> Result<SpanDiffOutcome, Diagnostic> {
     let graph_a = side.graph_a().clone();
     let graph_b = side.graph_b().clone();
     let plan = diff_step_graphs(&graph_a, &graph_b, &config.program)?;
@@ -471,7 +472,7 @@ fn evaluate_b_prefix(
     a_deltas: &[DeltaSnapshot64],
     delta_count: usize,
     config: &SpanDiffConfig,
-) -> Result<Vec<ResourceDiffMetrics>, VerifyError> {
+) -> Result<Vec<ResourceDiffMetrics>, Diagnostic> {
     side.reset_to_step_start()?;
     if bound_b > 0 {
         side.run_call_range(program, 0..bound_b)?;
@@ -537,12 +538,12 @@ fn compute_live_out_resources(
     graph: &StepGraph,
     program: &str,
     bound: usize,
-) -> Result<BTreeSet<ResourceId>, VerifyError> {
+) -> Result<BTreeSet<ResourceId>, Diagnostic> {
     let prog = graph
         .program_id(program)
         .and_then(|id| graph.program(id))
         .ok_or_else(|| {
-            VerifyError::verify(
+            Diagnostic::verify(
                 format!("programs.{program}"),
                 "declared program in StepGraph",
                 program,
@@ -550,7 +551,7 @@ fn compute_live_out_resources(
             )
         })?;
     if bound > prog.calls.len() {
-        return Err(VerifyError::caller_api(
+        return Err(Diagnostic::caller_api(
             format!("programs.{program}.bound"),
             format!("<= {}", prog.calls.len()),
             bound.to_string(),
@@ -654,7 +655,7 @@ fn observable_shared_writes(
     writes_b: &BTreeSet<ResourceId>,
     bound_a: usize,
     bound_b: usize,
-) -> Result<BTreeSet<ResourceId>, VerifyError> {
+) -> Result<BTreeSet<ResourceId>, Diagnostic> {
     let live_a = compute_live_out_resources(ga, program, bound_a)?;
     let live_b = compute_live_out_resources(gb, program, bound_b)?;
 

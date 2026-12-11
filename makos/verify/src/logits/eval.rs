@@ -1,11 +1,11 @@
-//! Candidate teacher-forcing `e2e-logits` evaluation (KL, SE, bucket stats, flip regret).
+//! Candidate teacher-forcing logits evaluation (KL, SE, bucket stats, flip regret).
 
 use std::collections::BTreeMap;
 
+use makos_step::Diagnostic;
 use serde::{Deserialize, Serialize};
 
 use crate::corpus::CorpusTier;
-use crate::error::VerifyError;
 use crate::report::{CommandReport, FactLine, Verdict};
 use crate::runner::{LogitsRunner, TeacherForceItem, TopKStep};
 
@@ -15,9 +15,9 @@ use super::{
 
 const TOP_WORST_FLIPS_LIMIT: usize = 10;
 
-/// Configuration for [`evaluate_e2e_logits`].
+/// Configuration for [`evaluate_logits`].
 #[derive(Clone, Debug, PartialEq)]
-pub struct E2eEvalConfig {
+pub struct LogitsEvalConfig {
     /// Batch size for candidate teacher-forcing replay.
     pub batch_size: usize,
     /// Optional explicit KL divergence budget (nats) for cross-precision trade-offs.
@@ -25,7 +25,7 @@ pub struct E2eEvalConfig {
     pub kl_budget: Option<f64>,
 }
 
-impl Default for E2eEvalConfig {
+impl Default for LogitsEvalConfig {
     fn default() -> Self {
         Self {
             batch_size: 4,
@@ -72,9 +72,9 @@ pub struct FlipRegretSummary {
     pub worst_flips: Vec<FlipRecord>,
 }
 
-/// Complete numerical evaluation report returned by [`evaluate_e2e_logits`].
+/// Complete numerical evaluation report returned by [`evaluate_logits`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct E2eEvalReport {
+pub struct LogitsEvalReport {
     pub verdict: Verdict,
     pub candidate_manifest_sha256: String,
     pub baseline_manifest_sha256: String,
@@ -97,7 +97,7 @@ pub struct E2eEvalReport {
     pub flip_regret: FlipRegretSummary,
 }
 
-impl E2eEvalReport {
+impl LogitsEvalReport {
     /// Formats this evaluation report into the unified CLI [`CommandReport`].
     pub fn into_command_report(self, total_duration_ms: Option<u64>) -> CommandReport {
         let mode = if self.explicit_kl_budget.is_some() {
@@ -114,7 +114,7 @@ impl E2eEvalReport {
                     "corpus_sha",
                     &self.corpus_sha256[..12.min(self.corpus_sha256.len())],
                 ),
-            FactLine::new("e2e_kl", None)
+            FactLine::new("logits_kl", None)
                 .field("mode", mode)
                 .field("mean_kl", format!("{:.6e}", self.mean_kl))
                 .field("se", format!("{:.6e}", self.combined_se))
@@ -188,7 +188,7 @@ impl E2eEvalReport {
         let verdict = self.verdict;
         let details = serde_json::to_value(&self).unwrap_or(serde_json::Value::Null);
         CommandReport {
-            command: "test".to_owned(),
+            command: "logits check".to_owned(),
             verdict,
             summary,
             facts,
@@ -199,15 +199,15 @@ impl E2eEvalReport {
 }
 
 /// Evaluates candidate `side` via teacher-forcing against frozen `baseline`.
-pub fn evaluate_e2e_logits(
+pub fn evaluate_logits(
     side: &mut dyn LogitsRunner,
     baseline: &LogitsBaseline,
-    config: &E2eEvalConfig,
-) -> Result<E2eEvalReport, VerifyError> {
+    config: &LogitsEvalConfig,
+) -> Result<LogitsEvalReport, Diagnostic> {
     baseline.validate()?;
     if side.vocab_size() != baseline.meta.vocab_size {
-        return Err(VerifyError::verify(
-            "e2e_logits.vocab_size",
+        return Err(Diagnostic::verify(
+            "logits.vocab_size",
             baseline.meta.vocab_size.to_string(),
             side.vocab_size().to_string(),
             "candidate vocab_size does not match frozen baseline",
@@ -216,15 +216,14 @@ pub fn evaluate_e2e_logits(
     if let Some(budget) = config.kl_budget
         && (!budget.is_finite() || budget < 0.0)
     {
-        return Err(VerifyError::caller_api(
-            "e2e_logits.kl_budget",
+        return Err(Diagnostic::caller_api(
+            "logits.kl_budget",
             "finite non-negative KL budget",
             budget.to_string(),
             "invalid explicit --kl budget",
         ));
     }
 
-    // Validate noise availability when running in same-precision self-calibrated mode.
     let mut all_noise: Vec<f64> = Vec::new();
     let mut conv_noise_clusters: Vec<(f64, usize)> = Vec::new();
     let mut has_all_noise = true;
@@ -242,7 +241,7 @@ pub fn evaluate_e2e_logits(
         }
     }
     if config.kl_budget.is_none() && !has_all_noise {
-        return Err(VerifyError::verify(
+        return Err(Diagnostic::verify(
             "baseline.noise",
             "self-calibrated noise column on every row (or explicit --kl budget)",
             "missing noise values",
@@ -263,7 +262,7 @@ pub fn evaluate_e2e_logits(
     let eval_bs = config.batch_size.max(1).min(tf_items.len());
     let results = side.teacher_force_batch(&tf_items, eval_bs, baseline.meta.top_k)?;
     if results.len() != baseline.rows.len() {
-        return Err(VerifyError::cuda_driver(
+        return Err(Diagnostic::cuda_driver(
             "LogitsRunner::teacher_force_batch",
             format!("{} results", baseline.rows.len()),
             results.len().to_string(),
@@ -281,8 +280,8 @@ pub fn evaluate_e2e_logits(
 
     for (row_idx, (row, cand_res)) in baseline.rows.iter().zip(results.iter()).enumerate() {
         if cand_res.steps.len() != row.output.len() {
-            return Err(VerifyError::cuda_driver(
-                format!("evaluate_e2e_logits.row[{row_idx}]"),
+            return Err(Diagnostic::cuda_driver(
+                format!("evaluate_logits.row[{row_idx}]"),
                 format!("{} steps", row.output.len()),
                 cand_res.steps.len().to_string(),
                 "candidate teacher-forcing step count does not match baseline",
@@ -370,9 +369,6 @@ pub fn evaluate_e2e_logits(
         (None, None)
     };
 
-    // Under H0 (equivalent same-precision candidate), candidate SE is at most baseline noise SE.
-    // Clamping candidate SE at `noise_se_val` prevents a candidate with localized high-KL
-    // regressions from inflating its own pass threshold.
     let noise_se_val = baseline_noise_se.unwrap_or(0.0);
     let capped_cand_se = candidate_se.min(noise_se_val);
     let combined_se = (capped_cand_se * capped_cand_se + noise_se_val * noise_se_val).sqrt();
@@ -419,7 +415,7 @@ pub fn evaluate_e2e_logits(
         worst_flips: flips.into_iter().take(TOP_WORST_FLIPS_LIMIT).collect(),
     };
 
-    Ok(E2eEvalReport {
+    Ok(LogitsEvalReport {
         verdict,
         candidate_manifest_sha256: side.manifest_sha256().to_owned(),
         baseline_manifest_sha256: baseline.meta.manifest_sha256.clone(),

@@ -6,8 +6,8 @@ use std::time::Instant;
 use makos_contract::ModelPackage;
 use makos_opt::{ResolvedProfile, apply_patch};
 use makos_runtime::ModelRuntimeBundle;
-use makos_step::VerifiedStepGraph;
-use makos_verify::{CommandReport, FactLine, SpanDiffConfig, VerifyError, run_span_diff};
+use makos_step::{Diagnostic, VerifiedStepGraph};
+use makos_verify::{CommandReport, FactLine, SpanDiffConfig, run_span_diff};
 
 use crate::span_driver::GpuSpanDiffRunner;
 
@@ -28,7 +28,7 @@ pub(super) fn resolve_diff_graphs(
     package: &dyn ModelPackage,
     default_graph_name: &str,
     args: &DiffArgs,
-) -> Result<ResolvedDiffGraphs, VerifyError> {
+) -> Result<ResolvedDiffGraphs, Diagnostic> {
     let (graph_a, profile_a) = resolve_command_graph(
         package,
         default_graph_name,
@@ -41,7 +41,7 @@ pub(super) fn resolve_diff_graphs(
         + usize::from(args.graph_b.is_some())
         + usize::from(args.candidate.is_some());
     if b_choices == 0 {
-        return Err(VerifyError::caller_api(
+        return Err(Diagnostic::caller_api(
             "diff",
             "exactly one of --profile-b, --graph-b, or --candidate",
             "none provided",
@@ -49,7 +49,7 @@ pub(super) fn resolve_diff_graphs(
         ));
     }
     if b_choices > 1 {
-        return Err(VerifyError::caller_api(
+        return Err(Diagnostic::caller_api(
             "diff",
             "exactly one of --profile-b, --graph-b, or --candidate",
             format!("{b_choices} provided"),
@@ -71,7 +71,7 @@ pub(super) fn resolve_diff_graphs(
     } else if let Some(ref cand_path) = args.candidate {
         let cand = load_candidate_file(cand_path)?;
         let spliced = apply_patch(graph_a.graph(), &cand.op, &cand.patch).map_err(|errs| {
-            VerifyError::verify(
+            Diagnostic::verify(
                 cand_path.display().to_string(),
                 "valid spliceable OpCandidate",
                 format!("{} errors", errs.len()),
@@ -80,7 +80,7 @@ pub(super) fn resolve_diff_graphs(
         })?;
         if let Some(ref pa) = profile_a {
             pa.check_graph_target_sm(&spliced).map_err(|errs| {
-                VerifyError::verify(
+                Diagnostic::verify(
                     cand_path.display().to_string(),
                     format!(
                         "candidate modules compatible with profile `{}`",
@@ -93,7 +93,7 @@ pub(super) fn resolve_diff_graphs(
         }
         (spliced, None)
     } else {
-        return Err(VerifyError::caller_api(
+        return Err(Diagnostic::caller_api(
             "diff",
             "exactly one of --profile-b, --graph-b, or --candidate",
             "none provided",
@@ -108,7 +108,7 @@ pub(super) fn exec_diff(
     bundle: &ModelRuntimeBundle,
     args: &DiffArgs,
     start: Instant,
-) -> Result<CommandReport, VerifyError> {
+) -> Result<CommandReport, Diagnostic> {
     let (graph_a, profile_a, graph_b, profile_b) =
         resolve_diff_graphs(bundle.package.as_ref(), &bundle.default_graph_name, args)?;
 
@@ -120,7 +120,7 @@ pub(super) fn exec_diff(
     let dispatched = side.dispatched_program().to_owned();
     let program = match &args.program {
         Some(requested) if requested != &dispatched => {
-            return Err(VerifyError::caller_api(
+            return Err(Diagnostic::caller_api(
                 "diff.program",
                 format!("program matching staged step input (`{dispatched}`)"),
                 requested.clone(),
@@ -154,7 +154,7 @@ pub(super) fn exec_diff(
         && !outcome.exported_tensors.is_empty()
     {
         fs::create_dir_all(export_dir).map_err(|err| {
-            VerifyError::caller_api(
+            Diagnostic::caller_api(
                 export_dir.display().to_string(),
                 "creatable export_dir",
                 err.to_string(),

@@ -1,9 +1,8 @@
 //! Dtype-aware numerical difference metrics (max/mean abs diff, RMSE, cosine similarity, NaN).
 
-use makos_step::DType;
+use makos_step::{DType, Diagnostic};
 use serde::{Deserialize, Serialize};
 
-use crate::error::VerifyError;
 use crate::runner::{ResourceId, bf16_to_f32, f16_to_f32};
 
 /// Dtype-aware numerical difference metrics comparing two byte slices of one resource.
@@ -31,9 +30,9 @@ pub fn dtype_diff_metrics(
     b: &[u8],
     atol: f64,
     rtol: f64,
-) -> Result<ResourceDiffMetrics, VerifyError> {
+) -> Result<ResourceDiffMetrics, Diagnostic> {
     if a.len() != b.len() {
-        return Err(VerifyError::verify(
+        return Err(Diagnostic::verify(
             format!("diff.{}", resource.label()),
             format!("{} bytes matching reference", a.len()),
             format!("{} bytes", b.len()),

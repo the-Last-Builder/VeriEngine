@@ -13,7 +13,7 @@ import sys
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Emit a declarative `tile_when` StepRecipe TOML from `makos bench --json` output."
+        description="Emit a declarative `tile_when` OptRecipe TOML from `makos bench --json` output."
     )
     parser.add_argument(
         "--bench-json",

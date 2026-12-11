@@ -174,7 +174,7 @@ impl SpanDiffRunner for FakeSpanSide {
         &self.gb
     }
 
-    fn reset_to_step_start(&mut self) -> Result<(), VerifyError> {
+    fn reset_to_step_start(&mut self) -> Result<(), Diagnostic> {
         self.mem
             .insert(ResourceId::Buffer("in_x".to_owned()), self.init_x.clone());
         for name in ["ws_mid", "ws_scaled", "ws_post", "out_y"] {
@@ -191,7 +191,7 @@ impl SpanDiffRunner for FakeSpanSide {
         &mut self,
         program: &str,
         call_range: Range<usize>,
-    ) -> Result<(), VerifyError> {
+    ) -> Result<(), Diagnostic> {
         let active = if self.on_b {
             self.gb.graph()
         } else {
@@ -261,7 +261,7 @@ impl SpanDiffRunner for FakeSpanSide {
         Ok(())
     }
 
-    fn read_resource(&self, res: &ResourceId) -> Result<Vec<u8>, VerifyError> {
+    fn read_resource(&self, res: &ResourceId) -> Result<Vec<u8>, Diagnostic> {
         Ok(self.mem[res].clone())
     }
 
@@ -270,14 +270,14 @@ impl SpanDiffRunner for FakeSpanSide {
         res: &ResourceId,
         byte_offset: u64,
         bytes: &[u8],
-    ) -> Result<(), VerifyError> {
+    ) -> Result<(), Diagnostic> {
         let dst = self.mem.get_mut(res).unwrap();
         let off = byte_offset as usize;
         dst[off..off + bytes.len()].copy_from_slice(bytes);
         Ok(())
     }
 
-    fn switch_to_candidate(&mut self) -> Result<(), VerifyError> {
+    fn switch_to_candidate(&mut self) -> Result<(), Diagnostic> {
         self.on_b = true;
         self.swapped_count += 1;
         Ok(())

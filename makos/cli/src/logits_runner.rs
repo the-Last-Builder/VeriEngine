@@ -4,10 +4,10 @@
 use makos_cuda::{CacheSession, CacheSessionConfig};
 use makos_pool::Lease;
 use makos_runtime::{GpuModelRunner, map_pool_err};
+use makos_step::Diagnostic;
 use makos_verify::{
     GeneratedTrajectory, LogitsRunner, RecordSampling, TeacherForceItem, TeacherForceResult,
-    TeacherForceStep, TopKStep, VerifyError, log_softmax_teacher_force, log_softmax_top_k,
-    sample_from_logits,
+    TeacherForceStep, TopKStep, log_softmax_teacher_force, log_softmax_top_k, sample_from_logits,
 };
 use serde::{Deserialize, Serialize};
 
@@ -56,9 +56,9 @@ impl LogitsRunner for GpuLogitsRunner<'_, '_> {
         sampling: &RecordSampling,
         batch_size: usize,
         top_k: usize,
-    ) -> Result<Vec<GeneratedTrajectory>, VerifyError> {
+    ) -> Result<Vec<GeneratedTrajectory>, Diagnostic> {
         if prompts.len() != max_output_tokens.len() {
-            return Err(VerifyError::caller_api(
+            return Err(Diagnostic::caller_api(
                 "generate_batch",
                 "prompts.len() == max_output_tokens.len()",
                 format!(
@@ -189,7 +189,7 @@ impl LogitsRunner for GpuLogitsRunner<'_, '_> {
             .into_iter()
             .map(|opt| {
                 opt.ok_or_else(|| {
-                    VerifyError::cuda_driver(
+                    Diagnostic::cuda_driver(
                         "generate_batch",
                         "populated trajectory",
                         "None",
@@ -205,7 +205,7 @@ impl LogitsRunner for GpuLogitsRunner<'_, '_> {
         items: &[TeacherForceItem<'_>],
         batch_size: usize,
         top_k: usize,
-    ) -> Result<Vec<TeacherForceResult>, VerifyError> {
+    ) -> Result<Vec<TeacherForceResult>, Diagnostic> {
         let req_lens: Vec<usize> = items
             .iter()
             .map(|it| it.prompt.len().saturating_add(it.output.len()))
@@ -312,7 +312,7 @@ impl LogitsRunner for GpuLogitsRunner<'_, '_> {
             .into_iter()
             .map(|opt| {
                 opt.ok_or_else(|| {
-                    VerifyError::cuda_driver(
+                    Diagnostic::cuda_driver(
                         "teacher_force_batch",
                         "populated TeacherForceResult",
                         "None",
@@ -327,7 +327,7 @@ impl LogitsRunner for GpuLogitsRunner<'_, '_> {
         &mut self,
         prompts: &[&[u32]],
         batch_size: usize,
-    ) -> Result<Vec<Vec<f32>>, VerifyError> {
+    ) -> Result<Vec<Vec<f32>>, Diagnostic> {
         let req_lens: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
         let mut session = CacheSession::open(
             self.runner.cuda_engine().state_pools_arc(),
@@ -373,7 +373,7 @@ impl LogitsRunner for GpuLogitsRunner<'_, '_> {
         &mut self,
         items: &[(&[u32], u32)],
         batch_size: usize,
-    ) -> Result<Vec<Vec<f32>>, VerifyError> {
+    ) -> Result<Vec<Vec<f32>>, Diagnostic> {
         let req_lens: Vec<usize> = items
             .iter()
             .map(|(p, _)| p.len().saturating_add(1))

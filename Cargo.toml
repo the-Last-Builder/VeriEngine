@@ -17,6 +17,8 @@ members = [
     "makos/cuda",
     "makos/runtime",
     "makos/verify",
+    "makos/bench",
+    "makos/sim",
     "makos/cli",
     "makos/serve",
     "makos/sdk",
@@ -52,13 +54,12 @@ makos-contract = { path = "makos/contract" }
 makos-cuda = { path = "makos/cuda" }
 makos-runtime = { path = "makos/runtime" }
 makos-verify = { path = "makos/verify" }
+makos-bench = { path = "makos/bench" }
+makos-sim = { path = "makos/sim" }
 makos-cli = { path = "makos/cli" }
 makos-serve = { path = "makos/serve" }
 makos = { path = "makos/sdk" }
 makos-testing = { path = "makos/testing" }
-arrow-array = { version = "54", default-features = false }
-arrow-schema = { version = "54", default-features = false }
-parquet = { version = "54", default-features = false, features = ["arrow", "snap"] }
 clap = { version = "4", features = ["derive"] }
 toml = "0.8"
 libc = "0.2"

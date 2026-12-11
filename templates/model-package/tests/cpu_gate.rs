@@ -8,13 +8,14 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use makos::app::{run_verify_with_package, try_parse_cli_from};
+use makos::app::{run_weightless_with_package, try_parse_cli_from};
 use makos::model::{
     GraphRoleBindings, ModelPackage, PoolError, StateSpec, StepBatch, StepInputs,
     recommended_frame_size, recommended_per_seq_frame_size,
 };
 use makos::opt::{
-    OpCandidate, ProfileKind, apply_patch, compile_recipe, load_recipe_file, resolve_profile,
+    OpCandidate, ProfileKind, apply_patch, compile_recipe, load_recipe_file,
+    parse_kernel_index_toml, resolve_profile, validate_kernel_index,
 };
 use makos::step::{CallId, StateKind, StepGraph, verify, verify_swap_graph_compatible_cpu};
 use makos_model_package_template::{
@@ -196,7 +197,7 @@ fn toy_model_profiles_resolve_project_and_pass_cli_verify() {
     let empty_dir =
         std::env::temp_dir().join(format!("makos-toy-empty-artifacts-{}", std::process::id()));
     assert_eq!(
-        run_verify_with_package(
+        run_weightless_with_package(
             &pkg,
             TOY_GRAPH_NAME,
             std::slice::from_ref(&empty_dir),
@@ -215,7 +216,7 @@ fn toy_model_profiles_resolve_project_and_pass_cli_verify() {
     ])
     .expect("verify --check-artifacts args must parse");
     assert_eq!(
-        run_verify_with_package(&pkg, TOY_GRAPH_NAME, &[empty_dir], &args_art),
+        run_weightless_with_package(&pkg, TOY_GRAPH_NAME, &[empty_dir], &args_art),
         1
     );
 }
@@ -248,10 +249,8 @@ fn kernel_and_step_graph_template_artifacts_validate_against_real_ir_and_verifie
     // 2. Validate templates/kernel/kernel_index/starter.toml via validate_kernel_index.
     let ki_raw = std::fs::read_to_string(templates_root.join("kernel/kernel_index/starter.toml"))
         .expect("read starter.toml");
-    let ki = makos_testing::verify::parse_kernel_index_toml(&ki_raw, "starter.toml")
-        .expect("parse starter.toml");
-    makos_testing::verify::validate_kernel_index(&ki, "starter.toml", None)
-        .expect("validate starter.toml");
+    let ki = parse_kernel_index_toml(&ki_raw, "starter.toml").expect("parse starter.toml");
+    validate_kernel_index(&ki, "starter.toml", None).expect("validate starter.toml");
 
     // 3. Validate templates/step-graph/starter_graph.json, profiles/*.toml, and recipes/optimize.toml.
     let sg_dir = templates_root.join("step-graph");

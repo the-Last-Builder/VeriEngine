@@ -1,30 +1,32 @@
-//! Self-calibrated `e2e-logits` recording, KL / SE / flip-regret scoring, and
-//! strict bit-identical `batch_invariant` verification.
+//! Self-calibrated logits baseline recording, compact `.logits` binary persistence,
+//! KL / SE / flip-regret evaluation, and strict bit-identical `batch_invariant` verification.
 
-mod batch_invariant;
 mod eval;
+mod invariance;
+mod io;
 mod record;
 #[cfg(test)]
 mod tests;
 
 use std::collections::BTreeSet;
 
+use makos_step::Diagnostic;
 use serde::{Deserialize, Serialize};
 
 use crate::corpus::CorpusTier;
-use crate::error::VerifyError;
 use crate::runner::{RecordSampling, TeacherForceStep, TopKStep};
 
-pub use batch_invariant::{BatchInvariantConfig, BatchInvariantReport, evaluate_batch_invariant};
 pub use eval::{
-    BucketStats, E2eEvalConfig, E2eEvalReport, FlipRecord, FlipRegretSummary, evaluate_e2e_logits,
+    BucketStats, FlipRecord, FlipRegretSummary, LogitsEvalConfig, LogitsEvalReport, evaluate_logits,
 };
+pub use invariance::{BatchInvariantConfig, BatchInvariantReport, evaluate_batch_invariant};
+pub use io::{read_logits_baseline, verify_file_sha256, write_logits_baseline};
 pub use record::{RecordConfig, RecordOutcome, record_baseline};
 
 const TAIL_MASS_EPS: f64 = 1e-6;
 const CAND_TAIL_FLOOR: f64 = 1e-30;
 
-/// Metadata embedded in every frozen `e2e-logits` Parquet baseline.
+/// Metadata embedded in every frozen `.logits` baseline file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LogitsBaselineMeta {
     pub manifest_sha256: String,
@@ -35,7 +37,7 @@ pub struct LogitsBaselineMeta {
     pub sampling: RecordSampling,
 }
 
-/// One recorded conversation row inside a frozen `e2e-logits` Parquet baseline.
+/// One recorded conversation row inside a frozen `.logits` baseline.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LogitsConversationRow {
     pub source: String,
@@ -46,7 +48,7 @@ pub struct LogitsConversationRow {
     pub noise: Option<Vec<f32>>,
 }
 
-/// Complete frozen `e2e-logits` baseline across a corpus.
+/// Complete frozen reference logits baseline across a corpus.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LogitsBaseline {
     pub meta: LogitsBaselineMeta,
@@ -56,7 +58,7 @@ pub struct LogitsBaseline {
 impl LogitsBaseline {
     /// Validates all structural and numerical invariants of this baseline in a single pass,
     /// collecting all violations rather than stopping at the first error.
-    pub fn validate(&self) -> Result<(), VerifyError> {
+    pub fn validate(&self) -> Result<(), Diagnostic> {
         let mut errors: Vec<String> = Vec::new();
         if self.meta.top_k == 0 {
             errors.push("baseline.meta.top_k: expected >= 1, got 0".to_owned());
@@ -144,7 +146,7 @@ impl LogitsBaseline {
         if !errors.is_empty() {
             let count = errors.len();
             let preview = errors.into_iter().take(16).collect::<Vec<_>>().join("; ");
-            return Err(VerifyError::verify(
+            return Err(Diagnostic::verify(
                 "baseline",
                 "0 validation errors",
                 format!("{count} validation errors"),
@@ -160,13 +162,13 @@ impl LogitsBaseline {
 pub fn compute_step_kl_and_regret(
     baseline: &TopKStep,
     candidate: &TeacherForceStep,
-) -> Result<(f64, Option<(f64, bool)>), VerifyError> {
+) -> Result<(f64, Option<(f64, bool)>), Diagnostic> {
     if baseline.top_ids.is_empty()
         || baseline.top_ids.len() != baseline.top_logprobs.len()
         || candidate.aligned_logprobs.len() != baseline.top_ids.len()
         || candidate.top_ids.is_empty()
     {
-        return Err(VerifyError::verify(
+        return Err(Diagnostic::verify(
             "compute_step_kl_and_regret",
             "aligned non-empty top-k vectors",
             format!(

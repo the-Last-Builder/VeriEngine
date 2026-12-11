@@ -14,7 +14,7 @@ use makos_cuda::{CacheSession, CacheSessionConfig, CudaError, Engine, StateSpan}
 use makos_pool::Lease;
 use makos_runtime::{GpuModelRunner, bytes_to_f32_vec, map_pool_err, validate_dispatch_graph_name};
 use makos_step::BufferKind;
-use makos_verify::VerifyError;
+use makos_step::Diagnostic;
 
 use crate::logits_runner::CallTensorDump;
 
@@ -30,7 +30,7 @@ impl BenchStateSnapshot {
         engine: &Engine,
         per_seq_state_names: &[String],
         leases: &[Lease],
-    ) -> Result<Self, VerifyError> {
+    ) -> Result<Self, Diagnostic> {
         let mut per_seq_slots = Vec::new();
         for sname in per_seq_state_names {
             if let Some(pool) = engine.state_pools().state(sname) {
@@ -62,7 +62,7 @@ impl BenchStateSnapshot {
         })
     }
 
-    pub(crate) fn restore(&self, engine: &Engine) -> Result<(), VerifyError> {
+    pub(crate) fn restore(&self, engine: &Engine) -> Result<(), Diagnostic> {
         for (sname, slot_id, bytes) in &self.per_seq_slots {
             if let Some(pool) = engine.state_pools().state(sname) {
                 StatePoolDebug::new(pool).write_span_slice(
@@ -91,10 +91,10 @@ pub fn dump_prompt_call_tensors(
     prompt: &[u32],
     dump_dir: &Path,
     call_indices: &[usize],
-) -> Result<(Vec<f32>, Vec<CallTensorDump>), VerifyError> {
+) -> Result<(Vec<f32>, Vec<CallTensorDump>), Diagnostic> {
     let max_bt = runner.bundle().max_batch_tokens;
     if prompt.is_empty() || prompt.len() > max_bt {
-        return Err(VerifyError::caller_api(
+        return Err(Diagnostic::caller_api(
             "dump_prompt_call_tensors.prompt",
             format!("1..={max_bt} tokens"),
             prompt.len().to_string(),
@@ -102,7 +102,7 @@ pub fn dump_prompt_call_tensors(
         ));
     }
     fs::create_dir_all(dump_dir).map_err(|err| {
-        VerifyError::caller_api(
+        Diagnostic::caller_api(
             dump_dir.display().to_string(),
             "creatable dump directory",
             err.to_string(),

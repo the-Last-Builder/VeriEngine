@@ -8,7 +8,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::error::VerifyError;
+use makos_step::{Diagnostic, sha256_hex};
 
 /// Embedded 16-conversation `smoke` standard corpus JSONL payload.
 const SMOKE_JSONL: &str = include_str!("../data/smoke.jsonl");
@@ -32,7 +32,7 @@ pub enum CorpusTier {
 }
 
 impl CorpusTier {
-    /// Canonical lowercase tier string stored in Parquet metadata.
+    /// Canonical lowercase tier string stored in `.logits` metadata.
     pub const fn as_str(self) -> &'static str {
         match self {
             CorpusTier::Smoke => "smoke",
@@ -42,12 +42,12 @@ impl CorpusTier {
     }
 
     /// Parses a corpus tier string (`"smoke"`, `"standard"`, or `"custom"`).
-    pub fn parse(raw: &str) -> Result<Self, VerifyError> {
+    pub fn parse(raw: &str) -> Result<Self, Diagnostic> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "smoke" => Ok(CorpusTier::Smoke),
             "standard" => Ok(CorpusTier::Standard),
             "custom" => Ok(CorpusTier::Custom),
-            other => Err(VerifyError::caller_api(
+            other => Err(Diagnostic::caller_api(
                 "corpus.tier",
                 "one of {smoke, standard, custom}",
                 other,
@@ -76,13 +76,8 @@ pub struct Corpus {
     pub entries: Vec<CorpusEntry>,
 }
 
-/// Computes lowercase 64-character hex SHA-256 over arbitrary bytes.
-pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
-    makos_step::sha256_hex(bytes)
-}
-
 /// Parses and validates JSONL conversation entries from `raw`.
-pub fn parse_jsonl_entries(source_label: &str, raw: &str) -> Result<Vec<CorpusEntry>, VerifyError> {
+pub fn parse_jsonl_entries(source_label: &str, raw: &str) -> Result<Vec<CorpusEntry>, Diagnostic> {
     let mut entries = Vec::new();
     let mut seen_ids = BTreeSet::new();
 
@@ -92,7 +87,7 @@ pub fn parse_jsonl_entries(source_label: &str, raw: &str) -> Result<Vec<CorpusEn
             continue;
         }
         let item: CorpusEntry = serde_json::from_str(trimmed).map_err(|err| {
-            VerifyError::verify(
+            Diagnostic::verify(
                 format!("{source_label}:{}", line_idx + 1),
                 "valid CorpusEntry JSON object",
                 err.to_string(),
@@ -100,7 +95,7 @@ pub fn parse_jsonl_entries(source_label: &str, raw: &str) -> Result<Vec<CorpusEn
             )
         })?;
         if item.id.trim().is_empty() {
-            return Err(VerifyError::verify(
+            return Err(Diagnostic::verify(
                 format!("{source_label}:{}.id", line_idx + 1),
                 "non-empty entry id",
                 "empty string",
@@ -108,7 +103,7 @@ pub fn parse_jsonl_entries(source_label: &str, raw: &str) -> Result<Vec<CorpusEn
             ));
         }
         if !seen_ids.insert(item.id.clone()) {
-            return Err(VerifyError::verify(
+            return Err(Diagnostic::verify(
                 format!("{source_label}:{}.id", line_idx + 1),
                 "unique corpus entry id",
                 item.id,
@@ -116,7 +111,7 @@ pub fn parse_jsonl_entries(source_label: &str, raw: &str) -> Result<Vec<CorpusEn
             ));
         }
         if item.messages.is_empty() {
-            return Err(VerifyError::verify(
+            return Err(Diagnostic::verify(
                 format!("{source_label}:{}.messages", line_idx + 1),
                 "at least 1 message",
                 "0 messages",
@@ -124,7 +119,7 @@ pub fn parse_jsonl_entries(source_label: &str, raw: &str) -> Result<Vec<CorpusEn
             ));
         }
         if item.max_output_tokens == 0 {
-            return Err(VerifyError::verify(
+            return Err(Diagnostic::verify(
                 format!("{source_label}:{}.max_output_tokens", line_idx + 1),
                 "max_output_tokens >= 1",
                 "0",
@@ -135,7 +130,7 @@ pub fn parse_jsonl_entries(source_label: &str, raw: &str) -> Result<Vec<CorpusEn
     }
 
     if entries.is_empty() {
-        return Err(VerifyError::verify(
+        return Err(Diagnostic::verify(
             source_label,
             "at least 1 corpus entry",
             "0 entries",
@@ -147,7 +142,7 @@ pub fn parse_jsonl_entries(source_label: &str, raw: &str) -> Result<Vec<CorpusEn
 }
 
 /// Loads one of the two built-in fixed-SHA-256 standard corpora (`Smoke` = 16, `Standard` = 96).
-pub fn load_builtin_corpus(tier: CorpusTier) -> Result<Corpus, VerifyError> {
+pub fn load_builtin_corpus(tier: CorpusTier) -> Result<Corpus, Diagnostic> {
     let (label, raw, pinned_sha, expected_count) = match tier {
         CorpusTier::Smoke => ("builtin:smoke", SMOKE_JSONL, SMOKE_CORPUS_SHA256, 16usize),
         CorpusTier::Standard => (
@@ -157,7 +152,7 @@ pub fn load_builtin_corpus(tier: CorpusTier) -> Result<Corpus, VerifyError> {
             96usize,
         ),
         CorpusTier::Custom => {
-            return Err(VerifyError::caller_api(
+            return Err(Diagnostic::caller_api(
                 "load_builtin_corpus",
                 "CorpusTier::Smoke or CorpusTier::Standard",
                 "CorpusTier::Custom",
@@ -166,9 +161,9 @@ pub fn load_builtin_corpus(tier: CorpusTier) -> Result<Corpus, VerifyError> {
         }
     };
 
-    let actual_sha = sha256_hex_bytes(raw.as_bytes());
+    let actual_sha = sha256_hex(raw.as_bytes());
     if actual_sha != pinned_sha {
-        return Err(VerifyError::verify(
+        return Err(Diagnostic::verify(
             format!("{label}.sha256"),
             pinned_sha,
             actual_sha,
@@ -178,7 +173,7 @@ pub fn load_builtin_corpus(tier: CorpusTier) -> Result<Corpus, VerifyError> {
 
     let entries = parse_jsonl_entries(label, raw)?;
     if entries.len() != expected_count {
-        return Err(VerifyError::verify(
+        return Err(Diagnostic::verify(
             format!("{label}.count"),
             expected_count.to_string(),
             entries.len().to_string(),
@@ -198,9 +193,9 @@ pub fn load_builtin_corpus(tier: CorpusTier) -> Result<Corpus, VerifyError> {
 pub fn load_corpus_with_extra(
     base_tier: Option<CorpusTier>,
     extra_paths: &[&Path],
-) -> Result<Corpus, VerifyError> {
+) -> Result<Corpus, Diagnostic> {
     if base_tier.is_none() && extra_paths.is_empty() {
-        return Err(VerifyError::caller_api(
+        return Err(Diagnostic::caller_api(
             "load_corpus_with_extra",
             "base tier or at least one extra corpus path",
             "neither provided",
@@ -233,21 +228,21 @@ pub fn load_corpus_with_extra(
 
     for path in extra_paths {
         let raw = fs::read_to_string(path).map_err(|err| {
-            VerifyError::caller_api(
+            Diagnostic::caller_api(
                 path.display().to_string(),
                 "readable JSONL corpus file",
                 err.to_string(),
                 "failed to read extra corpus file",
             )
         })?;
-        let file_sha = sha256_hex_bytes(raw.as_bytes());
+        let file_sha = sha256_hex(raw.as_bytes());
         hasher.update(file_sha.as_bytes());
         hasher.update(b"\0");
 
         let parsed = parse_jsonl_entries(&path.display().to_string(), &raw)?;
         for item in parsed {
             if !seen_ids.insert(item.id.clone()) {
-                return Err(VerifyError::verify(
+                return Err(Diagnostic::verify(
                     format!("{}.id", path.display()),
                     "globally unique corpus entry id across base + extra files",
                     item.id,

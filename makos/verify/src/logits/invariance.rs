@@ -1,8 +1,8 @@
 //! Strict bit-identical `batch_invariant` verification across batch sizes and orderings.
 
+use makos_step::Diagnostic;
 use serde::{Deserialize, Serialize};
 
-use crate::error::VerifyError;
 use crate::report::Verdict;
 use crate::runner::LogitsRunner;
 
@@ -47,9 +47,9 @@ pub fn evaluate_batch_invariant(
     side: &mut dyn LogitsRunner,
     prompts: &[&[u32]],
     config: &BatchInvariantConfig,
-) -> Result<BatchInvariantReport, VerifyError> {
+) -> Result<BatchInvariantReport, Diagnostic> {
     if prompts.len() < 2 {
-        return Err(VerifyError::caller_api(
+        return Err(Diagnostic::caller_api(
             "evaluate_batch_invariant.prompts",
             "at least 2 prompts to test batch invariance",
             prompts.len().to_string(),
@@ -57,8 +57,6 @@ pub fn evaluate_batch_invariant(
         ));
     }
     let count = prompts.len().min(config.max_prompts.max(2));
-    // Stratify selection across prompt lengths (shortest through longest) and interleave short
-    // and long prompts so every `mixed_batch_size` window exercises variable-length mixing.
     let mut by_len: Vec<usize> = (0..prompts.len()).collect();
     by_len.sort_by_key(|&i| (prompts[i].len(), i));
     let sampled: Vec<&[u32]> = if count == prompts.len() {
@@ -92,7 +90,7 @@ pub fn evaluate_batch_invariant(
     rev_logits.reverse();
 
     if bs1_logits.len() != count || mixed_logits.len() != count || rev_logits.len() != count {
-        return Err(VerifyError::cuda_driver(
+        return Err(Diagnostic::cuda_driver(
             "LogitsRunner::eval_raw_logits_batch",
             format!("{count} logits rows"),
             format!(
@@ -125,7 +123,7 @@ pub fn evaluate_batch_invariant(
         || step_mixed_logits.len() != count
         || step_rev_logits.len() != count
     {
-        return Err(VerifyError::cuda_driver(
+        return Err(Diagnostic::cuda_driver(
             "LogitsRunner::eval_step_raw_logits_batch",
             format!("{count} logits rows"),
             format!(
@@ -183,12 +181,12 @@ fn argmax_token_id(logits: &[f32]) -> u32 {
 fn compare_raw_logits_exact(
     lhs: &[Vec<f32>],
     rhs: &[Vec<f32>],
-) -> Result<(usize, f32), VerifyError> {
+) -> Result<(usize, f32), Diagnostic> {
     let mut mismatches = 0usize;
     let mut max_abs = 0.0f32;
     for (row_idx, (a, b)) in lhs.iter().zip(rhs.iter()).enumerate() {
         if a.len() != b.len() {
-            return Err(VerifyError::verify(
+            return Err(Diagnostic::verify(
                 format!("batch_invariant.row[{row_idx}]"),
                 format!("len == {}", a.len()),
                 b.len().to_string(),

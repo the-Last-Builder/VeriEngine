@@ -1,5 +1,8 @@
+use std::fs;
+
+use makos_step::Diagnostic;
+
 use crate::corpus::{CorpusTier, load_builtin_corpus};
-use crate::parquet_io::{read_baseline_parquet, write_baseline_parquet};
 use crate::report::Verdict;
 use crate::runner::{
     GeneratedTrajectory, LogitsRunner, TeacherForceItem, TeacherForceResult,
@@ -12,11 +15,8 @@ struct FakeLogitsRunner {
     manifest: String,
     vocab_size: usize,
     eos: Vec<u32>,
-    /// Perturbation added proportional to `batch_size` (simulates natural BF16 reduction jitter).
     batch_jitter: f32,
-    /// Systematic candidate bug magnitude added to logits.
     bug_bias: f32,
-    /// Inject NaN on a specific token if true.
     inject_nan: bool,
 }
 
@@ -70,7 +70,7 @@ impl LogitsRunner for FakeLogitsRunner {
         sampling: &RecordSampling,
         batch_size: usize,
         top_k: usize,
-    ) -> Result<Vec<GeneratedTrajectory>, VerifyError> {
+    ) -> Result<Vec<GeneratedTrajectory>, Diagnostic> {
         let mut out = Vec::with_capacity(prompts.len());
         for (idx, (&prompt, &max_out)) in prompts.iter().zip(max_output_tokens.iter()).enumerate() {
             let mut seq = prompt.to_vec();
@@ -105,7 +105,7 @@ impl LogitsRunner for FakeLogitsRunner {
         items: &[TeacherForceItem<'_>],
         batch_size: usize,
         top_k: usize,
-    ) -> Result<Vec<TeacherForceResult>, VerifyError> {
+    ) -> Result<Vec<TeacherForceResult>, Diagnostic> {
         let mut out = Vec::with_capacity(items.len());
         for item in items {
             let mut seq = item.prompt.to_vec();
@@ -128,7 +128,7 @@ impl LogitsRunner for FakeLogitsRunner {
         &mut self,
         prompts: &[&[u32]],
         batch_size: usize,
-    ) -> Result<Vec<Vec<f32>>, VerifyError> {
+    ) -> Result<Vec<Vec<f32>>, Diagnostic> {
         Ok(prompts
             .iter()
             .map(|p| self.logits_for(p, batch_size))
@@ -139,7 +139,7 @@ impl LogitsRunner for FakeLogitsRunner {
         &mut self,
         items: &[(&[u32], u32)],
         batch_size: usize,
-    ) -> Result<Vec<Vec<f32>>, VerifyError> {
+    ) -> Result<Vec<Vec<f32>>, Diagnostic> {
         Ok(items
             .iter()
             .map(|&(prefix, tok)| {
@@ -152,7 +152,7 @@ impl LogitsRunner for FakeLogitsRunner {
 }
 
 #[test]
-fn record_parquet_roundtrip_and_self_calibrated_pass_fail_and_batch_invariant() {
+fn record_binary_roundtrip_and_self_calibrated_pass_fail_and_batch_invariant() {
     let corpus = load_builtin_corpus(CorpusTier::Smoke).unwrap();
     let prompts: Vec<Vec<u32>> = corpus
         .entries
@@ -196,24 +196,34 @@ fn record_parquet_roundtrip_and_self_calibrated_pass_fail_and_batch_invariant() 
         "self-calibrated noise must be non-zero"
     );
 
-    // Parquet roundtrip + pinned SHA-256 verification.
-    let tmp = crate::test_util::TestTempDir::new("e2e");
-    let pq_path = tmp.join("ref.parquet");
-    let file_sha = write_baseline_parquet(&pq_path, &rec.baseline).unwrap();
-    let (loaded, loaded_sha) = read_baseline_parquet(&pq_path, Some(&file_sha)).unwrap();
+    // Compact `.logits` binary roundtrip + pinned SHA-256 verification.
+    let tmp = crate::test_util::TestTempDir::new("logits");
+    let bin_path = tmp.join("ref.logits");
+    let file_sha = write_logits_baseline(&bin_path, &rec.baseline).unwrap();
+    let (loaded, loaded_sha) = read_logits_baseline(&bin_path, Some(&file_sha)).unwrap();
     assert_eq!(loaded_sha, file_sha);
-    assert_eq!(loaded.rows.len(), 16);
-    assert_eq!(loaded.meta.corpus_sha256, corpus.sha256);
+    assert_eq!(loaded, rec.baseline);
 
-    // Corrupted expected sha must fail cleanly.
+    // Corrupted expected sha, bad magic, or truncated payload must fail cleanly.
     let bad_sha = format!(
         "{}{}",
         if file_sha.starts_with('a') { "b" } else { "a" },
         &file_sha[1..]
     );
-    assert!(read_baseline_parquet(&pq_path, Some(&bad_sha)).is_err());
+    assert!(read_logits_baseline(&bin_path, Some(&bad_sha)).is_err());
 
-    // 1. Equivalent candidate (same rounding jitter band) -> PASS!
+    let bad_magic = tmp.join("bad_magic.logits");
+    let mut raw = fs::read(&bin_path).unwrap();
+    raw[0] = b'X';
+    fs::write(&bad_magic, &raw).unwrap();
+    assert!(read_logits_baseline(&bad_magic, None).is_err());
+
+    let truncated = tmp.join("truncated.logits");
+    let orig = fs::read(&bin_path).unwrap();
+    fs::write(&truncated, &orig[..orig.len() - 4]).unwrap();
+    assert!(read_logits_baseline(&truncated, None).is_err());
+
+    // 1. Equivalent candidate (same rounding jitter band) -> PASS.
     let mut good_cand = FakeLogitsRunner {
         manifest: std::iter::repeat_n('b', 64).collect(),
         vocab_size: 64,
@@ -222,10 +232,10 @@ fn record_parquet_roundtrip_and_self_calibrated_pass_fail_and_batch_invariant() 
         bug_bias: 0.0,
         inject_nan: false,
     };
-    let pass_rep = evaluate_e2e_logits(
+    let pass_rep = evaluate_logits(
         &mut good_cand,
         &loaded,
-        &E2eEvalConfig {
+        &LogitsEvalConfig {
             batch_size: 1,
             kl_budget: None,
         },
@@ -235,7 +245,7 @@ fn record_parquet_roundtrip_and_self_calibrated_pass_fail_and_batch_invariant() 
     assert!(!pass_rep.by_context_depth.is_empty());
     assert!(!pass_rep.by_step_index.is_empty());
 
-    // 2. Tampered candidate (injected bias) -> FAIL with non-zero flip regret!
+    // 2. Tampered candidate (injected bias) -> FAIL with non-zero flip regret.
     let mut bad_cand = FakeLogitsRunner {
         manifest: std::iter::repeat_n('c', 64).collect(),
         vocab_size: 64,
@@ -244,17 +254,17 @@ fn record_parquet_roundtrip_and_self_calibrated_pass_fail_and_batch_invariant() 
         bug_bias: 6.0,
         inject_nan: false,
     };
-    let fail_rep = evaluate_e2e_logits(&mut bad_cand, &loaded, &E2eEvalConfig::default()).unwrap();
+    let fail_rep = evaluate_logits(&mut bad_cand, &loaded, &LogitsEvalConfig::default()).unwrap();
     assert_eq!(fail_rep.verdict, Verdict::Fail);
     assert!(fail_rep.mean_kl > fail_rep.threshold_kl);
     assert!(fail_rep.flip_regret.total_flips > 0);
     assert!(fail_rep.flip_regret.max_regret_nats > 0.5);
 
     // 3. Explicit cross-precision --kl budget passes when mean_kl <= budget.
-    let budgeted = evaluate_e2e_logits(
+    let budgeted = evaluate_logits(
         &mut bad_cand,
         &loaded,
-        &E2eEvalConfig {
+        &LogitsEvalConfig {
             batch_size: 4,
             kl_budget: Some(fail_rep.mean_kl + 0.1),
         },
@@ -271,7 +281,7 @@ fn record_parquet_roundtrip_and_self_calibrated_pass_fail_and_batch_invariant() 
         bug_bias: 0.0,
         inject_nan: true,
     };
-    let nan_rep = evaluate_e2e_logits(&mut nan_cand, &loaded, &E2eEvalConfig::default()).unwrap();
+    let nan_rep = evaluate_logits(&mut nan_cand, &loaded, &LogitsEvalConfig::default()).unwrap();
     assert_eq!(nan_rep.verdict, Verdict::Fail);
     assert!(nan_rep.non_finite_steps > 0);
 
@@ -309,8 +319,6 @@ fn record_parquet_roundtrip_and_self_calibrated_pass_fail_and_batch_invariant() 
 
 #[test]
 fn identical_logits_yield_exact_zero_kl_and_localized_outlier_always_fails() {
-    // 1. Identical top-k logits must yield exact 0.0 KL even when top_k == vocab_size
-    //    or when tail mass is present.
     let logits: Vec<f32> = (0..64).map(|i| ((i as f32) * 0.37).sin() * 4.0).collect();
     for &k in &[10usize, 20, 64] {
         let base = log_softmax_top_k(&logits, k).unwrap();
@@ -320,8 +328,6 @@ fn identical_logits_yield_exact_zero_kl_and_localized_outlier_always_fails() {
         assert!(flip.is_none());
     }
 
-    // 2. Adversarial localized corruption: corrupt 1 of 16 conversations (and 6 of 16)
-    //    with massive KL -> must NEVER inflate threshold to pass!
     let corpus = load_builtin_corpus(CorpusTier::Smoke).unwrap();
     let prompts: Vec<Vec<u32>> = corpus
         .entries
@@ -375,7 +381,7 @@ fn identical_logits_yield_exact_zero_kl_and_localized_outlier_always_fails() {
             sampling: &RecordSampling,
             batch_size: usize,
             top_k: usize,
-        ) -> Result<Vec<GeneratedTrajectory>, VerifyError> {
+        ) -> Result<Vec<GeneratedTrajectory>, Diagnostic> {
             self.inner
                 .generate_batch(prompts, max_output_tokens, sampling, batch_size, top_k)
         }
@@ -384,7 +390,7 @@ fn identical_logits_yield_exact_zero_kl_and_localized_outlier_always_fails() {
             items: &[TeacherForceItem<'_>],
             batch_size: usize,
             top_k: usize,
-        ) -> Result<Vec<TeacherForceResult>, VerifyError> {
+        ) -> Result<Vec<TeacherForceResult>, Diagnostic> {
             let mut out = Vec::with_capacity(items.len());
             for (idx, item) in items.iter().enumerate() {
                 let mut seq = item.prompt.to_vec();
@@ -410,14 +416,14 @@ fn identical_logits_yield_exact_zero_kl_and_localized_outlier_always_fails() {
             &mut self,
             prompts: &[&[u32]],
             batch_size: usize,
-        ) -> Result<Vec<Vec<f32>>, VerifyError> {
+        ) -> Result<Vec<Vec<f32>>, Diagnostic> {
             self.inner.eval_raw_logits_batch(prompts, batch_size)
         }
         fn eval_step_raw_logits_batch(
             &mut self,
             items: &[(&[u32], u32)],
             batch_size: usize,
-        ) -> Result<Vec<Vec<f32>>, VerifyError> {
+        ) -> Result<Vec<Vec<f32>>, Diagnostic> {
             self.inner.eval_step_raw_logits_batch(items, batch_size)
         }
     }
@@ -434,8 +440,7 @@ fn identical_logits_yield_exact_zero_kl_and_localized_outlier_always_fails() {
             },
             corrupt_first_n: corrupt_n,
         };
-        let rep =
-            evaluate_e2e_logits(&mut buggy, &rec.baseline, &E2eEvalConfig::default()).unwrap();
+        let rep = evaluate_logits(&mut buggy, &rec.baseline, &LogitsEvalConfig::default()).unwrap();
         assert_eq!(
             rep.verdict,
             Verdict::Fail,
@@ -446,18 +451,16 @@ fn identical_logits_yield_exact_zero_kl_and_localized_outlier_always_fails() {
         assert!(rep.candidate_se > rep.combined_se);
     }
 
-    // 3. Baseline::validate collects all errors in one pass (including duplicate ids & order).
     let mut bad = rec.baseline.clone();
-    bad.rows[0].top_ids[0][1] = bad.rows[0].top_ids[0][0]; // duplicate id
-    bad.rows[0].top_logprobs[0][1] = bad.rows[0].top_logprobs[0][0] + 0.5; // non-descending
-    bad.rows[1].source.clear(); // empty source
+    bad.rows[0].top_ids[0][1] = bad.rows[0].top_ids[0][0];
+    bad.rows[0].top_logprobs[0][1] = bad.rows[0].top_logprobs[0][0] + 0.5;
+    bad.rows[1].source.clear();
     let err = bad.validate().unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("duplicate token id"), "{msg}");
     assert!(msg.contains("not sorted descending"), "{msg}");
     assert!(msg.contains("must not be empty"), "{msg}");
 
-    // 4. Non-finite aligned_logprobs with non_finite_count == 0 must still fail cleanly.
     struct SilentNanSide(FakeLogitsRunner);
     impl LogitsRunner for SilentNanSide {
         fn manifest_sha256(&self) -> &str {
@@ -476,7 +479,7 @@ fn identical_logits_yield_exact_zero_kl_and_localized_outlier_always_fails() {
             sampling: &RecordSampling,
             batch_size: usize,
             top_k: usize,
-        ) -> Result<Vec<GeneratedTrajectory>, VerifyError> {
+        ) -> Result<Vec<GeneratedTrajectory>, Diagnostic> {
             self.0
                 .generate_batch(prompts, max_output_tokens, sampling, batch_size, top_k)
         }
@@ -485,7 +488,7 @@ fn identical_logits_yield_exact_zero_kl_and_localized_outlier_always_fails() {
             items: &[TeacherForceItem<'_>],
             batch_size: usize,
             top_k: usize,
-        ) -> Result<Vec<TeacherForceResult>, VerifyError> {
+        ) -> Result<Vec<TeacherForceResult>, Diagnostic> {
             let mut res = self.0.teacher_force_batch(items, batch_size, top_k)?;
             res[0].steps[0].aligned_logprobs[0] = f32::NAN;
             Ok(res)
@@ -494,14 +497,14 @@ fn identical_logits_yield_exact_zero_kl_and_localized_outlier_always_fails() {
             &mut self,
             prompts: &[&[u32]],
             batch_size: usize,
-        ) -> Result<Vec<Vec<f32>>, VerifyError> {
+        ) -> Result<Vec<Vec<f32>>, Diagnostic> {
             self.0.eval_raw_logits_batch(prompts, batch_size)
         }
         fn eval_step_raw_logits_batch(
             &mut self,
             items: &[(&[u32], u32)],
             batch_size: usize,
-        ) -> Result<Vec<Vec<f32>>, VerifyError> {
+        ) -> Result<Vec<Vec<f32>>, Diagnostic> {
             self.0.eval_step_raw_logits_batch(items, batch_size)
         }
     }
@@ -514,11 +517,10 @@ fn identical_logits_yield_exact_zero_kl_and_localized_outlier_always_fails() {
         inject_nan: false,
     });
     let nan_eval =
-        evaluate_e2e_logits(&mut silent_nan, &rec.baseline, &E2eEvalConfig::default()).unwrap();
+        evaluate_logits(&mut silent_nan, &rec.baseline, &LogitsEvalConfig::default()).unwrap();
     assert_eq!(nan_eval.verdict, Verdict::Fail);
     assert_eq!(nan_eval.non_finite_steps, 1);
 
-    // 5. evaluate_batch_invariant interleaves short+long prompts and catches single-token step drift.
     struct StepDriftAndOrderSide {
         inner: FakeLogitsRunner,
         seen_mixed_lens: Vec<usize>,
@@ -540,7 +542,7 @@ fn identical_logits_yield_exact_zero_kl_and_localized_outlier_always_fails() {
             sampling: &RecordSampling,
             batch_size: usize,
             top_k: usize,
-        ) -> Result<Vec<GeneratedTrajectory>, VerifyError> {
+        ) -> Result<Vec<GeneratedTrajectory>, Diagnostic> {
             self.inner
                 .generate_batch(prompts, max_output_tokens, sampling, batch_size, top_k)
         }
@@ -549,14 +551,14 @@ fn identical_logits_yield_exact_zero_kl_and_localized_outlier_always_fails() {
             items: &[TeacherForceItem<'_>],
             batch_size: usize,
             top_k: usize,
-        ) -> Result<Vec<TeacherForceResult>, VerifyError> {
+        ) -> Result<Vec<TeacherForceResult>, Diagnostic> {
             self.inner.teacher_force_batch(items, batch_size, top_k)
         }
         fn eval_raw_logits_batch(
             &mut self,
             prompts: &[&[u32]],
             batch_size: usize,
-        ) -> Result<Vec<Vec<f32>>, VerifyError> {
+        ) -> Result<Vec<Vec<f32>>, Diagnostic> {
             if batch_size > 1 && self.seen_mixed_lens.is_empty() {
                 self.seen_mixed_lens = prompts.iter().map(|p| p.len()).collect();
             }
@@ -566,7 +568,7 @@ fn identical_logits_yield_exact_zero_kl_and_localized_outlier_always_fails() {
             &mut self,
             items: &[(&[u32], u32)],
             batch_size: usize,
-        ) -> Result<Vec<Vec<f32>>, VerifyError> {
+        ) -> Result<Vec<Vec<f32>>, Diagnostic> {
             let mut rows = self.inner.eval_step_raw_logits_batch(items, 1)?;
             if batch_size > 1 {
                 rows[0][0] += 0.25;
@@ -599,10 +601,8 @@ fn identical_logits_yield_exact_zero_kl_and_localized_outlier_always_fails() {
         },
     )
     .unwrap();
-    // First mixed batch window [0..4] must contain both shortest (2) and longest (160).
     assert_eq!(step_drift.seen_mixed_lens[0], 2);
     assert_eq!(step_drift.seen_mixed_lens[1], 160);
-    // Prompt step passed, but single-token step drift caused overall FAIL!
     assert_eq!(step_rep.mismatch_elements_mixed, 0);
     assert_eq!(step_rep.mismatch_elements_reversed, 0);
     assert!(step_rep.step_mismatch_elements_mixed > 0);

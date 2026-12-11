@@ -15,7 +15,8 @@
 )]
 
 //! Minimal standalone CLI binary entrypoint wiring the 2-layer exact-oracle Toy model
-//! into the frontend-free `makos-cli` runner (`verify`, `run`, `record`, `test`, `diff`).
+//! into the frontend-free `makos-cli` runner (`verify`, `logits`, `diff`, `sandbox`, `workload`,
+//! `bench`, `run`).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -23,8 +24,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use makos::app::{
-    ModelRuntimeBundle, ModelTokenizer, is_weightless_command, run_cli_args,
-    run_weightless_with_package, try_parse_cli_env,
+    ModelRuntimeBundle, ModelTokenizer, run_cli_args, run_weightless_with_package,
+    try_parse_cli_env,
 };
 use makos::model::ChatMessage;
 use makos::step::{DType, Diagnostic, ModuleKind, sha256_hex};
@@ -119,9 +120,9 @@ fn main() -> ExitCode {
         }
     };
 
-    // Stage 2: Execute weightless subcommands (`verify`, `workload`, `recipe`, `sandbox`,
+    // Stage 2: Execute weightless subcommands (`verify`, `workload`, `sandbox`,
     // `sandbox-worker`) without creating or opening safetensors weights.
-    if is_weightless_command(&cli_args.command) {
+    if cli_args.is_weightless() {
         let code = run_weightless_with_package(&pkg, TOY_GRAPH_NAME, &[artifact_dir], &cli_args);
         return ExitCode::from(code as u8);
     }

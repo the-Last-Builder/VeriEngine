@@ -3,7 +3,7 @@
 
 //! Deterministic trace-replay benchmark gate comparing tuned `src/params.toml`
 //! ([`StarterSchedulerFactory`]) against an unchunked [`BaselineSchedulerFactory`] configuration
-//! via [`makos_verify::policy_sim::run_trace_replay`].
+//! via [`makos_sim::run_trace_replay`].
 
 use makos_contract::{
     BaselineParams, BaselineSchedulerFactory, BenchLatencyTable, VeriCacheCurve,
@@ -11,7 +11,7 @@ use makos_contract::{
 };
 use makos_policy_template::StarterSchedulerFactory;
 use makos_pool::StateSpec;
-use makos_verify::policy_sim::{SimRunConfig, run_trace_replay};
+use makos_sim::{SimRunConfig, run_trace_replay};
 
 const SAMPLE_BENCH_TABLE: &str = include_str!("../data/sample_bench_table.json");
 const SAMPLE_TRACE_JSONL: &str = include_str!("../data/sample_trace.jsonl");

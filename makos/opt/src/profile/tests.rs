@@ -79,11 +79,11 @@ target_sm = "sm_120"
 graph_digest = "{default_digest}"
 
 [baselines.smoke]
-path = "../baselines/ref_smoke.parquet"
+path = "../baselines/ref_smoke.logits"
 sha256 = "{smoke_sha}"
 
 [baselines.standard]
-path = "../baselines/ref_standard.parquet"
+path = "../baselines/ref_standard.logits"
 sha256 = "{std_sha}"
 
 [metadata]
@@ -178,7 +178,7 @@ inherits = "reference.toml"
         .unwrap()
         .parent()
         .unwrap()
-        .join("../baselines/ref_smoke.parquet");
+        .join("../baselines/ref_smoke.logits");
     assert_eq!(opt_res.baselines[&BaselineTier::Smoke].path, expected_smoke);
     assert_eq!(opt_res.baselines[&BaselineTier::Smoke].sha256, smoke_sha);
 
@@ -343,7 +343,7 @@ package = "demo-model-pkg"
 target_sm = "sm_120"
 
 [baselines.foo]
-path = "a.parquet"
+path = "a.logits"
 sha256 = "{}"
 "#,
                 sha('a')
@@ -363,7 +363,7 @@ package = "demo-model-pkg"
 target_sm = "sm_120"
 
 [baselines.smoke]
-path = "a.parquet"
+path = "a.logits"
 "#,
             "unfrozen.toml",
         )
@@ -472,7 +472,7 @@ inherits = "reference.toml"
 kl_budget = 0.002
 
 [baselines.smoke]
-path = "sneaky.parquet"
+path = "sneaky.logits"
 sha256 = "{}"
 "#,
             sha('c')

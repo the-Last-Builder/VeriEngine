@@ -1,19 +1,19 @@
 //! `makos run` subcommand implementation (single-turn and multi-turn VeriCache execution).
 
-use std::fs;
 use std::time::Instant;
 
 use makos_contract::SamplingParams;
 use makos_runtime::{GpuModelRunner, ModelRuntimeBundle, VeriCacheRunConfig};
-use makos_verify::{CommandReport, FactLine, Verdict, VerifyError};
+use makos_step::Diagnostic;
+use makos_verify::{CommandReport, FactLine, Verdict};
 
 use crate::ModelTokenizer;
 use crate::debug_driver::dump_prompt_call_tensors;
 
 use super::RunArgs;
 use super::resolve::{
-    parse_usize_csv, profile_fact_line, resolve_command_graph, resolve_single_prompt,
-    resolve_turns_input, write_bytes_file, write_f32_bin,
+    parse_usize_csv, profile_fact_line, resolve_single_prompt, resolve_target_graph,
+    resolve_turns_input, write_f32_bin,
 };
 
 pub(super) fn exec_run(
@@ -22,68 +22,12 @@ pub(super) fn exec_run(
     args: &RunArgs,
     eager: bool,
     start: Instant,
-) -> Result<CommandReport, VerifyError> {
-    let (verified, resolved_profile) = resolve_command_graph(
+) -> Result<CommandReport, Diagnostic> {
+    let (verified, resolved_profile) = resolve_target_graph(
         bundle.package.as_ref(),
         &bundle.default_graph_name,
-        args.profile.as_deref(),
-        args.graph.as_deref(),
-        args.candidate.as_deref(),
+        &args.target,
     )?;
-
-    if let Some(ref export_path) = args.export_graph {
-        let graph_digest = verified.digest_hex();
-        let json = serde_json::to_string_pretty(verified.graph()).map_err(|err| {
-            VerifyError::verify(
-                "export_graph",
-                "serializable StepGraph",
-                err.to_string(),
-                "failed to serialize StepGraph",
-            )
-        })?;
-        if let Some(parent) = export_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|err| {
-                VerifyError::caller_api(
-                    parent.display().to_string(),
-                    "creatable directory",
-                    err.to_string(),
-                    "failed to create export_graph parent dir",
-                )
-            })?;
-        }
-        write_bytes_file(
-            export_path,
-            json,
-            "writable path",
-            "failed to write exported StepGraph JSON",
-        )?;
-        if args.prompt.is_none() && args.prompt_tokens.is_none() && args.turns_json.is_none() {
-            let ms = start.elapsed().as_millis() as u64;
-            let mut facts = Vec::new();
-            if let Some(ref prof) = resolved_profile {
-                facts.push(profile_fact_line(prof));
-            }
-            facts.push(
-                FactLine::new("export_graph", Some(ms))
-                    .field("path", export_path.display())
-                    .field("programs", verified.graph().programs.len())
-                    .field("graph_digest", &graph_digest),
-            );
-            return Ok(CommandReport {
-                command: "run".to_owned(),
-                verdict: Verdict::Pass,
-                summary: format!("exported verified StepGraph to {}", export_path.display()),
-                facts,
-                total_duration_ms: Some(ms),
-                details: serde_json::json!({
-                    "export_graph": export_path,
-                    "graph_digest": graph_digest,
-                }),
-            });
-        }
-    }
 
     eprintln!("[makos] loading model engine (eager={eager})...");
     let load_t0 = Instant::now();

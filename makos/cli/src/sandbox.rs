@@ -21,10 +21,10 @@ use makos_cuda::{
     CudaContext, EmptyTensors, Engine, EngineConfig, RankAssignment, StatePoolCapacity,
 };
 use makos_opt::OpCandidate;
-use makos_step::{DType, StepGraph};
+use makos_step::{DType, Diagnostic, StepGraph};
 use makos_verify::{
-    SandboxOutcome, SandboxReport, VerifyError, boundary_var_assignments,
-    build_isolated_op_probe_graph, check_buffer_bytes_finite, fill_finite_sandbox_bytes,
+    SandboxOutcome, SandboxReport, boundary_var_assignments, build_isolated_op_probe_graph,
+    check_buffer_bytes_finite, fill_finite_sandbox_bytes,
 };
 
 /// Single-line stdout marker prefix used by `sandbox-worker` to report structured JSON outcomes
@@ -51,7 +51,7 @@ pub fn run_sandbox_subprocess(
     mode: &str,
     target_op: Option<String>,
     timeout_secs: u64,
-) -> Result<SandboxReport, VerifyError> {
+) -> Result<SandboxReport, Diagnostic> {
     let timeout_ms = timeout_secs.max(1).saturating_mul(1000);
     run_sandbox_subprocess_ms(exe_path, args, mode, target_op, timeout_ms)
 }
@@ -64,7 +64,7 @@ pub fn run_sandbox_subprocess_ms(
     mode: &str,
     target_op: Option<String>,
     timeout_ms: u64,
-) -> Result<SandboxReport, VerifyError> {
+) -> Result<SandboxReport, Diagnostic> {
     let start = Instant::now();
     let deadline = Duration::from_millis(timeout_ms.max(10));
 
@@ -75,7 +75,7 @@ pub fn run_sandbox_subprocess_ms(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|err| {
-            VerifyError::caller_api(
+            Diagnostic::caller_api(
                 exe_path.display().to_string(),
                 "spawnable sandbox worker binary",
                 err.to_string(),
@@ -119,7 +119,7 @@ pub fn run_sandbox_subprocess_ms(
                 let _ = child.wait();
                 let _ = stdout_reader.join();
                 let _ = stderr_reader.join();
-                return Err(VerifyError::caller_api(
+                return Err(Diagnostic::caller_api(
                     "sandbox.try_wait",
                     "pollable child process status",
                     err.to_string(),
@@ -200,11 +200,11 @@ pub fn run_candidate_sandbox_subprocess(
     device_ordinal: i32,
     timeout_secs: u64,
     worker_exe: Option<&Path>,
-) -> Result<SandboxReport, VerifyError> {
+) -> Result<SandboxReport, Diagnostic> {
     let exe = match worker_exe {
         Some(p) => p.to_path_buf(),
         None => std::env::current_exe().map_err(|err| {
-            VerifyError::caller_api(
+            Diagnostic::caller_api(
                 "sandbox.current_exe",
                 "resolvable current executable path",
                 err.to_string(),
@@ -219,7 +219,7 @@ pub fn run_candidate_sandbox_subprocess(
         std::process::id()
     ));
     let serialized = serde_json::to_vec(base_graph).map_err(|err| {
-        VerifyError::verify(
+        Diagnostic::verify(
             "sandbox.base_graph",
             "serializable StepGraph",
             err.to_string(),
@@ -227,7 +227,7 @@ pub fn run_candidate_sandbox_subprocess(
         )
     })?;
     fs::write(&tmp_graph_path, serialized).map_err(|err| {
-        VerifyError::caller_api(
+        Diagnostic::caller_api(
             tmp_graph_path.display().to_string(),
             "writable temporary StepGraph file",
             err.to_string(),

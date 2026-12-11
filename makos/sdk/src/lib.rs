@@ -50,17 +50,19 @@ pub mod weights {
     };
 }
 
-/// Composable `StepGraph` optimization passes (`OpPatch`, `GraphPass`, `OptRecipe`) and static
-/// `profiles/*.toml` inheritance resolution.
+/// Composable `StepGraph` optimization passes (`OpPatch`, `GraphPass`, `OptRecipe`), static
+/// `profiles/*.toml` inheritance resolution, and `kernel_index/<family>.toml` validation.
 pub mod opt {
     #[doc(inline)]
     pub use makos_opt::{
-        BaselineSpec, BaselineTier, CallSelector, FusePatternSpec, GraphPass, LaneRule,
-        OpCandidate, OpPatch, OptRecipe, PatchProvenance, PatchSource, PatternArgBinding,
-        ProfileGates, ProfileHeader, ProfileKind, ProfileManifest, ProvenanceKind,
-        ResolvedBaseline, ResolvedGraphSource, ResolvedProfile, WhenTile, apply_passes,
-        apply_patch, baseline_patch_for_op, compile_recipe, load_recipe_file, parse_profile_str,
-        parse_recipe_json, parse_recipe_toml, resolve_profile, tile_op,
+        BaselineSpec, BaselineTier, CallSelector, FusePatternSpec, GraphPass, KernelIndexFamily,
+        KernelIndexManifest, KernelPickEntry, KernelVariantEntry, LaneRule, OpCandidate, OpPatch,
+        OptRecipe, PatchProvenance, PatchSource, PatternArgBinding, ProfileGates, ProfileHeader,
+        ProfileKind, ProfileManifest, ProvenanceKind, ResolvedBaseline, ResolvedGraphSource,
+        ResolvedProfile, WhenTile, apply_passes, apply_patch, baseline_patch_for_op,
+        compile_recipe, format_kernel_index_toml, load_recipe_file, parse_kernel_index_toml,
+        parse_profile_str, parse_recipe_json, parse_recipe_toml, resolve_profile, tile_op,
+        validate_kernel_index,
     };
 }
 
@@ -90,20 +92,20 @@ pub mod model {
 }
 
 /// Standalone CLI runner entrypoints, runtime bundle configuration, offline tokenizer hook, and
-/// step-trace recording.
+/// JSONL trace recording.
 #[cfg(feature = "cli")]
 pub mod app {
     #[doc(inline)]
+    pub use makos_bench::StepTraceWriter;
+    #[doc(inline)]
     pub use makos_cli::{
-        BenchArgs, CliArgs, CliCommand, DiffArgs, ModelTokenizer, RecipeArgs, RecordArgs, RunArgs,
-        SandboxArgs, SandboxWorkerArgs, TestArgs, VerifyArgs, WorkloadArgs, is_weightless_command,
-        run_cli_args, run_cli_with_bundle, run_verify_with_package, run_weightless_with_package,
+        ModelTokenizer, ParsedCli, run_cli_args, run_cli_with_bundle, run_weightless_with_package,
         try_parse_cli_env, try_parse_cli_from,
     };
     #[doc(inline)]
     pub use makos_runtime::{GpuSchedulerConfig, ModelRuntimeBundle, ShapeBucketingConfig};
     #[doc(inline)]
-    pub use makos_verify::{AnonymizedRequestTraceWriter, StepTraceWriter, VerifyError};
+    pub use makos_sim::AnonymizedRequestTraceWriter;
 }
 
 /// Optional OpenAI-compatible HTTP/SSE serving CLI and text frontend (`feature = "serve"`).

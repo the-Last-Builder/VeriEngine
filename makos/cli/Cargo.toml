@@ -2,10 +2,11 @@
 name = "makos-cli"
 version.workspace = true
 edition.workspace = true
-description = "Frontend-free CLI runner and model-agnostic GPU verification driver (verify, run, record, test, diff)."
+description = "Frontend-free CLI runner and model-agnostic GPU verification and benchmark driver (verify, logits, diff, sandbox, workload, bench, run)."
 
 [dependencies]
 clap.workspace = true
+makos-bench.workspace = true
 makos-contract.workspace = true
 makos-cuda.workspace = true
 makos-opt.workspace = true

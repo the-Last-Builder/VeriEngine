@@ -15,61 +15,34 @@
     )
 )]
 
-//! Pure-CPU, model-agnostic verification core for `makos`.
+//! Pure-CPU, model-agnostic correctness verification core for `makos`.
 //!
 //! Provides:
 //! - Unified machine-friendly reporting (`PASS` / `FAIL` / `INCONCLUSIVE`);
 //! - Two built-in fixed-SHA-256 conversation corpora (`smoke` / `standard`) plus custom corpus loading;
-//! - Self-calibrated `e2e-logits` recording, Parquet baseline I/O, KL / SE / flip-regret scoring,
-//!   and strict `batch_invariant` verification over the pure-CPU [`LogitsRunner`] abstraction;
+//! - Self-calibrated logits baseline recording, compact `.logits` binary persistence,
+//!   KL / SE / flip-regret scoring, and strict `batch_invariant` verification over [`LogitsRunner`];
 //! - Static `StepGraph` call alignment and 64-byte write-set delta Span differential replay over
-//!   the pure-CPU [`SpanDiffRunner`] abstraction.
+//!   [`SpanDiffRunner`];
+//! - Isolated single-op sandbox probe graph construction and NaN/Inf screening.
 
-pub mod bench;
 pub mod corpus;
-pub mod e2e_logits;
-pub mod error;
-pub mod kernel_index;
-pub mod parquet_io;
-pub mod policy_sim;
-pub mod profile_analysis;
+pub mod logits;
 pub mod report;
 pub mod runner;
 pub mod sandbox;
 pub mod span_diff;
-pub mod step_trace;
-pub mod workload;
 
-pub use bench::{
-    BenchConfig, BenchSide, BenchSuiteReport, BucketMeasurement, CandidateBenchOutcome,
-    CandidateStatus, GuardCheckSummary, GuardMeasurement, ShapeGapWarning, SolvedWhenInterval,
-    median_f64, run_bench_suite, run_bench_suite_with_graphs, solve_minimal_when_intervals,
-    weighted_gpu_seconds,
-};
 pub use corpus::{
     ChatMessage, ChatRole, Corpus, CorpusEntry, CorpusTier, SMOKE_CORPUS_SHA256,
     STANDARD_CORPUS_SHA256, load_builtin_corpus, load_corpus_with_extra, parse_jsonl_entries,
-    sha256_hex_bytes,
 };
-pub use e2e_logits::{
-    BatchInvariantConfig, BatchInvariantReport, BucketStats, E2eEvalConfig, E2eEvalReport,
-    FlipRecord, FlipRegretSummary, LogitsBaseline, LogitsBaselineMeta, LogitsConversationRow,
+pub use logits::{
+    BatchInvariantConfig, BatchInvariantReport, BucketStats, FlipRecord, FlipRegretSummary,
+    LogitsBaseline, LogitsBaselineMeta, LogitsConversationRow, LogitsEvalConfig, LogitsEvalReport,
     RecordConfig, RecordOutcome, compute_step_kl_and_regret, evaluate_batch_invariant,
-    evaluate_e2e_logits, record_baseline,
-};
-pub use error::VerifyError;
-pub use kernel_index::{
-    KernelIndexFamily, KernelIndexManifest, KernelPickEntry, KernelVariantEntry,
-    format_kernel_index_toml, parse_kernel_index_toml, validate_kernel_index,
-};
-pub use parquet_io::{read_baseline_parquet, verify_file_sha256, write_baseline_parquet};
-pub use policy_sim::{
-    PropertyFailure, PropertySuiteConfig, PropertySuiteReport, SimBackend, SimReport, SimRunConfig,
-    generate_stress_trace, run_scheduler_property_suite, run_trace_replay, shrink_counterexample,
-};
-pub use profile_analysis::{
-    FusionRoiCandidate, KernelBubble, OpHotspotSummary, ParallelOpportunity, ProfileAnalysisReport,
-    ProfileKernelEvent, analyze_profile, analyze_profile_segments,
+    evaluate_logits, read_logits_baseline, record_baseline, verify_file_sha256,
+    write_logits_baseline,
 };
 pub use report::{CommandReport, FactLine, Verdict};
 pub use runner::{
@@ -86,13 +59,6 @@ pub use span_diff::{
     AlignedRegion, DeltaChunk64, DeltaSnapshot64, GraphDiffPlan, ResourceDiffMetrics,
     SpanDiffConfig, SpanDiffOutcome, SpanDiffReport, compute_range_io_sets, diff_step_graphs,
     dtype_diff_metrics, run_span_diff,
-};
-pub use step_trace::{
-    AnonymizedRequestTraceWriter, StepTraceRow, StepTraceWriter, read_step_trace_parquet,
-};
-pub use workload::{
-    DEFAULT_MAX_FIDELITY_REL_ERROR, WorkloadBucket, WorkloadHeader, WorkloadSpec,
-    WorkloadSynthConfig, format_workload_toml, parse_workload_toml, synthesize_workload,
 };
 
 #[cfg(test)]

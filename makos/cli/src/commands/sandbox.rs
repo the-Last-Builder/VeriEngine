@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use makos_contract::ModelPackage;
-use makos_verify::{CommandReport, FactLine, SandboxOutcome, Verdict, VerifyError};
+use makos_step::Diagnostic;
+use makos_verify::{CommandReport, FactLine, SandboxOutcome, Verdict};
 
 use crate::sandbox::{
     SANDBOX_OUTCOME_PREFIX, run_candidate_sandbox_subprocess, run_isolated_op_sandbox_in_process,
@@ -20,7 +21,7 @@ pub(super) fn exec_sandbox(
     default_artifact_roots: &[PathBuf],
     args: &SandboxArgs,
     start: Instant,
-) -> Result<CommandReport, VerifyError> {
+) -> Result<CommandReport, Diagnostic> {
     let (base_verified, _) = resolve_command_graph(
         package,
         default_graph_name,

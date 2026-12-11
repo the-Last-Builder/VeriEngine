@@ -1,0 +1,12 @@
+[package]
+name = "makos-sim"
+version.workspace = true
+edition.workspace = true
+description = "Pure-CPU calibrated trace-replay simulator, randomized property testing, and anonymized request-trace recording for makos schedulers."
+
+[dependencies]
+fastrand.workspace = true
+makos-contract.workspace = true
+makos-pool.workspace = true
+makos-step.workspace = true
+serde_json.workspace = true

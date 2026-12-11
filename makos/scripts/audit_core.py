@@ -223,7 +223,7 @@ CLIPPY_DEBUG_ENGINE_TYPES: tuple[ClippyRule, ...] = (
 )
 
 _REASON_SIM_CACHE = (
-    "CPU simulation VeriCache helpers are confined to makos-verify::policy_sim; policy crates "
+    "CPU simulation VeriCache helpers are confined to makos-sim; policy crates "
     "implement Scheduler<B: ExecutionBackend> without constructing caches directly."
 )
 
@@ -436,16 +436,87 @@ TIER_POLICIES: dict[str, TierPolicy] = {
     ),
     "pure-cpu-verify": TierPolicy(
         name="pure-cpu-verify",
-        allowed_core_deps=frozenset({"makos-step", "makos-opt", "makos-contract", "makos-pool"}),
-        allowed_core_dev_deps=frozenset(
-            {"makos-step", "makos-opt", "makos-contract", "makos-pool"}
-        ),
+        allowed_core_deps=frozenset({"makos-step", "makos-opt", "makos-contract"}),
+        allowed_core_dev_deps=frozenset({"makos-step", "makos-opt", "makos-contract"}),
         allow_vericache_cuda_feature=False,
         forbidden_direct_deps=VERICACHE_INTERNAL_CRATES
         | CUDA_SYS_CRATES
         | UNSEEDED_RNG_CRATES
-        | {"makos-cuda"},
-        forbidden_transitive_deps=CUDA_SYS_CRATES | {"makos-cuda"},
+        | {
+            "makos-cuda",
+            "makos-pool",
+            "vericache",
+            "arrow-array",
+            "arrow-schema",
+            "parquet",
+        },
+        forbidden_transitive_deps=CUDA_SYS_CRATES
+        | {"makos-cuda", "arrow-array", "arrow-schema", "parquet"},
+        forbid_vericache_cuda_per_pkg=True,
+        forbid_unseeded_rng_per_pkg=True,
+        forbid_unsafe_targets="all",
+        forbid_stdout_in_lib=True,
+        require_safety_comments=False,
+        forbid_build_time_cuda_link=True,
+        required_clippy_disallowed_types=CLIPPY_HASH_AND_CLOCK_TYPES
+        + CLIPPY_VERICACHE_DIRECT_TYPES,
+        required_clippy_disallowed_methods=CLIPPY_CLOCK_METHODS + CLIPPY_VERICACHE_DIRECT_METHODS,
+        ast_grep_scopes=(
+            AstGrepScope((".",), PURE_CPU_AST_GREP_RULES),
+            AstGrepScope(("src",), ("no-pub-result-string",)),
+        ),
+    ),
+    "pure-cpu-bench": TierPolicy(
+        name="pure-cpu-bench",
+        allowed_core_deps=frozenset({"makos-step", "makos-opt", "makos-contract"}),
+        allowed_core_dev_deps=frozenset({"makos-step", "makos-opt", "makos-contract"}),
+        allow_vericache_cuda_feature=False,
+        forbidden_direct_deps=VERICACHE_INTERNAL_CRATES
+        | CUDA_SYS_CRATES
+        | UNSEEDED_RNG_CRATES
+        | {
+            "makos-cuda",
+            "makos-pool",
+            "vericache",
+            "arrow-array",
+            "arrow-schema",
+            "parquet",
+        },
+        forbidden_transitive_deps=CUDA_SYS_CRATES
+        | {"makos-cuda", "arrow-array", "arrow-schema", "parquet"},
+        forbid_vericache_cuda_per_pkg=True,
+        forbid_unseeded_rng_per_pkg=True,
+        forbid_unsafe_targets="all",
+        forbid_stdout_in_lib=True,
+        require_safety_comments=False,
+        forbid_build_time_cuda_link=True,
+        required_clippy_disallowed_types=CLIPPY_HASH_AND_CLOCK_TYPES
+        + CLIPPY_VERICACHE_DIRECT_TYPES,
+        required_clippy_disallowed_methods=CLIPPY_CLOCK_METHODS + CLIPPY_VERICACHE_DIRECT_METHODS,
+        ast_grep_scopes=(
+            AstGrepScope((".",), PURE_CPU_AST_GREP_RULES),
+            AstGrepScope(("src",), ("no-pub-result-string",)),
+        ),
+    ),
+    "pure-cpu-sim": TierPolicy(
+        name="pure-cpu-sim",
+        allowed_core_deps=frozenset({"makos-step", "makos-contract", "makos-pool"}),
+        allowed_core_dev_deps=frozenset({"makos-step", "makos-contract", "makos-pool"}),
+        allow_vericache_cuda_feature=False,
+        forbidden_direct_deps=VERICACHE_INTERNAL_CRATES
+        | CUDA_SYS_CRATES
+        | UNSEEDED_RNG_CRATES
+        | {
+            "makos-cuda",
+            "makos-opt",
+            "makos-verify",
+            "makos-bench",
+            "arrow-array",
+            "arrow-schema",
+            "parquet",
+        },
+        forbidden_transitive_deps=CUDA_SYS_CRATES
+        | {"makos-cuda", "arrow-array", "arrow-schema", "parquet"},
         forbid_vericache_cuda_per_pkg=True,
         forbid_unseeded_rng_per_pkg=True,
         forbid_unsafe_targets="all",
@@ -553,6 +624,8 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         | HTTP_FRONTEND_CRATES
         | {
             "makos-verify",
+            "makos-bench",
+            "makos-sim",
             "makos-cli",
             "makos-serve",
             "clap",
@@ -565,6 +638,8 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         | HTTP_FRONTEND_CRATES
         | {
             "makos-verify",
+            "makos-bench",
+            "makos-sim",
             "makos-cli",
             "makos-serve",
             "clap",
@@ -606,6 +681,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
                 "makos-pool",
                 "makos-contract",
                 "makos-verify",
+                "makos-bench",
                 "makos-runtime",
                 "makos-cuda",
             }
@@ -618,6 +694,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
                 "makos-pool",
                 "makos-contract",
                 "makos-verify",
+                "makos-bench",
                 "makos-runtime",
                 "makos-cuda",
             }
@@ -662,6 +739,8 @@ TIER_POLICIES: dict[str, TierPolicy] = {
             "makos-cuda",
             "makos-cli",
             "makos-verify",
+            "makos-bench",
+            "makos-sim",
             "arrow-array",
             "arrow-schema",
             "parquet",
@@ -670,6 +749,8 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         | {
             "makos-cli",
             "makos-verify",
+            "makos-bench",
+            "makos-sim",
             "arrow-array",
             "arrow-schema",
             "parquet",
@@ -709,7 +790,8 @@ TIER_POLICIES: dict[str, TierPolicy] = {
                 "makos-opt",
                 "makos-pool",
                 "makos-contract",
-                "makos-verify",
+                "makos-bench",
+                "makos-sim",
                 "makos-runtime",
                 "makos-cli",
                 "makos-serve",
@@ -722,7 +804,8 @@ TIER_POLICIES: dict[str, TierPolicy] = {
                 "makos-opt",
                 "makos-pool",
                 "makos-contract",
-                "makos-verify",
+                "makos-bench",
+                "makos-sim",
                 "makos-runtime",
                 "makos-cli",
                 "makos-serve",
@@ -766,6 +849,8 @@ TIER_POLICIES: dict[str, TierPolicy] = {
                 "makos-pool",
                 "makos-contract",
                 "makos-verify",
+                "makos-bench",
+                "makos-sim",
                 "makos-runtime",
                 "makos-cli",
                 "makos-serve",
@@ -781,6 +866,8 @@ TIER_POLICIES: dict[str, TierPolicy] = {
                 "makos-pool",
                 "makos-contract",
                 "makos-verify",
+                "makos-bench",
+                "makos-sim",
                 "makos-runtime",
                 "makos-cli",
                 "makos-serve",
@@ -854,7 +941,7 @@ TIER_POLICIES: dict[str, TierPolicy] = {
         name="policy-template",
         allowed_core_deps=frozenset({"makos-contract", "makos-pool", "makos-step"}),
         allowed_core_dev_deps=frozenset(
-            {"makos-contract", "makos-pool", "makos-step", "makos-verify"}
+            {"makos-contract", "makos-pool", "makos-step", "makos-sim"}
         ),
         allow_vericache_cuda_feature=False,
         forbidden_direct_deps=VERICACHE_INTERNAL_CRATES
@@ -889,6 +976,8 @@ CRATE_TIER_MAP: dict[str, str] = {
     "makos-pool": "pure-cpu-pool",
     "makos-contract": "pure-cpu-contract",
     "makos-verify": "pure-cpu-verify",
+    "makos-bench": "pure-cpu-bench",
+    "makos-sim": "pure-cpu-sim",
     "makos-cuda": "cuda-runtime",
     "makos-runtime": "runtime-core",
     "makos-cli": "cli-driver",

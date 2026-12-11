@@ -2,19 +2,21 @@
 name = "makos-testing"
 version.workspace = true
 edition.workspace = true
-description = "Dev-only integration, verification, and whitebox testing facade for standalone makos model packages."
+description = "Dev-only integration, verification, benchmarking, simulation, and whitebox testing facade for standalone makos model packages."
 
 [features]
 default = []
 serve = ["dep:makos-serve"]
 
 [dependencies]
+makos-bench.workspace = true
 makos-cli.workspace = true
 makos-contract.workspace = true
 makos-cuda.workspace = true
 makos-opt.workspace = true
 makos-pool.workspace = true
 makos-runtime.workspace = true
+makos-sim.workspace = true
 makos-step.workspace = true
 makos-verify.workspace = true
 makos-weights.workspace = true

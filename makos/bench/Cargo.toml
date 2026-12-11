@@ -1,0 +1,13 @@
+[package]
+name = "makos-bench"
+version.workspace = true
+edition.workspace = true
+description = "Pure-CPU benchmarking, JSONL step-trace recording, workload synthesis, minimal when-interval DP, and objective CUPTI profiling."
+
+[dependencies]
+makos-contract.workspace = true
+makos-opt.workspace = true
+makos-step.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true

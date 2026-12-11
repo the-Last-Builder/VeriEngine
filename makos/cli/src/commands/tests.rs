@@ -15,16 +15,15 @@ use makos_step::{
 };
 use makos_verify::{
     CorpusTier, LogitsBaseline, LogitsBaselineMeta, LogitsConversationRow, RecordSampling, Verdict,
-    write_baseline_parquet,
+    write_logits_baseline,
 };
 use makos_weights::WeightBindings;
 
 use super::diff::resolve_diff_graphs;
-use super::record::resolve_record_plan;
+use super::logits::{resolve_check_plan, resolve_record_plan};
 use super::resolve::{
     parse_u32_csv, parse_usize_csv, resolve_command_graph, resolve_diff_step_input,
 };
-use super::test::resolve_test_plan;
 use super::*;
 
 static CLI_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -200,7 +199,7 @@ fn write_sample_baseline(path: &Path) -> String {
             noise: Some(vec![0.0, 0.0]),
         }],
     };
-    write_baseline_parquet(path, &baseline).unwrap()
+    write_logits_baseline(path, &baseline).unwrap()
 }
 
 fn build_candidate(mod_name: &str, mod_sha: String, target_sm: &str) -> OpCandidate {
@@ -271,9 +270,13 @@ fn parse_csv_and_cli_subcommands_work_deterministically() {
         "--check-baselines",
     ])
     .unwrap();
-    match ver.command {
+    assert!(ver.is_weightless());
+    match ver.0.command {
         CliCommand::Verify(v) => {
-            assert_eq!(v.profile, Some(PathBuf::from("profiles/optimized.toml")));
+            assert_eq!(
+                v.target.profile,
+                Some(PathBuf::from("profiles/optimized.toml"))
+            );
             assert!(v.check_artifacts);
             assert!(v.check_baselines);
         }
@@ -284,9 +287,10 @@ fn parse_csv_and_cli_subcommands_work_deterministically() {
         "makos",
         "--json",
         "--eager",
-        "test",
+        "logits",
+        "check",
         "--baseline",
-        "ref.parquet",
+        "ref.logits",
         "--batch-size",
         "2",
         "--batch-invariant",
@@ -295,23 +299,28 @@ fn parse_csv_and_cli_subcommands_work_deterministically() {
     assert!(parsed.json);
     assert!(parsed.eager);
     match parsed.command {
-        CliCommand::Test(t) => {
-            assert_eq!(t.baseline, Some(PathBuf::from("ref.parquet")));
+        CliCommand::Logits(LogitsArgs {
+            action: LogitsCommand::Check(t),
+        }) => {
+            assert_eq!(t.baseline, Some(PathBuf::from("ref.logits")));
             assert_eq!(t.batch_size, 2);
             assert!(t.batch_invariant);
         }
-        _ => panic!("expected Test subcommand"),
+        _ => panic!("expected Logits Check subcommand"),
     }
 
-    let rec = CliArgs::try_parse_from(["makos", "record", "--out", "out.parquet"]).unwrap();
+    let rec =
+        CliArgs::try_parse_from(["makos", "logits", "record", "--out", "out.logits"]).unwrap();
     match rec.command {
-        CliCommand::Record(r) => {
-            assert_eq!(r.out, Some(PathBuf::from("out.parquet")));
+        CliCommand::Logits(LogitsArgs {
+            action: LogitsCommand::Record(r),
+        }) => {
+            assert_eq!(r.out, Some(PathBuf::from("out.logits")));
             assert_eq!(r.batch_size, 4);
             assert_eq!(r.noise_batch_size, 1);
             assert_eq!(r.top_k, 20);
         }
-        _ => panic!("expected Record subcommand"),
+        _ => panic!("expected Logits Record subcommand"),
     }
 
     let empty_diff = DiffArgs {
@@ -350,7 +359,7 @@ fn verify_checks_profiles_states_artifacts_baselines_and_conflicts() {
     dir.write("artifacts/m0.cubin", cubin_bytes);
 
     let pkg = stub_pkg(cubin_sha.clone());
-    let smoke_path = dir.path.join("baselines/smoke.parquet");
+    let smoke_path = dir.path.join("baselines/smoke.logits");
     let smoke_sha = write_sample_baseline(&smoke_path);
 
     let ref_path = dir.write(
@@ -364,7 +373,7 @@ package = "stub-model-pkg"
 target_sm = "sm_120"
 
 [baselines.smoke]
-path = "../baselines/smoke.parquet"
+path = "../baselines/smoke.logits"
 sha256 = "{smoke_sha}"
 "#
         ),
@@ -387,14 +396,13 @@ inherits = "reference.toml"
         "reference",
         &artifact_roots,
         &VerifyArgs {
-            profile: Some(opt_path.clone()),
-            graph: None,
-            candidate: None,
-            recipe: None,
-            kernel_index: None,
-            blobs_dir: None,
+            target: GraphTargetArgs {
+                profile: Some(opt_path.clone()),
+                ..GraphTargetArgs::default()
+            },
             check_artifacts: true,
             check_baselines: true,
+            ..VerifyArgs::default()
         },
         Instant::now(),
     )
@@ -419,14 +427,12 @@ inherits = "reference.toml"
         "reference",
         &[dir.path.join("empty_artifacts")],
         &VerifyArgs {
-            profile: Some(opt_path.clone()),
-            graph: None,
-            candidate: None,
-            recipe: None,
-            kernel_index: None,
-            blobs_dir: None,
+            target: GraphTargetArgs {
+                profile: Some(opt_path.clone()),
+                ..GraphTargetArgs::default()
+            },
             check_artifacts: true,
-            check_baselines: false,
+            ..VerifyArgs::default()
         },
         Instant::now(),
     )
@@ -446,14 +452,11 @@ inherits = "reference.toml"
         "reference",
         &[dir.path.join("empty_artifacts")],
         &VerifyArgs {
-            profile: Some(opt_path.clone()),
-            graph: None,
-            candidate: None,
-            recipe: None,
-            kernel_index: None,
-            blobs_dir: None,
-            check_artifacts: false,
-            check_baselines: false,
+            target: GraphTargetArgs {
+                profile: Some(opt_path.clone()),
+                ..GraphTargetArgs::default()
+            },
+            ..VerifyArgs::default()
         },
         Instant::now(),
     )
@@ -477,14 +480,11 @@ inherits = "reference.toml"
         "reference",
         &artifact_roots,
         &VerifyArgs {
-            profile: None,
-            graph: Some(tampered_graph_path),
-            candidate: None,
-            recipe: None,
-            kernel_index: None,
-            blobs_dir: None,
-            check_artifacts: false,
-            check_baselines: false,
+            target: GraphTargetArgs {
+                graph: Some(tampered_graph_path),
+                ..GraphTargetArgs::default()
+            },
+            ..VerifyArgs::default()
         },
         Instant::now(),
     )
@@ -497,21 +497,19 @@ inherits = "reference.toml"
             .any(|f| f.section == "error" && f.fields["subject"] == "states.kv")
     );
 
-    // 5. Tampered baseline Parquet fails --check-baselines with FAIL (exit 1).
+    // 5. Tampered baseline .logits fails --check-baselines with FAIL (exit 1).
     fs::write(&smoke_path, b"corrupted").unwrap();
     let bl_fail = exec_verify(
         &pkg,
         "reference",
         &artifact_roots,
         &VerifyArgs {
-            profile: Some(ref_path.clone()),
-            graph: None,
-            candidate: None,
-            recipe: None,
-            kernel_index: None,
-            blobs_dir: None,
-            check_artifacts: false,
+            target: GraphTargetArgs {
+                profile: Some(ref_path.clone()),
+                ..GraphTargetArgs::default()
+            },
             check_baselines: true,
+            ..VerifyArgs::default()
         },
         Instant::now(),
     )
@@ -530,14 +528,12 @@ inherits = "reference.toml"
         "reference",
         &artifact_roots,
         &VerifyArgs {
-            profile: Some(ref_path),
-            graph: Some(dir.path.join("any.json")),
-            candidate: None,
-            recipe: None,
-            kernel_index: None,
-            blobs_dir: None,
-            check_artifacts: false,
-            check_baselines: false,
+            target: GraphTargetArgs {
+                profile: Some(ref_path),
+                graph: Some(dir.path.join("any.json")),
+                ..GraphTargetArgs::default()
+            },
+            ..VerifyArgs::default()
         },
         Instant::now(),
     )
@@ -549,14 +545,8 @@ inherits = "reference.toml"
         "reference",
         &artifact_roots,
         &VerifyArgs {
-            profile: None,
-            graph: None,
-            candidate: None,
-            recipe: None,
-            kernel_index: None,
-            blobs_dir: None,
-            check_artifacts: false,
             check_baselines: true,
+            ..VerifyArgs::default()
         },
         Instant::now(),
     )
@@ -570,7 +560,7 @@ fn profile_and_candidate_stacking_plus_record_test_diff_plans() {
     let mod_sha: String = std::iter::repeat_n('c', 64).collect();
     let pkg = stub_pkg(mod_sha.clone());
 
-    let smoke_path = dir.path.join("baselines/smoke.parquet");
+    let smoke_path = dir.path.join("baselines/smoke.logits");
     let smoke_sha = write_sample_baseline(&smoke_path);
 
     let ref_unfrozen = dir.write(
@@ -594,7 +584,7 @@ package = "stub-model-pkg"
 target_sm = "sm_120"
 
 [baselines.smoke]
-path = "../baselines/smoke.parquet"
+path = "../baselines/smoke.logits"
 sha256 = "{smoke_sha}"
 "#
         ),
@@ -664,10 +654,10 @@ inherits = "ref_frozen.toml"
     );
 
     // Record plan: rejects non-reference, rejects already-frozen tier, requires --out, allows unfrozen reference.
-    let base_rec = RecordArgs {
+    let base_rec = LogitsRecordArgs {
         corpus: "smoke".to_owned(),
         extra_corpus: vec![],
-        out: Some(dir.path.join("out.parquet")),
+        out: Some(dir.path.join("out.logits")),
         top_k: 20,
         batch_size: 4,
         noise_batch_size: 1,
@@ -680,7 +670,7 @@ inherits = "ref_frozen.toml"
     let err_non_ref = resolve_record_plan(
         &pkg,
         "reference",
-        &RecordArgs {
+        &LogitsRecordArgs {
             profile: Some(opt_fp8.clone()),
             ..base_rec.clone()
         },
@@ -692,7 +682,7 @@ inherits = "ref_frozen.toml"
     let err_frozen = resolve_record_plan(
         &pkg,
         "reference",
-        &RecordArgs {
+        &LogitsRecordArgs {
             profile: Some(ref_frozen.clone()),
             ..base_rec.clone()
         },
@@ -704,7 +694,7 @@ inherits = "ref_frozen.toml"
     let err_missing_out = resolve_record_plan(
         &pkg,
         "reference",
-        &RecordArgs {
+        &LogitsRecordArgs {
             profile: Some(ref_unfrozen.clone()),
             out: None,
             ..base_rec.clone()
@@ -718,7 +708,7 @@ inherits = "ref_frozen.toml"
         resolve_record_plan(
             &pkg,
             "reference",
-            &RecordArgs {
+            &LogitsRecordArgs {
                 profile: Some(ref_unfrozen.clone()),
                 ..base_rec
             },
@@ -726,24 +716,25 @@ inherits = "ref_frozen.toml"
         .is_ok()
     );
 
-    // Test plan: inherits baseline, sha256, kl_budget, batch_invariant; rejects conflicts & missing tier.
-    let base_test = TestArgs {
-        profile: None,
+    // Check plan: inherits baseline, sha256, kl_budget, batch_invariant; rejects conflicts & missing tier.
+    let base_check = LogitsCheckArgs {
+        target: GraphTargetArgs::default(),
         tier: None,
         baseline: None,
         baseline_sha256: None,
-        graph: None,
-        candidate: None,
         batch_size: 4,
         kl: None,
         batch_invariant: false,
     };
-    let tp_fp8 = resolve_test_plan(
+    let tp_fp8 = resolve_check_plan(
         &pkg,
         "reference",
-        &TestArgs {
-            profile: Some(opt_fp8.clone()),
-            ..base_test.clone()
+        &LogitsCheckArgs {
+            target: GraphTargetArgs {
+                profile: Some(opt_fp8.clone()),
+                ..GraphTargetArgs::default()
+            },
+            ..base_check.clone()
         },
     )
     .unwrap();
@@ -751,13 +742,16 @@ inherits = "ref_frozen.toml"
     assert_eq!(tp_fp8.effective_kl, Some(0.002));
     assert!(!tp_fp8.effective_batch_invariant);
 
-    let tp_bi = resolve_test_plan(
+    let tp_bi = resolve_check_plan(
         &pkg,
         "reference",
-        &TestArgs {
-            profile: Some(bi_profile.clone()),
+        &LogitsCheckArgs {
+            target: GraphTargetArgs {
+                profile: Some(bi_profile.clone()),
+                ..GraphTargetArgs::default()
+            },
             kl: Some(0.01),
-            ..base_test.clone()
+            ..base_check.clone()
         },
     )
     .unwrap();
@@ -766,45 +760,51 @@ inherits = "ref_frozen.toml"
 
     // Missing standard tier fails.
     assert!(
-        resolve_test_plan(
+        resolve_check_plan(
             &pkg,
             "reference",
-            &TestArgs {
-                profile: Some(opt_fp8.clone()),
+            &LogitsCheckArgs {
+                target: GraphTargetArgs {
+                    profile: Some(opt_fp8.clone()),
+                    ..GraphTargetArgs::default()
+                },
                 tier: Some("standard".to_owned()),
-                ..base_test.clone()
+                ..base_check.clone()
             },
         )
         .is_err()
     );
     // --baseline + --tier fails.
     assert!(
-        resolve_test_plan(
+        resolve_check_plan(
             &pkg,
             "reference",
-            &TestArgs {
+            &LogitsCheckArgs {
                 baseline: Some(smoke_path.clone()),
                 tier: Some("smoke".to_owned()),
-                ..base_test.clone()
+                ..base_check.clone()
             },
         )
         .is_err()
     );
     // Conflicting --baseline-sha256 fails.
     assert!(
-        resolve_test_plan(
+        resolve_check_plan(
             &pkg,
             "reference",
-            &TestArgs {
-                profile: Some(opt_fp8.clone()),
+            &LogitsCheckArgs {
+                target: GraphTargetArgs {
+                    profile: Some(opt_fp8.clone()),
+                    ..GraphTargetArgs::default()
+                },
                 baseline_sha256: Some(std::iter::repeat_n('0', 64).collect()),
-                ..base_test.clone()
+                ..base_check.clone()
             },
         )
         .is_err()
     );
     // Missing both --baseline and --profile fails.
-    assert!(resolve_test_plan(&pkg, "reference", &base_test).is_err());
+    assert!(resolve_check_plan(&pkg, "reference", &base_check).is_err());
 
     // Diff plan: 3-way B choice, profile_a + graph_a conflict, and profile baseline fallback.
     let base_diff = DiffArgs {
@@ -860,17 +860,17 @@ fn workload_recipe_kernel_index_and_new_cli_subcommands_work_on_cpu() {
     let mod_sha = sha256_hex(b"blob-bytes");
     let pkg = stub_pkg(mod_sha.clone());
 
-    // 1. Parse all new subcommands cleanly.
+    // 1. Parse all subcommands cleanly.
     let wl_cli = try_parse_cli_from([
         "makos",
         "workload",
         "--trace",
-        "step_trace.parquet",
+        "step_trace.jsonl",
         "--out",
         "workload.toml",
     ])
     .unwrap();
-    assert!(is_weightless_command(&wl_cli.command));
+    assert!(wl_cli.is_weightless());
 
     let bench_cli = try_parse_cli_from([
         "makos",
@@ -885,8 +885,8 @@ fn workload_recipe_kernel_index_and_new_cli_subcommands_work_on_cpu() {
         "table.json",
     ])
     .unwrap();
-    assert!(!is_weightless_command(&bench_cli.command));
-    match bench_cli.command {
+    assert!(!bench_cli.is_weightless());
+    match bench_cli.0.command {
         CliCommand::Bench(b) => {
             assert_eq!(b.candidate.len(), 2);
             assert_eq!(b.export_table, Some(PathBuf::from("table.json")));
@@ -903,11 +903,11 @@ fn workload_recipe_kernel_index_and_new_cli_subcommands_work_on_cpu() {
         "10",
     ])
     .unwrap();
-    assert!(is_weightless_command(&sb_cli.command));
+    assert!(sb_cli.is_weightless());
 
-    // 2. End-to-end `makos workload` on CPU (StepTraceWriter -> workload.toml + fidelity PASS).
-    let trace_path = dir.path.join("step_trace.parquet");
-    let mut tw = makos_verify::StepTraceWriter::create(&trace_path).unwrap();
+    // 2. End-to-end `makos workload` on CPU (StepTraceWriter JSONL -> workload.toml + fidelity PASS).
+    let trace_path = dir.path.join("step_trace.jsonl");
+    let mut tw = makos_bench::StepTraceWriter::create(&trace_path).unwrap();
     for step in 0..8u64 {
         tw.record_step(step, "forward_step", &[1, 1], &[16, 16], 500)
             .unwrap();
@@ -928,7 +928,7 @@ fn workload_recipe_kernel_index_and_new_cli_subcommands_work_on_cpu() {
     assert_eq!(wl_rep.verdict, Verdict::Pass);
     assert!(wl_out.exists());
 
-    // 3. End-to-end `makos recipe` on CPU (`set_pdl` + swap_graph check + JSON out).
+    // 3. End-to-end `makos verify --recipe --emit-graph` on CPU (`set_pdl` + swap_graph check + JSON out).
     let recipe_path = dir.write(
         "opt.toml",
         r#"
@@ -941,14 +941,17 @@ enable = true
 "#,
     );
     let out_graph = dir.path.join("compiled.json");
-    let rec_rep = exec_recipe(
+    let rec_rep = exec_verify(
         &pkg,
         "reference",
-        &RecipeArgs {
-            profile: None,
-            graph: None,
-            recipe: recipe_path.clone(),
-            out: Some(out_graph.clone()),
+        &[],
+        &VerifyArgs {
+            target: GraphTargetArgs {
+                recipe: Some(recipe_path.clone()),
+                ..GraphTargetArgs::default()
+            },
+            emit_graph: Some(out_graph.clone()),
+            ..VerifyArgs::default()
         },
         Instant::now(),
     )
@@ -993,14 +996,13 @@ bench_report_sha256 = "{rep}"
         "reference",
         &[],
         &VerifyArgs {
-            profile: None,
-            graph: None,
-            candidate: None,
-            recipe: Some(recipe_path),
+            target: GraphTargetArgs {
+                recipe: Some(recipe_path),
+                ..GraphTargetArgs::default()
+            },
             kernel_index: Some(ki_path),
             blobs_dir: Some(blob_dir),
-            check_artifacts: false,
-            check_baselines: false,
+            ..VerifyArgs::default()
         },
         Instant::now(),
     )
@@ -1014,7 +1016,7 @@ bench_report_sha256 = "{rep}"
     );
 
     // 5. `--profile` (sm_120) + `--recipe` replacing the sole module with sm_100a must FAIL
-    //    target_sm verification in both `makos recipe` and `makos verify`.
+    //    target_sm verification in `makos verify`.
     let ref_prof_path = dir.write(
         "profiles/reference.toml",
         r#"
@@ -1041,33 +1043,17 @@ op = "step_op"
 patch_path = "bad_sm_cand.json"
 "#,
     );
-    let bad_rec_rep = exec_recipe(
-        &pkg,
-        "reference",
-        &RecipeArgs {
-            profile: Some(ref_prof_path.clone()),
-            graph: None,
-            recipe: bad_sm_recipe.clone(),
-            out: None,
-        },
-        Instant::now(),
-    )
-    .unwrap();
-    assert_eq!(bad_rec_rep.verdict, Verdict::Fail);
-
     let bad_ver_rep = exec_verify(
         &pkg,
         "reference",
         &[],
         &VerifyArgs {
-            profile: Some(ref_prof_path),
-            graph: None,
-            candidate: None,
-            recipe: Some(bad_sm_recipe),
-            kernel_index: None,
-            blobs_dir: None,
-            check_artifacts: false,
-            check_baselines: false,
+            target: GraphTargetArgs {
+                profile: Some(ref_prof_path),
+                recipe: Some(bad_sm_recipe),
+                ..GraphTargetArgs::default()
+            },
+            ..VerifyArgs::default()
         },
         Instant::now(),
     )

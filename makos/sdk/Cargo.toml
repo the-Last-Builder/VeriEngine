@@ -6,7 +6,7 @@ description = "Curated public SDK facade for standalone makos model packages."
 
 [features]
 default = ["cli"]
-cli = ["dep:makos-cli", "dep:makos-runtime", "dep:makos-verify"]
+cli = ["dep:makos-cli", "dep:makos-runtime", "dep:makos-bench", "dep:makos-sim"]
 serve = ["cli", "dep:makos-serve"]
 
 [dependencies]
@@ -15,7 +15,8 @@ makos-opt.workspace = true
 makos-pool.workspace = true
 makos-step.workspace = true
 makos-weights.workspace = true
+makos-bench = { workspace = true, optional = true }
 makos-cli = { workspace = true, optional = true }
 makos-runtime = { workspace = true, optional = true }
-makos-verify = { workspace = true, optional = true }
+makos-sim = { workspace = true, optional = true }
 makos-serve = { workspace = true, optional = true }

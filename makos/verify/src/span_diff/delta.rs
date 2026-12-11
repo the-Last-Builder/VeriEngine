@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::error::VerifyError;
 use crate::runner::ResourceId;
+use makos_step::Diagnostic;
 
 /// Alignment granularity (bytes) of compact write-set delta snapshots.
 pub const WRITE_SET_LINE_BYTES: usize = 64;
@@ -32,9 +32,9 @@ impl DeltaSnapshot64 {
         res: ResourceId,
         before: &[u8],
         after: &[u8],
-    ) -> Result<(), VerifyError> {
+    ) -> Result<(), Diagnostic> {
         if before.len() != after.len() {
-            return Err(VerifyError::verify(
+            return Err(Diagnostic::verify(
                 format!("delta64.{}", res.label()),
                 format!("{} bytes matching pre-span size", before.len()),
                 format!("{} bytes", after.len()),
@@ -65,13 +65,13 @@ impl DeltaSnapshot64 {
     }
 
     /// Applies all stored 64-byte deltas for `res` onto host buffer `dst`.
-    pub fn apply_to_host(&self, res: &ResourceId, dst: &mut [u8]) -> Result<(), VerifyError> {
+    pub fn apply_to_host(&self, res: &ResourceId, dst: &mut [u8]) -> Result<(), Diagnostic> {
         let Some(chunks) = self.resources.get(res) else {
             return Ok(());
         };
         for chunk in chunks {
             let start = usize::try_from(chunk.line_offset).map_err(|_| {
-                VerifyError::verify(
+                Diagnostic::verify(
                     format!("delta64.{}", res.label()),
                     "offset fitting in usize",
                     chunk.line_offset.to_string(),
@@ -80,7 +80,7 @@ impl DeltaSnapshot64 {
             })?;
             let end = start.saturating_add(chunk.len as usize);
             if end > dst.len() {
-                return Err(VerifyError::verify(
+                return Err(Diagnostic::verify(
                     format!("delta64.{}", res.label()),
                     format!("<= {} bytes", dst.len()),
                     format!("{start}..{end}"),

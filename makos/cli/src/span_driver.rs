@@ -11,8 +11,10 @@ use makos_cuda::{
     StatePoolCapacity, StateSpan, VmmStateLayout,
 };
 use makos_pool::PagedPlaneLayout;
-use makos_step::{Access, BufferKind, VerifiedStepGraph, verify_swap_graph_compatible_cpu};
-use makos_verify::{ResourceId, SpanDiffRunner, VerifyError};
+use makos_step::{
+    Access, BufferKind, Diagnostic, VerifiedStepGraph, verify_swap_graph_compatible_cpu,
+};
+use makos_verify::{ResourceId, SpanDiffRunner};
 use makos_weights::SafetensorsDir;
 use serde::{Deserialize, Serialize};
 
@@ -59,9 +61,9 @@ impl<'a> GpuSpanDiffRunner<'a> {
         graph_b: VerifiedStepGraph,
         prompt_tokens: &[u32],
         output_prefix: &[u32],
-    ) -> Result<Self, VerifyError> {
+    ) -> Result<Self, Diagnostic> {
         if prompt_tokens.is_empty() {
-            return Err(VerifyError::caller_api(
+            return Err(Diagnostic::caller_api(
                 "GpuSpanDiffRunner::new.prompt_tokens",
                 "at least 1 prompt token",
                 "0 tokens",
@@ -75,7 +77,7 @@ impl<'a> GpuSpanDiffRunner<'a> {
 
         let total_len = prompt_tokens.len().saturating_add(output_prefix.len());
         if total_len > caps.max_context_tokens {
-            return Err(VerifyError::caller_api(
+            return Err(Diagnostic::caller_api(
                 "GpuSpanDiffRunner::new.total_len",
                 format!("<= max_context_tokens ({})", caps.max_context_tokens),
                 total_len.to_string(),
@@ -212,7 +214,7 @@ impl<'a> GpuSpanDiffRunner<'a> {
             ) && !staged.buffers.contains_key(bname)
             {
                 let active_bytes = bdecl.eval_bytes(&var_vals_a).map_err(|err| {
-                    VerifyError::verify(
+                    Diagnostic::verify(
                         format!("buffers.{bname}.shape"),
                         "evaluatable active byte count",
                         err.to_string(),
@@ -220,7 +222,7 @@ impl<'a> GpuSpanDiffRunner<'a> {
                     )
                 })?;
                 let len = usize::try_from(active_bytes).map_err(|_| {
-                    VerifyError::verify(
+                    Diagnostic::verify(
                         format!("buffers.{bname}.shape"),
                         "size fitting in usize",
                         active_bytes.to_string(),
@@ -267,13 +269,13 @@ impl<'a> GpuSpanDiffRunner<'a> {
         &self.stats
     }
 
-    fn active_buffer_len(&self, name: &str) -> Result<usize, VerifyError> {
+    fn active_buffer_len(&self, name: &str) -> Result<usize, Diagnostic> {
         let graph = self.engine.active_graph();
         let decl = graph
             .buf_id(name)
             .and_then(|id| graph.buf(id))
             .ok_or_else(|| {
-                VerifyError::verify(
+                Diagnostic::verify(
                     format!("buffers.{name}"),
                     "declared buffer in active StepGraph",
                     name,
@@ -286,7 +288,7 @@ impl<'a> GpuSpanDiffRunner<'a> {
             .map(|v| self.staged.vars.get(&v.name).copied().unwrap_or(0))
             .collect();
         let bytes = decl.eval_bytes(&var_vals).map_err(|err| {
-            VerifyError::verify(
+            Diagnostic::verify(
                 format!("buffers.{name}.shape"),
                 "evaluatable active byte count",
                 err.to_string(),
@@ -294,7 +296,7 @@ impl<'a> GpuSpanDiffRunner<'a> {
             )
         })?;
         usize::try_from(bytes).map_err(|_| {
-            VerifyError::verify(
+            Diagnostic::verify(
                 format!("buffers.{name}.shape"),
                 "size fitting in usize",
                 bytes.to_string(),
@@ -313,7 +315,7 @@ impl SpanDiffRunner for GpuSpanDiffRunner<'_> {
         &self.graph_b
     }
 
-    fn reset_to_step_start(&mut self) -> Result<(), VerifyError> {
+    fn reset_to_step_start(&mut self) -> Result<(), Diagnostic> {
         EngineDebug::new(&self.engine).zero_workspaces()?;
         for (buf_name, payload) in &self.staged.buffers {
             self.engine.stage_input(buf_name, payload)?;
@@ -339,12 +341,12 @@ impl SpanDiffRunner for GpuSpanDiffRunner<'_> {
         &mut self,
         program: &str,
         call_range: Range<usize>,
-    ) -> Result<(), VerifyError> {
+    ) -> Result<(), Diagnostic> {
         let handle = self.engine.program_handle(program)?;
         EngineDebug::run_call_range_eager(&mut self.engine, handle, &self.staged.vars, call_range)
     }
 
-    fn read_resource(&self, res: &ResourceId) -> Result<Vec<u8>, VerifyError> {
+    fn read_resource(&self, res: &ResourceId) -> Result<Vec<u8>, Diagnostic> {
         match res {
             ResourceId::Buffer(name) => {
                 let len = self.active_buffer_len(name)?;
@@ -363,11 +365,11 @@ impl SpanDiffRunner for GpuSpanDiffRunner<'_> {
         res: &ResourceId,
         byte_offset: u64,
         bytes: &[u8],
-    ) -> Result<(), VerifyError> {
+    ) -> Result<(), Diagnostic> {
         match res {
             ResourceId::Buffer(name) => {
                 let off = usize::try_from(byte_offset).map_err(|_| {
-                    VerifyError::caller_api(
+                    Diagnostic::caller_api(
                         format!("buffers.{name}"),
                         "offset fitting in usize",
                         byte_offset.to_string(),
@@ -387,7 +389,7 @@ impl SpanDiffRunner for GpuSpanDiffRunner<'_> {
         }
     }
 
-    fn switch_to_candidate(&mut self) -> Result<(), VerifyError> {
+    fn switch_to_candidate(&mut self) -> Result<(), Diagnostic> {
         let disk_before = self.store.bytes_read_from_disk();
         let weight_ptrs_before = self.engine.weight_device_ptrs();
         let state_ptrs_before = self.engine.state_pools().state_device_ptrs();
@@ -402,7 +404,7 @@ impl SpanDiffRunner for GpuSpanDiffRunner<'_> {
             self.engine.state_pools().state_device_ptrs() == state_ptrs_before;
 
         if self.stats.disk_bytes_read_during_swap != 0 || !self.stats.weight_ptrs_preserved {
-            return Err(VerifyError::cuda_driver(
+            return Err(Diagnostic::cuda_driver(
                 "Engine::swap_graph",
                 "0 disk bytes read and identical resident weight pointers",
                 format!(
@@ -420,7 +422,7 @@ fn run_warmup_step(
     bundle: &ModelRuntimeBundle,
     engine: &mut Engine,
     batch: &StepBatch,
-) -> Result<(), VerifyError> {
+) -> Result<(), Diagnostic> {
     let mut staged = StepInputs::default();
     let dispatch = bundle.package.plan_step(batch, &mut staged);
     validate_dispatch_graph_name(&bundle.default_graph_name, &dispatch)?;
@@ -435,9 +437,9 @@ fn run_warmup_step(
 fn resolve_paged_plane_bytes(
     state_name: &str,
     planes: &BTreeMap<String, PagedPlaneLayout>,
-) -> Result<usize, VerifyError> {
+) -> Result<usize, Diagnostic> {
     let plane = planes.get(state_name).ok_or_else(|| {
-        VerifyError::caller_api(
+        Diagnostic::caller_api(
             format!("states.{state_name}"),
             "declared paged plane in merged VMM pool",
             "missing",
@@ -445,7 +447,7 @@ fn resolve_paged_plane_bytes(
         )
     })?;
     usize::try_from(plane.logical_bytes).map_err(|_| {
-        VerifyError::caller_api(
+        Diagnostic::caller_api(
             format!("states.{state_name}"),
             "plane logical_bytes fitting in usize",
             plane.logical_bytes.to_string(),
@@ -457,9 +459,9 @@ fn resolve_paged_plane_bytes(
 fn resolve_per_seq_plane_bytes(
     state_name: &str,
     planes: &BTreeMap<String, makos_pool::PerSeqPlaneLayout>,
-) -> Result<usize, VerifyError> {
+) -> Result<usize, Diagnostic> {
     let plane = planes.get(state_name).ok_or_else(|| {
-        VerifyError::caller_api(
+        Diagnostic::caller_api(
             format!("states.{state_name}"),
             "declared per-seq plane layout",
             "missing",
@@ -467,7 +469,7 @@ fn resolve_per_seq_plane_bytes(
         )
     })?;
     usize::try_from(plane.logical_bytes).map_err(|_| {
-        VerifyError::caller_api(
+        Diagnostic::caller_api(
             format!("states.{state_name}"),
             "plane logical_bytes fitting in usize",
             plane.logical_bytes.to_string(),
@@ -481,9 +483,9 @@ fn read_active_state_bytes(
     state_name: &str,
     active_pages: &BTreeMap<String, Vec<u32>>,
     active_slots: &BTreeMap<String, Vec<u32>>,
-) -> Result<Vec<u8>, VerifyError> {
+) -> Result<Vec<u8>, Diagnostic> {
     let pool = engine.state_pools().state(state_name).ok_or_else(|| {
-        VerifyError::caller_api(
+        Diagnostic::caller_api(
             format!("states.{state_name}"),
             "resident VMM state pool",
             "missing",
@@ -534,12 +536,12 @@ fn write_active_state_slice(
     active_slots: &BTreeMap<String, Vec<u32>>,
     byte_offset: u64,
     bytes: &[u8],
-) -> Result<(), VerifyError> {
+) -> Result<(), Diagnostic> {
     if bytes.is_empty() {
         return Ok(());
     }
     let pool = engine.state_pools().state(state_name).ok_or_else(|| {
-        VerifyError::caller_api(
+        Diagnostic::caller_api(
             format!("states.{state_name}"),
             "resident VMM state pool",
             "missing",
@@ -548,7 +550,7 @@ fn write_active_state_slice(
     })?;
     let pool_dbg = StatePoolDebug::new(pool);
     let mut off = usize::try_from(byte_offset).map_err(|_| {
-        VerifyError::caller_api(
+        Diagnostic::caller_api(
             format!("states.{state_name}"),
             "offset fitting in usize",
             byte_offset.to_string(),
@@ -568,7 +570,7 @@ fn write_active_state_slice(
                 let page_ord = off / pbytes;
                 let in_page = off % pbytes;
                 let &pid = pages.get(page_ord).ok_or_else(|| {
-                    VerifyError::caller_api(
+                    Diagnostic::caller_api(
                         format!("states.{state_name}"),
                         format!("page ordinal < {}", pages.len()),
                         page_ord.to_string(),
@@ -599,7 +601,7 @@ fn write_active_state_slice(
                 let slot_ord = off / sbytes;
                 let in_slot = off % sbytes;
                 let &sid = slots.get(slot_ord).ok_or_else(|| {
-                    VerifyError::caller_api(
+                    Diagnostic::caller_api(
                         format!("states.{state_name}"),
                         format!("slot ordinal < {}", slots.len()),
                         slot_ord.to_string(),

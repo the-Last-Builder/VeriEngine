@@ -15,9 +15,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use makos_step::{Diagnostic, VerifyErrors, parse_target_sm};
-
-use crate::corpus::sha256_hex_bytes;
+use makos_step::{Diagnostic, VerifyErrors, parse_target_sm, sha256_hex};
 
 /// `[family]` provenance header inside `kernel_index/<family>.toml`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,7 +199,7 @@ pub fn validate_kernel_index(
             let blob_path = root.join(&v.sha256);
             match fs::read(&blob_path) {
                 Ok(bytes) => {
-                    let actual = sha256_hex_bytes(&bytes);
+                    let actual = sha256_hex(&bytes);
                     if actual != v.sha256 {
                         errors.push(Diagnostic::kernel_artifact(
                             format!("{v_subj}.blob"),
@@ -320,8 +318,8 @@ mod tests {
     fn valid_kernel_index_validates_roundtrips_and_verifies_blob() {
         let dir = crate::test_util::TestTempDir::new("kidx");
         let blob_bytes = b"synthetic-cubin-payload";
-        let blob_sha = sha256_hex_bytes(blob_bytes);
-        let blob_path = dir.join(&blob_sha);
+        let blob_sha = sha256_hex(blob_bytes);
+        let blob_path = dir.path.join(&blob_sha);
         fs::write(&blob_path, blob_bytes).unwrap();
 
         let toml_text = format!(

@@ -1,15 +1,13 @@
-//! Frontend-free CLI subcommands (`verify`, `run`, `record`, `test`, `diff`) implementing the
-//! unified machine-friendly output contract (`stderr` progress, `stdout` facts + final
-//! `PASS` / `FAIL` / `INCONCLUSIVE` verdict token and `--json` / `--report-out` support).
+//! Frontend-free CLI subcommands (`verify`, `logits`, `diff`, `sandbox`, `workload`, `bench`,
+//! `run`) implementing the unified machine-friendly output contract (`stderr` progress, `stdout`
+//! facts + final `PASS` / `FAIL` / `INCONCLUSIVE` verdict token and `--json` / `--report-out`).
 
 mod bench;
 mod diff;
-mod recipe;
-mod record;
+mod logits;
 mod resolve;
 mod run;
 mod sandbox;
-mod test;
 #[cfg(test)]
 mod tests;
 mod verify;
@@ -22,485 +20,481 @@ use std::time::Instant;
 use clap::{Args, Parser, Subcommand};
 use makos_contract::ModelPackage;
 use makos_runtime::ModelRuntimeBundle;
-use makos_verify::{CommandReport, FactLine, Verdict, VerifyError};
+use makos_step::Diagnostic;
+use makos_verify::{CommandReport, FactLine, Verdict};
 
 use crate::ModelTokenizer;
 
 use bench::exec_bench;
 use diff::exec_diff;
-use recipe::exec_recipe;
-use record::exec_record;
+use logits::{exec_logits_check, exec_logits_record};
 use run::exec_run;
 use sandbox::{exec_sandbox, exec_sandbox_worker};
-use test::exec_test;
 use verify::exec_verify;
 use workload::exec_workload;
 
 pub use bench::GpuBenchSide;
 
+/// Opaque parsed CLI invocation returned by [`try_parse_cli_env`] and [`try_parse_cli_from`].
+///
+/// Keeping internal clap flag definitions private lets `makos-cli` evolve CLI options without
+/// breaking the public `makos` SDK surface.
+#[derive(Clone, Debug)]
+pub struct ParsedCli(pub(crate) CliArgs);
+
+impl ParsedCli {
+    /// Returns `true` for subcommands that execute without loading model safetensors weights
+    /// (`verify`, `workload`, `sandbox`, `sandbox-worker`).
+    #[must_use]
+    pub const fn is_weightless(&self) -> bool {
+        is_weightless_command(&self.0.command)
+    }
+}
+
+/// Shared graph-selection options flattened across subcommands (`verify`, `logits check`, `run`).
+#[derive(Clone, Debug, Default, Args)]
+pub(crate) struct GraphTargetArgs {
+    /// Optional static profile TOML manifest selecting the active graph (mutually exclusive with `--graph`).
+    #[arg(long)]
+    pub(crate) profile: Option<PathBuf>,
+
+    /// Optional serialized `StepGraph` JSON overriding the default reference graph.
+    #[arg(long)]
+    pub(crate) graph: Option<PathBuf>,
+
+    /// Optional serialized `OpCandidate` JSON spliced onto the resolved base graph.
+    #[arg(long)]
+    pub(crate) candidate: Option<PathBuf>,
+
+    /// Optional declarative `OptRecipe` TOML/JSON compiled onto the resolved graph.
+    #[arg(long)]
+    pub(crate) recipe: Option<PathBuf>,
+}
+
 /// Top-level CLI arguments accepted by standalone `makos` model package binaries.
 #[derive(Clone, Debug, Parser)]
 #[command(
     name = "makos",
-    about = "Model-agnostic makos inference & verification CLI"
+    about = "Model-agnostic makos inference, verification, and benchmarking CLI"
 )]
-pub struct CliArgs {
+pub(crate) struct CliArgs {
     /// Emit structured JSON report to stdout instead of line-oriented fact text.
     #[arg(long, global = true)]
-    pub json: bool,
+    pub(crate) json: bool,
 
     /// Archive full JSON report to this path (independent of stdout formatting).
     #[arg(long, global = true)]
-    pub report_out: Option<PathBuf>,
+    pub(crate) report_out: Option<PathBuf>,
 
     /// Disable CUDA Graph capture and execute every step eagerly.
     #[arg(long, global = true)]
-    pub eager: bool,
+    pub(crate) eager: bool,
 
     #[command(subcommand)]
-    pub command: CliCommand,
+    pub(crate) command: CliCommand,
 }
 
 /// Supported CLI subcommands.
 #[derive(Clone, Debug, Subcommand)]
-pub enum CliCommand {
-    /// Verify a static profile/graph, driver role projection, state specs, kernel_index, and assets on CPU.
+pub(crate) enum CliCommand {
+    /// Verify a static profile/graph, OpCandidate, OptRecipe, kernel_index, and assets on CPU.
     Verify(VerifyArgs),
-    /// Run single-turn or multi-turn generation, optional tensor dumps, or VeriCache DRAM/NVMe turns.
-    Run(RunArgs),
-    /// Record a frozen `e2e-logits` Parquet baseline with self-calibrated batch-size noise.
-    Record(RecordArgs),
-    /// Verify a candidate profile/graph against a frozen `e2e-logits` Parquet baseline.
-    Test(TestArgs),
+    /// Record or evaluate frozen `.logits` baselines (including strict batch-invariance checks).
+    Logits(LogitsArgs),
     /// Localize the first diverging call between two StepGraphs via 64B write-set Span replay.
     Diff(DiffArgs),
-    /// Synthesize `workload.toml` from a recorded step_trace Parquet with fidelity self-check.
-    Workload(WorkloadArgs),
-    /// Compile and verify a declarative step-graph optimization `StepRecipe` on CPU.
-    Recipe(RecipeArgs),
-    /// Screen an untrusted kernel `Candidate` inside an isolated disposable GPU subprocess.
+    /// Screen an untrusted kernel `OpCandidate` inside an isolated disposable GPU subprocess.
     Sandbox(SandboxArgs),
-    /// In-situ GPU benchmark: sandbox screen, independent prefixes, 8x L2 flush, CUPTI, `when` DP, `confirm`, and `guard`.
+    /// Synthesize `workload.toml` from a recorded `step_trace.jsonl` with fidelity self-check.
+    Workload(WorkloadArgs),
+    /// In-situ GPU benchmark: sandbox screen, 8x L2 flush, CUPTI, `when` DP, `confirm`, and `guard`.
     Bench(BenchArgs),
+    /// Run single-turn or multi-turn generation, optional tensor dumps, or VeriCache sessions.
+    Run(RunArgs),
     /// Internal disposable subprocess worker invoked by `makos sandbox` and `makos bench`.
     #[command(hide = true)]
     SandboxWorker(SandboxWorkerArgs),
 }
 
 /// Arguments for `makos verify`.
-#[derive(Clone, Debug, Args)]
-pub struct VerifyArgs {
-    /// Optional static profile TOML manifest to resolve and verify.
-    #[arg(long)]
-    pub profile: Option<PathBuf>,
-
-    /// Optional serialized `StepGraph` JSON overriding the default reference graph.
-    #[arg(long)]
-    pub graph: Option<PathBuf>,
-
-    /// Optional serialized `Candidate` JSON spliced onto the resolved base graph.
-    #[arg(long)]
-    pub candidate: Option<PathBuf>,
-
-    /// Optional declarative `StepRecipe` TOML/JSON compiled and swap_graph-checked onto the base graph.
-    #[arg(long)]
-    pub recipe: Option<PathBuf>,
+#[derive(Clone, Debug, Default, Args)]
+pub(crate) struct VerifyArgs {
+    #[command(flatten)]
+    pub(crate) target: GraphTargetArgs,
 
     /// Optional `kernel_index/<family>.toml` manifest to validate exhaustively on CPU.
     #[arg(long)]
-    pub kernel_index: Option<PathBuf>,
+    pub(crate) kernel_index: Option<PathBuf>,
 
     /// Optional content-addressed `blobs/` root verified alongside `--kernel-index`.
     #[arg(long)]
-    pub blobs_dir: Option<PathBuf>,
+    pub(crate) blobs_dir: Option<PathBuf>,
 
     /// Verify on-disk kernel artifact existence and SHA-256 digests (pure CPU, no CUDA).
     #[arg(long)]
-    pub check_artifacts: bool,
+    pub(crate) check_artifacts: bool,
 
-    /// Verify on-disk frozen baseline Parquet existence and SHA-256 digests (requires `--profile`).
+    /// Verify on-disk frozen `.logits` baseline existence and SHA-256 digests (requires `--profile`).
     #[arg(long)]
-    pub check_baselines: bool,
+    pub(crate) check_baselines: bool,
+
+    /// Optional path to write the verified (and optionally candidate/recipe-compiled) `StepGraph` JSON.
+    #[arg(long)]
+    pub(crate) emit_graph: Option<PathBuf>,
 }
 
-/// Arguments for `makos run`.
+/// Arguments for `makos logits`.
 #[derive(Clone, Debug, Args)]
-pub struct RunArgs {
-    /// Plain text prompt (encoded via the model package tokenizer).
-    #[arg(long)]
-    pub prompt: Option<String>,
-
-    /// Explicit comma-separated prompt token list (e.g. `1,2,3,4`).
-    #[arg(long)]
-    pub prompt_tokens: Option<String>,
-
-    /// Path to JSON file containing an array of multi-turn prompts (`Vec<Vec<u32>>`).
-    #[arg(long)]
-    pub turns_json: Option<PathBuf>,
-
-    /// Maximum tokens generated per turn.
-    #[arg(long, default_value_t = 32)]
-    pub max_tokens: usize,
-
-    /// Sampling temperature (`0.0` = deterministic greedy).
-    #[arg(long, default_value_t = 0.0)]
-    pub temperature: f32,
-
-    /// Deterministic sampling seed (used when `temperature > 0.0`).
-    #[arg(long, default_value_t = 42)]
-    pub seed: u64,
-
-    /// Optional static profile TOML manifest selecting the active graph (mutually exclusive with `--graph`).
-    #[arg(long)]
-    pub profile: Option<PathBuf>,
-
-    /// Optional serialized `StepGraph` JSON overriding the default reference graph.
-    #[arg(long)]
-    pub graph: Option<PathBuf>,
-
-    /// Optional serialized `Candidate` JSON spliced onto the resolved base graph.
-    #[arg(long)]
-    pub candidate: Option<PathBuf>,
-
-    /// Export the active verified `StepGraph` JSON to this path before running (or exit if no prompt).
-    #[arg(long)]
-    pub export_graph: Option<PathBuf>,
-
-    /// Dump step-0 raw `f32` logits binary to this path (for external alignment checks).
-    #[arg(long)]
-    pub dump_logits: Option<PathBuf>,
-
-    /// Dump requested call output/workspace tensors (`f32` `.bin` + `manifest.json`) to this directory.
-    #[arg(long)]
-    pub dump_call_tensors: Option<PathBuf>,
-
-    /// Comma-separated call indices to dump when `--dump-call-tensors` is set.
-    #[arg(long)]
-    pub dump_calls: Option<String>,
-
-    /// Enable `VeriCache` Host DRAM session with this many frames.
-    #[arg(long)]
-    pub vericache_dram_frames: Option<u32>,
-
-    /// Optional Host DRAM frame override for `PER_SEQ_ARENA` (defaults to `--vericache-dram-frames`).
-    #[arg(long)]
-    pub vericache_per_seq_dram_frames: Option<u32>,
-
-    /// Optional local NVMe directory for `VeriCache` cascade spill tier.
-    #[arg(long)]
-    pub vericache_nvme_dir: Option<PathBuf>,
-
-    /// Number of NVMe frames when `--vericache-nvme-dir` is set.
-    #[arg(long, default_value_t = 64)]
-    pub vericache_nvme_frames: u32,
-
-    /// Optional NVMe frame override for `PER_SEQ_ARENA` (defaults to `--vericache-nvme-frames`).
-    #[arg(long)]
-    pub vericache_per_seq_nvme_frames: Option<u32>,
-
-    /// Tenant identifier for `VeriCache` object key isolation.
-    #[arg(long, default_value = "cli-default")]
-    pub vericache_tenant: String,
-
-    /// Wipe GPU VMM pages and drop leases between turns to force `VeriCache` hydration.
-    #[arg(long)]
-    pub evict_gpu_between_turns: bool,
+pub(crate) struct LogitsArgs {
+    #[command(subcommand)]
+    pub(crate) action: LogitsCommand,
 }
 
-/// Arguments for `makos record`.
+/// Subcommands under `makos logits`.
+#[derive(Clone, Debug, Subcommand)]
+pub(crate) enum LogitsCommand {
+    /// Record a frozen `.logits` baseline with self-calibrated batch-size noise.
+    Record(LogitsRecordArgs),
+    /// Evaluate a candidate profile/graph against a frozen `.logits` baseline.
+    Check(LogitsCheckArgs),
+}
+
+/// Arguments for `makos logits record`.
 #[derive(Clone, Debug, Args)]
-pub struct RecordArgs {
+pub(crate) struct LogitsRecordArgs {
     /// Built-in pinned corpus tier (`smoke` = 16, `standard` = 96, or `custom`).
     #[arg(long, default_value = "smoke")]
-    pub corpus: String,
+    pub(crate) corpus: String,
 
     /// Optional extra JSONL corpus files appended to the base corpus.
     #[arg(long)]
-    pub extra_corpus: Vec<PathBuf>,
+    pub(crate) extra_corpus: Vec<PathBuf>,
 
-    /// Destination path for the frozen Apache Parquet baseline file.
+    /// Destination path for the frozen `.logits` baseline file.
     #[arg(long)]
-    pub out: Option<PathBuf>,
+    pub(crate) out: Option<PathBuf>,
 
     /// Number of top logprobs recorded per generation step.
     #[arg(long, default_value_t = 20)]
-    pub top_k: usize,
+    pub(crate) top_k: usize,
 
     /// Primary batch size during trajectory recording.
     #[arg(long, default_value_t = 4)]
-    pub batch_size: usize,
+    pub(crate) batch_size: usize,
 
     /// Alternate batch size for self-calibrated rounding-noise replay.
     #[arg(long, default_value_t = 1)]
-    pub noise_batch_size: usize,
+    pub(crate) noise_batch_size: usize,
 
     /// Sampling temperature (`0.0` = deterministic greedy).
     #[arg(long, default_value_t = 0.0)]
-    pub temperature: f32,
+    pub(crate) temperature: f32,
 
     /// Deterministic PRNG seed for non-zero temperature sampling.
     #[arg(long, default_value_t = 42)]
-    pub seed: u64,
+    pub(crate) seed: u64,
 
     /// Optional cap overriding each corpus entry's `max_output_tokens`.
     #[arg(long)]
-    pub max_tokens: Option<usize>,
+    pub(crate) max_tokens: Option<usize>,
 
     /// Optional `reference` profile TOML manifest (mutually exclusive with `--graph`).
     #[arg(long)]
-    pub profile: Option<PathBuf>,
+    pub(crate) profile: Option<PathBuf>,
 
     /// Optional serialized `StepGraph` JSON overriding the default reference graph.
     #[arg(long)]
-    pub graph: Option<PathBuf>,
+    pub(crate) graph: Option<PathBuf>,
 }
 
-/// Arguments for `makos test`.
+/// Arguments for `makos logits check`.
 #[derive(Clone, Debug, Args)]
-pub struct TestArgs {
-    /// Optional static profile TOML manifest supplying graph, frozen baseline, and gates.
-    #[arg(long)]
-    pub profile: Option<PathBuf>,
+pub(crate) struct LogitsCheckArgs {
+    #[command(flatten)]
+    pub(crate) target: GraphTargetArgs,
 
     /// Frozen baseline tier (`smoke` | `standard` | `custom`) selected from `--profile` (default `smoke`).
     #[arg(long)]
-    pub tier: Option<String>,
+    pub(crate) tier: Option<String>,
 
-    /// Path to frozen reference `e2e-logits` Parquet baseline (mutually exclusive with `--tier`).
+    /// Path to frozen reference `.logits` baseline (mutually exclusive with `--tier`).
     #[arg(long)]
-    pub baseline: Option<PathBuf>,
+    pub(crate) baseline: Option<PathBuf>,
 
-    /// Optional pinned lowercase 64-hex SHA-256 of the baseline Parquet file.
+    /// Optional pinned lowercase 64-hex SHA-256 of the baseline `.logits` file.
     #[arg(long)]
-    pub baseline_sha256: Option<String>,
-
-    /// Optional serialized `StepGraph` JSON to evaluate instead of the default graph.
-    #[arg(long)]
-    pub graph: Option<PathBuf>,
-
-    /// Optional serialized `Candidate` JSON spliced onto the resolved base graph.
-    #[arg(long)]
-    pub candidate: Option<PathBuf>,
+    pub(crate) baseline_sha256: Option<String>,
 
     /// Batch size for candidate teacher-forcing replay.
     #[arg(long, default_value_t = 4)]
-    pub batch_size: usize,
+    pub(crate) batch_size: usize,
 
     /// Optional explicit KL budget (nats) for cross-precision trade-off gates.
     #[arg(long)]
-    pub kl: Option<f64>,
+    pub(crate) kl: Option<f64>,
 
     /// Enforce strict bit-identical `batch_invariant` gate (`bs=1` vs mixed vs reversed batch).
     #[arg(long)]
-    pub batch_invariant: bool,
+    pub(crate) batch_invariant: bool,
 }
 
 /// Arguments for `makos diff`.
 #[derive(Clone, Debug, Args)]
-pub struct DiffArgs {
+pub(crate) struct DiffArgs {
     /// Optional static profile TOML manifest defining graph A (mutually exclusive with `--graph-a`).
     #[arg(long)]
-    pub profile_a: Option<PathBuf>,
+    pub(crate) profile_a: Option<PathBuf>,
 
     /// Optional serialized reference `StepGraph` A JSON (defaults to model package reference graph).
     #[arg(long)]
-    pub graph_a: Option<PathBuf>,
+    pub(crate) graph_a: Option<PathBuf>,
 
     /// Optional static profile TOML manifest defining graph B (mutually exclusive with `--graph-b` / `--candidate`).
     #[arg(long)]
-    pub profile_b: Option<PathBuf>,
+    pub(crate) profile_b: Option<PathBuf>,
 
     /// Optional serialized candidate `StepGraph` B JSON.
     #[arg(long)]
-    pub graph_b: Option<PathBuf>,
+    pub(crate) graph_b: Option<PathBuf>,
 
-    /// Optional serialized `Candidate` JSON spliced onto graph A to form graph B.
+    /// Optional serialized `OpCandidate` JSON spliced onto graph A to form graph B.
     #[arg(long)]
-    pub candidate: Option<PathBuf>,
+    pub(crate) candidate: Option<PathBuf>,
 
     /// Frozen baseline tier (`smoke` | `standard` | `custom`) selected from `--profile-a` / `--profile-b`.
     #[arg(long)]
-    pub tier: Option<String>,
+    pub(crate) tier: Option<String>,
 
     /// Step program name to diff (defaults to first `ProgramKind::Step` in graph A).
     #[arg(long)]
-    pub program: Option<String>,
+    pub(crate) program: Option<String>,
 
     /// Explicit comma-separated prompt tokens for the target step.
     #[arg(long)]
-    pub prompt_tokens: Option<String>,
+    pub(crate) prompt_tokens: Option<String>,
 
-    /// Optional frozen baseline Parquet to pick a failing conversation from.
+    /// Optional frozen `.logits` baseline to pick a failing conversation from.
     #[arg(long)]
-    pub baseline: Option<PathBuf>,
+    pub(crate) baseline: Option<PathBuf>,
 
     /// Conversation `source` id inside `--baseline` (defaults to row 0).
     #[arg(long)]
-    pub source: Option<String>,
+    pub(crate) source: Option<String>,
 
     /// Generation step index inside the baseline row (`0` = prompt step, `k > 0` = step `k`).
     #[arg(long, default_value_t = 0)]
-    pub step_index: usize,
+    pub(crate) step_index: usize,
 
     /// Absolute floating-point tolerance for span comparison.
     #[arg(long, default_value_t = 1e-4)]
-    pub atol: f64,
+    pub(crate) atol: f64,
 
     /// Relative floating-point tolerance for span comparison.
     #[arg(long, default_value_t = 1e-3)]
-    pub rtol: f64,
+    pub(crate) rtol: f64,
 
     /// Optional directory where raw A vs B bytes of the first diverging resource are exported.
     #[arg(long)]
-    pub export_dir: Option<PathBuf>,
+    pub(crate) export_dir: Option<PathBuf>,
 }
 
 /// Arguments for `makos workload`.
 #[derive(Clone, Debug, Args)]
-pub struct WorkloadArgs {
-    /// Path to recorded `step_trace.parquet`.
+pub(crate) struct WorkloadArgs {
+    /// Path to recorded `step_trace.jsonl`.
     #[arg(long)]
-    pub trace: PathBuf,
+    pub(crate) trace: PathBuf,
 
     /// Output path for synthesized `workload.toml`.
     #[arg(long)]
-    pub out: PathBuf,
+    pub(crate) out: PathBuf,
 
     /// Maximum tolerated relative total-time fidelity error (default `0.05` = 5%).
     #[arg(long, default_value_t = 0.05)]
-    pub max_fidelity_error: f64,
+    pub(crate) max_fidelity_error: f64,
 
     /// Allow exiting `PASS` even when observed trace fidelity exceeds `--max-fidelity-error`.
     #[arg(long)]
-    pub allow_low_fidelity: bool,
-}
-
-/// Arguments for `makos recipe`.
-#[derive(Clone, Debug, Args)]
-pub struct RecipeArgs {
-    /// Optional static profile TOML manifest selecting the base graph.
-    #[arg(long)]
-    pub profile: Option<PathBuf>,
-
-    /// Optional serialized `StepGraph` JSON selecting the base graph.
-    #[arg(long)]
-    pub graph: Option<PathBuf>,
-
-    /// Path to declarative `StepRecipe` TOML or JSON file.
-    #[arg(long)]
-    pub recipe: PathBuf,
-
-    /// Optional path to write the compiled, verified `StepGraph` JSON.
-    #[arg(long)]
-    pub out: Option<PathBuf>,
+    pub(crate) allow_low_fidelity: bool,
 }
 
 /// Arguments for `makos sandbox`.
 #[derive(Clone, Debug, Args)]
-pub struct SandboxArgs {
+pub(crate) struct SandboxArgs {
     /// Optional static profile TOML manifest selecting the base graph.
     #[arg(long)]
-    pub profile: Option<PathBuf>,
+    pub(crate) profile: Option<PathBuf>,
 
     /// Optional serialized `StepGraph` JSON selecting the base graph.
     #[arg(long)]
-    pub graph: Option<PathBuf>,
+    pub(crate) graph: Option<PathBuf>,
 
-    /// Serialized `Candidate` JSON to screen inside the isolated subprocess.
+    /// Serialized `OpCandidate` JSON to screen inside the isolated subprocess.
     #[arg(long)]
-    pub candidate: PathBuf,
+    pub(crate) candidate: PathBuf,
 
     /// Wall-clock kill timeout in seconds (catches infinite loops / GPU hangs).
     #[arg(long, default_value_t = 30)]
-    pub timeout_secs: u64,
+    pub(crate) timeout_secs: u64,
 
     /// CUDA device ordinal for sandbox execution.
     #[arg(long, default_value_t = 0)]
-    pub device: i32,
+    pub(crate) device: i32,
 
     /// Extra artifact search roots for candidate `.cubin` blobs.
     #[arg(long)]
-    pub artifact_root: Vec<PathBuf>,
+    pub(crate) artifact_root: Vec<PathBuf>,
 }
 
 /// Arguments for `makos bench`.
 #[derive(Clone, Debug, Args)]
-pub struct BenchArgs {
+pub(crate) struct BenchArgs {
     /// Optional static profile TOML manifest selecting the base graph.
     #[arg(long)]
-    pub profile: Option<PathBuf>,
+    pub(crate) profile: Option<PathBuf>,
 
     /// Optional serialized `StepGraph` JSON selecting the base graph.
     #[arg(long)]
-    pub graph: Option<PathBuf>,
+    pub(crate) graph: Option<PathBuf>,
 
     /// Optional `workload.toml` (defaults to synthetic coverage across model bounds).
     #[arg(long)]
-    pub workload: Option<PathBuf>,
+    pub(crate) workload: Option<PathBuf>,
 
-    /// One or more serialized `Candidate` JSON files to screen, solve `when`, confirm, and guard.
+    /// One or more serialized `OpCandidate` JSON files to screen, solve `when`, confirm, and guard.
     #[arg(long)]
-    pub candidate: Vec<PathBuf>,
+    pub(crate) candidate: Vec<PathBuf>,
 
-    /// Optional declarative `StepRecipe` TOML/JSON compiled and evaluated against the base graph.
+    /// Optional declarative `OptRecipe` TOML/JSON compiled and evaluated against the base graph.
     #[arg(long)]
-    pub recipe: Option<PathBuf>,
+    pub(crate) recipe: Option<PathBuf>,
 
     /// Number of timed samples per bucket (default `5`).
     #[arg(long, default_value_t = 5)]
-    pub samples: usize,
+    pub(crate) samples: usize,
 
     /// Number of unmeasured warmup steps per bucket (default `2`).
     #[arg(long, default_value_t = 2)]
-    pub warmup: usize,
+    pub(crate) warmup: usize,
 
     /// Subprocess sandbox kill timeout per candidate in seconds (default `30`).
     #[arg(long, default_value_t = 30)]
-    pub sandbox_timeout_secs: u64,
+    pub(crate) sandbox_timeout_secs: u64,
 
     /// Skip subprocess sandbox pre-screening (only for already-trusted candidates).
     #[arg(long)]
-    pub skip_sandbox: bool,
+    pub(crate) skip_sandbox: bool,
 
     /// Maximum allowed elementwise `max_abs` diff from baseline logits before disqualification.
     #[arg(long, default_value_t = 1e-2)]
-    pub correctness_max_abs: f32,
+    pub(crate) correctness_max_abs: f32,
 
     /// Maximum allowed tail `guard` latency regression ratio (`1.10` = +10%).
     #[arg(long, default_value_t = 1.10)]
-    pub guard_max_regression: f64,
+    pub(crate) guard_max_regression: f64,
 
     /// Optional shape variable name (`tokens` or `seqs`) for `when` interval solving.
     #[arg(long)]
-    pub when_var: Option<String>,
+    pub(crate) when_var: Option<String>,
 
     /// Export GPU-calibrated `BenchLatencyTable` JSON for policy trace replay simulation.
     #[arg(long)]
-    pub export_table: Option<PathBuf>,
+    pub(crate) export_table: Option<PathBuf>,
 
     /// Write the confirmed verified `StepGraph` JSON to this path.
     #[arg(long)]
-    pub out_graph: Option<PathBuf>,
+    pub(crate) out_graph: Option<PathBuf>,
 
-    /// Write the CUPTI bottleneck/bubble/fusion ROI `ProfileAnalysisReport` JSON to this path.
+    /// Write the CUPTI `ProfileSummary` JSON to this path.
     #[arg(long)]
-    pub out_profile_analysis: Option<PathBuf>,
+    pub(crate) out_profile_summary: Option<PathBuf>,
+}
+
+/// Arguments for `makos run`.
+#[derive(Clone, Debug, Args)]
+pub(crate) struct RunArgs {
+    #[command(flatten)]
+    pub(crate) target: GraphTargetArgs,
+
+    /// Plain text prompt (encoded via the model package tokenizer).
+    #[arg(long)]
+    pub(crate) prompt: Option<String>,
+
+    /// Explicit comma-separated prompt token list (e.g. `1,2,3,4`).
+    #[arg(long)]
+    pub(crate) prompt_tokens: Option<String>,
+
+    /// Path to JSON file containing an array of multi-turn prompts (`Vec<Vec<u32>>`).
+    #[arg(long)]
+    pub(crate) turns_json: Option<PathBuf>,
+
+    /// Maximum tokens generated per turn.
+    #[arg(long, default_value_t = 32)]
+    pub(crate) max_tokens: usize,
+
+    /// Sampling temperature (`0.0` = deterministic greedy).
+    #[arg(long, default_value_t = 0.0)]
+    pub(crate) temperature: f32,
+
+    /// Deterministic sampling seed (used when `temperature > 0.0`).
+    #[arg(long, default_value_t = 42)]
+    pub(crate) seed: u64,
+
+    /// Dump step-0 raw `f32` logits binary to this path (for external alignment checks).
+    #[arg(long)]
+    pub(crate) dump_logits: Option<PathBuf>,
+
+    /// Dump requested call output/workspace tensors (`f32` `.bin` + `manifest.json`) to this directory.
+    #[arg(long)]
+    pub(crate) dump_call_tensors: Option<PathBuf>,
+
+    /// Comma-separated call indices to dump when `--dump-call-tensors` is set.
+    #[arg(long)]
+    pub(crate) dump_calls: Option<String>,
+
+    /// Enable `VeriCache` Host DRAM session with this many frames.
+    #[arg(long)]
+    pub(crate) vericache_dram_frames: Option<u32>,
+
+    /// Optional Host DRAM frame override for `PER_SEQ_ARENA` (defaults to `--vericache-dram-frames`).
+    #[arg(long)]
+    pub(crate) vericache_per_seq_dram_frames: Option<u32>,
+
+    /// Optional local NVMe directory for `VeriCache` cascade spill tier.
+    #[arg(long)]
+    pub(crate) vericache_nvme_dir: Option<PathBuf>,
+
+    /// Number of NVMe frames when `--vericache-nvme-dir` is set.
+    #[arg(long, default_value_t = 64)]
+    pub(crate) vericache_nvme_frames: u32,
+
+    /// Optional NVMe frame override for `PER_SEQ_ARENA` (defaults to `--vericache-nvme-frames`).
+    #[arg(long)]
+    pub(crate) vericache_per_seq_nvme_frames: Option<u32>,
+
+    /// Tenant identifier for `VeriCache` object key isolation.
+    #[arg(long, default_value = "cli-default")]
+    pub(crate) vericache_tenant: String,
+
+    /// Wipe GPU VMM pages and drop leases between turns to force `VeriCache` hydration.
+    #[arg(long)]
+    pub(crate) evict_gpu_between_turns: bool,
 }
 
 /// Hidden worker arguments used internally by `makos sandbox-worker`.
 #[derive(Clone, Debug, Args)]
-pub struct SandboxWorkerArgs {
+pub(crate) struct SandboxWorkerArgs {
     #[arg(long)]
-    pub graph: PathBuf,
+    pub(crate) graph: PathBuf,
 
     #[arg(long)]
-    pub candidate: PathBuf,
+    pub(crate) candidate: PathBuf,
 
     #[arg(long, default_value_t = 0)]
-    pub device: i32,
+    pub(crate) device: i32,
 
     #[arg(long)]
-    pub artifact_root: Vec<PathBuf>,
+    pub(crate) artifact_root: Vec<PathBuf>,
 }
 
 /// Parses CLI arguments from an explicit argv iterator without requiring model packages
@@ -508,13 +502,13 @@ pub struct SandboxWorkerArgs {
 ///
 /// On `--help` / `--version`, prints clap's output to stdout and returns `Err(0)`.
 /// On invalid usage or flags, prints clap's diagnostic to stderr and returns `Err(2)`.
-pub fn try_parse_cli_from<I, T>(args: I) -> Result<CliArgs, i32>
+pub fn try_parse_cli_from<I, T>(args: I) -> Result<ParsedCli, i32>
 where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
     match CliArgs::try_parse_from(args) {
-        Ok(parsed) => Ok(parsed),
+        Ok(parsed) => Ok(ParsedCli(parsed)),
         Err(err) => {
             let _ = err.print();
             if err.use_stderr() {
@@ -527,32 +521,29 @@ where
 }
 
 /// Convenience wrapper calling [`try_parse_cli_from`] on `std::env::args_os()`.
-pub fn try_parse_cli_env() -> Result<CliArgs, i32> {
+pub fn try_parse_cli_env() -> Result<ParsedCli, i32> {
     try_parse_cli_from(std::env::args_os())
 }
 
-/// Returns `true` for subcommands that do not require loading model safetensors weights
-/// (`verify`, `workload`, `recipe`, `sandbox`, `sandbox-worker`).
-#[must_use]
-pub const fn is_weightless_command(cmd: &CliCommand) -> bool {
+const fn is_weightless_command(cmd: &CliCommand) -> bool {
     matches!(
         cmd,
         CliCommand::Verify(_)
             | CliCommand::Workload(_)
-            | CliCommand::Recipe(_)
             | CliCommand::Sandbox(_)
             | CliCommand::SandboxWorker(_)
     )
 }
 
-/// Executes any weightless subcommand (`verify`, `workload`, `recipe`, `sandbox`, or hidden
+/// Executes any weightless subcommand (`verify`, `workload`, `sandbox`, or hidden
 /// `sandbox-worker`) without opening or materializing model safetensors weights.
 pub fn run_weightless_with_package(
     package: &dyn ModelPackage,
     default_graph_name: &str,
     artifact_roots: &[PathBuf],
-    args: &CliArgs,
+    cli: &ParsedCli,
 ) -> i32 {
+    let args = &cli.0;
     if let CliCommand::SandboxWorker(ref worker_args) = args.command {
         return exec_sandbox_worker(package, worker_args);
     }
@@ -568,13 +559,12 @@ pub fn run_weightless_with_package(
             start,
         ),
         CliCommand::Workload(wl_args) => exec_workload(wl_args, start),
-        CliCommand::Recipe(rec_args) => exec_recipe(package, default_graph_name, rec_args, start),
         CliCommand::Sandbox(sb_args) => {
             exec_sandbox(package, default_graph_name, artifact_roots, sb_args, start)
         }
-        other => Err(VerifyError::caller_api(
+        other => Err(Diagnostic::caller_api(
             "run_weightless_with_package",
-            "weightless subcommand (verify/workload/recipe/sandbox/sandbox-worker)",
+            "weightless subcommand (verify/workload/sandbox/sandbox-worker)",
             command_name(other),
             "command requires a loaded ModelRuntimeBundle with model weights",
         )),
@@ -586,46 +576,35 @@ pub fn run_weightless_with_package(
     emit_report(args, &report)
 }
 
-/// Executes `CliCommand::Verify` purely on CPU (zero GPU, zero tokenizer, zero safetensors weights),
-/// emits the formatted report to `stdout` (plus optional `--report-out`), and returns exit code
-/// `0` (`PASS`), `1` (`FAIL`), or `2` (`INCONCLUSIVE`).
-pub fn run_verify_with_package(
-    package: &dyn ModelPackage,
-    default_graph_name: &str,
-    artifact_roots: &[PathBuf],
-    args: &CliArgs,
-) -> i32 {
-    run_weightless_with_package(package, default_graph_name, artifact_roots, args)
-}
-
 /// Parses OS command-line arguments and executes the selected subcommand against `bundle`
 /// and `tokenizer`, printing the unified report to `stdout` and returning the contract exit code
 /// (`0`/`1`/`2`).
 pub fn run_cli_with_bundle(bundle: &ModelRuntimeBundle, tokenizer: &dyn ModelTokenizer) -> i32 {
-    let args = match try_parse_cli_env() {
+    let cli = match try_parse_cli_env() {
         Ok(a) => a,
         Err(code) => return code,
     };
-    run_cli_args(bundle, tokenizer, &args)
+    run_cli_args(bundle, tokenizer, &cli)
 }
 
-/// Executes pre-parsed [`CliArgs`] against `bundle` and `tokenizer`, emits the formatted report
+/// Executes pre-parsed [`ParsedCli`] against `bundle` and `tokenizer`, emits the formatted report
 /// to `stdout` (plus optional `--report-out`), and returns exit code `0` (`PASS`), `1` (`FAIL`),
 /// or `2` (`INCONCLUSIVE`).
 pub fn run_cli_args(
     bundle: &ModelRuntimeBundle,
     tokenizer: &dyn ModelTokenizer,
-    args: &CliArgs,
+    cli: &ParsedCli,
 ) -> i32 {
-    if is_weightless_command(&args.command) {
+    if cli.is_weightless() {
         return run_weightless_with_package(
             bundle.package.as_ref(),
             &bundle.default_graph_name,
             &bundle.artifact_roots,
-            args,
+            cli,
         );
     }
 
+    let args = &cli.0;
     let start = Instant::now();
     let cmd_name = command_name(&args.command);
 
@@ -640,19 +619,20 @@ pub fn run_cli_args(
 fn command_name(cmd: &CliCommand) -> &'static str {
     match cmd {
         CliCommand::Verify(_) => "verify",
-        CliCommand::Run(_) => "run",
-        CliCommand::Record(_) => "record",
-        CliCommand::Test(_) => "test",
+        CliCommand::Logits(l) => match l.action {
+            LogitsCommand::Record(_) => "logits record",
+            LogitsCommand::Check(_) => "logits check",
+        },
         CliCommand::Diff(_) => "diff",
         CliCommand::Workload(_) => "workload",
-        CliCommand::Recipe(_) => "recipe",
         CliCommand::Sandbox(_) => "sandbox",
         CliCommand::Bench(_) => "bench",
+        CliCommand::Run(_) => "run",
         CliCommand::SandboxWorker(_) => "sandbox-worker",
     }
 }
 
-fn inconclusive_report(cmd_name: &str, err: VerifyError, elapsed_ms: u64) -> CommandReport {
+fn inconclusive_report(cmd_name: &str, err: Diagnostic, elapsed_ms: u64) -> CommandReport {
     CommandReport {
         command: cmd_name.to_owned(),
         verdict: Verdict::Inconclusive,
@@ -712,7 +692,7 @@ fn execute_command(
     tokenizer: &dyn ModelTokenizer,
     args: &CliArgs,
     start: Instant,
-) -> Result<CommandReport, VerifyError> {
+) -> Result<CommandReport, Diagnostic> {
     match &args.command {
         CliCommand::Verify(verify_args) => exec_verify(
             bundle.package.as_ref(),
@@ -721,18 +701,17 @@ fn execute_command(
             verify_args,
             start,
         ),
-        CliCommand::Run(run_args) => exec_run(bundle, tokenizer, run_args, args.eager, start),
-        CliCommand::Record(rec_args) => exec_record(bundle, tokenizer, rec_args, args.eager, start),
-        CliCommand::Test(test_args) => exec_test(bundle, test_args, args.eager, start),
+        CliCommand::Logits(logits_args) => match &logits_args.action {
+            LogitsCommand::Record(rec_args) => {
+                exec_logits_record(bundle, tokenizer, rec_args, args.eager, start)
+            }
+            LogitsCommand::Check(chk_args) => {
+                exec_logits_check(bundle, chk_args, args.eager, start)
+            }
+        },
         CliCommand::Diff(diff_args) => exec_diff(bundle, diff_args, start),
         CliCommand::Bench(bench_args) => exec_bench(bundle, bench_args, args.eager, start),
         CliCommand::Workload(wl_args) => exec_workload(wl_args, start),
-        CliCommand::Recipe(rec_args) => exec_recipe(
-            bundle.package.as_ref(),
-            &bundle.default_graph_name,
-            rec_args,
-            start,
-        ),
         CliCommand::Sandbox(sb_args) => exec_sandbox(
             bundle.package.as_ref(),
             &bundle.default_graph_name,
@@ -740,7 +719,8 @@ fn execute_command(
             sb_args,
             start,
         ),
-        CliCommand::SandboxWorker(_) => Err(VerifyError::caller_api(
+        CliCommand::Run(run_args) => exec_run(bundle, tokenizer, run_args, args.eager, start),
+        CliCommand::SandboxWorker(_) => Err(Diagnostic::caller_api(
             "sandbox-worker",
             "weightless dispatch",
             "execute_command",

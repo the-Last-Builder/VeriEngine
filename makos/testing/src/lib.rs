@@ -117,38 +117,57 @@ pub mod gpu {
     };
 }
 
-/// Verification corpora, Parquet baseline recording/evaluation, Span diffing, and step-trace I/O.
+/// Correctness verification corpora, `.logits` baseline recording/evaluation, Span diffing, and
+/// isolated op sandboxing.
 pub mod verify {
     #[doc(inline)]
     pub use makos_verify::{
-        AlignedRegion, AnonymizedRequestTraceWriter, BatchInvariantConfig, BatchInvariantReport,
-        BenchConfig, BenchSide, BenchSuiteReport, BucketMeasurement, BucketStats,
-        CandidateBenchOutcome, CandidateStatus, CommandReport, Corpus, CorpusEntry, CorpusTier,
-        DEFAULT_MAX_FIDELITY_REL_ERROR, DeltaChunk64, DeltaSnapshot64, E2eEvalConfig,
-        E2eEvalReport, FactLine, FlipRecord, FlipRegretSummary, FusionRoiCandidate,
-        GeneratedTrajectory, GraphDiffPlan, GuardCheckSummary, GuardMeasurement, IsolatedOpProbe,
-        KernelBubble, KernelIndexFamily, KernelIndexManifest, KernelPickEntry, KernelVariantEntry,
-        LogitsBaseline, LogitsBaselineMeta, LogitsConversationRow, LogitsRunner, OpHotspotSummary,
-        ParallelOpportunity, ProfileAnalysisReport, ProfileKernelEvent, PropertyFailure,
-        PropertySuiteConfig, PropertySuiteReport, RecordConfig, RecordOutcome, RecordSampling,
-        ResourceDiffMetrics, ResourceId, SMOKE_CORPUS_SHA256, STANDARD_CORPUS_SHA256,
-        SandboxOutcome, SandboxReport, ShapeGapWarning, SimBackend, SimReport, SimRunConfig,
-        SolvedWhenInterval, SpanDiffConfig, SpanDiffOutcome, SpanDiffReport, SpanDiffRunner,
-        StepTraceRow, StepTraceWriter, TeacherForceItem, TeacherForceResult, TeacherForceStep,
-        TopKStep, Verdict, VerifyError, WorkloadBucket, WorkloadHeader, WorkloadSpec,
-        WorkloadSynthConfig, analyze_profile, bf16_to_f32, boundary_var_assignments,
+        AlignedRegion, BatchInvariantConfig, BatchInvariantReport, BucketStats, CommandReport,
+        Corpus, CorpusEntry, CorpusTier, DeltaChunk64, DeltaSnapshot64, FactLine, FlipRecord,
+        FlipRegretSummary, GeneratedTrajectory, GraphDiffPlan, IsolatedOpProbe, LogitsBaseline,
+        LogitsBaselineMeta, LogitsConversationRow, LogitsEvalConfig, LogitsEvalReport,
+        LogitsRunner, RecordConfig, RecordOutcome, RecordSampling, ResourceDiffMetrics, ResourceId,
+        SMOKE_CORPUS_SHA256, STANDARD_CORPUS_SHA256, SandboxOutcome, SandboxReport, SpanDiffConfig,
+        SpanDiffOutcome, SpanDiffReport, SpanDiffRunner, TeacherForceItem, TeacherForceResult,
+        TeacherForceStep, TopKStep, Verdict, bf16_to_f32, boundary_var_assignments,
         build_isolated_op_probe_graph, check_buffer_bytes_finite, compute_range_io_sets,
         compute_step_kl_and_regret, diff_step_graphs, dtype_diff_metrics, evaluate_batch_invariant,
-        evaluate_e2e_logits, f16_to_f32, f32_to_bf16, fill_finite_sandbox_bytes,
-        format_kernel_index_toml, format_workload_toml, generate_stress_trace, load_builtin_corpus,
-        load_corpus_with_extra, log_softmax_teacher_force, log_softmax_top_k, median_f64,
-        parse_jsonl_entries, parse_kernel_index_toml, parse_workload_toml, read_baseline_parquet,
-        read_step_trace_parquet, record_baseline, run_bench_suite, run_bench_suite_with_graphs,
-        run_scheduler_property_suite, run_span_diff, run_trace_replay, sample_from_logits,
-        sample_from_logits_with_params, sha256_hex_bytes, shrink_counterexample,
-        solve_minimal_when_intervals, synthesize_workload, validate_kernel_index,
-        verify_file_sha256, weighted_gpu_seconds, write_baseline_parquet,
+        evaluate_logits, f16_to_f32, f32_to_bf16, fill_finite_sandbox_bytes, load_builtin_corpus,
+        load_corpus_with_extra, log_softmax_teacher_force, log_softmax_top_k, parse_jsonl_entries,
+        read_logits_baseline, record_baseline, run_span_diff, sample_from_logits,
+        sample_from_logits_with_params, verify_file_sha256, write_logits_baseline,
     };
+}
+
+/// Benchmarking suite, JSONL step-trace I/O, workload synthesis, minimal `when` DP, and objective
+/// CUPTI profiling.
+pub mod bench {
+    #[doc(inline)]
+    pub use makos_bench::{
+        BenchConfig, BenchSide, BenchSuiteReport, BucketMeasurement, CandidateBenchOutcome,
+        CandidateStatus, DEFAULT_MAX_FIDELITY_REL_ERROR, GuardCheckSummary, GuardMeasurement,
+        KernelBubble, OpHotspotSummary, ProfileKernelEvent, ProfileSummary, ShapeGapWarning,
+        SolvedWhenInterval, StepTraceRow, StepTraceWriter, WorkloadBucket, WorkloadHeader,
+        WorkloadSpec, WorkloadSynthConfig, analyze_profile, analyze_profile_segments,
+        format_workload_toml, median_f64, parse_workload_toml, read_step_trace, run_bench_suite,
+        run_bench_suite_with_graphs, solve_minimal_when_intervals, synthesize_workload,
+        weighted_gpu_seconds,
+    };
+}
+
+/// Pure-CPU scheduler trace-replay simulation, randomized property testing, anonymized
+/// request-trace recording, and safetensors weight-binding verification helpers.
+pub mod sim {
+    #[doc(inline)]
+    pub use makos_contract::{SchedulerDriver, SimConfig, SimScheduler};
+    #[doc(inline)]
+    pub use makos_sim::{
+        AnonymizedRequestTraceWriter, PropertyFailure, PropertySuiteConfig, PropertySuiteReport,
+        SimBackend, SimReport, SimRunConfig, generate_stress_trace, run_scheduler_property_suite,
+        run_trace_replay, shrink_counterexample,
+    };
+    #[doc(inline)]
+    pub use makos_weights::{SafetensorsDir, resolve_weight_bind};
 }
 
 /// Whitebox CUDA engine and VMM inspection primitives for low-level reference-model GPU tests
@@ -165,14 +184,6 @@ pub mod whitebox {
     };
     #[doc(inline)]
     pub use makos_weights::SafetensorsDir;
-}
-
-/// Pure-CPU scheduler simulator and safetensors weight-binding verification helpers.
-pub mod sim {
-    #[doc(inline)]
-    pub use makos_contract::{SchedulerDriver, SimConfig, SimScheduler};
-    #[doc(inline)]
-    pub use makos_weights::{SafetensorsDir, resolve_weight_bind};
 }
 
 /// Optional HTTP/SSE serving test harness (`feature = "serve"`).

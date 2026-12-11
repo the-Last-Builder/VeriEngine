@@ -827,17 +827,17 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
 
 #[test]
 fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
-    use makos::app::{ModelRuntimeBundle, ModelTokenizer, VerifyError};
+    use makos::app::{ModelRuntimeBundle, ModelTokenizer};
     use makos::model::{ChatMessage, SamplingParams};
+    use makos::step::Diagnostic;
     use makos_testing::gpu::{
         GpuLogitsRunner, GpuModelRunner, GpuSpanDiffRunner, VeriCacheRunConfig,
         dump_prompt_call_tensors,
     };
     use makos_testing::verify::{
-        BatchInvariantConfig, CorpusTier, E2eEvalConfig, RecordConfig, RecordSampling,
-        SpanDiffConfig, Verdict, evaluate_batch_invariant, evaluate_e2e_logits,
-        load_builtin_corpus, read_baseline_parquet, record_baseline, run_span_diff,
-        write_baseline_parquet,
+        BatchInvariantConfig, CorpusTier, LogitsEvalConfig, RecordConfig, RecordSampling,
+        SpanDiffConfig, Verdict, evaluate_batch_invariant, evaluate_logits, load_builtin_corpus,
+        read_logits_baseline, record_baseline, run_span_diff, write_logits_baseline,
     };
 
     struct ToyTestTokenizer {
@@ -845,7 +845,7 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
     }
 
     impl ModelTokenizer for ToyTestTokenizer {
-        fn encode_conversation(&self, messages: &[ChatMessage]) -> Result<Vec<u32>, VerifyError> {
+        fn encode_conversation(&self, messages: &[ChatMessage]) -> Result<Vec<u32>, Diagnostic> {
             let mut raw = Vec::new();
             for m in messages {
                 raw.extend_from_slice(m.content.as_bytes());
@@ -858,7 +858,7 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
                 .collect())
         }
 
-        fn encode_text(&self, text: &str) -> Result<Vec<u32>, VerifyError> {
+        fn encode_text(&self, text: &str) -> Result<Vec<u32>, Diagnostic> {
             let modulo = self.vocab_size - 1;
             Ok(text
                 .bytes()
@@ -867,7 +867,7 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
                 .collect())
         }
 
-        fn decode_tokens(&self, tokens: &[u32]) -> Result<String, VerifyError> {
+        fn decode_tokens(&self, tokens: &[u32]) -> Result<String, Diagnostic> {
             Ok(format!("{tokens:?}"))
         }
     }
@@ -937,30 +937,34 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
         },
     )
     .expect("record smoke baseline on Toy");
-    let pq_path = dir.join("toy_smoke.parquet");
-    let pq_sha = write_baseline_parquet(&pq_path, &rec.baseline).unwrap();
-    let (loaded_baseline, _) = read_baseline_parquet(&pq_path, Some(&pq_sha)).unwrap();
+    let logits_path = dir.join("toy_smoke.logits");
+    let logits_sha = write_logits_baseline(&logits_path, &rec.baseline).unwrap();
+    let (loaded_baseline, _) = read_logits_baseline(&logits_path, Some(&logits_sha)).unwrap();
 
-    // 2. Equivalent alternate residual kernel -> e2e-logits PASS!
+    // 2. Equivalent alternate residual kernel -> logits check PASS!
     let alt_cand = build_alt_residual_candidate(&cfg, &alt_art);
     let verified_alt = apply_patch(&base_graph, &alt_cand.op, &alt_cand.patch).unwrap();
     let mut alt_side = GpuModelRunner::load(&runtime_bundle, Some(verified_alt), false).unwrap();
     let mut alt_logits = GpuLogitsRunner::new(&mut alt_side);
-    let alt_eval =
-        evaluate_e2e_logits(&mut alt_logits, &loaded_baseline, &E2eEvalConfig::default()).unwrap();
+    let alt_eval = evaluate_logits(
+        &mut alt_logits,
+        &loaded_baseline,
+        &LogitsEvalConfig::default(),
+    )
+    .unwrap();
     assert_eq!(
         alt_eval.verdict,
         Verdict::Pass,
-        "equivalent alternate kernel must pass e2e-logits"
+        "equivalent alternate kernel must pass logits check"
     );
     assert_eq!(
         alt_eval.mean_kl, 0.0,
         "bit-identical alternate residual kernel must report exact 0.0 KL"
     );
-    let alt_eval_bs1 = evaluate_e2e_logits(
+    let alt_eval_bs1 = evaluate_logits(
         &mut alt_logits,
         &loaded_baseline,
-        &E2eEvalConfig {
+        &LogitsEvalConfig {
             batch_size: 1,
             kl_budget: None,
         },
@@ -983,16 +987,16 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
 
     let mut bad_side =
         GpuModelRunner::load(&runtime_bundle, Some(verified_tampered.clone()), false).unwrap();
-    let bad_eval = evaluate_e2e_logits(
+    let bad_eval = evaluate_logits(
         &mut GpuLogitsRunner::new(&mut bad_side),
         &loaded_baseline,
-        &E2eEvalConfig::default(),
+        &LogitsEvalConfig::default(),
     )
     .unwrap();
     assert_eq!(
         bad_eval.verdict,
         Verdict::Fail,
-        "tampered paged_attn scale must fail e2e-logits"
+        "tampered paged_attn scale must fail logits check"
     );
 
     // 4. 64B write-set Span differential replay swaps A -> B via swap_graph (0 disk reads)
@@ -1256,10 +1260,10 @@ fn toy_gpu_scheduler_vericache_per_seq_checkpoint_pressure_and_step_trace_sink()
         QueuedRequest, RequestId, SamplingParams, SchedulerFactory, StepExecOutput, StepItem,
         StepTraceSink, TenantId,
     };
+    use makos_testing::bench::read_step_trace;
     use makos_testing::gpu::{
         FinishReason, GpuModelRunner, TerminalState, spawn_gpu_scheduler_with,
     };
-    use makos_testing::verify::read_step_trace_parquet;
 
     struct ProbeSpyBackend<B> {
         inner: B,
@@ -1581,9 +1585,9 @@ fn toy_gpu_scheduler_vericache_per_seq_checkpoint_pressure_and_step_trace_sink()
         max_probe_hit_tokens, 16,
         "live GpuBackend::probe_prefix must detect the 16-token cached prefix on Turn 2"
     );
-    let trace_path = trace_dir.join("step_trace.parquet");
-    let rows = read_step_trace_parquet(&trace_path)
-        .expect("step_trace.parquet must be flushed cleanly on GpuScheduler shutdown");
+    let trace_path = trace_dir.join("step_trace.jsonl");
+    let rows = read_step_trace(&trace_path)
+        .expect("step_trace.jsonl must be flushed cleanly on GpuScheduler shutdown");
     assert!(
         rows.len() >= 10,
         "expected >= 10 recorded scheduler steps, got {}",
@@ -1595,7 +1599,7 @@ fn toy_gpu_scheduler_vericache_per_seq_checkpoint_pressure_and_step_trace_sink()
     }
     assert!(
         rows.iter().any(|r| r.q_lens.len() >= 2),
-        "concurrent batch must record at least one multi-sequence step in step_trace.parquet"
+        "concurrent batch must record at least one multi-sequence step in step_trace.jsonl"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -1609,14 +1613,15 @@ fn toy_workspace_reuse_bucketing_policy_hot_reload_workload_bench_and_sandbox() 
         GraphPass, OpCandidate, OpPatch, OptRecipe, PatchProvenance, ProvenanceKind, compile_recipe,
     };
     use makos::step::{LaunchSpec, ModuleDecl, ModuleId, verify_swap_graph_compatible_cpu};
+    use makos_testing::bench::{
+        BenchConfig, StepTraceWriter, WorkloadSynthConfig, format_workload_toml,
+        parse_workload_toml, read_step_trace, run_bench_suite, synthesize_workload,
+    };
     use makos_testing::gpu::{
         AbortFlag, FinishReason, GpuBenchSide, GpuModelRunner, GpuSchedulerConfig, QueuedRequest,
         RequestId, TenantId, TerminalState, run_candidate_sandbox_subprocess, spawn_gpu_scheduler,
     };
-    use makos_testing::verify::{
-        BenchConfig, SandboxOutcome, StepTraceWriter, WorkloadSynthConfig, format_workload_toml,
-        parse_workload_toml, read_step_trace_parquet, run_bench_suite, synthesize_workload,
-    };
+    use makos_testing::verify::SandboxOutcome;
 
     let ctx = CudaContext::new(0).expect("CUDA device 0 required");
     let target_sm = ctx.sm_tag();
@@ -1873,10 +1878,10 @@ evict_batch_pages = 8
         );
     }
 
-    // Synthesize `workload.toml` from recorded 5-column step_trace.parquet.
-    let trace_path = trace_dir.join("step_trace.parquet");
-    let trace_bytes = fs::read(&trace_path).expect("read step_trace.parquet");
-    let rows = read_step_trace_parquet(&trace_path).expect("parse step_trace.parquet");
+    // Synthesize `workload.toml` from recorded step_trace.jsonl.
+    let trace_path = trace_dir.join("step_trace.jsonl");
+    let trace_bytes = fs::read(&trace_path).expect("read step_trace.jsonl");
+    let rows = read_step_trace(&trace_path).expect("parse step_trace.jsonl");
     assert!(!rows.is_empty());
     assert!(
         rows.iter().all(|r| r.program == TOY_STEP_PROGRAM),
@@ -2002,7 +2007,7 @@ evict_batch_pages = 8
         bench_rep.confirmed_gpu_seconds,
         side.cupti_source(),
         side.last_l2_flush_bytes(),
-        bench_rep.profile_analysis.kernel_count,
+        bench_rep.profile_summary.kernel_count,
         bench_rep.candidates
     );
     assert!(bench_rep.guard.passed, "tail guard must pass");
@@ -2016,7 +2021,7 @@ evict_batch_pages = 8
         "CUPTI must be active during bench"
     );
     assert!(
-        bench_rep.profile_analysis.kernel_count > 0,
+        bench_rep.profile_summary.kernel_count > 0,
         "CUPTI profile analysis must collect real Toy kernel records"
     );
     assert!(
@@ -2485,17 +2490,17 @@ extern "C" __global__ void bad_rec_active(
         .env("MAKOS_TARGET_ARCH", &target_sm)
         .env("MAKOS_TOY_ARTIFACTS", &dir)
         .args([
-            "recipe",
+            "verify",
             "--graph",
             base_graph_path.to_str().unwrap(),
             "--recipe",
             tiled_recipe_path.to_str().unwrap(),
         ])
         .output()
-        .expect("run makos recipe on splice_and_tile output");
+        .expect("run makos verify --recipe on splice_and_tile output");
     assert!(
         rec_cli.status.success(),
-        "makos recipe on splice_and_tile output failed:\nstdout: {}\nstderr: {}",
+        "makos verify --recipe on splice_and_tile output failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&rec_cli.stdout),
         String::from_utf8_lossy(&rec_cli.stderr)
     );

@@ -9,17 +9,17 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
+use makos_bench::{
+    BenchConfig, BenchSide, BucketMeasurement, GuardMeasurement, ProfileKernelEvent,
+    WorkloadBucket, WorkloadSpec, median_f64, parse_workload_toml, run_bench_suite_with_graphs,
+};
 use makos_cuda::debug::L2CacheFlusher;
 use makos_cuda::{CacheSession, CacheSessionConfig, CuptiSession, KernelTimingRecord};
 use makos_opt::{OpCandidate, apply_patch, compile_recipe, load_recipe_file};
 use makos_pool::{Lease, StateSpec};
 use makos_runtime::{GpuModelRunner, ModelRuntimeBundle, map_pool_err};
-use makos_step::{StepGraph, VerifiedStepGraph, verify_swap_graph_compatible_cpu};
-use makos_verify::{
-    BenchConfig, BenchSide, BucketMeasurement, CommandReport, FactLine, GuardMeasurement,
-    ProfileKernelEvent, SandboxOutcome, Verdict, VerifyError, WorkloadBucket, WorkloadSpec,
-    median_f64, parse_workload_toml, run_bench_suite_with_graphs,
-};
+use makos_step::{Diagnostic, StepGraph, VerifiedStepGraph, verify_swap_graph_compatible_cpu};
+use makos_verify::{CommandReport, FactLine, SandboxOutcome, Verdict};
 
 use crate::debug_driver::BenchStateSnapshot;
 use crate::sandbox::run_candidate_sandbox_subprocess;
@@ -93,7 +93,7 @@ impl<'r, 'b> GpuBenchSide<'r, 'b> {
         req_seqs: usize,
         req_query_tokens: usize,
         req_context_tokens: usize,
-    ) -> Result<BucketMeasurement, VerifyError> {
+    ) -> Result<BucketMeasurement, Diagnostic> {
         let max_seqs = self.effective_max_seqs();
         let max_tokens = self.runner.bundle().max_batch_tokens.max(1);
         let max_ctx = self
@@ -122,7 +122,7 @@ impl<'r, 'b> GpuBenchSide<'r, 'b> {
         let ctx_tokens = if has_paged {
             let pages_needed_for_query = max_q_per_seq.div_ceil(tokens_per_page);
             if actual_seqs.saturating_mul(pages_needed_for_query) > pool_pages {
-                return Err(VerifyError::caller_api(
+                return Err(Diagnostic::caller_api(
                     format!("bench.bucket.{bucket_id}.kv_pool_pages"),
                     format!(
                         ">= {} pages ({actual_seqs} seqs * {pages_needed_for_query} pages/seq)",
@@ -315,7 +315,7 @@ impl BenchSide for GpuBenchSide<'_, '_> {
         )
     }
 
-    fn load_graph(&mut self, graph: &VerifiedStepGraph) -> Result<(), VerifyError> {
+    fn load_graph(&mut self, graph: &VerifiedStepGraph) -> Result<(), Diagnostic> {
         let roots = self.runner.bundle().artifact_roots.clone();
         self.runner
             .cuda_engine_mut()
@@ -325,7 +325,7 @@ impl BenchSide for GpuBenchSide<'_, '_> {
     fn measure_workload(
         &mut self,
         buckets: &[WorkloadBucket],
-    ) -> Result<Vec<BucketMeasurement>, VerifyError> {
+    ) -> Result<Vec<BucketMeasurement>, Diagnostic> {
         let mut out = Vec::with_capacity(buckets.len());
         for b in buckets {
             out.push(self.measure_single_shape(
@@ -342,7 +342,7 @@ impl BenchSide for GpuBenchSide<'_, '_> {
     fn measure_guard_shapes(
         &mut self,
         shapes: &[(usize, usize, usize)],
-    ) -> Result<Vec<GuardMeasurement>, VerifyError> {
+    ) -> Result<Vec<GuardMeasurement>, Diagnostic> {
         let mut out = Vec::with_capacity(shapes.len());
         for (idx, &(s, q, c)) in shapes.iter().enumerate() {
             let is_single = s == q;
@@ -364,7 +364,7 @@ pub(super) fn exec_bench(
     args: &BenchArgs,
     eager: bool,
     start: Instant,
-) -> Result<CommandReport, VerifyError> {
+) -> Result<CommandReport, Diagnostic> {
     let (base_verified, resolved_profile) = resolve_command_graph(
         bundle.package.as_ref(),
         &bundle.default_graph_name,
@@ -380,7 +380,7 @@ pub(super) fn exec_bench(
         let recipe_dir = recipe_path.parent().unwrap_or_else(|| Path::new("."));
         let compiled =
             compile_recipe(base_verified.graph(), &recipe, Some(recipe_dir)).map_err(|e| {
-                VerifyError::verify(
+                Diagnostic::verify(
                     recipe_path.display().to_string(),
                     "valid compiled StepRecipe",
                     format!("{} errors", e.len()),
@@ -388,7 +388,7 @@ pub(super) fn exec_bench(
                 )
             })?;
         verify_swap_graph_compatible_cpu(base_verified.graph(), compiled.graph()).map_err(|e| {
-            VerifyError::verify(
+            Diagnostic::verify(
                 recipe_path.display().to_string(),
                 "swap_graph-compatible StepRecipe",
                 format!("{} errors", e.len()),
@@ -397,7 +397,7 @@ pub(super) fn exec_bench(
         })?;
         if let Some(ref prof) = resolved_profile {
             prof.check_graph_target_sm(&compiled).map_err(|e| {
-                VerifyError::verify(
+                Diagnostic::verify(
                     recipe_path.display().to_string(),
                     format!(
                         "StepRecipe compatible with profile target_sm `{}`",
@@ -616,23 +616,15 @@ pub(super) fn exec_bench(
             .field("passed", report.guard.passed),
     );
     facts.push(
-        FactLine::new("profile_analysis", None)
-            .field("kernels", report.profile_analysis.kernel_count)
+        FactLine::new("profile_summary", None)
+            .field("kernels", report.profile_summary.kernel_count)
             .field(
                 "bubble_pct",
-                format!("{:.2}", report.profile_analysis.bubble_pct),
+                format!("{:.2}", report.profile_summary.bubble_pct),
             )
             .field(
                 "overlap_factor",
-                format!("{:.2}", report.profile_analysis.overlap_factor),
-            )
-            .field(
-                "fusion_candidates",
-                report.profile_analysis.fusion_candidates.len(),
-            )
-            .field(
-                "parallel_opportunities",
-                report.profile_analysis.parallel_opportunities.len(),
+                format!("{:.2}", report.profile_summary.overlap_factor),
             ),
     );
 
@@ -652,8 +644,8 @@ pub(super) fn exec_bench(
                 .field("digest", confirmed_graph.digest_hex()),
         );
     }
-    if let Some(ref pa_path) = args.out_profile_analysis {
-        write_json_pretty(pa_path, &report.profile_analysis, "out_profile_analysis")?;
+    if let Some(ref ps_path) = args.out_profile_summary {
+        write_json_pretty(ps_path, &report.profile_summary, "out_profile_summary")?;
     }
 
     let verdict = if report.passed && sandbox_rejected.is_empty() {
@@ -688,12 +680,12 @@ fn write_json_pretty<T: serde::Serialize>(
     path: &Path,
     value: &T,
     label: &str,
-) -> Result<(), VerifyError> {
+) -> Result<(), Diagnostic> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent).map_err(|err| {
-            VerifyError::caller_api(
+            Diagnostic::caller_api(
                 parent.display().to_string(),
                 format!("creatable directory for --{label}"),
                 err.to_string(),
@@ -702,7 +694,7 @@ fn write_json_pretty<T: serde::Serialize>(
         })?;
     }
     let text = serde_json::to_string_pretty(value).map_err(|err| {
-        VerifyError::verify(
+        Diagnostic::verify(
             label,
             "serializable JSON artifact",
             err.to_string(),
@@ -710,7 +702,7 @@ fn write_json_pretty<T: serde::Serialize>(
         )
     })?;
     fs::write(path, text).map_err(|err| {
-        VerifyError::caller_api(
+        Diagnostic::caller_api(
             path.display().to_string(),
             format!("writable JSON path for --{label}"),
             err.to_string(),
