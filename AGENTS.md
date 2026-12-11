@@ -9,6 +9,11 @@ This file is the authoritative engineering specification for all human developer
 ```text
 .
 ├── vericache/            # Verus dual-SMT (Z3 ∧ CVC5) verified 4-tier cache (read-only for makos tasks by default)
+├── verikernel/           # Verus dual-SMT (Z3 ∧ CVC5) formal verifier & isolated pure-std authoring eDSL for sm_120a PTX kernels
+│   ├── core/             # verikernel-core — Zero-TCB Verus-verified Canonical-PTX IR & certified VC generator
+│   ├── verifier/         # verikernel      — Pure-CPU PTX parser, OpSpec, silicon-calibrated simulator & dual-SMT verifier
+│   ├── dsl/              # verikernel-dsl  — Strictly isolated zero-dependency pure-std sm_120a PTX authoring eDSL
+│   └── cli/              # verikernel-cli  — Thin 2-subcommand CLI (`verify` / `compile`) & sole `makos` `OpCandidate` adapter
 ├── makos/                # Model-agnostic shared inference runtime core
 │   ├── pool/             # makos-pool     — Pure CPU byte-level state pool & VeriCache bridge
 │   ├── step/             # makos-step     — Pure CPU typed-ID StepGraph IR, static verifier, schedule & workspace planner (zero IO/TOML)
@@ -99,6 +104,8 @@ Run all compilation, lints, audits, and tests inside the pinned development cont
 |---|---|---|
 | Full workspace compile check | `just check workspace` | Checks compilation across all workspace crates |
 | `VeriCache` formal fast gate | `just check vericache` | Z3 verification + `--no-cheating` + AST/TCB audit |
+| `verikernel` formal fast gate | `just check verikernel` | Z3 verification + `--no-cheating` + AST/TCB & DSL isolation audit + `verusfmt` + HW harness compile + clippy + CPU tests |
+| `verikernel` dual-SMT gate | `just check verikernel-dual` | Dual-SMT (`Z3 ∧ CVC5`) verification + full `verikernel` audit and test suite |
 | `makos` CPU gate | `just check makos` | `fmt --check` + `clippy -D warnings` + `ast-grep` redline audit + all CPU unit, property, and template `cpu_gate` tests |
 | External model package audit | `just audit package <repo>` | Enforces the full `model-package` tier gate (DAG allowlist, zero unsafe, zero build-time CUDA link, `clippy.toml`, scoped `ast-grep` rules) |
 | Single-GPU container command | `just gpu <id> <cmd>` | Pass the explicitly allocated GPU index |

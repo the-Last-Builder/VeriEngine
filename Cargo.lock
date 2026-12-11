@@ -3064,9 +3064,20 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "toml",
  "verikernel-core",
  "verikernel-dsl",
+]
+
+[[package]]
+name = "verikernel-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "makos-opt",
+ "makos-step",
+ "serde",
+ "serde_json",
+ "verikernel",
 ]
 
 [[package]]

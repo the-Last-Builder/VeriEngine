@@ -1,21 +1,21 @@
 id: no-panicking-stubs
 language: verus
 severity: error
-message: "Panicking stubs (`todo!`, `unimplemented!`, `panic!`, `.expect(...)`) are forbidden in production sources outside `#[cfg(test)]`."
+message: "Panicking stubs (`todo!`, `unimplemented!`, `panic!`, `unreachable!`, `.unwrap()`, `.unwrap_err()`, `.expect(...)`) are forbidden in production sources outside `#[cfg(test)]`."
 rule:
   all:
     - any:
         - kind: macro_invocation
           has:
             field: macro
-            regex: '^(?:[A-Za-z_][A-Za-z0-9_]*::)*(todo|unimplemented|panic)$'
+            regex: '^(?:[A-Za-z_][A-Za-z0-9_]*::)*(todo|unimplemented|panic|unreachable)$'
         - kind: call_expression
           has:
             field: function
             kind: field_expression
             has:
               field: field
-              regex: '^expect$'
+              regex: '^(expect|unwrap|unwrap_err)$'
     - not:
         inside:
           kind: declaration_with_attrs

@@ -54,6 +54,14 @@ vericache:
 vericache-dual:
     script/verify exec just --justfile vericache/Justfile check-dual
 
+# verikernel formal fast gate (runs in makos-verify): Z3 verify + --no-cheating + audit + verusfmt + hw-harness compile + clippy + CPU tests.
+verikernel:
+    script/verify exec just --justfile verikernel/Justfile check
+
+# verikernel high-assurance dual-SMT gate (runs in makos-verify): (Z3 AND CVC5) verify + audit + verusfmt + hw-harness compile + clippy + CPU tests.
+verikernel-dual:
+    script/verify exec just --justfile verikernel/Justfile check-dual
+
 # Compile the default verified VeriCache core crates without running proofs.
 cache:
     script/dev exec cargo check

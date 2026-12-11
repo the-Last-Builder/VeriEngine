@@ -56,7 +56,8 @@ if [[ -n "$actual_custom_build" ]]; then
   fail=1
 fi
 
-# 5. Enforce strict zero-dependency pure-std isolation on verikernel-dsl (TOML + cargo tree)
+# 5. Enforce 4-crate Cargo DAG isolation (TOML + cargo tree --offline --locked)
+# 5a. verikernel-dsl: strictly zero dependencies across all edge kinds
 if [[ -f "dsl/Cargo.toml" ]]; then
   dsl_leak="$(
     python3 - <<'PY'
@@ -89,16 +90,51 @@ PY
   fi
 fi
 
+# 5b. verikernel-core: direct normal dependency must be solely `vstd`, zero runtime/IO/makos/serde/rng deps
+core_direct="$(cargo tree --offline --locked -p verikernel-core --edges normal --depth 1 --prefix none --format '{p}' | awk '{print $1}' | LC_ALL=C sort -u)"
+core_expected="$(printf 'verikernel-core\nvstd\n')"
+if [[ "$core_direct" != "$core_expected" ]]; then
+  echo "TCB AUDIT FAILED [core-dag-direct]: expected only verikernel-core + vstd, got:" >&2
+  echo "$core_direct" >&2
+  fail=1
+fi
+core_bad="$(cargo tree --offline --locked -p verikernel-core --edges normal --prefix none --format '{p}' | awk '{print $1}' | grep -E '^(makos-|vericache|serde|toml|rand|getrandom|cuda|cudarc|libc|verikernel-dsl|verikernel-cli)$' || true)"
+if [[ -n "$core_bad" ]]; then
+  echo "TCB AUDIT FAILED [core-dag-forbidden]: forbidden transitive dependencies in verikernel-core:" >&2
+  echo "$core_bad" >&2
+  fail=1
+fi
+
+# 5c. verikernel: pure-CPU verifier library must stay decoupled from dsl, makos, vericache, toml, cuda, and unseeded rng
+verifier_bad="$(cargo tree --offline --locked -p verikernel --edges normal --prefix none --format '{p}' | awk '{print $1}' | grep -E '^(verikernel-dsl|verikernel-cli|makos-|vericache|toml|cuda|cudarc|rand|getrandom)$' || true)"
+if [[ -n "$verifier_bad" ]]; then
+  echo "TCB AUDIT FAILED [verifier-dag-forbidden]: forbidden normal dependencies in verikernel:" >&2
+  echo "$verifier_bad" >&2
+  fail=1
+fi
+
+# 5d. verikernel-cli: sole makos-step/makos-opt adapter; must never depend on dsl, cuda/runtime/pool/serve, vericache, or unseeded rng
+if [[ -f "cli/Cargo.toml" ]]; then
+  cli_bad="$(cargo tree --offline --locked -p verikernel-cli --edges normal --prefix none --format '{p}' | awk '{print $1}' | grep -E '^(verikernel-dsl|makos-cuda|makos-runtime|makos-pool|makos-serve|vericache|cuda|cudarc|rand|getrandom)$' || true)"
+  if [[ -n "$cli_bad" ]]; then
+    echo "TCB AUDIT FAILED [cli-dag-forbidden]: forbidden normal dependencies in verikernel-cli:" >&2
+    echo "$cli_bad" >&2
+    fail=1
+  fi
+fi
+
 # 6. Run tree-sitter-verus ast-grep security scans across verikernel-core (Zero TCB, zero exclusions)
 for rule in no-assume-admit-truncate no-external-escape no-external-body no-unsafe no-unverified-code no-panicking-stubs no-allow-disallowed-lint; do
   ast-grep scan --custom-languages allow -c sgconfig.yml -r "rules/${rule}.yml" core/src
 done
 
-# 7. Enforce zero `unsafe`, AST no-allow-disallowed-lint, and mandatory root lints across all crate targets
-for dir in verifier dsl cli; do
+# 7. Enforce zero `unsafe`, AST no-allow-disallowed-lint, and mandatory root lints across ALL 4 crates and recursive test/example/bench targets
+for dir in core verifier dsl cli; do
   if [[ -d "${dir}/src" ]]; then
-    ast-grep scan --custom-languages allow -c sgconfig.yml -r "rules/no-unsafe.yml" "${dir}/src"
-    ast-grep scan --custom-languages allow -c sgconfig.yml -r "rules/no-allow-disallowed-lint.yml" "${dir}/src"
+    if [[ "$dir" != "core" ]]; then
+      ast-grep scan --custom-languages allow -c sgconfig.yml -r "rules/no-unsafe.yml" "${dir}/src"
+      ast-grep scan --custom-languages allow -c sgconfig.yml -r "rules/no-allow-disallowed-lint.yml" "${dir}/src"
+    fi
     for root_rs in "${dir}/src/lib.rs" "${dir}/src/main.rs" "${dir}"/src/bin/*.rs; do
       [[ -f "$root_rs" ]] || continue
       if ! grep -q '^#!\[forbid(unsafe_code)\]' "$root_rs"; then
@@ -111,7 +147,7 @@ for dir in verifier dsl cli; do
       fi
     done
   fi
-  for sub in tests examples; do
+  for sub in tests examples benches; do
     if [[ -d "${dir}/${sub}" ]]; then
       ast-grep scan --custom-languages allow -c sgconfig.yml -r "rules/no-unsafe.yml" "${dir}/${sub}"
       ast-grep scan --custom-languages allow -c sgconfig.yml -r "rules/no-allow-disallowed-lint.yml" "${dir}/${sub}"
@@ -125,7 +161,7 @@ for dir in verifier dsl cli; do
           echo "TCB AUDIT FAILED [missing-disallowed-deny]: $tf missing #![deny(clippy::disallowed_types, clippy::disallowed_methods)]" >&2
           fail=1
         fi
-      done < <(find "${dir}/${sub}" -maxdepth 2 -type f -name '*.rs' | LC_ALL=C sort)
+      done < <(find "${dir}/${sub}" -type f -name '*.rs' | LC_ALL=C sort)
     fi
   done
 done
@@ -134,4 +170,4 @@ if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi
 
-echo "TCB audit OK: verikernel-core Zero-TCB (0 ffi.rs, 0 external_body, 0 unsafe, 0 build.rs, zero-dep pure-std dsl isolation)"
+echo "TCB audit OK: 4-crate DAG isolated, verikernel-core Zero-TCB (0 ffi.rs, 0 external_body, 0 unsafe, 0 build.rs, zero-dep pure-std dsl isolation)"

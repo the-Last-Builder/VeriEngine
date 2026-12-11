@@ -13,3 +13,11 @@ invalid:
     verus! {
       pub fn bad2(x: Option<u32>) -> u32 { x.expect("boom") }
     }
+  - |
+    verus! {
+      pub fn bad3() { unreachable!(); }
+    }
+  - |
+    verus! {
+      pub fn bad4(x: Option<u32>) -> u32 { x.unwrap() }
+    }

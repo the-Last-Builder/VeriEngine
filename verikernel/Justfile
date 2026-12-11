@@ -22,13 +22,15 @@ audit-rules:
 audit: audit-rules
     ./scripts/audit-tcb.sh
 
-# Format verikernel-core with verusfmt.
+# Format verikernel-core with verusfmt and verifier/dsl/cli with rustfmt.
 fmt:
     find core/src -name '*.rs' -exec verusfmt {} +
+    cargo fmt -p verikernel -p verikernel-dsl -p verikernel-cli
 
-# Check formatting of verikernel-core with verusfmt.
+# Check formatting across all four verikernel crates.
 fmt-check:
     find core/src -name '*.rs' -exec verusfmt --check {} +
+    cargo fmt -p verikernel -p verikernel-dsl -p verikernel-cli -- --check
 
 # Compile-check the sm_120 hardware validation harness (zero GPU required, zero residue).
 check-hw-harness:
@@ -36,11 +38,11 @@ check-hw-harness:
 
 # Erased Rust compile, clippy, hardware-harness compile check, and CPU tests for verikernel crates.
 cargo-check: check-hw-harness
-    cargo clippy --offline -p verikernel-core -p verikernel -p verikernel-dsl --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods
-    cargo test --offline -p verikernel-core -p verikernel -p verikernel-dsl
+    cargo clippy --offline -p verikernel-core -p verikernel -p verikernel-dsl -p verikernel-cli --all-targets --no-deps -- -D warnings -D clippy::disallowed_types -D clippy::disallowed_methods
+    cargo test --offline -p verikernel-core -p verikernel -p verikernel-dsl -p verikernel-cli
 
-# Fast daily gate: Z3 verify + --no-cheating + audit + fmt-check + clippy.
+# Fast daily gate: Z3 verify + --no-cheating + audit + fmt-check + clippy + CPU tests.
 check: verify audit fmt-check cargo-check
 
-# High-assurance dual-SMT gate: (Z3 AND CVC5) verify + --no-cheating + audit + fmt-check + clippy.
+# High-assurance dual-SMT gate: (Z3 AND CVC5) verify + --no-cheating + audit + fmt-check + clippy + CPU tests.
 check-dual: verify-dual audit fmt-check cargo-check

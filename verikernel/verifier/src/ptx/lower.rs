@@ -94,6 +94,155 @@ pub struct SiteLoweringTable {
     pub mapa_sites: BTreeMap<u32, (LinearExpr, Vec<LinearCmp>)>,
 }
 
+/// Resolved ABI binding target for a single PTX `.entry` parameter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedParamTarget {
+    /// Bound to `spec.params[spec_idx]`.
+    SpecParam { spec_idx: usize },
+    /// Constant zero scalar injected via `launch.arg_map` (`"zero"`).
+    ZeroConst { width_bits: u32 },
+}
+
+/// Single-source ABI resolution entry pairing each positional PTX `.entry` parameter with its
+/// verified `OpSpec` target (used by both `lower_entry_to_core` and `verikernel-cli`'s
+/// `makos` `OpCandidate` adapter).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedEntryParam {
+    pub ptx_name: String,
+    pub ptx_dtype: String,
+    pub target: ResolvedParamTarget,
+}
+
+fn ptx_param_width_bits(ptx_dtype: &str) -> Option<u32> {
+    match ptx_dtype {
+        "u8" | "s8" | "b8" => Some(8),
+        "u16" | "s16" | "b16" | "f16" | "bf16" => Some(16),
+        "u32" | "s32" | "b32" | "f32" => Some(32),
+        "u64" | "s64" | "b64" | "f64" => Some(64),
+        _ => None,
+    }
+}
+
+/// Resolves every positional `.entry` parameter in `entry.params` against `spec.params` and
+/// `launch.arg_map`, enforcing ABI bit-width and scalar-type soundness.
+pub fn resolve_entry_params(
+    entry: &PtxEntry,
+    spec: &OpSpec,
+    launch: &LaunchBinding,
+) -> Result<Vec<ResolvedEntryParam>, LowerError> {
+    if !launch.arg_map.is_empty() && launch.arg_map.len() != entry.params.len() {
+        return Err(LowerError::contract(
+            1,
+            format!(
+                "launch.arg_map length ({}) disagrees with PTX `.entry {}` param count ({})",
+                launch.arg_map.len(),
+                entry.name,
+                entry.params.len()
+            ),
+        ));
+    }
+
+    let spec_index_by_name: BTreeMap<&str, usize> = spec
+        .params
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| (p.name(), idx))
+        .collect();
+
+    let mut resolved = Vec::with_capacity(entry.params.len());
+    for (idx, ptx_param) in entry.params.iter().enumerate() {
+        if ptx_param.array_len.is_some() {
+            return Err(LowerError::contract(
+                1,
+                format!(
+                    "PTX parameter `{}` uses unsupported `.param` array syntax",
+                    ptx_param.name
+                ),
+            ));
+        }
+        let mapped_name = launch
+            .arg_map
+            .get(idx)
+            .map(String::as_str)
+            .unwrap_or(ptx_param.name.as_str());
+
+        if mapped_name == "zero" {
+            let width_bits = match ptx_param.dtype.as_str() {
+                "u32" | "s32" | "b32" => 32,
+                "u64" | "s64" | "b64" => 64,
+                other => {
+                    return Err(LowerError::contract(
+                        1,
+                        format!(
+                            "PTX parameter `{}` mapped to `zero` has unsupported dtype `.{other}` (expected 32/64-bit integer)",
+                            ptx_param.name
+                        ),
+                    ));
+                }
+            };
+            resolved.push(ResolvedEntryParam {
+                ptx_name: ptx_param.name.clone(),
+                ptx_dtype: ptx_param.dtype.clone(),
+                target: ResolvedParamTarget::ZeroConst { width_bits },
+            });
+            continue;
+        }
+
+        let Some(&spec_idx) = spec_index_by_name.get(mapped_name) else {
+            return Err(LowerError::contract(
+                1,
+                format!(
+                    "PTX parameter `{}` (mapped to `{mapped_name}`) is not declared in OpSpec.params",
+                    ptx_param.name
+                ),
+            ));
+        };
+
+        match &spec.params[spec_idx] {
+            ParamSpec::Buffer { name, .. } => {
+                if !matches!(ptx_param.dtype.as_str(), "u64" | "b64") {
+                    return Err(LowerError::contract(
+                        1,
+                        format!(
+                            "PTX parameter `{}` bound to buffer `{name}` must have 64-bit pointer type `.u64`/`.b64`, got `.{}`",
+                            ptx_param.name, ptx_param.dtype
+                        ),
+                    ));
+                }
+            }
+            ParamSpec::Scalar { name, dtype, .. } => {
+                if matches!(dtype, SpecDType::E2m1x2) {
+                    return Err(LowerError::contract(
+                        1,
+                        format!(
+                            "scalar parameter `{name}` cannot use sub-byte packed dtype `e2m1x2`"
+                        ),
+                    ));
+                }
+                let expected_bits = dtype.elem_bytes().saturating_mul(8);
+                let actual_bits = ptx_param_width_bits(&ptx_param.dtype);
+                if actual_bits != Some(expected_bits) {
+                    return Err(LowerError::contract(
+                        1,
+                        format!(
+                            "PTX parameter `{}` bound to scalar `{name}` ({dtype:?}, {expected_bits}-bit) has incompatible type `.{}`",
+                            ptx_param.name, ptx_param.dtype
+                        ),
+                    ));
+                }
+            }
+        }
+
+        resolved.push(ResolvedEntryParam {
+            ptx_name: ptx_param.name.clone(),
+            ptx_dtype: ptx_param.dtype.clone(),
+            target: ResolvedParamTarget::SpecParam { spec_idx },
+        });
+    }
+
+    Ok(resolved)
+}
+
 /// Complete lowered artifact ready for `verikernel_core::checker::emit_verified_obligations`,
 /// dual-SMT discharge, CFG numerics analysis, and coordinate-aware functional verification.
 #[derive(Debug)]
@@ -454,20 +603,8 @@ impl<'a> LowerCtx<'a> {
             false,
         );
 
-        // Fail-closed parameter mapping: every PTX `.param` must bind to `OpSpec.params` or `"zero"`.
-        if !launch.arg_map.is_empty() && launch.arg_map.len() != entry.params.len() {
-            return Err(LowerError::contract(
-                1,
-                format!(
-                    "launch.arg_map length ({}) disagrees with PTX `.entry {}` param count ({})",
-                    launch.arg_map.len(),
-                    entry.name,
-                    entry.params.len()
-                ),
-            ));
-        }
-        let spec_by_name: BTreeMap<&str, &ParamSpec> =
-            spec.params.iter().map(|p| (p.name(), p)).collect();
+        // Single-source fail-closed ABI parameter resolution shared with `makos_adapter`.
+        let resolved_params = resolve_entry_params(entry, spec, launch)?;
         let pdl_dep_set: BTreeSet<&str> = launch.pdl_dependent.iter().map(String::as_str).collect();
 
         let mut buffers_by_param = BTreeMap::new();
@@ -477,26 +614,17 @@ impl<'a> LowerCtx<'a> {
         let mut buffer_contracts = Vec::new();
         let mut next_buf_id: u32 = 0;
 
-        for (idx, ptx_param) in entry.params.iter().enumerate() {
-            let mapped_name = if let Some(arg_name) = launch.arg_map.get(idx) {
-                arg_name.as_str()
-            } else {
-                ptx_param.name.as_str()
+        for rp in &resolved_params {
+            let spec_idx = match rp.target {
+                ResolvedParamTarget::ZeroConst { .. } => {
+                    param_to_spec.insert(rp.ptx_name.clone(), "zero".to_string());
+                    scalars_by_param.insert(rp.ptx_name.clone(), expr_const(0));
+                    continue;
+                }
+                ResolvedParamTarget::SpecParam { spec_idx } => spec_idx,
             };
-            param_to_spec.insert(ptx_param.name.clone(), mapped_name.to_string());
-            if mapped_name == "zero" {
-                scalars_by_param.insert(ptx_param.name.clone(), expr_const(0));
-                continue;
-            }
-            let Some(pspec) = spec_by_name.get(mapped_name) else {
-                return Err(LowerError::contract(
-                    1,
-                    format!(
-                        "PTX parameter `{}` (mapped to `{mapped_name}`) is not declared in OpSpec.params",
-                        ptx_param.name
-                    ),
-                ));
-            };
+            let pspec = &spec.params[spec_idx];
+            param_to_spec.insert(rp.ptx_name.clone(), pspec.name().to_string());
             match pspec {
                 ParamSpec::Buffer {
                     name,
@@ -539,7 +667,7 @@ impl<'a> LowerCtx<'a> {
                         null_slot_protected: *null_slot_protected,
                     };
                     buffers_by_param.insert(
-                        ptx_param.name.clone(),
+                        rp.ptx_name.clone(),
                         BufferMeta {
                             buf_id: meta.buf_id,
                             name: meta.name.clone(),
@@ -589,7 +717,7 @@ impl<'a> LowerCtx<'a> {
                         );
                         expr_var(id, VarScope::CtaUniform)
                     };
-                    scalars_by_param.insert(ptx_param.name.clone(), expr);
+                    scalars_by_param.insert(rp.ptx_name.clone(), expr);
                 }
             }
         }

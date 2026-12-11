@@ -28,6 +28,10 @@ api:
 vericache:
     script/verify exec just --justfile vericache/Justfile audit
 
+# Run tree-sitter-verus ast-grep rule tests and Zero-TCB / DSL isolation audits across verikernel (runs in makos-verify).
+verikernel:
+    script/verify exec just --justfile verikernel/Justfile audit
+
 # Audit a standalone model package repository against model-package redlines.
 package repo:
     @abs="$(realpath -m "{{repo}}")"; \

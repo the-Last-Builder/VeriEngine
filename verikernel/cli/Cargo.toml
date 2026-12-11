@@ -1,0 +1,20 @@
+[package]
+name = "verikernel-cli"
+version.workspace = true
+edition.workspace = true
+description = "Thin CLI and makos OpCandidate adapter for verikernel sm_120a PTX verification."
+
+[[bin]]
+name = "verikernel"
+path = "src/main.rs"
+
+[dependencies]
+verikernel.workspace = true
+makos-step.workspace = true
+makos-opt.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

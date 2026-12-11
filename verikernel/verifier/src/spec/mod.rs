@@ -306,14 +306,6 @@ impl fmt::Display for SpecError {
 }
 
 impl OpSpec {
-    pub fn from_toml_str(s: &str) -> Result<Self, SpecError> {
-        let spec: Self = toml::from_str(s).map_err(|e| SpecError {
-            message: e.to_string(),
-        })?;
-        spec.validate()?;
-        Ok(spec)
-    }
-
     pub fn from_json_str(s: &str) -> Result<Self, SpecError> {
         let spec: Self = serde_json::from_str(s).map_err(|e| SpecError {
             message: e.to_string(),
@@ -562,12 +554,6 @@ impl OpSpec {
 impl LaunchBinding {
     pub fn from_json_str(s: &str) -> Result<Self, SpecError> {
         serde_json::from_str(s).map_err(|e| SpecError {
-            message: e.to_string(),
-        })
-    }
-
-    pub fn from_toml_str(s: &str) -> Result<Self, SpecError> {
-        toml::from_str(s).map_err(|e| SpecError {
             message: e.to_string(),
         })
     }

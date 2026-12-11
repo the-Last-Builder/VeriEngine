@@ -12,8 +12,9 @@ pub use ast::{
     PtxStmt, PtxTarget, ptx_elem_bytes, ptx_load_store_bytes, ptx_type_bytes, ptx_vec_len,
 };
 pub use lower::{
-    CpAsyncSiteMeta, GlobalSiteMeta, LoopHeaderMeta, LowerError, LoweredKernel, SharedSiteMeta,
-    SiteLoweringTable, lower_entry_to_core,
+    CpAsyncSiteMeta, GlobalSiteMeta, LoopHeaderMeta, LowerError, LoweredKernel, ResolvedEntryParam,
+    ResolvedParamTarget, SharedSiteMeta, SiteLoweringTable, lower_entry_to_core,
+    resolve_entry_params,
 };
 pub use parser::{ParseError, parse_ptx};
 pub use sym::{VarInfo, VarTable};
