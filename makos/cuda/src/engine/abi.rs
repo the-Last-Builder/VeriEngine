@@ -5,14 +5,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use makos_step::{
     BufId, CallArg, CallId, CallLocalKey, DimExpr, KernelArg, OpDecl, OpResource, PackStruct,
-    ParamKind, ProgramId, ResourceSlice, StepGraph, TensorMapDecl,
+    ParamKind, ProgramId, ResourceSlice, StepGraph, TensorMapDecl, tensormap_footprint_bytes,
 };
 
 use super::compiled::{
     BasePtrSource, CompiledArg, CompiledGemmArg, CompiledPackField, CompiledScalarExpr,
+    LaunchErrCtx, LaunchEvalCtx, PointerBacking, ResolvedSpan, resolve_pointer_and_span,
 };
 use crate::error::CudaError;
-use crate::state_pool::StatePools;
+use crate::state_pool::{StatePools, VmmStateLayout};
 use crate::sys::{
     CUtensorMap, CudaContext, CudaFunction, CudaModule, TiledTensorMapSpec, encode_tiled_tensor_map,
 };
@@ -254,23 +255,132 @@ pub(super) struct CallCompileEnv<'a> {
     pub(super) ctx: &'a CudaContext,
     pub(super) graph: &'a StepGraph,
     pub(super) pid: ProgramId,
+    pub(super) prog_name: &'a str,
+    pub(super) call_idx: usize,
     pub(super) call_id: CallId,
     pub(super) op: &'a OpDecl,
     pub(super) call_args: &'a [CallArg],
     pub(super) dim_bindings: &'a [Option<&'a DimExpr>],
-    pub(super) buffer_base_ptrs: &'a BTreeMap<BufId, BasePtrSource>,
-    pub(super) local_ptrs: &'a BTreeMap<CallLocalKey, u64>,
+    pub(super) buffer_backings: &'a BTreeMap<BufId, (BasePtrSource, u64)>,
+    pub(super) local_backings: &'a BTreeMap<CallLocalKey, (u64, u64)>,
     pub(super) state_pools: &'a StatePools,
+}
+
+fn resource_is_write(op: &OpDecl, resource: OpResource) -> Result<bool, CudaError> {
+    match resource {
+        OpResource::Param(p_idx) => {
+            let param = op.params.get(p_idx.index()).ok_or_else(|| {
+                CudaError::verify(
+                    format!("ops.{}.param[{p_idx}]", op.name),
+                    format!("ParamIdx in 0..{}", op.params.len()),
+                    p_idx.to_string(),
+                    "parameter index out of range during compilation",
+                )
+            })?;
+            Ok(param.access.is_write())
+        }
+        OpResource::Local(_) => Ok(true),
+    }
+}
+
+fn take_arg_idx(next_arg_idx: &mut u16) -> u16 {
+    let idx = *next_arg_idx;
+    *next_arg_idx = next_arg_idx.saturating_add(1);
+    idx
+}
+
+fn resolve_state_plane_backing(
+    state_pools: &StatePools,
+    state_name: &str,
+) -> Result<PointerBacking, CudaError> {
+    let pool = state_pools.state(state_name).ok_or_else(|| {
+        CudaError::verify(
+            format!("states.{state_name}"),
+            "declared resident state pool",
+            "missing",
+            "state pool missing from StatePools",
+        )
+    })?;
+    let pool_base = pool.base_ptr();
+    let logical_bytes = u64::try_from(pool.logical_bytes()).map_err(|_| {
+        CudaError::verify(
+            format!("states.{state_name}"),
+            "pool logical bytes fitting in u64",
+            pool.logical_bytes().to_string(),
+            "state pool logical byte size exceeds u64",
+        )
+    })?;
+    let pool_end = pool_base.checked_add(logical_bytes).ok_or_else(|| {
+        CudaError::verify(
+            format!("states.{state_name}"),
+            "valid VMM state pool address range",
+            "overflow",
+            "state pool base + logical_bytes overflow",
+        )
+    })?;
+    let (plane_offset, plane_logical_bytes) = match pool.layout() {
+        VmmStateLayout::Paged { planes, .. } => {
+            let p = planes.get(state_name).ok_or_else(|| {
+                CudaError::verify(
+                    format!("states.{state_name}"),
+                    "declared paged plane",
+                    state_name,
+                    "paged plane missing from merged VMM state pool",
+                )
+            })?;
+            (p.byte_offset, p.logical_bytes)
+        }
+        VmmStateLayout::PerSeq { planes, .. } => {
+            let p = planes.get(state_name).ok_or_else(|| {
+                CudaError::verify(
+                    format!("states.{state_name}"),
+                    "declared per-seq plane",
+                    state_name,
+                    "per-seq plane missing from merged VMM state pool",
+                )
+            })?;
+            (p.byte_offset, p.logical_bytes)
+        }
+    };
+    let plane_end = plane_offset
+        .checked_add(plane_logical_bytes)
+        .ok_or_else(|| {
+            CudaError::verify(
+                format!("states.{state_name}"),
+                "valid intra-frame plane range",
+                "overflow",
+                "state plane offset + logical_bytes overflow",
+            )
+        })?;
+    if plane_logical_bytes == 0
+        || pool_base
+            .checked_add(plane_end)
+            .is_none_or(|end| end > pool_end)
+    {
+        return Err(CudaError::verify(
+            format!("states.{state_name}"),
+            format!("plane within pool range 0x{pool_base:x}..0x{pool_end:x}"),
+            format!("plane_offset={plane_offset}, logical_bytes={plane_logical_bytes}"),
+            "state plane exceeds merged VMM state pool bounds",
+        ));
+    }
+    Ok(PointerBacking::StridedPlane {
+        pool_base,
+        pool_end,
+        plane_offset,
+        plane_logical_bytes,
+    })
 }
 
 pub(super) fn compile_kernel_arg(
     env: &CallCompileEnv<'_>,
     arg: &KernelArg,
     used_vars: &mut BTreeSet<usize>,
+    next_arg_idx: &mut u16,
 ) -> Result<CompiledArg, CudaError> {
     let num_vars = env.graph.vars.len();
     match arg {
-        KernelArg::Slice(slice) => compile_resource_slice(env, slice, used_vars),
+        KernelArg::Slice(slice) => compile_resource_slice(env, slice, used_vars, next_arg_idx),
         KernelArg::Dim { expr, dtype } => {
             let width_bytes = dtype.scalar_bytes().unwrap_or(8) as usize;
             Ok(CompiledArg::Scalar {
@@ -291,7 +401,7 @@ pub(super) fn compile_kernel_arg(
         KernelArg::Pack(pack) => {
             let mut fields = Vec::with_capacity(pack.fields.len());
             for f in &pack.fields {
-                let compiled_val = compile_kernel_arg(env, &f.value, used_vars)?;
+                let compiled_val = compile_kernel_arg(env, &f.value, used_vars, next_arg_idx)?;
                 fields.push(CompiledPackField {
                     byte_offset: f.byte_offset as usize,
                     width_bytes: f.width_bytes as usize,
@@ -304,8 +414,12 @@ pub(super) fn compile_kernel_arg(
             })
         }
         KernelArg::TensorMap(tm) => {
-            let encoded = encode_tensormap_at_load(env, tm)?;
-            Ok(CompiledArg::TensorMap(Box::new(encoded)))
+            let arg_idx = take_arg_idx(next_arg_idx);
+            let (encoded, span) = encode_tensormap_at_load(env, tm, arg_idx)?;
+            Ok(CompiledArg::TensorMap {
+                map: Box::new(encoded),
+                span,
+            })
         }
     }
 }
@@ -314,30 +428,40 @@ fn compile_resource_slice(
     env: &CallCompileEnv<'_>,
     slice: &ResourceSlice,
     used_vars: &mut BTreeSet<usize>,
+    next_arg_idx: &mut u16,
 ) -> Result<CompiledArg, CudaError> {
     let num_vars = env.graph.vars.len();
     let launch_offset =
         substitute_and_compile(&slice.byte_offset, env.dim_bindings, num_vars, used_vars)?;
+    let is_write = resource_is_write(env.op, slice.resource)?;
+    let arg_idx = take_arg_idx(next_arg_idx);
     match slice.resource {
         OpResource::Param(p_idx) => match env.call_args.get(p_idx.index()) {
             Some(CallArg::Buffer {
                 buf,
                 byte_offset: call_off,
-            }) => Ok(CompiledArg::Pointer {
-                base: env.buffer_base_ptrs[buf].clone(),
-                call_offset: compile_expr_track(call_off, num_vars, used_vars)?,
-                launch_offset,
-            }),
+            }) => {
+                let (base, size_bytes) = env.buffer_backings[buf].clone();
+                Ok(CompiledArg::Pointer {
+                    backing: PointerBacking::Contiguous { base, size_bytes },
+                    call_offset: compile_expr_track(call_off, num_vars, used_vars)?,
+                    launch_offset,
+                    arg_idx,
+                    is_write,
+                })
+            }
             Some(CallArg::State {
                 state,
                 byte_offset: call_off,
             }) => {
                 let state_name = &env.graph.states[state.index()].name;
-                let base_ptr = env.state_pools.state_base_ptr(state_name)?;
+                let backing = resolve_state_plane_backing(env.state_pools, state_name)?;
                 Ok(CompiledArg::Pointer {
-                    base: BasePtrSource::Fixed(base_ptr),
+                    backing,
                     call_offset: compile_expr_track(call_off, num_vars, used_vars)?,
                     launch_offset,
+                    arg_idx,
+                    is_write,
                 })
             }
             other => Err(CudaError::verify(
@@ -353,7 +477,7 @@ fn compile_resource_slice(
                 call: env.call_id,
                 local,
             };
-            let ptr = env.local_ptrs.get(&key).copied().ok_or_else(|| {
+            let (ptr, size_bytes) = env.local_backings.get(&key).copied().ok_or_else(|| {
                 CudaError::verify(
                     format!("ops.{}.local[{local}]", env.op.name),
                     "allocated workspace arena slot for op-local temporary",
@@ -362,9 +486,14 @@ fn compile_resource_slice(
                 )
             })?;
             Ok(CompiledArg::Pointer {
-                base: BasePtrSource::Fixed(ptr),
+                backing: PointerBacking::Contiguous {
+                    base: BasePtrSource::Fixed(ptr),
+                    size_bytes,
+                },
                 call_offset: CompiledScalarExpr::Const(0),
                 launch_offset,
+                arg_idx,
+                is_write,
             })
         }
     }
@@ -383,12 +512,15 @@ pub(super) fn compile_gemm_slice(
             Some(CallArg::Buffer {
                 buf,
                 byte_offset: call_off,
-            }) => Ok(CompiledGemmArg {
-                base: env.buffer_base_ptrs[buf].clone(),
-                call_offset: compile_expr_track(call_off, num_vars, used_vars)?,
-                launch_offset,
-                dtype: env.graph.buffers[buf.index()].dtype,
-            }),
+            }) => {
+                let (base, size_bytes) = env.buffer_backings[buf].clone();
+                Ok(CompiledGemmArg {
+                    backing: PointerBacking::Contiguous { base, size_bytes },
+                    call_offset: compile_expr_track(call_off, num_vars, used_vars)?,
+                    launch_offset,
+                    dtype: env.graph.buffers[buf.index()].dtype,
+                })
+            }
             other => Err(CudaError::verify(
                 format!("ops.{}.gemm.param[{p_idx}]", env.op.name),
                 "Buffer call argument",
@@ -402,7 +534,7 @@ pub(super) fn compile_gemm_slice(
                 call: env.call_id,
                 local,
             };
-            let ptr = env.local_ptrs.get(&key).copied().ok_or_else(|| {
+            let (ptr, size_bytes) = env.local_backings.get(&key).copied().ok_or_else(|| {
                 CudaError::verify(
                     format!("ops.{}.gemm.local[{local}]", env.op.name),
                     "allocated workspace arena slot",
@@ -411,7 +543,10 @@ pub(super) fn compile_gemm_slice(
                 )
             })?;
             Ok(CompiledGemmArg {
-                base: BasePtrSource::Fixed(ptr),
+                backing: PointerBacking::Contiguous {
+                    base: BasePtrSource::Fixed(ptr),
+                    size_bytes,
+                },
                 call_offset: CompiledScalarExpr::Const(0),
                 launch_offset,
                 dtype: env.op.locals[local.index()].dtype,
@@ -423,7 +558,8 @@ pub(super) fn compile_gemm_slice(
 fn encode_tensormap_at_load(
     env: &CallCompileEnv<'_>,
     tm: &TensorMapDecl,
-) -> Result<CUtensorMap, CudaError> {
+    arg_idx: u16,
+) -> Result<(CUtensorMap, ResolvedSpan), CudaError> {
     let (dev_major, _) = env.ctx.compute_capability();
     if dev_major < 9 {
         return Err(CudaError::cuda_driver(
@@ -434,10 +570,20 @@ fn encode_tensormap_at_load(
         ));
     }
 
-    let global_addr = match tm.base {
+    let is_write = resource_is_write(env.op, tm.base)?;
+    let footprint = tensormap_footprint_bytes(tm).ok_or_else(|| {
+        CudaError::verify(
+            format!("ops.{}.tensormap", env.op.name),
+            "computable non-zero TMA byte footprint",
+            "overflow or zero dim",
+            "failed to compute TMA TensorMap footprint",
+        )
+    })?;
+
+    let (backing, call_offset) = match tm.base {
         OpResource::Param(p_idx) => match env.call_args.get(p_idx.index()) {
             Some(CallArg::Buffer { buf, byte_offset }) => {
-                let BasePtrSource::Fixed(base) = env.buffer_base_ptrs[buf] else {
+                let (BasePtrSource::Fixed(base), size_bytes) = env.buffer_backings[buf] else {
                     return Err(CudaError::verify(
                         format!("ops.{}.tensormap({p_idx})", env.op.name),
                         "fixed-address buffer for load-time TMA encoding",
@@ -448,58 +594,20 @@ fn encode_tensormap_at_load(
                         "TMA TensorMap cannot target temporary Staging buffers",
                     ));
                 };
-                if !byte_offset.is_const() {
-                    return Err(CudaError::verify(
-                        format!("ops.{}.tensormap({p_idx}).byte_offset", env.op.name),
-                        "constant byte_offset for load-time TMA encoding",
-                        format!("{byte_offset:?}"),
-                        "load-time TMA TensorMap encoding requires a constant buffer byte_offset",
-                    ));
-                }
-                let off = byte_offset.eval_vars(&[]).map_err(|err| {
-                    CudaError::verify(
-                        format!("ops.{}.tensormap({p_idx}).byte_offset", env.op.name),
-                        "evaluatable constant byte_offset",
-                        err.to_string(),
-                        err.to_string(),
-                    )
-                })?;
-                base.checked_add(off).ok_or_else(|| {
-                    CudaError::verify(
-                        format!("ops.{}.tensormap({p_idx})", env.op.name),
-                        "valid device pointer",
-                        "overflow",
-                        "TMA base address + offset overflow",
-                    )
-                })?
+                let off = eval_const_tensormap_offset(env.op, p_idx, byte_offset)?;
+                (
+                    PointerBacking::Contiguous {
+                        base: BasePtrSource::Fixed(base),
+                        size_bytes,
+                    },
+                    CompiledScalarExpr::Const(off),
+                )
             }
             Some(CallArg::State { state, byte_offset }) => {
                 let st_name = &env.graph.states[state.index()].name;
-                let base = env.state_pools.state_base_ptr(st_name)?;
-                if !byte_offset.is_const() {
-                    return Err(CudaError::verify(
-                        format!("ops.{}.tensormap({p_idx}).byte_offset", env.op.name),
-                        "constant byte_offset for load-time TMA encoding",
-                        format!("{byte_offset:?}"),
-                        "load-time TMA TensorMap encoding requires a constant state byte_offset",
-                    ));
-                }
-                let off = byte_offset.eval_vars(&[]).map_err(|err| {
-                    CudaError::verify(
-                        format!("ops.{}.tensormap({p_idx}).byte_offset", env.op.name),
-                        "evaluatable constant byte_offset",
-                        err.to_string(),
-                        err.to_string(),
-                    )
-                })?;
-                base.checked_add(off).ok_or_else(|| {
-                    CudaError::verify(
-                        format!("ops.{}.tensormap({p_idx})", env.op.name),
-                        "valid device pointer",
-                        "overflow",
-                        "TMA state base address + offset overflow",
-                    )
-                })?
+                let backing = resolve_state_plane_backing(env.state_pools, st_name)?;
+                let off = eval_const_tensormap_offset(env.op, p_idx, byte_offset)?;
+                (backing, CompiledScalarExpr::Const(off))
             }
             other => {
                 return Err(CudaError::verify(
@@ -516,18 +624,45 @@ fn encode_tensormap_at_load(
                 call: env.call_id,
                 local,
             };
-            env.local_ptrs.get(&key).copied().ok_or_else(|| {
+            let (base, size_bytes) = env.local_backings.get(&key).copied().ok_or_else(|| {
                 CudaError::verify(
                     format!("ops.{}.tensormap(local[{local}])", env.op.name),
                     "allocated workspace arena slot",
                     "missing",
                     "op-local TMA base missing from workspace arena",
                 )
-            })?
+            })?;
+            (
+                PointerBacking::Contiguous {
+                    base: BasePtrSource::Fixed(base),
+                    size_bytes,
+                },
+                CompiledScalarExpr::Const(0),
+            )
         }
     };
 
-    encode_tiled_tensor_map(
+    let empty_sources = BTreeMap::new();
+    let eval = LaunchEvalCtx {
+        var_vals: &[],
+        derive_sources: &empty_sources,
+        err_ctx: LaunchErrCtx {
+            prog_name: env.prog_name,
+            call_idx: env.call_idx,
+            op_name: &env.op.name,
+        },
+    };
+    let (global_addr, span) = resolve_pointer_and_span(
+        &backing,
+        &call_offset,
+        &CompiledScalarExpr::Const(0),
+        Some(footprint),
+        arg_idx,
+        is_write,
+        eval,
+    )?;
+
+    let encoded = encode_tiled_tensor_map(
         env.ctx,
         &TiledTensorMapSpec {
             dtype: tm.dtype,
@@ -538,7 +673,31 @@ fn encode_tensormap_at_load(
             box_dims: &tm.box_dims,
             op_name: &env.op.name,
         },
-    )
+    )?;
+    Ok((encoded, span))
+}
+
+fn eval_const_tensormap_offset(
+    op: &OpDecl,
+    p_idx: makos_step::ParamIdx,
+    byte_offset: &DimExpr,
+) -> Result<u64, CudaError> {
+    if !byte_offset.is_const() {
+        return Err(CudaError::verify(
+            format!("ops.{}.tensormap({p_idx}).byte_offset", op.name),
+            "constant byte_offset for load-time TMA encoding",
+            format!("{byte_offset:?}"),
+            "load-time TMA TensorMap encoding requires a constant byte_offset",
+        ));
+    }
+    byte_offset.eval_vars(&[]).map_err(|err| {
+        CudaError::verify(
+            format!("ops.{}.tensormap({p_idx}).byte_offset", op.name),
+            "evaluatable constant byte_offset",
+            err.to_string(),
+            err.to_string(),
+        )
+    })
 }
 
 pub(super) fn required_pack_align(

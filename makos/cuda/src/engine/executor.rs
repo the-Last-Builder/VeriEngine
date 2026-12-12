@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::compile::CompiledGraph;
 use super::compiled::{
-    ArgStorage, CapturedGraph, CompiledCall, CompiledLaunchKind, InputStagingRing, resolve_base_ptr,
+    ArgStorage, CapturedGraph, CompiledCall, CompiledLaunchKind, InputStagingRing, LaunchErrCtx,
+    LaunchEvalCtx, resolve_gemm_launch,
 };
 use super::cublaslt::{CublasLtState, GemmCacheKey};
 use super::{PendingStep, VarHandle};
@@ -423,28 +424,17 @@ impl GraphExecutor {
                         continue;
                     }
                 }
-                if let CompiledLaunchKind::CublasLtGemm {
-                    trans_a,
-                    trans_b,
-                    accumulate,
-                    a,
-                    b,
-                    d,
-                    m,
-                    n,
-                    k,
-                } = &launch.kind
-                {
+                if let CompiledLaunchKind::CublasLtGemm(gemm) = &launch.kind {
                     let key = GemmCacheKey {
-                        a_dtype: a.dtype,
-                        b_dtype: b.dtype,
-                        d_dtype: d.dtype,
-                        trans_a: *trans_a,
-                        trans_b: *trans_b,
-                        accumulate: *accumulate,
-                        m: m.eval(var_vals),
-                        n: n.eval(var_vals),
-                        k: k.eval(var_vals),
+                        a_dtype: gemm.a.dtype,
+                        b_dtype: gemm.b.dtype,
+                        d_dtype: gemm.d.dtype,
+                        trans_a: gemm.trans_a,
+                        trans_b: gemm.trans_b,
+                        accumulate: gemm.accumulate,
+                        m: gemm.m.eval(var_vals),
+                        n: gemm.n.eval(var_vals),
+                        k: gemm.k.eval(var_vals),
                     };
                     blas.ensure_plan(key)?;
                 }
@@ -586,6 +576,15 @@ impl GraphExecutor {
         } else {
             None
         };
+        let eval = LaunchEvalCtx {
+            var_vals,
+            derive_sources,
+            err_ctx: LaunchErrCtx {
+                prog_name,
+                call_idx,
+                op_name: &call.op_name,
+            },
+        };
         for launch in &call.launches {
             if let Some(ref w) = launch.when {
                 let v = w.expr.eval(var_vals);
@@ -602,6 +601,7 @@ impl GraphExecutor {
                     shared_mem,
                     cluster,
                     pdl,
+                    all_spans_const,
                     args,
                 } => {
                     let gx_u64 = grid[0].eval(var_vals);
@@ -661,7 +661,7 @@ impl GraphExecutor {
                         ));
                     }
 
-                    let mut arg_storage = ArgStorage::build(args, var_vals, derive_sources)?;
+                    let mut arg_storage = ArgStorage::build(args, eval, !*all_spans_const)?;
                     let mut ptrs = arg_storage.kernel_param_ptrs();
                     let label = format!("programs.{prog_name}.calls[{call_idx}]");
                     func.launch(
@@ -678,17 +678,7 @@ impl GraphExecutor {
                         &mut ptrs,
                     )?;
                 }
-                CompiledLaunchKind::CublasLtGemm {
-                    trans_a,
-                    trans_b,
-                    accumulate,
-                    a,
-                    b,
-                    d,
-                    m,
-                    n,
-                    k,
-                } => {
+                CompiledLaunchKind::CublasLtGemm(gemm) => {
                     let blas = self.cublaslt.as_ref().ok_or_else(|| {
                         CudaError::cuda_driver(
                             "CublasLtState",
@@ -697,27 +687,26 @@ impl GraphExecutor {
                             "cuBLASLt state missing for CublasLtGemm launch",
                         )
                     })?;
-                    let a_ptr = resolve_base_ptr(&a.base, derive_sources)?
-                        .saturating_add(a.call_offset.eval(var_vals))
-                        .saturating_add(a.launch_offset.eval(var_vals));
-                    let b_ptr = resolve_base_ptr(&b.base, derive_sources)?
-                        .saturating_add(b.call_offset.eval(var_vals))
-                        .saturating_add(b.launch_offset.eval(var_vals));
-                    let d_ptr = resolve_base_ptr(&d.base, derive_sources)?
-                        .saturating_add(d.call_offset.eval(var_vals))
-                        .saturating_add(d.launch_offset.eval(var_vals));
+                    let resolved = resolve_gemm_launch(gemm, eval)?;
                     let key = GemmCacheKey {
-                        a_dtype: a.dtype,
-                        b_dtype: b.dtype,
-                        d_dtype: d.dtype,
-                        trans_a: *trans_a,
-                        trans_b: *trans_b,
-                        accumulate: *accumulate,
-                        m: m.eval(var_vals),
-                        n: n.eval(var_vals),
-                        k: k.eval(var_vals),
+                        a_dtype: gemm.a.dtype,
+                        b_dtype: gemm.b.dtype,
+                        d_dtype: gemm.d.dtype,
+                        trans_a: gemm.trans_a,
+                        trans_b: gemm.trans_b,
+                        accumulate: gemm.accumulate,
+                        m: resolved.m,
+                        n: resolved.n,
+                        k: resolved.k,
                     };
-                    blas.enqueue_matmul(key, a_ptr, b_ptr, d_ptr, lane_idx, stream)?;
+                    blas.enqueue_matmul(
+                        key,
+                        resolved.a_ptr,
+                        resolved.b_ptr,
+                        resolved.d_ptr,
+                        lane_idx,
+                        stream,
+                    )?;
                 }
             }
         }

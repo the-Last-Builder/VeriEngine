@@ -17,8 +17,9 @@ use super::abi::{
     resolve_and_verify_kernel_abi, substitute_and_compile,
 };
 use super::compiled::{
-    BasePtrSource, CompiledCall, CompiledLaunch, CompiledLaunchKind, CompiledProgram, CompiledWhen,
-    GraphBufferBacking, GraphBufferEntry,
+    BasePtrSource, CompiledCall, CompiledGemmLaunch, CompiledLaunch, CompiledLaunchKind,
+    CompiledProgram, CompiledWhen, GraphBufferBacking, GraphBufferEntry, LaunchErrCtx,
+    kernel_args_all_spans_const, validate_compiled_launch_const_spans,
 };
 use super::derive::{InitLivenessMap, InitStagingMap, extract_init_metadata};
 use crate::artifact::{
@@ -128,8 +129,8 @@ impl CompiledGraph {
             workspace_unshared_bytes,
             profile_buffers,
             buffer_index_map,
-            buffer_base_ptrs,
-            local_ptrs,
+            buffer_backings,
+            local_backings,
         ) = allocate_graph_buffers(&ctx, verified, weights, disable_workspace_reuse)?;
 
         // 3. Load & SHA-256-verify all declared kernel modules, checking SM compatibility.
@@ -177,8 +178,8 @@ impl CompiledGraph {
             &ctx,
             graph,
             state_pools,
-            &buffer_base_ptrs,
-            &local_ptrs,
+            &buffer_backings,
+            &local_backings,
             &resolved_funcs,
         )?;
 
@@ -350,8 +351,8 @@ type AllocatedGraphBuffers = (
     usize,
     Vec<GraphBufferEntry>,
     BTreeMap<String, usize>,
-    BTreeMap<BufId, BasePtrSource>,
-    BTreeMap<CallLocalKey, u64>,
+    BTreeMap<BufId, (BasePtrSource, u64)>,
+    BTreeMap<CallLocalKey, (u64, u64)>,
 );
 
 fn allocate_graph_buffers(
@@ -388,7 +389,7 @@ fn allocate_graph_buffers(
 
     let mut profile_buffers = Vec::new();
     let mut buffer_index_map = BTreeMap::new();
-    let mut buffer_base_ptrs: BTreeMap<BufId, BasePtrSource> = BTreeMap::new();
+    let mut buffer_backings: BTreeMap<BufId, (BasePtrSource, u64)> = BTreeMap::new();
 
     for (idx, decl) in graph.buffers.iter().enumerate() {
         let buf_id = BufId(u32::try_from(idx).map_err(|_| {
@@ -427,7 +428,8 @@ fn allocate_graph_buffers(
                         "weight buffer missing from WeightStore",
                     )
                 })?;
-                buffer_base_ptrs.insert(buf_id, BasePtrSource::Fixed(w.device_ptr()));
+                let w_bytes = u64::try_from(w.size_bytes()).unwrap_or(max_bytes);
+                buffer_backings.insert(buf_id, (BasePtrSource::Fixed(w.device_ptr()), w_bytes));
             }
             BufferKind::Carry => {
                 let c = weights.carry(name).ok_or_else(|| {
@@ -438,10 +440,14 @@ fn allocate_graph_buffers(
                         "carry buffer missing from WeightStore",
                     )
                 })?;
-                buffer_base_ptrs.insert(buf_id, BasePtrSource::Fixed(c.device_ptr()));
+                let c_bytes = u64::try_from(c.size_bytes()).unwrap_or(max_bytes);
+                buffer_backings.insert(buf_id, (BasePtrSource::Fixed(c.device_ptr()), c_bytes));
             }
             BufferKind::Staging => {
-                buffer_base_ptrs.insert(buf_id, BasePtrSource::DeriveSource(name.clone()));
+                buffer_backings.insert(
+                    buf_id,
+                    (BasePtrSource::DeriveSource(name.clone()), max_bytes),
+                );
             }
             BufferKind::Workspace => {
                 if let (Some(plan), Some(arena)) = (ws_plan.as_ref(), workspace_arena.as_ref())
@@ -455,7 +461,17 @@ fn allocate_graph_buffers(
                             "workspace arena offset exceeds usize",
                         )
                     })?;
-                    let ptr = arena.device_ptr() + slot.offset_bytes;
+                    let ptr = arena
+                        .device_ptr()
+                        .checked_add(slot.offset_bytes)
+                        .ok_or_else(|| {
+                            CudaError::verify(
+                                format!("buffers.{name}.arena_offset"),
+                                "valid workspace slice address",
+                                "overflow",
+                                "workspace arena base + slot offset overflow",
+                            )
+                        })?;
                     let p_idx = profile_buffers.len();
                     profile_buffers.push(GraphBufferEntry {
                         name: name.clone(),
@@ -466,10 +482,11 @@ fn allocate_graph_buffers(
                         },
                     });
                     buffer_index_map.insert(name.clone(), p_idx);
-                    buffer_base_ptrs.insert(buf_id, BasePtrSource::Fixed(ptr));
+                    buffer_backings.insert(buf_id, (BasePtrSource::Fixed(ptr), max_bytes));
                 } else {
                     let buf = DeviceBuffer::alloc_zeroed(Arc::clone(ctx), size_usize)?;
                     let ptr = buf.device_ptr();
+                    let buf_bytes = u64::try_from(buf.size_bytes()).unwrap_or(max_bytes);
                     workspace_allocated_bytes =
                         workspace_allocated_bytes.saturating_add(size_usize);
                     workspace_unshared_bytes = workspace_unshared_bytes.saturating_add(size_usize);
@@ -480,12 +497,13 @@ fn allocate_graph_buffers(
                         backing: GraphBufferBacking::Owned(buf),
                     });
                     buffer_index_map.insert(name.clone(), p_idx);
-                    buffer_base_ptrs.insert(buf_id, BasePtrSource::Fixed(ptr));
+                    buffer_backings.insert(buf_id, (BasePtrSource::Fixed(ptr), buf_bytes));
                 }
             }
             BufferKind::Io(_) | BufferKind::Peer { .. } => {
                 let buf = DeviceBuffer::alloc_zeroed(Arc::clone(ctx), size_usize)?;
                 let ptr = buf.device_ptr();
+                let buf_bytes = u64::try_from(buf.size_bytes()).unwrap_or(max_bytes);
                 let p_idx = profile_buffers.len();
                 profile_buffers.push(GraphBufferEntry {
                     name: name.clone(),
@@ -493,7 +511,7 @@ fn allocate_graph_buffers(
                     backing: GraphBufferBacking::Owned(buf),
                 });
                 buffer_index_map.insert(name.clone(), p_idx);
-                buffer_base_ptrs.insert(buf_id, BasePtrSource::Fixed(ptr));
+                buffer_backings.insert(buf_id, (BasePtrSource::Fixed(ptr), buf_bytes));
             }
         }
     }
@@ -501,11 +519,22 @@ fn allocate_graph_buffers(
     // Bind every call-scoped op-local temporary into the shared workspace arena (or allocate
     // dedicated buffers when workspace reuse is disabled for span debugging).
     let mut unshared_locals = Vec::new();
-    let mut local_ptrs: BTreeMap<CallLocalKey, u64> = BTreeMap::new();
+    let mut local_backings: BTreeMap<CallLocalKey, (u64, u64)> = BTreeMap::new();
 
     if let (Some(plan), Some(arena)) = (ws_plan.as_ref(), workspace_arena.as_ref()) {
         for (&key, slot) in &plan.local_slots {
-            local_ptrs.insert(key, arena.device_ptr() + slot.offset_bytes);
+            let ptr = arena
+                .device_ptr()
+                .checked_add(slot.offset_bytes)
+                .ok_or_else(|| {
+                    CudaError::verify(
+                        "workspace_arena.local_offset",
+                        "valid op-local workspace slice address",
+                        "overflow",
+                        "workspace arena base + local slot offset overflow",
+                    )
+                })?;
+            local_backings.insert(key, (ptr, slot.size_bytes));
         }
     } else {
         for (p_idx, prog) in graph.programs.iter().enumerate() {
@@ -547,11 +576,12 @@ fn allocate_graph_buffers(
                     })?;
                     let buf = DeviceBuffer::alloc_zeroed(Arc::clone(ctx), size_usize.max(1))?;
                     let ptr = buf.device_ptr();
+                    let buf_bytes = u64::try_from(buf.size_bytes()).unwrap_or(bytes.max(1));
                     workspace_allocated_bytes =
                         workspace_allocated_bytes.saturating_add(size_usize);
                     workspace_unshared_bytes = workspace_unshared_bytes.saturating_add(size_usize);
                     unshared_locals.push(buf);
-                    local_ptrs.insert(
+                    local_backings.insert(
                         CallLocalKey {
                             program: pid,
                             call: call.id,
@@ -564,7 +594,7 @@ fn allocate_graph_buffers(
                                 )
                             })?),
                         },
-                        ptr,
+                        (ptr, buf_bytes),
                     );
                 }
             }
@@ -578,8 +608,8 @@ fn allocate_graph_buffers(
         workspace_unshared_bytes,
         profile_buffers,
         buffer_index_map,
-        buffer_base_ptrs,
-        local_ptrs,
+        buffer_backings,
+        local_backings,
     ))
 }
 
@@ -775,8 +805,8 @@ fn compile_programs(
     ctx: &CudaContext,
     graph: &StepGraph,
     state_pools: &StatePools,
-    buffer_base_ptrs: &BTreeMap<BufId, BasePtrSource>,
-    local_ptrs: &BTreeMap<CallLocalKey, u64>,
+    buffer_backings: &BTreeMap<BufId, (BasePtrSource, u64)>,
+    local_backings: &BTreeMap<CallLocalKey, (u64, u64)>,
     resolved_funcs: &BTreeMap<(OpId, usize), CudaFunction>,
 ) -> Result<CompiledProgramsOutput, CudaError> {
     let mut programs = Vec::with_capacity(graph.programs.len());
@@ -818,12 +848,14 @@ fn compile_programs(
                 ctx,
                 graph,
                 pid,
+                prog_name: &prog_decl.name,
+                call_idx,
                 call_id: call.id,
                 op: op_decl,
                 call_args: &call.args,
                 dim_bindings: &dim_bindings,
-                buffer_base_ptrs,
-                local_ptrs,
+                buffer_backings,
+                local_backings,
                 state_pools,
             };
 
@@ -881,9 +913,16 @@ fn compile_programs(
                             &mut used_var_set,
                         )?;
                         let mut compiled_args = Vec::with_capacity(args.len());
+                        let mut next_arg_idx = 0u16;
                         for arg in args {
-                            compiled_args.push(compile_kernel_arg(&env, arg, &mut used_var_set)?);
+                            compiled_args.push(compile_kernel_arg(
+                                &env,
+                                arg,
+                                &mut used_var_set,
+                                &mut next_arg_idx,
+                            )?);
                         }
+                        let all_spans_const = kernel_args_all_spans_const(&compiled_args);
                         CompiledLaunchKind::Kernel {
                             func,
                             grid: c_grid,
@@ -891,6 +930,7 @@ fn compile_programs(
                             shared_mem: c_smem,
                             cluster: *cluster,
                             pdl: *pdl,
+                            all_spans_const,
                             args: compiled_args,
                         }
                     }
@@ -914,7 +954,7 @@ fn compile_programs(
                             substitute_and_compile(n, &dim_bindings, num_vars, &mut used_var_set)?;
                         let ck =
                             substitute_and_compile(k, &dim_bindings, num_vars, &mut used_var_set)?;
-                        CompiledLaunchKind::CublasLtGemm {
+                        CompiledLaunchKind::CublasLtGemm(Box::new(CompiledGemmLaunch {
                             trans_a: *trans_a,
                             trans_b: *trans_b,
                             accumulate: *accumulate,
@@ -924,7 +964,7 @@ fn compile_programs(
                             m: cm,
                             n: cn,
                             k: ck,
-                        }
+                        }))
                     }
                     LaunchAction::Collective { op, .. } => {
                         return Err(CudaError::verify(
@@ -939,10 +979,19 @@ fn compile_programs(
                     }
                 };
 
-                compiled_launches.push(CompiledLaunch {
+                let compiled_launch = CompiledLaunch {
                     when: compiled_when,
                     kind,
-                });
+                };
+                validate_compiled_launch_const_spans(
+                    &compiled_launch,
+                    LaunchErrCtx {
+                        prog_name: &prog_decl.name,
+                        call_idx,
+                        op_name: &op_decl.name,
+                    },
+                )?;
+                compiled_launches.push(compiled_launch);
             }
 
             let after_indices: Vec<usize> = call

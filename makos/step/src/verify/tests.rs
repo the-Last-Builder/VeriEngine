@@ -501,3 +501,509 @@ fn paged_state_accepts_non_128b_multiple_logical_plane_sizes() {
         .verify()
         .expect("PagedFrameLayout pads each plane start to 128B and merged frame to 4096B");
 }
+
+#[test]
+fn rejects_writable_same_buffer_aliasing_and_collects_all_pairs() {
+    let mut g = StepBuilder::new();
+    let io_buf = g.inout("io_buf", DType::F32, [64]);
+    let out_buf = g.output("out_buf", DType::F32, [64]);
+    let m0 = g.module("m0", sha('a'), "m0.cubin", ModuleKind::Cubin, "sm_120");
+
+    // Three parameters: (In, Out, InOut) all bound to `io_buf` in one call.
+    // All three pairs (0,1), (0,2), (1,2) have at least one writer and must be reported together.
+    let op_three = g.op("three_way", |op| {
+        let a = op.buf("a", DType::F32, Access::In);
+        let b = op.buf("b", DType::F32, Access::Out);
+        let c = op.buf("c", DType::F32, Access::InOut);
+        op.kernel_1d(
+            m0,
+            "k_three",
+            1u64,
+            32,
+            vec![
+                KernelArg::param(a),
+                KernelArg::param(b),
+                KernelArg::param(c),
+            ],
+        );
+    });
+    // Two Out parameters both bound to `out_buf`.
+    let op_two_out = g.op("two_out", |op| {
+        let d0 = op.buf("d0", DType::F32, Access::Out);
+        let d1 = op.buf("d1", DType::F32, Access::Out);
+        op.kernel_1d(
+            m0,
+            "k_two_out",
+            1u64,
+            32,
+            vec![KernelArg::param(d0), KernelArg::param(d1)],
+        );
+    });
+
+    g.step_program("forward", true, |p| {
+        p.call(op_three, |c| {
+            c.buf(io_buf).buf(io_buf).buf(io_buf);
+        });
+        p.call(op_two_out, |c| {
+            c.buf(out_buf).buf(out_buf);
+        });
+    });
+
+    let errs = g.verify().unwrap_err();
+    assert!(
+        errs.diagnostics
+            .iter()
+            .any(|d| d.subject == "programs.forward.calls[0].args[0,1]")
+    );
+    assert!(
+        errs.diagnostics
+            .iter()
+            .any(|d| d.subject == "programs.forward.calls[0].args[0,2]")
+    );
+    assert!(
+        errs.diagnostics
+            .iter()
+            .any(|d| d.subject == "programs.forward.calls[0].args[1,2]")
+    );
+    assert!(
+        errs.diagnostics
+            .iter()
+            .any(|d| d.subject == "programs.forward.calls[1].args[0,1]")
+    );
+}
+
+#[test]
+fn rejects_writable_same_state_aliasing_and_allows_read_only_sharing() {
+    // Reject (In, Out) on same state even with distinct byte_offsets.
+    let mut bad = StepBuilder::new();
+    let st = bad.paged_state("kv", 64, 4);
+    let m0 = bad.module("m0", sha('b'), "m0.cubin", ModuleKind::Cubin, "sm_120");
+    let bad_op = bad.op("copy_state", |op| {
+        let s_in = op.state("s_in", Access::In);
+        let s_out = op.state("s_out", Access::Out);
+        op.kernel_1d(
+            m0,
+            "k_st",
+            1u64,
+            32,
+            vec![KernelArg::param(s_in), KernelArg::param(s_out)],
+        );
+    });
+    bad.step_program("forward", true, |p| {
+        p.call(bad_op, |c| {
+            c.state_at(st, 0).state_at(st, 128);
+        });
+    });
+    let errs = bad.verify().unwrap_err();
+    assert!(
+        errs.diagnostics
+            .iter()
+            .any(|d| d.subject == "programs.forward.calls[0].args[0,1]"
+                && d.message.contains("state pool"))
+    );
+
+    // Allow (In, In) sharing on the same buffer and the same state.
+    let mut good = StepBuilder::new();
+    let x = good.input("in_x", DType::F32, [32]);
+    let y = good.output("out_y", DType::F32, [32]);
+    let st_ro = good.paged_state("kv_ro", 64, 4);
+    let m1 = good.module("m1", sha('c'), "m1.cubin", ModuleKind::Cubin, "sm_120");
+    let share_op = good.op("dot_self", |op| {
+        let a = op.buf("a", DType::F32, Access::In);
+        let b = op.buf("b", DType::F32, Access::In);
+        let s0 = op.state("s0", Access::In);
+        let s1 = op.state("s1", Access::In);
+        let out = op.buf("out", DType::F32, Access::Out);
+        op.kernel_1d(
+            m1,
+            "k_dot",
+            1u64,
+            32,
+            vec![
+                KernelArg::param(a),
+                KernelArg::param(b),
+                KernelArg::param(s0),
+                KernelArg::param(s1),
+                KernelArg::param(out),
+            ],
+        );
+    });
+    good.step_program("forward", true, |p| {
+        p.call(share_op, |c| {
+            c.buf(x).buf(x).state(st_ro).state(st_ro).buf(y);
+        });
+    });
+    assert!(good.verify().is_ok());
+}
+
+#[test]
+fn rejects_bare_kernel_writable_buffer_aliasing_even_with_distinct_offsets() {
+    let mut g = StepBuilder::new();
+    let buf = g.inout("shared", DType::F32, [64]);
+    let m0 = g.module("m0", sha('d'), "m0.cubin", ModuleKind::Cubin, "sm_120");
+    let op = g.op("slice_copy", |op| {
+        let src = op.buf("src", DType::F32, Access::In);
+        let dst = op.buf("dst", DType::F32, Access::Out);
+        op.kernel_1d(
+            m0,
+            "k_copy",
+            1u64,
+            32,
+            vec![KernelArg::param(src), KernelArg::param(dst)],
+        );
+    });
+    g.step_program("forward", true, |p| {
+        p.call(op, |c| {
+            // Distinct offsets (0 vs 128), yet bare KernelArg::Slice has unknown byte length.
+            c.buf_at(buf, 0).buf_at(buf, 128);
+        });
+    });
+    let errs = g.verify().unwrap_err();
+    assert!(
+        errs.diagnostics
+            .iter()
+            .any(|d| d.subject == "programs.forward.calls[0].args[0,1]"
+                && d.message.contains("shared buffer"))
+    );
+}
+
+#[test]
+fn allows_disjoint_slices_and_rejects_overlaps_for_gemm_collective_and_tensormap() {
+    // 1. Disjoint constant-offset slices of one buffer in Gemm and Collective succeed.
+    let mut ok_graph = StepBuilder::new();
+    let tp = ok_graph.group("tp", 2);
+    let w = ok_graph.weight("w", DType::F32, [4, 4]);
+    let buf = ok_graph.inout("scratch", DType::F32, [32]); // 128 bytes: [0..64) and [64..128)
+    let gemm_op = ok_graph.op("gemm_split", |op| {
+        let a = op.buf("a", DType::F32, Access::In);
+        let b = op.buf("b", DType::F32, Access::In);
+        let d = op.buf("d", DType::F32, Access::Out);
+        op.gemm(
+            ResourceSlice::param(a),
+            ResourceSlice::param(b),
+            ResourceSlice::param(d),
+            4u64,
+            4u64,
+            4u64,
+        );
+    });
+    let coll_op = ok_graph.op("coll_split", |op| {
+        let src = op.buf("src", DType::F32, Access::In);
+        let dst = op.buf("dst", DType::F32, Access::Out);
+        op.collective(
+            CollectiveOp::AllReduce,
+            tp,
+            ResourceSlice::param(src),
+            ResourceSlice::param(dst),
+            16u64,
+        );
+    });
+    ok_graph.step_program("forward", false, |p| {
+        p.call(gemm_op, |c| {
+            c.buf_at(buf, 0).buf(w).buf_at(buf, 64);
+        });
+        p.call(coll_op, |c| {
+            c.buf_at(buf, 0).buf_at(buf, 64);
+        });
+    });
+    assert!(ok_graph.verify().is_ok());
+
+    // 2. Overlapping call_args slices in Gemm rejected.
+    let mut bad_call_args = StepBuilder::new();
+    let w2 = bad_call_args.weight("w", DType::F32, [4, 4]);
+    let buf2 = bad_call_args.inout("scratch", DType::F32, [32]);
+    let gemm_op2 = bad_call_args.op("gemm_split", |op| {
+        let a = op.buf("a", DType::F32, Access::In);
+        let b = op.buf("b", DType::F32, Access::In);
+        let d = op.buf("d", DType::F32, Access::Out);
+        op.gemm(
+            ResourceSlice::param(a),
+            ResourceSlice::param(b),
+            ResourceSlice::param(d),
+            4u64,
+            4u64,
+            4u64,
+        );
+    });
+    bad_call_args.step_program("forward", true, |p| {
+        p.call(gemm_op2, |c| {
+            // [0..64) overlaps [32..96)
+            c.buf_at(buf2, 0).buf(w2).buf_at(buf2, 32);
+        });
+    });
+    let errs = bad_call_args.verify().unwrap_err();
+    assert!(
+        errs.diagnostics
+            .iter()
+            .any(|d| d.subject == "programs.forward.calls[0].args[0,2]")
+    );
+
+    // 3. Same-resource Gemm aliasing (d overlaps a and b on an InOut param / Local) rejected,
+    //    while disjoint offsets on the same InOut param / Local succeed.
+    let mut bad_gemm_same = StepBuilder::new();
+    let buf3 = bad_gemm_same.inout("buf3", DType::F32, [32]);
+    let bad_inout_gemm = bad_gemm_same.op("gemm_inout_overlap", |op| {
+        let io = op.buf("io", DType::F32, Access::InOut);
+        let tmp = op.local("tmp", DType::F32, [32]);
+        // First launch: d overlaps both a and b on `io`.
+        op.gemm(
+            ResourceSlice::param(io).at_byte_offset(0u64),
+            ResourceSlice::param(io).at_byte_offset(16u64),
+            ResourceSlice::param(io).at_byte_offset(32u64),
+            4u64,
+            4u64,
+            4u64,
+        );
+        // Second launch: d overlaps a on `tmp` local.
+        op.gemm(
+            ResourceSlice::local(tmp).at_byte_offset(0u64),
+            ResourceSlice::param(io).at_byte_offset(0u64),
+            ResourceSlice::local(tmp).at_byte_offset(32u64),
+            4u64,
+            4u64,
+            4u64,
+        );
+    });
+    bad_gemm_same.step_program("forward", true, |p| {
+        p.call(bad_inout_gemm, |c| {
+            c.buf(buf3);
+        });
+    });
+    let errs_same = bad_gemm_same.verify().unwrap_err();
+    assert!(
+        errs_same
+            .diagnostics
+            .iter()
+            .any(|d| d.subject == "programs.forward.calls[0].launches[0].d"
+                && d.message.contains("input `a`"))
+    );
+    assert!(
+        errs_same
+            .diagnostics
+            .iter()
+            .any(|d| d.subject == "programs.forward.calls[0].launches[0].d"
+                && d.message.contains("input `b`"))
+    );
+    assert!(
+        errs_same
+            .diagnostics
+            .iter()
+            .any(|d| d.subject == "programs.forward.calls[0].launches[1].d"
+                && d.message.contains("input `a`"))
+    );
+
+    let mut good_gemm_same = StepBuilder::new();
+    let buf4 = good_gemm_same.inout("buf4", DType::F32, [32]);
+    let ok_inout_gemm = good_gemm_same.op("gemm_inout_disjoint", |op| {
+        let io = op.buf("io", DType::F32, Access::InOut);
+        // a and b both read [0..64), d writes [64..128) -> provably disjoint!
+        op.gemm(
+            ResourceSlice::param(io).at_byte_offset(0u64),
+            ResourceSlice::param(io).at_byte_offset(0u64),
+            ResourceSlice::param(io).at_byte_offset(64u64),
+            4u64,
+            4u64,
+            4u64,
+        );
+    });
+    good_gemm_same.step_program("forward", true, |p| {
+        p.call(ok_inout_gemm, |c| {
+            c.buf(buf4);
+        });
+    });
+    assert!(good_gemm_same.verify().is_ok());
+
+    // 4. Disjoint TensorMap footprints on one buffer succeed; overlapping TensorMaps fail.
+    let build_tm = |dst_offset: u64| {
+        let mut g = StepBuilder::new();
+        let buf = g.inout("tm_buf", DType::F32, [32, 16]); // 2048 bytes
+        let m0 = g.module("m0", sha('e'), "m0.cubin", ModuleKind::Cubin, "sm_120");
+        let op = g.op("tm_copy", |op| {
+            let s = op.buf("s", DType::F32, Access::In);
+            let d = op.buf("d", DType::F32, Access::Out);
+            let tm_s = TensorMapDecl {
+                base: OpResource::Param(s),
+                dtype: DType::F32,
+                dims: vec![16, 16],
+                box_dims: vec![16, 16],
+                strides: vec![64],
+                swizzle: SwizzleMode::None,
+            };
+            let tm_d = TensorMapDecl {
+                base: OpResource::Param(d),
+                dtype: DType::F32,
+                dims: vec![16, 16],
+                box_dims: vec![16, 16],
+                strides: vec![64],
+                swizzle: SwizzleMode::None,
+            };
+            op.kernel_1d(
+                m0,
+                "k_tm",
+                1u64,
+                32,
+                vec![KernelArg::TensorMap(tm_s), KernelArg::TensorMap(tm_d)],
+            );
+        });
+        g.step_program("forward", true, |p| {
+            p.call(op, |c| {
+                c.buf_at(buf, 0).buf_at(buf, dst_offset);
+            });
+        });
+        g.verify()
+    };
+    assert!(build_tm(1024).is_ok());
+    assert!(
+        build_tm(512)
+            .unwrap_err()
+            .diagnostics
+            .iter()
+            .any(|d| d.subject == "programs.forward.calls[0].args[0,1]")
+    );
+
+    // 5. Dynamic DimExpr upper/lower bounds in Gemm: disjoint across all legal vars passes,
+    //    potentially overlapping across legal vars fails.
+    let build_dyn_gemm = |dst_offset: u64| {
+        let mut g = StepBuilder::new();
+        let tokens = g.var("tokens", 16);
+        let w = g.weight("w", DType::F32, [4, 4]);
+        let buf = g.inout("dyn_buf", DType::F32, [DimExpr::Const(128)]); // 512 bytes
+        let op = g.op("dyn_gemm", |op| {
+            let a = op.buf("a", DType::F32, Access::In);
+            let b = op.buf("b", DType::F32, Access::In);
+            let d = op.buf("d", DType::F32, Access::Out);
+            let m = op.dim("m");
+            op.gemm(
+                ResourceSlice::param(a),
+                ResourceSlice::param(b),
+                ResourceSlice::param(d),
+                m,
+                4u64,
+                4u64,
+            );
+        });
+        g.step_program("forward", true, |p| {
+            p.call(op, |c| {
+                c.buf_at(buf, 0).buf(w).buf_at(buf, dst_offset).dim(tokens);
+            });
+        });
+        g.verify()
+    };
+    // max_end(a) = 16 * 4 * 4 = 256; d at 256 is [256..512) -> provably disjoint.
+    assert!(build_dyn_gemm(256).is_ok());
+    // d at 128 is [128..384) -> overlaps a for tokens > 8.
+    assert!(
+        build_dyn_gemm(128)
+            .unwrap_err()
+            .diagnostics
+            .iter()
+            .any(|d| d.subject == "programs.forward.calls[0].args[0,2]")
+    );
+}
+
+#[test]
+fn rejects_duplicate_writable_op_resource_in_kernel_launch_and_allows_read_only() {
+    // 1. Passing `[Slice(p0, 0), Slice(p0, 0)]` on a single InOut param `p0` (and packed
+    //    duplicate on a Local or Slice+TensorMap on writable param) MUST be rejected.
+    let mut bad = StepBuilder::new();
+    let io_buf = bad.inout("io", DType::F32, [16, 16]);
+    let m0 = bad.module("m0", sha('f'), "m0.cubin", ModuleKind::Cubin, "sm_120");
+    let bad_op = bad.op("dup_writable", |op| {
+        let p0 = op.buf("p0", DType::F32, Access::InOut);
+        let tmp = op.local("tmp", DType::F32, [16, 16]);
+        // Launch 0: `[Slice(p0, 0), Slice(p0, 0)]`
+        op.kernel_1d(
+            m0,
+            "k_dup_slice",
+            1u64,
+            32,
+            vec![KernelArg::param(p0), KernelArg::param(p0)],
+        );
+        // Launch 1: `Slice(p0)` + packed `TensorMap(p0)` on writable `p0`
+        let tm_p0 = TensorMapDecl {
+            base: OpResource::Param(p0),
+            dtype: DType::F32,
+            dims: vec![16, 16],
+            box_dims: vec![16, 16],
+            strides: vec![64],
+            swizzle: SwizzleMode::None,
+        };
+        let pack_tm = PackStruct {
+            total_bytes: 128,
+            fields: vec![PackField {
+                byte_offset: 0,
+                width_bytes: 128,
+                value: Box::new(KernelArg::TensorMap(tm_p0)),
+            }],
+        };
+        op.kernel_1d(
+            m0,
+            "k_slice_and_tm",
+            1u64,
+            32,
+            vec![KernelArg::param(p0), KernelArg::Pack(pack_tm)],
+        );
+        // Launch 2: duplicate writable `Local(tmp)` slices
+        op.kernel_1d(
+            m0,
+            "k_dup_local",
+            1u64,
+            32,
+            vec![KernelArg::local(tmp), KernelArg::local(tmp)],
+        );
+    });
+    bad.step_program("forward", true, |p| {
+        p.call(bad_op, |c| {
+            c.buf(io_buf);
+        });
+    });
+    let errs = bad.verify().unwrap_err();
+    assert!(
+        errs.diagnostics
+            .iter()
+            .any(|d| d.subject == "programs.forward.calls[0].launches[0] (args[0], args[1])")
+    );
+    assert!(errs.diagnostics.iter().any(|d| {
+        d.subject == "programs.forward.calls[0].launches[1] (args[0], args[1].fields[0])"
+    }));
+    assert!(
+        errs.diagnostics
+            .iter()
+            .any(|d| d.subject == "programs.forward.calls[0].launches[2] (args[0], args[1])")
+    );
+
+    // 2. Passing `[Slice(in_p, 0), TensorMap(in_p)]` on a read-only `In` param is allowed.
+    let mut good = StepBuilder::new();
+    let x = good.input("in_x", DType::F32, [16, 16]);
+    let y = good.output("out_y", DType::F32, [16, 16]);
+    let m1 = good.module("m1", sha('1'), "m1.cubin", ModuleKind::Cubin, "sm_120");
+    let good_op = good.op("ro_slice_and_tm", |op| {
+        let in_p = op.buf("in_p", DType::F32, Access::In);
+        let out_p = op.buf("out_p", DType::F32, Access::Out);
+        let tm_in = TensorMapDecl {
+            base: OpResource::Param(in_p),
+            dtype: DType::F32,
+            dims: vec![16, 16],
+            box_dims: vec![16, 16],
+            strides: vec![64],
+            swizzle: SwizzleMode::None,
+        };
+        op.kernel_1d(
+            m1,
+            "k_ro_both",
+            1u64,
+            32,
+            vec![
+                KernelArg::param(in_p),
+                KernelArg::TensorMap(tm_in),
+                KernelArg::param(out_p),
+            ],
+        );
+    });
+    good.step_program("forward", true, |p| {
+        p.call(good_op, |c| {
+            c.buf(x).buf(y);
+        });
+    });
+    assert!(good.verify().is_ok());
+}

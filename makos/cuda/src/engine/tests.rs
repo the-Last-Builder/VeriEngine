@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use makos_step::{
     Access, DType, DimExpr, ErrorCategory, KernelArg, LaunchAction, LaunchSpec, ModuleId, OpDecl,
     OpParam, OpResource, PackField, PackStruct, ParamIdx, ParamKind, SwizzleMode, TensorMapDecl,
@@ -6,10 +8,17 @@ use makos_step::{
 
 use super::abi::{ExpectedParamSpec, check_param_abi_match, expected_kernel_param_layout};
 use super::compile::{effective_launch_shared_mem_bound, requires_non_portable_cluster_optin};
-use super::compiled::AlignedPackBuf;
+use super::compiled::{
+    AlignedPackBuf, ArgStorage, BasePtrSource, CompiledArg, CompiledGemmArg, CompiledGemmLaunch,
+    CompiledLaunch, CompiledLaunchKind, CompiledPackField, CompiledScalarExpr, LaunchErrCtx,
+    LaunchEvalCtx, PointerBacking, ResolvedSpan, SpanCollector, SpanGeom,
+    kernel_args_all_spans_const, resolve_gemm_launch, resolve_pointer_and_span,
+    validate_compiled_launch_const_spans,
+};
 use super::*;
 use crate::cache::CacheSession;
 use crate::state_pool::StatePools;
+use crate::sys::CUtensorMap;
 
 #[test]
 fn abi_layout_checker_reports_exact_param_count_width_and_alignment_mismatches() {
@@ -208,4 +217,515 @@ fn effective_launch_shared_mem_bound_respects_when_range_and_cluster_optin_thres
     assert!(requires_non_portable_cluster_optin(Some([16, 1, 1])));
     assert!(requires_non_portable_cluster_optin(Some([4, 4, 1])));
     assert!(requires_non_portable_cluster_optin(Some([3, 3, 1])));
+}
+
+#[test]
+fn resolved_span_detects_contiguous_and_strided_plane_conflicts_accurately() {
+    // 1. Contiguous vs Contiguous: overlapping writable fails (even for identical arg_idx/same
+    //    underlying writable resource), disjoint passes, (In, In) sharing passes.
+    let c_read = ResolvedSpan {
+        arg_idx: 0,
+        is_write: false,
+        geom: SpanGeom::Contiguous {
+            start: 0x1000,
+            end: 0x1400,
+        },
+    };
+    let c_read_same = ResolvedSpan {
+        arg_idx: 1,
+        is_write: false,
+        geom: SpanGeom::Contiguous {
+            start: 0x1000,
+            end: 0x1400,
+        },
+    };
+    let c_write_overlap = ResolvedSpan {
+        arg_idx: 1,
+        is_write: true,
+        geom: SpanGeom::Contiguous {
+            start: 0x1200,
+            end: 0x1600,
+        },
+    };
+    let c_write_disjoint = ResolvedSpan {
+        arg_idx: 1,
+        is_write: true,
+        geom: SpanGeom::Contiguous {
+            start: 0x1400,
+            end: 0x1800,
+        },
+    };
+    let c_write_dup = ResolvedSpan {
+        arg_idx: 0,
+        is_write: true,
+        geom: SpanGeom::Contiguous {
+            start: 0x1000,
+            end: 0x1400,
+        },
+    };
+
+    assert!(!c_read.conflicts_with(&c_read_same));
+    assert!(c_read.conflicts_with(&c_write_overlap));
+    assert!(c_write_overlap.conflicts_with(&c_read));
+    assert!(!c_read.conflicts_with(&c_write_disjoint));
+    // No param_slot exemption: duplicate writable spans on the same range MUST conflict.
+    assert!(c_write_dup.conflicts_with(&c_write_dup));
+    assert!(c_read.conflicts_with(&c_write_dup));
+
+    // 2. StridedPlane vs StridedPlane in the SAME merged VMM pool:
+    //    distinct intra-frame planes ([0, 128) vs [128, 320)) are disjoint even when both write!
+    let plane_a = ResolvedSpan {
+        arg_idx: 0,
+        is_write: true,
+        geom: SpanGeom::StridedPlane {
+            pool_base: 0x10_0000,
+            pool_end: 0x10_4000,
+            plane_start: 0,
+            plane_end: 128,
+        },
+    };
+    let plane_b = ResolvedSpan {
+        arg_idx: 1,
+        is_write: true,
+        geom: SpanGeom::StridedPlane {
+            pool_base: 0x10_0000,
+            pool_end: 0x10_4000,
+            plane_start: 128,
+            plane_end: 320,
+        },
+    };
+    let plane_b_sub_overlap = ResolvedSpan {
+        arg_idx: 2,
+        is_write: false,
+        geom: SpanGeom::StridedPlane {
+            pool_base: 0x10_0000,
+            pool_end: 0x10_4000,
+            plane_start: 192,
+            plane_end: 320,
+        },
+    };
+    let plane_a_ro_0 = ResolvedSpan {
+        arg_idx: 0,
+        is_write: false,
+        geom: SpanGeom::StridedPlane {
+            pool_base: 0x10_0000,
+            pool_end: 0x10_4000,
+            plane_start: 0,
+            plane_end: 128,
+        },
+    };
+    let plane_a_ro_1 = ResolvedSpan {
+        arg_idx: 1,
+        is_write: false,
+        geom: SpanGeom::StridedPlane {
+            pool_base: 0x10_0000,
+            pool_end: 0x10_4000,
+            plane_start: 0,
+            plane_end: 128,
+        },
+    };
+    let other_pool = ResolvedSpan {
+        arg_idx: 1,
+        is_write: true,
+        geom: SpanGeom::StridedPlane {
+            pool_base: 0x20_0000,
+            pool_end: 0x20_4000,
+            plane_start: 0,
+            plane_end: 128,
+        },
+    };
+
+    assert!(!plane_a.conflicts_with(&plane_b));
+    assert!(plane_b.conflicts_with(&plane_b_sub_overlap));
+    assert!(!plane_a_ro_0.conflicts_with(&plane_a_ro_1));
+    assert!(!plane_a.conflicts_with(&other_pool));
+
+    // 3. Contiguous vs StridedPlane checks against pool_base..pool_end.
+    let buf_inside_pool = ResolvedSpan {
+        arg_idx: 3,
+        is_write: false,
+        geom: SpanGeom::Contiguous {
+            start: 0x10_2000,
+            end: 0x10_2100,
+        },
+    };
+    let buf_outside_pool = ResolvedSpan {
+        arg_idx: 3,
+        is_write: true,
+        geom: SpanGeom::Contiguous {
+            start: 0x30_0000,
+            end: 0x30_1000,
+        },
+    };
+    assert!(plane_a.conflicts_with(&buf_inside_pool));
+    assert!(buf_inside_pool.conflicts_with(&plane_a));
+    assert!(!plane_a.conflicts_with(&buf_outside_pool));
+
+    // 4. SpanCollector handles >16 inline spans via overflow spill without dropping checks.
+    let mut collector = SpanCollector::new();
+    for i in 0u16..24 {
+        let base = 0x40_0000 + u64::from(i) * 0x100;
+        collector
+            .push_checked(ResolvedSpan {
+                arg_idx: i,
+                is_write: true,
+                geom: SpanGeom::Contiguous {
+                    start: base,
+                    end: base + 0x100,
+                },
+            })
+            .unwrap();
+    }
+    let conflict = collector.push_checked(ResolvedSpan {
+        arg_idx: 99,
+        is_write: false,
+        geom: SpanGeom::Contiguous {
+            start: 0x40_0000 + 22 * 0x100 + 0x40,
+            end: 0x40_0000 + 23 * 0x100,
+        },
+    });
+    assert!(conflict.is_err());
+}
+
+#[test]
+fn pointer_resolution_and_arg_storage_enforce_bounds_and_disjointness() {
+    let err_ctx = LaunchErrCtx {
+        prog_name: "forward",
+        call_idx: 0,
+        op_name: "test_op",
+    };
+    let empty_sources = BTreeMap::new();
+    let eval = LaunchEvalCtx {
+        var_vals: &[],
+        derive_sources: &empty_sources,
+        err_ctx,
+    };
+
+    // 1. Contiguous backing-range overrun and u64 wraparound rejected as CallerApi.
+    let buf_backing = PointerBacking::Contiguous {
+        base: BasePtrSource::Fixed(0x10_0000),
+        size_bytes: 256,
+    };
+    let ok = resolve_pointer_and_span(
+        &buf_backing,
+        &CompiledScalarExpr::Const(128),
+        &CompiledScalarExpr::Const(64),
+        None,
+        0,
+        true,
+        eval,
+    )
+    .unwrap();
+    assert_eq!(ok.0, 0x10_0000 + 192);
+    assert_eq!(
+        ok.1,
+        ResolvedSpan {
+            arg_idx: 0,
+            is_write: true,
+            geom: SpanGeom::Contiguous {
+                start: 0x10_0000 + 192,
+                end: 0x10_0000 + 256,
+            },
+        }
+    );
+
+    let overrun = resolve_pointer_and_span(
+        &buf_backing,
+        &CompiledScalarExpr::Const(256),
+        &CompiledScalarExpr::Const(0),
+        None,
+        0,
+        true,
+        eval,
+    )
+    .unwrap_err();
+    assert_eq!(overrun.category, ErrorCategory::CallerApi);
+
+    let wraparound = resolve_pointer_and_span(
+        &PointerBacking::Contiguous {
+            base: BasePtrSource::Fixed(u64::MAX - 32),
+            size_bytes: 16,
+        },
+        &CompiledScalarExpr::Const(64),
+        &CompiledScalarExpr::Const(0),
+        None,
+        0,
+        false,
+        eval,
+    )
+    .unwrap_err();
+    assert_eq!(wraparound.category, ErrorCategory::CallerApi);
+
+    // 2. StridedPlane sub-plane offset within logical_bytes succeeds; escaping plane fails as CallerApi.
+    let plane_b_backing = PointerBacking::StridedPlane {
+        pool_base: 0x20_0000,
+        pool_end: 0x20_4000,
+        plane_offset: 128,
+        plane_logical_bytes: 192,
+    };
+    let (st_ptr, st_span) = resolve_pointer_and_span(
+        &plane_b_backing,
+        &CompiledScalarExpr::Const(64),
+        &CompiledScalarExpr::Const(0),
+        None,
+        1,
+        true,
+        eval,
+    )
+    .unwrap();
+    assert_eq!(st_ptr, 0x20_0000 + 192);
+    assert_eq!(
+        st_span,
+        ResolvedSpan {
+            arg_idx: 1,
+            is_write: true,
+            geom: SpanGeom::StridedPlane {
+                pool_base: 0x20_0000,
+                pool_end: 0x20_4000,
+                plane_start: 192,
+                plane_end: 320,
+            },
+        }
+    );
+    let st_overrun = resolve_pointer_and_span(
+        &plane_b_backing,
+        &CompiledScalarExpr::Const(192),
+        &CompiledScalarExpr::Const(0),
+        None,
+        1,
+        true,
+        eval,
+    )
+    .unwrap_err();
+    assert_eq!(st_overrun.category, ErrorCategory::CallerApi);
+
+    // Multi-page TMA footprint on a StridedPlane stays valid when contained in pool_end,
+    // and fails as CallerApi when exceeding pool_end.
+    let (tma_ptr, tma_span) = resolve_pointer_and_span(
+        &plane_b_backing,
+        &CompiledScalarExpr::Const(0),
+        &CompiledScalarExpr::Const(0),
+        Some(4096 + 192),
+        2,
+        false,
+        eval,
+    )
+    .unwrap();
+    assert_eq!(tma_ptr, 0x20_0000 + 128);
+    assert_eq!(
+        tma_span.geom,
+        SpanGeom::StridedPlane {
+            pool_base: 0x20_0000,
+            pool_end: 0x20_4000,
+            plane_start: 128,
+            plane_end: 320,
+        }
+    );
+    let tma_pool_overrun = resolve_pointer_and_span(
+        &plane_b_backing,
+        &CompiledScalarExpr::Const(0),
+        &CompiledScalarExpr::Const(0),
+        Some(0x4000),
+        2,
+        false,
+        eval,
+    )
+    .unwrap_err();
+    assert_eq!(tma_pool_overrun.category, ErrorCategory::CallerApi);
+
+    // 3. ArgStorage::build catches writable conflicts across Pointer, Pack, and TensorMap,
+    //    rejects duplicate writable pointers `[p0, p0]`, and allows `[in_p, in_p]` + distinct merged StridedPlanes.
+    let plane_a_backing = PointerBacking::StridedPlane {
+        pool_base: 0x20_0000,
+        pool_end: 0x20_4000,
+        plane_offset: 0,
+        plane_logical_bytes: 128,
+    };
+    let valid_args = vec![
+        CompiledArg::Pointer {
+            backing: plane_a_backing,
+            call_offset: CompiledScalarExpr::Const(0),
+            launch_offset: CompiledScalarExpr::Const(0),
+            arg_idx: 0,
+            is_write: true,
+        },
+        CompiledArg::Pointer {
+            backing: plane_b_backing,
+            call_offset: CompiledScalarExpr::Const(0),
+            launch_offset: CompiledScalarExpr::Const(0),
+            arg_idx: 1,
+            is_write: true,
+        },
+        CompiledArg::Pointer {
+            backing: buf_backing.clone(),
+            call_offset: CompiledScalarExpr::Const(0),
+            launch_offset: CompiledScalarExpr::Const(0),
+            arg_idx: 2,
+            is_write: false,
+        },
+        CompiledArg::Pointer {
+            backing: buf_backing.clone(),
+            call_offset: CompiledScalarExpr::Const(0),
+            launch_offset: CompiledScalarExpr::Const(0),
+            arg_idx: 3,
+            is_write: false,
+        },
+    ];
+    assert!(kernel_args_all_spans_const(&valid_args));
+    assert!(ArgStorage::build(&valid_args, eval, true).is_ok());
+    assert!(ArgStorage::build(&valid_args, eval, false).is_ok());
+
+    // Duplicate writable pointers `[p0, p0]` MUST be rejected at launch time as CallerApi.
+    let dup_writable_args = vec![
+        CompiledArg::Pointer {
+            backing: buf_backing.clone(),
+            call_offset: CompiledScalarExpr::Const(0),
+            launch_offset: CompiledScalarExpr::Const(0),
+            arg_idx: 0,
+            is_write: true,
+        },
+        CompiledArg::Pointer {
+            backing: buf_backing.clone(),
+            call_offset: CompiledScalarExpr::Const(0),
+            launch_offset: CompiledScalarExpr::Const(0),
+            arg_idx: 1,
+            is_write: true,
+        },
+    ];
+    let dup_err = ArgStorage::build(&dup_writable_args, eval, true)
+        .err()
+        .expect("duplicate writable pointers [p0, p0] must fail");
+    assert_eq!(dup_err.category, ErrorCategory::CallerApi);
+
+    // Dynamic var offset makes `kernel_args_all_spans_const` return false so runtime check runs.
+    let dynamic_args = vec![CompiledArg::Pointer {
+        backing: buf_backing.clone(),
+        call_offset: CompiledScalarExpr::Var(0),
+        launch_offset: CompiledScalarExpr::Const(0),
+        arg_idx: 0,
+        is_write: true,
+    }];
+    assert!(!kernel_args_all_spans_const(&dynamic_args));
+
+    // Packed pointer overlapping a top-level writable TensorMap is caught as CallerApi.
+    let pack_vs_tm_args = vec![
+        CompiledArg::TensorMap {
+            map: Box::new(CUtensorMap { opaque: [0u64; 16] }),
+            span: ResolvedSpan {
+                arg_idx: 0,
+                is_write: true,
+                geom: SpanGeom::Contiguous {
+                    start: 0x10_0000,
+                    end: 0x10_0080,
+                },
+            },
+        },
+        CompiledArg::Pack {
+            total_bytes: 8,
+            fields: vec![CompiledPackField {
+                byte_offset: 0,
+                width_bytes: 8,
+                value: Box::new(CompiledArg::Pointer {
+                    backing: buf_backing,
+                    call_offset: CompiledScalarExpr::Const(64),
+                    launch_offset: CompiledScalarExpr::Const(0),
+                    arg_idx: 1,
+                    is_write: false,
+                }),
+            }],
+        },
+    ];
+    let pack_err = ArgStorage::build(&pack_vs_tm_args, eval, true)
+        .err()
+        .expect("packed pointer overlapping writable TensorMap must fail");
+    assert_eq!(pack_err.category, ErrorCategory::CallerApi);
+
+    // 4. GEMM launch validation: disjoint slices & (In, In) pass; overlapping d or overrun fail
+    //    both dynamically and via compile-time constant eager validation.
+    let shared_buf = PointerBacking::Contiguous {
+        base: BasePtrSource::Fixed(0x50_0000),
+        size_bytes: 128,
+    };
+    let gemm_a = CompiledGemmArg {
+        backing: shared_buf.clone(),
+        call_offset: CompiledScalarExpr::Const(0),
+        launch_offset: CompiledScalarExpr::Const(0),
+        dtype: DType::F32,
+    };
+    let gemm_b = CompiledGemmArg {
+        backing: shared_buf.clone(),
+        call_offset: CompiledScalarExpr::Const(0),
+        launch_offset: CompiledScalarExpr::Const(0),
+        dtype: DType::F32,
+    };
+    let gemm_d_disjoint = CompiledGemmArg {
+        backing: shared_buf.clone(),
+        call_offset: CompiledScalarExpr::Const(64),
+        launch_offset: CompiledScalarExpr::Const(0),
+        dtype: DType::F32,
+    };
+    let gemm_d_overlap = CompiledGemmArg {
+        backing: shared_buf.clone(),
+        call_offset: CompiledScalarExpr::Const(32),
+        launch_offset: CompiledScalarExpr::Const(0),
+        dtype: DType::F32,
+    };
+    let gemm_d_overrun = CompiledGemmArg {
+        backing: shared_buf,
+        call_offset: CompiledScalarExpr::Const(96),
+        launch_offset: CompiledScalarExpr::Const(0),
+        dtype: DType::F32,
+    };
+
+    let disjoint_gemm = CompiledGemmLaunch {
+        trans_a: false,
+        trans_b: false,
+        accumulate: false,
+        a: gemm_a.clone(),
+        b: gemm_b.clone(),
+        d: gemm_d_disjoint,
+        m: CompiledScalarExpr::Const(4),
+        n: CompiledScalarExpr::Const(4),
+        k: CompiledScalarExpr::Const(4),
+    };
+    let resolved = resolve_gemm_launch(&disjoint_gemm, eval).unwrap();
+    assert_eq!(resolved.a_ptr, 0x50_0000);
+    assert_eq!(resolved.b_ptr, 0x50_0000);
+    assert_eq!(resolved.d_ptr, 0x50_0040);
+
+    let overlap_launch = CompiledLaunch {
+        when: None,
+        kind: CompiledLaunchKind::CublasLtGemm(Box::new(CompiledGemmLaunch {
+            trans_a: false,
+            trans_b: false,
+            accumulate: false,
+            a: gemm_a.clone(),
+            b: gemm_b.clone(),
+            d: gemm_d_overlap,
+            m: CompiledScalarExpr::Const(4),
+            n: CompiledScalarExpr::Const(4),
+            k: CompiledScalarExpr::Const(4),
+        })),
+    };
+    let eager_overlap_err =
+        validate_compiled_launch_const_spans(&overlap_launch, err_ctx).unwrap_err();
+    assert_eq!(eager_overlap_err.category, ErrorCategory::CallerApi);
+
+    let overrun_launch = CompiledLaunch {
+        when: None,
+        kind: CompiledLaunchKind::CublasLtGemm(Box::new(CompiledGemmLaunch {
+            trans_a: false,
+            trans_b: false,
+            accumulate: false,
+            a: gemm_a,
+            b: gemm_b,
+            d: gemm_d_overrun,
+            m: CompiledScalarExpr::Const(4),
+            n: CompiledScalarExpr::Const(4),
+            k: CompiledScalarExpr::Const(4),
+        })),
+    };
+    let eager_overrun_err =
+        validate_compiled_launch_const_spans(&overrun_launch, err_ctx).unwrap_err();
+    assert_eq!(eager_overrun_err.category, ErrorCategory::CallerApi);
 }

@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use crate::ir::{
     Access, BufId, BufferDecl, BufferKind, CallArg, CallDecl, DType, Diagnostic, DimExpr,
     KernelArg, LaunchAction, OpDecl, OpResource, ParamKind, ProgramDecl, ProgramId, ProgramKind,
-    ResourceSlice, StateId, TensorMapDecl, WeightOrigin,
+    ResourceSlice, StateId, TensorMapDecl, VarDecl, WeightOrigin,
 };
 use crate::schedule::ScheduleAnalysis;
 
@@ -21,6 +21,40 @@ enum ResourceKey {
 struct CallAccessSummary {
     lane: u32,
     resources: Vec<(ResourceKey, Access, String)>,
+}
+
+#[derive(Clone, Copy)]
+struct ParamBufBinding {
+    buf: BufId,
+    min_off: u64,
+    max_off: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ExactByteInterval {
+    min_start: u64,
+    max_end: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CallBoundsCtx<'a> {
+    op: &'a OpDecl,
+    dim_bindings: &'a [Option<&'a DimExpr>],
+    param_buf_info: &'a [Option<ParamBufBinding>],
+    local_max_bytes: &'a [Option<u64>],
+}
+
+struct KernelResourceUse {
+    arg_label: String,
+    resource: OpResource,
+    is_write: bool,
+    exact_interval: Option<ExactByteInterval>,
+}
+
+#[derive(Default)]
+struct ParamTouchSummary {
+    intervals: Vec<ExactByteInterval>,
+    has_unknown_footprint: bool,
 }
 
 impl<'a> VerifyCtx<'a> {
@@ -120,9 +154,11 @@ impl<'a> VerifyCtx<'a> {
                 continue;
             }
 
-            // Collect per-parameter dim bindings and buffer/offset metadata for call-site checks.
+            // Collect per-parameter dim bindings and buffer/resource metadata for call-site checks.
             let mut dim_bindings: Vec<Option<&DimExpr>> = vec![None; op_decl.params.len()];
-            let mut param_buf_info: Vec<Option<(BufId, u64)>> = vec![None; op_decl.params.len()];
+            let mut param_buf_info: Vec<Option<ParamBufBinding>> = vec![None; op_decl.params.len()];
+            let mut param_resources: Vec<Option<(ResourceKey, String)>> =
+                vec![None; op_decl.params.len()];
 
             for (p_idx, (param, arg)) in op_decl.params.iter().zip(call.args.iter()).enumerate() {
                 let a_subj = format!("{c_subj}.args[{p_idx}] ({})", param.name);
@@ -138,11 +174,20 @@ impl<'a> VerifyCtx<'a> {
                     &mut summary,
                     &mut dim_bindings[p_idx],
                     &mut param_buf_info[p_idx],
+                    &mut param_resources[p_idx],
                 );
             }
 
-            // Check call-site substituted op bounds (grids, locals, when coverage, offsets, GEMM, TMA).
-            self.check_call_op_bounds(&c_subj, prog.kind, op_decl, &dim_bindings, &param_buf_info);
+            // Check call-site substituted op bounds (grids, locals, when coverage, offsets, GEMM, TMA)
+            // and intra-call writable parameter aliasing.
+            let param_touches = self.check_call_op_bounds(
+                &c_subj,
+                prog.kind,
+                op_decl,
+                &dim_bindings,
+                &param_buf_info,
+            );
+            self.check_intra_call_aliasing(&c_subj, op_decl, &param_resources, &param_touches);
 
             // Detect multi-lane data races against all earlier calls.
             for (prev_idx, prev) in call_accesses.iter().enumerate() {
@@ -183,7 +228,8 @@ impl<'a> VerifyCtx<'a> {
         written_workspaces: &mut BTreeSet<BufId>,
         summary: &mut CallAccessSummary,
         out_dim: &mut Option<&'b DimExpr>,
-        out_buf_info: &mut Option<(BufId, u64)>,
+        out_buf_info: &mut Option<ParamBufBinding>,
+        out_resource: &mut Option<(ResourceKey, String)>,
     ) {
         match (expected_kind, arg) {
             (ParamKind::Buffer { dtype: exp_dt }, CallArg::Buffer { buf, byte_offset }) => {
@@ -216,16 +262,23 @@ impl<'a> VerifyCtx<'a> {
                     ));
                 }
                 let max_off = self.check_graph_expr(&format!("{subject}.byte_offset"), byte_offset);
-                if let (Some(off), Some(&cap)) = (max_off, self.buffer_max_bytes.get(buf)) {
-                    if off >= cap {
-                        self.errors.push(Diagnostic::verify(
-                            format!("{subject}.byte_offset"),
-                            format!("< buffer max size {cap}"),
-                            format!("{off}"),
-                            "call byte_offset reaches or exceeds buffer capacity",
-                        ));
-                    }
-                    *out_buf_info = Some((*buf, off));
+                let min_off = byte_offset.min_bound(&self.graph.vars).ok();
+                if let (Some(min_o), Some(max_o)) = (min_off, max_off) {
+                    *out_buf_info = Some(ParamBufBinding {
+                        buf: *buf,
+                        min_off: min_o,
+                        max_off: max_o,
+                    });
+                }
+                if let (Some(off), Some(&cap)) = (max_off, self.buffer_max_bytes.get(buf))
+                    && off >= cap
+                {
+                    self.errors.push(Diagnostic::verify(
+                        format!("{subject}.byte_offset"),
+                        format!("< buffer max size {cap}"),
+                        format!("{off}"),
+                        "call byte_offset reaches or exceeds buffer capacity",
+                    ));
                 }
 
                 self.check_buffer_access_rules(
@@ -238,11 +291,11 @@ impl<'a> VerifyCtx<'a> {
                     access,
                     written_workspaces,
                 );
-                summary.resources.push((
-                    ResourceKey::Buffer(*buf),
-                    access,
-                    format!("buffer `{}`", buf_decl.name),
-                ));
+                let label = format!("buffer `{}`", buf_decl.name);
+                *out_resource = Some((ResourceKey::Buffer(*buf), label.clone()));
+                summary
+                    .resources
+                    .push((ResourceKey::Buffer(*buf), access, label));
             }
             (ParamKind::State, CallArg::State { state, byte_offset }) => {
                 let Some(st_decl) = self.graph.state(*state) else {
@@ -267,11 +320,11 @@ impl<'a> VerifyCtx<'a> {
                 if matches!(prog_kind, ProgramKind::Step { .. }) && access.is_write() {
                     self.per_step_has_observable_write.insert(pid, true);
                 }
-                summary.resources.push((
-                    ResourceKey::State(*state),
-                    access,
-                    format!("state `{}`", st_decl.name),
-                ));
+                let label = format!("state `{}`", st_decl.name);
+                *out_resource = Some((ResourceKey::State(*state), label.clone()));
+                summary
+                    .resources
+                    .push((ResourceKey::State(*state), access, label));
             }
             (ParamKind::Dim, CallArg::Dim(expr)) => {
                 if matches!(prog_kind, ProgramKind::Init) && !expr.is_const() {
@@ -486,8 +539,12 @@ impl<'a> VerifyCtx<'a> {
         prog_kind: ProgramKind,
         op: &OpDecl,
         dim_bindings: &[Option<&DimExpr>],
-        param_buf_info: &[Option<(BufId, u64)>],
-    ) {
+        param_buf_info: &[Option<ParamBufBinding>],
+    ) -> Vec<ParamTouchSummary> {
+        let mut param_touches: Vec<ParamTouchSummary> = (0..op.params.len())
+            .map(|_| ParamTouchSummary::default())
+            .collect();
+
         // Compute static upper bounds for each op-local temp at this call site.
         let mut local_max_bytes: Vec<Option<u64>> = Vec::with_capacity(op.locals.len());
         for (l_idx, local) in op.locals.iter().enumerate() {
@@ -555,6 +612,13 @@ impl<'a> VerifyCtx<'a> {
             }
         }
 
+        let bounds_ctx = CallBoundsCtx {
+            op,
+            dim_bindings,
+            param_buf_info,
+            local_max_bytes: &local_max_bytes,
+        };
+
         // Check each launch action's substituted grid, scalar bounds, offsets, GEMM & TMA footprints.
         for (l_idx, spec) in op.launches.iter().enumerate() {
             let l_subj = format!("{c_subj}.launches[{l_idx}]");
@@ -600,15 +664,19 @@ impl<'a> VerifyCtx<'a> {
                             "shared memory expression overflows at call site",
                         ));
                     }
+                    let mut kernel_uses = Vec::new();
                     for (a_idx, arg) in args.iter().enumerate() {
+                        let arg_label = format!("args[{a_idx}]");
                         self.check_call_kernel_arg(
-                            &format!("{l_subj}.args[{a_idx}]"),
+                            &l_subj,
+                            &arg_label,
                             arg,
-                            dim_bindings,
-                            param_buf_info,
-                            &local_max_bytes,
+                            bounds_ctx,
+                            &mut param_touches,
+                            &mut kernel_uses,
                         );
                     }
+                    self.check_kernel_launch_aliasing(&l_subj, &kernel_uses);
                 }
                 LaunchAction::Gemm {
                     a, b, d, m, n, k, ..
@@ -625,6 +693,9 @@ impl<'a> VerifyCtx<'a> {
                         .substitute_params(dim_bindings)
                         .ok()
                         .and_then(|e| e.max_bound(&self.graph.vars).ok());
+                    let mut a_bytes = None;
+                    let mut b_bytes = None;
+                    let mut d_bytes = None;
                     if let (Some(mv), Some(nv), Some(kv)) = (m_max, n_max, k_max) {
                         if mv == 0 || nv == 0 || kv == 0 {
                             self.errors.push(Diagnostic::verify(
@@ -633,77 +704,172 @@ impl<'a> VerifyCtx<'a> {
                                 format!("m={mv}, n={nv}, k={kv}"),
                                 "GEMM dimensions must be positive",
                             ));
+                        } else {
+                            a_bytes = resource_dtype(op, a.resource).and_then(|dt| {
+                                mv.checked_mul(kv).and_then(|c| dt.bytes_for_elements(c))
+                            });
+                            b_bytes = resource_dtype(op, b.resource).and_then(|dt| {
+                                kv.checked_mul(nv).and_then(|c| dt.bytes_for_elements(c))
+                            });
+                            d_bytes = resource_dtype(op, d.resource).and_then(|dt| {
+                                mv.checked_mul(nv).and_then(|c| dt.bytes_for_elements(c))
+                            });
                         }
-                        if let Some(a_dt) = resource_dtype(op, a.resource)
-                            && let Some(bytes) =
-                                mv.checked_mul(kv).and_then(|c| a_dt.bytes_for_elements(c))
-                        {
+                        if let Some(bytes) = a_bytes {
                             self.check_slice_footprint(
                                 &format!("{l_subj}.a"),
                                 a,
                                 bytes,
-                                dim_bindings,
-                                param_buf_info,
-                                &local_max_bytes,
+                                bounds_ctx,
                             );
                         }
-                        if let Some(b_dt) = resource_dtype(op, b.resource)
-                            && let Some(bytes) =
-                                kv.checked_mul(nv).and_then(|c| b_dt.bytes_for_elements(c))
-                        {
+                        if let Some(bytes) = b_bytes {
                             self.check_slice_footprint(
                                 &format!("{l_subj}.b"),
                                 b,
                                 bytes,
-                                dim_bindings,
-                                param_buf_info,
-                                &local_max_bytes,
+                                bounds_ctx,
                             );
                         }
-                        if let Some(d_dt) = resource_dtype(op, d.resource)
-                            && let Some(bytes) =
-                                mv.checked_mul(nv).and_then(|c| d_dt.bytes_for_elements(c))
-                        {
+                        if let Some(bytes) = d_bytes {
                             self.check_slice_footprint(
                                 &format!("{l_subj}.d"),
                                 d,
                                 bytes,
-                                dim_bindings,
-                                param_buf_info,
-                                &local_max_bytes,
+                                bounds_ctx,
                             );
+                        }
+                    }
+                    let a_iv = a_bytes.and_then(|bytes| {
+                        slice_launch_interval(a, bytes, dim_bindings, &self.graph.vars)
+                    });
+                    let b_iv = b_bytes.and_then(|bytes| {
+                        slice_launch_interval(b, bytes, dim_bindings, &self.graph.vars)
+                    });
+                    let d_iv = d_bytes.and_then(|bytes| {
+                        slice_launch_interval(d, bytes, dim_bindings, &self.graph.vars)
+                    });
+                    record_exact_slice_touch(a, a_iv, param_buf_info, &mut param_touches);
+                    record_exact_slice_touch(b, b_iv, param_buf_info, &mut param_touches);
+                    record_exact_slice_touch(d, d_iv, param_buf_info, &mut param_touches);
+                    if d.resource == a.resource {
+                        let disjoint = match (a_iv, d_iv) {
+                            (Some(a_range), Some(d_range)) => intervals_disjoint(a_range, d_range),
+                            _ => false,
+                        };
+                        if !disjoint {
+                            self.errors.push(Diagnostic::verify(
+                                format!("{l_subj}.d"),
+                                "byte interval disjoint from GEMM input `a`",
+                                format!("a={a_iv:?}, d={d_iv:?} on {:?}", d.resource),
+                                "GEMM output `d` aliases input `a` on the same resource",
+                            ));
+                        }
+                    }
+                    if d.resource == b.resource {
+                        let disjoint = match (b_iv, d_iv) {
+                            (Some(b_range), Some(d_range)) => intervals_disjoint(b_range, d_range),
+                            _ => false,
+                        };
+                        if !disjoint {
+                            self.errors.push(Diagnostic::verify(
+                                format!("{l_subj}.d"),
+                                "byte interval disjoint from GEMM input `b`",
+                                format!("b={b_iv:?}, d={d_iv:?} on {:?}", d.resource),
+                                "GEMM output `d` aliases input `b` on the same resource",
+                            ));
                         }
                     }
                 }
                 LaunchAction::Collective {
                     src, dst, count, ..
                 } => {
-                    if let Ok(sub) = count.substitute_params(dim_bindings)
-                        && let Ok(c_max) = sub.max_bound(&self.graph.vars)
-                    {
-                        if let Some(dt) = resource_dtype(op, src.resource)
-                            && let Some(bytes) = dt.bytes_for_elements(c_max)
-                        {
-                            self.check_slice_footprint(
-                                &format!("{l_subj}.src"),
-                                src,
-                                bytes,
-                                dim_bindings,
-                                param_buf_info,
-                                &local_max_bytes,
-                            );
-                        }
-                        if let Some(dt) = resource_dtype(op, dst.resource)
-                            && let Some(bytes) = dt.bytes_for_elements(c_max)
-                        {
-                            self.check_slice_footprint(
-                                &format!("{l_subj}.dst"),
-                                dst,
-                                bytes,
-                                dim_bindings,
-                                param_buf_info,
-                                &local_max_bytes,
-                            );
+                    let c_max = count
+                        .substitute_params(dim_bindings)
+                        .ok()
+                        .and_then(|sub| sub.max_bound(&self.graph.vars).ok());
+                    let src_bytes = c_max.filter(|&c| c > 0).and_then(|c| {
+                        resource_dtype(op, src.resource).and_then(|dt| dt.bytes_for_elements(c))
+                    });
+                    let dst_bytes = c_max.filter(|&c| c > 0).and_then(|c| {
+                        resource_dtype(op, dst.resource).and_then(|dt| dt.bytes_for_elements(c))
+                    });
+                    if let Some(bytes) = src_bytes {
+                        self.check_slice_footprint(
+                            &format!("{l_subj}.src"),
+                            src,
+                            bytes,
+                            bounds_ctx,
+                        );
+                    }
+                    if let Some(bytes) = dst_bytes {
+                        self.check_slice_footprint(
+                            &format!("{l_subj}.dst"),
+                            dst,
+                            bytes,
+                            bounds_ctx,
+                        );
+                    }
+                    let src_iv = src_bytes.and_then(|bytes| {
+                        slice_launch_interval(src, bytes, dim_bindings, &self.graph.vars)
+                    });
+                    let dst_iv = dst_bytes.and_then(|bytes| {
+                        slice_launch_interval(dst, bytes, dim_bindings, &self.graph.vars)
+                    });
+                    record_exact_slice_touch(src, src_iv, param_buf_info, &mut param_touches);
+                    record_exact_slice_touch(dst, dst_iv, param_buf_info, &mut param_touches);
+                }
+            }
+        }
+        param_touches
+    }
+
+    fn check_intra_call_aliasing(
+        &mut self,
+        c_subj: &str,
+        op: &OpDecl,
+        param_resources: &[Option<(ResourceKey, String)>],
+        param_touches: &[ParamTouchSummary],
+    ) {
+        for i in 0..op.params.len() {
+            let Some((res_i, ref label_i)) = param_resources[i] else {
+                continue;
+            };
+            let acc_i = op.params[i].access;
+            for j in (i + 1)..op.params.len() {
+                let Some((res_j, _)) = param_resources[j] else {
+                    continue;
+                };
+                if res_i != res_j {
+                    continue;
+                }
+                let acc_j = op.params[j].access;
+                if !acc_i.is_write() && !acc_j.is_write() {
+                    continue;
+                }
+                match res_i {
+                    ResourceKey::State(_) => {
+                        self.errors.push(Diagnostic::verify(
+                            format!("{c_subj}.args[{i},{j}]"),
+                            "distinct state pools for writable call parameters",
+                            format!(
+                                "params `{}` ({acc_i:?}) and `{}` ({acc_j:?}) both bind {label_i}",
+                                op.params[i].name, op.params[j].name
+                            ),
+                            "writable intra-call aliasing on persistent state pool",
+                        ));
+                    }
+                    ResourceKey::Buffer(_) => {
+                        if !params_provably_disjoint(&param_touches[i], &param_touches[j]) {
+                            self.errors.push(Diagnostic::verify(
+                                format!("{c_subj}.args[{i},{j}]"),
+                                "distinct buffers or provably disjoint exact byte slices for writable call parameters",
+                                format!(
+                                    "params `{}` ({acc_i:?}) and `{}` ({acc_j:?}) both bind {label_i}",
+                                    op.params[i].name, op.params[j].name
+                                ),
+                                "writable intra-call aliasing on shared buffer without provably disjoint exact footprints",
+                            ));
                         }
                     }
                 }
@@ -711,27 +877,68 @@ impl<'a> VerifyCtx<'a> {
         }
     }
 
+    fn check_kernel_launch_aliasing(&mut self, l_subj: &str, kernel_uses: &[KernelResourceUse]) {
+        for u in 0..kernel_uses.len() {
+            for v in (u + 1)..kernel_uses.len() {
+                if kernel_uses[u].resource != kernel_uses[v].resource {
+                    continue;
+                }
+                if !kernel_uses[u].is_write && !kernel_uses[v].is_write {
+                    continue;
+                }
+                let disjoint = match (kernel_uses[u].exact_interval, kernel_uses[v].exact_interval)
+                {
+                    (Some(a), Some(b)) => intervals_disjoint(a, b),
+                    _ => false,
+                };
+                if !disjoint {
+                    self.errors.push(Diagnostic::verify(
+                        format!(
+                            "{l_subj} ({}, {})",
+                            kernel_uses[u].arg_label, kernel_uses[v].arg_label
+                        ),
+                        "distinct writable resource arguments or provably disjoint exact footprints",
+                        format!(
+                            "{} and {} both reference writable {:?}",
+                            kernel_uses[u].arg_label,
+                            kernel_uses[v].arg_label,
+                            kernel_uses[u].resource
+                        ),
+                        "duplicate kernel launch pointer arguments alias writable resource",
+                    ));
+                }
+            }
+        }
+    }
+
     fn check_call_kernel_arg(
         &mut self,
-        subject: &str,
+        l_subj: &str,
+        arg_label: &str,
         arg: &KernelArg,
-        dim_bindings: &[Option<&DimExpr>],
-        param_buf_info: &[Option<(BufId, u64)>],
-        local_max_bytes: &[Option<u64>],
+        bounds: CallBoundsCtx<'_>,
+        param_touches: &mut [ParamTouchSummary],
+        kernel_uses: &mut Vec<KernelResourceUse>,
     ) {
+        let subject = format!("{l_subj}.{arg_label}");
         match arg {
             KernelArg::Slice(slice) => {
-                self.check_slice_footprint(
-                    subject,
-                    slice,
-                    1,
-                    dim_bindings,
-                    param_buf_info,
-                    local_max_bytes,
-                );
+                self.check_slice_footprint(&subject, slice, 1, bounds);
+                if let OpResource::Param(p_idx) = slice.resource
+                    && let Some(summary) = param_touches.get_mut(p_idx.index())
+                {
+                    // Bare kernel pointer slices do not carry static lengths; fail closed.
+                    summary.has_unknown_footprint = true;
+                }
+                kernel_uses.push(KernelResourceUse {
+                    arg_label: arg_label.to_owned(),
+                    resource: slice.resource,
+                    is_write: op_resource_is_write(bounds.op, slice.resource),
+                    exact_interval: None,
+                });
             }
             KernelArg::Dim { expr, dtype } => {
-                if let Ok(sub) = expr.substitute_params(dim_bindings)
+                if let Ok(sub) = expr.substitute_params(bounds.dim_bindings)
                     && let Ok(max_val) = sub.max_bound(&self.graph.vars)
                     && let Some(max_int) = dtype.max_int_value()
                     && max_val > max_int
@@ -747,17 +954,58 @@ impl<'a> VerifyCtx<'a> {
             KernelArg::Const(_) | KernelArg::ParamConst(_) => {}
             KernelArg::Pack(pack) => {
                 for (f_idx, field) in pack.fields.iter().enumerate() {
+                    let field_label = format!("{arg_label}.fields[{f_idx}]");
                     self.check_call_kernel_arg(
-                        &format!("{subject}.fields[{f_idx}]"),
+                        l_subj,
+                        &field_label,
                         &field.value,
-                        dim_bindings,
-                        param_buf_info,
-                        local_max_bytes,
+                        bounds,
+                        param_touches,
+                        kernel_uses,
                     );
                 }
             }
             KernelArg::TensorMap(tm) => {
-                self.check_call_tensormap_bounds(subject, tm, param_buf_info, local_max_bytes);
+                self.check_call_tensormap_bounds(&subject, tm, bounds);
+                let is_state = matches!(
+                    tm.base,
+                    OpResource::Param(p_idx)
+                        if matches!(
+                            bounds.op.params.get(p_idx.index()).map(|p| p.kind),
+                            Some(ParamKind::State)
+                        )
+                );
+                let exact_interval = if is_state {
+                    None
+                } else {
+                    tensormap_footprint_bytes(tm)
+                        .filter(|&b| b > 0)
+                        .map(|fp| ExactByteInterval {
+                            min_start: 0,
+                            max_end: fp,
+                        })
+                };
+                if let OpResource::Param(p_idx) = tm.base
+                    && let Some(summary) = param_touches.get_mut(p_idx.index())
+                {
+                    if let Some(fp) = tensormap_footprint_bytes(tm).filter(|&b| b > 0)
+                        && let Some(Some(binding)) = bounds.param_buf_info.get(p_idx.index())
+                        && let Some(max_end) = binding.max_off.checked_add(fp)
+                    {
+                        summary.intervals.push(ExactByteInterval {
+                            min_start: binding.min_off,
+                            max_end,
+                        });
+                    } else {
+                        summary.has_unknown_footprint = true;
+                    }
+                }
+                kernel_uses.push(KernelResourceUse {
+                    arg_label: arg_label.to_owned(),
+                    resource: tm.base,
+                    is_write: op_resource_is_write(bounds.op, tm.base),
+                    exact_interval,
+                });
             }
         }
     }
@@ -767,13 +1015,11 @@ impl<'a> VerifyCtx<'a> {
         subject: &str,
         slice: &ResourceSlice,
         required_bytes: u64,
-        dim_bindings: &[Option<&DimExpr>],
-        param_buf_info: &[Option<(BufId, u64)>],
-        local_max_bytes: &[Option<u64>],
+        bounds: CallBoundsCtx<'_>,
     ) {
         let Some(launch_off) = slice
             .byte_offset
-            .substitute_params(dim_bindings)
+            .substitute_params(bounds.dim_bindings)
             .ok()
             .and_then(|e| e.max_bound(&self.graph.vars).ok())
         else {
@@ -782,24 +1028,28 @@ impl<'a> VerifyCtx<'a> {
 
         match slice.resource {
             OpResource::Param(p_idx) => {
-                if let Some(Some((buf_id, call_off))) = param_buf_info.get(p_idx.index())
-                    && let Some(&cap) = self.buffer_max_bytes.get(buf_id)
+                if let Some(Some(binding)) = bounds.param_buf_info.get(p_idx.index())
+                    && let Some(&cap) = self.buffer_max_bytes.get(&binding.buf)
                 {
-                    let end = call_off
+                    let end = binding
+                        .max_off
                         .checked_add(launch_off)
                         .and_then(|o| o.checked_add(required_bytes));
                     if end.is_none_or(|e| e > cap) {
                         self.errors.push(Diagnostic::verify(
                             subject,
                             format!("end <= buffer capacity {cap} bytes"),
-                            format!("offset {} + {} + {required_bytes}", call_off, launch_off),
+                            format!(
+                                "offset {} + {} + {required_bytes}",
+                                binding.max_off, launch_off
+                            ),
                             "resource slice exceeds bound buffer capacity at call site",
                         ));
                     }
                 }
             }
             OpResource::Local(l_idx) => {
-                if let Some(Some(cap)) = local_max_bytes.get(l_idx.index()) {
+                if let Some(Some(cap)) = bounds.local_max_bytes.get(l_idx.index()) {
                     let end = launch_off.checked_add(required_bytes);
                     if end.is_none_or(|e| e > *cap) {
                         self.errors.push(Diagnostic::verify(
@@ -818,28 +1068,30 @@ impl<'a> VerifyCtx<'a> {
         &mut self,
         subject: &str,
         tm: &TensorMapDecl,
-        param_buf_info: &[Option<(BufId, u64)>],
-        local_max_bytes: &[Option<u64>],
+        bounds: CallBoundsCtx<'_>,
     ) {
         let Some(footprint) = tensormap_footprint_bytes(tm) else {
             return;
         };
         match tm.base {
             OpResource::Param(p_idx) => {
-                if let Some(Some((buf_id, call_off))) = param_buf_info.get(p_idx.index())
-                    && let Some(&cap) = self.buffer_max_bytes.get(buf_id)
-                    && call_off.checked_add(footprint).is_none_or(|end| end > cap)
+                if let Some(Some(binding)) = bounds.param_buf_info.get(p_idx.index())
+                    && let Some(&cap) = self.buffer_max_bytes.get(&binding.buf)
+                    && binding
+                        .max_off
+                        .checked_add(footprint)
+                        .is_none_or(|end| end > cap)
                 {
                     self.errors.push(Diagnostic::verify(
                         subject,
                         format!("TMA footprint <= buffer capacity {cap} bytes"),
-                        format!("offset {call_off} + footprint {footprint}"),
+                        format!("offset {} + footprint {footprint}", binding.max_off),
                         "TensorMap footprint exceeds bound buffer capacity",
                     ));
                 }
             }
             OpResource::Local(l_idx) => {
-                if let Some(Some(cap)) = local_max_bytes.get(l_idx.index())
+                if let Some(Some(cap)) = bounds.local_max_bytes.get(l_idx.index())
                     && footprint > *cap
                 {
                     self.errors.push(Diagnostic::verify(
@@ -851,6 +1103,82 @@ impl<'a> VerifyCtx<'a> {
                 }
             }
         }
+    }
+}
+
+fn intervals_disjoint(a: ExactByteInterval, b: ExactByteInterval) -> bool {
+    a.max_end <= b.min_start || b.max_end <= a.min_start
+}
+
+fn params_provably_disjoint(a: &ParamTouchSummary, b: &ParamTouchSummary) -> bool {
+    if a.has_unknown_footprint
+        || b.has_unknown_footprint
+        || a.intervals.is_empty()
+        || b.intervals.is_empty()
+    {
+        return false;
+    }
+    for &iv_a in &a.intervals {
+        for &iv_b in &b.intervals {
+            if !intervals_disjoint(iv_a, iv_b) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn slice_launch_interval(
+    slice: &ResourceSlice,
+    required_bytes: u64,
+    dim_bindings: &[Option<&DimExpr>],
+    vars: &[VarDecl],
+) -> Option<ExactByteInterval> {
+    if required_bytes == 0 {
+        return None;
+    }
+    let sub = slice.byte_offset.substitute_params(dim_bindings).ok()?;
+    let min_off = sub.min_bound(vars).ok()?;
+    let max_off = sub.max_bound(vars).ok()?;
+    let max_end = max_off.checked_add(required_bytes)?;
+    Some(ExactByteInterval {
+        min_start: min_off,
+        max_end,
+    })
+}
+
+fn record_exact_slice_touch(
+    slice: &ResourceSlice,
+    launch_iv: Option<ExactByteInterval>,
+    param_buf_info: &[Option<ParamBufBinding>],
+    param_touches: &mut [ParamTouchSummary],
+) {
+    let OpResource::Param(p_idx) = slice.resource else {
+        return;
+    };
+    let Some(summary) = param_touches.get_mut(p_idx.index()) else {
+        return;
+    };
+    if let Some(iv) = launch_iv
+        && let Some(Some(binding)) = param_buf_info.get(p_idx.index())
+        && let Some(min_start) = binding.min_off.checked_add(iv.min_start)
+        && let Some(max_end) = binding.max_off.checked_add(iv.max_end)
+    {
+        summary
+            .intervals
+            .push(ExactByteInterval { min_start, max_end });
+    } else {
+        summary.has_unknown_footprint = true;
+    }
+}
+
+fn op_resource_is_write(op: &OpDecl, res: OpResource) -> bool {
+    match res {
+        OpResource::Param(p_idx) => op
+            .params
+            .get(p_idx.index())
+            .is_some_and(|p| p.access.is_write()),
+        OpResource::Local(_) => true,
     }
 }
 
