@@ -1,7 +1,7 @@
-//! Typed AST for the canonical `sm_120`/`sm_120a` PTX subset.
+//! Typed lossless AST for the canonical `sm_120`/`sm_120a` PTX subset and real `nvcc -O3` output.
 
 use std::fmt;
-use verikernel_core::ir::{DType, MmaKind};
+use verikernel_core::ir::{AtomicOp, DType, MmaKind};
 
 /// Parsed `.target` architecture directive.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,6 +21,26 @@ impl fmt::Display for PtxTarget {
     }
 }
 
+/// Address space of a module-level `.const` or `.global` static data declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataSpace {
+    Const,
+    Global,
+}
+
+/// Module-level static `.const` or `.global` data/table declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PtxDataDecl {
+    pub line: u32,
+    pub space: DataSpace,
+    pub align: u32,
+    pub elem_type: String,
+    pub name: String,
+    pub count: Option<u32>,
+    /// Little-endian constant initializer bytes (`None` for uninitialized declarations, which fail closed).
+    pub init_bytes: Option<Vec<u8>>,
+}
+
 /// Complete parsed PTX module.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PtxModule {
@@ -28,6 +48,8 @@ pub struct PtxModule {
     pub target: PtxTarget,
     pub address_size: u32,
     pub extern_shared: Vec<PtxSmemDecl>,
+    pub data_decls: Vec<PtxDataDecl>,
+    pub funcs: Vec<PtxFunc>,
     pub entries: Vec<PtxEntry>,
 }
 
@@ -41,16 +63,18 @@ pub struct PtxSmemDecl {
     pub count: Option<u32>,
 }
 
-/// `.entry` parameter declaration.
+/// `.entry` parameter, `.func` parameter/return value, or local call-marshaling `.param` declaration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PtxParam {
+    pub is_reg: bool,
     pub dtype: String,
     pub name: String,
     pub align: Option<u32>,
     pub array_len: Option<u32>,
+    pub is_ptr: bool,
 }
 
-/// `.reg` declaration inside an entry body.
+/// `.reg` declaration inside an entry or nested lexical scope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PtxRegDecl {
     pub dtype: String,
@@ -80,7 +104,12 @@ pub enum Operand {
         base: String,
         offset: i64,
     },
-    /// Brace-enclosed vector registers `{%r0, %r1, ...}` or scale selector `{0, 1}`.
+    /// TMA tensor-map coordinate operand `[tmap_base, {c0, c1, ...}]`.
+    TensorCoord {
+        base: String,
+        coords: Vec<Operand>,
+    },
+    /// Brace-enclosed vector registers `{%r0, %r1, ...}`, scale selector `{0, 1}`, or call arg list.
     Tuple(Vec<Operand>),
     /// Dual-output operand `%r0|%p0` used by `elect.sync` and `shfl.sync`.
     DualReg(String, String),
@@ -104,6 +133,16 @@ impl fmt::Display for Operand {
                     write!(f, "[{base} - {}]", offset.unsigned_abs())
                 }
             }
+            Self::TensorCoord { base, coords } => {
+                write!(f, "[{base}, {{")?;
+                for (i, c) in coords.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{c}")?;
+                }
+                write!(f, "}}]")
+            }
             Self::Tuple(items) => {
                 write!(f, "{{")?;
                 for (i, item) in items.iter().enumerate() {
@@ -120,10 +159,11 @@ impl fmt::Display for Operand {
     }
 }
 
-/// Single parsed PTX instruction with 1-based source line number.
+/// Single parsed PTX instruction with 1-based source line number and unique normalized `site_id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PtxInst {
     pub line: u32,
+    pub site_id: u32,
     pub guard: Option<PredGuard>,
     pub opcode: String,
     pub modifiers: Vec<String>,
@@ -152,22 +192,57 @@ impl fmt::Display for PtxInst {
         write!(f, "{}", self.full_mnemonic())?;
         if !self.operands.is_empty() {
             write!(f, " ")?;
+            let is_call = self.opcode == "call";
             for (i, op) in self.operands.iter().enumerate() {
                 if i > 0 {
                     write!(f, ", ")?;
                 }
-                write!(f, "{op}")?;
+                if is_call && let Operand::Tuple(items) = op {
+                    write!(f, "(")?;
+                    for (j, item) in items.iter().enumerate() {
+                        if j > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "{item}")?;
+                    }
+                    write!(f, ")")?;
+                } else {
+                    write!(f, "{op}")?;
+                }
             }
         }
         write!(f, ";")
     }
 }
 
-/// Statement inside a `.entry` body.
+/// Lexical scope block `{ .reg ...; .shared ...; .param ...; stmts... }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PtxScopeBlock {
+    pub line: u32,
+    pub regs: Vec<PtxRegDecl>,
+    pub shared: Vec<PtxSmemDecl>,
+    pub local_params: Vec<PtxParam>,
+    pub stmts: Vec<PtxStmt>,
+}
+
+/// Statement inside a `.entry`, `.func`, or nested lexical scope block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PtxStmt {
     Label { line: u32, name: String },
+    Pragma { line: u32, text: String },
+    Scope(PtxScopeBlock),
     Inst(PtxInst),
+}
+
+/// Parsed `.func` device helper definition or external prototype.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PtxFunc {
+    pub line: u32,
+    pub is_extern: bool,
+    pub ret_params: Vec<PtxParam>,
+    pub name: String,
+    pub params: Vec<PtxParam>,
+    pub body: Option<PtxScopeBlock>,
 }
 
 /// Parsed `.entry` kernel definition.
@@ -177,8 +252,11 @@ pub struct PtxEntry {
     pub params: Vec<PtxParam>,
     pub maxntid: Option<[u32; 3]>,
     pub reqntid: Option<[u32; 3]>,
+    pub minnctapersm: Option<u32>,
+    pub maxnreg: Option<u32>,
     pub regs: Vec<PtxRegDecl>,
     pub shared: Vec<PtxSmemDecl>,
+    pub local_params: Vec<PtxParam>,
     pub stmts: Vec<PtxStmt>,
 }
 
@@ -193,11 +271,18 @@ impl PtxModule {
             out.push_str(&format_smem(sm));
             out.push('\n');
         }
+        for dd in &self.data_decls {
+            out.push_str(&format_data_decl(dd));
+            out.push('\n');
+        }
+        for func in &self.funcs {
+            format_func(&mut out, func);
+        }
         for entry in &self.entries {
             out.push_str(&format!(".visible .entry {}(\n", entry.name));
             for (i, p) in entry.params.iter().enumerate() {
                 let comma = if i + 1 < entry.params.len() { "," } else { "" };
-                out.push_str(&format!("    .param .{} {}{}\n", p.dtype, p.name, comma));
+                out.push_str(&format!("    {}{comma}\n", format_param(p)));
             }
             out.push_str(")\n");
             if let Some([x, y, z]) = entry.maxntid {
@@ -206,25 +291,21 @@ impl PtxModule {
             if let Some([x, y, z]) = entry.reqntid {
                 out.push_str(&format!(".reqntid {x}, {y}, {z}\n"));
             }
+            if let Some(m) = entry.minnctapersm {
+                out.push_str(&format!(".minnctapersm {m}\n"));
+            }
+            if let Some(r) = entry.maxnreg {
+                out.push_str(&format!(".maxnreg {r}\n"));
+            }
             out.push_str("{\n");
-            for r in &entry.regs {
-                if let Some(cnt) = r.count {
-                    out.push_str(&format!("    .reg .{} {}<{}>;\n", r.dtype, r.prefix, cnt));
-                } else {
-                    out.push_str(&format!("    .reg .{} {};\n", r.dtype, r.prefix));
-                }
-            }
-            for sm in &entry.shared {
-                out.push_str("    ");
-                out.push_str(&format_smem(sm));
-                out.push('\n');
-            }
-            for st in &entry.stmts {
-                match st {
-                    PtxStmt::Label { name, .. } => out.push_str(&format!("{name}:\n")),
-                    PtxStmt::Inst(inst) => out.push_str(&format!("    {inst}\n")),
-                }
-            }
+            format_body_contents(
+                &mut out,
+                &entry.regs,
+                &entry.shared,
+                &entry.local_params,
+                &entry.stmts,
+                1,
+            );
             out.push_str("}\n");
         }
         out
@@ -232,6 +313,117 @@ impl PtxModule {
 
     pub fn entry(&self, name: &str) -> Option<&PtxEntry> {
         self.entries.iter().find(|e| e.name == name)
+    }
+
+    pub fn func(&self, name: &str) -> Option<&PtxFunc> {
+        self.funcs.iter().find(|f| f.name == name)
+    }
+}
+
+fn format_param(p: &PtxParam) -> String {
+    let kind = if p.is_reg { ".reg" } else { ".param" };
+    let mut s = String::from(kind);
+    if let Some(a) = p.align
+        && !p.is_ptr
+    {
+        s.push_str(&format!(" .align {a}"));
+    }
+    s.push_str(&format!(" .{}", p.dtype));
+    if p.is_ptr {
+        s.push_str(" .ptr");
+        if let Some(a) = p.align {
+            s.push_str(&format!(" .align {a}"));
+        }
+    }
+    s.push_str(&format!(" {}", p.name));
+    if let Some(len) = p.array_len {
+        s.push_str(&format!("[{len}]"));
+    }
+    s
+}
+
+fn format_func(out: &mut String, func: &PtxFunc) {
+    if func.is_extern {
+        out.push_str(".extern ");
+    }
+    out.push_str(".func ");
+    if !func.ret_params.is_empty() {
+        out.push('(');
+        for (i, rp) in func.ret_params.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&format_param(rp));
+        }
+        out.push_str(") ");
+    }
+    out.push_str(&func.name);
+    out.push('(');
+    for (i, p) in func.params.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format_param(p));
+    }
+    out.push(')');
+    if let Some(body) = &func.body {
+        out.push_str("\n{\n");
+        format_body_contents(
+            out,
+            &body.regs,
+            &body.shared,
+            &body.local_params,
+            &body.stmts,
+            1,
+        );
+        out.push_str("}\n");
+    } else {
+        out.push_str(";\n");
+    }
+}
+
+fn format_body_contents(
+    out: &mut String,
+    regs: &[PtxRegDecl],
+    shared: &[PtxSmemDecl],
+    local_params: &[PtxParam],
+    stmts: &[PtxStmt],
+    indent: usize,
+) {
+    let pad = "    ".repeat(indent);
+    for r in regs {
+        if let Some(cnt) = r.count {
+            out.push_str(&format!("{pad}.reg .{} {}<{}>;\n", r.dtype, r.prefix, cnt));
+        } else {
+            out.push_str(&format!("{pad}.reg .{} {};\n", r.dtype, r.prefix));
+        }
+    }
+    for sm in shared {
+        out.push_str(&pad);
+        out.push_str(&format_smem(sm));
+        out.push('\n');
+    }
+    for lp in local_params {
+        out.push_str(&format!("{pad}{};\n", format_param(lp)));
+    }
+    for st in stmts {
+        match st {
+            PtxStmt::Label { name, .. } => out.push_str(&format!("{name}:\n")),
+            PtxStmt::Pragma { text, .. } => out.push_str(&format!("{pad}.pragma \"{text}\";\n")),
+            PtxStmt::Scope(blk) => {
+                out.push_str(&format!("{pad}{{\n"));
+                format_body_contents(
+                    out,
+                    &blk.regs,
+                    &blk.shared,
+                    &blk.local_params,
+                    &blk.stmts,
+                    indent + 1,
+                );
+                out.push_str(&format!("{pad}}}\n"));
+            }
+            PtxStmt::Inst(inst) => out.push_str(&format!("{pad}{inst}\n")),
+        }
     }
 }
 
@@ -247,16 +439,158 @@ fn format_smem(sm: &PtxSmemDecl) -> String {
     )
 }
 
-/// Shared PTX storage-type byte width decoder (single source of truth for lifter and simulator).
+fn format_data_decl(dd: &PtxDataDecl) -> String {
+    let sp = match dd.space {
+        DataSpace::Const => ".const",
+        DataSpace::Global => ".global",
+    };
+    let cnt = match dd.count {
+        Some(n) => format!("[{n}]"),
+        None => String::new(),
+    };
+    let mut s = format!(
+        "{sp} .align {} .{} {}{cnt}",
+        dd.align, dd.elem_type, dd.name
+    );
+    if let Some(bytes) = &dd.init_bytes {
+        s.push_str(" = {");
+        let eb = ptx_type_bytes(&dd.elem_type).unwrap_or(1) as usize;
+        let n = bytes.len() / eb.max(1);
+        for i in 0..n {
+            if i > 0 {
+                s.push_str(", ");
+            }
+            let val: u64 = match eb {
+                1 => u64::from(bytes[i]),
+                2 => u64::from(u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]])),
+                4 => u64::from(u32::from_le_bytes([
+                    bytes[4 * i],
+                    bytes[4 * i + 1],
+                    bytes[4 * i + 2],
+                    bytes[4 * i + 3],
+                ])),
+                8 => u64::from_le_bytes([
+                    bytes[8 * i],
+                    bytes[8 * i + 1],
+                    bytes[8 * i + 2],
+                    bytes[8 * i + 3],
+                    bytes[8 * i + 4],
+                    bytes[8 * i + 5],
+                    bytes[8 * i + 6],
+                    bytes[8 * i + 7],
+                ]),
+                _ => u64::from(bytes[i]),
+            };
+            s.push_str(&val.to_string());
+        }
+        s.push('}');
+    }
+    s.push(';');
+    s
+}
+
+/// Shared PTX storage-type byte width decoder (single source of truth for parser, ABI, lifter, and simulator).
 pub fn ptx_type_bytes(ty: &str) -> Option<u32> {
     match ty {
         "b8" | "u8" | "s8" => Some(1),
         "b16" | "u16" | "s16" | "f16" | "bf16" => Some(2),
-        "b32" | "u32" | "s32" | "f32" => Some(4),
+        "b32" | "u32" | "s32" | "f32" | "f16x2" | "bf16x2" => Some(4),
         "b64" | "u64" | "s64" | "f64" => Some(8),
         "b128" => Some(16),
         _ => None,
     }
+}
+
+/// Returns true iff `tok` is a PTX declaration storage dtype (including `.pred`).
+pub fn is_ptx_storage_dtype(tok: &str) -> bool {
+    tok == "pred"
+        || matches!(ptx_type_bytes(tok), Some(1 | 2 | 4 | 8 | 16))
+            && !matches!(tok, "f16x2" | "bf16x2")
+}
+
+/// Bit width of a scalar/pointer `.param` declaration dtype.
+pub fn ptx_param_width_bits(dtype: &str) -> Option<u32> {
+    ptx_type_bytes(dtype).map(|b| b * 8)
+}
+
+/// Decodes a commutative PTX `atom`/`red` operation modifier (`add`/`min`/`max`/`and`/`or`/`xor`/`inc`/`dec`).
+pub fn parse_commutative_atomic_op(inst: &PtxInst) -> Option<AtomicOp> {
+    inst.modifiers.iter().find_map(|m| match m.as_str() {
+        "add" => Some(AtomicOp::Add),
+        "min" => Some(AtomicOp::Min),
+        "max" => Some(AtomicOp::Max),
+        "and" => Some(AtomicOp::And),
+        "or" => Some(AtomicOp::Or),
+        "xor" => Some(AtomicOp::Xor),
+        "inc" => Some(AtomicOp::Inc),
+        "dec" => Some(AtomicOp::Dec),
+        _ => None,
+    })
+}
+
+/// Decodes the trailing dtype modifier of a commutative PTX `atom`/`red`, returning
+/// `(dtype_name, width_bytes, op_supports_dtype)`.
+pub fn parse_atomic_dtype(
+    inst: &PtxInst,
+    atomic_op: AtomicOp,
+) -> Option<(&'static str, u32, bool)> {
+    inst.modifiers.iter().rev().find_map(|m| match m.as_str() {
+        "u32" => Some(("u32", 4u32, true)),
+        "s32" => Some((
+            "s32",
+            4u32,
+            matches!(atomic_op, AtomicOp::Add | AtomicOp::Min | AtomicOp::Max),
+        )),
+        "u64" => Some((
+            "u64",
+            8u32,
+            matches!(
+                atomic_op,
+                AtomicOp::Add
+                    | AtomicOp::Min
+                    | AtomicOp::Max
+                    | AtomicOp::And
+                    | AtomicOp::Or
+                    | AtomicOp::Xor
+            ),
+        )),
+        "b32" => Some((
+            "b32",
+            4u32,
+            matches!(atomic_op, AtomicOp::And | AtomicOp::Or | AtomicOp::Xor),
+        )),
+        "b64" => Some((
+            "b64",
+            8u32,
+            matches!(atomic_op, AtomicOp::And | AtomicOp::Or | AtomicOp::Xor),
+        )),
+        "f32" => Some((
+            "f32",
+            4u32,
+            matches!(atomic_op, AtomicOp::Add | AtomicOp::Min | AtomicOp::Max),
+        )),
+        "f16x2" => Some((
+            "f16x2",
+            4u32,
+            matches!(atomic_op, AtomicOp::Add | AtomicOp::Min | AtomicOp::Max),
+        )),
+        "bf16x2" => Some((
+            "bf16x2",
+            4u32,
+            matches!(atomic_op, AtomicOp::Add | AtomicOp::Min | AtomicOp::Max),
+        )),
+        "f16" => Some((
+            "f16",
+            2u32,
+            matches!(atomic_op, AtomicOp::Add | AtomicOp::Min | AtomicOp::Max),
+        )),
+        "bf16" => Some((
+            "bf16",
+            2u32,
+            matches!(atomic_op, AtomicOp::Add | AtomicOp::Min | AtomicOp::Max),
+        )),
+        _ => None,
+    })
 }
 
 /// Shared PTX load/store vector element count (`v4` -> 4, `v2` -> 2, scalar -> 1).

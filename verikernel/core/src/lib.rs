@@ -13,8 +13,11 @@
         clippy::vec_init_then_push,
         clippy::ptr_arg,
         clippy::manual_is_multiple_of,
+        clippy::manual_div_ceil,
         clippy::manual_map,
         clippy::too_many_arguments,
+        clippy::collapsible_if,
+        clippy::question_mark,
     )
 )]
 

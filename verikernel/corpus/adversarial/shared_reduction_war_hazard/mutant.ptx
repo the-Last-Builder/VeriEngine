@@ -24,10 +24,10 @@
     add.u32 %r5, %r3, %r4;
     st.shared.f32 [%r5], %f0;
     bar.sync 0;
-    // Missing WAR bar.sync between ld.shared and st.shared -> SharedMemoryDataRace!
-    setp.lt.u32 %p1, %r2, 16;
+    // Missing WAR bar.sync between overlapping ld.shared (`buf[tid+1]`) and st.shared (`buf[tid]`) -> SharedMemoryDataRace!
+    setp.lt.u32 %p1, %r2, 31;
     @!%p1 bra L_W16;
-    add.u32 %r6, %r5, 64;
+    add.u32 %r6, %r5, 4;
     ld.shared.f32 %f1, [%r6];
     add.f32 %f0, %f0, %f1;
     st.shared.f32 [%r5], %f0;

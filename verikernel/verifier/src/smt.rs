@@ -17,8 +17,8 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 use verikernel_core::ir::{
-    ArithObligation, CmpOp, LinearCmp, LinearExpr, LoopBound, MmaKind, SharedWriteSpec,
-    SwizzleKind, VarScope,
+    ArithObligation, AtomicScope, CmpOp, LinearCmp, LinearExpr, LoopBound, LoopKind, MmaKind,
+    SharedWriteSpec, SwizzleKind, VarScope,
 };
 
 /// SMT solver backend selection.
@@ -475,12 +475,36 @@ fn collect_cloned_var_axioms(
             constraints.push(format!("(= {sym} (* {} {q}))", fmt_int(m)));
         }
         if let Some(def) = &info.linear_def {
-            let rhs = fmt_linear_expr_by_set(def, suffix, cloned);
-            constraints.push(format!("(= {sym} {rhs})"));
+            // Skip a bijective parent's `linear_def` when its child variables of equal or finer
+            // uniformity were intentionally pruned from `cloned` (leaving the parent's exact
+            // `[min_val, max_val]` bounds intact instead of binding to the uncloned reader scope).
+            let def_children_present = def.terms.iter().all(|t| {
+                cloned.contains(&t.var_id)
+                    || vars
+                        .get(t.var_id)
+                        .is_some_and(|ci| ci.uniformity < info.uniformity)
+            });
+            if def_children_present {
+                let rhs = fmt_linear_expr_by_set(def, suffix, cloned);
+                constraints.push(format!("(= {sym} {rhs})"));
+            }
+        }
+        if let Some((cmp, then_e, else_e)) = &info.ite_def {
+            let c_smt = fmt_linear_cmp_by_set(cmp, suffix, cloned);
+            let t_smt = fmt_linear_expr_by_set(then_e, suffix, cloned);
+            let e_smt = fmt_linear_expr_by_set(else_e, suffix, cloned);
+            constraints.push(format!("(= {sym} (ite {c_smt} {t_smt} {e_smt}))"));
         }
     }
     for (lhs, rhs) in vars.equalities() {
-        if expr_mentions_any(lhs, cloned) || expr_mentions_any(rhs, cloned) {
+        let mentions_cloned = expr_mentions_any(lhs, cloned) || expr_mentions_any(rhs, cloned);
+        let all_finer_cloned = lhs.terms.iter().chain(rhs.terms.iter()).all(|t| {
+            cloned.contains(&t.var_id)
+                || vars
+                    .get(t.var_id)
+                    .is_some_and(|ci| ci.uniformity < VarUniformity::Thread)
+        });
+        if mentions_cloned && all_finer_cloned {
             constraints.push(format!(
                 "(= {} {})",
                 fmt_linear_expr_by_set(lhs, suffix, cloned),
@@ -489,7 +513,13 @@ fn collect_cloned_var_axioms(
         }
     }
     for cmp in vars.extra_cmps() {
-        if cmp_mentions_any(cmp, cloned) {
+        let all_finer_cloned = cmp.lhs.terms.iter().chain(cmp.rhs.terms.iter()).all(|t| {
+            cloned.contains(&t.var_id)
+                || vars
+                    .get(t.var_id)
+                    .is_some_and(|ci| ci.uniformity < VarUniformity::Thread)
+        });
+        if cmp_mentions_any(cmp, cloned) && all_finer_cloned {
             constraints.push(fmt_linear_cmp_by_set(cmp, suffix, cloned));
         }
     }
@@ -531,6 +561,106 @@ pub fn emit_var_preamble(vars: &VarTable, logic: &str, produce_models: bool) -> 
         emit_cloned_decls_and_axioms(&mut out, vars, "_t2", &tl_set);
     }
     out
+}
+
+fn cmp_mentions_coord(cmp: &LinearCmp, vars: &VarTable) -> bool {
+    cmp.lhs
+        .terms
+        .iter()
+        .chain(cmp.rhs.terms.iter())
+        .any(|t| vars.get(t.var_id).is_some_and(|vi| vi.is_coord))
+}
+
+/// Emits a `QF_LIA` preamble where dimension/scalar variables keep their domain bounds, `ite_def`,
+/// and non-coord `extra_cmps`, while coordinate (`is_coord`) witness variables are declared free
+/// (retaining only `linear_def` relations) so constructive coverage checks verify launch bounds
+/// inside `(assert (not (and launch_bounds covered)))`.
+pub fn emit_non_launch_preamble(vars: &VarTable) -> String {
+    let mut out = String::new();
+    out.push_str("(set-logic QF_LIA)\n");
+    for v in vars.all() {
+        let _ = writeln!(out, "(declare-const v_{} Int)", v.id);
+    }
+    for v in vars.all() {
+        if v.is_coord {
+            if let Some(def) = &v.linear_def {
+                let _ = writeln!(out, "(assert (= v_{} {}))", v.id, fmt_linear_expr(def, ""));
+            }
+            continue;
+        }
+        if let Some(mn) = v.min_val {
+            let _ = writeln!(out, "(assert (>= v_{} {}))", v.id, fmt_int(mn));
+        }
+        if let Some(mx) = v.max_val {
+            let _ = writeln!(out, "(assert (<= v_{} {}))", v.id, fmt_int(mx));
+        }
+        if let Some(m) = v.multiple_of
+            && m > 1
+        {
+            let _ = writeln!(out, "(declare-const q_cov_{} Int)", v.id);
+            let _ = writeln!(
+                out,
+                "(assert (= v_{} (* {} q_cov_{})))",
+                v.id,
+                fmt_int(m),
+                v.id
+            );
+        }
+        if let Some(def) = &v.linear_def {
+            let _ = writeln!(out, "(assert (= v_{} {}))", v.id, fmt_linear_expr(def, ""));
+        }
+        if let Some((cond, t_expr, f_expr)) = &v.ite_def {
+            let _ = writeln!(
+                out,
+                "(assert (= v_{} (ite {} {} {})))",
+                v.id,
+                fmt_linear_cmp(cond, ""),
+                fmt_linear_expr(t_expr, ""),
+                fmt_linear_expr(f_expr, "")
+            );
+        }
+    }
+    for (lhs, rhs) in vars.equalities() {
+        let _ = writeln!(
+            out,
+            "(assert (= {} {}))",
+            fmt_linear_expr(lhs, ""),
+            fmt_linear_expr(rhs, "")
+        );
+    }
+    for cmp in vars.extra_cmps() {
+        if !cmp_mentions_coord(cmp, vars) {
+            let _ = writeln!(out, "(assert {})", fmt_linear_cmp(cmp, ""));
+        }
+    }
+    out
+}
+
+/// Emits the conjunction of launch-coordinate bounds (and coord-referencing `extra_cmps`) verified
+/// by constructive `QF_LIA` coverage checks.
+pub fn emit_launch_bounds_conj(vars: &VarTable) -> String {
+    let mut parts = Vec::new();
+    for v in vars.all() {
+        if !v.is_coord {
+            continue;
+        }
+        if let Some(mn) = v.min_val {
+            parts.push(format!("(>= v_{} {})", v.id, fmt_int(mn)));
+        }
+        if let Some(mx) = v.max_val {
+            parts.push(format!("(<= v_{} {})", v.id, fmt_int(mx)));
+        }
+    }
+    for cmp in vars.extra_cmps() {
+        if cmp_mentions_coord(cmp, vars) {
+            parts.push(fmt_linear_cmp(cmp, ""));
+        }
+    }
+    if parts.is_empty() {
+        "true".to_string()
+    } else {
+        format!("(and {})", parts.join(" "))
+    }
 }
 
 fn emit_obligation_assertions(out: &mut String, ob: &ArithObligation, ctx: &ObligationContext<'_>) {
@@ -635,7 +765,7 @@ fn emit_obligation_assertions(out: &mut String, ob: &ArithObligation, ctx: &Obli
                 fmt_int(i64::from(limit))
             );
         }
-        ArithObligation::SharedWriteDisjoint {
+        ArithObligation::SharedAccessDisjoint {
             byte_offset,
             width_bytes,
             swizzle,
@@ -648,6 +778,7 @@ fn emit_obligation_assertions(out: &mut String, ob: &ArithObligation, ctx: &Obli
             other_guards,
             is_cluster,
             require_distinct_threads,
+            atomic_same_addr_ok,
             ..
         } => {
             // Same-CTA uses preamble `_t2` (`Thread` closure); cross-CTA cluster writes use a
@@ -705,10 +836,17 @@ fn emit_obligation_assertions(out: &mut String, ob: &ArithObligation, ctx: &Obli
             );
             let w1 = i64::from(*width_bytes);
             let w2 = i64::from(*other_width_bytes);
-            let _ = writeln!(
-                out,
-                "(assert (and (< {o1} (+ {o2} {w2})) (< {o2} (+ {o1} {w1}))))"
-            );
+            if *atomic_same_addr_ok && *width_bytes == *other_width_bytes {
+                let _ = writeln!(
+                    out,
+                    "(assert (and (< {o1} (+ {o2} {w2})) (< {o2} (+ {o1} {w1})) (not (= {o1} {o2}))))"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "(assert (and (< {o1} (+ {o2} {w2})) (< {o2} (+ {o1} {w1}))))"
+                );
+            }
         }
         ArithObligation::SharedReadInitialized { .. } => {
             emit_shared_read_initialized_qflia(out, ob, ctx.var_table);
@@ -716,8 +854,96 @@ fn emit_obligation_assertions(out: &mut String, ob: &ArithObligation, ctx: &Obli
         ArithObligation::GlobalAccessDisjoint { .. } => {
             emit_global_access_disjoint(out, ob, ctx.var_table);
         }
-        ArithObligation::LoopTerminates { bound, guards, .. } => {
-            emit_loop_terminates_assertions(out, bound, guards);
+        ArithObligation::GlobalBoxDisjoint { .. } => {
+            emit_global_box_disjoint(out, ob, ctx.var_table);
+        }
+        ArithObligation::GlobalBoxInBounds {
+            dims,
+            coords,
+            box_dims,
+            elem_strides,
+            guards,
+            ..
+        } => {
+            for g in guards {
+                let _ = writeln!(out, "(assert {})", fmt_linear_cmp(g, ""));
+            }
+            let rank = dims.len();
+            if rank == 0
+                || coords.len() != rank
+                || box_dims.len() != rank
+                || elem_strides.len() != rank
+            {
+                out.push_str("(assert true)\n");
+                return;
+            }
+            let mut oob_disj = Vec::with_capacity(rank * 2);
+            for a in 0..rank {
+                let bd = box_dims[a];
+                let es = elem_strides[a];
+                if bd == 0 || es == 0 {
+                    out.push_str("(assert true)\n");
+                    return;
+                }
+                let cnt = u64::from(bd).div_ceil(u64::from(es));
+                let max_off = (cnt - 1).saturating_mul(u64::from(es));
+                let c_a = fmt_linear_expr(&coords[a], "");
+                let dim_a = fmt_linear_expr(&dims[a], "");
+                oob_disj.push(format!("(< {c_a} 0)"));
+                if max_off == 0 {
+                    oob_disj.push(format!("(>= {c_a} {dim_a})"));
+                } else {
+                    oob_disj.push(format!("(>= (+ {c_a} {max_off}) {dim_a})"));
+                }
+            }
+            let _ = writeln!(out, "(assert (or {}))", oob_disj.join(" "));
+        }
+        ArithObligation::ClusterRankInBounds {
+            dest_rank,
+            cluster_ctas,
+            guards,
+            ..
+        } => {
+            for g in guards {
+                let _ = writeln!(out, "(assert {})", fmt_linear_cmp(g, ""));
+            }
+            let r_smt = fmt_linear_expr(dest_rank, "");
+            let ctas = i64::from((*cluster_ctas).max(1));
+            let _ = writeln!(out, "(assert (or (< {r_smt} 0) (>= {r_smt} {ctas})))");
+        }
+        ArithObligation::TmaAligned {
+            expr,
+            align_bytes,
+            guards,
+            ..
+        } => {
+            for g in guards {
+                let _ = writeln!(out, "(assert {})", fmt_linear_cmp(g, ""));
+            }
+            if *align_bytes == 0 {
+                out.push_str("(assert true)\n");
+                return;
+            }
+            let e = fmt_linear_expr(expr, "");
+            if *align_bytes == 1 {
+                let _ = writeln!(out, "(assert (< {e} 0))");
+                return;
+            }
+            let a = i64::from(*align_bytes);
+            let _ = writeln!(out, "(declare-const tma_align_q Int)");
+            let _ = writeln!(out, "(declare-const tma_align_r Int)");
+            let _ = writeln!(out, "(assert (>= tma_align_r 0))");
+            let _ = writeln!(out, "(assert (< tma_align_r {a}))");
+            let _ = writeln!(out, "(assert (= {e} (+ (* {a} tma_align_q) tma_align_r)))");
+            let _ = writeln!(out, "(assert (or (< {e} 0) (not (= tma_align_r 0))))");
+        }
+        ArithObligation::LoopTerminates {
+            loop_kind,
+            bound,
+            guards,
+            ..
+        } => {
+            emit_loop_terminates_assertions(out, *loop_kind, bound, guards);
         }
         ArithObligation::ElectOneUnique { guard, guards, .. } => {
             for g in guards {
@@ -1067,6 +1293,7 @@ fn emit_global_access_disjoint(out: &mut String, ob: &ArithObligation, vars: &Va
         other_width_elems,
         other_guards,
         require_distinct_threads,
+        atomic_same_addr_scope,
         ..
     } = ob
     else {
@@ -1109,13 +1336,191 @@ fn emit_global_access_disjoint(out: &mut String, ob: &ArithObligation, vars: &Va
     let r2 = fmt_linear_expr_by_set(other_row, "_g2", &cloned_g2);
     let c2 = fmt_linear_expr_by_set(other_col, "_g2", &cloned_g2);
     let w2 = i64::from(*other_width_elems);
-    let _ = writeln!(
-        out,
-        "(assert (and (= {r1} {r2}) (< {c1} (+ {c2} {w2})) (< {c2} (+ {c1} {w1}))))"
-    );
+
+    let same_width = *width_elems == *other_width_elems;
+    match (same_width, atomic_same_addr_scope) {
+        (true, Some(AtomicScope::Gpu | AtomicScope::Sys)) => {
+            let _ = writeln!(
+                out,
+                "(assert (and (= {r1} {r2}) (< {c1} (+ {c2} {w2})) (< {c2} (+ {c1} {w1})) (not (= {c1} {c2}))))"
+            );
+        }
+        (true, Some(AtomicScope::Cta)) => {
+            let mut diff_cta = Vec::new();
+            for name in ["ctaid.x", "ctaid.y", "ctaid.z"] {
+                if let Some(id) = vars.id_of(name)
+                    && cloned_g2.contains(&id)
+                {
+                    diff_cta.push(format!("(not (= v_{id} v_{id}_g2))"));
+                }
+            }
+            if diff_cta.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "(assert (and (= {r1} {r2}) (< {c1} (+ {c2} {w2})) (< {c2} (+ {c1} {w1}))))"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "(assert (and (= {r1} {r2}) (< {c1} (+ {c2} {w2})) (< {c2} (+ {c1} {w1})) (or (not (= {c1} {c2})) {})))",
+                    diff_cta.join(" ")
+                );
+            }
+        }
+        (true, Some(AtomicScope::Cluster)) => {
+            let mut diff_cluster = Vec::new();
+            if let Some(cid_x) = vars.id_of("cluster_id.x")
+                && cloned_g2.contains(&cid_x)
+            {
+                diff_cluster.push(format!("(not (= v_{cid_x} v_{cid_x}_g2))"));
+            } else if let Some(cx) = vars.id_of("ctaid.x")
+                && cloned_g2.contains(&cx)
+            {
+                diff_cluster.push(format!("(not (= v_{cx} v_{cx}_g2))"));
+            }
+            for name in ["ctaid.y", "ctaid.z"] {
+                if let Some(id) = vars.id_of(name)
+                    && cloned_g2.contains(&id)
+                {
+                    diff_cluster.push(format!("(not (= v_{id} v_{id}_g2))"));
+                }
+            }
+            if diff_cluster.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "(assert (and (= {r1} {r2}) (< {c1} (+ {c2} {w2})) (< {c2} (+ {c1} {w1}))))"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "(assert (and (= {r1} {r2}) (< {c1} (+ {c2} {w2})) (< {c2} (+ {c1} {w1})) (or (not (= {c1} {c2})) {})))",
+                    diff_cluster.join(" ")
+                );
+            }
+        }
+        _ => {
+            let _ = writeln!(
+                out,
+                "(assert (and (= {r1} {r2}) (< {c1} (+ {c2} {w2})) (< {c2} (+ {c1} {w1}))))"
+            );
+        }
+    }
 }
 
-fn emit_loop_terminates_assertions(out: &mut String, bound: &LoopBound, guards: &[LinearCmp]) {
+fn emit_global_box_disjoint(out: &mut String, ob: &ArithObligation, vars: &VarTable) {
+    let ArithObligation::GlobalBoxDisjoint {
+        dims,
+        coords,
+        box_dims,
+        elem_strides,
+        guards,
+        other_coords,
+        other_box_dims,
+        other_elem_strides,
+        other_guards,
+        require_distinct_threads,
+        ..
+    } = ob
+    else {
+        return;
+    };
+
+    let rank = dims.len();
+    if rank == 0
+        || coords.len() != rank
+        || box_dims.len() != rank
+        || elem_strides.len() != rank
+        || other_coords.len() != rank
+        || other_box_dims.len() != rank
+        || other_elem_strides.len() != rank
+    {
+        out.push_str("(assert true)\n");
+        return;
+    }
+
+    let cloned_g2 = vars.clone_closure(var_seed_at_or_above(vars, VarUniformity::Cluster, false));
+    emit_cloned_decls_and_axioms(out, vars, "_g2", &cloned_g2);
+    emit_array_read_axioms(out, vars, "_g2", &cloned_g2);
+
+    for g in guards {
+        let _ = writeln!(out, "(assert {})", fmt_linear_cmp(g, ""));
+    }
+    for g in other_guards {
+        let _ = writeln!(
+            out,
+            "(assert {})",
+            fmt_linear_cmp_by_set(g, "_g2", &cloned_g2)
+        );
+    }
+    if *require_distinct_threads {
+        let mut clauses = Vec::new();
+        for name in ["tid.x", "tid.y", "tid.z", "ctaid.x", "ctaid.y", "ctaid.z"] {
+            if let Some(id) = vars.id_of(name)
+                && cloned_g2.contains(&id)
+            {
+                clauses.push(format!("(not (= v_{id} v_{id}_g2))"));
+            }
+        }
+        if clauses.is_empty() {
+            out.push_str("(assert true)\n");
+        } else {
+            let _ = writeln!(out, "(assert (or {}))", clauses.join(" "));
+        }
+    }
+
+    for d in 0..rank {
+        let b1 = box_dims[d];
+        let es1 = elem_strides[d];
+        let b2 = other_box_dims[d];
+        let es2 = other_elem_strides[d];
+        if b1 == 0 || es1 == 0 || b2 == 0 || es2 == 0 {
+            out.push_str("(assert false)\n");
+            return;
+        }
+        let dim_s = fmt_linear_expr(&dims[d], "");
+        let c1 = fmt_linear_expr(&coords[d], "");
+        let c2 = fmt_linear_expr_by_set(&other_coords[d], "_g2", &cloned_g2);
+        let p = format!("gbox_p_{d}");
+        let _ = writeln!(out, "(declare-const {p} Int)");
+        let _ = writeln!(out, "(assert (>= {p} 0))");
+        let _ = writeln!(out, "(assert (< {p} {dim_s}))");
+        if es1 == 1 {
+            let _ = writeln!(out, "(assert (>= {p} {c1}))");
+            let _ = writeln!(out, "(assert (< {p} (+ {c1} {})))", i64::from(b1));
+        } else {
+            let n1 = u64::from(b1).div_ceil(u64::from(es1));
+            let _ = writeln!(out, "(declare-const gbox_k1_{d} Int)");
+            let _ = writeln!(out, "(assert (>= gbox_k1_{d} 0))");
+            let _ = writeln!(out, "(assert (< gbox_k1_{d} {n1}))");
+            let _ = writeln!(
+                out,
+                "(assert (= {p} (+ {c1} (* {} gbox_k1_{d}))))",
+                i64::from(es1)
+            );
+        }
+        if es2 == 1 {
+            let _ = writeln!(out, "(assert (>= {p} {c2}))");
+            let _ = writeln!(out, "(assert (< {p} (+ {c2} {})))", i64::from(b2));
+        } else {
+            let n2 = u64::from(b2).div_ceil(u64::from(es2));
+            let _ = writeln!(out, "(declare-const gbox_k2_{d} Int)");
+            let _ = writeln!(out, "(assert (>= gbox_k2_{d} 0))");
+            let _ = writeln!(out, "(assert (< gbox_k2_{d} {n2}))");
+            let _ = writeln!(
+                out,
+                "(assert (= {p} (+ {c2} (* {} gbox_k2_{d}))))",
+                i64::from(es2)
+            );
+        }
+    }
+}
+
+fn emit_loop_terminates_assertions(
+    out: &mut String,
+    loop_kind: LoopKind,
+    bound: &LoopBound,
+    guards: &[LinearCmp],
+) {
     if bound.iv_coeff <= 0
         || bound.step == 0
         || bound.min_repr > bound.max_repr
@@ -1138,6 +1543,7 @@ fn emit_loop_terminates_assertions(out: &mut String, bound: &LoopBound, guards: 
     let upward = matches!(bound.op, CmpOp::Lt | CmpOp::Le)
         || (matches!(bound.op, CmpOp::Ne) && bound.step > 0);
     let is_ne = matches!(bound.op, CmpOp::Ne);
+    let is_do_while = matches!(loop_kind, LoopKind::DoWhile);
 
     let scale = |expr: &str| -> String {
         if coeff == 1 {
@@ -1164,6 +1570,10 @@ fn emit_loop_terminates_assertions(out: &mut String, bound: &LoopBound, guards: 
         "(assert (= iv_loop (+ {init_e} (* {step_s} trip_loop))))"
     );
     let _ = writeln!(out, "(assert (= iv_next_loop (+ iv_loop {step_s})))");
+    if is_do_while {
+        let _ = writeln!(out, "(declare-const iv_next2_loop Int)");
+        let _ = writeln!(out, "(assert (= iv_next2_loop (+ iv_next_loop {step_s})))");
+    }
 
     let mut base_viol = vec![
         format!("(< {init_e} {min_r})"),
@@ -1173,6 +1583,21 @@ fn emit_loop_terminates_assertions(out: &mut String, bound: &LoopBound, guards: 
         let sc_init = scale(&init_e);
         base_viol.push(format!("(< {sc_init} {min_r})"));
         base_viol.push(format!("(> {sc_init} {max_r})"));
+    }
+    if is_do_while {
+        let init_next = format!("(+ {init_e} {step_s})");
+        base_viol.push(format!("(< {init_next} {min_r})"));
+        base_viol.push(format!("(> {init_next} {max_r})"));
+        if coeff > 1 {
+            let sc_init_next = scale(&init_next);
+            base_viol.push(format!("(< {sc_init_next} {min_r})"));
+            base_viol.push(format!("(> {sc_init_next} {max_r})"));
+        }
+        if let Some(bg) = &bound.body_guard {
+            let bg_rhs = fmt_linear_expr(&bg.rhs, "");
+            let bg_init = fmt_cmp_op(bg.op, &scale(&init_e), &bg_rhs);
+            base_viol.push(format!("(not {bg_init})"));
+        }
     }
     if is_ne {
         base_viol.push(format!("(< {} 0)", rank(&init_e)));
@@ -1201,6 +1626,15 @@ fn emit_loop_terminates_assertions(out: &mut String, bound: &LoopBound, guards: 
         let sc_next = scale("iv_next_loop");
         step_viol.push(format!("(< {sc_next} {min_r})"));
         step_viol.push(format!("(> {sc_next} {max_r})"));
+    }
+    if is_do_while {
+        step_viol.push(format!("(< iv_next2_loop {min_r})"));
+        step_viol.push(format!("(> iv_next2_loop {max_r})"));
+        if coeff > 1 {
+            let sc_next2 = scale("iv_next2_loop");
+            step_viol.push(format!("(< {sc_next2} {min_r})"));
+            step_viol.push(format!("(> {sc_next2} {max_r})"));
+        }
     }
     if is_ne {
         step_viol.push(format!("(< {rank_next} 0)"));
@@ -1314,22 +1748,7 @@ fn emit_shared_read_initialized_qflia(out: &mut String, ob: &ArithObligation, va
         {
             continue;
         }
-        let w_phys = emit_physical_smem_byte_expr(
-            out,
-            &format!("ws_{wi}"),
-            &w.byte_offset,
-            w.swizzle,
-            &w.swizzle_row,
-            "",
-            None,
-        );
-        let mut conj: Vec<String> = w.guards.iter().map(|g| fmt_linear_cmp(g, "")).collect();
-        conj.push(format!("(>= read_byte {w_phys})"));
-        conj.push(format!(
-            "(< read_byte (+ {w_phys} {}))",
-            i64::from(w.width_bytes)
-        ));
-        covered_clauses.push(format!("(and {})", conj.join(" ")));
+        covered_clauses.push(format_same_thread_writer_cover(out, &format!("ws_{wi}"), w));
     }
 
     if covered_clauses.is_empty() {
@@ -1339,6 +1758,219 @@ fn emit_shared_read_initialized_qflia(out: &mut String, ob: &ArithObligation, va
     } else {
         let _ = writeln!(out, "(assert (not (or {})))", covered_clauses.join(" "));
     }
+}
+
+/// Formats the same-thread physical byte coverage conjunction for a local shared writer `w`.
+fn format_same_thread_writer_cover(
+    out: &mut String,
+    tag: &str,
+    w: &verikernel_core::ir::SharedWriteSpec,
+) -> String {
+    let w_phys = emit_physical_smem_byte_expr(
+        out,
+        tag,
+        &w.byte_offset,
+        w.swizzle,
+        &w.swizzle_row,
+        "",
+        None,
+    );
+    let mut conj: Vec<String> = w.guards.iter().map(|g| fmt_linear_cmp(g, "")).collect();
+    conj.push(format!("(>= read_byte {w_phys})"));
+    conj.push(format!(
+        "(< read_byte (+ {w_phys} {}))",
+        i64::from(w.width_bytes)
+    ));
+    format!("(and {})", conj.join(" "))
+}
+
+/// Builds the minimal sound quantified variable set for a `SharedReadInitialized` writer `w`.
+///
+/// Prunes unreferenced bijective bit-decomposition children (`lane_bit4..2` -> `lane_group`,
+/// `lane_group/lane_bit1..0` -> `laneid`, `warpid/laneid` -> 1D `tid.x`) so Presburger `LIA`
+/// quantifier elimination does not pay an exponential search blowup on unused bit variables.
+fn writer_quantified_var_set(
+    w: &verikernel_core::ir::SharedWriteSpec,
+    vars: &VarTable,
+    min_u: VarUniformity,
+    is_remote_cluster: bool,
+) -> BTreeSet<u32> {
+    let mut direct: BTreeSet<u32> = BTreeSet::new();
+    let mut collect_expr = |e: &LinearExpr| {
+        for t in &e.terms {
+            if vars.get(t.var_id).is_some_and(|i| i.uniformity >= min_u) {
+                direct.insert(t.var_id);
+            }
+        }
+    };
+    collect_expr(&w.byte_offset);
+    if let Some(sr) = &w.swizzle_row {
+        collect_expr(sr);
+    }
+    for g in &w.guards {
+        collect_expr(&g.lhs);
+        collect_expr(&g.rhs);
+    }
+    if is_remote_cluster && let Some(dr) = &w.dest_rank {
+        collect_expr(dr);
+    }
+
+    let tid_x = vars.id_of("tid.x");
+    let tid_y = vars.id_of("tid.y");
+    let tid_z = vars.id_of("tid.z");
+    let warpid = vars.id_of("warpid");
+    let laneid = vars.id_of("laneid");
+    let lane_group = vars.id_of("lane_group");
+    let lb0 = vars.id_of("lane_bit0");
+    let lb1 = vars.id_of("lane_bit1");
+    let lb2 = vars.id_of("lane_bit2");
+    let lb3 = vars.id_of("lane_bit3");
+    let lb4 = vars.id_of("lane_bit4");
+
+    let bijective_parents: BTreeSet<u32> =
+        [tid_x, laneid, lane_group].into_iter().flatten().collect();
+
+    // Close `direct` over `ite_def`, non-bijective-parent `linear_def`, and any `extra_equalities`
+    // / `extra_cmps` mentioning a variable in `set` (excluding the 2D/3D flat_tid equality which
+    // is handled explicitly below).
+    let mut set = direct;
+    let mut work: Vec<u32> = set.iter().copied().collect();
+    let has_2d_3d_flat_eq = vars.equalities().iter().any(|(l, r)| {
+        let mentions_yz = [tid_y, tid_z]
+            .into_iter()
+            .flatten()
+            .any(|id| l.terms.iter().chain(r.terms.iter()).any(|t| t.var_id == id));
+        let mentions_wl = [warpid, laneid]
+            .into_iter()
+            .flatten()
+            .any(|id| l.terms.iter().chain(r.terms.iter()).any(|t| t.var_id == id));
+        mentions_yz && mentions_wl
+    });
+
+    while let Some(vid) = work.pop() {
+        let Some(info) = vars.get(vid) else {
+            continue;
+        };
+        if let Some(def) = &info.linear_def
+            && !bijective_parents.contains(&vid)
+        {
+            for t in &def.terms {
+                if vars.get(t.var_id).is_some_and(|i| i.uniformity >= min_u) && set.insert(t.var_id)
+                {
+                    work.push(t.var_id);
+                }
+            }
+        }
+        if let Some((cmp, then_e, else_e)) = &info.ite_def {
+            for t in cmp
+                .lhs
+                .terms
+                .iter()
+                .chain(cmp.rhs.terms.iter())
+                .chain(then_e.terms.iter())
+                .chain(else_e.terms.iter())
+            {
+                if vars.get(t.var_id).is_some_and(|i| i.uniformity >= min_u) && set.insert(t.var_id)
+                {
+                    work.push(t.var_id);
+                }
+            }
+        }
+        for (l, r) in vars.equalities() {
+            let is_flat_eq = has_2d_3d_flat_eq
+                && [tid_y, tid_z]
+                    .into_iter()
+                    .flatten()
+                    .any(|id| l.terms.iter().chain(r.terms.iter()).any(|t| t.var_id == id));
+            if is_flat_eq {
+                continue;
+            }
+            if l.terms
+                .iter()
+                .chain(r.terms.iter())
+                .any(|t| t.var_id == vid)
+            {
+                for t in l.terms.iter().chain(r.terms.iter()) {
+                    if vars.get(t.var_id).is_some_and(|i| i.uniformity >= min_u)
+                        && set.insert(t.var_id)
+                    {
+                        work.push(t.var_id);
+                    }
+                }
+            }
+        }
+        for c in vars.extra_cmps() {
+            if c.lhs
+                .terms
+                .iter()
+                .chain(c.rhs.terms.iter())
+                .any(|t| t.var_id == vid)
+            {
+                for t in c.lhs.terms.iter().chain(c.rhs.terms.iter()) {
+                    if vars.get(t.var_id).is_some_and(|i| i.uniformity >= min_u)
+                        && set.insert(t.var_id)
+                    {
+                        work.push(t.var_id);
+                    }
+                }
+            }
+        }
+    }
+
+    // Expand minimally along the bijective thread coordinate hierarchy ONLY when required.
+    let has_hi_bits = [lb2, lb3, lb4]
+        .into_iter()
+        .flatten()
+        .any(|id| set.contains(&id));
+    let has_lo_bits = has_hi_bits
+        || [lane_group, lb0, lb1]
+            .into_iter()
+            .flatten()
+            .any(|id| set.contains(&id));
+    let has_wl = has_lo_bits
+        || [warpid, laneid]
+            .into_iter()
+            .flatten()
+            .any(|id| set.contains(&id));
+    let has_tids = [tid_x, tid_y, tid_z]
+        .into_iter()
+        .flatten()
+        .any(|id| set.contains(&id));
+
+    let block_x_mult_32 = tid_x
+        .and_then(|id| vars.get(id))
+        .and_then(|i| i.max_val)
+        .zip(warpid.and_then(|id| vars.get(id)).and_then(|i| i.max_val))
+        .is_some_and(|(tx_max, w_max)| tx_max + 1 == 32 * (w_max + 1));
+
+    if has_hi_bits {
+        for id in [lane_group, lb2, lb3, lb4].into_iter().flatten() {
+            set.insert(id);
+        }
+    }
+    if has_lo_bits {
+        for id in [laneid, lane_group, lb0, lb1].into_iter().flatten() {
+            set.insert(id);
+        }
+    }
+    if has_2d_3d_flat_eq && (has_tids || has_wl) {
+        for id in [tid_x, tid_y, tid_z, warpid, laneid].into_iter().flatten() {
+            set.insert(id);
+        }
+    } else if has_wl && (has_tids || !block_x_mult_32) {
+        for id in [tid_x, warpid, laneid].into_iter().flatten() {
+            set.insert(id);
+        }
+    }
+    // Include CTA-level cluster coordinates when quantifying over remote cluster CTAs.
+    if is_remote_cluster {
+        for v in vars.all() {
+            if v.uniformity == VarUniformity::Cta && v.is_coord {
+                set.insert(v.id);
+            }
+        }
+    }
+    set
 }
 
 /// Exact non-incremental quantified Presburger `LIA` discharge for `SharedReadInitialized`,
@@ -1396,6 +2028,7 @@ fn discharge_shared_read_init_exact_lia(
     );
 
     let rank_id = vars.id_of("cluster_ctarank");
+    let mut declared_rb_bits: BTreeSet<u32> = BTreeSet::new();
 
     for (wi, w) in writers.iter().enumerate() {
         if w.width_bytes == 0 || (xor_swizzle_bits(w.swizzle).is_some() && w.swizzle_row.is_none())
@@ -1407,23 +2040,8 @@ fn discharge_shared_read_init_exact_lia(
             // Non-coord runtime values cannot be existentially chosen across threads/CTAs:
             // only same-thread coverage is sound (and only for local-CTA writes).
             if !is_remote_cluster {
-                let w_phys = emit_physical_smem_byte_expr(
-                    &mut neg,
-                    &format!("wl_{wi}"),
-                    &w.byte_offset,
-                    w.swizzle,
-                    &w.swizzle_row,
-                    "",
-                    None,
-                );
-                let mut conj: Vec<String> =
-                    w.guards.iter().map(|g| fmt_linear_cmp(g, "")).collect();
-                conj.push(format!("(>= read_byte {w_phys})"));
-                conj.push(format!(
-                    "(< read_byte (+ {w_phys} {}))",
-                    i64::from(w.width_bytes)
-                ));
-                let _ = writeln!(neg, "(assert (not (and {})))", conj.join(" "));
+                let clause = format_same_thread_writer_cover(&mut neg, &format!("wl_{wi}"), w);
+                let _ = writeln!(neg, "(assert (not {clause}))");
             }
             continue;
         }
@@ -1437,17 +2055,107 @@ fn discharge_shared_read_init_exact_lia(
         } else {
             VarUniformity::Thread
         };
-        let cloned_w = vars.clone_closure(var_seed_at_or_above(vars, min_u, true));
+        let cloned_w = writer_quantified_var_set(w, vars, min_u, is_remote_cluster);
 
-        let mut binders: Vec<String> = Vec::new();
-        let mut conj: Vec<String> = Vec::new();
-        collect_cloned_var_axioms(vars, &sfx, &cloned_w, &mut binders, &mut conj);
+        let mut base_binders: Vec<String> = Vec::new();
+        let mut base_conj: Vec<String> = Vec::new();
+        collect_cloned_var_axioms(vars, &sfx, &cloned_w, &mut base_binders, &mut base_conj);
+        for g in &w.guards {
+            base_conj.push(fmt_linear_cmp_by_set(g, &sfx, &cloned_w));
+        }
+        if is_remote_cluster && let (Some(dr), Some(rid)) = (&w.dest_rank, rank_id) {
+            base_conj.push(format!(
+                "(= {} v_{rid})",
+                fmt_linear_expr_by_set(dr, &sfx, &cloned_w)
+            ));
+        }
 
         let base_str = fmt_linear_expr_by_set(&w.byte_offset, &sfx, &cloned_w);
         let row_str = w
             .swizzle_row
             .as_ref()
             .map(|r| fmt_linear_expr_by_set(r, &sfx, &cloned_w));
+
+        // Involutive ground-constant unswizzle for intra-16B-atom XOR-swizzled writers:
+        // decomposes `read_byte` OUTSIDE the quantifier so each swizzle row residue `k` is a
+        // pure linear `forall` with zero quantified swizzle bits and zero `ite`s.
+        if let Some(bits) = xor_swizzle_bits(w.swizzle)
+            && w.width_bytes <= 16
+            && let (Some(sw_row), Some(r_str)) = (&w.swizzle_row, row_str.as_deref())
+        {
+            let period: i64 = 16i64 << bits;
+            let row_mod: i64 = 1i64 << bits;
+            if declared_rb_bits.insert(bits) {
+                let _ = writeln!(neg, "(declare-const rb{bits}_q Int)");
+                let _ = writeln!(neg, "(declare-const rb{bits}_rem Int)");
+                let _ = writeln!(
+                    neg,
+                    "(assert (and (>= rb{bits}_rem 0) (< rb{bits}_rem 16)))"
+                );
+                let mut parts = vec![format!("(* {period} rb{bits}_q)")];
+                for b in 0..bits {
+                    let byte_w = 16i64 << b;
+                    let _ = writeln!(neg, "(declare-const rb{bits}_p{b} Int)");
+                    let _ = writeln!(neg, "(assert (or (= rb{bits}_p{b} 0) (= rb{bits}_p{b} 1)))");
+                    parts.push(format!("(* {byte_w} rb{bits}_p{b})"));
+                }
+                parts.push(format!("rb{bits}_rem"));
+                let _ = writeln!(neg, "(assert (= read_byte (+ {})))", parts.join(" "));
+            }
+            let (k_lo, k_hi, exact_row) = match vars.expr_bounds(sw_row) {
+                Some((lo, hi)) if lo >= 0 && hi < row_mod => (lo, hi, true),
+                _ => (0, row_mod - 1, false),
+            };
+            for k in k_lo..=k_hi {
+                let mut atom_parts = vec![format!("(* {period} rb{bits}_q)")];
+                for b in 0..bits {
+                    let byte_w = 16i64 << b;
+                    if (k >> b) & 1 != 0 {
+                        atom_parts.push(format!("(* {byte_w} (- 1 rb{bits}_p{b}))"));
+                    } else {
+                        atom_parts.push(format!("(* {byte_w} rb{bits}_p{b})"));
+                    }
+                }
+                let atom_start = format!("(+ {})", atom_parts.join(" "));
+                let unswz_rb = format!("(+ {atom_start} rb{bits}_rem)");
+
+                let mut binders = base_binders.clone();
+                let mut conj = base_conj.clone();
+                if exact_row {
+                    conj.push(format!("(= {r_str} {k})"));
+                } else {
+                    let qr = format!("sw{wi}_qr{k}");
+                    binders.push(format!("({qr} Int)"));
+                    conj.push(format!("(= {r_str} (+ (* {row_mod} {qr}) {k}))"));
+                }
+                // Intra-16B-atom condition guarantees exact involutive XOR bijection on every byte.
+                conj.push(format!("(>= {base_str} {atom_start})"));
+                conj.push(format!(
+                    "(<= (+ {base_str} {}) (+ {atom_start} 16))",
+                    i64::from(w.width_bytes)
+                ));
+                conj.push(format!("(>= {unswz_rb} {base_str})"));
+                conj.push(format!(
+                    "(< {unswz_rb} (+ {base_str} {}))",
+                    i64::from(w.width_bytes)
+                ));
+
+                if binders.is_empty() {
+                    let _ = writeln!(neg, "(assert (not (and {})))", conj.join(" "));
+                } else {
+                    let _ = writeln!(
+                        neg,
+                        "(assert (forall ({}) (not (and {}))))",
+                        binders.join(" "),
+                        conj.join(" ")
+                    );
+                }
+            }
+            continue;
+        }
+
+        let mut binders = base_binders;
+        let mut conj = base_conj;
         let w_phys_expr = if let Some(decomp) =
             build_xor_swizzle_decomp(&format!("sw{wi}"), &base_str, w.swizzle, row_str.as_deref())
         {
@@ -1458,15 +2166,6 @@ fn discharge_shared_read_init_exact_lia(
             base_str
         };
 
-        for g in &w.guards {
-            conj.push(fmt_linear_cmp_by_set(g, &sfx, &cloned_w));
-        }
-        if is_remote_cluster && let (Some(dr), Some(rid)) = (&w.dest_rank, rank_id) {
-            conj.push(format!(
-                "(= {} v_{rid})",
-                fmt_linear_expr_by_set(dr, &sfx, &cloned_w)
-            ));
-        }
         conj.push(format!("(>= read_byte {w_phys_expr})"));
         conj.push(format!(
             "(< read_byte (+ {w_phys_expr} {}))",

@@ -76,6 +76,107 @@ pub enum ParityMode {
     Toggle,
 }
 
+/// Canonical natural loop evaluation shape.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum LoopKind {
+    /// Pre-tested `while` loop (`0+` trips).
+    While,
+    /// Bottom-tested `do-while` loop (`1+` trips).
+    DoWhile,
+}
+
+/// Atomic read-modify-write / reduction operation kind (`atom.*` / `red.*`).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum AtomicOp {
+    Add,
+    Min,
+    Max,
+    And,
+    Or,
+    Xor,
+    Exch,
+    Cas,
+    Inc,
+    Dec,
+}
+
+impl AtomicOp {
+    pub open spec fn spec_is_commutative(self) -> bool {
+        matches!(
+            self,
+            AtomicOp::Add
+                | AtomicOp::Min
+                | AtomicOp::Max
+                | AtomicOp::And
+                | AtomicOp::Or
+                | AtomicOp::Xor
+        )
+    }
+
+    pub fn is_commutative(self) -> (res: bool)
+        ensures
+            res == self.spec_is_commutative(),
+    {
+        matches!(
+            self,
+            AtomicOp::Add
+                | AtomicOp::Min
+                | AtomicOp::Max
+                | AtomicOp::And
+                | AtomicOp::Or
+                | AtomicOp::Xor
+        )
+    }
+}
+
+/// PTX memory synchronization scope on atomic instructions.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum AtomicScope {
+    Cta,
+    Cluster,
+    Gpu,
+    Sys,
+}
+
+impl AtomicScope {
+    pub open spec fn spec_rank(self) -> int {
+        match self {
+            AtomicScope::Cta => 0,
+            AtomicScope::Cluster => 1,
+            AtomicScope::Gpu => 2,
+            AtomicScope::Sys => 3,
+        }
+    }
+
+    pub fn min_scope(self, other: AtomicScope) -> (res: AtomicScope)
+        ensures
+            res.spec_rank() <= self.spec_rank(),
+            res.spec_rank() <= other.spec_rank(),
+    {
+        match (self, other) {
+            (AtomicScope::Cta, _) | (_, AtomicScope::Cta) => AtomicScope::Cta,
+            (AtomicScope::Cluster, _) | (_, AtomicScope::Cluster) => AtomicScope::Cluster,
+            (AtomicScope::Gpu, _) | (_, AtomicScope::Gpu) => AtomicScope::Gpu,
+            (AtomicScope::Sys, AtomicScope::Sys) => AtomicScope::Sys,
+        }
+    }
+}
+
+/// Classification of shared-memory spatial disjointness obligations.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum SharedHazardKind {
+    /// Same-phase concurrent writes (`Memory` / `SharedWriteDisjoint`).
+    WriteDisjoint,
+    /// Access colliding with an in-flight `cp.async`, `mbarrier`, or `bulk_group` (`Sync` / `SharedMemoryInFlightAccess`).
+    InFlightAccess,
+    /// Access colliding with a waited async transfer not yet ordered by `bar.sync` (`Sync` / `SharedMemoryNeedsBarrier`).
+    NeedsBarrier,
+    /// Same-phase RAW / WAR or cross-branch shared hazard (`Sync` / `SharedMemoryDataRace`).
+    DataRace,
+    /// Access overlapping an active `mbarrier` state word in shared memory (`Memory` / `SharedMbarrierOverlap`).
+    MbarrierOverlap,
+}
+
 /// Uniformity scope of a symbolic variable inside a CTA.
 /// Reused both to compute branch uniformity inside `verikernel-core` and to clone thread-local
 /// variables across two threads `(t1, t2)` during dual-SMT disjointness/elect-one discharge.
@@ -120,8 +221,20 @@ pub open spec fn linear_cmp_eq(a: LinearCmp, b: LinearCmp) -> bool {
     linear_expr_eq(a.lhs, b.lhs) && a.op == b.op && linear_expr_eq(a.rhs, b.rhs)
 }
 
+pub open spec fn opt_linear_cmp_eq(a: Option<LinearCmp>, b: Option<LinearCmp>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => linear_cmp_eq(x, y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 pub open spec fn guards_eq(a: Seq<LinearCmp>, b: Seq<LinearCmp>) -> bool {
     a.len() == b.len() && forall|i: int| 0 <= i < a.len() ==> linear_cmp_eq(#[trigger] a[i], b[i])
+}
+
+pub open spec fn exprs_eq(a: Seq<LinearExpr>, b: Seq<LinearExpr>) -> bool {
+    a.len() == b.len() && forall|i: int| 0 <= i < a.len() ==> linear_expr_eq(#[trigger] a[i], b[i])
 }
 
 impl LinearExpr {
@@ -214,6 +327,77 @@ impl LinearExpr {
         }
         LinearExpr { terms: out, constant: self.constant }
     }
+
+    /// Exact structural equality check (`constant` and term list identical).
+    pub fn structural_eq(&self, other: &LinearExpr) -> (res: bool)
+        ensures
+            res == linear_expr_eq(*self, *other),
+    {
+        if self.constant != other.constant || self.terms.len() != other.terms.len() {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < self.terms.len()
+            invariant
+                0 <= i <= self.terms@.len(),
+                self.terms@.len() == other.terms@.len(),
+                self.constant == other.constant,
+                forall|j: int| 0 <= j < i ==> #[trigger] self.terms@[j] == other.terms@[j],
+            decreases self.terms@.len() - i,
+        {
+            if self.terms[i].coeff != other.terms[i].coeff || self.terms[i].var_id
+                != other.terms[i].var_id
+                || !matches!(
+                    (self.terms[i].scope, other.terms[i].scope),
+                    (VarScope::CtaUniform, VarScope::CtaUniform)
+                        | (VarScope::ThreadLocal, VarScope::ThreadLocal)
+                ) {
+                return false;
+            }
+            i = i + 1;
+        }
+        proof {
+            assert(self.terms@ =~= other.terms@);
+        }
+        true
+    }
+
+    /// Substitutes `var_id -> scale * var_id + offset` across all matching terms using checked
+    /// 64-bit arithmetic (returning `None` on overflow so callers fail closed).
+    pub fn subst_affine(&self, var_id: u32, scale: i64, offset: i64) -> (res: Option<LinearExpr>) {
+        let mut out: Vec<LinearTerm> = Vec::new();
+        let mut c: i64 = self.constant;
+        let mut i: usize = 0;
+        while i < self.terms.len()
+            invariant
+                0 <= i <= self.terms@.len(),
+            decreases self.terms@.len() - i,
+        {
+            let t = self.terms[i];
+            if t.var_id == var_id {
+                let new_coeff = match t.coeff.checked_mul(scale) {
+                    Some(v) => v,
+                    None => return None,
+                };
+                let delta = match t.coeff.checked_mul(offset) {
+                    Some(v) => v,
+                    None => return None,
+                };
+                c =
+                match c.checked_add(delta) {
+                    Some(v) => v,
+                    None => return None,
+                };
+                if new_coeff != 0 {
+                    out.push(LinearTerm { coeff: new_coeff, var_id: t.var_id, scope: t.scope });
+                }
+            } else {
+                out.push(t);
+            }
+            i = i + 1;
+        }
+        Some(LinearExpr { terms: out, constant: c })
+    }
 }
 
 pub fn dup_opt_linear_expr(e: &Option<LinearExpr>) -> (res: Option<LinearExpr>)
@@ -224,6 +408,25 @@ pub fn dup_opt_linear_expr(e: &Option<LinearExpr>) -> (res: Option<LinearExpr>)
         Some(v) => Some(v.duplicate()),
         None => None,
     }
+}
+
+pub fn dup_linear_exprs(v: &Vec<LinearExpr>) -> (res: Vec<LinearExpr>)
+    ensures
+        exprs_eq(res@, v@),
+{
+    let mut out: Vec<LinearExpr> = Vec::new();
+    let mut i: usize = 0;
+    while i < v.len()
+        invariant
+            0 <= i <= v@.len(),
+            out@.len() == i,
+            forall|j: int| 0 <= j < i ==> linear_expr_eq(#[trigger] out@[j], v@[j]),
+        decreases v@.len() - i,
+    {
+        out.push(v[i].duplicate());
+        i = i + 1;
+    }
+    out
 }
 
 /// Comparison operator for linear path guards.
@@ -299,6 +502,45 @@ impl LinearCmp {
     {
         LinearCmp { lhs: self.lhs.duplicate(), op: self.op.negate(), rhs: self.rhs.duplicate() }
     }
+
+    pub fn structural_eq(&self, other: &LinearCmp) -> (res: bool)
+        ensures
+            res == linear_cmp_eq(*self, *other),
+    {
+        let op_eq =
+            matches!(
+            (self.op, other.op),
+            (CmpOp::Eq, CmpOp::Eq)
+                | (CmpOp::Ne, CmpOp::Ne)
+                | (CmpOp::Lt, CmpOp::Lt)
+                | (CmpOp::Le, CmpOp::Le)
+                | (CmpOp::Gt, CmpOp::Gt)
+                | (CmpOp::Ge, CmpOp::Ge)
+        );
+        op_eq && self.lhs.structural_eq(&other.lhs) && self.rhs.structural_eq(&other.rhs)
+    }
+
+    pub fn subst_affine(&self, var_id: u32, scale: i64, offset: i64) -> (res: Option<LinearCmp>) {
+        let lhs = match self.lhs.subst_affine(var_id, scale, offset) {
+            Some(v) => v,
+            None => return None,
+        };
+        let rhs = match self.rhs.subst_affine(var_id, scale, offset) {
+            Some(v) => v,
+            None => return None,
+        };
+        Some(LinearCmp { lhs, op: self.op, rhs })
+    }
+}
+
+pub fn dup_opt_linear_cmp(c: &Option<LinearCmp>) -> (res: Option<LinearCmp>)
+    ensures
+        opt_linear_cmp_eq(res, *c),
+{
+    match c {
+        Some(v) => Some(v.duplicate()),
+        None => None,
+    }
 }
 
 pub fn duplicate_guards(guards: &Vec<LinearCmp>) -> (res: Vec<LinearCmp>)
@@ -320,19 +562,64 @@ pub fn duplicate_guards(guards: &Vec<LinearCmp>) -> (res: Vec<LinearCmp>)
     out
 }
 
-/// Structured branch or loop condition whose CTA-uniformity is computed inside `verikernel-core`.
+/// Non-recursive flat branch/loop predicate representation supporting conjunctive (`and.pred`),
+/// De Morgan disjunctive (`or.pred`), negated (`not.pred`), and CTA-uniform opaque conditions.
 #[derive(PartialEq, Eq, Debug)]
-pub enum BranchCond {
-    Linear(LinearCmp),
-    /// Non-affine predicate: treated conservatively as thread-divergent with no linear guard.
-    OpaqueNonUniform,
+pub struct BranchCond {
+    /// Conjunctive linear predicates guaranteed true along the `then` (or loop-continue) path.
+    pub when_true: Vec<LinearCmp>,
+    /// Conjunctive linear predicates guaranteed true along the `else` (or loop-exit) path.
+    pub when_false: Vec<LinearCmp>,
+    /// Worst-case uniformity scope of any non-affine residual terms not captured linearly.
+    pub residual_scope: VarScope,
+    /// True iff `when_true` and `when_false` form an exact boolean partition of the predicate.
+    pub exact_partition: bool,
 }
 
 impl BranchCond {
     pub open spec fn spec_is_cta_uniform(&self) -> bool {
-        match self {
-            BranchCond::Linear(cmp) => cmp.spec_is_cta_uniform(),
-            BranchCond::OpaqueNonUniform => false,
+        matches!(self.residual_scope, VarScope::CtaUniform) && (forall|i: int|
+            0 <= i < self.when_true@.len() ==> (
+            #[trigger] self.when_true@[i]).spec_is_cta_uniform()) && (forall|j: int|
+            0 <= j < self.when_false@.len() ==> (
+            #[trigger] self.when_false@[j]).spec_is_cta_uniform())
+    }
+
+    pub fn linear(cmp: LinearCmp) -> (res: Self) {
+        let neg = cmp.negated();
+        let mut wt: Vec<LinearCmp> = Vec::new();
+        wt.push(cmp);
+        let mut wf: Vec<LinearCmp> = Vec::new();
+        wf.push(neg);
+        BranchCond {
+            when_true: wt,
+            when_false: wf,
+            residual_scope: VarScope::CtaUniform,
+            exact_partition: true,
+        }
+    }
+
+    pub fn opaque_non_uniform() -> (res: Self)
+        ensures
+            !res.spec_is_cta_uniform(),
+    {
+        BranchCond {
+            when_true: Vec::new(),
+            when_false: Vec::new(),
+            residual_scope: VarScope::ThreadLocal,
+            exact_partition: false,
+        }
+    }
+
+    pub fn opaque_cta_uniform() -> (res: Self)
+        ensures
+            res.spec_is_cta_uniform(),
+    {
+        BranchCond {
+            when_true: Vec::new(),
+            when_false: Vec::new(),
+            residual_scope: VarScope::CtaUniform,
+            exact_partition: false,
         }
     }
 
@@ -340,14 +627,54 @@ impl BranchCond {
         ensures
             res == self.spec_is_cta_uniform(),
     {
-        match self {
-            BranchCond::Linear(cmp) => cmp.is_cta_uniform(),
-            BranchCond::OpaqueNonUniform => false,
+        if !matches!(self.residual_scope, VarScope::CtaUniform) {
+            return false;
         }
+        let mut i: usize = 0;
+        while i < self.when_true.len()
+            invariant
+                0 <= i <= self.when_true@.len(),
+                matches!(self.residual_scope, VarScope::CtaUniform),
+                forall|k: int| 0 <= k < i ==> (#[trigger] self.when_true@[k]).spec_is_cta_uniform(),
+            decreases self.when_true@.len() - i,
+        {
+            if !self.when_true[i].is_cta_uniform() {
+                return false;
+            }
+            i = i + 1;
+        }
+        let mut j: usize = 0;
+        while j < self.when_false.len()
+            invariant
+                0 <= j <= self.when_false@.len(),
+                matches!(self.residual_scope, VarScope::CtaUniform),
+                forall|k: int|
+                    0 <= k < self.when_true@.len() ==> (
+                    #[trigger] self.when_true@[k]).spec_is_cta_uniform(),
+                forall|k: int|
+                    0 <= k < j ==> (#[trigger] self.when_false@[k]).spec_is_cta_uniform(),
+            decreases self.when_false@.len() - j,
+        {
+            if !self.when_false[j].is_cta_uniform() {
+                return false;
+            }
+            j = j + 1;
+        }
+        true
+    }
+
+    /// True iff `self` represents a single linear comparison and its exact negation (enabling
+    /// linear branch write-set merging across `If` arms).
+    pub fn is_exact_single_linear(&self) -> (res: bool) {
+        if !self.exact_partition || self.when_true.len() != 1 || self.when_false.len() != 1 {
+            return false;
+        }
+        let neg = self.when_true[0].negated();
+        neg.structural_eq(&self.when_false[0])
     }
 }
 
-/// Buffer parameter contract projected from immutable `OpSpec` + `LaunchBinding`.
+/// Buffer parameter contract projected from immutable `OpSpec` + `LaunchBinding` (plus read-only LUTs).
 #[derive(PartialEq, Eq, Debug)]
 pub struct BufferContract {
     pub buf_id: u32,
@@ -356,6 +683,31 @@ pub struct BufferContract {
     pub null_slot_protected: bool,
     pub dim_rows: LinearExpr,
     pub dim_cols: LinearExpr,
+}
+
+/// Shared-memory region declaration (static array or canonical `.extern .shared` dynamic slab).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct SharedRegionContract {
+    pub region_id: u32,
+    pub size_bytes: u32,
+    pub align_bytes: u32,
+    pub is_dynamic: bool,
+}
+
+/// Certified `CUtensorMap` descriptor contract projected from `LaunchBinding.tensor_maps` (rank 1..=5,
+/// innermost axis 0 first).
+#[derive(PartialEq, Eq, Debug)]
+pub struct TensorMapContract {
+    pub map_id: u32,
+    pub buf_id: u32,
+    pub elem_bytes: u32,
+    pub dims: Vec<LinearExpr>,
+    pub box_dims: Vec<u32>,
+    pub elem_strides: Vec<u32>,
+    /// Exact tile byte volume (`prod_d(ceil(box_dims[d] / elem_strides[d])) * elem_bytes`).
+    pub tile_bytes: u32,
+    pub swizzle: SwizzleKind,
+    pub oob_zero_fill: bool,
 }
 
 /// Static launch and hardware capability contract for a single PTX entry.
@@ -372,6 +724,26 @@ pub struct LaunchContract {
     pub non_portable_cluster_optin: bool,
     pub pdl_enabled: bool,
     pub buffers: Vec<BufferContract>,
+    pub shared_regions: Vec<SharedRegionContract>,
+    pub tensor_maps: Vec<TensorMapContract>,
+}
+
+/// Global operand span for TMA linear (`cp.async.bulk`) or tiled (`cp.async.bulk.tensor`) transfers.
+#[derive(PartialEq, Eq, Debug)]
+pub enum TmaGlobalSpan {
+    Linear {
+        buf_id: u32,
+        row: LinearExpr,
+        col: LinearExpr,
+        width_elems: u32,
+        addr_width: AddrWidth,
+        transfer_bytes: u32,
+    },
+    TensorMap {
+        map_id: u32,
+        /// Rank `1..=5`, innermost coordinate `coords[0]` first.
+        coords: Vec<LinearExpr>,
+    },
 }
 
 /// Canonical `sm_120`/`sm_120a` PTX instruction primitives checked directly by `verikernel-core`.
@@ -394,6 +766,16 @@ pub enum CoreInst {
         /// Optional slot-index expression checked non-zero for `null_slot_protected` buffers.
         slot_expr: Option<LinearExpr>,
     },
+    GlobalAtomic {
+        buf_id: u32,
+        op: AtomicOp,
+        scope: AtomicScope,
+        row: LinearExpr,
+        col: LinearExpr,
+        width_elems: u32,
+        addr_width: AddrWidth,
+        slot_expr: Option<LinearExpr>,
+    },
     SharedLoad {
         region_id: u32,
         byte_offset: LinearExpr,
@@ -408,6 +790,7 @@ pub enum CoreInst {
         swizzle: SwizzleKind,
         swizzle_row: Option<LinearExpr>,
     },
+    SharedAtomic { region_id: u32, op: AtomicOp, byte_offset: LinearExpr, width_bytes: u32 },
     ClusterStoreAsync {
         region_id: u32,
         mb_id: u32,
@@ -431,10 +814,22 @@ pub enum CoreInst {
     },
     CpAsyncCommit,
     CpAsyncWaitGroup { max_pending: u32 },
+    TmaLoad {
+        span: TmaGlobalSpan,
+        dst_region_id: u32,
+        dst_byte_offset: LinearExpr,
+        mb_id: u32,
+        is_cluster: bool,
+        dest_rank: Option<LinearExpr>,
+    },
+    TmaStore { span: TmaGlobalSpan, src_region_id: u32, src_byte_offset: LinearExpr },
+    BulkCommit,
+    BulkWaitGroup { max_pending: u32, read_only: bool },
+    FenceProxyAsyncShared,
     BarSync,
     ClusterBarrierArrive,
     ClusterBarrierWait,
-    MbarrierInit { mb_id: u32 },
+    MbarrierInit { mb_id: u32, region_id: u32, byte_offset: LinearExpr, span_bytes: u32 },
     MbarrierInitFence,
     MbarrierArriveExpectTx { mb_id: u32, tx_bytes: u32 },
     MbarrierTryWait { mb_id: u32, parity: ParityMode },
@@ -461,8 +856,10 @@ pub enum CoreInst {
         sfb_col_expr: LinearExpr,
     },
     GridDepWait,
+    ClusterRankCheck { target_rank: LinearExpr },
     /// Fail-closed markers lowered from disallowed PTX instructions.
     ForbiddenTcgen05,
+    ForbiddenSm100aTma,
     ForbiddenDynamicAlloca,
     ForbiddenGenericPointer,
     Return,
@@ -470,13 +867,14 @@ pub enum CoreInst {
 
 /// Normalized linear induction and continuation-bound witness for a canonical `CoreStmt::Loop`.
 ///
-/// Represents a pre-tested loop whose primary unconditionally-updated integer induction variable
-/// `iv_var_id` starts at `init`, advances by `iv_next = iv + step` on every iteration, continues
-/// only while `iv_coeff * iv <op> bound` holds (`iv_coeff > 0`, `op != Eq`), and stays within the
-/// PTX arithmetic representation bounds `[min_repr, max_repr]` without integer wraparound.
+/// Represents a loop whose primary unconditionally-updated integer induction variable `iv_var_id`
+/// starts at `init`, advances by `iv_next = iv + step` on every iteration, continues only while
+/// `iv_coeff * iv <op> bound` holds (`iv_coeff > 0`, `op != Eq`), and stays within PTX arithmetic
+/// representation bounds `[min_repr, max_repr]` without integer wraparound.
 #[derive(PartialEq, Eq, Debug)]
 pub struct LoopBound {
     pub iv_var_id: u32,
+    pub iv_scope: VarScope,
     pub iv_coeff: i64,
     pub op: CmpOp,
     pub bound: LinearExpr,
@@ -484,14 +882,20 @@ pub struct LoopBound {
     pub step: i64,
     pub min_repr: i64,
     pub max_repr: i64,
+    /// Optional certified body-entry guard valid on every executed trip `0..=exit_trip` (especially
+    /// for `LoopKind::DoWhile`, where the raw latch condition is false on the final iteration).
+    pub body_guard: Option<LinearCmp>,
+    /// Optional 2-stage `0/1` toggle variable flipped once per iteration for back-edge async shifts.
+    pub toggle_var_id: Option<u32>,
 }
 
 pub open spec fn loop_bound_eq(a: LoopBound, b: LoopBound) -> bool {
-    a.iv_var_id == b.iv_var_id && a.iv_coeff == b.iv_coeff && a.op == b.op && linear_expr_eq(
-        a.bound,
-        b.bound,
-    ) && linear_expr_eq(a.init, b.init) && a.step == b.step && a.min_repr == b.min_repr
-        && a.max_repr == b.max_repr
+    a.iv_var_id == b.iv_var_id && a.iv_scope == b.iv_scope && a.iv_coeff == b.iv_coeff && a.op
+        == b.op && linear_expr_eq(a.bound, b.bound) && linear_expr_eq(a.init, b.init) && a.step
+        == b.step && a.min_repr == b.min_repr && a.max_repr == b.max_repr && opt_linear_cmp_eq(
+        a.body_guard,
+        b.body_guard,
+    ) && a.toggle_var_id == b.toggle_var_id
 }
 
 pub open spec fn loop_bound_valid(b: &LoopBound) -> bool {
@@ -509,6 +913,7 @@ impl LoopBound {
     {
         LoopBound {
             iv_var_id: self.iv_var_id,
+            iv_scope: self.iv_scope,
             iv_coeff: self.iv_coeff,
             op: self.op,
             bound: self.bound.duplicate(),
@@ -516,6 +921,8 @@ impl LoopBound {
             step: self.step,
             min_repr: self.min_repr,
             max_repr: self.max_repr,
+            body_guard: dup_opt_linear_cmp(&self.body_guard),
+            toggle_var_id: self.toggle_var_id,
         }
     }
 }
@@ -553,7 +960,13 @@ impl SharedWriteSpec {
 pub enum CoreStmt {
     Inst { site_id: u32, inst: CoreInst },
     If { site_id: u32, cond: BranchCond, then_body: Vec<CoreStmt>, else_body: Vec<CoreStmt> },
-    Loop { site_id: u32, cond: BranchCond, bound: Option<LoopBound>, body: Vec<CoreStmt> },
+    Loop {
+        site_id: u32,
+        loop_kind: LoopKind,
+        cond: BranchCond,
+        bound: Option<LoopBound>,
+        body: Vec<CoreStmt>,
+    },
     /// Elected single-thread section (`if (tid == 0)` / `elect.sync`) emitting `ElectOneUnique`.
     ElectOne { site_id: u32, guard: LinearCmp, body: Vec<CoreStmt> },
 }
@@ -580,20 +993,29 @@ pub enum ViolationKind {
     ControlNestingDepthExceeded,
     InvalidBlockThreads,
     ForbiddenTcgen05OnSm120,
+    ForbiddenSm100aTmaOnSm120,
     BlockScaledMmaRequiresSm120a,
     UnsafeL2CacheHintPreCuda134,
     ForbiddenDynamicAlloca,
     GenericPointerAmbiguity,
     SharedMemoryExceedsLimit,
+    UnknownSharedRegion,
+    UnknownTensorMap,
+    InvalidTmaDescriptor,
     ClusterExceedsPortableLimit,
     PdlReadBeforeWait,
     UnknownBufferParam,
     ReadOnlyBufferWrite,
+    IncompatibleGlobalView,
     MissingNullSlotExpression,
     InvalidSwizzleGeometry,
     BarrierDivergence,
     ElectOneRequiresUniformContext,
     ElectOneLeaksCpAsync,
+    TmaRequiresElectOne,
+    MissingAsyncProxyFence,
+    BulkGroupIssuerMismatch,
+    BulkAsyncUnbalancedOnExit,
     MbarrierMutationInDivergentBranch,
     ShuffleMaskMismatch,
     CollectiveMaskMismatch,
@@ -604,9 +1026,6 @@ pub enum ViolationKind {
     MbarrierTxBytesMismatch,
     MbarrierParityMismatch,
     MbarrierUnbalancedOnExit,
-    SharedMemoryInFlightAccess,
-    SharedMemoryNeedsBarrier,
-    SharedMemoryDataRace,
     SharedMemoryUninitializedRead,
     LoopStateNotInductive,
     LoopTerminationUnproved,
@@ -652,14 +1071,16 @@ pub enum ArithObligation {
         smem_limit: u32,
         guards: Vec<LinearCmp>,
     },
-    SharedWriteDisjoint {
+    SharedAccessDisjoint {
         site_id: u32,
+        hazard: SharedHazardKind,
         region_id: u32,
         byte_offset: LinearExpr,
         width_bytes: u32,
         swizzle: SwizzleKind,
         swizzle_row: Option<LinearExpr>,
         guards: Vec<LinearCmp>,
+        other_site_id: u32,
         other_byte_offset: LinearExpr,
         other_width_bytes: u32,
         other_swizzle: SwizzleKind,
@@ -667,6 +1088,7 @@ pub enum ArithObligation {
         other_guards: Vec<LinearCmp>,
         is_cluster: bool,
         require_distinct_threads: bool,
+        atomic_same_addr_ok: bool,
     },
     SharedReadInitialized {
         site_id: u32,
@@ -693,8 +1115,41 @@ pub enum ArithObligation {
         other_guards: Vec<LinearCmp>,
         is_waw: bool,
         require_distinct_threads: bool,
+        atomic_same_addr_scope: Option<AtomicScope>,
     },
-    LoopTerminates { site_id: u32, bound: LoopBound, guards: Vec<LinearCmp> },
+    GlobalBoxDisjoint {
+        site_id: u32,
+        buf_id: u32,
+        dims: Vec<LinearExpr>,
+        coords: Vec<LinearExpr>,
+        box_dims: Vec<u32>,
+        elem_strides: Vec<u32>,
+        guards: Vec<LinearCmp>,
+        other_site_id: u32,
+        other_coords: Vec<LinearExpr>,
+        other_box_dims: Vec<u32>,
+        other_elem_strides: Vec<u32>,
+        other_guards: Vec<LinearCmp>,
+        is_waw: bool,
+        require_distinct_threads: bool,
+    },
+    GlobalBoxInBounds {
+        site_id: u32,
+        buf_id: u32,
+        dims: Vec<LinearExpr>,
+        coords: Vec<LinearExpr>,
+        box_dims: Vec<u32>,
+        elem_strides: Vec<u32>,
+        guards: Vec<LinearCmp>,
+    },
+    ClusterRankInBounds {
+        site_id: u32,
+        dest_rank: LinearExpr,
+        cluster_ctas: u32,
+        guards: Vec<LinearCmp>,
+    },
+    TmaAligned { site_id: u32, expr: LinearExpr, align_bytes: u32, guards: Vec<LinearCmp> },
+    LoopTerminates { site_id: u32, loop_kind: LoopKind, bound: LoopBound, guards: Vec<LinearCmp> },
     ElectOneUnique { site_id: u32, guard: LinearCmp, guards: Vec<LinearCmp> },
     MmaScaleMapping {
         site_id: u32,

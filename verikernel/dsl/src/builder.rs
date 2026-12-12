@@ -7,13 +7,124 @@ use std::fmt::{self, Write as _};
 pub enum ParamType {
     U64,
     U32,
+    TensorMap,
 }
 
-impl ParamType {
-    fn ptx_str(self) -> &'static str {
+/// Handle to a 128-byte `.param .align 64 .b8 <name>[128]` tensor-map descriptor parameter,
+/// materialized into a 64-bit generic pointer register (`mov.u64 %rd, <name>`) as required by
+/// `ptxas -arch=sm_120a` `cp.async.bulk.tensor`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TensorMapHandle {
+    name: String,
+    reg: Reg64,
+}
+
+impl TensorMapHandle {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn reg(&self) -> Reg64 {
+        self.reg
+    }
+}
+
+impl fmt::Display for TensorMapHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.reg)
+    }
+}
+
+/// Typed sub-allocated slice within an [`ExternSmemArena`], carrying its arena symbol,
+/// aligned byte offset, and byte size.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmemSlice {
+    arena_name: String,
+    offset: u32,
+    size_bytes: u32,
+}
+
+impl SmemSlice {
+    pub fn offset(&self) -> u32 {
+        self.offset
+    }
+
+    pub fn size_bytes(&self) -> u32 {
+        self.size_bytes
+    }
+
+    /// Computes the 32-bit CTA shared-memory address of this slice (`arena_base + offset`).
+    pub fn addr(&self, kb: &mut KernelBuilder) -> Reg32 {
+        let base = kb.alloc_r();
+        kb.emit_raw(format!("mov.u32 {base}, {};", self.arena_name));
+        if self.offset == 0 {
+            base
+        } else {
+            kb.add_u32_imm(base, self.offset)
+        }
+    }
+}
+
+/// Aligned sub-allocator over a module-scope `.extern .shared .align 128 .b8 <name>[]` arena.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternSmemArena {
+    name: String,
+    offset: u32,
+}
+
+impl ExternSmemArena {
+    /// Declares `.extern .shared .align 128 .b8 {name}[];` on `kb` and starts an arena at offset 0.
+    pub fn declare(kb: &mut KernelBuilder, name: impl Into<String>) -> Self {
+        let name = name.into();
+        kb.declare_extern_shared(name.clone(), SmemAlign::B128);
+        Self { name, offset: 0 }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Sub-allocates `bytes` aligned to `align`, returning a typed [`SmemSlice`].
+    pub fn alloc(&mut self, bytes: u32, align: SmemAlign) -> SmemSlice {
+        let a = align.bytes();
+        let start = self.offset.saturating_add(a - 1) & !(a - 1);
+        self.offset = start.saturating_add(bytes);
+        SmemSlice {
+            arena_name: self.name.clone(),
+            offset: start,
+            size_bytes: bytes,
+        }
+    }
+
+    /// Total byte size reserved across all sub-allocations in this arena.
+    pub fn total_bytes(&self) -> u32 {
+        self.offset
+    }
+
+    /// Loads the 32-bit CTA shared-memory base address of this dynamic arena.
+    pub fn base_addr(&self, kb: &mut KernelBuilder) -> Reg32 {
+        let r = kb.alloc_r();
+        kb.emit_raw(format!("mov.u32 {r}, {};", self.name));
+        r
+    }
+}
+
+/// Relaxed memory synchronization scope for global commutative atomics and reductions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomicScope {
+    Cta,
+    Cluster,
+    Gpu,
+    Sys,
+}
+
+impl AtomicScope {
+    pub const fn ptx_suffix(self) -> &'static str {
         match self {
-            Self::U64 => ".u64",
-            Self::U32 => ".u32",
+            Self::Cta => ".relaxed.cta",
+            Self::Cluster => ".relaxed.cluster",
+            Self::Gpu => ".relaxed.gpu",
+            Self::Sys => ".relaxed.sys",
         }
     }
 }
@@ -69,6 +180,7 @@ pub struct KernelBuilder {
     entry_name: String,
     params: Vec<(ParamType, String)>,
     shared: Vec<SmemRegion>,
+    extern_shared: Option<(SmemAlign, String)>,
     static_smem_bytes: u32,
     body: Vec<String>,
     next_p: u32,
@@ -87,6 +199,7 @@ impl KernelBuilder {
             entry_name: entry_name.into(),
             params: Vec::new(),
             shared: Vec::new(),
+            extern_shared: None,
             static_smem_bytes: 0,
             body: Vec::new(),
             next_p: 0,
@@ -114,6 +227,30 @@ impl KernelBuilder {
         let r = self.alloc_r();
         self.emit_raw(format!("ld.param.u32 {r}, [{name}];"));
         r
+    }
+
+    /// Declares a 128-byte `.param .align 64 .b8 {name}[128]` tensor-map descriptor parameter
+    /// and materializes its generic 64-bit pointer into a `%rd` register for `cp.async.bulk.tensor`.
+    pub fn param_tensor_map(&mut self, name: impl Into<String>) -> TensorMapHandle {
+        let name = name.into();
+        self.params.push((ParamType::TensorMap, name.clone()));
+        let reg = self.alloc_rd();
+        self.emit_raw(format!("mov.u64 {reg}, {name};"));
+        TensorMapHandle { name, reg }
+    }
+
+    /// Declares a module-scope `.extern .shared .align <align> .b8 <name>[];` dynamic arena.
+    /// Idempotent when called repeatedly with the same `name`, retaining `max(align)`.
+    pub(crate) fn declare_extern_shared(&mut self, name: impl Into<String>, align: SmemAlign) {
+        let name = name.into();
+        match &mut self.extern_shared {
+            Some((existing_align, existing_name)) if *existing_name == name => {
+                *existing_align = (*existing_align).max(align);
+            }
+            _ => {
+                self.extern_shared = Some((align, name));
+            }
+        }
     }
 
     pub fn declare_shared(
@@ -199,6 +336,24 @@ impl KernelBuilder {
         let r = self.alloc_r();
         self.emit_raw(format!("mov.u32 {r}, %laneid;"));
         r
+    }
+
+    pub fn warpid(&mut self) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("mov.u32 {r}, %warpid;"));
+        r
+    }
+
+    pub fn elect_sync(&mut self) -> Pred {
+        let p = self.alloc_p();
+        self.emit_raw(format!("elect.sync _|{p}, 0xffffffff;"));
+        p
+    }
+
+    pub fn and_pred(&mut self, a: Pred, b: Pred) -> Pred {
+        let p = self.alloc_p();
+        self.emit_raw(format!("and.pred {p}, {a}, {b};"));
+        p
     }
 
     pub fn ctaid_x(&mut self) -> Reg32 {
@@ -398,6 +553,10 @@ impl KernelBuilder {
         f
     }
 
+    pub fn st_shared_f32(&mut self, addr: Reg32, val: RegF32) {
+        self.emit_raw(format!("st.shared.f32 [{addr}], {val};"));
+    }
+
     pub fn st_global_f32(&mut self, addr: Reg64, val: RegF32) {
         self.emit_raw(format!("st.global.f32 [{addr}], {val};"));
     }
@@ -406,6 +565,44 @@ impl KernelBuilder {
         let h = self.alloc_h();
         self.emit_raw(format!("cvt.rn.bf16.f32 {h}, {val};"));
         self.emit_raw(format!("st.global.b16 [{addr}], {h};"));
+    }
+
+    // --- Commutative atomics & reductions ---
+
+    pub fn atom_add_global_f32(&mut self, scope: AtomicScope, addr: Reg64, val: RegF32) -> RegF32 {
+        let dst = self.alloc_f();
+        let sp = scope.ptx_suffix();
+        self.emit_raw(format!("atom{sp}.global.add.f32 {dst}, [{addr}], {val};"));
+        dst
+    }
+
+    pub fn atom_add_global_u32(&mut self, scope: AtomicScope, addr: Reg64, val: Reg32) -> Reg32 {
+        let dst = self.alloc_r();
+        let sp = scope.ptx_suffix();
+        self.emit_raw(format!("atom{sp}.global.add.u32 {dst}, [{addr}], {val};"));
+        dst
+    }
+
+    pub fn red_add_global_f32(&mut self, scope: AtomicScope, addr: Reg64, val: RegF32) {
+        let sp = scope.ptx_suffix();
+        self.emit_raw(format!("red{sp}.global.add.f32 [{addr}], {val};"));
+    }
+
+    pub fn red_add_global_u32(&mut self, scope: AtomicScope, addr: Reg64, val: Reg32) {
+        let sp = scope.ptx_suffix();
+        self.emit_raw(format!("red{sp}.global.add.u32 [{addr}], {val};"));
+    }
+
+    pub fn atom_add_shared_f32(&mut self, addr: Reg32, val: RegF32) -> RegF32 {
+        let dst = self.alloc_f();
+        self.emit_raw(format!("atom.shared.add.f32 {dst}, [{addr}], {val};"));
+        dst
+    }
+
+    pub fn atom_add_shared_u32(&mut self, addr: Reg32, val: Reg32) -> Reg32 {
+        let dst = self.alloc_r();
+        self.emit_raw(format!("atom.shared.add.u32 {dst}, [{addr}], {val};"));
+        dst
     }
 
     // --- Floating-point math ---
@@ -509,6 +706,28 @@ impl KernelBuilder {
         self.emit_raw(format!("cp.async.wait_group {pending};"));
     }
 
+    /// Issues `fence.proxy.async.shared::cta;` to make prior generic shared-memory writes visible
+    /// to subsequent `cp.async.bulk` / `cp.async.bulk.tensor` shared-to-global transfers.
+    pub fn fence_proxy_async_shared_cta(&mut self) {
+        self.emit_raw("fence.proxy.async.shared::cta;");
+    }
+
+    /// Commits all prior `bulk_group` TMA S2G transfers into one FIFO completion group.
+    pub fn cp_async_bulk_commit_group(&mut self) {
+        self.emit_raw("cp.async.bulk.commit_group;");
+    }
+
+    /// Waits until at most `max_pending` committed `bulk_group` TMA S2G transfers remain in flight.
+    pub fn cp_async_bulk_wait_group(&mut self, max_pending: u32) {
+        self.emit_raw(format!("cp.async.bulk.wait_group {max_pending};"));
+    }
+
+    /// Waits until shared-memory reads for all but `max_pending` committed `bulk_group` S2G
+    /// transfers have completed, allowing safe shared-memory reuse.
+    pub fn cp_async_bulk_wait_group_read(&mut self, max_pending: u32) {
+        self.emit_raw(format!("cp.async.bulk.wait_group.read {max_pending};"));
+    }
+
     pub fn pdl_wait(&mut self) {
         self.emit_raw("griddepcontrol.wait;");
     }
@@ -606,12 +825,29 @@ impl KernelBuilder {
         let static_smem = self.static_smem_bytes;
         let mut out = String::new();
         out.push_str(".version 8.7\n.target sm_120a\n.address_size 64\n");
+        if let Some((align, name)) = &self.extern_shared {
+            let _ = writeln!(
+                out,
+                ".extern .shared .align {} .b8 {name}[];",
+                align.bytes()
+            );
+        }
         let _ = write!(out, ".visible .entry {}(", self.entry_name);
         for (idx, (ty, name)) in self.params.iter().enumerate() {
             if idx > 0 {
                 out.push_str(", ");
             }
-            let _ = write!(out, ".param {} {}", ty.ptx_str(), name);
+            match ty {
+                ParamType::U64 => {
+                    let _ = write!(out, ".param .u64 {name}");
+                }
+                ParamType::U32 => {
+                    let _ = write!(out, ".param .u32 {name}");
+                }
+                ParamType::TensorMap => {
+                    let _ = write!(out, ".param .align 64 .b8 {name}[128]");
+                }
+            }
         }
         out.push_str(")\n{\n");
 

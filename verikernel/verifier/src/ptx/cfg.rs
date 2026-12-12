@@ -2,12 +2,14 @@
 //!
 //! Enforces strict fail-closed canonical CFG invariants:
 //! - Reducible loops only (removing dominator back-edges must yield a DAG).
-//! - Every loop is either:
-//!   1. The exact `mbarrier.try_wait.parity` spin-loop idiom (`1` unguarded `mbarrier.try_wait.parity`
-//!      followed immediately by `@!%p bra L_SELF` testing that exact negated predicate), OR
-//!   2. A canonical pre-tested `while` loop with a pure ALU/`setp` header, a single exit block,
-//!      and unconditional latch back-edges (rejecting zero-exit infinite loops, multi-exit loops,
-//!      non-spin do-while loops, and mid-body conditional `continue` edges).
+//! - Every natural loop is classified into one of three canonical shapes:
+//!   1. `MbarrierSpin`: 1- or 2-block `mbarrier.try_wait.parity` spin loop with optional pure
+//!      setup instructions prior to `try_wait`.
+//!   2. `PreTested`: canonical pre-tested `while` loop with a pure scalar/predicate header, a
+//!      single exit block, and unconditional latch back-edges.
+//!   3. `BottomTested`: canonical bottom-tested `do-while` loop with a single exit block, a single
+//!      back-edge latch (direct conditional latch or empty-trampoline latch), and at most one
+//!      optional pure header exit to the same exit block.
 
 use super::ast::{Operand, PredGuard, PtxEntry, PtxInst, PtxStmt};
 use super::lower::LowerError;
@@ -27,13 +29,44 @@ pub enum Terminator {
     Exit,
 }
 
+/// Returns the `PtxInst` at statement index `stmt_idx` inside `entry.stmts`.
+pub fn inst_at(entry: &PtxEntry, stmt_idx: usize) -> Option<&PtxInst> {
+    match entry.stmts.get(stmt_idx) {
+        Some(PtxStmt::Inst(inst)) => Some(inst),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug)]
-pub struct BasicBlock<'a> {
-    pub insts: Vec<&'a PtxInst>,
+pub struct BasicBlock {
+    /// Statement indices into `PtxEntry::stmts` pointing to `PtxStmt::Inst`.
+    pub inst_indices: Vec<usize>,
     pub term: Terminator,
 }
 
-impl<'a> BasicBlock<'a> {
+impl BasicBlock {
+    pub fn is_empty(&self) -> bool {
+        self.inst_indices.is_empty()
+    }
+
+    pub fn insts<'a>(&'a self, entry: &'a PtxEntry) -> impl Iterator<Item = &'a PtxInst> + 'a {
+        self.inst_indices
+            .iter()
+            .filter_map(|&idx| inst_at(entry, idx))
+    }
+
+    pub fn first_inst<'a>(&self, entry: &'a PtxEntry) -> Option<&'a PtxInst> {
+        self.inst_indices
+            .first()
+            .and_then(|&idx| inst_at(entry, idx))
+    }
+
+    pub fn last_inst<'a>(&self, entry: &'a PtxEntry) -> Option<&'a PtxInst> {
+        self.inst_indices
+            .last()
+            .and_then(|&idx| inst_at(entry, idx))
+    }
+
     pub fn successors(&self) -> Vec<usize> {
         match &self.term {
             Terminator::Fallthrough(n) | Terminator::Goto(n) => vec![*n],
@@ -53,16 +86,41 @@ impl<'a> BasicBlock<'a> {
     }
 }
 
-pub struct Cfg<'a> {
-    pub blocks: Vec<BasicBlock<'a>>,
+/// Canonical shape of a validated natural loop in a reducible PTX CFG.
+#[derive(Clone, Debug)]
+pub enum CanonicalLoopShape {
+    /// Canonical `mbarrier.try_wait.parity` spin loop (1-block self-loop or 2-block trampoline)
+    /// with optional pure setup instructions preceding `try_wait`.
+    MbarrierSpin {
+        try_wait_stmt: usize,
+        setup_stmts: Vec<usize>,
+        exit_bb: usize,
+    },
+    /// Canonical pre-tested `while` loop with pure header test and unconditional latch back-edges.
+    PreTested { exit_bb: usize },
+    /// Canonical bottom-tested `do-while` loop with single exit block and single latch back-edge.
+    BottomTested {
+        latch_cond_bb: usize,
+        back_edge_src: usize,
+        exit_bb: usize,
+        /// True when `header != latch_cond_bb` and `header` also performs a pure early exit check
+        /// directly to the exact same `exit_bb` (e.g., short-circuit `while (i < n && cond)`).
+        header_has_exit: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct Cfg {
+    pub blocks: Vec<BasicBlock>,
     pub back_edges: BTreeSet<(usize, usize)>,
     pub loops: BTreeMap<usize, BTreeSet<usize>>,
+    pub loop_shapes: BTreeMap<usize, CanonicalLoopShape>,
     pub dom: Vec<BTreeSet<usize>>,
     pub dag_postdom: Vec<BTreeSet<usize>>,
 }
 
 /// Returns true iff `inst` is a pure scalar/predicate instruction safe to evaluate in a
-/// pre-tested `while` loop header before the exit branch is taken.
+/// pre-tested loop header or `mbarrier` spin setup before the branch is taken.
 pub fn is_pure_header_inst(inst: &PtxInst) -> bool {
     if inst.guard.is_some() {
         return false;
@@ -91,33 +149,47 @@ pub fn is_pure_header_inst(inst: &PtxInst) -> bool {
             | "shr"
             | "setp"
             | "selp"
+            | "copysign"
+            | "lop3"
+            | "prmt"
+            | "bfe"
+            | "bfi"
+            | "bfind"
+            | "brev"
+            | "clz"
+            | "popc"
     )
 }
 
-/// Recognizes ONLY the exact canonical `mbarrier.try_wait.parity` spin-loop block:
-/// `L_WAIT: mbarrier.try_wait.parity.* %p, [mb], par; @!%p bra L_WAIT;`
-/// returning `(try_wait_inst, exit_bb)` when matched.
-pub fn match_mbarrier_spin_loop<'a>(
-    cfg: &Cfg<'a>,
+/// Recognizes a canonical `mbarrier.try_wait.parity` spin loop (1-block self-loop or 2-block
+/// inverted empty-trampoline loop, with optional pure scalar setup instructions before `try_wait`).
+pub fn match_mbarrier_spin_shape(
+    cfg: &Cfg,
+    entry: &PtxEntry,
     header: usize,
     loop_nodes: &BTreeSet<usize>,
-) -> Option<(&'a PtxInst, usize)> {
-    if loop_nodes.len() != 1 {
+) -> Option<CanonicalLoopShape> {
+    if loop_nodes.is_empty() || loop_nodes.len() > 2 {
         return None;
     }
     let bb = &cfg.blocks[header];
-    if bb.insts.len() != 1 {
-        return None;
-    }
-    let inst = bb.insts[0];
-    if inst.guard.is_some()
-        || inst.opcode != "mbarrier"
-        || !inst.has_modifier("try_wait")
-        || !inst.has_modifier("parity")
+    let try_wait_stmt = *bb.inst_indices.last()?;
+    let try_wait = inst_at(entry, try_wait_stmt)?;
+    if try_wait.guard.is_some()
+        || try_wait.opcode != "mbarrier"
+        || !try_wait.has_modifier("try_wait")
+        || !try_wait.has_modifier("parity")
     {
         return None;
     }
-    let Operand::Reg(done_pred) = inst.operands.first()? else {
+    let setup_stmts = bb.inst_indices[..bb.inst_indices.len() - 1].to_vec();
+    if !setup_stmts
+        .iter()
+        .all(|&idx| inst_at(entry, idx).is_some_and(is_pure_header_inst))
+    {
+        return None;
+    }
+    let Operand::Reg(done_pred) = try_wait.operands.first()? else {
         return None;
     };
     let Terminator::CondBranch {
@@ -132,25 +204,70 @@ pub fn match_mbarrier_spin_loop<'a>(
     if &guard.pred_reg != done_pred {
         return None;
     }
-    if *target == header && guard.negated && *fallthrough != header {
-        Some((inst, *fallthrough))
-    } else if *fallthrough == header && !guard.negated && *target != header {
-        Some((inst, *target))
+    if loop_nodes.len() == 1 {
+        if *target == header && guard.negated && *fallthrough != header {
+            return Some(CanonicalLoopShape::MbarrierSpin {
+                try_wait_stmt,
+                setup_stmts,
+                exit_bb: *fallthrough,
+            });
+        }
+        if *fallthrough == header && !guard.negated && *target != header {
+            return Some(CanonicalLoopShape::MbarrierSpin {
+                try_wait_stmt,
+                setup_stmts,
+                exit_bb: *target,
+            });
+        }
+        return None;
+    }
+    // 2-block inverted trampoline: header branches to `exit_bb` when done and to `tramp` when
+    // waiting, and `tramp` is an empty unconditional branch back to `header`.
+    let tramp = loop_nodes.iter().copied().find(|&n| n != header)?;
+    let tramp_bb = &cfg.blocks[tramp];
+    if !tramp_bb.is_empty() {
+        return None;
+    }
+    match tramp_bb.term {
+        Terminator::Goto(t) | Terminator::Fallthrough(t) if t == header => {}
+        _ => return None,
+    }
+    if *target == tramp && guard.negated && !loop_nodes.contains(fallthrough) {
+        Some(CanonicalLoopShape::MbarrierSpin {
+            try_wait_stmt,
+            setup_stmts,
+            exit_bb: *fallthrough,
+        })
+    } else if *fallthrough == tramp && !guard.negated && !loop_nodes.contains(target) {
+        Some(CanonicalLoopShape::MbarrierSpin {
+            try_wait_stmt,
+            setup_stmts,
+            exit_bb: *target,
+        })
     } else {
         None
     }
 }
 
-pub fn build_and_validate_cfg<'a>(entry: &'a PtxEntry) -> Result<Cfg<'a>, LowerError> {
+pub fn build_and_validate_cfg(entry: &PtxEntry) -> Result<Cfg, LowerError> {
     let mut label_to_stmt: BTreeMap<String, usize> = BTreeMap::new();
     for (idx, st) in entry.stmts.iter().enumerate() {
-        if let PtxStmt::Label { line, name } = st
-            && label_to_stmt.insert(name.clone(), idx).is_some()
-        {
-            return Err(LowerError::contract(
-                *line,
-                format!("duplicate PTX label `{name}`"),
-            ));
+        match st {
+            PtxStmt::Label { line, name } => {
+                if label_to_stmt.insert(name.clone(), idx).is_some() {
+                    return Err(LowerError::contract(
+                        *line,
+                        format!("duplicate PTX label `{name}`"),
+                    ));
+                }
+            }
+            PtxStmt::Scope(blk) => {
+                return Err(LowerError::contract(
+                    blk.line,
+                    "unflattened lexical `{ ... }` scope reached CFG builder; run `normalize_entry` first",
+                ));
+            }
+            PtxStmt::Pragma { .. } | PtxStmt::Inst(_) => {}
         }
     }
 
@@ -163,6 +280,7 @@ pub fn build_and_validate_cfg<'a>(entry: &'a PtxEntry) -> Result<Cfg<'a>, LowerE
             PtxStmt::Label { .. } => {
                 leaders.insert(idx);
             }
+            PtxStmt::Pragma { .. } | PtxStmt::Scope(_) => {}
             PtxStmt::Inst(inst) => {
                 if inst.opcode == "bra" || inst.opcode == "ret" || inst.opcode == "exit" {
                     if idx + 1 < entry.stmts.len() {
@@ -194,13 +312,14 @@ pub fn build_and_validate_cfg<'a>(entry: &'a PtxEntry) -> Result<Cfg<'a>, LowerE
     let leader_list: Vec<usize> = leaders.into_iter().collect();
     if leader_list.is_empty() {
         let blocks = vec![BasicBlock {
-            insts: Vec::new(),
+            inst_indices: Vec::new(),
             term: Terminator::Exit,
         }];
         return Ok(Cfg {
             blocks,
             back_edges: BTreeSet::new(),
             loops: BTreeMap::new(),
+            loop_shapes: BTreeMap::new(),
             dom: vec![BTreeSet::from([0usize])],
             dag_postdom: vec![BTreeSet::from([0usize])],
         });
@@ -213,18 +332,19 @@ pub fn build_and_validate_cfg<'a>(entry: &'a PtxEntry) -> Result<Cfg<'a>, LowerE
         }
     }
 
-    let mut blocks: Vec<BasicBlock<'a>> = Vec::with_capacity(leader_list.len());
+    let mut blocks: Vec<BasicBlock> = Vec::with_capacity(leader_list.len());
     for (bb_id, &start) in leader_list.iter().enumerate() {
         let end = leader_list
             .get(bb_id + 1)
             .copied()
             .unwrap_or(entry.stmts.len());
-        let mut insts: Vec<&'a PtxInst> = Vec::new();
+        let mut inst_indices: Vec<usize> = Vec::new();
         let mut term: Option<Terminator> = None;
 
-        for st in &entry.stmts[start..end] {
+        for (rel_idx, st) in entry.stmts[start..end].iter().enumerate() {
+            let stmt_idx = start + rel_idx;
             match st {
-                PtxStmt::Label { .. } => {}
+                PtxStmt::Label { .. } | PtxStmt::Pragma { .. } | PtxStmt::Scope(_) => {}
                 PtxStmt::Inst(inst) => {
                     if inst.opcode == "bra" {
                         let lbl = match inst.operands.first() {
@@ -262,10 +382,10 @@ pub fn build_and_validate_cfg<'a>(entry: &'a PtxEntry) -> Result<Cfg<'a>, LowerE
                     } else if (inst.opcode == "ret" || inst.opcode == "exit")
                         && inst.guard.is_none()
                     {
-                        insts.push(inst);
+                        inst_indices.push(stmt_idx);
                         term = Some(Terminator::Ret);
                     } else {
-                        insts.push(inst);
+                        inst_indices.push(stmt_idx);
                     }
                 }
             }
@@ -281,7 +401,7 @@ pub fn build_and_validate_cfg<'a>(entry: &'a PtxEntry) -> Result<Cfg<'a>, LowerE
             }
         };
         blocks.push(BasicBlock {
-            insts,
+            inst_indices,
             term: final_term,
         });
     }
@@ -440,31 +560,41 @@ pub fn build_and_validate_cfg<'a>(entry: &'a PtxEntry) -> Result<Cfg<'a>, LowerE
         }
     }
 
-    let cfg = Cfg {
+    let mut cfg = Cfg {
         blocks,
         back_edges,
         loops,
+        loop_shapes: BTreeMap::new(),
         dom,
         dag_postdom: pdom,
     };
-    validate_canonical_loops(&cfg)?;
+    let loop_shapes = validate_canonical_loops(&cfg, entry, &preds)?;
+    cfg.loop_shapes = loop_shapes;
     Ok(cfg)
 }
 
-fn validate_canonical_loops(cfg: &Cfg<'_>) -> Result<(), LowerError> {
+fn validate_canonical_loops(
+    cfg: &Cfg,
+    entry: &PtxEntry,
+    preds: &[Vec<usize>],
+) -> Result<BTreeMap<usize, CanonicalLoopShape>, LowerError> {
+    let mut shapes = BTreeMap::new();
     for (&header, loop_nodes) in &cfg.loops {
-        if match_mbarrier_spin_loop(cfg, header, loop_nodes).is_some() {
+        if let Some(spin) = match_mbarrier_spin_shape(cfg, entry, header, loop_nodes) {
+            shapes.insert(header, spin);
             continue;
         }
         let hdr_bb = &cfg.blocks[header];
-        let hdr_line = hdr_bb.insts.first().map(|i| i.line).unwrap_or(1);
+        let hdr_line = hdr_bb.first_inst(entry).map(|i| i.line).unwrap_or(1);
 
         // 1. Collect all exits leaving `loop_nodes` (must be exactly 1 exit block).
         let mut exits = BTreeSet::new();
+        let mut exit_sources = BTreeSet::new();
         for &node in loop_nodes {
             for s in cfg.blocks[node].successors() {
                 if !loop_nodes.contains(&s) {
                     exits.insert(s);
+                    exit_sources.insert(node);
                 }
             }
         }
@@ -477,67 +607,200 @@ fn validate_canonical_loops(cfg: &Cfg<'_>) -> Result<(), LowerError> {
         if exits.len() > 1 {
             return Err(LowerError::contract(
                 hdr_line,
-                "multi-exit loop is forbidden in canonical PTX; use a single pre-tested exit",
+                "multi-exit loop is forbidden in canonical PTX; use a single canonical exit block",
             ));
         }
         let Some(&exit_bb) = exits.iter().next() else {
             return Err(LowerError::contract(hdr_line, "loop missing exit block"));
         };
 
-        // 2. Require pre-tested `while` header: header terminator MUST branch between `exit_bb` and body.
-        match &hdr_bb.term {
+        let loop_back_edges: Vec<usize> = cfg
+            .back_edges
+            .iter()
+            .filter_map(|&(u, h)| if h == header { Some(u) } else { None })
+            .collect();
+
+        // 2. Check canonical pre-tested `while` loop first:
+        //    - header branches between `exit_bb` and an in-loop body block `body_bb != header`
+        //    - header is the sole exit source
+        //    - all header instructions before exit test are pure
+        //    - every back-edge latch is unconditional (`Goto`/`Fallthrough`)
+        //    - `body_bb` is NOT an empty unconditional trampoline back to `header` (which is an
+        //      inverted-branch 1-block `do-while` loop handled in step 3 below)
+        let header_in_loop_succ = match &hdr_bb.term {
             Terminator::CondBranch {
                 target,
                 fallthrough,
                 ..
-            } if (*target == exit_bb
-                && loop_nodes.contains(fallthrough)
-                && *fallthrough != header)
-                || (*fallthrough == exit_bb
+            } => {
+                if *target == exit_bb && loop_nodes.contains(fallthrough) && *fallthrough != header
+                {
+                    Some(*fallthrough)
+                } else if *fallthrough == exit_bb
                     && loop_nodes.contains(target)
-                    && *target != header) => {}
+                    && *target != header
+                {
+                    Some(*target)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let header_branches_to_exit_and_body = header_in_loop_succ.is_some();
+        let all_back_edges_uncond = loop_back_edges.iter().all(|&u| {
+            matches!(
+                cfg.blocks[u].term,
+                Terminator::Goto(t) | Terminator::Fallthrough(t) if t == header
+            )
+        });
+        let is_empty_trampoline_do_while = header_in_loop_succ.is_some_and(|body_bb| {
+            loop_nodes.len() == 2
+                && cfg.blocks[body_bb].is_empty()
+                && matches!(
+                    cfg.blocks[body_bb].term,
+                    Terminator::Goto(t) | Terminator::Fallthrough(t) if t == header
+                )
+        });
+        if header_branches_to_exit_and_body
+            && exit_sources.len() == 1
+            && exit_sources.contains(&header)
+            && !is_empty_trampoline_do_while
+        {
+            for inst in hdr_bb.insts(entry) {
+                if !is_pure_header_inst(inst) {
+                    return Err(LowerError::contract(
+                        inst.line,
+                        format!(
+                            "side-effecting instruction `{}` in loop header before exit test is forbidden",
+                            inst.full_mnemonic()
+                        ),
+                    ));
+                }
+            }
+            if !all_back_edges_uncond {
+                for &u in &loop_back_edges {
+                    if let Terminator::CondBranch { line, .. } = cfg.blocks[u].term {
+                        return Err(LowerError::contract(
+                            line,
+                            "conditional back-edge (mid-body continue) in pre-tested loop is forbidden in canonical PTX",
+                        ));
+                    }
+                }
+            }
+            shapes.insert(header, CanonicalLoopShape::PreTested { exit_bb });
+            continue;
+        }
+
+        // 3. Otherwise validate canonical bottom-tested `do-while` loop:
+        //    - exactly 1 back-edge `back_edge_src -> header`
+        //    - either `back_edge_src` directly CondBranches between `header` and `exit_bb`, OR
+        //      `back_edge_src` is an empty unconditional trampoline whose unique in-loop
+        //      predecessor `latch_cond_bb` CondBranches between `back_edge_src` and `exit_bb`.
+        //    - every exit edge comes from `latch_cond_bb` (or optionally a pure `header` check
+        //      branching to the exact same `exit_bb`).
+        if loop_back_edges.len() != 1 {
+            return Err(LowerError::contract(
+                hdr_line,
+                "bottom-tested loop with multiple back-edges is forbidden in canonical PTX",
+            ));
+        }
+        let back_edge_src = loop_back_edges[0];
+        let latch_cond_bb = match &cfg.blocks[back_edge_src].term {
+            Terminator::CondBranch {
+                target,
+                fallthrough,
+                ..
+            } if (*target == header && *fallthrough == exit_bb)
+                || (*fallthrough == header && *target == exit_bb) =>
+            {
+                back_edge_src
+            }
+            Terminator::Goto(t) | Terminator::Fallthrough(t)
+                if *t == header && cfg.blocks[back_edge_src].is_empty() =>
+            {
+                let in_loop_preds: Vec<usize> = preds[back_edge_src]
+                    .iter()
+                    .copied()
+                    .filter(|p| loop_nodes.contains(p))
+                    .collect();
+                if in_loop_preds.len() != 1 {
+                    return Err(LowerError::contract(
+                        hdr_line,
+                        "non-canonical trampoline latch in bottom-tested loop",
+                    ));
+                }
+                let cond_bb = in_loop_preds[0];
+                match &cfg.blocks[cond_bb].term {
+                    Terminator::CondBranch {
+                        target,
+                        fallthrough,
+                        ..
+                    } if (*target == back_edge_src && *fallthrough == exit_bb)
+                        || (*fallthrough == back_edge_src && *target == exit_bb) =>
+                    {
+                        cond_bb
+                    }
+                    _ => {
+                        return Err(LowerError::contract(
+                            hdr_line,
+                            "non-canonical loop latch must branch between loop header and exit block",
+                        ));
+                    }
+                }
+            }
             _ => {
                 return Err(LowerError::contract(
                     hdr_line,
-                    "non-spin do-while or non-pretested loop is forbidden in canonical PTX; use a pre-tested while header",
+                    "loop is neither a pre-tested while loop nor a canonical bottom-tested do-while latch",
                 ));
             }
-        }
+        };
 
-        // 3. Header instructions prior to exit test must be pure scalar/ALU/setp (no side effects).
-        for inst in &hdr_bb.insts {
-            if !is_pure_header_inst(inst) {
-                return Err(LowerError::contract(
-                    inst.line,
-                    format!(
-                        "side-effecting instruction `{}` in loop header before exit test is forbidden",
-                        inst.full_mnemonic()
-                    ),
-                ));
+        let mut header_has_exit = false;
+        for &src in &exit_sources {
+            if src == latch_cond_bb {
+                continue;
             }
-        }
-
-        // 4. Every back-edge `(u -> header)` must be an unconditional latch (`Goto`/`Fallthrough`),
-        // rejecting conditional mid-body `continue` branches that could drop trailing statements.
-        for &(u, h) in &cfg.back_edges {
-            if h == header {
-                match &cfg.blocks[u].term {
-                    Terminator::Goto(t) | Terminator::Fallthrough(t) if *t == header => {}
-                    Terminator::CondBranch { line, .. } => {
+            if src == header && header != latch_cond_bb && header_branches_to_exit_and_body {
+                for inst in hdr_bb.insts(entry) {
+                    if !is_pure_header_inst(inst) {
                         return Err(LowerError::contract(
-                            *line,
-                            "conditional back-edge (mid-body continue or do-while latch) is forbidden in canonical PTX",
+                            inst.line,
+                            format!(
+                                "side-effecting instruction `{}` in bottom-tested loop header before early exit is forbidden",
+                                inst.full_mnemonic()
+                            ),
                         ));
                     }
-                    _ => {}
                 }
+                header_has_exit = true;
+            } else {
+                let err_line = cfg.blocks[src]
+                    .first_inst(entry)
+                    .map(|i| i.line)
+                    .unwrap_or(hdr_line);
+                return Err(LowerError::contract(
+                    err_line,
+                    "mid-body early exit in bottom-tested loop is forbidden in canonical PTX",
+                ));
             }
         }
+
+        shapes.insert(
+            header,
+            CanonicalLoopShape::BottomTested {
+                latch_cond_bb,
+                back_edge_src,
+                exit_bb,
+                header_has_exit,
+            },
+        );
     }
-    Ok(())
+    Ok(shapes)
 }
 
-impl<'a> Cfg<'a> {
+impl Cfg {
     pub fn immediate_postdom(&self, b: usize) -> Option<usize> {
         let exit_node = self.blocks.len();
         let mut candidates: Vec<usize> = self.dag_postdom[b]

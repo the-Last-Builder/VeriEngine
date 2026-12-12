@@ -1,6 +1,8 @@
-//! Invariant-carrying `sm_120a` hardware handles (`SwizzledTile`, `Mbarrier`, `MmaAcc`, `MmaLaneCoords`).
+//! Invariant-carrying `sm_120a` hardware handles (`SwizzledTile`, `Mbarrier`, `TensorMapHandle` TMA ops, `MmaAcc`, `MmaLaneCoords`).
 
-use crate::builder::{KernelBuilder, Pred, Reg32, Reg64, RegF32, SmemAlign, SmemRegion};
+use crate::builder::{
+    KernelBuilder, Pred, Reg32, Reg64, RegF32, SmemAlign, SmemRegion, TensorMapHandle,
+};
 
 /// Bank-conflict-free shared-memory XOR swizzle geometries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,20 +78,55 @@ impl SwizzledTile {
     }
 }
 
-/// Align-16 asynchronous transaction barrier handle (`mbarrier.shared::cta.b64`).
+#[derive(Clone, Debug)]
+enum MbarrierBacking {
+    Static(SmemRegion),
+    Addr(Reg32),
+}
+
+/// Align-16 asynchronous transaction barrier handle (`mbarrier.shared::cta.b64`),
+/// backed either by a statically declared `.shared` symbol or a CTA shared-memory address
+/// register (e.g., from an `ExternSmemArena` `SmemSlice`).
 #[derive(Clone, Debug)]
 pub struct Mbarrier {
-    region: SmemRegion,
+    backing: MbarrierBacking,
 }
 
 impl Mbarrier {
+    /// Declares a static `.shared .align 16 .b64 <name>[1];` barrier.
     pub fn declare(kb: &mut KernelBuilder, name: impl Into<String>) -> Self {
         let region = kb.declare_shared(name, SmemAlign::B16, "b64", 8, 1);
-        Self { region }
+        Self {
+            backing: MbarrierBacking::Static(region),
+        }
     }
 
-    /// Initializes the barrier on elected thread 0, issues `fence.mbarrier_init.release.cluster`,
-    /// and synchronizes all CTAs in the cluster.
+    /// Wraps a CTA shared-memory address register (e.g., from `SmemSlice::addr`) as an `Mbarrier`.
+    pub fn from_addr(addr: Reg32) -> Self {
+        Self {
+            backing: MbarrierBacking::Addr(addr),
+        }
+    }
+
+    pub(crate) fn operand(&self) -> String {
+        match &self.backing {
+            MbarrierBacking::Static(region) => region.name.clone(),
+            MbarrierBacking::Addr(reg) => reg.to_string(),
+        }
+    }
+
+    /// Initializes the barrier with `expected_arrivals` and issues
+    /// `fence.mbarrier_init.release.cluster;`.
+    pub fn init_cta(&self, kb: &mut KernelBuilder, expected_arrivals: u32) {
+        let op = self.operand();
+        kb.emit_raw(format!(
+            "mbarrier.init.shared::cta.b64 [{op}], {expected_arrivals};"
+        ));
+        kb.emit_raw("fence.mbarrier_init.release.cluster;");
+    }
+
+    /// Initializes the barrier on elected thread `is_t0`, issues
+    /// `fence.mbarrier_init.release.cluster`, and synchronizes all CTAs in the cluster.
     pub fn init_and_cluster_sync(
         &self,
         kb: &mut KernelBuilder,
@@ -97,19 +134,15 @@ impl Mbarrier {
         expected_arrivals: u32,
     ) {
         kb.if_then(is_t0, |kb| {
-            kb.emit_raw(format!(
-                "mbarrier.init.shared::cta.b64 [{}], {expected_arrivals};",
-                self.region.name
-            ));
-            kb.emit_raw("fence.mbarrier_init.release.cluster;");
+            self.init_cta(kb, expected_arrivals);
         });
         kb.cluster_sync();
     }
 
     pub fn expect_tx_cta(&self, kb: &mut KernelBuilder, bytes: u32) {
+        let op = self.operand();
         kb.emit_raw(format!(
-            "mbarrier.arrive.expect_tx.shared::cta.b64 _, [{}], {bytes};",
-            self.region.name
+            "mbarrier.arrive.expect_tx.shared::cta.b64 _, [{op}], {bytes};"
         ));
     }
 
@@ -126,7 +159,10 @@ impl Mbarrier {
         kb.emit_raw(format!(
             "mapa.shared::cluster.u32 {remote_buf}, {local_dst_addr}, {peer_rank};"
         ));
-        let local_mb = kb.smem_base(&self.region);
+        let local_mb = match &self.backing {
+            MbarrierBacking::Static(region) => kb.smem_base(region),
+            MbarrierBacking::Addr(reg) => *reg,
+        };
         let remote_mb = kb.alloc_r();
         kb.emit_raw(format!(
             "mapa.shared::cluster.u32 {remote_mb}, {local_mb}, {peer_rank};"
@@ -139,12 +175,52 @@ impl Mbarrier {
     pub fn wait_parity(&self, kb: &mut KernelBuilder, parity: u32) {
         let lbl = kb.fresh_label("MBWAIT");
         let p_ok = kb.alloc_p();
+        let op = self.operand();
         kb.emit_label(&lbl);
         kb.emit_raw(format!(
-            "mbarrier.try_wait.parity.shared::cta.b64 {p_ok}, [{}], {parity};",
-            self.region.name
+            "mbarrier.try_wait.parity.shared::cta.b64 {p_ok}, [{op}], {parity};"
         ));
         kb.emit_raw(format!("@!{p_ok} bra {lbl};"));
+    }
+}
+
+fn format_tma_coords(coords: &[Reg32]) -> String {
+    coords
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl TensorMapHandle {
+    /// Emits a rank-generic (`1..=5` innermost-first coordinates) TMA global-to-shared tile load
+    /// (`cp.async.bulk.tensor.{rank}d.shared::cta.global.tile.mbarrier::complete_tx::bytes`)
+    /// into `dst_smem`, completing transaction bytes on `mbar`.
+    pub fn load_g2s(
+        &self,
+        kb: &mut KernelBuilder,
+        dst_smem: Reg32,
+        coords: &[Reg32],
+        mbar: &Mbarrier,
+    ) {
+        let rank = coords.len();
+        let coord_list = format_tma_coords(coords);
+        let mbar_op = mbar.operand();
+        kb.emit_raw(format!(
+            "cp.async.bulk.tensor.{rank}d.shared::cta.global.tile.mbarrier::complete_tx::bytes [{dst_smem}], [{}, {{{coord_list}}}], [{mbar_op}];",
+            self.reg()
+        ));
+    }
+
+    /// Emits a rank-generic (`1..=5` innermost-first coordinates) TMA shared-to-global tile store
+    /// (`cp.async.bulk.tensor.{rank}d.global.shared::cta.tile.bulk_group`) from `src_smem`.
+    pub fn store_s2g(&self, kb: &mut KernelBuilder, coords: &[Reg32], src_smem: Reg32) {
+        let rank = coords.len();
+        let coord_list = format_tma_coords(coords);
+        kb.emit_raw(format!(
+            "cp.async.bulk.tensor.{rank}d.global.shared::cta.tile.bulk_group [{}, {{{coord_list}}}], [{src_smem}];",
+            self.reg()
+        ));
     }
 }
 

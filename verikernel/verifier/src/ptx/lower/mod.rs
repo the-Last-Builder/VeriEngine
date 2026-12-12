@@ -1,0 +1,1042 @@
+//! Fail-closed lifter from canonical `sm_120`/`sm_120a` PTX into `verikernel-core`'s
+//! Verus-verified structured IR (`CoreProgram` + `LaunchContract`).
+
+mod abi;
+mod control;
+mod dataflow;
+mod memory;
+mod sync;
+
+pub use abi::{ResolvedEntryParam, ResolvedParamTarget, resolve_entry_params};
+
+use super::ast::{PtxDataDecl, PtxEntry, PtxModule, PtxTarget, ptx_type_bytes};
+use super::cfg::{Cfg, build_and_validate_cfg};
+use super::normalize::{SiteOriginTable, normalize_entry};
+use super::sym::{SymEnv, VarTable, VarUniformity, expr_as_const, expr_const, expr_var};
+use crate::spec::{BufferAccess, LaunchBinding, OpSpec, ParamSpec, SpecDType, TensorMapOobFill};
+use abi::{parse_grid_upper, resolve_buffer_2d_shape, resolve_dim_token};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use verikernel_core::ir::{
+    AtomicOp, AtomicScope, BufferContract, CheckDomain, CoreProgram, LaunchContract, LinearCmp,
+    LinearExpr, LinearTerm, SharedRegionContract, SwizzleKind, TargetArch, TensorMapContract,
+    VarScope,
+};
+
+/// Recorded global memory access metadata emitted once by `ptx::lower`.
+#[derive(Debug)]
+pub struct GlobalSiteMeta {
+    pub buf_id: u32,
+    pub buf_name: String,
+    pub row: LinearExpr,
+    pub col: LinearExpr,
+    pub width_elems: u32,
+    pub width_bytes: u32,
+    pub guards: Vec<LinearCmp>,
+    pub is_store: bool,
+}
+
+/// Recorded shared memory load/store/ldmatrix metadata emitted once by `ptx::lower`.
+#[derive(Debug)]
+pub struct SharedSiteMeta {
+    pub region_id: u32,
+    pub byte_offset: LinearExpr,
+    pub width_bytes: u32,
+    pub swizzle: Option<(SwizzleKind, u32, u32)>,
+    pub dest_rank: Option<LinearExpr>,
+    pub mbar_dest_rank: Option<LinearExpr>,
+    pub is_store: bool,
+    pub is_cluster_async: bool,
+}
+
+/// Recorded `cp.async` staging metadata emitted once by `ptx::lower`.
+#[derive(Debug)]
+pub struct CpAsyncSiteMeta {
+    pub src_buf_id: u32,
+    pub src_buf_name: String,
+    pub src_row: LinearExpr,
+    pub src_col: LinearExpr,
+    pub width_elems: u32,
+    pub dst_region_id: u32,
+    pub dst_byte_offset: LinearExpr,
+    pub dst_width_bytes: u32,
+    pub dst_swizzle: Option<(SwizzleKind, u32)>,
+    pub guards: Vec<LinearCmp>,
+}
+
+/// Recorded TMA linear or tensor-map transfer metadata emitted once by `ptx::lower`.
+#[derive(Debug)]
+pub struct TmaSiteMeta {
+    pub is_store: bool,
+    pub map_id: Option<u32>,
+    pub map_name: Option<String>,
+    pub buf_id: u32,
+    pub buf_name: String,
+    /// Innermost-first tile coordinates for `cp.async.bulk.tensor` (empty for linear bulk).
+    pub coords: Vec<LinearExpr>,
+    /// Linear transfer row/col/width when `map_id.is_none()`.
+    pub linear_row: Option<LinearExpr>,
+    pub linear_col: Option<LinearExpr>,
+    pub linear_width_elems: u32,
+    pub smem_region_id: u32,
+    pub smem_byte_offset: LinearExpr,
+    pub tile_bytes: u32,
+    pub swizzle: SwizzleKind,
+    pub box_dims: Vec<u32>,
+    pub elem_bytes: u32,
+    pub guards: Vec<LinearCmp>,
+}
+
+/// Recorded commutative `atom` / `red` instruction metadata emitted once by `ptx::lower`.
+#[derive(Debug)]
+pub struct AtomicSiteMeta {
+    pub is_global: bool,
+    pub op: AtomicOp,
+    pub scope: AtomicScope,
+    pub dtype: String,
+    pub is_reduction: bool,
+    pub buf_id: Option<u32>,
+    pub buf_name: Option<String>,
+    pub row: Option<LinearExpr>,
+    pub col: Option<LinearExpr>,
+    pub region_id: Option<u32>,
+    pub byte_offset: Option<LinearExpr>,
+    pub width_bytes: u32,
+    pub guards: Vec<LinearCmp>,
+}
+
+/// Recorded canonical loop induction & exit metadata emitted once by `ptx::lower`.
+#[derive(Debug)]
+pub struct LoopHeaderMeta {
+    pub header_bb: usize,
+    pub body_entry: usize,
+    pub exit_bb: usize,
+    /// Continuation condition (holds while inside the loop body).
+    pub cond: Option<LinearCmp>,
+    /// Primary integer loop induction variables (`reg -> (init_expr, step, var_id)`).
+    pub induction_vars: BTreeMap<String, (LinearExpr, i64, u32)>,
+}
+
+/// Single-source lowering side-table populated once during `lower_entry_to_core` and consumed
+/// by `verify::numerics` and `verify::functional` (eliminating duplicate frontends).
+/// All instruction-indexed maps are keyed by normalized `inst.site_id`.
+#[derive(Debug, Default)]
+pub struct SiteLoweringTable {
+    /// PTX parameter name -> `OpSpec` param name (or `"zero"` / tensor map key), honoring `launch.arg_map`.
+    pub param_to_spec: BTreeMap<String, String>,
+    pub global_sites: BTreeMap<u32, GlobalSiteMeta>,
+    pub shared_sites: BTreeMap<u32, SharedSiteMeta>,
+    pub cp_async_sites: BTreeMap<u32, CpAsyncSiteMeta>,
+    pub tma_sites: BTreeMap<u32, TmaSiteMeta>,
+    pub atomic_sites: BTreeMap<u32, AtomicSiteMeta>,
+    pub loop_headers: BTreeMap<usize, LoopHeaderMeta>,
+    /// Linear predicate comparisons extracted for `setp` instructions (`inst.site_id -> LinearCmp`).
+    pub setp_cmps: BTreeMap<u32, LinearCmp>,
+    /// Maps fresh non-negative clamp variable IDs (`max.s32(ea, 0)`) to their unclamped `ea`.
+    pub clamp_raw_lower: BTreeMap<u32, LinearExpr>,
+}
+
+/// Complete lowered artifact ready for `verikernel_core::checker::emit_verified_obligations`,
+/// dual-SMT discharge, CFG numerics analysis, and coordinate-aware functional verification.
+#[derive(Debug)]
+pub struct LoweredKernel {
+    pub core_prog: CoreProgram,
+    pub launch_contract: LaunchContract,
+    pub var_table: VarTable,
+    pub buffer_names: BTreeMap<u32, String>,
+    pub buffer_elem_bytes: BTreeMap<u32, u32>,
+    pub region_names: BTreeMap<u32, String>,
+    pub region_limits: BTreeMap<u32, u32>,
+    pub sites: SiteLoweringTable,
+    pub entry: PtxEntry,
+    pub cfg: Cfg,
+    pub data_decls: Vec<PtxDataDecl>,
+    pub origins: SiteOriginTable,
+}
+
+/// Structured fail-closed lowering error with explicit domain attribution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LowerError {
+    pub domain: CheckDomain,
+    pub line: u32,
+    pub message: String,
+}
+
+impl LowerError {
+    pub fn contract(line: u32, message: impl Into<String>) -> Self {
+        Self {
+            domain: CheckDomain::Contract,
+            line,
+            message: message.into(),
+        }
+    }
+
+    pub fn memory(line: u32, message: impl Into<String>) -> Self {
+        Self {
+            domain: CheckDomain::Memory,
+            line,
+            message: message.into(),
+        }
+    }
+
+    pub fn sync(line: u32, message: impl Into<String>) -> Self {
+        Self {
+            domain: CheckDomain::Sync,
+            line,
+            message: message.into(),
+        }
+    }
+
+    pub fn numerics(line: u32, message: impl Into<String>) -> Self {
+        Self {
+            domain: CheckDomain::Numerics,
+            line,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for LowerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "lower:{}: {}", self.line, self.message)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct BufferMeta {
+    pub(super) buf_id: u32,
+    pub(super) name: String,
+    pub(super) access: BufferAccess,
+    pub(super) elem_bytes: u32,
+    pub(super) dim_cols_const: Option<i64>,
+    pub(super) dim_cols_var: Option<u32>,
+    /// Product of inner dimensions `shape[1..]` for `shape.len() >= 3` (separates true outermost `slot`).
+    pub(super) outer_stride_elems: Option<i64>,
+    pub(super) is_nd_gt2: bool,
+    pub(super) null_slot_protected: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct TensorMapMeta {
+    pub(super) map_id: u32,
+    pub(super) map_name: String,
+    pub(super) buf_id: u32,
+    pub(super) buf_name: String,
+    pub(super) rank: usize,
+    pub(super) elem_bytes: u32,
+    pub(super) box_dims: Vec<u32>,
+    pub(super) tile_bytes: u32,
+    pub(super) swizzle: SwizzleKind,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SmemMeta {
+    pub(super) region_id: u32,
+    pub(super) name: String,
+    pub(super) size_bytes: u32,
+}
+
+pub(super) struct LowerCtx<'a> {
+    pub(super) entry: &'a PtxEntry,
+    pub(super) spec: &'a OpSpec,
+    pub(super) launch: &'a LaunchBinding,
+    pub(super) var_table: VarTable,
+    pub(super) buffers_by_param: BTreeMap<String, BufferMeta>,
+    pub(super) buffers_by_id: BTreeMap<u32, BufferMeta>,
+    pub(super) const_buffers_by_name: BTreeMap<String, BufferMeta>,
+    pub(super) const_buf_ids: BTreeSet<u32>,
+    pub(super) tensor_maps_by_param: BTreeMap<String, TensorMapMeta>,
+    pub(super) tensor_maps_by_id: BTreeMap<u32, TensorMapMeta>,
+    pub(super) scalars_by_param: BTreeMap<String, LinearExpr>,
+    pub(super) smem_by_name: BTreeMap<String, SmemMeta>,
+    pub(super) smem_align_by_id: BTreeMap<u32, u32>,
+    pub(super) mbarriers_by_key: BTreeMap<(u32, i64), u32>,
+    pub(super) next_mb_id: u32,
+    pub(super) tid_x_var: u32,
+    pub(super) tid_y_var: u32,
+    pub(super) tid_z_var: u32,
+    pub(super) laneid_var: u32,
+    pub(super) warpid_var: u32,
+    pub(super) lane_group_var: u32,
+    pub(super) lane_bit4_var: u32,
+    pub(super) lane_bit3_var: u32,
+    pub(super) lane_bit2_var: u32,
+    pub(super) lane_bit1_var: u32,
+    pub(super) lane_bit0_var: u32,
+    pub(super) ctaid_vars: [u32; 3],
+    pub(super) cluster_rank_var: u32,
+    pub(super) path_guards: Vec<LinearCmp>,
+    setp_cmp_reprs: Vec<(LinearCmp, Option<control::IvRepr>)>,
+    pub(super) sites: SiteLoweringTable,
+}
+
+impl<'a> LowerCtx<'a> {
+    fn new(
+        module: &'a PtxModule,
+        entry: &'a PtxEntry,
+        data_decls: &'a [PtxDataDecl],
+        spec: &'a OpSpec,
+        launch: &'a LaunchBinding,
+    ) -> Result<(Self, LaunchContract), LowerError> {
+        spec.validate()
+            .map_err(|e| LowerError::contract(1, e.message))?;
+
+        let target_arch = match (&module.target, launch.parsed_target_arch()) {
+            (PtxTarget::Sm120, Some(TargetArch::Sm120)) => TargetArch::Sm120,
+            (PtxTarget::Sm120a, Some(TargetArch::Sm120a)) => TargetArch::Sm120a,
+            (ptx_t, Some(launch_t)) => {
+                return Err(LowerError::contract(
+                    1,
+                    format!("PTX `.target {ptx_t}` disagrees with launch target `{launch_t:?}`"),
+                ));
+            }
+            (ptx_t, None) => {
+                return Err(LowerError::contract(
+                    1,
+                    format!(
+                        "unsupported target architecture: PTX `{ptx_t}`, launch `{}`",
+                        launch.target_sm
+                    ),
+                ));
+            }
+        };
+
+        let block_threads = launch.block_threads();
+        if let Some([rx, ry, rz]) = entry.reqntid
+            && [rx, ry, rz] != launch.block
+        {
+            return Err(LowerError::contract(
+                1,
+                format!(
+                    "PTX `.reqntid {rx},{ry},{rz}` disagrees with launch block {:?}",
+                    launch.block
+                ),
+            ));
+        }
+        if let Some([mx, my, mz]) = entry.maxntid {
+            let max_t = mx.saturating_mul(my).saturating_mul(mz);
+            if block_threads > max_t {
+                return Err(LowerError::contract(
+                    1,
+                    format!(
+                        "launch block threads ({block_threads}) exceed PTX `.maxntid` ({max_t})"
+                    ),
+                ));
+            }
+        }
+
+        let mut var_table = VarTable::new();
+        let tid_x_var = var_table.intern(
+            "tid.x",
+            VarUniformity::Thread,
+            Some(0),
+            Some(i64::from(launch.block[0].saturating_sub(1))),
+            None,
+            true,
+        );
+        let tid_y_var = var_table.intern(
+            "tid.y",
+            VarUniformity::Thread,
+            Some(0),
+            Some(i64::from(launch.block[1].saturating_sub(1))),
+            None,
+            true,
+        );
+        let tid_z_var = var_table.intern(
+            "tid.z",
+            VarUniformity::Thread,
+            Some(0),
+            Some(i64::from(launch.block[2].saturating_sub(1))),
+            None,
+            true,
+        );
+        let lane_max = if launch.block[1] == 1 && launch.block[2] == 1 && launch.block[0] < 32 {
+            i64::from(launch.block[0].saturating_sub(1))
+        } else {
+            31
+        };
+        let laneid_var = var_table.intern(
+            "laneid",
+            VarUniformity::Thread,
+            Some(0),
+            Some(lane_max),
+            None,
+            true,
+        );
+        let lane_group_var = var_table.intern(
+            "lane_group",
+            VarUniformity::Thread,
+            Some(0),
+            Some(7),
+            None,
+            true,
+        );
+        let lane_bit4_var = var_table.intern(
+            "lane_bit4",
+            VarUniformity::Thread,
+            Some(0),
+            Some(1),
+            None,
+            true,
+        );
+        let lane_bit3_var = var_table.intern(
+            "lane_bit3",
+            VarUniformity::Thread,
+            Some(0),
+            Some(1),
+            None,
+            true,
+        );
+        let lane_bit2_var = var_table.intern(
+            "lane_bit2",
+            VarUniformity::Thread,
+            Some(0),
+            Some(1),
+            None,
+            true,
+        );
+        let lane_bit1_var = var_table.intern(
+            "lane_bit1",
+            VarUniformity::Thread,
+            Some(0),
+            Some(1),
+            None,
+            true,
+        );
+        let lane_bit0_var = var_table.intern(
+            "lane_bit0",
+            VarUniformity::Thread,
+            Some(0),
+            Some(1),
+            None,
+            true,
+        );
+        var_table.set_linear_def(
+            lane_group_var,
+            LinearExpr {
+                terms: vec![
+                    LinearTerm {
+                        coeff: 4,
+                        var_id: lane_bit4_var,
+                        scope: VarScope::ThreadLocal,
+                    },
+                    LinearTerm {
+                        coeff: 2,
+                        var_id: lane_bit3_var,
+                        scope: VarScope::ThreadLocal,
+                    },
+                    LinearTerm {
+                        coeff: 1,
+                        var_id: lane_bit2_var,
+                        scope: VarScope::ThreadLocal,
+                    },
+                ],
+                constant: 0,
+            },
+        );
+        var_table.set_linear_def(
+            laneid_var,
+            LinearExpr {
+                terms: vec![
+                    LinearTerm {
+                        coeff: 4,
+                        var_id: lane_group_var,
+                        scope: VarScope::ThreadLocal,
+                    },
+                    LinearTerm {
+                        coeff: 2,
+                        var_id: lane_bit1_var,
+                        scope: VarScope::ThreadLocal,
+                    },
+                    LinearTerm {
+                        coeff: 1,
+                        var_id: lane_bit0_var,
+                        scope: VarScope::ThreadLocal,
+                    },
+                ],
+                constant: 0,
+            },
+        );
+
+        let warps_in_cta = block_threads.div_ceil(32).max(1);
+        let warpid_var = var_table.intern(
+            "warpid",
+            VarUniformity::Thread,
+            Some(0),
+            Some(i64::from(warps_in_cta.saturating_sub(1))),
+            None,
+            true,
+        );
+        if launch.block[1] == 1 && launch.block[2] == 1 {
+            var_table.set_linear_def(
+                tid_x_var,
+                LinearExpr {
+                    terms: vec![
+                        LinearTerm {
+                            coeff: 32,
+                            var_id: warpid_var,
+                            scope: VarScope::ThreadLocal,
+                        },
+                        LinearTerm {
+                            coeff: 1,
+                            var_id: laneid_var,
+                            scope: VarScope::ThreadLocal,
+                        },
+                    ],
+                    constant: 0,
+                },
+            );
+        } else {
+            // Unconditionally bind 2D/3D CTA coordinates: `tid.x + bx*tid.y + bx*by*tid.z == 32*warpid + laneid`.
+            let bx = i64::from(launch.block[0].max(1));
+            let bxy = bx.saturating_mul(i64::from(launch.block[1].max(1)));
+            let flat_tid = LinearExpr {
+                terms: vec![
+                    LinearTerm {
+                        coeff: 1,
+                        var_id: tid_x_var,
+                        scope: VarScope::ThreadLocal,
+                    },
+                    LinearTerm {
+                        coeff: bx,
+                        var_id: tid_y_var,
+                        scope: VarScope::ThreadLocal,
+                    },
+                    LinearTerm {
+                        coeff: bxy,
+                        var_id: tid_z_var,
+                        scope: VarScope::ThreadLocal,
+                    },
+                ],
+                constant: 0,
+            };
+            let warp_lane = LinearExpr {
+                terms: vec![
+                    LinearTerm {
+                        coeff: 32,
+                        var_id: warpid_var,
+                        scope: VarScope::ThreadLocal,
+                    },
+                    LinearTerm {
+                        coeff: 1,
+                        var_id: laneid_var,
+                        scope: VarScope::ThreadLocal,
+                    },
+                ],
+                constant: 0,
+            };
+            var_table.add_equality(flat_tid, warp_lane);
+        }
+
+        // Intern named dimensions from `OpSpec.dims`.
+        let mut dim_exprs: BTreeMap<String, LinearExpr> = BTreeMap::new();
+        for (dim_name, bound) in &spec.dims {
+            if let Some(eq_v) = bound.eq {
+                dim_exprs.insert(dim_name.clone(), expr_const(eq_v as i64));
+            } else {
+                let id = var_table.intern(
+                    dim_name.clone(),
+                    VarUniformity::Grid,
+                    bound.min.map(|v| v as i64).or(Some(0)),
+                    bound.max.map(|v| v as i64),
+                    bound.multiple_of.map(|v| v as i64),
+                    false,
+                );
+                dim_exprs.insert(dim_name.clone(), expr_var(id, VarScope::CtaUniform));
+            }
+        }
+
+        // Intern `ctaid.{x,y,z}` with upper bounds from `launch.grid`.
+        // In 1D clusters along x, `ctaid.x` and `cluster_ctarank` vary per CTA inside a cluster
+        // (`VarUniformity::Cta`), while `ctaid.y`, `ctaid.z`, and `cluster_id.x` are cluster-uniform.
+        let mut ctaid_vars = [0u32; 3];
+        let mut ctaid_max = [None; 3];
+        let axis_names = ["ctaid.x", "ctaid.y", "ctaid.z"];
+        for axis in 0..3 {
+            let max_v = parse_grid_upper(&launch.grid[axis], &spec.dims);
+            ctaid_max[axis] = max_v;
+            let uniformity = if axis == 0 {
+                VarUniformity::Cta
+            } else {
+                VarUniformity::Cluster
+            };
+            ctaid_vars[axis] =
+                var_table.intern(axis_names[axis], uniformity, Some(0), max_v, None, true);
+        }
+        let cluster_rank_var = var_table.intern(
+            "cluster_ctarank",
+            VarUniformity::Cta,
+            Some(0),
+            Some(i64::from(launch.cluster_ctas.max(1) - 1)),
+            None,
+            true,
+        );
+        if launch.cluster_ctas > 1 {
+            let c_ctas = i64::from(launch.cluster_ctas);
+            let max_cid = ctaid_max[0].map(|m| m / c_ctas);
+            let cluster_id_x = var_table.intern(
+                "cluster_id.x",
+                VarUniformity::Cluster,
+                Some(0),
+                max_cid,
+                None,
+                true,
+            );
+            let rhs = LinearExpr {
+                terms: vec![
+                    LinearTerm {
+                        coeff: c_ctas,
+                        var_id: cluster_id_x,
+                        scope: VarScope::CtaUniform,
+                    },
+                    LinearTerm {
+                        coeff: 1,
+                        var_id: cluster_rank_var,
+                        scope: VarScope::CtaUniform,
+                    },
+                ],
+                constant: 0,
+            };
+            var_table.add_equality(expr_var(ctaid_vars[0], VarScope::CtaUniform), rhs);
+        }
+
+        // Single-source fail-closed ABI parameter resolution shared with `makos_adapter`.
+        let resolved_params = resolve_entry_params(entry, spec, launch)?;
+        let pdl_dep_set: BTreeSet<&str> = launch.pdl_dependent.iter().map(String::as_str).collect();
+
+        let mut buffers_by_param = BTreeMap::new();
+        let mut buffers_by_id = BTreeMap::new();
+        let mut buf_id_by_spec_idx: BTreeMap<usize, u32> = BTreeMap::new();
+        let mut tensor_maps_by_param = BTreeMap::new();
+        let mut tensor_maps_by_id = BTreeMap::new();
+        let mut scalars_by_param = BTreeMap::new();
+        let mut param_to_spec = BTreeMap::new();
+        let mut buffer_contracts = Vec::new();
+        let mut tensor_map_contracts = Vec::new();
+        let mut next_buf_id: u32 = 0;
+        let mut next_map_id: u32 = 0;
+
+        let ensure_spec_buffer = |spec_idx: usize,
+                                  buf_id_by_spec_idx: &mut BTreeMap<usize, u32>,
+                                  next_buf_id: &mut u32,
+                                  buffer_contracts: &mut Vec<BufferContract>,
+                                  buffers_by_id: &mut BTreeMap<u32, BufferMeta>,
+                                  var_table: &mut VarTable|
+         -> Result<BufferMeta, LowerError> {
+            if let Some(&existing_id) = buf_id_by_spec_idx.get(&spec_idx)
+                && let Some(meta) = buffers_by_id.get(&existing_id)
+            {
+                return Ok(meta.clone());
+            }
+            let ParamSpec::Buffer {
+                name,
+                dtype,
+                shape,
+                access,
+                null_slot_protected,
+                ..
+            } = &spec.params[spec_idx]
+            else {
+                return Err(LowerError::contract(
+                    1,
+                    format!("expected buffer parameter at spec index {spec_idx}"),
+                ));
+            };
+            let (dim_rows, dim_cols, outer_stride_elems) =
+                resolve_buffer_2d_shape(shape, &dim_exprs, var_table)?;
+            let dim_cols_const = expr_as_const(&dim_cols);
+            let dim_cols_var = if dim_cols.terms.len() == 1
+                && dim_cols.terms[0].coeff == 1
+                && dim_cols.constant == 0
+            {
+                Some(dim_cols.terms[0].var_id)
+            } else {
+                None
+            };
+            let buf_id = *next_buf_id;
+            *next_buf_id += 1;
+            let writable = matches!(access, BufferAccess::Out | BufferAccess::InOut);
+            let pdl_dependent = pdl_dep_set.contains(name.as_str());
+            if *access == BufferAccess::In
+                && let Some(inv) = spec.effective_elem_invariant(name)
+            {
+                var_table.set_buf_elem_invariant(buf_id, inv);
+            }
+            buffer_contracts.push(BufferContract {
+                buf_id,
+                writable,
+                pdl_dependent,
+                null_slot_protected: *null_slot_protected,
+                dim_rows: dim_rows.duplicate(),
+                dim_cols: dim_cols.duplicate(),
+            });
+            let meta = BufferMeta {
+                buf_id,
+                name: name.clone(),
+                access: *access,
+                elem_bytes: dtype.elem_bytes(),
+                dim_cols_const,
+                dim_cols_var,
+                outer_stride_elems,
+                is_nd_gt2: shape.len() > 2,
+                null_slot_protected: *null_slot_protected,
+            };
+            buffers_by_id.insert(buf_id, meta.clone());
+            buf_id_by_spec_idx.insert(spec_idx, buf_id);
+            Ok(meta)
+        };
+
+        for rp in &resolved_params {
+            match &rp.target {
+                ResolvedParamTarget::ZeroConst { .. } => {
+                    param_to_spec.insert(rp.ptx_name.clone(), "zero".to_string());
+                    scalars_by_param.insert(rp.ptx_name.clone(), expr_const(0));
+                }
+                ResolvedParamTarget::TensorMap { spec_idx, map_name } => {
+                    let Some(tmap_binding) = launch.tensor_maps.get(map_name) else {
+                        return Err(LowerError::contract(
+                            1,
+                            format!("tensor map `{map_name}` missing from launch.tensor_maps"),
+                        ));
+                    };
+                    let buf_meta = ensure_spec_buffer(
+                        *spec_idx,
+                        &mut buf_id_by_spec_idx,
+                        &mut next_buf_id,
+                        &mut buffer_contracts,
+                        &mut buffers_by_id,
+                        &mut var_table,
+                    )?;
+                    let ParamSpec::Buffer {
+                        name: buf_name,
+                        dtype,
+                        shape,
+                        ..
+                    } = &spec.params[*spec_idx]
+                    else {
+                        return Err(LowerError::contract(
+                            1,
+                            format!("tensor map `{map_name}` does not target a buffer parameter"),
+                        ));
+                    };
+                    let dims: Vec<LinearExpr> = shape
+                        .iter()
+                        .rev()
+                        .map(|tok| resolve_dim_token(tok, &dim_exprs, &mut var_table))
+                        .collect();
+                    let geom = tmap_binding
+                        .validate_tile_geometry(map_name, dims.len(), dtype.elem_bytes())
+                        .map_err(|msg| LowerError::contract(1, msg))?;
+                    let swizzle = tmap_binding.swizzle.to_core_swizzle();
+                    let map_id = next_map_id;
+                    next_map_id += 1;
+                    tensor_map_contracts.push(TensorMapContract {
+                        map_id,
+                        buf_id: buf_meta.buf_id,
+                        elem_bytes: geom.elem_bytes,
+                        dims,
+                        box_dims: geom.box_dims.clone(),
+                        elem_strides: geom.elem_strides,
+                        tile_bytes: geom.tile_bytes,
+                        swizzle,
+                        oob_zero_fill: matches!(tmap_binding.oob_fill, TensorMapOobFill::Zero),
+                    });
+                    let tm_meta = TensorMapMeta {
+                        map_id,
+                        map_name: map_name.clone(),
+                        buf_id: buf_meta.buf_id,
+                        buf_name: buf_name.clone(),
+                        rank: geom.rank,
+                        elem_bytes: geom.elem_bytes,
+                        box_dims: geom.box_dims,
+                        tile_bytes: geom.tile_bytes,
+                        swizzle,
+                    };
+                    tensor_maps_by_param.insert(rp.ptx_name.clone(), tm_meta.clone());
+                    tensor_maps_by_id.insert(map_id, tm_meta);
+                    param_to_spec.insert(rp.ptx_name.clone(), map_name.clone());
+                }
+                ResolvedParamTarget::SpecParam { spec_idx } => {
+                    let pspec = &spec.params[*spec_idx];
+                    param_to_spec.insert(rp.ptx_name.clone(), pspec.name().to_string());
+                    match pspec {
+                        ParamSpec::Buffer { .. } => {
+                            let meta = ensure_spec_buffer(
+                                *spec_idx,
+                                &mut buf_id_by_spec_idx,
+                                &mut next_buf_id,
+                                &mut buffer_contracts,
+                                &mut buffers_by_id,
+                                &mut var_table,
+                            )?;
+                            buffers_by_param.insert(rp.ptx_name.clone(), meta);
+                        }
+                        ParamSpec::Scalar {
+                            name,
+                            dtype,
+                            binds_dim,
+                            positive,
+                        } => {
+                            let expr = if let Some(dname) = binds_dim {
+                                if let Some(dexpr) = dim_exprs.get(dname) {
+                                    dexpr.duplicate()
+                                } else {
+                                    return Err(LowerError::contract(
+                                        1,
+                                        format!("scalar `{name}` binds undeclared dim `{dname}`"),
+                                    ));
+                                }
+                            } else {
+                                let min_v = if *positive {
+                                    Some(1)
+                                } else if matches!(
+                                    dtype,
+                                    SpecDType::U8
+                                        | SpecDType::U16
+                                        | SpecDType::U32
+                                        | SpecDType::U64
+                                ) {
+                                    Some(0)
+                                } else {
+                                    None
+                                };
+                                let id = var_table.intern(
+                                    name.clone(),
+                                    VarUniformity::Grid,
+                                    min_v,
+                                    None,
+                                    None,
+                                    false,
+                                );
+                                expr_var(id, VarScope::CtaUniform)
+                            };
+                            scalars_by_param.insert(rp.ptx_name.clone(), expr);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Register initialized module-level `.const`/`.global` tables as internal read-only buffers.
+        let mut const_buffers_by_name = BTreeMap::new();
+        let mut const_buf_ids = BTreeSet::new();
+        for dd in data_decls {
+            let Some(init_bytes) = &dd.init_bytes else {
+                return Err(LowerError::contract(
+                    dd.line,
+                    format!(
+                        "uninitialized static data symbol `{}` is forbidden",
+                        dd.name
+                    ),
+                ));
+            };
+            let Some(decl_eb) = ptx_type_bytes(&dd.elem_type) else {
+                return Err(LowerError::contract(
+                    dd.line,
+                    format!(
+                        "unsupported static data element type `.{}` on `{}`",
+                        dd.elem_type, dd.name
+                    ),
+                ));
+            };
+            let byte_len = dd
+                .count
+                .map(|c| c.saturating_mul(decl_eb))
+                .unwrap_or(init_bytes.len() as u32)
+                .max(init_bytes.len() as u32);
+            let buf_id = next_buf_id;
+            next_buf_id += 1;
+            buffer_contracts.push(BufferContract {
+                buf_id,
+                writable: false,
+                pdl_dependent: false,
+                null_slot_protected: false,
+                dim_rows: expr_const(1),
+                dim_cols: expr_const(i64::from(byte_len)),
+            });
+            let meta = BufferMeta {
+                buf_id,
+                name: dd.name.clone(),
+                access: BufferAccess::In,
+                elem_bytes: 1,
+                dim_cols_const: Some(i64::from(byte_len)),
+                dim_cols_var: None,
+                outer_stride_elems: None,
+                is_nd_gt2: false,
+                null_slot_protected: false,
+            };
+            const_buffers_by_name.insert(dd.name.clone(), meta.clone());
+            const_buf_ids.insert(buf_id);
+            buffers_by_id.insert(buf_id, meta);
+        }
+
+        // Collect normalized entry shared-memory regions (single canonical `.extern .shared` +
+        // referenced static `.shared` arrays) and compute static footprint.
+        let mut smem_by_name = BTreeMap::new();
+        let mut smem_align_by_id = BTreeMap::new();
+        let mut shared_regions = Vec::new();
+        let mut computed_static_smem: u32 = 0;
+        for (region_id, sm) in (0_u32..).zip(entry.shared.iter()) {
+            let Some(elem_bytes) = ptx_type_bytes(&sm.elem_type) else {
+                return Err(LowerError::memory(
+                    1,
+                    format!("unsupported `.shared` element type `.{}`", sm.elem_type),
+                ));
+            };
+            let align = if sm.is_extern {
+                sm.align.max(128)
+            } else {
+                sm.align.max(1)
+            };
+            if !align.is_power_of_two() {
+                return Err(LowerError::memory(
+                    1,
+                    format!(
+                        "`.shared` symbol `{}` alignment ({align}) must be a power of two",
+                        sm.name
+                    ),
+                ));
+            }
+            let region_size = if sm.is_extern {
+                launch.dynamic_smem_bytes
+            } else {
+                let sz = sm.count.unwrap_or(0).saturating_mul(elem_bytes);
+                computed_static_smem =
+                    (computed_static_smem.saturating_add(align - 1)) & !(align - 1);
+                computed_static_smem = computed_static_smem.saturating_add(sz);
+                sz
+            };
+            shared_regions.push(SharedRegionContract {
+                region_id,
+                size_bytes: region_size,
+                align_bytes: align,
+                is_dynamic: sm.is_extern,
+            });
+            smem_align_by_id.insert(region_id, align);
+            smem_by_name.insert(
+                sm.name.clone(),
+                SmemMeta {
+                    region_id,
+                    name: sm.name.clone(),
+                    size_bytes: region_size,
+                },
+            );
+        }
+
+        let launch_contract = LaunchContract {
+            target_sm: target_arch,
+            cuda_minor_version: launch.cuda_minor_version,
+            block_threads,
+            static_smem_bytes: launch.static_smem_bytes.max(computed_static_smem),
+            dynamic_smem_bytes: launch.dynamic_smem_bytes,
+            max_smem_limit: launch.max_smem_limit,
+            cluster_ctas: launch.cluster_ctas.max(1),
+            non_portable_cluster_optin: launch.non_portable_cluster_optin,
+            pdl_enabled: launch.pdl,
+            buffers: buffer_contracts,
+            shared_regions,
+            tensor_maps: tensor_map_contracts,
+        };
+
+        let sites = SiteLoweringTable {
+            param_to_spec,
+            ..SiteLoweringTable::default()
+        };
+
+        let ctx = Self {
+            entry,
+            spec,
+            launch,
+            var_table,
+            buffers_by_param,
+            buffers_by_id,
+            const_buffers_by_name,
+            const_buf_ids,
+            tensor_maps_by_param,
+            tensor_maps_by_id,
+            scalars_by_param,
+            smem_by_name,
+            smem_align_by_id,
+            mbarriers_by_key: BTreeMap::new(),
+            next_mb_id: 0,
+            tid_x_var,
+            tid_y_var,
+            tid_z_var,
+            laneid_var,
+            warpid_var,
+            lane_group_var,
+            lane_bit4_var,
+            lane_bit3_var,
+            lane_bit2_var,
+            lane_bit1_var,
+            lane_bit0_var,
+            ctaid_vars,
+            cluster_rank_var,
+            path_guards: Vec::new(),
+            setp_cmp_reprs: Vec::new(),
+            sites,
+        };
+        Ok((ctx, launch_contract))
+    }
+}
+
+/// Lowers a parsed PTX module's target entry into `verikernel-core`'s structured IR + `LaunchContract`.
+pub fn lower_entry_to_core(
+    module: &PtxModule,
+    spec: &OpSpec,
+    launch: &LaunchBinding,
+) -> Result<LoweredKernel, LowerError> {
+    let raw_entry = module.entry(&launch.entry).ok_or_else(|| {
+        LowerError::contract(
+            1,
+            format!("PTX module does not contain `.entry {}`", launch.entry),
+        )
+    })?;
+
+    let normalized = normalize_entry(module, raw_entry)?;
+    let entry = &normalized.entry;
+    let cfg = build_and_validate_cfg(entry)?;
+    let (mut ctx, launch_contract) =
+        LowerCtx::new(module, entry, &normalized.data_decls, spec, launch)?;
+
+    let mut env = SymEnv::new();
+    let mut body = Vec::new();
+    let active_loops = BTreeSet::new();
+    ctx.lower_region(&cfg, 0, None, &active_loops, &mut env, &mut body, 0)?;
+
+    let buffer_names = ctx
+        .buffers_by_id
+        .iter()
+        .map(|(&id, m)| (id, m.name.clone()))
+        .collect();
+    let buffer_elem_bytes = ctx
+        .buffers_by_id
+        .iter()
+        .map(|(&id, m)| (id, m.elem_bytes))
+        .collect();
+    let region_names = ctx
+        .smem_by_name
+        .values()
+        .map(|s| (s.region_id, s.name.clone()))
+        .collect();
+    let region_limits = ctx
+        .smem_by_name
+        .values()
+        .map(|s| (s.region_id, s.size_bytes))
+        .collect();
+
+    Ok(LoweredKernel {
+        core_prog: CoreProgram { body },
+        launch_contract,
+        var_table: ctx.var_table,
+        buffer_names,
+        buffer_elem_bytes,
+        region_names,
+        region_limits,
+        sites: ctx.sites,
+        entry: normalized.entry,
+        cfg,
+        data_decls: normalized.data_decls,
+        origins: normalized.origins,
+    })
+}

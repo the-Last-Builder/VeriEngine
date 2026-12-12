@@ -108,5 +108,25 @@
     "name": "uninitialized_shared_read",
     "expected_domain": "memory",
     "expected_code": "SharedReadInitialized"
+  },
+  {
+    "name": "tma_missing_async_proxy_fence",
+    "expected_domain": "sync",
+    "expected_code": "MissingAsyncProxyFence"
+  },
+  {
+    "name": "tma_store_smem_reuse_race",
+    "expected_domain": "sync",
+    "expected_code": "SharedMemoryInFlightAccess"
+  },
+  {
+    "name": "atomic_mixed_nonatomic_race",
+    "expected_domain": "memory",
+    "expected_code": "SharedWriteDisjoint"
+  },
+  {
+    "name": "extern_smem_slice_overlap_race",
+    "expected_domain": "sync",
+    "expected_code": "SharedMemoryDataRace"
   }
 ]

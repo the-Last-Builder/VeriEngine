@@ -6,12 +6,15 @@
 
 use makos_opt::{OpCandidate, OpPatch, PatchProvenance};
 use makos_step::{
-    DimExpr, KernelArg, LaunchAction, LaunchSpec, ModuleDecl, ModuleId, ModuleKind, ParamIdx,
-    is_valid_sha256, is_valid_target_sm,
+    DType, DimExpr, KernelArg, LaunchAction, LaunchSpec, ModuleDecl, ModuleId, ModuleKind,
+    OpResource, ParamIdx, SwizzleMode, TensorMapDecl, is_valid_sha256, is_valid_target_sm,
 };
 use std::collections::BTreeMap;
 use verikernel::ptx::{ResolvedParamTarget, parse_ptx, resolve_entry_params};
-use verikernel::spec::{LaunchBinding, OpSpec, ParamSpec, SpecDType};
+use verikernel::spec::{
+    LaunchBinding, OpSpec, ParamSpec, SpecDType, TensorMapInterleave, TensorMapOobFill,
+    TensorMapSwizzle,
+};
 
 /// Verified inputs needed to emit a content-addressed `makos_opt::OpCandidate`.
 #[derive(Clone, Debug)]
@@ -84,7 +87,7 @@ pub fn build_op_candidate(input: &CandidateBuildInput<'_>) -> Result<OpCandidate
     // formal `makos` op parameters via `ParamIdx(spec_idx)`.
     let mut args = Vec::with_capacity(resolved_params.len());
     for rp in &resolved_params {
-        match rp.target {
+        match &rp.target {
             ResolvedParamTarget::ZeroConst { width_bits } => match width_bits {
                 32 => args.push(KernelArg::dim_u32(DimExpr::Const(0))),
                 64 => args.push(KernelArg::dim_u64(DimExpr::Const(0))),
@@ -96,10 +99,10 @@ pub fn build_op_candidate(input: &CandidateBuildInput<'_>) -> Result<OpCandidate
                 }
             },
             ResolvedParamTarget::SpecParam { spec_idx } => {
-                let p_idx = u16::try_from(spec_idx)
+                let p_idx = u16::try_from(*spec_idx)
                     .map(ParamIdx)
                     .map_err(|_| format!("parameter index {spec_idx} overflows u16"))?;
-                match &input.spec.params[spec_idx] {
+                match &input.spec.params[*spec_idx] {
                     ParamSpec::Buffer { .. } => {
                         args.push(KernelArg::param(p_idx));
                     }
@@ -123,6 +126,10 @@ pub fn build_op_candidate(input: &CandidateBuildInput<'_>) -> Result<OpCandidate
                         }
                     }
                 }
+            }
+            ResolvedParamTarget::TensorMap { spec_idx, map_name } => {
+                let decl = build_tensor_map_decl(*spec_idx, map_name, input.spec, input.launch)?;
+                args.push(KernelArg::TensorMap(decl));
             }
         }
     }
@@ -191,4 +198,313 @@ fn resolve_grid_dim_expr(
     Err(format!(
         "grid dimension `{trimmed}` is neither a positive integer, a bound scalar parameter, nor a constant spec dim"
     ))
+}
+
+fn map_spec_dtype_to_makos(dtype: SpecDType) -> DType {
+    match dtype {
+        SpecDType::U8 => DType::U8,
+        SpecDType::U16 => DType::U16,
+        SpecDType::U32 => DType::U32,
+        SpecDType::I32 => DType::I32,
+        SpecDType::U64 => DType::U64,
+        SpecDType::F16 => DType::F16,
+        SpecDType::Bf16 => DType::BF16,
+        SpecDType::F32 => DType::F32,
+        SpecDType::E4m3 | SpecDType::Ue4m3 => DType::FP8E4M3,
+        SpecDType::E2m1x2 => DType::FP4E2M1,
+        SpecDType::Ue8m0 => DType::FP8E8M0,
+    }
+}
+
+/// Maps an `OpSpec` `SpecDType` to the `makos` `TensorMapDecl` element type.
+/// `E2m1x2` is encoded as 1-byte packed pairs (`DType::U8`, `CU_TENSOR_MAP_DATA_TYPE_UINT8`) so
+/// `dims[0]`, `box_dims[0]`, and PTX TMA `coords[0]` stay 100% consistent in packed-pair units
+/// across `OpSpec`, `verikernel`, `sim`, and `cuTensorMapEncodeTiled`.
+fn map_tmap_dtype_to_makos(dt: SpecDType) -> DType {
+    match dt {
+        SpecDType::E2m1x2 => DType::U8,
+        other => map_spec_dtype_to_makos(other),
+    }
+}
+
+fn map_swizzle_to_makos(swizzle: TensorMapSwizzle) -> SwizzleMode {
+    match swizzle {
+        TensorMapSwizzle::None => SwizzleMode::None,
+        TensorMapSwizzle::B32 => SwizzleMode::B32,
+        TensorMapSwizzle::B64 => SwizzleMode::B64,
+        TensorMapSwizzle::B128 => SwizzleMode::B128,
+    }
+}
+
+fn resolve_static_tmap_dim(tok: &str, spec: &OpSpec, map_name: &str) -> Result<u64, String> {
+    let trimmed = tok.trim();
+    let val = if let Ok(v) = trimmed.parse::<u64>() {
+        v
+    } else if let Some(eq) = spec.dims.get(trimmed).and_then(|b| b.eq) {
+        eq
+    } else {
+        return Err(format!(
+            "tensor map `{map_name}` requires static dimension `{trimmed}` (set `dims.{trimmed}.eq` for load-time TensorMapDecl)"
+        ));
+    };
+    if val == 0 {
+        return Err(format!(
+            "tensor map `{map_name}` dimension `{trimmed}` resolved to 0"
+        ));
+    }
+    Ok(val)
+}
+
+fn build_tensor_map_decl(
+    spec_idx: usize,
+    map_name: &str,
+    spec: &OpSpec,
+    launch: &LaunchBinding,
+) -> Result<TensorMapDecl, String> {
+    let p_idx = u16::try_from(spec_idx)
+        .map(ParamIdx)
+        .map_err(|_| format!("parameter index {spec_idx} overflows u16"))?;
+    let tmap = launch
+        .tensor_maps
+        .get(map_name)
+        .ok_or_else(|| format!("launch binding missing tensor map `{map_name}`"))?;
+    let ParamSpec::Buffer {
+        dtype: spec_dtype,
+        shape,
+        ..
+    } = spec
+        .params
+        .get(spec_idx)
+        .ok_or_else(|| format!("tensor map `{map_name}` spec index {spec_idx} out of bounds"))?
+    else {
+        return Err(format!(
+            "tensor map `{map_name}` must bind to a buffer param, got scalar at index {spec_idx}"
+        ));
+    };
+    if tmap.interleave != TensorMapInterleave::None {
+        return Err(format!(
+            "tensor map `{map_name}` uses unsupported interleave `{:?}` for makos TensorMapDecl",
+            tmap.interleave
+        ));
+    }
+    if tmap.oob_fill != TensorMapOobFill::Zero {
+        return Err(format!(
+            "tensor map `{map_name}` uses unsupported oob_fill `{:?}` for makos TensorMapDecl",
+            tmap.oob_fill
+        ));
+    }
+    if tmap.effective_elem_strides().iter().any(|&s| s != 1) {
+        return Err(format!(
+            "tensor map `{map_name}` uses non-unit elem_strides {:?} unsupported by makos TensorMapDecl",
+            tmap.elem_strides
+        ));
+    }
+    let geom = tmap.validate_tile_geometry(map_name, shape.len(), spec_dtype.elem_bytes())?;
+    let dtype = map_tmap_dtype_to_makos(*spec_dtype);
+    let mut dims = Vec::with_capacity(shape.len());
+    for tok in shape.iter().rev() {
+        dims.push(resolve_static_tmap_dim(tok, spec, map_name)?);
+    }
+    let box_dims = geom.box_dims;
+
+    let mut strides = Vec::with_capacity(dims.len().saturating_sub(1));
+    if dims.len() > 1 {
+        let inner_bits = dims[0]
+            .checked_mul(dtype.element_bits())
+            .ok_or_else(|| format!("tensor map `{map_name}` stride bit width overflow"))?;
+        if inner_bits % 8 != 0 {
+            return Err(format!(
+                "tensor map `{map_name}` innermost dimension ({} bits) is not byte-aligned",
+                inner_bits
+            ));
+        }
+        let mut stride_bytes = inner_bits / 8;
+        if stride_bytes == 0 || stride_bytes % 16 != 0 {
+            return Err(format!(
+                "tensor map `{map_name}` outer stride[0]={stride_bytes} must be positive and 16-byte aligned"
+            ));
+        }
+        strides.push(stride_bytes);
+        for &d in &dims[1..dims.len() - 1] {
+            stride_bytes = stride_bytes
+                .checked_mul(d)
+                .ok_or_else(|| format!("tensor map `{map_name}` outer stride overflow"))?;
+            if stride_bytes == 0 || stride_bytes % 16 != 0 {
+                return Err(format!(
+                    "tensor map `{map_name}` outer stride {stride_bytes} must be positive and 16-byte aligned"
+                ));
+            }
+            strides.push(stride_bytes);
+        }
+    }
+
+    Ok(TensorMapDecl {
+        base: OpResource::Param(p_idx),
+        dtype,
+        dims,
+        box_dims,
+        strides,
+        swizzle: map_swizzle_to_makos(tmap.swizzle),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use verikernel::spec::{
+        BufferAccess, DimBound, NumericsMode, NumericsPolicy, PointwiseOp, TensorMapBinding,
+        TensorMapInterleave, TensorMapOobFill, TensorNode,
+    };
+
+    #[test]
+    fn build_op_candidate_emits_bf16_and_fp4_tensor_map_decls() {
+        let mut dims = BTreeMap::new();
+        dims.insert(
+            "m".to_string(),
+            DimBound {
+                min: Some(64),
+                max: Some(64),
+                eq: Some(64),
+                multiple_of: Some(64),
+            },
+        );
+        let spec = OpSpec {
+            op_name: "tma_copy_demo".to_string(),
+            dims,
+            params: vec![
+                ParamSpec::Buffer {
+                    name: "a_bf16".to_string(),
+                    dtype: SpecDType::Bf16,
+                    shape: vec!["m".to_string(), "64".to_string()],
+                    access: BufferAccess::In,
+                    null_slot_protected: false,
+                    elem_invariant: None,
+                },
+                ParamSpec::Buffer {
+                    name: "w_fp4".to_string(),
+                    dtype: SpecDType::E2m1x2,
+                    shape: vec!["32".to_string(), "64".to_string()],
+                    access: BufferAccess::In,
+                    null_slot_protected: false,
+                    elem_invariant: None,
+                },
+                ParamSpec::Buffer {
+                    name: "y".to_string(),
+                    dtype: SpecDType::Bf16,
+                    shape: vec!["m".to_string(), "64".to_string()],
+                    access: BufferAccess::Out,
+                    null_slot_protected: false,
+                    elem_invariant: None,
+                },
+            ],
+            numerics: NumericsPolicy {
+                mode: NumericsMode::ExactAlgebraic,
+                min_acc_dtype: SpecDType::F32,
+                require_finite: true,
+            },
+            math: vec![TensorNode::Pointwise {
+                out: "y".to_string(),
+                func: PointwiseOp::Scale,
+                inputs: vec!["a_bf16".to_string()],
+                const_f64: Some(1.0),
+            }],
+        };
+
+        let mut tensor_maps = BTreeMap::new();
+        tensor_maps.insert(
+            "tmap_a".to_string(),
+            TensorMapBinding {
+                buffer: "a_bf16".to_string(),
+                box_dims: vec![64, 16],
+                elem_strides: Vec::new(),
+                swizzle: TensorMapSwizzle::B128,
+                interleave: TensorMapInterleave::None,
+                oob_fill: TensorMapOobFill::Zero,
+            },
+        );
+        tensor_maps.insert(
+            "tmap_w".to_string(),
+            TensorMapBinding {
+                buffer: "w_fp4".to_string(),
+                box_dims: vec![32, 16],
+                elem_strides: Vec::new(),
+                swizzle: TensorMapSwizzle::B64,
+                interleave: TensorMapInterleave::None,
+                oob_fill: TensorMapOobFill::Zero,
+            },
+        );
+
+        let launch = LaunchBinding {
+            entry: "k_tma".to_string(),
+            target_sm: "sm_120a".to_string(),
+            cuda_minor_version: 0,
+            block: [32, 1, 1],
+            grid: ["1".to_string(), "1".to_string(), "1".to_string()],
+            static_smem_bytes: 0,
+            dynamic_smem_bytes: 4096,
+            max_smem_limit: 98_304,
+            cluster_ctas: 1,
+            non_portable_cluster_optin: false,
+            pdl: false,
+            pdl_dependent: Vec::new(),
+            arg_map: vec!["tmap_a".to_string(), "tmap_w".to_string(), "y".to_string()],
+            tensor_maps,
+        };
+
+        let ptx = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry k_tma(
+    .param .align 64 .b8 tmap_a[128],
+    .param .align 64 .b8 tmap_w[128],
+    .param .u64 y
+)
+{
+    ret;
+}
+"#;
+        let cand = build_op_candidate(&CandidateBuildInput {
+            op_name: "tma_copy_demo",
+            module_name: "tma_mod",
+            cubin_source: "tma.cubin",
+            cubin_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            target_sm: "sm_120a",
+            repro_cmd: "verikernel verify",
+            ptx_src: ptx,
+            spec: &spec,
+            launch: &launch,
+        })
+        .expect("build_op_candidate must succeed for TMA BF16 + FP4");
+
+        let LaunchAction::Kernel { args, .. } = &cand.patch.launches[0].action else {
+            panic!("expected LaunchAction::Kernel");
+        };
+        assert_eq!(args.len(), 3);
+        assert_eq!(
+            args[0],
+            KernelArg::TensorMap(TensorMapDecl {
+                base: OpResource::Param(ParamIdx(0)),
+                dtype: DType::BF16,
+                dims: vec![64, 64],
+                box_dims: vec![64, 16],
+                strides: vec![128],
+                swizzle: SwizzleMode::B128,
+            })
+        );
+        // E2m1x2 storage shape [32, 64] stays in 1-byte packed-pair units (`DType::U8`,
+        // `CU_TENSOR_MAP_DATA_TYPE_UINT8`), matching OpSpec, verikernel, and sim 1:1.
+        assert_eq!(
+            args[1],
+            KernelArg::TensorMap(TensorMapDecl {
+                base: OpResource::Param(ParamIdx(1)),
+                dtype: DType::U8,
+                dims: vec![64, 32],
+                box_dims: vec![32, 16],
+                strides: vec![64],
+                swizzle: SwizzleMode::B64,
+            })
+        );
+        assert_eq!(args[2], KernelArg::param(ParamIdx(2)));
+    }
 }

@@ -73,6 +73,8 @@ pub struct VarInfo {
     pub is_coord: bool,
     /// Optional exact linear definition (e.g., `tid.x == 32*warpid + laneid`, `laneid == 4*lane_group + 2*lane_bit1 + lane_bit0`).
     pub linear_def: Option<LinearExpr>,
+    /// Optional exact `ite(cmp, then_e, else_e)` definition (from `min`, `max`, `selp`).
+    pub ite_def: Option<(LinearCmp, LinearExpr, LinearExpr)>,
     /// Optional immutable global-buffer read provenance for 2-instance congruence and injectivity.
     pub array_read: Option<ArrayReadOrigin>,
 }
@@ -98,6 +100,10 @@ impl Clone for VarInfo {
             multiple_of: self.multiple_of,
             is_coord: self.is_coord,
             linear_def: self.linear_def.as_ref().map(LinearExpr::duplicate),
+            ite_def: self
+                .ite_def
+                .as_ref()
+                .map(|(c, t, e)| (c.duplicate(), t.duplicate(), e.duplicate())),
             array_read: self.array_read.clone(),
         }
     }
@@ -111,6 +117,7 @@ pub struct VarTable {
     extra_equalities: Vec<(LinearExpr, LinearExpr)>,
     extra_cmps: Vec<LinearCmp>,
     buf_elem_invariants: BTreeMap<u32, BufferElemInvariant>,
+    div_mod_cache: Vec<(LinearExpr, i64, u32, u32)>,
 }
 
 impl Clone for VarTable {
@@ -125,6 +132,11 @@ impl Clone for VarTable {
                 .collect(),
             extra_cmps: self.extra_cmps.iter().map(LinearCmp::duplicate).collect(),
             buf_elem_invariants: self.buf_elem_invariants.clone(),
+            div_mod_cache: self
+                .div_mod_cache
+                .iter()
+                .map(|(e, d, q, r)| (e.duplicate(), *d, *q, *r))
+                .collect(),
         }
     }
 }
@@ -174,6 +186,7 @@ impl VarTable {
             multiple_of,
             is_coord,
             linear_def: None,
+            ite_def: None,
             array_read: None,
         });
         id
@@ -199,13 +212,44 @@ impl VarTable {
             multiple_of,
             is_coord: false,
             linear_def: None,
+            ite_def: None,
             array_read: None,
         });
         id
     }
 
-    /// Computes the transitive closure of `seed` over `linear_def` and `array_read` dependencies so
-    /// every variable derived from a cloned variable is also cloned in SMT queries.
+    /// Interns a fresh symbolic variable with an exact SMT `(ite cmp then_e else_e)` definition.
+    #[allow(clippy::too_many_arguments)]
+    pub fn intern_ite(
+        &mut self,
+        prefix: &str,
+        uniformity: VarUniformity,
+        min_val: Option<i64>,
+        max_val: Option<i64>,
+        cmp: LinearCmp,
+        then_e: LinearExpr,
+        else_e: LinearExpr,
+    ) -> u32 {
+        let id = self.vars.len() as u32;
+        let name = format!("{prefix}_{id}");
+        self.by_name.insert(name.clone(), id);
+        self.vars.push(VarInfo {
+            id,
+            name,
+            uniformity,
+            min_val,
+            max_val,
+            multiple_of: None,
+            is_coord: false,
+            linear_def: None,
+            ite_def: Some((cmp, then_e, else_e)),
+            array_read: None,
+        });
+        id
+    }
+
+    /// Computes the transitive closure of `seed` over `linear_def`, `ite_def`, and `array_read`
+    /// dependencies so every variable derived from a cloned variable is also cloned in SMT queries.
     pub fn clone_closure(&self, mut cloned: BTreeSet<u32>) -> BTreeSet<u32> {
         let mut changed = true;
         while changed {
@@ -218,11 +262,17 @@ impl VarTable {
                     .linear_def
                     .as_ref()
                     .is_some_and(|e| e.terms.iter().any(|t| cloned.contains(&t.var_id)));
+                let ite_touches = v.ite_def.as_ref().is_some_and(|(cmp, then_e, else_e)| {
+                    cmp.lhs.terms.iter().any(|t| cloned.contains(&t.var_id))
+                        || cmp.rhs.terms.iter().any(|t| cloned.contains(&t.var_id))
+                        || then_e.terms.iter().any(|t| cloned.contains(&t.var_id))
+                        || else_e.terms.iter().any(|t| cloned.contains(&t.var_id))
+                });
                 let read_touches = v.array_read.as_ref().is_some_and(|orig| {
                     orig.row.terms.iter().any(|t| cloned.contains(&t.var_id))
                         || orig.col.terms.iter().any(|t| cloned.contains(&t.var_id))
                 });
-                if def_touches || read_touches {
+                if def_touches || ite_touches || read_touches {
                     cloned.insert(v.id);
                     changed = true;
                 }
@@ -263,28 +313,134 @@ impl VarTable {
         &self.vars
     }
 
-    /// Conservatively checks whether `e` is provably non-negative (`e >= 0`) from static
-    /// variable lower bounds (guards unsigned 32-bit widening & comparison soundness).
-    pub fn expr_is_provably_nonneg(&self, e: &LinearExpr) -> bool {
-        if e.constant < 0 {
+    /// Computes the sharpest uniformity level across all variables referenced by `e`.
+    pub fn expr_uniformity(&self, e: &LinearExpr) -> VarUniformity {
+        let mut u = VarUniformity::Grid;
+        for t in &e.terms {
+            let tu = self
+                .get(t.var_id)
+                .map(|v| v.uniformity)
+                .unwrap_or_else(|| VarUniformity::from_scope(t.scope));
+            if tu > u {
+                u = tu;
+            }
+        }
+        u
+    }
+
+    /// Conservatively computes a static lower bound for affine expression `e`, if every term is bounded.
+    pub fn expr_min_val(&self, e: &LinearExpr) -> Option<i64> {
+        let mut lo = e.constant;
+        for t in &e.terms {
+            let info = self.get(t.var_id)?;
+            let term_lo = if t.coeff >= 0 {
+                t.coeff.checked_mul(info.min_val?)?
+            } else {
+                t.coeff.checked_mul(info.max_val?)?
+            };
+            lo = lo.checked_add(term_lo)?;
+        }
+        Some(lo)
+    }
+
+    /// Conservatively computes a static upper bound for affine expression `e`, if every term is bounded.
+    pub fn expr_max_val(&self, e: &LinearExpr) -> Option<i64> {
+        let mut hi = e.constant;
+        for t in &e.terms {
+            let info = self.get(t.var_id)?;
+            let term_hi = if t.coeff >= 0 {
+                t.coeff.checked_mul(info.max_val?)?
+            } else {
+                t.coeff.checked_mul(info.min_val?)?
+            };
+            hi = hi.checked_add(term_hi)?;
+        }
+        Some(hi)
+    }
+
+    /// Conservatively computes static `(min, max)` bounds for affine expression `e`.
+    pub fn expr_bounds(&self, e: &LinearExpr) -> Option<(i64, i64)> {
+        Some((self.expr_min_val(e)?, self.expr_max_val(e)?))
+    }
+
+    /// Conservatively checks whether `e` is provably divisible by `modulus > 0`.
+    pub fn expr_is_multiple_of(&self, e: &LinearExpr, modulus: i64) -> bool {
+        if modulus <= 0 {
+            return false;
+        }
+        if e.constant.rem_euclid(modulus) != 0 {
             return false;
         }
         for t in &e.terms {
-            if t.coeff < 0 {
+            let v_mult = self
+                .get(t.var_id)
+                .and_then(|v| v.multiple_of)
+                .unwrap_or(1)
+                .max(1);
+            let eff = i128::from(t.coeff).saturating_mul(i128::from(v_mult));
+            if eff.rem_euclid(i128::from(modulus)) != 0 {
                 return false;
-            }
-            match self.get(t.var_id).and_then(|v| v.min_val) {
-                Some(min_v) if min_v >= 0 => {}
-                _ => return false,
             }
         }
         true
+    }
+
+    /// Conservatively checks whether `e` is provably non-negative (`e >= 0`) from static
+    /// variable bounds (guards unsigned 32-bit widening & comparison soundness).
+    pub fn expr_is_provably_nonneg(&self, e: &LinearExpr) -> bool {
+        self.expr_min_val(e).is_some_and(|m| m >= 0)
     }
 
     /// Returns static `(min, max)` bounds for a simple single variable `var == expr` if bounded.
     pub fn var_bounds(&self, var_id: u32) -> Option<(i64, i64)> {
         let info = self.get(var_id)?;
         Some((info.min_val?, info.max_val?))
+    }
+
+    /// Constructs exact Euclidean quotient and remainder `(q, r)` satisfying
+    /// `dividend == divisor * q + r` with `0 <= r < divisor` for non-negative `dividend` and
+    /// positive `divisor`.
+    pub fn div_mod_const(
+        &mut self,
+        dividend: &LinearExpr,
+        divisor: i64,
+    ) -> Option<(LinearExpr, LinearExpr)> {
+        if divisor <= 0 || !self.expr_is_provably_nonneg(dividend) {
+            return None;
+        }
+        if divisor == 1 {
+            return Some((dividend.duplicate(), expr_const(0)));
+        }
+        if let Some(c) = expr_as_const(dividend) {
+            return Some((
+                expr_const(c.div_euclid(divisor)),
+                expr_const(c.rem_euclid(divisor)),
+            ));
+        }
+        if let Some(q) = expr_div_exact(dividend, divisor) {
+            return Some((q, expr_const(0)));
+        }
+        let uniformity = self.expr_uniformity(dividend);
+        let scope = uniformity.var_scope();
+        for (cached_e, cached_d, q_id, r_id) in &self.div_mod_cache {
+            if *cached_d == divisor && cached_e == dividend {
+                return Some((expr_var(*q_id, scope), expr_var(*r_id, scope)));
+            }
+        }
+        let q_min = self
+            .expr_min_val(dividend)
+            .map(|m| m.div_euclid(divisor))
+            .or(Some(0));
+        let q_max = self.expr_max_val(dividend).map(|m| m.div_euclid(divisor));
+        let q_id = self.fresh("div_q", uniformity, q_min, q_max, None);
+        let r_id = self.fresh("div_r", uniformity, Some(0), Some(divisor - 1), None);
+        let q_expr = expr_var(q_id, scope);
+        let r_expr = expr_var(r_id, scope);
+        let rhs = expr_add(&expr_scale(&q_expr, divisor), &r_expr);
+        self.add_equality(dividend.duplicate(), rhs);
+        self.div_mod_cache
+            .push((dividend.duplicate(), divisor, q_id, r_id));
+        Some((q_expr, r_expr))
     }
 }
 
@@ -335,8 +491,13 @@ pub enum SymVal {
         swizzle: Option<InferredSwizzle>,
         target_rank: Option<LinearExpr>,
     },
-    /// Intermediate XOR swizzle offset `((row & mask) << 4)` awaiting `xor.b32` with a `SharedPtr`.
-    XorSwizzleTerm { row: LinearExpr, mask: i64 },
+    /// Intermediate XOR swizzle offset `row & mask` (or `(row & mask) << 4`) awaiting `xor.b32`
+    /// with a `SharedPtr`, optionally retaining its exact affine value when `row >= 0`.
+    XorSwizzleTerm {
+        row: LinearExpr,
+        mask: i64,
+        linear_val: Option<LinearExpr>,
+    },
     /// Value loaded from memory, preserving its load-coordinate provenance (for MMA scale checks)
     /// and optional fresh symbolic variable (for scalar integer guards like `slot != 0`).
     LoadedVal {
@@ -344,10 +505,18 @@ pub enum SymVal {
         coord: Option<LinearExpr>,
         sym_var: Option<u32>,
     },
+    /// Host-encoded `CUtensorMap` descriptor handle bound to `LaunchBinding.tensor_maps[map_name]`.
+    TensorMapDesc { map_id: u32, map_name: String },
+    /// Intermediate Granlund-Montgomery `mul.hi.{u32,s32}(base, magic)` awaiting certified `shr`.
+    MulHiMagic {
+        base: LinearExpr,
+        magic: u64,
+        signed: bool,
+    },
     /// L2 `evict_first` cache policy handle returned by `createpolicy.fractional.L2::evict_first`.
     CachePolicyEvictFirst,
-    /// Loop-carried parity bit initialized to `0` and toggled once per iteration (`xor p, p, 1`).
-    ParityToggle,
+    /// Loop-carried `0/1` toggle bit (`var_id` in `{0, 1}`, optionally flipped to `1 - var_id`).
+    ParityToggle { var_id: u32, flipped: bool },
     /// Non-affine value retaining uniformity scope.
     Opaque { scope: VarScope },
 }
@@ -398,9 +567,14 @@ impl Clone for SymVal {
                 swizzle: swizzle.clone(),
                 target_rank: target_rank.as_ref().map(LinearExpr::duplicate),
             },
-            Self::XorSwizzleTerm { row, mask } => Self::XorSwizzleTerm {
+            Self::XorSwizzleTerm {
+                row,
+                mask,
+                linear_val,
+            } => Self::XorSwizzleTerm {
                 row: row.duplicate(),
                 mask: *mask,
+                linear_val: linear_val.as_ref().map(LinearExpr::duplicate),
             },
             Self::LoadedVal {
                 scope,
@@ -411,8 +585,24 @@ impl Clone for SymVal {
                 coord: coord.as_ref().map(LinearExpr::duplicate),
                 sym_var: *sym_var,
             },
+            Self::TensorMapDesc { map_id, map_name } => Self::TensorMapDesc {
+                map_id: *map_id,
+                map_name: map_name.clone(),
+            },
+            Self::MulHiMagic {
+                base,
+                magic,
+                signed,
+            } => Self::MulHiMagic {
+                base: base.duplicate(),
+                magic: *magic,
+                signed: *signed,
+            },
             Self::CachePolicyEvictFirst => Self::CachePolicyEvictFirst,
-            Self::ParityToggle => Self::ParityToggle,
+            Self::ParityToggle { var_id, flipped } => Self::ParityToggle {
+                var_id: *var_id,
+                flipped: *flipped,
+            },
             Self::Opaque { scope } => Self::Opaque { scope: *scope },
         }
     }
@@ -609,6 +799,23 @@ pub fn expr_div_exact(a: &LinearExpr, divisor: i64) -> Option<LinearExpr> {
     })
 }
 
+pub fn expr_subst_var(e: &LinearExpr, var_id: u32, repl: &LinearExpr) -> LinearExpr {
+    let mut acc = expr_const(e.constant);
+    for t in &e.terms {
+        if t.var_id == var_id {
+            let scaled = expr_scale(repl, t.coeff);
+            acc = expr_add(&acc, &scaled);
+        } else {
+            let single = LinearExpr {
+                terms: vec![*t],
+                constant: 0,
+            };
+            acc = expr_add(&acc, &single);
+        }
+    }
+    acc
+}
+
 pub fn expr_scope(e: &LinearExpr) -> VarScope {
     if e.is_cta_uniform() {
         VarScope::CtaUniform
@@ -667,8 +874,11 @@ pub fn sym_scope(v: &SymVal) -> VarScope {
             }
         }
         SymVal::XorSwizzleTerm { row, .. } => expr_scope(row),
+        SymVal::MulHiMagic { base, .. } => expr_scope(base),
         SymVal::LoadedVal { scope, .. } | SymVal::Opaque { scope } => *scope,
-        SymVal::CachePolicyEvictFirst | SymVal::ParityToggle => VarScope::CtaUniform,
+        SymVal::TensorMapDesc { .. }
+        | SymVal::CachePolicyEvictFirst
+        | SymVal::ParityToggle { .. } => VarScope::CtaUniform,
     }
 }
 
@@ -735,9 +945,17 @@ pub fn same_sym_val(a: &SymVal, b: &SymVal) -> bool {
             },
         ) => b1 == b2 && o1 == o2 && rc1 == rc2 && w1 == w2 && sl1 == sl2,
         (
-            SymVal::XorSwizzleTerm { row: r1, mask: m1 },
-            SymVal::XorSwizzleTerm { row: r2, mask: m2 },
-        ) => r1 == r2 && m1 == m2,
+            SymVal::XorSwizzleTerm {
+                row: r1,
+                mask: m1,
+                linear_val: l1,
+            },
+            SymVal::XorSwizzleTerm {
+                row: r2,
+                mask: m2,
+                linear_val: l2,
+            },
+        ) => r1 == r2 && m1 == m2 && l1 == l2,
         (
             SymVal::LoadedVal {
                 scope: s1,
@@ -750,8 +968,39 @@ pub fn same_sym_val(a: &SymVal, b: &SymVal) -> bool {
                 sym_var: v2,
             },
         ) => s1 == s2 && c1 == c2 && v1 == v2,
+        (
+            SymVal::TensorMapDesc {
+                map_id: m1,
+                map_name: n1,
+            },
+            SymVal::TensorMapDesc {
+                map_id: m2,
+                map_name: n2,
+            },
+        ) => m1 == m2 && n1 == n2,
+        (
+            SymVal::MulHiMagic {
+                base: b1,
+                magic: m1,
+                signed: s1,
+            },
+            SymVal::MulHiMagic {
+                base: b2,
+                magic: m2,
+                signed: s2,
+            },
+        ) => b1 == b2 && m1 == m2 && s1 == s2,
         (SymVal::CachePolicyEvictFirst, SymVal::CachePolicyEvictFirst) => true,
-        (SymVal::ParityToggle, SymVal::ParityToggle) => true,
+        (
+            SymVal::ParityToggle {
+                var_id: v1,
+                flipped: f1,
+            },
+            SymVal::ParityToggle {
+                var_id: v2,
+                flipped: f2,
+            },
+        ) => v1 == v2 && f1 == f2,
         _ => false,
     }
 }
@@ -856,6 +1105,48 @@ pub fn verify_xor_swizzle(
         row_bytes,
         row_expr: Some(row.duplicate()),
     })
+}
+
+/// Certifies via exact `u128` Granlund-Montgomery arithmetic that for all unsigned integers
+/// `x in [0, max_dividend]`, `((x as u128 * magic as u128) >> (32 + shift)) == (x / divisor)`.
+///
+/// Supports both standard 32-bit `mul.hi.u32` + `shr` (`magic < 2^32`) and 33-bit add-shift
+/// encodings (`magic = 2^32 + magic_low`).
+pub fn verify_magic_div_u32(magic: u64, shift: u32, divisor: u64, max_dividend: u64) -> bool {
+    if divisor < 2 || shift >= 64 {
+        return false;
+    }
+    let Some(total_shift) = 32u32.checked_add(shift) else {
+        return false;
+    };
+    if total_shift >= 127 {
+        return false;
+    }
+    let p = 1u128 << total_shift;
+    let m = u128::from(magic);
+    let d = u128::from(divisor);
+    let max_x = u128::from(max_dividend);
+    let Some(md) = m.checked_mul(d) else {
+        return false;
+    };
+    if md < p {
+        return false;
+    }
+    let err = md - p;
+    let Some(max_err) = err.checked_mul(max_x) else {
+        return false;
+    };
+    max_err < p
+}
+
+/// Certifies via exact `u128` arithmetic that for all non-negative signed 32-bit integers
+/// `x in [0, max_dividend]` (`max_dividend <= i32::MAX`) and positive 32-bit signed multiplier
+/// `magic <= i32::MAX`, `((x * magic) >> (32 + shift)) == (x / divisor)`.
+pub fn verify_magic_div_s32(magic: u64, shift: u32, divisor: u64, max_dividend: u64) -> bool {
+    if magic > i32::MAX as u64 || max_dividend > i32::MAX as u64 {
+        return false;
+    }
+    verify_magic_div_u32(magic, shift, divisor, max_dividend)
 }
 
 /// Folds a conjunction of bounded equality predicates (`a == ca && b == cb`, e.g.

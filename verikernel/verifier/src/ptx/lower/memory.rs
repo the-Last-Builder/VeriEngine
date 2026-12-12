@@ -1,0 +1,1604 @@
+//! Memory instruction lowering (`ld`, `st`, `cp.async`, `ldmatrix`, `mma`, `mapa`, TMA, atomics).
+
+use super::abi::split_by_constant_stride;
+use super::dataflow::{is_integer_ptx_inst, is_unsigned_ptx_inst};
+use super::{
+    AtomicSiteMeta, CpAsyncSiteMeta, GlobalSiteMeta, LowerCtx, LowerError, SharedSiteMeta,
+    TensorMapMeta, TmaSiteMeta,
+};
+use crate::ptx::ast::{
+    MmaDescriptor, Operand, PtxInst, parse_atomic_dtype, parse_commutative_atomic_op,
+    ptx_load_store_bytes,
+};
+use crate::ptx::sym::{
+    ArrayReadOrigin, InferredSwizzle, SymEnv, SymVal, VarUniformity, expr_as_const, expr_const,
+    expr_div_exact, expr_var, infer_linear_smem_row_bytes, sym_scope_opt,
+};
+use crate::spec::{BufferAccess, BufferElemInvariant, SpecDType};
+use verikernel_core::ir::{
+    AddrWidth, AtomicScope, CacheHint, CoreInst, CoreStmt, DType, LinearCmp, LinearExpr, MmaKind,
+    SwizzleKind, TmaGlobalSpan, VarScope,
+};
+
+impl<'a> LowerCtx<'a> {
+    pub(super) fn lower_cp_async(
+        &mut self,
+        inst: &PtxInst,
+        env: &SymEnv,
+        out: &mut Vec<CoreStmt>,
+    ) -> Result<(), LowerError> {
+        if inst.has_modifier("bulk") {
+            return self.lower_tma(inst, env, out);
+        }
+        let site_id = inst.site_id;
+        let line = inst.line;
+        if inst.has_modifier("commit_group") {
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::CpAsyncCommit,
+            });
+            return Ok(());
+        }
+        if inst.has_modifier("wait_group") {
+            let max_pending = self.extract_last_u32_imm(inst, env).ok_or_else(|| {
+                LowerError::sync(
+                    line,
+                    "cp.async.wait_group requires a constant pending-group count",
+                )
+            })?;
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::CpAsyncWaitGroup { max_pending },
+            });
+            return Ok(());
+        }
+        if inst.has_modifier("wait_all") {
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::CpAsyncWaitGroup { max_pending: 0 },
+            });
+            return Ok(());
+        }
+        if inst.modifiers.iter().any(|m| m.contains("L2::cache_hint"))
+            && self.launch.cuda_minor_version < 4
+        {
+            return Err(LowerError::contract(
+                line,
+                "cp.async L2::cache_hint is unsafe before CUDA 13.4",
+            ));
+        }
+        if inst.operands.len() != 3 && inst.operands.len() != 4 {
+            return Err(LowerError::contract(
+                line,
+                format!(
+                    "cp.async expects 3 or 4 operands, got {}",
+                    inst.operands.len()
+                ),
+            ));
+        }
+        let (dst_region_id, dst_byte_offset, dst_sw, _) =
+            self.resolve_shared_addr_op(inst.operands.first(), env, line)?;
+        let dst_width_bytes = match inst.operands.get(2).map(|o| self.eval_operand(o, env)) {
+            Some(SymVal::Linear { expr, .. }) => expr_as_const(&expr)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| matches!(v, 4 | 8 | 16))
+                .ok_or_else(|| {
+                    LowerError::contract(
+                        line,
+                        "cp.async transfer size must be constant 4, 8, or 16 bytes",
+                    )
+                })?,
+            _ => {
+                return Err(LowerError::contract(
+                    line,
+                    "cp.async requires constant byte size operand",
+                ));
+            }
+        };
+        if let Some(src_size_op) = inst.operands.get(3) {
+            match src_size_op {
+                Operand::Reg(_) | Operand::ImmInt(_) => {
+                    if let Some((e, _)) = self.sym_as_linear(&self.eval_operand(src_size_op, env))
+                        && let Some(c) = expr_as_const(&e)
+                        && (c < 0 || c > i64::from(dst_width_bytes))
+                    {
+                        return Err(LowerError::contract(
+                            line,
+                            format!("cp.async src_size ({c}) must be within 0..={dst_width_bytes}"),
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(LowerError::contract(
+                        line,
+                        format!("invalid cp.async src_size operand `{src_size_op}`"),
+                    ));
+                }
+            }
+        }
+        let src_sym = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+        let (buf_id, src_row, src_col, width_elems, addr_width, _) =
+            self.decompose_global_ptr(src_sym, dst_width_bytes);
+        let src_buf_name = self
+            .buffers_by_id
+            .get(&buf_id)
+            .map(|m| m.name.clone())
+            .unwrap_or_default();
+        let (dst_swizzle, dst_swizzle_row) = match dst_sw.as_ref() {
+            Some(s) => (s.kind, s.row_expr.as_ref().map(LinearExpr::duplicate)),
+            None => (SwizzleKind::Linear, None),
+        };
+        self.sites.cp_async_sites.insert(
+            site_id,
+            CpAsyncSiteMeta {
+                src_buf_id: buf_id,
+                src_buf_name,
+                src_row: src_row.duplicate(),
+                src_col: src_col.duplicate(),
+                width_elems,
+                dst_region_id,
+                dst_byte_offset: dst_byte_offset.duplicate(),
+                dst_width_bytes,
+                dst_swizzle: dst_sw.as_ref().map(|s| (s.kind, s.row_bytes)),
+                guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
+            },
+        );
+        out.push(CoreStmt::Inst {
+            site_id,
+            inst: CoreInst::CpAsync {
+                buf_id,
+                src_row,
+                src_col,
+                width_elems,
+                addr_width,
+                dst_region_id,
+                dst_byte_offset,
+                dst_width_bytes,
+                dst_swizzle,
+                dst_swizzle_row,
+            },
+        });
+        Ok(())
+    }
+
+    fn resolve_tensor_coord(
+        &self,
+        op: Option<&Operand>,
+        env: &SymEnv,
+        line: u32,
+    ) -> Result<(TensorMapMeta, Vec<LinearExpr>), LowerError> {
+        let Some(Operand::TensorCoord { base, coords }) = op else {
+            return Err(LowerError::contract(
+                line,
+                "TMA tensor instruction requires `[tmap, {c0, ...}]` coordinate operand",
+            ));
+        };
+        let tm = if base.starts_with('%') {
+            match self.eval_reg(base, env) {
+                SymVal::TensorMapDesc { map_id, .. } => self
+                    .tensor_maps_by_id
+                    .get(&map_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        LowerError::contract(line, format!("unknown tensor map id {map_id}"))
+                    })?,
+                _ => {
+                    return Err(LowerError::contract(
+                        line,
+                        format!(
+                            "TMA descriptor register `{base}` does not hold a bound CUtensorMap"
+                        ),
+                    ));
+                }
+            }
+        } else {
+            self.tensor_maps_by_param
+                .get(base)
+                .cloned()
+                .ok_or_else(|| {
+                    LowerError::contract(
+                        line,
+                        format!("TMA descriptor `{base}` is not bound in launch.tensor_maps"),
+                    )
+                })?
+        };
+        if coords.len() != tm.rank {
+            return Err(LowerError::contract(
+                line,
+                format!(
+                    "TMA tensor map `{}` expects {} coordinates, got {}",
+                    tm.map_name,
+                    tm.rank,
+                    coords.len()
+                ),
+            ));
+        }
+        let mut eval_coords = Vec::with_capacity(coords.len());
+        for (idx, c) in coords.iter().enumerate() {
+            let Some((e, _)) = self.sym_as_linear(&self.eval_operand(c, env)) else {
+                return Err(LowerError::memory(
+                    line,
+                    format!("TMA coordinate[{idx}] `{c}` is non-affine or opaque"),
+                ));
+            };
+            eval_coords.push(e);
+        }
+        Ok((tm, eval_coords))
+    }
+
+    fn lower_tma(
+        &mut self,
+        inst: &PtxInst,
+        env: &SymEnv,
+        out: &mut Vec<CoreStmt>,
+    ) -> Result<(), LowerError> {
+        let site_id = inst.site_id;
+        let line = inst.line;
+
+        // Reject sm_100a-only TMA modifiers (`cta_group::1`, `cta_group::2`, `multicast::cluster`)
+        // via verikernel-core's certified `ForbiddenSm100aTma` marker.
+        if inst.modifiers.iter().any(|m| {
+            m == "cta_group::1"
+                || m == "cta_group::2"
+                || m == "multicast::cluster"
+                || m.starts_with("cta_group::")
+        }) {
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::ForbiddenSm100aTma,
+            });
+            return Ok(());
+        }
+
+        if inst.has_modifier("commit_group") {
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::BulkCommit,
+            });
+            return Ok(());
+        }
+
+        if inst.has_modifier("wait_group") {
+            let read_only = inst.has_modifier("read");
+            let max_pending = self.extract_last_u32_imm(inst, env).ok_or_else(|| {
+                LowerError::sync(
+                    line,
+                    "cp.async.bulk.wait_group requires a constant pending-group count",
+                )
+            })?;
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::BulkWaitGroup {
+                    max_pending,
+                    read_only,
+                },
+            });
+            return Ok(());
+        }
+
+        if inst.has_modifier("prefetch") {
+            if inst.has_modifier("tensor") {
+                let _ = self.resolve_tensor_coord(inst.operands.first(), env, line)?;
+                return Ok(());
+            }
+            let Some(op0) = inst.operands.first() else {
+                return Err(LowerError::memory(
+                    line,
+                    "cp.async.bulk.prefetch missing address operand",
+                ));
+            };
+            if !matches!(self.eval_operand(op0, env), SymVal::GlobalPtr { .. }) {
+                return Err(LowerError::memory(
+                    line,
+                    format!(
+                        "cp.async.bulk.prefetch address `{op0}` does not derive from a global buffer"
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+
+        if inst.modifiers.iter().any(|m| m.contains("L2::cache_hint"))
+            && self.launch.cuda_minor_version < 4
+        {
+            return Err(LowerError::contract(
+                line,
+                "cp.async.bulk L2::cache_hint is unsafe before CUDA 13.4",
+            ));
+        }
+
+        if inst.has_modifier("im2col") || inst.has_modifier("reduce") {
+            return Err(LowerError::contract(
+                line,
+                format!(
+                    "unsupported TMA mode in `{}` (canonical subset supports `.tile` and linear bulk transfers)",
+                    inst.full_mnemonic()
+                ),
+            ));
+        }
+
+        let shared_pos = inst
+            .modifiers
+            .iter()
+            .position(|m| m == "shared::cta" || m == "shared::cluster" || m == "shared");
+        let global_pos = inst.modifiers.iter().position(|m| m == "global");
+        let has_mbar_tx = inst
+            .modifiers
+            .iter()
+            .any(|m| m.starts_with("mbarrier::complete_tx"));
+        let has_bulk_group = inst.has_modifier("bulk_group");
+
+        let is_g2s = match (shared_pos, global_pos) {
+            (Some(sp), Some(gp)) if sp < gp => true,
+            (Some(sp), Some(gp)) if gp < sp => false,
+            _ if has_mbar_tx && !has_bulk_group => true,
+            _ if has_bulk_group && !has_mbar_tx => false,
+            _ => {
+                return Err(LowerError::contract(
+                    line,
+                    format!(
+                        "cannot determine TMA transfer direction for `{}`",
+                        inst.full_mnemonic()
+                    ),
+                ));
+            }
+        };
+
+        let is_cluster = inst.modifiers.iter().any(|m| m == "shared::cluster");
+        if !is_g2s && is_cluster {
+            return Err(LowerError::contract(
+                line,
+                format!(
+                    "TMA store `{}` cannot read from `shared::cluster`",
+                    inst.full_mnemonic()
+                ),
+            ));
+        }
+
+        if inst.has_modifier("tensor") {
+            let explicit_rank = inst.modifiers.iter().find_map(|m| match m.as_str() {
+                "1d" => Some(1usize),
+                "2d" => Some(2),
+                "3d" => Some(3),
+                "4d" => Some(4),
+                "5d" => Some(5),
+                _ => None,
+            });
+            if is_g2s {
+                let (dst_region_id, dst_byte_offset, _, dest_rank) =
+                    self.resolve_shared_addr_op(inst.operands.first(), env, line)?;
+                let (tm, coords) = self.resolve_tensor_coord(inst.operands.get(1), env, line)?;
+                if let Some(er) = explicit_rank
+                    && er != tm.rank
+                {
+                    return Err(LowerError::contract(
+                        line,
+                        format!(
+                            "TMA `.{er}d` disagrees with tensor map `{}` rank ({})",
+                            tm.map_name, tm.rank
+                        ),
+                    ));
+                }
+                let (mb_region, mb_off, _, mbar_dest_rank) =
+                    self.resolve_shared_addr_op(inst.operands.get(2), env, line)?;
+                if is_cluster && dest_rank != mbar_dest_rank {
+                    return Err(LowerError::sync(
+                        line,
+                        "cluster TMA load payload and mbarrier target CTA ranks disagree",
+                    ));
+                }
+                let mb_id = self.alloc_mbarrier_id(mb_region, &mb_off, line)?;
+                self.sites.tma_sites.insert(
+                    site_id,
+                    TmaSiteMeta {
+                        is_store: false,
+                        map_id: Some(tm.map_id),
+                        map_name: Some(tm.map_name.clone()),
+                        buf_id: tm.buf_id,
+                        buf_name: tm.buf_name.clone(),
+                        coords: coords.iter().map(LinearExpr::duplicate).collect(),
+                        linear_row: None,
+                        linear_col: None,
+                        linear_width_elems: 0,
+                        smem_region_id: dst_region_id,
+                        smem_byte_offset: dst_byte_offset.duplicate(),
+                        tile_bytes: tm.tile_bytes,
+                        swizzle: tm.swizzle,
+                        box_dims: tm.box_dims.clone(),
+                        elem_bytes: tm.elem_bytes,
+                        guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
+                    },
+                );
+                out.push(CoreStmt::Inst {
+                    site_id,
+                    inst: CoreInst::TmaLoad {
+                        span: TmaGlobalSpan::TensorMap {
+                            map_id: tm.map_id,
+                            coords,
+                        },
+                        dst_region_id,
+                        dst_byte_offset,
+                        mb_id,
+                        is_cluster,
+                        dest_rank,
+                    },
+                });
+                return Ok(());
+            } else {
+                let (tm, coords) = self.resolve_tensor_coord(inst.operands.first(), env, line)?;
+                if let Some(er) = explicit_rank
+                    && er != tm.rank
+                {
+                    return Err(LowerError::contract(
+                        line,
+                        format!(
+                            "TMA `.{er}d` disagrees with tensor map `{}` rank ({})",
+                            tm.map_name, tm.rank
+                        ),
+                    ));
+                }
+                let (src_region_id, src_byte_offset, _, _) =
+                    self.resolve_shared_addr_op(inst.operands.get(1), env, line)?;
+                self.sites.tma_sites.insert(
+                    site_id,
+                    TmaSiteMeta {
+                        is_store: true,
+                        map_id: Some(tm.map_id),
+                        map_name: Some(tm.map_name.clone()),
+                        buf_id: tm.buf_id,
+                        buf_name: tm.buf_name.clone(),
+                        coords: coords.iter().map(LinearExpr::duplicate).collect(),
+                        linear_row: None,
+                        linear_col: None,
+                        linear_width_elems: 0,
+                        smem_region_id: src_region_id,
+                        smem_byte_offset: src_byte_offset.duplicate(),
+                        tile_bytes: tm.tile_bytes,
+                        swizzle: tm.swizzle,
+                        box_dims: tm.box_dims.clone(),
+                        elem_bytes: tm.elem_bytes,
+                        guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
+                    },
+                );
+                out.push(CoreStmt::Inst {
+                    site_id,
+                    inst: CoreInst::TmaStore {
+                        span: TmaGlobalSpan::TensorMap {
+                            map_id: tm.map_id,
+                            coords,
+                        },
+                        src_region_id,
+                        src_byte_offset,
+                    },
+                });
+                return Ok(());
+            }
+        }
+
+        // Linear bulk TMA (`cp.async.bulk.{shared,global}...`).
+        let transfer_bytes = inst
+            .operands
+            .get(2)
+            .and_then(|o| self.sym_as_linear(&self.eval_operand(o, env)))
+            .and_then(|(e, _)| expr_as_const(&e))
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .ok_or_else(|| {
+                LowerError::contract(
+                    line,
+                    "linear cp.async.bulk requires a positive constant byte size operand",
+                )
+            })?;
+
+        if is_g2s {
+            let (dst_region_id, dst_byte_offset, _, dest_rank) =
+                self.resolve_shared_addr_op(inst.operands.first(), env, line)?;
+            let src_sym = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+            let (buf_id, row, col, width_elems, addr_width, _) =
+                self.decompose_global_ptr(src_sym, transfer_bytes);
+            let (mb_region, mb_off, _, mbar_dest_rank) =
+                self.resolve_shared_addr_op(inst.operands.get(3), env, line)?;
+            if is_cluster && dest_rank != mbar_dest_rank {
+                return Err(LowerError::sync(
+                    line,
+                    "cluster linear TMA load payload and mbarrier target CTA ranks disagree",
+                ));
+            }
+            let mb_id = self.alloc_mbarrier_id(mb_region, &mb_off, line)?;
+            let (buf_name, elem_bytes) = self
+                .buffers_by_id
+                .get(&buf_id)
+                .map(|m| (m.name.clone(), m.elem_bytes))
+                .unwrap_or_else(|| (String::new(), 1));
+            self.sites.tma_sites.insert(
+                site_id,
+                TmaSiteMeta {
+                    is_store: false,
+                    map_id: None,
+                    map_name: None,
+                    buf_id,
+                    buf_name,
+                    coords: Vec::new(),
+                    linear_row: Some(row.duplicate()),
+                    linear_col: Some(col.duplicate()),
+                    linear_width_elems: width_elems,
+                    smem_region_id: dst_region_id,
+                    smem_byte_offset: dst_byte_offset.duplicate(),
+                    tile_bytes: transfer_bytes,
+                    swizzle: SwizzleKind::Linear,
+                    box_dims: Vec::new(),
+                    elem_bytes,
+                    guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
+                },
+            );
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::TmaLoad {
+                    span: TmaGlobalSpan::Linear {
+                        buf_id,
+                        row,
+                        col,
+                        width_elems,
+                        addr_width,
+                        transfer_bytes,
+                    },
+                    dst_region_id,
+                    dst_byte_offset,
+                    mb_id,
+                    is_cluster,
+                    dest_rank,
+                },
+            });
+            Ok(())
+        } else {
+            let dst_sym = inst.operands.first().map(|o| self.eval_operand(o, env));
+            let (buf_id, row, col, width_elems, addr_width, _) =
+                self.decompose_global_ptr(dst_sym, transfer_bytes);
+            let (src_region_id, src_byte_offset, _, _) =
+                self.resolve_shared_addr_op(inst.operands.get(1), env, line)?;
+            let (buf_name, elem_bytes) = self
+                .buffers_by_id
+                .get(&buf_id)
+                .map(|m| (m.name.clone(), m.elem_bytes))
+                .unwrap_or_else(|| (String::new(), 1));
+            self.sites.tma_sites.insert(
+                site_id,
+                TmaSiteMeta {
+                    is_store: true,
+                    map_id: None,
+                    map_name: None,
+                    buf_id,
+                    buf_name,
+                    coords: Vec::new(),
+                    linear_row: Some(row.duplicate()),
+                    linear_col: Some(col.duplicate()),
+                    linear_width_elems: width_elems,
+                    smem_region_id: src_region_id,
+                    smem_byte_offset: src_byte_offset.duplicate(),
+                    tile_bytes: transfer_bytes,
+                    swizzle: SwizzleKind::Linear,
+                    box_dims: Vec::new(),
+                    elem_bytes,
+                    guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
+                },
+            );
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::TmaStore {
+                    span: TmaGlobalSpan::Linear {
+                        buf_id,
+                        row,
+                        col,
+                        width_elems,
+                        addr_width,
+                        transfer_bytes,
+                    },
+                    src_region_id,
+                    src_byte_offset,
+                },
+            });
+            Ok(())
+        }
+    }
+
+    pub(super) fn lower_load(
+        &mut self,
+        inst: &PtxInst,
+        env: &mut SymEnv,
+        out: &mut Vec<CoreStmt>,
+    ) -> Result<(), LowerError> {
+        let site_id = inst.site_id;
+        let line = inst.line;
+        if inst.has_modifier("param") {
+            let (Some(Operand::Reg(dst)), Some(Operand::Mem { base, offset })) =
+                (inst.operands.first(), inst.operands.get(1))
+            else {
+                return Err(LowerError::contract(line, "malformed ld.param instruction"));
+            };
+            let base_sym = if let Some(b) = self.buffers_by_param.get(base) {
+                SymVal::GlobalPtr {
+                    buf_id: b.buf_id,
+                    byte_offset: Some(expr_const(*offset)),
+                    row_col: Some((expr_const(0), expr_const(0))),
+                    addr_width: AddrWidth::U64Offset,
+                    slot_expr: None,
+                }
+            } else if let Some(sc) = self.scalars_by_param.get(base) {
+                SymVal::Linear {
+                    expr: sc.duplicate(),
+                    width: AddrWidth::U64Offset,
+                }
+            } else if *offset == 0
+                && let Some(tm) = self.tensor_maps_by_param.get(base)
+            {
+                SymVal::TensorMapDesc {
+                    map_id: tm.map_id,
+                    map_name: tm.map_name.clone(),
+                }
+            } else {
+                return Err(LowerError::contract(
+                    line,
+                    format!("ld.param references unknown parameter `{base}`"),
+                ));
+            };
+            env.regs.insert(dst.clone(), base_sym);
+            return Ok(());
+        }
+
+        if inst.has_modifier("local") {
+            return Err(LowerError::contract(
+                line,
+                format!(
+                    "local load `{}` is outside canonical sm_120 PTX subset",
+                    inst.full_mnemonic()
+                ),
+            ));
+        }
+
+        let is_const = inst.has_modifier("const");
+        let mut is_global = inst.has_modifier("global") || is_const;
+        let is_shared = inst
+            .modifiers
+            .iter()
+            .any(|m| m == "shared" || m.starts_with("shared::"));
+
+        if is_const {
+            let addr_sym = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+            let valid_const = matches!(
+                addr_sym.as_ref(),
+                Some(SymVal::GlobalPtr { buf_id, .. }) if self.const_buf_ids.contains(buf_id)
+            );
+            if !valid_const {
+                return Err(LowerError::memory(
+                    line,
+                    format!(
+                        "`{}` address does not derive from an initialized `.const`/`.global` table",
+                        inst.full_mnemonic()
+                    ),
+                ));
+            }
+        }
+
+        if !is_global && !is_shared {
+            match inst.operands.get(1).map(|o| self.eval_operand(o, env)) {
+                Some(SymVal::GlobalPtr { .. }) => is_global = true,
+                Some(SymVal::SharedPtr { .. }) => {}
+                _ => {
+                    out.push(CoreStmt::Inst {
+                        site_id,
+                        inst: CoreInst::ForbiddenGenericPointer,
+                    });
+                    return Ok(());
+                }
+            }
+        }
+
+        let width_bytes = ptx_load_store_bytes(inst).ok_or_else(|| {
+            LowerError::contract(
+                line,
+                format!(
+                    "cannot decode load byte width for `{}`",
+                    inst.full_mnemonic()
+                ),
+            )
+        })?;
+
+        if is_global {
+            let has_evict_policy =
+                inst.modifiers.iter().any(|m| m.contains("L2::cache_hint"))
+                    || inst.operands.iter().skip(2).any(|o| {
+                        matches!(self.eval_operand(o, env), SymVal::CachePolicyEvictFirst)
+                    });
+            let cache_hint = if has_evict_policy {
+                CacheHint::L2EvictFirst
+            } else if inst.modifiers.iter().any(|m| m.contains("L2::256B")) {
+                CacheHint::L2Prefetch256B
+            } else if inst.has_modifier("cs") || inst.has_modifier("lu") {
+                CacheHint::NoAllocate
+            } else {
+                CacheHint::None
+            };
+            let addr_sym = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+            let addr_uniform = sym_scope_opt(addr_sym.as_ref()) == VarScope::CtaUniform;
+            let addr_is_resolved_ptr = matches!(
+                addr_sym.as_ref(),
+                Some(SymVal::GlobalPtr {
+                    byte_offset,
+                    row_col,
+                    ..
+                }) if byte_offset.is_some() || row_col.is_some()
+            );
+            let (buf_id, row, col, width_elems, addr_width, _) =
+                self.decompose_global_ptr(addr_sym, width_bytes);
+            let (buf_name, buf_is_in, buf_elem_bytes) = self
+                .buffers_by_id
+                .get(&buf_id)
+                .map(|m| (m.name.clone(), m.access == BufferAccess::In, m.elem_bytes))
+                .unwrap_or_else(|| (String::new(), false, 0));
+            self.sites.global_sites.insert(
+                site_id,
+                GlobalSiteMeta {
+                    buf_id,
+                    buf_name,
+                    row: row.duplicate(),
+                    col: col.duplicate(),
+                    width_elems,
+                    width_bytes,
+                    guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
+                    is_store: false,
+                },
+            );
+            let load_coord = row.duplicate();
+            let origin_row = row.duplicate();
+            let origin_col = col.duplicate();
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::GlobalLoad {
+                    buf_id,
+                    row,
+                    col,
+                    width_elems,
+                    addr_width,
+                    cache_hint,
+                },
+            });
+            let scope = if addr_uniform {
+                VarScope::CtaUniform
+            } else {
+                VarScope::ThreadLocal
+            };
+            if let Some(dst_op) = inst.operands.first() {
+                match dst_op {
+                    Operand::Reg(dst) => {
+                        let sym_var = if is_integer_ptx_inst(inst) {
+                            let min_v = if is_unsigned_ptx_inst(inst) {
+                                Some(0)
+                            } else {
+                                None
+                            };
+                            let vid = self.var_table.fresh(
+                                "load",
+                                VarUniformity::from_scope(scope),
+                                min_v,
+                                None,
+                                None,
+                            );
+                            let signedness_ok = match self.var_table.buf_elem_invariant(buf_id) {
+                                Some(BufferElemInvariant::UniqueExcept { value }) if value < 0 => {
+                                    !is_unsigned_ptx_inst(inst)
+                                }
+                                _ => true,
+                            };
+                            if buf_id != u32::MAX
+                                && buf_is_in
+                                && addr_is_resolved_ptr
+                                && width_elems == 1
+                                && width_bytes == buf_elem_bytes
+                                && signedness_ok
+                            {
+                                self.var_table.set_array_read(
+                                    vid,
+                                    ArrayReadOrigin {
+                                        src_buf_id: buf_id,
+                                        row: origin_row,
+                                        col: origin_col,
+                                    },
+                                );
+                            }
+                            Some(vid)
+                        } else {
+                            None
+                        };
+                        env.regs.insert(
+                            dst.clone(),
+                            SymVal::LoadedVal {
+                                scope,
+                                coord: Some(load_coord),
+                                sym_var,
+                            },
+                        );
+                    }
+                    other => env.invalidate_dst(other, scope),
+                }
+            }
+            return Ok(());
+        }
+
+        // Shared load
+        let (region_id, byte_offset, inferred_swizzle, target_rank) =
+            self.resolve_shared_addr_op(inst.operands.get(1), env, line)?;
+        let addr_uniform = byte_offset.is_cta_uniform();
+        let load_coord = byte_offset.duplicate();
+        let (swizzle, swizzle_row) = match inferred_swizzle.as_ref() {
+            Some(s) => (s.kind, s.row_expr.as_ref().map(LinearExpr::duplicate)),
+            None => (SwizzleKind::Linear, None),
+        };
+        self.sites.shared_sites.insert(
+            site_id,
+            SharedSiteMeta {
+                region_id,
+                byte_offset: byte_offset.duplicate(),
+                width_bytes,
+                swizzle: inferred_swizzle.as_ref().map(|s| (s.kind, 0, s.row_bytes)),
+                dest_rank: target_rank,
+                mbar_dest_rank: None,
+                is_store: false,
+                is_cluster_async: false,
+            },
+        );
+        out.push(CoreStmt::Inst {
+            site_id,
+            inst: CoreInst::SharedLoad {
+                region_id,
+                byte_offset,
+                width_bytes,
+                swizzle,
+                swizzle_row,
+            },
+        });
+        let scope = if addr_uniform {
+            VarScope::CtaUniform
+        } else {
+            VarScope::ThreadLocal
+        };
+        if let Some(dst_op) = inst.operands.first() {
+            match dst_op {
+                Operand::Reg(dst) => {
+                    env.regs.insert(
+                        dst.clone(),
+                        SymVal::LoadedVal {
+                            scope,
+                            coord: Some(load_coord),
+                            sym_var: None,
+                        },
+                    );
+                }
+                other => env.invalidate_dst(other, scope),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn lower_store(
+        &mut self,
+        inst: &PtxInst,
+        env: &SymEnv,
+        out: &mut Vec<CoreStmt>,
+    ) -> Result<(), LowerError> {
+        let site_id = inst.site_id;
+        let line = inst.line;
+        let mut is_global = inst.has_modifier("global");
+        let is_cluster_async =
+            inst.has_modifier("async") && inst.modifiers.iter().any(|m| m == "shared::cluster");
+        let is_shared = inst
+            .modifiers
+            .iter()
+            .any(|m| m == "shared" || m.starts_with("shared::"));
+
+        if inst.has_modifier("local") || inst.has_modifier("const") || inst.has_modifier("param") {
+            return Err(LowerError::contract(
+                line,
+                format!(
+                    "memory space in store `{}` is outside canonical sm_120 PTX subset",
+                    inst.full_mnemonic()
+                ),
+            ));
+        }
+        if !is_global && !is_shared {
+            match inst.operands.first().map(|o| self.eval_operand(o, env)) {
+                Some(SymVal::GlobalPtr { .. }) => is_global = true,
+                Some(SymVal::SharedPtr { .. }) => {}
+                _ => {
+                    out.push(CoreStmt::Inst {
+                        site_id,
+                        inst: CoreInst::ForbiddenGenericPointer,
+                    });
+                    return Ok(());
+                }
+            }
+        }
+
+        let width_bytes = ptx_load_store_bytes(inst).ok_or_else(|| {
+            LowerError::contract(
+                line,
+                format!(
+                    "cannot decode store byte width for `{}`",
+                    inst.full_mnemonic()
+                ),
+            )
+        })?;
+
+        if is_cluster_async {
+            let (region_id, byte_offset, inferred_swizzle, dest_rank) =
+                self.resolve_shared_addr_op(inst.operands.first(), env, line)?;
+            let (mb_region, mb_off, _, mbar_dest_rank) =
+                self.resolve_shared_addr_op(inst.operands.last(), env, line)?;
+            if dest_rank != mbar_dest_rank {
+                return Err(LowerError::sync(
+                    line,
+                    "st.async.shared::cluster payload and mbarrier target CTA ranks disagree",
+                ));
+            }
+            let mb_id = self.alloc_mbarrier_id(mb_region, &mb_off, line)?;
+            let (swizzle, swizzle_row) = match inferred_swizzle.as_ref() {
+                Some(s) => (s.kind, s.row_expr.as_ref().map(LinearExpr::duplicate)),
+                None => (SwizzleKind::Linear, None),
+            };
+            let dest_rank_core = dest_rank.as_ref().map(LinearExpr::duplicate);
+            self.sites.shared_sites.insert(
+                site_id,
+                SharedSiteMeta {
+                    region_id,
+                    byte_offset: byte_offset.duplicate(),
+                    width_bytes,
+                    swizzle: inferred_swizzle.as_ref().map(|s| (s.kind, 0, s.row_bytes)),
+                    dest_rank,
+                    mbar_dest_rank,
+                    is_store: true,
+                    is_cluster_async: true,
+                },
+            );
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::ClusterStoreAsync {
+                    region_id,
+                    mb_id,
+                    byte_offset,
+                    width_bytes,
+                    swizzle,
+                    swizzle_row,
+                    dest_rank: dest_rank_core,
+                },
+            });
+            return Ok(());
+        }
+
+        if is_global {
+            if inst.modifiers.iter().any(|m| m.contains("L2::cache_hint"))
+                && self.launch.cuda_minor_version < 4
+            {
+                return Err(LowerError::contract(
+                    line,
+                    "st.global L2::cache_hint is unsafe before CUDA 13.4",
+                ));
+            }
+            let addr_sym = inst.operands.first().map(|o| self.eval_operand(o, env));
+            let (buf_id, row, col, width_elems, addr_width, slot_expr) =
+                self.decompose_global_ptr(addr_sym, width_bytes);
+            let buf_name = self
+                .buffers_by_id
+                .get(&buf_id)
+                .map(|m| m.name.clone())
+                .unwrap_or_default();
+            self.sites.global_sites.insert(
+                site_id,
+                GlobalSiteMeta {
+                    buf_id,
+                    buf_name,
+                    row: row.duplicate(),
+                    col: col.duplicate(),
+                    width_elems,
+                    width_bytes,
+                    guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
+                    is_store: true,
+                },
+            );
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::GlobalStore {
+                    buf_id,
+                    row,
+                    col,
+                    width_elems,
+                    addr_width,
+                    slot_expr,
+                },
+            });
+            return Ok(());
+        }
+
+        let (region_id, byte_offset, inferred_swizzle, target_rank) =
+            self.resolve_shared_addr_op(inst.operands.first(), env, line)?;
+        let (swizzle, swizzle_row) = match inferred_swizzle.as_ref() {
+            Some(s) => (s.kind, s.row_expr.as_ref().map(LinearExpr::duplicate)),
+            None => (SwizzleKind::Linear, None),
+        };
+        self.sites.shared_sites.insert(
+            site_id,
+            SharedSiteMeta {
+                region_id,
+                byte_offset: byte_offset.duplicate(),
+                width_bytes,
+                swizzle: inferred_swizzle.as_ref().map(|s| (s.kind, 0, s.row_bytes)),
+                dest_rank: target_rank,
+                mbar_dest_rank: None,
+                is_store: true,
+                is_cluster_async: false,
+            },
+        );
+        out.push(CoreStmt::Inst {
+            site_id,
+            inst: CoreInst::SharedStore {
+                region_id,
+                byte_offset,
+                width_bytes,
+                swizzle,
+                swizzle_row,
+            },
+        });
+        Ok(())
+    }
+
+    pub(super) fn lower_atomic(
+        &mut self,
+        inst: &PtxInst,
+        env: &mut SymEnv,
+        out: &mut Vec<CoreStmt>,
+    ) -> Result<(), LowerError> {
+        let site_id = inst.site_id;
+        let line = inst.line;
+        let is_reduction = inst.opcode == "red";
+
+        if inst.has_modifier("cas") || inst.has_modifier("exch") {
+            return Err(LowerError::contract(
+                line,
+                format!(
+                    "non-commutative atomic `{}` (`cas`/`exch`) is forbidden in canonical PTX",
+                    inst.full_mnemonic()
+                ),
+            ));
+        }
+
+        let atomic_op = parse_commutative_atomic_op(inst).ok_or_else(|| {
+            LowerError::contract(
+                line,
+                format!(
+                    "unsupported or missing atomic operation in `{}`",
+                    inst.full_mnemonic()
+                ),
+            )
+        })?;
+
+        let (dtype_str, width_bytes, dtype_ok) =
+            parse_atomic_dtype(inst, atomic_op).ok_or_else(|| {
+                LowerError::contract(
+                    line,
+                    format!("unsupported atomic dtype in `{}`", inst.full_mnemonic()),
+                )
+            })?;
+
+        if !dtype_ok {
+            return Err(LowerError::contract(
+                line,
+                format!(
+                    "atomic operation `{atomic_op:?}` is invalid for dtype `.{dtype_str}` in `{}`",
+                    inst.full_mnemonic()
+                ),
+            ));
+        }
+
+        if inst.has_modifier("local") || inst.has_modifier("const") || inst.has_modifier("param") {
+            return Err(LowerError::contract(
+                line,
+                format!(
+                    "unsupported atomic address space in `{}`",
+                    inst.full_mnemonic()
+                ),
+            ));
+        }
+
+        let (mem_idx, expected_ops) = if is_reduction {
+            (0usize, 2usize)
+        } else {
+            (1, 3)
+        };
+        if inst.operands.len() != expected_ops {
+            return Err(LowerError::contract(
+                line,
+                format!(
+                    "`{}` expects {expected_ops} operands, got {}",
+                    inst.full_mnemonic(),
+                    inst.operands.len()
+                ),
+            ));
+        }
+        let Some(mem_op) = inst.operands.get(mem_idx) else {
+            return Err(LowerError::memory(line, "atomic missing memory operand"));
+        };
+        if !matches!(mem_op, Operand::Mem { .. }) {
+            return Err(LowerError::memory(
+                line,
+                format!("atomic address `{mem_op}` must be a memory operand"),
+            ));
+        }
+
+        let mut is_global = inst.has_modifier("global");
+        let is_shared = inst
+            .modifiers
+            .iter()
+            .any(|m| m == "shared" || m.starts_with("shared::"));
+
+        if !is_global && !is_shared {
+            match self.eval_operand(mem_op, env) {
+                SymVal::GlobalPtr { .. } => is_global = true,
+                SymVal::SharedPtr { .. } => {}
+                _ => {
+                    out.push(CoreStmt::Inst {
+                        site_id,
+                        inst: CoreInst::ForbiddenGenericPointer,
+                    });
+                    return Ok(());
+                }
+            }
+        }
+
+        let explicit_scope = inst.modifiers.iter().find_map(|m| match m.as_str() {
+            "sys" => Some(AtomicScope::Sys),
+            "gpu" => Some(AtomicScope::Gpu),
+            "cluster" => Some(AtomicScope::Cluster),
+            "cta" => Some(AtomicScope::Cta),
+            _ => None,
+        });
+        let scope = explicit_scope.unwrap_or(if is_global {
+            AtomicScope::Gpu
+        } else {
+            AtomicScope::Cta
+        });
+
+        if is_global {
+            let addr_sym = Some(self.eval_operand(mem_op, env));
+            let (buf_id, row, col, width_elems, addr_width, slot_expr) =
+                self.decompose_global_ptr(addr_sym, width_bytes);
+            let buf_name = self
+                .buffers_by_id
+                .get(&buf_id)
+                .map(|m| m.name.clone())
+                .unwrap_or_default();
+            self.sites.atomic_sites.insert(
+                site_id,
+                AtomicSiteMeta {
+                    is_global: true,
+                    op: atomic_op,
+                    scope,
+                    dtype: dtype_str.to_string(),
+                    is_reduction,
+                    buf_id: Some(buf_id),
+                    buf_name: Some(buf_name),
+                    row: Some(row.duplicate()),
+                    col: Some(col.duplicate()),
+                    region_id: None,
+                    byte_offset: None,
+                    width_bytes,
+                    guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
+                },
+            );
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::GlobalAtomic {
+                    buf_id,
+                    op: atomic_op,
+                    scope,
+                    row,
+                    col,
+                    width_elems,
+                    addr_width,
+                    slot_expr,
+                },
+            });
+        } else {
+            let (region_id, byte_offset, _, target_rank) =
+                self.resolve_shared_addr_op(Some(mem_op), env, line)?;
+            if inst.modifiers.iter().any(|m| m == "shared::cluster") || target_rank.is_some() {
+                return Err(LowerError::memory(
+                    line,
+                    "cluster-scoped shared atomics are unsupported in canonical PTX",
+                ));
+            }
+            self.sites.atomic_sites.insert(
+                site_id,
+                AtomicSiteMeta {
+                    is_global: false,
+                    op: atomic_op,
+                    scope,
+                    dtype: dtype_str.to_string(),
+                    is_reduction,
+                    buf_id: None,
+                    buf_name: None,
+                    row: None,
+                    col: None,
+                    region_id: Some(region_id),
+                    byte_offset: Some(byte_offset.duplicate()),
+                    width_bytes,
+                    guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
+                },
+            );
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::SharedAtomic {
+                    region_id,
+                    op: atomic_op,
+                    byte_offset,
+                    width_bytes,
+                },
+            });
+        }
+
+        if !is_reduction && let Some(dst) = inst.operands.first() {
+            env.invalidate_dst(dst, VarScope::ThreadLocal);
+        }
+        Ok(())
+    }
+
+    pub(super) fn lower_ldmatrix(
+        &mut self,
+        inst: &PtxInst,
+        env: &mut SymEnv,
+        out: &mut Vec<CoreStmt>,
+    ) -> Result<(), LowerError> {
+        let site_id = inst.site_id;
+        let line = inst.line;
+        if !inst.has_modifier("sync") || !inst.has_modifier("aligned") {
+            return Err(LowerError::sync(
+                line,
+                format!("non-canonical ldmatrix `{}`", inst.full_mnemonic()),
+            ));
+        }
+        let (region_id, byte_offset, inferred_swizzle, target_rank) =
+            self.resolve_shared_addr_op(inst.operands.get(1), env, line)?;
+
+        // Derive swizzle strictly from PTX address arithmetic (NEVER default to Xor128B or trust hints).
+        let (swizzle, row_bytes, swizzle_row) = if let Some(sw) = inferred_swizzle {
+            (sw.kind, sw.row_bytes, sw.row_expr)
+        } else if let Some(rb) = infer_linear_smem_row_bytes(&byte_offset) {
+            (SwizzleKind::Linear, rb, None)
+        } else {
+            return Err(LowerError::memory(
+                line,
+                "ldmatrix shared address has unproven row stride or unverified swizzle formula",
+            ));
+        };
+        let (tile_rows, addr_lanes) = if inst.has_modifier("x4") {
+            (16, 32)
+        } else if inst.has_modifier("x2") {
+            (16, 16)
+        } else {
+            (8, 8)
+        };
+        self.sites.shared_sites.insert(
+            site_id,
+            SharedSiteMeta {
+                region_id,
+                byte_offset: byte_offset.duplicate(),
+                width_bytes: 16,
+                swizzle: Some((swizzle, tile_rows, row_bytes)),
+                dest_rank: target_rank,
+                mbar_dest_rank: None,
+                is_store: false,
+                is_cluster_async: false,
+            },
+        );
+
+        out.push(CoreStmt::Inst {
+            site_id,
+            inst: CoreInst::LdMatrix {
+                region_id,
+                byte_offset,
+                width_bytes: 16,
+                membermask: 0xFFFF_FFFF,
+                active_lanes_mask: env.active_lanes_mask,
+                swizzle,
+                swizzle_row,
+                tile_rows,
+                row_bytes,
+                addr_lanes,
+            },
+        });
+        if let Some(dst) = inst.operands.first() {
+            env.invalidate_dst(dst, VarScope::ThreadLocal);
+        }
+        Ok(())
+    }
+
+    pub(super) fn lower_mma(
+        &mut self,
+        inst: &PtxInst,
+        env: &mut SymEnv,
+        out: &mut Vec<CoreStmt>,
+    ) -> Result<(), LowerError> {
+        let site_id = inst.site_id;
+        let line = inst.line;
+        let desc =
+            MmaDescriptor::parse(inst).map_err(|message| LowerError::contract(line, message))?;
+
+        // Enforce `OpSpec.numerics.min_acc_dtype` policy against the positional D accumulator type.
+        if self.spec.numerics.min_acc_dtype == SpecDType::F32 && desc.d_dtype != DType::F32 {
+            return Err(LowerError::numerics(
+                line,
+                format!(
+                    "MMA accumulator dtype `{:?}` is narrower than OpSpec.numerics.min_acc_dtype (f32)",
+                    desc.d_dtype
+                ),
+            ));
+        }
+
+        let lane_expr = expr_var(self.laneid_var, VarScope::ThreadLocal);
+        let (sfa_row_expr, sfb_col_expr) = self.extract_mma_scale_exprs(inst, desc.kind, env);
+
+        out.push(CoreStmt::Inst {
+            site_id,
+            inst: CoreInst::MmaSync {
+                kind: desc.kind,
+                membermask: 0xFFFF_FFFF,
+                active_lanes_mask: env.active_lanes_mask,
+                acc_dtype: desc.d_dtype,
+                lane_expr,
+                sfa_row_expr,
+                sfb_col_expr,
+            },
+        });
+        if let Some(dst) = inst.operands.first() {
+            env.invalidate_dst(dst, VarScope::ThreadLocal);
+        }
+        Ok(())
+    }
+
+    fn extract_mma_scale_exprs(
+        &mut self,
+        inst: &PtxInst,
+        kind: MmaKind,
+        env: &SymEnv,
+    ) -> (LinearExpr, LinearExpr) {
+        if !matches!(kind, MmaKind::M16N8K32MxFp8 | MmaKind::M16N8K64NvFp4) {
+            return (expr_const(0), expr_const(0));
+        }
+        // Extract load-coordinate provenance from scale registers `sfa` (op 4) and `sfb` (op 6).
+        // If provenance is missing, emit an UNCONSTRAINED fresh variable (no fake `[0,15]` bounds!)
+        // so dual-SMT fails closed rather than silently passing.
+        let sfa_row = match inst.operands.get(4).map(|o| self.eval_operand(o, env)) {
+            Some(SymVal::LoadedVal { coord: Some(c), .. }) => c,
+            Some(SymVal::Linear { expr, .. }) => expr,
+            _ => {
+                let id =
+                    self.var_table
+                        .fresh("unk_sfa_row", VarUniformity::Thread, None, None, None);
+                expr_var(id, VarScope::ThreadLocal)
+            }
+        };
+        let sfb_col = match inst.operands.get(6).map(|o| self.eval_operand(o, env)) {
+            Some(SymVal::LoadedVal { coord: Some(c), .. }) => c,
+            Some(SymVal::Linear { expr, .. }) => expr,
+            _ => {
+                let id =
+                    self.var_table
+                        .fresh("unk_sfb_col", VarUniformity::Thread, None, None, None);
+                expr_var(id, VarScope::ThreadLocal)
+            }
+        };
+        (sfa_row, sfb_col)
+    }
+
+    pub(super) fn lower_mapa(
+        &mut self,
+        inst: &PtxInst,
+        env: &mut SymEnv,
+        out: &mut Vec<CoreStmt>,
+    ) -> Result<(), LowerError> {
+        let site_id = inst.site_id;
+        let line = inst.line;
+        let Some(Operand::Reg(dst)) = inst.operands.first() else {
+            return Err(LowerError::memory(
+                line,
+                "mapa requires a destination register operand",
+            ));
+        };
+        let Some(src_op) = inst.operands.get(1) else {
+            return Err(LowerError::memory(
+                line,
+                "mapa missing source shared-memory pointer operand",
+            ));
+        };
+        let Some(rank_op) = inst.operands.get(2) else {
+            return Err(LowerError::memory(
+                line,
+                "mapa missing target cluster CTA rank operand",
+            ));
+        };
+        let SymVal::SharedPtr {
+            region_id,
+            byte_offset,
+            swizzle,
+            ..
+        } = self.eval_operand(src_op, env)
+        else {
+            return Err(LowerError::memory(
+                line,
+                format!("mapa source `{src_op}` does not derive from a declared .shared symbol"),
+            ));
+        };
+        let Some((rank_expr, _)) = self.sym_as_linear(&self.eval_operand(rank_op, env)) else {
+            return Err(LowerError::memory(
+                line,
+                format!("mapa target CTA rank `{rank_op}` is non-affine or opaque"),
+            ));
+        };
+        out.push(CoreStmt::Inst {
+            site_id,
+            inst: CoreInst::ClusterRankCheck {
+                target_rank: rank_expr.duplicate(),
+            },
+        });
+        env.regs.insert(
+            dst.clone(),
+            SymVal::SharedPtr {
+                region_id,
+                byte_offset,
+                swizzle,
+                target_rank: Some(rank_expr),
+            },
+        );
+        Ok(())
+    }
+
+    fn decompose_global_ptr(
+        &mut self,
+        sym: Option<SymVal>,
+        width_bytes: u32,
+    ) -> (
+        u32,
+        LinearExpr,
+        LinearExpr,
+        u32,
+        AddrWidth,
+        Option<LinearExpr>,
+    ) {
+        match sym {
+            Some(SymVal::GlobalPtr {
+                buf_id,
+                byte_offset,
+                row_col,
+                addr_width,
+                slot_expr,
+            }) => {
+                let Some(meta) = self.buffers_by_id.get(&buf_id) else {
+                    return (
+                        buf_id,
+                        expr_const(0),
+                        expr_const(0),
+                        width_bytes.max(1),
+                        addr_width,
+                        slot_expr,
+                    );
+                };
+                let elem_b = meta.elem_bytes.max(1);
+                let width_elems = (width_bytes / elem_b).max(1);
+                let dim_c_opt = meta.dim_cols_const;
+                let outer_stride = meta.outer_stride_elems;
+                let is_nd_gt2 = meta.is_nd_gt2;
+                let null_prot = meta.null_slot_protected;
+
+                // Extract true outermost slot coordinate for 3D+ `null_slot_protected` buffers
+                // (never conflating `hist * slot + k` with `slot`!).
+                let extract_slot =
+                    |elem_off: Option<&LinearExpr>, r_2d: &LinearExpr| -> Option<LinearExpr> {
+                        if !null_prot {
+                            return None;
+                        }
+                        if let Some(se) = slot_expr.as_ref() {
+                            return Some(se.duplicate());
+                        }
+                        if is_nd_gt2 {
+                            let stride = outer_stride?;
+                            let eo = elem_off?;
+                            let (outer_q, _) = split_by_constant_stride(eo, stride);
+                            if outer_q.terms.is_empty() && outer_q.constant == 0 {
+                                None
+                            } else {
+                                Some(outer_q)
+                            }
+                        } else {
+                            Some(r_2d.duplicate())
+                        }
+                    };
+
+                let elem_off_opt = byte_offset
+                    .as_ref()
+                    .and_then(|bo| expr_div_exact(bo, i64::from(elem_b)));
+
+                if let Some((r, c)) = row_col {
+                    if let Some(dim_c) = dim_c_opt
+                        && dim_c > 0
+                        && expr_as_const(&r) == Some(0)
+                    {
+                        let (folded_r, folded_c) = split_by_constant_stride(&c, dim_c);
+                        let slot = extract_slot(elem_off_opt.as_ref().or(Some(&c)), &folded_r);
+                        return (buf_id, folded_r, folded_c, width_elems, addr_width, slot);
+                    }
+                    let slot = extract_slot(elem_off_opt.as_ref(), &r);
+                    return (buf_id, r, c, width_elems, addr_width, slot);
+                }
+
+                if let Some(elem_off) = elem_off_opt {
+                    if let Some(dim_c) = dim_c_opt
+                        && dim_c > 0
+                    {
+                        let (r, c) = split_by_constant_stride(&elem_off, dim_c);
+                        let slot = extract_slot(Some(&elem_off), &r);
+                        return (buf_id, r, c, width_elems, addr_width, slot);
+                    }
+                    let r = expr_const(0);
+                    let slot = extract_slot(Some(&elem_off), &r);
+                    return (buf_id, r, elem_off, width_elems, addr_width, slot);
+                }
+
+                // Unresolved offset: fail closed via unconstrained fresh col variable (and `None` slot).
+                let unk = self
+                    .var_table
+                    .fresh("unk_col", VarUniformity::Thread, None, None, None);
+                (
+                    buf_id,
+                    expr_const(0),
+                    expr_var(unk, VarScope::ThreadLocal),
+                    width_elems,
+                    addr_width,
+                    None,
+                )
+            }
+            _ => (
+                u32::MAX,
+                expr_const(0),
+                expr_const(0),
+                width_bytes.max(1),
+                AddrWidth::U64Offset,
+                None,
+            ),
+        }
+    }
+
+    pub(super) fn resolve_shared_addr_op(
+        &self,
+        op: Option<&Operand>,
+        env: &SymEnv,
+        line: u32,
+    ) -> Result<(u32, LinearExpr, Option<InferredSwizzle>, Option<LinearExpr>), LowerError> {
+        let Some(op) = op else {
+            return Err(LowerError::memory(
+                line,
+                "missing shared-memory address operand",
+            ));
+        };
+        match self.eval_operand(op, env) {
+            SymVal::SharedPtr {
+                region_id,
+                byte_offset,
+                swizzle,
+                target_rank,
+            } => Ok((region_id, byte_offset, swizzle, target_rank)),
+            _ => Err(LowerError::memory(
+                line,
+                format!(
+                    "shared-memory operand `{op}` does not derive from a declared `.shared` symbol"
+                ),
+            )),
+        }
+    }
+}

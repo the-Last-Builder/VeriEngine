@@ -1,0 +1,2540 @@
+//! Affine symbolic evaluation, predicate algebra, and instruction dataflow transfer.
+
+use super::LowerCtx;
+use super::control::parse_iv_repr;
+use crate::ptx::ast::{Operand, PredGuard, PtxInst};
+use crate::ptx::sym::{
+    PredVal, SymEnv, SymVal, combine_scopes, combine_width, expr_add, expr_as_const, expr_const,
+    expr_div_exact, expr_normalize, expr_scale, expr_scope, expr_sub, expr_var, sym_scope,
+    sym_scope_opt, verify_magic_div_s32, verify_magic_div_u32, verify_xor_swizzle,
+};
+use std::collections::BTreeSet;
+use verikernel_core::ir::{
+    AddrWidth, CmpOp, LinearCmp, LinearExpr, LinearTerm, SwizzleKind, VarScope,
+};
+
+impl<'a> LowerCtx<'a> {
+    pub(super) fn eval_operand(&self, op: &Operand, env: &SymEnv) -> SymVal {
+        match op {
+            Operand::ImmInt(v) => SymVal::Linear {
+                expr: expr_const(*v),
+                width: AddrWidth::U64Offset,
+            },
+            Operand::ImmF32Bits(_)
+            | Operand::ImmF64Bits(_)
+            | Operand::DualReg(_, _)
+            | Operand::Discard => SymVal::Opaque {
+                scope: VarScope::CtaUniform,
+            },
+            Operand::Tuple(items) => {
+                let mut scope = VarScope::CtaUniform;
+                for item in items {
+                    let sv = self.eval_operand(item, env);
+                    scope = combine_scopes(scope, sym_scope(&sv));
+                }
+                SymVal::Opaque { scope }
+            }
+            Operand::TensorCoord { base, coords } => {
+                let mut scope = if base.starts_with('%') {
+                    sym_scope(&self.eval_reg(base, env))
+                } else {
+                    VarScope::CtaUniform
+                };
+                for c in coords {
+                    let sv = self.eval_operand(c, env);
+                    scope = combine_scopes(scope, sym_scope(&sv));
+                }
+                SymVal::Opaque { scope }
+            }
+            Operand::Ident(name) => {
+                if let Some(sm) = self.smem_by_name.get(name) {
+                    SymVal::SharedPtr {
+                        region_id: sm.region_id,
+                        byte_offset: expr_const(0),
+                        swizzle: None,
+                        target_rank: None,
+                    }
+                } else if let Some(b) = self
+                    .buffers_by_param
+                    .get(name)
+                    .or_else(|| self.const_buffers_by_name.get(name))
+                {
+                    SymVal::GlobalPtr {
+                        buf_id: b.buf_id,
+                        byte_offset: Some(expr_const(0)),
+                        row_col: Some((expr_const(0), expr_const(0))),
+                        addr_width: AddrWidth::U64Offset,
+                        slot_expr: None,
+                    }
+                } else if let Some(tm) = self.tensor_maps_by_param.get(name) {
+                    SymVal::TensorMapDesc {
+                        map_id: tm.map_id,
+                        map_name: tm.map_name.clone(),
+                    }
+                } else if let Some(e) = self.scalars_by_param.get(name) {
+                    SymVal::Linear {
+                        expr: e.duplicate(),
+                        width: AddrWidth::U64Offset,
+                    }
+                } else {
+                    SymVal::Opaque {
+                        scope: VarScope::CtaUniform,
+                    }
+                }
+            }
+            Operand::Reg(r) => self.eval_reg(r, env),
+            Operand::Mem { base, offset } => {
+                let base_val = if base.starts_with('%') {
+                    self.eval_reg(base, env)
+                } else if let Some(sm) = self.smem_by_name.get(base) {
+                    SymVal::SharedPtr {
+                        region_id: sm.region_id,
+                        byte_offset: expr_const(0),
+                        swizzle: None,
+                        target_rank: None,
+                    }
+                } else if let Some(b) = self
+                    .buffers_by_param
+                    .get(base)
+                    .or_else(|| self.const_buffers_by_name.get(base))
+                {
+                    SymVal::GlobalPtr {
+                        buf_id: b.buf_id,
+                        byte_offset: Some(expr_const(0)),
+                        row_col: Some((expr_const(0), expr_const(0))),
+                        addr_width: AddrWidth::U64Offset,
+                        slot_expr: None,
+                    }
+                } else if *offset == 0
+                    && let Some(tm) = self.tensor_maps_by_param.get(base)
+                {
+                    SymVal::TensorMapDesc {
+                        map_id: tm.map_id,
+                        map_name: tm.map_name.clone(),
+                    }
+                } else {
+                    SymVal::Opaque {
+                        scope: VarScope::ThreadLocal,
+                    }
+                };
+                self.offset_sym(base_val, *offset)
+            }
+        }
+    }
+
+    pub(super) fn eval_reg(&self, r: &str, env: &SymEnv) -> SymVal {
+        let u64_lin = |id, scope| SymVal::Linear {
+            expr: expr_var(id, scope),
+            width: AddrWidth::U64Offset,
+        };
+        match r {
+            "%tid.x" => u64_lin(self.tid_x_var, VarScope::ThreadLocal),
+            "%tid.y" => u64_lin(self.tid_y_var, VarScope::ThreadLocal),
+            "%tid.z" => u64_lin(self.tid_z_var, VarScope::ThreadLocal),
+            "%ntid.x" => SymVal::Linear {
+                expr: expr_const(i64::from(self.launch.block[0])),
+                width: AddrWidth::U64Offset,
+            },
+            "%ntid.y" => SymVal::Linear {
+                expr: expr_const(i64::from(self.launch.block[1])),
+                width: AddrWidth::U64Offset,
+            },
+            "%ntid.z" => SymVal::Linear {
+                expr: expr_const(i64::from(self.launch.block[2])),
+                width: AddrWidth::U64Offset,
+            },
+            "%laneid" => u64_lin(self.laneid_var, VarScope::ThreadLocal),
+            "%warpid" => u64_lin(self.warpid_var, VarScope::ThreadLocal),
+            "%ctaid.x" => u64_lin(self.ctaid_vars[0], VarScope::CtaUniform),
+            "%ctaid.y" => u64_lin(self.ctaid_vars[1], VarScope::CtaUniform),
+            "%ctaid.z" => u64_lin(self.ctaid_vars[2], VarScope::CtaUniform),
+            "%cluster_ctarank" => u64_lin(self.cluster_rank_var, VarScope::CtaUniform),
+            "%cluster_nctarank" => SymVal::Linear {
+                expr: expr_const(i64::from(self.launch.cluster_ctas.max(1))),
+                width: AddrWidth::U64Offset,
+            },
+            _ => env.regs.get(r).cloned().unwrap_or(SymVal::Opaque {
+                scope: VarScope::ThreadLocal,
+            }),
+        }
+    }
+
+    pub(super) fn sym_as_linear(&self, v: &SymVal) -> Option<(LinearExpr, AddrWidth)> {
+        match v {
+            SymVal::Linear { expr, width } => Some((expr.duplicate(), *width)),
+            SymVal::LoadedVal {
+                scope,
+                sym_var: Some(vid),
+                ..
+            } => Some((expr_var(*vid, *scope), AddrWidth::U64Offset)),
+            SymVal::ParityToggle { var_id, flipped } => {
+                let base = expr_var(*var_id, VarScope::CtaUniform);
+                let expr = if *flipped {
+                    expr_sub(&expr_const(1), &base)
+                } else {
+                    base
+                };
+                Some((expr, AddrWidth::U64Offset))
+            }
+            SymVal::XorSwizzleTerm {
+                linear_val: Some(expr),
+                ..
+            } => Some((expr.duplicate(), AddrWidth::U32Offset)),
+            _ => None,
+        }
+    }
+
+    fn offset_sym(&self, base: SymVal, delta: i64) -> SymVal {
+        if delta == 0 {
+            return base;
+        }
+        match base {
+            SymVal::Linear { expr, width } => SymVal::Linear {
+                expr: expr_add(&expr, &expr_const(delta)),
+                width,
+            },
+            SymVal::SharedPtr {
+                region_id,
+                byte_offset,
+                swizzle,
+                target_rank,
+            } => SymVal::SharedPtr {
+                region_id,
+                byte_offset: expr_add(&byte_offset, &expr_const(delta)),
+                swizzle: if swizzle.is_some() && delta % 16 != 0 {
+                    None
+                } else {
+                    swizzle
+                },
+                target_rank,
+            },
+            SymVal::GlobalPtr {
+                buf_id,
+                byte_offset,
+                row_col,
+                addr_width,
+                slot_expr,
+            } => {
+                let elem_b = i64::from(
+                    self.buffers_by_id
+                        .get(&buf_id)
+                        .map(|m| m.elem_bytes)
+                        .unwrap_or(1),
+                );
+                let next_rc = row_col.and_then(|(r, c)| {
+                    if delta % elem_b == 0 {
+                        Some((r, expr_add(&c, &expr_const(delta / elem_b))))
+                    } else {
+                        None
+                    }
+                });
+                SymVal::GlobalPtr {
+                    buf_id,
+                    byte_offset: byte_offset.map(|bo| expr_add(&bo, &expr_const(delta))),
+                    row_col: next_rc,
+                    addr_width,
+                    slot_expr,
+                }
+            }
+            other => other,
+        }
+    }
+
+    pub(super) fn eval_pred(&self, guard: &PredGuard, env: &SymEnv) -> PredVal {
+        let base = env
+            .preds
+            .get(&guard.pred_reg)
+            .cloned()
+            .unwrap_or(PredVal::Opaque {
+                scope: VarScope::ThreadLocal,
+            });
+        if guard.negated { base.negated() } else { base }
+    }
+
+    pub(super) fn refine_lane_mask(&self, pred: &PredVal, cur_mask: u32) -> u32 {
+        if pred.is_cta_uniform() || self.is_warp_uniform(pred) {
+            return cur_mask;
+        }
+        if let Some(mask) = self.eval_lane_only_pred(pred) {
+            return cur_mask & mask;
+        }
+        0
+    }
+
+    fn is_warp_uniform(&self, pred: &PredVal) -> bool {
+        match pred {
+            PredVal::Const(_) => true,
+            PredVal::Cmp(c) => {
+                self.expr_is_warp_uniform(&c.lhs) && self.expr_is_warp_uniform(&c.rhs)
+            }
+            PredVal::And(a, b) | PredVal::Or(a, b) => {
+                self.is_warp_uniform(a) && self.is_warp_uniform(b)
+            }
+            PredVal::Opaque { .. } => false,
+        }
+    }
+
+    fn expr_is_warp_uniform(&self, e: &LinearExpr) -> bool {
+        e.terms
+            .iter()
+            .all(|t| t.scope == VarScope::CtaUniform || t.var_id == self.warpid_var)
+    }
+
+    fn eval_lane_only_pred(&self, pred: &PredVal) -> Option<u32> {
+        match pred {
+            PredVal::Const(true) => Some(0xFFFF_FFFF),
+            PredVal::Const(false) => Some(0),
+            PredVal::And(a, b) => Some(self.eval_lane_only_pred(a)? & self.eval_lane_only_pred(b)?),
+            PredVal::Or(a, b) => Some(self.eval_lane_only_pred(a)? | self.eval_lane_only_pred(b)?),
+            PredVal::Cmp(c) => {
+                let mut mask = 0u32;
+                for lane in 0..32i64 {
+                    let lv = self.eval_lane_only_expr(&c.lhs, lane)?;
+                    let rv = self.eval_lane_only_expr(&c.rhs, lane)?;
+                    let ok = match c.op {
+                        CmpOp::Eq => lv == rv,
+                        CmpOp::Ne => lv != rv,
+                        CmpOp::Lt => lv < rv,
+                        CmpOp::Le => lv <= rv,
+                        CmpOp::Gt => lv > rv,
+                        CmpOp::Ge => lv >= rv,
+                    };
+                    if ok {
+                        mask |= 1u32 << (lane as u32);
+                    }
+                }
+                Some(mask)
+            }
+            PredVal::Opaque { .. } => None,
+        }
+    }
+
+    fn eval_lane_only_expr(&self, e: &LinearExpr, lane: i64) -> Option<i64> {
+        let single_warp =
+            self.launch.block[1] == 1 && self.launch.block[2] == 1 && self.launch.block[0] <= 32;
+        let mut val = e.constant;
+        for t in &e.terms {
+            let term_v =
+                if t.var_id == self.laneid_var || (single_warp && t.var_id == self.tid_x_var) {
+                    lane
+                } else if t.var_id == self.lane_group_var {
+                    lane >> 2
+                } else if t.var_id == self.lane_bit4_var {
+                    (lane >> 4) & 1
+                } else if t.var_id == self.lane_bit3_var {
+                    (lane >> 3) & 1
+                } else if t.var_id == self.lane_bit2_var {
+                    (lane >> 2) & 1
+                } else if t.var_id == self.lane_bit1_var {
+                    (lane >> 1) & 1
+                } else if t.var_id == self.lane_bit0_var {
+                    lane & 1
+                } else {
+                    return None;
+                };
+            val = val.checked_add(t.coeff.checked_mul(term_v)?)?;
+        }
+        Some(val)
+    }
+
+    fn union_source_scopes(&self, operands: &[Operand], env: &SymEnv) -> VarScope {
+        if operands.is_empty() {
+            return VarScope::ThreadLocal;
+        }
+        let mut scope = VarScope::CtaUniform;
+        for operand in operands {
+            let sv = self.eval_operand(operand, env);
+            scope = combine_scopes(scope, sym_scope(&sv));
+        }
+        scope
+    }
+
+    fn certify_magic_div(
+        &mut self,
+        base: &LinearExpr,
+        magic: u64,
+        signed: bool,
+        shift: u32,
+    ) -> Option<LinearExpr> {
+        if magic == 0 || shift >= 32 || !self.var_table.expr_is_provably_nonneg(base) {
+            return None;
+        }
+        let max_dividend: u64 = if signed {
+            match self.var_table.expr_max_val(base) {
+                Some(mx) if mx >= 0 && mx <= i64::from(i32::MAX) => mx as u64,
+                Some(mx) if mx > i64::from(i32::MAX) => return None,
+                _ => i32::MAX as u64,
+            }
+        } else {
+            match self.var_table.expr_max_val(base) {
+                Some(mx) if mx >= 0 && mx <= i64::from(u32::MAX) => mx as u64,
+                Some(mx) if mx > i64::from(u32::MAX) => return None,
+                _ => u64::from(u32::MAX),
+            }
+        };
+        let p = 1u128 << (32 + shift);
+        let m = u128::from(magic);
+        let approx = p.div_ceil(m);
+        for cand in [approx.saturating_sub(1), approx, approx.saturating_add(1)] {
+            let Ok(d) = u64::try_from(cand) else {
+                continue;
+            };
+            if d < 2 {
+                continue;
+            }
+            let ok = if signed {
+                verify_magic_div_s32(magic, shift, d, max_dividend)
+            } else {
+                verify_magic_div_u32(magic, shift, d, max_dividend)
+            };
+            if ok {
+                let d_i64 = i64::try_from(d).ok()?;
+                let (q, _) = self.var_table.div_mod_const(base, d_i64)?;
+                return Some(q);
+            }
+        }
+        None
+    }
+
+    fn lane_bits_linear(&self, bits: &[u32]) -> LinearExpr {
+        let mut terms = Vec::with_capacity(bits.len());
+        for (i, &var_id) in bits.iter().enumerate() {
+            terms.push(LinearTerm {
+                coeff: 1i64 << i,
+                var_id,
+                scope: VarScope::ThreadLocal,
+            });
+        }
+        expr_normalize(&terms, 0)
+    }
+
+    /// Returns the bit variables `[b0, b1, ...]` of a lane-derived expression, if recognized.
+    fn lane_expr_bit_vars(&self, e: &LinearExpr) -> Option<Vec<u32>> {
+        let is_1d_block = self.launch.block[1] == 1 && self.launch.block[2] == 1;
+        if is_unit_var(e, self.laneid_var) || (is_1d_block && is_unit_var(e, self.tid_x_var)) {
+            return Some(vec![
+                self.lane_bit0_var,
+                self.lane_bit1_var,
+                self.lane_bit2_var,
+                self.lane_bit3_var,
+                self.lane_bit4_var,
+            ]);
+        }
+        if is_unit_var(e, self.lane_group_var) {
+            return Some(vec![
+                self.lane_bit2_var,
+                self.lane_bit3_var,
+                self.lane_bit4_var,
+            ]);
+        }
+        // `laneid >> 1 == 2 * lane_group + lane_bit1`
+        let shr1 = expr_normalize(
+            &[
+                LinearTerm {
+                    coeff: 2,
+                    var_id: self.lane_group_var,
+                    scope: VarScope::ThreadLocal,
+                },
+                LinearTerm {
+                    coeff: 1,
+                    var_id: self.lane_bit1_var,
+                    scope: VarScope::ThreadLocal,
+                },
+            ],
+            0,
+        );
+        if e == &shr1 {
+            return Some(vec![
+                self.lane_bit1_var,
+                self.lane_bit2_var,
+                self.lane_bit3_var,
+                self.lane_bit4_var,
+            ]);
+        }
+        // `laneid >> 3 == 2 * lane_bit4 + lane_bit3`
+        let shr3 = expr_normalize(
+            &[
+                LinearTerm {
+                    coeff: 2,
+                    var_id: self.lane_bit4_var,
+                    scope: VarScope::ThreadLocal,
+                },
+                LinearTerm {
+                    coeff: 1,
+                    var_id: self.lane_bit3_var,
+                    scope: VarScope::ThreadLocal,
+                },
+            ],
+            0,
+        );
+        if e == &shr3 {
+            return Some(vec![self.lane_bit3_var, self.lane_bit4_var]);
+        }
+        if is_unit_var(e, self.lane_bit4_var) {
+            return Some(vec![self.lane_bit4_var]);
+        }
+        None
+    }
+
+    fn match_lane_and_mask(&self, e: &LinearExpr, mask: i64) -> Option<LinearExpr> {
+        let k = match mask {
+            1 => 1usize,
+            3 => 2,
+            7 => 3,
+            15 => 4,
+            31 => 5,
+            _ => return None,
+        };
+        let bits = self.lane_expr_bit_vars(e)?;
+        if k == 5 && bits.len() == 5 {
+            return Some(expr_var(self.laneid_var, VarScope::ThreadLocal));
+        }
+        if k == 3 && bits.as_slice() == [self.lane_bit2_var, self.lane_bit3_var, self.lane_bit4_var]
+        {
+            return Some(expr_var(self.lane_group_var, VarScope::ThreadLocal));
+        }
+        let take = k.min(bits.len());
+        Some(self.lane_bits_linear(&bits[..take]))
+    }
+
+    /// Recognizes `((lane_expr & mask) << 4)` already lowered to a linear combination of `lane_bit*`
+    /// or `lane_group` so `xor.b32 SharedPtr, shifted_lane_bits` infers canonical XOR swizzles.
+    fn match_lane_xor_swizzle(&self, e: &LinearExpr) -> Option<(LinearExpr, i64)> {
+        let base = expr_div_exact(e, 16)?;
+        let lane_e = expr_var(self.laneid_var, VarScope::ThreadLocal);
+        let grp_e = expr_var(self.lane_group_var, VarScope::ThreadLocal);
+        let shr1_e = expr_normalize(
+            &[
+                LinearTerm {
+                    coeff: 2,
+                    var_id: self.lane_group_var,
+                    scope: VarScope::ThreadLocal,
+                },
+                LinearTerm {
+                    coeff: 1,
+                    var_id: self.lane_bit1_var,
+                    scope: VarScope::ThreadLocal,
+                },
+            ],
+            0,
+        );
+        let patterns: [(LinearExpr, &[u32], i64); 9] = [
+            (lane_e.duplicate(), &[self.lane_bit0_var], 1),
+            (
+                lane_e.duplicate(),
+                &[self.lane_bit0_var, self.lane_bit1_var],
+                3,
+            ),
+            (
+                lane_e,
+                &[self.lane_bit0_var, self.lane_bit1_var, self.lane_bit2_var],
+                7,
+            ),
+            (shr1_e.duplicate(), &[self.lane_bit1_var], 1),
+            (
+                shr1_e.duplicate(),
+                &[self.lane_bit1_var, self.lane_bit2_var],
+                3,
+            ),
+            (
+                shr1_e,
+                &[self.lane_bit1_var, self.lane_bit2_var, self.lane_bit3_var],
+                7,
+            ),
+            (grp_e.duplicate(), &[self.lane_bit2_var], 1),
+            (
+                grp_e.duplicate(),
+                &[self.lane_bit2_var, self.lane_bit3_var],
+                3,
+            ),
+            (
+                grp_e.duplicate(),
+                &[self.lane_bit2_var, self.lane_bit3_var, self.lane_bit4_var],
+                7,
+            ),
+        ];
+        if base == grp_e {
+            return Some((grp_e, 7));
+        }
+        for (row, bits, mask) in patterns {
+            if base == self.lane_bits_linear(bits) {
+                return Some((row, mask));
+            }
+        }
+        None
+    }
+
+    fn are_linear_bit_disjoint(&self, hi_part: &LinearExpr, lo_part: &LinearExpr) -> bool {
+        let Some((lo, hi)) = self.var_table.expr_bounds(lo_part) else {
+            return false;
+        };
+        if lo < 0 || hi < 0 {
+            return false;
+        }
+        if hi == 0 {
+            return true;
+        }
+        let bits = 64 - (hi as u64).leading_zeros();
+        if bits >= 62 {
+            return false;
+        }
+        let modulus = 1i64 << bits;
+        self.var_table.expr_is_provably_nonneg(hi_part)
+            && self.var_table.expr_is_multiple_of(hi_part, modulus)
+    }
+
+    fn is_shared_or_bit_disjoint(
+        &self,
+        region_id: u32,
+        byte_offset: &LinearExpr,
+        lo_part: &LinearExpr,
+    ) -> bool {
+        let Some((lo, hi)) = self.var_table.expr_bounds(lo_part) else {
+            return false;
+        };
+        if lo < 0 || hi < 0 {
+            return false;
+        }
+        if hi == 0 {
+            return true;
+        }
+        let bits = 64 - (hi as u64).leading_zeros();
+        if bits >= 31 {
+            return false;
+        }
+        let modulus = 1i64 << bits;
+        let region_align = i64::from(self.smem_align_by_id.get(&region_id).copied().unwrap_or(1));
+        region_align >= modulus
+            && self.var_table.expr_is_provably_nonneg(byte_offset)
+            && self.var_table.expr_is_multiple_of(byte_offset, modulus)
+    }
+
+    fn bounds_fit_target_int(&self, e: &LinearExpr, dst_mod: &str) -> bool {
+        let Some((lo, hi)) = self.var_table.expr_bounds(e) else {
+            return false;
+        };
+        match dst_mod {
+            "u8" => lo >= 0 && hi <= i64::from(u8::MAX),
+            "s8" => lo >= i64::from(i8::MIN) && hi <= i64::from(i8::MAX),
+            "u16" => lo >= 0 && hi <= i64::from(u16::MAX),
+            "s16" => lo >= i64::from(i16::MIN) && hi <= i64::from(i16::MAX),
+            "u32" => lo >= 0 && hi <= i64::from(u32::MAX),
+            "s32" => lo >= i64::from(i32::MIN) && hi <= i64::from(i32::MAX),
+            _ => false,
+        }
+    }
+
+    pub(super) fn update_dataflow(&mut self, inst: &PtxInst, env: &mut SymEnv) {
+        let op = inst.opcode.as_str();
+        let Some(dst_op) = inst.operands.first() else {
+            return;
+        };
+        let Operand::Reg(dst) = dst_op else {
+            let scope = if inst.operands.len() > 1 {
+                self.union_source_scopes(&inst.operands[1..], env)
+            } else {
+                VarScope::ThreadLocal
+            };
+            env.invalidate_dst(dst_op, scope);
+            return;
+        };
+        let dst = dst.clone();
+
+        match op {
+            "mov" => {
+                if inst.has_modifier("pred") {
+                    let pv = self.eval_pred_op(inst.operands.get(1), env);
+                    env.preds.insert(dst, pv);
+                    return;
+                }
+                let Some(src_op) = inst.operands.get(1) else {
+                    env.regs.insert(
+                        dst,
+                        SymVal::Opaque {
+                            scope: VarScope::ThreadLocal,
+                        },
+                    );
+                    return;
+                };
+                let v = self.eval_operand(src_op, env);
+                env.regs.insert(dst, v);
+            }
+            "cvta" => {
+                let Some(src_op) = inst.operands.get(1) else {
+                    env.regs.insert(
+                        dst,
+                        SymVal::Opaque {
+                            scope: VarScope::ThreadLocal,
+                        },
+                    );
+                    return;
+                };
+                let v = self.eval_operand(src_op, env);
+                let is_shared = inst
+                    .modifiers
+                    .iter()
+                    .any(|m| m == "shared" || m.starts_with("shared::"));
+                let is_global = inst.modifiers.iter().any(|m| {
+                    m == "global"
+                        || m.starts_with("global::")
+                        || m == "const"
+                        || m.starts_with("const::")
+                });
+                let is_param = inst
+                    .modifiers
+                    .iter()
+                    .any(|m| m == "param" || m.starts_with("param::"));
+                if (is_shared && matches!(v, SymVal::SharedPtr { .. }))
+                    || (is_global && matches!(v, SymVal::GlobalPtr { .. }))
+                    || (is_param
+                        && matches!(v, SymVal::TensorMapDesc { .. } | SymVal::GlobalPtr { .. }))
+                {
+                    env.regs.insert(dst, v);
+                } else {
+                    env.regs.insert(
+                        dst,
+                        SymVal::Opaque {
+                            scope: sym_scope(&v),
+                        },
+                    );
+                }
+            }
+            "cvt" => {
+                if inst.operands.len() >= 3 {
+                    let scope = self.union_source_scopes(&inst.operands[1..], env);
+                    env.regs.insert(dst, SymVal::Opaque { scope });
+                    return;
+                }
+                let Some(src_op) = inst.operands.get(1) else {
+                    env.regs.insert(
+                        dst,
+                        SymVal::Opaque {
+                            scope: VarScope::ThreadLocal,
+                        },
+                    );
+                    return;
+                };
+                let v = self.eval_operand(src_op, env);
+                // Preserve `SharedPtr` provenance across 32<->64-bit integer conversions (`cvt.u32.u64`, `cvt.u64.u32`).
+                if matches!(v, SymVal::SharedPtr { .. })
+                    && inst.modifiers.windows(2).any(|w| {
+                        matches!(
+                            (w[0].as_str(), w[1].as_str()),
+                            ("u32", "u64")
+                                | ("u64", "u32")
+                                | ("b32", "b64")
+                                | ("b64", "b32")
+                                | ("s32", "s64")
+                                | ("s64", "s32")
+                                | ("u32", "s64")
+                                | ("s32", "u64")
+                                | ("u64", "s32")
+                                | ("s64", "u32")
+                        )
+                    })
+                {
+                    env.regs.insert(dst, v);
+                    return;
+                }
+                let is_widening_u64 = inst
+                    .modifiers
+                    .windows(2)
+                    .any(|w| w[0] == "u64" && matches!(w[1].as_str(), "u32" | "u16" | "u8"));
+                let is_widening_s64 = inst
+                    .modifiers
+                    .windows(2)
+                    .any(|w| w[0] == "s64" && matches!(w[1].as_str(), "s32" | "s16" | "s8"));
+                let narrowing_dst = inst
+                    .modifiers
+                    .first()
+                    .map(String::as_str)
+                    .filter(|m| matches!(*m, "u32" | "s32" | "u16" | "s16" | "u8" | "s8"));
+                if is_widening_u64 {
+                    // Unsigned 32->64 widening preserves `Linear` ONLY if provably non-negative
+                    // (prevents 32-bit unsigned underflow aliasing) AND preserves `U32Offset` taint!
+                    if let Some((e, w)) = self.sym_as_linear(&v)
+                        && self.var_table.expr_is_provably_nonneg(&e)
+                    {
+                        env.regs.insert(dst, SymVal::Linear { expr: e, width: w });
+                    } else {
+                        env.regs.insert(
+                            dst,
+                            SymVal::Opaque {
+                                scope: sym_scope(&v),
+                            },
+                        );
+                    }
+                    return;
+                }
+                if is_widening_s64 {
+                    if let Some((e, w)) = self.sym_as_linear(&v) {
+                        env.regs.insert(dst, SymVal::Linear { expr: e, width: w });
+                    } else {
+                        env.regs.insert(
+                            dst,
+                            SymVal::Opaque {
+                                scope: sym_scope(&v),
+                            },
+                        );
+                    }
+                    return;
+                }
+                if let Some(dst_ty) = narrowing_dst {
+                    // Narrowing to <=32-bit taints `U32Offset` and requires statically bounded fit.
+                    if let Some((e, _)) = self.sym_as_linear(&v)
+                        && self.bounds_fit_target_int(&e, dst_ty)
+                    {
+                        env.regs.insert(
+                            dst,
+                            SymVal::Linear {
+                                expr: e,
+                                width: AddrWidth::U32Offset,
+                            },
+                        );
+                    } else {
+                        env.regs.insert(
+                            dst,
+                            SymVal::Opaque {
+                                scope: sym_scope(&v),
+                            },
+                        );
+                    }
+                    return;
+                }
+                env.regs.insert(
+                    dst,
+                    SymVal::Opaque {
+                        scope: sym_scope(&v),
+                    },
+                );
+            }
+            "add" => {
+                if !is_integer_ptx_inst(inst) {
+                    let scope = self.union_source_scopes(&inst.operands[1..], env);
+                    env.regs.insert(dst, SymVal::Opaque { scope });
+                    return;
+                }
+                let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+                let b = inst.operands.get(2).map(|o| self.eval_operand(o, env));
+                // Handle Granlund-Montgomery signed negative-multiplier adjustment (`add.s32 hi, x`)
+                // and shift=0 sign-bit correction (`add.s32 hi, 0`).
+                match (&a, &b) {
+                    (
+                        Some(SymVal::MulHiMagic {
+                            base,
+                            magic,
+                            signed: true,
+                        }),
+                        Some(other),
+                    )
+                    | (
+                        Some(other),
+                        Some(SymVal::MulHiMagic {
+                            base,
+                            magic,
+                            signed: true,
+                        }),
+                    ) if *magic > i32::MAX as u64
+                        && *magic <= u32::MAX as u64
+                        && self.sym_as_linear(other).is_some_and(|(eb, _)| eb == *base) =>
+                    {
+                        env.regs.insert(
+                            dst,
+                            SymVal::MulHiMagic {
+                                base: base.duplicate(),
+                                magic: *magic,
+                                signed: false,
+                            },
+                        );
+                        return;
+                    }
+                    (
+                        Some(SymVal::MulHiMagic {
+                            base,
+                            magic,
+                            signed,
+                        }),
+                        Some(other),
+                    )
+                    | (
+                        Some(other),
+                        Some(SymVal::MulHiMagic {
+                            base,
+                            magic,
+                            signed,
+                        }),
+                    ) if self
+                        .sym_as_linear(other)
+                        .is_some_and(|(eb, _)| expr_as_const(&eb) == Some(0)) =>
+                    {
+                        if let Some(q) = self.certify_magic_div(base, *magic, *signed, 0) {
+                            env.regs.insert(
+                                dst,
+                                SymVal::Linear {
+                                    expr: q,
+                                    width: AddrWidth::U32Offset,
+                                },
+                            );
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+                let is_u64 = inst.has_modifier("u64") || inst.has_modifier("s64");
+                let res = self.combine_add(a, b, is_u64);
+                env.regs.insert(dst, res);
+            }
+            "sub" => {
+                if !is_integer_ptx_inst(inst) {
+                    let scope = self.union_source_scopes(&inst.operands[1..], env);
+                    env.regs.insert(dst, SymVal::Opaque { scope });
+                    return;
+                }
+                let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+                let b = inst.operands.get(2).map(|o| self.eval_operand(o, env));
+                let is_u64 = inst.has_modifier("u64") || inst.has_modifier("s64");
+                let res = match (
+                    a.as_ref().and_then(|v| self.sym_as_linear(v)),
+                    b.as_ref().and_then(|v| self.sym_as_linear(v)),
+                ) {
+                    (Some((ea, wa)), Some((eb, wb))) => {
+                        let w = if is_u64 {
+                            combine_width(wa, wb)
+                        } else {
+                            AddrWidth::U32Offset
+                        };
+                        SymVal::Linear {
+                            expr: expr_sub(&ea, &eb),
+                            width: w,
+                        }
+                    }
+                    _ => SymVal::Opaque {
+                        scope: combine_scopes(sym_scope_opt(a.as_ref()), sym_scope_opt(b.as_ref())),
+                    },
+                };
+                env.regs.insert(dst, res);
+            }
+            "neg" => {
+                let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+                if is_integer_ptx_inst(inst)
+                    && let Some((ea, wa)) = a.as_ref().and_then(|v| self.sym_as_linear(v))
+                {
+                    let is_64 = inst.has_modifier("s64")
+                        || inst.has_modifier("u64")
+                        || inst.has_modifier("b64");
+                    let width = if is_64 { wa } else { AddrWidth::U32Offset };
+                    env.regs.insert(
+                        dst,
+                        SymVal::Linear {
+                            expr: expr_scale(&ea, -1),
+                            width,
+                        },
+                    );
+                    return;
+                }
+                env.regs.insert(
+                    dst,
+                    SymVal::Opaque {
+                        scope: sym_scope_opt(a.as_ref()),
+                    },
+                );
+            }
+            "mul" => {
+                if !is_integer_ptx_inst(inst) {
+                    let scope = self.union_source_scopes(&inst.operands[1..], env);
+                    env.regs.insert(dst, SymVal::Opaque { scope });
+                    return;
+                }
+                let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+                let b = inst.operands.get(2).map(|o| self.eval_operand(o, env));
+                // NEVER approximate `mul.hi` as low-half `combine_mul`!
+                if inst.has_modifier("hi") {
+                    let scope =
+                        combine_scopes(sym_scope_opt(a.as_ref()), sym_scope_opt(b.as_ref()));
+                    if inst.has_modifier("u32") || inst.has_modifier("s32") {
+                        let signed = inst.has_modifier("s32");
+                        if let (Some((ea, _)), Some((eb, _))) = (
+                            a.as_ref().and_then(|v| self.sym_as_linear(v)),
+                            b.as_ref().and_then(|v| self.sym_as_linear(v)),
+                        ) {
+                            match (expr_as_const(&ea), expr_as_const(&eb)) {
+                                (Some(ca), Some(cb)) => {
+                                    let hi = if signed {
+                                        (i64::from(ca as i32) * i64::from(cb as i32)) >> 32
+                                    } else {
+                                        ((u64::from(ca as u32) * u64::from(cb as u32)) >> 32) as i64
+                                    };
+                                    env.regs.insert(
+                                        dst,
+                                        SymVal::Linear {
+                                            expr: expr_const(hi),
+                                            width: AddrWidth::U32Offset,
+                                        },
+                                    );
+                                    return;
+                                }
+                                (Some(c), None) => {
+                                    env.regs.insert(
+                                        dst,
+                                        SymVal::MulHiMagic {
+                                            base: eb,
+                                            magic: u64::from(c as u32),
+                                            signed,
+                                        },
+                                    );
+                                    return;
+                                }
+                                (None, Some(c)) => {
+                                    env.regs.insert(
+                                        dst,
+                                        SymVal::MulHiMagic {
+                                            base: ea,
+                                            magic: u64::from(c as u32),
+                                            signed,
+                                        },
+                                    );
+                                    return;
+                                }
+                                (None, None) => {}
+                            }
+                        }
+                    }
+                    env.regs.insert(dst, SymVal::Opaque { scope });
+                    return;
+                }
+                let is_wide = inst.has_modifier("wide");
+                let is_64 = inst.has_modifier("u64") || inst.has_modifier("s64");
+                let res = self.combine_mul(a, b, is_wide, is_64, is_unsigned_ptx_inst(inst));
+                env.regs.insert(dst, res);
+            }
+            "mad" => {
+                if !is_integer_ptx_inst(inst) || inst.has_modifier("hi") {
+                    let scope = self.union_source_scopes(&inst.operands[1..], env);
+                    env.regs.insert(dst, SymVal::Opaque { scope });
+                    return;
+                }
+                let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+                let b = inst.operands.get(2).map(|o| self.eval_operand(o, env));
+                let c = inst.operands.get(3).map(|o| self.eval_operand(o, env));
+                let is_wide = inst.has_modifier("wide");
+                let is_64 = inst.has_modifier("u64") || inst.has_modifier("s64");
+                let prod = self.combine_mul(a, b, is_wide, is_64, is_unsigned_ptx_inst(inst));
+                let res = self.combine_add(Some(prod), c, is_wide || is_64);
+                env.regs.insert(dst, res);
+            }
+            "div" | "rem" => {
+                let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+                let b = inst.operands.get(2).map(|o| self.eval_operand(o, env));
+                if is_integer_ptx_inst(inst)
+                    && let (Some((ea, wa)), Some((eb, _))) = (
+                        a.as_ref().and_then(|v| self.sym_as_linear(v)),
+                        b.as_ref().and_then(|v| self.sym_as_linear(v)),
+                    )
+                    && let Some(d) = expr_as_const(&eb)
+                    && d > 0
+                    && let Some((q, r)) = self.var_table.div_mod_const(&ea, d)
+                {
+                    let is_64 = inst.has_modifier("u64") || inst.has_modifier("s64");
+                    let width = if is_64 { wa } else { AddrWidth::U32Offset };
+                    env.regs.insert(
+                        dst,
+                        SymVal::Linear {
+                            expr: if op == "div" { q } else { r },
+                            width,
+                        },
+                    );
+                    return;
+                }
+                let scope = combine_scopes(sym_scope_opt(a.as_ref()), sym_scope_opt(b.as_ref()));
+                env.regs.insert(dst, SymVal::Opaque { scope });
+            }
+            "shl" => {
+                let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+                let b = inst.operands.get(2).map(|o| self.eval_operand(o, env));
+                let is_64 = inst.has_modifier("b64") || inst.has_modifier("u64");
+                if let Some((sb, _)) = b.as_ref().and_then(|v| self.sym_as_linear(v))
+                    && let Some(shift) = expr_as_const(&sb)
+                {
+                    // Recognize XOR swizzle shift `((row & mask) << 4)`.
+                    if shift == 4
+                        && let Some(SymVal::XorSwizzleTerm {
+                            row,
+                            mask,
+                            linear_val,
+                        }) = a
+                    {
+                        env.regs.insert(
+                            dst,
+                            SymVal::XorSwizzleTerm {
+                                row,
+                                mask,
+                                linear_val: linear_val.map(|e| expr_scale(&e, 16)),
+                            },
+                        );
+                        return;
+                    }
+                    if (0..31).contains(&shift) {
+                        let factor = 1i64 << shift;
+                        let res = self.combine_mul(
+                            a,
+                            Some(SymVal::Linear {
+                                expr: expr_const(factor),
+                                width: AddrWidth::U64Offset,
+                            }),
+                            false,
+                            is_64,
+                            true,
+                        );
+                        env.regs.insert(dst, res);
+                        return;
+                    }
+                }
+                env.regs.insert(
+                    dst,
+                    SymVal::Opaque {
+                        scope: combine_scopes(sym_scope_opt(a.as_ref()), sym_scope_opt(b.as_ref())),
+                    },
+                );
+            }
+            "shr" => {
+                let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+                let b = inst.operands.get(2).map(|o| self.eval_operand(o, env));
+                let is_64 = inst.has_modifier("b64")
+                    || inst.has_modifier("u64")
+                    || inst.has_modifier("s64");
+                let shift_opt = b
+                    .as_ref()
+                    .and_then(|v| self.sym_as_linear(v))
+                    .and_then(|(eb, _)| expr_as_const(&eb));
+                // Granlund-Montgomery `mul.hi` -> `shr` division certification.
+                if let Some(SymVal::MulHiMagic {
+                    base,
+                    magic,
+                    signed,
+                }) = a
+                {
+                    if let Some(shift) = shift_opt
+                        && (0..=31).contains(&shift)
+                    {
+                        if shift == 31
+                            && (is_unsigned_ptx_inst(inst) || inst.has_modifier("b32"))
+                            && !is_64
+                            && signed
+                            && magic <= i32::MAX as u64
+                            && self.var_table.expr_is_provably_nonneg(&base)
+                            && self
+                                .var_table
+                                .expr_max_val(&base)
+                                .is_some_and(|mx| mx <= i64::from(i32::MAX))
+                        {
+                            env.regs.insert(
+                                dst,
+                                SymVal::Linear {
+                                    expr: expr_const(0),
+                                    width: AddrWidth::U32Offset,
+                                },
+                            );
+                            return;
+                        }
+                        if let Some(q) = self.certify_magic_div(&base, magic, signed, shift as u32)
+                        {
+                            env.regs.insert(
+                                dst,
+                                SymVal::Linear {
+                                    expr: q,
+                                    width: AddrWidth::U32Offset,
+                                },
+                            );
+                            return;
+                        }
+                    }
+                    env.regs.insert(
+                        dst,
+                        SymVal::Opaque {
+                            scope: expr_scope(&base),
+                        },
+                    );
+                    return;
+                }
+                if let (Some((ea, wa)), Some(shift)) =
+                    (a.as_ref().and_then(|v| self.sym_as_linear(v)), shift_opt)
+                {
+                    let width = if is_64 { wa } else { AddrWidth::U32Offset };
+                    if shift == 0 {
+                        env.regs.insert(dst, SymVal::Linear { expr: ea, width });
+                        return;
+                    }
+                    if let Some(ca) = expr_as_const(&ea) {
+                        if !is_64 && (0..32).contains(&shift) {
+                            let val = if inst.has_modifier("s32") {
+                                i64::from((ca as i32) >> shift)
+                            } else {
+                                i64::from((ca as u32) >> shift)
+                            };
+                            env.regs.insert(
+                                dst,
+                                SymVal::Linear {
+                                    expr: expr_const(val),
+                                    width,
+                                },
+                            );
+                            return;
+                        }
+                        if is_64 && (0..64).contains(&shift) && inst.has_modifier("s64") {
+                            env.regs.insert(
+                                dst,
+                                SymVal::Linear {
+                                    expr: expr_const(ca >> shift),
+                                    width,
+                                },
+                            );
+                            return;
+                        }
+                    }
+                    // Non-negative 32-bit sign-bit extraction (`shr.u32 %sign, %x, 31`) -> `0`.
+                    if shift == 31
+                        && !is_64
+                        && (is_unsigned_ptx_inst(inst) || inst.has_modifier("b32"))
+                        && self.var_table.expr_is_provably_nonneg(&ea)
+                        && self
+                            .var_table
+                            .expr_max_val(&ea)
+                            .is_some_and(|mx| mx <= i64::from(i32::MAX))
+                    {
+                        env.regs.insert(
+                            dst,
+                            SymVal::Linear {
+                                expr: expr_const(0),
+                                width: AddrWidth::U32Offset,
+                            },
+                        );
+                        return;
+                    }
+                    let is_1d = self.launch.block[1] == 1 && self.launch.block[2] == 1;
+                    // Exact `tid.x >> {1..=5}` for 1D blocks (`tid.x == 32*warpid + laneid`).
+                    if is_1d && is_unit_var(&ea, self.tid_x_var) && (1..=5).contains(&shift) {
+                        let e = match shift {
+                            5 => expr_var(self.warpid_var, VarScope::ThreadLocal),
+                            4 => expr_normalize(
+                                &[
+                                    LinearTerm {
+                                        coeff: 2,
+                                        var_id: self.warpid_var,
+                                        scope: VarScope::ThreadLocal,
+                                    },
+                                    LinearTerm {
+                                        coeff: 1,
+                                        var_id: self.lane_bit4_var,
+                                        scope: VarScope::ThreadLocal,
+                                    },
+                                ],
+                                0,
+                            ),
+                            3 => expr_normalize(
+                                &[
+                                    LinearTerm {
+                                        coeff: 4,
+                                        var_id: self.warpid_var,
+                                        scope: VarScope::ThreadLocal,
+                                    },
+                                    LinearTerm {
+                                        coeff: 2,
+                                        var_id: self.lane_bit4_var,
+                                        scope: VarScope::ThreadLocal,
+                                    },
+                                    LinearTerm {
+                                        coeff: 1,
+                                        var_id: self.lane_bit3_var,
+                                        scope: VarScope::ThreadLocal,
+                                    },
+                                ],
+                                0,
+                            ),
+                            2 => expr_normalize(
+                                &[
+                                    LinearTerm {
+                                        coeff: 8,
+                                        var_id: self.warpid_var,
+                                        scope: VarScope::ThreadLocal,
+                                    },
+                                    LinearTerm {
+                                        coeff: 1,
+                                        var_id: self.lane_group_var,
+                                        scope: VarScope::ThreadLocal,
+                                    },
+                                ],
+                                0,
+                            ),
+                            1 => expr_normalize(
+                                &[
+                                    LinearTerm {
+                                        coeff: 16,
+                                        var_id: self.warpid_var,
+                                        scope: VarScope::ThreadLocal,
+                                    },
+                                    LinearTerm {
+                                        coeff: 2,
+                                        var_id: self.lane_group_var,
+                                        scope: VarScope::ThreadLocal,
+                                    },
+                                    LinearTerm {
+                                        coeff: 1,
+                                        var_id: self.lane_bit1_var,
+                                        scope: VarScope::ThreadLocal,
+                                    },
+                                ],
+                                0,
+                            ),
+                            _ => expr_const(0),
+                        };
+                        env.regs.insert(
+                            dst,
+                            SymVal::Linear {
+                                expr: e,
+                                width: AddrWidth::U64Offset,
+                            },
+                        );
+                        return;
+                    }
+                    // Exact `laneid >> {1..=4}`.
+                    if is_unit_var(&ea, self.laneid_var) && (1..=4).contains(&shift) {
+                        let e = match shift {
+                            1 => expr_normalize(
+                                &[
+                                    LinearTerm {
+                                        coeff: 2,
+                                        var_id: self.lane_group_var,
+                                        scope: VarScope::ThreadLocal,
+                                    },
+                                    LinearTerm {
+                                        coeff: 1,
+                                        var_id: self.lane_bit1_var,
+                                        scope: VarScope::ThreadLocal,
+                                    },
+                                ],
+                                0,
+                            ),
+                            2 => expr_var(self.lane_group_var, VarScope::ThreadLocal),
+                            3 => expr_normalize(
+                                &[
+                                    LinearTerm {
+                                        coeff: 2,
+                                        var_id: self.lane_bit4_var,
+                                        scope: VarScope::ThreadLocal,
+                                    },
+                                    LinearTerm {
+                                        coeff: 1,
+                                        var_id: self.lane_bit3_var,
+                                        scope: VarScope::ThreadLocal,
+                                    },
+                                ],
+                                0,
+                            ),
+                            4 => expr_var(self.lane_bit4_var, VarScope::ThreadLocal),
+                            _ => expr_const(0),
+                        };
+                        env.regs.insert(
+                            dst,
+                            SymVal::Linear {
+                                expr: e,
+                                width: AddrWidth::U64Offset,
+                            },
+                        );
+                        return;
+                    }
+                    if is_unit_var(&ea, self.lane_group_var) && (1..=2).contains(&shift) {
+                        let e = if shift == 1 {
+                            expr_normalize(
+                                &[
+                                    LinearTerm {
+                                        coeff: 2,
+                                        var_id: self.lane_bit4_var,
+                                        scope: VarScope::ThreadLocal,
+                                    },
+                                    LinearTerm {
+                                        coeff: 1,
+                                        var_id: self.lane_bit3_var,
+                                        scope: VarScope::ThreadLocal,
+                                    },
+                                ],
+                                0,
+                            )
+                        } else {
+                            expr_var(self.lane_bit4_var, VarScope::ThreadLocal)
+                        };
+                        env.regs.insert(
+                            dst,
+                            SymVal::Linear {
+                                expr: e,
+                                width: AddrWidth::U64Offset,
+                            },
+                        );
+                        return;
+                    }
+                    // Non-negative value smaller than `2^shift` shifts to `0`; exact multiple divides cleanly.
+                    if (1..31).contains(&shift) && self.var_table.expr_is_provably_nonneg(&ea) {
+                        let divisor = 1i64 << shift;
+                        if self
+                            .var_table
+                            .expr_max_val(&ea)
+                            .is_some_and(|mx| mx < divisor)
+                        {
+                            env.regs.insert(
+                                dst,
+                                SymVal::Linear {
+                                    expr: expr_const(0),
+                                    width,
+                                },
+                            );
+                            return;
+                        }
+                        if let Some(q) = expr_div_exact(&ea, divisor) {
+                            env.regs.insert(dst, SymVal::Linear { expr: q, width });
+                            return;
+                        }
+                    }
+                }
+                env.regs.insert(
+                    dst,
+                    SymVal::Opaque {
+                        scope: combine_scopes(sym_scope_opt(a.as_ref()), sym_scope_opt(b.as_ref())),
+                    },
+                );
+            }
+            "and" => {
+                if inst.has_modifier("pred") {
+                    let pa = self.eval_pred_op(inst.operands.get(1), env);
+                    let pb = self.eval_pred_op(inst.operands.get(2), env);
+                    env.preds
+                        .insert(dst, PredVal::And(Box::new(pa), Box::new(pb)));
+                    return;
+                }
+                let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+                let b = inst.operands.get(2).map(|o| self.eval_operand(o, env));
+                if let (Some((ea, wa)), Some((eb, wb))) = (
+                    a.as_ref().and_then(|v| self.sym_as_linear(v)),
+                    b.as_ref().and_then(|v| self.sym_as_linear(v)),
+                ) {
+                    let is_64 = inst.has_modifier("b64")
+                        || inst.has_modifier("u64")
+                        || inst.has_modifier("s64");
+                    let width = if is_64 {
+                        combine_width(wa, wb)
+                    } else {
+                        AddrWidth::U32Offset
+                    };
+                    if let (Some(ca), Some(cb)) = (expr_as_const(&ea), expr_as_const(&eb)) {
+                        env.regs.insert(
+                            dst,
+                            SymVal::Linear {
+                                expr: expr_const(ca & cb),
+                                width,
+                            },
+                        );
+                        return;
+                    }
+                    let (val_e, mask_opt) = if let Some(m) = expr_as_const(&eb) {
+                        (&ea, Some(m))
+                    } else if let Some(m) = expr_as_const(&ea) {
+                        (&eb, Some(m))
+                    } else {
+                        (&ea, None)
+                    };
+                    if let Some(mask) = mask_opt {
+                        if mask == 0 {
+                            env.regs.insert(
+                                dst,
+                                SymVal::Linear {
+                                    expr: expr_const(0),
+                                    width,
+                                },
+                            );
+                            return;
+                        }
+                        if let Some(lane_masked) = self.match_lane_and_mask(val_e, mask) {
+                            env.regs.insert(
+                                dst,
+                                SymVal::Linear {
+                                    expr: lane_masked,
+                                    width: AddrWidth::U64Offset,
+                                },
+                            );
+                            return;
+                        }
+                        // Recognize XOR swizzle mask `row & {1, 3, 7}` while also retaining exact
+                        // affine `row` (when `0 <= row <= mask`) or `row % (mask + 1)` (`row >= 0`).
+                        if matches!(mask, 1 | 3 | 7) {
+                            let linear_val = if let Some((lo, hi)) =
+                                self.var_table.expr_bounds(val_e)
+                                && lo >= 0
+                                && hi <= mask
+                            {
+                                Some(val_e.duplicate())
+                            } else if self.var_table.expr_is_provably_nonneg(val_e) {
+                                self.var_table
+                                    .div_mod_const(val_e, mask + 1)
+                                    .map(|(_, r)| r)
+                            } else {
+                                None
+                            };
+                            env.regs.insert(
+                                dst,
+                                SymVal::XorSwizzleTerm {
+                                    row: val_e.duplicate(),
+                                    mask,
+                                    linear_val,
+                                },
+                            );
+                            return;
+                        }
+                        // `x & ((1<<k) - 1) == x` when `0 <= x <= (1<<k) - 1`.
+                        if mask > 0
+                            && (mask & (mask + 1)) == 0
+                            && let Some((lo, hi)) = self.var_table.expr_bounds(val_e)
+                            && lo >= 0
+                            && hi <= mask
+                        {
+                            env.regs.insert(
+                                dst,
+                                SymVal::Linear {
+                                    expr: val_e.duplicate(),
+                                    width,
+                                },
+                            );
+                            return;
+                        }
+                        // General power-of-two modulus `val & ((1<<k) - 1) == val % (1<<k)` for `val >= 0`.
+                        if mask > 0
+                            && mask <= 65_535
+                            && (mask & (mask + 1)) == 0
+                            && self.var_table.expr_is_provably_nonneg(val_e)
+                            && let Some((_, rem)) = self.var_table.div_mod_const(val_e, mask + 1)
+                        {
+                            env.regs.insert(dst, SymVal::Linear { expr: rem, width });
+                            return;
+                        }
+                    }
+                }
+                env.regs.insert(
+                    dst,
+                    SymVal::Opaque {
+                        scope: combine_scopes(sym_scope_opt(a.as_ref()), sym_scope_opt(b.as_ref())),
+                    },
+                );
+            }
+            "or" => {
+                if inst.has_modifier("pred") {
+                    let pa = self.eval_pred_op(inst.operands.get(1), env);
+                    let pb = self.eval_pred_op(inst.operands.get(2), env);
+                    env.preds
+                        .insert(dst, PredVal::Or(Box::new(pa), Box::new(pb)));
+                    return;
+                }
+                let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+                let b = inst.operands.get(2).map(|o| self.eval_operand(o, env));
+                let is_64 = inst.has_modifier("b64")
+                    || inst.has_modifier("u64")
+                    || inst.has_modifier("s64");
+                if let (Some((ea, wa)), Some((eb, wb))) = (
+                    a.as_ref().and_then(|v| self.sym_as_linear(v)),
+                    b.as_ref().and_then(|v| self.sym_as_linear(v)),
+                ) {
+                    let width = if is_64 {
+                        combine_width(wa, wb)
+                    } else {
+                        AddrWidth::U32Offset
+                    };
+                    if let (Some(ca), Some(cb)) = (expr_as_const(&ea), expr_as_const(&eb)) {
+                        env.regs.insert(
+                            dst,
+                            SymVal::Linear {
+                                expr: expr_const(ca | cb),
+                                width,
+                            },
+                        );
+                        return;
+                    }
+                    if expr_as_const(&eb) == Some(0) {
+                        env.regs.insert(dst, SymVal::Linear { expr: ea, width });
+                        return;
+                    }
+                    if expr_as_const(&ea) == Some(0) {
+                        env.regs.insert(dst, SymVal::Linear { expr: eb, width });
+                        return;
+                    }
+                    if self.are_linear_bit_disjoint(&ea, &eb)
+                        || self.are_linear_bit_disjoint(&eb, &ea)
+                    {
+                        env.regs.insert(
+                            dst,
+                            SymVal::Linear {
+                                expr: expr_add(&ea, &eb),
+                                width,
+                            },
+                        );
+                        return;
+                    }
+                }
+                // Shared-memory address bit-packing `(smem + aligned_off) | small_col`.
+                match (&a, &b) {
+                    (
+                        Some(SymVal::SharedPtr {
+                            region_id,
+                            byte_offset,
+                            swizzle: None,
+                            target_rank,
+                        }),
+                        Some(other),
+                    )
+                    | (
+                        Some(other),
+                        Some(SymVal::SharedPtr {
+                            region_id,
+                            byte_offset,
+                            swizzle: None,
+                            target_rank,
+                        }),
+                    ) if self.sym_as_linear(other).is_some() => {
+                        if let Some((eb, _)) = self.sym_as_linear(other)
+                            && self.is_shared_or_bit_disjoint(*region_id, byte_offset, &eb)
+                        {
+                            env.regs.insert(
+                                dst,
+                                SymVal::SharedPtr {
+                                    region_id: *region_id,
+                                    byte_offset: expr_add(byte_offset, &eb),
+                                    swizzle: None,
+                                    target_rank: target_rank.as_ref().map(LinearExpr::duplicate),
+                                },
+                            );
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+                env.regs.insert(
+                    dst,
+                    SymVal::Opaque {
+                        scope: combine_scopes(sym_scope_opt(a.as_ref()), sym_scope_opt(b.as_ref())),
+                    },
+                );
+            }
+            "not" => {
+                if inst.has_modifier("pred") {
+                    let pa = self.eval_pred_op(inst.operands.get(1), env);
+                    env.preds.insert(dst, pa.negated());
+                    return;
+                }
+                let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+                env.regs.insert(
+                    dst,
+                    SymVal::Opaque {
+                        scope: sym_scope_opt(a.as_ref()),
+                    },
+                );
+            }
+            "xor" => {
+                if inst.has_modifier("pred") {
+                    let pa = self.eval_pred_op(inst.operands.get(1), env);
+                    let pb = self.eval_pred_op(inst.operands.get(2), env);
+                    let scope = if pa.is_cta_uniform() && pb.is_cta_uniform() {
+                        VarScope::CtaUniform
+                    } else {
+                        VarScope::ThreadLocal
+                    };
+                    env.preds.insert(dst, PredVal::Opaque { scope });
+                    return;
+                }
+                let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+                let b = inst.operands.get(2).map(|o| self.eval_operand(o, env));
+                match (&a, &b) {
+                    (Some(SymVal::ParityToggle { var_id, flipped }), Some(other))
+                    | (Some(other), Some(SymVal::ParityToggle { var_id, flipped }))
+                        if self
+                            .sym_as_linear(other)
+                            .and_then(|(e, _)| expr_as_const(&e))
+                            == Some(1) =>
+                    {
+                        env.regs.insert(
+                            dst,
+                            SymVal::ParityToggle {
+                                var_id: *var_id,
+                                flipped: !*flipped,
+                            },
+                        );
+                        return;
+                    }
+                    (Some(SymVal::ParityToggle { var_id, flipped }), Some(other))
+                    | (Some(other), Some(SymVal::ParityToggle { var_id, flipped }))
+                        if self
+                            .sym_as_linear(other)
+                            .and_then(|(e, _)| expr_as_const(&e))
+                            == Some(0) =>
+                    {
+                        env.regs.insert(
+                            dst,
+                            SymVal::ParityToggle {
+                                var_id: *var_id,
+                                flipped: *flipped,
+                            },
+                        );
+                        return;
+                    }
+                    _ => {}
+                }
+                // Recognize verified shared-memory XOR swizzle: `SharedPtr ^ XorSwizzleTerm`
+                // or `SharedPtr ^ ((lane_expr & {1,3,7}) << 4)`.
+                let shared_xor_pair = match (&a, &b) {
+                    (
+                        Some(SymVal::SharedPtr {
+                            region_id,
+                            byte_offset,
+                            target_rank,
+                            ..
+                        }),
+                        Some(other),
+                    )
+                    | (
+                        Some(other),
+                        Some(SymVal::SharedPtr {
+                            region_id,
+                            byte_offset,
+                            target_rank,
+                            ..
+                        }),
+                    ) => Some((*region_id, byte_offset, target_rank, other)),
+                    _ => None,
+                };
+                if let Some((region_id, byte_offset, target_rank, other)) = shared_xor_pair {
+                    let sw_params = match other {
+                        SymVal::XorSwizzleTerm { row, mask, .. } => Some((row.duplicate(), *mask)),
+                        SymVal::Linear { expr, .. } => self.match_lane_xor_swizzle(expr),
+                        _ => None,
+                    };
+                    if let Some((row, mask)) = sw_params {
+                        if let Some(sw) = verify_xor_swizzle(byte_offset, &row, mask) {
+                            let period: u32 = match sw.kind {
+                                SwizzleKind::Xor32B => 32,
+                                SwizzleKind::Xor64B => 64,
+                                SwizzleKind::Xor128B => 128,
+                                SwizzleKind::Linear | SwizzleKind::Pad16B => 1,
+                            };
+                            let region_align =
+                                self.smem_align_by_id.get(&region_id).copied().unwrap_or(1);
+                            if region_align >= period {
+                                env.regs.insert(
+                                    dst,
+                                    SymVal::SharedPtr {
+                                        region_id,
+                                        byte_offset: byte_offset.duplicate(),
+                                        swizzle: Some(sw),
+                                        target_rank: target_rank
+                                            .as_ref()
+                                            .map(LinearExpr::duplicate),
+                                    },
+                                );
+                                return;
+                            }
+                        }
+                        // Unaligned or mismatched XOR swizzle fails closed as Opaque!
+                        env.regs.insert(
+                            dst,
+                            SymVal::Opaque {
+                                scope: combine_scopes(
+                                    sym_scope_opt(a.as_ref()),
+                                    sym_scope_opt(b.as_ref()),
+                                ),
+                            },
+                        );
+                        return;
+                    }
+                }
+                if let (Some((ea, wa)), Some((eb, wb))) = (
+                    a.as_ref().and_then(|v| self.sym_as_linear(v)),
+                    b.as_ref().and_then(|v| self.sym_as_linear(v)),
+                ) {
+                    let is_64 = inst.has_modifier("b64")
+                        || inst.has_modifier("u64")
+                        || inst.has_modifier("s64");
+                    let width = if is_64 {
+                        combine_width(wa, wb)
+                    } else {
+                        AddrWidth::U32Offset
+                    };
+                    if let (Some(ca), Some(cb)) = (expr_as_const(&ea), expr_as_const(&eb)) {
+                        env.regs.insert(
+                            dst,
+                            SymVal::Linear {
+                                expr: expr_const(ca ^ cb),
+                                width,
+                            },
+                        );
+                        return;
+                    }
+                    if expr_as_const(&eb) == Some(0) {
+                        env.regs.insert(dst, SymVal::Linear { expr: ea, width });
+                        return;
+                    }
+                    if expr_as_const(&ea) == Some(0) {
+                        env.regs.insert(dst, SymVal::Linear { expr: eb, width });
+                        return;
+                    }
+                    // Exact affine parity toggle: `xor.b32 x, 1 == 1 - x` for `x in {0, 1}`!
+                    if expr_as_const(&eb) == Some(1)
+                        && self
+                            .var_table
+                            .expr_bounds(&ea)
+                            .is_some_and(|(lo, hi)| lo >= 0 && hi <= 1)
+                    {
+                        env.regs.insert(
+                            dst,
+                            SymVal::Linear {
+                                expr: expr_sub(&expr_const(1), &ea),
+                                width,
+                            },
+                        );
+                        return;
+                    }
+                    if expr_as_const(&ea) == Some(1)
+                        && self
+                            .var_table
+                            .expr_bounds(&eb)
+                            .is_some_and(|(lo, hi)| lo >= 0 && hi <= 1)
+                    {
+                        env.regs.insert(
+                            dst,
+                            SymVal::Linear {
+                                expr: expr_sub(&expr_const(1), &eb),
+                                width,
+                            },
+                        );
+                        return;
+                    }
+                }
+                let scope = combine_scopes(sym_scope_opt(a.as_ref()), sym_scope_opt(b.as_ref()));
+                env.regs.insert(dst, SymVal::Opaque { scope });
+            }
+            "setp" => {
+                let cmp_op = parse_setp_cmp(&inst.modifiers);
+                let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+                let b = inst.operands.get(2).map(|o| self.eval_operand(o, env));
+                let is_unsigned = is_unsigned_ptx_inst(inst);
+                let pv = match (
+                    cmp_op,
+                    a.as_ref().and_then(|v| self.sym_as_linear(v)),
+                    b.as_ref().and_then(|v| self.sym_as_linear(v)),
+                ) {
+                    (Some(op_k), Some((ea, _)), Some((eb, _))) => {
+                        // Unsigned comparisons preserve `LinearCmp` ONLY when both sides are
+                        // provably non-negative (preventing two's-complement wrap false-guards!).
+                        if !is_unsigned
+                            || (self.var_table.expr_is_provably_nonneg(&ea)
+                                && self.var_table.expr_is_provably_nonneg(&eb))
+                        {
+                            let cmp = LinearCmp {
+                                lhs: ea,
+                                op: op_k,
+                                rhs: eb,
+                            };
+                            self.sites.setp_cmps.insert(inst.site_id, cmp.duplicate());
+                            let repr = parse_iv_repr(inst);
+                            self.setp_cmp_reprs.push((cmp.duplicate(), repr));
+                            self.setp_cmp_reprs.push((cmp.negated(), repr));
+                            PredVal::Cmp(cmp)
+                        } else {
+                            PredVal::Opaque {
+                                scope: combine_scopes(expr_scope(&ea), expr_scope(&eb)),
+                            }
+                        }
+                    }
+                    _ => {
+                        let scope =
+                            combine_scopes(sym_scope_opt(a.as_ref()), sym_scope_opt(b.as_ref()));
+                        PredVal::Opaque { scope }
+                    }
+                };
+                let pv = if inst.has_modifier("and") {
+                    let q = self.eval_pred_op(inst.operands.get(3), env);
+                    PredVal::And(Box::new(pv), Box::new(q))
+                } else if inst.has_modifier("or") {
+                    let q = self.eval_pred_op(inst.operands.get(3), env);
+                    PredVal::Or(Box::new(pv), Box::new(q))
+                } else {
+                    pv
+                };
+                env.preds.insert(dst, pv);
+            }
+            "min" | "max" if is_integer_ptx_inst(inst) => {
+                let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+                let b = inst.operands.get(2).map(|o| self.eval_operand(o, env));
+                let is_min = op == "min";
+                let is_64 = inst.has_modifier("u64") || inst.has_modifier("s64");
+                let is_unsigned = is_unsigned_ptx_inst(inst);
+                if let (Some((ea, wa)), Some((eb, wb))) = (
+                    a.as_ref().and_then(|v| self.sym_as_linear(v)),
+                    b.as_ref().and_then(|v| self.sym_as_linear(v)),
+                ) && (!is_unsigned
+                    || (self.var_table.expr_is_provably_nonneg(&ea)
+                        && self.var_table.expr_is_provably_nonneg(&eb)))
+                {
+                    let width = if is_64 {
+                        combine_width(wa, wb)
+                    } else {
+                        AddrWidth::U32Offset
+                    };
+                    if let (Some(ca), Some(cb)) = (expr_as_const(&ea), expr_as_const(&eb)) {
+                        env.regs.insert(
+                            dst,
+                            SymVal::Linear {
+                                expr: expr_const(if is_min { ca.min(cb) } else { ca.max(cb) }),
+                                width,
+                            },
+                        );
+                        return;
+                    }
+                    let a_min = self.var_table.expr_min_val(&ea);
+                    let a_max = self.var_table.expr_max_val(&ea);
+                    let b_min = self.var_table.expr_min_val(&eb);
+                    let b_max = self.var_table.expr_max_val(&eb);
+                    let (min_val, max_val) = if is_min {
+                        let mn = match (a_min, b_min) {
+                            (Some(x), Some(y)) => Some(x.min(y)),
+                            _ => None,
+                        };
+                        let mx = match (a_max, b_max) {
+                            (Some(x), Some(y)) => Some(x.min(y)),
+                            (Some(x), None) | (None, Some(x)) => Some(x),
+                            (None, None) => None,
+                        };
+                        (mn, mx)
+                    } else {
+                        let mn = match (a_min, b_min) {
+                            (Some(x), Some(y)) => Some(x.max(y)),
+                            (Some(x), None) | (None, Some(x)) => Some(x),
+                            (None, None) => None,
+                        };
+                        let mx = match (a_max, b_max) {
+                            (Some(x), Some(y)) => Some(x.max(y)),
+                            _ => None,
+                        };
+                        (mn, mx)
+                    };
+                    let uniformity = self
+                        .var_table
+                        .expr_uniformity(&ea)
+                        .max(self.var_table.expr_uniformity(&eb));
+                    let scope = uniformity.var_scope();
+                    let clamp_raw = if !is_min {
+                        if expr_as_const(&eb) == Some(0) {
+                            Some(ea.duplicate())
+                        } else if expr_as_const(&ea) == Some(0) {
+                            Some(eb.duplicate())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let cmp = LinearCmp {
+                        lhs: ea.duplicate(),
+                        op: if is_min { CmpOp::Le } else { CmpOp::Ge },
+                        rhs: eb.duplicate(),
+                    };
+                    let prefix = if clamp_raw.is_some() {
+                        "clamp_nonneg"
+                    } else if is_min {
+                        "min_ite"
+                    } else {
+                        "max_ite"
+                    };
+                    let vid = self
+                        .var_table
+                        .intern_ite(prefix, uniformity, min_val, max_val, cmp, ea, eb);
+                    if let Some(raw_e) = clamp_raw {
+                        self.sites.clamp_raw_lower.insert(vid, raw_e);
+                    }
+                    env.regs.insert(
+                        dst,
+                        SymVal::Linear {
+                            expr: expr_var(vid, scope),
+                            width,
+                        },
+                    );
+                    return;
+                }
+                let scope = combine_scopes(sym_scope_opt(a.as_ref()), sym_scope_opt(b.as_ref()));
+                env.regs.insert(dst, SymVal::Opaque { scope });
+            }
+            "selp" => {
+                let t = inst.operands.get(1).map(|o| self.eval_operand(o, env));
+                let f = inst.operands.get(2).map(|o| self.eval_operand(o, env));
+                let pred = self.eval_pred_op(inst.operands.get(3), env);
+                match pred {
+                    PredVal::Const(true) => {
+                        if let Some(tv) = t {
+                            env.regs.insert(dst, tv);
+                            return;
+                        }
+                    }
+                    PredVal::Const(false) => {
+                        if let Some(fv) = f {
+                            env.regs.insert(dst, fv);
+                            return;
+                        }
+                    }
+                    PredVal::Cmp(ref c) if is_integer_ptx_inst(inst) => {
+                        if let (Some((et, wt)), Some((ef, wf))) = (
+                            t.as_ref().and_then(|v| self.sym_as_linear(v)),
+                            f.as_ref().and_then(|v| self.sym_as_linear(v)),
+                        ) {
+                            let is_64 = inst.has_modifier("u64")
+                                || inst.has_modifier("s64")
+                                || inst.has_modifier("b64");
+                            let width = if is_64 {
+                                combine_width(wt, wf)
+                            } else {
+                                AddrWidth::U32Offset
+                            };
+                            if et == ef {
+                                env.regs.insert(dst, SymVal::Linear { expr: et, width });
+                                return;
+                            }
+                            let min_val = match (
+                                self.var_table.expr_min_val(&et),
+                                self.var_table.expr_min_val(&ef),
+                            ) {
+                                (Some(x), Some(y)) => Some(x.min(y)),
+                                _ => None,
+                            };
+                            let max_val = match (
+                                self.var_table.expr_max_val(&et),
+                                self.var_table.expr_max_val(&ef),
+                            ) {
+                                (Some(x), Some(y)) => Some(x.max(y)),
+                                _ => None,
+                            };
+                            let uniformity = self
+                                .var_table
+                                .expr_uniformity(&c.lhs)
+                                .max(self.var_table.expr_uniformity(&c.rhs))
+                                .max(self.var_table.expr_uniformity(&et))
+                                .max(self.var_table.expr_uniformity(&ef));
+                            let scope = uniformity.var_scope();
+                            let vid = self.var_table.intern_ite(
+                                "selp_ite",
+                                uniformity,
+                                min_val,
+                                max_val,
+                                c.duplicate(),
+                                et,
+                                ef,
+                            );
+                            env.regs.insert(
+                                dst,
+                                SymVal::Linear {
+                                    expr: expr_var(vid, scope),
+                                    width,
+                                },
+                            );
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+                let pred_scope = if pred.is_cta_uniform() {
+                    VarScope::CtaUniform
+                } else {
+                    VarScope::ThreadLocal
+                };
+                let scope = combine_scopes(
+                    combine_scopes(sym_scope_opt(t.as_ref()), sym_scope_opt(f.as_ref())),
+                    pred_scope,
+                );
+                env.regs.insert(dst, SymVal::Opaque { scope });
+            }
+            _ => {
+                // Other explicitly allowlisted pure ALU opcodes (`fma`, `rsqrt`, `ex2`, `copysign`, etc.).
+                let scope = self.union_source_scopes(&inst.operands[1..], env);
+                env.regs.insert(dst, SymVal::Opaque { scope });
+            }
+        }
+    }
+
+    fn combine_add(&self, a: Option<SymVal>, b: Option<SymVal>, is_u64: bool) -> SymVal {
+        let la = a.as_ref().and_then(|v| self.sym_as_linear(v));
+        let lb = b.as_ref().and_then(|v| self.sym_as_linear(v));
+        if let (Some((ea, wa)), Some((eb, wb))) = (la, lb) {
+            let w = if is_u64 {
+                combine_width(wa, wb)
+            } else {
+                AddrWidth::U32Offset
+            };
+            return SymVal::Linear {
+                expr: expr_add(&ea, &eb),
+                width: w,
+            };
+        }
+        match (a, b) {
+            (
+                Some(SymVal::RowCol {
+                    row,
+                    stride_var,
+                    col,
+                    scale_bytes,
+                    addr_width,
+                }),
+                Some(ref other),
+            )
+            | (
+                Some(ref other),
+                Some(SymVal::RowCol {
+                    row,
+                    stride_var,
+                    col,
+                    scale_bytes,
+                    addr_width,
+                }),
+            ) if self.sym_as_linear(other).is_some() => {
+                let Some((ec, wc)) = self.sym_as_linear(other) else {
+                    return SymVal::Opaque {
+                        scope: VarScope::ThreadLocal,
+                    };
+                };
+                let w = if is_u64 {
+                    combine_width(addr_width, wc)
+                } else {
+                    AddrWidth::U32Offset
+                };
+                if let Some(scaled_c) = expr_div_exact(&ec, scale_bytes) {
+                    SymVal::RowCol {
+                        row,
+                        stride_var,
+                        col: expr_add(&col, &scaled_c),
+                        scale_bytes,
+                        addr_width: w,
+                    }
+                } else {
+                    SymVal::Opaque {
+                        scope: combine_scopes(expr_scope(&row), expr_scope(&ec)),
+                    }
+                }
+            }
+            (
+                Some(SymVal::GlobalPtr {
+                    buf_id,
+                    byte_offset,
+                    row_col,
+                    addr_width,
+                    slot_expr,
+                }),
+                Some(ref other),
+            )
+            | (
+                Some(ref other),
+                Some(SymVal::GlobalPtr {
+                    buf_id,
+                    byte_offset,
+                    row_col,
+                    addr_width,
+                    slot_expr,
+                }),
+            ) if self.sym_as_linear(other).is_some() => {
+                let Some((off, ow)) = self.sym_as_linear(other) else {
+                    return SymVal::Opaque {
+                        scope: VarScope::ThreadLocal,
+                    };
+                };
+                let next_width = if !is_u64 {
+                    AddrWidth::U32Offset
+                } else {
+                    combine_width(addr_width, ow)
+                };
+                let elem_b = i64::from(
+                    self.buffers_by_id
+                        .get(&buf_id)
+                        .map(|m| m.elem_bytes)
+                        .unwrap_or(1),
+                );
+                let next_rc = row_col.and_then(|(r, c)| {
+                    expr_div_exact(&off, elem_b).map(|dc| (r, expr_add(&c, &dc)))
+                });
+                SymVal::GlobalPtr {
+                    buf_id,
+                    byte_offset: byte_offset.map(|bo| expr_add(&bo, &off)),
+                    row_col: next_rc,
+                    addr_width: next_width,
+                    slot_expr,
+                }
+            }
+            (
+                Some(SymVal::GlobalPtr {
+                    buf_id,
+                    byte_offset,
+                    addr_width: base_w,
+                    slot_expr,
+                    ..
+                }),
+                Some(SymVal::RowCol {
+                    row,
+                    stride_var,
+                    col,
+                    scale_bytes,
+                    addr_width: idx_w,
+                }),
+            )
+            | (
+                Some(SymVal::RowCol {
+                    row,
+                    stride_var,
+                    col,
+                    scale_bytes,
+                    addr_width: idx_w,
+                }),
+                Some(SymVal::GlobalPtr {
+                    buf_id,
+                    byte_offset,
+                    addr_width: base_w,
+                    slot_expr,
+                    ..
+                }),
+            ) => {
+                let meta = self.buffers_by_id.get(&buf_id);
+                let elem_b = i64::from(meta.map(|m| m.elem_bytes).unwrap_or(1));
+                let stride_matches = meta.and_then(|m| m.dim_cols_var) == Some(stride_var);
+                let final_w = combine_width(base_w, idx_w);
+                if stride_matches
+                    && scale_bytes == elem_b
+                    && byte_offset.as_ref().and_then(expr_as_const) == Some(0)
+                {
+                    let next_slot = if meta.is_some_and(|m| m.is_nd_gt2) {
+                        slot_expr
+                    } else {
+                        slot_expr.or_else(|| Some(row.duplicate()))
+                    };
+                    SymVal::GlobalPtr {
+                        buf_id,
+                        byte_offset: None,
+                        row_col: Some((row, col)),
+                        addr_width: final_w,
+                        slot_expr: next_slot,
+                    }
+                } else {
+                    // Fail closed: never collapse an incompatible RowCol offset back to `(0, 0)`!
+                    SymVal::GlobalPtr {
+                        buf_id,
+                        byte_offset: None,
+                        row_col: None,
+                        addr_width: final_w,
+                        slot_expr: None,
+                    }
+                }
+            }
+            (
+                Some(SymVal::SharedPtr {
+                    region_id,
+                    byte_offset,
+                    swizzle,
+                    target_rank,
+                }),
+                Some(ref other),
+            )
+            | (
+                Some(ref other),
+                Some(SymVal::SharedPtr {
+                    region_id,
+                    byte_offset,
+                    swizzle,
+                    target_rank,
+                }),
+            ) if self.sym_as_linear(other).is_some() => {
+                let Some((off, _)) = self.sym_as_linear(other) else {
+                    return SymVal::Opaque {
+                        scope: VarScope::ThreadLocal,
+                    };
+                };
+                SymVal::SharedPtr {
+                    region_id,
+                    byte_offset: expr_add(&byte_offset, &off),
+                    swizzle: if swizzle.is_some()
+                        && expr_as_const(&off).is_some_and(|c| c % 16 == 0)
+                    {
+                        swizzle
+                    } else {
+                        None
+                    },
+                    target_rank,
+                }
+            }
+            (a, b) => SymVal::Opaque {
+                scope: combine_scopes(sym_scope_opt(a.as_ref()), sym_scope_opt(b.as_ref())),
+            },
+        }
+    }
+
+    fn combine_mul(
+        &self,
+        a: Option<SymVal>,
+        b: Option<SymVal>,
+        is_wide: bool,
+        is_64: bool,
+        is_unsigned: bool,
+    ) -> SymVal {
+        let la = a.as_ref().and_then(|v| self.sym_as_linear(v));
+        let lb = b.as_ref().and_then(|v| self.sym_as_linear(v));
+        if let (Some((ea, wa)), Some((eb, wb))) = (la, lb) {
+            // For unsigned `mul.wide.u32`, require provably non-negative inputs to prevent wrap.
+            if is_wide
+                && is_unsigned
+                && (!self.var_table.expr_is_provably_nonneg(&ea)
+                    || !self.var_table.expr_is_provably_nonneg(&eb))
+            {
+                return SymVal::Opaque {
+                    scope: combine_scopes(expr_scope(&ea), expr_scope(&eb)),
+                };
+            }
+            let width = if is_wide || is_64 {
+                combine_width(wa, wb)
+            } else {
+                AddrWidth::U32Offset
+            };
+            if let Some(ca) = expr_as_const(&ea) {
+                return SymVal::Linear {
+                    expr: expr_scale(&eb, ca),
+                    width,
+                };
+            }
+            if let Some(cb) = expr_as_const(&eb) {
+                return SymVal::Linear {
+                    expr: expr_scale(&ea, cb),
+                    width,
+                };
+            }
+            if let Some((row, stride_var, scale_bytes)) = self.match_stride_mul(&ea, &eb) {
+                return SymVal::RowCol {
+                    row,
+                    stride_var,
+                    col: expr_const(0),
+                    scale_bytes,
+                    addr_width: width,
+                };
+            }
+            if let Some((row, stride_var, scale_bytes)) = self.match_stride_mul(&eb, &ea) {
+                return SymVal::RowCol {
+                    row,
+                    stride_var,
+                    col: expr_const(0),
+                    scale_bytes,
+                    addr_width: width,
+                };
+            }
+            return SymVal::Opaque {
+                scope: combine_scopes(expr_scope(&ea), expr_scope(&eb)),
+            };
+        }
+        match (a, b) {
+            (
+                Some(SymVal::RowCol {
+                    row,
+                    stride_var,
+                    col,
+                    scale_bytes,
+                    addr_width,
+                }),
+                Some(ref other),
+            )
+            | (
+                Some(ref other),
+                Some(SymVal::RowCol {
+                    row,
+                    stride_var,
+                    col,
+                    scale_bytes,
+                    addr_width,
+                }),
+            ) if self.sym_as_linear(other).is_some() => {
+                let Some((ef, wf)) = self.sym_as_linear(other) else {
+                    return SymVal::Opaque {
+                        scope: VarScope::ThreadLocal,
+                    };
+                };
+                if let Some(f) = expr_as_const(&ef) {
+                    let next_w = if is_wide || is_64 {
+                        combine_width(addr_width, wf)
+                    } else {
+                        AddrWidth::U32Offset
+                    };
+                    SymVal::RowCol {
+                        row,
+                        stride_var,
+                        col,
+                        scale_bytes: scale_bytes.saturating_mul(f),
+                        addr_width: next_w,
+                    }
+                } else {
+                    SymVal::Opaque {
+                        scope: combine_scopes(expr_scope(&row), expr_scope(&ef)),
+                    }
+                }
+            }
+            (a, b) => SymVal::Opaque {
+                scope: combine_scopes(sym_scope_opt(a.as_ref()), sym_scope_opt(b.as_ref())),
+            },
+        }
+    }
+
+    fn match_stride_mul(
+        &self,
+        row_e: &LinearExpr,
+        stride_e: &LinearExpr,
+    ) -> Option<(LinearExpr, u32, i64)> {
+        if stride_e.constant != 0 || stride_e.terms.len() != 1 {
+            return None;
+        }
+        let t = stride_e.terms[0];
+        let is_known_stride = self
+            .buffers_by_id
+            .values()
+            .any(|b| b.dim_cols_var == Some(t.var_id));
+        if is_known_stride && t.coeff > 0 {
+            Some((row_e.duplicate(), t.var_id, t.coeff))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn eval_pred_op(&self, op: Option<&Operand>, env: &SymEnv) -> PredVal {
+        match op {
+            Some(Operand::Reg(r)) => env.preds.get(r).cloned().unwrap_or(PredVal::Opaque {
+                scope: VarScope::ThreadLocal,
+            }),
+            Some(Operand::ImmInt(v)) => PredVal::Const(*v != 0),
+            _ => PredVal::Opaque {
+                scope: VarScope::ThreadLocal,
+            },
+        }
+    }
+}
+
+pub(super) fn push_pred_guards(pred: &PredVal, guards: &mut Vec<LinearCmp>) {
+    match pred {
+        PredVal::Cmp(c) => guards.push(c.duplicate()),
+        PredVal::And(a, b) => {
+            push_pred_guards(a, guards);
+            push_pred_guards(b, guards);
+        }
+        _ => {}
+    }
+}
+
+// --- Pure helpers ---
+
+pub(super) fn is_allowed_pure_alu(op: &str) -> bool {
+    matches!(
+        op,
+        "mov"
+            | "cvt"
+            | "cvta"
+            | "add"
+            | "sub"
+            | "mul"
+            | "mad"
+            | "fma"
+            | "div"
+            | "rem"
+            | "abs"
+            | "neg"
+            | "min"
+            | "max"
+            | "and"
+            | "or"
+            | "xor"
+            | "not"
+            | "shl"
+            | "shr"
+            | "setp"
+            | "selp"
+            | "rcp"
+            | "rsqrt"
+            | "sqrt"
+            | "ex2"
+            | "lg2"
+            | "sin"
+            | "cos"
+            | "tanh"
+            | "copysign"
+            | "bfind"
+            | "brev"
+            | "clz"
+            | "popc"
+            | "lop3"
+            | "prmt"
+            | "bfe"
+            | "bfi"
+    )
+}
+
+pub(super) fn is_unit_var(e: &LinearExpr, var_id: u32) -> bool {
+    e.constant == 0 && e.terms.len() == 1 && e.terms[0].var_id == var_id && e.terms[0].coeff == 1
+}
+
+pub(super) fn collect_dst_names(op: &Operand, out: &mut BTreeSet<String>) {
+    match op {
+        Operand::Reg(r) => {
+            out.insert(r.clone());
+        }
+        Operand::DualReg(a, b) => {
+            if a != "_" {
+                out.insert(a.clone());
+            }
+            if b != "_" {
+                out.insert(b.clone());
+            }
+        }
+        Operand::Tuple(items) => {
+            for item in items {
+                collect_dst_names(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn is_integer_ptx_inst(inst: &PtxInst) -> bool {
+    inst.modifiers.iter().any(|m| {
+        matches!(
+            m.as_str(),
+            "u8" | "u16"
+                | "u32"
+                | "u64"
+                | "s8"
+                | "s16"
+                | "s32"
+                | "s64"
+                | "b8"
+                | "b16"
+                | "b32"
+                | "b64"
+        )
+    })
+}
+
+pub(super) fn is_unsigned_ptx_inst(inst: &PtxInst) -> bool {
+    inst.modifiers
+        .iter()
+        .any(|m| matches!(m.as_str(), "u8" | "u16" | "u32" | "u64"))
+}
+
+pub(super) fn parse_setp_cmp(mods: &[String]) -> Option<CmpOp> {
+    for m in mods {
+        match m.as_str() {
+            "eq" | "equ" => return Some(CmpOp::Eq),
+            "ne" | "neu" => return Some(CmpOp::Ne),
+            "lt" | "ltu" | "lo" => return Some(CmpOp::Lt),
+            "le" | "leu" | "ls" => return Some(CmpOp::Le),
+            "gt" | "gtu" | "hi" => return Some(CmpOp::Gt),
+            "ge" | "geu" | "hs" => return Some(CmpOp::Ge),
+            _ => {}
+        }
+    }
+    None
+}

@@ -1,10 +1,12 @@
 //! Verus-verified structured executable certified verification-condition generator operating
 //! directly over `CoreProgram` (`Vec<CoreStmt>`) and `LaunchContract`.
 use crate::ir::{
-    dup_opt_linear_expr, duplicate_guards, AddrWidth, ArithObligation, BranchCond, BufferContract,
-    CacheHint, CheckDomain, CmpOp, CoreInst, CoreProgram, CoreStmt, LaunchContract, LinearCmp,
-    LinearExpr, LoopBound, ParityMode, SharedWriteSpec, SwizzleKind, TargetArch, Violation,
-    ViolationKind,
+    dup_linear_exprs, dup_opt_linear_cmp, dup_opt_linear_expr, duplicate_guards, AddrWidth,
+    ArithObligation, AtomicOp, AtomicScope, BranchCond, BufferContract, CacheHint, CheckDomain,
+    CmpOp, CoreInst, CoreProgram, CoreStmt, DType, LaunchContract, LinearCmp, LinearExpr,
+    LinearTerm, LoopBound, LoopKind, MmaKind, ParityMode, SharedHazardKind, SharedRegionContract,
+    SharedWriteSpec, SwizzleKind, TargetArch, TensorMapContract, TmaGlobalSpan, VarScope,
+    Violation, ViolationKind,
 };
 #[cfg(verus_only)]
 use crate::ir::{guards_eq, linear_expr_eq, loop_bound_eq, loop_bound_valid, opt_linear_expr_eq};
@@ -21,20 +23,49 @@ pub enum MbarrierParityState {
     Toggled,
 }
 
-/// Recorded shared-memory write tracked for pairwise WAW disjointness and must-init coverage.
+/// Byte-level shared-memory access footprint tracked for spatial disjointness obligations.
+#[derive(PartialEq, Eq, Debug)]
+struct SharedFootprint {
+    site_id: u32,
+    region_id: u32,
+    byte_offset: LinearExpr,
+    width_bytes: u32,
+    swizzle: SwizzleKind,
+    swizzle_row: Option<LinearExpr>,
+    guards: Vec<LinearCmp>,
+    is_cluster: bool,
+    atomic_op: Option<AtomicOp>,
+}
+
+/// Recorded shared-memory write tracked for pairwise WAW disjointness, async proxy readiness,
+/// and must-init coverage.
 #[derive(PartialEq, Eq, Debug)]
 struct PhaseWrite {
     region_id: u32,
     is_async: bool,
+    owner_mb: Option<u32>,
+    atomic_op: Option<AtomicOp>,
+    pre_bar_proxy_fenced: bool,
+    async_proxy_ready: bool,
     spec: SharedWriteSpec,
 }
 
-/// Per-`cp.async` group state uniting in-flight regions, writable global sources, and write specs.
+/// Per-`cp.async` group state uniting writable global sources and MAY/MUST shared write footprints.
 #[derive(PartialEq, Eq, Debug)]
 struct CpGroup {
-    may_regions: Vec<u32>,
     src_bufs: Vec<u32>,
-    writes: Vec<PhaseWrite>,
+    may_writes: Vec<PhaseWrite>,
+    must_writes: Vec<PhaseWrite>,
+}
+
+/// Per-`cp.async.bulk` (`TmaStore`) group state tracking issuer guard, global destinations, and
+/// shared source read footprints.
+#[derive(PartialEq, Eq, Debug)]
+struct BulkGroup {
+    issuer_guard: LinearCmp,
+    dst_bufs: Vec<u32>,
+    may_reads: Vec<SharedFootprint>,
+    read_only_waited: bool,
 }
 
 /// Per-`mbarrier` CTA/cluster tracking state (tx counts use checked non-saturating arithmetic).
@@ -45,20 +76,11 @@ struct MbarrierState {
     parity: MbarrierParityState,
     expected_tx_bytes: u32,
     submitted_tx_bytes: u32,
-    owned_regions: Vec<u32>,
-    owned_writes: Vec<PhaseWrite>,
+    may_writes: Vec<PhaseWrite>,
+    must_writes: Vec<PhaseWrite>,
 }
 
-/// Per-region CTA shared-memory MAY-hazard phase state.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-struct RegionState {
-    region_id: u32,
-    phase_read: bool,
-    sync_written: bool,
-    wait_needs_barrier: bool,
-}
-
-/// Recorded global memory access on a writable buffer for grid-wide DRF discharge.
+/// Recorded 2D global memory access on a writable buffer for grid-wide DRF discharge.
 #[derive(PartialEq, Eq, Debug)]
 struct GlobalAccess {
     site_id: u32,
@@ -69,10 +91,25 @@ struct GlobalAccess {
     width_elems: u32,
     guards: Vec<LinearCmp>,
     is_cp_async: bool,
+    atomic: Option<(AtomicOp, AtomicScope)>,
 }
 
-/// Abstract verification state separating per-thread state (`pdl_waited`, `terminated`, `open_cp`,
-/// `cp_fifo`) from CTA-shared state (`mbs`, `regions`, `phase_writes`, `waited_writes`,
+/// Recorded N-D tensor-map TMA global box access on a writable buffer for grid-wide DRF discharge.
+#[derive(PartialEq, Eq, Debug)]
+struct GlobalBoxAccess {
+    site_id: u32,
+    buf_id: u32,
+    is_store: bool,
+    dims: Vec<LinearExpr>,
+    coords: Vec<LinearExpr>,
+    box_dims: Vec<u32>,
+    elem_strides: Vec<u32>,
+    guards: Vec<LinearCmp>,
+}
+
+/// Abstract verification state separating per-thread async state (`pdl_waited`, `terminated`,
+/// `open_cp`, `cp_fifo`) from CTA-shared/TMA footprint state (`mbs`, `mbarrier_slots`,
+/// `open_bulk`, `bulk_fifo`, `phase_reads`, `unbarriered_waits`, `phase_writes`, `waited_writes`,
 /// `completed_writes`) and control-flow uniformity flags.
 #[derive(PartialEq, Eq, Debug)]
 struct AbstractState {
@@ -80,11 +117,17 @@ struct AbstractState {
     terminated: bool,
     in_uniform_ctx: bool,
     in_elect_one: bool,
+    elect_guard: Option<LinearCmp>,
     in_divergent_if: bool,
     open_cp: CpGroup,
     cp_fifo: Vec<CpGroup>,
+    open_bulk: Vec<SharedFootprint>,
+    open_bulk_bufs: Vec<u32>,
+    bulk_fifo: Vec<BulkGroup>,
     mbs: Vec<MbarrierState>,
-    regions: Vec<RegionState>,
+    mbarrier_slots: Vec<SharedFootprint>,
+    phase_reads: Vec<SharedFootprint>,
+    unbarriered_waits: Vec<SharedFootprint>,
     phase_writes: Vec<PhaseWrite>,
     waited_writes: Vec<PhaseWrite>,
     completed_writes: Vec<PhaseWrite>,
@@ -93,6 +136,18 @@ struct AbstractState {
 // --- Pure Specification Predicates ---
 pub open spec fn buffer_at(buffers: Seq<BufferContract>, buf_id: u32, idx: int) -> bool {
     0 <= idx < buffers.len() && buffers[idx].buf_id == buf_id
+}
+
+pub open spec fn shared_region_at(
+    regions: Seq<SharedRegionContract>,
+    region_id: u32,
+    idx: int,
+) -> bool {
+    0 <= idx < regions.len() && regions[idx].region_id == region_id
+}
+
+pub open spec fn tensor_map_at(maps: Seq<TensorMapContract>, map_id: u32, idx: int) -> bool {
+    0 <= idx < maps.len() && maps[idx].map_id == map_id
 }
 
 pub open spec fn launch_contract_valid(launch: &LaunchContract) -> bool {
@@ -105,22 +160,6 @@ pub open spec fn vec_u32_contains(v: Seq<u32>, target: u32) -> bool {
     exists|i: int| 0 <= i < v.len() && #[trigger] v[i] == target
 }
 
-spec fn spec_is_cp_in_flight(st: &AbstractState, region_id: u32) -> bool {
-    vec_u32_contains(st.open_cp.may_regions@, region_id) || exists|g: int|
-        0 <= g < st.cp_fifo@.len() && vec_u32_contains(
-            (#[trigger] st.cp_fifo@[g]).may_regions@,
-            region_id,
-        )
-}
-
-spec fn spec_is_mb_in_flight(st: &AbstractState, region_id: u32) -> bool {
-    exists|i: int|
-        0 <= i < st.mbs@.len() && vec_u32_contains(
-            (#[trigger] st.mbs@[i]).owned_regions@,
-            region_id,
-        )
-}
-
 spec fn spec_region_has_completed_write(st: &AbstractState, region_id: u32) -> bool {
     exists|i: int|
         0 <= i < st.completed_writes@.len() && (#[trigger] st.completed_writes@[i]).region_id
@@ -128,7 +167,9 @@ spec fn spec_region_has_completed_write(st: &AbstractState, region_id: u32) -> b
 }
 
 spec fn spec_exit_balanced(st: &AbstractState) -> bool {
-    st.open_cp.may_regions@.len() == 0 && st.cp_fifo@.len() == 0 && (forall|i: int|
+    st.open_cp.may_writes@.len() == 0 && st.cp_fifo@.len() == 0 && st.open_bulk@.len() == 0 && (
+    forall|b: int| 0 <= b < st.bulk_fifo@.len() ==> (#[trigger] st.bulk_fifo@[b]).read_only_waited)
+        && (forall|i: int|
         0 <= i < st.mbs@.len() ==> (#[trigger] st.mbs@[i]).expected_tx_bytes == 0
             && st.mbs@[i].submitted_tx_bytes == 0)
 }
@@ -136,7 +177,7 @@ spec fn spec_exit_balanced(st: &AbstractState) -> bool {
 /// Maximum structured control-flow nesting depth accepted by `verikernel-core`.
 pub const MAX_CONTROL_NESTING_DEPTH: usize = 64;
 
-// --- Verified State & Vector Helpers ---
+// --- Verified Vector & Footprint Helpers ---
 fn vec_u32_dup(v: &Vec<u32>) -> (res: Vec<u32>)
     ensures
         res@ == v@,
@@ -188,7 +229,10 @@ fn vec_u32_push_unique(v: &mut Vec<u32>, target: u32)
         v.push(target);
         proof {
             assert(v@[prev.len() as int] == target);
-            assert forall|x: u32| vec_u32_contains(prev, x) implies vec_u32_contains(v@, x) by {
+            assert forall|x: u32| #[trigger] vec_u32_contains(prev, x) implies vec_u32_contains(
+                v@,
+                x,
+            ) by {
                 let idx = choose|i: int| 0 <= i < prev.len() && prev[i] == x;
                 assert(v@[idx] == x);
             }
@@ -225,16 +269,157 @@ fn vec_u32_subset(sub: &Vec<u32>, sup: &Vec<u32>) -> (res: bool) {
     true
 }
 
-fn dup_phase_write(pw: &PhaseWrite) -> (res: PhaseWrite) {
-    PhaseWrite { region_id: pw.region_id, is_async: pw.is_async, spec: pw.spec.duplicate() }
+fn append_guards(dst: &mut Vec<LinearCmp>, src: &Vec<LinearCmp>) {
+    let mut i: usize = 0;
+    while i < src.len()
+        invariant
+            0 <= i <= src@.len(),
+        decreases src@.len() - i,
+    {
+        dst.push(src[i].duplicate());
+        i = i + 1;
+    }
 }
 
-fn dup_phase_writes(pws: &Vec<PhaseWrite>) -> (res: Vec<PhaseWrite>) {
+fn atomic_op_eq(a: AtomicOp, b: AtomicOp) -> (res: bool) {
+    matches!(
+        (a, b),
+        (AtomicOp::Add, AtomicOp::Add)
+            | (AtomicOp::Min, AtomicOp::Min)
+            | (AtomicOp::Max, AtomicOp::Max)
+            | (AtomicOp::And, AtomicOp::And)
+            | (AtomicOp::Or, AtomicOp::Or)
+            | (AtomicOp::Xor, AtomicOp::Xor)
+            | (AtomicOp::Exch, AtomicOp::Exch)
+            | (AtomicOp::Cas, AtomicOp::Cas)
+            | (AtomicOp::Inc, AtomicOp::Inc)
+            | (AtomicOp::Dec, AtomicOp::Dec)
+    )
+}
+
+fn opt_atomic_compatible(a: Option<AtomicOp>, b: Option<AtomicOp>) -> (res: bool) {
+    match (a, b) {
+        (Some(oa), Some(ob)) => oa.is_commutative() && atomic_op_eq(oa, ob),
+        _ => false,
+    }
+}
+
+fn dup_fp(fp: &SharedFootprint) -> (res: SharedFootprint) {
+    SharedFootprint {
+        site_id: fp.site_id,
+        region_id: fp.region_id,
+        byte_offset: fp.byte_offset.duplicate(),
+        width_bytes: fp.width_bytes,
+        swizzle: fp.swizzle,
+        swizzle_row: dup_opt_linear_expr(&fp.swizzle_row),
+        guards: duplicate_guards(&fp.guards),
+        is_cluster: fp.is_cluster,
+        atomic_op: fp.atomic_op,
+    }
+}
+
+fn dup_fps(fps: &Vec<SharedFootprint>) -> (res: Vec<SharedFootprint>)
+    ensures
+        res@.len() == fps@.len(),
+{
+    let mut out: Vec<SharedFootprint> = Vec::new();
+    let mut i: usize = 0;
+    while i < fps.len()
+        invariant
+            0 <= i <= fps@.len(),
+            out@.len() == i,
+        decreases fps@.len() - i,
+    {
+        out.push(dup_fp(&fps[i]));
+        i = i + 1;
+    }
+    out
+}
+
+fn has_fp(fps: &Vec<SharedFootprint>, site_id: u32, region_id: u32) -> (res: bool) {
+    let mut i: usize = 0;
+    while i < fps.len()
+        invariant
+            0 <= i <= fps@.len(),
+        decreases fps@.len() - i,
+    {
+        if fps[i].site_id == site_id && fps[i].region_id == region_id {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn push_fp_unique(fps: &mut Vec<SharedFootprint>, fp: SharedFootprint) {
+    if !has_fp(fps, fp.site_id, fp.region_id) {
+        fps.push(fp);
+    }
+}
+
+fn merge_fps(dst: &mut Vec<SharedFootprint>, src: &Vec<SharedFootprint>) {
+    let mut i: usize = 0;
+    while i < src.len()
+        invariant
+            0 <= i <= src@.len(),
+        decreases src@.len() - i,
+    {
+        push_fp_unique(dst, dup_fp(&src[i]));
+        i = i + 1;
+    }
+}
+
+fn fps_subset(sub: &Vec<SharedFootprint>, sup: &Vec<SharedFootprint>) -> (res: bool) {
+    let mut i: usize = 0;
+    while i < sub.len()
+        invariant
+            0 <= i <= sub@.len(),
+        decreases sub@.len() - i,
+    {
+        if !has_fp(sup, sub[i].site_id, sub[i].region_id) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn phase_write_to_fp(pw: &PhaseWrite) -> (res: SharedFootprint) {
+    SharedFootprint {
+        site_id: pw.spec.site_id,
+        region_id: pw.region_id,
+        byte_offset: pw.spec.byte_offset.duplicate(),
+        width_bytes: pw.spec.width_bytes,
+        swizzle: pw.spec.swizzle,
+        swizzle_row: dup_opt_linear_expr(&pw.spec.swizzle_row),
+        guards: duplicate_guards(&pw.spec.guards),
+        is_cluster: pw.spec.is_cluster,
+        atomic_op: pw.atomic_op,
+    }
+}
+
+fn dup_phase_write(pw: &PhaseWrite) -> (res: PhaseWrite) {
+    PhaseWrite {
+        region_id: pw.region_id,
+        is_async: pw.is_async,
+        owner_mb: pw.owner_mb,
+        atomic_op: pw.atomic_op,
+        pre_bar_proxy_fenced: pw.pre_bar_proxy_fenced,
+        async_proxy_ready: pw.async_proxy_ready,
+        spec: pw.spec.duplicate(),
+    }
+}
+
+fn dup_phase_writes(pws: &Vec<PhaseWrite>) -> (res: Vec<PhaseWrite>)
+    ensures
+        res@.len() == pws@.len(),
+{
     let mut out: Vec<PhaseWrite> = Vec::new();
     let mut i: usize = 0;
     while i < pws.len()
         invariant
             0 <= i <= pws@.len(),
+            out@.len() == i,
         decreases pws@.len() - i,
     {
         out.push(dup_phase_write(&pws[i]));
@@ -258,6 +443,27 @@ fn has_phase_write(pws: &Vec<PhaseWrite>, site_id: u32, region_id: u32) -> (res:
     false
 }
 
+fn find_phase_write(pws: &Vec<PhaseWrite>, site_id: u32, region_id: u32) -> (res: Option<usize>)
+    ensures
+        match res {
+            Some(idx) => 0 <= idx < pws@.len(),
+            None => true,
+        },
+{
+    let mut i: usize = 0;
+    while i < pws.len()
+        invariant
+            0 <= i <= pws@.len(),
+        decreases pws@.len() - i,
+    {
+        if pws[i].spec.site_id == site_id && pws[i].region_id == region_id {
+            return Some(i);
+        }
+        i = i + 1;
+    }
+    None
+}
+
 fn has_region_write(pws: &Vec<PhaseWrite>, region_id: u32) -> (res: bool)
     ensures
         res == (exists|i: int| 0 <= i < pws@.len() && (#[trigger] pws@[i]).region_id == region_id),
@@ -277,9 +483,67 @@ fn has_region_write(pws: &Vec<PhaseWrite>, region_id: u32) -> (res: bool)
     false
 }
 
+fn has_pending_region_write(st: &AbstractState, region_id: u32) -> (res: bool) {
+    if has_region_write(&st.phase_writes, region_id) || has_region_write(
+        &st.open_cp.may_writes,
+        region_id,
+    ) {
+        return true;
+    }
+    let mut u: usize = 0;
+    while u < st.unbarriered_waits.len()
+        invariant
+            0 <= u <= st.unbarriered_waits@.len(),
+        decreases st.unbarriered_waits@.len() - u,
+    {
+        if st.unbarriered_waits[u].region_id == region_id {
+            return true;
+        }
+        u = u + 1;
+    }
+    let mut i: usize = 0;
+    while i < st.cp_fifo.len()
+        invariant
+            0 <= i <= st.cp_fifo@.len(),
+        decreases st.cp_fifo@.len() - i,
+    {
+        if has_region_write(&st.cp_fifo[i].may_writes, region_id) {
+            return true;
+        }
+        i = i + 1;
+    }
+    let mut m: usize = 0;
+    while m < st.mbs.len()
+        invariant
+            0 <= m <= st.mbs@.len(),
+        decreases st.mbs@.len() - m,
+    {
+        if has_region_write(&st.mbs[m].may_writes, region_id) {
+            return true;
+        }
+        m = m + 1;
+    }
+    false
+}
+
 fn push_phase_write_unique(pws: &mut Vec<PhaseWrite>, pw: PhaseWrite) {
-    if !has_phase_write(pws, pw.spec.site_id, pw.region_id) {
-        pws.push(pw);
+    match find_phase_write(pws, pw.spec.site_id, pw.region_id) {
+        Some(idx) => {
+            // Preserve the strongest proxy-fenced flag when merging identical sites across branches.
+            let merged = PhaseWrite {
+                region_id: pws[idx].region_id,
+                is_async: pws[idx].is_async || pw.is_async,
+                owner_mb: pws[idx].owner_mb,
+                atomic_op: pws[idx].atomic_op,
+                pre_bar_proxy_fenced: pws[idx].pre_bar_proxy_fenced && pw.pre_bar_proxy_fenced,
+                async_proxy_ready: pws[idx].async_proxy_ready && pw.async_proxy_ready,
+                spec: pws[idx].spec.duplicate(),
+            };
+            pws.set(idx, merged);
+        },
+        None => {
+            pws.push(pw);
+        },
     }
 }
 
@@ -295,6 +559,44 @@ fn merge_phase_writes(dst: &mut Vec<PhaseWrite>, src: &Vec<PhaseWrite>) {
     }
 }
 
+fn promote_waited_on_barrier(completed: &mut Vec<PhaseWrite>, waited: &Vec<PhaseWrite>) {
+    let mut i: usize = 0;
+    while i < waited.len()
+        invariant
+            0 <= i <= waited@.len(),
+        decreases waited@.len() - i,
+    {
+        let w = &waited[i];
+        let promoted = PhaseWrite {
+            region_id: w.region_id,
+            is_async: w.is_async,
+            owner_mb: None,
+            atomic_op: w.atomic_op,
+            pre_bar_proxy_fenced: w.pre_bar_proxy_fenced,
+            async_proxy_ready: w.async_proxy_ready || w.pre_bar_proxy_fenced,
+            spec: w.spec.duplicate(),
+        };
+        match find_phase_write(completed, promoted.spec.site_id, promoted.region_id) {
+            Some(idx) => {
+                let upgraded = PhaseWrite {
+                    region_id: completed[idx].region_id,
+                    is_async: completed[idx].is_async,
+                    owner_mb: None,
+                    atomic_op: completed[idx].atomic_op,
+                    pre_bar_proxy_fenced: completed[idx].pre_bar_proxy_fenced
+                        || promoted.pre_bar_proxy_fenced,
+                    async_proxy_ready: completed[idx].async_proxy_ready
+                        || promoted.async_proxy_ready,
+                    spec: completed[idx].spec.duplicate(),
+                };
+                completed.set(idx, upgraded);
+            },
+            None => completed.push(promoted),
+        }
+        i = i + 1;
+    }
+}
+
 fn intersect_phase_writes(a: &Vec<PhaseWrite>, b: &Vec<PhaseWrite>) -> (res: Vec<PhaseWrite>) {
     let mut out: Vec<PhaseWrite> = Vec::new();
     let mut i: usize = 0;
@@ -303,8 +605,17 @@ fn intersect_phase_writes(a: &Vec<PhaseWrite>, b: &Vec<PhaseWrite>) -> (res: Vec
             0 <= i <= a@.len(),
         decreases a@.len() - i,
     {
-        if has_phase_write(b, a[i].spec.site_id, a[i].region_id) {
-            push_phase_write_unique(&mut out, dup_phase_write(&a[i]));
+        if let Some(bi) = find_phase_write(b, a[i].spec.site_id, a[i].region_id) {
+            let merged = PhaseWrite {
+                region_id: a[i].region_id,
+                is_async: a[i].is_async,
+                owner_mb: a[i].owner_mb,
+                atomic_op: a[i].atomic_op,
+                pre_bar_proxy_fenced: a[i].pre_bar_proxy_fenced && b[bi].pre_bar_proxy_fenced,
+                async_proxy_ready: a[i].async_proxy_ready && b[bi].async_proxy_ready,
+                spec: a[i].spec.duplicate(),
+            };
+            out.push(merged);
         }
         i = i + 1;
     }
@@ -320,6 +631,29 @@ fn phase_writes_subset(sub: &Vec<PhaseWrite>, sup: &Vec<PhaseWrite>) -> (res: bo
     {
         if !has_phase_write(sup, sub[i].spec.site_id, sub[i].region_id) {
             return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn must_writes_subset(inv: &Vec<PhaseWrite>, after: &Vec<PhaseWrite>) -> (res: bool) {
+    let mut i: usize = 0;
+    while i < inv.len()
+        invariant
+            0 <= i <= inv@.len(),
+        decreases inv@.len() - i,
+    {
+        match find_phase_write(after, inv[i].spec.site_id, inv[i].region_id) {
+            Some(ai) => {
+                if inv[i].async_proxy_ready && !after[ai].async_proxy_ready {
+                    return false;
+                }
+                if inv[i].pre_bar_proxy_fenced && !after[ai].pre_bar_proxy_fenced {
+                    return false;
+                }
+            },
+            None => return false,
         }
         i = i + 1;
     }
@@ -344,21 +678,83 @@ fn collect_region_write_specs(completed: &Vec<PhaseWrite>, region_id: u32) -> (r
     out
 }
 
+fn collect_proxy_ready_write_specs(completed: &Vec<PhaseWrite>, region_id: u32) -> (res: Vec<
+    SharedWriteSpec,
+>) {
+    let mut out: Vec<SharedWriteSpec> = Vec::new();
+    let mut i: usize = 0;
+    while i < completed.len()
+        invariant
+            0 <= i <= completed@.len(),
+        decreases completed@.len() - i,
+    {
+        if completed[i].region_id == region_id && completed[i].async_proxy_ready {
+            out.push(completed[i].spec.duplicate());
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn mark_completed_proxy_ready(completed: &mut Vec<PhaseWrite>) {
+    let mut i: usize = 0;
+    while i < completed.len()
+        invariant
+            0 <= i <= completed@.len(),
+        decreases completed@.len() - i,
+    {
+        let w = &completed[i];
+        let next = PhaseWrite {
+            region_id: w.region_id,
+            is_async: w.is_async,
+            owner_mb: w.owner_mb,
+            atomic_op: w.atomic_op,
+            pre_bar_proxy_fenced: w.pre_bar_proxy_fenced,
+            async_proxy_ready: true,
+            spec: w.spec.duplicate(),
+        };
+        completed.set(i, next);
+        i = i + 1;
+    }
+}
+
+fn mark_pre_bar_proxy_fenced(pws: &mut Vec<PhaseWrite>) {
+    let mut i: usize = 0;
+    while i < pws.len()
+        invariant
+            0 <= i <= pws@.len(),
+        decreases pws@.len() - i,
+    {
+        let w = &pws[i];
+        let next = PhaseWrite {
+            region_id: w.region_id,
+            is_async: w.is_async,
+            owner_mb: w.owner_mb,
+            atomic_op: w.atomic_op,
+            pre_bar_proxy_fenced: true,
+            async_proxy_ready: w.async_proxy_ready,
+            spec: w.spec.duplicate(),
+        };
+        pws.set(i, next);
+        i = i + 1;
+    }
+}
+
 fn empty_cp_group() -> (res: CpGroup)
     ensures
-        res.may_regions@.len() == 0,
+        res.may_writes@.len() == 0,
 {
-    CpGroup { may_regions: Vec::new(), src_bufs: Vec::new(), writes: Vec::new() }
+    CpGroup { src_bufs: Vec::new(), may_writes: Vec::new(), must_writes: Vec::new() }
 }
 
 fn dup_cp_group(grp: &CpGroup) -> (res: CpGroup)
     ensures
-        res.may_regions@ == grp.may_regions@,
+        res.may_writes@.len() == grp.may_writes@.len(),
 {
     CpGroup {
-        may_regions: vec_u32_dup(&grp.may_regions),
         src_bufs: vec_u32_dup(&grp.src_bufs),
-        writes: dup_phase_writes(&grp.writes),
+        may_writes: dup_phase_writes(&grp.may_writes),
+        must_writes: dup_phase_writes(&grp.must_writes),
     }
 }
 
@@ -375,6 +771,36 @@ fn dup_cp_fifo(fifo: &Vec<CpGroup>) -> (res: Vec<CpGroup>)
         decreases fifo@.len() - i,
     {
         out.push(dup_cp_group(&fifo[i]));
+        i = i + 1;
+    }
+    out
+}
+
+fn dup_bulk_group(grp: &BulkGroup) -> (res: BulkGroup)
+    ensures
+        res.read_only_waited == grp.read_only_waited,
+{
+    BulkGroup {
+        issuer_guard: grp.issuer_guard.duplicate(),
+        dst_bufs: vec_u32_dup(&grp.dst_bufs),
+        may_reads: dup_fps(&grp.may_reads),
+        read_only_waited: grp.read_only_waited,
+    }
+}
+
+fn dup_bulk_fifo(fifo: &Vec<BulkGroup>) -> (res: Vec<BulkGroup>)
+    ensures
+        res@.len() == fifo@.len(),
+{
+    let mut out: Vec<BulkGroup> = Vec::new();
+    let mut i: usize = 0;
+    while i < fifo.len()
+        invariant
+            0 <= i <= fifo@.len(),
+            out@.len() == i,
+        decreases fifo@.len() - i,
+    {
+        out.push(dup_bulk_group(&fifo[i]));
         i = i + 1;
     }
     out
@@ -399,33 +825,11 @@ fn dup_mbs(mbs: &Vec<MbarrierState>) -> (res: Vec<MbarrierState>)
                 parity: mbs[i].parity,
                 expected_tx_bytes: mbs[i].expected_tx_bytes,
                 submitted_tx_bytes: mbs[i].submitted_tx_bytes,
-                owned_regions: vec_u32_dup(&mbs[i].owned_regions),
-                owned_writes: dup_phase_writes(&mbs[i].owned_writes),
+                may_writes: dup_phase_writes(&mbs[i].may_writes),
+                must_writes: dup_phase_writes(&mbs[i].must_writes),
             },
         );
         i = i + 1;
-    }
-    out
-}
-
-fn dup_regions(regions: &Vec<RegionState>) -> (res: Vec<RegionState>)
-    ensures
-        res@ == regions@,
-{
-    let mut out: Vec<RegionState> = Vec::new();
-    let mut i: usize = 0;
-    while i < regions.len()
-        invariant
-            0 <= i <= regions@.len(),
-            out@.len() == i,
-            forall|j: int| 0 <= j < i ==> #[trigger] out@[j] == regions@[j],
-        decreases regions@.len() - i,
-    {
-        out.push(regions[i]);
-        i = i + 1;
-    }
-    proof {
-        assert(out@ =~= regions@);
     }
     out
 }
@@ -446,40 +850,6 @@ fn clear_sync_phase_writes(pws: &mut Vec<PhaseWrite>) {
     *pws = kept;
 }
 
-fn clear_cluster_barrier_phase_writes(pws: &mut Vec<PhaseWrite>, mbs: &Vec<MbarrierState>) {
-    let mut kept: Vec<PhaseWrite> = Vec::new();
-    let mut i: usize = 0;
-    while i < pws.len()
-        invariant
-            0 <= i <= pws@.len(),
-        decreases pws@.len() - i,
-    {
-        if pws[i].is_async && (!pws[i].spec.is_cluster || is_region_owned_by_mbs(
-            mbs,
-            pws[i].region_id,
-        )) {
-            kept.push(dup_phase_write(&pws[i]));
-        }
-        i = i + 1;
-    }
-    *pws = kept;
-}
-
-fn is_region_owned_by_mbs(mbs: &Vec<MbarrierState>, region_id: u32) -> (res: bool) {
-    let mut i: usize = 0;
-    while i < mbs.len()
-        invariant
-            0 <= i <= mbs@.len(),
-        decreases mbs@.len() - i,
-    {
-        if vec_u32_has(&mbs[i].owned_regions, region_id) {
-            return true;
-        }
-        i = i + 1;
-    }
-    false
-}
-
 fn clear_cp_async_phase_writes(pws: &mut Vec<PhaseWrite>) {
     let mut kept: Vec<PhaseWrite> = Vec::new();
     let mut i: usize = 0;
@@ -488,7 +858,7 @@ fn clear_cp_async_phase_writes(pws: &mut Vec<PhaseWrite>) {
             0 <= i <= pws@.len(),
         decreases pws@.len() - i,
     {
-        if !(pws[i].is_async && !pws[i].spec.is_cluster) {
+        if !(pws[i].is_async && pws[i].owner_mb.is_none()) {
             kept.push(dup_phase_write(&pws[i]));
         }
         i = i + 1;
@@ -496,7 +866,7 @@ fn clear_cp_async_phase_writes(pws: &mut Vec<PhaseWrite>) {
     *pws = kept;
 }
 
-fn clear_mbarrier_region_phase_writes(pws: &mut Vec<PhaseWrite>, region_id: u32) {
+fn clear_mbarrier_phase_writes(pws: &mut Vec<PhaseWrite>, mb_id: u32) {
     let mut kept: Vec<PhaseWrite> = Vec::new();
     let mut i: usize = 0;
     while i < pws.len()
@@ -504,7 +874,11 @@ fn clear_mbarrier_region_phase_writes(pws: &mut Vec<PhaseWrite>, region_id: u32)
             0 <= i <= pws@.len(),
         decreases pws@.len() - i,
     {
-        if !(pws[i].spec.is_cluster && pws[i].region_id == region_id) {
+        let keep = match pws[i].owner_mb {
+            Some(id) => id != mb_id,
+            None => true,
+        };
+        if keep {
             kept.push(dup_phase_write(&pws[i]));
         }
         i = i + 1;
@@ -512,9 +886,81 @@ fn clear_mbarrier_region_phase_writes(pws: &mut Vec<PhaseWrite>, region_id: u32)
     *pws = kept;
 }
 
-fn emit_pairwise_write_disjoint(
-    cur: &PhaseWrite,
-    existing: &Vec<PhaseWrite>,
+fn clear_cluster_barrier_phase_writes(pws: &mut Vec<PhaseWrite>, mbs: &Vec<MbarrierState>) {
+    let mut kept: Vec<PhaseWrite> = Vec::new();
+    let mut i: usize = 0;
+    while i < pws.len()
+        invariant
+            0 <= i <= pws@.len(),
+        decreases pws@.len() - i,
+    {
+        let keep = if !pws[i].is_async {
+            false
+        } else {
+            match pws[i].owner_mb {
+                Some(mb_id) => match find_mbarrier(mbs, mb_id) {
+                    Some(mi) => !mbs[mi].may_writes.is_empty(),
+                    None => false,
+                },
+                None => true,
+            }
+        };
+        if keep {
+            kept.push(dup_phase_write(&pws[i]));
+        }
+        i = i + 1;
+    }
+    *pws = kept;
+}
+
+// --- Shared Spatial Disjointness Obligation Emitters ---
+fn emit_shared_disjoint_pair(
+    site_id: u32,
+    hazard: SharedHazardKind,
+    cur: &SharedFootprint,
+    other: &SharedFootprint,
+    require_distinct_threads: bool,
+    atomic_same_addr_ok: bool,
+    obligations: &mut Vec<ArithObligation>,
+)
+    ensures
+        old(obligations)@.len() <= final(obligations)@.len(),
+        forall|oi: int|
+            0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
+                obligations,
+            )@[oi],
+{
+    if cur.region_id == other.region_id {
+        obligations.push(
+            ArithObligation::SharedAccessDisjoint {
+                site_id,
+                hazard,
+                region_id: cur.region_id,
+                byte_offset: cur.byte_offset.duplicate(),
+                width_bytes: cur.width_bytes,
+                swizzle: cur.swizzle,
+                swizzle_row: dup_opt_linear_expr(&cur.swizzle_row),
+                guards: duplicate_guards(&cur.guards),
+                other_site_id: other.site_id,
+                other_byte_offset: other.byte_offset.duplicate(),
+                other_width_bytes: other.width_bytes,
+                other_swizzle: other.swizzle,
+                other_swizzle_row: dup_opt_linear_expr(&other.swizzle_row),
+                other_guards: duplicate_guards(&other.guards),
+                is_cluster: cur.is_cluster || other.is_cluster,
+                require_distinct_threads,
+                atomic_same_addr_ok,
+            },
+        );
+    }
+}
+
+fn emit_fp_vs_fps(
+    site_id: u32,
+    hazard: SharedHazardKind,
+    cur: &SharedFootprint,
+    others: &Vec<SharedFootprint>,
+    require_distinct_threads: bool,
     obligations: &mut Vec<ArithObligation>,
 )
     ensures
@@ -526,40 +972,197 @@ fn emit_pairwise_write_disjoint(
 {
     let ghost init_len = obligations@.len();
     let mut i: usize = 0;
-    while i < existing.len()
+    while i < others.len()
         invariant
-            0 <= i <= existing@.len(),
+            0 <= i <= others@.len(),
             init_len <= obligations@.len(),
             forall|oi: int|
                 0 <= oi < init_len ==> #[trigger] obligations@[oi] == old(obligations)@[oi],
-        decreases existing@.len() - i,
+        decreases others@.len() - i,
     {
-        let pw = &existing[i];
+        emit_shared_disjoint_pair(
+            site_id,
+            hazard,
+            cur,
+            &others[i],
+            require_distinct_threads,
+            false,
+            obligations,
+        );
+        i = i + 1;
+    }
+}
+
+fn emit_fp_vs_writes(
+    site_id: u32,
+    hazard: SharedHazardKind,
+    cur: &SharedFootprint,
+    cur_is_async: bool,
+    writes: &Vec<PhaseWrite>,
+    allow_atomic_compat: bool,
+    force_include_same_thread: bool,
+    obligations: &mut Vec<ArithObligation>,
+)
+    ensures
+        old(obligations)@.len() <= final(obligations)@.len(),
+        forall|oi: int|
+            0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
+                obligations,
+            )@[oi],
+{
+    let ghost init_len = obligations@.len();
+    let mut i: usize = 0;
+    while i < writes.len()
+        invariant
+            0 <= i <= writes@.len(),
+            init_len <= obligations@.len(),
+            forall|oi: int|
+                0 <= oi < init_len ==> #[trigger] obligations@[oi] == old(obligations)@[oi],
+        decreases writes@.len() - i,
+    {
+        let pw = &writes[i];
         if pw.region_id == cur.region_id {
-            obligations.push(
-                ArithObligation::SharedWriteDisjoint {
-                    site_id: cur.spec.site_id,
-                    region_id: cur.region_id,
-                    byte_offset: cur.spec.byte_offset.duplicate(),
-                    width_bytes: cur.spec.width_bytes,
-                    swizzle: cur.spec.swizzle,
-                    swizzle_row: dup_opt_linear_expr(&cur.spec.swizzle_row),
-                    guards: duplicate_guards(&cur.spec.guards),
-                    other_byte_offset: pw.spec.byte_offset.duplicate(),
-                    other_width_bytes: pw.spec.width_bytes,
-                    other_swizzle: pw.spec.swizzle,
-                    other_swizzle_row: dup_opt_linear_expr(&pw.spec.swizzle_row),
-                    other_guards: duplicate_guards(&pw.spec.guards),
-                    is_cluster: cur.spec.is_cluster || pw.spec.is_cluster,
-                    require_distinct_threads: !(cur.is_async && pw.is_async),
-                },
+            let other = phase_write_to_fp(pw);
+            let same_addr_ok = allow_atomic_compat && cur.width_bytes == other.width_bytes
+                && opt_atomic_compatible(cur.atomic_op, pw.atomic_op);
+            let req_distinct = !force_include_same_thread && !(cur_is_async && pw.is_async);
+            emit_shared_disjoint_pair(
+                site_id,
+                hazard,
+                cur,
+                &other,
+                req_distinct,
+                same_addr_ok,
+                obligations,
             );
         }
         i = i + 1;
     }
 }
 
-fn emit_cross_branch_write_disjoint(
+/// Checks `cur` against all in-flight async writes (`open_cp` optionally, `cp_fifo`, `mbs`) and
+/// optionally in-flight TMA S2G reads (`open_bulk`, non-read-waited `bulk_fifo`), plus
+/// `unbarriered_waits` and `mbarrier_slots`.
+fn emit_shared_async_and_mbar_hazards(
+    site_id: u32,
+    cur: &SharedFootprint,
+    include_open_cp: bool,
+    include_bulk_reads: bool,
+    st: &AbstractState,
+    obligations: &mut Vec<ArithObligation>,
+)
+    ensures
+        old(obligations)@.len() <= final(obligations)@.len(),
+        forall|oi: int|
+            0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
+                obligations,
+            )@[oi],
+{
+    let ghost init_len = obligations@.len();
+    if include_open_cp {
+        emit_fp_vs_writes(
+            site_id,
+            SharedHazardKind::InFlightAccess,
+            cur,
+            false,
+            &st.open_cp.may_writes,
+            false,
+            true,
+            obligations,
+        );
+    }
+    let mut g: usize = 0;
+    while g < st.cp_fifo.len()
+        invariant
+            0 <= g <= st.cp_fifo@.len(),
+            init_len <= obligations@.len(),
+            forall|oi: int|
+                0 <= oi < init_len ==> #[trigger] obligations@[oi] == old(obligations)@[oi],
+        decreases st.cp_fifo@.len() - g,
+    {
+        emit_fp_vs_writes(
+            site_id,
+            SharedHazardKind::InFlightAccess,
+            cur,
+            false,
+            &st.cp_fifo[g].may_writes,
+            false,
+            true,
+            obligations,
+        );
+        g = g + 1;
+    }
+    let mut m: usize = 0;
+    while m < st.mbs.len()
+        invariant
+            0 <= m <= st.mbs@.len(),
+            init_len <= obligations@.len(),
+            forall|oi: int|
+                0 <= oi < init_len ==> #[trigger] obligations@[oi] == old(obligations)@[oi],
+        decreases st.mbs@.len() - m,
+    {
+        emit_fp_vs_writes(
+            site_id,
+            SharedHazardKind::InFlightAccess,
+            cur,
+            false,
+            &st.mbs[m].may_writes,
+            false,
+            true,
+            obligations,
+        );
+        m = m + 1;
+    }
+    if include_bulk_reads {
+        emit_fp_vs_fps(
+            site_id,
+            SharedHazardKind::InFlightAccess,
+            cur,
+            &st.open_bulk,
+            false,
+            obligations,
+        );
+        let mut b: usize = 0;
+        while b < st.bulk_fifo.len()
+            invariant
+                0 <= b <= st.bulk_fifo@.len(),
+                init_len <= obligations@.len(),
+                forall|oi: int|
+                    0 <= oi < init_len ==> #[trigger] obligations@[oi] == old(obligations)@[oi],
+            decreases st.bulk_fifo@.len() - b,
+        {
+            if !st.bulk_fifo[b].read_only_waited {
+                emit_fp_vs_fps(
+                    site_id,
+                    SharedHazardKind::InFlightAccess,
+                    cur,
+                    &st.bulk_fifo[b].may_reads,
+                    false,
+                    obligations,
+                );
+            }
+            b = b + 1;
+        }
+    }
+    emit_fp_vs_fps(
+        site_id,
+        SharedHazardKind::NeedsBarrier,
+        cur,
+        &st.unbarriered_waits,
+        false,
+        obligations,
+    );
+    emit_fp_vs_fps(
+        site_id,
+        SharedHazardKind::MbarrierOverlap,
+        cur,
+        &st.mbarrier_slots,
+        false,
+        obligations,
+    );
+}
+
+fn emit_cross_branch_disjoint(
     base: &AbstractState,
     then_st: &AbstractState,
     else_st: &AbstractState,
@@ -574,6 +1177,7 @@ fn emit_cross_branch_write_disjoint(
             )@[oi],
 {
     let ghost init_len = obligations@.len();
+    // 1. Write-vs-Write across divergent arms.
     let mut ti: usize = 0;
     while ti < then_st.phase_writes.len()
         invariant
@@ -585,6 +1189,7 @@ fn emit_cross_branch_write_disjoint(
     {
         let wt = &then_st.phase_writes[ti];
         if !has_phase_write(&base.phase_writes, wt.spec.site_id, wt.region_id) {
+            let wt_fp = phase_write_to_fp(wt);
             let mut ei: usize = 0;
             while ei < else_st.phase_writes.len()
                 invariant
@@ -601,32 +1206,100 @@ fn emit_cross_branch_write_disjoint(
                     we.spec.site_id,
                     we.region_id,
                 ) {
-                    obligations.push(
-                        ArithObligation::SharedWriteDisjoint {
-                            site_id,
-                            region_id: wt.region_id,
-                            byte_offset: wt.spec.byte_offset.duplicate(),
-                            width_bytes: wt.spec.width_bytes,
-                            swizzle: wt.spec.swizzle,
-                            swizzle_row: dup_opt_linear_expr(&wt.spec.swizzle_row),
-                            guards: duplicate_guards(&wt.spec.guards),
-                            other_byte_offset: we.spec.byte_offset.duplicate(),
-                            other_width_bytes: we.spec.width_bytes,
-                            other_swizzle: we.spec.swizzle,
-                            other_swizzle_row: dup_opt_linear_expr(&we.spec.swizzle_row),
-                            other_guards: duplicate_guards(&we.spec.guards),
-                            is_cluster: wt.spec.is_cluster || we.spec.is_cluster,
-                            require_distinct_threads: !(wt.is_async && we.is_async),
-                        },
+                    let we_fp = phase_write_to_fp(we);
+                    let same_addr_ok = wt.spec.width_bytes == we.spec.width_bytes
+                        && opt_atomic_compatible(wt.atomic_op, we.atomic_op);
+                    emit_shared_disjoint_pair(
+                        site_id,
+                        SharedHazardKind::WriteDisjoint,
+                        &wt_fp,
+                        &we_fp,
+                        !(wt.is_async && we.is_async),
+                        same_addr_ok,
+                        obligations,
                     );
                 }
                 ei = ei + 1;
             }
+            // 2. Then-Write vs Else-Read (DataRace).
+            let mut er: usize = 0;
+            while er < else_st.phase_reads.len()
+                invariant
+                    0 <= er <= else_st.phase_reads@.len(),
+                    ti < then_st.phase_writes@.len(),
+                    init_len <= obligations@.len(),
+                    forall|oi: int|
+                        0 <= oi < init_len ==> #[trigger] obligations@[oi] == old(obligations)@[oi],
+                decreases else_st.phase_reads@.len() - er,
+            {
+                let re = &else_st.phase_reads[er];
+                if re.region_id == wt.region_id && !has_fp(
+                    &base.phase_reads,
+                    re.site_id,
+                    re.region_id,
+                ) {
+                    emit_shared_disjoint_pair(
+                        site_id,
+                        SharedHazardKind::DataRace,
+                        &wt_fp,
+                        re,
+                        true,
+                        false,
+                        obligations,
+                    );
+                }
+                er = er + 1;
+            }
         }
         ti = ti + 1;
     }
+    // 3. Else-Write vs Then-Read (DataRace).
+    let mut ei2: usize = 0;
+    while ei2 < else_st.phase_writes.len()
+        invariant
+            0 <= ei2 <= else_st.phase_writes@.len(),
+            init_len <= obligations@.len(),
+            forall|oi: int|
+                0 <= oi < init_len ==> #[trigger] obligations@[oi] == old(obligations)@[oi],
+        decreases else_st.phase_writes@.len() - ei2,
+    {
+        let we = &else_st.phase_writes[ei2];
+        if !has_phase_write(&base.phase_writes, we.spec.site_id, we.region_id) {
+            let we_fp = phase_write_to_fp(we);
+            let mut tr: usize = 0;
+            while tr < then_st.phase_reads.len()
+                invariant
+                    0 <= tr <= then_st.phase_reads@.len(),
+                    ei2 < else_st.phase_writes@.len(),
+                    init_len <= obligations@.len(),
+                    forall|oi: int|
+                        0 <= oi < init_len ==> #[trigger] obligations@[oi] == old(obligations)@[oi],
+                decreases then_st.phase_reads@.len() - tr,
+            {
+                let rt = &then_st.phase_reads[tr];
+                if rt.region_id == we.region_id && !has_fp(
+                    &base.phase_reads,
+                    rt.site_id,
+                    rt.region_id,
+                ) {
+                    emit_shared_disjoint_pair(
+                        site_id,
+                        SharedHazardKind::DataRace,
+                        &we_fp,
+                        rt,
+                        true,
+                        false,
+                        obligations,
+                    );
+                }
+                tr = tr + 1;
+            }
+        }
+        ei2 = ei2 + 1;
+    }
 }
 
+// --- Global DRF Helpers (2D & N-D TMA Box) ---
 fn has_global_access(gas: &Vec<GlobalAccess>, site_id: u32, buf_id: u32, is_store: bool) -> (res:
     bool) {
     let mut i: usize = 0;
@@ -636,6 +1309,22 @@ fn has_global_access(gas: &Vec<GlobalAccess>, site_id: u32, buf_id: u32, is_stor
         decreases gas@.len() - i,
     {
         if gas[i].site_id == site_id && gas[i].buf_id == buf_id && gas[i].is_store == is_store {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+fn has_global_box(gbox: &Vec<GlobalBoxAccess>, site_id: u32, buf_id: u32, is_store: bool) -> (res:
+    bool) {
+    let mut i: usize = 0;
+    while i < gbox.len()
+        invariant
+            0 <= i <= gbox@.len(),
+        decreases gbox@.len() - i,
+    {
+        if gbox[i].site_id == site_id && gbox[i].buf_id == buf_id && gbox[i].is_store == is_store {
             return true;
         }
         i = i + 1;
@@ -661,6 +1350,118 @@ fn is_cp_src_in_flight(st: &AbstractState, buf_id: u32) -> (res: bool) {
     false
 }
 
+fn is_bulk_dst_in_flight(st: &AbstractState, buf_id: u32) -> (res: bool) {
+    if vec_u32_has(&st.open_bulk_bufs, buf_id) {
+        return true;
+    }
+    let mut b: usize = 0;
+    while b < st.bulk_fifo.len()
+        invariant
+            0 <= b <= st.bulk_fifo@.len(),
+        decreases st.bulk_fifo@.len() - b,
+    {
+        if vec_u32_has(&st.bulk_fifo[b].dst_bufs, buf_id) {
+            return true;
+        }
+        b = b + 1;
+    }
+    false
+}
+
+fn global_atomic_compat_scope(
+    a: Option<(AtomicOp, AtomicScope)>,
+    b: Option<(AtomicOp, AtomicScope)>,
+    width_a: u32,
+    width_b: u32,
+) -> (res: Option<AtomicScope>) {
+    if width_a != width_b {
+        return None;
+    }
+    match (a, b) {
+        (Some((oa, sa)), Some((ob, sb))) => {
+            if oa.is_commutative() && atomic_op_eq(oa, ob) {
+                Some(sa.min_scope(sb))
+            } else {
+                None
+            }
+        },
+        _ => None,
+    }
+}
+
+fn emit_2d_vs_gbox(
+    site_id: u32,
+    buf_id: u32,
+    is_store: bool,
+    row: &LinearExpr,
+    col: &LinearExpr,
+    width_elems: u32,
+    guards: &Vec<LinearCmp>,
+    bulk_dst_active: bool,
+    gbox: &Vec<GlobalBoxAccess>,
+    obligations: &mut Vec<ArithObligation>,
+) -> (res: Result<(), Violation>)
+    ensures
+        res is Ok ==> (old(obligations)@.len() <= final(obligations)@.len() && (forall|oi: int|
+            0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
+                obligations,
+            )@[oi])),
+{
+    let ghost init_len = obligations@.len();
+    let mut i: usize = 0;
+    while i < gbox.len()
+        invariant
+            0 <= i <= gbox@.len(),
+            init_len <= obligations@.len(),
+            forall|oi: int|
+                0 <= oi < init_len ==> #[trigger] obligations@[oi] == old(obligations)@[oi],
+        decreases gbox@.len() - i,
+    {
+        let prev = &gbox[i];
+        if prev.buf_id == buf_id && (is_store || prev.is_store) {
+            if prev.dims.len() != 2 {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Memory,
+                        kind: ViolationKind::IncompatibleGlobalView,
+                        site_id,
+                    },
+                );
+            }
+            let mut coords: Vec<LinearExpr> = Vec::new();
+            coords.push(col.duplicate());
+            coords.push(row.duplicate());
+            let mut bdims: Vec<u32> = Vec::new();
+            bdims.push(width_elems);
+            bdims.push(1);
+            let mut est: Vec<u32> = Vec::new();
+            est.push(1);
+            est.push(1);
+            let same_thread_hazard = prev.is_store && bulk_dst_active;
+            obligations.push(
+                ArithObligation::GlobalBoxDisjoint {
+                    site_id,
+                    buf_id,
+                    dims: dup_linear_exprs(&prev.dims),
+                    coords,
+                    box_dims: bdims,
+                    elem_strides: est,
+                    guards: duplicate_guards(guards),
+                    other_site_id: prev.site_id,
+                    other_coords: dup_linear_exprs(&prev.coords),
+                    other_box_dims: vec_u32_dup(&prev.box_dims),
+                    other_elem_strides: vec_u32_dup(&prev.elem_strides),
+                    other_guards: duplicate_guards(&prev.guards),
+                    is_waw: is_store && prev.is_store,
+                    require_distinct_threads: !same_thread_hazard,
+                },
+            );
+        }
+        i = i + 1;
+    }
+    Ok(())
+}
+
 fn emit_global_store_disjoint(
     site_id: u32,
     buf_id: u32,
@@ -669,17 +1470,20 @@ fn emit_global_store_disjoint(
     width_elems: u32,
     guards: &Vec<LinearCmp>,
     cp_src_active: bool,
+    bulk_dst_active: bool,
+    atomic: Option<(AtomicOp, AtomicScope)>,
     gas: &mut Vec<GlobalAccess>,
+    gbox: &Vec<GlobalBoxAccess>,
     obligations: &mut Vec<ArithObligation>,
-)
+) -> (res: Result<(), Violation>)
     ensures
-        old(obligations)@.len() <= final(obligations)@.len(),
-        forall|oi: int|
+        res is Ok ==> (old(obligations)@.len() <= final(obligations)@.len() && (forall|oi: int|
             0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
                 obligations,
-            )@[oi],
+            )@[oi])),
 {
     let ghost init_len = obligations@.len();
+    let self_atomic_scope = global_atomic_compat_scope(atomic, atomic, width_elems, width_elems);
     obligations.push(
         ArithObligation::GlobalAccessDisjoint {
             site_id,
@@ -695,6 +1499,7 @@ fn emit_global_store_disjoint(
             other_guards: duplicate_guards(guards),
             is_waw: true,
             require_distinct_threads: true,
+            atomic_same_addr_scope: self_atomic_scope,
         },
     );
     let mut i: usize = 0;
@@ -709,6 +1514,12 @@ fn emit_global_store_disjoint(
         let prev = &gas[i];
         if prev.buf_id == buf_id && !(prev.site_id == site_id && prev.is_store) {
             let same_thread_async_hazard = prev.is_cp_async && cp_src_active;
+            let compat = global_atomic_compat_scope(
+                atomic,
+                prev.atomic,
+                width_elems,
+                prev.width_elems,
+            );
             obligations.push(
                 ArithObligation::GlobalAccessDisjoint {
                     site_id,
@@ -724,11 +1535,24 @@ fn emit_global_store_disjoint(
                     other_guards: duplicate_guards(&prev.guards),
                     is_waw: prev.is_store,
                     require_distinct_threads: !same_thread_async_hazard,
+                    atomic_same_addr_scope: compat,
                 },
             );
         }
         i = i + 1;
     }
+    emit_2d_vs_gbox(
+        site_id,
+        buf_id,
+        true,
+        row,
+        col,
+        width_elems,
+        guards,
+        bulk_dst_active,
+        gbox,
+        obligations,
+    )?;
     if !has_global_access(gas, site_id, buf_id, true) {
         gas.push(
             GlobalAccess {
@@ -740,9 +1564,11 @@ fn emit_global_store_disjoint(
                 width_elems,
                 guards: duplicate_guards(guards),
                 is_cp_async: false,
+                atomic,
             },
         );
     }
+    Ok(())
 }
 
 fn emit_global_load_disjoint(
@@ -753,15 +1579,16 @@ fn emit_global_load_disjoint(
     width_elems: u32,
     guards: &Vec<LinearCmp>,
     is_cp_async: bool,
+    bulk_dst_active: bool,
     gas: &mut Vec<GlobalAccess>,
+    gbox: &Vec<GlobalBoxAccess>,
     obligations: &mut Vec<ArithObligation>,
-)
+) -> (res: Result<(), Violation>)
     ensures
-        old(obligations)@.len() <= final(obligations)@.len(),
-        forall|oi: int|
+        res is Ok ==> (old(obligations)@.len() <= final(obligations)@.len() && (forall|oi: int|
             0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
                 obligations,
-            )@[oi],
+            )@[oi])),
 {
     let ghost init_len = obligations@.len();
     let mut i: usize = 0;
@@ -790,11 +1617,24 @@ fn emit_global_load_disjoint(
                     other_guards: duplicate_guards(&prev.guards),
                     is_waw: false,
                     require_distinct_threads: true,
+                    atomic_same_addr_scope: None,
                 },
             );
         }
         i = i + 1;
     }
+    emit_2d_vs_gbox(
+        site_id,
+        buf_id,
+        false,
+        row,
+        col,
+        width_elems,
+        guards,
+        bulk_dst_active,
+        gbox,
+        obligations,
+    )?;
     if !has_global_access(gas, site_id, buf_id, false) {
         gas.push(
             GlobalAccess {
@@ -806,11 +1646,388 @@ fn emit_global_load_disjoint(
                 width_elems,
                 guards: duplicate_guards(guards),
                 is_cp_async,
+                atomic: None,
             },
         );
     }
+    Ok(())
 }
 
+fn emit_global_box_disjoint(
+    site_id: u32,
+    buf_id: u32,
+    is_store: bool,
+    dims: &Vec<LinearExpr>,
+    coords: &Vec<LinearExpr>,
+    box_dims: &Vec<u32>,
+    elem_strides: &Vec<u32>,
+    guards: &Vec<LinearCmp>,
+    cp_src_active: bool,
+    bulk_dst_active: bool,
+    gas: &Vec<GlobalAccess>,
+    gbox: &mut Vec<GlobalBoxAccess>,
+    obligations: &mut Vec<ArithObligation>,
+) -> (res: Result<(), Violation>)
+    ensures
+        res is Ok ==> (old(obligations)@.len() <= final(obligations)@.len() && (forall|oi: int|
+            0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
+                obligations,
+            )@[oi])),
+{
+    let ghost init_len = obligations@.len();
+    if is_store {
+        obligations.push(
+            ArithObligation::GlobalBoxDisjoint {
+                site_id,
+                buf_id,
+                dims: dup_linear_exprs(dims),
+                coords: dup_linear_exprs(coords),
+                box_dims: vec_u32_dup(box_dims),
+                elem_strides: vec_u32_dup(elem_strides),
+                guards: duplicate_guards(guards),
+                other_site_id: site_id,
+                other_coords: dup_linear_exprs(coords),
+                other_box_dims: vec_u32_dup(box_dims),
+                other_elem_strides: vec_u32_dup(elem_strides),
+                other_guards: duplicate_guards(guards),
+                is_waw: true,
+                require_distinct_threads: true,
+            },
+        );
+    }
+    let mut i: usize = 0;
+    while i < gbox.len()
+        invariant
+            0 <= i <= gbox@.len(),
+            init_len <= obligations@.len(),
+            forall|oi: int|
+                0 <= oi < init_len ==> #[trigger] obligations@[oi] == old(obligations)@[oi],
+        decreases gbox@.len() - i,
+    {
+        let prev = &gbox[i];
+        if prev.buf_id == buf_id && (is_store || prev.is_store) && !(prev.site_id == site_id
+            && prev.is_store == is_store) {
+            if prev.dims.len() != dims.len() {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Memory,
+                        kind: ViolationKind::IncompatibleGlobalView,
+                        site_id,
+                    },
+                );
+            }
+            let same_thread = !is_store && prev.is_store && bulk_dst_active;
+            obligations.push(
+                ArithObligation::GlobalBoxDisjoint {
+                    site_id,
+                    buf_id,
+                    dims: dup_linear_exprs(dims),
+                    coords: dup_linear_exprs(coords),
+                    box_dims: vec_u32_dup(box_dims),
+                    elem_strides: vec_u32_dup(elem_strides),
+                    guards: duplicate_guards(guards),
+                    other_site_id: prev.site_id,
+                    other_coords: dup_linear_exprs(&prev.coords),
+                    other_box_dims: vec_u32_dup(&prev.box_dims),
+                    other_elem_strides: vec_u32_dup(&prev.elem_strides),
+                    other_guards: duplicate_guards(&prev.guards),
+                    is_waw: is_store && prev.is_store,
+                    require_distinct_threads: !same_thread,
+                },
+            );
+        }
+        i = i + 1;
+    }
+    let mut j: usize = 0;
+    while j < gas.len()
+        invariant
+            0 <= j <= gas@.len(),
+            init_len <= obligations@.len(),
+            forall|oi: int|
+                0 <= oi < init_len ==> #[trigger] obligations@[oi] == old(obligations)@[oi],
+        decreases gas@.len() - j,
+    {
+        let prev = &gas[j];
+        if prev.buf_id == buf_id && (is_store || prev.is_store) {
+            if dims.len() != 2 {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Memory,
+                        kind: ViolationKind::IncompatibleGlobalView,
+                        site_id,
+                    },
+                );
+            }
+            let mut ocoords: Vec<LinearExpr> = Vec::new();
+            ocoords.push(prev.col.duplicate());
+            ocoords.push(prev.row.duplicate());
+            let mut obdims: Vec<u32> = Vec::new();
+            obdims.push(prev.width_elems);
+            obdims.push(1);
+            let mut oest: Vec<u32> = Vec::new();
+            oest.push(1);
+            oest.push(1);
+            let same_thread = is_store && prev.is_cp_async && cp_src_active;
+            obligations.push(
+                ArithObligation::GlobalBoxDisjoint {
+                    site_id,
+                    buf_id,
+                    dims: dup_linear_exprs(dims),
+                    coords: dup_linear_exprs(coords),
+                    box_dims: vec_u32_dup(box_dims),
+                    elem_strides: vec_u32_dup(elem_strides),
+                    guards: duplicate_guards(guards),
+                    other_site_id: prev.site_id,
+                    other_coords: ocoords,
+                    other_box_dims: obdims,
+                    other_elem_strides: oest,
+                    other_guards: duplicate_guards(&prev.guards),
+                    is_waw: is_store && prev.is_store,
+                    require_distinct_threads: !same_thread,
+                },
+            );
+        }
+        j = j + 1;
+    }
+    if !has_global_box(gbox, site_id, buf_id, is_store) {
+        gbox.push(
+            GlobalBoxAccess {
+                site_id,
+                buf_id,
+                is_store,
+                dims: dup_linear_exprs(dims),
+                coords: dup_linear_exprs(coords),
+                box_dims: vec_u32_dup(box_dims),
+                elem_strides: vec_u32_dup(elem_strides),
+                guards: duplicate_guards(guards),
+            },
+        );
+    }
+    Ok(())
+}
+
+// --- Loop Back-Edge Footprint Shifting Helpers ---
+fn subst_guards(guards: &Vec<LinearCmp>, var_id: u32, scale: i64, offset: i64) -> (res: Option<
+    Vec<LinearCmp>,
+>) {
+    let mut out: Vec<LinearCmp> = Vec::new();
+    let mut i: usize = 0;
+    while i < guards.len()
+        invariant
+            0 <= i <= guards@.len(),
+        decreases guards@.len() - i,
+    {
+        match guards[i].subst_affine(var_id, scale, offset) {
+            Some(g) => out.push(g),
+            None => return None,
+        }
+        i = i + 1;
+    }
+    Some(out)
+}
+
+fn shift_fp_for_backedge(fp: &SharedFootprint, b: &LoopBound, is_entry: bool) -> (res:
+    SharedFootprint) {
+    let iv_expr = LinearExpr::single_var(b.iv_var_id, b.iv_scope);
+    let tag = LinearCmp {
+        lhs: iv_expr,
+        op: if is_entry {
+            CmpOp::Eq
+        } else {
+            CmpOp::Ne
+        },
+        rhs: b.init.duplicate(),
+    };
+    if is_entry {
+        let mut out = dup_fp(fp);
+        out.guards.push(tag);
+        return out;
+    }
+    let neg_step = match 0i64.checked_sub(b.step) {
+        Some(v) => v,
+        None => return dup_fp(fp),
+    };
+    let mut byte_off = match fp.byte_offset.subst_affine(b.iv_var_id, 1, neg_step) {
+        Some(v) => v,
+        None => return dup_fp(fp),
+    };
+    let mut sw_row = match &fp.swizzle_row {
+        Some(r) => match r.subst_affine(b.iv_var_id, 1, neg_step) {
+            Some(v) => Some(v),
+            None => return dup_fp(fp),
+        },
+        None => None,
+    };
+    let mut gds = match subst_guards(&fp.guards, b.iv_var_id, 1, neg_step) {
+        Some(v) => v,
+        None => return dup_fp(fp),
+    };
+    if let Some(tv) = b.toggle_var_id {
+        byte_off =
+        match byte_off.subst_affine(tv, -1, 1) {
+            Some(v) => v,
+            None => return dup_fp(fp),
+        };
+        sw_row =
+        match sw_row {
+            Some(r) => match r.subst_affine(tv, -1, 1) {
+                Some(v) => Some(v),
+                None => return dup_fp(fp),
+            },
+            None => None,
+        };
+        gds =
+        match subst_guards(&gds, tv, -1, 1) {
+            Some(v) => v,
+            None => return dup_fp(fp),
+        };
+    }
+    gds.push(tag);
+    SharedFootprint {
+        site_id: fp.site_id,
+        region_id: fp.region_id,
+        byte_offset: byte_off,
+        width_bytes: fp.width_bytes,
+        swizzle: fp.swizzle,
+        swizzle_row: sw_row,
+        guards: gds,
+        is_cluster: fp.is_cluster,
+        atomic_op: fp.atomic_op,
+    }
+}
+
+fn shift_pw_for_backedge(pw: &PhaseWrite, b: &LoopBound, is_entry: bool) -> (res: PhaseWrite) {
+    let fp = phase_write_to_fp(pw);
+    let shifted = shift_fp_for_backedge(&fp, b, is_entry);
+    PhaseWrite {
+        region_id: pw.region_id,
+        is_async: pw.is_async,
+        owner_mb: pw.owner_mb,
+        atomic_op: pw.atomic_op,
+        pre_bar_proxy_fenced: pw.pre_bar_proxy_fenced,
+        async_proxy_ready: pw.async_proxy_ready,
+        spec: SharedWriteSpec {
+            site_id: shifted.site_id,
+            byte_offset: shifted.byte_offset,
+            width_bytes: shifted.width_bytes,
+            swizzle: shifted.swizzle,
+            swizzle_row: shifted.swizzle_row,
+            guards: shifted.guards,
+            is_cluster: shifted.is_cluster,
+            dest_rank: dup_opt_linear_expr(&pw.spec.dest_rank),
+        },
+    }
+}
+
+fn shift_pws_for_backedge(pws: &Vec<PhaseWrite>, b: &LoopBound, is_entry: bool) -> (res: Vec<
+    PhaseWrite,
+>) {
+    let mut out: Vec<PhaseWrite> = Vec::new();
+    let mut i: usize = 0;
+    while i < pws.len()
+        invariant
+            0 <= i <= pws@.len(),
+        decreases pws@.len() - i,
+    {
+        out.push(shift_pw_for_backedge(&pws[i], b, is_entry));
+        i = i + 1;
+    }
+    out
+}
+
+fn shift_fps_for_backedge(fps: &Vec<SharedFootprint>, b: &LoopBound, is_entry: bool) -> (res: Vec<
+    SharedFootprint,
+>) {
+    let mut out: Vec<SharedFootprint> = Vec::new();
+    let mut i: usize = 0;
+    while i < fps.len()
+        invariant
+            0 <= i <= fps@.len(),
+        decreases fps@.len() - i,
+    {
+        out.push(shift_fp_for_backedge(&fps[i], b, is_entry));
+        i = i + 1;
+    }
+    out
+}
+
+fn shift_inflight_state(st: &AbstractState, b: &LoopBound, is_entry: bool) -> (res: AbstractState) {
+    let mut cp_fifo: Vec<CpGroup> = Vec::new();
+    let mut g: usize = 0;
+    while g < st.cp_fifo.len()
+        invariant
+            0 <= g <= st.cp_fifo@.len(),
+        decreases st.cp_fifo@.len() - g,
+    {
+        cp_fifo.push(
+            CpGroup {
+                src_bufs: vec_u32_dup(&st.cp_fifo[g].src_bufs),
+                may_writes: shift_pws_for_backedge(&st.cp_fifo[g].may_writes, b, is_entry),
+                must_writes: dup_phase_writes(&st.cp_fifo[g].must_writes),
+            },
+        );
+        g = g + 1;
+    }
+    let mut mbs: Vec<MbarrierState> = Vec::new();
+    let mut m: usize = 0;
+    while m < st.mbs.len()
+        invariant
+            0 <= m <= st.mbs@.len(),
+        decreases st.mbs@.len() - m,
+    {
+        mbs.push(
+            MbarrierState {
+                mb_id: st.mbs[m].mb_id,
+                fenced: st.mbs[m].fenced,
+                parity: st.mbs[m].parity,
+                expected_tx_bytes: st.mbs[m].expected_tx_bytes,
+                submitted_tx_bytes: st.mbs[m].submitted_tx_bytes,
+                may_writes: shift_pws_for_backedge(&st.mbs[m].may_writes, b, is_entry),
+                must_writes: dup_phase_writes(&st.mbs[m].must_writes),
+            },
+        );
+        m = m + 1;
+    }
+    let mut bulk_fifo: Vec<BulkGroup> = Vec::new();
+    let mut k: usize = 0;
+    while k < st.bulk_fifo.len()
+        invariant
+            0 <= k <= st.bulk_fifo@.len(),
+        decreases st.bulk_fifo@.len() - k,
+    {
+        bulk_fifo.push(
+            BulkGroup {
+                issuer_guard: st.bulk_fifo[k].issuer_guard.duplicate(),
+                dst_bufs: vec_u32_dup(&st.bulk_fifo[k].dst_bufs),
+                may_reads: shift_fps_for_backedge(&st.bulk_fifo[k].may_reads, b, is_entry),
+                read_only_waited: st.bulk_fifo[k].read_only_waited,
+            },
+        );
+        k = k + 1;
+    }
+    AbstractState {
+        pdl_waited: st.pdl_waited,
+        terminated: st.terminated,
+        in_uniform_ctx: st.in_uniform_ctx,
+        in_elect_one: st.in_elect_one,
+        elect_guard: dup_opt_linear_cmp(&st.elect_guard),
+        in_divergent_if: st.in_divergent_if,
+        open_cp: dup_cp_group(&st.open_cp),
+        cp_fifo,
+        open_bulk: dup_fps(&st.open_bulk),
+        open_bulk_bufs: vec_u32_dup(&st.open_bulk_bufs),
+        bulk_fifo,
+        mbs,
+        mbarrier_slots: dup_fps(&st.mbarrier_slots),
+        phase_reads: dup_fps(&st.phase_reads),
+        unbarriered_waits: dup_fps(&st.unbarriered_waits),
+        phase_writes: shift_pws_for_backedge(&st.phase_writes, b, is_entry),
+        waited_writes: dup_phase_writes(&st.waited_writes),
+        completed_writes: dup_phase_writes(&st.completed_writes),
+    }
+}
+
+// --- Abstract State Lifecycle & Lattice ---
 impl AbstractState {
     fn initial() -> (res: Self)
         ensures
@@ -826,11 +2043,17 @@ impl AbstractState {
             terminated: false,
             in_uniform_ctx: true,
             in_elect_one: false,
+            elect_guard: None,
             in_divergent_if: false,
             open_cp: empty_cp_group(),
             cp_fifo: Vec::new(),
+            open_bulk: Vec::new(),
+            open_bulk_bufs: Vec::new(),
+            bulk_fifo: Vec::new(),
             mbs: Vec::new(),
-            regions: Vec::new(),
+            mbarrier_slots: Vec::new(),
+            phase_reads: Vec::new(),
+            unbarriered_waits: Vec::new(),
             phase_writes: Vec::new(),
             waited_writes: Vec::new(),
             completed_writes: Vec::new(),
@@ -843,63 +2066,22 @@ impl AbstractState {
             terminated: self.terminated,
             in_uniform_ctx: self.in_uniform_ctx,
             in_elect_one: self.in_elect_one,
+            elect_guard: dup_opt_linear_cmp(&self.elect_guard),
             in_divergent_if: self.in_divergent_if,
             open_cp: dup_cp_group(&self.open_cp),
             cp_fifo: dup_cp_fifo(&self.cp_fifo),
+            open_bulk: dup_fps(&self.open_bulk),
+            open_bulk_bufs: vec_u32_dup(&self.open_bulk_bufs),
+            bulk_fifo: dup_bulk_fifo(&self.bulk_fifo),
             mbs: dup_mbs(&self.mbs),
-            regions: dup_regions(&self.regions),
+            mbarrier_slots: dup_fps(&self.mbarrier_slots),
+            phase_reads: dup_fps(&self.phase_reads),
+            unbarriered_waits: dup_fps(&self.unbarriered_waits),
             phase_writes: dup_phase_writes(&self.phase_writes),
             waited_writes: dup_phase_writes(&self.waited_writes),
             completed_writes: dup_phase_writes(&self.completed_writes),
         }
     }
-}
-
-fn is_cp_in_flight(st: &AbstractState, region_id: u32) -> (res: bool)
-    ensures
-        res == spec_is_cp_in_flight(st, region_id),
-{
-    if vec_u32_has(&st.open_cp.may_regions, region_id) {
-        return true;
-    }
-    let mut g: usize = 0;
-    while g < st.cp_fifo.len()
-        invariant
-            0 <= g <= st.cp_fifo@.len(),
-            !vec_u32_contains(st.open_cp.may_regions@, region_id),
-            forall|k: int|
-                0 <= k < g ==> !vec_u32_contains(
-                    (#[trigger] st.cp_fifo@[k]).may_regions@,
-                    region_id,
-                ),
-        decreases st.cp_fifo@.len() - g,
-    {
-        if vec_u32_has(&st.cp_fifo[g].may_regions, region_id) {
-            return true;
-        }
-        g = g + 1;
-    }
-    false
-}
-
-fn is_mb_in_flight(st: &AbstractState, region_id: u32) -> (res: bool)
-    ensures
-        res == spec_is_mb_in_flight(st, region_id),
-{
-    let mut i: usize = 0;
-    while i < st.mbs.len()
-        invariant
-            0 <= i <= st.mbs@.len(),
-            forall|k: int|
-                0 <= k < i ==> !vec_u32_contains((#[trigger] st.mbs@[k]).owned_regions@, region_id),
-        decreases st.mbs@.len() - i,
-    {
-        if vec_u32_has(&st.mbs[i].owned_regions, region_id) {
-            return true;
-        }
-        i = i + 1;
-    }
-    false
 }
 
 fn find_buffer(buffers: &Vec<BufferContract>, buf_id: u32) -> (res: Option<usize>)
@@ -918,6 +2100,51 @@ fn find_buffer(buffers: &Vec<BufferContract>, buf_id: u32) -> (res: Option<usize
         decreases buffers@.len() - i,
     {
         if buffers[i].buf_id == buf_id {
+            return Some(i);
+        }
+        i = i + 1;
+    }
+    None
+}
+
+fn find_shared_region(regions: &Vec<SharedRegionContract>, region_id: u32) -> (res: Option<usize>)
+    ensures
+        match res {
+            Some(idx) => shared_region_at(regions@, region_id, idx as int),
+            None => forall|j: int|
+                0 <= j < regions@.len() ==> (#[trigger] regions@[j]).region_id != region_id,
+        },
+{
+    let mut i: usize = 0;
+    while i < regions.len()
+        invariant
+            0 <= i <= regions@.len(),
+            forall|j: int| 0 <= j < i ==> (#[trigger] regions@[j]).region_id != region_id,
+        decreases regions@.len() - i,
+    {
+        if regions[i].region_id == region_id {
+            return Some(i);
+        }
+        i = i + 1;
+    }
+    None
+}
+
+fn find_tensor_map(maps: &Vec<TensorMapContract>, map_id: u32) -> (res: Option<usize>)
+    ensures
+        match res {
+            Some(idx) => tensor_map_at(maps@, map_id, idx as int),
+            None => forall|j: int| 0 <= j < maps@.len() ==> (#[trigger] maps@[j]).map_id != map_id,
+        },
+{
+    let mut i: usize = 0;
+    while i < maps.len()
+        invariant
+            0 <= i <= maps@.len(),
+            forall|j: int| 0 <= j < i ==> (#[trigger] maps@[j]).map_id != map_id,
+        decreases maps@.len() - i,
+    {
+        if maps[i].map_id == map_id {
             return Some(i);
         }
         i = i + 1;
@@ -947,395 +2174,30 @@ fn find_mbarrier(mbs: &Vec<MbarrierState>, mb_id: u32) -> (res: Option<usize>)
     None
 }
 
-fn find_region(regions: &Vec<RegionState>, region_id: u32) -> (res: Option<usize>)
-    ensures
-        match res {
-            Some(idx) => 0 <= idx < regions@.len() && regions@[idx as int].region_id == region_id,
-            None => forall|j: int|
-                0 <= j < regions@.len() ==> (#[trigger] regions@[j]).region_id != region_id,
-        },
-{
-    let mut i: usize = 0;
-    while i < regions.len()
-        invariant
-            0 <= i <= regions@.len(),
-            forall|j: int| 0 <= j < i ==> (#[trigger] regions@[j]).region_id != region_id,
-        decreases regions@.len() - i,
-    {
-        if regions[i].region_id == region_id {
-            return Some(i);
-        }
-        i = i + 1;
-    }
-    None
-}
-
-fn set_region_wait_needs_barrier(regions: &mut Vec<RegionState>, region_id: u32) {
-    match find_region(regions, region_id) {
-        Some(i) => {
-            let cur = regions[i];
-            regions.set(
-                i,
-                RegionState {
-                    region_id,
-                    phase_read: cur.phase_read,
-                    sync_written: cur.sync_written,
-                    wait_needs_barrier: true,
-                },
-            );
-        },
-        None => {
-            regions.push(
-                RegionState {
-                    region_id,
-                    phase_read: false,
-                    sync_written: false,
-                    wait_needs_barrier: true,
-                },
-            );
-        },
-    }
-}
-
-fn clear_mbarrier_region(regions: &mut Vec<RegionState>, region_id: u32) {
-    if let Some(i) = find_region(regions, region_id) {
-        regions.set(
-            i,
-            RegionState {
-                region_id,
-                phase_read: false,
-                sync_written: false,
-                wait_needs_barrier: false,
-            },
-        );
-    }
-}
-
-fn clear_all_barrier_regions(regions: &mut Vec<RegionState>) {
-    let mut i: usize = 0;
-    while i < regions.len()
-        invariant
-            0 <= i <= regions@.len(),
-        decreases regions@.len() - i,
-    {
-        let cur = regions[i];
-        regions.set(
-            i,
-            RegionState {
-                region_id: cur.region_id,
-                phase_read: false,
-                sync_written: false,
-                wait_needs_barrier: false,
-            },
-        );
-        i = i + 1;
-    }
-}
-
-/// Checks shared-memory read legality (neither in-flight async/mbarrier, nor awaiting CTA barrier,
-/// nor written synchronously in the current phase, AND has at least one completed write in the
-/// region) and marks `phase_read = true`.
-fn check_shared_read(st: &mut AbstractState, region_id: u32, site_id: u32) -> (res: Result<
-    (),
-    Violation,
->)
-    ensures
-        res is Ok ==> (!spec_is_cp_in_flight(old(st), region_id) && !spec_is_mb_in_flight(
-            old(st),
-            region_id,
-        ) && spec_region_has_completed_write(old(st), region_id)),
-{
-    if is_cp_in_flight(st, region_id) || is_mb_in_flight(st, region_id) {
-        return Err(
-            Violation {
-                domain: CheckDomain::Sync,
-                kind: ViolationKind::SharedMemoryInFlightAccess,
-                site_id,
-            },
-        );
-    }
-    let reg_idx = find_region(&st.regions, region_id);
-    if let Some(i) = reg_idx {
-        let cur = st.regions[i];
-        if cur.wait_needs_barrier {
-            return Err(
-                Violation {
-                    domain: CheckDomain::Sync,
-                    kind: ViolationKind::SharedMemoryNeedsBarrier,
-                    site_id,
-                },
-            );
-        }
-        if cur.sync_written {
-            return Err(
-                Violation {
-                    domain: CheckDomain::Sync,
-                    kind: ViolationKind::SharedMemoryDataRace,
-                    site_id,
-                },
-            );
-        }
-    }
-    if !has_region_write(&st.completed_writes, region_id) {
-        return Err(
-            Violation {
-                domain: CheckDomain::Memory,
-                kind: ViolationKind::SharedMemoryUninitializedRead,
-                site_id,
-            },
-        );
-    }
-    match reg_idx {
-        Some(i) => {
-            st.regions.set(
-                i,
-                RegionState {
-                    region_id,
-                    phase_read: true,
-                    sync_written: false,
-                    wait_needs_barrier: false,
-                },
-            );
-        },
-        None => {
-            st.regions.push(
-                RegionState {
-                    region_id,
-                    phase_read: true,
-                    sync_written: false,
-                    wait_needs_barrier: false,
-                },
-            );
-        },
-    }
-    Ok(())
-}
-
-/// Checks cooperative shared-memory write legality (forbids writing in-flight, awaiting-barrier,
-/// or phase-read regions [WAR]; allows multiple cooperative writes in the same fill phase while
-/// emitting `SharedWriteDisjoint` for dual-SMT verification).
-fn check_shared_write(st: &mut AbstractState, region_id: u32, site_id: u32) -> (res: Result<
-    (),
-    Violation,
->)
-    ensures
-        res is Ok ==> (!spec_is_cp_in_flight(old(st), region_id) && !spec_is_mb_in_flight(
-            old(st),
-            region_id,
-        )),
-{
-    if is_cp_in_flight(st, region_id) || is_mb_in_flight(st, region_id) {
-        return Err(
-            Violation {
-                domain: CheckDomain::Sync,
-                kind: ViolationKind::SharedMemoryInFlightAccess,
-                site_id,
-            },
-        );
-    }
-    match find_region(&st.regions, region_id) {
-        Some(i) => {
-            let cur = st.regions[i];
-            if cur.wait_needs_barrier {
-                return Err(
-                    Violation {
-                        domain: CheckDomain::Sync,
-                        kind: ViolationKind::SharedMemoryNeedsBarrier,
-                        site_id,
-                    },
-                );
-            }
-            if cur.phase_read {
-                return Err(
-                    Violation {
-                        domain: CheckDomain::Sync,
-                        kind: ViolationKind::SharedMemoryDataRace,
-                        site_id,
-                    },
-                );
-            }
-            st.regions.set(
-                i,
-                RegionState {
-                    region_id,
-                    phase_read: false,
-                    sync_written: true,
-                    wait_needs_barrier: false,
-                },
-            );
-        },
-        None => {
-            st.regions.push(
-                RegionState {
-                    region_id,
-                    phase_read: false,
-                    sync_written: true,
-                    wait_needs_barrier: false,
-                },
-            );
-        },
-    }
-    Ok(())
-}
-
-fn is_cp_fifo_in_flight(st: &AbstractState, region_id: u32) -> (res: bool) {
-    let mut g: usize = 0;
-    while g < st.cp_fifo.len()
-        invariant
-            0 <= g <= st.cp_fifo@.len(),
-        decreases st.cp_fifo@.len() - g,
-    {
-        if vec_u32_has(&st.cp_fifo[g].may_regions, region_id) {
-            return true;
-        }
-        g = g + 1;
-    }
-    false
-}
-
-/// Checks whether a region can safely accept a new `cp.async` staging write (permits multiple
-/// cooperative `cp.async`s into the same open group, rejects committed in-flight `cp_fifo`,
-/// WAR against `phase_read`, WAW against `sync_written`, or active `mbarrier` / awaiting-barrier state).
-fn check_cp_async_target(st: &AbstractState, region_id: u32, site_id: u32) -> (res: Result<
-    (),
-    Violation,
->)
-    ensures
-        res is Ok ==> !spec_is_mb_in_flight(st, region_id),
-{
-    if is_mb_in_flight(st, region_id) || is_cp_fifo_in_flight(st, region_id) {
-        return Err(
-            Violation {
-                domain: CheckDomain::Sync,
-                kind: ViolationKind::SharedMemoryInFlightAccess,
-                site_id,
-            },
-        );
-    }
-    if let Some(i) = find_region(&st.regions, region_id) {
-        let cur = st.regions[i];
-        if cur.wait_needs_barrier {
-            return Err(
-                Violation {
-                    domain: CheckDomain::Sync,
-                    kind: ViolationKind::SharedMemoryNeedsBarrier,
-                    site_id,
-                },
-            );
-        }
-        if cur.phase_read || cur.sync_written {
-            return Err(
-                Violation {
-                    domain: CheckDomain::Sync,
-                    kind: ViolationKind::SharedMemoryDataRace,
-                    site_id,
-                },
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Checks concurrent SPMD cross-branch shared-memory races between `then` and `else` of a
-/// non-uniform `If` (if one branch wrote a region while the sibling read or wrote it without an
-/// intervening barrier, fail closed!).
-fn check_cross_branch_regions(
-    base: &AbstractState,
-    a: &AbstractState,
-    b: &AbstractState,
-    site_id: u32,
-) -> (res: Result<(), Violation>) {
-    let mut i: usize = 0;
-    while i < a.regions.len()
-        invariant
-            0 <= i <= a.regions@.len(),
-        decreases a.regions@.len() - i,
-    {
-        let ra = a.regions[i];
-        let base_read = match find_region(&base.regions, ra.region_id) {
-            Some(bi) => base.regions[bi].phase_read,
-            None => false,
-        };
-        let base_written = match find_region(&base.regions, ra.region_id) {
-            Some(bi) => base.regions[bi].sync_written,
-            None => false,
-        };
-        let a_new_read = ra.phase_read && !base_read;
-        let a_new_write = ra.sync_written && !base_written;
-        if let Some(bj) = find_region(&b.regions, ra.region_id) {
-            let rb = b.regions[bj];
-            let b_new_read = rb.phase_read && !base_read;
-            let b_new_write = rb.sync_written && !base_written;
-            if (a_new_write && b_new_read) || (b_new_write && a_new_read) {
-                return Err(
-                    Violation {
-                        domain: CheckDomain::Sync,
-                        kind: ViolationKind::SharedMemoryDataRace,
-                        site_id,
-                    },
-                );
-            }
-        }
-        i = i + 1;
-    }
-    Ok(())
-}
-
 fn join_cp_group(a: &CpGroup, b: &CpGroup, merge_linear_writes: bool) -> (res: CpGroup) {
-    let may_regions = vec_u32_union(&a.may_regions, &b.may_regions);
     let src_bufs = vec_u32_union(&a.src_bufs, &b.src_bufs);
-    let writes = if merge_linear_writes {
-        let mut out = dup_phase_writes(&a.writes);
-        merge_phase_writes(&mut out, &b.writes);
+    let mut may_writes = dup_phase_writes(&a.may_writes);
+    merge_phase_writes(&mut may_writes, &b.may_writes);
+    let must_writes = if merge_linear_writes {
+        let mut out = dup_phase_writes(&a.must_writes);
+        merge_phase_writes(&mut out, &b.must_writes);
         out
     } else {
-        intersect_phase_writes(&a.writes, &b.writes)
+        intersect_phase_writes(&a.must_writes, &b.must_writes)
     };
-    CpGroup { may_regions, src_bufs, writes }
+    CpGroup { src_bufs, may_writes, must_writes }
 }
 
-fn join_regions(a_regions: &Vec<RegionState>, b_regions: &Vec<RegionState>) -> (res: Vec<
-    RegionState,
->) {
-    let mut regions: Vec<RegionState> = Vec::new();
-    let mut i: usize = 0;
-    while i < a_regions.len()
-        invariant
-            0 <= i <= a_regions@.len(),
-        decreases a_regions@.len() - i,
-    {
-        let ra = a_regions[i];
-        match find_region(b_regions, ra.region_id) {
-            Some(bi) => {
-                let rb = b_regions[bi];
-                regions.push(
-                    RegionState {
-                        region_id: ra.region_id,
-                        phase_read: ra.phase_read || rb.phase_read,
-                        sync_written: ra.sync_written || rb.sync_written,
-                        wait_needs_barrier: ra.wait_needs_barrier || rb.wait_needs_barrier,
-                    },
-                );
-            },
-            None => {
-                regions.push(ra);
-            },
-        }
-        i = i + 1;
+fn join_bulk_group(a: &BulkGroup, b: &BulkGroup) -> (res: BulkGroup) {
+    let dst_bufs = vec_u32_union(&a.dst_bufs, &b.dst_bufs);
+    let mut may_reads = dup_fps(&a.may_reads);
+    merge_fps(&mut may_reads, &b.may_reads);
+    BulkGroup {
+        issuer_guard: a.issuer_guard.duplicate(),
+        dst_bufs,
+        may_reads,
+        read_only_waited: a.read_only_waited && b.read_only_waited,
     }
-    let mut j: usize = 0;
-    while j < b_regions.len()
-        invariant
-            0 <= j <= b_regions@.len(),
-        decreases b_regions@.len() - j,
-    {
-        let rb = b_regions[j];
-        if find_region(&regions, rb.region_id).is_none() {
-            regions.push(rb);
-        }
-        j = j + 1;
-    }
-    regions
 }
 
 fn join_mbs(
@@ -1363,13 +2225,14 @@ fn join_mbs(
                 },
                 _ => MbarrierParityState::Toggled,
             };
-            let owned = vec_u32_union(&ma.owned_regions, &mb.owned_regions);
-            let owned_writes = if merge_linear_writes {
-                let mut out = dup_phase_writes(&ma.owned_writes);
-                merge_phase_writes(&mut out, &mb.owned_writes);
+            let mut may_writes = dup_phase_writes(&ma.may_writes);
+            merge_phase_writes(&mut may_writes, &mb.may_writes);
+            let must_writes = if merge_linear_writes {
+                let mut out = dup_phase_writes(&ma.must_writes);
+                merge_phase_writes(&mut out, &mb.must_writes);
                 out
             } else {
-                intersect_phase_writes(&ma.owned_writes, &mb.owned_writes)
+                intersect_phase_writes(&ma.must_writes, &mb.must_writes)
             };
             mbs.push(
                 MbarrierState {
@@ -1386,8 +2249,8 @@ fn join_mbs(
                     } else {
                         mb.submitted_tx_bytes
                     },
-                    owned_regions: owned,
-                    owned_writes,
+                    may_writes,
+                    must_writes,
                 },
             );
         }
@@ -1397,14 +2260,14 @@ fn join_mbs(
 }
 
 /// Joins two surviving branch states (`merge_linear_writes = true` preserves guard-qualified write
-/// sets across linear `If` branches; `false` intersects across opaque branches and loops).
+/// sets across exact single-linear `If` branches; `false` intersects across opaque/compound
+/// branches and loops).
 fn join_states(a: &AbstractState, b: &AbstractState, merge_linear_writes: bool) -> (res:
     AbstractState)
     ensures
         res.pdl_waited == (a.pdl_waited && b.pdl_waited),
         res.in_uniform_ctx == (a.in_uniform_ctx && b.in_uniform_ctx),
 {
-    let regions = join_regions(&a.regions, &b.regions);
     let open_cp = join_cp_group(&a.open_cp, &b.open_cp, merge_linear_writes);
 
     let mut cp_fifo: Vec<CpGroup> = Vec::new();
@@ -1434,8 +2297,43 @@ fn join_states(a: &AbstractState, b: &AbstractState, merge_linear_writes: bool) 
         g = g + 1;
     }
 
+    let mut open_bulk = dup_fps(&a.open_bulk);
+    merge_fps(&mut open_bulk, &b.open_bulk);
+    let open_bulk_bufs = vec_u32_union(&a.open_bulk_bufs, &b.open_bulk_bufs);
+
+    let mut bulk_fifo: Vec<BulkGroup> = Vec::new();
+    let max_b = if a.bulk_fifo.len() >= b.bulk_fifo.len() {
+        a.bulk_fifo.len()
+    } else {
+        b.bulk_fifo.len()
+    };
+    let mut bi: usize = 0;
+    while bi < max_b
+        invariant
+            0 <= bi <= max_b,
+            max_b == a.bulk_fifo@.len() || max_b == b.bulk_fifo@.len(),
+            max_b >= a.bulk_fifo@.len(),
+            max_b >= b.bulk_fifo@.len(),
+        decreases max_b - bi,
+    {
+        if bi < a.bulk_fifo.len() && bi < b.bulk_fifo.len() {
+            bulk_fifo.push(join_bulk_group(&a.bulk_fifo[bi], &b.bulk_fifo[bi]));
+        } else if bi < a.bulk_fifo.len() {
+            bulk_fifo.push(dup_bulk_group(&a.bulk_fifo[bi]));
+        } else {
+            bulk_fifo.push(dup_bulk_group(&b.bulk_fifo[bi]));
+        }
+        bi = bi + 1;
+    }
+
     let mbs = join_mbs(&a.mbs, &b.mbs, merge_linear_writes);
 
+    let mut mbarrier_slots = dup_fps(&a.mbarrier_slots);
+    merge_fps(&mut mbarrier_slots, &b.mbarrier_slots);
+    let mut phase_reads = dup_fps(&a.phase_reads);
+    merge_fps(&mut phase_reads, &b.phase_reads);
+    let mut unbarriered_waits = dup_fps(&a.unbarriered_waits);
+    merge_fps(&mut unbarriered_waits, &b.unbarriered_waits);
     let mut phase_writes = dup_phase_writes(&a.phase_writes);
     merge_phase_writes(&mut phase_writes, &b.phase_writes);
 
@@ -1454,16 +2352,33 @@ fn join_states(a: &AbstractState, b: &AbstractState, merge_linear_writes: bool) 
         intersect_phase_writes(&a.completed_writes, &b.completed_writes)
     };
 
+    let elect_guard = match (&a.elect_guard, &b.elect_guard) {
+        (Some(ga), Some(gb)) => {
+            if ga.structural_eq(gb) {
+                Some(ga.duplicate())
+            } else {
+                None
+            }
+        },
+        _ => None,
+    };
+
     AbstractState {
         pdl_waited: a.pdl_waited && b.pdl_waited,
         terminated: a.terminated && b.terminated,
         in_uniform_ctx: a.in_uniform_ctx && b.in_uniform_ctx,
         in_elect_one: a.in_elect_one && b.in_elect_one,
+        elect_guard,
         in_divergent_if: a.in_divergent_if || b.in_divergent_if,
         open_cp,
         cp_fifo,
+        open_bulk,
+        open_bulk_bufs,
+        bulk_fifo,
         mbs,
-        regions,
+        mbarrier_slots,
+        phase_reads,
+        unbarriered_waits,
         phase_writes,
         waited_writes,
         completed_writes,
@@ -1471,14 +2386,22 @@ fn join_states(a: &AbstractState, b: &AbstractState, merge_linear_writes: bool) 
 }
 
 fn cp_group_leq(after: &CpGroup, inv: &CpGroup) -> (res: bool) {
-    vec_u32_subset(&after.may_regions, &inv.may_regions) && vec_u32_subset(
-        &after.src_bufs,
-        &inv.src_bufs,
-    ) && phase_writes_subset(&inv.writes, &after.writes)
+    vec_u32_subset(&after.src_bufs, &inv.src_bufs) && phase_writes_subset(
+        &after.may_writes,
+        &inv.may_writes,
+    ) && must_writes_subset(&inv.must_writes, &after.must_writes)
 }
 
-/// Checks whether `after <= inv` (inductive loop fixed-point check: MAY hazard sets do not grow,
-/// completed write guarantees do not shrink, and mbarrier/FIFO states remain balanced).
+fn bulk_group_leq(after: &BulkGroup, inv: &BulkGroup) -> (res: bool) {
+    after.issuer_guard.structural_eq(&inv.issuer_guard) && vec_u32_subset(
+        &after.dst_bufs,
+        &inv.dst_bufs,
+    ) && fps_subset(&after.may_reads, &inv.may_reads) && (!inv.read_only_waited
+        || after.read_only_waited)
+}
+
+/// Checks whether `after <= inv` (inductive loop fixed-point check: MAY hazard footprints do not
+/// grow, MUST write/proxy guarantees do not shrink, and mbarrier/FIFO states remain balanced).
 fn state_leq(after: &AbstractState, inv: &AbstractState) -> (res: bool) {
     if inv.pdl_waited && !after.pdl_waited {
         return false;
@@ -1504,28 +2427,23 @@ fn state_leq(after: &AbstractState, inv: &AbstractState) -> (res: bool) {
         }
         g = g + 1;
     }
-    let mut r: usize = 0;
-    while r < after.regions.len()
+    if !fps_subset(&after.open_bulk, &inv.open_bulk) || !vec_u32_subset(
+        &after.open_bulk_bufs,
+        &inv.open_bulk_bufs,
+    ) || after.bulk_fifo.len() > inv.bulk_fifo.len() {
+        return false;
+    }
+    let mut b: usize = 0;
+    while b < after.bulk_fifo.len()
         invariant
-            0 <= r <= after.regions@.len(),
-        decreases after.regions@.len() - r,
+            0 <= b <= after.bulk_fifo@.len(),
+            after.bulk_fifo@.len() <= inv.bulk_fifo@.len(),
+        decreases after.bulk_fifo@.len() - b,
     {
-        let ra = after.regions[r];
-        match find_region(&inv.regions, ra.region_id) {
-            Some(ii) => {
-                let ri = inv.regions[ii];
-                if (ra.phase_read && !ri.phase_read) || (ra.sync_written && !ri.sync_written) || (
-                ra.wait_needs_barrier && !ri.wait_needs_barrier) {
-                    return false;
-                }
-            },
-            None => {
-                if ra.phase_read || ra.sync_written || ra.wait_needs_barrier {
-                    return false;
-                }
-            },
+        if !bulk_group_leq(&after.bulk_fifo[b], &inv.bulk_fifo[b]) {
+            return false;
         }
-        r = r + 1;
+        b = b + 1;
     }
     let mut m: usize = 0;
     while m < after.mbs.len()
@@ -1538,10 +2456,8 @@ fn state_leq(after: &AbstractState, inv: &AbstractState) -> (res: bool) {
             Some(ii) => {
                 let mi = &inv.mbs[ii];
                 if ma.expected_tx_bytes != mi.expected_tx_bytes || ma.submitted_tx_bytes
-                    != mi.submitted_tx_bytes || !vec_u32_subset(
-                    &ma.owned_regions,
-                    &mi.owned_regions,
-                ) || !phase_writes_subset(&mi.owned_writes, &ma.owned_writes) {
+                    != mi.submitted_tx_bytes || !phase_writes_subset(&ma.may_writes, &mi.may_writes)
+                    || !must_writes_subset(&mi.must_writes, &ma.must_writes) {
                     return false;
                 }
                 match (ma.parity, mi.parity) {
@@ -1558,31 +2474,35 @@ fn state_leq(after: &AbstractState, inv: &AbstractState) -> (res: bool) {
             },
             None => {
                 if ma.expected_tx_bytes != 0 || ma.submitted_tx_bytes != 0
-                    || !ma.owned_regions.is_empty() {
+                    || !ma.may_writes.is_empty() {
                     return false;
                 }
             },
         }
         m = m + 1;
     }
-    if !phase_writes_subset(&after.phase_writes, &inv.phase_writes) {
-        return false;
-    }
-    if !phase_writes_subset(&inv.waited_writes, &after.waited_writes) {
-        return false;
-    }
-    if !phase_writes_subset(&inv.completed_writes, &after.completed_writes) {
+    if !fps_subset(&after.mbarrier_slots, &inv.mbarrier_slots) || !fps_subset(
+        &after.phase_reads,
+        &inv.phase_reads,
+    ) || !fps_subset(&after.unbarriered_waits, &inv.unbarriered_waits) || !phase_writes_subset(
+        &after.phase_writes,
+        &inv.phase_writes,
+    ) || !must_writes_subset(&inv.waited_writes, &after.waited_writes) || !must_writes_subset(
+        &inv.completed_writes,
+        &after.completed_writes,
+    ) {
         return false;
     }
     true
 }
 
-/// Checks exit invariants: empty `cp.async` open/FIFO queues and zero pending `mbarrier` tx bytes.
+/// Checks exit invariants: empty `cp.async` open/FIFO queues, drained TMA bulk-store source reads,
+/// and zero pending `mbarrier` tx bytes.
 fn check_exit_balance(st: &AbstractState, site_id: u32) -> (res: Result<(), Violation>)
     ensures
         res is Ok <==> spec_exit_balanced(st),
 {
-    if !st.open_cp.may_regions.is_empty() || !st.cp_fifo.is_empty() {
+    if !st.open_cp.may_writes.is_empty() || !st.cp_fifo.is_empty() {
         return Err(
             Violation {
                 domain: CheckDomain::Sync,
@@ -1590,6 +2510,33 @@ fn check_exit_balance(st: &AbstractState, site_id: u32) -> (res: Result<(), Viol
                 site_id,
             },
         );
+    }
+    if !st.open_bulk.is_empty() {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::BulkAsyncUnbalancedOnExit,
+                site_id,
+            },
+        );
+    }
+    let mut b: usize = 0;
+    while b < st.bulk_fifo.len()
+        invariant
+            0 <= b <= st.bulk_fifo@.len(),
+            forall|k: int| 0 <= k < b ==> (#[trigger] st.bulk_fifo@[k]).read_only_waited,
+        decreases st.bulk_fifo@.len() - b,
+    {
+        if !st.bulk_fifo[b].read_only_waited {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Sync,
+                    kind: ViolationKind::BulkAsyncUnbalancedOnExit,
+                    site_id,
+                },
+            );
+        }
+        b = b + 1;
     }
     let mut i: usize = 0;
     while i < st.mbs.len()
@@ -1612,6 +2559,358 @@ fn check_exit_balance(st: &AbstractState, site_id: u32) -> (res: Result<(), Viol
         i = i + 1;
     }
     Ok(())
+}
+
+// --- Static Launch Contract Validators ---
+fn check_shared_region_contracts(launch: &LaunchContract) -> (res: Result<(), Violation>) {
+    let mut static_sum: u64 = 0;
+    let mut dyn_count: u32 = 0;
+    let mut i: usize = 0;
+    while i < launch.shared_regions.len()
+        invariant
+            0 <= i <= launch.shared_regions@.len(),
+        decreases launch.shared_regions@.len() - i,
+    {
+        let r = launch.shared_regions[i];
+        if r.align_bytes == 0 || (r.align_bytes & (r.align_bytes - 1)) != 0 || r.size_bytes
+            > launch.max_smem_limit {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::SharedMemoryExceedsLimit,
+                    site_id: 0,
+                },
+            );
+        }
+        let mut j: usize = 0;
+        while j < i
+            invariant
+                0 <= j <= i,
+                i < launch.shared_regions@.len(),
+            decreases i - j,
+        {
+            if launch.shared_regions[j].region_id == r.region_id {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Contract,
+                        kind: ViolationKind::UnknownSharedRegion,
+                        site_id: 0,
+                    },
+                );
+            }
+            j = j + 1;
+        }
+        if r.is_dynamic {
+            if dyn_count > 0 || r.size_bytes != launch.dynamic_smem_bytes {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Contract,
+                        kind: ViolationKind::SharedMemoryExceedsLimit,
+                        site_id: 0,
+                    },
+                );
+            }
+            dyn_count = dyn_count + 1;
+        } else {
+            static_sum =
+            match static_sum.checked_add(r.size_bytes as u64) {
+                Some(v) => v,
+                None => {
+                    return Err(
+                        Violation {
+                            domain: CheckDomain::Contract,
+                            kind: ViolationKind::SharedMemoryExceedsLimit,
+                            site_id: 0,
+                        },
+                    );
+                },
+            };
+        }
+        i = i + 1;
+    }
+    if static_sum > (launch.static_smem_bytes as u64) {
+        return Err(
+            Violation {
+                domain: CheckDomain::Contract,
+                kind: ViolationKind::SharedMemoryExceedsLimit,
+                site_id: 0,
+            },
+        );
+    }
+    Ok(())
+}
+
+fn tma_swizzle_align_bytes(sw: SwizzleKind) -> (res: Option<u32>) {
+    match sw {
+        SwizzleKind::Linear => Some(16),
+        SwizzleKind::Xor32B => Some(32),
+        SwizzleKind::Xor64B => Some(64),
+        SwizzleKind::Xor128B => Some(128),
+        SwizzleKind::Pad16B => None,
+    }
+}
+
+fn check_tensor_map_contracts(launch: &LaunchContract) -> (res: Result<(), Violation>) {
+    let mut i: usize = 0;
+    while i < launch.tensor_maps.len()
+        invariant
+            0 <= i <= launch.tensor_maps@.len(),
+        decreases launch.tensor_maps@.len() - i,
+    {
+        let tm = &launch.tensor_maps[i];
+        let mut j: usize = 0;
+        while j < i
+            invariant
+                0 <= j <= i,
+                i < launch.tensor_maps@.len(),
+            decreases i - j,
+        {
+            if launch.tensor_maps[j].map_id == tm.map_id {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Contract,
+                        kind: ViolationKind::InvalidTmaDescriptor,
+                        site_id: 0,
+                    },
+                );
+            }
+            j = j + 1;
+        }
+        if find_buffer(&launch.buffers, tm.buf_id).is_none() {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::UnknownBufferParam,
+                    site_id: 0,
+                },
+            );
+        }
+        let rank = tm.dims.len();
+        if rank == 0 || rank > 5 || tm.box_dims.len() != rank || tm.elem_strides.len() != rank
+            || tm.elem_bytes == 0 || tm.elem_bytes > 16 {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::InvalidTmaDescriptor,
+                    site_id: 0,
+                },
+            );
+        }
+        let sw_align = match tma_swizzle_align_bytes(tm.swizzle) {
+            Some(a) => a,
+            None => {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Contract,
+                        kind: ViolationKind::InvalidTmaDescriptor,
+                        site_id: 0,
+                    },
+                );
+            },
+        };
+        if tm.box_dims[0] == 0 || tm.box_dims[0] > 256 {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::InvalidTmaDescriptor,
+                    site_id: 0,
+                },
+            );
+        }
+        let inner_bytes = match (tm.box_dims[0] as u64).checked_mul(tm.elem_bytes as u64) {
+            Some(v) => v,
+            None => {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Contract,
+                        kind: ViolationKind::InvalidTmaDescriptor,
+                        site_id: 0,
+                    },
+                );
+            },
+        };
+        if inner_bytes == 0 || inner_bytes % 16 != 0 {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::InvalidTmaDescriptor,
+                    site_id: 0,
+                },
+            );
+        }
+        if !matches!(tm.swizzle, SwizzleKind::Linear) && inner_bytes > (sw_align as u64) {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::InvalidTmaDescriptor,
+                    site_id: 0,
+                },
+            );
+        }
+        let mut expected_elems: u64 = 1;
+        let mut d: usize = 0;
+        while d < rank
+            invariant
+                0 <= d <= rank,
+                rank == tm.box_dims@.len(),
+                rank == tm.elem_strides@.len(),
+            decreases rank - d,
+        {
+            let bd = tm.box_dims[d];
+            let es = tm.elem_strides[d];
+            if bd == 0 || bd > 256 || es == 0 || es > 8 {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Contract,
+                        kind: ViolationKind::InvalidTmaDescriptor,
+                        site_id: 0,
+                    },
+                );
+            }
+            let axis_elems: u64 = ((bd as u64) + (es as u64) - 1) / (es as u64);
+            expected_elems =
+            match expected_elems.checked_mul(axis_elems) {
+                Some(v) => v,
+                None => {
+                    return Err(
+                        Violation {
+                            domain: CheckDomain::Contract,
+                            kind: ViolationKind::InvalidTmaDescriptor,
+                            site_id: 0,
+                        },
+                    );
+                },
+            };
+            d = d + 1;
+        }
+        let expected_bytes = match expected_elems.checked_mul(tm.elem_bytes as u64) {
+            Some(v) => v,
+            None => {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Contract,
+                        kind: ViolationKind::InvalidTmaDescriptor,
+                        site_id: 0,
+                    },
+                );
+            },
+        };
+        if expected_bytes == 0 || expected_bytes % 16 != 0 || expected_bytes != (
+        tm.tile_bytes as u64) {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::InvalidTmaDescriptor,
+                    site_id: 0,
+                },
+            );
+        }
+        i = i + 1;
+    }
+    Ok(())
+}
+
+spec fn spec_global_write_payload(
+    site_id: u32,
+    buf_id: u32,
+    row: &LinearExpr,
+    col: &LinearExpr,
+    width_elems: u32,
+    slot_expr: &Option<LinearExpr>,
+    launch: &LaunchContract,
+    guards: Seq<LinearCmp>,
+    n: int,
+    new_obs: Seq<ArithObligation>,
+) -> bool {
+    exists|bi: int| #[trigger]
+        buffer_at(launch.buffers@, buf_id, bi) && launch.buffers@[bi].writable && {
+            let g_idx = if launch.buffers@[bi].null_slot_protected {
+                n + 1
+            } else {
+                n
+            };
+            (!launch.buffers@[bi].null_slot_protected || (new_obs.len() >= n + 2 && match (
+                slot_expr,
+                new_obs[n],
+            ) {
+                (
+                    Some(se),
+                    ArithObligation::NullSlotExcluded {
+                        site_id: s,
+                        buf_id: b,
+                        slot_expr: out_se,
+                        guards: g,
+                    },
+                ) => s == site_id && b == buf_id && linear_expr_eq(out_se, *se) && guards_eq(
+                    g@,
+                    guards,
+                ),
+                _ => false,
+            })) && new_obs.len() >= g_idx + 1 && match new_obs[g_idx] {
+                ArithObligation::GlobalInBounds2D {
+                    site_id: s,
+                    buf_id: b,
+                    row: r,
+                    col: c,
+                    width_elems: w,
+                    dim_rows: dr,
+                    dim_cols: dc,
+                    guards: g,
+                } => s == site_id && b == buf_id && linear_expr_eq(r, *row) && linear_expr_eq(
+                    c,
+                    *col,
+                ) && w == width_elems && linear_expr_eq(dr, launch.buffers@[bi].dim_rows)
+                    && linear_expr_eq(dc, launch.buffers@[bi].dim_cols) && guards_eq(g@, guards),
+                _ => false,
+            }
+        }
+}
+
+spec fn spec_shared_write_payload(
+    site_id: u32,
+    region_id: u32,
+    byte_offset: &LinearExpr,
+    width_bytes: u32,
+    launch: &LaunchContract,
+    guards: Seq<LinearCmp>,
+    n: int,
+    new_obs: Seq<ArithObligation>,
+) -> bool {
+    exists|ri: int| #[trigger]
+        shared_region_at(launch.shared_regions@, region_id, ri) && new_obs.len() >= n + 2 && match (
+            new_obs[n],
+            new_obs[n + 1],
+        ) {
+            (
+                ArithObligation::SharedInBounds {
+                    site_id: s1,
+                    region_id: r1,
+                    byte_offset: o1,
+                    width_bytes: w1,
+                    smem_limit: lim,
+                    guards: g1,
+                },
+                ArithObligation::SharedAccessDisjoint {
+                    site_id: s2,
+                    hazard: SharedHazardKind::WriteDisjoint,
+                    region_id: r2,
+                    byte_offset: o2,
+                    width_bytes: w2,
+                    guards: g2,
+                    other_byte_offset: oo2,
+                    other_width_bytes: ow2,
+                    other_guards: og2,
+                    ..
+                },
+            ) => s1 == site_id && r1 == region_id && linear_expr_eq(o1, *byte_offset) && w1
+                == width_bytes && lim == launch.shared_regions@[ri].size_bytes && guards_eq(
+                g1@,
+                guards,
+            ) && s2 == site_id && r2 == region_id && linear_expr_eq(o2, *byte_offset) && w2
+                == width_bytes && guards_eq(g2@, guards) && linear_expr_eq(oo2, *byte_offset) && ow2
+                == width_bytes && guards_eq(og2@, guards),
+            _ => false,
+        }
 }
 
 // --- Instruction & Structured Statement Verification ---
@@ -1668,79 +2967,67 @@ spec fn inst_emits_exact_payloads(
                 }))
         },
         CoreInst::GlobalStore { buf_id, row, col, width_elems, slot_expr, .. } => {
-            exists|bi: int| #[trigger]
-                buffer_at(launch.buffers@, *buf_id, bi) && launch.buffers@[bi].writable && {
-                    let g_idx = if launch.buffers@[bi].null_slot_protected {
-                        n + 1
-                    } else {
-                        n
-                    };
-                    (!launch.buffers@[bi].null_slot_protected || (new_obs.len() >= n + 2 && match (
-                        slot_expr,
-                        new_obs[n],
-                    ) {
-                        (
-                            Some(se),
-                            ArithObligation::NullSlotExcluded {
-                                site_id: s,
-                                buf_id: b,
-                                slot_expr: out_se,
-                                guards: g,
-                            },
-                        ) => s == site_id && b == *buf_id && linear_expr_eq(out_se, *se)
-                            && guards_eq(g@, guards),
-                        _ => false,
-                    })) && new_obs.len() >= g_idx + 1 && match new_obs[g_idx] {
-                        ArithObligation::GlobalInBounds2D {
-                            site_id: s,
-                            buf_id: b,
-                            row: r,
-                            col: c,
-                            width_elems: w,
-                            dim_rows: dr,
-                            dim_cols: dc,
-                            guards: g,
-                        } => s == site_id && b == *buf_id && linear_expr_eq(r, *row)
-                            && linear_expr_eq(c, *col) && w == *width_elems && linear_expr_eq(
-                            dr,
-                            launch.buffers@[bi].dim_rows,
-                        ) && linear_expr_eq(dc, launch.buffers@[bi].dim_cols) && guards_eq(
-                            g@,
-                            guards,
-                        ),
-                        _ => false,
-                    }
-                }
+            spec_global_write_payload(
+                site_id,
+                *buf_id,
+                row,
+                col,
+                *width_elems,
+                slot_expr,
+                launch,
+                guards,
+                n,
+                new_obs,
+            )
+        },
+        CoreInst::GlobalAtomic { buf_id, row, col, width_elems, slot_expr, .. } => {
+            spec_global_write_payload(
+                site_id,
+                *buf_id,
+                row,
+                col,
+                *width_elems,
+                slot_expr,
+                launch,
+                guards,
+                n,
+                new_obs,
+            )
         },
         CoreInst::SharedLoad { region_id, byte_offset, width_bytes, swizzle, swizzle_row } => {
-            new_obs.len() == n + 2 && match (new_obs[n], new_obs[n + 1]) {
-                (
-                    ArithObligation::SharedInBounds {
-                        site_id: s1,
-                        region_id: r1,
-                        byte_offset: o1,
-                        width_bytes: w1,
-                        smem_limit: lim,
-                        guards: g1,
-                    },
-                    ArithObligation::SharedReadInitialized {
-                        site_id: s2,
-                        region_id: r2,
-                        byte_offset: o2,
-                        width_bytes: w2,
-                        swizzle: sw2,
-                        swizzle_row: sr2,
-                        addr_lanes: al2,
-                        guards: g2,
-                        ..
-                    },
-                ) => s1 == site_id && r1 == *region_id && linear_expr_eq(o1, *byte_offset) && w1
-                    == *width_bytes && lim == launch.max_smem_limit && guards_eq(g1@, guards) && s2
-                    == site_id && r2 == *region_id && linear_expr_eq(o2, *byte_offset) && w2
-                    == *width_bytes && sw2 == *swizzle && opt_linear_expr_eq(sr2, *swizzle_row)
-                    && al2 is None && guards_eq(g2@, guards),
-                _ => false,
-            }
+            exists|ri: int| #[trigger]
+                shared_region_at(launch.shared_regions@, *region_id, ri) && new_obs.len() >= n + 2
+                    && match (new_obs[n], new_obs[n + 1]) {
+                    (
+                        ArithObligation::SharedInBounds {
+                            site_id: s1,
+                            region_id: r1,
+                            byte_offset: o1,
+                            width_bytes: w1,
+                            smem_limit: lim,
+                            guards: g1,
+                        },
+                        ArithObligation::SharedReadInitialized {
+                            site_id: s2,
+                            region_id: r2,
+                            byte_offset: o2,
+                            width_bytes: w2,
+                            swizzle: sw2,
+                            swizzle_row: sr2,
+                            addr_lanes: al2,
+                            guards: g2,
+                            ..
+                        },
+                    ) => s1 == site_id && r1 == *region_id && linear_expr_eq(o1, *byte_offset) && w1
+                        == *width_bytes && lim == launch.shared_regions@[ri].size_bytes
+                        && guards_eq(g1@, guards) && s2 == site_id && r2 == *region_id
+                        && linear_expr_eq(o2, *byte_offset) && w2 == *width_bytes && sw2 == *swizzle
+                        && opt_linear_expr_eq(sr2, *swizzle_row) && al2 is None && guards_eq(
+                        g2@,
+                        guards,
+                    ),
+                    _ => false,
+                }
         },
         CoreInst::LdMatrix {
             region_id,
@@ -1751,65 +3038,102 @@ spec fn inst_emits_exact_payloads(
             addr_lanes,
             ..
         } => {
-            new_obs.len() == n + 2 && match (new_obs[n], new_obs[n + 1]) {
-                (
-                    ArithObligation::SharedInBounds {
-                        site_id: s1,
-                        region_id: r1,
-                        byte_offset: o1,
-                        width_bytes: w1,
-                        smem_limit: lim,
-                        guards: g1,
-                    },
-                    ArithObligation::SharedReadInitialized {
-                        site_id: s2,
-                        region_id: r2,
-                        byte_offset: o2,
-                        width_bytes: w2,
-                        swizzle: sw2,
-                        swizzle_row: sr2,
-                        addr_lanes: al2,
-                        guards: g2,
-                        ..
-                    },
-                ) => s1 == site_id && r1 == *region_id && linear_expr_eq(o1, *byte_offset) && w1
-                    == *width_bytes && lim == launch.max_smem_limit && guards_eq(g1@, guards) && s2
-                    == site_id && r2 == *region_id && linear_expr_eq(o2, *byte_offset) && w2
-                    == *width_bytes && sw2 == *swizzle && opt_linear_expr_eq(sr2, *swizzle_row)
-                    && al2 == Some(*addr_lanes) && guards_eq(g2@, guards),
-                _ => false,
-            }
+            exists|ri: int| #[trigger]
+                shared_region_at(launch.shared_regions@, *region_id, ri) && new_obs.len() >= n + 2
+                    && match (new_obs[n], new_obs[n + 1]) {
+                    (
+                        ArithObligation::SharedInBounds {
+                            site_id: s1,
+                            region_id: r1,
+                            byte_offset: o1,
+                            width_bytes: w1,
+                            smem_limit: lim,
+                            guards: g1,
+                        },
+                        ArithObligation::SharedReadInitialized {
+                            site_id: s2,
+                            region_id: r2,
+                            byte_offset: o2,
+                            width_bytes: w2,
+                            swizzle: sw2,
+                            swizzle_row: sr2,
+                            addr_lanes: al2,
+                            guards: g2,
+                            ..
+                        },
+                    ) => s1 == site_id && r1 == *region_id && linear_expr_eq(o1, *byte_offset) && w1
+                        == *width_bytes && lim == launch.shared_regions@[ri].size_bytes
+                        && guards_eq(g1@, guards) && s2 == site_id && r2 == *region_id
+                        && linear_expr_eq(o2, *byte_offset) && w2 == *width_bytes && sw2 == *swizzle
+                        && opt_linear_expr_eq(sr2, *swizzle_row) && al2 == Some(*addr_lanes)
+                        && guards_eq(g2@, guards),
+                    _ => false,
+                }
         },
-        CoreInst::SharedStore { region_id, byte_offset, width_bytes, .. }
-        | CoreInst::ClusterStoreAsync { region_id, byte_offset, width_bytes, .. } => {
-            new_obs.len() >= n + 2 && match (new_obs[n], new_obs[n + 1]) {
-                (
-                    ArithObligation::SharedInBounds {
-                        site_id: s1,
-                        region_id: r1,
-                        byte_offset: o1,
-                        width_bytes: w1,
-                        smem_limit: lim,
-                        guards: g1,
-                    },
-                    ArithObligation::SharedWriteDisjoint {
-                        site_id: s2,
-                        region_id: r2,
-                        byte_offset: o2,
-                        width_bytes: w2,
-                        guards: g2,
-                        other_byte_offset: oo2,
-                        other_width_bytes: ow2,
-                        other_guards: og2,
-                        ..
-                    },
-                ) => s1 == site_id && r1 == *region_id && linear_expr_eq(o1, *byte_offset) && w1
-                    == *width_bytes && lim == launch.max_smem_limit && guards_eq(g1@, guards) && s2
-                    == site_id && r2 == *region_id && linear_expr_eq(o2, *byte_offset) && w2
-                    == *width_bytes && guards_eq(g2@, guards) && linear_expr_eq(oo2, *byte_offset)
-                    && ow2 == *width_bytes && guards_eq(og2@, guards),
-                _ => false,
-            }
+        CoreInst::SharedStore { region_id, byte_offset, width_bytes, .. } => {
+            spec_shared_write_payload(
+                site_id,
+                *region_id,
+                byte_offset,
+                *width_bytes,
+                launch,
+                guards,
+                n,
+                new_obs,
+            )
+        },
+        CoreInst::ClusterStoreAsync { region_id, byte_offset, width_bytes, .. } => {
+            spec_shared_write_payload(
+                site_id,
+                *region_id,
+                byte_offset,
+                *width_bytes,
+                launch,
+                guards,
+                n,
+                new_obs,
+            )
+        },
+        CoreInst::SharedAtomic { region_id, byte_offset, width_bytes, .. } => {
+            exists|ri: int| #[trigger]
+                shared_region_at(launch.shared_regions@, *region_id, ri) && new_obs.len() >= n + 3
+                    && match (new_obs[n], new_obs[n + 1], new_obs[n + 2]) {
+                    (
+                        ArithObligation::SharedInBounds {
+                            site_id: s1,
+                            region_id: r1,
+                            byte_offset: o1,
+                            width_bytes: w1,
+                            smem_limit: lim,
+                            guards: g1,
+                        },
+                        ArithObligation::SharedReadInitialized {
+                            site_id: s2,
+                            region_id: r2,
+                            byte_offset: o2,
+                            width_bytes: w2,
+                            guards: g2,
+                            ..
+                        },
+                        ArithObligation::SharedAccessDisjoint {
+                            site_id: s3,
+                            hazard: SharedHazardKind::WriteDisjoint,
+                            region_id: r3,
+                            byte_offset: o3,
+                            width_bytes: w3,
+                            guards: g3,
+                            ..
+                        },
+                    ) => s1 == site_id && r1 == *region_id && linear_expr_eq(o1, *byte_offset) && w1
+                        == *width_bytes && lim == launch.shared_regions@[ri].size_bytes
+                        && guards_eq(g1@, guards) && s2 == site_id && r2 == *region_id
+                        && linear_expr_eq(o2, *byte_offset) && w2 == *width_bytes && guards_eq(
+                        g2@,
+                        guards,
+                    ) && s3 == site_id && r3 == *region_id && linear_expr_eq(o3, *byte_offset) && w3
+                        == *width_bytes && guards_eq(g3@, guards),
+                    _ => false,
+                }
         },
         CoreInst::CpAsync {
             buf_id,
@@ -1823,68 +3147,68 @@ spec fn inst_emits_exact_payloads(
             ..
         } => {
             exists|bi: int| #[trigger]
-                buffer_at(launch.buffers@, *buf_id, bi) && {
-                    let s_idx = if matches!(*addr_width, AddrWidth::U32Offset) {
-                        n + 2
-                    } else {
-                        n + 1
-                    };
-                    new_obs.len() >= s_idx + 2 && match new_obs[n] {
-                        ArithObligation::GlobalInBounds2D {
-                            site_id: s,
-                            buf_id: b,
-                            row: r,
-                            col: c,
-                            width_elems: w,
-                            dim_rows: dr,
-                            dim_cols: dc,
-                            guards: g,
-                        } => s == site_id && b == *buf_id && linear_expr_eq(r, *src_row)
-                            && linear_expr_eq(c, *src_col) && w == *width_elems && linear_expr_eq(
-                            dr,
-                            launch.buffers@[bi].dim_rows,
-                        ) && linear_expr_eq(dc, launch.buffers@[bi].dim_cols) && guards_eq(
-                            g@,
-                            guards,
-                        ),
-                        _ => false,
-                    } && match (new_obs[s_idx], new_obs[s_idx + 1]) {
-                        (
-                            ArithObligation::SharedInBounds {
-                                site_id: s1,
-                                region_id: r1,
-                                byte_offset: o1,
-                                width_bytes: w1,
-                                smem_limit: lim,
-                                guards: g1,
-                            },
-                            ArithObligation::SharedWriteDisjoint {
-                                site_id: s2,
-                                region_id: r2,
-                                byte_offset: o2,
-                                width_bytes: w2,
-                                guards: g2,
-                                other_byte_offset: oo2,
-                                other_width_bytes: ow2,
-                                other_guards: og2,
-                                ..
-                            },
-                        ) => s1 == site_id && r1 == *dst_region_id && linear_expr_eq(
-                            o1,
-                            *dst_byte_offset,
-                        ) && w1 == *dst_width_bytes && lim == launch.max_smem_limit && guards_eq(
-                            g1@,
-                            guards,
-                        ) && s2 == site_id && r2 == *dst_region_id && linear_expr_eq(
-                            o2,
-                            *dst_byte_offset,
-                        ) && w2 == *dst_width_bytes && guards_eq(g2@, guards) && linear_expr_eq(
-                            oo2,
-                            *dst_byte_offset,
-                        ) && ow2 == *dst_width_bytes && guards_eq(og2@, guards),
-                        _ => false,
-                    }
-                }
+                buffer_at(launch.buffers@, *buf_id, bi) && (exists|ri: int| #[trigger]
+                    shared_region_at(launch.shared_regions@, *dst_region_id, ri) && {
+                        let s_idx = if matches!(*addr_width, AddrWidth::U32Offset) {
+                            n + 2
+                        } else {
+                            n + 1
+                        };
+                        new_obs.len() >= s_idx + 2 && match new_obs[n] {
+                            ArithObligation::GlobalInBounds2D {
+                                site_id: s,
+                                buf_id: b,
+                                row: r,
+                                col: c,
+                                width_elems: w,
+                                dim_rows: dr,
+                                dim_cols: dc,
+                                guards: g,
+                            } => s == site_id && b == *buf_id && linear_expr_eq(r, *src_row)
+                                && linear_expr_eq(c, *src_col) && w == *width_elems
+                                && linear_expr_eq(dr, launch.buffers@[bi].dim_rows)
+                                && linear_expr_eq(dc, launch.buffers@[bi].dim_cols) && guards_eq(
+                                g@,
+                                guards,
+                            ),
+                            _ => false,
+                        } && match (new_obs[s_idx], new_obs[s_idx + 1]) {
+                            (
+                                ArithObligation::SharedInBounds {
+                                    site_id: s1,
+                                    region_id: r1,
+                                    byte_offset: o1,
+                                    width_bytes: w1,
+                                    smem_limit: lim,
+                                    guards: g1,
+                                },
+                                ArithObligation::SharedAccessDisjoint {
+                                    site_id: s2,
+                                    hazard: SharedHazardKind::WriteDisjoint,
+                                    region_id: r2,
+                                    byte_offset: o2,
+                                    width_bytes: w2,
+                                    guards: g2,
+                                    other_byte_offset: oo2,
+                                    other_width_bytes: ow2,
+                                    other_guards: og2,
+                                    ..
+                                },
+                            ) => s1 == site_id && r1 == *dst_region_id && linear_expr_eq(
+                                o1,
+                                *dst_byte_offset,
+                            ) && w1 == *dst_width_bytes && lim
+                                == launch.shared_regions@[ri].size_bytes && guards_eq(g1@, guards)
+                                && s2 == site_id && r2 == *dst_region_id && linear_expr_eq(
+                                o2,
+                                *dst_byte_offset,
+                            ) && w2 == *dst_width_bytes && guards_eq(g2@, guards) && linear_expr_eq(
+                                oo2,
+                                *dst_byte_offset,
+                            ) && ow2 == *dst_width_bytes && guards_eq(og2@, guards),
+                            _ => false,
+                        }
+                    })
         },
         CoreInst::MmaSync { kind, lane_expr, sfa_row_expr, sfb_col_expr, .. } => {
             !kind.requires_sm120a() || (new_obs.len() == n + 1 && match new_obs[n] {
@@ -1902,12 +3226,32 @@ spec fn inst_emits_exact_payloads(
                 _ => false,
             })
         },
+        CoreInst::ClusterRankCheck { target_rank } => {
+            let cc: u32 = if launch.cluster_ctas == 0 {
+                1u32
+            } else {
+                launch.cluster_ctas
+            };
+            new_obs.len() == n + 1 && match new_obs[n] {
+                ArithObligation::ClusterRankInBounds {
+                    site_id: s,
+                    dest_rank: r,
+                    cluster_ctas: c,
+                    guards: g,
+                } => s == site_id && linear_expr_eq(r, *target_rank) && c == cc && guards_eq(
+                    g@,
+                    guards,
+                ),
+                _ => false,
+            }
+        },
         _ => true,
     }
 }
 
 spec fn loop_emits_exact_payload(
     site_id: u32,
+    loop_kind: LoopKind,
     bound: &LoopBound,
     guards: Seq<LinearCmp>,
     old_obs: Seq<ArithObligation>,
@@ -1915,15 +3259,67 @@ spec fn loop_emits_exact_payload(
 ) -> bool {
     let n: int = old_obs.len() as int;
     new_obs.len() == n + 1 && match new_obs[n] {
-        ArithObligation::LoopTerminates { site_id: s, bound: b, guards: g } => s == site_id
-            && loop_bound_eq(b, *bound) && guards_eq(g@, guards),
+        ArithObligation::LoopTerminates { site_id: s, loop_kind: k, bound: b, guards: g } => s
+            == site_id && k == loop_kind && loop_bound_eq(b, *bound) && guards_eq(g@, guards),
         _ => false,
+    }
+}
+
+fn validate_do_while_body_guard(b: &LoopBound, bg: &LinearCmp) -> (res: bool) {
+    let mut lhs_terms: Vec<LinearTerm> = Vec::new();
+    lhs_terms.push(LinearTerm { coeff: b.iv_coeff, var_id: b.iv_var_id, scope: b.iv_scope });
+    let expected_lhs = LinearExpr { terms: lhs_terms, constant: 0 };
+    if !bg.lhs.structural_eq(&expected_lhs) {
+        return false;
+    }
+    if matches!(b.op, CmpOp::Ne) {
+        let expected_op = if b.step > 0 {
+            CmpOp::Le
+        } else {
+            CmpOp::Ge
+        };
+        let op_ok =
+            matches!(
+            (bg.op, expected_op),
+            (CmpOp::Le, CmpOp::Le) | (CmpOp::Ge, CmpOp::Ge)
+        );
+        op_ok && bg.rhs.structural_eq(&b.bound)
+    } else {
+        let shift = match b.iv_coeff.checked_mul(b.step) {
+            Some(v) => v,
+            None => return false,
+        };
+        let shifted_const = match b.bound.constant.checked_add(shift) {
+            Some(v) => v,
+            None => return false,
+        };
+        let mut rhs_terms: Vec<LinearTerm> = Vec::new();
+        let mut i: usize = 0;
+        while i < b.bound.terms.len()
+            invariant
+                0 <= i <= b.bound.terms@.len(),
+            decreases b.bound.terms@.len() - i,
+        {
+            rhs_terms.push(b.bound.terms[i]);
+            i = i + 1;
+        }
+        let expected_rhs = LinearExpr { terms: rhs_terms, constant: shifted_const };
+        let op_ok =
+            matches!(
+            (bg.op, b.op),
+            (CmpOp::Lt, CmpOp::Lt)
+                | (CmpOp::Le, CmpOp::Le)
+                | (CmpOp::Gt, CmpOp::Gt)
+                | (CmpOp::Ge, CmpOp::Ge)
+        );
+        op_ok && bg.rhs.structural_eq(&expected_rhs)
     }
 }
 
 /// Spun-off Verus-verified loop termination validator and VC emitter.
 fn check_loop_termination(
     site_id: u32,
+    kind: LoopKind,
     bound: &Option<LoopBound>,
     guards: &Vec<LinearCmp>,
     obligations: &mut Vec<ArithObligation>,
@@ -1936,6 +3332,7 @@ fn check_loop_termination(
                     obligations,
                 )@[oi]) && loop_emits_exact_payload(
                 site_id,
+                kind,
                 b,
                 guards@,
                 old(obligations)@,
@@ -1966,9 +3363,21 @@ fn check_loop_termination(
             },
         );
     }
+    if let Some(bg) = &b.body_guard {
+        if !matches!(kind, LoopKind::DoWhile) || !validate_do_while_body_guard(b, bg) {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Sync,
+                    kind: ViolationKind::LoopTerminationUnproved,
+                    site_id,
+                },
+            );
+        }
+    }
     obligations.push(
         ArithObligation::LoopTerminates {
             site_id,
+            loop_kind: kind,
             bound: b.duplicate(),
             guards: duplicate_guards(guards),
         },
@@ -1989,6 +3398,7 @@ fn check_global_load_inst(
     guards: &Vec<LinearCmp>,
     st: &AbstractState,
     gas: &mut Vec<GlobalAccess>,
+    gbox: &Vec<GlobalBoxAccess>,
     obligations: &mut Vec<ArithObligation>,
 ) -> (res: Result<(), Violation>)
     ensures
@@ -2089,6 +3499,7 @@ fn check_global_load_inst(
         );
     }
     if launch.buffers[bi].writable {
+        let bulk_active = is_bulk_dst_in_flight(st, buf_id);
         emit_global_load_disjoint(
             site_id,
             buf_id,
@@ -2097,14 +3508,16 @@ fn check_global_load_inst(
             width_elems,
             guards,
             false,
+            bulk_active,
             gas,
+            gbox,
             obligations,
-        );
+        )?;
     }
     Ok(())
 }
 
-fn check_global_store_inst(
+fn check_global_write_or_atomic_inst(
     site_id: u32,
     buf_id: u32,
     row: &LinearExpr,
@@ -2112,10 +3525,12 @@ fn check_global_store_inst(
     width_elems: u32,
     addr_width: AddrWidth,
     slot_expr: &Option<LinearExpr>,
+    atomic: Option<(AtomicOp, AtomicScope)>,
     launch: &LaunchContract,
     guards: &Vec<LinearCmp>,
     st: &AbstractState,
     gas: &mut Vec<GlobalAccess>,
+    gbox: &Vec<GlobalBoxAccess>,
     obligations: &mut Vec<ArithObligation>,
 ) -> (res: Result<(), Violation>)
     ensures
@@ -2188,6 +3603,16 @@ fn check_global_store_inst(
             },
         );
     }
+    if atomic.is_some() && launch.pdl_enabled && launch.buffers[bi].pdl_dependent
+        && !st.pdl_waited {
+        return Err(
+            Violation {
+                domain: CheckDomain::Contract,
+                kind: ViolationKind::PdlReadBeforeWait,
+                site_id,
+            },
+        );
+    }
     if launch.buffers[bi].null_slot_protected {
         match slot_expr {
             Some(se) => {
@@ -2237,6 +3662,7 @@ fn check_global_store_inst(
         );
     }
     let cp_src_active = is_cp_src_in_flight(st, buf_id);
+    let bulk_dst_active = is_bulk_dst_in_flight(st, buf_id);
     emit_global_store_disjoint(
         site_id,
         buf_id,
@@ -2245,20 +3671,24 @@ fn check_global_store_inst(
         width_elems,
         guards,
         cp_src_active,
+        bulk_dst_active,
+        atomic,
         gas,
+        gbox,
         obligations,
-    );
+    )?;
     Ok(())
 }
 
-fn check_shared_store_inst(
+fn check_shared_load_or_ldmatrix_inst(
     site_id: u32,
     region_id: u32,
     byte_offset: &LinearExpr,
     width_bytes: u32,
     swizzle: SwizzleKind,
     swizzle_row: &Option<LinearExpr>,
-    smem_limit: u32,
+    addr_lanes: Option<u32>,
+    launch: &LaunchContract,
     guards: &Vec<LinearCmp>,
     st: &mut AbstractState,
     obligations: &mut Vec<ArithObligation>,
@@ -2267,39 +3697,67 @@ fn check_shared_store_inst(
         res is Ok ==> (old(obligations)@.len() + 2 <= final(obligations)@.len() && (forall|oi: int|
             0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
                 obligations,
-            )@[oi]) && match (
-            final(obligations)@[old(obligations)@.len() as int],
-            final(obligations)@[old(obligations)@.len() as int + 1],
-        ) {
-            (
-                ArithObligation::SharedInBounds {
-                    site_id: s1,
-                    region_id: r1,
-                    byte_offset: o1,
-                    width_bytes: w1,
-                    smem_limit: lim,
-                    guards: g1,
-                },
-                ArithObligation::SharedWriteDisjoint {
-                    site_id: s2,
-                    region_id: r2,
-                    byte_offset: o2,
-                    width_bytes: w2,
-                    guards: g2,
-                    other_byte_offset: oo2,
-                    other_width_bytes: ow2,
-                    other_guards: og2,
-                    ..
-                },
-            ) => s1 == site_id && r1 == region_id && linear_expr_eq(o1, *byte_offset) && w1
-                == width_bytes && lim == smem_limit && guards_eq(g1@, guards@) && s2 == site_id
-                && r2 == region_id && linear_expr_eq(o2, *byte_offset) && w2 == width_bytes
-                && guards_eq(g2@, guards@) && linear_expr_eq(oo2, *byte_offset) && ow2
-                == width_bytes && guards_eq(og2@, guards@),
-            _ => false,
-        }),
+            )@[oi]) && (exists|ri: int| #[trigger]
+            shared_region_at(launch.shared_regions@, region_id, ri) && match (
+                final(obligations)@[old(obligations)@.len() as int],
+                final(obligations)@[old(obligations)@.len() as int + 1],
+            ) {
+                (
+                    ArithObligation::SharedInBounds {
+                        site_id: s1,
+                        region_id: r1,
+                        byte_offset: o1,
+                        width_bytes: w1,
+                        smem_limit: lim,
+                        guards: g1,
+                    },
+                    ArithObligation::SharedReadInitialized {
+                        site_id: s2,
+                        region_id: r2,
+                        byte_offset: o2,
+                        width_bytes: w2,
+                        swizzle: sw2,
+                        swizzle_row: sr2,
+                        addr_lanes: al2,
+                        guards: g2,
+                        ..
+                    },
+                ) => s1 == site_id && r1 == region_id && linear_expr_eq(o1, *byte_offset) && w1
+                    == width_bytes && lim == launch.shared_regions@[ri].size_bytes && guards_eq(
+                    g1@,
+                    guards@,
+                ) && s2 == site_id && r2 == region_id && linear_expr_eq(o2, *byte_offset) && w2
+                    == width_bytes && sw2 == swizzle && opt_linear_expr_eq(sr2, *swizzle_row) && al2
+                    == addr_lanes && guards_eq(g2@, guards@),
+                _ => false,
+            })),
 {
-    check_shared_write(st, region_id, site_id)?;
+    let ri = match find_shared_region(&launch.shared_regions, region_id) {
+        Some(i) => i,
+        None => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::UnknownSharedRegion,
+                    site_id,
+                },
+            );
+        },
+    };
+    if !has_region_write(&st.completed_writes, region_id) && !has_pending_region_write(
+        st,
+        region_id,
+    ) {
+        return Err(
+            Violation {
+                domain: CheckDomain::Memory,
+                kind: ViolationKind::SharedMemoryUninitializedRead,
+                site_id,
+            },
+        );
+    }
+    let smem_limit = launch.shared_regions[ri].size_bytes;
+    let writers = collect_region_write_specs(&st.completed_writes, region_id);
     obligations.push(
         ArithObligation::SharedInBounds {
             site_id,
@@ -2311,14 +3769,130 @@ fn check_shared_store_inst(
         },
     );
     obligations.push(
-        ArithObligation::SharedWriteDisjoint {
+        ArithObligation::SharedReadInitialized {
             site_id,
             region_id,
             byte_offset: byte_offset.duplicate(),
             width_bytes,
             swizzle,
             swizzle_row: dup_opt_linear_expr(swizzle_row),
+            addr_lanes,
             guards: duplicate_guards(guards),
+            writers,
+        },
+    );
+    let cur_fp = SharedFootprint {
+        site_id,
+        region_id,
+        byte_offset: byte_offset.duplicate(),
+        width_bytes,
+        swizzle,
+        swizzle_row: dup_opt_linear_expr(swizzle_row),
+        guards: duplicate_guards(guards),
+        is_cluster: false,
+        atomic_op: None,
+    };
+    emit_shared_async_and_mbar_hazards(site_id, &cur_fp, true, false, st, obligations);
+    emit_fp_vs_writes(
+        site_id,
+        SharedHazardKind::DataRace,
+        &cur_fp,
+        false,
+        &st.phase_writes,
+        false,
+        false,
+        obligations,
+    );
+    push_fp_unique(&mut st.phase_reads, cur_fp);
+    Ok(())
+}
+
+fn check_shared_store_inst(
+    site_id: u32,
+    region_id: u32,
+    byte_offset: &LinearExpr,
+    width_bytes: u32,
+    swizzle: SwizzleKind,
+    swizzle_row: &Option<LinearExpr>,
+    launch: &LaunchContract,
+    guards: &Vec<LinearCmp>,
+    st: &mut AbstractState,
+    obligations: &mut Vec<ArithObligation>,
+) -> (res: Result<(), Violation>)
+    ensures
+        res is Ok ==> (old(obligations)@.len() + 2 <= final(obligations)@.len() && (forall|oi: int|
+            0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
+                obligations,
+            )@[oi]) && (exists|ri: int| #[trigger]
+            shared_region_at(launch.shared_regions@, region_id, ri) && match (
+                final(obligations)@[old(obligations)@.len() as int],
+                final(obligations)@[old(obligations)@.len() as int + 1],
+            ) {
+                (
+                    ArithObligation::SharedInBounds {
+                        site_id: s1,
+                        region_id: r1,
+                        byte_offset: o1,
+                        width_bytes: w1,
+                        smem_limit: lim,
+                        guards: g1,
+                    },
+                    ArithObligation::SharedAccessDisjoint {
+                        site_id: s2,
+                        hazard: SharedHazardKind::WriteDisjoint,
+                        region_id: r2,
+                        byte_offset: o2,
+                        width_bytes: w2,
+                        guards: g2,
+                        other_byte_offset: oo2,
+                        other_width_bytes: ow2,
+                        other_guards: og2,
+                        ..
+                    },
+                ) => s1 == site_id && r1 == region_id && linear_expr_eq(o1, *byte_offset) && w1
+                    == width_bytes && lim == launch.shared_regions@[ri].size_bytes && guards_eq(
+                    g1@,
+                    guards@,
+                ) && s2 == site_id && r2 == region_id && linear_expr_eq(o2, *byte_offset) && w2
+                    == width_bytes && guards_eq(g2@, guards@) && linear_expr_eq(oo2, *byte_offset)
+                    && ow2 == width_bytes && guards_eq(og2@, guards@),
+                _ => false,
+            })),
+{
+    let ri = match find_shared_region(&launch.shared_regions, region_id) {
+        Some(i) => i,
+        None => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::UnknownSharedRegion,
+                    site_id,
+                },
+            );
+        },
+    };
+    let smem_limit = launch.shared_regions[ri].size_bytes;
+    obligations.push(
+        ArithObligation::SharedInBounds {
+            site_id,
+            region_id,
+            byte_offset: byte_offset.duplicate(),
+            width_bytes,
+            smem_limit,
+            guards: duplicate_guards(guards),
+        },
+    );
+    obligations.push(
+        ArithObligation::SharedAccessDisjoint {
+            site_id,
+            hazard: SharedHazardKind::WriteDisjoint,
+            region_id,
+            byte_offset: byte_offset.duplicate(),
+            width_bytes,
+            swizzle,
+            swizzle_row: dup_opt_linear_expr(swizzle_row),
+            guards: duplicate_guards(guards),
+            other_site_id: site_id,
             other_byte_offset: byte_offset.duplicate(),
             other_width_bytes: width_bytes,
             other_swizzle: swizzle,
@@ -2326,11 +3900,16 @@ fn check_shared_store_inst(
             other_guards: duplicate_guards(guards),
             is_cluster: false,
             require_distinct_threads: true,
+            atomic_same_addr_ok: false,
         },
     );
     let cur_pw = PhaseWrite {
         region_id,
         is_async: false,
+        owner_mb: None,
+        atomic_op: None,
+        pre_bar_proxy_fenced: false,
+        async_proxy_ready: false,
         spec: SharedWriteSpec {
             site_id,
             byte_offset: byte_offset.duplicate(),
@@ -2342,7 +3921,199 @@ fn check_shared_store_inst(
             dest_rank: None,
         },
     };
-    emit_pairwise_write_disjoint(&cur_pw, &st.phase_writes, obligations);
+    let cur_fp = phase_write_to_fp(&cur_pw);
+    emit_shared_async_and_mbar_hazards(site_id, &cur_fp, true, true, st, obligations);
+    emit_fp_vs_fps(
+        site_id,
+        SharedHazardKind::DataRace,
+        &cur_fp,
+        &st.phase_reads,
+        true,
+        obligations,
+    );
+    emit_fp_vs_writes(
+        site_id,
+        SharedHazardKind::WriteDisjoint,
+        &cur_fp,
+        false,
+        &st.phase_writes,
+        false,
+        false,
+        obligations,
+    );
+    push_phase_write_unique(&mut st.waited_writes, dup_phase_write(&cur_pw));
+    push_phase_write_unique(&mut st.phase_writes, cur_pw);
+    Ok(())
+}
+
+fn check_shared_atomic_inst(
+    site_id: u32,
+    region_id: u32,
+    op: AtomicOp,
+    byte_offset: &LinearExpr,
+    width_bytes: u32,
+    launch: &LaunchContract,
+    guards: &Vec<LinearCmp>,
+    st: &mut AbstractState,
+    obligations: &mut Vec<ArithObligation>,
+) -> (res: Result<(), Violation>)
+    ensures
+        res is Ok ==> (old(obligations)@.len() + 3 <= final(obligations)@.len() && (forall|oi: int|
+            0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
+                obligations,
+            )@[oi]) && (exists|ri: int| #[trigger]
+            shared_region_at(launch.shared_regions@, region_id, ri) && match (
+                final(obligations)@[old(obligations)@.len() as int],
+                final(obligations)@[old(obligations)@.len() as int + 1],
+                final(obligations)@[old(obligations)@.len() as int + 2],
+            ) {
+                (
+                    ArithObligation::SharedInBounds {
+                        site_id: s1,
+                        region_id: r1,
+                        byte_offset: o1,
+                        width_bytes: w1,
+                        smem_limit: lim,
+                        guards: g1,
+                    },
+                    ArithObligation::SharedReadInitialized {
+                        site_id: s2,
+                        region_id: r2,
+                        byte_offset: o2,
+                        width_bytes: w2,
+                        guards: g2,
+                        ..
+                    },
+                    ArithObligation::SharedAccessDisjoint {
+                        site_id: s3,
+                        hazard: SharedHazardKind::WriteDisjoint,
+                        region_id: r3,
+                        byte_offset: o3,
+                        width_bytes: w3,
+                        guards: g3,
+                        ..
+                    },
+                ) => s1 == site_id && r1 == region_id && linear_expr_eq(o1, *byte_offset) && w1
+                    == width_bytes && lim == launch.shared_regions@[ri].size_bytes && guards_eq(
+                    g1@,
+                    guards@,
+                ) && s2 == site_id && r2 == region_id && linear_expr_eq(o2, *byte_offset) && w2
+                    == width_bytes && guards_eq(g2@, guards@) && s3 == site_id && r3 == region_id
+                    && linear_expr_eq(o3, *byte_offset) && w3 == width_bytes && guards_eq(
+                    g3@,
+                    guards@,
+                ),
+                _ => false,
+            })),
+{
+    let ri = match find_shared_region(&launch.shared_regions, region_id) {
+        Some(i) => i,
+        None => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::UnknownSharedRegion,
+                    site_id,
+                },
+            );
+        },
+    };
+    if !has_region_write(&st.completed_writes, region_id) && !has_pending_region_write(
+        st,
+        region_id,
+    ) {
+        return Err(
+            Violation {
+                domain: CheckDomain::Memory,
+                kind: ViolationKind::SharedMemoryUninitializedRead,
+                site_id,
+            },
+        );
+    }
+    let smem_limit = launch.shared_regions[ri].size_bytes;
+    let writers = collect_region_write_specs(&st.completed_writes, region_id);
+    obligations.push(
+        ArithObligation::SharedInBounds {
+            site_id,
+            region_id,
+            byte_offset: byte_offset.duplicate(),
+            width_bytes,
+            smem_limit,
+            guards: duplicate_guards(guards),
+        },
+    );
+    obligations.push(
+        ArithObligation::SharedReadInitialized {
+            site_id,
+            region_id,
+            byte_offset: byte_offset.duplicate(),
+            width_bytes,
+            swizzle: SwizzleKind::Linear,
+            swizzle_row: None,
+            addr_lanes: None,
+            guards: duplicate_guards(guards),
+            writers,
+        },
+    );
+    obligations.push(
+        ArithObligation::SharedAccessDisjoint {
+            site_id,
+            hazard: SharedHazardKind::WriteDisjoint,
+            region_id,
+            byte_offset: byte_offset.duplicate(),
+            width_bytes,
+            swizzle: SwizzleKind::Linear,
+            swizzle_row: None,
+            guards: duplicate_guards(guards),
+            other_site_id: site_id,
+            other_byte_offset: byte_offset.duplicate(),
+            other_width_bytes: width_bytes,
+            other_swizzle: SwizzleKind::Linear,
+            other_swizzle_row: None,
+            other_guards: duplicate_guards(guards),
+            is_cluster: false,
+            require_distinct_threads: true,
+            atomic_same_addr_ok: op.is_commutative(),
+        },
+    );
+    let cur_pw = PhaseWrite {
+        region_id,
+        is_async: false,
+        owner_mb: None,
+        atomic_op: Some(op),
+        pre_bar_proxy_fenced: false,
+        async_proxy_ready: false,
+        spec: SharedWriteSpec {
+            site_id,
+            byte_offset: byte_offset.duplicate(),
+            width_bytes,
+            swizzle: SwizzleKind::Linear,
+            swizzle_row: None,
+            guards: duplicate_guards(guards),
+            is_cluster: false,
+            dest_rank: None,
+        },
+    };
+    let cur_fp = phase_write_to_fp(&cur_pw);
+    emit_shared_async_and_mbar_hazards(site_id, &cur_fp, true, true, st, obligations);
+    emit_fp_vs_fps(
+        site_id,
+        SharedHazardKind::DataRace,
+        &cur_fp,
+        &st.phase_reads,
+        true,
+        obligations,
+    );
+    emit_fp_vs_writes(
+        site_id,
+        SharedHazardKind::WriteDisjoint,
+        &cur_fp,
+        false,
+        &st.phase_writes,
+        true,
+        false,
+        obligations,
+    );
     push_phase_write_unique(&mut st.waited_writes, dup_phase_write(&cur_pw));
     push_phase_write_unique(&mut st.phase_writes, cur_pw);
     Ok(())
@@ -2357,7 +4128,7 @@ fn check_cluster_store_async_inst(
     swizzle: SwizzleKind,
     swizzle_row: &Option<LinearExpr>,
     dest_rank: &Option<LinearExpr>,
-    smem_limit: u32,
+    launch: &LaunchContract,
     guards: &Vec<LinearCmp>,
     st: &mut AbstractState,
     obligations: &mut Vec<ArithObligation>,
@@ -2366,37 +4137,41 @@ fn check_cluster_store_async_inst(
         res is Ok ==> (old(obligations)@.len() + 2 <= final(obligations)@.len() && (forall|oi: int|
             0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
                 obligations,
-            )@[oi]) && match (
-            final(obligations)@[old(obligations)@.len() as int],
-            final(obligations)@[old(obligations)@.len() as int + 1],
-        ) {
-            (
-                ArithObligation::SharedInBounds {
-                    site_id: s1,
-                    region_id: r1,
-                    byte_offset: o1,
-                    width_bytes: w1,
-                    smem_limit: lim,
-                    guards: g1,
-                },
-                ArithObligation::SharedWriteDisjoint {
-                    site_id: s2,
-                    region_id: r2,
-                    byte_offset: o2,
-                    width_bytes: w2,
-                    guards: g2,
-                    other_byte_offset: oo2,
-                    other_width_bytes: ow2,
-                    other_guards: og2,
-                    ..
-                },
-            ) => s1 == site_id && r1 == region_id && linear_expr_eq(o1, *byte_offset) && w1
-                == width_bytes && lim == smem_limit && guards_eq(g1@, guards@) && s2 == site_id
-                && r2 == region_id && linear_expr_eq(o2, *byte_offset) && w2 == width_bytes
-                && guards_eq(g2@, guards@) && linear_expr_eq(oo2, *byte_offset) && ow2
-                == width_bytes && guards_eq(og2@, guards@),
-            _ => false,
-        }),
+            )@[oi]) && (exists|ri: int| #[trigger]
+            shared_region_at(launch.shared_regions@, region_id, ri) && match (
+                final(obligations)@[old(obligations)@.len() as int],
+                final(obligations)@[old(obligations)@.len() as int + 1],
+            ) {
+                (
+                    ArithObligation::SharedInBounds {
+                        site_id: s1,
+                        region_id: r1,
+                        byte_offset: o1,
+                        width_bytes: w1,
+                        smem_limit: lim,
+                        guards: g1,
+                    },
+                    ArithObligation::SharedAccessDisjoint {
+                        site_id: s2,
+                        hazard: SharedHazardKind::WriteDisjoint,
+                        region_id: r2,
+                        byte_offset: o2,
+                        width_bytes: w2,
+                        guards: g2,
+                        other_byte_offset: oo2,
+                        other_width_bytes: ow2,
+                        other_guards: og2,
+                        ..
+                    },
+                ) => s1 == site_id && r1 == region_id && linear_expr_eq(o1, *byte_offset) && w1
+                    == width_bytes && lim == launch.shared_regions@[ri].size_bytes && guards_eq(
+                    g1@,
+                    guards@,
+                ) && s2 == site_id && r2 == region_id && linear_expr_eq(o2, *byte_offset) && w2
+                    == width_bytes && guards_eq(g2@, guards@) && linear_expr_eq(oo2, *byte_offset)
+                    && ow2 == width_bytes && guards_eq(og2@, guards@),
+                _ => false,
+            })),
 {
     if st.in_divergent_if && !st.in_elect_one {
         return Err(
@@ -2407,6 +4182,18 @@ fn check_cluster_store_async_inst(
             },
         );
     }
+    let ri = match find_shared_region(&launch.shared_regions, region_id) {
+        Some(i) => i,
+        None => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::UnknownSharedRegion,
+                    site_id,
+                },
+            );
+        },
+    };
     let mi = match find_mbarrier(&st.mbs, mb_id) {
         Some(i) => i,
         None => {
@@ -2437,9 +4224,14 @@ fn check_cluster_store_async_inst(
             },
         );
     }
+    let smem_limit = launch.shared_regions[ri].size_bytes;
     let cur_pw = PhaseWrite {
         region_id,
         is_async: true,
+        owner_mb: Some(mb_id),
+        atomic_op: None,
+        pre_bar_proxy_fenced: true,
+        async_proxy_ready: true,
         spec: SharedWriteSpec {
             site_id,
             byte_offset: byte_offset.duplicate(),
@@ -2451,23 +4243,7 @@ fn check_cluster_store_async_inst(
             dest_rank: dup_opt_linear_expr(dest_rank),
         },
     };
-    let next_sub = st.mbs[mi].submitted_tx_bytes + width_bytes;
-    let mut owned = vec_u32_dup(&st.mbs[mi].owned_regions);
-    vec_u32_push_unique(&mut owned, region_id);
-    let mut owned_writes = dup_phase_writes(&st.mbs[mi].owned_writes);
-    push_phase_write_unique(&mut owned_writes, dup_phase_write(&cur_pw));
-    st.mbs.set(
-        mi,
-        MbarrierState {
-            mb_id: st.mbs[mi].mb_id,
-            fenced: st.mbs[mi].fenced,
-            parity: st.mbs[mi].parity,
-            expected_tx_bytes: st.mbs[mi].expected_tx_bytes,
-            submitted_tx_bytes: next_sub,
-            owned_regions: owned,
-            owned_writes,
-        },
-    );
+    let cur_fp = phase_write_to_fp(&cur_pw);
     obligations.push(
         ArithObligation::SharedInBounds {
             site_id,
@@ -2479,14 +4255,16 @@ fn check_cluster_store_async_inst(
         },
     );
     obligations.push(
-        ArithObligation::SharedWriteDisjoint {
+        ArithObligation::SharedAccessDisjoint {
             site_id,
+            hazard: SharedHazardKind::WriteDisjoint,
             region_id,
             byte_offset: byte_offset.duplicate(),
             width_bytes,
             swizzle,
             swizzle_row: dup_opt_linear_expr(swizzle_row),
             guards: duplicate_guards(guards),
+            other_site_id: site_id,
             other_byte_offset: byte_offset.duplicate(),
             other_width_bytes: width_bytes,
             other_swizzle: swizzle,
@@ -2494,10 +4272,59 @@ fn check_cluster_store_async_inst(
             other_guards: duplicate_guards(guards),
             is_cluster: true,
             require_distinct_threads: true,
+            atomic_same_addr_ok: false,
         },
     );
-    emit_pairwise_write_disjoint(&cur_pw, &st.phase_writes, obligations);
-    push_phase_write_unique(&mut st.waited_writes, dup_phase_write(&cur_pw));
+    if let Some(rank_expr) = dest_rank {
+        let cluster_ctas = if launch.cluster_ctas == 0 {
+            1u32
+        } else {
+            launch.cluster_ctas
+        };
+        obligations.push(
+            ArithObligation::ClusterRankInBounds {
+                site_id,
+                dest_rank: rank_expr.duplicate(),
+                cluster_ctas,
+                guards: duplicate_guards(guards),
+            },
+        );
+    }
+    emit_fp_vs_writes(
+        site_id,
+        SharedHazardKind::WriteDisjoint,
+        &cur_fp,
+        true,
+        &st.phase_writes,
+        false,
+        false,
+        obligations,
+    );
+    emit_fp_vs_fps(
+        site_id,
+        SharedHazardKind::MbarrierOverlap,
+        &cur_fp,
+        &st.mbarrier_slots,
+        false,
+        obligations,
+    );
+    let next_sub = st.mbs[mi].submitted_tx_bytes + width_bytes;
+    let mut may_writes = dup_phase_writes(&st.mbs[mi].may_writes);
+    push_phase_write_unique(&mut may_writes, dup_phase_write(&cur_pw));
+    let mut must_writes = dup_phase_writes(&st.mbs[mi].must_writes);
+    push_phase_write_unique(&mut must_writes, dup_phase_write(&cur_pw));
+    st.mbs.set(
+        mi,
+        MbarrierState {
+            mb_id: st.mbs[mi].mb_id,
+            fenced: st.mbs[mi].fenced,
+            parity: st.mbs[mi].parity,
+            expected_tx_bytes: st.mbs[mi].expected_tx_bytes,
+            submitted_tx_bytes: next_sub,
+            may_writes,
+            must_writes,
+        },
+    );
     push_phase_write_unique(&mut st.phase_writes, cur_pw);
     Ok(())
 }
@@ -2518,6 +4345,7 @@ fn check_cp_async_inst(
     guards: &Vec<LinearCmp>,
     st: &mut AbstractState,
     gas: &mut Vec<GlobalAccess>,
+    gbox: &Vec<GlobalBoxAccess>,
     obligations: &mut Vec<ArithObligation>,
 ) -> (res: Result<(), Violation>)
     ensures
@@ -2525,66 +4353,66 @@ fn check_cp_async_inst(
             0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
                 obligations,
             )@[oi]) && (exists|bi: int| #[trigger]
-            buffer_at(launch.buffers@, buf_id, bi) && {
-                let n: int = old(obligations)@.len() as int;
-                let s_idx = if matches!(addr_width, AddrWidth::U32Offset) {
-                    n + 2
-                } else {
-                    n + 1
-                };
-                final(obligations)@.len() >= s_idx + 2 && match final(obligations)@[n] {
-                    ArithObligation::GlobalInBounds2D {
-                        site_id: s,
-                        buf_id: b,
-                        row: r,
-                        col: c,
-                        width_elems: w,
-                        dim_rows: dr,
-                        dim_cols: dc,
-                        guards: g,
-                    } => s == site_id && b == buf_id && linear_expr_eq(r, *src_row)
-                        && linear_expr_eq(c, *src_col) && w == width_elems && linear_expr_eq(
-                        dr,
-                        launch.buffers@[bi].dim_rows,
-                    ) && linear_expr_eq(dc, launch.buffers@[bi].dim_cols) && guards_eq(g@, guards@),
-                    _ => false,
-                } && match (final(obligations)@[s_idx], final(obligations)@[s_idx + 1]) {
-                    (
-                        ArithObligation::SharedInBounds {
-                            site_id: s1,
-                            region_id: r1,
-                            byte_offset: o1,
-                            width_bytes: w1,
-                            smem_limit: lim,
-                            guards: g1,
-                        },
-                        ArithObligation::SharedWriteDisjoint {
-                            site_id: s2,
-                            region_id: r2,
-                            byte_offset: o2,
-                            width_bytes: w2,
-                            guards: g2,
-                            other_byte_offset: oo2,
-                            other_width_bytes: ow2,
-                            other_guards: og2,
-                            ..
-                        },
-                    ) => s1 == site_id && r1 == dst_region_id && linear_expr_eq(
-                        o1,
-                        *dst_byte_offset,
-                    ) && w1 == dst_width_bytes && lim == launch.max_smem_limit && guards_eq(
-                        g1@,
-                        guards@,
-                    ) && s2 == site_id && r2 == dst_region_id && linear_expr_eq(
-                        o2,
-                        *dst_byte_offset,
-                    ) && w2 == dst_width_bytes && guards_eq(g2@, guards@) && linear_expr_eq(
-                        oo2,
-                        *dst_byte_offset,
-                    ) && ow2 == dst_width_bytes && guards_eq(og2@, guards@),
-                    _ => false,
-                }
-            })),
+            buffer_at(launch.buffers@, buf_id, bi) && (exists|ri: int| #[trigger]
+                shared_region_at(launch.shared_regions@, dst_region_id, ri) && {
+                    let n: int = old(obligations)@.len() as int;
+                    let s_idx = if matches!(addr_width, AddrWidth::U32Offset) {
+                        n + 2
+                    } else {
+                        n + 1
+                    };
+                    final(obligations)@.len() >= s_idx + 2 && match final(obligations)@[n] {
+                        ArithObligation::GlobalInBounds2D {
+                            site_id: s,
+                            buf_id: b,
+                            row: r,
+                            col: c,
+                            width_elems: w,
+                            dim_rows: dr,
+                            dim_cols: dc,
+                            guards: g,
+                        } => s == site_id && b == buf_id && linear_expr_eq(r, *src_row)
+                            && linear_expr_eq(c, *src_col) && w == width_elems && linear_expr_eq(
+                            dr,
+                            launch.buffers@[bi].dim_rows,
+                        ) && linear_expr_eq(dc, launch.buffers@[bi].dim_cols) && guards_eq(
+                            g@,
+                            guards@,
+                        ),
+                        _ => false,
+                    } && match (final(obligations)@[s_idx], final(obligations)@[s_idx + 1]) {
+                        (
+                            ArithObligation::SharedInBounds {
+                                site_id: s1,
+                                region_id: r1,
+                                byte_offset: o1,
+                                width_bytes: w1,
+                                smem_limit: lim,
+                                guards: g1,
+                            },
+                            ArithObligation::SharedAccessDisjoint {
+                                site_id: s2,
+                                hazard: SharedHazardKind::WriteDisjoint,
+                                region_id: r2,
+                                byte_offset: o2,
+                                width_bytes: w2,
+                                guards: g2,
+                                other_byte_offset: oo2,
+                                other_width_bytes: ow2,
+                                other_guards: og2,
+                                ..
+                            },
+                        ) => s1 == site_id && r1 == dst_region_id && linear_expr_eq(
+                            o1,
+                            *dst_byte_offset,
+                        ) && w1 == dst_width_bytes && lim == launch.shared_regions@[ri].size_bytes
+                            && guards_eq(g1@, guards@) && s2 == site_id && r2 == dst_region_id
+                            && linear_expr_eq(o2, *dst_byte_offset) && w2 == dst_width_bytes
+                            && guards_eq(g2@, guards@) && linear_expr_eq(oo2, *dst_byte_offset)
+                            && ow2 == dst_width_bytes && guards_eq(og2@, guards@),
+                        _ => false,
+                    }
+                }))),
 {
     let bi = match find_buffer(&launch.buffers, buf_id) {
         Some(i) => i,
@@ -2593,6 +4421,18 @@ fn check_cp_async_inst(
                 Violation {
                     domain: CheckDomain::Contract,
                     kind: ViolationKind::UnknownBufferParam,
+                    site_id,
+                },
+            );
+        },
+    };
+    let ri = match find_shared_region(&launch.shared_regions, dst_region_id) {
+        Some(i) => i,
+        None => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::UnknownSharedRegion,
                     site_id,
                 },
             );
@@ -2607,10 +4447,14 @@ fn check_cp_async_inst(
             },
         );
     }
-    check_cp_async_target(st, dst_region_id, site_id)?;
+    let smem_limit = launch.shared_regions[ri].size_bytes;
     let cur_pw = PhaseWrite {
         region_id: dst_region_id,
         is_async: true,
+        owner_mb: None,
+        atomic_op: None,
+        pre_bar_proxy_fenced: false,
+        async_proxy_ready: false,
         spec: SharedWriteSpec {
             site_id,
             byte_offset: dst_byte_offset.duplicate(),
@@ -2622,13 +4466,7 @@ fn check_cp_async_inst(
             dest_rank: None,
         },
     };
-    vec_u32_push_unique(&mut st.open_cp.may_regions, dst_region_id);
-    if launch.buffers[bi].writable {
-        vec_u32_push_unique(&mut st.open_cp.src_bufs, buf_id);
-    }
-    push_phase_write_unique(&mut st.open_cp.writes, dup_phase_write(&cur_pw));
-
-    let smem_limit = launch.max_smem_limit;
+    let cur_fp = phase_write_to_fp(&cur_pw);
     obligations.push(
         ArithObligation::GlobalInBounds2D {
             site_id,
@@ -2665,14 +4503,16 @@ fn check_cp_async_inst(
         },
     );
     obligations.push(
-        ArithObligation::SharedWriteDisjoint {
+        ArithObligation::SharedAccessDisjoint {
             site_id,
+            hazard: SharedHazardKind::WriteDisjoint,
             region_id: dst_region_id,
             byte_offset: dst_byte_offset.duplicate(),
             width_bytes: dst_width_bytes,
             swizzle: dst_swizzle,
             swizzle_row: dup_opt_linear_expr(dst_swizzle_row),
             guards: duplicate_guards(guards),
+            other_site_id: site_id,
             other_byte_offset: dst_byte_offset.duplicate(),
             other_width_bytes: dst_width_bytes,
             other_swizzle: dst_swizzle,
@@ -2680,12 +4520,33 @@ fn check_cp_async_inst(
             other_guards: duplicate_guards(guards),
             is_cluster: false,
             require_distinct_threads: true,
+            atomic_same_addr_ok: false,
         },
     );
-    emit_pairwise_write_disjoint(&cur_pw, &st.phase_writes, obligations);
-    push_phase_write_unique(&mut st.waited_writes, dup_phase_write(&cur_pw));
-    push_phase_write_unique(&mut st.phase_writes, cur_pw);
+    // Cooperative cp.asyncs in the same open group are checked via `phase_writes`; committed
+    // `cp_fifo`, `mbs`, `open_bulk`, `bulk_fifo`, `unbarriered_waits`, and `phase_reads` must be disjoint.
+    emit_shared_async_and_mbar_hazards(site_id, &cur_fp, false, true, st, obligations);
+    emit_fp_vs_fps(
+        site_id,
+        SharedHazardKind::DataRace,
+        &cur_fp,
+        &st.phase_reads,
+        false,
+        obligations,
+    );
+    emit_fp_vs_writes(
+        site_id,
+        SharedHazardKind::WriteDisjoint,
+        &cur_fp,
+        true,
+        &st.phase_writes,
+        false,
+        false,
+        obligations,
+    );
     if launch.buffers[bi].writable {
+        vec_u32_push_unique(&mut st.open_cp.src_bufs, buf_id);
+        let bulk_active = is_bulk_dst_in_flight(st, buf_id);
         emit_global_load_disjoint(
             site_id,
             buf_id,
@@ -2694,10 +4555,638 @@ fn check_cp_async_inst(
             width_elems,
             guards,
             true,
+            bulk_active,
             gas,
+            gbox,
             obligations,
+        )?;
+    }
+    push_phase_write_unique(&mut st.open_cp.may_writes, dup_phase_write(&cur_pw));
+    push_phase_write_unique(&mut st.open_cp.must_writes, dup_phase_write(&cur_pw));
+    push_phase_write_unique(&mut st.phase_writes, cur_pw);
+    Ok(())
+}
+
+fn check_tma_load_inst(
+    site_id: u32,
+    span: &TmaGlobalSpan,
+    dst_region_id: u32,
+    dst_byte_offset: &LinearExpr,
+    mb_id: u32,
+    is_cluster: bool,
+    dest_rank: &Option<LinearExpr>,
+    launch: &LaunchContract,
+    guards: &Vec<LinearCmp>,
+    st: &mut AbstractState,
+    gas: &mut Vec<GlobalAccess>,
+    gbox: &mut Vec<GlobalBoxAccess>,
+    obligations: &mut Vec<ArithObligation>,
+) -> (res: Result<(), Violation>)
+    ensures
+        res is Ok ==> (old(obligations)@.len() <= final(obligations)@.len() && (forall|oi: int|
+            0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
+                obligations,
+            )@[oi])),
+{
+    if !st.in_elect_one {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::TmaRequiresElectOne,
+                site_id,
+            },
         );
     }
+    let ri = match find_shared_region(&launch.shared_regions, dst_region_id) {
+        Some(i) => i,
+        None => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::UnknownSharedRegion,
+                    site_id,
+                },
+            );
+        },
+    };
+    let mi = match find_mbarrier(&st.mbs, mb_id) {
+        Some(i) => i,
+        None => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Sync,
+                    kind: ViolationKind::MbarrierUninitialized,
+                    site_id,
+                },
+            );
+        },
+    };
+    if (is_cluster || launch.cluster_ctas > 1) && !st.mbs[mi].fenced {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::MbarrierMissingInitFence,
+                site_id,
+            },
+        );
+    }
+    let smem_limit = launch.shared_regions[ri].size_bytes;
+    let (bytes, align_bytes) = match span {
+        TmaGlobalSpan::Linear { buf_id, row, col, width_elems, addr_width, transfer_bytes } => {
+            let bi = match find_buffer(&launch.buffers, *buf_id) {
+                Some(i) => i,
+                None => {
+                    return Err(
+                        Violation {
+                            domain: CheckDomain::Contract,
+                            kind: ViolationKind::UnknownBufferParam,
+                            site_id,
+                        },
+                    );
+                },
+            };
+            if launch.pdl_enabled && launch.buffers[bi].pdl_dependent && !st.pdl_waited {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Contract,
+                        kind: ViolationKind::PdlReadBeforeWait,
+                        site_id,
+                    },
+                );
+            }
+            if *transfer_bytes == 0 || *transfer_bytes % 16 != 0 {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Contract,
+                        kind: ViolationKind::InvalidTmaDescriptor,
+                        site_id,
+                    },
+                );
+            }
+            obligations.push(
+                ArithObligation::GlobalInBounds2D {
+                    site_id,
+                    buf_id: *buf_id,
+                    row: row.duplicate(),
+                    col: col.duplicate(),
+                    width_elems: *width_elems,
+                    dim_rows: launch.buffers[bi].dim_rows.duplicate(),
+                    dim_cols: launch.buffers[bi].dim_cols.duplicate(),
+                    guards: duplicate_guards(guards),
+                },
+            );
+            if matches!(*addr_width, AddrWidth::U32Offset) {
+                obligations.push(
+                    ArithObligation::U32OffsetNoOverflow {
+                        site_id,
+                        buf_id: *buf_id,
+                        row: row.duplicate(),
+                        col: col.duplicate(),
+                        width_elems: *width_elems,
+                        dim_cols: launch.buffers[bi].dim_cols.duplicate(),
+                        guards: duplicate_guards(guards),
+                    },
+                );
+            }
+            if launch.buffers[bi].writable {
+                let bulk_active = is_bulk_dst_in_flight(st, *buf_id);
+                emit_global_load_disjoint(
+                    site_id,
+                    *buf_id,
+                    row,
+                    col,
+                    *width_elems,
+                    guards,
+                    true,
+                    bulk_active,
+                    gas,
+                    gbox,
+                    obligations,
+                )?;
+            }
+            (*transfer_bytes, 16u32)
+        },
+        TmaGlobalSpan::TensorMap { map_id, coords } => {
+            let ti = match find_tensor_map(&launch.tensor_maps, *map_id) {
+                Some(i) => i,
+                None => {
+                    return Err(
+                        Violation {
+                            domain: CheckDomain::Contract,
+                            kind: ViolationKind::UnknownTensorMap,
+                            site_id,
+                        },
+                    );
+                },
+            };
+            let tm = &launch.tensor_maps[ti];
+            if coords.len() != tm.dims.len() || tm.box_dims.len() != tm.dims.len()
+                || tm.elem_strides.len() != tm.dims.len() {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Contract,
+                        kind: ViolationKind::InvalidTmaDescriptor,
+                        site_id,
+                    },
+                );
+            }
+            let bi = match find_buffer(&launch.buffers, tm.buf_id) {
+                Some(i) => i,
+                None => {
+                    return Err(
+                        Violation {
+                            domain: CheckDomain::Contract,
+                            kind: ViolationKind::UnknownBufferParam,
+                            site_id,
+                        },
+                    );
+                },
+            };
+            if launch.pdl_enabled && launch.buffers[bi].pdl_dependent && !st.pdl_waited {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Contract,
+                        kind: ViolationKind::PdlReadBeforeWait,
+                        site_id,
+                    },
+                );
+            }
+            let sw_align = match tma_swizzle_align_bytes(tm.swizzle) {
+                Some(a) => a,
+                None => {
+                    return Err(
+                        Violation {
+                            domain: CheckDomain::Contract,
+                            kind: ViolationKind::InvalidTmaDescriptor,
+                            site_id,
+                        },
+                    );
+                },
+            };
+            if !tm.oob_zero_fill {
+                obligations.push(
+                    ArithObligation::GlobalBoxInBounds {
+                        site_id,
+                        buf_id: tm.buf_id,
+                        dims: dup_linear_exprs(&tm.dims),
+                        coords: dup_linear_exprs(coords),
+                        box_dims: vec_u32_dup(&tm.box_dims),
+                        elem_strides: vec_u32_dup(&tm.elem_strides),
+                        guards: duplicate_guards(guards),
+                    },
+                );
+            }
+            if launch.buffers[bi].writable {
+                let cp_active = is_cp_src_in_flight(st, tm.buf_id);
+                let bulk_active = is_bulk_dst_in_flight(st, tm.buf_id);
+                emit_global_box_disjoint(
+                    site_id,
+                    tm.buf_id,
+                    false,
+                    &tm.dims,
+                    coords,
+                    &tm.box_dims,
+                    &tm.elem_strides,
+                    guards,
+                    cp_active,
+                    bulk_active,
+                    gas,
+                    gbox,
+                    obligations,
+                )?;
+            }
+            (tm.tile_bytes, sw_align)
+        },
+    };
+    if st.mbs[mi].submitted_tx_bytes > u32::MAX - bytes {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::MbarrierTxBytesOverflow,
+                site_id,
+            },
+        );
+    }
+    obligations.push(
+        ArithObligation::TmaAligned {
+            site_id,
+            expr: dst_byte_offset.duplicate(),
+            align_bytes,
+            guards: duplicate_guards(guards),
+        },
+    );
+    obligations.push(
+        ArithObligation::SharedInBounds {
+            site_id,
+            region_id: dst_region_id,
+            byte_offset: dst_byte_offset.duplicate(),
+            width_bytes: bytes,
+            smem_limit,
+            guards: duplicate_guards(guards),
+        },
+    );
+    if let Some(rank_expr) = dest_rank {
+        let cluster_ctas = if launch.cluster_ctas == 0 {
+            1u32
+        } else {
+            launch.cluster_ctas
+        };
+        obligations.push(
+            ArithObligation::ClusterRankInBounds {
+                site_id,
+                dest_rank: rank_expr.duplicate(),
+                cluster_ctas,
+                guards: duplicate_guards(guards),
+            },
+        );
+    }
+    // Hardware TMA swizzle is a bijection over `[dst_byte_offset, dst_byte_offset + bytes)` and
+    // fills OOB coordinates, so recording a contiguous Linear footprint initializes every byte in
+    // the tile for both linear and swizzled downstream `ld.shared` / `ldmatrix` readers.
+
+    let cur_pw = PhaseWrite {
+        region_id: dst_region_id,
+        is_async: true,
+        owner_mb: Some(mb_id),
+        atomic_op: None,
+        pre_bar_proxy_fenced: true,
+        async_proxy_ready: true,
+        spec: SharedWriteSpec {
+            site_id,
+            byte_offset: dst_byte_offset.duplicate(),
+            width_bytes: bytes,
+            swizzle: SwizzleKind::Linear,
+            swizzle_row: None,
+            guards: duplicate_guards(guards),
+            is_cluster,
+            dest_rank: dup_opt_linear_expr(dest_rank),
+        },
+    };
+    let cur_fp = phase_write_to_fp(&cur_pw);
+    emit_shared_async_and_mbar_hazards(site_id, &cur_fp, true, true, st, obligations);
+    emit_fp_vs_fps(
+        site_id,
+        SharedHazardKind::DataRace,
+        &cur_fp,
+        &st.phase_reads,
+        false,
+        obligations,
+    );
+    emit_fp_vs_writes(
+        site_id,
+        SharedHazardKind::WriteDisjoint,
+        &cur_fp,
+        true,
+        &st.phase_writes,
+        false,
+        false,
+        obligations,
+    );
+    let next_sub = st.mbs[mi].submitted_tx_bytes + bytes;
+    let mut may_writes = dup_phase_writes(&st.mbs[mi].may_writes);
+    push_phase_write_unique(&mut may_writes, dup_phase_write(&cur_pw));
+    let mut must_writes = dup_phase_writes(&st.mbs[mi].must_writes);
+    push_phase_write_unique(&mut must_writes, dup_phase_write(&cur_pw));
+    st.mbs.set(
+        mi,
+        MbarrierState {
+            mb_id: st.mbs[mi].mb_id,
+            fenced: st.mbs[mi].fenced,
+            parity: st.mbs[mi].parity,
+            expected_tx_bytes: st.mbs[mi].expected_tx_bytes,
+            submitted_tx_bytes: next_sub,
+            may_writes,
+            must_writes,
+        },
+    );
+    push_phase_write_unique(&mut st.phase_writes, cur_pw);
+    Ok(())
+}
+
+fn check_tma_store_inst(
+    site_id: u32,
+    span: &TmaGlobalSpan,
+    src_region_id: u32,
+    src_byte_offset: &LinearExpr,
+    launch: &LaunchContract,
+    guards: &Vec<LinearCmp>,
+    st: &mut AbstractState,
+    gas: &mut Vec<GlobalAccess>,
+    gbox: &mut Vec<GlobalBoxAccess>,
+    obligations: &mut Vec<ArithObligation>,
+) -> (res: Result<(), Violation>)
+    ensures
+        res is Ok ==> (old(obligations)@.len() <= final(obligations)@.len() && (forall|oi: int|
+            0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
+                obligations,
+            )@[oi])),
+{
+    if !st.in_elect_one {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::TmaRequiresElectOne,
+                site_id,
+            },
+        );
+    }
+    let ri = match find_shared_region(&launch.shared_regions, src_region_id) {
+        Some(i) => i,
+        None => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::UnknownSharedRegion,
+                    site_id,
+                },
+            );
+        },
+    };
+    if !has_region_write(&st.completed_writes, src_region_id) {
+        return Err(
+            Violation {
+                domain: CheckDomain::Memory,
+                kind: ViolationKind::SharedMemoryUninitializedRead,
+                site_id,
+            },
+        );
+    }
+    let proxy_writers = collect_proxy_ready_write_specs(&st.completed_writes, src_region_id);
+    if proxy_writers.is_empty() {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::MissingAsyncProxyFence,
+                site_id,
+            },
+        );
+    }
+    let smem_limit = launch.shared_regions[ri].size_bytes;
+    let (dst_buf_id, bytes, align_bytes) = match span {
+        TmaGlobalSpan::Linear { buf_id, row, col, width_elems, addr_width, transfer_bytes } => {
+            let bi = match find_buffer(&launch.buffers, *buf_id) {
+                Some(i) => i,
+                None => {
+                    return Err(
+                        Violation {
+                            domain: CheckDomain::Contract,
+                            kind: ViolationKind::UnknownBufferParam,
+                            site_id,
+                        },
+                    );
+                },
+            };
+            if !launch.buffers[bi].writable {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Memory,
+                        kind: ViolationKind::ReadOnlyBufferWrite,
+                        site_id,
+                    },
+                );
+            }
+            if launch.buffers[bi].null_slot_protected {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Memory,
+                        kind: ViolationKind::MissingNullSlotExpression,
+                        site_id,
+                    },
+                );
+            }
+            if *transfer_bytes == 0 || *transfer_bytes % 16 != 0 {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Contract,
+                        kind: ViolationKind::InvalidTmaDescriptor,
+                        site_id,
+                    },
+                );
+            }
+            obligations.push(
+                ArithObligation::GlobalInBounds2D {
+                    site_id,
+                    buf_id: *buf_id,
+                    row: row.duplicate(),
+                    col: col.duplicate(),
+                    width_elems: *width_elems,
+                    dim_rows: launch.buffers[bi].dim_rows.duplicate(),
+                    dim_cols: launch.buffers[bi].dim_cols.duplicate(),
+                    guards: duplicate_guards(guards),
+                },
+            );
+            if matches!(*addr_width, AddrWidth::U32Offset) {
+                obligations.push(
+                    ArithObligation::U32OffsetNoOverflow {
+                        site_id,
+                        buf_id: *buf_id,
+                        row: row.duplicate(),
+                        col: col.duplicate(),
+                        width_elems: *width_elems,
+                        dim_cols: launch.buffers[bi].dim_cols.duplicate(),
+                        guards: duplicate_guards(guards),
+                    },
+                );
+            }
+            let cp_active = is_cp_src_in_flight(st, *buf_id);
+            let bulk_active = is_bulk_dst_in_flight(st, *buf_id);
+            emit_global_store_disjoint(
+                site_id,
+                *buf_id,
+                row,
+                col,
+                *width_elems,
+                guards,
+                cp_active,
+                bulk_active,
+                None,
+                gas,
+                gbox,
+                obligations,
+            )?;
+            (*buf_id, *transfer_bytes, 16u32)
+        },
+        TmaGlobalSpan::TensorMap { map_id, coords } => {
+            let ti = match find_tensor_map(&launch.tensor_maps, *map_id) {
+                Some(i) => i,
+                None => {
+                    return Err(
+                        Violation {
+                            domain: CheckDomain::Contract,
+                            kind: ViolationKind::UnknownTensorMap,
+                            site_id,
+                        },
+                    );
+                },
+            };
+            let tm = &launch.tensor_maps[ti];
+            if coords.len() != tm.dims.len() || tm.box_dims.len() != tm.dims.len()
+                || tm.elem_strides.len() != tm.dims.len() {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Contract,
+                        kind: ViolationKind::InvalidTmaDescriptor,
+                        site_id,
+                    },
+                );
+            }
+            let bi = match find_buffer(&launch.buffers, tm.buf_id) {
+                Some(i) => i,
+                None => {
+                    return Err(
+                        Violation {
+                            domain: CheckDomain::Contract,
+                            kind: ViolationKind::UnknownBufferParam,
+                            site_id,
+                        },
+                    );
+                },
+            };
+            if !launch.buffers[bi].writable {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Memory,
+                        kind: ViolationKind::ReadOnlyBufferWrite,
+                        site_id,
+                    },
+                );
+            }
+            if launch.buffers[bi].null_slot_protected {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Memory,
+                        kind: ViolationKind::MissingNullSlotExpression,
+                        site_id,
+                    },
+                );
+            }
+            let sw_align = match tma_swizzle_align_bytes(tm.swizzle) {
+                Some(a) => a,
+                None => {
+                    return Err(
+                        Violation {
+                            domain: CheckDomain::Contract,
+                            kind: ViolationKind::InvalidTmaDescriptor,
+                            site_id,
+                        },
+                    );
+                },
+            };
+            let cp_active = is_cp_src_in_flight(st, tm.buf_id);
+            let bulk_active = is_bulk_dst_in_flight(st, tm.buf_id);
+            emit_global_box_disjoint(
+                site_id,
+                tm.buf_id,
+                true,
+                &tm.dims,
+                coords,
+                &tm.box_dims,
+                &tm.elem_strides,
+                guards,
+                cp_active,
+                bulk_active,
+                gas,
+                gbox,
+                obligations,
+            )?;
+            (tm.buf_id, tm.tile_bytes, sw_align)
+        },
+    };
+    obligations.push(
+        ArithObligation::TmaAligned {
+            site_id,
+            expr: src_byte_offset.duplicate(),
+            align_bytes,
+            guards: duplicate_guards(guards),
+        },
+    );
+    obligations.push(
+        ArithObligation::SharedInBounds {
+            site_id,
+            region_id: src_region_id,
+            byte_offset: src_byte_offset.duplicate(),
+            width_bytes: bytes,
+            smem_limit,
+            guards: duplicate_guards(guards),
+        },
+    );
+    obligations.push(
+        ArithObligation::SharedReadInitialized {
+            site_id,
+            region_id: src_region_id,
+            byte_offset: src_byte_offset.duplicate(),
+            width_bytes: bytes,
+            swizzle: SwizzleKind::Linear,
+            swizzle_row: None,
+            addr_lanes: None,
+            guards: duplicate_guards(guards),
+            writers: proxy_writers,
+        },
+    );
+    let cur_fp = SharedFootprint {
+        site_id,
+        region_id: src_region_id,
+        byte_offset: src_byte_offset.duplicate(),
+        width_bytes: bytes,
+        swizzle: SwizzleKind::Linear,
+        swizzle_row: None,
+        guards: duplicate_guards(guards),
+        is_cluster: false,
+        atomic_op: None,
+    };
+    emit_shared_async_and_mbar_hazards(site_id, &cur_fp, true, false, st, obligations);
+    emit_fp_vs_writes(
+        site_id,
+        SharedHazardKind::DataRace,
+        &cur_fp,
+        true,
+        &st.phase_writes,
+        false,
+        true,
+        obligations,
+    );
+    push_fp_unique(&mut st.open_bulk, cur_fp);
+    vec_u32_push_unique(&mut st.open_bulk_bufs, dst_buf_id);
     Ok(())
 }
 
@@ -2705,7 +5194,6 @@ fn check_cp_async_wait_group_inst(max_pending: u32, st: &mut AbstractState) {
     let keep = max_pending as usize;
     if st.cp_fifo.len() > keep {
         let pop_count = st.cp_fifo.len() - keep;
-        let mut popped_may: Vec<u32> = Vec::new();
         let mut p: usize = 0;
         while p < pop_count
             invariant
@@ -2713,18 +5201,19 @@ fn check_cp_async_wait_group_inst(max_pending: u32, st: &mut AbstractState) {
                 pop_count <= st.cp_fifo@.len(),
             decreases pop_count - p,
         {
-            let mut r: usize = 0;
-            while r < st.cp_fifo[p].may_regions.len()
+            let mut w: usize = 0;
+            while w < st.cp_fifo[p].may_writes.len()
                 invariant
                     p < pop_count,
                     pop_count <= st.cp_fifo@.len(),
-                    0 <= r <= st.cp_fifo@[p as int].may_regions@.len(),
-                decreases st.cp_fifo@[p as int].may_regions@.len() - r,
+                    0 <= w <= st.cp_fifo@[p as int].may_writes@.len(),
+                decreases st.cp_fifo@[p as int].may_writes@.len() - w,
             {
-                vec_u32_push_unique(&mut popped_may, st.cp_fifo[p].may_regions[r]);
-                r = r + 1;
+                let fp = phase_write_to_fp(&st.cp_fifo[p].may_writes[w]);
+                push_fp_unique(&mut st.unbarriered_waits, fp);
+                w = w + 1;
             }
-            merge_phase_writes(&mut st.waited_writes, &st.cp_fifo[p].writes);
+            merge_phase_writes(&mut st.waited_writes, &st.cp_fifo[p].must_writes);
             p = p + 1;
         }
         let mut remaining: Vec<CpGroup> = Vec::new();
@@ -2738,19 +5227,93 @@ fn check_cp_async_wait_group_inst(max_pending: u32, st: &mut AbstractState) {
             k = k + 1;
         }
         st.cp_fifo = remaining;
-        let mut pi: usize = 0;
-        while pi < popped_may.len()
-            invariant
-                0 <= pi <= popped_may@.len(),
-            decreases popped_may@.len() - pi,
-        {
-            let rid = popped_may[pi];
-            if !is_cp_in_flight(st, rid) {
-                set_region_wait_needs_barrier(&mut st.regions, rid);
+    }
+}
+
+fn check_bulk_wait_group_inst(
+    site_id: u32,
+    max_pending: u32,
+    read_only: bool,
+    st: &mut AbstractState,
+) -> (res: Result<(), Violation>) {
+    let keep = max_pending as usize;
+    if st.bulk_fifo.len() <= keep {
+        return Ok(());
+    }
+    let pop_count = st.bulk_fifo.len() - keep;
+    let mut p: usize = 0;
+    while p < pop_count
+        invariant
+            0 <= p <= pop_count,
+            pop_count <= st.bulk_fifo@.len(),
+        decreases pop_count - p,
+    {
+        if st.in_elect_one {
+            match &st.elect_guard {
+                Some(eg) => {
+                    if !eg.structural_eq(&st.bulk_fifo[p].issuer_guard) {
+                        return Err(
+                            Violation {
+                                domain: CheckDomain::Sync,
+                                kind: ViolationKind::BulkGroupIssuerMismatch,
+                                site_id,
+                            },
+                        );
+                    }
+                },
+                None => {
+                    return Err(
+                        Violation {
+                            domain: CheckDomain::Sync,
+                            kind: ViolationKind::BulkGroupIssuerMismatch,
+                            site_id,
+                        },
+                    );
+                },
             }
-            pi = pi + 1;
+        } else if !st.in_uniform_ctx {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Sync,
+                    kind: ViolationKind::BulkGroupIssuerMismatch,
+                    site_id,
+                },
+            );
+        }
+        merge_fps(&mut st.unbarriered_waits, &st.bulk_fifo[p].may_reads);
+        p = p + 1;
+    }
+    let mut remaining: Vec<BulkGroup> = Vec::new();
+    if read_only {
+        let mut r: usize = 0;
+        while r < pop_count
+            invariant
+                0 <= r <= pop_count,
+                pop_count <= st.bulk_fifo@.len(),
+            decreases pop_count - r,
+        {
+            remaining.push(
+                BulkGroup {
+                    issuer_guard: st.bulk_fifo[r].issuer_guard.duplicate(),
+                    dst_bufs: vec_u32_dup(&st.bulk_fifo[r].dst_bufs),
+                    may_reads: Vec::new(),
+                    read_only_waited: true,
+                },
+            );
+            r = r + 1;
         }
     }
+    let mut k: usize = pop_count;
+    while k < st.bulk_fifo.len()
+        invariant
+            pop_count <= k <= st.bulk_fifo@.len(),
+        decreases st.bulk_fifo@.len() - k,
+    {
+        remaining.push(dup_bulk_group(&st.bulk_fifo[k]));
+        k = k + 1;
+    }
+    st.bulk_fifo = remaining;
+    Ok(())
 }
 
 fn check_mbarrier_try_wait_inst(
@@ -2804,8 +5367,8 @@ fn check_mbarrier_try_wait_inst(
             },
         );
     }
-    let retired_regions = vec_u32_dup(&st.mbs[mi].owned_regions);
-    let retired_writes = dup_phase_writes(&st.mbs[mi].owned_writes);
+    let retired_may = dup_phase_writes(&st.mbs[mi].may_writes);
+    let retired_must = dup_phase_writes(&st.mbs[mi].must_writes);
     st.mbs.set(
         mi,
         MbarrierState {
@@ -2814,31 +5377,329 @@ fn check_mbarrier_try_wait_inst(
             parity: next_parity,
             expected_tx_bytes: 0,
             submitted_tx_bytes: 0,
-            owned_regions: Vec::new(),
-            owned_writes: Vec::new(),
+            may_writes: Vec::new(),
+            must_writes: Vec::new(),
         },
     );
+    clear_mbarrier_phase_writes(&mut st.phase_writes, mb_id);
     if st.in_uniform_ctx {
-        merge_phase_writes(&mut st.completed_writes, &retired_writes);
+        promote_waited_on_barrier(&mut st.completed_writes, &retired_must);
     } else {
-        merge_phase_writes(&mut st.waited_writes, &retired_writes);
-    }
-    let mut ri: usize = 0;
-    while ri < retired_regions.len()
-        invariant
-            0 <= ri <= retired_regions@.len(),
-        decreases retired_regions@.len() - ri,
-    {
-        let rid = retired_regions[ri];
-        if !is_mb_in_flight(st, rid) {
-            clear_mbarrier_region_phase_writes(&mut st.phase_writes, rid);
-            if st.in_uniform_ctx {
-                clear_mbarrier_region(&mut st.regions, rid);
-            } else {
-                set_region_wait_needs_barrier(&mut st.regions, rid);
-            }
+        let mut wi: usize = 0;
+        while wi < retired_may.len()
+            invariant
+                0 <= wi <= retired_may@.len(),
+            decreases retired_may@.len() - wi,
+        {
+            push_fp_unique(&mut st.unbarriered_waits, phase_write_to_fp(&retired_may[wi]));
+            wi = wi + 1;
         }
-        ri = ri + 1;
+        merge_phase_writes(&mut st.waited_writes, &retired_must);
+    }
+    Ok(())
+}
+
+fn check_mbarrier_init_inst(
+    site_id: u32,
+    mb_id: u32,
+    region_id: u32,
+    byte_offset: &LinearExpr,
+    span_bytes: u32,
+    launch: &LaunchContract,
+    guards: &Vec<LinearCmp>,
+    st: &mut AbstractState,
+    obligations: &mut Vec<ArithObligation>,
+) -> (res: Result<(), Violation>)
+    ensures
+        res is Ok ==> (old(obligations)@.len() <= final(obligations)@.len() && (forall|oi: int|
+            0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
+                obligations,
+            )@[oi])),
+{
+    if st.in_divergent_if && !st.in_elect_one {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::MbarrierMutationInDivergentBranch,
+                site_id,
+            },
+        );
+    }
+    let ri = match find_shared_region(&launch.shared_regions, region_id) {
+        Some(i) => i,
+        None => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::UnknownSharedRegion,
+                    site_id,
+                },
+            );
+        },
+    };
+    let smem_limit = launch.shared_regions[ri].size_bytes;
+    obligations.push(
+        ArithObligation::SharedInBounds {
+            site_id,
+            region_id,
+            byte_offset: byte_offset.duplicate(),
+            width_bytes: span_bytes,
+            smem_limit,
+            guards: duplicate_guards(guards),
+        },
+    );
+    let slot_fp = SharedFootprint {
+        site_id,
+        region_id,
+        byte_offset: byte_offset.duplicate(),
+        width_bytes: span_bytes,
+        swizzle: SwizzleKind::Linear,
+        swizzle_row: None,
+        guards: duplicate_guards(guards),
+        is_cluster: false,
+        atomic_op: None,
+    };
+    emit_fp_vs_fps(
+        site_id,
+        SharedHazardKind::MbarrierOverlap,
+        &slot_fp,
+        &st.phase_reads,
+        false,
+        obligations,
+    );
+    emit_fp_vs_writes(
+        site_id,
+        SharedHazardKind::MbarrierOverlap,
+        &slot_fp,
+        false,
+        &st.phase_writes,
+        false,
+        true,
+        obligations,
+    );
+    emit_shared_async_and_mbar_hazards(site_id, &slot_fp, true, true, st, obligations);
+    push_fp_unique(&mut st.mbarrier_slots, slot_fp);
+    let fresh = MbarrierState {
+        mb_id,
+        fenced: false,
+        parity: MbarrierParityState::Exact(0),
+        expected_tx_bytes: 0,
+        submitted_tx_bytes: 0,
+        may_writes: Vec::new(),
+        must_writes: Vec::new(),
+    };
+    match find_mbarrier(&st.mbs, mb_id) {
+        Some(mi) => st.mbs.set(mi, fresh),
+        None => st.mbs.push(fresh),
+    }
+    Ok(())
+}
+
+fn check_mbarrier_init_fence_inst(st: &mut AbstractState) {
+    let mut mi: usize = 0;
+    while mi < st.mbs.len()
+        invariant
+            0 <= mi <= st.mbs@.len(),
+        decreases st.mbs@.len() - mi,
+    {
+        let may_writes = dup_phase_writes(&st.mbs[mi].may_writes);
+        let must_writes = dup_phase_writes(&st.mbs[mi].must_writes);
+        st.mbs.set(
+            mi,
+            MbarrierState {
+                mb_id: st.mbs[mi].mb_id,
+                fenced: true,
+                parity: st.mbs[mi].parity,
+                expected_tx_bytes: st.mbs[mi].expected_tx_bytes,
+                submitted_tx_bytes: st.mbs[mi].submitted_tx_bytes,
+                may_writes,
+                must_writes,
+            },
+        );
+        mi = mi + 1;
+    }
+}
+
+fn check_mbarrier_arrive_expect_tx_inst(
+    site_id: u32,
+    mb_id: u32,
+    tx_bytes: u32,
+    launch: &LaunchContract,
+    st: &mut AbstractState,
+) -> (res: Result<(), Violation>) {
+    if st.in_divergent_if && !st.in_elect_one {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::MbarrierMutationInDivergentBranch,
+                site_id,
+            },
+        );
+    }
+    let mi = match find_mbarrier(&st.mbs, mb_id) {
+        Some(i) => i,
+        None => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Sync,
+                    kind: ViolationKind::MbarrierUninitialized,
+                    site_id,
+                },
+            );
+        },
+    };
+    if launch.cluster_ctas > 1 && !st.mbs[mi].fenced {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::MbarrierMissingInitFence,
+                site_id,
+            },
+        );
+    }
+    if st.mbs[mi].expected_tx_bytes > u32::MAX - tx_bytes {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::MbarrierTxBytesOverflow,
+                site_id,
+            },
+        );
+    }
+    let next_exp = st.mbs[mi].expected_tx_bytes + tx_bytes;
+    let may_writes = dup_phase_writes(&st.mbs[mi].may_writes);
+    let must_writes = dup_phase_writes(&st.mbs[mi].must_writes);
+    st.mbs.set(
+        mi,
+        MbarrierState {
+            mb_id: st.mbs[mi].mb_id,
+            fenced: st.mbs[mi].fenced,
+            parity: st.mbs[mi].parity,
+            expected_tx_bytes: next_exp,
+            submitted_tx_bytes: st.mbs[mi].submitted_tx_bytes,
+            may_writes,
+            must_writes,
+        },
+    );
+    Ok(())
+}
+
+fn check_bulk_commit_inst(site_id: u32, st: &mut AbstractState) -> (res: Result<(), Violation>) {
+    if !st.in_elect_one {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::TmaRequiresElectOne,
+                site_id,
+            },
+        );
+    }
+    if !st.open_bulk.is_empty() {
+        let issuer = match &st.elect_guard {
+            Some(g) => g.duplicate(),
+            None => {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Sync,
+                        kind: ViolationKind::BulkGroupIssuerMismatch,
+                        site_id,
+                    },
+                );
+            },
+        };
+        let grp = BulkGroup {
+            issuer_guard: issuer,
+            dst_bufs: vec_u32_dup(&st.open_bulk_bufs),
+            may_reads: dup_fps(&st.open_bulk),
+            read_only_waited: false,
+        };
+        st.open_bulk.clear();
+        st.open_bulk_bufs.clear();
+        st.bulk_fifo.push(grp);
+    }
+    Ok(())
+}
+
+fn check_barrier_inst(site_id: u32, is_cluster_wait: bool, st: &mut AbstractState) -> (res: Result<
+    (),
+    Violation,
+>) {
+    if !st.in_uniform_ctx {
+        return Err(
+            Violation {
+                domain: CheckDomain::Sync,
+                kind: ViolationKind::BarrierDivergence,
+                site_id,
+            },
+        );
+    }
+    st.phase_reads.clear();
+    st.unbarriered_waits.clear();
+    if is_cluster_wait {
+        clear_cluster_barrier_phase_writes(&mut st.phase_writes, &st.mbs);
+    } else {
+        clear_sync_phase_writes(&mut st.phase_writes);
+    }
+    promote_waited_on_barrier(&mut st.completed_writes, &st.waited_writes);
+    st.waited_writes.clear();
+    Ok(())
+}
+
+fn check_mma_sync_inst(
+    site_id: u32,
+    kind: MmaKind,
+    membermask: u32,
+    active_lanes_mask: u32,
+    acc_dtype: DType,
+    lane_expr: &LinearExpr,
+    sfa_row_expr: &LinearExpr,
+    sfb_col_expr: &LinearExpr,
+    launch: &LaunchContract,
+    guards: &Vec<LinearCmp>,
+    obligations: &mut Vec<ArithObligation>,
+) -> (res: Result<(), Violation>)
+    ensures
+        res is Ok ==> (old(obligations)@.len() <= final(obligations)@.len() && (forall|oi: int|
+            0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
+                obligations,
+            )@[oi]) && (!kind.requires_sm120a() || (final(obligations)@.len() == old(
+            obligations,
+        )@.len() + 1 && match final(obligations)@[old(obligations)@.len() as int] {
+            ArithObligation::MmaScaleMapping {
+                site_id: s,
+                kind: k,
+                lane_expr: l,
+                sfa_row_expr: a,
+                sfb_col_expr: b,
+                guards: g,
+            } => s == site_id && k == kind && linear_expr_eq(l, *lane_expr) && linear_expr_eq(
+                a,
+                *sfa_row_expr,
+            ) && linear_expr_eq(b, *sfb_col_expr) && guards_eq(g@, guards@),
+            _ => false,
+        }))),
+{
+    if kind.needs_sm120a() && !matches!(launch.target_sm, TargetArch::Sm120a) {
+        return Err(
+            Violation {
+                domain: CheckDomain::Contract,
+                kind: ViolationKind::BlockScaledMmaRequiresSm120a,
+                site_id,
+            },
+        );
+    }
+    check_mma_collective(kind, membermask, active_lanes_mask, acc_dtype, site_id)?;
+    if kind.needs_sm120a() {
+        obligations.push(
+            ArithObligation::MmaScaleMapping {
+                site_id,
+                kind,
+                lane_expr: lane_expr.duplicate(),
+                sfa_row_expr: sfa_row_expr.duplicate(),
+                sfb_col_expr: sfb_col_expr.duplicate(),
+                guards: duplicate_guards(guards),
+            },
+        );
     }
     Ok(())
 }
@@ -2850,6 +5711,7 @@ fn check_inst(
     guards: &Vec<LinearCmp>,
     st: &mut AbstractState,
     gas: &mut Vec<GlobalAccess>,
+    gbox: &mut Vec<GlobalBoxAccess>,
     obligations: &mut Vec<ArithObligation>,
 ) -> (res: Result<(), Violation>)
     ensures
@@ -2868,16 +5730,39 @@ fn check_inst(
     if st.terminated {
         return Ok(());
     }
-    let smem_limit = launch.max_smem_limit;
     match inst {
         CoreInst::GridDepWait => {
             st.pdl_waited = true;
+        },
+        CoreInst::ClusterRankCheck { target_rank } => {
+            let cluster_ctas = if launch.cluster_ctas == 0 {
+                1u32
+            } else {
+                launch.cluster_ctas
+            };
+            obligations.push(
+                ArithObligation::ClusterRankInBounds {
+                    site_id,
+                    dest_rank: target_rank.duplicate(),
+                    cluster_ctas,
+                    guards: duplicate_guards(guards),
+                },
+            );
         },
         CoreInst::ForbiddenTcgen05 => {
             return Err(
                 Violation {
                     domain: CheckDomain::Contract,
                     kind: ViolationKind::ForbiddenTcgen05OnSm120,
+                    site_id,
+                },
+            );
+        },
+        CoreInst::ForbiddenSm100aTma => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::ForbiddenSm100aTmaOnSm120,
                     site_id,
                 },
             );
@@ -2913,11 +5798,12 @@ fn check_inst(
                 guards,
                 st,
                 gas,
+                gbox,
                 obligations,
             )?;
         },
         CoreInst::GlobalStore { buf_id, row, col, width_elems, addr_width, slot_expr } => {
-            check_global_store_inst(
+            check_global_write_or_atomic_inst(
                 site_id,
                 *buf_id,
                 row,
@@ -2925,39 +5811,56 @@ fn check_inst(
                 *width_elems,
                 *addr_width,
                 slot_expr,
+                None,
                 launch,
                 guards,
                 st,
                 gas,
+                gbox,
+                obligations,
+            )?;
+        },
+        CoreInst::GlobalAtomic {
+            buf_id,
+            op,
+            scope,
+            row,
+            col,
+            width_elems,
+            addr_width,
+            slot_expr,
+        } => {
+            check_global_write_or_atomic_inst(
+                site_id,
+                *buf_id,
+                row,
+                col,
+                *width_elems,
+                *addr_width,
+                slot_expr,
+                Some((*op, *scope)),
+                launch,
+                guards,
+                st,
+                gas,
+                gbox,
                 obligations,
             )?;
         },
         CoreInst::SharedLoad { region_id, byte_offset, width_bytes, swizzle, swizzle_row } => {
-            check_shared_read(st, *region_id, site_id)?;
-            let writers = collect_region_write_specs(&st.completed_writes, *region_id);
-            obligations.push(
-                ArithObligation::SharedInBounds {
-                    site_id,
-                    region_id: *region_id,
-                    byte_offset: byte_offset.duplicate(),
-                    width_bytes: *width_bytes,
-                    smem_limit,
-                    guards: duplicate_guards(guards),
-                },
-            );
-            obligations.push(
-                ArithObligation::SharedReadInitialized {
-                    site_id,
-                    region_id: *region_id,
-                    byte_offset: byte_offset.duplicate(),
-                    width_bytes: *width_bytes,
-                    swizzle: *swizzle,
-                    swizzle_row: dup_opt_linear_expr(swizzle_row),
-                    addr_lanes: None,
-                    guards: duplicate_guards(guards),
-                    writers,
-                },
-            );
+            check_shared_load_or_ldmatrix_inst(
+                site_id,
+                *region_id,
+                byte_offset,
+                *width_bytes,
+                *swizzle,
+                swizzle_row,
+                None,
+                launch,
+                guards,
+                st,
+                obligations,
+            )?;
         },
         CoreInst::SharedStore { region_id, byte_offset, width_bytes, swizzle, swizzle_row } => {
             check_shared_store_inst(
@@ -2967,7 +5870,20 @@ fn check_inst(
                 *width_bytes,
                 *swizzle,
                 swizzle_row,
-                smem_limit,
+                launch,
+                guards,
+                st,
+                obligations,
+            )?;
+        },
+        CoreInst::SharedAtomic { region_id, op, byte_offset, width_bytes } => {
+            check_shared_atomic_inst(
+                site_id,
+                *region_id,
+                *op,
+                byte_offset,
+                *width_bytes,
+                launch,
                 guards,
                 st,
                 obligations,
@@ -2991,7 +5907,7 @@ fn check_inst(
                 *swizzle,
                 swizzle_row,
                 dest_rank,
-                smem_limit,
+                launch,
                 guards,
                 st,
                 obligations,
@@ -3025,11 +5941,12 @@ fn check_inst(
                 guards,
                 st,
                 gas,
+                gbox,
                 obligations,
             )?;
         },
         CoreInst::CpAsyncCommit => {
-            if !st.open_cp.may_regions.is_empty() {
+            if !st.open_cp.may_writes.is_empty() {
                 let grp = dup_cp_group(&st.open_cp);
                 st.open_cp = empty_cp_group();
                 st.cp_fifo.push(grp);
@@ -3039,35 +5956,64 @@ fn check_inst(
         CoreInst::CpAsyncWaitGroup { max_pending } => {
             check_cp_async_wait_group_inst(*max_pending, st);
         },
-        CoreInst::BarSync => {
-            if !st.in_uniform_ctx {
-                return Err(
-                    Violation {
-                        domain: CheckDomain::Sync,
-                        kind: ViolationKind::BarrierDivergence,
-                        site_id,
-                    },
-                );
+        CoreInst::TmaLoad {
+            span,
+            dst_region_id,
+            dst_byte_offset,
+            mb_id,
+            is_cluster,
+            dest_rank,
+        } => {
+            check_tma_load_inst(
+                site_id,
+                span,
+                *dst_region_id,
+                dst_byte_offset,
+                *mb_id,
+                *is_cluster,
+                dest_rank,
+                launch,
+                guards,
+                st,
+                gas,
+                gbox,
+                obligations,
+            )?;
+        },
+        CoreInst::TmaStore { span, src_region_id, src_byte_offset } => {
+            check_tma_store_inst(
+                site_id,
+                span,
+                *src_region_id,
+                src_byte_offset,
+                launch,
+                guards,
+                st,
+                gas,
+                gbox,
+                obligations,
+            )?;
+        },
+        CoreInst::BulkCommit => {
+            check_bulk_commit_inst(site_id, st)?;
+        },
+        CoreInst::BulkWaitGroup { max_pending, read_only } => {
+            check_bulk_wait_group_inst(site_id, *max_pending, *read_only, st)?;
+        },
+        CoreInst::FenceProxyAsyncShared => {
+            if st.in_uniform_ctx {
+                mark_completed_proxy_ready(&mut st.completed_writes);
+                mark_pre_bar_proxy_fenced(&mut st.phase_writes);
+                mark_pre_bar_proxy_fenced(&mut st.waited_writes);
+            } else if st.in_elect_one {
+                mark_completed_proxy_ready(&mut st.completed_writes);
             }
-            clear_all_barrier_regions(&mut st.regions);
-            clear_sync_phase_writes(&mut st.phase_writes);
-            merge_phase_writes(&mut st.completed_writes, &st.waited_writes);
-            st.waited_writes.clear();
+        },
+        CoreInst::BarSync => {
+            check_barrier_inst(site_id, false, st)?;
         },
         CoreInst::ClusterBarrierWait => {
-            if !st.in_uniform_ctx {
-                return Err(
-                    Violation {
-                        domain: CheckDomain::Sync,
-                        kind: ViolationKind::BarrierDivergence,
-                        site_id,
-                    },
-                );
-            }
-            clear_all_barrier_regions(&mut st.regions);
-            clear_cluster_barrier_phase_writes(&mut st.phase_writes, &st.mbs);
-            merge_phase_writes(&mut st.completed_writes, &st.waited_writes);
-            st.waited_writes.clear();
+            check_barrier_inst(site_id, true, st)?;
         },
         CoreInst::ClusterBarrierArrive => {
             if !st.in_uniform_ctx {
@@ -3080,109 +6026,24 @@ fn check_inst(
                 );
             }
         },
-        CoreInst::MbarrierInit { mb_id } => {
-            if st.in_divergent_if && !st.in_elect_one {
-                return Err(
-                    Violation {
-                        domain: CheckDomain::Sync,
-                        kind: ViolationKind::MbarrierMutationInDivergentBranch,
-                        site_id,
-                    },
-                );
-            }
-            let fresh = MbarrierState {
-                mb_id: *mb_id,
-                fenced: false,
-                parity: MbarrierParityState::Exact(0),
-                expected_tx_bytes: 0,
-                submitted_tx_bytes: 0,
-                owned_regions: Vec::new(),
-                owned_writes: Vec::new(),
-            };
-            match find_mbarrier(&st.mbs, *mb_id) {
-                Some(mi) => st.mbs.set(mi, fresh),
-                None => st.mbs.push(fresh),
-            }
+        CoreInst::MbarrierInit { mb_id, region_id, byte_offset, span_bytes } => {
+            check_mbarrier_init_inst(
+                site_id,
+                *mb_id,
+                *region_id,
+                byte_offset,
+                *span_bytes,
+                launch,
+                guards,
+                st,
+                obligations,
+            )?;
         },
         CoreInst::MbarrierInitFence => {
-            let mut mi: usize = 0;
-            while mi < st.mbs.len()
-                invariant
-                    0 <= mi <= st.mbs@.len(),
-                decreases st.mbs@.len() - mi,
-            {
-                let owned = vec_u32_dup(&st.mbs[mi].owned_regions);
-                let owned_writes = dup_phase_writes(&st.mbs[mi].owned_writes);
-                st.mbs.set(
-                    mi,
-                    MbarrierState {
-                        mb_id: st.mbs[mi].mb_id,
-                        fenced: true,
-                        parity: st.mbs[mi].parity,
-                        expected_tx_bytes: st.mbs[mi].expected_tx_bytes,
-                        submitted_tx_bytes: st.mbs[mi].submitted_tx_bytes,
-                        owned_regions: owned,
-                        owned_writes,
-                    },
-                );
-                mi = mi + 1;
-            }
+            check_mbarrier_init_fence_inst(st);
         },
         CoreInst::MbarrierArriveExpectTx { mb_id, tx_bytes } => {
-            if st.in_divergent_if && !st.in_elect_one {
-                return Err(
-                    Violation {
-                        domain: CheckDomain::Sync,
-                        kind: ViolationKind::MbarrierMutationInDivergentBranch,
-                        site_id,
-                    },
-                );
-            }
-            let mi = match find_mbarrier(&st.mbs, *mb_id) {
-                Some(i) => i,
-                None => {
-                    return Err(
-                        Violation {
-                            domain: CheckDomain::Sync,
-                            kind: ViolationKind::MbarrierUninitialized,
-                            site_id,
-                        },
-                    );
-                },
-            };
-            if launch.cluster_ctas > 1 && !st.mbs[mi].fenced {
-                return Err(
-                    Violation {
-                        domain: CheckDomain::Sync,
-                        kind: ViolationKind::MbarrierMissingInitFence,
-                        site_id,
-                    },
-                );
-            }
-            if st.mbs[mi].expected_tx_bytes > u32::MAX - *tx_bytes {
-                return Err(
-                    Violation {
-                        domain: CheckDomain::Sync,
-                        kind: ViolationKind::MbarrierTxBytesOverflow,
-                        site_id,
-                    },
-                );
-            }
-            let next_exp = st.mbs[mi].expected_tx_bytes + *tx_bytes;
-            let owned = vec_u32_dup(&st.mbs[mi].owned_regions);
-            let owned_writes = dup_phase_writes(&st.mbs[mi].owned_writes);
-            st.mbs.set(
-                mi,
-                MbarrierState {
-                    mb_id: st.mbs[mi].mb_id,
-                    fenced: st.mbs[mi].fenced,
-                    parity: st.mbs[mi].parity,
-                    expected_tx_bytes: next_exp,
-                    submitted_tx_bytes: st.mbs[mi].submitted_tx_bytes,
-                    owned_regions: owned,
-                    owned_writes,
-                },
-            );
+            check_mbarrier_arrive_expect_tx_inst(site_id, *mb_id, *tx_bytes, launch, st)?;
         },
         CoreInst::MbarrierTryWait { mb_id, parity } => {
             check_mbarrier_try_wait_inst(site_id, *mb_id, *parity, st)?;
@@ -3212,31 +6073,19 @@ fn check_inst(
                 );
             }
             check_swizzle_layout(*swizzle, *tile_rows, *row_bytes, site_id)?;
-            check_shared_read(st, *region_id, site_id)?;
-            let writers = collect_region_write_specs(&st.completed_writes, *region_id);
-            obligations.push(
-                ArithObligation::SharedInBounds {
-                    site_id,
-                    region_id: *region_id,
-                    byte_offset: byte_offset.duplicate(),
-                    width_bytes: *width_bytes,
-                    smem_limit,
-                    guards: duplicate_guards(guards),
-                },
-            );
-            obligations.push(
-                ArithObligation::SharedReadInitialized {
-                    site_id,
-                    region_id: *region_id,
-                    byte_offset: byte_offset.duplicate(),
-                    width_bytes: *width_bytes,
-                    swizzle: *swizzle,
-                    swizzle_row: dup_opt_linear_expr(swizzle_row),
-                    addr_lanes: Some(*addr_lanes),
-                    guards: duplicate_guards(guards),
-                    writers,
-                },
-            );
+            check_shared_load_or_ldmatrix_inst(
+                site_id,
+                *region_id,
+                byte_offset,
+                *width_bytes,
+                *swizzle,
+                swizzle_row,
+                Some(*addr_lanes),
+                launch,
+                guards,
+                st,
+                obligations,
+            )?;
         },
         CoreInst::MmaSync {
             kind,
@@ -3247,28 +6096,19 @@ fn check_inst(
             sfa_row_expr,
             sfb_col_expr,
         } => {
-            if kind.needs_sm120a() && !matches!(launch.target_sm, TargetArch::Sm120a) {
-                return Err(
-                    Violation {
-                        domain: CheckDomain::Contract,
-                        kind: ViolationKind::BlockScaledMmaRequiresSm120a,
-                        site_id,
-                    },
-                );
-            }
-            check_mma_collective(*kind, *membermask, *active_lanes_mask, *acc_dtype, site_id)?;
-            if kind.needs_sm120a() {
-                obligations.push(
-                    ArithObligation::MmaScaleMapping {
-                        site_id,
-                        kind: *kind,
-                        lane_expr: lane_expr.duplicate(),
-                        sfa_row_expr: sfa_row_expr.duplicate(),
-                        sfb_col_expr: sfb_col_expr.duplicate(),
-                        guards: duplicate_guards(guards),
-                    },
-                );
-            }
+            check_mma_sync_inst(
+                site_id,
+                *kind,
+                *membermask,
+                *active_lanes_mask,
+                *acc_dtype,
+                lane_expr,
+                sfa_row_expr,
+                sfb_col_expr,
+                launch,
+                guards,
+                obligations,
+            )?;
         },
         CoreInst::Return => {
             check_exit_balance(st, site_id)?;
@@ -3284,6 +6124,7 @@ fn check_block(
     guards: &mut Vec<LinearCmp>,
     st: &mut AbstractState,
     gas: &mut Vec<GlobalAccess>,
+    gbox: &mut Vec<GlobalBoxAccess>,
     obligations: &mut Vec<ArithObligation>,
     fuel: usize,
 ) -> (res: Result<(), Violation>)
@@ -3295,7 +6136,7 @@ fn check_block(
             0 <= i <= stmts@.len(),
         decreases stmts@.len() - i,
     {
-        check_stmt(&stmts[i], launch, guards, st, gas, obligations, fuel)?;
+        check_stmt(&stmts[i], launch, guards, st, gas, gbox, obligations, fuel)?;
         i = i + 1;
     }
     Ok(())
@@ -3307,6 +6148,7 @@ fn check_stmt(
     guards: &mut Vec<LinearCmp>,
     st: &mut AbstractState,
     gas: &mut Vec<GlobalAccess>,
+    gbox: &mut Vec<GlobalBoxAccess>,
     obligations: &mut Vec<ArithObligation>,
     fuel: usize,
 ) -> (res: Result<(), Violation>)
@@ -3317,7 +6159,7 @@ fn check_stmt(
     }
     match stmt {
         CoreStmt::Inst { site_id, inst } => {
-            check_inst(*site_id, inst, launch, guards, st, gas, obligations)
+            check_inst(*site_id, inst, launch, guards, st, gas, gbox, obligations)
         },
         CoreStmt::ElectOne { site_id, guard, body } => {
             if fuel == 0 {
@@ -3352,11 +6194,17 @@ fn check_stmt(
                 terminated: false,
                 in_uniform_ctx: false,
                 in_elect_one: true,
+                elect_guard: Some(guard.duplicate()),
                 in_divergent_if: st.in_divergent_if,
                 open_cp: empty_cp_group(),
                 cp_fifo: Vec::new(),
+                open_bulk: Vec::new(),
+                open_bulk_bufs: Vec::new(),
+                bulk_fifo: dup_bulk_fifo(&st.bulk_fifo),
                 mbs: dup_mbs(&st.mbs),
-                regions: dup_regions(&st.regions),
+                mbarrier_slots: dup_fps(&st.mbarrier_slots),
+                phase_reads: dup_fps(&st.phase_reads),
+                unbarriered_waits: dup_fps(&st.unbarriered_waits),
                 phase_writes: dup_phase_writes(&st.phase_writes),
                 waited_writes: dup_phase_writes(&st.waited_writes),
                 completed_writes: dup_phase_writes(&st.completed_writes),
@@ -3367,10 +6215,11 @@ fn check_stmt(
                 &mut inner_guards,
                 &mut inner_st,
                 gas,
+                gbox,
                 obligations,
                 fuel - 1,
             )?;
-            if !inner_st.open_cp.may_regions.is_empty() || !inner_st.cp_fifo.is_empty() {
+            if !inner_st.open_cp.may_writes.is_empty() || !inner_st.cp_fifo.is_empty() {
                 return Err(
                     Violation {
                         domain: CheckDomain::Sync,
@@ -3379,11 +6228,23 @@ fn check_stmt(
                     },
                 );
             }
+            if !inner_st.open_bulk.is_empty() {
+                return Err(
+                    Violation {
+                        domain: CheckDomain::Sync,
+                        kind: ViolationKind::BulkAsyncUnbalancedOnExit,
+                        site_id: *site_id,
+                    },
+                );
+            }
+            st.bulk_fifo = inner_st.bulk_fifo;
             st.mbs = inner_st.mbs;
-            st.regions = inner_st.regions;
-            merge_phase_writes(&mut st.phase_writes, &inner_st.phase_writes);
+            st.mbarrier_slots = inner_st.mbarrier_slots;
+            st.phase_reads = inner_st.phase_reads;
+            st.unbarriered_waits = inner_st.unbarriered_waits;
+            st.phase_writes = inner_st.phase_writes;
             merge_phase_writes(&mut st.waited_writes, &inner_st.waited_writes);
-            merge_phase_writes(&mut st.completed_writes, &inner_st.completed_writes);
+            st.completed_writes = inner_st.completed_writes;
             Ok(())
         },
         CoreStmt::If { site_id, cond, then_body, else_body } => {
@@ -3400,14 +6261,9 @@ fn check_stmt(
             let base_st = st.duplicate();
 
             let mut then_guards = duplicate_guards(guards);
+            append_guards(&mut then_guards, &cond.when_true);
             let mut else_guards = duplicate_guards(guards);
-            match cond {
-                BranchCond::Linear(cmp) => {
-                    then_guards.push(cmp.duplicate());
-                    else_guards.push(cmp.negated());
-                },
-                BranchCond::OpaqueNonUniform => {},
-            }
+            append_guards(&mut else_guards, &cond.when_false);
 
             let mut then_st = st.duplicate();
             let mut else_st = st.duplicate();
@@ -3423,6 +6279,7 @@ fn check_stmt(
                 &mut then_guards,
                 &mut then_st,
                 gas,
+                gbox,
                 obligations,
                 fuel - 1,
             )?;
@@ -3432,19 +6289,13 @@ fn check_stmt(
                 &mut else_guards,
                 &mut else_st,
                 gas,
+                gbox,
                 obligations,
                 fuel - 1,
             )?;
 
             if !cond_uniform {
-                check_cross_branch_regions(&base_st, &then_st, &else_st, *site_id)?;
-                emit_cross_branch_write_disjoint(
-                    &base_st,
-                    &then_st,
-                    &else_st,
-                    *site_id,
-                    obligations,
-                );
+                emit_cross_branch_disjoint(&base_st, &then_st, &else_st, *site_id, obligations);
             }
             if then_st.terminated && else_st.terminated {
                 st.terminated = true;
@@ -3452,18 +6303,14 @@ fn check_stmt(
                 *st = else_st;
                 st.in_uniform_ctx = base_st.in_uniform_ctx && cond_uniform;
                 st.in_divergent_if = base_st.in_divergent_if;
-                if let BranchCond::Linear(cmp) = cond {
-                    guards.push(cmp.negated());
-                }
+                append_guards(guards, &cond.when_false);
             } else if !then_st.terminated && else_st.terminated {
                 *st = then_st;
                 st.in_uniform_ctx = base_st.in_uniform_ctx && cond_uniform;
                 st.in_divergent_if = base_st.in_divergent_if;
-                if let BranchCond::Linear(cmp) = cond {
-                    guards.push(cmp.duplicate());
-                }
+                append_guards(guards, &cond.when_true);
             } else {
-                let merge_linear = matches!(cond, BranchCond::Linear(_));
+                let merge_linear = cond.is_exact_single_linear();
                 let mut joined = join_states(&then_st, &else_st, merge_linear);
                 joined.in_uniform_ctx = base_st.in_uniform_ctx;
                 joined.in_divergent_if = base_st.in_divergent_if;
@@ -3471,7 +6318,7 @@ fn check_stmt(
             }
             Ok(())
         },
-        CoreStmt::Loop { site_id, cond, bound, body } => {
+        CoreStmt::Loop { site_id, loop_kind, cond, bound, body } => {
             if fuel == 0 {
                 return Err(
                     Violation {
@@ -3481,13 +6328,20 @@ fn check_stmt(
                     },
                 );
             }
-            check_loop_termination(*site_id, bound, guards, obligations)?;
+            check_loop_termination(*site_id, *loop_kind, bound, guards, obligations)?;
             let cond_uniform = cond.is_cta_uniform();
             let pre_st = st.duplicate();
 
             let mut body_guards_1 = duplicate_guards(guards);
-            if let BranchCond::Linear(cmp) = cond {
-                body_guards_1.push(cmp.duplicate());
+            match loop_kind {
+                LoopKind::While => append_guards(&mut body_guards_1, &cond.when_true),
+                LoopKind::DoWhile => {
+                    if let Some(b) = bound {
+                        if let Some(bg) = &b.body_guard {
+                            body_guards_1.push(bg.duplicate());
+                        }
+                    }
+                },
             }
             let mut st_pass1 = st.duplicate();
             if !cond_uniform {
@@ -3495,7 +6349,7 @@ fn check_stmt(
                 st_pass1.in_divergent_if = true;
             }
             // Discard pass-1 obligations and emit exactly once under the inductive `inv_st`
-            // on pass 2 (while preserving `gas` collected on pass 1).
+            // on pass 2 (while preserving global access tables collected on pass 1).
 
             let mut pass1_obs: Vec<ArithObligation> = Vec::new();
             check_block(
@@ -3504,17 +6358,32 @@ fn check_stmt(
                 &mut body_guards_1,
                 &mut st_pass1,
                 gas,
+                gbox,
                 &mut pass1_obs,
                 fuel - 1,
             )?;
 
-            let mut inv_st = join_states(&pre_st, &st_pass1, false);
+            let mut inv_st = match bound {
+                Some(b) => {
+                    let pre_s = shift_inflight_state(&pre_st, b, true);
+                    let pass1_s = shift_inflight_state(&st_pass1, b, false);
+                    join_states(&pre_s, &pass1_s, false)
+                },
+                None => join_states(&pre_st, &st_pass1, false),
+            };
             inv_st.in_uniform_ctx = pre_st.in_uniform_ctx && cond_uniform;
             inv_st.in_divergent_if = pre_st.in_divergent_if || !cond_uniform;
 
             let mut body_guards_2 = duplicate_guards(guards);
-            if let BranchCond::Linear(cmp) = cond {
-                body_guards_2.push(cmp.duplicate());
+            match loop_kind {
+                LoopKind::While => append_guards(&mut body_guards_2, &cond.when_true),
+                LoopKind::DoWhile => {
+                    if let Some(b) = bound {
+                        if let Some(bg) = &b.body_guard {
+                            body_guards_2.push(bg.duplicate());
+                        }
+                    }
+                },
             }
             let mut st_pass2 = inv_st.duplicate();
             check_block(
@@ -3523,6 +6392,7 @@ fn check_stmt(
                 &mut body_guards_2,
                 &mut st_pass2,
                 gas,
+                gbox,
                 obligations,
                 fuel - 1,
             )?;
@@ -3535,9 +6405,20 @@ fn check_stmt(
                     },
                 );
             }
-            inv_st.in_uniform_ctx = pre_st.in_uniform_ctx;
-            inv_st.in_divergent_if = pre_st.in_divergent_if;
-            *st = inv_st;
+            match loop_kind {
+                LoopKind::While => {
+                    inv_st.in_uniform_ctx = pre_st.in_uniform_ctx;
+                    inv_st.in_divergent_if = pre_st.in_divergent_if;
+                    *st = inv_st;
+                },
+                LoopKind::DoWhile => {
+                    if !st_pass2.terminated {
+                        st_pass2.in_uniform_ctx = pre_st.in_uniform_ctx;
+                        st_pass2.in_divergent_if = pre_st.in_divergent_if;
+                    }
+                    *st = st_pass2;
+                },
+            }
             Ok(())
         },
     }
@@ -3546,11 +6427,12 @@ fn check_stmt(
 /// Top-level Verus-verified certified VC generator.
 ///
 /// Consumes structured `CoreProgram` and `LaunchContract` directly:
-/// - Validates static launch geometry (`block_threads`, `smem`, `cluster`), target ISA, PDL
-///   wait-dominance, framing, `null_slot`, byte-denominated swizzle conflict-freedom, pipelined
-///   `cp.async` FIFO, per-`mbarrier` parity/tx/fence balance, CTA/cross-branch shared DRF,
-///   shared must-initialization, grid-wide global DRF, loop termination, ITS masks, and MMA
-///   accumulator precision.
+/// - Validates static launch geometry (`block_threads`, `smem`, `shared_regions`, `tensor_maps`,
+///   `cluster`), target ISA, PDL wait-dominance, framing, `null_slot`, byte-denominated swizzle
+///   conflict-freedom, footprint-level pipelined `cp.async` FIFO, TMA G2S/S2G + `fence.proxy.async`
+///   + `bulk_group` ownership, per-`mbarrier` parity/tx/fence/slot balance, CTA/cross-branch shared
+///   DRF, shared must-initialization, commutative global/shared atomics, grid-wide 2D/box global
+///   DRF, `While`/`DoWhile` loop termination, ITS masks, and MMA accumulator precision.
 /// - Emits certified `ArithObligation`s with exact expression & guard fidelity for dual-SMT
 ///   (`Z3 ∧ CVC5`) discharge.
 pub fn emit_verified_obligations(prog: &CoreProgram, launch: &LaunchContract) -> (res: Result<
@@ -3588,9 +6470,13 @@ pub fn emit_verified_obligations(prog: &CoreProgram, launch: &LaunchContract) ->
             },
         );
     }
+    check_shared_region_contracts(launch)?;
+    check_tensor_map_contracts(launch)?;
+
     let mut st = AbstractState::initial();
     let mut guards: Vec<LinearCmp> = Vec::new();
     let mut gas: Vec<GlobalAccess> = Vec::new();
+    let mut gbox: Vec<GlobalBoxAccess> = Vec::new();
     let mut obligations: Vec<ArithObligation> = Vec::new();
 
     check_block(
@@ -3599,6 +6485,7 @@ pub fn emit_verified_obligations(prog: &CoreProgram, launch: &LaunchContract) ->
         &mut guards,
         &mut st,
         &mut gas,
+        &mut gbox,
         &mut obligations,
         MAX_CONTROL_NESTING_DEPTH,
     )?;
@@ -3612,14 +6499,18 @@ pub fn emit_verified_obligations(prog: &CoreProgram, launch: &LaunchContract) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{CmpOp, DType, LinearExpr, MmaKind, SwizzleKind, VarScope};
+    use crate::ir::{
+        AtomicOp, AtomicScope, CmpOp, DType, LinearExpr, LoopBound, LoopKind, MmaKind,
+        SharedHazardKind, SharedRegionContract, SwizzleKind, TensorMapContract, TmaGlobalSpan,
+        VarScope,
+    };
 
     fn sample_launch(pdl: bool, cluster_ctas: u32) -> LaunchContract {
         LaunchContract {
             target_sm: TargetArch::Sm120a,
             cuda_minor_version: 0,
             block_threads: 256,
-            static_smem_bytes: 0,
+            static_smem_bytes: 32768,
             dynamic_smem_bytes: 16384,
             max_smem_limit: 98304,
             cluster_ctas,
@@ -3642,12 +6533,51 @@ mod tests {
                     dim_rows: LinearExpr::single_var(10, VarScope::CtaUniform),
                     dim_cols: LinearExpr::constant(128),
                 },
+                BufferContract {
+                    buf_id: 2,
+                    writable: true,
+                    pdl_dependent: false,
+                    null_slot_protected: false,
+                    dim_rows: LinearExpr::constant(64),
+                    dim_cols: LinearExpr::constant(64),
+                },
             ],
+            shared_regions: vec![
+                SharedRegionContract {
+                    region_id: 0,
+                    size_bytes: 16384,
+                    align_bytes: 128,
+                    is_dynamic: true,
+                },
+                SharedRegionContract {
+                    region_id: 1,
+                    size_bytes: 16384,
+                    align_bytes: 128,
+                    is_dynamic: false,
+                },
+                SharedRegionContract {
+                    region_id: 2,
+                    size_bytes: 16384,
+                    align_bytes: 16,
+                    is_dynamic: false,
+                },
+            ],
+            tensor_maps: vec![TensorMapContract {
+                map_id: 0,
+                buf_id: 2,
+                elem_bytes: 2,
+                dims: vec![LinearExpr::constant(64), LinearExpr::constant(64)],
+                box_dims: vec![64, 32],
+                elem_strides: vec![1, 1],
+                tile_bytes: 4096,
+                swizzle: SwizzleKind::Xor128B,
+                oob_zero_fill: true,
+            }],
         }
     }
 
     #[test]
-    fn double_buffered_cp_async_ping_pong_passes_and_protects_in_flight_stage() {
+    fn double_buffered_cp_async_in_single_extern_smem_emits_footprint_hazards() {
         let launch = sample_launch(false, 1);
         let prog = CoreProgram {
             body: vec![
@@ -3678,8 +6608,8 @@ mod tests {
                         src_col: LinearExpr::constant(0),
                         width_elems: 8,
                         addr_width: AddrWidth::U64Offset,
-                        dst_region_id: 1,
-                        dst_byte_offset: LinearExpr::constant(2048),
+                        dst_region_id: 0,
+                        dst_byte_offset: LinearExpr::constant(4096),
                         dst_width_bytes: 16,
                         dst_swizzle: SwizzleKind::Xor128B,
                         dst_swizzle_row: None,
@@ -3723,8 +6653,8 @@ mod tests {
                 CoreStmt::Inst {
                     site_id: 10,
                     inst: CoreInst::LdMatrix {
-                        region_id: 1,
-                        byte_offset: LinearExpr::constant(2048),
+                        region_id: 0,
+                        byte_offset: LinearExpr::constant(4096),
                         width_bytes: 16,
                         membermask: 0xffff_ffff,
                         active_lanes_mask: 0xffff_ffff,
@@ -3741,35 +6671,40 @@ mod tests {
                 },
             ],
         };
-        let obs = emit_verified_obligations(&prog, &launch).expect("valid ping-pong should pass");
-        assert!(obs.len() >= 10);
-        assert!(obs
-            .iter()
-            .any(|o| matches!(o, ArithObligation::SharedReadInitialized { .. })));
-
-        // Reading stage 1 right after wait_group 1 + bar.sync MUST fail (still in-flight!).
-        let mut bad = prog;
-        bad.body[6] = CoreStmt::Inst {
-            site_id: 7,
-            inst: CoreInst::SharedLoad {
-                region_id: 1,
-                byte_offset: LinearExpr::constant(2048),
-                width_bytes: 16,
-                swizzle: SwizzleKind::Linear,
-                swizzle_row: None,
-            },
-        };
-        let err = emit_verified_obligations(&bad, &launch).unwrap_err();
-        assert_eq!(err.kind, ViolationKind::SharedMemoryInFlightAccess);
+        let obs = emit_verified_obligations(&prog, &launch).expect("single extern smem ping-pong");
+        // Site 7 (stage 0 at offset 0) checks InFlightAccess disjointness against stage 1 (offset 4096).
+        assert!(obs.iter().any(|o| matches!(
+            o,
+            ArithObligation::SharedAccessDisjoint {
+                site_id: 7,
+                hazard: SharedHazardKind::InFlightAccess,
+                other_site_id: 3,
+                ..
+            }
+        )));
     }
 
     #[test]
-    fn cp_async_wait_group_zero_without_bar_sync_is_rejected() {
+    fn cp_async_wait_group_zero_without_bar_sync_emits_needs_barrier_obligation() {
         let launch = sample_launch(false, 1);
         let prog = CoreProgram {
             body: vec![
                 CoreStmt::Inst {
                     site_id: 1,
+                    inst: CoreInst::SharedStore {
+                        region_id: 0,
+                        byte_offset: LinearExpr::constant(0),
+                        width_bytes: 16,
+                        swizzle: SwizzleKind::Linear,
+                        swizzle_row: None,
+                    },
+                },
+                CoreStmt::Inst {
+                    site_id: 2,
+                    inst: CoreInst::BarSync,
+                },
+                CoreStmt::Inst {
+                    site_id: 3,
                     inst: CoreInst::CpAsync {
                         buf_id: 0,
                         src_row: LinearExpr::constant(0),
@@ -3784,15 +6719,15 @@ mod tests {
                     },
                 },
                 CoreStmt::Inst {
-                    site_id: 2,
+                    site_id: 4,
                     inst: CoreInst::CpAsyncCommit,
                 },
                 CoreStmt::Inst {
-                    site_id: 3,
+                    site_id: 5,
                     inst: CoreInst::CpAsyncWaitGroup { max_pending: 0 },
                 },
                 CoreStmt::Inst {
-                    site_id: 4,
+                    site_id: 6,
                     inst: CoreInst::SharedLoad {
                         region_id: 0,
                         byte_offset: LinearExpr::constant(0),
@@ -3803,505 +6738,213 @@ mod tests {
                 },
             ],
         };
-        let err = emit_verified_obligations(&prog, &launch).unwrap_err();
-        assert_eq!(err.kind, ViolationKind::SharedMemoryNeedsBarrier);
+        let obs = emit_verified_obligations(&prog, &launch).expect("emits NeedsBarrier VC");
+        assert!(obs.iter().any(|o| matches!(
+            o,
+            ArithObligation::SharedAccessDisjoint {
+                site_id: 6,
+                hazard: SharedHazardKind::NeedsBarrier,
+                other_site_id: 3,
+                ..
+            }
+        )));
     }
 
     #[test]
-    fn elect_one_mbarrier_cluster_protocol_passes() {
-        let launch = sample_launch(false, 16);
+    fn tma_g2s_proxy_fence_s2g_and_missing_fence_rejection() {
+        let launch = sample_launch(false, 1);
         let tid_eq_0 = LinearCmp {
             lhs: LinearExpr::single_var(0, VarScope::ThreadLocal),
             op: CmpOp::Eq,
             rhs: LinearExpr::constant(0),
         };
-        let prog = CoreProgram {
+        let missing_fence = CoreProgram {
             body: vec![
-                CoreStmt::ElectOne {
+                CoreStmt::Inst {
                     site_id: 1,
-                    guard: tid_eq_0.duplicate(),
-                    body: vec![CoreStmt::Inst {
-                        site_id: 2,
-                        inst: CoreInst::MbarrierInit { mb_id: 0 },
-                    }],
-                },
-                CoreStmt::Inst {
-                    site_id: 3,
-                    inst: CoreInst::MbarrierInitFence,
-                },
-                CoreStmt::Inst {
-                    site_id: 4,
-                    inst: CoreInst::ClusterBarrierArrive,
-                },
-                CoreStmt::Inst {
-                    site_id: 5,
-                    inst: CoreInst::ClusterBarrierWait,
-                },
-                CoreStmt::ElectOne {
-                    site_id: 6,
-                    guard: tid_eq_0,
-                    body: vec![
-                        CoreStmt::Inst {
-                            site_id: 7,
-                            inst: CoreInst::MbarrierArriveExpectTx {
-                                mb_id: 0,
-                                tx_bytes: 16,
-                            },
-                        },
-                        CoreStmt::Inst {
-                            site_id: 8,
-                            inst: CoreInst::ClusterStoreAsync {
-                                region_id: 2,
-                                mb_id: 0,
-                                byte_offset: LinearExpr::constant(0),
-                                width_bytes: 16,
-                                swizzle: SwizzleKind::Linear,
-                                swizzle_row: None,
-                                dest_rank: None,
-                            },
-                        },
-                    ],
-                },
-                CoreStmt::Inst {
-                    site_id: 9,
-                    inst: CoreInst::MbarrierTryWait {
-                        mb_id: 0,
-                        parity: ParityMode::Fixed(0),
-                    },
-                },
-                CoreStmt::Inst {
-                    site_id: 10,
-                    inst: CoreInst::SharedLoad {
-                        region_id: 2,
+                    inst: CoreInst::SharedStore {
+                        region_id: 0,
                         byte_offset: LinearExpr::constant(0),
                         width_bytes: 16,
                         swizzle: SwizzleKind::Linear,
                         swizzle_row: None,
                     },
                 },
+                CoreStmt::Inst {
+                    site_id: 2,
+                    inst: CoreInst::BarSync,
+                },
+                CoreStmt::ElectOne {
+                    site_id: 3,
+                    guard: tid_eq_0.duplicate(),
+                    body: vec![
+                        CoreStmt::Inst {
+                            site_id: 4,
+                            inst: CoreInst::TmaStore {
+                                span: TmaGlobalSpan::TensorMap {
+                                    map_id: 0,
+                                    coords: vec![LinearExpr::constant(0), LinearExpr::constant(0)],
+                                },
+                                src_region_id: 0,
+                                src_byte_offset: LinearExpr::constant(0),
+                            },
+                        },
+                        CoreStmt::Inst {
+                            site_id: 5,
+                            inst: CoreInst::BulkCommit,
+                        },
+                        CoreStmt::Inst {
+                            site_id: 6,
+                            inst: CoreInst::BulkWaitGroup {
+                                max_pending: 0,
+                                read_only: true,
+                            },
+                        },
+                    ],
+                },
             ],
         };
-        let obs = emit_verified_obligations(&prog, &launch).expect("valid cluster mbarrier passes");
+        assert_eq!(
+            emit_verified_obligations(&missing_fence, &launch)
+                .unwrap_err()
+                .kind,
+            ViolationKind::MissingAsyncProxyFence
+        );
+
+        // Adding CTA-uniform `FenceProxyAsyncShared` before `BarSync` satisfies TMA S2G.
+        let mut with_fence = missing_fence;
+        with_fence.body.insert(
+            1,
+            CoreStmt::Inst {
+                site_id: 10,
+                inst: CoreInst::FenceProxyAsyncShared,
+            },
+        );
+        let obs = emit_verified_obligations(&with_fence, &launch).expect("fenced TMA S2G passes");
         assert!(obs
             .iter()
-            .any(|o| matches!(o, ArithObligation::ElectOneUnique { .. })));
+            .any(|o| matches!(o, ArithObligation::GlobalBoxDisjoint { site_id: 4, .. })));
+        assert!(obs.iter().any(|o| matches!(
+            o,
+            ArithObligation::TmaAligned {
+                site_id: 4,
+                align_bytes: 128,
+                ..
+            }
+        )));
     }
 
     #[test]
-    fn divergent_early_return_before_bar_sync_is_rejected() {
-        let launch = sample_launch(false, 1);
-        let tid_ge_n = BranchCond::Linear(LinearCmp {
-            lhs: LinearExpr::single_var(0, VarScope::ThreadLocal),
-            op: CmpOp::Ge,
-            rhs: LinearExpr::single_var(10, VarScope::CtaUniform),
-        });
+    fn do_while_pdl_wait_and_shared_atomic_inductive_loop() {
+        let launch = sample_launch(true, 1);
+        let iv_bound = LoopBound {
+            iv_var_id: 50,
+            iv_scope: VarScope::CtaUniform,
+            iv_coeff: 1,
+            op: CmpOp::Ne,
+            bound: LinearExpr::constant(0),
+            init: LinearExpr::constant(-1),
+            step: 1,
+            min_repr: i32::MIN as i64,
+            max_repr: i32::MAX as i64,
+            body_guard: Some(LinearCmp {
+                lhs: LinearExpr::single_var(50, VarScope::CtaUniform),
+                op: CmpOp::Le,
+                rhs: LinearExpr::constant(0),
+            }),
+            toggle_var_id: None,
+        };
         let prog = CoreProgram {
             body: vec![
-                CoreStmt::If {
+                // Fenced PDL opaque-zero do-while loop establishes `pdl_waited = true`.
+                CoreStmt::Loop {
                     site_id: 1,
-                    cond: tid_ge_n,
-                    then_body: vec![CoreStmt::Inst {
+                    loop_kind: LoopKind::DoWhile,
+                    cond: BranchCond::opaque_cta_uniform(),
+                    bound: Some(iv_bound.duplicate()),
+                    body: vec![CoreStmt::Inst {
                         site_id: 2,
-                        inst: CoreInst::Return,
+                        inst: CoreInst::GridDepWait,
                     }],
-                    else_body: vec![],
                 },
+                // Post-loop PDL-dependent load succeeds because `DoWhile` ran >= 1 time!
                 CoreStmt::Inst {
                     site_id: 3,
-                    inst: CoreInst::BarSync,
-                },
-            ],
-        };
-        let err = emit_verified_obligations(&prog, &launch).unwrap_err();
-        assert_eq!(err.kind, ViolationKind::BarrierDivergence);
-    }
-
-    #[test]
-    fn cross_branch_spmd_shared_race_and_pdl_read_before_wait_are_rejected() {
-        let launch = sample_launch(true, 1);
-        let div_cond = BranchCond::Linear(LinearCmp {
-            lhs: LinearExpr::single_var(0, VarScope::ThreadLocal),
-            op: CmpOp::Lt,
-            rhs: LinearExpr::constant(32),
-        });
-        let race_prog = CoreProgram {
-            body: vec![
-                CoreStmt::Inst {
-                    site_id: 100,
-                    inst: CoreInst::SharedStore {
-                        region_id: 0,
-                        byte_offset: LinearExpr::constant(0),
-                        width_bytes: 4,
-                        swizzle: SwizzleKind::Linear,
-                        swizzle_row: None,
-                    },
-                },
-                CoreStmt::Inst {
-                    site_id: 101,
-                    inst: CoreInst::BarSync,
-                },
-                CoreStmt::If {
-                    site_id: 1,
-                    cond: div_cond,
-                    then_body: vec![CoreStmt::Inst {
-                        site_id: 2,
-                        inst: CoreInst::SharedStore {
-                            region_id: 0,
-                            byte_offset: LinearExpr::constant(0),
-                            width_bytes: 4,
-                            swizzle: SwizzleKind::Linear,
-                            swizzle_row: None,
-                        },
-                    }],
-                    else_body: vec![CoreStmt::Inst {
-                        site_id: 3,
-                        inst: CoreInst::SharedLoad {
-                            region_id: 0,
-                            byte_offset: LinearExpr::constant(0),
-                            width_bytes: 4,
-                            swizzle: SwizzleKind::Linear,
-                            swizzle_row: None,
-                        },
-                    }],
-                },
-            ],
-        };
-        assert_eq!(
-            emit_verified_obligations(&race_prog, &launch)
-                .unwrap_err()
-                .kind,
-            ViolationKind::SharedMemoryDataRace
-        );
-
-        let pdl_bad = CoreProgram {
-            body: vec![CoreStmt::Inst {
-                site_id: 4,
-                inst: CoreInst::GlobalLoad {
-                    buf_id: 0,
-                    row: LinearExpr::constant(0),
-                    col: LinearExpr::constant(0),
-                    width_elems: 4,
-                    addr_width: AddrWidth::U64Offset,
-                    cache_hint: CacheHint::None,
-                },
-            }],
-        };
-        assert_eq!(
-            emit_verified_obligations(&pdl_bad, &launch)
-                .unwrap_err()
-                .kind,
-            ViolationKind::PdlReadBeforeWait
-        );
-
-        let null_slot_bad = CoreProgram {
-            body: vec![CoreStmt::Inst {
-                site_id: 5,
-                inst: CoreInst::GlobalStore {
-                    buf_id: 1,
-                    row: LinearExpr::constant(0),
-                    col: LinearExpr::constant(0),
-                    width_elems: 4,
-                    addr_width: AddrWidth::U64Offset,
-                    slot_expr: None,
-                },
-            }],
-        };
-        assert_eq!(
-            emit_verified_obligations(&null_slot_bad, &launch)
-                .unwrap_err()
-                .kind,
-            ViolationKind::MissingNullSlotExpression
-        );
-
-        let mma_bad = CoreProgram {
-            body: vec![CoreStmt::Inst {
-                site_id: 6,
-                inst: CoreInst::MmaSync {
-                    kind: MmaKind::M16N8K32MxFp8,
-                    membermask: 0xffff_ffff,
-                    active_lanes_mask: 0xffff_ffff,
-                    acc_dtype: DType::F16,
-                    lane_expr: LinearExpr::constant(0),
-                    sfa_row_expr: LinearExpr::constant(0),
-                    sfb_col_expr: LinearExpr::constant(0),
-                },
-            }],
-        };
-        assert_eq!(
-            emit_verified_obligations(&mma_bad, &launch)
-                .unwrap_err()
-                .kind,
-            ViolationKind::InvalidMmaAccumulatorDtype
-        );
-    }
-
-    #[test]
-    fn pairwise_same_phase_and_cross_branch_waw_and_committed_cp_async_overwrite_checked() {
-        let launch = sample_launch(false, 1);
-
-        let two_stores = CoreProgram {
-            body: vec![
-                CoreStmt::Inst {
-                    site_id: 10,
-                    inst: CoreInst::SharedStore {
-                        region_id: 0,
-                        byte_offset: LinearExpr::single_var(0, VarScope::ThreadLocal),
-                        width_bytes: 4,
-                        swizzle: SwizzleKind::Linear,
-                        swizzle_row: None,
-                    },
-                },
-                CoreStmt::Inst {
-                    site_id: 11,
-                    inst: CoreInst::SharedStore {
-                        region_id: 0,
-                        byte_offset: LinearExpr::constant(4),
-                        width_bytes: 4,
-                        swizzle: SwizzleKind::Linear,
-                        swizzle_row: None,
-                    },
-                },
-            ],
-        };
-        let obs = emit_verified_obligations(&two_stores, &launch).expect("emits pairwise VC");
-        let disjoint_obs: Vec<&ArithObligation> = obs
-            .iter()
-            .filter(|o| matches!(o, ArithObligation::SharedWriteDisjoint { .. }))
-            .collect();
-        assert_eq!(disjoint_obs.len(), 3);
-
-        let div_waw = CoreProgram {
-            body: vec![CoreStmt::If {
-                site_id: 20,
-                cond: BranchCond::Linear(LinearCmp {
-                    lhs: LinearExpr::single_var(0, VarScope::ThreadLocal),
-                    op: CmpOp::Lt,
-                    rhs: LinearExpr::constant(16),
-                }),
-                then_body: vec![CoreStmt::Inst {
-                    site_id: 21,
-                    inst: CoreInst::SharedStore {
-                        region_id: 0,
-                        byte_offset: LinearExpr::constant(0),
-                        width_bytes: 4,
-                        swizzle: SwizzleKind::Linear,
-                        swizzle_row: None,
-                    },
-                }],
-                else_body: vec![CoreStmt::Inst {
-                    site_id: 22,
-                    inst: CoreInst::SharedStore {
-                        region_id: 0,
-                        byte_offset: LinearExpr::constant(0),
-                        width_bytes: 4,
-                        swizzle: SwizzleKind::Linear,
-                        swizzle_row: None,
-                    },
-                }],
-            }],
-        };
-        let obs_waw = emit_verified_obligations(&div_waw, &launch).expect("emits cross-branch VC");
-        let cross_waw = obs_waw
-            .iter()
-            .filter(|o| matches!(o, ArithObligation::SharedWriteDisjoint { site_id: 20, .. }))
-            .count();
-        assert_eq!(cross_waw, 1);
-
-        let cp_overwrite = CoreProgram {
-            body: vec![
-                CoreStmt::Inst {
-                    site_id: 30,
-                    inst: CoreInst::CpAsync {
-                        buf_id: 0,
-                        src_row: LinearExpr::constant(0),
-                        src_col: LinearExpr::constant(0),
-                        width_elems: 4,
-                        addr_width: AddrWidth::U64Offset,
-                        dst_region_id: 0,
-                        dst_byte_offset: LinearExpr::constant(0),
-                        dst_width_bytes: 16,
-                        dst_swizzle: SwizzleKind::Linear,
-                        dst_swizzle_row: None,
-                    },
-                },
-                CoreStmt::Inst {
-                    site_id: 31,
-                    inst: CoreInst::CpAsyncCommit,
-                },
-                CoreStmt::Inst {
-                    site_id: 32,
-                    inst: CoreInst::CpAsync {
-                        buf_id: 0,
-                        src_row: LinearExpr::constant(1),
-                        src_col: LinearExpr::constant(0),
-                        width_elems: 4,
-                        addr_width: AddrWidth::U64Offset,
-                        dst_region_id: 0,
-                        dst_byte_offset: LinearExpr::constant(0),
-                        dst_width_bytes: 16,
-                        dst_swizzle: SwizzleKind::Linear,
-                        dst_swizzle_row: None,
-                    },
-                },
-            ],
-        };
-        assert_eq!(
-            emit_verified_obligations(&cp_overwrite, &launch)
-                .unwrap_err()
-                .kind,
-            ViolationKind::SharedMemoryInFlightAccess
-        );
-    }
-
-    #[test]
-    fn uninitialized_shared_read_global_drf_and_loop_termination_enforced() {
-        let launch = sample_launch(false, 1);
-
-        // 1. Reading never-written shared region fails structurally with SharedMemoryUninitializedRead.
-        let uninit = CoreProgram {
-            body: vec![CoreStmt::Inst {
-                site_id: 1,
-                inst: CoreInst::SharedLoad {
-                    region_id: 0,
-                    byte_offset: LinearExpr::constant(0),
-                    width_bytes: 4,
-                    swizzle: SwizzleKind::Linear,
-                    swizzle_row: None,
-                },
-            }],
-        };
-        let err = emit_verified_obligations(&uninit, &launch).unwrap_err();
-        assert_eq!(err.domain, CheckDomain::Memory);
-        assert_eq!(err.kind, ViolationKind::SharedMemoryUninitializedRead);
-
-        // 2. Writing shared memory only in one arm of an opaque If fails structurally on post-branch
-        //    read, while a guarded linear If preserves the writer's guard for SharedReadInitialized.
-        let half_opaque = CoreProgram {
-            body: vec![
-                CoreStmt::If {
-                    site_id: 2,
-                    cond: BranchCond::OpaqueNonUniform,
-                    then_body: vec![CoreStmt::Inst {
-                        site_id: 3,
-                        inst: CoreInst::SharedStore {
-                            region_id: 0,
-                            byte_offset: LinearExpr::constant(0),
-                            width_bytes: 4,
-                            swizzle: SwizzleKind::Linear,
-                            swizzle_row: None,
-                        },
-                    }],
-                    else_body: vec![],
-                },
-                CoreStmt::Inst {
-                    site_id: 4,
-                    inst: CoreInst::BarSync,
-                },
-                CoreStmt::Inst {
-                    site_id: 5,
-                    inst: CoreInst::SharedLoad {
-                        region_id: 0,
-                        byte_offset: LinearExpr::constant(0),
-                        width_bytes: 4,
-                        swizzle: SwizzleKind::Linear,
-                        swizzle_row: None,
-                    },
-                },
-            ],
-        };
-        assert_eq!(
-            emit_verified_obligations(&half_opaque, &launch)
-                .unwrap_err()
-                .kind,
-            ViolationKind::SharedMemoryUninitializedRead
-        );
-
-        // 3. Global load + store on writable buffer emits self-WAW + pairwise RAW GlobalAccessDisjoint;
-        //    read-only buffer emits zero GlobalAccessDisjoint obligations.
-        let global_rmw = CoreProgram {
-            body: vec![
-                CoreStmt::Inst {
-                    site_id: 10,
                     inst: CoreInst::GlobalLoad {
                         buf_id: 0,
                         row: LinearExpr::constant(0),
                         col: LinearExpr::constant(0),
-                        width_elems: 1,
+                        width_elems: 4,
                         addr_width: AddrWidth::U64Offset,
                         cache_hint: CacheHint::None,
                     },
                 },
+                // Zero-init shared histogram, bar.sync, then shared atomic in a loop.
                 CoreStmt::Inst {
-                    site_id: 11,
-                    inst: CoreInst::GlobalLoad {
-                        buf_id: 1,
-                        row: LinearExpr::constant(1),
-                        col: LinearExpr::constant(0),
-                        width_elems: 1,
-                        addr_width: AddrWidth::U64Offset,
-                        cache_hint: CacheHint::None,
+                    site_id: 4,
+                    inst: CoreInst::SharedStore {
+                        region_id: 0,
+                        byte_offset: LinearExpr::constant(0),
+                        width_bytes: 4,
+                        swizzle: SwizzleKind::Linear,
+                        swizzle_row: None,
                     },
                 },
                 CoreStmt::Inst {
-                    site_id: 12,
-                    inst: CoreInst::GlobalStore {
-                        buf_id: 1,
-                        row: LinearExpr::constant(1),
+                    site_id: 5,
+                    inst: CoreInst::BarSync,
+                },
+                CoreStmt::Loop {
+                    site_id: 6,
+                    loop_kind: LoopKind::DoWhile,
+                    cond: BranchCond::opaque_cta_uniform(),
+                    bound: Some(iv_bound),
+                    body: vec![CoreStmt::Inst {
+                        site_id: 7,
+                        inst: CoreInst::SharedAtomic {
+                            region_id: 0,
+                            op: AtomicOp::Add,
+                            byte_offset: LinearExpr::constant(0),
+                            width_bytes: 4,
+                        },
+                    }],
+                },
+                CoreStmt::Inst {
+                    site_id: 8,
+                    inst: CoreInst::GlobalAtomic {
+                        buf_id: 2,
+                        op: AtomicOp::Add,
+                        scope: AtomicScope::Gpu,
+                        row: LinearExpr::constant(0),
                         col: LinearExpr::constant(0),
                         width_elems: 1,
                         addr_width: AddrWidth::U64Offset,
-                        slot_expr: Some(LinearExpr::constant(1)),
+                        slot_expr: None,
                     },
+                },
+                CoreStmt::Inst {
+                    site_id: 9,
+                    inst: CoreInst::Return,
                 },
             ],
         };
-        let obs = emit_verified_obligations(&global_rmw, &launch).expect("emits global DRF");
-        let g_obs: Vec<&ArithObligation> = obs
-            .iter()
-            .filter(|o| matches!(o, ArithObligation::GlobalAccessDisjoint { .. }))
-            .collect();
-        assert_eq!(g_obs.len(), 2);
-
-        // 4. Loop without LoopBound fails with LoopTerminationUnproved; valid LoopBound emits LoopTerminates.
-        let unproved_loop = CoreProgram {
-            body: vec![CoreStmt::Loop {
-                site_id: 20,
-                cond: BranchCond::OpaqueNonUniform,
-                bound: None,
-                body: vec![],
-            }],
-        };
-        assert_eq!(
-            emit_verified_obligations(&unproved_loop, &launch)
-                .unwrap_err()
-                .kind,
-            ViolationKind::LoopTerminationUnproved
-        );
-
-        let bounded_loop = CoreProgram {
-            body: vec![CoreStmt::Loop {
-                site_id: 21,
-                cond: BranchCond::Linear(LinearCmp {
-                    lhs: LinearExpr::single_var(5, VarScope::CtaUniform),
-                    op: CmpOp::Lt,
-                    rhs: LinearExpr::constant(16),
-                }),
-                bound: Some(LoopBound {
-                    iv_var_id: 5,
-                    iv_coeff: 1,
-                    op: CmpOp::Lt,
-                    bound: LinearExpr::constant(16),
-                    init: LinearExpr::constant(0),
-                    step: 1,
-                    min_repr: 0,
-                    max_repr: u32::MAX as i64,
-                }),
-                body: vec![],
-            }],
-        };
-        let loop_obs = emit_verified_obligations(&bounded_loop, &launch).expect("bounded loop ok");
-        assert!(loop_obs
-            .iter()
-            .any(|o| matches!(o, ArithObligation::LoopTerminates { site_id: 21, .. })));
+        let obs = emit_verified_obligations(&prog, &launch).expect("do-while PDL + atomics pass");
+        assert!(obs.iter().any(|o| matches!(
+            o,
+            ArithObligation::SharedAccessDisjoint {
+                site_id: 7,
+                hazard: SharedHazardKind::WriteDisjoint,
+                atomic_same_addr_ok: true,
+                ..
+            }
+        )));
+        assert!(obs.iter().any(|o| matches!(
+            o,
+            ArithObligation::GlobalAccessDisjoint {
+                site_id: 8,
+                atomic_same_addr_scope: Some(AtomicScope::Gpu),
+                ..
+            }
+        )));
     }
 }

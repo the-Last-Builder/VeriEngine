@@ -1,8 +1,9 @@
-//! Deterministic, collect-all-errors parser for canonical `sm_120`/`sm_120a` PTX.
+//! Deterministic, collect-all-errors parser for canonical `sm_120`/`sm_120a` and `nvcc -O3` PTX.
 
 use super::ast::{
-    Operand, PredGuard, PtxEntry, PtxInst, PtxModule, PtxParam, PtxRegDecl, PtxSmemDecl, PtxStmt,
-    PtxTarget,
+    DataSpace, Operand, PredGuard, PtxDataDecl, PtxEntry, PtxFunc, PtxInst, PtxModule, PtxParam,
+    PtxRegDecl, PtxScopeBlock, PtxSmemDecl, PtxStmt, PtxTarget, is_ptx_storage_dtype,
+    ptx_type_bytes,
 };
 use std::fmt;
 
@@ -22,6 +23,7 @@ impl fmt::Display for ParseError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum TokKind {
     Ident(String),
+    StrLit(String),
     LParen,
     RParen,
     LBrace,
@@ -33,6 +35,7 @@ enum TokKind {
     Comma,
     Semicolon,
     Colon,
+    Equals,
     Plus,
     Minus,
     At,
@@ -93,6 +96,42 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, Vec<ParseError>> {
             }
             continue;
         }
+        if b == b'"' {
+            let start_line = line;
+            i += 1;
+            let mut s = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == b'\n' {
+                    line += 1;
+                }
+                if c == b'\\' && i + 1 < bytes.len() {
+                    s.push(bytes[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                if c == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                s.push(c as char);
+                i += 1;
+            }
+            if !closed {
+                errs.push(ParseError {
+                    line: start_line,
+                    message: "unterminated string literal".to_string(),
+                });
+                break;
+            }
+            toks.push(Tok {
+                line: start_line,
+                kind: TokKind::StrLit(s),
+            });
+            continue;
+        }
 
         let single = match b {
             b'(' => Some(TokKind::LParen),
@@ -105,6 +144,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, Vec<ParseError>> {
             b'>' => Some(TokKind::RAngle),
             b',' => Some(TokKind::Comma),
             b';' => Some(TokKind::Semicolon),
+            b'=' => Some(TokKind::Equals),
             b':' => {
                 // Keep `::` inside PTX modifiers like `kind::mxf4nvf4`, `shared::cta`, `L2::256B`.
                 if i + 1 < bytes.len() && bytes[i + 1] == b':' {
@@ -245,6 +285,8 @@ impl Parser {
         let mut target = PtxTarget::Other(String::new());
         let mut address_size: u32 = 0;
         let mut extern_shared = Vec::new();
+        let mut data_decls = Vec::new();
+        let mut funcs = Vec::new();
         let mut entries = Vec::new();
 
         while let Some(tok) = self.peek().cloned() {
@@ -271,23 +313,91 @@ impl Parser {
                         address_size = sz;
                     }
                 }
-                TokKind::Ident(word) if word == ".extern" => {
+                TokKind::Ident(word) if word == ".pragma" => {
                     self.pos += 1;
-                    if let Some(sm) = self.parse_smem_decl(true) {
-                        extern_shared.push(sm);
-                    }
+                    let _ = self.parse_pragma_body();
                 }
-                TokKind::Ident(word) if word == ".shared" => {
-                    if let Some(sm) = self.parse_smem_decl(false) {
-                        extern_shared.push(sm);
+                TokKind::Ident(word)
+                    if matches!(
+                        word.as_str(),
+                        ".visible"
+                            | ".extern"
+                            | ".weak"
+                            | ".entry"
+                            | ".func"
+                            | ".shared"
+                            | ".const"
+                            | ".global"
+                    ) =>
+                {
+                    let mut is_extern = false;
+                    while let Some(Tok {
+                        kind: TokKind::Ident(q),
+                        ..
+                    }) = self.peek().cloned()
+                    {
+                        match q.as_str() {
+                            ".visible" | ".weak" => {
+                                self.pos += 1;
+                            }
+                            ".extern" => {
+                                is_extern = true;
+                                self.pos += 1;
+                            }
+                            _ => break,
+                        }
                     }
-                }
-                TokKind::Ident(word) if word == ".visible" || word == ".entry" => {
-                    if word == ".visible" {
-                        self.pos += 1;
-                    }
-                    if let Some(entry) = self.parse_entry() {
-                        entries.push(entry);
+                    match self.peek().cloned() {
+                        Some(Tok {
+                            kind: TokKind::Ident(kw),
+                            ..
+                        }) if kw == ".shared" => {
+                            if let Some(sm) = self.parse_smem_decl(is_extern) {
+                                extern_shared.push(sm);
+                            }
+                        }
+                        Some(Tok {
+                            kind: TokKind::Ident(kw),
+                            ..
+                        }) if kw == ".const" || kw == ".global" => {
+                            let space = if kw == ".const" {
+                                DataSpace::Const
+                            } else {
+                                DataSpace::Global
+                            };
+                            if let Some(dd) = self.parse_data_decl(space) {
+                                data_decls.push(dd);
+                            }
+                        }
+                        Some(Tok {
+                            kind: TokKind::Ident(kw),
+                            ..
+                        }) if kw == ".func" => {
+                            if let Some(func) = self.parse_func(is_extern) {
+                                funcs.push(func);
+                            }
+                        }
+                        Some(Tok {
+                            kind: TokKind::Ident(kw),
+                            ..
+                        }) if kw == ".entry" => {
+                            if let Some(entry) = self.parse_entry() {
+                                entries.push(entry);
+                            }
+                        }
+                        other => {
+                            let line = other.as_ref().map(|t| t.line).unwrap_or(tok.line);
+                            self.errors.push(ParseError {
+                                line,
+                                message: format!(
+                                    "unexpected top-level declaration after linkage qualifier: {:?}",
+                                    other.map(|t| t.kind)
+                                ),
+                            });
+                            if self.peek().is_some() {
+                                self.pos += 1;
+                            }
+                        }
                     }
                 }
                 _ => {
@@ -326,8 +436,37 @@ impl Parser {
             target,
             address_size,
             extern_shared,
+            data_decls,
+            funcs,
             entries,
         }
+    }
+
+    fn parse_pragma_body(&mut self) -> String {
+        let mut parts = Vec::new();
+        while let Some(tok) = self.peek().cloned() {
+            if tok.kind == TokKind::Semicolon {
+                self.pos += 1;
+                return parts.join(" ");
+            }
+            match tok.kind {
+                TokKind::StrLit(s) | TokKind::Ident(s) => {
+                    parts.push(s);
+                    self.pos += 1;
+                }
+                TokKind::Comma => {
+                    self.pos += 1;
+                }
+                _ => {
+                    self.pos += 1;
+                }
+            }
+        }
+        self.errors.push(ParseError {
+            line: self.cur_line(),
+            message: "expected `;` after `.pragma`".to_string(),
+        });
+        parts.join(" ")
     }
 
     fn parse_smem_decl(&mut self, is_extern: bool) -> Option<PtxSmemDecl> {
@@ -390,6 +529,264 @@ impl Parser {
         })
     }
 
+    fn parse_data_decl(&mut self, space: DataSpace) -> Option<PtxDataDecl> {
+        let line = self.cur_line();
+        let _kw = self.expect_ident(".const or .global")?;
+        let mut align: u32 = 4;
+        let mut elem_type = "b8".to_string();
+        while let Some(Tok {
+            kind: TokKind::Ident(s),
+            ..
+        }) = self.peek().cloned()
+        {
+            if s == ".align" {
+                self.pos += 1;
+                if let Some(a) = self.expect_u32("data .align") {
+                    align = a;
+                }
+            } else if s.starts_with('.') {
+                self.pos += 1;
+                let trimmed = s.trim_start_matches('.');
+                if is_ptx_storage_dtype(trimmed) {
+                    elem_type = trimmed.to_string();
+                }
+            } else {
+                break;
+            }
+        }
+        let name = self.expect_ident("data symbol name")?;
+        let mut count = None;
+        if self.eat(&TokKind::LBracket) && !self.eat(&TokKind::RBracket) {
+            count = self.expect_u32("data array length");
+            if !self.eat(&TokKind::RBracket) {
+                self.errors.push(ParseError {
+                    line: self.cur_line(),
+                    message: "expected `]` after data array length".to_string(),
+                });
+            }
+        }
+        let init_bytes = if self.eat(&TokKind::Equals) {
+            let eb = ptx_type_bytes(&elem_type).unwrap_or(1);
+            let mut bytes = Vec::new();
+            if self.eat(&TokKind::LBrace) {
+                while !self.eat(&TokKind::RBrace) {
+                    if self.peek().is_none() {
+                        self.errors.push(ParseError {
+                            line: self.cur_line(),
+                            message: "unterminated data initializer `{`".to_string(),
+                        });
+                        break;
+                    }
+                    if let Some(val) = self.parse_init_elem_bits(eb) {
+                        bytes.extend_from_slice(&val);
+                    } else {
+                        self.sync_to_semicolon();
+                        return None;
+                    }
+                    let _ = self.eat(&TokKind::Comma);
+                }
+            } else if let Some(val) = self.parse_init_elem_bits(eb) {
+                bytes.extend_from_slice(&val);
+            } else {
+                self.sync_to_semicolon();
+                return None;
+            }
+            Some(bytes)
+        } else {
+            None
+        };
+        if !self.eat(&TokKind::Semicolon) {
+            self.errors.push(ParseError {
+                line: self.cur_line(),
+                message: "expected `;` after data declaration".to_string(),
+            });
+            self.sync_to_semicolon();
+        }
+        Some(PtxDataDecl {
+            line,
+            space,
+            align,
+            elem_type,
+            name,
+            count,
+            init_bytes,
+        })
+    }
+
+    fn parse_init_elem_bits(&mut self, elem_bytes: u32) -> Option<Vec<u8>> {
+        let neg = self.eat(&TokKind::Minus);
+        let tok_s = self.expect_ident("data initializer value")?;
+        let raw_u64: u64 = if !neg
+            && let Some(hex) = tok_s
+                .strip_prefix("0f")
+                .or_else(|| tok_s.strip_prefix("0F"))
+        {
+            u64::from(u32::from_str_radix(hex, 16).ok()?)
+        } else if !neg
+            && let Some(hex) = tok_s
+                .strip_prefix("0d")
+                .or_else(|| tok_s.strip_prefix("0D"))
+        {
+            u64::from_str_radix(hex, 16).ok()?
+        } else if let Some(v) = parse_i64_literal(&tok_s) {
+            if neg {
+                v.wrapping_neg() as u64
+            } else {
+                v as u64
+            }
+        } else {
+            self.errors.push(ParseError {
+                line: self.cur_line(),
+                message: format!("invalid data initializer literal `{tok_s}`"),
+            });
+            return None;
+        };
+        let out = match elem_bytes {
+            1 => vec![raw_u64 as u8],
+            2 => (raw_u64 as u16).to_le_bytes().to_vec(),
+            4 => (raw_u64 as u32).to_le_bytes().to_vec(),
+            8 => raw_u64.to_le_bytes().to_vec(),
+            _ => raw_u64.to_le_bytes().to_vec(),
+        };
+        Some(out)
+    }
+
+    fn parse_param_decl_core(&mut self, allow_reg: bool) -> Option<PtxParam> {
+        let p_kw = self.expect_ident(if allow_reg {
+            ".param or .reg"
+        } else {
+            ".param"
+        })?;
+        let is_reg = match p_kw.as_str() {
+            ".param" => false,
+            ".reg" if allow_reg => true,
+            _ => {
+                self.errors.push(ParseError {
+                    line: self.cur_line(),
+                    message: format!("expected `.param`, got `{p_kw}`"),
+                });
+                return None;
+            }
+        };
+        let mut align = None;
+        let mut dtype = String::new();
+        let mut is_ptr = false;
+        while let Some(Tok {
+            kind: TokKind::Ident(s),
+            ..
+        }) = self.peek().cloned()
+        {
+            if s == ".align" {
+                self.pos += 1;
+                align = self.expect_u32(".param .align");
+            } else if s == ".ptr" {
+                self.pos += 1;
+                is_ptr = true;
+            } else if s.starts_with('.') {
+                self.pos += 1;
+                let trimmed = s.trim_start_matches('.');
+                if is_ptx_storage_dtype(trimmed) {
+                    dtype = trimmed.to_string();
+                } else if matches!(trimmed, "global" | "shared" | "const" | "local" | "generic") {
+                    // Valid `.ptr .<space>` qualifier; preserve storage `dtype`.
+                } else if dtype.is_empty() {
+                    dtype = trimmed.to_string();
+                }
+            } else {
+                break;
+            }
+        }
+        let name = self.expect_ident("parameter name")?;
+        let mut array_len = None;
+        if self.eat(&TokKind::LBracket) {
+            array_len = self.expect_u32("param array length");
+            let _ = self.eat(&TokKind::RBracket);
+        }
+        Some(PtxParam {
+            is_reg,
+            dtype,
+            name,
+            align,
+            array_len,
+            is_ptr,
+        })
+    }
+
+    fn parse_func(&mut self, is_extern: bool) -> Option<PtxFunc> {
+        let line = self.cur_line();
+        let kw = self.expect_ident(".func")?;
+        if kw != ".func" {
+            self.errors.push(ParseError {
+                line,
+                message: format!("expected `.func`, got `{kw}`"),
+            });
+            return None;
+        }
+        let mut ret_params = Vec::new();
+        if self.eat(&TokKind::LParen) {
+            while !self.eat(&TokKind::RParen) {
+                let Some(rp) = self.parse_param_decl_core(true) else {
+                    break;
+                };
+                ret_params.push(rp);
+                let _ = self.eat(&TokKind::Comma);
+            }
+        }
+        let name = self.expect_ident("function name")?;
+        let mut params = Vec::new();
+        if self.eat(&TokKind::LParen) {
+            while !self.eat(&TokKind::RParen) {
+                let Some(p) = self.parse_param_decl_core(true) else {
+                    break;
+                };
+                params.push(p);
+                let _ = self.eat(&TokKind::Comma);
+            }
+        }
+        // Skip optional function directives such as `.noreturn` or `.abi_preserve N`.
+        while let Some(Tok {
+            kind: TokKind::Ident(s),
+            ..
+        }) = self.peek().cloned()
+        {
+            if s.starts_with('.') {
+                self.pos += 1;
+                while let Some(Tok {
+                    kind: TokKind::Ident(v),
+                    ..
+                }) = self.peek().cloned()
+                {
+                    if v.starts_with('.') {
+                        break;
+                    }
+                    self.pos += 1;
+                    let _ = self.eat(&TokKind::Comma);
+                }
+            } else {
+                break;
+            }
+        }
+        let body = if self.eat(&TokKind::Semicolon) {
+            None
+        } else if self.eat(&TokKind::LBrace) {
+            Some(self.parse_scope_block(self.cur_line()))
+        } else {
+            self.errors.push(ParseError {
+                line: self.cur_line(),
+                message: format!("expected `{{` or `;` after `.func {name}` signature"),
+            });
+            None
+        };
+        Some(PtxFunc {
+            line,
+            is_extern,
+            ret_params,
+            name,
+            params,
+            body,
+        })
+    }
+
     fn parse_entry(&mut self) -> Option<PtxEntry> {
         let line = self.cur_line();
         let kw = self.expect_ident(".entry")?;
@@ -410,48 +807,17 @@ impl Parser {
             return None;
         }
         while !self.eat(&TokKind::RParen) {
-            let p_kw = self.expect_ident(".param")?;
-            if p_kw != ".param" {
-                self.errors.push(ParseError {
-                    line: self.cur_line(),
-                    message: format!("expected `.param`, got `{p_kw}`"),
-                });
+            let Some(p) = self.parse_param_decl_core(false) else {
                 break;
-            }
-            let mut align = None;
-            let mut dtype = String::new();
-            while let Some(Tok {
-                kind: TokKind::Ident(s),
-                ..
-            }) = self.peek().cloned()
-            {
-                if s == ".align" {
-                    self.pos += 1;
-                    align = self.expect_u32(".param .align");
-                } else if s.starts_with('.') {
-                    self.pos += 1;
-                    dtype = s.trim_start_matches('.').to_string();
-                } else {
-                    break;
-                }
-            }
-            let pname = self.expect_ident("parameter name")?;
-            let mut array_len = None;
-            if self.eat(&TokKind::LBracket) {
-                array_len = self.expect_u32("param array length");
-                let _ = self.eat(&TokKind::RBracket);
-            }
-            params.push(PtxParam {
-                dtype,
-                name: pname,
-                align,
-                array_len,
-            });
+            };
+            params.push(p);
             let _ = self.eat(&TokKind::Comma);
         }
 
         let mut maxntid = None;
         let mut reqntid = None;
+        let mut minnctapersm = None;
+        let mut maxnreg = None;
         while let Some(Tok {
             kind: TokKind::Ident(s),
             ..
@@ -475,7 +841,13 @@ impl Parser {
                 } else {
                     reqntid = Some([x, y, z]);
                 }
-            } else if s == ".minnctapersm" || s == ".maxclusterrank" || s == ".blocksareclusters" {
+            } else if s == ".minnctapersm" {
+                self.pos += 1;
+                minnctapersm = self.expect_u32(".minnctapersm");
+            } else if s == ".maxnreg" {
+                self.pos += 1;
+                maxnreg = self.expect_u32(".maxnreg");
+            } else if s == ".maxclusterrank" || s == ".blocksareclusters" {
                 self.pos += 1;
                 while let Some(Tok {
                     kind: TokKind::Ident(v),
@@ -501,47 +873,79 @@ impl Parser {
             return None;
         }
 
-        let mut regs = Vec::new();
-        let mut shared = Vec::new();
-        let mut stmts = Vec::new();
-        self.parse_block_body(&mut regs, &mut shared, &mut stmts);
+        let body = self.parse_scope_block(self.cur_line());
 
         Some(PtxEntry {
             name,
             params,
             maxntid,
             reqntid,
-            regs,
-            shared,
-            stmts,
+            minnctapersm,
+            maxnreg,
+            regs: body.regs,
+            shared: body.shared,
+            local_params: body.local_params,
+            stmts: body.stmts,
         })
     }
 
-    fn parse_block_body(
-        &mut self,
-        regs: &mut Vec<PtxRegDecl>,
-        shared: &mut Vec<PtxSmemDecl>,
-        stmts: &mut Vec<PtxStmt>,
-    ) {
+    fn parse_scope_block(&mut self, block_line: u32) -> PtxScopeBlock {
+        let mut regs = Vec::new();
+        let mut shared = Vec::new();
+        let mut local_params = Vec::new();
+        let mut stmts = Vec::new();
         while let Some(tok) = self.peek().cloned() {
             match tok.kind {
                 TokKind::RBrace => {
                     self.pos += 1;
-                    return;
+                    return PtxScopeBlock {
+                        line: block_line,
+                        regs,
+                        shared,
+                        local_params,
+                        stmts,
+                    };
                 }
                 TokKind::LBrace => {
-                    // Flatten inner lexical register scopes (e.g. `{ .reg .pred p; ... }`).
+                    let inner_line = tok.line;
                     self.pos += 1;
-                    self.parse_block_body(regs, shared, stmts);
+                    let inner = self.parse_scope_block(inner_line);
+                    stmts.push(PtxStmt::Scope(inner));
                 }
                 TokKind::Ident(ref s) if s == ".reg" => {
                     self.pos += 1;
-                    self.parse_reg_decl(regs);
+                    self.parse_reg_decl(&mut regs);
+                }
+                TokKind::Ident(ref s) if s == ".extern" => {
+                    self.pos += 1;
+                    if let Some(sm) = self.parse_smem_decl(true) {
+                        shared.push(sm);
+                    }
                 }
                 TokKind::Ident(ref s) if s == ".shared" => {
                     if let Some(sm) = self.parse_smem_decl(false) {
                         shared.push(sm);
                     }
+                }
+                TokKind::Ident(ref s) if s == ".param" => {
+                    if let Some(p) = self.parse_param_decl_core(false) {
+                        local_params.push(p);
+                    }
+                    if !self.eat(&TokKind::Semicolon) {
+                        self.errors.push(ParseError {
+                            line: self.cur_line(),
+                            message: "expected `;` after local `.param` declaration".to_string(),
+                        });
+                        self.sync_to_semicolon();
+                    }
+                }
+                TokKind::Ident(ref s) if s == ".pragma" => {
+                    self.pos += 1;
+                    let text = self.parse_pragma_body();
+                    stmts.push(PtxStmt::Pragma {
+                        line: tok.line,
+                        text,
+                    });
                 }
                 TokKind::Ident(ref s) if s == ".local" => {
                     // Preserve `.local` as a fail-closed pseudo-instruction for `verikernel-core`.
@@ -549,6 +953,7 @@ impl Parser {
                     self.sync_to_semicolon();
                     stmts.push(PtxStmt::Inst(PtxInst {
                         line: tok.line,
+                        site_id: tok.line,
                         guard: None,
                         opcode: "alloca".to_string(),
                         modifiers: vec!["local".to_string()],
@@ -576,6 +981,13 @@ impl Parser {
             line: self.cur_line(),
             message: "unterminated `{` block in PTX entry".to_string(),
         });
+        PtxScopeBlock {
+            line: block_line,
+            regs,
+            shared,
+            local_params,
+            stmts,
+        }
     }
 
     fn parse_reg_decl(&mut self, regs: &mut Vec<PtxRegDecl>) {
@@ -663,6 +1075,7 @@ impl Parser {
 
         Some(PtxInst {
             line,
+            site_id: line,
             guard,
             opcode,
             modifiers,
@@ -682,11 +1095,37 @@ impl Parser {
                 }
                 Some(Operand::Tuple(items))
             }
+            TokKind::LParen => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                while !self.eat(&TokKind::RParen) {
+                    items.push(self.parse_operand()?);
+                    let _ = self.eat(&TokKind::Comma);
+                }
+                Some(Operand::Tuple(items))
+            }
             TokKind::LBracket => {
                 self.pos += 1;
                 let base = self.expect_ident("memory base")?;
+                if self.eat(&TokKind::Comma) {
+                    // TMA tensor-map coordinate operand: `[tmap_base, {c0, c1, ...}]`.
+                    let coord_op = self.parse_operand()?;
+                    let coords = match coord_op {
+                        Operand::Tuple(items) => items,
+                        other => vec![other],
+                    };
+                    if !self.eat(&TokKind::RBracket) {
+                        self.errors.push(ParseError {
+                            line: self.cur_line(),
+                            message: "expected `]` closing tensor coordinate operand".to_string(),
+                        });
+                        return None;
+                    }
+                    return Some(Operand::TensorCoord { base, coords });
+                }
                 let mut offset: i64 = 0;
                 if self.eat(&TokKind::Plus) {
+                    let neg_after_plus = self.eat(&TokKind::Minus);
                     let s = self.expect_ident("memory offset")?;
                     let Some(v) = parse_i64_literal(&s) else {
                         self.errors.push(ParseError {
@@ -695,7 +1134,7 @@ impl Parser {
                         });
                         return None;
                     };
-                    offset = v;
+                    offset = if neg_after_plus { v.wrapping_neg() } else { v };
                 } else if self.eat(&TokKind::Minus) {
                     let s = self.expect_ident("memory offset")?;
                     let Some(v) = parse_i64_literal(&s) else {
@@ -705,7 +1144,7 @@ impl Parser {
                         });
                         return None;
                     };
-                    offset = -v;
+                    offset = v.wrapping_neg();
                 }
                 if !self.eat(&TokKind::RBracket) {
                     self.errors.push(ParseError {
@@ -720,22 +1159,13 @@ impl Parser {
                 self.pos += 1;
                 let s = self.expect_ident("negative literal")?;
                 let v = parse_i64_literal(&s)?;
-                Some(Operand::ImmInt(-v))
+                Some(Operand::ImmInt(v.wrapping_neg()))
             }
             TokKind::Ident(s) => {
                 self.pos += 1;
                 if s == "_" {
                     if self.eat(&TokKind::Pipe) {
                         let second = self.expect_ident("second register in dual operand")?;
-                        if !second.starts_with('%') && second != "_" {
-                            self.errors.push(ParseError {
-                                line: self.cur_line(),
-                                message: format!(
-                                    "expected register or `_` after `|`, got `{second}`"
-                                ),
-                            });
-                            return None;
-                        }
                         Some(Operand::DualReg(s, second))
                     } else {
                         Some(Operand::Discard)
@@ -767,24 +1197,14 @@ impl Parser {
                 } else if s.starts_with('%') {
                     if self.eat(&TokKind::Pipe) {
                         let second = self.expect_ident("second register in dual operand")?;
-                        if !second.starts_with('%') && second != "_" {
-                            self.errors.push(ParseError {
-                                line: self.cur_line(),
-                                message: format!(
-                                    "expected register or `_` after `|`, got `{second}`"
-                                ),
-                            });
-                            return None;
-                        }
                         Some(Operand::DualReg(s, second))
                     } else {
                         Some(Operand::Reg(s))
                     }
+                } else if self.eat(&TokKind::Pipe) {
+                    let second = self.expect_ident("second register in dual operand")?;
+                    Some(Operand::DualReg(s, second))
                 } else {
-                    if s == "_" && self.eat(&TokKind::Pipe) {
-                        let second = self.expect_ident("second register in dual operand")?;
-                        return Some(Operand::DualReg(s, second));
-                    }
                     Some(Operand::Ident(s))
                 }
             }
@@ -806,12 +1226,15 @@ fn parse_i64_literal(s: &str) -> Option<i64> {
         .or_else(|| trimmed.strip_prefix("0X"))
     {
         u64::from_str_radix(hex, 16).ok().map(|v| v as i64)
+    } else if let Ok(v) = trimmed.parse::<i64>() {
+        Some(v)
     } else {
-        trimmed.parse::<i64>().ok()
+        trimmed.parse::<u64>().ok().map(|v| v as i64)
     }
 }
 
-/// Parses canonical `sm_120`/`sm_120a` PTX source text, collecting all syntax errors in one pass.
+/// Parses canonical `sm_120`/`sm_120a` and `nvcc -O3` PTX source text, collecting all syntax errors
+/// in one pass.
 pub fn parse_ptx(src: &str) -> Result<PtxModule, Vec<ParseError>> {
     let toks = tokenize(src)?;
     let mut parser = Parser {

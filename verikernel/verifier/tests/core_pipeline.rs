@@ -2,17 +2,21 @@
 #![deny(clippy::disallowed_types, clippy::disallowed_methods)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use verikernel::ptx::{lower_entry_to_core, parse_ptx};
-use verikernel::sim::exec::SimErrorKind;
+use std::process::Command;
+use verikernel::ptx::cfg::build_and_validate_cfg;
+use verikernel::ptx::{lower_entry_to_core, normalize_entry, parse_ptx};
 use verikernel::sim::numerics::{bf16_to_f32, f32_to_bf16_rn, ue8m0_to_f32};
-use verikernel::sim::{SimConfig, simulate_grid};
+use verikernel::sim::{SimConfig, SimErrorKind, simulate_grid, simulate_grid_with_spec};
+use verikernel::smt::SolverMode;
 use verikernel::spec::{
     BlockQuantFormat, BufferAccess, ConcreteInputs, DimBound, LaunchBinding, NumericsMode,
-    NumericsPolicy, OpSpec, ParamSpec, PointwiseOp, ReduceKind, SpecDType, TensorNode,
-    eval_op_spec,
+    NumericsPolicy, OpSpec, ParamSpec, PointwiseOp, ReduceKind, SpecDType, TensorMapBinding,
+    TensorMapInterleave, TensorMapOobFill, TensorMapSwizzle, TensorNode, eval_op_spec,
 };
+use verikernel::verify::{Domain, Verdict, VerifyConfig, verify_ptx};
 use verikernel_core::checker::emit_verified_obligations;
 use verikernel_core::ir::{ArithObligation, CheckDomain, ViolationKind};
+use verikernel_dsl::{AtomicScope, ExternSmemArena, KernelBuilder, Mbarrier, SmemAlign};
 
 fn simple_launch(entry: &str, target_sm: &str, block_x: u32) -> LaunchBinding {
     LaunchBinding {
@@ -29,6 +33,7 @@ fn simple_launch(entry: &str, target_sm: &str, block_x: u32) -> LaunchBinding {
         pdl: false,
         pdl_dependent: Vec::new(),
         arg_map: Vec::new(),
+        tensor_maps: BTreeMap::new(),
     }
 }
 
@@ -270,11 +275,12 @@ L_DONE:
 fn frontend_tcb_fail_closed_regressions() {
     let spec = vec_add_spec();
 
-    // 1. Unknown/unallowed opcodes (`atom`, `wgmma`, `stmatrix`) MUST fail closed at lowering.
+    // 1. Forbidden/unsupported opcodes (`atom.cas`, `wgmma`, `bar.arrive`, `sm_100a` TMA,
+    //    indirect `call`) MUST fail closed at lowering or zero-TCB checking.
     for (name, body) in [
         (
-            "atom_global",
-            "ld.param.u64 %rd0, [y]; atom.global.add.u32 %r0, [%rd0], 1; ret;",
+            "atom_cas_forbidden",
+            "ld.param.u64 %rd0, [y]; atom.global.cas.b32 %r0, [%rd0], 0, 1; ret;",
         ),
         ("wgmma_hopper", "wgmma.fence.sync.aligned; ret;"),
         (
@@ -282,10 +288,7 @@ fn frontend_tcb_fail_closed_regressions() {
             ".shared .align 16 .b64 mb[1]; mbarrier.try_wait.parity.shared::cta.b64 %p0, [mb], 0; ret;",
         ),
         ("bar_arrive", "bar.arrive 0, 32; ret;"),
-        (
-            "non_spin_do_while",
-            "mov.u32 %r0, 0; L_DO: add.u32 %r0, %r0, 1; setp.lt.u32 %p0, %r0, 4; @%p0 bra L_DO; ret;",
-        ),
+        ("indirect_call_reg", "call %rd0; ret;"),
         (
             "createpolicy_pre134",
             "createpolicy.fractional.L2::evict_first.b64 %rd0, 0f3f800000; ret;",
@@ -301,6 +304,81 @@ fn frontend_tcb_fail_closed_regressions() {
             "case `{name}` MUST fail closed at lowering"
         );
     }
+
+    // 1b. Blackwell `sm_100a`-only `.cta_group::2` TMA MUST fail closed in `verikernel-core`.
+    let ptx_sm100a_tma = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry k_sm100a_tma(.param .u64 x, .param .u64 y, .param .u32 n_rows)
+{
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<4>;
+    .shared .align 16 .b64 mb[1];
+    .shared .align 128 .b8 buf[128];
+    ld.param.u64 %rd0, [x];
+    mov.u32 %r0, buf;
+    mov.u32 %r1, mb;
+    cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.cta_group::2 [%r0], [%rd0], 16, [%r1];
+    ret;
+}
+"#;
+    let m_tma100 = parse_ptx(ptx_sm100a_tma).expect("parse sm100a tma");
+    let l_tma100 = simple_launch("k_sm100a_tma", "sm_120a", 32);
+    let lowered_tma100 =
+        lower_entry_to_core(&m_tma100, &spec, &l_tma100).expect("lower sm100a tma");
+    let err_tma100 =
+        emit_verified_obligations(&lowered_tma100.core_prog, &lowered_tma100.launch_contract)
+            .expect_err("sm_100a cta_group::2 TMA must fail ForbiddenSm100aTmaOnSm120");
+    assert_eq!(err_tma100.kind, ViolationKind::ForbiddenSm100aTmaOnSm120);
+
+    // 1c. Recursive `.func` cycles and uninitialized module `.global` symbols MUST fail closed.
+    let ptx_recursive = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.func (.param .u32 rv) f_rec(.param .u32 a)
+{
+    .reg .u32 %r<2>;
+    .param .u32 p_out;
+    .param .u32 p_in;
+    ld.param.u32 %r0, [a];
+    st.param.u32 [p_in], %r0;
+    call.uni (p_out), f_rec, (p_in);
+    ld.param.u32 %r1, [p_out];
+    st.param.u32 [rv], %r1;
+    ret;
+}
+.visible .entry k_rec(.param .u64 x, .param .u64 y, .param .u32 n_rows)
+{
+    .param .u32 p_out;
+    .param .u32 p_in;
+    st.param.u32 [p_in], 1;
+    call.uni (p_out), f_rec, (p_in);
+    ret;
+}
+"#;
+    let m_rec = parse_ptx(ptx_recursive).expect("parse recursive");
+    assert!(
+        lower_entry_to_core(&m_rec, &spec, &simple_launch("k_rec", "sm_120a", 32)).is_err(),
+        "recursive .func cycle must fail closed"
+    );
+
+    let ptx_uninit_global = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.global .align 4 .u32 scratch_mut[16];
+.visible .entry k_uninit_g(.param .u64 x, .param .u64 y, .param .u32 n_rows)
+{
+    ret;
+}
+"#;
+    let m_ug = parse_ptx(ptx_uninit_global).expect("parse uninit global");
+    assert!(
+        lower_entry_to_core(&m_ug, &spec, &simple_launch("k_uninit_g", "sm_120a", 32)).is_err(),
+        "uninitialized module .global must fail closed"
+    );
 
     // 2. Guarded `@%p ret;` MUST refine active_lanes_mask so subsequent full-warp shfl.sync fails ITS!
     let ptx_ret_its = r#"
@@ -1003,4 +1081,1025 @@ L_END:
     let ierr = simulate_grid(&mi, "k_its", &SimConfig::default())
         .expect_err("must trap ITS mask mismatch");
     assert_eq!(ierr.kind, SimErrorKind::ItsMaskMismatch);
+}
+
+#[test]
+fn external_ptx_parse_normalize_and_cfg_gate() {
+    let Ok(path) = std::env::var("VERIKERNEL_EXTERNAL_PTX_PATH") else {
+        return;
+    };
+    let src = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read external PTX `{path}`: {e}"));
+    let module = parse_ptx(&src).unwrap_or_else(|errs| {
+        panic!(
+            "parse_ptx failed with {} errors: {:?}",
+            errs.len(),
+            &errs[..errs.len().min(10)]
+        )
+    });
+    assert!(
+        !module.entries.is_empty(),
+        "external PTX `{path}` contained zero `.entry` kernels"
+    );
+    let mut total_loops = 0usize;
+    for entry in &module.entries {
+        let norm = normalize_entry(&module, entry)
+            .unwrap_or_else(|e| panic!("normalize_entry failed on `{}`: {e}", entry.name));
+        let cfg = build_and_validate_cfg(&norm.entry)
+            .unwrap_or_else(|e| panic!("build_and_validate_cfg failed on `{}`: {e}", entry.name));
+        total_loops += cfg.loop_shapes.len();
+    }
+    eprintln!(
+        "external PTX gate PASS: {} entries, {} canonical loops validated",
+        module.entries.len(),
+        total_loops
+    );
+}
+
+fn assert_ptxas_sm120a_zero_spills(tag: &str, ptx_src: &str) {
+    let pid = std::process::id();
+    let ptx_path = std::env::temp_dir().join(format!("verikernel_test_{tag}_{pid}.ptx"));
+    let cubin_path = std::env::temp_dir().join(format!("verikernel_test_{tag}_{pid}.cubin"));
+    std::fs::write(&ptx_path, ptx_src).expect("write temp ptx");
+    let output = Command::new("ptxas")
+        .args([
+            "-O3",
+            "-arch=sm_120a",
+            "-v",
+            "--warn-on-spills",
+            ptx_path.to_str().expect("utf8 ptx path"),
+            "-o",
+            cubin_path.to_str().expect("utf8 cubin path"),
+        ])
+        .output()
+        .expect("ptxas must be installed in verification container");
+    let _ = std::fs::remove_file(&ptx_path);
+    let _ = std::fs::remove_file(&cubin_path);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "ptxas -O3 -arch=sm_120a failed on `{tag}`:\n{stderr}\nPTX:\n{ptx_src}"
+    );
+    assert!(
+        stderr.contains("0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"),
+        "`{tag}` reported spills or stack frame:\n{stderr}"
+    );
+}
+
+#[test]
+fn tma_extern_smem_swizzle128b_g2s_s2g_full_pipeline_and_sim_parity() {
+    let mut kb = KernelBuilder::new("k_tma_swz128");
+    let tmap_x = kb.param_tensor_map("tmap_x");
+    let tmap_y = kb.param_tensor_map("tmap_y");
+    let mut arena = ExternSmemArena::declare(&mut kb, "arena");
+    let tile_in = arena.alloc(256, SmemAlign::B128);
+    let tile_out = arena.alloc(256, SmemAlign::B128);
+    let mbar_slice = arena.alloc(8, SmemAlign::B16);
+    assert_eq!(tile_in.offset(), 0);
+    assert_eq!(tile_out.offset(), 256);
+    assert_eq!(mbar_slice.offset(), 512);
+    assert_eq!(arena.total_bytes(), 520);
+
+    let r_cta = kb.ctaid_x();
+    let r_row_base = kb.mul_lo_u32_imm(r_cta, 2);
+    let r_zero = kb.const_u32(0);
+    let r_lane = kb.laneid();
+    let r_warp = kb.warpid();
+    let r_in_base = tile_in.addr(&mut kb);
+    let r_out_base = tile_out.addr(&mut kb);
+    let mbar = Mbarrier::from_addr(mbar_slice.addr(&mut kb));
+
+    let p_w0 = kb.setp_eq_u32_imm(r_warp, 0);
+    let p_elect = kb.elect_sync();
+    let p_leader = kb.and_pred(p_w0, p_elect);
+
+    kb.if_then(p_leader, |kb| {
+        mbar.init_cta(kb, 1);
+    });
+    kb.bar_sync();
+
+    kb.if_then(p_leader, |kb| {
+        mbar.expect_tx_cta(kb, 256);
+        tmap_x.load_g2s(kb, r_in_base, &[r_zero, r_row_base], &mbar);
+    });
+    mbar.wait_parity(&mut kb, 0);
+
+    // 64 threads cover 2 rows x 32 f32 cols (`256B`) under exact `Swizzle<3,4,3>` (128B XOR).
+    let r_row_off = kb.mul_lo_u32_imm(r_warp, 128);
+    let r_col_off = kb.mul_lo_u32_imm(r_lane, 4);
+    let r_lin_off = kb.add_u32(r_row_off, r_col_off);
+    let r_swz_row = kb.and_b32_imm(r_warp, 7);
+    let r_swz_bits = kb.shl_b32_imm(r_swz_row, 4);
+    let r_in_lin = kb.add_u32(r_in_base, r_lin_off);
+    let r_in_ptr = kb.xor_b32(r_in_lin, r_swz_bits);
+    let r_out_lin = kb.add_u32(r_out_base, r_lin_off);
+    let r_out_ptr = kb.xor_b32(r_out_lin, r_swz_bits);
+    let f_val = kb.ld_shared_f32(r_in_ptr);
+    let f_scaled = kb.mul_f32_imm(f_val, 2.0);
+    kb.st_shared_f32(r_out_ptr, f_scaled);
+    kb.bar_sync();
+
+    kb.fence_proxy_async_shared_cta();
+    kb.if_then(p_leader, |kb| {
+        tmap_y.store_s2g(kb, &[r_zero, r_row_base], r_out_base);
+        kb.cp_async_bulk_commit_group();
+        kb.cp_async_bulk_wait_group(0);
+    });
+    kb.bar_sync();
+    let (ptx, _) = kb.finish();
+
+    assert_ptxas_sm120a_zero_spills("tma_swz128", &ptx);
+
+    let mut dims = BTreeMap::new();
+    dims.insert(
+        "m".to_string(),
+        DimBound {
+            min: Some(8),
+            max: Some(8),
+            eq: Some(8),
+            multiple_of: Some(2),
+        },
+    );
+    let spec = OpSpec {
+        op_name: "tma_swz128_scale".to_string(),
+        dims,
+        params: vec![
+            ParamSpec::Buffer {
+                name: "x".to_string(),
+                dtype: SpecDType::F32,
+                shape: vec!["m".to_string(), "32".to_string()],
+                access: BufferAccess::In,
+                null_slot_protected: false,
+                elem_invariant: None,
+            },
+            ParamSpec::Buffer {
+                name: "y".to_string(),
+                dtype: SpecDType::F32,
+                shape: vec!["m".to_string(), "32".to_string()],
+                access: BufferAccess::Out,
+                null_slot_protected: false,
+                elem_invariant: None,
+            },
+        ],
+        numerics: NumericsPolicy {
+            mode: NumericsMode::ExactAlgebraic,
+            min_acc_dtype: SpecDType::F32,
+            require_finite: true,
+        },
+        math: vec![TensorNode::Pointwise {
+            out: "y".to_string(),
+            func: PointwiseOp::Scale,
+            inputs: vec!["x".to_string()],
+            const_f64: Some(2.0),
+        }],
+    };
+    let mut tensor_maps = BTreeMap::new();
+    tensor_maps.insert(
+        "tmap_x".to_string(),
+        TensorMapBinding {
+            buffer: "x".to_string(),
+            box_dims: vec![32, 2],
+            elem_strides: Vec::new(),
+            swizzle: TensorMapSwizzle::B128,
+            interleave: TensorMapInterleave::None,
+            oob_fill: TensorMapOobFill::Zero,
+        },
+    );
+    tensor_maps.insert(
+        "tmap_y".to_string(),
+        TensorMapBinding {
+            buffer: "y".to_string(),
+            box_dims: vec![32, 2],
+            elem_strides: Vec::new(),
+            swizzle: TensorMapSwizzle::B128,
+            interleave: TensorMapInterleave::None,
+            oob_fill: TensorMapOobFill::Zero,
+        },
+    );
+    let launch = LaunchBinding {
+        entry: "k_tma_swz128".to_string(),
+        target_sm: "sm_120a".to_string(),
+        cuda_minor_version: 0,
+        block: [64, 1, 1],
+        grid: ["4".to_string(), "1".to_string(), "1".to_string()],
+        static_smem_bytes: 0,
+        dynamic_smem_bytes: 1024,
+        max_smem_limit: 98_304,
+        cluster_ctas: 1,
+        non_portable_cluster_optin: false,
+        pdl: false,
+        pdl_dependent: Vec::new(),
+        arg_map: vec!["tmap_x".to_string(), "tmap_y".to_string()],
+        tensor_maps,
+    };
+
+    let rep = verify_ptx(
+        &ptx,
+        &spec,
+        &launch,
+        &VerifyConfig::all_domains(SolverMode::Dual),
+    );
+    assert_eq!(
+        rep.verdict,
+        Verdict::Pass,
+        "TMA Swizzle128B G2S+S2G failed dual-SMT 5-domain verification: {:#?}",
+        rep.failures
+    );
+
+    // Deterministic bit-exact simulator parity against `eval_op_spec`.
+    let module = parse_ptx(&ptx).expect("parse tma swz128");
+    let mut x_bytes = Vec::with_capacity(8 * 32 * 4);
+    for i in 0..(8 * 32) {
+        let v = ((i as f32) - 100.0) * 0.25;
+        x_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut concrete = ConcreteInputs::default();
+    concrete.dims.insert("m".to_string(), 8);
+    concrete
+        .raw_buffers
+        .insert("x".to_string(), x_bytes.clone());
+    concrete
+        .raw_buffers
+        .insert("y".to_string(), vec![0u8; 8 * 32 * 4]);
+    let expected = eval_op_spec(&spec, &concrete).expect("eval_op_spec");
+
+    let mut sim_cfg = SimConfig {
+        grid: [4, 1, 1],
+        block: [64, 1, 1],
+        smem_bytes: 1024,
+        ..Default::default()
+    };
+    sim_cfg.buffers.insert("x".to_string(), x_bytes);
+    sim_cfg
+        .buffers
+        .insert("y".to_string(), vec![0u8; 8 * 32 * 4]);
+    let sim_dims = BTreeMap::from([("m".to_string(), 8usize)]);
+    let sim_out = simulate_grid_with_spec(&module, &spec, &launch, &sim_dims, &sim_cfg)
+        .expect("simulate_grid_with_spec");
+    let got_y = &sim_out.buffers["y"];
+    for (i, &exp) in expected["y"].iter().enumerate() {
+        let got = f32::from_le_bytes([
+            got_y[i * 4],
+            got_y[i * 4 + 1],
+            got_y[i * 4 + 2],
+            got_y[i * 4 + 3],
+        ]);
+        assert!(
+            (f64::from(got) - exp).abs() < 1e-6,
+            "TMA Swizzle128B parity mismatch at idx {i}: got={got}, exp={exp}"
+        );
+    }
+}
+
+#[test]
+fn commutative_atomics_shared_global_inout_and_low_precision_rejection() {
+    // 1. Global `InOut` `red.relaxed.gpu.global.add.f32` via `verikernel-dsl`:
+    //    all 5 domains + ptxas + sim parity!
+    let mut kb = KernelBuilder::new("k_red_add");
+    let p_x = kb.param_ptr("x");
+    let p_y = kb.param_ptr("y");
+    let r_n = kb.param_u32("n_rows");
+    let r_cta = kb.ctaid_x();
+    let r_tid = kb.tid_x();
+    let p_oob = kb.setp_ge_u32(r_cta, r_n);
+    kb.return_if(p_oob);
+    let rd_row = kb.mul_wide_u32_imm(r_cta, 128);
+    let rd_off = kb.mad_wide_u32_imm(r_tid, 4, rd_row);
+    let rd_x = kb.add_u64(p_x, rd_off);
+    let rd_y = kb.add_u64(p_y, rd_off);
+    let f_x = kb.ld_global_f32(rd_x);
+    kb.red_add_global_f32(AtomicScope::Gpu, rd_y, f_x);
+    let (ptx_red, _) = kb.finish();
+
+    assert_ptxas_sm120a_zero_spills("red_add_f32", &ptx_red);
+
+    let mut dims = BTreeMap::new();
+    dims.insert(
+        "rows".to_string(),
+        DimBound {
+            min: Some(1),
+            max: Some(1024),
+            eq: None,
+            multiple_of: None,
+        },
+    );
+    let spec_inout = OpSpec {
+        op_name: "atomic_accum_f32".to_string(),
+        dims,
+        params: vec![
+            ParamSpec::Buffer {
+                name: "x".to_string(),
+                dtype: SpecDType::F32,
+                shape: vec!["rows".to_string(), "32".to_string()],
+                access: BufferAccess::In,
+                null_slot_protected: false,
+                elem_invariant: None,
+            },
+            ParamSpec::Buffer {
+                name: "y".to_string(),
+                dtype: SpecDType::F32,
+                shape: vec!["rows".to_string(), "32".to_string()],
+                access: BufferAccess::InOut,
+                null_slot_protected: false,
+                elem_invariant: None,
+            },
+            ParamSpec::Scalar {
+                name: "n_rows".to_string(),
+                dtype: SpecDType::U32,
+                binds_dim: Some("rows".to_string()),
+                positive: true,
+            },
+        ],
+        numerics: NumericsPolicy {
+            mode: NumericsMode::ExactAlgebraic,
+            min_acc_dtype: SpecDType::F32,
+            require_finite: true,
+        },
+        math: vec![TensorNode::Pointwise {
+            out: "y".to_string(),
+            func: PointwiseOp::Add,
+            inputs: vec!["y".to_string(), "x".to_string()],
+            const_f64: None,
+        }],
+    };
+    let launch_red = LaunchBinding {
+        entry: "k_red_add".to_string(),
+        target_sm: "sm_120a".to_string(),
+        cuda_minor_version: 0,
+        block: [32, 1, 1],
+        grid: ["rows".to_string(), "1".to_string(), "1".to_string()],
+        static_smem_bytes: 0,
+        dynamic_smem_bytes: 0,
+        max_smem_limit: 49_152,
+        cluster_ctas: 1,
+        non_portable_cluster_optin: false,
+        pdl: false,
+        pdl_dependent: Vec::new(),
+        arg_map: Vec::new(),
+        tensor_maps: BTreeMap::new(),
+    };
+    let rep_red = verify_ptx(
+        &ptx_red,
+        &spec_inout,
+        &launch_red,
+        &VerifyConfig::all_domains(SolverMode::Dual),
+    );
+    assert_eq!(
+        rep_red.verdict,
+        Verdict::Pass,
+        "InOut red.global.add.f32 failed 5-domain verification: {:#?}",
+        rep_red.failures
+    );
+
+    let mod_red = parse_ptx(&ptx_red).expect("parse red");
+    let mut x_b = Vec::new();
+    let mut y_b = Vec::new();
+    for i in 0..64 {
+        x_b.extend_from_slice(&((i as f32) * 0.5).to_le_bytes());
+        y_b.extend_from_slice(&((i as f32) + 1.0).to_le_bytes());
+    }
+    let mut sim_cfg = SimConfig {
+        grid: [2, 1, 1],
+        block: [32, 1, 1],
+        ..Default::default()
+    };
+    sim_cfg.buffers.insert("x".to_string(), x_b);
+    sim_cfg.buffers.insert("y".to_string(), y_b);
+    sim_cfg.scalars.insert("n_rows".to_string(), 2);
+    let sim_res = simulate_grid(&mod_red, "k_red_add", &sim_cfg).expect("sim red");
+    for i in 0..64 {
+        let got = f32::from_le_bytes([
+            sim_res.buffers["y"][i * 4],
+            sim_res.buffers["y"][i * 4 + 1],
+            sim_res.buffers["y"][i * 4 + 2],
+            sim_res.buffers["y"][i * 4 + 3],
+        ]);
+        let exp = (i as f32) + 1.0 + (i as f32) * 0.5;
+        assert!((got - exp).abs() < 1e-6);
+    }
+
+    // 2. Shared-memory `atom.shared.add.u32` cooperative histogram passes safety + exact sim output!
+    let ptx_hist = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry k_hist(.param .u64 x, .param .u64 y, .param .u32 n_rows)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<4>;
+    .shared .align 16 .b32 acc[1];
+    ld.param.u64 %rd0, [y];
+    ld.param.u32 %r0, [n_rows];
+    mov.u32 %r1, %ctaid.x;
+    setp.ge.u32 %p0, %r1, %r0;
+    @%p0 bra L_DONE;
+    mov.u32 %r2, %tid.x;
+    mov.u32 %r3, acc;
+    setp.eq.u32 %p1, %r2, 0;
+    mov.u32 %r4, 0;
+    @%p1 st.shared.u32 [%r3], %r4;
+    bar.sync 0;
+    atom.shared.add.u32 %r5, [%r3], 1;
+    bar.sync 0;
+    ld.shared.u32 %r6, [%r3];
+    mul.wide.u32 %rd1, %r1, 128;
+    mad.wide.u32 %rd2, %r2, 4, %rd1;
+    add.u64 %rd3, %rd0, %rd2;
+    @%p1 st.global.u32 [%rd3], %r6;
+L_DONE:
+    ret;
+}
+"#;
+    assert_ptxas_sm120a_zero_spills("atom_shared_hist", ptx_hist);
+    let mut launch_hist = simple_launch("k_hist", "sm_120a", 32);
+    launch_hist.grid = ["rows".to_string(), "1".to_string(), "1".to_string()];
+    launch_hist.dynamic_smem_bytes = 0;
+    launch_hist.static_smem_bytes = 16;
+    let rep_hist = verify_ptx(
+        ptx_hist,
+        &vec_add_spec(),
+        &launch_hist,
+        &VerifyConfig::safety_only(SolverMode::Dual),
+    );
+    assert_eq!(
+        rep_hist.verdict,
+        Verdict::Pass,
+        "atom.shared.add.u32 histogram failed safety verification: {:#?}",
+        rep_hist.failures
+    );
+    let mod_hist = parse_ptx(ptx_hist).expect("parse hist");
+    let mut hcfg = SimConfig {
+        grid: [1, 1, 1],
+        block: [32, 1, 1],
+        ..Default::default()
+    };
+    hcfg.buffers.insert("x".to_string(), vec![0u8; 128]);
+    hcfg.buffers.insert("y".to_string(), vec![0u8; 128]);
+    hcfg.scalars.insert("n_rows".to_string(), 1);
+    let hres = simulate_grid(&mod_hist, "k_hist", &hcfg).expect("sim hist");
+    let sum = u32::from_le_bytes([
+        hres.buffers["y"][0],
+        hres.buffers["y"][1],
+        hres.buffers["y"][2],
+        hres.buffers["y"][3],
+    ]);
+    assert_eq!(sum, 32);
+
+    // 3. Low-precision `atom.global.add.bf16` under `min_acc_dtype = f32` MUST fail Numerics!
+    let ptx_bf16_atom = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry k_bf16_atom(.param .u64 x, .param .u64 y, .param .u32 n_rows)
+{
+    .reg .pred %p<2>;
+    .reg .b16 %h<2>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd0, [y];
+    ld.param.u32 %r0, [n_rows];
+    mov.u32 %r1, %ctaid.x;
+    setp.ge.u32 %p0, %r1, %r0;
+    @%p0 bra L_DONE;
+    mov.u32 %r2, %tid.x;
+    mul.wide.u32 %rd1, %r1, 64;
+    mad.wide.u32 %rd2, %r2, 2, %rd1;
+    add.u64 %rd3, %rd0, %rd2;
+    mov.b16 %h0, 0x3f80;
+    red.relaxed.gpu.global.add.noftz.bf16 [%rd3], %h0;
+L_DONE:
+    ret;
+}
+"#;
+    let mut spec_bf16 = spec_inout;
+    if let ParamSpec::Buffer { dtype, .. } = &mut spec_bf16.params[1] {
+        *dtype = SpecDType::Bf16;
+    }
+    let mut launch_bf16 = launch_red;
+    launch_bf16.entry = "k_bf16_atom".to_string();
+    let rep_bf16 = verify_ptx(
+        ptx_bf16_atom,
+        &spec_bf16,
+        &launch_bf16,
+        &VerifyConfig::safety_only(SolverMode::Dual),
+    );
+    assert_eq!(rep_bf16.verdict, Verdict::Fail);
+    assert!(
+        rep_bf16
+            .failures
+            .iter()
+            .any(|f| f.domain == Domain::Numerics && f.code == "LowPrecisionAccumulatorOverflow"),
+        "expected LowPrecisionAccumulatorOverflow on bf16 global atomic, got: {:#?}",
+        rep_bf16.failures
+    );
+}
+
+#[test]
+fn func_dag_const_lut_mul_hi_and_pdl_do_while_pipeline_and_sim_parity() {
+    let ptx = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.const .align 4 .f32 scale_lut[4] = { 0f3f800000, 0f40000000, 0f40400000, 0f40800000 };
+.func (.param .u32 rv) div3_u32(.param .u32 a)
+{
+    .reg .b32 %r<4>;
+    ld.param.u32 %r0, [a];
+    mul.hi.u32 %r1, %r0, 0xaaaaaaab;
+    shr.u32 %r2, %r1, 1;
+    st.param.u32 [rv], %r2;
+    ret;
+}
+.visible .entry k_nvcc_idioms(
+    .param .u64 x,
+    .param .u64 y,
+    .param .u32 n_rows,
+    .param .u32 zero_arg
+)
+{
+    .reg .pred %p<6>;
+    .reg .b32 %r<12>;
+    .reg .b64 %rd<8>;
+    .reg .f32 %f<4>;
+    .param .u32 p_in;
+    .param .u32 p_out;
+
+    ld.param.u64 %rd0, [x];
+    ld.param.u64 %rd1, [y];
+    ld.param.u32 %r0, [n_rows];
+    ld.param.u32 %r1, [zero_arg];
+
+    // Real nvcc fenced-PDL `do-while` wait idiom (`zero_arg == 0` -> 1 exact trip).
+    add.s32 %r2, %r1, 1;
+    max.u32 %r3, %r2, 1;
+    neg.s32 %r4, %r3;
+L_PDL:
+    griddepcontrol.wait;
+    add.s32 %r4, %r4, 1;
+    setp.ne.s32 %p0, %r4, 0;
+    @%p0 bra L_PDL;
+
+    mov.u32 %r5, %ctaid.x;
+    setp.ge.u32 %p1, %r5, %r0;
+    @%p1 bra L_DONE;
+    mov.u32 %r6, %tid.x;
+
+    // Nested lexical scope + `.func` call computing `tid.x / 3` via Granlund-Montgomery `mul.hi.u32`.
+    {
+        .reg .pred p;
+        .reg .b32 q;
+        st.param.u32 [p_in], %r6;
+        call.uni (p_out), div3_u32, (p_in);
+        ld.param.u32 q, [p_out];
+        and.b32 %r7, q, 3;
+        setp.lt.u32 p, %r7, 4;
+        @!p bra L_DONE;
+    }
+
+    mul.wide.u32 %rd2, %r7, 4;
+    mov.u64 %rd3, scale_lut;
+    add.u64 %rd4, %rd3, %rd2;
+    ld.const.f32 %f0, [%rd4];
+
+    mul.wide.u32 %rd5, %r5, 128;
+    mad.wide.u32 %rd6, %r6, 4, %rd5;
+    add.u64 %rd7, %rd0, %rd6;
+    ld.global.f32 %f1, [%rd7];
+    mul.f32 %f2, %f1, %f0;
+    add.u64 %rd7, %rd1, %rd6;
+    st.global.f32 [%rd7], %f2;
+L_DONE:
+    ret;
+}
+"#;
+    assert_ptxas_sm120a_zero_spills("nvcc_idioms", ptx);
+
+    let mut launch = simple_launch("k_nvcc_idioms", "sm_120a", 32);
+    launch.grid = ["rows".to_string(), "1".to_string(), "1".to_string()];
+    launch.dynamic_smem_bytes = 0;
+    launch.pdl = true;
+    launch.pdl_dependent = vec!["x".to_string()];
+    launch.arg_map = vec![
+        "x".to_string(),
+        "y".to_string(),
+        "n_rows".to_string(),
+        "zero".to_string(),
+    ];
+
+    let rep = verify_ptx(
+        ptx,
+        &vec_add_spec(),
+        &launch,
+        &VerifyConfig::safety_only(SolverMode::Dual),
+    );
+    assert_eq!(
+        rep.verdict,
+        Verdict::Pass,
+        ".func + .const LUT + mul.hi + PDL do-while failed safety verification: {:#?}",
+        rep.failures
+    );
+
+    let module = parse_ptx(ptx).expect("parse nvcc idioms");
+    let mut x_bytes = Vec::new();
+    for i in 0..32 {
+        x_bytes.extend_from_slice(&((i + 1) as f32).to_le_bytes());
+    }
+    let mut cfg = SimConfig {
+        grid: [1, 1, 1],
+        block: [32, 1, 1],
+        pdl_enabled: true,
+        pdl_dependent_params: BTreeSet::from(["x".to_string()]),
+        ..Default::default()
+    };
+    cfg.buffers.insert("x".to_string(), x_bytes);
+    cfg.buffers.insert("y".to_string(), vec![0u8; 128]);
+    cfg.scalars.insert("n_rows".to_string(), 1);
+    cfg.scalars.insert("zero_arg".to_string(), 0);
+    let sim = simulate_grid(&module, "k_nvcc_idioms", &cfg).expect("sim nvcc idioms");
+    let lut = [1.0_f32, 2.0, 3.0, 4.0];
+    for tid in 0..32usize {
+        let got = f32::from_le_bytes([
+            sim.buffers["y"][tid * 4],
+            sim.buffers["y"][tid * 4 + 1],
+            sim.buffers["y"][tid * 4 + 2],
+            sim.buffers["y"][tid * 4 + 3],
+        ]);
+        let exp = ((tid + 1) as f32) * lut[(tid / 3) & 3];
+        assert!(
+            (got - exp).abs() < 1e-6,
+            "tid={tid}: got={got}, exp={exp} (div3={})",
+            tid / 3
+        );
+    }
+}
+
+#[test]
+fn do_while_negative_wraparound_and_first_trip_body_guard_traps() {
+    let spec = vec_add_spec();
+    let cfg = VerifyConfig::safety_only(SolverMode::Dual);
+
+    // 1. Unsigned `do-while` wraparound (`init = 0, step = +1, cond = iv != 0`):
+    //    `iv_1 = 1 != 0`, wraps around `u32::MAX` -> MUST fail `LoopTerminates`!
+    let ptx_wrap = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry k_dw_wrap(.param .u64 x, .param .u64 y, .param .u32 n_rows)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<4>;
+    mov.u32 %r0, 0;
+L_WRAP:
+    add.u32 %r0, %r0, 1;
+    setp.ne.u32 %p0, %r0, 0;
+    @%p0 bra L_WRAP;
+    ret;
+}
+"#;
+    let rep_wrap = verify_ptx(
+        ptx_wrap,
+        &spec,
+        &simple_launch("k_dw_wrap", "sm_120a", 32),
+        &cfg,
+    );
+    assert_eq!(rep_wrap.verdict, Verdict::Fail);
+    assert!(
+        rep_wrap
+            .failures
+            .iter()
+            .any(|f| f.code == "LoopTerminates" || f.code == "UnprovedLoopBound"),
+        "expected LoopTerminates on unsigned do-while wraparound, got: {:#?}",
+        rep_wrap.failures
+    );
+
+    // 2. `do-while` 1st-trip OOB when entry does not guard `init < n_rows` (`init = n_rows`
+    //    writes `y[n_rows, tid]` on trip 0 before the bottom-tested latch exits!):
+    let ptx_first_trip_oob = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry k_dw_oob(.param .u64 x, .param .u64 y, .param .u32 n_rows)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<6>;
+    .reg .f32 %f<2>;
+    ld.param.u64 %rd0, [y];
+    ld.param.u32 %r0, [n_rows];
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r2, %r0;
+    mov.f32 %f0, 0f3f800000;
+L_OOB:
+    mul.wide.u32 %rd1, %r2, 128;
+    mad.wide.u32 %rd2, %r1, 4, %rd1;
+    add.u64 %rd3, %rd0, %rd2;
+    st.global.f32 [%rd3], %f0;
+    add.u32 %r2, %r2, 1;
+    setp.lt.u32 %p0, %r2, %r0;
+    @%p0 bra L_OOB;
+    ret;
+}
+"#;
+    let rep_oob = verify_ptx(
+        ptx_first_trip_oob,
+        &spec,
+        &simple_launch("k_dw_oob", "sm_120a", 32),
+        &cfg,
+    );
+    assert_eq!(rep_oob.verdict, Verdict::Fail);
+    assert!(
+        rep_oob
+            .failures
+            .iter()
+            .any(|f| f.domain == Domain::Memory && f.code == "GlobalInBounds2D"),
+        "expected GlobalInBounds2D on unguarded do-while 1st trip, got: {:#?}",
+        rep_oob.failures
+    );
+}
+
+#[test]
+fn core_tma_nan_oob_box_bounds_incompatible_view_and_cluster_rank_checks() {
+    use verikernel_core::ir::{
+        AddrWidth, BufferContract, CmpOp, CoreInst, CoreProgram, CoreStmt, LaunchContract,
+        LinearCmp, LinearExpr, SharedRegionContract, SwizzleKind, TargetArch, TensorMapContract,
+        TmaGlobalSpan,
+    };
+
+    // 1. `!tm.oob_zero_fill` (`NanRequestZeroFma`) MUST catch `row + box_dims[1] > dim_rows`!
+    let mut kb = KernelBuilder::new("k_tma_nan_oob");
+    let tmap_x = kb.param_tensor_map("tmap_x");
+    let mut arena = ExternSmemArena::declare(&mut kb, "arena");
+    let tile_in = arena.alloc(256, SmemAlign::B128);
+    let mbar_slice = arena.alloc(8, SmemAlign::B16);
+    let r_cta = kb.ctaid_x();
+    let r_row_base = kb.mul_lo_u32_imm(r_cta, 2);
+    let r_zero = kb.const_u32(0);
+    let r_warp = kb.warpid();
+    let r_in_base = tile_in.addr(&mut kb);
+    let mbar = Mbarrier::from_addr(mbar_slice.addr(&mut kb));
+    let p_w0 = kb.setp_eq_u32_imm(r_warp, 0);
+    let p_elect = kb.elect_sync();
+    let p_leader = kb.and_pred(p_w0, p_elect);
+    kb.if_then(p_leader, |kb| {
+        mbar.init_cta(kb, 1);
+    });
+    kb.bar_sync();
+    kb.if_then(p_leader, |kb| {
+        mbar.expect_tx_cta(kb, 256);
+        tmap_x.load_g2s(kb, r_in_base, &[r_zero, r_row_base], &mbar);
+    });
+    mbar.wait_parity(&mut kb, 0);
+    let (ptx_nan, _) = kb.finish();
+
+    let mut dims_7 = BTreeMap::new();
+    dims_7.insert(
+        "m".to_string(),
+        DimBound {
+            min: Some(7),
+            max: Some(7),
+            eq: Some(7),
+            multiple_of: None,
+        },
+    );
+    let spec_nan = OpSpec {
+        op_name: "tma_nan_oob_test".to_string(),
+        dims: dims_7,
+        params: vec![
+            ParamSpec::Buffer {
+                name: "x".to_string(),
+                dtype: SpecDType::F32,
+                shape: vec!["m".to_string(), "32".to_string()],
+                access: BufferAccess::In,
+                null_slot_protected: false,
+                elem_invariant: None,
+            },
+            ParamSpec::Buffer {
+                name: "y".to_string(),
+                dtype: SpecDType::F32,
+                shape: vec!["m".to_string(), "32".to_string()],
+                access: BufferAccess::Out,
+                null_slot_protected: false,
+                elem_invariant: None,
+            },
+        ],
+        numerics: NumericsPolicy {
+            mode: NumericsMode::ExactAlgebraic,
+            min_acc_dtype: SpecDType::F32,
+            require_finite: true,
+        },
+        math: vec![TensorNode::Pointwise {
+            out: "y".to_string(),
+            func: PointwiseOp::Scale,
+            inputs: vec!["x".to_string()],
+            const_f64: Some(1.0),
+        }],
+    };
+    let mut tmaps = BTreeMap::new();
+    tmaps.insert(
+        "tmap_x".to_string(),
+        TensorMapBinding {
+            buffer: "x".to_string(),
+            box_dims: vec![32, 2],
+            elem_strides: Vec::new(),
+            swizzle: TensorMapSwizzle::B128,
+            interleave: TensorMapInterleave::None,
+            oob_fill: TensorMapOobFill::NanRequestZeroFma,
+        },
+    );
+    let launch_nan = LaunchBinding {
+        entry: "k_tma_nan_oob".to_string(),
+        target_sm: "sm_120a".to_string(),
+        cuda_minor_version: 0,
+        block: [32, 1, 1],
+        grid: ["4".to_string(), "1".to_string(), "1".to_string()],
+        static_smem_bytes: 0,
+        dynamic_smem_bytes: 512,
+        max_smem_limit: 98_304,
+        cluster_ctas: 1,
+        non_portable_cluster_optin: false,
+        pdl: false,
+        pdl_dependent: Vec::new(),
+        arg_map: vec!["tmap_x".to_string()],
+        tensor_maps: tmaps,
+    };
+    // `ctaid.x = 3` reads rows `6..8` while `dim_rows = 7` -> MUST fail `GlobalBoxInBounds`!
+    let rep_oob_box = verify_ptx(
+        &ptx_nan,
+        &spec_nan,
+        &launch_nan,
+        &VerifyConfig::safety_only(SolverMode::Dual),
+    );
+    assert_eq!(rep_oob_box.verdict, Verdict::Fail);
+    assert!(
+        rep_oob_box
+            .failures
+            .iter()
+            .any(|f| f.domain == Domain::Memory && f.code == "GlobalBoxInBounds"),
+        "expected GlobalBoxInBounds for row + box_dims[1] > dim_rows, got: {:#?}",
+        rep_oob_box.failures
+    );
+
+    // Increasing `dim_rows = 8` satisfies `6 + 1 < 8` -> MUST pass!
+    let mut spec_ok = spec_nan.clone();
+    spec_ok.dims.insert(
+        "m".to_string(),
+        DimBound {
+            min: Some(8),
+            max: Some(8),
+            eq: Some(8),
+            multiple_of: None,
+        },
+    );
+    let rep_ok_box = verify_ptx(
+        &ptx_nan,
+        &spec_ok,
+        &launch_nan,
+        &VerifyConfig::safety_only(SolverMode::Dual),
+    );
+    assert_eq!(
+        rep_ok_box.verdict,
+        Verdict::Pass,
+        "in-bounds NanRequestZeroFma TMA load should pass, got: {:#?}",
+        rep_ok_box.failures
+    );
+
+    // 2. Zero-TCB `verikernel-core` MUST fail closed with `IncompatibleGlobalView` when a writable
+    //    buffer mixes a 2D `GlobalStore` with a 3D `TmaLoad`.
+    let launch_core = LaunchContract {
+        target_sm: TargetArch::Sm120a,
+        cuda_minor_version: 0,
+        block_threads: 32,
+        static_smem_bytes: 0,
+        dynamic_smem_bytes: 1024,
+        max_smem_limit: 49_152,
+        cluster_ctas: 1,
+        non_portable_cluster_optin: false,
+        pdl_enabled: false,
+        buffers: vec![BufferContract {
+            buf_id: 0,
+            writable: true,
+            pdl_dependent: false,
+            null_slot_protected: false,
+            dim_rows: LinearExpr::constant(8),
+            dim_cols: LinearExpr::constant(16),
+        }],
+        shared_regions: vec![SharedRegionContract {
+            region_id: 0,
+            size_bytes: 1024,
+            align_bytes: 128,
+            is_dynamic: true,
+        }],
+        tensor_maps: vec![TensorMapContract {
+            map_id: 0,
+            buf_id: 0,
+            elem_bytes: 4,
+            dims: vec![
+                LinearExpr::constant(4),
+                LinearExpr::constant(4),
+                LinearExpr::constant(4),
+            ],
+            box_dims: vec![4, 2, 2],
+            elem_strides: vec![1, 1, 1],
+            tile_bytes: 64,
+            swizzle: SwizzleKind::Linear,
+            oob_zero_fill: true,
+        }],
+    };
+    let elect_g = LinearCmp {
+        lhs: LinearExpr::constant(0),
+        op: CmpOp::Eq,
+        rhs: LinearExpr::constant(0),
+    };
+    let prog_mix = CoreProgram {
+        body: vec![
+            CoreStmt::ElectOne {
+                site_id: 1,
+                guard: elect_g.duplicate(),
+                body: vec![CoreStmt::Inst {
+                    site_id: 2,
+                    inst: CoreInst::MbarrierInit {
+                        mb_id: 0,
+                        region_id: 0,
+                        byte_offset: LinearExpr::constant(512),
+                        span_bytes: 8,
+                    },
+                }],
+            },
+            CoreStmt::Inst {
+                site_id: 3,
+                inst: CoreInst::BarSync,
+            },
+            CoreStmt::Inst {
+                site_id: 4,
+                inst: CoreInst::GlobalStore {
+                    buf_id: 0,
+                    row: LinearExpr::constant(0),
+                    col: LinearExpr::constant(0),
+                    width_elems: 1,
+                    addr_width: AddrWidth::U64Offset,
+                    slot_expr: None,
+                },
+            },
+            CoreStmt::ElectOne {
+                site_id: 5,
+                guard: elect_g,
+                body: vec![
+                    CoreStmt::Inst {
+                        site_id: 6,
+                        inst: CoreInst::MbarrierArriveExpectTx {
+                            mb_id: 0,
+                            tx_bytes: 64,
+                        },
+                    },
+                    CoreStmt::Inst {
+                        site_id: 7,
+                        inst: CoreInst::TmaLoad {
+                            span: TmaGlobalSpan::TensorMap {
+                                map_id: 0,
+                                coords: vec![
+                                    LinearExpr::constant(0),
+                                    LinearExpr::constant(0),
+                                    LinearExpr::constant(0),
+                                ],
+                            },
+                            dst_region_id: 0,
+                            dst_byte_offset: LinearExpr::constant(0),
+                            mb_id: 0,
+                            is_cluster: false,
+                            dest_rank: None,
+                        },
+                    },
+                ],
+            },
+        ],
+    };
+    let err = emit_verified_obligations(&prog_mix, &launch_core)
+        .expect_err("mixed 2D GlobalStore and 3D TmaLoad on writable buffer must fail closed");
+    assert_eq!(err.domain, CheckDomain::Memory);
+    assert_eq!(err.kind, ViolationKind::IncompatibleGlobalView);
+    assert_eq!(err.site_id, 7);
+
+    // 3. `CoreInst::ClusterRankCheck` emits `ClusterRankInBounds` inside Zero-TCB `verikernel-core`.
+    let prog_rank = CoreProgram {
+        body: vec![CoreStmt::Inst {
+            site_id: 11,
+            inst: CoreInst::ClusterRankCheck {
+                target_rank: LinearExpr::constant(2),
+            },
+        }],
+    };
+    let obs = emit_verified_obligations(&prog_rank, &launch_core)
+        .expect("ClusterRankCheck emits certified obligation");
+    assert!(
+        obs.iter().any(|ob| matches!(
+            ob,
+            ArithObligation::ClusterRankInBounds {
+                site_id: 11,
+                cluster_ctas: 1,
+                ..
+            }
+        )),
+        "expected ClusterRankInBounds obligation, got: {obs:?}"
+    );
 }

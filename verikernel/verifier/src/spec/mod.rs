@@ -258,6 +258,187 @@ pub enum TensorNode {
     },
 }
 
+/// TMA shared-memory swizzle mode declared in a `CUtensorMap` descriptor binding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TensorMapSwizzle {
+    #[default]
+    None,
+    B32,
+    B64,
+    B128,
+}
+
+/// Validated constant tile geometry for a `TensorMapBinding` (single source of truth shared by
+/// lowering, the CPU simulator, and the `makos` adapter).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TmaTileGeometry {
+    pub rank: usize,
+    pub elem_bytes: u32,
+    pub box_dims: Vec<u32>,
+    pub elem_strides: Vec<u32>,
+    pub axis_counts: Vec<u32>,
+    pub inner_bytes: u32,
+    pub tile_bytes: u32,
+    pub swizzle_align_bytes: u32,
+}
+
+impl TensorMapSwizzle {
+    pub fn to_core_swizzle(self) -> verikernel_core::ir::SwizzleKind {
+        match self {
+            Self::None => verikernel_core::ir::SwizzleKind::Linear,
+            Self::B32 => verikernel_core::ir::SwizzleKind::Xor32B,
+            Self::B64 => verikernel_core::ir::SwizzleKind::Xor64B,
+            Self::B128 => verikernel_core::ir::SwizzleKind::Xor128B,
+        }
+    }
+
+    /// Required shared-memory base alignment in bytes (`16` for `None`, `32`/`64`/`128` for XOR swizzles).
+    pub const fn align_bytes(self) -> u32 {
+        match self {
+            Self::None => 16,
+            Self::B32 => 32,
+            Self::B64 => 64,
+            Self::B128 => 128,
+        }
+    }
+}
+
+/// TMA interleave mode declared in a `CUtensorMap` descriptor binding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TensorMapInterleave {
+    #[default]
+    None,
+    B16,
+    B32,
+}
+
+/// TMA out-of-bounds fill policy declared in a `CUtensorMap` descriptor binding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TensorMapOobFill {
+    #[default]
+    Zero,
+    NanRequestZeroFma,
+}
+
+/// Host-encoded 128-byte `CUtensorMap` descriptor contract attached to a `LaunchBinding`.
+///
+/// Dimensions follow CUDA `cuTensorMapEncodeTiled` convention (innermost contiguous axis `0`
+/// first, rank `1..=5`), expressed in the bound `OpSpec` buffer's `SpecDType` storage elements.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TensorMapBinding {
+    /// Name of the `OpSpec` `ParamSpec::Buffer` backed by this tensor map.
+    pub buffer: String,
+    /// Tile box dimensions (innermost axis `0` first, rank `1..=5`, each in `1..=256`).
+    pub box_dims: Vec<u32>,
+    /// Element traversal strides (innermost first; empty defaults to all `1`s).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elem_strides: Vec<u32>,
+    #[serde(default)]
+    pub swizzle: TensorMapSwizzle,
+    #[serde(default)]
+    pub interleave: TensorMapInterleave,
+    #[serde(default)]
+    pub oob_fill: TensorMapOobFill,
+}
+
+impl TensorMapBinding {
+    /// Returns effective per-axis element strides (defaulting to all `1`s when omitted).
+    pub fn effective_elem_strides(&self) -> Vec<u32> {
+        if self.elem_strides.is_empty() {
+            vec![1; self.box_dims.len()]
+        } else {
+            self.elem_strides.clone()
+        }
+    }
+
+    /// Validates constant `cuTensorMapEncodeTiled` box/stride/swizzle geometry for a bound buffer
+    /// of rank `rank` and element width `elem_bytes`, returning the derived `TmaTileGeometry`.
+    pub fn validate_tile_geometry(
+        &self,
+        map_name: &str,
+        rank: usize,
+        elem_bytes: u32,
+    ) -> Result<TmaTileGeometry, String> {
+        if rank == 0 || rank > 5 {
+            return Err(format!(
+                "tensor map `{map_name}` rank ({rank}) must be in 1..=5"
+            ));
+        }
+        if elem_bytes == 0 {
+            return Err(format!("tensor map `{map_name}` has zero element width"));
+        }
+        if self.box_dims.len() != rank {
+            return Err(format!(
+                "tensor map `{map_name}` box_dims rank ({}) disagrees with buffer shape rank ({rank})",
+                self.box_dims.len()
+            ));
+        }
+        let elem_strides = self.effective_elem_strides();
+        if elem_strides.len() != rank {
+            return Err(format!(
+                "tensor map `{map_name}` elem_strides rank ({}) disagrees with rank ({rank})",
+                elem_strides.len()
+            ));
+        }
+        let mut axis_counts = Vec::with_capacity(rank);
+        let mut tile_elems: u64 = 1;
+        for (axis, (&bd, &es)) in self.box_dims.iter().zip(elem_strides.iter()).enumerate() {
+            if bd == 0 || bd > 256 {
+                return Err(format!(
+                    "tensor map `{map_name}` box_dims[{axis}]={bd} must be in 1..=256"
+                ));
+            }
+            if es == 0 || es > 8 {
+                return Err(format!(
+                    "tensor map `{map_name}` elem_strides[{axis}]={es} must be in 1..=8"
+                ));
+            }
+            let cnt_u64 = u64::from(bd).div_ceil(u64::from(es));
+            let cnt = u32::try_from(cnt_u64).map_err(|_| {
+                format!("tensor map `{map_name}` axis[{axis}] element count overflow")
+            })?;
+            axis_counts.push(cnt);
+            tile_elems = tile_elems
+                .checked_mul(cnt_u64)
+                .ok_or_else(|| format!("tensor map `{map_name}` tile element count overflow"))?;
+        }
+        let inner_bytes_u64 = u64::from(self.box_dims[0])
+            .checked_mul(u64::from(elem_bytes))
+            .ok_or_else(|| format!("tensor map `{map_name}` inner byte width overflow"))?;
+        let inner_bytes = u32::try_from(inner_bytes_u64)
+            .map_err(|_| format!("tensor map `{map_name}` inner byte width exceeds u32"))?;
+        if inner_bytes == 0 || inner_bytes % 16 != 0 {
+            return Err(format!(
+                "tensor map `{map_name}` innermost box byte width ({inner_bytes}) must be a positive multiple of 16"
+            ));
+        }
+        let swizzle_align_bytes = self.swizzle.align_bytes();
+        if self.swizzle != TensorMapSwizzle::None && inner_bytes > swizzle_align_bytes {
+            return Err(format!(
+                "tensor map `{map_name}` innermost box byte width ({inner_bytes}) exceeds swizzle period ({swizzle_align_bytes})"
+            ));
+        }
+        let tile_bytes_u64 = tile_elems
+            .checked_mul(u64::from(elem_bytes))
+            .ok_or_else(|| format!("tensor map `{map_name}` tile byte volume overflow"))?;
+        let tile_bytes = u32::try_from(tile_bytes_u64)
+            .map_err(|_| format!("tensor map `{map_name}` tile byte volume exceeds u32"))?;
+        Ok(TmaTileGeometry {
+            rank,
+            elem_bytes,
+            box_dims: self.box_dims.clone(),
+            elem_strides,
+            axis_counts,
+            inner_bytes,
+            tile_bytes,
+            swizzle_align_bytes,
+        })
+    }
+}
+
 /// Optimizer-owned launch and binding geometry (strictly separated from immutable `OpSpec`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchBinding {
@@ -281,9 +462,14 @@ pub struct LaunchBinding {
     pub pdl: bool,
     #[serde(default)]
     pub pdl_dependent: Vec<String>,
-    /// Positional mapping from PTX `.param` indices to `OpSpec.params` names (or `"zero"` for PDL fence).
+    /// Positional mapping from PTX `.param` indices to `OpSpec.params` names, `"zero"`, or
+    /// `tensor_maps` keys.
     #[serde(default)]
     pub arg_map: Vec<String>,
+    /// Host-encoded 128-byte `CUtensorMap` descriptors bound to `.param .align 64 .b8 [128]`
+    /// kernel arguments.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tensor_maps: BTreeMap<String, TensorMapBinding>,
 }
 
 fn default_smem_limit() -> u32 {

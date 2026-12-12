@@ -8,12 +8,12 @@
 use super::{Domain, FailureDiagnostic};
 use crate::ptx::VarTable;
 use crate::ptx::ast::{Operand, PtxInst, ptx_load_store_bytes};
-use crate::ptx::cfg::{build_and_validate_cfg, match_mbarrier_spin_loop};
+use crate::ptx::cfg::CanonicalLoopShape;
 use crate::ptx::lower::{LoopHeaderMeta, LoweredKernel};
-use crate::ptx::sym::expr_as_const;
+use crate::ptx::sym::expr_subst_var;
 use crate::spec::{NumericsMode, OpSpec, SpecDType};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use verikernel_core::ir::{CmpOp, LinearExpr};
+use verikernel_core::ir::{AtomicOp, CmpOp, LinearExpr};
 
 const MIN_POS_NORMAL_F64: f64 = f32::MIN_POSITIVE as f64;
 const MIN_POS_NORMAL_F16: f64 = 6.103_515_625e-5;
@@ -224,9 +224,7 @@ impl BlockState {
 /// Runs CFG fixed-point numerical safety verification on the lowered kernel.
 pub fn check_numerics(lowered: &LoweredKernel, spec: &OpSpec) -> Vec<FailureDiagnostic> {
     let mut diags = Vec::new();
-    let Ok(cfg) = build_and_validate_cfg(&lowered.entry) else {
-        return diags;
-    };
+    let cfg = &lowered.cfg;
     if cfg.blocks.is_empty() {
         return diags;
     }
@@ -235,16 +233,44 @@ pub fn check_numerics(lowered: &LoweredKernel, spec: &OpSpec) -> Vec<FailureDiag
     let mut loop_body_blocks: BTreeSet<usize> = BTreeSet::new();
     let mut non_empty_loop_exits: BTreeSet<(usize, usize)> = BTreeSet::new();
     for (&header, nodes) in &cfg.loops {
-        if match_mbarrier_spin_loop(&cfg, header, nodes).is_some() {
-            continue;
-        }
-        loop_body_blocks.extend(nodes.iter().copied());
-        if let Some(meta) = lowered.sites.loop_headers.get(&header)
-            && loop_executes_at_least_once(meta, &lowered.var_table, &lowered.sites.clamp_raw_lower)
-        {
-            // When the loop is provably entered >= 1 time, the 0-trip edge `header -> exit_bb`
-            // is infeasible; post-loop state comes from the post-body header state.
-            non_empty_loop_exits.insert((header, meta.exit_bb));
+        match cfg.loop_shapes.get(&header) {
+            Some(CanonicalLoopShape::MbarrierSpin { .. }) => continue,
+            Some(CanonicalLoopShape::PreTested { exit_bb }) => {
+                loop_body_blocks.extend(nodes.iter().copied());
+                if let Some(meta) = lowered.sites.loop_headers.get(&header)
+                    && loop_executes_at_least_once(
+                        meta,
+                        &lowered.var_table,
+                        &lowered.sites.clamp_raw_lower,
+                    )
+                {
+                    // When the loop is provably entered >= 1 time, the 0-trip edge
+                    // `header -> exit_bb` is infeasible; post-loop state comes from post-body.
+                    non_empty_loop_exits.insert((header, *exit_bb));
+                }
+            }
+            Some(CanonicalLoopShape::BottomTested {
+                exit_bb,
+                header_has_exit,
+                ..
+            }) => {
+                loop_body_blocks.extend(nodes.iter().copied());
+                // Pure bottom-tested `do-while` loops (`!header_has_exit`, including 1-block loops)
+                // always execute the body before the latch exits, so no 0-trip bypass edge exists.
+                if *header_has_exit
+                    && let Some(meta) = lowered.sites.loop_headers.get(&header)
+                    && loop_executes_at_least_once(
+                        meta,
+                        &lowered.var_table,
+                        &lowered.sites.clamp_raw_lower,
+                    )
+                {
+                    non_empty_loop_exits.insert((header, *exit_bb));
+                }
+            }
+            None => {
+                loop_body_blocks.extend(nodes.iter().copied());
+            }
         }
     }
 
@@ -270,7 +296,7 @@ pub fn check_numerics(lowered: &LoweredKernel, spec: &OpSpec) -> Vec<FailureDiag
             continue;
         };
 
-        for inst in &cfg.blocks[bb_idx].insts {
+        for inst in cfg.blocks[bb_idx].insts(&lowered.entry) {
             transfer_inst(inst, &mut st, lowered, spec);
         }
 
@@ -279,7 +305,7 @@ pub fn check_numerics(lowered: &LoweredKernel, spec: &OpSpec) -> Vec<FailureDiag
             if non_empty_loop_exits.contains(&(bb_idx, succ)) {
                 // Only propagate post-body state (evaluated through header insts) into `exit_bb`!
                 if let Some(mut exit_st) = non_empty_post_body.get(&bb_idx).cloned() {
-                    for inst in &cfg.blocks[bb_idx].insts {
+                    for inst in cfg.blocks[bb_idx].insts(&lowered.entry) {
                         transfer_inst(inst, &mut exit_st, lowered, spec);
                     }
                     let changed = match &in_states[succ] {
@@ -360,15 +386,16 @@ pub fn check_numerics(lowered: &LoweredKernel, spec: &OpSpec) -> Vec<FailureDiag
         };
         let in_loop = loop_body_blocks.contains(&bb_idx);
 
-        for inst in &bb.insts {
+        for inst in bb.insts(&lowered.entry) {
             let op = inst.opcode.as_str();
+            let src_line = lowered.origins.source_line(inst.site_id);
 
             // 1. ExactBitwise mode forbids `.approx` instructions.
             if exact_bitwise && inst.modifiers.iter().any(|m| m == "approx") {
                 diags.push(FailureDiagnostic {
                     domain: Domain::Numerics,
                     code: "ApproxInstructionInExactBitwise".to_string(),
-                    line: inst.line,
+                    line: src_line,
                     message: format!(
                         "approximate instruction `{}` is forbidden under NumericsMode::ExactBitwise",
                         inst.full_mnemonic()
@@ -377,7 +404,7 @@ pub fn check_numerics(lowered: &LoweredKernel, spec: &OpSpec) -> Vec<FailureDiag
                 });
             }
 
-            // 2. 16-bit float accumulator overflow check in loops or cross-lane reductions.
+            // 2. 16-bit float accumulator overflow check in loops, cross-lane reductions, and atomics.
             if require_f32_acc
                 && matches!(op, "add" | "fma" | "mad")
                 && inst
@@ -394,9 +421,36 @@ pub fn check_numerics(lowered: &LoweredKernel, spec: &OpSpec) -> Vec<FailureDiag
                     diags.push(FailureDiagnostic {
                         domain: Domain::Numerics,
                         code: "LowPrecisionAccumulatorOverflow".to_string(),
-                        line: inst.line,
+                        line: src_line,
                         message: format!(
                             "instruction `{}` accumulates in 16-bit float inside a loop/reduction under min_acc_dtype=f32",
+                            inst.full_mnemonic()
+                        ),
+                        witness: BTreeMap::new(),
+                    });
+                }
+            }
+            if require_f32_acc && matches!(op, "atom" | "red") {
+                let is_low_prec_float_add = lowered
+                    .sites
+                    .atomic_sites
+                    .get(&inst.site_id)
+                    .is_some_and(|am| {
+                        am.op == AtomicOp::Add
+                            && matches!(am.dtype.as_str(), "f16" | "f16x2" | "bf16" | "bf16x2")
+                    })
+                    || (inst.has_modifier("add")
+                        && inst
+                            .modifiers
+                            .iter()
+                            .any(|m| matches!(m.as_str(), "f16" | "f16x2" | "bf16" | "bf16x2")));
+                if is_low_prec_float_add {
+                    diags.push(FailureDiagnostic {
+                        domain: Domain::Numerics,
+                        code: "LowPrecisionAccumulatorOverflow".to_string(),
+                        line: src_line,
+                        message: format!(
+                            "atomic accumulation `{}` uses 16-bit floating-point precision under min_acc_dtype=f32",
                             inst.full_mnemonic()
                         ),
                         witness: BTreeMap::new(),
@@ -413,7 +467,7 @@ pub fn check_numerics(lowered: &LoweredKernel, spec: &OpSpec) -> Vec<FailureDiag
                     diags.push(FailureDiagnostic {
                         domain: Domain::Numerics,
                         code: "UnguardedRsqrtDenominator".to_string(),
-                        line: inst.line,
+                        line: src_line,
                         message: format!(
                             "`{}` operand `{src}` is not provably strictly positive normal (> 0); add positive epsilon before rsqrt",
                             inst.full_mnemonic()
@@ -430,7 +484,7 @@ pub fn check_numerics(lowered: &LoweredKernel, spec: &OpSpec) -> Vec<FailureDiag
                     diags.push(FailureDiagnostic {
                         domain: Domain::Numerics,
                         code: "UnguardedSqrtOperand".to_string(),
-                        line: inst.line,
+                        line: src_line,
                         message: format!(
                             "`{}` operand `{src}` is not provably non-negative (>= 0)",
                             inst.full_mnemonic()
@@ -447,7 +501,7 @@ pub fn check_numerics(lowered: &LoweredKernel, spec: &OpSpec) -> Vec<FailureDiag
                     diags.push(FailureDiagnostic {
                         domain: Domain::Numerics,
                         code: "UnguardedFloatDivision".to_string(),
-                        line: inst.line,
+                        line: src_line,
                         message: format!(
                             "`{}` denominator `{src}` is not provably non-zero",
                             inst.full_mnemonic()
@@ -468,7 +522,7 @@ pub fn check_numerics(lowered: &LoweredKernel, spec: &OpSpec) -> Vec<FailureDiag
                     diags.push(FailureDiagnostic {
                         domain: Domain::Numerics,
                         code: "UnguardedFloatDivision".to_string(),
-                        line: inst.line,
+                        line: src_line,
                         message: format!(
                             "`{}` denominator `{denom}` is not provably non-zero",
                             inst.full_mnemonic()
@@ -532,50 +586,16 @@ fn loop_executes_at_least_once(
             }
         }
         // Substitute `iv_id -> init_e` into `cond` and check if provably true!
-        let lhs_init = subst_var(&cond.lhs, *iv_id, init_e);
-        let rhs_init = subst_var(&cond.rhs, *iv_id, init_e);
+        let lhs_init = expr_subst_var(&cond.lhs, *iv_id, init_e);
+        let rhs_init = expr_subst_var(&cond.rhs, *iv_id, init_e);
         let diff = crate::ptx::sym::expr_sub(&rhs_init, &lhs_init);
         match cond.op {
-            CmpOp::Lt if min_expr_val(&diff, vars).is_some_and(|m| m >= 1) => return true,
-            CmpOp::Le if min_expr_val(&diff, vars).is_some_and(|m| m >= 0) => return true,
+            CmpOp::Lt if vars.expr_min_val(&diff).is_some_and(|m| m >= 1) => return true,
+            CmpOp::Le if vars.expr_min_val(&diff).is_some_and(|m| m >= 0) => return true,
             _ => {}
         }
     }
     false
-}
-
-fn subst_var(e: &LinearExpr, var_id: u32, repl: &LinearExpr) -> LinearExpr {
-    let mut acc = crate::ptx::sym::expr_const(e.constant);
-    for t in &e.terms {
-        if t.var_id == var_id {
-            let scaled = crate::ptx::sym::expr_scale(repl, t.coeff);
-            acc = crate::ptx::sym::expr_add(&acc, &scaled);
-        } else {
-            let single = LinearExpr {
-                terms: vec![*t],
-                constant: 0,
-            };
-            acc = crate::ptx::sym::expr_add(&acc, &single);
-        }
-    }
-    acc
-}
-
-fn min_expr_val(e: &LinearExpr, vars: &VarTable) -> Option<i64> {
-    if let Some(c) = expr_as_const(e) {
-        return Some(c);
-    }
-    let mut sum: i64 = e.constant;
-    for t in &e.terms {
-        let info = vars.get(t.var_id)?;
-        let bound = if t.coeff >= 0 {
-            info.min_val?
-        } else {
-            info.max_val?
-        };
-        sum = sum.checked_add(t.coeff.checked_mul(bound)?)?;
-    }
-    Some(sum)
 }
 
 fn eval_operand_bound(op: &Operand, st: &BlockState) -> FloatBound {
@@ -623,7 +643,7 @@ fn global_float_buffer_dtype(
     lowered: &LoweredKernel,
     spec: &OpSpec,
 ) -> Option<SpecDType> {
-    let site = lowered.sites.global_sites.get(&inst.line)?;
+    let site = lowered.sites.global_sites.get(&inst.site_id)?;
     let dtype = spec.params.iter().find_map(|p| match p {
         crate::spec::ParamSpec::Buffer { name, dtype, .. }
             if name == &site.buf_name
@@ -670,7 +690,14 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, lowered: &LoweredKernel, s
     }
 
     let op = inst.opcode.as_str();
-    let is_cross_lane_src = op == "shfl" || (op == "ld" && inst.has_modifier("shared"));
+    let is_cross_lane_src = op == "shfl"
+        || (op == "ld" && lowered.sites.shared_sites.contains_key(&inst.site_id))
+        || (op == "atom"
+            && lowered
+                .sites
+                .atomic_sites
+                .get(&inst.site_id)
+                .is_some_and(|a| !a.is_global));
     if is_cross_lane_src {
         for &r in &dst_regs {
             st.from_cross_lane.insert(r.to_string());
@@ -680,7 +707,7 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, lowered: &LoweredKernel, s
     let mut new_tag: Option<SoftmaxTag> = None;
     let min_norm = min_pos_normal_for(inst);
     let computed = match op {
-        "ld" if inst.has_modifier("global") => {
+        "ld" if lowered.sites.global_sites.contains_key(&inst.site_id) => {
             if spec.numerics.require_finite
                 && let Some(dt) =
                     global_float_buffer_dtype(inst, dst_regs.len() as u32, lowered, spec)
@@ -716,7 +743,9 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, lowered: &LoweredKernel, s
                     matches!(
                         *m,
                         "f16"
+                            | "f16x2"
                             | "bf16"
+                            | "bf16x2"
                             | "f32"
                             | "f64"
                             | "u8"
@@ -728,40 +757,119 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, lowered: &LoweredKernel, s
                             | "s32"
                             | "s64"
                             | "e4m3"
+                            | "e4m3x2"
                             | "e2m1"
+                            | "e2m1x2"
                     )
                 })
                 .collect();
             if let (Some(&dst_ty), Some(&src_ty), Some(src)) =
                 (dtypes.first(), dtypes.get(1), inst.operands.get(1))
             {
-                let b = eval_operand_bound(src, st);
-                if let Some(dt) = b.loaded_dtype {
-                    let src_matches = matches!(
-                        (dt, src_ty),
-                        (SpecDType::Bf16, "bf16")
-                            | (SpecDType::F16, "f16")
-                            | (SpecDType::F32, "f32")
-                    );
-                    let widens = matches!(dst_ty, "f32" | "f64") || dst_ty == src_ty;
-                    if src_matches && widens {
-                        FloatBound::finite_any()
+                // 3-operand packed narrowing conversions (`cvt.rn.{bf16x2,f16x2,e2m1x2,e4m3x2}.f32 d, hi, lo`).
+                if matches!(dst_ty, "bf16x2" | "f16x2" | "e2m1x2" | "e4m3x2")
+                    && let Some(src2) = inst.operands.get(2)
+                {
+                    let ba = eval_operand_bound(src, st);
+                    let bb = eval_operand_bound(src2, st);
+                    let satfinite = inst.has_modifier("satfinite");
+                    if dst_ty == "e2m1x2" {
+                        // `e2m1` has no Inf/NaN encoding; `.satfinite` always yields finite values.
+                        FloatBound {
+                            non_neg: ba.non_neg && bb.non_neg,
+                            not_nan: true,
+                            is_finite: true,
+                            pos_lb: None,
+                            non_zero_finite: false,
+                            is_neg_sentinel: false,
+                            loaded_dtype: None,
+                        }
+                    } else if dst_ty == "e4m3x2" && satfinite {
+                        let nn = ba.not_nan && bb.not_nan;
+                        FloatBound {
+                            non_neg: ba.non_neg && bb.non_neg,
+                            not_nan: nn,
+                            is_finite: nn,
+                            pos_lb: None,
+                            non_zero_finite: false,
+                            is_neg_sentinel: false,
+                            loaded_dtype: None,
+                        }
                     } else {
-                        FloatBound::unknown()
+                        FloatBound {
+                            non_neg: ba.non_neg && bb.non_neg,
+                            not_nan: ba.not_nan && bb.not_nan,
+                            is_finite: satfinite && ba.not_nan && bb.not_nan,
+                            pos_lb: None,
+                            non_zero_finite: false,
+                            is_neg_sentinel: false,
+                            loaded_dtype: None,
+                        }
                     }
-                } else {
-                    let widens = (dst_ty == "f64"
-                        && matches!(src_ty, "f16" | "bf16" | "f32" | "f64"))
-                        || (dst_ty == "f32" && matches!(src_ty, "f16" | "bf16" | "f32"));
+                } else if dst_ty == "f32" && src_ty == "f32" && inst.has_modifier("sat") {
+                    // `cvt.sat.f32.f32`: clamps to `[0.0, 1.0]` with `NaN -> 0.0` per PTX ISA.
+                    let b = eval_operand_bound(src, st);
                     FloatBound {
-                        non_neg: b.non_neg,
-                        not_nan: b.not_nan,
-                        is_finite: b.is_finite && widens,
-                        pos_lb: if widens { b.pos_lb } else { None },
-                        non_zero_finite: if widens { b.non_zero_finite } else { false },
-                        is_neg_sentinel: b.is_neg_sentinel && widens,
+                        non_neg: true,
+                        not_nan: true,
+                        is_finite: true,
+                        pos_lb: b.pos_lb.map(|lb| lb.min(1.0)).filter(|&v| v >= min_norm),
+                        non_zero_finite: b.pos_lb.is_some(),
+                        is_neg_sentinel: false,
                         loaded_dtype: None,
                     }
+                } else {
+                    let b = eval_operand_bound(src, st);
+                    if let Some(dt) = b.loaded_dtype {
+                        let src_matches = matches!(
+                            (dt, src_ty),
+                            (SpecDType::Bf16, "bf16")
+                                | (SpecDType::F16, "f16")
+                                | (SpecDType::F32, "f32")
+                        );
+                        let widens = matches!(dst_ty, "f32" | "f64") || dst_ty == src_ty;
+                        if src_matches && widens {
+                            FloatBound::finite_any()
+                        } else {
+                            FloatBound::unknown()
+                        }
+                    } else {
+                        let widens = (dst_ty == "f64"
+                            && matches!(src_ty, "f16" | "bf16" | "f32" | "f64"))
+                            || (dst_ty == "f32" && matches!(src_ty, "f16" | "bf16" | "f32"));
+                        FloatBound {
+                            non_neg: b.non_neg,
+                            not_nan: b.not_nan,
+                            is_finite: b.is_finite && widens,
+                            pos_lb: if widens { b.pos_lb } else { None },
+                            non_zero_finite: if widens { b.non_zero_finite } else { false },
+                            is_neg_sentinel: b.is_neg_sentinel && widens,
+                            loaded_dtype: None,
+                        }
+                    }
+                }
+            } else {
+                FloatBound::unknown()
+            }
+        }
+        "copysign" if is_float_inst(inst) => {
+            // PTX order: sign from `op[1]` (`a`), magnitude from `op[2]` (`b`).
+            if let (Some(a), Some(b)) = (inst.operands.get(1), inst.operands.get(2)) {
+                let ba = eval_operand_bound(a, st);
+                let bb = eval_operand_bound(b, st);
+                let guaranteed_pos_sign = ba.pos_lb.is_some();
+                FloatBound {
+                    non_neg: guaranteed_pos_sign && bb.not_nan,
+                    not_nan: bb.not_nan,
+                    is_finite: bb.is_finite,
+                    pos_lb: if guaranteed_pos_sign {
+                        bb.pos_lb.filter(|&v| v >= min_norm)
+                    } else {
+                        None
+                    },
+                    non_zero_finite: bb.non_zero_finite,
+                    is_neg_sentinel: false,
+                    loaded_dtype: None,
                 }
             } else {
                 FloatBound::unknown()
@@ -842,7 +950,25 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, lowered: &LoweredKernel, s
                     new_tag = Some(SoftmaxTag::ProbDiff { m_new: b.clone() });
                 }
             }
-            FloatBound::unknown()
+            if let (Some(a), Some(b)) = (inst.operands.get(1), inst.operands.get(2)) {
+                let ba = eval_operand_bound(a, st);
+                let bb = eval_operand_bound(b, st);
+                if ba.is_finite && bb.is_finite {
+                    FloatBound {
+                        non_neg: false,
+                        not_nan: true,
+                        is_finite: false,
+                        pos_lb: None,
+                        non_zero_finite: false,
+                        is_neg_sentinel: false,
+                        loaded_dtype: None,
+                    }
+                } else {
+                    FloatBound::unknown()
+                }
+            } else {
+                FloatBound::unknown()
+            }
         }
         "ex2" => {
             let src_op = inst.operands.get(1);

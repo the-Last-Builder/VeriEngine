@@ -1,0 +1,564 @@
+//! Instruction dispatch, barrier, `mbarrier`, warp shuffle/vote, and synchronization lowering.
+
+use super::dataflow::is_allowed_pure_alu;
+use super::{LowerCtx, LowerError};
+use crate::ptx::ast::{Operand, PtxInst};
+use crate::ptx::sym::{PredVal, SymEnv, SymVal, expr_as_const, expr_const, expr_var};
+use crate::spec::BufferAccess;
+use verikernel_core::ir::{
+    AddrWidth, CmpOp, CoreInst, CoreStmt, LinearCmp, LinearExpr, ParityMode, VarScope,
+};
+
+impl<'a> LowerCtx<'a> {
+    pub(super) fn alloc_mbarrier_id(
+        &mut self,
+        region_id: u32,
+        byte_offset: &LinearExpr,
+        line: u32,
+    ) -> Result<u32, LowerError> {
+        let Some(const_off) = expr_as_const(byte_offset) else {
+            return Err(LowerError::sync(
+                line,
+                "canonical mbarrier address must have a static constant shared-memory offset",
+            ));
+        };
+        if const_off < 0 || const_off % 8 != 0 {
+            return Err(LowerError::sync(
+                line,
+                format!("mbarrier offset `{const_off}` must be non-negative and 8-byte aligned"),
+            ));
+        }
+        if let Some(&id) = self.mbarriers_by_key.get(&(region_id, const_off)) {
+            return Ok(id);
+        }
+        let id = self.next_mb_id;
+        self.next_mb_id += 1;
+        self.mbarriers_by_key.insert((region_id, const_off), id);
+        Ok(id)
+    }
+
+    /// Lowers a single PTX instruction (unguarded) strictly against the canonical allowlist.
+    pub(super) fn lower_inst(
+        &mut self,
+        inst: &PtxInst,
+        env: &mut SymEnv,
+        out: &mut Vec<CoreStmt>,
+        in_mbarrier_spin: bool,
+    ) -> Result<(), LowerError> {
+        let site_id = inst.site_id;
+        let line = inst.line;
+        let op = inst.opcode.as_str();
+
+        // 1. Explicit forbidden-ISA markers forwarded directly to verikernel-core.
+        if op.starts_with("tcgen05") {
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::ForbiddenTcgen05,
+            });
+            return Ok(());
+        }
+        if op == "alloca" {
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::ForbiddenDynamicAlloca,
+            });
+            return Ok(());
+        }
+
+        // 2. Return / exit.
+        if op == "ret" || op == "exit" {
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::Return,
+            });
+            return Ok(());
+        }
+
+        // 3. PDL griddepcontrol.
+        if op == "griddepcontrol" {
+            if inst.has_modifier("wait") {
+                out.push(CoreStmt::Inst {
+                    site_id,
+                    inst: CoreInst::GridDepWait,
+                });
+                return Ok(());
+            }
+            if inst.has_modifier("launch_dependents") {
+                return Ok(());
+            }
+            return Err(LowerError::contract(
+                line,
+                format!(
+                    "unsupported griddepcontrol modifier `{}`",
+                    inst.full_mnemonic()
+                ),
+            ));
+        }
+
+        // 4. CTA, warp, and cluster barriers (reject bar.arrive and partial thread counts).
+        if op == "bar" || op == "barrier" {
+            if inst.has_modifier("cluster") {
+                if inst.has_modifier("arrive") {
+                    out.push(CoreStmt::Inst {
+                        site_id,
+                        inst: CoreInst::ClusterBarrierArrive,
+                    });
+                    return Ok(());
+                }
+                if inst.has_modifier("wait") {
+                    out.push(CoreStmt::Inst {
+                        site_id,
+                        inst: CoreInst::ClusterBarrierWait,
+                    });
+                    return Ok(());
+                }
+                return Err(LowerError::sync(
+                    line,
+                    format!("unsupported cluster barrier `{}`", inst.full_mnemonic()),
+                ));
+            }
+            if inst.has_modifier("warp") && inst.has_modifier("sync") {
+                let membermask = self.extract_last_u32_imm(inst, env).ok_or_else(|| {
+                    LowerError::sync(line, "bar.warp.sync requires a constant 32-bit membermask")
+                })?;
+                out.push(CoreStmt::Inst {
+                    site_id,
+                    inst: CoreInst::ShflSync {
+                        membermask,
+                        active_lanes_mask: env.active_lanes_mask,
+                        subwarp_width: 32,
+                    },
+                });
+                return Ok(());
+            }
+            if inst.has_modifier("sync") && !inst.has_modifier("warp") && inst.operands.len() == 1 {
+                out.push(CoreStmt::Inst {
+                    site_id,
+                    inst: CoreInst::BarSync,
+                });
+                return Ok(());
+            }
+            return Err(LowerError::sync(
+                line,
+                format!(
+                    "non-CTA or partial-count barrier `{}` is forbidden in canonical PTX",
+                    inst.full_mnemonic()
+                ),
+            ));
+        }
+
+        // 5. Fence (`fence.mbarrier_init`, `fence.proxy.async[.shared::cta|cluster]`, or memory fence).
+        if op == "fence" {
+            if inst.has_modifier("mbarrier_init") {
+                out.push(CoreStmt::Inst {
+                    site_id,
+                    inst: CoreInst::MbarrierInitFence,
+                });
+            } else if inst.has_modifier("proxy")
+                && inst.has_modifier("async")
+                && !inst.has_modifier("global")
+            {
+                out.push(CoreStmt::Inst {
+                    site_id,
+                    inst: CoreInst::FenceProxyAsyncShared,
+                });
+            }
+            return Ok(());
+        }
+
+        // 6. `elect.sync dst_reg|dst_pred, membermask;`
+        if op == "elect" {
+            if !inst.has_modifier("sync") {
+                return Err(LowerError::sync(
+                    line,
+                    format!("unsupported elect variant `{}`", inst.full_mnemonic()),
+                ));
+            }
+            let mask = self.extract_last_u32_imm(inst, env).ok_or_else(|| {
+                LowerError::sync(line, "elect.sync requires a constant 32-bit membermask")
+            })?;
+            if mask == 0 || (env.active_lanes_mask & mask) != mask {
+                return Err(LowerError::sync(
+                    line,
+                    format!(
+                        "elect.sync membermask 0x{mask:08x} is not a non-empty subset of active lanes 0x{:08x}",
+                        env.active_lanes_mask
+                    ),
+                ));
+            }
+            let elected_lane = i64::from(mask.trailing_zeros());
+            let elected_pred = PredVal::Cmp(LinearCmp {
+                lhs: expr_var(self.laneid_var, VarScope::ThreadLocal),
+                op: CmpOp::Eq,
+                rhs: expr_const(elected_lane),
+            });
+            match inst.operands.first() {
+                Some(Operand::DualReg(r_mask, p_elect)) => {
+                    if r_mask != "_" {
+                        env.regs.insert(
+                            r_mask.clone(),
+                            SymVal::Linear {
+                                expr: expr_const(i64::from(mask)),
+                                width: AddrWidth::U64Offset,
+                            },
+                        );
+                    }
+                    if p_elect != "_" {
+                        env.preds.insert(p_elect.clone(), elected_pred);
+                    }
+                }
+                Some(Operand::Reg(p_elect)) => {
+                    env.preds.insert(p_elect.clone(), elected_pred);
+                }
+                _ => {
+                    return Err(LowerError::sync(
+                        line,
+                        "elect.sync missing destination register/predicate operand",
+                    ));
+                }
+            }
+            return Ok(());
+        }
+
+        // 7. `vote.sync.{any,all,uni,ballot}`
+        if op == "vote" {
+            if !inst.has_modifier("sync") {
+                return Err(LowerError::sync(
+                    line,
+                    format!(
+                        "non-sync vote `{}` is forbidden on Blackwell ITS",
+                        inst.full_mnemonic()
+                    ),
+                ));
+            }
+            if !(inst.has_modifier("any")
+                || inst.has_modifier("all")
+                || inst.has_modifier("uni")
+                || inst.has_modifier("ballot"))
+            {
+                return Err(LowerError::sync(
+                    line,
+                    format!("unsupported vote mode `{}`", inst.full_mnemonic()),
+                ));
+            }
+            let membermask = self.extract_last_u32_imm(inst, env).ok_or_else(|| {
+                LowerError::sync(line, "vote.sync requires a constant 32-bit membermask")
+            })?;
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::ShflSync {
+                    membermask,
+                    active_lanes_mask: env.active_lanes_mask,
+                    subwarp_width: 32,
+                },
+            });
+            let dst_scope = if self
+                .eval_pred_op(inst.operands.get(1), env)
+                .is_cta_uniform()
+            {
+                VarScope::CtaUniform
+            } else {
+                VarScope::ThreadLocal
+            };
+            if let Some(dst) = inst.operands.first() {
+                env.invalidate_dst(dst, dst_scope);
+            }
+            return Ok(());
+        }
+
+        // 8. `mbarrier.*` family (bare `try_wait` outside spin-loop is strictly forbidden!).
+        if op == "mbarrier" {
+            return self.lower_mbarrier(inst, env, out, in_mbarrier_spin);
+        }
+
+        // 9. `cp.async.*` and `cp.async.bulk.*` (TMA) family.
+        if op == "cp" {
+            if !inst.has_modifier("async") {
+                return Err(LowerError::contract(
+                    line,
+                    format!(
+                        "unsupported cp variant `{}` in canonical PTX",
+                        inst.full_mnemonic()
+                    ),
+                ));
+            }
+            return self.lower_cp_async(inst, env, out);
+        }
+
+        // 10. `ld.*`, `st.*`, and commutative `atom.*` / `red.*` memory instructions.
+        if op == "ld" {
+            return self.lower_load(inst, env, out);
+        }
+        if op == "st" {
+            return self.lower_store(inst, env, out);
+        }
+        if op == "atom" || op == "red" {
+            return self.lower_atomic(inst, env, out);
+        }
+
+        // 11. `discard.global.L2 [ptr], size` (validate writable global target without fake write).
+        if op == "discard" {
+            if !inst.has_modifier("global") {
+                return Err(LowerError::contract(
+                    line,
+                    format!(
+                        "unsupported discard address space `{}`",
+                        inst.full_mnemonic()
+                    ),
+                ));
+            }
+            let Some(addr_op) = inst.operands.first() else {
+                return Err(LowerError::memory(line, "discard missing address operand"));
+            };
+            let SymVal::GlobalPtr { buf_id, .. } = self.eval_operand(addr_op, env) else {
+                return Err(LowerError::memory(
+                    line,
+                    format!(
+                        "discard address `{addr_op}` does not derive from a declared global buffer"
+                    ),
+                ));
+            };
+            let Some(meta) = self.buffers_by_id.get(&buf_id) else {
+                return Err(LowerError::memory(
+                    line,
+                    "discard targets unknown global buffer",
+                ));
+            };
+            if !matches!(meta.access, BufferAccess::Out | BufferAccess::InOut) {
+                return Err(LowerError::memory(
+                    line,
+                    format!("discard targets read-only buffer `{}`", meta.name),
+                ));
+            }
+            let size = inst
+                .operands
+                .get(1)
+                .and_then(|o| self.sym_as_linear(&self.eval_operand(o, env)))
+                .and_then(|(e, _)| expr_as_const(&e))
+                .and_then(|v| u32::try_from(v).ok());
+            if !size.is_some_and(|s| s > 0 && s % 128 == 0) {
+                return Err(LowerError::contract(
+                    line,
+                    "discard.global.L2 requires a positive 128-byte-multiple constant size",
+                ));
+            }
+            return Ok(());
+        }
+
+        // 12. `shfl.sync.*`
+        if op == "shfl" {
+            if !inst.has_modifier("sync") {
+                return Err(LowerError::sync(
+                    line,
+                    format!(
+                        "non-sync shuffle `{}` is forbidden on Blackwell ITS",
+                        inst.full_mnemonic()
+                    ),
+                ));
+            }
+            let membermask = self.extract_last_u32_imm(inst, env).ok_or_else(|| {
+                LowerError::sync(line, "shfl.sync requires a constant 32-bit membermask")
+            })?;
+            let subwarp_width = self.extract_shfl_subwarp_width(inst, env)?;
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::ShflSync {
+                    membermask,
+                    active_lanes_mask: env.active_lanes_mask,
+                    subwarp_width,
+                },
+            });
+            if let Some(dst) = inst.operands.first() {
+                env.invalidate_dst(dst, VarScope::ThreadLocal);
+            }
+            return Ok(());
+        }
+
+        // 13. `ldmatrix.sync.aligned.*`
+        if op == "ldmatrix" {
+            return self.lower_ldmatrix(inst, env, out);
+        }
+
+        // 14. `mma.sync.aligned.*`
+        if op == "mma" {
+            return self.lower_mma(inst, env, out);
+        }
+
+        // 15. `mapa.shared::cluster` (fail-closed target rank lowering & bounds check in core).
+        if op == "mapa" {
+            return self.lower_mapa(inst, env, out);
+        }
+
+        // 16. `createpolicy` (CUDA L2 cache-hint policy — unsafe pre-CUDA 13.4).
+        if op == "createpolicy" {
+            if inst.modifiers.iter().any(|m| m.contains("L2::evict_first")) {
+                if self.launch.cuda_minor_version < 4 {
+                    return Err(LowerError::contract(
+                        line,
+                        "createpolicy L2::evict_first is unsafe before CUDA 13.4",
+                    ));
+                }
+                if let Some(Operand::Reg(dst)) = inst.operands.first() {
+                    env.regs.insert(dst.clone(), SymVal::CachePolicyEvictFirst);
+                }
+                return Ok(());
+            }
+            return Err(LowerError::contract(
+                line,
+                format!("unsupported createpolicy `{}`", inst.full_mnemonic()),
+            ));
+        }
+
+        // 17. Strict pure-ALU allowlist (ANY other opcode fails closed!).
+        if is_allowed_pure_alu(op) {
+            self.update_dataflow(inst, env);
+            return Ok(());
+        }
+
+        Err(LowerError::contract(
+            line,
+            format!(
+                "instruction `{}` is outside the canonical sm_120/sm_120a PTX subset",
+                inst.full_mnemonic()
+            ),
+        ))
+    }
+
+    pub(super) fn lower_mbarrier(
+        &mut self,
+        inst: &PtxInst,
+        env: &mut SymEnv,
+        out: &mut Vec<CoreStmt>,
+        in_mbarrier_spin: bool,
+    ) -> Result<(), LowerError> {
+        let site_id = inst.site_id;
+        let line = inst.line;
+        if inst.has_modifier("init") {
+            let (region_id, byte_offset, _, _) =
+                self.resolve_shared_addr_op(inst.operands.first(), env, line)?;
+            let arrive_cnt = inst
+                .operands
+                .get(1)
+                .and_then(|o| self.sym_as_linear(&self.eval_operand(o, env)))
+                .and_then(|(e, _)| expr_as_const(&e));
+            if arrive_cnt != Some(1) {
+                return Err(LowerError::sync(
+                    line,
+                    "canonical mbarrier.init requires constant arrive count 1",
+                ));
+            }
+            let mb_id = self.alloc_mbarrier_id(region_id, &byte_offset, line)?;
+            // Never overwrite the base register's `SharedPtr`! Other offsets from the same base stay distinct.
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::MbarrierInit {
+                    mb_id,
+                    region_id,
+                    byte_offset,
+                    span_bytes: 8,
+                },
+            });
+            return Ok(());
+        }
+        if inst.has_modifier("arrive") && inst.has_modifier("expect_tx") {
+            let addr_op = inst
+                .operands
+                .iter()
+                .find(|o| matches!(o, Operand::Mem { .. }))
+                .or_else(|| inst.operands.get(1));
+            let (region_id, byte_offset, _, _) = self.resolve_shared_addr_op(addr_op, env, line)?;
+            let mb_id = self.alloc_mbarrier_id(region_id, &byte_offset, line)?;
+            let tx_bytes = self.extract_last_u32_imm(inst, env).ok_or_else(|| {
+                LowerError::sync(
+                    line,
+                    "mbarrier.arrive.expect_tx requires a constant byte count",
+                )
+            })?;
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::MbarrierArriveExpectTx { mb_id, tx_bytes },
+            });
+            return Ok(());
+        }
+        if inst.has_modifier("try_wait") {
+            if !in_mbarrier_spin {
+                return Err(LowerError::sync(
+                    line,
+                    "bare mbarrier.try_wait outside a verified spin-wait loop is forbidden",
+                ));
+            }
+            let addr_op = inst
+                .operands
+                .iter()
+                .find(|o| matches!(o, Operand::Mem { .. }))
+                .or_else(|| inst.operands.get(1));
+            let (region_id, byte_offset, _, _) = self.resolve_shared_addr_op(addr_op, env, line)?;
+            let mb_id = self.alloc_mbarrier_id(region_id, &byte_offset, line)?;
+            let parity = match inst.operands.get(2).map(|o| self.eval_operand(o, env)) {
+                Some(SymVal::ParityToggle { flipped: false, .. }) => ParityMode::Toggle,
+                Some(SymVal::Linear { expr, .. }) => match expr_as_const(&expr) {
+                    Some(0) => ParityMode::Fixed(0),
+                    Some(1) => ParityMode::Fixed(1),
+                    _ => {
+                        return Err(LowerError::sync(
+                            line,
+                            "mbarrier.try_wait.parity requires constant 0/1 or loop-toggled parity",
+                        ));
+                    }
+                },
+                _ => {
+                    return Err(LowerError::sync(
+                        line,
+                        "mbarrier.try_wait.parity has non-canonical parity operand",
+                    ));
+                }
+            };
+            if let Some(Operand::Reg(p)) = inst.operands.first() {
+                env.preds.insert(
+                    p.clone(),
+                    PredVal::Opaque {
+                        scope: VarScope::CtaUniform,
+                    },
+                );
+            }
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::MbarrierTryWait { mb_id, parity },
+            });
+            return Ok(());
+        }
+        Err(LowerError::sync(
+            line,
+            format!("unsupported mbarrier variant `{}`", inst.full_mnemonic()),
+        ))
+    }
+
+    pub(super) fn extract_last_u32_imm(&self, inst: &PtxInst, env: &SymEnv) -> Option<u32> {
+        let op = inst.operands.last()?;
+        let (e, _) = self.sym_as_linear(&self.eval_operand(op, env))?;
+        expr_as_const(&e).and_then(|v| u32::try_from(v).ok())
+    }
+
+    fn extract_shfl_subwarp_width(&self, inst: &PtxInst, env: &SymEnv) -> Result<u32, LowerError> {
+        let Some(op) = inst.operands.get(3) else {
+            return Err(LowerError::sync(
+                inst.line,
+                "shfl.sync missing clamp/segmask operand",
+            ));
+        };
+        let Some((e, _)) = self.sym_as_linear(&self.eval_operand(op, env)) else {
+            return Err(LowerError::sync(
+                inst.line,
+                "shfl.sync requires a constant clamp/segmask operand",
+            ));
+        };
+        let Some(c) = expr_as_const(&e) else {
+            return Err(LowerError::sync(
+                inst.line,
+                "shfl.sync requires a constant clamp/segmask operand",
+            ));
+        };
+        let segmask = ((c >> 8) & 0x1f) as u32;
+        Ok(32u32.saturating_sub(segmask))
+    }
+}

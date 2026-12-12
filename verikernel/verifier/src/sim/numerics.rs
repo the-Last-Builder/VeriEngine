@@ -161,3 +161,155 @@ pub fn cvt_e4m3x2_to_f16x2(w: u16) -> u32 {
     let hi = u32::from(f32_to_f16_rn(e4m3_to_f32((w >> 8) as u8)));
     lo | (hi << 16)
 }
+
+/// Encodes `f32` to 4-bit NVFP4 `e2m1` using round-to-nearest-even with `.satfinite` clamping
+/// to `[-6.0, +6.0]` (bit 3 = sign, bits 2..0 = magnitude index).
+pub fn f32_to_e2m1_rn_satfinite(v: f32) -> u8 {
+    let sign = if (v.to_bits() & 0x8000_0000) != 0 {
+        0x08u8
+    } else {
+        0u8
+    };
+    if v.is_nan() {
+        return 0;
+    }
+    let a = v.abs();
+    let mag: u8 = if a <= 0.25 {
+        0
+    } else if a < 0.75 {
+        1
+    } else if a <= 1.25 {
+        2
+    } else if a < 1.75 {
+        3
+    } else if a <= 2.5 {
+        4
+    } else if a < 3.5 {
+        5
+    } else if a <= 5.0 {
+        6
+    } else {
+        7
+    };
+    sign | mag
+}
+
+/// Encodes `f32` to 8-bit FP8 `e4m3fn` using round-to-nearest-even with `.satfinite` clamping
+/// (`+/-Inf` and magnitudes `>= 448.0` saturate to `0x7e`/`0xfe`; `NaN` maps to `0x7f`/`0xff`).
+pub fn f32_to_e4m3_rn_satfinite(v: f32) -> u8 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 24) & 0x80) as u8;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x007f_ffff;
+    if exp == 0xff {
+        return if frac != 0 { sign | 0x7f } else { sign | 0x7e };
+    }
+    if v.abs() >= 448.0 {
+        return sign | 0x7e;
+    }
+    let unbiased = exp - 127;
+    if unbiased < -10 {
+        return sign;
+    }
+    if unbiased < -6 {
+        let full_m = frac | 0x0080_0000;
+        let shift = (-6 - unbiased) as u32 + 20;
+        let half = 1u32 << (shift - 1);
+        let mask = (1u32 << shift) - 1;
+        let rem = full_m & mask;
+        let mut q = full_m >> shift;
+        if rem > half || (rem == half && (q & 1) == 1) {
+            q += 1;
+        }
+        return sign | (q as u8);
+    }
+    let mut e4_exp = (unbiased + 7) as u8;
+    let lsb = (frac >> 20) & 1;
+    let rounded = frac + 0x0007_ffff + lsb;
+    let man = if rounded >= 0x0080_0000 {
+        e4_exp += 1;
+        0u8
+    } else {
+        (rounded >> 20) as u8
+    };
+    if e4_exp > 15 || (e4_exp == 15 && man >= 7) {
+        return sign | 0x7e;
+    }
+    sign | (e4_exp << 3) | man
+}
+
+/// Encodes `(hi, lo)` `f32` inputs into packed `bf16x2` (`lo` in bits `0..16`, `hi` in bits `16..32`),
+/// matching PTX `cvt.rn.bf16x2.f32 d, a, b` where `op[1]` (`a`) is high and `op[2]` (`b`) is low.
+pub fn cvt_f32x2_to_bf16x2_rn(hi: f32, lo: f32) -> u32 {
+    u32::from(f32_to_bf16_rn(lo)) | (u32::from(f32_to_bf16_rn(hi)) << 16)
+}
+
+/// Encodes `(hi, lo)` `f32` inputs into packed `f16x2` (`lo` in bits `0..16`, `hi` in bits `16..32`),
+/// matching PTX `cvt.rn.f16x2.f32 d, a, b` where `op[1]` (`a`) is high and `op[2]` (`b`) is low.
+pub fn cvt_f32x2_to_f16x2_rn(hi: f32, lo: f32) -> u32 {
+    u32::from(f32_to_f16_rn(lo)) | (u32::from(f32_to_f16_rn(hi)) << 16)
+}
+
+/// Encodes `(hi, lo)` `f32` inputs into packed `e2m1x2` byte (`lo` in bits `0..4`, `hi` in bits `4..8`),
+/// matching PTX `cvt.rn.satfinite.e2m1x2.f32 d, a, b` (`op[1]` high, `op[2]` low).
+pub fn cvt_f32x2_to_e2m1x2_rn_satfinite(hi: f32, lo: f32) -> u8 {
+    (f32_to_e2m1_rn_satfinite(lo) & 0x0f) | ((f32_to_e2m1_rn_satfinite(hi) & 0x0f) << 4)
+}
+
+/// Encodes `(hi, lo)` `f32` inputs into packed `e4m3x2` halfword (`lo` in bits `0..8`, `hi` in bits `8..16`),
+/// matching PTX `cvt.rn.satfinite.e4m3x2.f32 d, a, b` (`op[1]` high, `op[2]` low).
+pub fn cvt_f32x2_to_e4m3x2_rn_satfinite(hi: f32, lo: f32) -> u16 {
+    u16::from(f32_to_e4m3_rn_satfinite(lo)) | (u16::from(f32_to_e4m3_rn_satfinite(hi)) << 8)
+}
+
+/// Applies a lane-wise IEEE binary16 (`f16x2`) binary operation with round-to-nearest-even.
+pub fn f16x2_binop(a: u32, b: u32, op: impl Fn(f32, f32) -> f32) -> u32 {
+    let lo = f32_to_f16_rn(op(
+        f16_to_f32((a & 0xffff) as u16),
+        f16_to_f32((b & 0xffff) as u16),
+    ));
+    let hi = f32_to_f16_rn(op(
+        f16_to_f32((a >> 16) as u16),
+        f16_to_f32((b >> 16) as u16),
+    ));
+    u32::from(lo) | (u32::from(hi) << 16)
+}
+
+/// Applies a lane-wise `bf16x2` binary operation with round-to-nearest-even.
+pub fn bf16x2_binop(a: u32, b: u32, op: impl Fn(f32, f32) -> f32) -> u32 {
+    let lo = f32_to_bf16_rn(op(
+        bf16_to_f32((a & 0xffff) as u16),
+        bf16_to_f32((b & 0xffff) as u16),
+    ));
+    let hi = f32_to_bf16_rn(op(
+        bf16_to_f32((a >> 16) as u16),
+        bf16_to_f32((b >> 16) as u16),
+    ));
+    u32::from(lo) | (u32::from(hi) << 16)
+}
+
+/// Evaluates lane-wise `fma.rn.f16x2` (`a * b + c`).
+pub fn f16x2_fma(a: u32, b: u32, c: u32) -> u32 {
+    let lo = f32_to_f16_rn(f16_to_f32((a & 0xffff) as u16).mul_add(
+        f16_to_f32((b & 0xffff) as u16),
+        f16_to_f32((c & 0xffff) as u16),
+    ));
+    let hi = f32_to_f16_rn(
+        f16_to_f32((a >> 16) as u16)
+            .mul_add(f16_to_f32((b >> 16) as u16), f16_to_f32((c >> 16) as u16)),
+    );
+    u32::from(lo) | (u32::from(hi) << 16)
+}
+
+/// Evaluates lane-wise `fma.rn.bf16x2` (`a * b + c`).
+pub fn bf16x2_fma(a: u32, b: u32, c: u32) -> u32 {
+    let lo = f32_to_bf16_rn(bf16_to_f32((a & 0xffff) as u16).mul_add(
+        bf16_to_f32((b & 0xffff) as u16),
+        bf16_to_f32((c & 0xffff) as u16),
+    ));
+    let hi = f32_to_bf16_rn(
+        bf16_to_f32((a >> 16) as u16)
+            .mul_add(bf16_to_f32((b >> 16) as u16), bf16_to_f32((c >> 16) as u16)),
+    );
+    u32::from(lo) | (u32::from(hi) << 16)
+}

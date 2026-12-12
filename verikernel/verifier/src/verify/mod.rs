@@ -5,18 +5,17 @@
 pub mod functional;
 pub mod numerics;
 
-use crate::ptx::{lower_entry_to_core, parse_ptx};
-use crate::smt::{
-    ObligationContext, SmtResult, SolverMode, check_checked_smt2_with_witness,
-    discharge_obligations, emit_var_preamble, fmt_linear_cmp, fmt_linear_expr,
-};
+use crate::ptx::{SiteOriginTable, lower_entry_to_core, parse_ptx};
+use crate::smt::{ObligationContext, SmtResult, SolverMode, discharge_obligations};
 use crate::spec::{LaunchBinding, OpSpec};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fmt::Write as _;
 use verikernel_core::checker::emit_verified_obligations;
-use verikernel_core::ir::{ArithObligation, CheckDomain, CoreProgram, ViolationKind};
+use verikernel_core::ir::{
+    ArithObligation, CheckDomain, CoreProgram, LaunchContract, SharedHazardKind, TmaGlobalSpan,
+    ViolationKind,
+};
 
 /// Verification domain (strictly domain names, ordered deterministically and serializable).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -251,7 +250,7 @@ pub fn verify_ptx(
                 &mut failures,
                 Domain::from(v.domain),
                 format!("{:?}", v.kind),
-                v.site_id,
+                lowered.origins.source_line(v.site_id),
                 describe_violation(v.kind),
                 BTreeMap::new(),
             );
@@ -271,7 +270,8 @@ pub fn verify_ptx(
     let mut obligations_checked = obligations.len();
 
     for (ob, res) in obligations.iter().zip(smt_results) {
-        let (dom, code, line, desc) = describe_obligation(ob, &lowered.buffer_names);
+        let (dom, code, line, desc) =
+            describe_obligation(ob, &lowered.buffer_names, &lowered.origins);
         if !cfg.required_domains.contains(&dom) {
             continue;
         }
@@ -300,68 +300,6 @@ pub fn verify_ptx(
             }
             SmtResult::Unknown { reason } => {
                 record_inconclusive(&mut domains, &mut failures, dom, code, line, reason);
-            }
-        }
-    }
-
-    // 5b. Discharge `mapa.shared::cluster` target CTA rank bounds (`0 <= target_rank < cluster_ctas`).
-    if cfg.required_domains.contains(&Domain::Memory) && !lowered.sites.mapa_sites.is_empty() {
-        let cluster_ctas = i64::from(lowered.launch_contract.cluster_ctas.max(1));
-        let preamble = emit_var_preamble(&lowered.var_table, "QF_LIA", false);
-        for (&site_id, (rank_expr, guards)) in &lowered.sites.mapa_sites {
-            obligations_checked += 1;
-            let mut neg = String::new();
-            for g in guards {
-                let _ = writeln!(neg, "(assert {})", fmt_linear_cmp(g, ""));
-            }
-            let r_smt = fmt_linear_expr(rank_expr, "");
-            let _ = writeln!(
-                neg,
-                "(assert (or (< {r_smt} 0) (>= {r_smt} {cluster_ctas})))"
-            );
-            match check_checked_smt2_with_witness(
-                &preamble,
-                &neg,
-                &lowered.var_table,
-                cfg.solver_mode,
-                cfg.timeout_ms,
-            ) {
-                SmtResult::Proved => {}
-                SmtResult::Refuted { solver, witness } => {
-                    record_failure(
-                        &mut domains,
-                        &mut failures,
-                        Domain::Memory,
-                        "ClusterRankOutOfBounds",
-                        site_id,
-                        format!(
-                            "mapa target CTA rank may fall outside 0..{cluster_ctas} (counterexample from {solver})"
-                        ),
-                        witness,
-                    );
-                }
-                SmtResult::Disagreement { z3, cvc5 } => {
-                    record_inconclusive(
-                        &mut domains,
-                        &mut failures,
-                        Domain::Memory,
-                        "SolverDisagreement",
-                        site_id,
-                        format!(
-                            "mapa target CTA rank bounds: dual-SMT disagreement (z3={z3}, cvc5={cvc5})"
-                        ),
-                    );
-                }
-                SmtResult::Unknown { reason } => {
-                    record_inconclusive(
-                        &mut domains,
-                        &mut failures,
-                        Domain::Memory,
-                        "ClusterRankOutOfBounds",
-                        site_id,
-                        reason,
-                    );
-                }
             }
         }
     }
@@ -494,6 +432,9 @@ fn describe_violation(kind: ViolationKind) -> String {
         ViolationKind::ForbiddenTcgen05OnSm120 => {
             "tcgen05 / TMEM instructions do not exist on sm_120/sm_120a"
         }
+        ViolationKind::ForbiddenSm100aTmaOnSm120 => {
+            "sm_100a-only 2-CTA / tcgen05 TMA feature is forbidden on sm_120/sm_120a"
+        }
         ViolationKind::BlockScaledMmaRequiresSm120a => {
             "block-scaled FP4/FP8 MMA requires `.target sm_120a`"
         }
@@ -509,6 +450,15 @@ fn describe_violation(kind: ViolationKind) -> String {
         ViolationKind::SharedMemoryExceedsLimit => {
             "static + dynamic shared memory exceeds max_smem_limit"
         }
+        ViolationKind::UnknownSharedRegion => {
+            "shared-memory access targets an undeclared shared region"
+        }
+        ViolationKind::UnknownTensorMap => {
+            "TMA transfer references an undeclared CUtensorMap parameter"
+        }
+        ViolationKind::InvalidTmaDescriptor => {
+            "TMA descriptor geometry, alignment, or swizzle violates sm_120 hardware limits"
+        }
         ViolationKind::ClusterExceedsPortableLimit => {
             "cluster_ctas > 8 requires non_portable_cluster_optin"
         }
@@ -519,6 +469,9 @@ fn describe_violation(kind: ViolationKind) -> String {
             "global memory access does not derive from a declared buffer param"
         }
         ViolationKind::ReadOnlyBufferWrite => "store targets a read-only (`in`) buffer parameter",
+        ViolationKind::IncompatibleGlobalView => {
+            "writable global buffer mixes incompatible tensor-map ranks or non-2D TMA and 2D scalar views"
+        }
         ViolationKind::MissingNullSlotExpression => {
             "write to null_slot_protected buffer lacks an extractable slot expression"
         }
@@ -533,6 +486,18 @@ fn describe_violation(kind: ViolationKind) -> String {
         }
         ViolationKind::ElectOneLeaksCpAsync => {
             "ElectOne section leaked an uncommitted or unwaited cp.async group"
+        }
+        ViolationKind::TmaRequiresElectOne => {
+            "TMA transfer or bulk group control requires an ElectOne single-thread context"
+        }
+        ViolationKind::MissingAsyncProxyFence => {
+            "TMA shared-to-global store requires fence.proxy.async.shared::cta after shared writes"
+        }
+        ViolationKind::BulkGroupIssuerMismatch => {
+            "cp.async.bulk commit/wait group issuer disagrees with TMA store ElectOne guard"
+        }
+        ViolationKind::BulkAsyncUnbalancedOnExit => {
+            "kernel exits with uncommitted or unwaited TMA bulk async store groups"
         }
         ViolationKind::MbarrierMutationInDivergentBranch => {
             "mbarrier mutation inside divergent branch outside ElectOne"
@@ -564,15 +529,6 @@ fn describe_violation(kind: ViolationKind) -> String {
         ViolationKind::MbarrierUnbalancedOnExit => {
             "kernel exits with unwaited mbarrier transaction bytes"
         }
-        ViolationKind::SharedMemoryInFlightAccess => {
-            "shared-memory region accessed while async DMA/mbarrier transfer is in flight"
-        }
-        ViolationKind::SharedMemoryNeedsBarrier => {
-            "shared-memory region read/written after cp.async wait without CTA bar.sync"
-        }
-        ViolationKind::SharedMemoryDataRace => {
-            "shared-memory RAW/WAR hazard without an intervening bar.sync"
-        }
         ViolationKind::SharedMemoryUninitializedRead => {
             "shared-memory region read before must-initialization on all reaching control-flow paths"
         }
@@ -592,6 +548,7 @@ fn describe_violation(kind: ViolationKind) -> String {
 fn describe_obligation(
     ob: &ArithObligation,
     buffer_names: &BTreeMap<u32, String>,
+    origins: &SiteOriginTable,
 ) -> (Domain, &'static str, u32, String) {
     let bname = |id: u32| {
         buffer_names
@@ -605,7 +562,7 @@ fn describe_obligation(
         } => (
             Domain::Memory,
             "GlobalInBounds2D",
-            *site_id,
+            origins.source_line(*site_id),
             format!("2D global access on `{}` may exceed bounds", bname(*buf_id)),
         ),
         ArithObligation::U32OffsetNoOverflow {
@@ -613,7 +570,7 @@ fn describe_obligation(
         } => (
             Domain::Memory,
             "U32OffsetNoOverflow",
-            *site_id,
+            origins.source_line(*site_id),
             format!(
                 "32-bit pointer offset on `{}` may overflow 4 GiB before widening",
                 bname(*buf_id)
@@ -624,7 +581,7 @@ fn describe_obligation(
         } => (
             Domain::Memory,
             "NullSlotExcluded",
-            *site_id,
+            origins.source_line(*site_id),
             format!(
                 "write to null_slot_protected buffer `{}` may target slot_id == 0",
                 bname(*buf_id)
@@ -635,25 +592,65 @@ fn describe_obligation(
         } => (
             Domain::Memory,
             "SharedInBounds",
-            *site_id,
+            origins.source_line(*site_id),
             format!("shared-memory access in region#{region_id} may exceed shared memory bounds"),
         ),
-        ArithObligation::SharedWriteDisjoint {
-            site_id, region_id, ..
-        } => (
-            Domain::Memory,
-            "SharedWriteDisjoint",
-            *site_id,
-            format!(
-                "concurrent shared-memory writes in region#{region_id} may overlap across threads"
-            ),
-        ),
+        ArithObligation::SharedAccessDisjoint {
+            site_id,
+            hazard,
+            region_id,
+            ..
+        } => {
+            let line = origins.source_line(*site_id);
+            match hazard {
+                SharedHazardKind::WriteDisjoint => (
+                    Domain::Memory,
+                    "SharedWriteDisjoint",
+                    line,
+                    format!(
+                        "concurrent shared-memory writes in region#{region_id} may overlap across threads"
+                    ),
+                ),
+                SharedHazardKind::InFlightAccess => (
+                    Domain::Sync,
+                    "SharedMemoryInFlightAccess",
+                    line,
+                    format!(
+                        "shared-memory region#{region_id} accessed while async DMA/mbarrier transfer is in flight"
+                    ),
+                ),
+                SharedHazardKind::NeedsBarrier => (
+                    Domain::Sync,
+                    "SharedMemoryNeedsBarrier",
+                    line,
+                    format!(
+                        "shared-memory region#{region_id} read/written after async wait without CTA bar.sync"
+                    ),
+                ),
+                SharedHazardKind::DataRace => (
+                    Domain::Sync,
+                    "SharedMemoryDataRace",
+                    line,
+                    format!(
+                        "shared-memory RAW/WAR hazard in region#{region_id} without an intervening bar.sync"
+                    ),
+                ),
+                SharedHazardKind::MbarrierOverlap => (
+                    Domain::Memory,
+                    "SharedMbarrierOverlap",
+                    line,
+                    format!(
+                        "shared-memory access in region#{region_id} may overlap an active mbarrier state word"
+                    ),
+                ),
+            }
+        }
         ArithObligation::SharedReadInitialized {
             site_id, region_id, ..
         } => (
             Domain::Memory,
             "SharedReadInitialized",
-            *site_id,
+            origins.source_line(*site_id),
             format!("shared-memory read in region#{region_id} may access uninitialized bytes"),
         ),
         ArithObligation::GlobalAccessDisjoint {
@@ -664,43 +661,110 @@ fn describe_obligation(
         } => (
             Domain::Memory,
             "GlobalAccessDisjoint",
-            *site_id,
+            origins.source_line(*site_id),
             format!(
                 "concurrent global {} access on `{}` may race across threads/CTAs",
                 if *is_waw { "write-write" } else { "read-write" },
                 bname(*buf_id)
             ),
         ),
+        ArithObligation::GlobalBoxDisjoint {
+            site_id,
+            buf_id,
+            is_waw,
+            ..
+        } => (
+            Domain::Memory,
+            "GlobalBoxDisjoint",
+            origins.source_line(*site_id),
+            format!(
+                "concurrent TMA {} boxes on `{}` may overlap across threads/CTAs",
+                if *is_waw { "write-write" } else { "read-write" },
+                bname(*buf_id)
+            ),
+        ),
+        ArithObligation::GlobalBoxInBounds {
+            site_id, buf_id, ..
+        } => (
+            Domain::Memory,
+            "GlobalBoxInBounds",
+            origins.source_line(*site_id),
+            format!(
+                "TMA load on `{}` with non-zero-fill OOB policy may access outside tensor bounds",
+                bname(*buf_id)
+            ),
+        ),
+        ArithObligation::ClusterRankInBounds {
+            site_id,
+            cluster_ctas,
+            ..
+        } => (
+            Domain::Memory,
+            "ClusterRankOutOfBounds",
+            origins.source_line(*site_id),
+            format!(
+                "cluster target CTA rank may fall outside 0..{}",
+                (*cluster_ctas).max(1)
+            ),
+        ),
+        ArithObligation::TmaAligned {
+            site_id,
+            align_bytes,
+            ..
+        } => (
+            Domain::Memory,
+            "TmaAligned",
+            origins.source_line(*site_id),
+            format!(
+                "TMA address or coordinate violates {align_bytes}-byte hardware alignment requirement"
+            ),
+        ),
         ArithObligation::LoopTerminates { site_id, .. } => (
             Domain::Sync,
             "LoopTerminates",
-            *site_id,
+            origins.source_line(*site_id),
             "loop termination or non-wraparound bound failed dual-SMT verification".to_string(),
         ),
         ArithObligation::ElectOneUnique { site_id, .. } => (
             Domain::Sync,
             "ElectOneUnique",
-            *site_id,
+            origins.source_line(*site_id),
             "ElectOne guard may admit multiple threads in the CTA".to_string(),
         ),
         ArithObligation::MmaScaleMapping { site_id, kind, .. } => (
             Domain::Numerics,
             "MmaScaleMapping",
-            *site_id,
+            origins.source_line(*site_id),
             format!("block-scaled MMA ({kind:?}) sfa/sfb lane-to-coordinate mapping mismatch"),
         ),
     }
 }
 
-pub(crate) fn collect_core_accessed_buffers(prog: &CoreProgram) -> (BTreeSet<u32>, BTreeSet<u32>) {
+pub(crate) fn collect_core_accessed_buffers(
+    prog: &CoreProgram,
+    contract: &LaunchContract,
+) -> (BTreeSet<u32>, BTreeSet<u32>) {
+    let tmap_to_buf: BTreeMap<u32, u32> = contract
+        .tensor_maps
+        .iter()
+        .map(|tm| (tm.map_id, tm.buf_id))
+        .collect();
     let mut read_bufs = BTreeSet::new();
     let mut written_bufs = BTreeSet::new();
-    walk_stmts(&prog.body, &mut read_bufs, &mut written_bufs);
+    walk_stmts(&prog.body, &tmap_to_buf, &mut read_bufs, &mut written_bufs);
     (read_bufs, written_bufs)
+}
+
+fn span_buf_id(span: &TmaGlobalSpan, tmap_to_buf: &BTreeMap<u32, u32>) -> Option<u32> {
+    match span {
+        TmaGlobalSpan::Linear { buf_id, .. } => Some(*buf_id),
+        TmaGlobalSpan::TensorMap { map_id, .. } => tmap_to_buf.get(map_id).copied(),
+    }
 }
 
 fn walk_stmts(
     stmts: &[verikernel_core::ir::CoreStmt],
+    tmap_to_buf: &BTreeMap<u32, u32>,
     read_bufs: &mut BTreeSet<u32>,
     written_bufs: &mut BTreeSet<u32>,
 ) {
@@ -714,6 +778,20 @@ fn walk_stmts(
                 CoreInst::GlobalStore { buf_id, .. } => {
                     written_bufs.insert(*buf_id);
                 }
+                CoreInst::GlobalAtomic { buf_id, .. } => {
+                    read_bufs.insert(*buf_id);
+                    written_bufs.insert(*buf_id);
+                }
+                CoreInst::TmaLoad { span, .. } => {
+                    if let Some(buf_id) = span_buf_id(span, tmap_to_buf) {
+                        read_bufs.insert(buf_id);
+                    }
+                }
+                CoreInst::TmaStore { span, .. } => {
+                    if let Some(buf_id) = span_buf_id(span, tmap_to_buf) {
+                        written_bufs.insert(buf_id);
+                    }
+                }
                 _ => {}
             },
             CoreStmt::If {
@@ -721,11 +799,11 @@ fn walk_stmts(
                 else_body,
                 ..
             } => {
-                walk_stmts(then_body, read_bufs, written_bufs);
-                walk_stmts(else_body, read_bufs, written_bufs);
+                walk_stmts(then_body, tmap_to_buf, read_bufs, written_bufs);
+                walk_stmts(else_body, tmap_to_buf, read_bufs, written_bufs);
             }
             CoreStmt::Loop { body, .. } | CoreStmt::ElectOne { body, .. } => {
-                walk_stmts(body, read_bufs, written_bufs);
+                walk_stmts(body, tmap_to_buf, read_bufs, written_bufs);
             }
         }
     }

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use verikernel::ptx::parse_ptx;
 use verikernel::sim::exec::SimErrorKind;
 use verikernel::sim::numerics::{bf16_to_f32, f16_to_f32, f32_to_bf16_rn, f32_to_f16_rn};
-use verikernel::sim::{SimConfig, simulate_grid};
+use verikernel::sim::{SimConfig, simulate_grid, simulate_grid_with_spec};
 use verikernel::smt::SolverMode;
 use verikernel::spec::{
     BufferAccess, BufferElemInvariant, ConcreteInputs, DimBound, LaunchBinding, NumericsMode,
@@ -192,8 +192,12 @@ fn verify_clean_sim_parity(name: &str, ptx: &str, spec: &OpSpec, launch: &Launch
 
     let expected = eval_op_spec(spec, &concrete)
         .unwrap_or_else(|e| panic!("eval_op_spec failed for `{name}`: {e}"));
-    let sim_out = simulate_grid(&module, &launch.entry, &sim_cfg)
-        .unwrap_or_else(|e| panic!("simulate_grid failed for `{name}`: {e}"));
+    let sim_out = if launch.tensor_maps.is_empty() {
+        simulate_grid(&module, &launch.entry, &sim_cfg)
+    } else {
+        simulate_grid_with_spec(&module, spec, launch, &dims, &sim_cfg)
+    }
+    .unwrap_or_else(|e| panic!("simulate_grid failed for `{name}`: {e}"));
 
     for p in &spec.params {
         if let ParamSpec::Buffer {
@@ -274,8 +278,8 @@ fn adversarial_red_blue_corpus_dual_smt_z3_and_cvc5() {
         serde_json::from_str(&manifest_raw).expect("parse adversarial manifest.json");
     assert_eq!(
         entries.len(),
-        22,
-        "expected 22 red/blue adversarial corpus pairs"
+        26,
+        "expected 26 red/blue adversarial corpus pairs"
     );
 
     let cfg = VerifyConfig::all_domains(SolverMode::Dual);
@@ -440,6 +444,7 @@ fn dual_smt_refutes_non_unique_elect_one_and_overlapping_shared_write_with_witne
         pdl: false,
         pdl_dependent: Vec::new(),
         arg_map: Vec::new(),
+        tensor_maps: BTreeMap::new(),
     };
     let cfg = VerifyConfig::all_domains(SolverMode::Dual);
 
@@ -601,6 +606,7 @@ fn symbolic_functional_verifier_fails_closed_on_wrong_const_dead_compute_swap_an
         pdl: false,
         pdl_dependent: Vec::new(),
         arg_map: Vec::new(),
+        tensor_maps: BTreeMap::new(),
     };
     let cfg_all = VerifyConfig::all_domains(SolverMode::Dual);
     let cfg_safety = VerifyConfig::safety_only(SolverMode::Dual);
@@ -875,6 +881,7 @@ fn base_scale_spec_and_launch(cols: u32, mode: NumericsMode) -> (OpSpec, LaunchB
         pdl: false,
         pdl_dependent: Vec::new(),
         arg_map: Vec::new(),
+        tensor_maps: BTreeMap::new(),
     };
     (spec, launch)
 }
@@ -1727,6 +1734,7 @@ fn loop_safety_spec_and_launch(
         pdl: false,
         pdl_dependent: Vec::new(),
         arg_map: Vec::new(),
+        tensor_maps: BTreeMap::new(),
     };
     (spec, launch)
 }
@@ -2033,6 +2041,7 @@ fn global_raw_war_aliasing_elem_invariants_and_sim_alias_checks() {
         pdl: false,
         pdl_dependent: Vec::new(),
         arg_map: Vec::new(),
+        tensor_maps: BTreeMap::new(),
     };
     let ptx_raw_war = r#"
 .version 8.7
@@ -2239,6 +2248,7 @@ L_DONE:
         pdl: false,
         pdl_dependent: Vec::new(),
         arg_map: Vec::new(),
+        tensor_maps: BTreeMap::new(),
     };
     let ptx_cl_race = r#"
 .version 8.7

@@ -34,25 +34,32 @@ A `LaunchBinding` JSON document binds a `.ptx` implementation to an `OpSpec`:
 - `static_smem_bytes`, `dynamic_smem_bytes`, `max_smem_limit`: Declared shared-memory budgets verified against `.shared` declarations and `ptxas -v` output.
 - `cluster_ctas`, `non_portable_cluster_optin`: Multi-CTA DSMEM cluster geometry (`2` for 2-CTA clusters).
 - `pdl`, `pdl_dependent`: Programmatic Dependent Launch enablement and the list of global input parameters that must be dominated by `griddepcontrol.wait`.
-- `arg_map`: Optional positional mapping from PTX `.entry` parameters to `OpSpec.params` names or `"zero"`. When empty, PTX parameter names bind directly to `OpSpec.params` names via `verikernel::ptx::resolve_entry_params`.
+- `arg_map`: Optional positional mapping from PTX `.entry` parameters to `OpSpec.params` names, `tensor_maps` keys, or `"zero"`. When empty, PTX parameter names bind directly to `OpSpec.params` or `tensor_maps` names via `verikernel::ptx::resolve_entry_params`.
+- `tensor_maps`: Optional `BTreeMap<String, TensorMapBinding>` binding 128-byte `.param .align 64 .b8 <name>[128]` `CUtensorMap` descriptors to an `OpSpec` buffer parameter. Each `TensorMapBinding` declares `buffer`, innermost-first `box_dims` (1D–5D), optional `element_strides`, `swizzle` (`none`, `b32`, `b64`, `b128`), `interleave` (`none`, `b16`, `b32`), and `oob_fill` (`zero`, `nan_request_zero_fmask`). Translated by `verikernel-cli` into `makos_step::KernelArg::TensorMap(TensorMapDecl)`.
 
 ## Canonical `sm_120a` PTX Subset
 
-`verikernel` targets the performance-critical Blackwell `sm_120a` PTX 8.7 subset:
+`verikernel` targets the performance-critical Blackwell `sm_120a` PTX 8.7 subset (including compiler-emitted `nvcc -O3 -arch=sm_120a` constructs):
 
+- **Module Structure & Control Flow**:
+  - `.func` helper DAGs (inlined during normalization; recursion and indirect calls fail closed), nested `{ ... }` lexical scopes, `.extern .shared` dynamic arenas, initialized `.const`/`.global` LUTs, `.maxntid`/`.reqntid`/`.minnctapersm`/`.maxnreg`, and both pre-tested (`while`) and bottom-tested (`do-while`) counted loops.
 - **Tensor Core MMA**:
   - `mma.sync.aligned.m16n8k16.row.col.f32.{bf16,f16}.{bf16,f16}.f32`
   - `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3`
   - `mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0`
-- **Shared-Memory Matrix & Async Staging**:
+- **Blackwell TMA, Shared-Memory Matrix & Async Staging**:
+  - `cp.async.bulk.tensor.{1..5}d.shared::cta.global.tile.mbarrier::complete_tx::bytes` (G2S) and `cp.async.bulk.tensor.{1..5}d.global.shared::cta.tile.bulk_group` (S2G) with `Swizzle<B,4,3>` (`none`, `b32`, `b64`, `b128`); `sm_100a`-only `.cta_group::*` and `.multicast::cluster` modifiers are explicitly rejected.
+  - `fence.proxy.async.shared::cta`, `cp.async.bulk.commit_group`, `cp.async.bulk.wait_group`, `cp.async.bulk.wait_group.read`
   - `ldmatrix.sync.aligned.m8n8.x4.shared.b16` (with `Xor128B` bank-conflict-free shared tiles)
-  - `cp.async.{ca,cg}.shared.global`, `cp.async.commit_group`, `cp.async.wait_group`
+  - `cp.async.{ca,cg}.shared.global` (3- and 4-operand forms), `cp.async.commit_group`, `cp.async.wait_group`
+- **Commutative Atomics & Reductions**:
+  - `atom[.<sem>.<scope>].{global,shared}.{add,min,max,and,or,xor}.<dtype>` and `red[.<sem>.<scope>].global.{add,min,max,and,or,xor}.<dtype>` (same-scope commutative updates permitted; mixed atomic/non-atomic, cross-scope, and low-precision floating-point atomics rejected).
 - **Cluster DSMEM & Barriers**:
   - `bar.sync`, `barrier.cluster.arrive`, `barrier.cluster.wait`, `fence.mbarrier_init.release.cluster`
   - `mbarrier.init.shared::cta.b64`, `mbarrier.arrive.expect_tx.shared::cta.b64`, `mbarrier.try_wait.parity.shared::cta.b64`
   - `mapa.shared::cluster.u32`, `st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.f32`
 - **Blackwell ITS Warp & PDL Primitives**:
-  - `shfl.sync.{bfly,down,idx}.b32` with exact active lane mask (`0xffffffff` or verified sub-warp mask)
+  - `shfl.sync.{bfly,down,idx}.b32` with exact active lane mask (`0xffffffff` or verified sub-warp mask), `bar.warp.sync`, `vote.sync`, `discard.global.L2`
   - `elect.sync` (verified single-lane uniqueness)
   - `griddepcontrol.wait`, `griddepcontrol.launch_dependents`
 
@@ -60,11 +67,11 @@ A `LaunchBinding` JSON document binds a `.ptx` implementation to an `OpSpec`:
 
 | Domain | Guarantees Checked | Failure Output |
 |---|---|---|
-| `contract` | Target SM, `.entry` ABI resolution, bit-widths & non-aliasing writable bindings, grid/block/cluster validity, SMEM limits, PDL configuration | Line-attributed contract error |
-| `memory` | Global & shared bounds, alignment, 64-bit address taint freedom, grid-wide global WAW/RAW/WAR DRF (`GlobalAccessDisjoint`), null-slot & OOB-slot suppression, pairwise same-phase shared write disjointness (physical XOR swizzle), byte-accurate shared must-initialization (`SharedReadInitialized` / `SharedMemoryUninitializedRead`), `mapa` cluster rank bounds (`0 <= dest_rank < cluster_ctas`) | Concrete `(ctaid, tid, dim, read_byte)` SMT witness |
-| `sync` | Uniform barriers, `cp.async` stage protection, `mbarrier` single-lane init + TX-byte parity, cross-CTA `dest_rank == mbar_dest_rank`, loop termination & integer non-wraparound (`LoopTerminates` / `LoopTerminationUnproved`), ITS exact-mask shuffles, PDL wait dominance | Concrete `(trip, thread, phase)` violation witness |
-| `functional` | Coordinate-exact equivalence to `OpSpec.math`, unit-stride lane-basis reductions, `ClusterSlotMap` cross-CTA routing, coordinate-exact `ldmatrix`/`mma` fragments, `QF_LIA` constructive output coverage, `QF_UFNRA` online-softmax recurrence | Pinpointed mismatch or uncovered output coordinate |
-| `numerics` | CFG fixed-point finiteness, positive denominators (`div`/`rsqrt`), minimum accumulator width, `cvt` type fidelity, `max.NaN` hazard rejection, zero unverified `ld.shared` finite laundering | Line-attributed numerical hazard |
+| `contract` | Target SM (`sm_120`/`sm_120a`, rejecting `sm_100a`-only TMA), `.entry` ABI resolution, bit-widths, `TensorMapBinding` descriptors & non-aliasing writable bindings, grid/block/cluster validity, static & dynamic SMEM limits, PDL configuration | Line-attributed contract error |
+| `memory` | Global & shared bounds, alignment, 64-bit address taint freedom, TMA 16B shared alignment (`TmaAligned`) & N-D global box bounds/disjointness (`GlobalBoxInBounds`, `GlobalBoxDisjoint`), grid-wide global WAW/RAW/WAR DRF (`GlobalAccessDisjoint` with commutative atomic scope checks & fail-closed `IncompatibleGlobalView`), null-slot & OOB-slot suppression, footprint-driven pairwise shared access disjointness (`SharedAccessDisjoint` across static and sliced `extern .shared` arenas with physical XOR swizzle), byte-accurate shared must-initialization (`SharedReadInitialized` / `SharedMemoryUninitializedRead`), cluster rank bounds (`ClusterRankInBounds`: `0 <= dest_rank < cluster_ctas`) | Concrete `(ctaid, tid, dim, read_byte)` SMT witness |
+| `sync` | Uniform barriers, `cp.async` and `cp.async.bulk` (`bulk_group` / `bulk_group.read`) stage protection, mandatory `fence.proxy.async.shared::cta` before TMA S2G reads, `mbarrier` single-lane init + TX-byte parity, cross-CTA `dest_rank == mbar_dest_rank`, `While` & `DoWhile` loop termination and integer non-wraparound (`LoopTerminates` / `LoopTerminationUnproved`), ITS exact-mask shuffles, PDL wait dominance | Concrete `(trip, thread, phase)` violation witness |
+| `functional` | Coordinate-exact equivalence to `OpSpec.math`, unit-stride lane-basis reductions, `ClusterSlotMap` cross-CTA routing, slice-aware shared-memory & TMA G2S/S2G lifting, commutative `InOut` `AtomicAdd`, coordinate-exact `ldmatrix`/`mma` fragments, `QF_LIA` constructive output coverage, `QF_UFNRA` online-softmax recurrence | Pinpointed mismatch or uncovered output coordinate |
+| `numerics` | CFG fixed-point finiteness, positive denominators (`div`/`rsqrt`), minimum accumulator width, `cvt` type fidelity, `max.NaN` hazard rejection, low-precision float atomic rejection, zero unverified `ld.shared` finite laundering | Line-attributed numerical hazard |
 
 ## Silicon Calibration & Flagship Parity
 

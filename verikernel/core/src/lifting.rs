@@ -1,6 +1,6 @@
 //! Verified `sm_120a` collective lifting, ITS sub-warp partition closure, warp-level MMA
 //! fragment/scale bijection, accumulator dtype soundness, and online-softmax rescaling theorems.
-use crate::ir::{CheckDomain, CmpOp, DType, MmaKind, Violation, ViolationKind};
+use crate::ir::{CheckDomain, CmpOp, DType, LoopKind, MmaKind, Violation, ViolationKind};
 #[cfg(verus_only)]
 use vstd::arithmetic::mul::{lemma_mul_is_commutative, lemma_mul_is_distributive_add};
 use vstd::prelude::*;
@@ -357,10 +357,16 @@ proof fn lemma_loop_bound_terminates_aux(
     )
 }
 
-/// Verified pure-LIA soundness theorem for `ArithObligation::LoopTerminates`:
-/// if the base and inductive step VCs hold, the loop exits in finitely many iterations without
-/// PTX integer wraparound on any taken iteration or on the final exit test.
+/// Verified pure-LIA soundness theorem for `ArithObligation::LoopTerminates` (both pre-tested
+/// `LoopKind::While` and bottom-tested `LoopKind::DoWhile`):
+/// - For `While`, if the base and inductive step VCs hold, the loop exits in finitely many
+///   iterations without PTX integer wraparound on any taken iteration or on the final exit test.
+/// - For `DoWhile`, strengthening the base VC with `min_repr <= init + step <= max_repr` and the
+///   step VC with `min_repr <= iv_next + step <= max_repr` additionally proves that every executed
+///   iteration `0 <= k <= exit_trip` computes `iv_k + step` without integer wraparound before its
+///   bottom-tested latch branch.
 pub proof fn lemma_loop_bound_terminates(
+    kind: LoopKind,
     iv_coeff: int,
     op: CmpOp,
     bound: int,
@@ -374,6 +380,7 @@ pub proof fn lemma_loop_bound_terminates(
         step != 0,
         !matches!(op, CmpOp::Eq),
         min_repr <= init <= max_repr,
+        !matches!(kind, LoopKind::DoWhile) || (min_repr <= init + step <= max_repr),
         !matches!(op, CmpOp::Ne) || loop_rank(iv_coeff, op, bound, step, init) >= 0,
         forall|k: nat|
             ({
@@ -383,7 +390,9 @@ pub proof fn lemma_loop_bound_terminates(
                 let v_next = loop_rank(iv_coeff, op, bound, step, iv_next);
                 min_repr <= iv <= max_repr && loop_cond_holds(iv_coeff, op, bound, iv) && (
                 !matches!(op, CmpOp::Ne) || v_curr >= 0) ==> (v_next < v_curr && v_curr >= 0
-                    && min_repr <= iv_next <= max_repr && (!matches!(op, CmpOp::Ne) || v_next >= 0))
+                    && min_repr <= iv_next <= max_repr && (!matches!(kind, LoopKind::DoWhile) || (
+                min_repr <= iv_next + step <= max_repr)) && (!matches!(op, CmpOp::Ne) || v_next
+                    >= 0))
             }),
     ensures
         forall|k: nat|
@@ -395,6 +404,9 @@ pub proof fn lemma_loop_bound_terminates(
             ) && min_repr <= loop_iv_at(init, step, k) <= max_repr),
         min_repr <= loop_iv_at(init, step, exit_trip) <= max_repr,
         !loop_cond_holds(iv_coeff, op, bound, loop_iv_at(init, step, exit_trip)),
+        !matches!(kind, LoopKind::DoWhile) || (forall|k: nat|
+            0 <= k <= exit_trip ==> (min_repr <= #[trigger] loop_iv_at(init, step, k) + step
+                <= max_repr)),
 {
     let r0 = loop_rank(iv_coeff, op, bound, step, init);
     let fuel: nat = if r0 >= 0 {
@@ -403,7 +415,150 @@ pub proof fn lemma_loop_bound_terminates(
         0nat
     };
     assert(loop_iv_at(init, step, 0nat) == init);
-    lemma_loop_bound_terminates_aux(iv_coeff, op, bound, init, step, min_repr, max_repr, 0nat, fuel)
+    let exit_trip = lemma_loop_bound_terminates_aux(
+        iv_coeff,
+        op,
+        bound,
+        init,
+        step,
+        min_repr,
+        max_repr,
+        0nat,
+        fuel,
+    );
+    if matches!(kind, LoopKind::DoWhile) {
+        assert forall|k: nat| 0 <= k <= exit_trip implies (min_repr <= #[trigger] loop_iv_at(
+            init,
+            step,
+            k,
+        ) + step <= max_repr) by {
+            if k == 0 {
+                assert(loop_iv_at(init, step, 0nat) == init);
+            } else {
+                let prev: nat = (k - 1) as nat;
+                assert(prev < exit_trip);
+                let iv_prev = loop_iv_at(init, step, prev);
+                lemma_mul_is_distributive_add(step, prev as int, 1);
+                lemma_mul_is_commutative(step, 1);
+                assert(loop_iv_at(init, step, k) == iv_prev + step);
+                assert(loop_cond_holds(iv_coeff, op, bound, iv_prev));
+                assert(min_repr <= iv_prev <= max_repr);
+                if matches!(op, CmpOp::Ne) {
+                    lemma_ne_rank_nonneg(iv_coeff, bound, init, step, min_repr, max_repr, prev);
+                }
+            }
+        }
+    }
+    exit_trip
+}
+
+proof fn lemma_ne_rank_nonneg(
+    iv_coeff: int,
+    bound: int,
+    init: int,
+    step: int,
+    min_repr: int,
+    max_repr: int,
+    t: nat,
+)
+    requires
+        iv_coeff > 0,
+        step != 0,
+        loop_rank(iv_coeff, CmpOp::Ne, bound, step, init) >= 0,
+        forall|k: nat|
+            0 <= k < t ==> (loop_cond_holds(
+                iv_coeff,
+                CmpOp::Ne,
+                bound,
+                #[trigger] loop_iv_at(init, step, k),
+            ) && min_repr <= loop_iv_at(init, step, k) <= max_repr),
+        forall|k: nat|
+            ({
+                let iv = #[trigger] loop_iv_at(init, step, k);
+                let iv_next = iv + step;
+                let v_curr = loop_rank(iv_coeff, CmpOp::Ne, bound, step, iv);
+                let v_next = loop_rank(iv_coeff, CmpOp::Ne, bound, step, iv_next);
+                min_repr <= iv <= max_repr && loop_cond_holds(iv_coeff, CmpOp::Ne, bound, iv)
+                    && v_curr >= 0 ==> v_next >= 0
+            }),
+    ensures
+        loop_rank(iv_coeff, CmpOp::Ne, bound, step, loop_iv_at(init, step, t)) >= 0,
+    decreases t,
+{
+    if t == 0 {
+        assert(loop_iv_at(init, step, 0nat) == init);
+    } else {
+        let prev: nat = (t - 1) as nat;
+        lemma_ne_rank_nonneg(iv_coeff, bound, init, step, min_repr, max_repr, prev);
+        let iv_prev = loop_iv_at(init, step, prev);
+        lemma_mul_is_distributive_add(step, prev as int, 1);
+        lemma_mul_is_commutative(step, 1);
+        assert(loop_iv_at(init, step, t) == iv_prev + step);
+    }
+}
+
+/// Verified soundness theorem for shifted `LoopBound.body_guard` on bottom-tested `DoWhile` loops:
+/// - For `op == Ne`, `loop_rank >= 0` directly implies `iv_coeff * iv_k <= bound` (for `step > 0`)
+///   or `iv_coeff * iv_k >= bound` (for `step < 0`) across every executed trip `0 <= k <= exit_trip`.
+/// - For `op in {Lt, Le, Gt, Ge}`, if the shifted guard `iv_coeff * iv <op> bound + iv_coeff * step`
+///   holds at `k = 0` (`init`), then it holds across every executed trip `0 <= k <= exit_trip`.
+pub proof fn lemma_do_while_body_guard_sound(
+    iv_coeff: int,
+    op: CmpOp,
+    bound: int,
+    init: int,
+    step: int,
+    exit_trip: nat,
+    k: nat,
+)
+    requires
+        iv_coeff > 0,
+        step != 0,
+        !matches!(op, CmpOp::Eq),
+        0 <= k <= exit_trip,
+        forall|j: nat|
+            0 <= j < exit_trip ==> loop_cond_holds(
+                iv_coeff,
+                op,
+                bound,
+                #[trigger] loop_iv_at(init, step, j),
+            ),
+        matches!(op, CmpOp::Ne) || loop_cond_holds(iv_coeff, op, bound + iv_coeff * step, init),
+        !matches!(op, CmpOp::Ne) || loop_rank(
+            iv_coeff,
+            CmpOp::Ne,
+            bound,
+            step,
+            loop_iv_at(init, step, k),
+        ) >= 0,
+    ensures
+        matches!(op, CmpOp::Ne) ==> (if step > 0 {
+            iv_coeff * loop_iv_at(init, step, k) <= bound
+        } else {
+            iv_coeff * loop_iv_at(init, step, k) >= bound
+        }),
+        !matches!(op, CmpOp::Ne) ==> loop_cond_holds(
+            iv_coeff,
+            op,
+            bound + iv_coeff * step,
+            loop_iv_at(init, step, k),
+        ),
+{
+    if matches!(op, CmpOp::Ne) {
+        let iv = loop_iv_at(init, step, k);
+        assert(loop_rank(iv_coeff, CmpOp::Ne, bound, step, iv) >= 0);
+    } else if k == 0 {
+        assert(loop_iv_at(init, step, 0nat) == init);
+    } else {
+        let prev: nat = (k - 1) as nat;
+        let iv_prev = loop_iv_at(init, step, prev);
+        lemma_mul_is_distributive_add(step, prev as int, 1);
+        lemma_mul_is_commutative(step, 1);
+        assert(loop_iv_at(init, step, k) == iv_prev + step);
+        lemma_mul_is_distributive_add(iv_coeff, iv_prev, step);
+        assert(iv_coeff * loop_iv_at(init, step, k) == iv_coeff * iv_prev + iv_coeff * step);
+        assert(loop_cond_holds(iv_coeff, op, bound, iv_prev));
+    }
 }
 
 } // verus!

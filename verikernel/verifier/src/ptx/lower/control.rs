@@ -1,0 +1,1826 @@
+//! Structured reducible CFG region lowering, loop induction discovery, and branch lifting.
+
+use super::dataflow::{collect_dst_names, is_integer_ptx_inst, push_pred_guards};
+use super::{LoopHeaderMeta, LowerCtx, LowerError};
+use crate::ptx::ast::{Operand, PtxInst};
+use crate::ptx::cfg::{BasicBlock, CanonicalLoopShape, Cfg, Terminator, inst_at};
+use crate::ptx::sym::{
+    PredVal, SymEnv, SymVal, VarUniformity, expr_add, expr_as_const, expr_const, expr_div_exact,
+    expr_scale, expr_scope, expr_sub, expr_var, fold_bounded_eq_conjunction, join_sym_envs,
+    sym_scope_opt,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use verikernel_core::ir::{
+    BranchCond, CmpOp, CoreInst, CoreStmt, LinearCmp, LinearExpr, LinearTerm, LoopBound, LoopKind,
+    TmaGlobalSpan, VarScope,
+};
+
+impl<'a> LowerCtx<'a> {
+    fn lower_block_insts(
+        &mut self,
+        bb: &BasicBlock,
+        env: &mut SymEnv,
+        out: &mut Vec<CoreStmt>,
+    ) -> Result<(), LowerError> {
+        for inst in bb.insts(self.entry) {
+            if let Some(guard) = &inst.guard {
+                let pred = self.eval_pred(guard, env);
+                let mut then_env = env.clone();
+                then_env.active_lanes_mask = self.refine_lane_mask(&pred, env.active_lanes_mask);
+                let mut then_body = Vec::new();
+                let gmark = self.path_guards.len();
+                push_pred_guards(&pred, &mut self.path_guards);
+                self.lower_inst(inst, &mut then_env, &mut then_body, false)?;
+                self.path_guards.truncate(gmark);
+                if !then_body.is_empty() {
+                    self.emit_guarded_if(inst.site_id, &pred, then_body, Vec::new(), out);
+                }
+                // If guarded `ret`/`exit`, surviving threads satisfy `!pred`.
+                if inst.opcode == "ret" || inst.opcode == "exit" {
+                    let neg = pred.negated();
+                    env.active_lanes_mask = self.refine_lane_mask(&neg, env.active_lanes_mask);
+                    push_pred_guards(&neg, &mut self.path_guards);
+                } else {
+                    // Conservatively join register/predicate updates from the guarded inst.
+                    let saved_mask = env.active_lanes_mask;
+                    *env = join_sym_envs(env, env, &then_env);
+                    env.active_lanes_mask = saved_mask;
+                }
+            } else {
+                self.lower_inst(inst, env, out, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Recursively lowers reducible CFG region `[start_bb .. stop_bb)` into structured `Vec<CoreStmt>`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lower_region(
+        &mut self,
+        cfg: &Cfg,
+        mut cur: usize,
+        stop: Option<usize>,
+        active_loops: &BTreeSet<usize>,
+        env: &mut SymEnv,
+        out: &mut Vec<CoreStmt>,
+        depth: usize,
+    ) -> Result<(), LowerError> {
+        if depth > 64 {
+            return Err(LowerError::contract(
+                1,
+                "control-flow nesting exceeds canonical depth limit (64)",
+            ));
+        }
+        let region_guard_mark = self.path_guards.len();
+        let mut visited_in_region = BTreeSet::new();
+        while Some(cur) != stop {
+            if !visited_in_region.insert(cur) {
+                self.path_guards.truncate(region_guard_mark);
+                return Err(LowerError::contract(
+                    1,
+                    format!("unexpected cycle revisit at basic block {cur}"),
+                ));
+            }
+
+            // 1. Check if `cur` is a natural loop header not yet entered.
+            if let Some(loop_nodes) = cfg.loops.get(&cur)
+                && !active_loops.contains(&cur)
+            {
+                if let Some(CanonicalLoopShape::MbarrierSpin {
+                    try_wait_stmt,
+                    setup_stmts,
+                    exit_bb,
+                }) = cfg.loop_shapes.get(&cur)
+                {
+                    for &sidx in setup_stmts {
+                        if let Some(setup) = inst_at(self.entry, sidx) {
+                            self.update_dataflow(setup, env);
+                        }
+                    }
+                    if let Some(try_wait) = inst_at(self.entry, *try_wait_stmt) {
+                        self.lower_mbarrier(try_wait, env, out, true)?;
+                    }
+                    cur = *exit_bb;
+                    continue;
+                }
+                let exit_bb = self.lower_natural_loop(
+                    cfg,
+                    cur,
+                    loop_nodes,
+                    active_loops,
+                    env,
+                    out,
+                    depth + 1,
+                )?;
+                cur = exit_bb;
+                continue;
+            }
+
+            // 2. Lower non-terminator instructions in `cur`.
+            let bb = &cfg.blocks[cur];
+            self.lower_block_insts(bb, env, out)?;
+
+            // 3. Follow terminator.
+            match &bb.term {
+                Terminator::Ret | Terminator::Exit => break,
+                Terminator::Fallthrough(nxt) | Terminator::Goto(nxt) => {
+                    if cfg.back_edges.contains(&(cur, *nxt)) {
+                        break;
+                    }
+                    cur = *nxt;
+                }
+                Terminator::CondBranch {
+                    guard,
+                    line,
+                    target,
+                    fallthrough,
+                } => {
+                    let pred = self.eval_pred(guard, env);
+                    let merge = cfg.immediate_postdom(cur);
+                    let branch_stop = match (merge, stop) {
+                        (Some(m), Some(s)) => {
+                            if cfg.dag_postdom[m].contains(&s) {
+                                Some(m)
+                            } else {
+                                Some(s)
+                            }
+                        }
+                        (Some(m), None) => Some(m),
+                        (None, s) => s,
+                    };
+
+                    let gmark = self.path_guards.len();
+                    let mut then_env = env.clone();
+                    then_env.active_lanes_mask =
+                        self.refine_lane_mask(&pred, env.active_lanes_mask);
+                    let mut then_body = Vec::new();
+                    push_pred_guards(&pred, &mut self.path_guards);
+                    self.lower_region(
+                        cfg,
+                        *target,
+                        branch_stop,
+                        active_loops,
+                        &mut then_env,
+                        &mut then_body,
+                        depth + 1,
+                    )?;
+                    self.path_guards.truncate(gmark);
+
+                    let neg_pred = pred.negated();
+                    let mut else_env = env.clone();
+                    else_env.active_lanes_mask =
+                        self.refine_lane_mask(&neg_pred, env.active_lanes_mask);
+                    let mut else_body = Vec::new();
+                    push_pred_guards(&neg_pred, &mut self.path_guards);
+                    self.lower_region(
+                        cfg,
+                        *fallthrough,
+                        branch_stop,
+                        active_loops,
+                        &mut else_env,
+                        &mut else_body,
+                        depth + 1,
+                    )?;
+                    self.path_guards.truncate(gmark);
+
+                    let then_rets = body_always_returns(&then_body);
+                    let else_rets = body_always_returns(&else_body);
+                    self.emit_guarded_if(*line, &pred, then_body, else_body, out);
+
+                    if then_rets && !else_rets {
+                        *env = else_env;
+                        push_pred_guards(&neg_pred, &mut self.path_guards);
+                    } else if !then_rets && else_rets {
+                        *env = then_env;
+                        push_pred_guards(&pred, &mut self.path_guards);
+                    } else {
+                        *env = join_sym_envs(env, &then_env, &else_env);
+                    }
+                    match branch_stop {
+                        Some(m) => cur = m,
+                        None => break,
+                    }
+                }
+            }
+        }
+        self.path_guards.truncate(region_guard_mark);
+        Ok(())
+    }
+
+    fn link_toggle_to_iv(&mut self, b: &LoopBound, tv: u32, init_val: i64) {
+        let iv_uniformity = self
+            .var_table
+            .get(b.iv_var_id)
+            .map(|v| v.uniformity)
+            .unwrap_or(VarUniformity::Thread);
+        if iv_uniformity > VarUniformity::Cta {
+            return;
+        }
+        let Some(two_step) = b.step.checked_mul(2) else {
+            return;
+        };
+        let q_id = self
+            .var_table
+            .fresh("loop_toggle_q", iv_uniformity, Some(0), None, None);
+        let q_expr = expr_var(q_id, b.iv_scope);
+        let tv_expr = expr_var(tv, VarScope::CtaUniform);
+        let odd_term = if init_val == 0 {
+            expr_scale(&tv_expr, b.step)
+        } else {
+            expr_scale(&expr_sub(&expr_const(1), &tv_expr), b.step)
+        };
+        let rhs = expr_add(
+            &expr_add(&b.init, &expr_scale(&q_expr, two_step)),
+            &odd_term,
+        );
+        self.var_table
+            .add_equality(expr_var(b.iv_var_id, b.iv_scope), rhs);
+    }
+
+    fn cmp_provably_true(&self, diff: &LinearExpr, op: CmpOp) -> bool {
+        match op {
+            CmpOp::Lt => self.var_table.expr_max_val(diff).is_some_and(|mx| mx < 0),
+            CmpOp::Le => self.var_table.expr_max_val(diff).is_some_and(|mx| mx <= 0),
+            CmpOp::Gt => self.var_table.expr_min_val(diff).is_some_and(|mn| mn > 0),
+            CmpOp::Ge => self.var_table.expr_min_val(diff).is_some_and(|mn| mn >= 0),
+            CmpOp::Eq => expr_as_const(diff) == Some(0),
+            CmpOp::Ne => {
+                self.var_table.expr_max_val(diff).is_some_and(|mx| mx < 0)
+                    || self.var_table.expr_min_val(diff).is_some_and(|mn| mn > 0)
+            }
+        }
+    }
+
+    fn cmp_provably_false(&self, diff: &LinearExpr, op: CmpOp) -> bool {
+        self.cmp_provably_true(diff, op.negate())
+    }
+
+    fn path_guards_imply_cmp(&self, diff: &LinearExpr, op: CmpOp) -> bool {
+        let neg_diff = expr_scale(diff, -1);
+        for g in &self.path_guards {
+            let gd = expr_sub(&g.lhs, &g.rhs);
+            let same_dir = gd == *diff && cmp_op_implies(g.op, op);
+            let flip_dir = gd == neg_diff && cmp_op_implies(flip_cmp_op(g.op), op);
+            if same_dir || flip_dir {
+                return true;
+            }
+            // `x != 0` with `x >= 0` implies `x > 0` (i.e. `-x < 0`).
+            if matches!(g.op, CmpOp::Ne) && self.var_table.expr_is_provably_nonneg(&gd) {
+                if gd == *diff && matches!(op, CmpOp::Gt | CmpOp::Ge | CmpOp::Ne) {
+                    return true;
+                }
+                if gd == neg_diff && matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Ne) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn should_attach_do_while_body_guard(
+        &self,
+        b: &LoopBound,
+        bg: &LinearCmp,
+        loop_body: &[CoreStmt],
+    ) -> bool {
+        if matches!(b.op, CmpOp::Ne) {
+            return true;
+        }
+        let lhs_init = expr_scale(&b.init, b.iv_coeff);
+        let diff = expr_sub(&lhs_init, &bg.rhs);
+        if self.cmp_provably_false(&diff, bg.op) {
+            return false;
+        }
+        if self.cmp_provably_true(&diff, bg.op) || self.path_guards_imply_cmp(&diff, bg.op) {
+            return true;
+        }
+        stmts_mention_var(loop_body, b.iv_var_id)
+    }
+
+    fn patch_loop_site_guards(&mut self, stmts: &[CoreStmt], bg: &LinearCmp) {
+        let mut sids = BTreeSet::new();
+        collect_stmt_site_ids(stmts, &mut sids);
+        for sid in sids {
+            if let Some(m) = self.sites.global_sites.get_mut(&sid) {
+                m.guards.push(bg.duplicate());
+            }
+            if let Some(m) = self.sites.cp_async_sites.get_mut(&sid) {
+                m.guards.push(bg.duplicate());
+            }
+            if let Some(m) = self.sites.tma_sites.get_mut(&sid) {
+                m.guards.push(bg.duplicate());
+            }
+            if let Some(m) = self.sites.atomic_sites.get_mut(&sid) {
+                m.guards.push(bg.duplicate());
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_natural_loop(
+        &mut self,
+        cfg: &Cfg,
+        header: usize,
+        loop_nodes: &BTreeSet<usize>,
+        active_loops: &BTreeSet<usize>,
+        env: &mut SymEnv,
+        out: &mut Vec<CoreStmt>,
+        depth: usize,
+    ) -> Result<usize, LowerError> {
+        let Some(shape) = cfg.loop_shapes.get(&header).cloned() else {
+            return Err(LowerError::contract(
+                1,
+                "natural loop missing validated canonical loop shape",
+            ));
+        };
+
+        let mut next_active = active_loops.clone();
+        next_active.insert(header);
+
+        match shape {
+            CanonicalLoopShape::MbarrierSpin {
+                try_wait_stmt,
+                setup_stmts,
+                exit_bb,
+            } => {
+                for sidx in setup_stmts {
+                    if let Some(setup) = inst_at(self.entry, sidx) {
+                        self.update_dataflow(setup, env);
+                    }
+                }
+                if let Some(try_wait) = inst_at(self.entry, try_wait_stmt) {
+                    self.lower_mbarrier(try_wait, env, out, true)?;
+                }
+                Ok(exit_bb)
+            }
+            CanonicalLoopShape::PreTested { exit_bb } => {
+                let hdr_bb = &cfg.blocks[header];
+                let body_start = match &hdr_bb.term {
+                    Terminator::CondBranch {
+                        target,
+                        fallthrough,
+                        ..
+                    } => {
+                        if *target == exit_bb {
+                            *fallthrough
+                        } else {
+                            *target
+                        }
+                    }
+                    _ => {
+                        return Err(LowerError::contract(
+                            1,
+                            "expected pre-tested conditional branch in canonical loop header",
+                        ));
+                    }
+                };
+
+                let (induction_vars, iv_candidates, all_loop_iv_ids, toggle_candidates) = self
+                    .prepare_loop_induction_env(cfg, header, body_start, loop_nodes, env, false);
+
+                let repr_mark = self.setp_cmp_reprs.len();
+                let mut body_env = env.clone();
+                // Header instructions were already validated as pure ALU/`setp` by `cfg.rs`.
+                for inst in hdr_bb.insts(self.entry) {
+                    self.update_dataflow(inst, &mut body_env);
+                }
+
+                let (site_id, cont_pred, loop_cond) = match &hdr_bb.term {
+                    Terminator::CondBranch {
+                        guard,
+                        line,
+                        target,
+                        ..
+                    } => {
+                        let pred = self.eval_pred(guard, &body_env);
+                        if *target == exit_bb {
+                            let cont = pred.negated();
+                            body_env.active_lanes_mask =
+                                self.refine_lane_mask(&cont, body_env.active_lanes_mask);
+                            let bc = pred_to_branch_cond(&cont);
+                            (*line, cont, bc)
+                        } else {
+                            body_env.active_lanes_mask =
+                                self.refine_lane_mask(&pred, body_env.active_lanes_mask);
+                            let bc = pred_to_branch_cond(&pred);
+                            (*line, pred, bc)
+                        }
+                    }
+                    _ => {
+                        self.setp_cmp_reprs.truncate(repr_mark);
+                        return Err(LowerError::contract(
+                            1,
+                            "expected pre-tested conditional branch in canonical loop header",
+                        ));
+                    }
+                };
+
+                let toggle_var = toggle_candidates.first().copied();
+                let loop_bound = extract_loop_bound(
+                    &cont_pred,
+                    &self.setp_cmp_reprs[repr_mark..],
+                    &iv_candidates,
+                    &all_loop_iv_ids,
+                    toggle_var.map(|(v, _)| v),
+                );
+                self.setp_cmp_reprs.truncate(repr_mark);
+
+                if let (Some(b), Some((tv, init_val))) = (&loop_bound, toggle_var) {
+                    self.link_toggle_to_iv(b, tv, init_val);
+                }
+
+                let cond_cmp = if loop_cond.when_true.len() == 1 {
+                    Some(loop_cond.when_true[0].duplicate())
+                } else {
+                    None
+                };
+                self.sites.loop_headers.insert(
+                    header,
+                    LoopHeaderMeta {
+                        header_bb: header,
+                        body_entry: body_start,
+                        exit_bb,
+                        cond: cond_cmp,
+                        induction_vars,
+                    },
+                );
+
+                let gmark = self.path_guards.len();
+                push_pred_guards(&cont_pred, &mut self.path_guards);
+                let mut loop_body = Vec::new();
+                self.lower_region(
+                    cfg,
+                    body_start,
+                    Some(exit_bb),
+                    &next_active,
+                    &mut body_env,
+                    &mut loop_body,
+                    depth + 1,
+                )?;
+                self.path_guards.truncate(gmark);
+
+                out.push(CoreStmt::Loop {
+                    site_id,
+                    loop_kind: LoopKind::While,
+                    cond: loop_cond,
+                    bound: loop_bound,
+                    body: loop_body,
+                });
+                Ok(exit_bb)
+            }
+            CanonicalLoopShape::BottomTested {
+                latch_cond_bb,
+                back_edge_src,
+                exit_bb,
+                header_has_exit: false,
+            } => {
+                let (induction_vars, iv_candidates, all_loop_iv_ids, toggle_candidates) =
+                    self.prepare_loop_induction_env(cfg, header, header, loop_nodes, env, true);
+
+                let repr_mark = self.setp_cmp_reprs.len();
+                let mut body_env = env.clone();
+                let mut loop_body = Vec::new();
+                if header != latch_cond_bb {
+                    self.lower_region(
+                        cfg,
+                        header,
+                        Some(latch_cond_bb),
+                        &next_active,
+                        &mut body_env,
+                        &mut loop_body,
+                        depth + 1,
+                    )?;
+                }
+                self.lower_block_insts(&cfg.blocks[latch_cond_bb], &mut body_env, &mut loop_body)?;
+
+                let continue_target = if back_edge_src == latch_cond_bb {
+                    header
+                } else {
+                    back_edge_src
+                };
+                let (site_id, cont_pred, loop_cond) = match &cfg.blocks[latch_cond_bb].term {
+                    Terminator::CondBranch {
+                        guard,
+                        line,
+                        target,
+                        fallthrough,
+                    } if (*target == continue_target && *fallthrough == exit_bb)
+                        || (*fallthrough == continue_target && *target == exit_bb) =>
+                    {
+                        let pred = self.eval_pred(guard, &body_env);
+                        let cont = if *target == exit_bb {
+                            pred.negated()
+                        } else {
+                            pred
+                        };
+                        let bc = pred_to_branch_cond(&cont);
+                        (*line, cont, bc)
+                    }
+                    _ => {
+                        self.setp_cmp_reprs.truncate(repr_mark);
+                        return Err(LowerError::contract(
+                            1,
+                            "expected conditional latch branch in canonical bottom-tested loop",
+                        ));
+                    }
+                };
+
+                let toggle_var = toggle_candidates.first().copied();
+                let mut loop_bound = extract_loop_bound(
+                    &cont_pred,
+                    &self.setp_cmp_reprs[repr_mark..],
+                    &iv_candidates,
+                    &all_loop_iv_ids,
+                    toggle_var.map(|(v, _)| v),
+                );
+                self.setp_cmp_reprs.truncate(repr_mark);
+
+                if let Some(ref mut b) = loop_bound {
+                    if let Some((tv, init_val)) = toggle_var {
+                        self.link_toggle_to_iv(b, tv, init_val);
+                    }
+                    if let Some(bg) = build_do_while_body_guard(b)
+                        && self.should_attach_do_while_body_guard(b, &bg, &loop_body)
+                    {
+                        self.patch_loop_site_guards(&loop_body, &bg);
+                        b.body_guard = Some(bg);
+                    }
+                }
+
+                let cond_cmp = loop_bound
+                    .as_ref()
+                    .and_then(|b| b.body_guard.as_ref().map(LinearCmp::duplicate))
+                    .or_else(|| {
+                        if loop_cond.when_true.len() == 1 {
+                            Some(loop_cond.when_true[0].duplicate())
+                        } else {
+                            None
+                        }
+                    });
+                self.sites.loop_headers.insert(
+                    header,
+                    LoopHeaderMeta {
+                        header_bb: header,
+                        body_entry: header,
+                        exit_bb,
+                        cond: cond_cmp,
+                        induction_vars,
+                    },
+                );
+
+                out.push(CoreStmt::Loop {
+                    site_id,
+                    loop_kind: LoopKind::DoWhile,
+                    cond: loop_cond,
+                    bound: loop_bound,
+                    body: loop_body,
+                });
+                Ok(exit_bb)
+            }
+            CanonicalLoopShape::BottomTested {
+                latch_cond_bb,
+                exit_bb,
+                header_has_exit: true,
+                ..
+            } => {
+                let hdr_bb = &cfg.blocks[header];
+                let hdr_body_bb = match &hdr_bb.term {
+                    Terminator::CondBranch {
+                        target,
+                        fallthrough,
+                        ..
+                    } => {
+                        if *target == exit_bb {
+                            *fallthrough
+                        } else {
+                            *target
+                        }
+                    }
+                    _ => {
+                        return Err(LowerError::contract(
+                            1,
+                            "expected conditional branch in bottom-tested loop header with early exit",
+                        ));
+                    }
+                };
+
+                let (induction_vars, iv_candidates, all_loop_iv_ids, toggle_candidates) = self
+                    .prepare_loop_induction_env(cfg, header, hdr_body_bb, loop_nodes, env, false);
+
+                let repr_mark = self.setp_cmp_reprs.len();
+                let mut body_env = env.clone();
+                for inst in hdr_bb.insts(self.entry) {
+                    self.update_dataflow(inst, &mut body_env);
+                }
+
+                let (hdr_site_id, hdr_cont_pred, hdr_loop_cond) = match &hdr_bb.term {
+                    Terminator::CondBranch {
+                        guard,
+                        line,
+                        target,
+                        ..
+                    } => {
+                        let pred = self.eval_pred(guard, &body_env);
+                        let cont = if *target == exit_bb {
+                            pred.negated()
+                        } else {
+                            pred
+                        };
+                        body_env.active_lanes_mask =
+                            self.refine_lane_mask(&cont, body_env.active_lanes_mask);
+                        let bc = pred_to_branch_cond(&cont);
+                        (*line, cont, bc)
+                    }
+                    _ => {
+                        self.setp_cmp_reprs.truncate(repr_mark);
+                        return Err(LowerError::contract(
+                            1,
+                            "expected conditional branch in bottom-tested loop header",
+                        ));
+                    }
+                };
+
+                let toggle_var = toggle_candidates.first().copied();
+                let hdr_bound = extract_loop_bound(
+                    &hdr_cont_pred,
+                    &self.setp_cmp_reprs[repr_mark..],
+                    &iv_candidates,
+                    &all_loop_iv_ids,
+                    toggle_var.map(|(v, _)| v),
+                );
+                self.setp_cmp_reprs.truncate(repr_mark);
+
+                let Some(ref bound_ref) = hdr_bound else {
+                    return Err(LowerError::sync(
+                        hdr_site_id,
+                        "bottom-tested loop with early header exit requires a verified linear header loop bound",
+                    ));
+                };
+                if let Some((tv, init_val)) = toggle_var {
+                    self.link_toggle_to_iv(bound_ref, tv, init_val);
+                }
+
+                let gmark = self.path_guards.len();
+                push_pred_guards(&hdr_cont_pred, &mut self.path_guards);
+                let mut loop_body = Vec::new();
+                if hdr_body_bb != latch_cond_bb {
+                    self.lower_region(
+                        cfg,
+                        hdr_body_bb,
+                        Some(latch_cond_bb),
+                        &next_active,
+                        &mut body_env,
+                        &mut loop_body,
+                        depth + 1,
+                    )?;
+                }
+                self.lower_block_insts(&cfg.blocks[latch_cond_bb], &mut body_env, &mut loop_body)?;
+                self.path_guards.truncate(gmark);
+
+                if body_contains_loop_sync(&loop_body) {
+                    return Err(LowerError::sync(
+                        hdr_site_id,
+                        "barrier or async wait inside dual-exit bottom-tested loop is forbidden",
+                    ));
+                }
+
+                let cond_cmp = if hdr_loop_cond.when_true.len() == 1 {
+                    Some(hdr_loop_cond.when_true[0].duplicate())
+                } else {
+                    None
+                };
+                self.sites.loop_headers.insert(
+                    header,
+                    LoopHeaderMeta {
+                        header_bb: header,
+                        body_entry: hdr_body_bb,
+                        exit_bb,
+                        cond: cond_cmp,
+                        induction_vars,
+                    },
+                );
+
+                out.push(CoreStmt::Loop {
+                    site_id: hdr_site_id,
+                    loop_kind: LoopKind::While,
+                    cond: hdr_loop_cond,
+                    bound: hdr_bound,
+                    body: loop_body,
+                });
+                Ok(exit_bb)
+            }
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn prepare_loop_induction_env(
+        &mut self,
+        cfg: &Cfg,
+        header: usize,
+        body_start: usize,
+        loop_nodes: &BTreeSet<usize>,
+        env: &mut SymEnv,
+        include_header: bool,
+    ) -> (
+        BTreeMap<String, (LinearExpr, i64, u32)>,
+        Vec<LoopIvCandidate>,
+        BTreeSet<u32>,
+        Vec<(u32, i64)>,
+    ) {
+        let mut recorded_ivs: BTreeMap<String, (LinearExpr, i64, u32)> = BTreeMap::new();
+        let mut iv_candidates: Vec<LoopIvCandidate> = Vec::new();
+        let mut all_loop_iv_ids: BTreeSet<u32> = BTreeSet::new();
+        let mut toggle_candidates: Vec<(u32, i64)> = Vec::new();
+        let mut step_by_reg: BTreeMap<String, Option<(i64, Option<IvRepr>)>> = BTreeMap::new();
+        let mut parity_toggles: BTreeMap<String, Option<u32>> = BTreeMap::new();
+        let mut all_modified_regs: BTreeSet<String> = BTreeSet::new();
+        let mut all_modified_preds: BTreeSet<String> = BTreeSet::new();
+        let mut uncond_only: BTreeMap<String, bool> = BTreeMap::new();
+
+        let uncond_blocks =
+            compute_uncond_body_blocks(cfg, header, body_start, loop_nodes, include_header);
+
+        for &n in loop_nodes {
+            // Track single-block SSA renames (`add/sub %tmp, %r, c; mov %r, %tmp` and
+            // `xor %tmp, %r, 1; mov %r, %tmp`) in unconditional blocks.
+            let mut ssa_delta: BTreeMap<String, (String, i64, Option<IvRepr>)> = BTreeMap::new();
+            let mut ssa_xor1: BTreeMap<String, String> = BTreeMap::new();
+            let block_uncond = uncond_blocks.contains(&n);
+            for inst in cfg.blocks[n].insts(self.entry) {
+                let Some(dst_op) = inst.operands.first() else {
+                    continue;
+                };
+                if inst.opcode == "setp" || inst.has_modifier("pred") {
+                    collect_dst_names(dst_op, &mut all_modified_preds);
+                    continue;
+                }
+                match dst_op {
+                    Operand::Reg(dst) => {
+                        ssa_delta.retain(|k, (src, _, _)| k != dst && src != dst);
+                        ssa_xor1.retain(|k, src| k != dst && src != dst);
+
+                        all_modified_regs.insert(dst.clone());
+                        let is_uncond_inst = inst.guard.is_none() && block_uncond;
+                        uncond_only
+                            .entry(dst.clone())
+                            .and_modify(|u| *u = *u && is_uncond_inst)
+                            .or_insert(is_uncond_inst);
+
+                        if inst.guard.is_none() && inst.opcode == "xor" {
+                            let xor1_src = match (inst.operands.get(1), inst.operands.get(2)) {
+                                (Some(Operand::Reg(s)), Some(Operand::ImmInt(1)))
+                                | (Some(Operand::ImmInt(1)), Some(Operand::Reg(s))) => Some(s),
+                                _ => None,
+                            };
+                            if let Some(s) = xor1_src {
+                                if s == dst && is_uncond_inst {
+                                    record_parity_toggle(&mut parity_toggles, dst);
+                                    step_by_reg.insert(dst.clone(), None);
+                                    continue;
+                                } else if block_uncond && s != dst {
+                                    ssa_xor1.insert(dst.clone(), s.clone());
+                                    parity_toggles.insert(dst.clone(), None);
+                                    step_by_reg.insert(dst.clone(), None);
+                                    continue;
+                                }
+                            }
+                        }
+
+                        if inst.guard.is_none()
+                            && inst.opcode == "mov"
+                            && block_uncond
+                            && let Some(Operand::Reg(tmp)) = inst.operands.get(1)
+                            && let Some(orig_src) = ssa_xor1.get(tmp)
+                            && orig_src == dst
+                        {
+                            record_parity_toggle(&mut parity_toggles, dst);
+                            step_by_reg.insert(dst.clone(), None);
+                            continue;
+                        }
+
+                        parity_toggles.insert(dst.clone(), None);
+
+                        if inst.guard.is_none() && is_integer_ptx_inst(inst) {
+                            let upd_repr = parse_iv_repr(inst);
+                            let mut matched_self: Option<i64> = None;
+                            let mut matched_ssa: Option<(String, i64)> = None;
+
+                            if inst.opcode == "add" {
+                                match (inst.operands.get(1), inst.operands.get(2)) {
+                                    (Some(Operand::Reg(s)), Some(Operand::ImmInt(c)))
+                                    | (Some(Operand::ImmInt(c)), Some(Operand::Reg(s))) => {
+                                        if s == dst {
+                                            matched_self = Some(*c);
+                                        } else if block_uncond {
+                                            matched_ssa = Some((s.clone(), *c));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            } else if inst.opcode == "sub"
+                                && let (Some(Operand::Reg(s)), Some(Operand::ImmInt(c))) =
+                                    (inst.operands.get(1), inst.operands.get(2))
+                                && let Some(neg_c) = c.checked_neg()
+                            {
+                                if s == dst {
+                                    matched_self = Some(neg_c);
+                                } else if block_uncond {
+                                    matched_ssa = Some((s.clone(), neg_c));
+                                }
+                            } else if inst.opcode == "mov"
+                                && block_uncond
+                                && let Some(Operand::Reg(tmp)) = inst.operands.get(1)
+                                && let Some((orig_src, delta, tmp_repr)) = ssa_delta.get(tmp)
+                                && orig_src == dst
+                            {
+                                let d = *delta;
+                                let r = *tmp_repr;
+                                record_iv_step(&mut step_by_reg, dst, d, r);
+                                continue;
+                            }
+
+                            if let Some(step) = matched_self {
+                                record_iv_step(&mut step_by_reg, dst, step, upd_repr);
+                                continue;
+                            }
+                            if let Some((src_reg, delta)) = matched_ssa {
+                                ssa_delta.insert(dst.clone(), (src_reg, delta, upd_repr));
+                                step_by_reg.insert(dst.clone(), None);
+                                continue;
+                            }
+                        }
+
+                        step_by_reg.insert(dst.clone(), None);
+                    }
+                    other => {
+                        collect_dst_names(other, &mut all_modified_regs);
+                    }
+                }
+            }
+        }
+
+        for p in all_modified_preds {
+            env.preds.insert(
+                p,
+                PredVal::Opaque {
+                    scope: VarScope::ThreadLocal,
+                },
+            );
+        }
+
+        for reg in all_modified_regs {
+            let uncond = uncond_only.get(&reg).copied().unwrap_or(false);
+            if uncond
+                && parity_toggles.get(&reg) == Some(&Some(1))
+                && let Some((init_e, _)) = env.regs.get(&reg).and_then(|v| self.sym_as_linear(v))
+                && let Some(init_c @ (0 | 1)) = expr_as_const(&init_e)
+            {
+                let tv =
+                    self.var_table
+                        .fresh("loop_toggle", VarUniformity::Cta, Some(0), Some(1), None);
+                toggle_candidates.push((tv, init_c));
+                env.regs.insert(
+                    reg,
+                    SymVal::ParityToggle {
+                        var_id: tv,
+                        flipped: init_c != 0,
+                    },
+                );
+                continue;
+            }
+            let prev = env.regs.get(&reg).cloned();
+            if let Some(Some((step, upd_repr))) = step_by_reg.get(&reg).copied()
+                && step != 0
+            {
+                match prev {
+                    Some(SymVal::Linear {
+                        expr: init_e,
+                        width: init_w,
+                    }) => {
+                        let scope = expr_scope(&init_e);
+                        let init_const = expr_as_const(&init_e);
+                        let (min_v, max_v, mult) = if step > 0 {
+                            let safe_mult = if uncond
+                                && let Some(ic) = init_const
+                                && ic % step == 0
+                            {
+                                Some(step)
+                            } else {
+                                None
+                            };
+                            let mn = if let Some(ic) = init_const {
+                                Some(ic)
+                            } else if self.var_table.expr_is_provably_nonneg(&init_e) {
+                                Some(0)
+                            } else {
+                                None
+                            };
+                            (mn, None, safe_mult)
+                        } else {
+                            let mn = if upd_repr.is_some_and(IvRepr::is_unsigned)
+                                && self.var_table.expr_is_provably_nonneg(&init_e)
+                            {
+                                Some(0)
+                            } else {
+                                None
+                            };
+                            (mn, init_const, None)
+                        };
+                        let iv = self.var_table.fresh(
+                            "loop_iv",
+                            VarUniformity::from_scope(scope),
+                            min_v,
+                            max_v,
+                            mult,
+                        );
+                        all_loop_iv_ids.insert(iv);
+                        if step > 0 {
+                            self.var_table.add_cmp(LinearCmp {
+                                lhs: expr_var(iv, scope),
+                                op: CmpOp::Ge,
+                                rhs: init_e.duplicate(),
+                            });
+                        } else {
+                            self.var_table.add_cmp(LinearCmp {
+                                lhs: expr_var(iv, scope),
+                                op: CmpOp::Le,
+                                rhs: init_e.duplicate(),
+                            });
+                        }
+                        if uncond {
+                            iv_candidates.push(LoopIvCandidate {
+                                iv_var_id: iv,
+                                iv_scope: scope,
+                                init: init_e.duplicate(),
+                                step,
+                                upd_repr,
+                            });
+                        }
+                        recorded_ivs.insert(reg.clone(), (init_e, step, iv));
+                        env.regs.insert(
+                            reg,
+                            SymVal::Linear {
+                                expr: expr_var(iv, scope),
+                                width: init_w,
+                            },
+                        );
+                        continue;
+                    }
+                    Some(SymVal::GlobalPtr {
+                        buf_id,
+                        byte_offset: Some(bo),
+                        row_col,
+                        addr_width,
+                        slot_expr,
+                    }) => {
+                        let scope = expr_scope(&bo);
+                        let iter_var = self.var_table.fresh(
+                            "ptr_iter",
+                            VarUniformity::from_scope(scope),
+                            Some(0),
+                            None,
+                            None,
+                        );
+                        all_loop_iv_ids.insert(iter_var);
+                        let delta = expr_scale(&expr_var(iter_var, scope), step);
+                        let next_off = expr_add(&bo, &delta);
+                        let elem_b = i64::from(
+                            self.buffers_by_id
+                                .get(&buf_id)
+                                .map(|m| m.elem_bytes)
+                                .unwrap_or(1),
+                        );
+                        let next_rc = row_col.and_then(|(r, c)| {
+                            expr_div_exact(&delta, elem_b).map(|dc| (r, expr_add(&c, &dc)))
+                        });
+                        env.regs.insert(
+                            reg,
+                            SymVal::GlobalPtr {
+                                buf_id,
+                                byte_offset: Some(next_off),
+                                row_col: next_rc,
+                                addr_width,
+                                slot_expr,
+                            },
+                        );
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            let scope = sym_scope_opt(prev.as_ref());
+            env.regs.insert(reg, SymVal::Opaque { scope });
+        }
+        (
+            recorded_ivs,
+            iv_candidates,
+            all_loop_iv_ids,
+            toggle_candidates,
+        )
+    }
+
+    fn emit_guarded_if(
+        &self,
+        site_id: u32,
+        pred: &PredVal,
+        then_body: Vec<CoreStmt>,
+        else_body: Vec<CoreStmt>,
+        out: &mut Vec<CoreStmt>,
+    ) {
+        if then_body.is_empty() && else_body.is_empty() {
+            return;
+        }
+        // `ElectOne` recognition: supports both single `Cmp(Eq)` AND bounded conjunctions
+        // (e.g., `warpid == 0 && laneid == 0`, `tid.x == 0 && tid.y == 0`) via exact bijection folding!
+        if else_body.is_empty() && body_contains_elect_one_op(&then_body) {
+            if let Some(folded) = fold_bounded_eq_conjunction(pred, &self.var_table) {
+                out.push(CoreStmt::ElectOne {
+                    site_id,
+                    guard: folded,
+                    body: then_body,
+                });
+                return;
+            }
+            if let PredVal::Cmp(cmp) = pred
+                && matches!(cmp.op, CmpOp::Eq)
+            {
+                out.push(CoreStmt::ElectOne {
+                    site_id,
+                    guard: cmp.duplicate(),
+                    body: then_body,
+                });
+                return;
+            }
+        }
+        if then_body.is_empty() && body_contains_elect_one_op(&else_body) {
+            let neg = pred.negated();
+            if let Some(folded) = fold_bounded_eq_conjunction(&neg, &self.var_table) {
+                out.push(CoreStmt::ElectOne {
+                    site_id,
+                    guard: folded,
+                    body: else_body,
+                });
+                return;
+            }
+            if let PredVal::Cmp(cmp) = &neg
+                && matches!(cmp.op, CmpOp::Eq)
+            {
+                out.push(CoreStmt::ElectOne {
+                    site_id,
+                    guard: cmp.duplicate(),
+                    body: else_body,
+                });
+                return;
+            }
+        }
+
+        // Decompose `if (a && b) { then }` (empty else) into nested `If(a, [If(b, then)])`.
+        if else_body.is_empty() {
+            if let PredVal::And(a, b) = pred {
+                let mut inner = Vec::new();
+                self.emit_guarded_if(site_id, b, then_body, Vec::new(), &mut inner);
+                self.emit_guarded_if(site_id, a, inner, Vec::new(), out);
+                return;
+            }
+            if is_pure_return_body(&then_body)
+                && let PredVal::Or(a, b) = pred
+            {
+                self.emit_guarded_if(
+                    site_id,
+                    a,
+                    vec![CoreStmt::Inst {
+                        site_id,
+                        inst: CoreInst::Return,
+                    }],
+                    Vec::new(),
+                    out,
+                );
+                self.emit_guarded_if(
+                    site_id,
+                    b,
+                    vec![CoreStmt::Inst {
+                        site_id,
+                        inst: CoreInst::Return,
+                    }],
+                    Vec::new(),
+                    out,
+                );
+                return;
+            }
+        }
+        if then_body.is_empty() {
+            let neg = pred.negated();
+            self.emit_guarded_if(site_id, &neg, else_body, Vec::new(), out);
+            return;
+        }
+
+        let cond = pred_to_branch_cond(pred);
+        out.push(CoreStmt::If {
+            site_id,
+            cond,
+            then_body,
+            else_body,
+        });
+    }
+}
+
+fn pred_to_branch_cond(pred: &PredVal) -> BranchCond {
+    match pred {
+        PredVal::Cmp(c) => BranchCond::linear(c.duplicate()),
+        PredVal::Const(true) => BranchCond {
+            when_true: Vec::new(),
+            when_false: vec![LinearCmp {
+                lhs: expr_const(0),
+                op: CmpOp::Eq,
+                rhs: expr_const(1),
+            }],
+            residual_scope: VarScope::CtaUniform,
+            exact_partition: false,
+        },
+        PredVal::Const(false) => BranchCond {
+            when_true: vec![LinearCmp {
+                lhs: expr_const(0),
+                op: CmpOp::Eq,
+                rhs: expr_const(1),
+            }],
+            when_false: Vec::new(),
+            residual_scope: VarScope::CtaUniform,
+            exact_partition: false,
+        },
+        PredVal::And(a, b) => {
+            if matches!(a.as_ref(), PredVal::Const(true)) {
+                return pred_to_branch_cond(b);
+            }
+            if matches!(b.as_ref(), PredVal::Const(true)) {
+                return pred_to_branch_cond(a);
+            }
+            let mut when_true = Vec::new();
+            push_pred_guards(pred, &mut when_true);
+            let mut when_false = Vec::new();
+            push_pred_guards(&pred.negated(), &mut when_false);
+            BranchCond {
+                when_true,
+                when_false,
+                residual_scope: if pred.is_cta_uniform() {
+                    VarScope::CtaUniform
+                } else {
+                    VarScope::ThreadLocal
+                },
+                exact_partition: false,
+            }
+        }
+        PredVal::Or(a, b) => {
+            if matches!(a.as_ref(), PredVal::Const(false)) {
+                return pred_to_branch_cond(b);
+            }
+            if matches!(b.as_ref(), PredVal::Const(false)) {
+                return pred_to_branch_cond(a);
+            }
+            let mut when_true = Vec::new();
+            push_pred_guards(pred, &mut when_true);
+            let mut when_false = Vec::new();
+            push_pred_guards(&pred.negated(), &mut when_false);
+            BranchCond {
+                when_true,
+                when_false,
+                residual_scope: if pred.is_cta_uniform() {
+                    VarScope::CtaUniform
+                } else {
+                    VarScope::ThreadLocal
+                },
+                exact_partition: false,
+            }
+        }
+        PredVal::Opaque { scope } => {
+            if *scope == VarScope::CtaUniform {
+                BranchCond::opaque_cta_uniform()
+            } else {
+                BranchCond::opaque_non_uniform()
+            }
+        }
+    }
+}
+
+fn body_contains_elect_one_op(stmts: &[CoreStmt]) -> bool {
+    for st in stmts {
+        match st {
+            CoreStmt::Inst { inst, .. } => {
+                if matches!(
+                    inst,
+                    CoreInst::MbarrierInit { .. }
+                        | CoreInst::MbarrierInitFence
+                        | CoreInst::MbarrierArriveExpectTx { .. }
+                        | CoreInst::ClusterStoreAsync { .. }
+                        | CoreInst::TmaLoad { .. }
+                        | CoreInst::TmaStore { .. }
+                        | CoreInst::BulkCommit
+                        | CoreInst::BulkWaitGroup { .. }
+                ) {
+                    return true;
+                }
+            }
+            CoreStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if body_contains_elect_one_op(then_body) || body_contains_elect_one_op(else_body) {
+                    return true;
+                }
+            }
+            CoreStmt::Loop { body, .. } | CoreStmt::ElectOne { body, .. } => {
+                if body_contains_elect_one_op(body) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn body_contains_loop_sync(stmts: &[CoreStmt]) -> bool {
+    for st in stmts {
+        match st {
+            CoreStmt::Inst { inst, .. } => {
+                if matches!(
+                    inst,
+                    CoreInst::BarSync
+                        | CoreInst::ClusterBarrierArrive
+                        | CoreInst::ClusterBarrierWait
+                        | CoreInst::MbarrierTryWait { .. }
+                        | CoreInst::BulkWaitGroup { .. }
+                        | CoreInst::CpAsyncWaitGroup { .. }
+                ) {
+                    return true;
+                }
+            }
+            CoreStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if body_contains_loop_sync(then_body) || body_contains_loop_sync(else_body) {
+                    return true;
+                }
+            }
+            CoreStmt::Loop { body, .. } | CoreStmt::ElectOne { body, .. } => {
+                if body_contains_loop_sync(body) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn collect_stmt_site_ids(stmts: &[CoreStmt], out: &mut BTreeSet<u32>) {
+    for st in stmts {
+        match st {
+            CoreStmt::Inst { site_id, .. } => {
+                out.insert(*site_id);
+            }
+            CoreStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_stmt_site_ids(then_body, out);
+                collect_stmt_site_ids(else_body, out);
+            }
+            CoreStmt::Loop { body, .. } | CoreStmt::ElectOne { body, .. } => {
+                collect_stmt_site_ids(body, out);
+            }
+        }
+    }
+}
+
+fn expr_mentions_var(e: &LinearExpr, var_id: u32) -> bool {
+    e.terms.iter().any(|t| t.var_id == var_id)
+}
+
+fn cmp_mentions_var(c: &LinearCmp, var_id: u32) -> bool {
+    expr_mentions_var(&c.lhs, var_id) || expr_mentions_var(&c.rhs, var_id)
+}
+
+fn stmts_mention_var(stmts: &[CoreStmt], var_id: u32) -> bool {
+    for st in stmts {
+        match st {
+            CoreStmt::Inst { inst, .. } => {
+                let hit = match inst {
+                    CoreInst::GlobalLoad { row, col, .. } => {
+                        expr_mentions_var(row, var_id) || expr_mentions_var(col, var_id)
+                    }
+                    CoreInst::GlobalStore {
+                        row,
+                        col,
+                        slot_expr,
+                        ..
+                    }
+                    | CoreInst::GlobalAtomic {
+                        row,
+                        col,
+                        slot_expr,
+                        ..
+                    } => {
+                        expr_mentions_var(row, var_id)
+                            || expr_mentions_var(col, var_id)
+                            || slot_expr
+                                .as_ref()
+                                .is_some_and(|s| expr_mentions_var(s, var_id))
+                    }
+                    CoreInst::SharedLoad {
+                        byte_offset,
+                        swizzle_row,
+                        ..
+                    }
+                    | CoreInst::SharedStore {
+                        byte_offset,
+                        swizzle_row,
+                        ..
+                    }
+                    | CoreInst::LdMatrix {
+                        byte_offset,
+                        swizzle_row,
+                        ..
+                    } => {
+                        expr_mentions_var(byte_offset, var_id)
+                            || swizzle_row
+                                .as_ref()
+                                .is_some_and(|r| expr_mentions_var(r, var_id))
+                    }
+                    CoreInst::SharedAtomic { byte_offset, .. }
+                    | CoreInst::MbarrierInit { byte_offset, .. } => {
+                        expr_mentions_var(byte_offset, var_id)
+                    }
+                    CoreInst::ClusterStoreAsync {
+                        byte_offset,
+                        swizzle_row,
+                        dest_rank,
+                        ..
+                    } => {
+                        expr_mentions_var(byte_offset, var_id)
+                            || swizzle_row
+                                .as_ref()
+                                .is_some_and(|r| expr_mentions_var(r, var_id))
+                            || dest_rank
+                                .as_ref()
+                                .is_some_and(|r| expr_mentions_var(r, var_id))
+                    }
+                    CoreInst::CpAsync {
+                        src_row,
+                        src_col,
+                        dst_byte_offset,
+                        dst_swizzle_row,
+                        ..
+                    } => {
+                        expr_mentions_var(src_row, var_id)
+                            || expr_mentions_var(src_col, var_id)
+                            || expr_mentions_var(dst_byte_offset, var_id)
+                            || dst_swizzle_row
+                                .as_ref()
+                                .is_some_and(|r| expr_mentions_var(r, var_id))
+                    }
+                    CoreInst::TmaLoad {
+                        span,
+                        dst_byte_offset,
+                        dest_rank,
+                        ..
+                    } => {
+                        tma_span_mentions_var(span, var_id)
+                            || expr_mentions_var(dst_byte_offset, var_id)
+                            || dest_rank
+                                .as_ref()
+                                .is_some_and(|r| expr_mentions_var(r, var_id))
+                    }
+                    CoreInst::TmaStore {
+                        span,
+                        src_byte_offset,
+                        ..
+                    } => {
+                        tma_span_mentions_var(span, var_id)
+                            || expr_mentions_var(src_byte_offset, var_id)
+                    }
+                    CoreInst::MmaSync {
+                        lane_expr,
+                        sfa_row_expr,
+                        sfb_col_expr,
+                        ..
+                    } => {
+                        expr_mentions_var(lane_expr, var_id)
+                            || expr_mentions_var(sfa_row_expr, var_id)
+                            || expr_mentions_var(sfb_col_expr, var_id)
+                    }
+                    _ => false,
+                };
+                if hit {
+                    return true;
+                }
+            }
+            CoreStmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                if cond.when_true.iter().any(|c| cmp_mentions_var(c, var_id))
+                    || cond.when_false.iter().any(|c| cmp_mentions_var(c, var_id))
+                    || stmts_mention_var(then_body, var_id)
+                    || stmts_mention_var(else_body, var_id)
+                {
+                    return true;
+                }
+            }
+            CoreStmt::Loop {
+                cond, bound, body, ..
+            } => {
+                let bound_hit = bound.as_ref().is_some_and(|b| {
+                    expr_mentions_var(&b.bound, var_id) || expr_mentions_var(&b.init, var_id)
+                });
+                if bound_hit
+                    || cond.when_true.iter().any(|c| cmp_mentions_var(c, var_id))
+                    || cond.when_false.iter().any(|c| cmp_mentions_var(c, var_id))
+                    || stmts_mention_var(body, var_id)
+                {
+                    return true;
+                }
+            }
+            CoreStmt::ElectOne { guard, body, .. } => {
+                if cmp_mentions_var(guard, var_id) || stmts_mention_var(body, var_id) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn tma_span_mentions_var(span: &TmaGlobalSpan, var_id: u32) -> bool {
+    match span {
+        TmaGlobalSpan::Linear { row, col, .. } => {
+            expr_mentions_var(row, var_id) || expr_mentions_var(col, var_id)
+        }
+        TmaGlobalSpan::TensorMap { coords, .. } => {
+            coords.iter().any(|c| expr_mentions_var(c, var_id))
+        }
+    }
+}
+
+fn is_pure_return_body(stmts: &[CoreStmt]) -> bool {
+    stmts.len() == 1
+        && matches!(
+            stmts[0],
+            CoreStmt::Inst {
+                inst: CoreInst::Return,
+                ..
+            }
+        )
+}
+
+fn body_always_returns(stmts: &[CoreStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        CoreStmt::Inst {
+            inst: CoreInst::Return,
+            ..
+        } => true,
+        CoreStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => body_always_returns(then_body) && body_always_returns(else_body),
+        _ => false,
+    })
+}
+
+fn cmp_op_implies(have: CmpOp, want: CmpOp) -> bool {
+    match (have, want) {
+        (a, b) if a == b => true,
+        (CmpOp::Lt, CmpOp::Le | CmpOp::Ne) => true,
+        (CmpOp::Gt, CmpOp::Ge | CmpOp::Ne) => true,
+        (CmpOp::Eq, CmpOp::Le | CmpOp::Ge) => true,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IvRepr {
+    U16,
+    S16,
+    U32,
+    S32,
+    U64,
+    S64,
+    B32,
+    B64,
+}
+
+impl IvRepr {
+    fn is_unsigned(self) -> bool {
+        matches!(self, Self::U16 | Self::U32 | Self::U64)
+    }
+
+    fn bounds(self) -> Option<(i64, i64)> {
+        match self {
+            Self::U16 => Some((0, i64::from(u16::MAX))),
+            Self::S16 => Some((i64::from(i16::MIN), i64::from(i16::MAX))),
+            Self::U32 => Some((0, i64::from(u32::MAX))),
+            Self::S32 => Some((i64::from(i32::MIN), i64::from(i32::MAX))),
+            Self::U64 => Some((0, i64::MAX)),
+            Self::S64 => Some((i64::MIN, i64::MAX)),
+            Self::B32 | Self::B64 => None,
+        }
+    }
+
+    fn width_bits(self) -> u32 {
+        match self {
+            Self::U16 | Self::S16 => 16,
+            Self::U32 | Self::S32 | Self::B32 => 32,
+            Self::U64 | Self::S64 | Self::B64 => 64,
+        }
+    }
+}
+
+pub(super) fn parse_iv_repr(inst: &PtxInst) -> Option<IvRepr> {
+    for m in &inst.modifiers {
+        match m.as_str() {
+            "u16" => return Some(IvRepr::U16),
+            "s16" => return Some(IvRepr::S16),
+            "u32" => return Some(IvRepr::U32),
+            "s32" => return Some(IvRepr::S32),
+            "u64" => return Some(IvRepr::U64),
+            "s64" => return Some(IvRepr::S64),
+            "b32" => return Some(IvRepr::B32),
+            "b64" => return Some(IvRepr::B64),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn intersect_iv_reprs(upd: Option<IvRepr>, cmp: Option<IvRepr>) -> Option<(i64, i64)> {
+    let upd_r = upd?;
+    let cmp_r = cmp?;
+    let eff_cmp = match cmp_r {
+        IvRepr::B32 | IvRepr::B64 => {
+            if cmp_r.width_bits() == upd_r.width_bits() {
+                upd_r
+            } else {
+                return None;
+            }
+        }
+        other => other,
+    };
+    let eff_upd = match upd_r {
+        IvRepr::B32 | IvRepr::B64 => {
+            if upd_r.width_bits() == eff_cmp.width_bits() {
+                eff_cmp
+            } else {
+                return None;
+            }
+        }
+        other => other,
+    };
+    let (u_lo, u_hi) = eff_upd.bounds()?;
+    let (c_lo, c_hi) = eff_cmp.bounds()?;
+    let lo = u_lo.max(c_lo);
+    let hi = u_hi.min(c_hi);
+    (lo <= hi).then_some((lo, hi))
+}
+
+struct LoopIvCandidate {
+    iv_var_id: u32,
+    iv_scope: VarScope,
+    init: LinearExpr,
+    step: i64,
+    upd_repr: Option<IvRepr>,
+}
+
+fn record_parity_toggle(parity_toggles: &mut BTreeMap<String, Option<u32>>, dst: &str) {
+    parity_toggles
+        .entry(dst.to_string())
+        .and_modify(|prev| {
+            *prev = match *prev {
+                Some(cnt) => cnt.checked_add(1),
+                None => None,
+            };
+        })
+        .or_insert(Some(1));
+}
+
+fn record_iv_step(
+    step_by_reg: &mut BTreeMap<String, Option<(i64, Option<IvRepr>)>>,
+    dst: &str,
+    step: i64,
+    upd_repr: Option<IvRepr>,
+) {
+    step_by_reg
+        .entry(dst.to_string())
+        .and_modify(|prev| {
+            *prev = match *prev {
+                Some((a, prev_repr))
+                    if a.signum() == step.signum() && a != 0 && prev_repr == upd_repr =>
+                {
+                    a.checked_add(step).map(|s| (s, prev_repr))
+                }
+                _ => None,
+            };
+        })
+        .or_insert(Some((step, upd_repr)));
+}
+
+/// Computes blocks inside `loop_nodes` guaranteed to execute exactly once on every taken back-edge
+/// iteration (strictly outside inner loops and dominating every latch via `cfg.dom`).
+fn compute_uncond_body_blocks(
+    cfg: &Cfg,
+    header: usize,
+    body_start: usize,
+    loop_nodes: &BTreeSet<usize>,
+    include_header: bool,
+) -> BTreeSet<usize> {
+    let mut inner_loop_nodes: BTreeSet<usize> = BTreeSet::new();
+    for (&ih, inodes) in &cfg.loops {
+        if ih != header && loop_nodes.contains(&ih) {
+            inner_loop_nodes.extend(inodes.iter().copied());
+        }
+    }
+    let latches: Vec<usize> = cfg
+        .back_edges
+        .iter()
+        .filter_map(|&(u, h)| (h == header && loop_nodes.contains(&u)).then_some(u))
+        .collect();
+    if latches.is_empty() || !loop_nodes.contains(&body_start) {
+        return BTreeSet::new();
+    }
+    loop_nodes
+        .iter()
+        .copied()
+        .filter(|&cand| {
+            (include_header || cand != header)
+                && !inner_loop_nodes.contains(&cand)
+                && latches.iter().all(|&l| cfg.dom[l].contains(&cand))
+        })
+        .collect()
+}
+
+fn collect_pred_conjuncts(pred: &PredVal, out: &mut Vec<LinearCmp>) {
+    match pred {
+        PredVal::Cmp(c) => out.push(c.duplicate()),
+        PredVal::And(a, b) => {
+            collect_pred_conjuncts(a, out);
+            collect_pred_conjuncts(b, out);
+        }
+        PredVal::Const(_) | PredVal::Or(_, _) | PredVal::Opaque { .. } => {}
+    }
+}
+
+fn flip_cmp_op(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Eq => CmpOp::Eq,
+        CmpOp::Ne => CmpOp::Ne,
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Ge => CmpOp::Le,
+    }
+}
+
+fn build_do_while_body_guard(b: &LoopBound) -> Option<LinearCmp> {
+    let lhs = LinearExpr {
+        terms: vec![LinearTerm {
+            coeff: b.iv_coeff,
+            var_id: b.iv_var_id,
+            scope: b.iv_scope,
+        }],
+        constant: 0,
+    };
+    if matches!(b.op, CmpOp::Ne) {
+        let op = if b.step > 0 { CmpOp::Le } else { CmpOp::Ge };
+        Some(LinearCmp {
+            lhs,
+            op,
+            rhs: b.bound.duplicate(),
+        })
+    } else {
+        let shift = b.iv_coeff.checked_mul(b.step)?;
+        let shifted_const = b.bound.constant.checked_add(shift)?;
+        let rhs = LinearExpr {
+            terms: b.bound.terms.clone(),
+            constant: shifted_const,
+        };
+        Some(LinearCmp { lhs, op: b.op, rhs })
+    }
+}
+
+fn extract_loop_bound(
+    cont_pred: &PredVal,
+    cmp_reprs: &[(LinearCmp, Option<IvRepr>)],
+    iv_candidates: &[LoopIvCandidate],
+    all_loop_iv_ids: &BTreeSet<u32>,
+    toggle_var_id: Option<u32>,
+) -> Option<LoopBound> {
+    let mut conjuncts = Vec::new();
+    collect_pred_conjuncts(cont_pred, &mut conjuncts);
+
+    for cmp in &conjuncts {
+        let cmp_repr = cmp_reprs
+            .iter()
+            .rev()
+            .find(|(hc, _)| hc == cmp)
+            .and_then(|(_, r)| *r);
+        let diff = expr_sub(&cmp.lhs, &cmp.rhs);
+        for cand in iv_candidates {
+            let mut iv_coeff: i64 = 0;
+            let mut rest_terms = Vec::new();
+            let mut coeff_ok = true;
+            for t in &diff.terms {
+                if t.var_id == cand.iv_var_id {
+                    match iv_coeff.checked_add(t.coeff) {
+                        Some(v) => iv_coeff = v,
+                        None => {
+                            coeff_ok = false;
+                            break;
+                        }
+                    }
+                } else {
+                    rest_terms.push(*t);
+                }
+            }
+            if !coeff_ok || iv_coeff == 0 {
+                continue;
+            }
+            let (norm_coeff, norm_op, bound_expr) = if iv_coeff > 0 {
+                let mut neg_terms = Vec::with_capacity(rest_terms.len());
+                let mut neg_ok = true;
+                for t in rest_terms {
+                    match t.coeff.checked_neg() {
+                        Some(nc) => neg_terms.push(LinearTerm {
+                            coeff: nc,
+                            var_id: t.var_id,
+                            scope: t.scope,
+                        }),
+                        None => {
+                            neg_ok = false;
+                            break;
+                        }
+                    }
+                }
+                let Some(neg_const) = diff.constant.checked_neg() else {
+                    continue;
+                };
+                if !neg_ok {
+                    continue;
+                }
+                (
+                    iv_coeff,
+                    cmp.op,
+                    LinearExpr {
+                        terms: neg_terms,
+                        constant: neg_const,
+                    },
+                )
+            } else {
+                let Some(pos_coeff) = iv_coeff.checked_neg() else {
+                    continue;
+                };
+                (
+                    pos_coeff,
+                    flip_cmp_op(cmp.op),
+                    LinearExpr {
+                        terms: rest_terms,
+                        constant: diff.constant,
+                    },
+                )
+            };
+
+            if matches!(norm_op, CmpOp::Eq) {
+                continue;
+            }
+            if bound_expr
+                .terms
+                .iter()
+                .any(|t| all_loop_iv_ids.contains(&t.var_id))
+            {
+                continue;
+            }
+            if cand.init.terms.iter().any(|t| t.var_id == cand.iv_var_id) {
+                continue;
+            }
+            let Some((min_repr, max_repr)) = intersect_iv_reprs(cand.upd_repr, cmp_repr) else {
+                continue;
+            };
+            return Some(LoopBound {
+                iv_var_id: cand.iv_var_id,
+                iv_scope: cand.iv_scope,
+                iv_coeff: norm_coeff,
+                op: norm_op,
+                bound: bound_expr,
+                init: cand.init.duplicate(),
+                step: cand.step,
+                min_repr,
+                max_repr,
+                body_guard: None,
+                toggle_var_id,
+            });
+        }
+    }
+    None
+}

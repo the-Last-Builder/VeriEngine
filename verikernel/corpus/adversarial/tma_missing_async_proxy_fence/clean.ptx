@@ -1,0 +1,42 @@
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry k(
+    .param .u64 x,
+    .param .align 64 .b8 tmap_y[128],
+    .param .u32 n_rows
+)
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<6>;
+    .reg .f32 %f<4>;
+    .shared .align 128 .b8 tile[128];
+    ld.param.u64 %rd0, [x];
+    ld.param.u32 %r0, [n_rows];
+    mov.u32 %r1, %ctaid.x;
+    setp.ge.u32 %p0, %r1, %r0;
+    @%p0 bra L_DONE;
+    mov.u32 %r2, %tid.x;
+    mul.wide.u32 %rd1, %r1, 128;
+    mad.wide.u32 %rd2, %r2, 4, %rd1;
+    add.u64 %rd3, %rd0, %rd2;
+    ld.global.f32 %f0, [%rd3];
+    mul.f32 %f1, %f0, 0f40000000;
+    mov.u32 %r3, tile;
+    mul.lo.u32 %r4, %r2, 4;
+    add.u32 %r5, %r3, %r4;
+    st.shared.f32 [%r5], %f1;
+    bar.sync 0;
+    fence.proxy.async.shared::cta;
+    mov.u64 %rd4, tmap_y;
+    elect.sync _|%p1, 0xffffffff;
+    @!%p1 bra L_AFTER_S2G;
+    cp.async.bulk.tensor.2d.global.shared::cta.tile.bulk_group [%rd4, {0, %r1}], [%r3];
+    cp.async.bulk.commit_group;
+    cp.async.bulk.wait_group 0;
+L_AFTER_S2G:
+    bar.sync 0;
+L_DONE:
+    ret;
+}
