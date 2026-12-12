@@ -17,4 +17,4 @@ pub use lower::{
     resolve_entry_params,
 };
 pub use parser::{ParseError, parse_ptx};
-pub use sym::{VarInfo, VarTable};
+pub use sym::{VarInfo, VarTable, VarUniformity};

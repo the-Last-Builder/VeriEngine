@@ -145,6 +145,7 @@ pub fn synthesize_flagship_inputs(
                 shape,
                 access,
                 null_slot_protected,
+                elem_invariant: _,
             } => {
                 let mut total_elems: usize = 1;
                 for tok in shape {

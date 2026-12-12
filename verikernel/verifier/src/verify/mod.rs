@@ -573,8 +573,14 @@ fn describe_violation(kind: ViolationKind) -> String {
         ViolationKind::SharedMemoryDataRace => {
             "shared-memory RAW/WAR hazard without an intervening bar.sync"
         }
+        ViolationKind::SharedMemoryUninitializedRead => {
+            "shared-memory region read before must-initialization on all reaching control-flow paths"
+        }
         ViolationKind::LoopStateNotInductive => {
             "async/shared-memory synchronization state is not inductive across loop iterations"
+        }
+        ViolationKind::LoopTerminationUnproved => {
+            "loop lacks a verified monotonic induction variable and termination bound"
         }
         ViolationKind::InvalidMmaAccumulatorDtype => {
             "MMA accumulator dtype violates sm_120a precision requirements"
@@ -641,6 +647,35 @@ fn describe_obligation(
             format!(
                 "concurrent shared-memory writes in region#{region_id} may overlap across threads"
             ),
+        ),
+        ArithObligation::SharedReadInitialized {
+            site_id, region_id, ..
+        } => (
+            Domain::Memory,
+            "SharedReadInitialized",
+            *site_id,
+            format!("shared-memory read in region#{region_id} may access uninitialized bytes"),
+        ),
+        ArithObligation::GlobalAccessDisjoint {
+            site_id,
+            buf_id,
+            is_waw,
+            ..
+        } => (
+            Domain::Memory,
+            "GlobalAccessDisjoint",
+            *site_id,
+            format!(
+                "concurrent global {} access on `{}` may race across threads/CTAs",
+                if *is_waw { "write-write" } else { "read-write" },
+                bname(*buf_id)
+            ),
+        ),
+        ArithObligation::LoopTerminates { site_id, .. } => (
+            Domain::Sync,
+            "LoopTerminates",
+            *site_id,
+            "loop termination or non-wraparound bound failed dual-SMT verification".to_string(),
         ),
         ArithObligation::ElectOneUnique { site_id, .. } => (
             Domain::Sync,

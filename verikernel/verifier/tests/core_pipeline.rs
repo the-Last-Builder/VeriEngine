@@ -53,6 +53,7 @@ fn vec_add_spec() -> OpSpec {
                 shape: vec!["rows".to_string(), "32".to_string()],
                 access: BufferAccess::In,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
             ParamSpec::Buffer {
                 name: "y".to_string(),
@@ -60,6 +61,7 @@ fn vec_add_spec() -> OpSpec {
                 shape: vec!["rows".to_string(), "32".to_string()],
                 access: BufferAccess::Out,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
             ParamSpec::Scalar {
                 name: "n_rows".to_string(),
@@ -232,6 +234,7 @@ L_DONE:
         shape: vec!["rows".to_string(), "3".to_string(), "32".to_string()],
         access: BufferAccess::Out,
         null_slot_protected: true,
+        elem_invariant: None,
     };
     let ptx_3d_slot = r#"
 .version 8.7
@@ -362,6 +365,8 @@ fn frontend_tcb_fail_closed_regressions() {
     and.b32 %r8, %r0, 7;
     shl.b32 %r8, %r8, 4;
     xor.b32 %r9, %r3, %r8;
+    st.shared.v4.u32 [%r9], {%r0, %r0, %r0, %r0};
+    bar.sync 0;
     ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r4, %r5, %r6, %r7}, [%r9];
     ret;
 }
@@ -513,6 +518,7 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 shape: vec!["M".to_string(), "K".to_string()],
                 access: BufferAccess::In,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
             ParamSpec::Buffer {
                 name: "b".to_string(),
@@ -520,6 +526,7 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 shape: vec!["N".to_string(), "K".to_string()],
                 access: BufferAccess::In,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
             ParamSpec::Buffer {
                 name: "sa".to_string(),
@@ -527,6 +534,7 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 shape: vec!["M".to_string(), "1".to_string()],
                 access: BufferAccess::In,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
             ParamSpec::Buffer {
                 name: "sb".to_string(),
@@ -534,6 +542,7 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 shape: vec!["N".to_string(), "1".to_string()],
                 access: BufferAccess::In,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
             ParamSpec::Buffer {
                 name: "c".to_string(),
@@ -541,6 +550,7 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 shape: vec!["M".to_string(), "N".to_string()],
                 access: BufferAccess::Out,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
         ],
         numerics: NumericsPolicy {
@@ -616,6 +626,7 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 shape: vec!["Q".to_string(), "D".to_string()],
                 access: BufferAccess::In,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
             ParamSpec::Buffer {
                 name: "k".to_string(),
@@ -623,6 +634,7 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 shape: vec!["KV".to_string(), "D".to_string()],
                 access: BufferAccess::In,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
             ParamSpec::Buffer {
                 name: "v".to_string(),
@@ -630,6 +642,7 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 shape: vec!["KV".to_string(), "D".to_string()],
                 access: BufferAccess::In,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
             ParamSpec::Buffer {
                 name: "out".to_string(),
@@ -637,6 +650,7 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 shape: vec!["Q".to_string(), "D".to_string()],
                 access: BufferAccess::Out,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
         ],
         numerics: NumericsPolicy {
@@ -715,6 +729,7 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 shape: vec!["T".to_string(), "H".to_string()],
                 access: BufferAccess::In,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
             ParamSpec::Buffer {
                 name: "w".to_string(),
@@ -722,6 +737,7 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 shape: vec!["H".to_string(), "2".to_string()],
                 access: BufferAccess::In,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
             ParamSpec::Buffer {
                 name: "state".to_string(),
@@ -729,6 +745,7 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 shape: vec!["S".to_string(), "1".to_string(), "H".to_string()],
                 access: BufferAccess::InOut,
                 null_slot_protected: true,
+                elem_invariant: None,
             },
             ParamSpec::Buffer {
                 name: "slot_ids".to_string(),
@@ -736,6 +753,7 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 shape: vec!["T".to_string()],
                 access: BufferAccess::In,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
             ParamSpec::Buffer {
                 name: "positions".to_string(),
@@ -743,6 +761,7 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 shape: vec!["T".to_string()],
                 access: BufferAccess::In,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
             ParamSpec::Buffer {
                 name: "y".to_string(),
@@ -750,6 +769,7 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 shape: vec!["T".to_string(), "H".to_string()],
                 access: BufferAccess::Out,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
         ],
         numerics: NumericsPolicy {

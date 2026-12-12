@@ -104,6 +104,18 @@ pub open spec fn linear_expr_eq(a: LinearExpr, b: LinearExpr) -> bool {
     a.constant == b.constant && a.terms@ == b.terms@
 }
 
+pub open spec fn opt_linear_expr_eq(a: Option<LinearExpr>, b: Option<LinearExpr>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => linear_expr_eq(x, y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+pub open spec fn expr_free_of_var_spec(e: &LinearExpr, var_id: u32) -> bool {
+    forall|i: int| #![trigger e.terms@[i]] 0 <= i < e.terms@.len() ==> e.terms@[i].var_id != var_id
+}
+
 pub open spec fn linear_cmp_eq(a: LinearCmp, b: LinearCmp) -> bool {
     linear_expr_eq(a.lhs, b.lhs) && a.op == b.op && linear_expr_eq(a.rhs, b.rhs)
 }
@@ -160,6 +172,27 @@ impl LinearExpr {
         true
     }
 
+    pub fn free_of_var(&self, var_id: u32) -> (res: bool)
+        ensures
+            res == expr_free_of_var_spec(self, var_id),
+    {
+        let mut i: usize = 0;
+        while i < self.terms.len()
+            invariant
+                0 <= i <= self.terms@.len(),
+                forall|j: int|
+                    #![trigger self.terms@[j]]
+                    0 <= j < i ==> self.terms@[j].var_id != var_id,
+            decreases self.terms@.len() - i,
+        {
+            if self.terms[i].var_id == var_id {
+                return false;
+            }
+            i = i + 1;
+        }
+        true
+    }
+
     pub fn duplicate(&self) -> (res: Self)
         ensures
             linear_expr_eq(res, *self),
@@ -180,6 +213,16 @@ impl LinearExpr {
             assert(out@ =~= self.terms@);
         }
         LinearExpr { terms: out, constant: self.constant }
+    }
+}
+
+pub fn dup_opt_linear_expr(e: &Option<LinearExpr>) -> (res: Option<LinearExpr>)
+    ensures
+        opt_linear_expr_eq(res, *e),
+{
+    match e {
+        Some(v) => Some(v.duplicate()),
+        None => None,
     }
 }
 
@@ -351,9 +394,29 @@ pub enum CoreInst {
         /// Optional slot-index expression checked non-zero for `null_slot_protected` buffers.
         slot_expr: Option<LinearExpr>,
     },
-    SharedLoad { region_id: u32, byte_offset: LinearExpr, width_bytes: u32 },
-    SharedStore { region_id: u32, byte_offset: LinearExpr, width_bytes: u32 },
-    ClusterStoreAsync { region_id: u32, mb_id: u32, byte_offset: LinearExpr, width_bytes: u32 },
+    SharedLoad {
+        region_id: u32,
+        byte_offset: LinearExpr,
+        width_bytes: u32,
+        swizzle: SwizzleKind,
+        swizzle_row: Option<LinearExpr>,
+    },
+    SharedStore {
+        region_id: u32,
+        byte_offset: LinearExpr,
+        width_bytes: u32,
+        swizzle: SwizzleKind,
+        swizzle_row: Option<LinearExpr>,
+    },
+    ClusterStoreAsync {
+        region_id: u32,
+        mb_id: u32,
+        byte_offset: LinearExpr,
+        width_bytes: u32,
+        swizzle: SwizzleKind,
+        swizzle_row: Option<LinearExpr>,
+        dest_rank: Option<LinearExpr>,
+    },
     CpAsync {
         buf_id: u32,
         src_row: LinearExpr,
@@ -363,6 +426,8 @@ pub enum CoreInst {
         dst_region_id: u32,
         dst_byte_offset: LinearExpr,
         dst_width_bytes: u32,
+        dst_swizzle: SwizzleKind,
+        dst_swizzle_row: Option<LinearExpr>,
     },
     CpAsyncCommit,
     CpAsyncWaitGroup { max_pending: u32 },
@@ -381,8 +446,10 @@ pub enum CoreInst {
         membermask: u32,
         active_lanes_mask: u32,
         swizzle: SwizzleKind,
+        swizzle_row: Option<LinearExpr>,
         tile_rows: u32,
         row_bytes: u32,
+        addr_lanes: u32,
     },
     MmaSync {
         kind: MmaKind,
@@ -401,12 +468,92 @@ pub enum CoreInst {
     Return,
 }
 
+/// Normalized linear induction and continuation-bound witness for a canonical `CoreStmt::Loop`.
+///
+/// Represents a pre-tested loop whose primary unconditionally-updated integer induction variable
+/// `iv_var_id` starts at `init`, advances by `iv_next = iv + step` on every iteration, continues
+/// only while `iv_coeff * iv <op> bound` holds (`iv_coeff > 0`, `op != Eq`), and stays within the
+/// PTX arithmetic representation bounds `[min_repr, max_repr]` without integer wraparound.
+#[derive(PartialEq, Eq, Debug)]
+pub struct LoopBound {
+    pub iv_var_id: u32,
+    pub iv_coeff: i64,
+    pub op: CmpOp,
+    pub bound: LinearExpr,
+    pub init: LinearExpr,
+    pub step: i64,
+    pub min_repr: i64,
+    pub max_repr: i64,
+}
+
+pub open spec fn loop_bound_eq(a: LoopBound, b: LoopBound) -> bool {
+    a.iv_var_id == b.iv_var_id && a.iv_coeff == b.iv_coeff && a.op == b.op && linear_expr_eq(
+        a.bound,
+        b.bound,
+    ) && linear_expr_eq(a.init, b.init) && a.step == b.step && a.min_repr == b.min_repr
+        && a.max_repr == b.max_repr
+}
+
+pub open spec fn loop_bound_valid(b: &LoopBound) -> bool {
+    b.iv_coeff > 0 && b.step != 0 && b.min_repr <= b.max_repr && !matches!(b.op, CmpOp::Eq)
+        && expr_free_of_var_spec(&b.bound, b.iv_var_id) && expr_free_of_var_spec(
+        &b.init,
+        b.iv_var_id,
+    )
+}
+
+impl LoopBound {
+    pub fn duplicate(&self) -> (res: Self)
+        ensures
+            loop_bound_eq(res, *self),
+    {
+        LoopBound {
+            iv_var_id: self.iv_var_id,
+            iv_coeff: self.iv_coeff,
+            op: self.op,
+            bound: self.bound.duplicate(),
+            init: self.init.duplicate(),
+            step: self.step,
+            min_repr: self.min_repr,
+            max_repr: self.max_repr,
+        }
+    }
+}
+
+/// Certified completed shared-memory writer footprint snapshot for `SharedReadInitialized`.
+#[derive(PartialEq, Eq, Debug)]
+pub struct SharedWriteSpec {
+    pub site_id: u32,
+    pub byte_offset: LinearExpr,
+    pub width_bytes: u32,
+    pub swizzle: SwizzleKind,
+    pub swizzle_row: Option<LinearExpr>,
+    pub guards: Vec<LinearCmp>,
+    pub is_cluster: bool,
+    pub dest_rank: Option<LinearExpr>,
+}
+
+impl SharedWriteSpec {
+    pub fn duplicate(&self) -> (res: Self) {
+        SharedWriteSpec {
+            site_id: self.site_id,
+            byte_offset: self.byte_offset.duplicate(),
+            width_bytes: self.width_bytes,
+            swizzle: self.swizzle,
+            swizzle_row: dup_opt_linear_expr(&self.swizzle_row),
+            guards: duplicate_guards(&self.guards),
+            is_cluster: self.is_cluster,
+            dest_rank: dup_opt_linear_expr(&self.dest_rank),
+        }
+    }
+}
+
 /// Structured reducible control-flow statement tree (irreducible CFGs are unrepresentable).
 #[derive(PartialEq, Eq, Debug)]
 pub enum CoreStmt {
     Inst { site_id: u32, inst: CoreInst },
     If { site_id: u32, cond: BranchCond, then_body: Vec<CoreStmt>, else_body: Vec<CoreStmt> },
-    Loop { site_id: u32, cond: BranchCond, body: Vec<CoreStmt> },
+    Loop { site_id: u32, cond: BranchCond, bound: Option<LoopBound>, body: Vec<CoreStmt> },
     /// Elected single-thread section (`if (tid == 0)` / `elect.sync`) emitting `ElectOneUnique`.
     ElectOne { site_id: u32, guard: LinearCmp, body: Vec<CoreStmt> },
 }
@@ -460,7 +607,9 @@ pub enum ViolationKind {
     SharedMemoryInFlightAccess,
     SharedMemoryNeedsBarrier,
     SharedMemoryDataRace,
+    SharedMemoryUninitializedRead,
     LoopStateNotInductive,
+    LoopTerminationUnproved,
     InvalidMmaAccumulatorDtype,
 }
 
@@ -508,13 +657,44 @@ pub enum ArithObligation {
         region_id: u32,
         byte_offset: LinearExpr,
         width_bytes: u32,
+        swizzle: SwizzleKind,
+        swizzle_row: Option<LinearExpr>,
         guards: Vec<LinearCmp>,
         other_byte_offset: LinearExpr,
         other_width_bytes: u32,
+        other_swizzle: SwizzleKind,
+        other_swizzle_row: Option<LinearExpr>,
         other_guards: Vec<LinearCmp>,
         is_cluster: bool,
         require_distinct_threads: bool,
     },
+    SharedReadInitialized {
+        site_id: u32,
+        region_id: u32,
+        byte_offset: LinearExpr,
+        width_bytes: u32,
+        swizzle: SwizzleKind,
+        swizzle_row: Option<LinearExpr>,
+        addr_lanes: Option<u32>,
+        guards: Vec<LinearCmp>,
+        writers: Vec<SharedWriteSpec>,
+    },
+    GlobalAccessDisjoint {
+        site_id: u32,
+        buf_id: u32,
+        row: LinearExpr,
+        col: LinearExpr,
+        width_elems: u32,
+        guards: Vec<LinearCmp>,
+        other_site_id: u32,
+        other_row: LinearExpr,
+        other_col: LinearExpr,
+        other_width_elems: u32,
+        other_guards: Vec<LinearCmp>,
+        is_waw: bool,
+        require_distinct_threads: bool,
+    },
+    LoopTerminates { site_id: u32, bound: LoopBound, guards: Vec<LinearCmp> },
     ElectOneUnique { site_id: u32, guard: LinearCmp, guards: Vec<LinearCmp> },
     MmaScaleMapping {
         site_id: u32,

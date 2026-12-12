@@ -81,6 +81,20 @@ pub enum BufferAccess {
     InOut,
 }
 
+/// Element-level uniqueness precondition on an immutable `in` integer index buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BufferElemInvariant {
+    /// All elements are pairwise distinct (`i != j => buf[i] != buf[j]`).
+    Unique,
+    /// All elements not equal to `value` are pairwise distinct
+    /// (`i != j && buf[i] != value && buf[j] != value => buf[i] != buf[j]`).
+    UniqueExcept {
+        #[serde(default)]
+        value: i64,
+    },
+}
+
 /// Operator parameter declaration (`buffer` or `scalar`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -88,12 +102,15 @@ pub enum ParamSpec {
     Buffer {
         name: String,
         dtype: SpecDType,
-        /// Symbolic shape expressions (e.g. `["tokens", "hidden"]` or `["rows", "2304"]`).
+        /// Symbolic shape expressions (e.g. `["tokens", "hidden"]` or `["rows", "64"]`).
         shape: Vec<String>,
         access: BufferAccess,
         /// When true, writes targeting `slot_id == 0` on the outermost dimension are forbidden.
         #[serde(default)]
         null_slot_protected: bool,
+        /// Optional element uniqueness invariant on immutable `in` integer index buffers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elem_invariant: Option<BufferElemInvariant>,
     },
     Scalar {
         name: String,
@@ -314,6 +331,33 @@ impl OpSpec {
         Ok(spec)
     }
 
+    /// Returns the effective element-uniqueness precondition for an immutable `in` buffer,
+    /// honoring explicit `ParamSpec::Buffer.elem_invariant` or single-step decode `CausalConv1d`
+    /// default (`UniqueExcept { value: null_slot_id }`, enforced identically in `eval_op_spec` and
+    /// PTX lowering).
+    pub fn effective_elem_invariant(&self, param_name: &str) -> Option<BufferElemInvariant> {
+        if let Some(inv) = self.params.iter().find_map(|p| match p {
+            ParamSpec::Buffer {
+                name,
+                elem_invariant,
+                ..
+            } if name == param_name => *elem_invariant,
+            _ => None,
+        }) {
+            return Some(inv);
+        }
+        self.math.iter().find_map(|node| match node {
+            TensorNode::CausalConv1d {
+                slot_ids,
+                null_slot_id,
+                ..
+            } if slot_ids == param_name => Some(BufferElemInvariant::UniqueExcept {
+                value: i64::from(*null_slot_id),
+            }),
+            _ => None,
+        })
+    }
+
     /// Collect-all-errors static validation of `OpSpec` (parameters, dims, numerics, and DAG acyclicity).
     pub fn validate(&self) -> Result<(), SpecError> {
         let mut errs = Vec::new();
@@ -400,14 +444,52 @@ impl OpSpec {
             match p {
                 ParamSpec::Buffer {
                     name,
+                    dtype,
                     shape,
                     access,
+                    elem_invariant,
                     ..
                 } => {
                     if shape.is_empty() {
                         errs.push(format!(
                             "buffer `{name}` must declare at least one dimension"
                         ));
+                    }
+                    if let Some(inv) = elem_invariant {
+                        if *access != BufferAccess::In {
+                            errs.push(format!(
+                                "buffer `{name}` with elem_invariant must have `in` access"
+                            ));
+                        }
+                        if !matches!(
+                            dtype,
+                            SpecDType::U8
+                                | SpecDType::U16
+                                | SpecDType::U32
+                                | SpecDType::I32
+                                | SpecDType::U64
+                        ) {
+                            errs.push(format!(
+                                "buffer `{name}` with elem_invariant must have an integer dtype, got `{dtype:?}`"
+                            ));
+                        }
+                        if let BufferElemInvariant::UniqueExcept { value } = inv {
+                            let in_range = match dtype {
+                                SpecDType::U8 => (0..=i64::from(u8::MAX)).contains(value),
+                                SpecDType::U16 => (0..=i64::from(u16::MAX)).contains(value),
+                                SpecDType::U32 => (0..=i64::from(u32::MAX)).contains(value),
+                                SpecDType::I32 => {
+                                    (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(value)
+                                }
+                                SpecDType::U64 => *value >= 0,
+                                _ => true,
+                            };
+                            if !in_range {
+                                errs.push(format!(
+                                    "buffer `{name}` UniqueExcept value ({value}) out of range for `{dtype:?}`"
+                                ));
+                            }
+                        }
                     }
                     for tok in shape {
                         let t = tok.trim();
@@ -495,6 +577,7 @@ impl OpSpec {
                     slot_ids,
                     positions,
                     window,
+                    null_slot_id,
                     ..
                 } => {
                     if *window == 0 {
@@ -504,6 +587,35 @@ impl OpSpec {
                         errs.push(format!(
                             "math[{idx}] CausalConv1d state_inout `{state_inout}` must be an `in_out` buffer"
                         ));
+                    }
+                    if let Some(ParamSpec::Buffer {
+                        dtype,
+                        access,
+                        elem_invariant,
+                        ..
+                    }) = self.params.iter().find(|p| p.name() == slot_ids)
+                    {
+                        if *access != BufferAccess::In
+                            || !matches!(
+                                dtype,
+                                SpecDType::U8
+                                    | SpecDType::U16
+                                    | SpecDType::U32
+                                    | SpecDType::I32
+                                    | SpecDType::U64
+                            )
+                        {
+                            errs.push(format!(
+                                "math[{idx}] CausalConv1d slot_ids `{slot_ids}` must be an `in` integer buffer"
+                            ));
+                        }
+                        if let Some(BufferElemInvariant::UniqueExcept { value }) = elem_invariant
+                            && *value != i64::from(*null_slot_id)
+                        {
+                            errs.push(format!(
+                                "math[{idx}] CausalConv1d slot_ids `{slot_ids}` elem_invariant value ({value}) conflicts with null_slot_id ({null_slot_id})"
+                            ));
+                        }
                     }
                     (
                         out.as_str(),

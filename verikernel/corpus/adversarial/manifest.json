@@ -88,5 +88,25 @@
     "name": "mbarrier_tx_bytes_mismatch",
     "expected_domain": "sync",
     "expected_code": "MbarrierTxBytesMismatch"
+  },
+  {
+    "name": "global_output_write_race",
+    "expected_domain": "memory",
+    "expected_code": "GlobalAccessDisjoint"
+  },
+  {
+    "name": "indirect_inout_slot_race",
+    "expected_domain": "memory",
+    "expected_code": "GlobalAccessDisjoint"
+  },
+  {
+    "name": "loop_non_terminating_step",
+    "expected_domain": "sync",
+    "expected_code": "LoopTerminates"
+  },
+  {
+    "name": "uninitialized_shared_read",
+    "expected_domain": "memory",
+    "expected_code": "SharedReadInitialized"
   }
 ]

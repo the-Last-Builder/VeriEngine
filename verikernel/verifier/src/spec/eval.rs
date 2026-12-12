@@ -1,13 +1,13 @@
 //! Pure mathematical reference evaluator for `OpSpec` compositional pure-tensor DAGs.
 
 use super::{
-    BlockQuantFormat, BufferAccess, OpSpec, ParamSpec, PointwiseOp, ReduceKind, SpecDType,
-    TensorNode,
+    BlockQuantFormat, BufferAccess, BufferElemInvariant, OpSpec, ParamSpec, PointwiseOp,
+    ReduceKind, SpecDType, TensorNode,
 };
 use crate::sim::numerics::{
     bf16_to_f32, e2m1_to_f32, e4m3_to_f32, f16_to_f32, f32_to_bf16_rn, ue4m3_to_f32, ue8m0_to_f32,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Concrete input tensors and scalars for evaluating `OpSpec` mathematically.
@@ -208,6 +208,85 @@ fn dequant_matrix(
     Ok(out)
 }
 
+fn validate_buffer_elem_invariant(
+    name: &str,
+    bytes: &[u8],
+    dtype: SpecDType,
+    elems: usize,
+    inv: BufferElemInvariant,
+) -> Result<(), EvalError> {
+    let eb = dtype.elem_bytes() as usize;
+    let need = elems.checked_mul(eb).ok_or_else(|| EvalError {
+        message: format!("buffer `{name}` byte length overflow"),
+    })?;
+    if bytes.len() < need {
+        return Err(EvalError {
+            message: format!(
+                "buffer `{name}` too small for invariant check: have {} bytes, need {need}",
+                bytes.len()
+            ),
+        });
+    }
+    let mut seen: BTreeSet<i128> = BTreeSet::new();
+    for idx in 0..elems {
+        let base = idx * eb;
+        let val: i128 = match dtype {
+            SpecDType::U8 => i128::from(bytes[base]),
+            SpecDType::U16 => i128::from(u16::from_le_bytes([bytes[base], bytes[base + 1]])),
+            SpecDType::U32 => i128::from(u32::from_le_bytes([
+                bytes[base],
+                bytes[base + 1],
+                bytes[base + 2],
+                bytes[base + 3],
+            ])),
+            SpecDType::I32 => i128::from(i32::from_le_bytes([
+                bytes[base],
+                bytes[base + 1],
+                bytes[base + 2],
+                bytes[base + 3],
+            ])),
+            SpecDType::U64 => i128::from(u64::from_le_bytes([
+                bytes[base],
+                bytes[base + 1],
+                bytes[base + 2],
+                bytes[base + 3],
+                bytes[base + 4],
+                bytes[base + 5],
+                bytes[base + 6],
+                bytes[base + 7],
+            ])),
+            other => {
+                return Err(EvalError {
+                    message: format!(
+                        "buffer `{name}` with elem_invariant has non-integer dtype `{other:?}`"
+                    ),
+                });
+            }
+        };
+        match inv {
+            BufferElemInvariant::Unique => {
+                if !seen.insert(val) {
+                    return Err(EvalError {
+                        message: format!(
+                            "buffer `{name}` violates `unique` elem_invariant: duplicate value {val} at index {idx}"
+                        ),
+                    });
+                }
+            }
+            BufferElemInvariant::UniqueExcept { value } => {
+                if val != i128::from(value) && !seen.insert(val) {
+                    return Err(EvalError {
+                        message: format!(
+                            "buffer `{name}` violates `unique_except(value={value})` elem_invariant: duplicate active value {val} at index {idx}"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Evaluates `OpSpec.math` in exact `f64` precision on concrete inputs, returning named output tensors.
 pub fn eval_op_spec(
     spec: &OpSpec,
@@ -240,6 +319,9 @@ pub fn eval_op_spec(
                     let bytes = inputs.raw_buffers.get(name).ok_or_else(|| EvalError {
                         message: format!("missing input buffer `{name}`"),
                     })?;
+                    if let Some(inv) = spec.effective_elem_invariant(name) {
+                        validate_buffer_elem_invariant(name, bytes, *dtype, elems, inv)?;
+                    }
                     let data = decode_buffer_f64(bytes, *dtype, elems)?;
                     let mut val_shape = dims_vec;
                     if *dtype == SpecDType::E2m1x2
@@ -806,6 +888,7 @@ mod tests {
                     shape: vec!["tokens".into(), "2".into()],
                     access: BufferAccess::In,
                     null_slot_protected: false,
+                    elem_invariant: None,
                 },
                 ParamSpec::Buffer {
                     name: "w".into(),
@@ -813,6 +896,7 @@ mod tests {
                     shape: vec!["2".into(), "2".into()],
                     access: BufferAccess::In,
                     null_slot_protected: false,
+                    elem_invariant: None,
                 },
                 ParamSpec::Buffer {
                     name: "state".into(),
@@ -820,6 +904,7 @@ mod tests {
                     shape: vec!["slots".into(), "2".into()],
                     access: BufferAccess::InOut,
                     null_slot_protected: true,
+                    elem_invariant: None,
                 },
                 ParamSpec::Buffer {
                     name: "slot_ids".into(),
@@ -827,6 +912,7 @@ mod tests {
                     shape: vec!["tokens".into()],
                     access: BufferAccess::In,
                     null_slot_protected: false,
+                    elem_invariant: None,
                 },
                 ParamSpec::Buffer {
                     name: "positions".into(),
@@ -834,6 +920,7 @@ mod tests {
                     shape: vec!["tokens".into()],
                     access: BufferAccess::In,
                     null_slot_protected: false,
+                    elem_invariant: None,
                 },
                 ParamSpec::Buffer {
                     name: "y".into(),
@@ -841,6 +928,7 @@ mod tests {
                     shape: vec!["tokens".into(), "2".into()],
                     access: BufferAccess::Out,
                     null_slot_protected: false,
+                    elem_invariant: None,
                 },
             ],
             math: vec![TensorNode::CausalConv1d {

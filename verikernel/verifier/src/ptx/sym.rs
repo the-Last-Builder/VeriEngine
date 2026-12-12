@@ -2,24 +2,89 @@
 //! for canonical `sm_120`/`sm_120a` PTX lowering.
 
 use super::ast::Operand;
-use std::collections::BTreeMap;
+use crate::spec::BufferElemInvariant;
+use std::collections::{BTreeMap, BTreeSet};
 use verikernel_core::ir::{
     AddrWidth, CmpOp, LinearCmp, LinearExpr, LinearTerm, SwizzleKind, VarScope,
 };
+
+/// Provenance of a scalar integer loaded from an immutable `in` global buffer (`buf[row, col]`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct ArrayReadOrigin {
+    pub src_buf_id: u32,
+    pub row: LinearExpr,
+    pub col: LinearExpr,
+}
+
+impl Clone for ArrayReadOrigin {
+    fn clone(&self) -> Self {
+        Self {
+            src_buf_id: self.src_buf_id,
+            row: self.row.duplicate(),
+            col: self.col.duplicate(),
+        }
+    }
+}
+
+/// Hierarchical uniformity scope of a symbolic variable across grid, cluster, CTA, and thread.
+///
+/// Ordered from coarsest (`Grid`) to finest (`Thread`) so SMT cloning levels reduce to simple
+/// range comparisons (`uniformity >= Cta` for cluster, `uniformity >= Cluster` for grid-wide).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum VarUniformity {
+    /// Identical across every CTA and thread in the launch (`OpSpec.dims`, scalar kernel params).
+    Grid,
+    /// Identical across all CTAs in the same cluster (`cluster_id.x`, `ctaid.y`, `ctaid.z`).
+    Cluster,
+    /// Identical across all threads in the same CTA (`ctaid.x`, `cluster_ctarank`, CTA-uniform temps).
+    Cta,
+    /// Varies across threads inside a CTA (`tid.*`, `laneid`, `warpid`, thread-local temps).
+    Thread,
+}
+
+impl VarUniformity {
+    pub fn var_scope(self) -> VarScope {
+        if self == Self::Thread {
+            VarScope::ThreadLocal
+        } else {
+            VarScope::CtaUniform
+        }
+    }
+
+    pub fn from_scope(scope: VarScope) -> Self {
+        match scope {
+            VarScope::CtaUniform => Self::Cta,
+            VarScope::ThreadLocal => Self::Thread,
+        }
+    }
+}
 
 /// Symbolic variable metadata used by the dual-SMT discharge engine to emit domain axioms.
 #[derive(Debug, PartialEq, Eq)]
 pub struct VarInfo {
     pub id: u32,
     pub name: String,
-    pub scope: VarScope,
+    pub uniformity: VarUniformity,
     pub min_val: Option<i64>,
     pub max_val: Option<i64>,
     pub multiple_of: Option<i64>,
-    /// True for hardware thread coordinate variables (`tid.*`, `laneid`, `warpid`, `lane_group`, `lane_bit*`).
-    pub is_thread_coord: bool,
+    /// True for hardware launch/thread coordinate variables (`tid.*`, `laneid`, `warpid`,
+    /// `lane_group`, `lane_bit*`, `ctaid.*`, `cluster_ctarank`, `cluster_id.x`).
+    pub is_coord: bool,
     /// Optional exact linear definition (e.g., `tid.x == 32*warpid + laneid`, `laneid == 4*lane_group + 2*lane_bit1 + lane_bit0`).
     pub linear_def: Option<LinearExpr>,
+    /// Optional immutable global-buffer read provenance for 2-instance congruence and injectivity.
+    pub array_read: Option<ArrayReadOrigin>,
+}
+
+impl VarInfo {
+    pub fn scope(&self) -> VarScope {
+        self.uniformity.var_scope()
+    }
+
+    pub fn is_thread_coord(&self) -> bool {
+        self.is_coord && self.uniformity == VarUniformity::Thread
+    }
 }
 
 impl Clone for VarInfo {
@@ -27,12 +92,13 @@ impl Clone for VarInfo {
         Self {
             id: self.id,
             name: self.name.clone(),
-            scope: self.scope,
+            uniformity: self.uniformity,
             min_val: self.min_val,
             max_val: self.max_val,
             multiple_of: self.multiple_of,
-            is_thread_coord: self.is_thread_coord,
+            is_coord: self.is_coord,
             linear_def: self.linear_def.as_ref().map(LinearExpr::duplicate),
+            array_read: self.array_read.clone(),
         }
     }
 }
@@ -44,6 +110,7 @@ pub struct VarTable {
     by_name: BTreeMap<String, u32>,
     extra_equalities: Vec<(LinearExpr, LinearExpr)>,
     extra_cmps: Vec<LinearCmp>,
+    buf_elem_invariants: BTreeMap<u32, BufferElemInvariant>,
 }
 
 impl Clone for VarTable {
@@ -57,6 +124,7 @@ impl Clone for VarTable {
                 .map(|(l, r)| (l.duplicate(), r.duplicate()))
                 .collect(),
             extra_cmps: self.extra_cmps.iter().map(LinearCmp::duplicate).collect(),
+            buf_elem_invariants: self.buf_elem_invariants.clone(),
         }
     }
 }
@@ -85,11 +153,11 @@ impl VarTable {
     pub fn intern(
         &mut self,
         name: impl Into<String>,
-        scope: VarScope,
+        uniformity: VarUniformity,
         min_val: Option<i64>,
         max_val: Option<i64>,
         multiple_of: Option<i64>,
-        is_thread_coord: bool,
+        is_coord: bool,
     ) -> u32 {
         let name = name.into();
         if let Some(&id) = self.by_name.get(&name) {
@@ -100,12 +168,13 @@ impl VarTable {
         self.vars.push(VarInfo {
             id,
             name,
-            scope,
+            uniformity,
             min_val,
             max_val,
             multiple_of,
-            is_thread_coord,
+            is_coord,
             linear_def: None,
+            array_read: None,
         });
         id
     }
@@ -113,7 +182,7 @@ impl VarTable {
     pub fn fresh(
         &mut self,
         prefix: &str,
-        scope: VarScope,
+        uniformity: VarUniformity,
         min_val: Option<i64>,
         max_val: Option<i64>,
         multiple_of: Option<i64>,
@@ -124,14 +193,56 @@ impl VarTable {
         self.vars.push(VarInfo {
             id,
             name,
-            scope,
+            uniformity,
             min_val,
             max_val,
             multiple_of,
-            is_thread_coord: false,
+            is_coord: false,
             linear_def: None,
+            array_read: None,
         });
         id
+    }
+
+    /// Computes the transitive closure of `seed` over `linear_def` and `array_read` dependencies so
+    /// every variable derived from a cloned variable is also cloned in SMT queries.
+    pub fn clone_closure(&self, mut cloned: BTreeSet<u32>) -> BTreeSet<u32> {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for v in &self.vars {
+                if cloned.contains(&v.id) {
+                    continue;
+                }
+                let def_touches = v
+                    .linear_def
+                    .as_ref()
+                    .is_some_and(|e| e.terms.iter().any(|t| cloned.contains(&t.var_id)));
+                let read_touches = v.array_read.as_ref().is_some_and(|orig| {
+                    orig.row.terms.iter().any(|t| cloned.contains(&t.var_id))
+                        || orig.col.terms.iter().any(|t| cloned.contains(&t.var_id))
+                });
+                if def_touches || read_touches {
+                    cloned.insert(v.id);
+                    changed = true;
+                }
+            }
+        }
+        cloned
+    }
+
+    pub fn set_array_read(&mut self, id: u32, origin: ArrayReadOrigin) {
+        if let Some(v) = self.vars.get_mut(id as usize) {
+            v.array_read = Some(origin);
+        }
+    }
+
+    pub fn set_buf_elem_invariant(&mut self, buf_id: u32, inv: BufferElemInvariant) {
+        self.buf_elem_invariants.insert(buf_id, inv);
+    }
+
+    pub fn buf_elem_invariant(&self, buf_id: u32) -> Option<BufferElemInvariant> {
+        self.buf_elem_invariants.get(&buf_id).copied()
     }
 
     pub fn set_linear_def(&mut self, id: u32, def: LinearExpr) {
@@ -178,10 +289,21 @@ impl VarTable {
 }
 
 /// Verified shared-memory swizzle layout inferred directly from PTX address arithmetic.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct InferredSwizzle {
     pub kind: SwizzleKind,
     pub row_bytes: u32,
+    pub row_expr: Option<LinearExpr>,
+}
+
+impl Clone for InferredSwizzle {
+    fn clone(&self) -> Self {
+        Self {
+            kind: self.kind,
+            row_bytes: self.row_bytes,
+            row_expr: self.row_expr.as_ref().map(LinearExpr::duplicate),
+        }
+    }
 }
 
 /// Symbolic value tracked for a PTX register during lowering.
@@ -273,7 +395,7 @@ impl Clone for SymVal {
             } => Self::SharedPtr {
                 region_id: *region_id,
                 byte_offset: byte_offset.duplicate(),
-                swizzle: *swizzle,
+                swizzle: swizzle.clone(),
                 target_rank: target_rank.as_ref().map(LinearExpr::duplicate),
             },
             Self::XorSwizzleTerm { row, mask } => Self::XorSwizzleTerm {
@@ -711,7 +833,11 @@ pub fn infer_linear_smem_row_bytes(byte_offset: &LinearExpr) -> Option<u32> {
 /// (`Xor32B` for mask=1, `Xor64B` for mask=3, `Xor128B` for mask=7), checking BOTH:
 /// - `base_const % period == 0`, AND
 /// - every row stride coefficient in `base_off` is divisible by `period` (or `16` for sub-row col).
-pub fn verify_xor_swizzle(byte_offset: &LinearExpr, mask: i64) -> Option<InferredSwizzle> {
+pub fn verify_xor_swizzle(
+    byte_offset: &LinearExpr,
+    row: &LinearExpr,
+    mask: i64,
+) -> Option<InferredSwizzle> {
     let (kind, period) = match mask {
         1 => (SwizzleKind::Xor32B, 32i64),
         3 => (SwizzleKind::Xor64B, 64i64),
@@ -725,7 +851,11 @@ pub fn verify_xor_swizzle(byte_offset: &LinearExpr, mask: i64) -> Option<Inferre
     if i64::from(row_bytes) % period != 0 {
         return None;
     }
-    Some(InferredSwizzle { kind, row_bytes })
+    Some(InferredSwizzle {
+        kind,
+        row_bytes,
+        row_expr: Some(row.duplicate()),
+    })
 }
 
 /// Folds a conjunction of bounded equality predicates (`a == ca && b == cb`, e.g.

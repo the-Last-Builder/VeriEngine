@@ -181,7 +181,7 @@ impl LinKey {
     fn is_cta_uniform(&self, vars: &VarTable) -> bool {
         self.terms
             .iter()
-            .all(|&(vid, _)| vars.get(vid).is_some_and(|vi| !vi.is_thread_coord))
+            .all(|&(vid, _)| vars.get(vid).is_some_and(|vi| !vi.is_thread_coord()))
     }
 
     fn single_var_affine(&self) -> Option<(u32, i64, i64)> {
@@ -4705,12 +4705,7 @@ fn emit_non_launch_preamble(vars: &VarTable) -> String {
         let _ = writeln!(out, "(declare-const v_{} Int)", v.id);
     }
     for v in vars.all() {
-        let is_launch = v.is_thread_coord
-            || matches!(
-                v.name.as_str(),
-                "ctaid.x" | "ctaid.y" | "ctaid.z" | "cluster_ctarank"
-            );
-        if is_launch {
+        if v.is_coord {
             if let Some(def) = &v.linear_def {
                 let _ = writeln!(out, "(assert (= v_{} {}))", v.id, fmt_linear_expr(def, ""));
             }
@@ -4749,12 +4744,7 @@ fn emit_non_launch_preamble(vars: &VarTable) -> String {
 fn emit_launch_bounds_conj(vars: &VarTable) -> String {
     let mut parts = Vec::new();
     for v in vars.all() {
-        let is_launch = v.is_thread_coord
-            || matches!(
-                v.name.as_str(),
-                "ctaid.x" | "ctaid.y" | "ctaid.z" | "cluster_ctarank"
-            );
-        if !is_launch {
+        if !v.is_coord {
             continue;
         }
         if let Some(mn) = v.min_val {
@@ -4896,9 +4886,22 @@ fn build_constructive_inverse(
         }
 
         // Bind any unused CTA/thread/cluster axis to `0` so the witness is fully deterministic.
-        for v in [cta_x, cta_y, cta_z, tid_x, tid_y, tid_z, cluster_rank] {
+        // When `cta_x` is bound in a multi-CTA cluster, `ctaid.x == cluster_ctas * cluster_id.x + cluster_ctarank`
+        // determines `(cluster_id.x, cluster_ctarank)` uniquely, so do not pin `cluster_ctarank = 0`.
+        for v in [cta_x, cta_y, cta_z, tid_x, tid_y, tid_z] {
             if !bound_vars.contains(&v) {
                 let _ = writeln!(out, "(assert (= v_{v} 0))");
+            }
+        }
+        if !bound_vars.contains(&cluster_rank) {
+            if bound_vars.contains(&cta_x) && launch.cluster_ctas > 1 {
+                let _ = writeln!(
+                    out,
+                    "(assert (and (<= 0 v_{cluster_rank}) (< v_{cluster_rank} {})))",
+                    launch.cluster_ctas
+                );
+            } else {
+                let _ = writeln!(out, "(assert (= v_{cluster_rank} 0))");
             }
         }
         // Constrain lane bit-decomposition (`lane_group`, `lane_bit1`, `lane_bit0`, `warpid`) cleanly.
@@ -4936,7 +4939,15 @@ fn build_constructive_inverse(
         let _ = writeln!(out, "(assert (= v_{cta_z} 0))");
         let _ = writeln!(out, "(assert (= v_{tid_y} 0))");
         let _ = writeln!(out, "(assert (= v_{tid_z} 0))");
-        let _ = writeln!(out, "(assert (= v_{cluster_rank} 0))");
+        if uses_cta_x && launch.cluster_ctas > 1 {
+            let _ = writeln!(
+                out,
+                "(assert (and (<= 0 v_{cluster_rank}) (< v_{cluster_rank} {})))",
+                launch.cluster_ctas
+            );
+        } else {
+            let _ = writeln!(out, "(assert (= v_{cluster_rank} 0))");
+        }
         if uses_cta_y {
             let _ = writeln!(
                 out,

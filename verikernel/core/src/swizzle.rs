@@ -53,6 +53,42 @@ pub proof fn lemma_flatten_2d_injective(r1: int, c1: int, r2: int, c2: int, cols
     }
 }
 
+/// Proves that two in-bounds 2D slices disjoint in row or column intervals flatten to strictly
+/// non-overlapping 1D element intervals `[r*cols + c, r*cols + c + w)`.
+pub proof fn lemma_2d_slice_disjoint_implies_linear_disjoint(
+    r1: int,
+    c1: int,
+    w1: int,
+    r2: int,
+    c2: int,
+    w2: int,
+    cols: int,
+)
+    requires
+        cols > 0,
+        0 <= c1,
+        w1 >= 1,
+        c1 + w1 <= cols,
+        0 <= c2,
+        w2 >= 1,
+        c2 + w2 <= cols,
+        r1 != r2 || c1 + w1 <= c2 || c2 + w2 <= c1,
+    ensures
+        r1 * cols + c1 + w1 <= r2 * cols + c2 || r2 * cols + c2 + w2 <= r1 * cols + c1,
+{
+    if r1 < r2 {
+        lemma_mul_inequality(r1 + 1, r2, cols);
+        lemma_mul_is_distributive_add(cols, r1, 1);
+        lemma_mul_is_commutative(cols, r1 + 1);
+        lemma_mul_is_commutative(cols, r1);
+    } else if r2 < r1 {
+        lemma_mul_inequality(r2 + 1, r1, cols);
+        lemma_mul_is_distributive_add(cols, r2, 1);
+        lemma_mul_is_commutative(cols, r2 + 1);
+        lemma_mul_is_commutative(cols, r2);
+    }
+}
+
 /// Pure arithmetic 1-bit XOR on `[0, 2)` (for `Xor32B`).
 #[verifier::opaque]
 pub open spec fn xor1(a: int, b: int) -> int {

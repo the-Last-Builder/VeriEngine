@@ -74,6 +74,7 @@ pub enum SimErrorKind {
     UnsupportedInstruction,
     StepLimitExceeded,
     InvalidOperand,
+    ParameterAlias,
 }
 
 impl fmt::Display for SimError {
@@ -92,19 +93,48 @@ struct GlobalMemory {
 }
 
 impl GlobalMemory {
-    fn from_config(cfg: &SimConfig) -> Self {
+    fn from_config(cfg: &SimConfig) -> Result<Self, SimError> {
         let mut regions = Vec::new();
         let mut name_to_base = BTreeMap::new();
         for (idx, (name, bytes)) in cfg.buffers.iter().enumerate() {
+            if (bytes.len() as u64) > BUF_ADDR_STRIDE {
+                return Err(SimError {
+                    line: 1,
+                    kind: SimErrorKind::GlobalOob,
+                    message: format!(
+                        "buffer `{name}` length {} exceeds per-region address stride {BUF_ADDR_STRIDE}",
+                        bytes.len()
+                    ),
+                });
+            }
+            if cfg.scalars.contains_key(name) {
+                return Err(SimError {
+                    line: 1,
+                    kind: SimErrorKind::ParameterAlias,
+                    message: format!("parameter `{name}` is bound in both `buffers` and `scalars`"),
+                });
+            }
             let base = BUF_ADDR_BASE + (idx as u64) * BUF_ADDR_STRIDE;
             let pdl_dep = cfg.pdl_enabled && cfg.pdl_dependent_params.contains(name);
             name_to_base.insert(name.clone(), base);
             regions.push((base, name.clone(), bytes.clone(), pdl_dep));
         }
-        Self {
+        let mapped_end = BUF_ADDR_BASE.saturating_add((regions.len() as u64) * BUF_ADDR_STRIDE);
+        for (sname, &val) in &cfg.scalars {
+            if !regions.is_empty() && val >= BUF_ADDR_BASE && val < mapped_end {
+                return Err(SimError {
+                    line: 1,
+                    kind: SimErrorKind::ParameterAlias,
+                    message: format!(
+                        "scalar parameter `{sname}` (0x{val:016x}) aliases mapped global memory range [0x{BUF_ADDR_BASE:016x}, 0x{mapped_end:016x})"
+                    ),
+                });
+            }
+        }
+        Ok(Self {
             regions,
             name_to_base,
-        }
+        })
     }
 
     fn read_bytes(
@@ -414,7 +444,18 @@ pub fn simulate_grid(
         message: format!("PTX module does not contain `.entry {entry_name}`"),
     })?;
 
-    let mut gmem = GlobalMemory::from_config(cfg);
+    let mut seen_params: BTreeSet<&str> = BTreeSet::new();
+    for p in &entry.params {
+        if !seen_params.insert(p.name.as_str()) {
+            return Err(SimError {
+                line: 1,
+                kind: SimErrorKind::ParameterAlias,
+                message: format!("duplicate PTX entry parameter `{}`", p.name),
+            });
+        }
+    }
+
+    let mut gmem = GlobalMemory::from_config(cfg)?;
     let mut insts: Vec<&PtxInst> = Vec::new();
     let mut labels: BTreeMap<String, usize> = BTreeMap::new();
     for st in &entry.stmts {

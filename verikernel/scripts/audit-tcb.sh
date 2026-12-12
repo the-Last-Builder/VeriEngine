@@ -166,8 +166,23 @@ for dir in core verifier dsl cli; do
   done
 done
 
+# 8. Enforce strict kernel-neutral & model-neutral hygiene across all verikernel sources, corpus, docs, and scripts
+neutral_hits="$(
+  grep -rnEi \
+    --exclude-dir=target \
+    --exclude-dir=.git \
+    --exclude='audit-tcb.sh' \
+    '\b(inkling[0-9_]*|frankengine|qwen[0-9_]*|llama[0-9_]*|deepseek[0-9_]*|mistral[0-9_]*|gemma[0-9_]*)\b|\bharvest_[a-z0-9_]+' \
+    core verifier dsl cli corpus docs scripts 2>/dev/null || true
+)"
+if [[ -n "$neutral_hits" ]]; then
+  echo "TCB AUDIT FAILED [kernel-neutral]: concrete model or benchmark kernel identifiers found under verikernel/:" >&2
+  echo "$neutral_hits" >&2
+  fail=1
+fi
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi
 
-echo "TCB audit OK: 4-crate DAG isolated, verikernel-core Zero-TCB (0 ffi.rs, 0 external_body, 0 unsafe, 0 build.rs, zero-dep pure-std dsl isolation)"
+echo "TCB audit OK: 4-crate DAG isolated, kernel-neutral clean, verikernel-core Zero-TCB (0 ffi.rs, 0 external_body, 0 unsafe, 0 build.rs, zero-dep pure-std dsl isolation)"

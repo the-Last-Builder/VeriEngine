@@ -57,6 +57,7 @@ pub struct Cfg<'a> {
     pub blocks: Vec<BasicBlock<'a>>,
     pub back_edges: BTreeSet<(usize, usize)>,
     pub loops: BTreeMap<usize, BTreeSet<usize>>,
+    pub dom: Vec<BTreeSet<usize>>,
     pub dag_postdom: Vec<BTreeSet<usize>>,
 }
 
@@ -200,6 +201,7 @@ pub fn build_and_validate_cfg<'a>(entry: &'a PtxEntry) -> Result<Cfg<'a>, LowerE
             blocks,
             back_edges: BTreeSet::new(),
             loops: BTreeMap::new(),
+            dom: vec![BTreeSet::from([0usize])],
             dag_postdom: vec![BTreeSet::from([0usize])],
         });
     }
@@ -442,6 +444,7 @@ pub fn build_and_validate_cfg<'a>(entry: &'a PtxEntry) -> Result<Cfg<'a>, LowerE
         blocks,
         back_edges,
         loops,
+        dom,
         dag_postdom: pdom,
     };
     validate_canonical_loops(&cfg)?;

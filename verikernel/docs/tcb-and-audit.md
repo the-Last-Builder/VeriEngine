@@ -2,19 +2,20 @@
 
 `verikernel` mirrors `VeriCache`'s verification discipline: all formal proofs inside `verikernel-core` are cross-verified under both **Z3 4.16.0** and **CVC5 1.3.4** with `--no-cheating`, guarded by 7 `tree-sitter-verus` `ast-grep` rules and a fail-closed TCB and DAG audit script (`scripts/audit-tcb.sh`).
 
-## What Is Formally Verified in `verikernel-core` (139 Verified, 0 Errors)
+## What Is Formally Verified in `verikernel-core` (175 Verified, 0 Errors)
 
 `verikernel-core` (`verikernel/core/src/`) has direct normal dependency `vstd` only, with zero `unsafe`, zero FFI, zero `#[verifier::external_body]`, zero `assume`/`admit`, and zero `build.rs`. Its four modules prove:
 
-- **`ir.rs`**: Structured Canonical-PTX IR (`CoreProgram`, `CoreStmt`, `CoreInst`, `LaunchContract`, `BufferContract`, `LinearExpr`, `LinearCmp`, `ArithObligation`, `SwizzleKind`, `MmaKind`, `CheckDomain`, `ViolationKind`) and structural helper lemmas.
-- **`swizzle.rs`**: Machine-checked 2D tile flattening bounds and shared-memory swizzle bijectivity and bank-conflict freedom proofs for `SwizzleKind::{Linear, Pad16B, Xor32B, Xor64B, Xor128B}`.
+- **`ir.rs`**: Structured Canonical-PTX IR (`CoreProgram`, `CoreStmt`, `CoreInst`, `LaunchContract`, `BufferContract`, `LinearExpr`, `LinearCmp`, `LoopBound`, `SharedWriteSpec`, `ArithObligation`, `SwizzleKind`, `MmaKind`, `CheckDomain`, `ViolationKind`) and structural helper lemmas.
+- **`swizzle.rs`**: Machine-checked 2D tile flattening bounds, 2D-to-1D slice disjointness (`lemma_2d_slice_disjoint_implies_linear_disjoint`), and shared-memory swizzle bijectivity and bank-conflict freedom proofs for `SwizzleKind::{Linear, Pad16B, Xor32B, Xor64B, Xor128B}`.
 - **`lifting.rs`**: Machine-checked semantic lifting lemmas covering:
   - ITS sub-warp shuffle lane closure (`shfl.sync` mask invariance);
   - `m16n8` Tensor Core MMA `(lane, reg) -> (row, col)` bijectivity;
   - Blackwell `sm_120a` block-scaled NVFP4 (`scale_vec::4X`, `ue4m3`) and MXFP8 (`scale_vec::1X`, `ue8m0` including `raw = 0 -> 2^-127`) scale-factor lane coverage;
   - Accumulator minimum-width dtype policy;
-  - Online-softmax inductive step soundness (`lemma_online_softmax_step_sound`).
-- **`checker.rs`**: Verus-verified verification-condition generator (`emit_verified_obligations`, `check_inst`, and internal `MbarrierState` / `CpAsyncState` phase tracking) whose Verus postconditions prove `launch_contract_valid(launch)` on `emit_verified_obligations` and exact per-instruction obligation payload fidelity (`inst_emits_exact_payloads`) on `check_inst` (covering global/shared bounds, null-slot protection, pairwise shared write disjointness, uniform barriers, `cp.async` stage protection, `mbarrier` init/expect-tx/wait ordering, ITS shuffle masks, and PDL wait dominance).
+  - Online-softmax inductive step soundness (`lemma_online_softmax_step_sound`);
+  - Counted loop finite termination and integer non-wraparound soundness (`lemma_loop_bound_terminates`).
+- **`checker.rs`**: Verus-verified verification-condition generator (`emit_verified_obligations`, `check_inst`, `check_loop_termination`, and orthogonal MAY/MUST `AbstractState` phase tracking) whose Verus postconditions prove `launch_contract_valid(launch)` on `emit_verified_obligations` and exact per-instruction obligation payload fidelity (`inst_emits_exact_payloads`) on `check_inst` (covering global/shared bounds, grid-wide global WAW/RAW/WAR `GlobalAccessDisjoint`, null-slot protection, pairwise shared write disjointness, byte-accurate shared must-initialization `SharedReadInitialized`, uniform barriers, `cp.async` stage protection, `mbarrier` init/expect-tx/wait ordering, loop termination `LoopTerminates`, ITS shuffle masks, and PDL wait dominance).
 
 ## Mechanically Enforced AST & Isolation Audits
 
@@ -46,13 +47,14 @@ All 7 rules carry positive/negative regression unit tests (`ast-grep test --cust
    - `verikernel-cli`: `--edges normal` forbids `verikernel-dsl`, `makos-cuda`, `makos-runtime`, `makos-pool`, `makos-serve`, `vericache*`, `cuda*`, `cudarc`, `rand`, `getrandom`.
 5. **Mandatory crate-level lint attributes**: Every target root (`src/lib.rs`, `src/main.rs`, `src/bin/*.rs`) and every recursive `.rs` file under `tests/`, `examples/`, and `benches/` across all 4 crates must declare `#![forbid(unsafe_code)]` and `#![deny(clippy::disallowed_types, clippy::disallowed_methods)]`.
 6. **Determinism (`clippy.toml`) & Formatting (`Justfile`)**: `HashMap`, `HashSet`, and `RandomState` are banned in all 4 crates; `SystemTime` and `Instant` are banned in `core`, `verifier`, and `dsl` (permitted solely at the `verikernel-cli` edge for structured duration reporting). `just check verikernel` enforces both `verusfmt --check` on `core/src` and `cargo fmt -- --check` across `verifier`, `dsl`, and `cli`.
+7. **Kernel-neutral & model-neutral discipline**: Mechanically scans `core/`, `verifier/`, `dsl/`, `cli/`, `corpus/`, `docs/`, and `scripts/` to reject concrete model names or external harvest identifiers, keeping the verifier strictly general and model-agnostic.
 
 ## Honest End-to-End Trust Boundary
 
 Formal verification is only as credible as its stated trust assumptions. Beyond the Zero-TCB `verikernel-core` proofs, end-to-end correctness relies on:
 
-1. **PTX parser, ABI resolver, and lowering (`verikernel/verifier/src/ptx/`)**: Unverified pure-CPU Rust code. Mitigated by fail-closed lowering (unrecognized instructions/modifiers/types are rejected), single-source `resolve_entry_params` shared between `lower_entry_to_core` and `makos_adapter`, unit tests, 19 negative flagship mutations, and the red/blue adversarial corpus.
-2. **CFG `numerics` and symbolic `functional` verifiers (`verikernel/verifier/src/verify/`)**: Unverified pure-CPU Rust code. Mitigated by discharging coverage (`QF_LIA`), `mapa` rank bounds (`QF_LIA`), and online-softmax recurrences (`QF_UFNRA`) through dual-SMT (`Z3 ∧ CVC5`), failing closed on opaque/unrecognized patterns, and cross-checking every flagship kernel against both `eval_op_spec` and real `sm_120` silicon outputs.
+1. **PTX parser, ABI resolver, and lowering (`verikernel/verifier/src/ptx/`)**: Unverified pure-CPU Rust code. Mitigated by fail-closed lowering (unrecognized instructions/modifiers/types are rejected), single-source `resolve_entry_params` shared between `lower_entry_to_core` and `makos_adapter`, unit tests, 19 negative flagship mutations, and the 22-pair red/blue adversarial corpus.
+2. **CFG `numerics`, simulator, and symbolic `functional` verifiers (`verikernel/verifier/src/{sim,verify}/`)**: Unverified pure-CPU Rust code. Mitigated by discharging coverage (`QF_LIA`), `mapa` rank bounds (`QF_LIA`), cross-thread shared initialization (`LIA`), and online-softmax recurrences (`QF_UFNRA`) through dual-SMT (`Z3 ∧ CVC5`), enforcing non-aliasing buffer/scalar boundaries in `simulate_grid` (`SimErrorKind::ParameterAlias`), failing closed on opaque/unrecognized patterns, and cross-checking every flagship kernel against both `eval_op_spec` and real `sm_120` silicon outputs.
 3. **External SMT solvers (`z3`, `cvc5`)**: Mitigated by requiring both independent solvers to prove `unsat` (`SolverMode::Dual`), mandatory preamble satisfiability guards, and strict `1 + N` status-line/exit-code verification.
 4. **NVIDIA `ptxas` (`sm_120` / `sm_120a`) & Blackwell GPU hardware**: Mitigated by silicon micro-kernel calibration (`tests/silicon_calibration.rs`, 960/960 words bit-exact) and SHA-256-pinned full-buffer flagship hardware validation (`tests/flagship_silicon_report.rs`).
 5. **Hardware report freshness**: `tests/data/sm120_flagship_hw_report.json` stores SHA-256 digests of every flagship `kernel.ptx`, `spec.json`, `launch.json`, and the canonical validation input bundle; `flagship_silicon_report.rs` recomputes all digests on every CPU test run and fails closed on any drift.

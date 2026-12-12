@@ -5,12 +5,14 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use verikernel::ptx::parse_ptx;
+use verikernel::sim::exec::SimErrorKind;
 use verikernel::sim::numerics::{bf16_to_f32, f16_to_f32, f32_to_bf16_rn, f32_to_f16_rn};
 use verikernel::sim::{SimConfig, simulate_grid};
 use verikernel::smt::SolverMode;
 use verikernel::spec::{
-    BufferAccess, ConcreteInputs, DimBound, LaunchBinding, NumericsMode, NumericsPolicy, OpSpec,
-    ParamSpec, PointwiseOp, ReduceKind, SpecDType, TensorNode, eval_op_spec,
+    BufferAccess, BufferElemInvariant, ConcreteInputs, DimBound, LaunchBinding, NumericsMode,
+    NumericsPolicy, OpSpec, ParamSpec, PointwiseOp, ReduceKind, SpecDType, TensorNode,
+    eval_op_spec,
 };
 use verikernel::verify::{Domain, Verdict, VerifyConfig, verify_ptx};
 
@@ -113,6 +115,7 @@ fn verify_clean_sim_parity(name: &str, ptx: &str, spec: &OpSpec, launch: &Launch
                 shape,
                 access,
                 null_slot_protected,
+                elem_invariant: _,
             } => {
                 let mut total_elems: usize = 1;
                 for tok in shape {
@@ -271,8 +274,8 @@ fn adversarial_red_blue_corpus_dual_smt_z3_and_cvc5() {
         serde_json::from_str(&manifest_raw).expect("parse adversarial manifest.json");
     assert_eq!(
         entries.len(),
-        18,
-        "expected 18 red/blue adversarial corpus pairs"
+        22,
+        "expected 22 red/blue adversarial corpus pairs"
     );
 
     let cfg = VerifyConfig::all_domains(SolverMode::Dual);
@@ -328,10 +331,15 @@ fn adversarial_red_blue_corpus_dual_smt_z3_and_cvc5() {
             mut_rep.failures
         );
 
-        // 3. SMT-refuted memory obligations MUST return a concrete counterexample witness!
+        // 3. SMT-refuted memory/sync obligations MUST return a concrete counterexample witness!
         if matches!(
             entry.expected_code.as_str(),
-            "NullSlotExcluded" | "U32OffsetNoOverflow" | "GlobalInBounds2D"
+            "NullSlotExcluded"
+                | "U32OffsetNoOverflow"
+                | "GlobalInBounds2D"
+                | "GlobalAccessDisjoint"
+                | "LoopTerminates"
+                | "SharedReadInitialized"
         ) && let Some(diag) = matched
         {
             assert!(
@@ -339,6 +347,29 @@ fn adversarial_red_blue_corpus_dual_smt_z3_and_cvc5() {
                 "mutant `{}` ({}) expected non-empty SMT counterexample witness",
                 entry.name,
                 entry.expected_code
+            );
+        }
+
+        // 4. Verify safety-only mode independently catches global write races without Functional!
+        if entry.name == "global_output_write_race" {
+            let safety_rep = verify_ptx(
+                &ptx_mutant,
+                &spec,
+                &launch_mutant,
+                &VerifyConfig::safety_only(SolverMode::Dual),
+            );
+            assert_eq!(
+                safety_rep.verdict,
+                Verdict::Fail,
+                "safety_only must catch global_output_write_race"
+            );
+            assert!(
+                safety_rep
+                    .failures
+                    .iter()
+                    .any(|f| f.domain == Domain::Memory && f.code == "GlobalAccessDisjoint"),
+                "expected (Memory, GlobalAccessDisjoint) under safety_only, got: {:#?}",
+                safety_rep.failures
             );
         }
     }
@@ -366,6 +397,7 @@ fn dual_smt_refutes_non_unique_elect_one_and_overlapping_shared_write_with_witne
                 shape: vec!["rows".to_string(), "128".to_string()],
                 access: BufferAccess::In,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
             ParamSpec::Buffer {
                 name: "y".to_string(),
@@ -373,6 +405,7 @@ fn dual_smt_refutes_non_unique_elect_one_and_overlapping_shared_write_with_witne
                 shape: vec!["rows".to_string(), "128".to_string()],
                 access: BufferAccess::Out,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
             ParamSpec::Scalar {
                 name: "n_rows".to_string(),
@@ -525,6 +558,7 @@ fn symbolic_functional_verifier_fails_closed_on_wrong_const_dead_compute_swap_an
                 shape: vec!["rows".to_string(), "32".to_string()],
                 access: BufferAccess::In,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
             ParamSpec::Buffer {
                 name: "y".to_string(),
@@ -532,6 +566,7 @@ fn symbolic_functional_verifier_fails_closed_on_wrong_const_dead_compute_swap_an
                 shape: vec!["rows".to_string(), "32".to_string()],
                 access: BufferAccess::Out,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
             ParamSpec::Scalar {
                 name: "n_rows".to_string(),
@@ -639,6 +674,7 @@ L_DONE:
                 shape: vec!["rows".to_string(), "32".to_string()],
                 access: BufferAccess::In,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
             ParamSpec::Buffer {
                 name: "b".to_string(),
@@ -646,6 +682,7 @@ L_DONE:
                 shape: vec!["rows".to_string(), "32".to_string()],
                 access: BufferAccess::In,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
             ParamSpec::Buffer {
                 name: "y".to_string(),
@@ -653,6 +690,7 @@ L_DONE:
                 shape: vec!["rows".to_string(), "32".to_string()],
                 access: BufferAccess::Out,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
             ParamSpec::Scalar {
                 name: "n_rows".to_string(),
@@ -794,6 +832,7 @@ fn base_scale_spec_and_launch(cols: u32, mode: NumericsMode) -> (OpSpec, LaunchB
                 shape: vec!["rows".to_string(), cols.to_string()],
                 access: BufferAccess::In,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
             ParamSpec::Buffer {
                 name: "y".to_string(),
@@ -801,6 +840,7 @@ fn base_scale_spec_and_launch(cols: u32, mode: NumericsMode) -> (OpSpec, LaunchB
                 shape: vec!["rows".to_string(), cols.to_string()],
                 access: BufferAccess::Out,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
             ParamSpec::Scalar {
                 name: "n_rows".to_string(),
@@ -1412,6 +1452,7 @@ L_DONE:
                 shape: vec!["rows".to_string(), "32".to_string()],
                 access: BufferAccess::In,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
             ParamSpec::Buffer {
                 name: "y".to_string(),
@@ -1419,6 +1460,7 @@ L_DONE:
                 shape: vec!["rows".to_string(), "1".to_string()],
                 access: BufferAccess::Out,
                 null_slot_protected: false,
+                elem_invariant: None,
             },
             ParamSpec::Scalar {
                 name: "n_rows".to_string(),
@@ -1601,4 +1643,699 @@ L_DONE:
         "expected AttentionScaleOrBaseMismatch on missing log2(e), got: {:#?}",
         r_base.failures
     );
+}
+
+fn loop_safety_spec_and_launch(
+    bound_min: u64,
+    bound_max: u64,
+    mult: Option<u64>,
+) -> (OpSpec, LaunchBinding) {
+    let mut dims = BTreeMap::new();
+    dims.insert(
+        "rows".to_string(),
+        DimBound {
+            min: Some(1),
+            max: Some(16),
+            ..Default::default()
+        },
+    );
+    dims.insert(
+        "iters".to_string(),
+        DimBound {
+            min: Some(bound_min),
+            max: Some(bound_max),
+            multiple_of: mult,
+            ..Default::default()
+        },
+    );
+    let spec = OpSpec {
+        op_name: "loop_safety".to_string(),
+        dims,
+        params: vec![
+            ParamSpec::Buffer {
+                name: "x".to_string(),
+                dtype: SpecDType::F32,
+                shape: vec!["rows".to_string(), "32".to_string()],
+                access: BufferAccess::In,
+                null_slot_protected: false,
+                elem_invariant: None,
+            },
+            ParamSpec::Buffer {
+                name: "y".to_string(),
+                dtype: SpecDType::F32,
+                shape: vec!["rows".to_string(), "32".to_string()],
+                access: BufferAccess::Out,
+                null_slot_protected: false,
+                elem_invariant: None,
+            },
+            ParamSpec::Scalar {
+                name: "n_rows".to_string(),
+                dtype: SpecDType::U32,
+                binds_dim: Some("rows".to_string()),
+                positive: true,
+            },
+            ParamSpec::Scalar {
+                name: "n_iters".to_string(),
+                dtype: SpecDType::U32,
+                binds_dim: Some("iters".to_string()),
+                positive: false,
+            },
+        ],
+        numerics: NumericsPolicy {
+            mode: NumericsMode::ExactAlgebraic,
+            min_acc_dtype: SpecDType::F32,
+            require_finite: true,
+        },
+        math: vec![TensorNode::Pointwise {
+            out: "y".to_string(),
+            func: PointwiseOp::Scale,
+            inputs: vec!["x".to_string()],
+            const_f64: Some(2.0),
+        }],
+    };
+    let launch = LaunchBinding {
+        entry: "k".to_string(),
+        target_sm: "sm_120a".to_string(),
+        cuda_minor_version: 0,
+        block: [32, 1, 1],
+        grid: ["rows".to_string(), "1".to_string(), "1".to_string()],
+        static_smem_bytes: 0,
+        dynamic_smem_bytes: 0,
+        max_smem_limit: 49152,
+        cluster_ctas: 1,
+        non_portable_cluster_optin: false,
+        pdl: false,
+        pdl_dependent: Vec::new(),
+        arg_map: Vec::new(),
+    };
+    (spec, launch)
+}
+
+#[test]
+fn loop_termination_covers_all_operators_wraparound_and_unproved_loops() {
+    let cfg = VerifyConfig::safety_only(SolverMode::Dual);
+    let make_loop_ptx = |init_stmt: &str, cmp_stmt: &str, step_stmt: &str| {
+        format!(
+            r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry k(.param .u64 x, .param .u64 y, .param .u32 n_rows, .param .u32 n_iters)
+{{
+    .reg .pred %p<3>;
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<8>;
+    .reg .f32 %f<4>;
+    ld.param.u64 %rd0, [x];
+    ld.param.u64 %rd1, [y];
+    ld.param.u32 %r0, [n_rows];
+    ld.param.u32 %r5, [n_iters];
+    mov.u32 %r1, %ctaid.x;
+    setp.ge.u32 %p0, %r1, %r0;
+    @%p0 bra L_DONE;
+    mov.u32 %r2, %tid.x;
+    mul.wide.u32 %rd5, %r1, 128;
+    mad.wide.u32 %rd2, %r2, 4, %rd5;
+    add.u64 %rd3, %rd0, %rd2;
+    ld.global.f32 %f0, [%rd3];
+    {init_stmt}
+L_LOOP:
+    {cmp_stmt}
+    @%p1 bra L_EXIT;
+    add.f32 %f0, %f0, 0f3f800000;
+    {step_stmt}
+    bra L_LOOP;
+L_EXIT:
+    add.u64 %rd4, %rd1, %rd2;
+    st.global.f32 [%rd4], %f0;
+L_DONE:
+    ret;
+}}
+"#
+        )
+    };
+
+    // 1. Positive: ascending `<` (`setp.ge.u32` exit), `<=` (`setp.gt.u32` exit),
+    //    signed countdown `> 0` (`setp.le.s32` exit, step `-1`), aligned `!=` (`multiple_of = 4`, step `+4`).
+    let (spec_std, launch) = loop_safety_spec_and_launch(0, 64, Some(4));
+    for (label, ptx) in [
+        (
+            "ascending <",
+            make_loop_ptx(
+                "mov.u32 %r3, 0;",
+                "setp.ge.u32 %p1, %r3, %r5;",
+                "add.u32 %r3, %r3, 1;",
+            ),
+        ),
+        (
+            "ascending <=",
+            make_loop_ptx(
+                "mov.u32 %r3, 0;",
+                "setp.gt.u32 %p1, %r3, %r5;",
+                "add.u32 %r3, %r3, 1;",
+            ),
+        ),
+        (
+            "signed countdown > 0",
+            make_loop_ptx(
+                "mov.s32 %r3, %r5;",
+                "setp.le.s32 %p1, %r3, 0;",
+                "sub.s32 %r3, %r3, 1;",
+            ),
+        ),
+        (
+            "aligned != step +4",
+            make_loop_ptx(
+                "mov.u32 %r3, 0;",
+                "setp.eq.u32 %p1, %r3, %r5;",
+                "add.u32 %r3, %r3, 4;",
+            ),
+        ),
+    ] {
+        let rep = verify_ptx(&ptx, &spec_std, &launch, &cfg);
+        assert_eq!(
+            rep.verdict,
+            Verdict::Pass,
+            "valid terminating loop ({label}) must pass safety_only, got: {:#?}",
+            rep.failures
+        );
+    }
+
+    // 2. Negative: unsigned countdown `>= 0` underflows (`u32` wraps past 0).
+    let ptx_u32_underflow = make_loop_ptx(
+        "mov.u32 %r3, %r5;",
+        "setp.lt.u32 %p1, %r3, 0;",
+        "sub.u32 %r3, %r3, 1;",
+    );
+    let rep_uf = verify_ptx(&ptx_u32_underflow, &spec_std, &launch, &cfg);
+    assert_eq!(rep_uf.verdict, Verdict::Fail);
+    assert!(
+        rep_uf.failures.iter().any(|f| f.code == "LoopTerminates"),
+        "expected LoopTerminates on unsigned countdown underflow, got: {:#?}",
+        rep_uf.failures
+    );
+
+    // 3. Negative: signed 32-bit overflow (`k <= 2147483647` wraps s32 on `k + 1`).
+    let ptx_s32_overflow = make_loop_ptx(
+        "mov.s32 %r3, 0;",
+        "setp.gt.s32 %p1, %r3, 2147483647;",
+        "add.s32 %r3, %r3, 1;",
+    );
+    let rep_of = verify_ptx(&ptx_s32_overflow, &spec_std, &launch, &cfg);
+    assert_eq!(rep_of.verdict, Verdict::Fail);
+    assert!(
+        rep_of.failures.iter().any(|f| f.code == "LoopTerminates"),
+        "expected LoopTerminates on s32 overflow, got: {:#?}",
+        rep_of.failures
+    );
+
+    // 4. Negative: wrong step direction (`k < 16` with `step = -1`).
+    let ptx_wrong_dir = make_loop_ptx(
+        "mov.s32 %r3, 0;",
+        "setp.ge.s32 %p1, %r3, 16;",
+        "sub.s32 %r3, %r3, 1;",
+    );
+    let rep_dir = verify_ptx(&ptx_wrong_dir, &spec_std, &launch, &cfg);
+    assert_eq!(rep_dir.verdict, Verdict::Fail);
+    assert!(
+        rep_dir.failures.iter().any(|f| f.code == "LoopTerminates"),
+        "expected LoopTerminates on wrong step direction, got: {:#?}",
+        rep_dir.failures
+    );
+
+    // 5. Negative: opaque non-affine loop condition with no linear IV fails `LoopTerminationUnproved`.
+    let ptx_unproved = make_loop_ptx(
+        "mov.u32 %r3, 1;",
+        "setp.gt.f32 %p1, %f0, 0f42c80000;",
+        "add.u32 %r3, %r3, 1;",
+    );
+    let rep_unp = verify_ptx(&ptx_unproved, &spec_std, &launch, &cfg);
+    assert_eq!(rep_unp.verdict, Verdict::Fail);
+    assert!(
+        rep_unp
+            .failures
+            .iter()
+            .any(|f| f.code == "LoopTerminationUnproved"),
+        "expected LoopTerminationUnproved on float-conditioned loop, got: {:#?}",
+        rep_unp.failures
+    );
+}
+
+#[test]
+fn shared_must_init_covers_broadcast_partial_and_unwritten_regions() {
+    let cfg = VerifyConfig::safety_only(SolverMode::Dual);
+    let (spec, mut launch) = loop_safety_spec_and_launch(1, 16, None);
+    launch.static_smem_bytes = 128;
+
+    // 1. Positive cross-thread broadcast: tid.x == 0 writes tile[0..4), bar.sync, all 32 lanes read tile[0..4).
+    let ptx_broadcast = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry k(.param .u64 x, .param .u64 y, .param .u32 n_rows, .param .u32 n_iters)
+{
+    .reg .pred %p<3>;
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<8>;
+    .reg .f32 %f<4>;
+    .shared .align 16 .b32 tile[32];
+    ld.param.u64 %rd0, [x];
+    ld.param.u64 %rd1, [y];
+    ld.param.u32 %r0, [n_rows];
+    mov.u32 %r1, %ctaid.x;
+    setp.ge.u32 %p0, %r1, %r0;
+    @%p0 bra L_DONE;
+    mov.u32 %r2, %tid.x;
+    mul.wide.u32 %rd5, %r1, 128;
+    mad.wide.u32 %rd2, %r2, 4, %rd5;
+    add.u64 %rd3, %rd0, %rd2;
+    ld.global.f32 %f0, [%rd3];
+    mov.u32 %r3, tile;
+    setp.ne.u32 %p1, %r2, 0;
+    @%p1 bra L_AFTER_W;
+    st.shared.f32 [%r3], %f0;
+L_AFTER_W:
+    bar.sync 0;
+    ld.shared.f32 %f1, [%r3];
+    add.u64 %rd4, %rd1, %rd2;
+    st.global.f32 [%rd4], %f1;
+L_DONE:
+    ret;
+}
+"#;
+    let rep_bcast = verify_ptx(ptx_broadcast, &spec, &launch, &cfg);
+    assert_eq!(
+        rep_bcast.verdict,
+        Verdict::Pass,
+        "elected tid.x==0 broadcast should prove via exact LIA, got: {:#?}",
+        rep_bcast.failures
+    );
+
+    // 2. Negative unwritten shared region fails structurally with `SharedMemoryUninitializedRead`.
+    let ptx_unwritten = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry k(.param .u64 x, .param .u64 y, .param .u32 n_rows, .param .u32 n_iters)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<8>;
+    .reg .f32 %f<4>;
+    .shared .align 16 .b32 tile[32];
+    ld.param.u64 %rd0, [x];
+    ld.param.u64 %rd1, [y];
+    ld.param.u32 %r0, [n_rows];
+    mov.u32 %r1, %ctaid.x;
+    setp.ge.u32 %p0, %r1, %r0;
+    @%p0 bra L_DONE;
+    mov.u32 %r2, %tid.x;
+    mov.u32 %r3, tile;
+    mul.lo.u32 %r4, %r2, 4;
+    add.u32 %r5, %r3, %r4;
+    ld.shared.f32 %f1, [%r5];
+    mul.wide.u32 %rd5, %r1, 128;
+    mad.wide.u32 %rd2, %r2, 4, %rd5;
+    add.u64 %rd4, %rd1, %rd2;
+    st.global.f32 [%rd4], %f1;
+L_DONE:
+    ret;
+}
+"#;
+    let rep_unw = verify_ptx(ptx_unwritten, &spec, &launch, &cfg);
+    assert_eq!(rep_unw.verdict, Verdict::Fail);
+    assert!(
+        rep_unw
+            .failures
+            .iter()
+            .any(|f| f.domain == Domain::Memory && f.code == "SharedMemoryUninitializedRead"),
+        "expected SharedMemoryUninitializedRead on unwritten region, got: {:#?}",
+        rep_unw.failures
+    );
+}
+
+#[test]
+fn global_raw_war_aliasing_elem_invariants_and_sim_alias_checks() {
+    let cfg = VerifyConfig::safety_only(SolverMode::Dual);
+
+    // 1. Cross-CTA RAW/WAR hazard on an `in_out` buffer: CTA `i` reads row `(i+1)` while writing row `i`.
+    let mut dims = BTreeMap::new();
+    dims.insert(
+        "rows".to_string(),
+        DimBound {
+            min: Some(2),
+            max: Some(16),
+            ..Default::default()
+        },
+    );
+    let inout_spec = OpSpec {
+        op_name: "inout_raw_war".to_string(),
+        dims: dims.clone(),
+        params: vec![
+            ParamSpec::Buffer {
+                name: "buf".to_string(),
+                dtype: SpecDType::F32,
+                shape: vec!["rows".to_string(), "32".to_string()],
+                access: BufferAccess::InOut,
+                null_slot_protected: false,
+                elem_invariant: None,
+            },
+            ParamSpec::Scalar {
+                name: "n_rows".to_string(),
+                dtype: SpecDType::U32,
+                binds_dim: Some("rows".to_string()),
+                positive: true,
+            },
+        ],
+        numerics: NumericsPolicy {
+            mode: NumericsMode::ExactAlgebraic,
+            min_acc_dtype: SpecDType::F32,
+            require_finite: true,
+        },
+        math: vec![TensorNode::Pointwise {
+            out: "buf".to_string(),
+            func: PointwiseOp::Scale,
+            inputs: vec!["buf".to_string()],
+            const_f64: Some(2.0),
+        }],
+    };
+    let inout_launch = LaunchBinding {
+        entry: "k".to_string(),
+        target_sm: "sm_120a".to_string(),
+        cuda_minor_version: 0,
+        block: [32, 1, 1],
+        grid: ["rows".to_string(), "1".to_string(), "1".to_string()],
+        static_smem_bytes: 0,
+        dynamic_smem_bytes: 0,
+        max_smem_limit: 49152,
+        cluster_ctas: 1,
+        non_portable_cluster_optin: false,
+        pdl: false,
+        pdl_dependent: Vec::new(),
+        arg_map: Vec::new(),
+    };
+    let ptx_raw_war = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry k(.param .u64 buf, .param .u32 n_rows)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<5>;
+    .reg .b64 %rd<8>;
+    .reg .f32 %f<4>;
+    ld.param.u64 %rd0, [buf];
+    ld.param.u32 %r0, [n_rows];
+    mov.u32 %r1, %ctaid.x;
+    setp.ge.u32 %p0, %r1, %r0;
+    @%p0 bra L_DONE;
+    mov.u32 %r2, %tid.x;
+    // Read row 0 (collides with CTA 0's write to row 0 -> cross-CTA RAW/WAR race!)
+    mul.wide.u32 %rd1, %r2, 4;
+    add.u64 %rd2, %rd0, %rd1;
+    ld.global.f32 %f0, [%rd2];
+    mul.wide.u32 %rd3, %r1, 128;
+    mad.wide.u32 %rd4, %r2, 4, %rd3;
+    add.u64 %rd5, %rd0, %rd4;
+    st.global.f32 [%rd5], %f0;
+L_DONE:
+    ret;
+}
+"#;
+    let rep_rw = verify_ptx(ptx_raw_war, &inout_spec, &inout_launch, &cfg);
+    assert_eq!(rep_rw.verdict, Verdict::Fail);
+    assert!(
+        rep_rw
+            .failures
+            .iter()
+            .any(|f| f.domain == Domain::Memory && f.code == "GlobalAccessDisjoint"),
+        "expected cross-CTA RAW/WAR GlobalAccessDisjoint failure, got: {:#?}",
+        rep_rw.failures
+    );
+
+    // 2. Duplicate writable buffer binding in `arg_map` is rejected at ABI resolution.
+    let mut dup_launch = inout_launch.clone();
+    dup_launch.arg_map = vec!["buf".to_string(), "buf".to_string(), "n_rows".to_string()];
+    let ptx_dup_arg = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry k(.param .u64 a, .param .u64 b, .param .u32 n)
+{
+    ret;
+}
+"#;
+    let rep_dup = verify_ptx(ptx_dup_arg, &inout_spec, &dup_launch, &cfg);
+    assert_eq!(rep_dup.verdict, Verdict::Fail);
+    assert!(
+        rep_dup
+            .failures
+            .iter()
+            .any(|f| f.domain == Domain::Contract),
+        "expected Contract rejection for duplicate writable arg_map binding, got: {:#?}",
+        rep_dup.failures
+    );
+
+    // 3. `BufferElemInvariant` validation rejects writable/float buffers and `eval_op_spec` rejects duplicates.
+    let mut bad_inv_spec = inout_spec.clone();
+    if let ParamSpec::Buffer { elem_invariant, .. } = &mut bad_inv_spec.params[0] {
+        *elem_invariant = Some(BufferElemInvariant::Unique);
+    }
+    assert!(
+        bad_inv_spec.validate().is_err(),
+        "elem_invariant on writable float buffer must fail OpSpec::validate"
+    );
+
+    let mut inv_dims = BTreeMap::new();
+    inv_dims.insert(
+        "n".to_string(),
+        DimBound {
+            eq: Some(3),
+            ..Default::default()
+        },
+    );
+    let idx_spec = OpSpec {
+        op_name: "unique_idx_gather".to_string(),
+        dims: inv_dims,
+        params: vec![
+            ParamSpec::Buffer {
+                name: "table".to_string(),
+                dtype: SpecDType::F32,
+                shape: vec!["4".to_string(), "1".to_string()],
+                access: BufferAccess::In,
+                null_slot_protected: false,
+                elem_invariant: None,
+            },
+            ParamSpec::Buffer {
+                name: "idx".to_string(),
+                dtype: SpecDType::U32,
+                shape: vec!["n".to_string()],
+                access: BufferAccess::In,
+                null_slot_protected: false,
+                elem_invariant: Some(BufferElemInvariant::UniqueExcept { value: 0 }),
+            },
+            ParamSpec::Buffer {
+                name: "out".to_string(),
+                dtype: SpecDType::F32,
+                shape: vec!["n".to_string(), "1".to_string()],
+                access: BufferAccess::Out,
+                null_slot_protected: false,
+                elem_invariant: None,
+            },
+        ],
+        numerics: NumericsPolicy {
+            mode: NumericsMode::ExactAlgebraic,
+            min_acc_dtype: SpecDType::F32,
+            require_finite: true,
+        },
+        math: vec![TensorNode::Gather {
+            out: "out".to_string(),
+            table: "table".to_string(),
+            indices: "idx".to_string(),
+        }],
+    };
+    idx_spec
+        .validate()
+        .expect("valid unique_except u32 in buffer");
+    let mut inp = ConcreteInputs::default();
+    inp.dims.insert("n".to_string(), 3);
+    inp.raw_buffers.insert(
+        "table".to_string(),
+        [1.0f32, 2.0, 3.0, 4.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect(),
+    );
+    // Duplicate non-zero index `2` violates `UniqueExcept { value: 0 }`.
+    inp.raw_buffers.insert(
+        "idx".to_string(),
+        [0u32, 2, 2].iter().flat_map(|v| v.to_le_bytes()).collect(),
+    );
+    assert!(
+        eval_op_spec(&idx_spec, &inp).is_err(),
+        "eval_op_spec must reject duplicate non-zero indices"
+    );
+    // Duplicate sentinel `0` is allowed under `UniqueExcept { value: 0 }`.
+    inp.raw_buffers.insert(
+        "idx".to_string(),
+        [0u32, 0, 2].iter().flat_map(|v| v.to_le_bytes()).collect(),
+    );
+    eval_op_spec(&idx_spec, &inp).expect("duplicate value=0 allowed under UniqueExcept");
+
+    // 4. Cluster `SharedWriteDisjoint` with a CTA-uniform `Unique` array_read (`slot_ids[ctaid.x]`)
+    //    must still refute a real cross-CTA race (no vacuous `v_id == v_id` collapse!).
+    let mut cl_dims = BTreeMap::new();
+    cl_dims.insert(
+        "ctas".to_string(),
+        DimBound {
+            eq: Some(2),
+            ..Default::default()
+        },
+    );
+    let cl_spec = OpSpec {
+        op_name: "cluster_unique_read_race".to_string(),
+        dims: cl_dims,
+        params: vec![
+            ParamSpec::Buffer {
+                name: "slot_ids".to_string(),
+                dtype: SpecDType::U32,
+                shape: vec!["ctas".to_string()],
+                access: BufferAccess::In,
+                null_slot_protected: false,
+                elem_invariant: Some(BufferElemInvariant::Unique),
+            },
+            ParamSpec::Buffer {
+                name: "out".to_string(),
+                dtype: SpecDType::F32,
+                shape: vec!["ctas".to_string(), "1".to_string()],
+                access: BufferAccess::Out,
+                null_slot_protected: false,
+                elem_invariant: None,
+            },
+        ],
+        numerics: NumericsPolicy {
+            mode: NumericsMode::ExactAlgebraic,
+            min_acc_dtype: SpecDType::F32,
+            require_finite: true,
+        },
+        math: vec![TensorNode::Pointwise {
+            out: "out".to_string(),
+            func: PointwiseOp::Scale,
+            inputs: vec!["slot_ids".to_string()],
+            const_f64: Some(1.0),
+        }],
+    };
+    let cl_launch = LaunchBinding {
+        entry: "k".to_string(),
+        target_sm: "sm_120a".to_string(),
+        cuda_minor_version: 0,
+        block: [32, 1, 1],
+        grid: ["2".to_string(), "1".to_string(), "1".to_string()],
+        static_smem_bytes: 32,
+        dynamic_smem_bytes: 0,
+        max_smem_limit: 49152,
+        cluster_ctas: 2,
+        non_portable_cluster_optin: false,
+        pdl: false,
+        pdl_dependent: Vec::new(),
+        arg_map: Vec::new(),
+    };
+    let ptx_cl_race = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry k(.param .u64 slot_ids, .param .u64 out)
+{
+    .reg .pred %p<3>;
+    .reg .b32 %r<12>;
+    .reg .b64 %rd<6>;
+    .reg .f32 %f<2>;
+    .shared .align 16 .b64 mbar[1];
+    .shared .align 16 .b32 peer_buf[4];
+    ld.param.u64 %rd0, [slot_ids];
+    ld.param.u64 %rd1, [out];
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %tid.x;
+    mul.wide.u32 %rd2, %r0, 4;
+    add.u64 %rd3, %rd0, %rd2;
+    ld.global.u32 %r2, [%rd3];
+    setp.eq.u32 %p0, %r1, 0;
+    @!%p0 bra L_AFTER_INIT;
+    mbarrier.init.shared::cta.b64 [mbar], 1;
+    fence.mbarrier_init.release.cluster;
+L_AFTER_INIT:
+    barrier.cluster.arrive;
+    barrier.cluster.wait;
+    mov.f32 %f0, 0f3f800000;
+    mov.u32 %r3, peer_buf;
+    mov.u32 %r4, mbar;
+    @!%p0 bra L_AFTER_ST;
+    mbarrier.arrive.expect_tx.shared::cta.b64 _, [mbar], 4;
+    // Bug: both CTA 0 and CTA 1 write to peer_buf[0] on rank 0 concurrently!
+    mapa.shared::cluster.u32 %r5, %r3, 0;
+    mapa.shared::cluster.u32 %r6, %r4, 0;
+    st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.f32 [%r5], %f0, [%r6];
+L_AFTER_ST:
+L_WAIT:
+    mbarrier.try_wait.parity.shared::cta.b64 %p1, [mbar], 0;
+    @!%p1 bra L_WAIT;
+    barrier.cluster.arrive;
+    barrier.cluster.wait;
+    ret;
+}
+"#;
+    let rep_cl = verify_ptx(ptx_cl_race, &cl_spec, &cl_launch, &cfg);
+    assert_eq!(
+        rep_cl.verdict,
+        Verdict::Fail,
+        "2-CTA cluster race with Unique array_read must fail SharedWriteDisjoint, not vacuously pass"
+    );
+    assert!(
+        rep_cl.failures.iter().any(|f| f.domain == Domain::Memory
+            && f.code == "SharedWriteDisjoint"
+            && !f.witness.is_empty()),
+        "expected non-empty SharedWriteDisjoint witness on cluster race, got: {:#?}",
+        rep_cl.failures
+    );
+
+    // 5. `simulate_grid` rejects duplicate entry parameters and forged 64-bit pointer scalars.
+    let dup_param_ptx = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry k(.param .u64 x, .param .u64 x)
+{
+    ret;
+}
+"#;
+    let m_dup = parse_ptx(dup_param_ptx).expect("parse dup param");
+    let mut sim_cfg = SimConfig {
+        grid: [1, 1, 1],
+        block: [32, 1, 1],
+        cluster_ctas: 1,
+        smem_bytes: 64,
+        pdl_enabled: false,
+        pdl_dependent_params: BTreeSet::new(),
+        buffers: BTreeMap::new(),
+        scalars: BTreeMap::new(),
+        max_steps_per_cta: 1000,
+    };
+    sim_cfg.buffers.insert("x".to_string(), vec![0u8; 16]);
+    let err_dup = simulate_grid(&m_dup, "k", &sim_cfg).expect_err("duplicate entry param");
+    assert_eq!(err_dup.kind, SimErrorKind::ParameterAlias);
+
+    let forged_ptx = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry k(.param .u64 x, .param .u64 forged)
+{
+    ret;
+}
+"#;
+    let m_forged = parse_ptx(forged_ptx).expect("parse forged scalar");
+    // Buffer #0 is mapped at BUF_ADDR_BASE (1 << 36); forging that address in a scalar must fail.
+    sim_cfg.scalars.insert("forged".to_string(), 1u64 << 36);
+    let err_forged = simulate_grid(&m_forged, "k", &sim_cfg).expect_err("forged alias scalar");
+    assert_eq!(err_forged.kind, SimErrorKind::ParameterAlias);
 }

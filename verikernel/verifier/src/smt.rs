@@ -10,12 +10,16 @@
 //! - Per-query millisecond timeouts (`z3 -t:<ms>`, `cvc5 --tlimit-per=<ms>`) and pipe-deadlock-free
 //!   concurrent `stdin` streaming.
 
-use crate::ptx::VarTable;
-use std::collections::BTreeMap;
+use crate::ptx::{VarTable, VarUniformity};
+use crate::spec::BufferElemInvariant;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
-use verikernel_core::ir::{ArithObligation, CmpOp, LinearCmp, LinearExpr, MmaKind, VarScope};
+use verikernel_core::ir::{
+    ArithObligation, CmpOp, LinearCmp, LinearExpr, LoopBound, MmaKind, SharedWriteSpec,
+    SwizzleKind, VarScope,
+};
 
 /// SMT solver backend selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,8 +68,14 @@ pub fn discharge_obligations(
 
     let mut lia_indices = Vec::new();
     let mut nia_indices = Vec::new();
+    let mut exact_lia_indices = Vec::new();
     for (idx, ob) in obligations.iter().enumerate() {
-        if needs_qf_nia(ob, ctx.var_table) {
+        if let ArithObligation::SharedReadInitialized { writers, .. } = ob
+            && !writers.is_empty()
+            && !all_writers_local_cta(writers)
+        {
+            exact_lia_indices.push(idx);
+        } else if needs_qf_nia(ob, ctx.var_table) {
             nia_indices.push(idx);
         } else {
             lia_indices.push(idx);
@@ -83,7 +93,15 @@ pub fn discharge_obligations(
         let lia_obs: Vec<&ArithObligation> = lia_indices.iter().map(|&i| &obligations[i]).collect();
         let lia_res = discharge_batch_incremental(&lia_obs, ctx, "QF_LIA");
         for (pos, r) in lia_indices.into_iter().zip(lia_res) {
-            results[pos] = r;
+            // Confirm any non-Proved Stage-1 SharedReadInitialized (with writers) using exact
+            // quantified Presburger LIA to eliminate same-thread witness false positives cleanly.
+            if matches!(obligations[pos], ArithObligation::SharedReadInitialized { ref writers, .. } if !writers.is_empty())
+                && !matches!(r, SmtResult::Proved)
+            {
+                exact_lia_indices.push(pos);
+            } else {
+                results[pos] = r;
+            }
         }
     }
 
@@ -92,6 +110,22 @@ pub fn discharge_obligations(
         let nia_res = discharge_batch_incremental(&nia_obs, ctx, "QF_NIA");
         for (pos, r) in nia_indices.into_iter().zip(nia_res) {
             results[pos] = r;
+        }
+    }
+
+    if !exact_lia_indices.is_empty() {
+        let lia_preamble = emit_var_preamble(ctx.var_table, "LIA", false);
+        if let Err(reason) = check_preamble_satisfiable(&lia_preamble, ctx.mode, ctx.timeout_ms) {
+            for pos in exact_lia_indices {
+                results[pos] = SmtResult::Unknown {
+                    reason: reason.clone(),
+                };
+            }
+        } else {
+            for pos in exact_lia_indices {
+                results[pos] =
+                    discharge_shared_read_init_exact_lia(&obligations[pos], &lia_preamble, ctx);
+            }
         }
     }
 
@@ -166,20 +200,57 @@ pub fn check_checked_smt2_with_witness(
         .collect();
 
     combine_single_outcomes(&query_outcomes, || {
-        let solver = query_outcomes
-            .iter()
-            .find_map(|(s, r)| (r.as_deref() == Ok("sat")).then_some(*s))
-            .unwrap_or("z3");
-        let mut model_script = String::new();
-        model_script.push_str("(set-option :produce-models true)\n");
-        model_script.push_str(preamble);
-        model_script.push_str(negated_assertions);
-        model_script.push_str("(check-sat)\n(get-model)\n");
-        let Ok(stdout) = run_solver_raw(solver, &model_script, false, timeout_ms) else {
-            return BTreeMap::new();
-        };
-        parse_smt_model(&stdout, vars)
+        let solver = first_sat_solver(&query_outcomes);
+        fetch_standalone_model(solver, preamble, negated_assertions, vars, timeout_ms)
     })
+}
+
+fn first_sat_solver(outcomes: &[(&'static str, Result<String, String>)]) -> &'static str {
+    outcomes
+        .iter()
+        .find_map(|(s, r)| (r.as_deref() == Ok("sat")).then_some(*s))
+        .unwrap_or("z3")
+}
+
+fn fetch_standalone_model(
+    solver: &'static str,
+    preamble: &str,
+    negated_assertions: &str,
+    vars: &VarTable,
+    timeout_ms: u64,
+) -> BTreeMap<String, i64> {
+    let mut model_script = String::new();
+    model_script.push_str("(set-option :produce-models true)\n");
+    model_script.push_str(preamble);
+    model_script.push_str(negated_assertions);
+    model_script.push_str("(check-sat)\n(get-model)\n");
+    let Ok(stdout) = run_solver_raw(solver, &model_script, false, timeout_ms) else {
+        return BTreeMap::new();
+    };
+    parse_smt_model(&stdout, vars)
+}
+
+fn check_preamble_satisfiable(
+    preamble: &str,
+    mode: SolverMode,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    let mut script = String::with_capacity(preamble.len() + 16);
+    script.push_str(preamble);
+    script.push_str("(check-sat)\n");
+    for &solver in active_solvers(mode) {
+        match run_solver_statuses(solver, &script, false, timeout_ms, 1) {
+            Ok(lines) if lines.first().map(String::as_str) == Some("sat") => {}
+            Ok(lines) => {
+                return Err(format!(
+                    "{solver} preamble vacuity check returned {:?} (expected `sat`)",
+                    lines.first()
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn active_solvers(mode: SolverMode) -> &'static [&'static str] {
@@ -328,11 +399,17 @@ fn discharge_batch_incremental(
             })
             .collect();
 
+        // Skip model fetching on Stage-1 SharedReadInitialized with writers: non-Proved results
+        // are immediately promoted to exact quantified LIA, which fetches the true witness.
+        let skip_stage1_model = matches!(
+            ob,
+            ArithObligation::SharedReadInitialized { writers, .. } if !writers.is_empty()
+        );
         let res = combine_single_outcomes(&query_outcomes, || {
-            let solver = query_outcomes
-                .iter()
-                .find_map(|(s, r)| (r.as_deref() == Ok("sat")).then_some(*s))
-                .unwrap_or("z3");
+            if skip_stage1_model {
+                return BTreeMap::new();
+            }
+            let solver = first_sat_solver(&query_outcomes);
             fetch_counterexample_model(solver, ob, ctx, logic)
         });
         out.push(res);
@@ -356,8 +433,89 @@ fn fetch_counterexample_model(
     parse_smt_model(&stdout, ctx.var_table)
 }
 
+fn var_seed_at_or_above(
+    vars: &VarTable,
+    min_uniformity: VarUniformity,
+    coords_only: bool,
+) -> BTreeSet<u32> {
+    vars.all()
+        .iter()
+        .filter(|v| v.uniformity >= min_uniformity && (!coords_only || v.is_coord))
+        .map(|v| v.id)
+        .collect()
+}
+
+/// Collects declarations (`(sym Int)` binders) and domain/equality/extra-cmp assertions for a
+/// cloned variable subset `cloned` under `suffix`. Shared across top-level preambles (`_t2`),
+/// cluster/grid disjointness push scopes (`_c2`/`_g2`), and quantified `LIA` writers (`_w{i}`).
+fn collect_cloned_var_axioms(
+    vars: &VarTable,
+    suffix: &str,
+    cloned: &BTreeSet<u32>,
+    binders: &mut Vec<String>,
+    constraints: &mut Vec<String>,
+) {
+    for &vid in cloned {
+        let Some(info) = vars.get(vid) else {
+            continue;
+        };
+        let sym = format!("v_{vid}{suffix}");
+        binders.push(format!("({sym} Int)"));
+        if let Some(mn) = info.min_val {
+            constraints.push(format!("(>= {sym} {})", fmt_int(mn)));
+        }
+        if let Some(mx) = info.max_val {
+            constraints.push(format!("(<= {sym} {})", fmt_int(mx)));
+        }
+        if let Some(m) = info.multiple_of
+            && m > 1
+        {
+            let q = format!("q_mult_{vid}{suffix}");
+            binders.push(format!("({q} Int)"));
+            constraints.push(format!("(= {sym} (* {} {q}))", fmt_int(m)));
+        }
+        if let Some(def) = &info.linear_def {
+            let rhs = fmt_linear_expr_by_set(def, suffix, cloned);
+            constraints.push(format!("(= {sym} {rhs})"));
+        }
+    }
+    for (lhs, rhs) in vars.equalities() {
+        if expr_mentions_any(lhs, cloned) || expr_mentions_any(rhs, cloned) {
+            constraints.push(format!(
+                "(= {} {})",
+                fmt_linear_expr_by_set(lhs, suffix, cloned),
+                fmt_linear_expr_by_set(rhs, suffix, cloned)
+            ));
+        }
+    }
+    for cmp in vars.extra_cmps() {
+        if cmp_mentions_any(cmp, cloned) {
+            constraints.push(fmt_linear_cmp_by_set(cmp, suffix, cloned));
+        }
+    }
+}
+
+fn emit_cloned_decls_and_axioms(
+    out: &mut String,
+    vars: &VarTable,
+    suffix: &str,
+    cloned: &BTreeSet<u32>,
+) {
+    let mut binders = Vec::new();
+    let mut constraints = Vec::new();
+    collect_cloned_var_axioms(vars, suffix, cloned, &mut binders, &mut constraints);
+    for b in &binders {
+        if let Some(name) = b.strip_prefix('(').and_then(|s| s.strip_suffix(" Int)")) {
+            let _ = writeln!(out, "(declare-const {name} Int)");
+        }
+    }
+    for c in &constraints {
+        let _ = writeln!(out, "(assert {c})");
+    }
+}
+
 /// Emits `(set-logic ...)`, variable declarations, domain bounds, divisibility, linear defs,
-/// and extra equalities (such as 2D/3D `flat_tid == 32*warpid + laneid`).
+/// and extra equalities (such as 2D/3D `flat_tid == 32*warpid + laneid`) for both base and `_t2`.
 pub fn emit_var_preamble(vars: &VarTable, logic: &str, produce_models: bool) -> String {
     let mut out = String::new();
     if produce_models {
@@ -365,77 +523,14 @@ pub fn emit_var_preamble(vars: &VarTable, logic: &str, produce_models: bool) -> 
     }
     let _ = writeln!(out, "(set-logic {logic})");
 
-    for v in vars.all() {
-        let _ = writeln!(out, "(declare-const v_{} Int)", v.id);
-        if v.scope == VarScope::ThreadLocal {
-            let _ = writeln!(out, "(declare-const v_{}_t2 Int)", v.id);
-        }
-    }
+    let all_ids: BTreeSet<u32> = vars.all().iter().map(|v| v.id).collect();
+    emit_cloned_decls_and_axioms(&mut out, vars, "", &all_ids);
 
-    for v in vars.all() {
-        emit_var_axioms(&mut out, v.id, "", v);
-        if v.scope == VarScope::ThreadLocal {
-            emit_var_axioms(&mut out, v.id, "_t2", v);
-        }
-    }
-
-    for (lhs, rhs) in vars.equalities() {
-        let _ = writeln!(
-            out,
-            "(assert (= {} {}))",
-            fmt_linear_expr(lhs, ""),
-            fmt_linear_expr(rhs, "")
-        );
-        let has_tl = lhs.terms.iter().any(|t| t.scope == VarScope::ThreadLocal)
-            || rhs.terms.iter().any(|t| t.scope == VarScope::ThreadLocal);
-        if has_tl {
-            let _ = writeln!(
-                out,
-                "(assert (= {} {}))",
-                fmt_linear_expr(lhs, "_t2"),
-                fmt_linear_expr(rhs, "_t2")
-            );
-        }
-    }
-
-    for cmp in vars.extra_cmps() {
-        let _ = writeln!(out, "(assert {})", fmt_linear_cmp(cmp, ""));
-        let has_tl = cmp
-            .lhs
-            .terms
-            .iter()
-            .any(|t| t.scope == VarScope::ThreadLocal)
-            || cmp
-                .rhs
-                .terms
-                .iter()
-                .any(|t| t.scope == VarScope::ThreadLocal);
-        if has_tl {
-            let _ = writeln!(out, "(assert {})", fmt_linear_cmp(cmp, "_t2"));
-        }
+    let tl_set = vars.clone_closure(var_seed_at_or_above(vars, VarUniformity::Thread, false));
+    if !tl_set.is_empty() {
+        emit_cloned_decls_and_axioms(&mut out, vars, "_t2", &tl_set);
     }
     out
-}
-
-fn emit_var_axioms(out: &mut String, id: u32, suffix: &str, info: &crate::ptx::VarInfo) {
-    let sym = format!("v_{id}{suffix}");
-    if let Some(mn) = info.min_val {
-        let _ = writeln!(out, "(assert (>= {sym} {}))", fmt_int(mn));
-    }
-    if let Some(mx) = info.max_val {
-        let _ = writeln!(out, "(assert (<= {sym} {}))", fmt_int(mx));
-    }
-    if let Some(m) = info.multiple_of
-        && m > 1
-    {
-        let q = format!("q_mult_{id}{suffix}");
-        let _ = writeln!(out, "(declare-const {q} Int)");
-        let _ = writeln!(out, "(assert (= {sym} (* {} {q})))", fmt_int(m));
-    }
-    if let Some(def) = &info.linear_def {
-        let rhs = fmt_linear_expr(def, suffix);
-        let _ = writeln!(out, "(assert (= {sym} {rhs}))");
-    }
 }
 
 fn emit_obligation_assertions(out: &mut String, ob: &ArithObligation, ctx: &ObligationContext<'_>) {
@@ -543,54 +638,86 @@ fn emit_obligation_assertions(out: &mut String, ob: &ArithObligation, ctx: &Obli
         ArithObligation::SharedWriteDisjoint {
             byte_offset,
             width_bytes,
+            swizzle,
+            swizzle_row,
             guards,
             other_byte_offset,
             other_width_bytes,
+            other_swizzle,
+            other_swizzle_row,
             other_guards,
             is_cluster,
             require_distinct_threads,
             ..
         } => {
-            // For cross-CTA cluster writes, clone `cluster_ctarank` locally inside this push scope
-            // while preserving `cluster_ctarank` as `CtaUniform` everywhere else.
-            let cluster_rank_id = if *is_cluster {
-                ctx.var_table.id_of("cluster_ctarank")
+            // Same-CTA uses preamble `_t2` (`Thread` closure); cross-CTA cluster writes use a
+            // fresh `_c2` scope cloning `Cta | Thread` closure (including `ctaid.x`,
+            // `cluster_ctarank`, and all CTA-uniform `array_read`/loop variables).
+            let (sfx, cloned) = if *is_cluster {
+                let c2 = ctx.var_table.clone_closure(var_seed_at_or_above(
+                    ctx.var_table,
+                    VarUniformity::Cta,
+                    false,
+                ));
+                emit_cloned_decls_and_axioms(out, ctx.var_table, "_c2", &c2);
+                ("_c2", c2)
             } else {
-                None
+                let t2 = ctx.var_table.clone_closure(var_seed_at_or_above(
+                    ctx.var_table,
+                    VarUniformity::Thread,
+                    false,
+                ));
+                ("_t2", t2)
             };
-            if let Some(rank_id) = cluster_rank_id
-                && let Some(info) = ctx.var_table.get(rank_id)
-            {
-                let _ = writeln!(out, "(declare-const v_{rank_id}_t2 Int)");
-                if let Some(mn) = info.min_val {
-                    let _ = writeln!(out, "(assert (>= v_{rank_id}_t2 {}))", fmt_int(mn));
-                }
-                if let Some(mx) = info.max_val {
-                    let _ = writeln!(out, "(assert (<= v_{rank_id}_t2 {}))", fmt_int(mx));
-                }
-            }
+            emit_array_read_axioms(out, ctx.var_table, sfx, &cloned);
 
             for g in guards {
                 let _ = writeln!(out, "(assert {})", fmt_linear_cmp(g, ""));
             }
             for g in other_guards {
-                let _ = writeln!(
-                    out,
-                    "(assert {})",
-                    fmt_linear_cmp_with_extra(g, "_t2", cluster_rank_id)
-                );
+                let _ = writeln!(out, "(assert {})", fmt_linear_cmp_by_set(g, sfx, &cloned));
             }
             if *require_distinct_threads {
-                emit_distinct_threads_assertion(out, ctx.var_table, cluster_rank_id);
+                let extra_rank = if *is_cluster {
+                    ctx.var_table.id_of("cluster_ctarank")
+                } else {
+                    None
+                };
+                emit_distinct_threads_assertion(out, ctx.var_table, sfx, extra_rank);
             }
-            let o1 = fmt_linear_expr(byte_offset, "");
-            let o2 = fmt_linear_expr_with_extra(other_byte_offset, "_t2", cluster_rank_id);
+            let o1 = emit_physical_smem_byte_expr(
+                out,
+                "sw1",
+                byte_offset,
+                *swizzle,
+                swizzle_row,
+                "",
+                None,
+            );
+            let o2 = emit_physical_smem_byte_expr(
+                out,
+                "sw2",
+                other_byte_offset,
+                *other_swizzle,
+                other_swizzle_row,
+                sfx,
+                Some(&cloned),
+            );
             let w1 = i64::from(*width_bytes);
             let w2 = i64::from(*other_width_bytes);
             let _ = writeln!(
                 out,
                 "(assert (and (< {o1} (+ {o2} {w2})) (< {o2} (+ {o1} {w1}))))"
             );
+        }
+        ArithObligation::SharedReadInitialized { .. } => {
+            emit_shared_read_initialized_qflia(out, ob, ctx.var_table);
+        }
+        ArithObligation::GlobalAccessDisjoint { .. } => {
+            emit_global_access_disjoint(out, ob, ctx.var_table);
+        }
+        ArithObligation::LoopTerminates { bound, guards, .. } => {
+            emit_loop_terminates_assertions(out, bound, guards);
         }
         ArithObligation::ElectOneUnique { guard, guards, .. } => {
             for g in guards {
@@ -599,7 +726,7 @@ fn emit_obligation_assertions(out: &mut String, ob: &ArithObligation, ctx: &Obli
             }
             let _ = writeln!(out, "(assert {})", fmt_linear_cmp(guard, ""));
             let _ = writeln!(out, "(assert {})", fmt_linear_cmp(guard, "_t2"));
-            emit_distinct_threads_assertion(out, ctx.var_table, None);
+            emit_distinct_threads_assertion(out, ctx.var_table, "_t2", None);
         }
         ArithObligation::MmaScaleMapping {
             kind,
@@ -654,16 +781,17 @@ fn emit_obligation_assertions(out: &mut String, ob: &ArithObligation, ctx: &Obli
 fn emit_distinct_threads_assertion(
     out: &mut String,
     vars: &VarTable,
+    suffix: &str,
     extra_distinct_var: Option<u32>,
 ) {
     let mut clauses = Vec::new();
     for name in ["tid.x", "tid.y", "tid.z"] {
         if let Some(id) = vars.id_of(name) {
-            clauses.push(format!("(not (= v_{id} v_{id}_t2))"));
+            clauses.push(format!("(not (= v_{id} v_{id}{suffix}))"));
         }
     }
     if let Some(rank_id) = extra_distinct_var {
-        clauses.push(format!("(not (= v_{rank_id} v_{rank_id}_t2))"));
+        clauses.push(format!("(not (= v_{rank_id} v_{rank_id}{suffix}))"));
     }
     if clauses.is_empty() {
         out.push_str("(assert true)\n");
@@ -681,14 +809,6 @@ pub fn fmt_int(v: i64) -> String {
 }
 
 pub fn fmt_linear_expr(e: &LinearExpr, thread_suffix: &str) -> String {
-    fmt_linear_expr_with_extra(e, thread_suffix, None)
-}
-
-fn fmt_linear_expr_with_extra(
-    e: &LinearExpr,
-    thread_suffix: &str,
-    extra_cloned_var: Option<u32>,
-) -> String {
     if e.terms.is_empty() {
         return fmt_int(e.constant);
     }
@@ -697,17 +817,53 @@ fn fmt_linear_expr_with_extra(
         parts.push(fmt_int(e.constant));
     }
     for t in &e.terms {
-        let clone_var = t.scope == VarScope::ThreadLocal || extra_cloned_var == Some(t.var_id);
-        let sfx = if clone_var { thread_suffix } else { "" };
-        let v = format!("v_{}{sfx}", t.var_id);
-        if t.coeff == 1 {
-            parts.push(v);
-        } else if t.coeff == -1 {
-            parts.push(format!("(- {v})"));
+        let sfx = if t.scope == VarScope::ThreadLocal {
+            thread_suffix
         } else {
-            parts.push(format!("(* {} {v})", fmt_int(t.coeff)));
-        }
+            ""
+        };
+        push_scaled_var(&mut parts, t.coeff, format!("v_{}{sfx}", t.var_id));
     }
+    join_sum(parts)
+}
+
+fn fmt_linear_expr_by_set(e: &LinearExpr, suffix: &str, cloned: &BTreeSet<u32>) -> String {
+    if e.terms.is_empty() {
+        return fmt_int(e.constant);
+    }
+    let mut parts = Vec::with_capacity(e.terms.len() + 1);
+    if e.constant != 0 {
+        parts.push(fmt_int(e.constant));
+    }
+    for t in &e.terms {
+        let sfx = if cloned.contains(&t.var_id) {
+            suffix
+        } else {
+            ""
+        };
+        push_scaled_var(&mut parts, t.coeff, format!("v_{}{sfx}", t.var_id));
+    }
+    join_sum(parts)
+}
+
+fn fmt_linear_expr_opt(e: &LinearExpr, suffix: &str, cloned: Option<&BTreeSet<u32>>) -> String {
+    match cloned {
+        Some(set) => fmt_linear_expr_by_set(e, suffix, set),
+        None => fmt_linear_expr(e, suffix),
+    }
+}
+
+fn push_scaled_var(parts: &mut Vec<String>, coeff: i64, var_sym: String) {
+    if coeff == 1 {
+        parts.push(var_sym);
+    } else if coeff == -1 {
+        parts.push(format!("(- {var_sym})"));
+    } else {
+        parts.push(format!("(* {} {var_sym})", fmt_int(coeff)));
+    }
+}
+
+fn join_sum(mut parts: Vec<String>) -> String {
     if parts.is_empty() {
         "0".to_string()
     } else if parts.len() == 1 {
@@ -717,18 +873,8 @@ fn fmt_linear_expr_with_extra(
     }
 }
 
-pub fn fmt_linear_cmp(c: &LinearCmp, thread_suffix: &str) -> String {
-    fmt_linear_cmp_with_extra(c, thread_suffix, None)
-}
-
-fn fmt_linear_cmp_with_extra(
-    c: &LinearCmp,
-    thread_suffix: &str,
-    extra_cloned_var: Option<u32>,
-) -> String {
-    let lhs = fmt_linear_expr_with_extra(&c.lhs, thread_suffix, extra_cloned_var);
-    let rhs = fmt_linear_expr_with_extra(&c.rhs, thread_suffix, extra_cloned_var);
-    match c.op {
+fn fmt_cmp_op(op: CmpOp, lhs: &str, rhs: &str) -> String {
+    match op {
         CmpOp::Eq => format!("(= {lhs} {rhs})"),
         CmpOp::Ne => format!("(not (= {lhs} {rhs}))"),
         CmpOp::Lt => format!("(< {lhs} {rhs})"),
@@ -736,6 +882,639 @@ fn fmt_linear_cmp_with_extra(
         CmpOp::Gt => format!("(> {lhs} {rhs})"),
         CmpOp::Ge => format!("(>= {lhs} {rhs})"),
     }
+}
+
+pub fn fmt_linear_cmp(c: &LinearCmp, thread_suffix: &str) -> String {
+    let lhs = fmt_linear_expr(&c.lhs, thread_suffix);
+    let rhs = fmt_linear_expr(&c.rhs, thread_suffix);
+    fmt_cmp_op(c.op, &lhs, &rhs)
+}
+
+fn fmt_linear_cmp_by_set(c: &LinearCmp, suffix: &str, cloned: &BTreeSet<u32>) -> String {
+    let lhs = fmt_linear_expr_by_set(&c.lhs, suffix, cloned);
+    let rhs = fmt_linear_expr_by_set(&c.rhs, suffix, cloned);
+    fmt_cmp_op(c.op, &lhs, &rhs)
+}
+
+fn expr_mentions_any(e: &LinearExpr, set: &BTreeSet<u32>) -> bool {
+    e.terms.iter().any(|t| set.contains(&t.var_id))
+}
+
+fn cmp_mentions_any(c: &LinearCmp, set: &BTreeSet<u32>) -> bool {
+    expr_mentions_any(&c.lhs, set) || expr_mentions_any(&c.rhs, set)
+}
+
+fn xor_swizzle_bits(swizzle: SwizzleKind) -> Option<u32> {
+    match swizzle {
+        SwizzleKind::Linear | SwizzleKind::Pad16B => None,
+        SwizzleKind::Xor32B => Some(1),
+        SwizzleKind::Xor64B => Some(2),
+        SwizzleKind::Xor128B => Some(3),
+    }
+}
+
+struct XorSwizzleDecomp {
+    binders: Vec<String>,
+    constraints: Vec<String>,
+    phys_expr: String,
+}
+
+/// Pure 1/2/3-bit Euclidean XOR decomposition for `base ^ ((row & mask) << 4)` with zero
+/// `div`/`mod` operators, shared by top-level `QF_LIA` and quantified `LIA` writers.
+fn build_xor_swizzle_decomp(
+    tag: &str,
+    base_str: &str,
+    swizzle: SwizzleKind,
+    row_str: Option<&str>,
+) -> Option<XorSwizzleDecomp> {
+    let bits = xor_swizzle_bits(swizzle)?;
+    let period: i64 = 16i64 << bits;
+    let row_mod: i64 = 1i64 << bits;
+
+    let mut binders = vec![format!("({tag}_q Int)"), format!("({tag}_rem Int)")];
+    let mut constraints = vec![format!("(>= {tag}_rem 0)"), format!("(< {tag}_rem 16)")];
+    let mut base_parts = vec![format!("(* {period} {tag}_q)")];
+    let mut phys_parts = vec![format!("(* {period} {tag}_q)")];
+    let mut row_parts = Vec::new();
+    if row_str.is_some() {
+        binders.push(format!("({tag}_qr Int)"));
+        row_parts.push(format!("(* {row_mod} {tag}_qr)"));
+    }
+    for b in 0..bits {
+        let bit_w = 1i64 << b;
+        let byte_w = 16i64 << b;
+        binders.push(format!("({tag}_c{b} Int)"));
+        binders.push(format!("({tag}_r{b} Int)"));
+        constraints.push(format!("(or (= {tag}_c{b} 0) (= {tag}_c{b} 1))"));
+        constraints.push(format!("(or (= {tag}_r{b} 0) (= {tag}_r{b} 1))"));
+        base_parts.push(format!("(* {byte_w} {tag}_c{b})"));
+        phys_parts.push(format!("(* {byte_w} (ite (= {tag}_c{b} {tag}_r{b}) 0 1))"));
+        if row_str.is_some() {
+            if bit_w == 1 {
+                row_parts.push(format!("{tag}_r{b}"));
+            } else {
+                row_parts.push(format!("(* {bit_w} {tag}_r{b})"));
+            }
+        }
+    }
+    base_parts.push(format!("{tag}_rem"));
+    phys_parts.push(format!("{tag}_rem"));
+    constraints.push(format!("(= {base_str} (+ {}))", base_parts.join(" ")));
+    if let Some(r_str) = row_str {
+        constraints.push(format!("(= {r_str} (+ {}))", row_parts.join(" ")));
+    }
+    Some(XorSwizzleDecomp {
+        binders,
+        constraints,
+        phys_expr: format!("(+ {})", phys_parts.join(" ")),
+    })
+}
+
+/// Emits exact pure-`QF_LIA` physical shared-memory byte offset for `base ^ ((row & mask) << 4)`.
+fn emit_physical_smem_byte_expr(
+    out: &mut String,
+    tag: &str,
+    byte_offset: &LinearExpr,
+    swizzle: SwizzleKind,
+    swizzle_row: &Option<LinearExpr>,
+    suffix: &str,
+    cloned: Option<&BTreeSet<u32>>,
+) -> String {
+    let base_str = fmt_linear_expr_opt(byte_offset, suffix, cloned);
+    let row_str = swizzle_row
+        .as_ref()
+        .map(|r| fmt_linear_expr_opt(r, suffix, cloned));
+    let Some(decomp) = build_xor_swizzle_decomp(tag, &base_str, swizzle, row_str.as_deref()) else {
+        return base_str;
+    };
+    for b in &decomp.binders {
+        if let Some(name) = b.strip_prefix('(').and_then(|s| s.strip_suffix(" Int)")) {
+            let _ = writeln!(out, "(declare-const {name} Int)");
+        }
+    }
+    for c in &decomp.constraints {
+        let _ = writeln!(out, "(assert {c})");
+    }
+    let _ = writeln!(out, "(declare-const {tag}_phys Int)");
+    let _ = writeln!(out, "(assert (= {tag}_phys {}))", decomp.phys_expr);
+    format!("{tag}_phys")
+}
+
+/// Emits pure-`QF_LIA` 2-instance read congruence and `BufferElemInvariant` injectivity axioms for
+/// scalar values loaded from immutable global buffers (`VarInfo.array_read`).
+///
+/// Caller MUST pass a `VarTable::clone_closure` set so any `array_read` whose indices mention a
+/// cloned variable is itself in `cloned` (preventing false `v_id == v_id` vacuity).
+fn emit_array_read_axioms(out: &mut String, vars: &VarTable, suffix: &str, cloned: &BTreeSet<u32>) {
+    let mut by_buf: BTreeMap<u32, Vec<(String, String, String)>> = BTreeMap::new();
+    for v in vars.all() {
+        let Some(orig) = &v.array_read else {
+            continue;
+        };
+        let v1 = format!("v_{}", v.id);
+        let r1 = fmt_linear_expr(&orig.row, "");
+        let c1 = fmt_linear_expr(&orig.col, "");
+        let entry = by_buf.entry(orig.src_buf_id).or_default();
+        entry.push((v1, r1, c1));
+
+        if cloned.contains(&v.id) {
+            let v2 = format!("v_{}{suffix}", v.id);
+            let r2 = fmt_linear_expr_by_set(&orig.row, suffix, cloned);
+            let c2 = fmt_linear_expr_by_set(&orig.col, suffix, cloned);
+            entry.push((v2, r2, c2));
+        }
+    }
+
+    for (buf_id, reads) in by_buf {
+        let inv = vars.buf_elem_invariant(buf_id);
+        for i in 0..reads.len() {
+            for j in (i + 1)..reads.len() {
+                let (vi, ri, ci) = &reads[i];
+                let (vj, rj, cj) = &reads[j];
+                let _ = writeln!(
+                    out,
+                    "(assert (=> (and (= {ri} {rj}) (= {ci} {cj})) (= {vi} {vj})))"
+                );
+                match inv {
+                    Some(BufferElemInvariant::Unique) => {
+                        let _ = writeln!(
+                            out,
+                            "(assert (=> (or (not (= {ri} {rj})) (not (= {ci} {cj}))) (not (= {vi} {vj}))))"
+                        );
+                    }
+                    Some(BufferElemInvariant::UniqueExcept { value }) => {
+                        let val_lit = fmt_int(value);
+                        let _ = writeln!(
+                            out,
+                            "(assert (=> (and (or (not (= {ri} {rj})) (not (= {ci} {cj}))) (not (= {vi} {val_lit})) (not (= {vj} {val_lit}))) (not (= {vi} {vj}))))"
+                        );
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+}
+
+fn emit_global_access_disjoint(out: &mut String, ob: &ArithObligation, vars: &VarTable) {
+    let ArithObligation::GlobalAccessDisjoint {
+        row,
+        col,
+        width_elems,
+        guards,
+        other_row,
+        other_col,
+        other_width_elems,
+        other_guards,
+        require_distinct_threads,
+        ..
+    } = ob
+    else {
+        return;
+    };
+
+    let cloned_g2 = vars.clone_closure(var_seed_at_or_above(vars, VarUniformity::Cluster, false));
+    emit_cloned_decls_and_axioms(out, vars, "_g2", &cloned_g2);
+    emit_array_read_axioms(out, vars, "_g2", &cloned_g2);
+
+    for g in guards {
+        let _ = writeln!(out, "(assert {})", fmt_linear_cmp(g, ""));
+    }
+    for g in other_guards {
+        let _ = writeln!(
+            out,
+            "(assert {})",
+            fmt_linear_cmp_by_set(g, "_g2", &cloned_g2)
+        );
+    }
+    if *require_distinct_threads {
+        let mut clauses = Vec::new();
+        for name in ["tid.x", "tid.y", "tid.z", "ctaid.x", "ctaid.y", "ctaid.z"] {
+            if let Some(id) = vars.id_of(name)
+                && cloned_g2.contains(&id)
+            {
+                clauses.push(format!("(not (= v_{id} v_{id}_g2))"));
+            }
+        }
+        if clauses.is_empty() {
+            out.push_str("(assert true)\n");
+        } else {
+            let _ = writeln!(out, "(assert (or {}))", clauses.join(" "));
+        }
+    }
+
+    let r1 = fmt_linear_expr(row, "");
+    let c1 = fmt_linear_expr(col, "");
+    let w1 = i64::from(*width_elems);
+    let r2 = fmt_linear_expr_by_set(other_row, "_g2", &cloned_g2);
+    let c2 = fmt_linear_expr_by_set(other_col, "_g2", &cloned_g2);
+    let w2 = i64::from(*other_width_elems);
+    let _ = writeln!(
+        out,
+        "(assert (and (= {r1} {r2}) (< {c1} (+ {c2} {w2})) (< {c2} (+ {c1} {w1}))))"
+    );
+}
+
+fn emit_loop_terminates_assertions(out: &mut String, bound: &LoopBound, guards: &[LinearCmp]) {
+    if bound.iv_coeff <= 0
+        || bound.step == 0
+        || bound.min_repr > bound.max_repr
+        || matches!(bound.op, CmpOp::Eq)
+    {
+        out.push_str("(assert true)\n");
+        return;
+    }
+
+    for g in guards {
+        let _ = writeln!(out, "(assert {})", fmt_linear_cmp(g, ""));
+    }
+
+    let init_e = fmt_linear_expr(&bound.init, "");
+    let bound_e = fmt_linear_expr(&bound.bound, "");
+    let min_r = fmt_int(bound.min_repr);
+    let max_r = fmt_int(bound.max_repr);
+    let step_s = fmt_int(bound.step);
+    let coeff = bound.iv_coeff;
+    let upward = matches!(bound.op, CmpOp::Lt | CmpOp::Le)
+        || (matches!(bound.op, CmpOp::Ne) && bound.step > 0);
+    let is_ne = matches!(bound.op, CmpOp::Ne);
+
+    let scale = |expr: &str| -> String {
+        if coeff == 1 {
+            expr.to_string()
+        } else {
+            format!("(* {} {expr})", fmt_int(coeff))
+        }
+    };
+    let rank = |expr: &str| -> String {
+        let sc = scale(expr);
+        if upward {
+            format!("(- {bound_e} {sc})")
+        } else {
+            format!("(- {sc} {bound_e})")
+        }
+    };
+
+    let _ = writeln!(out, "(declare-const trip_loop Int)");
+    let _ = writeln!(out, "(declare-const iv_loop Int)");
+    let _ = writeln!(out, "(declare-const iv_next_loop Int)");
+    let _ = writeln!(out, "(assert (>= trip_loop 0))");
+    let _ = writeln!(
+        out,
+        "(assert (= iv_loop (+ {init_e} (* {step_s} trip_loop))))"
+    );
+    let _ = writeln!(out, "(assert (= iv_next_loop (+ iv_loop {step_s})))");
+
+    let mut base_viol = vec![
+        format!("(< {init_e} {min_r})"),
+        format!("(> {init_e} {max_r})"),
+    ];
+    if coeff > 1 {
+        let sc_init = scale(&init_e);
+        base_viol.push(format!("(< {sc_init} {min_r})"));
+        base_viol.push(format!("(> {sc_init} {max_r})"));
+    }
+    if is_ne {
+        base_viol.push(format!("(< {} 0)", rank(&init_e)));
+    }
+
+    let cond_curr = fmt_cmp_op(bound.op, &scale("iv_loop"), &bound_e);
+    let rank_curr = rank("iv_loop");
+    let rank_next = rank("iv_next_loop");
+
+    let mut step_reach = vec![
+        format!("(>= iv_loop {min_r})"),
+        format!("(<= iv_loop {max_r})"),
+        cond_curr,
+    ];
+    if is_ne {
+        step_reach.push(format!("(>= {rank_curr} 0)"));
+    }
+
+    let mut step_viol = vec![
+        format!("(>= {rank_next} {rank_curr})"),
+        format!("(< {rank_curr} 0)"),
+        format!("(< iv_next_loop {min_r})"),
+        format!("(> iv_next_loop {max_r})"),
+    ];
+    if coeff > 1 {
+        let sc_next = scale("iv_next_loop");
+        step_viol.push(format!("(< {sc_next} {min_r})"));
+        step_viol.push(format!("(> {sc_next} {max_r})"));
+    }
+    if is_ne {
+        step_viol.push(format!("(< {rank_next} 0)"));
+    }
+
+    let _ = writeln!(
+        out,
+        "(assert (or (or {}) (and (and {}) (or {}))))",
+        base_viol.join(" "),
+        step_reach.join(" "),
+        step_viol.join(" ")
+    );
+}
+
+fn expr_uses_non_coord_at_or_above(
+    e: &LinearExpr,
+    vars: &VarTable,
+    min_uniformity: VarUniformity,
+) -> bool {
+    e.terms.iter().any(|t| {
+        vars.get(t.var_id)
+            .is_some_and(|v| v.uniformity >= min_uniformity && !v.is_coord)
+    })
+}
+
+fn writer_uses_non_coord_cloned(
+    w: &SharedWriteSpec,
+    vars: &VarTable,
+    is_remote_cluster: bool,
+) -> bool {
+    let min_u = if is_remote_cluster {
+        VarUniformity::Cta
+    } else {
+        VarUniformity::Thread
+    };
+    expr_uses_non_coord_at_or_above(&w.byte_offset, vars, min_u)
+        || w.swizzle_row
+            .as_ref()
+            .is_some_and(|r| expr_uses_non_coord_at_or_above(r, vars, min_u))
+        || w.dest_rank
+            .as_ref()
+            .is_some_and(|r| expr_uses_non_coord_at_or_above(r, vars, min_u))
+        || w.guards.iter().any(|g| {
+            expr_uses_non_coord_at_or_above(&g.lhs, vars, min_u)
+                || expr_uses_non_coord_at_or_above(&g.rhs, vars, min_u)
+        })
+}
+
+fn all_writers_local_cta(writers: &[SharedWriteSpec]) -> bool {
+    writers.iter().all(|w| {
+        (!w.is_cluster || w.dest_rank.is_none())
+            && !(xor_swizzle_bits(w.swizzle).is_some() && w.swizzle_row.is_none())
+    })
+}
+
+/// Fast pure-`QF_LIA` same-thread sound witness check for `SharedReadInitialized` (critical for
+/// XOR-swizzled `cp.async` + `ldmatrix` tiles where quantified bit-blasting times out).
+/// Non-`Proved` results with non-empty writers are promoted to exact Presburger `LIA`.
+fn emit_shared_read_initialized_qflia(out: &mut String, ob: &ArithObligation, vars: &VarTable) {
+    let ArithObligation::SharedReadInitialized {
+        byte_offset,
+        width_bytes,
+        swizzle,
+        swizzle_row,
+        addr_lanes,
+        guards,
+        writers,
+        ..
+    } = ob
+    else {
+        return;
+    };
+
+    for g in guards {
+        let _ = writeln!(out, "(assert {})", fmt_linear_cmp(g, ""));
+    }
+    if let Some(lanes) = *addr_lanes
+        && lanes < 32
+        && let Some(lid) = vars.id_of("laneid")
+    {
+        let _ = writeln!(out, "(assert (< v_{lid} {lanes}))");
+    }
+    if *width_bytes == 0 {
+        out.push_str("(assert false)\n");
+        return;
+    }
+    if xor_swizzle_bits(*swizzle).is_some() && swizzle_row.is_none() {
+        out.push_str("(assert true)\n");
+        return;
+    }
+
+    let r_phys =
+        emit_physical_smem_byte_expr(out, "rd", byte_offset, *swizzle, swizzle_row, "", None);
+    let _ = writeln!(out, "(declare-const read_byte Int)");
+    let _ = writeln!(out, "(assert (>= read_byte {r_phys}))");
+    let _ = writeln!(
+        out,
+        "(assert (< read_byte (+ {r_phys} {})))",
+        i64::from(*width_bytes)
+    );
+
+    if writers.is_empty() {
+        return;
+    }
+
+    let mut covered_clauses = Vec::new();
+    for (wi, w) in writers.iter().enumerate() {
+        if w.width_bytes == 0
+            || (w.is_cluster && w.dest_rank.is_some())
+            || (xor_swizzle_bits(w.swizzle).is_some() && w.swizzle_row.is_none())
+        {
+            continue;
+        }
+        let w_phys = emit_physical_smem_byte_expr(
+            out,
+            &format!("ws_{wi}"),
+            &w.byte_offset,
+            w.swizzle,
+            &w.swizzle_row,
+            "",
+            None,
+        );
+        let mut conj: Vec<String> = w.guards.iter().map(|g| fmt_linear_cmp(g, "")).collect();
+        conj.push(format!("(>= read_byte {w_phys})"));
+        conj.push(format!(
+            "(< read_byte (+ {w_phys} {}))",
+            i64::from(w.width_bytes)
+        ));
+        covered_clauses.push(format!("(and {})", conj.join(" ")));
+    }
+
+    if covered_clauses.is_empty() {
+        out.push_str("(assert true)\n");
+    } else if covered_clauses.len() == 1 {
+        let _ = writeln!(out, "(assert (not {}))", covered_clauses[0]);
+    } else {
+        let _ = writeln!(out, "(assert (not (or {})))", covered_clauses.join(" "));
+    }
+}
+
+/// Exact non-incremental quantified Presburger `LIA` discharge for `SharedReadInitialized`,
+/// reusing a batch-verified `lia_preamble` across `Z3 ∧ CVC5`.
+fn discharge_shared_read_init_exact_lia(
+    ob: &ArithObligation,
+    lia_preamble: &str,
+    ctx: &ObligationContext<'_>,
+) -> SmtResult {
+    let ArithObligation::SharedReadInitialized {
+        byte_offset,
+        width_bytes,
+        swizzle,
+        swizzle_row,
+        addr_lanes,
+        guards,
+        writers,
+        ..
+    } = ob
+    else {
+        return SmtResult::Unknown {
+            reason: "expected SharedReadInitialized".to_string(),
+        };
+    };
+
+    let vars = ctx.var_table;
+    let mut neg = String::new();
+
+    for g in guards {
+        let _ = writeln!(neg, "(assert {})", fmt_linear_cmp(g, ""));
+    }
+    if let Some(lanes) = *addr_lanes
+        && lanes < 32
+        && let Some(lid) = vars.id_of("laneid")
+    {
+        let _ = writeln!(neg, "(assert (< v_{lid} {lanes}))");
+    }
+    if *width_bytes == 0 {
+        neg.push_str("(assert false)\n");
+        return run_non_incremental_lia_query(lia_preamble, &neg, vars, ctx.mode, ctx.timeout_ms);
+    }
+    if xor_swizzle_bits(*swizzle).is_some() && swizzle_row.is_none() {
+        neg.push_str("(assert true)\n");
+        return run_non_incremental_lia_query(lia_preamble, &neg, vars, ctx.mode, ctx.timeout_ms);
+    }
+
+    let r_phys =
+        emit_physical_smem_byte_expr(&mut neg, "rd", byte_offset, *swizzle, swizzle_row, "", None);
+    let _ = writeln!(neg, "(declare-const read_byte Int)");
+    let _ = writeln!(neg, "(assert (>= read_byte {r_phys}))");
+    let _ = writeln!(
+        neg,
+        "(assert (< read_byte (+ {r_phys} {})))",
+        i64::from(*width_bytes)
+    );
+
+    let rank_id = vars.id_of("cluster_ctarank");
+
+    for (wi, w) in writers.iter().enumerate() {
+        if w.width_bytes == 0 || (xor_swizzle_bits(w.swizzle).is_some() && w.swizzle_row.is_none())
+        {
+            continue;
+        }
+        let is_remote_cluster = w.is_cluster && w.dest_rank.is_some();
+        if writer_uses_non_coord_cloned(w, vars, is_remote_cluster) {
+            // Non-coord runtime values cannot be existentially chosen across threads/CTAs:
+            // only same-thread coverage is sound (and only for local-CTA writes).
+            if !is_remote_cluster {
+                let w_phys = emit_physical_smem_byte_expr(
+                    &mut neg,
+                    &format!("wl_{wi}"),
+                    &w.byte_offset,
+                    w.swizzle,
+                    &w.swizzle_row,
+                    "",
+                    None,
+                );
+                let mut conj: Vec<String> =
+                    w.guards.iter().map(|g| fmt_linear_cmp(g, "")).collect();
+                conj.push(format!("(>= read_byte {w_phys})"));
+                conj.push(format!(
+                    "(< read_byte (+ {w_phys} {}))",
+                    i64::from(w.width_bytes)
+                ));
+                let _ = writeln!(neg, "(assert (not (and {})))", conj.join(" "));
+            }
+            continue;
+        }
+        if is_remote_cluster && rank_id.is_none() {
+            continue;
+        }
+
+        let sfx = format!("_w{wi}");
+        let min_u = if is_remote_cluster {
+            VarUniformity::Cta
+        } else {
+            VarUniformity::Thread
+        };
+        let cloned_w = vars.clone_closure(var_seed_at_or_above(vars, min_u, true));
+
+        let mut binders: Vec<String> = Vec::new();
+        let mut conj: Vec<String> = Vec::new();
+        collect_cloned_var_axioms(vars, &sfx, &cloned_w, &mut binders, &mut conj);
+
+        let base_str = fmt_linear_expr_by_set(&w.byte_offset, &sfx, &cloned_w);
+        let row_str = w
+            .swizzle_row
+            .as_ref()
+            .map(|r| fmt_linear_expr_by_set(r, &sfx, &cloned_w));
+        let w_phys_expr = if let Some(decomp) =
+            build_xor_swizzle_decomp(&format!("sw{wi}"), &base_str, w.swizzle, row_str.as_deref())
+        {
+            binders.extend(decomp.binders);
+            conj.extend(decomp.constraints);
+            decomp.phys_expr
+        } else {
+            base_str
+        };
+
+        for g in &w.guards {
+            conj.push(fmt_linear_cmp_by_set(g, &sfx, &cloned_w));
+        }
+        if is_remote_cluster && let (Some(dr), Some(rid)) = (&w.dest_rank, rank_id) {
+            conj.push(format!(
+                "(= {} v_{rid})",
+                fmt_linear_expr_by_set(dr, &sfx, &cloned_w)
+            ));
+        }
+        conj.push(format!("(>= read_byte {w_phys_expr})"));
+        conj.push(format!(
+            "(< read_byte (+ {w_phys_expr} {}))",
+            i64::from(w.width_bytes)
+        ));
+
+        if binders.is_empty() {
+            let _ = writeln!(neg, "(assert (not (and {})))", conj.join(" "));
+        } else {
+            let _ = writeln!(
+                neg,
+                "(assert (forall ({}) (not (and {}))))",
+                binders.join(" "),
+                conj.join(" ")
+            );
+        }
+    }
+
+    run_non_incremental_lia_query(lia_preamble, &neg, vars, ctx.mode, ctx.timeout_ms)
+}
+
+/// Runs a non-incremental quantified `LIA` query against an already-vacuity-checked preamble
+/// so Z3 engages its complete Presburger quantifier-elimination (`qe`) tactic.
+fn run_non_incremental_lia_query(
+    preamble: &str,
+    negated_assertions: &str,
+    vars: &VarTable,
+    mode: SolverMode,
+    timeout_ms: u64,
+) -> SmtResult {
+    let solvers = active_solvers(mode);
+    let mut query_script = String::with_capacity(preamble.len() + negated_assertions.len() + 16);
+    query_script.push_str(preamble);
+    query_script.push_str(negated_assertions);
+    query_script.push_str("(check-sat)\n");
+
+    let mut query_outcomes: Vec<(&'static str, Result<String, String>)> =
+        Vec::with_capacity(solvers.len());
+    for &solver in solvers {
+        let st = run_solver_statuses(solver, &query_script, false, timeout_ms, 1)
+            .map(|mut v| v.remove(0));
+        query_outcomes.push((solver, st));
+    }
+
+    combine_single_outcomes(&query_outcomes, || {
+        let solver = first_sat_solver(&query_outcomes);
+        fetch_standalone_model(solver, preamble, negated_assertions, vars, timeout_ms)
+    })
 }
 
 fn run_solver_raw(
@@ -935,21 +1714,30 @@ fn parse_smt_model(raw: &str, vars: &VarTable) -> BTreeMap<String, i64> {
             && let SExpr::Atom(sym) = &def[1]
             && matches!(&def[3], SExpr::Atom(ty) if ty == "Int")
             && let Some(val) = eval_sexpr_i64(&def[4])
-            && let Some(rest) = sym.strip_prefix("v_")
         {
-            let (id_str, is_t2) = match rest.strip_suffix("_t2") {
-                Some(prefix) => (prefix, true),
-                None => (rest, false),
-            };
-            if let Ok(id) = id_str.parse::<u32>()
-                && let Some(info) = vars.get(id)
-            {
-                let label = if is_t2 {
-                    format!("{}#t2", info.name)
+            if sym == "trip_loop" {
+                out.insert("trip".to_string(), val);
+            } else if sym == "read_byte" {
+                out.insert("read_byte".to_string(), val);
+            } else if let Some(rest) = sym.strip_prefix("v_") {
+                let (id_str, tag) = if let Some(prefix) = rest.strip_suffix("_t2") {
+                    (prefix, Some("#t2"))
+                } else if let Some(prefix) = rest.strip_suffix("_c2") {
+                    (prefix, Some("#c2"))
+                } else if let Some(prefix) = rest.strip_suffix("_g2") {
+                    (prefix, Some("#g2"))
                 } else {
-                    info.name.clone()
+                    (rest, None)
                 };
-                out.insert(label, val);
+                if let Ok(id) = id_str.parse::<u32>()
+                    && let Some(info) = vars.get(id)
+                {
+                    let label = match tag {
+                        Some(sfx) => format!("{}{sfx}", info.name),
+                        None => info.name.clone(),
+                    };
+                    out.insert(label, val);
+                }
             }
         }
     }

@@ -7,7 +7,7 @@ An `OpSpec` JSON document (`verikernel/verifier/src/spec/mod.rs`) defines the ma
 - `op_name`: Operator identifier.
 - `dims`: Symbolic dimension bounds (`eq`, `min`, `max`, `multiple_of`). Every dimension referenced in shapes or launch bindings must be finitely bounded and satisfiable (`OpSpec::validate`).
 - `params`: Ordered formal operator parameters:
-  - `buffer`: `name`, `dtype` (`f32`, `f16`, `bf16`, `e4m3`, `e2m1x2`, `ue4m3`, `ue8m0`, `u8`, `u16`, `u32`, `i32`, `u64`), `shape` (integer constants or symbolic `dims`), `access` (`in`, `out`, `in_out`), and `null_slot_protected` (when `true`, `null_slot_id` and any out-of-range slot `>= n_slots` must never be read for history taps or mutated).
+  - `buffer`: `name`, `dtype` (`f32`, `f16`, `bf16`, `e4m3`, `e2m1x2`, `ue4m3`, `ue8m0`, `u8`, `u16`, `u32`, `i32`, `u64`), `shape` (integer constants or symbolic `dims`), `access` (`in`, `out`, `in_out`), `null_slot_protected` (when `true`, `null_slot_id` and any out-of-range slot `>= n_slots` must never be read for history taps or mutated), and optional `elem_invariant` (`{"kind": "unique"}` or `{"kind": "unique_except", "value": 0}` on immutable integer `in` index buffers; single-step decode `causal_conv1d.slot_ids` defaults to `unique_except(null_slot_id)`, checked dynamically in `eval_op_spec` and discharged as 2-instance `QF_LIA` congruence/injectivity axioms for indirect global DRF).
   - `scalar`: `name`, `dtype` (non-`e2m1x2`), optional `binds_dim` (links scalar parameter to a symbolic `dims` entry), and `positive`.
 - `numerics`:
   - `mode`: `exact_bitwise` or `exact_algebraic`.
@@ -60,9 +60,9 @@ A `LaunchBinding` JSON document binds a `.ptx` implementation to an `OpSpec`:
 
 | Domain | Guarantees Checked | Failure Output |
 |---|---|---|
-| `contract` | Target SM, `.entry` ABI resolution & bit-widths, grid/block/cluster validity, SMEM limits, PDL configuration | Line-attributed contract error |
-| `memory` | Global & shared bounds, alignment, 64-bit address taint freedom, null-slot & OOB-slot suppression, pairwise same-phase shared write disjointness, `mapa` cluster rank bounds (`0 <= dest_rank < cluster_ctas`) | Concrete `(ctaid, tid, dim)` SMT witness |
-| `sync` | Uniform barriers, `cp.async` stage protection, `mbarrier` single-lane init + TX-byte parity, cross-CTA `dest_rank == mbar_dest_rank`, ITS exact-mask shuffles, PDL wait dominance | Concrete thread/phase violation witness |
+| `contract` | Target SM, `.entry` ABI resolution, bit-widths & non-aliasing writable bindings, grid/block/cluster validity, SMEM limits, PDL configuration | Line-attributed contract error |
+| `memory` | Global & shared bounds, alignment, 64-bit address taint freedom, grid-wide global WAW/RAW/WAR DRF (`GlobalAccessDisjoint`), null-slot & OOB-slot suppression, pairwise same-phase shared write disjointness (physical XOR swizzle), byte-accurate shared must-initialization (`SharedReadInitialized` / `SharedMemoryUninitializedRead`), `mapa` cluster rank bounds (`0 <= dest_rank < cluster_ctas`) | Concrete `(ctaid, tid, dim, read_byte)` SMT witness |
+| `sync` | Uniform barriers, `cp.async` stage protection, `mbarrier` single-lane init + TX-byte parity, cross-CTA `dest_rank == mbar_dest_rank`, loop termination & integer non-wraparound (`LoopTerminates` / `LoopTerminationUnproved`), ITS exact-mask shuffles, PDL wait dominance | Concrete `(trip, thread, phase)` violation witness |
 | `functional` | Coordinate-exact equivalence to `OpSpec.math`, unit-stride lane-basis reductions, `ClusterSlotMap` cross-CTA routing, coordinate-exact `ldmatrix`/`mma` fragments, `QF_LIA` constructive output coverage, `QF_UFNRA` online-softmax recurrence | Pinpointed mismatch or uncovered output coordinate |
 | `numerics` | CFG fixed-point finiteness, positive denominators (`div`/`rsqrt`), minimum accumulator width, `cvt` type fidelity, `max.NaN` hazard rejection, zero unverified `ld.shared` finite laundering | Line-attributed numerical hazard |
 
