@@ -12,8 +12,8 @@ use makos_step::{
 use std::collections::BTreeMap;
 use verikernel::ptx::{ResolvedParamTarget, parse_ptx, resolve_entry_params};
 use verikernel::spec::{
-    LaunchBinding, OpSpec, ParamSpec, SpecDType, TensorMapInterleave, TensorMapOobFill,
-    TensorMapSwizzle,
+    LaunchBinding, OpSpec, ParamSpec, ShapeDimExpr, SpecDType, TensorMapInterleave,
+    TensorMapOobFill, TensorMapSwizzle,
 };
 
 /// Verified inputs needed to emit a content-addressed `makos_opt::OpCandidate`.
@@ -178,26 +178,93 @@ fn resolve_grid_dim_expr(
     dim_to_param: &BTreeMap<&str, ParamIdx>,
 ) -> Result<DimExpr, String> {
     let trimmed = tok.trim();
-    if let Ok(v) = trimmed.parse::<u64>() {
-        if v == 0 {
-            return Err("grid dimension constant must be >= 1, got 0".into());
+    let parsed = ShapeDimExpr::parse(trimmed)
+        .map_err(|e| format!("invalid grid dimension `{trimmed}`: {e}"))?;
+    let expr = translate_shape_dim_expr(&parsed, spec, dim_to_param)?;
+    if matches!(expr, DimExpr::Const(0)) {
+        return Err(format!(
+            "grid dimension `{trimmed}` resolved to 0 (must be >= 1)"
+        ));
+    }
+    Ok(expr)
+}
+
+fn translate_shape_dim_expr(
+    expr: &ShapeDimExpr,
+    spec: &OpSpec,
+    dim_to_param: &BTreeMap<&str, ParamIdx>,
+) -> Result<DimExpr, String> {
+    match expr {
+        ShapeDimExpr::Const(v) => Ok(DimExpr::Const(*v)),
+        ShapeDimExpr::Sym(name) => {
+            if let Some(&param_idx) = dim_to_param.get(name.as_str()) {
+                return Ok(DimExpr::Param(param_idx));
+            }
+            if let Some(eq) = spec.dims.get(name.as_str()).and_then(|b| b.eq) {
+                return Ok(DimExpr::Const(eq));
+            }
+            Err(format!(
+                "grid dimension `{name}` is neither a bound scalar parameter nor a constant spec dim"
+            ))
         }
-        return Ok(DimExpr::Const(v));
-    }
-    if let Some(&param_idx) = dim_to_param.get(trimmed) {
-        return Ok(DimExpr::Param(param_idx));
-    }
-    if let Some(bound) = spec.dims.get(trimmed)
-        && let Some(eq) = bound.eq
-    {
-        if eq == 0 {
-            return Err(format!("grid dimension `{trimmed}` has eq=0"));
+        ShapeDimExpr::DivConst { sym, divisor } => {
+            if *divisor == 0 {
+                return Err(format!("grid dimension `{sym} / 0` has zero divisor"));
+            }
+            if let Some(eq) = spec.dims.get(sym.as_str()).and_then(|b| b.eq) {
+                if eq % *divisor != 0 {
+                    return Err(format!(
+                        "grid dimension `{sym} / {divisor}`: eq={eq} is not divisible by {divisor}"
+                    ));
+                }
+                return Ok(DimExpr::Const(eq / *divisor));
+            }
+            if let Some(&param_idx) = dim_to_param.get(sym.as_str())
+                && spec
+                    .dims
+                    .get(sym.as_str())
+                    .and_then(|b| b.multiple_of)
+                    .is_some_and(|m| m > 0 && m % *divisor == 0)
+            {
+                return Ok(DimExpr::CeilDiv(
+                    Box::new(DimExpr::Param(param_idx)),
+                    *divisor,
+                ));
+            }
+            Err(format!(
+                "grid dimension exact division `{sym} / {divisor}` requires a constant `eq` spec dim or a `multiple_of` bound scalar parameter"
+            ))
         }
-        return Ok(DimExpr::Const(eq));
+        ShapeDimExpr::CeilDiv(inner, divisor) => {
+            if *divisor == 0 {
+                return Err(format!(
+                    "grid dimension `cdiv({inner}, 0)` has zero divisor"
+                ));
+            }
+            let inner_expr = translate_shape_dim_expr(inner, spec, dim_to_param)?;
+            match inner_expr {
+                DimExpr::Const(v) => Ok(DimExpr::Const(v.div_ceil(*divisor))),
+                other => Ok(DimExpr::CeilDiv(Box::new(other), *divisor)),
+            }
+        }
+        ShapeDimExpr::Mul(lhs, rhs) => {
+            let l = translate_shape_dim_expr(lhs, spec, dim_to_param)?;
+            let r = translate_shape_dim_expr(rhs, spec, dim_to_param)?;
+            Ok(l.mul_expr(r))
+        }
+        ShapeDimExpr::Add(terms) => {
+            let mut iter = terms.iter();
+            let first = iter
+                .next()
+                .ok_or_else(|| "empty addition in grid dimension expression".to_string())?;
+            let mut acc = translate_shape_dim_expr(first, spec, dim_to_param)?;
+            for t in iter {
+                let next = translate_shape_dim_expr(t, spec, dim_to_param)?;
+                acc = acc.add_expr(next);
+            }
+            Ok(acc)
+        }
     }
-    Err(format!(
-        "grid dimension `{trimmed}` is neither a positive integer, a bound scalar parameter, nor a constant spec dim"
-    ))
 }
 
 fn map_spec_dtype_to_makos(dtype: SpecDType) -> DType {
@@ -238,15 +305,29 @@ fn map_swizzle_to_makos(swizzle: TensorMapSwizzle) -> SwizzleMode {
 
 fn resolve_static_tmap_dim(tok: &str, spec: &OpSpec, map_name: &str) -> Result<u64, String> {
     let trimmed = tok.trim();
-    let val = if let Ok(v) = trimmed.parse::<u64>() {
-        v
-    } else if let Some(eq) = spec.dims.get(trimmed).and_then(|b| b.eq) {
-        eq
-    } else {
-        return Err(format!(
-            "tensor map `{map_name}` requires static dimension `{trimmed}` (set `dims.{trimmed}.eq` for load-time TensorMapDecl)"
-        ));
-    };
+    let parsed = ShapeDimExpr::parse(trimmed).map_err(|e| {
+        format!("tensor map `{map_name}` failed to parse dimension `{trimmed}`: {e}")
+    })?;
+    let mut syms = std::collections::BTreeSet::new();
+    parsed.referenced_syms(&mut syms);
+    let mut concrete = BTreeMap::new();
+    for sym in syms {
+        if let Some(eq) = spec.dims.get(&sym).and_then(|b| b.eq) {
+            let val = usize::try_from(eq).map_err(|_| {
+                format!("tensor map `{map_name}` dimension `{sym}`={eq} overflows usize")
+            })?;
+            concrete.insert(sym, val);
+        } else {
+            return Err(format!(
+                "tensor map `{map_name}` requires static dimension `{sym}` (set `dims.{sym}.eq` for load-time TensorMapDecl)"
+            ));
+        }
+    }
+    let val_usize = parsed.eval(&concrete).map_err(|e| {
+        format!("tensor map `{map_name}` dimension `{trimmed}` evaluation failed: {e}")
+    })?;
+    let val = u64::try_from(val_usize)
+        .map_err(|_| format!("tensor map `{map_name}` dimension `{trimmed}` overflows u64"))?;
     if val == 0 {
         return Err(format!(
             "tensor map `{map_name}` dimension `{trimmed}` resolved to 0"
@@ -506,5 +587,119 @@ mod tests {
             })
         );
         assert_eq!(args[2], KernelArg::param(ParamIdx(2)));
+    }
+
+    #[test]
+    fn resolve_grid_dim_expr_translates_cdiv_mul_add_and_const_div() {
+        let mut dims = BTreeMap::new();
+        dims.insert(
+            "m".to_string(),
+            DimBound {
+                min: Some(1),
+                max: None,
+                eq: None,
+                multiple_of: None,
+            },
+        );
+        dims.insert(
+            "h".to_string(),
+            DimBound {
+                min: Some(1),
+                max: None,
+                eq: None,
+                multiple_of: None,
+            },
+        );
+        dims.insert(
+            "k".to_string(),
+            DimBound {
+                eq: Some(128),
+                ..Default::default()
+            },
+        );
+        let spec = OpSpec {
+            op_name: "grid_expr_demo".to_string(),
+            dims,
+            params: vec![
+                ParamSpec::Buffer {
+                    name: "x".to_string(),
+                    dtype: SpecDType::F32,
+                    shape: vec!["m".to_string(), "h".to_string()],
+                    access: BufferAccess::In,
+                    null_slot_protected: false,
+                    elem_invariant: None,
+                },
+                ParamSpec::Buffer {
+                    name: "y".to_string(),
+                    dtype: SpecDType::F32,
+                    shape: vec!["m".to_string(), "h".to_string()],
+                    access: BufferAccess::Out,
+                    null_slot_protected: false,
+                    elem_invariant: None,
+                },
+                ParamSpec::Scalar {
+                    name: "n_m".to_string(),
+                    dtype: SpecDType::U32,
+                    binds_dim: Some("m".to_string()),
+                    positive: true,
+                },
+                ParamSpec::Scalar {
+                    name: "n_h".to_string(),
+                    dtype: SpecDType::U32,
+                    binds_dim: Some("h".to_string()),
+                    positive: true,
+                },
+            ],
+            numerics: NumericsPolicy {
+                mode: NumericsMode::ExactAlgebraic,
+                min_acc_dtype: SpecDType::F32,
+                require_finite: true,
+            },
+            math: vec![TensorNode::Pointwise {
+                out: "y".to_string(),
+                func: PointwiseOp::Scale,
+                inputs: vec!["x".to_string()],
+                const_f64: Some(1.0),
+            }],
+        };
+
+        let mut dim_to_param = BTreeMap::new();
+        dim_to_param.insert("m", ParamIdx(2));
+        dim_to_param.insert("h", ParamIdx(3));
+
+        let grid = [
+            resolve_grid_dim_expr("cdiv(m, 64)", &spec, &dim_to_param)
+                .expect("cdiv(m, 64) must translate"),
+            resolve_grid_dim_expr("2 * h", &spec, &dim_to_param).expect("2 * h must translate"),
+            resolve_grid_dim_expr("1", &spec, &dim_to_param).expect("1 must translate"),
+        ];
+        assert_eq!(
+            grid,
+            [
+                DimExpr::CeilDiv(Box::new(DimExpr::Param(ParamIdx(2))), 64),
+                DimExpr::Mul(
+                    Box::new(DimExpr::Const(2)),
+                    Box::new(DimExpr::Param(ParamIdx(3))),
+                ),
+                DimExpr::Const(1),
+            ]
+        );
+        assert_eq!(
+            resolve_grid_dim_expr("k / 32", &spec, &dim_to_param)
+                .expect("constant DivConst must fold"),
+            DimExpr::Const(4)
+        );
+        assert_eq!(
+            resolve_grid_dim_expr("m + 2 * h", &spec, &dim_to_param)
+                .expect("Add + Mul must translate"),
+            DimExpr::Add(
+                Box::new(DimExpr::Param(ParamIdx(2))),
+                Box::new(DimExpr::Mul(
+                    Box::new(DimExpr::Const(2)),
+                    Box::new(DimExpr::Param(ParamIdx(3))),
+                )),
+            )
+        );
+        assert!(resolve_grid_dim_expr("0", &spec, &dim_to_param).is_err());
     }
 }

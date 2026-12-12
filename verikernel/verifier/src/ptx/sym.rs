@@ -162,6 +162,10 @@ impl VarTable {
         &self.extra_cmps
     }
 
+    pub fn div_mod_entries(&self) -> &[(LinearExpr, i64, u32, u32)] {
+        &self.div_mod_cache
+    }
+
     pub fn intern(
         &mut self,
         name: impl Into<String>,
@@ -298,6 +302,24 @@ impl VarTable {
     pub fn set_linear_def(&mut self, id: u32, def: LinearExpr) {
         if let Some(v) = self.vars.get_mut(id as usize) {
             v.linear_def = Some(def);
+        }
+    }
+
+    pub fn tighten_min(&mut self, id: u32, lo: i64) {
+        if let Some(v) = self.vars.get_mut(id as usize) {
+            v.min_val = Some(match v.min_val {
+                Some(cur) => cur.max(lo),
+                None => lo,
+            });
+        }
+    }
+
+    pub fn tighten_max(&mut self, id: u32, hi: i64) {
+        if let Some(v) = self.vars.get_mut(id as usize) {
+            v.max_val = Some(match v.max_val {
+                Some(cur) => cur.min(hi),
+                None => hi,
+            });
         }
     }
 
@@ -442,6 +464,26 @@ impl VarTable {
             .push((dividend.duplicate(), divisor, q_id, r_id));
         Some((q_expr, r_expr))
     }
+
+    /// Constructs exact ceiling division `ceil(dividend / divisor)` in pure `QF_LIA`
+    /// (`divisor * (q - 1) < dividend <= divisor * q`) by reusing `div_mod_const(dividend + divisor - 1, divisor)`.
+    pub fn ceil_div_const(&mut self, dividend: &LinearExpr, divisor: i64) -> Option<LinearExpr> {
+        if divisor <= 0 || !self.expr_is_provably_nonneg(dividend) {
+            return None;
+        }
+        if divisor == 1 {
+            return Some(dividend.duplicate());
+        }
+        if let Some(c) = expr_as_const(dividend) {
+            return Some(expr_const((c + divisor - 1).div_euclid(divisor)));
+        }
+        if let Some(q) = expr_div_exact(dividend, divisor) {
+            return Some(q);
+        }
+        let shifted = expr_add(dividend, &expr_const(divisor - 1));
+        let (q, _) = self.div_mod_const(&shifted, divisor)?;
+        Some(q)
+    }
 }
 
 /// Verified shared-memory swizzle layout inferred directly from PTX address arithmetic.
@@ -462,11 +504,22 @@ impl Clone for InferredSwizzle {
     }
 }
 
+/// Stride factor between consecutive coordinates in a Horner N-D index chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NdStride {
+    Const(i64),
+    Var(u32),
+}
+
 /// Symbolic value tracked for a PTX register during lowering.
 #[derive(Debug)]
 pub enum SymVal {
     /// Affine integer expression carrying address-width taint (`U32Offset` vs `U64Offset`).
     Linear { expr: LinearExpr, width: AddrWidth },
+    /// 32->64-bit widened affine expression whose 32-bit input already passed `CoreInst::Int32Check`:
+    /// promotes to `U64Offset` inside 64-bit stride/shift arithmetic while retaining `width` on direct
+    /// pointer addition.
+    WidenedLinear { expr: LinearExpr, width: AddrWidth },
     /// Bilinear index `row * stride_var + col` preserved in split-domain form for 2D bounds.
     RowCol {
         row: LinearExpr,
@@ -475,11 +528,19 @@ pub enum SymVal {
         scale_bytes: i64,
         addr_width: AddrWidth,
     },
-    /// Global buffer pointer with offset expression and optional 2D `(row, col)` coordinates.
+    /// Horner N-D index chain `(((c_0 * S_0 + c_1) * S_1 + ...) * scale_bytes)` (`rank >= 3`).
+    NdIndex {
+        coords: Vec<LinearExpr>,
+        strides: Vec<NdStride>,
+        scale_bytes: i64,
+        addr_width: AddrWidth,
+    },
+    /// Global buffer pointer with offset expression, optional 2D `(row, col)` and N-D coordinates.
     GlobalPtr {
         buf_id: u32,
         byte_offset: Option<LinearExpr>,
         row_col: Option<(LinearExpr, LinearExpr)>,
+        nd_coords: Option<Vec<LinearExpr>>,
         addr_width: AddrWidth,
         slot_expr: Option<LinearExpr>,
     },
@@ -528,6 +589,10 @@ impl Clone for SymVal {
                 expr: expr.duplicate(),
                 width: *width,
             },
+            Self::WidenedLinear { expr, width } => Self::WidenedLinear {
+                expr: expr.duplicate(),
+                width: *width,
+            },
             Self::RowCol {
                 row,
                 stride_var,
@@ -541,10 +606,22 @@ impl Clone for SymVal {
                 scale_bytes: *scale_bytes,
                 addr_width: *addr_width,
             },
+            Self::NdIndex {
+                coords,
+                strides,
+                scale_bytes,
+                addr_width,
+            } => Self::NdIndex {
+                coords: coords.iter().map(LinearExpr::duplicate).collect(),
+                strides: strides.clone(),
+                scale_bytes: *scale_bytes,
+                addr_width: *addr_width,
+            },
             Self::GlobalPtr {
                 buf_id,
                 byte_offset,
                 row_col,
+                nd_coords,
                 addr_width,
                 slot_expr,
             } => Self::GlobalPtr {
@@ -553,6 +630,9 @@ impl Clone for SymVal {
                 row_col: row_col
                     .as_ref()
                     .map(|(r, c)| (r.duplicate(), c.duplicate())),
+                nd_coords: nd_coords
+                    .as_ref()
+                    .map(|cs| cs.iter().map(LinearExpr::duplicate).collect()),
                 addr_width: *addr_width,
                 slot_expr: slot_expr.as_ref().map(LinearExpr::duplicate),
             },
@@ -842,20 +922,32 @@ pub fn combine_width(a: AddrWidth, b: AddrWidth) -> AddrWidth {
 
 pub fn sym_scope(v: &SymVal) -> VarScope {
     match v {
-        SymVal::Linear { expr, .. } => expr_scope(expr),
+        SymVal::Linear { expr, .. } | SymVal::WidenedLinear { expr, .. } => expr_scope(expr),
         SymVal::RowCol { row, col, .. } => combine_scopes(expr_scope(row), expr_scope(col)),
+        SymVal::NdIndex { coords, .. } => coords.iter().fold(VarScope::CtaUniform, |acc, c| {
+            combine_scopes(acc, expr_scope(c))
+        }),
         SymVal::GlobalPtr {
             byte_offset,
             row_col,
+            nd_coords,
             slot_expr,
             ..
         } => {
             let mut s = byte_offset
                 .as_ref()
                 .map(expr_scope)
-                .unwrap_or(VarScope::ThreadLocal);
+                .unwrap_or(VarScope::CtaUniform);
             if let Some((r, c)) = row_col {
                 s = combine_scopes(s, combine_scopes(expr_scope(r), expr_scope(c)));
+            }
+            if let Some(cs) = nd_coords {
+                for c in cs {
+                    s = combine_scopes(s, expr_scope(c));
+                }
+            }
+            if byte_offset.is_none() && row_col.is_none() && nd_coords.is_none() {
+                s = VarScope::ThreadLocal;
             }
             if let Some(se) = slot_expr {
                 s = combine_scopes(s, expr_scope(se));
@@ -897,6 +989,16 @@ pub fn same_sym_val(a: &SymVal, b: &SymVal) -> bool {
                 expr: eb,
                 width: wb,
             },
+        )
+        | (
+            SymVal::WidenedLinear {
+                expr: ea,
+                width: wa,
+            },
+            SymVal::WidenedLinear {
+                expr: eb,
+                width: wb,
+            },
         ) => ea == eb && wa == wb,
         (
             SymVal::RowCol {
@@ -914,6 +1016,20 @@ pub fn same_sym_val(a: &SymVal, b: &SymVal) -> bool {
                 addr_width: w2,
             },
         ) => r1 == r2 && s1 == s2 && c1 == c2 && sc1 == sc2 && w1 == w2,
+        (
+            SymVal::NdIndex {
+                coords: c1,
+                strides: s1,
+                scale_bytes: sc1,
+                addr_width: w1,
+            },
+            SymVal::NdIndex {
+                coords: c2,
+                strides: s2,
+                scale_bytes: sc2,
+                addr_width: w2,
+            },
+        ) => c1 == c2 && s1 == s2 && sc1 == sc2 && w1 == w2,
         (
             SymVal::SharedPtr {
                 region_id: r1,
@@ -933,6 +1049,7 @@ pub fn same_sym_val(a: &SymVal, b: &SymVal) -> bool {
                 buf_id: b1,
                 byte_offset: o1,
                 row_col: rc1,
+                nd_coords: nc1,
                 addr_width: w1,
                 slot_expr: sl1,
             },
@@ -940,10 +1057,11 @@ pub fn same_sym_val(a: &SymVal, b: &SymVal) -> bool {
                 buf_id: b2,
                 byte_offset: o2,
                 row_col: rc2,
+                nd_coords: nc2,
                 addr_width: w2,
                 slot_expr: sl2,
             },
-        ) => b1 == b2 && o1 == o2 && rc1 == rc2 && w1 == w2 && sl1 == sl2,
+        ) => b1 == b2 && o1 == o2 && rc1 == rc2 && nc1 == nc2 && w1 == w2 && sl1 == sl2,
         (
             SymVal::XorSwizzleTerm {
                 row: r1,
@@ -1064,10 +1182,41 @@ pub fn join_sym_envs(base: &SymEnv, a: &SymEnv, b: &SymEnv) -> SymEnv {
     }
 }
 
-/// Attempts to infer a verified linear row stride `row_bytes` from an affine shared-memory
-/// offset `base + row * row_bytes + col` where the largest thread-local stride coefficient
-/// is a multiple of 16 bytes.
-pub fn infer_linear_smem_row_bytes(byte_offset: &LinearExpr) -> Option<u32> {
+/// Attempts to infer a verified linear intra-warp row stride `row_bytes` from an affine
+/// shared-memory offset `stage_off + warp_off + row * row_bytes + col`.
+///
+/// Prefers the coefficient of `lane_bit0` / `laneid` (exact intra-warp row increment for
+/// `ldmatrix`), then the largest intra-warp thread-local stride excluding `warpid` (so
+/// CTA-uniform ring-stage strides and warp strides do not shadow the row stride), and
+/// falls back to the largest multiple-of-16 coefficient across all terms.
+pub fn infer_linear_smem_row_bytes(byte_offset: &LinearExpr, var_table: &VarTable) -> Option<u32> {
+    let lane_bit0 = var_table.id_of("lane_bit0");
+    let laneid = var_table.id_of("laneid");
+    for t in &byte_offset.terms {
+        if (lane_bit0 == Some(t.var_id) || laneid == Some(t.var_id))
+            && t.coeff.abs() >= 16
+            && t.coeff.abs() % 16 == 0
+        {
+            return u32::try_from(t.coeff.abs()).ok();
+        }
+    }
+    let warpid = var_table.id_of("warpid");
+    let mut lane_best: Option<i64> = None;
+    for t in &byte_offset.terms {
+        let abs_c = t.coeff.abs();
+        if abs_c >= 16
+            && abs_c % 16 == 0
+            && warpid != Some(t.var_id)
+            && var_table
+                .get(t.var_id)
+                .is_some_and(|v| v.uniformity == VarUniformity::Thread)
+        {
+            lane_best = Some(lane_best.map_or(abs_c, |b| b.max(abs_c)));
+        }
+    }
+    if let Some(v) = lane_best {
+        return u32::try_from(v).ok();
+    }
     let mut best: Option<i64> = None;
     for t in &byte_offset.terms {
         let abs_c = t.coeff.abs();
@@ -1086,6 +1235,7 @@ pub fn verify_xor_swizzle(
     byte_offset: &LinearExpr,
     row: &LinearExpr,
     mask: i64,
+    var_table: &VarTable,
 ) -> Option<InferredSwizzle> {
     let (kind, period) = match mask {
         1 => (SwizzleKind::Xor32B, 32i64),
@@ -1096,7 +1246,7 @@ pub fn verify_xor_swizzle(
     if byte_offset.constant.rem_euclid(period) != 0 {
         return None;
     }
-    let row_bytes = infer_linear_smem_row_bytes(byte_offset)?;
+    let row_bytes = infer_linear_smem_row_bytes(byte_offset, var_table)?;
     if i64::from(row_bytes) % period != 0 {
         return None;
     }

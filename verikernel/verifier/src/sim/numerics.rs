@@ -301,6 +301,45 @@ pub fn f16x2_fma(a: u32, b: u32, c: u32) -> u32 {
     u32::from(lo) | (u32::from(hi) << 16)
 }
 
+/// Encodes `f32` to unsigned `ue8m0` scale byte using exact IEEE-754 round-towards-+Inf (`rp`)
+/// with `.satfinite` clamping (`NaN -> 0xff`, `v <= 0.0 -> 0x00`, `+Inf -> 254`, finite
+/// `v > 0.0 -> ceil(log2(v)) + 127` clamped to `0..=254`).
+pub fn f32_to_ue8m0_rp_satfinite(v: f32) -> u8 {
+    if v.is_nan() {
+        return 0xff;
+    }
+    if v <= 0.0 {
+        return 0x00;
+    }
+    if !v.is_finite() {
+        return 254;
+    }
+    let bits = v.to_bits();
+    let raw_exp = (bits >> 23) & 0xff;
+    let mant = bits & 0x7f_ffff;
+    if raw_exp == 0 {
+        // Subnormal: `0x0040_0000` is exact `2^-127` (`ue8m0 = 0`); strictly larger subnormals
+        // lie in `(2^-127, 2^-126)` and round up to `2^-126` (`ue8m0 = 1`).
+        u8::from(mant > 0x40_0000)
+    } else {
+        raw_exp.saturating_add(u32::from(mant != 0)).min(254) as u8
+    }
+}
+
+/// Encodes `(hi, lo)` `f32` inputs into packed `ue8m0x2` halfword (`lo` in bits `0..8`, `hi` in
+/// bits `8..16`), matching PTX `cvt.rp.satfinite.ue8m0x2.f32 d, a, b` (`op[1]` high, `op[2]` low).
+pub fn cvt_f32x2_to_ue8m0x2_rp_satfinite(hi: f32, lo: f32) -> u16 {
+    u16::from(f32_to_ue8m0_rp_satfinite(lo)) | (u16::from(f32_to_ue8m0_rp_satfinite(hi)) << 8)
+}
+
+/// Decodes packed `ue8m0x2` halfword (`lo` in bits `0..8`, `hi` in bits `8..16`) into packed `bf16x2`
+/// (`cvt.rn.bf16x2.ue8m0x2`).
+pub fn cvt_ue8m0x2_to_bf16x2_rn(packed: u16) -> u32 {
+    let lo = f32_to_bf16_rn(ue8m0_to_f32((packed & 0xff) as u8));
+    let hi = f32_to_bf16_rn(ue8m0_to_f32(((packed >> 8) & 0xff) as u8));
+    u32::from(lo) | (u32::from(hi) << 16)
+}
+
 /// Evaluates lane-wise `fma.rn.bf16x2` (`a * b + c`).
 pub fn bf16x2_fma(a: u32, b: u32, c: u32) -> u32 {
     let lo = f32_to_bf16_rn(bf16_to_f32((a & 0xffff) as u16).mul_add(

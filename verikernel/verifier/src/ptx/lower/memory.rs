@@ -16,8 +16,8 @@ use crate::ptx::sym::{
 };
 use crate::spec::{BufferAccess, BufferElemInvariant, SpecDType};
 use verikernel_core::ir::{
-    AddrWidth, AtomicScope, CacheHint, CoreInst, CoreStmt, DType, LinearCmp, LinearExpr, MmaKind,
-    SwizzleKind, TmaGlobalSpan, VarScope,
+    AddrWidth, AtomicScope, CacheHint, CmpOp, CoreInst, CoreStmt, DType, LinearCmp, LinearExpr,
+    MmaKind, SwizzleKind, TmaGlobalSpan, VarScope,
 };
 
 impl<'a> LowerCtx<'a> {
@@ -95,17 +95,44 @@ impl<'a> LowerCtx<'a> {
                 ));
             }
         };
+        let mut src_guard: Option<LinearCmp> = None;
         if let Some(src_size_op) = inst.operands.get(3) {
             match src_size_op {
                 Operand::Reg(_) | Operand::ImmInt(_) => {
-                    if let Some((e, _)) = self.sym_as_linear(&self.eval_operand(src_size_op, env))
-                        && let Some(c) = expr_as_const(&e)
-                        && (c < 0 || c > i64::from(dst_width_bytes))
-                    {
-                        return Err(LowerError::contract(
-                            line,
-                            format!("cp.async src_size ({c}) must be within 0..={dst_width_bytes}"),
-                        ));
+                    if let Some((e, _)) = self.sym_as_linear(&self.eval_operand(src_size_op, env)) {
+                        if let Some(c) = expr_as_const(&e) {
+                            if c < 0 || c > i64::from(dst_width_bytes) {
+                                return Err(LowerError::contract(
+                                    line,
+                                    format!(
+                                        "cp.async src_size ({c}) must be within 0..={dst_width_bytes}"
+                                    ),
+                                ));
+                            }
+                            if c == 0 {
+                                src_guard = Some(LinearCmp {
+                                    lhs: expr_const(0),
+                                    op: CmpOp::Eq,
+                                    rhs: expr_const(1),
+                                });
+                            }
+                        } else if e.constant == 0
+                            && e.terms.len() == 1
+                            && e.terms[0].coeff == 1
+                            && let Some(info) = self.var_table.get(e.terms[0].var_id)
+                            && let Some((cmp, then_e, else_e)) = &info.ite_def
+                        {
+                            let w_i64 = i64::from(dst_width_bytes);
+                            if expr_as_const(then_e) == Some(w_i64)
+                                && expr_as_const(else_e) == Some(0)
+                            {
+                                src_guard = Some(cmp.duplicate());
+                            } else if expr_as_const(then_e) == Some(0)
+                                && expr_as_const(else_e) == Some(w_i64)
+                            {
+                                src_guard = Some(cmp.negated());
+                            }
+                        }
                     }
                 }
                 _ => {
@@ -117,7 +144,7 @@ impl<'a> LowerCtx<'a> {
             }
         }
         let src_sym = inst.operands.get(1).map(|o| self.eval_operand(o, env));
-        let (buf_id, src_row, src_col, width_elems, addr_width, _) =
+        let (buf_id, src_row, src_col, _coords, _nd_box, width_elems, addr_width, _) =
             self.decompose_global_ptr(src_sym, dst_width_bytes);
         let src_buf_name = self
             .buffers_by_id
@@ -140,6 +167,7 @@ impl<'a> LowerCtx<'a> {
                 dst_byte_offset: dst_byte_offset.duplicate(),
                 dst_width_bytes,
                 dst_swizzle: dst_sw.as_ref().map(|s| (s.kind, s.row_bytes)),
+                src_guard: src_guard.as_ref().map(LinearCmp::duplicate),
                 guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
             },
         );
@@ -151,6 +179,7 @@ impl<'a> LowerCtx<'a> {
                 src_col,
                 width_elems,
                 addr_width,
+                src_guard,
                 dst_region_id,
                 dst_byte_offset,
                 dst_width_bytes,
@@ -494,7 +523,7 @@ impl<'a> LowerCtx<'a> {
             let (dst_region_id, dst_byte_offset, _, dest_rank) =
                 self.resolve_shared_addr_op(inst.operands.first(), env, line)?;
             let src_sym = inst.operands.get(1).map(|o| self.eval_operand(o, env));
-            let (buf_id, row, col, width_elems, addr_width, _) =
+            let (buf_id, row, col, _coords, _nd_box, width_elems, addr_width, _) =
                 self.decompose_global_ptr(src_sym, transfer_bytes);
             let (mb_region, mb_off, _, mbar_dest_rank) =
                 self.resolve_shared_addr_op(inst.operands.get(3), env, line)?;
@@ -552,7 +581,7 @@ impl<'a> LowerCtx<'a> {
             Ok(())
         } else {
             let dst_sym = inst.operands.first().map(|o| self.eval_operand(o, env));
-            let (buf_id, row, col, width_elems, addr_width, _) =
+            let (buf_id, row, col, _coords, _nd_box, width_elems, addr_width, _) =
                 self.decompose_global_ptr(dst_sym, transfer_bytes);
             let (src_region_id, src_byte_offset, _, _) =
                 self.resolve_shared_addr_op(inst.operands.get(1), env, line)?;
@@ -620,6 +649,7 @@ impl<'a> LowerCtx<'a> {
                     buf_id: b.buf_id,
                     byte_offset: Some(expr_const(*offset)),
                     row_col: Some((expr_const(0), expr_const(0))),
+                    nd_coords: None,
                     addr_width: AddrWidth::U64Offset,
                     slot_expr: None,
                 }
@@ -725,10 +755,11 @@ impl<'a> LowerCtx<'a> {
                 Some(SymVal::GlobalPtr {
                     byte_offset,
                     row_col,
+                    nd_coords,
                     ..
-                }) if byte_offset.is_some() || row_col.is_some()
+                }) if byte_offset.is_some() || row_col.is_some() || nd_coords.is_some()
             );
-            let (buf_id, row, col, width_elems, addr_width, _) =
+            let (buf_id, row, col, coords, nd_box, width_elems, addr_width, _) =
                 self.decompose_global_ptr(addr_sym, width_bytes);
             let (buf_name, buf_is_in, buf_elem_bytes) = self
                 .buffers_by_id
@@ -742,6 +773,7 @@ impl<'a> LowerCtx<'a> {
                     buf_name,
                     row: row.duplicate(),
                     col: col.duplicate(),
+                    coords,
                     width_elems,
                     width_bytes,
                     guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
@@ -751,17 +783,31 @@ impl<'a> LowerCtx<'a> {
             let load_coord = row.duplicate();
             let origin_row = row.duplicate();
             let origin_col = col.duplicate();
-            out.push(CoreStmt::Inst {
-                site_id,
-                inst: CoreInst::GlobalLoad {
-                    buf_id,
-                    row,
-                    col,
-                    width_elems,
-                    addr_width,
-                    cache_hint,
-                },
-            });
+            if let Some((nd_dims_rev, nd_coords_rev)) = nd_box {
+                out.push(CoreStmt::Inst {
+                    site_id,
+                    inst: CoreInst::GlobalLoadNd {
+                        buf_id,
+                        dims: nd_dims_rev,
+                        coords: nd_coords_rev,
+                        width_elems,
+                        addr_width,
+                        cache_hint,
+                    },
+                });
+            } else {
+                out.push(CoreStmt::Inst {
+                    site_id,
+                    inst: CoreInst::GlobalLoad {
+                        buf_id,
+                        row,
+                        col,
+                        width_elems,
+                        addr_width,
+                        cache_hint,
+                    },
+                });
+            }
             let scope = if addr_uniform {
                 VarScope::CtaUniform
             } else {
@@ -983,7 +1029,7 @@ impl<'a> LowerCtx<'a> {
                 ));
             }
             let addr_sym = inst.operands.first().map(|o| self.eval_operand(o, env));
-            let (buf_id, row, col, width_elems, addr_width, slot_expr) =
+            let (buf_id, row, col, coords, nd_box, width_elems, addr_width, slot_expr) =
                 self.decompose_global_ptr(addr_sym, width_bytes);
             let buf_name = self
                 .buffers_by_id
@@ -997,23 +1043,39 @@ impl<'a> LowerCtx<'a> {
                     buf_name,
                     row: row.duplicate(),
                     col: col.duplicate(),
+                    coords,
                     width_elems,
                     width_bytes,
                     guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
                     is_store: true,
                 },
             );
-            out.push(CoreStmt::Inst {
-                site_id,
-                inst: CoreInst::GlobalStore {
-                    buf_id,
-                    row,
-                    col,
-                    width_elems,
-                    addr_width,
-                    slot_expr,
-                },
-            });
+            if let Some((nd_dims_rev, nd_coords_rev)) = nd_box {
+                out.push(CoreStmt::Inst {
+                    site_id,
+                    inst: CoreInst::GlobalStoreNd {
+                        buf_id,
+                        dims: nd_dims_rev,
+                        coords: nd_coords_rev,
+                        width_elems,
+                        addr_width,
+                        nd_atomic: None,
+                        slot_expr,
+                    },
+                });
+            } else {
+                out.push(CoreStmt::Inst {
+                    site_id,
+                    inst: CoreInst::GlobalStore {
+                        buf_id,
+                        row,
+                        col,
+                        width_elems,
+                        addr_width,
+                        slot_expr,
+                    },
+                });
+            }
             return Ok(());
         }
 
@@ -1167,7 +1229,7 @@ impl<'a> LowerCtx<'a> {
 
         if is_global {
             let addr_sym = Some(self.eval_operand(mem_op, env));
-            let (buf_id, row, col, width_elems, addr_width, slot_expr) =
+            let (buf_id, row, col, _coords, nd_box, width_elems, addr_width, slot_expr) =
                 self.decompose_global_ptr(addr_sym, width_bytes);
             let buf_name = self
                 .buffers_by_id
@@ -1192,19 +1254,34 @@ impl<'a> LowerCtx<'a> {
                     guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
                 },
             );
-            out.push(CoreStmt::Inst {
-                site_id,
-                inst: CoreInst::GlobalAtomic {
-                    buf_id,
-                    op: atomic_op,
-                    scope,
-                    row,
-                    col,
-                    width_elems,
-                    addr_width,
-                    slot_expr,
-                },
-            });
+            if let Some((nd_dims_rev, nd_coords_rev)) = nd_box {
+                out.push(CoreStmt::Inst {
+                    site_id,
+                    inst: CoreInst::GlobalStoreNd {
+                        buf_id,
+                        dims: nd_dims_rev,
+                        coords: nd_coords_rev,
+                        width_elems,
+                        addr_width,
+                        nd_atomic: Some((atomic_op, scope)),
+                        slot_expr,
+                    },
+                });
+            } else {
+                out.push(CoreStmt::Inst {
+                    site_id,
+                    inst: CoreInst::GlobalAtomic {
+                        buf_id,
+                        op: atomic_op,
+                        scope,
+                        row,
+                        col,
+                        width_elems,
+                        addr_width,
+                        slot_expr,
+                    },
+                });
+            }
         } else {
             let (region_id, byte_offset, _, target_rank) =
                 self.resolve_shared_addr_op(Some(mem_op), env, line)?;
@@ -1269,7 +1346,7 @@ impl<'a> LowerCtx<'a> {
         // Derive swizzle strictly from PTX address arithmetic (NEVER default to Xor128B or trust hints).
         let (swizzle, row_bytes, swizzle_row) = if let Some(sw) = inferred_swizzle {
             (sw.kind, sw.row_bytes, sw.row_expr)
-        } else if let Some(rb) = infer_linear_smem_row_bytes(&byte_offset) {
+        } else if let Some(rb) = infer_linear_smem_row_bytes(&byte_offset, &self.var_table) {
             (SwizzleKind::Linear, rb, None)
         } else {
             return Err(LowerError::memory(
@@ -1459,6 +1536,7 @@ impl<'a> LowerCtx<'a> {
         Ok(())
     }
 
+    #[allow(clippy::type_complexity)]
     fn decompose_global_ptr(
         &mut self,
         sym: Option<SymVal>,
@@ -1467,15 +1545,25 @@ impl<'a> LowerCtx<'a> {
         u32,
         LinearExpr,
         LinearExpr,
+        Vec<LinearExpr>,
+        Option<(Vec<LinearExpr>, Vec<LinearExpr>)>,
         u32,
         AddrWidth,
         Option<LinearExpr>,
     ) {
+        let build_2d_coords = |rank: usize, r: &LinearExpr, c: &LinearExpr| -> Vec<LinearExpr> {
+            if rank == 1 {
+                vec![c.duplicate()]
+            } else {
+                vec![r.duplicate(), c.duplicate()]
+            }
+        };
         match sym {
             Some(SymVal::GlobalPtr {
                 buf_id,
                 byte_offset,
                 row_col,
+                nd_coords,
                 addr_width,
                 slot_expr,
             }) => {
@@ -1484,6 +1572,8 @@ impl<'a> LowerCtx<'a> {
                         buf_id,
                         expr_const(0),
                         expr_const(0),
+                        vec![expr_const(0)],
+                        None,
                         width_bytes.max(1),
                         addr_width,
                         slot_expr,
@@ -1495,6 +1585,44 @@ impl<'a> LowerCtx<'a> {
                 let outer_stride = meta.outer_stride_elems;
                 let is_nd_gt2 = meta.is_nd_gt2;
                 let null_prot = meta.null_slot_protected;
+                let rank = meta.nd_dims.len();
+
+                if let Some(cs) = nd_coords
+                    && cs.len() == rank
+                    && rank >= 3
+                {
+                    let r_compat = cs
+                        .first()
+                        .map(LinearExpr::duplicate)
+                        .unwrap_or_else(|| expr_const(0));
+                    let c_compat = cs
+                        .last()
+                        .map(LinearExpr::duplicate)
+                        .unwrap_or_else(|| expr_const(0));
+                    let slot = if null_prot {
+                        slot_expr.or_else(|| cs.first().map(LinearExpr::duplicate))
+                    } else {
+                        None
+                    };
+                    let nd_dims_rev: Vec<LinearExpr> = meta
+                        .nd_dims
+                        .iter()
+                        .rev()
+                        .map(LinearExpr::duplicate)
+                        .collect();
+                    let nd_coords_rev: Vec<LinearExpr> =
+                        cs.iter().rev().map(LinearExpr::duplicate).collect();
+                    return (
+                        buf_id,
+                        r_compat,
+                        c_compat,
+                        cs,
+                        Some((nd_dims_rev, nd_coords_rev)),
+                        width_elems,
+                        addr_width,
+                        slot,
+                    );
+                }
 
                 // Extract true outermost slot coordinate for 3D+ `null_slot_protected` buffers
                 // (never conflating `hist * slot + k` with `slot`!).
@@ -1520,6 +1648,27 @@ impl<'a> LowerCtx<'a> {
                         }
                     };
 
+                // Helper to split a linear element offset across constant inner dims for N-D `coords`.
+                let split_nd_from_elem = |eo: &LinearExpr| -> Option<Vec<LinearExpr>> {
+                    if rank < 3 {
+                        return None;
+                    }
+                    let mut rem = eo.duplicate();
+                    let mut rev = Vec::with_capacity(rank);
+                    for dim_e in meta.nd_dims[1..].iter().rev() {
+                        let d = expr_as_const(dim_e)?;
+                        if d <= 0 {
+                            return None;
+                        }
+                        let (q, r) = split_by_constant_stride(&rem, d);
+                        rev.push(r);
+                        rem = q;
+                    }
+                    rev.push(rem);
+                    rev.reverse();
+                    Some(rev)
+                };
+
                 let elem_off_opt = byte_offset
                     .as_ref()
                     .and_then(|bo| expr_div_exact(bo, i64::from(elem_b)));
@@ -1531,10 +1680,28 @@ impl<'a> LowerCtx<'a> {
                     {
                         let (folded_r, folded_c) = split_by_constant_stride(&c, dim_c);
                         let slot = extract_slot(elem_off_opt.as_ref().or(Some(&c)), &folded_r);
-                        return (buf_id, folded_r, folded_c, width_elems, addr_width, slot);
+                        let coords = elem_off_opt
+                            .as_ref()
+                            .or(Some(&c))
+                            .and_then(split_nd_from_elem)
+                            .unwrap_or_else(|| build_2d_coords(rank, &folded_r, &folded_c));
+                        return (
+                            buf_id,
+                            folded_r,
+                            folded_c,
+                            coords,
+                            None,
+                            width_elems,
+                            addr_width,
+                            slot,
+                        );
                     }
                     let slot = extract_slot(elem_off_opt.as_ref(), &r);
-                    return (buf_id, r, c, width_elems, addr_width, slot);
+                    let coords = elem_off_opt
+                        .as_ref()
+                        .and_then(split_nd_from_elem)
+                        .unwrap_or_else(|| build_2d_coords(rank, &r, &c));
+                    return (buf_id, r, c, coords, None, width_elems, addr_width, slot);
                 }
 
                 if let Some(elem_off) = elem_off_opt {
@@ -1543,21 +1710,37 @@ impl<'a> LowerCtx<'a> {
                     {
                         let (r, c) = split_by_constant_stride(&elem_off, dim_c);
                         let slot = extract_slot(Some(&elem_off), &r);
-                        return (buf_id, r, c, width_elems, addr_width, slot);
+                        let coords = split_nd_from_elem(&elem_off)
+                            .unwrap_or_else(|| build_2d_coords(rank, &r, &c));
+                        return (buf_id, r, c, coords, None, width_elems, addr_width, slot);
                     }
                     let r = expr_const(0);
                     let slot = extract_slot(Some(&elem_off), &r);
-                    return (buf_id, r, elem_off, width_elems, addr_width, slot);
+                    let coords = build_2d_coords(rank, &r, &elem_off);
+                    return (
+                        buf_id,
+                        r,
+                        elem_off,
+                        coords,
+                        None,
+                        width_elems,
+                        addr_width,
+                        slot,
+                    );
                 }
 
                 // Unresolved offset: fail closed via unconstrained fresh col variable (and `None` slot).
                 let unk = self
                     .var_table
                     .fresh("unk_col", VarUniformity::Thread, None, None, None);
+                let unk_e = expr_var(unk, VarScope::ThreadLocal);
+                let coords = build_2d_coords(rank, &expr_const(0), &unk_e);
                 (
                     buf_id,
                     expr_const(0),
-                    expr_var(unk, VarScope::ThreadLocal),
+                    unk_e,
+                    coords,
+                    None,
                     width_elems,
                     addr_width,
                     None,
@@ -1567,6 +1750,8 @@ impl<'a> LowerCtx<'a> {
                 u32::MAX,
                 expr_const(0),
                 expr_const(0),
+                vec![expr_const(0)],
+                None,
                 width_bytes.max(1),
                 AddrWidth::U64Offset,
                 None,

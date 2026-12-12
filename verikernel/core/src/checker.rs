@@ -105,6 +105,7 @@ struct GlobalBoxAccess {
     box_dims: Vec<u32>,
     elem_strides: Vec<u32>,
     guards: Vec<LinearCmp>,
+    atomic: Option<(AtomicOp, AtomicScope)>,
 }
 
 /// Abstract verification state separating per-thread async state (`pdl_waited`, `terminated`,
@@ -526,6 +527,113 @@ fn has_pending_region_write(st: &AbstractState, region_id: u32) -> (res: bool) {
     false
 }
 
+fn find_phase_write_exact(
+    pws: &Vec<PhaseWrite>,
+    site_id: u32,
+    region_id: u32,
+    byte_offset: &LinearExpr,
+) -> (res: Option<usize>)
+    ensures
+        match res {
+            Some(idx) => 0 <= idx < pws@.len(),
+            None => true,
+        },
+{
+    let mut i: usize = 0;
+    while i < pws.len()
+        invariant
+            0 <= i <= pws@.len(),
+        decreases pws@.len() - i,
+    {
+        if pws[i].spec.site_id == site_id && pws[i].region_id == region_id
+            && pws[i].spec.byte_offset.structural_eq(byte_offset) {
+            return Some(i);
+        }
+        i = i + 1;
+    }
+    None
+}
+
+fn push_phase_write_exact(pws: &mut Vec<PhaseWrite>, pw: PhaseWrite) {
+    match find_phase_write_exact(pws, pw.spec.site_id, pw.region_id, &pw.spec.byte_offset) {
+        Some(idx) => {
+            let merged = PhaseWrite {
+                region_id: pws[idx].region_id,
+                is_async: pws[idx].is_async || pw.is_async,
+                owner_mb: pws[idx].owner_mb,
+                atomic_op: pws[idx].atomic_op,
+                pre_bar_proxy_fenced: pws[idx].pre_bar_proxy_fenced && pw.pre_bar_proxy_fenced,
+                async_proxy_ready: pws[idx].async_proxy_ready && pw.async_proxy_ready,
+                spec: pws[idx].spec.duplicate(),
+            };
+            pws.set(idx, merged);
+        },
+        None => {
+            pws.push(pw);
+        },
+    }
+}
+
+fn merge_phase_writes_exact(dst: &mut Vec<PhaseWrite>, src: &Vec<PhaseWrite>) {
+    let mut i: usize = 0;
+    while i < src.len()
+        invariant
+            0 <= i <= src@.len(),
+        decreases src@.len() - i,
+    {
+        push_phase_write_exact(dst, dup_phase_write(&src[i]));
+        i = i + 1;
+    }
+}
+
+fn phase_writes_subset_exact(sub: &Vec<PhaseWrite>, sup: &Vec<PhaseWrite>) -> (res: bool) {
+    let mut i: usize = 0;
+    while i < sub.len()
+        invariant
+            0 <= i <= sub@.len(),
+        decreases sub@.len() - i,
+    {
+        if find_phase_write_exact(
+            sup,
+            sub[i].spec.site_id,
+            sub[i].region_id,
+            &sub[i].spec.byte_offset,
+        ).is_none() {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn must_writes_subset_exact(inv: &Vec<PhaseWrite>, after: &Vec<PhaseWrite>) -> (res: bool) {
+    let mut i: usize = 0;
+    while i < inv.len()
+        invariant
+            0 <= i <= inv@.len(),
+        decreases inv@.len() - i,
+    {
+        match find_phase_write_exact(
+            after,
+            inv[i].spec.site_id,
+            inv[i].region_id,
+            &inv[i].spec.byte_offset,
+        ) {
+            Some(ai) => {
+                if inv[i].async_proxy_ready && !after[ai].async_proxy_ready {
+                    return false;
+                }
+                if inv[i].pre_bar_proxy_fenced && !after[ai].pre_bar_proxy_fenced {
+                    return false;
+                }
+            },
+            None => return false,
+        }
+        i = i + 1;
+    }
+    true
+}
+
 fn push_phase_write_unique(pws: &mut Vec<PhaseWrite>, pw: PhaseWrite) {
     match find_phase_write(pws, pw.spec.site_id, pw.region_id) {
         Some(idx) => {
@@ -576,7 +684,12 @@ fn promote_waited_on_barrier(completed: &mut Vec<PhaseWrite>, waited: &Vec<Phase
             async_proxy_ready: w.async_proxy_ready || w.pre_bar_proxy_fenced,
             spec: w.spec.duplicate(),
         };
-        match find_phase_write(completed, promoted.spec.site_id, promoted.region_id) {
+        match find_phase_write_exact(
+            completed,
+            promoted.spec.site_id,
+            promoted.region_id,
+            &promoted.spec.byte_offset,
+        ) {
             Some(idx) => {
                 let upgraded = PhaseWrite {
                     region_id: completed[idx].region_id,
@@ -1389,6 +1502,30 @@ fn global_atomic_compat_scope(
     }
 }
 
+fn box_atomic_compat_scope(
+    a: Option<(AtomicOp, AtomicScope)>,
+    b: Option<(AtomicOp, AtomicScope)>,
+    box_dims_a: &Vec<u32>,
+    box_dims_b: &Vec<u32>,
+) -> (res: Option<AtomicScope>) {
+    if box_dims_a.is_empty() || box_dims_a.len() != box_dims_b.len() {
+        return None;
+    }
+    let mut i: usize = 1;
+    while i < box_dims_a.len()
+        invariant
+            1 <= i <= box_dims_a@.len(),
+            box_dims_a@.len() == box_dims_b@.len(),
+        decreases box_dims_a@.len() - i,
+    {
+        if box_dims_a[i] != 1 || box_dims_b[i] != 1 {
+            return None;
+        }
+        i = i + 1;
+    }
+    global_atomic_compat_scope(a, b, box_dims_a[0], box_dims_b[0])
+}
+
 fn emit_2d_vs_gbox(
     site_id: u32,
     buf_id: u32,
@@ -1398,6 +1535,7 @@ fn emit_2d_vs_gbox(
     width_elems: u32,
     guards: &Vec<LinearCmp>,
     bulk_dst_active: bool,
+    atomic: Option<(AtomicOp, AtomicScope)>,
     gbox: &Vec<GlobalBoxAccess>,
     obligations: &mut Vec<ArithObligation>,
 ) -> (res: Result<(), Violation>)
@@ -1438,6 +1576,7 @@ fn emit_2d_vs_gbox(
             est.push(1);
             est.push(1);
             let same_thread_hazard = prev.is_store && bulk_dst_active;
+            let compat = box_atomic_compat_scope(atomic, prev.atomic, &bdims, &prev.box_dims);
             obligations.push(
                 ArithObligation::GlobalBoxDisjoint {
                     site_id,
@@ -1454,6 +1593,7 @@ fn emit_2d_vs_gbox(
                     other_guards: duplicate_guards(&prev.guards),
                     is_waw: is_store && prev.is_store,
                     require_distinct_threads: !same_thread_hazard,
+                    atomic_same_addr_scope: compat,
                 },
             );
         }
@@ -1550,6 +1690,7 @@ fn emit_global_store_disjoint(
         width_elems,
         guards,
         bulk_dst_active,
+        atomic,
         gbox,
         obligations,
     )?;
@@ -1632,6 +1773,7 @@ fn emit_global_load_disjoint(
         width_elems,
         guards,
         bulk_dst_active,
+        None,
         gbox,
         obligations,
     )?;
@@ -1664,6 +1806,7 @@ fn emit_global_box_disjoint(
     guards: &Vec<LinearCmp>,
     cp_src_active: bool,
     bulk_dst_active: bool,
+    atomic: Option<(AtomicOp, AtomicScope)>,
     gas: &Vec<GlobalAccess>,
     gbox: &mut Vec<GlobalBoxAccess>,
     obligations: &mut Vec<ArithObligation>,
@@ -1676,6 +1819,7 @@ fn emit_global_box_disjoint(
 {
     let ghost init_len = obligations@.len();
     if is_store {
+        let self_compat = box_atomic_compat_scope(atomic, atomic, box_dims, box_dims);
         obligations.push(
             ArithObligation::GlobalBoxDisjoint {
                 site_id,
@@ -1692,6 +1836,7 @@ fn emit_global_box_disjoint(
                 other_guards: duplicate_guards(guards),
                 is_waw: true,
                 require_distinct_threads: true,
+                atomic_same_addr_scope: self_compat,
             },
         );
     }
@@ -1717,6 +1862,7 @@ fn emit_global_box_disjoint(
                 );
             }
             let same_thread = !is_store && prev.is_store && bulk_dst_active;
+            let compat = box_atomic_compat_scope(atomic, prev.atomic, box_dims, &prev.box_dims);
             obligations.push(
                 ArithObligation::GlobalBoxDisjoint {
                     site_id,
@@ -1733,6 +1879,7 @@ fn emit_global_box_disjoint(
                     other_guards: duplicate_guards(&prev.guards),
                     is_waw: is_store && prev.is_store,
                     require_distinct_threads: !same_thread,
+                    atomic_same_addr_scope: compat,
                 },
             );
         }
@@ -1768,6 +1915,7 @@ fn emit_global_box_disjoint(
             oest.push(1);
             oest.push(1);
             let same_thread = is_store && prev.is_cp_async && cp_src_active;
+            let compat = box_atomic_compat_scope(atomic, prev.atomic, box_dims, &obdims);
             obligations.push(
                 ArithObligation::GlobalBoxDisjoint {
                     site_id,
@@ -1784,6 +1932,7 @@ fn emit_global_box_disjoint(
                     other_guards: duplicate_guards(&prev.guards),
                     is_waw: is_store && prev.is_store,
                     require_distinct_threads: !same_thread,
+                    atomic_same_addr_scope: compat,
                 },
             );
         }
@@ -1800,6 +1949,7 @@ fn emit_global_box_disjoint(
                 box_dims: vec_u32_dup(box_dims),
                 elem_strides: vec_u32_dup(elem_strides),
                 guards: duplicate_guards(guards),
+                atomic,
             },
         );
     }
@@ -1826,8 +1976,26 @@ fn subst_guards(guards: &Vec<LinearCmp>, var_id: u32, scale: i64, offset: i64) -
     Some(out)
 }
 
-fn shift_fp_for_backedge(fp: &SharedFootprint, b: &LoopBound, is_entry: bool) -> (res:
-    SharedFootprint) {
+fn rename_guards(guards: &Vec<LinearCmp>, map: &Vec<(u32, u32)>) -> (res: Vec<LinearCmp>) {
+    if map.is_empty() {
+        return duplicate_guards(guards);
+    }
+    let mut out: Vec<LinearCmp> = Vec::new();
+    let mut i: usize = 0;
+    while i < guards.len()
+        invariant
+            0 <= i <= guards@.len(),
+        decreases guards@.len() - i,
+    {
+        out.push(guards[i].rename_vars(map));
+        i = i + 1;
+    }
+    out
+}
+
+fn try_shift_fp_for_backedge(fp: &SharedFootprint, b: &LoopBound, is_entry: bool) -> (res: Option<
+    SharedFootprint,
+>) {
     let iv_expr = LinearExpr::single_var(b.iv_var_id, b.iv_scope);
     let tag = LinearCmp {
         lhs: iv_expr,
@@ -1841,58 +2009,77 @@ fn shift_fp_for_backedge(fp: &SharedFootprint, b: &LoopBound, is_entry: bool) ->
     if is_entry {
         let mut out = dup_fp(fp);
         out.guards.push(tag);
-        return out;
+        return Some(out);
     }
     let neg_step = match 0i64.checked_sub(b.step) {
         Some(v) => v,
-        None => return dup_fp(fp),
+        None => return None,
     };
     let mut byte_off = match fp.byte_offset.subst_affine(b.iv_var_id, 1, neg_step) {
         Some(v) => v,
-        None => return dup_fp(fp),
+        None => return None,
     };
     let mut sw_row = match &fp.swizzle_row {
         Some(r) => match r.subst_affine(b.iv_var_id, 1, neg_step) {
             Some(v) => Some(v),
-            None => return dup_fp(fp),
+            None => return None,
         },
         None => None,
     };
     let mut gds = match subst_guards(&fp.guards, b.iv_var_id, 1, neg_step) {
         Some(v) => v,
-        None => return dup_fp(fp),
+        None => return None,
     };
     if let Some(tv) = b.toggle_var_id {
         byte_off =
         match byte_off.subst_affine(tv, -1, 1) {
             Some(v) => v,
-            None => return dup_fp(fp),
+            None => return None,
         };
         sw_row =
         match sw_row {
             Some(r) => match r.subst_affine(tv, -1, 1) {
                 Some(v) => Some(v),
-                None => return dup_fp(fp),
+                None => return None,
             },
             None => None,
         };
         gds =
         match subst_guards(&gds, tv, -1, 1) {
             Some(v) => v,
-            None => return dup_fp(fp),
+            None => return None,
         };
     }
+    if !b.stage_var_shifts.is_empty() {
+        byte_off = byte_off.rename_vars(&b.stage_var_shifts);
+        sw_row =
+        match sw_row {
+            Some(r) => Some(r.rename_vars(&b.stage_var_shifts)),
+            None => None,
+        };
+        gds = rename_guards(&gds, &b.stage_var_shifts);
+    }
     gds.push(tag);
-    SharedFootprint {
-        site_id: fp.site_id,
-        region_id: fp.region_id,
-        byte_offset: byte_off,
-        width_bytes: fp.width_bytes,
-        swizzle: fp.swizzle,
-        swizzle_row: sw_row,
-        guards: gds,
-        is_cluster: fp.is_cluster,
-        atomic_op: fp.atomic_op,
+    Some(
+        SharedFootprint {
+            site_id: fp.site_id,
+            region_id: fp.region_id,
+            byte_offset: byte_off,
+            width_bytes: fp.width_bytes,
+            swizzle: fp.swizzle,
+            swizzle_row: sw_row,
+            guards: gds,
+            is_cluster: fp.is_cluster,
+            atomic_op: fp.atomic_op,
+        },
+    )
+}
+
+fn shift_fp_for_backedge(fp: &SharedFootprint, b: &LoopBound, is_entry: bool) -> (res:
+    SharedFootprint) {
+    match try_shift_fp_for_backedge(fp, b, is_entry) {
+        Some(s) => s,
+        None => dup_fp(fp),
     }
 }
 
@@ -1917,6 +2104,45 @@ fn shift_pw_for_backedge(pw: &PhaseWrite, b: &LoopBound, is_entry: bool) -> (res
             dest_rank: dup_opt_linear_expr(&pw.spec.dest_rank),
         },
     }
+}
+
+fn shift_must_pws_for_backedge(pws: &Vec<PhaseWrite>, b: &LoopBound, is_entry: bool) -> (res: Vec<
+    PhaseWrite,
+>) {
+    let mut out: Vec<PhaseWrite> = Vec::new();
+    let mut i: usize = 0;
+    while i < pws.len()
+        invariant
+            0 <= i <= pws@.len(),
+        decreases pws@.len() - i,
+    {
+        let pw = &pws[i];
+        let fp = phase_write_to_fp(pw);
+        if let Some(shifted) = try_shift_fp_for_backedge(&fp, b, is_entry) {
+            out.push(
+                PhaseWrite {
+                    region_id: pw.region_id,
+                    is_async: pw.is_async,
+                    owner_mb: pw.owner_mb,
+                    atomic_op: pw.atomic_op,
+                    pre_bar_proxy_fenced: pw.pre_bar_proxy_fenced,
+                    async_proxy_ready: pw.async_proxy_ready,
+                    spec: SharedWriteSpec {
+                        site_id: shifted.site_id,
+                        byte_offset: shifted.byte_offset,
+                        width_bytes: shifted.width_bytes,
+                        swizzle: shifted.swizzle,
+                        swizzle_row: shifted.swizzle_row,
+                        guards: shifted.guards,
+                        is_cluster: shifted.is_cluster,
+                        dest_rank: dup_opt_linear_expr(&pw.spec.dest_rank),
+                    },
+                },
+            );
+        }
+        i = i + 1;
+    }
+    out
 }
 
 fn shift_pws_for_backedge(pws: &Vec<PhaseWrite>, b: &LoopBound, is_entry: bool) -> (res: Vec<
@@ -1963,7 +2189,7 @@ fn shift_inflight_state(st: &AbstractState, b: &LoopBound, is_entry: bool) -> (r
             CpGroup {
                 src_bufs: vec_u32_dup(&st.cp_fifo[g].src_bufs),
                 may_writes: shift_pws_for_backedge(&st.cp_fifo[g].may_writes, b, is_entry),
-                must_writes: dup_phase_writes(&st.cp_fifo[g].must_writes),
+                must_writes: shift_must_pws_for_backedge(&st.cp_fifo[g].must_writes, b, is_entry),
             },
         );
         g = g + 1;
@@ -2177,10 +2403,10 @@ fn find_mbarrier(mbs: &Vec<MbarrierState>, mb_id: u32) -> (res: Option<usize>)
 fn join_cp_group(a: &CpGroup, b: &CpGroup, merge_linear_writes: bool) -> (res: CpGroup) {
     let src_bufs = vec_u32_union(&a.src_bufs, &b.src_bufs);
     let mut may_writes = dup_phase_writes(&a.may_writes);
-    merge_phase_writes(&mut may_writes, &b.may_writes);
+    merge_phase_writes_exact(&mut may_writes, &b.may_writes);
     let must_writes = if merge_linear_writes {
         let mut out = dup_phase_writes(&a.must_writes);
-        merge_phase_writes(&mut out, &b.must_writes);
+        merge_phase_writes_exact(&mut out, &b.must_writes);
         out
     } else {
         intersect_phase_writes(&a.must_writes, &b.must_writes)
@@ -2260,10 +2486,14 @@ fn join_mbs(
 }
 
 /// Joins two surviving branch states (`merge_linear_writes = true` preserves guard-qualified write
-/// sets across exact single-linear `If` branches; `false` intersects across opaque/compound
-/// branches and loops).
-fn join_states(a: &AbstractState, b: &AbstractState, merge_linear_writes: bool) -> (res:
-    AbstractState)
+/// sets across exact single-linear `If` branches; `merge_cp_must = true` preserves guard-partitioned
+/// `cp_fifo` must-writes across loop entry/back-edge joins while still intersecting `completed_writes`).
+fn join_states_with_cp_must(
+    a: &AbstractState,
+    b: &AbstractState,
+    merge_linear_writes: bool,
+    merge_cp_must: bool,
+) -> (res: AbstractState)
     ensures
         res.pdl_waited == (a.pdl_waited && b.pdl_waited),
         res.in_uniform_ctx == (a.in_uniform_ctx && b.in_uniform_ctx),
@@ -2285,14 +2515,15 @@ fn join_states(a: &AbstractState, b: &AbstractState, merge_linear_writes: bool) 
             max_len >= b.cp_fifo@.len(),
         decreases max_len - g,
     {
+        let merge_g = merge_linear_writes || merge_cp_must;
         if g < a.cp_fifo.len() && g < b.cp_fifo.len() {
-            cp_fifo.push(join_cp_group(&a.cp_fifo[g], &b.cp_fifo[g], merge_linear_writes));
+            cp_fifo.push(join_cp_group(&a.cp_fifo[g], &b.cp_fifo[g], merge_g));
         } else if g < a.cp_fifo.len() {
             let empty = empty_cp_group();
-            cp_fifo.push(join_cp_group(&a.cp_fifo[g], &empty, merge_linear_writes));
+            cp_fifo.push(join_cp_group(&a.cp_fifo[g], &empty, merge_g));
         } else {
             let empty = empty_cp_group();
-            cp_fifo.push(join_cp_group(&empty, &b.cp_fifo[g], merge_linear_writes));
+            cp_fifo.push(join_cp_group(&empty, &b.cp_fifo[g], merge_g));
         }
         g = g + 1;
     }
@@ -2385,11 +2616,20 @@ fn join_states(a: &AbstractState, b: &AbstractState, merge_linear_writes: bool) 
     }
 }
 
+fn join_states(a: &AbstractState, b: &AbstractState, merge_linear_writes: bool) -> (res:
+    AbstractState)
+    ensures
+        res.pdl_waited == (a.pdl_waited && b.pdl_waited),
+        res.in_uniform_ctx == (a.in_uniform_ctx && b.in_uniform_ctx),
+{
+    join_states_with_cp_must(a, b, merge_linear_writes, false)
+}
+
 fn cp_group_leq(after: &CpGroup, inv: &CpGroup) -> (res: bool) {
-    vec_u32_subset(&after.src_bufs, &inv.src_bufs) && phase_writes_subset(
+    vec_u32_subset(&after.src_bufs, &inv.src_bufs) && phase_writes_subset_exact(
         &after.may_writes,
         &inv.may_writes,
-    ) && must_writes_subset(&inv.must_writes, &after.must_writes)
+    ) && must_writes_subset_exact(&inv.must_writes, &after.must_writes)
 }
 
 fn bulk_group_leq(after: &BulkGroup, inv: &BulkGroup) -> (res: bool) {
@@ -2913,6 +3153,26 @@ spec fn spec_shared_write_payload(
         }
 }
 
+spec fn spec_guards_with_opt(guards: Seq<LinearCmp>, opt: Option<LinearCmp>) -> Seq<LinearCmp> {
+    match opt {
+        Some(g) => guards.push(g),
+        None => guards,
+    }
+}
+
+fn duplicate_guards_with_opt(guards: &Vec<LinearCmp>, opt: &Option<LinearCmp>) -> (res: Vec<
+    LinearCmp,
+>)
+    ensures
+        guards_eq(res@, spec_guards_with_opt(guards@, *opt)),
+{
+    let mut out = duplicate_guards(guards);
+    if let Some(g) = opt {
+        out.push(g.duplicate());
+    }
+    out
+}
+
 // --- Instruction & Structured Statement Verification ---
 /// Exact payload-fidelity predicate: every obligation emitted by `check_inst` carries the exact
 /// expressions, bounds, and accumulated `guards` of `inst` and `launch`.
@@ -3141,6 +3401,7 @@ spec fn inst_emits_exact_payloads(
             src_col,
             width_elems,
             addr_width,
+            src_guard,
             dst_region_id,
             dst_byte_offset,
             dst_width_bytes,
@@ -3169,7 +3430,7 @@ spec fn inst_emits_exact_payloads(
                                 && linear_expr_eq(dr, launch.buffers@[bi].dim_rows)
                                 && linear_expr_eq(dc, launch.buffers@[bi].dim_cols) && guards_eq(
                                 g@,
-                                guards,
+                                spec_guards_with_opt(guards, *src_guard),
                             ),
                             _ => false,
                         } && match (new_obs[s_idx], new_obs[s_idx + 1]) {
@@ -3239,6 +3500,16 @@ spec fn inst_emits_exact_payloads(
                     cluster_ctas: c,
                     guards: g,
                 } => s == site_id && linear_expr_eq(r, *target_rank) && c == cc && guards_eq(
+                    g@,
+                    guards,
+                ),
+                _ => false,
+            }
+        },
+        CoreInst::Int32Check { check_expr, signed } => {
+            new_obs.len() == n + 1 && match new_obs[n] {
+                ArithObligation::Int32NoOverflow { site_id: s, expr: e, signed: sg, guards: g } => s
+                    == site_id && linear_expr_eq(e, *check_expr) && sg == *signed && guards_eq(
                     g@,
                     guards,
                 ),
@@ -4336,6 +4607,7 @@ fn check_cp_async_inst(
     src_col: &LinearExpr,
     width_elems: u32,
     addr_width: AddrWidth,
+    src_guard: &Option<LinearCmp>,
     dst_region_id: u32,
     dst_byte_offset: &LinearExpr,
     dst_width_bytes: u32,
@@ -4377,7 +4649,7 @@ fn check_cp_async_inst(
                             launch.buffers@[bi].dim_rows,
                         ) && linear_expr_eq(dc, launch.buffers@[bi].dim_cols) && guards_eq(
                             g@,
-                            guards@,
+                            spec_guards_with_opt(guards@, *src_guard),
                         ),
                         _ => false,
                     } && match (final(obligations)@[s_idx], final(obligations)@[s_idx + 1]) {
@@ -4467,6 +4739,7 @@ fn check_cp_async_inst(
         },
     };
     let cur_fp = phase_write_to_fp(&cur_pw);
+    let src_guards = duplicate_guards_with_opt(guards, src_guard);
     obligations.push(
         ArithObligation::GlobalInBounds2D {
             site_id,
@@ -4476,7 +4749,7 @@ fn check_cp_async_inst(
             width_elems,
             dim_rows: launch.buffers[bi].dim_rows.duplicate(),
             dim_cols: launch.buffers[bi].dim_cols.duplicate(),
-            guards: duplicate_guards(guards),
+            guards: duplicate_guards(&src_guards),
         },
     );
     if matches!(addr_width, AddrWidth::U32Offset) {
@@ -4488,7 +4761,7 @@ fn check_cp_async_inst(
                 col: src_col.duplicate(),
                 width_elems,
                 dim_cols: launch.buffers[bi].dim_cols.duplicate(),
-                guards: duplicate_guards(guards),
+                guards: duplicate_guards(&src_guards),
             },
         );
     }
@@ -4553,7 +4826,7 @@ fn check_cp_async_inst(
             src_row,
             src_col,
             width_elems,
-            guards,
+            &src_guards,
             true,
             bulk_active,
             gas,
@@ -4790,6 +5063,7 @@ fn check_tma_load_inst(
                     guards,
                     cp_active,
                     bulk_active,
+                    None,
                     gas,
                     gbox,
                     obligations,
@@ -5125,6 +5399,7 @@ fn check_tma_store_inst(
                 guards,
                 cp_active,
                 bulk_active,
+                None,
                 gas,
                 gbox,
                 obligations,
@@ -5704,7 +5979,186 @@ fn check_mma_sync_inst(
     Ok(())
 }
 
-fn check_inst(
+fn check_global_nd_inst(
+    site_id: u32,
+    buf_id: u32,
+    is_store: bool,
+    dims: &Vec<LinearExpr>,
+    coords: &Vec<LinearExpr>,
+    width_elems: u32,
+    addr_width: AddrWidth,
+    cache_hint: CacheHint,
+    atomic: Option<(AtomicOp, AtomicScope)>,
+    slot_expr: &Option<LinearExpr>,
+    launch: &LaunchContract,
+    guards: &Vec<LinearCmp>,
+    st: &AbstractState,
+    gas: &Vec<GlobalAccess>,
+    gbox: &mut Vec<GlobalBoxAccess>,
+    obligations: &mut Vec<ArithObligation>,
+) -> (res: Result<(), Violation>)
+    ensures
+        res is Ok ==> (old(obligations)@.len() <= final(obligations)@.len() && (forall|oi: int|
+            0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
+                obligations,
+            )@[oi])),
+{
+    let bi = match find_buffer(&launch.buffers, buf_id) {
+        Some(i) => i,
+        None => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::UnknownBufferParam,
+                    site_id,
+                },
+            );
+        },
+    };
+    if dims.is_empty() || coords.len() != dims.len() || width_elems == 0 {
+        return Err(
+            Violation {
+                domain: CheckDomain::Memory,
+                kind: ViolationKind::IncompatibleGlobalView,
+                site_id,
+            },
+        );
+    }
+    if matches!(addr_width, AddrWidth::U32Offset) && dims.len() > 2 {
+        return Err(
+            Violation {
+                domain: CheckDomain::Memory,
+                kind: ViolationKind::IncompatibleGlobalView,
+                site_id,
+            },
+        );
+    }
+    if is_store {
+        if !launch.buffers[bi].writable {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Memory,
+                    kind: ViolationKind::ReadOnlyBufferWrite,
+                    site_id,
+                },
+            );
+        }
+        if launch.buffers[bi].null_slot_protected {
+            match slot_expr {
+                Some(se) => {
+                    obligations.push(
+                        ArithObligation::NullSlotExcluded {
+                            site_id,
+                            buf_id,
+                            slot_expr: se.duplicate(),
+                            guards: duplicate_guards(guards),
+                        },
+                    );
+                },
+                None => {
+                    return Err(
+                        Violation {
+                            domain: CheckDomain::Memory,
+                            kind: ViolationKind::MissingNullSlotExpression,
+                            site_id,
+                        },
+                    );
+                },
+            }
+        }
+    } else {
+        if matches!(cache_hint, CacheHint::L2EvictFirst) && launch.cuda_minor_version < 4 {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::UnsafeL2CacheHintPreCuda134,
+                    site_id,
+                },
+            );
+        }
+        if launch.pdl_enabled && launch.buffers[bi].pdl_dependent && !st.pdl_waited {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::PdlReadBeforeWait,
+                    site_id,
+                },
+            );
+        }
+    }
+    let mut box_dims: Vec<u32> = Vec::new();
+    let mut elem_strides: Vec<u32> = Vec::new();
+    box_dims.push(width_elems);
+    elem_strides.push(1);
+    let mut d: usize = 1;
+    while d < dims.len()
+        invariant
+            1 <= d <= dims@.len(),
+            box_dims@.len() == d,
+            elem_strides@.len() == d,
+        decreases dims@.len() - d,
+    {
+        box_dims.push(1);
+        elem_strides.push(1);
+        d = d + 1;
+    }
+    obligations.push(
+        ArithObligation::GlobalBoxInBounds {
+            site_id,
+            buf_id,
+            dims: dup_linear_exprs(dims),
+            coords: dup_linear_exprs(coords),
+            box_dims: vec_u32_dup(&box_dims),
+            elem_strides: vec_u32_dup(&elem_strides),
+            guards: duplicate_guards(guards),
+        },
+    );
+    if launch.buffers[bi].writable {
+        let cp_active = is_cp_src_in_flight(st, buf_id);
+        let bulk_active = is_bulk_dst_in_flight(st, buf_id);
+        emit_global_box_disjoint(
+            site_id,
+            buf_id,
+            is_store,
+            dims,
+            coords,
+            &box_dims,
+            &elem_strides,
+            guards,
+            cp_active,
+            bulk_active,
+            atomic,
+            gas,
+            gbox,
+            obligations,
+        )?;
+    }
+    Ok(())
+}
+
+spec fn is_memory_transfer_inst(inst: &CoreInst) -> bool {
+    matches!(
+        inst,
+        CoreInst::GlobalLoad { .. }
+            | CoreInst::GlobalStore { .. }
+            | CoreInst::GlobalAtomic { .. }
+            | CoreInst::GlobalLoadNd { .. }
+            | CoreInst::GlobalStoreNd { .. }
+            | CoreInst::SharedLoad { .. }
+            | CoreInst::SharedStore { .. }
+            | CoreInst::SharedAtomic { .. }
+            | CoreInst::ClusterStoreAsync { .. }
+            | CoreInst::CpAsync { .. }
+            | CoreInst::CpAsyncCommit
+            | CoreInst::CpAsyncWaitGroup { .. }
+            | CoreInst::TmaLoad { .. }
+            | CoreInst::TmaStore { .. }
+            | CoreInst::BulkCommit
+            | CoreInst::BulkWaitGroup { .. }
+    )
+}
+
+fn check_memory_transfer_inst(
     site_id: u32,
     inst: &CoreInst,
     launch: &LaunchContract,
@@ -5714,77 +6168,23 @@ fn check_inst(
     gbox: &mut Vec<GlobalBoxAccess>,
     obligations: &mut Vec<ArithObligation>,
 ) -> (res: Result<(), Violation>)
+    requires
+        !old(st).terminated,
+        is_memory_transfer_inst(inst),
     ensures
         res is Ok ==> (old(obligations)@.len() <= final(obligations)@.len() && (forall|oi: int|
             0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
                 obligations,
-            )@[oi]) && (old(st).terminated || inst_emits_exact_payloads(
+            )@[oi]) && inst_emits_exact_payloads(
             site_id,
             inst,
             launch,
             guards@,
             old(obligations)@,
             final(obligations)@,
-        ))),
+        )),
 {
-    if st.terminated {
-        return Ok(());
-    }
     match inst {
-        CoreInst::GridDepWait => {
-            st.pdl_waited = true;
-        },
-        CoreInst::ClusterRankCheck { target_rank } => {
-            let cluster_ctas = if launch.cluster_ctas == 0 {
-                1u32
-            } else {
-                launch.cluster_ctas
-            };
-            obligations.push(
-                ArithObligation::ClusterRankInBounds {
-                    site_id,
-                    dest_rank: target_rank.duplicate(),
-                    cluster_ctas,
-                    guards: duplicate_guards(guards),
-                },
-            );
-        },
-        CoreInst::ForbiddenTcgen05 => {
-            return Err(
-                Violation {
-                    domain: CheckDomain::Contract,
-                    kind: ViolationKind::ForbiddenTcgen05OnSm120,
-                    site_id,
-                },
-            );
-        },
-        CoreInst::ForbiddenSm100aTma => {
-            return Err(
-                Violation {
-                    domain: CheckDomain::Contract,
-                    kind: ViolationKind::ForbiddenSm100aTmaOnSm120,
-                    site_id,
-                },
-            );
-        },
-        CoreInst::ForbiddenDynamicAlloca => {
-            return Err(
-                Violation {
-                    domain: CheckDomain::Contract,
-                    kind: ViolationKind::ForbiddenDynamicAlloca,
-                    site_id,
-                },
-            );
-        },
-        CoreInst::ForbiddenGenericPointer => {
-            return Err(
-                Violation {
-                    domain: CheckDomain::Contract,
-                    kind: ViolationKind::GenericPointerAmbiguity,
-                    site_id,
-                },
-            );
-        },
         CoreInst::GlobalLoad { buf_id, row, col, width_elems, addr_width, cache_hint } => {
             check_global_load_inst(
                 site_id,
@@ -5839,6 +6239,54 @@ fn check_inst(
                 *addr_width,
                 slot_expr,
                 Some((*op, *scope)),
+                launch,
+                guards,
+                st,
+                gas,
+                gbox,
+                obligations,
+            )?;
+        },
+        CoreInst::GlobalLoadNd { buf_id, dims, coords, width_elems, addr_width, cache_hint } => {
+            check_global_nd_inst(
+                site_id,
+                *buf_id,
+                false,
+                dims,
+                coords,
+                *width_elems,
+                *addr_width,
+                *cache_hint,
+                None,
+                &None,
+                launch,
+                guards,
+                st,
+                gas,
+                gbox,
+                obligations,
+            )?;
+        },
+        CoreInst::GlobalStoreNd {
+            buf_id,
+            dims,
+            coords,
+            width_elems,
+            addr_width,
+            nd_atomic,
+            slot_expr,
+        } => {
+            check_global_nd_inst(
+                site_id,
+                *buf_id,
+                true,
+                dims,
+                coords,
+                *width_elems,
+                *addr_width,
+                CacheHint::None,
+                *nd_atomic,
+                slot_expr,
                 launch,
                 guards,
                 st,
@@ -5919,6 +6367,7 @@ fn check_inst(
             src_col,
             width_elems,
             addr_width,
+            src_guard,
             dst_region_id,
             dst_byte_offset,
             dst_width_bytes,
@@ -5932,6 +6381,7 @@ fn check_inst(
                 src_col,
                 *width_elems,
                 *addr_width,
+                src_guard,
                 *dst_region_id,
                 dst_byte_offset,
                 *dst_width_bytes,
@@ -5999,6 +6449,100 @@ fn check_inst(
         },
         CoreInst::BulkWaitGroup { max_pending, read_only } => {
             check_bulk_wait_group_inst(site_id, *max_pending, *read_only, st)?;
+        },
+        _ => {},
+    }
+    Ok(())
+}
+
+fn check_sync_compute_inst(
+    site_id: u32,
+    inst: &CoreInst,
+    launch: &LaunchContract,
+    guards: &Vec<LinearCmp>,
+    st: &mut AbstractState,
+    obligations: &mut Vec<ArithObligation>,
+) -> (res: Result<(), Violation>)
+    requires
+        !old(st).terminated,
+        !is_memory_transfer_inst(inst),
+    ensures
+        res is Ok ==> (old(obligations)@.len() <= final(obligations)@.len() && (forall|oi: int|
+            0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
+                obligations,
+            )@[oi]) && inst_emits_exact_payloads(
+            site_id,
+            inst,
+            launch,
+            guards@,
+            old(obligations)@,
+            final(obligations)@,
+        )),
+{
+    match inst {
+        CoreInst::GridDepWait => {
+            st.pdl_waited = true;
+        },
+        CoreInst::ClusterRankCheck { target_rank } => {
+            let cluster_ctas = if launch.cluster_ctas == 0 {
+                1u32
+            } else {
+                launch.cluster_ctas
+            };
+            obligations.push(
+                ArithObligation::ClusterRankInBounds {
+                    site_id,
+                    dest_rank: target_rank.duplicate(),
+                    cluster_ctas,
+                    guards: duplicate_guards(guards),
+                },
+            );
+        },
+        CoreInst::Int32Check { check_expr, signed } => {
+            obligations.push(
+                ArithObligation::Int32NoOverflow {
+                    site_id,
+                    expr: check_expr.duplicate(),
+                    signed: *signed,
+                    guards: duplicate_guards(guards),
+                },
+            );
+        },
+        CoreInst::ForbiddenTcgen05 => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::ForbiddenTcgen05OnSm120,
+                    site_id,
+                },
+            );
+        },
+        CoreInst::ForbiddenSm100aTma => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::ForbiddenSm100aTmaOnSm120,
+                    site_id,
+                },
+            );
+        },
+        CoreInst::ForbiddenDynamicAlloca => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::ForbiddenDynamicAlloca,
+                    site_id,
+                },
+            );
+        },
+        CoreInst::ForbiddenGenericPointer => {
+            return Err(
+                Violation {
+                    domain: CheckDomain::Contract,
+                    kind: ViolationKind::GenericPointerAmbiguity,
+                    site_id,
+                },
+            );
         },
         CoreInst::FenceProxyAsyncShared => {
             if st.in_uniform_ctx {
@@ -6114,8 +6658,58 @@ fn check_inst(
             check_exit_balance(st, site_id)?;
             st.terminated = true;
         },
+        _ => {},
     }
     Ok(())
+}
+
+fn check_inst(
+    site_id: u32,
+    inst: &CoreInst,
+    launch: &LaunchContract,
+    guards: &Vec<LinearCmp>,
+    st: &mut AbstractState,
+    gas: &mut Vec<GlobalAccess>,
+    gbox: &mut Vec<GlobalBoxAccess>,
+    obligations: &mut Vec<ArithObligation>,
+) -> (res: Result<(), Violation>)
+    ensures
+        res is Ok ==> (old(obligations)@.len() <= final(obligations)@.len() && (forall|oi: int|
+            0 <= oi < old(obligations)@.len() ==> #[trigger] final(obligations)@[oi] == old(
+                obligations,
+            )@[oi]) && (old(st).terminated || inst_emits_exact_payloads(
+            site_id,
+            inst,
+            launch,
+            guards@,
+            old(obligations)@,
+            final(obligations)@,
+        ))),
+{
+    if st.terminated {
+        return Ok(());
+    }
+    match inst {
+        CoreInst::GlobalLoad { .. }
+        | CoreInst::GlobalStore { .. }
+        | CoreInst::GlobalAtomic { .. }
+        | CoreInst::GlobalLoadNd { .. }
+        | CoreInst::GlobalStoreNd { .. }
+        | CoreInst::SharedLoad { .. }
+        | CoreInst::SharedStore { .. }
+        | CoreInst::SharedAtomic { .. }
+        | CoreInst::ClusterStoreAsync { .. }
+        | CoreInst::CpAsync { .. }
+        | CoreInst::CpAsyncCommit
+        | CoreInst::CpAsyncWaitGroup { .. }
+        | CoreInst::TmaLoad { .. }
+        | CoreInst::TmaStore { .. }
+        | CoreInst::BulkCommit
+        | CoreInst::BulkWaitGroup { .. } => {
+            check_memory_transfer_inst(site_id, inst, launch, guards, st, gas, gbox, obligations)
+        },
+        _ => check_sync_compute_inst(site_id, inst, launch, guards, st, obligations),
+    }
 }
 
 fn check_block(
@@ -6332,47 +6926,71 @@ fn check_stmt(
             let cond_uniform = cond.is_cta_uniform();
             let pre_st = st.duplicate();
 
-            let mut body_guards_1 = duplicate_guards(guards);
-            match loop_kind {
-                LoopKind::While => append_guards(&mut body_guards_1, &cond.when_true),
-                LoopKind::DoWhile => {
-                    if let Some(b) = bound {
-                        if let Some(bg) = &b.body_guard {
-                            body_guards_1.push(bg.duplicate());
-                        }
-                    }
-                },
-            }
-            let mut st_pass1 = st.duplicate();
-            if !cond_uniform {
-                st_pass1.in_uniform_ctx = false;
-                st_pass1.in_divergent_if = true;
-            }
-            // Discard pass-1 obligations and emit exactly once under the inductive `inv_st`
-            // on pass 2 (while preserving global access tables collected on pass 1).
-
-            let mut pass1_obs: Vec<ArithObligation> = Vec::new();
-            check_block(
-                body,
-                launch,
-                &mut body_guards_1,
-                &mut st_pass1,
-                gas,
-                gbox,
-                &mut pass1_obs,
-                fuel - 1,
-            )?;
-
-            let mut inv_st = match bound {
-                Some(b) => {
-                    let pre_s = shift_inflight_state(&pre_st, b, true);
-                    let pass1_s = shift_inflight_state(&st_pass1, b, false);
-                    join_states(&pre_s, &pass1_s, false)
-                },
-                None => join_states(&pre_st, &st_pass1, false),
+            // Bounded discovery passes (1 for non-pipelined/2-stage loops, up to `D <= 4` for
+            // `D`-deep `cp.async` FIFOs) propagate guard-partitioned shifted footprints to a
+            // syntactic fixed point before the single obligation-emitting verification pass.
+            let k_passes: usize = if pre_st.cp_fifo.len() > 4 {
+                4usize
+            } else if pre_st.cp_fifo.len() <= 1 {
+                1usize
+            } else {
+                pre_st.cp_fifo.len()
             };
-            inv_st.in_uniform_ctx = pre_st.in_uniform_ctx && cond_uniform;
-            inv_st.in_divergent_if = pre_st.in_divergent_if || !cond_uniform;
+            let pre_entry = match bound {
+                Some(b) => shift_inflight_state(&pre_st, b, true),
+                None => pre_st.duplicate(),
+            };
+            let mut inv_st = pre_entry.duplicate();
+            let mut pass: usize = 0;
+            while pass < k_passes
+                invariant
+                    fuel > 0,
+                    0 <= pass <= k_passes,
+                decreases k_passes - pass,
+            {
+                let mut body_guards_d = duplicate_guards(guards);
+                match loop_kind {
+                    LoopKind::While => append_guards(&mut body_guards_d, &cond.when_true),
+                    LoopKind::DoWhile => {
+                        if let Some(b) = bound {
+                            if let Some(bg) = &b.body_guard {
+                                body_guards_d.push(bg.duplicate());
+                            }
+                        }
+                    },
+                }
+                let mut st_disc = if pass == 0 {
+                    pre_st.duplicate()
+                } else {
+                    inv_st.duplicate()
+                };
+                if !cond_uniform {
+                    st_disc.in_uniform_ctx = false;
+                    st_disc.in_divergent_if = true;
+                }
+                let mut disc_obs: Vec<ArithObligation> = Vec::new();
+                check_block(
+                    body,
+                    launch,
+                    &mut body_guards_d,
+                    &mut st_disc,
+                    gas,
+                    gbox,
+                    &mut disc_obs,
+                    fuel - 1,
+                )?;
+                inv_st =
+                match bound {
+                    Some(b) => {
+                        let disc_s = shift_inflight_state(&st_disc, b, false);
+                        join_states_with_cp_must(&inv_st, &disc_s, false, true)
+                    },
+                    None => join_states(&inv_st, &st_disc, false),
+                };
+                inv_st.in_uniform_ctx = pre_st.in_uniform_ctx && cond_uniform;
+                inv_st.in_divergent_if = pre_st.in_divergent_if || !cond_uniform;
+                pass = pass + 1;
+            }
 
             let mut body_guards_2 = duplicate_guards(guards);
             match loop_kind {
@@ -6396,7 +7014,14 @@ fn check_stmt(
                 obligations,
                 fuel - 1,
             )?;
-            if !state_leq(&st_pass2, &inv_st) {
+            let check_after = match bound {
+                Some(b) => {
+                    let shifted_after = shift_inflight_state(&st_pass2, b, false);
+                    join_states_with_cp_must(&pre_entry, &shifted_after, false, true)
+                },
+                None => st_pass2.duplicate(),
+            };
+            if !state_leq(&check_after, &inv_st) {
                 return Err(
                     Violation {
                         domain: CheckDomain::Sync,
@@ -6589,6 +7214,7 @@ mod tests {
                         src_col: LinearExpr::constant(0),
                         width_elems: 8,
                         addr_width: AddrWidth::U64Offset,
+                        src_guard: None,
                         dst_region_id: 0,
                         dst_byte_offset: LinearExpr::constant(0),
                         dst_width_bytes: 16,
@@ -6608,6 +7234,7 @@ mod tests {
                         src_col: LinearExpr::constant(0),
                         width_elems: 8,
                         addr_width: AddrWidth::U64Offset,
+                        src_guard: None,
                         dst_region_id: 0,
                         dst_byte_offset: LinearExpr::constant(4096),
                         dst_width_bytes: 16,
@@ -6711,6 +7338,7 @@ mod tests {
                         src_col: LinearExpr::constant(0),
                         width_elems: 8,
                         addr_width: AddrWidth::U64Offset,
+                        src_guard: None,
                         dst_region_id: 0,
                         dst_byte_offset: LinearExpr::constant(0),
                         dst_width_bytes: 16,
@@ -6853,6 +7481,7 @@ mod tests {
                 rhs: LinearExpr::constant(0),
             }),
             toggle_var_id: None,
+            stage_var_shifts: Vec::new(),
         };
         let prog = CoreProgram {
             body: vec![
@@ -6946,5 +7575,172 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn three_stage_cp_async_ring_pipeline_inductive_fixed_point() {
+        let launch = sample_launch(false, 1);
+        // Closed 3-cycle: s0 (read) -> s1 (write) -> s2 (in-flight) -> s0.
+        let s0 = 100u32;
+        let s1 = 101u32;
+        let s2 = 102u32;
+        let stage_off = |vid: u32| LinearExpr {
+            terms: vec![crate::ir::LinearTerm {
+                coeff: 4096,
+                var_id: vid,
+                scope: VarScope::CtaUniform,
+            }],
+            constant: 0,
+        };
+        let iv_bound = LoopBound {
+            iv_var_id: 50,
+            iv_scope: VarScope::CtaUniform,
+            iv_coeff: 1,
+            op: CmpOp::Lt,
+            bound: LinearExpr::constant(8),
+            init: LinearExpr::constant(0),
+            step: 1,
+            min_repr: 0,
+            max_repr: u32::MAX as i64,
+            body_guard: None,
+            toggle_var_id: None,
+            stage_var_shifts: vec![(s0, s1), (s1, s2), (s2, s0)],
+        };
+        let prog = CoreProgram {
+            body: vec![
+                // Prologue: prefetch stage 0 & stage 1 (`cp_fifo.len() == 2`).
+                CoreStmt::Inst {
+                    site_id: 1,
+                    inst: CoreInst::CpAsync {
+                        buf_id: 0,
+                        src_row: LinearExpr::constant(0),
+                        src_col: LinearExpr::constant(0),
+                        width_elems: 4,
+                        addr_width: AddrWidth::U64Offset,
+                        src_guard: None,
+                        dst_region_id: 0,
+                        dst_byte_offset: LinearExpr::constant(0),
+                        dst_width_bytes: 16,
+                        dst_swizzle: SwizzleKind::Linear,
+                        dst_swizzle_row: None,
+                    },
+                },
+                CoreStmt::Inst {
+                    site_id: 2,
+                    inst: CoreInst::CpAsyncCommit,
+                },
+                CoreStmt::Inst {
+                    site_id: 3,
+                    inst: CoreInst::CpAsync {
+                        buf_id: 0,
+                        src_row: LinearExpr::constant(0),
+                        src_col: LinearExpr::constant(4),
+                        width_elems: 4,
+                        addr_width: AddrWidth::U64Offset,
+                        src_guard: None,
+                        dst_region_id: 0,
+                        dst_byte_offset: LinearExpr::constant(4096),
+                        dst_width_bytes: 16,
+                        dst_swizzle: SwizzleKind::Linear,
+                        dst_swizzle_row: None,
+                    },
+                },
+                CoreStmt::Inst {
+                    site_id: 4,
+                    inst: CoreInst::CpAsyncCommit,
+                },
+                CoreStmt::Loop {
+                    site_id: 5,
+                    loop_kind: LoopKind::While,
+                    cond: BranchCond::linear(LinearCmp {
+                        lhs: LinearExpr::single_var(50, VarScope::CtaUniform),
+                        op: CmpOp::Lt,
+                        rhs: LinearExpr::constant(8),
+                    }),
+                    bound: Some(iv_bound),
+                    body: vec![
+                        CoreStmt::Inst {
+                            site_id: 6,
+                            inst: CoreInst::CpAsyncWaitGroup { max_pending: 1 },
+                        },
+                        CoreStmt::Inst {
+                            site_id: 7,
+                            inst: CoreInst::BarSync,
+                        },
+                        // Consume stage `s0`.
+                        CoreStmt::Inst {
+                            site_id: 8,
+                            inst: CoreInst::SharedLoad {
+                                region_id: 0,
+                                byte_offset: stage_off(s0),
+                                width_bytes: 16,
+                                swizzle: SwizzleKind::Linear,
+                                swizzle_row: None,
+                            },
+                        },
+                        CoreStmt::Inst {
+                            site_id: 9,
+                            inst: CoreInst::BarSync,
+                        },
+                        // Prefetch stage `s1`.
+                        CoreStmt::Inst {
+                            site_id: 10,
+                            inst: CoreInst::CpAsync {
+                                buf_id: 0,
+                                src_row: LinearExpr::constant(0),
+                                src_col: LinearExpr::constant(8),
+                                width_elems: 4,
+                                addr_width: AddrWidth::U64Offset,
+                                src_guard: None,
+                                dst_region_id: 0,
+                                dst_byte_offset: stage_off(s1),
+                                dst_width_bytes: 16,
+                                dst_swizzle: SwizzleKind::Linear,
+                                dst_swizzle_row: None,
+                            },
+                        },
+                        CoreStmt::Inst {
+                            site_id: 11,
+                            inst: CoreInst::CpAsyncCommit,
+                        },
+                    ],
+                },
+                CoreStmt::Inst {
+                    site_id: 12,
+                    inst: CoreInst::CpAsyncWaitGroup { max_pending: 0 },
+                },
+                CoreStmt::Inst {
+                    site_id: 13,
+                    inst: CoreInst::BarSync,
+                },
+                CoreStmt::Inst {
+                    site_id: 14,
+                    inst: CoreInst::Return,
+                },
+            ],
+        };
+        let obs = emit_verified_obligations(&prog, &launch)
+            .expect("3-stage ring cp.async pipeline must reach inductive fixed point");
+        // Verify `SharedReadInitialized` at site 8 sees all 3 guard-partitioned writers (sites 1, 3, 10)
+        // with site 10 shifted back by 2 iterations (`s1 -> s2 -> s0`!).
+        let init_ob = obs
+            .iter()
+            .find_map(|o| match o {
+                ArithObligation::SharedReadInitialized {
+                    site_id: 8,
+                    writers,
+                    ..
+                } => Some(writers),
+                _ => None,
+            })
+            .expect("SharedReadInitialized emitted at site 8");
+        assert!(init_ob.iter().any(|w| w.site_id == 1));
+        assert!(init_ob.iter().any(|w| w.site_id == 3));
+        assert!(
+            init_ob
+                .iter()
+                .any(|w| w.site_id == 10 && w.byte_offset.structural_eq(&stage_off(s0))),
+            "loop cp.async writer must shift back 2 stages (s1 -> s2 -> s0) into read stage s0!"
+        );
     }
 }

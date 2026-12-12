@@ -5,7 +5,8 @@ use super::memory::{ResolvedTensorMap, SimError, SimErrorKind, TMAP_HANDLE_BASE,
 use super::numerics::{
     bf16_to_f32, bf16x2_binop, bf16x2_fma, cvt_e2m1x2_to_f16x2, cvt_e4m3x2_to_f16x2,
     cvt_f32x2_to_bf16x2_rn, cvt_f32x2_to_e2m1x2_rn_satfinite, cvt_f32x2_to_e4m3x2_rn_satfinite,
-    cvt_f32x2_to_f16x2_rn, f16_to_f32, f16x2_binop, f16x2_fma, f32_to_bf16_rn, f32_to_f16_rn,
+    cvt_f32x2_to_f16x2_rn, cvt_f32x2_to_ue8m0x2_rp_satfinite, cvt_ue8m0x2_to_bf16x2_rn, f16_to_f32,
+    f16x2_binop, f16x2_fma, f32_to_bf16_rn, f32_to_e4m3_rn_satfinite, f32_to_f16_rn,
 };
 use crate::ptx::ast::{Operand, PtxInst};
 use std::collections::BTreeMap;
@@ -367,6 +368,21 @@ pub(super) fn try_execute_alu(
             let dst = req_reg(inst, 0)?.to_string();
             let x = ctx.eval_f32(req_op(inst, 1)?, t, inst.line)?;
             t.set_f32(&dst, x.exp2());
+        }
+        "lg2" => {
+            let dst = req_reg(inst, 0)?.to_string();
+            let x = ctx.eval_f32(req_op(inst, 1)?, t, inst.line)?;
+            t.set_f32(&dst, x.log2());
+        }
+        "sin" => {
+            let dst = req_reg(inst, 0)?.to_string();
+            let x = ctx.eval_f32(req_op(inst, 1)?, t, inst.line)?;
+            t.set_f32(&dst, x.sin());
+        }
+        "cos" => {
+            let dst = req_reg(inst, 0)?.to_string();
+            let x = ctx.eval_f32(req_op(inst, 1)?, t, inst.line)?;
+            t.set_f32(&dst, x.cos());
         }
         "tanh" => {
             let dst = req_reg(inst, 0)?.to_string();
@@ -1028,9 +1044,23 @@ fn execute_cvt(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Result<()
         t.set_u64(&dst, u64::from(cvt_f32x2_to_e4m3x2_rn_satfinite(hi, lo)));
         return Ok(());
     }
+    if full.contains("ue8m0x2.f32") {
+        let hi = ctx.eval_f32(src_op, t, inst.line)?;
+        let lo = ctx.eval_f32(req_op(inst, 2)?, t, inst.line)?;
+        t.set_u64(&dst, u64::from(cvt_f32x2_to_ue8m0x2_rp_satfinite(hi, lo)));
+        return Ok(());
+    }
 
     let src_u = ctx.eval_u64(src_op, t, inst.line)?;
-    if full.contains("f16x2.e2m1x2") {
+    if full.contains("bf16x2.ue8m0x2") {
+        t.set_u64(
+            &dst,
+            u64::from(cvt_ue8m0x2_to_bf16x2_rn((src_u & 0xffff) as u16)),
+        );
+    } else if full.contains("e4m3.f32") {
+        let f = ctx.eval_f32(src_op, t, inst.line)?;
+        t.set_u64(&dst, u64::from(f32_to_e4m3_rn_satfinite(f)));
+    } else if full.contains("f16x2.e2m1x2") {
         t.set_u64(&dst, u64::from(cvt_e2m1x2_to_f16x2((src_u & 0xff) as u8)));
     } else if full.contains("f16x2.e4m3x2") {
         t.set_u64(

@@ -368,6 +368,30 @@ impl KernelBuilder {
         r
     }
 
+    pub fn ctaid_z(&mut self) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("mov.u32 {r}, %ctaid.z;"));
+        r
+    }
+
+    pub fn nctaid_x(&mut self) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("mov.u32 {r}, %nctaid.x;"));
+        r
+    }
+
+    pub fn nctaid_y(&mut self) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("mov.u32 {r}, %nctaid.y;"));
+        r
+    }
+
+    pub fn nctaid_z(&mut self) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("mov.u32 {r}, %nctaid.z;"));
+        r
+    }
+
     pub fn cluster_ctarank(&mut self) -> Reg32 {
         let r = self.alloc_r();
         self.emit_raw(format!("mov.u32 {r}, %cluster_ctarank;"));
@@ -454,6 +478,12 @@ impl KernelBuilder {
         r
     }
 
+    pub fn mul_wide_u32(&mut self, a: Reg32, b: Reg32) -> Reg64 {
+        let rd = self.alloc_rd();
+        self.emit_raw(format!("mul.wide.u32 {rd}, {a}, {b};"));
+        rd
+    }
+
     pub fn mul_wide_u32_imm(&mut self, a: Reg32, c: u32) -> Reg64 {
         let rd = self.alloc_rd();
         if c == 1 {
@@ -470,10 +500,28 @@ impl KernelBuilder {
         rd
     }
 
+    pub fn mad_wide_u32(&mut self, a: Reg32, b: Reg32, acc: Reg64) -> Reg64 {
+        let rd = self.alloc_rd();
+        self.emit_raw(format!("mad.wide.u32 {rd}, {a}, {b}, {acc};"));
+        rd
+    }
+
     pub fn mad_wide_u32_imm(&mut self, a: Reg32, c: u32, acc: Reg64) -> Reg64 {
         let rd = self.alloc_rd();
         self.emit_raw(format!("mad.wide.u32 {rd}, {a}, {c}, {acc};"));
         rd
+    }
+
+    pub fn selp_u32(&mut self, a: Reg32, b: Reg32, p: Pred) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("selp.u32 {r}, {a}, {b}, {p};"));
+        r
+    }
+
+    pub fn selp_u32_imm(&mut self, a: u32, b: u32, p: Pred) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("selp.u32 {r}, {a}, {b}, {p};"));
+        r
     }
 
     pub fn add_u64(&mut self, a: Reg64, b: Reg64) -> Reg64 {
@@ -561,10 +609,66 @@ impl KernelBuilder {
         self.emit_raw(format!("st.global.f32 [{addr}], {val};"));
     }
 
+    pub fn st_global_b32(&mut self, addr: Reg64, val: Reg32) {
+        self.emit_raw(format!("st.global.b32 [{addr}], {val};"));
+    }
+
+    pub fn cvt_rn_bf16x2_f32(&mut self, hi: RegF32, lo: RegF32) -> Reg32 {
+        let r = self.alloc_r();
+        self.emit_raw(format!("cvt.rn.bf16x2.f32 {r}, {hi}, {lo};"));
+        r
+    }
+
     pub fn st_global_f32_as_bf16(&mut self, addr: Reg64, val: RegF32) {
         let h = self.alloc_h();
         self.emit_raw(format!("cvt.rn.bf16.f32 {h}, {val};"));
         self.emit_raw(format!("st.global.b16 [{addr}], {h};"));
+    }
+
+    pub fn ldmatrix_x2_b16(&mut self, smem_addr: Reg32) -> [Reg32; 2] {
+        let r0 = self.alloc_r();
+        let r1 = self.alloc_r();
+        self.emit_raw(format!(
+            "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{{r0}, {r1}}}, [{smem_addr}];"
+        ));
+        [r0, r1]
+    }
+
+    pub fn ldmatrix_x2_trans_b16(&mut self, smem_addr: Reg32) -> [Reg32; 2] {
+        let r0 = self.alloc_r();
+        let r1 = self.alloc_r();
+        self.emit_raw(format!(
+            "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {{{r0}, {r1}}}, [{smem_addr}];"
+        ));
+        [r0, r1]
+    }
+
+    pub fn ldmatrix_x4_b16(&mut self, smem_addr: Reg32) -> [Reg32; 4] {
+        let r0 = self.alloc_r();
+        let r1 = self.alloc_r();
+        let r2 = self.alloc_r();
+        let r3 = self.alloc_r();
+        self.emit_raw(format!(
+            "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{r0}, {r1}, {r2}, {r3}}}, [{smem_addr}];"
+        ));
+        [r0, r1, r2, r3]
+    }
+
+    pub fn ldmatrix_x4_trans_b16(&mut self, smem_addr: Reg32) -> [Reg32; 4] {
+        let r0 = self.alloc_r();
+        let r1 = self.alloc_r();
+        let r2 = self.alloc_r();
+        let r3 = self.alloc_r();
+        self.emit_raw(format!(
+            "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{{r0}, {r1}, {r2}, {r3}}}, [{smem_addr}];"
+        ));
+        [r0, r1, r2, r3]
+    }
+
+    pub fn cp_async_16b_zfill(&mut self, smem_addr: Reg32, global_addr: Reg64, src_size: Reg32) {
+        self.emit_raw(format!(
+            "cp.async.cg.shared.global [{smem_addr}], [{global_addr}], 16, {src_size};"
+        ));
     }
 
     // --- Commutative atomics & reductions ---

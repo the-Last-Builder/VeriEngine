@@ -411,7 +411,7 @@ impl<'a> LowerCtx<'a> {
 
         // 17. Strict pure-ALU allowlist (ANY other opcode fails closed!).
         if is_allowed_pure_alu(op) {
-            self.update_dataflow(inst, env);
+            self.update_dataflow(inst, env, out);
             return Ok(());
         }
 

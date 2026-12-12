@@ -11,8 +11,8 @@ use verikernel::sim::{SimConfig, simulate_grid, simulate_grid_with_spec};
 use verikernel::smt::SolverMode;
 use verikernel::spec::{
     BufferAccess, BufferElemInvariant, ConcreteInputs, DimBound, LaunchBinding, NumericsMode,
-    NumericsPolicy, OpSpec, ParamSpec, PointwiseOp, ReduceKind, SpecDType, TensorNode,
-    eval_op_spec,
+    NumericsPolicy, OpSpec, ParamSpec, PointwiseOp, ReduceKind, ShapeDimExpr, SpecDType,
+    TensorNode, eval_op_spec,
 };
 use verikernel::verify::{Domain, Verdict, VerifyConfig, verify_ptx};
 
@@ -71,7 +71,8 @@ fn resolve_grid_dim(tok: &str, dims: &BTreeMap<String, usize>) -> u32 {
     if let Ok(v) = tok.trim().parse::<u32>() {
         return v;
     }
-    *dims.get(tok.trim()).expect("resolve grid dim") as u32
+    let expr = ShapeDimExpr::parse(tok).expect("parse grid dim expr");
+    expr.eval(dims).expect("resolve grid dim expr") as u32
 }
 
 fn verify_clean_sim_parity(name: &str, ptx: &str, spec: &OpSpec, launch: &LaunchBinding) {
@@ -160,7 +161,12 @@ fn verify_clean_sim_parity(name: &str, ptx: &str, spec: &OpSpec, launch: &Launch
                                     bytes[i * 2..(i + 1) * 2].copy_from_slice(&h16.to_le_bytes());
                                 }
                                 SpecDType::U32 => {
-                                    let u = (rng.next_u64() % 7) as u32;
+                                    let limit = if bname == "dst_ids" {
+                                        (*dims.get("buckets").unwrap_or(&3) as u64).max(1)
+                                    } else {
+                                        7
+                                    };
+                                    let u = (rng.next_u64() % limit) as u32;
                                     bytes[i * 4..(i + 1) * 4].copy_from_slice(&u.to_le_bytes());
                                 }
                                 _ => {}
@@ -278,8 +284,8 @@ fn adversarial_red_blue_corpus_dual_smt_z3_and_cvc5() {
         serde_json::from_str(&manifest_raw).expect("parse adversarial manifest.json");
     assert_eq!(
         entries.len(),
-        26,
-        "expected 26 red/blue adversarial corpus pairs"
+        30,
+        "expected 30 red/blue adversarial corpus pairs"
     );
 
     let cfg = VerifyConfig::all_domains(SolverMode::Dual);
@@ -340,6 +346,7 @@ fn adversarial_red_blue_corpus_dual_smt_z3_and_cvc5() {
             entry.expected_code.as_str(),
             "NullSlotExcluded"
                 | "U32OffsetNoOverflow"
+                | "Int32AddressOverflow"
                 | "GlobalInBounds2D"
                 | "GlobalAccessDisjoint"
                 | "LoopTerminates"
@@ -1486,6 +1493,8 @@ L_DONE:
             input: "x".to_string(),
             kind: ReduceKind::Sum,
             eps: None,
+            axis: None,
+            keepdims: false,
         }],
     };
     let ptx_one_shfl = r#"
@@ -2161,6 +2170,8 @@ L_DONE:
             out: "out".to_string(),
             table: "table".to_string(),
             indices: "idx".to_string(),
+            axis: None,
+            batch_dims: 0,
         }],
     };
     idx_spec
@@ -2216,7 +2227,7 @@ L_DONE:
             ParamSpec::Buffer {
                 name: "out".to_string(),
                 dtype: SpecDType::F32,
-                shape: vec!["ctas".to_string(), "1".to_string()],
+                shape: vec!["ctas".to_string()],
                 access: BufferAccess::Out,
                 null_slot_protected: false,
                 elem_invariant: None,

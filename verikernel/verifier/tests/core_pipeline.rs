@@ -186,7 +186,7 @@ L_DONE:
         0
     );
 
-    // 2. 32-bit `mul.lo.u32` + `add.u32` before widening MUST preserve U32Offset taint and emit U32OffsetNoOverflow!
+    // 2. 32-bit `mul.lo.u32` + `add.u32` widened via `mul.wide.u32` emits decoupled 1D `Int32NoOverflow`!
     let ptx_u32 = r#"
 .version 8.7
 .target sm_120a
@@ -225,14 +225,40 @@ L_DONE:
     assert_eq!(
         obs32
             .iter()
+            .filter(|o| matches!(o, ArithObligation::Int32NoOverflow { .. }))
+            .count(),
+        1,
+        "32-bit mul.lo/add.u32 operand widened via mul.wide.u32 must emit Int32NoOverflow"
+    );
+
+    // 2b. Direct `cvt.u64.u32` byte offset preserves U32OffsetNoOverflow on global access!
+    let ptx_cvt_u32 = ptx_u32.replace(
+        "mul.wide.u32 %rd2, %r3, 4;",
+        "mul.lo.u32 %r3, %r3, 4;\n    cvt.u64.u32 %rd2, %r3;",
+    );
+    let m32c = parse_ptx(&ptx_cvt_u32).expect("parse");
+    let lowered32c = lower_entry_to_core(&m32c, &vec_add_spec(), &l32).expect("lower");
+    let obs32c = emit_verified_obligations(&lowered32c.core_prog, &lowered32c.launch_contract)
+        .expect("core check");
+    assert_eq!(
+        obs32c
+            .iter()
             .filter(|o| matches!(o, ArithObligation::U32OffsetNoOverflow { .. }))
             .count(),
         1,
-        "32-bit mul.lo/add.u32 offset must emit U32OffsetNoOverflow"
+        "32-bit byte offset widened directly via cvt.u64.u32 must emit U32OffsetNoOverflow"
     );
 
     // 3. 3D null-slot protected `[S, 3, 32]` buffer extracts true outermost slot (not `3 * slot + k`).
     let mut spec3d = vec_add_spec();
+    spec3d.params[0] = ParamSpec::Buffer {
+        name: "x".to_string(),
+        dtype: SpecDType::F32,
+        shape: vec!["rows".to_string(), "3".to_string(), "32".to_string()],
+        access: BufferAccess::In,
+        null_slot_protected: false,
+        elem_invariant: None,
+    };
     spec3d.params[1] = ParamSpec::Buffer {
         name: "y".to_string(),
         dtype: SpecDType::F32,
@@ -656,6 +682,8 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 lhs: "a_dq".to_string(),
                 rhs: "b_dq".to_string(),
                 transpose_rhs: true,
+                lhs_index: None,
+                rhs_index: None,
             },
         ],
     };
@@ -745,6 +773,12 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
             causal: true,
             swa_window: None,
             varlen_cu_seqlens: None,
+            out_lse: None,
+            page_table: None,
+            kv_lens: None,
+            score_softcap: None,
+            score_bias: None,
+            sinks: None,
         }],
     };
     let mut dec_inp = ConcreteInputs::default();
@@ -914,6 +948,8 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
         input: "nonexistent".to_string(),
         kind: ReduceKind::Sum,
         eps: None,
+        axis: None,
+        keepdims: false,
     });
     assert!(bad_spec.validate().is_err());
 }

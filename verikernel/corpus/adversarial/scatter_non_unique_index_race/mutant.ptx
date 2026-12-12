@@ -1,0 +1,41 @@
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry k(
+    .param .u64 vals,
+    .param .u64 dst_ids,
+    .param .u64 accum,
+    .param .u32 n_tokens,
+    .param .u32 n_buckets
+) {
+    .reg .pred %p<3>;
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<12>;
+    .reg .f32 %f<4>;
+    ld.param.u64 %rd0, [vals];
+    ld.param.u64 %rd1, [dst_ids];
+    ld.param.u64 %rd2, [accum];
+    ld.param.u32 %r0, [n_tokens];
+    ld.param.u32 %r1, [n_buckets];
+    mov.u32 %r2, %ctaid.x;
+    setp.ge.u32 %p0, %r2, %r0;
+    @%p0 bra L_DONE;
+    mul.wide.u32 %rd3, %r2, 4;
+    add.u64 %rd4, %rd1, %rd3;
+    ld.global.u32 %r3, [%rd4];
+    setp.ge.u32 %p1, %r3, %r1;
+    @%p1 bra L_DONE;
+    mov.u32 %r4, %tid.x;
+    mul.wide.u32 %rd5, %r2, 128;
+    mad.wide.u32 %rd6, %r4, 4, %rd5;
+    add.u64 %rd7, %rd0, %rd6;
+    mul.wide.u32 %rd8, %r3, 128;
+    mad.wide.u32 %rd9, %r4, 4, %rd8;
+    add.u64 %rd10, %rd2, %rd9;
+    ld.global.f32 %f0, [%rd7];
+    ld.global.f32 %f1, [%rd10];
+    add.f32 %f2, %f1, %f0;
+    st.global.f32 [%rd10], %f2;
+L_DONE:
+    ret;
+}

@@ -94,7 +94,8 @@ impl<'a> LowerCtx<'a> {
                 {
                     for &sidx in setup_stmts {
                         if let Some(setup) = inst_at(self.entry, sidx) {
-                            self.update_dataflow(setup, env);
+                            let mut scratch = Vec::new();
+                            self.update_dataflow(setup, env, &mut scratch);
                         }
                     }
                     if let Some(try_wait) = inst_at(self.entry, *try_wait_stmt) {
@@ -205,6 +206,52 @@ impl<'a> LowerCtx<'a> {
         }
         self.path_guards.truncate(region_guard_mark);
         Ok(())
+    }
+
+    fn link_ring_stage_to_iv(&mut self, b: &LoopBound, s0: u32, n_stages: i64, init_val: i64) {
+        if n_stages < 2 {
+            return;
+        }
+        let iv_uniformity = self
+            .var_table
+            .get(b.iv_var_id)
+            .map(|v| v.uniformity)
+            .unwrap_or(VarUniformity::Thread);
+        if iv_uniformity > VarUniformity::Cta {
+            return;
+        }
+        let Some(n_step) = b.step.checked_mul(n_stages) else {
+            return;
+        };
+        let q_id = self
+            .var_table
+            .fresh("loop_stage_q", iv_uniformity, Some(0), None, None);
+        let q_expr = expr_var(q_id, b.iv_scope);
+        let s0_expr = expr_var(s0, VarScope::CtaUniform);
+        let rem_expr = if init_val == 0 {
+            s0_expr
+        } else {
+            let r_id = self.var_table.intern_ite(
+                "loop_stage_rem",
+                VarUniformity::Cta,
+                Some(0),
+                Some(n_stages - 1),
+                LinearCmp {
+                    lhs: s0_expr.duplicate(),
+                    op: CmpOp::Ge,
+                    rhs: expr_const(init_val),
+                },
+                expr_sub(&s0_expr, &expr_const(init_val)),
+                expr_add(&s0_expr, &expr_const(n_stages - init_val)),
+            );
+            expr_var(r_id, VarScope::CtaUniform)
+        };
+        let rhs = expr_add(
+            &expr_add(&b.init, &expr_scale(&q_expr, n_step)),
+            &expr_scale(&rem_expr, b.step),
+        );
+        self.var_table
+            .add_equality(expr_var(b.iv_var_id, b.iv_scope), rhs);
     }
 
     fn link_toggle_to_iv(&mut self, b: &LoopBound, tv: u32, init_val: i64) {
@@ -345,7 +392,8 @@ impl<'a> LowerCtx<'a> {
             } => {
                 for sidx in setup_stmts {
                     if let Some(setup) = inst_at(self.entry, sidx) {
-                        self.update_dataflow(setup, env);
+                        let mut scratch = Vec::new();
+                        self.update_dataflow(setup, env, &mut scratch);
                     }
                 }
                 if let Some(try_wait) = inst_at(self.entry, try_wait_stmt) {
@@ -375,14 +423,22 @@ impl<'a> LowerCtx<'a> {
                     }
                 };
 
-                let (induction_vars, iv_candidates, all_loop_iv_ids, toggle_candidates) = self
+                let (
+                    induction_vars,
+                    iv_candidates,
+                    all_loop_iv_ids,
+                    toggle_candidates,
+                    stage_var_shifts,
+                    ring_stage_links,
+                ) = self
                     .prepare_loop_induction_env(cfg, header, body_start, loop_nodes, env, false);
 
                 let repr_mark = self.setp_cmp_reprs.len();
                 let mut body_env = env.clone();
                 // Header instructions were already validated as pure ALU/`setp` by `cfg.rs`.
                 for inst in hdr_bb.insts(self.entry) {
-                    self.update_dataflow(inst, &mut body_env);
+                    let mut scratch = Vec::new();
+                    self.update_dataflow(inst, &mut body_env, &mut scratch);
                 }
 
                 let (site_id, cont_pred, loop_cond) = match &hdr_bb.term {
@@ -415,6 +471,8 @@ impl<'a> LowerCtx<'a> {
                     }
                 };
 
+                let ring_cycles =
+                    collect_ring_cycles(&stage_var_shifts, &ring_stage_links, &toggle_candidates);
                 let toggle_var = toggle_candidates.first().copied();
                 let loop_bound = extract_loop_bound(
                     &cont_pred,
@@ -422,11 +480,17 @@ impl<'a> LowerCtx<'a> {
                     &iv_candidates,
                     &all_loop_iv_ids,
                     toggle_var.map(|(v, _)| v),
+                    stage_var_shifts,
                 );
                 self.setp_cmp_reprs.truncate(repr_mark);
 
-                if let (Some(b), Some((tv, init_val))) = (&loop_bound, toggle_var) {
-                    self.link_toggle_to_iv(b, tv, init_val);
+                if let Some(b) = &loop_bound {
+                    if let Some((tv, init_val)) = toggle_var {
+                        self.link_toggle_to_iv(b, tv, init_val);
+                    }
+                    for &(s0, n_stages, init_val) in &ring_stage_links {
+                        self.link_ring_stage_to_iv(b, s0, n_stages, init_val);
+                    }
                 }
 
                 let cond_cmp = if loop_cond.when_true.len() == 1 {
@@ -442,6 +506,7 @@ impl<'a> LowerCtx<'a> {
                         exit_bb,
                         cond: cond_cmp,
                         induction_vars,
+                        ring_cycles,
                     },
                 );
 
@@ -474,8 +539,14 @@ impl<'a> LowerCtx<'a> {
                 exit_bb,
                 header_has_exit: false,
             } => {
-                let (induction_vars, iv_candidates, all_loop_iv_ids, toggle_candidates) =
-                    self.prepare_loop_induction_env(cfg, header, header, loop_nodes, env, true);
+                let (
+                    induction_vars,
+                    iv_candidates,
+                    all_loop_iv_ids,
+                    toggle_candidates,
+                    stage_var_shifts,
+                    ring_stage_links,
+                ) = self.prepare_loop_induction_env(cfg, header, header, loop_nodes, env, true);
 
                 let repr_mark = self.setp_cmp_reprs.len();
                 let mut body_env = env.clone();
@@ -525,6 +596,8 @@ impl<'a> LowerCtx<'a> {
                     }
                 };
 
+                let ring_cycles =
+                    collect_ring_cycles(&stage_var_shifts, &ring_stage_links, &toggle_candidates);
                 let toggle_var = toggle_candidates.first().copied();
                 let mut loop_bound = extract_loop_bound(
                     &cont_pred,
@@ -532,12 +605,16 @@ impl<'a> LowerCtx<'a> {
                     &iv_candidates,
                     &all_loop_iv_ids,
                     toggle_var.map(|(v, _)| v),
+                    stage_var_shifts,
                 );
                 self.setp_cmp_reprs.truncate(repr_mark);
 
                 if let Some(ref mut b) = loop_bound {
                     if let Some((tv, init_val)) = toggle_var {
                         self.link_toggle_to_iv(b, tv, init_val);
+                    }
+                    for &(s0, n_stages, init_val) in &ring_stage_links {
+                        self.link_ring_stage_to_iv(b, s0, n_stages, init_val);
                     }
                     if let Some(bg) = build_do_while_body_guard(b)
                         && self.should_attach_do_while_body_guard(b, &bg, &loop_body)
@@ -565,6 +642,7 @@ impl<'a> LowerCtx<'a> {
                         exit_bb,
                         cond: cond_cmp,
                         induction_vars,
+                        ring_cycles,
                     },
                 );
 
@@ -604,13 +682,27 @@ impl<'a> LowerCtx<'a> {
                     }
                 };
 
-                let (induction_vars, iv_candidates, all_loop_iv_ids, toggle_candidates) = self
-                    .prepare_loop_induction_env(cfg, header, hdr_body_bb, loop_nodes, env, false);
+                let (
+                    induction_vars,
+                    iv_candidates,
+                    all_loop_iv_ids,
+                    toggle_candidates,
+                    stage_var_shifts,
+                    ring_stage_links,
+                ) = self.prepare_loop_induction_env(
+                    cfg,
+                    header,
+                    hdr_body_bb,
+                    loop_nodes,
+                    env,
+                    false,
+                );
 
                 let repr_mark = self.setp_cmp_reprs.len();
                 let mut body_env = env.clone();
                 for inst in hdr_bb.insts(self.entry) {
-                    self.update_dataflow(inst, &mut body_env);
+                    let mut scratch = Vec::new();
+                    self.update_dataflow(inst, &mut body_env, &mut scratch);
                 }
 
                 let (hdr_site_id, hdr_cont_pred, hdr_loop_cond) = match &hdr_bb.term {
@@ -640,6 +732,8 @@ impl<'a> LowerCtx<'a> {
                     }
                 };
 
+                let ring_cycles =
+                    collect_ring_cycles(&stage_var_shifts, &ring_stage_links, &toggle_candidates);
                 let toggle_var = toggle_candidates.first().copied();
                 let hdr_bound = extract_loop_bound(
                     &hdr_cont_pred,
@@ -647,6 +741,7 @@ impl<'a> LowerCtx<'a> {
                     &iv_candidates,
                     &all_loop_iv_ids,
                     toggle_var.map(|(v, _)| v),
+                    stage_var_shifts,
                 );
                 self.setp_cmp_reprs.truncate(repr_mark);
 
@@ -658,6 +753,9 @@ impl<'a> LowerCtx<'a> {
                 };
                 if let Some((tv, init_val)) = toggle_var {
                     self.link_toggle_to_iv(bound_ref, tv, init_val);
+                }
+                for &(s0, n_stages, init_val) in &ring_stage_links {
+                    self.link_ring_stage_to_iv(bound_ref, s0, n_stages, init_val);
                 }
 
                 let gmark = self.path_guards.len();
@@ -697,6 +795,7 @@ impl<'a> LowerCtx<'a> {
                         exit_bb,
                         cond: cond_cmp,
                         induction_vars,
+                        ring_cycles,
                     },
                 );
 
@@ -726,13 +825,17 @@ impl<'a> LowerCtx<'a> {
         Vec<LoopIvCandidate>,
         BTreeSet<u32>,
         Vec<(u32, i64)>,
+        Vec<(u32, u32)>,
+        Vec<(u32, i64, i64)>,
     ) {
         let mut recorded_ivs: BTreeMap<String, (LinearExpr, i64, u32)> = BTreeMap::new();
         let mut iv_candidates: Vec<LoopIvCandidate> = Vec::new();
         let mut all_loop_iv_ids: BTreeSet<u32> = BTreeSet::new();
         let mut toggle_candidates: Vec<(u32, i64)> = Vec::new();
         let mut step_by_reg: BTreeMap<String, Option<(i64, Option<IvRepr>)>> = BTreeMap::new();
+        let mut sym_step_by_reg: BTreeMap<String, Option<String>> = BTreeMap::new();
         let mut parity_toggles: BTreeMap<String, Option<u32>> = BTreeMap::new();
+        let mut ring_mods: BTreeMap<String, Option<i64>> = BTreeMap::new();
         let mut all_modified_regs: BTreeSet<String> = BTreeSet::new();
         let mut all_modified_preds: BTreeSet<String> = BTreeSet::new();
         let mut uncond_only: BTreeMap<String, bool> = BTreeMap::new();
@@ -741,23 +844,59 @@ impl<'a> LowerCtx<'a> {
             compute_uncond_body_blocks(cfg, header, body_start, loop_nodes, include_header);
 
         for &n in loop_nodes {
-            // Track single-block SSA renames (`add/sub %tmp, %r, c; mov %r, %tmp` and
-            // `xor %tmp, %r, 1; mov %r, %tmp`) in unconditional blocks.
+            // Track single-block SSA renames (`add/sub %tmp, %r, c; mov %r, %tmp`,
+            // `xor %tmp, %r, 1; mov %r, %tmp`, and N-stage ring wraps `rem`/`and`/`selp`).
             let mut ssa_delta: BTreeMap<String, (String, i64, Option<IvRepr>)> = BTreeMap::new();
             let mut ssa_xor1: BTreeMap<String, String> = BTreeMap::new();
+            // Maps predicate `%p` -> `(stage_reg, n_stages, wrap_when_true)` for `selp`-wrapped rings.
+            let mut ring_cmp_preds: BTreeMap<String, (String, i64, bool)> = BTreeMap::new();
             let block_uncond = uncond_blocks.contains(&n);
             for inst in cfg.blocks[n].insts(self.entry) {
                 let Some(dst_op) = inst.operands.first() else {
                     continue;
                 };
                 if inst.opcode == "setp" || inst.has_modifier("pred") {
+                    if inst.opcode == "setp"
+                        && inst.guard.is_none()
+                        && block_uncond
+                        && let Operand::Reg(pdst) = dst_op
+                    {
+                        ring_cmp_preds.remove(pdst);
+                        if let (Some(Operand::Reg(lhs_r)), Some(Operand::ImmInt(c))) =
+                            (inst.operands.get(1), inst.operands.get(2))
+                        {
+                            let is_eq_ge = inst.has_modifier("eq") || inst.has_modifier("ge");
+                            let is_lt = inst.has_modifier("lt");
+                            if let Some((orig, 1, _)) = ssa_delta.get(lhs_r)
+                                && (2..=4).contains(c)
+                            {
+                                if is_eq_ge {
+                                    ring_cmp_preds.insert(pdst.clone(), (orig.clone(), *c, true));
+                                } else if is_lt {
+                                    ring_cmp_preds.insert(pdst.clone(), (orig.clone(), *c, false));
+                                }
+                            } else if (1..=15).contains(c) {
+                                let n_st = *c + 1;
+                                if is_eq_ge {
+                                    ring_cmp_preds
+                                        .insert(pdst.clone(), (lhs_r.clone(), n_st, true));
+                                } else if is_lt {
+                                    ring_cmp_preds
+                                        .insert(pdst.clone(), (lhs_r.clone(), n_st, false));
+                                }
+                            }
+                        }
+                    }
                     collect_dst_names(dst_op, &mut all_modified_preds);
                     continue;
                 }
                 match dst_op {
                     Operand::Reg(dst) => {
+                        let prev_ssa_delta = ssa_delta.clone();
+                        let prev_ring_cmp_preds = ring_cmp_preds.clone();
                         ssa_delta.retain(|k, (src, _, _)| k != dst && src != dst);
                         ssa_xor1.retain(|k, src| k != dst && src != dst);
+                        ring_cmp_preds.retain(|_, (src, _, _)| src != dst);
 
                         all_modified_regs.insert(dst.clone());
                         let is_uncond_inst = inst.guard.is_none() && block_uncond;
@@ -776,11 +915,15 @@ impl<'a> LowerCtx<'a> {
                                 if s == dst && is_uncond_inst {
                                     record_parity_toggle(&mut parity_toggles, dst);
                                     step_by_reg.insert(dst.clone(), None);
+                                    sym_step_by_reg.insert(dst.clone(), None);
+                                    ring_mods.insert(dst.clone(), None);
                                     continue;
                                 } else if block_uncond && s != dst {
                                     ssa_xor1.insert(dst.clone(), s.clone());
                                     parity_toggles.insert(dst.clone(), None);
                                     step_by_reg.insert(dst.clone(), None);
+                                    sym_step_by_reg.insert(dst.clone(), None);
+                                    ring_mods.insert(dst.clone(), None);
                                     continue;
                                 }
                             }
@@ -795,15 +938,81 @@ impl<'a> LowerCtx<'a> {
                         {
                             record_parity_toggle(&mut parity_toggles, dst);
                             step_by_reg.insert(dst.clone(), None);
+                            sym_step_by_reg.insert(dst.clone(), None);
+                            ring_mods.insert(dst.clone(), None);
                             continue;
                         }
 
+                        // Detect N-stage ring counter wraparound (`2 <= N <= 4`, matching `verikernel-core`):
+                        // `rem.{u32,s32} r, tmp, N`, `and.b32 r, tmp, N-1` (pow2), or `selp r, 0, tmp, p`.
+                        if is_uncond_inst {
+                            let mut matched_ring: Option<i64> = None;
+                            if inst.opcode == "rem"
+                                && let (Some(Operand::Reg(tmp)), Some(Operand::ImmInt(n_st))) =
+                                    (inst.operands.get(1), inst.operands.get(2))
+                                && (2..=4).contains(n_st)
+                                && prev_ssa_delta
+                                    .get(tmp)
+                                    .is_some_and(|(orig, d, _)| orig == dst && *d == 1)
+                            {
+                                matched_ring = Some(*n_st);
+                            } else if inst.opcode == "and"
+                                && let (Some(Operand::Reg(tmp)), Some(Operand::ImmInt(mask))) =
+                                    (inst.operands.get(1), inst.operands.get(2))
+                                && *mask >= 1
+                                && ((*mask + 1) as u64).is_power_of_two()
+                                && (2..=4).contains(&(*mask + 1))
+                                && prev_ssa_delta
+                                    .get(tmp)
+                                    .is_some_and(|(orig, d, _)| orig == dst && *d == 1)
+                            {
+                                matched_ring = Some(*mask + 1);
+                            } else if inst.opcode == "selp"
+                                && let (Some(op1), Some(op2), Some(Operand::Reg(preg))) = (
+                                    inst.operands.get(1),
+                                    inst.operands.get(2),
+                                    inst.operands.get(3),
+                                )
+                                && let Some((orig_r, n_st, wrap_on_true)) =
+                                    prev_ring_cmp_preds.get(preg)
+                                && orig_r == dst
+                            {
+                                let (zero_op, next_op) = if *wrap_on_true {
+                                    (op1, op2)
+                                } else {
+                                    (op2, op1)
+                                };
+                                let is_zero = matches!(zero_op, Operand::ImmInt(0));
+                                let is_next = match next_op {
+                                    Operand::Reg(tmp) => prev_ssa_delta
+                                        .get(tmp)
+                                        .is_some_and(|(o, d, _)| o == dst && *d == 1),
+                                    _ => false,
+                                };
+                                if is_zero && is_next {
+                                    matched_ring = Some(*n_st);
+                                }
+                            }
+                            if let Some(n_st) = matched_ring {
+                                ring_mods
+                                    .entry(dst.clone())
+                                    .and_modify(|prev| *prev = None)
+                                    .or_insert(Some(n_st));
+                                parity_toggles.insert(dst.clone(), None);
+                                step_by_reg.insert(dst.clone(), None);
+                                sym_step_by_reg.insert(dst.clone(), None);
+                                continue;
+                            }
+                        }
+
                         parity_toggles.insert(dst.clone(), None);
+                        ring_mods.insert(dst.clone(), None);
 
                         if inst.guard.is_none() && is_integer_ptx_inst(inst) {
                             let upd_repr = parse_iv_repr(inst);
                             let mut matched_self: Option<i64> = None;
                             let mut matched_ssa: Option<(String, i64)> = None;
+                            let mut matched_sym_self: Option<String> = None;
 
                             if inst.opcode == "add" {
                                 match (inst.operands.get(1), inst.operands.get(2)) {
@@ -813,6 +1022,15 @@ impl<'a> LowerCtx<'a> {
                                             matched_self = Some(*c);
                                         } else if block_uncond {
                                             matched_ssa = Some((s.clone(), *c));
+                                        }
+                                    }
+                                    (Some(Operand::Reg(s1)), Some(Operand::Reg(s2)))
+                                        if is_uncond_inst =>
+                                    {
+                                        if s1 == dst && s2 != dst {
+                                            matched_sym_self = Some(s2.clone());
+                                        } else if s2 == dst && s1 != dst {
+                                            matched_sym_self = Some(s1.clone());
                                         }
                                     }
                                     _ => {}
@@ -830,27 +1048,39 @@ impl<'a> LowerCtx<'a> {
                             } else if inst.opcode == "mov"
                                 && block_uncond
                                 && let Some(Operand::Reg(tmp)) = inst.operands.get(1)
-                                && let Some((orig_src, delta, tmp_repr)) = ssa_delta.get(tmp)
+                                && let Some((orig_src, delta, tmp_repr)) = prev_ssa_delta.get(tmp)
                                 && orig_src == dst
                             {
                                 let d = *delta;
                                 let r = *tmp_repr;
                                 record_iv_step(&mut step_by_reg, dst, d, r);
+                                sym_step_by_reg.insert(dst.clone(), None);
                                 continue;
                             }
 
                             if let Some(step) = matched_self {
                                 record_iv_step(&mut step_by_reg, dst, step, upd_repr);
+                                sym_step_by_reg.insert(dst.clone(), None);
+                                continue;
+                            }
+                            if let Some(sym_reg) = matched_sym_self {
+                                sym_step_by_reg
+                                    .entry(dst.clone())
+                                    .and_modify(|prev| *prev = None)
+                                    .or_insert(Some(sym_reg));
+                                step_by_reg.insert(dst.clone(), None);
                                 continue;
                             }
                             if let Some((src_reg, delta)) = matched_ssa {
                                 ssa_delta.insert(dst.clone(), (src_reg, delta, upd_repr));
                                 step_by_reg.insert(dst.clone(), None);
+                                sym_step_by_reg.insert(dst.clone(), None);
                                 continue;
                             }
                         }
 
                         step_by_reg.insert(dst.clone(), None);
+                        sym_step_by_reg.insert(dst.clone(), None);
                     }
                     other => {
                         collect_dst_names(other, &mut all_modified_regs);
@@ -868,11 +1098,84 @@ impl<'a> LowerCtx<'a> {
             );
         }
 
-        for reg in all_modified_regs {
-            let uncond = uncond_only.get(&reg).copied().unwrap_or(false);
+        // First group N-stage ring counters by modulus `N` so multiple counters of the same ring
+        // (e.g., `read_stage` init=0 and `write_stage` init=2 mod 3) share one closed `N`-cycle.
+        let mut ring_groups: BTreeMap<i64, Vec<(String, i64)>> = BTreeMap::new();
+        let mut handled_ring_regs: BTreeSet<String> = BTreeSet::new();
+        for reg in &all_modified_regs {
+            let uncond = uncond_only.get(reg).copied().unwrap_or(false);
             if uncond
-                && parity_toggles.get(&reg) == Some(&Some(1))
-                && let Some((init_e, _)) = env.regs.get(&reg).and_then(|v| self.sym_as_linear(v))
+                && let Some(Some(n_st)) = ring_mods.get(reg).copied()
+                && let Some((init_e, _)) = env.regs.get(reg).and_then(|v| self.sym_as_linear(v))
+                && let Some(init_c) = expr_as_const(&init_e)
+                && init_c >= 0
+                && init_c < n_st
+            {
+                ring_groups
+                    .entry(n_st)
+                    .or_default()
+                    .push((reg.clone(), init_c));
+                handled_ring_regs.insert(reg.clone());
+            }
+        }
+        let mut stage_var_shifts: Vec<(u32, u32)> = Vec::new();
+        let mut ring_stage_links: Vec<(u32, i64, i64)> = Vec::new();
+        for (n_st, members) in ring_groups {
+            let Some(&(_, init_0)) = members.first() else {
+                continue;
+            };
+            let mut cycle_vars: Vec<u32> = Vec::with_capacity(n_st as usize);
+            let s0 = self.var_table.fresh(
+                "loop_stage",
+                VarUniformity::Cta,
+                Some(0),
+                Some(n_st - 1),
+                None,
+            );
+            cycle_vars.push(s0);
+            for k in 1..(n_st as usize) {
+                let prev_e = expr_var(cycle_vars[k - 1], VarScope::CtaUniform);
+                let sk = self.var_table.intern_ite(
+                    "loop_stage_prev",
+                    VarUniformity::Cta,
+                    Some(0),
+                    Some(n_st - 1),
+                    LinearCmp {
+                        lhs: prev_e.duplicate(),
+                        op: CmpOp::Eq,
+                        rhs: expr_const(0),
+                    },
+                    expr_const(n_st - 1),
+                    expr_sub(&prev_e, &expr_const(1)),
+                );
+                cycle_vars.push(sk);
+            }
+            for k in 0..(n_st as usize) {
+                let next_k = (k + 1) % (n_st as usize);
+                stage_var_shifts.push((cycle_vars[k], cycle_vars[next_k]));
+            }
+            ring_stage_links.push((s0, n_st, init_0));
+            for (reg_name, init_j) in members {
+                let idx = (init_0 - init_j).rem_euclid(n_st) as usize;
+                env.regs.insert(
+                    reg_name,
+                    SymVal::Linear {
+                        expr: expr_var(cycle_vars[idx], VarScope::CtaUniform),
+                        width: verikernel_core::ir::AddrWidth::U64Offset,
+                    },
+                );
+            }
+        }
+
+        let pre_loop_regs = env.regs.clone();
+        for reg in &all_modified_regs {
+            if handled_ring_regs.contains(reg) {
+                continue;
+            }
+            let uncond = uncond_only.get(reg).copied().unwrap_or(false);
+            if uncond
+                && parity_toggles.get(reg) == Some(&Some(1))
+                && let Some((init_e, _)) = env.regs.get(reg).and_then(|v| self.sym_as_linear(v))
                 && let Some(init_c @ (0 | 1)) = expr_as_const(&init_e)
             {
                 let tv =
@@ -880,7 +1183,7 @@ impl<'a> LowerCtx<'a> {
                         .fresh("loop_toggle", VarUniformity::Cta, Some(0), Some(1), None);
                 toggle_candidates.push((tv, init_c));
                 env.regs.insert(
-                    reg,
+                    reg.clone(),
                     SymVal::ParityToggle {
                         var_id: tv,
                         flipped: init_c != 0,
@@ -888,12 +1191,16 @@ impl<'a> LowerCtx<'a> {
                 );
                 continue;
             }
-            let prev = env.regs.get(&reg).cloned();
-            if let Some(Some((step, upd_repr))) = step_by_reg.get(&reg).copied()
+            let prev = env.regs.get(reg).cloned();
+            if let Some(Some((step, upd_repr))) = step_by_reg.get(reg).copied()
                 && step != 0
             {
-                match prev {
+                match prev.clone() {
                     Some(SymVal::Linear {
+                        expr: init_e,
+                        width: init_w,
+                    })
+                    | Some(SymVal::WidenedLinear {
                         expr: init_e,
                         width: init_w,
                     }) => {
@@ -958,7 +1265,7 @@ impl<'a> LowerCtx<'a> {
                         }
                         recorded_ivs.insert(reg.clone(), (init_e, step, iv));
                         env.regs.insert(
-                            reg,
+                            reg.clone(),
                             SymVal::Linear {
                                 expr: expr_var(iv, scope),
                                 width: init_w,
@@ -968,12 +1275,27 @@ impl<'a> LowerCtx<'a> {
                     }
                     Some(SymVal::GlobalPtr {
                         buf_id,
-                        byte_offset: Some(bo),
+                        byte_offset,
                         row_col,
+                        nd_coords,
                         addr_width,
                         slot_expr,
                     }) => {
-                        let scope = expr_scope(&bo);
+                        let elem_b = i64::from(
+                            self.buffers_by_id
+                                .get(&buf_id)
+                                .map(|m| m.elem_bytes)
+                                .unwrap_or(1),
+                        );
+                        let scope = byte_offset
+                            .as_ref()
+                            .map(expr_scope)
+                            .or_else(|| {
+                                row_col.as_ref().map(|(r, c)| {
+                                    crate::ptx::sym::combine_scopes(expr_scope(r), expr_scope(c))
+                                })
+                            })
+                            .unwrap_or(VarScope::ThreadLocal);
                         let iter_var = self.var_table.fresh(
                             "ptr_iter",
                             VarUniformity::from_scope(scope),
@@ -983,39 +1305,92 @@ impl<'a> LowerCtx<'a> {
                         );
                         all_loop_iv_ids.insert(iter_var);
                         let delta = expr_scale(&expr_var(iter_var, scope), step);
-                        let next_off = expr_add(&bo, &delta);
-                        let elem_b = i64::from(
-                            self.buffers_by_id
-                                .get(&buf_id)
-                                .map(|m| m.elem_bytes)
-                                .unwrap_or(1),
-                        );
+                        let next_off = byte_offset.map(|bo| expr_add(&bo, &delta));
                         let next_rc = row_col.and_then(|(r, c)| {
                             expr_div_exact(&delta, elem_b).map(|dc| (r, expr_add(&c, &dc)))
                         });
-                        env.regs.insert(
-                            reg,
-                            SymVal::GlobalPtr {
-                                buf_id,
-                                byte_offset: Some(next_off),
-                                row_col: next_rc,
-                                addr_width,
-                                slot_expr,
-                            },
-                        );
-                        continue;
+                        let next_nd = nd_coords.and_then(|mut cs| {
+                            let dc = expr_div_exact(&delta, elem_b)?;
+                            if let Some(last) = cs.last_mut() {
+                                *last = expr_add(last, &dc);
+                                Some(cs)
+                            } else {
+                                None
+                            }
+                        });
+                        if next_off.is_some() || next_rc.is_some() || next_nd.is_some() {
+                            env.regs.insert(
+                                reg.clone(),
+                                SymVal::GlobalPtr {
+                                    buf_id,
+                                    byte_offset: next_off,
+                                    row_col: next_rc,
+                                    nd_coords: next_nd,
+                                    addr_width,
+                                    slot_expr,
+                                },
+                            );
+                            continue;
+                        }
                     }
                     _ => {}
                 }
             }
+            // Symbolic-stride `GlobalPtr` induction: `add.u64 %ptr, %ptr, %stride_reg` where
+            // `%stride_reg` is loop-invariant and equals `C * dim_cols_var * elem_bytes`.
+            if let Some(Some(sym_step_reg)) = sym_step_by_reg.get(reg)
+                && !all_modified_regs.contains(sym_step_reg)
+                && let Some(SymVal::GlobalPtr {
+                    buf_id,
+                    byte_offset: None,
+                    row_col: Some((r, c)),
+                    nd_coords: None,
+                    addr_width,
+                    slot_expr,
+                }) = prev.clone()
+                && let Some(meta) = self.buffers_by_id.get(&buf_id)
+                && let Some(stride_var) = meta.dim_cols_var
+                && let Some(step_val) = pre_loop_regs.get(sym_step_reg)
+                && let Some((step_e, _)) = self.sym_as_linear(step_val)
+                && step_e.constant == 0
+                && step_e.terms.len() == 1
+                && step_e.terms[0].var_id == stride_var
+                && step_e.terms[0].coeff % i64::from(meta.elem_bytes.max(1)) == 0
+            {
+                let row_step = step_e.terms[0].coeff / i64::from(meta.elem_bytes.max(1));
+                let scope = crate::ptx::sym::combine_scopes(expr_scope(&r), expr_scope(&c));
+                let iter_var = self.var_table.fresh(
+                    "ptr_row_iter",
+                    VarUniformity::from_scope(scope),
+                    Some(0),
+                    None,
+                    None,
+                );
+                all_loop_iv_ids.insert(iter_var);
+                let next_r = expr_add(&r, &expr_scale(&expr_var(iter_var, scope), row_step));
+                env.regs.insert(
+                    reg.clone(),
+                    SymVal::GlobalPtr {
+                        buf_id,
+                        byte_offset: None,
+                        row_col: Some((next_r, c)),
+                        nd_coords: None,
+                        addr_width,
+                        slot_expr,
+                    },
+                );
+                continue;
+            }
             let scope = sym_scope_opt(prev.as_ref());
-            env.regs.insert(reg, SymVal::Opaque { scope });
+            env.regs.insert(reg.clone(), SymVal::Opaque { scope });
         }
         (
             recorded_ivs,
             iv_candidates,
             all_loop_iv_ids,
             toggle_candidates,
+            stage_var_shifts,
+            ring_stage_links,
         )
     }
 
@@ -1309,6 +1684,20 @@ fn stmts_mention_var(stmts: &[CoreStmt], var_id: u32) -> bool {
                 let hit = match inst {
                     CoreInst::GlobalLoad { row, col, .. } => {
                         expr_mentions_var(row, var_id) || expr_mentions_var(col, var_id)
+                    }
+                    CoreInst::GlobalLoadNd { coords, .. } => {
+                        coords.iter().any(|c| expr_mentions_var(c, var_id))
+                    }
+                    CoreInst::GlobalStoreNd {
+                        coords, slot_expr, ..
+                    } => {
+                        coords.iter().any(|c| expr_mentions_var(c, var_id))
+                            || slot_expr
+                                .as_ref()
+                                .is_some_and(|s| expr_mentions_var(s, var_id))
+                    }
+                    CoreInst::Int32Check { check_expr, .. } => {
+                        expr_mentions_var(check_expr, var_id)
                     }
                     CoreInst::GlobalStore {
                         row,
@@ -1710,12 +2099,39 @@ fn build_do_while_body_guard(b: &LoopBound) -> Option<LinearCmp> {
     }
 }
 
+fn collect_ring_cycles(
+    stage_var_shifts: &[(u32, u32)],
+    ring_stage_links: &[(u32, i64, i64)],
+    toggle_candidates: &[(u32, i64)],
+) -> Vec<(Vec<u32>, i64, i64)> {
+    let shift_map: BTreeMap<u32, u32> = stage_var_shifts.iter().copied().collect();
+    let mut out = Vec::new();
+    for &(s0, n_st, init_0) in ring_stage_links {
+        let mut cycle = vec![s0];
+        let mut cur = s0;
+        for _ in 1..(n_st as usize) {
+            if let Some(&next) = shift_map.get(&cur) {
+                cycle.push(next);
+                cur = next;
+            } else {
+                break;
+            }
+        }
+        out.push((cycle, n_st, init_0));
+    }
+    for &(tv, init_c) in toggle_candidates {
+        out.push((vec![tv], 2, init_c));
+    }
+    out
+}
+
 fn extract_loop_bound(
     cont_pred: &PredVal,
     cmp_reprs: &[(LinearCmp, Option<IvRepr>)],
     iv_candidates: &[LoopIvCandidate],
     all_loop_iv_ids: &BTreeSet<u32>,
     toggle_var_id: Option<u32>,
+    stage_var_shifts: Vec<(u32, u32)>,
 ) -> Option<LoopBound> {
     let mut conjuncts = Vec::new();
     collect_pred_conjuncts(cont_pred, &mut conjuncts);
@@ -1819,6 +2235,7 @@ fn extract_loop_bound(
                 max_repr,
                 body_guard: None,
                 toggle_var_id,
+                stage_var_shifts,
             });
         }
     }

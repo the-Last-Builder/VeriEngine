@@ -1,7 +1,8 @@
 //! Quantifier-free constructive affine inverse output coverage verification (`QF_LIA` in
-//! `Z3 ∧ CVC5`) for dense global-store and TMA-store `Out` buffers.
+//! `Z3 ∧ CVC5`) for 1D/2D/N-D dense global-store, multi-warp MMA tile-store, TMA-store
+//! (ranks `1..=5`), and `Scatter` source-domain outputs.
 
-use super::algebra::LinKey;
+use super::expr::{IdxAtom, IdxExpr};
 use crate::ptx::VarTable;
 use crate::ptx::lower::{GlobalSiteMeta, LoweredKernel, TmaSiteMeta};
 use crate::ptx::sym::expr_as_const;
@@ -13,12 +14,15 @@ use crate::spec::LaunchBinding;
 use crate::verify::{Domain, FailureDiagnostic};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use verikernel_core::ir::BufferContract;
+use verikernel_core::ir::{BufferContract, LinearExpr};
 
+/// Verifies full dense coverage of an `Out` buffer across its N-D (or 2D `BufferContract`) shape
+/// using quantifier-free constructive inverse witnesses in `QF_LIA` (`Z3 ∧ CVC5`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verify_dense_output_coverage_qf_lia(
     out_name: &str,
     bc: &BufferContract,
+    nd_dims: Option<&[LinearExpr]>,
     store_sites: &[(u32, &GlobalSiteMeta)],
     lowered: &LoweredKernel,
     launch: &LaunchBinding,
@@ -32,11 +36,26 @@ pub(super) fn verify_dense_output_coverage_qf_lia(
         .first()
         .map(|&(site_id, _)| lowered.origins.source_line(site_id))
         .unwrap_or(1);
-    let dim_rows_smt = fmt_linear_expr(&bc.dim_rows, "");
-    let dim_cols_smt = fmt_linear_expr(&bc.dim_cols, "");
 
-    // Build constructive witness bindings mapping arbitrary `(r_cov, c_cov)` to launch vars.
-    let Some(binding_stmts) = build_constructive_inverse(store_sites, bc, vars, launch) else {
+    let site_rank = store_sites
+        .first()
+        .map(|&(_, s)| s.coords.len())
+        .unwrap_or(2);
+    let dims: Vec<LinearExpr> = if let Some(nd) = nd_dims
+        && nd.len() == site_rank
+    {
+        nd.iter().map(LinearExpr::duplicate).collect()
+    } else if site_rank == 1 {
+        vec![bc.dim_cols.duplicate()]
+    } else {
+        vec![bc.dim_rows.duplicate(), bc.dim_cols.duplicate()]
+    };
+    let rank = dims.len();
+    let cov_names: Vec<String> = (0..rank).map(|d| format!("cov_{d}")).collect();
+
+    let Some(binding_stmts) =
+        build_constructive_inverse_nd(store_sites, &dims, &cov_names, vars, launch)
+    else {
         inconclusives.push(FailureDiagnostic {
             domain: Domain::Functional,
             code: "UninvertibleOutputCoverage".to_string(),
@@ -49,19 +68,30 @@ pub(super) fn verify_dense_output_coverage_qf_lia(
         return;
     };
 
-    // Witness MUST satisfy launch bounds AND at least one store site's guards + cover `(r_cov, c_cov)`.
     let mut site_disj = Vec::new();
     for &(_, s) in store_sites {
         let mut conj = Vec::new();
         for g in &s.guards {
             conj.push(fmt_linear_cmp(g, ""));
         }
-        let r_s = fmt_linear_expr(&s.row, "");
-        let c_s = fmt_linear_expr(&s.col, "");
+        let s_coords: Vec<LinearExpr> = if s.coords.len() == rank {
+            s.coords.iter().map(LinearExpr::duplicate).collect()
+        } else if rank == 1 {
+            vec![s.col.duplicate()]
+        } else {
+            vec![s.row.duplicate(), s.col.duplicate()]
+        };
         let w_s = i64::from(s.width_elems.max(1));
-        conj.push(format!("(= {r_s} r_cov)"));
-        conj.push(format!("(<= {c_s} c_cov)"));
-        conj.push(format!("(< c_cov (+ {c_s} {w_s}))"));
+        for d in 0..rank {
+            let cs = fmt_linear_expr(&s_coords[d], "");
+            let cv = &cov_names[d];
+            if d + 1 == rank {
+                conj.push(format!("(<= {cs} {cv})"));
+                conj.push(format!("(< {cv} (+ {cs} {w_s}))"));
+            } else {
+                conj.push(format!("(= {cs} {cv})"));
+            }
+        }
         site_disj.push(format!("(and {})", conj.join(" ")));
     }
     let covered = if site_disj.len() == 1 {
@@ -69,18 +99,55 @@ pub(super) fn verify_dense_output_coverage_qf_lia(
     } else {
         format!("(or {})", site_disj.join(" "))
     };
-
-    let mut fresh_preamble = emit_non_launch_preamble(vars);
-    fresh_preamble.push_str("(declare-const r_cov Int)\n(declare-const c_cov Int)\n");
-    let launch_bounds = emit_launch_bounds_conj(vars);
-    let mut full_neg = String::new();
-    let _ = writeln!(
-        full_neg,
-        "(assert (and (<= 0 r_cov) (< r_cov {dim_rows_smt}) (<= 0 c_cov) (< c_cov {dim_cols_smt})))"
+    discharge_coverage_negation_qf_lia(
+        out_name,
+        false,
+        first_line,
+        &dims,
+        &cov_names,
+        &binding_stmts,
+        &covered,
+        vars,
+        mode,
+        timeout_ms,
+        failures,
+        inconclusives,
     );
-    full_neg.push_str(&binding_stmts);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn discharge_coverage_negation_qf_lia(
+    out_name: &str,
+    is_tma: bool,
+    first_line: u32,
+    dims: &[LinearExpr],
+    cov_names: &[String],
+    binding_stmts: &str,
+    covered: &str,
+    vars: &VarTable,
+    mode: SolverMode,
+    timeout_ms: u64,
+    failures: &mut Vec<FailureDiagnostic>,
+    inconclusives: &mut Vec<FailureDiagnostic>,
+) {
+    let mut fresh_preamble = emit_non_launch_preamble(vars);
+    for cv in cov_names {
+        let _ = writeln!(fresh_preamble, "(declare-const {cv} Int)");
+    }
+    let launch_bounds = emit_launch_bounds_conj(vars);
+    let mut domain_conj = Vec::with_capacity(dims.len() * 2);
+    for (cv, dim_e) in cov_names.iter().zip(dims) {
+        let dim_smt = fmt_linear_expr(dim_e, "");
+        domain_conj.push(format!("(<= 0 {cv})"));
+        domain_conj.push(format!("(< {cv} {dim_smt})"));
+    }
+
+    let mut full_neg = String::new();
+    let _ = writeln!(full_neg, "(assert (and {}))", domain_conj.join(" "));
+    full_neg.push_str(binding_stmts);
     let _ = writeln!(full_neg, "(assert (not (and {launch_bounds} {covered})))");
 
+    let label = if is_tma { "TMA output" } else { "output" };
     match check_checked_smt2_with_witness(&fresh_preamble, &full_neg, vars, mode, timeout_ms) {
         SmtResult::Proved => {}
         SmtResult::Refuted { solver, witness } => {
@@ -89,7 +156,7 @@ pub(super) fn verify_dense_output_coverage_qf_lia(
                 code: "IncompleteOutputCoverage".to_string(),
                 line: first_line,
                 message: format!(
-                    "dense output `{out_name}` is not fully covered across [0, dim_rows) x [0, dim_cols) (counterexample from {solver})"
+                    "dense {label} `{out_name}` is not fully covered across its declared domain (counterexample from {solver})"
                 ),
                 witness,
             });
@@ -100,7 +167,7 @@ pub(super) fn verify_dense_output_coverage_qf_lia(
                 code: "SolverDisagreement".to_string(),
                 line: first_line,
                 message: format!(
-                    "output coverage check on `{out_name}` disagreed (z3={z3}, cvc5={cvc5})"
+                    "{label} coverage check on `{out_name}` disagreed (z3={z3}, cvc5={cvc5})"
                 ),
                 witness: BTreeMap::new(),
             });
@@ -110,17 +177,19 @@ pub(super) fn verify_dense_output_coverage_qf_lia(
                 domain: Domain::Functional,
                 code: "OutputCoverageInconclusive".to_string(),
                 line: first_line,
-                message: format!("output coverage check on `{out_name}` inconclusive: {reason}"),
+                message: format!("{label} coverage check on `{out_name}` inconclusive: {reason}"),
                 witness: BTreeMap::new(),
             });
         }
     }
 }
 
+/// Verifies full dense TMA-store output coverage for ranks `1..=5` in `QF_LIA` (`Z3 ∧ CVC5`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verify_dense_tma_output_coverage_qf_lia(
     out_name: &str,
     bc: &BufferContract,
+    nd_dims: Option<&[LinearExpr]>,
     store_sites: &[(u32, &TmaSiteMeta)],
     lowered: &LoweredKernel,
     launch: &LaunchBinding,
@@ -134,10 +203,52 @@ pub(super) fn verify_dense_tma_output_coverage_qf_lia(
         .first()
         .map(|&(site_id, _)| lowered.origins.source_line(site_id))
         .unwrap_or(1);
-    let dim_rows_smt = fmt_linear_expr(&bc.dim_rows, "");
-    let dim_cols_smt = fmt_linear_expr(&bc.dim_cols, "");
 
-    let Some(binding_stmts) = build_tma_constructive_inverse(store_sites, vars, launch) else {
+    let first_tma = store_sites.first().map(|&(_, s)| s);
+    let is_linear = first_tma.is_some_and(|s| s.linear_row.is_some() && s.linear_col.is_some());
+    let tma_rank = if is_linear {
+        2usize
+    } else {
+        first_tma.map(|s| s.coords.len()).unwrap_or(2)
+    };
+    if tma_rank == 0 || tma_rank > 5 {
+        inconclusives.push(FailureDiagnostic {
+            domain: Domain::Functional,
+            code: "UninvertibleOutputCoverage".to_string(),
+            line: first_line,
+            message: format!(
+                "dense TMA output `{out_name}` uses unsupported rank-{tma_rank} tensor coordinates"
+            ),
+            witness: BTreeMap::new(),
+        });
+        return;
+    }
+
+    let dims: Vec<LinearExpr> = if let Some(nd) = nd_dims
+        && nd.len() == tma_rank
+    {
+        nd.iter().map(LinearExpr::duplicate).collect()
+    } else if tma_rank == 1 {
+        vec![bc.dim_cols.duplicate()]
+    } else if tma_rank == 2 {
+        vec![bc.dim_rows.duplicate(), bc.dim_cols.duplicate()]
+    } else {
+        inconclusives.push(FailureDiagnostic {
+            domain: Domain::Functional,
+            code: "UninvertibleOutputCoverage".to_string(),
+            line: first_line,
+            message: format!(
+                "dense rank-{tma_rank} TMA output `{out_name}` missing resolved N-D buffer dims"
+            ),
+            witness: BTreeMap::new(),
+        });
+        return;
+    };
+    let cov_names: Vec<String> = (0..tma_rank).map(|d| format!("cov_{d}")).collect();
+
+    let Some(binding_stmts) =
+        build_tma_constructive_inverse_nd(store_sites, &cov_names, vars, launch)
+    else {
         inconclusives.push(FailureDiagnostic {
             domain: Domain::Functional,
             code: "UninvertibleOutputCoverage".to_string(),
@@ -160,31 +271,25 @@ pub(super) fn verify_dense_tma_output_coverage_qf_lia(
             let r_s = fmt_linear_expr(lr, "");
             let c_s = fmt_linear_expr(lc, "");
             let w_s = i64::from(s.linear_width_elems.max(1));
-            conj.push(format!("(= {r_s} r_cov)"));
-            conj.push(format!("(<= {c_s} c_cov)"));
-            conj.push(format!("(< c_cov (+ {c_s} {w_s}))"));
-        } else if s.coords.len() == 1 && s.box_dims.len() == 1 {
-            let c_s = fmt_linear_expr(&s.coords[0], "");
-            let w_s = i64::from(s.box_dims[0].max(1));
-            conj.push("(= 0 r_cov)".to_string());
-            conj.push(format!("(<= {c_s} c_cov)"));
-            conj.push(format!("(< c_cov (+ {c_s} {w_s}))"));
-        } else if s.coords.len() == 2 && s.box_dims.len() == 2 {
-            let r_s = fmt_linear_expr(&s.coords[1], "");
-            let c_s = fmt_linear_expr(&s.coords[0], "");
-            let h_s = i64::from(s.box_dims[1].max(1));
-            let w_s = i64::from(s.box_dims[0].max(1));
-            conj.push(format!("(<= {r_s} r_cov)"));
-            conj.push(format!("(< r_cov (+ {r_s} {h_s}))"));
-            conj.push(format!("(<= {c_s} c_cov)"));
-            conj.push(format!("(< c_cov (+ {c_s} {w_s}))"));
+            conj.push(format!("(= {r_s} {})", cov_names[0]));
+            conj.push(format!("(<= {c_s} {})", cov_names[1]));
+            conj.push(format!("(< {} (+ {c_s} {w_s}))", cov_names[1]));
+        } else if s.coords.len() == tma_rank && s.box_dims.len() == tma_rank {
+            // TMA `coords` / `box_dims` are innermost-first; `cov_names` are outermost-first.
+            for (d, cv) in cov_names.iter().enumerate().take(tma_rank) {
+                let tma_idx = tma_rank - 1 - d;
+                let c_s = fmt_linear_expr(&s.coords[tma_idx], "");
+                let b_s = i64::from(s.box_dims[tma_idx].max(1));
+                conj.push(format!("(<= {c_s} {cv})"));
+                conj.push(format!("(< {cv} (+ {c_s} {b_s}))"));
+            }
         } else {
             inconclusives.push(FailureDiagnostic {
                 domain: Domain::Functional,
                 code: "UninvertibleOutputCoverage".to_string(),
                 line: lowered.origins.source_line(site_id),
                 message: format!(
-                    "dense TMA output `{out_name}` uses unsupported rank-{} tensor coordinates for QF_LIA coverage",
+                    "dense TMA output `{out_name}` rank mismatch on site coords ({} vs {tma_rank})",
                     s.coords.len()
                 ),
                 witness: BTreeMap::new(),
@@ -198,66 +303,28 @@ pub(super) fn verify_dense_tma_output_coverage_qf_lia(
     } else {
         format!("(or {})", site_disj.join(" "))
     };
-
-    let mut fresh_preamble = emit_non_launch_preamble(vars);
-    fresh_preamble.push_str("(declare-const r_cov Int)\n(declare-const c_cov Int)\n");
-    let launch_bounds = emit_launch_bounds_conj(vars);
-    let mut full_neg = String::new();
-    let _ = writeln!(
-        full_neg,
-        "(assert (and (<= 0 r_cov) (< r_cov {dim_rows_smt}) (<= 0 c_cov) (< c_cov {dim_cols_smt})))"
+    discharge_coverage_negation_qf_lia(
+        out_name,
+        true,
+        first_line,
+        &dims,
+        &cov_names,
+        &binding_stmts,
+        &covered,
+        vars,
+        mode,
+        timeout_ms,
+        failures,
+        inconclusives,
     );
-    full_neg.push_str(&binding_stmts);
-    let _ = writeln!(full_neg, "(assert (not (and {launch_bounds} {covered})))");
-
-    match check_checked_smt2_with_witness(&fresh_preamble, &full_neg, vars, mode, timeout_ms) {
-        SmtResult::Proved => {}
-        SmtResult::Refuted { solver, witness } => {
-            failures.push(FailureDiagnostic {
-                domain: Domain::Functional,
-                code: "IncompleteOutputCoverage".to_string(),
-                line: first_line,
-                message: format!(
-                    "dense TMA output `{out_name}` is not fully covered across [0, dim_rows) x [0, dim_cols) (counterexample from {solver})"
-                ),
-                witness,
-            });
-        }
-        SmtResult::Disagreement { z3, cvc5 } => {
-            inconclusives.push(FailureDiagnostic {
-                domain: Domain::Functional,
-                code: "SolverDisagreement".to_string(),
-                line: first_line,
-                message: format!(
-                    "TMA output coverage check on `{out_name}` disagreed (z3={z3}, cvc5={cvc5})"
-                ),
-                witness: BTreeMap::new(),
-            });
-        }
-        SmtResult::Unknown { reason } => {
-            inconclusives.push(FailureDiagnostic {
-                domain: Domain::Functional,
-                code: "OutputCoverageInconclusive".to_string(),
-                line: first_line,
-                message: format!(
-                    "TMA output coverage check on `{out_name}` inconclusive: {reason}"
-                ),
-                witness: BTreeMap::new(),
-            });
-        }
-    }
 }
 
-fn build_tma_constructive_inverse(
-    sites: &[(u32, &TmaSiteMeta)],
+fn emit_lane_and_unused_bindings(
+    out: &mut String,
+    bound_vars: &BTreeSet<u32>,
     vars: &VarTable,
     launch: &LaunchBinding,
-) -> Option<String> {
-    if sites.len() != 1 {
-        return None;
-    }
-    let (_, s) = sites[0];
-    let mut out = String::new();
+) -> Option<()> {
     let tid_x = vars.id_of("tid.x")?;
     let cta_x = vars.id_of("ctaid.x")?;
     let cta_y = vars.id_of("ctaid.y")?;
@@ -273,92 +340,17 @@ fn build_tma_constructive_inverse(
     let wid = vars.id_of("warpid")?;
     let cluster_rank = vars.id_of("cluster_ctarank")?;
 
-    let (rk, h, ck, w) = if let (Some(lr), Some(lc)) = (&s.linear_row, &s.linear_col) {
-        (
-            LinKey::from_expr(lr),
-            1i64,
-            LinKey::from_expr(lc),
-            i64::from(s.linear_width_elems.max(1)),
-        )
-    } else if s.coords.len() == 1 && s.box_dims.len() == 1 {
-        (
-            LinKey::const_val(0),
-            1i64,
-            LinKey::from_expr(&s.coords[0]),
-            i64::from(s.box_dims[0].max(1)),
-        )
-    } else if s.coords.len() == 2 && s.box_dims.len() == 2 {
-        (
-            LinKey::from_expr(&s.coords[1]),
-            i64::from(s.box_dims[1].max(1)),
-            LinKey::from_expr(&s.coords[0]),
-            i64::from(s.box_dims[0].max(1)),
-        )
-    } else {
-        return None;
-    };
-
-    let mut bound_vars: BTreeSet<u32> = BTreeSet::new();
-    if let Some(c) = rk.as_const() {
-        if c != 0 {
-            return None;
-        }
-    } else if let Some((v, coeff, c0)) = rk.single_var_affine()
-        && coeff == h
-        && c0 == 0
-    {
-        if h == 1 {
-            let _ = writeln!(out, "(assert (= v_{v} r_cov))");
-        } else {
-            let _ = writeln!(out, "(declare-const rem_r_tma Int)");
-            let _ = writeln!(
-                out,
-                "(assert (and (<= 0 rem_r_tma) (< rem_r_tma {})))",
-                fmt_int(h)
-            );
-            let _ = writeln!(
-                out,
-                "(assert (= (+ (* {} v_{v}) rem_r_tma) r_cov))",
-                fmt_int(h)
-            );
-        }
-        bound_vars.insert(v);
-    } else {
-        return None;
-    }
-
-    if let Some(c) = ck.as_const() {
-        if c != 0 {
-            return None;
-        }
-    } else if let Some((v, coeff, c0)) = ck.single_var_affine()
-        && coeff == w
-        && c0 == 0
-    {
-        if w == 1 {
-            let _ = writeln!(out, "(assert (= v_{v} c_cov))");
-        } else {
-            let _ = writeln!(out, "(declare-const rem_c_tma Int)");
-            let _ = writeln!(
-                out,
-                "(assert (and (<= 0 rem_c_tma) (< rem_c_tma {})))",
-                fmt_int(w)
-            );
-            let _ = writeln!(
-                out,
-                "(assert (= (+ (* {} v_{v}) rem_c_tma) c_cov))",
-                fmt_int(w)
-            );
-        }
-        bound_vars.insert(v);
-    } else {
-        return None;
-    }
-
-    for v in [cta_x, cta_y, cta_z, tid_x, tid_y, tid_z] {
+    let tid_x_derived = bound_vars.contains(&wid)
+        || bound_vars.contains(&lg)
+        || bound_vars.contains(&lb1)
+        || bound_vars.contains(&lb0);
+    for v in [cta_x, cta_y, cta_z, tid_y, tid_z] {
         if !bound_vars.contains(&v) {
             let _ = writeln!(out, "(assert (= v_{v} 0))");
         }
+    }
+    if !bound_vars.contains(&tid_x) && !tid_x_derived {
+        let _ = writeln!(out, "(assert (= v_{tid_x} 0))");
     }
     if !bound_vars.contains(&cluster_rank) {
         if bound_vars.contains(&cta_x) && launch.cluster_ctas > 1 {
@@ -371,239 +363,936 @@ fn build_tma_constructive_inverse(
             let _ = writeln!(out, "(assert (= v_{cluster_rank} 0))");
         }
     }
-    let _ = writeln!(out, "(assert (and (<= 0 v_{lg}) (<= v_{lg} 7)))");
+    if !bound_vars.contains(&lg) {
+        let _ = writeln!(out, "(assert (and (<= 0 v_{lg}) (<= v_{lg} 7)))");
+    }
     for b in [lb4, lb3, lb2].into_iter().flatten() {
         let _ = writeln!(out, "(assert (and (<= 0 v_{b}) (<= v_{b} 1)))");
     }
-    let _ = writeln!(out, "(assert (and (<= 0 v_{lb1}) (<= v_{lb1} 1)))");
-    let _ = writeln!(out, "(assert (and (<= 0 v_{lb0}) (<= v_{lb0} 1)))");
-    let _ = writeln!(
-        out,
-        "(assert (and (<= 0 v_{wid}) (< v_{wid} {})))",
-        launch.block_threads().div_ceil(32).max(1)
-    );
-    Some(out)
-}
-
-/// Algebraically constructs quantifier-free `QF_LIA` witness bindings from `(r_cov, c_cov)`
-/// to `(ctaid.*, tid.*, lane_group, lane_bit1, lane_bit0, warpid)`.
-fn build_constructive_inverse(
-    sites: &[(u32, &GlobalSiteMeta)],
-    bc: &BufferContract,
-    vars: &VarTable,
-    launch: &LaunchBinding,
-) -> Option<String> {
-    let mut out = String::new();
-    let tid_x = vars.id_of("tid.x")?;
-    let cta_x = vars.id_of("ctaid.x")?;
-    let cta_y = vars.id_of("ctaid.y")?;
-    let tid_y = vars.id_of("tid.y")?;
-    let tid_z = vars.id_of("tid.z")?;
-    let cta_z = vars.id_of("ctaid.z")?;
-    let lg = vars.id_of("lane_group")?;
-    let lb4 = vars.id_of("lane_bit4");
-    let lb3 = vars.id_of("lane_bit3");
-    let lb2 = vars.id_of("lane_bit2");
-    let lb1 = vars.id_of("lane_bit1")?;
-    let lb0 = vars.id_of("lane_bit0")?;
-    let wid = vars.id_of("warpid")?;
-    let cluster_rank = vars.id_of("cluster_ctarank")?;
-
-    // Case 1: Single store site (pointwise / reduce / 1D-tiled / vector store / strided store).
-    if sites.len() == 1 {
-        let (_, s) = sites[0];
-        let rk = LinKey::from_expr(&s.row);
-        let ck = LinKey::from_expr(&s.col);
-        let w = i64::from(s.width_elems.max(1));
-
-        let mut bound_vars: BTreeSet<u32> = BTreeSet::new();
-
-        // Invert row expression -> `r_cov`.
-        if let Some(c) = rk.as_const() {
-            if c != 0 {
-                return None;
-            }
-        } else if let Some((v, coeff, c0)) = rk.single_var_affine()
-            && coeff > 0
-        {
-            let _ = writeln!(
-                out,
-                "(assert (= (+ (* {} v_{v}) {}) r_cov))",
-                fmt_int(coeff),
-                fmt_int(c0)
-            );
-            bound_vars.insert(v);
-        } else if rk.terms.len() == 2 {
-            // `BM * v_hi + 1 * v_lo` (e.g. `ctaid.y * BM + tid.y`).
-            let mut sorted = rk.terms.clone();
-            sorted.sort_by_key(|&(_, c)| c);
-            let (v_lo, c_lo) = sorted[0];
-            let (v_hi, c_hi) = sorted[1];
-            if c_lo == 1 && c_hi > 1 && rk.constant == 0 {
-                let _ = writeln!(
-                    out,
-                    "(assert (= (+ (* {} v_{v_hi}) v_{v_lo}) r_cov))",
-                    fmt_int(c_hi)
-                );
-                let _ = writeln!(
-                    out,
-                    "(assert (and (<= 0 v_{v_lo}) (< v_{v_lo} {})))",
-                    fmt_int(c_hi)
-                );
-                bound_vars.insert(v_hi);
-                bound_vars.insert(v_lo);
-            } else {
-                return None;
-            }
-        } else {
-            return None;
-        }
-
-        // Invert col expression -> `c_cov` (with vector width `w`).
-        if let Some(c) = ck.as_const() {
-            if c == 0 && expr_as_const(&bc.dim_cols) == Some(1) {
-                // Scalar-per-row output (`[rows, 1]`): bind witness `tid.x = 0`.
-                if !bound_vars.contains(&tid_x) {
-                    let _ = writeln!(out, "(assert (= v_{tid_x} 0))");
-                    bound_vars.insert(tid_x);
-                }
-            } else if c != 0 {
-                return None;
-            }
-        } else if let Some((v, coeff, c0)) = ck.single_var_affine()
-            && coeff > 0
-            && coeff == w
-            && c0 == 0
-        {
-            if w == 1 {
-                let _ = writeln!(out, "(assert (= v_{v} c_cov))");
-            } else {
-                let _ = writeln!(out, "(declare-const rem_c Int)");
-                let _ = writeln!(out, "(assert (and (<= 0 rem_c) (< rem_c {})))", fmt_int(w));
-                let _ = writeln!(out, "(assert (= (+ (* {} v_{v}) rem_c) c_cov))", fmt_int(w));
-            }
-            bound_vars.insert(v);
-        } else if ck.terms.len() == 2 && ck.constant == 0 {
-            let mut sorted = ck.terms.clone();
-            sorted.sort_by_key(|&(_, c)| c);
-            let (v_lo, c_lo) = sorted[0];
-            let (v_hi, c_hi) = sorted[1];
-            if c_lo == w && c_hi > w && c_hi % w == 0 {
-                let _ = writeln!(out, "(declare-const rem_c Int)");
-                let _ = writeln!(out, "(assert (and (<= 0 rem_c) (< rem_c {})))", fmt_int(w));
-                let _ = writeln!(
-                    out,
-                    "(assert (= (+ (* {} v_{v_hi}) (* {} v_{v_lo}) rem_c) c_cov))",
-                    fmt_int(c_hi),
-                    fmt_int(w)
-                );
-                let inner_span = c_hi / w;
-                let _ = writeln!(
-                    out,
-                    "(assert (and (<= 0 v_{v_lo}) (< v_{v_lo} {})))",
-                    fmt_int(inner_span)
-                );
-                bound_vars.insert(v_hi);
-                bound_vars.insert(v_lo);
-            } else {
-                return None;
-            }
-        } else {
-            return None;
-        }
-
-        // Bind any unused CTA/thread/cluster axis to `0` so the witness is fully deterministic.
-        // When `cta_x` is bound in a multi-CTA cluster, `ctaid.x == cluster_ctas * cluster_id.x + cluster_ctarank`
-        // determines `(cluster_id.x, cluster_ctarank)` uniquely, so do not pin `cluster_ctarank = 0`.
-        for v in [cta_x, cta_y, cta_z, tid_x, tid_y, tid_z] {
-            if !bound_vars.contains(&v) {
-                let _ = writeln!(out, "(assert (= v_{v} 0))");
-            }
-        }
-        if !bound_vars.contains(&cluster_rank) {
-            if bound_vars.contains(&cta_x) && launch.cluster_ctas > 1 {
-                let _ = writeln!(
-                    out,
-                    "(assert (and (<= 0 v_{cluster_rank}) (< v_{cluster_rank} {})))",
-                    launch.cluster_ctas
-                );
-            } else {
-                let _ = writeln!(out, "(assert (= v_{cluster_rank} 0))");
-            }
-        }
-        // Constrain lane bit-decomposition (`lane_group`, `lane_bit4..0`, `warpid`) cleanly.
-        let _ = writeln!(out, "(assert (and (<= 0 v_{lg}) (<= v_{lg} 7)))");
-        for b in [lb4, lb3, lb2].into_iter().flatten() {
-            let _ = writeln!(out, "(assert (and (<= 0 v_{b}) (<= v_{b} 1)))");
-        }
+    if !bound_vars.contains(&lb1) {
         let _ = writeln!(out, "(assert (and (<= 0 v_{lb1}) (<= v_{lb1} 1)))");
+    }
+    if !bound_vars.contains(&lb0) {
         let _ = writeln!(out, "(assert (and (<= 0 v_{lb0}) (<= v_{lb0} 1)))");
+    }
+    if !bound_vars.contains(&wid) {
         let _ = writeln!(
             out,
             "(assert (and (<= 0 v_{wid}) (< v_{wid} {})))",
             launch.block_threads().div_ceil(32).max(1)
         );
+    }
+    Some(())
+}
+
+fn build_tma_constructive_inverse_nd(
+    sites: &[(u32, &TmaSiteMeta)],
+    cov_names: &[String],
+    vars: &VarTable,
+    launch: &LaunchBinding,
+) -> Option<String> {
+    if sites.len() != 1 {
+        return None;
+    }
+    let (_, s) = sites[0];
+    let mut out = String::new();
+    let mut bound_vars: BTreeSet<u32> = BTreeSet::new();
+    let rank = cov_names.len();
+
+    let axes: Vec<(IdxExpr, i64)> = if let (Some(lr), Some(lc)) = (&s.linear_row, &s.linear_col) {
+        vec![
+            (IdxExpr::from_linear(lr), 1i64),
+            (
+                IdxExpr::from_linear(lc),
+                i64::from(s.linear_width_elems.max(1)),
+            ),
+        ]
+    } else if s.coords.len() == rank && s.box_dims.len() == rank {
+        (0..rank)
+            .map(|d| {
+                let ti = rank - 1 - d;
+                (
+                    IdxExpr::from_linear(&s.coords[ti]),
+                    i64::from(s.box_dims[ti].max(1)),
+                )
+            })
+            .collect()
+    } else {
+        return None;
+    };
+
+    for (d, (ck, box_w)) in axes.iter().enumerate() {
+        let cv = &cov_names[d];
+        if let Some(c) = ck.as_const() {
+            if c != 0 {
+                return None;
+            }
+        } else if let Some((v, coeff, c0)) = ck.single_var_affine()
+            && coeff == *box_w
+            && c0 == 0
+        {
+            if *box_w == 1 {
+                let _ = writeln!(out, "(assert (= v_{v} {cv}))");
+            } else {
+                let rem = format!("rem_tma_{d}");
+                let _ = writeln!(out, "(declare-const {rem} Int)");
+                let _ = writeln!(
+                    out,
+                    "(assert (and (<= 0 {rem}) (< {rem} {})))",
+                    fmt_int(*box_w)
+                );
+                let _ = writeln!(
+                    out,
+                    "(assert (= (+ (* {} v_{v}) {rem}) {cv}))",
+                    fmt_int(*box_w)
+                );
+            }
+            bound_vars.insert(v);
+        } else {
+            return None;
+        }
+    }
+
+    emit_lane_and_unused_bindings(&mut out, &bound_vars, vars, launch)?;
+    Some(out)
+}
+
+/// Invert a single coordinate expression `ck` (covering `[ck, ck + w)`) into `cv` using
+/// mixed-radix `QF_LIA` equations over `Var`s.
+#[allow(clippy::too_many_arguments)]
+fn invert_single_axis_mixed_radix(
+    d: usize,
+    ck: &IdxExpr,
+    w: i64,
+    dim_e: &LinearExpr,
+    cv: &str,
+    out: &mut String,
+    bound_vars: &mut BTreeSet<u32>,
+    vars: &VarTable,
+) -> Option<()> {
+    if let Some(c) = ck.as_const() {
+        if c == 0 && expr_as_const(dim_e) == Some(1) {
+            return Some(());
+        }
+        if c == 0 && w >= 1 {
+            // Constant 0 with width `w` covering `0..dim` (e.g. `dim <= w`).
+            return Some(());
+        }
+        return None;
+    }
+
+    // Collect pure `(var_id, coeff)` terms sorted ascending by `coeff`.
+    let mut terms: Vec<(u32, i64)> = Vec::with_capacity(ck.terms.len());
+    for (atom, &coeff) in &ck.terms {
+        let IdxAtom::Var(vid) = atom else {
+            return None;
+        };
+        if coeff <= 0 {
+            return None;
+        }
+        terms.push((*vid, coeff));
+    }
+    if terms.is_empty() || ck.constant != 0 {
+        if terms.len() == 1 && w == 1 && terms[0].1 > 0 {
+            let (v, coeff) = terms[0];
+            let _ = writeln!(
+                out,
+                "(assert (= (+ (* {} v_{v}) {}) {cv}))",
+                fmt_int(coeff),
+                fmt_int(ck.constant)
+            );
+            bound_vars.insert(v);
+            return Some(());
+        }
+        return None;
+    }
+    terms.sort_by_key(|&(_, c)| c);
+
+    // Verify mixed-radix divisibility chain: `w | c_0`, `c_0 | c_1`, ..., `c_{k-2} | c_{k-1}`.
+    if terms[0].1 != w {
+        // Allow `w == 1 && terms.len() == 1` strided case (`coeff * v == cv`, which SMT will refute if gaps exist).
+        if w == 1 && terms.len() == 1 {
+            let (v, coeff) = terms[0];
+            let _ = writeln!(out, "(assert (= (* {} v_{v}) {cv}))", fmt_int(coeff));
+            bound_vars.insert(v);
+            return Some(());
+        }
+        return None;
+    }
+    for pair in terms.windows(2) {
+        if pair[1].1 <= pair[0].1 || pair[1].1 % pair[0].1 != 0 {
+            return None;
+        }
+    }
+
+    let mut sum_parts: Vec<String> = Vec::with_capacity(terms.len() + 1);
+    for (i, &(v, coeff)) in terms.iter().enumerate() {
+        if coeff == 1 {
+            sum_parts.push(format!("v_{v}"));
+        } else {
+            sum_parts.push(format!("(* {} v_{v})", fmt_int(coeff)));
+        }
+        if i + 1 < terms.len() {
+            let span = terms[i + 1].1 / coeff;
+            let _ = writeln!(
+                out,
+                "(assert (and (<= 0 v_{v}) (< v_{v} {})))",
+                fmt_int(span)
+            );
+        }
+        bound_vars.insert(v);
+    }
+    if w > 1 {
+        let rem = format!("rem_ax_{d}");
+        let _ = writeln!(out, "(declare-const {rem} Int)");
+        let _ = writeln!(out, "(assert (and (<= 0 {rem}) (< {rem} {})))", fmt_int(w));
+        sum_parts.push(rem);
+    }
+    let lhs_smt = if sum_parts.len() == 1 {
+        sum_parts.remove(0)
+    } else {
+        format!("(+ {})", sum_parts.join(" "))
+    };
+    let _ = writeln!(out, "(assert (= {lhs_smt} {cv}))");
+    let _ = vars;
+    Some(())
+}
+
+/// Checks if two axes `(ck_hi, ck_lo)` are a paired `FloorDiv(v, m)` / `FloorMod(v, m)` decomposition
+/// of one launch variable `v` (e.g. `ctaid.z / H` and `ctaid.z % H` in 3D/4D GQA).
+fn try_invert_div_mod_pair(
+    ck_hi: &IdxExpr,
+    ck_lo: &IdxExpr,
+    cv_hi: &str,
+    cv_lo: &str,
+    out: &mut String,
+    bound_vars: &mut BTreeSet<u32>,
+) -> bool {
+    if ck_hi.constant != 0
+        || ck_lo.constant != 0
+        || ck_hi.terms.len() != 1
+        || ck_lo.terms.len() != 1
+    {
+        return false;
+    }
+    let (Some((a_hi, &1)), Some((a_lo, &1))) =
+        (ck_hi.terms.iter().next(), ck_lo.terms.iter().next())
+    else {
+        return false;
+    };
+    if let (IdxAtom::FloorDiv(e1, d1), IdxAtom::FloorMod(e2, d2)) = (a_hi, a_lo)
+        && d1 == d2
+        && *d1 > 0
+        && e1 == e2
+        && let Some((v, 1, 0)) = e1.single_var_affine()
+    {
+        let _ = writeln!(
+            out,
+            "(assert (= v_{v} (+ (* {} {cv_hi}) {cv_lo})))",
+            fmt_int(*d1)
+        );
+        bound_vars.insert(v);
+        return true;
+    }
+    false
+}
+
+/// Algebraically constructs quantifier-free `QF_LIA` witness bindings from `cov_0..cov_{rank-1}`
+/// to `(ctaid.*, tid.*, warpid, lane_group, lane_bit4..0, cluster_ctarank)`.
+fn build_constructive_inverse_nd(
+    sites: &[(u32, &GlobalSiteMeta)],
+    dims: &[LinearExpr],
+    cov_names: &[String],
+    vars: &VarTable,
+    launch: &LaunchBinding,
+) -> Option<String> {
+    let rank = dims.len();
+    let mut out = String::new();
+    let empty_names = BTreeMap::new();
+    let empty_ranks = BTreeMap::new();
+
+    // Case 1: Single store site (pointwise / reduce / 1D-2D-ND tiled / vector store / GQA div-mod).
+    if sites.len() == 1 {
+        let (_, s) = sites[0];
+        let s_coords: Vec<LinearExpr> = if s.coords.len() == rank {
+            s.coords.iter().map(LinearExpr::duplicate).collect()
+        } else if rank == 1 {
+            vec![s.col.duplicate()]
+        } else {
+            vec![s.row.duplicate(), s.col.duplicate()]
+        };
+        let exp_coords: Vec<IdxExpr> = s_coords
+            .iter()
+            .map(|c| IdxExpr::from_linear_expanded(c, vars, &empty_names, &empty_ranks))
+            .collect();
+        let raw_coords: Vec<IdxExpr> = s_coords.iter().map(IdxExpr::from_linear).collect();
+
+        let mut bound_vars: BTreeSet<u32> = BTreeSet::new();
+        let mut handled = vec![false; rank];
+
+        // First detect any `(FloorDiv(v, m), FloorMod(v, m))` pair across outer axes.
+        for i in 0..rank {
+            if handled[i] {
+                continue;
+            }
+            for j in (i + 1)..rank {
+                if handled[j] {
+                    continue;
+                }
+                if try_invert_div_mod_pair(
+                    &exp_coords[i],
+                    &exp_coords[j],
+                    &cov_names[i],
+                    &cov_names[j],
+                    &mut out,
+                    &mut bound_vars,
+                ) {
+                    handled[i] = true;
+                    handled[j] = true;
+                    break;
+                }
+            }
+        }
+
+        for d in 0..rank {
+            if handled[d] {
+                continue;
+            }
+            let w = if d + 1 == rank {
+                i64::from(s.width_elems.max(1))
+            } else {
+                1
+            };
+            invert_single_axis_mixed_radix(
+                d,
+                &raw_coords[d],
+                w,
+                &dims[d],
+                &cov_names[d],
+                &mut out,
+                &mut bound_vars,
+                vars,
+            )?;
+        }
+
+        emit_lane_and_unused_bindings(&mut out, &bound_vars, vars, launch)?;
         return Some(out);
     }
 
-    // Case 2: Multi-site MMA `m16n8k16` 4-register tile stores (covering `16 x 8` per warp).
-    if sites.len() == 4 {
-        // Bind `lane_group = r_cov mod 8`, `(2*lane_bit1 + lane_bit0) = (c_cov / 2) mod 4`,
-        // `cta_y = r_cov / 16` (if used), `cta_x = c_cov / 8` (if used), `warpid = 0`.
-        let uses_cta_y = sites
-            .iter()
-            .any(|&(_, s)| s.row.terms.iter().any(|t| t.var_id == cta_y));
-        let uses_cta_x = sites
-            .iter()
-            .any(|&(_, s)| s.col.terms.iter().any(|t| t.var_id == cta_x));
-        let _ = writeln!(
-            out,
-            "(declare-const r_half Int)\n(declare-const c_pair Int)"
-        );
-        let _ = writeln!(out, "(assert (and (<= 0 r_half) (<= r_half 1)))");
-        let _ = writeln!(out, "(assert (and (<= 0 c_pair) (<= c_pair 1)))");
-        let _ = writeln!(out, "(assert (and (<= 0 v_{lg}) (<= v_{lg} 7)))");
-        for b in [lb4, lb3, lb2].into_iter().flatten() {
-            let _ = writeln!(out, "(assert (and (<= 0 v_{b}) (<= v_{b} 1)))");
-        }
-        let _ = writeln!(out, "(assert (and (<= 0 v_{lb1}) (<= v_{lb1} 1)))");
-        let _ = writeln!(out, "(assert (and (<= 0 v_{lb0}) (<= v_{lb0} 1)))");
-        let _ = writeln!(out, "(assert (= v_{wid} 0))");
-        let _ = writeln!(out, "(assert (= v_{cta_z} 0))");
-        let _ = writeln!(out, "(assert (= v_{tid_y} 0))");
-        let _ = writeln!(out, "(assert (= v_{tid_z} 0))");
-        if uses_cta_x && launch.cluster_ctas > 1 {
-            let _ = writeln!(
-                out,
-                "(assert (and (<= 0 v_{cluster_rank}) (< v_{cluster_rank} {})))",
-                launch.cluster_ctas
-            );
-        } else {
-            let _ = writeln!(out, "(assert (= v_{cluster_rank} 0))");
-        }
-        if uses_cta_y {
-            let _ = writeln!(
-                out,
-                "(assert (= (+ (* 16 v_{cta_y}) (* 8 r_half) v_{lg}) r_cov))"
-            );
-        } else {
-            let _ = writeln!(out, "(assert (= v_{cta_y} 0))");
-            let _ = writeln!(out, "(assert (= (+ (* 8 r_half) v_{lg}) r_cov))");
-        }
-        if uses_cta_x {
-            let _ = writeln!(
-                out,
-                "(assert (= (+ (* 8 v_{cta_x}) (* 4 v_{lb1}) (* 2 v_{lb0}) c_pair) c_cov))"
-            );
-        } else {
-            let _ = writeln!(out, "(assert (= v_{cta_x} 0))");
-            let _ = writeln!(
-                out,
-                "(assert (= (+ (* 4 v_{lb1}) (* 2 v_{lb0}) c_pair) c_cov))"
-            );
-        }
-        return Some(out);
+    // Case 2a: Multi-site MMA row-wise epilogue stores (`cta*Br + warp*wm + lane_group + {0, 8, ...}`
+    // under `tid4 == 0`, e.g. FlashAttention `out_lse[seq_q]`).
+    if let Some(res) = try_build_mma_row_multi_site_inverse(sites, dims, cov_names, vars, launch) {
+        return Some(res);
+    }
+
+    // Case 2b: Constant-shifted contiguous multi-site stores sharing outer axes (e.g., RoPE
+    // split-half stores `col = tid.x` + `col = tid.x + 32` or unrolled multi-chunk stores).
+    if let Some(res) =
+        try_build_contiguous_shifted_multi_site_inverse(sites, dims, cov_names, vars, launch)
+    {
+        return Some(res);
+    }
+
+    // Case 2c: Multi-site single-warp or multi-warp MMA `m16n8` tile stores (2D or N-D batched).
+    if rank >= 2 {
+        return build_mma_multi_site_inverse(sites, dims, cov_names, vars, launch);
     }
 
     None
+}
+
+fn try_build_mma_row_multi_site_inverse(
+    sites: &[(u32, &GlobalSiteMeta)],
+    dims: &[LinearExpr],
+    cov_names: &[String],
+    vars: &VarTable,
+    launch: &LaunchBinding,
+) -> Option<String> {
+    let rank = dims.len();
+    if sites.len() < 2 || rank == 0 {
+        return None;
+    }
+    let cta_x = vars.id_of("ctaid.x")?;
+    let cta_y = vars.id_of("ctaid.y")?;
+    let lg = vars.id_of("lane_group")?;
+    let lb4 = vars.id_of("lane_bit4")?;
+    let lb3 = vars.id_of("lane_bit3")?;
+    let lb2 = vars.id_of("lane_bit2")?;
+    let lb1 = vars.id_of("lane_bit1")?;
+    let lb0 = vars.id_of("lane_bit0")?;
+    let wid = vars.id_of("warpid")?;
+    let empty_names = BTreeMap::new();
+    let empty_ranks = BTreeMap::new();
+
+    if sites.iter().any(|(_, s)| s.width_elems.max(1) != 1) {
+        return None;
+    }
+
+    let mut cta_r_var: Option<(u32, i64)> = None;
+    let mut warp_r_step: Option<i64> = None;
+    let mut saw_mma_row_lane = false;
+    let mut const_offsets: Vec<i64> = Vec::with_capacity(sites.len());
+
+    let first_outer: Vec<IdxExpr> = {
+        let (_, s0) = sites[0];
+        let c0: Vec<LinearExpr> = if s0.coords.len() == rank {
+            s0.coords.iter().map(LinearExpr::duplicate).collect()
+        } else if rank == 1 {
+            vec![s0.col.duplicate()]
+        } else {
+            vec![s0.row.duplicate(), s0.col.duplicate()]
+        };
+        c0[..rank - 1].iter().map(IdxExpr::from_linear).collect()
+    };
+
+    for &(_, s) in sites {
+        let s_coords: Vec<LinearExpr> = if s.coords.len() == rank {
+            s.coords.iter().map(LinearExpr::duplicate).collect()
+        } else if rank == 1 {
+            vec![s.col.duplicate()]
+        } else {
+            vec![s.row.duplicate(), s.col.duplicate()]
+        };
+        for (d, fo) in first_outer.iter().enumerate() {
+            if IdxExpr::from_linear(&s_coords[d]) != *fo {
+                return None;
+            }
+        }
+        let r_exp =
+            IdxExpr::from_linear_expanded(&s_coords[rank - 1], vars, &empty_names, &empty_ranks);
+        let r_norm = r_exp.normalize_atomic(vars);
+        let mut site_has_lg = false;
+        for (atom, &coeff) in &r_exp.terms {
+            match atom {
+                IdxAtom::Var(v) if (*v == cta_x || *v == cta_y) && coeff > 0 => {
+                    cta_r_var = Some((*v, coeff));
+                }
+                IdxAtom::Var(v) if *v == wid && coeff >= 16 && coeff % 16 == 0 => {
+                    warp_r_step = Some(coeff);
+                }
+                IdxAtom::Var(v) if *v == lg && coeff == 1 => {
+                    site_has_lg = true;
+                }
+                _ => {}
+            }
+        }
+        if r_norm.terms.get(&IdxAtom::Var(lb4)) == Some(&4)
+            && r_norm.terms.get(&IdxAtom::Var(lb3)) == Some(&2)
+            && r_norm.terms.get(&IdxAtom::Var(lb2)) == Some(&1)
+        {
+            site_has_lg = true;
+        }
+        if !site_has_lg {
+            return None;
+        }
+        saw_mma_row_lane = true;
+        const_offsets.push(r_exp.constant);
+    }
+
+    if !saw_mma_row_lane || (cta_r_var.is_none() && warp_r_step.is_none()) {
+        return None;
+    }
+    const_offsets.sort_unstable();
+    const_offsets.dedup();
+    if const_offsets.len() < 2 || const_offsets[0] != 0 || const_offsets[1] != 8 {
+        return None;
+    }
+
+    let mut out = String::new();
+    let mut bound_vars: BTreeSet<u32> = BTreeSet::new();
+    for (d, fo) in first_outer.iter().enumerate() {
+        invert_single_axis_mixed_radix(
+            d,
+            fo,
+            1,
+            &dims[d],
+            &cov_names[d],
+            &mut out,
+            &mut bound_vars,
+            vars,
+        )?;
+    }
+
+    // Pure Euclidean `q`/`r` witness bindings (zero SMT `(div)`/`(mod)` operators).
+    let cov = &cov_names[rank - 1];
+    let rem1 = if let Some((cv, br)) = cta_r_var {
+        let _ = writeln!(out, "(declare-const mma_row_r1 Int)");
+        let _ = writeln!(
+            out,
+            "(assert (= {cov} (+ (* {} v_{cv}) mma_row_r1)))",
+            fmt_int(br)
+        );
+        let _ = writeln!(
+            out,
+            "(assert (and (>= mma_row_r1 0) (< mma_row_r1 {})))",
+            fmt_int(br)
+        );
+        bound_vars.insert(cv);
+        "mma_row_r1".to_string()
+    } else {
+        cov.clone()
+    };
+    let in_warp = if let Some(wm) = warp_r_step {
+        let _ = writeln!(out, "(declare-const mma_row_in_w Int)");
+        let _ = writeln!(
+            out,
+            "(assert (= {rem1} (+ (* {} v_{wid}) mma_row_in_w)))",
+            fmt_int(wm)
+        );
+        let _ = writeln!(
+            out,
+            "(assert (and (>= mma_row_in_w 0) (< mma_row_in_w {})))",
+            fmt_int(wm)
+        );
+        bound_vars.insert(wid);
+        "mma_row_in_w".to_string()
+    } else {
+        rem1
+    };
+    let _ = writeln!(out, "(declare-const mma_row_q8 Int)");
+    let _ = writeln!(out, "(assert (= {in_warp} (+ (* 8 mma_row_q8) v_{lg})))");
+    let _ = writeln!(out, "(assert (and (>= v_{lg} 0) (< v_{lg} 8)))");
+    let _ = writeln!(
+        out,
+        "(assert (= v_{lg} (+ (* 4 v_{lb4}) (* 2 v_{lb3}) v_{lb2})))"
+    );
+    let _ = writeln!(out, "(assert (and (>= v_{lb4} 0) (<= v_{lb4} 1)))");
+    let _ = writeln!(out, "(assert (and (>= v_{lb3} 0) (<= v_{lb3} 1)))");
+    let _ = writeln!(out, "(assert (and (>= v_{lb2} 0) (<= v_{lb2} 1)))");
+    let _ = writeln!(out, "(assert (= v_{lb1} 0))");
+    let _ = writeln!(out, "(assert (= v_{lb0} 0))");
+    bound_vars.insert(lg);
+    bound_vars.insert(lb4);
+    bound_vars.insert(lb3);
+    bound_vars.insert(lb2);
+    bound_vars.insert(lb1);
+    bound_vars.insert(lb0);
+    emit_lane_and_unused_bindings(&mut out, &bound_vars, vars, launch)?;
+    Some(out)
+}
+
+fn try_build_contiguous_shifted_multi_site_inverse(
+    sites: &[(u32, &GlobalSiteMeta)],
+    dims: &[LinearExpr],
+    cov_names: &[String],
+    vars: &VarTable,
+    launch: &LaunchBinding,
+) -> Option<String> {
+    let rank = dims.len();
+    if sites.len() < 2 || rank == 0 {
+        return None;
+    }
+    let empty_names = BTreeMap::new();
+    let empty_ranks = BTreeMap::new();
+    let site_coords: Vec<Vec<LinearExpr>> = sites
+        .iter()
+        .map(|(_, s)| {
+            if s.coords.len() == rank {
+                s.coords.iter().map(LinearExpr::duplicate).collect()
+            } else if rank == 1 {
+                vec![s.col.duplicate()]
+            } else {
+                vec![s.row.duplicate(), s.col.duplicate()]
+            }
+        })
+        .collect();
+    let w = i64::from(sites[0].1.width_elems.max(1));
+    if sites
+        .iter()
+        .any(|(_, s)| i64::from(s.width_elems.max(1)) != w)
+    {
+        return None;
+    }
+    let first_outer: Vec<IdxExpr> = site_coords[0][..rank - 1]
+        .iter()
+        .map(IdxExpr::from_linear)
+        .collect();
+    for sc in &site_coords[1..] {
+        for d in 0..(rank - 1) {
+            if IdxExpr::from_linear(&sc[d]) != first_outer[d] {
+                return None;
+            }
+        }
+    }
+    let last_coords: Vec<IdxExpr> = site_coords
+        .iter()
+        .map(|sc| IdxExpr::from_linear(&sc[rank - 1]))
+        .collect();
+    let mut deltas: Vec<(i64, usize)> = Vec::with_capacity(sites.len());
+    for (i, c) in last_coords.iter().enumerate() {
+        let d = c.sub(&last_coords[0]).as_const()?;
+        deltas.push((d, i));
+    }
+    deltas.sort_unstable();
+    let min_d = deltas[0].0;
+    let base_col = last_coords[deltas[0].1].clone();
+    let mut norm_deltas: Vec<i64> = deltas.iter().map(|&(d, _)| d - min_d).collect();
+    norm_deltas.dedup();
+    if norm_deltas.len() < 2 {
+        return None;
+    }
+    let tile_w = norm_deltas[1];
+    if tile_w <= 0 {
+        return None;
+    }
+    for (k, &d) in norm_deltas.iter().enumerate() {
+        if d != (k as i64).saturating_mul(tile_w) {
+            return None;
+        }
+    }
+
+    let mut out = String::new();
+    let mut bound_vars: BTreeSet<u32> = BTreeSet::new();
+    let mut handled = vec![false; rank];
+    let exp_outer: Vec<IdxExpr> = site_coords[0][..rank - 1]
+        .iter()
+        .map(|c| IdxExpr::from_linear_expanded(c, vars, &empty_names, &empty_ranks))
+        .collect();
+    for i in 0..(rank - 1) {
+        if handled[i] {
+            continue;
+        }
+        for j in (i + 1)..(rank - 1) {
+            if handled[j] {
+                continue;
+            }
+            if try_invert_div_mod_pair(
+                &exp_outer[i],
+                &exp_outer[j],
+                &cov_names[i],
+                &cov_names[j],
+                &mut out,
+                &mut bound_vars,
+            ) {
+                handled[i] = true;
+                handled[j] = true;
+                break;
+            }
+        }
+    }
+    for d in 0..(rank - 1) {
+        if handled[d] {
+            continue;
+        }
+        invert_single_axis_mixed_radix(
+            d,
+            &first_outer[d],
+            1,
+            &dims[d],
+            &cov_names[d],
+            &mut out,
+            &mut bound_vars,
+            vars,
+        )?;
+    }
+    let sub_q = format!("cov_shift_q_{}", rank - 1);
+    let sub_cv = format!("cov_shift_r_{}", rank - 1);
+    let _ = writeln!(out, "(declare-const {sub_q} Int)");
+    let _ = writeln!(out, "(declare-const {sub_cv} Int)");
+    let _ = writeln!(
+        out,
+        "(assert (= {} (+ (* {} {sub_q}) {sub_cv})))",
+        cov_names[rank - 1],
+        fmt_int(tile_w)
+    );
+    let _ = writeln!(
+        out,
+        "(assert (and (<= 0 {sub_cv}) (< {sub_cv} {})))",
+        fmt_int(tile_w)
+    );
+    let sub_dim = LinearExpr::constant(tile_w);
+    invert_single_axis_mixed_radix(
+        rank - 1,
+        &base_col,
+        w,
+        &sub_dim,
+        &sub_cv,
+        &mut out,
+        &mut bound_vars,
+        vars,
+    )?;
+    emit_lane_and_unused_bindings(&mut out, &bound_vars, vars, launch)?;
+    Some(out)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum WarpTileLayout {
+    Single,
+    Rows1D { wm: i64 },
+    Cols1D { wn: i64 },
+    Grid2D { wm: i64, wn: i64, w_cols: i64 },
+}
+
+fn build_mma_multi_site_inverse(
+    sites: &[(u32, &GlobalSiteMeta)],
+    dims: &[LinearExpr],
+    cov_names: &[String],
+    vars: &VarTable,
+    launch: &LaunchBinding,
+) -> Option<String> {
+    let rank = dims.len();
+    let cta_x = vars.id_of("ctaid.x")?;
+    let cta_y = vars.id_of("ctaid.y")?;
+    let lg = vars.id_of("lane_group")?;
+    let lb1 = vars.id_of("lane_bit1")?;
+    let lb0 = vars.id_of("lane_bit0")?;
+    let wid = vars.id_of("warpid")?;
+
+    let empty_names = BTreeMap::new();
+    let empty_ranks = BTreeMap::new();
+
+    let mut out = String::new();
+    let mut bound_vars: BTreeSet<u32> = BTreeSet::new();
+
+    // Invert any leading batch axes `0..rank-2` directly from site 0.
+    let (_, s0) = sites[0];
+    for d in 0..(rank - 2) {
+        let c_expr = s0.coords.get(d)?;
+        let ck = IdxExpr::from_linear(c_expr);
+        invert_single_axis_mixed_radix(
+            d,
+            &ck,
+            1,
+            &dims[d],
+            &cov_names[d],
+            &mut out,
+            &mut bound_vars,
+            vars,
+        )?;
+    }
+
+    // Extract `(row_idx, col_idx)` for each site using `from_linear_expanded` (preserving `warpid`
+    // and `lane_group`/`lane_bit1`/`lane_bit0` via `FloorDiv`/`FloorMod` without erasing `warpid`).
+    let mut cta_r_var: Option<(u32, i64)> = None;
+    let mut cta_c_var: Option<(u32, i64)> = None;
+    let mut warp_r_step: Option<i64> = None;
+    let mut warp_c_step: Option<i64> = None;
+    let mut warp_2d_cols: Option<i64> = None;
+    let mut saw_mma_row_lane = false;
+    let mut saw_mma_col_lane = false;
+
+    for &(_, s) in sites {
+        let (r_lin, c_lin) = if s.coords.len() == rank {
+            (&s.coords[rank - 2], &s.coords[rank - 1])
+        } else {
+            (&s.row, &s.col)
+        };
+        let r_exp = IdxExpr::from_linear_expanded(r_lin, vars, &empty_names, &empty_ranks);
+        let c_exp = IdxExpr::from_linear_expanded(c_lin, vars, &empty_names, &empty_ranks);
+        let r_norm = r_exp.normalize_atomic(vars);
+        let c_norm = c_exp.normalize_atomic(vars);
+
+        // Inspect row terms for CTA axis (`ctaid.y` or `ctaid.x`), warp tiling, and `lane_group`.
+        for (atom, &coeff) in &r_exp.terms {
+            match atom {
+                IdxAtom::Var(v) if (*v == cta_y || *v == cta_x) && coeff > 0 => {
+                    cta_r_var = Some((*v, coeff));
+                }
+                IdxAtom::Var(v) if *v == wid && coeff > 0 => {
+                    warp_r_step = Some(coeff);
+                }
+                IdxAtom::FloorDiv(inner, div)
+                    if *div > 0 && coeff > 0 && inner.single_var_affine() == Some((wid, 1, 0)) =>
+                {
+                    warp_r_step = Some(coeff);
+                    warp_2d_cols = Some(*div);
+                }
+                IdxAtom::Var(v) if *v == lg && coeff == 1 => {
+                    saw_mma_row_lane = true;
+                }
+                _ => {}
+            }
+        }
+        // Also recognize `lane_group` when expanded into `4*lb4 + 2*lb3 + lb2` in `r_norm`.
+        if let (Some(b4), Some(b3), Some(b2)) = (
+            vars.id_of("lane_bit4"),
+            vars.id_of("lane_bit3"),
+            vars.id_of("lane_bit2"),
+        ) && r_norm.terms.get(&IdxAtom::Var(b4)) == Some(&4)
+            && r_norm.terms.get(&IdxAtom::Var(b3)) == Some(&2)
+            && r_norm.terms.get(&IdxAtom::Var(b2)) == Some(&1)
+        {
+            saw_mma_row_lane = true;
+        }
+
+        // Inspect col terms for CTA axis (`ctaid.x` or `ctaid.y`), warp tiling, and `2*(2*lb1+lb0)`.
+        for (atom, &coeff) in &c_exp.terms {
+            match atom {
+                IdxAtom::Var(v) if (*v == cta_x || *v == cta_y) && coeff > 0 => {
+                    cta_c_var = Some((*v, coeff));
+                }
+                IdxAtom::Var(v) if *v == wid && coeff > 0 => {
+                    warp_c_step = Some(coeff);
+                }
+                IdxAtom::FloorMod(inner, div)
+                    if *div > 0 && coeff > 0 && inner.single_var_affine() == Some((wid, 1, 0)) =>
+                {
+                    warp_c_step = Some(coeff);
+                    warp_2d_cols = Some(*div);
+                }
+                _ => {}
+            }
+        }
+        if c_norm.terms.get(&IdxAtom::Var(lb1)) == Some(&4)
+            && c_norm.terms.get(&IdxAtom::Var(lb0)) == Some(&2)
+        {
+            saw_mma_col_lane = true;
+        }
+    }
+
+    if !saw_mma_row_lane || !saw_mma_col_lane {
+        return None;
+    }
+
+    let n_warps = launch.block_threads().div_ceil(32).max(1) as i64;
+    let warp_layout = match (warp_r_step, warp_c_step, warp_2d_cols) {
+        (Some(wm), Some(wn), Some(wc)) if wc > 0 && n_warps % wc == 0 => {
+            WarpTileLayout::Grid2D { wm, wn, w_cols: wc }
+        }
+        (Some(wm), None, None) => WarpTileLayout::Rows1D { wm },
+        (None, Some(wn), None) => WarpTileLayout::Cols1D { wn },
+        (None, None, None) => WarpTileLayout::Single,
+        _ => return None,
+    };
+
+    let r_cov = &cov_names[rank - 2];
+    let c_cov = &cov_names[rank - 1];
+
+    // Step 1: Decompose `r_cov` -> `(cta_r, r_in_cta)` and `c_cov` -> `(cta_c, c_in_cta)`.
+    let _ = writeln!(
+        out,
+        "(declare-const r_in_cta Int)\n(declare-const c_in_cta Int)"
+    );
+    if let Some((vr, bm)) = cta_r_var {
+        let _ = writeln!(
+            out,
+            "(assert (and (<= 0 r_in_cta) (< r_in_cta {})))",
+            fmt_int(bm)
+        );
+        let _ = writeln!(
+            out,
+            "(assert (= (+ (* {} v_{vr}) r_in_cta) {r_cov}))",
+            fmt_int(bm)
+        );
+        bound_vars.insert(vr);
+    } else {
+        let _ = writeln!(out, "(assert (= r_in_cta {r_cov}))");
+    }
+
+    if let Some((vc, bn)) = cta_c_var {
+        let _ = writeln!(
+            out,
+            "(assert (and (<= 0 c_in_cta) (< c_in_cta {})))",
+            fmt_int(bn)
+        );
+        let _ = writeln!(
+            out,
+            "(assert (= (+ (* {} v_{vc}) c_in_cta) {c_cov}))",
+            fmt_int(bn)
+        );
+        bound_vars.insert(vc);
+    } else {
+        let _ = writeln!(out, "(assert (= c_in_cta {c_cov}))");
+    }
+
+    // Step 2: Decompose `(r_in_cta, c_in_cta)` -> `(warpid, r_in_warp, c_in_warp)`.
+    let _ = writeln!(
+        out,
+        "(declare-const r_in_warp Int)\n(declare-const c_in_warp Int)"
+    );
+    match warp_layout {
+        WarpTileLayout::Single => {
+            let _ = writeln!(out, "(assert (= v_{wid} 0))");
+            let _ = writeln!(out, "(assert (= r_in_warp r_in_cta))");
+            let _ = writeln!(out, "(assert (= c_in_warp c_in_cta))");
+        }
+        WarpTileLayout::Rows1D { wm } => {
+            let _ = writeln!(
+                out,
+                "(assert (and (<= 0 r_in_warp) (< r_in_warp {})))",
+                fmt_int(wm)
+            );
+            let _ = writeln!(
+                out,
+                "(assert (= (+ (* {} v_{wid}) r_in_warp) r_in_cta))",
+                fmt_int(wm)
+            );
+            let _ = writeln!(out, "(assert (= c_in_warp c_in_cta))");
+        }
+        WarpTileLayout::Cols1D { wn } => {
+            let _ = writeln!(
+                out,
+                "(assert (and (<= 0 c_in_warp) (< c_in_warp {})))",
+                fmt_int(wn)
+            );
+            let _ = writeln!(
+                out,
+                "(assert (= (+ (* {} v_{wid}) c_in_warp) c_in_cta))",
+                fmt_int(wn)
+            );
+            let _ = writeln!(out, "(assert (= r_in_warp r_in_cta))");
+        }
+        WarpTileLayout::Grid2D { wm, wn, w_cols } => {
+            let w_rows = (n_warps / w_cols).max(1);
+            let _ = writeln!(
+                out,
+                "(declare-const wy_cov Int)\n(declare-const wx_cov Int)"
+            );
+            let _ = writeln!(
+                out,
+                "(assert (and (<= 0 wy_cov) (< wy_cov {}) (<= 0 wx_cov) (< wx_cov {})))",
+                fmt_int(w_rows),
+                fmt_int(w_cols)
+            );
+            let _ = writeln!(
+                out,
+                "(assert (= v_{wid} (+ (* {} wy_cov) wx_cov)))",
+                fmt_int(w_cols)
+            );
+            let _ = writeln!(
+                out,
+                "(assert (and (<= 0 r_in_warp) (< r_in_warp {})))",
+                fmt_int(wm)
+            );
+            let _ = writeln!(
+                out,
+                "(assert (= (+ (* {} wy_cov) r_in_warp) r_in_cta))",
+                fmt_int(wm)
+            );
+            let _ = writeln!(
+                out,
+                "(assert (and (<= 0 c_in_warp) (< c_in_warp {})))",
+                fmt_int(wn)
+            );
+            let _ = writeln!(
+                out,
+                "(assert (= (+ (* {} wx_cov) c_in_warp) c_in_cta))",
+                fmt_int(wn)
+            );
+        }
+    }
+    bound_vars.insert(wid);
+
+    // Step 3: Decompose `(r_in_warp, c_in_warp)` -> `(lane_group, lane_bit1, lane_bit0, c_pair)`.
+    let _ = writeln!(
+        out,
+        "(declare-const r_oct Int)\n(declare-const c_oct Int)\n(declare-const c_pair Int)"
+    );
+    let _ = writeln!(out, "(assert (<= 0 r_oct))");
+    let _ = writeln!(out, "(assert (<= 0 c_oct))");
+    let _ = writeln!(out, "(assert (and (<= 0 c_pair) (<= c_pair 1)))");
+    let _ = writeln!(out, "(assert (and (<= 0 v_{lg}) (<= v_{lg} 7)))");
+    let _ = writeln!(out, "(assert (and (<= 0 v_{lb1}) (<= v_{lb1} 1)))");
+    let _ = writeln!(out, "(assert (and (<= 0 v_{lb0}) (<= v_{lb0} 1)))");
+    let _ = writeln!(out, "(assert (= (+ (* 8 r_oct) v_{lg}) r_in_warp))");
+    let _ = writeln!(
+        out,
+        "(assert (= (+ (* 8 c_oct) (* 4 v_{lb1}) (* 2 v_{lb0}) c_pair) c_in_warp))"
+    );
+    bound_vars.insert(lg);
+    bound_vars.insert(lb1);
+    bound_vars.insert(lb0);
+
+    emit_lane_and_unused_bindings(&mut out, &bound_vars, vars, launch)?;
+    Some(out)
 }

@@ -1,24 +1,26 @@
-//! Structured CFG symbolic lifting over the single-source `SiteLoweringTable`,
-//! slice-aware cooperative shared memory, TMA G2S/S2G staging, warp butterfly / tree
-//! reductions, cluster DSMEM routing, and `AtomicAdd` recording.
+//! Structured CFG symbolic lifting onto tag-free N-D [`TensorExpr`] / [`IdxExpr`] over the
+//! single-source `SiteLoweringTable`: slice-aware cooperative shared memory, `N`-stage ring
+//! buffers, TMA G2S/S2G staging, warp butterfly / 2-level multi-warp CTA reductions, cluster
+//! DSMEM routing, `TopK` `(val, idx)` tracking, quantization idioms, and `AtomicAdd` recording.
 
-use super::algebra::{
-    AlgExpr, CmpKey, LinKey, ReduceAlg, UnOp, cmp_implies_other, decompose_2d_elem_offset,
-    div_linkey_exact, expr_equal_approx, mk_add, mk_div, mk_ex2, mk_max, mk_min, mk_mul, mk_neg,
-    mk_sub,
+use super::expr::{
+    BinaryMathOp, ExprReduceKind, IdxExpr, IdxGuard, RecordedStore, ScalarConst, StoreOp,
+    TensorExpr, UnaryMathOp, expr_add, expr_binary, expr_div, expr_fma, expr_mul, expr_neg,
+    expr_sub, expr_unary, has_opaque, idx_atomic_var, idx_guard_from_linear_cmp_expanded,
+    idx_guard_implies_other, idx_guard_strict_upper_bound, subst_bound, subst_var,
 };
 use super::mma::{
-    LdmatrixSource, MmaTileA, eval_ldmatrix, eval_mma, spec_buf_dtype,
-    try_lift_cp_async_mma_tile_a, try_lift_st_shared_v4_mma_tile_a,
+    LdmatrixFrag8x8, LdmatrixSource, MmaOperandView, SmemTile2D, eval_ldmatrix, eval_mma,
+    spec_buf_dtype, spec_buffer_ranks, try_lift_cp_async_tile, try_lift_st_shared_v4_tile,
+    try_merge_adjacent_smem_tiles,
 };
 use crate::ptx::VarTable;
 use crate::ptx::ast::{Operand, PtxInst};
 use crate::ptx::cfg::{CanonicalLoopShape, Cfg, Terminator, inst_at};
 use crate::ptx::lower::{LoopHeaderMeta, LoweredKernel, TmaSiteMeta};
-use crate::ptx::sym::expr_as_const;
-use crate::spec::OpSpec;
+use crate::spec::{BlockQuantFormat, OpSpec, SpecDType};
 use std::collections::{BTreeMap, BTreeSet};
-use verikernel_core::ir::{AtomicOp, CmpOp, SwizzleKind};
+use verikernel_core::ir::{AtomicOp, CmpOp, LinearCmp, LinearExpr, SwizzleKind};
 
 /// Byte span `[start, end)` within a shared-memory region (`None` = whole region).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -64,52 +66,45 @@ struct SmemSliceEntry {
 /// Region-level cooperative shared-memory content representation (zero scalar-aliasing).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SmemRegionContent {
-    /// Small constant byte-offset map (e.g. `ElectOne` `st.async.v4.f32 [buf]`).
     ConstSlots {
         elem_bytes: i64,
-        slots: BTreeMap<i64, AlgExpr>,
+        slots: BTreeMap<i64, TensorExpr>,
         synced: bool,
     },
-    /// Thread-indexed 1D array: `region[stride * writer_var + base] = expr(writer_var)`.
-    /// When `valid_lt == Some(n)`, only indices `0 <= idx < n` hold `expr` (e.g. tree reduction slice).
     ThreadArray1D {
         writer_var: u32,
         stride_bytes: i64,
         base_bytes: i64,
-        expr: AlgExpr,
+        expr: TensorExpr,
+        pack2: Option<Box<(TensorExpr, TensorExpr)>>,
         valid_lt: Option<i64>,
         synced: bool,
     },
-    /// Multi-variable affine shared-memory write (e.g. 2D CTA tile staged for `TmaStore`).
     ThreadArrayND {
-        byte_offset: LinKey,
+        byte_offset: IdxExpr,
         width_bytes: u32,
         swizzle: SwizzleKind,
-        expr: AlgExpr,
+        expr: TensorExpr,
+        pack2: Option<Box<(TensorExpr, TensorExpr)>>,
         synced: bool,
     },
-    /// Cross-CTA DSMEM slot map written via `mapa.shared::cluster` + `st.async.weak.shared::cluster`.
-    /// Each CTA `rank_var` sends `expr(rank_var)` to CTA `dest_rank(rank_var)` at byte offset
-    /// `stride_bytes * rank_var + base_bytes`.
     ClusterSlotMap {
         rank_var: u32,
-        dest_rank: LinKey,
+        dest_rank: IdxExpr,
         stride_bytes: i64,
         base_bytes: i64,
-        expr: AlgExpr,
+        expr: TensorExpr,
         synced: bool,
     },
-    /// Coordinate-exact 16x16 BF16/FP16 A-operand tile staged for `ldmatrix`.
-    MmaTileA(MmaTileA),
-    /// Tile staged into CTA shared memory by `cp.async.bulk.tensor` or linear `cp.async.bulk`.
+    SmemTile2D(SmemTile2D),
     TmaTile {
         buf: String,
-        coords: Vec<LinKey>,
-        linear_row_col: Option<(LinKey, LinKey)>,
+        coords: Vec<IdxExpr>,
+        linear_row_col: Option<(IdxExpr, IdxExpr)>,
         box_dims: Vec<u32>,
         elem_bytes: u32,
         tile_bytes: u32,
-        smem_base: LinKey,
+        smem_base: IdxExpr,
         swizzle: SwizzleKind,
         synced: bool,
     },
@@ -124,7 +119,7 @@ impl SmemRegionContent {
             | Self::ThreadArrayND { synced, .. }
             | Self::ClusterSlotMap { synced, .. }
             | Self::TmaTile { synced, .. } => *synced = true,
-            Self::MmaTileA(tile) => tile.synced = true,
+            Self::SmemTile2D(tile) => tile.synced = true,
             Self::Opaque(_) => {}
         }
     }
@@ -137,27 +132,93 @@ impl SmemRegionContent {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PeerReduceKind {
+    Sum,
+    Max,
+    Min,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PartialReduceState {
+    kind: PeerReduceKind,
+    base: TensorExpr,
+    reduced_var: u32,
+    covered_mask: u32,
+    /// Optional path guard under which this partial reduction holds (preserved across single-branch
+    /// `if (tid < d)` tree-reduction joins and cleared once re-established in `eval_operand`).
+    valid_guard: Option<IdxGuard>,
+}
+
+/// Floating-point comparison provenance recorded by `setp.<op>.f32`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FloatPred {
+    op: CmpOp,
+    lhs: TensorExpr,
+    rhs: TensorExpr,
+    /// When `lhs` and `rhs` come from a butterfly shuffle comparison, remember the XOR distance.
+    peer_xor: Option<u32>,
+}
+
+/// Tracks a winning index register paired with a running-maximum value (for `TopK(k=1)` `ArgMaxOver`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ArgMaxTrack {
+    /// Expression of the score being maximized.
+    score_expr: TensorExpr,
+    /// Integer index expression associated with `score_expr`.
+    idx_expr: IdxExpr,
+    /// Power-of-2 butterfly XOR mask covered so far (for warp-level `ArgMaxOver`).
+    covered_mask: u32,
+    reduced_var: Option<u32>,
+}
+
 #[derive(Clone, Debug)]
 struct RegState {
-    expr: AlgExpr,
-    /// When set, this register holds the result of `shfl.sync.bfly` with XOR distance `d`.
+    expr: TensorExpr,
+    load_width_bytes: Option<u32>,
+    pack2: Option<Box<(TensorExpr, TensorExpr)>>,
+    ldmatrix_frag: Option<LdmatrixFrag8x8>,
     shfl_bfly_xor: Option<u32>,
-    /// When set, this register holds a peer shared-memory value shifted by `+stride` along `var`,
-    /// optionally valid ONLY under predicate label `guard_pred` (e.g. `"!%p1"`).
+    partial_reduce: Option<PartialReduceState>,
     peer_shift: Option<(u32, i64, Option<String>)>,
+    idx_expr: Option<IdxExpr>,
+    argmax_track: Option<ArgMaxTrack>,
 }
 
 impl RegState {
-    fn from_expr(expr: AlgExpr) -> Self {
+    fn from_expr(expr: TensorExpr) -> Self {
         Self {
             expr,
+            load_width_bytes: None,
+            pack2: None,
+            ldmatrix_frag: None,
             shfl_bfly_xor: None,
+            partial_reduce: None,
             peer_shift: None,
+            idx_expr: None,
+            argmax_track: None,
         }
     }
 
+    fn from_load(expr: TensorExpr, width_bytes: u32) -> Self {
+        let mut s = Self::from_expr(expr);
+        s.load_width_bytes = Some(width_bytes);
+        s
+    }
+
+    fn from_idx(idx: IdxExpr) -> Self {
+        let expr = if let Some(c) = idx.as_const() {
+            TensorExpr::Const(ScalarConst::from_int(c))
+        } else {
+            TensorExpr::Opaque(format!("int index `{idx}`"))
+        };
+        let mut s = Self::from_expr(expr);
+        s.idx_expr = Some(idx);
+        s
+    }
+
     fn opaque(reason: impl Into<String>) -> Self {
-        Self::from_expr(AlgExpr::Opaque(reason.into()))
+        Self::from_expr(TensorExpr::Opaque(reason.into()))
     }
 }
 
@@ -165,14 +226,13 @@ impl RegState {
 pub(super) struct LiftState {
     regs: BTreeMap<String, RegState>,
     smem: BTreeMap<u32, Vec<SmemSliceEntry>>,
-    /// True after `fence.proxy.async.shared::cta` and cleared on any generic/shared write or atomic.
     async_proxy_clean: bool,
-    /// Predicates proven true or false on the current CFG path (`"%p1" -> true/false`).
     known_preds: BTreeMap<String, bool>,
-    /// Linear comparisons known to hold on the current CFG path (for sound `Select` & slice checks).
-    known_cmps: Vec<CmpKey>,
-    /// Path-scoped `CmpKey` defining each predicate register (`"%p1" -> CmpKey`).
-    pred_cmps: BTreeMap<String, CmpKey>,
+    known_cmps: Vec<IdxGuard>,
+    pred_cmps: BTreeMap<String, IdxGuard>,
+    float_preds: BTreeMap<String, FloatPred>,
+    /// Active concrete substitutions for loop/ring-stage probing (`var_id -> IdxExpr`).
+    var_substs: BTreeMap<u32, IdxExpr>,
 }
 
 fn align_span_for_swizzle(lo: i64, hi_end: i64, swizzle: SwizzleKind) -> (i64, i64) {
@@ -190,33 +250,16 @@ fn align_span_for_swizzle(lo: i64, hi_end: i64, swizzle: SwizzleKind) -> (i64, i
     (aligned_lo, aligned_hi.max(aligned_lo.saturating_add(gran)))
 }
 
-/// Computes a conservative byte span `[lo, hi)` for an affine shared-memory offset expression.
-/// Falls back to `SmemSpan::whole()` when any referenced variable lacks finite bounds.
 fn compute_affine_span(
-    off: &LinKey,
+    off: &IdxExpr,
     width_bytes: u32,
     vars: &VarTable,
     swizzle: SwizzleKind,
 ) -> SmemSpan {
-    let mut lo = off.constant;
-    let mut hi = off.constant;
-    for &(vid, coeff) in &off.terms {
-        let Some(info) = vars.get(vid) else {
-            return SmemSpan::whole();
-        };
-        let (Some(vmin), Some(vmax)) = (info.min_val, info.max_val) else {
-            return SmemSpan::whole();
-        };
-        let (Some(t0), Some(t1)) = (coeff.checked_mul(vmin), coeff.checked_mul(vmax)) else {
-            return SmemSpan::whole();
-        };
-        let (t_lo, t_hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
-        let (Some(nlo), Some(nhi)) = (lo.checked_add(t_lo), hi.checked_add(t_hi)) else {
-            return SmemSpan::whole();
-        };
-        lo = nlo;
-        hi = nhi;
-    }
+    let norm = off.normalize_atomic(vars);
+    let Some((lo, hi)) = norm.static_bounds(vars) else {
+        return SmemSpan::whole();
+    };
     let hi_end = hi.saturating_add(i64::from(width_bytes.max(1)));
     let (alo, ahi) = align_span_for_swizzle(lo, hi_end, swizzle);
     SmemSpan {
@@ -225,8 +268,40 @@ fn compute_affine_span(
 }
 
 impl LiftState {
+    fn apply_var_substs_idx(&self, idx: &IdxExpr) -> IdxExpr {
+        let mut cur = idx.clone();
+        for (&vid, repl) in &self.var_substs {
+            cur = cur.subst_var(vid, repl);
+        }
+        cur
+    }
+
+    fn apply_var_substs_guard(&self, g: &IdxGuard) -> IdxGuard {
+        IdxGuard::new(
+            self.apply_var_substs_idx(&g.lhs),
+            g.op,
+            self.apply_var_substs_idx(&g.rhs),
+        )
+    }
+
     fn write_smem_slice(&mut self, region_id: u32, span: SmemSpan, content: SmemRegionContent) {
         let entries = self.smem.entry(region_id).or_default();
+        // If writing an adjacent non-overlapping row chunk of an existing `SmemTile2D`, merge cleanly.
+        if let SmemRegionContent::SmemTile2D(ref new_tile) = content
+            && let Some(pos) = entries.iter().position(|e| {
+                !e.span.overlaps(&span)
+                    && matches!(&e.content, SmemRegionContent::SmemTile2D(old) if try_merge_adjacent_smem_tiles(old, new_tile).is_some())
+            })
+            && let SmemRegionContent::SmemTile2D(ref old_tile) = entries[pos].content
+            && let Some(merged) = try_merge_adjacent_smem_tiles(old_tile, new_tile)
+        {
+            let merged_span = entries[pos].span.union_with(&span);
+            entries[pos] = SmemSliceEntry {
+                span: merged_span,
+                content: SmemRegionContent::SmemTile2D(merged),
+            };
+            return;
+        }
         entries.retain(|e| !e.span.overlaps(&span));
         entries.push(SmemSliceEntry { span, content });
     }
@@ -236,7 +311,7 @@ impl LiftState {
         region_id: u32,
         byte_offset: i64,
         elem_bytes: i64,
-        expr: AlgExpr,
+        expr: TensorExpr,
         synced: bool,
     ) {
         let slot_span = SmemSpan::bytes(byte_offset, elem_bytes);
@@ -306,12 +381,17 @@ impl LiftState {
     fn tightest_upper_bound(&self, var_id: u32) -> Option<i64> {
         self.known_cmps
             .iter()
-            .filter_map(|c| c.strict_upper_bound(var_id))
+            .filter_map(|c| idx_guard_strict_upper_bound(c, var_id))
             .min()
     }
 
     fn proven_var_const(&self, var_id: u32) -> Option<i64> {
-        let target = LinKey::var(var_id);
+        if let Some(repl) = self.var_substs.get(&var_id)
+            && let Some(c) = repl.as_const()
+        {
+            return Some(c);
+        }
+        let target = IdxExpr::var(var_id);
         for c in &self.known_cmps {
             if c.op == CmpOp::Eq {
                 if c.lhs == target
@@ -329,6 +409,23 @@ impl LiftState {
         None
     }
 
+    fn is_warp_leader_path(&self, vars: &VarTable) -> bool {
+        if let Some(lane_id) = vars.id_of("laneid")
+            && self.proven_var_const(lane_id) == Some(0)
+        {
+            return true;
+        }
+        if let Some(lane_norm) = idx_atomic_var(vars, "laneid") {
+            return self.known_cmps.iter().any(|c| {
+                c.op == CmpOp::Eq
+                    && ((c.lhs.normalize_atomic(vars) == lane_norm && c.rhs.as_const() == Some(0))
+                        || (c.rhs.normalize_atomic(vars) == lane_norm
+                            && c.lhs.as_const() == Some(0)))
+            });
+        }
+        false
+    }
+
     fn eval_pred_label(&self, label: &str) -> Option<bool> {
         let (neg, base) = match label.strip_prefix('!') {
             Some(b) => (true, b),
@@ -339,78 +436,20 @@ impl LiftState {
             .map(|&v| if neg { !v } else { v })
     }
 
-    fn simplify_expr(&self, e: &AlgExpr) -> AlgExpr {
-        match e {
-            AlgExpr::Select { pred, t_val, f_val } => {
-                if let Some(truth) = self.eval_pred_label(pred) {
-                    return if truth {
-                        self.simplify_expr(t_val)
-                    } else {
-                        self.simplify_expr(f_val)
-                    };
-                }
-                AlgExpr::Select {
-                    pred: pred.clone(),
-                    t_val: Box::new(self.simplify_expr(t_val)),
-                    f_val: Box::new(self.simplify_expr(f_val)),
-                }
-            }
-            AlgExpr::Unary(op, a) => AlgExpr::Unary(*op, Box::new(self.simplify_expr(a))),
-            AlgExpr::Binary(op, a, b) => AlgExpr::Binary(
-                *op,
-                Box::new(self.simplify_expr(a)),
-                Box::new(self.simplify_expr(b)),
-            ),
-            AlgExpr::PartialReduce {
-                kind,
-                base,
-                reduced_var,
-                covered_mask,
-            } => AlgExpr::PartialReduce {
-                kind: *kind,
-                base: Box::new(self.simplify_expr(base)),
-                reduced_var: *reduced_var,
-                covered_mask: *covered_mask,
-            },
-            AlgExpr::Pack2 { lo, hi } => AlgExpr::Pack2 {
-                lo: Box::new(self.simplify_expr(lo)),
-                hi: Box::new(self.simplify_expr(hi)),
-            },
-            AlgExpr::AtomicAdd {
-                buf,
-                row,
-                col,
-                val,
-                width_bytes,
-            } => AlgExpr::AtomicAdd {
-                buf: buf.clone(),
-                row: row.clone(),
-                col: col.clone(),
-                val: Box::new(self.simplify_expr(val)),
-                width_bytes: *width_bytes,
-            },
-            other => other.clone(),
-        }
-    }
-
     fn cta_const_eqs(&self, vars: &VarTable) -> Vec<(u32, i64)> {
         let mut out = Vec::new();
         for c in &self.known_cmps {
             if c.op != CmpOp::Eq {
                 continue;
             }
-            let pair = if c.lhs.terms.len() == 1
-                && c.lhs.terms[0].1 == 1
-                && c.lhs.constant == 0
+            let pair = if let Some((vid, 1, 0)) = c.lhs.single_var_affine()
                 && let Some(val) = c.rhs.as_const()
             {
-                Some((c.lhs.terms[0].0, val))
-            } else if c.rhs.terms.len() == 1
-                && c.rhs.terms[0].1 == 1
-                && c.rhs.constant == 0
+                Some((vid, val))
+            } else if let Some((vid, 1, 0)) = c.rhs.single_var_affine()
                 && let Some(val) = c.lhs.as_const()
             {
-                Some((c.rhs.terms[0].0, val))
+                Some((vid, val))
             } else {
                 None
             };
@@ -425,38 +464,124 @@ impl LiftState {
         out
     }
 
-    fn simplify_linkey_with_cta_eqs(&self, k: &LinKey, vars: &VarTable) -> LinKey {
-        let mut out = k.clone();
-        for (vid, val) in self.cta_const_eqs(vars) {
-            out = out.subst_var(vid, &LinKey::const_val(val));
+    fn eval_guard_known_in_state(&self, g: &IdxGuard) -> Option<bool> {
+        if let Some(c) = g.eval_const() {
+            return Some(c);
         }
-        out
+        for active in &self.known_cmps {
+            if let Some(imp) = idx_guard_implies_other(active, g) {
+                return Some(imp);
+            }
+        }
+        None
     }
 
-    fn simplify_with_cta_eqs(&self, e: &AlgExpr, vars: &VarTable) -> AlgExpr {
+    fn simplify_expr(&self, e: &TensorExpr) -> TensorExpr {
+        match e {
+            TensorExpr::Ite {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                let mut kept = Vec::new();
+                for g in cond {
+                    let sg = self.apply_var_substs_guard(g);
+                    match self.eval_guard_known_in_state(&sg) {
+                        Some(true) => {}
+                        Some(false) => return self.simplify_expr(else_val),
+                        None => kept.push(sg),
+                    }
+                }
+                if kept.is_empty() {
+                    return self.simplify_expr(then_val);
+                }
+                TensorExpr::Ite {
+                    cond: kept,
+                    then_val: Box::new(self.simplify_expr(then_val)),
+                    else_val: Box::new(self.simplify_expr(else_val)),
+                }
+            }
+            TensorExpr::Unary { op, arg } => TensorExpr::Unary {
+                op: *op,
+                arg: Box::new(self.simplify_expr(arg)),
+            },
+            TensorExpr::Binary { op, lhs, rhs } => TensorExpr::Binary {
+                op: *op,
+                lhs: Box::new(self.simplify_expr(lhs)),
+                rhs: Box::new(self.simplify_expr(rhs)),
+            },
+            TensorExpr::Fma { a, b, c } => TensorExpr::Fma {
+                a: Box::new(self.simplify_expr(a)),
+                b: Box::new(self.simplify_expr(b)),
+                c: Box::new(self.simplify_expr(c)),
+            },
+            other => other.clone(),
+        }
+    }
+
+    fn simplify_with_cta_eqs(&self, e: &TensorExpr, vars: &VarTable) -> TensorExpr {
         let mut out = self.simplify_expr(e);
         for (vid, val) in self.cta_const_eqs(vars) {
-            out = out.subst_coord_var(vid, &LinKey::const_val(val));
+            out = subst_var(&out, vid, &IdxExpr::constant(val));
+        }
+        self.simplify_expr(&out)
+    }
+
+    fn simplify_idx_with_cta_eqs(&self, k: &IdxExpr, vars: &VarTable) -> IdxExpr {
+        let mut out = k.clone();
+        for (vid, val) in self.cta_const_eqs(vars) {
+            out = out.subst_var(vid, &IdxExpr::constant(val));
         }
         out
     }
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct RecordedStore {
-    pub(super) line: u32,
-    pub(super) dst_row: LinKey,
-    pub(super) dst_col: LinKey,
-    pub(super) expr: AlgExpr,
 }
 
 pub(super) struct LiftCtx<'a> {
     pub(super) lowered: &'a LoweredKernel,
     pub(super) spec: &'a OpSpec,
+    pub(super) buf_ranks: BTreeMap<String, usize>,
     pub(super) stores: BTreeMap<String, Vec<RecordedStore>>,
-    /// Maps integer `Load` destination variable IDs to their exact source buffer name for Gather.
-    pub(super) int_load_bufs: BTreeMap<u32, String>,
+    pub(super) next_bound_id: u32,
     pub(super) budget_exhausted: bool,
+}
+
+impl<'a> LiftCtx<'a> {
+    pub(super) fn new(lowered: &'a LoweredKernel, spec: &'a OpSpec) -> Self {
+        Self {
+            lowered,
+            spec,
+            buf_ranks: spec_buffer_ranks(spec),
+            stores: BTreeMap::new(),
+            next_bound_id: 10_000,
+            budget_exhausted: false,
+        }
+    }
+
+    fn fresh_bound_id(&mut self) -> u32 {
+        let id = self.next_bound_id;
+        self.next_bound_id = self.next_bound_id.saturating_add(1);
+        id
+    }
+
+    fn expand_linear(&self, e: &LinearExpr, state: &LiftState) -> IdxExpr {
+        let raw = IdxExpr::from_linear_expanded(
+            e,
+            &self.lowered.var_table,
+            &self.lowered.buffer_names,
+            &self.buf_ranks,
+        );
+        state.apply_var_substs_idx(&raw)
+    }
+
+    fn expand_cmp(&self, c: &LinearCmp, state: &LiftState) -> IdxGuard {
+        let raw = idx_guard_from_linear_cmp_expanded(
+            c,
+            &self.lowered.var_table,
+            &self.lowered.buffer_names,
+            &self.buf_ranks,
+        );
+        state.apply_var_substs_guard(&raw)
+    }
 }
 
 /// Lifts the full CFG starting at block `0`, populating `ctx.stores`.
@@ -535,6 +660,12 @@ fn walk_region(
                     cur = *target;
                     continue;
                 }
+                // If branch predicate is already statically decided under `var_substs`, follow live branch only.
+                if let Some(decided) = eval_guard_known(&guard.pred_reg, guard.negated, state) {
+                    cur = if decided { *target } else { *fallthrough };
+                    continue;
+                }
+
                 let join = cfg.immediate_postdom(cur).or(stop_bb);
                 let mut s_then = state.clone();
                 let mut s_else = state.clone();
@@ -569,7 +700,15 @@ fn walk_region(
                 };
                 match (then_live, else_live) {
                     (true, true) => {
-                        *state = join_lift_states(state, &s_then, &s_else, &pred_label);
+                        *state = join_lift_states(
+                            state,
+                            &s_then,
+                            &s_else,
+                            &guard.pred_reg,
+                            guard.negated,
+                            &pred_label,
+                            &ctx.lowered.var_table,
+                        );
                     }
                     (true, false) => *state = s_then,
                     (false, true) => *state = s_else,
@@ -587,42 +726,160 @@ fn walk_region(
     true
 }
 
-fn join_lift_states(pre: &LiftState, a: &LiftState, b: &LiftState, pred_label: &str) -> LiftState {
+fn eval_guard_known(pred_reg: &str, negated: bool, state: &LiftState) -> Option<bool> {
+    if let Some(&v) = state.known_preds.get(pred_reg) {
+        return Some(if negated { !v } else { v });
+    }
+    if let Some(cmp) = state.pred_cmps.get(pred_reg) {
+        let g = state.apply_var_substs_guard(cmp);
+        if let Some(v) = g.eval_const() {
+            return Some(if negated { !v } else { v });
+        }
+        for kc in &state.known_cmps {
+            if kc.op == CmpOp::Lt && kc.rhs == g.rhs {
+                if g.op == CmpOp::Lt && kc.lhs.sub(&g.lhs).as_const().is_some_and(|d| d >= 0) {
+                    return Some(!negated);
+                }
+                if g.op == CmpOp::Ge && kc.lhs.sub(&g.lhs).as_const().is_some_and(|d| d >= 0) {
+                    return Some(negated);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn pred_to_idx_guard(pred_reg: &str, negated: bool, state: &LiftState) -> Option<IdxGuard> {
+    let base = state.pred_cmps.get(pred_reg)?;
+    Some(if negated {
+        base.negated()
+    } else {
+        base.clone()
+    })
+}
+
+fn join_lift_states(
+    pre: &LiftState,
+    a: &LiftState,
+    b: &LiftState,
+    pred_reg: &str,
+    negated: bool,
+    pred_label: &str,
+    vars: &VarTable,
+) -> LiftState {
     let mut regs = BTreeMap::new();
     let mut keys = BTreeSet::new();
     keys.extend(a.regs.keys());
     keys.extend(b.regs.keys());
+    let guard_opt = pred_to_idx_guard(pred_reg, negated, pre);
+    let neg_label = pred_label
+        .strip_prefix('!')
+        .map_or_else(|| format!("!{pred_label}"), str::to_string);
 
     for k in keys {
         match (a.regs.get(k), b.regs.get(k)) {
-            (Some(va), Some(vb)) if va.expr == vb.expr => {
+            (Some(va), Some(vb)) if va.expr == vb.expr && va.pack2 == vb.pack2 => {
                 regs.insert(k.clone(), va.clone());
             }
             (Some(va), Some(vb)) => {
-                // Explicit `Select` preserves BOTH branches soundly (never erases `0.0` or `-Inf`).
-                let neg_label = pred_label
-                    .strip_prefix('!')
-                    .map_or_else(|| format!("!{pred_label}"), str::to_string);
                 let peer_shift = match (&va.peer_shift, &vb.peer_shift) {
                     (Some((v, d, None)), None) => Some((*v, *d, Some(pred_label.to_string()))),
-                    (None, Some((v, d, None))) => Some((*v, *d, Some(neg_label))),
+                    (None, Some((v, d, None))) => Some((*v, *d, Some(neg_label.clone()))),
                     _ => None,
                 };
+                let joined_expr = if let Some(ref g) = guard_opt {
+                    TensorExpr::Ite {
+                        cond: vec![g.clone()],
+                        then_val: Box::new(va.expr.clone()),
+                        else_val: Box::new(vb.expr.clone()),
+                    }
+                } else {
+                    TensorExpr::Opaque(format!("branch join on unmodeled predicate `{pred_label}`"))
+                };
+                let joined_pack2 = match (&va.pack2, &vb.pack2, &guard_opt) {
+                    (Some(pa), Some(pb), Some(g)) => Some(Box::new((
+                        TensorExpr::Ite {
+                            cond: vec![g.clone()],
+                            then_val: Box::new(pa.0.clone()),
+                            else_val: Box::new(pb.0.clone()),
+                        },
+                        TensorExpr::Ite {
+                            cond: vec![g.clone()],
+                            then_val: Box::new(pa.1.clone()),
+                            else_val: Box::new(pb.1.clone()),
+                        },
+                    ))),
+                    _ => None,
+                };
+                let joined_partial_reduce =
+                    match (&va.partial_reduce, &vb.partial_reduce, &guard_opt) {
+                        (Some(pa), Some(pb), _) if pa == pb => Some(pa.clone()),
+                        (Some(pa), Some(pb), Some(g))
+                            if pa.kind == pb.kind
+                                && pa.reduced_var == pb.reduced_var
+                                && pa.base == pb.base =>
+                        {
+                            if (pa.covered_mask & pb.covered_mask) == pb.covered_mask
+                                && pa.covered_mask != pb.covered_mask
+                                && pa.valid_guard.as_ref().is_none_or(|vg| vg == g)
+                            {
+                                Some(PartialReduceState {
+                                    valid_guard: Some(g.clone()),
+                                    ..pa.clone()
+                                })
+                            } else if (pb.covered_mask & pa.covered_mask) == pa.covered_mask
+                                && pb.covered_mask != pa.covered_mask
+                            {
+                                let ng = g.negated();
+                                if pb.valid_guard.as_ref().is_none_or(|vg| *vg == ng) {
+                                    Some(PartialReduceState {
+                                        valid_guard: Some(ng),
+                                        ..pb.clone()
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        (Some(pa), None, Some(g))
+                            if pa.valid_guard.as_ref().is_none_or(|vg| vg == g) =>
+                        {
+                            Some(PartialReduceState {
+                                valid_guard: Some(g.clone()),
+                                ..pa.clone()
+                            })
+                        }
+                        (None, Some(pb), Some(g)) => {
+                            let ng = g.negated();
+                            if pb.valid_guard.as_ref().is_none_or(|vg| *vg == ng) {
+                                Some(PartialReduceState {
+                                    valid_guard: Some(ng),
+                                    ..pb.clone()
+                                })
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
                 regs.insert(
                     k.clone(),
                     RegState {
-                        expr: AlgExpr::Select {
-                            pred: pred_label.to_string(),
-                            t_val: Box::new(va.expr.clone()),
-                            f_val: Box::new(vb.expr.clone()),
-                        },
+                        expr: joined_expr,
+                        load_width_bytes: None,
+                        pack2: joined_pack2,
+                        ldmatrix_frag: None,
                         shfl_bfly_xor: None,
+                        partial_reduce: joined_partial_reduce,
                         peer_shift,
+                        idx_expr: None,
+                        argmax_track: None,
                     },
                 );
             }
             (Some(_), None) | (None, Some(_)) => {
-                // Register written on only ONE branch is undefined on the sibling branch -> Opaque.
                 regs.insert(
                     k.clone(),
                     RegState::opaque(format!("register `{k}` defined on only one branch")),
@@ -632,15 +889,6 @@ fn join_lift_states(pre: &LiftState, a: &LiftState, b: &LiftState, pred_label: &
         }
     }
 
-    // Shared memory (slice-aware per region, partitioned by overlap components):
-    // - Disjoint slices inside an `.extern .shared` arena join independently without evicting siblings.
-    // - Single-thread `ElectOne` producers (`ConstSlots`, `ClusterSlotMap`, `TmaTile`) written on one
-    //   branch while the sibling branch leaves the span unwritten (or unchanged from `pre` for `TmaTile`)
-    //   are preserved across the join.
-    // - Tree-reduction `ThreadArray1D` slice updates narrow `valid_lt` to the writer's proven upper bound.
-    // - Half-tile `MmaTileA` staging (`lane < 16` vs `lane >= 16`) merges ONLY when `(buf, m_base,
-    //   k_base, dst_offset, swizzle)` are identical and the two branches populate `has_lo` and `has_hi`.
-    // - Any other divergent or partial shared-memory write fails closed as `Opaque`.
     let mut smem = BTreeMap::new();
     let mut skeys = BTreeSet::new();
     skeys.extend(a.smem.keys());
@@ -649,15 +897,22 @@ fn join_lift_states(pre: &LiftState, a: &LiftState, b: &LiftState, pred_label: &
         let pre_list = pre.smem.get(&rid).map(Vec::as_slice).unwrap_or(&[]);
         let a_list = a.smem.get(&rid).map(Vec::as_slice).unwrap_or(&[]);
         let b_list = b.smem.get(&rid).map(Vec::as_slice).unwrap_or(&[]);
-        let joined = join_smem_slices(rid, pre_list, a_list, b_list, a, b);
+        let joined = join_smem_slices(rid, pre_list, a_list, b_list, a, b, vars);
         if !joined.is_empty() {
             smem.insert(rid, joined);
         }
     }
+
     let mut pred_cmps = BTreeMap::new();
     for (p, ca) in &a.pred_cmps {
         if b.pred_cmps.get(p) == Some(ca) {
             pred_cmps.insert(p.clone(), ca.clone());
+        }
+    }
+    let mut float_preds = BTreeMap::new();
+    for (p, fa) in &a.float_preds {
+        if b.float_preds.get(p) == Some(fa) {
+            float_preds.insert(p.clone(), fa.clone());
         }
     }
     LiftState {
@@ -667,7 +922,25 @@ fn join_lift_states(pre: &LiftState, a: &LiftState, b: &LiftState, pred_label: &
         known_preds: pre.known_preds.clone(),
         known_cmps: pre.known_cmps.clone(),
         pred_cmps,
+        float_preds,
+        var_substs: pre.var_substs.clone(),
     }
+}
+
+fn is_warp_leader_warpid_write(
+    content: &SmemRegionContent,
+    branch_state: &LiftState,
+    vars: &VarTable,
+) -> bool {
+    let SmemRegionContent::ThreadArray1D { writer_var, .. } = content else {
+        return false;
+    };
+    let Some(warp_id) = vars.id_of("warpid") else {
+        return false;
+    };
+    *writer_var == warp_id
+        && branch_state.is_warp_leader_path(vars)
+        && branch_state.tightest_upper_bound(warp_id).is_none()
 }
 
 fn join_single_smem_pair(
@@ -683,10 +956,18 @@ fn join_single_smem_pair(
     let sb = &eb.content;
     let pre_content = pre_entry.map(|p| &p.content);
     let content = if sa == sb
-        || (pre_content == Some(sb) && matches!(sa, SmemRegionContent::TmaTile { .. }))
-    {
+        || (pre_content == Some(sb)
+            && matches!(
+                sa,
+                SmemRegionContent::TmaTile { .. } | SmemRegionContent::SmemTile2D(_)
+            )) {
         sa.clone()
-    } else if pre_content == Some(sa) && matches!(sb, SmemRegionContent::TmaTile { .. }) {
+    } else if pre_content == Some(sa)
+        && matches!(
+            sb,
+            SmemRegionContent::TmaTile { .. } | SmemRegionContent::SmemTile2D(_)
+        )
+    {
         sb.clone()
     } else if pre_content == Some(sb)
         && let SmemRegionContent::ThreadArray1D {
@@ -694,6 +975,7 @@ fn join_single_smem_pair(
             stride_bytes,
             base_bytes,
             expr,
+            pack2,
             valid_lt,
             synced,
         } = sa
@@ -705,6 +987,7 @@ fn join_single_smem_pair(
             stride_bytes: *stride_bytes,
             base_bytes: *base_bytes,
             expr: expr.clone(),
+            pack2: pack2.clone(),
             valid_lt: narrowed,
             synced: *synced,
         }
@@ -714,6 +997,7 @@ fn join_single_smem_pair(
             stride_bytes,
             base_bytes,
             expr,
+            pack2,
             valid_lt,
             synced,
         } = sb
@@ -725,25 +1009,23 @@ fn join_single_smem_pair(
             stride_bytes: *stride_bytes,
             base_bytes: *base_bytes,
             expr: expr.clone(),
+            pack2: pack2.clone(),
             valid_lt: narrowed,
             synced: *synced,
         }
-    } else if let (SmemRegionContent::MmaTileA(ta), SmemRegionContent::MmaTileA(tb)) = (sa, sb)
+    } else if let (SmemRegionContent::SmemTile2D(ta), SmemRegionContent::SmemTile2D(tb)) = (sa, sb)
+        && ta.legacy_dst_offset.is_some()
         && ta.buf == tb.buf
-        && ta.m_base == tb.m_base
-        && ta.k_base == tb.k_base
-        && ta.dst_offset == tb.dst_offset
+        && ta.row_origin == tb.row_origin
+        && ta.col_origin == tb.col_origin
+        && ta.legacy_dst_offset == tb.legacy_dst_offset
         && ta.swizzle == tb.swizzle
+        && ta.swizzle_row_bytes == tb.swizzle_row_bytes
     {
-        SmemRegionContent::MmaTileA(MmaTileA {
-            buf: ta.buf.clone(),
-            m_base: ta.m_base.clone(),
-            k_base: ta.k_base,
-            dst_offset: ta.dst_offset.clone(),
-            swizzle: ta.swizzle,
-            has_lo: ta.has_lo || tb.has_lo,
-            has_hi: ta.has_hi || tb.has_hi,
+        SmemRegionContent::SmemTile2D(SmemTile2D {
+            legacy_half_mask: ta.legacy_half_mask | tb.legacy_half_mask,
             synced: ta.synced && tb.synced,
+            ..ta.clone()
         })
     } else {
         SmemRegionContent::Opaque(format!("divergent smem writes on region#{rid}"))
@@ -758,6 +1040,7 @@ fn join_smem_slices(
     b_list: &[SmemSliceEntry],
     a: &LiftState,
     b: &LiftState,
+    vars: &VarTable,
 ) -> Vec<SmemSliceEntry> {
     if a_list == b_list {
         return a_list.to_vec();
@@ -814,7 +1097,11 @@ fn join_smem_slices(
             (1, 0) => {
                 let ea = &a_list[comp_a[0]];
                 let pre_overlaps = pre_list.iter().any(|p| p.span.overlaps(&ea.span));
-                if !pre_overlaps && ea.content.is_elect_one_producer() {
+                if !pre_overlaps
+                    && (ea.content.is_elect_one_producer()
+                        || matches!(ea.content, SmemRegionContent::SmemTile2D(_))
+                        || is_warp_leader_warpid_write(&ea.content, a, vars))
+                {
                     out.push(ea.clone());
                 } else {
                     out.push(SmemSliceEntry {
@@ -862,7 +1149,11 @@ fn join_smem_slices(
         }
         let eb = &b_list[j];
         let pre_overlaps = pre_list.iter().any(|p| p.span.overlaps(&eb.span));
-        if !pre_overlaps && eb.content.is_elect_one_producer() {
+        if !pre_overlaps
+            && (eb.content.is_elect_one_producer()
+                || matches!(eb.content, SmemRegionContent::SmemTile2D(_))
+                || is_warp_leader_warpid_write(&eb.content, b, vars))
+        {
             out.push(eb.clone());
         } else {
             out.push(SmemSliceEntry {
@@ -875,8 +1166,6 @@ fn join_smem_slices(
     out
 }
 
-/// Records proven boolean values for `pred_reg` AND any other predicates strictly implied by its
-/// `CmpKey` (e.g., `tid == 0` implies `tid < 16`, `tid < 8` implies `tid < 16`).
 fn record_branch_pred_facts(st: &mut LiftState, pred_reg: &str, truth: bool) {
     st.known_preds.insert(pred_reg.to_string(), truth);
     let Some(base_cmp) = st.pred_cmps.get(pred_reg).cloned() else {
@@ -885,13 +1174,12 @@ fn record_branch_pred_facts(st: &mut LiftState, pred_reg: &str, truth: bool) {
     let active_cmp = if truth { base_cmp } else { base_cmp.negated() };
     st.known_cmps.push(active_cmp.clone());
 
-    // Propagate simple monotone single-variable upper-bound implications (`v == 0` or `v < c1` => `v < c2` / `!(v >= c2)`).
     let implied_updates: Vec<(String, bool)> = st
         .pred_cmps
         .iter()
         .filter(|(other_p, _)| other_p.as_str() != pred_reg)
         .filter_map(|(other_p, other_cmp)| {
-            cmp_implies_other(&active_cmp, other_cmp).map(|imp| (other_p.clone(), imp))
+            idx_guard_implies_other(&active_cmp, other_cmp).map(|imp| (other_p.clone(), imp))
         })
         .collect();
     for (other_p, implied) in implied_updates {
@@ -952,6 +1240,52 @@ fn walk_loop_body_once(
     }
 }
 
+/// Verified affine trip range `(iv_var_id, lo_idx, hi_idx, step)` extracted from `LoopHeaderMeta`.
+#[derive(Clone, Debug)]
+struct LoopTripRange {
+    iv_var: u32,
+    lo: IdxExpr,
+    hi: IdxExpr,
+    step: i64,
+}
+
+fn extract_loop_trip_range(
+    hdr: &LoopHeaderMeta,
+    state: &LiftState,
+    ctx: &LiftCtx<'_>,
+) -> Option<LoopTripRange> {
+    let cond = hdr.cond.as_ref()?;
+    let cond_g = ctx.expand_cmp(cond, state);
+    for (init_e, step, iv_id) in hdr.induction_vars.values() {
+        if *step <= 0 {
+            continue;
+        }
+        let lo = ctx.expand_linear(init_e, state);
+        let Some((lhs_vid, 1, lhs_c)) = cond_g.lhs.single_var_affine() else {
+            continue;
+        };
+        if lhs_vid != *iv_id || (lhs_c != 0 && lhs_c != *step) {
+            continue;
+        }
+        let rhs_adj = match cond_g.op {
+            CmpOp::Lt => 0i64,
+            CmpOp::Le => 1i64,
+            _ => continue,
+        };
+        let hi = cond_g.rhs.add(&IdxExpr::constant(rhs_adj));
+        if hi.mentions_bound(*iv_id) {
+            continue;
+        }
+        return Some(LoopTripRange {
+            iv_var: *iv_id,
+            lo,
+            hi,
+            step: *step,
+        });
+    }
+    None
+}
+
 fn lift_canonical_loop(
     cfg: &Cfg,
     header: usize,
@@ -966,19 +1300,29 @@ fn lift_canonical_loop(
     let mut inner_loops = active_loops.clone();
     inner_loops.insert(header);
 
-    // Determine exact verified loop trip count / covered dimension from `LoopHeaderMeta`.
-    let trip_info = extract_loop_trip_info(hdr_meta, &ctx.lowered.var_table, ctx.spec);
+    let trip = extract_loop_trip_range(hdr_meta, state, ctx);
+
+    // 1. `N`-stage ring-buffered / double-buffered loop lifting (e.g. 2/3/4-stage `cp.async` GEMM).
+    if !hdr_meta.ring_cycles.is_empty()
+        && let Some(ref tr) = trip
+        && let Some(ring_state) =
+            try_lift_ring_buffered_loop(cfg, header, hdr_meta, tr, &inner_loops, state, ctx, depth)
+    {
+        *state = ring_state;
+        return Some(exit_bb);
+    }
 
     let pre = state.clone();
     let mut probe_ctx = LiftCtx {
         lowered: ctx.lowered,
         spec: ctx.spec,
+        buf_ranks: ctx.buf_ranks.clone(),
         stores: BTreeMap::new(),
-        int_load_bufs: ctx.int_load_bufs.clone(),
+        next_bound_id: ctx.next_bound_id,
         budget_exhausted: false,
     };
 
-    // Iteration 1 and 2 over loop body (with stores captured in probe_ctx).
+    // Standard 2-pass symbolic loop body evaluation.
     let mut s1 = pre.clone();
     walk_loop_body_once(
         cfg,
@@ -999,6 +1343,7 @@ fn lift_canonical_loop(
         &mut probe_ctx,
         depth,
     );
+    ctx.next_bound_id = probe_ctx.next_bound_id;
     if probe_ctx.budget_exhausted {
         ctx.budget_exhausted = true;
         return None;
@@ -1010,35 +1355,42 @@ fn lift_canonical_loop(
     all_regs.extend(s1.regs.keys());
     all_regs.extend(s2.regs.keys());
 
+    let mut has_unlifted_recurrence = false;
+    // Track any register that lifted to `MaxOver` so a paired `ArgMaxTrack` index register can lift to `ArgMaxOver`.
+    let mut max_over_lifted: Vec<(TensorExpr, u32, IdxExpr, IdxExpr, i64)> = Vec::new();
+
     for reg in all_regs {
         let pv = pre.regs.get(reg);
         let (Some(r1), Some(r2)) = (s1.regs.get(reg), s2.regs.get(reg)) else {
             continue;
         };
 
-        // Fixed-point expression (e.g., MMA `Contract` accumulating across K-tiles).
-        if r1.expr == r2.expr {
-            if let AlgExpr::Contract { .. } = &r1.expr {
-                // Verify loop trip bound covers full K dimension when contracting in a loop.
-                if trip_info.is_none() {
-                    next_state.regs.insert(
-                        reg.clone(),
-                        RegState::opaque("unverified K-loop bound on MMA contraction"),
-                    );
-                    continue;
-                }
-            }
+        if r1.expr == r2.expr && r1.pack2 == r2.pack2 {
             next_state.regs.insert(reg.clone(), r2.clone());
             continue;
         }
 
-        // Additive recurrence: `r2 == Add(r1, step)` — NEVER drop Opaque from `r1` or `step`.
-        if let Some(step) = extract_additive_step(&r1.expr, &r2.expr)
-            && r1.expr.has_opaque().is_none()
-            && step.has_opaque().is_none()
-            && let Some((iv_var, trip_width)) = trip_info
+        // Additive recurrence: `r2 == Add(r1, step)` or `Fma(a, b, r1)`.
+        if let Some(step_e) = extract_additive_step(&r1.expr, &r2.expr)
+            && has_opaque(&r1.expr).is_none()
+            && has_opaque(&step_e).is_none()
+            && let Some(ref tr) = trip
         {
-            let folded = fold_additive_recurrence(pv.map(|v| &v.expr), &step, iv_var, trip_width);
+            let bid = ctx.fresh_bound_id();
+            let body = subst_var(&step_e, tr.iv_var, &IdxExpr::bound(bid));
+            let sum = TensorExpr::Reduce {
+                kind: ExprReduceKind::Sum,
+                bound_id: bid,
+                lo: tr.lo.clone(),
+                hi: tr.hi.clone(),
+                step: tr.step,
+                body: Box::new(body),
+            };
+            let folded = match pv {
+                None => sum,
+                Some(p) if matches!(&p.expr, TensorExpr::Const(c) if c.is_zero()) => sum,
+                Some(p) => expr_add(p.expr.clone(), sum),
+            };
             next_state
                 .regs
                 .insert(reg.clone(), RegState::from_expr(folded));
@@ -1046,31 +1398,128 @@ fn lift_canonical_loop(
         }
 
         // Max recurrence: `r2 == Max(r1, step)`.
-        if let Some(step) = extract_max_step(&r1.expr, &r2.expr)
-            && r1.expr.has_opaque().is_none()
-            && step.has_opaque().is_none()
-            && let Some((iv_var, trip_width)) = trip_info
+        if let Some(step_e) = extract_binary_step(&r1.expr, &r2.expr, BinaryMathOp::Max)
+            && has_opaque(&r1.expr).is_none()
+            && has_opaque(&step_e).is_none()
+            && let Some(ref tr) = trip
         {
+            let bid = ctx.fresh_bound_id();
+            let body = subst_var(&step_e, tr.iv_var, &IdxExpr::bound(bid));
+            max_over_lifted.push((step_e, bid, tr.lo.clone(), tr.hi.clone(), tr.step));
             next_state.regs.insert(
                 reg.clone(),
-                RegState::from_expr(AlgExpr::Reduce {
-                    kind: ReduceAlg::Max,
-                    base: Box::new(step),
-                    reduced_var: Some(iv_var),
-                    width: trip_width,
+                RegState::from_expr(TensorExpr::Reduce {
+                    kind: ExprReduceKind::Max,
+                    bound_id: bid,
+                    lo: tr.lo.clone(),
+                    hi: tr.hi.clone(),
+                    step: tr.step,
+                    body: Box::new(body),
                 }),
             );
             continue;
         }
 
-        // Arbitrary unliftable loop recurrence -> fail closed as Opaque.
+        // Min recurrence: `r2 == Min(r1, step)`.
+        if let Some(step_e) = extract_binary_step(&r1.expr, &r2.expr, BinaryMathOp::Min)
+            && has_opaque(&r1.expr).is_none()
+            && has_opaque(&step_e).is_none()
+            && let Some(ref tr) = trip
+        {
+            let bid = ctx.fresh_bound_id();
+            let body = subst_var(&step_e, tr.iv_var, &IdxExpr::bound(bid));
+            next_state.regs.insert(
+                reg.clone(),
+                RegState::from_expr(TensorExpr::Reduce {
+                    kind: ExprReduceKind::Min,
+                    bound_id: bid,
+                    lo: tr.lo.clone(),
+                    hi: tr.hi.clone(),
+                    step: tr.step,
+                    body: Box::new(body),
+                }),
+            );
+            continue;
+        }
+
+        // Paired `ArgMaxOver` index register: `r1.argmax_track` tracks winning `iv_var` for a score.
+        if let Some(ref tr) = trip
+            && let Some(ref am) = r1.argmax_track
+            && has_opaque(&am.score_expr).is_none()
+            && am.idx_expr.normalize_atomic(&ctx.lowered.var_table)
+                == IdxExpr::var(tr.iv_var).normalize_atomic(&ctx.lowered.var_table)
+        {
+            let bid = ctx.fresh_bound_id();
+            let body = subst_var(&am.score_expr, tr.iv_var, &IdxExpr::bound(bid));
+            next_state.regs.insert(
+                reg.clone(),
+                RegState::from_expr(TensorExpr::Reduce {
+                    kind: ExprReduceKind::ArgMax,
+                    bound_id: bid,
+                    lo: tr.lo.clone(),
+                    hi: tr.hi.clone(),
+                    step: tr.step,
+                    body: Box::new(body),
+                }),
+            );
+            continue;
+        }
+
+        has_unlifted_recurrence = true;
         next_state.regs.insert(
             reg.clone(),
             RegState::opaque(format!("unliftable loop recurrence on `{reg}`")),
         );
     }
+    let _ = max_over_lifted;
 
-    // If loop body itself writes global outputs, capture those stores with the converged loop state.
+    // 2. Bounded constant micro-loop unrolling (`trip_count <= 32`) ONLY when the loop body
+    //    indexes memory / shared memory / `ldmatrix` / `mma` (pure scalar non-linear recurrences
+    //    must fail closed as `Opaque` / `Inconclusive`).
+    let touches_mem_or_mma = cfg.loops.get(&header).is_some_and(|nodes| {
+        nodes.iter().any(|&b| {
+            cfg.blocks[b].insts(&ctx.lowered.entry).any(|i| {
+                matches!(
+                    i.opcode.as_str(),
+                    "ld" | "st" | "cp" | "ldmatrix" | "mma" | "atom" | "red"
+                )
+            })
+        })
+    });
+    if has_unlifted_recurrence
+        && touches_mem_or_mma
+        && let Some(ref tr) = trip
+        && let (Some(lo_c), Some(hi_c)) = (tr.lo.as_const(), tr.hi.as_const())
+        && tr.step > 0
+        && hi_c > lo_c
+    {
+        let trips = (hi_c - lo_c + tr.step - 1) / tr.step;
+        if trips <= 32 {
+            let mut unroll_state = pre;
+            for t in 0..trips {
+                let cur_iv = lo_c + t * tr.step;
+                unroll_state
+                    .var_substs
+                    .insert(tr.iv_var, IdxExpr::constant(cur_iv));
+                walk_loop_body_once(
+                    cfg,
+                    header,
+                    hdr_meta,
+                    &inner_loops,
+                    &mut unroll_state,
+                    ctx,
+                    depth,
+                );
+                if ctx.budget_exhausted {
+                    return None;
+                }
+            }
+            unroll_state.var_substs.remove(&tr.iv_var);
+            *state = unroll_state;
+            return Some(exit_bb);
+        }
+    }
+
     if !probe_ctx.stores.is_empty() {
         let mut s_store = next_state.clone();
         walk_loop_body_once(
@@ -1088,55 +1537,589 @@ fn lift_canonical_loop(
     Some(exit_bb)
 }
 
-/// Extracts `(iv_var_id, optional_static_trip_width)` ONLY when the loop starts at `0` with
-/// `step > 0` and tests `iv < limit` / `iv <= limit - 1` (or bottom-tested `iv + step < limit`,
-/// verifying full range `0..limit`).
-fn extract_loop_trip_info(
-    hdr: &LoopHeaderMeta,
-    vars: &VarTable,
-    spec: &OpSpec,
-) -> Option<(u32, Option<u64>)> {
-    let cond = hdr.cond.as_ref()?;
-    for (init_e, step, iv_id) in hdr.induction_vars.values() {
-        if *step <= 0 || expr_as_const(init_e) != Some(0) {
+/// Inductively lifts an `N`-stage ring-buffered or 2-stage double-buffered loop by running
+/// `N + 1` concrete stage passes (`t = 0 ..= N`), verifying every prologue stage and wraparound
+/// replenishment write matches a single affine-shifted template `step(Bound(bid))`.
+#[allow(clippy::too_many_arguments)]
+fn try_lift_ring_buffered_loop(
+    cfg: &Cfg,
+    header: usize,
+    hdr_meta: &LoopHeaderMeta,
+    tr: &LoopTripRange,
+    inner_loops: &BTreeSet<usize>,
+    pre: &LiftState,
+    ctx: &mut LiftCtx<'_>,
+    depth: usize,
+) -> Option<LiftState> {
+    let max_mod = hdr_meta
+        .ring_cycles
+        .iter()
+        .map(|(_, m, _)| *m)
+        .max()
+        .unwrap_or(2);
+    if !(2..=16).contains(&max_mod) {
+        return None;
+    }
+    let n_probes = (max_mod as usize) + 1;
+    let mut probe_ctx = LiftCtx {
+        lowered: ctx.lowered,
+        spec: ctx.spec,
+        buf_ranks: ctx.buf_ranks.clone(),
+        stores: BTreeMap::new(),
+        next_bound_id: ctx.next_bound_id,
+        budget_exhausted: false,
+    };
+
+    let mut cur = pre.clone();
+    let mut states: Vec<LiftState> = Vec::with_capacity(n_probes + 1);
+    states.push(cur.clone());
+
+    let base_known_cmps_len = cur.known_cmps.len();
+    for t in 0..n_probes {
+        let t_i64 = t as i64;
+        let iv_val = tr.lo.add(&IdxExpr::constant(t_i64.saturating_mul(tr.step)));
+        cur.var_substs.insert(tr.iv_var, iv_val.clone());
+        cur.known_cmps.truncate(base_known_cmps_len);
+        cur.known_cmps.push(IdxGuard::new(
+            iv_val.add(&IdxExpr::constant((max_mod - 1).saturating_mul(tr.step))),
+            CmpOp::Lt,
+            tr.hi.clone(),
+        ));
+        for (cycle_vars, modulus, init_0) in &hdr_meta.ring_cycles {
+            for (k, &sv) in cycle_vars.iter().enumerate() {
+                let stage_val = (*init_0 - (k as i64) + t_i64).rem_euclid(*modulus);
+                cur.var_substs.insert(sv, IdxExpr::constant(stage_val));
+            }
+        }
+        walk_loop_body_once(
+            cfg,
+            header,
+            hdr_meta,
+            inner_loops,
+            &mut cur,
+            &mut probe_ctx,
+            depth,
+        );
+        if probe_ctx.budget_exhausted {
+            ctx.budget_exhausted = true;
+            return None;
+        }
+        states.push(cur.clone());
+    }
+    ctx.next_bound_id = probe_ctx.next_bound_id;
+
+    // Require zero internal global stores inside a pure ring-buffered accumulation loop.
+    if !probe_ctx.stores.is_empty() {
+        return None;
+    }
+
+    let mut out_state = pre.clone();
+    let mut all_regs = BTreeSet::new();
+    for st in &states {
+        all_regs.extend(st.regs.keys());
+    }
+
+    let mut lifted_any_acc = false;
+    for reg in all_regs {
+        let mut exprs: Vec<&TensorExpr> = Vec::with_capacity(states.len());
+        let mut all_present = true;
+        for st in &states {
+            if let Some(rv) = st.regs.get(reg) {
+                exprs.push(&rv.expr);
+            } else {
+                all_present = false;
+                break;
+            }
+        }
+        if !all_present {
             continue;
         }
-        // Match `iv < limit` / `iv <= limit - 1` / bottom-tested `iv + step < limit`.
-        let lhs_is_iv = cond.lhs.terms.len() == 1
-            && cond.lhs.terms[0].var_id == *iv_id
-            && cond.lhs.terms[0].coeff == 1
-            && (cond.lhs.constant == 0 || cond.lhs.constant == *step);
-        let rhs_adj = match cond.op {
-            CmpOp::Lt => 0i64,
-            CmpOp::Le => 1i64,
-            _ => continue,
-        };
-        if lhs_is_iv {
-            if let Some(c_raw) = expr_as_const(&cond.rhs) {
-                let Some(c) = c_raw.checked_add(rhs_adj) else {
-                    continue;
-                };
-                if c > 0 && c % *step == 0 {
-                    return Some((*iv_id, Some(c as u64)));
+        if exprs.windows(2).all(|w| w[0] == w[1]) {
+            if let Some(rv) = states[n_probes].regs.get(reg) {
+                out_state.regs.insert(reg.clone(), rv.clone());
+            }
+            continue;
+        }
+
+        // Extract per-step additive increments `step_0, step_1, ..., step_N`.
+        let mut steps = Vec::with_capacity(n_probes);
+        let mut all_add = true;
+        for t in 0..n_probes {
+            let prev_e = exprs[t];
+            let next_e = exprs[t + 1];
+            let step_opt = if matches!(prev_e, TensorExpr::Const(c) if c.is_zero()) {
+                Some(next_e.clone())
+            } else {
+                extract_additive_step(prev_e, next_e)
+            };
+            match step_opt {
+                Some(se) if has_opaque(&se).is_none() => steps.push(se),
+                _ => {
+                    all_add = false;
+                    break;
                 }
             }
-            if cond.rhs.constant.checked_add(rhs_adj) == Some(0)
-                && cond.rhs.terms.len() == 1
-                && cond.rhs.terms[0].coeff == 1
-                && let Some(info) = vars.get(cond.rhs.terms[0].var_id)
-            {
-                let static_w = spec.dims.get(&info.name).and_then(|d| d.eq);
-                return Some((*iv_id, static_w));
+        }
+        if !all_add || steps.len() < 2 {
+            out_state.regs.insert(
+                reg.clone(),
+                RegState::opaque(format!("non-inductive ring loop recurrence on `{reg}`")),
+            );
+            continue;
+        }
+
+        // Synthesize affine-shifted template `template(bid)` from `(steps[0], steps[1])`
+        // and verify `subst_bound(&template, bid, tr.lo + t * tr.step) == steps[t]` for EVERY `t in 0..=N`!
+        let bid = ctx.fresh_bound_id();
+        if let Some(template) = synthesize_affine_step_template(
+            &steps[0],
+            &steps[1],
+            bid,
+            &tr.lo,
+            tr.step,
+            &ctx.lowered.var_table,
+        ) {
+            let all_verified = steps.iter().enumerate().all(|(t, st_t)| {
+                let iv_t = tr
+                    .lo
+                    .add(&IdxExpr::constant((t as i64).saturating_mul(tr.step)));
+                let inst_t = subst_bound(&template, bid, &iv_t);
+                expr_structurally_equal_norm(&inst_t, st_t, &ctx.lowered.var_table)
+            });
+            if all_verified {
+                let sum = TensorExpr::Reduce {
+                    kind: ExprReduceKind::Sum,
+                    bound_id: bid,
+                    lo: tr.lo.clone(),
+                    hi: tr.hi.clone(),
+                    step: tr.step,
+                    body: Box::new(template),
+                };
+                let folded = if matches!(exprs[0], TensorExpr::Const(c) if c.is_zero()) {
+                    sum
+                } else {
+                    expr_add(exprs[0].clone(), sum)
+                };
+                out_state
+                    .regs
+                    .insert(reg.clone(), RegState::from_expr(folded));
+                lifted_any_acc = true;
+                continue;
             }
         }
+
+        out_state.regs.insert(
+            reg.clone(),
+            RegState::opaque(format!("ring loop step mismatch on `{reg}`")),
+        );
     }
-    None
+
+    lifted_any_acc.then_some(out_state)
 }
 
-fn extract_additive_step(prev: &AlgExpr, next: &AlgExpr) -> Option<AlgExpr> {
-    let AlgExpr::Binary(super::algebra::BinOp::Add, lhs, rhs) = next else {
+fn expr_structurally_equal_norm(a: &TensorExpr, b: &TensorExpr, vars: &VarTable) -> bool {
+    match (a, b) {
+        (TensorExpr::Const(c1), TensorExpr::Const(c2)) => c1 == c2,
+        (TensorExpr::ScalarParam(s1), TensorExpr::ScalarParam(s2)) => s1 == s2,
+        (
+            TensorExpr::Load {
+                buf: b1,
+                coords: c1,
+            },
+            TensorExpr::Load {
+                buf: b2,
+                coords: c2,
+            },
+        ) => {
+            b1 == b2
+                && c1.len() == c2.len()
+                && c1
+                    .iter()
+                    .zip(c2)
+                    .all(|(x, y)| x.normalize_atomic(vars) == y.normalize_atomic(vars))
+        }
+        (TensorExpr::Unary { op: o1, arg: a1 }, TensorExpr::Unary { op: o2, arg: a2 }) => {
+            o1 == o2 && expr_structurally_equal_norm(a1, a2, vars)
+        }
+        (
+            TensorExpr::Binary {
+                op: o1,
+                lhs: l1,
+                rhs: r1,
+            },
+            TensorExpr::Binary {
+                op: o2,
+                lhs: l2,
+                rhs: r2,
+            },
+        ) => {
+            o1 == o2
+                && expr_structurally_equal_norm(l1, l2, vars)
+                && expr_structurally_equal_norm(r1, r2, vars)
+        }
+        (
+            TensorExpr::Fma {
+                a: a1,
+                b: b1,
+                c: c1,
+            },
+            TensorExpr::Fma {
+                a: a2,
+                b: b2,
+                c: c2,
+            },
+        ) => {
+            expr_structurally_equal_norm(a1, a2, vars)
+                && expr_structurally_equal_norm(b1, b2, vars)
+                && expr_structurally_equal_norm(c1, c2, vars)
+        }
+        (
+            TensorExpr::Ite {
+                cond: c1,
+                then_val: t1,
+                else_val: e1,
+            },
+            TensorExpr::Ite {
+                cond: c2,
+                then_val: t2,
+                else_val: e2,
+            },
+        ) => {
+            c1.len() == c2.len()
+                && c1.iter().zip(c2).all(|(g1, g2)| {
+                    g1.op == g2.op
+                        && g1.lhs.normalize_atomic(vars) == g2.lhs.normalize_atomic(vars)
+                        && g1.rhs.normalize_atomic(vars) == g2.rhs.normalize_atomic(vars)
+                })
+                && expr_structurally_equal_norm(t1, t2, vars)
+                && expr_structurally_equal_norm(e1, e2, vars)
+        }
+        (
+            TensorExpr::Reduce {
+                kind: k1,
+                bound_id: bid1,
+                lo: l1,
+                hi: h1,
+                step: s1,
+                body: body1,
+            },
+            TensorExpr::Reduce {
+                kind: k2,
+                bound_id: bid2,
+                lo: l2,
+                hi: h2,
+                step: s2,
+                body: body2,
+            },
+        ) => {
+            k1 == k2
+                && s1 == s2
+                && l1.normalize_atomic(vars) == l2.normalize_atomic(vars)
+                && h1.normalize_atomic(vars) == h2.normalize_atomic(vars)
+                && expr_structurally_equal_norm(
+                    body1,
+                    &subst_bound(body2, *bid2, &IdxExpr::bound(*bid1)),
+                    vars,
+                )
+        }
+        (
+            TensorExpr::DequantElem {
+                format: f1,
+                codes_buf: cb1,
+                code_coords: cc1,
+                scales_buf: sb1,
+                scale_coords: sc1,
+                tensor_scale: ts1,
+            },
+            TensorExpr::DequantElem {
+                format: f2,
+                codes_buf: cb2,
+                code_coords: cc2,
+                scales_buf: sb2,
+                scale_coords: sc2,
+                tensor_scale: ts2,
+            },
+        ) => {
+            f1 == f2
+                && cb1 == cb2
+                && sb1 == sb2
+                && cc1.len() == cc2.len()
+                && sc1.len() == sc2.len()
+                && cc1
+                    .iter()
+                    .zip(cc2)
+                    .all(|(x, y)| x.normalize_atomic(vars) == y.normalize_atomic(vars))
+                && sc1
+                    .iter()
+                    .zip(sc2)
+                    .all(|(x, y)| x.normalize_atomic(vars) == y.normalize_atomic(vars))
+                && match (ts1, ts2) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => expr_structurally_equal_norm(x, y, vars),
+                    _ => false,
+                }
+        }
+        _ => a == b,
+    }
+}
+
+fn synthesize_idx_affine(
+    i0: &IdxExpr,
+    i1: &IdxExpr,
+    bid: u32,
+    lo: &IdxExpr,
+    step: i64,
+    vars: &VarTable,
+) -> Option<IdxExpr> {
+    let n0 = i0.normalize_atomic(vars);
+    let n1 = i1.normalize_atomic(vars);
+    let diff = n1.sub(&n0).as_const()?;
+    if diff == 0 {
+        return Some(n0);
+    }
+    if step <= 0 || diff % step != 0 {
+        return None;
+    }
+    let slope = diff / step;
+    // `n0 + slope * (Bound(bid) - lo)`
+    Some(n0.add(&IdxExpr::bound(bid).sub(lo).scale(slope)))
+}
+
+fn synthesize_affine_step_template(
+    e0: &TensorExpr,
+    e1: &TensorExpr,
+    bid: u32,
+    lo: &IdxExpr,
+    step: i64,
+    vars: &VarTable,
+) -> Option<TensorExpr> {
+    match (e0, e1) {
+        (TensorExpr::Const(c0), TensorExpr::Const(c1)) if c0 == c1 => {
+            Some(TensorExpr::Const(c0.clone()))
+        }
+        (TensorExpr::ScalarParam(s0), TensorExpr::ScalarParam(s1)) if s0 == s1 => {
+            Some(TensorExpr::ScalarParam(s0.clone()))
+        }
+        (
+            TensorExpr::Load {
+                buf: b0,
+                coords: c0,
+            },
+            TensorExpr::Load {
+                buf: b1,
+                coords: c1,
+            },
+        ) if b0 == b1 && c0.len() == c1.len() => {
+            let mut cs = Vec::with_capacity(c0.len());
+            for (x, y) in c0.iter().zip(c1) {
+                cs.push(synthesize_idx_affine(x, y, bid, lo, step, vars)?);
+            }
+            Some(TensorExpr::Load {
+                buf: b0.clone(),
+                coords: cs,
+            })
+        }
+        (TensorExpr::Unary { op: o0, arg: a0 }, TensorExpr::Unary { op: o1, arg: a1 })
+            if o0 == o1 =>
+        {
+            Some(TensorExpr::Unary {
+                op: *o0,
+                arg: Box::new(synthesize_affine_step_template(
+                    a0, a1, bid, lo, step, vars,
+                )?),
+            })
+        }
+        (
+            TensorExpr::Binary {
+                op: o0,
+                lhs: l0,
+                rhs: r0,
+            },
+            TensorExpr::Binary {
+                op: o1,
+                lhs: l1,
+                rhs: r1,
+            },
+        ) if o0 == o1 => Some(TensorExpr::Binary {
+            op: *o0,
+            lhs: Box::new(synthesize_affine_step_template(
+                l0, l1, bid, lo, step, vars,
+            )?),
+            rhs: Box::new(synthesize_affine_step_template(
+                r0, r1, bid, lo, step, vars,
+            )?),
+        }),
+        (
+            TensorExpr::Fma {
+                a: a0,
+                b: b0,
+                c: c0,
+            },
+            TensorExpr::Fma {
+                a: a1,
+                b: b1,
+                c: c1,
+            },
+        ) => Some(TensorExpr::Fma {
+            a: Box::new(synthesize_affine_step_template(
+                a0, a1, bid, lo, step, vars,
+            )?),
+            b: Box::new(synthesize_affine_step_template(
+                b0, b1, bid, lo, step, vars,
+            )?),
+            c: Box::new(synthesize_affine_step_template(
+                c0, c1, bid, lo, step, vars,
+            )?),
+        }),
+        (
+            TensorExpr::Ite {
+                cond: c0,
+                then_val: t0,
+                else_val: f0,
+            },
+            TensorExpr::Ite {
+                cond: c1,
+                then_val: t1,
+                else_val: f1,
+            },
+        ) if c0.len() == c1.len() => {
+            let mut cond = Vec::with_capacity(c0.len());
+            for (g0, g1) in c0.iter().zip(c1) {
+                if g0.op != g1.op {
+                    return None;
+                }
+                cond.push(IdxGuard::new(
+                    synthesize_idx_affine(&g0.lhs, &g1.lhs, bid, lo, step, vars)?,
+                    g0.op,
+                    synthesize_idx_affine(&g0.rhs, &g1.rhs, bid, lo, step, vars)?,
+                ));
+            }
+            Some(TensorExpr::Ite {
+                cond,
+                then_val: Box::new(synthesize_affine_step_template(
+                    t0, t1, bid, lo, step, vars,
+                )?),
+                else_val: Box::new(synthesize_affine_step_template(
+                    f0, f1, bid, lo, step, vars,
+                )?),
+            })
+        }
+        (
+            TensorExpr::Reduce {
+                kind: k0,
+                bound_id: b0,
+                lo: l0,
+                hi: h0,
+                step: s0,
+                body: body0,
+            },
+            TensorExpr::Reduce {
+                kind: k1,
+                bound_id: b1,
+                lo: l1,
+                hi: h1,
+                step: s1,
+                body: body1,
+            },
+        ) if k0 == k1 && s0 == s1 => {
+            let aligned_body1 = subst_bound(body1, *b1, &IdxExpr::bound(*b0));
+            let syn_lo = synthesize_idx_affine(l0, l1, bid, lo, step, vars)?;
+            let syn_hi = synthesize_idx_affine(h0, h1, bid, lo, step, vars)?;
+            let syn_body =
+                synthesize_affine_step_template(body0, &aligned_body1, bid, lo, step, vars)?;
+            Some(TensorExpr::Reduce {
+                kind: *k0,
+                bound_id: *b0,
+                lo: syn_lo,
+                hi: syn_hi,
+                step: *s0,
+                body: Box::new(syn_body),
+            })
+        }
+        (
+            TensorExpr::DequantElem {
+                format: f0,
+                codes_buf: cb0,
+                code_coords: cc0,
+                scales_buf: sb0,
+                scale_coords: sc0,
+                tensor_scale: ts0,
+            },
+            TensorExpr::DequantElem {
+                format: f1,
+                codes_buf: cb1,
+                code_coords: cc1,
+                scales_buf: sb1,
+                scale_coords: sc1,
+                tensor_scale: ts1,
+            },
+        ) if f0 == f1
+            && cb0 == cb1
+            && sb0 == sb1
+            && cc0.len() == cc1.len()
+            && sc0.len() == sc1.len() =>
+        {
+            let mut cc = Vec::with_capacity(cc0.len());
+            for (x, y) in cc0.iter().zip(cc1) {
+                cc.push(synthesize_idx_affine(x, y, bid, lo, step, vars)?);
+            }
+            let mut sc = Vec::with_capacity(sc0.len());
+            for (x, y) in sc0.iter().zip(sc1) {
+                sc.push(synthesize_idx_affine(x, y, bid, lo, step, vars)?);
+            }
+            let ts = match (ts0, ts1) {
+                (None, None) => None,
+                (Some(x), Some(y)) => Some(Box::new(synthesize_affine_step_template(
+                    x, y, bid, lo, step, vars,
+                )?)),
+                _ => return None,
+            };
+            Some(TensorExpr::DequantElem {
+                format: *f0,
+                codes_buf: cb0.clone(),
+                code_coords: cc,
+                scales_buf: sb0.clone(),
+                scale_coords: sc,
+                tensor_scale: ts,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn extract_additive_step(prev: &TensorExpr, next: &TensorExpr) -> Option<TensorExpr> {
+    match next {
+        TensorExpr::Binary {
+            op: BinaryMathOp::Add,
+            lhs,
+            rhs,
+        } => {
+            if lhs.as_ref() == prev {
+                Some((**rhs).clone())
+            } else if rhs.as_ref() == prev {
+                Some((**lhs).clone())
+            } else {
+                None
+            }
+        }
+        TensorExpr::Fma { a, b, c } if c.as_ref() == prev => {
+            Some(expr_mul((**a).clone(), (**b).clone()))
+        }
+        _ => None,
+    }
+}
+
+fn extract_binary_step(
+    prev: &TensorExpr,
+    next: &TensorExpr,
+    target_op: BinaryMathOp,
+) -> Option<TensorExpr> {
+    let TensorExpr::Binary { op, lhs, rhs } = next else {
         return None;
     };
+    if *op != target_op {
+        return None;
+    }
     if lhs.as_ref() == prev {
         Some((**rhs).clone())
     } else if rhs.as_ref() == prev {
@@ -1146,53 +2129,25 @@ fn extract_additive_step(prev: &AlgExpr, next: &AlgExpr) -> Option<AlgExpr> {
     }
 }
 
-fn extract_max_step(prev: &AlgExpr, next: &AlgExpr) -> Option<AlgExpr> {
-    let AlgExpr::Binary(super::algebra::BinOp::Max, lhs, rhs) = next else {
-        return None;
-    };
-    if lhs.as_ref() == prev {
-        Some((**rhs).clone())
-    } else if rhs.as_ref() == prev {
-        Some((**lhs).clone())
-    } else {
-        None
-    }
-}
-
-fn fold_additive_recurrence(
-    pre: Option<&AlgExpr>,
-    step: &AlgExpr,
-    iv_var: u32,
-    trip_width: Option<u64>,
-) -> AlgExpr {
-    let core = match step {
-        AlgExpr::Contract { .. } => step.clone(),
-        AlgExpr::Binary(super::algebra::BinOp::Mul, a, b) if a != b => AlgExpr::Contract {
-            lhs: a.clone(),
-            rhs: b.clone(),
-        },
-        _ => AlgExpr::Reduce {
-            kind: ReduceAlg::Sum,
-            base: Box::new(step.clone()),
-            reduced_var: Some(iv_var),
-            width: trip_width,
-        },
-    };
-    match pre {
-        None => core,
-        Some(p) if p.as_f32() == Some(0.0) => core,
-        Some(p) => mk_add(p.clone(), core),
-    }
-}
-
-fn eval_operand(op: &Operand, state: &LiftState) -> RegState {
+fn eval_operand(op: &Operand, state: &LiftState, vars: &VarTable) -> RegState {
     match op {
-        Operand::Reg(r) => state
-            .regs
-            .get(r)
-            .cloned()
-            .map(|mut rv| {
+        Operand::Reg(r) => {
+            if let Some(rv) = state.regs.get(r).cloned() {
+                let mut rv = rv;
                 rv.expr = state.simplify_expr(&rv.expr);
+                if let Some(ref mut prs) = rv.partial_reduce
+                    && let Some(ref vg) = prs.valid_guard
+                {
+                    if state
+                        .known_cmps
+                        .iter()
+                        .any(|kc| idx_guard_implies_other(kc, vg) == Some(true))
+                    {
+                        prs.valid_guard = None;
+                    } else {
+                        rv.partial_reduce = None;
+                    }
+                }
                 if let Some((v, d, Some(ref pred))) = rv.peer_shift {
                     if state.eval_pred_label(pred) == Some(true) {
                         rv.peer_shift = Some((v, d, None));
@@ -1200,14 +2155,27 @@ fn eval_operand(op: &Operand, state: &LiftState) -> RegState {
                         rv.peer_shift = None;
                     }
                 }
-                rv
-            })
-            .unwrap_or_else(|| RegState::opaque(format!("uninitialized reg `{r}`"))),
-        Operand::ImmF32Bits(bits) => RegState::from_expr(AlgExpr::const_f32(f32::from_bits(*bits))),
-        Operand::ImmF64Bits(bits) => {
-            RegState::from_expr(AlgExpr::const_f32(f64::from_bits(*bits) as f32))
+                return rv;
+            }
+            if let Some(special) = r.strip_prefix('%')
+                && let Some(vid) = vars.id_of(special)
+            {
+                let idx = state.apply_var_substs_idx(&IdxExpr::var(vid));
+                return RegState::from_idx(idx);
+            }
+            RegState::opaque(format!("uninitialized reg `{r}`"))
         }
-        Operand::ImmInt(v) => RegState::from_expr(AlgExpr::const_f32(*v as f32)),
+        Operand::ImmF32Bits(bits) => RegState::from_expr(TensorExpr::Const(ScalarConst::from_f32(
+            f32::from_bits(*bits),
+        ))),
+        Operand::ImmF64Bits(bits) => RegState::from_expr(TensorExpr::Const(ScalarConst::from_f64(
+            f64::from_bits(*bits),
+        ))),
+        Operand::ImmInt(v) => {
+            let mut rs = RegState::from_expr(TensorExpr::Const(ScalarConst::from_int(*v)));
+            rs.idx_expr = Some(IdxExpr::constant(*v));
+            rs
+        }
         _ => RegState::opaque("non-scalar operand"),
     }
 }
@@ -1217,53 +2185,90 @@ fn write_reg(dst_reg: &str, val: RegState, inst: &PtxInst, state: &mut LiftState
         return;
     }
     if let Some(guard) = &inst.guard {
+        if let Some(decided) = eval_guard_known(&guard.pred_reg, guard.negated, state) {
+            if decided {
+                state.regs.insert(dst_reg.to_string(), val);
+            }
+            return;
+        }
         let prev = state
             .regs
             .get(dst_reg)
             .map(|r| r.expr.clone())
-            .unwrap_or_else(|| AlgExpr::Opaque(format!("pre-guard `{dst_reg}`")));
-        let pred = if guard.negated {
-            format!("!{}", guard.pred_reg)
+            .unwrap_or_else(|| TensorExpr::Opaque(format!("pre-guard `{dst_reg}`")));
+        if let Some(idx_g) = pred_to_idx_guard(&guard.pred_reg, guard.negated, state) {
+            state.regs.insert(
+                dst_reg.to_string(),
+                RegState::from_expr(TensorExpr::Ite {
+                    cond: vec![idx_g],
+                    then_val: Box::new(val.expr),
+                    else_val: Box::new(prev),
+                }),
+            );
         } else {
-            guard.pred_reg.clone()
-        };
-        state.regs.insert(
-            dst_reg.to_string(),
-            RegState::from_expr(AlgExpr::Select {
-                pred,
-                t_val: Box::new(val.expr),
-                f_val: Box::new(prev),
-            }),
-        );
+            state.regs.insert(
+                dst_reg.to_string(),
+                RegState::opaque(format!(
+                    "predicated write to `{dst_reg}` on unmodeled guard"
+                )),
+            );
+        }
     } else {
         state.regs.insert(dst_reg.to_string(), val);
     }
 }
 
+fn idx_coords_to_linear(coords: &[IdxExpr], vars: &VarTable) -> Vec<LinearExpr> {
+    coords
+        .iter()
+        .map(|c| {
+            c.to_linear_with_table(vars).unwrap_or_else(|| LinearExpr {
+                terms: Vec::new(),
+                constant: c.constant,
+            })
+        })
+        .collect()
+}
+
+fn add_const_to_last_linear(coords: &[LinearExpr], delta: i64) -> Vec<LinearExpr> {
+    let mut out: Vec<LinearExpr> = coords.iter().map(LinearExpr::duplicate).collect();
+    if let Some(last) = out.last_mut() {
+        last.constant = last.constant.saturating_add(delta);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_recorded_store(
     buf_name: &str,
     line: u32,
-    dst_row: LinKey,
-    dst_col: LinKey,
+    dst_coords: Vec<LinearExpr>,
+    store_guards: Vec<LinearCmp>,
+    op: StoreOp,
     per_item_elems: i64,
-    expr: AlgExpr,
+    rv: RegState,
     ctx: &mut LiftCtx<'_>,
 ) {
     if per_item_elems == 2
-        && let AlgExpr::Pack2 { lo, hi } = expr
+        && let Some(pack) = rv.pack2
     {
+        let (lo, hi) = *pack;
         let stores = ctx.stores.entry(buf_name.to_string()).or_default();
         stores.push(RecordedStore {
+            dst_coords: dst_coords.iter().map(LinearExpr::duplicate).collect(),
+            store_guards: store_guards.iter().map(LinearCmp::duplicate).collect(),
+            op,
+            val: lo,
             line,
-            dst_row: dst_row.clone(),
-            dst_col: dst_col.clone(),
-            expr: *lo,
+            width_elems: 1,
         });
         stores.push(RecordedStore {
+            dst_coords: add_const_to_last_linear(&dst_coords, 1),
+            store_guards,
+            op,
+            val: hi,
             line,
-            dst_row,
-            dst_col: dst_col.add_const(1),
-            expr: *hi,
+            width_elems: 1,
         });
         return;
     }
@@ -1271,10 +2276,12 @@ fn emit_recorded_store(
         .entry(buf_name.to_string())
         .or_default()
         .push(RecordedStore {
+            dst_coords,
+            store_guards,
+            op,
+            val: rv.expr,
             line,
-            dst_row,
-            dst_col,
-            expr,
+            width_elems: u32::try_from(per_item_elems.max(1)).unwrap_or(1),
         });
 }
 
@@ -1294,42 +2301,50 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                     .get(base)
                     .map(String::as_str)
                     .unwrap_or(base.as_str());
-                let val = if mapped == "zero" {
-                    RegState::from_expr(AlgExpr::const_f32(0.0))
+                let mut val = if mapped == "zero" {
+                    RegState::from_expr(TensorExpr::Const(ScalarConst::from_int(0)))
                 } else {
-                    RegState::from_expr(AlgExpr::Scalar(mapped.to_string()))
+                    RegState::from_expr(TensorExpr::ScalarParam(mapped.to_string()))
                 };
+                if let Some(vid) = vars.id_of(mapped) {
+                    val.idx_expr = Some(state.apply_var_substs_idx(&IdxExpr::var(vid)));
+                }
                 write_reg(dst, val, inst, state);
             }
         }
         "ld" => {
             if let Some(site) = ctx.lowered.sites.global_sites.get(&inst.site_id) {
-                let base_row = LinKey::from_expr(&site.row);
-                let base_col = LinKey::from_expr(&site.col);
-                // Detect indirect Gather when `row` depends on a freshly loaded integer index variable.
-                let gather_idx_buf = base_row
-                    .terms
+                let base_coords: Vec<IdxExpr> = site
+                    .coords
                     .iter()
-                    .find_map(|&(vid, _)| ctx.int_load_bufs.get(&vid).cloned());
+                    .map(|c| ctx.expand_linear(c, state))
+                    .collect();
 
                 let make_lane = |lane_col_offset: i64, lane_width_bytes: u32| -> RegState {
-                    let col_k = base_col.add_const(lane_col_offset);
-                    let expr = if let Some(ref idx_b) = gather_idx_buf {
-                        AlgExpr::Gather {
-                            table: site.buf_name.clone(),
-                            indices: idx_b.clone(),
-                            row: base_row.clone(),
-                            col: col_k,
-                        }
-                    } else {
-                        AlgExpr::Load {
-                            buf: site.buf_name.clone(),
-                            row: base_row.clone(),
-                            col: col_k,
-                            width_bytes: lane_width_bytes,
-                        }
+                    let mut coords = base_coords.clone();
+                    if lane_col_offset != 0
+                        && let Some(last) = coords.last_mut()
+                    {
+                        *last = last.add(&IdxExpr::constant(lane_col_offset));
+                    }
+                    let expr = TensorExpr::Load {
+                        buf: site.buf_name.clone(),
+                        coords: coords.clone(),
                     };
-                    RegState::from_expr(expr)
+                    let mut rs = RegState::from_load(expr, lane_width_bytes);
+                    if spec_buf_dtype(&site.buf_name, ctx.spec).is_some_and(|dt| {
+                        matches!(
+                            dt,
+                            SpecDType::U8
+                                | SpecDType::U16
+                                | SpecDType::U32
+                                | SpecDType::I32
+                                | SpecDType::U64
+                        )
+                    }) {
+                        rs.idx_expr = Some(IdxExpr::load_int(site.buf_name.clone(), coords));
+                    }
+                    rs
                 };
 
                 match inst.operands.first() {
@@ -1354,7 +2369,7 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                     _ => {}
                 }
             } else if let Some(sm) = ctx.lowered.sites.shared_sites.get(&inst.site_id) {
-                let base_off = LinKey::from_expr(&sm.byte_offset);
+                let base_off = ctx.expand_linear(&sm.byte_offset, state);
                 let read_sw = sm.swizzle.map(|(k, _, _)| k).unwrap_or(SwizzleKind::Linear);
                 let read_span = compute_affine_span(&base_off, sm.width_bytes, vars, read_sw);
                 let slice_content = state
@@ -1379,8 +2394,9 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                         let per_item_bytes = (sm.width_bytes / (items.len() as u32)).max(1);
                         for (k, it) in items.iter().enumerate() {
                             if let Operand::Reg(dst) = it {
-                                let item_off =
-                                    base_off.add_const((k as i64) * i64::from(per_item_bytes));
+                                let item_off = base_off.add(&IdxExpr::constant(
+                                    (k as i64) * i64::from(per_item_bytes),
+                                ));
                                 let rv = match &slice_content {
                                     Some(content) => read_smem_region(
                                         content,
@@ -1412,7 +2428,7 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                 };
                 match inst.operands.first() {
                     Some(Operand::Reg(dst)) => {
-                        write_reg(dst, RegState::opaque(reason), inst, state)
+                        write_reg(dst, RegState::opaque(reason), inst, state);
                     }
                     Some(Operand::Tuple(items)) => {
                         for it in items {
@@ -1430,78 +2446,86 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                 if !record_stores {
                     return;
                 }
-                let base_row =
-                    state.simplify_linkey_with_cta_eqs(&LinKey::from_expr(&site.row), vars);
-                let base_col =
-                    state.simplify_linkey_with_cta_eqs(&LinKey::from_expr(&site.col), vars);
-                let guard_wrap = |e: AlgExpr| -> AlgExpr {
-                    if let Some(g) = &inst.guard {
-                        let pred = if g.negated {
-                            format!("!{}", g.pred_reg)
-                        } else {
-                            g.pred_reg.clone()
-                        };
-                        AlgExpr::Select {
-                            pred,
-                            t_val: Box::new(e),
-                            f_val: Box::new(AlgExpr::Opaque(
-                                "predicated global store skipped".to_string(),
-                            )),
-                        }
-                    } else {
-                        e
-                    }
-                };
+                // Respect active concrete guard evaluation (e.g. during micro-loop unrolling).
+                if let Some(g) = &inst.guard
+                    && eval_guard_known(&g.pred_reg, g.negated, state) == Some(false)
+                {
+                    return;
+                }
+                let base_coords: Vec<LinearExpr> = site
+                    .coords
+                    .iter()
+                    .map(|c| {
+                        let idx =
+                            state.simplify_idx_with_cta_eqs(&ctx.expand_linear(c, state), vars);
+                        idx.to_linear_with_table(vars)
+                            .unwrap_or_else(|| c.duplicate())
+                    })
+                    .collect();
+                let store_guards: Vec<LinearCmp> =
+                    site.guards.iter().map(LinearCmp::duplicate).collect();
+
                 match inst.operands.get(1) {
                     Some(Operand::Tuple(items)) if !items.is_empty() => {
                         let per_item_elems =
                             (i64::from(site.width_elems) / (items.len() as i64)).max(1);
-                        // Check EVERY vector lane `k in 0..vec_len` distinctly.
                         for (k, it) in items.iter().enumerate() {
-                            let raw =
-                                state.simplify_with_cta_eqs(&eval_operand(it, state).expr, vars);
-                            let e = guard_wrap(raw);
+                            let mut rv = eval_operand(it, state, vars);
+                            rv.expr = state.simplify_with_cta_eqs(&rv.expr, vars);
+                            if let Some(ref mut p) = rv.pack2 {
+                                p.0 = state.simplify_with_cta_eqs(&p.0, vars);
+                                p.1 = state.simplify_with_cta_eqs(&p.1, vars);
+                            }
                             emit_recorded_store(
                                 &site.buf_name,
                                 src_line,
-                                base_row.clone(),
-                                base_col.add_const((k as i64) * per_item_elems),
+                                add_const_to_last_linear(&base_coords, (k as i64) * per_item_elems),
+                                store_guards.iter().map(LinearCmp::duplicate).collect(),
+                                StoreOp::Write,
                                 per_item_elems,
-                                e,
+                                rv,
                                 ctx,
                             );
                         }
                     }
                     Some(val_op) => {
-                        let raw =
-                            state.simplify_with_cta_eqs(&eval_operand(val_op, state).expr, vars);
-                        let e = guard_wrap(raw);
+                        let mut rv = eval_operand(val_op, state, vars);
+                        rv.expr = state.simplify_with_cta_eqs(&rv.expr, vars);
+                        if let Some(ref mut p) = rv.pack2 {
+                            p.0 = state.simplify_with_cta_eqs(&p.0, vars);
+                            p.1 = state.simplify_with_cta_eqs(&p.1, vars);
+                        }
                         emit_recorded_store(
                             &site.buf_name,
                             src_line,
-                            base_row,
-                            base_col,
+                            base_coords,
+                            store_guards,
+                            StoreOp::Write,
                             i64::from(site.width_elems.max(1)),
-                            e,
+                            rv,
                             ctx,
                         );
                     }
                     None => {}
                 }
             } else if let Some(sm) = ctx.lowered.sites.shared_sites.get(&inst.site_id) {
+                if let Some(g) = &inst.guard
+                    && eval_guard_known(&g.pred_reg, g.negated, state) == Some(false)
+                {
+                    return;
+                }
                 state.async_proxy_clean = false;
-                let off_key = LinKey::from_expr(&sm.byte_offset);
+                let off_idx = ctx.expand_linear(&sm.byte_offset, state);
                 let sm_sw = sm.swizzle.map(|(k, _, _)| k).unwrap_or(SwizzleKind::Linear);
-                let span = compute_affine_span(&off_key, sm.width_bytes, vars, sm_sw);
-                // Async cluster and CTA shared stores remain unsynced until barrier/mbarrier wait.
+                let span = compute_affine_span(&off_idx, sm.width_bytes, vars, sm_sw);
                 let synced = false;
                 if let Some(ref dest_rank_expr) = sm.dest_rank {
-                    let dest_rank = LinKey::from_expr(dest_rank_expr);
+                    let dest_rank = ctx.expand_linear(dest_rank_expr, state);
                     let content = match inst.operands.get(1) {
                         Some(val_op) => {
-                            let expr = eval_operand(val_op, state).expr;
+                            let expr = eval_operand(val_op, state, vars).expr;
                             if let Some(rank_var) = vars.id_of("cluster_ctarank")
-                                && let Some((v, stride, base)) = off_key.single_var_affine()
+                                && let Some((v, stride, base)) = off_idx.single_var_affine()
                                 && v == rank_var
                                 && stride >= i64::from(sm.width_bytes)
                             {
@@ -1529,12 +2553,12 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                 match inst.operands.get(1) {
                     Some(Operand::Tuple(items)) if !items.is_empty() => {
                         let elem_b = i64::from(sm.width_bytes) / (items.len() as i64).max(1);
-                        if let Some(base_c) = off_key.as_const() {
+                        if let Some(base_c) = off_idx.as_const() {
                             let mut slots = BTreeMap::new();
                             for (k, it) in items.iter().enumerate() {
                                 slots.insert(
                                     base_c + (k as i64) * elem_b,
-                                    eval_operand(it, state).expr,
+                                    eval_operand(it, state, vars).expr,
                                 );
                             }
                             state.write_smem_slice(
@@ -1546,18 +2570,20 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                                     synced,
                                 },
                             );
-                        } else if let Some(tile) = try_lift_st_shared_v4_mma_tile_a(
-                            items,
-                            sm,
-                            &off_key,
-                            &state.pred_cmps,
-                            vars,
-                            |op| eval_operand(op, state).expr,
-                        ) {
+                        } else if let Some(tile) =
+                            try_lift_st_shared_v4_tile(items, sm, &off_idx, vars, ctx.spec, |o| {
+                                let rv = eval_operand(o, state, vars);
+                                MmaOperandView {
+                                    expr: rv.expr,
+                                    width_bytes: rv.load_width_bytes,
+                                    ldmatrix_frag: rv.ldmatrix_frag,
+                                }
+                            })
+                        {
                             state.write_smem_slice(
                                 sm.region_id,
                                 span,
-                                SmemRegionContent::MmaTileA(tile),
+                                SmemRegionContent::SmemTile2D(tile),
                             );
                         } else {
                             state.write_smem_slice(
@@ -1570,8 +2596,8 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                         }
                     }
                     Some(val_op) => {
-                        let expr = eval_operand(val_op, state).expr;
-                        if let Some((v, stride, base)) = off_key.single_var_affine()
+                        let rv = eval_operand(val_op, state, vars);
+                        if let Some((v, stride, base)) = off_idx.single_var_affine()
                             && stride > 0
                             && sm_sw == SwizzleKind::Linear
                         {
@@ -1582,25 +2608,27 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                                     writer_var: v,
                                     stride_bytes: stride,
                                     base_bytes: base,
-                                    expr,
+                                    expr: rv.expr,
+                                    pack2: rv.pack2,
                                     valid_lt: None,
                                     synced,
                                 },
                             );
-                        } else if let Some(c) = off_key.as_const()
+                        } else if let Some(c) = off_idx.as_const()
                             && sm_sw == SwizzleKind::Linear
                         {
                             let elem_b = i64::from(sm.width_bytes).max(1);
-                            state.write_smem_const_slot(sm.region_id, c, elem_b, expr, synced);
-                        } else if !off_key.terms.is_empty() {
+                            state.write_smem_const_slot(sm.region_id, c, elem_b, rv.expr, synced);
+                        } else if !off_idx.terms.is_empty() {
                             state.write_smem_slice(
                                 sm.region_id,
                                 span,
                                 SmemRegionContent::ThreadArrayND {
-                                    byte_offset: off_key,
+                                    byte_offset: off_idx,
                                     width_bytes: sm.width_bytes,
                                     swizzle: sm_sw,
-                                    expr,
+                                    expr: rv.expr,
+                                    pack2: rv.pack2,
                                     synced,
                                 },
                             );
@@ -1618,12 +2646,18 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
         }
         "cp" => {
             if let Some(tma) = ctx.lowered.sites.tma_sites.get(&inst.site_id) {
-                let smem_base = LinKey::from_expr(&tma.smem_byte_offset);
+                let smem_base = ctx.expand_linear(&tma.smem_byte_offset, state);
                 let span = compute_affine_span(&smem_base, tma.tile_bytes, vars, tma.swizzle);
                 if !tma.is_store {
-                    let coords: Vec<LinKey> = tma.coords.iter().map(LinKey::from_expr).collect();
+                    let coords: Vec<IdxExpr> = tma
+                        .coords
+                        .iter()
+                        .map(|c| ctx.expand_linear(c, state))
+                        .collect();
                     let linear_row_col = match (&tma.linear_row, &tma.linear_col) {
-                        (Some(r), Some(c)) => Some((LinKey::from_expr(r), LinKey::from_expr(c))),
+                        (Some(r), Some(c)) => {
+                            Some((ctx.expand_linear(r, state), ctx.expand_linear(c, state)))
+                        }
                         _ => None,
                     };
                     state.write_smem_slice(
@@ -1651,28 +2685,55 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                 && !inst.has_modifier("prefetch")
                 && let Some(cp) = ctx.lowered.sites.cp_async_sites.get(&inst.site_id)
             {
-                let off_key = LinKey::from_expr(&cp.dst_byte_offset);
+                let off_idx = ctx.expand_linear(&cp.dst_byte_offset, state);
+                let src_row_idx = ctx.expand_linear(&cp.src_row, state);
+                let src_col_idx = ctx.expand_linear(&cp.src_col, state);
+                let src_guards: Vec<IdxGuard> = cp
+                    .src_guard
+                    .iter()
+                    .map(|g| ctx.expand_cmp(g, state))
+                    .collect();
                 let cp_sw = cp
                     .dst_swizzle
                     .map(|(k, _)| k)
                     .unwrap_or(SwizzleKind::Linear);
-                let span = compute_affine_span(&off_key, cp.dst_width_bytes, vars, cp_sw);
-                if let Some(tile) =
-                    try_lift_cp_async_mma_tile_a(cp, &off_key, &state.known_cmps, vars)
-                {
+                let span = compute_affine_span(&off_idx, cp.dst_width_bytes, vars, cp_sw);
+                if let Some(tile) = try_lift_cp_async_tile(
+                    cp,
+                    &off_idx,
+                    &src_row_idx,
+                    &src_col_idx,
+                    &src_guards,
+                    &state.known_cmps,
+                    vars,
+                    ctx.spec,
+                ) {
                     state.write_smem_slice(
                         cp.dst_region_id,
                         span,
-                        SmemRegionContent::MmaTileA(tile),
+                        SmemRegionContent::SmemTile2D(tile),
                     );
                 } else {
-                    let src_expr = AlgExpr::Load {
-                        buf: cp.src_buf_name.clone(),
-                        row: LinKey::from_expr(&cp.src_row),
-                        col: LinKey::from_expr(&cp.src_col),
-                        width_bytes: cp.dst_width_bytes,
+                    let rank = ctx.buf_ranks.get(&cp.src_buf_name).copied().unwrap_or(2);
+                    let load_coords = if rank == 1 {
+                        vec![src_col_idx]
+                    } else {
+                        vec![src_row_idx, src_col_idx]
                     };
-                    if let Some((v, stride, base)) = off_key.single_var_affine()
+                    let raw_src = TensorExpr::Load {
+                        buf: cp.src_buf_name.clone(),
+                        coords: load_coords,
+                    };
+                    let src_expr = if src_guards.is_empty() {
+                        raw_src
+                    } else {
+                        TensorExpr::Ite {
+                            cond: src_guards,
+                            then_val: Box::new(raw_src),
+                            else_val: Box::new(TensorExpr::Const(ScalarConst::from_int(0))),
+                        }
+                    };
+                    if let Some((v, stride, base)) = off_idx.single_var_affine()
                         && stride > 0
                     {
                         state.write_smem_slice(
@@ -1683,6 +2744,7 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                                 stride_bytes: stride,
                                 base_bytes: base,
                                 expr: src_expr,
+                                pack2: None,
                                 valid_lt: None,
                                 synced: false,
                             },
@@ -1698,48 +2760,53 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
             }
         }
         "ldmatrix" => {
-            let frags: Option<[AlgExpr; 4]> = if let Some(sm) =
-                ctx.lowered.sites.shared_sites.get(&inst.site_id)
-            {
-                let read_off = LinKey::from_expr(&sm.byte_offset);
-                let read_sw = sm.swizzle.map(|(k, _, _)| k).unwrap_or(SwizzleKind::Linear);
-                let read_span = compute_affine_span(&read_off, sm.width_bytes, vars, read_sw);
-                let source = match state
-                    .find_smem_slice(sm.region_id, read_span)
-                    .map(|e| &e.content)
-                {
-                    Some(SmemRegionContent::MmaTileA(tile)) => Some(LdmatrixSource::MmaTileA(tile)),
-                    Some(SmemRegionContent::TmaTile {
-                        buf,
-                        coords,
-                        box_dims,
-                        elem_bytes,
-                        smem_base,
-                        swizzle,
-                        synced,
-                        ..
-                    }) => Some(LdmatrixSource::TmaTile {
-                        buf: buf.as_str(),
-                        coords: coords.as_slice(),
-                        box_dims: box_dims.as_slice(),
-                        elem_bytes: *elem_bytes,
-                        smem_base,
-                        swizzle: *swizzle,
-                        synced: *synced,
-                    }),
-                    _ => None,
+            let frags: Option<Vec<LdmatrixFrag8x8>> =
+                if let Some(sm) = ctx.lowered.sites.shared_sites.get(&inst.site_id) {
+                    let read_off = ctx.expand_linear(&sm.byte_offset, state);
+                    let read_sw = sm.swizzle.map(|(k, _, _)| k).unwrap_or(SwizzleKind::Linear);
+                    let read_span = compute_affine_span(&read_off, sm.width_bytes, vars, read_sw);
+                    let source = match state
+                        .find_smem_slice(sm.region_id, read_span)
+                        .map(|e| &e.content)
+                    {
+                        Some(SmemRegionContent::SmemTile2D(tile)) => {
+                            Some(LdmatrixSource::SmemTile2D(tile))
+                        }
+                        Some(SmemRegionContent::TmaTile {
+                            buf,
+                            coords,
+                            box_dims,
+                            elem_bytes,
+                            smem_base,
+                            swizzle,
+                            synced,
+                            ..
+                        }) => Some(LdmatrixSource::TmaTile {
+                            buf: buf.as_str(),
+                            coords: coords.as_slice(),
+                            box_dims: box_dims.as_slice(),
+                            elem_bytes: *elem_bytes,
+                            smem_base,
+                            swizzle: *swizzle,
+                            synced: *synced,
+                        }),
+                        _ => None,
+                    };
+                    source.and_then(|src| eval_ldmatrix(inst, src, sm, &read_off, read_sw, vars))
+                } else {
+                    None
                 };
-                source.and_then(|src| eval_ldmatrix(src, sm, &read_off, read_sw, vars))
-            } else {
-                None
-            };
             if let Some(Operand::Tuple(items)) = inst.operands.first() {
                 for (idx, it) in items.iter().enumerate() {
                     if let Operand::Reg(dst) = it {
-                        let rv = match (&frags, items.len()) {
-                            (Some(fs), 4) => RegState::from_expr(fs[idx].clone()),
+                        let rv = match &frags {
+                            Some(fs) if idx < fs.len() => {
+                                let mut rs = RegState::opaque("ldmatrix fragment register");
+                                rs.ldmatrix_frag = Some(fs[idx].clone());
+                                rs
+                            }
                             _ => RegState::opaque(
-                                "ldmatrix missing verified synced MmaTileA/TmaTile or swizzle/offset match",
+                                "ldmatrix missing verified synced SmemTile2D/TmaTile or swizzle/offset match",
                             ),
                         };
                         write_reg(dst, rv, inst, state);
@@ -1761,43 +2828,32 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                         && let (Some(buf_name), Some(row_e), Some(col_e), Some(vop)) =
                             (&site.buf_name, &site.row, &site.col, val_op)
                     {
-                        let dst_row =
-                            state.simplify_linkey_with_cta_eqs(&LinKey::from_expr(row_e), vars);
-                        let dst_col =
-                            state.simplify_linkey_with_cta_eqs(&LinKey::from_expr(col_e), vars);
-                        let raw_val =
-                            state.simplify_with_cta_eqs(&eval_operand(vop, state).expr, vars);
-                        let atomic_expr = AlgExpr::AtomicAdd {
-                            buf: buf_name.clone(),
-                            row: dst_row.clone(),
-                            col: dst_col.clone(),
-                            val: Box::new(raw_val),
-                            width_bytes: site.width_bytes,
+                        let rank = ctx.buf_ranks.get(buf_name).copied().unwrap_or(2);
+                        let keep_linear_idx = |e: &LinearExpr| {
+                            let raw = state.apply_var_substs_idx(&IdxExpr::from_linear(e));
+                            state.simplify_idx_with_cta_eqs(&raw, vars)
                         };
-                        let final_expr = if let Some(g) = &inst.guard {
-                            let pred = if g.negated {
-                                format!("!{}", g.pred_reg)
-                            } else {
-                                g.pred_reg.clone()
-                            };
-                            AlgExpr::Select {
-                                pred,
-                                t_val: Box::new(atomic_expr),
-                                f_val: Box::new(AlgExpr::Opaque(
-                                    "predicated global atomic skipped".to_string(),
-                                )),
-                            }
+                        let row_idx = keep_linear_idx(row_e);
+                        let col_idx = keep_linear_idx(col_e);
+                        let dst_coords = if rank == 1 {
+                            idx_coords_to_linear(&[col_idx], vars)
                         } else {
-                            atomic_expr
+                            idx_coords_to_linear(&[row_idx, col_idx], vars)
                         };
+                        let raw_val =
+                            state.simplify_with_cta_eqs(&eval_operand(vop, state, vars).expr, vars);
+                        let store_guards: Vec<LinearCmp> =
+                            site.guards.iter().map(LinearCmp::duplicate).collect();
                         ctx.stores
                             .entry(buf_name.clone())
                             .or_default()
                             .push(RecordedStore {
+                                dst_coords,
+                                store_guards,
+                                op: StoreOp::AtomicAdd,
+                                val: raw_val,
                                 line: src_line,
-                                dst_row,
-                                dst_col,
-                                expr: final_expr,
+                                width_elems: 1,
                             });
                     }
                     if !is_red && let Some(Operand::Reg(dst)) = inst.operands.first() {
@@ -1811,9 +2867,9 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                 } else {
                     state.async_proxy_clean = false;
                     if let (Some(rid), Some(off_e)) = (site.region_id, &site.byte_offset) {
-                        let off_k = LinKey::from_expr(off_e);
+                        let off_idx = ctx.expand_linear(off_e, state);
                         let span = compute_affine_span(
-                            &off_k,
+                            &off_idx,
                             site.width_bytes,
                             vars,
                             SwizzleKind::Linear,
@@ -1855,46 +2911,39 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
         }
         "mov" => match (inst.operands.first(), inst.operands.get(1)) {
             (Some(Operand::Reg(dst)), Some(Operand::Tuple(items))) if items.len() == 2 => {
-                // PTX tuple pack order: `items[0]` is LOW half, `items[1]` is HIGH half.
-                let lo = eval_operand(&items[0], state).expr;
-                let hi = eval_operand(&items[1], state).expr;
-                write_reg(
-                    dst,
-                    RegState::from_expr(AlgExpr::Pack2 {
-                        lo: Box::new(lo),
-                        hi: Box::new(hi),
-                    }),
-                    inst,
-                    state,
-                );
+                let lo = eval_operand(&items[0], state, vars).expr;
+                let hi = eval_operand(&items[1], state, vars).expr;
+                let mut rs = RegState::from_expr(lo.clone());
+                rs.pack2 = Some(Box::new((lo, hi)));
+                write_reg(dst, rs, inst, state);
             }
             (Some(Operand::Tuple(items)), Some(src)) if items.len() == 2 => {
-                let sv = eval_operand(src, state).expr;
-                let (lo_e, hi_e) = match sv {
-                    AlgExpr::Pack2 { lo, hi } => (*lo, *hi),
-                    AlgExpr::Load {
-                        buf,
-                        row,
-                        col,
-                        width_bytes: 4,
-                    } if spec_buf_dtype(&buf, ctx.spec).is_some_and(|dt| dt.elem_bytes() == 2) => (
-                        AlgExpr::Load {
+                let sv = eval_operand(src, state, vars);
+                let (lo_e, hi_e) = if let Some(pack) = sv.pack2 {
+                    *pack
+                } else if let TensorExpr::Load { buf, coords } = sv.expr
+                    && sv.load_width_bytes == Some(4)
+                    && spec_buf_dtype(&buf, ctx.spec).is_some_and(|dt| dt.elem_bytes() == 2)
+                {
+                    let mut hi_coords = coords.clone();
+                    if let Some(last) = hi_coords.last_mut() {
+                        *last = last.add(&IdxExpr::constant(1));
+                    }
+                    (
+                        TensorExpr::Load {
                             buf: buf.clone(),
-                            row: row.clone(),
-                            col: col.clone(),
-                            width_bytes: 2,
+                            coords,
                         },
-                        AlgExpr::Load {
+                        TensorExpr::Load {
                             buf,
-                            row,
-                            col: col.add_const(1),
-                            width_bytes: 2,
+                            coords: hi_coords,
                         },
-                    ),
-                    _ => (
-                        AlgExpr::Opaque("unpacked mov low lane".to_string()),
-                        AlgExpr::Opaque("unpacked mov high lane".to_string()),
-                    ),
+                    )
+                } else {
+                    (
+                        TensorExpr::Opaque("unpacked mov low lane".to_string()),
+                        TensorExpr::Opaque("unpacked mov high lane".to_string()),
+                    )
                 };
                 if let Operand::Reg(r0) = &items[0] {
                     write_reg(r0, RegState::from_expr(lo_e), inst, state);
@@ -1904,46 +2953,53 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                 }
             }
             (Some(Operand::Reg(dst)), Some(src)) => {
-                let rv = eval_operand(src, state);
+                let rv = eval_operand(src, state, vars);
                 write_reg(dst, rv, inst, state);
             }
             _ => {}
         },
         "cvt" => {
             if inst.operands.len() >= 3
-                && (inst.has_modifier("bf16x2") || inst.has_modifier("f16x2"))
+                && (inst.has_modifier("bf16x2")
+                    || inst.has_modifier("f16x2")
+                    || inst.has_modifier("e4m3x2")
+                    || inst.has_modifier("ue8m0x2"))
                 && let (Some(Operand::Reg(dst)), Some(hi_op), Some(lo_op)) = (
                     inst.operands.first(),
                     inst.operands.get(1),
                     inst.operands.get(2),
                 )
             {
-                // PTX ISA operand order: `cvt.rn.{bf16x2,f16x2}.f32 d, a, b` places `b` (op[2])
-                // in LOW 16 bits and `a` (op[1]) in HIGH 16 bits.
-                let hi_raw = eval_operand(hi_op, state).expr;
-                let lo_raw = eval_operand(lo_op, state).expr;
+                let hi_raw = eval_operand(hi_op, state, vars).expr;
+                let lo_raw = eval_operand(lo_op, state, vars).expr;
                 let (lo_e, hi_e) = if inst.has_modifier("bf16x2") {
                     (
-                        AlgExpr::Unary(UnOp::CastBf16, Box::new(lo_raw)),
-                        AlgExpr::Unary(UnOp::CastBf16, Box::new(hi_raw)),
+                        expr_unary(UnaryMathOp::RoundTo(SpecDType::Bf16), lo_raw),
+                        expr_unary(UnaryMathOp::RoundTo(SpecDType::Bf16), hi_raw),
+                    )
+                } else if inst.has_modifier("f16x2") {
+                    (
+                        expr_unary(UnaryMathOp::RoundTo(SpecDType::F16), lo_raw),
+                        expr_unary(UnaryMathOp::RoundTo(SpecDType::F16), hi_raw),
+                    )
+                } else if inst.has_modifier("ue8m0x2") {
+                    (
+                        lift_quant_scale(lo_raw, BlockQuantFormat::Mxfp8Ue8m0B32),
+                        lift_quant_scale(hi_raw, BlockQuantFormat::Mxfp8Ue8m0B32),
                     )
                 } else {
-                    (lo_raw, hi_raw)
+                    (
+                        lift_e4m3_quant_or_round(lo_raw),
+                        lift_e4m3_quant_or_round(hi_raw),
+                    )
                 };
-                write_reg(
-                    dst,
-                    RegState::from_expr(AlgExpr::Pack2 {
-                        lo: Box::new(lo_e),
-                        hi: Box::new(hi_e),
-                    }),
-                    inst,
-                    state,
-                );
+                let mut rs = RegState::from_expr(lo_e.clone());
+                rs.pack2 = Some(Box::new((lo_e, hi_e)));
+                write_reg(dst, rs, inst, state);
             } else if let (Some(Operand::Reg(dst)), Some(src)) =
                 (inst.operands.first(), inst.operands.get(1))
             {
-                let sv = eval_operand(src, state);
-                // Inspect the exact destination vs source dtype tokens.
+                let sv = eval_operand(src, state, vars);
                 let dtypes: Vec<&str> = inst
                     .modifiers
                     .iter()
@@ -1952,7 +3008,9 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                         matches!(
                             *m,
                             "f16"
+                                | "f16x2"
                                 | "bf16"
+                                | "bf16x2"
                                 | "f32"
                                 | "f64"
                                 | "u8"
@@ -1964,23 +3022,41 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                                 | "s32"
                                 | "s64"
                                 | "e4m3"
+                                | "e4m3x2"
                                 | "e2m1"
+                                | "ue8m0"
+                                | "ue8m0x2"
+                                | "ue4m3"
                         )
                     })
                     .collect();
                 let dst_ty = dtypes.first().copied().unwrap_or("");
-                let out = if dst_ty == "bf16" {
-                    RegState::from_expr(AlgExpr::Unary(UnOp::CastBf16, Box::new(sv.expr)))
-                } else {
-                    // Widening (`cvt.f32.bf16`, `cvt.f32.f16`, integer widening) preserves exact mathematical value.
-                    sv
+                let out = match dst_ty {
+                    "bf16" => RegState::from_expr(expr_unary(
+                        UnaryMathOp::RoundTo(SpecDType::Bf16),
+                        sv.expr,
+                    )),
+                    "f16" => RegState::from_expr(expr_unary(
+                        UnaryMathOp::RoundTo(SpecDType::F16),
+                        sv.expr,
+                    )),
+                    "e4m3" => RegState::from_expr(lift_e4m3_quant_or_round(sv.expr)),
+                    "ue8m0" | "ue8m0x2" => RegState::from_expr(lift_quant_scale(
+                        sv.expr,
+                        BlockQuantFormat::Mxfp8Ue8m0B32,
+                    )),
+                    "ue4m3" => RegState::from_expr(lift_quant_scale(
+                        sv.expr,
+                        BlockQuantFormat::Nvfp4Ue4m3B16,
+                    )),
+                    _ => sv,
                 };
                 write_reg(dst, out, inst, state);
             }
         }
         "shfl" => {
             if let (Some(dst_op), Some(src_op)) = (inst.operands.first(), inst.operands.get(1)) {
-                let mut sv = eval_operand(src_op, state);
+                let mut sv = eval_operand(src_op, state, vars);
                 sv.shfl_bfly_xor = if inst.has_modifier("bfly") {
                     match inst.operands.get(2) {
                         Some(Operand::ImmInt(d)) if *d > 0 && (*d as u64).is_power_of_two() => {
@@ -2004,11 +3080,24 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                 inst.operands.get(1),
                 inst.operands.get(2),
             ) {
-                let va = eval_operand(a, state);
-                let vb = eval_operand(b, state);
-                let expr = try_fold_peer_reduce(&va, &vb, ReduceAlg::Sum, &ctx.lowered.var_table)
-                    .unwrap_or_else(|| mk_add(va.expr, vb.expr));
-                write_reg(dst, RegState::from_expr(expr), inst, state);
+                let va = eval_operand(a, state, vars);
+                let vb = eval_operand(b, state, vars);
+                let is_int = inst
+                    .modifiers
+                    .iter()
+                    .any(|m| matches!(m.as_str(), "u32" | "s32" | "u64" | "s64" | "u16" | "s16"));
+                if let Some(prs) = try_fold_peer_reduce(&va, &vb, PeerReduceKind::Sum, vars) {
+                    let mat = materialize_partial_reduce(&prs, vars, ctx);
+                    let mut rv = RegState::from_expr(mat);
+                    rv.partial_reduce = Some(prs);
+                    write_reg(dst, rv, inst, state);
+                } else {
+                    let mut rv = RegState::from_expr(expr_add(va.expr, vb.expr));
+                    if is_int && let (Some(ia), Some(ib)) = (va.idx_expr, vb.idx_expr) {
+                        rv.idx_expr = Some(ia.add(&ib));
+                    }
+                    write_reg(dst, rv, inst, state);
+                }
             }
         }
         "sub" => {
@@ -2017,14 +3106,13 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                 inst.operands.get(1),
                 inst.operands.get(2),
             ) {
-                let va = eval_operand(a, state);
-                let vb = eval_operand(b, state);
-                write_reg(
-                    dst,
-                    RegState::from_expr(mk_sub(va.expr, vb.expr)),
-                    inst,
-                    state,
-                );
+                let va = eval_operand(a, state, vars);
+                let vb = eval_operand(b, state, vars);
+                let mut rv = RegState::from_expr(expr_sub(va.expr, vb.expr));
+                if let (Some(ia), Some(ib)) = (va.idx_expr, vb.idx_expr) {
+                    rv.idx_expr = Some(ia.sub(&ib));
+                }
+                write_reg(dst, rv, inst, state);
             }
         }
         "mul" => {
@@ -2033,14 +3121,17 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                 inst.operands.get(1),
                 inst.operands.get(2),
             ) {
-                let va = eval_operand(a, state);
-                let vb = eval_operand(b, state);
-                write_reg(
-                    dst,
-                    RegState::from_expr(mk_mul(va.expr, vb.expr)),
-                    inst,
-                    state,
-                );
+                let va = eval_operand(a, state, vars);
+                let vb = eval_operand(b, state, vars);
+                let mut rv = RegState::from_expr(expr_mul(va.expr, vb.expr));
+                if let (Some(ia), Some(ib)) = (va.idx_expr, vb.idx_expr) {
+                    if let Some(c) = ia.as_const() {
+                        rv.idx_expr = Some(ib.scale(c));
+                    } else if let Some(c) = ib.as_const() {
+                        rv.idx_expr = Some(ia.scale(c));
+                    }
+                }
+                write_reg(dst, rv, inst, state);
             }
         }
         "fma" | "mad" => {
@@ -2050,15 +3141,15 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                 inst.operands.get(2),
                 inst.operands.get(3),
             ) {
-                let va = eval_operand(a, state);
-                let vb = eval_operand(b, state);
-                let vc = eval_operand(c, state);
-                write_reg(
-                    dst,
-                    RegState::from_expr(mk_add(mk_mul(va.expr, vb.expr), vc.expr)),
-                    inst,
-                    state,
-                );
+                let va = eval_operand(a, state, vars);
+                let vb = eval_operand(b, state, vars);
+                let vc = eval_operand(c, state, vars);
+                let expr = if op == "fma" || inst.has_modifier("f32") || inst.has_modifier("f64") {
+                    expr_fma(va.expr, vb.expr, vc.expr)
+                } else {
+                    expr_add(expr_mul(va.expr, vb.expr), vc.expr)
+                };
+                write_reg(dst, RegState::from_expr(expr), inst, state);
             }
         }
         "div" => {
@@ -2067,11 +3158,11 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                 inst.operands.get(1),
                 inst.operands.get(2),
             ) {
-                let va = eval_operand(a, state);
-                let vb = eval_operand(b, state);
+                let va = eval_operand(a, state, vars);
+                let vb = eval_operand(b, state, vars);
                 write_reg(
                     dst,
-                    RegState::from_expr(mk_div(va.expr, vb.expr)),
+                    RegState::from_expr(expr_div(va.expr, vb.expr)),
                     inst,
                     state,
                 );
@@ -2081,10 +3172,26 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
             if let (Some(Operand::Reg(dst)), Some(a)) =
                 (inst.operands.first(), inst.operands.get(1))
             {
-                let va = eval_operand(a, state);
+                let va = eval_operand(a, state, vars);
                 write_reg(
                     dst,
-                    RegState::from_expr(AlgExpr::Unary(UnOp::Rcp, Box::new(va.expr))),
+                    RegState::from_expr(expr_div(
+                        TensorExpr::Const(ScalarConst::from_int(1)),
+                        va.expr,
+                    )),
+                    inst,
+                    state,
+                );
+            }
+        }
+        "sqrt" => {
+            if let (Some(Operand::Reg(dst)), Some(a)) =
+                (inst.operands.first(), inst.operands.get(1))
+            {
+                let va = eval_operand(a, state, vars);
+                write_reg(
+                    dst,
+                    RegState::from_expr(expr_unary(UnaryMathOp::Sqrt, va.expr)),
                     inst,
                     state,
                 );
@@ -2094,10 +3201,10 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
             if let (Some(Operand::Reg(dst)), Some(a)) =
                 (inst.operands.first(), inst.operands.get(1))
             {
-                let va = eval_operand(a, state);
+                let va = eval_operand(a, state, vars);
                 write_reg(
                     dst,
-                    RegState::from_expr(AlgExpr::Unary(UnOp::Rsqrt, Box::new(va.expr))),
+                    RegState::from_expr(expr_unary(UnaryMathOp::Rsqrt, va.expr)),
                     inst,
                     state,
                 );
@@ -2107,18 +3214,75 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
             if let (Some(Operand::Reg(dst)), Some(a)) =
                 (inst.operands.first(), inst.operands.get(1))
             {
-                let va = eval_operand(a, state);
-                write_reg(dst, RegState::from_expr(mk_ex2(va.expr)), inst, state);
+                let va = eval_operand(a, state, vars);
+                write_reg(
+                    dst,
+                    RegState::from_expr(expr_unary(UnaryMathOp::Exp2, va.expr)),
+                    inst,
+                    state,
+                );
+            }
+        }
+        "lg2" => {
+            if let (Some(Operand::Reg(dst)), Some(a)) =
+                (inst.operands.first(), inst.operands.get(1))
+            {
+                let va = eval_operand(a, state, vars);
+                write_reg(
+                    dst,
+                    RegState::from_expr(expr_unary(UnaryMathOp::Log2, va.expr)),
+                    inst,
+                    state,
+                );
             }
         }
         "tanh" => {
             if let (Some(Operand::Reg(dst)), Some(a)) =
                 (inst.operands.first(), inst.operands.get(1))
             {
-                let va = eval_operand(a, state);
+                let va = eval_operand(a, state, vars);
                 write_reg(
                     dst,
-                    RegState::from_expr(AlgExpr::Unary(UnOp::Tanh, Box::new(va.expr))),
+                    RegState::from_expr(expr_unary(UnaryMathOp::Tanh, va.expr)),
+                    inst,
+                    state,
+                );
+            }
+        }
+        "sin" => {
+            if let (Some(Operand::Reg(dst)), Some(a)) =
+                (inst.operands.first(), inst.operands.get(1))
+            {
+                let va = eval_operand(a, state, vars);
+                write_reg(
+                    dst,
+                    RegState::from_expr(expr_unary(UnaryMathOp::Sin, va.expr)),
+                    inst,
+                    state,
+                );
+            }
+        }
+        "cos" => {
+            if let (Some(Operand::Reg(dst)), Some(a)) =
+                (inst.operands.first(), inst.operands.get(1))
+            {
+                let va = eval_operand(a, state, vars);
+                write_reg(
+                    dst,
+                    RegState::from_expr(expr_unary(UnaryMathOp::Cos, va.expr)),
+                    inst,
+                    state,
+                );
+            }
+        }
+        "abs" => {
+            if let (Some(Operand::Reg(dst)), Some(a)) =
+                (inst.operands.first(), inst.operands.get(1))
+            {
+                let va = eval_operand(a, state, vars);
+                write_reg(
+                    dst,
+                    RegState::from_expr(expr_unary(UnaryMathOp::Abs, va.expr)),
                     inst,
                     state,
                 );
@@ -2128,8 +3292,8 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
             if let (Some(Operand::Reg(dst)), Some(a)) =
                 (inst.operands.first(), inst.operands.get(1))
             {
-                let va = eval_operand(a, state);
-                write_reg(dst, RegState::from_expr(mk_neg(va.expr)), inst, state);
+                let va = eval_operand(a, state, vars);
+                write_reg(dst, RegState::from_expr(expr_neg(va.expr)), inst, state);
             }
         }
         "max" => {
@@ -2138,11 +3302,21 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                 inst.operands.get(1),
                 inst.operands.get(2),
             ) {
-                let va = eval_operand(a, state);
-                let vb = eval_operand(b, state);
-                let expr = try_fold_peer_reduce(&va, &vb, ReduceAlg::Max, &ctx.lowered.var_table)
-                    .unwrap_or_else(|| mk_max(va.expr, vb.expr));
-                write_reg(dst, RegState::from_expr(expr), inst, state);
+                let va = eval_operand(a, state, vars);
+                let vb = eval_operand(b, state, vars);
+                if let Some(prs) = try_fold_peer_reduce(&va, &vb, PeerReduceKind::Max, vars) {
+                    let mat = materialize_partial_reduce(&prs, vars, ctx);
+                    let mut rv = RegState::from_expr(mat);
+                    rv.partial_reduce = Some(prs);
+                    write_reg(dst, rv, inst, state);
+                } else {
+                    write_reg(
+                        dst,
+                        RegState::from_expr(expr_binary(BinaryMathOp::Max, va.expr, vb.expr)),
+                        inst,
+                        state,
+                    );
+                }
             }
         }
         "min" => {
@@ -2151,41 +3325,47 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                 inst.operands.get(1),
                 inst.operands.get(2),
             ) {
-                let va = eval_operand(a, state);
-                let vb = eval_operand(b, state);
-                write_reg(
-                    dst,
-                    RegState::from_expr(mk_min(va.expr, vb.expr)),
-                    inst,
-                    state,
-                );
+                let va = eval_operand(a, state, vars);
+                let vb = eval_operand(b, state, vars);
+                if let Some(prs) = try_fold_peer_reduce(&va, &vb, PeerReduceKind::Min, vars) {
+                    let mat = materialize_partial_reduce(&prs, vars, ctx);
+                    let mut rv = RegState::from_expr(mat);
+                    rv.partial_reduce = Some(prs);
+                    write_reg(dst, rv, inst, state);
+                } else {
+                    write_reg(
+                        dst,
+                        RegState::from_expr(expr_binary(BinaryMathOp::Min, va.expr, vb.expr)),
+                        inst,
+                        state,
+                    );
+                }
             }
         }
         "selp" => {
-            // NEVER discard `0.0` or `-Inf`: always preserve explicit `Select(pred, a, b)`.
             if let (Some(Operand::Reg(dst)), Some(a), Some(b), Some(p)) = (
                 inst.operands.first(),
                 inst.operands.get(1),
                 inst.operands.get(2),
                 inst.operands.get(3),
             ) {
-                let va = eval_operand(a, state);
-                let vb = eval_operand(b, state);
-                let expr = if va.expr == vb.expr {
-                    va.expr
-                } else {
-                    AlgExpr::Select {
-                        pred: p.to_string(),
-                        t_val: Box::new(va.expr),
-                        f_val: Box::new(vb.expr),
-                    }
-                };
-                write_reg(dst, RegState::from_expr(expr), inst, state);
+                let va = eval_operand(a, state, vars);
+                let vb = eval_operand(b, state, vars);
+                let rv = eval_selp(va, vb, p, state, vars, ctx);
+                write_reg(dst, rv, inst, state);
             }
         }
         "mma" => {
             if let Some(Operand::Tuple(d_items)) = inst.operands.first() {
-                match eval_mma(inst, vars, ctx.spec, |op| eval_operand(op, state).expr) {
+                let k_bid = ctx.fresh_bound_id();
+                match eval_mma(inst, vars, ctx.spec, k_bid, |o| {
+                    let rv = eval_operand(o, state, vars);
+                    MmaOperandView {
+                        expr: rv.expr,
+                        width_bytes: rv.load_width_bytes,
+                        ldmatrix_frag: rv.ldmatrix_frag,
+                    }
+                }) {
                     Ok(frags) => {
                         for (it, frag) in d_items.iter().zip(frags) {
                             if let Operand::Reg(r) = it {
@@ -2204,14 +3384,31 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
             }
         }
         "setp" => {
-            if let (Some(Operand::Reg(p)), Some(cmp)) = (
-                inst.operands.first(),
-                ctx.lowered.sites.setp_cmps.get(&inst.site_id),
-            ) {
-                state
-                    .pred_cmps
-                    .insert(p.clone(), CmpKey::from_linear_cmp(cmp));
+            if let Some(Operand::Reg(p)) = inst.operands.first() {
                 state.known_preds.remove(p);
+                if let Some(cmp) = ctx.lowered.sites.setp_cmps.get(&inst.site_id) {
+                    state
+                        .pred_cmps
+                        .insert(p.clone(), ctx.expand_cmp(cmp, state));
+                    state.float_preds.remove(p);
+                } else if (inst.has_modifier("f32") || inst.has_modifier("f64"))
+                    && let (Some(a), Some(b)) = (inst.operands.get(1), inst.operands.get(2))
+                    && let Some(cmp_op) = parse_setp_cmp_op(inst)
+                {
+                    let va = eval_operand(a, state, vars);
+                    let vb = eval_operand(b, state, vars);
+                    let peer_xor = va.shfl_bfly_xor.or(vb.shfl_bfly_xor);
+                    state.float_preds.insert(
+                        p.clone(),
+                        FloatPred {
+                            op: cmp_op,
+                            lhs: va.expr,
+                            rhs: vb.expr,
+                            peer_xor,
+                        },
+                    );
+                    state.pred_cmps.remove(p);
+                }
             }
         }
         "mbarrier" | "griddepcontrol" | "elect" | "ret" | "exit" | "bra" | "cvta" | "mapa"
@@ -2229,57 +3426,384 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
     }
 }
 
-fn map_tma_rel_elems_to_2d(
-    rel_elems: &LinKey,
-    coords: &[LinKey],
-    linear_row_col: Option<&(LinKey, LinKey)>,
+fn parse_setp_cmp_op(inst: &PtxInst) -> Option<CmpOp> {
+    for m in &inst.modifiers {
+        match m.as_str() {
+            "eq" | "equ" => return Some(CmpOp::Eq),
+            "ne" | "neu" => return Some(CmpOp::Ne),
+            "lt" | "ltu" => return Some(CmpOp::Lt),
+            "le" | "leu" => return Some(CmpOp::Le),
+            "gt" | "gtu" => return Some(CmpOp::Gt),
+            "ge" | "geu" => return Some(CmpOp::Ge),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn eval_selp(
+    va: RegState,
+    vb: RegState,
+    p_op: &Operand,
+    state: &LiftState,
+    vars: &VarTable,
+    ctx: &mut LiftCtx<'_>,
+) -> RegState {
+    let is_peer_xor_pred = matches!(
+        p_op,
+        Operand::Reg(pr) if state.float_preds.get(pr).is_some_and(|fp| fp.peer_xor.is_some())
+    );
+    if !is_peer_xor_pred
+        && va.expr == vb.expr
+        && va.argmax_track.is_none()
+        && vb.argmax_track.is_none()
+    {
+        return va;
+    }
+    let Operand::Reg(pred_reg) = p_op else {
+        return RegState::opaque("selp with non-register predicate");
+    };
+    if let Some(&truth) = state.known_preds.get(pred_reg) {
+        return if truth { va } else { vb };
+    }
+    if let Some(g) = state.pred_cmps.get(pred_reg) {
+        if let Some(truth) = g.eval_const() {
+            return if truth { va } else { vb };
+        }
+        return RegState::from_expr(TensorExpr::Ite {
+            cond: vec![g.clone()],
+            then_val: Box::new(va.expr),
+            else_val: Box::new(vb.expr),
+        });
+    }
+    if let Some(fp) = state.float_preds.get(pred_reg) {
+        // 1. Floating-point `max`/`min` via `setp.gt/lt.f32` + `selp.f32`.
+        if matches!(fp.op, CmpOp::Gt | CmpOp::Ge) && fp.lhs == va.expr && fp.rhs == vb.expr {
+            return RegState::from_expr(expr_binary(BinaryMathOp::Max, vb.expr, va.expr));
+        }
+        if matches!(fp.op, CmpOp::Lt | CmpOp::Le) && fp.lhs == vb.expr && fp.rhs == va.expr {
+            return RegState::from_expr(expr_binary(BinaryMathOp::Max, vb.expr, va.expr));
+        }
+        if matches!(fp.op, CmpOp::Lt | CmpOp::Le) && fp.lhs == va.expr && fp.rhs == vb.expr {
+            return RegState::from_expr(expr_binary(BinaryMathOp::Min, vb.expr, va.expr));
+        }
+        if matches!(fp.op, CmpOp::Gt | CmpOp::Ge) && fp.lhs == vb.expr && fp.rhs == va.expr {
+            return RegState::from_expr(expr_binary(BinaryMathOp::Min, vb.expr, va.expr));
+        }
+
+        // 2. Coupled `ArgMaxOver` winning-index selection (`TopK(k=1)`).
+        if matches!(fp.op, CmpOp::Gt | CmpOp::Ge) {
+            if let Some(d) = fp.peer_xor
+                && let Some(lane_var) = vars.id_of("laneid")
+            {
+                let prev_mask = va
+                    .argmax_track
+                    .as_ref()
+                    .or(vb.argmax_track.as_ref())
+                    .map(|a| a.covered_mask)
+                    .unwrap_or(0);
+                let base_score = va
+                    .argmax_track
+                    .as_ref()
+                    .or(vb.argmax_track.as_ref())
+                    .map(|a| a.score_expr.clone())
+                    .unwrap_or_else(|| fp.lhs.clone());
+                let new_mask = prev_mask | d;
+                let w = i64::from(new_mask) + 1;
+                let mut rv = if (w as u64).is_power_of_two() {
+                    let bid = ctx.fresh_bound_id();
+                    let lv = IdxExpr::var(lane_var);
+                    let lo = lv.floor_div_with_vars(w, vars).scale(w);
+                    let hi = lo.add(&IdxExpr::constant(w));
+                    let body =
+                        subst_reduced_coord(&base_score, lane_var, &IdxExpr::bound(bid), vars);
+                    RegState::from_expr(TensorExpr::Reduce {
+                        kind: ExprReduceKind::ArgMax,
+                        bound_id: bid,
+                        lo,
+                        hi,
+                        step: 1,
+                        body: Box::new(body),
+                    })
+                } else {
+                    RegState::opaque("incomplete warp argmax butterfly")
+                };
+                rv.argmax_track = Some(ArgMaxTrack {
+                    score_expr: base_score,
+                    idx_expr: IdxExpr::var(lane_var),
+                    covered_mask: new_mask,
+                    reduced_var: Some(lane_var),
+                });
+                return rv;
+            }
+            if let Some(cand_idx) = va.idx_expr.clone() {
+                let mut rv = RegState::opaque("loop argmax candidate index");
+                rv.argmax_track = Some(ArgMaxTrack {
+                    score_expr: fp.lhs.clone(),
+                    idx_expr: cand_idx,
+                    covered_mask: 0,
+                    reduced_var: None,
+                });
+                return rv;
+            }
+        }
+
+        // 3. `PointwiseOp::Where` (`cond != 0.0 ? t : f` or `cond == 0.0 ? f : t`) matching `spec_lower`.
+        if matches!(fp.op, CmpOp::Ne) && matches!(&fp.rhs, TensorExpr::Const(c) if c.is_zero()) {
+            let is_zero = expr_binary(
+                BinaryMathOp::CmpEq,
+                fp.lhs.clone(),
+                TensorExpr::Const(ScalarConst::from_int(0)),
+            );
+            let is_nz = expr_sub(TensorExpr::Const(ScalarConst::from_int(1)), is_zero.clone());
+            return RegState::from_expr(expr_add(
+                expr_mul(is_nz, va.expr),
+                expr_mul(is_zero, vb.expr),
+            ));
+        }
+        if matches!(fp.op, CmpOp::Eq) && matches!(&fp.rhs, TensorExpr::Const(c) if c.is_zero()) {
+            let is_zero = expr_binary(
+                BinaryMathOp::CmpEq,
+                fp.lhs.clone(),
+                TensorExpr::Const(ScalarConst::from_int(0)),
+            );
+            let is_nz = expr_sub(TensorExpr::Const(ScalarConst::from_int(1)), is_zero.clone());
+            return RegState::from_expr(expr_add(
+                expr_mul(is_nz, vb.expr),
+                expr_mul(is_zero, va.expr),
+            ));
+        }
+
+        // 4. Direct comparison-to-0/1 (`selp.f32 d, 1.0, 0.0, p`).
+        if matches!(&va.expr, TensorExpr::Const(c) if c.is_one())
+            && matches!(&vb.expr, TensorExpr::Const(c) if c.is_zero())
+        {
+            let cmp_bin = match fp.op {
+                CmpOp::Eq => Some((BinaryMathOp::CmpEq, fp.lhs.clone(), fp.rhs.clone())),
+                CmpOp::Lt => Some((BinaryMathOp::CmpLt, fp.lhs.clone(), fp.rhs.clone())),
+                CmpOp::Le => Some((BinaryMathOp::CmpLe, fp.lhs.clone(), fp.rhs.clone())),
+                CmpOp::Gt => Some((BinaryMathOp::CmpLt, fp.rhs.clone(), fp.lhs.clone())),
+                CmpOp::Ge => Some((BinaryMathOp::CmpLe, fp.rhs.clone(), fp.lhs.clone())),
+                CmpOp::Ne => None,
+            };
+            if let Some((bop, l, r)) = cmp_bin {
+                return RegState::from_expr(expr_binary(bop, l, r));
+            }
+        }
+    }
+    RegState::opaque(format!("selp on unmodeled predicate `{pred_reg}`"))
+}
+
+fn lift_quant_scale(expr: TensorExpr, format: BlockQuantFormat) -> TensorExpr {
+    let expected_max = match format {
+        BlockQuantFormat::Mxfp8Ue8m0B32 => 448.0_f64,
+        BlockQuantFormat::Nvfp4Ue4m3B16 => 6.0_f64,
+    };
+    let approx = |v: f64, target: f64| (v - target).abs() <= target.abs() * 1e-4;
+    let strip_max = |e: TensorExpr| -> Option<TensorExpr> {
+        match e {
+            TensorExpr::Binary {
+                op: BinaryMathOp::Div,
+                lhs,
+                rhs,
+            } if matches!(rhs.as_ref(), TensorExpr::Const(c) if approx(c.to_f64(), expected_max)) => {
+                Some(*lhs)
+            }
+            TensorExpr::Binary {
+                op: BinaryMathOp::Mul,
+                lhs,
+                rhs,
+            } => {
+                if matches!(rhs.as_ref(), TensorExpr::Const(c) if approx(c.to_f64(), 1.0 / expected_max))
+                {
+                    Some(*lhs)
+                } else if matches!(lhs.as_ref(), TensorExpr::Const(c) if approx(c.to_f64(), 1.0 / expected_max))
+                {
+                    Some(*rhs)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+    if let Some(amax) = strip_max(expr.clone()) {
+        TensorExpr::QuantizeScale {
+            format,
+            amax: Box::new(amax),
+            tensor_scale: None,
+        }
+    } else {
+        expr_unary(
+            UnaryMathOp::RoundTo(match format {
+                BlockQuantFormat::Mxfp8Ue8m0B32 => SpecDType::Ue8m0,
+                BlockQuantFormat::Nvfp4Ue4m3B16 => SpecDType::Ue4m3,
+            }),
+            expr,
+        )
+    }
+}
+
+fn lift_e4m3_quant_or_round(expr: TensorExpr) -> TensorExpr {
+    // Recognize `(x / QuantizeScale)` or `(x * (1 / QuantizeScale))` -> `QuantizeCode`.
+    match &expr {
+        TensorExpr::Binary {
+            op: BinaryMathOp::Div,
+            lhs,
+            rhs,
+        } if matches!(rhs.as_ref(), TensorExpr::QuantizeScale { .. }) => {
+            if let TensorExpr::QuantizeScale {
+                format,
+                tensor_scale,
+                ..
+            } = rhs.as_ref()
+            {
+                return TensorExpr::QuantizeCode {
+                    format: *format,
+                    input: lhs.clone(),
+                    scale: rhs.clone(),
+                    tensor_scale: tensor_scale.clone(),
+                };
+            }
+        }
+        TensorExpr::Binary {
+            op: BinaryMathOp::Mul,
+            lhs,
+            rhs,
+        } => {
+            let check = |inp: &TensorExpr, rcp_side: &TensorExpr| -> Option<TensorExpr> {
+                if let TensorExpr::Binary {
+                    op: BinaryMathOp::Div,
+                    lhs: one,
+                    rhs: sc,
+                } = rcp_side
+                    && matches!(one.as_ref(), TensorExpr::Const(c) if c.is_one())
+                    && let TensorExpr::QuantizeScale {
+                        format,
+                        tensor_scale,
+                        ..
+                    } = sc.as_ref()
+                {
+                    return Some(TensorExpr::QuantizeCode {
+                        format: *format,
+                        input: Box::new(inp.clone()),
+                        scale: sc.clone(),
+                        tensor_scale: tensor_scale.clone(),
+                    });
+                }
+                None
+            };
+            if let Some(q) = check(lhs, rhs).or_else(|| check(rhs, lhs)) {
+                return q;
+            }
+        }
+        _ => {}
+    }
+    expr_unary(UnaryMathOp::RoundTo(SpecDType::E4m3), expr)
+}
+
+fn decompose_2d_elem_offset(
+    rel_elems: &IdxExpr,
+    box_cols: i64,
+    vars: &VarTable,
+) -> Option<(IdxExpr, IdxExpr)> {
+    if box_cols <= 0 {
+        return None;
+    }
+    let norm = rel_elems.normalize_atomic(vars);
+    let dr = norm.floor_div_with_vars(box_cols, vars);
+    let dc = norm.floor_mod_with_vars(box_cols, vars);
+    if dr.scale(box_cols).add(&dc) == norm {
+        Some((dr, dc))
+    } else {
+        None
+    }
+}
+
+fn map_tma_rel_elems_to_coords(
+    rel_elems: &IdxExpr,
+    coords: &[IdxExpr],
+    linear_row_col: Option<&(IdxExpr, IdxExpr)>,
     box_dims: &[u32],
     vars: &VarTable,
-) -> Option<(LinKey, LinKey)> {
+) -> Option<Vec<IdxExpr>> {
     if let Some((lr, lc)) = linear_row_col {
-        return Some((lr.clone(), lc.add(rel_elems)));
+        return Some(vec![lr.clone(), lc.add(rel_elems)]);
     }
-    match (coords.len(), box_dims.len()) {
-        (1, 1) => Some((LinKey::const_val(0), coords[0].add(rel_elems))),
-        (2, 2) => {
-            let (dr, dc) = decompose_2d_elem_offset(rel_elems, i64::from(box_dims[0]), vars)?;
-            Some((coords[1].add(&dr), coords[0].add(&dc)))
+    if coords.len() != box_dims.len() || coords.is_empty() {
+        return None;
+    }
+    if coords.len() == 1 {
+        return Some(vec![coords[0].add(rel_elems)]);
+    }
+    if coords.len() == 2 {
+        let (dr, dc) = decompose_2d_elem_offset(rel_elems, i64::from(box_dims[0]), vars)?;
+        return Some(vec![coords[1].add(&dr), coords[0].add(&dc)]);
+    }
+    // General rank-N (`3..=5`): `coords` are innermost-first; decompose mixed-radix over `box_dims`.
+    let mut rem = rel_elems.normalize_atomic(vars);
+    let mut out_rev = Vec::with_capacity(coords.len());
+    for (i, (&bd, c_base)) in box_dims.iter().zip(coords.iter()).enumerate() {
+        let b = i64::from(bd.max(1));
+        if i + 1 == coords.len() {
+            out_rev.push(c_base.add(&rem));
+        } else {
+            let d = rem.floor_mod_with_vars(b, vars);
+            let q = rem.floor_div_with_vars(b, vars);
+            if q.scale(b).add(&d) != rem {
+                return None;
+            }
+            out_rev.push(c_base.add(&d));
+            rem = q;
         }
-        _ => None,
     }
+    out_rev.reverse();
+    Some(out_rev)
 }
 
 fn lift_tma_store(
     tma: &TmaSiteMeta,
     src_line: u32,
-    smem_base: &LinKey,
+    smem_base: &IdxExpr,
     span: SmemSpan,
     state: &LiftState,
     ctx: &mut LiftCtx<'_>,
 ) {
     let vars = &ctx.lowered.var_table;
-    let coords: Vec<LinKey> = tma.coords.iter().map(LinKey::from_expr).collect();
+    let coords: Vec<IdxExpr> = tma
+        .coords
+        .iter()
+        .map(|c| ctx.expand_linear(c, state))
+        .collect();
     let linear_row_col = match (&tma.linear_row, &tma.linear_col) {
-        (Some(r), Some(c)) => Some((LinKey::from_expr(r), LinKey::from_expr(c))),
+        (Some(r), Some(c)) => Some((ctx.expand_linear(r, state), ctx.expand_linear(c, state))),
         _ => None,
     };
-    let origin = map_tma_rel_elems_to_2d(
-        &LinKey::const_val(0),
+    let origin = map_tma_rel_elems_to_coords(
+        &IdxExpr::zero(),
         &coords,
         linear_row_col.as_ref(),
         &tma.box_dims,
         vars,
     )
-    .unwrap_or_else(|| (LinKey::const_val(0), LinKey::const_val(0)));
+    .unwrap_or_else(|| vec![IdxExpr::zero(), IdxExpr::zero()]);
+    let store_guards: Vec<LinearCmp> = tma.guards.iter().map(LinearCmp::duplicate).collect();
+
     let record_opaque = |reason: &str, ctx: &mut LiftCtx<'_>| {
+        let simp: Vec<IdxExpr> = origin
+            .iter()
+            .map(|c| state.simplify_idx_with_cta_eqs(c, vars))
+            .collect();
         ctx.stores
             .entry(tma.buf_name.clone())
             .or_default()
             .push(RecordedStore {
+                dst_coords: idx_coords_to_linear(&simp, vars),
+                store_guards: store_guards.iter().map(LinearCmp::duplicate).collect(),
+                op: StoreOp::Write,
+                val: TensorExpr::Opaque(reason.to_string()),
                 line: src_line,
-                dst_row: state.simplify_linkey_with_cta_eqs(&origin.0, vars),
-                dst_col: state.simplify_linkey_with_cta_eqs(&origin.1, vars),
-                expr: AlgExpr::Opaque(reason.to_string()),
+                width_elems: 1,
             });
     };
 
@@ -2301,6 +3825,7 @@ fn lift_tma_store(
             stride_bytes,
             base_bytes,
             expr,
+            pack2,
             synced,
             ..
         } => {
@@ -2315,19 +3840,18 @@ fn lift_tma_store(
                 );
                 return;
             }
-            let write_off = LinKey {
-                terms: vec![(*writer_var, *stride_bytes)],
-                constant: *base_bytes,
-            };
+            let write_off = IdxExpr::var(*writer_var)
+                .scale(*stride_bytes)
+                .add(&IdxExpr::constant(*base_bytes));
             let rel_bytes = write_off.sub(smem_base);
-            let Some(rel_elems) = div_linkey_exact(&rel_bytes, elem_b) else {
+            let Some(rel_elems) = rel_bytes.div_exact(elem_b) else {
                 record_opaque(
                     "TMA store misaligned against ThreadArray1D element stride",
                     ctx,
                 );
                 return;
             };
-            let Some((dst_row, dst_col)) = map_tma_rel_elems_to_2d(
+            let Some(dst_c) = map_tma_rel_elems_to_coords(
                 &rel_elems,
                 &coords,
                 linear_row_col.as_ref(),
@@ -2337,14 +3861,25 @@ fn lift_tma_store(
                 record_opaque("TMA store coordinate decomposition failed", ctx);
                 return;
             };
-            let per_item_elems = (*stride_bytes / elem_b).max(1);
+            let simp_c: Vec<IdxExpr> = dst_c
+                .iter()
+                .map(|c| state.simplify_idx_with_cta_eqs(c, vars))
+                .collect();
+            let mut rv = RegState::from_expr(state.simplify_with_cta_eqs(expr, vars));
+            rv.pack2 = pack2.as_ref().map(|p| {
+                Box::new((
+                    state.simplify_with_cta_eqs(&p.0, vars),
+                    state.simplify_with_cta_eqs(&p.1, vars),
+                ))
+            });
             emit_recorded_store(
                 &tma.buf_name,
                 src_line,
-                state.simplify_linkey_with_cta_eqs(&dst_row, vars),
-                state.simplify_linkey_with_cta_eqs(&dst_col, vars),
-                per_item_elems,
-                expr.clone(),
+                idx_coords_to_linear(&simp_c, vars),
+                store_guards,
+                StoreOp::Write,
+                (*stride_bytes / elem_b).max(1),
+                rv,
                 ctx,
             );
         }
@@ -2353,6 +3888,7 @@ fn lift_tma_store(
             width_bytes,
             swizzle,
             expr,
+            pack2,
             synced,
         } => {
             if !synced {
@@ -2364,11 +3900,11 @@ fn lift_tma_store(
                 return;
             }
             let rel_bytes = byte_offset.sub(smem_base);
-            let Some(rel_elems) = div_linkey_exact(&rel_bytes, elem_b) else {
+            let Some(rel_elems) = rel_bytes.div_exact(elem_b) else {
                 record_opaque("TMA store misaligned against ThreadArrayND", ctx);
                 return;
             };
-            let Some((dst_row, dst_col)) = map_tma_rel_elems_to_2d(
+            let Some(dst_c) = map_tma_rel_elems_to_coords(
                 &rel_elems,
                 &coords,
                 linear_row_col.as_ref(),
@@ -2378,14 +3914,25 @@ fn lift_tma_store(
                 record_opaque("TMA store 2D coordinate decomposition failed", ctx);
                 return;
             };
-            let per_item_elems = (i64::from(*width_bytes) / elem_b).max(1);
+            let simp_c: Vec<IdxExpr> = dst_c
+                .iter()
+                .map(|c| state.simplify_idx_with_cta_eqs(c, vars))
+                .collect();
+            let mut rv = RegState::from_expr(state.simplify_with_cta_eqs(expr, vars));
+            rv.pack2 = pack2.as_ref().map(|p| {
+                Box::new((
+                    state.simplify_with_cta_eqs(&p.0, vars),
+                    state.simplify_with_cta_eqs(&p.1, vars),
+                ))
+            });
             emit_recorded_store(
                 &tma.buf_name,
                 src_line,
-                state.simplify_linkey_with_cta_eqs(&dst_row, vars),
-                state.simplify_linkey_with_cta_eqs(&dst_col, vars),
-                per_item_elems,
-                expr.clone(),
+                idx_coords_to_linear(&simp_c, vars),
+                store_guards,
+                StoreOp::Write,
+                (i64::from(*width_bytes) / elem_b).max(1),
+                rv,
                 ctx,
             );
         }
@@ -2399,12 +3946,12 @@ fn lift_tma_store(
                 return;
             }
             for (&off, expr) in slots {
-                let rel_bytes = LinKey::const_val(off).sub(smem_base);
-                let Some(rel_elems) = div_linkey_exact(&rel_bytes, elem_b) else {
+                let rel_bytes = IdxExpr::constant(off).sub(smem_base);
+                let Some(rel_elems) = rel_bytes.div_exact(elem_b) else {
                     record_opaque("TMA store misaligned ConstSlots offset", ctx);
                     return;
                 };
-                let Some((dst_row, dst_col)) = map_tma_rel_elems_to_2d(
+                let Some(dst_c) = map_tma_rel_elems_to_coords(
                     &rel_elems,
                     &coords,
                     linear_row_col.as_ref(),
@@ -2414,13 +3961,18 @@ fn lift_tma_store(
                     record_opaque("TMA store ConstSlots coordinate decomposition failed", ctx);
                     return;
                 };
+                let simp_c: Vec<IdxExpr> = dst_c
+                    .iter()
+                    .map(|c| state.simplify_idx_with_cta_eqs(c, vars))
+                    .collect();
                 emit_recorded_store(
                     &tma.buf_name,
                     src_line,
-                    state.simplify_linkey_with_cta_eqs(&dst_row, vars),
-                    state.simplify_linkey_with_cta_eqs(&dst_col, vars),
+                    idx_coords_to_linear(&simp_c, vars),
+                    store_guards.iter().map(LinearCmp::duplicate).collect(),
+                    StoreOp::Write,
                     (*slot_eb / elem_b).max(1),
-                    expr.clone(),
+                    RegState::from_expr(state.simplify_with_cta_eqs(expr, vars)),
                     ctx,
                 );
             }
@@ -2445,8 +3997,8 @@ fn lift_tma_store(
                 record_opaque("TMA direct copy tile mismatch or missing sync", ctx);
                 return;
             }
-            let Some((src_row, src_col)) = map_tma_rel_elems_to_2d(
-                &LinKey::const_val(0),
+            let Some(src_c) = map_tma_rel_elems_to_coords(
+                &IdxExpr::zero(),
                 src_coords,
                 src_linear.as_ref(),
                 src_box,
@@ -2458,22 +4010,30 @@ fn lift_tma_store(
                 );
                 return;
             };
+            let simp_dst: Vec<IdxExpr> = origin
+                .iter()
+                .map(|c| state.simplify_idx_with_cta_eqs(c, vars))
+                .collect();
+            let simp_src: Vec<IdxExpr> = src_c
+                .iter()
+                .map(|c| state.simplify_idx_with_cta_eqs(c, vars))
+                .collect();
             ctx.stores
                 .entry(tma.buf_name.clone())
                 .or_default()
                 .push(RecordedStore {
-                    line: src_line,
-                    dst_row: state.simplify_linkey_with_cta_eqs(&origin.0, vars),
-                    dst_col: state.simplify_linkey_with_cta_eqs(&origin.1, vars),
-                    expr: AlgExpr::Load {
+                    dst_coords: idx_coords_to_linear(&simp_dst, vars),
+                    store_guards,
+                    op: StoreOp::Write,
+                    val: TensorExpr::Load {
                         buf: src_buf.clone(),
-                        row: state.simplify_linkey_with_cta_eqs(&src_row, vars),
-                        col: state.simplify_linkey_with_cta_eqs(&src_col, vars),
-                        width_bytes: *src_eb,
+                        coords: simp_src,
                     },
+                    line: src_line,
+                    width_elems: 1,
                 });
         }
-        SmemRegionContent::ClusterSlotMap { .. } | SmemRegionContent::MmaTileA(_) => {
+        SmemRegionContent::ClusterSlotMap { .. } | SmemRegionContent::SmemTile2D(_) => {
             record_opaque("TMA store from unsupported shared memory tile kind", ctx);
         }
         SmemRegionContent::Opaque(r) => record_opaque(r, ctx),
@@ -2482,7 +4042,7 @@ fn lift_tma_store(
 
 fn read_smem_region(
     content: &SmemRegionContent,
-    read_off: &LinKey,
+    read_off: &IdxExpr,
     read_sw: SwizzleKind,
     read_width_bytes: u32,
     state: &LiftState,
@@ -2504,42 +4064,40 @@ fn read_smem_region(
                     .map(RegState::from_expr)
                     .unwrap_or_else(|| RegState::opaque(format!("unwritten smem offset {c}")));
             }
-            // If `slots` holds uniform indexed loads `Load(buf, row, k)` for `k = 0..slots.len()` at
-            // `k * elem_bytes`, invert `read_off = elem_bytes * idx_var` -> `Load(buf, row, idx_var)`.
             if let Some((idx_var, stride, base)) = read_off.single_var_affine()
                 && stride == *elem_bytes
                 && base == 0
                 && !slots.is_empty()
             {
-                let mut ref_buf: Option<(String, LinKey, u32)> = None;
+                let mut ref_buf: Option<(String, Vec<IdxExpr>)> = None;
                 let mut uniform_ok = true;
                 for k in 0..(slots.len() as i64) {
                     let expected_off = k * *elem_bytes;
                     match slots.get(&expected_off) {
-                        Some(AlgExpr::Load {
-                            buf,
-                            row,
-                            col,
-                            width_bytes,
-                        }) if col.as_const() == Some(k) => {
-                            if let Some((rb, rr, rw)) = &ref_buf {
-                                if rb != buf || rr != row || rw != width_bytes {
+                        Some(TensorExpr::Load { buf, coords })
+                            if coords.last().and_then(IdxExpr::as_const) == Some(k) =>
+                        {
+                            let prefix = coords[..coords.len().saturating_sub(1)].to_vec();
+                            if let Some((rb, rp)) = &ref_buf {
+                                if rb != buf || *rp != prefix {
                                     uniform_ok = false;
                                 }
                             } else {
-                                ref_buf = Some((buf.clone(), row.clone(), *width_bytes));
+                                ref_buf = Some((buf.clone(), prefix));
                             }
                         }
                         _ => uniform_ok = false,
                     }
                 }
-                if uniform_ok && let Some((buf, row, width_bytes)) = ref_buf {
-                    return RegState::from_expr(AlgExpr::Load {
-                        buf,
-                        row,
-                        col: LinKey::var(idx_var),
-                        width_bytes,
-                    });
+                if uniform_ok && let Some((buf, mut prefix)) = ref_buf {
+                    prefix.push(IdxExpr::var(idx_var));
+                    return RegState::from_load(
+                        TensorExpr::Load {
+                            buf,
+                            coords: prefix,
+                        },
+                        read_width_bytes,
+                    );
                 }
             }
             RegState::opaque("non-uniform dynamic index into constant smem slots")
@@ -2551,27 +4109,16 @@ fn read_smem_region(
             expr,
             valid_lt,
             synced,
+            ..
         } => {
             if !synced {
                 return RegState::opaque("shared load before sync");
             }
-            // Invert `read_off = stride_bytes * idx + base_bytes`.
-            let rel = read_off.add_const(-*base_bytes);
-            if rel.constant % *stride_bytes != 0 {
+            let rel = read_off.sub(&IdxExpr::constant(*base_bytes));
+            let Some(idx) = rel.div_exact(*stride_bytes) else {
                 return RegState::opaque("misaligned smem read offset");
-            }
-            let mut idx_terms = Vec::new();
-            for &(v, c) in &rel.terms {
-                if c % *stride_bytes != 0 {
-                    return RegState::opaque("non-divisible smem read stride");
-                }
-                idx_terms.push((v, c / *stride_bytes));
-            }
-            let idx = LinKey {
-                terms: idx_terms,
-                constant: rel.constant / *stride_bytes,
             };
-            let writer_key = LinKey::var(*writer_var);
+            let writer_key = IdxExpr::var(*writer_var);
             let diff = idx.sub(&writer_key);
             if let Some(limit) = *valid_lt {
                 let in_slice = if let Some(c) = idx.as_const() {
@@ -2588,7 +4135,7 @@ fn read_smem_region(
                     return RegState::opaque("shared load outside active writer slice");
                 }
             }
-            let shifted_expr = expr.subst_coord_var(*writer_var, &idx);
+            let shifted_expr = subst_var(expr, *writer_var, &idx);
             let mut rv = RegState::from_expr(shifted_expr);
             if let Some(delta) = diff.as_const()
                 && delta > 0
@@ -2611,7 +4158,7 @@ fn read_smem_region(
             if read_sw != *swizzle {
                 return RegState::opaque("shared load swizzle mismatch");
             }
-            if read_off == byte_offset {
+            if read_off.normalize_atomic(vars) == byte_offset.normalize_atomic(vars) {
                 RegState::from_expr(expr.clone())
             } else {
                 RegState::opaque("uninvertible ND shared load offset")
@@ -2642,14 +4189,14 @@ fn read_smem_region(
                 );
             };
             let routed_to = dest_rank
-                .subst_var(*rank_var, &LinKey::const_val(writer_rank))
+                .subst_var(*rank_var, &IdxExpr::constant(writer_rank))
                 .as_const();
             if routed_to != Some(reader_rank) {
                 return RegState::opaque(format!(
                     "cluster DSMEM slot for writer rank {writer_rank} targets {routed_to:?}, not reader rank {reader_rank}"
                 ));
             }
-            RegState::from_expr(expr.subst_coord_var(*rank_var, &LinKey::const_val(writer_rank)))
+            RegState::from_expr(subst_var(expr, *rank_var, &IdxExpr::constant(writer_rank)))
         }
         SmemRegionContent::TmaTile {
             buf,
@@ -2669,11 +4216,10 @@ fn read_smem_region(
                 return RegState::opaque("shared load swizzle disagrees with TMA tile swizzle");
             }
             let rel_bytes = read_off.sub(smem_base);
-            let Some(rel_elems) = div_linkey_exact(&rel_bytes, i64::from((*elem_bytes).max(1)))
-            else {
+            let Some(rel_elems) = rel_bytes.div_exact(i64::from((*elem_bytes).max(1))) else {
                 return RegState::opaque("misaligned shared load from TMA tile");
             };
-            let Some((row, col)) = map_tma_rel_elems_to_2d(
+            let Some(load_coords) = map_tma_rel_elems_to_coords(
                 &rel_elems,
                 coords,
                 linear_row_col.as_ref(),
@@ -2682,70 +4228,57 @@ fn read_smem_region(
             ) else {
                 return RegState::opaque("could not invert TMA tile coordinate for shared load");
             };
-            RegState::from_expr(AlgExpr::Load {
-                buf: buf.clone(),
-                row,
-                col,
-                width_bytes: read_width_bytes,
-            })
+            RegState::from_load(
+                TensorExpr::Load {
+                    buf: buf.clone(),
+                    coords: load_coords,
+                },
+                read_width_bytes,
+            )
         }
-        SmemRegionContent::MmaTileA(_) => {
-            RegState::opaque("scalar ld.shared from MmaTileA region (expected ldmatrix)")
+        SmemRegionContent::SmemTile2D(_) => {
+            RegState::opaque("scalar ld.shared from SmemTile2D region (expected ldmatrix)")
         }
         SmemRegionContent::Opaque(r) => RegState::opaque(r.clone()),
     }
 }
 
-/// Folds ONLY genuine cross-lane butterfly XOR or power-of-2 tree reductions (tracking exact
-/// `covered_mask` and `reduced_var`; rejects same-lane `x + x` and constant-slot tree adds).
 fn try_fold_peer_reduce(
     a: &RegState,
     b: &RegState,
-    kind: ReduceAlg,
+    kind: PeerReduceKind,
     vars: &VarTable,
-) -> Option<AlgExpr> {
-    let lane_var = vars.id_of("laneid");
+) -> Option<PartialReduceState> {
+    let lane_var = vars.id_of("laneid")?;
     // 1. Warp butterfly `shfl.sync.bfly` with power-of-2 XOR distance `d`.
-    let try_shfl = |local: &RegState, peer: &RegState| -> Option<AlgExpr> {
+    let try_shfl = |local: &RegState, peer: &RegState| -> Option<PartialReduceState> {
         let d = peer.shfl_bfly_xor?;
-        match (&local.expr, &peer.expr) {
-            (
-                AlgExpr::PartialReduce {
-                    kind: k1,
-                    base: b1,
-                    reduced_var: v1,
-                    covered_mask: m1,
-                },
-                AlgExpr::PartialReduce {
-                    kind: k2,
-                    base: b2,
-                    reduced_var: v2,
-                    covered_mask: m2,
-                },
-            ) if *k1 == kind
-                && *k2 == kind
-                && *v1 == *v2
-                && *m1 == *m2
-                && (*m1 & d) == 0
-                && expr_equal_approx(b1, b2) =>
+        match (&local.partial_reduce, &peer.partial_reduce) {
+            (Some(p1), Some(p2))
+                if p1.valid_guard.is_none()
+                    && p2.valid_guard.is_none()
+                    && p1.kind == kind
+                    && p2.kind == kind
+                    && p1.reduced_var == p2.reduced_var
+                    && p1.covered_mask == p2.covered_mask
+                    && (p1.covered_mask & d) == 0
+                    && p1.base == p2.base =>
             {
-                Some(AlgExpr::PartialReduce {
+                Some(PartialReduceState {
                     kind,
-                    base: b1.clone(),
-                    reduced_var: *v1,
-                    covered_mask: *m1 | d,
+                    base: p1.base.clone(),
+                    reduced_var: p1.reduced_var,
+                    covered_mask: p1.covered_mask | d,
+                    valid_guard: None,
                 })
             }
-            (e1, e2)
-                if !matches!(e1, AlgExpr::PartialReduce { .. }) && expr_equal_approx(e1, e2) =>
-            {
-                Some(AlgExpr::PartialReduce {
-                    kind,
-                    base: Box::new(e1.clone()),
-                    reduced_var: lane_var,
-                    covered_mask: d,
-                })
-            }
+            (None, None) if local.expr == peer.expr => Some(PartialReduceState {
+                kind,
+                base: local.expr.clone(),
+                reduced_var: lane_var,
+                covered_mask: d,
+                valid_guard: None,
+            }),
             _ => None,
         }
     };
@@ -2753,8 +4286,8 @@ fn try_fold_peer_reduce(
         return Some(r);
     }
 
-    // 2. Shared-memory tree reduction: `local(tid)` + `peer(tid + d)` where `d` is a power of 2.
-    let try_tree = |local: &RegState, peer: &RegState| -> Option<AlgExpr> {
+    // 2. Shared-memory tree reduction: `local(tid)` op `peer(tid + d)` where `d` is a power of 2.
+    let try_tree = |local: &RegState, peer: &RegState| -> Option<PartialReduceState> {
         let (var_id, delta, guard_opt) = peer.peer_shift.as_ref()?;
         if guard_opt.is_some() {
             return None;
@@ -2762,43 +4295,125 @@ fn try_fold_peer_reduce(
         let d = u32::try_from(*delta).ok()?;
         let var_id = *var_id;
         let delta = *delta;
-        let shifted_local = local.expr.subst_coord_var(
+        let shifted_local = subst_var(
+            &local.expr,
             var_id,
-            &LinKey {
-                terms: vec![(var_id, 1)],
-                constant: delta,
-            },
+            &IdxExpr::var(var_id).add(&IdxExpr::constant(delta)),
         );
-        // Reject constant expressions that do not actually vary along `var_id`.
-        if expr_equal_approx(&local.expr, &shifted_local)
-            || !expr_equal_approx(&shifted_local, &peer.expr)
-        {
+        // Reject expressions that do not actually vary along `var_id`.
+        if local.expr == shifted_local || shifted_local != peer.expr {
             return None;
         }
-        match &local.expr {
-            AlgExpr::PartialReduce {
-                kind: k1,
-                base,
-                reduced_var,
-                covered_mask,
-            } if *k1 == kind && *reduced_var == Some(var_id) && (*covered_mask & d) == 0 => {
-                Some(AlgExpr::PartialReduce {
+        match &local.partial_reduce {
+            Some(p1)
+                if p1.valid_guard.is_none()
+                    && p1.kind == kind
+                    && p1.reduced_var == var_id
+                    && (p1.covered_mask & d) == 0 =>
+            {
+                Some(PartialReduceState {
                     kind,
-                    base: base.clone(),
-                    reduced_var: Some(var_id),
-                    covered_mask: *covered_mask | d,
+                    base: p1.base.clone(),
+                    reduced_var: var_id,
+                    covered_mask: p1.covered_mask | d,
+                    valid_guard: None,
                 })
             }
-            other if !matches!(other, AlgExpr::PartialReduce { .. }) => {
-                Some(AlgExpr::PartialReduce {
-                    kind,
-                    base: Box::new(other.clone()),
-                    reduced_var: Some(var_id),
-                    covered_mask: d,
-                })
-            }
+            None => Some(PartialReduceState {
+                kind,
+                base: local.expr.clone(),
+                reduced_var: var_id,
+                covered_mask: d,
+                valid_guard: None,
+            }),
             _ => None,
         }
     };
     try_tree(a, b).or_else(|| try_tree(b, a))
+}
+
+/// Substitutes a reduced coordinate variable `reduced_var -> repl`, expanding `tid.x -> 32*warpid + laneid`
+/// whenever reducing over `laneid` so single-warp (`warpid == 0`) and multi-warp `tid.x`-indexed loads
+/// lift accurately into `Sum`/`MaxOver`/`MinOver`/`ArgMaxOver`.
+fn subst_reduced_coord(
+    expr: &TensorExpr,
+    reduced_var: u32,
+    repl: &IdxExpr,
+    vars: &VarTable,
+) -> TensorExpr {
+    if vars.id_of("laneid") == Some(reduced_var)
+        && let Some(tid_x) = vars.id_of("tid.x")
+    {
+        let tid_repl = match vars.id_of("warpid") {
+            Some(wid) => IdxExpr::var(wid).normalize_atomic(vars).scale(32).add(repl),
+            None => repl.clone(),
+        };
+        let step1 = subst_var(expr, tid_x, &tid_repl);
+        return subst_var(&step1, reduced_var, repl);
+    }
+    subst_var(expr, reduced_var, repl)
+}
+
+fn materialize_partial_reduce(
+    prs: &PartialReduceState,
+    vars: &VarTable,
+    ctx: &mut LiftCtx<'_>,
+) -> TensorExpr {
+    let mask = prs.covered_mask;
+    let w_u64 = u64::from(mask).saturating_add(1);
+    let expr_kind = match prs.kind {
+        PeerReduceKind::Sum => ExprReduceKind::Sum,
+        PeerReduceKind::Max => ExprReduceKind::Max,
+        PeerReduceKind::Min => ExprReduceKind::Min,
+    };
+    let make_red =
+        |bid: u32, lo: IdxExpr, hi: IdxExpr, step: i64, body: TensorExpr| TensorExpr::Reduce {
+            kind: expr_kind,
+            bound_id: bid,
+            lo,
+            hi,
+            step,
+            body: Box::new(body),
+        };
+
+    let v_raw = IdxExpr::var(prs.reduced_var);
+    let v_expr = v_raw.normalize_atomic(vars);
+    // Contiguous power-of-2 reduction `[W * floor(v / W) .. W * floor(v / W) + W)`.
+    // For non-`laneid` shared-memory tree reductions, keep `v_raw` unexpanded into `lane_bit*`
+    // so downstream `ThreadArray1D` reads (`subst_var(expr, writer_var, idx)`) substitute cleanly.
+    if w_u64.is_power_of_two() && w_u64 >= 2 {
+        let w = w_u64 as i64;
+        let bid = ctx.fresh_bound_id();
+        let lo = if vars.id_of("laneid") == Some(prs.reduced_var) {
+            v_expr.floor_div_with_vars(w, vars).scale(w)
+        } else {
+            v_raw.floor_div(w).scale(w)
+        };
+        let hi = lo.add(&IdxExpr::constant(w));
+        let body = subst_reduced_coord(&prs.base, prs.reduced_var, &IdxExpr::bound(bid), vars);
+        return make_red(bid, lo, hi, 1, body);
+    }
+
+    // Missing bit 0 (`mask == (2^p - 1) & !1`, e.g. `mask = 30` skipping `d = 1`): exact parity-2 stride.
+    // Keep `v_raw` unexpanded so downstream shared-memory tree shifts (`subst_var(reduced_var, v + d)`)
+    // distinguish shifted peer slices cleanly across multi-stage reductions.
+    let w_even = u64::from(mask | 1).saturating_add(1);
+    if (mask & 1) == 0 && w_even.is_power_of_two() && w_even >= 4 {
+        let w = w_even as i64;
+        let bid = ctx.fresh_bound_id();
+        let lo = v_raw.floor_div(w).scale(w).add(&v_raw.floor_mod(2));
+        let hi = lo.add(&IdxExpr::constant(w));
+        let body = subst_reduced_coord(&prs.base, prs.reduced_var, &IdxExpr::bound(bid), vars);
+        return make_red(bid, lo, hi, 2, body);
+    }
+
+    // General non-contiguous butterfly/tree mask (e.g. intermediate stage `d = 16` or skipped bit).
+    let tz = mask.trailing_zeros();
+    let step = 1i64 << tz;
+    let hi_pow = 1i64 << (32 - mask.leading_zeros()).min(10);
+    let bid = ctx.fresh_bound_id();
+    let lo = v_raw.floor_mod(step);
+    let hi = lo.add(&IdxExpr::constant(hi_pow));
+    let body = subst_reduced_coord(&prs.base, prs.reduced_var, &IdxExpr::bound(bid), vars);
+    make_red(bid, lo, hi, step, body)
 }

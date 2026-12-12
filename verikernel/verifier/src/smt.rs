@@ -911,6 +911,25 @@ fn emit_obligation_assertions(out: &mut String, ob: &ArithObligation, ctx: &Obli
             let ctas = i64::from((*cluster_ctas).max(1));
             let _ = writeln!(out, "(assert (or (< {r_smt} 0) (>= {r_smt} {ctas})))");
         }
+        ArithObligation::Int32NoOverflow {
+            expr,
+            signed,
+            guards,
+            ..
+        } => {
+            for g in guards {
+                let _ = writeln!(out, "(assert {})", fmt_linear_cmp(g, ""));
+            }
+            let e_smt = fmt_linear_expr(expr, "");
+            if *signed {
+                let _ = writeln!(
+                    out,
+                    "(assert (or (< {e_smt} (- 2147483648)) (> {e_smt} 2147483647)))"
+                );
+            } else {
+                let _ = writeln!(out, "(assert (or (< {e_smt} 0) (> {e_smt} 4294967295)))");
+            }
+        }
         ArithObligation::TmaAligned {
             expr,
             align_bytes,
@@ -1419,6 +1438,7 @@ fn emit_global_box_disjoint(out: &mut String, ob: &ArithObligation, vars: &VarTa
         other_elem_strides,
         other_guards,
         require_distinct_threads,
+        atomic_same_addr_scope,
         ..
     } = ob
     else {
@@ -1468,6 +1488,7 @@ fn emit_global_box_disjoint(out: &mut String, ob: &ArithObligation, vars: &VarTa
         }
     }
 
+    let mut diff_coord_clauses = Vec::with_capacity(rank);
     for d in 0..rank {
         let b1 = box_dims[d];
         let es1 = elem_strides[d];
@@ -1480,6 +1501,7 @@ fn emit_global_box_disjoint(out: &mut String, ob: &ArithObligation, vars: &VarTa
         let dim_s = fmt_linear_expr(&dims[d], "");
         let c1 = fmt_linear_expr(&coords[d], "");
         let c2 = fmt_linear_expr_by_set(&other_coords[d], "_g2", &cloned_g2);
+        diff_coord_clauses.push(format!("(not (= {c1} {c2}))"));
         let p = format!("gbox_p_{d}");
         let _ = writeln!(out, "(declare-const {p} Int)");
         let _ = writeln!(out, "(assert (>= {p} 0))");
@@ -1512,6 +1534,45 @@ fn emit_global_box_disjoint(out: &mut String, ob: &ArithObligation, vars: &VarTa
                 i64::from(es2)
             );
         }
+    }
+
+    let same_shape = box_dims == other_box_dims && elem_strides == other_elem_strides;
+    match (same_shape, atomic_same_addr_scope) {
+        (true, Some(AtomicScope::Gpu | AtomicScope::Sys)) => {
+            let _ = writeln!(out, "(assert (or {}))", diff_coord_clauses.join(" "));
+        }
+        (true, Some(AtomicScope::Cta)) => {
+            let mut scope_viol = diff_coord_clauses;
+            for name in ["ctaid.x", "ctaid.y", "ctaid.z"] {
+                if let Some(id) = vars.id_of(name)
+                    && cloned_g2.contains(&id)
+                {
+                    scope_viol.push(format!("(not (= v_{id} v_{id}_g2))"));
+                }
+            }
+            let _ = writeln!(out, "(assert (or {}))", scope_viol.join(" "));
+        }
+        (true, Some(AtomicScope::Cluster)) => {
+            let mut scope_viol = diff_coord_clauses;
+            if let Some(cid_x) = vars.id_of("cluster_id.x")
+                && cloned_g2.contains(&cid_x)
+            {
+                scope_viol.push(format!("(not (= v_{cid_x} v_{cid_x}_g2))"));
+            } else if let Some(cx) = vars.id_of("ctaid.x")
+                && cloned_g2.contains(&cx)
+            {
+                scope_viol.push(format!("(not (= v_{cx} v_{cx}_g2))"));
+            }
+            for name in ["ctaid.y", "ctaid.z"] {
+                if let Some(id) = vars.id_of(name)
+                    && cloned_g2.contains(&id)
+                {
+                    scope_viol.push(format!("(not (= v_{id} v_{id}_g2))"));
+                }
+            }
+            let _ = writeln!(out, "(assert (or {}))", scope_viol.join(" "));
+        }
+        _ => {}
     }
 }
 
@@ -1749,6 +1810,14 @@ fn emit_shared_read_initialized_qflia(out: &mut String, ob: &ArithObligation, va
             continue;
         }
         covered_clauses.push(format_same_thread_writer_cover(out, &format!("ws_{wi}"), w));
+        if w.swizzle == SwizzleKind::Linear
+            && w.swizzle_row.is_none()
+            && !writer_uses_non_coord_cloned(w, vars, false)
+            && let Some(c) =
+                try_format_constructive_1d_writer_cover(out, &format!("wc_{wi}"), w, vars)
+        {
+            covered_clauses.push(c);
+        }
     }
 
     if covered_clauses.is_empty() {
@@ -1782,6 +1851,306 @@ fn format_same_thread_writer_cover(
         i64::from(w.width_bytes)
     ));
     format!("(and {})", conj.join(" "))
+}
+
+/// Sound pure-`QF_LIA` constructive mixed-radix witness for a 1D-CTA cooperative linear writer.
+///
+/// Emits only conservative definitional extensions (`(div ...)` / `(mod ...)` by strictly positive
+/// constant strides) into `out` and places all domain, `tid.x <= tx_max`, writer-guard, and
+/// byte-interval checks inside the returned coverage conjunction. If the witness fails to cover
+/// any valid read byte, Stage-1 `QF_LIA` returns `sat` and promotes cleanly to exact `LIA`.
+fn try_format_constructive_1d_writer_cover(
+    out: &mut String,
+    tag: &str,
+    w: &SharedWriteSpec,
+    vars: &VarTable,
+) -> Option<String> {
+    let tid_x = vars.id_of("tid.x")?;
+    let tid_y = vars.id_of("tid.y")?;
+    let tid_z = vars.id_of("tid.z")?;
+    let warpid = vars.id_of("warpid")?;
+    let laneid = vars.id_of("laneid")?;
+    let lg = vars.id_of("lane_group")?;
+    let lb4 = vars.id_of("lane_bit4")?;
+    let lb3 = vars.id_of("lane_bit3")?;
+    let lb2 = vars.id_of("lane_bit2")?;
+    let lb1 = vars.id_of("lane_bit1")?;
+    let lb0 = vars.id_of("lane_bit0")?;
+
+    if vars.get(tid_y)?.max_val != Some(0)
+        || vars.get(tid_z)?.max_val != Some(0)
+        || vars.get(tid_x)?.min_val != Some(0)
+    {
+        return None;
+    }
+    let tx_max = vars.get(tid_x)?.max_val?;
+
+    let extra_cmp_has_thread = vars.extra_cmps().iter().any(|c| {
+        c.lhs.terms.iter().chain(c.rhs.terms.iter()).any(|t| {
+            vars.get(t.var_id)
+                .is_some_and(|v| v.uniformity >= VarUniformity::Thread)
+        })
+    });
+    if extra_cmp_has_thread {
+        return None;
+    }
+
+    let allowed: BTreeSet<u32> = [tid_x, warpid, laneid, lg, lb4, lb3, lb2, lb1, lb0]
+        .into_iter()
+        .collect();
+
+    let mut used_thread_vars: BTreeSet<u32> = BTreeSet::new();
+    let check_expr = |e: &LinearExpr, used: &mut BTreeSet<u32>| -> Option<()> {
+        for t in &e.terms {
+            let info = vars.get(t.var_id)?;
+            if info.uniformity >= VarUniformity::Thread {
+                if !allowed.contains(&t.var_id)
+                    || info.multiple_of.unwrap_or(1) > 1
+                    || info.ite_def.is_some()
+                {
+                    return None;
+                }
+                used.insert(t.var_id);
+            }
+        }
+        Some(())
+    };
+    check_expr(&w.byte_offset, &mut used_thread_vars)?;
+    for g in &w.guards {
+        check_expr(&g.lhs, &mut used_thread_vars)?;
+        check_expr(&g.rhs, &mut used_thread_vars)?;
+    }
+
+    #[derive(Clone, Copy)]
+    enum BasisKind {
+        TidOnly,
+        WarpLane,
+        WarpGroupLo,
+        WarpBits,
+    }
+
+    let basis_kind = if [lb4, lb3, lb2]
+        .iter()
+        .any(|id| used_thread_vars.contains(id))
+    {
+        BasisKind::WarpBits
+    } else if [lg, lb1, lb0]
+        .iter()
+        .any(|id| used_thread_vars.contains(id))
+    {
+        BasisKind::WarpGroupLo
+    } else if [warpid, laneid]
+        .iter()
+        .any(|id| used_thread_vars.contains(id))
+    {
+        BasisKind::WarpLane
+    } else {
+        BasisKind::TidOnly
+    };
+
+    let basis: Vec<u32> = match basis_kind {
+        BasisKind::TidOnly => vec![tid_x],
+        BasisKind::WarpLane => vec![warpid, laneid],
+        BasisKind::WarpGroupLo => vec![warpid, lg, lb1, lb0],
+        BasisKind::WarpBits => vec![warpid, lb4, lb3, lb2, lb1, lb0],
+    };
+
+    type ExpandedBasis = (i64, BTreeMap<u32, i64>, BTreeMap<u32, i64>);
+    let expand_to_basis = |e: &LinearExpr| -> Option<ExpandedBasis> {
+        let mut uniform_coeffs: BTreeMap<u32, i64> = BTreeMap::new();
+        let mut basis_coeffs: BTreeMap<u32, i64> = BTreeMap::new();
+        let mut add_basis = |vid: u32, delta: i64| -> Option<()> {
+            let cur = basis_coeffs.entry(vid).or_insert(0);
+            *cur = cur.checked_add(delta)?;
+            Some(())
+        };
+        for t in &e.terms {
+            let info = vars.get(t.var_id)?;
+            if info.uniformity < VarUniformity::Thread {
+                let cur = uniform_coeffs.entry(t.var_id).or_insert(0);
+                *cur = cur.checked_add(t.coeff)?;
+                continue;
+            }
+            match basis_kind {
+                BasisKind::TidOnly => {
+                    if t.var_id == tid_x {
+                        add_basis(tid_x, t.coeff)?;
+                    } else {
+                        return None;
+                    }
+                }
+                BasisKind::WarpLane => {
+                    if t.var_id == tid_x {
+                        add_basis(warpid, t.coeff.checked_mul(32)?)?;
+                        add_basis(laneid, t.coeff)?;
+                    } else if t.var_id == warpid || t.var_id == laneid {
+                        add_basis(t.var_id, t.coeff)?;
+                    } else {
+                        return None;
+                    }
+                }
+                BasisKind::WarpGroupLo => {
+                    if t.var_id == tid_x {
+                        add_basis(warpid, t.coeff.checked_mul(32)?)?;
+                        add_basis(lg, t.coeff.checked_mul(4)?)?;
+                        add_basis(lb1, t.coeff.checked_mul(2)?)?;
+                        add_basis(lb0, t.coeff)?;
+                    } else if t.var_id == laneid {
+                        add_basis(lg, t.coeff.checked_mul(4)?)?;
+                        add_basis(lb1, t.coeff.checked_mul(2)?)?;
+                        add_basis(lb0, t.coeff)?;
+                    } else if matches!(t.var_id, id if id == warpid || id == lg || id == lb1 || id == lb0)
+                    {
+                        add_basis(t.var_id, t.coeff)?;
+                    } else {
+                        return None;
+                    }
+                }
+                BasisKind::WarpBits => {
+                    if t.var_id == tid_x {
+                        add_basis(warpid, t.coeff.checked_mul(32)?)?;
+                        add_basis(lb4, t.coeff.checked_mul(16)?)?;
+                        add_basis(lb3, t.coeff.checked_mul(8)?)?;
+                        add_basis(lb2, t.coeff.checked_mul(4)?)?;
+                        add_basis(lb1, t.coeff.checked_mul(2)?)?;
+                        add_basis(lb0, t.coeff)?;
+                    } else if t.var_id == laneid {
+                        add_basis(lb4, t.coeff.checked_mul(16)?)?;
+                        add_basis(lb3, t.coeff.checked_mul(8)?)?;
+                        add_basis(lb2, t.coeff.checked_mul(4)?)?;
+                        add_basis(lb1, t.coeff.checked_mul(2)?)?;
+                        add_basis(lb0, t.coeff)?;
+                    } else if t.var_id == lg {
+                        add_basis(lb4, t.coeff.checked_mul(4)?)?;
+                        add_basis(lb3, t.coeff.checked_mul(2)?)?;
+                        add_basis(lb2, t.coeff)?;
+                    } else if matches!(t.var_id, id if id == warpid || id == lb4 || id == lb3 || id == lb2 || id == lb1 || id == lb0)
+                    {
+                        add_basis(t.var_id, t.coeff)?;
+                    } else {
+                        return None;
+                    }
+                }
+            }
+        }
+        uniform_coeffs.retain(|_, c| *c != 0);
+        basis_coeffs.retain(|_, c| *c != 0);
+        Some((e.constant, uniform_coeffs, basis_coeffs))
+    };
+
+    let (off_const, off_uniform, off_basis) = expand_to_basis(&w.byte_offset)?;
+    let mut active_thread_terms: Vec<(i64, u32)> = Vec::new();
+    for (&vid, &coeff) in &off_basis {
+        if coeff <= 0 {
+            return None;
+        }
+        active_thread_terms.push((coeff, vid));
+    }
+    if active_thread_terms.is_empty() {
+        return None;
+    }
+    active_thread_terms.sort_by_key(|a| std::cmp::Reverse(a.0));
+    if !active_thread_terms
+        .windows(2)
+        .all(|pair| pair[0].0 > pair[1].0)
+    {
+        return None;
+    }
+
+    // Validate all basis upper bounds exist before mutating `out`.
+    let mut basis_max: Vec<(u32, i64)> = Vec::with_capacity(basis.len());
+    for &vid in &basis {
+        let info = vars.get(vid)?;
+        if info.min_val != Some(0) {
+            return None;
+        }
+        basis_max.push((vid, info.max_val?));
+    }
+
+    // Pre-expand all writer guards so a failure never leaves orphan declarations in `out`.
+    let mut expanded_guards = Vec::with_capacity(w.guards.len());
+    for g in &w.guards {
+        let lhs = expand_to_basis(&g.lhs)?;
+        let rhs = expand_to_basis(&g.rhs)?;
+        expanded_guards.push((g.op, lhs, rhs));
+    }
+
+    let fmt_expanded =
+        |c: i64, u_terms: &BTreeMap<u32, i64>, b_terms: &BTreeMap<u32, i64>| -> String {
+            let mut parts = Vec::with_capacity(u_terms.len() + b_terms.len() + 1);
+            if c != 0 {
+                parts.push(fmt_int(c));
+            }
+            for (&vid, &coeff) in u_terms {
+                push_scaled_var(&mut parts, coeff, format!("v_{vid}"));
+            }
+            for (&vid, &coeff) in b_terms {
+                push_scaled_var(&mut parts, coeff, format!("{tag}_v_{vid}"));
+            }
+            join_sum(parts)
+        };
+
+    let empty_basis: BTreeMap<u32, i64> = BTreeMap::new();
+    let u_smt = fmt_expanded(off_const, &off_uniform, &empty_basis);
+    let _ = writeln!(out, "(declare-const {tag}_rem0 Int)");
+    let _ = writeln!(out, "(assert (= {tag}_rem0 (- read_byte {u_smt})))");
+
+    let mut active_set: BTreeSet<u32> = BTreeSet::new();
+    for (idx, &(stride, vid)) in active_thread_terms.iter().enumerate() {
+        active_set.insert(vid);
+        let next = idx + 1;
+        // Pure Euclidean division axiom over Z (`rem_idx = stride * q + rem_next, 0 <= rem_next < stride`):
+        // conservative definitional extension with zero `(div)`/`(mod)` operators; domain bounds on
+        // `{tag}_v_{vid}` stay strictly inside `conj` below.
+        let _ = writeln!(out, "(declare-const {tag}_v_{vid} Int)");
+        let _ = writeln!(out, "(declare-const {tag}_rem{next} Int)");
+        let _ = writeln!(
+            out,
+            "(assert (= {tag}_rem{idx} (+ (* {} {tag}_v_{vid}) {tag}_rem{next})))",
+            fmt_int(stride)
+        );
+        let _ = writeln!(out, "(assert (>= {tag}_rem{next} 0))");
+        let _ = writeln!(out, "(assert (< {tag}_rem{next} {}))", fmt_int(stride));
+    }
+    for &vid in &basis {
+        if !active_set.contains(&vid) {
+            let _ = writeln!(out, "(declare-const {tag}_v_{vid} Int)");
+            let _ = writeln!(out, "(assert (= {tag}_v_{vid} 0))");
+        }
+    }
+
+    let tid_expr = match basis_kind {
+        BasisKind::TidOnly => format!("{tag}_v_{tid_x}"),
+        BasisKind::WarpLane => format!("(+ (* 32 {tag}_v_{warpid}) {tag}_v_{laneid})"),
+        BasisKind::WarpGroupLo => format!(
+            "(+ (* 32 {tag}_v_{warpid}) (* 4 {tag}_v_{lg}) (* 2 {tag}_v_{lb1}) {tag}_v_{lb0})"
+        ),
+        BasisKind::WarpBits => format!(
+            "(+ (* 32 {tag}_v_{warpid}) (* 16 {tag}_v_{lb4}) (* 8 {tag}_v_{lb3}) (* 4 {tag}_v_{lb2}) (* 2 {tag}_v_{lb1}) {tag}_v_{lb0})"
+        ),
+    };
+    let _ = writeln!(out, "(declare-const {tag}_tid_x Int)");
+    let _ = writeln!(out, "(assert (= {tag}_tid_x {tid_expr}))");
+
+    let mut conj = Vec::new();
+    for (vid, mx) in basis_max {
+        conj.push(format!("(>= {tag}_v_{vid} 0)"));
+        conj.push(format!("(<= {tag}_v_{vid} {})", fmt_int(mx)));
+    }
+    conj.push(format!("(>= {tag}_tid_x 0)"));
+    conj.push(format!("(<= {tag}_tid_x {})", fmt_int(tx_max)));
+    for (op, (lc, lu, lb), (rc, ru, rb)) in expanded_guards {
+        let ls = fmt_expanded(lc, &lu, &lb);
+        let rs = fmt_expanded(rc, &ru, &rb);
+        conj.push(fmt_cmp_op(op, &ls, &rs));
+    }
+    let w_off = fmt_expanded(off_const, &off_uniform, &off_basis);
+    conj.push(format!("(>= read_byte {w_off})"));
+    conj.push(format!(
+        "(< read_byte (+ {w_off} {}))",
+        i64::from(w.width_bytes)
+    ));
+    Some(format!("(and {})", conj.join(" ")))
 }
 
 /// Builds the minimal sound quantified variable set for a `SharedReadInitialized` writer `w`.

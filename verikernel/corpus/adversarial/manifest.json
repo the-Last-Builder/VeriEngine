@@ -128,5 +128,25 @@
     "name": "extern_smem_slice_overlap_race",
     "expected_domain": "sync",
     "expected_code": "SharedMemoryDataRace"
+  },
+  {
+    "name": "exact_bitwise_reassociation_drift",
+    "expected_domain": "functional",
+    "expected_code": "StoredExprMismatch"
+  },
+  {
+    "name": "remainder_tile_missing_store_guard",
+    "expected_domain": "memory",
+    "expected_code": "GlobalInBounds2D"
+  },
+  {
+    "name": "dynamic_dim_s32_step_wraparound",
+    "expected_domain": "memory",
+    "expected_code": "Int32AddressOverflow"
+  },
+  {
+    "name": "scatter_non_unique_index_race",
+    "expected_domain": "memory",
+    "expected_code": "GlobalAccessDisjoint"
   }
 ]

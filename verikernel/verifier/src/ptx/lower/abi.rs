@@ -3,9 +3,12 @@
 use super::LowerError;
 use crate::ptx::ast::{PtxEntry, ptx_param_width_bits};
 use crate::ptx::sym::{
-    VarTable, VarUniformity, expr_as_const, expr_const, expr_normalize, expr_scale, expr_var,
+    NdStride, VarTable, VarUniformity, expr_add, expr_as_const, expr_const, expr_normalize,
+    expr_scale, expr_var,
 };
-use crate::spec::{BufferAccess, DimBound, LaunchBinding, OpSpec, ParamSpec, SpecDType};
+use crate::spec::{
+    BufferAccess, DimBound, LaunchBinding, OpSpec, ParamSpec, ShapeDimExpr, SpecDType,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use verikernel_core::ir::{LinearExpr, LinearTerm, VarScope};
 
@@ -217,14 +220,72 @@ pub fn resolve_entry_params(
     Ok(resolved)
 }
 
-pub(super) fn parse_grid_upper(expr: &str, dims: &BTreeMap<String, DimBound>) -> Option<i64> {
-    if let Ok(v) = expr.trim().parse::<i64>() {
-        return Some((v - 1).max(0));
+pub(super) fn resolve_shape_dim_expr(
+    expr: &ShapeDimExpr,
+    dim_exprs: &BTreeMap<String, LinearExpr>,
+    var_table: &mut VarTable,
+) -> LinearExpr {
+    match expr {
+        ShapeDimExpr::Const(c) => expr_const(*c as i64),
+        ShapeDimExpr::Sym(s) => {
+            if let Some(e) = dim_exprs.get(s) {
+                e.duplicate()
+            } else {
+                let id =
+                    var_table.intern(s.clone(), VarUniformity::Grid, Some(1), None, None, false);
+                expr_var(id, VarScope::CtaUniform)
+            }
+        }
+        ShapeDimExpr::DivConst { sym, divisor } => {
+            let base =
+                resolve_shape_dim_expr(&ShapeDimExpr::Sym(sym.clone()), dim_exprs, var_table);
+            let d = (*divisor).max(1) as i64;
+            if let Some((q, _)) = var_table.div_mod_const(&base, d) {
+                q
+            } else {
+                let id = var_table.fresh("dim_div", VarUniformity::Grid, Some(0), None, None);
+                expr_var(id, VarScope::CtaUniform)
+            }
+        }
+        ShapeDimExpr::CeilDiv(inner, divisor) => {
+            let base = resolve_shape_dim_expr(inner, dim_exprs, var_table);
+            let d = (*divisor).max(1) as i64;
+            if let Some(q) = var_table.ceil_div_const(&base, d) {
+                q
+            } else {
+                let id = var_table.fresh("dim_cdiv", VarUniformity::Grid, Some(1), None, None);
+                expr_var(id, VarScope::CtaUniform)
+            }
+        }
+        ShapeDimExpr::Mul(lhs, rhs) => {
+            let le = resolve_shape_dim_expr(lhs, dim_exprs, var_table);
+            let re = resolve_shape_dim_expr(rhs, dim_exprs, var_table);
+            if let Some(c) = expr_as_const(&le) {
+                expr_scale(&re, c)
+            } else if let Some(c) = expr_as_const(&re) {
+                expr_scale(&le, c)
+            } else {
+                let min_v = match (var_table.expr_min_val(&le), var_table.expr_min_val(&re)) {
+                    (Some(a), Some(b)) => a.checked_mul(b),
+                    _ => Some(1),
+                };
+                let max_v = match (var_table.expr_max_val(&le), var_table.expr_max_val(&re)) {
+                    (Some(a), Some(b)) => a.checked_mul(b),
+                    _ => None,
+                };
+                let id = var_table.fresh("dim_mul", VarUniformity::Grid, min_v, max_v, None);
+                expr_var(id, VarScope::CtaUniform)
+            }
+        }
+        ShapeDimExpr::Add(terms) => {
+            let mut acc = expr_const(0);
+            for t in terms {
+                let te = resolve_shape_dim_expr(t, dim_exprs, var_table);
+                acc = expr_add(&acc, &te);
+            }
+            acc
+        }
     }
-    if let Some(b) = dims.get(expr.trim()) {
-        return b.eq.or(b.max).map(|v| (v as i64 - 1).max(0));
-    }
-    None
 }
 
 pub(super) fn resolve_dim_token(
@@ -233,6 +294,9 @@ pub(super) fn resolve_dim_token(
     var_table: &mut VarTable,
 ) -> LinearExpr {
     let t = tok.trim();
+    if let Ok(parsed) = ShapeDimExpr::parse(t) {
+        return resolve_shape_dim_expr(&parsed, dim_exprs, var_table);
+    }
     if let Ok(c) = t.parse::<i64>() {
         return expr_const(c);
     }
@@ -250,31 +314,78 @@ pub(super) fn resolve_dim_token(
     expr_var(id, VarScope::CtaUniform)
 }
 
-pub(super) fn resolve_buffer_2d_shape(
+pub(super) fn parse_grid_dim_expr(
+    expr: &str,
+    dim_exprs: &BTreeMap<String, LinearExpr>,
+    var_table: &mut VarTable,
+    dims: &BTreeMap<String, DimBound>,
+) -> (Option<LinearExpr>, Option<i64>) {
+    let trimmed = expr.trim();
+    if let Ok(parsed) = ShapeDimExpr::parse(trimmed) {
+        let lin = resolve_shape_dim_expr(&parsed, dim_exprs, var_table);
+        let upper = var_table
+            .expr_max_val(&lin)
+            .map(|v| (v - 1).max(0))
+            .or_else(|| {
+                let (_, hi) = parsed.value_bounds(dims);
+                hi.and_then(|v| i64::try_from(v.saturating_sub(1)).ok())
+            });
+        return (Some(lin), upper);
+    }
+    if let Some(b) = dims.get(trimmed) {
+        let upper = b.eq.or(b.max).map(|v| (v as i64 - 1).max(0));
+        return (dim_exprs.get(trimmed).map(LinearExpr::duplicate), upper);
+    }
+    (None, None)
+}
+
+pub(super) type ResolvedBufferShape = (
+    LinearExpr,
+    LinearExpr,
+    Option<i64>,
+    Vec<LinearExpr>,
+    Vec<Option<NdStride>>,
+);
+
+pub(super) fn resolve_buffer_shape(
     shape: &[String],
     dim_exprs: &BTreeMap<String, LinearExpr>,
     var_table: &mut VarTable,
-) -> Result<(LinearExpr, LinearExpr, Option<i64>), LowerError> {
+) -> Result<ResolvedBufferShape, LowerError> {
     if shape.is_empty() {
         return Err(LowerError::contract(1, "buffer shape cannot be empty"));
     }
-    if shape.len() == 1 {
-        let cols = resolve_dim_token(&shape[0], dim_exprs, var_table);
-        return Ok((expr_const(1), cols, None));
+    let nd_dims: Vec<LinearExpr> = shape
+        .iter()
+        .map(|tok| resolve_dim_token(tok, dim_exprs, var_table))
+        .collect();
+    let nd_strides: Vec<Option<NdStride>> = nd_dims
+        .iter()
+        .map(|e| {
+            if let Some(c) = expr_as_const(e) {
+                Some(NdStride::Const(c))
+            } else if e.terms.len() == 1 && e.terms[0].coeff == 1 && e.constant == 0 {
+                Some(NdStride::Var(e.terms[0].var_id))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if nd_dims.len() == 1 {
+        let cols = nd_dims[0].duplicate();
+        return Ok((expr_const(1), cols, None, nd_dims, nd_strides));
     }
-    let cols = resolve_dim_token(
-        shape.last().map(String::as_str).unwrap_or("1"),
-        dim_exprs,
-        var_table,
-    );
+    let cols = nd_dims
+        .last()
+        .map(LinearExpr::duplicate)
+        .unwrap_or_else(|| expr_const(1));
     let mut const_prod: i64 = 1;
     let mut sym_leading: Vec<LinearExpr> = Vec::new();
-    for tok in &shape[..shape.len() - 1] {
-        let e = resolve_dim_token(tok, dim_exprs, var_table);
-        if let Some(c) = expr_as_const(&e) {
+    for e in &nd_dims[..nd_dims.len() - 1] {
+        if let Some(c) = expr_as_const(e) {
             const_prod = const_prod.saturating_mul(c);
         } else {
-            sym_leading.push(e);
+            sym_leading.push(e.duplicate());
         }
     }
     let rows = match sym_leading.len() {
@@ -287,11 +398,10 @@ pub(super) fn resolve_buffer_2d_shape(
     };
     // For 3D+ buffers (`shape.len() > 2`), compute constant inner stride `prod(shape[1..])`
     // to cleanly extract the true outermost `slot` index for `null_slot_protected` buffers.
-    let outer_stride = if shape.len() > 2 {
+    let outer_stride = if nd_dims.len() > 2 {
         let mut inner: Option<i64> = Some(1);
-        for tok in &shape[1..] {
-            let e = resolve_dim_token(tok, dim_exprs, var_table);
-            inner = match (inner, expr_as_const(&e)) {
+        for e in &nd_dims[1..] {
+            inner = match (inner, expr_as_const(e)) {
                 (Some(a), Some(b)) => a.checked_mul(b),
                 _ => None,
             };
@@ -300,7 +410,7 @@ pub(super) fn resolve_buffer_2d_shape(
     } else {
         None
     };
-    Ok((rows, cols, outer_stride))
+    Ok((rows, cols, outer_stride, nd_dims, nd_strides))
 }
 
 pub(super) fn split_by_constant_stride(

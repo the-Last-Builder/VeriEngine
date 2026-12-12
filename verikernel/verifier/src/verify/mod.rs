@@ -678,7 +678,7 @@ fn describe_obligation(
             "GlobalBoxDisjoint",
             origins.source_line(*site_id),
             format!(
-                "concurrent TMA {} boxes on `{}` may overlap across threads/CTAs",
+                "concurrent N-D/TMA {} accesses on `{}` may overlap across threads/CTAs",
                 if *is_waw { "write-write" } else { "read-write" },
                 bname(*buf_id)
             ),
@@ -690,7 +690,7 @@ fn describe_obligation(
             "GlobalBoxInBounds",
             origins.source_line(*site_id),
             format!(
-                "TMA load on `{}` with non-zero-fill OOB policy may access outside tensor bounds",
+                "N-D/TMA access on `{}` may access outside tensor bounds",
                 bname(*buf_id)
             ),
         ),
@@ -705,6 +705,17 @@ fn describe_obligation(
             format!(
                 "cluster target CTA rank may fall outside 0..{}",
                 (*cluster_ctas).max(1)
+            ),
+        ),
+        ArithObligation::Int32NoOverflow {
+            site_id, signed, ..
+        } => (
+            Domain::Memory,
+            "Int32AddressOverflow",
+            origins.source_line(*site_id),
+            format!(
+                "32-bit {} integer operand may overflow prior to 64-bit widening",
+                if *signed { "signed" } else { "unsigned" }
             ),
         ),
         ArithObligation::TmaAligned {
@@ -772,10 +783,20 @@ fn walk_stmts(
     for st in stmts {
         match st {
             CoreStmt::Inst { inst, .. } => match inst {
-                CoreInst::GlobalLoad { buf_id, .. } | CoreInst::CpAsync { buf_id, .. } => {
+                CoreInst::GlobalLoad { buf_id, .. }
+                | CoreInst::GlobalLoadNd { buf_id, .. }
+                | CoreInst::CpAsync { buf_id, .. } => {
                     read_bufs.insert(*buf_id);
                 }
                 CoreInst::GlobalStore { buf_id, .. } => {
+                    written_bufs.insert(*buf_id);
+                }
+                CoreInst::GlobalStoreNd {
+                    buf_id, nd_atomic, ..
+                } => {
+                    if nd_atomic.is_some() {
+                        read_bufs.insert(*buf_id);
+                    }
                     written_bufs.insert(*buf_id);
                 }
                 CoreInst::GlobalAtomic { buf_id, .. } => {

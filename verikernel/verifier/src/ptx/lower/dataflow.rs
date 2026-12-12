@@ -1,16 +1,17 @@
 //! Affine symbolic evaluation, predicate algebra, and instruction dataflow transfer.
 
 use super::LowerCtx;
+use super::abi::split_by_constant_stride;
 use super::control::parse_iv_repr;
 use crate::ptx::ast::{Operand, PredGuard, PtxInst};
 use crate::ptx::sym::{
-    PredVal, SymEnv, SymVal, combine_scopes, combine_width, expr_add, expr_as_const, expr_const,
-    expr_div_exact, expr_normalize, expr_scale, expr_scope, expr_sub, expr_var, sym_scope,
-    sym_scope_opt, verify_magic_div_s32, verify_magic_div_u32, verify_xor_swizzle,
+    NdStride, PredVal, SymEnv, SymVal, combine_scopes, combine_width, expr_add, expr_as_const,
+    expr_const, expr_div_exact, expr_normalize, expr_scale, expr_scope, expr_sub, expr_var,
+    sym_scope, sym_scope_opt, verify_magic_div_s32, verify_magic_div_u32, verify_xor_swizzle,
 };
 use std::collections::BTreeSet;
 use verikernel_core::ir::{
-    AddrWidth, CmpOp, LinearCmp, LinearExpr, LinearTerm, SwizzleKind, VarScope,
+    AddrWidth, CmpOp, CoreInst, CoreStmt, LinearCmp, LinearExpr, LinearTerm, SwizzleKind, VarScope,
 };
 
 impl<'a> LowerCtx<'a> {
@@ -63,6 +64,7 @@ impl<'a> LowerCtx<'a> {
                         buf_id: b.buf_id,
                         byte_offset: Some(expr_const(0)),
                         row_col: Some((expr_const(0), expr_const(0))),
+                        nd_coords: None,
                         addr_width: AddrWidth::U64Offset,
                         slot_expr: None,
                     }
@@ -102,6 +104,7 @@ impl<'a> LowerCtx<'a> {
                         buf_id: b.buf_id,
                         byte_offset: Some(expr_const(0)),
                         row_col: Some((expr_const(0), expr_const(0))),
+                        nd_coords: None,
                         addr_width: AddrWidth::U64Offset,
                         slot_expr: None,
                     }
@@ -148,6 +151,9 @@ impl<'a> LowerCtx<'a> {
             "%ctaid.x" => u64_lin(self.ctaid_vars[0], VarScope::CtaUniform),
             "%ctaid.y" => u64_lin(self.ctaid_vars[1], VarScope::CtaUniform),
             "%ctaid.z" => u64_lin(self.ctaid_vars[2], VarScope::CtaUniform),
+            "%nctaid.x" => u64_lin(self.nctaid_vars[0], VarScope::CtaUniform),
+            "%nctaid.y" => u64_lin(self.nctaid_vars[1], VarScope::CtaUniform),
+            "%nctaid.z" => u64_lin(self.nctaid_vars[2], VarScope::CtaUniform),
             "%cluster_ctarank" => u64_lin(self.cluster_rank_var, VarScope::CtaUniform),
             "%cluster_nctarank" => SymVal::Linear {
                 expr: expr_const(i64::from(self.launch.cluster_ctas.max(1))),
@@ -161,7 +167,9 @@ impl<'a> LowerCtx<'a> {
 
     pub(super) fn sym_as_linear(&self, v: &SymVal) -> Option<(LinearExpr, AddrWidth)> {
         match v {
-            SymVal::Linear { expr, width } => Some((expr.duplicate(), *width)),
+            SymVal::Linear { expr, width } | SymVal::WidenedLinear { expr, width } => {
+                Some((expr.duplicate(), *width))
+            }
             SymVal::LoadedVal {
                 scope,
                 sym_var: Some(vid),
@@ -212,6 +220,7 @@ impl<'a> LowerCtx<'a> {
                 buf_id,
                 byte_offset,
                 row_col,
+                nd_coords,
                 addr_width,
                 slot_expr,
             } => {
@@ -228,10 +237,21 @@ impl<'a> LowerCtx<'a> {
                         None
                     }
                 });
+                let next_nd = nd_coords.and_then(|mut cs| {
+                    if delta % elem_b == 0
+                        && let Some(last) = cs.last_mut()
+                    {
+                        *last = expr_add(last, &expr_const(delta / elem_b));
+                        Some(cs)
+                    } else {
+                        None
+                    }
+                });
                 SymVal::GlobalPtr {
                     buf_id,
                     byte_offset: byte_offset.map(|bo| expr_add(&bo, &expr_const(delta))),
                     row_col: next_rc,
+                    nd_coords: next_nd,
                     addr_width,
                     slot_expr,
                 }
@@ -624,7 +644,31 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    pub(super) fn update_dataflow(&mut self, inst: &PtxInst, env: &mut SymEnv) {
+    fn emit_int32_check_if_needed(
+        &self,
+        site_id: u32,
+        e: &LinearExpr,
+        signed: bool,
+        out: &mut Vec<CoreStmt>,
+    ) {
+        let target = if signed { "s32" } else { "u32" };
+        if !self.bounds_fit_target_int(e, target) {
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::Int32Check {
+                    check_expr: e.duplicate(),
+                    signed,
+                },
+            });
+        }
+    }
+
+    pub(super) fn update_dataflow(
+        &mut self,
+        inst: &PtxInst,
+        env: &mut SymEnv,
+        out: &mut Vec<CoreStmt>,
+    ) {
         let op = inst.opcode.as_str();
         let Some(dst_op) = inst.operands.first() else {
             return;
@@ -750,12 +794,32 @@ impl<'a> LowerCtx<'a> {
                     .map(String::as_str)
                     .filter(|m| matches!(*m, "u32" | "s32" | "u16" | "s16" | "u8" | "s8"));
                 if is_widening_u64 {
-                    // Unsigned 32->64 widening preserves `Linear` ONLY if provably non-negative
-                    // (prevents 32-bit unsigned underflow aliasing) AND preserves `U32Offset` taint!
-                    if let Some((e, w)) = self.sym_as_linear(&v)
-                        && self.var_table.expr_is_provably_nonneg(&e)
-                    {
-                        env.regs.insert(dst, SymVal::Linear { expr: e, width: w });
+                    // Unsigned 32->64 widening emits `Int32Check` when not statically within u32
+                    // range; `WidenedLinear` promotes to `U64Offset` inside 64-bit stride/scale
+                    // chains while preserving direct-offset `U32Offset` taint.
+                    if let Some((e, w)) = self.sym_as_linear(&v) {
+                        if matches!(w, AddrWidth::U32Offset)
+                            || !self.bounds_fit_target_int(&e, "u32")
+                        {
+                            self.emit_int32_check_if_needed(inst.site_id, &e, false, out);
+                        }
+                        if matches!(w, AddrWidth::U32Offset) {
+                            env.regs.insert(
+                                dst,
+                                SymVal::WidenedLinear {
+                                    expr: e,
+                                    width: AddrWidth::U32Offset,
+                                },
+                            );
+                        } else {
+                            env.regs.insert(
+                                dst,
+                                SymVal::Linear {
+                                    expr: e,
+                                    width: AddrWidth::U64Offset,
+                                },
+                            );
+                        }
                     } else {
                         env.regs.insert(
                             dst,
@@ -768,7 +832,18 @@ impl<'a> LowerCtx<'a> {
                 }
                 if is_widening_s64 {
                     if let Some((e, w)) = self.sym_as_linear(&v) {
-                        env.regs.insert(dst, SymVal::Linear { expr: e, width: w });
+                        if matches!(w, AddrWidth::U32Offset) {
+                            self.emit_int32_check_if_needed(inst.site_id, &e, true, out);
+                            env.regs.insert(
+                                dst,
+                                SymVal::WidenedLinear {
+                                    expr: e,
+                                    width: AddrWidth::U32Offset,
+                                },
+                            );
+                        } else {
+                            env.regs.insert(dst, SymVal::Linear { expr: e, width: w });
+                        }
                     } else {
                         env.regs.insert(
                             dst,
@@ -1004,7 +1079,15 @@ impl<'a> LowerCtx<'a> {
                 }
                 let is_wide = inst.has_modifier("wide");
                 let is_64 = inst.has_modifier("u64") || inst.has_modifier("s64");
-                let res = self.combine_mul(a, b, is_wide, is_64, is_unsigned_ptx_inst(inst));
+                let res = self.combine_mul(
+                    inst.site_id,
+                    a,
+                    b,
+                    is_wide,
+                    is_64,
+                    is_unsigned_ptx_inst(inst),
+                    out,
+                );
                 env.regs.insert(dst, res);
             }
             "mad" => {
@@ -1018,7 +1101,15 @@ impl<'a> LowerCtx<'a> {
                 let c = inst.operands.get(3).map(|o| self.eval_operand(o, env));
                 let is_wide = inst.has_modifier("wide");
                 let is_64 = inst.has_modifier("u64") || inst.has_modifier("s64");
-                let prod = self.combine_mul(a, b, is_wide, is_64, is_unsigned_ptx_inst(inst));
+                let prod = self.combine_mul(
+                    inst.site_id,
+                    a,
+                    b,
+                    is_wide,
+                    is_64,
+                    is_unsigned_ptx_inst(inst),
+                    out,
+                );
                 let res = self.combine_add(Some(prod), c, is_wide || is_64);
                 env.regs.insert(dst, res);
             }
@@ -1076,6 +1167,7 @@ impl<'a> LowerCtx<'a> {
                     if (0..31).contains(&shift) {
                         let factor = 1i64 << shift;
                         let res = self.combine_mul(
+                            inst.site_id,
                             a,
                             Some(SymVal::Linear {
                                 expr: expr_const(factor),
@@ -1084,6 +1176,7 @@ impl<'a> LowerCtx<'a> {
                             false,
                             is_64,
                             true,
+                            out,
                         );
                         env.regs.insert(dst, res);
                         return;
@@ -1712,7 +1805,9 @@ impl<'a> LowerCtx<'a> {
                         _ => None,
                     };
                     if let Some((row, mask)) = sw_params {
-                        if let Some(sw) = verify_xor_swizzle(byte_offset, &row, mask) {
+                        if let Some(sw) =
+                            verify_xor_swizzle(byte_offset, &row, mask, &self.var_table)
+                        {
                             let period: u32 = match sw.kind {
                                 SwizzleKind::Xor32B => 32,
                                 SwizzleKind::Xor64B => 64,
@@ -2064,11 +2159,19 @@ impl<'a> LowerCtx<'a> {
         let la = a.as_ref().and_then(|v| self.sym_as_linear(v));
         let lb = b.as_ref().and_then(|v| self.sym_as_linear(v));
         if let (Some((ea, wa)), Some((eb, wb))) = (la, lb) {
+            let aw_widened = matches!(a.as_ref(), Some(SymVal::WidenedLinear { .. }));
+            let bw_widened = matches!(b.as_ref(), Some(SymVal::WidenedLinear { .. }));
             let w = if is_u64 {
                 combine_width(wa, wb)
             } else {
                 AddrWidth::U32Offset
             };
+            if is_u64 && (aw_widened || bw_widened) && matches!(w, AddrWidth::U32Offset) {
+                return SymVal::WidenedLinear {
+                    expr: expr_add(&ea, &eb),
+                    width: w,
+                };
+            }
             return SymVal::Linear {
                 expr: expr_add(&ea, &eb),
                 width: w,
@@ -2100,23 +2203,114 @@ impl<'a> LowerCtx<'a> {
                         scope: VarScope::ThreadLocal,
                     };
                 };
+                let eff_wc = if is_u64 && matches!(other, SymVal::WidenedLinear { .. }) {
+                    AddrWidth::U64Offset
+                } else {
+                    wc
+                };
                 let w = if is_u64 {
-                    combine_width(addr_width, wc)
+                    combine_width(addr_width, eff_wc)
                 } else {
                     AddrWidth::U32Offset
                 };
                 if let Some(scaled_c) = expr_div_exact(&ec, scale_bytes) {
-                    SymVal::RowCol {
+                    return SymVal::RowCol {
                         row,
                         stride_var,
                         col: expr_add(&col, &scaled_c),
                         scale_bytes,
                         addr_width: w,
+                    };
+                }
+                // Recognize Horner 3D upgrade when `scale_bytes = inner_const * elem_b` and `ec` is
+                // divisible by `elem_b` (e.g., `(b * S + s) * 128 + d * 2` -> `[b, s, d]` with
+                // strides `[Var(S), Const(64)]`, `scale_bytes = 2`).
+                for eb in [8i64, 4, 2, 1] {
+                    if scale_bytes > eb
+                        && scale_bytes % eb == 0
+                        && let Some(inner_coord) = expr_div_exact(&ec, eb)
+                    {
+                        return SymVal::NdIndex {
+                            coords: vec![row, col, inner_coord],
+                            strides: vec![
+                                NdStride::Var(stride_var),
+                                NdStride::Const(scale_bytes / eb),
+                            ],
+                            scale_bytes: eb,
+                            addr_width: w,
+                        };
                     }
+                }
+                SymVal::Opaque {
+                    scope: combine_scopes(expr_scope(&row), expr_scope(&ec)),
+                }
+            }
+            (
+                Some(SymVal::NdIndex {
+                    mut coords,
+                    mut strides,
+                    scale_bytes,
+                    addr_width,
+                }),
+                Some(ref other),
+            )
+            | (
+                Some(ref other),
+                Some(SymVal::NdIndex {
+                    mut coords,
+                    mut strides,
+                    scale_bytes,
+                    addr_width,
+                }),
+            ) if self.sym_as_linear(other).is_some() => {
+                let Some((ec, wc)) = self.sym_as_linear(other) else {
+                    return SymVal::Opaque {
+                        scope: VarScope::ThreadLocal,
+                    };
+                };
+                let eff_wc = if is_u64 && matches!(other, SymVal::WidenedLinear { .. }) {
+                    AddrWidth::U64Offset
                 } else {
-                    SymVal::Opaque {
-                        scope: combine_scopes(expr_scope(&row), expr_scope(&ec)),
+                    wc
+                };
+                let w = if is_u64 {
+                    combine_width(addr_width, eff_wc)
+                } else {
+                    AddrWidth::U32Offset
+                };
+                if let Some(scaled_c) = expr_div_exact(&ec, scale_bytes) {
+                    if let Some(last) = coords.last_mut() {
+                        *last = expr_add(last, &scaled_c);
                     }
+                    return SymVal::NdIndex {
+                        coords,
+                        strides,
+                        scale_bytes,
+                        addr_width: w,
+                    };
+                }
+                for eb in [8i64, 4, 2, 1] {
+                    if scale_bytes > eb
+                        && scale_bytes % eb == 0
+                        && let Some(inner_coord) = expr_div_exact(&ec, eb)
+                    {
+                        strides.push(NdStride::Const(scale_bytes / eb));
+                        coords.push(inner_coord);
+                        return SymVal::NdIndex {
+                            coords,
+                            strides,
+                            scale_bytes: eb,
+                            addr_width: w,
+                        };
+                    }
+                }
+                SymVal::Opaque {
+                    scope: combine_scopes(
+                        coords.iter().fold(VarScope::CtaUniform, |acc, c| {
+                            combine_scopes(acc, expr_scope(c))
+                        }),
+                        expr_scope(&ec),
+                    ),
                 }
             }
             (
@@ -2124,6 +2318,7 @@ impl<'a> LowerCtx<'a> {
                     buf_id,
                     byte_offset,
                     row_col,
+                    nd_coords,
                     addr_width,
                     slot_expr,
                 }),
@@ -2135,6 +2330,7 @@ impl<'a> LowerCtx<'a> {
                     buf_id,
                     byte_offset,
                     row_col,
+                    nd_coords,
                     addr_width,
                     slot_expr,
                 }),
@@ -2158,10 +2354,20 @@ impl<'a> LowerCtx<'a> {
                 let next_rc = row_col.and_then(|(r, c)| {
                     expr_div_exact(&off, elem_b).map(|dc| (r, expr_add(&c, &dc)))
                 });
+                let next_nd = nd_coords.and_then(|mut cs| {
+                    let dc = expr_div_exact(&off, elem_b)?;
+                    if let Some(last) = cs.last_mut() {
+                        *last = expr_add(last, &dc);
+                        Some(cs)
+                    } else {
+                        None
+                    }
+                });
                 SymVal::GlobalPtr {
                     buf_id,
                     byte_offset: byte_offset.map(|bo| expr_add(&bo, &off)),
                     row_col: next_rc,
+                    nd_coords: next_nd,
                     addr_width: next_width,
                     slot_expr,
                 }
@@ -2215,6 +2421,31 @@ impl<'a> LowerCtx<'a> {
                         buf_id,
                         byte_offset: None,
                         row_col: Some((row, col)),
+                        nd_coords: None,
+                        addr_width: final_w,
+                        slot_expr: next_slot,
+                    }
+                } else if let Some(m) = meta
+                    && m.is_nd_gt2
+                    && byte_offset.as_ref().and_then(expr_as_const) == Some(0)
+                    && scale_bytes > elem_b
+                    && scale_bytes % elem_b == 0
+                    && let Some(resolved) = self.match_nd_coords_for_buffer(
+                        m,
+                        &[row.duplicate(), col.duplicate(), expr_const(0)],
+                        &[
+                            NdStride::Var(stride_var),
+                            NdStride::Const(scale_bytes / elem_b),
+                        ],
+                    )
+                {
+                    let next_slot =
+                        slot_expr.or_else(|| resolved.first().map(LinearExpr::duplicate));
+                    SymVal::GlobalPtr {
+                        buf_id,
+                        byte_offset: None,
+                        row_col: None,
+                        nd_coords: Some(resolved),
                         addr_width: final_w,
                         slot_expr: next_slot,
                     }
@@ -2224,9 +2455,83 @@ impl<'a> LowerCtx<'a> {
                         buf_id,
                         byte_offset: None,
                         row_col: None,
+                        nd_coords: None,
                         addr_width: final_w,
                         slot_expr: None,
                     }
+                }
+            }
+            (
+                Some(SymVal::GlobalPtr {
+                    buf_id,
+                    byte_offset,
+                    addr_width: base_w,
+                    slot_expr,
+                    ..
+                }),
+                Some(SymVal::NdIndex {
+                    coords,
+                    strides,
+                    scale_bytes,
+                    addr_width: idx_w,
+                }),
+            )
+            | (
+                Some(SymVal::NdIndex {
+                    coords,
+                    strides,
+                    scale_bytes,
+                    addr_width: idx_w,
+                }),
+                Some(SymVal::GlobalPtr {
+                    buf_id,
+                    byte_offset,
+                    addr_width: base_w,
+                    slot_expr,
+                    ..
+                }),
+            ) => {
+                let meta = self.buffers_by_id.get(&buf_id);
+                let elem_b = i64::from(meta.map(|m| m.elem_bytes).unwrap_or(1));
+                let final_w = combine_width(base_w, idx_w);
+                if let Some(m) = meta
+                    && byte_offset.as_ref().and_then(expr_as_const) == Some(0)
+                {
+                    let mut eff_coords: Vec<LinearExpr> =
+                        coords.iter().map(LinearExpr::duplicate).collect();
+                    let mut eff_strides = strides.clone();
+                    let ok_scale = if scale_bytes == elem_b {
+                        true
+                    } else if scale_bytes > elem_b && scale_bytes % elem_b == 0 {
+                        eff_strides.push(NdStride::Const(scale_bytes / elem_b));
+                        eff_coords.push(expr_const(0));
+                        true
+                    } else {
+                        false
+                    };
+                    if ok_scale
+                        && let Some(resolved) =
+                            self.match_nd_coords_for_buffer(m, &eff_coords, &eff_strides)
+                    {
+                        let next_slot =
+                            slot_expr.or_else(|| resolved.first().map(LinearExpr::duplicate));
+                        return SymVal::GlobalPtr {
+                            buf_id,
+                            byte_offset: None,
+                            row_col: None,
+                            nd_coords: Some(resolved),
+                            addr_width: final_w,
+                            slot_expr: next_slot,
+                        };
+                    }
+                }
+                SymVal::GlobalPtr {
+                    buf_id,
+                    byte_offset: None,
+                    row_col: None,
+                    nd_coords: None,
+                    addr_width: final_w,
+                    slot_expr: None,
                 }
             }
             (
@@ -2271,29 +2576,57 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn combine_mul(
         &self,
+        site_id: u32,
         a: Option<SymVal>,
         b: Option<SymVal>,
         is_wide: bool,
         is_64: bool,
         is_unsigned: bool,
+        out: &mut Vec<CoreStmt>,
     ) -> SymVal {
         let la = a.as_ref().and_then(|v| self.sym_as_linear(v));
         let lb = b.as_ref().and_then(|v| self.sym_as_linear(v));
         if let (Some((ea, wa)), Some((eb, wb))) = (la, lb) {
-            // For unsigned `mul.wide.u32`, require provably non-negative inputs to prevent wrap.
-            if is_wide
-                && is_unsigned
-                && (!self.var_table.expr_is_provably_nonneg(&ea)
-                    || !self.var_table.expr_is_provably_nonneg(&eb))
-            {
-                return SymVal::Opaque {
-                    scope: combine_scopes(expr_scope(&ea), expr_scope(&eb)),
-                };
+            let signed = !is_unsigned;
+            if is_wide {
+                // Hardware widens both 32-bit operands to 64-bit prior to multiplying: emit
+                // decoupled 1D `Int32Check` on any wrapping 32-bit arithmetic operand (`U32Offset`)
+                // or any operand not statically bounded in 32-bit range, and mark the exact
+                // 64-bit product `AddrWidth::U64Offset`.
+                if matches!(wa, AddrWidth::U32Offset) {
+                    out.push(CoreStmt::Inst {
+                        site_id,
+                        inst: CoreInst::Int32Check {
+                            check_expr: ea.duplicate(),
+                            signed,
+                        },
+                    });
+                } else {
+                    self.emit_int32_check_if_needed(site_id, &ea, signed, out);
+                }
+                if matches!(wb, AddrWidth::U32Offset) {
+                    out.push(CoreStmt::Inst {
+                        site_id,
+                        inst: CoreInst::Int32Check {
+                            check_expr: eb.duplicate(),
+                            signed,
+                        },
+                    });
+                } else {
+                    self.emit_int32_check_if_needed(site_id, &eb, signed, out);
+                }
             }
-            let width = if is_wide || is_64 {
-                combine_width(wa, wb)
+            let a_widened = matches!(a.as_ref(), Some(SymVal::WidenedLinear { .. }));
+            let b_widened = matches!(b.as_ref(), Some(SymVal::WidenedLinear { .. }));
+            let width = if is_wide {
+                AddrWidth::U64Offset
+            } else if is_64 {
+                let eff_wa = if a_widened { AddrWidth::U64Offset } else { wa };
+                let eff_wb = if b_widened { AddrWidth::U64Offset } else { wb };
+                combine_width(eff_wa, eff_wb)
             } else {
                 AddrWidth::U32Offset
             };
@@ -2357,23 +2690,101 @@ impl<'a> LowerCtx<'a> {
                         scope: VarScope::ThreadLocal,
                     };
                 };
+                let eff_wf = if is_wide || (is_64 && matches!(other, SymVal::WidenedLinear { .. }))
+                {
+                    AddrWidth::U64Offset
+                } else {
+                    wf
+                };
+                let next_w = if is_wide || is_64 {
+                    combine_width(addr_width, eff_wf)
+                } else {
+                    AddrWidth::U32Offset
+                };
                 if let Some(f) = expr_as_const(&ef) {
-                    let next_w = if is_wide || is_64 {
-                        combine_width(addr_width, wf)
-                    } else {
-                        AddrWidth::U32Offset
-                    };
-                    SymVal::RowCol {
+                    return SymVal::RowCol {
                         row,
                         stride_var,
                         col,
                         scale_bytes: scale_bytes.saturating_mul(f),
                         addr_width: next_w,
-                    }
+                    };
+                }
+                if scale_bytes == 1
+                    && let Some((next_var, coeff)) = self.match_known_nd_stride_var(&ef)
+                {
+                    return SymVal::NdIndex {
+                        coords: vec![row, col, expr_const(0)],
+                        strides: vec![NdStride::Var(stride_var), NdStride::Var(next_var)],
+                        scale_bytes: coeff,
+                        addr_width: next_w,
+                    };
+                }
+                SymVal::Opaque {
+                    scope: combine_scopes(expr_scope(&row), expr_scope(&ef)),
+                }
+            }
+            (
+                Some(SymVal::NdIndex {
+                    mut coords,
+                    mut strides,
+                    scale_bytes,
+                    addr_width,
+                }),
+                Some(ref other),
+            )
+            | (
+                Some(ref other),
+                Some(SymVal::NdIndex {
+                    mut coords,
+                    mut strides,
+                    scale_bytes,
+                    addr_width,
+                }),
+            ) if self.sym_as_linear(other).is_some() => {
+                let Some((ef, wf)) = self.sym_as_linear(other) else {
+                    return SymVal::Opaque {
+                        scope: VarScope::ThreadLocal,
+                    };
+                };
+                let eff_wf = if is_wide || (is_64 && matches!(other, SymVal::WidenedLinear { .. }))
+                {
+                    AddrWidth::U64Offset
                 } else {
-                    SymVal::Opaque {
-                        scope: combine_scopes(expr_scope(&row), expr_scope(&ef)),
-                    }
+                    wf
+                };
+                let next_w = if is_wide || is_64 {
+                    combine_width(addr_width, eff_wf)
+                } else {
+                    AddrWidth::U32Offset
+                };
+                if let Some(f) = expr_as_const(&ef) {
+                    return SymVal::NdIndex {
+                        coords,
+                        strides,
+                        scale_bytes: scale_bytes.saturating_mul(f),
+                        addr_width: next_w,
+                    };
+                }
+                if scale_bytes == 1
+                    && let Some((next_var, coeff)) = self.match_known_nd_stride_var(&ef)
+                {
+                    strides.push(NdStride::Var(next_var));
+                    coords.push(expr_const(0));
+                    return SymVal::NdIndex {
+                        coords,
+                        strides,
+                        scale_bytes: coeff,
+                        addr_width: next_w,
+                    };
+                }
+                SymVal::Opaque {
+                    scope: combine_scopes(
+                        coords.iter().fold(VarScope::CtaUniform, |acc, c| {
+                            combine_scopes(acc, expr_scope(c))
+                        }),
+                        expr_scope(&ef),
+                    ),
                 }
             }
             (a, b) => SymVal::Opaque {
@@ -2382,24 +2793,77 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    fn match_known_nd_stride_var(&self, stride_e: &LinearExpr) -> Option<(u32, i64)> {
+        if stride_e.constant != 0 || stride_e.terms.len() != 1 {
+            return None;
+        }
+        let t = stride_e.terms[0];
+        if t.coeff <= 0 {
+            return None;
+        }
+        let is_known = self.buffers_by_id.values().any(|b| {
+            b.dim_cols_var == Some(t.var_id)
+                || b.nd_strides
+                    .iter()
+                    .skip(1)
+                    .any(|s| *s == Some(NdStride::Var(t.var_id)))
+        });
+        if is_known {
+            Some((t.var_id, t.coeff))
+        } else {
+            None
+        }
+    }
+
+    fn match_nd_coords_for_buffer(
+        &self,
+        meta: &super::BufferMeta,
+        coords: &[LinearExpr],
+        strides: &[NdStride],
+    ) -> Option<Vec<LinearExpr>> {
+        let rank = meta.nd_dims.len();
+        if rank < 2 || coords.len() != strides.len() + 1 || coords.len() > rank {
+            return None;
+        }
+        let tail_start = rank - strides.len();
+        for (idx, s) in strides.iter().enumerate() {
+            if meta.nd_strides.get(tail_start + idx).copied().flatten() != Some(*s) {
+                return None;
+            }
+        }
+        if coords.len() == rank {
+            return Some(coords.iter().map(LinearExpr::duplicate).collect());
+        }
+        // Split flattened leading coordinate `coords[0]` across constant inner leading dims
+        // `meta.nd_strides[1..tail_start]` (e.g. `shape = [B, 8, S, 64]`, `coords[0] = 8*b + h`).
+        let mut lead_rem = coords[0].duplicate();
+        let mut rev_lead: Vec<LinearExpr> = Vec::with_capacity(tail_start);
+        for dim_idx in (1..tail_start).rev() {
+            let Some(NdStride::Const(d)) = meta.nd_strides.get(dim_idx).copied().flatten() else {
+                return None;
+            };
+            if d <= 0 {
+                return None;
+            }
+            let (q, r) = split_by_constant_stride(&lead_rem, d);
+            rev_lead.push(r);
+            lead_rem = q;
+        }
+        rev_lead.push(lead_rem);
+        rev_lead.reverse();
+        for c in &coords[1..] {
+            rev_lead.push(c.duplicate());
+        }
+        Some(rev_lead)
+    }
+
     fn match_stride_mul(
         &self,
         row_e: &LinearExpr,
         stride_e: &LinearExpr,
     ) -> Option<(LinearExpr, u32, i64)> {
-        if stride_e.constant != 0 || stride_e.terms.len() != 1 {
-            return None;
-        }
-        let t = stride_e.terms[0];
-        let is_known_stride = self
-            .buffers_by_id
-            .values()
-            .any(|b| b.dim_cols_var == Some(t.var_id));
-        if is_known_stride && t.coeff > 0 {
-            Some((row_e.duplicate(), t.var_id, t.coeff))
-        } else {
-            None
-        }
+        let (var_id, coeff) = self.match_known_nd_stride_var(stride_e)?;
+        Some((row_e.duplicate(), var_id, coeff))
     }
 
     pub(super) fn eval_pred_op(&self, op: Option<&Operand>, env: &SymEnv) -> PredVal {

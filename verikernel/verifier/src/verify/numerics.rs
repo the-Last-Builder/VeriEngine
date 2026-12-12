@@ -147,18 +147,89 @@ impl FloatBound {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SoftmaxTag {
-    /// Result of `max(m_old, s)`.
-    MaxOf { m_old: String, score: String },
+    /// Result of `shfl.sync.bfly` with power-of-two `xor_mask`, full-warp clamp, and `0xffff_ffff` mask.
+    ShflBfly { src_reg: String, xor_mask: u32 },
+    /// Intra-tile maximum over leaf score registers and warp-butterfly XOR masks (both unioned).
+    TileMax {
+        leaf_scores: BTreeSet<String>,
+        shfl_masks: BTreeSet<u32>,
+    },
+    /// Result of `max(m_old, score_or_tile_max)`.
+    MaxOf {
+        m_old: Option<String>,
+        required_scores: BTreeSet<String>,
+        live_scores: BTreeSet<String>,
+        required_shfl_masks: BTreeSet<u32>,
+    },
     /// Difference `m_old - m_new` (optionally multiplied by positive finite scale).
     AlphaDiff { m_new: String },
-    /// Difference `s - m_new` (optionally multiplied by positive finite scale).
-    ProbDiff { m_new: String },
+    /// Difference `score - m_new` (optionally multiplied by positive finite scale).
+    ProbDiff { m_new: String, score: String },
     /// `ex2(m_old - m_new)`.
     Alpha { m_new: String },
-    /// `ex2(s - m_new)`.
-    Prob { m_new: String },
+    /// Sum / warp-butterfly reduction of `ex2(score - m_new)` terms.
+    Prob {
+        m_new: String,
+        covered_scores: BTreeSet<String>,
+        covered_shfl_masks: BTreeSet<u32>,
+    },
     /// Intermediate `l_old * alpha`.
     ScaledDenom { m_new: String, l_was_valid: bool },
+}
+
+fn score_leaves_and_masks(
+    reg: &str,
+    tags: &BTreeMap<String, SoftmaxTag>,
+) -> (BTreeSet<String>, BTreeSet<u32>) {
+    if let Some(SoftmaxTag::TileMax {
+        leaf_scores,
+        shfl_masks,
+    }) = tags.get(reg)
+    {
+        (leaf_scores.clone(), shfl_masks.clone())
+    } else {
+        let mut set = BTreeSet::new();
+        set.insert(reg.to_string());
+        (set, BTreeSet::new())
+    }
+}
+
+fn invalidate_stale_softmax_tags(tags: &mut BTreeMap<String, SoftmaxTag>, written_reg: &str) {
+    let mut to_remove = Vec::new();
+    for (k, tag) in tags.iter_mut() {
+        if k == written_reg {
+            continue;
+        }
+        match tag {
+            SoftmaxTag::ShflBfly { src_reg, .. } if src_reg == written_reg => {
+                to_remove.push(k.clone());
+            }
+            SoftmaxTag::TileMax { leaf_scores, .. } if leaf_scores.contains(written_reg) => {
+                to_remove.push(k.clone());
+            }
+            SoftmaxTag::MaxOf {
+                m_old, live_scores, ..
+            } => {
+                if m_old.as_deref() == Some(written_reg) {
+                    *m_old = None;
+                }
+                live_scores.remove(written_reg);
+            }
+            SoftmaxTag::AlphaDiff { m_new }
+            | SoftmaxTag::ProbDiff { m_new, .. }
+            | SoftmaxTag::Alpha { m_new }
+            | SoftmaxTag::Prob { m_new, .. }
+            | SoftmaxTag::ScaledDenom { m_new, .. }
+                if m_new == written_reg =>
+            {
+                to_remove.push(k.clone());
+            }
+            _ => {}
+        }
+    }
+    for k in to_remove {
+        tags.remove(&k);
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -760,14 +831,16 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, lowered: &LoweredKernel, s
                             | "e4m3x2"
                             | "e2m1"
                             | "e2m1x2"
+                            | "ue8m0"
+                            | "ue8m0x2"
                     )
                 })
                 .collect();
             if let (Some(&dst_ty), Some(&src_ty), Some(src)) =
                 (dtypes.first(), dtypes.get(1), inst.operands.get(1))
             {
-                // 3-operand packed narrowing conversions (`cvt.rn.{bf16x2,f16x2,e2m1x2,e4m3x2}.f32 d, hi, lo`).
-                if matches!(dst_ty, "bf16x2" | "f16x2" | "e2m1x2" | "e4m3x2")
+                // 3-operand packed narrowing conversions (`cvt.rn.{bf16x2,f16x2,e2m1x2,e4m3x2,ue8m0x2}.f32 d, hi, lo`).
+                if matches!(dst_ty, "bf16x2" | "f16x2" | "e2m1x2" | "e4m3x2" | "ue8m0x2")
                     && let Some(src2) = inst.operands.get(2)
                 {
                     let ba = eval_operand_bound(src, st);
@@ -781,6 +854,19 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, lowered: &LoweredKernel, s
                             is_finite: true,
                             pos_lb: None,
                             non_zero_finite: false,
+                            is_neg_sentinel: false,
+                            loaded_dtype: None,
+                        }
+                    } else if dst_ty == "ue8m0x2" && satfinite {
+                        // Every `.satfinite` non-NaN `ue8m0` code represents `2^(e - 127)` for `e in 0..=254`,
+                        // which is strictly positive and finite (`>= 2^-127 > 0`).
+                        let nn = ba.not_nan && bb.not_nan;
+                        FloatBound {
+                            non_neg: nn,
+                            not_nan: nn,
+                            is_finite: nn,
+                            pos_lb: None,
+                            non_zero_finite: nn,
                             is_neg_sentinel: false,
                             loaded_dtype: None,
                         }
@@ -836,7 +922,8 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, lowered: &LoweredKernel, s
                     } else {
                         let widens = (dst_ty == "f64"
                             && matches!(src_ty, "f16" | "bf16" | "f32" | "f64"))
-                            || (dst_ty == "f32" && matches!(src_ty, "f16" | "bf16" | "f32"));
+                            || (dst_ty == "f32" && matches!(src_ty, "f16" | "bf16" | "f32"))
+                            || (dst_ty == "bf16x2" && src_ty == "ue8m0x2");
                         FloatBound {
                             non_neg: b.non_neg,
                             not_nan: b.not_nan,
@@ -898,10 +985,59 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, lowered: &LoweredKernel, s
                 if (!nan_prop || (ba.not_nan && bb.not_nan))
                     && let (Operand::Reg(ra), Operand::Reg(rb)) = (a, b)
                 {
-                    new_tag = Some(SoftmaxTag::MaxOf {
-                        m_old: ra.clone(),
-                        score: rb.clone(),
-                    });
+                    if let Some(SoftmaxTag::ShflBfly { src_reg, xor_mask }) = st.tags.get(rb)
+                        && src_reg == ra
+                    {
+                        let (leaf_scores, mut shfl_masks) = score_leaves_and_masks(ra, &st.tags);
+                        shfl_masks.insert(*xor_mask);
+                        new_tag = Some(SoftmaxTag::TileMax {
+                            leaf_scores,
+                            shfl_masks,
+                        });
+                    } else if let Some(SoftmaxTag::ShflBfly { src_reg, xor_mask }) = st.tags.get(ra)
+                        && src_reg == rb
+                    {
+                        let (leaf_scores, mut shfl_masks) = score_leaves_and_masks(rb, &st.tags);
+                        shfl_masks.insert(*xor_mask);
+                        new_tag = Some(SoftmaxTag::TileMax {
+                            leaf_scores,
+                            shfl_masks,
+                        });
+                    } else if ba.is_neg_sentinel && !bb.is_neg_sentinel {
+                        let (req_scores, req_masks) = score_leaves_and_masks(rb, &st.tags);
+                        new_tag = Some(SoftmaxTag::MaxOf {
+                            m_old: Some(ra.clone()),
+                            live_scores: req_scores.clone(),
+                            required_scores: req_scores,
+                            required_shfl_masks: req_masks,
+                        });
+                    } else if bb.is_neg_sentinel && !ba.is_neg_sentinel {
+                        let (req_scores, req_masks) = score_leaves_and_masks(ra, &st.tags);
+                        new_tag = Some(SoftmaxTag::MaxOf {
+                            m_old: Some(rb.clone()),
+                            live_scores: req_scores.clone(),
+                            required_scores: req_scores,
+                            required_shfl_masks: req_masks,
+                        });
+                    } else if !ba.is_neg_sentinel && !bb.is_neg_sentinel {
+                        let (mut leaf_scores, mut shfl_masks) =
+                            score_leaves_and_masks(ra, &st.tags);
+                        let (lb_scores, lb_masks) = score_leaves_and_masks(rb, &st.tags);
+                        leaf_scores.extend(lb_scores);
+                        shfl_masks.extend(lb_masks);
+                        new_tag = Some(SoftmaxTag::TileMax {
+                            leaf_scores,
+                            shfl_masks,
+                        });
+                    } else {
+                        let (req_scores, req_masks) = score_leaves_and_masks(rb, &st.tags);
+                        new_tag = Some(SoftmaxTag::MaxOf {
+                            m_old: Some(ra.clone()),
+                            live_scores: req_scores.clone(),
+                            required_scores: req_scores,
+                            required_shfl_masks: req_masks,
+                        });
+                    }
                 }
                 let not_nan = if nan_prop {
                     ba.not_nan && bb.not_nan
@@ -942,12 +1078,17 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, lowered: &LoweredKernel, s
         "sub" if is_float_inst(inst) => {
             if let (Some(Operand::Reg(a)), Some(Operand::Reg(b))) =
                 (inst.operands.get(1), inst.operands.get(2))
-                && let Some(SoftmaxTag::MaxOf { m_old, score }) = st.tags.get(b)
+                && let Some(SoftmaxTag::MaxOf {
+                    m_old, live_scores, ..
+                }) = st.tags.get(b)
             {
-                if a == m_old {
+                if m_old.as_deref() == Some(a.as_str()) {
                     new_tag = Some(SoftmaxTag::AlphaDiff { m_new: b.clone() });
-                } else if a == score {
-                    new_tag = Some(SoftmaxTag::ProbDiff { m_new: b.clone() });
+                } else if live_scores.contains(a) {
+                    new_tag = Some(SoftmaxTag::ProbDiff {
+                        m_new: b.clone(),
+                        score: a.clone(),
+                    });
                 }
             }
             if let (Some(a), Some(b)) = (inst.operands.get(1), inst.operands.get(2)) {
@@ -980,9 +1121,13 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, lowered: &LoweredKernel, s
                             m_new: m_new.clone(),
                         });
                     }
-                    Some(SoftmaxTag::ProbDiff { m_new }) => {
+                    Some(SoftmaxTag::ProbDiff { m_new, score }) => {
+                        let mut covered_scores = BTreeSet::new();
+                        covered_scores.insert(score.clone());
                         new_tag = Some(SoftmaxTag::Prob {
                             m_new: m_new.clone(),
+                            covered_scores,
+                            covered_shfl_masks: BTreeSet::new(),
                         });
                     }
                     _ => {}
@@ -1056,6 +1201,28 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, lowered: &LoweredKernel, s
                 loaded_dtype: None,
             }
         }
+        "div" if is_float_inst(inst) => match (inst.operands.get(1), inst.operands.get(2)) {
+            (Some(a), Some(b)) => {
+                let ba = eval_operand_bound(a, st);
+                let bb = eval_operand_bound(b, st);
+                let denom_nonzero_finite =
+                    bb.is_finite && (bb.pos_lb.is_some() || bb.non_zero_finite);
+                if ba.not_nan && denom_nonzero_finite {
+                    FloatBound {
+                        non_neg: ba.non_neg && bb.non_neg,
+                        not_nan: true,
+                        is_finite: ba.is_finite && bb.pos_lb.is_some_and(|lb| lb >= 1.0),
+                        pos_lb: None,
+                        non_zero_finite: false,
+                        is_neg_sentinel: false,
+                        loaded_dtype: None,
+                    }
+                } else {
+                    FloatBound::unknown()
+                }
+            }
+            _ => FloatBound::unknown(),
+        },
         "mul" if is_float_inst(inst) => {
             match (inst.operands.get(1), inst.operands.get(2)) {
                 (Some(a), Some(b)) => {
@@ -1103,6 +1270,65 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, lowered: &LoweredKernel, s
                 if let Some(sb) = try_online_softmax_denom_add(a, b, st) {
                     sb
                 } else {
+                    if let (Operand::Reg(ra), Operand::Reg(rb)) = (a, b) {
+                        if let (
+                            Some(SoftmaxTag::Prob {
+                                m_new,
+                                covered_scores,
+                                covered_shfl_masks,
+                            }),
+                            Some(SoftmaxTag::ShflBfly { src_reg, xor_mask }),
+                        ) = (st.tags.get(ra), st.tags.get(rb))
+                            && src_reg == ra
+                        {
+                            let mut masks = covered_shfl_masks.clone();
+                            masks.insert(*xor_mask);
+                            new_tag = Some(SoftmaxTag::Prob {
+                                m_new: m_new.clone(),
+                                covered_scores: covered_scores.clone(),
+                                covered_shfl_masks: masks,
+                            });
+                        } else if let (
+                            Some(SoftmaxTag::ShflBfly { src_reg, xor_mask }),
+                            Some(SoftmaxTag::Prob {
+                                m_new,
+                                covered_scores,
+                                covered_shfl_masks,
+                            }),
+                        ) = (st.tags.get(ra), st.tags.get(rb))
+                            && src_reg == rb
+                        {
+                            let mut masks = covered_shfl_masks.clone();
+                            masks.insert(*xor_mask);
+                            new_tag = Some(SoftmaxTag::Prob {
+                                m_new: m_new.clone(),
+                                covered_scores: covered_scores.clone(),
+                                covered_shfl_masks: masks,
+                            });
+                        } else if let (
+                            Some(SoftmaxTag::Prob {
+                                m_new: ma,
+                                covered_scores: sa,
+                                covered_shfl_masks: msk_a,
+                            }),
+                            Some(SoftmaxTag::Prob {
+                                m_new: mb,
+                                covered_scores: sb,
+                                covered_shfl_masks: msk_b,
+                            }),
+                        ) = (st.tags.get(ra), st.tags.get(rb))
+                            && ma == mb
+                        {
+                            let mut scores = sa.clone();
+                            scores.extend(sb.iter().cloned());
+                            let masks: BTreeSet<u32> = msk_a.intersection(msk_b).copied().collect();
+                            new_tag = Some(SoftmaxTag::Prob {
+                                m_new: ma.clone(),
+                                covered_scores: scores,
+                                covered_shfl_masks: masks,
+                            });
+                        }
+                    }
                     eval_add_bound(
                         eval_operand_bound(a, st),
                         eval_operand_bound(b, st),
@@ -1130,6 +1356,28 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, lowered: &LoweredKernel, s
             }
         }
         "shfl" => {
+            if inst.has_modifier("bfly")
+                && let (
+                    Some(Operand::Reg(sr)),
+                    Some(Operand::ImmInt(bval)),
+                    Some(Operand::ImmInt(cval)),
+                    Some(Operand::ImmInt(mask)),
+                ) = (
+                    inst.operands.get(1),
+                    inst.operands.get(2),
+                    inst.operands.get(3),
+                    inst.operands.get(4),
+                )
+                && matches!(*bval, 1 | 2 | 4 | 8 | 16)
+                && (*cval & 0x1f) == 31
+                && ((*cval >> 8) & 0x1f) == 0
+                && (*mask as u32) == 0xffff_ffff
+            {
+                new_tag = Some(SoftmaxTag::ShflBfly {
+                    src_reg: sr.clone(),
+                    xor_mask: *bval as u32,
+                });
+            }
             // `shfl.sync` preserves finite/non_neg/pos_lb ONLY when source holds across lanes.
             inst.operands
                 .get(1)
@@ -1145,6 +1393,7 @@ fn transfer_inst(inst: &PtxInst, st: &mut BlockState, lowered: &LoweredKernel, s
     };
 
     for &r in &dst_regs {
+        invalidate_stale_softmax_tags(&mut st.tags, r);
         if inst.guard.is_some() {
             // Predicated write `@%p dst = ...` MUST join with previous register value!
             let prev = st
@@ -1206,6 +1455,17 @@ fn eval_mul_bound(a: &Operand, b: &Operand, st: &BlockState, min_norm: f64) -> F
             is_neg_sentinel: false,
             loaded_dtype: None,
         }
+    } else if ba.is_finite && bb.is_finite {
+        // `finite * finite` can overflow to `+/-Inf` or underflow to `+/-0.0` but NEVER yields `NaN`.
+        FloatBound {
+            non_neg: false,
+            not_nan: true,
+            is_finite: false,
+            pos_lb: None,
+            non_zero_finite: false,
+            is_neg_sentinel: false,
+            loaded_dtype: None,
+        }
     } else {
         FloatBound::unknown()
     }
@@ -1225,8 +1485,8 @@ fn eval_add_bound(a: FloatBound, b: FloatBound, min_norm: f64) -> FloatBound {
             is_neg_sentinel: false,
             loaded_dtype: None,
         }
-    } else if a.is_finite && b.is_finite {
-        // `finite + finite` can overflow to `+/-Inf` but NEVER produces `NaN`!
+    } else if (a.not_nan && b.is_finite) || (a.is_finite && b.not_nan) {
+        // `non-NaN + finite` (`+/-Inf + finite = +/-Inf`, `finite + finite`) NEVER yields `NaN`.
         FloatBound {
             non_neg: false,
             not_nan: true,
@@ -1241,8 +1501,25 @@ fn eval_add_bound(a: FloatBound, b: FloatBound, min_norm: f64) -> FloatBound {
     }
 }
 
+fn prob_covers_max_of(
+    m_new: &str,
+    covered_scores: &BTreeSet<String>,
+    covered_shfl_masks: &BTreeSet<u32>,
+    st: &BlockState,
+) -> bool {
+    let Some(SoftmaxTag::MaxOf {
+        required_scores,
+        required_shfl_masks,
+        ..
+    }) = st.tags.get(m_new)
+    else {
+        return false;
+    };
+    covered_scores == required_scores && required_shfl_masks.is_subset(covered_shfl_masks)
+}
+
 /// Proves `l_new = l_old * alpha + p >= 1.0` when `alpha = ex2((m_old - m_new) * k)` and
-/// `p = ex2((s - m_new) * k)` originate from the exact same `m_new = max(m_old, s)`.
+/// `p` covers every leaf score and butterfly warp-reduction mask of `m_new = max(m_old, tile_max)`.
 fn try_online_softmax_denom_fma(
     a: &Operand,
     b: &Operand,
@@ -1252,9 +1529,17 @@ fn try_online_softmax_denom_fma(
     let Operand::Reg(rc) = c else {
         return None;
     };
-    let SoftmaxTag::Prob { m_new: m_p } = st.tags.get(rc)? else {
+    let SoftmaxTag::Prob {
+        m_new: m_p,
+        covered_scores,
+        covered_shfl_masks,
+    } = st.tags.get(rc)?
+    else {
         return None;
     };
+    if !prob_covers_max_of(m_p, covered_scores, covered_shfl_masks, st) {
+        return None;
+    }
     let (Operand::Reg(ra), Operand::Reg(rb)) = (a, b) else {
         return None;
     };
@@ -1295,9 +1580,14 @@ fn try_online_softmax_denom_add(a: &Operand, b: &Operand, st: &BlockState) -> Op
                 m_new: m_a,
                 l_was_valid: true,
             }),
-            Some(SoftmaxTag::Prob { m_new: m_p }),
+            Some(SoftmaxTag::Prob {
+                m_new: m_p,
+                covered_scores,
+                covered_shfl_masks,
+            }),
         ) = (st.tags.get(scaled_reg), st.tags.get(p_reg))
             && m_a == m_p
+            && prob_covers_max_of(m_p, covered_scores, covered_shfl_masks, st)
         {
             return Some(FloatBound {
                 non_neg: true,

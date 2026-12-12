@@ -398,6 +398,39 @@ impl LinearExpr {
         }
         Some(LinearExpr { terms: out, constant: c })
     }
+
+    /// Simultaneously renames variables according to `(from_id, to_id)` pairs in `map`
+    /// (preserving closed `N`-stage ring permutations without sequential clobbering).
+    pub fn rename_vars(&self, map: &Vec<(u32, u32)>) -> (res: LinearExpr) {
+        if map.is_empty() {
+            return self.duplicate();
+        }
+        let mut out: Vec<LinearTerm> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.terms.len()
+            invariant
+                0 <= i <= self.terms@.len(),
+            decreases self.terms@.len() - i,
+        {
+            let t = self.terms[i];
+            let mut mapped_id = t.var_id;
+            let mut j: usize = 0;
+            while j < map.len()
+                invariant
+                    0 <= j <= map@.len(),
+                decreases map@.len() - j,
+            {
+                if map[j].0 == t.var_id {
+                    mapped_id = map[j].1;
+                    break;
+                }
+                j = j + 1;
+            }
+            out.push(LinearTerm { coeff: t.coeff, var_id: mapped_id, scope: t.scope });
+            i = i + 1;
+        }
+        LinearExpr { terms: out, constant: self.constant }
+    }
 }
 
 pub fn dup_opt_linear_expr(e: &Option<LinearExpr>) -> (res: Option<LinearExpr>)
@@ -531,6 +564,29 @@ impl LinearCmp {
         };
         Some(LinearCmp { lhs, op: self.op, rhs })
     }
+
+    pub fn rename_vars(&self, map: &Vec<(u32, u32)>) -> (res: LinearCmp) {
+        LinearCmp { lhs: self.lhs.rename_vars(map), op: self.op, rhs: self.rhs.rename_vars(map) }
+    }
+}
+
+pub fn dup_u32_pairs(v: &Vec<(u32, u32)>) -> (res: Vec<(u32, u32)>)
+    ensures
+        res@ =~= v@,
+{
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    let mut i: usize = 0;
+    while i < v.len()
+        invariant
+            0 <= i <= v@.len(),
+            out@.len() == i,
+            forall|j: int| 0 <= j < i ==> #[trigger] out@[j] == v@[j],
+        decreases v@.len() - i,
+    {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    out
 }
 
 pub fn dup_opt_linear_cmp(c: &Option<LinearCmp>) -> (res: Option<LinearCmp>)
@@ -776,6 +832,25 @@ pub enum CoreInst {
         addr_width: AddrWidth,
         slot_expr: Option<LinearExpr>,
     },
+    /// N-D global load (innermost axis `0` first) checked via `GlobalBoxInBounds` and `GlobalBoxDisjoint`.
+    GlobalLoadNd {
+        buf_id: u32,
+        dims: Vec<LinearExpr>,
+        coords: Vec<LinearExpr>,
+        width_elems: u32,
+        addr_width: AddrWidth,
+        cache_hint: CacheHint,
+    },
+    /// N-D global store or commutative atomic (innermost axis `0` first).
+    GlobalStoreNd {
+        buf_id: u32,
+        dims: Vec<LinearExpr>,
+        coords: Vec<LinearExpr>,
+        width_elems: u32,
+        addr_width: AddrWidth,
+        nd_atomic: Option<(AtomicOp, AtomicScope)>,
+        slot_expr: Option<LinearExpr>,
+    },
     SharedLoad {
         region_id: u32,
         byte_offset: LinearExpr,
@@ -806,6 +881,8 @@ pub enum CoreInst {
         src_col: LinearExpr,
         width_elems: u32,
         addr_width: AddrWidth,
+        /// Optional valid-source predicate from 4-operand `cp.async ..., src_size` zero-fill.
+        src_guard: Option<LinearCmp>,
         dst_region_id: u32,
         dst_byte_offset: LinearExpr,
         dst_width_bytes: u32,
@@ -857,6 +934,8 @@ pub enum CoreInst {
     },
     GridDepWait,
     ClusterRankCheck { target_rank: LinearExpr },
+    /// 1D 32-bit coordinate non-overflow check emitted when widening a 32-bit coordinate into 64-bit pointer arithmetic.
+    Int32Check { check_expr: LinearExpr, signed: bool },
     /// Fail-closed markers lowered from disallowed PTX instructions.
     ForbiddenTcgen05,
     ForbiddenSm100aTma,
@@ -887,6 +966,8 @@ pub struct LoopBound {
     pub body_guard: Option<LinearCmp>,
     /// Optional 2-stage `0/1` toggle variable flipped once per iteration for back-edge async shifts.
     pub toggle_var_id: Option<u32>,
+    /// Optional N-stage (`N in 2..=4`) ring-buffer stage variable back-edge renames `(cur_var_id, prev_var_id)`.
+    pub stage_var_shifts: Vec<(u32, u32)>,
 }
 
 pub open spec fn loop_bound_eq(a: LoopBound, b: LoopBound) -> bool {
@@ -895,7 +976,7 @@ pub open spec fn loop_bound_eq(a: LoopBound, b: LoopBound) -> bool {
         == b.step && a.min_repr == b.min_repr && a.max_repr == b.max_repr && opt_linear_cmp_eq(
         a.body_guard,
         b.body_guard,
-    ) && a.toggle_var_id == b.toggle_var_id
+    ) && a.toggle_var_id == b.toggle_var_id && a.stage_var_shifts@ =~= b.stage_var_shifts@
 }
 
 pub open spec fn loop_bound_valid(b: &LoopBound) -> bool {
@@ -923,6 +1004,7 @@ impl LoopBound {
             max_repr: self.max_repr,
             body_guard: dup_opt_linear_cmp(&self.body_guard),
             toggle_var_id: self.toggle_var_id,
+            stage_var_shifts: dup_u32_pairs(&self.stage_var_shifts),
         }
     }
 }
@@ -1132,6 +1214,7 @@ pub enum ArithObligation {
         other_guards: Vec<LinearCmp>,
         is_waw: bool,
         require_distinct_threads: bool,
+        atomic_same_addr_scope: Option<AtomicScope>,
     },
     GlobalBoxInBounds {
         site_id: u32,
@@ -1148,6 +1231,7 @@ pub enum ArithObligation {
         cluster_ctas: u32,
         guards: Vec<LinearCmp>,
     },
+    Int32NoOverflow { site_id: u32, expr: LinearExpr, signed: bool, guards: Vec<LinearCmp> },
     TmaAligned { site_id: u32, expr: LinearExpr, align_bytes: u32, guards: Vec<LinearCmp> },
     LoopTerminates { site_id: u32, loop_kind: LoopKind, bound: LoopBound, guards: Vec<LinearCmp> },
     ElectOneUnique { site_id: u32, guard: LinearCmp, guards: Vec<LinearCmp> },

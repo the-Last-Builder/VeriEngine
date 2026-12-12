@@ -12,15 +12,15 @@ pub use abi::{ResolvedEntryParam, ResolvedParamTarget, resolve_entry_params};
 use super::ast::{PtxDataDecl, PtxEntry, PtxModule, PtxTarget, ptx_type_bytes};
 use super::cfg::{Cfg, build_and_validate_cfg};
 use super::normalize::{SiteOriginTable, normalize_entry};
-use super::sym::{SymEnv, VarTable, VarUniformity, expr_as_const, expr_const, expr_var};
+use super::sym::{NdStride, SymEnv, VarTable, VarUniformity, expr_as_const, expr_const, expr_var};
 use crate::spec::{BufferAccess, LaunchBinding, OpSpec, ParamSpec, SpecDType, TensorMapOobFill};
-use abi::{parse_grid_upper, resolve_buffer_2d_shape, resolve_dim_token};
+use abi::{parse_grid_dim_expr, resolve_buffer_shape, resolve_dim_token};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use verikernel_core::ir::{
-    AtomicOp, AtomicScope, BufferContract, CheckDomain, CoreProgram, LaunchContract, LinearCmp,
-    LinearExpr, LinearTerm, SharedRegionContract, SwizzleKind, TargetArch, TensorMapContract,
-    VarScope,
+    AtomicOp, AtomicScope, BufferContract, CheckDomain, CmpOp, CoreProgram, LaunchContract,
+    LinearCmp, LinearExpr, LinearTerm, SharedRegionContract, SwizzleKind, TargetArch,
+    TensorMapContract, VarScope,
 };
 
 /// Recorded global memory access metadata emitted once by `ptx::lower`.
@@ -30,6 +30,9 @@ pub struct GlobalSiteMeta {
     pub buf_name: String,
     pub row: LinearExpr,
     pub col: LinearExpr,
+    /// Outermost-to-innermost N-D element coordinates (`[col]` for 1D, `[row, col]` for 2D,
+    /// `[c0, c1, ...]` for rank >= 3).
+    pub coords: Vec<LinearExpr>,
     pub width_elems: u32,
     pub width_bytes: u32,
     pub guards: Vec<LinearCmp>,
@@ -61,6 +64,8 @@ pub struct CpAsyncSiteMeta {
     pub dst_byte_offset: LinearExpr,
     pub dst_width_bytes: u32,
     pub dst_swizzle: Option<(SwizzleKind, u32)>,
+    /// Optional 4-operand `cp.async` zero-fill source predicate (`src_size > 0`).
+    pub src_guard: Option<LinearCmp>,
     pub guards: Vec<LinearCmp>,
 }
 
@@ -115,6 +120,9 @@ pub struct LoopHeaderMeta {
     pub cond: Option<LinearCmp>,
     /// Primary integer loop induction variables (`reg -> (init_expr, step, var_id)`).
     pub induction_vars: BTreeMap<String, (LinearExpr, i64, u32)>,
+    /// Ring-stage / toggle cycles `(cycle_vars, modulus, init_0)` where at iteration `t`,
+    /// `cycle_vars[k] == (init_0 - k + t) mod modulus`.
+    pub ring_cycles: Vec<(Vec<u32>, i64, i64)>,
 }
 
 /// Single-source lowering side-table populated once during `lower_entry_to_core` and consumed
@@ -202,7 +210,6 @@ impl fmt::Display for LowerError {
     }
 }
 
-#[derive(Clone, Debug)]
 pub(super) struct BufferMeta {
     pub(super) buf_id: u32,
     pub(super) name: String,
@@ -210,10 +217,32 @@ pub(super) struct BufferMeta {
     pub(super) elem_bytes: u32,
     pub(super) dim_cols_const: Option<i64>,
     pub(super) dim_cols_var: Option<u32>,
+    /// Outermost-to-innermost N-D symbolic buffer dimensions.
+    pub(super) nd_dims: Vec<LinearExpr>,
+    /// Outermost-to-innermost stride atoms matching `nd_dims` (`Const` or `Var`).
+    pub(super) nd_strides: Vec<Option<NdStride>>,
     /// Product of inner dimensions `shape[1..]` for `shape.len() >= 3` (separates true outermost `slot`).
     pub(super) outer_stride_elems: Option<i64>,
     pub(super) is_nd_gt2: bool,
     pub(super) null_slot_protected: bool,
+}
+
+impl Clone for BufferMeta {
+    fn clone(&self) -> Self {
+        Self {
+            buf_id: self.buf_id,
+            name: self.name.clone(),
+            access: self.access,
+            elem_bytes: self.elem_bytes,
+            dim_cols_const: self.dim_cols_const,
+            dim_cols_var: self.dim_cols_var,
+            nd_dims: self.nd_dims.iter().map(LinearExpr::duplicate).collect(),
+            nd_strides: self.nd_strides.clone(),
+            outer_stride_elems: self.outer_stride_elems,
+            is_nd_gt2: self.is_nd_gt2,
+            null_slot_protected: self.null_slot_protected,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -264,6 +293,7 @@ pub(super) struct LowerCtx<'a> {
     pub(super) lane_bit1_var: u32,
     pub(super) lane_bit0_var: u32,
     pub(super) ctaid_vars: [u32; 3],
+    pub(super) nctaid_vars: [u32; 3],
     pub(super) cluster_rank_var: u32,
     pub(super) path_guards: Vec<LinearCmp>,
     setp_cmp_reprs: Vec<(LinearCmp, Option<control::IvRepr>)>,
@@ -528,8 +558,10 @@ impl<'a> LowerCtx<'a> {
             var_table.add_equality(flat_tid, warp_lane);
         }
 
-        // Intern named dimensions from `OpSpec.dims`.
+        // Intern named dimensions from `OpSpec.dims`, intersecting any unbounded (`max: None`)
+        // dimension with the true ABI integer range of any `ParamSpec::Scalar` that binds it.
         let mut dim_exprs: BTreeMap<String, LinearExpr> = BTreeMap::new();
+        let mut dim_var_ids: BTreeMap<String, u32> = BTreeMap::new();
         for (dim_name, bound) in &spec.dims {
             if let Some(eq_v) = bound.eq {
                 dim_exprs.insert(dim_name.clone(), expr_const(eq_v as i64));
@@ -542,26 +574,104 @@ impl<'a> LowerCtx<'a> {
                     bound.multiple_of.map(|v| v as i64),
                     false,
                 );
+                dim_var_ids.insert(dim_name.clone(), id);
                 dim_exprs.insert(dim_name.clone(), expr_var(id, VarScope::CtaUniform));
             }
         }
+        for p in &spec.params {
+            if let ParamSpec::Scalar {
+                dtype,
+                binds_dim: Some(dname),
+                positive,
+                ..
+            } = p
+                && let Some(&vid) = dim_var_ids.get(dname)
+            {
+                let (abi_min, abi_max) = match dtype {
+                    SpecDType::U8 => (Some(0i64), Some(i64::from(u8::MAX))),
+                    SpecDType::U16 => (Some(0i64), Some(i64::from(u16::MAX))),
+                    SpecDType::U32 => (Some(0i64), Some(i64::from(u32::MAX))),
+                    SpecDType::I32 => (Some(i64::from(i32::MIN)), Some(i64::from(i32::MAX))),
+                    SpecDType::U64 => (Some(0i64), Some(i64::MAX)),
+                    _ => (None, None),
+                };
+                if let Some(lo) = abi_min {
+                    var_table.tighten_min(vid, lo);
+                }
+                if *positive {
+                    var_table.tighten_min(vid, 1);
+                }
+                if let Some(hi) = abi_max {
+                    var_table.tighten_max(vid, hi);
+                }
+            }
+        }
 
-        // Intern `ctaid.{x,y,z}` with upper bounds from `launch.grid`.
+        // Intern `ctaid.{x,y,z}` and `nctaid.{x,y,z}` with exact `QF_LIA` grid bounds from
+        // `launch.grid` (supporting `ShapeDimExpr` such as `"cdiv(M, 64)"` and `"2 * H"`).
         // In 1D clusters along x, `ctaid.x` and `cluster_ctarank` vary per CTA inside a cluster
         // (`VarUniformity::Cta`), while `ctaid.y`, `ctaid.z`, and `cluster_id.x` are cluster-uniform.
         let mut ctaid_vars = [0u32; 3];
+        let mut nctaid_vars = [0u32; 3];
         let mut ctaid_max = [None; 3];
         let axis_names = ["ctaid.x", "ctaid.y", "ctaid.z"];
+        let naxis_names = ["nctaid.x", "nctaid.y", "nctaid.z"];
         for axis in 0..3 {
-            let max_v = parse_grid_upper(&launch.grid[axis], &spec.dims);
+            let (grid_lin_opt, max_v) =
+                parse_grid_dim_expr(&launch.grid[axis], &dim_exprs, &mut var_table, &spec.dims);
             ctaid_max[axis] = max_v;
             let uniformity = if axis == 0 {
                 VarUniformity::Cta
             } else {
                 VarUniformity::Cluster
             };
+            let nctaid_id = match &grid_lin_opt {
+                Some(lin) => {
+                    if let Some(c) = expr_as_const(lin) {
+                        let c_pos = c.max(1);
+                        var_table.intern(
+                            naxis_names[axis],
+                            VarUniformity::Grid,
+                            Some(c_pos),
+                            Some(c_pos),
+                            None,
+                            false,
+                        )
+                    } else {
+                        let n_max = max_v.map(|m| m.saturating_add(1));
+                        let nid = var_table.intern(
+                            naxis_names[axis],
+                            VarUniformity::Grid,
+                            Some(1),
+                            n_max,
+                            None,
+                            false,
+                        );
+                        var_table.set_linear_def(nid, lin.duplicate());
+                        nid
+                    }
+                }
+                None => var_table.intern(
+                    naxis_names[axis],
+                    VarUniformity::Grid,
+                    Some(1),
+                    max_v.map(|m| m.saturating_add(1)),
+                    None,
+                    false,
+                ),
+            };
+            nctaid_vars[axis] = nctaid_id;
             ctaid_vars[axis] =
                 var_table.intern(axis_names[axis], uniformity, Some(0), max_v, None, true);
+            if let Some(lin) = grid_lin_opt
+                && expr_as_const(&lin).is_none()
+            {
+                var_table.add_cmp(LinearCmp {
+                    lhs: expr_var(ctaid_vars[axis], VarScope::CtaUniform),
+                    op: CmpOp::Lt,
+                    rhs: lin,
+                });
+            }
         }
         let cluster_rank_var = var_table.intern(
             "cluster_ctarank",
@@ -642,8 +752,8 @@ impl<'a> LowerCtx<'a> {
                     format!("expected buffer parameter at spec index {spec_idx}"),
                 ));
             };
-            let (dim_rows, dim_cols, outer_stride_elems) =
-                resolve_buffer_2d_shape(shape, &dim_exprs, var_table)?;
+            let (dim_rows, dim_cols, outer_stride_elems, nd_dims, nd_strides) =
+                resolve_buffer_shape(shape, &dim_exprs, var_table)?;
             let dim_cols_const = expr_as_const(&dim_cols);
             let dim_cols_var = if dim_cols.terms.len() == 1
                 && dim_cols.terms[0].coeff == 1
@@ -677,6 +787,8 @@ impl<'a> LowerCtx<'a> {
                 elem_bytes: dtype.elem_bytes(),
                 dim_cols_const,
                 dim_cols_var,
+                nd_dims,
+                nd_strides,
                 outer_stride_elems,
                 is_nd_gt2: shape.len() > 2,
                 null_slot_protected: *null_slot_protected,
@@ -861,6 +973,8 @@ impl<'a> LowerCtx<'a> {
                 elem_bytes: 1,
                 dim_cols_const: Some(i64::from(byte_len)),
                 dim_cols_var: None,
+                nd_dims: vec![expr_const(i64::from(byte_len))],
+                nd_strides: vec![Some(NdStride::Const(i64::from(byte_len)))],
                 outer_stride_elems: None,
                 is_nd_gt2: false,
                 null_slot_protected: false,
@@ -971,6 +1085,7 @@ impl<'a> LowerCtx<'a> {
             lane_bit1_var,
             lane_bit0_var,
             ctaid_vars,
+            nctaid_vars,
             cluster_rank_var,
             path_guards: Vec::new(),
             setp_cmp_reprs: Vec::new(),

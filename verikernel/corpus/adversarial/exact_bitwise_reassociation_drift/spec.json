@@ -1,0 +1,75 @@
+{
+  "op_name": "exact_bitwise_three_sum",
+  "dims": {
+    "n": {
+      "eq": 32
+    }
+  },
+  "params": [
+    {
+      "kind": "buffer",
+      "name": "x",
+      "dtype": "f32",
+      "shape": [
+        "n"
+      ],
+      "access": "in",
+      "null_slot_protected": false
+    },
+    {
+      "kind": "buffer",
+      "name": "y",
+      "dtype": "f32",
+      "shape": [
+        "n"
+      ],
+      "access": "in",
+      "null_slot_protected": false
+    },
+    {
+      "kind": "buffer",
+      "name": "z",
+      "dtype": "f32",
+      "shape": [
+        "n"
+      ],
+      "access": "in",
+      "null_slot_protected": false
+    },
+    {
+      "kind": "buffer",
+      "name": "out",
+      "dtype": "f32",
+      "shape": [
+        "n"
+      ],
+      "access": "out",
+      "null_slot_protected": false
+    }
+  ],
+  "numerics": {
+    "mode": "exact_bitwise",
+    "min_acc_dtype": "f32",
+    "require_finite": true
+  },
+  "math": [
+    {
+      "op": "pointwise",
+      "out": "xy",
+      "func": "add",
+      "inputs": [
+        "x",
+        "y"
+      ]
+    },
+    {
+      "op": "pointwise",
+      "out": "out",
+      "func": "add",
+      "inputs": [
+        "xy",
+        "z"
+      ]
+    }
+  ]
+}
