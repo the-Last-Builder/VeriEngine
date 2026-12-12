@@ -8,13 +8,17 @@ use crate::hw_numerics::{Dy, FloatFormat, bf16_to_f32, f16_to_f32};
 use crate::ptx::ast::{Operand, PtxDataDecl, PtxInst, ptx_load_store_bytes};
 use crate::ptx::sym::expr_as_const;
 use crate::spec::{OpSpec, ParamSpec, SpecDType, ValueRange};
+use crate::verify::functional::canon::SpecBasis;
 use crate::verify::numerics::domain::{
     BlockState, FloatInterval, RegVal, SmemSpan, SmemSummary, is_wide_unbounded_dtype,
 };
 use std::collections::BTreeMap;
 use verikernel_core::ir::LinearExpr;
 
-pub(super) fn build_const_table_summaries(decls: &[PtxDataDecl]) -> BTreeMap<String, RegVal> {
+pub(super) fn build_const_table_summaries(
+    decls: &[PtxDataDecl],
+    basis: Option<&SpecBasis>,
+) -> BTreeMap<String, RegVal> {
     let mut out = BTreeMap::new();
     for d in decls {
         let Some(bytes) = &d.init_bytes else {
@@ -25,7 +29,7 @@ pub(super) fn build_const_table_summaries(decls: &[PtxDataDecl]) -> BTreeMap<Str
                 let mut acc: Option<FloatInterval> = None;
                 for &chunk in bytes.as_chunks::<4>().0 {
                     let bits = u32::from_le_bytes(chunk);
-                    let v = FloatInterval::from_f32_bits(bits);
+                    let v = FloatInterval::from_f32_bits_with_basis(bits, basis);
                     acc = Some(match acc {
                         Some(prev) => FloatInterval::join(&prev, &v),
                         None => v,
@@ -155,7 +159,9 @@ pub(super) fn record_shared_store(
     byte_offset: &LinearExpr,
     width_bytes: u32,
     st: &mut BlockState,
+    ctx: &TransferCtx<'_>,
 ) {
+    let basis = ctx.spec_basis.as_ref();
     let span = smem_span_from_offset(byte_offset, width_bytes);
     let Some(val_op) = inst.operands.get(1) else {
         st.smem
@@ -171,6 +177,12 @@ pub(super) fn record_shared_store(
             .record_write(region_id, span, None, FloatInterval::unknown(), true);
         return;
     }
+
+    let clear_err = st.inexact_control
+        || inst
+            .guard
+            .as_ref()
+            .is_some_and(|g| st.inexact_preds.contains(&g.pred_reg));
 
     if is_float_inst(inst) {
         let dtype_fmt = if inst.has_modifier("f32") {
@@ -189,13 +201,17 @@ pub(super) fn record_shared_store(
         };
         let mut joined: Option<FloatInterval> = None;
         for op in ops {
-            let est = eval_float_operand(op, fmt, st);
+            let est = eval_float_operand(op, fmt, st, basis);
             joined = Some(match joined {
                 Some(prev) => FloatInterval::join(&prev, &est),
                 None => est,
             });
         }
-        let val = joined.unwrap_or_else(FloatInterval::unknown);
+        let mut val = joined.unwrap_or_else(FloatInterval::unknown);
+        if clear_err {
+            val.err = None;
+            val.ex2_pos_inf_min_ideal_exp = None;
+        }
         st.smem.record_write(region_id, span, Some(dt), val, false);
         return;
     }
@@ -205,7 +221,7 @@ pub(super) fn record_shared_store(
     let mut val_acc: Option<FloatInterval> = None;
     let f32_vec_bytes = 4u32.saturating_mul(ops.len() as u32);
     for op in &ops {
-        let (dt, est) = match eval_operand_reg_val(op, st) {
+        let (dt, est) = match eval_operand_reg_val(op, st, basis) {
             RegVal::Packed { dtype, est }
                 if width_bytes > 0
                     && dtype.elem_bytes() > 0
@@ -236,7 +252,11 @@ pub(super) fn record_shared_store(
             None => est,
         });
     }
-    if let (Some(dt), Some(val)) = (dtype_acc, val_acc) {
+    if let (Some(dt), Some(mut val)) = (dtype_acc, val_acc) {
+        if clear_err {
+            val.err = None;
+            val.ex2_pos_inf_min_ideal_exp = None;
+        }
         st.smem.record_write(region_id, span, Some(dt), val, false);
     } else {
         st.smem
@@ -465,6 +485,7 @@ pub(in super::super) fn extract_global_store_value(
     inst: &PtxInst,
     dst_dtype: SpecDType,
     st: &BlockState,
+    basis: Option<&SpecBasis>,
 ) -> FloatInterval {
     let Some(val_op) = inst.operands.get(1) else {
         return FloatInterval::unknown();
@@ -486,7 +507,7 @@ pub(in super::super) fn extract_global_store_value(
             return FloatInterval::unknown();
         }
         for op in &ops {
-            let elem = eval_float_operand(op, dst_fmt, st);
+            let elem = eval_float_operand(op, dst_fmt, st, basis);
             joined = Some(match joined {
                 Some(prev) => FloatInterval::join(&prev, &elem),
                 None => elem,
@@ -504,7 +525,7 @@ pub(in super::super) fn extract_global_store_value(
     }
     let f32_vec_bytes = 4u32.saturating_mul(ops.len() as u32);
     for op in &ops {
-        let elem = match eval_operand_reg_val(op, st) {
+        let elem = match eval_operand_reg_val(op, st, basis) {
             RegVal::Packed { dtype, est } if dtype == dst_dtype => est,
             RegVal::Scalar {
                 fmt: FloatFormat::F32,

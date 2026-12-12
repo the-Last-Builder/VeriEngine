@@ -6,51 +6,44 @@ use super::{
     FloatOpEnv, TransferCtx, eval_float_operand, eval_operand_reg_val, inst_round_mode,
     min_nonzero_for, min_pos_normal_for, wrap_float_reg,
 };
-use crate::hw_numerics::{Dy, FloatFormat, FloatRoundMode, MAX_MANTISSA_BITS, SfuOp, sfu_envelope};
+use crate::hw_numerics::{
+    Dy, FloatFormat, FloatRoundMode, MAX_MANTISSA_BITS, SfuOp, dy_log2_e_bounds, sfu_envelope,
+};
 use crate::ptx::ast::{Operand, PtxInst};
 use crate::spec::SpecDType;
+use crate::verify::functional::canon::SpecBasis;
 use crate::verify::numerics::domain::{
-    BlockState, FloatInterval, RegVal, SoftmaxTag, dy_ex2_down, dy_ex2_up, dy_lg2_down, dy_lg2_up,
-    dy_tanh_down, dy_tanh_up, join_finite_ranges, range_abs_max, range_abs_min,
-    score_leaves_and_masks, widen_sentinel_neg, widen_sentinel_pos,
+    BlockState, FloatInterval, RegVal, RsqrtSqBound, SqLowerBound, dy_ex2_down, dy_ex2_up,
+    dy_lg2_down, dy_lg2_up, dy_tanh_down, dy_tanh_up, join_finite_ranges, range_abs_max,
+    range_abs_min, widen_sentinel_neg, widen_sentinel_pos,
 };
-use std::collections::BTreeSet;
+use crate::verify::numerics::error::{
+    ErrorEnvelope, dy_abs_diff_up, err_abs, err_add_unrounded, err_div_unrounded,
+    err_ex2_unrounded, err_lg2_unrounded, err_minmax, err_mul_unrounded, err_neg,
+    err_rcp_unrounded, err_rsqrt_unrounded, err_sqrt_unrounded, err_tanh_unrounded,
+    err_trig_unrounded,
+};
+use crate::verify::numerics::softmax::{
+    SoftmaxDenomUpdate, SoftmaxTag, apply_coupled_softmax_quotient, merge_log2e_scale_rel,
+    online_softmax_l_init_valid, score_leaves_and_masks, try_online_softmax_denom_update,
+};
+use std::collections::{BTreeMap, BTreeSet};
 
-fn reg_float_est<'a>(st: &'a BlockState, reg: &str, fmt: FloatFormat) -> Option<&'a FloatInterval> {
-    match (fmt, st.regs.get(reg)?) {
-        (
-            FloatFormat::F32,
-            RegVal::Scalar {
-                fmt: FloatFormat::F32,
-                est,
-            },
-        ) => Some(est),
-        (
-            FloatFormat::F64,
-            RegVal::Scalar {
-                fmt: FloatFormat::F64,
-                est,
-            },
-        ) => Some(est),
-        (
-            FloatFormat::F16,
-            RegVal::Packed {
-                dtype: SpecDType::F16,
-                est,
-            },
-        ) => Some(est),
-        (
-            FloatFormat::Bf16,
-            RegVal::Packed {
-                dtype: SpecDType::Bf16,
-                est,
-            },
-        ) => Some(est),
-        _ => None,
-    }
+fn is_finite_or_exact_neg_inf(x: &FloatInterval) -> bool {
+    x.not_nan() && !x.may_pos_inf() && !x.overflow_neg_inf && x.finite_range.is_some()
 }
 
-pub(super) fn transfer_cvt(inst: &PtxInst, st: &BlockState, ctx: &TransferCtx<'_>) -> RegVal {
+fn reg_float_est(st: &BlockState, reg: &str, fmt: FloatFormat) -> Option<FloatInterval> {
+    st.regs.get(reg).and_then(|rv| rv.as_float_interval(fmt))
+}
+
+pub(super) fn transfer_cvt(
+    inst: &PtxInst,
+    st: &BlockState,
+    ctx: &TransferCtx<'_>,
+    new_tag: &mut Option<SoftmaxTag>,
+) -> RegVal {
+    let basis = ctx.spec_basis.as_ref();
     let dtypes: Vec<&str> = inst
         .modifiers
         .iter()
@@ -99,8 +92,10 @@ pub(super) fn transfer_cvt(inst: &PtxInst, st: &BlockState, ctx: &TransferCtx<'_
         if src_ty != "f32" {
             return RegVal::Unknown;
         }
-        let ba = eval_float_operand(src, FloatFormat::F32, st);
-        let bb = eval_float_operand(src2, FloatFormat::F32, st);
+        let ba = eval_float_operand(src, FloatFormat::F32, st, basis)
+            .apply_input_ftz(FloatFormat::F32, ftz);
+        let bb = eval_float_operand(src2, FloatFormat::F32, st, basis)
+            .apply_input_ftz(FloatFormat::F32, ftz);
         let (dst_fmt, dst_spec_dt) = match dst_ty {
             "bf16x2" => (FloatFormat::Bf16, SpecDType::Bf16),
             "f16x2" => (FloatFormat::F16, SpecDType::F16),
@@ -109,6 +104,21 @@ pub(super) fn transfer_cvt(inst: &PtxInst, st: &BlockState, ctx: &TransferCtx<'_
             "ue8m0x2" => (FloatFormat::Ue8m0, SpecDType::Ue8m0),
             _ => return RegVal::Unknown,
         };
+        if matches!(dst_fmt, FloatFormat::Bf16 | FloatFormat::F16)
+            && let (Operand::Reg(ra), Operand::Reg(rb)) = (src, src2)
+            && let (
+                Some(SoftmaxTag::Prob { m_new: ma, .. }),
+                Some(SoftmaxTag::Prob { m_new: mb, .. }),
+            ) = (st.tags.get(ra), st.tags.get(rb))
+            && ma == mb
+        {
+            let (u_cast, eta_cast) = dst_fmt.round_error(rmode, ftz);
+            *new_tag = Some(SoftmaxTag::PackedProb {
+                m_new: ma.clone(),
+                u_cast,
+                eta_cast,
+            });
+        }
         let ra = ba.round_to_format(dst_fmt, rmode, ftz, satfinite);
         let rb = bb.round_to_format(dst_fmt, rmode, ftz, satfinite);
         let joined = FloatInterval::join(&ra, &rb);
@@ -134,12 +144,21 @@ pub(super) fn transfer_cvt(inst: &PtxInst, st: &BlockState, ctx: &TransferCtx<'_
         if sat {
             est = apply_cvt_sat(est);
         }
-        let res = est.round_to_format(dst_fmt, rmode, ftz, satfinite);
+        let max_exact_int = 1u128 << dst_fmt.spec().sig_bits;
+        let exact_int_fit = ir.lo.unsigned_abs().max(ir.hi.unsigned_abs()) <= max_exact_int
+            && !sat
+            && !ftz
+            && !satfinite;
+        let res = if exact_int_fit {
+            est.clamp_to_format_overflow(dst_fmt, rmode, false)
+        } else {
+            est.round_to_format(dst_fmt, rmode, ftz, satfinite)
+        };
         return wrap_cvt_dst(dst_ty, dst_fmt, res);
     }
 
     // Float-to-float or quantized-to-float conversion: require an exact source `RegVal` match.
-    let src_est = match (src_ty, eval_operand_reg_val(src, st)) {
+    let src_est = match (src_ty, eval_operand_reg_val(src, st, basis)) {
         (
             "f32",
             RegVal::Scalar {
@@ -199,6 +218,12 @@ pub(super) fn transfer_cvt(inst: &PtxInst, st: &BlockState, ctx: &TransferCtx<'_
         _ => return RegVal::Unknown,
     };
 
+    let src_est = if ftz && src_ty == "f32" {
+        src_est.apply_input_ftz(FloatFormat::F32, true)
+    } else {
+        src_est
+    };
+
     let rounds_to_int = inst
         .modifiers
         .iter()
@@ -215,17 +240,20 @@ pub(super) fn transfer_cvt(inst: &PtxInst, st: &BlockState, ctx: &TransferCtx<'_
     let Some(dst_fmt) = ptx_ty_to_float_format(dst_ty) else {
         return RegVal::Unknown;
     };
-    // Every finite `ue8m0` power of two (`2^-127..=2^127`) is represented exactly in `bf16`.
+    // Exact subset-to-superset float widening preserves every representable value bit-for-bit.
     let exact_ue8m0_to_bf16 =
         matches!(src_ty, "ue8m0" | "ue8m0x2") && matches!(dst_ty, "bf16" | "bf16x2");
+    let exact_quant_to_f16 = matches!(src_ty, "e4m3" | "e4m3x2" | "ue4m3" | "e2m1" | "e2m1x2")
+        && matches!(dst_ty, "f16" | "f16x2" | "f32" | "f64");
     let widens = exact_ue8m0_to_bf16
-        || (dst_ty == "f64" && matches!(src_ty, "f16" | "bf16" | "f32" | "f64"))
-        || (dst_ty == "f32" && matches!(src_ty, "f16" | "bf16" | "f32"));
+        || exact_quant_to_f16
+        || (dst_ty == "f64" && matches!(src_ty, "f16" | "bf16" | "f32" | "f64" | "ue8m0"))
+        || (dst_ty == "f32" && matches!(src_ty, "f16" | "bf16" | "f32" | "ue8m0"));
     let res = if widens && !sat && !ftz && !rounds_to_int {
         src_est
     } else {
         let mut v = if rounds_to_int {
-            widen_float_round_to_int(src_est)
+            widen_float_round_to_int(src_est, rmode)
         } else {
             src_est
         };
@@ -238,8 +266,13 @@ pub(super) fn transfer_cvt(inst: &PtxInst, st: &BlockState, ctx: &TransferCtx<'_
 }
 
 /// Outwardly widens a floating-point interval across integer rounding (`rni`/`rmi`/`rpi`/`rzi`)
-/// while preserving the sign boundary at `0.0`.
-fn widen_float_round_to_int(mut b: FloatInterval) -> FloatInterval {
+/// while preserving the sign boundary at `0.0` and accounting for the rounding discrepancy.
+fn widen_float_round_to_int(mut b: FloatInterval, rmode: FloatRoundMode) -> FloatInterval {
+    let delta = if rmode == FloatRoundMode::Rn {
+        Dy::pow2(-1)
+    } else {
+        Dy::ONE
+    };
     if let Some((lo, hi)) = b.finite_range {
         let lo_out = if lo >= Dy::ZERO {
             lo.sub_down(Dy::ONE).max(Dy::ZERO)
@@ -253,6 +286,24 @@ fn widen_float_round_to_int(mut b: FloatInterval) -> FloatInterval {
         };
         b.finite_range = Some((lo_out, hi_out));
     }
+    b.err = b.err.map(|e| {
+        let ilo = if e.ideal_lo >= Dy::ZERO {
+            e.ideal_lo.sub_down(delta).max(Dy::ZERO)
+        } else {
+            e.ideal_lo.sub_down(delta)
+        };
+        let ihi = if e.ideal_hi <= Dy::ZERO {
+            e.ideal_hi.add_up(delta).min(Dy::ZERO)
+        } else {
+            e.ideal_hi.add_up(delta)
+        };
+        ErrorEnvelope {
+            ideal_lo: ilo,
+            ideal_hi: ihi,
+            ..e
+        }
+        .add_abs_perturbation(delta)
+    });
     b
 }
 
@@ -287,7 +338,23 @@ fn apply_cvt_sat(b: FloatInterval) -> FloatInterval {
         lo = raw_lo;
         hi = raw_hi.max(raw_lo);
     }
-    FloatInterval::finite_interval(lo, hi)
+    let mut out = FloatInterval::finite_interval(lo, hi);
+    out.err = if b.is_strictly_finite() {
+        b.err.map(|e| {
+            let excess = Dy::ZERO
+                .max(e.ideal_lo.neg())
+                .max(e.ideal_hi.sub_up(Dy::ONE));
+            ErrorEnvelope {
+                ideal_lo: e.ideal_lo.clamp(Dy::ZERO, Dy::ONE),
+                ideal_hi: e.ideal_hi.clamp(Dy::ZERO, Dy::ONE),
+                ..e
+            }
+            .add_abs_perturbation(excess)
+        })
+    } else {
+        None
+    };
+    out
 }
 
 fn ptx_ty_to_float_format(ty: &str) -> Option<FloatFormat> {
@@ -317,6 +384,7 @@ fn ptx_narrow_packed_dtype(ty: &str) -> Option<SpecDType> {
 }
 
 fn abs_interval(b: FloatInterval) -> FloatInterval {
+    let b_finite = b.is_strictly_finite();
     let finite_range = b
         .finite_range
         .map(|(lo, hi)| (range_abs_min(lo, hi), range_abs_max(lo, hi)));
@@ -330,12 +398,15 @@ fn abs_interval(b: FloatInterval) -> FloatInterval {
         overflow_nan: b.overflow_nan,
         unbounded_params: b.unbounded_params,
         is_neg_sentinel: false,
+        ex2_pos_inf_min_ideal_exp: None,
+        err: if b_finite { b.err.map(err_abs) } else { None },
     };
     out.enforce_invariants();
     out
 }
 
 fn neg_interval(b: FloatInterval) -> FloatInterval {
+    let b_finite = b.is_strictly_finite();
     let finite_range = b.finite_range.map(|(lo, hi)| (hi.neg(), lo.neg()));
     let mut out = FloatInterval {
         finite_range,
@@ -347,6 +418,8 @@ fn neg_interval(b: FloatInterval) -> FloatInterval {
         overflow_nan: b.overflow_nan,
         unbounded_params: b.unbounded_params,
         is_neg_sentinel: false,
+        ex2_pos_inf_min_ideal_exp: None,
+        err: if b_finite { b.err.map(err_neg) } else { None },
     };
     out.enforce_invariants();
     out
@@ -356,35 +429,54 @@ pub(super) fn transfer_copysign(
     inst: &PtxInst,
     st: &BlockState,
     fmt: FloatFormat,
+    basis: Option<&SpecBasis>,
 ) -> FloatInterval {
     let (Some(a), Some(b)) = (inst.operands.get(1), inst.operands.get(2)) else {
         return FloatInterval::unknown();
     };
-    let ba = eval_float_operand(a, fmt, st);
-    let bb = eval_float_operand(b, fmt, st);
+    let ba = eval_float_operand(a, fmt, st, basis);
+    let bb = eval_float_operand(b, fmt, st, basis);
     let sign_pos = ba.pos_lb(min_pos_normal_for(inst)).is_some();
     let sign_neg =
         ba.not_nan() && !ba.may_pos_inf() && ba.finite_range.is_none_or(|(_, hi)| hi < Dy::ZERO);
+    let ideal_pos = ba.err.is_some_and(|e| e.ideal_lo > Dy::ZERO);
+    let ideal_neg = ba.err.is_some_and(|e| e.ideal_hi < Dy::ZERO);
     let b_int_inf = bb.intrinsic_pos_inf || bb.intrinsic_neg_inf;
     let b_ov_inf = bb.overflow_pos_inf || bb.overflow_neg_inf;
-    let (finite_range, intrinsic_pos_inf, intrinsic_neg_inf, overflow_pos_inf, overflow_neg_inf) =
-        if sign_pos {
-            let r = bb
-                .finite_range
-                .map(|(lo, hi)| (range_abs_min(lo, hi), range_abs_max(lo, hi)));
-            (r, b_int_inf, false, b_ov_inf, false)
-        } else if sign_neg {
-            let r = bb
-                .finite_range
-                .map(|(lo, hi)| (range_abs_max(lo, hi).neg(), range_abs_min(lo, hi).neg()));
-            (r, false, b_int_inf, false, b_ov_inf)
+    let (
+        finite_range,
+        intrinsic_pos_inf,
+        intrinsic_neg_inf,
+        overflow_pos_inf,
+        overflow_neg_inf,
+        err,
+    ) = if sign_pos {
+        let r = bb
+            .finite_range
+            .map(|(lo, hi)| (range_abs_min(lo, hi), range_abs_max(lo, hi)));
+        let e = if ideal_pos && bb.is_strictly_finite() {
+            bb.err.map(err_abs)
         } else {
-            let r = bb.finite_range.map(|(lo, hi)| {
-                let m = range_abs_max(lo, hi);
-                (m.neg(), m)
-            });
-            (r, b_int_inf, b_int_inf, b_ov_inf, b_ov_inf)
+            None
         };
+        (r, b_int_inf, false, b_ov_inf, false, e)
+    } else if sign_neg {
+        let r = bb
+            .finite_range
+            .map(|(lo, hi)| (range_abs_max(lo, hi).neg(), range_abs_min(lo, hi).neg()));
+        let e = if ideal_neg && bb.is_strictly_finite() {
+            bb.err.map(|be| err_neg(err_abs(be)))
+        } else {
+            None
+        };
+        (r, false, b_int_inf, false, b_ov_inf, e)
+    } else {
+        let r = bb.finite_range.map(|(lo, hi)| {
+            let m = range_abs_max(lo, hi);
+            (m.neg(), m)
+        });
+        (r, b_int_inf, b_int_inf, b_ov_inf, b_ov_inf, None)
+    };
     let mut out = FloatInterval {
         finite_range,
         intrinsic_pos_inf,
@@ -395,23 +487,37 @@ pub(super) fn transfer_copysign(
         overflow_nan: bb.overflow_nan,
         unbounded_params: bb.unbounded_params,
         is_neg_sentinel: false,
+        ex2_pos_inf_min_ideal_exp: None,
+        err,
     };
     out.enforce_invariants();
     out
 }
 
-pub(super) fn transfer_abs(inst: &PtxInst, st: &BlockState, fmt: FloatFormat) -> FloatInterval {
+pub(super) fn transfer_abs(
+    inst: &PtxInst,
+    st: &BlockState,
+    fmt: FloatFormat,
+    ftz: bool,
+    basis: Option<&SpecBasis>,
+) -> FloatInterval {
     let Some(src) = inst.operands.get(1) else {
         return FloatInterval::unknown();
     };
-    abs_interval(eval_float_operand(src, fmt, st))
+    abs_interval(eval_float_operand(src, fmt, st, basis).apply_input_ftz(fmt, ftz))
 }
 
-pub(super) fn transfer_neg(inst: &PtxInst, st: &BlockState, fmt: FloatFormat) -> FloatInterval {
+pub(super) fn transfer_neg(
+    inst: &PtxInst,
+    st: &BlockState,
+    fmt: FloatFormat,
+    ftz: bool,
+    basis: Option<&SpecBasis>,
+) -> FloatInterval {
     let Some(src) = inst.operands.get(1) else {
         return FloatInterval::unknown();
     };
-    neg_interval(eval_float_operand(src, fmt, st))
+    neg_interval(eval_float_operand(src, fmt, st, basis).apply_input_ftz(fmt, ftz))
 }
 
 pub(super) fn transfer_minmax(
@@ -419,14 +525,16 @@ pub(super) fn transfer_minmax(
     st: &BlockState,
     fmt: FloatFormat,
     is_max: bool,
+    basis: Option<&SpecBasis>,
 ) -> FloatInterval {
     let (Some(a), Some(b)) = (inst.operands.get(1), inst.operands.get(2)) else {
         return FloatInterval::unknown();
     };
-    let ba = eval_float_operand(a, fmt, st);
-    let bb = eval_float_operand(b, fmt, st);
+    let ba = eval_float_operand(a, fmt, st, basis);
+    let bb = eval_float_operand(b, fmt, st, basis);
     let nan_prop = inst.has_modifier("NaN");
-    eval_minmax_est(&ba, &bb, is_max, nan_prop)
+    let ftz = inst.has_modifier("ftz");
+    eval_minmax_est(&ba, &bb, is_max, nan_prop, fmt, ftz)
 }
 
 pub(in super::super) fn eval_minmax_est(
@@ -434,7 +542,11 @@ pub(in super::super) fn eval_minmax_est(
     bb: &FloatInterval,
     is_max: bool,
     nan_prop: bool,
+    fmt: FloatFormat,
+    ftz: bool,
 ) -> FloatInterval {
+    let ba = ba.clone().apply_input_ftz(fmt, ftz);
+    let bb = bb.clone().apply_input_ftz(fmt, ftz);
     let unbounded_params: BTreeSet<String> = ba
         .unbounded_params
         .union(&bb.unbounded_params)
@@ -542,6 +654,30 @@ pub(in super::super) fn eval_minmax_est(
     }
 
     let not_nan = !intrinsic_nan && !overflow_nan;
+    let err = if is_max {
+        if ba.is_exact_neg_inf() && is_finite_or_exact_neg_inf(&bb) {
+            bb.err
+        } else if bb.is_exact_neg_inf() && is_finite_or_exact_neg_inf(&ba) {
+            ba.err
+        } else if is_finite_or_exact_neg_inf(&ba) && is_finite_or_exact_neg_inf(&bb) {
+            ba.err.zip(bb.err).map(|(ea, eb)| {
+                let mut e = err_minmax(ea, eb, true);
+                if ba.may_neg_inf() {
+                    e = ErrorEnvelope::join(e, eb);
+                }
+                if bb.may_neg_inf() {
+                    e = ErrorEnvelope::join(e, ea);
+                }
+                e
+            })
+        } else {
+            None
+        }
+    } else if ba.is_strictly_finite() && bb.is_strictly_finite() {
+        ba.err.zip(bb.err).map(|(ea, eb)| err_minmax(ea, eb, false))
+    } else {
+        None
+    };
     let mut out = FloatInterval {
         finite_range,
         intrinsic_pos_inf,
@@ -552,6 +688,8 @@ pub(in super::super) fn eval_minmax_est(
         overflow_nan,
         unbounded_params,
         is_neg_sentinel: is_max && not_nan && (ba.is_neg_sentinel || bb.is_neg_sentinel),
+        ex2_pos_inf_min_ideal_exp: None,
+        err,
     };
     out.enforce_invariants();
     out
@@ -561,13 +699,14 @@ pub(super) fn transfer_max(
     inst: &PtxInst,
     st: &BlockState,
     fmt: FloatFormat,
+    basis: Option<&SpecBasis>,
     new_tag: &mut Option<SoftmaxTag>,
 ) -> FloatInterval {
     let (Some(a), Some(b)) = (inst.operands.get(1), inst.operands.get(2)) else {
         return FloatInterval::unknown();
     };
-    let ba = eval_float_operand(a, fmt, st);
-    let bb = eval_float_operand(b, fmt, st);
+    let ba = eval_float_operand(a, fmt, st, basis);
+    let bb = eval_float_operand(b, fmt, st, basis);
     let nan_prop = inst.has_modifier("NaN");
     let tag_allowed =
         !ba.intrinsic_nan && !bb.intrinsic_nan && (!nan_prop || (ba.not_nan() && bb.not_nan()));
@@ -579,6 +718,7 @@ pub(super) fn transfer_max(
                 est.finite_range.map(|(lo, _)| lo)
             }
         };
+        let score_err_of = |est: &FloatInterval| -> Option<Dy> { est.err.map(|e| e.max_abs_err) };
         if let Some(SoftmaxTag::ShflBfly { src_reg, xor_mask }) = st.tags.get(rb)
             && src_reg == ra
         {
@@ -605,6 +745,7 @@ pub(super) fn transfer_max(
                 required_scores: req_scores,
                 required_shfl_masks: req_masks,
                 score_lo: score_lo_of(&bb),
+                score_max_err: score_err_of(&bb),
             });
         } else if bb.is_neg_sentinel && !ba.is_neg_sentinel {
             let (req_scores, req_masks) = score_leaves_and_masks(ra, &st.tags);
@@ -614,6 +755,7 @@ pub(super) fn transfer_max(
                 required_scores: req_scores,
                 required_shfl_masks: req_masks,
                 score_lo: score_lo_of(&ba),
+                score_max_err: score_err_of(&ba),
             });
         } else if !ba.is_neg_sentinel && !bb.is_neg_sentinel {
             let (mut leaf_scores, mut shfl_masks) = score_leaves_and_masks(ra, &st.tags);
@@ -632,34 +774,46 @@ pub(super) fn transfer_max(
                 required_scores: req_scores,
                 required_shfl_masks: req_masks,
                 score_lo: score_lo_of(&bb),
+                score_max_err: score_err_of(&bb),
             });
         }
     }
-    eval_minmax_est(&ba, &bb, true, nan_prop)
+    eval_minmax_est(&ba, &bb, true, nan_prop, fmt, inst.has_modifier("ftz"))
 }
 
 pub(super) fn transfer_sub(
     inst: &PtxInst,
     st: &BlockState,
     env: FloatOpEnv,
+    basis: Option<&SpecBasis>,
     new_tag: &mut Option<SoftmaxTag>,
 ) -> FloatInterval {
     let (Some(a), Some(b)) = (inst.operands.get(1), inst.operands.get(2)) else {
         return FloatInterval::unknown();
     };
+    let ba = eval_float_operand(a, env.fmt, st, basis);
+    let bb = eval_float_operand(b, env.fmt, st, basis);
     let mut is_nonpos_diff = false;
     if let (Operand::Reg(ra), Operand::Reg(rb)) = (a, b) {
         match st.tags.get(rb) {
             Some(SoftmaxTag::MaxOf {
-                m_old, live_scores, ..
+                m_old,
+                live_scores,
+                score_max_err,
+                ..
             }) => {
                 if m_old.as_deref() == Some(ra.as_str()) {
-                    *new_tag = Some(SoftmaxTag::AlphaDiff { m_new: rb.clone() });
+                    *new_tag = Some(SoftmaxTag::AlphaDiff {
+                        m_new: rb.clone(),
+                        log2e_scale_rel: None,
+                    });
                     is_nonpos_diff = true;
                 } else if live_scores.contains(ra) {
                     *new_tag = Some(SoftmaxTag::ProbDiff {
                         m_new: rb.clone(),
                         score: ra.clone(),
+                        log2e_scale_rel: None,
+                        score_max_err: ba.err.map(|e| e.max_abs_err).or(*score_max_err),
                     });
                     is_nonpos_diff = true;
                 }
@@ -668,20 +822,17 @@ pub(super) fn transfer_sub(
                 *new_tag = Some(SoftmaxTag::ProbDiff {
                     m_new: rb.clone(),
                     score: ra.clone(),
+                    log2e_scale_rel: None,
+                    score_max_err: ba.err.map(|e| e.max_abs_err),
                 });
                 is_nonpos_diff = true;
             }
             _ => {}
         }
     }
-    if a == b {
-        let ba = eval_float_operand(a, env.fmt, st);
-        if ba.is_strictly_finite() {
-            return FloatInterval::finite_interval(Dy::ZERO, Dy::ZERO);
-        }
+    if a == b && ba.is_strictly_finite() {
+        return FloatInterval::finite_interval(Dy::ZERO, Dy::ZERO);
     }
-    let ba = eval_float_operand(a, env.fmt, st);
-    let bb = eval_float_operand(b, env.fmt, st);
     let mut res = eval_add_est(&ba, &neg_interval(bb), env.fmt, env.rmode, env.ftz);
     if is_nonpos_diff && res.not_nan() {
         // `m_old <= m_new` and `score <= m_new` by definition of `m_new = max(m_old, score)`.
@@ -690,16 +841,45 @@ pub(super) fn transfer_sub(
         if let Some((lo, hi)) = res.finite_range {
             res.finite_range = Some((lo.min(Dy::ZERO), hi.min(Dy::ZERO)));
         }
+        if let Some(mut e) = res.err {
+            e.ideal_lo = e.ideal_lo.min(Dy::ZERO);
+            e.ideal_hi = e.ideal_hi.min(Dy::ZERO);
+            res.err = Some(e.tighten());
+        }
     }
     res
 }
 
-pub(super) fn eval_real_add_unrounded(a: &FloatInterval, b: &FloatInterval) -> FloatInterval {
+pub(in super::super) fn eval_real_add_unrounded(
+    a: &FloatInterval,
+    b: &FloatInterval,
+) -> FloatInterval {
     let unbounded_params: BTreeSet<String> = a
         .unbounded_params
         .union(&b.unbounded_params)
         .cloned()
         .collect();
+    let a_non_neg_ideal = a.non_neg() && a.err.is_some_and(|e| e.ideal_lo >= Dy::ZERO);
+    let b_non_neg_ideal = b.non_neg() && b.err.is_some_and(|e| e.ideal_lo >= Dy::ZERO);
+    let ex2_pos_inf_min_ideal_exp = match (a.ex2_pos_inf_min_ideal_exp, b.ex2_pos_inf_min_ideal_exp)
+    {
+        (Some(za), Some(zb)) if a_non_neg_ideal && b_non_neg_ideal => Some(za.min(zb)),
+        (Some(za), None) if a_non_neg_ideal && b.is_strictly_finite() && b_non_neg_ideal => {
+            Some(za)
+        }
+        (None, Some(zb)) if b_non_neg_ideal && a.is_strictly_finite() && a_non_neg_ideal => {
+            Some(zb)
+        }
+        _ => None,
+    };
+    let err = if (is_finite_or_exact_neg_inf(a) && b.is_strictly_finite())
+        || (a.is_strictly_finite() && is_finite_or_exact_neg_inf(b))
+        || ex2_pos_inf_min_ideal_exp.is_some()
+    {
+        a.err.zip(b.err).map(|(ea, eb)| err_add_unrounded(ea, eb))
+    } else {
+        None
+    };
     let mut out = FloatInterval {
         finite_range: None,
         intrinsic_pos_inf: false,
@@ -710,6 +890,8 @@ pub(super) fn eval_real_add_unrounded(a: &FloatInterval, b: &FloatInterval) -> F
         overflow_nan: a.overflow_nan || b.overflow_nan,
         unbounded_params,
         is_neg_sentinel: false,
+        ex2_pos_inf_min_ideal_exp,
+        err,
     };
 
     if (a.intrinsic_pos_inf && b.intrinsic_neg_inf) || (a.intrinsic_neg_inf && b.intrinsic_pos_inf)
@@ -746,14 +928,16 @@ pub(super) fn eval_real_add_unrounded(a: &FloatInterval, b: &FloatInterval) -> F
     out
 }
 
-fn eval_add_est(
+pub(in super::super) fn eval_add_est(
     a: &FloatInterval,
     b: &FloatInterval,
     fmt: FloatFormat,
     rmode: FloatRoundMode,
     ftz: bool,
 ) -> FloatInterval {
-    eval_real_add_unrounded(a, b).round_to_format(fmt, rmode, ftz, false)
+    let a = a.clone().apply_input_ftz(fmt, ftz);
+    let b = b.clone().apply_input_ftz(fmt, ftz);
+    eval_real_add_unrounded(&a, &b).round_to_format(fmt, rmode, ftz, false)
 }
 
 pub(super) fn transfer_add(
@@ -762,15 +946,63 @@ pub(super) fn transfer_add(
     env: FloatOpEnv,
     ctx: &TransferCtx<'_>,
     new_tag: &mut Option<SoftmaxTag>,
+    new_sq_lbs: &mut Option<BTreeMap<String, SqLowerBound>>,
 ) -> FloatInterval {
     let (Some(a), Some(b)) = (inst.operands.get(1), inst.operands.get(2)) else {
         return FloatInterval::unknown();
     };
-    let ba = eval_float_operand(a, env.fmt, st);
-    let bb = eval_float_operand(b, env.fmt, st);
+    let basis = ctx.spec_basis.as_ref();
+    let ba = eval_float_operand(a, env.fmt, st, basis);
+    let bb = eval_float_operand(b, env.fmt, st, basis);
 
-    if let Some(sb) = try_online_softmax_denom_add(a, b, &ba, &bb, st, ctx, env) {
+    if let Some(sb) = try_online_softmax_denom_update(
+        SoftmaxDenomUpdate::Add {
+            a,
+            b,
+            ba: &ba,
+            bb: &bb,
+        },
+        st,
+        ctx,
+        env,
+    ) {
         return sb;
+    }
+
+    // Propagate square-dominance lower bounds across non-negative additions:
+    // `fl(s + y) + (sub_hw + eta) >= (1 - u) * c_hw * x^2`.
+    if ba.non_neg() && bb.non_neg() && !env.ftz {
+        let (u, eta) = env.fmt.round_error(env.rmode, false);
+        let keep_factor = Dy::ONE.sub_down(u);
+        let mut merged: BTreeMap<String, SqLowerBound> = BTreeMap::new();
+        for (op, other_est) in [(a, &bb), (b, &ba)] {
+            if let Operand::Reg(r) = op
+                && let Some(lbs) = st.sq_sum_lbs.get(r)
+            {
+                let other_ideal_non_neg = other_est.err.is_some_and(|e| e.ideal_lo >= Dy::ZERO);
+                for (x, &lb) in lbs {
+                    let c_hw = lb.c_hw.mul_down(keep_factor).cap_down(MAX_MANTISSA_BITS);
+                    if c_hw > Dy::ZERO {
+                        let next_lb = SqLowerBound {
+                            c_hw,
+                            sub_hw: lb.sub_hw.add_up(eta).cap_up(MAX_MANTISSA_BITS),
+                            c_ideal: if other_ideal_non_neg {
+                                lb.c_ideal
+                            } else {
+                                None
+                            },
+                        };
+                        merged
+                            .entry(x.clone())
+                            .and_modify(|prev| *prev = SqLowerBound::tighten_max(*prev, next_lb))
+                            .or_insert(next_lb);
+                    }
+                }
+            }
+        }
+        if !merged.is_empty() {
+            *new_sq_lbs = Some(merged);
+        }
     }
 
     if let (Operand::Reg(ra), Operand::Reg(rb)) = (a, b) {
@@ -779,6 +1011,12 @@ pub(super) fn transfer_add(
                 m_new,
                 covered_scores,
                 covered_shfl_masks,
+                ex2_fmt,
+                ex2_ftz,
+                log2e_scale_rel,
+                num_terms,
+                red_depth,
+                score_max_err,
             }),
             Some(SoftmaxTag::ShflBfly { src_reg, xor_mask }),
         ) = (st.tags.get(ra), st.tags.get(rb))
@@ -790,6 +1028,12 @@ pub(super) fn transfer_add(
                 m_new: m_new.clone(),
                 covered_scores: covered_scores.clone(),
                 covered_shfl_masks: masks,
+                ex2_fmt: *ex2_fmt,
+                ex2_ftz: *ex2_ftz,
+                log2e_scale_rel: *log2e_scale_rel,
+                num_terms: num_terms.saturating_mul(2),
+                red_depth: red_depth.saturating_add(1),
+                score_max_err: *score_max_err,
             });
         } else if let (
             Some(SoftmaxTag::ShflBfly { src_reg, xor_mask }),
@@ -797,6 +1041,12 @@ pub(super) fn transfer_add(
                 m_new,
                 covered_scores,
                 covered_shfl_masks,
+                ex2_fmt,
+                ex2_ftz,
+                log2e_scale_rel,
+                num_terms,
+                red_depth,
+                score_max_err,
             }),
         ) = (st.tags.get(ra), st.tags.get(rb))
             && src_reg == rb
@@ -807,28 +1057,57 @@ pub(super) fn transfer_add(
                 m_new: m_new.clone(),
                 covered_scores: covered_scores.clone(),
                 covered_shfl_masks: masks,
+                ex2_fmt: *ex2_fmt,
+                ex2_ftz: *ex2_ftz,
+                log2e_scale_rel: *log2e_scale_rel,
+                num_terms: num_terms.saturating_mul(2),
+                red_depth: red_depth.saturating_add(1),
+                score_max_err: *score_max_err,
             });
         } else if let (
             Some(SoftmaxTag::Prob {
                 m_new: ma,
                 covered_scores: sa,
                 covered_shfl_masks: msk_a,
+                ex2_fmt: fa,
+                ex2_ftz: ftza,
+                log2e_scale_rel: la,
+                num_terms: na,
+                red_depth: da,
+                score_max_err: ea,
             }),
             Some(SoftmaxTag::Prob {
                 m_new: mb,
                 covered_scores: sb,
                 covered_shfl_masks: msk_b,
+                ex2_fmt: fb,
+                ex2_ftz: ftzb,
+                log2e_scale_rel: lb,
+                num_terms: nb,
+                red_depth: db,
+                score_max_err: eb,
             }),
         ) = (st.tags.get(ra), st.tags.get(rb))
             && ma == mb
+            && fa == fb
         {
             let mut scores = sa.clone();
             scores.extend(sb.iter().cloned());
             let masks: BTreeSet<u32> = msk_a.intersection(msk_b).copied().collect();
+            let (log2e_scale_rel, score_max_err) = match merge_log2e_scale_rel(*la, *lb) {
+                Some(merged) => (merged, ea.zip(*eb).map(|(x, y)| x.max(y))),
+                None => (None, None),
+            };
             *new_tag = Some(SoftmaxTag::Prob {
                 m_new: ma.clone(),
                 covered_scores: scores,
                 covered_shfl_masks: masks,
+                ex2_fmt: *fa,
+                ex2_ftz: *ftza || *ftzb,
+                log2e_scale_rel,
+                num_terms: na.saturating_add(*nb),
+                red_depth: (*da).max(*db).saturating_add(1),
+                score_max_err,
             });
         }
     }
@@ -840,6 +1119,7 @@ pub(super) fn transfer_add(
         m_new,
         covered_scores,
         covered_shfl_masks,
+        ..
     }) = new_tag.as_ref()
         && let Some(SoftmaxTag::TileMax {
             leaf_scores,
@@ -847,13 +1127,18 @@ pub(super) fn transfer_add(
         }) = st.tags.get(m_new)
         && covered_scores == leaf_scores
         && shfl_masks.is_subset(covered_shfl_masks)
-        && reg_float_est(st, m_new, env.fmt).is_some_and(FloatInterval::is_strictly_finite)
+        && reg_float_est(st, m_new, env.fmt).is_some_and(|m| m.is_strictly_finite())
         && !res.intrinsic_nan
     {
         let hi = res.finite_range.map_or(Dy::ONE, |(_, h)| h.max(Dy::ONE));
         res.finite_range = Some((Dy::ONE, hi));
         res.intrinsic_neg_inf = false;
         res.overflow_neg_inf = false;
+        if let Some(mut e) = res.err {
+            e.ideal_lo = e.ideal_lo.max(Dy::ONE);
+            e.ideal_hi = e.ideal_hi.max(e.ideal_lo);
+            res.err = Some(e.tighten());
+        }
     }
     res
 }
@@ -881,6 +1166,12 @@ pub(in super::super) fn eval_real_mul_unrounded(
             overflow_nan: a.overflow_nan,
             unbounded_params: a.unbounded_params.clone(),
             is_neg_sentinel: false,
+            ex2_pos_inf_min_ideal_exp: None,
+            err: if a.is_strictly_finite() {
+                a.err.map(|ea| err_mul_unrounded(ea, ea, true))
+            } else {
+                None
+            },
         };
         out.enforce_invariants();
         return out;
@@ -891,6 +1182,13 @@ pub(in super::super) fn eval_real_mul_unrounded(
         .union(&b.unbounded_params)
         .cloned()
         .collect();
+    let finite_or_pos_scaled_neg_inf = (a.is_strictly_finite() && b.is_strictly_finite())
+        || (is_finite_or_exact_neg_inf(a)
+            && b.is_strictly_finite()
+            && b.finite_range.is_some_and(|(lo, _)| lo > Dy::ZERO))
+        || (is_finite_or_exact_neg_inf(b)
+            && a.is_strictly_finite()
+            && a.finite_range.is_some_and(|(lo, _)| lo > Dy::ZERO));
     let mut out = FloatInterval {
         finite_range: None,
         intrinsic_pos_inf: false,
@@ -901,6 +1199,14 @@ pub(in super::super) fn eval_real_mul_unrounded(
         overflow_nan: a.overflow_nan || b.overflow_nan,
         unbounded_params,
         is_neg_sentinel: false,
+        ex2_pos_inf_min_ideal_exp: None,
+        err: if finite_or_pos_scaled_neg_inf {
+            a.err
+                .zip(b.err)
+                .map(|(ea, eb)| err_mul_unrounded(ea, eb, false))
+        } else {
+            None
+        },
     };
 
     if (a.may_intrinsic_inf() && b.may_be_zero()) || (b.may_intrinsic_inf() && a.may_be_zero()) {
@@ -978,7 +1284,9 @@ fn eval_mul_est(
     rmode: FloatRoundMode,
     ftz: bool,
 ) -> FloatInterval {
-    eval_real_mul_unrounded(a_op, b_op, a, b).round_to_format(fmt, rmode, ftz, false)
+    let a = a.clone().apply_input_ftz(fmt, ftz);
+    let b = b.clone().apply_input_ftz(fmt, ftz);
+    eval_real_mul_unrounded(a_op, b_op, &a, &b).round_to_format(fmt, rmode, ftz, false)
 }
 
 pub(super) fn transfer_mul(
@@ -988,30 +1296,76 @@ pub(super) fn transfer_mul(
     min_norm: Dy,
     ctx: &TransferCtx<'_>,
     new_tag: &mut Option<SoftmaxTag>,
+    new_sq_lbs: &mut Option<BTreeMap<String, SqLowerBound>>,
 ) -> FloatInterval {
     let (Some(a), Some(b)) = (inst.operands.get(1), inst.operands.get(2)) else {
         return FloatInterval::unknown();
     };
-    let ba = eval_float_operand(a, env.fmt, st);
-    let bb = eval_float_operand(b, env.fmt, st);
+    let basis = ctx.spec_basis.as_ref();
+    let ba = eval_float_operand(a, env.fmt, st, basis);
+    let bb = eval_float_operand(b, env.fmt, st, basis);
 
-    // Propagate SoftmaxDiff tag across positive finite `* log2(e)` scaling.
-    if let (Operand::Reg(ra), other) | (other, Operand::Reg(ra)) = (a, b) {
-        let ob = eval_float_operand(other, env.fmt, st);
-        if ob.pos_lb(min_norm).is_some()
-            && ob.is_strictly_finite()
-            && let Some(tag @ (SoftmaxTag::AlphaDiff { .. } | SoftmaxTag::ProbDiff { .. })) =
-                st.tags.get(ra)
+    // Propagate SoftmaxDiff tag across verified `* c_log2e` scaling (enclosing `log2(e)`).
+    let (log2e_lo, log2e_hi) = dy_log2_e_bounds();
+    for (diff_op, scale_op) in [(a, b), (b, a)] {
+        if let Operand::Reg(ra) = diff_op
+            && let Some(tag) = st.tags.get(ra)
         {
-            *new_tag = Some(tag.clone());
+            let ob =
+                eval_float_operand(scale_op, env.fmt, st, basis).apply_input_ftz(env.fmt, env.ftz);
+            if ob.pos_lb(min_norm).is_some()
+                && ob.is_strictly_finite()
+                && let Some(obe) = ob.err
+                && obe.ideal_lo <= log2e_hi
+                && obe.ideal_hi >= log2e_lo
+            {
+                let ideal_span = dy_abs_diff_up(obe.ideal_lo, log2e_hi)
+                    .max(dy_abs_diff_up(obe.ideal_hi, log2e_lo));
+                let scale_rel = obe
+                    .exact_rel
+                    .mul_up(log2e_hi)
+                    .add_up(obe.exact_abs)
+                    .add_up(Dy::ONE.add_up(obe.exact_rel).mul_up(ideal_span))
+                    .div_up(log2e_lo)
+                    .map(|r| r.cap_up(MAX_MANTISSA_BITS));
+                if let Some(s_rel) = scale_rel {
+                    match tag {
+                        SoftmaxTag::AlphaDiff {
+                            m_new,
+                            log2e_scale_rel: None,
+                        } => {
+                            *new_tag = Some(SoftmaxTag::AlphaDiff {
+                                m_new: m_new.clone(),
+                                log2e_scale_rel: Some(s_rel),
+                            });
+                            break;
+                        }
+                        SoftmaxTag::ProbDiff {
+                            m_new,
+                            score,
+                            log2e_scale_rel: None,
+                            score_max_err,
+                        } => {
+                            *new_tag = Some(SoftmaxTag::ProbDiff {
+                                m_new: m_new.clone(),
+                                score: score.clone(),
+                                log2e_scale_rel: Some(s_rel),
+                                score_max_err: *score_max_err,
+                            });
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
     }
 
     // Detect `l_old * alpha` step of online softmax.
     if let (Operand::Reg(ra), Operand::Reg(rb)) = (a, b) {
         let check_scaled = |l_reg: &str, alpha_reg: &str| {
-            if let Some(SoftmaxTag::Alpha { m_new }) = st.tags.get(alpha_reg) {
-                let lb = eval_float_operand(&Operand::Reg(l_reg.to_string()), env.fmt, st);
+            if let Some(SoftmaxTag::Alpha { m_new, .. }) = st.tags.get(alpha_reg) {
+                let lb = eval_float_operand(&Operand::Reg(l_reg.to_string()), env.fmt, st, basis);
                 let valid = online_softmax_l_init_valid(&lb, m_new, env.fmt, st, st, ctx);
                 return Some(SoftmaxTag::ScaledDenom {
                     m_new: m_new.clone(),
@@ -1026,14 +1380,173 @@ pub(super) fn transfer_mul(
             .or_else(|| check_scaled(rb, ra));
     }
 
-    eval_mul_est(a, b, &ba, &bb, env.fmt, env.rmode, env.ftz)
+    // Track square-dominance lower bounds (`h * h` seeds `(1 - u, eta, 1)`; positive scaling
+    // propagates `(c_hw * k_lo * (1 - u), sub_hw * k_hi + eta, c_ideal * k_ideal_lo)`).
+    let (u_mul, eta_mul) = env.fmt.round_error(env.rmode, env.ftz);
+    if !env.ftz {
+        if a == b
+            && let Operand::Reg(x) = a
+            && ba.is_strictly_finite()
+        {
+            let mut m = BTreeMap::new();
+            m.insert(
+                x.clone(),
+                SqLowerBound {
+                    c_hw: Dy::ONE.sub_down(u_mul),
+                    sub_hw: eta_mul,
+                    c_ideal: ba.err.is_some().then_some(Dy::ONE),
+                },
+            );
+            *new_sq_lbs = Some(m);
+        } else {
+            let mut scaled_map: BTreeMap<String, SqLowerBound> = BTreeMap::new();
+            let keep = Dy::ONE.sub_down(u_mul);
+            for (reg_op, factor_est) in [(a, &bb), (b, &ba)] {
+                if let Operand::Reg(r) = reg_op
+                    && let Some(lbs) = st.sq_sum_lbs.get(r)
+                    && let Some(k_lo) = factor_est.pos_lb(min_norm)
+                    && factor_est.is_strictly_finite()
+                    && let Some((_, k_hi)) = factor_est.finite_range
+                {
+                    let eff_k = k_lo.mul_down(keep);
+                    let k_ideal_lo = factor_est
+                        .err
+                        .and_then(|e| (e.ideal_lo > Dy::ZERO).then_some(e.ideal_lo));
+                    for (x, &lb) in lbs {
+                        let nc_hw = lb.c_hw.mul_down(eff_k).cap_down(MAX_MANTISSA_BITS);
+                        if nc_hw > Dy::ZERO {
+                            let next_lb = SqLowerBound {
+                                c_hw: nc_hw,
+                                sub_hw: lb
+                                    .sub_hw
+                                    .mul_up(k_hi)
+                                    .add_up(eta_mul)
+                                    .cap_up(MAX_MANTISSA_BITS),
+                                c_ideal: lb
+                                    .c_ideal
+                                    .zip(k_ideal_lo)
+                                    .map(|(ci, ki)| ci.mul_down(ki).cap_down(MAX_MANTISSA_BITS))
+                                    .filter(|ci| *ci > Dy::ZERO),
+                            };
+                            scaled_map
+                                .entry(x.clone())
+                                .and_modify(|prev| {
+                                    *prev = SqLowerBound::tighten_max(*prev, next_lb)
+                                })
+                                .or_insert(next_lb);
+                        }
+                    }
+                }
+            }
+            if !scaled_map.is_empty() {
+                *new_sq_lbs = Some(scaled_map);
+            }
+        }
+    }
+
+    let mut out = eval_mul_est(a, b, &ba, &bb, env.fmt, env.rmode, env.ftz);
+
+    // Apply proven square-dominance product clamp (`|x * rsqrt(u)| <= hw_bound`, ideal <= ideal_bound).
+    if let (Operand::Reg(ra), Operand::Reg(rb)) = (a, b) {
+        let clamp_info = st
+            .rsqrt_sq_lbs
+            .get(rb)
+            .and_then(|m| m.get(ra).copied().map(|b| (b, &ba)))
+            .or_else(|| {
+                st.rsqrt_sq_lbs
+                    .get(ra)
+                    .and_then(|m| m.get(rb).copied().map(|b| (b, &bb)))
+            });
+        if let Some((bound, x_est)) = clamp_info
+            && out.is_strictly_finite()
+            && let Some((x_lo, x_hi)) = x_est.finite_range
+        {
+            let x_hw_max = range_abs_max(x_lo, x_hi);
+            let hw_bound = bound
+                .hw_slope
+                .add_up(x_hw_max.mul_up(bound.sfu_abs))
+                .mul_up(Dy::ONE.add_up(u_mul))
+                .add_up(eta_mul)
+                .cap_up(MAX_MANTISSA_BITS);
+            if let Some((lo, hi)) = out.finite_range {
+                let new_lo = lo.max(hw_bound.neg());
+                let new_hi = hi.min(hw_bound);
+                if new_lo <= new_hi {
+                    out.finite_range = Some((new_lo, new_hi));
+                }
+            }
+            if let (Some(mut e), Some(ib)) = (out.err, bound.ideal_bound) {
+                let new_ilo = e.ideal_lo.max(ib.neg());
+                let new_ihi = e.ideal_hi.min(ib);
+                if new_ilo <= new_ihi {
+                    e.ideal_lo = new_ilo;
+                    e.ideal_hi = new_ihi;
+                    out.err = Some(e.tighten());
+                }
+            }
+        }
+    }
+
+    // Apply coupled online-softmax quotient bound on `O * inv_l` (`rcp(l)` / `1.0 / l`).
+    if let (Operand::Reg(ra), Operand::Reg(rb)) = (a, b) {
+        let matched = match (st.tags.get(ra), st.tags.get(rb)) {
+            (
+                Some(SoftmaxTag::CoupledAccum {
+                    group_id: go,
+                    summary,
+                }),
+                Some(SoftmaxTag::CoupledInvDenom {
+                    group_id: gl,
+                    inv_rel,
+                    inv_abs,
+                }),
+            ) if go == gl => Some((*summary, *inv_rel, *inv_abs, &ba)),
+            (
+                Some(SoftmaxTag::CoupledInvDenom {
+                    group_id: gl,
+                    inv_rel,
+                    inv_abs,
+                }),
+                Some(SoftmaxTag::CoupledAccum {
+                    group_id: go,
+                    summary,
+                }),
+            ) if go == gl => Some((*summary, *inv_rel, *inv_abs, &bb)),
+            _ => None,
+        };
+        if let Some((summary, inv_rel, inv_abs, o_est)) = matched
+            && o_est.is_strictly_finite()
+            && let Some((o_lo, o_hi)) = o_est.finite_range
+        {
+            let o_max_hw = range_abs_max(o_lo, o_hi);
+            let div_rel = u_mul
+                .add_up(inv_rel)
+                .add_up(u_mul.mul_up(inv_rel))
+                .cap_up(MAX_MANTISSA_BITS);
+            let eff_inv_abs = if env.ftz {
+                inv_abs.max(env.fmt.min_pos_normal())
+            } else {
+                inv_abs
+            };
+            let div_abs = Dy::ONE
+                .add_up(u_mul)
+                .mul_up(eff_inv_abs.mul_up(o_max_hw))
+                .add_up(eta_mul)
+                .cap_up(MAX_MANTISSA_BITS);
+            apply_coupled_softmax_quotient(&mut out, &summary, div_rel, div_abs);
+        }
+    }
+
+    out
 }
 
 pub(super) fn transfer_fma(
     inst: &PtxInst,
     st: &BlockState,
     env: FloatOpEnv,
+    min_norm: Dy,
     ctx: &TransferCtx<'_>,
+    new_sq_lbs: &mut Option<BTreeMap<String, SqLowerBound>>,
 ) -> FloatInterval {
     let (Some(a), Some(b), Some(c)) = (
         inst.operands.get(1),
@@ -1042,27 +1555,141 @@ pub(super) fn transfer_fma(
     ) else {
         return FloatInterval::unknown();
     };
-    let ba = eval_float_operand(a, env.fmt, st);
-    let bb = eval_float_operand(b, env.fmt, st);
-    let bc = eval_float_operand(c, env.fmt, st);
+    let basis = ctx.spec_basis.as_ref();
+    let ba = eval_float_operand(a, env.fmt, st, basis).apply_input_ftz(env.fmt, env.ftz);
+    let bb = eval_float_operand(b, env.fmt, st, basis).apply_input_ftz(env.fmt, env.ftz);
+    let bc = eval_float_operand(c, env.fmt, st, basis).apply_input_ftz(env.fmt, env.ftz);
 
-    if let Some(sb) = try_online_softmax_denom_fma(a, b, c, &ba, &bb, &bc, st, ctx, env) {
+    if let Some(sb) = try_online_softmax_denom_update(
+        SoftmaxDenomUpdate::Fma {
+            a,
+            b,
+            c,
+            ba: &ba,
+            bb: &bb,
+            bc: &bc,
+        },
+        st,
+        ctx,
+        env,
+    ) {
         return sb;
     }
 
     // Exact real product interval + C interval, then single-rounding into `fmt` (FMA has no
     // intermediate rounding between `a * b` and `+ c`).
     let prod = eval_real_mul_unrounded(a, b, &ba, &bb);
-    eval_add_est(&prod, &bc, env.fmt, env.rmode, env.ftz)
+
+    // Propagate square-dominance lower bounds across non-negative FMA forms:
+    // 1) `fma(x, x, c)` with `c >= 0` seeds `x^2`;
+    // 2) `fma(a, b, s)` with `a * b >= 0` preserves `s`'s square lower bounds;
+    // 3) `fma(s, k, eps)` / `fma(k, s, eps)` with `k_lo > 0`, `eps >= 0` scales `s`'s bounds.
+    if !env.ftz && bc.non_neg() {
+        let (u_fma, eta_fma) = env.fmt.round_error(env.rmode, false);
+        let keep = Dy::ONE.sub_down(u_fma);
+        let c_ideal_non_neg = bc.err.is_some_and(|e| e.ideal_lo >= Dy::ZERO);
+        let mut merged: BTreeMap<String, SqLowerBound> = BTreeMap::new();
+        let mut record = |x: &str, lb: SqLowerBound| {
+            if lb.c_hw > Dy::ZERO {
+                merged
+                    .entry(x.to_string())
+                    .and_modify(|prev| *prev = SqLowerBound::tighten_max(*prev, lb))
+                    .or_insert(lb);
+            }
+        };
+
+        if a == b
+            && let Operand::Reg(x) = a
+            && ba.is_strictly_finite()
+        {
+            record(
+                x,
+                SqLowerBound {
+                    c_hw: keep,
+                    sub_hw: eta_fma,
+                    c_ideal: (ba.err.is_some() && c_ideal_non_neg).then_some(Dy::ONE),
+                },
+            );
+        }
+
+        if prod.non_neg()
+            && let Operand::Reg(rc) = c
+            && let Some(lbs) = st.sq_sum_lbs.get(rc)
+        {
+            let prod_ideal_non_neg = prod.err.is_some_and(|e| e.ideal_lo >= Dy::ZERO);
+            for (x, &lb) in lbs {
+                record(
+                    x,
+                    SqLowerBound {
+                        c_hw: lb.c_hw.mul_down(keep).cap_down(MAX_MANTISSA_BITS),
+                        sub_hw: lb.sub_hw.add_up(eta_fma).cap_up(MAX_MANTISSA_BITS),
+                        c_ideal: if prod_ideal_non_neg { lb.c_ideal } else { None },
+                    },
+                );
+            }
+        }
+
+        for (reg_op, factor_est) in [(a, &bb), (b, &ba)] {
+            if let Operand::Reg(r) = reg_op
+                && let Some(lbs) = st.sq_sum_lbs.get(r)
+                && let Some(k_lo) = factor_est.pos_lb(min_norm)
+                && factor_est.is_strictly_finite()
+                && let Some((_, k_hi)) = factor_est.finite_range
+            {
+                let eff_k = k_lo.mul_down(keep);
+                let k_ideal_lo = if c_ideal_non_neg {
+                    factor_est
+                        .err
+                        .and_then(|e| (e.ideal_lo > Dy::ZERO).then_some(e.ideal_lo))
+                } else {
+                    None
+                };
+                for (x, &lb) in lbs {
+                    let nc_hw = lb.c_hw.mul_down(eff_k).cap_down(MAX_MANTISSA_BITS);
+                    let nsub_hw = lb
+                        .sub_hw
+                        .mul_up(k_hi)
+                        .add_up(eta_fma)
+                        .cap_up(MAX_MANTISSA_BITS);
+                    let nc_ideal = lb
+                        .c_ideal
+                        .zip(k_ideal_lo)
+                        .map(|(ci, ki)| ci.mul_down(ki).cap_down(MAX_MANTISSA_BITS))
+                        .filter(|ci| *ci > Dy::ZERO);
+                    record(
+                        x,
+                        SqLowerBound {
+                            c_hw: nc_hw,
+                            sub_hw: nsub_hw,
+                            c_ideal: nc_ideal,
+                        },
+                    );
+                }
+            }
+        }
+
+        if !merged.is_empty() {
+            *new_sq_lbs = Some(merged);
+        }
+    }
+
+    eval_real_add_unrounded(&prod, &bc).round_to_format(env.fmt, env.rmode, env.ftz, false)
 }
 
-pub(super) fn transfer_div(inst: &PtxInst, st: &BlockState, env: FloatOpEnv) -> FloatInterval {
+pub(super) fn transfer_div(
+    inst: &PtxInst,
+    st: &BlockState,
+    env: FloatOpEnv,
+    basis: Option<&SpecBasis>,
+    new_tag: &mut Option<SoftmaxTag>,
+) -> FloatInterval {
     let (Some(a), Some(b)) = (inst.operands.get(1), inst.operands.get(2)) else {
         return FloatInterval::unknown();
     };
-    let ba = eval_float_operand(a, env.fmt, st);
-    let bb = eval_float_operand(b, env.fmt, st);
+    let ba = eval_float_operand(a, env.fmt, st, basis).apply_input_ftz(env.fmt, env.ftz);
+    let bb = eval_float_operand(b, env.fmt, st, basis).apply_input_ftz(env.fmt, env.ftz);
     let approx = inst.has_modifier("approx");
+    let full = inst.has_modifier("full");
     let min_nz = min_nonzero_for(inst);
 
     let unbounded_params: BTreeSet<String> = ba
@@ -1080,6 +1707,8 @@ pub(super) fn transfer_div(inst: &PtxInst, st: &BlockState, env: FloatOpEnv) -> 
         overflow_nan: ba.overflow_nan || bb.overflow_nan,
         unbounded_params,
         is_neg_sentinel: false,
+        ex2_pos_inf_min_ideal_exp: None,
+        err: None,
     };
 
     // PTX ISA §9.7.3: `div.approx.f32` returns NaN if `|b| > 2^126` (even for finite `b`).
@@ -1197,7 +1826,33 @@ pub(super) fn transfer_div(inst: &PtxInst, st: &BlockState, env: FloatOpEnv) -> 
         return out;
     }
 
-    if approx || inst.has_modifier("full") {
+    // Unrounded division error envelope (including `+Inf` branch when `bb.ex2_pos_inf_min_ideal_exp`).
+    let can_bound_err = ba.is_strictly_finite()
+        && (bb.is_strictly_finite()
+            || (!approx
+                && bb.ex2_pos_inf_min_ideal_exp.is_some()
+                && bb.not_nan()
+                && !bb.may_neg_inf()));
+    if can_bound_err
+        && let (Some((blo, bhi)), Some(ea), Some(eb)) = (bb.finite_range, ba.err, bb.err)
+        && let Some(mut div_err) = err_div_unrounded(ea, eb, blo, bhi)
+    {
+        if let Some(z_min) = bb.ex2_pos_inf_min_ideal_exp {
+            if z_min > Dy::ZERO
+                && let Some(inv_b) = dy_ex2_up(z_min.neg())
+            {
+                let a_imax = range_abs_max(ea.ideal_lo, ea.ideal_hi);
+                let inf_branch_slack = a_imax.mul_up(inv_b);
+                div_err = ErrorEnvelope::join(div_err, ErrorEnvelope::exact(Dy::ZERO, Dy::ZERO))
+                    .add_abs_perturbation(inf_branch_slack);
+                out.err = Some(div_err);
+            }
+        } else {
+            out.err = Some(div_err);
+        }
+    }
+
+    let (div_local_rel, div_local_abs, mut final_out) = if approx || full {
         let (xlo, xhi) = bb.finite_range.unwrap_or((min_nz, env.fmt.max_finite()));
         let sfu = sfu_envelope(
             if approx {
@@ -1210,15 +1865,65 @@ pub(super) fn transfer_div(inst: &PtxInst, st: &BlockState, env: FloatOpEnv) -> 
             env.ftz,
         );
         out = pad_sfu_envelope(out, sfu.rel_err, sfu.abs_err, false);
+        out.err = out
+            .err
+            .map(|e| e.compose_local_error(sfu.rel_err, sfu.abs_err));
+        (
+            sfu.rel_err,
+            sfu.abs_err,
+            out.clamp_to_format_overflow(env.fmt, FloatRoundMode::Rn, false),
+        )
+    } else {
+        let (u, eta) = env.fmt.round_error(env.rmode, env.ftz);
+        (
+            u,
+            eta,
+            out.round_to_format(env.fmt, env.rmode, env.ftz, false),
+        )
+    };
+
+    // Tag `1.0 / l` as `CoupledInvDenom` when dividing exact `1.0` by a coupled softmax denominator.
+    if let Operand::Reg(rb) = b
+        && let Some(SoftmaxTag::CoupledDenom { group_id }) = st.tags.get(rb)
+        && ba.is_strictly_finite()
+        && ba.finite_range == Some((Dy::ONE, Dy::ONE))
+        && ba.err.is_some_and(|e| e.max_abs_err.is_zero())
+    {
+        *new_tag = Some(SoftmaxTag::CoupledInvDenom {
+            group_id: *group_id,
+            inv_rel: div_local_rel,
+            inv_abs: div_local_abs,
+        });
     }
-    out.round_to_format(env.fmt, env.rmode, env.ftz, false)
+
+    // Apply coupled online-softmax quotient bound on `div(O, l)`.
+    if let (Operand::Reg(ra), Operand::Reg(rb)) = (a, b)
+        && let (
+            Some(SoftmaxTag::CoupledAccum {
+                group_id: go,
+                summary,
+            }),
+            Some(SoftmaxTag::CoupledDenom { group_id: gl }),
+        ) = (st.tags.get(ra), st.tags.get(rb))
+        && go == gl
+    {
+        apply_coupled_softmax_quotient(&mut final_out, summary, div_local_rel, div_local_abs);
+    }
+
+    final_out
 }
 
-pub(super) fn transfer_rcp(inst: &PtxInst, st: &BlockState, env: FloatOpEnv) -> FloatInterval {
+pub(super) fn transfer_rcp(
+    inst: &PtxInst,
+    st: &BlockState,
+    env: FloatOpEnv,
+    basis: Option<&SpecBasis>,
+    new_tag: &mut Option<SoftmaxTag>,
+) -> FloatInterval {
     let Some(src) = inst.operands.get(1) else {
         return FloatInterval::unknown();
     };
-    let b = eval_float_operand(src, env.fmt, st);
+    let b = eval_float_operand(src, env.fmt, st, basis).apply_input_ftz(env.fmt, env.ftz);
     let min_nz = min_nonzero_for(inst);
     let approx = inst.has_modifier("approx");
 
@@ -1231,6 +1936,28 @@ pub(super) fn transfer_rcp(inst: &PtxInst, st: &BlockState, env: FloatOpEnv) -> 
         } else {
             Dy::ZERO
         };
+        let err = if (b.is_strictly_finite()
+            || (b.ex2_pos_inf_min_ideal_exp.is_some() && b.not_nan() && !b.may_neg_inf()))
+            && let (Some((blo, bhi)), Some(eb)) = (b.finite_range, b.err)
+            && let Some(re) = err_rcp_unrounded(eb, blo, bhi)
+        {
+            if let Some(z_min) = b.ex2_pos_inf_min_ideal_exp {
+                if z_min > Dy::ZERO
+                    && let Some(inv_b) = dy_ex2_up(z_min.neg())
+                {
+                    Some(
+                        ErrorEnvelope::join(re, ErrorEnvelope::exact(Dy::ZERO, Dy::ZERO))
+                            .add_abs_perturbation(inv_b),
+                    )
+                } else {
+                    None
+                }
+            } else {
+                Some(re)
+            }
+        } else {
+            None
+        };
         let mut out = FloatInterval {
             finite_range: Some((r_lo, r_hi)),
             intrinsic_pos_inf: false,
@@ -1241,13 +1968,39 @@ pub(super) fn transfer_rcp(inst: &PtxInst, st: &BlockState, env: FloatOpEnv) -> 
             overflow_nan: b.overflow_nan,
             unbounded_params: b.unbounded_params,
             is_neg_sentinel: false,
+            ex2_pos_inf_min_ideal_exp: None,
+            err,
         };
-        if approx {
+        let (inv_rel, inv_abs, final_out) = if approx {
             let d_hi = b.finite_range.map_or(env.fmt.max_finite(), |(_, h)| h);
             let sfu = sfu_envelope(SfuOp::RcpF32, d_lo, d_hi, env.ftz);
             out = pad_sfu_envelope(out, sfu.rel_err, sfu.abs_err, true);
+            out.err = out
+                .err
+                .map(|e| e.compose_local_error(sfu.rel_err, sfu.abs_err));
+            (
+                sfu.rel_err,
+                sfu.abs_err,
+                out.clamp_to_format_overflow(env.fmt, FloatRoundMode::Rn, false),
+            )
+        } else {
+            let (u, eta) = env.fmt.round_error(env.rmode, env.ftz);
+            (
+                u,
+                eta,
+                out.round_to_format(env.fmt, env.rmode, env.ftz, false),
+            )
+        };
+        if let Operand::Reg(sr) = src
+            && let Some(SoftmaxTag::CoupledDenom { group_id }) = st.tags.get(sr)
+        {
+            *new_tag = Some(SoftmaxTag::CoupledInvDenom {
+                group_id: *group_id,
+                inv_rel,
+                inv_abs,
+            });
         }
-        return out.round_to_format(env.fmt, env.rmode, env.ftz, false);
+        return final_out;
     }
 
     if b.not_nan()
@@ -1261,6 +2014,11 @@ pub(super) fn transfer_rcp(inst: &PtxInst, st: &BlockState, env: FloatOpEnv) -> 
         } else {
             Dy::ONE.div_up(d_lo).unwrap_or(Dy::ZERO)
         };
+        let err = if b.is_strictly_finite() {
+            b.err.and_then(|eb| err_rcp_unrounded(eb, d_lo, d_hi))
+        } else {
+            None
+        };
         let mut out = FloatInterval {
             finite_range: Some((r_lo, r_hi)),
             intrinsic_pos_inf: false,
@@ -1271,10 +2029,16 @@ pub(super) fn transfer_rcp(inst: &PtxInst, st: &BlockState, env: FloatOpEnv) -> 
             overflow_nan: false,
             unbounded_params: b.unbounded_params,
             is_neg_sentinel: false,
+            ex2_pos_inf_min_ideal_exp: None,
+            err,
         };
         if approx {
             let sfu = sfu_envelope(SfuOp::RcpF32, d_lo, d_hi, env.ftz);
             out = pad_sfu_envelope(out, sfu.rel_err, sfu.abs_err, false);
+            out.err = out
+                .err
+                .map(|e| e.compose_local_error(sfu.rel_err, sfu.abs_err));
+            return out.clamp_to_format_overflow(env.fmt, FloatRoundMode::Rn, false);
         }
         return out.round_to_format(env.fmt, env.rmode, env.ftz, false);
     }
@@ -1282,11 +2046,16 @@ pub(super) fn transfer_rcp(inst: &PtxInst, st: &BlockState, env: FloatOpEnv) -> 
     FloatInterval::unknown()
 }
 
-pub(super) fn transfer_sqrt(inst: &PtxInst, st: &BlockState, env: FloatOpEnv) -> FloatInterval {
+pub(super) fn transfer_sqrt(
+    inst: &PtxInst,
+    st: &BlockState,
+    env: FloatOpEnv,
+    basis: Option<&SpecBasis>,
+) -> FloatInterval {
     let Some(src) = inst.operands.get(1) else {
         return FloatInterval::unknown();
     };
-    let b = eval_float_operand(src, env.fmt, st);
+    let b = eval_float_operand(src, env.fmt, st, basis).apply_input_ftz(env.fmt, env.ftz);
     if !b.non_neg() {
         return FloatInterval::unknown();
     }
@@ -1295,6 +2064,13 @@ pub(super) fn transfer_sqrt(inst: &PtxInst, st: &BlockState, env: FloatOpEnv) ->
         let shi = hi.max(Dy::ZERO).sqrt_up()?;
         Some((slo, shi))
     });
+    let err = if b.is_strictly_finite()
+        && let (Some((blo, _)), Some(eb)) = (b.finite_range, b.err)
+    {
+        err_sqrt_unrounded(eb, blo.max(Dy::ZERO))
+    } else {
+        None
+    };
     let mut out = FloatInterval {
         finite_range,
         intrinsic_pos_inf: b.intrinsic_pos_inf,
@@ -1305,11 +2081,17 @@ pub(super) fn transfer_sqrt(inst: &PtxInst, st: &BlockState, env: FloatOpEnv) ->
         overflow_nan: b.overflow_nan,
         unbounded_params: b.unbounded_params,
         is_neg_sentinel: false,
+        ex2_pos_inf_min_ideal_exp: None,
+        err,
     };
     if inst.has_modifier("approx") {
         let (xlo, xhi) = b.finite_range.unwrap_or((Dy::ZERO, env.fmt.max_finite()));
         let sfu = sfu_envelope(SfuOp::SqrtF32, xlo, xhi, env.ftz);
         out = pad_sfu_envelope(out, sfu.rel_err, sfu.abs_err, true);
+        out.err = out
+            .err
+            .map(|e| e.compose_local_error(sfu.rel_err, sfu.abs_err));
+        return out.clamp_to_format_overflow(env.fmt, FloatRoundMode::Rn, false);
     }
     out.round_to_format(env.fmt, env.rmode, env.ftz, false)
 }
@@ -1319,11 +2101,13 @@ pub(super) fn transfer_rsqrt(
     st: &BlockState,
     fmt: FloatFormat,
     ftz: bool,
+    basis: Option<&SpecBasis>,
+    new_rsqrt_lbs: &mut Option<BTreeMap<String, RsqrtSqBound>>,
 ) -> FloatInterval {
     let Some(src) = inst.operands.get(1) else {
         return FloatInterval::unknown();
     };
-    let b = eval_float_operand(src, fmt, st);
+    let b = eval_float_operand(src, fmt, st, basis).apply_input_ftz(fmt, ftz);
     let min_norm = min_pos_normal_for(inst);
     let Some(lo) = b.pos_lb(min_norm) else {
         return FloatInterval::unknown();
@@ -1341,6 +2125,12 @@ pub(super) fn transfer_rsqrt(
     } else {
         Dy::ZERO
     };
+    let b_finite = b.is_strictly_finite();
+    let err = if b_finite {
+        b.err.and_then(|eb| err_rsqrt_unrounded(eb, lo))
+    } else {
+        None
+    };
     let mut out = FloatInterval {
         finite_range: Some((r_lo, r_hi)),
         intrinsic_pos_inf: false,
@@ -1351,11 +2141,56 @@ pub(super) fn transfer_rsqrt(
         overflow_nan: b.overflow_nan,
         unbounded_params: b.unbounded_params,
         is_neg_sentinel: false,
+        ex2_pos_inf_min_ideal_exp: None,
+        err,
     };
     let xhi = b.finite_range.map_or(fmt.max_finite(), |(_, h)| h);
     let sfu = sfu_envelope(SfuOp::RsqrtF32, lo, xhi, ftz);
     out = pad_sfu_envelope(out, sfu.rel_err, sfu.abs_err, true);
-    out.round_to_format(fmt, FloatRoundMode::Rn, ftz, false)
+    out.err = out
+        .err
+        .map(|e| e.compose_local_error(sfu.rel_err, sfu.abs_err));
+
+    // Propagate square-dominance lower bounds `u_hw + sub_hw >= c_hw * x_hw^2` into
+    // `|x_hw * rsqrt_hw(u_hw)| <= hw_slope + |x_hw|_max * sfu_abs` and ideal `<= 1 / sqrt(c_ideal)`.
+    if let Operand::Reg(sr) = src
+        && let Some(lbs) = st.sq_sum_lbs.get(sr)
+        && b_finite
+    {
+        let sfu_scale = Dy::ONE.add_up(sfu.rel_err);
+        let b_ideal_pos = b.err.is_some_and(|eb| eb.ideal_lo > Dy::ZERO);
+        let mut derived = BTreeMap::new();
+        for (x, &lb) in lbs {
+            let ratio_sqrt = lb
+                .sub_hw
+                .div_up(lo)
+                .and_then(|s| Dy::ONE.add_up(s).div_up(lb.c_hw))
+                .and_then(Dy::sqrt_up);
+            if let Some(sqrt_ratio) = ratio_sqrt {
+                let hw_slope = sfu_scale.mul_up(sqrt_ratio).cap_up(MAX_MANTISSA_BITS);
+                let ideal_bound = if b_ideal_pos {
+                    lb.c_ideal
+                        .and_then(|ci| ci.sqrt_down().and_then(|sc| Dy::ONE.div_up(sc)))
+                        .map(|v| v.cap_up(MAX_MANTISSA_BITS))
+                } else {
+                    None
+                };
+                derived.insert(
+                    x.clone(),
+                    RsqrtSqBound {
+                        hw_slope,
+                        sfu_abs: sfu.abs_err,
+                        ideal_bound,
+                    },
+                );
+            }
+        }
+        if !derived.is_empty() {
+            *new_rsqrt_lbs = Some(derived);
+        }
+    }
+
+    out.clamp_to_format_overflow(fmt, FloatRoundMode::Rn, false)
 }
 
 pub(super) fn transfer_ex2(
@@ -1363,26 +2198,44 @@ pub(super) fn transfer_ex2(
     st: &BlockState,
     fmt: FloatFormat,
     ftz: bool,
+    basis: Option<&SpecBasis>,
     new_tag: &mut Option<SoftmaxTag>,
 ) -> FloatInterval {
     let Some(src) = inst.operands.get(1) else {
         return FloatInterval::unknown();
     };
-    let b = eval_float_operand(src, fmt, st);
+    let b = eval_float_operand(src, fmt, st, basis).apply_input_ftz(fmt, ftz);
     if let Operand::Reg(sr) = src {
         match st.tags.get(sr) {
-            Some(SoftmaxTag::AlphaDiff { m_new }) => {
+            Some(SoftmaxTag::AlphaDiff {
+                m_new,
+                log2e_scale_rel,
+            }) => {
                 *new_tag = Some(SoftmaxTag::Alpha {
                     m_new: m_new.clone(),
+                    ex2_fmt: fmt,
+                    ex2_ftz: ftz,
+                    log2e_scale_rel: *log2e_scale_rel,
                 });
             }
-            Some(SoftmaxTag::ProbDiff { m_new, score }) => {
+            Some(SoftmaxTag::ProbDiff {
+                m_new,
+                score,
+                log2e_scale_rel,
+                score_max_err,
+            }) => {
                 let mut covered_scores = BTreeSet::new();
                 covered_scores.insert(score.clone());
                 *new_tag = Some(SoftmaxTag::Prob {
                     m_new: m_new.clone(),
                     covered_scores,
                     covered_shfl_masks: BTreeSet::new(),
+                    ex2_fmt: fmt,
+                    ex2_ftz: ftz,
+                    log2e_scale_rel: *log2e_scale_rel,
+                    num_terms: 1,
+                    red_depth: 0,
+                    score_max_err: *score_max_err,
                 });
             }
             _ => {}
@@ -1390,6 +2243,7 @@ pub(super) fn transfer_ex2(
     }
 
     let b_may_neg_inf = b.may_neg_inf();
+    let b_exact_neg_inf_only = b.intrinsic_neg_inf && !b.overflow_neg_inf;
     let mut out = FloatInterval {
         finite_range: None,
         intrinsic_pos_inf: b.intrinsic_pos_inf,
@@ -1398,8 +2252,10 @@ pub(super) fn transfer_ex2(
         overflow_neg_inf: false,
         intrinsic_nan: b.intrinsic_nan,
         overflow_nan: b.overflow_nan,
-        unbounded_params: b.unbounded_params,
+        unbounded_params: b.unbounded_params.clone(),
         is_neg_sentinel: false,
+        ex2_pos_inf_min_ideal_exp: None,
+        err: None,
     };
     let ov_exp = match fmt {
         FloatFormat::F16 => Dy::from_int(16),
@@ -1408,22 +2264,27 @@ pub(super) fn transfer_ex2(
     if b_may_neg_inf {
         out.finite_range = Some((Dy::ZERO, Dy::ZERO));
     }
+    let mut overflowed_pos = false;
     if let Some((lo, hi)) = b.finite_range {
         let y_lo = dy_ex2_down(lo);
         if hi >= ov_exp {
+            overflowed_pos = true;
             out.mark_overflow_pos_inf();
             out.finite_range = join_finite_ranges(out.finite_range, Some((y_lo, fmt.max_finite())));
         } else if let Some(y_hi) = dy_ex2_up(hi) {
             out.finite_range = join_finite_ranges(out.finite_range, Some((y_lo, y_hi)));
         } else {
+            overflowed_pos = true;
             out.mark_overflow_pos_inf();
             out.finite_range = join_finite_ranges(out.finite_range, Some((y_lo, fmt.max_finite())));
         }
     }
-    if new_tag.is_some() && !out.intrinsic_nan {
+    let clamp_unit = new_tag.is_some() && !out.intrinsic_nan;
+    if clamp_unit {
         // `ex2(m_old - m_new)` and `ex2(score - m_new)` have non-positive input => output in `[0, 1]`.
         out.intrinsic_pos_inf = false;
         out.overflow_pos_inf = false;
+        overflowed_pos = false;
         if let Some((lo, hi)) = out.finite_range {
             out.finite_range = Some((lo.clamp(Dy::ZERO, Dy::ONE), hi.clamp(Dy::ZERO, Dy::ONE)));
         } else {
@@ -1435,12 +2296,56 @@ pub(super) fn transfer_ex2(
         FloatFormat::Bf16 => SfuOp::Ex2Bf16,
         _ => SfuOp::Ex2F32,
     };
-    if new_tag.is_none() {
-        let (xlo, xhi) = b
-            .finite_range
-            .unwrap_or((fmt.max_finite().neg(), fmt.max_finite()));
-        let sfu = sfu_envelope(sfu_op, xlo, xhi, ftz);
-        out = pad_sfu_envelope(out, sfu.rel_err, sfu.abs_err, true);
+    let (xlo, xhi) = b
+        .finite_range
+        .unwrap_or((fmt.max_finite().neg(), fmt.max_finite()));
+    let sfu = sfu_envelope(sfu_op, xlo, xhi, ftz);
+
+    // Compute unrounded `ex2` error envelope and compose SFU accuracy envelope.
+    if b.is_exact_neg_inf() {
+        out.err = Some(ErrorEnvelope::exact(Dy::ZERO, Dy::ZERO));
+    } else if is_finite_or_exact_neg_inf(&b)
+        && let Some(be) = b.err
+    {
+        let mut unrounded_err = if overflowed_pos && fmt == FloatFormat::F32 {
+            // Finite branch (`z < 128`) relative bound `mu = 2^(E_a) - 1`; `+Inf` branch tracked
+            // by `ex2_pos_inf_min_ideal_exp = Some(127 - E_a)` whenever `z_min > 0`.
+            let z_min = Dy::from_int(127).sub_down(be.max_abs_err);
+            if z_min > Dy::ZERO {
+                dy_ex2_up(be.max_abs_err).map(|v| {
+                    let mu = v.sub_up(Dy::ONE);
+                    let y_lo = dy_ex2_down(be.ideal_lo);
+                    let y_hi = fmt.max_finite();
+                    out.ex2_pos_inf_min_ideal_exp = Some(z_min);
+                    ErrorEnvelope {
+                        ideal_lo: y_lo,
+                        ideal_hi: y_hi,
+                        mag_lo: y_lo,
+                        mag_hi: y_hi,
+                        exact_rel: mu,
+                        exact_abs: Dy::ZERO,
+                        mag_rel: mu,
+                        mag_abs: Dy::ZERO,
+                        max_abs_err: mu.mul_up(y_hi),
+                    }
+                    .tighten()
+                })
+            } else {
+                None
+            }
+        } else {
+            err_ex2_unrounded(be, xhi, clamp_unit)
+        };
+        if b_may_neg_inf && b_exact_neg_inf_only {
+            unrounded_err = unrounded_err
+                .map(|e| ErrorEnvelope::join(e, ErrorEnvelope::exact(Dy::ZERO, Dy::ZERO)));
+        }
+        out.err = unrounded_err.map(|e| e.compose_local_error(sfu.rel_err, sfu.abs_err));
+    }
+
+    out = pad_sfu_envelope(out, sfu.rel_err, sfu.abs_err, true);
+    if clamp_unit && let Some((lo, hi)) = out.finite_range {
+        out.finite_range = Some((lo.clamp(Dy::ZERO, Dy::ONE), hi.clamp(Dy::ZERO, Dy::ONE)));
     }
     out.clamp_to_format_overflow(fmt, FloatRoundMode::Rn, false)
 }
@@ -1450,11 +2355,12 @@ pub(super) fn transfer_lg2(
     st: &BlockState,
     fmt: FloatFormat,
     ftz: bool,
+    basis: Option<&SpecBasis>,
 ) -> FloatInterval {
     let Some(src) = inst.operands.get(1) else {
         return FloatInterval::unknown();
     };
-    let b = eval_float_operand(src, fmt, st);
+    let b = eval_float_operand(src, fmt, st, basis).apply_input_ftz(fmt, ftz);
     let min_norm = min_pos_normal_for(inst);
     let min_allowed = if ftz { min_norm } else { Dy::pow2(-149) };
     let Some(lo) = b.pos_lb(min_allowed) else {
@@ -1465,6 +2371,11 @@ pub(super) fn transfer_lg2(
         .finite_range
         .and_then(|(_, hi)| dy_lg2_up(hi))
         .unwrap_or(widen_sentinel_pos());
+    let err = if b.is_strictly_finite() {
+        b.err.and_then(|eb| err_lg2_unrounded(eb, lo))
+    } else {
+        None
+    };
     let mut out = FloatInterval {
         finite_range: Some((l_lo, l_hi)),
         intrinsic_pos_inf: b.intrinsic_pos_inf,
@@ -1475,13 +2386,18 @@ pub(super) fn transfer_lg2(
         overflow_nan: b.overflow_nan,
         unbounded_params: b.unbounded_params,
         is_neg_sentinel: false,
+        ex2_pos_inf_min_ideal_exp: None,
+        err,
     };
     let (xlo, xhi) = b
         .finite_range
         .unwrap_or((lo, FloatFormat::F32.max_finite()));
     let sfu = sfu_envelope(SfuOp::Lg2F32, xlo, xhi, ftz);
     out = pad_sfu_envelope(out, sfu.rel_err, sfu.abs_err, false);
-    out.round_to_format(FloatFormat::F32, FloatRoundMode::Rn, ftz, false)
+    out.err = out
+        .err
+        .map(|e| e.compose_local_error(sfu.rel_err, sfu.abs_err));
+    out.clamp_to_format_overflow(FloatFormat::F32, FloatRoundMode::Rn, false)
 }
 
 pub(super) fn transfer_tanh(
@@ -1489,11 +2405,12 @@ pub(super) fn transfer_tanh(
     st: &BlockState,
     fmt: FloatFormat,
     ftz: bool,
+    basis: Option<&SpecBasis>,
 ) -> FloatInterval {
     let Some(src) = inst.operands.get(1) else {
         return FloatInterval::unknown();
     };
-    let b = eval_float_operand(src, fmt, st);
+    let b = eval_float_operand(src, fmt, st, basis).apply_input_ftz(fmt, ftz);
     // `tanh` maps `(-Inf, +Inf)` monotonically onto `[-1, 1]`; only `NaN` yields `NaN`.
     let mut lo = Dy::ONE;
     let mut hi = Dy::ONE.neg();
@@ -1530,6 +2447,12 @@ pub(super) fn transfer_tanh(
         .add_up(sfu.abs_err)
         .add_up(hi.abs().mul_up(sfu.rel_err))
         .min(Dy::ONE);
+    let err = if b.is_strictly_finite() {
+        b.err
+            .map(|eb| err_tanh_unrounded(eb).compose_local_error(sfu.rel_err, sfu.abs_err))
+    } else {
+        None
+    };
     let mut out = FloatInterval {
         finite_range: Some((pad_lo, pad_hi)),
         intrinsic_pos_inf: false,
@@ -1540,18 +2463,36 @@ pub(super) fn transfer_tanh(
         overflow_nan: b.overflow_nan,
         unbounded_params: b.unbounded_params,
         is_neg_sentinel: false,
+        ex2_pos_inf_min_ideal_exp: None,
+        err,
     };
     out.enforce_invariants();
     out
 }
 
-pub(super) fn transfer_trig(inst: &PtxInst, st: &BlockState, fmt: FloatFormat) -> FloatInterval {
+pub(super) fn transfer_trig(
+    inst: &PtxInst,
+    st: &BlockState,
+    fmt: FloatFormat,
+    basis: Option<&SpecBasis>,
+) -> FloatInterval {
     let Some(src) = inst.operands.get(1) else {
         return FloatInterval::unknown();
     };
-    let b = eval_float_operand(src, fmt, st);
+    let ftz = inst.has_modifier("ftz");
+    let b = eval_float_operand(src, fmt, st, basis).apply_input_ftz(fmt, ftz);
     let b_may_intrinsic_inf = b.may_intrinsic_inf();
     let b_may_any_inf = b.may_pos_inf() || b.may_neg_inf();
+    let is_sin = inst.opcode == "sin";
+    let err = if b.is_strictly_finite()
+        && let (Some((xlo, xhi)), Some(eb)) = (b.finite_range, b.err)
+    {
+        let sfu_op = if is_sin { SfuOp::SinF32 } else { SfuOp::CosF32 };
+        let sfu = sfu_envelope(sfu_op, xlo, xhi, ftz);
+        Some(err_trig_unrounded(eb, is_sin).compose_local_error(sfu.rel_err, sfu.abs_err))
+    } else {
+        None
+    };
     let mut out = FloatInterval {
         finite_range: Some((Dy::ONE.neg(), Dy::ONE)),
         intrinsic_pos_inf: false,
@@ -1562,17 +2503,25 @@ pub(super) fn transfer_trig(inst: &PtxInst, st: &BlockState, fmt: FloatFormat) -
         overflow_nan: b.overflow_nan,
         unbounded_params: b.unbounded_params,
         is_neg_sentinel: false,
+        ex2_pos_inf_min_ideal_exp: None,
+        err,
     };
     if b_may_intrinsic_inf {
         out.intrinsic_nan = true;
+        out.err = None;
     } else if b_may_any_inf {
         out.mark_overflow_nan();
+        out.err = None;
     }
     out.enforce_invariants();
     out
 }
 
-pub(super) fn transfer_bitwise_float_idiom(inst: &PtxInst, st: &BlockState) -> RegVal {
+pub(super) fn transfer_bitwise_float_idiom(
+    inst: &PtxInst,
+    st: &BlockState,
+    basis: Option<&SpecBasis>,
+) -> RegVal {
     let (Some(a), Some(b)) = (inst.operands.get(1), inst.operands.get(2)) else {
         return RegVal::Unknown;
     };
@@ -1582,7 +2531,7 @@ pub(super) fn transfer_bitwise_float_idiom(inst: &PtxInst, st: &BlockState) -> R
                 && let RegVal::Packed {
                     dtype: SpecDType::Bf16,
                     est,
-                } = eval_operand_reg_val(a, st)
+                } = eval_operand_reg_val(a, st, basis)
             {
                 return RegVal::Scalar {
                     fmt: FloatFormat::F32,
@@ -1596,7 +2545,7 @@ pub(super) fn transfer_bitwise_float_idiom(inst: &PtxInst, st: &BlockState) -> R
                 && let RegVal::Packed {
                     dtype: dt @ (SpecDType::Bf16 | SpecDType::F16),
                     est,
-                } = eval_operand_reg_val(a, st)
+                } = eval_operand_reg_val(a, st, basis)
             {
                 return RegVal::Packed { dtype: dt, est };
             }
@@ -1608,7 +2557,7 @@ pub(super) fn transfer_bitwise_float_idiom(inst: &PtxInst, st: &BlockState) -> R
                 _ => return RegVal::Unknown,
             };
             let mask32 = mask & 0xffff_ffff;
-            match (op, mask32, eval_operand_reg_val(src_op, st)) {
+            match (op, mask32, eval_operand_reg_val(src_op, st, basis)) {
                 (
                     "xor",
                     0x8000_0000,
@@ -1677,168 +2626,4 @@ fn pad_sfu_envelope(
         est.finite_range = Some((new_lo, new_hi));
     }
     est
-}
-
-pub(in super::super) fn prob_covers_max_of(
-    m_new: &str,
-    covered_scores: &BTreeSet<String>,
-    covered_shfl_masks: &BTreeSet<u32>,
-    st: &BlockState,
-) -> bool {
-    let Some(SoftmaxTag::MaxOf {
-        required_scores,
-        required_shfl_masks,
-        ..
-    }) = st.tags.get(m_new)
-    else {
-        return false;
-    };
-    covered_scores == required_scores && required_shfl_masks.is_subset(covered_shfl_masks)
-}
-
-/// Validates whether `l_old` and `m_new` satisfy the online-softmax denominator base invariant.
-/// Under explicit `ValueRange` bounds, finite sentinels `m_0` (read from `m_old_st`) must satisfy
-/// `m_0.hi <= score_lo` so at least one `score - m_new == 0` term guarantees `l_new >= 1.0`.
-pub(in super::super) fn online_softmax_l_init_valid(
-    lb: &FloatInterval,
-    m_new: &str,
-    fmt: FloatFormat,
-    st: &BlockState,
-    m_old_st: &BlockState,
-    ctx: &TransferCtx<'_>,
-) -> bool {
-    if lb.pos_lb(Dy::ONE).is_some() {
-        return true;
-    }
-    if !lb.non_neg() {
-        return false;
-    }
-    let Some(mb) = reg_float_est(st, m_new, fmt) else {
-        return false;
-    };
-    if !ctx.spec.has_explicit_numerics_bounds() {
-        return mb.is_neg_sentinel;
-    }
-    let Some(SoftmaxTag::MaxOf {
-        m_old, score_lo, ..
-    }) = st.tags.get(m_new)
-    else {
-        return false;
-    };
-    let Some(m_old_reg) = m_old else {
-        return mb.is_neg_sentinel;
-    };
-    let Some(m_old_est) = reg_float_est(m_old_st, m_old_reg, fmt) else {
-        return false;
-    };
-    if m_old_est.is_pure_neg_inf() {
-        return true;
-    }
-    if let (Some((_, m0_hi)), Some(s_lo)) = (m_old_est.finite_range, *score_lo) {
-        return !m_old_est.may_pos_inf() && !m_old_est.may_be_nan() && m0_hi <= s_lo;
-    }
-    false
-}
-
-#[allow(clippy::too_many_arguments)]
-fn try_online_softmax_denom_fma(
-    a: &Operand,
-    b: &Operand,
-    c: &Operand,
-    ba: &FloatInterval,
-    bb: &FloatInterval,
-    bc: &FloatInterval,
-    st: &BlockState,
-    ctx: &TransferCtx<'_>,
-    env: FloatOpEnv,
-) -> Option<FloatInterval> {
-    let Operand::Reg(rc) = c else {
-        return None;
-    };
-    let SoftmaxTag::Prob {
-        m_new: m_p,
-        covered_scores,
-        covered_shfl_masks,
-    } = st.tags.get(rc)?
-    else {
-        return None;
-    };
-    if !prob_covers_max_of(m_p, covered_scores, covered_shfl_masks, st) {
-        return None;
-    }
-    let (Operand::Reg(ra), Operand::Reg(rb)) = (a, b) else {
-        return None;
-    };
-    let check_pair =
-        |l_reg: &str, l_est: &FloatInterval, alpha_reg: &str, alpha_est: &FloatInterval| {
-            if let Some(SoftmaxTag::Alpha { m_new: m_a }) = st.tags.get(alpha_reg)
-                && m_a == m_p
-                && online_softmax_l_init_valid(l_est, m_a, env.fmt, st, st, ctx)
-            {
-                let prod = eval_real_mul_unrounded(
-                    &Operand::Reg(l_reg.to_string()),
-                    &Operand::Reg(alpha_reg.to_string()),
-                    l_est,
-                    alpha_est,
-                );
-                let mut sum = eval_add_est(&prod, bc, env.fmt, env.rmode, env.ftz);
-                if !sum.intrinsic_nan {
-                    // `l_new = l_old * alpha + p >= 1.0` whenever `m_new` is attained by a covered score.
-                    let hi = sum.finite_range.map_or(Dy::ONE, |(_, h)| h.max(Dy::ONE));
-                    sum.finite_range = Some((Dy::ONE, hi));
-                    sum.intrinsic_neg_inf = false;
-                    sum.overflow_neg_inf = false;
-                    if !ctx.spec.has_explicit_numerics_bounds() {
-                        sum.overflow_nan = false;
-                    }
-                }
-                return Some(sum);
-            }
-            None
-        };
-    check_pair(ra, ba, rb, bb).or_else(|| check_pair(rb, bb, ra, ba))
-}
-
-fn try_online_softmax_denom_add(
-    a: &Operand,
-    b: &Operand,
-    ba: &FloatInterval,
-    bb: &FloatInterval,
-    st: &BlockState,
-    ctx: &TransferCtx<'_>,
-    env: FloatOpEnv,
-) -> Option<FloatInterval> {
-    let (Operand::Reg(ra), Operand::Reg(rb)) = (a, b) else {
-        return None;
-    };
-    let check_pair = |scaled_reg: &str, p_reg: &str| {
-        if let (
-            Some(SoftmaxTag::ScaledDenom {
-                m_new: m_a,
-                l_was_valid: true,
-            }),
-            Some(SoftmaxTag::Prob {
-                m_new: m_p,
-                covered_scores,
-                covered_shfl_masks,
-            }),
-        ) = (st.tags.get(scaled_reg), st.tags.get(p_reg))
-            && m_a == m_p
-            && prob_covers_max_of(m_p, covered_scores, covered_shfl_masks, st)
-        {
-            let mut sum = eval_add_est(ba, bb, env.fmt, env.rmode, env.ftz);
-            if !sum.intrinsic_nan {
-                let hi = sum.finite_range.map_or(Dy::ONE, |(_, h)| h.max(Dy::ONE));
-                sum.finite_range = Some((Dy::ONE, hi));
-                sum.intrinsic_neg_inf = false;
-                sum.overflow_neg_inf = false;
-                if !ctx.spec.has_explicit_numerics_bounds() {
-                    sum.overflow_nan = false;
-                }
-            }
-            return Some(sum);
-        }
-        None
-    };
-    check_pair(ra, rb).or_else(|| check_pair(rb, ra))
 }

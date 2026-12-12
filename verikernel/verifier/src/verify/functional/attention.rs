@@ -19,16 +19,7 @@ const LOG2_E_F32: f32 = std::f32::consts::LOG2_E;
 const LN_2_F32: f32 = std::f32::consts::LN_2;
 
 fn approx_f32(a: f32, b: f32) -> bool {
-    if a == b {
-        return true;
-    }
-    if !a.is_finite() || !b.is_finite() {
-        return false;
-    }
-    if a == 0.0 || b == 0.0 {
-        return false;
-    }
-    (a - b).abs() <= a.abs().max(b.abs()) * 1e-4
+    super::canon::SpecBasis::matches_f32_ulp2(a, b)
 }
 
 fn expr_as_f32(e: &TensorExpr) -> Option<f32> {
@@ -227,7 +218,7 @@ pub(super) fn verify_attention_lifted_qf_ufnra(
             q_name,
             k_name,
             v_name,
-            spec_scale,
+            *scale,
             *causal,
             *swa_window,
             *score_softcap,
@@ -424,13 +415,13 @@ pub(super) fn verify_attention_lifted_qf_ufnra(
                     return false;
                 }
                 let inner = extract_inner_tanh_scale(se).unwrap_or(1.0);
-                approx_f32(inner * (cap as f32), spec_scale)
+                approx_f32(inner, (*scale / cap) as f32)
             } else {
                 let score_scale = extract_mul_scale(se).unwrap_or(1.0);
                 if ex2_uses_log2e {
                     approx_f32(score_scale, spec_scale)
                 } else {
-                    approx_f32(score_scale, spec_scale * LOG2_E_F32)
+                    approx_f32(score_scale, (*scale * std::f64::consts::LOG2_E) as f32)
                 }
             }
         });
@@ -441,7 +432,7 @@ pub(super) fn verify_attention_lifted_qf_ufnra(
             line: max_line,
             message: format!(
                 "Attention score `{score_reg}` does not compute `(q*k)` with exact base-e scaling `scale * log2(e)` (expected {})",
-                spec_scale * LOG2_E_F32
+                (*scale * std::f64::consts::LOG2_E) as f32
             ),
             witness: BTreeMap::new(),
         });
@@ -550,7 +541,7 @@ fn verify_mma_tiled_flash_attention(
     q_name: &str,
     k_name: &str,
     v_name: &str,
-    spec_scale: f32,
+    scale_f64: f64,
     causal: bool,
     swa_window: Option<u32>,
     score_softcap: Option<f64>,
@@ -732,7 +723,7 @@ fn verify_mma_tiled_flash_attention(
                 body_insts,
                 lowered,
                 v_name,
-                spec_scale,
+                scale_f64,
                 score_softcap,
                 m_old_reg,
                 m_new_reg,
@@ -777,7 +768,7 @@ fn verify_mma_tiled_flash_attention(
                 line: max_line,
                 message: format!(
                     "MMA FlashAttention row `{l_reg}` score/ex2 dataflow lacks consistent `scale * log2(e)` factor ({}) or softcap tanh",
-                    spec_scale * LOG2_E_F32
+                    (scale_f64 * std::f64::consts::LOG2_E) as f32
                 ),
                 witness: BTreeMap::new(),
             });
@@ -900,7 +891,7 @@ fn lift_mma_row_recurrence(
     body_insts: &[&PtxInst],
     lowered: &LoweredKernel,
     v_name: &str,
-    spec_scale: f32,
+    scale_f64: f64,
     score_softcap: Option<f64>,
     m_old_reg: &str,
     m_new_reg: &str,
@@ -1091,16 +1082,16 @@ fn lift_mma_row_recurrence(
                 {
                     let next_st = match st_prev {
                         MmaScoreState::Raw => {
+                            let spec_scale = scale_f64 as f32;
                             if let Some(cap) = score_softcap {
-                                let cap_f = cap as f32;
-                                if approx_f32(c, spec_scale / cap_f) {
+                                if approx_f32(c, (scale_f64 / cap) as f32) {
                                     Some(MmaScoreState::SoftcapPreTanh)
                                 } else if approx_f32(c, spec_scale) {
                                     Some(MmaScoreState::ScaledE)
                                 } else {
                                     None
                                 }
-                            } else if approx_f32(c, spec_scale * LOG2_E_F32) {
+                            } else if approx_f32(c, (scale_f64 * std::f64::consts::LOG2_E) as f32) {
                                 Some(MmaScoreState::ScaledLog2E)
                             } else if approx_f32(c, spec_scale) {
                                 Some(MmaScoreState::ScaledE)
@@ -1110,7 +1101,7 @@ fn lift_mma_row_recurrence(
                         }
                         MmaScoreState::ScaledE => {
                             if let Some(cap) = score_softcap {
-                                if approx_f32(c, 1.0 / (cap as f32)) {
+                                if approx_f32(c, (1.0 / cap) as f32) {
                                     Some(MmaScoreState::SoftcapPreTanh)
                                 } else {
                                     None

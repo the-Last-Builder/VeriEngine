@@ -121,10 +121,10 @@ fn verify_clean_sim_parity(name: &str, ptx: &str, spec: &OpSpec, launch: &Launch
             } => {
                 let mut total_elems: usize = 1;
                 for tok in shape {
-                    let d = tok
-                        .trim()
-                        .parse::<usize>()
-                        .unwrap_or_else(|_| *dims.get(tok.trim()).expect("dim"));
+                    let d = ShapeDimExpr::parse(tok.trim())
+                        .expect("shape dim expr")
+                        .eval(&dims)
+                        .expect("dim");
                     total_elems *= d;
                 }
                 let elem_b = dtype.elem_bytes() as usize;
@@ -324,8 +324,8 @@ fn adversarial_red_blue_corpus_dual_smt_z3_and_cvc5() {
         serde_json::from_str(&manifest_raw).expect("parse adversarial manifest.json");
     assert_eq!(
         entries.len(),
-        34,
-        "expected 34 red/blue adversarial corpus pairs"
+        38,
+        "expected 38 red/blue adversarial corpus pairs"
     );
 
     let cfg = VerifyConfig::all_domains(SolverMode::Dual);

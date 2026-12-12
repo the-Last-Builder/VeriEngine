@@ -19,42 +19,9 @@ use crate::ptx::ast::{Operand, PtxInst};
 use crate::ptx::cfg::{CanonicalLoopShape, Cfg, Terminator, inst_at};
 use crate::ptx::lower::{LoopHeaderMeta, LoweredKernel, TmaSiteMeta};
 use crate::spec::{BlockQuantFormat, OpSpec, SpecDType};
+use crate::verify::SmemSpan;
 use std::collections::{BTreeMap, BTreeSet};
 use verikernel_core::ir::{AtomicOp, CmpOp, LinearCmp, LinearExpr, SwizzleKind};
-
-/// Byte span `[start, end)` within a shared-memory region (`None` = whole region).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct SmemSpan {
-    range: Option<(i64, i64)>,
-}
-
-impl SmemSpan {
-    fn whole() -> Self {
-        Self { range: None }
-    }
-
-    fn bytes(start: i64, len: i64) -> Self {
-        Self {
-            range: Some((start, start.saturating_add(len.max(1)))),
-        }
-    }
-
-    fn overlaps(&self, other: &Self) -> bool {
-        match (self.range, other.range) {
-            (Some((a0, a1)), Some((b0, b1))) => a0 < b1 && b0 < a1,
-            _ => true,
-        }
-    }
-
-    fn union_with(&self, other: &Self) -> Self {
-        match (self.range, other.range) {
-            (Some((a0, a1)), Some((b0, b1))) => Self {
-                range: Some((a0.min(b0), a1.max(b1))),
-            },
-            _ => Self::whole(),
-        }
-    }
-}
 
 /// Slice-scoped shared-memory content entry (allows disjoint slices inside `.extern .shared` arenas).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2983,10 +2950,23 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                         expr_unary(UnaryMathOp::RoundTo(SpecDType::F16), hi_raw),
                     )
                 } else if inst.has_modifier("ue8m0x2") {
-                    (
-                        lift_quant_scale(lo_raw, BlockQuantFormat::Mxfp8Ue8m0B32),
-                        lift_quant_scale(hi_raw, BlockQuantFormat::Mxfp8Ue8m0B32),
-                    )
+                    if inst.has_modifier("rp") {
+                        (
+                            lift_quant_scale(lo_raw, BlockQuantFormat::Mxfp8Ue8m0B32),
+                            lift_quant_scale(hi_raw, BlockQuantFormat::Mxfp8Ue8m0B32),
+                        )
+                    } else {
+                        (
+                            TensorExpr::Opaque(
+                                "ue8m0x2 scale conversion requires .rp rounding modifier"
+                                    .to_string(),
+                            ),
+                            TensorExpr::Opaque(
+                                "ue8m0x2 scale conversion requires .rp rounding modifier"
+                                    .to_string(),
+                            ),
+                        )
+                    }
                 } else {
                     (
                         lift_e4m3_quant_or_round(lo_raw),
@@ -3041,10 +3021,18 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                         sv.expr,
                     )),
                     "e4m3" => RegState::from_expr(lift_e4m3_quant_or_round(sv.expr)),
-                    "ue8m0" | "ue8m0x2" => RegState::from_expr(lift_quant_scale(
-                        sv.expr,
-                        BlockQuantFormat::Mxfp8Ue8m0B32,
-                    )),
+                    "ue8m0" | "ue8m0x2" => {
+                        if inst.has_modifier("rp") {
+                            RegState::from_expr(lift_quant_scale(
+                                sv.expr,
+                                BlockQuantFormat::Mxfp8Ue8m0B32,
+                            ))
+                        } else {
+                            RegState::from_expr(TensorExpr::Opaque(
+                                "ue8m0 scale conversion requires .rp rounding modifier".to_string(),
+                            ))
+                        }
+                    }
                     "ue4m3" => RegState::from_expr(lift_quant_scale(
                         sv.expr,
                         BlockQuantFormat::Nvfp4Ue4m3B16,
@@ -3599,7 +3587,8 @@ fn lift_quant_scale(expr: TensorExpr, format: BlockQuantFormat) -> TensorExpr {
         BlockQuantFormat::Mxfp8Ue8m0B32 => 448.0_f64,
         BlockQuantFormat::Nvfp4Ue4m3B16 => 6.0_f64,
     };
-    let approx = |v: f64, target: f64| (v - target).abs() <= target.abs() * 1e-4;
+    let approx =
+        |v: f64, target: f64| super::canon::SpecBasis::matches_f32_ulp2(v as f32, target as f32);
     let strip_max = |e: TensorExpr| -> Option<TensorExpr> {
         match e {
             TensorExpr::Binary {

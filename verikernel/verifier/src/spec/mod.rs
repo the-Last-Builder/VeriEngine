@@ -7,7 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use verikernel_core::ir::{DType, TargetArch};
 
-pub use eval::{ConcreteInputs, EvalError, eval_op_spec, eval_op_spec_encoded};
+pub use eval::{
+    ConcreteInputs, EvalError, EvalOutputWithMagnitude, eval_op_spec, eval_op_spec_encoded,
+    eval_op_spec_with_magnitude,
+};
 
 /// Immutable mathematical and framing specification owned by the operator author.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

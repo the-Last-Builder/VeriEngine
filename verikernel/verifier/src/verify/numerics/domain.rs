@@ -1,8 +1,12 @@
 //! Outward-rounded dyadic floating-point abstract domain, typed register values,
-//! integer range bounds, slice-aware shared-memory summaries, and online-softmax tags.
+//! integer range bounds, slice-aware shared-memory summaries, and square-dominance bounds.
 
+use super::error::ErrorEnvelope;
+use super::softmax::SoftmaxTag;
 use crate::hw_numerics::{Dy, FloatFormat, FloatRoundMode, MAX_MANTISSA_BITS};
 use crate::spec::SpecDType;
+pub(super) use crate::verify::SmemSpan;
+use crate::verify::functional::canon::SpecBasis;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Widening cap sentinel (`2^1024`) guaranteeing finite ascending chain height on unbounded loops.
@@ -202,6 +206,12 @@ pub(super) struct FloatInterval {
     pub(super) unbounded_params: BTreeSet<String>,
     /// True if initialized to `-Inf` or a finite negative sentinel (`<= -1e10`), preserved across `max`.
     pub(super) is_neg_sentinel: bool,
+    /// Lower bound `z_min > 0` on the ideal exponent `z*` whenever `+Inf` on this interval arose
+    /// solely from `ex2(z)` overflow or `c + ex2(z)` with `c >= 0, c* >= 0`, proving `b* >= 2^z_min`
+    /// on the `+Inf` branch for downstream `div`/`rcp`.
+    pub(super) ex2_pos_inf_min_ideal_exp: Option<Dy>,
+    /// Outward-rounded pointwise affine error envelope (`None` = unknown/unbounded error).
+    pub(super) err: Option<ErrorEnvelope>,
 }
 
 impl FloatInterval {
@@ -216,6 +226,8 @@ impl FloatInterval {
             overflow_nan: false,
             unbounded_params: BTreeSet::new(),
             is_neg_sentinel: false,
+            ex2_pos_inf_min_ideal_exp: None,
+            err: None,
         }
     }
 
@@ -233,10 +245,16 @@ impl FloatInterval {
             overflow_nan: false,
             unbounded_params: BTreeSet::new(),
             is_neg_sentinel: hi <= neg_sentinel_threshold(),
+            ex2_pos_inf_min_ideal_exp: None,
+            err: Some(ErrorEnvelope::exact(lo, hi)),
         }
     }
 
     pub(super) fn from_f32_bits(bits: u32) -> Self {
+        Self::from_f32_bits_with_basis(bits, None)
+    }
+
+    pub(super) fn from_f32_bits_with_basis(bits: u32, basis: Option<&SpecBasis>) -> Self {
         let exp = (bits >> 23) & 0xff;
         let frac = bits & 0x007f_ffff;
         let neg = (bits >> 31) != 0;
@@ -252,6 +270,8 @@ impl FloatInterval {
                     overflow_nan: false,
                     unbounded_params: BTreeSet::new(),
                     is_neg_sentinel: false,
+                    ex2_pos_inf_min_ideal_exp: None,
+                    err: None,
                 };
             }
             return if neg {
@@ -265,6 +285,8 @@ impl FloatInterval {
                     overflow_nan: false,
                     unbounded_params: BTreeSet::new(),
                     is_neg_sentinel: true,
+                    ex2_pos_inf_min_ideal_exp: None,
+                    err: None,
                 }
             } else {
                 Self {
@@ -277,11 +299,19 @@ impl FloatInterval {
                     overflow_nan: false,
                     unbounded_params: BTreeSet::new(),
                     is_neg_sentinel: false,
+                    ex2_pos_inf_min_ideal_exp: None,
+                    err: None,
                 }
             };
         }
         match Dy::from_f32_bits(bits) {
-            Some(d) => Self::finite_interval(d, d),
+            Some(d) => {
+                let mut est = Self::finite_interval(d, d);
+                if let Some((c_lo, c_hi)) = basis.and_then(|b| b.snapped_f32_enclosure(bits)) {
+                    est.err = Some(ErrorEnvelope::from_snapped_literal(d, c_lo, c_hi));
+                }
+                est
+            }
             None => Self::unknown(),
         }
     }
@@ -299,6 +329,8 @@ impl FloatInterval {
                 overflow_nan: false,
                 unbounded_params: BTreeSet::new(),
                 is_neg_sentinel: false,
+                ex2_pos_inf_min_ideal_exp: None,
+                err: None,
             };
         }
         if v == f64::NEG_INFINITY {
@@ -312,6 +344,8 @@ impl FloatInterval {
                 overflow_nan: false,
                 unbounded_params: BTreeSet::new(),
                 is_neg_sentinel: true,
+                ex2_pos_inf_min_ideal_exp: None,
+                err: None,
             };
         }
         if v == f64::INFINITY {
@@ -325,6 +359,8 @@ impl FloatInterval {
                 overflow_nan: false,
                 unbounded_params: BTreeSet::new(),
                 is_neg_sentinel: false,
+                ex2_pos_inf_min_ideal_exp: None,
+                err: None,
             };
         }
         match Dy::from_f64_exact(v) {
@@ -440,8 +476,46 @@ impl FloatInterval {
         self.finite_range.is_none() && self.may_neg_inf() && !self.may_pos_inf() && self.not_nan()
     }
 
+    /// True iff this interval represents solely the exact `-Inf` sentinel (e.g. causal mask),
+    /// carrying zero error perturbation on the `-Inf` branch.
+    pub(super) fn is_exact_neg_inf(&self) -> bool {
+        self.is_pure_neg_inf() && self.intrinsic_neg_inf && !self.overflow_neg_inf
+    }
+
+    /// Flushes subnormal finite inputs to `0.0` when `.ftz` is enabled, widening `err` by at most
+    /// `min(min_pos_normal, |x|_max)`.
+    pub(super) fn apply_input_ftz(mut self, fmt: FloatFormat, ftz: bool) -> Self {
+        if !ftz {
+            return self;
+        }
+        if let Some((lo, hi)) = self.finite_range {
+            let min_norm = fmt.min_pos_normal();
+            if lo < min_norm && hi > min_norm.neg() && !(lo.is_zero() && hi.is_zero()) {
+                self.finite_range = Some(if lo > min_norm.neg() && hi < min_norm {
+                    (Dy::ZERO, Dy::ZERO)
+                } else {
+                    (
+                        if lo > Dy::ZERO && lo < min_norm {
+                            Dy::ZERO
+                        } else {
+                            lo
+                        },
+                        if hi < Dy::ZERO && hi > min_norm.neg() {
+                            Dy::ZERO
+                        } else {
+                            hi
+                        },
+                    )
+                });
+                let sub_err = min_norm.min(range_abs_max(lo, hi));
+                self.err = self.err.map(|e| e.add_abs_perturbation(sub_err));
+            }
+        }
+        self
+    }
+
     /// Rounds an arithmetically computed real interval into `fmt` under `mode`, optional `.ftz`,
-    /// and optional `.satfinite`, updating non-finite flags on format overflow.
+    /// and optional `.satfinite`, updating non-finite flags and `err` on format rounding/clamping.
     pub(super) fn round_to_format(
         mut self,
         fmt: FloatFormat,
@@ -449,14 +523,23 @@ impl FloatInterval {
         ftz: bool,
         satfinite: bool,
     ) -> Self {
-        let (u, mut eta) = match mode {
-            FloatRoundMode::Rn => fmt.round_error_rn(),
-            FloatRoundMode::Rz | FloatRoundMode::Rm | FloatRoundMode::Rp => fmt.round_error_rz(),
+        let (u, eta) = fmt.round_error(mode, ftz);
+        let max_f = fmt.max_finite();
+        let min_clamp = if fmt.spec().unsigned {
+            Dy::ZERO
+        } else {
+            max_f.neg()
         };
-        if ftz {
-            eta = eta.max(fmt.min_pos_normal());
-        }
+        let mut sat_excess = Dy::ZERO;
         if let Some((lo, hi)) = self.finite_range {
+            if satfinite {
+                if hi > max_f {
+                    sat_excess = sat_excess.max(hi.sub_up(max_f));
+                }
+                if lo < min_clamp {
+                    sat_excess = sat_excess.max(min_clamp.sub_up(lo));
+                }
+            }
             let new_lo = if lo.is_zero() || (lo > Dy::ZERO && ftz && lo < fmt.min_pos_normal()) {
                 Dy::ZERO
             } else {
@@ -474,7 +557,23 @@ impl FloatInterval {
                 };
             self.finite_range = Some((new_lo, new_hi));
         }
-        self.clamp_to_format_overflow(fmt, mode, satfinite)
+        let had_nonfinite_before_sat =
+            self.may_pos_inf() || self.may_neg_inf() || self.may_be_nan();
+        let mut out = self.clamp_to_format_overflow(fmt, mode, satfinite);
+        if (out.is_strictly_finite() && !(satfinite && had_nonfinite_before_sat))
+            || (!satfinite
+                && out.ex2_pos_inf_min_ideal_exp.is_some()
+                && out.not_nan()
+                && !out.may_neg_inf())
+        {
+            out.err = out
+                .err
+                .map(|e| e.compose_local_error(u, eta.add_up(sat_excess)));
+        } else {
+            out.err = None;
+            out.ex2_pos_inf_min_ideal_exp = None;
+        }
+        out
     }
 
     /// Checks and clamps `self` against `fmt`'s representable finite range under `mode` and `satfinite`.
@@ -512,6 +611,7 @@ impl FloatInterval {
                 self.intrinsic_neg_inf = false;
                 self.overflow_neg_inf = false;
             }
+            self.ex2_pos_inf_min_ideal_exp = None;
             self.finite_range =
                 range.map(|(lo, hi)| (lo.clamp(min_f, max_f), hi.clamp(min_f, max_f)));
             self.enforce_invariants();
@@ -575,6 +675,16 @@ impl FloatInterval {
             self.intrinsic_neg_inf = false;
             self.overflow_pos_inf = false;
             self.overflow_neg_inf = false;
+            self.ex2_pos_inf_min_ideal_exp = None;
+        }
+        if !self.is_strictly_finite()
+            && !(self.ex2_pos_inf_min_ideal_exp.is_some()
+                && self.not_nan()
+                && !self.may_neg_inf()
+                && self.finite_range.is_some())
+        {
+            self.err = None;
+            self.ex2_pos_inf_min_ideal_exp = None;
         }
         self.enforce_invariants();
         self
@@ -587,6 +697,39 @@ impl FloatInterval {
             .union(&b.unbounded_params)
             .cloned()
             .collect();
+        let ex2_pos_inf_min_ideal_exp =
+            if a.may_be_nan() || b.may_be_nan() || a.may_neg_inf() || b.may_neg_inf() {
+                None
+            } else if a.may_pos_inf() && b.may_pos_inf() {
+                a.ex2_pos_inf_min_ideal_exp
+                    .zip(b.ex2_pos_inf_min_ideal_exp)
+                    .map(|(x, y)| x.min(y))
+            } else if a.may_pos_inf() && b.is_strictly_finite() {
+                a.ex2_pos_inf_min_ideal_exp
+            } else if b.may_pos_inf() && a.is_strictly_finite() {
+                b.ex2_pos_inf_min_ideal_exp
+            } else {
+                None
+            };
+        let err = if a.is_exact_neg_inf() && b.is_strictly_finite() {
+            b.err
+        } else if b.is_exact_neg_inf() && a.is_strictly_finite() {
+            a.err
+        } else if (a.is_strictly_finite()
+            || (a.ex2_pos_inf_min_ideal_exp.is_some()
+                && a.not_nan()
+                && !a.may_neg_inf()
+                && a.finite_range.is_some()))
+            && (b.is_strictly_finite()
+                || (b.ex2_pos_inf_min_ideal_exp.is_some()
+                    && b.not_nan()
+                    && !b.may_neg_inf()
+                    && b.finite_range.is_some()))
+        {
+            a.err.zip(b.err).map(|(ea, eb)| ErrorEnvelope::join(ea, eb))
+        } else {
+            None
+        };
         let mut out = Self {
             finite_range,
             intrinsic_pos_inf: a.intrinsic_pos_inf || b.intrinsic_pos_inf,
@@ -597,6 +740,8 @@ impl FloatInterval {
             overflow_nan: a.overflow_nan || b.overflow_nan,
             unbounded_params,
             is_neg_sentinel: a.is_neg_sentinel && b.is_neg_sentinel,
+            ex2_pos_inf_min_ideal_exp,
+            err,
         };
         out.enforce_invariants();
         out
@@ -605,10 +750,12 @@ impl FloatInterval {
     /// 1-step widening at loop headers for non-summarized recurrences, guaranteeing convergence.
     pub(super) fn widen_loop(prev: &Self, incoming: &Self) -> Self {
         let mut joined = Self::join(prev, incoming);
+        let mut widened_range = false;
         if let (Some((plo, phi)), Some((nlo, nhi))) = (prev.finite_range, joined.finite_range) {
             let mut lo = nlo;
             let mut hi = nhi;
             if nlo < plo {
+                widened_range = true;
                 if prev.non_neg() && incoming.non_neg() {
                     lo = Dy::ZERO;
                 } else {
@@ -617,11 +764,32 @@ impl FloatInterval {
                 }
             }
             if nhi > phi {
+                widened_range = true;
                 hi = widen_sentinel_pos();
                 joined.mark_overflow_pos_inf();
             }
             joined.finite_range = Some((lo, hi));
         }
+        joined.ex2_pos_inf_min_ideal_exp = if !widened_range
+            && let (Some(pz), Some(jz)) = (
+                prev.ex2_pos_inf_min_ideal_exp,
+                joined.ex2_pos_inf_min_ideal_exp,
+            )
+            && jz >= pz
+        {
+            Some(pz)
+        } else {
+            None
+        };
+        joined.err = if widened_range
+            || (!joined.is_strictly_finite() && joined.ex2_pos_inf_min_ideal_exp.is_none())
+        {
+            None
+        } else {
+            prev.err
+                .zip(incoming.err)
+                .and_then(|(pe, ie)| ErrorEnvelope::widen_loop(pe, ie))
+        };
         joined.enforce_invariants();
         joined
     }
@@ -653,6 +821,52 @@ pub(super) enum RegVal {
 }
 
 impl RegVal {
+    /// Extracts the underlying [`FloatInterval`] iff `self` matches `expected_fmt`'s register
+    /// representation (`Scalar` for `F32`/`F64`, `Packed` for `F16`/`Bf16`).
+    pub(super) fn as_float_interval(&self, expected_fmt: FloatFormat) -> Option<FloatInterval> {
+        match (expected_fmt, self) {
+            (
+                FloatFormat::F32,
+                Self::Scalar {
+                    fmt: FloatFormat::F32,
+                    est,
+                },
+            )
+            | (
+                FloatFormat::F64,
+                Self::Scalar {
+                    fmt: FloatFormat::F64,
+                    est,
+                },
+            )
+            | (
+                FloatFormat::F16,
+                Self::Packed {
+                    dtype: SpecDType::F16,
+                    est,
+                },
+            )
+            | (
+                FloatFormat::Bf16,
+                Self::Packed {
+                    dtype: SpecDType::Bf16,
+                    est,
+                },
+            ) => Some(est.clone()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn clear_err(&mut self) {
+        match self {
+            Self::Scalar { est, .. } | Self::Packed { est, .. } => {
+                est.err = None;
+                est.ex2_pos_inf_min_ideal_exp = None;
+            }
+            Self::Unknown => {}
+        }
+    }
+
     pub(super) fn join(a: &Self, b: &Self) -> Self {
         match (a, b) {
             (Self::Scalar { fmt: fa, est: ea }, Self::Scalar { fmt: fb, est: eb }) if fa == fb => {
@@ -735,31 +949,6 @@ impl IntRange {
         };
         let hi = if joined.hi > prev.hi { CAP } else { joined.hi };
         Self { lo, hi }
-    }
-}
-
-/// Byte span `[start, end)` within a shared-memory region (`None` = whole region).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct SmemSpan {
-    pub(super) range: Option<(i64, i64)>,
-}
-
-impl SmemSpan {
-    pub(super) fn whole() -> Self {
-        Self { range: None }
-    }
-
-    pub(super) fn bytes(start: i64, len: i64) -> Self {
-        Self {
-            range: Some((start, start.saturating_add(len.max(1)))),
-        }
-    }
-
-    pub(super) fn overlaps(&self, other: &Self) -> bool {
-        match (self.range, other.range) {
-            (Some((a0, a1)), Some((b0, b1))) => a0 < b1 && b0 < a1,
-            _ => true,
-        }
     }
 }
 
@@ -883,6 +1072,16 @@ impl SmemSummary {
         }
     }
 
+    /// Clears pointwise error envelopes across every tracked shared-memory slice.
+    pub(super) fn clear_all_err_envelopes(&mut self) {
+        for map in self.regions.values_mut() {
+            for entry in map.values_mut() {
+                entry.val.err = None;
+                entry.val.ex2_pos_inf_min_ideal_exp = None;
+            }
+        }
+    }
+
     /// Reads the joined typed summary overlapping `(region_id, span)` iff `region_id` is in
     /// `verified_smem_regions`, at least one overlapping write exists, zero overlapping writes are
     /// tainted, and all overlapping writes agree on a single compatible `SpecDType`.
@@ -921,97 +1120,81 @@ impl SmemSummary {
     }
 }
 
-/// Online-softmax algebraic structure tag tracked across CFG edges.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum SoftmaxTag {
-    /// Result of `shfl.sync.bfly` with power-of-two `xor_mask`, full-warp clamp, and `0xffff_ffff` mask.
-    ShflBfly { src_reg: String, xor_mask: u32 },
-    /// Intra-tile maximum over leaf score registers and warp-butterfly XOR masks (both unioned).
-    TileMax {
-        leaf_scores: BTreeSet<String>,
-        shfl_masks: BTreeSet<u32>,
-    },
-    /// Result of `max(m_old, score_or_tile_max)`.
-    MaxOf {
-        m_old: Option<String>,
-        required_scores: BTreeSet<String>,
-        live_scores: BTreeSet<String>,
-        required_shfl_masks: BTreeSet<u32>,
-        /// Tightest known finite lower bound across the score operands entering this `max`.
-        score_lo: Option<Dy>,
-    },
-    /// Difference `m_old - m_new` (optionally multiplied by positive finite scale).
-    AlphaDiff { m_new: String },
-    /// Difference `score - m_new` (optionally multiplied by positive finite scale).
-    ProbDiff { m_new: String, score: String },
-    /// `ex2(m_old - m_new)`.
-    Alpha { m_new: String },
-    /// Sum / warp-butterfly reduction of `ex2(score - m_new)` terms.
-    Prob {
-        m_new: String,
-        covered_scores: BTreeSet<String>,
-        covered_shfl_masks: BTreeSet<u32>,
-    },
-    /// Intermediate `l_old * alpha`.
-    ScaledDenom { m_new: String, l_was_valid: bool },
+/// Pointwise square-dominance lower bound `u_hw + sub_hw >= c_hw * x_hw^2` and
+/// (when `c_ideal = Some(ci)`) `u* >= ci * (x*)^2`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SqLowerBound {
+    pub(super) c_hw: Dy,
+    pub(super) sub_hw: Dy,
+    pub(super) c_ideal: Option<Dy>,
 }
 
-pub(super) fn score_leaves_and_masks(
-    reg: &str,
-    tags: &BTreeMap<String, SoftmaxTag>,
-) -> (BTreeSet<String>, BTreeSet<u32>) {
-    if let Some(SoftmaxTag::TileMax {
-        leaf_scores,
-        shfl_masks,
-    }) = tags.get(reg)
-    {
-        (leaf_scores.clone(), shfl_masks.clone())
-    } else {
-        let mut set = BTreeSet::new();
-        set.insert(reg.to_string());
-        (set, BTreeSet::new())
+impl SqLowerBound {
+    pub(super) fn join(a: Self, b: Self) -> Self {
+        Self {
+            c_hw: a.c_hw.min(b.c_hw),
+            sub_hw: a.sub_hw.max(b.sub_hw),
+            c_ideal: a.c_ideal.zip(b.c_ideal).map(|(x, y)| x.min(y)),
+        }
+    }
+
+    /// Combines two simultaneously valid bounds on the same register while keeping `(c_hw, sub_hw)` paired.
+    pub(super) fn tighten_max(a: Self, b: Self) -> Self {
+        let (c_hw, sub_hw) = if a.c_hw > b.c_hw || (a.c_hw == b.c_hw && a.sub_hw < b.sub_hw) {
+            (a.c_hw, a.sub_hw)
+        } else {
+            (b.c_hw, b.sub_hw)
+        };
+        let c_ideal = match (a.c_ideal, b.c_ideal) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        };
+        Self {
+            c_hw,
+            sub_hw,
+            c_ideal,
+        }
     }
 }
 
-pub(super) fn invalidate_stale_softmax_tags(
-    tags: &mut BTreeMap<String, SoftmaxTag>,
+/// Derived reciprocal-sqrt product bound:
+/// `|x_hw * rsqrt_hw(u_hw)| <= hw_slope + |x_hw|_max * sfu_abs`, and
+/// (when `ideal_bound = Some(ib)`) `|x* * rsqrt(u*)| <= ib`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RsqrtSqBound {
+    pub(super) hw_slope: Dy,
+    pub(super) sfu_abs: Dy,
+    pub(super) ideal_bound: Option<Dy>,
+}
+
+impl RsqrtSqBound {
+    pub(super) fn join(a: Self, b: Self) -> Self {
+        Self {
+            hw_slope: a.hw_slope.max(b.hw_slope),
+            sfu_abs: a.sfu_abs.max(b.sfu_abs),
+            ideal_bound: a.ideal_bound.zip(b.ideal_bound).map(|(x, y)| x.max(y)),
+        }
+    }
+}
+
+/// Invalidates every square-dominance lower bound referencing `written_reg`.
+pub(super) fn invalidate_stale_sq_lbs(
+    sq_sum_lbs: &mut BTreeMap<String, BTreeMap<String, SqLowerBound>>,
+    rsqrt_sq_lbs: &mut BTreeMap<String, BTreeMap<String, RsqrtSqBound>>,
     written_reg: &str,
 ) {
-    let mut to_remove = Vec::new();
-    for (k, tag) in tags.iter_mut() {
-        if k == written_reg {
-            continue;
-        }
-        match tag {
-            SoftmaxTag::ShflBfly { src_reg, .. } if src_reg == written_reg => {
-                to_remove.push(k.clone());
-            }
-            SoftmaxTag::TileMax { leaf_scores, .. } if leaf_scores.contains(written_reg) => {
-                to_remove.push(k.clone());
-            }
-            SoftmaxTag::MaxOf {
-                m_old, live_scores, ..
-            } => {
-                if m_old.as_deref() == Some(written_reg) {
-                    *m_old = None;
-                }
-                live_scores.remove(written_reg);
-            }
-            SoftmaxTag::AlphaDiff { m_new }
-            | SoftmaxTag::ProbDiff { m_new, .. }
-            | SoftmaxTag::Alpha { m_new }
-            | SoftmaxTag::Prob { m_new, .. }
-            | SoftmaxTag::ScaledDenom { m_new, .. }
-                if m_new == written_reg =>
-            {
-                to_remove.push(k.clone());
-            }
-            _ => {}
-        }
+    sq_sum_lbs.remove(written_reg);
+    for lbs in sq_sum_lbs.values_mut() {
+        lbs.remove(written_reg);
     }
-    for k in to_remove {
-        tags.remove(&k);
+    sq_sum_lbs.retain(|_, lbs| !lbs.is_empty());
+
+    rsqrt_sq_lbs.remove(written_reg);
+    for lbs in rsqrt_sq_lbs.values_mut() {
+        lbs.remove(written_reg);
     }
+    rsqrt_sq_lbs.retain(|_, lbs| !lbs.is_empty());
 }
 
 /// Abstract program state at a basic-block boundary.
@@ -1024,9 +1207,93 @@ pub(super) struct BlockState {
     pub(super) from_cross_lane: BTreeSet<String>,
     /// Flow-sensitive slice-aware shared-memory summary along CFG paths reaching this point.
     pub(super) smem: SmemSummary,
+    /// Predicate registers derived from inexact floating-point comparisons where hardware and
+    /// ideal execution may disagree on branch direction.
+    pub(super) inexact_preds: BTreeSet<String>,
+    /// Sticky taint indicating control flow reaching this block depended on an inexact float branch.
+    pub(super) inexact_control: bool,
+    /// Pointwise square-dominance lower bounds `sq_sum_lbs[u][x]` proving `u_hw + sub_hw >= c_hw * x_hw^2`.
+    pub(super) sq_sum_lbs: BTreeMap<String, BTreeMap<String, SqLowerBound>>,
+    /// Derived reciprocal-sqrt product bounds `rsqrt_sq_lbs[inv][x]`.
+    pub(super) rsqrt_sq_lbs: BTreeMap<String, BTreeMap<String, RsqrtSqBound>>,
+}
+
+fn combine_sq_sum_lbs(
+    a: &BTreeMap<String, BTreeMap<String, SqLowerBound>>,
+    b: &BTreeMap<String, BTreeMap<String, SqLowerBound>>,
+    widen: bool,
+) -> BTreeMap<String, BTreeMap<String, SqLowerBound>> {
+    let mut out = BTreeMap::new();
+    for (u, ma) in a {
+        if let Some(mb) = b.get(u) {
+            let mut merged = BTreeMap::new();
+            for (x, &ca) in ma {
+                if let Some(&cb) = mb.get(x) {
+                    let j = SqLowerBound::join(ca, cb);
+                    if !widen
+                        || (j.c_hw == ca.c_hw
+                            && j.sub_hw == ca.sub_hw
+                            && (j.c_ideal == ca.c_ideal || j.c_ideal.is_none()))
+                    {
+                        merged.insert(x.clone(), j);
+                    }
+                }
+            }
+            if !merged.is_empty() {
+                out.insert(u.clone(), merged);
+            }
+        }
+    }
+    out
+}
+
+fn combine_rsqrt_sq_lbs(
+    a: &BTreeMap<String, BTreeMap<String, RsqrtSqBound>>,
+    b: &BTreeMap<String, BTreeMap<String, RsqrtSqBound>>,
+    widen: bool,
+) -> BTreeMap<String, BTreeMap<String, RsqrtSqBound>> {
+    let mut out = BTreeMap::new();
+    for (u, ma) in a {
+        if let Some(mb) = b.get(u) {
+            let mut merged = BTreeMap::new();
+            for (x, &ca) in ma {
+                if let Some(&cb) = mb.get(x) {
+                    let j = RsqrtSqBound::join(ca, cb);
+                    if !widen
+                        || (j.hw_slope == ca.hw_slope
+                            && j.sfu_abs == ca.sfu_abs
+                            && (j.ideal_bound == ca.ideal_bound || j.ideal_bound.is_none()))
+                    {
+                        merged.insert(x.clone(), j);
+                    }
+                }
+            }
+            if !merged.is_empty() {
+                out.insert(u.clone(), merged);
+            }
+        }
+    }
+    out
 }
 
 impl BlockState {
+    /// Clears all register and shared-memory error envelopes along with relational/softmax tags.
+    pub(super) fn clear_all_err_envelopes(&mut self) {
+        for rv in self.regs.values_mut() {
+            rv.clear_err();
+        }
+        self.smem.clear_all_err_envelopes();
+        self.tags.clear();
+        self.sq_sum_lbs.clear();
+        self.rsqrt_sq_lbs.clear();
+    }
+
+    /// Marks control flow as dependent on an inexact floating-point branch and clears all error envelopes.
+    pub(super) fn taint_inexact_control(&mut self) {
+        self.inexact_control = true;
+        self.clear_all_err_envelopes();
+    }
+
     pub(super) fn join(a: &Self, b: &Self) -> Self {
         let mut regs = BTreeMap::new();
         for (k, va) in &a.regs {
@@ -1052,13 +1319,26 @@ impl BlockState {
             .cloned()
             .collect();
         let smem = SmemSummary::join(&a.smem, &b.smem);
-        Self {
+        let inexact_preds: BTreeSet<String> =
+            a.inexact_preds.union(&b.inexact_preds).cloned().collect();
+        let inexact_control = a.inexact_control || b.inexact_control;
+        let sq_sum_lbs = combine_sq_sum_lbs(&a.sq_sum_lbs, &b.sq_sum_lbs, false);
+        let rsqrt_sq_lbs = combine_rsqrt_sq_lbs(&a.rsqrt_sq_lbs, &b.rsqrt_sq_lbs, false);
+        let mut out = Self {
             regs,
             int_ranges,
             tags,
             from_cross_lane,
             smem,
+            inexact_preds,
+            inexact_control,
+            sq_sum_lbs,
+            rsqrt_sq_lbs,
+        };
+        if out.inexact_control {
+            out.clear_all_err_envelopes();
         }
+        out
     }
 
     pub(super) fn widen_loop(prev: &Self, incoming: &Self) -> Self {
@@ -1086,12 +1366,28 @@ impl BlockState {
             .cloned()
             .collect();
         let smem = SmemSummary::widen_loop(&prev.smem, &incoming.smem);
-        Self {
+        let inexact_preds: BTreeSet<String> = prev
+            .inexact_preds
+            .union(&incoming.inexact_preds)
+            .cloned()
+            .collect();
+        let inexact_control = prev.inexact_control || incoming.inexact_control;
+        let sq_sum_lbs = combine_sq_sum_lbs(&prev.sq_sum_lbs, &incoming.sq_sum_lbs, true);
+        let rsqrt_sq_lbs = combine_rsqrt_sq_lbs(&prev.rsqrt_sq_lbs, &incoming.rsqrt_sq_lbs, true);
+        let mut out = Self {
             regs,
             int_ranges,
             tags,
             from_cross_lane,
             smem,
+            inexact_preds,
+            inexact_control,
+            sq_sum_lbs,
+            rsqrt_sq_lbs,
+        };
+        if out.inexact_control {
+            out.clear_all_err_envelopes();
         }
+        out
     }
 }

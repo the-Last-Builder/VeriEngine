@@ -1,0 +1,42 @@
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry rmsnorm_f32(.param .u64 x, .param .u64 gamma, .param .u64 out)
+{
+    .reg .b16 %h<2>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<10>;
+    .reg .f32 %f<10>;
+    ld.param.u64 %rd0, [x];
+    ld.param.u64 %rd1, [gamma];
+    ld.param.u64 %rd2, [out];
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %tid.x;
+    mul.wide.u32 %rd3, %r0, 128;
+    mul.wide.u32 %rd4, %r1, 4;
+    add.u64 %rd5, %rd3, %rd4;
+    add.u64 %rd6, %rd0, %rd5;
+    add.u64 %rd7, %rd1, %rd4;
+    add.u64 %rd8, %rd2, %rd5;
+    ld.global.f32 %f0, [%rd6];
+    ld.global.f32 %f1, [%rd7];
+    mul.f32 %f2, %f0, %f0;
+    shfl.sync.bfly.b32 %f3, %f2, 16, 31, 0xffffffff;
+    add.f32 %f2, %f2, %f3;
+    shfl.sync.bfly.b32 %f3, %f2, 8, 31, 0xffffffff;
+    add.f32 %f2, %f2, %f3;
+    shfl.sync.bfly.b32 %f3, %f2, 4, 31, 0xffffffff;
+    add.f32 %f2, %f2, %f3;
+    shfl.sync.bfly.b32 %f3, %f2, 2, 31, 0xffffffff;
+    add.f32 %f2, %f2, %f3;
+    shfl.sync.bfly.b32 %f3, %f2, 1, 31, 0xffffffff;
+    add.f32 %f2, %f2, %f3;
+    fma.rn.f32 %f4, %f2, 0f3d000000, 0f358637bd;
+    rsqrt.approx.f32 %f5, %f4;
+    mul.f32 %f6, %f0, %f5;
+    cvt.rn.bf16.f32 %h0, %f6;
+    cvt.f32.bf16 %f6, %h0;
+    mul.f32 %f7, %f6, %f1;
+    st.global.f32 [%rd8], %f7;
+    ret;
+}

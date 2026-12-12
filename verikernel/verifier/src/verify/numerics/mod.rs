@@ -10,42 +10,60 @@
 //!   (with concurrent writer multiplicity), and TMA S2G stores.
 
 mod domain;
+mod error;
 mod loops;
+mod softmax;
 mod transfer;
 
+use super::functional::VerifiedOutputEquiv;
 use super::{Domain, FailureDiagnostic};
 use domain::{BlockState, FloatInterval, range_abs_max};
+use error::certify_error_tolerance;
 use loops::{eval_block_insts, extract_loop_trip_bounds, summarize_natural_loop};
 use transfer::{
-    TransferCtx, eval_float_operand, extract_global_store_value, inst_float_format, is_float_inst,
-    min_nonzero_for, min_pos_normal_for, ptx_float_mod_matches_dtype, smem_span_from_offset,
-    spec_float_param_est, transfer_inst,
+    TransferCtx, eval_float_operand, eval_minmax_est, extract_global_store_value,
+    inst_float_format, is_float_inst, min_nonzero_for, min_pos_normal_for,
+    ptx_float_mod_matches_dtype, smem_span_from_offset, spec_float_param_est, transfer_inst,
 };
 
 use crate::hw_numerics::{Dy, FloatFormat, FloatRoundMode, MAX_MANTISSA_BITS};
 use crate::ptx::VarTable;
 use crate::ptx::ast::{Operand, PtxInst};
-use crate::ptx::cfg::CanonicalLoopShape;
+use crate::ptx::cfg::{CanonicalLoopShape, Terminator};
 use crate::ptx::lower::{AtomicSiteMeta, LoweredKernel};
 use crate::spec::{
-    BufferAccess, LaunchBinding, NumericsMode, OpSpec, ParamSpec, ShapeDimExpr, SpecDType,
-    ValueRange,
+    BufferAccess, ErrorTolerance, LaunchBinding, NumericsMode, OpSpec, ParamSpec, ShapeDimExpr,
+    SpecDType, ToleranceScale, ValueRange,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use verikernel_core::ir::{AtomicOp, LinearExpr};
 
-/// Runs CFG fixed-point numerical safety, interval analysis, and output finiteness certification
-/// on the lowered kernel.
+/// Outcome returned by [`check_numerics`], separating hard failures from fail-closed
+/// inconclusive diagnostics (e.g. quantitative tolerance requiring `Domain::Functional`).
+#[derive(Clone, Debug, Default)]
+pub struct NumericsOutcome {
+    pub failures: Vec<FailureDiagnostic>,
+    pub inconclusives: Vec<FailureDiagnostic>,
+}
+
+/// Runs CFG fixed-point numerical safety, interval analysis, output finiteness certification,
+/// and quantitative `ErrorTolerance` verification on the lowered kernel.
 pub fn check_numerics(
     lowered: &LoweredKernel,
     spec: &OpSpec,
     launch: &LaunchBinding,
     verified_smem_regions: &BTreeSet<u32>,
-) -> Vec<FailureDiagnostic> {
-    let mut diags = Vec::new();
+    functional_ran: bool,
+    verified_outputs: &BTreeMap<String, VerifiedOutputEquiv>,
+) -> NumericsOutcome {
+    let mut failures = Vec::new();
+    let mut inconclusives = Vec::new();
     let cfg = &lowered.cfg;
     if cfg.blocks.is_empty() {
-        return diags;
+        return NumericsOutcome {
+            failures,
+            inconclusives,
+        };
     }
 
     let ctx = TransferCtx::new(lowered, spec, launch, verified_smem_regions);
@@ -73,7 +91,7 @@ pub fn check_numerics(
     let (final_in_states, converged) = run_cfg_forward_pass(&ctx, &nested_loop_headers);
 
     if !converged {
-        diags.push(FailureDiagnostic {
+        failures.push(FailureDiagnostic {
             domain: Domain::Numerics,
             code: "NumericsAnalysisUnconverged".to_string(),
             line: 0,
@@ -82,9 +100,39 @@ pub fn check_numerics(
         });
     }
 
+    // Fail closed with `Inconclusive` if any output declares an `ErrorTolerance` while
+    // `Domain::Functional` was skipped (`VerifyConfig::safety_only`).
+    let mut reported_req_func: BTreeSet<String> = BTreeSet::new();
+    if !functional_ran {
+        for p in &spec.params {
+            if let ParamSpec::Buffer {
+                name,
+                dtype,
+                access,
+                ..
+            } = p
+                && matches!(access, BufferAccess::Out | BufferAccess::InOut)
+                && dtype.is_float_or_quant()
+                && spec.effective_tolerance(name).is_some()
+            {
+                reported_req_func.insert(name.clone());
+                inconclusives.push(FailureDiagnostic {
+                    domain: Domain::Numerics,
+                    code: "ToleranceRequiresFunctionalDomain".to_string(),
+                    line: 1,
+                    message: format!(
+                        "output `{name}` declares quantitative ErrorTolerance against OpSpec.math, which requires `functional` domain verification"
+                    ),
+                    witness: BTreeMap::new(),
+                });
+            }
+        }
+    }
+
     // Final single diagnostic pass over converged block-entry states (including flow-sensitive `smem`).
     let require_f32_acc = spec.numerics.min_acc_dtype == SpecDType::F32;
     let exact_bitwise = spec.numerics.mode == NumericsMode::ExactBitwise;
+    let basis = ctx.spec_basis.as_ref();
 
     for (bb_idx, bb) in cfg.blocks.iter().enumerate() {
         let Some(mut st) = final_in_states[bb_idx].clone() else {
@@ -100,7 +148,7 @@ pub fn check_numerics(
 
             // 1. ExactBitwise mode forbids `.approx` instructions.
             if exact_bitwise && inst.modifiers.iter().any(|m| m == "approx") {
-                diags.push(FailureDiagnostic {
+                failures.push(FailureDiagnostic {
                     domain: Domain::Numerics,
                     code: "ApproxInstructionInExactBitwise".to_string(),
                     line: src_line,
@@ -126,7 +174,7 @@ pub fn check_numerics(
                     .skip(1)
                     .any(|o| matches!(o, Operand::Reg(r) if st.from_cross_lane.contains(r)));
                 if in_loop || uses_cross_lane {
-                    diags.push(FailureDiagnostic {
+                    failures.push(FailureDiagnostic {
                         domain: Domain::Numerics,
                         code: "LowPrecisionAccumulatorOverflow".to_string(),
                         line: src_line,
@@ -153,7 +201,7 @@ pub fn check_numerics(
                             .iter()
                             .any(|m| matches!(m.as_str(), "f16" | "f16x2" | "bf16" | "bf16x2")));
                 if is_low_prec_float_add {
-                    diags.push(FailureDiagnostic {
+                    failures.push(FailureDiagnostic {
                         domain: Domain::Numerics,
                         code: "LowPrecisionAccumulatorOverflow".to_string(),
                         line: src_line,
@@ -170,9 +218,9 @@ pub fn check_numerics(
             if op == "rsqrt"
                 && let Some(src) = inst.operands.get(1)
             {
-                let b = eval_float_operand(src, inst_float_format(inst), &st);
+                let b = eval_float_operand(src, inst_float_format(inst), &st, basis);
                 if b.pos_lb(min_norm).is_none() {
-                    diags.push(FailureDiagnostic {
+                    failures.push(FailureDiagnostic {
                         domain: Domain::Numerics,
                         code: "UnguardedRsqrtDenominator".to_string(),
                         line: src_line,
@@ -187,9 +235,9 @@ pub fn check_numerics(
             if op == "sqrt"
                 && let Some(src) = inst.operands.get(1)
             {
-                let b = eval_float_operand(src, inst_float_format(inst), &st);
+                let b = eval_float_operand(src, inst_float_format(inst), &st, basis);
                 if !b.non_neg() {
-                    diags.push(FailureDiagnostic {
+                    failures.push(FailureDiagnostic {
                         domain: Domain::Numerics,
                         code: "UnguardedSqrtOperand".to_string(),
                         line: src_line,
@@ -204,10 +252,10 @@ pub fn check_numerics(
             if op == "rcp"
                 && let Some(src) = inst.operands.get(1)
             {
-                let b = eval_float_operand(src, inst_float_format(inst), &st);
+                let b = eval_float_operand(src, inst_float_format(inst), &st, basis);
                 let min_nz = min_nonzero_for(inst);
                 if b.pos_lb(min_nz).is_none() && !b.non_zero_finite(min_nz) {
-                    diags.push(FailureDiagnostic {
+                    failures.push(FailureDiagnostic {
                         domain: Domain::Numerics,
                         code: "UnguardedFloatDivision".to_string(),
                         line: src_line,
@@ -223,10 +271,10 @@ pub fn check_numerics(
                 && is_float_inst(inst)
                 && let Some(denom) = inst.operands.get(2)
             {
-                let b = eval_float_operand(denom, inst_float_format(inst), &st);
+                let b = eval_float_operand(denom, inst_float_format(inst), &st, basis);
                 let min_nz = min_nonzero_for(inst);
                 if b.pos_lb(min_nz).is_none() && !b.non_zero_finite(min_nz) {
-                    diags.push(FailureDiagnostic {
+                    failures.push(FailureDiagnostic {
                         domain: Domain::Numerics,
                         code: "UnguardedFloatDivision".to_string(),
                         line: src_line,
@@ -241,10 +289,10 @@ pub fn check_numerics(
             if op == "lg2"
                 && let Some(src) = inst.operands.get(1)
             {
-                let b = eval_float_operand(src, inst_float_format(inst), &st);
+                let b = eval_float_operand(src, inst_float_format(inst), &st, basis);
                 let min_allowed = if ftz { min_norm } else { Dy::pow2(-149) };
                 if b.pos_lb(min_allowed).is_none() {
-                    diags.push(FailureDiagnostic {
+                    failures.push(FailureDiagnostic {
                         domain: Domain::Numerics,
                         code: "UnguardedLogOperand".to_string(),
                         line: src_line,
@@ -260,13 +308,13 @@ pub fn check_numerics(
             if matches!(op, "sin" | "cos")
                 && let Some(src) = inst.operands.get(1)
             {
-                let b = eval_float_operand(src, inst_float_format(inst), &st);
+                let b = eval_float_operand(src, inst_float_format(inst), &st, basis);
                 let intrinsic_hazard =
                     b.intrinsic_nan || b.intrinsic_pos_inf || b.intrinsic_neg_inf;
                 let overflow_hazard = (b.overflow_nan || b.overflow_pos_inf || b.overflow_neg_inf)
                     && (spec.has_explicit_numerics_bounds() || b.unbounded_params.is_empty());
                 if intrinsic_hazard || overflow_hazard {
-                    diags.push(FailureDiagnostic {
+                    failures.push(FailureDiagnostic {
                         domain: Domain::Numerics,
                         code: "UnguardedTrigOperand".to_string(),
                         line: src_line,
@@ -280,16 +328,29 @@ pub fn check_numerics(
                 }
             }
 
-            // 4. Output finiteness certification at global stores, global atomics, and TMA S2G.
-            if spec.numerics.require_finite {
-                check_output_store_finiteness(inst, bb_idx, src_line, &st, &ctx, &mut diags);
-            }
+            // 4. Output finiteness & quantitative `ErrorTolerance` certification at global stores,
+            //    global atomics, and TMA S2G stores.
+            check_output_store(
+                inst,
+                bb_idx,
+                src_line,
+                &st,
+                &ctx,
+                functional_ran,
+                verified_outputs,
+                &mut reported_req_func,
+                &mut failures,
+                &mut inconclusives,
+            );
 
             transfer_inst(inst, &mut st, &ctx);
         }
     }
 
-    diags
+    NumericsOutcome {
+        failures,
+        inconclusives,
+    }
 }
 
 /// Computes Reverse Post-Order (RPO) ranks for `cfg` blocks from entry block `0`.
@@ -358,7 +419,7 @@ fn run_cfg_forward_pass(
         {
             match cfg.loop_shapes.get(&bb_idx) {
                 Some(CanonicalLoopShape::MbarrierSpin { exit_bb, .. }) => {
-                    eval_block_insts(bb_idx, &mut st, ctx);
+                    eval_block_and_term_taint(bb_idx, &mut st, ctx);
                     propagate_edge(
                         *exit_bb,
                         st,
@@ -398,9 +459,11 @@ fn run_cfg_forward_pass(
             }
         }
 
-        eval_block_insts(bb_idx, &mut st, ctx);
+        eval_block_and_term_taint(bb_idx, &mut st, ctx);
 
-        for succ in cfg.blocks[bb_idx].successors() {
+        let succs = cfg.blocks[bb_idx].successors();
+
+        for succ in succs {
             let is_back = cfg.back_edges.contains(&(bb_idx, succ));
             let succ_is_top_loop = !nested_loop_headers.contains(&succ)
                 && cfg.loops.contains_key(&succ)
@@ -449,6 +512,27 @@ fn run_cfg_forward_pass(
     (in_states, converged)
 }
 
+/// Evaluates every instruction in `bb_idx` and taints `st.inexact_control` if the block's
+/// terminator branches on an inexact floating-point predicate with distinct targets.
+fn eval_block_and_term_taint(bb_idx: usize, st: &mut BlockState, ctx: &TransferCtx<'_>) {
+    eval_block_insts(bb_idx, st, ctx);
+    if block_ends_with_inexact_branch(bb_idx, st, ctx) {
+        st.taint_inexact_control();
+    }
+}
+
+fn block_ends_with_inexact_branch(bb_idx: usize, st: &BlockState, ctx: &TransferCtx<'_>) -> bool {
+    matches!(
+        &ctx.lowered.cfg.blocks[bb_idx].term,
+        Terminator::CondBranch {
+            guard,
+            target,
+            fallthrough,
+            ..
+        } if target != fallthrough && st.inexact_preds.contains(&guard.pred_reg)
+    )
+}
+
 fn propagate_edge(
     succ: usize,
     incoming: BlockState,
@@ -481,15 +565,26 @@ fn propagate_edge(
     }
 }
 
-fn check_output_store_finiteness(
+#[allow(clippy::too_many_arguments)]
+fn check_output_store(
     inst: &PtxInst,
     bb_idx: usize,
     src_line: u32,
     st: &BlockState,
     ctx: &TransferCtx<'_>,
-    diags: &mut Vec<FailureDiagnostic>,
+    functional_ran: bool,
+    verified_outputs: &BTreeMap<String, VerifiedOutputEquiv>,
+    reported_req_func: &mut BTreeSet<String>,
+    failures: &mut Vec<FailureDiagnostic>,
+    inconclusives: &mut Vec<FailureDiagnostic>,
 ) {
     let lowered = ctx.lowered;
+    let basis = ctx.spec_basis.as_ref();
+    let inexact_cf = st.inexact_control
+        || inst
+            .guard
+            .as_ref()
+            .is_some_and(|g| st.inexact_preds.contains(&g.pred_reg));
 
     // (a) `st.global`
     if let Some(site) = lowered.sites.global_sites.get(&inst.site_id)
@@ -498,16 +593,37 @@ fn check_output_store_finiteness(
         let Some((dst_dtype, _, _)) = writable_float_buffer(ctx.spec, &site.buf_name) else {
             return;
         };
-        let stored = extract_global_store_value(inst, dst_dtype, st);
-        verify_stored_value(
-            &site.buf_name,
-            dst_dtype,
-            &stored,
-            inst,
-            src_line,
-            ctx.spec,
-            diags,
-        );
+        let mut stored = extract_global_store_value(inst, dst_dtype, st, basis);
+        if inexact_cf {
+            stored.err = None;
+        }
+        if ctx.spec.numerics.require_finite {
+            verify_stored_value(
+                &site.buf_name,
+                dst_dtype,
+                &stored,
+                inst,
+                src_line,
+                ctx.spec,
+                failures,
+            );
+        }
+        if let Some(tol) = ctx.spec.effective_tolerance(&site.buf_name) {
+            verify_stored_tolerance(
+                &site.buf_name,
+                &stored,
+                inexact_cf,
+                tol,
+                inst,
+                src_line,
+                ctx.spec,
+                functional_ran,
+                verified_outputs.get(&site.buf_name),
+                reported_req_func,
+                failures,
+                inconclusives,
+            );
+        }
         return;
     }
 
@@ -526,15 +642,36 @@ fn check_output_store_finiteness(
         };
         let val_est = match (val_op, FloatFormat::from_spec_dtype(dst_dtype)) {
             (Some(o), Some(dst_fmt)) if ptx_float_mod_matches_dtype(inst, dst_dtype) => {
-                eval_float_operand(o, dst_fmt, st)
+                eval_float_operand(o, dst_fmt, st, basis)
             }
             _ => FloatInterval::unknown(),
         };
-        let final_est =
+        let mut final_est =
             eval_atomic_output_est(site, buf_name, dst_dtype, access, vr, &val_est, bb_idx, ctx);
-        verify_stored_value(
-            buf_name, dst_dtype, &final_est, inst, src_line, ctx.spec, diags,
-        );
+        if inexact_cf {
+            final_est.err = None;
+        }
+        if ctx.spec.numerics.require_finite {
+            verify_stored_value(
+                buf_name, dst_dtype, &final_est, inst, src_line, ctx.spec, failures,
+            );
+        }
+        if let Some(tol) = ctx.spec.effective_tolerance(buf_name) {
+            verify_stored_tolerance(
+                buf_name,
+                &final_est,
+                inexact_cf,
+                tol,
+                inst,
+                src_line,
+                ctx.spec,
+                functional_ran,
+                verified_outputs.get(buf_name),
+                reported_req_func,
+                failures,
+                inconclusives,
+            );
+        }
         return;
     }
 
@@ -546,7 +683,7 @@ fn check_output_store_finiteness(
             return;
         };
         let span = smem_span_from_offset(&tma.smem_byte_offset, tma.tile_bytes);
-        let stored =
+        let mut stored =
             match st
                 .smem
                 .read_verified(tma.smem_region_id, span, ctx.verified_smem_regions)
@@ -554,15 +691,36 @@ fn check_output_store_finiteness(
                 Some((dt, val)) if dt == dst_dtype => val,
                 _ => FloatInterval::unknown(),
             };
-        verify_stored_value(
-            &tma.buf_name,
-            dst_dtype,
-            &stored,
-            inst,
-            src_line,
-            ctx.spec,
-            diags,
-        );
+        if inexact_cf {
+            stored.err = None;
+        }
+        if ctx.spec.numerics.require_finite {
+            verify_stored_value(
+                &tma.buf_name,
+                dst_dtype,
+                &stored,
+                inst,
+                src_line,
+                ctx.spec,
+                failures,
+            );
+        }
+        if let Some(tol) = ctx.spec.effective_tolerance(&tma.buf_name) {
+            verify_stored_tolerance(
+                &tma.buf_name,
+                &stored,
+                inexact_cf,
+                tol,
+                inst,
+                src_line,
+                ctx.spec,
+                functional_ran,
+                verified_outputs.get(&tma.buf_name),
+                reported_req_func,
+                failures,
+                inconclusives,
+            );
+        }
     }
 }
 
@@ -615,7 +773,17 @@ fn eval_atomic_output_est(
     };
 
     match site.op {
-        AtomicOp::Min | AtomicOp::Max => FloatInterval::join(&init, val_est),
+        AtomicOp::Min | AtomicOp::Max => {
+            let stepped = eval_minmax_est(
+                &init,
+                val_est,
+                site.op == AtomicOp::Max,
+                false,
+                dst_fmt,
+                false,
+            );
+            FloatInterval::join(&init, &stepped)
+        }
         AtomicOp::Add => {
             let mult = max_atomic_writer_multiplicity(site, buf_name, bb_idx, ctx);
             let mut out = FloatInterval {
@@ -632,6 +800,8 @@ fn eval_atomic_output_est(
                     .cloned()
                     .collect(),
                 is_neg_sentinel: false,
+                ex2_pos_inf_min_ideal_exp: None,
+                err: None,
             };
             let multi_writer = mult.is_none_or(|m| m >= 2);
             if (init.intrinsic_pos_inf && val_est.intrinsic_neg_inf)
@@ -696,7 +866,49 @@ fn eval_atomic_output_est(
                 mag
             };
             out.finite_range = Some((lo.cap_down(MAX_MANTISSA_BITS), hi.cap_up(MAX_MANTISSA_BITS)));
-            out.clamp_to_format_overflow(dst_fmt, FloatRoundMode::Rn, false)
+            let mut clamped = out.clamp_to_format_overflow(dst_fmt, FloatRoundMode::Rn, false);
+            if clamped.is_strictly_finite()
+                && let (Some(ie), Some(ve)) = (init.err, val_est.err)
+            {
+                let g_m = Dy::ONE.add_up(u_rn).pow_up(m);
+                let r_mag = g_m.mul_up(Dy::ONE.add_up(ve.mag_rel)).sub_up(Dy::ONE);
+                let a_mag = g_m.mul_up(ie.mag_abs.add_up(m_dy.mul_up(ve.mag_abs.add_up(eta_rn))));
+                let ideal_lo = ie
+                    .ideal_lo
+                    .add_down(m_dy.mul_down(ve.ideal_lo.min(Dy::ZERO)));
+                let ideal_hi = ie.ideal_hi.add_up(m_dy.mul_up(ve.ideal_hi.max(Dy::ZERO)));
+                let mag_lo = ie.mag_lo;
+                let mag_hi = ie.mag_hi.add_up(m_dy.mul_up(ve.mag_hi));
+                let max_abs_err = g_m
+                    .sub_up(Dy::ONE)
+                    .mul_up(ie.mag_hi)
+                    .add_up(r_mag.mul_up(m_dy.mul_up(ve.mag_hi)))
+                    .add_up(a_mag);
+                let same_sign = ie.is_cancellation_free_sign_definite()
+                    && ve.is_cancellation_free_sign_definite()
+                    && ((ie.ideal_lo >= Dy::ZERO && ve.ideal_lo >= Dy::ZERO)
+                        || (ie.ideal_hi <= Dy::ZERO && ve.ideal_hi <= Dy::ZERO));
+                let (exact_rel, exact_abs) = if same_sign {
+                    (r_mag, a_mag)
+                } else {
+                    (Dy::ZERO, max_abs_err)
+                };
+                clamped.err = Some(
+                    error::ErrorEnvelope {
+                        ideal_lo,
+                        ideal_hi,
+                        mag_lo,
+                        mag_hi,
+                        exact_rel,
+                        exact_abs,
+                        mag_rel: r_mag,
+                        mag_abs: a_mag,
+                        max_abs_err,
+                    }
+                    .tighten(),
+                );
+            }
+            clamped
         }
         _ => FloatInterval::unknown(),
     }
@@ -955,6 +1167,128 @@ fn verify_stored_value(
         ),
         witness: BTreeMap::new(),
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_stored_tolerance(
+    buf_name: &str,
+    stored: &FloatInterval,
+    inexact_cf: bool,
+    tol: ErrorTolerance,
+    inst: &PtxInst,
+    src_line: u32,
+    spec: &OpSpec,
+    functional_ran: bool,
+    verified_equiv: Option<&VerifiedOutputEquiv>,
+    reported_req_func: &mut BTreeSet<String>,
+    failures: &mut Vec<FailureDiagnostic>,
+    inconclusives: &mut Vec<FailureDiagnostic>,
+) {
+    if !functional_ran {
+        if reported_req_func.insert(buf_name.to_string()) {
+            inconclusives.push(FailureDiagnostic {
+                domain: Domain::Numerics,
+                code: "ToleranceRequiresFunctionalDomain".to_string(),
+                line: src_line,
+                message: format!(
+                    "output `{buf_name}` declares quantitative ErrorTolerance against OpSpec.math, which requires `functional` domain verification"
+                ),
+                witness: BTreeMap::new(),
+            });
+        }
+        return;
+    }
+
+    if spec.numerics.mode == NumericsMode::ExactAlgebraic
+        && verified_equiv.is_some_and(|v| v.discontinuous_spec)
+    {
+        inconclusives.push(FailureDiagnostic {
+            domain: Domain::Numerics,
+            code: "ToleranceUnsupportedDiscontinuousSpec".to_string(),
+            line: src_line,
+            message: format!(
+                "output `{buf_name}` depends on a discontinuous OpSpec.math primitive under ExactAlgebraic; quantitative tolerance cannot be certified statically"
+            ),
+            witness: BTreeMap::new(),
+        });
+        return;
+    }
+
+    let value_proved = verified_equiv.is_some_and(|v| v.value_proved);
+    if !value_proved {
+        inconclusives.push(FailureDiagnostic {
+            domain: Domain::Numerics,
+            code: "ToleranceUnverifiedDueToFunctional".to_string(),
+            line: src_line,
+            message: format!(
+                "output `{buf_name}` cannot certify quantitative ErrorTolerance because OpSpec.math functional equivalence was not proved"
+            ),
+            witness: BTreeMap::new(),
+        });
+        return;
+    }
+
+    let mut eff_env = stored.is_strictly_finite().then_some(stored.err).flatten();
+    if spec.numerics.mode == NumericsMode::ExactAlgebraic
+        && let Some(cast_dt) = verified_equiv.and_then(|v| v.root_cast_dtype)
+        && let Some(cast_fmt) = FloatFormat::from_spec_dtype(cast_dt)
+    {
+        let (u_cast, eta_cast) = cast_fmt.round_error_rn();
+        eff_env = eff_env.and_then(|e| e.against_rounded_spec(u_cast, eta_cast));
+    }
+
+    let mag_non_inflated = verified_equiv.is_some_and(|v| v.magnitude_non_inflated);
+    let allow_magnitude = tol.scale == ToleranceScale::Magnitude
+        && (spec.numerics.mode == NumericsMode::ExactBitwise || mag_non_inflated);
+
+    let Some(env) = eff_env else {
+        let cf_hint = if inexact_cf {
+            "; control flow or store guard depends on an inexact floating-point predicate"
+        } else {
+            ""
+        };
+        failures.push(FailureDiagnostic {
+            domain: Domain::Numerics,
+            code: "ErrorToleranceExceeded".to_string(),
+            line: src_line,
+            message: format!(
+                "output store `{}` to `{buf_name}` lacks a finite bounded error envelope to certify {:?} tolerance (abs_tol={:.3e}, rel_tol={:.3e}){}{cf_hint}",
+                inst.full_mnemonic(),
+                tol.scale,
+                tol.abs_tol,
+                tol.rel_tol,
+                format_unbounded_hint(&stored.unbounded_params),
+            ),
+            witness: BTreeMap::new(),
+        });
+        return;
+    };
+
+    if !certify_error_tolerance(env, tol, allow_magnitude) {
+        let inflation_hint = if tol.scale == ToleranceScale::Magnitude && !mag_non_inflated {
+            "; PTX computation inflates cancellation magnitude relative to OpSpec.math (only Exact envelope allowed)"
+        } else {
+            ""
+        };
+        failures.push(FailureDiagnostic {
+            domain: Domain::Numerics,
+            code: "ErrorToleranceExceeded".to_string(),
+            line: src_line,
+            message: format!(
+                "output store `{}` to `{buf_name}` exceeds {:?} tolerance (abs_tol={:.3e}, rel_tol={:.3e}): derived exact=({:.3e}*|y|+{:.3e}), mag=({:.3e}*M+{:.3e}), max_abs={:.3e}{inflation_hint}",
+                inst.full_mnemonic(),
+                tol.scale,
+                tol.abs_tol,
+                tol.rel_tol,
+                env.exact_rel.to_f64_up(),
+                env.exact_abs.to_f64_up(),
+                env.mag_rel.to_f64_up(),
+                env.mag_abs.to_f64_up(),
+                env.max_abs_err.to_f64_up(),
+            ),
+            witness: BTreeMap::new(),
+        });
+    }
 }
 
 fn format_unbounded_hint(unbounded: &BTreeSet<String>) -> String {

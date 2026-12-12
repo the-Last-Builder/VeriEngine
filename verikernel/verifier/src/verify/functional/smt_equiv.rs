@@ -1278,6 +1278,59 @@ pub fn check_equiv_smt(
     )
 }
 
+/// Proves universal real inequality `actual <= expected` under path `guards` via purified
+/// `QF_LIA -> QF_UFNRA` dual-SMT (`Z3 ∧ CVC5`) with mandatory preamble vacuity checking.
+///
+/// Used to certify cancellation-free magnitude non-inflation (`M_ptx <= M_spec`) when
+/// `ToleranceScale::Magnitude` is active and Tier-1 equality does not already match.
+pub fn check_expr_leq_smt(
+    actual: &TensorExpr,
+    expected: &TensorExpr,
+    guards: &[LinearCmp],
+    var_table: &VarTable,
+    solver_mode: SolverMode,
+    timeout_ms: u64,
+) -> SmtResult {
+    let eff_timeout = timeout_ms.min(EQUIV_SMT_TIMEOUT_CAP_MS);
+    let mut pctx = PurifyCtx::new(guards, var_table, solver_mode, eff_timeout, 0);
+    let actual_r = match pctx.purify(actual, &[]) {
+        Ok(r) => r,
+        Err(reason) => return SmtResult::Unknown { reason },
+    };
+    let expected_r = match pctx.purify(expected, &[]) {
+        Ok(r) => r,
+        Err(reason) => return SmtResult::Unknown { reason },
+    };
+    if actual_r == expected_r {
+        return SmtResult::Proved;
+    }
+
+    let mut emitter = UfnraEmitter::default();
+    let actual_smt = match emitter.emit_expr(&actual_r) {
+        Ok(s) => s,
+        Err(reason) => return SmtResult::Unknown { reason },
+    };
+    let expected_smt = match emitter.emit_expr(&expected_r) {
+        Ok(s) => s,
+        Err(reason) => return SmtResult::Unknown { reason },
+    };
+    let preamble = emitter.build_preamble(&pctx.non_neg_atoms);
+
+    let vacuity_script = format!("{preamble}(check-sat)\n");
+    match check_raw_smt2(&vacuity_script, solver_mode, eff_timeout) {
+        SmtResult::Refuted { .. } => {}
+        SmtResult::Proved => {
+            return SmtResult::Unknown {
+                reason: "QF_UFNRA preamble vacuity check returned unsat".to_string(),
+            };
+        }
+        other => return other,
+    }
+
+    let leq_script = format!("{preamble}(assert (> {actual_smt} {expected_smt}))\n(check-sat)\n");
+    check_raw_smt2(&leq_script, solver_mode, eff_timeout)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_equiv_smt_inner(
     actual: &TensorExpr,

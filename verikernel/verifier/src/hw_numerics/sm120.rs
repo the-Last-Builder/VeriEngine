@@ -102,10 +102,7 @@ impl Sm120BfmaConfig {
     }
 }
 
-/// Derives outward-sound per-step `(step_rel, step_abs)` error bounds for one `mma.sync`
-/// accumulation step directly from [`Sm120BfmaConfig`].
-#[must_use]
-pub fn mma_step_error(kind: MmaKind, out_is_f16: bool) -> (Dy, Dy) {
+fn bfma_trunc_scaled(kind: MmaKind, out_is_f16: bool) -> (Dy, Dy, Dy, FloatFormat) {
     let cfg = Sm120BfmaConfig::for_mma_kind(kind, out_is_f16);
     let out_fmt = if out_is_f16 {
         FloatFormat::F16
@@ -133,12 +130,55 @@ pub fn mma_step_error(kind: MmaKind, out_is_f16: bool) -> (Dy, Dy) {
     let trunc = Dy::from_int(n_terms + 1).mul_up(align_quantum);
     let one_plus_u = Dy::ONE.add_up(u_out);
     let trunc_scaled = trunc.mul_up(one_plus_u);
+    (trunc_scaled, u_out, eta_out, out_fmt)
+}
+
+/// Derives outward-sound per-step `(step_rel, step_abs)` error bounds for one `mma.sync`
+/// accumulation step directly from [`Sm120BfmaConfig`].
+#[must_use]
+pub fn mma_step_error(kind: MmaKind, out_is_f16: bool) -> (Dy, Dy) {
+    let (trunc_scaled, u_out, eta_out, out_fmt) = bfma_trunc_scaled(kind, out_is_f16);
     let step_rel = trunc_scaled.add_up(u_out).cap_up(MAX_MANTISSA_BITS);
     let step_abs = trunc_scaled
         .mul_up(Dy::pow2(i64::from(out_fmt.spec().emin)))
         .add_up(eta_out)
         .cap_up(MAX_MANTISSA_BITS);
     (step_rel, step_abs)
+}
+
+/// Computes the extra outward-sound BFMA alignment truncation bound caused by unnormalized
+/// subnormal `A`/`B` inputs anchoring `e_max` at `in_emin` on `sm_120`/`sm_120a`.
+///
+/// Returns `Dy::ZERO` for `NvFp4` (already covered by `eff_align_bits`) and whenever both `A`
+/// and `B` are provably normal-only (`min_abs >= 2^in_emin`) or identically zero.
+#[must_use]
+pub fn mma_subnormal_anchor_abs(
+    kind: MmaKind,
+    out_is_f16: bool,
+    a_min_abs: Dy,
+    a_max_abs: Dy,
+    b_min_abs: Dy,
+    b_max_abs: Dy,
+    scale_prod_hi: Dy,
+) -> Dy {
+    let in_emin = match kind {
+        MmaKind::M16N8K16Bf16 => -126,
+        MmaKind::M16N8K16F16 => -14,
+        MmaKind::M16N8K32MxFp8 => -6,
+        MmaKind::M16N8K64NvFp4 => return Dy::ZERO,
+    };
+    let min_norm = Dy::pow2(in_emin);
+    if a_max_abs.is_zero()
+        || b_max_abs.is_zero()
+        || (a_min_abs >= min_norm && b_min_abs >= min_norm)
+    {
+        return Dy::ZERO;
+    }
+    let a_sub = scale_prod_hi
+        .mul_up(min_norm)
+        .mul_up(a_max_abs.max(b_max_abs).max(min_norm));
+    let (trunc_scaled, _, _, _) = bfma_trunc_scaled(kind, out_is_f16);
+    trunc_scaled.mul_up(a_sub).cap_up(MAX_MANTISSA_BITS)
 }
 
 /// Hardware Special Function Unit (SFU) / approximate transcendental instruction family.
@@ -174,12 +214,31 @@ fn dy_ratio_up(num: i64, den: i64) -> Dy {
         .unwrap_or(Dy::ZERO)
 }
 
+/// Converts a PTX ISA "$k$-ulp from correctly RNE-rounded `f32`" bound into an outward-sound
+/// exact-real `(rel_err, abs_err)` envelope accounting for both RNE grid rounding (`2^-24`) and
+/// power-of-two bin boundary crossings (`|y - exact| <= rho * |exact| + alpha`).
 fn ulp_f32_envelope(ulps: u32, ftz: bool) -> SfuErrorEnvelope {
+    let q = Dy::pow2(-23);
+    let (u, eta) = FloatFormat::F32.round_error_rn();
+    let s = Dy::pow2(-149);
     let k = Dy::from_int(i64::from(ulps));
-    let rel_err = k.mul_up(Dy::pow2(-23));
-    let sub_abs = k.mul_up(Dy::pow2(-149));
+    let kq = k.mul_up(q);
+    let denom = Dy::ONE.sub_down(kq);
+    let rel_err = kq
+        .mul_up(Dy::ONE.add_up(u))
+        .div_up(denom)
+        .unwrap_or(Dy::ONE)
+        .add_up(u)
+        .cap_up(MAX_MANTISSA_BITS);
+    let sub_abs = kq
+        .mul_up(eta)
+        .add_up(k.mul_up(s))
+        .div_up(denom)
+        .unwrap_or(s)
+        .add_up(eta)
+        .cap_up(MAX_MANTISSA_BITS);
     let abs_err = if ftz {
-        Dy::pow2(-126).add_up(sub_abs)
+        Dy::pow2(-126).add_up(sub_abs).cap_up(MAX_MANTISSA_BITS)
     } else {
         sub_abs
     };
@@ -203,17 +262,12 @@ pub fn sfu_envelope(op: SfuOp, x_lo: Dy, x_hi: Dy, ftz: bool) -> SfuErrorEnvelop
         SfuOp::RcpF32 => ulp_f32_envelope(1, ftz),
         SfuOp::DivApproxF32 | SfuOp::DivFullF32 => ulp_f32_envelope(2, ftz),
         SfuOp::SqrtF32 => {
-            let abs_err = if ftz && lo < Dy::pow2(-126) {
+            let mut env = ulp_f32_envelope(1, ftz);
+            if ftz && lo < Dy::pow2(-126) {
                 // Subnormal input flushed to zero loses up to `sqrt(2^-126) = 2^-63`.
-                Dy::pow2(-63)
-            } else {
-                Dy::pow2(-149)
-            };
-            SfuErrorEnvelope {
-                rel_err: Dy::pow2(-23),
-                abs_err,
-                max_ulp: Some(1),
+                env.abs_err = env.abs_err.max(Dy::pow2(-63));
             }
+            env
         }
         SfuOp::RsqrtF32 => {
             let rel_err = dy_ratio_up(1072, 1000).mul_up(Dy::pow2(-23));
@@ -349,5 +403,32 @@ mod tests {
             false,
         );
         assert_eq!(sin_huge.abs_err, Dy::from_int(2));
+
+        // Exact-real ULP conversion strictly exceeds `k * 2^-23` (by `~0.5 * 2^-23` bin rounding).
+        let ex2_env = sfu_envelope(SfuOp::Ex2F32, Dy::from_int(-4), Dy::from_int(4), false);
+        assert!(ex2_env.rel_err > Dy::from_int(2).mul_up(Dy::pow2(-23)));
+        assert!(ex2_env.rel_err < Dy::from_int(3).mul_up(Dy::pow2(-23)));
+
+        // Subnormal `f16` (`2^-24`) x `2^14` BFMA anchor exceeds `2^-26`, while normal-only is `0`.
+        let f16_sub_anchor = mma_subnormal_anchor_abs(
+            MmaKind::M16N8K16F16,
+            false,
+            Dy::ZERO,
+            Dy::pow2(-24),
+            Dy::pow2(14),
+            Dy::pow2(14),
+            Dy::ONE,
+        );
+        assert!(f16_sub_anchor > Dy::pow2(-26));
+        let f16_norm_anchor = mma_subnormal_anchor_abs(
+            MmaKind::M16N8K16F16,
+            false,
+            Dy::pow2(-14),
+            Dy::ONE,
+            Dy::pow2(-14),
+            Dy::pow2(14),
+            Dy::ONE,
+        );
+        assert_eq!(f16_norm_anchor, Dy::ZERO);
     }
 }

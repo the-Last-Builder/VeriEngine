@@ -6,19 +6,22 @@ mod mem;
 mod mma;
 
 pub(super) use arith::{
-    eval_minmax_est, eval_real_mul_unrounded, online_softmax_l_init_valid, prob_covers_max_of,
+    eval_add_est, eval_minmax_est, eval_real_add_unrounded, eval_real_mul_unrounded,
 };
 pub(super) use mem::{extract_global_store_value, smem_span_from_offset, spec_float_param_est};
-pub(super) use mma::{detect_mma_kind, eval_mma_dot_unrounded};
+pub(super) use mma::{detect_mma_kind, eval_mma_dot_unrounded, eval_mma_subnormal_abs};
 
 use super::domain::{
-    BlockState, FloatInterval, IntRange, RegVal, SoftmaxTag, invalidate_stale_softmax_tags,
-    min_pos_normal_f16, min_pos_normal_f32,
+    BlockState, FloatInterval, IntRange, RegVal, RsqrtSqBound, SqLowerBound,
+    invalidate_stale_sq_lbs, min_pos_normal_f16, min_pos_normal_f32,
 };
+use super::error::{ErrorEnvelope, dy_abs_diff_up};
+use super::softmax::{SoftmaxTag, invalidate_stale_softmax_tags};
 use crate::hw_numerics::{Dy, FloatFormat, FloatRoundMode};
 use crate::ptx::ast::{Operand, PtxInst};
 use crate::ptx::lower::LoweredKernel;
-use crate::spec::{LaunchBinding, OpSpec, SpecDType, TensorMapOobFill};
+use crate::spec::{LaunchBinding, NumericsMode, OpSpec, SpecDType, TensorMapOobFill};
+use crate::verify::functional::canon::SpecBasis;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Context shared by instruction transfer functions across CFG and loop passes.
@@ -27,6 +30,7 @@ pub(super) struct TransferCtx<'a> {
     pub(super) spec: &'a OpSpec,
     pub(super) launch: &'a LaunchBinding,
     pub(super) verified_smem_regions: &'a BTreeSet<u32>,
+    pub(super) spec_basis: Option<SpecBasis>,
     pub(super) const_tables: BTreeMap<String, RegVal>,
 }
 
@@ -37,12 +41,16 @@ impl<'a> TransferCtx<'a> {
         launch: &'a LaunchBinding,
         verified_smem_regions: &'a BTreeSet<u32>,
     ) -> Self {
-        let const_tables = mem::build_const_table_summaries(&lowered.data_decls);
+        let spec_basis = (spec.numerics.mode == NumericsMode::ExactAlgebraic)
+            .then(|| SpecBasis::from_spec(spec));
+        let const_tables =
+            mem::build_const_table_summaries(&lowered.data_decls, spec_basis.as_ref());
         Self {
             lowered,
             spec,
             launch,
             verified_smem_regions,
+            spec_basis,
             const_tables,
         }
     }
@@ -153,11 +161,15 @@ pub(super) fn ptx_float_mod_matches_dtype(inst: &PtxInst, dt: SpecDType) -> bool
     }
 }
 
-pub(super) fn eval_operand_reg_val(op: &Operand, st: &BlockState) -> RegVal {
+pub(super) fn eval_operand_reg_val(
+    op: &Operand,
+    st: &BlockState,
+    basis: Option<&SpecBasis>,
+) -> RegVal {
     match op {
         Operand::ImmF32Bits(bits) => RegVal::Scalar {
             fmt: FloatFormat::F32,
-            est: FloatInterval::from_f32_bits(*bits),
+            est: FloatInterval::from_f32_bits_with_basis(*bits, basis),
         },
         Operand::ImmF64Bits(bits) => RegVal::Scalar {
             fmt: FloatFormat::F64,
@@ -172,38 +184,15 @@ pub(super) fn eval_operand_reg_val(op: &Operand, st: &BlockState) -> RegVal {
 
 /// Evaluates `op` as a floating-point operand matching `fmt`, failing closed to `Unknown` on
 /// any register representation mismatch.
-pub(super) fn eval_float_operand(op: &Operand, fmt: FloatFormat, st: &BlockState) -> FloatInterval {
-    match (fmt, eval_operand_reg_val(op, st)) {
-        (
-            FloatFormat::F32,
-            RegVal::Scalar {
-                fmt: FloatFormat::F32,
-                est,
-            },
-        ) => est,
-        (
-            FloatFormat::F64,
-            RegVal::Scalar {
-                fmt: FloatFormat::F64,
-                est,
-            },
-        ) => est,
-        (
-            FloatFormat::F16,
-            RegVal::Packed {
-                dtype: SpecDType::F16,
-                est,
-            },
-        ) => est,
-        (
-            FloatFormat::Bf16,
-            RegVal::Packed {
-                dtype: SpecDType::Bf16,
-                est,
-            },
-        ) => est,
-        _ => FloatInterval::unknown(),
-    }
+pub(super) fn eval_float_operand(
+    op: &Operand,
+    fmt: FloatFormat,
+    st: &BlockState,
+    basis: Option<&SpecBasis>,
+) -> FloatInterval {
+    eval_operand_reg_val(op, st, basis)
+        .as_float_interval(fmt)
+        .unwrap_or_else(FloatInterval::unknown)
 }
 
 /// Wraps a floating-point interval produced in `fmt` into its canonical typed `RegVal`.
@@ -236,11 +225,17 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
             &site.byte_offset,
             site.width_bytes,
             st,
+            ctx,
         );
         return;
     }
     if let Some(cp) = ctx.lowered.sites.cp_async_sites.get(&inst.site_id) {
         let span = smem_span_from_offset(&cp.dst_byte_offset, cp.dst_width_bytes);
+        let clear_err = st.inexact_control
+            || inst
+                .guard
+                .as_ref()
+                .is_some_and(|g| st.inexact_preds.contains(&g.pred_reg));
         if let Some((dt, vr)) = mem::spec_buffer_info(ctx.spec, &cp.src_buf_name)
             && dt.is_float_or_quant()
         {
@@ -255,6 +250,10 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
                 est =
                     FloatInterval::join(&est, &FloatInterval::finite_interval(Dy::ZERO, Dy::ZERO));
             }
+            if clear_err {
+                est.err = None;
+                est.ex2_pos_inf_min_ideal_exp = None;
+            }
             st.smem
                 .record_write(cp.dst_region_id, span, Some(dt), est, false);
         } else {
@@ -266,6 +265,11 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
     if let Some(tma) = ctx.lowered.sites.tma_sites.get(&inst.site_id) {
         if !tma.is_store {
             let span = smem_span_from_offset(&tma.smem_byte_offset, tma.tile_bytes);
+            let clear_err = st.inexact_control
+                || inst
+                    .guard
+                    .as_ref()
+                    .is_some_and(|g| st.inexact_preds.contains(&g.pred_reg));
             if let Some((dt, vr)) = mem::spec_buffer_info(ctx.spec, &tma.buf_name)
                 && dt.is_float_or_quant()
             {
@@ -293,6 +297,10 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
                         est.intrinsic_nan = true;
                     }
                 }
+                if clear_err {
+                    est.err = None;
+                    est.ex2_pos_inf_min_ideal_exp = None;
+                }
                 st.smem
                     .record_write(tma.smem_region_id, span, Some(dt), est, false);
             } else {
@@ -310,7 +318,17 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
 
     // `mma.sync` has a 4-register destination tuple with per-register accumulator correspondence.
     if op == "mma" {
-        mma::transfer_mma(inst, st);
+        mma::transfer_mma(inst, st, ctx);
+        return;
+    }
+
+    // Track inexact floating-point predicates (`setp`, `.pred` combinators, `DualReg(_, p)`)
+    // so downstream `selp` / `@%p` / `bra` soundly bound hardware-vs-ideal branch-flip discrepancy.
+    if op == "setp" {
+        update_setp_predicates(inst, st, ctx);
+        return;
+    }
+    if update_pred_combinator(inst, st) {
         return;
     }
 
@@ -342,11 +360,14 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
     let computed_int = int_range::transfer_int_inst(inst, st, ctx);
 
     let mut new_tag: Option<SoftmaxTag> = None;
+    let mut new_sq_lbs: Option<BTreeMap<String, SqLowerBound>> = None;
+    let mut new_rsqrt_lbs: Option<BTreeMap<String, RsqrtSqBound>> = None;
     let min_norm = min_pos_normal_for(inst);
     let env = FloatOpEnv::from_inst(inst);
     let dst_count = dst_regs.len() as u32;
+    let basis = ctx.spec_basis.as_ref();
 
-    let computed = match op {
+    let mut computed = match op {
         "ld" if inst.has_modifier("const") => mem::transfer_ld_const(inst, dst_count, ctx),
         "ld" if ctx.lowered.sites.global_sites.contains_key(&inst.site_id) => {
             mem::transfer_ld_global(inst, dst_count, ctx)
@@ -358,69 +379,135 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
             mem::transfer_ldmatrix(inst, ctx, &st.smem)
         }
         "ld" if inst.has_modifier("param") => mem::transfer_ld_param(inst, ctx),
-        "mov" => inst
-            .operands
-            .get(1)
-            .map_or(RegVal::Unknown, |src| eval_operand_reg_val(src, st)),
-        "cvt" => arith::transfer_cvt(inst, st, ctx),
+        "mov" => {
+            if let Some(Operand::Reg(sr)) = inst.operands.get(1) {
+                if let Some(tag) = st.tags.get(sr) {
+                    new_tag = Some(tag.clone());
+                }
+                if let Some(lbs) = st.sq_sum_lbs.get(sr) {
+                    new_sq_lbs = Some(lbs.clone());
+                }
+                if let Some(lbs) = st.rsqrt_sq_lbs.get(sr) {
+                    new_rsqrt_lbs = Some(lbs.clone());
+                }
+            }
+            inst.operands
+                .get(1)
+                .map_or(RegVal::Unknown, |src| eval_operand_reg_val(src, st, basis))
+        }
+        "cvt" => arith::transfer_cvt(inst, st, ctx, &mut new_tag),
         "copysign" if is_float_inst(inst) => {
-            wrap_float_reg(env.fmt, arith::transfer_copysign(inst, st, env.fmt))
+            wrap_float_reg(env.fmt, arith::transfer_copysign(inst, st, env.fmt, basis))
         }
-        "abs" if is_float_inst(inst) => {
-            wrap_float_reg(env.fmt, arith::transfer_abs(inst, st, env.fmt))
-        }
-        "neg" if is_float_inst(inst) => {
-            wrap_float_reg(env.fmt, arith::transfer_neg(inst, st, env.fmt))
-        }
-        "min" if is_float_inst(inst) => {
-            wrap_float_reg(env.fmt, arith::transfer_minmax(inst, st, env.fmt, false))
-        }
+        "abs" if is_float_inst(inst) => wrap_float_reg(
+            env.fmt,
+            arith::transfer_abs(inst, st, env.fmt, env.ftz, basis),
+        ),
+        "neg" if is_float_inst(inst) => wrap_float_reg(
+            env.fmt,
+            arith::transfer_neg(inst, st, env.fmt, env.ftz, basis),
+        ),
+        "min" if is_float_inst(inst) => wrap_float_reg(
+            env.fmt,
+            arith::transfer_minmax(inst, st, env.fmt, false, basis),
+        ),
         "max" if is_float_inst(inst) => wrap_float_reg(
             env.fmt,
-            arith::transfer_max(inst, st, env.fmt, &mut new_tag),
+            arith::transfer_max(inst, st, env.fmt, basis, &mut new_tag),
         ),
-        "sub" if is_float_inst(inst) => {
-            wrap_float_reg(env.fmt, arith::transfer_sub(inst, st, env, &mut new_tag))
-        }
+        "sub" if is_float_inst(inst) => wrap_float_reg(
+            env.fmt,
+            arith::transfer_sub(inst, st, env, basis, &mut new_tag),
+        ),
         "add" if is_float_inst(inst) => wrap_float_reg(
             env.fmt,
-            arith::transfer_add(inst, st, env, ctx, &mut new_tag),
+            arith::transfer_add(inst, st, env, ctx, &mut new_tag, &mut new_sq_lbs),
         ),
         "mul" if is_float_inst(inst) => wrap_float_reg(
             env.fmt,
-            arith::transfer_mul(inst, st, env, min_norm, ctx, &mut new_tag),
+            arith::transfer_mul(inst, st, env, min_norm, ctx, &mut new_tag, &mut new_sq_lbs),
         ),
-        "fma" | "mad" if is_float_inst(inst) => {
-            wrap_float_reg(env.fmt, arith::transfer_fma(inst, st, env, ctx))
-        }
-        "div" if is_float_inst(inst) => wrap_float_reg(env.fmt, arith::transfer_div(inst, st, env)),
-        "rcp" => wrap_float_reg(env.fmt, arith::transfer_rcp(inst, st, env)),
-        "sqrt" => wrap_float_reg(env.fmt, arith::transfer_sqrt(inst, st, env)),
-        "rsqrt" => wrap_float_reg(env.fmt, arith::transfer_rsqrt(inst, st, env.fmt, env.ftz)),
+        "fma" | "mad" if is_float_inst(inst) => wrap_float_reg(
+            env.fmt,
+            arith::transfer_fma(inst, st, env, min_norm, ctx, &mut new_sq_lbs),
+        ),
+        "div" if is_float_inst(inst) => wrap_float_reg(
+            env.fmt,
+            arith::transfer_div(inst, st, env, basis, &mut new_tag),
+        ),
+        "rcp" => wrap_float_reg(
+            env.fmt,
+            arith::transfer_rcp(inst, st, env, basis, &mut new_tag),
+        ),
+        "sqrt" => wrap_float_reg(env.fmt, arith::transfer_sqrt(inst, st, env, basis)),
+        "rsqrt" => wrap_float_reg(
+            env.fmt,
+            arith::transfer_rsqrt(inst, st, env.fmt, env.ftz, basis, &mut new_rsqrt_lbs),
+        ),
         "ex2" => wrap_float_reg(
             env.fmt,
-            arith::transfer_ex2(inst, st, env.fmt, env.ftz, &mut new_tag),
+            arith::transfer_ex2(inst, st, env.fmt, env.ftz, basis, &mut new_tag),
         ),
-        "lg2" => wrap_float_reg(env.fmt, arith::transfer_lg2(inst, st, env.fmt, env.ftz)),
-        "tanh" => wrap_float_reg(env.fmt, arith::transfer_tanh(inst, st, env.fmt, env.ftz)),
-        "sin" | "cos" => wrap_float_reg(env.fmt, arith::transfer_trig(inst, st, env.fmt)),
-        "shfl" => transfer_shfl(inst, st, &mut new_tag),
+        "lg2" => wrap_float_reg(
+            env.fmt,
+            arith::transfer_lg2(inst, st, env.fmt, env.ftz, basis),
+        ),
+        "tanh" => wrap_float_reg(
+            env.fmt,
+            arith::transfer_tanh(inst, st, env.fmt, env.ftz, basis),
+        ),
+        "sin" | "cos" => wrap_float_reg(env.fmt, arith::transfer_trig(inst, st, env.fmt, basis)),
+        "shfl" => transfer_shfl(inst, st, basis, &mut new_tag),
         "selp" => match (inst.operands.get(1), inst.operands.get(2)) {
             (Some(a), Some(b)) => {
-                RegVal::join(&eval_operand_reg_val(a, st), &eval_operand_reg_val(b, st))
+                let va = eval_operand_reg_val(a, st, basis);
+                let vb = eval_operand_reg_val(b, st, basis);
+                let joined = RegVal::join(&va, &vb);
+                let pred_inexact = inst
+                    .operands
+                    .get(3)
+                    .is_some_and(|p| operand_is_inexact_pred(p, &st.inexact_preds));
+                if pred_inexact {
+                    add_branch_flip_discrepancy(&va, &vb, joined)
+                } else {
+                    joined
+                }
             }
             _ => RegVal::Unknown,
         },
-        "xor" | "and" | "or" | "shl" | "shr" => arith::transfer_bitwise_float_idiom(inst, st),
+        "xor" | "and" | "or" | "shl" | "shr" => {
+            arith::transfer_bitwise_float_idiom(inst, st, basis)
+        }
         _ => RegVal::Unknown,
     };
 
+    if st.inexact_control {
+        computed.clear_err();
+        new_tag = None;
+        new_sq_lbs = None;
+        new_rsqrt_lbs = None;
+    }
+
+    let guard_inexact = inst
+        .guard
+        .as_ref()
+        .is_some_and(|g| st.inexact_preds.contains(&g.pred_reg));
+
     for &r in &dst_regs {
         invalidate_stale_softmax_tags(&mut st.tags, r);
+        invalidate_stale_sq_lbs(&mut st.sq_sum_lbs, &mut st.rsqrt_sq_lbs, r);
         if inst.guard.is_some() {
             let prev = st.regs.get(r).cloned().unwrap_or(RegVal::Unknown);
-            st.regs
-                .insert(r.to_string(), RegVal::join(&prev, &computed));
+            let joined = RegVal::join(&prev, &computed);
+            let mut final_val = if guard_inexact {
+                add_branch_flip_discrepancy(&prev, &computed, joined)
+            } else {
+                joined
+            };
+            if st.inexact_control {
+                final_val.clear_err();
+            }
+            st.regs.insert(r.to_string(), final_val);
             st.tags.remove(r);
             match (st.int_ranges.get(r).copied(), computed_int) {
                 (Some(pi), Some(ci)) => {
@@ -440,6 +527,24 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
                     st.tags.remove(r);
                 }
             }
+            if let Some(lbs) = &new_sq_lbs
+                && !lbs.is_empty()
+            {
+                let mut filtered = lbs.clone();
+                filtered.remove(r);
+                if !filtered.is_empty() {
+                    st.sq_sum_lbs.insert(r.to_string(), filtered);
+                }
+            }
+            if let Some(lbs) = &new_rsqrt_lbs
+                && !lbs.is_empty()
+            {
+                let mut filtered = lbs.clone();
+                filtered.remove(r);
+                if !filtered.is_empty() {
+                    st.rsqrt_sq_lbs.insert(r.to_string(), filtered);
+                }
+            }
             if let Some(ci) = computed_int {
                 st.int_ranges.insert(r.to_string(), ci);
             } else {
@@ -449,7 +554,201 @@ pub(super) fn transfer_inst(inst: &PtxInst, st: &mut BlockState, ctx: &TransferC
     }
 }
 
-fn transfer_shfl(inst: &PtxInst, st: &BlockState, new_tag: &mut Option<SoftmaxTag>) -> RegVal {
+fn operand_is_inexact_pred(op: &Operand, inexact_preds: &BTreeSet<String>) -> bool {
+    match op {
+        Operand::Reg(r) | Operand::Ident(r) => {
+            let name = r.strip_prefix('!').unwrap_or(r);
+            inexact_preds.contains(name)
+        }
+        _ => false,
+    }
+}
+
+fn update_setp_predicates(inst: &PtxInst, st: &mut BlockState, ctx: &TransferCtx<'_>) {
+    let Some(dst_op) = inst.operands.first() else {
+        return;
+    };
+    let mut preds = Vec::new();
+    match dst_op {
+        Operand::Reg(p) if p != "_" => preds.push(p.as_str()),
+        Operand::DualReg(p, q) => {
+            if p != "_" {
+                preds.push(p.as_str());
+            }
+            if q != "_" {
+                preds.push(q.as_str());
+            }
+        }
+        _ => {}
+    }
+    if preds.is_empty() {
+        return;
+    }
+    let guard_inexact = inst
+        .guard
+        .as_ref()
+        .is_some_and(|g| st.inexact_preds.contains(&g.pred_reg));
+    let extra_pred_inexact = inst
+        .operands
+        .get(3)
+        .is_some_and(|p| operand_is_inexact_pred(p, &st.inexact_preds));
+    let src_inexact = if is_float_inst(inst) {
+        let fmt = inst_float_format(inst);
+        let ftz = inst.has_modifier("ftz");
+        let basis = ctx.spec_basis.as_ref();
+        match (inst.operands.get(1), inst.operands.get(2)) {
+            (Some(a), Some(b)) => {
+                let ba = eval_float_operand(a, fmt, st, basis).apply_input_ftz(fmt, ftz);
+                let bb = eval_float_operand(b, fmt, st, basis).apply_input_ftz(fmt, ftz);
+                let both_exact = ba.is_strictly_finite()
+                    && bb.is_strictly_finite()
+                    && ba.err.is_some_and(|e| e.max_abs_err.is_zero())
+                    && bb.err.is_some_and(|e| e.max_abs_err.is_zero());
+                let disjoint = if let (Some((alo, ahi)), Some((blo, bhi)), Some(ea), Some(eb)) =
+                    (ba.finite_range, bb.finite_range, ba.err, bb.err)
+                {
+                    let a_lo = alo.min(ea.ideal_lo);
+                    let a_hi = ahi.max(ea.ideal_hi);
+                    let b_lo = blo.min(eb.ideal_lo);
+                    let b_hi = bhi.max(eb.ideal_hi);
+                    ba.is_strictly_finite()
+                        && bb.is_strictly_finite()
+                        && (a_hi < b_lo || b_hi < a_lo)
+                } else {
+                    false
+                };
+                !(both_exact || disjoint)
+            }
+            _ => true,
+        }
+    } else {
+        false
+    };
+    let inexact = st.inexact_control || src_inexact || guard_inexact || extra_pred_inexact;
+    for p in preds {
+        if inexact {
+            st.inexact_preds.insert(p.to_string());
+        } else if inst.guard.is_none() {
+            st.inexact_preds.remove(p);
+        }
+    }
+}
+
+/// Propagates inexact predicate taint across `.pred` combinators (`and`, `or`, `xor`, `not`,
+/// `mov`, `selp`, `vote`) and `DualReg(_, p)` predicate destinations.
+/// Returns `true` iff `inst` is a pure `.pred` instruction fully handled here.
+fn update_pred_combinator(inst: &PtxInst, st: &mut BlockState) -> bool {
+    let op = inst.opcode.as_str();
+    let guard_inexact = inst
+        .guard
+        .as_ref()
+        .is_some_and(|g| st.inexact_preds.contains(&g.pred_reg));
+    let src_pred_inexact = inst
+        .operands
+        .iter()
+        .skip(1)
+        .any(|o| operand_is_inexact_pred(o, &st.inexact_preds));
+    let inexact = st.inexact_control || guard_inexact || src_pred_inexact;
+
+    if inst.has_modifier("pred")
+        && matches!(op, "and" | "or" | "xor" | "not" | "mov" | "selp" | "vote")
+    {
+        let mut dst_preds = Vec::new();
+        if let Some(dst_op) = inst.operands.first() {
+            match dst_op {
+                Operand::Reg(p) if p != "_" => dst_preds.push(p.as_str()),
+                Operand::DualReg(p, q) => {
+                    if p != "_" {
+                        dst_preds.push(p.as_str());
+                    }
+                    if q != "_" {
+                        dst_preds.push(q.as_str());
+                    }
+                }
+                _ => {}
+            }
+        }
+        for p in dst_preds {
+            if inexact {
+                st.inexact_preds.insert(p.to_string());
+            } else if inst.guard.is_none() {
+                st.inexact_preds.remove(p);
+            }
+        }
+        return true;
+    }
+
+    if let Some(Operand::DualReg(_, p)) = inst.operands.first()
+        && p != "_"
+    {
+        if inexact {
+            st.inexact_preds.insert(p.clone());
+        } else if inst.guard.is_none() {
+            st.inexact_preds.remove(p);
+        }
+    }
+    false
+}
+
+fn reg_val_est(rv: &RegVal) -> Option<&FloatInterval> {
+    match rv {
+        RegVal::Scalar { est, .. } | RegVal::Packed { est, .. } => Some(est),
+        RegVal::Unknown => None,
+    }
+}
+
+/// Replaces `joined.err` with a sound pure-additive envelope covering all four `(hw, ideal)`
+/// branch combinations when a `selp` or `@%p` write depends on an inexact floating-point predicate.
+pub(super) fn add_branch_flip_discrepancy(a: &RegVal, b: &RegVal, mut joined: RegVal) -> RegVal {
+    let flipped_env = match (reg_val_est(a), reg_val_est(b)) {
+        (Some(ea), Some(eb)) if ea.is_strictly_finite() && eb.is_strictly_finite() => {
+            if let (Some((alo, ahi)), Some((blo, bhi)), Some(erra), Some(errb)) =
+                (ea.finite_range, eb.finite_range, ea.err, eb.err)
+            {
+                let flip_ab =
+                    dy_abs_diff_up(ahi, errb.ideal_lo).max(dy_abs_diff_up(alo, errb.ideal_hi));
+                let flip_ba =
+                    dy_abs_diff_up(bhi, erra.ideal_lo).max(dy_abs_diff_up(blo, erra.ideal_hi));
+                let worst = erra
+                    .max_abs_err
+                    .max(errb.max_abs_err)
+                    .max(flip_ab)
+                    .max(flip_ba);
+                Some(
+                    ErrorEnvelope {
+                        ideal_lo: erra.ideal_lo.min(errb.ideal_lo),
+                        ideal_hi: erra.ideal_hi.max(errb.ideal_hi),
+                        mag_lo: erra.mag_lo.min(errb.mag_lo),
+                        mag_hi: erra.mag_hi.max(errb.mag_hi),
+                        exact_rel: Dy::ZERO,
+                        exact_abs: worst,
+                        mag_rel: Dy::ZERO,
+                        mag_abs: worst,
+                        max_abs_err: worst,
+                    }
+                    .tighten(),
+                )
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    match &mut joined {
+        RegVal::Scalar { est, .. } | RegVal::Packed { est, .. } => {
+            est.err = flipped_env;
+        }
+        RegVal::Unknown => {}
+    }
+    joined
+}
+
+fn transfer_shfl(
+    inst: &PtxInst,
+    st: &BlockState,
+    basis: Option<&SpecBasis>,
+    new_tag: &mut Option<SoftmaxTag>,
+) -> RegVal {
     if inst.has_modifier("bfly")
         && let (
             Some(Operand::Reg(sr)),
@@ -474,5 +773,5 @@ fn transfer_shfl(inst: &PtxInst, st: &BlockState, new_tag: &mut Option<SoftmaxTa
     }
     inst.operands
         .get(1)
-        .map_or(RegVal::Unknown, |o| eval_operand_reg_val(o, st))
+        .map_or(RegVal::Unknown, |o| eval_operand_reg_val(o, st, basis))
 }

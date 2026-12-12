@@ -158,6 +158,18 @@ impl FloatFormat {
             }
         }
     }
+
+    /// Returns `(rel_err, abs_err)` for rounding into `self` under `mode` and optional `.ftz`.
+    pub fn round_error(self, mode: FloatRoundMode, ftz: bool) -> (Dy, Dy) {
+        let (u, mut eta) = match mode {
+            FloatRoundMode::Rn => self.round_error_rn(),
+            FloatRoundMode::Rz | FloatRoundMode::Rm | FloatRoundMode::Rp => self.round_error_rz(),
+        };
+        if ftz {
+            eta = eta.max(self.min_pos_normal());
+        }
+        (u, eta)
+    }
 }
 
 /// IEEE-754 / PTX directed floating-point rounding modes.

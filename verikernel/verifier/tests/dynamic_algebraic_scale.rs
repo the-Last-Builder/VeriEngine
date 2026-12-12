@@ -1383,7 +1383,7 @@ fn paged_gqa_3d_decode_attention_softcap_and_lse_dual_ptxas_and_sim() {
         }],
     };
     let launch = default_launch("paged_gqa_decode", ["n_heads", "batch", "1"], [32, 1, 1], 0);
-    // scale / softcap = (1/sqrt(32)) / 30 = 0.0058925565 (0x3bc1130f)
+    // scale / softcap = (1/sqrt(32)) / 30 = 0.0058925566 (0x3bc11659)
     // softcap = 30.0 (0x41f00000)
     // log2(e) = 1.44269504 (0x3fb8aa3b), ln(2) = 0.69314718 (0x3f317218)
     let ptx = r#"
@@ -1471,7 +1471,7 @@ L_KV_LOOP:
     shfl.sync.bfly.b32 %f7, %f6, 1, 31, 0xffffffff;
     add.f32 %f6, %f6, %f7;
     // Softcap: 30.0 * tanh(dot * (scale / 30.0))
-    mul.f32 %f8, %f6, 0f3bc1130f;
+    mul.f32 %f8, %f6, 0f3bc11659;
     tanh.approx.f32 %f9, %f8;
     mul.f32 %f10, %f9, 0f41f00000;
     // Online softmax update

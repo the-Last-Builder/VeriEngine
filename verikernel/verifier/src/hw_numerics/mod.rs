@@ -20,5 +20,26 @@ pub use dyadic::{Dy, MAX_MANTISSA_BITS};
 pub use format::{FloatFormat, FloatFormatSpec, FloatRoundMode};
 pub use sm120::{
     BlockScaleStaging, FinalRoundMode, SfuErrorEnvelope, SfuOp, Sm120BfmaConfig, mma_step_error,
-    sfu_envelope,
+    mma_subnormal_anchor_abs, sfu_envelope,
 };
+
+/// Certified 96-bit dyadic lower/upper enclosures for `log2(e)` (`1.4426950408889634...`).
+const LOG2_E_95_LO: i128 = 57_151_038_579_037_013_201_318_837_968;
+const LOG2_E_95_HI: i128 = 57_151_038_579_037_013_201_318_837_969;
+
+/// Certified 96-bit dyadic lower/upper enclosures for `ln(2)` (`0.6931471805599453...`).
+const LN2_96_LO: i128 = 54_916_777_467_707_473_351_141_471_128;
+const LN2_96_HI: i128 = 54_916_777_467_707_473_351_141_471_129;
+
+/// Returns certified outward dyadic bounds `(lo, hi)` enclosing `log2(e)`.
+pub fn dy_log2_e_bounds() -> (Dy, Dy) {
+    (
+        Dy::normalize(LOG2_E_95_LO, -95),
+        Dy::normalize(LOG2_E_95_HI, -95),
+    )
+}
+
+/// Returns certified outward dyadic bounds `(lo, hi)` enclosing `ln(2)`.
+pub fn dy_ln_2_bounds() -> (Dy, Dy) {
+    (Dy::normalize(LN2_96_LO, -96), Dy::normalize(LN2_96_HI, -96))
+}

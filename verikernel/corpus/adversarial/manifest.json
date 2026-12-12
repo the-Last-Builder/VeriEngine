@@ -168,5 +168,25 @@
     "name": "unguarded_lg2_domain_trap",
     "expected_domain": "numerics",
     "expected_code": "UnguardedLogOperand"
+  },
+  {
+    "name": "gemm_bf16_cancellation_tolerance",
+    "expected_domain": "numerics",
+    "expected_code": "ErrorToleranceExceeded"
+  },
+  {
+    "name": "rmsnorm_f32_rsqrt_tolerance",
+    "expected_domain": "numerics",
+    "expected_code": "ErrorToleranceExceeded"
+  },
+  {
+    "name": "rope_trig_domain_tolerance",
+    "expected_domain": "numerics",
+    "expected_code": "ErrorToleranceExceeded"
+  },
+  {
+    "name": "online_softmax_attn_tolerance",
+    "expected_domain": "numerics",
+    "expected_code": "ErrorToleranceExceeded"
   }
 ]

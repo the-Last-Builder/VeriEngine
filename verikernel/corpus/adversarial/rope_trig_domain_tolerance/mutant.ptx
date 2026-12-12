@@ -1,0 +1,39 @@
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry rope_half(.param .u64 x, .param .u64 theta, .param .u64 out)
+{
+    .reg .b16 %h<2>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<14>;
+    .reg .f32 %f<12>;
+    ld.param.u64 %rd0, [x];
+    ld.param.u64 %rd1, [theta];
+    ld.param.u64 %rd2, [out];
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %tid.x;
+    mul.wide.u32 %rd3, %r0, 256;
+    mad.wide.u32 %rd4, %r1, 4, %rd3;
+    add.u64 %rd5, %rd0, %rd4;
+    add.u64 %rd6, %rd5, 128;
+    mul.wide.u32 %rd7, %r0, 128;
+    mad.wide.u32 %rd8, %r1, 4, %rd7;
+    add.u64 %rd9, %rd1, %rd8;
+    add.u64 %rd10, %rd2, %rd4;
+    add.u64 %rd11, %rd10, 128;
+    ld.global.f32 %f0, [%rd5];
+    ld.global.f32 %f1, [%rd6];
+    ld.global.f32 %f2, [%rd9];
+    cvt.rn.bf16.f32 %h0, %f2;
+    cvt.f32.bf16 %f2, %h0;
+    cos.approx.f32 %f3, %f2;
+    sin.approx.f32 %f4, %f2;
+    mul.f32 %f5, %f0, %f3;
+    mul.f32 %f6, %f1, %f4;
+    sub.f32 %f7, %f5, %f6;
+    mul.f32 %f8, %f0, %f4;
+    fma.rn.f32 %f9, %f1, %f3, %f8;
+    st.global.f32 [%rd10], %f7;
+    st.global.f32 [%rd11], %f9;
+    ret;
+}

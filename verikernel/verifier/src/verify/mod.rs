@@ -5,6 +5,40 @@
 pub mod functional;
 pub mod numerics;
 
+/// Byte span `[start, end)` within a shared-memory region (`None` = whole region).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct SmemSpan {
+    pub(crate) range: Option<(i64, i64)>,
+}
+
+impl SmemSpan {
+    pub(crate) fn whole() -> Self {
+        Self { range: None }
+    }
+
+    pub(crate) fn bytes(start: i64, len: i64) -> Self {
+        Self {
+            range: Some((start, start.saturating_add(len.max(1)))),
+        }
+    }
+
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        match (self.range, other.range) {
+            (Some((a0, a1)), Some((b0, b1))) => a0 < b1 && b0 < a1,
+            _ => true,
+        }
+    }
+
+    pub(crate) fn union_with(&self, other: &Self) -> Self {
+        match (self.range, other.range) {
+            (Some((a0, a1)), Some((b0, b1))) => Self {
+                range: Some((a0.min(b0), a1.max(b1))),
+            },
+            _ => Self::whole(),
+        }
+    }
+}
+
 use crate::ptx::{SiteOriginTable, lower_entry_to_core, parse_ptx};
 use crate::smt::{ObligationContext, SmtResult, SolverMode, discharge_obligations};
 use crate::spec::{LaunchBinding, OpSpec};
@@ -328,27 +362,16 @@ pub fn verify_ptx(
         BTreeSet::new()
     };
 
-    // 6. CFG fixed-point numerics checks (precision, ExactBitwise `.approx`, interval & finiteness).
-    if cfg.required_domains.contains(&Domain::Numerics) {
-        let num_diags = numerics::check_numerics(&lowered, spec, launch, &verified_smem_regions);
-        for d in num_diags {
-            record_failure(
-                &mut domains,
-                &mut failures,
-                d.domain,
-                d.code,
-                d.line,
-                d.message,
-                d.witness,
-            );
-        }
-    }
-
-    // 7. Coordinate-aware functional checks (`OpSpec.math` + QF_LIA coverage + lifted QF_UFNRA softmax).
-    if cfg.required_domains.contains(&Domain::Functional) {
+    // 6. Coordinate-aware functional checks (`OpSpec.math` + QF_LIA coverage + lifted QF_UFNRA softmax).
+    //    Runs before `numerics` so quantitative `ErrorTolerance` certification consumes verified
+    //    `OpSpec.math` equivalence and cancellation-free magnitude non-inflation proofs.
+    let functional_ran = cfg.required_domains.contains(&Domain::Functional);
+    let mut verified_outputs = BTreeMap::new();
+    if functional_ran {
         let func_outcome =
             functional::check_functional(&lowered, spec, launch, cfg.solver_mode, cfg.timeout_ms);
         obligations_checked += func_outcome.extra_smt_checks;
+        verified_outputs = func_outcome.verified_outputs;
         for d in func_outcome.failures {
             record_failure(
                 &mut domains,
@@ -361,6 +384,40 @@ pub fn verify_ptx(
             );
         }
         for d in func_outcome.inconclusives {
+            record_inconclusive(
+                &mut domains,
+                &mut failures,
+                d.domain,
+                d.code,
+                d.line,
+                d.message,
+            );
+        }
+    }
+
+    // 7. CFG fixed-point numerics checks (precision, ExactBitwise `.approx`, interval & finiteness,
+    //    and quantitative `ErrorTolerance` certification).
+    if cfg.required_domains.contains(&Domain::Numerics) {
+        let num_outcome = numerics::check_numerics(
+            &lowered,
+            spec,
+            launch,
+            &verified_smem_regions,
+            functional_ran,
+            &verified_outputs,
+        );
+        for d in num_outcome.failures {
+            record_failure(
+                &mut domains,
+                &mut failures,
+                d.domain,
+                d.code,
+                d.line,
+                d.message,
+                d.witness,
+            );
+        }
+        for d in num_outcome.inconclusives {
             record_inconclusive(
                 &mut domains,
                 &mut failures,

@@ -1,0 +1,161 @@
+{
+  "op_name": "rope_trig_domain_tolerance",
+  "dims": {
+    "rows": {
+      "eq": 4
+    },
+    "head_dim": {
+      "eq": 64
+    }
+  },
+  "params": [
+    {
+      "kind": "buffer",
+      "name": "x",
+      "dtype": "f32",
+      "shape": [
+        "rows",
+        "head_dim"
+      ],
+      "access": "in",
+      "null_slot_protected": false,
+      "value_range": {
+        "min": -4.0,
+        "max": 4.0
+      }
+    },
+    {
+      "kind": "buffer",
+      "name": "theta",
+      "dtype": "f32",
+      "shape": [
+        "rows",
+        "head_dim / 2"
+      ],
+      "access": "in",
+      "null_slot_protected": false,
+      "value_range": {
+        "min": -6.0,
+        "max": 6.0
+      }
+    },
+    {
+      "kind": "buffer",
+      "name": "out",
+      "dtype": "f32",
+      "shape": [
+        "rows",
+        "head_dim"
+      ],
+      "access": "out",
+      "null_slot_protected": false,
+      "tolerance": {
+        "abs_tol": 2e-3,
+        "rel_tol": 2e-3,
+        "scale": "magnitude"
+      }
+    }
+  ],
+  "numerics": {
+    "mode": "exact_algebraic",
+    "min_acc_dtype": "f32",
+    "require_finite": true
+  },
+  "math": [
+    {
+      "op": "slice",
+      "out": "x0",
+      "input": "x",
+      "axis": 1,
+      "start": "0",
+      "end": "head_dim / 2"
+    },
+    {
+      "op": "slice",
+      "out": "x1",
+      "input": "x",
+      "axis": 1,
+      "start": "head_dim / 2",
+      "end": "head_dim"
+    },
+    {
+      "op": "pointwise",
+      "out": "c",
+      "func": "cos",
+      "inputs": [
+        "theta"
+      ]
+    },
+    {
+      "op": "pointwise",
+      "out": "s",
+      "func": "sin",
+      "inputs": [
+        "theta"
+      ]
+    },
+    {
+      "op": "pointwise",
+      "out": "x0c",
+      "func": "mul",
+      "inputs": [
+        "x0",
+        "c"
+      ]
+    },
+    {
+      "op": "pointwise",
+      "out": "x1s",
+      "func": "mul",
+      "inputs": [
+        "x1",
+        "s"
+      ]
+    },
+    {
+      "op": "pointwise",
+      "out": "y0",
+      "func": "sub",
+      "inputs": [
+        "x0c",
+        "x1s"
+      ]
+    },
+    {
+      "op": "pointwise",
+      "out": "x0s",
+      "func": "mul",
+      "inputs": [
+        "x0",
+        "s"
+      ]
+    },
+    {
+      "op": "pointwise",
+      "out": "x1c",
+      "func": "mul",
+      "inputs": [
+        "x1",
+        "c"
+      ]
+    },
+    {
+      "op": "pointwise",
+      "out": "y1",
+      "func": "add",
+      "inputs": [
+        "x0s",
+        "x1c"
+      ]
+    },
+    {
+      "op": "concat",
+      "out": "out",
+      "inputs": [
+        "y0",
+        "y1"
+      ],
+      "axis": 1
+    }
+  ]
+}

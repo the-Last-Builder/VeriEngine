@@ -34,11 +34,23 @@ impl fmt::Display for EvalError {
     }
 }
 
+/// Exact `f64` mathematical output values paired with cancellation-free term magnitudes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EvalOutputWithMagnitude {
+    pub exact: Vec<f64>,
+    pub magnitude: Vec<f64>,
+}
+
 #[derive(Clone, Debug)]
 struct EvalTensor {
     dims: Vec<usize>,
     data: Vec<f64>,
+    mag: Vec<f64>,
     from_legacy_reduce_1d: bool,
+}
+
+fn abs_vec(data: &[f64]) -> Vec<f64> {
+    data.iter().map(|v| v.abs()).collect()
 }
 
 #[derive(Clone, Debug)]
@@ -476,70 +488,110 @@ fn compute_dequant_tensor_scale_strides(
     compute_right_aligned_strides(ts_dims, out_dims, "Dequant tensor_scale")
 }
 
-fn eval_pointwise_binary(func: PointwiseOp, a: f64, b: f64) -> f64 {
+fn eval_pointwise_binary(func: PointwiseOp, a: f64, b: f64, mag_a: f64, mag_b: f64) -> (f64, f64) {
     match func {
-        PointwiseOp::Add => a + b,
-        PointwiseOp::Sub => a - b,
-        PointwiseOp::Mul => a * b,
-        PointwiseOp::Div => a / b,
-        PointwiseOp::Max => a.max(b),
-        PointwiseOp::Min => a.min(b),
-        PointwiseOp::FloorDiv => (a / b).floor(),
+        PointwiseOp::Add => (a + b, mag_a + mag_b),
+        PointwiseOp::Sub => (a - b, mag_a + mag_b),
+        PointwiseOp::Mul => (a * b, mag_a * mag_b),
+        PointwiseOp::Div => (a / b, mag_a / b.abs()),
+        PointwiseOp::Max => (a.max(b), mag_a.max(mag_b)),
+        PointwiseOp::Min => (a.min(b), mag_a.max(mag_b)),
+        PointwiseOp::FloorDiv => {
+            let v = (a / b).floor();
+            (v, v.abs())
+        }
         PointwiseOp::Mod => {
-            if b == 0.0 {
+            let v = if b == 0.0 {
                 f64::NAN
             } else {
                 a - b * (a / b).floor()
-            }
+            };
+            (v, v.abs())
         }
         PointwiseOp::CmpEq => {
-            if a == b {
-                1.0
-            } else {
-                0.0
-            }
+            let v = if a == b { 1.0 } else { 0.0 };
+            (v, v.abs())
         }
         PointwiseOp::CmpLt => {
-            if a < b {
-                1.0
-            } else {
-                0.0
-            }
+            let v = if a < b { 1.0 } else { 0.0 };
+            (v, v.abs())
         }
         PointwiseOp::CmpLe => {
-            if a <= b {
-                1.0
-            } else {
-                0.0
-            }
+            let v = if a <= b { 1.0 } else { 0.0 };
+            (v, v.abs())
         }
-        _ => a,
+        _ => (a, mag_a),
     }
 }
 
-fn eval_pointwise_unary(func: PointwiseOp, x: f64, const_f64: Option<f64>) -> f64 {
+fn eval_pointwise_unary(
+    func: PointwiseOp,
+    x: f64,
+    mag_x: f64,
+    const_f64: Option<f64>,
+) -> (f64, f64) {
     match func {
-        PointwiseOp::Rsqrt => 1.0 / x.sqrt(),
-        PointwiseOp::Exp => x.exp(),
-        PointwiseOp::Tanh => x.tanh(),
-        PointwiseOp::Silu => x / (1.0 + (-x).exp()),
-        PointwiseOp::CastBf16 => f64::from(bf16_to_f32(f32_to_bf16_rn(x as f32))),
-        PointwiseOp::CastF16 => f64::from(f16_to_f32(f32_to_f16_rn(x as f32))),
-        PointwiseOp::CastF32 => f64::from(x as f32),
+        PointwiseOp::Scale => {
+            let s = const_f64.unwrap_or(1.0);
+            (x * s, mag_x * s.abs())
+        }
+        PointwiseOp::Neg => (-x, mag_x),
+        PointwiseOp::Abs => (x.abs(), mag_x),
+        PointwiseOp::Sqrt => (x.sqrt(), mag_x.sqrt()),
+        PointwiseOp::Rsqrt => {
+            let v = 1.0 / x.sqrt();
+            (v, v.abs())
+        }
+        PointwiseOp::Exp => {
+            let v = x.exp();
+            (v, v.abs())
+        }
+        PointwiseOp::Tanh => {
+            let v = x.tanh();
+            (v, v.abs())
+        }
+        PointwiseOp::Silu => {
+            let v = x / (1.0 + (-x).exp());
+            (v, v.abs())
+        }
+        PointwiseOp::CastBf16 => {
+            let v = f64::from(bf16_to_f32(f32_to_bf16_rn(x as f32)));
+            (v, mag_x.max(v.abs()))
+        }
+        PointwiseOp::CastF16 => {
+            let v = f64::from(f16_to_f32(f32_to_f16_rn(x as f32)));
+            (v, mag_x.max(v.abs()))
+        }
+        PointwiseOp::CastF32 => {
+            let v = f64::from(x as f32);
+            (v, mag_x.max(v.abs()))
+        }
         PointwiseOp::Softcap => {
             let cap = const_f64.unwrap_or(30.0);
-            (x / cap).tanh() * cap
+            let v = (x / cap).tanh() * cap;
+            (v, v.abs())
         }
-        PointwiseOp::Scale => x * const_f64.unwrap_or(1.0),
-        PointwiseOp::Neg => -x,
-        PointwiseOp::Abs => x.abs(),
-        PointwiseOp::Sqrt => x.sqrt(),
-        PointwiseOp::Log => x.ln(),
-        PointwiseOp::Sin => x.sin(),
-        PointwiseOp::Cos => x.cos(),
-        PointwiseOp::Sigmoid => 1.0 / (1.0 + (-x).exp()),
-        PointwiseOp::Gelu => 0.5 * x * (1.0 + erf_f64(x * std::f64::consts::FRAC_1_SQRT_2)),
-        _ => x,
+        PointwiseOp::Log => {
+            let v = x.ln();
+            (v, v.abs())
+        }
+        PointwiseOp::Sin => {
+            let v = x.sin();
+            (v, v.abs())
+        }
+        PointwiseOp::Cos => {
+            let v = x.cos();
+            (v, v.abs())
+        }
+        PointwiseOp::Sigmoid => {
+            let v = 1.0 / (1.0 + (-x).exp());
+            (v, v.abs())
+        }
+        PointwiseOp::Gelu => {
+            let v = 0.5 * x * (1.0 + erf_f64(x * std::f64::consts::FRAC_1_SQRT_2));
+            (v, v.abs())
+        }
+        _ => (x, mag_x),
     }
 }
 
@@ -625,14 +677,18 @@ fn validate_buffer_elem_invariant(
 fn eval_softmax_row(
     scores: &[f64],
     v_bases: &[usize],
-    v_data: &[f64],
+    vt: &EvalTensor,
     v_name: &str,
-    d_v: usize,
     sink: Option<f64>,
     out_slice: &mut [f64],
+    out_mag_slice: &mut [f64],
 ) -> Result<f64, EvalError> {
+    let d_v = out_slice.len();
     if scores.is_empty() && sink.is_none() {
         for slot in out_slice.iter_mut().take(d_v) {
+            *slot = 0.0;
+        }
+        for slot in out_mag_slice.iter_mut().take(d_v) {
             *slot = 0.0;
         }
         return Ok(f64::NEG_INFINITY);
@@ -648,11 +704,17 @@ fn eval_softmax_row(
     }
     for dd in 0..d_v {
         let mut acc = 0.0f64;
+        let mut mag_acc = 0.0f64;
         for (&v_base, &w) in v_bases.iter().zip(exps.iter()) {
-            acc += (w / l) * get_f64(v_data, v_base + dd, v_name)?;
+            let p = w / l;
+            acc += p * get_f64(&vt.data, v_base + dd, v_name)?;
+            mag_acc += p * get_f64(&vt.mag, v_base + dd, v_name)?;
         }
         if let Some(slot) = out_slice.get_mut(dd) {
             *slot = acc;
+        }
+        if let Some(slot) = out_mag_slice.get_mut(dd) {
+            *slot = mag_acc;
         }
     }
     Ok(m + l.ln())
@@ -716,6 +778,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                     {
                         *last *= 2;
                     }
+                    let mag = abs_vec(&data);
                     raw_env.insert(
                         name.clone(),
                         RawTensor {
@@ -728,6 +791,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                         EvalTensor {
                             dims: val_dims,
                             data,
+                            mag,
                             from_legacy_reduce_1d: false,
                         },
                     );
@@ -758,6 +822,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                     EvalTensor {
                         dims: vec![1],
                         data: vec![v],
+                        mag: vec![v.abs()],
                         from_legacy_reduce_1d: false,
                     },
                 );
@@ -790,11 +855,12 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                 let rank = plan.out_dims.len();
                 let n_in = operands.len();
                 let mut result = vec![0.0f64; total];
+                let mut result_mag = vec![0.0f64; total];
                 let mut coords = vec![0usize; rank];
                 let mut offsets = vec![0usize; n_in];
 
-                for slot in &mut result {
-                    *slot = match func {
+                for (slot, mag_slot) in result.iter_mut().zip(result_mag.iter_mut()) {
+                    let (val, mag) = match func {
                         PointwiseOp::Add
                         | PointwiseOp::Sub
                         | PointwiseOp::Mul
@@ -807,42 +873,61 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                         | PointwiseOp::CmpLt
                         | PointwiseOp::CmpLe => {
                             let a = get_f64(&operands[0].data, offsets[0], &in_names[0])?;
-                            let b = if n_in >= 2 {
-                                get_f64(&operands[1].data, offsets[1], &in_names[1])?
+                            let mag_a = get_f64(&operands[0].mag, offsets[0], &in_names[0])?;
+                            let (b, mag_b) = if n_in >= 2 {
+                                (
+                                    get_f64(&operands[1].data, offsets[1], &in_names[1])?,
+                                    get_f64(&operands[1].mag, offsets[1], &in_names[1])?,
+                                )
                             } else {
-                                const_f64.ok_or_else(|| EvalError {
+                                let c = const_f64.ok_or_else(|| EvalError {
                                     message: format!(
                                         "binary pointwise `{out}` ({func:?}) requires 2 inputs or const_f64"
                                     ),
-                                })?
+                                })?;
+                                (c, c.abs())
                             };
-                            eval_pointwise_binary(*func, a, b)
+                            eval_pointwise_binary(*func, a, b, mag_a, mag_b)
                         }
                         PointwiseOp::Where => {
                             let cond = get_f64(&operands[0].data, offsets[0], &in_names[0])?;
-                            let x_true = if n_in >= 2 {
-                                get_f64(&operands[1].data, offsets[1], &in_names[1])?
+                            let (x_true, mag_true) = if n_in >= 2 {
+                                (
+                                    get_f64(&operands[1].data, offsets[1], &in_names[1])?,
+                                    get_f64(&operands[1].mag, offsets[1], &in_names[1])?,
+                                )
                             } else {
                                 return Err(EvalError {
                                     message: format!("Where `{out}` requires at least 2 inputs"),
                                 });
                             };
-                            let x_false = if n_in >= 3 {
-                                get_f64(&operands[2].data, offsets[2], &in_names[2])?
+                            let (x_false, mag_false) = if n_in >= 3 {
+                                (
+                                    get_f64(&operands[2].data, offsets[2], &in_names[2])?,
+                                    get_f64(&operands[2].mag, offsets[2], &in_names[2])?,
+                                )
                             } else {
-                                const_f64.ok_or_else(|| EvalError {
+                                let c = const_f64.ok_or_else(|| EvalError {
                                     message: format!(
                                         "Where `{out}` requires 3 inputs or 2 inputs with const_f64"
                                     ),
-                                })?
+                                })?;
+                                (c, c.abs())
                             };
-                            if cond != 0.0 { x_true } else { x_false }
+                            if cond != 0.0 {
+                                (x_true, mag_true)
+                            } else {
+                                (x_false, mag_false)
+                            }
                         }
                         _ => {
                             let x = get_f64(&operands[0].data, offsets[0], &in_names[0])?;
-                            eval_pointwise_unary(*func, x, *const_f64)
+                            let mag_x = get_f64(&operands[0].mag, offsets[0], &in_names[0])?;
+                            eval_pointwise_unary(*func, x, mag_x, *const_f64)
                         }
                     };
+                    *slot = val;
+                    *mag_slot = mag;
                     for ax in (0..rank).rev() {
                         coords[ax] += 1;
                         for (off, strides) in offsets.iter_mut().zip(plan.in_strides.iter()) {
@@ -862,6 +947,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                     EvalTensor {
                         dims: plan.out_dims,
                         data: result,
+                        mag: result_mag,
                         from_legacy_reduce_1d: plan.from_legacy_reduce_1d,
                     },
                 );
@@ -887,70 +973,74 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                 let outer: usize = inp.dims[..ax].iter().copied().product();
                 let inner: usize = inp.dims[ax + 1..].iter().copied().product();
                 let mut res = vec![0.0f64; outer * inner];
+                let mut res_mag = vec![0.0f64; outer * inner];
                 for o in 0..outer {
                     for i in 0..inner {
-                        let val = match kind {
+                        let (val, mag) = match kind {
                             ReduceKind::Sum => {
                                 let mut acc = 0.0f64;
+                                let mut mag_acc = 0.0f64;
                                 for r in 0..reduce_len {
-                                    acc += get_f64(
-                                        &inp.data,
-                                        (o * reduce_len + r) * inner + i,
-                                        input,
-                                    )?;
+                                    let idx = (o * reduce_len + r) * inner + i;
+                                    acc += get_f64(&inp.data, idx, input)?;
+                                    mag_acc += get_f64(&inp.mag, idx, input)?;
                                 }
-                                acc
+                                (acc, mag_acc)
                             }
                             ReduceKind::Max => {
                                 let mut acc = f64::NEG_INFINITY;
+                                let mut mag_acc = 0.0f64;
                                 for r in 0..reduce_len {
-                                    let v = get_f64(
-                                        &inp.data,
-                                        (o * reduce_len + r) * inner + i,
-                                        input,
-                                    )?;
+                                    let idx = (o * reduce_len + r) * inner + i;
+                                    let v = get_f64(&inp.data, idx, input)?;
+                                    let m = get_f64(&inp.mag, idx, input)?;
                                     acc = acc.max(v);
+                                    mag_acc = mag_acc.max(m);
                                 }
-                                acc
+                                (acc, mag_acc)
                             }
                             ReduceKind::Min => {
                                 let mut acc = f64::INFINITY;
+                                let mut mag_acc = 0.0f64;
                                 for r in 0..reduce_len {
-                                    let v = get_f64(
-                                        &inp.data,
-                                        (o * reduce_len + r) * inner + i,
-                                        input,
-                                    )?;
+                                    let idx = (o * reduce_len + r) * inner + i;
+                                    let v = get_f64(&inp.data, idx, input)?;
+                                    let m = get_f64(&inp.mag, idx, input)?;
                                     acc = acc.min(v);
+                                    mag_acc = mag_acc.max(m);
                                 }
-                                acc
+                                (acc, mag_acc)
                             }
                             ReduceKind::AbsMax => {
                                 let mut acc = 0.0f64;
+                                let mut mag_acc = 0.0f64;
                                 for r in 0..reduce_len {
-                                    let v = get_f64(
-                                        &inp.data,
-                                        (o * reduce_len + r) * inner + i,
-                                        input,
-                                    )?;
+                                    let idx = (o * reduce_len + r) * inner + i;
+                                    let v = get_f64(&inp.data, idx, input)?;
+                                    let m = get_f64(&inp.mag, idx, input)?;
                                     acc = acc.max(v.abs());
+                                    mag_acc = mag_acc.max(m);
                                 }
-                                acc
+                                (acc, mag_acc)
                             }
                             ReduceKind::MeanSq => {
                                 let mut ss = 0.0f64;
+                                let mut mag_ss = 0.0f64;
                                 for r in 0..reduce_len {
-                                    let v = get_f64(
-                                        &inp.data,
-                                        (o * reduce_len + r) * inner + i,
-                                        input,
-                                    )?;
+                                    let idx = (o * reduce_len + r) * inner + i;
+                                    let v = get_f64(&inp.data, idx, input)?;
+                                    let m = get_f64(&inp.mag, idx, input)?;
                                     ss += v * v;
+                                    mag_ss += m * m;
                                 }
-                                ss / (reduce_len as f64) + eps.unwrap_or(0.0)
+                                (
+                                    ss / (reduce_len as f64) + eps.unwrap_or(0.0),
+                                    mag_ss / (reduce_len as f64) + eps.unwrap_or(0.0).abs(),
+                                )
                             }
                         };
                         res[o * inner + i] = val;
+                        res_mag[o * inner + i] = mag;
                     }
                 }
                 let (out_dims, from_legacy_reduce_1d) = if *keepdims {
@@ -971,6 +1061,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                     EvalTensor {
                         dims: out_dims,
                         data: res,
+                        mag: res_mag,
                         from_legacy_reduce_1d,
                     },
                 );
@@ -1026,14 +1117,17 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                 let packed_row = k.div_ceil(2);
                 let total_elems = total_rows * k;
                 let mut out_data = vec![0.0f64; total_elems];
+                let mut out_mag = vec![0.0f64; total_elems];
                 let rank = out_dims.len();
                 let mut coords = vec![0usize; rank];
                 let mut ts_offset = 0usize;
 
-                for (flat, slot) in out_data.iter_mut().enumerate() {
+                for (flat, (slot, mag_slot)) in
+                    out_data.iter_mut().zip(out_mag.iter_mut()).enumerate()
+                {
                     let r = flat / k;
                     let kk = flat % k;
-                    let c_val = if let Some(rc) = raw_codes {
+                    let (c_val, c_mag) = if let Some(rc) = raw_codes {
                         match format {
                             BlockQuantFormat::Nvfp4Ue4m3B16 => {
                                 if rc.dtype == SpecDType::E2m1x2 {
@@ -1044,45 +1138,76 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                                     } else {
                                         (byte >> 4) & 0x0f
                                     };
-                                    f64::from(e2m1_to_f32(nib))
+                                    let v = f64::from(e2m1_to_f32(nib));
+                                    (v, v.abs())
                                 } else {
-                                    get_f64(&code_tensor.data, flat, codes)?
+                                    (
+                                        get_f64(&code_tensor.data, flat, codes)?,
+                                        get_f64(&code_tensor.mag, flat, codes)?,
+                                    )
                                 }
                             }
                             BlockQuantFormat::Mxfp8Ue8m0B32 => {
                                 if rc.dtype == SpecDType::E4m3 {
                                     let byte = get_u8(&rc.bytes, flat, "mxfp8 codes")?;
-                                    f64::from(e4m3_to_f32(byte))
+                                    let v = f64::from(e4m3_to_f32(byte));
+                                    (v, v.abs())
                                 } else {
-                                    get_f64(&code_tensor.data, flat, codes)?
+                                    (
+                                        get_f64(&code_tensor.data, flat, codes)?,
+                                        get_f64(&code_tensor.mag, flat, codes)?,
+                                    )
                                 }
                             }
                         }
                     } else {
-                        get_f64(&code_tensor.data, flat, codes)?
+                        (
+                            get_f64(&code_tensor.data, flat, codes)?,
+                            get_f64(&code_tensor.mag, flat, codes)?,
+                        )
                     };
 
                     let s_idx = r * scale_cols + kk / block_size;
-                    let s_val = if let Some(rs) = raw_scales {
+                    let (s_val, s_mag) = if let Some(rs) = raw_scales {
                         match (format, rs.dtype) {
                             (BlockQuantFormat::Nvfp4Ue4m3B16, SpecDType::Ue4m3) => {
-                                f64::from(ue4m3_to_f32(get_u8(&rs.bytes, s_idx, "nvfp4 scales")?))
+                                let v = f64::from(ue4m3_to_f32(get_u8(
+                                    &rs.bytes,
+                                    s_idx,
+                                    "nvfp4 scales",
+                                )?));
+                                (v, v.abs())
                             }
                             (BlockQuantFormat::Mxfp8Ue8m0B32, SpecDType::Ue8m0) => {
-                                f64::from(ue8m0_to_f32(get_u8(&rs.bytes, s_idx, "mxfp8 scales")?))
+                                let v = f64::from(ue8m0_to_f32(get_u8(
+                                    &rs.bytes,
+                                    s_idx,
+                                    "mxfp8 scales",
+                                )?));
+                                (v, v.abs())
                             }
-                            _ => get_f64(&scale_tensor.data, s_idx, scales)?,
+                            _ => (
+                                get_f64(&scale_tensor.data, s_idx, scales)?,
+                                get_f64(&scale_tensor.mag, s_idx, scales)?,
+                            ),
                         }
                     } else {
-                        get_f64(&scale_tensor.data, s_idx, scales)?
+                        (
+                            get_f64(&scale_tensor.data, s_idx, scales)?,
+                            get_f64(&scale_tensor.mag, s_idx, scales)?,
+                        )
                     };
 
-                    let t_val = if let Some((ts_t, _)) = &ts_info {
-                        get_f64(&ts_t.data, ts_offset, "tensor_scale")?
+                    let (t_val, t_mag) = if let Some((ts_t, _)) = &ts_info {
+                        (
+                            get_f64(&ts_t.data, ts_offset, "tensor_scale")?,
+                            get_f64(&ts_t.mag, ts_offset, "tensor_scale")?,
+                        )
                     } else {
-                        1.0
+                        (1.0, 1.0)
                     };
                     *slot = c_val * s_val * t_val;
+                    *mag_slot = c_mag * s_mag * t_mag;
 
                     if let Some((_, ts_strides)) = &ts_info {
                         for ax in (0..rank).rev() {
@@ -1102,6 +1227,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                     EvalTensor {
                         dims: out_dims,
                         data: out_data,
+                        mag: out_mag,
                         from_legacy_reduce_1d: false,
                     },
                 );
@@ -1202,6 +1328,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                     }
                     let total_p: usize = prefix_dims.iter().copied().product();
                     let mut out_data = vec![0.0f64; total_p * n];
+                    let mut out_mag = vec![0.0f64; total_p * n];
                     for p in 0..total_p {
                         let l_row = if let Some(li) = li_t {
                             let raw = get_f64(&li.data, p, "lhs_index")?;
@@ -1233,16 +1360,23 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                         let r_base = r_grp * n * k;
                         for c in 0..n {
                             let mut acc = 0.0f64;
+                            let mut mag_acc = 0.0f64;
                             for kk in 0..k {
-                                let lv = get_f64(&lhs_t.data, l_base + kk, lhs)?;
-                                let rv = if *transpose_rhs {
-                                    get_f64(&rhs_t.data, r_base + c * k + kk, rhs)?
+                                let l_idx = l_base + kk;
+                                let r_idx = if *transpose_rhs {
+                                    r_base + c * k + kk
                                 } else {
-                                    get_f64(&rhs_t.data, r_base + kk * n + c, rhs)?
+                                    r_base + kk * n + c
                                 };
+                                let lv = get_f64(&lhs_t.data, l_idx, lhs)?;
+                                let lm = get_f64(&lhs_t.mag, l_idx, lhs)?;
+                                let rv = get_f64(&rhs_t.data, r_idx, rhs)?;
+                                let rm = get_f64(&rhs_t.mag, r_idx, rhs)?;
                                 acc += lv * rv;
+                                mag_acc += lm * rm;
                             }
                             out_data[p * n + c] = acc;
+                            out_mag[p * n + c] = mag_acc;
                         }
                     }
                     let mut out_dims = prefix_dims;
@@ -1252,6 +1386,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                         EvalTensor {
                             dims: out_dims,
                             data: out_data,
+                            mag: out_mag,
                             from_legacy_reduce_1d: false,
                         },
                     );
@@ -1300,6 +1435,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                                 l_batch.to_vec()
                             },
                             data: Vec::new(),
+                            mag: Vec::new(),
                             from_legacy_reduce_1d: false,
                         };
                         let rb_t = EvalTensor {
@@ -1309,6 +1445,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                                 r_batch.to_vec()
                             },
                             data: Vec::new(),
+                            mag: Vec::new(),
                             from_legacy_reduce_1d: false,
                         };
                         let bplan = compute_broadcast(&[&lb_t, &rb_t])?;
@@ -1319,6 +1456,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
 
                     let batch_total: usize = batch_dims.iter().copied().product();
                     let mut out_data = vec![0.0f64; batch_total * m * n];
+                    let mut out_mag = vec![0.0f64; batch_total * m * n];
                     let b_rank = batch_dims.len();
                     let mut b_coords = vec![0usize; b_rank];
                     let mut l_b_idx = 0usize;
@@ -1331,16 +1469,23 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                         for r in 0..m {
                             for c in 0..n {
                                 let mut acc = 0.0f64;
+                                let mut mag_acc = 0.0f64;
                                 for kk in 0..k {
-                                    let lv = get_f64(&lhs_t.data, l_base + r * k + kk, lhs)?;
-                                    let rv = if *transpose_rhs {
-                                        get_f64(&rhs_t.data, r_base + c * k + kk, rhs)?
+                                    let l_idx = l_base + r * k + kk;
+                                    let r_idx = if *transpose_rhs {
+                                        r_base + c * k + kk
                                     } else {
-                                        get_f64(&rhs_t.data, r_base + kk * n + c, rhs)?
+                                        r_base + kk * n + c
                                     };
+                                    let lv = get_f64(&lhs_t.data, l_idx, lhs)?;
+                                    let lm = get_f64(&lhs_t.mag, l_idx, lhs)?;
+                                    let rv = get_f64(&rhs_t.data, r_idx, rhs)?;
+                                    let rm = get_f64(&rhs_t.mag, r_idx, rhs)?;
                                     acc += lv * rv;
+                                    mag_acc += lm * rm;
                                 }
                                 out_data[o_base + r * n + c] = acc;
+                                out_mag[o_base + r * n + c] = mag_acc;
                             }
                         }
                         for ax in (0..b_rank).rev() {
@@ -1364,6 +1509,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                         EvalTensor {
                             dims: out_dims,
                             data: out_data,
+                            mag: out_mag,
                             from_legacy_reduce_1d: false,
                         },
                     );
@@ -1522,6 +1668,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                     let out_total: usize = out_dims.iter().copied().product();
                     let lse_total: usize = lse_dims.iter().copied().product();
                     let mut out_data = vec![0.0f64; out_total];
+                    let mut out_mag = vec![0.0f64; out_total];
                     let mut lse_data = vec![0.0f64; lse_total];
 
                     for (b, &(q_start, q_end)) in segments.iter().enumerate() {
@@ -1613,11 +1760,11 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                                 let lse = eval_softmax_row(
                                     &scores,
                                     &v_bases,
-                                    &vt.data,
+                                    vt,
                                     v,
-                                    d_v,
                                     sink_val,
                                     &mut out_data[out_base..out_base + d_v],
+                                    &mut out_mag[out_base..out_base + d_v],
                                 )?;
                                 lse_data[lse_idx] = lse;
                             }
@@ -1629,15 +1776,18 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                         EvalTensor {
                             dims: out_dims,
                             data: out_data,
+                            mag: out_mag,
                             from_legacy_reduce_1d: false,
                         },
                     );
                     if let Some(lse_name) = out_lse {
+                        let lse_mag = abs_vec(&lse_data);
                         env.insert(
                             lse_name.clone(),
                             EvalTensor {
                                 dims: lse_dims,
                                 data: lse_data,
+                                mag: lse_mag,
                                 from_legacy_reduce_1d: false,
                             },
                         );
@@ -1678,6 +1828,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                                 None => None,
                             };
                             let mut out_data = vec![0.0f64; q_len * d_v];
+                            let mut out_mag = vec![0.0f64; q_len * d_v];
                             let mut lse_data = vec![0.0f64; q_len];
 
                             for (q_start, q_end, k_start, k_end) in segments {
@@ -1717,11 +1868,11 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                                     let lse = eval_softmax_row(
                                         &scores,
                                         &v_bases,
-                                        &vt.data,
+                                        vt,
                                         v,
-                                        d_v,
                                         sink_val,
                                         &mut out_data[qi * d_v..(qi + 1) * d_v],
+                                        &mut out_mag[qi * d_v..(qi + 1) * d_v],
                                     )?;
                                     lse_data[qi] = lse;
                                 }
@@ -1731,15 +1882,18 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                                 EvalTensor {
                                     dims: vec![q_len, d_v],
                                     data: out_data,
+                                    mag: out_mag,
                                     from_legacy_reduce_1d: false,
                                 },
                             );
                             if let Some(lse_name) = out_lse {
+                                let lse_mag = abs_vec(&lse_data);
                                 env.insert(
                                     lse_name.clone(),
                                     EvalTensor {
                                         dims: vec![q_len],
                                         data: lse_data,
+                                        mag: lse_mag,
                                         from_legacy_reduce_1d: false,
                                     },
                                 );
@@ -1787,6 +1941,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                             };
 
                             let mut out_data = vec![0.0f64; t_q * h_q * d_v];
+                            let mut out_mag = vec![0.0f64; t_q * h_q * d_v];
                             let mut lse_data = vec![0.0f64; t_q * h_q];
 
                             for (seg_idx, &(q_start, q_end, k_start, k_end)) in
@@ -1847,11 +2002,11 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                                         let lse = eval_softmax_row(
                                             &scores,
                                             &v_bases,
-                                            &vt.data,
+                                            vt,
                                             v,
-                                            d_v,
                                             sink_val,
                                             &mut out_data[out_base..out_base + d_v],
+                                            &mut out_mag[out_base..out_base + d_v],
                                         )?;
                                         lse_data[lse_idx] = lse;
                                     }
@@ -1862,15 +2017,18 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                                 EvalTensor {
                                     dims: vec![t_q, h_q, d_v],
                                     data: out_data,
+                                    mag: out_mag,
                                     from_legacy_reduce_1d: false,
                                 },
                             );
                             if let Some(lse_name) = out_lse {
+                                let lse_mag = abs_vec(&lse_data);
                                 env.insert(
                                     lse_name.clone(),
                                     EvalTensor {
                                         dims: vec![t_q, h_q],
                                         data: lse_data,
+                                        mag: lse_mag,
                                         from_legacy_reduce_1d: false,
                                     },
                                 );
@@ -1902,6 +2060,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                                 None
                             };
                             let mut out_data = vec![0.0f64; b_count * h_q * s_q * d_v];
+                            let mut out_mag = vec![0.0f64; b_count * h_q * s_q * d_v];
                             let mut lse_data = vec![0.0f64; b_count * h_q * s_q];
 
                             for b in 0..b_count {
@@ -1969,11 +2128,11 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                                         let lse = eval_softmax_row(
                                             &scores,
                                             &v_bases,
-                                            &vt.data,
+                                            vt,
                                             v,
-                                            d_v,
                                             sink_val,
                                             &mut out_data[out_base..out_base + d_v],
+                                            &mut out_mag[out_base..out_base + d_v],
                                         )?;
                                         lse_data[lse_idx] = lse;
                                     }
@@ -1984,15 +2143,18 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                                 EvalTensor {
                                     dims: vec![b_count, h_q, s_q, d_v],
                                     data: out_data,
+                                    mag: out_mag,
                                     from_legacy_reduce_1d: false,
                                 },
                             );
                             if let Some(lse_name) = out_lse {
+                                let lse_mag = abs_vec(&lse_data);
                                 env.insert(
                                     lse_name.clone(),
                                     EvalTensor {
                                         dims: vec![b_count, h_q, s_q],
                                         data: lse_data,
+                                        mag: lse_mag,
                                         from_legacy_reduce_1d: false,
                                     },
                                 );
@@ -2058,23 +2220,33 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                 let win = (*window as usize).max(1);
                 let hist = win.saturating_sub(1);
                 let mut out_data = vec![0.0f64; tokens * h];
+                let mut out_mag = vec![0.0f64; tokens * h];
+                let scale_abs = scale.abs();
 
                 for t in 0..tokens {
                     let slot = get_f64(&slots.data, t, slot_ids)? as u32;
                     let p = get_f64(&pos.data, t, positions)? as usize;
                     for c in 0..h {
                         let cur_x = get_f64(&x.data, t * h + c, input)?;
-                        let mut acc = get_f64(&w.data, c * win + hist, weight)? * cur_x;
+                        let cur_x_mag = get_f64(&x.mag, t * h + c, input)?;
+                        let w_cur_idx = c * win + hist;
+                        let mut acc = get_f64(&w.data, w_cur_idx, weight)? * cur_x;
+                        let mut mag_acc = get_f64(&w.mag, w_cur_idx, weight)? * cur_x_mag;
                         if slot != *null_slot_id && (slot as usize) < n_slots {
                             let s_base = (slot as usize) * hist * h;
                             for k in 0..hist {
                                 let valid_hist = p >= (hist - k);
-                                let tap = if valid_hist {
-                                    get_f64(&state.data, s_base + k * h + c, state_inout)?
+                                let (tap, tap_mag) = if valid_hist {
+                                    (
+                                        get_f64(&state.data, s_base + k * h + c, state_inout)?,
+                                        get_f64(&state.mag, s_base + k * h + c, state_inout)?,
+                                    )
                                 } else {
-                                    0.0
+                                    (0.0, 0.0)
                                 };
-                                acc += get_f64(&w.data, c * win + k, weight)? * tap;
+                                let w_idx = c * win + k;
+                                acc += get_f64(&w.data, w_idx, weight)? * tap;
+                                mag_acc += get_f64(&w.mag, w_idx, weight)? * tap_mag;
                             }
                             if hist > 0 {
                                 for k in 0..(hist - 1) {
@@ -2083,17 +2255,28 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                                         s_base + (k + 1) * h + c,
                                         state_inout,
                                     )?;
+                                    let nxt_mag =
+                                        get_f64(&state.mag, s_base + (k + 1) * h + c, state_inout)?;
                                     if let Some(dst) = state.data.get_mut(s_base + k * h + c) {
                                         *dst = nxt;
+                                    }
+                                    if let Some(dst) = state.mag.get_mut(s_base + k * h + c) {
+                                        *dst = nxt_mag;
                                     }
                                 }
                                 if let Some(dst) = state.data.get_mut(s_base + (hist - 1) * h + c) {
                                     *dst = cur_x;
                                 }
+                                if let Some(dst) = state.mag.get_mut(s_base + (hist - 1) * h + c) {
+                                    *dst = cur_x_mag;
+                                }
                             }
                         }
                         if let Some(dst) = out_data.get_mut(t * h + c) {
                             *dst = acc * *scale;
+                        }
+                        if let Some(dst) = out_mag.get_mut(t * h + c) {
+                            *dst = mag_acc * scale_abs;
                         }
                     }
                 }
@@ -2103,6 +2286,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                     EvalTensor {
                         dims: vec![tokens, h],
                         data: out_data,
+                        mag: out_mag,
                         from_legacy_reduce_1d: false,
                     },
                 );
@@ -2150,6 +2334,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                 out_dims.extend_from_slice(&tbl.dims[ax + 1..]);
 
                 let mut out_data = vec![0.0f64; batch_sz * mid_sz * idx_slice_sz * inner_sz];
+                let mut out_mag = vec![0.0f64; batch_sz * mid_sz * idx_slice_sz * inner_sz];
                 for b in 0..batch_sz {
                     for m in 0..mid_sz {
                         for j in 0..idx_slice_sz {
@@ -2170,7 +2355,14 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                                 .ok_or_else(|| EvalError {
                                     message: format!("Gather `{out}` source slice OOB"),
                                 })?;
+                            let src_mag_slice = tbl
+                                .mag
+                                .get(src_base..src_base + inner_sz)
+                                .ok_or_else(|| EvalError {
+                                    message: format!("Gather `{out}` source mag slice OOB"),
+                                })?;
                             out_data[dst_base..dst_base + inner_sz].copy_from_slice(src_slice);
+                            out_mag[dst_base..dst_base + inner_sz].copy_from_slice(src_mag_slice);
                         }
                     }
                 }
@@ -2179,6 +2371,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                     EvalTensor {
                         dims: out_dims,
                         data: out_data,
+                        mag: out_mag,
                         from_legacy_reduce_1d: false,
                     },
                 );
@@ -2209,6 +2402,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                     EvalTensor {
                         dims: new_dims,
                         data: inp.data.clone(),
+                        mag: inp.mag.clone(),
                         from_legacy_reduce_1d: false,
                     },
                 );
@@ -2231,10 +2425,12 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                 let perm_in_strides: Vec<usize> = perm.iter().map(|&p| in_strides[p]).collect();
                 let total = inp.data.len();
                 let mut out_data = vec![0.0f64; total];
+                let mut out_mag = vec![0.0f64; total];
                 let mut coords = vec![0usize; rank];
                 let mut in_off = 0usize;
-                for slot in &mut out_data {
+                for (slot, mag_slot) in out_data.iter_mut().zip(out_mag.iter_mut()) {
                     *slot = get_f64(&inp.data, in_off, input)?;
+                    *mag_slot = get_f64(&inp.mag, in_off, input)?;
                     for ax in (0..rank).rev() {
                         coords[ax] += 1;
                         in_off += perm_in_strides[ax];
@@ -2250,6 +2446,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                     EvalTensor {
                         dims: out_dims,
                         data: out_data,
+                        mag: out_mag,
                         from_legacy_reduce_1d: false,
                     },
                 );
@@ -2279,13 +2476,18 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                 let outer: usize = inp.dims[..ax].iter().copied().product();
                 let inner: usize = inp.dims[ax + 1..].iter().copied().product();
                 let mut out_data = Vec::with_capacity(outer * len * inner);
+                let mut out_mag = Vec::with_capacity(outer * len * inner);
                 for o in 0..outer {
                     let src_start = (o * dim + s) * inner;
                     let src_end = (o * dim + e) * inner;
                     let slice = inp.data.get(src_start..src_end).ok_or_else(|| EvalError {
                         message: format!("Slice `{out}` range OOB"),
                     })?;
+                    let mag_slice = inp.mag.get(src_start..src_end).ok_or_else(|| EvalError {
+                        message: format!("Slice `{out}` mag range OOB"),
+                    })?;
                     out_data.extend_from_slice(slice);
+                    out_mag.extend_from_slice(mag_slice);
                 }
                 let mut out_dims = inp.dims.clone();
                 out_dims[ax] = len;
@@ -2294,6 +2496,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                     EvalTensor {
                         dims: out_dims,
                         data: out_data,
+                        mag: out_mag,
                         from_legacy_reduce_1d: false,
                     },
                 );
@@ -2341,6 +2544,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                 let outer: usize = tensors[0].dims[..ax].iter().copied().product();
                 let inner: usize = tensors[0].dims[ax + 1..].iter().copied().product();
                 let mut out_data = Vec::with_capacity(outer * out_ax * inner);
+                let mut out_mag = Vec::with_capacity(outer * out_ax * inner);
                 for o in 0..outer {
                     for t in &tensors {
                         let chunk = t.dims[ax] * inner;
@@ -2348,7 +2552,12 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                         let slice = t.data.get(start..start + chunk).ok_or_else(|| EvalError {
                             message: format!("Concat `{out}` source slice OOB"),
                         })?;
+                        let mag_slice =
+                            t.mag.get(start..start + chunk).ok_or_else(|| EvalError {
+                                message: format!("Concat `{out}` source mag slice OOB"),
+                            })?;
                         out_data.extend_from_slice(slice);
+                        out_mag.extend_from_slice(mag_slice);
                     }
                 }
                 let mut out_dims = tensors[0].dims.clone();
@@ -2358,6 +2567,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                     EvalTensor {
                         dims: out_dims,
                         data: out_data,
+                        mag: out_mag,
                         from_legacy_reduce_1d: false,
                     },
                 );
@@ -2419,6 +2629,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                 let idx_slice_sz: usize = idx_t.dims[*batch_dims..].iter().copied().product();
 
                 let mut out_data = base_t.data.clone();
+                let mut out_mag = base_t.mag.clone();
                 let out_dims = base_t.dims.clone();
 
                 for b in 0..batch_sz {
@@ -2450,9 +2661,16 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                             let src_base = ((b * mid_sz + m) * idx_slice_sz + j) * inner_sz;
                             for ii in 0..inner_sz {
                                 let v = get_f64(&val_t.data, src_base + ii, values)?;
+                                let vm = get_f64(&val_t.mag, src_base + ii, values)?;
                                 match mode {
-                                    ScatterMode::Write => out_data[dst_base + ii] = v,
-                                    ScatterMode::Add => out_data[dst_base + ii] += v,
+                                    ScatterMode::Write => {
+                                        out_data[dst_base + ii] = v;
+                                        out_mag[dst_base + ii] = vm;
+                                    }
+                                    ScatterMode::Add => {
+                                        out_data[dst_base + ii] += v;
+                                        out_mag[dst_base + ii] += vm;
+                                    }
                                 }
                             }
                         }
@@ -2463,6 +2681,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                     EvalTensor {
                         dims: out_dims,
                         data: out_data,
+                        mag: out_mag,
                         from_legacy_reduce_1d: false,
                     },
                 );
@@ -2529,21 +2748,25 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                 }
 
                 if let Some(v_name) = out_values {
+                    let vals_mag = abs_vec(&vals_data);
                     env.insert(
                         v_name.clone(),
                         EvalTensor {
                             dims: out_dims.clone(),
                             data: vals_data,
+                            mag: vals_mag,
                             from_legacy_reduce_1d: false,
                         },
                     );
                 }
                 if let Some(i_name) = out_indices {
+                    let idxs_mag = abs_vec(&idxs_data);
                     env.insert(
                         i_name.clone(),
                         EvalTensor {
                             dims: out_dims,
                             data: idxs_data,
+                            mag: idxs_mag,
                             from_legacy_reduce_1d: false,
                         },
                     );
@@ -2621,11 +2844,14 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                         raw_env.insert(out_scales.clone(), raw_s.clone());
                         quantized_raw.insert(out_codes.clone(), raw_c);
                         quantized_raw.insert(out_scales.clone(), raw_s);
+                        let code_mag = abs_vec(&code_f64);
+                        let scale_mag = abs_vec(&scale_f64);
                         env.insert(
                             out_codes.clone(),
                             EvalTensor {
                                 dims: inp.dims.clone(),
                                 data: code_f64,
+                                mag: code_mag,
                                 from_legacy_reduce_1d: false,
                             },
                         );
@@ -2634,6 +2860,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                             EvalTensor {
                                 dims: scale_dims,
                                 data: scale_f64,
+                                mag: scale_mag,
                                 from_legacy_reduce_1d: false,
                             },
                         );
@@ -2642,11 +2869,13 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                             if let Some(last) = ts_dims.last_mut() {
                                 *last = 1;
                             }
+                            let ts_mag = abs_vec(&ts_f64);
                             env.insert(
                                 ts_name.clone(),
                                 EvalTensor {
                                     dims: ts_dims,
                                     data: ts_f64,
+                                    mag: ts_mag,
                                     from_legacy_reduce_1d: false,
                                 },
                             );
@@ -2727,11 +2956,14 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                         raw_env.insert(out_scales.clone(), raw_s.clone());
                         quantized_raw.insert(out_codes.clone(), raw_c);
                         quantized_raw.insert(out_scales.clone(), raw_s);
+                        let code_mag = abs_vec(&code_f64);
+                        let scale_mag = abs_vec(&scale_f64);
                         env.insert(
                             out_codes.clone(),
                             EvalTensor {
                                 dims: inp.dims.clone(),
                                 data: code_f64,
+                                mag: code_mag,
                                 from_legacy_reduce_1d: false,
                             },
                         );
@@ -2740,6 +2972,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                             EvalTensor {
                                 dims: scale_dims,
                                 data: scale_f64,
+                                mag: scale_mag,
                                 from_legacy_reduce_1d: false,
                             },
                         );
@@ -2748,11 +2981,13 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                             if let Some(last) = ts_dims.last_mut() {
                                 *last = 1;
                             }
+                            let ts_mag = abs_vec(&ts_f64);
                             env.insert(
                                 ts_name.clone(),
                                 EvalTensor {
                                     dims: ts_dims,
                                     data: ts_f64,
+                                    mag: ts_mag,
                                     from_legacy_reduce_1d: false,
                                 },
                             );
@@ -2800,6 +3035,28 @@ pub fn eval_op_spec(
 ) -> Result<BTreeMap<String, Vec<f64>>, EvalError> {
     let out = eval_op_spec_internal(spec, inputs)?;
     Ok(out.tensors.into_iter().map(|(k, v)| (k, v.data)).collect())
+}
+
+/// Evaluates `OpSpec.math` in exact `f64` precision on concrete inputs, returning both exact
+/// output values and cancellation-free term magnitudes (`|exact[i]| <= magnitude[i]` when finite).
+pub fn eval_op_spec_with_magnitude(
+    spec: &OpSpec,
+    inputs: &ConcreteInputs,
+) -> Result<BTreeMap<String, EvalOutputWithMagnitude>, EvalError> {
+    let out = eval_op_spec_internal(spec, inputs)?;
+    Ok(out
+        .tensors
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                k,
+                EvalOutputWithMagnitude {
+                    exact: v.data,
+                    magnitude: v.mag,
+                },
+            )
+        })
+        .collect())
 }
 
 /// Evaluates `OpSpec.math` and encodes every `Out`/`InOut` buffer into its exact `SpecDType`
@@ -3007,8 +3264,8 @@ mod tests {
         spec_paths.sort();
         assert_eq!(
             spec_paths.len(),
-            42,
-            "expected all 42 corpus spec.json files (8 flagship + 34 adversarial)"
+            46,
+            "expected all 46 corpus spec.json files (8 flagship + 38 adversarial)"
         );
 
         for path in &spec_paths {
@@ -4515,7 +4772,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(count, 42, "expected all 42 corpus spec.json files");
+        assert_eq!(count, 46, "expected all 46 corpus spec.json files");
     }
 
     #[test]
@@ -4812,5 +5069,838 @@ mod tests {
         assert!(err.message.contains("`alpha`"));
         assert!(err.message.contains("0.25"));
         assert!(err.message.contains("[0.5, 3]"));
+    }
+
+    fn assert_magnitude_dominates(name: &str, out: &EvalOutputWithMagnitude) {
+        assert_eq!(
+            out.exact.len(),
+            out.magnitude.len(),
+            "output `{name}` exact/magnitude length mismatch"
+        );
+        for (i, (&ex, &mg)) in out.exact.iter().zip(out.magnitude.iter()).enumerate() {
+            if ex.is_finite() {
+                assert!(
+                    mg >= 0.0 && ex.abs() <= mg + 1e-15,
+                    "output `{name}`[{i}] violated 0 <= |exact| <= mag: exact={ex}, mag={mg}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn eval_with_magnitude_pointwise_and_structural_ops() {
+        let mut dims = BTreeMap::new();
+        dims.insert(
+            "R".into(),
+            DimBound {
+                eq: Some(2),
+                ..Default::default()
+            },
+        );
+        dims.insert(
+            "C".into(),
+            DimBound {
+                eq: Some(2),
+                ..Default::default()
+            },
+        );
+        let spec = OpSpec {
+            op_name: "mag_pointwise_structural".into(),
+            dims,
+            params: vec![
+                buf_param("a", SpecDType::F32, &["R", "C"], BufferAccess::In),
+                buf_param("b", SpecDType::F32, &["R", "C"], BufferAccess::In),
+                buf_param("cond", SpecDType::F32, &["R", "C"], BufferAccess::In),
+                buf_param("idx", SpecDType::U32, &["R"], BufferAccess::In),
+                buf_param("out_div", SpecDType::F32, &["R", "C"], BufferAccess::Out),
+                buf_param("out_where", SpecDType::F32, &["R", "C"], BufferAccess::Out),
+                buf_param("out_sqrt", SpecDType::F32, &["R", "C"], BufferAccess::Out),
+                buf_param("out_silu", SpecDType::F32, &["R", "C"], BufferAccess::Out),
+                buf_param("out_cmp", SpecDType::F32, &["R", "C"], BufferAccess::Out),
+                buf_param("out_cat", SpecDType::F32, &["R", "C"], BufferAccess::Out),
+                buf_param(
+                    "out_scatter",
+                    SpecDType::F32,
+                    &["R", "C"],
+                    BufferAccess::Out,
+                ),
+                buf_param("out_topk", SpecDType::F32, &["R", "1"], BufferAccess::Out),
+            ],
+            numerics: default_numerics(),
+            math: vec![
+                // Cancel a - a => exact 0, mag = 2 * |a|.
+                TensorNode::Pointwise {
+                    out: "diff".into(),
+                    func: PointwiseOp::Sub,
+                    inputs: vec!["a".into(), "a".into()],
+                    const_f64: None,
+                },
+                TensorNode::Pointwise {
+                    out: "scaled".into(),
+                    func: PointwiseOp::Scale,
+                    inputs: vec!["diff".into()],
+                    const_f64: Some(-2.5),
+                },
+                TensorNode::Pointwise {
+                    out: "negated".into(),
+                    func: PointwiseOp::Neg,
+                    inputs: vec!["scaled".into()],
+                    const_f64: None,
+                },
+                TensorNode::Pointwise {
+                    out: "out_div".into(),
+                    func: PointwiseOp::Div,
+                    inputs: vec!["negated".into(), "b".into()],
+                    const_f64: None,
+                },
+                TensorNode::Pointwise {
+                    out: "out_where".into(),
+                    func: PointwiseOp::Where,
+                    inputs: vec!["cond".into(), "diff".into(), "b".into()],
+                    const_f64: None,
+                },
+                TensorNode::Pointwise {
+                    out: "abs_diff".into(),
+                    func: PointwiseOp::Abs,
+                    inputs: vec!["diff".into()],
+                    const_f64: None,
+                },
+                TensorNode::Pointwise {
+                    out: "out_sqrt".into(),
+                    func: PointwiseOp::Sqrt,
+                    inputs: vec!["abs_diff".into()],
+                    const_f64: None,
+                },
+                TensorNode::Pointwise {
+                    out: "sum_ab".into(),
+                    func: PointwiseOp::Add,
+                    inputs: vec!["a".into(), "b".into()],
+                    const_f64: None,
+                },
+                TensorNode::Pointwise {
+                    out: "out_silu".into(),
+                    func: PointwiseOp::Silu,
+                    inputs: vec!["sum_ab".into()],
+                    const_f64: None,
+                },
+                TensorNode::Pointwise {
+                    out: "out_cmp".into(),
+                    func: PointwiseOp::CmpLt,
+                    inputs: vec!["a".into(), "b".into()],
+                    const_f64: None,
+                },
+                // Structural propagation: Transpose -> Slice -> Concat.
+                TensorNode::Transpose {
+                    out: "diff_t".into(),
+                    input: "diff".into(),
+                    perm: vec![1, 0],
+                },
+                TensorNode::Slice {
+                    out: "s0".into(),
+                    input: "diff_t".into(),
+                    axis: 1,
+                    start: "0".into(),
+                    end: "1".into(),
+                },
+                TensorNode::Slice {
+                    out: "s1".into(),
+                    input: "diff_t".into(),
+                    axis: 1,
+                    start: "1".into(),
+                    end: "2".into(),
+                },
+                TensorNode::Concat {
+                    out: "out_cat".into(),
+                    inputs: vec!["s1".into(), "s0".into()],
+                    axis: 1,
+                },
+                // Gather -> Scatter(Add) propagates upstream cancellation magnitude.
+                TensorNode::Gather {
+                    out: "gathered".into(),
+                    table: "diff".into(),
+                    indices: "idx".into(),
+                    axis: Some(0),
+                    batch_dims: 0,
+                },
+                TensorNode::Scatter {
+                    out: "out_scatter".into(),
+                    base: "diff".into(),
+                    indices: "idx".into(),
+                    values: "gathered".into(),
+                    axis: 0,
+                    batch_dims: 0,
+                    mode: ScatterMode::Add,
+                    null_index: None,
+                },
+                TensorNode::TopK {
+                    out_values: Some("out_topk".into()),
+                    out_indices: None,
+                    input: "sum_ab".into(),
+                    k: "1".into(),
+                    axis: -1,
+                    largest: true,
+                },
+            ],
+        };
+
+        let mut in_dims = BTreeMap::new();
+        in_dims.insert("R".into(), 2);
+        in_dims.insert("C".into(), 2);
+        let mut raw_buffers = BTreeMap::new();
+        raw_buffers.insert("a".into(), f32_bytes(&[2.0, -3.0, 4.0, -1.0]));
+        raw_buffers.insert("b".into(), f32_bytes(&[-2.0, 2.0, -4.0, 0.5]));
+        raw_buffers.insert("cond".into(), f32_bytes(&[1.0, 0.0, 1.0, 0.0]));
+        raw_buffers.insert("idx".into(), u32_bytes(&[1, 0]));
+        let inputs = ConcreteInputs {
+            dims: in_dims,
+            raw_buffers,
+            ..Default::default()
+        };
+
+        let plain = eval_op_spec(&spec, &inputs).expect("eval_op_spec");
+        let with_mag =
+            eval_op_spec_with_magnitude(&spec, &inputs).expect("eval_op_spec_with_magnitude");
+
+        assert_eq!(plain.len(), with_mag.len());
+        for (name, out) in &with_mag {
+            assert_eq!(plain[name], out.exact, "exact mismatch for `{name}`");
+            assert_magnitude_dominates(name, out);
+        }
+
+        // diff = [0, 0, 0, 0], diff.mag = [4, 6, 8, 2].
+        // out_div = diff * (-2.5) * (-1) / b => exact 0, mag = (diff.mag * 2.5) / |b|
+        // = [10/2, 15/2, 20/4, 5/0.5] = [5.0, 7.5, 5.0, 10.0].
+        assert_eq!(with_mag["out_div"].exact, vec![0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(with_mag["out_div"].magnitude, vec![5.0, 7.5, 5.0, 10.0]);
+
+        // out_where selects diff when cond != 0 else b.
+        assert_eq!(with_mag["out_where"].exact, vec![0.0, 2.0, 0.0, 0.5]);
+        assert_eq!(with_mag["out_where"].magnitude, vec![4.0, 2.0, 8.0, 0.5]);
+
+        // out_sqrt = sqrt(|diff|) => exact 0, mag = sqrt(diff.mag).
+        assert_eq!(with_mag["out_sqrt"].exact, vec![0.0, 0.0, 0.0, 0.0]);
+        assert!((with_mag["out_sqrt"].magnitude[0] - 2.0).abs() < 1e-15);
+
+        // out_silu and out_cmp and out_topk use |out_val|.
+        for (&ex, &mg) in with_mag["out_silu"]
+            .exact
+            .iter()
+            .zip(with_mag["out_silu"].magnitude.iter())
+        {
+            assert!((mg - ex.abs()).abs() < 1e-15);
+        }
+        assert_eq!(with_mag["out_cmp"].exact, vec![0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(with_mag["out_cmp"].magnitude, vec![0.0, 1.0, 0.0, 1.0]);
+        for (&ex, &mg) in with_mag["out_topk"]
+            .exact
+            .iter()
+            .zip(with_mag["out_topk"].magnitude.iter())
+        {
+            assert!((mg - ex.abs()).abs() < 1e-15);
+        }
+
+        // Transpose(diff.mag=[[4,6],[8,2]]) = [[4,8],[6,2]]; swap cols => [[8,4],[2,6]].
+        assert_eq!(with_mag["out_cat"].exact, vec![0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(with_mag["out_cat"].magnitude, vec![8.0, 4.0, 2.0, 6.0]);
+
+        // Scatter(Add) adds row 0 of gathered (= row 1 of diff, mag [8,2]) to row 1 (mag [8,2])
+        // and row 1 of gathered (= row 0 of diff, mag [4,6]) to row 0 (mag [4,6]).
+        assert_eq!(with_mag["out_scatter"].exact, vec![0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(
+            with_mag["out_scatter"].magnitude,
+            vec![8.0, 12.0, 16.0, 4.0]
+        );
+    }
+
+    #[test]
+    fn eval_with_magnitude_contract_orthogonal_cancellation_and_indexed() {
+        let mut dims = BTreeMap::new();
+        dims.insert(
+            "M".into(),
+            DimBound {
+                eq: Some(2),
+                ..Default::default()
+            },
+        );
+        dims.insert(
+            "N".into(),
+            DimBound {
+                eq: Some(2),
+                ..Default::default()
+            },
+        );
+        dims.insert(
+            "K".into(),
+            DimBound {
+                eq: Some(4),
+                ..Default::default()
+            },
+        );
+        dims.insert(
+            "G".into(),
+            DimBound {
+                eq: Some(2),
+                ..Default::default()
+            },
+        );
+
+        let spec = OpSpec {
+            op_name: "mag_contract".into(),
+            dims,
+            params: vec![
+                buf_param("a", SpecDType::F32, &["M", "K"], BufferAccess::In),
+                buf_param("b", SpecDType::F32, &["N", "K"], BufferAccess::In),
+                buf_param("bg", SpecDType::F32, &["G", "N", "K"], BufferAccess::In),
+                buf_param("row_idx", SpecDType::U32, &["M"], BufferAccess::In),
+                buf_param("grp_idx", SpecDType::U32, &["M"], BufferAccess::In),
+                buf_param("c", SpecDType::F32, &["M", "N"], BufferAccess::Out),
+                buf_param("cg", SpecDType::F32, &["M", "N"], BufferAccess::Out),
+            ],
+            numerics: default_numerics(),
+            math: vec![
+                TensorNode::Contract {
+                    out: "c".into(),
+                    lhs: "a".into(),
+                    rhs: "b".into(),
+                    transpose_rhs: true,
+                    lhs_index: None,
+                    rhs_index: None,
+                },
+                TensorNode::Contract {
+                    out: "cg".into(),
+                    lhs: "a".into(),
+                    rhs: "bg".into(),
+                    transpose_rhs: true,
+                    lhs_index: Some("row_idx".into()),
+                    rhs_index: Some("grp_idx".into()),
+                },
+            ],
+        };
+
+        let mut in_dims = BTreeMap::new();
+        in_dims.insert("M".into(), 2);
+        in_dims.insert("N".into(), 2);
+        in_dims.insert("K".into(), 4);
+        in_dims.insert("G".into(), 2);
+        let mut raw_buffers = BTreeMap::new();
+        // Row 0 of a = [1, -1, 2, -2] is orthogonal to Row 0 of b = [3, 3, 4, 4]:
+        // exact = 3 - 3 + 8 - 8 = 0.0, mag = 3 + 3 + 8 + 8 = 22.0.
+        raw_buffers.insert(
+            "a".into(),
+            f32_bytes(&[1.0, -1.0, 2.0, -2.0, 0.5, 1.5, -0.5, 2.0]),
+        );
+        raw_buffers.insert(
+            "b".into(),
+            f32_bytes(&[3.0, 3.0, 4.0, 4.0, 2.0, -1.0, 1.0, -0.5]),
+        );
+        // Group 0 repeats b; Group 1 negates b.
+        raw_buffers.insert(
+            "bg".into(),
+            f32_bytes(&[
+                3.0, 3.0, 4.0, 4.0, 2.0, -1.0, 1.0, -0.5, -3.0, -3.0, -4.0, -4.0, -2.0, 1.0, -1.0,
+                0.5,
+            ]),
+        );
+        raw_buffers.insert("row_idx".into(), u32_bytes(&[0, 1]));
+        raw_buffers.insert("grp_idx".into(), u32_bytes(&[1, 0]));
+
+        let out = eval_op_spec_with_magnitude(
+            &spec,
+            &ConcreteInputs {
+                dims: in_dims,
+                raw_buffers,
+                ..Default::default()
+            },
+        )
+        .expect("eval contract with magnitude");
+
+        assert_magnitude_dominates("c", &out["c"]);
+        assert_magnitude_dominates("cg", &out["cg"]);
+
+        // Orthogonal cancellation entry (0, 0): exact == 0.0, magnitude == 22.0 > 0.0.
+        assert_eq!(out["c"].exact[0], 0.0);
+        assert_eq!(out["c"].magnitude[0], 22.0);
+        // Entry (0, 1): 1*2 + (-1)*(-1) + 2*1 + (-2)*(-0.5) = 6.0; mag = 2 + 1 + 2 + 1 = 6.0.
+        assert_eq!(out["c"].exact[1], 6.0);
+        assert_eq!(out["c"].magnitude[1], 6.0);
+        // Entry (1, 0): 1.5 + 4.5 - 2.0 + 8.0 = 12.0; mag = 1.5 + 4.5 + 2.0 + 8.0 = 16.0.
+        assert_eq!(out["c"].exact[2], 12.0);
+        assert_eq!(out["c"].magnitude[2], 16.0);
+
+        // Indexed Contract row 0 uses group 1 (negated b): still exact 0.0, mag 22.0.
+        assert_eq!(out["cg"].exact[0], 0.0);
+        assert_eq!(out["cg"].magnitude[0], 22.0);
+        assert_eq!(out["cg"].exact[1], -6.0);
+        assert_eq!(out["cg"].magnitude[1], 6.0);
+
+        // Epilogue CastBf16 preserves upstream cancellation-free magnitude while keeping mag >= |exact|.
+        let mut cast_dims = BTreeMap::new();
+        cast_dims.insert(
+            "M".into(),
+            DimBound {
+                eq: Some(1),
+                ..Default::default()
+            },
+        );
+        cast_dims.insert(
+            "K".into(),
+            DimBound {
+                eq: Some(4),
+                ..Default::default()
+            },
+        );
+        cast_dims.insert(
+            "N".into(),
+            DimBound {
+                eq: Some(2),
+                ..Default::default()
+            },
+        );
+        let cast_spec = OpSpec {
+            op_name: "mag_contract_cast_bf16".into(),
+            dims: cast_dims,
+            params: vec![
+                buf_param("a", SpecDType::F32, &["M", "K"], BufferAccess::In),
+                buf_param("b", SpecDType::F32, &["N", "K"], BufferAccess::In),
+                buf_param("out", SpecDType::Bf16, &["M", "N"], BufferAccess::Out),
+            ],
+            numerics: default_numerics(),
+            math: vec![
+                TensorNode::Contract {
+                    out: "acc".into(),
+                    lhs: "a".into(),
+                    rhs: "b".into(),
+                    transpose_rhs: true,
+                    lhs_index: None,
+                    rhs_index: None,
+                },
+                TensorNode::Pointwise {
+                    out: "out".into(),
+                    func: PointwiseOp::CastBf16,
+                    inputs: vec!["acc".into()],
+                    const_f64: None,
+                },
+            ],
+        };
+        let mut c_dims = BTreeMap::new();
+        c_dims.insert("M".into(), 1);
+        c_dims.insert("K".into(), 4);
+        c_dims.insert("N".into(), 2);
+        let mut c_bufs = BTreeMap::new();
+        // Row 0: orthogonal against col 0 (exact 0, mag 22); col 1 sums to 1.0 + 3/512 -> rounds up to 1.0 + 2^-7.
+        c_bufs.insert("a".into(), f32_bytes(&[1.0, -1.0, 2.0, -2.0]));
+        c_bufs.insert(
+            "b".into(),
+            f32_bytes(&[3.0, 3.0, 4.0, 4.0, 1.0, -(3.0 / 512.0), 0.0, 0.0]),
+        );
+        let cast_out = eval_op_spec_with_magnitude(
+            &cast_spec,
+            &ConcreteInputs {
+                dims: c_dims,
+                raw_buffers: c_bufs,
+                ..Default::default()
+            },
+        )
+        .expect("eval contract cast bf16");
+        assert_magnitude_dominates("out", &cast_out["out"]);
+        assert_eq!(cast_out["out"].exact[0], 0.0);
+        assert_eq!(cast_out["out"].magnitude[0], 22.0);
+        assert!(cast_out["out"].exact[1] > 1.0 + 3.0 / 512.0);
+        assert!(cast_out["out"].magnitude[1] >= cast_out["out"].exact[1].abs());
+    }
+
+    #[test]
+    fn eval_with_magnitude_reduce_sum_meansq_and_extrema() {
+        let mut dims = BTreeMap::new();
+        dims.insert(
+            "R".into(),
+            DimBound {
+                eq: Some(2),
+                ..Default::default()
+            },
+        );
+        dims.insert(
+            "C".into(),
+            DimBound {
+                eq: Some(4),
+                ..Default::default()
+            },
+        );
+        let spec = OpSpec {
+            op_name: "mag_reduce".into(),
+            dims,
+            params: vec![
+                buf_param("x", SpecDType::F32, &["R", "C"], BufferAccess::In),
+                buf_param("sum_out", SpecDType::F32, &["R", "1"], BufferAccess::Out),
+                buf_param("msq_out", SpecDType::F32, &["R", "1"], BufferAccess::Out),
+                buf_param("max_out", SpecDType::F32, &["R", "1"], BufferAccess::Out),
+                buf_param("min_out", SpecDType::F32, &["R", "1"], BufferAccess::Out),
+                buf_param("amax_out", SpecDType::F32, &["R", "1"], BufferAccess::Out),
+            ],
+            numerics: default_numerics(),
+            math: vec![
+                TensorNode::Reduce {
+                    out: "sum_out".into(),
+                    input: "x".into(),
+                    kind: ReduceKind::Sum,
+                    eps: None,
+                    axis: Some(-1),
+                    keepdims: true,
+                },
+                // Cancel x - x first so MeanSq tests mag_x > |x| propagation + |eps|.
+                TensorNode::Pointwise {
+                    out: "cancelled".into(),
+                    func: PointwiseOp::Sub,
+                    inputs: vec!["x".into(), "x".into()],
+                    const_f64: None,
+                },
+                TensorNode::Reduce {
+                    out: "msq_out".into(),
+                    input: "cancelled".into(),
+                    kind: ReduceKind::MeanSq,
+                    eps: Some(1e-5),
+                    axis: Some(-1),
+                    keepdims: true,
+                },
+                TensorNode::Reduce {
+                    out: "max_out".into(),
+                    input: "x".into(),
+                    kind: ReduceKind::Max,
+                    eps: None,
+                    axis: Some(-1),
+                    keepdims: true,
+                },
+                TensorNode::Reduce {
+                    out: "min_out".into(),
+                    input: "x".into(),
+                    kind: ReduceKind::Min,
+                    eps: None,
+                    axis: Some(-1),
+                    keepdims: true,
+                },
+                TensorNode::Reduce {
+                    out: "amax_out".into(),
+                    input: "x".into(),
+                    kind: ReduceKind::AbsMax,
+                    eps: None,
+                    axis: Some(-1),
+                    keepdims: true,
+                },
+            ],
+        };
+
+        let mut in_dims = BTreeMap::new();
+        in_dims.insert("R".into(), 2);
+        in_dims.insert("C".into(), 4);
+        let mut raw_buffers = BTreeMap::new();
+        raw_buffers.insert(
+            "x".into(),
+            f32_bytes(&[3.0, -3.0, 2.0, -2.0, -5.0, 1.0, 2.0, -1.0]),
+        );
+
+        let out = eval_op_spec_with_magnitude(
+            &spec,
+            &ConcreteInputs {
+                dims: in_dims,
+                raw_buffers,
+                ..Default::default()
+            },
+        )
+        .expect("eval reduce with magnitude");
+
+        for (name, val) in &out {
+            assert_magnitude_dominates(name, val);
+        }
+
+        // Row 0 sum cancels to 0.0 with magnitude 10.0; Row 1 sum = -3.0 with magnitude 9.0.
+        assert_eq!(out["sum_out"].exact, vec![0.0, -3.0]);
+        assert_eq!(out["sum_out"].magnitude, vec![10.0, 9.0]);
+
+        // MeanSq on cancelled (mag = 2*|x|): exact = 1e-5, mag = mean(4 * x^2) + 1e-5.
+        // Row 0: 4*(9+9+4+4)/4 + 1e-5 = 26.0 + 1e-5.
+        // Row 1: 4*(25+1+4+1)/4 + 1e-5 = 31.0 + 1e-5.
+        assert_eq!(out["msq_out"].exact, vec![1e-5, 1e-5]);
+        assert!((out["msq_out"].magnitude[0] - (26.0 + 1e-5)).abs() < 1e-12);
+        assert!((out["msq_out"].magnitude[1] - (31.0 + 1e-5)).abs() < 1e-12);
+
+        // Extrema magnitudes equal max |x| per row: [3.0, 5.0].
+        assert_eq!(out["max_out"].exact, vec![3.0, 2.0]);
+        assert_eq!(out["max_out"].magnitude, vec![3.0, 5.0]);
+        assert_eq!(out["min_out"].exact, vec![-3.0, -5.0]);
+        assert_eq!(out["min_out"].magnitude, vec![3.0, 5.0]);
+        assert_eq!(out["amax_out"].exact, vec![3.0, 5.0]);
+        assert_eq!(out["amax_out"].magnitude, vec![3.0, 5.0]);
+    }
+
+    #[test]
+    fn eval_with_magnitude_attention_causal_conv1d_and_dequant() {
+        // 1. Attention (2D + out_lse) with V cancellation under uniform softmax weights.
+        let mut attn_dims = BTreeMap::new();
+        attn_dims.insert(
+            "S".into(),
+            DimBound {
+                eq: Some(2),
+                ..Default::default()
+            },
+        );
+        attn_dims.insert(
+            "D".into(),
+            DimBound {
+                eq: Some(2),
+                ..Default::default()
+            },
+        );
+        let attn_spec = OpSpec {
+            op_name: "mag_attention".into(),
+            dims: attn_dims,
+            params: vec![
+                buf_param("q", SpecDType::F32, &["S", "D"], BufferAccess::In),
+                buf_param("k", SpecDType::F32, &["S", "D"], BufferAccess::In),
+                buf_param("v", SpecDType::F32, &["S", "D"], BufferAccess::In),
+                buf_param("o", SpecDType::F32, &["S", "D"], BufferAccess::Out),
+                buf_param("lse", SpecDType::F32, &["S"], BufferAccess::Out),
+            ],
+            numerics: default_numerics(),
+            math: vec![TensorNode::Attention {
+                out: "o".into(),
+                q: "q".into(),
+                k: "k".into(),
+                v: "v".into(),
+                scale: 1.0,
+                causal: false,
+                swa_window: None,
+                varlen_cu_seqlens: None,
+                out_lse: Some("lse".into()),
+                page_table: None,
+                kv_lens: None,
+                score_softcap: None,
+                score_bias: None,
+                sinks: None,
+            }],
+        };
+        let mut a_in_dims = BTreeMap::new();
+        a_in_dims.insert("S".into(), 2);
+        a_in_dims.insert("D".into(), 2);
+        let mut a_bufs = BTreeMap::new();
+        a_bufs.insert("q".into(), f32_bytes(&[0.0, 0.0, 0.0, 0.0]));
+        a_bufs.insert("k".into(), f32_bytes(&[0.0, 0.0, 0.0, 0.0]));
+        a_bufs.insert("v".into(), f32_bytes(&[4.0, -2.0, -4.0, 2.0]));
+        let a_out = eval_op_spec_with_magnitude(
+            &attn_spec,
+            &ConcreteInputs {
+                dims: a_in_dims,
+                raw_buffers: a_bufs,
+                ..Default::default()
+            },
+        )
+        .expect("eval attention with magnitude");
+        assert_magnitude_dominates("o", &a_out["o"]);
+        assert_magnitude_dominates("lse", &a_out["lse"]);
+        // P = [0.5, 0.5] and V rows cancel: exact = 0, magnitude = 0.5*4 + 0.5*4 = 4.0 and 2.0.
+        assert_eq!(a_out["o"].exact, vec![0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(a_out["o"].magnitude, vec![4.0, 2.0, 4.0, 2.0]);
+        for (&ex, &mg) in a_out["lse"].exact.iter().zip(a_out["lse"].magnitude.iter()) {
+            assert!((mg - ex.abs()).abs() < 1e-15);
+        }
+
+        // 2. CausalConv1d with cancelling taps, negative scale, and rolling state_inout.
+        let mut conv_dims = BTreeMap::new();
+        conv_dims.insert(
+            "T".into(),
+            DimBound {
+                eq: Some(2),
+                ..Default::default()
+            },
+        );
+        conv_dims.insert(
+            "H".into(),
+            DimBound {
+                eq: Some(2),
+                ..Default::default()
+            },
+        );
+        conv_dims.insert(
+            "SLOTS".into(),
+            DimBound {
+                eq: Some(2),
+                ..Default::default()
+            },
+        );
+        let conv_spec = OpSpec {
+            op_name: "mag_causal_conv1d".into(),
+            dims: conv_dims,
+            params: vec![
+                buf_param("x", SpecDType::F32, &["T", "H"], BufferAccess::In),
+                buf_param("w", SpecDType::F32, &["H", "3"], BufferAccess::In),
+                buf_param(
+                    "state",
+                    SpecDType::F32,
+                    &["SLOTS", "2", "H"],
+                    BufferAccess::InOut,
+                ),
+                buf_param("slot_ids", SpecDType::U32, &["T"], BufferAccess::In),
+                buf_param("positions", SpecDType::U32, &["T"], BufferAccess::In),
+                buf_param("y", SpecDType::F32, &["T", "H"], BufferAccess::Out),
+            ],
+            numerics: default_numerics(),
+            math: vec![TensorNode::CausalConv1d {
+                out: "y".into(),
+                state_inout: "state".into(),
+                input: "x".into(),
+                weight: "w".into(),
+                slot_ids: "slot_ids".into(),
+                positions: "positions".into(),
+                window: 3,
+                scale: -0.5,
+                null_slot_id: 0,
+            }],
+        };
+        let mut c_in_dims = BTreeMap::new();
+        c_in_dims.insert("T".into(), 2);
+        c_in_dims.insert("H".into(), 2);
+        c_in_dims.insert("SLOTS".into(), 2);
+        let mut c_bufs = BTreeMap::new();
+        // Token 0 (slot 1, pos 2): x = [2.0, -3.0], state[slot 1] = [[1.0, 2.0], [-3.0, 1.0]].
+        // w = [[1, 1, 1], [1, 1, 1]] -> ch0: 1*1 + 1*(-3) + 1*2 = 0.0 (mag 6.0 * 0.5 = 3.0).
+        // ch1: 1*2 + 1*1 + 1*(-3) = 0.0 (mag 6.0 * 0.5 = 3.0).
+        // Token 1 (slot 0 = null_slot_id, pos 0): x = [-4.0, 5.0], state untouched.
+        c_bufs.insert("x".into(), f32_bytes(&[2.0, -3.0, -4.0, 5.0]));
+        c_bufs.insert("w".into(), f32_bytes(&[1.0, 1.0, 1.0, 1.0, 1.0, 1.0]));
+        c_bufs.insert(
+            "state".into(),
+            f32_bytes(&[
+                9.0, -9.0, 8.0, -8.0, // slot 0 (null_slot_id)
+                1.0, 2.0, -3.0, 1.0, // slot 1: hist 0 = [1, 2], hist 1 = [-3, 1]
+            ]),
+        );
+        c_bufs.insert("slot_ids".into(), u32_bytes(&[1, 0]));
+        c_bufs.insert("positions".into(), u32_bytes(&[2, 0]));
+        let c_out = eval_op_spec_with_magnitude(
+            &conv_spec,
+            &ConcreteInputs {
+                dims: c_in_dims,
+                raw_buffers: c_bufs,
+                ..Default::default()
+            },
+        )
+        .expect("eval causal_conv1d with magnitude");
+        assert_magnitude_dominates("y", &c_out["y"]);
+        assert_magnitude_dominates("state", &c_out["state"]);
+        assert_eq!(c_out["y"].exact, vec![0.0, 0.0, 2.0, -2.5]);
+        assert_eq!(c_out["y"].magnitude, vec![3.0, 3.0, 2.0, 2.5]);
+        // Slot 0 untouched; Slot 1 shifted to [[-3, 1], [2, -3]].
+        assert_eq!(
+            c_out["state"].exact,
+            vec![9.0, -9.0, 8.0, -8.0, -3.0, 1.0, 2.0, -3.0]
+        );
+        assert_eq!(
+            c_out["state"].magnitude,
+            vec![9.0, 9.0, 8.0, 8.0, 3.0, 1.0, 2.0, 3.0]
+        );
+
+        // 3. Dequant (NVFP4 + tensor_scale) + Quantize round-trip.
+        let mut dq_dims = BTreeMap::new();
+        dq_dims.insert(
+            "M".into(),
+            DimBound {
+                eq: Some(1),
+                ..Default::default()
+            },
+        );
+        dq_dims.insert(
+            "K".into(),
+            DimBound {
+                eq: Some(16),
+                ..Default::default()
+            },
+        );
+        let dq_spec = OpSpec {
+            op_name: "mag_dequant_quant".into(),
+            dims: dq_dims,
+            params: vec![
+                buf_param(
+                    "codes",
+                    SpecDType::E2m1x2,
+                    &["M", "K / 2"],
+                    BufferAccess::In,
+                ),
+                buf_param(
+                    "scales",
+                    SpecDType::Ue4m3,
+                    &["M", "K / 16"],
+                    BufferAccess::In,
+                ),
+                buf_param("ts", SpecDType::F32, &["1"], BufferAccess::In),
+                buf_param("deq", SpecDType::F32, &["M", "K"], BufferAccess::Out),
+                buf_param("q_codes", SpecDType::E4m3, &["M", "K"], BufferAccess::Out),
+                buf_param(
+                    "q_scales",
+                    SpecDType::Ue8m0,
+                    &["M", "cdiv(K, 32)"],
+                    BufferAccess::Out,
+                ),
+            ],
+            numerics: default_numerics(),
+            math: vec![
+                TensorNode::Dequant {
+                    out: "deq".into(),
+                    codes: "codes".into(),
+                    scales: "scales".into(),
+                    format: BlockQuantFormat::Nvfp4Ue4m3B16,
+                    tensor_scale: Some("ts".into()),
+                },
+                TensorNode::Quantize {
+                    out_codes: "q_codes".into(),
+                    out_scales: "q_scales".into(),
+                    out_tensor_scale: None,
+                    input: "deq".into(),
+                    format: BlockQuantFormat::Mxfp8Ue8m0B32,
+                },
+            ],
+        };
+        let mut dq_in_dims = BTreeMap::new();
+        dq_in_dims.insert("M".into(), 1);
+        dq_in_dims.insert("K".into(), 16);
+        // Each byte packs lo = +2.0 (nibble 0x4) and hi = -2.0 (nibble 0xc).
+        let packed_byte =
+            (f32_to_e2m1_rn_satfinite(2.0) & 0x0f) | ((f32_to_e2m1_rn_satfinite(-2.0) & 0x0f) << 4);
+        let scale_byte = f32_to_ue4m3_rn_sat(1.5);
+        let mut dq_bufs = BTreeMap::new();
+        dq_bufs.insert("codes".into(), vec![packed_byte; 8]);
+        dq_bufs.insert("scales".into(), vec![scale_byte; 1]);
+        dq_bufs.insert("ts".into(), f32_bytes(&[-2.0]));
+        let dq_out = eval_op_spec_with_magnitude(
+            &dq_spec,
+            &ConcreteInputs {
+                dims: dq_in_dims,
+                raw_buffers: dq_bufs,
+                ..Default::default()
+            },
+        )
+        .expect("eval dequant+quantize with magnitude");
+
+        for (name, val) in &dq_out {
+            assert_magnitude_dominates(name, val);
+        }
+        // code = ±2.0, scale = 1.5, ts = -2.0 => deq.exact alternates [-6.0, +6.0], mag = 6.0.
+        for i in 0..16 {
+            let expected = if i % 2 == 0 { -6.0 } else { 6.0 };
+            assert_eq!(dq_out["deq"].exact[i], expected);
+            assert_eq!(dq_out["deq"].magnitude[i], 6.0);
+        }
+        for (&ex, &mg) in dq_out["q_codes"]
+            .exact
+            .iter()
+            .zip(dq_out["q_codes"].magnitude.iter())
+        {
+            assert!((mg - ex.abs()).abs() < 1e-15);
+        }
+        for (&ex, &mg) in dq_out["q_scales"]
+            .exact
+            .iter()
+            .zip(dq_out["q_scales"].magnitude.iter())
+        {
+            assert!((mg - ex.abs()).abs() < 1e-15);
+        }
     }
 }
