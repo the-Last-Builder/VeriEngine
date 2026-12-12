@@ -1,0 +1,88 @@
+{
+  "op_name": "row_softmax_f32",
+  "dims": {
+    "rows": {
+      "eq": 1
+    },
+    "cols": {
+      "eq": 32
+    }
+  },
+  "params": [
+    {
+      "kind": "buffer",
+      "name": "x",
+      "dtype": "f32",
+      "shape": [
+        "rows",
+        "cols"
+      ],
+      "access": "in",
+      "null_slot_protected": false,
+      "value_range": {
+        "min": -100.0,
+        "max": 100.0
+      }
+    },
+    {
+      "kind": "buffer",
+      "name": "y",
+      "dtype": "f32",
+      "shape": [
+        "rows",
+        "cols"
+      ],
+      "access": "out",
+      "null_slot_protected": false
+    }
+  ],
+  "numerics": {
+    "mode": "exact_algebraic",
+    "min_acc_dtype": "f32",
+    "require_finite": true
+  },
+  "math": [
+    {
+      "op": "reduce",
+      "out": "m",
+      "input": "x",
+      "kind": "max",
+      "axis": -1,
+      "keepdims": true
+    },
+    {
+      "op": "pointwise",
+      "out": "diff",
+      "func": "sub",
+      "inputs": [
+        "x",
+        "m"
+      ]
+    },
+    {
+      "op": "pointwise",
+      "out": "w",
+      "func": "exp",
+      "inputs": [
+        "diff"
+      ]
+    },
+    {
+      "op": "reduce",
+      "out": "s",
+      "input": "w",
+      "kind": "sum",
+      "axis": -1,
+      "keepdims": true
+    },
+    {
+      "op": "pointwise",
+      "out": "y",
+      "func": "div",
+      "inputs": [
+        "w",
+        "s"
+      ]
+    }
+  ]
+}

@@ -148,5 +148,25 @@
     "name": "scatter_non_unique_index_race",
     "expected_domain": "memory",
     "expected_code": "GlobalAccessDisjoint"
+  },
+  {
+    "name": "unshifted_ex2_softmax_overflow",
+    "expected_domain": "numerics",
+    "expected_code": "NonFiniteOutputStore"
+  },
+  {
+    "name": "f16_narrowing_cvt_overflow",
+    "expected_domain": "numerics",
+    "expected_code": "NonFiniteOutputStore"
+  },
+  {
+    "name": "counted_loop_f32_geometric_overflow",
+    "expected_domain": "numerics",
+    "expected_code": "NonFiniteOutputStore"
+  },
+  {
+    "name": "unguarded_lg2_domain_trap",
+    "expected_domain": "numerics",
+    "expected_code": "UnguardedLogOperand"
   }
 ]

@@ -3,9 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
+use verikernel::hw_numerics::{bf16_to_f32, f32_to_bf16_rn, ue8m0_to_f32};
 use verikernel::ptx::cfg::build_and_validate_cfg;
 use verikernel::ptx::{lower_entry_to_core, normalize_entry, parse_ptx};
-use verikernel::sim::numerics::{bf16_to_f32, f32_to_bf16_rn, ue8m0_to_f32};
 use verikernel::sim::{SimConfig, SimErrorKind, simulate_grid, simulate_grid_with_spec};
 use verikernel::smt::SolverMode;
 use verikernel::spec::{
@@ -59,6 +59,8 @@ fn vec_add_spec() -> OpSpec {
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "y".to_string(),
@@ -67,18 +69,22 @@ fn vec_add_spec() -> OpSpec {
                 access: BufferAccess::Out,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Scalar {
                 name: "n_rows".to_string(),
                 dtype: SpecDType::U32,
                 binds_dim: Some("rows".to_string()),
                 positive: true,
+                value_range: None,
             },
         ],
         numerics: NumericsPolicy {
             mode: NumericsMode::ExactAlgebraic,
             min_acc_dtype: SpecDType::F32,
             require_finite: true,
+            tolerance: None,
         },
         math: vec![TensorNode::Pointwise {
             out: "y".to_string(),
@@ -258,6 +264,8 @@ L_DONE:
         access: BufferAccess::In,
         null_slot_protected: false,
         elem_invariant: None,
+        value_range: None,
+        tolerance: None,
     };
     spec3d.params[1] = ParamSpec::Buffer {
         name: "y".to_string(),
@@ -266,6 +274,8 @@ L_DONE:
         access: BufferAccess::Out,
         null_slot_protected: true,
         elem_invariant: None,
+        value_range: None,
+        tolerance: None,
     };
     let ptx_3d_slot = r#"
 .version 8.7
@@ -623,6 +633,8 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "b".to_string(),
@@ -631,6 +643,8 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "sa".to_string(),
@@ -639,6 +653,8 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "sb".to_string(),
@@ -647,6 +663,8 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "c".to_string(),
@@ -655,12 +673,15 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 access: BufferAccess::Out,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
         ],
         numerics: NumericsPolicy {
             mode: NumericsMode::ExactAlgebraic,
             min_acc_dtype: SpecDType::F32,
             require_finite: true,
+            tolerance: None,
         },
         math: vec![
             TensorNode::Dequant {
@@ -733,6 +754,8 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "k".to_string(),
@@ -741,6 +764,8 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "v".to_string(),
@@ -749,6 +774,8 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "out".to_string(),
@@ -757,12 +784,15 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 access: BufferAccess::Out,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
         ],
         numerics: NumericsPolicy {
             mode: NumericsMode::ExactAlgebraic,
             min_acc_dtype: SpecDType::F32,
             require_finite: true,
+            tolerance: None,
         },
         math: vec![TensorNode::Attention {
             out: "out".to_string(),
@@ -842,6 +872,8 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "w".to_string(),
@@ -850,6 +882,8 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "state".to_string(),
@@ -858,6 +892,8 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 access: BufferAccess::InOut,
                 null_slot_protected: true,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "slot_ids".to_string(),
@@ -866,6 +902,8 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "positions".to_string(),
@@ -874,6 +912,8 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "y".to_string(),
@@ -882,12 +922,15 @@ fn spec_eval_covers_compositional_dequant_contract_decode_attention_and_conv1d()
                 access: BufferAccess::Out,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
         ],
         numerics: NumericsPolicy {
             mode: NumericsMode::ExactAlgebraic,
             min_acc_dtype: SpecDType::F32,
             require_finite: true,
+            tolerance: None,
         },
         math: vec![TensorNode::CausalConv1d {
             out: "y".to_string(),
@@ -1267,6 +1310,8 @@ fn tma_extern_smem_swizzle128b_g2s_s2g_full_pipeline_and_sim_parity() {
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "y".to_string(),
@@ -1275,12 +1320,15 @@ fn tma_extern_smem_swizzle128b_g2s_s2g_full_pipeline_and_sim_parity() {
                 access: BufferAccess::Out,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
         ],
         numerics: NumericsPolicy {
             mode: NumericsMode::ExactAlgebraic,
             min_acc_dtype: SpecDType::F32,
             require_finite: true,
+            tolerance: None,
         },
         math: vec![TensorNode::Pointwise {
             out: "y".to_string(),
@@ -1430,6 +1478,8 @@ fn commutative_atomics_shared_global_inout_and_low_precision_rejection() {
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "y".to_string(),
@@ -1438,18 +1488,22 @@ fn commutative_atomics_shared_global_inout_and_low_precision_rejection() {
                 access: BufferAccess::InOut,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Scalar {
                 name: "n_rows".to_string(),
                 dtype: SpecDType::U32,
                 binds_dim: Some("rows".to_string()),
                 positive: true,
+                value_range: None,
             },
         ],
         numerics: NumericsPolicy {
             mode: NumericsMode::ExactAlgebraic,
             min_acc_dtype: SpecDType::F32,
             require_finite: true,
+            tolerance: None,
         },
         math: vec![TensorNode::Pointwise {
             out: "y".to_string(),
@@ -1552,9 +1606,13 @@ L_DONE:
     launch_hist.grid = ["rows".to_string(), "1".to_string(), "1".to_string()];
     launch_hist.dynamic_smem_bytes = 0;
     launch_hist.static_smem_bytes = 16;
+    let mut spec_hist = vec_add_spec();
+    if let ParamSpec::Buffer { dtype, .. } = &mut spec_hist.params[1] {
+        *dtype = SpecDType::U32;
+    }
     let rep_hist = verify_ptx(
         ptx_hist,
-        &vec_add_spec(),
+        &spec_hist,
         &launch_hist,
         &VerifyConfig::safety_only(SolverMode::Dual),
     );
@@ -1909,6 +1967,8 @@ fn core_tma_nan_oob_box_bounds_incompatible_view_and_cluster_rank_checks() {
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "y".to_string(),
@@ -1917,12 +1977,15 @@ fn core_tma_nan_oob_box_bounds_incompatible_view_and_cluster_rank_checks() {
                 access: BufferAccess::Out,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
         ],
         numerics: NumericsPolicy {
             mode: NumericsMode::ExactAlgebraic,
             min_acc_dtype: SpecDType::F32,
             require_finite: true,
+            tolerance: None,
         },
         math: vec![TensorNode::Pointwise {
             out: "y".to_string(),

@@ -3,7 +3,7 @@
 mod alu;
 pub mod exec;
 mod memory;
-pub mod numerics;
+pub mod mma;
 mod tma;
 mod warp;
 

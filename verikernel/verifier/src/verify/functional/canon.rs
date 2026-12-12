@@ -3824,11 +3824,14 @@ mod tests {
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             }],
             numerics: NumericsPolicy {
                 mode,
                 min_acc_dtype: SpecDType::F32,
                 require_finite: true,
+                tolerance: None,
             },
             math: vec![TensorNode::Pointwise {
                 out: "y".into(),

@@ -460,6 +460,8 @@ mod tests {
                     access: BufferAccess::In,
                     null_slot_protected: false,
                     elem_invariant: None,
+                    value_range: None,
+                    tolerance: None,
                 },
                 ParamSpec::Buffer {
                     name: "w_fp4".to_string(),
@@ -468,6 +470,8 @@ mod tests {
                     access: BufferAccess::In,
                     null_slot_protected: false,
                     elem_invariant: None,
+                    value_range: None,
+                    tolerance: None,
                 },
                 ParamSpec::Buffer {
                     name: "y".to_string(),
@@ -476,12 +480,15 @@ mod tests {
                     access: BufferAccess::Out,
                     null_slot_protected: false,
                     elem_invariant: None,
+                    value_range: None,
+                    tolerance: None,
                 },
             ],
             numerics: NumericsPolicy {
                 mode: NumericsMode::ExactAlgebraic,
                 min_acc_dtype: SpecDType::F32,
                 require_finite: true,
+                tolerance: None,
             },
             math: vec![TensorNode::Pointwise {
                 out: "y".to_string(),
@@ -628,6 +635,8 @@ mod tests {
                     access: BufferAccess::In,
                     null_slot_protected: false,
                     elem_invariant: None,
+                    value_range: None,
+                    tolerance: None,
                 },
                 ParamSpec::Buffer {
                     name: "y".to_string(),
@@ -636,24 +645,29 @@ mod tests {
                     access: BufferAccess::Out,
                     null_slot_protected: false,
                     elem_invariant: None,
+                    value_range: None,
+                    tolerance: None,
                 },
                 ParamSpec::Scalar {
                     name: "n_m".to_string(),
                     dtype: SpecDType::U32,
                     binds_dim: Some("m".to_string()),
                     positive: true,
+                    value_range: None,
                 },
                 ParamSpec::Scalar {
                     name: "n_h".to_string(),
                     dtype: SpecDType::U32,
                     binds_dim: Some("h".to_string()),
                     positive: true,
+                    value_range: None,
                 },
             ],
             numerics: NumericsPolicy {
                 mode: NumericsMode::ExactAlgebraic,
                 min_acc_dtype: SpecDType::F32,
                 require_finite: true,
+                tolerance: None,
             },
             math: vec![TensorNode::Pointwise {
                 out: "y".to_string(),

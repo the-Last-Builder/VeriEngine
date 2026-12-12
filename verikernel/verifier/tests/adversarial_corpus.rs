@@ -4,9 +4,9 @@
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use verikernel::hw_numerics::{bf16_to_f32, f16_to_f32, f32_to_bf16_rn, f32_to_f16_rn};
 use verikernel::ptx::parse_ptx;
 use verikernel::sim::exec::SimErrorKind;
-use verikernel::sim::numerics::{bf16_to_f32, f16_to_f32, f32_to_bf16_rn, f32_to_f16_rn};
 use verikernel::sim::{SimConfig, simulate_grid, simulate_grid_with_spec};
 use verikernel::smt::SolverMode;
 use verikernel::spec::{
@@ -116,7 +116,8 @@ fn verify_clean_sim_parity(name: &str, ptx: &str, spec: &OpSpec, launch: &Launch
                 shape,
                 access,
                 null_slot_protected,
-                elem_invariant: _,
+                value_range,
+                ..
             } => {
                 let mut total_elems: usize = 1;
                 for tok in shape {
@@ -147,17 +148,46 @@ fn verify_clean_sim_parity(name: &str, ptx: &str, spec: &OpSpec, launch: &Launch
                         }
                     } else {
                         for i in 0..total_elems {
-                            let v = rng.next_f32_unit() * 0.75;
+                            let v = if let Some(vr) = value_range {
+                                let lo = if vr.min <= -4.0 && vr.max >= 4.0 {
+                                    -4.0
+                                } else {
+                                    vr.min
+                                };
+                                let hi = if vr.min <= -4.0 && vr.max >= 4.0 {
+                                    4.0
+                                } else {
+                                    vr.max
+                                };
+                                let u = f64::from(rng.next_f32_unit()) * 0.5 + 0.5;
+                                (lo + u * (hi - lo)).clamp(vr.min, vr.max) as f32
+                            } else {
+                                rng.next_f32_unit() * 0.75
+                            };
                             match dtype {
                                 SpecDType::F32 => {
                                     bytes[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
                                 }
                                 SpecDType::Bf16 => {
-                                    let b16 = f32_to_bf16_rn(v);
+                                    let mut b16 = f32_to_bf16_rn(v);
+                                    if let Some(vr) = value_range {
+                                        let dec = f64::from(bf16_to_f32(b16));
+                                        if dec < vr.min || dec > vr.max {
+                                            let mid = ((vr.min + vr.max) * 0.5) as f32;
+                                            b16 = f32_to_bf16_rn(mid);
+                                        }
+                                    }
                                     bytes[i * 2..(i + 1) * 2].copy_from_slice(&b16.to_le_bytes());
                                 }
                                 SpecDType::F16 => {
-                                    let h16 = f32_to_f16_rn(v);
+                                    let mut h16 = f32_to_f16_rn(v);
+                                    if let Some(vr) = value_range {
+                                        let dec = f64::from(f16_to_f32(h16));
+                                        if dec < vr.min || dec > vr.max {
+                                            let mid = ((vr.min + vr.max) * 0.5) as f32;
+                                            h16 = f32_to_f16_rn(mid);
+                                        }
+                                    }
                                     bytes[i * 2..(i + 1) * 2].copy_from_slice(&h16.to_le_bytes());
                                 }
                                 SpecDType::U32 => {
@@ -183,15 +213,25 @@ fn verify_clean_sim_parity(name: &str, ptx: &str, spec: &OpSpec, launch: &Launch
             }
             ParamSpec::Scalar {
                 name: sname,
+                dtype,
                 binds_dim,
+                value_range,
                 ..
             } => {
-                let val = binds_dim
-                    .as_ref()
-                    .and_then(|d| dims.get(d).copied())
-                    .unwrap_or(1) as u64;
-                concrete.scalars_u64.insert(sname.clone(), val);
-                sim_cfg.scalars.insert(sname.clone(), val);
+                if dtype.is_float_or_quant() {
+                    let fv = value_range.map_or(1.0_f64, |vr| (vr.min + vr.max) * 0.5);
+                    concrete.scalars_f64.insert(sname.clone(), fv);
+                    sim_cfg
+                        .scalars
+                        .insert(sname.clone(), u64::from((fv as f32).to_bits()));
+                } else {
+                    let val = binds_dim
+                        .as_ref()
+                        .and_then(|d| dims.get(d).copied())
+                        .unwrap_or(1) as u64;
+                    concrete.scalars_u64.insert(sname.clone(), val);
+                    sim_cfg.scalars.insert(sname.clone(), val);
+                }
             }
         }
     }
@@ -284,8 +324,8 @@ fn adversarial_red_blue_corpus_dual_smt_z3_and_cvc5() {
         serde_json::from_str(&manifest_raw).expect("parse adversarial manifest.json");
     assert_eq!(
         entries.len(),
-        30,
-        "expected 30 red/blue adversarial corpus pairs"
+        34,
+        "expected 34 red/blue adversarial corpus pairs"
     );
 
     let cfg = VerifyConfig::all_domains(SolverMode::Dual);
@@ -409,6 +449,8 @@ fn dual_smt_refutes_non_unique_elect_one_and_overlapping_shared_write_with_witne
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "y".to_string(),
@@ -417,18 +459,22 @@ fn dual_smt_refutes_non_unique_elect_one_and_overlapping_shared_write_with_witne
                 access: BufferAccess::Out,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Scalar {
                 name: "n_rows".to_string(),
                 dtype: SpecDType::U32,
                 binds_dim: Some("rows".to_string()),
                 positive: true,
+                value_range: None,
             },
         ],
         numerics: NumericsPolicy {
             mode: NumericsMode::ExactAlgebraic,
             min_acc_dtype: SpecDType::F32,
             require_finite: true,
+            tolerance: None,
         },
         math: vec![TensorNode::Pointwise {
             out: "y".to_string(),
@@ -571,6 +617,8 @@ fn symbolic_functional_verifier_fails_closed_on_wrong_const_dead_compute_swap_an
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "y".to_string(),
@@ -579,18 +627,22 @@ fn symbolic_functional_verifier_fails_closed_on_wrong_const_dead_compute_swap_an
                 access: BufferAccess::Out,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Scalar {
                 name: "n_rows".to_string(),
                 dtype: SpecDType::U32,
                 binds_dim: Some("rows".to_string()),
                 positive: true,
+                value_range: None,
             },
         ],
         numerics: NumericsPolicy {
             mode: NumericsMode::ExactAlgebraic,
             min_acc_dtype: SpecDType::F32,
             require_finite: true,
+            tolerance: None,
         },
         math: vec![TensorNode::Pointwise {
             out: "y".to_string(),
@@ -688,6 +740,8 @@ L_DONE:
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "b".to_string(),
@@ -696,6 +750,8 @@ L_DONE:
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "y".to_string(),
@@ -704,18 +760,22 @@ L_DONE:
                 access: BufferAccess::Out,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Scalar {
                 name: "n_rows".to_string(),
                 dtype: SpecDType::U32,
                 binds_dim: Some("rows".to_string()),
                 positive: true,
+                value_range: None,
             },
         ],
         numerics: NumericsPolicy {
             mode: NumericsMode::ExactAlgebraic,
             min_acc_dtype: SpecDType::F32,
             require_finite: true,
+            tolerance: None,
         },
         math: vec![TensorNode::Pointwise {
             out: "y".to_string(),
@@ -846,6 +906,8 @@ fn base_scale_spec_and_launch(cols: u32, mode: NumericsMode) -> (OpSpec, LaunchB
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "y".to_string(),
@@ -854,18 +916,22 @@ fn base_scale_spec_and_launch(cols: u32, mode: NumericsMode) -> (OpSpec, LaunchB
                 access: BufferAccess::Out,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Scalar {
                 name: "n_rows".to_string(),
                 dtype: SpecDType::U32,
                 binds_dim: Some("rows".to_string()),
                 positive: true,
+                value_range: None,
             },
         ],
         numerics: NumericsPolicy {
             mode,
             min_acc_dtype: SpecDType::F32,
             require_finite: true,
+            tolerance: None,
         },
         math: vec![TensorNode::Pointwise {
             out: "y".to_string(),
@@ -1467,6 +1533,8 @@ L_DONE:
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "y".to_string(),
@@ -1475,18 +1543,22 @@ L_DONE:
                 access: BufferAccess::Out,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Scalar {
                 name: "n_rows".to_string(),
                 dtype: SpecDType::U32,
                 binds_dim: Some("rows".to_string()),
                 positive: true,
+                value_range: None,
             },
         ],
         numerics: NumericsPolicy {
             mode: NumericsMode::ExactAlgebraic,
             min_acc_dtype: SpecDType::F32,
             require_finite: true,
+            tolerance: None,
         },
         math: vec![TensorNode::Reduce {
             out: "y".to_string(),
@@ -1695,6 +1767,8 @@ fn loop_safety_spec_and_launch(
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "y".to_string(),
@@ -1703,24 +1777,29 @@ fn loop_safety_spec_and_launch(
                 access: BufferAccess::Out,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Scalar {
                 name: "n_rows".to_string(),
                 dtype: SpecDType::U32,
                 binds_dim: Some("rows".to_string()),
                 positive: true,
+                value_range: None,
             },
             ParamSpec::Scalar {
                 name: "n_iters".to_string(),
                 dtype: SpecDType::U32,
                 binds_dim: Some("iters".to_string()),
                 positive: false,
+                value_range: None,
             },
         ],
         numerics: NumericsPolicy {
             mode: NumericsMode::ExactAlgebraic,
             min_acc_dtype: SpecDType::F32,
             require_finite: true,
+            tolerance: None,
         },
         math: vec![TensorNode::Pointwise {
             out: "y".to_string(),
@@ -2016,18 +2095,22 @@ fn global_raw_war_aliasing_elem_invariants_and_sim_alias_checks() {
                 access: BufferAccess::InOut,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Scalar {
                 name: "n_rows".to_string(),
                 dtype: SpecDType::U32,
                 binds_dim: Some("rows".to_string()),
                 positive: true,
+                value_range: None,
             },
         ],
         numerics: NumericsPolicy {
             mode: NumericsMode::ExactAlgebraic,
             min_acc_dtype: SpecDType::F32,
             require_finite: true,
+            tolerance: None,
         },
         math: vec![TensorNode::Pointwise {
             out: "buf".to_string(),
@@ -2143,6 +2226,8 @@ L_DONE:
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "idx".to_string(),
@@ -2151,6 +2236,8 @@ L_DONE:
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: Some(BufferElemInvariant::UniqueExcept { value: 0 }),
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "out".to_string(),
@@ -2159,12 +2246,15 @@ L_DONE:
                 access: BufferAccess::Out,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
         ],
         numerics: NumericsPolicy {
             mode: NumericsMode::ExactAlgebraic,
             min_acc_dtype: SpecDType::F32,
             require_finite: true,
+            tolerance: None,
         },
         math: vec![TensorNode::Gather {
             out: "out".to_string(),
@@ -2223,6 +2313,8 @@ L_DONE:
                 access: BufferAccess::In,
                 null_slot_protected: false,
                 elem_invariant: Some(BufferElemInvariant::Unique),
+                value_range: None,
+                tolerance: None,
             },
             ParamSpec::Buffer {
                 name: "out".to_string(),
@@ -2231,12 +2323,15 @@ L_DONE:
                 access: BufferAccess::Out,
                 null_slot_protected: false,
                 elem_invariant: None,
+                value_range: None,
+                tolerance: None,
             },
         ],
         numerics: NumericsPolicy {
             mode: NumericsMode::ExactAlgebraic,
             min_acc_dtype: SpecDType::F32,
             require_finite: true,
+            tolerance: None,
         },
         math: vec![TensorNode::Pointwise {
             out: "out".to_string(),

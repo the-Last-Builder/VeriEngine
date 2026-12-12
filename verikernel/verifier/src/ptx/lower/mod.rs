@@ -888,6 +888,7 @@ impl<'a> LowerCtx<'a> {
                             dtype,
                             binds_dim,
                             positive,
+                            ..
                         } => {
                             let expr = if let Some(dname) = binds_dim {
                                 if let Some(dexpr) = dim_exprs.get(dname) {

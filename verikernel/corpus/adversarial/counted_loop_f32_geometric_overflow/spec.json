@@ -1,0 +1,53 @@
+{
+  "op_name": "col_sum_16_rows_f32",
+  "dims": {
+    "rows": {
+      "eq": 16
+    },
+    "cols": {
+      "eq": 32
+    }
+  },
+  "params": [
+    {
+      "kind": "buffer",
+      "name": "x",
+      "dtype": "f32",
+      "shape": [
+        "rows",
+        "cols"
+      ],
+      "access": "in",
+      "null_slot_protected": false,
+      "value_range": {
+        "min": -2.0,
+        "max": 2.0
+      }
+    },
+    {
+      "kind": "buffer",
+      "name": "y",
+      "dtype": "f32",
+      "shape": [
+        "cols"
+      ],
+      "access": "out",
+      "null_slot_protected": false
+    }
+  ],
+  "numerics": {
+    "mode": "exact_algebraic",
+    "min_acc_dtype": "f32",
+    "require_finite": true
+  },
+  "math": [
+    {
+      "op": "reduce",
+      "out": "y",
+      "input": "x",
+      "kind": "sum",
+      "axis": 0,
+      "keepdims": false
+    }
+  ]
+}

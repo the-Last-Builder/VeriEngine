@@ -5,7 +5,7 @@ use super::{
     BlockQuantFormat, BufferAccess, BufferElemInvariant, OpSpec, ParamSpec, PointwiseOp,
     ReduceKind, ScatterMode, ShapeDimExpr, SpecDType, TensorNode,
 };
-use crate::sim::numerics::{
+use crate::hw_numerics::{
     bf16_to_f32, cvt_f32x2_to_e2m1x2_rn_satfinite, e2m1_to_f32, e4m3_to_f32, f16_to_f32,
     f32_to_bf16_rn, f32_to_e2m1_rn_satfinite, f32_to_e4m3_rn_satfinite, f32_to_f16_rn,
     f32_to_ue8m0_rp_satfinite, ue4m3_to_f32, ue8m0_to_f32,
@@ -675,6 +675,7 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                 dtype,
                 shape,
                 access,
+                value_range,
                 ..
             } => {
                 let mut dims_vec = Vec::with_capacity(shape.len());
@@ -696,6 +697,19 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                         validate_buffer_elem_invariant(name, bytes, *dtype, elems, inv)?;
                     }
                     let data = decode_buffer_f64(bytes, *dtype, elems)?;
+                    if let Some(range) = value_range
+                        && let Some((idx, &v)) = data
+                            .iter()
+                            .enumerate()
+                            .find(|(_, v)| !v.is_finite() || **v < range.min || **v > range.max)
+                    {
+                        return Err(EvalError {
+                            message: format!(
+                                "buffer `{name}`[{idx}] value {v} violates value_range [{}, {}]",
+                                range.min, range.max
+                            ),
+                        });
+                    }
                     let mut val_dims = dims_vec.clone();
                     if *dtype == SpecDType::E2m1x2
                         && let Some(last) = val_dims.last_mut()
@@ -719,7 +733,9 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                     );
                 }
             }
-            ParamSpec::Scalar { name, .. } => {
+            ParamSpec::Scalar {
+                name, value_range, ..
+            } => {
                 let v = if let Some(&f) = inputs.scalars_f64.get(name) {
                     f
                 } else if let Some(&u) = inputs.scalars_u64.get(name) {
@@ -727,6 +743,16 @@ fn eval_op_spec_internal(spec: &OpSpec, inputs: &ConcreteInputs) -> Result<EvalO
                 } else {
                     0.0
                 };
+                if let Some(range) = value_range
+                    && (!v.is_finite() || v < range.min || v > range.max)
+                {
+                    return Err(EvalError {
+                        message: format!(
+                            "scalar `{name}` value {v} violates value_range [{}, {}]",
+                            range.min, range.max
+                        ),
+                    });
+                }
                 env.insert(
                     name.clone(),
                     EvalTensor {
@@ -2808,7 +2834,10 @@ pub fn eval_op_spec_encoded(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::{DimBound, NumericsMode, NumericsPolicy, OutputPort, SpecDType};
+    use crate::spec::{
+        DimBound, ErrorTolerance, NumericsMode, NumericsPolicy, OutputPort, SpecDType,
+        ToleranceScale, ValueRange,
+    };
     use std::path::PathBuf;
 
     fn f32_bytes(vals: &[f32]) -> Vec<u8> {
@@ -2837,6 +2866,8 @@ mod tests {
             access,
             null_slot_protected: false,
             elem_invariant: None,
+            value_range: None,
+            tolerance: None,
         }
     }
 
@@ -2845,6 +2876,7 @@ mod tests {
             mode: NumericsMode::ExactAlgebraic,
             min_acc_dtype: SpecDType::F32,
             require_finite: true,
+            tolerance: None,
         }
     }
 
@@ -2975,8 +3007,8 @@ mod tests {
         spec_paths.sort();
         assert_eq!(
             spec_paths.len(),
-            38,
-            "expected all 38 corpus spec.json files (8 flagship + 30 adversarial)"
+            42,
+            "expected all 42 corpus spec.json files (8 flagship + 34 adversarial)"
         );
 
         for path in &spec_paths {
@@ -3931,6 +3963,8 @@ mod tests {
                     access: BufferAccess::InOut,
                     null_slot_protected: true,
                     elem_invariant: None,
+                    value_range: None,
+                    tolerance: None,
                 },
                 buf_param("slot_ids", SpecDType::U32, &["tokens"], BufferAccess::In),
                 buf_param("positions", SpecDType::U32, &["tokens"], BufferAccess::In),
@@ -4270,5 +4304,513 @@ mod tests {
             }],
         };
         assert!(bad_dup_topk.validate().is_err());
+    }
+
+    #[test]
+    fn value_range_and_error_tolerance_json_roundtrip_and_corpus_compat() {
+        let mut dims = BTreeMap::new();
+        dims.insert(
+            "N".into(),
+            DimBound {
+                eq: Some(4),
+                ..Default::default()
+            },
+        );
+        let spec = OpSpec {
+            op_name: "bounded_scale".into(),
+            dims,
+            params: vec![
+                ParamSpec::Buffer {
+                    name: "x".into(),
+                    dtype: SpecDType::Bf16,
+                    shape: vec!["N".into()],
+                    access: BufferAccess::In,
+                    null_slot_protected: false,
+                    elem_invariant: None,
+                    value_range: Some(ValueRange {
+                        min: -8.0,
+                        max: 8.0,
+                    }),
+                    tolerance: None,
+                },
+                ParamSpec::Scalar {
+                    name: "alpha".into(),
+                    dtype: SpecDType::F32,
+                    binds_dim: None,
+                    positive: true,
+                    value_range: Some(ValueRange {
+                        min: 0.25,
+                        max: 4.0,
+                    }),
+                },
+                ParamSpec::Buffer {
+                    name: "y".into(),
+                    dtype: SpecDType::Bf16,
+                    shape: vec!["N".into()],
+                    access: BufferAccess::Out,
+                    null_slot_protected: false,
+                    elem_invariant: None,
+                    value_range: None,
+                    tolerance: Some(ErrorTolerance {
+                        abs_tol: 1e-3,
+                        rel_tol: 1e-2,
+                        scale: ToleranceScale::Magnitude,
+                    }),
+                },
+                ParamSpec::Buffer {
+                    name: "z".into(),
+                    dtype: SpecDType::F32,
+                    shape: vec!["N".into()],
+                    access: BufferAccess::Out,
+                    null_slot_protected: false,
+                    elem_invariant: None,
+                    value_range: None,
+                    tolerance: None,
+                },
+                ParamSpec::Buffer {
+                    name: "idx".into(),
+                    dtype: SpecDType::U32,
+                    shape: vec!["N".into()],
+                    access: BufferAccess::Out,
+                    null_slot_protected: false,
+                    elem_invariant: None,
+                    value_range: None,
+                    tolerance: None,
+                },
+            ],
+            numerics: NumericsPolicy {
+                mode: NumericsMode::ExactAlgebraic,
+                min_acc_dtype: SpecDType::F32,
+                require_finite: true,
+                tolerance: Some(ErrorTolerance {
+                    abs_tol: 1e-5,
+                    rel_tol: 1e-4,
+                    scale: ToleranceScale::Exact,
+                }),
+            },
+            math: vec![
+                TensorNode::Pointwise {
+                    out: "y".into(),
+                    func: PointwiseOp::Mul,
+                    inputs: vec!["x".into(), "alpha".into()],
+                    const_f64: None,
+                },
+                TensorNode::Pointwise {
+                    out: "z".into(),
+                    func: PointwiseOp::Scale,
+                    inputs: vec!["y".into()],
+                    const_f64: Some(2.0),
+                },
+                TensorNode::Pointwise {
+                    out: "idx".into(),
+                    func: PointwiseOp::Scale,
+                    inputs: vec!["x".into()],
+                    const_f64: Some(0.0),
+                },
+            ],
+        };
+
+        spec.validate().expect("bounded_scale spec must validate");
+        assert!(spec.has_explicit_numerics_bounds());
+        assert_eq!(
+            spec.effective_tolerance("y"),
+            Some(ErrorTolerance {
+                abs_tol: 1e-3,
+                rel_tol: 1e-2,
+                scale: ToleranceScale::Magnitude,
+            })
+        );
+        assert_eq!(
+            spec.effective_tolerance("z"),
+            Some(ErrorTolerance {
+                abs_tol: 1e-5,
+                rel_tol: 1e-4,
+                scale: ToleranceScale::Exact,
+            })
+        );
+        assert_eq!(spec.effective_tolerance("x"), None);
+        assert_eq!(spec.effective_tolerance("idx"), None);
+        assert_eq!(spec.effective_tolerance("alpha"), None);
+        assert_eq!(spec.effective_tolerance("unknown"), None);
+
+        let serialized = serde_json::to_string_pretty(&spec).expect("serialize OpSpec");
+        assert!(
+            serialized.contains("\"scale\": \"magnitude\""),
+            "Magnitude scale must serialize explicitly"
+        );
+        assert!(
+            !serialized.contains("\"scale\": \"exact\""),
+            "Default Exact scale must be omitted during serialization"
+        );
+        let reparsed = OpSpec::from_json_str(&serialized).expect("reparse OpSpec");
+        assert_eq!(spec, reparsed);
+
+        // Verify omitted abs_tol / rel_tol / scale default cleanly on deserialization.
+        let tol_default: ErrorTolerance =
+            serde_json::from_str("{}").expect("deserialize default ErrorTolerance");
+        assert_eq!(
+            tol_default,
+            ErrorTolerance {
+                abs_tol: 0.0,
+                rel_tol: 0.0,
+                scale: ToleranceScale::Exact,
+            }
+        );
+
+        // Verify exact finite bounds across all SpecDType variants.
+        assert_eq!(SpecDType::E4m3.min_finite_f64(), Some(-448.0));
+        assert_eq!(SpecDType::E4m3.max_finite_f64(), Some(448.0));
+        assert_eq!(SpecDType::E2m1x2.min_finite_f64(), Some(-6.0));
+        assert_eq!(SpecDType::E2m1x2.max_finite_f64(), Some(6.0));
+        assert_eq!(SpecDType::Ue4m3.min_finite_f64(), Some(0.0));
+        assert_eq!(SpecDType::Ue4m3.max_finite_f64(), Some(448.0));
+        assert_eq!(
+            SpecDType::Ue8m0.min_finite_f64(),
+            Some(f64::from(ue8m0_to_f32(0)))
+        );
+        assert_eq!(
+            SpecDType::Ue8m0.max_finite_f64(),
+            Some(f64::from(ue8m0_to_f32(254)))
+        );
+        assert_eq!(SpecDType::F16.min_finite_f64(), Some(-65_504.0));
+        assert_eq!(SpecDType::F16.max_finite_f64(), Some(65_504.0));
+        assert_eq!(
+            SpecDType::Bf16.max_finite_f64(),
+            Some(f64::from(bf16_to_f32(0x7f7f)))
+        );
+        assert_eq!(SpecDType::F32.max_finite_f64(), Some(f64::from(f32::MAX)));
+        assert_eq!(SpecDType::I32.min_finite_f64(), Some(f64::from(i32::MIN)));
+        assert_eq!(SpecDType::I32.max_finite_f64(), Some(f64::from(i32::MAX)));
+        assert_eq!(SpecDType::U32.min_finite_f64(), Some(0.0));
+        assert_eq!(SpecDType::U32.max_finite_f64(), Some(f64::from(u32::MAX)));
+
+        // Verify backward compatibility with all 38 corpus spec.json files (zero schema leakage).
+        let corpus_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("corpus");
+        let mut count = 0usize;
+        for sub in ["flagship", "adversarial"] {
+            let dir = corpus_root.join(sub);
+            for entry in std::fs::read_dir(&dir).expect("read corpus subdir") {
+                let path = entry.expect("dir entry").path().join("spec.json");
+                if path.is_file() {
+                    count += 1;
+                    let raw = std::fs::read_to_string(&path).expect("read spec.json");
+                    let parsed = OpSpec::from_json_str(&raw).expect("validate corpus spec");
+                    let serialized = serde_json::to_string(&parsed).expect("serialize corpus spec");
+                    if !raw.contains("value_range") {
+                        assert!(
+                            !serialized.contains("value_range"),
+                            "{} unexpectedly serialized value_range",
+                            path.display()
+                        );
+                    }
+                    if !raw.contains("tolerance") {
+                        assert!(
+                            !serialized.contains("tolerance"),
+                            "{} unexpectedly serialized tolerance",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(count, 42, "expected all 42 corpus spec.json files");
+    }
+
+    #[test]
+    fn validation_rejects_invalid_value_range_and_error_tolerance() {
+        let base_spec = || -> OpSpec {
+            let mut dims = BTreeMap::new();
+            dims.insert(
+                "N".into(),
+                DimBound {
+                    eq: Some(4),
+                    ..Default::default()
+                },
+            );
+            OpSpec {
+                op_name: "range_tol_validation".into(),
+                dims,
+                params: vec![
+                    buf_param("x", SpecDType::E4m3, &["N"], BufferAccess::In),
+                    buf_param("y", SpecDType::F32, &["N"], BufferAccess::Out),
+                    buf_param("idx", SpecDType::U32, &["N"], BufferAccess::Out),
+                    ParamSpec::Scalar {
+                        name: "scale".into(),
+                        dtype: SpecDType::F32,
+                        binds_dim: None,
+                        positive: true,
+                        value_range: None,
+                    },
+                ],
+                numerics: default_numerics(),
+                math: vec![
+                    TensorNode::Pointwise {
+                        out: "y".into(),
+                        func: PointwiseOp::Mul,
+                        inputs: vec!["x".into(), "scale".into()],
+                        const_f64: None,
+                    },
+                    TensorNode::Pointwise {
+                        out: "idx".into(),
+                        func: PointwiseOp::Scale,
+                        inputs: vec!["x".into()],
+                        const_f64: Some(0.0),
+                    },
+                ],
+            }
+        };
+
+        // 1. value_range on pure Out buffer is rejected.
+        let mut s = base_spec();
+        if let ParamSpec::Buffer { value_range, .. } = &mut s.params[1] {
+            *value_range = Some(ValueRange {
+                min: -1.0,
+                max: 1.0,
+            });
+        }
+        let err = s.validate().expect_err("value_range on Out must fail");
+        assert!(err.message.contains("in` or `in_out"));
+
+        // 2. Inverted value_range (min > max) is rejected.
+        let mut s = base_spec();
+        if let ParamSpec::Buffer { value_range, .. } = &mut s.params[0] {
+            *value_range = Some(ValueRange {
+                min: 2.0,
+                max: -2.0,
+            });
+        }
+        let err = s.validate().expect_err("inverted value_range must fail");
+        assert!(err.message.contains("min (2) > max (-2)"));
+
+        // 3. NaN / Inf value_range is rejected.
+        let mut s = base_spec();
+        if let ParamSpec::Buffer { value_range, .. } = &mut s.params[0] {
+            *value_range = Some(ValueRange {
+                min: f64::NAN,
+                max: 1.0,
+            });
+        }
+        assert!(s.validate().is_err());
+
+        let mut s = base_spec();
+        if let ParamSpec::Buffer { value_range, .. } = &mut s.params[0] {
+            *value_range = Some(ValueRange {
+                min: -1.0,
+                max: f64::INFINITY,
+            });
+        }
+        assert!(s.validate().is_err());
+
+        // 4. Out-of-dtype value_range (e4m3 max is 448.0; ue8m0 min is 2^-127).
+        let mut s = base_spec();
+        if let ParamSpec::Buffer { value_range, .. } = &mut s.params[0] {
+            *value_range = Some(ValueRange {
+                min: -10.0,
+                max: 500.0,
+            });
+        }
+        let err = s.validate().expect_err("out-of-dtype e4m3 range must fail");
+        assert!(err.message.contains("448"));
+
+        let mut s = base_spec();
+        if let ParamSpec::Buffer {
+            dtype, value_range, ..
+        } = &mut s.params[0]
+        {
+            *dtype = SpecDType::Ue8m0;
+            *value_range = Some(ValueRange { min: 0.0, max: 1.0 });
+        }
+        let err = s
+            .validate()
+            .expect_err("ue8m0 min=0.0 below 2^-127 must fail");
+        assert!(err.message.contains("Ue8m0"));
+
+        // 5. Positive scalar with value_range permitting <= 0.0 is rejected.
+        let mut s = base_spec();
+        if let ParamSpec::Scalar { value_range, .. } = &mut s.params[3] {
+            *value_range = Some(ValueRange { min: 0.0, max: 2.0 });
+        }
+        let err = s
+            .validate()
+            .expect_err("positive scalar with min=0 must fail");
+        assert!(err.message.contains("positive scalar"));
+
+        let mut s = base_spec();
+        if let ParamSpec::Scalar { value_range, .. } = &mut s.params[3] {
+            *value_range = Some(ValueRange {
+                min: -3.0,
+                max: -1.0,
+            });
+        }
+        assert!(s.validate().is_err());
+
+        // 6. tolerance on In buffer is rejected.
+        let mut s = base_spec();
+        if let ParamSpec::Buffer { tolerance, .. } = &mut s.params[0] {
+            *tolerance = Some(ErrorTolerance {
+                abs_tol: 1e-4,
+                rel_tol: 0.0,
+                scale: ToleranceScale::Exact,
+            });
+        }
+        let err = s.validate().expect_err("tolerance on In must fail");
+        assert!(err.message.contains("out` or `in_out"));
+
+        // 7. tolerance on integer Out buffer is rejected.
+        let mut s = base_spec();
+        if let ParamSpec::Buffer { tolerance, .. } = &mut s.params[2] {
+            *tolerance = Some(ErrorTolerance {
+                abs_tol: 1e-4,
+                rel_tol: 0.0,
+                scale: ToleranceScale::Exact,
+            });
+        }
+        let err = s
+            .validate()
+            .expect_err("tolerance on integer buffer must fail");
+        assert!(err.message.contains("float or quantized dtype"));
+
+        // 8. Negative / non-finite tolerance is rejected (both per-buffer and numerics).
+        let mut s = base_spec();
+        if let ParamSpec::Buffer { tolerance, .. } = &mut s.params[1] {
+            *tolerance = Some(ErrorTolerance {
+                abs_tol: -1e-6,
+                rel_tol: 0.0,
+                scale: ToleranceScale::Exact,
+            });
+        }
+        assert!(s.validate().is_err());
+
+        let mut s = base_spec();
+        s.numerics.tolerance = Some(ErrorTolerance {
+            abs_tol: 0.0,
+            rel_tol: f64::NAN,
+            scale: ToleranceScale::Exact,
+        });
+        assert!(s.validate().is_err());
+
+        // 9. Non-zero tolerance under ExactBitwise is rejected, while zero tolerance is accepted.
+        let mut s = base_spec();
+        s.numerics.mode = NumericsMode::ExactBitwise;
+        s.numerics.tolerance = Some(ErrorTolerance {
+            abs_tol: 1e-7,
+            rel_tol: 0.0,
+            scale: ToleranceScale::Exact,
+        });
+        let err = s
+            .validate()
+            .expect_err("non-zero numerics tolerance under exact_bitwise must fail");
+        assert!(err.message.contains("exact_bitwise"));
+
+        let mut s = base_spec();
+        s.numerics.mode = NumericsMode::ExactBitwise;
+        if let ParamSpec::Buffer { tolerance, .. } = &mut s.params[1] {
+            *tolerance = Some(ErrorTolerance {
+                abs_tol: 0.0,
+                rel_tol: 1e-7,
+                scale: ToleranceScale::Exact,
+            });
+        }
+        assert!(s.validate().is_err());
+
+        let mut s = base_spec();
+        s.numerics.mode = NumericsMode::ExactBitwise;
+        s.numerics.tolerance = Some(ErrorTolerance {
+            abs_tol: 0.0,
+            rel_tol: 0.0,
+            scale: ToleranceScale::Exact,
+        });
+        s.validate()
+            .expect("zero tolerance under exact_bitwise must pass");
+    }
+
+    #[test]
+    fn eval_op_spec_enforces_buffer_and_scalar_value_ranges() {
+        let mut dims = BTreeMap::new();
+        dims.insert(
+            "N".into(),
+            DimBound {
+                eq: Some(4),
+                ..Default::default()
+            },
+        );
+        let spec = OpSpec {
+            op_name: "range_checked_eval".into(),
+            dims,
+            params: vec![
+                ParamSpec::Buffer {
+                    name: "x".into(),
+                    dtype: SpecDType::F32,
+                    shape: vec!["N".into()],
+                    access: BufferAccess::In,
+                    null_slot_protected: false,
+                    elem_invariant: None,
+                    value_range: Some(ValueRange {
+                        min: -2.0,
+                        max: 2.0,
+                    }),
+                    tolerance: None,
+                },
+                ParamSpec::Scalar {
+                    name: "alpha".into(),
+                    dtype: SpecDType::F32,
+                    binds_dim: None,
+                    positive: true,
+                    value_range: Some(ValueRange { min: 0.5, max: 3.0 }),
+                },
+                buf_param("y", SpecDType::F32, &["N"], BufferAccess::Out),
+            ],
+            numerics: default_numerics(),
+            math: vec![TensorNode::Pointwise {
+                out: "y".into(),
+                func: PointwiseOp::Mul,
+                inputs: vec!["x".into(), "alpha".into()],
+                const_f64: None,
+            }],
+        };
+
+        let make_inputs = |xs: &[f32], alpha: f64| -> ConcreteInputs {
+            let mut in_dims = BTreeMap::new();
+            in_dims.insert("N".into(), 4);
+            let mut raw_buffers = BTreeMap::new();
+            raw_buffers.insert("x".into(), f32_bytes(xs));
+            let mut scalars_f64 = BTreeMap::new();
+            scalars_f64.insert("alpha".into(), alpha);
+            ConcreteInputs {
+                dims: in_dims,
+                raw_buffers,
+                scalars_f64,
+                scalars_u64: BTreeMap::new(),
+            }
+        };
+
+        // Boundary values inside [min, max] succeed in both eval_op_spec and eval_op_spec_encoded.
+        let valid_inp = make_inputs(&[-2.0, 0.0, 1.5, 2.0], 0.5);
+        let out = eval_op_spec(&spec, &valid_inp).expect("in-range inputs must pass");
+        assert_eq!(out["y"], vec![-1.0, 0.0, 0.75, 1.0]);
+        let enc = eval_op_spec_encoded(&spec, &valid_inp).expect("encoded eval must pass");
+        assert_eq!(enc["y"], f32_bytes(&[-1.0, 0.0, 0.75, 1.0]));
+
+        // Out-of-range buffer element (> max) fails with buffer name, index, value, and range.
+        let bad_hi = make_inputs(&[-1.0, 0.0, 2.5, 1.0], 1.0);
+        let err = eval_op_spec(&spec, &bad_hi).expect_err("buffer element > max must fail");
+        assert!(err.message.contains("`x`[2]"));
+        assert!(err.message.contains("2.5"));
+        assert!(err.message.contains("[-2, 2]"));
+        assert!(eval_op_spec_encoded(&spec, &bad_hi).is_err());
+
+        // Non-finite buffer element (NaN) fails value_range check.
+        let bad_nan = make_inputs(&[0.0, f32::NAN, 0.0, 0.0], 1.0);
+        let err = eval_op_spec(&spec, &bad_nan).expect_err("NaN buffer element must fail");
+        assert!(err.message.contains("`x`[1]"));
+
+        // Out-of-range scalar (< min) fails with scalar name, value, and range.
+        let bad_scalar = make_inputs(&[0.0, 1.0, -1.0, 2.0], 0.25);
+        let err = eval_op_spec(&spec, &bad_scalar).expect_err("scalar < min must fail");
+        assert!(err.message.contains("`alpha`"));
+        assert!(err.message.contains("0.25"));
+        assert!(err.message.contains("[0.5, 3]"));
     }
 }

@@ -2018,6 +2018,8 @@ mod tests {
             access,
             null_slot_protected: false,
             elem_invariant: None,
+            value_range: None,
+            tolerance: None,
         }
     }
 
@@ -2026,6 +2028,7 @@ mod tests {
             mode: crate::spec::NumericsMode::ExactAlgebraic,
             min_acc_dtype: SpecDType::F32,
             require_finite: true,
+            tolerance: None,
         }
     }
 

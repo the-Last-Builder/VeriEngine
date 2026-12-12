@@ -5,11 +5,10 @@ use super::alu::{EvalCtx, RegState};
 use super::memory::{
     SimError, SimErrorKind, SmemState, eval_smem_addr_u32, extract_tuple_regs, req_op, req_reg,
 };
-use super::numerics::{
-    bf16_to_f32, e2m1_to_f32, e4m3_to_f32, f16_to_f32, ue4m3_to_f32, ue8m0_to_f32,
-};
+use super::mma::{MmaDotInput, eval_sm120_mma_dot};
+use crate::hw_numerics::{Sm120BfmaConfig, f16_to_f32};
 use crate::ptx::ast::{MmaDescriptor, Operand, PtxInst};
-use verikernel_core::ir::MmaKind;
+use verikernel_core::ir::{DType, MmaKind};
 
 /// Validates `bar.warp.sync` membermask convergence against active warp lanes.
 pub(super) fn execute_bar_warp_sync(
@@ -325,11 +324,15 @@ pub(super) fn execute_mma(
         kind: SimErrorKind::UnsupportedInstruction,
         message,
     })?;
+    let d_is_f16 = desc.d_dtype == DType::F16;
+    let c_is_f16 = desc.c_dtype == DType::F16;
+    let exp_d = if d_is_f16 { 2 } else { 4 };
+    let exp_c = if c_is_f16 { 2 } else { 4 };
     let d_regs = extract_tuple_regs(req_op(inst, 0)?);
     let a_regs = extract_tuple_regs(req_op(inst, 1)?);
     let b_regs = extract_tuple_regs(req_op(inst, 2)?);
     let c_regs = extract_tuple_regs(req_op(inst, 3)?);
-    if d_regs.len() != 4 || a_regs.len() != 4 || b_regs.len() != 2 || c_regs.len() != 4 {
+    if d_regs.len() != exp_d || a_regs.len() != 4 || b_regs.len() != 2 || c_regs.len() != exp_c {
         return Err(SimError {
             line: inst.line,
             kind: SimErrorKind::InvalidOperand,
@@ -339,47 +342,48 @@ pub(super) fn execute_mma(
 
     let mut a_raw = [[0u32; 4]; 32];
     let mut b_raw = [[0u32; 2]; 32];
-    let mut c_f32 = [[0.0f32; 4]; 32];
+    let mut c_bits = [[0u32; 8]; 16];
     for (lane, th) in warp_regs.iter().enumerate().take(32) {
+        let g = lane / 4;
+        let t = lane % 4;
         for i in 0..4 {
             a_raw[lane][i] = ctx.get_u64(th, &a_regs[i]) as u32;
-            c_f32[lane][i] = ctx.get_f32(th, &c_regs[i]);
         }
         for i in 0..2 {
             b_raw[lane][i] = ctx.get_u64(th, &b_regs[i]) as u32;
         }
+        if c_is_f16 {
+            let c0 = ctx.get_u64(th, &c_regs[0]) as u32;
+            let c1 = ctx.get_u64(th, &c_regs[1]) as u32;
+            c_bits[g][2 * t] = f16_to_f32((c0 & 0xffff) as u16).to_bits();
+            c_bits[g][2 * t + 1] = f16_to_f32((c0 >> 16) as u16).to_bits();
+            c_bits[g + 8][2 * t] = f16_to_f32((c1 & 0xffff) as u16).to_bits();
+            c_bits[g + 8][2 * t + 1] = f16_to_f32((c1 >> 16) as u16).to_bits();
+        } else {
+            c_bits[g][2 * t] = ctx.get_u64(th, &c_regs[0]) as u32;
+            c_bits[g][2 * t + 1] = ctx.get_u64(th, &c_regs[1]) as u32;
+            c_bits[g + 8][2 * t] = ctx.get_u64(th, &c_regs[2]) as u32;
+            c_bits[g + 8][2 * t + 1] = ctx.get_u64(th, &c_regs[3]) as u32;
+        }
     }
 
-    let mut d_mat = [[0.0f32; 8]; 16];
-    for (lane, c_lane) in c_f32.iter().enumerate() {
-        let g = lane / 4;
-        let t = lane % 4;
-        d_mat[g][2 * t] = c_lane[0];
-        d_mat[g][2 * t + 1] = c_lane[1];
-        d_mat[g + 8][2 * t] = c_lane[2];
-        d_mat[g + 8][2 * t + 1] = c_lane[3];
-    }
+    let cfg = Sm120BfmaConfig::for_mma_kind(desc.kind, d_is_f16);
+    let mut d_bits = [[0u32; 8]; 16];
 
     match desc.kind {
         MmaKind::M16N8K64NvFp4 => {
-            let mut a_mat = [[0.0f32; 64]; 16];
-            let mut b_mat = [[0.0f32; 64]; 8];
+            let mut a_mat = [[0u8; 64]; 16];
+            let mut b_mat = [[0u8; 64]; 8];
             for lane in 0..32 {
                 let g = lane / 4;
                 let t = lane % 4;
                 for nib in 0..8 {
-                    a_mat[g][t * 8 + nib] =
-                        e2m1_to_f32(((a_raw[lane][0] >> (4 * nib)) & 0xf) as u8);
-                    a_mat[g + 8][t * 8 + nib] =
-                        e2m1_to_f32(((a_raw[lane][1] >> (4 * nib)) & 0xf) as u8);
-                    a_mat[g][32 + t * 8 + nib] =
-                        e2m1_to_f32(((a_raw[lane][2] >> (4 * nib)) & 0xf) as u8);
-                    a_mat[g + 8][32 + t * 8 + nib] =
-                        e2m1_to_f32(((a_raw[lane][3] >> (4 * nib)) & 0xf) as u8);
-                    b_mat[g][t * 8 + nib] =
-                        e2m1_to_f32(((b_raw[lane][0] >> (4 * nib)) & 0xf) as u8);
-                    b_mat[g][32 + t * 8 + nib] =
-                        e2m1_to_f32(((b_raw[lane][1] >> (4 * nib)) & 0xf) as u8);
+                    a_mat[g][t * 8 + nib] = ((a_raw[lane][0] >> (4 * nib)) & 0xf) as u8;
+                    a_mat[g + 8][t * 8 + nib] = ((a_raw[lane][1] >> (4 * nib)) & 0xf) as u8;
+                    a_mat[g][32 + t * 8 + nib] = ((a_raw[lane][2] >> (4 * nib)) & 0xf) as u8;
+                    a_mat[g + 8][32 + t * 8 + nib] = ((a_raw[lane][3] >> (4 * nib)) & 0xf) as u8;
+                    b_mat[g][t * 8 + nib] = ((b_raw[lane][0] >> (4 * nib)) & 0xf) as u8;
+                    b_mat[g][32 + t * 8 + nib] = ((b_raw[lane][1] >> (4 * nib)) & 0xf) as u8;
                 }
             }
             let sfa_reg = req_reg(inst, 4)?;
@@ -394,39 +398,37 @@ pub(super) fn execute_mma(
             }
             for r in 0..16 {
                 let sfa_lane = (r % 8) * 4 + ((tid_a & 1) * 2) + (r / 8);
+                let sfa = sfa_words[sfa_lane].to_le_bytes();
                 for n in 0..8 {
                     let sfb_lane = n * 4 + (tid_b & 3);
-                    let mut sum = 0.0f32;
-                    for sb in 0..4 {
-                        let sa = ue4m3_to_f32(((sfa_words[sfa_lane] >> (8 * sb)) & 0xff) as u8);
-                        let sb_v = ue4m3_to_f32(((sfb_words[sfb_lane] >> (8 * sb)) & 0xff) as u8);
-                        let mut block_dot = 0.0f32;
-                        for kk in (sb * 16)..((sb + 1) * 16) {
-                            block_dot += a_mat[r][kk] * b_mat[n][kk];
-                        }
-                        sum += block_dot * (sa * sb_v);
-                    }
-                    d_mat[r][n] += sum;
+                    let sfb = sfb_words[sfb_lane].to_le_bytes();
+                    d_bits[r][n] = eval_sm120_mma_dot(
+                        MmaDotInput::NvFp4 {
+                            a: &a_mat[r],
+                            b: &b_mat[n],
+                            sfa,
+                            sfb,
+                        },
+                        c_bits[r][n],
+                        d_is_f16,
+                        &cfg,
+                    );
                 }
             }
         }
         MmaKind::M16N8K32MxFp8 => {
-            let mut a_mat = [[0.0f32; 32]; 16];
-            let mut b_mat = [[0.0f32; 32]; 8];
+            let mut a_mat = [[0u8; 32]; 16];
+            let mut b_mat = [[0u8; 32]; 8];
             for lane in 0..32 {
                 let g = lane / 4;
                 let t = lane % 4;
                 for b in 0..4 {
-                    a_mat[g][t * 4 + b] = e4m3_to_f32(((a_raw[lane][0] >> (8 * b)) & 0xff) as u8);
-                    a_mat[g + 8][t * 4 + b] =
-                        e4m3_to_f32(((a_raw[lane][1] >> (8 * b)) & 0xff) as u8);
-                    a_mat[g][16 + t * 4 + b] =
-                        e4m3_to_f32(((a_raw[lane][2] >> (8 * b)) & 0xff) as u8);
-                    a_mat[g + 8][16 + t * 4 + b] =
-                        e4m3_to_f32(((a_raw[lane][3] >> (8 * b)) & 0xff) as u8);
-                    b_mat[g][t * 4 + b] = e4m3_to_f32(((b_raw[lane][0] >> (8 * b)) & 0xff) as u8);
-                    b_mat[g][16 + t * 4 + b] =
-                        e4m3_to_f32(((b_raw[lane][1] >> (8 * b)) & 0xff) as u8);
+                    a_mat[g][t * 4 + b] = ((a_raw[lane][0] >> (8 * b)) & 0xff) as u8;
+                    a_mat[g + 8][t * 4 + b] = ((a_raw[lane][1] >> (8 * b)) & 0xff) as u8;
+                    a_mat[g][16 + t * 4 + b] = ((a_raw[lane][2] >> (8 * b)) & 0xff) as u8;
+                    a_mat[g + 8][16 + t * 4 + b] = ((a_raw[lane][3] >> (8 * b)) & 0xff) as u8;
+                    b_mat[g][t * 4 + b] = ((b_raw[lane][0] >> (8 * b)) & 0xff) as u8;
+                    b_mat[g][16 + t * 4 + b] = ((b_raw[lane][1] >> (8 * b)) & 0xff) as u8;
                 }
             }
             let sfa_reg = req_reg(inst, 4)?;
@@ -441,53 +443,58 @@ pub(super) fn execute_mma(
             }
             for r in 0..16 {
                 let sfa_lane = (r % 8) * 4 + ((tid_a & 1) * 2) + (r / 8);
-                let sa = ue8m0_to_f32(((sfa_words[sfa_lane] >> (8 * (byte_a & 3))) & 0xff) as u8);
+                let sfa = ((sfa_words[sfa_lane] >> (8 * (byte_a & 3))) & 0xff) as u8;
                 for n in 0..8 {
                     let sfb_lane = n * 4 + (tid_b & 3);
-                    let sb_v =
-                        ue8m0_to_f32(((sfb_words[sfb_lane] >> (8 * (byte_b & 3))) & 0xff) as u8);
-                    let mut dot = 0.0f32;
-                    for kk in 0..32 {
-                        dot += a_mat[r][kk] * b_mat[n][kk];
-                    }
-                    d_mat[r][n] += dot * (sa * sb_v);
+                    let sfb = ((sfb_words[sfb_lane] >> (8 * (byte_b & 3))) & 0xff) as u8;
+                    d_bits[r][n] = eval_sm120_mma_dot(
+                        MmaDotInput::MxFp8 {
+                            a: &a_mat[r],
+                            b: &b_mat[n],
+                            sfa,
+                            sfb,
+                        },
+                        c_bits[r][n],
+                        d_is_f16,
+                        &cfg,
+                    );
                 }
             }
         }
         MmaKind::M16N8K16Bf16 | MmaKind::M16N8K16F16 => {
             let is_f16 = desc.kind == MmaKind::M16N8K16F16;
-            let decode16 = |u: u16| {
-                if is_f16 {
-                    f16_to_f32(u)
-                } else {
-                    bf16_to_f32(u)
-                }
-            };
-            let mut a_mat = [[0.0f32; 16]; 16];
-            let mut b_mat = [[0.0f32; 16]; 8];
+            let mut a_mat = [[0u16; 16]; 16];
+            let mut b_mat = [[0u16; 16]; 8];
             for lane in 0..32 {
                 let g = lane / 4;
                 let t = lane % 4;
-                a_mat[g][2 * t] = decode16((a_raw[lane][0] & 0xffff) as u16);
-                a_mat[g][2 * t + 1] = decode16((a_raw[lane][0] >> 16) as u16);
-                a_mat[g + 8][2 * t] = decode16((a_raw[lane][1] & 0xffff) as u16);
-                a_mat[g + 8][2 * t + 1] = decode16((a_raw[lane][1] >> 16) as u16);
-                a_mat[g][8 + 2 * t] = decode16((a_raw[lane][2] & 0xffff) as u16);
-                a_mat[g][8 + 2 * t + 1] = decode16((a_raw[lane][2] >> 16) as u16);
-                a_mat[g + 8][8 + 2 * t] = decode16((a_raw[lane][3] & 0xffff) as u16);
-                a_mat[g + 8][8 + 2 * t + 1] = decode16((a_raw[lane][3] >> 16) as u16);
-                b_mat[g][2 * t] = decode16((b_raw[lane][0] & 0xffff) as u16);
-                b_mat[g][2 * t + 1] = decode16((b_raw[lane][0] >> 16) as u16);
-                b_mat[g][8 + 2 * t] = decode16((b_raw[lane][1] & 0xffff) as u16);
-                b_mat[g][8 + 2 * t + 1] = decode16((b_raw[lane][1] >> 16) as u16);
+                a_mat[g][2 * t] = (a_raw[lane][0] & 0xffff) as u16;
+                a_mat[g][2 * t + 1] = (a_raw[lane][0] >> 16) as u16;
+                a_mat[g + 8][2 * t] = (a_raw[lane][1] & 0xffff) as u16;
+                a_mat[g + 8][2 * t + 1] = (a_raw[lane][1] >> 16) as u16;
+                a_mat[g][8 + 2 * t] = (a_raw[lane][2] & 0xffff) as u16;
+                a_mat[g][8 + 2 * t + 1] = (a_raw[lane][2] >> 16) as u16;
+                a_mat[g + 8][8 + 2 * t] = (a_raw[lane][3] & 0xffff) as u16;
+                a_mat[g + 8][8 + 2 * t + 1] = (a_raw[lane][3] >> 16) as u16;
+                b_mat[g][2 * t] = (b_raw[lane][0] & 0xffff) as u16;
+                b_mat[g][2 * t + 1] = (b_raw[lane][0] >> 16) as u16;
+                b_mat[g][8 + 2 * t] = (b_raw[lane][1] & 0xffff) as u16;
+                b_mat[g][8 + 2 * t + 1] = (b_raw[lane][1] >> 16) as u16;
             }
             for r in 0..16 {
                 for n in 0..8 {
-                    let mut dot = 0.0f32;
-                    for kk in 0..16 {
-                        dot += a_mat[r][kk] * b_mat[n][kk];
-                    }
-                    d_mat[r][n] += dot;
+                    let input = if is_f16 {
+                        MmaDotInput::F16 {
+                            a: &a_mat[r],
+                            b: &b_mat[n],
+                        }
+                    } else {
+                        MmaDotInput::Bf16 {
+                            a: &a_mat[r],
+                            b: &b_mat[n],
+                        }
+                    };
+                    d_bits[r][n] = eval_sm120_mma_dot(input, c_bits[r][n], d_is_f16, &cfg);
                 }
             }
         }
@@ -496,10 +503,81 @@ pub(super) fn execute_mma(
     for (lane, th) in warp_regs.iter_mut().enumerate().take(32) {
         let g = lane / 4;
         let t = lane % 4;
-        th.set_f32(&d_regs[0], d_mat[g][2 * t]);
-        th.set_f32(&d_regs[1], d_mat[g][2 * t + 1]);
-        th.set_f32(&d_regs[2], d_mat[g + 8][2 * t]);
-        th.set_f32(&d_regs[3], d_mat[g + 8][2 * t + 1]);
+        if d_is_f16 {
+            let d0 = (d_bits[g][2 * t] & 0xffff) | ((d_bits[g][2 * t + 1] & 0xffff) << 16);
+            let d1 = (d_bits[g + 8][2 * t] & 0xffff) | ((d_bits[g + 8][2 * t + 1] & 0xffff) << 16);
+            th.set_u64(&d_regs[0], u64::from(d0));
+            th.set_u64(&d_regs[1], u64::from(d1));
+        } else {
+            th.set_u64(&d_regs[0], u64::from(d_bits[g][2 * t]));
+            th.set_u64(&d_regs[1], u64::from(d_bits[g][2 * t + 1]));
+            th.set_u64(&d_regs[2], u64::from(d_bits[g + 8][2 * t]));
+            th.set_u64(&d_regs[3], u64::from(d_bits[g + 8][2 * t + 1]));
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::hw_numerics::f32_to_f16_rn;
+    use crate::ptx::parse_ptx;
+    use crate::sim::{SimConfig, simulate_grid};
+
+    #[test]
+    fn mma_f16_accum_2reg_cd_layout_and_rne() {
+        // Every lane fills A=1.0 (0x3c003c00), B=0.5 (0x38003800), C=(1.0, 2.0) in c0 and (-1.0, 0.5) in c1.
+        // K=16 dot product = 16 * 1.0 * 0.5 = 8.0.
+        // Expected D: d0=(9.0, 10.0), d1=(7.0, 8.5) across all 32 lanes!
+        let ptx = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry mma_f16_2reg(.param .u64 out_ptr)
+{
+    .reg .b32 %r<12>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %r0, %laneid;
+    mov.b32 %r1, 0x3c003c00;
+    mov.b32 %r2, 0x3c003c00;
+    mov.b32 %r3, 0x3c003c00;
+    mov.b32 %r4, 0x3c003c00;
+    mov.b32 %r5, 0x38003800;
+    mov.b32 %r6, 0x38003800;
+    mov.b32 %r7, 0x40003c00;
+    mov.b32 %r8, 0x3800bc00;
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16
+        {%r9, %r10},
+        {%r1, %r2, %r3, %r4},
+        {%r5, %r6},
+        {%r7, %r8};
+    mul.wide.u32 %rd1, %r0, 8;
+    add.u64 %rd2, %rd0, %rd1;
+    st.global.u32 [%rd2], %r9;
+    st.global.u32 [%rd2 + 4], %r10;
+    ret;
+}
+"#;
+        let module = parse_ptx(ptx).expect("parse f16 mma");
+        let mut cfg = SimConfig {
+            grid: [1, 1, 1],
+            block: [32, 1, 1],
+            ..Default::default()
+        };
+        cfg.buffers.insert("out_ptr".to_string(), vec![0u8; 32 * 8]);
+        let res = simulate_grid(&module, "mma_f16_2reg", &cfg).expect("simulate f16 mma");
+        let words: Vec<u32> = res.buffers["out_ptr"]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect();
+        let exp_d0 = u32::from(f32_to_f16_rn(9.0)) | (u32::from(f32_to_f16_rn(10.0)) << 16);
+        let exp_d1 = u32::from(f32_to_f16_rn(7.0)) | (u32::from(f32_to_f16_rn(8.5)) << 16);
+        for lane in 0..32 {
+            assert_eq!(words[lane * 2], exp_d0, "lane {lane} d0 mismatch");
+            assert_eq!(words[lane * 2 + 1], exp_d1, "lane {lane} d1 mismatch");
+        }
+    }
 }

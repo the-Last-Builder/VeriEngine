@@ -2,14 +2,629 @@
 //! bit manipulation, floating-point math, and `cvt` numeric conversions.
 
 use super::memory::{ResolvedTensorMap, SimError, SimErrorKind, TMAP_HANDLE_BASE, req_op, req_reg};
-use super::numerics::{
-    bf16_to_f32, bf16x2_binop, bf16x2_fma, cvt_e2m1x2_to_f16x2, cvt_e4m3x2_to_f16x2,
-    cvt_f32x2_to_bf16x2_rn, cvt_f32x2_to_e2m1x2_rn_satfinite, cvt_f32x2_to_e4m3x2_rn_satfinite,
-    cvt_f32x2_to_f16x2_rn, cvt_f32x2_to_ue8m0x2_rp_satfinite, cvt_ue8m0x2_to_bf16x2_rn, f16_to_f32,
-    f16x2_binop, f16x2_fma, f32_to_bf16_rn, f32_to_e4m3_rn_satfinite, f32_to_f16_rn,
+use crate::hw_numerics::{
+    CANONICAL_F32_QNAN, CANONICAL_F64_QNAN, Dy, FloatRoundMode, bf16_to_f32, bf16x2_binop,
+    bf16x2_fma, cvt_e2m1x2_to_f16x2, cvt_e4m3x2_to_f16x2, cvt_f32x2_to_bf16x2_rn,
+    cvt_f32x2_to_e2m1x2_rn_satfinite, cvt_f32x2_to_e4m3x2_rn_satfinite, cvt_f32x2_to_f16x2_rn,
+    cvt_f32x2_to_ue8m0x2_rp_satfinite, cvt_ue8m0x2_to_bf16x2_rn, f16_to_f32, f16x2_binop,
+    f16x2_fma, f32_to_bf16_rn, f32_to_e4m3_rn_satfinite, f32_to_f16_rn, round_dy_to_f32_signed,
+    round_dy_to_f64_signed,
 };
 use crate::ptx::ast::{Operand, PtxInst};
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
+
+fn parse_float_round_mode(inst: &PtxInst) -> FloatRoundMode {
+    if inst.has_modifier("rz") {
+        FloatRoundMode::Rz
+    } else if inst.has_modifier("rm") {
+        FloatRoundMode::Rm
+    } else if inst.has_modifier("rp") {
+        FloatRoundMode::Rp
+    } else {
+        FloatRoundMode::Rn
+    }
+}
+
+fn flush_f32_ftz(v: f32, ftz: bool) -> f32 {
+    if !ftz {
+        return v;
+    }
+    let bits = v.to_bits();
+    if (bits & 0x7f80_0000) == 0 && (bits & 0x007f_ffff) != 0 {
+        f32::from_bits(bits & 0x8000_0000)
+    } else {
+        v
+    }
+}
+
+fn flush_f16_ftz(bits: u16, ftz: bool) -> u16 {
+    if !ftz {
+        return bits;
+    }
+    if (bits & 0x7c00) == 0 && (bits & 0x03ff) != 0 {
+        bits & 0x8000
+    } else {
+        bits
+    }
+}
+
+fn apply_sat_f32(v: f32, sat: bool) -> f32 {
+    if !sat {
+        return v;
+    }
+    if v.is_nan() || v <= 0.0 {
+        0.0
+    } else if v >= 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+fn apply_sat_f64(v: f64, sat: bool) -> f64 {
+    if !sat {
+        return v;
+    }
+    if v.is_nan() || v <= 0.0 {
+        0.0
+    } else if v >= 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+fn f32_min_max(a: f32, b: f32, is_max: bool, ftz: bool, nan_prop: bool) -> f32 {
+    let a = flush_f32_ftz(a, ftz);
+    let b = flush_f32_ftz(b, ftz);
+    if nan_prop && (a.is_nan() || b.is_nan()) {
+        return f32::from_bits(CANONICAL_F32_QNAN);
+    }
+    if a.is_nan() && b.is_nan() {
+        return f32::from_bits(CANONICAL_F32_QNAN);
+    }
+    if a.is_nan() {
+        return b;
+    }
+    if b.is_nan() {
+        return a;
+    }
+    if a == 0.0 && b == 0.0 {
+        let a_neg = (a.to_bits() >> 31) != 0;
+        let b_neg = (b.to_bits() >> 31) != 0;
+        return if is_max {
+            if a_neg && b_neg { -0.0 } else { 0.0 }
+        } else if a_neg || b_neg {
+            -0.0
+        } else {
+            0.0
+        };
+    }
+    if is_max {
+        if a > b { a } else { b }
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+fn f64_min_max(a: f64, b: f64, is_max: bool, nan_prop: bool) -> f64 {
+    if nan_prop && (a.is_nan() || b.is_nan()) {
+        return f64::from_bits(CANONICAL_F64_QNAN);
+    }
+    if a.is_nan() && b.is_nan() {
+        return f64::from_bits(CANONICAL_F64_QNAN);
+    }
+    if a.is_nan() {
+        return b;
+    }
+    if b.is_nan() {
+        return a;
+    }
+    if a == 0.0 && b == 0.0 {
+        let a_neg = (a.to_bits() >> 63) != 0;
+        let b_neg = (b.to_bits() >> 63) != 0;
+        return if is_max {
+            if a_neg && b_neg { -0.0 } else { 0.0 }
+        } else if a_neg || b_neg {
+            -0.0
+        } else {
+            0.0
+        };
+    }
+    if is_max {
+        if a > b { a } else { b }
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+fn f32_add_directed(a: f32, b: f32, mode: FloatRoundMode, ftz: bool) -> f32 {
+    let a = flush_f32_ftz(a, ftz);
+    let b = flush_f32_ftz(b, ftz);
+    if a.is_nan() || b.is_nan() {
+        return f32::from_bits(CANONICAL_F32_QNAN);
+    }
+    if a.is_infinite() || b.is_infinite() {
+        let r = a + b;
+        return if r.is_nan() {
+            f32::from_bits(CANONICAL_F32_QNAN)
+        } else {
+            r
+        };
+    }
+    if a == 0.0 && b == 0.0 {
+        let a_neg = (a.to_bits() >> 31) != 0;
+        let b_neg = (b.to_bits() >> 31) != 0;
+        return if a_neg && b_neg {
+            -0.0
+        } else if !a_neg && !b_neg {
+            0.0
+        } else if mode == FloatRoundMode::Rm {
+            -0.0
+        } else {
+            0.0
+        };
+    }
+    if mode == FloatRoundMode::Rn {
+        return flush_f32_ftz(a + b, ftz);
+    }
+    let (Some(da), Some(db)) = (
+        Dy::from_f32_bits(a.to_bits()),
+        Dy::from_f32_bits(b.to_bits()),
+    ) else {
+        return f32::from_bits(CANONICAL_F32_QNAN);
+    };
+    let sum = match da.cmp(&db.neg()) {
+        Ordering::Equal => {
+            return if mode == FloatRoundMode::Rm {
+                -0.0
+            } else {
+                0.0
+            };
+        }
+        Ordering::Greater => match mode {
+            FloatRoundMode::Rp => da.add_up(db),
+            _ => da.add_down(db),
+        },
+        Ordering::Less => match mode {
+            FloatRoundMode::Rm => da.add_down(db),
+            _ => da.add_up(db),
+        },
+    };
+    f32::from_bits(round_dy_to_f32_signed(sum, false, mode, ftz))
+}
+
+fn f32_mul_directed(a: f32, b: f32, mode: FloatRoundMode, ftz: bool) -> f32 {
+    let a = flush_f32_ftz(a, ftz);
+    let b = flush_f32_ftz(b, ftz);
+    if a.is_nan() || b.is_nan() {
+        return f32::from_bits(CANONICAL_F32_QNAN);
+    }
+    let neg = ((a.to_bits() ^ b.to_bits()) >> 31) != 0;
+    if a.is_infinite() || b.is_infinite() {
+        if a == 0.0 || b == 0.0 {
+            return f32::from_bits(CANONICAL_F32_QNAN);
+        }
+        return if neg {
+            f32::NEG_INFINITY
+        } else {
+            f32::INFINITY
+        };
+    }
+    if a == 0.0 || b == 0.0 {
+        return if neg { -0.0 } else { 0.0 };
+    }
+    if mode == FloatRoundMode::Rn {
+        return flush_f32_ftz(a * b, ftz);
+    }
+    let (Some(da), Some(db)) = (
+        Dy::from_f32_bits(a.to_bits()),
+        Dy::from_f32_bits(b.to_bits()),
+    ) else {
+        return f32::from_bits(CANONICAL_F32_QNAN);
+    };
+    // Exact product (`<= 48` bits <= 96-bit `Dy` cap).
+    let prod = da.mul_down(db);
+    f32::from_bits(round_dy_to_f32_signed(prod, neg, mode, ftz))
+}
+
+fn f32_fma_directed(a: f32, b: f32, c: f32, mode: FloatRoundMode, ftz: bool) -> f32 {
+    let a = flush_f32_ftz(a, ftz);
+    let b = flush_f32_ftz(b, ftz);
+    let c = flush_f32_ftz(c, ftz);
+    if a.is_nan() || b.is_nan() || c.is_nan() {
+        return f32::from_bits(CANONICAL_F32_QNAN);
+    }
+    let prod_neg = ((a.to_bits() ^ b.to_bits()) >> 31) != 0;
+    if a.is_infinite() || b.is_infinite() {
+        if a == 0.0 || b == 0.0 {
+            return f32::from_bits(CANONICAL_F32_QNAN);
+        }
+        let p_inf = if prod_neg {
+            f32::NEG_INFINITY
+        } else {
+            f32::INFINITY
+        };
+        let r = p_inf + c;
+        return if r.is_nan() {
+            f32::from_bits(CANONICAL_F32_QNAN)
+        } else {
+            r
+        };
+    }
+    if c.is_infinite() {
+        return c;
+    }
+    if a == 0.0 || b == 0.0 {
+        let z = if prod_neg { -0.0 } else { 0.0 };
+        return f32_add_directed(z, c, mode, ftz);
+    }
+    if mode == FloatRoundMode::Rn {
+        return flush_f32_ftz(a.mul_add(b, c), ftz);
+    }
+    let (Some(da), Some(db), Some(dc)) = (
+        Dy::from_f32_bits(a.to_bits()),
+        Dy::from_f32_bits(b.to_bits()),
+        Dy::from_f32_bits(c.to_bits()),
+    ) else {
+        return f32::from_bits(CANONICAL_F32_QNAN);
+    };
+    let prod = da.mul_down(db);
+    let sum = match prod.cmp(&dc.neg()) {
+        Ordering::Equal => {
+            return if mode == FloatRoundMode::Rm {
+                -0.0
+            } else {
+                0.0
+            };
+        }
+        Ordering::Greater => match mode {
+            FloatRoundMode::Rp => prod.add_up(dc),
+            _ => prod.add_down(dc),
+        },
+        Ordering::Less => match mode {
+            FloatRoundMode::Rm => prod.add_down(dc),
+            _ => prod.add_up(dc),
+        },
+    };
+    f32::from_bits(round_dy_to_f32_signed(sum, false, mode, ftz))
+}
+
+fn f32_div_directed(a: f32, b: f32, mode: FloatRoundMode, ftz: bool) -> f32 {
+    let a = flush_f32_ftz(a, ftz);
+    let b = flush_f32_ftz(b, ftz);
+    if a.is_nan() || b.is_nan() {
+        return f32::from_bits(CANONICAL_F32_QNAN);
+    }
+    let neg = ((a.to_bits() ^ b.to_bits()) >> 31) != 0;
+    if (a.is_infinite() && b.is_infinite()) || (a == 0.0 && b == 0.0) {
+        return f32::from_bits(CANONICAL_F32_QNAN);
+    }
+    if a.is_infinite() || b == 0.0 {
+        return if neg {
+            f32::NEG_INFINITY
+        } else {
+            f32::INFINITY
+        };
+    }
+    if b.is_infinite() || a == 0.0 {
+        return if neg { -0.0 } else { 0.0 };
+    }
+    if mode == FloatRoundMode::Rn {
+        return flush_f32_ftz(a / b, ftz);
+    }
+    let (Some(da), Some(db)) = (
+        Dy::from_f32_bits(a.to_bits()),
+        Dy::from_f32_bits(b.to_bits()),
+    ) else {
+        return f32::from_bits(CANONICAL_F32_QNAN);
+    };
+    let q_opt = if mode == FloatRoundMode::Rm || (mode == FloatRoundMode::Rz && !neg) {
+        da.div_down(db)
+    } else {
+        da.div_up(db)
+    };
+    let Some(q) = q_opt else {
+        return f32::from_bits(CANONICAL_F32_QNAN);
+    };
+    f32::from_bits(round_dy_to_f32_signed(q, neg, mode, ftz))
+}
+
+fn f32_sqrt_directed(x: f32, mode: FloatRoundMode, ftz: bool) -> f32 {
+    let x = flush_f32_ftz(x, ftz);
+    if x.is_nan() {
+        return f32::from_bits(CANONICAL_F32_QNAN);
+    }
+    if x == 0.0 {
+        return x;
+    }
+    if x < 0.0 {
+        return f32::from_bits(CANONICAL_F32_QNAN);
+    }
+    if x.is_infinite() {
+        return f32::INFINITY;
+    }
+    if mode == FloatRoundMode::Rn {
+        return flush_f32_ftz(x.sqrt(), ftz);
+    }
+    let Some(dx) = Dy::from_f32_bits(x.to_bits()) else {
+        return f32::from_bits(CANONICAL_F32_QNAN);
+    };
+    let s_opt = if mode == FloatRoundMode::Rp {
+        dx.sqrt_up()
+    } else {
+        dx.sqrt_down()
+    };
+    let Some(s) = s_opt else {
+        return f32::from_bits(CANONICAL_F32_QNAN);
+    };
+    f32::from_bits(round_dy_to_f32_signed(s, false, mode, ftz))
+}
+
+fn f64_add_directed(a: f64, b: f64, mode: FloatRoundMode) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::from_bits(CANONICAL_F64_QNAN);
+    }
+    if a.is_infinite() || b.is_infinite() {
+        let r = a + b;
+        return if r.is_nan() {
+            f64::from_bits(CANONICAL_F64_QNAN)
+        } else {
+            r
+        };
+    }
+    if a == 0.0 && b == 0.0 {
+        let a_neg = (a.to_bits() >> 63) != 0;
+        let b_neg = (b.to_bits() >> 63) != 0;
+        return if a_neg && b_neg {
+            -0.0
+        } else if !a_neg && !b_neg {
+            0.0
+        } else if mode == FloatRoundMode::Rm {
+            -0.0
+        } else {
+            0.0
+        };
+    }
+    if mode == FloatRoundMode::Rn {
+        return a + b;
+    }
+    let (Some(da), Some(db)) = (Dy::from_f64_exact(a), Dy::from_f64_exact(b)) else {
+        return f64::from_bits(CANONICAL_F64_QNAN);
+    };
+    match da.cmp(&db.neg()) {
+        Ordering::Equal => {
+            if mode == FloatRoundMode::Rm {
+                -0.0
+            } else {
+                0.0
+            }
+        }
+        Ordering::Greater => match mode {
+            FloatRoundMode::Rp => da.add_up(db).to_f64_up(),
+            _ => da.add_down(db).to_f64_down(),
+        },
+        Ordering::Less => match mode {
+            FloatRoundMode::Rm => da.add_down(db).to_f64_down(),
+            _ => da.add_up(db).to_f64_up(),
+        },
+    }
+}
+
+fn f64_mul_directed(a: f64, b: f64, mode: FloatRoundMode) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::from_bits(CANONICAL_F64_QNAN);
+    }
+    let neg = ((a.to_bits() ^ b.to_bits()) >> 63) != 0;
+    if a.is_infinite() || b.is_infinite() {
+        if a == 0.0 || b == 0.0 {
+            return f64::from_bits(CANONICAL_F64_QNAN);
+        }
+        return if neg {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    if a == 0.0 || b == 0.0 {
+        return if neg { -0.0 } else { 0.0 };
+    }
+    if mode == FloatRoundMode::Rn {
+        return a * b;
+    }
+    let (Some(da), Some(db)) = (Dy::from_f64_exact(a), Dy::from_f64_exact(b)) else {
+        return f64::from_bits(CANONICAL_F64_QNAN);
+    };
+    // Normalized `f64` significands use at most 53 bits, so `da.m * db.m` is exact in `i128` (`<= 106` bits).
+    let Some(prod_m) = da.m.checked_mul(db.m) else {
+        return f64::from_bits(CANONICAL_F64_QNAN);
+    };
+    let prod = Dy::normalize(prod_m, da.e + db.e);
+    f64::from_bits(round_dy_to_f64_signed(prod, neg, mode))
+}
+
+fn f64_fma_directed(a: f64, b: f64, c: f64, mode: FloatRoundMode) -> f64 {
+    if a.is_nan() || b.is_nan() || c.is_nan() {
+        return f64::from_bits(CANONICAL_F64_QNAN);
+    }
+    let prod_neg = ((a.to_bits() ^ b.to_bits()) >> 63) != 0;
+    if a.is_infinite() || b.is_infinite() {
+        if a == 0.0 || b == 0.0 {
+            return f64::from_bits(CANONICAL_F64_QNAN);
+        }
+        let p_inf = if prod_neg {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+        let r = p_inf + c;
+        return if r.is_nan() {
+            f64::from_bits(CANONICAL_F64_QNAN)
+        } else {
+            r
+        };
+    }
+    if c.is_infinite() {
+        return c;
+    }
+    if a == 0.0 || b == 0.0 {
+        return f64_add_directed(if prod_neg { -0.0 } else { 0.0 }, c, mode);
+    }
+    if mode == FloatRoundMode::Rn {
+        return a.mul_add(b, c);
+    }
+    let (Some(da), Some(db), Some(dc)) = (
+        Dy::from_f64_exact(a),
+        Dy::from_f64_exact(b),
+        Dy::from_f64_exact(c),
+    ) else {
+        return f64::from_bits(CANONICAL_F64_QNAN);
+    };
+    // Normalized `f64` significands use at most 53 bits, so `da.m * db.m` is exact in `i128` (`<= 106` bits).
+    let Some(prod_m) = da.m.checked_mul(db.m) else {
+        return f64::from_bits(CANONICAL_F64_QNAN);
+    };
+    let prod = Dy::normalize(prod_m, da.e + db.e);
+    let sum = match prod.cmp(&dc.neg()) {
+        Ordering::Equal => {
+            return if mode == FloatRoundMode::Rm {
+                -0.0
+            } else {
+                0.0
+            };
+        }
+        Ordering::Greater => match mode {
+            FloatRoundMode::Rp => prod.add_up(dc),
+            _ => prod.add_down(dc),
+        },
+        Ordering::Less => match mode {
+            FloatRoundMode::Rm => prod.add_down(dc),
+            _ => prod.add_up(dc),
+        },
+    };
+    f64::from_bits(round_dy_to_f64_signed(sum, false, mode))
+}
+
+fn f64_div_directed(a: f64, b: f64, mode: FloatRoundMode) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::from_bits(CANONICAL_F64_QNAN);
+    }
+    let neg = ((a.to_bits() ^ b.to_bits()) >> 63) != 0;
+    if (a.is_infinite() && b.is_infinite()) || (a == 0.0 && b == 0.0) {
+        return f64::from_bits(CANONICAL_F64_QNAN);
+    }
+    if a.is_infinite() || b == 0.0 {
+        return if neg {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    if b.is_infinite() || a == 0.0 {
+        return if neg { -0.0 } else { 0.0 };
+    }
+    if mode == FloatRoundMode::Rn {
+        return a / b;
+    }
+    let (Some(da), Some(db)) = (Dy::from_f64_exact(a), Dy::from_f64_exact(b)) else {
+        return f64::from_bits(CANONICAL_F64_QNAN);
+    };
+    let round_down = mode == FloatRoundMode::Rm || (mode == FloatRoundMode::Rz && !neg);
+    let out = if round_down {
+        da.div_down(db).map_or(f64::NAN, Dy::to_f64_down)
+    } else {
+        da.div_up(db).map_or(f64::NAN, Dy::to_f64_up)
+    };
+    if out == 0.0 && neg { -0.0 } else { out }
+}
+
+fn f64_sqrt_directed(x: f64, mode: FloatRoundMode) -> f64 {
+    if x.is_nan() {
+        return f64::from_bits(CANONICAL_F64_QNAN);
+    }
+    if x == 0.0 {
+        return x;
+    }
+    if x < 0.0 {
+        return f64::from_bits(CANONICAL_F64_QNAN);
+    }
+    if x.is_infinite() {
+        return f64::INFINITY;
+    }
+    if mode == FloatRoundMode::Rn {
+        return x.sqrt();
+    }
+    let Some(dx) = Dy::from_f64_exact(x) else {
+        return f64::from_bits(CANONICAL_F64_QNAN);
+    };
+    if mode == FloatRoundMode::Rp {
+        dx.sqrt_up().map_or(f64::NAN, Dy::to_f64_up)
+    } else {
+        dx.sqrt_down().map_or(f64::NAN, Dy::to_f64_down)
+    }
+}
+
+fn round_float_to_int_f64(inst: &PtxInst, x: f64) -> f64 {
+    if inst.has_modifier("rni") {
+        x.round_ties_even()
+    } else if inst.has_modifier("rmi") {
+        x.floor()
+    } else if inst.has_modifier("rpi") {
+        x.ceil()
+    } else {
+        // `.rzi` (or default float-to-int truncation)
+        x.trunc()
+    }
+}
+
+fn cvt_f64_to_u32_sat(r: f64) -> u32 {
+    if r.is_nan() || r <= 0.0 {
+        0
+    } else if r >= f64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        r as u32
+    }
+}
+
+fn cvt_f64_to_s32_sat(r: f64) -> i32 {
+    if r.is_nan() {
+        0
+    } else if r <= f64::from(i32::MIN) {
+        i32::MIN
+    } else if r >= f64::from(i32::MAX) {
+        i32::MAX
+    } else {
+        r as i32
+    }
+}
+
+fn cvt_f64_to_u64_sat(r: f64) -> u64 {
+    if r.is_nan() || r <= 0.0 {
+        0
+    } else if r >= 18_446_744_073_709_551_616.0_f64 {
+        u64::MAX
+    } else {
+        r as u64
+    }
+}
+
+fn cvt_f64_to_s64_sat(r: f64) -> i64 {
+    if r.is_nan() {
+        0
+    } else if r <= -9_223_372_036_854_775_808.0_f64 {
+        i64::MIN
+    } else if r >= 9_223_372_036_854_775_808.0_f64 {
+        i64::MAX
+    } else {
+        r as i64
+    }
+}
 
 /// Per-thread register file, predicate file, and static thread identity.
 #[derive(Clone, Debug)]
@@ -351,48 +966,64 @@ pub(super) fn try_execute_alu(
         }
         "rsqrt" => {
             let dst = req_reg(inst, 0)?.to_string();
-            let x = ctx.eval_f32(req_op(inst, 1)?, t, inst.line)?;
-            t.set_f32(&dst, 1.0f32 / x.sqrt());
+            let ftz = inst.has_modifier("ftz");
+            let sat = inst.has_modifier("sat");
+            if inst.has_modifier("f64") {
+                let x = ctx.eval_f64(req_op(inst, 1)?, t, inst.line)?;
+                t.set_u64(&dst, apply_sat_f64(1.0f64 / x.sqrt(), sat).to_bits());
+            } else {
+                let x = flush_f32_ftz(ctx.eval_f32(req_op(inst, 1)?, t, inst.line)?, ftz);
+                let res = apply_sat_f32(flush_f32_ftz(1.0f32 / x.sqrt(), ftz), sat);
+                t.set_f32(&dst, res);
+            }
         }
         "sqrt" => {
             let dst = req_reg(inst, 0)?.to_string();
-            let x = ctx.eval_f32(req_op(inst, 1)?, t, inst.line)?;
-            t.set_f32(&dst, x.sqrt());
+            let ftz = inst.has_modifier("ftz");
+            let sat = inst.has_modifier("sat");
+            let mode = parse_float_round_mode(inst);
+            if inst.has_modifier("f64") {
+                let x = ctx.eval_f64(req_op(inst, 1)?, t, inst.line)?;
+                t.set_u64(
+                    &dst,
+                    apply_sat_f64(f64_sqrt_directed(x, mode), sat).to_bits(),
+                );
+            } else {
+                let x = ctx.eval_f32(req_op(inst, 1)?, t, inst.line)?;
+                let res = apply_sat_f32(f32_sqrt_directed(x, mode, ftz), sat);
+                t.set_f32(&dst, res);
+            }
         }
         "rcp" => {
             let dst = req_reg(inst, 0)?.to_string();
-            let x = ctx.eval_f32(req_op(inst, 1)?, t, inst.line)?;
-            t.set_f32(&dst, 1.0f32 / x);
+            let ftz = inst.has_modifier("ftz");
+            let sat = inst.has_modifier("sat");
+            let mode = parse_float_round_mode(inst);
+            if inst.has_modifier("f64") {
+                let x = ctx.eval_f64(req_op(inst, 1)?, t, inst.line)?;
+                t.set_u64(
+                    &dst,
+                    apply_sat_f64(f64_div_directed(1.0, x, mode), sat).to_bits(),
+                );
+            } else {
+                let x = ctx.eval_f32(req_op(inst, 1)?, t, inst.line)?;
+                let res = apply_sat_f32(f32_div_directed(1.0, x, mode, ftz), sat);
+                t.set_f32(&dst, res);
+            }
         }
-        "ex2" => {
-            let dst = req_reg(inst, 0)?.to_string();
-            let x = ctx.eval_f32(req_op(inst, 1)?, t, inst.line)?;
-            t.set_f32(&dst, x.exp2());
-        }
-        "lg2" => {
-            let dst = req_reg(inst, 0)?.to_string();
-            let x = ctx.eval_f32(req_op(inst, 1)?, t, inst.line)?;
-            t.set_f32(&dst, x.log2());
-        }
-        "sin" => {
-            let dst = req_reg(inst, 0)?.to_string();
-            let x = ctx.eval_f32(req_op(inst, 1)?, t, inst.line)?;
-            t.set_f32(&dst, x.sin());
-        }
-        "cos" => {
-            let dst = req_reg(inst, 0)?.to_string();
-            let x = ctx.eval_f32(req_op(inst, 1)?, t, inst.line)?;
-            t.set_f32(&dst, x.cos());
-        }
-        "tanh" => {
-            let dst = req_reg(inst, 0)?.to_string();
-            let x = ctx.eval_f32(req_op(inst, 1)?, t, inst.line)?;
-            t.set_f32(&dst, x.tanh());
-        }
+        "ex2" => execute_unary_sfu(inst, t, ctx, true, f32::exp2)?,
+        "lg2" => execute_unary_sfu(inst, t, ctx, false, f32::log2)?,
+        "sin" => execute_unary_sfu(inst, t, ctx, false, f32::sin)?,
+        "cos" => execute_unary_sfu(inst, t, ctx, false, f32::cos)?,
+        "tanh" => execute_unary_sfu(inst, t, ctx, true, f32::tanh)?,
         "neg" => {
             let dst = req_reg(inst, 0)?.to_string();
-            if inst.has_modifier("f32") {
-                let x = ctx.eval_f32(req_op(inst, 1)?, t, inst.line)?;
+            if inst.has_modifier("f64") {
+                let x = ctx.eval_f64(req_op(inst, 1)?, t, inst.line)?;
+                t.set_u64(&dst, (-x).to_bits());
+            } else if inst.has_modifier("f32") {
+                let ftz = inst.has_modifier("ftz");
+                let x = flush_f32_ftz(ctx.eval_f32(req_op(inst, 1)?, t, inst.line)?, ftz);
                 t.set_f32(&dst, -x);
             } else {
                 let x = ctx.eval_u64(req_op(inst, 1)?, t, inst.line)? as i64;
@@ -401,8 +1032,12 @@ pub(super) fn try_execute_alu(
         }
         "abs" => {
             let dst = req_reg(inst, 0)?.to_string();
-            if inst.has_modifier("f32") {
-                let x = ctx.eval_f32(req_op(inst, 1)?, t, inst.line)?;
+            if inst.has_modifier("f64") {
+                let x = ctx.eval_f64(req_op(inst, 1)?, t, inst.line)?;
+                t.set_u64(&dst, x.abs().to_bits());
+            } else if inst.has_modifier("f32") {
+                let ftz = inst.has_modifier("ftz");
+                let x = flush_f32_ftz(ctx.eval_f32(req_op(inst, 1)?, t, inst.line)?, ftz);
                 t.set_f32(&dst, x.abs());
             } else if inst.has_modifier("s32") {
                 let x = ctx.eval_u64(req_op(inst, 1)?, t, inst.line)? as i32;
@@ -422,6 +1057,74 @@ pub(super) fn try_execute_alu(
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+fn execute_unary_sfu(
+    inst: &PtxInst,
+    t: &mut RegState,
+    ctx: &EvalCtx<'_>,
+    allow_half: bool,
+    op: impl Fn(f32) -> f32,
+) -> Result<(), SimError> {
+    let dst = req_reg(inst, 0)?.to_string();
+    let ftz = inst.has_modifier("ftz");
+    let sat = inst.has_modifier("sat");
+    if inst.has_modifier("f32") {
+        let x = flush_f32_ftz(ctx.eval_f32(req_op(inst, 1)?, t, inst.line)?, ftz);
+        t.set_f32(&dst, apply_sat_f32(flush_f32_ftz(op(x), ftz), sat));
+        return Ok(());
+    }
+    if allow_half && inst.has_modifier("f16x2") {
+        let raw = ctx.eval_u64(req_op(inst, 1)?, t, inst.line)? as u32;
+        let lo_in = flush_f16_ftz((raw & 0xffff) as u16, ftz);
+        let hi_in = flush_f16_ftz((raw >> 16) as u16, ftz);
+        let lo = flush_f16_ftz(
+            f32_to_f16_rn(apply_sat_f32(op(f16_to_f32(lo_in)), sat)),
+            ftz,
+        );
+        let hi = flush_f16_ftz(
+            f32_to_f16_rn(apply_sat_f32(op(f16_to_f32(hi_in)), sat)),
+            ftz,
+        );
+        t.set_u64(&dst, u64::from(u32::from(lo) | (u32::from(hi) << 16)));
+        return Ok(());
+    }
+    if allow_half && inst.has_modifier("bf16x2") {
+        let raw = ctx.eval_u64(req_op(inst, 1)?, t, inst.line)? as u32;
+        let lo_in = flush_f32_ftz(bf16_to_f32((raw & 0xffff) as u16), ftz);
+        let hi_in = flush_f32_ftz(bf16_to_f32((raw >> 16) as u16), ftz);
+        let lo = f32_to_bf16_rn(apply_sat_f32(flush_f32_ftz(op(lo_in), ftz), sat));
+        let hi = f32_to_bf16_rn(apply_sat_f32(flush_f32_ftz(op(hi_in), ftz), sat));
+        t.set_u64(&dst, u64::from(u32::from(lo) | (u32::from(hi) << 16)));
+        return Ok(());
+    }
+    if allow_half && inst.has_modifier("f16") {
+        let x_bits = flush_f16_ftz(
+            (ctx.eval_u64(req_op(inst, 1)?, t, inst.line)? & 0xffff) as u16,
+            ftz,
+        );
+        let y = apply_sat_f32(op(f16_to_f32(x_bits)), sat);
+        t.set_u64(&dst, u64::from(flush_f16_ftz(f32_to_f16_rn(y), ftz)));
+        return Ok(());
+    }
+    if allow_half && inst.has_modifier("bf16") {
+        let x = flush_f32_ftz(
+            bf16_to_f32((ctx.eval_u64(req_op(inst, 1)?, t, inst.line)? & 0xffff) as u16),
+            ftz,
+        );
+        let y = apply_sat_f32(flush_f32_ftz(op(x), ftz), sat);
+        t.set_u64(&dst, u64::from(f32_to_bf16_rn(y)));
+        return Ok(());
+    }
+    Err(SimError {
+        line: inst.line,
+        kind: SimErrorKind::UnsupportedInstruction,
+        message: format!(
+            "unsupported {} variant `{}`",
+            inst.opcode,
+            inst.full_mnemonic()
+        ),
+    })
 }
 
 fn execute_mov(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Result<(), SimError> {
@@ -634,15 +1337,25 @@ fn execute_alu_bin(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Resul
         t.preds.insert(dst, res);
         return Ok(());
     }
+    let ftz = inst.has_modifier("ftz");
+    let sat = inst.has_modifier("sat");
+    let nan_prop = inst.has_modifier("NaN");
+    let mode = parse_float_round_mode(inst);
     if inst.has_modifier("f16x2") {
-        let a = ctx.eval_u64(req_op(inst, 1)?, t, inst.line)? as u32;
-        let b = ctx.eval_u64(req_op(inst, 2)?, t, inst.line)? as u32;
-        let res = match inst.opcode.as_str() {
-            "add" => f16x2_binop(a, b, |x, y| x + y),
-            "sub" => f16x2_binop(a, b, |x, y| x - y),
-            "mul" => f16x2_binop(a, b, |x, y| x * y),
-            "max" => f16x2_binop(a, b, f32::max),
-            "min" => f16x2_binop(a, b, f32::min),
+        let mut a = ctx.eval_u64(req_op(inst, 1)?, t, inst.line)? as u32;
+        let mut b = ctx.eval_u64(req_op(inst, 2)?, t, inst.line)? as u32;
+        if ftz {
+            a = u32::from(flush_f16_ftz((a & 0xffff) as u16, true))
+                | (u32::from(flush_f16_ftz((a >> 16) as u16, true)) << 16);
+            b = u32::from(flush_f16_ftz((b & 0xffff) as u16, true))
+                | (u32::from(flush_f16_ftz((b >> 16) as u16, true)) << 16);
+        }
+        let mut res = match inst.opcode.as_str() {
+            "add" => f16x2_binop(a, b, |x, y| apply_sat_f32(x + y, sat)),
+            "sub" => f16x2_binop(a, b, |x, y| apply_sat_f32(x - y, sat)),
+            "mul" => f16x2_binop(a, b, |x, y| apply_sat_f32(x * y, sat)),
+            "max" => f16x2_binop(a, b, |x, y| f32_min_max(x, y, true, false, nan_prop)),
+            "min" => f16x2_binop(a, b, |x, y| f32_min_max(x, y, false, false, nan_prop)),
             _ => {
                 return Err(SimError {
                     line: inst.line,
@@ -651,6 +1364,10 @@ fn execute_alu_bin(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Resul
                 });
             }
         };
+        if ftz {
+            res = u32::from(flush_f16_ftz((res & 0xffff) as u16, true))
+                | (u32::from(flush_f16_ftz((res >> 16) as u16, true)) << 16);
+        }
         t.set_u64(&dst, u64::from(res));
         return Ok(());
     }
@@ -658,11 +1375,11 @@ fn execute_alu_bin(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Resul
         let a = ctx.eval_u64(req_op(inst, 1)?, t, inst.line)? as u32;
         let b = ctx.eval_u64(req_op(inst, 2)?, t, inst.line)? as u32;
         let res = match inst.opcode.as_str() {
-            "add" => bf16x2_binop(a, b, |x, y| x + y),
-            "sub" => bf16x2_binop(a, b, |x, y| x - y),
-            "mul" => bf16x2_binop(a, b, |x, y| x * y),
-            "max" => bf16x2_binop(a, b, f32::max),
-            "min" => bf16x2_binop(a, b, f32::min),
+            "add" => bf16x2_binop(a, b, |x, y| apply_sat_f32(x + y, sat)),
+            "sub" => bf16x2_binop(a, b, |x, y| apply_sat_f32(x - y, sat)),
+            "mul" => bf16x2_binop(a, b, |x, y| apply_sat_f32(x * y, sat)),
+            "max" => bf16x2_binop(a, b, |x, y| f32_min_max(x, y, true, false, nan_prop)),
+            "min" => bf16x2_binop(a, b, |x, y| f32_min_max(x, y, false, false, nan_prop)),
             _ => {
                 return Err(SimError {
                     line: inst.line,
@@ -675,14 +1392,22 @@ fn execute_alu_bin(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Resul
         return Ok(());
     }
     if inst.has_modifier("f16") {
-        let a = f16_to_f32((ctx.eval_u64(req_op(inst, 1)?, t, inst.line)? & 0xffff) as u16);
-        let b = f16_to_f32((ctx.eval_u64(req_op(inst, 2)?, t, inst.line)? & 0xffff) as u16);
+        let a_bits = flush_f16_ftz(
+            (ctx.eval_u64(req_op(inst, 1)?, t, inst.line)? & 0xffff) as u16,
+            ftz,
+        );
+        let b_bits = flush_f16_ftz(
+            (ctx.eval_u64(req_op(inst, 2)?, t, inst.line)? & 0xffff) as u16,
+            ftz,
+        );
+        let a = f16_to_f32(a_bits);
+        let b = f16_to_f32(b_bits);
         let res = match inst.opcode.as_str() {
-            "add" => a + b,
-            "sub" => a - b,
-            "mul" => a * b,
-            "max" => a.max(b),
-            "min" => a.min(b),
+            "add" => apply_sat_f32(a + b, sat),
+            "sub" => apply_sat_f32(a - b, sat),
+            "mul" => apply_sat_f32(a * b, sat),
+            "max" => f32_min_max(a, b, true, false, nan_prop),
+            "min" => f32_min_max(a, b, false, false, nan_prop),
             _ => {
                 return Err(SimError {
                     line: inst.line,
@@ -691,18 +1416,18 @@ fn execute_alu_bin(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Resul
                 });
             }
         };
-        t.set_u64(&dst, u64::from(f32_to_f16_rn(res)));
+        t.set_u64(&dst, u64::from(flush_f16_ftz(f32_to_f16_rn(res), ftz)));
         return Ok(());
     }
     if inst.has_modifier("bf16") {
         let a = bf16_to_f32((ctx.eval_u64(req_op(inst, 1)?, t, inst.line)? & 0xffff) as u16);
         let b = bf16_to_f32((ctx.eval_u64(req_op(inst, 2)?, t, inst.line)? & 0xffff) as u16);
         let res = match inst.opcode.as_str() {
-            "add" => a + b,
-            "sub" => a - b,
-            "mul" => a * b,
-            "max" => a.max(b),
-            "min" => a.min(b),
+            "add" => apply_sat_f32(a + b, sat),
+            "sub" => apply_sat_f32(a - b, sat),
+            "mul" => apply_sat_f32(a * b, sat),
+            "max" => f32_min_max(a, b, true, false, nan_prop),
+            "min" => f32_min_max(a, b, false, false, nan_prop),
             _ => {
                 return Err(SimError {
                     line: inst.line,
@@ -718,12 +1443,12 @@ fn execute_alu_bin(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Resul
         let a = ctx.eval_f64(req_op(inst, 1)?, t, inst.line)?;
         let b = ctx.eval_f64(req_op(inst, 2)?, t, inst.line)?;
         let res = match inst.opcode.as_str() {
-            "add" => a + b,
-            "sub" => a - b,
-            "mul" => a * b,
-            "div" => a / b,
-            "max" => a.max(b),
-            "min" => a.min(b),
+            "add" => apply_sat_f64(f64_add_directed(a, b, mode), sat),
+            "sub" => apply_sat_f64(f64_add_directed(a, -b, mode), sat),
+            "mul" => apply_sat_f64(f64_mul_directed(a, b, mode), sat),
+            "div" => apply_sat_f64(f64_div_directed(a, b, mode), sat),
+            "max" => f64_min_max(a, b, true, nan_prop),
+            "min" => f64_min_max(a, b, false, nan_prop),
             _ => {
                 return Err(SimError {
                     line: inst.line,
@@ -739,12 +1464,12 @@ fn execute_alu_bin(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Resul
         let a = ctx.eval_f32(req_op(inst, 1)?, t, inst.line)?;
         let b = ctx.eval_f32(req_op(inst, 2)?, t, inst.line)?;
         let res = match inst.opcode.as_str() {
-            "add" => a + b,
-            "sub" => a - b,
-            "mul" => a * b,
-            "div" => a / b,
-            "max" => a.max(b),
-            "min" => a.min(b),
+            "add" => apply_sat_f32(f32_add_directed(a, b, mode, ftz), sat),
+            "sub" => apply_sat_f32(f32_add_directed(a, -b, mode, ftz), sat),
+            "mul" => apply_sat_f32(f32_mul_directed(a, b, mode, ftz), sat),
+            "div" => apply_sat_f32(f32_div_directed(a, b, mode, ftz), sat),
+            "max" => f32_min_max(a, b, true, ftz, nan_prop),
+            "min" => f32_min_max(a, b, false, ftz, nan_prop),
             _ => {
                 return Err(SimError {
                     line: inst.line,
@@ -888,32 +1613,49 @@ fn execute_alu_bin(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Resul
 
 fn execute_fma_mad(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Result<(), SimError> {
     let dst = req_reg(inst, 0)?.to_string();
+    let ftz = inst.has_modifier("ftz");
+    let sat = inst.has_modifier("sat");
+    let mode = parse_float_round_mode(inst);
     if inst.has_modifier("f16x2") {
         let a = ctx.eval_u64(req_op(inst, 1)?, t, inst.line)? as u32;
         let b = ctx.eval_u64(req_op(inst, 2)?, t, inst.line)? as u32;
         let c = ctx.eval_u64(req_op(inst, 3)?, t, inst.line)? as u32;
-        t.set_u64(&dst, u64::from(f16x2_fma(a, b, c)));
+        let mut res = f16x2_fma(a, b, c);
+        if sat {
+            let lo = f32_to_f16_rn(apply_sat_f32(f16_to_f32((res & 0xffff) as u16), true));
+            let hi = f32_to_f16_rn(apply_sat_f32(f16_to_f32((res >> 16) as u16), true));
+            res = u32::from(lo) | (u32::from(hi) << 16);
+        }
+        t.set_u64(&dst, u64::from(res));
         return Ok(());
     }
     if inst.has_modifier("bf16x2") {
         let a = ctx.eval_u64(req_op(inst, 1)?, t, inst.line)? as u32;
         let b = ctx.eval_u64(req_op(inst, 2)?, t, inst.line)? as u32;
         let c = ctx.eval_u64(req_op(inst, 3)?, t, inst.line)? as u32;
-        t.set_u64(&dst, u64::from(bf16x2_fma(a, b, c)));
+        let mut res = bf16x2_fma(a, b, c);
+        if sat {
+            let lo = f32_to_bf16_rn(apply_sat_f32(bf16_to_f32((res & 0xffff) as u16), true));
+            let hi = f32_to_bf16_rn(apply_sat_f32(bf16_to_f32((res >> 16) as u16), true));
+            res = u32::from(lo) | (u32::from(hi) << 16);
+        }
+        t.set_u64(&dst, u64::from(res));
         return Ok(());
     }
     if inst.has_modifier("f64") {
         let a = ctx.eval_f64(req_op(inst, 1)?, t, inst.line)?;
         let b = ctx.eval_f64(req_op(inst, 2)?, t, inst.line)?;
         let c = ctx.eval_f64(req_op(inst, 3)?, t, inst.line)?;
-        t.set_u64(&dst, a.mul_add(b, c).to_bits());
+        let res = apply_sat_f64(f64_fma_directed(a, b, c, mode), sat);
+        t.set_u64(&dst, res.to_bits());
         return Ok(());
     }
     if inst.has_modifier("f32") {
         let a = ctx.eval_f32(req_op(inst, 1)?, t, inst.line)?;
         let b = ctx.eval_f32(req_op(inst, 2)?, t, inst.line)?;
         let c = ctx.eval_f32(req_op(inst, 3)?, t, inst.line)?;
-        t.set_f32(&dst, a.mul_add(b, c));
+        let res = apply_sat_f32(f32_fma_directed(a, b, c, mode, ftz), sat);
+        t.set_f32(&dst, res);
         return Ok(());
     }
     let a = ctx.eval_u64(req_op(inst, 1)?, t, inst.line)?;
@@ -956,15 +1698,46 @@ fn execute_setp(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Result<(
     let dst = req_reg(inst, 0)?.to_string();
     let cmp = inst.modifiers.first().map(String::as_str).unwrap_or("eq");
     let mut res = if inst.has_modifier("f32") {
-        let a = ctx.eval_f32(req_op(inst, 1)?, t, inst.line)?;
-        let b = ctx.eval_f32(req_op(inst, 2)?, t, inst.line)?;
+        let ftz = inst.has_modifier("ftz");
+        let a = flush_f32_ftz(ctx.eval_f32(req_op(inst, 1)?, t, inst.line)?, ftz);
+        let b = flush_f32_ftz(ctx.eval_f32(req_op(inst, 2)?, t, inst.line)?, ftz);
+        let nan = a.is_nan() || b.is_nan();
         match cmp {
-            "eq" => a == b,
-            "ne" | "neu" => a != b,
-            "lt" => a < b,
-            "le" => a <= b,
-            "gt" => a > b,
-            "ge" => a >= b,
+            "eq" => !nan && a == b,
+            "ne" => !nan && a != b,
+            "lt" => !nan && a < b,
+            "le" => !nan && a <= b,
+            "gt" => !nan && a > b,
+            "ge" => !nan && a >= b,
+            "num" => !nan,
+            "equ" => nan || a == b,
+            "neu" => nan || a != b,
+            "ltu" => nan || a < b,
+            "leu" => nan || a <= b,
+            "gtu" => nan || a > b,
+            "geu" => nan || a >= b,
+            "nan" => nan,
+            _ => false,
+        }
+    } else if inst.has_modifier("f64") {
+        let a = ctx.eval_f64(req_op(inst, 1)?, t, inst.line)?;
+        let b = ctx.eval_f64(req_op(inst, 2)?, t, inst.line)?;
+        let nan = a.is_nan() || b.is_nan();
+        match cmp {
+            "eq" => !nan && a == b,
+            "ne" => !nan && a != b,
+            "lt" => !nan && a < b,
+            "le" => !nan && a <= b,
+            "gt" => !nan && a > b,
+            "ge" => !nan && a >= b,
+            "num" => !nan,
+            "equ" => nan || a == b,
+            "neu" => nan || a != b,
+            "ltu" => nan || a < b,
+            "leu" => nan || a <= b,
+            "gtu" => nan || a > b,
+            "geu" => nan || a >= b,
+            "nan" => nan,
             _ => false,
         }
     } else {
@@ -1009,6 +1782,8 @@ fn execute_setp(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Result<(
         res = res && eval_pred_op(req_op(inst, 3)?, t, inst.line)?;
     } else if inst.has_modifier("or") {
         res = res || eval_pred_op(req_op(inst, 3)?, t, inst.line)?;
+    } else if inst.has_modifier("xor") {
+        res ^= eval_pred_op(req_op(inst, 3)?, t, inst.line)?;
     }
     t.preds.insert(dst, res);
     Ok(())
@@ -1018,35 +1793,38 @@ fn execute_cvt(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Result<()
     let dst = req_reg(inst, 0)?.to_string();
     let src_op = req_op(inst, 1)?;
     let full = inst.full_mnemonic();
+    let ftz = inst.has_modifier("ftz");
+    let sat = inst.has_modifier("sat");
+    let mode = parse_float_round_mode(inst);
 
     // 3-operand packed narrowing conversions (`op[1]` = HIGH, `op[2]` = LOW per PTX ISA!).
     if full.contains("bf16x2.f32") {
-        let hi = ctx.eval_f32(src_op, t, inst.line)?;
-        let lo = ctx.eval_f32(req_op(inst, 2)?, t, inst.line)?;
+        let hi = flush_f32_ftz(ctx.eval_f32(src_op, t, inst.line)?, ftz);
+        let lo = flush_f32_ftz(ctx.eval_f32(req_op(inst, 2)?, t, inst.line)?, ftz);
         t.set_u64(&dst, u64::from(cvt_f32x2_to_bf16x2_rn(hi, lo)));
         return Ok(());
     }
     if full.contains("f16x2.f32") {
-        let hi = ctx.eval_f32(src_op, t, inst.line)?;
-        let lo = ctx.eval_f32(req_op(inst, 2)?, t, inst.line)?;
+        let hi = flush_f32_ftz(ctx.eval_f32(src_op, t, inst.line)?, ftz);
+        let lo = flush_f32_ftz(ctx.eval_f32(req_op(inst, 2)?, t, inst.line)?, ftz);
         t.set_u64(&dst, u64::from(cvt_f32x2_to_f16x2_rn(hi, lo)));
         return Ok(());
     }
     if full.contains("e2m1x2.f32") {
-        let hi = ctx.eval_f32(src_op, t, inst.line)?;
-        let lo = ctx.eval_f32(req_op(inst, 2)?, t, inst.line)?;
+        let hi = flush_f32_ftz(ctx.eval_f32(src_op, t, inst.line)?, ftz);
+        let lo = flush_f32_ftz(ctx.eval_f32(req_op(inst, 2)?, t, inst.line)?, ftz);
         t.set_u64(&dst, u64::from(cvt_f32x2_to_e2m1x2_rn_satfinite(hi, lo)));
         return Ok(());
     }
     if full.contains("e4m3x2.f32") {
-        let hi = ctx.eval_f32(src_op, t, inst.line)?;
-        let lo = ctx.eval_f32(req_op(inst, 2)?, t, inst.line)?;
+        let hi = flush_f32_ftz(ctx.eval_f32(src_op, t, inst.line)?, ftz);
+        let lo = flush_f32_ftz(ctx.eval_f32(req_op(inst, 2)?, t, inst.line)?, ftz);
         t.set_u64(&dst, u64::from(cvt_f32x2_to_e4m3x2_rn_satfinite(hi, lo)));
         return Ok(());
     }
     if full.contains("ue8m0x2.f32") {
-        let hi = ctx.eval_f32(src_op, t, inst.line)?;
-        let lo = ctx.eval_f32(req_op(inst, 2)?, t, inst.line)?;
+        let hi = flush_f32_ftz(ctx.eval_f32(src_op, t, inst.line)?, ftz);
+        let lo = flush_f32_ftz(ctx.eval_f32(req_op(inst, 2)?, t, inst.line)?, ftz);
         t.set_u64(&dst, u64::from(cvt_f32x2_to_ue8m0x2_rp_satfinite(hi, lo)));
         return Ok(());
     }
@@ -1058,7 +1836,7 @@ fn execute_cvt(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Result<()
             u64::from(cvt_ue8m0x2_to_bf16x2_rn((src_u & 0xffff) as u16)),
         );
     } else if full.contains("e4m3.f32") {
-        let f = ctx.eval_f32(src_op, t, inst.line)?;
+        let f = flush_f32_ftz(ctx.eval_f32(src_op, t, inst.line)?, ftz);
         t.set_u64(&dst, u64::from(f32_to_e4m3_rn_satfinite(f)));
     } else if full.contains("f16x2.e2m1x2") {
         t.set_u64(&dst, u64::from(cvt_e2m1x2_to_f16x2((src_u & 0xff) as u8)));
@@ -1068,52 +1846,104 @@ fn execute_cvt(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Result<()
             u64::from(cvt_e4m3x2_to_f16x2((src_u & 0xffff) as u16)),
         );
     } else if full.contains("f32.f32") {
-        let f = ctx.eval_f32(src_op, t, inst.line)?;
-        let out = if inst.has_modifier("sat") {
-            if f.is_nan() {
-                0.0f32
-            } else {
-                f.clamp(0.0, 1.0)
-            }
-        } else {
-            f
-        };
+        let mut f = flush_f32_ftz(ctx.eval_f32(src_op, t, inst.line)?, ftz);
+        if inst.has_modifier("rni")
+            || inst.has_modifier("rmi")
+            || inst.has_modifier("rpi")
+            || inst.has_modifier("rzi")
+        {
+            f = round_float_to_int_f64(inst, f64::from(f)) as f32;
+        }
+        let out = apply_sat_f32(flush_f32_ftz(f, ftz), sat);
         t.set_f32(&dst, out);
     } else if full.contains("f64.f32") {
-        let f = ctx.eval_f32(src_op, t, inst.line)?;
-        t.set_u64(&dst, f64::from(f).to_bits());
+        let f = flush_f32_ftz(ctx.eval_f32(src_op, t, inst.line)?, ftz);
+        t.set_u64(&dst, apply_sat_f64(f64::from(f), sat).to_bits());
     } else if full.contains("f32.f64") {
-        let f = ctx.eval_f64(src_op, t, inst.line)? as f32;
-        let out = if inst.has_modifier("sat") {
-            if f.is_nan() {
-                0.0f32
+        let f64_v = ctx.eval_f64(src_op, t, inst.line)?;
+        let f = if f64_v.is_nan() {
+            f32::from_bits(CANONICAL_F32_QNAN)
+        } else if f64_v.is_infinite() {
+            if f64_v.is_sign_negative() {
+                f32::NEG_INFINITY
             } else {
-                f.clamp(0.0, 1.0)
+                f32::INFINITY
             }
+        } else if f64_v == 0.0 {
+            if f64_v.is_sign_negative() { -0.0 } else { 0.0 }
+        } else if mode == FloatRoundMode::Rn {
+            flush_f32_ftz(f64_v as f32, ftz)
+        } else if let Some(d) = Dy::from_f64_exact(f64_v) {
+            f32::from_bits(round_dy_to_f32_signed(
+                d,
+                f64_v.is_sign_negative(),
+                mode,
+                ftz,
+            ))
         } else {
-            f
+            f32::from_bits(CANONICAL_F32_QNAN)
         };
-        t.set_f32(&dst, out);
+        t.set_f32(&dst, apply_sat_f32(f, sat));
     } else if full.contains("bf16.f32") {
-        let f = ctx.eval_f32(src_op, t, inst.line)?;
-        t.set_u64(&dst, u64::from(f32_to_bf16_rn(f)));
+        let f = flush_f32_ftz(ctx.eval_f32(src_op, t, inst.line)?, ftz);
+        t.set_u64(&dst, u64::from(f32_to_bf16_rn(apply_sat_f32(f, sat))));
     } else if full.contains("f32.bf16") {
-        t.set_f32(&dst, bf16_to_f32((src_u & 0xffff) as u16));
+        let f = flush_f32_ftz(bf16_to_f32((src_u & 0xffff) as u16), ftz);
+        t.set_f32(&dst, apply_sat_f32(f, sat));
     } else if full.contains("f16.f32") {
-        let f = ctx.eval_f32(src_op, t, inst.line)?;
-        t.set_u64(&dst, u64::from(f32_to_f16_rn(f)));
+        let f = flush_f32_ftz(ctx.eval_f32(src_op, t, inst.line)?, ftz);
+        t.set_u64(&dst, u64::from(f32_to_f16_rn(apply_sat_f32(f, sat))));
     } else if full.contains("f32.f16") {
-        t.set_f32(&dst, f16_to_f32((src_u & 0xffff) as u16));
+        let f = flush_f32_ftz(f16_to_f32((src_u & 0xffff) as u16), ftz);
+        t.set_f32(&dst, apply_sat_f32(f, sat));
     } else if full.contains("f32.u32") {
-        t.set_f32(&dst, (src_u as u32) as f32);
+        let d = Dy::normalize(i128::from(src_u as u32), 0);
+        let f = f32::from_bits(round_dy_to_f32_signed(d, false, mode, ftz));
+        t.set_f32(&dst, apply_sat_f32(f, sat));
     } else if full.contains("f32.s32") {
-        t.set_f32(&dst, (src_u as i32) as f32);
+        let d = Dy::normalize(i128::from(src_u as i32), 0);
+        let f = f32::from_bits(round_dy_to_f32_signed(d, false, mode, ftz));
+        t.set_f32(&dst, apply_sat_f32(f, sat));
+    } else if full.contains("f32.u64") {
+        let d = Dy::normalize(i128::from(src_u), 0);
+        let f = f32::from_bits(round_dy_to_f32_signed(d, false, mode, ftz));
+        t.set_f32(&dst, apply_sat_f32(f, sat));
+    } else if full.contains("f32.s64") {
+        let d = Dy::normalize(i128::from(src_u as i64), 0);
+        let f = f32::from_bits(round_dy_to_f32_signed(d, false, mode, ftz));
+        t.set_f32(&dst, apply_sat_f32(f, sat));
     } else if full.contains("u32.f32") {
-        let f = ctx.eval_f32(src_op, t, inst.line)?;
-        t.set_u64(&dst, u64::from(f.max(0.0) as u32));
+        let f = flush_f32_ftz(ctx.eval_f32(src_op, t, inst.line)?, ftz);
+        let r = round_float_to_int_f64(inst, f64::from(f));
+        t.set_u64(&dst, u64::from(cvt_f64_to_u32_sat(r)));
     } else if full.contains("s32.f32") {
-        let f = ctx.eval_f32(src_op, t, inst.line)?;
-        t.set_u64(&dst, u64::from((f as i32) as u32));
+        let f = flush_f32_ftz(ctx.eval_f32(src_op, t, inst.line)?, ftz);
+        let r = round_float_to_int_f64(inst, f64::from(f));
+        t.set_u64(&dst, u64::from(cvt_f64_to_s32_sat(r) as u32));
+    } else if full.contains("u64.f32") {
+        let f = flush_f32_ftz(ctx.eval_f32(src_op, t, inst.line)?, ftz);
+        let r = round_float_to_int_f64(inst, f64::from(f));
+        t.set_u64(&dst, cvt_f64_to_u64_sat(r));
+    } else if full.contains("s64.f32") {
+        let f = flush_f32_ftz(ctx.eval_f32(src_op, t, inst.line)?, ftz);
+        let r = round_float_to_int_f64(inst, f64::from(f));
+        t.set_u64(&dst, cvt_f64_to_s64_sat(r) as u64);
+    } else if full.contains("u32.f64") {
+        let f = ctx.eval_f64(src_op, t, inst.line)?;
+        let r = round_float_to_int_f64(inst, f);
+        t.set_u64(&dst, u64::from(cvt_f64_to_u32_sat(r)));
+    } else if full.contains("s32.f64") {
+        let f = ctx.eval_f64(src_op, t, inst.line)?;
+        let r = round_float_to_int_f64(inst, f);
+        t.set_u64(&dst, u64::from(cvt_f64_to_s32_sat(r) as u32));
+    } else if full.contains("u64.f64") {
+        let f = ctx.eval_f64(src_op, t, inst.line)?;
+        let r = round_float_to_int_f64(inst, f);
+        t.set_u64(&dst, cvt_f64_to_u64_sat(r));
+    } else if full.contains("s64.f64") {
+        let f = ctx.eval_f64(src_op, t, inst.line)?;
+        let r = round_float_to_int_f64(inst, f);
+        t.set_u64(&dst, cvt_f64_to_s64_sat(r) as u64);
     } else if full.contains("u64.u32") || full.contains("s64.u32") {
         t.set_u64(&dst, u64::from(src_u as u32));
     } else if full.contains("s64.s32") || full.contains("u64.s32") {
@@ -1142,4 +1972,268 @@ fn execute_cvt(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Result<()
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{f64_fma_directed, f64_mul_directed};
+    use crate::hw_numerics::{FloatRoundMode, f32_to_bf16_rn, f32_to_f16_rn};
+    use crate::ptx::parse_ptx;
+    use crate::sim::{SimConfig, SimErrorKind, simulate_grid};
+
+    fn run_u32_kernel(ptx: &str, entry: &str, out_words: usize) -> Vec<u32> {
+        let module = parse_ptx(ptx).expect("parse ptx");
+        let mut cfg = SimConfig {
+            grid: [1, 1, 1],
+            block: [1, 1, 1],
+            ..Default::default()
+        };
+        cfg.buffers
+            .insert("out_ptr".to_string(), vec![0u8; out_words * 4]);
+        let res = simulate_grid(&module, entry, &cfg).expect("simulate");
+        let bytes = &res.buffers["out_ptr"];
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect()
+    }
+
+    #[test]
+    fn alu_honors_ftz_sat_nan_directed_rounding_cvt_and_unordered_setp() {
+        let ptx = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry test_alu_mods(.param .u64 out_ptr)
+{
+    .reg .pred %p<10>;
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<4>;
+    .reg .f32 %f<20>;
+
+    ld.param.u64 %rd0, [out_ptr];
+
+    // 1. `.ftz` flushes subnormal input & output to sign-preserving zero:
+    // `-2^-140` = 0x80000200; add.ftz.f32(-sub, 0.0) -> +0.0, mul.ftz.f32(-sub, 1.0) -> -0.0
+    mov.b32 %f0, 0x80000200;
+    mov.f32 %f1, 0f3f800000;
+    mul.rn.ftz.f32 %f2, %f0, %f1;
+    st.global.f32 [%rd0 + 0], %f2;
+
+    // 2. `.sat` clamps to `[0.0, 1.0]` and maps `NaN -> +0.0`:
+    mov.f32 %f3, 0f3fc00000; // 1.5
+    add.rn.sat.f32 %f4, %f3, %f1; // 2.5 -> 1.0
+    st.global.f32 [%rd0 + 4], %f4;
+    mov.b32 %f5, 0x7fc00000; // NaN
+    add.rn.sat.f32 %f6, %f5, %f1; // NaN -> +0.0
+    st.global.f32 [%rd0 + 8], %f6;
+
+    // 3. `.NaN` on `min`/`max`: default `max.f32(NaN, 1.0) = 1.0`, `max.NaN.f32(NaN, 1.0) = NaN`:
+    max.f32 %f7, %f5, %f1;
+    st.global.f32 [%rd0 + 12], %f7;
+    max.NaN.f32 %f8, %f5, %f1;
+    st.global.f32 [%rd0 + 16], %f8;
+
+    // 4. Directed rounding `.rz`, `.rm`, `.rp` on `add`/`div`/`sqrt`:
+    // `1.0 + 2^-24` (`0x3f800000 + 0x33800000`):
+    // `.rz` -> 1.0 (0x3f800000), `.rp` -> 1.0 + 2^-23 (0x3f800001)
+    mov.b32 %f9, 0x33800000;
+    add.rz.f32 %f10, %f1, %f9;
+    add.rp.f32 %f11, %f1, %f9;
+    st.global.f32 [%rd0 + 20], %f10;
+    st.global.f32 [%rd0 + 24], %f11;
+
+    // `-1.0 - 2^-24`: `.rm` -> -(1 + 2^-23) (0xbf800001), `.rz` -> -1.0 (0xbf800000)
+    mov.f32 %f12, 0fbf800000;
+    sub.rm.f32 %f13, %f12, %f9;
+    sub.rz.f32 %f14, %f12, %f9;
+    st.global.f32 [%rd0 + 28], %f13;
+    st.global.f32 [%rd0 + 32], %f14;
+
+    // `div.rm.f32(1.0, 3.0)` = 0x3eaaaaab - 1 = 0x3eaaaaaa; `div.rp.f32(1.0, 3.0)` = 0x3eaaaaab
+    mov.f32 %f15, 0f40400000; // 3.0
+    div.rm.f32 %f16, %f1, %f15;
+    div.rp.f32 %f17, %f1, %f15;
+    st.global.f32 [%rd0 + 36], %f16;
+    st.global.f32 [%rd0 + 40], %f17;
+
+    // `sqrt.rm.f32(2.0)` vs `sqrt.rp.f32(2.0)` differ by 1 ULP:
+    mov.f32 %f18, 0f40000000; // 2.0
+    sqrt.rm.f32 %f19, %f18;
+    st.global.f32 [%rd0 + 44], %f19;
+    sqrt.rp.f32 %f19, %f18;
+    st.global.f32 [%rd0 + 48], %f19;
+
+    // 5. Float-to-int `cvt.{rni,rmi,rpi,rzi}.s32.f32` on `-2.5` (0xc0200000):
+    // rni -> -2 (ties to even), rmi -> -3 (floor), rpi -> -2 (ceil), rzi -> -2 (trunc)
+    // And on `2.5` (0x40200000): rni -> 2, rmi -> 2, rpi -> 3, rzi -> 2
+    mov.f32 %f18, 0fc0200000; // -2.5
+    cvt.rni.s32.f32 %r0, %f18;
+    cvt.rmi.s32.f32 %r1, %f18;
+    cvt.rpi.s32.f32 %r2, %f18;
+    cvt.rzi.s32.f32 %r3, %f18;
+    st.global.u32 [%rd0 + 52], %r0;
+    st.global.u32 [%rd0 + 56], %r1;
+    st.global.u32 [%rd0 + 60], %r2;
+    st.global.u32 [%rd0 + 64], %r3;
+
+    // 6. Ordered vs unordered `setp.f32` with NaN (`%f5 = NaN`, `%f1 = 1.0`):
+    // ordered `ne` must be FALSE; unordered `equ`, `neu`, `ltu`, `nan` must be TRUE; `num` must be FALSE!
+    setp.ne.f32 %p0, %f5, %f1;
+    setp.neu.f32 %p1, %f5, %f1;
+    setp.equ.f32 %p2, %f5, %f1;
+    setp.ltu.f32 %p3, %f5, %f1;
+    setp.num.f32 %p4, %f5, %f1;
+    setp.nan.f32 %p5, %f5, %f1;
+    setp.num.f32 %p6, %f1, %f1;
+    selp.u32 %r4, 1, 0, %p0;
+    selp.u32 %r5, 2, 0, %p1;
+    selp.u32 %r6, 4, 0, %p2;
+    selp.u32 %r7, 8, 0, %p3;
+    selp.u32 %r8, 16, 0, %p4;
+    selp.u32 %r9, 32, 0, %p5;
+    selp.u32 %r10, 64, 0, %p6;
+    or.b32 %r4, %r4, %r5;
+    or.b32 %r4, %r4, %r6;
+    or.b32 %r4, %r4, %r7;
+    or.b32 %r4, %r4, %r8;
+    or.b32 %r4, %r4, %r9;
+    or.b32 %r4, %r4, %r10;
+    st.global.u32 [%rd0 + 68], %r4;
+    ret;
+}
+"#;
+        let w = run_u32_kernel(ptx, "test_alu_mods", 18);
+        assert_eq!(w[0], 0x8000_0000); // -0.0 from `.ftz`
+        assert_eq!(w[1], 1.0_f32.to_bits()); // `.sat` clamped to 1.0
+        assert_eq!(w[2], 0x0000_0000); // `.sat` NaN -> +0.0
+        assert_eq!(w[3], 1.0_f32.to_bits()); // max.f32(NaN, 1.0) = 1.0
+        assert!(f32::from_bits(w[4]).is_nan()); // max.NaN.f32(NaN, 1.0) = NaN
+        assert_eq!(w[5], 0x3f80_0000); // add.rz
+        assert_eq!(w[6], 0x3f80_0001); // add.rp
+        assert_eq!(w[7], 0xbf80_0001); // sub.rm
+        assert_eq!(w[8], 0xbf80_0000); // sub.rz
+        assert_eq!(w[9], 0x3eaa_aaaa); // div.rm(1, 3)
+        assert_eq!(w[10], 0x3eaa_aaab); // div.rp(1, 3)
+        assert_eq!(w[11] + 1, w[12]); // sqrt.rm(2) + 1 ULP == sqrt.rp(2)
+        assert_eq!(w[13] as i32, -2); // rni(-2.5) = -2
+        assert_eq!(w[14] as i32, -3); // rmi(-2.5) = -3
+        assert_eq!(w[15] as i32, -2); // rpi(-2.5) = -2
+        assert_eq!(w[16] as i32, -2); // rzi(-2.5) = -2
+        // Expected mask: p0(ne)=0, p1(neu)=2, p2(equ)=4, p3(ltu)=8, p4(num)=0, p5(nan)=32, p6(num)=64 => 110
+        assert_eq!(w[17], 2 | 4 | 8 | 32 | 64);
+    }
+
+    #[test]
+    fn f64_fma_and_mul_directed_preserve_exact_106bit_product() {
+        // `a = b = 1 + 2^-52` -> exact product `1 + 2^-51 + 2^-104` (105 significand bits).
+        let a = f64::from_bits(0x3ff0_0000_0000_0001);
+        let b = a;
+        // Exact cancellation of the top 53 bits leaves `2^-104` (`0x3970_0000_0000_0000`).
+        let c_cancel = -(1.0 + 2.0_f64.powi(-51));
+        let expected_exact = 2.0_f64.powi(-104).to_bits();
+        assert_eq!(
+            f64_fma_directed(a, b, c_cancel, FloatRoundMode::Rm).to_bits(),
+            expected_exact
+        );
+        assert_eq!(
+            f64_fma_directed(a, b, c_cancel, FloatRoundMode::Rp).to_bits(),
+            expected_exact
+        );
+        assert_eq!(
+            f64_fma_directed(a, b, c_cancel, FloatRoundMode::Rz).to_bits(),
+            expected_exact
+        );
+
+        // Near-cancellation: `a * b - 1 = 2^-51 + 2^-104`, strictly between `2^-51` and next `f64`.
+        assert_eq!(
+            f64_fma_directed(a, b, -1.0, FloatRoundMode::Rm).to_bits(),
+            0x3cc0_0000_0000_0000
+        );
+        assert_eq!(
+            f64_fma_directed(a, b, -1.0, FloatRoundMode::Rz).to_bits(),
+            0x3cc0_0000_0000_0000
+        );
+        assert_eq!(
+            f64_fma_directed(a, b, -1.0, FloatRoundMode::Rp).to_bits(),
+            0x3cc0_0000_0000_0001
+        );
+
+        // Directed `f64` multiply rounds the exact 106-bit product cleanly.
+        assert_eq!(
+            f64_mul_directed(a, b, FloatRoundMode::Rm).to_bits(),
+            0x3ff0_0000_0000_0002
+        );
+        assert_eq!(
+            f64_mul_directed(a, b, FloatRoundMode::Rz).to_bits(),
+            0x3ff0_0000_0000_0002
+        );
+        assert_eq!(
+            f64_mul_directed(a, b, FloatRoundMode::Rp).to_bits(),
+            0x3ff0_0000_0000_0003
+        );
+    }
+
+    #[test]
+    fn unary_sfu_supports_half_ex2_tanh_and_rejects_unsupported_modifiers() {
+        let ptx_half = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry test_half_sfu(.param .u64 out_ptr)
+{
+    .reg .b16 %rs<4>;
+    .reg .b32 %r<2>;
+    .reg .b64 %rd<2>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.b16 %rs0, 0x3c00; // f16 1.0 -> ex2(1.0) = 2.0 (0x4000)
+    ex2.approx.f16 %rs1, %rs0;
+    mov.b16 %rs2, 0x3f80; // bf16 1.0 -> tanh(1.0)
+    tanh.approx.bf16 %rs3, %rs2;
+    cvt.u32.u16 %r0, %rs1;
+    cvt.u32.u16 %r1, %rs3;
+    st.global.u32 [%rd0 + 0], %r0;
+    st.global.u32 [%rd0 + 4], %r1;
+    ret;
+}
+"#;
+        let out = run_u32_kernel(ptx_half, "test_half_sfu", 2);
+        assert_eq!(out[0], u32::from(f32_to_f16_rn(2.0)));
+        assert_eq!(out[1], u32::from(f32_to_bf16_rn(1.0_f32.tanh())));
+
+        for bad_inst in [
+            "lg2.approx.f16 %rs1, %rs0;",
+            "sin.approx.bf16 %rs1, %rs0;",
+            "cos.approx.f16 %rs1, %rs0;",
+            "ex2.approx.f64 %fd1, %fd0;",
+            "tanh.approx.f64 %fd1, %fd0;",
+        ] {
+            let ptx_bad = format!(
+                ".version 8.7\n.target sm_120a\n.address_size 64\n\
+                 .visible .entry bad_sfu() {{\n\
+                     .reg .b16 %rs<2>;\n\
+                     .reg .f64 %fd<2>;\n\
+                     mov.b16 %rs0, 0x3c00;\n\
+                     mov.f64 %fd0, 0d3ff0000000000000;\n\
+                     {bad_inst}\n\
+                     ret;\n\
+                 }}\n"
+            );
+            let module = parse_ptx(&ptx_bad).expect("parse bad sfu ptx");
+            let cfg = SimConfig {
+                grid: [1, 1, 1],
+                block: [1, 1, 1],
+                ..Default::default()
+            };
+            let err = simulate_grid(&module, "bad_sfu", &cfg)
+                .expect_err("unsupported SFU modifier must trap");
+            assert_eq!(
+                err.kind,
+                SimErrorKind::UnsupportedInstruction,
+                "expected UnsupportedInstruction for `{bad_inst}`, got {err:?}"
+            );
+        }
+    }
 }

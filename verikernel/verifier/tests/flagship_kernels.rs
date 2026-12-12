@@ -5,8 +5,8 @@ mod common;
 
 use std::path::PathBuf;
 use std::process::Command;
+use verikernel::hw_numerics::{bf16_to_f32, f16_to_f32};
 use verikernel::ptx::parse_ptx;
-use verikernel::sim::numerics::{bf16_to_f32, f16_to_f32};
 use verikernel::sim::simulate_grid;
 use verikernel::smt::SolverMode;
 use verikernel::spec::{BufferAccess, LaunchBinding, OpSpec, ParamSpec, SpecDType, eval_op_spec};

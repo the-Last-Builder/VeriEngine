@@ -24,6 +24,7 @@
     )
 )]
 
+pub mod hw_numerics;
 pub mod ptx;
 pub mod sim;
 pub mod smt;

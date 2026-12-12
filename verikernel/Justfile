@@ -32,9 +32,9 @@ fmt-check:
     find core/src -name '*.rs' -exec verusfmt --check {} +
     cargo fmt -p verikernel -p verikernel-dsl -p verikernel-cli -- --check
 
-# Compile-check the sm_120 hardware validation harness (zero GPU required, zero residue).
+# Compile-check the sm_120 hardware validation harnesses (zero GPU required, zero residue).
 check-hw-harness:
-    bash -euo pipefail -c 'tmp="$(mktemp -d)"; trap "rm -rf \"$tmp\"" EXIT; PYTHONDONTWRITEBYTECODE=1 python3 scripts/sm120_flagship_bench.py --compile-only --work-dir "$tmp"'
+    bash -euo pipefail -c 'tmp="$(mktemp -d)"; trap "rm -rf \"$tmp\"" EXIT; PYTHONDONTWRITEBYTECODE=1 python3 scripts/sm120_flagship_bench.py --compile-only --work-dir "$tmp/flagship"; PYTHONDONTWRITEBYTECODE=1 python3 scripts/sm120_hw_harness.py --compile-only --work-dir "$tmp/hw"'
 
 # Erased Rust compile, clippy, hardware-harness compile check, and CPU tests for verikernel crates.
 cargo-check: check-hw-harness

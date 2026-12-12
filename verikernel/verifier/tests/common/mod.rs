@@ -3,8 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use verikernel::hw_numerics::{f32_to_bf16_rn, f32_to_f16_rn};
 use verikernel::sim::SimConfig;
-use verikernel::sim::numerics::{f32_to_bf16_rn, f32_to_f16_rn};
 use verikernel::spec::{BufferAccess, ConcreteInputs, LaunchBinding, OpSpec, ParamSpec, SpecDType};
 
 struct DetRng(u64);
@@ -145,7 +145,7 @@ pub fn synthesize_flagship_inputs(
                 shape,
                 access,
                 null_slot_protected,
-                elem_invariant: _,
+                ..
             } => {
                 let mut total_elems: usize = 1;
                 for tok in shape {

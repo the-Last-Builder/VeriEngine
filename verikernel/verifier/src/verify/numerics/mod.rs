@@ -1,0 +1,967 @@
+//! CFG fixed-point numerical safety, outward-rounded dyadic interval analysis, and
+//! `NaN`/`Inf`-free output certification (`numerics` domain):
+//! - `NumericsMode::ExactBitwise` rejection of `.approx` PTX instructions.
+//! - Loop-carried and cross-lane reduction 16-bit accumulator overflow detection under `min_acc_dtype == f32`.
+//! - Hardware-calibrated outward-rounded dyadic interval propagation over `crate::hw_numerics`
+//!   with exact small-trip unrolling, closed-form counted-loop recurrence summaries, and
+//!   Verus-gated slice-aware shared-memory propagation (`verified_smem_regions`).
+//! - Domain safety gates (`rsqrt`, `sqrt`, `rcp`, float `div`, `lg2`, `sin`/`cos`) and
+//!   `NonFiniteOutputStore` certification across `st.global`, `atom.global`/`red.global`
+//!   (with concurrent writer multiplicity), and TMA S2G stores.
+
+mod domain;
+mod loops;
+mod transfer;
+
+use super::{Domain, FailureDiagnostic};
+use domain::{BlockState, FloatInterval, range_abs_max};
+use loops::{eval_block_insts, extract_loop_trip_bounds, summarize_natural_loop};
+use transfer::{
+    TransferCtx, eval_float_operand, extract_global_store_value, inst_float_format, is_float_inst,
+    min_nonzero_for, min_pos_normal_for, ptx_float_mod_matches_dtype, smem_span_from_offset,
+    spec_float_param_est, transfer_inst,
+};
+
+use crate::hw_numerics::{Dy, FloatFormat, FloatRoundMode, MAX_MANTISSA_BITS};
+use crate::ptx::VarTable;
+use crate::ptx::ast::{Operand, PtxInst};
+use crate::ptx::cfg::CanonicalLoopShape;
+use crate::ptx::lower::{AtomicSiteMeta, LoweredKernel};
+use crate::spec::{
+    BufferAccess, LaunchBinding, NumericsMode, OpSpec, ParamSpec, ShapeDimExpr, SpecDType,
+    ValueRange,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use verikernel_core::ir::{AtomicOp, LinearExpr};
+
+/// Runs CFG fixed-point numerical safety, interval analysis, and output finiteness certification
+/// on the lowered kernel.
+pub fn check_numerics(
+    lowered: &LoweredKernel,
+    spec: &OpSpec,
+    launch: &LaunchBinding,
+    verified_smem_regions: &BTreeSet<u32>,
+) -> Vec<FailureDiagnostic> {
+    let mut diags = Vec::new();
+    let cfg = &lowered.cfg;
+    if cfg.blocks.is_empty() {
+        return diags;
+    }
+
+    let ctx = TransferCtx::new(lowered, spec, launch, verified_smem_regions);
+
+    // Identify blocks inside any canonical non-spin loop (for 16-bit accumulator checks) and
+    // top-level canonical natural loops (whose bodies are summarized by `loops::summarize_natural_loop`).
+    let mut loop_body_blocks: BTreeSet<usize> = BTreeSet::new();
+    let mut nested_loop_headers: BTreeSet<usize> = BTreeSet::new();
+    for (&header, nodes) in &cfg.loops {
+        if matches!(
+            cfg.loop_shapes.get(&header),
+            Some(CanonicalLoopShape::MbarrierSpin { .. })
+        ) {
+            continue;
+        }
+        loop_body_blocks.extend(nodes.iter().copied());
+        for (&other_hdr, other_nodes) in &cfg.loops {
+            if other_hdr != header && other_nodes.contains(&header) {
+                nested_loop_headers.insert(header);
+            }
+        }
+    }
+
+    // Single flow-sensitive CFG fixed-point pass (carrying slice-aware `smem` inside `BlockState`).
+    let (final_in_states, converged) = run_cfg_forward_pass(&ctx, &nested_loop_headers);
+
+    if !converged {
+        diags.push(FailureDiagnostic {
+            domain: Domain::Numerics,
+            code: "NumericsAnalysisUnconverged".to_string(),
+            line: 0,
+            message: "CFG numerical interval analysis exceeded iteration budget before reaching a fixed point".to_string(),
+            witness: BTreeMap::new(),
+        });
+    }
+
+    // Final single diagnostic pass over converged block-entry states (including flow-sensitive `smem`).
+    let require_f32_acc = spec.numerics.min_acc_dtype == SpecDType::F32;
+    let exact_bitwise = spec.numerics.mode == NumericsMode::ExactBitwise;
+
+    for (bb_idx, bb) in cfg.blocks.iter().enumerate() {
+        let Some(mut st) = final_in_states[bb_idx].clone() else {
+            continue;
+        };
+        let in_loop = loop_body_blocks.contains(&bb_idx);
+
+        for inst in bb.insts(&lowered.entry) {
+            let op = inst.opcode.as_str();
+            let src_line = lowered.origins.source_line(inst.site_id);
+            let min_norm = min_pos_normal_for(inst);
+            let ftz = inst.has_modifier("ftz");
+
+            // 1. ExactBitwise mode forbids `.approx` instructions.
+            if exact_bitwise && inst.modifiers.iter().any(|m| m == "approx") {
+                diags.push(FailureDiagnostic {
+                    domain: Domain::Numerics,
+                    code: "ApproxInstructionInExactBitwise".to_string(),
+                    line: src_line,
+                    message: format!(
+                        "approximate instruction `{}` is forbidden under NumericsMode::ExactBitwise",
+                        inst.full_mnemonic()
+                    ),
+                    witness: BTreeMap::new(),
+                });
+            }
+
+            // 2. 16-bit float accumulator overflow check in loops, cross-lane reductions, and atomics.
+            if require_f32_acc
+                && matches!(op, "add" | "fma" | "mad")
+                && inst
+                    .modifiers
+                    .iter()
+                    .any(|m| matches!(m.as_str(), "f16" | "f16x2" | "bf16" | "bf16x2"))
+            {
+                let uses_cross_lane = inst
+                    .operands
+                    .iter()
+                    .skip(1)
+                    .any(|o| matches!(o, Operand::Reg(r) if st.from_cross_lane.contains(r)));
+                if in_loop || uses_cross_lane {
+                    diags.push(FailureDiagnostic {
+                        domain: Domain::Numerics,
+                        code: "LowPrecisionAccumulatorOverflow".to_string(),
+                        line: src_line,
+                        message: format!(
+                            "instruction `{}` accumulates in 16-bit float inside a loop/reduction under min_acc_dtype=f32",
+                            inst.full_mnemonic()
+                        ),
+                        witness: BTreeMap::new(),
+                    });
+                }
+            }
+            if require_f32_acc && matches!(op, "atom" | "red") {
+                let is_low_prec_float_add = lowered
+                    .sites
+                    .atomic_sites
+                    .get(&inst.site_id)
+                    .is_some_and(|am| {
+                        am.op == AtomicOp::Add
+                            && matches!(am.dtype.as_str(), "f16" | "f16x2" | "bf16" | "bf16x2")
+                    })
+                    || (inst.has_modifier("add")
+                        && inst
+                            .modifiers
+                            .iter()
+                            .any(|m| matches!(m.as_str(), "f16" | "f16x2" | "bf16" | "bf16x2")));
+                if is_low_prec_float_add {
+                    diags.push(FailureDiagnostic {
+                        domain: Domain::Numerics,
+                        code: "LowPrecisionAccumulatorOverflow".to_string(),
+                        line: src_line,
+                        message: format!(
+                            "atomic accumulation `{}` uses 16-bit floating-point precision under min_acc_dtype=f32",
+                            inst.full_mnemonic()
+                        ),
+                        witness: BTreeMap::new(),
+                    });
+                }
+            }
+
+            // 3. Domain safety checks for `rsqrt`, `sqrt`, `rcp`, float `div`, `lg2`, `sin`/`cos`.
+            if op == "rsqrt"
+                && let Some(src) = inst.operands.get(1)
+            {
+                let b = eval_float_operand(src, inst_float_format(inst), &st);
+                if b.pos_lb(min_norm).is_none() {
+                    diags.push(FailureDiagnostic {
+                        domain: Domain::Numerics,
+                        code: "UnguardedRsqrtDenominator".to_string(),
+                        line: src_line,
+                        message: format!(
+                            "`{}` operand `{src}` is not provably strictly positive normal (> 0); add positive epsilon before rsqrt",
+                            inst.full_mnemonic()
+                        ),
+                        witness: BTreeMap::new(),
+                    });
+                }
+            }
+            if op == "sqrt"
+                && let Some(src) = inst.operands.get(1)
+            {
+                let b = eval_float_operand(src, inst_float_format(inst), &st);
+                if !b.non_neg() {
+                    diags.push(FailureDiagnostic {
+                        domain: Domain::Numerics,
+                        code: "UnguardedSqrtOperand".to_string(),
+                        line: src_line,
+                        message: format!(
+                            "`{}` operand `{src}` is not provably non-negative (>= 0)",
+                            inst.full_mnemonic()
+                        ),
+                        witness: BTreeMap::new(),
+                    });
+                }
+            }
+            if op == "rcp"
+                && let Some(src) = inst.operands.get(1)
+            {
+                let b = eval_float_operand(src, inst_float_format(inst), &st);
+                let min_nz = min_nonzero_for(inst);
+                if b.pos_lb(min_nz).is_none() && !b.non_zero_finite(min_nz) {
+                    diags.push(FailureDiagnostic {
+                        domain: Domain::Numerics,
+                        code: "UnguardedFloatDivision".to_string(),
+                        line: src_line,
+                        message: format!(
+                            "`{}` denominator `{src}` is not provably non-zero",
+                            inst.full_mnemonic()
+                        ),
+                        witness: BTreeMap::new(),
+                    });
+                }
+            }
+            if op == "div"
+                && is_float_inst(inst)
+                && let Some(denom) = inst.operands.get(2)
+            {
+                let b = eval_float_operand(denom, inst_float_format(inst), &st);
+                let min_nz = min_nonzero_for(inst);
+                if b.pos_lb(min_nz).is_none() && !b.non_zero_finite(min_nz) {
+                    diags.push(FailureDiagnostic {
+                        domain: Domain::Numerics,
+                        code: "UnguardedFloatDivision".to_string(),
+                        line: src_line,
+                        message: format!(
+                            "`{}` denominator `{denom}` is not provably non-zero",
+                            inst.full_mnemonic()
+                        ),
+                        witness: BTreeMap::new(),
+                    });
+                }
+            }
+            if op == "lg2"
+                && let Some(src) = inst.operands.get(1)
+            {
+                let b = eval_float_operand(src, inst_float_format(inst), &st);
+                let min_allowed = if ftz { min_norm } else { Dy::pow2(-149) };
+                if b.pos_lb(min_allowed).is_none() {
+                    diags.push(FailureDiagnostic {
+                        domain: Domain::Numerics,
+                        code: "UnguardedLogOperand".to_string(),
+                        line: src_line,
+                        message: format!(
+                            "`{}` operand `{src}` is not provably strictly positive (> 0){}",
+                            inst.full_mnemonic(),
+                            if ftz { " above FTZ threshold" } else { "" }
+                        ),
+                        witness: BTreeMap::new(),
+                    });
+                }
+            }
+            if matches!(op, "sin" | "cos")
+                && let Some(src) = inst.operands.get(1)
+            {
+                let b = eval_float_operand(src, inst_float_format(inst), &st);
+                let intrinsic_hazard =
+                    b.intrinsic_nan || b.intrinsic_pos_inf || b.intrinsic_neg_inf;
+                let overflow_hazard = (b.overflow_nan || b.overflow_pos_inf || b.overflow_neg_inf)
+                    && (spec.has_explicit_numerics_bounds() || b.unbounded_params.is_empty());
+                if intrinsic_hazard || overflow_hazard {
+                    diags.push(FailureDiagnostic {
+                        domain: Domain::Numerics,
+                        code: "UnguardedTrigOperand".to_string(),
+                        line: src_line,
+                        message: format!(
+                            "`{}` operand `{src}` may be non-finite (NaN or +/-Inf){}",
+                            inst.full_mnemonic(),
+                            format_unbounded_hint(&b.unbounded_params)
+                        ),
+                        witness: BTreeMap::new(),
+                    });
+                }
+            }
+
+            // 4. Output finiteness certification at global stores, global atomics, and TMA S2G.
+            if spec.numerics.require_finite {
+                check_output_store_finiteness(inst, bb_idx, src_line, &st, &ctx, &mut diags);
+            }
+
+            transfer_inst(inst, &mut st, &ctx);
+        }
+    }
+
+    diags
+}
+
+/// Computes Reverse Post-Order (RPO) ranks for `cfg` blocks from entry block `0`.
+/// For every forward DAG edge `u -> v`, `rank[u] < rank[v]`, guaranteeing all forward
+/// predecessors (such as single-thread TMA G2S branches) are processed before join points.
+pub(super) fn compute_rpo_rank(cfg: &crate::ptx::cfg::Cfg) -> Vec<usize> {
+    let n = cfg.blocks.len();
+    let mut visited = vec![false; n];
+    let mut postorder = Vec::with_capacity(n);
+    if n > 0 {
+        let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+        visited[0] = true;
+        while let Some((bb, next_succ)) = stack.last_mut() {
+            let succs = cfg.blocks[*bb].successors();
+            if *next_succ < succs.len() {
+                let s = succs[*next_succ];
+                *next_succ += 1;
+                if s < n && !visited[s] {
+                    visited[s] = true;
+                    stack.push((s, 0));
+                }
+            } else {
+                postorder.push(*bb);
+                stack.pop();
+            }
+        }
+    }
+    let mut rank = vec![n; n];
+    let len = postorder.len();
+    for (i, &bb) in postorder.iter().enumerate() {
+        rank[bb] = len - 1 - i;
+    }
+    rank
+}
+
+fn run_cfg_forward_pass(
+    ctx: &TransferCtx<'_>,
+    nested_loop_headers: &BTreeSet<usize>,
+) -> (Vec<Option<BlockState>>, bool) {
+    let cfg = &ctx.lowered.cfg;
+    let n = cfg.blocks.len();
+    let rpo_rank = compute_rpo_rank(cfg);
+    let mut in_states: Vec<Option<BlockState>> = vec![None; n];
+    let mut pre_header_states: BTreeMap<usize, BlockState> = BTreeMap::new();
+    in_states[0] = Some(BlockState::default());
+
+    let mut worklist: BTreeSet<(usize, usize)> = BTreeSet::new();
+    worklist.insert((rpo_rank[0], 0));
+    let mut visited_iters = 0usize;
+    let max_iters = n.saturating_mul(32).saturating_add(128);
+    let mut converged = true;
+
+    while let Some((_, bb_idx)) = worklist.pop_first() {
+        visited_iters += 1;
+        if visited_iters > max_iters {
+            converged = false;
+            break;
+        }
+        let Some(mut st) = in_states[bb_idx].clone() else {
+            continue;
+        };
+
+        // Top-level canonical loop handling.
+        if !nested_loop_headers.contains(&bb_idx)
+            && let Some(loop_nodes) = cfg.loops.get(&bb_idx)
+        {
+            match cfg.loop_shapes.get(&bb_idx) {
+                Some(CanonicalLoopShape::MbarrierSpin { exit_bb, .. }) => {
+                    eval_block_insts(bb_idx, &mut st, ctx);
+                    propagate_edge(
+                        *exit_bb,
+                        st,
+                        false,
+                        &rpo_rank,
+                        &mut in_states,
+                        &mut worklist,
+                    );
+                    continue;
+                }
+                Some(
+                    CanonicalLoopShape::PreTested { exit_bb }
+                    | CanonicalLoopShape::BottomTested { exit_bb, .. },
+                ) => {
+                    let pre = pre_header_states.get(&bb_idx).cloned().unwrap_or(st);
+                    let summary = summarize_natural_loop(bb_idx, loop_nodes, &pre, ctx);
+                    converged &= summary.converged;
+                    for (inner_bb, inner_st) in summary.inner_states {
+                        in_states[inner_bb] = Some(match &in_states[inner_bb] {
+                            Some(prev) => BlockState::join(prev, &inner_st),
+                            None => inner_st,
+                        });
+                    }
+                    if let Some(ex_st) = summary.exit_state {
+                        propagate_edge(
+                            *exit_bb,
+                            ex_st,
+                            false,
+                            &rpo_rank,
+                            &mut in_states,
+                            &mut worklist,
+                        );
+                    }
+                    continue;
+                }
+                None => {}
+            }
+        }
+
+        eval_block_insts(bb_idx, &mut st, ctx);
+
+        for succ in cfg.blocks[bb_idx].successors() {
+            let is_back = cfg.back_edges.contains(&(bb_idx, succ));
+            let succ_is_top_loop = !nested_loop_headers.contains(&succ)
+                && cfg.loops.contains_key(&succ)
+                && matches!(
+                    cfg.loop_shapes.get(&succ),
+                    Some(
+                        CanonicalLoopShape::PreTested { .. }
+                            | CanonicalLoopShape::BottomTested { .. }
+                    )
+                );
+            if succ_is_top_loop && !is_back {
+                let changed = match pre_header_states.get(&succ) {
+                    None => {
+                        pre_header_states.insert(succ, st.clone());
+                        true
+                    }
+                    Some(prev) => {
+                        let next = BlockState::join(prev, &st);
+                        if &next != prev {
+                            pre_header_states.insert(succ, next);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if in_states[succ].is_none() {
+                    in_states[succ] = Some(st.clone());
+                }
+                if changed {
+                    worklist.insert((rpo_rank[succ], succ));
+                }
+                continue;
+            }
+            propagate_edge(
+                succ,
+                st.clone(),
+                is_back,
+                &rpo_rank,
+                &mut in_states,
+                &mut worklist,
+            );
+        }
+    }
+
+    (in_states, converged)
+}
+
+fn propagate_edge(
+    succ: usize,
+    incoming: BlockState,
+    is_back: bool,
+    rpo_rank: &[usize],
+    in_states: &mut [Option<BlockState>],
+    worklist: &mut BTreeSet<(usize, usize)>,
+) {
+    let changed = match &in_states[succ] {
+        None => {
+            in_states[succ] = Some(incoming);
+            true
+        }
+        Some(prev) => {
+            let next = if is_back {
+                BlockState::widen_loop(prev, &incoming)
+            } else {
+                BlockState::join(prev, &incoming)
+            };
+            if &next != prev {
+                in_states[succ] = Some(next);
+                true
+            } else {
+                false
+            }
+        }
+    };
+    if changed {
+        worklist.insert((rpo_rank[succ], succ));
+    }
+}
+
+fn check_output_store_finiteness(
+    inst: &PtxInst,
+    bb_idx: usize,
+    src_line: u32,
+    st: &BlockState,
+    ctx: &TransferCtx<'_>,
+    diags: &mut Vec<FailureDiagnostic>,
+) {
+    let lowered = ctx.lowered;
+
+    // (a) `st.global`
+    if let Some(site) = lowered.sites.global_sites.get(&inst.site_id)
+        && site.is_store
+    {
+        let Some((dst_dtype, _, _)) = writable_float_buffer(ctx.spec, &site.buf_name) else {
+            return;
+        };
+        let stored = extract_global_store_value(inst, dst_dtype, st);
+        verify_stored_value(
+            &site.buf_name,
+            dst_dtype,
+            &stored,
+            inst,
+            src_line,
+            ctx.spec,
+            diags,
+        );
+        return;
+    }
+
+    // (b) `atom.global` / `red.global`
+    if let Some(site) = lowered.sites.atomic_sites.get(&inst.site_id)
+        && site.is_global
+        && let Some(buf_name) = &site.buf_name
+    {
+        let Some((dst_dtype, access, vr)) = writable_float_buffer(ctx.spec, buf_name) else {
+            return;
+        };
+        let val_op = if site.is_reduction {
+            inst.operands.get(1)
+        } else {
+            inst.operands.get(2)
+        };
+        let val_est = match (val_op, FloatFormat::from_spec_dtype(dst_dtype)) {
+            (Some(o), Some(dst_fmt)) if ptx_float_mod_matches_dtype(inst, dst_dtype) => {
+                eval_float_operand(o, dst_fmt, st)
+            }
+            _ => FloatInterval::unknown(),
+        };
+        let final_est =
+            eval_atomic_output_est(site, buf_name, dst_dtype, access, vr, &val_est, bb_idx, ctx);
+        verify_stored_value(
+            buf_name, dst_dtype, &final_est, inst, src_line, ctx.spec, diags,
+        );
+        return;
+    }
+
+    // (c) TMA S2G (`cp.async.bulk.tensor...global.shared::cta`)
+    if let Some(tma) = lowered.sites.tma_sites.get(&inst.site_id)
+        && tma.is_store
+    {
+        let Some((dst_dtype, _, _)) = writable_float_buffer(ctx.spec, &tma.buf_name) else {
+            return;
+        };
+        let span = smem_span_from_offset(&tma.smem_byte_offset, tma.tile_bytes);
+        let stored =
+            match st
+                .smem
+                .read_verified(tma.smem_region_id, span, ctx.verified_smem_regions)
+            {
+                Some((dt, val)) if dt == dst_dtype => val,
+                _ => FloatInterval::unknown(),
+            };
+        verify_stored_value(
+            &tma.buf_name,
+            dst_dtype,
+            &stored,
+            inst,
+            src_line,
+            ctx.spec,
+            diags,
+        );
+    }
+}
+
+fn writable_float_buffer(
+    spec: &OpSpec,
+    buf_name: &str,
+) -> Option<(SpecDType, BufferAccess, Option<ValueRange>)> {
+    spec.params.iter().find_map(|p| match p {
+        ParamSpec::Buffer {
+            name,
+            dtype,
+            access,
+            value_range,
+            ..
+        } if name == buf_name
+            && matches!(access, BufferAccess::Out | BufferAccess::InOut)
+            && dtype.is_float_or_quant() =>
+        {
+            Some((*dtype, *access, *value_range))
+        }
+        _ => None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_atomic_output_est(
+    site: &AtomicSiteMeta,
+    buf_name: &str,
+    dst_dtype: SpecDType,
+    access: BufferAccess,
+    vr: Option<ValueRange>,
+    val_est: &FloatInterval,
+    bb_idx: usize,
+    ctx: &TransferCtx<'_>,
+) -> FloatInterval {
+    // A read-modify-write atomic on an uninitialized `Out` buffer observes arbitrary initial bits.
+    let init = if access == BufferAccess::InOut {
+        spec_float_param_est(
+            buf_name,
+            dst_dtype,
+            vr,
+            false,
+            ctx.spec.numerics.require_finite,
+        )
+    } else {
+        FloatInterval::unknown()
+    };
+    let Some(dst_fmt) = FloatFormat::from_spec_dtype(dst_dtype) else {
+        return FloatInterval::unknown();
+    };
+
+    match site.op {
+        AtomicOp::Min | AtomicOp::Max => FloatInterval::join(&init, val_est),
+        AtomicOp::Add => {
+            let mult = max_atomic_writer_multiplicity(site, buf_name, bb_idx, ctx);
+            let mut out = FloatInterval {
+                finite_range: None,
+                intrinsic_pos_inf: init.intrinsic_pos_inf || val_est.intrinsic_pos_inf,
+                intrinsic_neg_inf: init.intrinsic_neg_inf || val_est.intrinsic_neg_inf,
+                overflow_pos_inf: init.overflow_pos_inf || val_est.overflow_pos_inf,
+                overflow_neg_inf: init.overflow_neg_inf || val_est.overflow_neg_inf,
+                intrinsic_nan: init.intrinsic_nan || val_est.intrinsic_nan,
+                overflow_nan: init.overflow_nan || val_est.overflow_nan,
+                unbounded_params: init
+                    .unbounded_params
+                    .union(&val_est.unbounded_params)
+                    .cloned()
+                    .collect(),
+                is_neg_sentinel: false,
+            };
+            let multi_writer = mult.is_none_or(|m| m >= 2);
+            if (init.intrinsic_pos_inf && val_est.intrinsic_neg_inf)
+                || (init.intrinsic_neg_inf && val_est.intrinsic_pos_inf)
+                || (multi_writer && val_est.intrinsic_pos_inf && val_est.intrinsic_neg_inf)
+            {
+                out.intrinsic_nan = true;
+            } else if (init.may_pos_inf() && val_est.may_neg_inf())
+                || (init.may_neg_inf() && val_est.may_pos_inf())
+                || (multi_writer && val_est.may_pos_inf() && val_est.may_neg_inf())
+            {
+                out.mark_overflow_nan();
+            }
+
+            let (Some(m), Some((i_lo, i_hi)), Some((v_lo, v_hi))) =
+                (mult, init.finite_range, val_est.finite_range)
+            else {
+                // Unbounded concurrent writer count: non-zero atomic additions can overflow.
+                if val_est
+                    .finite_range
+                    .is_some_and(|(lo, hi)| lo < Dy::ZERO || hi > Dy::ZERO)
+                {
+                    if val_est.finite_range.is_some_and(|(_, hi)| hi > Dy::ZERO) {
+                        out.mark_overflow_pos_inf();
+                    }
+                    if val_est.finite_range.is_some_and(|(lo, _)| lo < Dy::ZERO) {
+                        out.mark_overflow_neg_inf();
+                    }
+                    if out.intrinsic_pos_inf && out.intrinsic_neg_inf {
+                        out.intrinsic_nan = true;
+                    } else if out.may_pos_inf() && out.may_neg_inf() {
+                        out.mark_overflow_nan();
+                    }
+                } else {
+                    out.finite_range = init.finite_range;
+                }
+                out.enforce_invariants();
+                return out;
+            };
+            let d_mag = range_abs_max(v_lo, v_hi);
+            let i_mag = range_abs_max(i_lo, i_hi);
+            let (u_rn, eta_rn) = dst_fmt.round_error_rn();
+            let d_eff = d_mag.add_up(eta_rn);
+            let m_dy = Dy::normalize(i128::from(m), 0);
+            let lin_mag = i_mag.add_up(Dy::from_int(2).mul_up(m_dy).mul_up(d_eff));
+            let mag = if m <= 1_000_000 {
+                let geom = i_mag
+                    .add_up(m_dy.mul_up(d_eff))
+                    .mul_up(Dy::ONE.add_up(u_rn).pow_up(m));
+                geom.min(lin_mag)
+            } else {
+                lin_mag
+            };
+            let lo = if i_lo >= Dy::ZERO && v_lo >= Dy::ZERO {
+                i_lo
+            } else {
+                mag.neg()
+            };
+            let hi = if i_hi <= Dy::ZERO && v_hi <= Dy::ZERO {
+                i_hi
+            } else {
+                mag
+            };
+            out.finite_range = Some((lo.cap_down(MAX_MANTISSA_BITS), hi.cap_up(MAX_MANTISSA_BITS)));
+            out.clamp_to_format_overflow(dst_fmt, FloatRoundMode::Rn, false)
+        }
+        _ => FloatInterval::unknown(),
+    }
+}
+
+/// Computes a sound upper bound on the total number of atomic updates targeting the same element of
+/// `buf_name` across unpartitioned launch axes, enclosing loop trips, and all global atomic sites
+/// targeting `buf_name`. Returns `None` if any unpartitioned axis or enclosing loop is unbounded.
+fn max_atomic_writer_multiplicity(
+    site: &AtomicSiteMeta,
+    buf_name: &str,
+    bb_idx: usize,
+    ctx: &TransferCtx<'_>,
+) -> Option<u64> {
+    let mut coord_caps: BTreeMap<&str, Option<u128>> = BTreeMap::new();
+    for (axis, name) in [(0, "ctaid.x"), (1, "ctaid.y"), (2, "ctaid.z")] {
+        let hi = ShapeDimExpr::parse(&ctx.launch.grid[axis])
+            .ok()
+            .and_then(|e| e.value_bounds(&ctx.spec.dims).1);
+        coord_caps.insert(name, hi);
+    }
+    coord_caps.insert("tid.x", Some(u128::from(ctx.launch.block[0].max(1))));
+    coord_caps.insert("tid.y", Some(u128::from(ctx.launch.block[1].max(1))));
+    coord_caps.insert("tid.z", Some(u128::from(ctx.launch.block[2].max(1))));
+
+    // Identify launch coordinate dimensions that uniquely partition `(row, col)` without aliasing.
+    let row_info = site
+        .row
+        .as_ref()
+        .map(|e| collect_non_aliasing_coords(e, &ctx.lowered.var_table));
+    let col_info = site
+        .col
+        .as_ref()
+        .map(|e| collect_non_aliasing_coords(e, &ctx.lowered.var_table));
+    let partitioned: BTreeSet<String> = match (row_info, col_info) {
+        (Some((r_coords, r_vars)), Some((c_coords, c_vars))) => {
+            if r_vars.is_disjoint(&c_vars) {
+                r_coords.union(&c_coords).cloned().collect()
+            } else {
+                let rem_r = remaining_grid_multiplicity(&coord_caps, &r_coords);
+                let rem_c = remaining_grid_multiplicity(&coord_caps, &c_coords);
+                match (rem_r, rem_c) {
+                    (Some(a), Some(b)) => {
+                        if a <= b {
+                            r_coords
+                        } else {
+                            c_coords
+                        }
+                    }
+                    (Some(_), None) => r_coords,
+                    (None, Some(_)) => c_coords,
+                    (None, None) => {
+                        if eliminated_finite_product(&coord_caps, &r_coords)
+                            >= eliminated_finite_product(&coord_caps, &c_coords)
+                        {
+                            r_coords
+                        } else {
+                            c_coords
+                        }
+                    }
+                }
+            }
+        }
+        (Some((r_coords, _)), None) => r_coords,
+        (None, Some((c_coords, _))) => c_coords,
+        (None, None) => BTreeSet::new(),
+    };
+
+    let mut mult = remaining_grid_multiplicity(&coord_caps, &partitioned)?;
+
+    // Multiply by the product of `max_trips` across every enclosing non-spin loop.
+    for (&hdr, nodes) in &ctx.lowered.cfg.loops {
+        if !nodes.contains(&bb_idx) {
+            continue;
+        }
+        if matches!(
+            ctx.lowered.cfg.loop_shapes.get(&hdr),
+            Some(CanonicalLoopShape::MbarrierSpin { .. })
+        ) {
+            continue;
+        }
+        let meta = ctx.lowered.sites.loop_headers.get(&hdr);
+        let trips = extract_loop_trip_bounds(
+            hdr,
+            &ctx.lowered.cfg,
+            meta,
+            &ctx.lowered.var_table,
+            &ctx.lowered.sites.clamp_raw_lower,
+        );
+        let max_t = trips.max_trips?;
+        mult = mult.checked_mul(u128::from(max_t.max(1)))?;
+    }
+
+    // Multiply by total number of global atomic sites targeting `buf_name`.
+    let site_count = ctx
+        .lowered
+        .sites
+        .atomic_sites
+        .values()
+        .filter(|a| a.is_global && a.buf_name.as_deref() == Some(buf_name))
+        .count();
+    mult = mult.checked_mul(u128::try_from(site_count.max(1)).ok()?)?;
+
+    u64::try_from(mult).ok()
+}
+
+fn remaining_grid_multiplicity(
+    coord_caps: &BTreeMap<&str, Option<u128>>,
+    partitioned: &BTreeSet<String>,
+) -> Option<u128> {
+    let mut mult: u128 = 1;
+    for (&coord_name, &cap_opt) in coord_caps {
+        if partitioned.contains(coord_name) {
+            continue;
+        }
+        let cap = cap_opt?;
+        mult = mult.checked_mul(cap.max(1))?;
+    }
+    Some(mult)
+}
+
+fn eliminated_finite_product(
+    coord_caps: &BTreeMap<&str, Option<u128>>,
+    partitioned: &BTreeSet<String>,
+) -> u128 {
+    let mut prod: u128 = 1;
+    for (&coord_name, &cap_opt) in coord_caps {
+        if partitioned.contains(coord_name)
+            && let Some(cap) = cap_opt
+        {
+            prod = prod.saturating_mul(cap.max(1));
+        }
+    }
+    prod
+}
+
+/// Conservatively identifies launch coordinate variables (`ctaid.*`, `tid.*`) that appear in a
+/// strict radix decomposition inside `expr` so distinct coordinate values cannot collide,
+/// returning `(partitioned_coords, referenced_vars)`.
+fn collect_non_aliasing_coords(
+    expr: &LinearExpr,
+    vars: &VarTable,
+) -> (BTreeSet<String>, BTreeSet<u32>) {
+    // Merge duplicate `var_id` terms first by summing their coefficients.
+    let mut merged: BTreeMap<u32, i128> = BTreeMap::new();
+    for t in &expr.terms {
+        let entry = merged.entry(t.var_id).or_insert(0);
+        *entry = entry.saturating_add(i128::from(t.coeff));
+    }
+    let referenced_vars: BTreeSet<u32> = merged
+        .iter()
+        .filter_map(|(&vid, &c)| (c != 0).then_some(vid))
+        .collect();
+
+    let mut out = BTreeSet::new();
+    let mut terms: Vec<(i128, String, i128)> = Vec::new();
+    let mut non_coord_span: i128 = 0;
+
+    for (&var_id, &coeff) in &merged {
+        if coeff == 0 {
+            continue;
+        }
+        let Some(info) = vars.get(var_id) else {
+            return (BTreeSet::new(), referenced_vars);
+        };
+        let (Some(lo), Some(hi)) = (info.min_val, info.max_val) else {
+            return (BTreeSet::new(), referenced_vars);
+        };
+        let span = i128::from(hi).saturating_sub(i128::from(lo));
+        if matches!(
+            info.name.as_str(),
+            "ctaid.x" | "ctaid.y" | "ctaid.z" | "tid.x" | "tid.y" | "tid.z"
+        ) && coeff > 0
+        {
+            terms.push((coeff, info.name.clone(), span));
+        } else {
+            non_coord_span = non_coord_span.saturating_add(coeff.abs().saturating_mul(span));
+        }
+    }
+
+    terms.sort_by_key(|(stride, _, _)| *stride);
+    let mut lower_max = non_coord_span;
+    for (stride, name, span) in terms {
+        if stride > lower_max {
+            out.insert(name);
+        }
+        lower_max = lower_max.saturating_add(stride.saturating_mul(span));
+    }
+    (out, referenced_vars)
+}
+
+fn verify_stored_value(
+    buf_name: &str,
+    dst_dtype: SpecDType,
+    stored: &FloatInterval,
+    inst: &PtxInst,
+    src_line: u32,
+    spec: &OpSpec,
+    diags: &mut Vec<FailureDiagnostic>,
+) {
+    let Some(dst_fmt) = FloatFormat::from_spec_dtype(dst_dtype) else {
+        return;
+    };
+    let max_f = dst_fmt.max_finite();
+    let min_f = if dst_fmt == FloatFormat::Ue8m0 {
+        Dy::pow2(-127)
+    } else if dst_fmt.spec().unsigned {
+        Dy::ZERO
+    } else {
+        max_f.neg()
+    };
+    let out_of_range = stored
+        .finite_range
+        .is_some_and(|(lo, hi)| lo < min_f || hi > max_f);
+
+    let intrinsic_hazard =
+        stored.intrinsic_nan || stored.intrinsic_pos_inf || stored.intrinsic_neg_inf;
+    let overflow_hazard =
+        stored.overflow_nan || stored.overflow_pos_inf || stored.overflow_neg_inf || out_of_range;
+
+    let must_reject = intrinsic_hazard
+        || (overflow_hazard
+            && (spec.has_explicit_numerics_bounds() || stored.unbounded_params.is_empty()));
+    if !must_reject {
+        return;
+    }
+
+    let mut hazards = Vec::new();
+    if stored.may_be_nan() {
+        hazards.push("NaN");
+    }
+    if stored.may_pos_inf() {
+        hazards.push("+Inf");
+    }
+    if stored.may_neg_inf() {
+        hazards.push("-Inf");
+    }
+    if out_of_range {
+        hazards.push("exceeds target dtype finite limit");
+    }
+    let range_desc = match stored.finite_range {
+        Some((lo, hi)) => format!("[{:.4e}, {:.4e}]", lo.to_f64_down(), hi.to_f64_up()),
+        None => "empty finite range".to_string(),
+    };
+    let unbounded_hint = format_unbounded_hint(&stored.unbounded_params);
+    diags.push(FailureDiagnostic {
+        domain: Domain::Numerics,
+        code: "NonFiniteOutputStore".to_string(),
+        line: src_line,
+        message: format!(
+            "output store `{}` to `{buf_name}` ({dst_dtype:?}, limit [{:.4e}, {:.4e}]) may write {} (finite envelope {range_desc}){unbounded_hint}",
+            inst.full_mnemonic(),
+            min_f.to_f64_down(),
+            max_f.to_f64_up(),
+            hazards.join("/"),
+        ),
+        witness: BTreeMap::new(),
+    });
+}
+
+fn format_unbounded_hint(unbounded: &BTreeSet<String>) -> String {
+    if unbounded.is_empty() {
+        String::new()
+    } else {
+        let names: Vec<&str> = unbounded.iter().map(String::as_str).collect();
+        format!("; missing value_range on input(s): {}", names.join(", "))
+    }
+}

@@ -1,0 +1,67 @@
+{
+  "op_name": "scaled_square_to_f16",
+  "dims": {
+    "n": {
+      "eq": 32
+    }
+  },
+  "params": [
+    {
+      "kind": "buffer",
+      "name": "x",
+      "dtype": "f32",
+      "shape": [
+        "n"
+      ],
+      "access": "in",
+      "null_slot_protected": false,
+      "value_range": {
+        "min": -500.0,
+        "max": 500.0
+      }
+    },
+    {
+      "kind": "buffer",
+      "name": "y",
+      "dtype": "f16",
+      "shape": [
+        "n"
+      ],
+      "access": "out",
+      "null_slot_protected": false
+    }
+  ],
+  "numerics": {
+    "mode": "exact_algebraic",
+    "min_acc_dtype": "f32",
+    "require_finite": true
+  },
+  "math": [
+    {
+      "op": "pointwise",
+      "out": "sq",
+      "func": "mul",
+      "inputs": [
+        "x",
+        "x"
+      ]
+    },
+    {
+      "op": "pointwise",
+      "out": "scaled",
+      "func": "scale",
+      "inputs": [
+        "sq"
+      ],
+      "const_f64": 0.125
+    },
+    {
+      "op": "pointwise",
+      "out": "y",
+      "func": "cast_f16",
+      "inputs": [
+        "scaled"
+      ]
+    }
+  ]
+}

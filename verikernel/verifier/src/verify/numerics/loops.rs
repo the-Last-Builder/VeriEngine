@@ -1,0 +1,1722 @@
+//! Counted-loop trip-bound extraction, exact small-trip unrolling, and sound closed-form
+//! recurrence summaries (idempotent `Max`/`Min`, additive/MMA folds with IEEE-754 RNE
+//! stagnation and directed-rounding bounds, and coupled online-softmax `(m, l, o)` invariants).
+
+use super::domain::{BlockState, FloatInterval, IntRange, RegVal, SoftmaxTag, range_abs_max};
+use super::transfer::{
+    TransferCtx, collect_dst_reg_names, detect_mma_kind, eval_float_operand, eval_minmax_est,
+    eval_mma_dot_unrounded, eval_real_mul_unrounded, inst_float_format, inst_round_mode,
+    is_float_inst, online_softmax_l_init_valid, prob_covers_max_of, transfer_inst, wrap_float_reg,
+};
+use crate::hw_numerics::{Dy, FloatFormat, FloatRoundMode, MAX_MANTISSA_BITS, mma_step_error};
+use crate::ptx::VarTable;
+use crate::ptx::ast::{Operand, PtxInst};
+use crate::ptx::cfg::{CanonicalLoopShape, Cfg};
+use crate::ptx::lower::LoopHeaderMeta;
+use crate::ptx::sym::{expr_sub, expr_subst_var};
+use crate::spec::SpecDType;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use verikernel_core::ir::{CmpOp, LinearExpr};
+
+/// Exact unrolling threshold: loops with `max_trips <= EXACT_UNROLL_LIMIT` are iterated directly
+/// for zero-loss interval accuracy across arbitrary loop bodies.
+const EXACT_UNROLL_LIMIT: u64 = 32;
+
+/// Statically derived `[min_trips, max_trips]` bounds for a canonical natural loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LoopTripBounds {
+    pub(super) min_trips: u64,
+    pub(super) max_trips: Option<u64>,
+}
+
+/// Summary produced for a canonical natural loop ready to feed `exit_bb` and the diagnostic pass.
+pub(super) struct LoopSummaryResult {
+    /// Block-entry states inside `loop_nodes` (sound union across all iterations).
+    pub(super) inner_states: BTreeMap<usize, BlockState>,
+    /// Sound state reaching `exit_bb`.
+    pub(super) exit_state: Option<BlockState>,
+    /// True iff all internal worklist evaluations converged within budget.
+    pub(super) converged: bool,
+}
+
+/// Extracts conservative `[min_trips, max_trips]` bounds for a canonical loop header.
+pub(super) fn extract_loop_trip_bounds(
+    header_bb: usize,
+    cfg: &Cfg,
+    meta: Option<&LoopHeaderMeta>,
+    vars: &VarTable,
+    clamp_raw_lower: &BTreeMap<u32, LinearExpr>,
+) -> LoopTripBounds {
+    let min_trips = match cfg.loop_shapes.get(&header_bb) {
+        Some(CanonicalLoopShape::BottomTested {
+            header_has_exit: false,
+            ..
+        }) => 1,
+        Some(
+            CanonicalLoopShape::PreTested { .. }
+            | CanonicalLoopShape::BottomTested {
+                header_has_exit: true,
+                ..
+            },
+        ) => {
+            if let Some(m) = meta
+                && loop_executes_at_least_once(m, vars, clamp_raw_lower)
+            {
+                1
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    };
+
+    let max_trips = meta
+        .and_then(|m| extract_max_trips(m, vars, clamp_raw_lower))
+        .map(|t| t.max(min_trips));
+
+    LoopTripBounds {
+        min_trips,
+        max_trips,
+    }
+}
+
+/// Checks whether a canonical loop header is guaranteed to execute at least 1 iteration from
+/// static `VarTable` bounds (`init < limit` or `init <= limit`).
+pub(super) fn loop_executes_at_least_once(
+    meta: &LoopHeaderMeta,
+    vars: &VarTable,
+    clamp_raw_lower: &BTreeMap<u32, LinearExpr>,
+) -> bool {
+    let Some(cond) = &meta.cond else {
+        return false;
+    };
+    if meta.induction_vars.is_empty() {
+        return false;
+    }
+    for (init_e, step, iv_id) in meta.induction_vars.values() {
+        if *step <= 0 {
+            continue;
+        }
+        // Clamped non-negative init `max(qv + c, 0)` where `c <= 0`, `qv >= 0` against `iv <= qv` / `iv < qv + 1`.
+        if init_e.constant == 0
+            && init_e.terms.len() == 1
+            && init_e.terms[0].coeff == 1
+            && let Some(raw) = clamp_raw_lower.get(&init_e.terms[0].var_id)
+            && raw.terms.len() == 1
+            && raw.terms[0].coeff == 1
+            && raw.constant <= 0
+            && vars
+                .get(raw.terms[0].var_id)
+                .and_then(|v| v.min_val)
+                .is_some_and(|mn| mn >= 0)
+        {
+            let qv = raw.terms[0].var_id;
+            let lhs_iv = cond.lhs.constant == 0
+                && cond.lhs.terms.len() == 1
+                && cond.lhs.terms[0].var_id == *iv_id
+                && cond.lhs.terms[0].coeff == 1;
+            let rhs_q = cond.rhs.terms.len() == 1
+                && cond.rhs.terms[0].var_id == qv
+                && cond.rhs.terms[0].coeff == 1;
+            if lhs_iv
+                && rhs_q
+                && ((cond.op == CmpOp::Le && cond.rhs.constant >= 0)
+                    || (cond.op == CmpOp::Lt && cond.rhs.constant >= 1))
+            {
+                return true;
+            }
+        }
+        let lhs_init = expr_subst_var(&cond.lhs, *iv_id, init_e);
+        let rhs_init = expr_subst_var(&cond.rhs, *iv_id, init_e);
+        let diff = expr_sub(&rhs_init, &lhs_init);
+        match cond.op {
+            CmpOp::Lt if vars.expr_min_val(&diff).is_some_and(|m| m >= 1) => return true,
+            CmpOp::Le if vars.expr_min_val(&diff).is_some_and(|m| m >= 0) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn extract_max_trips(
+    meta: &LoopHeaderMeta,
+    vars: &VarTable,
+    clamp_raw_lower: &BTreeMap<u32, LinearExpr>,
+) -> Option<u64> {
+    let cond = meta.cond.as_ref()?;
+    let mut best: Option<u64> = None;
+
+    for (init_e, step, iv_id) in meta.induction_vars.values() {
+        if *step == 0 {
+            continue;
+        }
+        let diff_lr = expr_sub(&cond.lhs, &cond.rhs);
+        let iv_coeff: i64 = diff_lr
+            .terms
+            .iter()
+            .filter(|t| t.var_id == *iv_id)
+            .map(|t| t.coeff)
+            .sum();
+        if iv_coeff == 0 {
+            continue;
+        }
+
+        let (strict, gap_expr, step_abs) = if *step > 0 {
+            if iv_coeff == 1 && matches!(cond.op, CmpOp::Lt | CmpOp::Le) {
+                let lhs_init = expr_subst_var(&cond.lhs, *iv_id, init_e);
+                let rhs_init = expr_subst_var(&cond.rhs, *iv_id, init_e);
+                (
+                    cond.op == CmpOp::Lt,
+                    expr_sub(&rhs_init, &lhs_init),
+                    *step as u64,
+                )
+            } else if iv_coeff == -1 && matches!(cond.op, CmpOp::Gt | CmpOp::Ge) {
+                let lhs_init = expr_subst_var(&cond.lhs, *iv_id, init_e);
+                let rhs_init = expr_subst_var(&cond.rhs, *iv_id, init_e);
+                (
+                    cond.op == CmpOp::Gt,
+                    expr_sub(&lhs_init, &rhs_init),
+                    *step as u64,
+                )
+            } else {
+                continue;
+            }
+        } else {
+            let sa = step.unsigned_abs();
+            if iv_coeff == 1 && matches!(cond.op, CmpOp::Gt | CmpOp::Ge) {
+                let lhs_init = expr_subst_var(&cond.lhs, *iv_id, init_e);
+                let rhs_init = expr_subst_var(&cond.rhs, *iv_id, init_e);
+                (cond.op == CmpOp::Gt, expr_sub(&lhs_init, &rhs_init), sa)
+            } else if iv_coeff == -1 && matches!(cond.op, CmpOp::Lt | CmpOp::Le) {
+                let lhs_init = expr_subst_var(&cond.lhs, *iv_id, init_e);
+                let rhs_init = expr_subst_var(&cond.rhs, *iv_id, init_e);
+                (cond.op == CmpOp::Lt, expr_sub(&rhs_init, &lhs_init), sa)
+            } else {
+                continue;
+            }
+        };
+
+        let Some(max_gap) = expr_max_val_with_clamps(&gap_expr, vars, clamp_raw_lower) else {
+            continue;
+        };
+        let trips = if strict {
+            if max_gap <= 0 {
+                0
+            } else {
+                (max_gap as u64).div_ceil(step_abs)
+            }
+        } else if max_gap < 0 {
+            0
+        } else {
+            ((max_gap as u64) / step_abs).saturating_add(1)
+        };
+        best = Some(match best {
+            Some(cur) => cur.min(trips),
+            None => trips,
+        });
+    }
+    best
+}
+
+/// Computes an upper bound on `expr`, sharpening `-clamp_var` via `clamp_var >= raw` when
+/// `clamp_var = max(raw, 0)` (e.g. sliding-window `r1 - max(r1 - 7, 0) <= 7`).
+fn expr_max_val_with_clamps(
+    expr: &LinearExpr,
+    vars: &VarTable,
+    clamp_raw_lower: &BTreeMap<u32, LinearExpr>,
+) -> Option<i64> {
+    let direct = vars.expr_max_val(expr);
+    let mut tightened = expr.duplicate();
+    let mut changed = false;
+    for t in &expr.terms {
+        if t.coeff < 0
+            && let Some(raw) = clamp_raw_lower.get(&t.var_id)
+        {
+            tightened = expr_subst_var(&tightened, t.var_id, raw);
+            changed = true;
+        }
+    }
+    let from_clamp = if changed {
+        vars.expr_max_val(&tightened)
+    } else {
+        None
+    };
+    match (direct, from_clamp) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
+/// Evaluates a canonical natural loop (including nested inner loops) starting from `pre_header`,
+/// returning sound block-entry states for `loop_nodes` and the post-loop exit state.
+pub(super) fn summarize_natural_loop(
+    header_bb: usize,
+    loop_nodes: &BTreeSet<usize>,
+    pre_header: &BlockState,
+    ctx: &TransferCtx<'_>,
+) -> LoopSummaryResult {
+    let cfg = &ctx.lowered.cfg;
+    let meta = ctx.lowered.sites.loop_headers.get(&header_bb);
+    let trips = extract_loop_trip_bounds(
+        header_bb,
+        cfg,
+        meta,
+        &ctx.lowered.var_table,
+        &ctx.lowered.sites.clamp_raw_lower,
+    );
+    let (exit_bb, header_has_exit) = match cfg.loop_shapes.get(&header_bb) {
+        Some(CanonicalLoopShape::PreTested { exit_bb }) => (Some(*exit_bb), true),
+        Some(CanonicalLoopShape::BottomTested {
+            exit_bb,
+            header_has_exit,
+            ..
+        }) => (Some(*exit_bb), *header_has_exit),
+        _ => (None, false),
+    };
+
+    // Seed induction-variable integer ranges on a copy of `pre_header`.
+    let mut seeded_pre = pre_header.clone();
+    if let Some(m) = meta {
+        for (reg, (_, _, iv_id)) in &m.induction_vars {
+            if let Some((lo, hi)) = ctx.lowered.var_table.var_bounds(*iv_id) {
+                seeded_pre
+                    .int_ranges
+                    .insert(reg.clone(), IntRange::new(i128::from(lo), i128::from(hi)));
+            }
+        }
+    }
+
+    // 1. Exact small-trip bounded iteration (`max_trips <= 32`) for zero-loss accuracy.
+    if let Some(max_t) = trips.max_trips
+        && max_t <= EXACT_UNROLL_LIMIT
+    {
+        return summarize_by_exact_unroll(
+            header_bb,
+            loop_nodes,
+            exit_bb,
+            header_has_exit,
+            &seeded_pre,
+            trips.min_trips,
+            max_t,
+            ctx,
+        );
+    }
+
+    // 2. Large bounded or unbounded loop: closed-form recurrence summary + inductiveness verification.
+    summarize_by_recurrence(
+        header_bb,
+        loop_nodes,
+        exit_bb,
+        header_has_exit,
+        &seeded_pre,
+        trips,
+        ctx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn summarize_by_exact_unroll(
+    header_bb: usize,
+    loop_nodes: &BTreeSet<usize>,
+    exit_bb: Option<usize>,
+    header_has_exit: bool,
+    pre_header: &BlockState,
+    min_trips: u64,
+    max_trips: u64,
+    ctx: &TransferCtx<'_>,
+) -> LoopSummaryResult {
+    let mut inner_states: BTreeMap<usize, BlockState> = BTreeMap::new();
+    let mut cur_in = pre_header.clone();
+    let mut post_body_exit: Option<BlockState> = None;
+    let mut converged = true;
+
+    if max_trips == 0 {
+        inner_states.insert(header_bb, pre_header.clone());
+        let mut after_hdr = pre_header.clone();
+        eval_block_insts(header_bb, &mut after_hdr, ctx);
+        return LoopSummaryResult {
+            inner_states,
+            exit_state: Some(after_hdr),
+            converged: true,
+        };
+    }
+
+    for trip in 0..max_trips {
+        let pass = eval_loop_body_once(header_bb, loop_nodes, exit_bb, &cur_in, ctx);
+        converged &= pass.converged;
+        for (bb, st) in pass.block_in {
+            inner_states
+                .entry(bb)
+                .and_modify(|prev| *prev = BlockState::join(prev, &st))
+                .or_insert(st);
+        }
+        if let Some(ex) = pass.exit_edge
+            && (trip > 0 || !header_has_exit || min_trips == 0)
+        {
+            post_body_exit = Some(match post_body_exit {
+                Some(prev) => BlockState::join(&prev, &ex),
+                None => ex,
+            });
+        }
+        let Some(next_back) = pass.back_edge else {
+            break;
+        };
+        if header_has_exit {
+            let mut after_hdr = next_back.clone();
+            eval_block_insts(header_bb, &mut after_hdr, ctx);
+            post_body_exit = Some(match post_body_exit {
+                Some(prev) => BlockState::join(&prev, &after_hdr),
+                None => after_hdr,
+            });
+        }
+        if next_back == cur_in && trip + 1 >= min_trips.max(1) {
+            break;
+        }
+        cur_in = next_back;
+    }
+
+    if min_trips == 0 && header_has_exit {
+        let mut zero_exit = pre_header.clone();
+        eval_block_insts(header_bb, &mut zero_exit, ctx);
+        post_body_exit = Some(match post_body_exit {
+            Some(prev) => BlockState::join(&prev, &zero_exit),
+            None => zero_exit,
+        });
+    }
+
+    LoopSummaryResult {
+        inner_states,
+        exit_state: post_body_exit,
+        converged,
+    }
+}
+
+/// Rounding discipline for a closed-form additive/MMA recurrence fold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FoldRounding {
+    MmaF32Rz,
+    ScalarRz,
+    AllRn,
+    Directed(FloatRoundMode),
+}
+
+/// Parameters describing a verified per-iteration additive/MMA recurrence step.
+#[derive(Clone, Debug)]
+struct AdditiveFoldSpec {
+    step_abs_sum: Dy,
+    max_single_step_abs: Dy,
+    every_step_non_neg: bool,
+    every_step_non_pos: bool,
+    delta_unbounded: BTreeSet<String>,
+    delta_intrinsic_pos_inf: bool,
+    delta_intrinsic_neg_inf: bool,
+    delta_overflow_pos_inf: bool,
+    delta_overflow_neg_inf: bool,
+    delta_intrinsic_nan: bool,
+    delta_overflow_nan: bool,
+    steps_per_iter: u64,
+    rounding: FoldRounding,
+    fmt: FloatFormat,
+    extra_step_rel: Dy,
+    extra_step_abs: Dy,
+    allow_zero_int_init: bool,
+}
+
+/// Classification of a loop-carried float register across one iteration of a natural loop.
+#[derive(Clone, Debug)]
+enum LoopRecurrence {
+    /// Register updated solely via `max(r, cand)` or `min(r, cand)` (valid for any `T`, even `None`).
+    IdempotentMinMax {
+        is_max: bool,
+        nan_prop: bool,
+        fmt: FloatFormat,
+        cand: Box<FloatInterval>,
+    },
+    /// Register updated solely via `add`/`fma`/`mad`/`mma.sync` in must-execute blocks.
+    AdditiveFold(Box<AdditiveFoldSpec>),
+    /// Coupled online-softmax denominator `l = l * alpha + prob` (`alpha in [0, 1]`, `prob >= 0`).
+    OnlineSoftmaxDenom {
+        prob_hi: Dy,
+        prob_unbounded: BTreeSet<String>,
+        valid_lb_one: bool,
+        fmt: FloatFormat,
+        ftz: bool,
+    },
+    /// Coupled online-softmax numerator `o = o * alpha + c` (`alpha in [0, 1]`, finite `c`).
+    OnlineSoftmaxAccum {
+        step_abs_max: Dy,
+        unbounded: BTreeSet<String>,
+        fmt: FloatFormat,
+        ftz: bool,
+    },
+}
+
+/// Computes blocks inside `loop_nodes` that strictly must execute on every back-edge iteration
+/// (dominating every reachable latch of `header_bb`) and lie outside any nested inner loop.
+fn must_exec_blocks(header_bb: usize, loop_nodes: &BTreeSet<usize>, cfg: &Cfg) -> BTreeSet<usize> {
+    // 1. Collect blocks reachable from `header_bb` inside `loop_nodes` without re-entering `header_bb`.
+    let mut reachable: BTreeSet<usize> = BTreeSet::new();
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    if loop_nodes.contains(&header_bb) {
+        reachable.insert(header_bb);
+        queue.push_back(header_bb);
+    }
+    while let Some(bb) = queue.pop_front() {
+        for succ in cfg.blocks[bb].successors() {
+            if succ == header_bb || !loop_nodes.contains(&succ) {
+                continue;
+            }
+            if reachable.insert(succ) {
+                queue.push_back(succ);
+            }
+        }
+    }
+
+    let latches: Vec<usize> = reachable
+        .iter()
+        .copied()
+        .filter(|&bb| cfg.back_edges.contains(&(bb, header_bb)))
+        .collect();
+    if latches.is_empty() {
+        return BTreeSet::new();
+    }
+
+    // 2. Identify all blocks belonging to any nested inner loop inside `loop_nodes`.
+    let mut nested_blocks: BTreeSet<usize> = BTreeSet::new();
+    for (&other_hdr, other_nodes) in &cfg.loops {
+        if other_hdr != header_bb && loop_nodes.contains(&other_hdr) {
+            nested_blocks.extend(other_nodes.iter().copied());
+        }
+    }
+
+    // 3. Build intra-loop predecessors (ignoring edges back into `header_bb` or exiting `loop_nodes`).
+    let mut preds: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &bb in &reachable {
+        for succ in cfg.blocks[bb].successors() {
+            if succ == header_bb || !reachable.contains(&succ) {
+                continue;
+            }
+            preds.entry(succ).or_default().push(bb);
+        }
+    }
+
+    // 4. Iterative dominators inside `reachable` rooted at `header_bb`.
+    let mut dom: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for &bb in &reachable {
+        if bb == header_bb {
+            let mut s = BTreeSet::new();
+            s.insert(header_bb);
+            dom.insert(bb, s);
+        } else {
+            dom.insert(bb, reachable.clone());
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &bb in &reachable {
+            if bb == header_bb {
+                continue;
+            }
+            let Some(p_list) = preds.get(&bb) else {
+                continue;
+            };
+            let mut iter = p_list.iter();
+            let Some(&first_p) = iter.next() else {
+                continue;
+            };
+            let mut new_dom = dom.get(&first_p).cloned().unwrap_or_default();
+            for &p in iter {
+                if let Some(p_dom) = dom.get(&p) {
+                    new_dom.retain(|n| p_dom.contains(n));
+                }
+            }
+            new_dom.insert(bb);
+            if dom.get(&bb) != Some(&new_dom) {
+                dom.insert(bb, new_dom);
+                changed = true;
+            }
+        }
+    }
+
+    // 5. Intersect `dom[latch]` over all latches and exclude nested-inner-loop blocks.
+    let mut must = dom.get(&latches[0]).cloned().unwrap_or_default();
+    for &l in &latches[1..] {
+        if let Some(l_dom) = dom.get(&l) {
+            must.retain(|n| l_dom.contains(n));
+        }
+    }
+    must.retain(|n| !nested_blocks.contains(n));
+    must
+}
+
+#[allow(clippy::too_many_arguments)]
+fn summarize_by_recurrence(
+    header_bb: usize,
+    loop_nodes: &BTreeSet<usize>,
+    exit_bb: Option<usize>,
+    header_has_exit: bool,
+    pre_header: &BlockState,
+    trips: LoopTripBounds,
+    ctx: &TransferCtx<'_>,
+) -> LoopSummaryResult {
+    let modified = collect_modified_regs(loop_nodes, ctx);
+    let mut converged = true;
+
+    // Run an initial probe pass from `pre_header` to discover candidate recurrences.
+    let probe = eval_loop_body_once(header_bb, loop_nodes, exit_bb, pre_header, ctx);
+    converged &= probe.converged;
+    let mut recurrences = detect_loop_recurrences(
+        header_bb,
+        loop_nodes,
+        pre_header,
+        &probe.block_in,
+        &modified,
+        trips,
+        ctx,
+    );
+
+    // Construct candidate post-T / header-invariant bounds from `recurrences` and run
+    // widening for all non-summarized registers & shared memory, verifying inductiveness.
+    let mut header_st = pre_header.clone();
+    let mut exit_body_st = probe
+        .back_edge
+        .clone()
+        .unwrap_or_else(|| pre_header.clone());
+
+    apply_recurrence_bounds(&mut header_st, pre_header, &recurrences, trips, false);
+    apply_recurrence_bounds(&mut exit_body_st, pre_header, &recurrences, trips, true);
+
+    let mut final_inner = probe.block_in;
+    let mut converged_rec = false;
+    for _pass in 0..8 {
+        let eval_pass = eval_loop_body_once(header_bb, loop_nodes, exit_bb, &header_st, ctx);
+        converged &= eval_pass.converged;
+        final_inner = eval_pass.block_in.clone();
+        let Some(back_st) = eval_pass.back_edge else {
+            converged_rec = true;
+            break;
+        };
+
+        // Re-check recurrence operands under the widened `header_st` (post-fixpoint soundness gate).
+        let rechecked = detect_loop_recurrences(
+            header_bb,
+            loop_nodes,
+            pre_header,
+            &eval_pass.block_in,
+            &modified,
+            trips,
+            ctx,
+        );
+        let mut invalidated = Vec::new();
+        for (reg, old_rec) in &recurrences {
+            match rechecked.get(reg) {
+                Some(new_rec) if recurrence_subsumed(new_rec, old_rec) => {}
+                _ => invalidated.push(reg.clone()),
+            }
+        }
+        for reg in invalidated {
+            recurrences.remove(&reg);
+        }
+
+        let mut next_header = header_st.clone();
+        let mut changed = false;
+        // Widen all modified registers that do NOT have a verified closed-form recurrence.
+        for reg in &modified {
+            if recurrences.contains_key(reg) {
+                continue;
+            }
+            match back_st.regs.get(reg) {
+                Some(inc) => {
+                    let updated = match header_st.regs.get(reg) {
+                        Some(prev) => RegVal::widen_loop(prev, inc),
+                        None => inc.clone(),
+                    };
+                    if next_header.regs.get(reg) != Some(&updated) {
+                        next_header.regs.insert(reg.clone(), updated);
+                        changed = true;
+                    }
+                }
+                None => {
+                    if header_st.regs.get(reg) != Some(&RegVal::Unknown)
+                        && header_st.regs.contains_key(reg)
+                    {
+                        next_header.regs.insert(reg.clone(), RegVal::Unknown);
+                        changed = true;
+                    }
+                }
+            }
+            match back_st.int_ranges.get(reg).copied() {
+                Some(inc_i) => {
+                    let updated = match header_st.int_ranges.get(reg).copied() {
+                        Some(prev) => IntRange::widen_loop(prev, inc_i),
+                        None => inc_i,
+                    };
+                    if next_header.int_ranges.get(reg) != Some(&updated) {
+                        next_header.int_ranges.insert(reg.clone(), updated);
+                        changed = true;
+                    }
+                }
+                None => {
+                    if next_header.int_ranges.remove(reg).is_some() {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        // Preserve tags, cross-lane sets, and widened shared-memory slices across back-edge.
+        let joined_aux = BlockState::widen_loop(&header_st, &back_st);
+        if next_header.tags != joined_aux.tags {
+            next_header.tags = joined_aux.tags;
+            changed = true;
+        }
+        if next_header.from_cross_lane != joined_aux.from_cross_lane {
+            next_header.from_cross_lane = joined_aux.from_cross_lane;
+            changed = true;
+        }
+        if next_header.smem != joined_aux.smem {
+            next_header.smem = joined_aux.smem;
+            changed = true;
+        }
+
+        // Re-apply surviving verified closed-form summaries.
+        apply_recurrence_bounds(&mut next_header, pre_header, &recurrences, trips, false);
+        exit_body_st = back_st;
+        apply_recurrence_bounds(&mut exit_body_st, pre_header, &recurrences, trips, true);
+
+        if !changed && next_header == header_st {
+            converged_rec = true;
+            break;
+        }
+        header_st = next_header;
+    }
+
+    if !converged_rec {
+        // Fail closed to top (`RegVal::Unknown` + tainted modified shared-memory slices) and run
+        // one final sound body pass so inner states and exit state remain strictly over-approximating.
+        recurrences.clear();
+        for reg in &modified {
+            header_st.regs.insert(reg.clone(), RegVal::Unknown);
+            header_st.int_ranges.remove(reg);
+            header_st.tags.remove(reg);
+        }
+        header_st.smem.taint_changed_slices(&pre_header.smem);
+        let fallback_pass = eval_loop_body_once(header_bb, loop_nodes, exit_bb, &header_st, ctx);
+        converged &= fallback_pass.converged;
+        final_inner = fallback_pass.block_in;
+        exit_body_st = fallback_pass.back_edge.unwrap_or(header_st);
+    }
+
+    // Finalize exit state from `exit_body_st` (and `pre_header` if `min_trips == 0`).
+    let mut exit_state = if header_has_exit {
+        let mut post_hdr = exit_body_st.clone();
+        eval_block_insts(header_bb, &mut post_hdr, ctx);
+        if trips.min_trips == 0 {
+            let mut zero_hdr = pre_header.clone();
+            eval_block_insts(header_bb, &mut zero_hdr, ctx);
+            Some(BlockState::join(&zero_hdr, &post_hdr))
+        } else {
+            Some(post_hdr)
+        }
+    } else {
+        Some(exit_body_st)
+    };
+    if let Some(ex) = &mut exit_state {
+        apply_recurrence_bounds(ex, pre_header, &recurrences, trips, trips.min_trips >= 1);
+    }
+
+    LoopSummaryResult {
+        inner_states: final_inner,
+        exit_state,
+        converged,
+    }
+}
+
+fn recurrence_subsumed(new_rec: &LoopRecurrence, old_rec: &LoopRecurrence) -> bool {
+    match (new_rec, old_rec) {
+        (
+            LoopRecurrence::IdempotentMinMax {
+                is_max: m1,
+                nan_prop: n1,
+                fmt: f1,
+                cand: c1,
+            },
+            LoopRecurrence::IdempotentMinMax {
+                is_max: m2,
+                nan_prop: n2,
+                fmt: f2,
+                cand: c2,
+            },
+        ) => m1 == m2 && n1 == n2 && f1 == f2 && float_interval_subsumed(c1, c2),
+        (LoopRecurrence::AdditiveFold(a1), LoopRecurrence::AdditiveFold(a2)) => {
+            a1.step_abs_sum <= a2.step_abs_sum
+                && a1.max_single_step_abs <= a2.max_single_step_abs
+                && (a1.every_step_non_neg || !a2.every_step_non_neg)
+                && (a1.every_step_non_pos || !a2.every_step_non_pos)
+                && a1.delta_unbounded.is_subset(&a2.delta_unbounded)
+                && (!a1.delta_intrinsic_pos_inf || a2.delta_intrinsic_pos_inf)
+                && (!a1.delta_intrinsic_neg_inf || a2.delta_intrinsic_neg_inf)
+                && (!a1.delta_overflow_pos_inf
+                    || a2.delta_overflow_pos_inf
+                    || a2.delta_intrinsic_pos_inf)
+                && (!a1.delta_overflow_neg_inf
+                    || a2.delta_overflow_neg_inf
+                    || a2.delta_intrinsic_neg_inf)
+                && (!a1.delta_intrinsic_nan || a2.delta_intrinsic_nan)
+                && (!a1.delta_overflow_nan || a2.delta_overflow_nan || a2.delta_intrinsic_nan)
+                && a1.steps_per_iter == a2.steps_per_iter
+                && a1.rounding == a2.rounding
+                && a1.fmt == a2.fmt
+                && a1.extra_step_rel <= a2.extra_step_rel
+                && a1.extra_step_abs <= a2.extra_step_abs
+        }
+        (
+            LoopRecurrence::OnlineSoftmaxDenom {
+                prob_hi: p1,
+                prob_unbounded: u1,
+                valid_lb_one: v1,
+                fmt: f1,
+                ftz: ftz1,
+            },
+            LoopRecurrence::OnlineSoftmaxDenom {
+                prob_hi: p2,
+                prob_unbounded: u2,
+                valid_lb_one: v2,
+                fmt: f2,
+                ftz: ftz2,
+            },
+        ) => *p1 <= *p2 && (*v1 || !*v2) && u1.is_subset(u2) && f1 == f2 && ftz1 == ftz2,
+        (
+            LoopRecurrence::OnlineSoftmaxAccum {
+                step_abs_max: s1,
+                unbounded: u1,
+                fmt: f1,
+                ftz: ftz1,
+            },
+            LoopRecurrence::OnlineSoftmaxAccum {
+                step_abs_max: s2,
+                unbounded: u2,
+                fmt: f2,
+                ftz: ftz2,
+            },
+        ) => *s1 <= *s2 && u1.is_subset(u2) && f1 == f2 && ftz1 == ftz2,
+        _ => false,
+    }
+}
+
+fn float_interval_subsumed(inner: &FloatInterval, outer: &FloatInterval) -> bool {
+    if (inner.intrinsic_nan && !outer.intrinsic_nan)
+        || (inner.overflow_nan && !(outer.overflow_nan || outer.intrinsic_nan))
+        || (inner.intrinsic_pos_inf && !outer.intrinsic_pos_inf)
+        || (inner.overflow_pos_inf && !(outer.overflow_pos_inf || outer.intrinsic_pos_inf))
+        || (inner.intrinsic_neg_inf && !outer.intrinsic_neg_inf)
+        || (inner.overflow_neg_inf && !(outer.overflow_neg_inf || outer.intrinsic_neg_inf))
+        || !inner.unbounded_params.is_subset(&outer.unbounded_params)
+    {
+        return false;
+    }
+    match (inner.finite_range, outer.finite_range) {
+        (None, _) => true,
+        (Some((il, ih)), Some((ol, oh))) => il >= ol && ih <= oh,
+        (Some(_), None) => false,
+    }
+}
+
+fn pre_header_float_est(
+    pre_header: &BlockState,
+    reg: &str,
+    fmt: FloatFormat,
+    allow_zero_int: bool,
+) -> Option<FloatInterval> {
+    match (fmt, pre_header.regs.get(reg)) {
+        (
+            FloatFormat::F32,
+            Some(RegVal::Scalar {
+                fmt: FloatFormat::F32,
+                est,
+            }),
+        ) => Some(est.clone()),
+        (
+            FloatFormat::F64,
+            Some(RegVal::Scalar {
+                fmt: FloatFormat::F64,
+                est,
+            }),
+        ) => Some(est.clone()),
+        (
+            FloatFormat::F16,
+            Some(RegVal::Packed {
+                dtype: SpecDType::F16,
+                est,
+            }),
+        ) => Some(est.clone()),
+        (
+            FloatFormat::Bf16,
+            Some(RegVal::Packed {
+                dtype: SpecDType::Bf16,
+                est,
+            }),
+        ) => Some(est.clone()),
+        (FloatFormat::F16, _)
+            if allow_zero_int
+                && pre_header.int_ranges.get(reg) == Some(&IntRange { lo: 0, hi: 0 }) =>
+        {
+            Some(FloatInterval::finite_interval(Dy::ZERO, Dy::ZERO))
+        }
+        _ => None,
+    }
+}
+
+fn apply_recurrence_bounds(
+    target: &mut BlockState,
+    pre_header: &BlockState,
+    recurrences: &BTreeMap<String, LoopRecurrence>,
+    trips: LoopTripBounds,
+    at_exit: bool,
+) {
+    let min_t = if at_exit { trips.min_trips } else { 0 };
+    for (reg, rec) in recurrences {
+        let computed = match rec {
+            LoopRecurrence::IdempotentMinMax {
+                is_max,
+                nan_prop,
+                fmt,
+                cand,
+            } => {
+                let Some(r0) = pre_header_float_est(pre_header, reg, *fmt, false) else {
+                    continue;
+                };
+                let after_one = eval_minmax_est(&r0, cand, *is_max, *nan_prop);
+                let est = if min_t >= 1 {
+                    after_one
+                } else {
+                    FloatInterval::join(&r0, &after_one)
+                };
+                wrap_float_reg(*fmt, est)
+            }
+            LoopRecurrence::AdditiveFold(spec) => {
+                let Some(max_t) = trips.max_trips else {
+                    continue;
+                };
+                let Some(r0) =
+                    pre_header_float_est(pre_header, reg, spec.fmt, spec.allow_zero_int_init)
+                else {
+                    continue;
+                };
+                let est = compute_additive_fold_bound(&r0, max_t, spec);
+                wrap_float_reg(spec.fmt, est)
+            }
+            LoopRecurrence::OnlineSoftmaxDenom {
+                prob_hi,
+                prob_unbounded,
+                valid_lb_one,
+                fmt,
+                ftz,
+            } => {
+                let Some(max_t) = trips.max_trips else {
+                    continue;
+                };
+                let Some(r0) = pre_header_float_est(pre_header, reg, *fmt, false) else {
+                    continue;
+                };
+                let (_, eta_rn) = fmt.round_error_rn();
+                let eta = if *ftz {
+                    eta_rn.max(fmt.min_pos_normal())
+                } else {
+                    eta_rn
+                };
+                let r0_hi = r0.finite_range.map_or(Dy::ZERO, |(_, h)| h.max(Dy::ZERO));
+                let t_dy = Dy::normalize(i128::from(max_t), 0);
+                let hi = r0_hi.add_up(Dy::from_int(2).mul_up(t_dy).mul_up(prob_hi.add_up(eta)));
+                let lo = if *valid_lb_one {
+                    if min_t >= 1 {
+                        Dy::ONE
+                    } else {
+                        r0.finite_range
+                            .map_or(Dy::ZERO, |(l, _)| l.max(Dy::ZERO).min(Dy::ONE))
+                    }
+                } else {
+                    Dy::ZERO
+                };
+                let mut est = FloatInterval::finite_interval(lo, hi.max(lo));
+                est.unbounded_params = r0.unbounded_params.union(prob_unbounded).cloned().collect();
+                wrap_float_reg(
+                    *fmt,
+                    est.clamp_to_format_overflow(*fmt, FloatRoundMode::Rn, false),
+                )
+            }
+            LoopRecurrence::OnlineSoftmaxAccum {
+                step_abs_max,
+                unbounded,
+                fmt,
+                ftz,
+            } => {
+                let Some(max_t) = trips.max_trips else {
+                    continue;
+                };
+                let Some(r0) = pre_header_float_est(pre_header, reg, *fmt, false) else {
+                    continue;
+                };
+                let (_, eta_rn) = fmt.round_error_rn();
+                let eta = if *ftz {
+                    eta_rn.max(fmt.min_pos_normal())
+                } else {
+                    eta_rn
+                };
+                let r0_mag = r0
+                    .finite_range
+                    .map_or(Dy::ZERO, |(l, h)| range_abs_max(l, h));
+                let t_dy = Dy::normalize(i128::from(max_t), 0);
+                let hi = r0_mag.add_up(
+                    Dy::from_int(2)
+                        .mul_up(t_dy)
+                        .mul_up(step_abs_max.add_up(eta)),
+                );
+                let mut est = FloatInterval::finite_interval(hi.neg(), hi);
+                est.unbounded_params = r0.unbounded_params.union(unbounded).cloned().collect();
+                wrap_float_reg(
+                    *fmt,
+                    est.clamp_to_format_overflow(*fmt, FloatRoundMode::Rn, false),
+                )
+            }
+        };
+        target.regs.insert(reg.clone(), computed);
+    }
+}
+
+fn compute_additive_fold_bound(
+    r0: &FloatInterval,
+    max_t: u64,
+    spec: &AdditiveFoldSpec,
+) -> FloatInterval {
+    let unbounded_params: BTreeSet<String> = r0
+        .unbounded_params
+        .union(&spec.delta_unbounded)
+        .cloned()
+        .collect();
+    let mut out = FloatInterval {
+        finite_range: None,
+        intrinsic_pos_inf: r0.intrinsic_pos_inf || spec.delta_intrinsic_pos_inf,
+        intrinsic_neg_inf: r0.intrinsic_neg_inf || spec.delta_intrinsic_neg_inf,
+        overflow_pos_inf: r0.overflow_pos_inf || spec.delta_overflow_pos_inf,
+        overflow_neg_inf: r0.overflow_neg_inf || spec.delta_overflow_neg_inf,
+        intrinsic_nan: r0.intrinsic_nan || spec.delta_intrinsic_nan,
+        overflow_nan: r0.overflow_nan || spec.delta_overflow_nan,
+        unbounded_params,
+        is_neg_sentinel: false,
+    };
+    if out.intrinsic_pos_inf && out.intrinsic_neg_inf {
+        out.intrinsic_nan = true;
+    } else if out.may_pos_inf() && out.may_neg_inf() {
+        out.mark_overflow_nan();
+    }
+    let Some((r0_lo, r0_hi)) = r0.finite_range else {
+        out.enforce_invariants();
+        return out;
+    };
+
+    let r0_mag = range_abs_max(r0_lo, r0_hi);
+    let t_max = Dy::normalize(i128::from(max_t), 0);
+    let steps_per_iter = spec.steps_per_iter.max(1);
+    let steps_per_iter_dy = Dy::normalize(i128::from(steps_per_iter), 0);
+    let total_steps = max_t.saturating_mul(steps_per_iter);
+    let total_steps_dy = Dy::normalize(i128::from(total_steps), 0);
+
+    let mag = match spec.rounding {
+        FoldRounding::MmaF32Rz | FoldRounding::ScalarRz => {
+            // Towards-zero truncation never exceeds the exact real magnitude sum.
+            r0_mag.add_up(t_max.mul_up(spec.step_abs_sum))
+        }
+        FoldRounding::AllRn => {
+            let (u_rn, eta_rn) = spec.fmt.round_error_rn();
+            let eff_u = u_rn.add_up(spec.extra_step_rel);
+            let eff_eta = eta_rn.add_up(spec.extra_step_abs);
+            let lin_mag = r0_mag.add_up(
+                Dy::from_int(2)
+                    .mul_up(total_steps_dy)
+                    .mul_up(spec.max_single_step_abs.add_up(eff_eta)),
+            );
+            if total_steps <= 1_000_000 {
+                let geom_mag = r0_mag
+                    .add_up(
+                        t_max.mul_up(spec.step_abs_sum.add_up(steps_per_iter_dy.mul_up(eff_eta))),
+                    )
+                    .mul_up(Dy::ONE.add_up(eff_u).pow_up(total_steps));
+                geom_mag.min(lin_mag)
+            } else {
+                lin_mag
+            }
+        }
+        FoldRounding::Directed(_) => {
+            let (u_dir, eta_dir) = spec.fmt.round_error_rz();
+            let eff_u = u_dir.add_up(spec.extra_step_rel);
+            let eff_eta = eta_dir.add_up(spec.extra_step_abs);
+            r0_mag
+                .add_up(t_max.mul_up(spec.step_abs_sum.add_up(steps_per_iter_dy.mul_up(eff_eta))))
+                .mul_up(Dy::ONE.add_up(eff_u).pow_up(total_steps))
+        }
+    };
+
+    let (lo, hi) = if r0_lo >= Dy::ZERO && spec.every_step_non_neg {
+        (r0_lo, mag)
+    } else if r0_hi <= Dy::ZERO && spec.every_step_non_pos {
+        (mag.neg(), r0_hi)
+    } else {
+        (mag.neg(), mag)
+    };
+
+    let final_mode = match spec.rounding {
+        FoldRounding::MmaF32Rz | FoldRounding::AllRn => FloatRoundMode::Rn,
+        FoldRounding::ScalarRz => FloatRoundMode::Rz,
+        FoldRounding::Directed(m) => m,
+    };
+    out.finite_range = Some((lo.cap_down(MAX_MANTISSA_BITS), hi.cap_up(MAX_MANTISSA_BITS)));
+    out.clamp_to_format_overflow(spec.fmt, final_mode, false)
+}
+
+/// Inspects instructions in `loop_nodes` against `block_in` states to detect closed-form
+/// recurrences (`IdempotentMinMax`, `OnlineSoftmaxDenom`, `OnlineSoftmaxAccum`, `AdditiveFold`).
+fn detect_loop_recurrences(
+    header_bb: usize,
+    loop_nodes: &BTreeSet<usize>,
+    pre_header: &BlockState,
+    block_in: &BTreeMap<usize, BlockState>,
+    modified: &BTreeSet<String>,
+    trips: LoopTripBounds,
+    ctx: &TransferCtx<'_>,
+) -> BTreeMap<String, LoopRecurrence> {
+    let cfg = &ctx.lowered.cfg;
+    let must_exec = must_exec_blocks(header_bb, loop_nodes, cfg);
+    let mut out = BTreeMap::new();
+
+    // Collect every instruction writing each modified register inside `loop_nodes`.
+    let mut writes: BTreeMap<String, Vec<(usize, &PtxInst)>> = BTreeMap::new();
+    for &bb in loop_nodes {
+        for inst in cfg.blocks[bb].insts(&ctx.lowered.entry) {
+            if let Some(dst_op) = inst.operands.first() {
+                for r in collect_dst_reg_names(dst_op) {
+                    if modified.contains(r) {
+                        writes.entry(r.to_string()).or_default().push((bb, inst));
+                    }
+                }
+            }
+        }
+    }
+
+    // Build exact per-block instruction pre-states by replaying `block_in[bb]`.
+    let mut pre_inst_states: BTreeMap<(usize, u32), BlockState> = BTreeMap::new();
+    for &bb in loop_nodes {
+        let Some(mut st) = block_in.get(&bb).cloned() else {
+            continue;
+        };
+        for inst in cfg.blocks[bb].insts(&ctx.lowered.entry) {
+            pre_inst_states.insert((bb, inst.site_id), st.clone());
+            transfer_inst(inst, &mut st, ctx);
+        }
+    }
+
+    // Pass 1: Detect `IdempotentMinMax` recurrences first so softmax denominator analysis can
+    // verify whether `m_old` is a running `max` accumulator.
+    for (reg, reg_writes) in &writes {
+        if reg_writes.is_empty()
+            || !pre_header.regs.contains_key(reg)
+            || reg_writes.iter().any(|(_, i)| i.guard.is_some())
+            || !reg_writes.iter().all(|(bb, _)| must_exec.contains(bb))
+        {
+            continue;
+        }
+        if let Some(rec) = try_detect_minmax_recurrence(
+            reg,
+            reg_writes,
+            &writes,
+            pre_header,
+            &pre_inst_states,
+            &must_exec,
+        ) {
+            out.insert(reg.clone(), rec);
+        }
+    }
+
+    if trips.max_trips.is_none() {
+        return out;
+    }
+
+    // Pass 2: Detect bounded-trip softmax and additive/MMA fold recurrences.
+    let detected_minmax = out.clone();
+    for (reg, reg_writes) in &writes {
+        if out.contains_key(reg)
+            || reg_writes.is_empty()
+            || reg_writes.iter().any(|(_, i)| i.guard.is_some())
+            || !reg_writes.iter().all(|(bb, _)| must_exec.contains(bb))
+        {
+            continue;
+        }
+        let has_init = pre_header.regs.contains_key(reg)
+            || pre_header.int_ranges.get(reg) == Some(&IntRange { lo: 0, hi: 0 });
+        if !has_init {
+            continue;
+        }
+
+        if let Some(rec) = try_detect_softmax_recurrence(
+            reg,
+            reg_writes,
+            pre_header,
+            &pre_inst_states,
+            &detected_minmax,
+            modified,
+            ctx,
+        ) {
+            out.insert(reg.clone(), rec);
+            continue;
+        }
+
+        if let Some(rec) =
+            try_detect_additive_recurrence(reg, reg_writes, pre_header, &pre_inst_states)
+        {
+            out.insert(reg.clone(), rec);
+        }
+    }
+
+    out
+}
+
+fn try_detect_minmax_recurrence(
+    reg: &str,
+    reg_writes: &[(usize, &PtxInst)],
+    all_writes: &BTreeMap<String, Vec<(usize, &PtxInst)>>,
+    pre_header: &BlockState,
+    pre_inst_states: &BTreeMap<(usize, u32), BlockState>,
+    must_exec: &BTreeSet<usize>,
+) -> Option<LoopRecurrence> {
+    if reg_writes.len() != 1 {
+        return None;
+    }
+    let (bb, inst) = reg_writes[0];
+    let (op_bb, op_inst) = if inst.opcode == "mov"
+        && let Some(Operand::Reg(src)) = inst.operands.get(1)
+        && let Some(src_writes) = all_writes.get(src)
+        && src_writes.len() == 1
+    {
+        src_writes[0]
+    } else {
+        (bb, inst)
+    };
+    if !must_exec.contains(&op_bb) || op_inst.guard.is_some() {
+        return None;
+    }
+    if !matches!(op_inst.opcode.as_str(), "max" | "min") || !is_float_inst(op_inst) {
+        return None;
+    }
+    let fmt = inst_float_format(op_inst);
+    pre_header_float_est(pre_header, reg, fmt, false)?;
+    let st = pre_inst_states.get(&(op_bb, op_inst.site_id))?;
+    let (a, b) = (op_inst.operands.get(1)?, op_inst.operands.get(2)?);
+    let cand_op = if matches!(a, Operand::Reg(r) if r == reg) {
+        b
+    } else if matches!(b, Operand::Reg(r) if r == reg) {
+        a
+    } else {
+        return None;
+    };
+    let cand = eval_float_operand(cand_op, fmt, st);
+    Some(LoopRecurrence::IdempotentMinMax {
+        is_max: op_inst.opcode == "max",
+        nan_prop: op_inst.has_modifier("NaN"),
+        fmt,
+        cand: Box::new(cand),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_detect_softmax_recurrence(
+    reg: &str,
+    reg_writes: &[(usize, &PtxInst)],
+    pre_header: &BlockState,
+    pre_inst_states: &BTreeMap<(usize, u32), BlockState>,
+    detected_minmax: &BTreeMap<String, LoopRecurrence>,
+    modified: &BTreeSet<String>,
+    ctx: &TransferCtx<'_>,
+) -> Option<LoopRecurrence> {
+    if reg_writes.len() != 1 {
+        return None;
+    }
+    let (bb, inst) = reg_writes[0];
+    if !matches!(inst.opcode.as_str(), "fma" | "mad")
+        || !is_float_inst(inst)
+        || inst_round_mode(inst) != FloatRoundMode::Rn
+    {
+        return None;
+    }
+    let fmt = inst_float_format(inst);
+    let ftz = inst.has_modifier("ftz");
+    let Some(RegVal::Scalar {
+        fmt: r0_fmt,
+        est: r0_est,
+    }) = pre_header.regs.get(reg)
+    else {
+        return None;
+    };
+    if *r0_fmt != fmt || !r0_est.is_strictly_finite() {
+        return None;
+    }
+
+    let st = pre_inst_states.get(&(bb, inst.site_id))?;
+    let (a, b, c) = (
+        inst.operands.get(1)?,
+        inst.operands.get(2)?,
+        inst.operands.get(3)?,
+    );
+    let alpha_reg = match (a, b) {
+        (Operand::Reg(ra), Operand::Reg(rb)) if ra == reg && rb != reg => rb.as_str(),
+        (Operand::Reg(ra), Operand::Reg(rb)) if rb == reg && ra != reg => ra.as_str(),
+        _ => return None,
+    };
+    if matches!(c, Operand::Reg(rc) if rc == reg) {
+        return None;
+    }
+    let Some(SoftmaxTag::Alpha { m_new: m_a }) = st.tags.get(alpha_reg) else {
+        return None;
+    };
+    let alpha_est = eval_float_operand(&Operand::Reg(alpha_reg.to_string()), fmt, st);
+    if !alpha_est.is_strictly_finite()
+        || !alpha_est
+            .finite_range
+            .is_some_and(|(alo, ahi)| alo >= Dy::ZERO && ahi <= Dy::ONE)
+    {
+        return None;
+    }
+
+    let c_est = eval_float_operand(c, fmt, st);
+    if !c_est.is_strictly_finite() {
+        return None;
+    }
+    let merged_unbounded: BTreeSet<String> = alpha_est
+        .unbounded_params
+        .union(&c_est.unbounded_params)
+        .cloned()
+        .collect();
+
+    if r0_est.non_neg()
+        && let Operand::Reg(rc) = c
+        && let Some(SoftmaxTag::Prob {
+            m_new: m_p,
+            covered_scores,
+            covered_shfl_masks,
+        }) = st.tags.get(rc)
+        && m_a == m_p
+        && prob_covers_max_of(m_p, covered_scores, covered_shfl_masks, st)
+    {
+        let (_, p_hi) = c_est.finite_range?;
+        let m_old_is_running_max = match st.tags.get(m_a) {
+            Some(SoftmaxTag::MaxOf {
+                m_old: Some(m_old_reg),
+                ..
+            }) => {
+                !modified.contains(m_old_reg)
+                    || matches!(
+                        detected_minmax.get(m_old_reg),
+                        Some(LoopRecurrence::IdempotentMinMax { is_max: true, .. })
+                    )
+            }
+            _ => false,
+        };
+        let m_old_st = if m_old_is_running_max { pre_header } else { st };
+        let valid_lb_one = online_softmax_l_init_valid(r0_est, m_a, fmt, st, m_old_st, ctx);
+        return Some(LoopRecurrence::OnlineSoftmaxDenom {
+            prob_hi: p_hi.max(Dy::ZERO),
+            prob_unbounded: merged_unbounded,
+            valid_lb_one,
+            fmt,
+            ftz,
+        });
+    }
+
+    let (clo, chi) = c_est.finite_range?;
+    Some(LoopRecurrence::OnlineSoftmaxAccum {
+        step_abs_max: range_abs_max(clo, chi),
+        unbounded: merged_unbounded,
+        fmt,
+        ftz,
+    })
+}
+
+fn try_detect_additive_recurrence(
+    reg: &str,
+    reg_writes: &[(usize, &PtxInst)],
+    pre_header: &BlockState,
+    pre_inst_states: &BTreeMap<(usize, u32), BlockState>,
+) -> Option<LoopRecurrence> {
+    let all_mma = reg_writes.iter().all(|(_, i)| i.opcode == "mma");
+    if !all_mma && reg_writes.len() != 1 {
+        return None;
+    }
+
+    let mut step_abs_sum = Dy::ZERO;
+    let mut max_single_step_abs = Dy::ZERO;
+    let mut every_step_non_neg = true;
+    let mut every_step_non_pos = true;
+    let mut delta_unbounded = BTreeSet::new();
+    let mut delta_intrinsic_pos_inf = false;
+    let mut delta_intrinsic_neg_inf = false;
+    let mut delta_overflow_pos_inf = false;
+    let mut delta_overflow_neg_inf = false;
+    let mut delta_intrinsic_nan = false;
+    let mut delta_overflow_nan = false;
+    let mut steps_per_iter = 0u64;
+    let mut fmt_opt: Option<FloatFormat> = None;
+    let mut rounding_opt: Option<FoldRounding> = None;
+    let mut extra_rel = Dy::ZERO;
+    let mut extra_abs = Dy::ZERO;
+
+    for &(bb, inst) in reg_writes {
+        let st = pre_inst_states.get(&(bb, inst.site_id))?;
+        let op = inst.opcode.as_str();
+        if op == "mma" {
+            let (kind, out_is_f16) = detect_mma_kind(inst)?;
+            let out_fmt = if out_is_f16 {
+                FloatFormat::F16
+            } else {
+                FloatFormat::F32
+            };
+            if let Some(f) = fmt_opt
+                && f != out_fmt
+            {
+                return None;
+            }
+            fmt_opt = Some(out_fmt);
+            let step_rounding = if out_is_f16 {
+                FoldRounding::AllRn
+            } else {
+                FoldRounding::MmaF32Rz
+            };
+            if let Some(r) = rounding_opt
+                && r != step_rounding
+            {
+                return None;
+            }
+            rounding_opt = Some(step_rounding);
+
+            let Operand::Tuple(d_ops) = inst.operands.first()? else {
+                return None;
+            };
+            let Operand::Tuple(c_ops) = inst.operands.get(3)? else {
+                return None;
+            };
+            let pos = d_ops
+                .iter()
+                .position(|o| matches!(o, Operand::Reg(r) if r == reg))?;
+            if !matches!(c_ops.get(pos), Some(Operand::Reg(r)) if r == reg) {
+                return None;
+            }
+
+            let step_est = eval_mma_dot_unrounded(inst, kind, st)?;
+            let (sr, sa) = mma_step_error(kind, out_is_f16);
+            extra_rel = extra_rel.max(sr);
+            extra_abs = extra_abs.max(sa);
+            accumulate_fold_step(
+                &step_est,
+                &mut step_abs_sum,
+                &mut max_single_step_abs,
+                &mut every_step_non_neg,
+                &mut every_step_non_pos,
+                &mut delta_unbounded,
+                &mut delta_intrinsic_pos_inf,
+                &mut delta_intrinsic_neg_inf,
+                &mut delta_overflow_pos_inf,
+                &mut delta_overflow_neg_inf,
+                &mut delta_intrinsic_nan,
+                &mut delta_overflow_nan,
+            );
+            steps_per_iter += 1;
+            continue;
+        }
+
+        if !is_float_inst(inst) {
+            return None;
+        }
+        let fmt = inst_float_format(inst);
+        fmt_opt = Some(fmt);
+        let rmode = inst_round_mode(inst);
+        let step_rounding = match rmode {
+            FloatRoundMode::Rz => FoldRounding::ScalarRz,
+            FloatRoundMode::Rn => FoldRounding::AllRn,
+            m @ (FloatRoundMode::Rp | FloatRoundMode::Rm) => FoldRounding::Directed(m),
+        };
+        rounding_opt = Some(step_rounding);
+        if inst.has_modifier("ftz") {
+            extra_abs = extra_abs.max(fmt.min_pos_normal());
+        }
+
+        let step_est = match op {
+            "add" => {
+                let (a, b) = (inst.operands.get(1)?, inst.operands.get(2)?);
+                if matches!(a, Operand::Reg(r) if r == reg)
+                    && !matches!(b, Operand::Reg(r) if r == reg)
+                {
+                    eval_float_operand(b, fmt, st)
+                } else if matches!(b, Operand::Reg(r) if r == reg)
+                    && !matches!(a, Operand::Reg(r) if r == reg)
+                {
+                    eval_float_operand(a, fmt, st)
+                } else {
+                    return None;
+                }
+            }
+            "fma" | "mad" => {
+                let (a, b, c) = (
+                    inst.operands.get(1)?,
+                    inst.operands.get(2)?,
+                    inst.operands.get(3)?,
+                );
+                if !matches!(c, Operand::Reg(r) if r == reg)
+                    || matches!(a, Operand::Reg(r) if r == reg)
+                    || matches!(b, Operand::Reg(r) if r == reg)
+                {
+                    return None;
+                }
+                let ba = eval_float_operand(a, fmt, st);
+                let bb = eval_float_operand(b, fmt, st);
+                eval_real_mul_unrounded(a, b, &ba, &bb)
+            }
+            _ => return None,
+        };
+
+        accumulate_fold_step(
+            &step_est,
+            &mut step_abs_sum,
+            &mut max_single_step_abs,
+            &mut every_step_non_neg,
+            &mut every_step_non_pos,
+            &mut delta_unbounded,
+            &mut delta_intrinsic_pos_inf,
+            &mut delta_intrinsic_neg_inf,
+            &mut delta_overflow_pos_inf,
+            &mut delta_overflow_neg_inf,
+            &mut delta_intrinsic_nan,
+            &mut delta_overflow_nan,
+        );
+        steps_per_iter += 1;
+    }
+
+    let fmt = fmt_opt?;
+    let rounding = rounding_opt?;
+    let allow_zero_int_init = all_mma && fmt == FloatFormat::F16;
+    pre_header_float_est(pre_header, reg, fmt, allow_zero_int_init)?;
+
+    Some(LoopRecurrence::AdditiveFold(Box::new(AdditiveFoldSpec {
+        step_abs_sum,
+        max_single_step_abs,
+        every_step_non_neg,
+        every_step_non_pos,
+        delta_unbounded,
+        delta_intrinsic_pos_inf,
+        delta_intrinsic_neg_inf,
+        delta_overflow_pos_inf,
+        delta_overflow_neg_inf,
+        delta_intrinsic_nan,
+        delta_overflow_nan,
+        steps_per_iter: steps_per_iter.max(1),
+        rounding,
+        fmt,
+        extra_step_rel: extra_rel,
+        extra_step_abs: extra_abs,
+        allow_zero_int_init,
+    })))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_fold_step(
+    step_est: &FloatInterval,
+    step_abs_sum: &mut Dy,
+    max_single_step_abs: &mut Dy,
+    every_step_non_neg: &mut bool,
+    every_step_non_pos: &mut bool,
+    delta_unbounded: &mut BTreeSet<String>,
+    delta_intrinsic_pos_inf: &mut bool,
+    delta_intrinsic_neg_inf: &mut bool,
+    delta_overflow_pos_inf: &mut bool,
+    delta_overflow_neg_inf: &mut bool,
+    delta_intrinsic_nan: &mut bool,
+    delta_overflow_nan: &mut bool,
+) {
+    delta_unbounded.extend(step_est.unbounded_params.iter().cloned());
+    *delta_intrinsic_pos_inf |= step_est.intrinsic_pos_inf;
+    *delta_intrinsic_neg_inf |= step_est.intrinsic_neg_inf;
+    *delta_overflow_pos_inf |= step_est.overflow_pos_inf;
+    *delta_overflow_neg_inf |= step_est.overflow_neg_inf;
+    *delta_intrinsic_nan |= step_est.intrinsic_nan;
+    *delta_overflow_nan |= step_est.overflow_nan;
+    if let Some((lo, hi)) = step_est.finite_range {
+        let abs_max = range_abs_max(lo, hi);
+        *step_abs_sum = step_abs_sum.add_up(abs_max);
+        *max_single_step_abs = (*max_single_step_abs).max(abs_max);
+        *every_step_non_neg &= lo >= Dy::ZERO && !step_est.may_neg_inf() && step_est.not_nan();
+        *every_step_non_pos &= hi <= Dy::ZERO && !step_est.may_pos_inf() && step_est.not_nan();
+    } else {
+        *every_step_non_neg = false;
+        *every_step_non_pos = false;
+    }
+}
+
+struct BodyPassResult {
+    block_in: BTreeMap<usize, BlockState>,
+    back_edge: Option<BlockState>,
+    exit_edge: Option<BlockState>,
+    converged: bool,
+}
+
+/// Evaluates one pass through `loop_nodes` starting from `header_in` (recursively summarizing any
+/// nested inner loops encountered inside `loop_nodes`).
+fn eval_loop_body_once(
+    header_bb: usize,
+    loop_nodes: &BTreeSet<usize>,
+    exit_bb: Option<usize>,
+    header_in: &BlockState,
+    ctx: &TransferCtx<'_>,
+) -> BodyPassResult {
+    let cfg = &ctx.lowered.cfg;
+    let rpo_rank = super::compute_rpo_rank(cfg);
+    let mut block_in: BTreeMap<usize, BlockState> = BTreeMap::new();
+    block_in.insert(header_bb, header_in.clone());
+    let mut back_edge: Option<BlockState> = None;
+    let mut exit_edge: Option<BlockState> = None;
+    let mut converged = true;
+
+    let mut worklist: BTreeSet<(usize, usize)> = BTreeSet::new();
+    worklist.insert((rpo_rank[header_bb], header_bb));
+    let mut steps = 0usize;
+    let max_steps = loop_nodes.len().saturating_mul(24).saturating_add(64);
+
+    while let Some((_, bb)) = worklist.pop_first() {
+        steps += 1;
+        if steps > max_steps {
+            converged = false;
+            break;
+        }
+        let Some(mut st) = block_in.get(&bb).cloned() else {
+            continue;
+        };
+
+        // Nested canonical loop inside `loop_nodes`: summarize cleanly and route its exit edge.
+        // Non-canonical (`None`) inner loops fall through so the worklist fails closed via budget.
+        if bb != header_bb
+            && let Some(inner_nodes) = cfg.loops.get(&bb)
+            && let Some(shape) = cfg.loop_shapes.get(&bb)
+        {
+            let exit_target = match shape {
+                CanonicalLoopShape::MbarrierSpin {
+                    exit_bb: spin_exit, ..
+                } => {
+                    eval_block_insts(bb, &mut st, ctx);
+                    Some((*spin_exit, st))
+                }
+                CanonicalLoopShape::PreTested {
+                    exit_bb: inner_exit,
+                }
+                | CanonicalLoopShape::BottomTested {
+                    exit_bb: inner_exit,
+                    ..
+                } => {
+                    let sub = summarize_natural_loop(bb, inner_nodes, &st, ctx);
+                    converged &= sub.converged;
+                    for (ibb, ist) in sub.inner_states {
+                        block_in
+                            .entry(ibb)
+                            .and_modify(|prev| *prev = BlockState::join(prev, &ist))
+                            .or_insert(ist);
+                    }
+                    sub.exit_state.map(|ex_st| (*inner_exit, ex_st))
+                }
+            };
+            if let Some((ex_bb, ex_st)) = exit_target {
+                if ex_bb == header_bb {
+                    back_edge = Some(match back_edge {
+                        Some(prev) => BlockState::join(&prev, &ex_st),
+                        None => ex_st,
+                    });
+                } else if Some(ex_bb) == exit_bb {
+                    exit_edge = Some(match exit_edge {
+                        Some(prev) => BlockState::join(&prev, &ex_st),
+                        None => ex_st,
+                    });
+                } else if loop_nodes.contains(&ex_bb) {
+                    push_inner_state(ex_bb, ex_st, &rpo_rank, &mut block_in, &mut worklist);
+                }
+            }
+            continue;
+        }
+
+        eval_block_insts(bb, &mut st, ctx);
+
+        for succ in cfg.blocks[bb].successors() {
+            if succ == header_bb && cfg.back_edges.contains(&(bb, succ)) {
+                back_edge = Some(match back_edge {
+                    Some(prev) => BlockState::join(&prev, &st),
+                    None => st.clone(),
+                });
+            } else if Some(succ) == exit_bb {
+                exit_edge = Some(match exit_edge {
+                    Some(prev) => BlockState::join(&prev, &st),
+                    None => st.clone(),
+                });
+            } else if loop_nodes.contains(&succ) {
+                push_inner_state(succ, st.clone(), &rpo_rank, &mut block_in, &mut worklist);
+            }
+        }
+    }
+
+    BodyPassResult {
+        block_in,
+        back_edge,
+        exit_edge,
+        converged,
+    }
+}
+
+fn push_inner_state(
+    succ: usize,
+    st: BlockState,
+    rpo_rank: &[usize],
+    block_in: &mut BTreeMap<usize, BlockState>,
+    worklist: &mut BTreeSet<(usize, usize)>,
+) {
+    let changed = match block_in.get(&succ) {
+        None => {
+            block_in.insert(succ, st);
+            true
+        }
+        Some(prev) => {
+            let next = BlockState::join(prev, &st);
+            if &next != prev {
+                block_in.insert(succ, next);
+                true
+            } else {
+                false
+            }
+        }
+    };
+    if changed {
+        worklist.insert((rpo_rank[succ], succ));
+    }
+}
+
+pub(super) fn eval_block_insts(bb: usize, st: &mut BlockState, ctx: &TransferCtx<'_>) {
+    for inst in ctx.lowered.cfg.blocks[bb].insts(&ctx.lowered.entry) {
+        transfer_inst(inst, st, ctx);
+    }
+}
+
+fn collect_modified_regs(loop_nodes: &BTreeSet<usize>, ctx: &TransferCtx<'_>) -> BTreeSet<String> {
+    let mut regs = BTreeSet::new();
+    for &bb in loop_nodes {
+        for inst in ctx.lowered.cfg.blocks[bb].insts(&ctx.lowered.entry) {
+            if let Some(dst_op) = inst.operands.first() {
+                for r in collect_dst_reg_names(dst_op) {
+                    regs.insert(r.to_string());
+                }
+            }
+        }
+    }
+    regs
+}

@@ -1,7 +1,7 @@
 //! Simulator configuration, global/shared memory models, TMA tensor-map resolution,
 //! address-space translation, and commutative atomic/reduction execution.
 
-use super::numerics::{
+use crate::hw_numerics::{
     bf16_to_f32, bf16x2_binop, f16_to_f32, f16x2_binop, f32_to_bf16_rn, f32_to_f16_rn,
 };
 use crate::ptx::ast::{

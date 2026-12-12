@@ -3,8 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
+use verikernel::hw_numerics::{bf16_to_f32, f32_to_bf16_rn};
 use verikernel::ptx::parse_ptx;
-use verikernel::sim::numerics::{bf16_to_f32, f32_to_bf16_rn};
 use verikernel::sim::{SimConfig, simulate_grid};
 use verikernel::smt::SolverMode;
 use verikernel::spec::{
@@ -116,6 +116,8 @@ fn buf_param(name: &str, dtype: SpecDType, shape: &[&str], access: BufferAccess)
         access,
         null_slot_protected: false,
         elem_invariant: None,
+        value_range: None,
+        tolerance: None,
     }
 }
 
@@ -125,6 +127,7 @@ fn scalar_dim(name: &str, dim: &str) -> ParamSpec {
         dtype: SpecDType::U32,
         binds_dim: Some(dim.to_string()),
         positive: true,
+        value_range: None,
     }
 }
 
@@ -208,6 +211,7 @@ fn fused_swiglu_exact_algebraic_dual_ptxas_and_sim() {
             mode: NumericsMode::ExactAlgebraic,
             min_acc_dtype: SpecDType::F32,
             require_finite: true,
+            tolerance: None,
         },
         math: vec![
             TensorNode::Pointwise {
@@ -344,6 +348,7 @@ fn fused_residual_bias_rmsnorm_shape_dim_expr_dual_ptxas_and_sim() {
             mode: NumericsMode::ExactAlgebraic,
             min_acc_dtype: SpecDType::F32,
             require_finite: true,
+            tolerance: None,
         },
         math: vec![
             TensorNode::Pointwise {
@@ -514,6 +519,7 @@ fn exact_bitwise_accepts_identical_and_rejects_fma_and_reassociation() {
                 mode: NumericsMode::ExactBitwise,
                 min_acc_dtype: SpecDType::F32,
                 require_finite: true,
+                tolerance: None,
             },
             math,
         }
@@ -661,6 +667,7 @@ fn rope_slice_trig_concat_dual_ptxas_and_sim() {
             mode: NumericsMode::ExactAlgebraic,
             min_acc_dtype: SpecDType::F32,
             require_finite: true,
+            tolerance: None,
         },
         math: vec![
             TensorNode::Slice {
@@ -855,6 +862,7 @@ fn moe_top1_routing_topk_gather_and_scatter_add_dual_ptxas_and_sim() {
                 mode: NumericsMode::ExactAlgebraic,
                 min_acc_dtype: SpecDType::F32,
                 require_finite: true,
+                tolerance: None,
             },
             math: vec![TensorNode::TopK {
                 out_values: Some("top_val".to_string()),
@@ -1021,6 +1029,7 @@ L_DONE:
                 mode: NumericsMode::ExactAlgebraic,
                 min_acc_dtype: SpecDType::F32,
                 require_finite: true,
+                tolerance: None,
             },
             math: vec![
                 TensorNode::Gather {
@@ -1178,6 +1187,7 @@ fn dynamic_bf16_to_mxfp8_quantize_dual_ptxas_and_sim_encoded() {
             mode: NumericsMode::ExactAlgebraic,
             min_acc_dtype: SpecDType::F32,
             require_finite: true,
+            tolerance: None,
         },
         math: vec![TensorNode::Quantize {
             out_codes: "out_codes".to_string(),
@@ -1353,6 +1363,7 @@ fn paged_gqa_3d_decode_attention_softcap_and_lse_dual_ptxas_and_sim() {
             mode: NumericsMode::ExactAlgebraic,
             min_acc_dtype: SpecDType::F32,
             require_finite: true,
+            tolerance: None,
         },
         math: vec![TensorNode::Attention {
             out: "out".to_string(),
@@ -1830,6 +1841,7 @@ fn multiwarp_3stage_cpasync_64x64x16_bf16_gemm_unbounded_dynamic() {
             mode: NumericsMode::ExactAlgebraic,
             min_acc_dtype: SpecDType::F32,
             require_finite: true,
+            tolerance: None,
         },
         math: vec![TensorNode::Contract {
             out: "c".to_string(),
@@ -2294,6 +2306,7 @@ fn multiwarp_mma_tiled_flash_attention2_unbounded_dynamic() {
             mode: NumericsMode::ExactAlgebraic,
             min_acc_dtype: SpecDType::F32,
             require_finite: true,
+            tolerance: None,
         },
         math: vec![TensorNode::Attention {
             out: "out".to_string(),

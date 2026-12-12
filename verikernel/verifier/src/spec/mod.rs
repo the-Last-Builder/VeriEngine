@@ -1149,6 +1149,88 @@ impl SpecDType {
             _ => None,
         }
     }
+
+    /// Returns `true` for floating-point and quantized storage dtypes (excluding integer types).
+    pub fn is_float_or_quant(self) -> bool {
+        matches!(
+            self,
+            Self::F16
+                | Self::Bf16
+                | Self::F32
+                | Self::E4m3
+                | Self::E2m1x2
+                | Self::Ue4m3
+                | Self::Ue8m0
+        )
+    }
+
+    /// Exact finite upper limit representable by this storage dtype as `f64`.
+    pub fn max_finite_f64(self) -> Option<f64> {
+        match self {
+            Self::F32 => Some(f64::from(f32::MAX)),
+            Self::F16 => Some(65_504.0),
+            Self::Bf16 => Some(f64::from(f32::from_bits(0x7f7f_0000))),
+            Self::E4m3 | Self::Ue4m3 => Some(448.0),
+            Self::E2m1x2 => Some(6.0),
+            // `ue8m0` max finite encoding is 0xfe -> 2^(254 - 127) = 2^127.
+            Self::Ue8m0 => Some(f64::from(f32::from_bits(0x7f00_0000))),
+            Self::U8 => Some(f64::from(u8::MAX)),
+            Self::U16 => Some(f64::from(u16::MAX)),
+            Self::U32 => Some(f64::from(u32::MAX)),
+            Self::I32 => Some(f64::from(i32::MAX)),
+            Self::U64 => Some(u64::MAX as f64),
+        }
+    }
+
+    /// Exact finite lower limit representable by this storage dtype as `f64`.
+    pub fn min_finite_f64(self) -> Option<f64> {
+        match self {
+            Self::F32 => Some(-f64::from(f32::MAX)),
+            Self::F16 => Some(-65_504.0),
+            Self::Bf16 => Some(-f64::from(f32::from_bits(0x7f7f_0000))),
+            Self::E4m3 => Some(-448.0),
+            Self::E2m1x2 => Some(-6.0),
+            Self::Ue4m3 | Self::U8 | Self::U16 | Self::U32 | Self::U64 => Some(0.0),
+            // `ue8m0` min finite encoding is 0x00 -> 2^-127 (f32 subnormal 0x0040_0000).
+            Self::Ue8m0 => Some(f64::from(f32::from_bits(0x0040_0000))),
+            Self::I32 => Some(f64::from(i32::MIN)),
+        }
+    }
+}
+
+/// Closed finite element/scalar value precondition `[min, max]` (`min <= x <= max`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ValueRange {
+    pub min: f64,
+    pub max: f64,
+}
+
+/// Reference magnitude multiplied by `rel_tol` in `|hw - exact| <= abs_tol + rel_tol * scale`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToleranceScale {
+    /// Standard elementwise bound: `scale = |exact|`.
+    #[default]
+    Exact,
+    /// Cancellation-safe magnitude bound: `scale` is the cancellation-free term magnitude.
+    Magnitude,
+}
+
+impl ToleranceScale {
+    fn is_default(&self) -> bool {
+        matches!(self, Self::Exact)
+    }
+}
+
+/// Quantitative floating-point output error contract (`|hw - exact| <= abs_tol + rel_tol * scale`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ErrorTolerance {
+    #[serde(default)]
+    pub abs_tol: f64,
+    #[serde(default)]
+    pub rel_tol: f64,
+    #[serde(default, skip_serializing_if = "ToleranceScale::is_default")]
+    pub scale: ToleranceScale,
 }
 
 /// Buffer access mode.
@@ -1190,6 +1272,12 @@ pub enum ParamSpec {
         /// Optional element uniqueness invariant on immutable `in` integer index buffers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         elem_invariant: Option<BufferElemInvariant>,
+        /// Optional closed finite input element value precondition `[min, max]`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value_range: Option<ValueRange>,
+        /// Optional per-buffer floating-point output error tolerance overriding `numerics.tolerance`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tolerance: Option<ErrorTolerance>,
     },
     Scalar {
         name: String,
@@ -1198,6 +1286,9 @@ pub enum ParamSpec {
         binds_dim: Option<String>,
         #[serde(default)]
         positive: bool,
+        /// Optional closed finite scalar value precondition `[min, max]`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value_range: Option<ValueRange>,
     },
 }
 
@@ -1217,6 +1308,9 @@ pub struct NumericsPolicy {
     pub min_acc_dtype: SpecDType,
     #[serde(default = "default_true")]
     pub require_finite: bool,
+    /// Optional default floating-point output error tolerance for `out`/`in_out` float buffers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<ErrorTolerance>,
 }
 
 fn default_true() -> bool {
@@ -2030,6 +2124,67 @@ fn check_declared_output_shape(
     ))
 }
 
+fn validate_value_range(owner: &str, dtype: SpecDType, range: ValueRange, errs: &mut Vec<String>) {
+    if !range.min.is_finite() || !range.max.is_finite() {
+        errs.push(format!(
+            "{owner} value_range [{}, {}] must have finite bounds",
+            range.min, range.max
+        ));
+        return;
+    }
+    if range.min > range.max {
+        errs.push(format!(
+            "{owner} value_range has min ({}) > max ({})",
+            range.min, range.max
+        ));
+    }
+    if let Some(dt_min) = dtype.min_finite_f64()
+        && range.min < dt_min
+    {
+        errs.push(format!(
+            "{owner} value_range min ({}) is below `{dtype:?}` minimum finite value ({dt_min})",
+            range.min
+        ));
+    }
+    if let Some(dt_max) = dtype.max_finite_f64()
+        && range.max > dt_max
+    {
+        errs.push(format!(
+            "{owner} value_range max ({}) exceeds `{dtype:?}` maximum finite value ({dt_max})",
+            range.max
+        ));
+    }
+}
+
+fn validate_error_tolerance(
+    owner: &str,
+    tol: ErrorTolerance,
+    mode: NumericsMode,
+    errs: &mut Vec<String>,
+) {
+    if !tol.abs_tol.is_finite() || tol.abs_tol < 0.0 {
+        errs.push(format!(
+            "{owner} tolerance abs_tol ({}) must be finite and >= 0",
+            tol.abs_tol
+        ));
+    }
+    if !tol.rel_tol.is_finite() || tol.rel_tol < 0.0 {
+        errs.push(format!(
+            "{owner} tolerance rel_tol ({}) must be finite and >= 0",
+            tol.rel_tol
+        ));
+    }
+    if mode == NumericsMode::ExactBitwise
+        && ((tol.abs_tol.is_finite() && tol.abs_tol > 0.0)
+            || (tol.rel_tol.is_finite() && tol.rel_tol > 0.0))
+    {
+        errs.push(format!(
+            "{owner} tolerance (abs_tol={}, rel_tol={}) must be zero under `exact_bitwise` numerics mode",
+            tol.abs_tol, tol.rel_tol
+        ));
+    }
+}
+
 impl OpSpec {
     pub fn from_json_str(s: &str) -> Result<Self, SpecError> {
         let spec: Self = serde_json::from_str(s).map_err(|e| SpecError {
@@ -2037,6 +2192,39 @@ impl OpSpec {
         })?;
         spec.validate()?;
         Ok(spec)
+    }
+
+    /// Returns `true` iff any parameter declares an explicit `value_range`, `numerics.tolerance`
+    /// is set, or any buffer parameter declares a per-buffer `tolerance`.
+    pub fn has_explicit_numerics_bounds(&self) -> bool {
+        if self.numerics.tolerance.is_some() {
+            return true;
+        }
+        self.params.iter().any(|p| match p {
+            ParamSpec::Buffer {
+                value_range,
+                tolerance,
+                ..
+            } => value_range.is_some() || tolerance.is_some(),
+            ParamSpec::Scalar { value_range, .. } => value_range.is_some(),
+        })
+    }
+
+    /// Resolves the effective floating-point error tolerance for an `out`/`in_out` float or
+    /// quantized buffer (`param.tolerance.or(self.numerics.tolerance)`).
+    pub fn effective_tolerance(&self, buf_name: &str) -> Option<ErrorTolerance> {
+        self.params.iter().find_map(|p| match p {
+            ParamSpec::Buffer {
+                name,
+                dtype,
+                access: BufferAccess::Out | BufferAccess::InOut,
+                tolerance,
+                ..
+            } if name == buf_name && dtype.is_float_or_quant() => {
+                tolerance.or(self.numerics.tolerance)
+            }
+            _ => None,
+        })
     }
 
     /// Returns the effective element-uniqueness precondition for an immutable `in` buffer,
@@ -2087,6 +2275,9 @@ impl OpSpec {
                 "numerics.min_acc_dtype must be `f16` or `f32`, got `{:?}`",
                 self.numerics.min_acc_dtype
             ));
+        }
+        if let Some(tol) = self.numerics.tolerance {
+            validate_error_tolerance("numerics", tol, self.numerics.mode, &mut errs);
         }
 
         const MAX_DIM_BOUND: u64 = 1u64 << 48;
@@ -2165,12 +2356,40 @@ impl OpSpec {
                     shape,
                     access,
                     elem_invariant,
+                    value_range,
+                    tolerance,
                     ..
                 } => {
                     if shape.is_empty() {
                         errs.push(format!(
                             "buffer `{name}` must declare at least one dimension"
                         ));
+                    }
+                    if let Some(r) = value_range {
+                        if *access == BufferAccess::Out {
+                            errs.push(format!(
+                                "buffer `{name}` with value_range must have `in` or `in_out` access"
+                            ));
+                        }
+                        validate_value_range(&format!("buffer `{name}`"), *dtype, *r, &mut errs);
+                    }
+                    if let Some(t) = tolerance {
+                        if *access == BufferAccess::In {
+                            errs.push(format!(
+                                "buffer `{name}` with tolerance must have `out` or `in_out` access"
+                            ));
+                        }
+                        if !dtype.is_float_or_quant() {
+                            errs.push(format!(
+                                "buffer `{name}` with tolerance must have a float or quantized dtype, got `{dtype:?}`"
+                            ));
+                        }
+                        validate_error_tolerance(
+                            &format!("buffer `{name}`"),
+                            *t,
+                            self.numerics.mode,
+                            &mut errs,
+                        );
                     }
                     if let Some(inv) = elem_invariant {
                         if *access != BufferAccess::In {
@@ -2286,7 +2505,11 @@ impl OpSpec {
                     }
                 }
                 ParamSpec::Scalar {
-                    name, binds_dim, ..
+                    name,
+                    dtype,
+                    binds_dim,
+                    positive,
+                    value_range,
                 } => {
                     available_tensors.insert(name.clone());
                     shapes.insert(
@@ -2300,6 +2523,23 @@ impl OpSpec {
                         && !self.dims.contains_key(d)
                     {
                         errs.push(format!("scalar `{name}` binds undeclared dim `{d}`"));
+                    }
+                    if let Some(r) = value_range {
+                        validate_value_range(&format!("scalar `{name}`"), *dtype, *r, &mut errs);
+                        if *positive {
+                            if r.min.is_finite() && r.min <= 0.0 {
+                                errs.push(format!(
+                                    "positive scalar `{name}` value_range min ({}) must be > 0",
+                                    r.min
+                                ));
+                            }
+                            if r.max.is_finite() && r.max <= 0.0 {
+                                errs.push(format!(
+                                    "positive scalar `{name}` value_range max ({}) must be > 0",
+                                    r.max
+                                ));
+                            }
+                        }
                     }
                 }
             }

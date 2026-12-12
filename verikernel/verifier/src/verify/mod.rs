@@ -268,10 +268,23 @@ pub fn verify_ptx(
     };
     let smt_results = discharge_obligations(&obligations, &smt_ctx);
     let mut obligations_checked = obligations.len();
+    let mut sync_all_proved = true;
+    let mut unverified_regions: BTreeSet<u32> = BTreeSet::new();
 
     for (ob, res) in obligations.iter().zip(smt_results) {
         let (dom, code, line, desc) =
             describe_obligation(ob, &lowered.buffer_names, &lowered.origins);
+        let is_proved = matches!(res, SmtResult::Proved);
+        if dom == Domain::Sync && !is_proved {
+            sync_all_proved = false;
+        }
+        if !is_proved
+            && let ArithObligation::SharedInBounds { region_id, .. }
+            | ArithObligation::SharedAccessDisjoint { region_id, .. }
+            | ArithObligation::SharedReadInitialized { region_id, .. } = ob
+        {
+            unverified_regions.insert(*region_id);
+        }
         if !cfg.required_domains.contains(&dom) {
             continue;
         }
@@ -304,9 +317,20 @@ pub fn verify_ptx(
         }
     }
 
-    // 6. CFG fixed-point numerics checks (precision, ExactBitwise `.approx`, positive denominators).
+    let verified_smem_regions: BTreeSet<u32> = if sync_all_proved {
+        lowered
+            .region_limits
+            .keys()
+            .copied()
+            .filter(|id| !unverified_regions.contains(id))
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+
+    // 6. CFG fixed-point numerics checks (precision, ExactBitwise `.approx`, interval & finiteness).
     if cfg.required_domains.contains(&Domain::Numerics) {
-        let num_diags = numerics::check_numerics(&lowered, spec);
+        let num_diags = numerics::check_numerics(&lowered, spec, launch, &verified_smem_regions);
         for d in num_diags {
             record_failure(
                 &mut domains,
