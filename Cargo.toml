@@ -2,15 +2,9 @@
 resolver = "3"
 members = [
     "vericache/tokens",
-    "vericache/drivers",
-    "vericache/foundation",
-    "vericache/transfer-core",
-    "vericache/transfer",
     "vericache/kernel",
-    "vericache/core",
+    "vericache/drivers",
     "vericache/api",
-    "vericache/bench",
-    "vericache/python",
     "makos/pool",
     "makos/step",
     "makos/weights",
@@ -35,12 +29,8 @@ members = [
 # Keep the verified core fast to check by default; use --workspace for edge crates.
 default-members = [
     "vericache/tokens",
-    "vericache/drivers",
-    "vericache/foundation",
-    "vericache/transfer-core",
-    "vericache/transfer",
     "vericache/kernel",
-    "vericache/core",
+    "vericache/drivers",
 ]
 
 [workspace.package]
@@ -51,11 +41,6 @@ edition = "2024"
 vericache-tokens = { path = "vericache/tokens" }
 vericache-kernel = { path = "vericache/kernel" }
 vericache-drivers = { path = "vericache/drivers", default-features = false }
-foundation = { package = "vericache-foundation", path = "vericache/foundation" }
-transfer_core = { package = "vericache-transfer-core", path = "vericache/transfer-core" }
-transfer = { package = "vericache-transfer", path = "vericache/transfer", default-features = false }
-vericache_kernel = { package = "vericache-kernel", path = "vericache/kernel" }
-vericache-core = { path = "vericache/core", default-features = false }
 vericache = { path = "vericache/api", default-features = false }
 makos-pool = { path = "makos/pool" }
 makos-step = { path = "makos/step" }

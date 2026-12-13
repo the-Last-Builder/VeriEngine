@@ -1,60 +1,55 @@
-# All commands run inside the vericache-dev container (/opt/vericache on PATH).
-# From the repository root, prefer the root Justfile or script/dev; this file is for VeriCache-focused workflows.
+# All commands run inside the verify container (/opt/makos on PATH).
+# From the repository root, prefer `just check vericache` or `just check vericache-dual`.
 
 default:
     @just --list
 
-# Verify every proof across the entire workspace (Z3 — fast daily check).
+# Verify every proof across all verified VeriCache crates (Z3 — fast daily check, zero rlimit).
 verify:
-    cargo verus verify --fwd-verus-args-to roots -p vericache-foundation -- -V spinoff-all
-    cargo verus verify --fwd-verus-args-to roots -p vericache-transfer-core -- -V spinoff-all
-    cargo verus verify --fwd-verus-args-to roots -p vericache-transfer -- -V spinoff-all
+    cargo verus verify --fwd-verus-args-to roots -p vericache-tokens -- -V spinoff-all
     cargo verus verify --fwd-verus-args-to roots -p vericache-kernel -- -V spinoff-all --no-cheating
-    cargo verus verify --fwd-verus-args-to roots -p vericache-core -- -V spinoff-all --no-cheating
+    cargo verus verify --fwd-verus-args-to roots -p vericache-drivers -- -V spinoff-all
+    cargo verus verify --fwd-verus-args-to roots -p vericache-drivers --features cuda,nvme,rdma -- -V spinoff-all
 
-# Verify every proof across the entire workspace using CVC5 (isolated target dir + spinoff-all multi-core parallelism).
+# Verify every proof across all verified VeriCache crates using CVC5 (zero rlimit).
 verify-cvc5:
-    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p vericache-foundation -- -V cvc5 -V spinoff-all
-    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p vericache-transfer-core -- -V cvc5 -V spinoff-all
-    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p vericache-transfer -- -V cvc5 -V spinoff-all
-    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p vericache-kernel -- -V cvc5 -V spinoff-all --rlimit 160 --no-cheating
-    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p vericache-core -- -V cvc5 -V spinoff-all --rlimit 160 --no-cheating
+    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p vericache-tokens -- -V cvc5 -V spinoff-all
+    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p vericache-kernel -- -V cvc5 -V spinoff-all --no-cheating
+    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p vericache-drivers -- -V cvc5 -V spinoff-all
+    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p vericache-drivers --features cuda,nvme,rdma -- -V cvc5 -V spinoff-all
 
-# Verify every proof with BOTH Z3 and CVC5 (AND cross-verification).
+# Verify every proof with BOTH Z3 and CVC5 (AND cross-verification, zero rlimit).
 verify-dual: verify verify-cvc5
 
-# Fast inner-loop Z3 check on a single module (and optional extra args such as `--verify-function <pat>`).
+# Fast inner-loop Z3 check on a single module.
 focus crate mod *args:
     cargo verus focus --target-dir target/focus -p {{crate}} -- -V spinoff-all --time-expanded --verify-module {{mod}} {{args}}
 
-# Fast inner-loop CVC5 check on a single module (and optional `--verify-function <pat>`).
+# Fast inner-loop CVC5 check on a single module.
 focus-cvc5 crate mod *args:
-    cargo verus focus --target-dir target/focus-cvc5 -p {{crate}} -- -V cvc5 -V spinoff-all --rlimit 160 --time-expanded --verify-module {{mod}} {{args}}
-
-# Quantifier instantiation profiler for a slow CVC5 function.
-profile-cvc5 crate mod fn:
-    cargo verus focus --target-dir target/focus-cvc5 -p {{crate}} -- -V cvc5 --rlimit 160 --profile --time-expanded --verify-only-module {{mod}} --verify-function {{fn}}
+    cargo verus focus --target-dir target/focus-cvc5 -p {{crate}} -- -V cvc5 -V spinoff-all --time-expanded --verify-module {{mod}} {{args}}
 
 # Run tree-sitter-verus ast-grep rule regression tests.
 audit-rules:
     ast-grep test --custom-languages allow --skip-snapshot-tests
 
-# Run full AST-level TCB, whitelist, and architecture boundary audits across all five crates.
+# Run full AST-level TCB, whitelist, and architecture boundary audits across all VeriCache crates.
 audit: audit-rules
     ./scripts/audit-tcb.sh
-    just --justfile foundation/Justfile audit
-    just --justfile transfer-core/Justfile audit
-    just --justfile transfer/Justfile audit
+    just --justfile tokens/Justfile audit
     just --justfile kernel/Justfile audit
-    just --justfile core/Justfile audit
+    just --justfile drivers/Justfile audit
+    ast-grep scan --custom-languages allow -c sgconfig.yml -r rules/no-link-attr.yml api/src
+    ast-grep scan --custom-languages allow -c sgconfig.yml -r rules/no-spin-loop.yml api/src
+    ast-grep scan --custom-languages allow -c sgconfig.yml -r rules/no-unsafe.yml api/src
 
-# Format every Rust/Verus source and test file across the workspace.
+# Format every Rust/Verus source file across the verified crates.
 fmt:
-    find foundation/src transfer-core/src transfer/src transfer/tests kernel/src core/src core/tests -name '*.rs' -exec verusfmt {} +
+    find tokens/src kernel/src drivers/src -name '*.rs' -exec verusfmt {} +
 
-# Check formatting across the workspace.
+# Check formatting across the verified crates.
 fmt-check:
-    find foundation/src transfer-core/src transfer/src transfer/tests kernel/src core/src core/tests -name '*.rs' -exec verusfmt --check {} +
+    find tokens/src kernel/src drivers/src -name '*.rs' -exec verusfmt --check {} +
 
 # Fast daily gate: Z3 verify + audit + fmt-check.
 check: verify audit fmt-check
@@ -62,10 +57,6 @@ check: verify audit fmt-check
 # High-assurance dual-SMT gate: (Z3 AND CVC5) verify + audit + fmt-check.
 check-dual: verify-dual audit fmt-check
 
-# Check erased-build compilation across all targets.
+# Check erased-build compilation across all VeriCache crates.
 cargo-check:
-    cargo check --workspace --tests
-
-# Compile the English technical report PDF using Tectonic.
-report:
-    tectonic docs/tech-report/vericache-tech-report.tex
+    cargo check -p vericache-tokens -p vericache-kernel -p vericache-drivers -p vericache --tests

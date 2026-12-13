@@ -1,671 +1,441 @@
-//! Handle types (`MutBlock`, `BlockRef`, `InFlightMut`), transfer options, event cursors,
-//! introspection summaries, and change-feed events.
+//! Unforgeable move-only ticket RAII handles with pure-host `DropInbox` return and zero CUDA calls in `Drop`.
 
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
-use vericache_core::spec::{ArenaId, FrameId, ObjectKey, VersionId};
+use vericache_drivers::{SlotStateView, StreamId};
+use vericache_kernel::slot::{MutTicket, PinTicket};
+use vericache_kernel::timeline::FenceId;
+use vericache_kernel::types::SlotId;
 
-use crate::config::PeerState;
-use crate::error::CacheError;
-use crate::types::{
-    BlockState, DeviceAddr, EventFence, HostAddr, PeerId, Readiness, StreamId, SyncToken, TierKind,
-    TransferId,
-};
+use crate::types::{ArenaId, BlockState, ObjectKey, TenantId, TierKind};
 
-pub(crate) enum ReturnOp {
+/// Move-only linear return notices pushed from RAII `Drop` into the pure-host `DropInbox`.
+pub(crate) enum DropNotice {
+    Unpin(PinTicket),
     FreeMut {
-        frame: FrameId,
-        drop_stream: Option<StreamId>,
+        ticket: MutTicket,
+        arena: ArenaId,
+        tier: TierKind,
+        stream: Option<StreamId>,
     },
-    FreeInFlight {
-        frame: FrameId,
-        transfer_id: TransferId,
-        drop_stream: Option<StreamId>,
-    },
-    ReleaseBlockRef {
-        frame: FrameId,
-        lease_id: u64,
-    },
+    ReleaseFence(FenceId),
 }
 
-pub(crate) type ReturnQueue = Arc<Mutex<Vec<ReturnOp>>>;
+/// Pure-host lock-protected inbox collecting returned move-only tickets with zero CUDA calls in `Drop`.
+#[derive(Default)]
+pub(crate) struct DropInbox {
+    queue: Mutex<Vec<DropNotice>>,
+}
 
-pub(crate) fn push_return_op(queue: &ReturnQueue, op: ReturnOp) {
-    if let Ok(mut guard) = queue.lock() {
-        guard.push(op);
+impl DropInbox {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            queue: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub(crate) fn push(&self, notice: DropNotice) {
+        let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push(notice);
+    }
+
+    pub(crate) fn drain_into(&self, out: &mut Vec<DropNotice>) {
+        let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        out.append(&mut guard);
+    }
+
+    pub(crate) fn pending_free_mut_count(&self, arena: ArenaId, tier: TierKind) -> u32 {
+        let guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut count = 0u32;
+        for notice in guard.iter() {
+            if let DropNotice::FreeMut {
+                arena: a, tier: t, ..
+            } = notice
+                && *a == arena
+                && *t == tier
+            {
+                count = count.saturating_add(1);
+            }
+        }
+        count
     }
 }
 
-/// Exclusive, anonymous writable block (`STATE_MUTABLE`, `'static + Send + Sync`, NOT `Clone`).
-///
-/// Carries no `ObjectKey` and consumes no `VersionId`. Dropping pushes to a pure-host
-/// `ReturnQueue` (zero CUDA Driver API calls in `Drop` — safe on ahead-of-time monitoring threads).
-#[must_use]
-pub struct MutBlock {
-    pub(crate) cache_id: u64,
-    pub(crate) arena: ArenaId,
-    pub(crate) tier: TierKind,
-    pub(crate) slot_index: u32,
-    pub(crate) frame: FrameId,
-    pub(crate) device_addr: Option<DeviceAddr>,
-    pub(crate) host_addr: Option<HostAddr>,
-    pub(crate) byte_len: usize,
-    pub(crate) drop_fence: Option<StreamId>,
-    pub(crate) armed: bool,
-    pub(crate) return_queue: ReturnQueue,
+struct EventFenceInner {
+    fence_id: FenceId,
+    drop_inbox: Arc<DropInbox>,
 }
 
-impl fmt::Debug for MutBlock {
+impl Drop for EventFenceInner {
+    fn drop(&mut self) {
+        self.drop_inbox
+            .push(DropNotice::ReleaseFence(self.fence_id));
+    }
+}
+
+/// Lifetime-pinned opaque completion fence verified against `EventFenceTable`.
+///
+/// Raw CUDA event handles are never exposed; streams wait on fences strictly through
+/// [`crate::VeriCache::stream_wait_fences`].
+#[derive(Clone)]
+pub struct EventFence {
+    inner: Arc<EventFenceInner>,
+}
+
+impl fmt::Debug for EventFence {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MutBlock")
-            .field("arena", &self.arena)
-            .field("tier", &self.tier)
-            .field("slot_index", &self.slot_index)
-            .field("byte_len", &self.byte_len)
-            .field("drop_fence", &self.drop_fence)
+        f.debug_struct("EventFence")
+            .field("index", &self.inner.fence_id.index)
+            .field("generation", &self.inner.fence_id.generation)
             .finish()
     }
 }
 
-impl MutBlock {
-    #[inline]
-    pub fn arena(&self) -> ArenaId {
-        self.arena
-    }
-
-    #[inline]
-    pub fn tier(&self) -> TierKind {
-        self.tier
-    }
-
-    /// Physical block/page/slot index within `(arena, tier)`.
-    #[inline]
-    pub fn slot_index(&self) -> u32 {
-        self.slot_index
-    }
-
-    #[inline]
-    pub fn device_addr(&self) -> Option<DeviceAddr> {
-        self.device_addr
-    }
-
-    #[inline]
-    pub fn host_addr(&self) -> Option<HostAddr> {
-        self.host_addr
-    }
-
-    #[inline]
-    pub fn byte_len(&self) -> usize {
-        self.byte_len
-    }
-
-    /// Fence stream applied automatically if dropped without explicit `free_mut` (zero CUDA calls in `Drop`).
-    #[inline]
-    pub fn set_drop_fence(&mut self, stream: Option<StreamId>) {
-        self.drop_fence = stream;
-    }
-
-    #[inline]
-    pub fn drop_fence(&self) -> Option<StreamId> {
-        self.drop_fence
-    }
-
-    pub(crate) fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for MutBlock {
-    fn drop(&mut self) {
-        if self.armed {
-            push_return_op(
-                &self.return_queue,
-                ReturnOp::FreeMut {
-                    frame: self.frame,
-                    drop_stream: self.drop_fence,
-                },
-            );
+impl EventFence {
+    pub(crate) fn new(fence_id: FenceId, drop_inbox: Arc<DropInbox>) -> Self {
+        Self {
+            inner: Arc::new(EventFenceInner {
+                fence_id,
+                drop_inbox,
+            }),
         }
     }
-}
 
-/// Additional fence attached when freeing a [`MutBlock`] or [`InFlightMut`].
-///
-/// Prior `record_mut_access` watermarks and active `LocalMut` read pins are always enforced by
-/// Observed Reclamation regardless of `FreeFence`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FreeFence {
-    /// No new fence recorded now; returns to `ready_queue` immediately iff all prior watermarks
-    /// and in-flight transfers are already retired (else enters draining).
-    None,
-    /// Record a new hardware or virtual fence on `stream` now; reclaim once retired.
-    OnStream(StreamId),
-    /// Reclaim once an existing [`SyncToken`] watermark retires.
-    AfterSync(SyncToken),
+    pub(crate) fn fence_id(&self) -> FenceId {
+        self.inner.fence_id
+    }
 }
-
-#[derive(Clone, Debug)]
-pub(crate) struct BlockCellState {
-    pub(crate) state: BlockState,
-    pub(crate) version: Option<VersionId>,
-    pub(crate) readiness: Readiness,
-}
-
-pub(crate) type BlockCell = Arc<Mutex<BlockCellState>>;
 
 pub(crate) struct BlockRefInner {
-    pub(crate) cache_id: u64,
-    pub(crate) arena: ArenaId,
-    pub(crate) tier: TierKind,
-    pub(crate) key: ObjectKey,
-    pub(crate) slot_index: u32,
-    pub(crate) frame: FrameId,
-    pub(crate) device_addr: Option<DeviceAddr>,
-    pub(crate) host_addr: Option<HostAddr>,
-    pub(crate) byte_len: usize,
-    pub(crate) lease_id: u64,
-    pub(crate) cell: BlockCell,
-    pub(crate) return_queue: ReturnQueue,
+    ticket: Mutex<Option<PinTicket>>,
+    arena: ArenaId,
+    tier: TierKind,
+    slot_id: SlotId,
+    slot_index: u32,
+    key: ObjectKey,
+    tenant: TenantId,
+    state_view: SlotStateView,
+    virtual_state: Option<Arc<AtomicU8>>,
+    ready_fence: Option<EventFence>,
+    drop_inbox: Arc<DropInbox>,
 }
 
 impl Drop for BlockRefInner {
     fn drop(&mut self) {
-        push_return_op(
-            &self.return_queue,
-            ReturnOp::ReleaseBlockRef {
-                frame: self.frame,
-                lease_id: self.lease_id,
-            },
-        );
+        let ticket = self.ticket.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(ticket) = ticket {
+            self.drop_inbox.push(DropNotice::Unpin(ticket));
+        }
     }
 }
 
-/// Shared, cheaply cloneable RAII pin on a content-addressed block (`'static + Clone + Send + Sync`).
+/// Immutable, reference-counted handle pinning a `Sealing` or `Published` storage block.
 ///
-/// Multiple clones coalesce onto a single underlying read lease. Zero CUDA calls in `Drop`.
+/// Wraps a move-only verified `PinTicket` inside `Arc`. Final drop pushes the linear ticket
+/// back into `DropInbox` with zero CUDA Driver calls, making double-unpin or forged release
+/// impossible by construction.
 #[derive(Clone)]
-pub struct BlockRef(pub(crate) Arc<BlockRefInner>);
+pub struct BlockRef {
+    inner: Arc<BlockRefInner>,
+}
 
 impl fmt::Debug for BlockRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BlockRef")
-            .field("arena", &self.0.arena)
-            .field("tier", &self.0.tier)
-            .field("slot_index", &self.0.slot_index)
+            .field("arena", &self.inner.arena.0)
+            .field("tier", &self.inner.tier)
+            .field("slot_index", &self.inner.slot_index)
             .field("state", &self.state())
-            .field("version", &self.version())
             .finish()
     }
 }
 
 impl BlockRef {
-    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        ticket: PinTicket,
+        arena: ArenaId,
+        tier: TierKind,
+        key: ObjectKey,
+        tenant: TenantId,
+        state_view: SlotStateView,
+        ready_fence: Option<EventFence>,
+        drop_inbox: Arc<DropInbox>,
+    ) -> Self {
+        let slot_id = ticket.slot();
+        let slot_index = ticket.frame_index();
+        Self {
+            inner: Arc::new(BlockRefInner {
+                ticket: Mutex::new(Some(ticket)),
+                arena,
+                tier,
+                slot_id,
+                slot_index,
+                key,
+                tenant,
+                state_view,
+                virtual_state: None,
+                ready_fence,
+                drop_inbox,
+            }),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_virtual_sealing(
+        slot_id: SlotId,
+        slot_index: u32,
+        arena: ArenaId,
+        tier: TierKind,
+        key: ObjectKey,
+        tenant: TenantId,
+        state_view: SlotStateView,
+        drop_inbox: Arc<DropInbox>,
+    ) -> (Self, Weak<BlockRefInner>, Arc<AtomicU8>) {
+        let vstate = Arc::new(AtomicU8::new(vericache_kernel::types::STATE_SEALING));
+        let inner = Arc::new(BlockRefInner {
+            ticket: Mutex::new(None),
+            arena,
+            tier,
+            slot_id,
+            slot_index,
+            key,
+            tenant,
+            state_view,
+            virtual_state: Some(Arc::clone(&vstate)),
+            ready_fence: None,
+            drop_inbox,
+        });
+        let weak = Arc::downgrade(&inner);
+        (Self { inner }, weak, vstate)
+    }
+
+    pub(crate) fn from_inner(inner: Arc<BlockRefInner>) -> Self {
+        Self { inner }
+    }
+
+    /// Arena owning this pinned block.
     pub fn arena(&self) -> ArenaId {
-        self.0.arena
+        self.inner.arena
     }
 
-    #[inline]
+    /// Storage tier currently holding this replica.
     pub fn tier(&self) -> TierKind {
-        self.0.tier
+        self.inner.tier
     }
 
-    #[inline]
-    pub fn key(&self) -> ObjectKey {
-        self.0.key
-    }
-
-    #[inline]
+    /// Physical frame index (`0..num_blocks`) within its `(arena, tier)` slab.
     pub fn slot_index(&self) -> u32 {
-        self.0.slot_index
+        self.inner.slot_index
     }
 
-    #[inline]
-    pub fn device_addr(&self) -> Option<DeviceAddr> {
-        self.0.device_addr
+    /// Content-addressed key associated with this block.
+    pub fn key(&self) -> ObjectKey {
+        self.inner.key
     }
 
-    #[inline]
-    pub fn host_addr(&self) -> Option<HostAddr> {
-        self.0.host_addr
+    /// Tenant owning this block.
+    pub fn tenant(&self) -> TenantId {
+        self.inner.tenant
     }
 
-    #[inline]
-    pub fn byte_len(&self) -> usize {
-        self.0.byte_len
-    }
-
-    pub fn version(&self) -> Option<VersionId> {
-        self.0.cell.lock().ok().and_then(|g| g.version)
-    }
-
+    /// Lock-free current lifecycle state mirrored directly from verified `DriverGate`.
     pub fn state(&self) -> BlockState {
-        self.0
-            .cell
-            .lock()
-            .map(|g| g.state)
-            .unwrap_or(BlockState::Aborted)
+        if let Some(ref vstate) = self.inner.virtual_state {
+            let v = vstate.load(Ordering::Acquire);
+            if v == vericache_kernel::types::STATE_SEALING {
+                return BlockState::Sealing;
+            }
+        }
+        let raw = self
+            .inner
+            .state_view
+            .load(self.inner.slot_id.0 as usize)
+            .unwrap_or(0);
+        BlockState::from_raw(raw)
     }
 
-    #[inline]
+    /// Returns `true` once this block's write has retired and entered the published catalog.
     pub fn is_published(&self) -> bool {
         self.state() == BlockState::Published
     }
 
-    pub fn readiness(&self) -> Readiness {
-        self.0
-            .cell
-            .lock()
-            .map(|g| g.readiness.clone())
-            .unwrap_or(Readiness::Failed)
-    }
-
+    /// Optional completion fence guarding reads while `Sealing`, or `None` once `Published`.
     pub fn ready_fence(&self) -> Option<EventFence> {
-        match self.readiness() {
-            Readiness::GpuInFlight(fence) if !fence.is_completed() => Some(fence),
-            _ => None,
+        if self.is_published() {
+            None
+        } else {
+            self.inner.ready_fence.clone()
         }
     }
+
+    pub(crate) fn slot_id(&self) -> SlotId {
+        self.inner.slot_id
+    }
+
+    pub(crate) fn with_ticket<R>(&self, f: impl FnOnce(Option<&PinTicket>) -> R) -> R {
+        let guard = self.inner.ticket.lock().unwrap_or_else(|e| e.into_inner());
+        f(guard.as_ref())
+    }
+
+    pub(crate) fn attach_pin_ticket(inner: &BlockRefInner, ticket: PinTicket) -> Option<PinTicket> {
+        let mut guard = inner.ticket.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(ticket);
+            None
+        } else {
+            Some(ticket)
+        }
+    }
+
+    pub(crate) fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.inner)
+    }
 }
 
-/// Outcome returned by [`crate::VeriCache::freeze_async`], [`crate::VeriCache::freeze_sync`],
-/// and [`crate::VeriCache::put_host`].
-#[derive(Clone, Debug)]
-pub struct FreezeOutcome {
-    pub block: BlockRef,
-    /// `true` under `SealMode::InsertIfAbsent` when an existing canonical `Published`/`Sealing`
-    /// replica was reused instead of publishing a duplicate.
-    pub deduplicated: bool,
+/// Exclusively owned handle to a writable `Mutable` block backed by a move-only `MutTicket`.
+///
+/// Dropping a `MutBlock` without calling `freeze_*` or `free_mut` safely returns its `MutTicket`
+/// through `DropInbox` with zero CUDA calls.
+pub struct MutBlock {
+    ticket: Option<MutTicket>,
+    arena: ArenaId,
+    tier: TierKind,
+    slot_id: SlotId,
+    slot_index: u32,
+    tenant: TenantId,
+    drop_stream: Option<StreamId>,
+    drop_inbox: Arc<DropInbox>,
 }
 
-/// Outcome returned by [`crate::VeriCache::copy_to_tier_async`].
-#[derive(Clone, Debug)]
-pub struct CopyOutcome {
-    pub block: BlockRef,
-    /// `true` if `dst_tier` already held a `Published` or `Sealing` replica (no transfer issued).
-    pub deduplicated: bool,
-}
-
-pub(crate) type ReadinessCell = Arc<Mutex<Readiness>>;
-
-/// Linear handle to an anonymous [`MutBlock`] currently being populated by
-/// [`crate::VeriCache::fetch_into_async`] (`'static + Send + Sync`, NOT `Clone`).
-#[must_use]
-pub struct InFlightMut {
-    pub(crate) cache_id: u64,
-    pub(crate) transfer_id: TransferId,
-    pub(crate) arena: ArenaId,
-    pub(crate) tier: TierKind,
-    pub(crate) slot_index: u32,
-    pub(crate) frame: FrameId,
-    pub(crate) device_addr: Option<DeviceAddr>,
-    pub(crate) host_addr: Option<HostAddr>,
-    pub(crate) byte_len: usize,
-    pub(crate) readiness: ReadinessCell,
-    pub(crate) drop_fence: Option<StreamId>,
-    pub(crate) armed: bool,
-    pub(crate) return_queue: ReturnQueue,
-}
-
-impl fmt::Debug for InFlightMut {
+impl fmt::Debug for MutBlock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("InFlightMut")
-            .field("transfer_id", &self.transfer_id)
-            .field("arena", &self.arena)
+        f.debug_struct("MutBlock")
+            .field("arena", &self.arena.0)
             .field("tier", &self.tier)
             .field("slot_index", &self.slot_index)
-            .field("readiness", &self.readiness())
             .finish()
     }
 }
 
-impl InFlightMut {
-    #[inline]
-    pub fn transfer_id(&self) -> TransferId {
-        self.transfer_id
+impl Drop for MutBlock {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.ticket.take() {
+            self.drop_inbox.push(DropNotice::FreeMut {
+                ticket,
+                arena: self.arena,
+                tier: self.tier,
+                stream: self.drop_stream,
+            });
+        }
+    }
+}
+
+impl MutBlock {
+    pub(crate) fn new(
+        ticket: MutTicket,
+        arena: ArenaId,
+        tier: TierKind,
+        tenant: TenantId,
+        drop_inbox: Arc<DropInbox>,
+    ) -> Self {
+        let slot_id = ticket.slot();
+        let slot_index = ticket.frame_index();
+        Self {
+            ticket: Some(ticket),
+            arena,
+            tier,
+            slot_id,
+            slot_index,
+            tenant,
+            drop_stream: None,
+            drop_inbox,
+        }
     }
 
-    #[inline]
+    /// Associates an in-flight CUDA stream with this writable block so dropping it without
+    /// explicitly calling `free_mut` orders slot reclamation behind `stream`.
+    pub fn set_drop_fence(&mut self, stream: Option<StreamId>) {
+        self.drop_stream = stream;
+    }
+
+    /// Arena owning this writable block.
     pub fn arena(&self) -> ArenaId {
         self.arena
     }
 
-    #[inline]
+    /// Storage tier holding this writable block.
     pub fn tier(&self) -> TierKind {
         self.tier
     }
 
-    #[inline]
+    /// Physical frame index (`0..num_blocks`) within its `(arena, tier)` slab.
     pub fn slot_index(&self) -> u32 {
         self.slot_index
     }
 
-    #[inline]
-    pub fn device_addr(&self) -> Option<DeviceAddr> {
-        self.device_addr
+    /// Tenant owning this writable block.
+    pub fn tenant(&self) -> TenantId {
+        self.tenant
     }
 
-    #[inline]
-    pub fn host_addr(&self) -> Option<HostAddr> {
-        self.host_addr
+    pub(crate) fn slot_id(&self) -> SlotId {
+        self.slot_id
     }
 
-    #[inline]
-    pub fn byte_len(&self) -> usize {
-        self.byte_len
+    pub(crate) fn ticket(&self) -> Option<&MutTicket> {
+        self.ticket.as_ref()
     }
 
-    pub fn readiness(&self) -> Readiness {
-        self.readiness
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or(Readiness::Failed)
+    pub(crate) fn take_ticket(mut self) -> Option<MutTicket> {
+        self.ticket.take()
     }
 
-    pub fn ready_fence(&self) -> Option<EventFence> {
-        match self.readiness() {
-            Readiness::GpuInFlight(fence) if !fence.is_completed() => Some(fence),
-            _ => None,
-        }
+    pub(crate) fn drop_stream(&self) -> Option<StreamId> {
+        self.drop_stream
     }
 
-    #[inline]
-    pub fn set_drop_fence(&mut self, stream: Option<StreamId>) {
-        self.drop_fence = stream;
-    }
-
-    #[inline]
-    pub fn drop_fence(&self) -> Option<StreamId> {
-        self.drop_fence
-    }
-
-    pub(crate) fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for InFlightMut {
-    fn drop(&mut self) {
-        if self.armed {
-            push_return_op(
-                &self.return_queue,
-                ReturnOp::FreeInFlight {
-                    frame: self.frame,
-                    transfer_id: self.transfer_id,
-                    drop_stream: self.drop_fence,
-                },
-            );
-        }
-    }
-}
-
-/// Error returned by [`crate::VeriCache::finish_mut`].
-#[derive(Debug)]
-pub enum FinishMutError {
-    /// Transfer still in flight; returns `InFlightMut` back.
-    InFlight(InFlightMut),
-    /// Transfer failed or missed remotely; recovers the reusable underlying [`MutBlock`].
-    Failed { error: CacheError, block: MutBlock },
-}
-
-/// Non-blocking handle for an async cached remote pull (`pull_from_peer_async`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PullHandle {
-    pub id: TransferId,
-    pub peer: PeerId,
-    pub arena: ArenaId,
-    pub key: ObjectKey,
-    pub dst_tier: TierKind,
-}
-
-/// Resolution status returned by [`crate::VeriCache::poll_pull`].
-#[derive(Clone, Debug)]
-pub enum PullPoll {
-    Pending,
-    Hit(BlockRef),
-    Miss,
-    Failed(CacheError),
-}
-
-/// Source descriptor for 1-hop transient [`crate::VeriCache::fetch_into_async`].
-pub enum FetchSource<'a> {
-    /// Local `Published` (or parked-token `Sealing` GPU) replica in `(arena, tier)`.
-    Local {
+    pub(crate) fn empty_consumed(
         arena: ArenaId,
-        key: ObjectKey,
         tier: TierKind,
-    },
-    /// Already-pinned local [`BlockRef`] (skips catalog lookup; chains `EventFence` if GPU `Sealing`).
-    LocalRef(&'a BlockRef),
-    /// Another live [`MutBlock`] (pins an internal read guard until transfer retirement).
-    LocalMut(&'a MutBlock),
-    /// Targeted remote pull (Host RDMA or GPUDirect RDMA) directly into `dst`.
-    Remote {
-        peer: PeerId,
-        arena: ArenaId,
-        key: ObjectKey,
-    },
-}
-
-/// Submission mode for hardware-queued transfers (`io_uring`, RDMA).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SubmitMode {
-    #[default]
-    Immediate,
-    /// Stage into submission queue until [`crate::VeriCache::flush_staged`].
-    Staged,
-}
-
-/// Zero-allocation transfer options (inline up to 2 fences; spills only if > 2).
-#[derive(Clone, Debug, Default)]
-pub struct TransferOpts {
-    pub stream: Option<StreamId>,
-    pub submit: SubmitMode,
-    /// Hint passed through [`CacheEvent::Published`] for transient or demoted blocks.
-    pub cold_hint: bool,
-    inline_fences: [Option<EventFence>; 2],
-    #[allow(clippy::box_collection)]
-    extra_fences: Option<Box<Vec<EventFence>>>,
-}
-
-impl TransferOpts {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn on_stream(stream: StreamId) -> Self {
+        slot_id: SlotId,
+        slot_index: u32,
+        tenant: TenantId,
+        drop_inbox: Arc<DropInbox>,
+    ) -> Self {
         Self {
-            stream: Some(stream),
-            ..Self::default()
+            ticket: None,
+            arena,
+            tier,
+            slot_id,
+            slot_index,
+            tenant,
+            drop_stream: None,
+            drop_inbox,
         }
     }
-
-    pub fn after_fence(mut self, fence: EventFence) -> Self {
-        if self.inline_fences[0].is_none() {
-            self.inline_fences[0] = Some(fence);
-        } else if self.inline_fences[1].is_none() {
-            self.inline_fences[1] = Some(fence);
-        } else {
-            self.extra_fences
-                .get_or_insert_with(|| Box::new(Vec::new()))
-                .push(fence);
-        }
-        self
-    }
-
-    pub fn staged(mut self) -> Self {
-        self.submit = SubmitMode::Staged;
-        self
-    }
-
-    pub fn cold(mut self) -> Self {
-        self.cold_hint = true;
-        self
-    }
-
-    pub fn wait_fences(&self) -> impl Iterator<Item = &EventFence> {
-        self.inline_fences
-            .iter()
-            .flatten()
-            .chain(self.extra_fences.iter().flat_map(|v| v.iter()))
-    }
 }
 
-/// Non-blocking eviction mode for [`crate::VeriCache::evict`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EvictMode {
-    /// Refuse if any local `BlockRef` is pinned or block is `Sealing`; initiate non-blocking
-    /// cooperative/fenced RDMA MW revocation if only remote leases exist.
-    IfUnpinned,
-    /// Unlink from `Catalog` immediately (or cancel parked/checked-out `Sealing`); active
-    /// `BlockRef`s and remote leases drain safely via Observed Reclamation.
-    Unlink,
-}
+/// Opaque handle to an in-flight asynchronous multi-hop staging operation in `StageDag`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StageHandle(pub(crate) u64);
 
-/// Outcome returned by [`crate::VeriCache::evict`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EvictOutcome {
-    NotFound,
-    Pinned,
-    Draining {
-        pending_local_fences: usize,
-        pending_remote_leases: usize,
-    },
-    Reclaimed,
-}
+/// Opaque handle to an in-flight asynchronous RDMA peer pull.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PullHandle(pub(crate) u64);
 
-/// Inbound remote fetch request queued during [`crate::VeriCache::poll`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InboundFetch {
-    pub peer: PeerId,
-    pub request_id: u64,
-    pub arena: ArenaId,
-    pub key: ObjectKey,
-}
-
-/// Non-destructive multi-consumer cursor into [`crate::VeriCache`]'s bounded [`CacheEvent`] ring.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct EventCursor {
-    pub(crate) next_seq: u64,
-}
-
-/// Result returned by [`crate::VeriCache::read_events`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EventReadResult {
-    /// All events since `cursor` were appended to `out`.
-    Ok { count: usize },
-    /// Ring wrapped before this consumer caught up; `missed` oldest events were overwritten.
-    /// Remaining available events were appended; consumer resyncs via `snapshot_resident`.
-    Lagged { missed: u64, count: usize },
-}
-
-/// Entry returned by [`crate::VeriCache::snapshot_resident`] for deterministic lag recovery.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ResidentEntry {
-    pub key: ObjectKey,
-    pub pinned: bool,
-}
-
-/// Per-`(ArenaId, TierKind)` instantaneous occupancy statistics.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TierStats {
-    pub total_blocks: u32,
-    pub reserved_prefix_blocks: u32,
-    pub free_blocks: u32,
-    pub mutable_blocks: u32,
-    pub sealing_blocks: u32,
-    pub published_blocks: u32,
-    pub draining_blocks: u32,
-    pub pinned_blocks: u32,
-    pub block_size: usize,
-}
-
-/// Descriptor of an arena's Host DRAM slab region (for zero-copy DMA registration/inspection).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HostSlabRegion {
-    pub arena: ArenaId,
-    pub base_addr: HostAddr,
-    pub byte_len: usize,
-    pub block_size: usize,
-    pub num_blocks: u32,
-}
-
-/// Monotonic observable counters for diagnostics and policy telemetry.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CacheCounters {
-    pub alloc_mut_ok: u64,
-    pub alloc_mut_tier_full: u64,
-    pub freeze_published: u64,
-    pub freeze_deduplicated: u64,
-    pub pin_hits_gpu: u64,
-    pub pin_hits_dram: u64,
-    pub pin_hits_nvme: u64,
-    pub pin_misses: u64,
-    pub copies_issued: u64,
-    pub fetches_issued: u64,
-    pub remote_pulls_issued: u64,
-    pub remote_pull_hits: u64,
-    pub remote_pull_misses: u64,
-    pub evictions_reclaimed: u64,
-    pub evictions_draining: u64,
-    pub evictions_pinned_rejected: u64,
-    pub blocks_reclaimed: u64,
-}
-
-/// Summary of progress performed during a single [`crate::VeriCache::poll`] invocation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PollReport {
-    pub gpu_fences_completed: usize,
-    pub blocks_published: usize,
-    pub blocks_aborted: usize,
-    pub transfers_completed: usize,
-    pub nvme_cqes: usize,
-    pub rdma_cqes: usize,
-    pub inbound_fetches_queued: usize,
-    pub blocks_reclaimed: usize,
-    pub events_emitted: usize,
-}
-
-/// State-change event emitted into the bounded per-instance change feed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CacheEvent {
-    Published {
-        arena: ArenaId,
-        tier: TierKind,
-        key: ObjectKey,
-        version: VersionId,
-        cold_hint: bool,
-    },
-    Hit {
-        arena: ArenaId,
-        tier: TierKind,
-        key: ObjectKey,
-    },
-    Pinned {
-        arena: ArenaId,
-        tier: TierKind,
-        key: ObjectKey,
-    },
-    Unpinned {
-        arena: ArenaId,
-        tier: TierKind,
-        key: ObjectKey,
-    },
-    Evicted {
-        arena: ArenaId,
-        tier: TierKind,
-        key: ObjectKey,
-        version: VersionId,
-    },
-    TransferCompleted {
-        id: TransferId,
-        arena: ArenaId,
-        key: Option<ObjectKey>,
-        dst_tier: TierKind,
-        ok: bool,
-    },
-    PeerStateChanged {
-        peer: PeerId,
-        state: PeerState,
-    },
-}
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    fn assert_sync<T: Sync>() {}
+    assert_send::<BlockRef>();
+    assert_sync::<BlockRef>();
+    assert_send::<MutBlock>();
+    assert_send::<EventFence>();
+    assert_sync::<EventFence>();
+    assert_send::<StageHandle>();
+    assert_sync::<StageHandle>();
+    assert_send::<PullHandle>();
+    assert_sync::<PullHandle>();
+};

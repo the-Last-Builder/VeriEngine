@@ -1,58 +1,51 @@
 #![forbid(unsafe_code)]
-//! # `vericache` — Clean-Slate Multi-Arena 4-Tier Verified KV Cache Facade
-//!
-//! `vericache` sits above the formally verified `vericache-core`, `vericache-transfer`,
-//! `vericache-kernel`, and `vericache-foundation` crates with **zero `unsafe`** and
-//! **zero generics** on its core runtime types:
-//!
-//! - **Pure-mechanism [`VeriCache`] core**: `'static + Send`, multi-arena (distinct fixed
-//!   block sizes sharing one CUDA / `io_uring` / RDMA base), strictly O(1) non-blocking
-//!   allocation/freeze/pin/eviction/transfer primitives, lifetime-pinned [`EventFence`]s,
-//!   and multi-consumer [`EventCursor`] change feeds.
-//! - **Anonymous writable [`MutBlock`] + shared [`BlockRef`]**: native OS `malloc`/`free`
-//!   semantics alongside content-addressed zero-copy shared caching and Observed Reclamation.
-//! - **Composable [`ManagedCache`] & 2-hop [`StagePipeline`]**: built strictly over
-//!   [`VeriCache`] public primitives for default LRU eviction, cascading watermarks,
-//!   noisy-neighbor-safe inbound peer admission, and zero-catalog-pollution NVMe->DRAM->GPU staging.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::dbg_macro,
+        clippy::print_stdout,
+    )
+)]
 
-pub mod cache;
-pub mod config;
-pub mod error;
-pub mod handles;
-pub mod managed;
-pub mod transport;
-pub mod types;
+//! Safe, deterministic multi-arena 4-tier storage facade over the formally verified
+//! `vericache-tokens`, `vericache-kernel`, and `vericache-drivers` stack.
+//!
+//! All safety-critical state (slot lifecycle, lease refcounting via move-only tickets,
+//! timeline/event-fence reclamation, tenant catalog isolation, `ValueCertificate` provenance,
+//! `ReadOnlySlab` bounds, and Type-2B RDMA memory window revocation) is enforced inside the
+//! dual-SMT (`Z3 ∧ CVC5`) verified lower layers. This crate adds a pure-CPU `#![forbid(unsafe_code)]`
+//! Sans-IO staging/eviction/quota controller and zero-CUDA-in-`Drop` RAII handles.
 
-pub use cache::{ArenaView, VeriCache};
+mod cache;
+mod config;
+mod handles;
+mod policy;
+mod staging;
+mod types;
+
+pub use cache::VeriCache;
 pub use config::{
-    ArenaConfig, CacheConfig, DEFAULT_EVENT_RING_CAP, DEFAULT_VERSION_QUOTA, DramTierConfig,
-    ExternalDeviceSlab, ExternalHostSlab, GpuBacking, GpuDeviceConfig, GpuTierConfig, HostBacking,
-    HostPinning, NodeRuntime, NvmeBacking, NvmeHubConfig, NvmeTierConfig, PeerInfo, PeerLink,
-    PeerState, RdmaHubConfig,
+    ArenaConfig, CacheConfig, DramTierConfig, GpuBacking, GpuDeviceConfig, GpuTierConfig,
+    HostBacking, HostPinning, NvmeBacking, NvmeHubConfig, NvmeTierConfig, PolicyConfig,
+    RdmaHubConfig, RoSlabBacking, RoSlabConfig, TenantQuota,
 };
-pub use error::{CacheError, Subsystem};
-pub use handles::{
-    BlockRef, CacheCounters, CacheEvent, CopyOutcome, EventCursor, EventReadResult, EvictMode,
-    EvictOutcome, FetchSource, FinishMutError, FreeFence, FreezeOutcome, HostSlabRegion,
-    InFlightMut, InboundFetch, MutBlock, PollReport, PullHandle, PullPoll, ResidentEntry,
-    SubmitMode, TierStats, TransferOpts,
-};
-pub use managed::{
-    CascadeTiering, DefaultInboundPolicy, DefaultManagedCache, DemoteMode, EvictionPolicy,
-    InboundDecision, InboundPeerPolicy, LruEviction, ManagedCache, PeerLocator, ProbeAllPeers,
-    SpillWatermark, StageCompletion, StageConfig, StageId, StageLaunch, StagePipeline, StageTarget,
-    TieringPolicy,
-};
-pub use transport::{PeerTransport, TcpTransport};
+pub use handles::{BlockRef, EventFence, MutBlock, PullHandle, StageHandle};
 pub use types::{
-    ArenaId, BlockPresence, BlockState, DataDomain, DeviceAddr, EventFence, ExternalStream,
-    HitSource, HostAddr, ObjectKey, PeerId, Readiness, SealMode, StreamId, SyncToken, TierKind,
-    TierMask, TransferId, VersionId,
+    ArenaId, BlockPresence, BlockState, CacheError, CopyOutcome, EvictMode, FreeFence,
+    FreezeOutcome, ObjectKey, PeerEndpoint, PeerId, PollReport, Readiness, ResidentEntry, SealMode,
+    SlabId, StageStatus, StreamId, SubRange, SyncToken, TenantId, TierKind, TierMask, TierStats,
+    TransferOpts, VersionId,
 };
-
-/// Internal debugging re-exports gated strictly behind the opt-in `internals` Cargo feature.
-#[cfg(feature = "internals")]
-pub mod internals {
-    pub use vericache_core::engine::CacheEngine;
-    pub use vericache_core::spec::{FrameId, Ticket, TierId};
-}
+pub use vericache_drivers::{
+    DeviceAddr, DmaKeepAlive, ExternalDeviceSlab, ExternalHostSlab, ExternalStream, HostAddr,
+    QpEndpointFrame, TcpChannel,
+};
+pub use vericache_kernel::rdma::wire_cap::{
+    CapWireFrame, GrantCapFrame, ReleaseCapFrame, RevokeFenceFrame,
+};

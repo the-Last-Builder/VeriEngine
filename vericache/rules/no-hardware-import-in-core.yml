@@ -1,20 +1,12 @@
 id: no-hardware-import-in-core
 language: verus
 severity: error
-message: "Hardware backend modules (`transfer::{host,cuda,nvme,rdma,transport}`) may not be referenced from backend-agnostic core layers."
+message: "Hardware driver modules (`vericache_drivers`, `libc`, `std::fs`, `std::net`, `std::os`) may not be referenced from hardware-free core crates."
 rule:
   any:
     - kind: use_declaration
-      regex: '(?s)transfer::.*\b(host|cuda|nvme|rdma|transport)\b'
-    - kind: use_declaration
-      regex: '(?s)(^|\s|::)transfer\s+as\b'
-    - kind: use_declaration
-      regex: '(?s)(^|\s|::)transfer\s*;'
-    - kind: use_declaration
-      regex: '(?s)(^|\s|::)transfer::\*'
-    - kind: use_declaration
-      regex: '(?s)(^|\s|::)transfer::\{[^{}]*\bself\b'
+      regex: '(?s)(^|\s|::)(vericache_drivers|libc|std::(fs|net|os))\b'
     - kind: extern_crate_declaration
-      regex: '\btransfer\b'
+      regex: '\b(vericache_drivers|libc)\b'
     - kind: scoped_identifier
-      regex: '(^|::)transfer::(host|cuda|nvme|rdma|transport)\b'
+      regex: '(^|::)(vericache_drivers|libc|std::(fs|net|os))::'

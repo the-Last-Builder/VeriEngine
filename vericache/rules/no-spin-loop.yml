@@ -1,0 +1,10 @@
+id: no-spin-loop
+language: verus
+severity: error
+message: "Blocking spin loops (`spin_loop`) and thread sleeps (`thread::sleep`) are forbidden in production VeriCache sources."
+rule:
+  any:
+    - kind: call_expression
+      regex: '(?:^|::|\.)spin_loop\s*\('
+    - kind: call_expression
+      regex: '(?:^|::)thread::sleep\s*\('

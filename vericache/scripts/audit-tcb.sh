@@ -6,11 +6,9 @@ cd "$ROOT"
 
 fail=0
 verified_crates=(
-  foundation
-  transfer-core
-  transfer
+  tokens
   kernel
-  core
+  drivers
 )
 
 check_exact_list() {
@@ -24,58 +22,37 @@ check_exact_list() {
   fi
 }
 
-# 1. Exact FFI Rust file inventory across all workspace crates
+# 1. Exact FFI Rust file inventory across all VeriCache crates
 actual_ffi="$(
-  find "${verified_crates[@]}" \
+  find "${verified_crates[@]}" api \
     -type f -name '*ffi*.rs' | LC_ALL=C sort
 )"
 expected_ffi="$(cat <<'EOF' | LC_ALL=C sort
-transfer-core/src/context/ffi.rs
-transfer/src/cuda/ffi.rs
-transfer/src/host/ffi.rs
-transfer/src/nvme/ffi.rs
-transfer/src/rdma/ffi.rs
-transfer-core/src/transport/ffi.rs
+drivers/src/sys/bootstrap_ffi.rs
+drivers/src/sys/cuda_ffi.rs
+drivers/src/sys/host_ffi.rs
+drivers/src/sys/nvme_ffi.rs
+drivers/src/sys/rdma_ffi.rs
 EOF
 )"
 check_exact_list "ffi-rust-files" "$actual_ffi" "$expected_ffi"
 
-# 2. Exact native C/C++/header/assembly file inventory across workspace (excluding third-party baseline harnesses)
+# 2. Zero native C/C++/header/assembly files across VeriCache crates
 actual_native="$(
-  find . \
-    \( -path './target' -o -path './.git' -o -path './.clice' -o -path './experiments/baselines' \) -prune -o \
+  find "${verified_crates[@]}" api \
     -type f \( -name '*.c' -o -name '*.h' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cu' -o -name '*.s' -o -name '*.S' \) \
-    -print | sed 's|^\./||' | LC_ALL=C sort
+    | LC_ALL=C sort
 )"
-expected_native="$(cat <<'EOF' | LC_ALL=C sort
-transfer/src/nvme/uring.c
-transfer/src/rdma/verbs.c
-EOF
-)"
-check_exact_list "native-c-files" "$actual_native" "$expected_native"
+check_exact_list "native-c-files" "$actual_native" ""
 
-# 3. Exact build.rs file inventory across workspace (excluding third-party baseline harnesses)
+# 3. Zero build.rs scripts across VeriCache crates
 actual_build="$(
-  find . \
-    \( -path './target' -o -path './.git' -o -path './.clice' -o -path './experiments/baselines' \) -prune -o \
-    -type f -name 'build.rs' -print | sed 's|^\./||' | LC_ALL=C sort
+  find "${verified_crates[@]}" api \
+    -type f -name 'build.rs' | LC_ALL=C sort
 )"
-expected_build="transfer/build.rs"
-check_exact_list "build-scripts" "$actual_build" "$expected_build"
+check_exact_list "build-scripts" "$actual_build" ""
 
-# 4. Native sources referenced in transfer/build.rs must match the exact 2 C shims
-actual_build_c="$(
-  grep -oE '"[^"]+\.(c|h|cc|cpp|cu|s|S)"' transfer/build.rs \
-    | tr -d '"' | LC_ALL=C sort -u
-)"
-expected_build_c="$(cat <<'EOF' | LC_ALL=C sort
-src/nvme/uring.c
-src/rdma/verbs.c
-EOF
-)"
-check_exact_list "build-rs-c-sources" "$actual_build_c" "$expected_build_c"
-
-# 5. No Cargo.toml in the workspace may configure a custom `build = ...` script
+# 4. No Cargo.toml may configure a custom `build = ...` script
 actual_custom_build="$(
   python3 - <<'PY'
 import pathlib, re
@@ -97,7 +74,22 @@ if [[ -n "$actual_custom_build" ]]; then
   fail=1
 fi
 
-# 6. Require the exact AST scans, including the only allowed exclusion globs.
+# 5. Zero `--rlimit` overrides in vericache/Justfile
+if grep -nE -- "--rlimit\b" Justfile >/dev/null 2>&1; then
+  echo "TCB AUDIT FAILED [justfile-rlimit]: --rlimit is forbidden in vericache/Justfile" >&2
+  grep -nE -- "--rlimit\b" Justfile >&2 || true
+  fail=1
+fi
+
+# 6. Mandatory `#![forbid(unsafe_code)]` on tokens, kernel, and api entry files
+for entry in tokens/src/lib.rs kernel/src/lib.rs api/src/lib.rs; do
+  if ! grep -q '^#!\[forbid(unsafe_code)\]' "$entry"; then
+    echo "TCB AUDIT FAILED [forbid-unsafe]: missing #![forbid(unsafe_code)] in $entry" >&2
+    fail=1
+  fi
+done
+
+# 7. Require the exact AST scans, including the only allowed FFI exclusion glob.
 actual_just_scans="$(
   python3 - "${verified_crates[@]}" <<'PY'
 import difflib
@@ -114,27 +106,17 @@ security_rules = (
     "no-unverified-code",
     "no-panicking-stubs",
 )
-source_only = {"no-unverified-code", "no-panicking-stubs"}
 exclude_ffi = {"no-external-body", "no-unsafe", "no-unverified-code"}
 ffi_globs = {
-    "transfer-core": "'!src/{context,transport}/ffi.rs'",
-    "transfer": "'!src/{host,cuda,nvme,rdma}/ffi.rs'",
+    "drivers": "'!src/sys/*_ffi.rs'",
 }
-drivers = ("host", "cuda", "nvme", "rdma")
-architecture = {
-    "transfer": [
-        f"no-transfer-{driver}-dep.yml " + " ".join(f"src/{other}" for other in drivers if other != driver)
-        for driver in drivers
-    ],
-    "kernel": ["no-hardware-import-in-core.yml src"],
-    "core": [
-        "no-cuda-dep.yml src/backends/host src/backends/nvme src/engine",
-        "no-nvme-dep.yml src/backends/host src/backends/cuda src/backends/rdma",
-        "no-remote-dep.yml src/backends/host src/backends/cuda src/backends/nvme",
-    ],
+extra_rules = {
+    "tokens": ["no-hardware-import-in-core.yml src", "no-link-attr.yml src", "no-spin-loop.yml src"],
+    "kernel": ["no-hardware-import-in-core.yml src", "no-link-attr.yml src", "no-spin-loop.yml src"],
+    "drivers": ["no-link-attr.yml src", "no-spin-loop.yml src"],
 }
 
-for crate in ("", *sys.argv[1:]):
+for crate in sys.argv[1:]:
     justfile = pathlib.Path(crate, "Justfile")
     actual = []
     for line in justfile.read_text().splitlines():
@@ -143,12 +125,10 @@ for crate in ("", *sys.argv[1:]):
             actual.append(line)
 
     expected = []
-    if crate:
-        for rule in security_rules:
-            glob = f" --globs {ffi_globs[crate]}" if crate in ffi_globs and rule in exclude_ffi else ""
-            targets = "src tests" if crate in {"transfer", "core"} and rule not in source_only else "src"
-            expected.append(f"{scan}{rule}.yml{glob} {targets}")
-        expected.extend(scan + rule for rule in architecture.get(crate, ()))
+    for rule in security_rules:
+        glob = f" --globs {ffi_globs[crate]}" if crate in ffi_globs and rule in exclude_ffi else ""
+        expected.append(f"{scan}{rule}.yml{glob} src")
+    expected.extend(scan + rule for rule in extra_rules.get(crate, ()))
     if actual != expected:
         print("\n".join(difflib.unified_diff(expected, actual, "required scans", str(justfile), lineterm="")))
 PY
@@ -163,4 +143,4 @@ if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi
 
-echo "TCB whitelist OK: 6 ffi.rs, 2 C shims, 1 build.rs"
+echo "TCB whitelist OK: 5 ffi.rs, 0 C shims, 0 build.rs, 0 --rlimit"

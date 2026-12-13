@@ -5,3 +5,6 @@ audit:
     ast-grep scan --custom-languages allow -c ../sgconfig.yml -r ../rules/no-unsafe.yml src
     ast-grep scan --custom-languages allow -c ../sgconfig.yml -r ../rules/no-unverified-code.yml src
     ast-grep scan --custom-languages allow -c ../sgconfig.yml -r ../rules/no-panicking-stubs.yml src
+    ast-grep scan --custom-languages allow -c ../sgconfig.yml -r ../rules/no-hardware-import-in-core.yml src
+    ast-grep scan --custom-languages allow -c ../sgconfig.yml -r ../rules/no-link-attr.yml src
+    ast-grep scan --custom-languages allow -c ../sgconfig.yml -r ../rules/no-spin-loop.yml src

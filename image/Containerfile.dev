@@ -26,14 +26,10 @@ RUN chmod +x /opt/makos/image/install-dev-toolchains.sh \
 # Prefetch exactly the monorepo lockfile. All workspace members must be present so
 # even core-only cargo commands have full dependency resolution available offline.
 COPY Cargo.toml Cargo.lock /opt/makos/prefetch-workspace/
-COPY vericache/foundation /opt/makos/prefetch-workspace/vericache/foundation
-COPY vericache/transfer-core /opt/makos/prefetch-workspace/vericache/transfer-core
-COPY vericache/transfer /opt/makos/prefetch-workspace/vericache/transfer
+COPY vericache/tokens /opt/makos/prefetch-workspace/vericache/tokens
 COPY vericache/kernel /opt/makos/prefetch-workspace/vericache/kernel
-COPY vericache/core /opt/makos/prefetch-workspace/vericache/core
+COPY vericache/drivers /opt/makos/prefetch-workspace/vericache/drivers
 COPY vericache/api /opt/makos/prefetch-workspace/vericache/api
-COPY vericache/bench /opt/makos/prefetch-workspace/vericache/bench
-COPY vericache/python /opt/makos/prefetch-workspace/vericache/python
 COPY makos/pool /opt/makos/prefetch-workspace/makos/pool
 COPY makos/step /opt/makos/prefetch-workspace/makos/step
 COPY makos/contract /opt/makos/prefetch-workspace/makos/contract

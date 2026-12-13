@@ -1,0 +1,10 @@
+id: no-spin-loop
+valid:
+  - |
+    // std::hint::spin_loop(); std::thread::sleep(d);
+    fn clean() -> usize { 42 }
+invalid:
+  - |
+    fn bad_spin() { std::hint::spin_loop(); }
+  - |
+    fn bad_sleep(d: std::time::Duration) { std::thread::sleep(d); }

@@ -1,0 +1,13 @@
+id: no-link-attr
+valid:
+  - |
+    // #[link(name = "ibverbs")]
+    #[repr(C)]
+    struct Clean { x: u32 }
+invalid:
+  - |
+    #[link(name = "ibverbs")]
+    unsafe extern "C" {}
+  - |
+    #[cfg_attr(not(verus_only), link(name = "cuda"))]
+    unsafe extern "C" {}

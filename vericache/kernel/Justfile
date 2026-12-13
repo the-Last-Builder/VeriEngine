@@ -1,12 +1,3 @@
-default:
-    @just --list
-
-verify:
-    cargo verus verify --fwd-verus-args-to roots -p vericache-kernel -- -V spinoff-all --no-cheating
-
-verify-cvc5:
-    cargo verus verify --fwd-verus-args-to roots -p vericache-kernel -- -V cvc5 -V spinoff-all --no-cheating
-
 audit:
     ast-grep scan --custom-languages allow -c ../sgconfig.yml -r ../rules/no-assume-admit-truncate.yml src
     ast-grep scan --custom-languages allow -c ../sgconfig.yml -r ../rules/no-external-escape.yml src
@@ -15,14 +6,5 @@ audit:
     ast-grep scan --custom-languages allow -c ../sgconfig.yml -r ../rules/no-unverified-code.yml src
     ast-grep scan --custom-languages allow -c ../sgconfig.yml -r ../rules/no-panicking-stubs.yml src
     ast-grep scan --custom-languages allow -c ../sgconfig.yml -r ../rules/no-hardware-import-in-core.yml src
-
-fmt:
-    find src -name '*.rs' -exec verusfmt {} +
-
-fmt-check:
-    find src -name '*.rs' -exec verusfmt --check {} +
-
-check: verify verify-cvc5 audit fmt-check
-
-test:
-    cargo test -p vericache-kernel
+    ast-grep scan --custom-languages allow -c ../sgconfig.yml -r ../rules/no-link-attr.yml src
+    ast-grep scan --custom-languages allow -c ../sgconfig.yml -r ../rules/no-spin-loop.yml src

@@ -1,35 +1,22 @@
 [package]
 name = "vericache"
-version = "0.1.0"
-edition = "2024"
-description = "Clean-slate, zero-generic multi-arena 4-tier KV cache facade over the formally verified VeriCache core."
+version.workspace = true
+edition.workspace = true
+description = "Safe multi-arena 4-tier persistent storage facade and deterministic Sans-IO controller over the formally verified VeriCache core."
 
 [package.metadata.verus]
 verify = false
 
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(verus_keep_ghost)', 'cfg(verus_keep_ghost_body)'] }
+[lints]
+workspace = true
 
 [features]
 default = []
-cuda = ["transfer/cuda", "vericache-core/cuda"]
-nvme = ["transfer/nvme", "vericache-core/nvme"]
-rdma = ["transfer/rdma", "vericache-core/rdma"]
-internals = []
+cuda = ["vericache-drivers/cuda"]
+nvme = ["vericache-drivers/nvme"]
+rdma = ["vericache-drivers/rdma"]
 
 [dependencies]
-foundation.workspace = true
-transfer.workspace = true
-vericache-core.workspace = true
-vstd.workspace = true
-
-[[test]]
-name = "cpu_api"
-
-[[test]]
-name = "gpu_nvme_rdma_api"
-required-features = ["cuda", "nvme", "rdma"]
-
-[[test]]
-name = "external_pinned_gpu"
-required-features = ["cuda"]
+vericache-tokens.workspace = true
+vericache-kernel.workspace = true
+vericache-drivers.workspace = true

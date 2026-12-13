@@ -1,9 +1,8 @@
 id: no-assume-admit-truncate
 valid:
   - |
-    // assume(false); admit(); assume_specification; #[verifier::truncate]
+    // assume(false); admit(); assume_specification; #[verifier::truncate]; #[verifier::rlimit(40)]
     verus! {
-        // assume(false); admit();
         fn clean(v: &mut Vec<u8>) {
             v.truncate(4);
         }
@@ -13,10 +12,6 @@ valid:
         fn ok_loop() {}
         #[verifier::when_used_as_spec(clean)]
         fn ok_spec() {}
-        #[verifier::rlimit(40)]
-        fn ok_rlimit() {}
-        #[cfg_attr(verus_only, verifier::rlimit(40))]
-        fn ok_cfg_rlimit() {}
         fn ok_ghost(t: Tracked<u8>) {
             let _ = Tracked::<u8>::assume_new();
         }
@@ -54,6 +49,16 @@ invalid:
   - |
     verus! {
         #[verifier::rlimit(infinity)]
+        fn bad() {}
+    }
+  - |
+    verus! {
+        #[verifier::rlimit(40)]
+        fn bad() {}
+    }
+  - |
+    verus! {
+        #[cfg_attr(verus_only, verifier::rlimit(80))]
         fn bad() {}
     }
   - |

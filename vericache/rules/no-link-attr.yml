@@ -1,0 +1,7 @@
+id: no-link-attr
+language: verus
+severity: error
+message: "Build-time native library linkage (`#[link(...)]`) is forbidden; load hardware drivers exclusively via runtime dlopen or direct Linux syscalls."
+rule:
+  kind: attribute
+  regex: '\blink\s*\('

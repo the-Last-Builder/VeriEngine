@@ -1,33 +1,23 @@
 id: no-hardware-import-in-core
 valid:
   - |
-    // transfer::cuda transfer::rdma
-    use transfer::context::*;
-    use transfer::domain::*;
-    use transfer::context::{Knows, Submitted};
-    use transfer_core::transport::QueuePairEndpoint;
+    // vericache_drivers::sys libc::c_void
+    use vericache_tokens::storage_domain::NodeId;
     verus! {
         fn clean() { let host = 1usize; let cuda = 2usize; }
     }
 invalid:
   - |
-    use transfer::cuda::CudaSlice;
+    use vericache_drivers::DriverGate;
   - |
-    use transfer::{
-        context::*,
-        rdma::RdmaError,
-    };
+    use libc::c_void;
+  - |
+    use std::fs::File;
+  - |
+    use std::net::TcpStream;
   - |
     verus! {
-        fn bad() { let _ = transfer::nvme::NvmeError(0); }
+        fn bad() { let _ = vericache_drivers::sys::DriverError::Busy; }
     }
   - |
-    use transfer as tr;
-  - |
-    use transfer::*;
-  - |
-    use transfer::{domain, self as tr};
-  - |
-    use transfer;
-  - |
-    extern crate transfer as tr;
+    extern crate libc;

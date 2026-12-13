@@ -1,40 +1,9 @@
-default:
-    @just --list
-
-# Verify every proof in vericache-drivers with Z3 (default features and all backends).
-verify:
-    cargo verus verify --fwd-verus-args-to roots -p vericache-drivers -- -V spinoff-all
-    cargo verus verify --fwd-verus-args-to roots -p vericache-drivers --features cuda,nvme,rdma -- -V spinoff-all
-
-# Verify every proof in vericache-drivers with CVC5 (default features and all backends).
-verify-cvc5:
-    cargo verus verify --fwd-verus-args-to roots -p vericache-drivers -- -V cvc5 -V spinoff-all
-    cargo verus verify --fwd-verus-args-to roots -p vericache-drivers --features cuda,nvme,rdma -- -V cvc5 -V spinoff-all
-
-# Enforce TCB boundaries via tree-sitter-verus ast-grep rules:
-# 1. No assume/admit/assume_specification/truncate/resource-limit/inline_air_stmt/skip/axiom anywhere in src/.
-# 2. No non-external_body external verifier escapes anywhere in src/.
-# 3. No panicking stubs (todo!, unimplemented!, panic!, .expect) in src/ outside #[cfg(test)].
-# 4. external_body, unsafe, and non-verus! executable code allowed ONLY in the 5 FFI files `src/sys/*_ffi.rs`.
 audit:
     ast-grep scan --custom-languages allow -c ../sgconfig.yml -r ../rules/no-assume-admit-truncate.yml src
     ast-grep scan --custom-languages allow -c ../sgconfig.yml -r ../rules/no-external-escape.yml src
-    ast-grep scan --custom-languages allow -c ../sgconfig.yml -r ../rules/no-panicking-stubs.yml src
     ast-grep scan --custom-languages allow -c ../sgconfig.yml -r ../rules/no-external-body.yml --globs '!src/sys/*_ffi.rs' src
     ast-grep scan --custom-languages allow -c ../sgconfig.yml -r ../rules/no-unsafe.yml --globs '!src/sys/*_ffi.rs' src
     ast-grep scan --custom-languages allow -c ../sgconfig.yml -r ../rules/no-unverified-code.yml --globs '!src/sys/*_ffi.rs' src
-
-# Format every Rust/Verus source file.
-fmt:
-    find src -name '*.rs' -exec verusfmt {} +
-
-# Check formatting.
-fmt-check:
-    find src -name '*.rs' -exec verusfmt --check {} +
-
-check: verify audit fmt-check
-
-# Run the executable test suite.
-test:
-    cargo test -p vericache-drivers --no-default-features
-    cargo test -p vericache-drivers --features cuda,nvme,rdma
+    ast-grep scan --custom-languages allow -c ../sgconfig.yml -r ../rules/no-panicking-stubs.yml src
+    ast-grep scan --custom-languages allow -c ../sgconfig.yml -r ../rules/no-link-attr.yml src
+    ast-grep scan --custom-languages allow -c ../sgconfig.yml -r ../rules/no-spin-loop.yml src
