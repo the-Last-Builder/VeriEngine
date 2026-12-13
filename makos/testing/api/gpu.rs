@@ -97,7 +97,7 @@ pub mod gpu {
     /// Cascades all cold GPU VRAM blocks across both [`PAGED_ARENA`] and [`PER_SEQ_ARENA`] to
     /// Host DRAM / Local NVMe and delegates to [`CacheSession::wipe_vmm_when_gpu_empty`] to
     /// enforce the mandatory all-empty safety interlock and zero the requested VMM pages/slots.
-    pub fn evict_all_cold_pages_and_wipe_vmm<E, T, L, I>(session: &mut CacheSession<E, T, L, I>, wipe_pages: &[u32], wipe_slots: &[u32]) -> Result<usize, Diagnostic> where E: EvictionPolicy, T: TieringPolicy, L: PeerLocator, I: InboundPeerPolicy;
+    pub fn evict_all_cold_pages_and_wipe_vmm(session: &mut CacheSession, wipe_pages: &[u32], wipe_slots: &[u32]) -> Result<usize, Diagnostic>;
 
     /// Spawns `worker_exe` (or `std::env::current_exe()` when `None`) in `sandbox-worker` mode to
     /// screen `candidate_path` against `base_graph` without loading full model weights.
@@ -320,34 +320,23 @@ pub mod whitebox {
     /// Owned RAII multi-arena `VeriCache` session bound directly over [`StatePools`]'s permanent
     /// VMM paged (`PAGED_ARENA`) and per-sequence (`PER_SEQ_ARENA`) pools.
     // traits: Send
-    pub struct CacheSession<E: EvictionPolicy = LruEviction, T: TieringPolicy = CascadeTiering, L: PeerLocator = ProbeAllPeers, I: InboundPeerPolicy = DefaultInboundPolicy> { /* opaque */ }
-    impl CacheSession<LruEviction, CascadeTiering, ProbeAllPeers, DefaultInboundPolicy> {
-        /// Opens a multi-arena `VeriCache` session over `state_pools` using default LRU eviction,
-        /// cascading tiering, full-peer probing, and default inbound admission policies.
+    pub struct CacheSession { /* opaque */ }
+    impl CacheSession {
+        /// Opens a multi-arena `VeriCache` session over `state_pools` with deterministic 2-band LRU
+        /// cascading tiering and verified transfer-stream fence registration.
         pub fn open(state_pools: Arc<StatePools>, cfg: CacheSessionConfig) -> Result<Self, CudaError>;
-    }
-    impl<E, T, L, I> CacheSession<E, T, L, I> where E: EvictionPolicy, T: TieringPolicy, L: PeerLocator, I: InboundPeerPolicy {
-        /// Opens a multi-arena `VeriCache` session over `state_pools` with caller-supplied eviction,
-        /// tiering, peer-locator, and inbound admission policies.
-        pub fn open_managed(state_pools: Arc<StatePools>, cfg: CacheSessionConfig, eviction: E, tiering: T, peers: L, inbound: I) -> Result<Self, CudaError>;
         /// Gracefully drains pending `VeriCache` transfers, shuts down the session, and releases the
         /// exclusive session lock on [`StatePools`].
         pub fn shutdown(self) -> Result<(), CudaError>;
         /// Shared pass-through reference to the underlying `VeriCache` for `Pool` queries.
         pub fn cache(&self) -> &VeriCache;
-        /// Mutable pass-through reference to the underlying `VeriCache` for `Pool`
-        /// operations (keeps policy event state coherent via `ManagedCache::core_mut`).
+        /// Mutable pass-through reference to the underlying `VeriCache` for `Pool` operations.
         pub fn cache_mut(&mut self) -> &mut VeriCache;
-        /// Shared reference to the policy-managed `ManagedCache` wrapper.
-        pub fn managed(&self) -> &ManagedCache<E, T, L, I>;
-        /// Mutable reference to the policy-managed `ManagedCache` wrapper.
-        pub fn managed_mut(&mut self) -> &mut ManagedCache<E, T, L, I>;
-        /// Advances `VeriCache` hardware completions, policy demotions, and reclamation.
+        /// Advances `VeriCache` hardware completions, cascading demotions, `StageDag`, and reclamation.
         pub fn poll(&mut self) -> Result<PollReport, CudaError>;
         /// Attempts a single O(1) non-blocking `ensure_capacity` step for `(arena, tier, needed)`.
         pub fn try_ensure_capacity(&mut self, arena: ArenaId, tier: TierKind, needed: usize) -> Result<CapacityOutcome, CudaError>;
-        /// Reclaims up to `max_blocks` retired (unlinked and unpinned) blocks on `(arena, tier)`
-        /// in a single non-blocking step.
+        /// Reclaims up to `max_blocks` retired (unlinked and unpinned) blocks on `(arena, tier)`.
         pub fn reclaim_retired_blocks(&mut self, arena: ArenaId, tier: TierKind, max_blocks: usize) -> Result<usize, CudaError>;
         /// Frame byte size of `arena`, if configured on this session.
         pub fn arena_frame_size(&self, arena: ArenaId) -> Option<usize>;
@@ -355,14 +344,18 @@ pub mod whitebox {
         pub fn frame_size(&self) -> usize;
         /// Metadata-only local tier probe for `keys` in `arena` across GPU / DRAM / NVMe.
         pub fn probe_local(&self, arena: ArenaId, keys: &[ObjectKey]) -> Vec<Option<TierKind>>;
-        /// Registers an `Engine`'s primary compute lane (`lane 0`) with this session without
-        /// exposing raw `CUstream` handles outside the CUDA runtime.
+        /// Registers an `Engine`'s primary compute lane (`lane 0`) with this session.
         pub fn register_compute_stream(&mut self, compute_stream: ComputeStreamRef<'_>) -> Result<StreamId, CudaError>;
         /// Records a compute-lane completion watermark token on `stream` for read-retirement fencing.
         pub fn record_compute_sync(&mut self, stream: StreamId) -> Result<SyncToken, CudaError>;
-        /// Records a compute-stream read watermark on every source `BlockRef` pinned
-        /// inside `plan` so D2D copy sources remain protected under Observed Reclamation.
+        /// Records a compute-stream read watermark on every source `BlockRef` pinned inside `plan`.
         pub fn record_copy_plan_reads(&mut self, plan: &CopyPlan, sync: SyncToken) -> Result<(), CudaError>;
+        /// Executes `plan` on the dedicated transfer stream, routing any `wait_events` through
+        /// verified `VeriCache::stream_wait_fences`, and synchronizes the transfer stream.
+        pub fn apply_copy_plan(&self, plan: &CopyPlan) -> Result<(), CudaError>;
+        /// Executes `plan` asynchronously on the dedicated transfer stream fenced against
+        /// `compute_stream`, routing any `wait_events` through verified `VeriCache::stream_wait_fences`.
+        pub fn apply_copy_plan_async(&self, plan: &CopyPlan, compute_stream: ComputeStreamRef<'_>) -> Result<(), CudaError>;
         /// Zeroes specified VMM pages and per-sequence slots on the dedicated transfer stream after
         /// enforcing the mandatory safety interlock that EVERY configured GPU arena is 100% free.
         pub fn wipe_vmm_when_gpu_empty(&mut self, wipe_pages: &[u32], wipe_slots: &[u32]) -> Result<(), CudaError>;
@@ -439,7 +432,7 @@ pub mod whitebox {
     // traits: Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Send, Sync
     pub struct BufferHandle { /* opaque */ }
 
-    /// Configuration for opening a [`CacheSession`] backed by a monomorphic multi-arena `VeriCache`
+    /// Configuration for opening a [`CacheSession`] backed by a multi-arena `VeriCache`
     /// over [`StatePools`]'s permanent fixed-address VMM state pools.
     // traits: Clone, Debug, Eq, PartialEq, Send, Sync
     pub struct CacheSessionConfig {
@@ -449,6 +442,7 @@ pub mod whitebox {
         pub nvme_frames: u32,
         pub per_seq_nvme_frames: Option<u32>,
         pub version_quota: u64,
+        // ... private fields
     }
     impl CacheSessionConfig {
         /// Default minimal ephemeral session for single-turn, batched, or span-diff execution.
@@ -463,6 +457,8 @@ pub mod whitebox {
         pub fn with_per_seq_nvme_frames(self, frames: u32) -> Self;
         /// Overrides the per-session `VeriCache` version quota.
         pub fn with_version_quota(self, version_quota: u64) -> Self;
+        /// Sets the logical cluster node ID and optional RDMA HCA settings for cross-node P/D delivery.
+        pub fn with_rdma(self, node_id: u64, device_name: Option<String>, port: u8, gid_index: u32) -> Self;
     }
 
     /// Opaque borrowed reference to an `Engine`'s primary compute stream (`lane 0`) bound
@@ -632,10 +628,12 @@ pub mod whitebox {
         pub fn state_base_ptr(&self, name: &str) -> Result<u64, CudaError>;
         /// Snapshot of all permanent state device base pointers (for `swap_graph` stability checks).
         pub fn state_device_ptrs(&self) -> BTreeMap<String, u64>;
-        /// Executes a pure-CPU [`CopyPlan`] on the dedicated transfer stream and synchronizes it.
+        /// Executes a pure-CPU [`CopyPlan`] (with empty `wait_events`) on the dedicated transfer
+        /// stream and synchronizes it.
         pub fn apply_copy_plan(&self, plan: &CopyPlan) -> Result<(), CudaError>;
-        /// Executes a pure-CPU [`CopyPlan`] asynchronously on the dedicated transfer stream using a
-        /// non-blocking bidirectional CUDA event fence against `compute_stream` (zero host sync).
+        /// Executes a pure-CPU [`CopyPlan`] (with empty `wait_events`) asynchronously on the
+        /// dedicated transfer stream using a non-blocking bidirectional CUDA event fence against
+        /// `compute_stream`.
         pub fn apply_copy_plan_async(&self, plan: &CopyPlan, compute_stream: ComputeStreamRef<'_>) -> Result<(), CudaError>;
     }
 

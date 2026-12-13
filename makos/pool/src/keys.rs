@@ -19,6 +19,55 @@ pub const VERICACHE_FRAME_ALIGN: usize = 4096;
 const KEY_DOMAIN_PREFIX: &[u8] = b"makos.pool.object_key\0";
 const LAYOUT_DOMAIN_PREFIX: &[u8] = b"makos.pool.layout\0";
 const TOKEN_CHAIN_DOMAIN: &[u8] = b"makos.pool.tokens\0";
+const MEDIA_SPAN_MARKER: u8 = 0xFF;
+
+/// Multimodal content kind tagged onto a contiguous span of placeholder tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum MediaModality {
+    /// Encoded image patch sequence.
+    Image,
+    /// Encoded video frame/patch sequence.
+    Video,
+    /// Encoded audio frame sequence.
+    Audio,
+    /// Model-defined extension modality tag.
+    Custom(u16),
+}
+
+impl MediaModality {
+    fn domain_code(self) -> u32 {
+        match self {
+            Self::Image => 1,
+            Self::Video => 2,
+            Self::Audio => 3,
+            Self::Custom(tag) => 0x1_0000u32 | u32::from(tag),
+        }
+    }
+}
+
+/// Model-agnostic multimodal payload span aligned to placeholder token positions.
+///
+/// Folded per token position inside [`PrefixHasher::update_tokens_with_media`] so identical
+/// placeholder token IDs carrying different images/video frames never collide in `VeriCache`,
+/// while remaining 100% invariant to arbitrary chunk or page-boundary splits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct MediaSpan {
+    /// First logical token position covered by this media payload.
+    pub start_pos: usize,
+    /// Number of contiguous placeholder tokens occupied by this media payload.
+    pub token_len: usize,
+    /// Modality tag separating disjoint encoder pipelines.
+    pub modality: MediaModality,
+    /// Content SHA-256 digest of the raw media payload (or preprocessed tensor).
+    pub content_sha256: [u8; 32],
+}
+
+impl MediaSpan {
+    /// Returns the exclusive end token position covered by this span.
+    pub const fn end_pos(&self) -> usize {
+        self.start_pos.saturating_add(self.token_len)
+    }
+}
 
 /// Distributed topology, rank assignment, and per-state sharding identity folded into
 /// [`layout_fingerprint_with_sharding`] so distinct parallel ranks derive strictly disjoint keys.
@@ -199,6 +248,40 @@ impl PrefixHasher {
         self.token_len = self.token_len.saturating_add(tokens.len() as u64);
     }
 
+    /// Appends tokens starting at logical position `start_pos` while folding any overlapping
+    /// [`MediaSpan`] entries per token position so the resulting digest is strictly invariant
+    /// to how the prompt is split across chunks or page boundaries.
+    ///
+    /// When `media` is empty, produces the bit-identical stream as [`Self::update_tokens`].
+    pub fn update_tokens_with_media(
+        &mut self,
+        start_pos: usize,
+        tokens: &[u32],
+        media: &[MediaSpan],
+    ) {
+        if media.is_empty() {
+            self.update_tokens(tokens);
+            return;
+        }
+        for (idx, &tok) in tokens.iter().enumerate() {
+            let pos = start_pos.saturating_add(idx);
+            self.hasher.update(tok.to_le_bytes());
+            for span in media {
+                if pos >= span.start_pos && pos < span.end_pos() {
+                    let rel = u64::try_from(pos - span.start_pos).unwrap_or(u64::MAX);
+                    self.hasher.update([MEDIA_SPAN_MARKER]);
+                    self.hasher
+                        .update(span.modality.domain_code().to_le_bytes());
+                    self.hasher.update(span.content_sha256);
+                    self.hasher.update(rel.to_le_bytes());
+                }
+            }
+        }
+        self.token_len = self
+            .token_len
+            .saturating_add(u64::try_from(tokens.len()).unwrap_or(u64::MAX));
+    }
+
     /// Returns the number of tokens absorbed so far.
     pub fn token_len(&self) -> u64 {
         self.token_len
@@ -217,6 +300,13 @@ impl PrefixHasher {
     pub fn digest_of(tokens: &[u32]) -> [u8; 32] {
         let mut h = Self::new();
         h.update_tokens(tokens);
+        h.digest()
+    }
+
+    /// One-shot convenience digest for a complete token slice with optional multimodal spans.
+    pub fn digest_of_with_media(tokens: &[u32], media: &[MediaSpan]) -> [u8; 32] {
+        let mut h = Self::new();
+        h.update_tokens_with_media(0, tokens, media);
         h.digest()
     }
 }
@@ -312,19 +402,7 @@ fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
 }
 
 fn digest_to_object_key(bytes: [u8; 32]) -> ObjectKey {
-    let w0 = u64::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ]);
-    let w1 = u64::from_le_bytes([
-        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-    ]);
-    let w2 = u64::from_le_bytes([
-        bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
-    ]);
-    let w3 = u64::from_le_bytes([
-        bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
-    ]);
-    ObjectKey([w0, w1, w2, w3])
+    ObjectKey(bytes)
 }
 
 /// Metadata-only local tier probe for a batch of derived object keys in `arena`

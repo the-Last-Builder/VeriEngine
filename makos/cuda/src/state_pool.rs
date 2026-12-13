@@ -10,7 +10,6 @@ use makos_pool::{
 };
 use makos_step::{StateKind, VerifiedStepGraph, graph_ir};
 
-use crate::cache::wait_plan_fences;
 use crate::error::CudaError;
 use crate::sys::{CudaContext, CudaEvent, CudaStream, VmmRegion};
 
@@ -720,8 +719,33 @@ impl StatePools {
         f(&lane.stream)
     }
 
-    /// Executes a pure-CPU [`CopyPlan`] on the dedicated transfer stream and synchronizes it.
+    pub(crate) fn transfer_stream_raw_addr(&self) -> usize {
+        let lane = self
+            .transfer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        lane.stream.raw_addr()
+    }
+
+    /// Executes a pure-CPU [`CopyPlan`] (with empty `wait_events`) on the dedicated transfer
+    /// stream and synchronizes it.
     pub fn apply_copy_plan(&self, plan: &CopyPlan) -> Result<(), CudaError> {
+        if !plan.wait_events.is_empty() {
+            return Err(CudaError::caller_api(
+                "StatePools::apply_copy_plan",
+                "empty CopyPlan::wait_events (use CacheSession::apply_copy_plan for EventFence-guarded plans)",
+                format!("{} wait_events", plan.wait_events.len()),
+                "StatePools cannot wait on opaque VeriCache EventFences without a CacheSession",
+            ));
+        }
+        self.apply_copy_plan_with_wait(plan, || Ok(()))
+    }
+
+    pub(crate) fn apply_copy_plan_with_wait(
+        &self,
+        plan: &CopyPlan,
+        wait_fn: impl FnOnce() -> Result<(), CudaError>,
+    ) -> Result<(), CudaError> {
         if plan.is_empty() {
             return Ok(());
         }
@@ -729,7 +753,7 @@ impl StatePools {
             .transfer
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut res = wait_plan_fences(&lane.stream, &plan.wait_events);
+        let mut res = wait_fn();
         if res.is_ok()
             && let Some(ref paged) = self.paged_pool
         {
@@ -745,8 +769,9 @@ impl StatePools {
         sync_res
     }
 
-    /// Executes a pure-CPU [`CopyPlan`] asynchronously on the dedicated transfer stream using a
-    /// non-blocking bidirectional CUDA event fence against `compute_stream` (zero host sync).
+    /// Executes a pure-CPU [`CopyPlan`] (with empty `wait_events`) asynchronously on the
+    /// dedicated transfer stream using a non-blocking bidirectional CUDA event fence against
+    /// `compute_stream`.
     pub fn apply_copy_plan_async(
         &self,
         plan: &CopyPlan,
@@ -768,6 +793,23 @@ impl StatePools {
         plan: &CopyPlan,
         compute_stream: &CudaStream,
     ) -> Result<(), CudaError> {
+        if !plan.wait_events.is_empty() {
+            return Err(CudaError::caller_api(
+                "StatePools::apply_copy_plan_async",
+                "empty CopyPlan::wait_events (use CacheSession::apply_copy_plan_async for EventFence-guarded plans)",
+                format!("{} wait_events", plan.wait_events.len()),
+                "StatePools cannot wait on opaque VeriCache EventFences without a CacheSession",
+            ));
+        }
+        self.apply_copy_plan_async_with_wait(plan, compute_stream, || Ok(()))
+    }
+
+    pub(crate) fn apply_copy_plan_async_with_wait(
+        &self,
+        plan: &CopyPlan,
+        compute_stream: &CudaStream,
+        wait_fn: impl FnOnce() -> Result<(), CudaError>,
+    ) -> Result<(), CudaError> {
         if plan.is_empty() {
             return Ok(());
         }
@@ -778,7 +820,7 @@ impl StatePools {
         lane.pre_copy_event.record(compute_stream)?;
         lane.stream.wait_event(&lane.pre_copy_event)?;
         let res = (|| -> Result<(), CudaError> {
-            wait_plan_fences(&lane.stream, &plan.wait_events)?;
+            wait_fn()?;
             if let Some(ref paged) = self.paged_pool {
                 paged.enqueue_copy_plan(plan, &lane.stream)?;
             }

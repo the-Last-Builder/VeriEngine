@@ -275,11 +275,9 @@ fn toy_eager_vs_cuda_graph_parity_and_oracle_match() {
             .register_compute_stream(engine.compute_stream_ref())
             .expect("register compute stream");
         {
-            let cache = session.cache_mut();
-
             // Step 1: 10-token prompt crossing the 8-token KV page boundary.
             let prompt_toks = vec![1, 5, 9, 13, 17, 21, 25, 29, 33, 37];
-            let (mut lease_a, plan_a) = pool.lease(cache, 24).unwrap();
+            let (mut lease_a, plan_a) = pool.lease(session.cache_mut(), 24).unwrap();
             engine.apply_copy_plan_async(&plan_a).unwrap();
             oracle.apply_state_copies(&plan_a.page_copies, plan_a.slot_copy, &plan_a.zero_slots);
             let b1 = make_batch(
@@ -302,13 +300,16 @@ fn toy_eager_vs_cuda_graph_parity_and_oracle_match() {
             }
 
             // Fork lease_a at length 10 -> lease_b (shares sealed page 0, copies partial page 1 + PerSeq slot).
-            let (mut lease_b, fork_plan) =
-                pool.fork(cache, &mut lease_a, 10, 24, Some(s0)).unwrap();
+            let (mut lease_b, fork_plan) = pool
+                .fork(session.cache_mut(), &mut lease_a, 10, 24, Some(s0))
+                .unwrap();
             assert!(
                 !fork_plan.wait_events.is_empty(),
                 "forking partial tail + PerSeq slot on active stream must emit GPU event fence"
             );
-            engine.apply_copy_plan_async(&fork_plan).unwrap();
+            session
+                .apply_copy_plan_async(&fork_plan, engine.compute_stream_ref())
+                .unwrap();
             oracle.apply_state_copies(
                 &fork_plan.page_copies,
                 fork_plan.slot_copy,
@@ -363,16 +364,18 @@ fn toy_eager_vs_cuda_graph_parity_and_oracle_match() {
             }
 
             drop(lease_a);
-            let _ = pool.poll(cache).unwrap();
+            let _ = pool.poll(session.cache_mut()).unwrap();
             // Checkpoint lease_b on active stream and verify PerSeq slot_fence propagates to lease_from!
-            let (ckpt_b, ckpt_plan) = pool.checkpoint(cache, &mut lease_b, Some(s0)).unwrap();
+            let (ckpt_b, ckpt_plan) = pool
+                .checkpoint(session.cache_mut(), &mut lease_b, Some(s0))
+                .unwrap();
             assert!(
                 ckpt_b.slot_fence().is_some(),
                 "GPU PerSeq checkpoint on active stream must carry a live EventFence"
             );
             assert!(!ckpt_plan.wait_events.is_empty());
             let (lease_c, from_plan) = pool
-                .lease_from(cache, &ckpt_b, lease_b.filled_len(), 16)
+                .lease_from(session.cache_mut(), &ckpt_b, lease_b.filled_len(), 16)
                 .unwrap();
             assert!(
                 !from_plan.wait_events.is_empty(),
@@ -381,7 +384,7 @@ fn toy_eager_vs_cuda_graph_parity_and_oracle_match() {
             drop(lease_c);
             drop(ckpt_b);
             drop(lease_b);
-            let _ = pool.poll(cache).unwrap();
+            let _ = pool.poll(session.cache_mut()).unwrap();
         }
         session
             .shutdown()
@@ -818,7 +821,9 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
     assert_eq!(hyd.cache_hit_pages, 4);
     assert_eq!(hyd.hit_tiers, vec![Some(TierKind::Dram); 4]);
     assert_eq!(hyd.per_seq_hit_tier, Some(TierKind::Dram));
-    engine.apply_copy_plan_async(&hyd.copy_plan).unwrap();
+    session
+        .apply_copy_plan_async(&hyd.copy_plan, engine.compute_stream_ref())
+        .unwrap();
     engine.synchronize_compute().unwrap();
 
     let lease_hydrated = hyd.lease;

@@ -1,11 +1,10 @@
 id: no-direct-vericache-ops
 language: rust
 severity: error
-message: "Direct VeriCache construction, direct cache mutation/eviction/transfer/stream operations, and raw CUevent handle bridges are confined strictly to makos-pool, makos/cuda/src/cache.rs, and integration tests."
+message: "Direct VeriCache construction and direct cache mutation/eviction/transfer/stream/RDMA/slab operations are confined strictly to makos-pool, makos/cuda/src/cache.rs, and integration tests."
 rule:
   any:
-    # 1. Direct method calls on VeriCache / ManagedCache mutation, eviction, transfer, stream, and raw event bridge APIs
-    #    (used only for sub-crate exemptions where crate-wide clippy.toml cannot forbid them without weakening tests/resident.rs).
+    # 1. Direct method calls on VeriCache mutation, eviction, staging, slab, RDMA, and stream APIs.
     - kind: call_expression
       has:
         field: function
@@ -13,7 +12,7 @@ rule:
         has:
           field: field
           kind: field_identifier
-          regex: '^(alloc_mut|free_mut|free_in_flight|write_mut_host|read_mut_host|freeze_async|freeze_sync|put_host|pin_hottest|pin_or_promote_async|read_host|copy_to_tier_async|fetch_into_async|finish_mut|pull_from_peer_async|pull_batch_from_peer_async|poll_pull|flush_staged|grant_inbound_fetch|grant_inbound_fetch_batch|reject_inbound_fetch|evict|reclaim|register_stream|record_sync|record_fence|is_sync_retired|record_mut_access|record_in_flight_access|add_arena|add_peer|remove_peer|raw_handle)$'
+          regex: '^(alloc_mut|alloc_mut_for_tenant|alloc_mut_ordered_handoff|free_mut|write_mut_host|read_mut_host|freeze_async|freeze_sync|pin_for_tenant|read_host|copy_to_tier_async|copy_to_tier_for_tenant_async|copy_mut_to_mut_async|stage_to_tier_async|stage_to_tier_for_tenant_async|poll_stage|cancel_stage|register_ro_slab|gather_ro_rows_to_host|poll_ro_gather|ro_slab_host_addr|grant_remote_read|revoke_remote_grant|send_rdma_control|pull_slice_from_peer_async|poll_pull|evict|evict_for_tenant|evict_cold|evict_tenant|reclaim|set_policy|set_tenant_quota|register_stream|record_sync|record_fence|stream_wait_fences|is_sync_retired|record_mut_access|record_reads|add_peer)$'
     # 2. Turbofish method calls on direct VeriCache mutation/transfer methods.
     - kind: call_expression
       has:
@@ -25,19 +24,19 @@ rule:
           has:
             field: field
             kind: field_identifier
-            regex: '^(alloc_mut|free_mut|free_in_flight|write_mut_host|read_mut_host|freeze_async|freeze_sync|put_host|pin_hottest|pin_or_promote_async|read_host|copy_to_tier_async|fetch_into_async|finish_mut|pull_from_peer_async|pull_batch_from_peer_async|poll_pull|flush_staged|grant_inbound_fetch|grant_inbound_fetch_batch|reject_inbound_fetch|evict|reclaim|register_stream|record_sync|record_fence|is_sync_retired|record_mut_access|record_in_flight_access|add_arena|add_peer|remove_peer|raw_handle)$'
-    # 3. Associated / UFCS paths (including `VeriCache::open`, `ManagedCache::{with_defaults,new}`, and `EventFence::raw_handle`).
+            regex: '^(alloc_mut|alloc_mut_for_tenant|alloc_mut_ordered_handoff|free_mut|write_mut_host|read_mut_host|freeze_async|freeze_sync|pin_for_tenant|read_host|copy_to_tier_async|copy_to_tier_for_tenant_async|copy_mut_to_mut_async|stage_to_tier_async|stage_to_tier_for_tenant_async|poll_stage|cancel_stage|register_ro_slab|gather_ro_rows_to_host|poll_ro_gather|ro_slab_host_addr|grant_remote_read|revoke_remote_grant|send_rdma_control|pull_slice_from_peer_async|poll_pull|evict|evict_for_tenant|evict_cold|evict_tenant|reclaim|set_policy|set_tenant_quota|register_stream|record_sync|record_fence|stream_wait_fences|is_sync_retired|record_mut_access|record_reads|add_peer)$'
+    # 3. Associated / UFCS paths (including `VeriCache::open`).
     - kind: scoped_identifier
       has:
         field: name
         kind: identifier
-        regex: '^(alloc_mut|free_mut|free_in_flight|write_mut_host|read_mut_host|freeze_async|freeze_sync|put_host|pin_hottest|pin_or_promote_async|read_host|copy_to_tier_async|fetch_into_async|finish_mut|pull_from_peer_async|pull_batch_from_peer_async|poll_pull|flush_staged|grant_inbound_fetch|grant_inbound_fetch_batch|reject_inbound_fetch|evict|reclaim|register_stream|record_sync|record_fence|is_sync_retired|record_mut_access|record_in_flight_access|add_arena|add_peer|remove_peer|raw_handle)$'
+        regex: '^(alloc_mut|alloc_mut_for_tenant|alloc_mut_ordered_handoff|free_mut|write_mut_host|read_mut_host|freeze_async|freeze_sync|pin_for_tenant|read_host|copy_to_tier_async|copy_to_tier_for_tenant_async|copy_mut_to_mut_async|stage_to_tier_async|stage_to_tier_for_tenant_async|poll_stage|cancel_stage|register_ro_slab|gather_ro_rows_to_host|poll_ro_gather|ro_slab_host_addr|grant_remote_read|revoke_remote_grant|send_rdma_control|pull_slice_from_peer_async|poll_pull|evict|evict_for_tenant|evict_cold|evict_tenant|reclaim|set_policy|set_tenant_quota|register_stream|record_sync|record_fence|stream_wait_fences|is_sync_retired|record_mut_access|record_reads|add_peer)$'
     - kind: scoped_identifier
-      regex: '(^|::)(VeriCache::open|ManagedCache::(with_defaults|new))$'
-    # 4. Direct VeriCache construction, hardware hub, and external slab configuration types.
+      regex: '(^|::)VeriCache::open$'
+    # 4. Direct VeriCache construction, hardware hub, policy/quota, slab, and staging types.
     - kind: use_declaration
-      regex: '\b(NodeRuntime|CacheConfig|ArenaConfig|GpuTierConfig|DramTierConfig|NvmeTierConfig|GpuDeviceConfig|NvmeHubConfig|RdmaHubConfig|ExternalDeviceSlab|ExternalHostSlab|GpuBacking|HostBacking|NvmeBacking|HostPinning)\b'
+      regex: '\b(CacheConfig|ArenaConfig|GpuTierConfig|DramTierConfig|NvmeTierConfig|GpuDeviceConfig|NvmeHubConfig|RdmaHubConfig|PolicyConfig|TenantQuota|RoSlabConfig|RoSlabBacking|StageHandle|PullHandle|ExternalDeviceSlab|ExternalHostSlab|GpuBacking|HostBacking|NvmeBacking|HostPinning)\b'
     - kind: type_identifier
-      regex: '^(NodeRuntime|CacheConfig|ArenaConfig|GpuTierConfig|DramTierConfig|NvmeTierConfig|GpuDeviceConfig|NvmeHubConfig|RdmaHubConfig|ExternalDeviceSlab|ExternalHostSlab|GpuBacking|HostBacking|NvmeBacking|HostPinning)$'
+      regex: '^(CacheConfig|ArenaConfig|GpuTierConfig|DramTierConfig|NvmeTierConfig|GpuDeviceConfig|NvmeHubConfig|RdmaHubConfig|PolicyConfig|TenantQuota|RoSlabConfig|RoSlabBacking|StageHandle|PullHandle|ExternalDeviceSlab|ExternalHostSlab|GpuBacking|HostBacking|NvmeBacking|HostPinning)$'
     - kind: identifier
-      regex: '^(NodeRuntime|CacheConfig|ArenaConfig|GpuTierConfig|DramTierConfig|NvmeTierConfig|GpuDeviceConfig|NvmeHubConfig|RdmaHubConfig|ExternalDeviceSlab|ExternalHostSlab|GpuBacking|HostBacking|NvmeBacking|HostPinning)$'
+      regex: '^(CacheConfig|ArenaConfig|GpuTierConfig|DramTierConfig|NvmeTierConfig|GpuDeviceConfig|NvmeHubConfig|RdmaHubConfig|PolicyConfig|TenantQuota|RoSlabConfig|RoSlabBacking|StageHandle|PullHandle|ExternalDeviceSlab|ExternalHostSlab|GpuBacking|HostBacking|NvmeBacking|HostPinning)$'

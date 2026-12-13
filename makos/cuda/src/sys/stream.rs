@@ -64,22 +64,6 @@ impl CudaStream {
         self.ctx.driver().check(rc, "cuStreamWaitEvent")
     }
 
-    /// Enqueues a stream-side wait on an externally owned `CUevent` handle (cast to `usize`,
-    /// e.g. from `CopyPlan.wait_events`).
-    pub(crate) fn wait_raw_event(&self, raw_event: usize) -> Result<(), CudaError> {
-        if raw_event == 0 {
-            return Ok(());
-        }
-        self.ctx.bind_current()?;
-        // SAFETY: Caller supplies a live `CUevent` handle recorded on the same device context
-        // (such as a `VeriCache` `Sealing` page writer event); `0` is handled above.
-        let rc =
-            unsafe { (self.ctx.driver().cuStreamWaitEvent)(self.raw, raw_event as CUevent, 0) };
-        self.ctx
-            .driver()
-            .check(rc, "cuStreamWaitEvent(external_raw_event)")
-    }
-
     /// Enqueues an asynchronous pinned-host-to-device copy into a caller-validated device address
     /// `dst_dev_ptr` (`[src_offset..src_offset + len)` inside `src_pinned`).
     pub(crate) fn copy_pinned_to_dev_ptr_async(

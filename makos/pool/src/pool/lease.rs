@@ -228,7 +228,7 @@ impl Checkpoint {
     /// checkpoint has retired its write fence and entered the `VeriCache` catalog (`Published`).
     ///
     /// Cross-node P/D handoff MUST wait until `is_published()` returns `true`. Local sharing via
-    /// `PrefixIndex` / `Pool::lease_from` is safe while `Sealing`.
+    /// `Pool::lease_from` is safe while `Sealing`.
     pub fn is_published(&self) -> bool {
         self.chain.as_ref().is_none_or(|node| node.all_published())
             && self.slot.as_ref().is_none_or(BlockRef::is_published)

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use vericache::{CacheConfig, SealMode, TierKind, VeriCache};
+use vericache::{TierKind, VeriCache};
 
 use super::*;
 use crate::spec::PAGED_ARENA;
@@ -190,20 +190,38 @@ fn probe_local_reports_dram_residency_without_data_movement() {
     let k0 = ns.derive_full_page_key(prefix_hash(&[1, 2, 3, 4]), 0);
     let k1 = ns.derive_full_page_key(prefix_hash(&[5, 6, 7, 8]), 1);
 
-    let mut cache = VeriCache::open(CacheConfig::single_arena(0, frame_size, 8)).unwrap();
+    use vericache::{ArenaConfig, CacheConfig, DramTierConfig, HostBacking, HostPinning, SealMode};
+    let cfg = CacheConfig::multi_arena(
+        0,
+        vec![ArenaConfig {
+            id: PAGED_ARENA,
+            name: "paged".to_owned(),
+            block_size: frame_size,
+            reserved_prefix_blocks: 0,
+            gpu: None,
+            dram: Some(DramTierConfig {
+                num_blocks: 8,
+                backing: HostBacking::Owned { alignment: 4096 },
+                pinning: HostPinning::None,
+                rdma_capable: false,
+            }),
+            nvme: None,
+        }],
+    );
+    let mut cache = VeriCache::open(cfg).unwrap();
     assert_eq!(
         probe_local(&cache, PAGED_ARENA, &[k0, k1]),
         vec![None, None]
     );
 
-    let _blk = cache
-        .put_host(
-            PAGED_ARENA,
-            k0,
-            &vec![0x5Au8; frame_size],
-            SealMode::InsertIfAbsent,
-        )
+    let m = cache.alloc_mut(PAGED_ARENA, TierKind::Dram).unwrap();
+    cache
+        .write_mut_host(&m, 0, &vec![0x5Au8; frame_size])
         .unwrap();
+    let _blk = cache
+        .freeze_sync(m, k0, SealMode::InsertIfAbsent)
+        .unwrap()
+        .block;
     assert_eq!(
         probe_local(&cache, PAGED_ARENA, &[k0, k1]),
         vec![Some(TierKind::Dram), None]

@@ -1,16 +1,21 @@
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 
 use vericache::{
     ArenaConfig, ArenaId, BlockState, CacheConfig, DramTierConfig, EvictMode, ExternalStream,
-    HostBacking, HostPinning, TierKind, VeriCache,
+    HostBacking, HostPinning, RoSlabBacking, RoSlabConfig, TenantId, TierKind, VeriCache,
 };
 
 use super::*;
 use crate::keys::{
-    layout_fingerprint, prefix_hash, recommended_frame_size, recommended_per_seq_frame_size,
+    MediaModality, MediaSpan, layout_fingerprint, prefix_hash, recommended_frame_size,
+    recommended_per_seq_frame_size,
 };
-use crate::prefix::PrefixIndex;
 use crate::spec::{PAGED_ARENA, PER_SEQ_ARENA, StateSpec};
+
+fn test_stream(raw: usize) -> ExternalStream {
+    ExternalStream::new(NonZeroUsize::new(raw).unwrap())
+}
 
 fn test_namespace(specs: &[StateSpec], tag: &str) -> KeyNamespace {
     let fp = layout_fingerprint(specs, tag).unwrap();
@@ -67,10 +72,9 @@ fn evict_cold(cache: &mut VeriCache, arena: ArenaId, budget: usize) -> usize {
         if evicted >= budget {
             break;
         }
-        if !entry.pinned
-            && cache
-                .evict(arena, entry.key, TierKind::Dram, EvictMode::IfUnpinned)
-                .is_ok()
+        if cache
+            .evict(arena, entry.key, TierKind::Dram, EvictMode::IfUnpinned)
+            .is_ok()
         {
             evicted += 1;
         }
@@ -139,11 +143,8 @@ fn sealing_local_sharing_is_published_gate_and_dedup() {
     let ns = test_namespace(&specs, "sealing-gate");
 
     let mut cache = open_cpu_cache(frame_size, 8, None, 0);
-    let s0 = cache
-        .register_stream(ExternalStream::new(0x1000).unwrap())
-        .unwrap();
+    let s0 = cache.register_stream(test_stream(0x1000)).unwrap();
     let pool = Pool::new(PoolConfig::from_specs(&specs, 8, 0).unwrap(), ns).unwrap();
-    let mut prefix = PrefixIndex::new();
 
     // 1. Incremental decode + Copy-On-Freeze checkpoint at partial tail len=6.
     let (mut l1, _) = pool.lease(&mut cache, 12).unwrap();
@@ -152,18 +153,8 @@ fn sealing_local_sharing_is_published_gate_and_dedup() {
     assert_eq!(plan_ckpt.page_copies.len(), 1);
     assert!(!ckpt_sealing.is_published(), "must be Sealing before poll");
 
-    // Local PrefixIndex sharing of a Sealing checkpoint is allowed immediately.
-    prefix
-        .insert("t0", &[10, 20, 30, 40, 50, 60], ckpt_sealing.clone(), 1)
-        .unwrap();
-    let matched = prefix
-        .match_longest("t0", &[10, 20, 30, 40, 50, 60, 70], 2)
-        .unwrap();
-    assert_eq!(matched.matched_len, 6);
-    assert!(!matched.checkpoint.is_published());
-    let (l_shared, plan_shared) = pool
-        .lease_from(&mut cache, &matched.checkpoint, 6, 8)
-        .unwrap();
+    // Local sharing of a Sealing checkpoint via Pool::lease_from is allowed immediately.
+    let (l_shared, plan_shared) = pool.lease_from(&mut cache, &ckpt_sealing, 6, 8).unwrap();
     assert_eq!(l_shared.page_table()[0], ckpt_sealing.page_ids()[0]);
     assert_eq!(plan_shared.page_copies.len(), 1);
     assert_eq!(plan_shared.page_copies[0].0, ckpt_sealing.page_ids()[1]);
@@ -192,9 +183,7 @@ fn sealing_local_sharing_is_published_gate_and_dedup() {
     // 4. Hydrate a fresh request directly from VeriCache after dropping local handles.
     drop(l1);
     drop(l2);
-    drop(matched);
     drop(ckpt_sealing);
-    prefix.clear();
     let _ = pool.poll(&mut cache).unwrap();
 
     let hyd = pool
@@ -236,9 +225,7 @@ fn per_seq_slot_fenced_reclamation_waits_for_sync_token() {
     let ns = test_namespace(&specs, "slot-fence");
 
     let mut cache = open_cpu_cache(frame_size, 8, per_seq_size, 2);
-    let s0 = cache
-        .register_stream(ExternalStream::new(0x1000).unwrap())
-        .unwrap();
+    let s0 = cache.register_stream(test_stream(0x1000)).unwrap();
     let pool = Pool::new(PoolConfig::from_specs(&specs, 8, 2).unwrap(), ns).unwrap();
     let (lease, _) = pool.lease(&mut cache, 4).unwrap();
     let sync = cache.record_sync(s0).unwrap();
@@ -415,15 +402,13 @@ fn randomized_1000_round_property_oracle_on_vericache_host_dram() {
     let ns = test_namespace(&specs, "prop-1000");
 
     let mut cache = open_cpu_cache(frame_size, total_pages, per_seq_size, total_slots);
-    let s0 = cache
-        .register_stream(ExternalStream::new(0xA000).unwrap())
-        .unwrap();
+    let s0 = cache.register_stream(test_stream(0xA000)).unwrap();
     let pool = Pool::new(
         PoolConfig::from_specs(&specs, total_pages, total_slots).unwrap(),
         ns,
     )
     .unwrap();
-    let mut prefix = PrefixIndex::new();
+    let mut local_ckpts: BTreeMap<Vec<u32>, Checkpoint> = BTreeMap::new();
     let mut rng = fastrand::Rng::with_seed(0xC0DE_5EED_1000);
 
     struct ActiveSeq {
@@ -463,14 +448,15 @@ fn randomized_1000_round_property_oracle_on_vericache_host_dram() {
         }
     };
 
-    let recover_busy = |pool: &Pool, cache: &mut VeriCache, prefix: &mut PrefixIndex| {
-        let _ = prefix.evict_lru();
-        let _ = pool.poll(cache).unwrap();
-        let _ = evict_cold(cache, PAGED_ARENA, 6);
-        let _ = evict_cold(cache, PER_SEQ_ARENA, 6);
-    };
+    let recover_busy =
+        |pool: &Pool, cache: &mut VeriCache, ckpts: &mut BTreeMap<Vec<u32>, Checkpoint>| {
+            let _ = ckpts.pop_first();
+            let _ = pool.poll(cache).unwrap();
+            let _ = evict_cold(cache, PAGED_ARENA, 6);
+            let _ = evict_cold(cache, PER_SEQ_ARENA, 6);
+        };
 
-    for round in 1..=1000u64 {
+    for _round in 1..=1000u64 {
         let action = rng.u8(0..100);
         match action {
             0..=22 if seqs.len() < 4 => {
@@ -478,34 +464,40 @@ fn randomized_1000_round_property_oracle_on_vericache_host_dram() {
                 let target_len = prompt_len + rng.usize(0..=6);
                 let prompt: Vec<u32> = (0..prompt_len).map(|_| rng.u32(1..=4)).collect();
 
-                if let Some(m) = prefix.match_longest("t0", &prompt, round)
-                    && m.matched_len == m.checkpoint.token_len()
+                let matched = (1..=prompt.len()).rev().find_map(|len| {
+                    local_ckpts
+                        .get(&prompt[..len])
+                        .cloned()
+                        .map(|ckpt| (len, ckpt))
+                });
+                if let Some((matched_len, ckpt)) = matched
+                    && matched_len == ckpt.token_len()
                 {
-                    if !m.checkpoint.is_published() {
+                    if !ckpt.is_published() {
                         total_sealing_shared += 1;
                     }
                     match pool.lease_from(
                         &mut cache,
-                        &m.checkpoint,
-                        m.matched_len,
-                        target_len.max(m.matched_len),
+                        &ckpt,
+                        matched_len,
+                        target_len.max(matched_len),
                     ) {
                         Ok((lease, plan)) => {
                             apply_oracle_plan(&plan, &mut phys_page_stamps, &mut phys_slot_stamps);
-                            let mut stamps = Vec::with_capacity(m.matched_len);
-                            for pos in 0..m.matched_len {
+                            let mut stamps = Vec::with_capacity(matched_len);
+                            for pos in 0..matched_len {
                                 let pid = lease.page_table()[pos / 4] as usize;
                                 stamps.push(phys_page_stamps[pid][pos % 4]);
                             }
                             seqs.push(ActiveSeq {
                                 lease,
-                                tokens: prompt[..m.matched_len].to_vec(),
+                                tokens: prompt[..matched_len].to_vec(),
                                 checkpoints: Vec::new(),
                                 logical_stamps: stamps,
                             });
                         }
                         Err(PoolError::Denied(Denied::Busy { .. })) => {
-                            recover_busy(&pool, &mut cache, &mut prefix);
+                            recover_busy(&pool, &mut cache, &mut local_ckpts);
                             total_busy_recoveries += 1;
                         }
                         Err(e) => panic!("unexpected lease_from error: {e}"),
@@ -522,7 +514,7 @@ fn randomized_1000_round_property_oracle_on_vericache_host_dram() {
                             });
                         }
                         Err(PoolError::Denied(Denied::Busy { .. })) => {
-                            recover_busy(&pool, &mut cache, &mut prefix);
+                            recover_busy(&pool, &mut cache, &mut local_ckpts);
                             total_busy_recoveries += 1;
                         }
                         Err(e) => panic!("unexpected lease error: {e}"),
@@ -538,7 +530,7 @@ fn randomized_1000_round_property_oracle_on_vericache_host_dram() {
                         match pool.ensure_capacity(&mut cache, &mut seqs[idx].lease, new_cap) {
                             Ok(()) => {}
                             Err(PoolError::Denied(Denied::Busy { .. })) => {
-                                recover_busy(&pool, &mut cache, &mut prefix);
+                                recover_busy(&pool, &mut cache, &mut local_ckpts);
                                 total_busy_recoveries += 1;
                                 continue;
                             }
@@ -594,12 +586,12 @@ fn randomized_1000_round_property_oracle_on_vericache_host_dram() {
                                 seqs[idx].logical_stamps[pos] = phys_page_stamps[pid][pos % 4];
                             }
                             let toks = seqs[idx].tokens.clone();
-                            let _ = prefix.insert("t0", &toks, ckpt.clone(), round);
+                            local_ckpts.insert(toks.clone(), ckpt.clone());
                             seqs[idx].checkpoints.push((ckpt, toks));
                             verify_seq_oracle(&seqs[idx], &phys_page_stamps);
                         }
                         Err(PoolError::Denied(Denied::Busy { .. })) => {
-                            recover_busy(&pool, &mut cache, &mut prefix);
+                            recover_busy(&pool, &mut cache, &mut local_ckpts);
                             total_busy_recoveries += 1;
                         }
                         Err(e) => panic!("unexpected checkpoint error: {e}"),
@@ -637,7 +629,7 @@ fn randomized_1000_round_property_oracle_on_vericache_host_dram() {
                         });
                     }
                     Err(PoolError::Denied(Denied::Busy { .. })) => {
-                        recover_busy(&pool, &mut cache, &mut prefix);
+                        recover_busy(&pool, &mut cache, &mut local_ckpts);
                         total_busy_recoveries += 1;
                     }
                     Err(e) => panic!("unexpected fork error: {e}"),
@@ -659,7 +651,7 @@ fn randomized_1000_round_property_oracle_on_vericache_host_dram() {
                             seqs[idx].logical_stamps = restored;
                         }
                         Err(PoolError::Denied(Denied::Busy { .. })) => {
-                            recover_busy(&pool, &mut cache, &mut prefix);
+                            recover_busy(&pool, &mut cache, &mut local_ckpts);
                             total_busy_recoveries += 1;
                         }
                         Err(e) => panic!("unexpected rollback error: {e}"),
@@ -672,14 +664,14 @@ fn randomized_1000_round_property_oracle_on_vericache_host_dram() {
                 if seq.lease.filled_len() > 0 && rng.bool() {
                     let len = seq.lease.filled_len();
                     let ckpt = pool.retire(&mut cache, seq.lease, len, Some(s0)).unwrap();
-                    let _ = prefix.insert("t0", &seq.tokens, ckpt, round);
+                    local_ckpts.insert(seq.tokens, ckpt);
                 } else {
                     drop(seq);
                 }
             }
             _ => {
                 if rng.bool() {
-                    let _ = prefix.evict_lru();
+                    let _ = local_ckpts.pop_first();
                 }
                 let _ = pool.poll(&mut cache).unwrap();
             }
@@ -687,7 +679,7 @@ fn randomized_1000_round_property_oracle_on_vericache_host_dram() {
     }
 
     seqs.clear();
-    prefix.clear();
+    local_ckpts.clear();
     let _ = pool.poll(&mut cache).unwrap();
     let _ = evict_cold(&mut cache, PAGED_ARENA, total_pages as usize);
     let _ = evict_cold(&mut cache, PER_SEQ_ARENA, total_slots as usize);
@@ -730,9 +722,7 @@ fn fenced_abort_drop_rollback_and_per_seq_sealing_lifecycle() {
     let ns = test_namespace(&specs, "fencing-and-lifecycle");
 
     let mut cache = open_cpu_cache(frame_size, 12, per_seq_size, 6);
-    let s0 = cache
-        .register_stream(ExternalStream::new(0x3000).unwrap())
-        .unwrap();
+    let s0 = cache.register_stream(test_stream(0x3000)).unwrap();
     let pool = Pool::new(PoolConfig::from_specs(&specs, 12, 6).unwrap(), ns).unwrap();
 
     // 1. set_in_flight_stream fences dropped MutBlocks (pages AND PerSeq slot) until poll.
@@ -746,7 +736,7 @@ fn fenced_abort_drop_rollback_and_per_seq_sealing_lifecycle() {
     assert_eq!(pool.stats(&cache).free_slots, 4);
     let reap = pool.poll(&mut cache).unwrap();
     assert_eq!(reap.blocks_reclaimed, 3); // 2 pages + 1 per_seq slot
-    assert_eq!(reap.blocks_aborted, 0);
+    assert_eq!(reap.blocks_failed, 0);
     assert_eq!(pool.stats(&cache).free_pages, 12);
     assert_eq!(pool.stats(&cache).free_slots, 5);
 
@@ -758,7 +748,7 @@ fn fenced_abort_drop_rollback_and_per_seq_sealing_lifecycle() {
     assert_eq!(pool.stats(&cache).free_slots, 4);
     let reap_a = pool.poll(&mut cache).unwrap();
     assert_eq!(reap_a.blocks_reclaimed, 2); // written page 0 + per_seq slot
-    assert_eq!(reap_a.blocks_aborted, 0);
+    assert_eq!(reap_a.blocks_failed, 0);
     assert_eq!(pool.stats(&cache).free_pages, 12);
     assert_eq!(pool.stats(&cache).free_slots, 5);
 
@@ -1019,5 +1009,176 @@ fn hydrate_hybrid_paged_and_per_seq_long_prefix_scales_linearly() {
     let _ = pool.poll(&mut cache).unwrap();
     let _ = evict_cold(&mut cache, PAGED_ARENA, total_pages as usize);
     let _ = evict_cold(&mut cache, PER_SEQ_ARENA, total_slots as usize);
+    cache.shutdown().unwrap();
+}
+
+#[test]
+fn media_span_hashing_is_chunk_boundary_independent() {
+    let tokens: Vec<u32> = vec![10, 20, 999, 999, 999, 999, 999, 30, 40, 50];
+    let img_a = MediaSpan {
+        start_pos: 2,
+        token_len: 5,
+        modality: MediaModality::Image,
+        content_sha256: [0x11; 32],
+    };
+    let img_b = MediaSpan {
+        start_pos: 2,
+        token_len: 5,
+        modality: MediaModality::Image,
+        content_sha256: [0x22; 32],
+    };
+    let vid_a = MediaSpan {
+        start_pos: 2,
+        token_len: 5,
+        modality: MediaModality::Video,
+        content_sha256: [0x11; 32],
+    };
+
+    let oneshot = PrefixHasher::digest_of_with_media(&tokens, &[img_a]);
+    let mut chunked = PrefixHasher::new();
+    chunked.update_tokens_with_media(0, &tokens[..3], &[img_a]);
+    chunked.update_tokens_with_media(3, &tokens[3..6], &[img_a]);
+    chunked.update_tokens_with_media(6, &tokens[6..], &[img_a]);
+    assert_eq!(oneshot, chunked.digest());
+
+    // Different image payload or modality with identical placeholder token IDs must never collide.
+    assert_ne!(
+        oneshot,
+        PrefixHasher::digest_of_with_media(&tokens, &[img_b])
+    );
+    assert_ne!(
+        oneshot,
+        PrefixHasher::digest_of_with_media(&tokens, &[vid_a])
+    );
+    assert_ne!(oneshot, PrefixHasher::digest_of(&tokens));
+    // Empty media slice matches pure-text digest bit-for-bit.
+    assert_eq!(
+        PrefixHasher::digest_of_with_media(&tokens, &[]),
+        PrefixHasher::digest_of(&tokens)
+    );
+}
+
+#[test]
+fn unaligned_hybrid_cosnapshot_nonblocking_hydrate_multitenant_scratch_and_ro_slab() {
+    let specs = vec![
+        StateSpec::Paged {
+            name: "kv".to_owned(),
+            bytes_per_token: 256,
+            tokens_per_page: 4,
+        },
+        StateSpec::PerSeq {
+            name: "rec".to_owned(),
+            bytes_per_seq: 1024,
+        },
+    ];
+    let paged_sz = recommended_frame_size(&specs).unwrap();
+    let rec_sz = recommended_per_seq_frame_size(&specs).unwrap();
+    let ns = test_namespace(&specs, "hybrid-unaligned-next");
+    let mut cache = open_cpu_cache(paged_sz, 16, rec_sz, 6);
+    let pool = Pool::new(PoolConfig::from_specs(&specs, 16, 6).unwrap(), ns).unwrap();
+
+    // 1. Exact unaligned turn boundary (6 tokens = 1 full page + 2-token partial tail + PerSeq).
+    let t1 = TenantId(7);
+    let t2 = TenantId(9);
+    let prompt: Vec<u32> = vec![10, 20, 30, 40, 50, 60];
+    let (mut lease, _) = pool.lease(&mut cache, 8).unwrap();
+    lease.advance_filled_tokens(&prompt).unwrap();
+    // Freeze under TenantId::DEFAULT and drop local handles completely.
+    let ckpt = retire_for_tenant(&pool, &mut cache, lease, 6, None).unwrap();
+    assert_eq!(ckpt.token_len(), 6);
+    drop(ckpt);
+    let _ = pool.poll(&mut cache).unwrap();
+
+    // Non-blocking begin_hydrate / poll_hydrate restores all 6 tokens across PAGED + PER_SEQ.
+    let job = begin_hydrate(
+        &pool,
+        &mut cache,
+        HydrateRequest {
+            tenant: TenantId::DEFAULT,
+            local_prefix: None,
+            prompt_tokens: &prompt,
+            max_hydrate_tokens: 6,
+            target_tokens: 12,
+            stream: None,
+        },
+    )
+    .unwrap();
+    let hyd = match poll_hydrate(&pool, &mut cache, job).unwrap() {
+        HydrateStep::Ready(r) => r,
+        HydrateStep::Pending(_) => panic!("CPU DRAM stage must resolve immediately"),
+    };
+    assert_eq!(hyd.hydrated_tokens, 6);
+    assert_eq!(hyd.cache_hit_pages, 1);
+    assert_eq!(hyd.copy_plan.page_copies.len(), 1);
+    assert!(hyd.copy_plan.slot_copy.is_some());
+    assert_eq!(hyd.per_seq_hit_tier, Some(TierKind::Dram));
+
+    // Tenant t1 must NOT see TenantId::DEFAULT's entries (strict tenant isolation).
+    let hyd_t1 = hydrate_for_tenant(
+        &pool,
+        &mut cache,
+        HydrateRequest {
+            tenant: t1,
+            local_prefix: None,
+            prompt_tokens: &prompt,
+            max_hydrate_tokens: 6,
+            target_tokens: 8,
+            stream: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(hyd_t1.hydrated_tokens, 0);
+    drop(hyd_t1);
+
+    // 2. Speculative sub-page rewind_unsealed + PerSeq ScratchSnapshot O(1) rollback.
+    let mut active = hyd.lease;
+    let orig_slot = active.slot_id().unwrap();
+    let snap = snapshot_per_seq_scratch(&pool, &mut cache, &active, None).unwrap();
+    let snap_slot = snap.slot_index();
+    assert_ne!(snap_slot, orig_slot);
+    active.advance_filled_tokens(&[70, 80]).unwrap();
+    assert_eq!(active.filled_len(), 8);
+
+    // Zero-copy sub-page rewind back to 6 (must reject rewinding past frozen_tokens=4).
+    assert!(matches!(
+        rewind_unsealed(&mut active, 3),
+        Err(PoolError::FrozenPosition {
+            pos: 3,
+            frozen_tokens: 4
+        })
+    ));
+    rewind_unsealed(&mut active, 6).unwrap();
+    assert_eq!(active.filled_len(), 6);
+
+    // Restore PerSeq scratch swaps in snap_slot in O(1) with zero catalog churn.
+    let _ = restore_per_seq_scratch(&pool, &mut cache, &mut active, snap, None).unwrap();
+    assert_eq!(active.slot_id(), Some(snap_slot));
+    assert_eq!(active.filled_len(), 6);
+
+    // Checkpoint under tenant t2 and confirm isolation.
+    let (ckpt_t2, _) = checkpoint_for_tenant(&pool, &mut cache, t2, &mut active, None).unwrap();
+    drop(ckpt_t2);
+    drop(active);
+
+    // 3. ReadOnlySlab host row gather helper.
+    let table: Vec<u8> = (0u32..(16 * 64))
+        .map(|i| u8::try_from(i & 0xFF).unwrap())
+        .collect();
+    let slab = cache
+        .register_ro_slab(RoSlabConfig {
+            num_rows: 16,
+            row_bytes: 64,
+            backing: RoSlabBacking::HostOwned(table.clone()),
+        })
+        .unwrap();
+    let gathered = gather_ro_slab_rows(&mut cache, slab, &[3, 15, 0], PAGED_ARENA).unwrap();
+    let mut out = vec![0u8; 3 * 64];
+    cache.read_mut_host(&gathered, 0, &mut out).unwrap();
+    assert_eq!(&out[0..64], &table[3 * 64..4 * 64]);
+    assert_eq!(&out[64..128], &table[15 * 64..16 * 64]);
+    assert_eq!(&out[128..192], &table[0..64]);
+    drop(gathered);
+
+    let _ = pool.poll(&mut cache).unwrap();
     cache.shutdown().unwrap();
 }

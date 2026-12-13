@@ -28,6 +28,7 @@
 /// Pure-CPU `Pool` and `VeriCache` integration test helpers.
 pub mod pool {
     use makos_step::Diagnostic;
+    use std::num::NonZeroUsize;
     use vericache::{
         ArenaConfig, CacheConfig, DramTierConfig, EvictMode, ExternalStream, HostBacking,
         HostPinning, StreamId, VeriCache,
@@ -95,7 +96,7 @@ pub mod pool {
         cache: &mut VeriCache,
         raw_handle: usize,
     ) -> Result<StreamId, Diagnostic> {
-        let ext = ExternalStream::new(raw_handle).ok_or_else(|| {
+        let nz = NonZeroUsize::new(raw_handle).ok_or_else(|| {
             Diagnostic::caller_api(
                 "vericache.register_stream",
                 "non-zero stream handle",
@@ -103,14 +104,16 @@ pub mod pool {
                 "CPU test stream handle must be non-zero",
             )
         })?;
-        cache.register_stream(ext).map_err(|err| {
-            Diagnostic::verify(
-                "vericache.register_stream",
-                "registered virtual stream",
-                err.to_string(),
-                "failed to register CPU test stream",
-            )
-        })
+        cache
+            .register_stream(ExternalStream::new(nz))
+            .map_err(|err| {
+                Diagnostic::verify(
+                    "vericache.register_stream",
+                    "registered virtual stream",
+                    err.to_string(),
+                    "failed to register CPU test stream",
+                )
+            })
     }
 
     /// Evicts and reclaims all unpinned resident blocks across the specified DRAM arenas.

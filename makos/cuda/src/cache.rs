@@ -1,10 +1,12 @@
-//! Sole `VeriCache` GPU bridge in `makos-cuda`: RAII [`CacheSession`] bound directly over
-//! [`StatePools`]'s permanent fixed-address VMM slabs.
+//! Sole `VeriCache` GPU bridge in `makos-cuda`: monomorphic RAII [`CacheSession`] bound
+//! directly over [`StatePools`]'s permanent fixed-address VMM slabs.
 //!
 //! This file is the ONLY source file under `makos/cuda/src/` permitted to construct or mutate
-//! `VeriCache` / `ManagedCache` or bridge raw `EventFence::raw_handle` handles.
+//! `VeriCache`. Raw `CUevent` handles are never exposed; all `CopyPlan::wait_events` route
+//! through `VeriCache::stream_wait_fences` on `StatePools`'s registered transfer stream.
 
 use std::any::Any;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -13,17 +15,15 @@ use makos_pool::{
     TierKind, VeriCache, probe_local as pool_probe_local,
 };
 use vericache::{
-    ArenaConfig, CacheConfig, CascadeTiering, DefaultInboundPolicy, DeviceAddr, DramTierConfig,
-    EventFence, EvictionPolicy, ExternalDeviceSlab, ExternalStream, GpuBacking, GpuDeviceConfig,
-    GpuTierConfig, HostBacking, HostPinning, InboundPeerPolicy, LruEviction, ManagedCache,
-    NvmeBacking, NvmeHubConfig, NvmeTierConfig, PeerLocator, ProbeAllPeers, TieringPolicy,
+    ArenaConfig, CacheConfig, DeviceAddr, DmaKeepAlive, DramTierConfig, ExternalDeviceSlab,
+    ExternalStream, GpuBacking, GpuDeviceConfig, GpuTierConfig, HostBacking, HostPinning,
+    NvmeBacking, NvmeHubConfig, NvmeTierConfig, PolicyConfig, RdmaHubConfig,
 };
 
 use crate::error::{CudaError, cache_error};
 use crate::state_pool::{ComputeStreamRef, StatePools, VmmStateLayout};
-use crate::sys::CudaStream;
 
-/// Configuration for opening a [`CacheSession`] backed by a monomorphic multi-arena `VeriCache`
+/// Configuration for opening a [`CacheSession`] backed by a multi-arena `VeriCache`
 /// over [`StatePools`]'s permanent fixed-address VMM state pools.
 #[must_use]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,19 +40,22 @@ pub struct CacheSessionConfig {
     pub per_seq_nvme_frames: Option<u32>,
     /// Per-session `VeriCache` version quota carved from the process shard allocator.
     pub version_quota: u64,
+    /// Logical cluster node identifier (used when RDMA is enabled).
+    node_id: u64,
+    /// Optional IB/RoCE HCA name (e.g. `"mlx5_1"`) enabling cross-node RDMA P/D transfers.
+    rdma_device: Option<String>,
+    /// 1-based HCA port number (default `1`).
+    rdma_port: u8,
+    /// RoCE v2 GID index (default `3`).
+    rdma_gid_index: u32,
+    /// Whether GPU/DRAM slabs should be registered for RDMA when `rdma_device` is configured.
+    rdma_capable: bool,
 }
 
 impl CacheSessionConfig {
     /// Default minimal ephemeral session for single-turn, batched, or span-diff execution.
     pub fn ephemeral() -> Self {
-        Self {
-            dram_frames: 2,
-            per_seq_dram_frames: None,
-            nvme_dir: None,
-            nvme_frames: 0,
-            per_seq_nvme_frames: None,
-            version_quota: 1 << 24,
-        }
+        Self::new(2)
     }
 
     /// Creates a multi-tier session configuration with `dram_frames` Host DRAM frames.
@@ -64,6 +67,11 @@ impl CacheSessionConfig {
             nvme_frames: 0,
             per_seq_nvme_frames: None,
             version_quota: 1 << 24,
+            node_id: 0,
+            rdma_device: None,
+            rdma_port: 1,
+            rdma_gid_index: 3,
+            rdma_capable: false,
         }
     }
 
@@ -91,6 +99,22 @@ impl CacheSessionConfig {
         self.version_quota = version_quota.max(1);
         self
     }
+
+    /// Sets the logical cluster node ID and optional RDMA HCA settings for cross-node P/D delivery.
+    pub fn with_rdma(
+        mut self,
+        node_id: u64,
+        device_name: Option<String>,
+        port: u8,
+        gid_index: u32,
+    ) -> Self {
+        self.node_id = node_id;
+        self.rdma_device = device_name;
+        self.rdma_port = port;
+        self.rdma_gid_index = gid_index;
+        self.rdma_capable = true;
+        self
+    }
 }
 
 /// Outcome of one non-blocking [`CacheSession::try_ensure_capacity`] call on a single `(arena, tier)`.
@@ -115,58 +139,21 @@ impl Drop for SessionLockGuard {
 /// Owned RAII multi-arena `VeriCache` session bound directly over [`StatePools`]'s permanent
 /// VMM paged (`PAGED_ARENA`) and per-sequence (`PER_SEQ_ARENA`) pools.
 ///
-/// Field drop order guarantees `managed` tears down all `VeriCache` CUDA handles and external
+/// Field drop order guarantees `cache` tears down all `VeriCache` CUDA/RDMA handles and external
 /// device slabs strictly BEFORE the exclusive session lock and `Arc<StatePools>` VMM mappings are
-/// released (even during unwind). Call [`CacheSession::shutdown`] for graceful blocking teardown
-/// with explicit error propagation.
-pub struct CacheSession<
-    E: EvictionPolicy = LruEviction,
-    T: TieringPolicy = CascadeTiering,
-    L: PeerLocator = ProbeAllPeers,
-    I: InboundPeerPolicy = DefaultInboundPolicy,
-> {
-    // Drop order is critical: `managed` drops strictly BEFORE `lock_guard` (which releases
+/// released (even during unwind).
+pub struct CacheSession {
+    // Drop order is critical: `cache` drops strictly BEFORE `lock_guard` (which releases
     // `cache_session_active` and the `Arc<StatePools>` keeping permanent VMM slabs mapped).
-    managed: ManagedCache<E, T, L, I>,
+    cache: VeriCache,
+    transfer_stream_id: Option<StreamId>,
     lock_guard: SessionLockGuard,
 }
 
-impl CacheSession<LruEviction, CascadeTiering, ProbeAllPeers, DefaultInboundPolicy> {
-    /// Opens a multi-arena `VeriCache` session over `state_pools` using default LRU eviction,
-    /// cascading tiering, full-peer probing, and default inbound admission policies.
+impl CacheSession {
+    /// Opens a multi-arena `VeriCache` session over `state_pools` with deterministic 2-band LRU
+    /// cascading tiering and verified transfer-stream fence registration.
     pub fn open(state_pools: Arc<StatePools>, cfg: CacheSessionConfig) -> Result<Self, CudaError> {
-        let uses_gpu = state_pools.paged_pool().is_some() || state_pools.per_seq_pool().is_some();
-        let mut tiering = CascadeTiering::new();
-        tiering.demote_gpu_to_dram = uses_gpu;
-        tiering.demote_dram_to_nvme = cfg.nvme_dir.is_some();
-        Self::open_managed(
-            state_pools,
-            cfg,
-            LruEviction::new(),
-            tiering,
-            ProbeAllPeers,
-            DefaultInboundPolicy::default(),
-        )
-    }
-}
-
-impl<E, T, L, I> CacheSession<E, T, L, I>
-where
-    E: EvictionPolicy,
-    T: TieringPolicy,
-    L: PeerLocator,
-    I: InboundPeerPolicy,
-{
-    /// Opens a multi-arena `VeriCache` session over `state_pools` with caller-supplied eviction,
-    /// tiering, peer-locator, and inbound admission policies.
-    pub fn open_managed(
-        state_pools: Arc<StatePools>,
-        cfg: CacheSessionConfig,
-        eviction: E,
-        tiering: T,
-        peers: L,
-        inbound: I,
-    ) -> Result<Self, CudaError> {
         state_pools.try_acquire_cache_session_lock()?;
         let lock_guard = SessionLockGuard {
             state_pools: Arc::clone(&state_pools),
@@ -186,15 +173,15 @@ where
         {
             let base_addr = DeviceAddr::new(paged.base_ptr()).ok_or_else(|| {
                 CudaError::cuda_driver(
-                    "CacheSession::open_managed",
+                    "CacheSession::open",
                     "non-null VMM paged base pointer",
                     "0",
                     "paged VMM pool base pointer was null",
                 )
             })?;
             let byte_len = frame_size.saturating_mul(*total_pages as usize);
-            let keep_alive: Arc<dyn Any + Send + Sync> =
-                Arc::clone(&state_pools) as Arc<dyn Any + Send + Sync>;
+            let keep_alive =
+                DmaKeepAlive::from_arc(Arc::clone(&state_pools) as Arc<dyn Any + Send + Sync>);
             // SAFETY: `state_pools.paged_pool()` owns the permanent fixed-address CUDA VMM mapping
             // at `[base_addr, base_addr + byte_len)` for as long as `keep_alive` (`Arc<StatePools>`)
             // remains alive, which strictly outlives every slab reference inside `VeriCache`.
@@ -205,7 +192,7 @@ where
                 CudaError::cuda_driver(
                     "ExternalDeviceSlab::from_raw_parts(paged)",
                     "valid external device slab",
-                    format!("CudaError({})", e.0),
+                    format!("{e:?}"),
                     "failed to construct ExternalDeviceSlab over paged VMM pool",
                 )
             })?;
@@ -221,13 +208,13 @@ where
                 gpu: Some(GpuTierConfig {
                     num_blocks: *total_pages,
                     backing: GpuBacking::External(slab),
-                    rdma_capable: false,
+                    rdma_capable: cfg.rdma_capable,
                 }),
                 dram: Some(DramTierConfig {
                     num_blocks: dram_blocks,
                     backing: HostBacking::Owned { alignment: 4096 },
                     pinning: HostPinning::CudaRegister,
-                    rdma_capable: false,
+                    rdma_capable: cfg.rdma_capable,
                 }),
                 nvme,
             });
@@ -243,15 +230,15 @@ where
         {
             let base_addr = DeviceAddr::new(per_seq.base_ptr()).ok_or_else(|| {
                 CudaError::cuda_driver(
-                    "CacheSession::open_managed",
+                    "CacheSession::open",
                     "non-null VMM per-seq base pointer",
                     "0",
                     "per-seq VMM pool base pointer was null",
                 )
             })?;
             let byte_len = frame_size.saturating_mul(*total_slots as usize);
-            let keep_alive: Arc<dyn Any + Send + Sync> =
-                Arc::clone(&state_pools) as Arc<dyn Any + Send + Sync>;
+            let keep_alive =
+                DmaKeepAlive::from_arc(Arc::clone(&state_pools) as Arc<dyn Any + Send + Sync>);
             // SAFETY: `state_pools.per_seq_pool()` owns the permanent fixed-address CUDA VMM
             // mapping at `[base_addr, base_addr + byte_len)` for as long as `keep_alive`
             // (`Arc<StatePools>`) remains alive, strictly outliving all `VeriCache` slab refs.
@@ -262,7 +249,7 @@ where
                 CudaError::cuda_driver(
                     "ExternalDeviceSlab::from_raw_parts(per_seq)",
                     "valid external device slab",
-                    format!("CudaError({})", e.0),
+                    format!("{e:?}"),
                     "failed to construct ExternalDeviceSlab over per-seq VMM pool",
                 )
             })?;
@@ -279,13 +266,13 @@ where
                 gpu: Some(GpuTierConfig {
                     num_blocks: *total_slots,
                     backing: GpuBacking::External(slab),
-                    rdma_capable: false,
+                    rdma_capable: cfg.rdma_capable,
                 }),
                 dram: Some(DramTierConfig {
                     num_blocks: per_seq_dram_blocks,
                     backing: HostBacking::Owned { alignment: 4096 },
                     pinning: HostPinning::CudaRegister,
-                    rdma_capable: false,
+                    rdma_capable: cfg.rdma_capable,
                 }),
                 nvme,
             });
@@ -307,19 +294,23 @@ where
                     num_blocks: dram_blocks,
                     backing: HostBacking::Owned { alignment: 4096 },
                     pinning: HostPinning::None,
-                    rdma_capable: false,
+                    rdma_capable: cfg.rdma_capable,
                 }),
                 nvme,
             });
         }
 
-        let mut cache_cfg =
-            CacheConfig::multi_arena(0, arenas).with_version_quota(cfg.version_quota);
+        let mut cache_cfg = CacheConfig::multi_arena(cfg.node_id, arenas)
+            .with_version_quota(cfg.version_quota)
+            .with_policy(PolicyConfig {
+                demote_gpu_to_dram: uses_gpu,
+                demote_dram_to_nvme: cfg.nvme_dir.is_some(),
+            });
         if uses_gpu {
             let device_id =
                 u32::try_from(state_pools.context().device_ordinal()).map_err(|_| {
                     CudaError::cuda_driver(
-                        "CacheSession::open_managed",
+                        "CacheSession::open",
                         "non-negative CUDA device ordinal",
                         state_pools.context().device_ordinal().to_string(),
                         "CUDA device ordinal must be non-negative",
@@ -333,11 +324,37 @@ where
         if cfg.nvme_dir.is_some() {
             cache_cfg = cache_cfg.with_nvme_hub(NvmeHubConfig { queue_depth: 64 });
         }
+        if cfg.rdma_capable || cfg.rdma_device.is_some() {
+            cache_cfg = cache_cfg.with_rdma(RdmaHubConfig {
+                device_name: cfg.rdma_device,
+                port: cfg.rdma_port,
+                gid_index: cfg.rdma_gid_index,
+            });
+        }
 
-        let core = VeriCache::open(cache_cfg).map_err(cache_error)?;
-        let managed = ManagedCache::new(core, eviction, tiering, peers, inbound);
+        let mut cache = VeriCache::open(cache_cfg).map_err(cache_error)?;
+        let transfer_stream_id = if uses_gpu {
+            let raw_xfer = state_pools.transfer_stream_raw_addr();
+            let nz = NonZeroUsize::new(raw_xfer).ok_or_else(|| {
+                CudaError::cuda_driver(
+                    "CacheSession::open",
+                    "non-null transfer CUstream handle",
+                    "0",
+                    "StatePools dedicated transfer stream handle was null",
+                )
+            })?;
+            Some(
+                cache
+                    .register_stream(ExternalStream::new(nz))
+                    .map_err(cache_error)?,
+            )
+        } else {
+            None
+        };
+
         Ok(Self {
-            managed,
+            cache,
+            transfer_stream_id,
             lock_guard,
         })
     }
@@ -346,38 +363,28 @@ where
     /// exclusive session lock on [`StatePools`].
     pub fn shutdown(self) -> Result<(), CudaError> {
         let Self {
-            managed,
+            cache,
+            transfer_stream_id: _,
             lock_guard,
         } = self;
-        let res = managed.shutdown().map_err(cache_error);
+        let res = cache.shutdown().map_err(cache_error);
         drop(lock_guard);
         res
     }
 
     /// Shared pass-through reference to the underlying `VeriCache` for `Pool` queries.
     pub fn cache(&self) -> &VeriCache {
-        self.managed.core()
+        &self.cache
     }
 
-    /// Mutable pass-through reference to the underlying `VeriCache` for `Pool`
-    /// operations (keeps policy event state coherent via `ManagedCache::core_mut`).
+    /// Mutable pass-through reference to the underlying `VeriCache` for `Pool` operations.
     pub fn cache_mut(&mut self) -> &mut VeriCache {
-        self.managed.core_mut()
+        &mut self.cache
     }
 
-    /// Shared reference to the policy-managed `ManagedCache` wrapper.
-    pub fn managed(&self) -> &ManagedCache<E, T, L, I> {
-        &self.managed
-    }
-
-    /// Mutable reference to the policy-managed `ManagedCache` wrapper.
-    pub fn managed_mut(&mut self) -> &mut ManagedCache<E, T, L, I> {
-        &mut self.managed
-    }
-
-    /// Advances `VeriCache` hardware completions, policy demotions, and reclamation.
+    /// Advances `VeriCache` hardware completions, cascading demotions, `StageDag`, and reclamation.
     pub fn poll(&mut self) -> Result<PollReport, CudaError> {
-        self.managed.poll().map_err(cache_error)
+        self.cache.poll().map_err(cache_error)
     }
 
     /// Attempts a single O(1) non-blocking `ensure_capacity` step for `(arena, tier, needed)`.
@@ -387,29 +394,28 @@ where
         tier: TierKind,
         needed: usize,
     ) -> Result<CapacityOutcome, CudaError> {
-        match self.managed.ensure_capacity(arena, tier, needed) {
+        match self.cache.ensure_capacity(arena, tier, needed) {
             Ok(()) => Ok(CapacityOutcome::Ready),
             Err(vericache::CacheError::TierFull { .. }) => Ok(CapacityOutcome::TierFull),
             Err(err) => Err(cache_error(err)),
         }
     }
 
-    /// Reclaims up to `max_blocks` retired (unlinked and unpinned) blocks on `(arena, tier)`
-    /// in a single non-blocking step.
+    /// Reclaims up to `max_blocks` retired (unlinked and unpinned) blocks on `(arena, tier)`.
     pub fn reclaim_retired_blocks(
         &mut self,
         arena: ArenaId,
         tier: TierKind,
         max_blocks: usize,
     ) -> Result<usize, CudaError> {
-        Ok(self.managed.core_mut().reclaim(arena, tier, max_blocks))
+        Ok(self.cache.reclaim(arena, tier, max_blocks))
     }
 
     /// Frame byte size of `arena`, if configured on this session.
     pub fn arena_frame_size(&self, arena: ArenaId) -> Option<usize> {
-        let c = self.managed.core();
-        c.tier_stats(arena, TierKind::Gpu)
-            .or_else(|| c.tier_stats(arena, TierKind::Dram))
+        self.cache
+            .tier_stats(arena, TierKind::Gpu)
+            .or_else(|| self.cache.tier_stats(arena, TierKind::Dram))
             .map(|s| s.block_size)
     }
 
@@ -422,11 +428,10 @@ where
 
     /// Metadata-only local tier probe for `keys` in `arena` across GPU / DRAM / NVMe.
     pub fn probe_local(&self, arena: ArenaId, keys: &[ObjectKey]) -> Vec<Option<TierKind>> {
-        pool_probe_local(self.cache(), arena, keys)
+        pool_probe_local(&self.cache, arena, keys)
     }
 
-    /// Registers an `Engine`'s primary compute lane (`lane 0`) with this session without
-    /// exposing raw `CUstream` handles outside the CUDA runtime.
+    /// Registers an `Engine`'s primary compute lane (`lane 0`) with this session.
     pub fn register_compute_stream(
         &mut self,
         compute_stream: ComputeStreamRef<'_>,
@@ -443,7 +448,7 @@ where
             ));
         }
         let raw_stream = compute_stream.stream.raw_addr();
-        let ext = ExternalStream::new(raw_stream).ok_or_else(|| {
+        let nz = NonZeroUsize::new(raw_stream).ok_or_else(|| {
             CudaError::cuda_driver(
                 "CacheSession::register_compute_stream",
                 "non-null CUstream handle",
@@ -451,32 +456,76 @@ where
                 "primary compute stream handle was null",
             )
         })?;
-        self.managed
-            .core_mut()
-            .register_stream(ext)
+        self.cache
+            .register_stream(ExternalStream::new(nz))
             .map_err(cache_error)
     }
 
     /// Records a compute-lane completion watermark token on `stream` for read-retirement fencing.
     pub fn record_compute_sync(&mut self, stream: StreamId) -> Result<SyncToken, CudaError> {
-        self.managed
-            .core_mut()
-            .record_sync(stream)
-            .map_err(cache_error)
+        self.cache.record_sync(stream).map_err(cache_error)
     }
 
-    /// Records a compute-stream read watermark on every source `BlockRef` pinned
-    /// inside `plan` so D2D copy sources remain protected under Observed Reclamation.
+    /// Records a compute-stream read watermark on every source `BlockRef` pinned inside `plan`.
     pub fn record_copy_plan_reads(
         &mut self,
         plan: &CopyPlan,
         sync: SyncToken,
     ) -> Result<(), CudaError> {
-        let cache = self.managed.core_mut();
         for src in &plan.pinned_sources {
-            cache.record_read(src, sync);
+            self.cache.record_read(src, sync);
         }
         Ok(())
+    }
+
+    /// Executes `plan` on the dedicated transfer stream, routing any `wait_events` through
+    /// verified `VeriCache::stream_wait_fences`, and synchronizes the transfer stream.
+    pub fn apply_copy_plan(&self, plan: &CopyPlan) -> Result<(), CudaError> {
+        self.lock_guard
+            .state_pools
+            .apply_copy_plan_with_wait(plan, || self.wait_transfer_fences(plan))
+    }
+
+    /// Executes `plan` asynchronously on the dedicated transfer stream fenced against
+    /// `compute_stream`, routing any `wait_events` through verified `VeriCache::stream_wait_fences`.
+    pub fn apply_copy_plan_async(
+        &self,
+        plan: &CopyPlan,
+        compute_stream: ComputeStreamRef<'_>,
+    ) -> Result<(), CudaError> {
+        if !std::ptr::eq(
+            compute_stream.state_pools,
+            Arc::as_ptr(&self.lock_guard.state_pools),
+        ) {
+            return Err(CudaError::caller_api(
+                "CacheSession::apply_copy_plan_async",
+                "ComputeStreamRef sharing this session's StatePools",
+                "ComputeStreamRef bound to a different StatePools instance",
+                "cannot fence CopyPlan against a compute stream from an unrelated Engine",
+            ));
+        }
+        self.lock_guard.state_pools.apply_copy_plan_async_with_wait(
+            plan,
+            compute_stream.stream,
+            || self.wait_transfer_fences(plan),
+        )
+    }
+
+    fn wait_transfer_fences(&self, plan: &CopyPlan) -> Result<(), CudaError> {
+        if plan.wait_events.is_empty() {
+            return Ok(());
+        }
+        let tid = self.transfer_stream_id.ok_or_else(|| {
+            CudaError::cuda_driver(
+                "CacheSession::wait_transfer_fences",
+                "registered GPU transfer stream",
+                "None",
+                "cannot wait on EventFences in a CPU-only CacheSession",
+            )
+        })?;
+        self.cache
+            .stream_wait_fences(tid, &plan.wait_events)
+            .map_err(cache_error)
     }
 
     /// Zeroes specified VMM pages and per-sequence slots on the dedicated transfer stream after
@@ -490,7 +539,7 @@ where
             (PAGED_ARENA, "PAGED_ARENA"),
             (PER_SEQ_ARENA, "PER_SEQ_ARENA"),
         ] {
-            if let Some(stats) = self.managed.core().tier_stats(arena, TierKind::Gpu) {
+            if let Some(stats) = self.cache.tier_stats(arena, TierKind::Gpu) {
                 let usable = stats
                     .total_blocks
                     .saturating_sub(stats.reserved_prefix_blocks);
@@ -541,17 +590,4 @@ where
             stream.synchronize()
         })
     }
-}
-
-/// Enqueues stream-side waits for every `VeriCache` `EventFence` carried inside a [`CopyPlan`].
-pub(crate) fn wait_plan_fences(
-    stream: &CudaStream,
-    fences: &[EventFence],
-) -> Result<(), CudaError> {
-    for fence in fences {
-        if let Some(raw_ev) = fence.raw_handle() {
-            stream.wait_raw_event(raw_ev.get())?;
-        }
-    }
-    Ok(())
 }

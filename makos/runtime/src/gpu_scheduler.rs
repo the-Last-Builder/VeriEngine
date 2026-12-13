@@ -339,9 +339,8 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
     fn lease_cold(&mut self, capacity_tokens: usize) -> Result<Lease, PoolError> {
         let (mut lease, plan) = self.pool.lease(self.session.cache_mut(), capacity_tokens)?;
         lease.set_in_flight_stream(Some(self.compute_stream));
-        self.side
-            .engine
-            .apply_copy_plan_async(&plan)
+        self.session
+            .apply_copy_plan_async(&plan, self.side.engine.compute_stream_ref())
             .map_err(|err| PoolError::CacheBridge {
                 detail: err.to_string(),
             })?;
@@ -376,9 +375,8 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
         )?;
         let mut lease = hyd.lease;
         lease.set_in_flight_stream(Some(self.compute_stream));
-        self.side
-            .engine
-            .apply_copy_plan_async(&hyd.copy_plan)
+        self.session
+            .apply_copy_plan_async(&hyd.copy_plan, self.side.engine.compute_stream_ref())
             .map_err(|err| PoolError::CacheBridge {
                 detail: err.to_string(),
             })?;
@@ -421,9 +419,8 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
             Some(self.compute_stream),
         )?;
         child.set_in_flight_stream(Some(self.compute_stream));
-        self.side
-            .engine
-            .apply_copy_plan_async(&plan)
+        self.session
+            .apply_copy_plan_async(&plan, self.side.engine.compute_stream_ref())
             .map_err(|err| PoolError::CacheBridge {
                 detail: err.to_string(),
             })?;
@@ -465,9 +462,8 @@ impl ExecutionBackend for GpuBackend<'_, '_> {
         let (ckpt, ckpt_plan) =
             self.pool
                 .checkpoint(self.session.cache_mut(), lease, Some(self.compute_stream))?;
-        self.side
-            .engine
-            .apply_copy_plan_async(&ckpt_plan)
+        self.session
+            .apply_copy_plan_async(&ckpt_plan, self.side.engine.compute_stream_ref())
             .map_err(|err| PoolError::CacheBridge {
                 detail: err.to_string(),
             })?;

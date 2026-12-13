@@ -57,8 +57,8 @@ MAX_MODULE_DEPTH = 1
 MAX_ITEMS_PER_MODULE = 38
 
 # `(cargo_package, lib_crate_name)` pairs needed for compiler rustdoc JSON generation.
-# Internal Verus crates (`vericache-{core,kernel,foundation,transfer-core,transfer}`) are
-# intentionally omitted; `vericache` alone defines its exact public re-export boundary.
+# Internal Verus crates (`vericache-{tokens,kernel,drivers}`) are intentionally omitted;
+# `vericache` alone defines its exact public re-export boundary.
 DOC_PACKAGE_CRATES: tuple[tuple[str, str], ...] = (
     ("makos", "makos"),
     ("makos-testing", "makos_testing"),
@@ -351,10 +351,12 @@ SCHEMA_SECTIONS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
 FORBIDDEN_CLOSURE_CRATES = frozenset(
     {
         "vericache",
+        "vericache_tokens",
+        "vericache_kernel",
+        "vericache_drivers",
         "vericache_core",
         "vericache_transfer",
         "vericache_transfer_core",
-        "vericache_kernel",
         "vericache_foundation",
         "foundation",
         "transfer",
@@ -365,10 +367,12 @@ FORBIDDEN_CLOSURE_CRATES = frozenset(
 VERICACHE_FAMILY_CRATES = frozenset(
     {
         "vericache",
+        "vericache_tokens",
+        "vericache_kernel",
+        "vericache_drivers",
         "vericache_core",
         "vericache_transfer",
         "vericache_transfer_core",
-        "vericache_kernel",
         "vericache_foundation",
         "foundation",
         "transfer",

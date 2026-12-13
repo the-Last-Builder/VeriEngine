@@ -199,7 +199,7 @@ impl GpuModelRunner<'_> {
                 used_slots.insert(sid);
             }
             lease.set_in_flight_stream(Some(compute_stream));
-            self.engine.apply_copy_plan_async(&copy_plan)?;
+            session.apply_copy_plan_async(&copy_plan, self.engine.compute_stream_ref())?;
             if !copy_plan.pinned_sources.is_empty() {
                 let copy_sync = session.record_compute_sync(compute_stream)?;
                 session.record_copy_plan_reads(&copy_plan, copy_sync)?;
@@ -247,7 +247,7 @@ impl GpuModelRunner<'_> {
                     used_slots.insert(sid);
                 }
                 let has_ckpt_slot = ckpt.has_slot();
-                self.engine.apply_copy_plan_async(&ckpt_plan)?;
+                session.apply_copy_plan_async(&ckpt_plan, self.engine.compute_stream_ref())?;
                 let snap_sync = session.record_compute_sync(compute_stream)?;
                 ckpt.record_read(session.cache_mut(), snap_sync);
                 session.record_copy_plan_reads(&ckpt_plan, snap_sync)?;
@@ -285,7 +285,7 @@ impl GpuModelRunner<'_> {
                         used_slots.insert(sid);
                     }
                     let has_ckpt_slot = ckpt.has_slot();
-                    self.engine.apply_copy_plan_async(&ckpt_plan)?;
+                    session.apply_copy_plan_async(&ckpt_plan, self.engine.compute_stream_ref())?;
                     let snap_sync = session.record_compute_sync(compute_stream)?;
                     ckpt.record_read(session.cache_mut(), snap_sync);
                     session.record_copy_plan_reads(&ckpt_plan, snap_sync)?;
@@ -352,7 +352,8 @@ impl GpuModelRunner<'_> {
                             used_slots.insert(sid);
                         }
                         let has_ckpt_slot = ckpt.has_slot();
-                        self.engine.apply_copy_plan_async(&ckpt_plan)?;
+                        session
+                            .apply_copy_plan_async(&ckpt_plan, self.engine.compute_stream_ref())?;
                         let snap_sync = session.record_compute_sync(compute_stream)?;
                         ckpt.record_read(session.cache_mut(), snap_sync);
                         session.record_copy_plan_reads(&ckpt_plan, snap_sync)?;

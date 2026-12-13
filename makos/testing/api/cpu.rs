@@ -263,17 +263,8 @@ pub mod pool {
         pub quarantined_slots: usize,
     }
 
-    /// Local storage tier within an arena.
-    // traits: Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Send, Sync
-    pub enum TierKind {
-        Gpu,
-        Dram,
-        Nvme,
-    }
-    impl TierKind {
-        pub const ALL: [TierKind; 3] = _;
-        pub const fn as_bit(self) -> u8;
-    }
+    /// Re-exported from `vericache::TierKind`.
+    pub use vericache::TierKind;
 
     /// Computes a deterministic SHA-256 layout fingerprint over an ordered list of [`StateSpec`]s
     /// and a caller-supplied model/quantization layout tag (single-rank default).
@@ -291,8 +282,13 @@ pub mod pool {
 
     // --- Typed IDs, Constants & Errors ---
 
-    /// Re-exported from `vericache::ArenaId`.
-    pub use vericache::ArenaId;
+    /// Logical storage arena identifier (for example, paged KV vs per-sequence state).
+    // traits: Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Send, Sync
+    pub struct ArenaId(pub u16);
+    impl ArenaId {
+        /// Returns the raw numeric arena identifier.
+        pub const fn as_u16(self) -> u16;
+    }
 
     /// Canonical `VeriCache` arena identifier for merged Page-First `StateSpec::Paged` frames.
     pub const PAGED_ARENA: ArenaId = _;

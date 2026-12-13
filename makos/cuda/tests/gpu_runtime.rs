@@ -20,9 +20,8 @@ use makos_cuda::{
     Engine, EngineConfig, RankAssignment, StatePoolCapacity, StateSpan,
 };
 use makos_pool::{
-    ArenaId, CascadeTiering, CopyPlan, DefaultInboundPolicy, EvictionPolicy, KeyNamespace,
-    LruEviction, ObjectKey, PAGED_ARENA, Pool, PoolConfig, PrefixHasher, ProbeAllPeers,
-    ResidentEntry, StateSpec, TierKind, layout_fingerprint,
+    CopyPlan, KeyNamespace, ObjectKey, PAGED_ARENA, PolicyConfig, Pool, PoolConfig, PrefixHasher,
+    StateSpec, TenantId, TenantQuota, TierKind, layout_fingerprint,
 };
 use makos_step::{
     Access, DType, DimExpr, ErrorCategory, KernelArg, ModuleKind, OpResource, PackField,
@@ -2088,7 +2087,9 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
         assert_eq!(hyd.hydrated_tokens, 4);
         assert_eq!(hyd.cache_hit_pages, 1);
         assert_eq!(hyd.hit_tiers, vec![Some(TierKind::Dram)]);
-        eng.apply_copy_plan_async(&hyd.copy_plan).unwrap();
+        session
+            .apply_copy_plan_async(&hyd.copy_plan, eng.compute_stream_ref())
+            .unwrap();
         eng.synchronize_compute().unwrap();
         let restored_pid = hyd.lease.page_table()[0];
         let paged_after = state_pools.paged_pool().unwrap();
@@ -2118,81 +2119,29 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
     }
 
     // Guard must release after the first session closes so a subsequent session succeeds.
-    // Exercise pluggable policy injection (`CacheSession::open_managed`) with a custom counting
-    // `EvictionPolicy`, plus verify `wipe_vmm_when_gpu_empty` fails immediately with `CudaDriver`
-    // while GPU blocks remain pinned/draining.
-    struct CountingLru {
-        inner: LruEviction,
-        inserts: Arc<std::sync::atomic::AtomicUsize>,
-        victim_queries: Arc<std::sync::atomic::AtomicUsize>,
-    }
-
-    impl EvictionPolicy for CountingLru {
-        fn on_insert(&mut self, arena: ArenaId, tier: TierKind, key: ObjectKey) {
-            self.inserts
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.inner.on_insert(arena, tier, key);
-        }
-
-        fn on_insert_cold(&mut self, arena: ArenaId, tier: TierKind, key: ObjectKey) {
-            self.inserts
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.inner.on_insert_cold(arena, tier, key);
-        }
-
-        fn on_hit(&mut self, arena: ArenaId, tier: TierKind, key: ObjectKey) {
-            self.inner.on_hit(arena, tier, key);
-        }
-
-        fn on_pin(&mut self, arena: ArenaId, tier: TierKind, key: ObjectKey) {
-            self.inner.on_pin(arena, tier, key);
-        }
-
-        fn on_unpin(&mut self, arena: ArenaId, tier: TierKind, key: ObjectKey) {
-            self.inner.on_unpin(arena, tier, key);
-        }
-
-        fn on_remove(&mut self, arena: ArenaId, tier: TierKind, key: ObjectKey) {
-            self.inner.on_remove(arena, tier, key);
-        }
-
-        fn select_victims(
-            &self,
-            arena: ArenaId,
-            tier: TierKind,
-            count: usize,
-            out: &mut Vec<ObjectKey>,
-        ) {
-            self.victim_queries
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.inner.select_victims(arena, tier, count, out);
-        }
-
-        fn on_lag_resync(&mut self, arena: ArenaId, tier: TierKind, resident: &[ResidentEntry]) {
-            self.inner.on_lag_resync(arena, tier, resident);
-        }
-    }
-
-    let inserts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let victim_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let custom_evict = CountingLru {
-        inner: LruEviction::new(),
-        inserts: Arc::clone(&inserts),
-        victim_queries: Arc::clone(&victim_queries),
-    };
-    let mut custom_tiering = CascadeTiering::new();
-    custom_tiering.demote_gpu_to_dram = true;
-
+    // Exercise monomorphic `CacheSession` with `PolicyConfig` cascading tiering and `TenantQuota`,
+    // plus verify `wipe_vmm_when_gpu_empty` fails immediately with `CudaDriver` while GPU blocks
+    // remain pinned/draining.
     {
-        let mut session = CacheSession::open_managed(
-            Arc::clone(&state_pools),
-            CacheSessionConfig::new(4),
-            custom_evict,
-            custom_tiering,
-            ProbeAllPeers,
-            DefaultInboundPolicy::default(),
-        )
-        .expect("open custom EvictionPolicy session");
+        let mut session = CacheSession::open(Arc::clone(&state_pools), CacheSessionConfig::new(4))
+            .expect("open monomorphic CacheSession");
+        session.cache_mut().set_policy(PolicyConfig {
+            demote_gpu_to_dram: true,
+            demote_dram_to_nvme: false,
+        });
+        session
+            .cache_mut()
+            .set_tenant_quota(
+                TenantId::DEFAULT,
+                PAGED_ARENA,
+                TierKind::Gpu,
+                TenantQuota {
+                    min_guaranteed: 0,
+                    soft_limit: 2,
+                    hard_limit: 4,
+                },
+            )
+            .expect("set GPU tenant quota");
         let s0 = session
             .register_compute_stream(eng.compute_stream_ref())
             .expect("register compute stream");
@@ -2214,7 +2163,7 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
                 .expect("alloc gpu page");
             let frozen = session
                 .cache_mut()
-                .freeze_async(g, ObjectKey([tag as u64; 4]), s0, SealMode::InsertIfAbsent)
+                .freeze_async(g, ObjectKey([tag; 32]), s0, SealMode::InsertIfAbsent)
                 .expect("freeze_async gpu page");
             pinned.push(frozen.block);
         }
@@ -2226,7 +2175,7 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
         }
         let _ = session.cache_mut().evict(
             PAGED_ARENA,
-            ObjectKey([10u64; 4]),
+            ObjectKey([10u8; 32]),
             TierKind::Gpu,
             vericache::EvictMode::Unlink,
         );
@@ -2245,38 +2194,32 @@ fn merged_paged_vmm_planes_state_byte_offset_copy_plan_and_vericache_roundtrip()
             .expect_err("pinned GPU pages must fail safety interlock");
         assert_eq!(wipe_err.category, ErrorCategory::CudaDriver);
 
-        // Drop pins -> custom eviction policy drives GPU -> DRAM cascade and allows wipe.
+        // Drop pins -> deterministic 2-band LRU drives GPU -> DRAM cascade and allows wipe.
         drop(pinned);
         let _ = session.poll().unwrap();
         let evicted = drain_paged_gpu_and_wipe(&mut session, &[0, 1, 2, 3]).unwrap();
         assert!(evicted >= 3);
+        assert!(
+            session
+                .cache()
+                .tier_stats(PAGED_ARENA, TierKind::Dram)
+                .unwrap()
+                .published_blocks
+                >= 3,
+            "GPU -> DRAM cascade must retain demoted blocks in Host DRAM"
+        );
         session
             .shutdown()
-            .expect("custom EvictionPolicy session shutdown");
+            .expect("monomorphic CacheSession shutdown");
     }
-
-    assert!(
-        inserts.load(std::sync::atomic::Ordering::Relaxed) >= 4,
-        "custom EvictionPolicy must observe GPU block insertions"
-    );
-    assert!(
-        victim_queries.load(std::sync::atomic::Ordering::Relaxed) >= 1,
-        "custom EvictionPolicy must be invoked to select eviction victims"
-    );
 
     let _ = fs::remove_dir_all(&dir);
 }
 
-fn drain_paged_gpu_and_wipe<E, T, L, I>(
-    session: &mut CacheSession<E, T, L, I>,
+fn drain_paged_gpu_and_wipe(
+    session: &mut CacheSession,
     wipe_pages: &[u32],
-) -> Result<usize, makos_cuda::CudaError>
-where
-    E: EvictionPolicy,
-    T: makos_pool::TieringPolicy,
-    L: makos_pool::PeerLocator,
-    I: makos_pool::InboundPeerPolicy,
-{
+) -> Result<usize, makos_cuda::CudaError> {
     let Some(before) = session.cache().tier_stats(PAGED_ARENA, TierKind::Gpu) else {
         return Ok(0);
     };
