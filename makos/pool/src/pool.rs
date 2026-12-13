@@ -32,7 +32,7 @@ static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 // ============================================================================
 
 /// Pure-CPU host bookkeeping pool delegating both paged frames and per-sequence slots directly
-/// to [`vericache::VeriCache`] without hidden eviction or wall-clock dependencies.
+/// to `VeriCache` without hidden eviction or wall-clock dependencies.
 #[must_use]
 pub struct Pool {
     id: u64,

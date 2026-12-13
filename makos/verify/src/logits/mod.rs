@@ -17,7 +17,8 @@ use crate::corpus::CorpusTier;
 use crate::runner::{RecordSampling, TeacherForceStep, TopKStep};
 
 pub use eval::{
-    BucketStats, FlipRecord, FlipRegretSummary, LogitsEvalConfig, LogitsEvalReport, evaluate_logits,
+    BucketStats, FlipRecord, FlipRegretSummary, LogitsEvalConfig, LogitsEvalReport,
+    evaluate_logits, logits_eval_command_report,
 };
 pub use invariance::{BatchInvariantConfig, BatchInvariantReport, evaluate_batch_invariant};
 pub use io::{read_logits_baseline, verify_file_sha256, write_logits_baseline};

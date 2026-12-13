@@ -6,7 +6,7 @@ use crate::ir::{
     Diagnostic, DimExpr, GroupDecl, GroupId, KernelArg, LaunchAction, LaunchSpec, LocalIdx,
     LocalTempDecl, ModuleDecl, ModuleId, ModuleKind, OpDecl, OpId, OpParam, ParamIdx, ParamKind,
     ProgramDecl, ProgramId, ProgramKind, ResourceSlice, ScalarConst, StateDecl, StateId, StateKind,
-    StateShardDecl, StepGraph, VarDecl, VarId, VerifyErrors, WeightOrigin, WhenRange,
+    StateShardDecl, StepGraph, StepGraphIr, VarDecl, VarId, VerifyErrors, WeightOrigin, WhenRange,
 };
 use crate::verify::{VerifiedStepGraph, verify};
 
@@ -22,14 +22,14 @@ fn next_u16(len: usize) -> u16 {
 #[must_use]
 #[derive(Clone, Debug, Default)]
 pub struct StepBuilder {
-    graph: StepGraph,
+    graph: StepGraphIr,
 }
 
 impl StepBuilder {
     /// Creates an empty [`StepBuilder`].
     pub fn new() -> Self {
         Self {
-            graph: StepGraph::default(),
+            graph: StepGraphIr::default(),
         }
     }
 
@@ -53,13 +53,13 @@ impl StepBuilder {
         id
     }
 
-    /// Declares a typed GPU/host buffer and returns its [`BufId`].
-    pub fn buffer(
+    fn push_buffer(
         &mut self,
         name: impl Into<String>,
         kind: BufferKind,
         dtype: DType,
         shape: impl IntoIterator<Item = impl Into<DimExpr>>,
+        export: bool,
     ) -> BufId {
         let id = BufId(next_u32(self.graph.buffers.len()));
         self.graph.buffers.push(BufferDecl {
@@ -67,28 +67,16 @@ impl StepBuilder {
             kind,
             dtype,
             shape: shape.into_iter().map(Into::into).collect(),
-            export: false,
+            export,
         });
         id
     }
 
-    /// Declares an exported (`export = true`) GPU buffer and returns its [`BufId`].
-    pub fn exported_buffer(
-        &mut self,
-        name: impl Into<String>,
-        kind: BufferKind,
-        dtype: DType,
-        shape: impl IntoIterator<Item = impl Into<DimExpr>>,
-    ) -> BufId {
-        let id = BufId(next_u32(self.graph.buffers.len()));
-        self.graph.buffers.push(BufferDecl {
-            name: name.into(),
-            kind,
-            dtype,
-            shape: shape.into_iter().map(Into::into).collect(),
-            export: true,
-        });
-        id
+    /// Marks a previously declared GPU buffer as exported (`export = true`) for peer access.
+    pub fn export_buffer(&mut self, buf: BufId) {
+        if let Some(decl) = self.graph.buffers.get_mut(buf.index()) {
+            decl.export = true;
+        }
     }
 
     /// Declares a read-only `Io(In)` step input buffer.
@@ -98,7 +86,7 @@ impl StepBuilder {
         dtype: DType,
         shape: impl IntoIterator<Item = impl Into<DimExpr>>,
     ) -> BufId {
-        self.buffer(name, BufferKind::Io(Access::In), dtype, shape)
+        self.push_buffer(name, BufferKind::Io(Access::In), dtype, shape, false)
     }
 
     /// Declares a write-only `Io(Out)` step output buffer.
@@ -108,7 +96,7 @@ impl StepBuilder {
         dtype: DType,
         shape: impl IntoIterator<Item = impl Into<DimExpr>>,
     ) -> BufId {
-        self.buffer(name, BufferKind::Io(Access::Out), dtype, shape)
+        self.push_buffer(name, BufferKind::Io(Access::Out), dtype, shape, false)
     }
 
     /// Declares a read-write `Io(InOut)` step buffer.
@@ -118,7 +106,7 @@ impl StepBuilder {
         dtype: DType,
         shape: impl IntoIterator<Item = impl Into<DimExpr>>,
     ) -> BufId {
-        self.buffer(name, BufferKind::Io(Access::InOut), dtype, shape)
+        self.push_buffer(name, BufferKind::Io(Access::InOut), dtype, shape, false)
     }
 
     /// Declares an externally loaded resident `Weight` buffer with static shape.
@@ -128,13 +116,14 @@ impl StepBuilder {
         dtype: DType,
         shape: impl IntoIterator<Item = u64>,
     ) -> BufId {
-        self.buffer(
+        self.push_buffer(
             name,
             BufferKind::Weight {
                 origin: WeightOrigin::External,
             },
             dtype,
             shape.into_iter().map(DimExpr::Const),
+            false,
         )
     }
 
@@ -145,13 +134,14 @@ impl StepBuilder {
         dtype: DType,
         shape: impl IntoIterator<Item = u64>,
     ) -> BufId {
-        self.buffer(
+        self.push_buffer(
             name,
             BufferKind::Weight {
                 origin: WeightOrigin::Derived,
             },
             dtype,
             shape.into_iter().map(DimExpr::Const),
+            false,
         )
     }
 
@@ -162,11 +152,12 @@ impl StepBuilder {
         dtype: DType,
         shape: impl IntoIterator<Item = u64>,
     ) -> BufId {
-        self.buffer(
+        self.push_buffer(
             name,
             BufferKind::Staging,
             dtype,
             shape.into_iter().map(DimExpr::Const),
+            false,
         )
     }
 
@@ -177,7 +168,7 @@ impl StepBuilder {
         dtype: DType,
         shape: impl IntoIterator<Item = impl Into<DimExpr>>,
     ) -> BufId {
-        self.buffer(name, BufferKind::Workspace, dtype, shape)
+        self.push_buffer(name, BufferKind::Workspace, dtype, shape, false)
     }
 
     /// Declares a persistent cross-step `Carry` buffer with static shape.
@@ -187,22 +178,24 @@ impl StepBuilder {
         dtype: DType,
         shape: impl IntoIterator<Item = u64>,
     ) -> BufId {
-        self.buffer(
+        self.push_buffer(
             name,
             BufferKind::Carry,
             dtype,
             shape.into_iter().map(DimExpr::Const),
+            false,
         )
     }
 
     /// Declares a read-only multi-GPU `Peer` base-address table (`u64[group.size]`).
     pub fn peer_table(&mut self, name: impl Into<String>, group: GroupId) -> BufId {
         let size = self.graph.group(group).map_or(1, |g| u64::from(g.size));
-        self.buffer(
+        self.push_buffer(
             name,
             BufferKind::Peer { group },
             DType::U64,
             [DimExpr::Const(size)],
+            false,
         )
     }
 
@@ -316,18 +309,17 @@ impl StepBuilder {
     }
 
     /// Returns the built unverified [`StepGraph`].
-    #[must_use]
     pub fn build(self) -> StepGraph {
-        self.graph
+        StepGraph(self.graph)
     }
 
     /// Builds and runs exhaustive static verification, returning [`VerifiedStepGraph`].
     pub fn verify(self) -> Result<VerifiedStepGraph, VerifyErrors> {
-        verify(self.graph)
+        verify(self.build())
     }
 }
 
-/// Fluent builder for constructing a self-contained [`OpDecl`].
+/// Fluent builder for constructing a self-contained `OpDecl`.
 #[must_use]
 #[derive(Clone, Debug)]
 pub struct OpBuilder {
@@ -504,11 +496,6 @@ impl OpBuilder {
         CollectiveLaunchBuilder(&mut self.launches[last])
     }
 
-    /// Appends a pre-built [`LaunchSpec`].
-    pub fn launch(&mut self, spec: LaunchSpec) {
-        self.launches.push(spec);
-    }
-
     fn finish(self) -> OpDecl {
         OpDecl {
             name: self.name,
@@ -519,7 +506,7 @@ impl OpBuilder {
     }
 }
 
-/// Typed configurator for a bare CUDA kernel [`LaunchSpec`] appended via [`OpBuilder::kernel`].
+/// Typed configurator for a bare CUDA kernel `LaunchSpec` appended via [`OpBuilder::kernel`].
 pub struct KernelLaunchBuilder<'a>(&'a mut LaunchSpec);
 
 impl KernelLaunchBuilder<'_> {
@@ -554,7 +541,7 @@ impl KernelLaunchBuilder<'_> {
     }
 }
 
-/// Typed configurator for a cuBLASLt GEMM [`LaunchSpec`] appended via [`OpBuilder::gemm`].
+/// Typed configurator for a cuBLASLt GEMM `LaunchSpec` appended via [`OpBuilder::gemm`].
 pub struct GemmLaunchBuilder<'a>(&'a mut LaunchSpec);
 
 impl GemmLaunchBuilder<'_> {
@@ -589,7 +576,7 @@ impl GemmLaunchBuilder<'_> {
     }
 }
 
-/// Typed configurator for a cross-GPU collective [`LaunchSpec`] appended via [`OpBuilder::collective`].
+/// Typed configurator for a cross-GPU collective `LaunchSpec` appended via [`OpBuilder::collective`].
 pub struct CollectiveLaunchBuilder<'a>(&'a mut LaunchSpec);
 
 impl CollectiveLaunchBuilder<'_> {
@@ -608,7 +595,7 @@ impl LaunchSpec {
     }
 }
 
-/// Fluent builder for constructing a [`ProgramDecl`]'s call DAG.
+/// Fluent builder for constructing a `ProgramDecl`'s call DAG.
 #[must_use]
 #[derive(Clone, Debug)]
 pub struct ProgramBuilder {
@@ -659,7 +646,7 @@ impl ProgramBuilder {
     }
 }
 
-/// Fluent builder for one [`CallDecl`].
+/// Fluent builder for one `CallDecl`.
 #[must_use]
 #[derive(Clone, Debug)]
 pub struct CallBuilder {
@@ -933,7 +920,7 @@ mod tests {
             .accumulate(true);
         });
         let graph = g.build();
-        let decl = graph.op(op).expect("op decl");
+        let decl = crate::graph_ir(&graph).op(op).expect("op decl");
         assert_eq!(decl.launches.len(), 2);
         assert!(matches!(
             &decl.launches[0].action,

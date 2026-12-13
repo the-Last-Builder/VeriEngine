@@ -13,8 +13,8 @@ use makos_cuda::{
 };
 use makos_pool::{Lease, NULL_SLOT_ID, Pool, VeriCache};
 use makos_step::{
-    Access, BufferDecl, BufferKind, CallArg, DType, Diagnostic, ProgramKind, StepGraph,
-    VerifiedStepGraph, bf16_to_f32, f16_to_f32, sha256_hex, verify,
+    Access, BufferDecl, BufferKind, CallArg, DType, Diagnostic, ProgramKind, StepGraphIr,
+    VerifiedStepGraph, bf16_to_f32, f16_to_f32, graph_ir, sha256_hex, verify,
 };
 use makos_weights::SafetensorsDir;
 
@@ -97,7 +97,7 @@ fn eval_buffer_bytes(
 }
 
 fn discover_sampled_tokens_binding(
-    graph: &StepGraph,
+    graph: &StepGraphIr,
     serving: &ServingBindings,
 ) -> Option<(String, BufferDecl, BTreeSet<String>)> {
     let buf_name = serving.outputs.get(&OutputRole::SampledTokens)?;
@@ -140,7 +140,7 @@ impl HotPathCache {
         serving: &ServingBindings,
         logits_buf_name: &str,
     ) -> Result<Self, Diagnostic> {
-        let graph = engine.active_graph();
+        let graph = graph_ir(engine.active_graph());
         let logits_decl = graph
             .buf_id(logits_buf_name)
             .and_then(|id| graph.buf(id))
@@ -276,10 +276,10 @@ impl<'a> GpuModelRunner<'a> {
                     "GpuModelRunner requires an OutputRole::Logits buffer",
                 )
             })?;
-        let logits_dtype = verified
-            .graph()
+        let verified_ir = graph_ir(verified.graph());
+        let logits_dtype = verified_ir
             .buf_id(&logits_buf_name)
-            .and_then(|id| verified.graph().buf(id))
+            .and_then(|id| verified_ir.buf(id))
             .map(|b| b.dtype)
             .ok_or_else(|| {
                 Diagnostic::verify(
@@ -1352,8 +1352,8 @@ mod tests {
                 BatchRole::tokens_and_seqs("tokens", "seqs"),
             );
 
-        let (buf, _, writers) =
-            discover_sampled_tokens_binding(&graph, &serving).expect("sampled_tokens binding");
+        let (buf, _, writers) = discover_sampled_tokens_binding(graph_ir(&graph), &serving)
+            .expect("sampled_tokens binding");
         assert_eq!(buf, "sampled");
         assert!(writers.contains("step_with_sampled"));
         assert!(!writers.contains("ingest_only_logits"));

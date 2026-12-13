@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use makos_step::{
     BufId, CallArg, CallId, CallLocalKey, DimExpr, KernelArg, OpDecl, OpResource, PackStruct,
-    ParamKind, ProgramId, ResourceSlice, StepGraph, TensorMapDecl, tensormap_footprint_bytes,
+    ParamKind, ProgramId, ResourceSlice, StepGraphIr, TensorMapDecl, eval_dim_vars,
+    substitute_dim_params, tensormap_footprint_bytes,
 };
 
 use super::compiled::{
@@ -224,7 +225,7 @@ pub(super) fn substitute_and_compile(
     num_vars: usize,
     used_vars: &mut BTreeSet<usize>,
 ) -> Result<CompiledScalarExpr, CudaError> {
-    let substituted = expr.substitute_params(dim_bindings).map_err(|err| {
+    let substituted = substitute_dim_params(expr, dim_bindings).map_err(|err| {
         CudaError::verify(
             "dim_expr.substitute",
             "valid op Dim param substitution",
@@ -253,7 +254,7 @@ pub(super) fn collect_compiled_expr_vars(expr: &CompiledScalarExpr, out: &mut BT
 
 pub(super) struct CallCompileEnv<'a> {
     pub(super) ctx: &'a CudaContext,
-    pub(super) graph: &'a StepGraph,
+    pub(super) graph: &'a StepGraphIr,
     pub(super) pid: ProgramId,
     pub(super) prog_name: &'a str,
     pub(super) call_idx: usize,
@@ -690,7 +691,7 @@ fn eval_const_tensormap_offset(
             "load-time TMA TensorMap encoding requires a constant byte_offset",
         ));
     }
-    byte_offset.eval_vars(&[]).map_err(|err| {
+    eval_dim_vars(byte_offset, &[]).map_err(|err| {
         CudaError::verify(
             format!("ops.{}.tensormap({p_idx}).byte_offset", op.name),
             "evaluatable constant byte_offset",

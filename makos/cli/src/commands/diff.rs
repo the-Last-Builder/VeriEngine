@@ -7,7 +7,9 @@ use makos_contract::ModelPackage;
 use makos_opt::{ResolvedProfile, apply_patch};
 use makos_runtime::ModelRuntimeBundle;
 use makos_step::{Diagnostic, VerifiedStepGraph};
-use makos_verify::{CommandReport, FactLine, SpanDiffConfig, run_span_diff};
+use makos_verify::{
+    CommandReport, FactLine, SpanDiffConfig, run_span_diff, span_diff_command_report,
+};
 
 use crate::span_driver::GpuSpanDiffRunner;
 
@@ -171,7 +173,7 @@ pub(super) fn exec_diff(
     }
 
     let total_ms = start.elapsed().as_millis() as u64;
-    let mut cmd_rep = outcome.report.into_command_report(Some(total_ms));
+    let mut cmd_rep = span_diff_command_report(outcome.report, Some(total_ms));
     cmd_rep.facts.push(
         FactLine::new("swap_graph", None)
             .field("disk_bytes_a", load_stats.disk_bytes_after_load_a)

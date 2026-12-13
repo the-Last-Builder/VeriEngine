@@ -14,7 +14,7 @@ use super::Lease;
 /// Permanently reserved slot index used by kernels for invalid or padded rows.
 ///
 /// Slot `0` is never leased to any active sequence (enforced via `reserved_prefix_blocks = 1`
-/// on [`crate::PER_SEQ_ARENA`]).
+/// on `PER_SEQ_ARENA`).
 pub const NULL_SLOT_ID: u32 = 0;
 
 #[derive(Deserialize)]
@@ -46,7 +46,7 @@ impl TryFrom<PoolConfigWire> for PoolConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "PoolConfigWire")]
 pub struct PoolConfig {
-    /// Total number of physical pages managed in [`crate::PAGED_ARENA`] (`0` for unpaged pools).
+    /// Total number of physical pages managed in `PAGED_ARENA` (`0` for unpaged pools).
     total_pages: u32,
     /// Number of tokens stored per physical page (`>= 1`).
     tokens_per_page: NonZeroU32,
@@ -172,7 +172,7 @@ impl PoolConfig {
         Ok(())
     }
 
-    /// Total number of physical pages managed in [`crate::PAGED_ARENA`] (`0` for unpaged pools).
+    /// Total number of physical pages managed in `PAGED_ARENA` (`0` for unpaged pools).
     pub const fn total_pages(&self) -> u32 {
         self.total_pages
     }
@@ -399,8 +399,8 @@ impl CopyPlan {
     }
 }
 
-/// Output of [`super::Pool::hydrate_from_cache`], combining local prefix reuse and multi-tier
-/// `VeriCache` promotion across [`crate::PAGED_ARENA`] and [`crate::PER_SEQ_ARENA`] into a
+/// Output of `Pool::hydrate_from_cache`, combining local prefix reuse and multi-tier
+/// `VeriCache` promotion across `PAGED_ARENA` and `PER_SEQ_ARENA` into a
 /// compute-ready [`Lease`].
 #[must_use]
 #[derive(Debug)]

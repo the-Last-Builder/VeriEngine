@@ -4,7 +4,7 @@
 use makos_opt::{OpCandidate, apply_patch};
 use makos_step::{
     Access, DType, DimExpr, KernelArg, LaunchAction, ModuleKind, ParamIdx, StepBuilder, StepGraph,
-    sha256_hex, verify,
+    graph_ir, sha256_hex, verify,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -273,7 +273,9 @@ fn cli_compile_emits_verified_cubin_splices_makos_and_stages_atomically() {
             .graph()
             .op_id("proj_gemv")
             .expect("op exists");
-        let op = verified_patched.graph().op(op_id).expect("op decl");
+        let op = graph_ir(verified_patched.graph())
+            .op(op_id)
+            .expect("op decl");
         match &op.launches[0].action {
             LaunchAction::Kernel {
                 entry,
@@ -356,7 +358,9 @@ fn cli_compile_emits_verified_cubin_splices_makos_and_stages_atomically() {
             .graph()
             .op_id("cluster_gemv")
             .expect("op exists");
-        let op = verified_patched.graph().op(op_id).expect("op decl");
+        let op = graph_ir(verified_patched.graph())
+            .op(op_id)
+            .expect("op decl");
         match &op.launches[0].action {
             LaunchAction::Kernel {
                 entry,

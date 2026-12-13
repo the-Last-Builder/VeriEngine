@@ -22,22 +22,21 @@
 //! Opt into `feature = "cli"` for standalone `makos` CLI binaries (`app`) and `feature = "serve"`
 //! for OpenAI-compatible HTTP/SSE serving (`serve`).
 //!
-//! For compiler-verified single-file interface references, see `makos/sdk/PUBLIC_API.rs` and
-//! `makos/sdk/SCHEMAS.md`.
+//! For compiler-verified role-scoped interface references, see `makos/sdk/api/INDEX.md`
+//! (`model.rs`, `policy.rs`, `edge.rs`, and `schemas.md`).
+
+#[doc(inline)]
+pub use makos_step::{Diagnostic, ErrorCategory, VerifyErrors};
 
 /// Minimal orthogonal single-step GPU command buffer IR, typed-ID builders, and static verification.
 pub mod step {
     #[doc(inline)]
     pub use makos_step::{
-        Access, BufId, BufferDecl, BufferKind, CallArg, CallBuilder, CallDecl, CallId,
-        CollectiveLaunchBuilder, CollectiveOp, DType, Diagnostic, DimExpr, DimExprError,
-        ErrorCategory, GemmLaunchBuilder, GroupDecl, GroupId, KernelArg, KernelLaunchBuilder,
-        LaunchAction, LaunchSpec, LocalIdx, LocalTempDecl, ModuleDecl, ModuleId, ModuleKind,
-        OpBuilder, OpDecl, OpId, OpParam, OpResource, PackField, PackStruct, ParamIdx, ParamKind,
-        ProgramBuilder, ProgramDecl, ProgramId, ProgramKind, ResourceSlice,
-        STATE_FRAME_ALIGNMENT_BYTES, STATE_PLANE_ALIGNMENT_BYTES, ScalarConst, StateDecl, StateId,
-        StateKind, StateShardDecl, StepBuilder, StepGraph, SwizzleMode, TensorMapDecl, VarDecl,
-        VarId, VerifiedStepGraph, VerifyErrors, WeightOrigin, WhenRange, sha256_hex, verify,
+        Access, BufId, CallBuilder, CallId, CollectiveLaunchBuilder, CollectiveOp, DType, DimExpr,
+        GemmLaunchBuilder, GroupId, KernelArg, KernelLaunchBuilder, LocalIdx, ModuleId, ModuleKind,
+        OpBuilder, OpId, OpResource, PackField, PackStruct, ParamIdx, ProgramBuilder, ProgramId,
+        ResourceSlice, ScalarConst, StateId, StateKind, StateShardDecl, StepBuilder, StepGraph,
+        SwizzleMode, TensorMapDecl, VarId, VerifiedStepGraph, sha256_hex, verify,
         verify_swap_graph_compatible,
     };
 }

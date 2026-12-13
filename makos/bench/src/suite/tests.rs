@@ -24,7 +24,7 @@ impl BenchSide for FakeBenchSide {
         (8, 32, 64)
     }
     fn load_graph(&mut self, graph: &VerifiedStepGraph) -> Result<(), Diagnostic> {
-        let g = graph.graph();
+        let g = graph_ir(graph.graph());
         let op0 = g.op(g.op_id("op0").unwrap()).unwrap();
         self.active_mod = match &op0.launches[0].action {
             LaunchAction::Kernel { module, .. } => g.module(*module).unwrap().name.clone(),
@@ -249,7 +249,7 @@ fn bench_suite_composes_when_tiled_graph_during_confirm_and_fails_on_guard_regre
             (8, 32, 64)
         }
         fn load_graph(&mut self, graph: &VerifiedStepGraph) -> Result<(), Diagnostic> {
-            let g = graph.graph();
+            let g = graph_ir(graph.graph());
             let op0 = g.op(g.op_id("op0").unwrap()).unwrap();
             self.launches = op0
                 .launches
@@ -325,8 +325,7 @@ fn bench_suite_composes_when_tiled_graph_during_confirm_and_fails_on_guard_regre
     assert_eq!(report.candidates[0].status, CandidateStatus::Accepted);
     assert_eq!(report.candidates[1].status, CandidateStatus::Accepted);
     assert_eq!(
-        confirmed
-            .graph()
+        graph_ir(confirmed.graph())
             .op(confirmed.graph().op_id("op0").unwrap())
             .unwrap()
             .launches
@@ -387,7 +386,7 @@ fn bench_suite_with_graphs_evaluates_recipe_against_true_baseline_for_pass_and_f
             (8, 32, 64)
         }
         fn load_graph(&mut self, graph: &VerifiedStepGraph) -> Result<(), Diagnostic> {
-            let g = graph.graph();
+            let g = graph_ir(graph.graph());
             let launch = &g.op(g.op_id("op0").unwrap()).unwrap().launches[0];
             match &launch.action {
                 LaunchAction::Kernel { module, pdl, .. } => {
@@ -657,7 +656,7 @@ fn bench_suite_with_graphs_confirms_whole_graphs_and_composes_fused_recipe_candi
             (4, 16, 32)
         }
         fn load_graph(&mut self, graph: &VerifiedStepGraph) -> Result<(), Diagnostic> {
-            let g = graph.graph();
+            let g = graph_ir(graph.graph());
             let op0 = g.op(g.op_id("op0").unwrap()).unwrap();
             self.active_mod = match &op0.launches[0].action {
                 LaunchAction::Kernel { module, .. } => g.module(*module).unwrap().name.clone(),
@@ -906,8 +905,7 @@ fn bench_suite_with_graphs_confirms_whole_graphs_and_composes_fused_recipe_candi
             (4, 16, 32)
         }
         fn load_graph(&mut self, graph: &VerifiedStepGraph) -> Result<(), Diagnostic> {
-            self.active_mods = graph
-                .graph()
+            self.active_mods = graph_ir(graph.graph())
                 .modules
                 .iter()
                 .map(|m| m.name.clone())

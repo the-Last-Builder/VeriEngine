@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 
 use makos_pool::StateSpec;
-use makos_step::{BufferKind, DType, StateKind, StepGraph, VerifiedStepGraph, WeightOrigin};
+use makos_step::{
+    BufferKind, DType, StateKind, StepGraph, VerifiedStepGraph, WeightOrigin, graph_ir,
+};
 use makos_weights::{WeightBind, WeightBindings};
 use serde::{Deserialize, Serialize};
 
@@ -32,7 +34,7 @@ pub struct WeightPlan {
 impl WeightPlan {
     /// Derives the canonical [`WeightPlan`] from `verified` and `bindings`.
     pub fn from_verified(verified: &VerifiedStepGraph, bindings: &WeightBindings) -> Self {
-        let graph = verified.graph();
+        let graph = graph_ir(verified.graph());
         let mut weights = BTreeMap::new();
         let mut stagings = BTreeMap::new();
 
@@ -190,7 +192,7 @@ impl StepDispatch {
 /// Derives canonical [`StateSpec`] descriptors directly from a [`StepGraph`]'s `states`.
 #[must_use]
 pub fn state_specs_from_graph(graph: &StepGraph) -> Vec<StateSpec> {
-    graph
+    graph_ir(graph)
         .states
         .iter()
         .map(|decl| match decl.kind {

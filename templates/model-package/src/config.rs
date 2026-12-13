@@ -1,7 +1,7 @@
 //! Toy model configuration parsing and northbound [`Capabilities`] advertisement.
 
+use makos::Diagnostic;
 use makos::model::Capabilities;
-use makos::step::Diagnostic;
 use serde::{Deserialize, Serialize};
 
 /// Configuration for the 2-layer exact-oracle Toy reference model.

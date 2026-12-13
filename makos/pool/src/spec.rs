@@ -15,7 +15,7 @@ pub const PAGED_ARENA: ArenaId = ArenaId(0);
 /// Canonical `VeriCache` arena identifier for merged `StateSpec::PerSeq` recurrent frames.
 ///
 /// Physical slot `0` is permanently reserved via `reserved_prefix_blocks = 1` for
-/// [`crate::NULL_SLOT_ID`].
+/// `NULL_SLOT_ID`.
 pub const PER_SEQ_ARENA: ArenaId = ArenaId(1);
 
 /// Required per-plane starting byte alignment inside a merged Page-First physical frame.

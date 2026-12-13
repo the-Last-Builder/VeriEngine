@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use makos_step::{
     Access, BufferKind, CallArg, DType, Diagnostic, ProgramKind, StateKind, VerifiedStepGraph,
-    VerifyErrors,
+    VerifyErrors, graph_ir,
 };
 use serde::{Deserialize, Serialize};
 
@@ -141,7 +141,7 @@ impl GraphRoleBindings {
         max_context_tokens: usize,
         tool_parser_hint: Option<String>,
     ) -> Result<Self, VerifyErrors> {
-        let graph = verified.graph();
+        let graph = graph_ir(verified.graph());
         let mut errors = VerifyErrors::new();
         let mut inputs: BTreeMap<InputRole, String> = BTreeMap::new();
         let mut outputs: BTreeMap<OutputRole, String> = BTreeMap::new();

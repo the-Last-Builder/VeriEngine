@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use crate::ir::{
     Access, DType, Diagnostic, DimExpr, KernelArg, LaunchAction, LaunchSpec, OpDecl, OpId,
     OpResource, PackStruct, ParamIdx, ParamKind, ResourceSlice, TensorMapDecl, WhenRange,
+    collect_dim_params, collect_dim_vars,
 };
 
 use super::{
@@ -149,7 +150,7 @@ impl<'a> VerifyCtx<'a> {
 
     fn check_op_dim_expr(&mut self, subject: &str, op: &OpDecl, expr: &DimExpr) {
         let mut graph_vars = BTreeSet::new();
-        expr.collect_vars(&mut graph_vars);
+        collect_dim_vars(expr, &mut graph_vars);
         if !graph_vars.is_empty() {
             self.errors.push(Diagnostic::verify(
                 subject,
@@ -160,7 +161,7 @@ impl<'a> VerifyCtx<'a> {
         }
 
         let mut params = BTreeSet::new();
-        expr.collect_params(&mut params);
+        collect_dim_params(expr, &mut params);
         for p_idx in params {
             match op.params.get(p_idx.index()) {
                 Some(p) if p.kind == ParamKind::Dim => {}

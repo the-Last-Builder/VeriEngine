@@ -11,7 +11,9 @@ use makos_cuda::{
     StatePoolCapacity, StateSpan, VmmStateLayout,
 };
 use makos_pool::PagedPlaneLayout;
-use makos_step::{Access, BufferKind, Diagnostic, VerifiedStepGraph, verify_swap_graph_compatible};
+use makos_step::{
+    Access, BufferKind, Diagnostic, VerifiedStepGraph, graph_ir, verify_swap_graph_compatible,
+};
 use makos_verify::{ResourceId, SpanDiffRunner};
 use makos_weights::SafetensorsDir;
 use serde::{Deserialize, Serialize};
@@ -28,7 +30,7 @@ pub struct SpanDiffLoadStats {
 }
 
 /// GPU implementation of [`SpanDiffRunner`] ensuring graphs A and B are never loaded
-/// simultaneously (`Engine::swap_graph` reuses 100% of resident weights with 0 disk reads).
+/// simultaneously (`swap_graph` reuses 100% of resident weights with 0 disk reads).
 pub struct GpuSpanDiffRunner<'a> {
     bundle: &'a ModelRuntimeBundle,
     store: SafetensorsDir,
@@ -189,20 +191,20 @@ impl<'a> GpuSpanDiffRunner<'a> {
             }
         }
 
+        let graph_a_ir = graph_ir(graph_a.graph());
         let mut initial_state_bytes = BTreeMap::new();
-        for st in &graph_a.graph().states {
+        for st in &graph_a_ir.states {
             let bytes = read_active_state_bytes(&engine, &st.name, &active_pages, &active_slots)?;
             initial_state_bytes.insert(st.name.clone(), bytes);
         }
 
-        let var_vals_a: Vec<u64> = graph_a
-            .graph()
+        let var_vals_a: Vec<u64> = graph_a_ir
             .vars
             .iter()
             .map(|v| staged.vars.get(&v.name).copied().unwrap_or(0))
             .collect();
         let mut initial_buffer_bytes = BTreeMap::new();
-        for bdecl in &graph_a.graph().buffers {
+        for bdecl in &graph_a_ir.buffers {
             let bname = &bdecl.name;
             if matches!(
                 bdecl.kind,
@@ -266,7 +268,7 @@ impl<'a> GpuSpanDiffRunner<'a> {
     }
 
     fn active_buffer_len(&self, name: &str) -> Result<usize, Diagnostic> {
-        let graph = self.engine.active_graph();
+        let graph = graph_ir(self.engine.active_graph());
         let decl = graph
             .buf_id(name)
             .and_then(|id| graph.buf(id))

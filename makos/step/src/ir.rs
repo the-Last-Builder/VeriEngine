@@ -245,52 +245,52 @@ macro_rules! define_id {
 define_id!(
     VarId,
     u32,
-    "Typed handle referencing a [`VarDecl`] in [`StepGraph::vars`]."
+    "Typed handle referencing a `VarDecl` in a [`StepGraph`]."
 );
 define_id!(
     GroupId,
     u32,
-    "Typed handle referencing a [`GroupDecl`] in [`StepGraph::groups`]."
+    "Typed handle referencing a `GroupDecl` in a [`StepGraph`]."
 );
 define_id!(
     BufId,
     u32,
-    "Typed handle referencing a [`BufferDecl`] in [`StepGraph::buffers`]."
+    "Typed handle referencing a `BufferDecl` in a [`StepGraph`]."
 );
 define_id!(
     StateId,
     u32,
-    "Typed handle referencing a [`StateDecl`] in [`StepGraph::states`]."
+    "Typed handle referencing a `StateDecl` in a [`StepGraph`]."
 );
 define_id!(
     ModuleId,
     u32,
-    "Typed handle referencing a [`ModuleDecl`] in [`StepGraph::modules`]."
+    "Typed handle referencing a `ModuleDecl` in a [`StepGraph`]."
 );
 define_id!(
     OpId,
     u32,
-    "Typed handle referencing an [`OpDecl`] in [`StepGraph::ops`]."
+    "Typed handle referencing an `OpDecl` in a [`StepGraph`]."
 );
 define_id!(
     ProgramId,
     u32,
-    "Typed handle referencing a [`ProgramDecl`] in [`StepGraph::programs`]."
+    "Typed handle referencing a `ProgramDecl` in a [`StepGraph`]."
 );
 define_id!(
     CallId,
     u32,
-    "Stable typed handle identifying a [`CallDecl`] within a [`ProgramDecl`]."
+    "Stable typed handle identifying a `CallDecl` within a `ProgramDecl`."
 );
 define_id!(
     ParamIdx,
     u16,
-    "Typed index referencing an [`OpParam`] inside an [`OpDecl`]."
+    "Typed index referencing an `OpParam` inside an `OpDecl`."
 );
 define_id!(
     LocalIdx,
     u16,
-    "Typed index referencing a [`LocalTempDecl`] inside an [`OpDecl`]."
+    "Typed index referencing a `LocalTempDecl` inside an `OpDecl`."
 );
 
 // ============================================================================
@@ -418,38 +418,38 @@ impl ScalarConst {
             ScalarConst::I64(_) | ScalarConst::U64(_) => 8,
         }
     }
+}
 
-    /// Encodes the raw little-endian bytes of this constant into `out` (returning bytes written).
-    pub fn write_le_bytes(self, out: &mut [u8; 8]) -> usize {
-        match self {
-            ScalarConst::I8(v) => {
-                out[..1].copy_from_slice(&v.to_le_bytes());
-                1
-            }
-            ScalarConst::U8(v) => {
-                out[0] = v;
-                1
-            }
-            ScalarConst::F16(v) | ScalarConst::BF16(v) | ScalarConst::U16(v) => {
-                out[..2].copy_from_slice(&v.to_le_bytes());
-                2
-            }
-            ScalarConst::F32(v) | ScalarConst::U32(v) => {
-                out[..4].copy_from_slice(&v.to_le_bytes());
-                4
-            }
-            ScalarConst::I32(v) => {
-                out[..4].copy_from_slice(&v.to_le_bytes());
-                4
-            }
-            ScalarConst::I64(v) => {
-                out[..8].copy_from_slice(&v.to_le_bytes());
-                8
-            }
-            ScalarConst::U64(v) => {
-                out[..8].copy_from_slice(&v.to_le_bytes());
-                8
-            }
+/// Encodes the raw little-endian bytes of `val` into `out` (returning bytes written).
+pub fn encode_scalar_le_bytes(val: ScalarConst, out: &mut [u8; 8]) -> usize {
+    match val {
+        ScalarConst::I8(v) => {
+            out[..1].copy_from_slice(&v.to_le_bytes());
+            1
+        }
+        ScalarConst::U8(v) => {
+            out[0] = v;
+            1
+        }
+        ScalarConst::F16(v) | ScalarConst::BF16(v) | ScalarConst::U16(v) => {
+            out[..2].copy_from_slice(&v.to_le_bytes());
+            2
+        }
+        ScalarConst::F32(v) | ScalarConst::U32(v) => {
+            out[..4].copy_from_slice(&v.to_le_bytes());
+            4
+        }
+        ScalarConst::I32(v) => {
+            out[..4].copy_from_slice(&v.to_le_bytes());
+            4
+        }
+        ScalarConst::I64(v) => {
+            out[..8].copy_from_slice(&v.to_le_bytes());
+            8
+        }
+        ScalarConst::U64(v) => {
+            out[..8].copy_from_slice(&v.to_le_bytes());
+            8
         }
     }
 }
@@ -598,158 +598,165 @@ impl DimExpr {
             DimExpr::CeilDiv(inner, _) | DimExpr::Clamp { expr: inner, .. } => inner.is_const(),
         }
     }
+}
 
-    /// Collects all graph-level `VarId` references in this expression.
-    pub fn collect_vars(&self, out: &mut BTreeSet<VarId>) {
-        match self {
-            DimExpr::Const(_) | DimExpr::Param(_) => {}
-            DimExpr::Var(id) => {
-                out.insert(*id);
-            }
-            DimExpr::Add(a, b) | DimExpr::Mul(a, b) => {
-                a.collect_vars(out);
-                b.collect_vars(out);
-            }
-            DimExpr::CeilDiv(inner, _) | DimExpr::Clamp { expr: inner, .. } => {
-                inner.collect_vars(out);
-            }
+/// Collects all graph-level [`VarId`] references in `expr`.
+pub fn collect_dim_vars(expr: &DimExpr, out: &mut BTreeSet<VarId>) {
+    match expr {
+        DimExpr::Const(_) | DimExpr::Param(_) => {}
+        DimExpr::Var(id) => {
+            out.insert(*id);
+        }
+        DimExpr::Add(a, b) | DimExpr::Mul(a, b) => {
+            collect_dim_vars(a, out);
+            collect_dim_vars(b, out);
+        }
+        DimExpr::CeilDiv(inner, _) | DimExpr::Clamp { expr: inner, .. } => {
+            collect_dim_vars(inner, out);
         }
     }
+}
 
-    /// Collects all op-local `ParamIdx` references in this expression.
-    pub fn collect_params(&self, out: &mut BTreeSet<ParamIdx>) {
-        match self {
-            DimExpr::Const(_) | DimExpr::Var(_) => {}
-            DimExpr::Param(idx) => {
-                out.insert(*idx);
-            }
-            DimExpr::Add(a, b) | DimExpr::Mul(a, b) => {
-                a.collect_params(out);
-                b.collect_params(out);
-            }
-            DimExpr::CeilDiv(inner, _) | DimExpr::Clamp { expr: inner, .. } => {
-                inner.collect_params(out);
-            }
+/// Collects all op-local [`ParamIdx`] references in `expr`.
+pub(crate) fn collect_dim_params(expr: &DimExpr, out: &mut BTreeSet<ParamIdx>) {
+    match expr {
+        DimExpr::Const(_) | DimExpr::Var(_) => {}
+        DimExpr::Param(idx) => {
+            out.insert(*idx);
+        }
+        DimExpr::Add(a, b) | DimExpr::Mul(a, b) => {
+            collect_dim_params(a, out);
+            collect_dim_params(b, out);
+        }
+        DimExpr::CeilDiv(inner, _) | DimExpr::Clamp { expr: inner, .. } => {
+            collect_dim_params(inner, out);
         }
     }
+}
 
-    /// Substitutes every `DimExpr::Param(idx)` with its call-site `DimExpr`.
-    pub fn substitute_params(
-        &self,
-        bindings: &[Option<&DimExpr>],
-    ) -> Result<DimExpr, DimExprError> {
-        match self {
-            DimExpr::Const(v) => Ok(DimExpr::Const(*v)),
-            DimExpr::Var(id) => Err(DimExprError::IllegalScope {
-                detail: format!("op-scoped DimExpr must not reference graph var `{id}`"),
-            }),
-            DimExpr::Param(idx) => match bindings.get(idx.index()).and_then(|opt| *opt) {
-                Some(bound) => Ok(bound.clone()),
-                None => Err(DimExprError::UnboundParam { idx: *idx }),
-            },
-            DimExpr::Add(a, b) => Ok(a
-                .substitute_params(bindings)?
-                .add_expr(b.substitute_params(bindings)?)),
-            DimExpr::Mul(a, b) => Ok(a
-                .substitute_params(bindings)?
-                .mul_expr(b.substitute_params(bindings)?)),
-            DimExpr::CeilDiv(inner, d) => {
-                if *d == 0 {
-                    return Err(DimExprError::DivisionByZero);
-                }
-                Ok(inner.substitute_params(bindings)?.ceil_div(*d))
+/// Substitutes every `DimExpr::Param(idx)` in `expr` with its call-site [`DimExpr`].
+pub fn substitute_dim_params(
+    expr: &DimExpr,
+    bindings: &[Option<&DimExpr>],
+) -> Result<DimExpr, DimExprError> {
+    match expr {
+        DimExpr::Const(v) => Ok(DimExpr::Const(*v)),
+        DimExpr::Var(id) => Err(DimExprError::IllegalScope {
+            detail: format!("op-scoped DimExpr must not reference graph var `{id}`"),
+        }),
+        DimExpr::Param(idx) => match bindings.get(idx.index()).and_then(|opt| *opt) {
+            Some(bound) => Ok(bound.clone()),
+            None => Err(DimExprError::UnboundParam { idx: *idx }),
+        },
+        DimExpr::Add(a, b) => {
+            Ok(substitute_dim_params(a, bindings)?.add_expr(substitute_dim_params(b, bindings)?))
+        }
+        DimExpr::Mul(a, b) => {
+            Ok(substitute_dim_params(a, bindings)?.mul_expr(substitute_dim_params(b, bindings)?))
+        }
+        DimExpr::CeilDiv(inner, d) => {
+            if *d == 0 {
+                return Err(DimExprError::DivisionByZero);
             }
-            DimExpr::Clamp { expr, start, len } => {
-                Ok(expr.substitute_params(bindings)?.clamp(*start, *len))
-            }
+            Ok(substitute_dim_params(inner, bindings)?.ceil_div(*d))
+        }
+        DimExpr::Clamp { expr, start, len } => {
+            Ok(substitute_dim_params(expr, bindings)?.clamp(*start, *len))
         }
     }
+}
 
-    fn eval_with<FV, FP>(&self, resolve_var: &FV, resolve_param: &FP) -> Result<u64, DimExprError>
-    where
-        FV: Fn(VarId) -> Result<u64, DimExprError>,
-        FP: Fn(ParamIdx) -> Result<u64, DimExprError>,
-    {
-        match self {
-            DimExpr::Const(v) => Ok(*v),
-            DimExpr::Var(id) => resolve_var(*id),
-            DimExpr::Param(idx) => resolve_param(*idx),
-            DimExpr::Add(a, b) => {
-                let lhs = a.eval_with(resolve_var, resolve_param)?;
-                let rhs = b.eval_with(resolve_var, resolve_param)?;
-                lhs.checked_add(rhs)
-                    .ok_or(DimExprError::AddOverflow { lhs, rhs })
+fn eval_dim_with<FV, FP>(
+    expr: &DimExpr,
+    resolve_var: &FV,
+    resolve_param: &FP,
+) -> Result<u64, DimExprError>
+where
+    FV: Fn(VarId) -> Result<u64, DimExprError>,
+    FP: Fn(ParamIdx) -> Result<u64, DimExprError>,
+{
+    match expr {
+        DimExpr::Const(v) => Ok(*v),
+        DimExpr::Var(id) => resolve_var(*id),
+        DimExpr::Param(idx) => resolve_param(*idx),
+        DimExpr::Add(a, b) => {
+            let lhs = eval_dim_with(a, resolve_var, resolve_param)?;
+            let rhs = eval_dim_with(b, resolve_var, resolve_param)?;
+            lhs.checked_add(rhs)
+                .ok_or(DimExprError::AddOverflow { lhs, rhs })
+        }
+        DimExpr::Mul(a, b) => {
+            let lhs = eval_dim_with(a, resolve_var, resolve_param)?;
+            let rhs = eval_dim_with(b, resolve_var, resolve_param)?;
+            lhs.checked_mul(rhs)
+                .ok_or(DimExprError::MulOverflow { lhs, rhs })
+        }
+        DimExpr::CeilDiv(inner, divisor) => {
+            if *divisor == 0 {
+                return Err(DimExprError::DivisionByZero);
             }
-            DimExpr::Mul(a, b) => {
-                let lhs = a.eval_with(resolve_var, resolve_param)?;
-                let rhs = b.eval_with(resolve_var, resolve_param)?;
-                lhs.checked_mul(rhs)
-                    .ok_or(DimExprError::MulOverflow { lhs, rhs })
-            }
-            DimExpr::CeilDiv(inner, divisor) => {
-                if *divisor == 0 {
-                    return Err(DimExprError::DivisionByZero);
-                }
-                let val = inner.eval_with(resolve_var, resolve_param)?;
-                Ok(val.div_ceil(*divisor))
-            }
-            DimExpr::Clamp { expr, start, len } => {
-                let val = expr.eval_with(resolve_var, resolve_param)?;
-                Ok(val.saturating_sub(*start).min(*len))
-            }
+            let val = eval_dim_with(inner, resolve_var, resolve_param)?;
+            Ok(val.div_ceil(*divisor))
+        }
+        DimExpr::Clamp { expr, start, len } => {
+            let val = eval_dim_with(expr, resolve_var, resolve_param)?;
+            Ok(val.saturating_sub(*start).min(*len))
         }
     }
+}
 
-    /// Evaluates a graph-scoped expression against dense runtime variable values indexed by `VarId`.
-    pub fn eval_vars(&self, var_vals: &[u64]) -> Result<u64, DimExprError> {
-        self.eval_with(
-            &|id| {
-                var_vals
-                    .get(id.index())
-                    .copied()
-                    .ok_or(DimExprError::UnboundVar { id })
-            },
-            &|idx| {
-                Err(DimExprError::IllegalScope {
-                    detail: format!("graph-scoped DimExpr must not reference op param `{idx}`"),
-                })
-            },
-        )
-    }
+/// Evaluates a graph-scoped [`DimExpr`] against dense runtime variable values indexed by [`VarId`].
+pub fn eval_dim_vars(expr: &DimExpr, var_vals: &[u64]) -> Result<u64, DimExprError> {
+    eval_dim_with(
+        expr,
+        &|id| {
+            var_vals
+                .get(id.index())
+                .copied()
+                .ok_or(DimExprError::UnboundVar { id })
+        },
+        &|idx| {
+            Err(DimExprError::IllegalScope {
+                detail: format!("graph-scoped DimExpr must not reference op param `{idx}`"),
+            })
+        },
+    )
+}
 
-    /// Evaluates the exact static upper bound using each variable's declared `max`.
-    pub fn max_bound(&self, vars: &[VarDecl]) -> Result<u64, DimExprError> {
-        self.eval_with(
-            &|id| {
-                vars.get(id.index())
-                    .map(|v| v.max)
-                    .ok_or(DimExprError::UnboundVar { id })
-            },
-            &|idx| {
-                Err(DimExprError::IllegalScope {
-                    detail: format!("graph-scoped DimExpr must not reference op param `{idx}`"),
-                })
-            },
-        )
-    }
+/// Evaluates the exact static upper bound of `expr` using each variable's declared `max`.
+pub fn max_dim_bound(expr: &DimExpr, vars: &[VarDecl]) -> Result<u64, DimExprError> {
+    eval_dim_with(
+        expr,
+        &|id| {
+            vars.get(id.index())
+                .map(|v| v.max)
+                .ok_or(DimExprError::UnboundVar { id })
+        },
+        &|idx| {
+            Err(DimExprError::IllegalScope {
+                detail: format!("graph-scoped DimExpr must not reference op param `{idx}`"),
+            })
+        },
+    )
+}
 
-    /// Evaluates the exact static lower bound using `1` for every declared runtime variable.
-    pub fn min_bound(&self, vars: &[VarDecl]) -> Result<u64, DimExprError> {
-        self.eval_with(
-            &|id| {
-                if id.index() < vars.len() {
-                    Ok(1)
-                } else {
-                    Err(DimExprError::UnboundVar { id })
-                }
-            },
-            &|idx| {
-                Err(DimExprError::IllegalScope {
-                    detail: format!("graph-scoped DimExpr must not reference op param `{idx}`"),
-                })
-            },
-        )
-    }
+/// Evaluates the exact static lower bound of `expr` using `1` for every declared runtime variable.
+pub(crate) fn min_dim_bound(expr: &DimExpr, vars: &[VarDecl]) -> Result<u64, DimExprError> {
+    eval_dim_with(
+        expr,
+        &|id| {
+            if id.index() < vars.len() {
+                Ok(1)
+            } else {
+                Err(DimExprError::UnboundVar { id })
+            }
+        },
+        &|idx| {
+            Err(DimExprError::IllegalScope {
+                detail: format!("graph-scoped DimExpr must not reference op param `{idx}`"),
+            })
+        },
+    )
 }
 
 impl From<u64> for DimExpr {
@@ -913,7 +920,7 @@ impl BufferDecl {
 
     /// Evaluates the exact static maximum byte size of this buffer.
     pub fn max_bytes(&self, vars: &[VarDecl]) -> Result<u64, DimExprError> {
-        let max_elems = self.element_count_expr().max_bound(vars)?;
+        let max_elems = max_dim_bound(&self.element_count_expr(), vars)?;
         self.dtype
             .bytes_for_elements(max_elems)
             .ok_or(DimExprError::MulOverflow {
@@ -924,7 +931,7 @@ impl BufferDecl {
 
     /// Evaluates the runtime byte size of this buffer for concrete variable values.
     pub fn eval_bytes(&self, var_vals: &[u64]) -> Result<u64, DimExprError> {
-        let elems = self.element_count_expr().eval_vars(var_vals)?;
+        let elems = eval_dim_vars(&self.element_count_expr(), var_vals)?;
         self.dtype
             .bytes_for_elements(elems)
             .ok_or(DimExprError::MulOverflow {
@@ -1009,7 +1016,7 @@ pub enum ParamKind {
     },
 }
 
-/// Formal parameter in an [`OpDecl`] interface.
+/// Formal parameter in an `OpDecl` interface.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpParam {
     pub name: String,
@@ -1025,7 +1032,7 @@ pub struct LocalTempDecl {
     pub shape: Vec<DimExpr>,
 }
 
-/// Resource handle inside an [`OpDecl`] (either a formal parameter or an op-local temporary).
+/// Resource handle inside an `OpDecl` (either a formal parameter or an op-local temporary).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum OpResource {
     Param(ParamIdx),
@@ -1222,7 +1229,7 @@ pub struct WhenRange {
     pub max: u64,
 }
 
-/// One conditional or unconditional GPU action inside an [`OpDecl`].
+/// One conditional or unconditional GPU action inside an `OpDecl`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchSpec {
     pub when: Option<WhenRange>,
@@ -1307,12 +1314,12 @@ pub struct ProgramDecl {
     pub calls: Vec<CallDecl>,
 }
 
-/// Complete single-step GPU command buffer specification.
+/// Raw single-step GPU command buffer AST arena tables.
 ///
 /// All entity tables are dense deterministic `Vec` arenas indexed by typed handle IDs, so
 /// serialization and canonical digest computation are strictly deterministic across processes.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StepGraph {
+pub struct StepGraphIr {
     pub vars: Vec<VarDecl>,
     pub groups: Vec<GroupDecl>,
     pub buffers: Vec<BufferDecl>,
@@ -1322,7 +1329,96 @@ pub struct StepGraph {
     pub programs: Vec<ProgramDecl>,
 }
 
+/// Complete single-step GPU command buffer specification.
+///
+/// Constructed via `StepBuilder` or deserialized transparently from canonical 7-table JSON.
+#[must_use]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct StepGraph(pub(crate) StepGraphIr);
+
+/// Borrows the raw [`StepGraphIr`] arena tables backing `graph`.
+#[must_use]
+pub fn graph_ir(graph: &StepGraph) -> &StepGraphIr {
+    &graph.0
+}
+
+/// Mutably borrows the raw [`StepGraphIr`] arena tables backing `graph`.
+#[must_use]
+pub fn graph_ir_mut(graph: &mut StepGraph) -> &mut StepGraphIr {
+    &mut graph.0
+}
+
+/// Consumes `graph` and returns its underlying [`StepGraphIr`] arena tables.
+#[must_use]
+pub fn into_graph_ir(graph: StepGraph) -> StepGraphIr {
+    graph.0
+}
+
+/// Wraps raw [`StepGraphIr`] arena tables into an opaque [`StepGraph`].
+pub fn from_graph_ir(ir: StepGraphIr) -> StepGraph {
+    StepGraph(ir)
+}
+
 impl StepGraph {
+    /// Looks up a variable ID by declared name.
+    #[must_use]
+    pub fn var_id(&self, name: &str) -> Option<VarId> {
+        self.0.var_id(name)
+    }
+
+    /// Looks up a topology group ID by declared name.
+    #[must_use]
+    pub fn group_id(&self, name: &str) -> Option<GroupId> {
+        self.0.group_id(name)
+    }
+
+    /// Looks up a buffer ID by declared name.
+    #[must_use]
+    pub fn buf_id(&self, name: &str) -> Option<BufId> {
+        self.0.buf_id(name)
+    }
+
+    /// Looks up a state ID by declared name.
+    #[must_use]
+    pub fn state_id(&self, name: &str) -> Option<StateId> {
+        self.0.state_id(name)
+    }
+
+    /// Looks up a module ID by declared name.
+    #[must_use]
+    pub fn module_id(&self, name: &str) -> Option<ModuleId> {
+        self.0.module_id(name)
+    }
+
+    /// Looks up an op ID by declared name.
+    #[must_use]
+    pub fn op_id(&self, name: &str) -> Option<OpId> {
+        self.0.op_id(name)
+    }
+
+    /// Looks up a program ID by declared name.
+    #[must_use]
+    pub fn program_id(&self, name: &str) -> Option<ProgramId> {
+        self.0.program_id(name)
+    }
+
+    /// Computes the merged physical frame stride in bytes across all declared
+    /// [`StateKind::Paged`] states (128 B plane alignment, 4096 B frame alignment), or `Ok(None)`
+    /// when no paged state is declared.
+    pub fn paged_frame_bytes(&self) -> Result<Option<u64>, Diagnostic> {
+        self.0.paged_frame_bytes()
+    }
+
+    /// Computes the merged physical frame stride in bytes across all declared
+    /// [`StateKind::PerSeq`] states (128 B plane alignment, 4096 B frame alignment), or `Ok(None)`
+    /// when no per-sequence state is declared.
+    pub fn per_seq_frame_bytes(&self) -> Result<Option<u64>, Diagnostic> {
+        self.0.per_seq_frame_bytes()
+    }
+}
+
+impl StepGraphIr {
     /// Looks up a variable ID by declared name.
     #[must_use]
     pub fn var_id(&self, name: &str) -> Option<VarId> {

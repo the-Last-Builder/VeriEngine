@@ -26,7 +26,8 @@ mod tests;
 use std::collections::BTreeMap;
 
 use makos_step::{
-    BufferKind, DType, Diagnostic, GroupDecl, VerifiedStepGraph, VerifyErrors, WeightOrigin,
+    BufferKind, DType, Diagnostic, GroupDecl, StepGraph, VerifiedStepGraph, VerifyErrors,
+    WeightOrigin, graph_ir,
 };
 use serde::{Deserialize, Serialize};
 
@@ -109,7 +110,7 @@ impl WeightBind {
 /// External checkpoint binding map associating `StepGraph` `Weight(External)` and `Staging`
 /// buffer names with their [`WeightBind`] source expressions.
 ///
-/// Keeping checkpoint bindings outside [`makos_step::StepGraph`] decouples the pure execution IR
+/// Keeping checkpoint bindings outside `StepGraph` decouples the pure execution IR
 /// from checkpoint file formats while remaining invariant across graph optimizations.
 #[must_use]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,9 +138,9 @@ impl WeightBindings {
 
     /// Statically validates that `self` covers every `Weight { origin: External }` and `Staging`
     /// buffer in `verified`, rejects bindings on non-checkpoint buffers, and validates every
-    /// recursive `WeightBind` node against `verified.graph().groups`.
+    /// recursive `WeightBind` node against the graph's declared topology groups.
     pub fn validate_against_graph(&self, verified: &VerifiedStepGraph) -> Result<(), VerifyErrors> {
-        let graph = verified.graph();
+        let graph = graph_ir(verified.graph());
         let mut errors = VerifyErrors::new();
         let groups: BTreeMap<&str, u32> = graph
             .groups
@@ -329,37 +330,45 @@ impl RankAssignment {
         ))
     }
 
-    /// Validates this rank assignment against a `StepGraph`'s declared [`GroupDecl`] slice.
-    pub fn for_groups(&self, groups: &[GroupDecl]) -> Result<Self, Diagnostic> {
-        let mut resolved = self.groups.clone();
-        for g in groups {
-            let expected_world = g.size;
-            match self.groups.get(&g.name) {
-                Some(&(rank, world)) => {
-                    if world != expected_world || rank >= expected_world {
-                        return Err(Diagnostic::caller_api(
-                            format!("RankAssignment.{}", g.name),
-                            format!("rank in 0..{expected_world} with world_size={expected_world}"),
-                            format!("rank={rank}, world_size={world}"),
-                            "rank assignment does not match StepGraph topology group size",
-                        ));
-                    }
-                }
-                None if expected_world == 1 => {
-                    resolved.insert(g.name.clone(), (0, 1));
-                }
-                None => {
+    /// Validates this rank assignment against a [`StepGraph`]'s declared topology groups.
+    pub fn validate_for_graph(&self, graph: &StepGraph) -> Result<Self, Diagnostic> {
+        resolve_ranks_for_groups(self, &graph_ir(graph).groups)
+    }
+}
+
+/// Validates a [`RankAssignment`] against a raw `GroupDecl` slice.
+pub fn resolve_ranks_for_groups(
+    ranks: &RankAssignment,
+    groups: &[GroupDecl],
+) -> Result<RankAssignment, Diagnostic> {
+    let mut resolved = ranks.groups.clone();
+    for g in groups {
+        let expected_world = g.size;
+        match ranks.groups.get(&g.name) {
+            Some(&(rank, world)) => {
+                if world != expected_world || rank >= expected_world {
                     return Err(Diagnostic::caller_api(
                         format!("RankAssignment.{}", g.name),
-                        format!("explicit rank assignment for world_size={expected_world}"),
-                        "missing",
-                        "multi-device topology group requires an explicit rank assignment",
+                        format!("rank in 0..{expected_world} with world_size={expected_world}"),
+                        format!("rank={rank}, world_size={world}"),
+                        "rank assignment does not match StepGraph topology group size",
                     ));
                 }
             }
+            None if expected_world == 1 => {
+                resolved.insert(g.name.clone(), (0, 1));
+            }
+            None => {
+                return Err(Diagnostic::caller_api(
+                    format!("RankAssignment.{}", g.name),
+                    format!("explicit rank assignment for world_size={expected_world}"),
+                    "missing",
+                    "multi-device topology group requires an explicit rank assignment",
+                ));
+            }
         }
-        Ok(Self { groups: resolved })
     }
+    Ok(RankAssignment { groups: resolved })
 }
 
 /// Metadata describing one checkpoint tensor inside a [`HostTensors`] store.

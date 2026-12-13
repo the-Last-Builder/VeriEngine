@@ -22,23 +22,24 @@
 //! Opt into `feature = "gpu"` for live GPU integration and whitebox tests (`gpu`, `whitebox`)
 //! and `feature = "serve"` for HTTP/SSE server integration tests (`serve`).
 //!
-//! For a compiler-verified single-file interface reference, see `makos/testing/TESTING_API.rs`.
+//! For compiler-verified role-scoped testing interface references, see `makos/testing/api/`
+//! (`sim.rs`, `cpu.rs`, and `gpu.rs`) indexed by `makos/sdk/api/INDEX.md`.
 
 /// Pure-CPU `Pool` and `VeriCache` integration test helpers.
 pub mod pool {
+    use makos_step::Diagnostic;
+    use vericache::{
+        ArenaConfig, CacheConfig, DramTierConfig, EvictMode, ExternalStream, HostBacking,
+        HostPinning, StreamId, VeriCache,
+    };
+
     #[doc(inline)]
     pub use makos_contract::state_specs_from_graph;
     #[doc(inline)]
     pub use makos_pool::{
         ArenaId, Checkpoint, CopyPlan, HydrateResult, KeyNamespace, Lease, PAGED_ARENA,
-        PER_SEQ_ARENA, PageNode, Pool, PoolConfig, PoolStats, PrefixIndex, PrefixMatch, StateShard,
-        TierKind, layout_fingerprint, layout_fingerprint_with_sharding, recommended_frame_size,
-        recommended_per_seq_frame_size,
-    };
-    #[doc(inline)]
-    pub use vericache::{
-        ArenaConfig, CacheConfig, CacheError, DramTierConfig, EvictMode, ExternalStream,
-        HostBacking, HostPinning, VeriCache,
+        PER_SEQ_ARENA, PageNode, Pool, PoolConfig, PoolStats, TierKind, layout_fingerprint,
+        recommended_frame_size, recommended_per_seq_frame_size,
     };
 
     /// Opens an in-memory pure-CPU `VeriCache` configured for `paged` and optional `per_seq`
@@ -47,7 +48,7 @@ pub mod pool {
         paged_frame_bytes: usize,
         paged_blocks: u32,
         per_seq: Option<(usize, u32)>,
-    ) -> Result<VeriCache, CacheError> {
+    ) -> Result<VeriCache, Diagnostic> {
         let mut arenas = vec![ArenaConfig {
             id: PAGED_ARENA,
             name: "paged".to_owned(),
@@ -79,7 +80,37 @@ pub mod pool {
             });
         }
         let cfg = CacheConfig::multi_arena(0, arenas).with_version_quota(1 << 20);
-        VeriCache::open(cfg)
+        VeriCache::open(cfg).map_err(|err| {
+            Diagnostic::verify(
+                "vericache.open",
+                "valid CPU test VeriCache configuration",
+                err.to_string(),
+                "failed to open CPU test VeriCache",
+            )
+        })
+    }
+
+    /// Registers a non-zero virtual stream handle on a pure-CPU test `VeriCache`.
+    pub fn register_cpu_test_stream(
+        cache: &mut VeriCache,
+        raw_handle: usize,
+    ) -> Result<StreamId, Diagnostic> {
+        let ext = ExternalStream::new(raw_handle).ok_or_else(|| {
+            Diagnostic::caller_api(
+                "vericache.register_stream",
+                "non-zero stream handle",
+                "0",
+                "CPU test stream handle must be non-zero",
+            )
+        })?;
+        cache.register_stream(ext).map_err(|err| {
+            Diagnostic::verify(
+                "vericache.register_stream",
+                "registered virtual stream",
+                err.to_string(),
+                "failed to register CPU test stream",
+            )
+        })
     }
 
     /// Evicts and reclaims all unpinned resident blocks across the specified DRAM arenas.
@@ -93,63 +124,108 @@ pub mod pool {
             let _ = cache.reclaim(arena, TierKind::Dram, 64);
         }
     }
+
+    /// Gracefully shuts down a pure-CPU test `VeriCache`.
+    pub fn close_cpu_test_cache(cache: VeriCache) -> Result<(), Diagnostic> {
+        cache.shutdown().map_err(|err| {
+            Diagnostic::verify(
+                "vericache.shutdown",
+                "clean CPU test VeriCache shutdown",
+                err.to_string(),
+                "failed to shut down CPU test VeriCache",
+            )
+        })
+    }
 }
 
 /// Offline `StepGraph` optimization passes (`OpPatch`, `OptRecipe`), profile manifest resolution,
-/// driver role projection, weight plan derivation, and workspace planning helpers.
+/// driver role projection, weight plan derivation, and whitebox graph inspection helpers.
 pub mod opt {
+    use std::collections::BTreeMap;
+
+    use makos_step::{CallId, StateKind, StepGraph, graph_ir, graph_ir_mut};
+
     #[doc(inline)]
     pub use makos_contract::{GraphRoleBindings, ProgramRoleBindings, WeightPlan, WeightSpec};
     #[doc(inline)]
     pub use makos_opt::{
-        BaselineSpec, BaselineTier, CallSelector, FusePatternSpec, GraphPass, LaneRule,
-        OpCandidate, OpPatch, OptRecipe, PatchProvenance, PatchSource, PatternArgBinding,
-        ProfileGates, ProfileHeader, ProfileKind, ProfileManifest, ResolvedBaseline,
-        ResolvedGraphSource, ResolvedProfile, WhenTile, apply_passes, apply_patch,
-        baseline_patch_for_op, compile_recipe, load_recipe_file, parse_profile_str,
-        parse_recipe_json, parse_recipe_toml, resolve_profile, tile_op,
+        BaselineTier, CallSelector, FusePatternSpec, GraphPass, LaneRule, OpCandidate, OpPatch,
+        OptRecipe, PatchProvenance, PatchSource, PatternArgBinding, ProfileKind, ResolvedBaseline,
+        ResolvedGraphSource, ResolvedProfile, WhenTile, apply_patch, baseline_patch_for_op,
+        compile_recipe, load_recipe_file, resolve_profile,
     };
     #[doc(inline)]
     pub use makos_step::{
-        CallLocalKey, WORKSPACE_ALIGNMENT_BYTES, WorkspacePlan, WorkspaceSlot, plan_workspace_reuse,
+        CallArg, LaunchAction, LaunchSpec, LocalTempDecl, ModuleDecl, OpParam, ParamKind, WhenRange,
     };
+
+    /// Returns every declared persistent state name and its [`StateKind`] from `graph`.
+    pub fn graph_state_kinds(graph: &StepGraph) -> BTreeMap<String, StateKind> {
+        graph_ir(graph)
+            .states
+            .iter()
+            .map(|s| (s.name.clone(), s.kind))
+            .collect()
+    }
+
+    /// Returns `(call_id, lane, after)` entries for every call in `program`, or `None` if absent.
+    pub fn program_call_schedule(
+        graph: &StepGraph,
+        program: &str,
+    ) -> Option<Vec<(CallId, u32, Vec<CallId>)>> {
+        let ir = graph_ir(graph);
+        let pid = ir.program_id(program)?;
+        let prog = ir.program(pid)?;
+        Some(
+            prog.calls
+                .iter()
+                .map(|c| (c.id, c.lane, c.after.clone()))
+                .collect(),
+        )
+    }
+
+    /// Applies `mutate` to the launch list of op `op_name` inside `graph`, returning `true` when found.
+    pub fn mutate_op_launches(
+        graph: &mut StepGraph,
+        op_name: &str,
+        mutate: impl FnOnce(&mut Vec<LaunchSpec>),
+    ) -> bool {
+        let Some(op_id) = graph.op_id(op_name) else {
+            return false;
+        };
+        let Some(op) = graph_ir_mut(graph).ops.get_mut(op_id.index()) else {
+            return false;
+        };
+        mutate(&mut op.launches);
+        true
+    }
 }
 
-/// Correctness verification corpora, `.logits` baseline recording/evaluation, Span diffing, and
-/// isolated op sandboxing.
+/// Correctness verification corpora, `.logits` baseline recording/evaluation, and Span diffing.
 pub mod verify {
     #[doc(inline)]
     pub use makos_verify::{
-        AlignedRegion, BatchInvariantConfig, BatchInvariantReport, BucketStats, CommandReport,
-        Corpus, CorpusEntry, CorpusTier, DeltaChunk64, DeltaSnapshot64, FactLine, FlipRecord,
-        FlipRegretSummary, GeneratedTrajectory, GraphDiffPlan, IsolatedOpProbe, LogitsBaseline,
+        BatchInvariantConfig, BatchInvariantReport, BucketStats, Corpus, CorpusEntry, CorpusTier,
+        DivergingSpanDetail, FlipRecord, FlipRegretSummary, GeneratedTrajectory, LogitsBaseline,
         LogitsBaselineMeta, LogitsConversationRow, LogitsEvalConfig, LogitsEvalReport,
         LogitsRunner, RecordConfig, RecordOutcome, RecordSampling, ResourceDiffMetrics, ResourceId,
-        SMOKE_CORPUS_SHA256, STANDARD_CORPUS_SHA256, SandboxOutcome, SandboxReport, SpanDiffConfig,
-        SpanDiffOutcome, SpanDiffReport, SpanDiffRunner, TeacherForceItem, TeacherForceResult,
-        TeacherForceStep, TopKStep, Verdict, bf16_to_f32, boundary_var_assignments,
-        build_isolated_op_probe_graph, check_buffer_bytes_finite, compute_range_io_sets,
-        compute_step_kl_and_regret, diff_step_graphs, dtype_diff_metrics, evaluate_batch_invariant,
-        evaluate_logits, f16_to_f32, f32_to_bf16, fill_finite_sandbox_bytes, load_builtin_corpus,
-        load_corpus_with_extra, log_softmax_teacher_force, log_softmax_top_k, parse_jsonl_entries,
-        read_logits_baseline, record_baseline, run_span_diff, sample_from_logits,
-        sample_from_logits_with_params, verify_file_sha256, write_logits_baseline,
+        SpanDiffConfig, SpanDiffOutcome, SpanDiffReport, SpanDiffRunner, TeacherForceItem,
+        TeacherForceResult, TeacherForceStep, TopKStep, Verdict, evaluate_batch_invariant,
+        evaluate_logits, load_builtin_corpus, read_logits_baseline, record_baseline, run_span_diff,
+        write_logits_baseline,
     };
 }
 
-/// Benchmarking suite, JSONL step-trace I/O, workload synthesis, minimal `when` DP, and objective
-/// CUPTI profiling.
+/// Benchmarking suite, JSONL step-trace I/O, workload synthesis, and objective CUPTI profiling.
 pub mod bench {
     #[doc(inline)]
     pub use makos_bench::{
         BenchConfig, BenchSide, BenchSuiteReport, BucketMeasurement, CandidateBenchOutcome,
-        CandidateStatus, DEFAULT_MAX_FIDELITY_REL_ERROR, GuardCheckSummary, GuardMeasurement,
-        KernelBubble, OpHotspotSummary, ProfileKernelEvent, ProfileSummary, ShapeGapWarning,
-        SolvedWhenInterval, StepTraceRow, StepTraceWriter, WorkloadBucket, WorkloadHeader,
-        WorkloadSpec, WorkloadSynthConfig, analyze_profile, analyze_profile_segments,
-        format_workload_toml, median_f64, parse_workload_toml, read_step_trace, run_bench_suite,
-        run_bench_suite_with_graphs, solve_minimal_when_intervals, synthesize_workload,
-        weighted_gpu_seconds,
+        CandidateStatus, GuardCheckSummary, GuardMeasurement, KernelBubble, OpHotspotSummary,
+        ProfileKernelEvent, ProfileSummary, ShapeGapWarning, SolvedWhenInterval, StepTraceRow,
+        StepTraceWriter, WorkloadBucket, WorkloadHeader, WorkloadSpec, WorkloadSynthConfig,
+        format_workload_toml, parse_workload_toml, read_step_trace, run_bench_suite,
+        synthesize_workload,
     };
     #[doc(inline)]
     pub use makos_contract::StepTraceSink;
@@ -161,35 +237,38 @@ pub mod sim {
     #[doc(inline)]
     pub use makos_contract::{
         AnonymizedRequestEvent, AnonymizedRequestTraceWriter, BenchLatencyEntry, BenchLatencyTable,
-        RequestTraceSink, SchedulerDriver, SchedulerHandle, SimConfig, SimScheduler,
-        VeriCacheCurve, format_request_trace_jsonl, parse_request_trace_jsonl,
+        RequestTraceSink, SchedulerDriver, SchedulerHandle, SimConfig, SimScheduler, SubmitHandle,
+        VeriCacheCurve, parse_request_trace_jsonl,
     };
     #[doc(inline)]
     pub use makos_sim::{
-        PropertyFailure, PropertySuiteConfig, PropertySuiteReport, SimBackend, SimReport,
-        SimRunConfig, generate_stress_trace, run_scheduler_property_suite, run_trace_replay,
-        shrink_counterexample,
+        PropertyFailure, PropertySuiteConfig, PropertySuiteReport, SimReport, SimRunConfig,
+        run_scheduler_property_suite, run_trace_replay,
     };
     #[doc(inline)]
-    pub use makos_weights::{SafetensorsDir, resolve_weight_bind};
+    pub use makos_weights::{
+        CopySegment, HostTensors, ResolvedWeightPlan, SafetensorsDir, TensorMeta,
+        resolve_weight_bind,
+    };
 }
 
-/// GPU end-to-end runners, scheduler harness, and VeriCache cascade helpers (`feature = "gpu"`).
+/// GPU end-to-end runners, scheduler harness, isolated op sandboxing, and VeriCache cascade
+/// helpers (`feature = "gpu"`).
 #[cfg(feature = "gpu")]
 pub mod gpu {
     #[doc(inline)]
     pub use makos_cli::{
-        CallTensorDump, GpuBenchSide, GpuLogitsRunner, GpuSpanDiffRunner, SANDBOX_OUTCOME_PREFIX,
-        SpanDiffLoadStats, dump_prompt_call_tensors, run_candidate_sandbox_subprocess,
-        run_isolated_op_sandbox_in_process, run_sandbox_subprocess, run_sandbox_subprocess_ms,
+        CallTensorDump, GpuBenchSide, GpuLogitsRunner, GpuSpanDiffRunner, SpanDiffLoadStats,
+        dump_prompt_call_tensors, run_candidate_sandbox_subprocess,
     };
     #[doc(inline)]
     pub use makos_runtime::{
-        GpuBackend, GpuModelRunner, GpuSchedulerConfig, MultiTurnVeriCacheReport,
-        ReclaimStepOutcome, RunTurnOutput, ShapeBucketingConfig, VeriCacheRunConfig,
-        evict_all_cold_pages_and_wipe_vmm, prepare_gpu_capacity, spawn_gpu_scheduler,
-        spawn_gpu_scheduler_with,
+        GpuBackend, GpuModelRunner, GpuSchedulerConfig, MultiTurnVeriCacheReport, RunTurnOutput,
+        ShapeBucketingConfig, StateRuntimeLayout, VeriCacheRunConfig,
+        evict_all_cold_pages_and_wipe_vmm, spawn_gpu_scheduler, spawn_gpu_scheduler_with,
     };
+    #[doc(inline)]
+    pub use makos_verify::{SandboxOutcome, SandboxReport};
 }
 
 /// Whitebox CUDA engine and VMM inspection primitives for low-level reference-model GPU tests
@@ -197,14 +276,15 @@ pub mod gpu {
 #[cfg(feature = "gpu")]
 pub mod whitebox {
     #[doc(inline)]
-    pub use makos_cuda::debug::{EngineDebug, L2CacheFlusher, StatePoolDebug};
+    pub use makos_cuda::debug::{EngineDebug, StatePoolDebug};
     #[doc(inline)]
     pub use makos_cuda::{
-        BufferHandle, CacheSession, CacheSessionConfig, ComputeStreamRef, CudaContext, CudaError,
-        CuptiSession, CuptiTimestampSource, CuptiTraceCapture, EmptyTensors, Engine, EngineConfig,
-        KernelTimingRecord, PendingStep, ProgramHandle, RankAssignment, StatePoolCapacity,
-        StatePools, StateSpan, VarHandle, VmmStateLayout, VmmStatePool,
+        BufferHandle, CacheSession, CacheSessionConfig, CapacityOutcome, ComputeStreamRef,
+        CudaContext, CudaError, DeviceTensors, Engine, EngineConfig, PendingStep, ProgramHandle,
+        StatePoolCapacity, StatePools, StateSpan, Tensors, VarHandle, VmmStateLayout, VmmStatePool,
     };
+    #[doc(inline)]
+    pub use makos_pool::{PagedPlaneLayout, PerSeqPlaneLayout};
     #[doc(inline)]
     pub use makos_weights::SafetensorsDir;
 }
@@ -213,9 +293,5 @@ pub mod whitebox {
 #[cfg(feature = "serve")]
 pub mod serve {
     #[doc(inline)]
-    pub use makos_serve::{
-        DEFAULT_MAX_BODY_BYTES, EngineState, RunningServer, ServeConfig, ServeEngine, build_router,
-        serve_with_handle, serve_with_scheduler, start_server_with_handle,
-        start_server_with_scheduler,
-    };
+    pub use makos_serve::{RunningServer, ServeConfig, start_server_on_addr};
 }

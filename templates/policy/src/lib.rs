@@ -34,7 +34,7 @@ use makos::policy::{
     Scheduler, SchedulerFactory, SchedulerMetrics, StateLease, StepItem,
     plan_per_seq_snapshot_targets,
 };
-use makos::step::{Diagnostic, ErrorCategory};
+use makos::{Diagnostic, ErrorCategory};
 
 /// Embedded starter `params.toml` loaded by [`StarterSchedulerFactory::default_starter`].
 pub const STARTER_PARAMS_TOML: &str = include_str!("params.toml");

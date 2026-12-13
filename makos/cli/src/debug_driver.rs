@@ -13,8 +13,7 @@ use makos_cuda::debug::{EngineDebug, StatePoolDebug};
 use makos_cuda::{CacheSession, CacheSessionConfig, CudaError, Engine, StateSpan};
 use makos_pool::Lease;
 use makos_runtime::{GpuModelRunner, bytes_to_f32_vec, map_pool_err};
-use makos_step::BufferKind;
-use makos_step::Diagnostic;
+use makos_step::{BufferKind, Diagnostic, graph_ir};
 
 use crate::logits_runner::CallTensorDump;
 
@@ -48,7 +47,7 @@ impl BenchStateSnapshot {
         }
         let dbg = EngineDebug::new(engine);
         let mut carry_buffers = BTreeMap::new();
-        for bdecl in &engine.active_graph().buffers {
+        for bdecl in &graph_ir(engine.active_graph()).buffers {
             if matches!(bdecl.kind, BufferKind::Carry) {
                 let len = dbg.buffer_size_bytes(&bdecl.name)?;
                 let mut raw = vec![0u8; len];
@@ -132,7 +131,8 @@ pub fn dump_prompt_call_tensors(
     let prog_handle = runner
         .cuda_engine()
         .program_handle(&dispatch.program_name)?;
-    let graph = runner.cuda_engine().active_graph().clone();
+    let graph_owned = runner.cuda_engine().active_graph().clone();
+    let graph = graph_ir(&graph_owned);
     let prog_decl = graph
         .program_id(&dispatch.program_name)
         .and_then(|id| graph.program(id))

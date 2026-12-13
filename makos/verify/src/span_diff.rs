@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use makos_step::{
-    Access, BufferKind, CallArg, DType, Diagnostic, DimExpr, LaunchAction, StepGraph,
+    Access, BufferKind, CallArg, DType, Diagnostic, DimExpr, LaunchAction, StepGraph, graph_ir,
 };
 use serde::{Deserialize, Serialize};
 
@@ -79,83 +79,84 @@ pub struct SpanDiffReport {
     pub diverging_span: Option<DivergingSpanDetail>,
 }
 
-impl SpanDiffReport {
-    /// Formats this span-diff report into the unified CLI [`CommandReport`].
-    pub fn into_command_report(self, total_duration_ms: Option<u64>) -> CommandReport {
-        let ratio = if self.delta64_scanned_bytes > 0 {
-            (self.delta64_stored_bytes as f64) / (self.delta64_scanned_bytes as f64)
-        } else {
-            0.0
-        };
-        let mut facts = vec![
-            FactLine::new("graph_diff", None)
-                .field("program", &self.program)
-                .field("calls_a", self.calls_a)
-                .field("calls_b", self.calls_b)
-                .field("intervals", self.aligned_intervals)
-                .field("changed_regions", self.changed_regions),
-            FactLine::new("delta64", None)
-                .field("scanned_bytes", self.delta64_scanned_bytes)
-                .field("stored_bytes", self.delta64_stored_bytes)
-                .field("density", format!("{ratio:.4}"))
-                .field("bsearch_probes", self.binary_search_probes),
-        ];
+/// Formats a [`SpanDiffReport`] into the unified CLI [`CommandReport`].
+pub fn span_diff_command_report(
+    report: SpanDiffReport,
+    total_duration_ms: Option<u64>,
+) -> CommandReport {
+    let ratio = if report.delta64_scanned_bytes > 0 {
+        (report.delta64_stored_bytes as f64) / (report.delta64_scanned_bytes as f64)
+    } else {
+        0.0
+    };
+    let mut facts = vec![
+        FactLine::new("graph_diff", None)
+            .field("program", &report.program)
+            .field("calls_a", report.calls_a)
+            .field("calls_b", report.calls_b)
+            .field("intervals", report.aligned_intervals)
+            .field("changed_regions", report.changed_regions),
+        FactLine::new("delta64", None)
+            .field("scanned_bytes", report.delta64_scanned_bytes)
+            .field("stored_bytes", report.delta64_stored_bytes)
+            .field("density", format!("{ratio:.4}"))
+            .field("bsearch_probes", report.binary_search_probes),
+    ];
 
-        let summary = if let Some(ref div) = self.diverging_span {
-            let primary_metrics = div
-                .isolated_resources
-                .iter()
-                .find(|m| m.exceeds_tolerance)
-                .or_else(|| {
-                    div.cumulative_resources
-                        .iter()
-                        .find(|m| m.exceeds_tolerance)
-                });
-            let mut f = FactLine::new("first_divergence", None)
-                .field(
-                    "a_calls",
-                    format!("{}..{}", div.a_call_range.start, div.a_call_range.end),
-                )
-                .field(
-                    "b_calls",
-                    format!("{}..{}", div.b_call_range.start, div.b_call_range.end),
-                )
-                .field("b_ops", div.b_ops.join(","))
-                .field("isolated_confirmed", div.isolated_replay_confirmed);
-            if !div.b_entries.is_empty() {
-                f = f.field("targets", div.b_entries.join(","));
-            }
-            if let Some(m) = primary_metrics {
-                f = f
-                    .field("resource", &m.resource)
-                    .field("max_abs_diff", format!("{:.6e}", m.max_abs_diff))
-                    .field("rmse", format!("{:.6e}", m.rmse))
-                    .field("cosine", format!("{:.6}", m.cosine_sim));
-            }
-            facts.push(f);
-            format!(
-                "localized first divergence at B calls {}..{} ({})",
-                div.b_call_range.start,
-                div.b_call_range.end,
-                div.b_ops.join(",")
+    let summary = if let Some(ref div) = report.diverging_span {
+        let primary_metrics = div
+            .isolated_resources
+            .iter()
+            .find(|m| m.exceeds_tolerance)
+            .or_else(|| {
+                div.cumulative_resources
+                    .iter()
+                    .find(|m| m.exceeds_tolerance)
+            });
+        let mut f = FactLine::new("first_divergence", None)
+            .field(
+                "a_calls",
+                format!("{}..{}", div.a_call_range.start, div.a_call_range.end),
             )
-        } else {
-            format!(
-                "program `{}` matched across {} aligned intervals within tolerance",
-                self.program, self.aligned_intervals
+            .field(
+                "b_calls",
+                format!("{}..{}", div.b_call_range.start, div.b_call_range.end),
             )
-        };
-
-        let verdict = self.verdict;
-        let details = serde_json::to_value(&self).unwrap_or(serde_json::Value::Null);
-        CommandReport {
-            command: "diff".to_owned(),
-            verdict,
-            summary,
-            facts,
-            total_duration_ms,
-            details,
+            .field("b_ops", div.b_ops.join(","))
+            .field("isolated_confirmed", div.isolated_replay_confirmed);
+        if !div.b_entries.is_empty() {
+            f = f.field("targets", div.b_entries.join(","));
         }
+        if let Some(m) = primary_metrics {
+            f = f
+                .field("resource", &m.resource)
+                .field("max_abs_diff", format!("{:.6e}", m.max_abs_diff))
+                .field("rmse", format!("{:.6e}", m.rmse))
+                .field("cosine", format!("{:.6}", m.cosine_sim));
+        }
+        facts.push(f);
+        format!(
+            "localized first divergence at B calls {}..{} ({})",
+            div.b_call_range.start,
+            div.b_call_range.end,
+            div.b_ops.join(",")
+        )
+    } else {
+        format!(
+            "program `{}` matched across {} aligned intervals within tolerance",
+            report.program, report.aligned_intervals
+        )
+    };
+
+    let verdict = report.verdict;
+    let details = serde_json::to_value(&report).unwrap_or(serde_json::Value::Null);
+    CommandReport {
+        command: "diff".to_owned(),
+        verdict,
+        summary,
+        facts,
+        total_duration_ms,
+        details,
     }
 }
 
@@ -395,16 +396,16 @@ pub fn run_span_diff(
     }
 
     let isolated_replay_confirmed = isolated_resources.iter().any(|m| m.exceeds_tolerance);
-    let a_ops: Vec<String> = graph_a
-        .graph()
+    let ga_ir = graph_ir(graph_a.graph());
+    let gb_ir = graph_ir(graph_b.graph());
+    let a_ops: Vec<String> = ga_ir
         .program_id(&config.program)
-        .and_then(|id| graph_a.graph().program(id))
+        .and_then(|id| ga_ir.program(id))
         .map(|p| {
             p.calls[a_start..a_end]
                 .iter()
                 .map(|c| {
-                    graph_a
-                        .graph()
+                    ga_ir
                         .op(c.op)
                         .map_or("<missing>", |o| o.name.as_str())
                         .to_owned()
@@ -412,16 +413,14 @@ pub fn run_span_diff(
                 .collect()
         })
         .unwrap_or_default();
-    let b_ops: Vec<String> = graph_b
-        .graph()
+    let b_ops: Vec<String> = gb_ir
         .program_id(&config.program)
-        .and_then(|id| graph_b.graph().program(id))
+        .and_then(|id| gb_ir.program(id))
         .map(|p| {
             p.calls[b_start..b_end]
                 .iter()
                 .map(|c| {
-                    graph_b
-                        .graph()
+                    gb_ir
                         .op(c.op)
                         .map_or("<missing>", |o| o.name.as_str())
                         .to_owned()
@@ -518,6 +517,7 @@ fn resource_exists_in_graph(graph: &StepGraph, res: &ResourceId) -> bool {
 }
 
 fn is_externally_observable(graph: &StepGraph, res: &ResourceId) -> bool {
+    let graph = graph_ir(graph);
     match res {
         ResourceId::State(_) => true,
         ResourceId::Buffer(name) => matches!(
@@ -539,6 +539,7 @@ fn compute_live_out_resources(
     program: &str,
     bound: usize,
 ) -> Result<BTreeSet<ResourceId>, Diagnostic> {
+    let graph = graph_ir(graph);
     let prog = graph
         .program_id(program)
         .and_then(|id| graph.program(id))
@@ -678,6 +679,7 @@ fn resource_dtype(
     res: &ResourceId,
     state_dtypes: &BTreeMap<String, DType>,
 ) -> Option<DType> {
+    let graph = graph_ir(graph);
     match res {
         ResourceId::Buffer(name) => graph
             .buf_id(name)
@@ -688,6 +690,7 @@ fn resource_dtype(
 }
 
 fn collect_launch_targets(graph: &StepGraph, program: &str, range: Range<usize>) -> Vec<String> {
+    let graph = graph_ir(graph);
     let mut out = Vec::new();
     let Some(prog) = graph.program_id(program).and_then(|id| graph.program(id)) else {
         return out;

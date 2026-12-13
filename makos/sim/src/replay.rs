@@ -99,8 +99,9 @@ struct PendingArrival {
     abort_after_tokens: Option<usize>,
 }
 
-/// Replays `events` through any generic [`SchedulerFactory`] over [`SimBackend`] and standard
-/// [`SchedulerDriver`], returning deterministic latency, throughput, cache-hit, and leak metrics.
+/// Replays `events` through any generic [`SchedulerFactory`] over the pure-CPU simulation backend
+/// and standard [`SchedulerDriver`], returning deterministic latency, throughput, cache-hit, and
+/// leak metrics.
 pub fn run_trace_replay<F: SchedulerFactory>(
     factory: F,
     events: &[AnonymizedRequestEvent],

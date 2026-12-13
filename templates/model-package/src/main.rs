@@ -23,11 +23,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use makos::Diagnostic;
 use makos::app::{
     ModelRuntimeBundle, run_cli_args, run_weightless_with_package, try_parse_cli_env,
 };
 use makos::model::{ChatMessage, ModelTokenizer};
-use makos::step::{DType, Diagnostic, ModuleKind, sha256_hex};
+use makos::step::{DType, ModuleKind, sha256_hex};
 use makos_model_package_template::{
     KV_STATE_NAME, REC_STATE_NAME, ToyKernelArtifact, ToyKernelBundle, ToyModelConfig,
     ToyModelPackage, ToyWeights,

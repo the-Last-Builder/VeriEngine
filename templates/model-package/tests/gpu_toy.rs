@@ -18,17 +18,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use makos::model::{ModelPackage, StepBatch, StepInputs};
-use makos::step::{
-    DType, Diagnostic, DimExpr, ErrorCategory, KernelArg, LaunchAction, LaunchSpec, ModuleId,
-    ModuleKind, ParamIdx, sha256_hex, verify,
-};
+use makos::step::{DType, DimExpr, KernelArg, ModuleId, ModuleKind, ParamIdx, sha256_hex, verify};
 use makos::weights::RankAssignment;
+use makos::{Diagnostic, ErrorCategory};
 use makos_model_package_template::{
     BUF_LOGITS_OUT, KV_STATE_NAME, REC_STATE_NAME, TOY_STEP_PROGRAM, ToyKernelArtifact,
     ToyKernelBundle, ToyModelConfig, ToyModelPackage, ToyOracle, ToyWeights, build_toy_step_graph,
     pack_page_tables,
 };
-use makos_testing::opt::{OpCandidate, OpPatch, PatchProvenance, apply_patch};
+use makos_testing::opt::{
+    LaunchAction, LaunchSpec, ModuleDecl, OpCandidate, OpPatch, PatchProvenance, apply_patch,
+    mutate_op_launches,
+};
 use makos_testing::pool::{
     KeyNamespace, Pool, PoolConfig, TierKind, layout_fingerprint, recommended_frame_size,
     state_specs_from_graph,
@@ -50,7 +51,13 @@ fn build_alt_residual_candidate(
                 target_sm: alt_kernel.target_sm.clone(),
                 repro_cmd: format!("kernels/build_kernels.sh {}", alt_kernel.target_sm),
             },
-            modules: vec![alt_kernel.to_module_decl("toy_alt_mod")],
+            modules: vec![ModuleDecl {
+                name: "toy_alt_mod".to_owned(),
+                sha256: alt_kernel.sha256.clone(),
+                source: alt_kernel.source.clone(),
+                kind: alt_kernel.kind,
+                target_sm: alt_kernel.target_sm.clone(),
+            }],
             locals: Vec::new(),
             launches: vec![LaunchSpec {
                 action: LaunchAction::Kernel {
@@ -870,9 +877,9 @@ fn toy_vericache_pipelined_one_hop_h2d_roundtrip_matches_per_page_sha256_and_log
 
 #[test]
 fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
+    use makos::Diagnostic;
     use makos::app::ModelRuntimeBundle;
     use makos::model::{ChatMessage, ModelTokenizer, SamplingParams};
-    use makos::step::Diagnostic;
     use makos_testing::gpu::{
         GpuLogitsRunner, GpuModelRunner, GpuSpanDiffRunner, VeriCacheRunConfig,
         dump_prompt_call_tensors,
@@ -1014,11 +1021,14 @@ fn toy_verify_record_test_and_64b_span_diff_pinpoints_tampered_call() {
 
     // 3. Tamper 1 scalar constant (`inv_sqrt_d`) inside `paged_attn` launch 1 (`toy_paged_attn`, call index 2)!
     let mut tampered_graph = base_graph.clone();
-    let attn_id = tampered_graph.op_id("paged_attn").unwrap();
-    let attn_op = &mut tampered_graph.ops[attn_id.index()];
-    if let LaunchAction::Kernel { ref mut args, .. } = attn_op.launches[1].action {
-        *args.last_mut().unwrap() = KernelArg::const_f32(3.5);
-    }
+    assert!(
+        mutate_op_launches(&mut tampered_graph, "paged_attn", |launches| {
+            if let LaunchAction::Kernel { ref mut args, .. } = launches[1].action {
+                *args.last_mut().unwrap() = KernelArg::const_f32(3.5);
+            }
+        }),
+        "paged_attn op must exist in toy graph"
+    );
     let verified_tampered = verify(tampered_graph).unwrap();
 
     let mut bad_side =
@@ -1632,17 +1642,16 @@ fn toy_workspace_reuse_bucketing_policy_hot_reload_workload_bench_and_sandbox() 
     use makos::policy::{
         AbortFlag, FinishReason, QueuedRequest, RequestId, TenantId, TerminalState,
     };
-    use makos::step::{ModuleDecl, verify_swap_graph_compatible};
+    use makos::step::verify_swap_graph_compatible;
     use makos_testing::bench::{
         BenchConfig, StepTraceSink, StepTraceWriter, WorkloadSynthConfig, format_workload_toml,
         parse_workload_toml, read_step_trace, run_bench_suite, synthesize_workload,
     };
     use makos_testing::gpu::{
-        GpuBenchSide, GpuModelRunner, GpuSchedulerConfig, run_candidate_sandbox_subprocess,
-        spawn_gpu_scheduler,
+        GpuBenchSide, GpuModelRunner, GpuSchedulerConfig, SandboxOutcome,
+        run_candidate_sandbox_subprocess, spawn_gpu_scheduler,
     };
     use makos_testing::opt::{GraphPass, OptRecipe, compile_recipe};
-    use makos_testing::verify::SandboxOutcome;
 
     let ctx = CudaContext::new(0).expect("CUDA device 0 required");
     let target_sm = ctx.sm_tag();
@@ -2199,7 +2208,6 @@ extern "C" __global__ void bad_res_{tag}(const float* a, const float* b, float* 
 
 #[test]
 fn toy_cli_e2e_stateful_sandbox_grid_truncation_and_bench() {
-    use makos::step::ModuleDecl;
     use makos_testing::opt::baseline_patch_for_op;
 
     let ctx = CudaContext::new(0).expect("CUDA device 0 required");

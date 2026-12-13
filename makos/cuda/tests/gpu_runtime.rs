@@ -1758,7 +1758,14 @@ fn call_range_eager_debug_buffers_and_vmm_slice_writeback() {
     .expect("load call-range debug engine");
 
     let run_pid = eng.active_graph().program_id("run").unwrap();
-    assert_eq!(eng.active_graph().program(run_pid).unwrap().calls.len(), 2);
+    assert_eq!(
+        makos_step::graph_ir(eng.active_graph())
+            .program(run_pid)
+            .unwrap()
+            .calls
+            .len(),
+        2
+    );
     assert_eq!(
         EngineDebug::new(&eng).buffer_size_bytes("ws1").unwrap(),
         128

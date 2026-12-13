@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use crate::pass::apply_patch;
 use crate::patch::OpPatch;
 use makos_step::{
-    Diagnostic, StepGraph, VerifiedStepGraph, VerifyErrors, is_valid_sha256, is_valid_target_sm,
-    target_sms_compatible, verify,
+    Diagnostic, StepGraph, VerifiedStepGraph, VerifyErrors, graph_ir, is_valid_sha256,
+    is_valid_target_sm, target_sms_compatible, verify,
 };
 
 /// Maximum permitted number of inheritance hops above a profile manifest.
@@ -743,7 +743,7 @@ pub fn resolve_profile(
 }
 
 fn check_modules_target_sm(profile_sm: &str, graph: &StepGraph, errors: &mut VerifyErrors) {
-    for decl in &graph.modules {
+    for decl in &graph_ir(graph).modules {
         if !target_sms_compatible([profile_sm, decl.target_sm.as_str()]) {
             errors.push(Diagnostic::verify(
                 format!("modules.{}.target_sm", decl.name),

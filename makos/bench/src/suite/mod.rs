@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use makos_contract::{BenchLatencyEntry, BenchLatencyTable};
 use makos_opt::{OpCandidate, OpPatch, apply_patch, baseline_patch_for_op, tile_op};
 use makos_step::{
-    CallArg, Diagnostic, DimExpr, ParamKind, ProgramKind, StepGraph, VerifiedStepGraph,
+    CallArg, Diagnostic, DimExpr, ParamKind, ProgramKind, StepGraph, VerifiedStepGraph, graph_ir,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1174,6 +1174,7 @@ fn resolve_when_var(
     max_seqs: usize,
     max_tokens: usize,
 ) -> (String, u64, bool) {
+    let graph = graph_ir(graph);
     let var_name = config
         .when_var
         .clone()
@@ -1199,6 +1200,7 @@ fn resolve_when_var(
 }
 
 fn find_op_dim_param_for_var(graph: &StepGraph, op_name: &str, var_name: &str) -> Option<String> {
+    let graph = graph_ir(graph);
     let op_id = graph.op_id(op_name)?;
     let op_decl = graph.op(op_id)?;
     if let Some(var_id) = graph.var_id(var_name) {

@@ -1,12 +1,12 @@
 //! Pure-Rust typed-ID `StepBuilder` construction of the 2-layer Toy `StepGraph` (`Init` + `Step`),
 //! external [`ServingBindings`], and dynamic `plan_step` input staging.
 
+use makos::Diagnostic;
 use makos::model::{
     BatchRole, InputRole, OutputRole, ServingBindings, StepBatch, StepDispatch, StepInputs,
 };
 use makos::step::{
-    Access, DType, Diagnostic, DimExpr, KernelArg, ModuleDecl, ModuleKind, ResourceSlice,
-    StepBuilder, StepGraph,
+    Access, DType, DimExpr, KernelArg, ModuleKind, ResourceSlice, StepBuilder, StepGraph,
 };
 
 use crate::config::ToyModelConfig;
@@ -41,16 +41,6 @@ impl ToyKernelArtifact {
             source: "toy_kernels.cubin".to_owned(),
             kind: ModuleKind::Cubin,
             target_sm: target_sm.to_owned(),
-        }
-    }
-
-    pub fn to_module_decl(&self, name: &str) -> ModuleDecl {
-        ModuleDecl {
-            name: name.to_owned(),
-            sha256: self.sha256.clone(),
-            source: self.source.clone(),
-            kind: self.kind,
-            target_sm: self.target_sm.clone(),
         }
     }
 }

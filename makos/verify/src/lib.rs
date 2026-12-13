@@ -41,8 +41,8 @@ pub use logits::{
     BatchInvariantConfig, BatchInvariantReport, BucketStats, FlipRecord, FlipRegretSummary,
     LogitsBaseline, LogitsBaselineMeta, LogitsConversationRow, LogitsEvalConfig, LogitsEvalReport,
     RecordConfig, RecordOutcome, compute_step_kl_and_regret, evaluate_batch_invariant,
-    evaluate_logits, read_logits_baseline, record_baseline, verify_file_sha256,
-    write_logits_baseline,
+    evaluate_logits, logits_eval_command_report, read_logits_baseline, record_baseline,
+    verify_file_sha256, write_logits_baseline,
 };
 pub use report::{CommandReport, FactLine, Verdict};
 pub use runner::{
@@ -56,9 +56,9 @@ pub use sandbox::{
     build_isolated_op_probe_graph, check_buffer_bytes_finite, fill_finite_sandbox_bytes,
 };
 pub use span_diff::{
-    AlignedRegion, DeltaChunk64, DeltaSnapshot64, GraphDiffPlan, ResourceDiffMetrics,
-    SpanDiffConfig, SpanDiffOutcome, SpanDiffReport, compute_range_io_sets, diff_step_graphs,
-    dtype_diff_metrics, run_span_diff,
+    AlignedRegion, DeltaChunk64, DeltaSnapshot64, DivergingSpanDetail, GraphDiffPlan,
+    ResourceDiffMetrics, SpanDiffConfig, SpanDiffOutcome, SpanDiffReport, compute_range_io_sets,
+    diff_step_graphs, dtype_diff_metrics, run_span_diff, span_diff_command_report,
 };
 
 #[cfg(test)]

@@ -18,7 +18,9 @@ use makos_cuda::{CacheSession, CacheSessionConfig, CuptiSession, KernelTimingRec
 use makos_opt::{OpCandidate, apply_patch, compile_recipe, load_recipe_file};
 use makos_pool::{Lease, StateSpec};
 use makos_runtime::{GpuModelRunner, ModelRuntimeBundle, map_pool_err};
-use makos_step::{Diagnostic, StepGraph, VerifiedStepGraph, verify_swap_graph_compatible};
+use makos_step::{
+    Diagnostic, StepGraph, VerifiedStepGraph, graph_ir, verify_swap_graph_compatible,
+};
 use makos_verify::{CommandReport, FactLine, SandboxOutcome, Verdict};
 
 use crate::debug_driver::BenchStateSnapshot;
@@ -416,8 +418,7 @@ pub(super) fn exec_bench(
         .as_ref()
         .map(|p| p.target_sm.clone())
         .or_else(|| {
-            base_verified
-                .graph()
+            graph_ir(base_verified.graph())
                 .modules
                 .first()
                 .map(|m| m.target_sm.clone())
@@ -436,8 +437,7 @@ pub(super) fn exec_bench(
         )?;
         parse_workload_toml(&raw, &wl_path.display().to_string())?
     } else {
-        let default_prog = base_verified
-            .graph()
+        let default_prog = graph_ir(base_verified.graph())
             .programs
             .iter()
             .find(|p| matches!(p.kind, makos_step::ProgramKind::Step { .. }))

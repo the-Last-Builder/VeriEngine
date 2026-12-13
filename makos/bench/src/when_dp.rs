@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// One contiguous inclusive `when` shape tile produced by [`solve_minimal_when_intervals`].
+/// One contiguous inclusive `when` shape tile produced by the minimal `when`-interval solver.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SolvedWhenInterval {
     /// Target op name when solved for a specific op group (`None` in standalone DP calls).

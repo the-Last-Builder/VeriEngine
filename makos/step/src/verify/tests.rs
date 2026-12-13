@@ -390,11 +390,14 @@ fn schedule_analysis_and_minimal_after_derivation_work_with_call_ids() {
     let mut g = minimal_valid_graph().build();
     // Ensure ScheduleAnalysis builds cleanly on verified calls.
     let verified = verify(g.clone()).expect("valid");
-    let sched = ScheduleAnalysis::from_verified(&verified.graph().programs[0].calls);
+    let sched =
+        ScheduleAnalysis::from_verified(&crate::graph_ir(verified.graph()).programs[0].calls);
     assert_eq!(sched.index_of(CallId(0)), Some(0));
 
     // Verify duplicate/forward after edges are rejected.
-    g.programs[0].calls[0].after.push(CallId(99));
+    crate::graph_ir_mut(&mut g).programs[0].calls[0]
+        .after
+        .push(CallId(99));
     let errs = verify(g).unwrap_err();
     assert!(
         errs.diagnostics

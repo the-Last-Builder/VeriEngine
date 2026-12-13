@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use makos_step::{BufferKind, CallArg, DType, ProgramKind, StepGraph};
+use makos_step::{BufferKind, CallArg, DType, ProgramKind, StepGraphIr};
 use makos_weights::{RankAssignment, WeightBind, WeightBindings};
 
 use super::compile::CompiledGraph;
@@ -24,7 +24,7 @@ pub(super) struct InitStagingSpec {
 }
 
 pub(super) fn extract_init_metadata(
-    graph: &StepGraph,
+    graph: &StepGraphIr,
     weight_bindings: &WeightBindings,
 ) -> Result<(InitStagingMap, InitLivenessMap), CudaError> {
     let mut staging_specs = BTreeMap::new();
@@ -196,7 +196,7 @@ pub(super) fn run_init_programs(
 }
 
 fn compute_init_staging_liveness(
-    graph: &StepGraph,
+    graph: &StepGraphIr,
     prog: &makos_step::ProgramDecl,
 ) -> BTreeMap<String, (usize, usize)> {
     let mut intervals: BTreeMap<String, (usize, usize)> = BTreeMap::new();

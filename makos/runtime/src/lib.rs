@@ -323,7 +323,7 @@ mod tests {
         let loaded = resolve_graph_override(&bundle, None, Some(&gpath))
             .unwrap()
             .expect("verified graph");
-        assert_eq!(loaded.graph().programs.len(), 1);
+        assert_eq!(makos_step::graph_ir(loaded.graph()).programs.len(), 1);
 
         let bad_path = dir.join("bad.json");
         fs::write(&bad_path, "{not json").unwrap();

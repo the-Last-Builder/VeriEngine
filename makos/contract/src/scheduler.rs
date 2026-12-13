@@ -224,7 +224,7 @@ impl SubmitHandle {
     }
 }
 
-/// Handle to a dedicated background scheduler thread spawned by [`spawn_scheduler`].
+/// Handle to a dedicated background scheduler thread.
 #[must_use]
 pub struct SchedulerHandle {
     capabilities: Capabilities,

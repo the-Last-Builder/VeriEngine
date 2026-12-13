@@ -39,8 +39,10 @@ pub use ir::{
     LaunchSpec, LocalIdx, LocalTempDecl, ModuleDecl, ModuleId, ModuleKind, OpDecl, OpId, OpParam,
     OpResource, PackField, PackStruct, ParamIdx, ParamKind, ProgramDecl, ProgramId, ProgramKind,
     ResourceSlice, STATE_FRAME_ALIGNMENT_BYTES, STATE_PLANE_ALIGNMENT_BYTES, ScalarConst,
-    StateDecl, StateId, StateKind, StateShardDecl, StepGraph, SwizzleMode, TensorMapDecl, VarDecl,
-    VarId, VerifyErrors, WeightOrigin, WhenRange,
+    StateDecl, StateId, StateKind, StateShardDecl, StepGraph, StepGraphIr, SwizzleMode,
+    TensorMapDecl, VarDecl, VarId, VerifyErrors, WeightOrigin, WhenRange, collect_dim_vars,
+    encode_scalar_le_bytes, eval_dim_vars, from_graph_ir, graph_ir, graph_ir_mut, into_graph_ir,
+    max_dim_bound, substitute_dim_params,
 };
 pub use schedule::{ScheduleAnalysis, VectorClock, derive_minimal_after};
 pub use verify::{

@@ -12,8 +12,8 @@ use makos_opt::{
 };
 use makos_pool::{PoolConfig, StateSpec, recommended_frame_size};
 use makos_step::{
-    Diagnostic, ErrorCategory, ProgramKind, StepGraph, VerifiedStepGraph, plan_workspace_reuse,
-    sha256_hex, verify, verify_swap_graph_compatible,
+    Diagnostic, ErrorCategory, ProgramKind, StepGraph, VerifiedStepGraph, graph_ir,
+    plan_workspace_reuse, sha256_hex, verify, verify_swap_graph_compatible,
 };
 use makos_verify::{CommandReport, FactLine, Verdict};
 
@@ -186,13 +186,14 @@ pub(super) fn exec_verify(
     let mut step_calls_total: Option<usize> = None;
 
     if let Some(ref verified) = active_verified {
+        let verified_ir = graph_ir(verified.graph());
         let step_calls = count_step_calls(verified.graph());
         step_calls_total = Some(step_calls);
         let mut graph_fact = FactLine::new("graph", Some(graph_ms))
             .field("source", source_label)
-            .field("programs", verified.graph().programs.len())
+            .field("programs", verified_ir.programs.len())
             .field("calls", step_calls)
-            .field("modules", verified.graph().modules.len())
+            .field("modules", verified_ir.modules.len())
             .field("digest", verified.digest_hex());
         if args.target.candidate.is_some() {
             graph_fact = graph_fact.field("candidate", true);
@@ -277,10 +278,10 @@ pub(super) fn exec_verify(
 
         // 5. Optional pure-CPU KernelArtifact existence + SHA-256 check.
         let art_t0 = Instant::now();
-        let module_count = verified.graph().modules.len();
+        let module_count = verified_ir.modules.len();
         if args.check_artifacts {
             let mut art_failed = 0usize;
-            for decl in &verified.graph().modules {
+            for decl in &verified_ir.modules {
                 if let Err(diag) = load_verified_artifact_bytes(&decl.name, decl, artifact_roots) {
                     art_failed += 1;
                     diagnostics.push(diag);
@@ -483,7 +484,7 @@ fn finalize_verify_report(
 }
 
 fn count_step_calls(graph: &StepGraph) -> usize {
-    graph
+    graph_ir(graph)
         .programs
         .iter()
         .filter(|prog| matches!(prog.kind, ProgramKind::Step { .. }))
@@ -495,6 +496,8 @@ fn validate_states_match_reference(
     reference: &StepGraph,
     candidate: &StepGraph,
 ) -> Vec<Diagnostic> {
+    let reference = graph_ir(reference);
+    let candidate = graph_ir(candidate);
     let mut diags = Vec::new();
     for decl in &reference.states {
         match candidate

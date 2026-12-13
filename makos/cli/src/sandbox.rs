@@ -21,7 +21,7 @@ use makos_cuda::{
     CudaContext, EmptyTensors, Engine, EngineConfig, RankAssignment, StatePoolCapacity,
 };
 use makos_opt::OpCandidate;
-use makos_step::{DType, Diagnostic, StepGraph};
+use makos_step::{DType, Diagnostic, StepGraph, graph_ir};
 use makos_verify::{
     SandboxOutcome, SandboxReport, boundary_var_assignments, build_isolated_op_probe_graph,
     check_buffer_bytes_finite, fill_finite_sandbox_bytes,
@@ -346,18 +346,15 @@ pub fn run_isolated_op_sandbox_in_process(
         .unwrap_or_default();
 
     for (shape_idx, vars) in shapes.iter().enumerate() {
-        let var_vals: Vec<u64> = engine
-            .active_graph()
+        let active_ir = graph_ir(engine.active_graph());
+        let var_vals: Vec<u64> = active_ir
             .vars
             .iter()
             .map(|v| vars.get(&v.name).copied().unwrap_or(0))
             .collect();
         for (buf_name, dtype) in &probe.input_buffers {
-            let Some(buf_decl) = engine
-                .active_graph()
-                .buf_id(buf_name)
-                .and_then(|id| engine.active_graph().buf(id))
-            else {
+            let active_ir = graph_ir(engine.active_graph());
+            let Some(buf_decl) = active_ir.buf_id(buf_name).and_then(|id| active_ir.buf(id)) else {
                 continue;
             };
             let byte_len = match buf_decl.eval_bytes(&var_vals) {
@@ -417,11 +414,8 @@ pub fn run_isolated_op_sandbox_in_process(
         }
 
         for (buf_name, dtype) in &probe.output_buffers {
-            let Some(buf_decl) = engine
-                .active_graph()
-                .buf_id(buf_name)
-                .and_then(|id| engine.active_graph().buf(id))
-            else {
+            let active_ir = graph_ir(engine.active_graph());
+            let Some(buf_decl) = active_ir.buf_id(buf_name).and_then(|id| active_ir.buf(id)) else {
                 continue;
             };
             let byte_len = match buf_decl.eval_bytes(&var_vals) {

@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use makos_step::{
     BufferKind, Diagnostic, LaunchAction, LaunchSpec, LocalTempDecl, ModuleDecl, ModuleId, OpId,
-    StepGraph, VerifyErrors, is_valid_sha256, is_valid_target_sm, target_sms_compatible,
+    StepGraph, StepGraphIr, VerifyErrors, graph_ir, is_valid_sha256, is_valid_target_sm,
+    target_sms_compatible,
 };
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +43,10 @@ pub struct OpCandidate {
 /// self-contained [`OpPatch`] (for example, as a baseline fallback tile in `TileOp`).
 #[must_use]
 pub fn baseline_patch_for_op(base: &StepGraph, op_name: &str) -> Option<OpPatch> {
+    baseline_patch_for_op_ir(graph_ir(base), op_name)
+}
+
+pub(crate) fn baseline_patch_for_op_ir(base: &StepGraphIr, op_name: &str) -> Option<OpPatch> {
     let op_id = base.op_id(op_name)?;
     let op = base.op(op_id)?;
 
@@ -137,7 +142,7 @@ pub(crate) fn validate_patch_provenance(subject: &str, patch: &OpPatch, errors: 
 /// conflicting redefinitions of surviving modules.
 pub(crate) fn merge_patch_modules(
     subject: &str,
-    graph: &mut StepGraph,
+    graph: &mut StepGraphIr,
     patch_modules: &[ModuleDecl],
     errors: &mut VerifyErrors,
 ) -> BTreeMap<ModuleId, ModuleId> {
@@ -184,7 +189,7 @@ pub(crate) fn remap_launch_spec(
 
 /// Prunes unreferenced ops, modules, and unused workspaces after graph transformations while
 /// compacting typed arena IDs (`OpId`, `ModuleId`, `BufId`) consistently across the entire graph.
-pub(crate) fn prune_orphans(graph: &mut StepGraph) {
+pub(crate) fn prune_orphans(graph: &mut StepGraphIr) {
     // 1. Prune ops never called by any program and remap CallDecl.op.
     let mut used_ops = BTreeSet::new();
     for prog in &graph.programs {

@@ -25,7 +25,7 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Configuration for [`ServeEngine`] and the HTTP server.
+/// Configuration for the HTTP/SSE inference server.
 #[must_use]
 #[derive(Clone, Debug)]
 pub struct ServeConfig {

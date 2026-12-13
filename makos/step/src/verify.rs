@@ -12,7 +12,8 @@ use sha2::{Digest, Sha256};
 
 use crate::ir::{
     Access, BufId, BufferKind, Diagnostic, DimExpr, LaunchAction, ModuleId, OpId, ProgramId,
-    ProgramKind, StateId, StepGraph, TensorMapDecl, VarId, VerifyErrors, WeightOrigin,
+    ProgramKind, StateId, StepGraph, StepGraphIr, TensorMapDecl, VarId, VerifyErrors, WeightOrigin,
+    collect_dim_vars, max_dim_bound,
 };
 
 const MAX_THREADS_PER_BLOCK: u64 = 1024;
@@ -72,7 +73,7 @@ impl VerifiedStepGraph {
 /// Runs exhaustive single-pass static verification over `graph`, collecting every error
 /// rather than stopping at the first failure.
 pub fn verify(graph: StepGraph) -> Result<VerifiedStepGraph, VerifyErrors> {
-    let mut ctx = VerifyCtx::new(&graph);
+    let mut ctx = VerifyCtx::new(&graph.0);
     ctx.check_vars();
     ctx.check_groups();
     ctx.check_modules();
@@ -90,7 +91,7 @@ pub fn verify(graph: StepGraph) -> Result<VerifiedStepGraph, VerifyErrors> {
 }
 
 struct VerifyCtx<'a> {
-    graph: &'a StepGraph,
+    graph: &'a StepGraphIr,
     errors: VerifyErrors,
     buffer_max_bytes: BTreeMap<BufId, u64>,
     used_vars: BTreeSet<VarId>,
@@ -106,7 +107,7 @@ struct VerifyCtx<'a> {
 }
 
 impl<'a> VerifyCtx<'a> {
-    fn new(graph: &'a StepGraph) -> Self {
+    fn new(graph: &'a StepGraphIr) -> Self {
         Self {
             graph,
             errors: VerifyErrors::new(),
@@ -127,13 +128,13 @@ impl<'a> VerifyCtx<'a> {
     /// Validates a graph-scoped [`DimExpr`] (only `VarId`, never `ParamIdx`) and returns its max bound.
     fn check_graph_expr(&mut self, subject: &str, expr: &DimExpr) -> Option<u64> {
         let mut referenced_vars = BTreeSet::new();
-        expr.collect_vars(&mut referenced_vars);
+        collect_dim_vars(expr, &mut referenced_vars);
         for id in referenced_vars {
             if id.index() < self.graph.vars.len() {
                 self.used_vars.insert(id);
             }
         }
-        match expr.max_bound(&self.graph.vars) {
+        match max_dim_bound(expr, &self.graph.vars) {
             Ok(bound) => Some(bound),
             Err(err) => {
                 self.errors.push(Diagnostic::verify(
@@ -419,6 +420,8 @@ pub fn verify_swap_graph_compatible(
     base: &StepGraph,
     candidate: &StepGraph,
 ) -> Result<(), VerifyErrors> {
+    let base = &base.0;
+    let candidate = &candidate.0;
     let mut errors = VerifyErrors::new();
 
     if base.groups != candidate.groups {
@@ -543,9 +546,9 @@ pub fn verify_swap_graph_compatible(
 }
 
 fn init_programs_equivalent(
-    base: &StepGraph,
+    base: &StepGraphIr,
     base_prog: &crate::ir::ProgramDecl,
-    cand: &StepGraph,
+    cand: &StepGraphIr,
     cand_prog: &crate::ir::ProgramDecl,
 ) -> bool {
     if base_prog.calls.len() != cand_prog.calls.len() {

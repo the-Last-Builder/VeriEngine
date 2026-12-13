@@ -10,13 +10,13 @@ use std::path::Path;
 use makos_step::{
     Access, BufId, BufferKind, CallArg, CallDecl, CallId, Diagnostic, LaunchAction, LaunchSpec,
     LocalIdx, OpDecl, OpId, OpParam, OpResource, ParamIdx, ProgramKind, StateId, StepGraph,
-    VerifiedStepGraph, VerifyErrors, WhenRange, derive_minimal_after, verify,
-    verify_swap_graph_compatible,
+    StepGraphIr, VerifiedStepGraph, VerifyErrors, WhenRange, derive_minimal_after, from_graph_ir,
+    into_graph_ir, verify, verify_swap_graph_compatible,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::patch::{
-    OpPatch, baseline_patch_for_op, merge_patch_modules, prune_orphans, remap_launch_spec,
+    OpPatch, baseline_patch_for_op_ir, merge_patch_modules, prune_orphans, remap_launch_spec,
     validate_patch_provenance,
 };
 
@@ -241,7 +241,7 @@ pub fn apply_passes(
     passes: &[GraphPass],
     base_dir: Option<&Path>,
 ) -> Result<VerifiedStepGraph, VerifyErrors> {
-    let mut current = base.clone();
+    let mut current = into_graph_ir(base.clone());
     let mut errors = VerifyErrors::new();
 
     for (idx, pass) in passes.iter().enumerate() {
@@ -300,6 +300,7 @@ pub fn apply_passes(
     }
 
     prune_orphans(&mut current);
+    let current = from_graph_ir(current);
 
     if let Err(compat_errs) = verify_swap_graph_compatible(base, &current) {
         errors.diagnostics.extend(compat_errs.diagnostics);
@@ -314,7 +315,7 @@ pub fn apply_passes(
 
 fn resolve_patch_source(
     subject: &str,
-    current: &StepGraph,
+    current: &StepGraphIr,
     op_name: &str,
     source: &PatchSource,
     base_dir: Option<&Path>,
@@ -332,7 +333,7 @@ fn resolve_patch_source(
                 ));
                 return None;
             }
-            match baseline_patch_for_op(current, op_name) {
+            match baseline_patch_for_op_ir(current, op_name) {
                 Some(p) => Some(p),
                 None => {
                     errors.push(Diagnostic::verify(
@@ -380,7 +381,7 @@ fn resolve_patch_source(
 
 fn apply_replace_op(
     subject: &str,
-    graph: &mut StepGraph,
+    graph: &mut StepGraphIr,
     op_name: &str,
     source: &PatchSource,
     base_dir: Option<&Path>,
@@ -413,7 +414,7 @@ fn apply_replace_op(
 
 fn apply_tile_op(
     subject: &str,
-    graph: &mut StepGraph,
+    graph: &mut StepGraphIr,
     op_name: &str,
     dim_param: &str,
     tiles: &[WhenTile],
@@ -545,7 +546,7 @@ fn shift_kernel_arg_locals(arg: &mut makos_step::KernelArg, base: u16) {
 
 fn apply_fuse_pattern(
     subject: &str,
-    graph: &mut StepGraph,
+    graph: &mut StepGraphIr,
     spec: &FusePatternSpec,
     errors: &mut VerifyErrors,
 ) {
@@ -726,7 +727,7 @@ fn remap_after_ids(after: &mut Vec<CallId>, remap: &BTreeMap<CallId, CallId>, se
 
 fn apply_schedule_lanes(
     subject: &str,
-    graph: &mut StepGraph,
+    graph: &mut StepGraphIr,
     program_name: &str,
     rules: &[LaneRule],
     auto_derive_after: bool,
@@ -857,7 +858,7 @@ fn apply_schedule_lanes(
     }
 }
 
-fn call_requires_lane_zero(graph: &StepGraph, call: &CallDecl) -> bool {
+fn call_requires_lane_zero(graph: &StepGraphIr, call: &CallDecl) -> bool {
     if let Some(op) = graph.op(call.op)
         && op
             .launches
@@ -877,7 +878,7 @@ fn call_requires_lane_zero(graph: &StepGraph, call: &CallDecl) -> bool {
 
 fn apply_set_pdl(
     subject: &str,
-    graph: &mut StepGraph,
+    graph: &mut StepGraphIr,
     target_op: Option<&str>,
     launch_index: Option<usize>,
     enable: bool,
@@ -1090,14 +1091,15 @@ mod tests {
         };
 
         let compiled = compile_recipe(base.graph(), &recipe, None).expect("recipe compiles");
-        let prog = &compiled.graph().programs[0];
+        let compiled_ir = makos_step::graph_ir(compiled.graph());
+        let prog = &compiled_ir.programs[0];
         assert_eq!(prog.calls[0].lane, 0);
         assert_eq!(prog.calls[1].lane, 1);
         assert_eq!(prog.calls[2].lane, 0);
         assert_eq!(prog.calls[2].after, vec![prog.calls[1].id]);
         let merge_id = compiled.graph().op_id("merge_add").unwrap();
-        assert_eq!(compiled.graph().ops[merge_id.index()].launches.len(), 2);
-        for spec in &compiled.graph().ops[merge_id.index()].launches {
+        assert_eq!(compiled_ir.ops[merge_id.index()].launches.len(), 2);
+        for spec in &compiled_ir.ops[merge_id.index()].launches {
             if let LaunchAction::Kernel { pdl, .. } = spec.action {
                 assert!(pdl);
             }
@@ -1227,10 +1229,11 @@ mod tests {
         }));
 
         let fused = apply_passes(base.graph(), &[pass], None).expect("fusion succeeds");
-        assert_eq!(fused.graph().programs[0].calls.len(), 1);
+        let fused_ir = makos_step::graph_ir(fused.graph());
+        assert_eq!(fused_ir.programs[0].calls.len(), 1);
         // Orphaned ws_mid workspace, step1/step2 ops, and m0 module were all pruned cleanly!
         assert!(fused.graph().buf_id("ws_mid").is_none());
-        assert_eq!(fused.graph().ops.len(), 1);
-        assert_eq!(fused.graph().modules.len(), 1);
+        assert_eq!(fused_ir.ops.len(), 1);
+        assert_eq!(fused_ir.modules.len(), 1);
     }
 }

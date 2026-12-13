@@ -24,10 +24,11 @@ pub mod state;
 pub mod steps;
 pub mod weights;
 
+use makos::Diagnostic;
 use makos::model::{
     Capabilities, ModelPackage, ServingBindings, StepBatch, StepDispatch, StepInputs,
 };
-use makos::step::{Diagnostic, StepGraph};
+use makos::step::StepGraph;
 use makos::weights::WeightBindings;
 
 pub use config::ToyModelConfig;
@@ -104,12 +105,11 @@ mod tests {
 
     use makos::model::{History, InputRole, OutputRole, SamplingParams};
     use makos::policy::{AbortFlag, QueuedRequest, RequestId, TenantId, TerminalState};
-    use makos::step::{
-        DimExpr, KernelArg, LaunchAction, LaunchSpec, ModuleId, ModuleKind, ParamIdx, verify,
-    };
+    use makos::step::{DimExpr, KernelArg, ModuleId, ModuleKind, ParamIdx, verify};
     use makos::weights::RankAssignment;
     use makos_testing::opt::{
-        GraphRoleBindings, OpCandidate, OpPatch, PatchProvenance, WeightPlan, apply_patch,
+        GraphRoleBindings, LaunchAction, LaunchSpec, ModuleDecl, OpCandidate, OpPatch,
+        PatchProvenance, WeightPlan, apply_patch,
     };
     use makos_testing::sim::{
         SafetensorsDir, SchedulerDriver, SimConfig, SimScheduler, resolve_weight_bind,
@@ -129,7 +129,13 @@ mod tests {
                     target_sm: alt_kernel.target_sm.clone(),
                     repro_cmd: format!("kernels/build_kernels.sh {}", alt_kernel.target_sm),
                 },
-                modules: vec![alt_kernel.to_module_decl("toy_alt_mod")],
+                modules: vec![ModuleDecl {
+                    name: "toy_alt_mod".to_owned(),
+                    sha256: alt_kernel.sha256.clone(),
+                    source: alt_kernel.source.clone(),
+                    kind: alt_kernel.kind,
+                    target_sm: alt_kernel.target_sm.clone(),
+                }],
                 locals: Vec::new(),
                 launches: vec![LaunchSpec {
                     action: LaunchAction::Kernel {

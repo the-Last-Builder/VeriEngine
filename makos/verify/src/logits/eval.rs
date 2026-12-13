@@ -97,104 +97,105 @@ pub struct LogitsEvalReport {
     pub flip_regret: FlipRegretSummary,
 }
 
-impl LogitsEvalReport {
-    /// Formats this evaluation report into the unified CLI [`CommandReport`].
-    pub fn into_command_report(self, total_duration_ms: Option<u64>) -> CommandReport {
-        let mode = if self.explicit_kl_budget.is_some() {
-            "explicit_budget"
-        } else {
-            "self_calibrated"
-        };
-        let mut facts = vec![
-            FactLine::new("baseline", None)
-                .field("tier", self.corpus_tier.as_str())
-                .field("conversations", self.conversations)
-                .field("steps", self.total_steps)
-                .field(
-                    "corpus_sha",
-                    &self.corpus_sha256[..12.min(self.corpus_sha256.len())],
-                ),
-            FactLine::new("logits_kl", None)
-                .field("mode", mode)
-                .field("mean_kl", format!("{:.6e}", self.mean_kl))
-                .field("se", format!("{:.6e}", self.combined_se))
-                .field("threshold", format!("{:.6e}", self.threshold_kl))
-                .field("p95_kl", format!("{:.6e}", self.p95_kl))
-                .field("max_kl", format!("{:.6e}", self.max_kl))
-                .field("non_finite", self.non_finite_steps),
-            FactLine::new("flip_regret", None)
-                .field("flips", self.flip_regret.total_flips)
-                .field("flip_rate", format!("{:.4}", self.flip_regret.flip_rate))
-                .field(
-                    "mean_nats",
-                    format!("{:.6e}", self.flip_regret.mean_regret_nats),
-                )
-                .field(
-                    "p95_nats",
-                    format!("{:.6e}", self.flip_regret.p95_regret_nats),
-                )
-                .field(
-                    "max_nats",
-                    format!("{:.6e}", self.flip_regret.max_regret_nats),
-                ),
-        ];
-
-        for b in &self.by_context_depth {
-            facts.push(
-                FactLine::new("context_bucket", None)
-                    .field("range", &b.label)
-                    .field("steps", b.steps)
-                    .field("mean_kl", format!("{:.6e}", b.mean_kl))
-                    .field("p95_kl", format!("{:.6e}", b.p95_kl))
-                    .field("flips", b.flips),
-            );
-        }
-        for b in &self.by_step_index {
-            facts.push(
-                FactLine::new("step_bucket", None)
-                    .field("range", &b.label)
-                    .field("steps", b.steps)
-                    .field("mean_kl", format!("{:.6e}", b.mean_kl))
-                    .field("p95_kl", format!("{:.6e}", b.p95_kl))
-                    .field("flips", b.flips),
-            );
-        }
-
-        let summary = if self.non_finite_steps > 0 {
-            format!(
-                "non_finite_steps={} (NaN/Inf detected)",
-                self.non_finite_steps
+/// Formats a [`LogitsEvalReport`] into the unified CLI [`CommandReport`].
+pub fn logits_eval_command_report(
+    report: LogitsEvalReport,
+    total_duration_ms: Option<u64>,
+) -> CommandReport {
+    let mode = if report.explicit_kl_budget.is_some() {
+        "explicit_budget"
+    } else {
+        "self_calibrated"
+    };
+    let mut facts = vec![
+        FactLine::new("baseline", None)
+            .field("tier", report.corpus_tier.as_str())
+            .field("conversations", report.conversations)
+            .field("steps", report.total_steps)
+            .field(
+                "corpus_sha",
+                &report.corpus_sha256[..12.min(report.corpus_sha256.len())],
+            ),
+        FactLine::new("logits_kl", None)
+            .field("mode", mode)
+            .field("mean_kl", format!("{:.6e}", report.mean_kl))
+            .field("se", format!("{:.6e}", report.combined_se))
+            .field("threshold", format!("{:.6e}", report.threshold_kl))
+            .field("p95_kl", format!("{:.6e}", report.p95_kl))
+            .field("max_kl", format!("{:.6e}", report.max_kl))
+            .field("non_finite", report.non_finite_steps),
+        FactLine::new("flip_regret", None)
+            .field("flips", report.flip_regret.total_flips)
+            .field("flip_rate", format!("{:.4}", report.flip_regret.flip_rate))
+            .field(
+                "mean_nats",
+                format!("{:.6e}", report.flip_regret.mean_regret_nats),
             )
-        } else if self.verdict == Verdict::Pass {
-            format!(
-                "mean_kl={:.6e} <= threshold={:.6e} (flips={}/{}, max_regret={:.4} nats)",
-                self.mean_kl,
-                self.threshold_kl,
-                self.flip_regret.total_flips,
-                self.total_steps,
-                self.flip_regret.max_regret_nats
+            .field(
+                "p95_nats",
+                format!("{:.6e}", report.flip_regret.p95_regret_nats),
             )
-        } else {
-            format!(
-                "mean_kl={:.6e} > threshold={:.6e} (flips={}/{}, max_regret={:.4} nats)",
-                self.mean_kl,
-                self.threshold_kl,
-                self.flip_regret.total_flips,
-                self.total_steps,
-                self.flip_regret.max_regret_nats
-            )
-        };
+            .field(
+                "max_nats",
+                format!("{:.6e}", report.flip_regret.max_regret_nats),
+            ),
+    ];
 
-        let verdict = self.verdict;
-        let details = serde_json::to_value(&self).unwrap_or(serde_json::Value::Null);
-        CommandReport {
-            command: "logits check".to_owned(),
-            verdict,
-            summary,
-            facts,
-            total_duration_ms,
-            details,
-        }
+    for b in &report.by_context_depth {
+        facts.push(
+            FactLine::new("context_bucket", None)
+                .field("range", &b.label)
+                .field("steps", b.steps)
+                .field("mean_kl", format!("{:.6e}", b.mean_kl))
+                .field("p95_kl", format!("{:.6e}", b.p95_kl))
+                .field("flips", b.flips),
+        );
+    }
+    for b in &report.by_step_index {
+        facts.push(
+            FactLine::new("step_bucket", None)
+                .field("range", &b.label)
+                .field("steps", b.steps)
+                .field("mean_kl", format!("{:.6e}", b.mean_kl))
+                .field("p95_kl", format!("{:.6e}", b.p95_kl))
+                .field("flips", b.flips),
+        );
+    }
+
+    let summary = if report.non_finite_steps > 0 {
+        format!(
+            "non_finite_steps={} (NaN/Inf detected)",
+            report.non_finite_steps
+        )
+    } else if report.verdict == Verdict::Pass {
+        format!(
+            "mean_kl={:.6e} <= threshold={:.6e} (flips={}/{}, max_regret={:.4} nats)",
+            report.mean_kl,
+            report.threshold_kl,
+            report.flip_regret.total_flips,
+            report.total_steps,
+            report.flip_regret.max_regret_nats
+        )
+    } else {
+        format!(
+            "mean_kl={:.6e} > threshold={:.6e} (flips={}/{}, max_regret={:.4} nats)",
+            report.mean_kl,
+            report.threshold_kl,
+            report.flip_regret.total_flips,
+            report.total_steps,
+            report.flip_regret.max_regret_nats
+        )
+    };
+
+    let verdict = report.verdict;
+    let details = serde_json::to_value(&report).unwrap_or(serde_json::Value::Null);
+    CommandReport {
+        command: "logits check".to_owned(),
+        verdict,
+        summary,
+        facts,
+        total_duration_ms,
+        details,
     }
 }
 

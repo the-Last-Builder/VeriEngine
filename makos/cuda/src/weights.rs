@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use makos_step::{
-    BufferKind, CallArg, DType, Diagnostic, ProgramKind, StepGraph, VerifiedStepGraph, WeightOrigin,
+    BufferKind, CallArg, DType, Diagnostic, ProgramKind, StepGraphIr, VerifiedStepGraph,
+    WeightOrigin, graph_ir,
 };
 use makos_weights::{
     HostTensors, RankAssignment, SafetensorsDir, TensorMeta, WeightBind, WeightBindings,
@@ -19,7 +20,7 @@ use crate::sys::{CudaContext, CudaEvent, CudaStream, DeviceBuffer, PinnedHostBuf
 /// Default pinned double-buffer chunk size (4 MiB per staging slot).
 const DEFAULT_STAGING_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
-/// Model-agnostic GPU weight source accepted by [`crate::Engine::load`] and weight refresh APIs.
+/// Model-agnostic GPU weight source accepted by `Engine` load and weight refresh APIs.
 ///
 /// Implemented for [`SafetensorsDir`] (zero-`mmap` multi-threaded `pread` + pinned double-buffered
 /// H2D) and [`DeviceTensors`] (zero-disk direct device-to-device fast path).
@@ -272,8 +273,8 @@ impl WeightStore {
         if let Err(mut errs) = weight_bindings.validate_against_graph(verified) {
             return Err(errs.diagnostics.remove(0));
         }
-        let graph = verified.graph();
-        let effective_ranks = ranks.for_groups(&graph.groups)?;
+        let effective_ranks = ranks.validate_for_graph(verified.graph())?;
+        let graph = graph_ir(verified.graph());
         let mut staging_pool = WeightStagingPool::new(Arc::clone(&ctx))?;
         let mut weights = BTreeMap::new();
         let mut carry = BTreeMap::new();
@@ -410,7 +411,7 @@ impl WeightStore {
 }
 
 /// Returns `true` if `prog` reads any `BufferKind::Weight` buffer in `graph`.
-pub(crate) fn program_reads_weight(graph: &StepGraph, prog: &makos_step::ProgramDecl) -> bool {
+pub(crate) fn program_reads_weight(graph: &StepGraphIr, prog: &makos_step::ProgramDecl) -> bool {
     for call in &prog.calls {
         for arg in &call.args {
             if let CallArg::Buffer { buf, .. } = arg
@@ -426,7 +427,7 @@ pub(crate) fn program_reads_weight(graph: &StepGraph, prog: &makos_step::Program
 }
 
 /// Returns `true` if `prog` reads any `BufferKind::Staging` buffer in `graph`.
-pub(crate) fn program_reads_staging(graph: &StepGraph, prog: &makos_step::ProgramDecl) -> bool {
+pub(crate) fn program_reads_staging(graph: &StepGraphIr, prog: &makos_step::ProgramDecl) -> bool {
     for call in &prog.calls {
         for arg in &call.args {
             if let CallArg::Buffer { buf, .. } = arg

@@ -296,7 +296,7 @@ fn rank_assignment_single_gpu_defaults_and_topology_validation() {
         name: "tp".to_owned(),
         size: 1,
     }];
-    let resolved_single = single.for_groups(&groups_single).unwrap();
+    let resolved_single = resolve_ranks_for_groups(&single, &groups_single).unwrap();
     assert_eq!(resolved_single.resolve("tp").unwrap(), (0, 1));
 
     // Multi-device topology group (> 1) MUST NOT silently default to (0, 1).
@@ -305,22 +305,25 @@ fn rank_assignment_single_gpu_defaults_and_topology_validation() {
         size: 2,
     }];
     assert_eq!(
-        single.for_groups(&groups_multi).unwrap_err().category,
+        resolve_ranks_for_groups(&single, &groups_multi)
+            .unwrap_err()
+            .category,
         ErrorCategory::CallerApi
     );
 
     // Mismatched world_size must be rejected cleanly.
     let wrong_world = RankAssignment::single_gpu().with_group("tp", 0, 4).unwrap();
     assert_eq!(
-        wrong_world.for_groups(&groups_multi).unwrap_err().category,
+        resolve_ranks_for_groups(&wrong_world, &groups_multi)
+            .unwrap_err()
+            .category,
         ErrorCategory::CallerApi
     );
 
     // Exact explicit multi-device assignment succeeds, while an unassigned group fails `resolve`.
     let exact = RankAssignment::single_gpu().with_group("tp", 1, 2).unwrap();
     assert_eq!(
-        exact
-            .for_groups(&groups_multi)
+        resolve_ranks_for_groups(&exact, &groups_multi)
             .unwrap()
             .resolve("tp")
             .unwrap(),

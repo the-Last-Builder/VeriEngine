@@ -7,8 +7,9 @@ use std::sync::Arc;
 
 use makos_step::{
     BufId, BufferKind, CallArg, CallLocalKey, DimExpr, DimExprError, LaunchAction, LaunchSpec,
-    LocalIdx, ModuleId, OpId, ProgramId, ProgramKind, ScheduleAnalysis, StepGraph, VarDecl,
-    VerifiedStepGraph, WhenRange, plan_workspace_reuse,
+    LocalIdx, ModuleId, OpId, ProgramId, ProgramKind, ScheduleAnalysis, StepGraph, StepGraphIr,
+    VarDecl, VerifiedStepGraph, WhenRange, graph_ir, max_dim_bound, plan_workspace_reuse,
+    substitute_dim_params,
 };
 use makos_weights::WeightBindings;
 
@@ -48,7 +49,7 @@ pub(super) fn effective_launch_shared_mem_bound(
     let mut effective_bindings: Vec<Option<&DimExpr>> = dim_bindings.to_vec();
     if let Some(WhenRange { param, max, .. }) = launch.when
         && let Some(Some(bound)) = dim_bindings.get(param.index())
-        && bound.max_bound(vars).is_ok_and(|b| max < b)
+        && max_dim_bound(bound, vars).is_ok_and(|b| max < b)
     {
         clamped_const = Some(DimExpr::Const(max));
     }
@@ -57,8 +58,8 @@ pub(super) fn effective_launch_shared_mem_bound(
     {
         effective_bindings[param.index()] = Some(c);
     }
-    let sub = shared_mem.substitute_params(&effective_bindings)?;
-    sub.max_bound(vars)
+    let sub = substitute_dim_params(shared_mem, &effective_bindings)?;
+    max_dim_bound(&sub, vars)
 }
 
 /// Returns `true` when `cluster` requests more than 8 CTAs per cluster and therefore requires
@@ -108,7 +109,7 @@ impl CompiledGraph {
         artifact_roots: &[PathBuf],
         disable_workspace_reuse: bool,
     ) -> Result<Self, CudaError> {
-        let graph = verified.graph();
+        let graph = graph_ir(verified.graph());
         ctx.bind_current()?;
 
         // 1. Index vars deterministically by VarId.
@@ -193,7 +194,7 @@ impl CompiledGraph {
             workspace_unshared_bytes,
             _modules: modules_by_sha,
             generation,
-            graph: graph.clone(),
+            graph: verified.graph().clone(),
             var_names,
             var_maxes,
             var_index_map,
@@ -361,7 +362,7 @@ fn allocate_graph_buffers(
     weights: &WeightStore,
     disable_workspace_reuse: bool,
 ) -> Result<AllocatedGraphBuffers, CudaError> {
-    let graph = verified.graph();
+    let graph = graph_ir(verified.graph());
     let ws_plan = if disable_workspace_reuse {
         None
     } else {
@@ -560,12 +561,12 @@ fn allocate_graph_buffers(
                     })
                     .collect();
                 for (l_idx, local) in op.locals.iter().enumerate() {
-                    let bytes = DimExpr::product(&local.shape)
-                        .substitute_params(&dim_bindings)
-                        .ok()
-                        .and_then(|e| e.max_bound(&graph.vars).ok())
-                        .and_then(|elems| local.dtype.bytes_for_elements(elems))
-                        .unwrap_or(0);
+                    let bytes =
+                        substitute_dim_params(&DimExpr::product(&local.shape), &dim_bindings)
+                            .ok()
+                            .and_then(|e| max_dim_bound(&e, &graph.vars).ok())
+                            .and_then(|elems| local.dtype.bytes_for_elements(elems))
+                            .unwrap_or(0);
                     let size_usize = usize::try_from(bytes).map_err(|_| {
                         CudaError::verify(
                             format!("ops.{}.locals.{}", op.name, local.name),
@@ -617,7 +618,7 @@ type ResolvedKernels = (BTreeMap<(OpId, usize), CudaFunction>, bool);
 
 fn resolve_and_configure_kernels(
     ctx: &CudaContext,
-    graph: &StepGraph,
+    graph: &StepGraphIr,
     module_id_to_sha: &BTreeMap<ModuleId, [u8; 32]>,
     modules_by_sha: &BTreeMap<[u8; 32], CudaModule>,
     module_raw_images: &BTreeMap<[u8; 32], Vec<Vec<u8>>>,
@@ -803,7 +804,7 @@ type CompiledProgramsOutput = (Vec<CompiledProgram>, BTreeMap<String, usize>, us
 
 fn compile_programs(
     ctx: &CudaContext,
-    graph: &StepGraph,
+    graph: &StepGraphIr,
     state_pools: &StatePools,
     buffer_backings: &BTreeMap<BufId, (BasePtrSource, u64)>,
     local_backings: &BTreeMap<CallLocalKey, (u64, u64)>,

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use makos_pool::{
     CopyPlan, PagedFrameLayout, PagedPlaneLayout, PerSeqFrameLayout, PerSeqPlaneLayout, StateSpec,
 };
-use makos_step::{StateKind, VerifiedStepGraph};
+use makos_step::{StateKind, VerifiedStepGraph, graph_ir};
 
 use crate::cache::wait_plan_fences;
 use crate::error::CudaError;
@@ -66,7 +66,7 @@ pub enum StateSpan<'a> {
     PerSeqPlane { plane: &'a str, slot: u32 },
 }
 
-/// Persistent GPU state pool backed by a permanent fixed-address [`VmmRegion`].
+/// Persistent GPU state pool backed by a permanent fixed-address CUDA VMM region.
 ///
 /// The mapping is established once at load time and never remapped at runtime, preserving
 /// CUDA Graph, TMA descriptor, and future cross-process Fabric / RDMA address stability.
@@ -479,7 +479,7 @@ struct TransferLane {
     stream: CudaStream,
 }
 
-/// Opaque borrowed reference to an [`crate::Engine`]'s primary compute stream (`lane 0`) bound
+/// Opaque borrowed reference to an `Engine`'s primary compute stream (`lane 0`) bound
 /// to a specific [`StatePools`] instance, keeping raw `CUstream` handles strictly private.
 #[derive(Clone, Copy)]
 pub struct ComputeStreamRef<'a> {
@@ -490,8 +490,8 @@ pub struct ComputeStreamRef<'a> {
 /// Shared permanent fixed-address CUDA VMM state pools (merged `Paged` and merged `PerSeq`)
 /// together with a dedicated transfer stream for [`CopyPlan`] execution.
 ///
-/// Shared via `Arc<StatePools>` between [`crate::Engine`] (compute execution) and
-/// [`crate::CacheSession`] (multi-tier `VeriCache` management) so transfers and compute can
+/// Shared via `Arc<StatePools>` between `Engine` (compute execution) and
+/// `CacheSession` (multi-tier `VeriCache` management) so transfers and compute can
 /// overlap cleanly without circular ownership.
 pub struct StatePools {
     // Field drop order is critical: drain and destroy `transfer` streams/events BEFORE unmapping
@@ -521,7 +521,7 @@ impl StatePools {
         verified: &VerifiedStepGraph,
         caps: &StatePoolCapacity,
     ) -> Result<Arc<Self>, CudaError> {
-        let graph = verified.graph();
+        let graph = graph_ir(verified.graph());
         let transfer_stream = CudaStream::new(Arc::clone(&ctx))?;
         let pre_copy_event = CudaEvent::new(Arc::clone(&ctx))?;
         let post_copy_event = CudaEvent::new(Arc::clone(&ctx))?;

@@ -304,7 +304,7 @@ impl Pool {
     }
 
     /// Rolls `lease` back to a previously captured [`Checkpoint`], releasing diverged mutable
-    /// pages via [`VeriCache::free_mut`] (fenced by `in_flight` when kernels may still be
+    /// pages via `VeriCache::free_mut` (fenced by `in_flight` when kernels may still be
     /// writing) while reusing one existing writable page for any partial tail when available.
     pub fn rollback(
         &self,
@@ -500,7 +500,7 @@ impl Pool {
     }
 
     /// Explicitly aborts an active [`Lease`], scheduling stream-fenced releases via
-    /// [`VeriCache::free_mut`] for every written mutable block while immediately releasing
+    /// `VeriCache::free_mut` for every written mutable block while immediately releasing
     /// unwritten blocks and shared pins.
     pub fn abort(
         &self,

@@ -191,11 +191,11 @@ impl SpanDiffRunner for FakeSpanSide {
         program: &str,
         call_range: Range<usize>,
     ) -> Result<(), Diagnostic> {
-        let active = if self.on_b {
+        let active = graph_ir(if self.on_b {
             self.gb.graph()
         } else {
             self.ga.graph()
-        };
+        });
         let prog = active
             .program_id(program)
             .and_then(|id| active.program(id))

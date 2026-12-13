@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use makos_step::{
     BufferKind, CallArg, Diagnostic, DimExpr, LaunchAction, ModuleDecl, OpDecl, ScalarConst,
-    StepGraph, VerifiedStepGraph,
+    StepGraph, StepGraphIr, VerifiedStepGraph, graph_ir,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -50,6 +50,14 @@ pub struct RangeIoSets {
 /// Read-only `Weight`, `Staging`, and `Peer` buffers are excluded because they cannot mutate during a step.
 pub fn compute_range_io_sets(
     graph: &StepGraph,
+    program: &str,
+    range: Range<usize>,
+) -> Result<RangeIoSets, Diagnostic> {
+    compute_range_io_sets_ir(graph_ir(graph), program, range)
+}
+
+fn compute_range_io_sets_ir(
+    graph: &StepGraphIr,
     program: &str,
     range: Range<usize>,
 ) -> Result<RangeIoSets, Diagnostic> {
@@ -123,8 +131,8 @@ pub fn diff_step_graphs(
     graph_b: &VerifiedStepGraph,
     program: &str,
 ) -> Result<GraphDiffPlan, Diagnostic> {
-    let ga = graph_a.graph();
-    let gb = graph_b.graph();
+    let ga = graph_ir(graph_a.graph());
+    let gb = graph_ir(graph_b.graph());
     let prog_a = ga
         .program_id(program)
         .and_then(|id| ga.program(id))
@@ -251,8 +259,8 @@ pub fn diff_step_graphs(
 }
 
 fn emit_changed_region(
-    ga: &StepGraph,
-    gb: &StepGraph,
+    ga: &StepGraphIr,
+    gb: &StepGraphIr,
     program: &str,
     a_range: Range<usize>,
     b_range: Range<usize>,
@@ -290,10 +298,10 @@ fn emit_changed_region(
             || (0..a_range.len()).all(|offset| {
                 let ca = a_range.start + offset;
                 let cb = b_range.start + offset;
-                let wa = compute_range_io_sets(ga, program, ca..(ca + 1))
+                let wa = compute_range_io_sets_ir(ga, program, ca..(ca + 1))
                     .map(|io| io.writes)
                     .unwrap_or_default();
-                let wb = compute_range_io_sets(gb, program, cb..(cb + 1))
+                let wb = compute_range_io_sets_ir(gb, program, cb..(cb + 1))
                     .map(|io| io.writes)
                     .unwrap_or_default();
                 wa == wb
@@ -333,7 +341,7 @@ enum CanonicalDimExpr<'a> {
     Clamp(Box<CanonicalDimExpr<'a>>, u64, u64),
 }
 
-fn canonicalize_dim<'a>(graph: &'a StepGraph, expr: &'a DimExpr) -> CanonicalDimExpr<'a> {
+fn canonicalize_dim<'a>(graph: &'a StepGraphIr, expr: &'a DimExpr) -> CanonicalDimExpr<'a> {
     match expr {
         DimExpr::Const(c) => CanonicalDimExpr::Const(*c),
         DimExpr::Var(v) => {
@@ -385,7 +393,7 @@ struct CanonicalCall<'a> {
 }
 
 fn canonical_call_digest(
-    graph: &StepGraph,
+    graph: &StepGraphIr,
     call: &makos_step::CallDecl,
 ) -> Result<[u8; 32], Diagnostic> {
     let op_decl = graph.op(call.op).ok_or_else(|| {

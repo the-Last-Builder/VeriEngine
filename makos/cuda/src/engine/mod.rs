@@ -39,7 +39,7 @@ use crate::weights::{Tensors, WeightStore};
 // Public Opaque Handles (Zero String Lookup on Hot Path)
 // ============================================================================
 
-/// Resolved flat program handle valid for the active [`CompiledGraph`].
+/// Resolved flat program handle valid for the active compiled graph.
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProgramHandle {
@@ -47,7 +47,7 @@ pub struct ProgramHandle {
     index: usize,
 }
 
-/// Resolved flat buffer handle valid for the active [`CompiledGraph`].
+/// Resolved flat buffer handle valid for the active compiled graph.
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BufferHandle {
@@ -55,7 +55,7 @@ pub struct BufferHandle {
     index: usize,
 }
 
-/// Resolved flat dynamic-variable handle valid for the active [`CompiledGraph`].
+/// Resolved flat dynamic-variable handle valid for the active compiled graph.
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct VarHandle {
@@ -63,8 +63,8 @@ pub struct VarHandle {
     pub(super) index: usize,
 }
 
-/// In-flight GPU step handle returned by [`Engine::enqueue`] / [`Engine::enqueue_handles`]
-/// and consumed by [`Engine::synchronize`].
+/// In-flight GPU step handle returned by [`Engine`] `enqueue` / `enqueue_handles`
+/// and consumed by `synchronize`.
 ///
 /// Dropping a `PendingStep` releases its event-slot reservation using pure host atomics (zero
 /// CUDA Driver API calls, keeping monitoring/drop threads safe during ahead-of-time launch).
@@ -138,7 +138,7 @@ impl Engine {
         config: EngineConfig,
     ) -> Result<Self, CudaError> {
         let ctx = Arc::clone(state_pools.context());
-        let effective_ranks = config.ranks.for_groups(&verified.graph().groups)?;
+        let effective_ranks = config.ranks.validate_for_graph(verified.graph())?;
         let weights = WeightStore::allocate_and_load_bound(
             Arc::clone(&ctx),
             &state_pools,
@@ -225,7 +225,7 @@ impl Engine {
         tensors: &dyn Tensors,
         ranks: &RankAssignment,
     ) -> Result<(), CudaError> {
-        let effective_ranks = ranks.for_groups(&self.compiled.graph.groups)?;
+        let effective_ranks = ranks.validate_for_graph(&self.compiled.graph)?;
         self.executor.synchronize_all_lanes()?;
         self.weights
             .refresh_bound_in_place(&self.state_pools, tensors, &effective_ranks)?;
@@ -258,7 +258,7 @@ impl Engine {
         &self.state_pools
     }
 
-    /// Clones a shared `Arc<StatePools>` handle for [`crate::CacheSession`] and concurrent transfer ops.
+    /// Clones a shared `Arc<StatePools>` handle for `CacheSession` and concurrent transfer ops.
     pub fn state_pools_arc(&self) -> Arc<StatePools> {
         Arc::clone(&self.state_pools)
     }
@@ -273,14 +273,14 @@ impl Engine {
         &self.compiled.graph
     }
 
-    /// Monotonic generation counter incremented on every [`Engine::swap_graph`] hot swap.
+    /// Monotonic generation counter incremented on every [`Self::swap_graph`] hot swap.
     #[must_use]
     pub fn active_graph_generation(&self) -> u64 {
         self.compiled.generation
     }
 
     /// Opaque reference to this engine's primary compute stream (`lane 0`) for
-    /// [`crate::CacheSession::register_compute_stream`] and [`StatePools::apply_copy_plan_async`].
+    /// `CacheSession::register_compute_stream` and [`StatePools::apply_copy_plan_async`].
     pub fn compute_stream_ref(&self) -> ComputeStreamRef<'_> {
         ComputeStreamRef {
             state_pools: &self.state_pools,

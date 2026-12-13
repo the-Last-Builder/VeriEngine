@@ -17,7 +17,7 @@ use super::types::PoolError;
 // Immutable Prefix Chain Nodes Backed by VeriCache BlockRef
 // ============================================================================
 
-/// Immutable, reference-counted prefix-chain node backed directly by a [`vericache::BlockRef`].
+/// Immutable, reference-counted prefix-chain node backed directly by a `VeriCache` `BlockRef`.
 ///
 /// Once constructed, the underlying physical page is permanently read-only (either `Sealing`
 /// in flight on a compute/transfer stream or `Published` in the `VeriCache` catalog). Dropping
@@ -55,17 +55,17 @@ impl PageNode {
         })
     }
 
-    /// Physical page identifier (`0..total_pages`) owned by this node's [`BlockRef`].
+    /// Physical page identifier (`0..total_pages`) owned by this node's `BlockRef`.
     pub fn page_id(&self) -> u32 {
         self.block.slot_index()
     }
 
-    /// Content-addressed [`ObjectKey`] under which this page was frozen.
+    /// Content-addressed `ObjectKey` under which this page was frozen.
     pub fn key(&self) -> ObjectKey {
         self.block.key()
     }
 
-    /// Underlying [`vericache::BlockRef`] pinning this page in `VeriCache`.
+    /// Underlying `BlockRef` pinning this page in `VeriCache`.
     pub fn block(&self) -> &BlockRef {
         &self.block
     }
@@ -80,7 +80,7 @@ impl PageNode {
         self.block.state() == BlockState::Sealing
     }
 
-    /// Lifetime-pinned [`EventFence`] guarding reads from this page while `Sealing`,
+    /// Lifetime-pinned `EventFence` guarding reads from this page while `Sealing`,
     /// or `None` once `Published` (or on CPU-only runtimes).
     pub fn ready_fence(&self) -> Option<EventFence> {
         self.block.ready_fence()
@@ -224,7 +224,7 @@ impl Checkpoint {
         self.chain.as_ref().map_or(0, |n| n.depth())
     }
 
-    /// Returns `true` iff every [`PageNode`] and optional per-sequence [`BlockRef`] in this
+    /// Returns `true` iff every [`PageNode`] and optional per-sequence `BlockRef` in this
     /// checkpoint has retired its write fence and entered the `VeriCache` catalog (`Published`).
     ///
     /// Cross-node P/D handoff MUST wait until `is_published()` returns `true`. Local sharing via
@@ -244,7 +244,7 @@ impl Checkpoint {
         self.slot.as_ref().map(BlockRef::slot_index)
     }
 
-    /// Underlying [`vericache::BlockRef`] pinning the per-sequence state slot, if any.
+    /// Underlying `BlockRef` pinning the per-sequence state slot, if any.
     pub fn slot_block(&self) -> Option<&BlockRef> {
         self.slot.as_ref()
     }

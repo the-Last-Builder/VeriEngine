@@ -17,13 +17,13 @@ use makos_model_package_template::{
     ToyModelPackage, ToyOracle, ToyWeights, pack_page_tables,
 };
 use makos_testing::opt::{
-    GraphRoleBindings, OpCandidate, ProfileKind, apply_patch, compile_recipe, load_recipe_file,
-    resolve_profile,
+    GraphRoleBindings, OpCandidate, ProfileKind, apply_patch, compile_recipe, graph_state_kinds,
+    load_recipe_file, program_call_schedule, resolve_profile,
 };
 use makos_testing::pool::{
-    ExternalStream, KeyNamespace, Lease, PAGED_ARENA, PER_SEQ_ARENA, Pool, PoolConfig,
+    KeyNamespace, Lease, PAGED_ARENA, PER_SEQ_ARENA, Pool, PoolConfig, close_cpu_test_cache,
     evict_and_reclaim_cpu_dram, layout_fingerprint, open_cpu_test_cache, recommended_frame_size,
-    recommended_per_seq_frame_size, state_specs_from_graph,
+    recommended_per_seq_frame_size, register_cpu_test_stream, state_specs_from_graph,
 };
 
 #[test]
@@ -45,9 +45,7 @@ fn toy_model_passes_cpu_vericache_pool_and_oracle_gate() {
 
     let mut cache = open_cpu_test_cache(frame_size, 16, Some((per_seq_frame_size, 4)))
         .expect("open CPU VeriCache");
-    let s0 = cache
-        .register_stream(ExternalStream::new(0x1000).unwrap())
-        .unwrap();
+    let s0 = register_cpu_test_stream(&mut cache, 0x1000).unwrap();
     let (mut lease_a, plan_a) = pool.lease(&mut cache, 16).unwrap();
     assert!(lease_a.slot_id().unwrap() >= 1);
     oracle.apply_state_copies(&plan_a.page_copies, plan_a.slot_copy, &plan_a.zero_slots);
@@ -117,7 +115,7 @@ fn toy_model_passes_cpu_vericache_pool_and_oracle_gate() {
     evict_and_reclaim_cpu_dram(&mut cache, &[PAGED_ARENA, PER_SEQ_ARENA]);
     assert_eq!(pool.stats(&cache).free_pages, 16);
     assert_eq!(pool.stats(&cache).free_slots, 3);
-    cache.shutdown().unwrap();
+    close_cpu_test_cache(cache).unwrap();
 }
 
 #[test]
@@ -161,15 +159,12 @@ fn toy_model_profiles_resolve_project_and_pass_cli_verify() {
     assert_eq!(projected.step_programs.len(), 1);
 
     let specs = state_specs_from_graph(&default_graph);
-    assert_eq!(
-        specs.len(),
-        resolved_opt.verified_graph.graph().states.len()
-    );
+    let opt_states = graph_state_kinds(resolved_opt.verified_graph.graph());
+    assert_eq!(specs.len(), opt_states.len());
     for spec in &specs {
-        let g = resolved_opt.verified_graph.graph();
-        let decl = g
-            .state_id(spec.name())
-            .and_then(|id| g.state(id))
+        let actual_kind = opt_states
+            .get(spec.name())
+            .copied()
             .expect("state spec must exist in StepGraph");
         let expected_kind = match spec {
             StateSpec::Paged {
@@ -184,7 +179,7 @@ fn toy_model_profiles_resolve_project_and_pass_cli_verify() {
                 bytes_per_seq: *bytes_per_seq,
             },
         };
-        assert_eq!(decl.kind, expected_kind);
+        assert_eq!(actual_kind, expected_kind);
     }
 
     // Pure-CPU `makos verify` CLI pass without `--check-artifacts`.
@@ -251,13 +246,9 @@ fn kernel_and_step_graph_template_artifacts_validate_against_real_ir_and_verifie
     .expect("compile templates/step-graph/recipes/optimize.toml");
     verify_swap_graph_compatible(verified_starter.graph(), compiled.graph())
         .expect("compiled step-graph recipe must stay swap_graph compatible");
-    let fwd = compiled
-        .graph()
-        .program_id("forward")
-        .and_then(|id| compiled.graph().program(id))
-        .expect("forward program");
-    assert_eq!(fwd.calls[1].lane, 1);
-    assert_eq!(fwd.calls[2].after, vec![CallId(1)]);
+    let fwd_schedule = program_call_schedule(compiled.graph(), "forward").expect("forward program");
+    assert_eq!(fwd_schedule[1].1, 1);
+    assert_eq!(fwd_schedule[2].2, vec![CallId(1)]);
 
     for prof_name in ["reference.toml", "optimized.toml", "batch_invariant.toml"] {
         let prof_path = sg_dir.join("profiles").join(prof_name);

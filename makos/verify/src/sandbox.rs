@@ -13,8 +13,8 @@ use makos_opt::{OpCandidate, apply_patch};
 use makos_step::{
     Access, BufId, BufferDecl, BufferKind, CallArg, CallDecl, CallId, DType, Diagnostic, DimExpr,
     GroupId, LaunchAction, LaunchSpec, ModuleId, OpDecl, OpId, ParamKind, ProgramDecl, ProgramKind,
-    StateId, StateShardDecl, StepGraph, VarId, VerifiedStepGraph, VerifyErrors, bf16_to_f32,
-    f16_to_f32, verify,
+    StateId, StateShardDecl, StepGraph, StepGraphIr, VarId, VerifiedStepGraph, VerifyErrors,
+    bf16_to_f32, collect_dim_vars, f16_to_f32, from_graph_ir, graph_ir, verify,
 };
 
 /// Result classification returned by the sandbox supervisor after executing a worker subprocess.
@@ -116,7 +116,7 @@ pub fn build_isolated_op_probe_graph(
     candidate: &OpCandidate,
 ) -> Result<IsolatedOpProbe, VerifyErrors> {
     let spliced_verified = apply_patch(base, &candidate.op, &candidate.patch)?;
-    let spliced = spliced_verified.graph();
+    let spliced = graph_ir(spliced_verified.graph());
     let target_op_name = candidate.op.clone();
 
     let Some(op_id) = spliced.op_id(&target_op_name) else {
@@ -190,10 +190,10 @@ pub fn build_isolated_op_probe_graph(
     for arg in &call.args {
         match arg {
             CallArg::Buffer { buf, byte_offset } => {
-                byte_offset.collect_vars(&mut used_vars);
+                collect_dim_vars(byte_offset, &mut used_vars);
                 if let Some(orig) = spliced.buf(*buf) {
                     for dim in &orig.shape {
-                        dim.collect_vars(&mut used_vars);
+                        collect_dim_vars(dim, &mut used_vars);
                     }
                     if let BufferKind::Peer { group } = orig.kind {
                         used_groups.insert(group);
@@ -201,7 +201,7 @@ pub fn build_isolated_op_probe_graph(
                 }
             }
             CallArg::State { state, byte_offset } => {
-                byte_offset.collect_vars(&mut used_vars);
+                collect_dim_vars(byte_offset, &mut used_vars);
                 if let Some(st) = spliced.state(*state)
                     && let Some(sh) = st.shard
                 {
@@ -213,12 +213,12 @@ pub fn build_isolated_op_probe_graph(
                     }
                 }
             }
-            CallArg::Dim(expr) => expr.collect_vars(&mut used_vars),
+            CallArg::Dim(expr) => collect_dim_vars(expr, &mut used_vars),
             CallArg::Const(_) => {}
         }
     }
 
-    let mut probe = StepGraph::default();
+    let mut probe = StepGraphIr::default();
 
     // Populate vars.
     let mut var_map: BTreeMap<VarId, VarId> = BTreeMap::new();
@@ -378,7 +378,7 @@ pub fn build_isolated_op_probe_graph(
         }],
     });
 
-    let verified_graph = verify(probe)?;
+    let verified_graph = verify(from_graph_ir(probe))?;
     Ok(IsolatedOpProbe {
         op_name: target_op_name,
         program_name,
@@ -555,13 +555,14 @@ mod tests {
                     target_sm: "sm_90a".to_owned(),
                 }],
                 locals: Vec::new(),
-                launches: base.ops[0].launches.clone(),
+                launches: graph_ir(&base).ops[0].launches.clone(),
             },
         };
 
         let probe = build_isolated_op_probe_graph(&base, &cand).expect("probe builds");
         // Verify zero Weight or Staging buffers exist in the isolated probe.
-        for b in &probe.verified_graph.graph().buffers {
+        let probe_ir = graph_ir(probe.verified_graph.graph());
+        for b in &probe_ir.buffers {
             assert!(!matches!(
                 b.kind,
                 BufferKind::Weight { .. } | BufferKind::Staging
@@ -569,7 +570,7 @@ mod tests {
         }
         let in_x_id = probe.verified_graph.graph().buf_id("in_x").unwrap();
         assert_eq!(
-            probe.verified_graph.graph().buffers[in_x_id.index()].kind,
+            probe_ir.buffers[in_x_id.index()].kind,
             BufferKind::Io(Access::In)
         );
         assert_eq!(boundary_var_assignments(&probe.var_maxes).len(), 3);

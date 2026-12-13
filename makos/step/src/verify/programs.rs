@@ -6,7 +6,8 @@ use std::collections::BTreeSet;
 use crate::ir::{
     Access, BufId, BufferDecl, BufferKind, CallArg, CallDecl, DType, Diagnostic, DimExpr,
     KernelArg, LaunchAction, OpDecl, OpResource, ParamKind, ProgramDecl, ProgramId, ProgramKind,
-    ResourceSlice, StateId, TensorMapDecl, VarDecl, WeightOrigin,
+    ResourceSlice, StateId, TensorMapDecl, VarDecl, WeightOrigin, max_dim_bound, min_dim_bound,
+    substitute_dim_params,
 };
 use crate::schedule::ScheduleAnalysis;
 
@@ -262,7 +263,7 @@ impl<'a> VerifyCtx<'a> {
                     ));
                 }
                 let max_off = self.check_graph_expr(&format!("{subject}.byte_offset"), byte_offset);
-                let min_off = byte_offset.min_bound(&self.graph.vars).ok();
+                let min_off = min_dim_bound(byte_offset, &self.graph.vars).ok();
                 if let (Some(min_o), Some(max_o)) = (min_off, max_off) {
                     *out_buf_info = Some(ParamBufBinding {
                         buf: *buf,
@@ -549,14 +550,13 @@ impl<'a> VerifyCtx<'a> {
         let mut local_max_bytes: Vec<Option<u64>> = Vec::with_capacity(op.locals.len());
         for (l_idx, local) in op.locals.iter().enumerate() {
             let total_expr = DimExpr::product(&local.shape);
-            let sub = total_expr
-                .substitute_params(dim_bindings)
+            let sub = substitute_dim_params(&total_expr, dim_bindings)
                 .ok()
                 .and_then(|e| {
                     if matches!(prog_kind, ProgramKind::Init) && !e.is_const() {
                         None
                     } else {
-                        e.max_bound(&self.graph.vars).ok()
+                        max_dim_bound(&e, &self.graph.vars).ok()
                     }
                 })
                 .and_then(|elems| local.dtype.bytes_for_elements(elems));
@@ -584,7 +584,7 @@ impl<'a> VerifyCtx<'a> {
         }
         if let Some(p_idx) = when_param
             && let Some(Some(bound_expr)) = dim_bindings.get(p_idx.index())
-            && let Ok(p_max) = bound_expr.max_bound(&self.graph.vars)
+            && let Ok(p_max) = max_dim_bound(bound_expr, &self.graph.vars)
             && !when_ranges.is_empty()
         {
             when_ranges.sort_unstable();
@@ -631,8 +631,8 @@ impl<'a> VerifyCtx<'a> {
                 } => {
                     let limits = [MAX_GRID_DIM_X, MAX_GRID_DIM_YZ, MAX_GRID_DIM_YZ];
                     for (axis, g_expr) in grid.iter().enumerate() {
-                        if let Ok(sub) = g_expr.substitute_params(dim_bindings) {
-                            if let Ok(max_g) = sub.max_bound(&self.graph.vars)
+                        if let Ok(sub) = substitute_dim_params(g_expr, dim_bindings) {
+                            if let Ok(max_g) = max_dim_bound(&sub, &self.graph.vars)
                                 && max_g > limits[axis]
                             {
                                 self.errors.push(Diagnostic::verify(
@@ -642,7 +642,7 @@ impl<'a> VerifyCtx<'a> {
                                     "grid dimension upper bound exceeds CUDA hardware limit",
                                 ));
                             }
-                            if let Ok(min_g) = sub.min_bound(&self.graph.vars)
+                            if let Ok(min_g) = min_dim_bound(&sub, &self.graph.vars)
                                 && min_g == 0
                             {
                                 self.errors.push(Diagnostic::verify(
@@ -654,8 +654,8 @@ impl<'a> VerifyCtx<'a> {
                             }
                         }
                     }
-                    if let Ok(sub) = shared_mem.substitute_params(dim_bindings)
-                        && let Err(err) = sub.max_bound(&self.graph.vars)
+                    if let Ok(sub) = substitute_dim_params(shared_mem, dim_bindings)
+                        && let Err(err) = max_dim_bound(&sub, &self.graph.vars)
                     {
                         self.errors.push(Diagnostic::verify(
                             format!("{l_subj}.shared_mem"),
@@ -681,18 +681,15 @@ impl<'a> VerifyCtx<'a> {
                 LaunchAction::Gemm {
                     a, b, d, m, n, k, ..
                 } => {
-                    let m_max = m
-                        .substitute_params(dim_bindings)
+                    let m_max = substitute_dim_params(m, dim_bindings)
                         .ok()
-                        .and_then(|e| e.max_bound(&self.graph.vars).ok());
-                    let n_max = n
-                        .substitute_params(dim_bindings)
+                        .and_then(|e| max_dim_bound(&e, &self.graph.vars).ok());
+                    let n_max = substitute_dim_params(n, dim_bindings)
                         .ok()
-                        .and_then(|e| e.max_bound(&self.graph.vars).ok());
-                    let k_max = k
-                        .substitute_params(dim_bindings)
+                        .and_then(|e| max_dim_bound(&e, &self.graph.vars).ok());
+                    let k_max = substitute_dim_params(k, dim_bindings)
                         .ok()
-                        .and_then(|e| e.max_bound(&self.graph.vars).ok());
+                        .and_then(|e| max_dim_bound(&e, &self.graph.vars).ok());
                     let mut a_bytes = None;
                     let mut b_bytes = None;
                     let mut d_bytes = None;
@@ -784,10 +781,9 @@ impl<'a> VerifyCtx<'a> {
                 LaunchAction::Collective {
                     src, dst, count, ..
                 } => {
-                    let c_max = count
-                        .substitute_params(dim_bindings)
+                    let c_max = substitute_dim_params(count, dim_bindings)
                         .ok()
-                        .and_then(|sub| sub.max_bound(&self.graph.vars).ok());
+                        .and_then(|sub| max_dim_bound(&sub, &self.graph.vars).ok());
                     let src_bytes = c_max.filter(|&c| c > 0).and_then(|c| {
                         resource_dtype(op, src.resource).and_then(|dt| dt.bytes_for_elements(c))
                     });
@@ -938,8 +934,8 @@ impl<'a> VerifyCtx<'a> {
                 });
             }
             KernelArg::Dim { expr, dtype } => {
-                if let Ok(sub) = expr.substitute_params(bounds.dim_bindings)
-                    && let Ok(max_val) = sub.max_bound(&self.graph.vars)
+                if let Ok(sub) = substitute_dim_params(expr, bounds.dim_bindings)
+                    && let Ok(max_val) = max_dim_bound(&sub, &self.graph.vars)
                     && let Some(max_int) = dtype.max_int_value()
                     && max_val > max_int
                 {
@@ -1017,11 +1013,9 @@ impl<'a> VerifyCtx<'a> {
         required_bytes: u64,
         bounds: CallBoundsCtx<'_>,
     ) {
-        let Some(launch_off) = slice
-            .byte_offset
-            .substitute_params(bounds.dim_bindings)
+        let Some(launch_off) = substitute_dim_params(&slice.byte_offset, bounds.dim_bindings)
             .ok()
-            .and_then(|e| e.max_bound(&self.graph.vars).ok())
+            .and_then(|e| max_dim_bound(&e, &self.graph.vars).ok())
         else {
             return;
         };
@@ -1137,9 +1131,9 @@ fn slice_launch_interval(
     if required_bytes == 0 {
         return None;
     }
-    let sub = slice.byte_offset.substitute_params(dim_bindings).ok()?;
-    let min_off = sub.min_bound(vars).ok()?;
-    let max_off = sub.max_bound(vars).ok()?;
+    let sub = substitute_dim_params(&slice.byte_offset, dim_bindings).ok()?;
+    let min_off = min_dim_bound(&sub, vars).ok()?;
+    let max_off = max_dim_bound(&sub, vars).ok()?;
     let max_end = max_off.checked_add(required_bytes)?;
     Some(ExactByteInterval {
         min_start: min_off,

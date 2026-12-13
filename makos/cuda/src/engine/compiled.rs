@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use makos_step::{BufferKind, DType, DimExpr, ProgramKind, ScalarConst};
+use makos_step::{BufferKind, DType, DimExpr, ProgramKind, ScalarConst, encode_scalar_le_bytes};
 
 use crate::error::CudaError;
 use crate::sys::{
@@ -821,7 +821,7 @@ impl ArgStorage {
                 }
                 CompiledArg::Const(val) => {
                     let mut raw = [0u8; 8];
-                    let w = val.write_le_bytes(&mut raw);
+                    let w = encode_scalar_le_bytes(*val, &mut raw);
                     values.push(arg_value_from_le_bytes(raw, w, "kernel_arg.const")?);
                 }
                 CompiledArg::Pack {
@@ -916,7 +916,7 @@ pub(super) fn write_packed_field(
         }
         CompiledArg::Const(val) => {
             let mut raw = [0u8; 8];
-            let w = val.write_le_bytes(&mut raw);
+            let w = encode_scalar_le_bytes(*val, &mut raw);
             if width_bytes != w {
                 return Err(CudaError::verify(
                     "pack.const",

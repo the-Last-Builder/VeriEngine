@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use makos::step::{DType, Diagnostic};
+use makos::Diagnostic;
+use makos::step::DType;
 use makos::weights::{ShardAxis, WeightBind, WeightBindings, WeightShard, write_safetensors};
 
 use crate::config::ToyModelConfig;

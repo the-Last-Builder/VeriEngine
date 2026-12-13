@@ -11,7 +11,7 @@ use makos_step::{Diagnostic, VerifiedStepGraph};
 use makos_verify::{
     BatchInvariantConfig, CommandReport, CorpusTier, FactLine, LogitsEvalConfig, RecordConfig,
     RecordSampling, Verdict, evaluate_batch_invariant, evaluate_logits, load_corpus_with_extra,
-    read_logits_baseline, record_baseline, write_logits_baseline,
+    logits_eval_command_report, read_logits_baseline, record_baseline, write_logits_baseline,
 };
 
 use crate::ModelTokenizer;
@@ -302,7 +302,7 @@ pub(super) fn exec_logits_check(
         },
     )?;
 
-    let mut cmd_rep = eval_report.into_command_report(None);
+    let mut cmd_rep = logits_eval_command_report(eval_report, None);
     cmd_rep.facts.insert(
         0,
         FactLine::new("baseline_file", None)

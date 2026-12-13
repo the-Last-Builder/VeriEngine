@@ -69,11 +69,6 @@ impl RunningServer {
         self.addr
     }
 
-    /// Reference to the underlying [`ServeEngine`] for state and capability inspection.
-    pub fn serve_engine(&self) -> &ServeEngine {
-        &self.engine
-    }
-
     /// Most recently observed scheduler metrics snapshot.
     pub fn metrics(&self) -> makos_contract::SchedulerMetrics {
         self.engine.metrics()
@@ -106,7 +101,7 @@ impl RunningServer {
 /// [`Scheduler`].
 ///
 /// The server shuts down cleanly on either [`RunningServer::shutdown`] or an unrecoverable
-/// [`makos_contract::FatalEngineError`] from the scheduler.
+/// `FatalEngineError` from the scheduler.
 pub fn start_server_with_scheduler<S: Scheduler + Send + 'static>(
     listener: TcpListener,
     scheduler: S,
@@ -115,6 +110,23 @@ pub fn start_server_with_scheduler<S: Scheduler + Send + 'static>(
 ) -> Result<RunningServer, ServeError> {
     let handle = spawn_scheduler(scheduler);
     start_server_with_handle(listener, handle, frontend, config)
+}
+
+/// Binds a TCP listener on `addr` and starts an OpenAI-compatible HTTP/SSE server in the
+/// background backed by any [`Scheduler`].
+///
+/// The server shuts down cleanly on either [`RunningServer::shutdown`] or an unrecoverable
+/// `FatalEngineError` from the scheduler.
+pub async fn start_server_on_addr<S: Scheduler + Send + 'static>(
+    addr: SocketAddr,
+    scheduler: S,
+    frontend: Arc<TextFrontend>,
+    config: ServeConfig,
+) -> Result<RunningServer, ServeError> {
+    let listener = TcpListener::bind(addr).await.map_err(|err| {
+        ServeError::config(format!("failed to bind HTTP listener on {addr}: {err}"))
+    })?;
+    start_server_with_scheduler(listener, scheduler, frontend, config)
 }
 
 /// Starts an OpenAI-compatible HTTP/SSE server in the background on `listener` backed by an

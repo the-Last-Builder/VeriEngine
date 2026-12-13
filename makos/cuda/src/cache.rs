@@ -354,23 +354,23 @@ where
         res
     }
 
-    /// Shared pass-through reference to the underlying [`VeriCache`] for `makos_pool::Pool` queries.
+    /// Shared pass-through reference to the underlying `VeriCache` for `Pool` queries.
     pub fn cache(&self) -> &VeriCache {
         self.managed.core()
     }
 
-    /// Mutable pass-through reference to the underlying [`VeriCache`] for `makos_pool::Pool`
-    /// operations (keeps policy event state coherent via [`ManagedCache::core_mut`]).
+    /// Mutable pass-through reference to the underlying `VeriCache` for `Pool`
+    /// operations (keeps policy event state coherent via `ManagedCache::core_mut`).
     pub fn cache_mut(&mut self) -> &mut VeriCache {
         self.managed.core_mut()
     }
 
-    /// Shared reference to the policy-managed [`ManagedCache`] wrapper.
+    /// Shared reference to the policy-managed `ManagedCache` wrapper.
     pub fn managed(&self) -> &ManagedCache<E, T, L, I> {
         &self.managed
     }
 
-    /// Mutable reference to the policy-managed [`ManagedCache`] wrapper.
+    /// Mutable reference to the policy-managed `ManagedCache` wrapper.
     pub fn managed_mut(&mut self) -> &mut ManagedCache<E, T, L, I> {
         &mut self.managed
     }
@@ -425,8 +425,8 @@ where
         pool_probe_local(self.cache(), arena, keys)
     }
 
-    /// Registers an [`crate::Engine`]'s primary compute lane (`lane 0`) with this session without
-    /// exposing raw `CUstream` handles outside `makos-cuda`.
+    /// Registers an `Engine`'s primary compute lane (`lane 0`) with this session without
+    /// exposing raw `CUstream` handles outside the CUDA runtime.
     pub fn register_compute_stream(
         &mut self,
         compute_stream: ComputeStreamRef<'_>,
@@ -465,7 +465,7 @@ where
             .map_err(cache_error)
     }
 
-    /// Records a compute-stream read watermark on every source [`makos_pool::BlockRef`] pinned
+    /// Records a compute-stream read watermark on every source `BlockRef` pinned
     /// inside `plan` so D2D copy sources remain protected under Observed Reclamation.
     pub fn record_copy_plan_reads(
         &mut self,
