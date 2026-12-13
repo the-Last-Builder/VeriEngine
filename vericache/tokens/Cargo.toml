@@ -1,0 +1,18 @@
+[package]
+name = "vericache-tokens"
+version.workspace = true
+edition.workspace = true
+description = "Axiomatic happens-before history, race freedom, read-returns-last-write, write-once bindings, and tokenized state machine for VeriCache."
+
+[package.metadata.verus]
+verify = true
+
+[lib]
+name = "vericache_tokens"
+
+[dependencies]
+vstd.workspace = true
+verus_state_machines_macros.workspace = true
+
+[lints]
+workspace = true
