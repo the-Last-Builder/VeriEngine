@@ -5,9 +5,9 @@
 
 use super::alu::{EvalCtx, RegState, read_store_operand, try_execute_alu, write_loaded_operand};
 use super::memory::{
-    AtomicAccess, GlobalMemory, ResolvedTensorMap, SMEM_GENERIC_BASE, SmemState, TMAP_HANDLE_BASE,
-    decode_smem_addr, eval_cvta, eval_mapa, eval_smem_addr_u32, execute_atomic_or_red,
-    has_shared_modifier, req_op, req_reg,
+    AtomicAccess, AtomicOutcome, GlobalMemory, ResolvedTensorMap, SMEM_GENERIC_BASE, SmemState,
+    TMAP_HANDLE_BASE, decode_smem_addr, eval_cvta, eval_mapa, eval_smem_addr_u32,
+    execute_atomic_or_red, has_shared_modifier, req_op, req_reg,
 };
 use super::tma::{
     CpAsyncState, TmaCtaState, TmaThreadView, execute_cp_async, execute_cp_async_bulk,
@@ -25,9 +25,8 @@ use crate::ptx::normalize::normalize_entry;
 use crate::spec::{LaunchBinding, OpSpec};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub use super::memory::{
-    SimConfig, SimError, SimErrorKind, SimOutput, SimTensorMap, apply_tma_swizzle,
-    build_sim_tensor_maps,
+use super::memory::{
+    SimConfig, SimError, SimErrorKind, SimOutput, SimTensorMap, build_sim_tensor_maps,
 };
 
 /// Immutable per-CTA execution context pairing operand evaluation with parameter/label tables.
@@ -58,6 +57,262 @@ struct ClusterState {
     tmas: Vec<TmaCtaState>,
 }
 
+/// Concrete global-memory byte access recorded during traced simulation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimGlobalAccess {
+    pub buf_name: String,
+    pub byte_offset: u64,
+    pub access_bytes: u32,
+    pub is_write: bool,
+    pub is_atomic: bool,
+    pub cta: [u32; 3],
+    pub tid: [u32; 3],
+}
+
+/// Concrete shared-memory byte access recorded during traced simulation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimSharedAccess {
+    pub symbol: String,
+    pub byte_offset: u64,
+    pub access_bytes: u32,
+    pub is_write: bool,
+    pub epoch: u32,
+    pub cta: [u32; 3],
+    pub tid: [u32; 3],
+}
+
+/// Read-only execution trace emitted by `simulate_grid_traced` and its spec/tensor-map variants.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SimTrace {
+    pub global_accesses: Vec<SimGlobalAccess>,
+    pub shared_accesses: Vec<SimSharedAccess>,
+    pub loop_backedge_counts: BTreeMap<usize, u64>,
+    pub uninitialized_shared_reads: Vec<SimSharedAccess>,
+}
+
+struct SmemInitTracker {
+    visible_all: Vec<bool>,
+    local_writer: Vec<Option<usize>>,
+    cluster_sync_written: Vec<bool>,
+}
+
+impl SmemInitTracker {
+    fn new(size: usize) -> Self {
+        Self {
+            visible_all: vec![false; size],
+            local_writer: vec![None; size],
+            cluster_sync_written: vec![false; size],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct MbarKey {
+    cta: usize,
+    offset: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingSmemSpan {
+    target_cta: usize,
+    start: usize,
+    end: usize,
+}
+
+pub(super) struct TraceRecorder {
+    trace: SimTrace,
+    smem_regions: Vec<(usize, usize, String)>,
+    cta_epochs: Vec<u32>,
+    cta_smem_init: Vec<SmemInitTracker>,
+    /// Async shared-memory write spans pending completion on a specific `(cta, offset)` mbarrier.
+    mbar_pending: BTreeMap<MbarKey, Vec<PendingSmemSpan>>,
+}
+
+impl TraceRecorder {
+    fn new(smem_regions: Vec<(usize, usize, String)>) -> Self {
+        Self {
+            trace: SimTrace::default(),
+            smem_regions,
+            cta_epochs: Vec::new(),
+            cta_smem_init: Vec::new(),
+            mbar_pending: BTreeMap::new(),
+        }
+    }
+
+    fn reset_cluster(&mut self, n_ctas: usize, smem_alloc_bytes: usize) {
+        self.cta_epochs = vec![0u32; n_ctas];
+        self.cta_smem_init = (0..n_ctas)
+            .map(|_| SmemInitTracker::new(smem_alloc_bytes))
+            .collect();
+        self.mbar_pending.clear();
+    }
+
+    fn resolve_smem_symbol(&self, off: usize) -> (String, u64) {
+        for (start, end, name) in &self.smem_regions {
+            if off >= *start && off < *end {
+                return (name.clone(), (off - *start) as u64);
+            }
+        }
+        ("<smem>".to_string(), off as u64)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_global(
+        &mut self,
+        buf_name: &str,
+        byte_offset: u64,
+        access_bytes: u32,
+        is_write: bool,
+        is_atomic: bool,
+        cta: [u32; 3],
+        tid: [u32; 3],
+    ) {
+        self.trace.global_accesses.push(SimGlobalAccess {
+            buf_name: buf_name.to_string(),
+            byte_offset,
+            access_bytes,
+            is_write,
+            is_atomic,
+            cta,
+            tid,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_shared_write(
+        &mut self,
+        target_cta: usize,
+        off: usize,
+        len: usize,
+        writer_cta: usize,
+        writer_tidx: usize,
+        async_mbar: Option<(usize, usize)>,
+        cta: [u32; 3],
+        tid: [u32; 3],
+    ) {
+        let end = off.saturating_add(len);
+        if let Some((mb_cta, mb_off)) = async_mbar {
+            self.mbar_pending
+                .entry(MbarKey {
+                    cta: mb_cta,
+                    offset: mb_off,
+                })
+                .or_default()
+                .push(PendingSmemSpan {
+                    target_cta,
+                    start: off,
+                    end,
+                });
+        } else if let Some(tracker) = self.cta_smem_init.get_mut(target_cta) {
+            if target_cta != writer_cta {
+                if let Some(slice) = tracker.cluster_sync_written.get_mut(off..end) {
+                    slice.fill(true);
+                }
+            } else if let Some(slice) = tracker.local_writer.get_mut(off..end) {
+                slice.fill(Some(writer_tidx));
+            }
+        }
+        let (symbol, rel_off) = self.resolve_smem_symbol(off);
+        let epoch = self.cta_epochs.get(target_cta).copied().unwrap_or(0);
+        self.trace.shared_accesses.push(SimSharedAccess {
+            symbol,
+            byte_offset: rel_off,
+            access_bytes: len as u32,
+            is_write: true,
+            epoch,
+            cta,
+            tid,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_shared_read(
+        &mut self,
+        target_cta: usize,
+        off: usize,
+        len: usize,
+        reader_cta: usize,
+        reader_tidx: usize,
+        cta: [u32; 3],
+        tid: [u32; 3],
+    ) {
+        let mut uninit = false;
+        if let Some(tracker) = self.cta_smem_init.get(target_cta) {
+            let end = off.saturating_add(len);
+            for b in off..end {
+                let vis = tracker.visible_all.get(b).copied().unwrap_or(false);
+                let same_th = target_cta == reader_cta
+                    && tracker.local_writer.get(b).copied().flatten() == Some(reader_tidx);
+                if !vis && !same_th {
+                    uninit = true;
+                    break;
+                }
+            }
+        }
+        let (symbol, rel_off) = self.resolve_smem_symbol(off);
+        let epoch = self.cta_epochs.get(target_cta).copied().unwrap_or(0);
+        let acc = SimSharedAccess {
+            symbol,
+            byte_offset: rel_off,
+            access_bytes: len as u32,
+            is_write: false,
+            epoch,
+            cta,
+            tid,
+        };
+        if uninit {
+            self.trace.uninitialized_shared_reads.push(acc.clone());
+        }
+        self.trace.shared_accesses.push(acc);
+    }
+
+    fn on_cta_barrier(&mut self, c_idx: usize, is_cluster: bool) {
+        if let Some(ep) = self.cta_epochs.get_mut(c_idx) {
+            *ep = ep.saturating_add(1);
+        }
+        if let Some(tracker) = self.cta_smem_init.get_mut(c_idx) {
+            for i in 0..tracker.visible_all.len() {
+                if tracker.local_writer[i].is_some()
+                    || (is_cluster && tracker.cluster_sync_written[i])
+                {
+                    tracker.visible_all[i] = true;
+                    tracker.local_writer[i] = None;
+                    if is_cluster {
+                        tracker.cluster_sync_written[i] = false;
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_mbarrier_ready(&mut self, mb_cta: usize, mb_off: usize) {
+        if let Some(spans) = self.mbar_pending.remove(&MbarKey {
+            cta: mb_cta,
+            offset: mb_off,
+        }) {
+            for span in spans {
+                if let Some(tracker) = self.cta_smem_init.get_mut(span.target_cta)
+                    && let Some(slice) = tracker.visible_all.get_mut(span.start..span.end)
+                {
+                    slice.fill(true);
+                }
+            }
+        }
+    }
+
+    fn record_backedge(&mut self, target_pc: usize) {
+        *self
+            .trace
+            .loop_backedge_counts
+            .entry(target_pc)
+            .or_insert(0) += 1;
+    }
+
+    fn into_trace(self) -> SimTrace {
+        self.trace
+    }
+}
+
 /// Executes a parsed `PtxModule`'s target entry deterministically across the configured grid/cluster.
 pub fn simulate_grid(
     module: &PtxModule,
@@ -65,6 +320,16 @@ pub fn simulate_grid(
     cfg: &SimConfig,
 ) -> Result<SimOutput, SimError> {
     simulate_grid_with_tensor_maps(module, entry_name, cfg, &BTreeMap::new())
+}
+
+/// Executes a parsed `PtxModule`'s target entry deterministically while recording a read-only
+/// memory, shared-initialization, and loop-backedge execution trace.
+pub fn simulate_grid_traced(
+    module: &PtxModule,
+    entry_name: &str,
+    cfg: &SimConfig,
+) -> Result<(SimOutput, SimTrace), SimError> {
+    simulate_grid_with_tensor_maps_traced(module, entry_name, cfg, &BTreeMap::new())
 }
 
 /// Executes a parsed `PtxModule`'s target entry with full `OpSpec` + `LaunchBinding` ABI/TMA
@@ -76,6 +341,30 @@ pub fn simulate_grid_with_spec(
     dims: &BTreeMap<String, usize>,
     cfg: &SimConfig,
 ) -> Result<SimOutput, SimError> {
+    simulate_grid_with_spec_inner(module, spec, launch, dims, cfg, false).map(|(out, _)| out)
+}
+
+/// Executes a parsed `PtxModule`'s target entry with full `OpSpec` + `LaunchBinding` ABI/TMA
+/// resolution while recording a read-only execution trace (remapped back to `OpSpec` buffer names).
+pub fn simulate_grid_with_spec_traced(
+    module: &PtxModule,
+    spec: &OpSpec,
+    launch: &LaunchBinding,
+    dims: &BTreeMap<String, usize>,
+    cfg: &SimConfig,
+) -> Result<(SimOutput, SimTrace), SimError> {
+    let (out, trace) = simulate_grid_with_spec_inner(module, spec, launch, dims, cfg, true)?;
+    Ok((out, trace.unwrap_or_default()))
+}
+
+fn simulate_grid_with_spec_inner(
+    module: &PtxModule,
+    spec: &OpSpec,
+    launch: &LaunchBinding,
+    dims: &BTreeMap<String, usize>,
+    cfg: &SimConfig,
+    enable_trace: bool,
+) -> Result<(SimOutput, Option<SimTrace>), SimError> {
     let raw_entry = module.entry(&launch.entry).ok_or_else(|| SimError {
         line: 1,
         kind: SimErrorKind::InvalidOperand,
@@ -88,7 +377,7 @@ pub fn simulate_grid_with_spec(
         message: e.message,
     })?;
     if launch.arg_map.is_empty() {
-        return simulate_grid_with_tensor_maps(module, &launch.entry, cfg, &tensor_maps);
+        return simulate_grid_core(module, &launch.entry, cfg, &tensor_maps, enable_trace);
     }
     // Remap `OpSpec`-keyed buffers/scalars onto PTX entry parameter names for `arg_map` kernels.
     let mut remapped = cfg.clone();
@@ -115,13 +404,21 @@ pub fn simulate_grid_with_spec(
             ResolvedParamTarget::TensorMap { .. } => {}
         }
     }
-    let mut out = simulate_grid_with_tensor_maps(module, &launch.entry, &remapped, &tensor_maps)?;
+    let (mut out, mut trace) =
+        simulate_grid_core(module, &launch.entry, &remapped, &tensor_maps, enable_trace)?;
+    if let Some(tr) = &mut trace {
+        for acc in &mut tr.global_accesses {
+            if let Some(spec_name) = ptx_to_spec_buf.get(&acc.buf_name) {
+                acc.buf_name = spec_name.clone();
+            }
+        }
+    }
     for (ptx_name, spec_name) in ptx_to_spec_buf {
         if let Some(bytes) = out.buffers.remove(&ptx_name) {
             out.buffers.insert(spec_name, bytes);
         }
     }
-    Ok(out)
+    Ok((out, trace))
 }
 
 /// Executes a parsed `PtxModule`'s target entry deterministically across the configured grid/cluster
@@ -132,6 +429,28 @@ pub fn simulate_grid_with_tensor_maps(
     cfg: &SimConfig,
     tensor_maps: &BTreeMap<String, SimTensorMap>,
 ) -> Result<SimOutput, SimError> {
+    simulate_grid_core(module, entry_name, cfg, tensor_maps, false).map(|(out, _)| out)
+}
+
+/// Executes a parsed `PtxModule`'s target entry with optional TMA `CUtensorMap` bindings while
+/// recording a read-only execution trace.
+pub fn simulate_grid_with_tensor_maps_traced(
+    module: &PtxModule,
+    entry_name: &str,
+    cfg: &SimConfig,
+    tensor_maps: &BTreeMap<String, SimTensorMap>,
+) -> Result<(SimOutput, SimTrace), SimError> {
+    let (out, trace) = simulate_grid_core(module, entry_name, cfg, tensor_maps, true)?;
+    Ok((out, trace.unwrap_or_default()))
+}
+
+fn simulate_grid_core(
+    module: &PtxModule,
+    entry_name: &str,
+    cfg: &SimConfig,
+    tensor_maps: &BTreeMap<String, SimTensorMap>,
+    enable_trace: bool,
+) -> Result<(SimOutput, Option<SimTrace>), SimError> {
     let raw_entry = module.entry(entry_name).ok_or_else(|| SimError {
         line: 1,
         kind: SimErrorKind::InvalidOperand,
@@ -236,6 +555,7 @@ pub fn simulate_grid_with_tensor_maps(
     // Allocate CTA shared memory solely from `normalized.entry.shared` (static decls first, then
     // the single unified `.extern .shared` dynamic slab).
     let mut smem_syms: BTreeMap<String, u32> = BTreeMap::new();
+    let mut smem_regions: Vec<(usize, usize, String)> = Vec::new();
     let mut smem_cursor: u32 = 0;
     let mut extern_decl: Option<(String, u32)> = None;
     for sm in &entry.shared {
@@ -245,15 +565,19 @@ pub fn simulate_grid_with_tensor_maps(
         }
         let align = sm.align.max(1);
         smem_cursor = (smem_cursor.saturating_add(align - 1)) & !(align - 1);
+        let start = smem_cursor as usize;
         smem_syms.insert(sm.name.clone(), smem_cursor);
         let elem_sz = ptx_type_bytes(&sm.elem_type).unwrap_or(4);
         let bytes = sm.count.unwrap_or(0).saturating_mul(elem_sz);
         smem_cursor = smem_cursor.saturating_add(bytes);
+        smem_regions.push((start, smem_cursor as usize, sm.name.clone()));
     }
     let dyn_align = extern_decl.as_ref().map_or(128, |(_, a)| *a);
     let dyn_smem_base = (smem_cursor.saturating_add(dyn_align - 1)) & !(dyn_align - 1);
+    let smem_alloc_bytes = cfg.smem_bytes.max(dyn_smem_base as usize + 4096);
     if let Some((ext_name, _)) = extern_decl {
-        smem_syms.insert(ext_name, dyn_smem_base);
+        smem_syms.insert(ext_name.clone(), dyn_smem_base);
+        smem_regions.push((dyn_smem_base as usize, smem_alloc_bytes, ext_name));
     }
 
     let data_syms = gmem.data_syms.clone();
@@ -280,11 +604,18 @@ pub fn simulate_grid_with_tensor_maps(
         }
     }
 
-    let smem_alloc_bytes = cfg.smem_bytes.max(dyn_smem_base as usize + 4096);
+    let mut recorder = if enable_trace {
+        Some(TraceRecorder::new(smem_regions))
+    } else {
+        None
+    };
     let mut total_instructions = 0usize;
     for cluster_chunk in all_ctas.chunks(cluster_size as usize) {
         let nrank = cluster_chunk.len() as u32;
         let mut cluster = init_cluster_state(cluster_chunk, cfg.block, smem_alloc_bytes);
+        if let Some(tr) = recorder.as_mut() {
+            tr.reset_cluster(cluster_chunk.len(), smem_alloc_bytes);
+        }
 
         let mut step = 0usize;
         while cluster.ctas.iter().any(|c| c.ctrl.iter().any(|t| !t.done)) {
@@ -300,6 +631,11 @@ pub fn simulate_grid_with_tensor_maps(
             // Cluster-wide barrier wait: ALL threads across ALL CTAs must reach `barrier.cluster.wait`
             // without any CTA/thread having exited early!
             if try_advance_cluster_wait(&mut cluster.ctas, &insts, &mut total_instructions)? {
+                if let Some(tr) = recorder.as_mut() {
+                    for c_idx in 0..cluster.ctas.len() {
+                        tr.on_cta_barrier(c_idx, true);
+                    }
+                }
                 continue;
             }
 
@@ -310,6 +646,9 @@ pub fn simulate_grid_with_tensor_maps(
                     &insts,
                     &mut total_instructions,
                 )? {
+                    if let Some(tr) = recorder.as_mut() {
+                        tr.on_cta_barrier(c_idx, false);
+                    }
                     any_progress = true;
                     continue;
                 }
@@ -397,6 +736,7 @@ pub fn simulate_grid_with_tensor_maps(
                         &exec_lanes,
                         active_mask,
                         &ctx.eval,
+                        recorder.as_mut(),
                     )? {
                         advance_lanes(&mut cluster.ctas[c_idx].ctrl, w_start, &at_pc_lanes);
                         total_instructions += at_pc_lanes.len();
@@ -412,8 +752,15 @@ pub fn simulate_grid_with_tensor_maps(
                             any_progress = true;
                             continue;
                         }
-                        let jumped =
-                            execute_scalar_inst(inst, &mut cluster, c_idx, tidx, &mut gmem, &ctx)?;
+                        let jumped = execute_scalar_inst(
+                            inst,
+                            &mut cluster,
+                            c_idx,
+                            tidx,
+                            &mut gmem,
+                            &ctx,
+                            recorder.as_mut(),
+                        )?;
                         if !jumped && !cluster.ctas[c_idx].ctrl[tidx].done {
                             cluster.ctas[c_idx].ctrl[tidx].pc += 1;
                         }
@@ -442,10 +789,13 @@ pub fn simulate_grid_with_tensor_maps(
         }
     }
 
-    Ok(SimOutput {
-        buffers: gmem.into_map(),
-        total_instructions,
-    })
+    Ok((
+        SimOutput {
+            buffers: gmem.into_map(),
+            total_instructions,
+        },
+        recorder.map(TraceRecorder::into_trace),
+    ))
 }
 
 fn init_cluster_state(
@@ -567,6 +917,7 @@ fn advance_lanes(ctrl: &mut [ThreadCtrl], w_start: usize, lanes: &[usize]) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_execute_warp_inst(
     inst: &PtxInst,
     cluster: &mut ClusterState,
@@ -575,7 +926,9 @@ fn try_execute_warp_inst(
     exec_lanes: &[usize],
     active_mask: u32,
     ctx: &EvalCtx<'_>,
+    trace: Option<&mut TraceRecorder>,
 ) -> Result<bool, SimError> {
+    let warp_start = warp_range.start;
     let warp_regs = &mut cluster.ctas[c_idx].regs[warp_range];
     match inst.opcode.as_str() {
         "bar" if inst.has_modifier("warp") && inst.has_modifier("sync") => {
@@ -591,7 +944,16 @@ fn try_execute_warp_inst(
             Ok(true)
         }
         "ldmatrix" => {
-            execute_ldmatrix(inst, warp_regs, active_mask, &cluster.smems[c_idx], ctx)?;
+            execute_ldmatrix(
+                inst,
+                warp_regs,
+                active_mask,
+                &cluster.smems[c_idx],
+                ctx,
+                c_idx,
+                warp_start,
+                trace,
+            )?;
             Ok(true)
         }
         "mma" => {
@@ -609,6 +971,7 @@ fn execute_scalar_inst(
     tidx: usize,
     gmem: &mut GlobalMemory,
     ctx: &ExecCtx<'_>,
+    trace: Option<&mut TraceRecorder>,
 ) -> Result<bool, SimError> {
     match inst.opcode.as_str() {
         "ret" | "exit" => {
@@ -631,6 +994,12 @@ fn execute_scalar_inst(
                 kind: SimErrorKind::InvalidOperand,
                 message: format!("unknown branch label `{lbl}`"),
             })?;
+            let cur_pc = cluster.ctas[c_idx].ctrl[tidx].pc;
+            if target_pc <= cur_pc
+                && let Some(tr) = trace
+            {
+                tr.record_backedge(target_pc);
+            }
             cluster.ctas[c_idx].ctrl[tidx].pc = target_pc;
             return Ok(true);
         }
@@ -662,8 +1031,8 @@ fn execute_scalar_inst(
             let encoded = eval_mapa(src_raw, target_rank, cluster_len, inst.line)?;
             regs.set_u64(&dst, encoded);
         }
-        "ld" => execute_load(inst, cluster, c_idx, tidx, gmem, ctx)?,
-        "st" => execute_store(inst, cluster, c_idx, tidx, gmem, ctx)?,
+        "ld" => execute_load(inst, cluster, c_idx, tidx, gmem, ctx, trace)?,
+        "st" => execute_store(inst, cluster, c_idx, tidx, gmem, ctx, trace)?,
         "atom" | "red" => {
             let is_red = inst.opcode == "red";
             let (addr_idx, val_idx) = if is_red {
@@ -671,7 +1040,9 @@ fn execute_scalar_inst(
             } else {
                 (1usize, 2usize)
             };
+            let cta_id = cluster.ctas[c_idx].ctaid;
             let regs = &cluster.ctas[c_idx].regs[tidx];
+            let tid_id = regs.tid;
             let addr = ctx
                 .eval
                 .eval_mem_addr(req_op(inst, addr_idx)?, regs, inst.line)?;
@@ -682,7 +1053,38 @@ fn execute_scalar_inst(
                 pdl_waited: cluster.ctas[c_idx].ctrl[tidx].pdl_waited,
                 cta_idx: c_idx,
             };
-            let old_u64 = execute_atomic_or_red(inst, access, &mut cluster.smems, gmem)?;
+            let (old_u64, outcome) = execute_atomic_or_red(inst, access, &mut cluster.smems, gmem)?;
+            if let Some(tr) = trace {
+                match outcome {
+                    AtomicOutcome::Shared {
+                        cta: target_cta,
+                        off,
+                        width,
+                    } => {
+                        tr.record_shared_read(target_cta, off, width, c_idx, tidx, cta_id, tid_id);
+                        tr.record_shared_write(
+                            target_cta, off, width, c_idx, tidx, None, cta_id, tid_id,
+                        );
+                    }
+                    AtomicOutcome::Global {
+                        buf_idx,
+                        off,
+                        width,
+                    } => {
+                        if let Some(reg) = gmem.regions.get(buf_idx) {
+                            tr.record_global(
+                                &reg.name,
+                                off as u64,
+                                width as u32,
+                                true,
+                                true,
+                                cta_id,
+                                tid_id,
+                            );
+                        }
+                    }
+                }
+            }
             if !is_red
                 && let Operand::Reg(dst) = req_op(inst, 0)?
                 && dst != "_"
@@ -697,6 +1099,8 @@ fn execute_scalar_inst(
                     regs: &cta.regs[tidx],
                     pdl_waited: cta.ctrl[tidx].pdl_waited,
                     cta_idx: c_idx,
+                    tidx,
+                    cta_id: cta.ctaid,
                 };
                 execute_cp_async_bulk(
                     inst,
@@ -705,6 +1109,7 @@ fn execute_scalar_inst(
                     &mut cluster.tmas,
                     gmem,
                     &ctx.eval,
+                    trace,
                 )?;
             } else {
                 let cta = &mut cluster.ctas[c_idx];
@@ -712,6 +1117,8 @@ fn execute_scalar_inst(
                     regs: &cta.regs[tidx],
                     pdl_waited: cta.ctrl[tidx].pdl_waited,
                     cta_idx: c_idx,
+                    tidx,
+                    cta_id: cta.ctaid,
                 };
                 execute_cp_async(
                     inst,
@@ -720,16 +1127,22 @@ fn execute_scalar_inst(
                     &mut cluster.smems[c_idx],
                     gmem,
                     &ctx.eval,
+                    trace,
                 )?;
             }
         }
         "mbarrier" => {
-            execute_mbarrier(
+            let ready_mb = execute_mbarrier(
                 inst,
                 &mut cluster.ctas[c_idx].regs[tidx],
                 &mut cluster.tmas[c_idx],
                 &ctx.eval,
             )?;
+            if let Some(mb_off) = ready_mb
+                && let Some(tr) = trace
+            {
+                tr.on_mbarrier_ready(c_idx, mb_off);
+            }
         }
         _ => {
             if !try_execute_alu(inst, &mut cluster.ctas[c_idx].regs[tidx], &ctx.eval)? {
@@ -754,9 +1167,12 @@ fn execute_load(
     tidx: usize,
     gmem: &GlobalMemory,
     ctx: &ExecCtx<'_>,
+    trace: Option<&mut TraceRecorder>,
 ) -> Result<(), SimError> {
+    let cta_id = cluster.ctas[c_idx].ctaid;
     let pdl_waited = cluster.ctas[c_idx].ctrl[tidx].pdl_waited;
     let regs = &mut cluster.ctas[c_idx].regs[tidx];
+    let tid_id = regs.tid;
     if inst.has_modifier("param") {
         let dst = req_reg(inst, 0)?.to_string();
         let Operand::Mem { base, offset } = req_op(inst, 1)? else {
@@ -782,7 +1198,22 @@ fn execute_load(
     let total = elem_bytes * vec_len;
     let addr = ctx.eval.eval_mem_addr(req_op(inst, 1)?, regs, inst.line)?;
     let bytes = if inst.has_modifier("global") || inst.has_modifier("const") {
-        gmem.read_bytes(addr, total, pdl_waited, inst.line)?
+        let (buf_idx, off) = gmem.resolve_addr(addr, inst.line)?;
+        let loaded = gmem.read_bytes_region(buf_idx, off, total, pdl_waited, inst.line)?;
+        if let Some(tr) = trace
+            && let Some(reg) = gmem.regions.get(buf_idx)
+        {
+            tr.record_global(
+                &reg.name,
+                off as u64,
+                total as u32,
+                false,
+                false,
+                cta_id,
+                tid_id,
+            );
+        }
+        loaded
     } else if has_shared_modifier(inst) {
         let raw_addr = eval_smem_addr_u32(addr, inst.line)?;
         let (target_cta, off) = decode_smem_addr(
@@ -792,17 +1223,40 @@ fn execute_load(
             inst.has_modifier("shared::cluster"),
             inst.line,
         )?;
-        cluster.smems[target_cta]
+        let loaded = cluster.smems[target_cta]
             .read_slice(off, total, "shared load", inst.line)?
-            .to_vec()
+            .to_vec();
+        if let Some(tr) = trace {
+            tr.record_shared_read(target_cta, off, total, c_idx, tidx, cta_id, tid_id);
+        }
+        loaded
     } else if addr >= SMEM_GENERIC_BASE {
         // Generic address-space load: dispatch by address range (`SMEM_GENERIC_BASE` vs global).
         let off = (addr - SMEM_GENERIC_BASE) as usize;
-        cluster.smems[c_idx]
+        let loaded = cluster.smems[c_idx]
             .read_slice(off, total, "generic shared load", inst.line)?
-            .to_vec()
+            .to_vec();
+        if let Some(tr) = trace {
+            tr.record_shared_read(c_idx, off, total, c_idx, tidx, cta_id, tid_id);
+        }
+        loaded
     } else {
-        gmem.read_bytes(addr, total, pdl_waited, inst.line)?
+        let (buf_idx, off) = gmem.resolve_addr(addr, inst.line)?;
+        let loaded = gmem.read_bytes_region(buf_idx, off, total, pdl_waited, inst.line)?;
+        if let Some(tr) = trace
+            && let Some(reg) = gmem.regions.get(buf_idx)
+        {
+            tr.record_global(
+                &reg.name,
+                off as u64,
+                total as u32,
+                false,
+                false,
+                cta_id,
+                tid_id,
+            );
+        }
+        loaded
     };
     write_loaded_operand(req_op(inst, 0)?, &bytes, elem_bytes, regs);
     Ok(())
@@ -815,6 +1269,7 @@ fn execute_store(
     tidx: usize,
     gmem: &mut GlobalMemory,
     ctx: &ExecCtx<'_>,
+    trace: Option<&mut TraceRecorder>,
 ) -> Result<(), SimError> {
     if inst.has_modifier("local") {
         return Err(SimError {
@@ -825,7 +1280,9 @@ fn execute_store(
     }
     let elem_bytes = ptx_elem_bytes(inst).unwrap_or(4) as usize;
     let vec_len = ptx_vec_len(inst) as usize;
+    let cta_id = cluster.ctas[c_idx].ctaid;
     let regs = &cluster.ctas[c_idx].regs[tidx];
+    let tid_id = regs.tid;
     let bytes = read_store_operand(
         req_op(inst, 1)?,
         elem_bytes,
@@ -836,26 +1293,153 @@ fn execute_store(
     )?;
     let addr = ctx.eval.eval_mem_addr(req_op(inst, 0)?, regs, inst.line)?;
     if inst.has_modifier("global") {
-        gmem.write_bytes(addr, &bytes, inst.line)?;
+        let (buf_idx, off) = gmem.resolve_addr(addr, inst.line)?;
+        gmem.write_bytes_region(buf_idx, off, &bytes, inst.line)?;
+        if let Some(tr) = trace
+            && let Some(reg) = gmem.regions.get(buf_idx)
+        {
+            tr.record_global(
+                &reg.name,
+                off as u64,
+                bytes.len() as u32,
+                true,
+                false,
+                cta_id,
+                tid_id,
+            );
+        }
     } else if has_shared_modifier(inst) {
         let raw_addr = eval_smem_addr_u32(addr, inst.line)?;
         let is_cluster = inst.has_modifier("shared::cluster");
         let (target_cta, off) =
             decode_smem_addr(raw_addr, c_idx, cluster.smems.len(), is_cluster, inst.line)?;
         cluster.smems[target_cta].write_slice(off, &bytes, "shared store", true, inst.line)?;
-        if inst.has_modifier("async") && inst.operands.len() >= 3 {
+        let is_async = inst.has_modifier("async");
+        let async_mbar = if is_async && inst.operands.len() >= 3 {
             let mb_u64 = ctx.eval.eval_mem_addr(req_op(inst, 2)?, regs, inst.line)?;
             let mb_raw = eval_smem_addr_u32(mb_u64, inst.line)?;
             let (mb_cta, mb_off) =
                 decode_smem_addr(mb_raw, c_idx, cluster.smems.len(), is_cluster, inst.line)?;
             cluster.tmas[mb_cta].credit_mbarrier(mb_off, bytes.len() as u32);
+            Some((mb_cta, mb_off))
+        } else {
+            None
+        };
+        if let Some(tr) = trace {
+            tr.record_shared_write(
+                target_cta,
+                off,
+                bytes.len(),
+                c_idx,
+                tidx,
+                async_mbar,
+                cta_id,
+                tid_id,
+            );
         }
     } else if addr >= SMEM_GENERIC_BASE {
         // Generic address-space store: dispatch by address range (`SMEM_GENERIC_BASE` vs global).
         let off = (addr - SMEM_GENERIC_BASE) as usize;
         cluster.smems[c_idx].write_slice(off, &bytes, "generic shared store", true, inst.line)?;
+        if let Some(tr) = trace {
+            tr.record_shared_write(c_idx, off, bytes.len(), c_idx, tidx, None, cta_id, tid_id);
+        }
     } else {
-        gmem.write_bytes(addr, &bytes, inst.line)?;
+        let (buf_idx, off) = gmem.resolve_addr(addr, inst.line)?;
+        gmem.write_bytes_region(buf_idx, off, &bytes, inst.line)?;
+        if let Some(tr) = trace
+            && let Some(reg) = gmem.regions.get(buf_idx)
+        {
+            tr.record_global(
+                &reg.name,
+                off as u64,
+                bytes.len() as u32,
+                true,
+                false,
+                cta_id,
+                tid_id,
+            );
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ptx::parse_ptx;
+
+    #[test]
+    fn mbarrier_ready_only_promotes_bytes_bound_to_that_mbarrier() {
+        let ptx = "\
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry k_mbar_vis(.param .u64 p_in, .param .u64 p_out)
+{
+    .reg .pred %p<3>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<3>;
+    .reg .f32 %f<3>;
+    .shared .align 16 .b8 buf_a[16];
+    .shared .align 16 .b8 buf_b[16];
+    .shared .align 16 .b64 mb_a[1];
+    .shared .align 16 .b64 mb_b[1];
+    ld.param.u64 %rd0, [p_in];
+    ld.param.u64 %rd1, [p_out];
+    mov.u32 %r0, %tid.x;
+    setp.eq.u32 %p0, %r0, 0;
+    @!%p0 bra L_AFTER_INIT;
+    mbarrier.init.shared::cta.b64 [mb_a], 1;
+    mbarrier.init.shared::cta.b64 [mb_b], 1;
+    fence.mbarrier_init.release.cluster;
+L_AFTER_INIT:
+    bar.sync 0;
+    @!%p0 bra L_WAIT;
+    mbarrier.arrive.expect_tx.shared::cta.b64 _, [mb_a], 16;
+    cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [buf_a], [%rd0], 16, [mb_a];
+    mbarrier.arrive.expect_tx.shared::cta.b64 _, [mb_b], 16;
+    cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [buf_b], [%rd0], 16, [mb_b];
+L_WAIT:
+    mbarrier.try_wait.parity.shared::cta.b64 %p1, [mb_a], 0;
+    @!%p1 bra L_WAIT;
+    // buf_a is ready via mb_a, but buf_b was only credited to unwaited mb_b!
+    ld.shared.f32 %f0, [buf_a];
+    ld.shared.f32 %f1, [buf_b];
+    add.f32 %f2, %f0, %f1;
+    @%p0 st.global.f32 [%rd1], %f2;
+    ret;
+}
+";
+        let module = parse_ptx(ptx).expect("parse ptx");
+        let mut buffers = BTreeMap::new();
+        buffers.insert("p_in".to_string(), vec![0u8; 16]);
+        buffers.insert("p_out".to_string(), vec![0u8; 4]);
+        let cfg = SimConfig {
+            grid: [1, 1, 1],
+            block: [32, 1, 1],
+            cluster_ctas: 1,
+            smem_bytes: 0,
+            pdl_enabled: false,
+            pdl_dependent_params: BTreeSet::new(),
+            buffers,
+            scalars: BTreeMap::new(),
+            max_steps_per_cta: 1000,
+        };
+        let (_out, trace) = simulate_grid_traced(&module, "k_mbar_vis", &cfg).expect("sim runs");
+        assert!(
+            !trace
+                .uninitialized_shared_reads
+                .iter()
+                .any(|a| a.symbol == "buf_a"),
+            "waited mbarrier mb_a must promote buf_a"
+        );
+        assert!(
+            trace
+                .uninitialized_shared_reads
+                .iter()
+                .any(|a| a.symbol == "buf_b"),
+            "unwaited mbarrier mb_b must NOT be promoted when mb_a completes"
+        );
+    }
 }

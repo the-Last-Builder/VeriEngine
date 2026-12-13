@@ -462,6 +462,29 @@ pub fn dup_linear_exprs(v: &Vec<LinearExpr>) -> (res: Vec<LinearExpr>)
     out
 }
 
+pub fn exprs_structural_eq(a: &Vec<LinearExpr>, b: &Vec<LinearExpr>) -> (res: bool)
+    ensures
+        res == exprs_eq(a@, b@),
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len()
+        invariant
+            0 <= i <= a@.len(),
+            a@.len() == b@.len(),
+            forall|j: int| 0 <= j < i ==> linear_expr_eq(#[trigger] a@[j], b@[j]),
+        decreases a@.len() - i,
+    {
+        if !a[i].structural_eq(&b[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
 /// Comparison operator for linear path guards.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum CmpOp {
@@ -731,14 +754,45 @@ impl BranchCond {
 }
 
 /// Buffer parameter contract projected from immutable `OpSpec` + `LaunchBinding` (plus read-only LUTs).
+/// `dims` has rank >= 1 with innermost contiguous axis `0` first (`[N]` for 1D, `[cols, rows]` for
+/// 2D row-major, `[d_0, ..., d_{r-1}]` for N-D).
 #[derive(PartialEq, Eq, Debug)]
 pub struct BufferContract {
     pub buf_id: u32,
     pub writable: bool,
     pub pdl_dependent: bool,
     pub null_slot_protected: bool,
-    pub dim_rows: LinearExpr,
-    pub dim_cols: LinearExpr,
+    pub elem_bytes: u32,
+    pub dims: Vec<LinearExpr>,
+}
+
+impl BufferContract {
+    pub fn duplicate(&self) -> (res: Self)
+        ensures
+            res.buf_id == self.buf_id,
+            res.writable == self.writable,
+            res.pdl_dependent == self.pdl_dependent,
+            res.null_slot_protected == self.null_slot_protected,
+            res.elem_bytes == self.elem_bytes,
+            exprs_eq(res.dims@, self.dims@),
+    {
+        BufferContract {
+            buf_id: self.buf_id,
+            writable: self.writable,
+            pdl_dependent: self.pdl_dependent,
+            null_slot_protected: self.null_slot_protected,
+            elem_bytes: self.elem_bytes,
+            dims: dup_linear_exprs(&self.dims),
+        }
+    }
+}
+
+/// Positional PTX `.entry` parameter binding projected from ABI resolution.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct EntryParamContract {
+    pub param_idx: u32,
+    pub bound_buf_id: Option<u32>,
+    pub is_tensor_map: bool,
 }
 
 /// Shared-memory region declaration (static array or canonical `.extern .shared` dynamic slab).
@@ -780,6 +834,7 @@ pub struct LaunchContract {
     pub non_portable_cluster_optin: bool,
     pub pdl_enabled: bool,
     pub buffers: Vec<BufferContract>,
+    pub entry_params: Vec<EntryParamContract>,
     pub shared_regions: Vec<SharedRegionContract>,
     pub tensor_maps: Vec<TensorMapContract>,
 }
@@ -789,8 +844,8 @@ pub struct LaunchContract {
 pub enum TmaGlobalSpan {
     Linear {
         buf_id: u32,
-        row: LinearExpr,
-        col: LinearExpr,
+        /// Innermost coordinate `coords[0]` first (`[col]` for 1D, `[col, row]` for 2D, N-D).
+        coords: Vec<LinearExpr>,
         width_elems: u32,
         addr_width: AddrWidth,
         transfer_bytes: u32,
@@ -805,50 +860,22 @@ pub enum TmaGlobalSpan {
 /// Canonical `sm_120`/`sm_120a` PTX instruction primitives checked directly by `verikernel-core`.
 #[derive(PartialEq, Eq, Debug)]
 pub enum CoreInst {
+    /// Unified N-D global load (innermost axis `0` first).
     GlobalLoad {
         buf_id: u32,
-        row: LinearExpr,
-        col: LinearExpr,
+        coords: Vec<LinearExpr>,
         width_elems: u32,
         addr_width: AddrWidth,
         cache_hint: CacheHint,
     },
+    /// Unified N-D global store or commutative atomic (innermost axis `0` first).
     GlobalStore {
         buf_id: u32,
-        row: LinearExpr,
-        col: LinearExpr,
+        coords: Vec<LinearExpr>,
         width_elems: u32,
         addr_width: AddrWidth,
+        atomic: Option<(AtomicOp, AtomicScope)>,
         /// Optional slot-index expression checked non-zero for `null_slot_protected` buffers.
-        slot_expr: Option<LinearExpr>,
-    },
-    GlobalAtomic {
-        buf_id: u32,
-        op: AtomicOp,
-        scope: AtomicScope,
-        row: LinearExpr,
-        col: LinearExpr,
-        width_elems: u32,
-        addr_width: AddrWidth,
-        slot_expr: Option<LinearExpr>,
-    },
-    /// N-D global load (innermost axis `0` first) checked via `GlobalBoxInBounds` and `GlobalBoxDisjoint`.
-    GlobalLoadNd {
-        buf_id: u32,
-        dims: Vec<LinearExpr>,
-        coords: Vec<LinearExpr>,
-        width_elems: u32,
-        addr_width: AddrWidth,
-        cache_hint: CacheHint,
-    },
-    /// N-D global store or commutative atomic (innermost axis `0` first).
-    GlobalStoreNd {
-        buf_id: u32,
-        dims: Vec<LinearExpr>,
-        coords: Vec<LinearExpr>,
-        width_elems: u32,
-        addr_width: AddrWidth,
-        nd_atomic: Option<(AtomicOp, AtomicScope)>,
         slot_expr: Option<LinearExpr>,
     },
     SharedLoad {
@@ -877,8 +904,7 @@ pub enum CoreInst {
     },
     CpAsync {
         buf_id: u32,
-        src_row: LinearExpr,
-        src_col: LinearExpr,
+        src_coords: Vec<LinearExpr>,
         width_elems: u32,
         addr_width: AddrWidth,
         /// Optional valid-source predicate from 4-operand `cp.async ..., src_size` zero-fill.
@@ -928,7 +954,6 @@ pub enum CoreInst {
         membermask: u32,
         active_lanes_mask: u32,
         acc_dtype: DType,
-        lane_expr: LinearExpr,
         sfa_row_expr: LinearExpr,
         sfb_col_expr: LinearExpr,
     },
@@ -1087,6 +1112,8 @@ pub enum ViolationKind {
     ClusterExceedsPortableLimit,
     PdlReadBeforeWait,
     UnknownBufferParam,
+    DuplicateBufferId,
+    WritableBufferAlias,
     ReadOnlyBufferWrite,
     IncompatibleGlobalView,
     MissingNullSlotExpression,
@@ -1125,23 +1152,22 @@ pub struct Violation {
 /// Certified pure-math obligations emitted by `verikernel-core` for dual-SMT (`Z3 ∧ CVC5`) discharge.
 #[derive(PartialEq, Eq, Debug)]
 pub enum ArithObligation {
-    GlobalInBounds2D {
+    GlobalInBounds {
         site_id: u32,
         buf_id: u32,
-        row: LinearExpr,
-        col: LinearExpr,
-        width_elems: u32,
-        dim_rows: LinearExpr,
-        dim_cols: LinearExpr,
+        dims: Vec<LinearExpr>,
+        coords: Vec<LinearExpr>,
+        box_dims: Vec<u32>,
+        elem_strides: Vec<u32>,
         guards: Vec<LinearCmp>,
     },
     U32OffsetNoOverflow {
         site_id: u32,
         buf_id: u32,
-        row: LinearExpr,
-        col: LinearExpr,
+        coords: Vec<LinearExpr>,
+        dims: Vec<LinearExpr>,
         width_elems: u32,
-        dim_cols: LinearExpr,
+        elem_bytes: u32,
         guards: Vec<LinearCmp>,
     },
     NullSlotExcluded { site_id: u32, buf_id: u32, slot_expr: LinearExpr, guards: Vec<LinearCmp> },
@@ -1186,22 +1212,6 @@ pub enum ArithObligation {
     GlobalAccessDisjoint {
         site_id: u32,
         buf_id: u32,
-        row: LinearExpr,
-        col: LinearExpr,
-        width_elems: u32,
-        guards: Vec<LinearCmp>,
-        other_site_id: u32,
-        other_row: LinearExpr,
-        other_col: LinearExpr,
-        other_width_elems: u32,
-        other_guards: Vec<LinearCmp>,
-        is_waw: bool,
-        require_distinct_threads: bool,
-        atomic_same_addr_scope: Option<AtomicScope>,
-    },
-    GlobalBoxDisjoint {
-        site_id: u32,
-        buf_id: u32,
         dims: Vec<LinearExpr>,
         coords: Vec<LinearExpr>,
         box_dims: Vec<u32>,
@@ -1216,15 +1226,6 @@ pub enum ArithObligation {
         require_distinct_threads: bool,
         atomic_same_addr_scope: Option<AtomicScope>,
     },
-    GlobalBoxInBounds {
-        site_id: u32,
-        buf_id: u32,
-        dims: Vec<LinearExpr>,
-        coords: Vec<LinearExpr>,
-        box_dims: Vec<u32>,
-        elem_strides: Vec<u32>,
-        guards: Vec<LinearCmp>,
-    },
     ClusterRankInBounds {
         site_id: u32,
         dest_rank: LinearExpr,
@@ -1238,7 +1239,6 @@ pub enum ArithObligation {
     MmaScaleMapping {
         site_id: u32,
         kind: MmaKind,
-        lane_expr: LinearExpr,
         sfa_row_expr: LinearExpr,
         sfb_col_expr: LinearExpr,
         guards: Vec<LinearCmp>,

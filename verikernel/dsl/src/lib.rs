@@ -25,8 +25,8 @@ pub mod flagship;
 mod primitives;
 
 pub use builder::{
-    AtomicScope, ExternSmemArena, KernelBuilder, ParamType, Pred, Reg16, Reg32, Reg64, RegF32,
-    SmemAlign, SmemRegion, SmemSlice, TensorMapHandle,
+    AtomicScope, ExternSmemArena, KernelBuilder, Pred, Reg16, Reg32, Reg64, RegF32, SmemAlign,
+    SmemRegion, SmemSlice, TensorMapHandle,
 };
 pub use primitives::{Mbarrier, MmaAcc, MmaLaneCoords, SwizzleLayout, SwizzledTile};
 
@@ -40,8 +40,10 @@ mod tests {
         let mut arena = ExternSmemArena::declare(&mut kb, "smem");
         assert_eq!(arena.name(), "smem");
 
-        // Idempotent re-declaration with the same name retains max(align).
+        // Idempotent re-declaration with the same name retains max(align); distinct names are
+        // preserved rather than silently dropped.
         kb.declare_extern_shared("smem", SmemAlign::B16);
+        kb.declare_extern_shared("smem_aux", SmemAlign::B32);
 
         let s0 = arena.alloc(256, SmemAlign::B128);
         let s1 = arena.alloc(12, SmemAlign::B16);
@@ -61,6 +63,7 @@ mod tests {
 
         assert_eq!(static_smem, 0);
         assert!(ptx.contains(".extern .shared .align 128 .b8 smem[];"));
+        assert!(ptx.contains(".extern .shared .align 32 .b8 smem_aux[];"));
         assert!(ptx.contains(&format!("mov.u32 {r_base}, smem;")));
         assert!(ptx.contains(&format!("mov.u32 {r_s0}, smem;")));
         assert!(ptx.contains(&format!("add.u32 {r_s2}, %r2, 272;")));
@@ -87,14 +90,34 @@ mod tests {
 
         mbar_dyn.init_cta(&mut kb, 1);
         mbar_dyn.expect_tx_cta(&mut kb, tile.size_bytes());
-        tmap_in.load_g2s(&mut kb, r_tile, &[c0, c1], &mbar_dyn);
+        tmap_in
+            .load_g2s(&mut kb, r_tile, &[c0, c1], &mbar_dyn)
+            .expect("2D TMA load");
         mbar_dyn.wait_parity(&mut kb, 0);
         mbar_dyn.st_async_f32_to_rank(&mut kb, r_tile, v, peer_rank);
 
-        tmap_in.load_g2s(&mut kb, r_tile, &[c0], &mbar_static);
+        tmap_in
+            .load_g2s(&mut kb, r_tile, &[c0], &mbar_static)
+            .expect("1D TMA load");
+
+        // Invalid TMA ranks (0 or > 5) must fail closed without emitting broken PTX.
+        assert!(tmap_in.load_g2s(&mut kb, r_tile, &[], &mbar_dyn).is_err());
+        assert!(
+            tmap_in
+                .load_g2s(&mut kb, r_tile, &[c0, c1, c0, c1, c0, c1], &mbar_dyn)
+                .is_err()
+        );
+        assert!(tmap_out.store_s2g(&mut kb, &[], r_tile).is_err());
+        assert!(
+            tmap_out
+                .store_s2g(&mut kb, &[c0, c1, c0, c1, c0, c1], r_tile)
+                .is_err()
+        );
 
         kb.fence_proxy_async_shared_cta();
-        tmap_out.store_s2g(&mut kb, &[c0, c1], r_tile);
+        tmap_out
+            .store_s2g(&mut kb, &[c0, c1], r_tile)
+            .expect("2D TMA store");
         kb.cp_async_bulk_commit_group();
         kb.cp_async_bulk_wait_group_read(0);
         kb.cp_async_bulk_wait_group(0);
@@ -191,5 +214,65 @@ mod tests {
         )));
         assert!(ptx.contains(&format!("atom.shared.add.f32 {f_s}, [{s_addr}], {f_val};")));
         assert!(ptx.contains(&format!("atom.shared.add.u32 {u_s}, [{s_addr}], {u_val};")));
+    }
+
+    #[test]
+    fn remaining_builder_primitives_and_smem_region_getters_emit_canonical_ptx() {
+        let mut kb = KernelBuilder::new("k_primitives");
+        let g_ptr = kb.param_ptr("g");
+        let smem = kb.declare_shared("tile", SmemAlign::B128, "b8", 256, 1);
+        assert_eq!(smem.name(), "tile");
+        assert_eq!(smem.align(), 128);
+        assert_eq!(smem.size_bytes(), 256);
+
+        let cz = kb.ctaid_z();
+        let nx = kb.nctaid_x();
+        let ny = kb.nctaid_y();
+        let nz = kb.nctaid_z();
+        let prod = kb.mul_wide_u32(cz, nx);
+        let acc = kb.mad_wide_u32(ny, nz, prod);
+        let p = kb.setp_lt_u32_imm(cz, 4);
+        let sel_r = kb.selp_u32(nx, ny, p);
+        let sel_imm = kb.selp_u32_imm(16, 0, p);
+
+        let f_hi = kb.const_f32(1.0);
+        let f_lo = kb.const_f32(2.0);
+        let packed = kb.cvt_rn_bf16x2_f32(f_hi, f_lo);
+        let dst_ptr = kb.add_u64(g_ptr, acc);
+        kb.st_global_b32(dst_ptr, packed);
+
+        let s_addr = kb.smem_base(&smem);
+        kb.cp_async_16b_zfill(s_addr, dst_ptr, sel_imm);
+        let m2 = kb.ldmatrix_x2_b16(s_addr);
+        let m2t = kb.ldmatrix_x2_trans_b16(s_addr);
+        let m4t = kb.ldmatrix_x4_trans_b16(s_addr);
+
+        let (ptx, static_smem) = kb.finish();
+        assert_eq!(static_smem, 256);
+        assert!(ptx.contains(&format!("mov.u32 {cz}, %ctaid.z;")));
+        assert!(ptx.contains(&format!("mov.u32 {nx}, %nctaid.x;")));
+        assert!(ptx.contains(&format!("mov.u32 {ny}, %nctaid.y;")));
+        assert!(ptx.contains(&format!("mov.u32 {nz}, %nctaid.z;")));
+        assert!(ptx.contains(&format!("mul.wide.u32 {prod}, {cz}, {nx};")));
+        assert!(ptx.contains(&format!("mad.wide.u32 {acc}, {ny}, {nz}, {prod};")));
+        assert!(ptx.contains(&format!("selp.u32 {sel_r}, {nx}, {ny}, {p};")));
+        assert!(ptx.contains(&format!("selp.u32 {sel_imm}, 16, 0, {p};")));
+        assert!(ptx.contains(&format!("cvt.rn.bf16x2.f32 {packed}, {f_hi}, {f_lo};")));
+        assert!(ptx.contains(&format!("st.global.b32 [{dst_ptr}], {packed};")));
+        assert!(ptx.contains(&format!(
+            "cp.async.cg.shared.global [{s_addr}], [{dst_ptr}], 16, {sel_imm};"
+        )));
+        assert!(ptx.contains(&format!(
+            "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{{}, {}}}, [{s_addr}];",
+            m2[0], m2[1]
+        )));
+        assert!(ptx.contains(&format!(
+            "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {{{}, {}}}, [{s_addr}];",
+            m2t[0], m2t[1]
+        )));
+        assert!(ptx.contains(&format!(
+            "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{{}, {}, {}, {}}}, [{s_addr}];",
+            m4t[0], m4t[1], m4t[2], m4t[3]
+        )));
     }
 }

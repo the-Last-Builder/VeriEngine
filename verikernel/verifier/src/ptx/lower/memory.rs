@@ -11,8 +11,8 @@ use crate::ptx::ast::{
     ptx_load_store_bytes,
 };
 use crate::ptx::sym::{
-    ArrayReadOrigin, InferredSwizzle, SymEnv, SymVal, VarUniformity, expr_as_const, expr_const,
-    expr_div_exact, expr_var, infer_linear_smem_row_bytes, sym_scope_opt,
+    ArrayReadOrigin, InferredSwizzle, SymEnv, SymVal, VarUniformity, expr_add, expr_as_const,
+    expr_const, expr_div_exact, expr_scale, expr_var, infer_linear_smem_row_bytes, sym_scope_opt,
 };
 use crate::spec::{BufferAccess, BufferElemInvariant, SpecDType};
 use verikernel_core::ir::{
@@ -144,8 +144,9 @@ impl<'a> LowerCtx<'a> {
             }
         }
         let src_sym = inst.operands.get(1).map(|o| self.eval_operand(o, env));
-        let (buf_id, src_row, src_col, _coords, _nd_box, width_elems, addr_width, _) =
+        let (buf_id, src_row, src_col, coords, width_elems, addr_width, _) =
             self.decompose_global_ptr(src_sym, dst_width_bytes);
+        let src_coords: Vec<LinearExpr> = coords.iter().rev().map(LinearExpr::duplicate).collect();
         let src_buf_name = self
             .buffers_by_id
             .get(&buf_id)
@@ -175,8 +176,7 @@ impl<'a> LowerCtx<'a> {
             site_id,
             inst: CoreInst::CpAsync {
                 buf_id,
-                src_row,
-                src_col,
+                src_coords,
                 width_elems,
                 addr_width,
                 src_guard,
@@ -523,8 +523,10 @@ impl<'a> LowerCtx<'a> {
             let (dst_region_id, dst_byte_offset, _, dest_rank) =
                 self.resolve_shared_addr_op(inst.operands.first(), env, line)?;
             let src_sym = inst.operands.get(1).map(|o| self.eval_operand(o, env));
-            let (buf_id, row, col, _coords, _nd_box, width_elems, addr_width, _) =
+            let (buf_id, row, col, coords, width_elems, addr_width, _) =
                 self.decompose_global_ptr(src_sym, transfer_bytes);
+            let core_coords: Vec<LinearExpr> =
+                coords.iter().rev().map(LinearExpr::duplicate).collect();
             let (mb_region, mb_off, _, mbar_dest_rank) =
                 self.resolve_shared_addr_op(inst.operands.get(3), env, line)?;
             if is_cluster && dest_rank != mbar_dest_rank {
@@ -565,8 +567,7 @@ impl<'a> LowerCtx<'a> {
                 inst: CoreInst::TmaLoad {
                     span: TmaGlobalSpan::Linear {
                         buf_id,
-                        row,
-                        col,
+                        coords: core_coords,
                         width_elems,
                         addr_width,
                         transfer_bytes,
@@ -581,8 +582,10 @@ impl<'a> LowerCtx<'a> {
             Ok(())
         } else {
             let dst_sym = inst.operands.first().map(|o| self.eval_operand(o, env));
-            let (buf_id, row, col, _coords, _nd_box, width_elems, addr_width, _) =
+            let (buf_id, row, col, coords, width_elems, addr_width, _) =
                 self.decompose_global_ptr(dst_sym, transfer_bytes);
+            let core_coords: Vec<LinearExpr> =
+                coords.iter().rev().map(LinearExpr::duplicate).collect();
             let (src_region_id, src_byte_offset, _, _) =
                 self.resolve_shared_addr_op(inst.operands.get(1), env, line)?;
             let (buf_name, elem_bytes) = self
@@ -616,8 +619,7 @@ impl<'a> LowerCtx<'a> {
                 inst: CoreInst::TmaStore {
                     span: TmaGlobalSpan::Linear {
                         buf_id,
-                        row,
-                        col,
+                        coords: core_coords,
                         width_elems,
                         addr_width,
                         transfer_bytes,
@@ -759,8 +761,10 @@ impl<'a> LowerCtx<'a> {
                     ..
                 }) if byte_offset.is_some() || row_col.is_some() || nd_coords.is_some()
             );
-            let (buf_id, row, col, coords, nd_box, width_elems, addr_width, _) =
+            let (buf_id, row, col, coords, width_elems, addr_width, _) =
                 self.decompose_global_ptr(addr_sym, width_bytes);
+            let core_coords: Vec<LinearExpr> =
+                coords.iter().rev().map(LinearExpr::duplicate).collect();
             let (buf_name, buf_is_in, buf_elem_bytes) = self
                 .buffers_by_id
                 .get(&buf_id)
@@ -783,31 +787,16 @@ impl<'a> LowerCtx<'a> {
             let load_coord = row.duplicate();
             let origin_row = row.duplicate();
             let origin_col = col.duplicate();
-            if let Some((nd_dims_rev, nd_coords_rev)) = nd_box {
-                out.push(CoreStmt::Inst {
-                    site_id,
-                    inst: CoreInst::GlobalLoadNd {
-                        buf_id,
-                        dims: nd_dims_rev,
-                        coords: nd_coords_rev,
-                        width_elems,
-                        addr_width,
-                        cache_hint,
-                    },
-                });
-            } else {
-                out.push(CoreStmt::Inst {
-                    site_id,
-                    inst: CoreInst::GlobalLoad {
-                        buf_id,
-                        row,
-                        col,
-                        width_elems,
-                        addr_width,
-                        cache_hint,
-                    },
-                });
-            }
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::GlobalLoad {
+                    buf_id,
+                    coords: core_coords,
+                    width_elems,
+                    addr_width,
+                    cache_hint,
+                },
+            });
             let scope = if addr_uniform {
                 VarScope::CtaUniform
             } else {
@@ -1029,8 +1018,10 @@ impl<'a> LowerCtx<'a> {
                 ));
             }
             let addr_sym = inst.operands.first().map(|o| self.eval_operand(o, env));
-            let (buf_id, row, col, coords, nd_box, width_elems, addr_width, slot_expr) =
+            let (buf_id, row, col, coords, width_elems, addr_width, slot_expr) =
                 self.decompose_global_ptr(addr_sym, width_bytes);
+            let core_coords: Vec<LinearExpr> =
+                coords.iter().rev().map(LinearExpr::duplicate).collect();
             let buf_name = self
                 .buffers_by_id
                 .get(&buf_id)
@@ -1050,32 +1041,17 @@ impl<'a> LowerCtx<'a> {
                     is_store: true,
                 },
             );
-            if let Some((nd_dims_rev, nd_coords_rev)) = nd_box {
-                out.push(CoreStmt::Inst {
-                    site_id,
-                    inst: CoreInst::GlobalStoreNd {
-                        buf_id,
-                        dims: nd_dims_rev,
-                        coords: nd_coords_rev,
-                        width_elems,
-                        addr_width,
-                        nd_atomic: None,
-                        slot_expr,
-                    },
-                });
-            } else {
-                out.push(CoreStmt::Inst {
-                    site_id,
-                    inst: CoreInst::GlobalStore {
-                        buf_id,
-                        row,
-                        col,
-                        width_elems,
-                        addr_width,
-                        slot_expr,
-                    },
-                });
-            }
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::GlobalStore {
+                    buf_id,
+                    coords: core_coords,
+                    width_elems,
+                    addr_width,
+                    atomic: None,
+                    slot_expr,
+                },
+            });
             return Ok(());
         }
 
@@ -1229,8 +1205,10 @@ impl<'a> LowerCtx<'a> {
 
         if is_global {
             let addr_sym = Some(self.eval_operand(mem_op, env));
-            let (buf_id, row, col, _coords, nd_box, width_elems, addr_width, slot_expr) =
+            let (buf_id, row, col, coords, width_elems, addr_width, slot_expr) =
                 self.decompose_global_ptr(addr_sym, width_bytes);
+            let core_coords: Vec<LinearExpr> =
+                coords.iter().rev().map(LinearExpr::duplicate).collect();
             let buf_name = self
                 .buffers_by_id
                 .get(&buf_id)
@@ -1254,34 +1232,17 @@ impl<'a> LowerCtx<'a> {
                     guards: self.path_guards.iter().map(LinearCmp::duplicate).collect(),
                 },
             );
-            if let Some((nd_dims_rev, nd_coords_rev)) = nd_box {
-                out.push(CoreStmt::Inst {
-                    site_id,
-                    inst: CoreInst::GlobalStoreNd {
-                        buf_id,
-                        dims: nd_dims_rev,
-                        coords: nd_coords_rev,
-                        width_elems,
-                        addr_width,
-                        nd_atomic: Some((atomic_op, scope)),
-                        slot_expr,
-                    },
-                });
-            } else {
-                out.push(CoreStmt::Inst {
-                    site_id,
-                    inst: CoreInst::GlobalAtomic {
-                        buf_id,
-                        op: atomic_op,
-                        scope,
-                        row,
-                        col,
-                        width_elems,
-                        addr_width,
-                        slot_expr,
-                    },
-                });
-            }
+            out.push(CoreStmt::Inst {
+                site_id,
+                inst: CoreInst::GlobalStore {
+                    buf_id,
+                    coords: core_coords,
+                    width_elems,
+                    addr_width,
+                    atomic: Some((atomic_op, scope)),
+                    slot_expr,
+                },
+            });
         } else {
             let (region_id, byte_offset, _, target_rank) =
                 self.resolve_shared_addr_op(Some(mem_op), env, line)?;
@@ -1418,7 +1379,6 @@ impl<'a> LowerCtx<'a> {
             ));
         }
 
-        let lane_expr = expr_var(self.laneid_var, VarScope::ThreadLocal);
         let (sfa_row_expr, sfb_col_expr) = self.extract_mma_scale_exprs(inst, desc.kind, env);
 
         out.push(CoreStmt::Inst {
@@ -1428,7 +1388,6 @@ impl<'a> LowerCtx<'a> {
                 membermask: 0xFFFF_FFFF,
                 active_lanes_mask: env.active_lanes_mask,
                 acc_dtype: desc.d_dtype,
-                lane_expr,
                 sfa_row_expr,
                 sfb_col_expr,
             },
@@ -1546,17 +1505,15 @@ impl<'a> LowerCtx<'a> {
         LinearExpr,
         LinearExpr,
         Vec<LinearExpr>,
-        Option<(Vec<LinearExpr>, Vec<LinearExpr>)>,
         u32,
         AddrWidth,
         Option<LinearExpr>,
     ) {
-        let build_2d_coords = |rank: usize, r: &LinearExpr, c: &LinearExpr| -> Vec<LinearExpr> {
-            if rank == 1 {
-                vec![c.duplicate()]
-            } else {
-                vec![r.duplicate(), c.duplicate()]
-            }
+        let make_unk_coords = |rank: usize, unk_e: &LinearExpr| -> Vec<LinearExpr> {
+            let r = rank.max(1);
+            let mut cs: Vec<LinearExpr> = (0..r - 1).map(|_| expr_const(0)).collect();
+            cs.push(unk_e.duplicate());
+            cs
         };
         match sym {
             Some(SymVal::GlobalPtr {
@@ -1573,7 +1530,6 @@ impl<'a> LowerCtx<'a> {
                         expr_const(0),
                         expr_const(0),
                         vec![expr_const(0)],
-                        None,
                         width_bytes.max(1),
                         addr_width,
                         slot_expr,
@@ -1604,20 +1560,11 @@ impl<'a> LowerCtx<'a> {
                     } else {
                         None
                     };
-                    let nd_dims_rev: Vec<LinearExpr> = meta
-                        .nd_dims
-                        .iter()
-                        .rev()
-                        .map(LinearExpr::duplicate)
-                        .collect();
-                    let nd_coords_rev: Vec<LinearExpr> =
-                        cs.iter().rev().map(LinearExpr::duplicate).collect();
                     return (
                         buf_id,
                         r_compat,
                         c_compat,
                         cs,
-                        Some((nd_dims_rev, nd_coords_rev)),
                         width_elems,
                         addr_width,
                         slot,
@@ -1653,6 +1600,9 @@ impl<'a> LowerCtx<'a> {
                     if rank < 3 {
                         return None;
                     }
+                    if expr_as_const(eo) == Some(0) {
+                        return Some((0..rank).map(|_| expr_const(0)).collect());
+                    }
                     let mut rem = eo.duplicate();
                     let mut rev = Vec::with_capacity(rank);
                     for dim_e in meta.nd_dims[1..].iter().rev() {
@@ -1669,9 +1619,81 @@ impl<'a> LowerCtx<'a> {
                     Some(rev)
                 };
 
+                // Helper to split a 2D `(row, col)` pair across constant middle dims for rank >= 3.
+                let split_nd_from_row_col =
+                    |r: &LinearExpr, c: &LinearExpr| -> Option<Vec<LinearExpr>> {
+                        if rank < 3 {
+                            return None;
+                        }
+                        if expr_as_const(r) == Some(0) && expr_as_const(c) == Some(0) {
+                            return Some((0..rank).map(|_| expr_const(0)).collect());
+                        }
+                        let mut rem = r.duplicate();
+                        let mut rev = Vec::with_capacity(rank);
+                        rev.push(c.duplicate());
+                        for dim_e in meta.nd_dims[1..rank - 1].iter().rev() {
+                            let d = expr_as_const(dim_e)?;
+                            if d <= 0 {
+                                return None;
+                            }
+                            let (q, rem_d) = split_by_constant_stride(&rem, d);
+                            rev.push(rem_d);
+                            rem = q;
+                        }
+                        rev.push(rem);
+                        rev.reverse();
+                        Some(rev)
+                    };
+
                 let elem_off_opt = byte_offset
                     .as_ref()
                     .and_then(|bo| expr_div_exact(bo, i64::from(elem_b)));
+
+                // Rank-1 buffers MUST NOT fold by `dim_cols_const` (which equals the full 1D size!).
+                if rank == 1 {
+                    let col_1d = if let Some((r, c)) = row_col {
+                        if expr_as_const(&r) == Some(0) {
+                            Some(c)
+                        } else if let Some(dim_c) = dim_c_opt
+                            && dim_c > 0
+                        {
+                            Some(expr_add(&expr_scale(&r, dim_c), &c))
+                        } else {
+                            elem_off_opt
+                        }
+                    } else {
+                        elem_off_opt
+                    };
+                    if let Some(c) = col_1d {
+                        let slot = if null_prot {
+                            slot_expr.or_else(|| Some(c.duplicate()))
+                        } else {
+                            None
+                        };
+                        return (
+                            buf_id,
+                            expr_const(0),
+                            c.duplicate(),
+                            vec![c],
+                            width_elems,
+                            addr_width,
+                            slot,
+                        );
+                    }
+                    let unk =
+                        self.var_table
+                            .fresh("unk_col", VarUniformity::Thread, None, None, None);
+                    let unk_e = expr_var(unk, VarScope::ThreadLocal);
+                    return (
+                        buf_id,
+                        expr_const(0),
+                        unk_e.duplicate(),
+                        vec![unk_e],
+                        width_elems,
+                        addr_width,
+                        None,
+                    );
+                }
 
                 if let Some((r, c)) = row_col {
                     if let Some(dim_c) = dim_c_opt
@@ -1680,28 +1702,55 @@ impl<'a> LowerCtx<'a> {
                     {
                         let (folded_r, folded_c) = split_by_constant_stride(&c, dim_c);
                         let slot = extract_slot(elem_off_opt.as_ref().or(Some(&c)), &folded_r);
-                        let coords = elem_off_opt
-                            .as_ref()
-                            .or(Some(&c))
-                            .and_then(split_nd_from_elem)
-                            .unwrap_or_else(|| build_2d_coords(rank, &folded_r, &folded_c));
+                        let coords_opt = if rank == 2 {
+                            Some(vec![folded_r.duplicate(), folded_c.duplicate()])
+                        } else {
+                            elem_off_opt
+                                .as_ref()
+                                .or(Some(&c))
+                                .and_then(split_nd_from_elem)
+                                .or_else(|| split_nd_from_row_col(&folded_r, &folded_c))
+                        };
+                        let coords = coords_opt.unwrap_or_else(|| {
+                            let unk = self.var_table.fresh(
+                                "unk_col",
+                                VarUniformity::Thread,
+                                None,
+                                None,
+                                None,
+                            );
+                            make_unk_coords(rank, &expr_var(unk, VarScope::ThreadLocal))
+                        });
                         return (
                             buf_id,
                             folded_r,
                             folded_c,
                             coords,
-                            None,
                             width_elems,
                             addr_width,
                             slot,
                         );
                     }
                     let slot = extract_slot(elem_off_opt.as_ref(), &r);
-                    let coords = elem_off_opt
-                        .as_ref()
-                        .and_then(split_nd_from_elem)
-                        .unwrap_or_else(|| build_2d_coords(rank, &r, &c));
-                    return (buf_id, r, c, coords, None, width_elems, addr_width, slot);
+                    let coords_opt = if rank == 2 {
+                        Some(vec![r.duplicate(), c.duplicate()])
+                    } else {
+                        elem_off_opt
+                            .as_ref()
+                            .and_then(split_nd_from_elem)
+                            .or_else(|| split_nd_from_row_col(&r, &c))
+                    };
+                    let coords = coords_opt.unwrap_or_else(|| {
+                        let unk = self.var_table.fresh(
+                            "unk_col",
+                            VarUniformity::Thread,
+                            None,
+                            None,
+                            None,
+                        );
+                        make_unk_coords(rank, &expr_var(unk, VarScope::ThreadLocal))
+                    });
+                    return (buf_id, r, c, coords, width_elems, addr_width, slot);
                 }
 
                 if let Some(elem_off) = elem_off_opt {
@@ -1710,23 +1759,42 @@ impl<'a> LowerCtx<'a> {
                     {
                         let (r, c) = split_by_constant_stride(&elem_off, dim_c);
                         let slot = extract_slot(Some(&elem_off), &r);
-                        let coords = split_nd_from_elem(&elem_off)
-                            .unwrap_or_else(|| build_2d_coords(rank, &r, &c));
-                        return (buf_id, r, c, coords, None, width_elems, addr_width, slot);
+                        let coords_opt = if rank == 2 {
+                            Some(vec![r.duplicate(), c.duplicate()])
+                        } else {
+                            split_nd_from_elem(&elem_off).or_else(|| split_nd_from_row_col(&r, &c))
+                        };
+                        let coords = coords_opt.unwrap_or_else(|| {
+                            let unk = self.var_table.fresh(
+                                "unk_col",
+                                VarUniformity::Thread,
+                                None,
+                                None,
+                                None,
+                            );
+                            make_unk_coords(rank, &expr_var(unk, VarScope::ThreadLocal))
+                        });
+                        return (buf_id, r, c, coords, width_elems, addr_width, slot);
                     }
                     let r = expr_const(0);
                     let slot = extract_slot(Some(&elem_off), &r);
-                    let coords = build_2d_coords(rank, &r, &elem_off);
-                    return (
-                        buf_id,
-                        r,
-                        elem_off,
-                        coords,
-                        None,
-                        width_elems,
-                        addr_width,
-                        slot,
-                    );
+                    let coords_opt = if rank == 2 {
+                        Some(vec![r.duplicate(), elem_off.duplicate()])
+                    } else {
+                        split_nd_from_elem(&elem_off)
+                            .or_else(|| split_nd_from_row_col(&r, &elem_off))
+                    };
+                    let coords = coords_opt.unwrap_or_else(|| {
+                        let unk = self.var_table.fresh(
+                            "unk_col",
+                            VarUniformity::Thread,
+                            None,
+                            None,
+                            None,
+                        );
+                        make_unk_coords(rank, &expr_var(unk, VarScope::ThreadLocal))
+                    });
+                    return (buf_id, r, elem_off, coords, width_elems, addr_width, slot);
                 }
 
                 // Unresolved offset: fail closed via unconstrained fresh col variable (and `None` slot).
@@ -1734,13 +1802,12 @@ impl<'a> LowerCtx<'a> {
                     .var_table
                     .fresh("unk_col", VarUniformity::Thread, None, None, None);
                 let unk_e = expr_var(unk, VarScope::ThreadLocal);
-                let coords = build_2d_coords(rank, &expr_const(0), &unk_e);
+                let coords = make_unk_coords(rank, &unk_e);
                 (
                     buf_id,
                     expr_const(0),
                     unk_e,
                     coords,
-                    None,
                     width_elems,
                     addr_width,
                     None,
@@ -1751,7 +1818,6 @@ impl<'a> LowerCtx<'a> {
                 expr_const(0),
                 expr_const(0),
                 vec![expr_const(0)],
-                None,
                 width_bytes.max(1),
                 AddrWidth::U64Offset,
                 None,

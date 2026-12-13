@@ -1,7 +1,8 @@
 //! Typed lossless AST for the canonical `sm_120`/`sm_120a` PTX subset and real `nvcc -O3` output.
 
+use crate::hw_numerics::FloatRoundMode;
 use std::fmt;
-use verikernel_core::ir::{AtomicOp, DType, MmaKind};
+use verikernel_core::ir::{AtomicOp, CmpOp, DType, MmaKind};
 
 /// Parsed `.target` architecture directive.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,6 +118,34 @@ pub enum Operand {
     Discard,
 }
 
+impl Operand {
+    /// Invokes `f` for every non-discard register name defined by this destination operand,
+    /// including both outputs of [`Operand::DualReg`] and every element of [`Operand::Tuple`].
+    pub fn for_each_defined_reg<'a>(&'a self, mut f: impl FnMut(&'a str)) {
+        self.for_each_defined_reg_inner(&mut f);
+    }
+
+    fn for_each_defined_reg_inner<'a>(&'a self, f: &mut impl FnMut(&'a str)) {
+        match self {
+            Self::Reg(r) if r != "_" => f(r.as_str()),
+            Self::DualReg(r, q) => {
+                if r != "_" {
+                    f(r.as_str());
+                }
+                if q != "_" {
+                    f(q.as_str());
+                }
+            }
+            Self::Tuple(items) => {
+                for item in items {
+                    item.for_each_defined_reg_inner(f);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl fmt::Display for Operand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -181,6 +210,38 @@ impl PtxInst {
 
     pub fn has_modifier(&self, m: &str) -> bool {
         self.modifiers.iter().any(|x| x == m)
+    }
+
+    /// Parses the comparison predicate modifier of a `setp` instruction, including unsigned
+    /// aliases (`lo`/`ls`/`hi`/`hs`) and unordered float suffixes (`equ`/`neu`/`ltu`/`leu`/`gtu`/`geu`).
+    pub fn parse_setp_cmp(&self) -> Option<CmpOp> {
+        for m in &self.modifiers {
+            match m.as_str() {
+                "eq" | "equ" => return Some(CmpOp::Eq),
+                "ne" | "neu" => return Some(CmpOp::Ne),
+                "lt" | "ltu" | "lo" => return Some(CmpOp::Lt),
+                "le" | "leu" | "ls" => return Some(CmpOp::Le),
+                "gt" | "gtu" | "hi" => return Some(CmpOp::Gt),
+                "ge" | "geu" | "hs" => return Some(CmpOp::Ge),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Parses the IEEE-754 floating-point rounding modifier (`rn`/`rni`, `rz`/`rzi`,
+    /// `rm`/`rmi`, `rp`/`rpi`), defaulting to round-to-nearest-even (`FloatRoundMode::Rn`).
+    pub fn parse_float_round_mode(&self) -> FloatRoundMode {
+        for m in &self.modifiers {
+            match m.as_str() {
+                "rz" | "rzi" => return FloatRoundMode::Rz,
+                "rm" | "rmi" => return FloatRoundMode::Rm,
+                "rp" | "rpi" => return FloatRoundMode::Rp,
+                "rn" | "rni" => return FloatRoundMode::Rn,
+                _ => {}
+            }
+        }
+        FloatRoundMode::Rn
     }
 }
 

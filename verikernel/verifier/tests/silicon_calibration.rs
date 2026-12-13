@@ -6,8 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use verikernel::hw_numerics::{Dy, SfuOp, Sm120BfmaConfig, sfu_envelope};
 use verikernel::ptx::parse_ptx;
-use verikernel::sim::mma::{MmaDotInput, eval_sm120_mma_dot};
-use verikernel::sim::{SimConfig, simulate_grid};
+use verikernel::sim::{MmaDotInput, SimConfig, eval_sm120_mma_dot, simulate_grid};
 use verikernel_core::ir::MmaKind;
 
 #[derive(Debug, Deserialize)]

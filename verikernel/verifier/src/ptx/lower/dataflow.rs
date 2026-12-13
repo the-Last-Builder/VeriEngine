@@ -5,9 +5,10 @@ use super::abi::split_by_constant_stride;
 use super::control::parse_iv_repr;
 use crate::ptx::ast::{Operand, PredGuard, PtxInst};
 use crate::ptx::sym::{
-    NdStride, PredVal, SymEnv, SymVal, combine_scopes, combine_width, expr_add, expr_as_const,
-    expr_const, expr_div_exact, expr_normalize, expr_scale, expr_scope, expr_sub, expr_var,
-    sym_scope, sym_scope_opt, verify_magic_div_s32, verify_magic_div_u32, verify_xor_swizzle,
+    NdStride, PredVal, SymEnv, SymVal, combine_scopes, combine_width, expr_add, expr_add_checked,
+    expr_as_const, expr_const, expr_div_exact, expr_normalize, expr_scale, expr_scale_checked,
+    expr_scope, expr_sub, expr_sub_checked, expr_var, sym_scope, sym_scope_opt,
+    verify_magic_div_s32, verify_magic_div_u32, verify_xor_swizzle,
 };
 use std::collections::BTreeSet;
 use verikernel_core::ir::{
@@ -978,9 +979,11 @@ impl<'a> LowerCtx<'a> {
                         } else {
                             AddrWidth::U32Offset
                         };
-                        SymVal::Linear {
-                            expr: expr_sub(&ea, &eb),
-                            width: w,
+                        match expr_sub_checked(&ea, &eb) {
+                            Some(expr) => SymVal::Linear { expr, width: w },
+                            None => SymVal::Opaque {
+                                scope: combine_scopes(expr_scope(&ea), expr_scope(&eb)),
+                            },
                         }
                     }
                     _ => SymVal::Opaque {
@@ -998,13 +1001,13 @@ impl<'a> LowerCtx<'a> {
                         || inst.has_modifier("u64")
                         || inst.has_modifier("b64");
                     let width = if is_64 { wa } else { AddrWidth::U32Offset };
-                    env.regs.insert(
-                        dst,
-                        SymVal::Linear {
-                            expr: expr_scale(&ea, -1),
-                            width,
+                    let next_val = match expr_scale_checked(&ea, -1) {
+                        Some(expr) => SymVal::Linear { expr, width },
+                        None => SymVal::Opaque {
+                            scope: expr_scope(&ea),
                         },
-                    );
+                    };
+                    env.regs.insert(dst, next_val);
                     return;
                 }
                 env.regs.insert(
@@ -1910,7 +1913,7 @@ impl<'a> LowerCtx<'a> {
                 env.regs.insert(dst, SymVal::Opaque { scope });
             }
             "setp" => {
-                let cmp_op = parse_setp_cmp(&inst.modifiers);
+                let cmp_op = inst.parse_setp_cmp();
                 let a = inst.operands.get(1).map(|o| self.eval_operand(o, env));
                 let b = inst.operands.get(2).map(|o| self.eval_operand(o, env));
                 let is_unsigned = is_unsigned_ptx_inst(inst);
@@ -2166,14 +2169,19 @@ impl<'a> LowerCtx<'a> {
             } else {
                 AddrWidth::U32Offset
             };
+            let Some(sum_expr) = expr_add_checked(&ea, &eb) else {
+                return SymVal::Opaque {
+                    scope: combine_scopes(expr_scope(&ea), expr_scope(&eb)),
+                };
+            };
             if is_u64 && (aw_widened || bw_widened) && matches!(w, AddrWidth::U32Offset) {
                 return SymVal::WidenedLinear {
-                    expr: expr_add(&ea, &eb),
+                    expr: sum_expr,
                     width: w,
                 };
             }
             return SymVal::Linear {
-                expr: expr_add(&ea, &eb),
+                expr: sum_expr,
                 width: w,
             };
         }
@@ -2631,15 +2639,19 @@ impl<'a> LowerCtx<'a> {
                 AddrWidth::U32Offset
             };
             if let Some(ca) = expr_as_const(&ea) {
-                return SymVal::Linear {
-                    expr: expr_scale(&eb, ca),
-                    width,
+                return match expr_scale_checked(&eb, ca) {
+                    Some(expr) => SymVal::Linear { expr, width },
+                    None => SymVal::Opaque {
+                        scope: combine_scopes(expr_scope(&ea), expr_scope(&eb)),
+                    },
                 };
             }
             if let Some(cb) = expr_as_const(&eb) {
-                return SymVal::Linear {
-                    expr: expr_scale(&ea, cb),
-                    width,
+                return match expr_scale_checked(&ea, cb) {
+                    Some(expr) => SymVal::Linear { expr, width },
+                    None => SymVal::Opaque {
+                        scope: combine_scopes(expr_scope(&ea), expr_scope(&eb)),
+                    },
                 };
             }
             if let Some((row, stride_var, scale_bytes)) = self.match_stride_mul(&ea, &eb) {
@@ -2942,25 +2954,9 @@ pub(super) fn is_unit_var(e: &LinearExpr, var_id: u32) -> bool {
 }
 
 pub(super) fn collect_dst_names(op: &Operand, out: &mut BTreeSet<String>) {
-    match op {
-        Operand::Reg(r) => {
-            out.insert(r.clone());
-        }
-        Operand::DualReg(a, b) => {
-            if a != "_" {
-                out.insert(a.clone());
-            }
-            if b != "_" {
-                out.insert(b.clone());
-            }
-        }
-        Operand::Tuple(items) => {
-            for item in items {
-                collect_dst_names(item, out);
-            }
-        }
-        _ => {}
-    }
+    op.for_each_defined_reg(|r| {
+        out.insert(r.to_owned());
+    });
 }
 
 pub(super) fn is_integer_ptx_inst(inst: &PtxInst) -> bool {
@@ -2986,19 +2982,4 @@ pub(super) fn is_unsigned_ptx_inst(inst: &PtxInst) -> bool {
     inst.modifiers
         .iter()
         .any(|m| matches!(m.as_str(), "u8" | "u16" | "u32" | "u64"))
-}
-
-pub(super) fn parse_setp_cmp(mods: &[String]) -> Option<CmpOp> {
-    for m in mods {
-        match m.as_str() {
-            "eq" | "equ" => return Some(CmpOp::Eq),
-            "ne" | "neu" => return Some(CmpOp::Ne),
-            "lt" | "ltu" | "lo" => return Some(CmpOp::Lt),
-            "le" | "leu" | "ls" => return Some(CmpOp::Le),
-            "gt" | "gtu" | "hi" => return Some(CmpOp::Gt),
-            "ge" | "geu" | "hs" => return Some(CmpOp::Ge),
-            _ => {}
-        }
-    }
-    None
 }

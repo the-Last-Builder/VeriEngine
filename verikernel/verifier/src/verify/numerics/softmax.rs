@@ -5,15 +5,16 @@ use super::domain::{BlockState, FloatInterval, RegVal, dy_ex2_up, range_abs_max,
 use super::error::{ErrorEnvelope, ln2_up, log2e_up};
 use super::loops::{LoopRecurrence, LoopTripBounds};
 use super::transfer::{
-    FloatOpEnv, TransferCtx, detect_mma_kind, eval_add_est, eval_float_operand,
-    eval_mma_dot_unrounded, eval_mma_subnormal_abs, eval_operand_reg_val, eval_real_add_unrounded,
-    eval_real_mul_unrounded, inst_float_format, inst_round_mode, is_float_inst,
+    FloatOpEnv, TransferCtx, eval_add_est, eval_float_operand, eval_mma_dot_unrounded,
+    eval_mma_subnormal_abs, eval_operand_reg_val, eval_real_add_unrounded, eval_real_mul_unrounded,
+    inst_float_format, is_float_inst,
 };
 use crate::hw_numerics::{
     Dy, FloatFormat, FloatRoundMode, MAX_MANTISSA_BITS, SfuOp, mma_step_error, sfu_envelope,
 };
-use crate::ptx::ast::{Operand, PtxInst};
+use crate::ptx::ast::{MmaDescriptor, Operand, PtxInst};
 use std::collections::{BTreeMap, BTreeSet};
+use verikernel_core::ir::DType;
 
 /// Online-softmax algebraic structure tag tracked across CFG edges.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -913,7 +914,7 @@ pub(super) fn try_detect_softmax_recurrence(
     let (bb, inst) = reg_writes[0];
     if !matches!(inst.opcode.as_str(), "fma" | "mad")
         || !is_float_inst(inst)
-        || inst_round_mode(inst) != FloatRoundMode::Rn
+        || inst.parse_float_round_mode() != FloatRoundMode::Rn
     {
         return None;
     }
@@ -1087,7 +1088,7 @@ pub(super) fn try_detect_mma_softmax_accum_recurrence(
     let (mul_bb, mul_inst) = reg_writes[0];
     if mul_inst.opcode != "mul"
         || !is_float_inst(mul_inst)
-        || inst_round_mode(mul_inst) != FloatRoundMode::Rn
+        || mul_inst.parse_float_round_mode() != FloatRoundMode::Rn
     {
         return None;
     }
@@ -1143,7 +1144,9 @@ pub(super) fn try_detect_mma_softmax_accum_recurrence(
         if minst.opcode != "mma" {
             return None;
         }
-        let (kind, out_is_f16) = detect_mma_kind(minst)?;
+        let desc = MmaDescriptor::parse(minst).ok()?;
+        let kind = desc.kind;
+        let out_is_f16 = desc.d_dtype == DType::F16;
         if out_is_f16 {
             return None;
         }

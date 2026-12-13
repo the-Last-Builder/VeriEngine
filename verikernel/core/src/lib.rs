@@ -21,7 +21,10 @@
     )
 )]
 
+pub mod algebra;
 pub mod checker;
 pub mod ir;
 pub mod lifting;
+pub mod linear;
+pub mod numerics;
 pub mod swizzle;

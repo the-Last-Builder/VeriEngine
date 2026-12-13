@@ -13,11 +13,13 @@
 //!   via real K/V loop lifting and `QF_UFNRA` inductive proofs in `Z3 ∧ CVC5`.
 
 mod attention;
+pub(crate) mod basis;
 pub(crate) mod canon;
 mod coverage;
 pub(crate) mod expr;
 mod lift;
 mod mma;
+mod rat_poly;
 pub(crate) mod smt_equiv;
 pub(crate) mod spec_lower;
 
@@ -41,6 +43,9 @@ use lift::{LiftCtx, LiftState, lift_cfg_region};
 use mma::spec_buffer_ranks;
 use spec_lower::SpecLowerCtx;
 use std::collections::{BTreeMap, BTreeSet};
+use verikernel_core::algebra::{
+    CoreBinOp, CoreMathExpr, CoreRat, CoreUnaryOp, magnitude_dual_core,
+};
 use verikernel_core::ir::{CmpOp, LinearCmp, LinearExpr};
 
 /// Per-output functional equivalence metadata forwarded to the quantitative `numerics` verifier.
@@ -1035,102 +1040,394 @@ fn scalar_const_abs(sc: &ScalarConst) -> ScalarConst {
     }
 }
 
-/// Pure syntactic cancellation-free magnitude dual `M(expr)` matching `spec::eval`'s `EvalTensor.mag`.
-pub(crate) fn magnitude_dual(expr: &TensorExpr) -> TensorExpr {
-    match expr {
-        TensorExpr::Const(sc) => TensorExpr::Const(scalar_const_abs(sc)),
-        TensorExpr::ScalarParam(_) | TensorExpr::Load { .. } => {
-            expr_unary(UnaryMathOp::Abs, expr.clone())
+fn scalar_const_to_core_rat(sc: &ScalarConst) -> Option<CoreRat> {
+    if !sc.is_finite_f32() {
+        return None;
+    }
+    match sc.exact {
+        ExactAlg::Dyadic { num, shift } => {
+            if num == 0 {
+                return Some(CoreRat { num: 0, den: 1 });
+            }
+            if (0..=60).contains(&shift) {
+                let mult = 1i128.checked_shl(shift as u32)?;
+                let scaled = num.checked_mul(mult)?;
+                if scaled == i128::MIN {
+                    return None;
+                }
+                Some(CoreRat {
+                    num: scaled,
+                    den: 1,
+                })
+            } else if shift < 0 && -shift <= 60 {
+                if num == i128::MIN {
+                    return None;
+                }
+                let den = 1u128.checked_shl((-shift) as u32)?;
+                Some(CoreRat { num, den })
+            } else {
+                None
+            }
         }
-        TensorExpr::DequantElem {
-            format,
-            codes_buf,
-            code_coords,
-            scales_buf,
-            scale_coords,
-            tensor_scale,
-        } => {
-            let core_abs = expr_unary(
-                UnaryMathOp::Abs,
-                TensorExpr::DequantElem {
+        ExactAlg::Rational { num, den } => {
+            if den > 0 && num != i128::MIN {
+                Some(CoreRat {
+                    num,
+                    den: den as u128,
+                })
+            } else if den < 0 && den != i128::MIN && num != i128::MIN {
+                Some(CoreRat {
+                    num: -num,
+                    den: (-den) as u128,
+                })
+            } else {
+                None
+            }
+        }
+        ExactAlg::InvSqrt(_) | ExactAlg::Log2E | ExactAlg::Ln2 => None,
+    }
+}
+
+fn core_rat_to_scalar_const(r: CoreRat) -> ScalarConst {
+    if let Ok(d) = i128::try_from(r.den)
+        && d > 0
+    {
+        ScalarConst::from_rational(r.num, d)
+    } else {
+        ScalarConst::from_f64((r.num as f64) / (r.den as f64))
+    }
+}
+
+struct MagDualBridge {
+    atoms: Vec<TensorExpr>,
+    nonneg_consts: Vec<ScalarConst>,
+    opaque_nonneg_ops: Vec<UnaryMathOp>,
+    opaque_abs_bounded_ops: Vec<UnaryMathOp>,
+    opaque_signed_ops: Vec<UnaryMathOp>,
+    conds: Vec<Vec<IdxGuard>>,
+    reduces: Vec<(u32, IdxExpr, IdxExpr, i64)>,
+}
+
+impl MagDualBridge {
+    fn new() -> Self {
+        Self {
+            atoms: Vec::new(),
+            nonneg_consts: Vec::new(),
+            opaque_nonneg_ops: Vec::new(),
+            opaque_abs_bounded_ops: Vec::new(),
+            opaque_signed_ops: Vec::new(),
+            conds: Vec::new(),
+            reduces: Vec::new(),
+        }
+    }
+
+    fn intern_atom(&mut self, expr: TensorExpr) -> CoreMathExpr {
+        let id = self.atoms.len() as u32;
+        self.atoms.push(expr);
+        CoreMathExpr::Atom(id)
+    }
+
+    fn intern(&mut self, expr: &TensorExpr) -> CoreMathExpr {
+        match expr {
+            TensorExpr::Const(sc) => {
+                if let Some(r) = scalar_const_to_core_rat(sc) {
+                    CoreMathExpr::Const(r)
+                } else {
+                    let id = self.nonneg_consts.len() as u32;
+                    self.nonneg_consts.push(scalar_const_abs(sc));
+                    CoreMathExpr::Unary(
+                        CoreUnaryOp::OpaqueNonneg(id),
+                        Box::new(CoreMathExpr::Const(CoreRat { num: 0, den: 1 })),
+                    )
+                }
+            }
+            TensorExpr::ScalarParam(_)
+            | TensorExpr::Load { .. }
+            | TensorExpr::QuantizeCode { .. }
+            | TensorExpr::QuantizeScale { .. }
+            | TensorExpr::Opaque(_) => self.intern_atom(expr.clone()),
+            TensorExpr::DequantElem {
+                format,
+                codes_buf,
+                code_coords,
+                scales_buf,
+                scale_coords,
+                tensor_scale,
+            } => {
+                let core_deq = TensorExpr::DequantElem {
                     format: *format,
                     codes_buf: codes_buf.clone(),
                     code_coords: code_coords.clone(),
                     scales_buf: scales_buf.clone(),
                     scale_coords: scale_coords.clone(),
                     tensor_scale: None,
-                },
-            );
-            match tensor_scale {
-                Some(ts) => expr_mul(core_abs, magnitude_dual(ts)),
-                None => core_abs,
+                };
+                let core_atom = self.intern_atom(core_deq);
+                match tensor_scale {
+                    Some(ts) => CoreMathExpr::Binary(
+                        CoreBinOp::Mul,
+                        Box::new(core_atom),
+                        Box::new(self.intern(ts)),
+                    ),
+                    None => core_atom,
+                }
+            }
+            TensorExpr::Unary { op, arg } => match op {
+                UnaryMathOp::RoundTo(_) => self.intern(arg),
+                UnaryMathOp::Neg => {
+                    CoreMathExpr::Unary(CoreUnaryOp::Neg, Box::new(self.intern(arg)))
+                }
+                UnaryMathOp::Abs => {
+                    CoreMathExpr::Unary(CoreUnaryOp::Abs, Box::new(self.intern(arg)))
+                }
+                UnaryMathOp::Sqrt => {
+                    CoreMathExpr::Unary(CoreUnaryOp::Sqrt, Box::new(self.intern(arg)))
+                }
+                UnaryMathOp::Exp => {
+                    CoreMathExpr::Unary(CoreUnaryOp::Exp, Box::new(self.intern(arg)))
+                }
+                UnaryMathOp::Exp2 => {
+                    CoreMathExpr::Unary(CoreUnaryOp::Exp2, Box::new(self.intern(arg)))
+                }
+                UnaryMathOp::Sigmoid => {
+                    CoreMathExpr::Unary(CoreUnaryOp::Sigmoid, Box::new(self.intern(arg)))
+                }
+                UnaryMathOp::Silu => {
+                    CoreMathExpr::Unary(CoreUnaryOp::Silu, Box::new(self.intern(arg)))
+                }
+                UnaryMathOp::Rsqrt => {
+                    let op_idx = self.opaque_nonneg_ops.len() as u32;
+                    self.opaque_nonneg_ops.push(*op);
+                    CoreMathExpr::Unary(
+                        CoreUnaryOp::OpaqueNonneg(0x8000_0000 | op_idx),
+                        Box::new(self.intern(arg)),
+                    )
+                }
+                UnaryMathOp::Tanh | UnaryMathOp::Sin | UnaryMathOp::Cos => {
+                    let op_idx = self.opaque_abs_bounded_ops.len() as u32;
+                    self.opaque_abs_bounded_ops.push(*op);
+                    CoreMathExpr::Unary(
+                        CoreUnaryOp::OpaqueAbsBounded(op_idx),
+                        Box::new(self.intern(arg)),
+                    )
+                }
+                UnaryMathOp::Log | UnaryMathOp::Log2 | UnaryMathOp::Gelu => {
+                    let op_idx = self.opaque_signed_ops.len() as u32;
+                    self.opaque_signed_ops.push(*op);
+                    CoreMathExpr::Unary(
+                        CoreUnaryOp::OpaqueSigned(op_idx),
+                        Box::new(self.intern(arg)),
+                    )
+                }
+            },
+            TensorExpr::Binary { op, lhs, rhs } => {
+                let core_op = match op {
+                    BinaryMathOp::Add => Some(CoreBinOp::Add),
+                    BinaryMathOp::Sub => Some(CoreBinOp::Sub),
+                    BinaryMathOp::Mul => Some(CoreBinOp::Mul),
+                    BinaryMathOp::Div => Some(CoreBinOp::Div),
+                    BinaryMathOp::Max => Some(CoreBinOp::Max),
+                    BinaryMathOp::Min => Some(CoreBinOp::Min),
+                    BinaryMathOp::FloorDiv
+                    | BinaryMathOp::Mod
+                    | BinaryMathOp::CmpEq
+                    | BinaryMathOp::CmpLt
+                    | BinaryMathOp::CmpLe => None,
+                };
+                if let Some(cop) = core_op {
+                    CoreMathExpr::Binary(
+                        cop,
+                        Box::new(self.intern(lhs)),
+                        Box::new(self.intern(rhs)),
+                    )
+                } else {
+                    self.intern_atom(expr.clone())
+                }
+            }
+            TensorExpr::Fma { a, b, c } => CoreMathExpr::Fma(
+                Box::new(self.intern(a)),
+                Box::new(self.intern(b)),
+                Box::new(self.intern(c)),
+            ),
+            TensorExpr::Ite {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                let cid = self.conds.len() as u32;
+                self.conds.push(cond.clone());
+                CoreMathExpr::Ite(
+                    cid,
+                    Box::new(self.intern(then_val)),
+                    Box::new(self.intern(else_val)),
+                )
+            }
+            TensorExpr::Reduce {
+                kind,
+                bound_id,
+                lo,
+                hi,
+                step,
+                body,
+            } => {
+                if matches!(kind, ExprReduceKind::ArgMax) {
+                    return self.intern_atom(expr.clone());
+                }
+                let rid = self.reduces.len() as u32;
+                self.reduces
+                    .push((*bound_id, lo.clone(), hi.clone(), *step));
+                let core_body = Box::new(self.intern(body));
+                match kind {
+                    ExprReduceKind::Sum => CoreMathExpr::ReduceSum {
+                        var_id: rid,
+                        lo: 0,
+                        hi: 1,
+                        body: core_body,
+                    },
+                    ExprReduceKind::Max => CoreMathExpr::ReduceMax {
+                        var_id: rid,
+                        lo: 0,
+                        hi: 1,
+                        body: core_body,
+                    },
+                    ExprReduceKind::Min => CoreMathExpr::ReduceMin {
+                        var_id: rid,
+                        lo: 0,
+                        hi: 1,
+                        body: core_body,
+                    },
+                    ExprReduceKind::ArgMax => self.intern_atom(expr.clone()),
+                }
             }
         }
-        TensorExpr::Unary { op, arg } => match op {
-            UnaryMathOp::Neg | UnaryMathOp::Abs | UnaryMathOp::RoundTo(_) => magnitude_dual(arg),
-            UnaryMathOp::Sqrt => expr_unary(UnaryMathOp::Sqrt, magnitude_dual(arg)),
-            other => expr_unary(UnaryMathOp::Abs, expr_unary(*other, (**arg).clone())),
-        },
-        TensorExpr::Binary { op, lhs, rhs } => match op {
-            BinaryMathOp::Add | BinaryMathOp::Sub => {
-                expr_add(magnitude_dual(lhs), magnitude_dual(rhs))
-            }
-            BinaryMathOp::Mul => expr_mul(magnitude_dual(lhs), magnitude_dual(rhs)),
-            BinaryMathOp::Div => expr_div(
-                magnitude_dual(lhs),
-                expr_unary(UnaryMathOp::Abs, (**rhs).clone()),
-            ),
-            BinaryMathOp::Max | BinaryMathOp::Min => {
-                expr_binary(BinaryMathOp::Max, magnitude_dual(lhs), magnitude_dual(rhs))
-            }
-            other => expr_unary(
-                UnaryMathOp::Abs,
-                expr_binary(*other, (**lhs).clone(), (**rhs).clone()),
-            ),
-        },
-        TensorExpr::Fma { a, b, c } => expr_add(
-            expr_mul(magnitude_dual(a), magnitude_dual(b)),
-            magnitude_dual(c),
-        ),
-        TensorExpr::Ite {
-            cond,
-            then_val,
-            else_val,
-        } => TensorExpr::Ite {
-            cond: cond.clone(),
-            then_val: Box::new(magnitude_dual(then_val)),
-            else_val: Box::new(magnitude_dual(else_val)),
-        },
-        TensorExpr::Reduce {
-            kind,
-            bound_id,
-            lo,
-            hi,
-            step,
-            body,
-        } => match kind {
-            ExprReduceKind::Sum => TensorExpr::Reduce {
-                kind: ExprReduceKind::Sum,
-                bound_id: *bound_id,
-                lo: lo.clone(),
-                hi: hi.clone(),
-                step: *step,
-                body: Box::new(magnitude_dual(body)),
-            },
-            ExprReduceKind::Max | ExprReduceKind::Min => TensorExpr::Reduce {
-                kind: ExprReduceKind::Max,
-                bound_id: *bound_id,
-                lo: lo.clone(),
-                hi: hi.clone(),
-                step: *step,
-                body: Box::new(magnitude_dual(body)),
-            },
-            ExprReduceKind::ArgMax => expr_unary(UnaryMathOp::Abs, expr.clone()),
-        },
-        TensorExpr::QuantizeCode { .. }
-        | TensorExpr::QuantizeScale { .. }
-        | TensorExpr::Opaque(_) => expr_unary(UnaryMathOp::Abs, expr.clone()),
     }
+
+    fn unintern(&self, core: &CoreMathExpr) -> TensorExpr {
+        match core {
+            CoreMathExpr::Const(r) => TensorExpr::Const(core_rat_to_scalar_const(*r)),
+            CoreMathExpr::Atom(id) => self
+                .atoms
+                .get(*id as usize)
+                .cloned()
+                .unwrap_or_else(|| TensorExpr::Const(ScalarConst::from_int(0))),
+            CoreMathExpr::Unary(op, arg) => match *op {
+                CoreUnaryOp::OpaqueNonneg(id) if (id & 0x8000_0000) == 0 => {
+                    if let Some(sc) = self.nonneg_consts.get(id as usize) {
+                        TensorExpr::Const(sc.clone())
+                    } else {
+                        TensorExpr::Const(ScalarConst::from_int(0))
+                    }
+                }
+                CoreUnaryOp::OpaqueNonneg(id) => {
+                    let u_op = self
+                        .opaque_nonneg_ops
+                        .get((id & 0x7fff_ffff) as usize)
+                        .copied()
+                        .unwrap_or(UnaryMathOp::Rsqrt);
+                    expr_unary(u_op, self.unintern(arg))
+                }
+                CoreUnaryOp::OpaqueAbsBounded(id) => {
+                    let u_op = self
+                        .opaque_abs_bounded_ops
+                        .get(id as usize)
+                        .copied()
+                        .unwrap_or(UnaryMathOp::Tanh);
+                    expr_unary(u_op, self.unintern(arg))
+                }
+                CoreUnaryOp::OpaqueSigned(id) => {
+                    let u_op = self
+                        .opaque_signed_ops
+                        .get(id as usize)
+                        .copied()
+                        .unwrap_or(UnaryMathOp::Log);
+                    expr_unary(u_op, self.unintern(arg))
+                }
+                CoreUnaryOp::Neg => expr_unary(UnaryMathOp::Neg, self.unintern(arg)),
+                CoreUnaryOp::Abs => expr_unary(UnaryMathOp::Abs, self.unintern(arg)),
+                CoreUnaryOp::Sqrt => expr_unary(UnaryMathOp::Sqrt, self.unintern(arg)),
+                CoreUnaryOp::Exp => expr_unary(UnaryMathOp::Exp, self.unintern(arg)),
+                CoreUnaryOp::Exp2 => expr_unary(UnaryMathOp::Exp2, self.unintern(arg)),
+                CoreUnaryOp::Sigmoid => expr_unary(UnaryMathOp::Sigmoid, self.unintern(arg)),
+                CoreUnaryOp::Silu => expr_unary(UnaryMathOp::Silu, self.unintern(arg)),
+            },
+            CoreMathExpr::Binary(op, l, r) => {
+                let tl = self.unintern(l);
+                let tr = self.unintern(r);
+                match op {
+                    CoreBinOp::Add => expr_add(tl, tr),
+                    CoreBinOp::Sub => expr_binary(BinaryMathOp::Sub, tl, tr),
+                    CoreBinOp::Mul => expr_mul(tl, tr),
+                    CoreBinOp::Div => expr_div(tl, tr),
+                    CoreBinOp::Max => expr_binary(BinaryMathOp::Max, tl, tr),
+                    CoreBinOp::Min => expr_binary(BinaryMathOp::Min, tl, tr),
+                }
+            }
+            CoreMathExpr::Fma(a, b, c) => TensorExpr::Fma {
+                a: Box::new(self.unintern(a)),
+                b: Box::new(self.unintern(b)),
+                c: Box::new(self.unintern(c)),
+            },
+            CoreMathExpr::Ite(cid, t, f) => TensorExpr::Ite {
+                cond: self.conds.get(*cid as usize).cloned().unwrap_or_default(),
+                then_val: Box::new(self.unintern(t)),
+                else_val: Box::new(self.unintern(f)),
+            },
+            CoreMathExpr::ReduceSum { var_id, body, .. } => {
+                let (bound_id, lo, hi, step) = self
+                    .reduces
+                    .get(*var_id as usize)
+                    .cloned()
+                    .unwrap_or((0, IdxExpr::zero(), IdxExpr::zero(), 1));
+                TensorExpr::Reduce {
+                    kind: ExprReduceKind::Sum,
+                    bound_id,
+                    lo,
+                    hi,
+                    step,
+                    body: Box::new(self.unintern(body)),
+                }
+            }
+            CoreMathExpr::ReduceMax { var_id, body, .. } => {
+                let (bound_id, lo, hi, step) = self
+                    .reduces
+                    .get(*var_id as usize)
+                    .cloned()
+                    .unwrap_or((0, IdxExpr::zero(), IdxExpr::zero(), 1));
+                TensorExpr::Reduce {
+                    kind: ExprReduceKind::Max,
+                    bound_id,
+                    lo,
+                    hi,
+                    step,
+                    body: Box::new(self.unintern(body)),
+                }
+            }
+            CoreMathExpr::ReduceMin { var_id, body, .. } => {
+                let (bound_id, lo, hi, step) = self
+                    .reduces
+                    .get(*var_id as usize)
+                    .cloned()
+                    .unwrap_or((0, IdxExpr::zero(), IdxExpr::zero(), 1));
+                TensorExpr::Reduce {
+                    kind: ExprReduceKind::Min,
+                    bound_id,
+                    lo,
+                    hi,
+                    step,
+                    body: Box::new(self.unintern(body)),
+                }
+            }
+        }
+    }
+}
+
+/// Syntactic cancellation-free magnitude dual `M(expr)` backed by the verified
+/// [`verikernel_core::algebra::magnitude_dual_core`] kernel.
+pub(crate) fn magnitude_dual(expr: &TensorExpr) -> TensorExpr {
+    let mut bridge = MagDualBridge::new();
+    let core_in = bridge.intern(expr);
+    let core_dual = magnitude_dual_core(&core_in);
+    bridge.unintern(&core_dual)
 }
 
 /// Proves cancellation-free magnitude non-inflation `M(actual) <= M(expected)` under `guards`.

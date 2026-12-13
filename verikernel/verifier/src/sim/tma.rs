@@ -2,6 +2,7 @@
 //! `cp.async.bulk.tensor` with `Swizzle<B,4,3>`), and `mbarrier` phase tracking.
 
 use super::alu::{EvalCtx, RegState};
+use super::exec::TraceRecorder;
 use super::memory::{
     CLUSTER_SMEM_STRIDE, GlobalMemory, ResolvedTensorMap, SimError, SimErrorKind, SmemState,
     apply_tma_swizzle, decode_smem_addr, eval_smem_addr_u32, req_op, req_reg,
@@ -47,6 +48,8 @@ struct PendingGlobalWrite {
     buf_idx: usize,
     byte_off: usize,
     bytes: Vec<u8>,
+    cta: [u32; 3],
+    tid: [u32; 3],
 }
 
 /// Per-CTA `mbarrier` table and TMA S2G commit/wait FIFO state.
@@ -71,15 +74,18 @@ pub(super) struct TmaThreadView<'a> {
     pub(super) regs: &'a RegState,
     pub(super) pdl_waited: bool,
     pub(super) cta_idx: usize,
+    pub(super) tidx: usize,
+    pub(super) cta_id: [u32; 3],
 }
 
-/// Executes `mbarrier.{init,arrive.expect_tx,expect_tx,try_wait}` on a single thread.
+/// Executes `mbarrier.{init,arrive.expect_tx,expect_tx,try_wait}` on a single thread, returning
+/// `Some(mb_off)` iff `mbarrier.try_wait` observed a completed phase on `mb_off`.
 pub(super) fn execute_mbarrier(
     inst: &PtxInst,
     regs: &mut RegState,
     tma: &mut TmaCtaState,
     ctx: &EvalCtx<'_>,
-) -> Result<(), SimError> {
+) -> Result<Option<usize>, SimError> {
     if inst.has_modifier("init") {
         let mb_u64 = ctx.eval_mem_addr(req_op(inst, 0)?, regs, inst.line)?;
         let mb_off = eval_smem_addr_u32(mb_u64, inst.line)? as usize;
@@ -132,6 +138,7 @@ pub(super) fn execute_mbarrier(
             _ => false,
         };
         regs.preds.insert(pred_dst, ready);
+        return Ok(ready.then_some(mb_off));
     } else {
         return Err(SimError {
             line: inst.line,
@@ -139,7 +146,7 @@ pub(super) fn execute_mbarrier(
             message: format!("unsupported mbarrier `{}`", inst.full_mnemonic()),
         });
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Executes non-bulk `cp.async.{ca,cg,commit_group,wait_group,wait_all}` staging.
@@ -150,6 +157,7 @@ pub(super) fn execute_cp_async(
     smem: &mut SmemState,
     gmem: &GlobalMemory,
     ctx: &EvalCtx<'_>,
+    mut trace: Option<&mut TraceRecorder>,
 ) -> Result<(), SimError> {
     if inst.has_modifier("commit_group") {
         let grp = std::mem::take(&mut cp.open_cp);
@@ -172,6 +180,18 @@ pub(super) fn execute_cp_async(
                     false,
                     inst.line,
                 )?;
+                if let Some(tr) = trace.as_deref_mut() {
+                    tr.record_shared_write(
+                        th.cta_idx,
+                        item.dst_smem,
+                        item.data.len(),
+                        th.cta_idx,
+                        th.tidx,
+                        None,
+                        th.cta_id,
+                        th.regs.tid,
+                    );
+                }
             }
         }
     } else {
@@ -186,8 +206,23 @@ pub(super) fn execute_cp_async(
         let mut data = vec![0u8; cp_size];
         let copy_len = src_size.min(cp_size);
         if copy_len > 0 {
-            let loaded = gmem.read_bytes(src, copy_len, th.pdl_waited, inst.line)?;
+            let (buf_idx, off) = gmem.resolve_addr(src, inst.line)?;
+            let loaded =
+                gmem.read_bytes_region(buf_idx, off, copy_len, th.pdl_waited, inst.line)?;
             data[..loaded.len()].copy_from_slice(&loaded);
+            if let Some(tr) = trace
+                && let Some(reg) = gmem.regions.get(buf_idx)
+            {
+                tr.record_global(
+                    &reg.name,
+                    off as u64,
+                    copy_len as u32,
+                    false,
+                    false,
+                    th.cta_id,
+                    th.regs.tid,
+                );
+            }
         }
         cp.open_cp.push(PendingCopy {
             dst_smem: dst,
@@ -259,6 +294,7 @@ pub(super) fn execute_cp_async_bulk(
     tmas: &mut [TmaCtaState],
     gmem: &mut GlobalMemory,
     ctx: &EvalCtx<'_>,
+    mut trace: Option<&mut TraceRecorder>,
 ) -> Result<(), SimError> {
     if inst.has_modifier("prefetch") {
         return Ok(());
@@ -274,16 +310,29 @@ pub(super) fn execute_cp_async_bulk(
             let grp = tmas[th.cta_idx].bulk_s2g_fifo.remove(0);
             for w in grp {
                 gmem.write_bytes_region(w.buf_idx, w.byte_off, &w.bytes, inst.line)?;
+                if let Some(tr) = trace.as_deref_mut()
+                    && let Some(reg) = gmem.regions.get(w.buf_idx)
+                {
+                    tr.record_global(
+                        &reg.name,
+                        w.byte_off as u64,
+                        w.bytes.len() as u32,
+                        true,
+                        false,
+                        w.cta,
+                        w.tid,
+                    );
+                }
             }
         }
         return Ok(());
     }
 
     if inst.has_modifier("tensor") {
-        return execute_tma_tensor(inst, th, smems, tmas, gmem, ctx);
+        return execute_tma_tensor(inst, th, smems, tmas, gmem, ctx, trace);
     }
 
-    execute_tma_linear(inst, th, smems, tmas, gmem, ctx)
+    execute_tma_linear(inst, th, smems, tmas, gmem, ctx, trace)
 }
 
 fn execute_tma_tensor(
@@ -293,6 +342,7 @@ fn execute_tma_tensor(
     tmas: &mut [TmaCtaState],
     gmem: &GlobalMemory,
     ctx: &EvalCtx<'_>,
+    mut trace: Option<&mut TraceRecorder>,
 ) -> Result<(), SimError> {
     let is_s2g = matches!(inst.operands.first(), Some(Operand::TensorCoord { .. }));
     let is_g2s = matches!(inst.operands.get(1), Some(Operand::TensorCoord { .. }));
@@ -404,6 +454,17 @@ fn execute_tma_tensor(
                         message: format!("TMA G2S read OOB on `{}` at byte {g_off}", reg.name),
                     })?;
                 dst_slice.copy_from_slice(src_slice);
+                if let Some(tr) = trace.as_deref_mut() {
+                    tr.record_global(
+                        &reg.name,
+                        g_off as u64,
+                        tmap.elem_bytes as u32,
+                        false,
+                        false,
+                        th.cta_id,
+                        th.regs.tid,
+                    );
+                }
             } else if !tmap.oob_zero_fill {
                 match tmap.elem_bytes {
                     4 => dst_slice.copy_from_slice(&0x7fc0_0000u32.to_le_bytes()),
@@ -431,6 +492,18 @@ fn execute_tma_tensor(
                 false,
                 inst.line,
             )?;
+            if let Some(tr) = trace.as_deref_mut() {
+                tr.record_shared_write(
+                    target_cta,
+                    smem_base,
+                    layout.tile_bytes,
+                    th.cta_idx,
+                    th.tidx,
+                    Some((target_cta, mb_off)),
+                    th.cta_id,
+                    th.regs.tid,
+                );
+            }
             tmas[target_cta].credit_mbarrier(mb_off, layout.tile_bytes as u32);
         }
         return Ok(());
@@ -496,10 +569,23 @@ fn execute_tma_tensor(
                 message: "TMA S2G unswizzled offset OOB".to_string(),
             })?
             .to_vec();
+        if let Some(tr) = trace.as_deref_mut() {
+            tr.record_shared_read(
+                th.cta_idx,
+                src_off,
+                tmap.elem_bytes,
+                th.cta_idx,
+                th.tidx,
+                th.cta_id,
+                th.regs.tid,
+            );
+        }
         writes.push(PendingGlobalWrite {
             buf_idx: tmap.buf_idx,
             byte_off: g_elem_idx.saturating_mul(tmap.elem_bytes),
             bytes,
+            cta: th.cta_id,
+            tid: th.regs.tid,
         });
     }
     tmas[th.cta_idx].open_bulk_s2g.extend(writes);
@@ -513,6 +599,7 @@ fn execute_tma_linear(
     tmas: &mut [TmaCtaState],
     gmem: &GlobalMemory,
     ctx: &EvalCtx<'_>,
+    trace: Option<&mut TraceRecorder>,
 ) -> Result<(), SimError> {
     // Linear `cp.async.bulk` G2S or S2G (distinguished by modifier order `.shared.*` vs `.global`).
     let pos_shared = inst
@@ -534,7 +621,9 @@ fn execute_tma_linear(
                 decode_smem_addr(dst_raw, th.cta_idx, smems.len(), is_cluster, inst.line)?;
             let (mb_cta, mb_off) =
                 decode_smem_addr(mb_raw, th.cta_idx, smems.len(), is_cluster, inst.line)?;
-            let loaded = gmem.read_bytes(src_global, size_bytes, th.pdl_waited, inst.line)?;
+            let (buf_idx, off) = gmem.resolve_addr(src_global, inst.line)?;
+            let loaded =
+                gmem.read_bytes_region(buf_idx, off, size_bytes, th.pdl_waited, inst.line)?;
             smems[target_cta].write_slice(
                 smem_base,
                 &loaded,
@@ -542,6 +631,29 @@ fn execute_tma_linear(
                 false,
                 inst.line,
             )?;
+            if let Some(tr) = trace {
+                if let Some(reg) = gmem.regions.get(buf_idx) {
+                    tr.record_global(
+                        &reg.name,
+                        off as u64,
+                        size_bytes as u32,
+                        false,
+                        false,
+                        th.cta_id,
+                        th.regs.tid,
+                    );
+                }
+                tr.record_shared_write(
+                    target_cta,
+                    smem_base,
+                    size_bytes,
+                    th.cta_idx,
+                    th.tidx,
+                    Some((mb_cta, mb_off)),
+                    th.cta_id,
+                    th.regs.tid,
+                );
+            }
             tmas[mb_cta].credit_mbarrier(mb_off, size_bytes as u32);
             Ok(())
         }
@@ -579,10 +691,23 @@ fn execute_tma_linear(
                     ),
                 });
             }
+            if let Some(tr) = trace {
+                tr.record_shared_read(
+                    th.cta_idx,
+                    smem_base,
+                    size_bytes,
+                    th.cta_idx,
+                    th.tidx,
+                    th.cta_id,
+                    th.regs.tid,
+                );
+            }
             tmas[th.cta_idx].open_bulk_s2g.push(PendingGlobalWrite {
                 buf_idx,
                 byte_off,
                 bytes,
+                cta: th.cta_id,
+                tid: th.regs.tid,
             });
             Ok(())
         }

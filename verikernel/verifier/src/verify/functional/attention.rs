@@ -19,7 +19,7 @@ const LOG2_E_F32: f32 = std::f32::consts::LOG2_E;
 const LN_2_F32: f32 = std::f32::consts::LN_2;
 
 fn approx_f32(a: f32, b: f32) -> bool {
-    super::canon::SpecBasis::matches_f32_ulp2(a, b)
+    super::basis::SpecBasis::matches_f32_ulp2(a, b)
 }
 
 fn expr_as_f32(e: &TensorExpr) -> Option<f32> {

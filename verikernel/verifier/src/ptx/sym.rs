@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use verikernel_core::ir::{
     AddrWidth, CmpOp, LinearCmp, LinearExpr, LinearTerm, SwizzleKind, VarScope,
 };
+use verikernel_core::linear::{BoundedEqTerm, VarIntervalBound, VarPartialBound};
 
 /// Provenance of a scalar integer loaded from an immutable `in` global buffer (`buf[row, col]`).
 #[derive(Debug, PartialEq, Eq)]
@@ -82,10 +83,6 @@ pub struct VarInfo {
 impl VarInfo {
     pub fn scope(&self) -> VarScope {
         self.uniformity.var_scope()
-    }
-
-    pub fn is_thread_coord(&self) -> bool {
-        self.is_coord && self.uniformity == VarUniformity::Thread
     }
 }
 
@@ -352,37 +349,47 @@ impl VarTable {
 
     /// Conservatively computes a static lower bound for affine expression `e`, if every term is bounded.
     pub fn expr_min_val(&self, e: &LinearExpr) -> Option<i64> {
-        let mut lo = e.constant;
+        let mut bounds = Vec::with_capacity(e.terms.len());
         for t in &e.terms {
             let info = self.get(t.var_id)?;
-            let term_lo = if t.coeff >= 0 {
-                t.coeff.checked_mul(info.min_val?)?
-            } else {
-                t.coeff.checked_mul(info.max_val?)?
-            };
-            lo = lo.checked_add(term_lo)?;
+            bounds.push(VarPartialBound {
+                var_id: t.var_id,
+                scope: t.scope,
+                lo: info.min_val,
+                hi: info.max_val,
+            });
         }
-        Some(lo)
+        verikernel_core::linear::expr_partial_bound(e, &bounds, false)
     }
 
     /// Conservatively computes a static upper bound for affine expression `e`, if every term is bounded.
     pub fn expr_max_val(&self, e: &LinearExpr) -> Option<i64> {
-        let mut hi = e.constant;
+        let mut bounds = Vec::with_capacity(e.terms.len());
         for t in &e.terms {
             let info = self.get(t.var_id)?;
-            let term_hi = if t.coeff >= 0 {
-                t.coeff.checked_mul(info.max_val?)?
-            } else {
-                t.coeff.checked_mul(info.min_val?)?
-            };
-            hi = hi.checked_add(term_hi)?;
+            bounds.push(VarPartialBound {
+                var_id: t.var_id,
+                scope: t.scope,
+                lo: info.min_val,
+                hi: info.max_val,
+            });
         }
-        Some(hi)
+        verikernel_core::linear::expr_partial_bound(e, &bounds, true)
     }
 
     /// Conservatively computes static `(min, max)` bounds for affine expression `e`.
     pub fn expr_bounds(&self, e: &LinearExpr) -> Option<(i64, i64)> {
-        Some((self.expr_min_val(e)?, self.expr_max_val(e)?))
+        let mut bounds = Vec::with_capacity(e.terms.len());
+        for t in &e.terms {
+            let info = self.get(t.var_id)?;
+            bounds.push(VarIntervalBound {
+                var_id: t.var_id,
+                scope: t.scope,
+                lo: info.min_val?,
+                hi: info.max_val?,
+            });
+        }
+        verikernel_core::linear::expr_interval_bounds(e, &bounds)
     }
 
     /// Conservatively checks whether `e` is provably divisible by `modulus > 0`.
@@ -458,7 +465,7 @@ impl VarTable {
         let r_id = self.fresh("div_r", uniformity, Some(0), Some(divisor - 1), None);
         let q_expr = expr_var(q_id, scope);
         let r_expr = expr_var(r_id, scope);
-        let rhs = expr_add(&expr_scale(&q_expr, divisor), &r_expr);
+        let rhs = expr_add_checked(&expr_scale_checked(&q_expr, divisor)?, &r_expr)?;
         self.add_equality(dividend.duplicate(), rhs);
         self.div_mod_cache
             .push((dividend.duplicate(), divisor, q_id, r_id));
@@ -475,12 +482,14 @@ impl VarTable {
             return Some(dividend.duplicate());
         }
         if let Some(c) = expr_as_const(dividend) {
-            return Some(expr_const((c + divisor - 1).div_euclid(divisor)));
+            return Some(expr_const(
+                (c.checked_add(divisor - 1)?).div_euclid(divisor),
+            ));
         }
         if let Some(q) = expr_div_exact(dividend, divisor) {
             return Some(q);
         }
-        let shifted = expr_add(dividend, &expr_const(divisor - 1));
+        let shifted = expr_add_checked(dividend, &expr_const(divisor - 1))?;
         let (q, _) = self.div_mod_const(&shifted, divisor)?;
         Some(q)
     }
@@ -800,83 +809,42 @@ pub fn expr_as_const(e: &LinearExpr) -> Option<i64> {
 }
 
 pub fn expr_normalize(terms_in: &[LinearTerm], constant: i64) -> LinearExpr {
-    let mut acc: BTreeMap<u32, (i64, VarScope)> = BTreeMap::new();
-    for t in terms_in {
-        if t.coeff == 0 {
-            continue;
-        }
-        acc.entry(t.var_id)
-            .and_modify(|(c, _)| *c = c.saturating_add(t.coeff))
-            .or_insert((t.coeff, t.scope));
-    }
-    let mut terms = Vec::new();
-    for (var_id, (coeff, scope)) in acc {
-        if coeff != 0 {
-            terms.push(LinearTerm {
-                coeff,
-                var_id,
-                scope,
-            });
-        }
-    }
-    LinearExpr { terms, constant }
+    let input = LinearExpr {
+        terms: terms_in.to_vec(),
+        constant,
+    };
+    verikernel_core::linear::expr_normalize(&input).unwrap_or_else(|| expr_const(constant))
+}
+
+pub fn expr_add_checked(a: &LinearExpr, b: &LinearExpr) -> Option<LinearExpr> {
+    verikernel_core::linear::expr_add_checked(a, b)
+}
+
+pub fn expr_sub_checked(a: &LinearExpr, b: &LinearExpr) -> Option<LinearExpr> {
+    verikernel_core::linear::expr_sub_checked(a, b)
+}
+
+pub fn expr_scale_checked(a: &LinearExpr, factor: i64) -> Option<LinearExpr> {
+    verikernel_core::linear::expr_scale_checked(a, factor)
 }
 
 pub fn expr_add(a: &LinearExpr, b: &LinearExpr) -> LinearExpr {
-    let mut terms = Vec::with_capacity(a.terms.len() + b.terms.len());
-    terms.extend_from_slice(&a.terms);
-    terms.extend_from_slice(&b.terms);
-    expr_normalize(&terms, a.constant.saturating_add(b.constant))
+    expr_add_checked(a, b).unwrap_or_else(|| expr_const(a.constant.saturating_add(b.constant)))
 }
 
 pub fn expr_sub(a: &LinearExpr, b: &LinearExpr) -> LinearExpr {
-    let mut terms = Vec::with_capacity(a.terms.len() + b.terms.len());
-    terms.extend_from_slice(&a.terms);
-    for t in &b.terms {
-        terms.push(LinearTerm {
-            coeff: t.coeff.saturating_neg(),
-            var_id: t.var_id,
-            scope: t.scope,
-        });
-    }
-    expr_normalize(&terms, a.constant.saturating_sub(b.constant))
+    expr_sub_checked(a, b).unwrap_or_else(|| expr_const(a.constant.saturating_sub(b.constant)))
 }
 
 pub fn expr_scale(a: &LinearExpr, factor: i64) -> LinearExpr {
-    if factor == 0 {
-        return expr_const(0);
-    }
-    let terms: Vec<LinearTerm> = a
-        .terms
-        .iter()
-        .map(|t| LinearTerm {
-            coeff: t.coeff.saturating_mul(factor),
-            var_id: t.var_id,
-            scope: t.scope,
-        })
-        .collect();
-    expr_normalize(&terms, a.constant.saturating_mul(factor))
+    expr_scale_checked(a, factor).unwrap_or_else(|| expr_const(a.constant.saturating_mul(factor)))
 }
 
 pub fn expr_div_exact(a: &LinearExpr, divisor: i64) -> Option<LinearExpr> {
-    if divisor <= 0 || a.constant % divisor != 0 {
+    if divisor <= 0 {
         return None;
     }
-    let mut terms = Vec::with_capacity(a.terms.len());
-    for t in &a.terms {
-        if t.coeff % divisor != 0 {
-            return None;
-        }
-        terms.push(LinearTerm {
-            coeff: t.coeff / divisor,
-            var_id: t.var_id,
-            scope: t.scope,
-        });
-    }
-    Some(LinearExpr {
-        terms,
-        constant: a.constant / divisor,
-    })
+    verikernel_core::linear::expr_div_exact_checked(a, divisor)
 }
 
 pub fn expr_subst_var(e: &LinearExpr, var_id: u32, repl: &LinearExpr) -> LinearExpr {
@@ -1257,81 +1225,34 @@ pub fn verify_xor_swizzle(
     })
 }
 
-/// Certifies via exact `u128` Granlund-Montgomery arithmetic that for all unsigned integers
+/// Certifies via verified Granlund-Montgomery arithmetic that for all unsigned integers
 /// `x in [0, max_dividend]`, `((x as u128 * magic as u128) >> (32 + shift)) == (x / divisor)`.
 ///
 /// Supports both standard 32-bit `mul.hi.u32` + `shr` (`magic < 2^32`) and 33-bit add-shift
 /// encodings (`magic = 2^32 + magic_low`).
 pub fn verify_magic_div_u32(magic: u64, shift: u32, divisor: u64, max_dividend: u64) -> bool {
-    if divisor < 2 || shift >= 64 {
-        return false;
-    }
-    let Some(total_shift) = 32u32.checked_add(shift) else {
-        return false;
-    };
-    if total_shift >= 127 {
-        return false;
-    }
-    let p = 1u128 << total_shift;
-    let m = u128::from(magic);
-    let d = u128::from(divisor);
-    let max_x = u128::from(max_dividend);
-    let Some(md) = m.checked_mul(d) else {
-        return false;
-    };
-    if md < p {
-        return false;
-    }
-    let err = md - p;
-    let Some(max_err) = err.checked_mul(max_x) else {
-        return false;
-    };
-    max_err < p
+    verikernel_core::linear::verify_magic_div_u32(magic, shift, divisor, max_dividend)
 }
 
-/// Certifies via exact `u128` arithmetic that for all non-negative signed 32-bit integers
-/// `x in [0, max_dividend]` (`max_dividend <= i32::MAX`) and positive 32-bit signed multiplier
-/// `magic <= i32::MAX`, `((x * magic) >> (32 + shift)) == (x / divisor)`.
+/// Certifies via verified Granlund-Montgomery arithmetic that for all non-negative signed 32-bit
+/// integers `x in [0, max_dividend]` (`max_dividend <= i32::MAX`) and positive 32-bit signed
+/// multiplier `magic <= i32::MAX`, `((x * magic) >> (32 + shift)) == (x / divisor)`.
 pub fn verify_magic_div_s32(magic: u64, shift: u32, divisor: u64, max_dividend: u64) -> bool {
-    if magic > i32::MAX as u64 || max_dividend > i32::MAX as u64 {
-        return false;
-    }
-    verify_magic_div_u32(magic, shift, divisor, max_dividend)
+    verikernel_core::linear::verify_magic_div_s32(magic, shift, divisor, max_dividend)
 }
 
 /// Folds a conjunction of bounded equality predicates (`a == ca && b == cb`, e.g.
 /// `warpid == 0 && laneid == 0` or `tid.x == 0 && tid.y == 0`) into a single mathematically
 /// equivalent `LinearCmp`: `a + (max_a + 1) * b == ca + (max_a + 1) * cb`.
 pub fn fold_bounded_eq_conjunction(pred: &PredVal, vars: &VarTable) -> Option<LinearCmp> {
-    let mut eqs: Vec<(u32, VarScope, i64, i64)> = Vec::new();
+    let mut eqs: Vec<BoundedEqTerm> = Vec::new();
     if !collect_bounded_var_eqs(pred, vars, &mut eqs) || eqs.is_empty() {
         return None;
     }
-    let mut terms = Vec::new();
-    let mut rhs_val: i64 = 0;
-    let mut radix: i64 = 1;
-    for (vid, scope, target_c, max_v) in eqs {
-        terms.push(LinearTerm {
-            coeff: radix,
-            var_id: vid,
-            scope,
-        });
-        rhs_val = rhs_val.checked_add(radix.checked_mul(target_c)?)?;
-        let base = max_v.checked_add(1)?;
-        radix = radix.checked_mul(base)?;
-    }
-    Some(LinearCmp {
-        lhs: expr_normalize(&terms, 0),
-        op: CmpOp::Eq,
-        rhs: expr_const(rhs_val),
-    })
+    verikernel_core::linear::fold_bounded_eq_conjunction_core(&eqs)
 }
 
-fn collect_bounded_var_eqs(
-    pred: &PredVal,
-    vars: &VarTable,
-    out: &mut Vec<(u32, VarScope, i64, i64)>,
-) -> bool {
+fn collect_bounded_var_eqs(pred: &PredVal, vars: &VarTable, out: &mut Vec<BoundedEqTerm>) -> bool {
     match pred {
         PredVal::And(a, b) => {
             collect_bounded_var_eqs(a, vars, out) && collect_bounded_var_eqs(b, vars, out)
@@ -1340,7 +1261,12 @@ fn collect_bounded_var_eqs(
             if let Some((vid, scope, c, max_v)) = extract_var_eq_const(&cmp.lhs, &cmp.rhs, vars)
                 .or_else(|| extract_var_eq_const(&cmp.rhs, &cmp.lhs, vars))
             {
-                out.push((vid, scope, c, max_v));
+                out.push(BoundedEqTerm {
+                    var_id: vid,
+                    scope,
+                    target: c,
+                    max_val: max_v,
+                });
                 true
             } else {
                 false

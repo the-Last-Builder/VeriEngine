@@ -3,10 +3,10 @@
 
 mod common;
 
+use common::{decode_hex, encode_hex, sha256_file, sha256_hex};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use verikernel::hw_numerics::{bf16_to_f32, f16_to_f32};
 use verikernel::ptx::parse_ptx;
 use verikernel::sim::simulate_grid;
@@ -60,51 +60,6 @@ struct KernelHwEntry {
     nvcc_spill_bytes: u32,
     verikernel_outputs_hex: BTreeMap<String, String>,
     nvcc_outputs_hex: BTreeMap<String, String>,
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
-
-fn sha256_file(path: &Path) -> String {
-    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read `{}`: {e}", path.display()));
-    sha256_hex(&bytes)
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
-
-fn decode_hex(hex: &str) -> Vec<u8> {
-    assert_eq!(hex.len() % 2, 0, "odd-length hex payload");
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    let b = hex.as_bytes();
-    for i in (0..b.len()).step_by(2) {
-        let hi = hex_nibble(b[i]);
-        let lo = hex_nibble(b[i + 1]);
-        out.push((hi << 4) | lo);
-    }
-    out
-}
-
-fn hex_nibble(c: u8) -> u8 {
-    match c {
-        b'0'..=b'9' => c - b'0',
-        b'a'..=b'f' => c - b'a' + 10,
-        b'A'..=b'F' => c - b'A' + 10,
-        other => panic!("invalid hex byte `{other}`"),
-    }
 }
 
 /// Ordered-integer distance for sign-magnitude IEEE-754 BF16 (`+0.0` and `-0.0` have distance 0).

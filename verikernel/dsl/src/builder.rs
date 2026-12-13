@@ -4,7 +4,7 @@
 use std::fmt::{self, Write as _};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ParamType {
+enum ParamType {
     U64,
     U32,
     TensorMap,
@@ -167,11 +167,25 @@ define_reg!(RegF32, "%f");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SmemRegion {
-    pub name: String,
-    pub align: SmemAlign,
-    pub elem_type: String,
-    pub count: u32,
-    pub size_bytes: u32,
+    pub(crate) name: String,
+    pub(crate) align: SmemAlign,
+    pub(crate) elem_type: String,
+    pub(crate) count: u32,
+    pub(crate) size_bytes: u32,
+}
+
+impl SmemRegion {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn align(&self) -> u32 {
+        self.align.bytes()
+    }
+
+    pub fn size_bytes(&self) -> u32 {
+        self.size_bytes
+    }
 }
 
 /// Deterministic structured builder for canonical `.version 8.7` `.target sm_120a` PTX kernels.
@@ -180,7 +194,7 @@ pub struct KernelBuilder {
     entry_name: String,
     params: Vec<(ParamType, String)>,
     shared: Vec<SmemRegion>,
-    extern_shared: Option<(SmemAlign, String)>,
+    extern_shared: Vec<(SmemAlign, String)>,
     static_smem_bytes: u32,
     body: Vec<String>,
     next_p: u32,
@@ -199,7 +213,7 @@ impl KernelBuilder {
             entry_name: entry_name.into(),
             params: Vec::new(),
             shared: Vec::new(),
-            extern_shared: None,
+            extern_shared: Vec::new(),
             static_smem_bytes: 0,
             body: Vec::new(),
             next_p: 0,
@@ -241,15 +255,18 @@ impl KernelBuilder {
 
     /// Declares a module-scope `.extern .shared .align <align> .b8 <name>[];` dynamic arena.
     /// Idempotent when called repeatedly with the same `name`, retaining `max(align)`.
+    /// Distinct arena names are all preserved in declaration order so no `.extern .shared`
+    /// symbol is silently dropped.
     pub(crate) fn declare_extern_shared(&mut self, name: impl Into<String>, align: SmemAlign) {
         let name = name.into();
-        match &mut self.extern_shared {
-            Some((existing_align, existing_name)) if *existing_name == name => {
-                *existing_align = (*existing_align).max(align);
-            }
-            _ => {
-                self.extern_shared = Some((align, name));
-            }
+        if let Some((existing_align, _)) = self
+            .extern_shared
+            .iter_mut()
+            .find(|(_, existing_name)| *existing_name == name)
+        {
+            *existing_align = (*existing_align).max(align);
+        } else {
+            self.extern_shared.push((align, name));
         }
     }
 
@@ -929,7 +946,7 @@ impl KernelBuilder {
         let static_smem = self.static_smem_bytes;
         let mut out = String::new();
         out.push_str(".version 8.7\n.target sm_120a\n.address_size 64\n");
-        if let Some((align, name)) = &self.extern_shared {
+        for (align, name) in &self.extern_shared {
             let _ = writeln!(
                 out,
                 ".extern .shared .align {} .b8 {name}[];",

@@ -2,6 +2,7 @@
 //! `shfl.sync`, `ldmatrix`, and `mma.sync` for BF16/F16/NVFP4/MXFP8).
 
 use super::alu::{EvalCtx, RegState};
+use super::exec::TraceRecorder;
 use super::memory::{
     SimError, SimErrorKind, SmemState, eval_smem_addr_u32, extract_tuple_regs, req_op, req_reg,
 };
@@ -203,12 +204,16 @@ pub(super) fn execute_shfl(
 }
 
 /// Executes warp-collective `ldmatrix.sync.aligned.m8n8.{x1,x2,x4}[.trans].shared.b16`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_ldmatrix(
     inst: &PtxInst,
     warp_regs: &mut [RegState],
     active_mask: u32,
     smem: &SmemState,
     ctx: &EvalCtx<'_>,
+    c_idx: usize,
+    warp_start: usize,
+    mut trace: Option<&mut TraceRecorder>,
 ) -> Result<(), SimError> {
     if active_mask != 0xffff_ffff {
         return Err(SimError {
@@ -251,6 +256,17 @@ pub(super) fn execute_ldmatrix(
                     smem.bytes.len()
                 ),
             })?;
+            if let Some(tr) = trace.as_deref_mut() {
+                tr.record_shared_read(
+                    c_idx,
+                    base,
+                    16,
+                    c_idx,
+                    warp_start + src_lane,
+                    ctx.ctaid,
+                    warp_regs[src_lane].tid,
+                );
+            }
             for (c, cell) in row.iter_mut().enumerate() {
                 *cell = u16::from_le_bytes([slice[2 * c], slice[2 * c + 1]]);
             }

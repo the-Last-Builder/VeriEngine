@@ -6,8 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use verikernel::hw_numerics::{bf16_to_f32, f16_to_f32, f32_to_bf16_rn, f32_to_f16_rn};
 use verikernel::ptx::parse_ptx;
-use verikernel::sim::exec::SimErrorKind;
-use verikernel::sim::{SimConfig, simulate_grid, simulate_grid_with_spec};
+use verikernel::sim::{SimConfig, SimErrorKind, simulate_grid, simulate_grid_with_spec};
 use verikernel::smt::SolverMode;
 use verikernel::spec::{
     BufferAccess, BufferElemInvariant, ConcreteInputs, DimBound, LaunchBinding, NumericsMode,
@@ -387,7 +386,7 @@ fn adversarial_red_blue_corpus_dual_smt_z3_and_cvc5() {
             "NullSlotExcluded"
                 | "U32OffsetNoOverflow"
                 | "Int32AddressOverflow"
-                | "GlobalInBounds2D"
+                | "GlobalInBounds"
                 | "GlobalAccessDisjoint"
                 | "LoopTerminates"
                 | "SharedReadInitialized"

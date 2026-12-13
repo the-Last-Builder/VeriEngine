@@ -616,7 +616,7 @@ impl<'a> LowerCtx<'a> {
                     for &(s0, n_stages, init_val) in &ring_stage_links {
                         self.link_ring_stage_to_iv(b, s0, n_stages, init_val);
                     }
-                    if let Some(bg) = build_do_while_body_guard(b)
+                    if let Some(bg) = verikernel_core::lifting::synthesize_do_while_body_guard(b)
                         && self.should_attach_do_while_body_guard(b, &bg, &loop_body)
                     {
                         self.patch_loop_site_guards(&loop_body, &bg);
@@ -1682,13 +1682,10 @@ fn stmts_mention_var(stmts: &[CoreStmt], var_id: u32) -> bool {
         match st {
             CoreStmt::Inst { inst, .. } => {
                 let hit = match inst {
-                    CoreInst::GlobalLoad { row, col, .. } => {
-                        expr_mentions_var(row, var_id) || expr_mentions_var(col, var_id)
-                    }
-                    CoreInst::GlobalLoadNd { coords, .. } => {
+                    CoreInst::GlobalLoad { coords, .. } => {
                         coords.iter().any(|c| expr_mentions_var(c, var_id))
                     }
-                    CoreInst::GlobalStoreNd {
+                    CoreInst::GlobalStore {
                         coords, slot_expr, ..
                     } => {
                         coords.iter().any(|c| expr_mentions_var(c, var_id))
@@ -1698,24 +1695,6 @@ fn stmts_mention_var(stmts: &[CoreStmt], var_id: u32) -> bool {
                     }
                     CoreInst::Int32Check { check_expr, .. } => {
                         expr_mentions_var(check_expr, var_id)
-                    }
-                    CoreInst::GlobalStore {
-                        row,
-                        col,
-                        slot_expr,
-                        ..
-                    }
-                    | CoreInst::GlobalAtomic {
-                        row,
-                        col,
-                        slot_expr,
-                        ..
-                    } => {
-                        expr_mentions_var(row, var_id)
-                            || expr_mentions_var(col, var_id)
-                            || slot_expr
-                                .as_ref()
-                                .is_some_and(|s| expr_mentions_var(s, var_id))
                     }
                     CoreInst::SharedLoad {
                         byte_offset,
@@ -1756,14 +1735,12 @@ fn stmts_mention_var(stmts: &[CoreStmt], var_id: u32) -> bool {
                                 .is_some_and(|r| expr_mentions_var(r, var_id))
                     }
                     CoreInst::CpAsync {
-                        src_row,
-                        src_col,
+                        src_coords,
                         dst_byte_offset,
                         dst_swizzle_row,
                         ..
                     } => {
-                        expr_mentions_var(src_row, var_id)
-                            || expr_mentions_var(src_col, var_id)
+                        src_coords.iter().any(|c| expr_mentions_var(c, var_id))
                             || expr_mentions_var(dst_byte_offset, var_id)
                             || dst_swizzle_row
                                 .as_ref()
@@ -1790,13 +1767,11 @@ fn stmts_mention_var(stmts: &[CoreStmt], var_id: u32) -> bool {
                             || expr_mentions_var(src_byte_offset, var_id)
                     }
                     CoreInst::MmaSync {
-                        lane_expr,
                         sfa_row_expr,
                         sfb_col_expr,
                         ..
                     } => {
-                        expr_mentions_var(lane_expr, var_id)
-                            || expr_mentions_var(sfa_row_expr, var_id)
+                        expr_mentions_var(sfa_row_expr, var_id)
                             || expr_mentions_var(sfb_col_expr, var_id)
                     }
                     _ => false,
@@ -1845,10 +1820,7 @@ fn stmts_mention_var(stmts: &[CoreStmt], var_id: u32) -> bool {
 
 fn tma_span_mentions_var(span: &TmaGlobalSpan, var_id: u32) -> bool {
     match span {
-        TmaGlobalSpan::Linear { row, col, .. } => {
-            expr_mentions_var(row, var_id) || expr_mentions_var(col, var_id)
-        }
-        TmaGlobalSpan::TensorMap { coords, .. } => {
+        TmaGlobalSpan::Linear { coords, .. } | TmaGlobalSpan::TensorMap { coords, .. } => {
             coords.iter().any(|c| expr_mentions_var(c, var_id))
         }
     }
@@ -2069,33 +2041,6 @@ fn flip_cmp_op(op: CmpOp) -> CmpOp {
         CmpOp::Le => CmpOp::Ge,
         CmpOp::Gt => CmpOp::Lt,
         CmpOp::Ge => CmpOp::Le,
-    }
-}
-
-fn build_do_while_body_guard(b: &LoopBound) -> Option<LinearCmp> {
-    let lhs = LinearExpr {
-        terms: vec![LinearTerm {
-            coeff: b.iv_coeff,
-            var_id: b.iv_var_id,
-            scope: b.iv_scope,
-        }],
-        constant: 0,
-    };
-    if matches!(b.op, CmpOp::Ne) {
-        let op = if b.step > 0 { CmpOp::Le } else { CmpOp::Ge };
-        Some(LinearCmp {
-            lhs,
-            op,
-            rhs: b.bound.duplicate(),
-        })
-    } else {
-        let shift = b.iv_coeff.checked_mul(b.step)?;
-        let shifted_const = b.bound.constant.checked_add(shift)?;
-        let rhs = LinearExpr {
-            terms: b.bound.terms.clone(),
-            constant: shifted_const,
-        };
-        Some(LinearCmp { lhs, op: b.op, rhs })
     }
 }
 

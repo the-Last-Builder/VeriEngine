@@ -17,5 +17,5 @@
 //! `OpCandidate` adapter.
 
 pub mod makos_adapter;
-pub mod ptxas;
+pub(crate) mod ptxas;
 pub mod runner;

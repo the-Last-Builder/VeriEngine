@@ -8,18 +8,18 @@ use super::softmax::{
     SoftmaxAccumMeta, SoftmaxDenomMeta, attach_coupled_softmax_tags, try_detect_softmax_recurrence,
 };
 use super::transfer::{
-    TransferCtx, collect_dst_reg_names, detect_mma_kind, eval_float_operand, eval_minmax_est,
+    TransferCtx, collect_dst_reg_names, eval_float_operand, eval_minmax_est,
     eval_mma_dot_unrounded, eval_mma_subnormal_abs, eval_real_mul_unrounded, inst_float_format,
-    inst_round_mode, is_float_inst, transfer_inst, wrap_float_reg,
+    is_float_inst, transfer_inst, wrap_float_reg,
 };
 use crate::hw_numerics::{Dy, FloatFormat, FloatRoundMode, MAX_MANTISSA_BITS, mma_step_error};
 use crate::ptx::VarTable;
-use crate::ptx::ast::{Operand, PtxInst};
+use crate::ptx::ast::{MmaDescriptor, Operand, PtxInst};
 use crate::ptx::cfg::{CanonicalLoopShape, Cfg};
 use crate::ptx::lower::LoopHeaderMeta;
 use crate::ptx::sym::{expr_sub, expr_subst_var};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use verikernel_core::ir::{CmpOp, LinearExpr};
+use verikernel_core::ir::{CmpOp, DType, LinearExpr};
 
 /// Exact unrolling threshold: loops with `max_trips <= EXACT_UNROLL_LIMIT` are iterated directly
 /// for zero-loss interval accuracy across arbitrary loop bodies.
@@ -1603,7 +1603,9 @@ fn try_detect_additive_recurrence(
         let st = pre_inst_states.get(&(bb, inst.site_id))?;
         let op = inst.opcode.as_str();
         if op == "mma" {
-            let (kind, out_is_f16) = detect_mma_kind(inst)?;
+            let desc = MmaDescriptor::parse(inst).ok()?;
+            let kind = desc.kind;
+            let out_is_f16 = desc.d_dtype == DType::F16;
             let out_fmt = if out_is_f16 {
                 FloatFormat::F16
             } else {
@@ -1654,7 +1656,7 @@ fn try_detect_additive_recurrence(
         }
         let fmt = inst_float_format(inst);
         fmt_opt = Some(fmt);
-        let rmode = inst_round_mode(inst);
+        let rmode = inst.parse_float_round_mode();
         let step_rounding = match rmode {
             FloatRoundMode::Rz => FoldRounding::ScalarRz,
             FloatRoundMode::Rn => FoldRounding::AllRn,
@@ -1876,4 +1878,136 @@ fn collect_modified_regs(loop_nodes: &BTreeSet<usize>, ctx: &TransferCtx<'_>) ->
         }
     }
     regs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ptx::{lower_entry_to_core, parse_ptx};
+    use crate::spec::{
+        BufferAccess, DimBound, LaunchBinding, NumericsMode, NumericsPolicy, OpSpec, ParamSpec,
+        PointwiseOp, SpecDType, TensorNode,
+    };
+
+    #[test]
+    fn collect_modified_regs_tracks_secondary_dual_reg_outputs_in_loops() {
+        // Direct AST helper check for DualReg(r, q), discard primary (`_|%p`), and Tuple.
+        let dual_both = Operand::DualReg("%p0".into(), "%p1".into());
+        let mut defined = Vec::new();
+        dual_both.for_each_defined_reg(|r| defined.push(r));
+        assert_eq!(defined, vec!["%p0", "%p1"]);
+
+        let dual_discard = Operand::DualReg("_".into(), "%p2".into());
+        defined.clear();
+        dual_discard.for_each_defined_reg(|r| defined.push(r));
+        assert_eq!(defined, vec!["%p2"]);
+
+        // End-to-end loop regression: `setp.lt.s32 %p0|%p1, ...` and `elect.sync _|%p2, -1`
+        // inside a counted loop must BOTH surface their secondary registers in `collect_modified_regs`.
+        let ptx = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+
+.visible .entry dual_reg_loop(
+    .param .u64 out_ptr
+)
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<4>;
+    .reg .u64 %rd<2>;
+
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %r0, 0;
+    mov.u32 %r1, 4;
+L_HEAD:
+    setp.lt.s32 %p0|%p1, %r0, %r1;
+    @!%p0 bra L_EXIT;
+    elect.sync _|%p2, 0xffffffff;
+    add.s32 %r0, %r0, 1;
+    bra L_HEAD;
+L_EXIT:
+    mov.u32 %r2, %tid.x;
+    setp.lt.u32 %p3, %r2, 1;
+    @!%p3 bra L_DONE;
+    st.global.f32 [%rd0], 0f3f800000;
+L_DONE:
+    ret;
+}
+"#;
+        let spec = OpSpec {
+            op_name: "dual_reg_loop".into(),
+            dims: BTreeMap::from([(
+                "n".into(),
+                DimBound {
+                    min: Some(1),
+                    max: Some(1),
+                    eq: Some(1),
+                    multiple_of: None,
+                },
+            )]),
+            params: vec![ParamSpec::Buffer {
+                name: "out_ptr".into(),
+                dtype: SpecDType::F32,
+                shape: vec!["n".into()],
+                access: BufferAccess::InOut,
+                null_slot_protected: false,
+                elem_invariant: None,
+                value_range: None,
+                tolerance: None,
+            }],
+            numerics: NumericsPolicy {
+                mode: NumericsMode::ExactAlgebraic,
+                min_acc_dtype: SpecDType::F32,
+                require_finite: true,
+                tolerance: None,
+            },
+            math: vec![TensorNode::Pointwise {
+                out: "out_ptr".into(),
+                func: PointwiseOp::Scale,
+                inputs: vec!["out_ptr".into()],
+                const_f64: Some(1.0),
+            }],
+        };
+        let launch = LaunchBinding {
+            entry: "dual_reg_loop".into(),
+            target_sm: "sm_120a".into(),
+            cuda_minor_version: 0,
+            grid: ["1".into(), "1".into(), "1".into()],
+            block: [32, 1, 1],
+            cluster_ctas: 1,
+            non_portable_cluster_optin: false,
+            static_smem_bytes: 0,
+            dynamic_smem_bytes: 0,
+            max_smem_limit: 49_152,
+            pdl: false,
+            pdl_dependent: vec![],
+            arg_map: vec![],
+            tensor_maps: BTreeMap::new(),
+        };
+
+        let module = parse_ptx(ptx).expect("parse dual_reg_loop PTX");
+        let lowered = lower_entry_to_core(&module, &spec, &launch).expect("lower dual_reg_loop");
+        let verified_smem = BTreeSet::new();
+        let ctx = TransferCtx::new(&lowered, &spec, &launch, &verified_smem);
+        let loop_nodes = lowered
+            .cfg
+            .loops
+            .values()
+            .next()
+            .expect("expected one natural loop");
+        let modified = collect_modified_regs(loop_nodes, &ctx);
+        assert!(
+            modified.contains("%p0") && modified.contains("%p1"),
+            "setp DualReg secondary predicate `%p1` must be tracked: {modified:?}"
+        );
+        assert!(
+            modified.contains("%p2"),
+            "elect.sync DualReg secondary predicate `%p2` must be tracked: {modified:?}"
+        );
+        assert!(
+            !modified.contains("_"),
+            "discard operand `_` must never enter modified regs: {modified:?}"
+        );
+    }
 }

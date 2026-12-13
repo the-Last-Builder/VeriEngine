@@ -14,18 +14,6 @@ use crate::ptx::ast::{Operand, PtxInst};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-fn parse_float_round_mode(inst: &PtxInst) -> FloatRoundMode {
-    if inst.has_modifier("rz") {
-        FloatRoundMode::Rz
-    } else if inst.has_modifier("rm") {
-        FloatRoundMode::Rm
-    } else if inst.has_modifier("rp") {
-        FloatRoundMode::Rp
-    } else {
-        FloatRoundMode::Rn
-    }
-}
-
 fn flush_f32_ftz(v: f32, ftz: bool) -> f32 {
     if !ftz {
         return v;
@@ -981,7 +969,7 @@ pub(super) fn try_execute_alu(
             let dst = req_reg(inst, 0)?.to_string();
             let ftz = inst.has_modifier("ftz");
             let sat = inst.has_modifier("sat");
-            let mode = parse_float_round_mode(inst);
+            let mode = inst.parse_float_round_mode();
             if inst.has_modifier("f64") {
                 let x = ctx.eval_f64(req_op(inst, 1)?, t, inst.line)?;
                 t.set_u64(
@@ -998,7 +986,7 @@ pub(super) fn try_execute_alu(
             let dst = req_reg(inst, 0)?.to_string();
             let ftz = inst.has_modifier("ftz");
             let sat = inst.has_modifier("sat");
-            let mode = parse_float_round_mode(inst);
+            let mode = inst.parse_float_round_mode();
             if inst.has_modifier("f64") {
                 let x = ctx.eval_f64(req_op(inst, 1)?, t, inst.line)?;
                 t.set_u64(
@@ -1340,7 +1328,7 @@ fn execute_alu_bin(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Resul
     let ftz = inst.has_modifier("ftz");
     let sat = inst.has_modifier("sat");
     let nan_prop = inst.has_modifier("NaN");
-    let mode = parse_float_round_mode(inst);
+    let mode = inst.parse_float_round_mode();
     if inst.has_modifier("f16x2") {
         let mut a = ctx.eval_u64(req_op(inst, 1)?, t, inst.line)? as u32;
         let mut b = ctx.eval_u64(req_op(inst, 2)?, t, inst.line)? as u32;
@@ -1615,7 +1603,7 @@ fn execute_fma_mad(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Resul
     let dst = req_reg(inst, 0)?.to_string();
     let ftz = inst.has_modifier("ftz");
     let sat = inst.has_modifier("sat");
-    let mode = parse_float_round_mode(inst);
+    let mode = inst.parse_float_round_mode();
     if inst.has_modifier("f16x2") {
         let a = ctx.eval_u64(req_op(inst, 1)?, t, inst.line)? as u32;
         let b = ctx.eval_u64(req_op(inst, 2)?, t, inst.line)? as u32;
@@ -1795,7 +1783,7 @@ fn execute_cvt(inst: &PtxInst, t: &mut RegState, ctx: &EvalCtx<'_>) -> Result<()
     let full = inst.full_mnemonic();
     let ftz = inst.has_modifier("ftz");
     let sat = inst.has_modifier("sat");
-    let mode = parse_float_round_mode(inst);
+    let mode = inst.parse_float_round_mode();
 
     // 3-operand packed narrowing conversions (`op[1]` = HIGH, `op[2]` = LOW per PTX ISA!).
     if full.contains("bf16x2.f32") {

@@ -9,7 +9,7 @@ pub(super) use arith::{
     eval_add_est, eval_minmax_est, eval_real_add_unrounded, eval_real_mul_unrounded,
 };
 pub(super) use mem::{extract_global_store_value, smem_span_from_offset, spec_float_param_est};
-pub(super) use mma::{detect_mma_kind, eval_mma_dot_unrounded, eval_mma_subnormal_abs};
+pub(super) use mma::{eval_mma_dot_unrounded, eval_mma_subnormal_abs};
 
 use super::domain::{
     BlockState, FloatInterval, IntRange, RegVal, RsqrtSqBound, SqLowerBound,
@@ -21,7 +21,7 @@ use crate::hw_numerics::{Dy, FloatFormat, FloatRoundMode};
 use crate::ptx::ast::{Operand, PtxInst};
 use crate::ptx::lower::LoweredKernel;
 use crate::spec::{LaunchBinding, NumericsMode, OpSpec, SpecDType, TensorMapOobFill};
-use crate::verify::functional::canon::SpecBasis;
+use crate::verify::functional::basis::SpecBasis;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Context shared by instruction transfer functions across CFG and loop passes.
@@ -67,7 +67,7 @@ impl FloatOpEnv {
     pub(super) fn from_inst(inst: &PtxInst) -> Self {
         Self {
             fmt: inst_float_format(inst),
-            rmode: inst_round_mode(inst),
+            rmode: inst.parse_float_round_mode(),
             ftz: inst.has_modifier("ftz"),
         }
     }
@@ -76,20 +76,7 @@ impl FloatOpEnv {
 /// Extracts all non-discard destination register names written by an instruction's first operand.
 pub(super) fn collect_dst_reg_names(op: &Operand) -> Vec<&str> {
     let mut out = Vec::new();
-    match op {
-        Operand::Reg(r) if r != "_" => out.push(r.as_str()),
-        Operand::DualReg(r, _) if r != "_" => out.push(r.as_str()),
-        Operand::Tuple(items) => {
-            for it in items {
-                if let Operand::Reg(r) = it
-                    && r != "_"
-                {
-                    out.push(r.as_str());
-                }
-            }
-        }
-        _ => {}
-    }
+    op.for_each_defined_reg(|r| out.push(r));
     out
 }
 
@@ -137,19 +124,6 @@ pub(super) fn inst_float_format(inst: &PtxInst) -> FloatFormat {
         }
     }
     FloatFormat::F32
-}
-
-pub(super) fn inst_round_mode(inst: &PtxInst) -> FloatRoundMode {
-    for m in &inst.modifiers {
-        match m.as_str() {
-            "rz" | "rzi" => return FloatRoundMode::Rz,
-            "rm" | "rmi" => return FloatRoundMode::Rm,
-            "rp" | "rpi" => return FloatRoundMode::Rp,
-            "rn" | "rni" => return FloatRoundMode::Rn,
-            _ => {}
-        }
-    }
-    FloatRoundMode::Rn
 }
 
 pub(super) fn ptx_float_mod_matches_dtype(inst: &PtxInst, dt: SpecDType) -> bool {
@@ -569,18 +543,7 @@ fn update_setp_predicates(inst: &PtxInst, st: &mut BlockState, ctx: &TransferCtx
         return;
     };
     let mut preds = Vec::new();
-    match dst_op {
-        Operand::Reg(p) if p != "_" => preds.push(p.as_str()),
-        Operand::DualReg(p, q) => {
-            if p != "_" {
-                preds.push(p.as_str());
-            }
-            if q != "_" {
-                preds.push(q.as_str());
-            }
-        }
-        _ => {}
-    }
+    dst_op.for_each_defined_reg(|p| preds.push(p));
     if preds.is_empty() {
         return;
     }
@@ -655,18 +618,7 @@ fn update_pred_combinator(inst: &PtxInst, st: &mut BlockState) -> bool {
     {
         let mut dst_preds = Vec::new();
         if let Some(dst_op) = inst.operands.first() {
-            match dst_op {
-                Operand::Reg(p) if p != "_" => dst_preds.push(p.as_str()),
-                Operand::DualReg(p, q) => {
-                    if p != "_" {
-                        dst_preds.push(p.as_str());
-                    }
-                    if q != "_" {
-                        dst_preds.push(q.as_str());
-                    }
-                }
-                _ => {}
-            }
+            dst_op.for_each_defined_reg(|p| dst_preds.push(p));
         }
         for p in dst_preds {
             if inexact {

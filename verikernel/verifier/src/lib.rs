@@ -1,6 +1,8 @@
 //! Pure-CPU canonical `sm_120`/`sm_120a` PTX verification library.
 //!
 //! Modules:
+//! - [`hw_numerics`]: Hardware-accurate `sm_120`/`sm_120a` dyadic arithmetic, floating-point
+//!   formats, BFMA error bounds, SFU accuracy envelopes, and bit-exact codecs.
 //! - [`ptx`]: Canonical PTX parser, pretty-printer, reducible-CFG & affine lifter to `verikernel-core`.
 //! - [`spec`]: Immutable compositional-DAG `OpSpec`, optimizer-owned `LaunchBinding`, and pure
 //!   `f64` mathematical reference evaluator.

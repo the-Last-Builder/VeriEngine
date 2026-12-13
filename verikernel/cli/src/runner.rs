@@ -89,7 +89,6 @@ struct CompileJsonOutput {
     failures: Vec<FailureDiagnostic>,
     cubin: Option<CubinBuildInfo>,
     candidate_path: Option<String>,
-    compile_error: Option<String>,
 }
 
 pub fn parse_domains_csv(raw: &str) -> Result<BTreeSet<Domain>, String> {
@@ -122,13 +121,13 @@ pub fn parse_domains_csv(raw: &str) -> Result<BTreeSet<Domain>, String> {
 /// Formats a CLI argument validation error using the exact structured fact / JSON verdict protocol.
 pub fn format_cli_arg_error(
     command: &'static str,
-    solver: SolverMode,
+    solver: Option<SolverMode>,
     message: String,
     json: bool,
 ) -> CliOutcome {
     let diag = FailureDiagnostic {
         domain: Domain::Contract,
-        code: "invalid_cli_arg".into(),
+        code: "InvalidCliArg".into(),
         line: 0,
         message,
         witness: BTreeMap::new(),
@@ -141,7 +140,13 @@ pub fn run_verify(args: &VerifyArgs) -> CliOutcome {
     let loaded = match load_inputs(&args.ptx_path, &args.spec_path, &args.launch_path) {
         Ok(v) => v,
         Err(diag) => {
-            return format_input_error("verify", args.solver, start.elapsed(), diag, args.json);
+            return format_input_error(
+                "verify",
+                Some(args.solver),
+                start.elapsed(),
+                diag,
+                args.json,
+            );
         }
     };
     let (ptx, spec, launch) = loaded;
@@ -195,7 +200,7 @@ pub fn run_compile(args: &CompileArgs) -> CliOutcome {
         Err(diag) => {
             return format_input_error(
                 "compile",
-                SolverMode::Dual,
+                Some(SolverMode::Dual),
                 start.elapsed(),
                 diag,
                 args.json,
@@ -250,7 +255,7 @@ pub fn run_compile(args: &CompileArgs) -> CliOutcome {
                         cubin: None,
                         ptxas_dur: Some(ptxas_start.elapsed()),
                         candidate_path: None,
-                        compile_error: Some(err),
+                        compile_error: Some(("PtxasCompileError", err)),
                         total_dur: start.elapsed(),
                     },
                 );
@@ -269,7 +274,7 @@ pub fn run_compile(args: &CompileArgs) -> CliOutcome {
                     cubin: None,
                     ptxas_dur: Some(ptxas_start.elapsed()),
                     candidate_path: None,
-                    compile_error: Some(err),
+                    compile_error: Some(("PtxasCompileError", err)),
                     total_dur: start.elapsed(),
                 },
             );
@@ -334,7 +339,7 @@ pub fn run_compile(args: &CompileArgs) -> CliOutcome {
                     cubin: None,
                     ptxas_dur: Some(ptxas_dur),
                     candidate_path: None,
-                    compile_error: Some(err),
+                    compile_error: Some(("MakosAdapterError", err)),
                     total_dur: start.elapsed(),
                 },
             );
@@ -342,9 +347,48 @@ pub fn run_compile(args: &CompileArgs) -> CliOutcome {
         staged_cand = Some((tmp_cand, cand_path.clone()));
     }
 
-    // Atomic commit: both Gate 2 and Gate 3 succeeded; promote staged artifacts into place.
+    // Atomic commit: back up any existing cubin when a candidate must also be committed so a
+    // candidate rename failure rolls back `args.out_cubin` and never leaves a half-committed file.
+    let cubin_backup: Option<PathBuf> = if staged_cand.is_some() && args.out_cubin.exists() {
+        let bak = make_temp_sibling(&args.out_cubin);
+        match fs::copy(&args.out_cubin, &bak) {
+            Ok(_) => Some(bak),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_cubin);
+                if let Some((ref tmp_cand, _)) = staged_cand {
+                    let _ = fs::remove_file(tmp_cand);
+                }
+                return render_compile_outcome(
+                    args,
+                    &spec,
+                    &launch,
+                    &CompileReportParts {
+                        report: &report,
+                        verify_dur,
+                        cubin: None,
+                        ptxas_dur: Some(ptxas_dur),
+                        candidate_path: None,
+                        compile_error: Some((
+                            "PtxasCompileError",
+                            format!(
+                                "failed to back up existing cubin `{}`: {e}",
+                                args.out_cubin.display()
+                            ),
+                        )),
+                        total_dur: start.elapsed(),
+                    },
+                );
+            }
+        }
+    } else {
+        None
+    };
+
     if let Err(e) = fs::rename(&tmp_cubin, &args.out_cubin) {
         let _ = fs::remove_file(&tmp_cubin);
+        if let Some(ref bak) = cubin_backup {
+            let _ = fs::remove_file(bak);
+        }
         if let Some((ref tmp_cand, _)) = staged_cand {
             let _ = fs::remove_file(tmp_cand);
         }
@@ -358,9 +402,9 @@ pub fn run_compile(args: &CompileArgs) -> CliOutcome {
                 cubin: None,
                 ptxas_dur: Some(ptxas_dur),
                 candidate_path: None,
-                compile_error: Some(format!(
-                    "failed to commit cubin `{}`: {e}",
-                    args.out_cubin.display()
+                compile_error: Some((
+                    "PtxasCompileError",
+                    format!("failed to commit cubin `{}`: {e}", args.out_cubin.display()),
                 )),
                 total_dur: start.elapsed(),
             },
@@ -371,6 +415,11 @@ pub fn run_compile(args: &CompileArgs) -> CliOutcome {
     if let Some((tmp_cand, final_cand)) = staged_cand {
         if let Err(e) = fs::rename(&tmp_cand, &final_cand) {
             let _ = fs::remove_file(&tmp_cand);
+            if let Some(ref bak) = cubin_backup {
+                let _ = fs::rename(bak, &args.out_cubin);
+            } else {
+                let _ = fs::remove_file(&args.out_cubin);
+            }
             return render_compile_outcome(
                 args,
                 &spec,
@@ -381,13 +430,16 @@ pub fn run_compile(args: &CompileArgs) -> CliOutcome {
                     cubin: None,
                     ptxas_dur: Some(ptxas_dur),
                     candidate_path: None,
-                    compile_error: Some(format!(
-                        "failed to commit candidate `{}`: {e}",
-                        final_cand.display()
+                    compile_error: Some((
+                        "MakosAdapterError",
+                        format!("failed to commit candidate `{}`: {e}", final_cand.display()),
                     )),
                     total_dur: start.elapsed(),
                 },
             );
+        }
+        if let Some(ref bak) = cubin_backup {
+            let _ = fs::remove_file(bak);
         }
         candidate_written = Some(final_cand.display().to_string());
     }
@@ -414,7 +466,7 @@ struct CompileReportParts<'a> {
     cubin: Option<CubinBuildInfo>,
     ptxas_dur: Option<Duration>,
     candidate_path: Option<String>,
-    compile_error: Option<String>,
+    compile_error: Option<(&'static str, String)>,
     total_dur: Duration,
 }
 
@@ -432,6 +484,17 @@ fn render_compile_outcome(
         Verdict::Pass
     };
 
+    let mut failures = parts.report.failures.clone();
+    if let Some((code, ref err)) = parts.compile_error {
+        failures.push(FailureDiagnostic {
+            domain: Domain::Contract,
+            code: (*code).to_owned(),
+            line: 0,
+            message: err.clone(),
+            witness: BTreeMap::new(),
+        });
+    }
+
     if args.json {
         let payload = CompileJsonOutput {
             command: "compile",
@@ -442,10 +505,9 @@ fn render_compile_outcome(
             duration_ms: duration_ms(parts.total_dur),
             obligations_checked: parts.report.obligations_checked,
             domains: parts.report.domains.clone(),
-            failures: parts.report.failures.clone(),
+            failures,
             cubin: parts.cubin.clone(),
             candidate_path: parts.candidate_path.clone(),
-            compile_error: parts.compile_error.clone(),
         };
         return CliOutcome {
             verdict: final_verdict,
@@ -454,44 +516,7 @@ fn render_compile_outcome(
     }
 
     let mut out = String::new();
-    write_verify_facts(
-        &mut out,
-        spec,
-        launch,
-        SolverMode::Dual,
-        parts.report,
-        parts.verify_dur,
-    );
-    if let Some(ref c) = parts.cubin {
-        let _ = writeln!(
-            &mut out,
-            "ptxas · arch={} · regs={} · smem={}B · spills={}B · bytes={} · sha256={} · {}",
-            c.arch,
-            c.registers,
-            c.smem_bytes,
-            c.spill_bytes,
-            c.cubin_bytes,
-            c.sha256,
-            fmt_duration(parts.ptxas_dur.unwrap_or_default())
-        );
-    }
-    if let Some(ref cp) = parts.candidate_path {
-        let _ = writeln!(
-            &mut out,
-            "candidate · op={} · path={} · {}",
-            args.op_name.as_deref().unwrap_or(&spec.op_name),
-            cp,
-            fmt_duration(Duration::ZERO)
-        );
-    }
-    if let Some(ref err) = parts.compile_error {
-        let _ = writeln!(
-            &mut out,
-            "compile_error · message={} · {}",
-            sanitize_inline(err),
-            fmt_duration(parts.ptxas_dur.unwrap_or_default())
-        );
-    }
+    write_compile_facts(&mut out, args, spec, launch, parts, &failures);
     let _ = writeln!(
         &mut out,
         "{} · entry={} · cubin={} · {}",
@@ -565,35 +590,35 @@ fn load_inputs(
 ) -> Result<(String, OpSpec, LaunchBinding), FailureDiagnostic> {
     let ptx = fs::read_to_string(ptx_path).map_err(|e| FailureDiagnostic {
         domain: Domain::Contract,
-        code: "io_read_ptx".into(),
+        code: "IoReadPtx".into(),
         line: 0,
         message: format!("failed to read PTX `{}`: {e}", ptx_path.display()),
         witness: BTreeMap::new(),
     })?;
     let spec_raw = fs::read_to_string(spec_path).map_err(|e| FailureDiagnostic {
         domain: Domain::Contract,
-        code: "io_read_spec".into(),
+        code: "IoReadSpec".into(),
         line: 0,
         message: format!("failed to read spec `{}`: {e}", spec_path.display()),
         witness: BTreeMap::new(),
     })?;
     let launch_raw = fs::read_to_string(launch_path).map_err(|e| FailureDiagnostic {
         domain: Domain::Contract,
-        code: "io_read_launch".into(),
+        code: "IoReadLaunch".into(),
         line: 0,
         message: format!("failed to read launch `{}`: {e}", launch_path.display()),
         witness: BTreeMap::new(),
     })?;
     let spec = OpSpec::from_json_str(&spec_raw).map_err(|e| FailureDiagnostic {
         domain: Domain::Contract,
-        code: "invalid_spec_json".into(),
+        code: "InvalidSpecJson".into(),
         line: 0,
         message: format!("invalid OpSpec `{}`: {e}", spec_path.display()),
         witness: BTreeMap::new(),
     })?;
     let launch = LaunchBinding::from_json_str(&launch_raw).map_err(|e| FailureDiagnostic {
         domain: Domain::Contract,
-        code: "invalid_launch_json".into(),
+        code: "InvalidLaunchJson".into(),
         line: 0,
         message: format!("invalid LaunchBinding `{}`: {e}", launch_path.display()),
         witness: BTreeMap::new(),
@@ -603,7 +628,7 @@ fn load_inputs(
 
 fn format_input_error(
     command: &'static str,
-    solver: SolverMode,
+    solver: Option<SolverMode>,
     elapsed: Duration,
     diag: FailureDiagnostic,
     json: bool,
@@ -615,14 +640,13 @@ fn format_input_error(
                 verdict: Verdict::Fail,
                 entry: None,
                 op_name: None,
-                solver: solver_label(solver),
+                solver: opt_solver_label(solver),
                 duration_ms: duration_ms(elapsed),
                 obligations_checked: 0,
                 domains: BTreeMap::new(),
                 failures: vec![diag],
                 cubin: None,
                 candidate_path: None,
-                compile_error: None,
             };
             return CliOutcome {
                 verdict: Verdict::Fail,
@@ -634,7 +658,7 @@ fn format_input_error(
             verdict: Verdict::Fail,
             entry: None,
             op_name: None,
-            solver: solver_label(solver),
+            solver: opt_solver_label(solver),
             duration_ms: duration_ms(elapsed),
             obligations_checked: 0,
             domains: BTreeMap::new(),
@@ -649,7 +673,7 @@ fn format_input_error(
     let mut out = String::new();
     let _ = writeln!(
         &mut out,
-        "failure · domain={} · code={} · line={} · message={} · {}",
+        "failure · domain={} · code={} · line={} · witness=none · message={} · {}",
         diag.domain,
         diag.code,
         diag.line,
@@ -668,7 +692,7 @@ fn format_input_error(
     }
 }
 
-fn write_verify_facts(
+fn write_verify_summary_fact(
     out: &mut String,
     spec: &OpSpec,
     launch: &LaunchBinding,
@@ -692,7 +716,10 @@ fn write_verify_facts(
         domain_summary,
         fmt_duration(elapsed)
     );
-    for f in &report.failures {
+}
+
+fn write_failure_facts(out: &mut String, failures: &[FailureDiagnostic]) {
+    for f in failures {
         let witness_str = if f.witness.is_empty() {
             "none".to_owned()
         } else {
@@ -712,6 +739,66 @@ fn write_verify_facts(
             sanitize_inline(&f.message),
             fmt_duration(Duration::ZERO)
         );
+    }
+}
+
+fn write_verify_facts(
+    out: &mut String,
+    spec: &OpSpec,
+    launch: &LaunchBinding,
+    solver: SolverMode,
+    report: &VerifyReport,
+    elapsed: Duration,
+) {
+    write_verify_summary_fact(out, spec, launch, solver, report, elapsed);
+    write_failure_facts(out, &report.failures);
+}
+
+fn write_compile_facts(
+    out: &mut String,
+    args: &CompileArgs,
+    spec: &OpSpec,
+    launch: &LaunchBinding,
+    parts: &CompileReportParts<'_>,
+    failures: &[FailureDiagnostic],
+) {
+    write_verify_summary_fact(
+        out,
+        spec,
+        launch,
+        SolverMode::Dual,
+        parts.report,
+        parts.verify_dur,
+    );
+    if let Some(ref c) = parts.cubin {
+        let _ = writeln!(
+            out,
+            "ptxas · arch={} · regs={} · smem={}B · spills={}B · bytes={} · sha256={} · {}",
+            c.arch,
+            c.registers,
+            c.smem_bytes,
+            c.spill_bytes,
+            c.cubin_bytes,
+            c.sha256,
+            fmt_duration(parts.ptxas_dur.unwrap_or_default())
+        );
+    }
+    if let Some(ref cp) = parts.candidate_path {
+        let _ = writeln!(
+            out,
+            "candidate · op={} · path={} · {}",
+            args.op_name.as_deref().unwrap_or(&spec.op_name),
+            cp,
+            fmt_duration(Duration::ZERO)
+        );
+    }
+    write_failure_facts(out, failures);
+}
+
+fn opt_solver_label(mode: Option<SolverMode>) -> &'static str {
+    match mode {
+        Some(m) => solver_label(m),
+        None => "none",
     }
 }
 

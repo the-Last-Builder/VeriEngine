@@ -69,12 +69,7 @@ impl SwizzledTile {
     }
 
     pub fn ldmatrix_x4_b16(&self, kb: &mut KernelBuilder, swiz_addr: Reg32) -> [Reg32; 4] {
-        let dst = [kb.alloc_r(), kb.alloc_r(), kb.alloc_r(), kb.alloc_r()];
-        kb.emit_raw(format!(
-            "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{}, {}, {}, {}}}, [{swiz_addr}];",
-            dst[0], dst[1], dst[2], dst[3]
-        ));
-        dst
+        kb.ldmatrix_x4_b16(swiz_addr)
     }
 }
 
@@ -196,31 +191,48 @@ impl TensorMapHandle {
     /// Emits a rank-generic (`1..=5` innermost-first coordinates) TMA global-to-shared tile load
     /// (`cp.async.bulk.tensor.{rank}d.shared::cta.global.tile.mbarrier::complete_tx::bytes`)
     /// into `dst_smem`, completing transaction bytes on `mbar`.
+    ///
+    /// Fails closed without emitting PTX if `coords.len()` is outside `1..=5`.
     pub fn load_g2s(
         &self,
         kb: &mut KernelBuilder,
         dst_smem: Reg32,
         coords: &[Reg32],
         mbar: &Mbarrier,
-    ) {
+    ) -> Result<(), &'static str> {
         let rank = coords.len();
+        if !(1..=5).contains(&rank) {
+            return Err("TMA tensor load rank must be in 1..=5");
+        }
         let coord_list = format_tma_coords(coords);
         let mbar_op = mbar.operand();
         kb.emit_raw(format!(
             "cp.async.bulk.tensor.{rank}d.shared::cta.global.tile.mbarrier::complete_tx::bytes [{dst_smem}], [{}, {{{coord_list}}}], [{mbar_op}];",
             self.reg()
         ));
+        Ok(())
     }
 
     /// Emits a rank-generic (`1..=5` innermost-first coordinates) TMA shared-to-global tile store
     /// (`cp.async.bulk.tensor.{rank}d.global.shared::cta.tile.bulk_group`) from `src_smem`.
-    pub fn store_s2g(&self, kb: &mut KernelBuilder, coords: &[Reg32], src_smem: Reg32) {
+    ///
+    /// Fails closed without emitting PTX if `coords.len()` is outside `1..=5`.
+    pub fn store_s2g(
+        &self,
+        kb: &mut KernelBuilder,
+        coords: &[Reg32],
+        src_smem: Reg32,
+    ) -> Result<(), &'static str> {
         let rank = coords.len();
+        if !(1..=5).contains(&rank) {
+            return Err("TMA tensor store rank must be in 1..=5");
+        }
         let coord_list = format_tma_coords(coords);
         kb.emit_raw(format!(
             "cp.async.bulk.tensor.{rank}d.global.shared::cta.tile.bulk_group [{}, {{{coord_list}}}], [{src_smem}];",
             self.reg()
         ));
+        Ok(())
     }
 }
 

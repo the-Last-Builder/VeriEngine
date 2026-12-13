@@ -14,7 +14,7 @@ use verikernel_core::ir::{CmpOp, MmaKind, SwizzleKind};
 /// Unified 2D shared-memory tile staged by `cp.async` or `st.shared` for `ldmatrix` consumption.
 ///
 /// Supports both:
-/// - Legacy single-warp 16x16 half-tile staging (`lane < 16` / `lane >= 16`, `legacy_dst_offset.is_some()`), and
+/// - Single-warp 16x16 half-tile staging (`lane < 16` / `lane >= 16`, `half_tile_dst_offset.is_some()`), and
 /// - General multi-warp cooperative `BM x BK` / `BN x BK` row-major staging (`smem_row_stride_bytes > 0`)
 ///   with symbolic `(row_origin, col_origin, smem_base)` and optional 4-operand `cp.async` zero-fill bounds.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,16 +31,16 @@ pub(super) struct SmemTile2D {
     pub(super) row_bound_lt: Option<IdxExpr>,
     /// Optional col upper bound `col < ub` from 4-operand `cp.async` zero-fill predication.
     pub(super) col_bound_lt: Option<IdxExpr>,
-    /// Present only for legacy single-warp 16x16 half-tile staging (`lane < 16` / `lane >= 16`).
-    pub(super) legacy_dst_offset: Option<IdxExpr>,
+    /// Present only for single-warp 16x16 half-tile staging (`lane < 16` / `lane >= 16`).
+    pub(super) half_tile_dst_offset: Option<IdxExpr>,
     /// Bit 0 = `lane < 16`, Bit 1 = `lane >= 16`; `0b11` = complete tile.
-    pub(super) legacy_half_mask: u8,
+    pub(super) half_tile_mask: u8,
     pub(super) synced: bool,
 }
 
 impl SmemTile2D {
     pub(super) fn is_complete(&self) -> bool {
-        self.legacy_dst_offset.is_none() || self.legacy_half_mask == 0b11
+        self.half_tile_dst_offset.is_none() || self.half_tile_mask == 0b11
     }
 }
 
@@ -131,7 +131,7 @@ fn extract_coord_upper_bound(
     None
 }
 
-/// Attempts to lift a `cp.async` instruction into either a legacy 16x16 half-tile or a general
+/// Attempts to lift a `cp.async` instruction into either a single-warp 16x16 half-tile or a general
 /// multi-warp cooperative 2D `SmemTile2D`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_lift_cp_async_tile(
@@ -179,8 +179,8 @@ pub(super) fn try_lift_cp_async_tile(
                     swizzle_row_bytes: sw_rb,
                     row_bound_lt,
                     col_bound_lt,
-                    legacy_dst_offset: Some(off_idx.clone()),
-                    legacy_half_mask: 0b01,
+                    half_tile_dst_offset: Some(off_idx.clone()),
+                    half_tile_mask: 0b01,
                     synced: false,
                 });
             }
@@ -199,8 +199,8 @@ pub(super) fn try_lift_cp_async_tile(
                     swizzle_row_bytes: sw_rb,
                     row_bound_lt,
                     col_bound_lt,
-                    legacy_dst_offset: Some(off_idx.clone()),
-                    legacy_half_mask: 0b10,
+                    half_tile_dst_offset: Some(off_idx.clone()),
+                    half_tile_mask: 0b10,
                     synced: false,
                 });
             }
@@ -236,14 +236,14 @@ pub(super) fn try_lift_cp_async_tile(
         swizzle_row_bytes: sw_rb,
         row_bound_lt,
         col_bound_lt,
-        legacy_dst_offset: None,
-        legacy_half_mask: 0b11,
+        half_tile_dst_offset: None,
+        half_tile_mask: 0b11,
         synced: false,
     })
 }
 
 /// Attempts to lift a `st.shared.v4` instruction whose lanes hold `Ite(lane < 16, lo, hi)` loads
-/// into a legacy 16x16 `SmemTile2D`.
+/// into a single-warp 16x16 `SmemTile2D`.
 pub(super) fn try_lift_st_shared_v4_tile(
     items: &[Operand],
     sm: &SharedSiteMeta,
@@ -332,8 +332,8 @@ pub(super) fn try_lift_st_shared_v4_tile(
         swizzle_row_bytes: sw_rb,
         row_bound_lt: None,
         col_bound_lt: None,
-        legacy_dst_offset: Some(off_idx.clone()),
-        legacy_half_mask: 0b11,
+        half_tile_dst_offset: Some(off_idx.clone()),
+        half_tile_mask: 0b11,
         synced: false,
     })
 }
@@ -361,7 +361,7 @@ pub(super) fn eval_ldmatrix(
                 return None;
             }
             // Legacy single-warp 16x16 half-tile mode.
-            if let Some(ref leg_off) = tile.legacy_dst_offset {
+            if let Some(ref leg_off) = tile.half_tile_dst_offset {
                 let read_sw_rb = sm.swizzle.map(|(_, _, rb)| rb);
                 if is_x4
                     && !is_trans
@@ -1095,8 +1095,8 @@ pub(super) fn try_merge_adjacent_smem_tiles(
     old: &SmemTile2D,
     new: &SmemTile2D,
 ) -> Option<SmemTile2D> {
-    if old.legacy_dst_offset.is_some()
-        || new.legacy_dst_offset.is_some()
+    if old.half_tile_dst_offset.is_some()
+        || new.half_tile_dst_offset.is_some()
         || old.smem_row_stride_bytes <= 0
         || old.buf != new.buf
         || old.col_origin != new.col_origin

@@ -61,12 +61,6 @@ impl BasicBlock {
             .and_then(|&idx| inst_at(entry, idx))
     }
 
-    pub fn last_inst<'a>(&self, entry: &'a PtxEntry) -> Option<&'a PtxInst> {
-        self.inst_indices
-            .last()
-            .and_then(|&idx| inst_at(entry, idx))
-    }
-
     pub fn successors(&self) -> Vec<usize> {
         match &self.term {
             Terminator::Fallthrough(n) | Terminator::Goto(n) => vec![*n],

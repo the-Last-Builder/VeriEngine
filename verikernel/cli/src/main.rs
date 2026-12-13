@@ -16,6 +16,7 @@
 //! `LaunchBinding` (`verify`) and gate `.cubin` compilation + `makos` `OpCandidate` emission
 //! (`compile`).
 
+use clap::error::ErrorKind;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -96,7 +97,29 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) {
+                print!("{err}");
+                return ExitCode::SUCCESS;
+            }
+            let raw_args: Vec<String> = std::env::args().collect();
+            let json = raw_args.iter().any(|a| a == "--json");
+            let command = match raw_args.get(1).map(String::as_str) {
+                Some("compile") => "compile",
+                Some("verify") => "verify",
+                _ => "cli",
+            };
+            let outcome =
+                format_cli_arg_error(command, None, err.to_string().trim().to_owned(), json);
+            print!("{}", outcome.stdout);
+            return ExitCode::from(1);
+        }
+    };
     let outcome = match cli.command {
         Command::Verify {
             ptx,
@@ -118,7 +141,7 @@ fn main() -> ExitCode {
                     timeout_ms,
                     json,
                 }),
-                Err(msg) => format_cli_arg_error("verify", solver_mode, msg, json),
+                Err(msg) => format_cli_arg_error("verify", Some(solver_mode), msg, json),
             }
         }
         Command::Compile {

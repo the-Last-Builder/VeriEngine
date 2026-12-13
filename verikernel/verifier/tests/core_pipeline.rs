@@ -4,8 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 use verikernel::hw_numerics::{bf16_to_f32, f32_to_bf16_rn, ue8m0_to_f32};
-use verikernel::ptx::cfg::build_and_validate_cfg;
-use verikernel::ptx::{lower_entry_to_core, normalize_entry, parse_ptx};
+use verikernel::ptx::{build_and_validate_cfg, lower_entry_to_core, normalize_entry, parse_ptx};
 use verikernel::sim::{SimConfig, SimErrorKind, simulate_grid, simulate_grid_with_spec};
 use verikernel::smt::SolverMode;
 use verikernel::spec::{
@@ -181,7 +180,7 @@ L_DONE:
         .expect("core check");
     assert_eq!(
         obs.iter()
-            .filter(|o| matches!(o, ArithObligation::GlobalInBounds2D { .. }))
+            .filter(|o| matches!(o, ArithObligation::GlobalInBounds { .. }))
             .count(),
         2
     );
@@ -1259,7 +1258,9 @@ fn tma_extern_smem_swizzle128b_g2s_s2g_full_pipeline_and_sim_parity() {
 
     kb.if_then(p_leader, |kb| {
         mbar.expect_tx_cta(kb, 256);
-        tmap_x.load_g2s(kb, r_in_base, &[r_zero, r_row_base], &mbar);
+        tmap_x
+            .load_g2s(kb, r_in_base, &[r_zero, r_row_base], &mbar)
+            .expect("2D TMA load");
     });
     mbar.wait_parity(&mut kb, 0);
 
@@ -1280,7 +1281,9 @@ fn tma_extern_smem_swizzle128b_g2s_s2g_full_pipeline_and_sim_parity() {
 
     kb.fence_proxy_async_shared_cta();
     kb.if_then(p_leader, |kb| {
-        tmap_y.store_s2g(kb, &[r_zero, r_row_base], r_out_base);
+        tmap_y
+            .store_s2g(kb, &[r_zero, r_row_base], r_out_base)
+            .expect("2D TMA store");
         kb.cp_async_bulk_commit_group();
         kb.cp_async_bulk_wait_group(0);
     });
@@ -1906,8 +1909,8 @@ L_OOB:
         rep_oob
             .failures
             .iter()
-            .any(|f| f.domain == Domain::Memory && f.code == "GlobalInBounds2D"),
-        "expected GlobalInBounds2D on unguarded do-while 1st trip, got: {:#?}",
+            .any(|f| f.domain == Domain::Memory && f.code == "GlobalInBounds"),
+        "expected GlobalInBounds on unguarded do-while 1st trip, got: {:#?}",
         rep_oob.failures
     );
 }
@@ -1941,7 +1944,9 @@ fn core_tma_nan_oob_box_bounds_incompatible_view_and_cluster_rank_checks() {
     kb.bar_sync();
     kb.if_then(p_leader, |kb| {
         mbar.expect_tx_cta(kb, 256);
-        tmap_x.load_g2s(kb, r_in_base, &[r_zero, r_row_base], &mbar);
+        tmap_x
+            .load_g2s(kb, r_in_base, &[r_zero, r_row_base], &mbar)
+            .expect("2D TMA load");
     });
     mbar.wait_parity(&mut kb, 0);
     let (ptx_nan, _) = kb.finish();
@@ -2022,7 +2027,7 @@ fn core_tma_nan_oob_box_bounds_incompatible_view_and_cluster_rank_checks() {
         arg_map: vec!["tmap_x".to_string()],
         tensor_maps: tmaps,
     };
-    // `ctaid.x = 3` reads rows `6..8` while `dim_rows = 7` -> MUST fail `GlobalBoxInBounds`!
+    // `ctaid.x = 3` reads rows `6..8` while `dim_rows = 7` -> MUST fail `GlobalInBounds`!
     let rep_oob_box = verify_ptx(
         &ptx_nan,
         &spec_nan,
@@ -2034,8 +2039,8 @@ fn core_tma_nan_oob_box_bounds_incompatible_view_and_cluster_rank_checks() {
         rep_oob_box
             .failures
             .iter()
-            .any(|f| f.domain == Domain::Memory && f.code == "GlobalBoxInBounds"),
-        "expected GlobalBoxInBounds for row + box_dims[1] > dim_rows, got: {:#?}",
+            .any(|f| f.domain == Domain::Memory && f.code == "GlobalInBounds"),
+        "expected GlobalInBounds for row + box_dims[1] > dim_rows, got: {:#?}",
         rep_oob_box.failures
     );
 
@@ -2063,8 +2068,51 @@ fn core_tma_nan_oob_box_bounds_incompatible_view_and_cluster_rank_checks() {
         rep_ok_box.failures
     );
 
-    // 2. Zero-TCB `verikernel-core` MUST fail closed with `IncompatibleGlobalView` when a writable
-    //    buffer mixes a 2D `GlobalStore` with a 3D `TmaLoad`.
+    // 2. Zero-TCB `verikernel-core` MUST fail closed with `IncompatibleGlobalView`:
+    //    (a) statically at contract validation when a `TensorMapContract`'s dims disagree with
+    //        its underlying `BufferContract.dims`, and
+    //    (b) at memory checking when a 2D `GlobalStore` accesses a 3D `BufferContract`.
+    let launch_tmap_mismatch = LaunchContract {
+        target_sm: TargetArch::Sm120a,
+        cuda_minor_version: 0,
+        block_threads: 32,
+        static_smem_bytes: 0,
+        dynamic_smem_bytes: 1024,
+        max_smem_limit: 49_152,
+        cluster_ctas: 1,
+        non_portable_cluster_optin: false,
+        pdl_enabled: false,
+        buffers: vec![BufferContract {
+            buf_id: 0,
+            elem_bytes: 4,
+            writable: true,
+            pdl_dependent: false,
+            null_slot_protected: false,
+            dims: vec![LinearExpr::constant(16), LinearExpr::constant(8)],
+        }],
+        entry_params: Vec::new(),
+        shared_regions: vec![SharedRegionContract {
+            region_id: 0,
+            size_bytes: 1024,
+            align_bytes: 128,
+            is_dynamic: true,
+        }],
+        tensor_maps: vec![TensorMapContract {
+            map_id: 0,
+            buf_id: 0,
+            elem_bytes: 4,
+            dims: vec![
+                LinearExpr::constant(4),
+                LinearExpr::constant(4),
+                LinearExpr::constant(4),
+            ],
+            box_dims: vec![4, 2, 2],
+            elem_strides: vec![1, 1, 1],
+            tile_bytes: 64,
+            swizzle: SwizzleKind::Linear,
+            oob_zero_fill: true,
+        }],
+    };
     let launch_core = LaunchContract {
         target_sm: TargetArch::Sm120a,
         cuda_minor_version: 0,
@@ -2077,12 +2125,17 @@ fn core_tma_nan_oob_box_bounds_incompatible_view_and_cluster_rank_checks() {
         pdl_enabled: false,
         buffers: vec![BufferContract {
             buf_id: 0,
+            elem_bytes: 4,
             writable: true,
             pdl_dependent: false,
             null_slot_protected: false,
-            dim_rows: LinearExpr::constant(8),
-            dim_cols: LinearExpr::constant(16),
+            dims: vec![
+                LinearExpr::constant(4),
+                LinearExpr::constant(4),
+                LinearExpr::constant(4),
+            ],
         }],
+        entry_params: Vec::new(),
         shared_regions: vec![SharedRegionContract {
             region_id: 0,
             size_bytes: 1024,
@@ -2133,10 +2186,10 @@ fn core_tma_nan_oob_box_bounds_incompatible_view_and_cluster_rank_checks() {
                 site_id: 4,
                 inst: CoreInst::GlobalStore {
                     buf_id: 0,
-                    row: LinearExpr::constant(0),
-                    col: LinearExpr::constant(0),
+                    coords: vec![LinearExpr::constant(0), LinearExpr::constant(0)],
                     width_elems: 1,
                     addr_width: AddrWidth::U64Offset,
+                    atomic: None,
                     slot_expr: None,
                 },
             },
@@ -2173,11 +2226,18 @@ fn core_tma_nan_oob_box_bounds_incompatible_view_and_cluster_rank_checks() {
             },
         ],
     };
+    let err_contract = emit_verified_obligations(&prog_mix, &launch_tmap_mismatch).expect_err(
+        "2D buffer paired with 3D TensorMapContract must fail closed at contract check",
+    );
+    assert_eq!(err_contract.domain, CheckDomain::Contract);
+    assert_eq!(err_contract.kind, ViolationKind::IncompatibleGlobalView);
+    assert_eq!(err_contract.site_id, 0);
+
     let err = emit_verified_obligations(&prog_mix, &launch_core)
-        .expect_err("mixed 2D GlobalStore and 3D TmaLoad on writable buffer must fail closed");
+        .expect_err("2D GlobalStore on 3D BufferContract must fail closed");
     assert_eq!(err.domain, CheckDomain::Memory);
     assert_eq!(err.kind, ViolationKind::IncompatibleGlobalView);
-    assert_eq!(err.site_id, 7);
+    assert_eq!(err.site_id, 4);
 
     // 3. `CoreInst::ClusterRankCheck` emits `ClusterRankInBounds` inside Zero-TCB `verikernel-core`.
     let prog_rank = CoreProgram {

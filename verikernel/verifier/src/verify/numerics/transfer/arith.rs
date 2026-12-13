@@ -3,15 +3,15 @@
 
 use super::int_range::{eval_int_operand, int_width_bounds};
 use super::{
-    FloatOpEnv, TransferCtx, eval_float_operand, eval_operand_reg_val, inst_round_mode,
-    min_nonzero_for, min_pos_normal_for, wrap_float_reg,
+    FloatOpEnv, TransferCtx, eval_float_operand, eval_operand_reg_val, min_nonzero_for,
+    min_pos_normal_for, wrap_float_reg,
 };
 use crate::hw_numerics::{
     Dy, FloatFormat, FloatRoundMode, MAX_MANTISSA_BITS, SfuOp, dy_log2_e_bounds, sfu_envelope,
 };
 use crate::ptx::ast::{Operand, PtxInst};
 use crate::spec::SpecDType;
-use crate::verify::functional::canon::SpecBasis;
+use crate::verify::functional::basis::SpecBasis;
 use crate::verify::numerics::domain::{
     BlockState, FloatInterval, RegVal, RsqrtSqBound, SqLowerBound, dy_ex2_down, dy_ex2_up,
     dy_lg2_down, dy_lg2_up, dy_tanh_down, dy_tanh_up, join_finite_ranges, range_abs_max,
@@ -83,7 +83,7 @@ pub(super) fn transfer_cvt(
     let satfinite = inst.has_modifier("satfinite");
     let sat = inst.has_modifier("sat");
     let ftz = inst.has_modifier("ftz");
-    let rmode = inst_round_mode(inst);
+    let rmode = inst.parse_float_round_mode();
 
     // 3-operand packed narrowing conversions (`cvt.rn.{bf16x2,f16x2,e2m1x2,e4m3x2,ue8m0x2}.f32 d, hi, lo`).
     if matches!(dst_ty, "bf16x2" | "f16x2" | "e2m1x2" | "e4m3x2" | "ue8m0x2")

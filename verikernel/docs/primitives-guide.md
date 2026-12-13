@@ -9,7 +9,7 @@
 ## Core Abstractions
 
 ### `KernelBuilder` (`verikernel/dsl/src/builder.rs`)
-Typed virtual-register PTX emitter with compile-time power-of-2 shared-memory alignment (`SmemAlign::{B4, B8, B16, B32, B64, B128}`), `SmemRegion`, `ExternSmemArena`, `SmemSlice`, `ParamType::{U64, U32, TensorMap}`, `TensorMapHandle` (materializing a 64-bit generic pointer register via `mov.u64 %rd, <name>` as required by `ptxas -arch=sm_120a`), `AtomicScope::{Cta, Cluster, Gpu, Sys}`, and typed registers (`Pred`, `Reg16`, `Reg32`, `Reg64`, `RegF32`):
+Typed virtual-register PTX emitter with compile-time power-of-2 shared-memory alignment (`SmemAlign::{B4, B8, B16, B32, B64, B128}`), encapsulated `SmemRegion` (`name()`, `align()`, `size_bytes()`), `ExternSmemArena`, `SmemSlice`, `TensorMapHandle` (materializing a 64-bit generic pointer register via `mov.u64 %rd, <name>` as required by `ptxas -arch=sm_120a`), `AtomicScope::{Cta, Cluster, Gpu, Sys}`, and typed registers (`Pred`, `Reg16`, `Reg32`, `Reg64`, `RegF32`):
 
 - **Parameters & Special Registers**: `param_ptr`, `param_u32`, `param_tensor_map`, `tid_x`, `laneid`, `warpid`, `elect_sync`, `and_pred`, `ctaid_x`, `ctaid_y`, `ctaid_z`, `nctaid_x`, `nctaid_y`, `nctaid_z`, `cluster_ctarank`, `smem_base`, `declare_shared`, `static_smem_bytes`, `finish`.
 - **Dynamic Shared-Memory Arena (`ExternSmemArena` & `SmemSlice`)**: `ExternSmemArena::declare` (sole public declaration of `.extern .shared .align 128 .b8 <name>[]`), `name`, `alloc(bytes, SmemAlign) -> SmemSlice`, `total_bytes`, `base_addr`; `SmemSlice::{offset, size_bytes, addr}`.
@@ -35,8 +35,8 @@ Typed virtual-register PTX emitter with compile-time power-of-2 shared-memory al
   - `st_async_f32_to_rank(kb, local_dst_addr, val, peer_rank)`: Remaps both destination and barrier via `mapa.shared::cluster.u32` and issues `st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.f32`.
   - `wait_parity(kb, parity)`: Emits spin-wait loop around `mbarrier.try_wait.parity.shared::cta.b64`.
 - **`TensorMapHandle` TMA Transfers**:
-  - `load_g2s(kb, dst_smem, coords, &mbar)`: Emits rank-generic (`1..=5` innermost-first `Reg32` coordinates) `cp.async.bulk.tensor.{rank}d.shared::cta.global.tile.mbarrier::complete_tx::bytes` into `dst_smem`, completing transaction bytes on `mbar`.
-  - `store_s2g(kb, coords, src_smem)`: Emits rank-generic (`1..=5` innermost-first `Reg32` coordinates) `cp.async.bulk.tensor.{rank}d.global.shared::cta.tile.bulk_group` from `src_smem` (paired with `kb.fence_proxy_async_shared_cta()` and `kb.cp_async_bulk_{commit_group,wait_group,wait_group_read}`).
+  - `load_g2s(kb, dst_smem, coords, &mbar) -> Result<(), &'static str>`: Emits rank-generic (`1..=5` innermost-first `Reg32` coordinates; fails closed outside `1..=5`) `cp.async.bulk.tensor.{rank}d.shared::cta.global.tile.mbarrier::complete_tx::bytes` into `dst_smem`, completing transaction bytes on `mbar`.
+  - `store_s2g(kb, coords, src_smem) -> Result<(), &'static str>`: Emits rank-generic (`1..=5` innermost-first `Reg32` coordinates; fails closed outside `1..=5`) `cp.async.bulk.tensor.{rank}d.global.shared::cta.tile.bulk_group` from `src_smem` (paired with `kb.fence_proxy_async_shared_cta()` and `kb.cp_async_bulk_{commit_group,wait_group,wait_group_read}`).
 - **`MmaLaneCoords` & `MmaAcc`**:
   - `MmaLaneCoords::from_lane(kb, lane)`: Computes `gid = lane >> 2` and `tid4 = lane & 3`.
   - `MmaAcc::zero(kb)` / `MmaAcc::load_bf16_b_frag(...)` / `MmaAcc::scale_f32(kb, factor)`.

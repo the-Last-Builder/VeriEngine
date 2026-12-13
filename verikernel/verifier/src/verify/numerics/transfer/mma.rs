@@ -8,42 +8,16 @@ use super::{
 use crate::hw_numerics::{
     Dy, FloatFormat, FloatRoundMode, MAX_MANTISSA_BITS, mma_step_error, mma_subnormal_anchor_abs,
 };
-use crate::ptx::ast::{Operand, PtxInst};
+use crate::ptx::ast::{MmaDescriptor, Operand, PtxInst};
 use crate::spec::SpecDType;
-use crate::verify::functional::canon::SpecBasis;
+use crate::verify::functional::basis::SpecBasis;
 use crate::verify::numerics::domain::{
     BlockState, FloatInterval, IntRange, RegVal, invalidate_stale_sq_lbs, range_abs_max,
     range_abs_min,
 };
 use crate::verify::numerics::error::{err_mma_dot_scale, err_mma_step};
 use crate::verify::numerics::softmax::invalidate_stale_softmax_tags;
-use verikernel_core::ir::MmaKind;
-
-/// Classifies canonical `sm_120`/`sm_120a` `mma.sync` instructions into `(kind, out_is_f16)`.
-pub(in super::super) fn detect_mma_kind(inst: &PtxInst) -> Option<(MmaKind, bool)> {
-    if inst.has_modifier("m16n8k64") && inst.has_modifier("kind::mxf4nvf4") {
-        return Some((MmaKind::M16N8K64NvFp4, false));
-    }
-    if inst.has_modifier("m16n8k32") && inst.has_modifier("kind::mxf8f6f4") {
-        return Some((MmaKind::M16N8K32MxFp8, false));
-    }
-    if inst.has_modifier("m16n8k16") {
-        let dtypes: Vec<&str> = inst
-            .modifiers
-            .iter()
-            .map(String::as_str)
-            .filter(|m| matches!(*m, "f32" | "f16" | "bf16"))
-            .collect();
-        let out_is_f16 = dtypes.first().copied() == Some("f16");
-        if dtypes.get(1).copied() == Some("bf16") {
-            return Some((MmaKind::M16N8K16Bf16, out_is_f16));
-        }
-        if dtypes.get(1).copied() == Some("f16") {
-            return Some((MmaKind::M16N8K16F16, out_is_f16));
-        }
-    }
-    None
-}
+use verikernel_core::ir::{DType, MmaKind};
 
 fn mma_operand_dtypes_and_k(kind: MmaKind) -> (SpecDType, SpecDType, Option<SpecDType>, i64) {
     match kind {
@@ -146,7 +120,7 @@ pub(super) fn transfer_mma(inst: &PtxInst, st: &mut BlockState, ctx: &TransferCt
         return;
     }
 
-    let Some((kind, out_is_f16)) = detect_mma_kind(inst) else {
+    let Ok(desc) = MmaDescriptor::parse(inst) else {
         for &r in &d_regs {
             invalidate_stale_softmax_tags(&mut st.tags, r);
             invalidate_stale_sq_lbs(&mut st.sq_sum_lbs, &mut st.rsqrt_sq_lbs, r);
@@ -156,6 +130,8 @@ pub(super) fn transfer_mma(inst: &PtxInst, st: &mut BlockState, ctx: &TransferCt
         }
         return;
     };
+    let kind = desc.kind;
+    let out_is_f16 = desc.d_dtype == DType::F16;
 
     let basis = ctx.spec_basis.as_ref();
     let dot_opt = eval_mma_dot_unrounded(inst, kind, st);

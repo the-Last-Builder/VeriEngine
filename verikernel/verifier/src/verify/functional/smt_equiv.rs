@@ -7,6 +7,7 @@ use super::expr::{
     BinaryMathOp, ExactAlg, ExprReduceKind, IdxAtom, IdxExpr, IdxGuard, ScalarConst, TensorExpr,
     UnaryMathOp,
 };
+use crate::hw_numerics::erf_f64;
 use crate::ptx::VarTable;
 use crate::smt::{
     SmtResult, SolverMode, check_checked_smt2_with_witness, check_raw_smt2, emit_var_preamble,
@@ -1546,9 +1547,7 @@ fn eval_real_f64(
                 UnaryMathOp::Tanh => x.tanh(),
                 UnaryMathOp::Sigmoid => 1.0 / (1.0 + (-x).exp()),
                 UnaryMathOp::Silu => x / (1.0 + (-x).exp()),
-                UnaryMathOp::Gelu => {
-                    0.5 * x * (1.0 + erf_f64_approx(x * std::f64::consts::FRAC_1_SQRT_2))
-                }
+                UnaryMathOp::Gelu => 0.5 * x * (1.0 + erf_f64(x * std::f64::consts::FRAC_1_SQRT_2)),
                 UnaryMathOp::Sin => x.sin(),
                 UnaryMathOp::Cos => x.cos(),
                 UnaryMathOp::RoundTo(_) => x,
@@ -1609,46 +1608,6 @@ fn eval_real_f64(
                 eval_real_f64(else_val, atoms, params, conds)
             }
         }
-    }
-}
-
-/// Pure-std `erf(x)` accurate to `< 1e-12` for concrete witness validation of `UnaryMathOp::Gelu`.
-fn erf_f64_approx(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    let sign = if x.is_sign_negative() { -1.0 } else { 1.0 };
-    let ax = x.abs();
-    if ax == 0.0 {
-        return x;
-    }
-    if ax >= 6.0 {
-        return sign;
-    }
-    if ax < 3.5 {
-        let x2 = ax * ax;
-        let two_x2 = 2.0 * x2;
-        let mut term = ax;
-        let mut sum = ax;
-        let mut denom = 1.0;
-        for _ in 0..120 {
-            denom += 2.0;
-            term *= two_x2 / denom;
-            let next = sum + term;
-            if next == sum {
-                break;
-            }
-            sum = next;
-        }
-        sign * (std::f64::consts::FRAC_2_SQRT_PI * (-x2).exp() * sum).min(1.0)
-    } else {
-        let mut cf = 0.0f64;
-        for n in (1..=40).rev() {
-            cf = (0.5 * (n as f64)) / (ax + cf);
-        }
-        let inv_sqrt_pi = 0.5 * std::f64::consts::FRAC_2_SQRT_PI;
-        let erfc = inv_sqrt_pi * (-(ax * ax)).exp() / (ax + cf);
-        sign * (1.0 - erfc)
     }
 }
 

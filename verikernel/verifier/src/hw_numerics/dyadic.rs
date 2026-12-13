@@ -84,10 +84,9 @@ impl Dy {
         ))
     }
 
-    /// Constructs an exact [`Dy`] from a finite `f64` (`None` on `Inf`/`NaN`).
+    /// Constructs an exact [`Dy`] from an IEEE-754 `f64` bit pattern (`None` on `Inf`/`NaN`).
     #[must_use]
-    pub fn from_f64_exact(v: f64) -> Option<Self> {
-        let bits = v.to_bits();
+    pub fn from_f64_bits(bits: u64) -> Option<Self> {
         let neg = (bits >> 63) != 0;
         let exp = ((bits >> 52) & 0x7ff) as i64;
         let frac = bits & 0x000f_ffff_ffff_ffff;
@@ -106,6 +105,12 @@ impl Dy {
             if neg { -mag } else { mag },
             exp - 1023 - 52,
         ))
+    }
+
+    /// Constructs an exact [`Dy`] from a finite `f64` (`None` on `Inf`/`NaN`).
+    #[must_use]
+    pub fn from_f64_exact(v: f64) -> Option<Self> {
+        Self::from_f64_bits(v.to_bits())
     }
 
     /// Exact negation (`-self`).

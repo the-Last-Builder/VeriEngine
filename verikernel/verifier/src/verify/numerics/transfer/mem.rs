@@ -8,7 +8,7 @@ use crate::hw_numerics::{Dy, FloatFormat, bf16_to_f32, f16_to_f32};
 use crate::ptx::ast::{Operand, PtxDataDecl, PtxInst, ptx_load_store_bytes};
 use crate::ptx::sym::expr_as_const;
 use crate::spec::{OpSpec, ParamSpec, SpecDType, ValueRange};
-use crate::verify::functional::canon::SpecBasis;
+use crate::verify::functional::basis::SpecBasis;
 use crate::verify::numerics::domain::{
     BlockState, FloatInterval, RegVal, SmemSpan, SmemSummary, is_wide_unbounded_dtype,
 };

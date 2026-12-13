@@ -17,3 +17,7 @@ serve:
 # Format every Rust/Verus source and test file across VeriCache (runs in makos-verify).
 vericache:
     script/verify exec just --justfile vericache/Justfile fmt
+
+# Format every Rust/Verus source and test file across verikernel (runs in makos-verify).
+verikernel:
+    script/verify exec bash -c 'cd verikernel && just fmt'

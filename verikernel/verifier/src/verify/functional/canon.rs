@@ -6,21 +6,23 @@
 //!   strided re-rolling, nested tile flattening, and bounded exact rational polynomial normalization)
 //!   with Tier-2 purified `QF_LIA -> QF_UFNRA` fallback via [`super::smt_equiv`].
 
+use super::basis::SpecBasis;
 use super::expr::{
     BinaryMathOp, ExactAlg, ExprReduceKind, IdxAtom, IdxExpr, IdxGuard, ScalarConst, TensorExpr,
     UnaryMathOp, expr_add, expr_binary, expr_div, expr_mul, expr_unary, has_opaque, mentions_bound,
     subst_bound,
 };
+use super::rat_poly::{ExactRat, expr_to_poly, normalize_ratpoly, poly_to_expr};
 use super::smt_equiv;
-use crate::hw_numerics::{Dy, MAX_MANTISSA_BITS, dy_ln_2_bounds, dy_log2_e_bounds};
 use crate::ptx::VarTable;
 use crate::smt::{SmtResult, SolverMode};
-use crate::spec::{NumericsMode, OpSpec, ParamSpec, ShapeDimExpr, SpecDType, TensorNode};
+use crate::spec::{NumericsMode, OpSpec, ParamSpec, SpecDType};
 use std::collections::{BTreeMap, BTreeSet};
+use verikernel_core::algebra::{
+    CORE_LOG2E_ATOM_ID, CoreBinOp, CoreMathExpr, CoreRat, CoreUnaryOp, canonicalize_algebraic_core,
+    canonicalize_bitwise_core,
+};
 use verikernel_core::ir::{CmpOp, LinearCmp};
-
-/// Maximum monomial count for bounded exact rational polynomial expansion.
-const MAX_POLY_TERMS: usize = 64;
 
 /// Maximum constant trip count for targeted small-sum expansion when comparing against an
 /// unrolled finite sum (matches bounded micro-loop unrolling).
@@ -134,14 +136,118 @@ pub fn check_tensor_expr_equiv(
     )
 }
 
-/// Applies strict `ExactBitwise`-preserving normalization (atomic `IdxExpr` normalization,
-/// De Bruijn alpha-renaming, and commutative sorting of `Add`/`Mul`/`Max`/`Min` only).
+/// Applies strict `ExactBitwise`-preserving normalization: De Bruijn alpha-renaming, atomic
+/// `IdxExpr` normalization, and verified commutative sorting of `Add`/`Mul`/`Max`/`Min` via
+/// [`verikernel_core::algebra::canonicalize_bitwise_core`] (zero reassociation, zero constant
+/// folding, zero `Fma`/rounding elision).
 pub fn canonicalize_bitwise(expr: &TensorExpr, var_table: &VarTable) -> TensorExpr {
     let renamed = alpha_rename_debruijn(expr);
-    canon_bitwise_inner(&renamed, var_table)
+    let idx_norm = normalize_bitwise_indices(&renamed, var_table);
+    apply_core_bitwise_canon(&idx_norm)
 }
 
-fn canon_bitwise_inner(expr: &TensorExpr, vars: &VarTable) -> TensorExpr {
+fn spec_dtype_tag(dt: SpecDType) -> u32 {
+    match dt {
+        SpecDType::U8 => 10,
+        SpecDType::U16 => 11,
+        SpecDType::U32 => 12,
+        SpecDType::I32 => 13,
+        SpecDType::U64 => 14,
+        SpecDType::F16 => 15,
+        SpecDType::Bf16 => 16,
+        SpecDType::F32 => 17,
+        SpecDType::E4m3 => 18,
+        SpecDType::E2m1x2 => 19,
+        SpecDType::Ue4m3 => 20,
+        SpecDType::Ue8m0 => 21,
+    }
+}
+
+fn tag_to_spec_dtype(tag: u32) -> SpecDType {
+    match tag {
+        10 => SpecDType::U8,
+        11 => SpecDType::U16,
+        12 => SpecDType::U32,
+        13 => SpecDType::I32,
+        14 => SpecDType::U64,
+        15 => SpecDType::F16,
+        16 => SpecDType::Bf16,
+        17 => SpecDType::F32,
+        18 => SpecDType::E4m3,
+        19 => SpecDType::E2m1x2,
+        20 => SpecDType::Ue4m3,
+        _ => SpecDType::Ue8m0,
+    }
+}
+
+fn unary_to_core_op(op: UnaryMathOp) -> CoreUnaryOp {
+    match op {
+        UnaryMathOp::Neg => CoreUnaryOp::Neg,
+        UnaryMathOp::Abs => CoreUnaryOp::Abs,
+        UnaryMathOp::Sqrt => CoreUnaryOp::Sqrt,
+        UnaryMathOp::Exp => CoreUnaryOp::Exp,
+        UnaryMathOp::Exp2 => CoreUnaryOp::Exp2,
+        UnaryMathOp::Sigmoid => CoreUnaryOp::Sigmoid,
+        UnaryMathOp::Silu => CoreUnaryOp::Silu,
+        UnaryMathOp::Rsqrt => CoreUnaryOp::OpaqueNonneg(0),
+        UnaryMathOp::Tanh => CoreUnaryOp::OpaqueAbsBounded(0),
+        UnaryMathOp::Sin => CoreUnaryOp::OpaqueAbsBounded(1),
+        UnaryMathOp::Cos => CoreUnaryOp::OpaqueAbsBounded(2),
+        UnaryMathOp::Log => CoreUnaryOp::OpaqueSigned(0),
+        UnaryMathOp::Log2 => CoreUnaryOp::OpaqueSigned(1),
+        UnaryMathOp::Gelu => CoreUnaryOp::OpaqueSigned(2),
+        UnaryMathOp::RoundTo(dt) => CoreUnaryOp::OpaqueSigned(spec_dtype_tag(dt)),
+    }
+}
+
+fn core_op_to_unary(op: CoreUnaryOp) -> UnaryMathOp {
+    match op {
+        CoreUnaryOp::Neg => UnaryMathOp::Neg,
+        CoreUnaryOp::Abs => UnaryMathOp::Abs,
+        CoreUnaryOp::Sqrt => UnaryMathOp::Sqrt,
+        CoreUnaryOp::Exp => UnaryMathOp::Exp,
+        CoreUnaryOp::Exp2 => UnaryMathOp::Exp2,
+        CoreUnaryOp::Sigmoid => UnaryMathOp::Sigmoid,
+        CoreUnaryOp::Silu => UnaryMathOp::Silu,
+        CoreUnaryOp::OpaqueNonneg(_) => UnaryMathOp::Rsqrt,
+        CoreUnaryOp::OpaqueAbsBounded(0) => UnaryMathOp::Tanh,
+        CoreUnaryOp::OpaqueAbsBounded(1) => UnaryMathOp::Sin,
+        CoreUnaryOp::OpaqueAbsBounded(_) => UnaryMathOp::Cos,
+        CoreUnaryOp::OpaqueSigned(0) => UnaryMathOp::Log,
+        CoreUnaryOp::OpaqueSigned(1) => UnaryMathOp::Log2,
+        CoreUnaryOp::OpaqueSigned(2) => UnaryMathOp::Gelu,
+        CoreUnaryOp::OpaqueSigned(tag) => UnaryMathOp::RoundTo(tag_to_spec_dtype(tag)),
+    }
+}
+
+fn bin_to_core_op(op: BinaryMathOp) -> Option<CoreBinOp> {
+    match op {
+        BinaryMathOp::Add => Some(CoreBinOp::Add),
+        BinaryMathOp::Sub => Some(CoreBinOp::Sub),
+        BinaryMathOp::Mul => Some(CoreBinOp::Mul),
+        BinaryMathOp::Div => Some(CoreBinOp::Div),
+        BinaryMathOp::Max => Some(CoreBinOp::Max),
+        BinaryMathOp::Min => Some(CoreBinOp::Min),
+        BinaryMathOp::FloorDiv
+        | BinaryMathOp::Mod
+        | BinaryMathOp::CmpEq
+        | BinaryMathOp::CmpLt
+        | BinaryMathOp::CmpLe => None,
+    }
+}
+
+fn core_op_to_bin(op: CoreBinOp) -> BinaryMathOp {
+    match op {
+        CoreBinOp::Add => BinaryMathOp::Add,
+        CoreBinOp::Sub => BinaryMathOp::Sub,
+        CoreBinOp::Mul => BinaryMathOp::Mul,
+        CoreBinOp::Div => BinaryMathOp::Div,
+        CoreBinOp::Max => BinaryMathOp::Max,
+        CoreBinOp::Min => BinaryMathOp::Min,
+    }
+}
+
+fn normalize_bitwise_indices(expr: &TensorExpr, vars: &VarTable) -> TensorExpr {
     match expr {
         TensorExpr::Const(_) | TensorExpr::ScalarParam(_) | TensorExpr::Opaque(_) => expr.clone(),
         TensorExpr::Load { buf, coords } => TensorExpr::Load {
@@ -150,33 +256,17 @@ fn canon_bitwise_inner(expr: &TensorExpr, vars: &VarTable) -> TensorExpr {
         },
         TensorExpr::Unary { op, arg } => TensorExpr::Unary {
             op: *op,
-            arg: Box::new(canon_bitwise_inner(arg, vars)),
+            arg: Box::new(normalize_bitwise_indices(arg, vars)),
         },
-        TensorExpr::Binary { op, lhs, rhs } => {
-            let l = canon_bitwise_inner(lhs, vars);
-            let r = canon_bitwise_inner(rhs, vars);
-            if matches!(
-                op,
-                BinaryMathOp::Add | BinaryMathOp::Mul | BinaryMathOp::Max | BinaryMathOp::Min
-            ) && r < l
-            {
-                TensorExpr::Binary {
-                    op: *op,
-                    lhs: Box::new(r),
-                    rhs: Box::new(l),
-                }
-            } else {
-                TensorExpr::Binary {
-                    op: *op,
-                    lhs: Box::new(l),
-                    rhs: Box::new(r),
-                }
-            }
-        }
+        TensorExpr::Binary { op, lhs, rhs } => TensorExpr::Binary {
+            op: *op,
+            lhs: Box::new(normalize_bitwise_indices(lhs, vars)),
+            rhs: Box::new(normalize_bitwise_indices(rhs, vars)),
+        },
         TensorExpr::Fma { a, b, c } => TensorExpr::Fma {
-            a: Box::new(canon_bitwise_inner(a, vars)),
-            b: Box::new(canon_bitwise_inner(b, vars)),
-            c: Box::new(canon_bitwise_inner(c, vars)),
+            a: Box::new(normalize_bitwise_indices(a, vars)),
+            b: Box::new(normalize_bitwise_indices(b, vars)),
+            c: Box::new(normalize_bitwise_indices(c, vars)),
         },
         TensorExpr::Ite {
             cond,
@@ -197,8 +287,8 @@ fn canon_bitwise_inner(expr: &TensorExpr, vars: &VarTable) -> TensorExpr {
             norm_cond.dedup();
             TensorExpr::Ite {
                 cond: norm_cond,
-                then_val: Box::new(canon_bitwise_inner(then_val, vars)),
-                else_val: Box::new(canon_bitwise_inner(else_val, vars)),
+                then_val: Box::new(normalize_bitwise_indices(then_val, vars)),
+                else_val: Box::new(normalize_bitwise_indices(else_val, vars)),
             }
         }
         TensorExpr::Reduce {
@@ -214,7 +304,7 @@ fn canon_bitwise_inner(expr: &TensorExpr, vars: &VarTable) -> TensorExpr {
             lo: lo.normalize_atomic(vars),
             hi: hi.normalize_atomic(vars),
             step: *step,
-            body: Box::new(canon_bitwise_inner(body, vars)),
+            body: Box::new(normalize_bitwise_indices(body, vars)),
         },
         TensorExpr::DequantElem {
             format,
@@ -235,9 +325,11 @@ fn canon_bitwise_inner(expr: &TensorExpr, vars: &VarTable) -> TensorExpr {
                 .iter()
                 .map(|c| c.normalize_atomic(vars))
                 .collect(),
-            tensor_scale: tensor_scale
-                .as_ref()
-                .map(|ts| Box::new(canon_bitwise_inner(ts, vars))),
+            tensor_scale: tensor_scale.as_ref().map(|ts| {
+                Box::new(apply_core_bitwise_canon(&normalize_bitwise_indices(
+                    ts, vars,
+                )))
+            }),
         },
         TensorExpr::QuantizeCode {
             format,
@@ -246,11 +338,17 @@ fn canon_bitwise_inner(expr: &TensorExpr, vars: &VarTable) -> TensorExpr {
             tensor_scale,
         } => TensorExpr::QuantizeCode {
             format: *format,
-            input: Box::new(canon_bitwise_inner(input, vars)),
-            scale: Box::new(canon_bitwise_inner(scale, vars)),
-            tensor_scale: tensor_scale
-                .as_ref()
-                .map(|ts| Box::new(canon_bitwise_inner(ts, vars))),
+            input: Box::new(apply_core_bitwise_canon(&normalize_bitwise_indices(
+                input, vars,
+            ))),
+            scale: Box::new(apply_core_bitwise_canon(&normalize_bitwise_indices(
+                scale, vars,
+            ))),
+            tensor_scale: tensor_scale.as_ref().map(|ts| {
+                Box::new(apply_core_bitwise_canon(&normalize_bitwise_indices(
+                    ts, vars,
+                )))
+            }),
         },
         TensorExpr::QuantizeScale {
             format,
@@ -258,12 +356,745 @@ fn canon_bitwise_inner(expr: &TensorExpr, vars: &VarTable) -> TensorExpr {
             tensor_scale,
         } => TensorExpr::QuantizeScale {
             format: *format,
-            amax: Box::new(canon_bitwise_inner(amax, vars)),
-            tensor_scale: tensor_scale
-                .as_ref()
-                .map(|ts| Box::new(canon_bitwise_inner(ts, vars))),
+            amax: Box::new(apply_core_bitwise_canon(&normalize_bitwise_indices(
+                amax, vars,
+            ))),
+            tensor_scale: tensor_scale.as_ref().map(|ts| {
+                Box::new(apply_core_bitwise_canon(&normalize_bitwise_indices(
+                    ts, vars,
+                )))
+            }),
         },
     }
+}
+
+type ReduceHeader = (u32, IdxExpr, IdxExpr, i64);
+
+struct BitwiseCoreBridge {
+    atom_ids: BTreeMap<TensorExpr, u32>,
+    atoms: Vec<TensorExpr>,
+    cond_ids: BTreeMap<Vec<IdxGuard>, u32>,
+    conds: Vec<Vec<IdxGuard>>,
+    reduce_ids: BTreeMap<ReduceHeader, u32>,
+    reduces: Vec<ReduceHeader>,
+}
+
+impl BitwiseCoreBridge {
+    fn from_expr(expr: &TensorExpr) -> Self {
+        let mut atom_set = BTreeSet::new();
+        let mut cond_set = BTreeSet::new();
+        let mut reduce_set = BTreeSet::new();
+        Self::collect(expr, &mut atom_set, &mut cond_set, &mut reduce_set);
+
+        let atoms: Vec<TensorExpr> = atom_set.into_iter().collect();
+        let mut atom_ids = BTreeMap::new();
+        for (i, a) in atoms.iter().enumerate() {
+            atom_ids.insert(a.clone(), i as u32);
+        }
+
+        let conds: Vec<Vec<IdxGuard>> = cond_set.into_iter().collect();
+        let mut cond_ids = BTreeMap::new();
+        for (i, c) in conds.iter().enumerate() {
+            cond_ids.insert(c.clone(), i as u32);
+        }
+
+        let reduces: Vec<ReduceHeader> = reduce_set.into_iter().collect();
+        let mut reduce_ids = BTreeMap::new();
+        for (i, r) in reduces.iter().enumerate() {
+            reduce_ids.insert(r.clone(), i as u32);
+        }
+
+        Self {
+            atom_ids,
+            atoms,
+            cond_ids,
+            conds,
+            reduce_ids,
+            reduces,
+        }
+    }
+
+    fn collect(
+        expr: &TensorExpr,
+        atoms: &mut BTreeSet<TensorExpr>,
+        conds: &mut BTreeSet<Vec<IdxGuard>>,
+        reduces: &mut BTreeSet<ReduceHeader>,
+    ) {
+        match expr {
+            TensorExpr::Const(_)
+            | TensorExpr::ScalarParam(_)
+            | TensorExpr::Load { .. }
+            | TensorExpr::Opaque(_)
+            | TensorExpr::DequantElem { .. }
+            | TensorExpr::QuantizeCode { .. }
+            | TensorExpr::QuantizeScale { .. } => {
+                atoms.insert(expr.clone());
+            }
+            TensorExpr::Unary { arg, .. } => Self::collect(arg, atoms, conds, reduces),
+            TensorExpr::Binary { op, lhs, rhs } => {
+                if bin_to_core_op(*op).is_some() {
+                    Self::collect(lhs, atoms, conds, reduces);
+                    Self::collect(rhs, atoms, conds, reduces);
+                } else {
+                    atoms.insert(expr.clone());
+                }
+            }
+            TensorExpr::Fma { a, b, c } => {
+                Self::collect(a, atoms, conds, reduces);
+                Self::collect(b, atoms, conds, reduces);
+                Self::collect(c, atoms, conds, reduces);
+            }
+            TensorExpr::Ite {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                conds.insert(cond.clone());
+                Self::collect(then_val, atoms, conds, reduces);
+                Self::collect(else_val, atoms, conds, reduces);
+            }
+            TensorExpr::Reduce {
+                kind,
+                bound_id,
+                lo,
+                hi,
+                step,
+                body,
+            } => {
+                if matches!(kind, ExprReduceKind::ArgMax) {
+                    atoms.insert(expr.clone());
+                } else {
+                    reduces.insert((*bound_id, lo.clone(), hi.clone(), *step));
+                    Self::collect(body, atoms, conds, reduces);
+                }
+            }
+        }
+    }
+
+    fn intern(&self, expr: &TensorExpr) -> CoreMathExpr {
+        match expr {
+            TensorExpr::Const(_)
+            | TensorExpr::ScalarParam(_)
+            | TensorExpr::Load { .. }
+            | TensorExpr::Opaque(_)
+            | TensorExpr::DequantElem { .. }
+            | TensorExpr::QuantizeCode { .. }
+            | TensorExpr::QuantizeScale { .. } => {
+                CoreMathExpr::Atom(self.atom_ids.get(expr).copied().unwrap_or(0))
+            }
+            TensorExpr::Unary { op, arg } => {
+                CoreMathExpr::Unary(unary_to_core_op(*op), Box::new(self.intern(arg)))
+            }
+            TensorExpr::Binary { op, lhs, rhs } => {
+                if let Some(cop) = bin_to_core_op(*op) {
+                    CoreMathExpr::Binary(
+                        cop,
+                        Box::new(self.intern(lhs)),
+                        Box::new(self.intern(rhs)),
+                    )
+                } else {
+                    CoreMathExpr::Atom(self.atom_ids.get(expr).copied().unwrap_or(0))
+                }
+            }
+            TensorExpr::Fma { a, b, c } => CoreMathExpr::Fma(
+                Box::new(self.intern(a)),
+                Box::new(self.intern(b)),
+                Box::new(self.intern(c)),
+            ),
+            TensorExpr::Ite {
+                cond,
+                then_val,
+                else_val,
+            } => CoreMathExpr::Ite(
+                self.cond_ids.get(cond).copied().unwrap_or(0),
+                Box::new(self.intern(then_val)),
+                Box::new(self.intern(else_val)),
+            ),
+            TensorExpr::Reduce {
+                kind,
+                bound_id,
+                lo,
+                hi,
+                step,
+                body,
+            } => {
+                if matches!(kind, ExprReduceKind::ArgMax) {
+                    return CoreMathExpr::Atom(self.atom_ids.get(expr).copied().unwrap_or(0));
+                }
+                let hdr = (*bound_id, lo.clone(), hi.clone(), *step);
+                let rid = self.reduce_ids.get(&hdr).copied().unwrap_or(0);
+                let core_body = Box::new(self.intern(body));
+                match kind {
+                    ExprReduceKind::Sum => CoreMathExpr::ReduceSum {
+                        var_id: rid,
+                        lo: 0,
+                        hi: 1,
+                        body: core_body,
+                    },
+                    ExprReduceKind::Max => CoreMathExpr::ReduceMax {
+                        var_id: rid,
+                        lo: 0,
+                        hi: 1,
+                        body: core_body,
+                    },
+                    ExprReduceKind::Min => CoreMathExpr::ReduceMin {
+                        var_id: rid,
+                        lo: 0,
+                        hi: 1,
+                        body: core_body,
+                    },
+                    ExprReduceKind::ArgMax => {
+                        CoreMathExpr::Atom(self.atom_ids.get(expr).copied().unwrap_or(0))
+                    }
+                }
+            }
+        }
+    }
+
+    fn unintern(&self, core: &CoreMathExpr) -> TensorExpr {
+        match core {
+            CoreMathExpr::Const(r) => TensorExpr::Const(core_rat_to_scalar(*r)),
+            CoreMathExpr::Atom(id) => self
+                .atoms
+                .get(*id as usize)
+                .cloned()
+                .unwrap_or_else(|| TensorExpr::Const(ScalarConst::from_int(0))),
+            CoreMathExpr::Unary(op, arg) => expr_unary(core_op_to_unary(*op), self.unintern(arg)),
+            CoreMathExpr::Binary(op, l, r) => {
+                expr_binary(core_op_to_bin(*op), self.unintern(l), self.unintern(r))
+            }
+            CoreMathExpr::Fma(a, b, c) => TensorExpr::Fma {
+                a: Box::new(self.unintern(a)),
+                b: Box::new(self.unintern(b)),
+                c: Box::new(self.unintern(c)),
+            },
+            CoreMathExpr::Ite(cid, t, f) => TensorExpr::Ite {
+                cond: self.conds.get(*cid as usize).cloned().unwrap_or_default(),
+                then_val: Box::new(self.unintern(t)),
+                else_val: Box::new(self.unintern(f)),
+            },
+            CoreMathExpr::ReduceSum { var_id, body, .. } => {
+                let (bound_id, lo, hi, step) = self
+                    .reduces
+                    .get(*var_id as usize)
+                    .cloned()
+                    .unwrap_or((0, IdxExpr::zero(), IdxExpr::zero(), 1));
+                TensorExpr::Reduce {
+                    kind: ExprReduceKind::Sum,
+                    bound_id,
+                    lo,
+                    hi,
+                    step,
+                    body: Box::new(self.unintern(body)),
+                }
+            }
+            CoreMathExpr::ReduceMax { var_id, body, .. } => {
+                let (bound_id, lo, hi, step) = self
+                    .reduces
+                    .get(*var_id as usize)
+                    .cloned()
+                    .unwrap_or((0, IdxExpr::zero(), IdxExpr::zero(), 1));
+                TensorExpr::Reduce {
+                    kind: ExprReduceKind::Max,
+                    bound_id,
+                    lo,
+                    hi,
+                    step,
+                    body: Box::new(self.unintern(body)),
+                }
+            }
+            CoreMathExpr::ReduceMin { var_id, body, .. } => {
+                let (bound_id, lo, hi, step) = self
+                    .reduces
+                    .get(*var_id as usize)
+                    .cloned()
+                    .unwrap_or((0, IdxExpr::zero(), IdxExpr::zero(), 1));
+                TensorExpr::Reduce {
+                    kind: ExprReduceKind::Min,
+                    bound_id,
+                    lo,
+                    hi,
+                    step,
+                    body: Box::new(self.unintern(body)),
+                }
+            }
+        }
+    }
+}
+
+fn apply_core_bitwise_canon(expr: &TensorExpr) -> TensorExpr {
+    let bridge = BitwiseCoreBridge::from_expr(expr);
+    let core_in = bridge.intern(expr);
+    let core_out = canonicalize_bitwise_core(&core_in);
+    bridge.unintern(&core_out)
+}
+
+fn scalar_const_to_core_rat_alg(sc: &ScalarConst) -> Option<CoreRat> {
+    if !sc.is_finite_f32() {
+        return None;
+    }
+    let r = ExactRat::from_exact_alg(&sc.exact)?;
+    if r.den <= 0 || r.num == i128::MIN {
+        return None;
+    }
+    Some(CoreRat {
+        num: r.num,
+        den: r.den as u128,
+    })
+}
+
+fn core_rat_to_scalar(r: CoreRat) -> ScalarConst {
+    if let Ok(d) = i128::try_from(r.den)
+        && d > 0
+    {
+        ScalarConst::from_rational(r.num, d)
+    } else {
+        ScalarConst::from_f64((r.num as f64) / (r.den as f64))
+    }
+}
+
+const ALG_BOUND_VAR_BASE: u32 = 0x8000_0000;
+const ALG_ATOM_DEP_TAG: u32 = 0x4000_0000;
+
+struct AlgCoreBridge {
+    atom_ids: BTreeMap<(TensorExpr, Vec<u32>), u32>,
+    atoms: Vec<TensorExpr>,
+    cond_ids: BTreeMap<Vec<IdxGuard>, u32>,
+    conds: Vec<Vec<IdxGuard>>,
+}
+
+impl AlgCoreBridge {
+    fn active_dep_ids(expr: &TensorExpr, active_bounds: &[u32]) -> Vec<u32> {
+        let mut deps: Vec<u32> = active_bounds
+            .iter()
+            .copied()
+            .filter(|&bid| mentions_bound(expr, bid))
+            .collect();
+        deps.sort_unstable();
+        deps.dedup();
+        deps
+    }
+
+    fn from_expr(expr: &TensorExpr) -> Self {
+        let mut atom_set = BTreeSet::new();
+        let mut cond_set = BTreeSet::new();
+        let mut active_bounds = Vec::new();
+        Self::collect(expr, &mut active_bounds, &mut atom_set, &mut cond_set);
+
+        let atom_entries: Vec<(TensorExpr, Vec<u32>)> = atom_set.into_iter().collect();
+        let mut atom_ids = BTreeMap::new();
+        let mut atoms = Vec::with_capacity(atom_entries.len());
+        for (i, (a, deps)) in atom_entries.into_iter().enumerate() {
+            atom_ids.insert((a.clone(), deps), i as u32);
+            atoms.push(a);
+        }
+        let conds: Vec<Vec<IdxGuard>> = cond_set.into_iter().collect();
+        let mut cond_ids = BTreeMap::new();
+        for (i, c) in conds.iter().enumerate() {
+            cond_ids.insert(c.clone(), i as u32);
+        }
+        Self {
+            atom_ids,
+            atoms,
+            cond_ids,
+            conds,
+        }
+    }
+
+    fn is_core_concrete_reduce(
+        kind: ExprReduceKind,
+        bound_id: u32,
+        lo: &IdxExpr,
+        hi: &IdxExpr,
+        step: i64,
+    ) -> Option<(i64, i64)> {
+        if matches!(kind, ExprReduceKind::ArgMax) || step != 1 || bound_id >= 0x3fff_ffff {
+            return None;
+        }
+        let l = lo.as_const()?;
+        let h = hi.as_const()?;
+        if matches!(kind, ExprReduceKind::Max | ExprReduceKind::Min) && h <= l {
+            return None;
+        }
+        Some((l, h))
+    }
+
+    fn collect(
+        expr: &TensorExpr,
+        active_bounds: &mut Vec<u32>,
+        atoms: &mut BTreeSet<(TensorExpr, Vec<u32>)>,
+        conds: &mut BTreeSet<Vec<IdxGuard>>,
+    ) {
+        match expr {
+            TensorExpr::Const(sc) => {
+                if sc.exact != ExactAlg::Log2E && scalar_const_to_core_rat_alg(sc).is_none() {
+                    let deps = Self::active_dep_ids(expr, active_bounds);
+                    atoms.insert((expr.clone(), deps));
+                }
+            }
+            TensorExpr::ScalarParam(_)
+            | TensorExpr::Load { .. }
+            | TensorExpr::Opaque(_)
+            | TensorExpr::DequantElem { .. }
+            | TensorExpr::QuantizeCode { .. }
+            | TensorExpr::QuantizeScale { .. } => {
+                let deps = Self::active_dep_ids(expr, active_bounds);
+                atoms.insert((expr.clone(), deps));
+            }
+            TensorExpr::Unary { arg, .. } => Self::collect(arg, active_bounds, atoms, conds),
+            TensorExpr::Binary { op, lhs, rhs } => {
+                if bin_to_core_op(*op).is_some() {
+                    Self::collect(lhs, active_bounds, atoms, conds);
+                    Self::collect(rhs, active_bounds, atoms, conds);
+                } else {
+                    let deps = Self::active_dep_ids(expr, active_bounds);
+                    atoms.insert((expr.clone(), deps));
+                }
+            }
+            TensorExpr::Fma { a, b, c } => {
+                Self::collect(a, active_bounds, atoms, conds);
+                Self::collect(b, active_bounds, atoms, conds);
+                Self::collect(c, active_bounds, atoms, conds);
+            }
+            TensorExpr::Ite {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                conds.insert(cond.clone());
+                Self::collect(then_val, active_bounds, atoms, conds);
+                Self::collect(else_val, active_bounds, atoms, conds);
+            }
+            TensorExpr::Reduce {
+                kind,
+                bound_id,
+                lo,
+                hi,
+                step,
+                body,
+            } => {
+                if Self::is_core_concrete_reduce(*kind, *bound_id, lo, hi, *step).is_some() {
+                    active_bounds.push(*bound_id);
+                    Self::collect(body, active_bounds, atoms, conds);
+                    active_bounds.pop();
+                } else {
+                    let deps = Self::active_dep_ids(expr, active_bounds);
+                    atoms.insert((expr.clone(), deps));
+                }
+            }
+        }
+    }
+
+    fn encode_atom(&self, expr: &TensorExpr, active_bounds: &[u32]) -> CoreMathExpr {
+        let deps = Self::active_dep_ids(expr, active_bounds);
+        let id = self
+            .atom_ids
+            .get(&(expr.clone(), deps.clone()))
+            .copied()
+            .unwrap_or(0);
+        if deps.is_empty() {
+            CoreMathExpr::Atom(id)
+        } else {
+            let mut dep_expr = CoreMathExpr::Atom(ALG_BOUND_VAR_BASE + deps[0]);
+            for &bid in &deps[1..] {
+                dep_expr = CoreMathExpr::Binary(
+                    CoreBinOp::Max,
+                    Box::new(dep_expr),
+                    Box::new(CoreMathExpr::Atom(ALG_BOUND_VAR_BASE + bid)),
+                );
+            }
+            CoreMathExpr::Unary(
+                CoreUnaryOp::OpaqueSigned(ALG_ATOM_DEP_TAG | id),
+                Box::new(dep_expr),
+            )
+        }
+    }
+
+    fn intern(&self, expr: &TensorExpr, active_bounds: &mut Vec<u32>) -> CoreMathExpr {
+        match expr {
+            TensorExpr::Const(sc) => {
+                if sc.exact == ExactAlg::Log2E {
+                    CoreMathExpr::Atom(CORE_LOG2E_ATOM_ID)
+                } else if let Some(r) = scalar_const_to_core_rat_alg(sc) {
+                    CoreMathExpr::Const(r)
+                } else {
+                    self.encode_atom(expr, active_bounds)
+                }
+            }
+            TensorExpr::ScalarParam(_)
+            | TensorExpr::Load { .. }
+            | TensorExpr::Opaque(_)
+            | TensorExpr::DequantElem { .. }
+            | TensorExpr::QuantizeCode { .. }
+            | TensorExpr::QuantizeScale { .. } => self.encode_atom(expr, active_bounds),
+            TensorExpr::Unary { op, arg } => CoreMathExpr::Unary(
+                unary_to_core_op(*op),
+                Box::new(self.intern(arg, active_bounds)),
+            ),
+            TensorExpr::Binary { op, lhs, rhs } => {
+                if let Some(cop) = bin_to_core_op(*op) {
+                    CoreMathExpr::Binary(
+                        cop,
+                        Box::new(self.intern(lhs, active_bounds)),
+                        Box::new(self.intern(rhs, active_bounds)),
+                    )
+                } else {
+                    self.encode_atom(expr, active_bounds)
+                }
+            }
+            TensorExpr::Fma { a, b, c } => CoreMathExpr::Fma(
+                Box::new(self.intern(a, active_bounds)),
+                Box::new(self.intern(b, active_bounds)),
+                Box::new(self.intern(c, active_bounds)),
+            ),
+            TensorExpr::Ite {
+                cond,
+                then_val,
+                else_val,
+            } => CoreMathExpr::Ite(
+                self.cond_ids.get(cond).copied().unwrap_or(0),
+                Box::new(self.intern(then_val, active_bounds)),
+                Box::new(self.intern(else_val, active_bounds)),
+            ),
+            TensorExpr::Reduce {
+                kind,
+                bound_id,
+                lo,
+                hi,
+                step,
+                body,
+            } => {
+                if let Some((l, h)) = Self::is_core_concrete_reduce(*kind, *bound_id, lo, hi, *step)
+                {
+                    active_bounds.push(*bound_id);
+                    let core_body = Box::new(self.intern(body, active_bounds));
+                    active_bounds.pop();
+                    let var_id = ALG_BOUND_VAR_BASE + *bound_id;
+                    match kind {
+                        ExprReduceKind::Sum => CoreMathExpr::ReduceSum {
+                            var_id,
+                            lo: l,
+                            hi: h,
+                            body: core_body,
+                        },
+                        ExprReduceKind::Max => CoreMathExpr::ReduceMax {
+                            var_id,
+                            lo: l,
+                            hi: h,
+                            body: core_body,
+                        },
+                        ExprReduceKind::Min => CoreMathExpr::ReduceMin {
+                            var_id,
+                            lo: l,
+                            hi: h,
+                            body: core_body,
+                        },
+                        ExprReduceKind::ArgMax => self.encode_atom(expr, active_bounds),
+                    }
+                } else {
+                    self.encode_atom(expr, active_bounds)
+                }
+            }
+        }
+    }
+
+    fn unintern(&self, core: &CoreMathExpr) -> TensorExpr {
+        match core {
+            CoreMathExpr::Const(r) => TensorExpr::Const(core_rat_to_scalar(*r)),
+            CoreMathExpr::Atom(id) => {
+                if *id == CORE_LOG2E_ATOM_ID {
+                    TensorExpr::Const(ScalarConst::log2e())
+                } else {
+                    self.atoms
+                        .get(*id as usize)
+                        .cloned()
+                        .unwrap_or_else(|| TensorExpr::Const(ScalarConst::from_int(0)))
+                }
+            }
+            CoreMathExpr::Unary(CoreUnaryOp::OpaqueSigned(tag), _)
+                if (*tag & ALG_ATOM_DEP_TAG) != 0 =>
+            {
+                let id = (*tag & !ALG_ATOM_DEP_TAG) as usize;
+                self.atoms
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| TensorExpr::Const(ScalarConst::from_int(0)))
+            }
+            CoreMathExpr::Unary(op, arg) => expr_unary(core_op_to_unary(*op), self.unintern(arg)),
+            CoreMathExpr::Binary(op, l, r) => {
+                expr_binary(core_op_to_bin(*op), self.unintern(l), self.unintern(r))
+            }
+            CoreMathExpr::Fma(a, b, c) => TensorExpr::Fma {
+                a: Box::new(self.unintern(a)),
+                b: Box::new(self.unintern(b)),
+                c: Box::new(self.unintern(c)),
+            },
+            CoreMathExpr::Ite(cid, t, f) => TensorExpr::Ite {
+                cond: self.conds.get(*cid as usize).cloned().unwrap_or_default(),
+                then_val: Box::new(self.unintern(t)),
+                else_val: Box::new(self.unintern(f)),
+            },
+            CoreMathExpr::ReduceSum {
+                var_id,
+                lo,
+                hi,
+                body,
+            } => TensorExpr::Reduce {
+                kind: ExprReduceKind::Sum,
+                bound_id: var_id.saturating_sub(ALG_BOUND_VAR_BASE),
+                lo: IdxExpr::constant(*lo),
+                hi: IdxExpr::constant(*hi),
+                step: 1,
+                body: Box::new(self.unintern(body)),
+            },
+            CoreMathExpr::ReduceMax {
+                var_id,
+                lo,
+                hi,
+                body,
+            } => TensorExpr::Reduce {
+                kind: ExprReduceKind::Max,
+                bound_id: var_id.saturating_sub(ALG_BOUND_VAR_BASE),
+                lo: IdxExpr::constant(*lo),
+                hi: IdxExpr::constant(*hi),
+                step: 1,
+                body: Box::new(self.unintern(body)),
+            },
+            CoreMathExpr::ReduceMin {
+                var_id,
+                lo,
+                hi,
+                body,
+            } => TensorExpr::Reduce {
+                kind: ExprReduceKind::Min,
+                bound_id: var_id.saturating_sub(ALG_BOUND_VAR_BASE),
+                lo: IdxExpr::constant(*lo),
+                hi: IdxExpr::constant(*hi),
+                step: 1,
+                body: Box::new(self.unintern(body)),
+            },
+        }
+    }
+}
+
+fn prep_non_core_children_for_alg(expr: &TensorExpr) -> TensorExpr {
+    match expr {
+        TensorExpr::Const(_)
+        | TensorExpr::ScalarParam(_)
+        | TensorExpr::Load { .. }
+        | TensorExpr::Opaque(_) => expr.clone(),
+        TensorExpr::Unary { op, arg } => TensorExpr::Unary {
+            op: *op,
+            arg: Box::new(prep_non_core_children_for_alg(arg)),
+        },
+        TensorExpr::Binary { op, lhs, rhs } => {
+            if bin_to_core_op(*op).is_some() {
+                TensorExpr::Binary {
+                    op: *op,
+                    lhs: Box::new(prep_non_core_children_for_alg(lhs)),
+                    rhs: Box::new(prep_non_core_children_for_alg(rhs)),
+                }
+            } else {
+                TensorExpr::Binary {
+                    op: *op,
+                    lhs: Box::new(apply_core_algebraic_canon(lhs)),
+                    rhs: Box::new(apply_core_algebraic_canon(rhs)),
+                }
+            }
+        }
+        TensorExpr::Fma { a, b, c } => TensorExpr::Fma {
+            a: Box::new(prep_non_core_children_for_alg(a)),
+            b: Box::new(prep_non_core_children_for_alg(b)),
+            c: Box::new(prep_non_core_children_for_alg(c)),
+        },
+        TensorExpr::Ite {
+            cond,
+            then_val,
+            else_val,
+        } => TensorExpr::Ite {
+            cond: cond.clone(),
+            then_val: Box::new(prep_non_core_children_for_alg(then_val)),
+            else_val: Box::new(prep_non_core_children_for_alg(else_val)),
+        },
+        TensorExpr::Reduce {
+            kind,
+            bound_id,
+            lo,
+            hi,
+            step,
+            body,
+        } => {
+            if AlgCoreBridge::is_core_concrete_reduce(*kind, *bound_id, lo, hi, *step).is_some() {
+                TensorExpr::Reduce {
+                    kind: *kind,
+                    bound_id: *bound_id,
+                    lo: lo.clone(),
+                    hi: hi.clone(),
+                    step: *step,
+                    body: Box::new(prep_non_core_children_for_alg(body)),
+                }
+            } else {
+                TensorExpr::Reduce {
+                    kind: *kind,
+                    bound_id: *bound_id,
+                    lo: lo.clone(),
+                    hi: hi.clone(),
+                    step: *step,
+                    body: Box::new(apply_core_algebraic_canon(body)),
+                }
+            }
+        }
+        TensorExpr::DequantElem {
+            format,
+            codes_buf,
+            code_coords,
+            scales_buf,
+            scale_coords,
+            tensor_scale,
+        } => TensorExpr::DequantElem {
+            format: *format,
+            codes_buf: codes_buf.clone(),
+            code_coords: code_coords.clone(),
+            scales_buf: scales_buf.clone(),
+            scale_coords: scale_coords.clone(),
+            tensor_scale: tensor_scale
+                .as_ref()
+                .map(|ts| Box::new(apply_core_algebraic_canon(ts))),
+        },
+        TensorExpr::QuantizeCode {
+            format,
+            input,
+            scale,
+            tensor_scale,
+        } => TensorExpr::QuantizeCode {
+            format: *format,
+            input: Box::new(apply_core_algebraic_canon(input)),
+            scale: Box::new(apply_core_algebraic_canon(scale)),
+            tensor_scale: tensor_scale
+                .as_ref()
+                .map(|ts| Box::new(apply_core_algebraic_canon(ts))),
+        },
+        TensorExpr::QuantizeScale {
+            format,
+            amax,
+            tensor_scale,
+        } => TensorExpr::QuantizeScale {
+            format: *format,
+            amax: Box::new(apply_core_algebraic_canon(amax)),
+            tensor_scale: tensor_scale
+                .as_ref()
+                .map(|ts| Box::new(apply_core_algebraic_canon(ts))),
+        },
+    }
+}
+
+fn apply_core_algebraic_canon(expr: &TensorExpr) -> TensorExpr {
+    let prepped = prep_non_core_children_for_alg(expr);
+    let bridge = AlgCoreBridge::from_expr(&prepped);
+    let mut active_bounds = Vec::new();
+    let core_in = bridge.intern(&prepped, &mut active_bounds);
+    let core_out = canonicalize_algebraic_core(&core_in);
+    bridge.unintern(&core_out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -878,7 +1709,8 @@ pub fn canonicalize_algebraic(
             var_table,
         );
         let red_norm = normalize_reductions(&idx_norm, &idx_guards, spec, var_table);
-        let math_norm = rewrite_transcendentals_and_divs(&red_norm);
+        let core_norm = apply_core_algebraic_canon(&red_norm);
+        let math_norm = rewrite_transcendentals_and_divs(&core_norm);
         let poly_norm = normalize_ratpoly(&math_norm);
         let renamed = alpha_rename_debruijn(&poly_norm);
         if renamed == cur {
@@ -954,6 +1786,11 @@ fn expand_small_const_sums(e: &TensorExpr) -> TensorExpr {
             op: *op,
             lhs: Box::new(expand_small_const_sums(lhs)),
             rhs: Box::new(expand_small_const_sums(rhs)),
+        },
+        TensorExpr::Fma { a, b, c } => TensorExpr::Fma {
+            a: Box::new(expand_small_const_sums(a)),
+            b: Box::new(expand_small_const_sums(b)),
+            c: Box::new(expand_small_const_sums(c)),
         },
         TensorExpr::Ite {
             cond,
@@ -1119,376 +1956,6 @@ fn alpha_rename_inner(
                 .map(|ts| Box::new(alpha_rename_inner(ts, depth, env))),
         },
     }
-}
-
-// --- Spec-Basis Constant Snapping ---
-
-fn dy_interval_mul(a: (Dy, Dy), b: (Dy, Dy)) -> (Dy, Dy) {
-    let lo = [
-        a.0.mul_down(b.0),
-        a.0.mul_down(b.1),
-        a.1.mul_down(b.0),
-        a.1.mul_down(b.1),
-    ]
-    .into_iter()
-    .min()
-    .unwrap_or(Dy::ZERO)
-    .cap_down(MAX_MANTISSA_BITS);
-    let hi = [
-        a.0.mul_up(b.0),
-        a.0.mul_up(b.1),
-        a.1.mul_up(b.0),
-        a.1.mul_up(b.1),
-    ]
-    .into_iter()
-    .max()
-    .unwrap_or(Dy::ZERO)
-    .cap_up(MAX_MANTISSA_BITS);
-    (lo, hi)
-}
-
-fn exact_alg_dy_enclosure(alg: &ExactAlg) -> Option<(Dy, Dy)> {
-    match alg {
-        ExactAlg::Dyadic { num, shift } => {
-            let d = Dy::normalize(*num, i64::from(*shift));
-            Some((d.cap_down(MAX_MANTISSA_BITS), d.cap_up(MAX_MANTISSA_BITS)))
-        }
-        ExactAlg::Rational { num, den } => {
-            if *den <= 0 {
-                return None;
-            }
-            let n = Dy::normalize(*num, 0);
-            let d = Dy::normalize(*den, 0);
-            Some((
-                n.div_down(d)?.cap_down(MAX_MANTISSA_BITS),
-                n.div_up(d)?.cap_up(MAX_MANTISSA_BITS),
-            ))
-        }
-        ExactAlg::InvSqrt(n) => {
-            if *n == 0 {
-                return None;
-            }
-            let nd = Dy::from_int(i64::from(*n));
-            let sq_lo = nd.sqrt_down()?;
-            let sq_hi = nd.sqrt_up()?;
-            Some((
-                Dy::ONE.div_down(sq_hi)?.cap_down(MAX_MANTISSA_BITS),
-                Dy::ONE.div_up(sq_lo)?.cap_up(MAX_MANTISSA_BITS),
-            ))
-        }
-        ExactAlg::Log2E => Some(dy_log2_e_bounds()),
-        ExactAlg::Ln2 => Some(dy_ln_2_bounds()),
-    }
-}
-
-fn expr_const_dy_enclosure(expr: &TensorExpr) -> Option<(Dy, Dy)> {
-    match expr {
-        TensorExpr::Const(sc) => exact_alg_dy_enclosure(&sc.exact),
-        TensorExpr::Binary {
-            op: BinaryMathOp::Mul,
-            lhs,
-            rhs,
-        } => Some(dy_interval_mul(
-            expr_const_dy_enclosure(lhs)?,
-            expr_const_dy_enclosure(rhs)?,
-        )),
-        _ => None,
-    }
-}
-
-struct BasisEntry {
-    target_f32: f32,
-    replacement: TensorExpr,
-    priority: u8,
-    ideal_range: (Dy, Dy),
-}
-
-pub(crate) struct SpecBasis {
-    entries: Vec<BasisEntry>,
-}
-
-impl SpecBasis {
-    fn push_entry(
-        entries: &mut Vec<BasisEntry>,
-        target_f32: f32,
-        replacement: TensorExpr,
-        priority: u8,
-    ) {
-        if !target_f32.is_finite() || target_f32 == 0.0 {
-            return;
-        }
-        let ideal_range = expr_const_dy_enclosure(&replacement).unwrap_or_else(|| {
-            let d = Dy::from_f32_bits(target_f32.to_bits()).unwrap_or(Dy::ZERO);
-            (d, d)
-        });
-        entries.push(BasisEntry {
-            target_f32,
-            replacement,
-            priority,
-            ideal_range,
-        });
-    }
-
-    fn push_const(entries: &mut Vec<BasisEntry>, sc: ScalarConst, priority: u8) {
-        let f = sc.to_f64() as f32;
-        if f.is_finite() && f != 0.0 {
-            Self::push_entry(
-                entries,
-                f,
-                TensorExpr::Const(sc.canonicalize_algebraic()),
-                priority,
-            );
-        }
-    }
-
-    pub(crate) fn from_spec(spec: &OpSpec) -> Self {
-        let mut entries = Vec::new();
-        let mut spec_f64_consts: Vec<f64> = Vec::new();
-
-        // Fundamental exact basis constants.
-        Self::push_const(&mut entries, ScalarConst::from_int(1), 0);
-        Self::push_const(&mut entries, ScalarConst::from_int(-1), 0);
-        Self::push_const(&mut entries, ScalarConst::from_int(2), 0);
-        Self::push_const(&mut entries, ScalarConst::from_int(-2), 0);
-        Self::push_const(&mut entries, ScalarConst::from_rational(1, 2), 0);
-        Self::push_const(&mut entries, ScalarConst::from_rational(-1, 2), 0);
-        Self::push_const(&mut entries, ScalarConst::log2e(), 0);
-        Self::push_const(&mut entries, ScalarConst::ln2(), 0);
-        Self::push_entry(
-            &mut entries,
-            -(std::f64::consts::LOG2_E as f32),
-            expr_mul(
-                TensorExpr::Const(ScalarConst::from_int(-1)),
-                TensorExpr::Const(ScalarConst::log2e()),
-            ),
-            0,
-        );
-        Self::push_entry(
-            &mut entries,
-            -(std::f64::consts::LN_2 as f32),
-            expr_mul(
-                TensorExpr::Const(ScalarConst::from_int(-1)),
-                TensorExpr::Const(ScalarConst::ln2()),
-            ),
-            0,
-        );
-
-        // Collect constant dimensions from `spec.dims` and `spec.params` buffer shapes.
-        let mut const_dims: BTreeSet<u64> = BTreeSet::new();
-        for b in spec.dims.values() {
-            if let Some(eq) = b.eq
-                && eq > 0
-            {
-                const_dims.insert(eq);
-            }
-        }
-        for p in &spec.params {
-            if let ParamSpec::Buffer { shape, .. } = p {
-                for tok in shape {
-                    if let Ok(e) = ShapeDimExpr::parse(tok)
-                        && let ShapeDimExpr::Const(v) = e.simplify(&spec.dims)
-                        && v > 0
-                    {
-                        const_dims.insert(v);
-                    }
-                }
-            }
-        }
-
-        let mut base_scalars: Vec<ScalarConst> = Vec::new();
-        for d in const_dims {
-            if let Ok(di) = i64::try_from(d) {
-                Self::push_const(&mut entries, ScalarConst::from_int(di), 1);
-                let inv_d = ScalarConst::from_rational(1, i128::from(d));
-                Self::push_const(&mut entries, inv_d.clone(), 1);
-                base_scalars.push(inv_d);
-            }
-            if let Ok(du) = u32::try_from(d) {
-                let inv_sq = ScalarConst::inv_sqrt(du);
-                Self::push_const(&mut entries, inv_sq.clone(), 1);
-                base_scalars.push(inv_sq);
-            }
-        }
-
-        // Collect all explicit floating-point constants from `spec.math`.
-        for node in &spec.math {
-            let mut node_vals = Vec::new();
-            match node {
-                TensorNode::Pointwise {
-                    const_f64: Some(v), ..
-                } => node_vals.push(*v),
-                TensorNode::Reduce { eps: Some(v), .. } => node_vals.push(*v),
-                TensorNode::Attention {
-                    scale,
-                    score_softcap,
-                    ..
-                } => {
-                    node_vals.push(*scale);
-                    if let Some(cap) = score_softcap {
-                        node_vals.push(*cap);
-                        if cap.is_finite() && *cap != 0.0 {
-                            let scaled_cap = *scale / *cap;
-                            if scaled_cap.is_finite() && scaled_cap != 0.0 {
-                                node_vals.push(scaled_cap);
-                            }
-                        }
-                    }
-                }
-                TensorNode::CausalConv1d { scale, .. } => node_vals.push(*scale),
-                _ => {}
-            }
-            for v in node_vals {
-                if !v.is_finite() || v == 0.0 {
-                    continue;
-                }
-                spec_f64_consts.push(v);
-                spec_f64_consts.push(-v);
-                let v_l2e = v * std::f64::consts::LOG2_E;
-                if v_l2e.is_finite() && v_l2e != 0.0 {
-                    spec_f64_consts.push(v_l2e);
-                    spec_f64_consts.push(-v_l2e);
-                }
-                let sc = ScalarConst::from_f64(v).canonicalize_algebraic();
-                Self::push_const(&mut entries, sc.clone(), 2);
-                base_scalars.push(sc.clone());
-                let neg_sc = ScalarConst::from_f64(-v).canonicalize_algebraic();
-                Self::push_const(&mut entries, neg_sc, 2);
-                let inv_v = 1.0 / v;
-                if inv_v.is_finite() && inv_v != 0.0 {
-                    spec_f64_consts.push(inv_v);
-                    let inv_sc = ScalarConst::from_f64(inv_v).canonicalize_algebraic();
-                    Self::push_const(&mut entries, inv_sc, 3);
-                }
-            }
-        }
-
-        // Composite basis products with `Log2E` (e.g., `scale * log2(e)` and `-scale * log2(e)`).
-        for sc in &base_scalars {
-            let v = sc.to_f64();
-            let prod = (v * std::f64::consts::LOG2_E) as f32;
-            if prod.is_finite() && prod != 0.0 {
-                Self::push_entry(
-                    &mut entries,
-                    prod,
-                    expr_mul(
-                        TensorExpr::Const(sc.canonicalize_algebraic()),
-                        TensorExpr::Const(ScalarConst::log2e()),
-                    ),
-                    4,
-                );
-                Self::push_entry(
-                    &mut entries,
-                    -prod,
-                    expr_mul(
-                        TensorExpr::Const(ScalarConst::from_int(-1)),
-                        expr_mul(
-                            TensorExpr::Const(sc.canonicalize_algebraic()),
-                            TensorExpr::Const(ScalarConst::log2e()),
-                        ),
-                    ),
-                    4,
-                );
-            }
-        }
-
-        let mut basis = Self { entries };
-        // Widen each entry's ideal enclosure to also cover any explicit `spec.math` `f64` constant
-        // that snaps to the same replacement, closing potential `f64`-vs-basis collision gaps.
-        for v in spec_f64_consts {
-            let Some(v_dy) = Dy::from_f64_exact(v) else {
-                continue;
-            };
-            let sc = ScalarConst::from_f64(v);
-            if matches!(
-                sc.exact,
-                ExactAlg::Log2E | ExactAlg::Ln2 | ExactAlg::InvSqrt(_) | ExactAlg::Rational { .. }
-            ) {
-                continue;
-            }
-            let val_f32 = sc.to_f64() as f32;
-            if let Some(best_idx) = basis.best_entry_index(val_f32) {
-                let repl = basis.entries[best_idx].replacement.clone();
-                for entry in &mut basis.entries {
-                    if entry.replacement == repl {
-                        entry.ideal_range = (
-                            entry.ideal_range.0.min(v_dy).cap_down(MAX_MANTISSA_BITS),
-                            entry.ideal_range.1.max(v_dy).cap_up(MAX_MANTISSA_BITS),
-                        );
-                    }
-                }
-            }
-        }
-
-        basis
-    }
-
-    /// Returns `true` iff two finite `f32` values have the same sign and lie within `<= 2` ULPs.
-    pub(crate) fn matches_f32_ulp2(a: f32, b: f32) -> bool {
-        f32_ulp_distance(a, b).is_some_and(|u| u <= 2)
-    }
-
-    fn best_entry_index(&self, val_f32: f32) -> Option<usize> {
-        let mut best: Option<(u32, u8, usize)> = None;
-        for (idx, entry) in self.entries.iter().enumerate() {
-            if let Some(ulps) = f32_ulp_distance(val_f32, entry.target_f32)
-                && ulps <= 2
-            {
-                let key = (ulps, entry.priority);
-                if best.is_none_or(|(bu, bp, _)| key < (bu, bp)) {
-                    best = Some((ulps, entry.priority, idx));
-                }
-            }
-        }
-        best.map(|(_, _, idx)| idx)
-    }
-
-    /// Returns the certified 96-bit dyadic enclosure of the `SpecBasis` target that `f32_bits`
-    /// snaps to under `NumericsMode::ExactAlgebraic`, or `None` if `f32_bits` does not snap.
-    pub(crate) fn snapped_f32_enclosure(&self, bits: u32) -> Option<(Dy, Dy)> {
-        let val_f32 = f32::from_bits(bits);
-        if !val_f32.is_finite() || val_f32 == 0.0 {
-            return None;
-        }
-        let idx = self.best_entry_index(val_f32)?;
-        Some(self.entries[idx].ideal_range)
-    }
-
-    fn snap(&self, sc: &ScalarConst) -> TensorExpr {
-        if !sc.is_finite_f32() {
-            return TensorExpr::Const(sc.clone());
-        }
-        if sc.is_zero() {
-            return TensorExpr::Const(ScalarConst::from_int(0));
-        }
-        // Preserve already-exact symbolic constants (`Log2E`, `Ln2`, `InvSqrt`, `Rational`).
-        let val_f32 = sc.to_f64() as f32;
-        let is_already_symbolic = matches!(
-            sc.exact,
-            ExactAlg::Log2E | ExactAlg::Ln2 | ExactAlg::InvSqrt(_) | ExactAlg::Rational { .. }
-        );
-        if is_already_symbolic {
-            return TensorExpr::Const(sc.canonicalize_algebraic());
-        }
-
-        if let Some(idx) = self.best_entry_index(val_f32) {
-            self.entries[idx].replacement.clone()
-        } else {
-            TensorExpr::Const(sc.canonicalize_algebraic())
-        }
-    }
-}
-
-fn f32_ulp_distance(a: f32, b: f32) -> Option<u32> {
-    if !a.is_finite() || !b.is_finite() {
-        return None;
-    }
-    if a == 0.0 || b == 0.0 {
-        return (a == b).then_some(0);
-    }
-    if a.is_sign_negative() != b.is_sign_negative() {
-        return None;
-    }
-    Some(a.to_bits().abs_diff(b.to_bits()))
 }
 
 /// Algebraic preprocessing pass: snap constants against `SpecBasis`, elide `RoundTo`,
@@ -3478,8 +3945,8 @@ fn extract_manifest_neg(expr: &TensorExpr) -> Option<TensorExpr> {
         return Some((**arg).clone());
     }
     if let Some(p) = expr_to_poly(expr)
-        && !p.terms.is_empty()
-        && p.terms.values().all(|r| r.num < 0)
+        && !p.is_empty()
+        && p.all_coeffs_negative()
     {
         return Some(poly_to_expr(&p.negate()));
     }
@@ -3490,7 +3957,7 @@ fn is_poly_neg_of(cand_neg: &TensorExpr, pos: &TensorExpr) -> bool {
     if let (Some(pn), Some(pp)) = (expr_to_poly(cand_neg), expr_to_poly(pos))
         && let Some(sum) = pn.add(&pp)
     {
-        return sum.terms.is_empty();
+        return sum.is_empty();
     }
     false
 }
@@ -3523,7 +3990,7 @@ fn flatten_mul_factors(expr: &TensorExpr, out: &mut Vec<TensorExpr>) {
     }
 }
 
-fn build_add_chain(terms: Vec<TensorExpr>) -> TensorExpr {
+pub(super) fn build_add_chain(terms: Vec<TensorExpr>) -> TensorExpr {
     let mut iter = terms.into_iter();
     let Some(mut acc) = iter.next() else {
         return TensorExpr::Const(ScalarConst::from_int(0));
@@ -3534,7 +4001,7 @@ fn build_add_chain(terms: Vec<TensorExpr>) -> TensorExpr {
     acc
 }
 
-fn build_mul_chain(factors: Vec<TensorExpr>) -> TensorExpr {
+pub(super) fn build_mul_chain(factors: Vec<TensorExpr>) -> TensorExpr {
     let mut iter = factors.into_iter();
     let Some(mut acc) = iter.next() else {
         return TensorExpr::Const(ScalarConst::from_int(1));
@@ -3545,435 +4012,11 @@ fn build_mul_chain(factors: Vec<TensorExpr>) -> TensorExpr {
     acc
 }
 
-// ============================================================================
-// Bounded Exact Rational Polynomial (`RatPoly`) Normalizer
-// ============================================================================
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct ExactRat {
-    num: i128,
-    den: i128,
-}
-
-fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
-    while b != 0 {
-        let t = a % b;
-        a = b;
-        b = t;
-    }
-    a.max(1)
-}
-
-impl ExactRat {
-    fn zero() -> Self {
-        Self { num: 0, den: 1 }
-    }
-
-    fn one() -> Self {
-        Self { num: 1, den: 1 }
-    }
-
-    fn new(mut num: i128, mut den: i128) -> Option<Self> {
-        if den == 0 {
-            return None;
-        }
-        if num == 0 {
-            return Some(Self::zero());
-        }
-        if den < 0 {
-            num = num.checked_neg()?;
-            den = den.checked_neg()?;
-        }
-        let g = gcd_u128(num.unsigned_abs(), den.unsigned_abs());
-        let g_i = i128::try_from(g).ok()?;
-        Some(Self {
-            num: num / g_i,
-            den: den / g_i,
-        })
-    }
-
-    fn from_exact_alg(alg: &ExactAlg) -> Option<Self> {
-        match alg {
-            ExactAlg::Dyadic { num, shift } => {
-                if *num == 0 {
-                    return Some(Self::zero());
-                }
-                if *shift >= 0 && *shift <= 60 {
-                    let mult = 1i128.checked_shl(*shift as u32)?;
-                    Self::new(num.checked_mul(mult)?, 1)
-                } else if *shift < 0 && -*shift <= 60 {
-                    let den = 1i128.checked_shl((-*shift) as u32)?;
-                    Self::new(*num, den)
-                } else {
-                    None
-                }
-            }
-            ExactAlg::Rational { num, den } => Self::new(*num, *den),
-            ExactAlg::InvSqrt(_) | ExactAlg::Log2E | ExactAlg::Ln2 => None,
-        }
-    }
-
-    fn to_scalar_const(self) -> ScalarConst {
-        ScalarConst::from_rational(self.num, self.den)
-    }
-
-    fn is_zero(self) -> bool {
-        self.num == 0
-    }
-
-    fn is_one(self) -> bool {
-        self.num == 1 && self.den == 1
-    }
-
-    fn neg(self) -> Self {
-        Self {
-            num: self.num.saturating_neg(),
-            den: self.den,
-        }
-    }
-
-    fn recip(self) -> Option<Self> {
-        if self.num == 0 {
-            None
-        } else {
-            Self::new(self.den, self.num)
-        }
-    }
-
-    fn checked_add(self, rhs: Self) -> Option<Self> {
-        let g = gcd_u128(self.den.unsigned_abs(), rhs.den.unsigned_abs());
-        let g_i = i128::try_from(g).ok()?;
-        let a_den = self.den / g_i;
-        let b_den = rhs.den / g_i;
-        let den = a_den.checked_mul(rhs.den)?;
-        let num = self
-            .num
-            .checked_mul(b_den)?
-            .checked_add(rhs.num.checked_mul(a_den)?)?;
-        Self::new(num, den)
-    }
-
-    fn checked_mul(self, rhs: Self) -> Option<Self> {
-        let g1 = gcd_u128(self.num.unsigned_abs(), rhs.den.unsigned_abs());
-        let g2 = gcd_u128(rhs.num.unsigned_abs(), self.den.unsigned_abs());
-        let g1_i = i128::try_from(g1).ok()?;
-        let g2_i = i128::try_from(g2).ok()?;
-        let num = (self.num / g1_i).checked_mul(rhs.num / g2_i)?;
-        let den = (self.den / g2_i).checked_mul(rhs.den / g1_i)?;
-        Self::new(num, den)
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-struct Monomial {
-    factors: BTreeMap<TensorExpr, u32>,
-}
-
-impl Monomial {
-    fn one() -> Self {
-        Self {
-            factors: BTreeMap::new(),
-        }
-    }
-
-    fn atom(e: TensorExpr) -> Self {
-        let mut factors = BTreeMap::new();
-        factors.insert(e, 1);
-        Self { factors }
-    }
-
-    /// Multiplies two monomials, reducing `InvSqrt(n)^2 -> 1/n` into the scalar multiplier.
-    fn mul_with_scale(&self, other: &Self) -> Option<(Self, ExactRat)> {
-        let mut factors = self.factors.clone();
-        let mut extra_scale = ExactRat::one();
-        for (atom, &exp) in &other.factors {
-            let entry = factors.entry(atom.clone()).or_insert(0);
-            *entry = entry.checked_add(exp)?;
-        }
-        let mut to_remove = Vec::new();
-        for (atom, exp) in &mut factors {
-            if let TensorExpr::Const(c) = atom
-                && let ExactAlg::InvSqrt(n) = c.exact
-                && *exp >= 2
-                && n > 0
-            {
-                let pairs = *exp / 2;
-                *exp %= 2;
-                let inv_n = ExactRat::new(1, i128::from(n))?;
-                for _ in 0..pairs {
-                    extra_scale = extra_scale.checked_mul(inv_n)?;
-                }
-                if *exp == 0 {
-                    to_remove.push(atom.clone());
-                }
-            }
-        }
-        for k in to_remove {
-            factors.remove(&k);
-        }
-        Some((Self { factors }, extra_scale))
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct RatPoly {
-    terms: BTreeMap<Monomial, ExactRat>,
-}
-
-impl RatPoly {
-    fn zero() -> Self {
-        Self {
-            terms: BTreeMap::new(),
-        }
-    }
-
-    fn constant(c: ExactRat) -> Self {
-        let mut terms = BTreeMap::new();
-        if !c.is_zero() {
-            terms.insert(Monomial::one(), c);
-        }
-        Self { terms }
-    }
-
-    fn atom(e: TensorExpr) -> Self {
-        let mut terms = BTreeMap::new();
-        terms.insert(Monomial::atom(e), ExactRat::one());
-        Self { terms }
-    }
-
-    fn negate(&self) -> Self {
-        let terms = self
-            .terms
-            .iter()
-            .map(|(m, &c)| (m.clone(), c.neg()))
-            .collect();
-        Self { terms }
-    }
-
-    fn add(&self, other: &Self) -> Option<Self> {
-        let mut terms = self.terms.clone();
-        for (m, &c) in &other.terms {
-            if let Some(&prev) = terms.get(m) {
-                let sum = prev.checked_add(c)?;
-                if sum.is_zero() {
-                    terms.remove(m);
-                } else {
-                    terms.insert(m.clone(), sum);
-                }
-            } else {
-                terms.insert(m.clone(), c);
-            }
-            if terms.len() > MAX_POLY_TERMS {
-                return None;
-            }
-        }
-        Some(Self { terms })
-    }
-
-    fn mul(&self, other: &Self) -> Option<Self> {
-        if self.terms.is_empty() || other.terms.is_empty() {
-            return Some(Self::zero());
-        }
-        let mut acc = Self::zero();
-        for (lhs_mono, &c1) in &self.terms {
-            for (rhs_mono, &c2) in &other.terms {
-                let (m_prod, extra) = lhs_mono.mul_with_scale(rhs_mono)?;
-                let coeff = c1.checked_mul(c2)?.checked_mul(extra)?;
-                if coeff.is_zero() {
-                    continue;
-                }
-                if let Some(&prev) = acc.terms.get(&m_prod) {
-                    let sum = prev.checked_add(coeff)?;
-                    if sum.is_zero() {
-                        acc.terms.remove(&m_prod);
-                    } else {
-                        acc.terms.insert(m_prod, sum);
-                    }
-                } else {
-                    acc.terms.insert(m_prod, coeff);
-                }
-                if acc.terms.len() > MAX_POLY_TERMS {
-                    return None;
-                }
-            }
-        }
-        Some(acc)
-    }
-}
-
-fn expr_to_poly(expr: &TensorExpr) -> Option<RatPoly> {
-    match expr {
-        TensorExpr::Const(c) => {
-            if !c.is_finite_f32() {
-                return None;
-            }
-            if let Some(r) = ExactRat::from_exact_alg(&c.exact) {
-                Some(RatPoly::constant(r))
-            } else {
-                Some(RatPoly::atom(expr.clone()))
-            }
-        }
-        TensorExpr::Unary {
-            op: UnaryMathOp::Neg,
-            arg,
-        } => Some(expr_to_poly(arg)?.negate()),
-        TensorExpr::Binary {
-            op: BinaryMathOp::Add,
-            lhs,
-            rhs,
-        } => expr_to_poly(lhs)?.add(&expr_to_poly(rhs)?),
-        TensorExpr::Binary {
-            op: BinaryMathOp::Sub,
-            lhs,
-            rhs,
-        } => expr_to_poly(lhs)?.add(&expr_to_poly(rhs)?.negate()),
-        TensorExpr::Binary {
-            op: BinaryMathOp::Mul,
-            lhs,
-            rhs,
-        } => expr_to_poly(lhs)?.mul(&expr_to_poly(rhs)?),
-        TensorExpr::Fma { a, b, c } => expr_to_poly(a)?
-            .mul(&expr_to_poly(b)?)?
-            .add(&expr_to_poly(c)?),
-        other => Some(RatPoly::atom(other.clone())),
-    }
-}
-
-fn poly_to_expr(poly: &RatPoly) -> TensorExpr {
-    if poly.terms.is_empty() {
-        return TensorExpr::Const(ScalarConst::from_int(0));
-    }
-    let mut sum_terms = Vec::with_capacity(poly.terms.len());
-    for (mono, &coeff) in &poly.terms {
-        let mut prod_factors = Vec::new();
-        if mono.factors.is_empty() {
-            prod_factors.push(TensorExpr::Const(coeff.to_scalar_const()));
-        } else {
-            if !coeff.is_one() {
-                prod_factors.push(TensorExpr::Const(coeff.to_scalar_const()));
-            }
-            for (atom, &exp) in &mono.factors {
-                for _ in 0..exp {
-                    prod_factors.push(atom.clone());
-                }
-            }
-        }
-        sum_terms.push(build_mul_chain(prod_factors));
-    }
-    build_add_chain(sum_terms)
-}
-
-/// Recursively normalizes subexpressions with bounded `RatPoly` expansion.
-fn normalize_ratpoly(expr: &TensorExpr) -> TensorExpr {
-    let rec = match expr {
-        TensorExpr::Const(_)
-        | TensorExpr::ScalarParam(_)
-        | TensorExpr::Load { .. }
-        | TensorExpr::Opaque(_) => {
-            return expr.clone();
-        }
-        TensorExpr::Unary { op, arg } => TensorExpr::Unary {
-            op: *op,
-            arg: Box::new(normalize_ratpoly(arg)),
-        },
-        TensorExpr::Binary { op, lhs, rhs } => TensorExpr::Binary {
-            op: *op,
-            lhs: Box::new(normalize_ratpoly(lhs)),
-            rhs: Box::new(normalize_ratpoly(rhs)),
-        },
-        TensorExpr::Fma { a, b, c } => TensorExpr::Fma {
-            a: Box::new(normalize_ratpoly(a)),
-            b: Box::new(normalize_ratpoly(b)),
-            c: Box::new(normalize_ratpoly(c)),
-        },
-        TensorExpr::Ite {
-            cond,
-            then_val,
-            else_val,
-        } => TensorExpr::Ite {
-            cond: cond.clone(),
-            then_val: Box::new(normalize_ratpoly(then_val)),
-            else_val: Box::new(normalize_ratpoly(else_val)),
-        },
-        TensorExpr::Reduce {
-            kind,
-            bound_id,
-            lo,
-            hi,
-            step,
-            body,
-        } => TensorExpr::Reduce {
-            kind: *kind,
-            bound_id: *bound_id,
-            lo: lo.clone(),
-            hi: hi.clone(),
-            step: *step,
-            body: Box::new(normalize_ratpoly(body)),
-        },
-        TensorExpr::DequantElem {
-            format,
-            codes_buf,
-            code_coords,
-            scales_buf,
-            scale_coords,
-            tensor_scale,
-        } => TensorExpr::DequantElem {
-            format: *format,
-            codes_buf: codes_buf.clone(),
-            code_coords: code_coords.clone(),
-            scales_buf: scales_buf.clone(),
-            scale_coords: scale_coords.clone(),
-            tensor_scale: tensor_scale
-                .as_ref()
-                .map(|ts| Box::new(normalize_ratpoly(ts))),
-        },
-        TensorExpr::QuantizeCode {
-            format,
-            input,
-            scale,
-            tensor_scale,
-        } => TensorExpr::QuantizeCode {
-            format: *format,
-            input: Box::new(normalize_ratpoly(input)),
-            scale: Box::new(normalize_ratpoly(scale)),
-            tensor_scale: tensor_scale
-                .as_ref()
-                .map(|ts| Box::new(normalize_ratpoly(ts))),
-        },
-        TensorExpr::QuantizeScale {
-            format,
-            amax,
-            tensor_scale,
-        } => TensorExpr::QuantizeScale {
-            format: *format,
-            amax: Box::new(normalize_ratpoly(amax)),
-            tensor_scale: tensor_scale
-                .as_ref()
-                .map(|ts| Box::new(normalize_ratpoly(ts))),
-        },
-    };
-
-    if matches!(
-        rec,
-        TensorExpr::Binary {
-            op: BinaryMathOp::Add | BinaryMathOp::Sub | BinaryMathOp::Mul,
-            ..
-        } | TensorExpr::Unary {
-            op: UnaryMathOp::Neg,
-            ..
-        } | TensorExpr::Fma { .. }
-    ) && let Some(poly) = expr_to_poly(&rec)
-    {
-        return poly_to_expr(&poly);
-    }
-    rec
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ptx::VarUniformity;
-    use crate::spec::{BufferAccess, DimBound, NumericsPolicy, PointwiseOp, SpecDType};
+    use crate::spec::{BufferAccess, DimBound, NumericsPolicy, PointwiseOp, SpecDType, TensorNode};
     use verikernel_core::ir::{LinearExpr, VarScope};
 
     fn empty_spec(mode: NumericsMode, dims: BTreeMap<String, DimBound>) -> OpSpec {
@@ -4641,5 +4684,152 @@ mod tests {
             ),
             EquivVerdict::Proved { via_smt: false }
         );
+    }
+
+    #[test]
+    fn alg_core_and_mag_dual_bridges_preserve_free_then_bound_and_shadowed_reduces() {
+        let load_k = |buf: &str, bid: u32| TensorExpr::Load {
+            buf: buf.to_owned(),
+            coords: vec![IdxExpr::bound(bid)],
+        };
+
+        // 1. Free-then-bound: `a[b0] + Sum_{b0=0..4} a[b0]` must NOT hoist `a[b0]` out of `ReduceSum`
+        //    nor collapse it with the outer free occurrence into `5 * a[b0]`.
+        let free_and_bound = expr_add(
+            load_k("a", 0),
+            TensorExpr::Reduce {
+                kind: ExprReduceKind::Sum,
+                bound_id: 0,
+                lo: IdxExpr::zero(),
+                hi: IdxExpr::constant(4),
+                step: 1,
+                body: Box::new(load_k("a", 0)),
+            },
+        );
+        let canon_fb = apply_core_algebraic_canon(&free_and_bound);
+        let hoisted_wrong = expr_mul(TensorExpr::Const(ScalarConst::from_int(5)), load_k("a", 0));
+        assert_ne!(
+            canon_fb,
+            apply_core_algebraic_canon(&hoisted_wrong),
+            "bound load inside ReduceSum must never be hoisted or merged with outer free atom"
+        );
+        assert!(
+            matches!(
+                canon_fb,
+                TensorExpr::Binary {
+                    op: BinaryMathOp::Add,
+                    ..
+                }
+            ),
+            "free + bound sum must keep ReduceSum distinct from outer free atom: {canon_fb:?}"
+        );
+
+        // 2. Shadowed nested Reduce: `Sum_{b0=0..4} (a[b0] + Sum_{b0=0..2} c[b0] + b[b0])`.
+        //    After exiting the inner shadowed `Reduce(0)`, `b[b0]` must remain bound to the outer
+        //    `Reduce(0)` and must NOT be hoisted outside as `4 * b[b0]`.
+        let shadowed = TensorExpr::Reduce {
+            kind: ExprReduceKind::Sum,
+            bound_id: 0,
+            lo: IdxExpr::zero(),
+            hi: IdxExpr::constant(4),
+            step: 1,
+            body: Box::new(expr_add(
+                expr_add(
+                    load_k("a", 0),
+                    TensorExpr::Reduce {
+                        kind: ExprReduceKind::Sum,
+                        bound_id: 0,
+                        lo: IdxExpr::zero(),
+                        hi: IdxExpr::constant(2),
+                        step: 1,
+                        body: Box::new(load_k("c", 0)),
+                    },
+                ),
+                load_k("b", 0),
+            )),
+        };
+        let canon_sh = apply_core_algebraic_canon(&shadowed);
+        fn has_b_under_outer_reduce(e: &TensorExpr, in_outer_reduce: bool) -> (bool, bool) {
+            match e {
+                TensorExpr::Load { buf, .. } if buf == "b" => (in_outer_reduce, !in_outer_reduce),
+                TensorExpr::Binary { lhs, rhs, .. } => {
+                    let (in1, out1) = has_b_under_outer_reduce(lhs, in_outer_reduce);
+                    let (in2, out2) = has_b_under_outer_reduce(rhs, in_outer_reduce);
+                    (in1 || in2, out1 || out2)
+                }
+                TensorExpr::Reduce {
+                    kind: ExprReduceKind::Sum,
+                    bound_id: 0,
+                    hi,
+                    body,
+                    ..
+                } => has_b_under_outer_reduce(body, in_outer_reduce || *hi == IdxExpr::constant(4)),
+                TensorExpr::Reduce { body, .. } | TensorExpr::Unary { arg: body, .. } => {
+                    has_b_under_outer_reduce(body, in_outer_reduce)
+                }
+                _ => (false, false),
+            }
+        }
+        let (b_inside_outer, b_escaped_outside) = has_b_under_outer_reduce(&canon_sh, false);
+        assert!(
+            b_inside_outer && !b_escaped_outside,
+            "outer `b[b0]` after shadowed inner `Reduce(0)` must stay inside outer `ReduceSum`: {canon_sh:?}"
+        );
+
+        // 3. `magnitude_dual` preserves nested shadowed `Reduce(0)` bounds and headers verbatim.
+        let nested_sub = TensorExpr::Reduce {
+            kind: ExprReduceKind::Sum,
+            bound_id: 0,
+            lo: IdxExpr::zero(),
+            hi: IdxExpr::constant(4),
+            step: 1,
+            body: Box::new(expr_binary(
+                BinaryMathOp::Sub,
+                load_k("a", 0),
+                TensorExpr::Reduce {
+                    kind: ExprReduceKind::Sum,
+                    bound_id: 0,
+                    lo: IdxExpr::zero(),
+                    hi: IdxExpr::constant(2),
+                    step: 1,
+                    body: Box::new(load_k("b", 0)),
+                },
+            )),
+        };
+        let dual = crate::verify::functional::magnitude_dual(&nested_sub);
+        match dual {
+            TensorExpr::Reduce {
+                kind: ExprReduceKind::Sum,
+                bound_id: 0,
+                lo,
+                hi,
+                body,
+                ..
+            } => {
+                assert_eq!(lo, IdxExpr::zero());
+                assert_eq!(hi, IdxExpr::constant(4));
+                match *body {
+                    TensorExpr::Binary {
+                        op: BinaryMathOp::Add,
+                        rhs,
+                        ..
+                    } => match *rhs {
+                        TensorExpr::Reduce {
+                            kind: ExprReduceKind::Sum,
+                            bound_id: 0,
+                            lo: ilo,
+                            hi: ihi,
+                            ..
+                        } => {
+                            assert_eq!(ilo, IdxExpr::zero());
+                            assert_eq!(ihi, IdxExpr::constant(2));
+                        }
+                        other => panic!("expected preserved inner ReduceSum, got {other:?}"),
+                    },
+                    other => panic!("expected Add in magnitude dual body, got {other:?}"),
+                }
+            }
+            other => panic!("expected preserved outer ReduceSum, got {other:?}"),
+        }
     }
 }

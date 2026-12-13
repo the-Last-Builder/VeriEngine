@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use verikernel::hw_numerics::{
     bf16_to_f32, f16_to_f32, f32_to_bf16_rn, f32_to_e2m1_rn_satfinite, f32_to_e4m3_rn_satfinite,
-    f32_to_f16_rn, f32_to_ue8m0_rp_satfinite,
+    f32_to_f16_rn, f32_to_ue4m3_rn_sat, f32_to_ue8m0_rp_satfinite,
 };
 use verikernel::ptx::{lower_entry_to_core, parse_ptx};
 use verikernel::sim::{SimConfig, simulate_grid};
@@ -17,9 +17,9 @@ use verikernel::spec::{
     NumericsMode, NumericsPolicy, OpSpec, ParamSpec, PointwiseOp, ReduceKind, SpecDType,
     TensorNode, ToleranceScale, ValueRange, eval_op_spec_with_magnitude,
 };
-use verikernel::verify::functional::VerifiedOutputEquiv;
-use verikernel::verify::numerics::check_numerics;
-use verikernel::verify::{Domain, DomainStatus, Verdict, VerifyConfig, verify_ptx};
+use verikernel::verify::{
+    Domain, DomainStatus, Verdict, VerifiedOutputEquiv, VerifyConfig, check_numerics, verify_ptx,
+};
 
 fn load_flagship_artifacts(name: &str) -> (PathBuf, String, OpSpec, LaunchBinding) {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -222,14 +222,6 @@ fn u32_bytes(vals: &[u32]) -> Vec<u8> {
         out.extend_from_slice(&v.to_le_bytes());
     }
     out
-}
-
-fn f32_to_ue4m3_rn(v: f32) -> u8 {
-    if v <= 0.0 {
-        0x00
-    } else {
-        f32_to_e4m3_rn_satfinite(v) & 0x7f
-    }
 }
 
 fn decode_float_bytes(bytes: &[u8], dtype: SpecDType) -> Vec<f64> {
@@ -1612,8 +1604,8 @@ fn blackwell_sm120a_mma_all_four_kinds_magnitude_and_subnormal_anchor() {
         let (m, n, k_bytes) = (32usize, 16usize, 32usize);
         let mut a_codes = vec![0u8; m * k_bytes];
         let mut b_codes = vec![0u8; n * k_bytes];
-        let a_scales = vec![f32_to_ue4m3_rn(1.5); m * 4];
-        let b_scales = vec![f32_to_ue4m3_rn(1.25); n * 4];
+        let a_scales = vec![f32_to_ue4m3_rn_sat(1.5); m * 4];
+        let b_scales = vec![f32_to_ue4m3_rn_sat(1.25); n * 4];
         let pos3 = f32_to_e2m1_rn_satfinite(3.0) & 0x0f;
         let neg3 = f32_to_e2m1_rn_satfinite(-3.0) & 0x0f;
         let pos2 = f32_to_e2m1_rn_satfinite(2.0) & 0x0f;

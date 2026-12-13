@@ -7,6 +7,70 @@ use super::domain::{
 };
 use crate::hw_numerics::{Dy, MAX_MANTISSA_BITS, dy_ln_2_bounds, dy_log2_e_bounds};
 use crate::spec::{ErrorTolerance, ToleranceScale};
+use verikernel_core::numerics::{
+    CoreDy, CoreErrorEnvelope, against_rounded_spec as core_against_rounded_spec,
+    certify_affine_bound as core_certify_affine_bound,
+    compose_local_error as core_compose_local_error, core_env_tighten,
+    err_add_unrounded as core_err_add_unrounded, err_minmax as core_err_minmax,
+    err_mma_dot_scale as core_err_mma_dot_scale, err_mma_step as core_err_mma_step,
+    err_mul_unrounded as core_err_mul_unrounded, shift_abs_nonneg as core_shift_abs_nonneg,
+};
+
+#[inline]
+fn to_core_dy(d: Dy) -> CoreDy {
+    CoreDy { m: d.m, e: d.e }
+}
+
+#[inline]
+fn from_core_dy(d: CoreDy) -> Dy {
+    Dy::normalize(d.m, d.e)
+}
+
+#[inline]
+fn to_core_env(e: ErrorEnvelope) -> CoreErrorEnvelope {
+    CoreErrorEnvelope {
+        ideal_lo: to_core_dy(e.ideal_lo),
+        ideal_hi: to_core_dy(e.ideal_hi),
+        mag_lo: to_core_dy(e.mag_lo),
+        mag_hi: to_core_dy(e.mag_hi),
+        exact_rel: to_core_dy(e.exact_rel),
+        exact_abs: to_core_dy(e.exact_abs),
+        mag_rel: to_core_dy(e.mag_rel),
+        mag_abs: to_core_dy(e.mag_abs),
+        max_abs_err: to_core_dy(e.max_abs_err),
+    }
+}
+
+#[inline]
+fn from_core_env(e: CoreErrorEnvelope) -> ErrorEnvelope {
+    ErrorEnvelope {
+        ideal_lo: from_core_dy(e.ideal_lo),
+        ideal_hi: from_core_dy(e.ideal_hi),
+        mag_lo: from_core_dy(e.mag_lo),
+        mag_hi: from_core_dy(e.mag_hi),
+        exact_rel: from_core_dy(e.exact_rel),
+        exact_abs: from_core_dy(e.exact_abs),
+        mag_rel: from_core_dy(e.mag_rel),
+        mag_abs: from_core_dy(e.mag_abs),
+        max_abs_err: from_core_dy(e.max_abs_err),
+    }
+}
+
+/// Fail-closed saturating finite upper-bound envelope used only if a dyadic exponent exceeds `+-10^9`.
+fn overflow_fallback() -> ErrorEnvelope {
+    let hi = Dy::pow2(1_000_000_000);
+    ErrorEnvelope {
+        ideal_lo: hi.neg(),
+        ideal_hi: hi,
+        mag_lo: Dy::ZERO,
+        mag_hi: hi,
+        exact_rel: Dy::ZERO,
+        exact_abs: hi,
+        mag_rel: Dy::ZERO,
+        mag_abs: hi,
+        max_abs_err: hi,
+    }
+}
 
 /// Certified lower bound on `pi / 2` (`1.5707963267948966...`).
 fn half_pi_lo() -> Dy {
@@ -106,73 +170,23 @@ impl ErrorEnvelope {
     }
 
     /// Normalizes, caps mantissas outward to `MAX_MANTISSA_BITS`, and enforces cross-field bounds.
-    pub(super) fn tighten(mut self) -> Self {
-        if self.ideal_lo > self.ideal_hi {
-            std::mem::swap(&mut self.ideal_lo, &mut self.ideal_hi);
-        }
-        self.ideal_lo = self.ideal_lo.cap_down(MAX_MANTISSA_BITS);
-        self.ideal_hi = self.ideal_hi.cap_up(MAX_MANTISSA_BITS);
-        let i_min = range_abs_min(self.ideal_lo, self.ideal_hi);
-        let i_max = range_abs_max(self.ideal_lo, self.ideal_hi);
-        self.mag_lo = self
-            .mag_lo
-            .max(Dy::ZERO)
-            .max(i_min)
-            .cap_down(MAX_MANTISSA_BITS);
-        self.mag_hi = self
-            .mag_hi
-            .max(i_max)
-            .max(self.mag_lo)
-            .cap_up(MAX_MANTISSA_BITS);
-        self.exact_rel = self.exact_rel.max(Dy::ZERO).cap_up(MAX_MANTISSA_BITS);
-        self.exact_abs = self.exact_abs.max(Dy::ZERO).cap_up(MAX_MANTISSA_BITS);
-        self.mag_rel = self.mag_rel.max(Dy::ZERO).cap_up(MAX_MANTISSA_BITS);
-        self.mag_abs = self.mag_abs.max(Dy::ZERO).cap_up(MAX_MANTISSA_BITS);
-        if self.exact_rel <= self.mag_rel && self.exact_abs <= self.mag_abs {
-            self.mag_rel = self.exact_rel;
-            self.mag_abs = self.exact_abs;
-        }
-        let from_ex = self.exact_rel.mul_up(i_max).add_up(self.exact_abs);
-        let from_mag = self.mag_rel.mul_up(self.mag_hi).add_up(self.mag_abs);
-        self.max_abs_err = self
-            .max_abs_err
-            .max(Dy::ZERO)
-            .min(from_ex)
-            .min(from_mag)
-            .cap_up(MAX_MANTISSA_BITS);
-        self
+    pub(super) fn tighten(self) -> Self {
+        core_env_tighten(to_core_env(self)).map_or_else(overflow_fallback, from_core_env)
     }
 
     /// Composes a local hardware rounding or SFU error `|h - z| <= delta_rel * |z| + delta_abs`.
     pub(super) fn compose_local_error(self, delta_rel: Dy, delta_abs: Dy) -> Self {
-        let q = Dy::ONE.add_up(delta_rel);
-        let i_max = range_abs_max(self.ideal_lo, self.ideal_hi);
-        Self {
-            ideal_lo: self.ideal_lo,
-            ideal_hi: self.ideal_hi,
-            mag_lo: self.mag_lo,
-            mag_hi: self.mag_hi,
-            exact_rel: delta_rel.add_up(q.mul_up(self.exact_rel)),
-            exact_abs: q.mul_up(self.exact_abs).add_up(delta_abs),
-            mag_rel: delta_rel.add_up(q.mul_up(self.mag_rel)),
-            mag_abs: q.mul_up(self.mag_abs).add_up(delta_abs),
-            max_abs_err: delta_rel
-                .mul_up(i_max)
-                .add_up(q.mul_up(self.max_abs_err))
-                .add_up(delta_abs),
-        }
-        .tighten()
+        let dr = delta_rel.max(Dy::ZERO);
+        let da = delta_abs.max(Dy::ZERO);
+        core_compose_local_error(to_core_env(self), to_core_dy(dr), to_core_dy(da))
+            .map_or_else(overflow_fallback, from_core_env)
     }
 
     /// Adds a purely additive perturbation `delta >= 0` (e.g. integer-rounding or predicate flip).
     pub(super) fn add_abs_perturbation(self, delta: Dy) -> Self {
-        Self {
-            exact_abs: self.exact_abs.add_up(delta),
-            mag_abs: self.mag_abs.add_up(delta),
-            max_abs_err: self.max_abs_err.add_up(delta),
-            ..self
-        }
-        .tighten()
+        let d = delta.max(Dy::ZERO);
+        core_shift_abs_nonneg(to_core_env(self), to_core_dy(d))
+            .map_or_else(overflow_fallback, from_core_env)
     }
 
     /// Pointwise sound join across control-flow merges or vector lanes.
@@ -236,46 +250,11 @@ impl ErrorEnvelope {
     /// Re-centers an error envelope measured against exact real `s*` onto the rounded spec
     /// reference `y_spec = RN_cast(s*)` satisfying `|y_spec - s*| <= u_cast * |s*| + eta_cast`.
     pub(super) fn against_rounded_spec(self, u_cast: Dy, eta_cast: Dy) -> Option<Self> {
-        if u_cast >= Dy::ONE {
+        if u_cast.m < 0 || eta_cast.m < 0 {
             return None;
         }
-        let one_minus_u = Dy::ONE.sub_down(u_cast);
-        let i_max = range_abs_max(self.ideal_lo, self.ideal_hi);
-        let s_lo = self.ideal_lo.abs().mul_up(u_cast).add_up(eta_cast);
-        let new_ilo = if self.ideal_lo >= Dy::ZERO {
-            self.ideal_lo.sub_down(s_lo).max(Dy::ZERO)
-        } else {
-            self.ideal_lo.sub_down(s_lo)
-        };
-        let s_hi = self.ideal_hi.abs().mul_up(u_cast).add_up(eta_cast);
-        let new_ihi = if self.ideal_hi <= Dy::ZERO {
-            self.ideal_hi.add_up(s_hi).min(Dy::ZERO)
-        } else {
-            self.ideal_hi.add_up(s_hi)
-        };
-        let new_mag_hi = self.mag_hi.mul_up(Dy::ONE.add_up(u_cast)).add_up(eta_cast);
-        let r_ex = self.exact_rel.add_up(u_cast).div_up(one_minus_u)?;
-        let a_ex = self.exact_abs.add_up(Dy::ONE.add_up(r_ex).mul_up(eta_cast));
-        let r_mag = self.mag_rel.add_up(u_cast);
-        let a_mag = self.mag_abs.add_up(eta_cast);
-        let max_e = self
-            .max_abs_err
-            .add_up(u_cast.mul_up(i_max))
-            .add_up(eta_cast);
-        Some(
-            ErrorEnvelope {
-                ideal_lo: new_ilo,
-                ideal_hi: new_ihi,
-                mag_lo: self.mag_lo,
-                mag_hi: new_mag_hi,
-                exact_rel: r_ex,
-                exact_abs: a_ex,
-                mag_rel: r_mag,
-                mag_abs: a_mag,
-                max_abs_err: max_e,
-            }
-            .tighten(),
-        )
+        core_against_rounded_spec(to_core_env(self), to_core_dy(u_cast), to_core_dy(eta_cast))
+            .map(from_core_env)
     }
 }
 
@@ -301,33 +280,8 @@ pub(super) fn err_abs(a: ErrorEnvelope) -> ErrorEnvelope {
 /// Unrounded addition `a + b` using the exact bounded-cancellation theorem on `exact` and
 /// cancellation-free magnitude accumulation `M(a + b) = M(a) + M(b)`.
 pub(super) fn err_add_unrounded(a: ErrorEnvelope, b: ErrorEnvelope) -> ErrorEnvelope {
-    let a_pos = a.ideal_hi.max(Dy::ZERO);
-    let a_neg = a.ideal_lo.neg().max(Dy::ZERO);
-    let b_pos = b.ideal_hi.max(Dy::ZERO);
-    let b_neg = b.ideal_lo.neg().max(Dy::ZERO);
-    let c_cancel = a_pos.min(b_neg).max(a_neg.min(b_pos));
-
-    let exact_rel = a.exact_rel.max(b.exact_rel);
-    let exact_abs = a
-        .exact_abs
-        .add_up(b.exact_abs)
-        .add_up(a.exact_rel.add_up(b.exact_rel).mul_up(c_cancel));
-    let mag_rel = a.mag_rel.max(b.mag_rel);
-    let mag_abs = a.mag_abs.add_up(b.mag_abs);
-    let max_abs_err = a.max_abs_err.add_up(b.max_abs_err);
-
-    ErrorEnvelope {
-        ideal_lo: a.ideal_lo.add_down(b.ideal_lo),
-        ideal_hi: a.ideal_hi.add_up(b.ideal_hi),
-        mag_lo: a.mag_lo.add_down(b.mag_lo),
-        mag_hi: a.mag_hi.add_up(b.mag_hi),
-        exact_rel,
-        exact_abs,
-        mag_rel,
-        mag_abs,
-        max_abs_err,
-    }
-    .tighten()
+    core_err_add_unrounded(to_core_env(a), to_core_env(b))
+        .map_or_else(overflow_fallback, from_core_env)
 }
 
 /// Unrounded multiplication `a * b` retaining all quadratic error cross-terms.
@@ -336,113 +290,14 @@ pub(super) fn err_mul_unrounded(
     b: ErrorEnvelope,
     same_operand: bool,
 ) -> ErrorEnvelope {
-    let (ideal_lo, ideal_hi) = if same_operand {
-        let mn = range_abs_min(a.ideal_lo, a.ideal_hi);
-        let mx = range_abs_max(a.ideal_lo, a.ideal_hi);
-        (mn.mul_down(mn), mx.mul_up(mx))
-    } else {
-        let lo = [
-            a.ideal_lo.mul_down(b.ideal_lo),
-            a.ideal_lo.mul_down(b.ideal_hi),
-            a.ideal_hi.mul_down(b.ideal_lo),
-            a.ideal_hi.mul_down(b.ideal_hi),
-        ]
-        .into_iter()
-        .min()
-        .unwrap_or(Dy::ZERO);
-        let hi = [
-            a.ideal_lo.mul_up(b.ideal_lo),
-            a.ideal_lo.mul_up(b.ideal_hi),
-            a.ideal_hi.mul_up(b.ideal_lo),
-            a.ideal_hi.mul_up(b.ideal_hi),
-        ]
-        .into_iter()
-        .max()
-        .unwrap_or(Dy::ZERO);
-        (lo, hi)
-    };
-    let a_imax = range_abs_max(a.ideal_lo, a.ideal_hi);
-    let b_imax = range_abs_max(b.ideal_lo, b.ideal_hi);
-
-    let exact_rel = a
-        .exact_rel
-        .add_up(b.exact_rel)
-        .add_up(a.exact_rel.mul_up(b.exact_rel));
-    let exact_abs = a
-        .exact_abs
-        .mul_up(Dy::ONE.add_up(b.exact_rel))
-        .mul_up(b_imax)
-        .add_up(
-            b.exact_abs
-                .mul_up(Dy::ONE.add_up(a.exact_rel))
-                .mul_up(a_imax),
-        )
-        .add_up(a.exact_abs.mul_up(b.exact_abs));
-
-    let mag_rel = a
-        .mag_rel
-        .add_up(b.mag_rel)
-        .add_up(a.mag_rel.mul_up(b.mag_rel));
-    let mag_abs = a
-        .mag_abs
-        .mul_up(Dy::ONE.add_up(b.mag_rel))
-        .mul_up(b.mag_hi)
-        .add_up(b.mag_abs.mul_up(Dy::ONE.add_up(a.mag_rel)).mul_up(a.mag_hi))
-        .add_up(a.mag_abs.mul_up(b.mag_abs));
-
-    let max_abs_err = a
-        .max_abs_err
-        .mul_up(b_imax)
-        .add_up(a_imax.mul_up(b.max_abs_err))
-        .add_up(a.max_abs_err.mul_up(b.max_abs_err));
-
-    ErrorEnvelope {
-        ideal_lo,
-        ideal_hi,
-        mag_lo: a.mag_lo.mul_down(b.mag_lo),
-        mag_hi: a.mag_hi.mul_up(b.mag_hi),
-        exact_rel,
-        exact_abs,
-        mag_rel,
-        mag_abs,
-        max_abs_err,
-    }
-    .tighten()
+    core_err_mul_unrounded(to_core_env(a), to_core_env(b), same_operand)
+        .map_or_else(overflow_fallback, from_core_env)
 }
 
 /// Idempotent `min`/`max` transfer using the pointwise relative nonexpansiveness theorem (`r <= 1`).
 pub(super) fn err_minmax(a: ErrorEnvelope, b: ErrorEnvelope, is_max: bool) -> ErrorEnvelope {
-    let (ideal_lo, ideal_hi) = if is_max {
-        (a.ideal_lo.max(b.ideal_lo), a.ideal_hi.max(b.ideal_hi))
-    } else {
-        (a.ideal_lo.min(b.ideal_lo), a.ideal_hi.min(b.ideal_hi))
-    };
-    let max_r_ex = a.exact_rel.max(b.exact_rel);
-    let max_a_ex = a.exact_abs.max(b.exact_abs);
-    let (exact_rel, exact_abs) = if max_r_ex <= Dy::ONE {
-        (max_r_ex, max_a_ex)
-    } else {
-        let m_in = range_abs_max(a.ideal_lo, a.ideal_hi).max(range_abs_max(b.ideal_lo, b.ideal_hi));
-        (
-            Dy::ONE,
-            max_a_ex.add_up(max_r_ex.sub_up(Dy::ONE).mul_up(m_in)),
-        )
-    };
-    let mag_rel = a.mag_rel.max(b.mag_rel);
-    let mag_abs = a.mag_abs.max(b.mag_abs);
-    let max_abs_err = a.max_abs_err.max(b.max_abs_err);
-    ErrorEnvelope {
-        ideal_lo,
-        ideal_hi,
-        mag_lo: a.mag_lo.max(b.mag_lo),
-        mag_hi: a.mag_hi.max(b.mag_hi),
-        exact_rel,
-        exact_abs,
-        mag_rel,
-        mag_abs,
-        max_abs_err,
-    }
-    .tighten()
+    core_err_minmax(to_core_env(a), to_core_env(b), is_max)
+        .map_or_else(overflow_fallback, from_core_env)
 }
 
 /// Unrounded reciprocal `1 / b` when both `b_hw` and `b*` have matching strict sign (`|b| > 0`).
@@ -828,31 +683,7 @@ pub(super) fn err_trig_unrounded(a: ErrorEnvelope, is_sin: bool) -> ErrorEnvelop
 
 /// Scales a per-product `ErrorEnvelope` across `k_len` terms of an `mma.sync` dot product.
 pub(super) fn err_mma_dot_scale(prod: ErrorEnvelope, k_len: i64) -> ErrorEnvelope {
-    let k_dy = Dy::from_int(k_len);
-    let same_sign = prod.ideal_lo >= Dy::ZERO || prod.ideal_hi <= Dy::ZERO;
-    let p_pos = prod.ideal_hi.max(Dy::ZERO);
-    let p_neg = prod.ideal_lo.neg().max(Dy::ZERO);
-    let cancel = p_pos.min(p_neg);
-    let exact_abs = if same_sign {
-        k_dy.mul_up(prod.exact_abs)
-    } else {
-        k_dy.mul_up(
-            prod.exact_abs
-                .add_up(Dy::from_int(2).mul_up(prod.exact_rel).mul_up(cancel)),
-        )
-    };
-    ErrorEnvelope {
-        ideal_lo: k_dy.mul_down(prod.ideal_lo),
-        ideal_hi: k_dy.mul_up(prod.ideal_hi),
-        mag_lo: k_dy.mul_down(prod.mag_lo),
-        mag_hi: k_dy.mul_up(prod.mag_hi),
-        exact_rel: prod.exact_rel,
-        exact_abs,
-        mag_rel: prod.mag_rel,
-        mag_abs: k_dy.mul_up(prod.mag_abs),
-        max_abs_err: k_dy.mul_up(prod.max_abs_err),
-    }
-    .tighten()
+    core_err_mma_dot_scale(to_core_env(prod), k_len).map_or_else(overflow_fallback, from_core_env)
 }
 
 /// Applies one `mma.sync` BFMA step's pre-cancellation truncation and output rounding error
@@ -863,30 +694,13 @@ pub(super) fn err_mma_step(
     step_abs_eff: Dy,
     same_sign_terms: bool,
 ) -> ErrorEnvelope {
-    let q = Dy::ONE.add_up(step_rel);
-    let mag_rel = step_rel.add_up(q.mul_up(sum.mag_rel));
-    let mag_abs = q.mul_up(sum.mag_abs).add_up(step_abs_eff);
-    let max_abs_err = step_rel
-        .mul_up(sum.mag_hi)
-        .add_up(q.mul_up(sum.max_abs_err))
-        .add_up(step_abs_eff);
-    let (exact_rel, exact_abs) = if same_sign_terms {
-        (mag_rel, mag_abs)
-    } else {
-        (Dy::ZERO, max_abs_err)
-    };
-    ErrorEnvelope {
-        ideal_lo: sum.ideal_lo,
-        ideal_hi: sum.ideal_hi,
-        mag_lo: sum.mag_lo,
-        mag_hi: sum.mag_hi,
-        exact_rel,
-        exact_abs,
-        mag_rel,
-        mag_abs,
-        max_abs_err,
-    }
-    .tighten()
+    core_err_mma_step(
+        to_core_env(sum),
+        to_core_dy(step_rel.max(Dy::ZERO)),
+        to_core_dy(step_abs_eff.max(Dy::ZERO)),
+        same_sign_terms,
+    )
+    .map_or_else(overflow_fallback, from_core_env)
 }
 
 /// Exact necessary-and-sufficient 3-point concave piecewise-linear check certifying:
@@ -902,37 +716,18 @@ pub(super) fn certify_affine_bound(
 ) -> bool {
     let s_lo = s_min.max(Dy::ZERO);
     let s_hi = s_max.max(s_lo);
-
-    // 1. Left endpoint `s_lo`.
-    let lhs_lo = max_e.min(e_rel.mul_up(s_lo).add_up(e_abs));
-    let rhs_lo = abs_tol.add_down(rel_tol.mul_down(s_lo));
-    if lhs_lo > rhs_lo {
+    if e_rel.m < 0 || e_abs.m < 0 || max_e.m < 0 || abs_tol.m < 0 || rel_tol.m < 0 {
         return false;
     }
-
-    // 2. Right endpoint `s_hi`.
-    let lhs_hi = max_e.min(e_rel.mul_up(s_hi).add_up(e_abs));
-    let rhs_hi = abs_tol.add_down(rel_tol.mul_down(s_hi));
-    if lhs_hi > rhs_hi {
-        return false;
-    }
-
-    // 3. Interior kink `s_kink = (max_e - e_abs) / e_rel`, checked division-free iff it lies in `(s_lo, s_hi)`.
-    if e_rel > Dy::ZERO
-        && max_e > e_abs
-        && e_rel.mul_down(s_lo).add_down(e_abs) < max_e
-        && max_e < e_rel.mul_up(s_hi).add_up(e_abs)
-    {
-        let kink_lhs = e_rel.mul_up(max_e);
-        let kink_rhs = e_rel
-            .mul_down(abs_tol)
-            .add_down(rel_tol.mul_down(max_e.sub_down(e_abs)));
-        if kink_lhs > kink_rhs {
-            return false;
-        }
-    }
-
-    true
+    core_certify_affine_bound(
+        to_core_dy(s_lo),
+        to_core_dy(s_hi),
+        to_core_dy(e_rel),
+        to_core_dy(e_abs),
+        to_core_dy(max_e),
+        to_core_dy(abs_tol),
+        to_core_dy(rel_tol),
+    )
 }
 
 /// Checks whether `env` certifies `tol` (testing the uninflated `Exact` envelope first, and

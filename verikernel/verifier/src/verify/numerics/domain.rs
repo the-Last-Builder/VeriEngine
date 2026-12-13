@@ -6,7 +6,7 @@ use super::softmax::SoftmaxTag;
 use crate::hw_numerics::{Dy, FloatFormat, FloatRoundMode, MAX_MANTISSA_BITS};
 use crate::spec::SpecDType;
 pub(super) use crate::verify::SmemSpan;
-use crate::verify::functional::canon::SpecBasis;
+use crate::verify::functional::basis::SpecBasis;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Widening cap sentinel (`2^1024`) guaranteeing finite ascending chain height on unbounded loops.

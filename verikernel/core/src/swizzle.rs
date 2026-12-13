@@ -53,6 +53,105 @@ pub proof fn lemma_flatten_2d_injective(r1: int, c1: int, r2: int, c2: int, cols
     }
 }
 
+/// Inductive Horner-step flattening disjointness lemma for N-D row-major tensors:
+/// if outer flattened prefixes differ (`prefix_a != prefix_b`) or innermost spans
+/// `[c0_a, c0_a + w_a)` and `[c0_b, c0_b + w_b)` inside `[0, dim0)` are disjoint, then
+/// the flattened 1D intervals `[prefix_a * dim0 + c0_a, prefix_a * dim0 + c0_a + w_a)` and
+/// `[prefix_b * dim0 + c0_b, prefix_b * dim0 + c0_b + w_b)` are strictly disjoint.
+pub proof fn lemma_horner_step_disjoint(
+    prefix_a: int,
+    prefix_b: int,
+    c0_a: int,
+    w_a: int,
+    c0_b: int,
+    w_b: int,
+    dim0: int,
+)
+    requires
+        dim0 > 0,
+        0 <= c0_a,
+        w_a >= 1,
+        c0_a + w_a <= dim0,
+        0 <= c0_b,
+        w_b >= 1,
+        c0_b + w_b <= dim0,
+        prefix_a != prefix_b || c0_a + w_a <= c0_b || c0_b + w_b <= c0_a,
+    ensures
+        prefix_a * dim0 + c0_a + w_a <= prefix_b * dim0 + c0_b || prefix_b * dim0 + c0_b + w_b
+            <= prefix_a * dim0 + c0_a,
+{
+    if prefix_a < prefix_b {
+        lemma_mul_inequality(prefix_a + 1, prefix_b, dim0);
+        lemma_mul_is_distributive_add(dim0, prefix_a, 1);
+        lemma_mul_is_commutative(dim0, prefix_a + 1);
+        lemma_mul_is_commutative(dim0, prefix_a);
+    } else if prefix_b < prefix_a {
+        lemma_mul_inequality(prefix_b + 1, prefix_a, dim0);
+        lemma_mul_is_distributive_add(dim0, prefix_b, 1);
+        lemma_mul_is_commutative(dim0, prefix_b + 1);
+        lemma_mul_is_commutative(dim0, prefix_b);
+    }
+}
+
+/// Row-major N-D Horner flattening (innermost axis `0` first).
+pub open spec fn horner_flatten(coords: Seq<int>, dims: Seq<int>) -> int
+    decreases coords.len(),
+{
+    if coords.len() == 0 || dims.len() == 0 {
+        0
+    } else if coords.len() == 1 {
+        coords[0]
+    } else {
+        horner_flatten(coords.subrange(1, coords.len() as int), dims.subrange(1, dims.len() as int))
+            * dims[0] + coords[0]
+    }
+}
+
+/// Inductive N-D row-major flattening disjointness theorem built directly on
+/// `lemma_horner_step_disjoint`.
+pub proof fn lemma_nd_slice_disjoint_implies_horner_disjoint(
+    coords_a: Seq<int>,
+    w_a: int,
+    coords_b: Seq<int>,
+    w_b: int,
+    dims: Seq<int>,
+)
+    requires
+        dims.len() >= 1,
+        coords_a.len() == dims.len(),
+        coords_b.len() == dims.len(),
+        forall|d: int| 0 <= d < dims.len() ==> #[trigger] dims[d] > 0,
+        0 <= coords_a[0] && w_a >= 1 && coords_a[0] + w_a <= dims[0],
+        0 <= coords_b[0] && w_b >= 1 && coords_b[0] + w_b <= dims[0],
+        forall|d: int| 1 <= d < dims.len() ==> 0 <= #[trigger] coords_a[d] && coords_a[d] < dims[d],
+        forall|d: int| 1 <= d < dims.len() ==> 0 <= #[trigger] coords_b[d] && coords_b[d] < dims[d],
+        (exists|d: int| 1 <= d < dims.len() && #[trigger] coords_a[d] != #[trigger] coords_b[d])
+            || coords_a[0] + w_a <= coords_b[0] || coords_b[0] + w_b <= coords_a[0],
+    ensures
+        horner_flatten(coords_a, dims) + w_a <= horner_flatten(coords_b, dims) || horner_flatten(
+            coords_b,
+            dims,
+        ) + w_b <= horner_flatten(coords_a, dims),
+    decreases dims.len(),
+{
+    if dims.len() == 1 {
+    } else {
+        let tail_a = coords_a.subrange(1, coords_a.len() as int);
+        let tail_b = coords_b.subrange(1, coords_b.len() as int);
+        let tail_d = dims.subrange(1, dims.len() as int);
+        let prefix_a = horner_flatten(tail_a, tail_d);
+        let prefix_b = horner_flatten(tail_b, tail_d);
+        if exists|d: int| 1 <= d < dims.len() && coords_a[d] != coords_b[d] {
+            let d = choose|d: int| 1 <= d < dims.len() && coords_a[d] != coords_b[d];
+            assert(tail_a[d - 1] == coords_a[d]);
+            assert(tail_b[d - 1] == coords_b[d]);
+            lemma_nd_slice_disjoint_implies_horner_disjoint(tail_a, 1, tail_b, 1, tail_d);
+            assert(prefix_a != prefix_b);
+        }
+        lemma_horner_step_disjoint(prefix_a, prefix_b, coords_a[0], w_a, coords_b[0], w_b, dims[0]);
+    }
+}
+
 /// Proves that two in-bounds 2D slices disjoint in row or column intervals flatten to strictly
 /// non-overlapping 1D element intervals `[r*cols + c, r*cols + c + w)`.
 pub proof fn lemma_2d_slice_disjoint_implies_linear_disjoint(
@@ -76,17 +175,7 @@ pub proof fn lemma_2d_slice_disjoint_implies_linear_disjoint(
     ensures
         r1 * cols + c1 + w1 <= r2 * cols + c2 || r2 * cols + c2 + w2 <= r1 * cols + c1,
 {
-    if r1 < r2 {
-        lemma_mul_inequality(r1 + 1, r2, cols);
-        lemma_mul_is_distributive_add(cols, r1, 1);
-        lemma_mul_is_commutative(cols, r1 + 1);
-        lemma_mul_is_commutative(cols, r1);
-    } else if r2 < r1 {
-        lemma_mul_inequality(r2 + 1, r1, cols);
-        lemma_mul_is_distributive_add(cols, r2, 1);
-        lemma_mul_is_commutative(cols, r2 + 1);
-        lemma_mul_is_commutative(cols, r2);
-    }
+    lemma_horner_step_disjoint(r1, r2, c1, w1, c2, w2, cols);
 }
 
 /// Pure arithmetic 1-bit XOR on `[0, 2)` (for `Xor32B`).

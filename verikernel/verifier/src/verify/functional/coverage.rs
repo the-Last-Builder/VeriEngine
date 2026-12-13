@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use verikernel_core::ir::{BufferContract, LinearExpr};
 
-/// Verifies full dense coverage of an `Out` buffer across its N-D (or 2D `BufferContract`) shape
+/// Verifies full dense coverage of an `Out` buffer across its N-D `BufferContract` shape
 /// using quantifier-free constructive inverse witnesses in `QF_LIA` (`Z3 ∧ CVC5`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verify_dense_output_coverage_qf_lia(
@@ -45,10 +45,17 @@ pub(super) fn verify_dense_output_coverage_qf_lia(
         && nd.len() == site_rank
     {
         nd.iter().map(LinearExpr::duplicate).collect()
+    } else if bc.dims.len() == site_rank {
+        bc.dims.iter().rev().map(LinearExpr::duplicate).collect()
     } else if site_rank == 1 {
-        vec![bc.dim_cols.duplicate()]
+        vec![bc.dims[0].duplicate()]
     } else {
-        vec![bc.dim_rows.duplicate(), bc.dim_cols.duplicate()]
+        let rows = if bc.dims.len() >= 2 {
+            bc.dims[1].duplicate()
+        } else {
+            LinearExpr::constant(1)
+        };
+        vec![rows, bc.dims[0].duplicate()]
     };
     let rank = dims.len();
     let cov_names: Vec<String> = (0..rank).map(|d| format!("cov_{d}")).collect();
@@ -228,10 +235,10 @@ pub(super) fn verify_dense_tma_output_coverage_qf_lia(
         && nd.len() == tma_rank
     {
         nd.iter().map(LinearExpr::duplicate).collect()
-    } else if tma_rank == 1 {
-        vec![bc.dim_cols.duplicate()]
-    } else if tma_rank == 2 {
-        vec![bc.dim_rows.duplicate(), bc.dim_cols.duplicate()]
+    } else if bc.dims.len() == tma_rank {
+        bc.dims.iter().rev().map(LinearExpr::duplicate).collect()
+    } else if tma_rank == 2 && bc.dims.len() == 1 {
+        vec![LinearExpr::constant(1), bc.dims[0].duplicate()]
     } else {
         inconclusives.push(FailureDiagnostic {
             domain: Domain::Functional,
@@ -1158,7 +1165,7 @@ fn build_mma_multi_site_inverse(
     let r_cov = &cov_names[rank - 2];
     let c_cov = &cov_names[rank - 1];
 
-    // Step 1: Decompose `r_cov` -> `(cta_r, r_in_cta)` and `c_cov` -> `(cta_c, c_in_cta)`.
+    // CTA tile decomposition: `r_cov` -> `(cta_r, r_in_cta)` and `c_cov` -> `(cta_c, c_in_cta)`.
     let _ = writeln!(
         out,
         "(declare-const r_in_cta Int)\n(declare-const c_in_cta Int)"
@@ -1195,7 +1202,7 @@ fn build_mma_multi_site_inverse(
         let _ = writeln!(out, "(assert (= c_in_cta {c_cov}))");
     }
 
-    // Step 2: Decompose `(r_in_cta, c_in_cta)` -> `(warpid, r_in_warp, c_in_warp)`.
+    // Warp tile decomposition: `(r_in_cta, c_in_cta)` -> `(warpid, r_in_warp, c_in_warp)`.
     let _ = writeln!(
         out,
         "(declare-const r_in_warp Int)\n(declare-const c_in_warp Int)"
@@ -1273,7 +1280,7 @@ fn build_mma_multi_site_inverse(
     }
     bound_vars.insert(wid);
 
-    // Step 3: Decompose `(r_in_warp, c_in_warp)` -> `(lane_group, lane_bit1, lane_bit0, c_pair)`.
+    // MMA lane/register decomposition: `(r_in_warp, c_in_warp)` -> `(lane_group, lane_bit1, lane_bit0, c_pair)`.
     let _ = writeln!(
         out,
         "(declare-const r_oct Int)\n(declare-const c_oct Int)\n(declare-const c_pair Int)"

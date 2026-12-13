@@ -277,6 +277,7 @@ fn map_spec_dtype_to_makos(dtype: SpecDType) -> DType {
         SpecDType::F16 => DType::F16,
         SpecDType::Bf16 => DType::BF16,
         SpecDType::F32 => DType::F32,
+        // `makos-step::DType` encodes 8-bit element width for TMA/binding byte transfer.
         SpecDType::E4m3 | SpecDType::Ue4m3 => DType::FP8E4M3,
         SpecDType::E2m1x2 => DType::FP4E2M1,
         SpecDType::Ue8m0 => DType::FP8E8M0,

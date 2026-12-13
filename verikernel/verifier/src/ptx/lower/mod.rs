@@ -14,13 +14,13 @@ use super::cfg::{Cfg, build_and_validate_cfg};
 use super::normalize::{SiteOriginTable, normalize_entry};
 use super::sym::{NdStride, SymEnv, VarTable, VarUniformity, expr_as_const, expr_const, expr_var};
 use crate::spec::{BufferAccess, LaunchBinding, OpSpec, ParamSpec, SpecDType, TensorMapOobFill};
-use abi::{parse_grid_dim_expr, resolve_buffer_shape, resolve_dim_token};
+use abi::{parse_grid_dim_expr, resolve_buffer_shape};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use verikernel_core::ir::{
-    AtomicOp, AtomicScope, BufferContract, CheckDomain, CmpOp, CoreProgram, LaunchContract,
-    LinearCmp, LinearExpr, LinearTerm, SharedRegionContract, SwizzleKind, TargetArch,
-    TensorMapContract, VarScope,
+    AtomicOp, AtomicScope, BufferContract, CheckDomain, CmpOp, CoreProgram, EntryParamContract,
+    LaunchContract, LinearCmp, LinearExpr, LinearTerm, SharedRegionContract, SwizzleKind,
+    TargetArch, TensorMapContract, VarScope,
 };
 
 /// Recorded global memory access metadata emitted once by `ptx::lower`.
@@ -722,6 +722,7 @@ impl<'a> LowerCtx<'a> {
         let mut scalars_by_param = BTreeMap::new();
         let mut param_to_spec = BTreeMap::new();
         let mut buffer_contracts = Vec::new();
+        let mut entry_params = Vec::with_capacity(resolved_params.len());
         let mut tensor_map_contracts = Vec::new();
         let mut next_buf_id: u32 = 0;
         let mut next_map_id: u32 = 0;
@@ -752,7 +753,7 @@ impl<'a> LowerCtx<'a> {
                     format!("expected buffer parameter at spec index {spec_idx}"),
                 ));
             };
-            let (dim_rows, dim_cols, outer_stride_elems, nd_dims, nd_strides) =
+            let (_dim_rows, dim_cols, outer_stride_elems, nd_dims, nd_strides) =
                 resolve_buffer_shape(shape, &dim_exprs, var_table)?;
             let dim_cols_const = expr_as_const(&dim_cols);
             let dim_cols_var = if dim_cols.terms.len() == 1
@@ -772,13 +773,15 @@ impl<'a> LowerCtx<'a> {
             {
                 var_table.set_buf_elem_invariant(buf_id, inv);
             }
+            let core_dims: Vec<LinearExpr> =
+                nd_dims.iter().rev().map(LinearExpr::duplicate).collect();
             buffer_contracts.push(BufferContract {
                 buf_id,
                 writable,
                 pdl_dependent,
                 null_slot_protected: *null_slot_protected,
-                dim_rows: dim_rows.duplicate(),
-                dim_cols: dim_cols.duplicate(),
+                elem_bytes: dtype.elem_bytes(),
+                dims: core_dims,
             });
             let meta = BufferMeta {
                 buf_id,
@@ -798,11 +801,16 @@ impl<'a> LowerCtx<'a> {
             Ok(meta)
         };
 
-        for rp in &resolved_params {
+        for (param_idx, rp) in resolved_params.iter().enumerate() {
             match &rp.target {
                 ResolvedParamTarget::ZeroConst { .. } => {
                     param_to_spec.insert(rp.ptx_name.clone(), "zero".to_string());
                     scalars_by_param.insert(rp.ptx_name.clone(), expr_const(0));
+                    entry_params.push(EntryParamContract {
+                        param_idx: param_idx as u32,
+                        bound_buf_id: None,
+                        is_tensor_map: false,
+                    });
                 }
                 ResolvedParamTarget::TensorMap { spec_idx, map_name } => {
                     let Some(tmap_binding) = launch.tensor_maps.get(map_name) else {
@@ -822,7 +830,6 @@ impl<'a> LowerCtx<'a> {
                     let ParamSpec::Buffer {
                         name: buf_name,
                         dtype,
-                        shape,
                         ..
                     } = &spec.params[*spec_idx]
                     else {
@@ -831,10 +838,11 @@ impl<'a> LowerCtx<'a> {
                             format!("tensor map `{map_name}` does not target a buffer parameter"),
                         ));
                     };
-                    let dims: Vec<LinearExpr> = shape
+                    let dims: Vec<LinearExpr> = buf_meta
+                        .nd_dims
                         .iter()
                         .rev()
-                        .map(|tok| resolve_dim_token(tok, &dim_exprs, &mut var_table))
+                        .map(LinearExpr::duplicate)
                         .collect();
                     let geom = tmap_binding
                         .validate_tile_geometry(map_name, dims.len(), dtype.elem_bytes())
@@ -867,6 +875,11 @@ impl<'a> LowerCtx<'a> {
                     tensor_maps_by_param.insert(rp.ptx_name.clone(), tm_meta.clone());
                     tensor_maps_by_id.insert(map_id, tm_meta);
                     param_to_spec.insert(rp.ptx_name.clone(), map_name.clone());
+                    entry_params.push(EntryParamContract {
+                        param_idx: param_idx as u32,
+                        bound_buf_id: Some(buf_meta.buf_id),
+                        is_tensor_map: true,
+                    });
                 }
                 ResolvedParamTarget::SpecParam { spec_idx } => {
                     let pspec = &spec.params[*spec_idx];
@@ -881,7 +894,13 @@ impl<'a> LowerCtx<'a> {
                                 &mut buffers_by_id,
                                 &mut var_table,
                             )?;
+                            let bound_id = meta.buf_id;
                             buffers_by_param.insert(rp.ptx_name.clone(), meta);
+                            entry_params.push(EntryParamContract {
+                                param_idx: param_idx as u32,
+                                bound_buf_id: Some(bound_id),
+                                is_tensor_map: false,
+                            });
                         }
                         ParamSpec::Scalar {
                             name,
@@ -924,6 +943,11 @@ impl<'a> LowerCtx<'a> {
                                 expr_var(id, VarScope::CtaUniform)
                             };
                             scalars_by_param.insert(rp.ptx_name.clone(), expr);
+                            entry_params.push(EntryParamContract {
+                                param_idx: param_idx as u32,
+                                bound_buf_id: None,
+                                is_tensor_map: false,
+                            });
                         }
                     }
                 }
@@ -964,8 +988,8 @@ impl<'a> LowerCtx<'a> {
                 writable: false,
                 pdl_dependent: false,
                 null_slot_protected: false,
-                dim_rows: expr_const(1),
-                dim_cols: expr_const(i64::from(byte_len)),
+                elem_bytes: 1,
+                dims: vec![expr_const(i64::from(byte_len))],
             });
             let meta = BufferMeta {
                 buf_id,
@@ -1049,6 +1073,7 @@ impl<'a> LowerCtx<'a> {
             non_portable_cluster_optin: launch.non_portable_cluster_optin,
             pdl_enabled: launch.pdl,
             buffers: buffer_contracts,
+            entry_params,
             shared_regions,
             tensor_maps: tensor_map_contracts,
         };

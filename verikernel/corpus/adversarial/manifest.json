@@ -62,7 +62,7 @@
   {
     "name": "partial_tile_oob_load",
     "expected_domain": "memory",
-    "expected_code": "GlobalInBounds2D"
+    "expected_code": "GlobalInBounds"
   },
   {
     "name": "l2_cache_hint_pre_cuda134",
@@ -137,7 +137,7 @@
   {
     "name": "remainder_tile_missing_store_guard",
     "expected_domain": "memory",
-    "expected_code": "GlobalInBounds2D"
+    "expected_code": "GlobalInBounds"
   },
   {
     "name": "dynamic_dim_s32_step_wraparound",

@@ -119,7 +119,7 @@ pub(super) struct ResolvedTensorMap {
 
 /// Applies the exact involutive `sm_120` TMA / `ldmatrix` `Swizzle<B, 4, 3>` 16-byte atom XOR
 /// byte mapping (`Xor32B`: `B=1`, `Xor64B`: `B=2`, `Xor128B`: `B=3`, `Linear`: identity).
-pub fn apply_tma_swizzle(byte_off: usize, swizzle: SwizzleKind) -> usize {
+pub(crate) fn apply_tma_swizzle(byte_off: usize, swizzle: SwizzleKind) -> usize {
     let mask = match swizzle {
         SwizzleKind::Linear | SwizzleKind::Pad16B => return byte_off,
         SwizzleKind::Xor32B => 1usize,
@@ -415,27 +415,6 @@ impl GlobalMemory {
         Ok(())
     }
 
-    pub(super) fn read_bytes(
-        &self,
-        addr: u64,
-        len: usize,
-        pdl_waited: bool,
-        line: u32,
-    ) -> Result<Vec<u8>, SimError> {
-        let (idx, off) = self.resolve_addr(addr, line)?;
-        self.read_bytes_region(idx, off, len, pdl_waited, line)
-    }
-
-    pub(super) fn write_bytes(
-        &mut self,
-        addr: u64,
-        bytes: &[u8],
-        line: u32,
-    ) -> Result<(), SimError> {
-        let (idx, off) = self.resolve_addr(addr, line)?;
-        self.write_bytes_region(idx, off, bytes, line)
-    }
-
     pub(super) fn into_map(self) -> BTreeMap<String, Vec<u8>> {
         self.regions
             .into_iter()
@@ -672,14 +651,29 @@ fn unsupported_atomic(inst: &PtxInst, dtype: &str) -> SimError {
     }
 }
 
+/// Target location and byte width touched by a completed `atom` or `red` operation.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum AtomicOutcome {
+    Shared {
+        cta: usize,
+        off: usize,
+        width: usize,
+    },
+    Global {
+        buf_idx: usize,
+        off: usize,
+        width: usize,
+    },
+}
+
 /// Executes a commutative PTX `atom` or `red` instruction against shared or global memory,
-/// returning the pre-update value (for `atom` destination writeback).
+/// returning the pre-update value (for `atom` destination writeback) and touched target metadata.
 pub(super) fn execute_atomic_or_red(
     inst: &PtxInst,
     access: AtomicAccess,
     smems: &mut [SmemState],
     gmem: &mut GlobalMemory,
-) -> Result<u64, SimError> {
+) -> Result<(u64, AtomicOutcome), SimError> {
     if inst.has_modifier("cas") || inst.has_modifier("exch") {
         return Err(SimError {
             line: inst.line,
@@ -748,7 +742,7 @@ pub(super) fn execute_atomic_or_red(
     let new_u64 = eval_atomic_update(inst, atomic_op, dtype, old_u64, access.arg_val)?;
 
     let new_le = new_u64.to_le_bytes();
-    match target_loc {
+    let outcome = match target_loc {
         AtomicTarget::Shared {
             cta: target_cta,
             off,
@@ -760,13 +754,23 @@ pub(super) fn execute_atomic_or_red(
                 dst.copy_from_slice(&new_le[..width]);
             }
             smems[target_cta].async_proxy_dirty = true;
+            AtomicOutcome::Shared {
+                cta: target_cta,
+                off,
+                width,
+            }
         }
         AtomicTarget::Global { buf_idx, off } => {
             gmem.write_bytes_region(buf_idx, off, &new_le[..width], inst.line)?;
+            AtomicOutcome::Global {
+                buf_idx,
+                off,
+                width,
+            }
         }
-    }
+    };
 
-    Ok(old_u64)
+    Ok((old_u64, outcome))
 }
 
 fn eval_atomic_update(

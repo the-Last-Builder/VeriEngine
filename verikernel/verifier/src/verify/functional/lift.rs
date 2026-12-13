@@ -981,16 +981,16 @@ fn join_single_smem_pair(
             synced: *synced,
         }
     } else if let (SmemRegionContent::SmemTile2D(ta), SmemRegionContent::SmemTile2D(tb)) = (sa, sb)
-        && ta.legacy_dst_offset.is_some()
+        && ta.half_tile_dst_offset.is_some()
         && ta.buf == tb.buf
         && ta.row_origin == tb.row_origin
         && ta.col_origin == tb.col_origin
-        && ta.legacy_dst_offset == tb.legacy_dst_offset
+        && ta.half_tile_dst_offset == tb.half_tile_dst_offset
         && ta.swizzle == tb.swizzle
         && ta.swizzle_row_bytes == tb.swizzle_row_bytes
     {
         SmemRegionContent::SmemTile2D(SmemTile2D {
-            legacy_half_mask: ta.legacy_half_mask | tb.legacy_half_mask,
+            half_tile_mask: ta.half_tile_mask | tb.half_tile_mask,
             synced: ta.synced && tb.synced,
             ..ta.clone()
         })
@@ -3381,7 +3381,7 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
                     state.float_preds.remove(p);
                 } else if (inst.has_modifier("f32") || inst.has_modifier("f64"))
                     && let (Some(a), Some(b)) = (inst.operands.get(1), inst.operands.get(2))
-                    && let Some(cmp_op) = parse_setp_cmp_op(inst)
+                    && let Some(cmp_op) = inst.parse_setp_cmp()
                 {
                     let va = eval_operand(a, state, vars);
                     let vb = eval_operand(b, state, vars);
@@ -3412,21 +3412,6 @@ fn eval_inst(inst: &PtxInst, state: &mut LiftState, ctx: &mut LiftCtx<'_>, recor
             }
         }
     }
-}
-
-fn parse_setp_cmp_op(inst: &PtxInst) -> Option<CmpOp> {
-    for m in &inst.modifiers {
-        match m.as_str() {
-            "eq" | "equ" => return Some(CmpOp::Eq),
-            "ne" | "neu" => return Some(CmpOp::Ne),
-            "lt" | "ltu" => return Some(CmpOp::Lt),
-            "le" | "leu" => return Some(CmpOp::Le),
-            "gt" | "gtu" => return Some(CmpOp::Gt),
-            "ge" | "geu" => return Some(CmpOp::Ge),
-            _ => {}
-        }
-    }
-    None
 }
 
 fn eval_selp(
@@ -3588,7 +3573,7 @@ fn lift_quant_scale(expr: TensorExpr, format: BlockQuantFormat) -> TensorExpr {
         BlockQuantFormat::Nvfp4Ue4m3B16 => 6.0_f64,
     };
     let approx =
-        |v: f64, target: f64| super::canon::SpecBasis::matches_f32_ulp2(v as f32, target as f32);
+        |v: f64, target: f64| super::basis::SpecBasis::matches_f32_ulp2(v as f32, target as f32);
     let strip_max = |e: TensorExpr| -> Option<TensorExpr> {
         match e {
             TensorExpr::Binary {

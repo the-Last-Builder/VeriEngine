@@ -2,8 +2,11 @@
 //! dual-SMT (`Z3 ∧ CVC5`) obligation discharge, numerical safety analysis, and functional
 //! `OpSpec.math` verification.
 
-pub mod functional;
-pub mod numerics;
+pub(crate) mod functional;
+pub(crate) mod numerics;
+
+pub use functional::VerifiedOutputEquiv;
+pub use numerics::{NumericsOutcome, check_numerics};
 
 /// Byte span `[start, end)` within a shared-memory region (`None` = whole region).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -195,8 +198,9 @@ impl VerifyReport {
 /// 2. Lower into `verikernel-core` structured IR (`lower_entry_to_core`).
 /// 3. Run the Verus-verified VC generator (`emit_verified_obligations`).
 /// 4. Discharge every certified `ArithObligation` via dual-SMT (`Z3 ∧ CVC5`).
-/// 5. Check `numerics` (FP8/FP16 accumulator safety, positive denominators) and `functional`
-///    (`OpSpec.math` DAG + ground `QF_UFNRA` online-softmax inductive soundness).
+/// 5. Check `functional` (`OpSpec.math` DAG + ground `QF_UFNRA` online-softmax inductive soundness)
+///    before `numerics` so quantitative `ErrorTolerance` certification consumes `VerifiedOutputEquiv`,
+///    then check `numerics` (accumulator precision, interval & finiteness safety, error bounds).
 pub fn verify_ptx(
     ptx_src: &str,
     spec: &OpSpec,
@@ -234,6 +238,7 @@ pub fn verify_ptx(
             e.message,
             BTreeMap::new(),
         );
+        abort_unverified_domains(&mut domains, Domain::Contract);
         return finalize_report(domains, 0, failures, cfg);
     }
 
@@ -252,6 +257,7 @@ pub fn verify_ptx(
                     BTreeMap::new(),
                 );
             }
+            abort_unverified_domains(&mut domains, Domain::Contract);
             return finalize_report(domains, 0, failures, cfg);
         }
     };
@@ -270,6 +276,7 @@ pub fn verify_ptx(
                 e.message,
                 BTreeMap::new(),
             );
+            abort_unverified_domains(&mut domains, dom);
             return finalize_report(domains, 0, failures, cfg);
         }
     };
@@ -279,15 +286,17 @@ pub fn verify_ptx(
     {
         Ok(obs) => obs,
         Err(v) => {
+            let dom = Domain::from(v.domain);
             record_failure(
                 &mut domains,
                 &mut failures,
-                Domain::from(v.domain),
+                dom,
                 format!("{:?}", v.kind),
                 lowered.origins.source_line(v.site_id),
                 describe_violation(v.kind),
                 BTreeMap::new(),
             );
+            abort_unverified_domains(&mut domains, dom);
             return finalize_report(domains, 0, failures, cfg);
         }
     };
@@ -295,7 +304,6 @@ pub fn verify_ptx(
     // 5. Discharge all certified `ArithObligation`s under configured SMT mode (`Z3 ∧ CVC5`).
     let smt_ctx = ObligationContext {
         var_table: &lowered.var_table,
-        buffer_elem_bytes: &lowered.buffer_elem_bytes,
         region_limits: &lowered.region_limits,
         mode: cfg.solver_mode,
         timeout_ms: cfg.timeout_ms,
@@ -471,6 +479,16 @@ fn record_inconclusive(
     });
 }
 
+fn abort_unverified_domains(domains: &mut BTreeMap<Domain, DomainStatus>, failing_domain: Domain) {
+    for (&d, st) in domains.iter_mut() {
+        if d == failing_domain {
+            *st = DomainStatus::Fail;
+        } else if *st == DomainStatus::Pass {
+            *st = DomainStatus::Skipped;
+        }
+    }
+}
+
 fn finalize_report(
     domains: BTreeMap<Domain, DomainStatus>,
     obligations_checked: usize,
@@ -479,12 +497,14 @@ fn finalize_report(
 ) -> VerifyReport {
     let mut has_fail = false;
     let mut has_inconclusive = false;
+    let has_prereq_failure = !failures.is_empty();
     for (&d, &st) in &domains {
         if !cfg.required_domains.contains(&d) {
             continue;
         }
         match st {
             DomainStatus::Fail => has_fail = true,
+            DomainStatus::Skipped if has_prereq_failure => has_fail = true,
             DomainStatus::Inconclusive => has_inconclusive = true,
             DomainStatus::Pass | DomainStatus::Skipped => {}
         }
@@ -549,9 +569,15 @@ fn describe_violation(kind: ViolationKind) -> String {
         ViolationKind::UnknownBufferParam => {
             "global memory access does not derive from a declared buffer param"
         }
+        ViolationKind::DuplicateBufferId => {
+            "launch contract declares duplicate buffer IDs"
+        }
+        ViolationKind::WritableBufferAlias => {
+            "launch contract aliases a writable buffer across multiple entry parameters"
+        }
         ViolationKind::ReadOnlyBufferWrite => "store targets a read-only (`in`) buffer parameter",
         ViolationKind::IncompatibleGlobalView => {
-            "writable global buffer mixes incompatible tensor-map ranks or non-2D TMA and 2D scalar views"
+            "global buffer access or tensor-map rank disagrees with declared buffer dimensions"
         }
         ViolationKind::MissingNullSlotExpression => {
             "write to null_slot_protected buffer lacks an extractable slot expression"
@@ -638,13 +664,16 @@ fn describe_obligation(
             .unwrap_or_else(|| format!("buf#{id}"))
     };
     match ob {
-        ArithObligation::GlobalInBounds2D {
+        ArithObligation::GlobalInBounds {
             site_id, buf_id, ..
         } => (
             Domain::Memory,
-            "GlobalInBounds2D",
+            "GlobalInBounds",
             origins.source_line(*site_id),
-            format!("2D global access on `{}` may exceed bounds", bname(*buf_id)),
+            format!(
+                "global access on `{}` may exceed tensor bounds",
+                bname(*buf_id)
+            ),
         ),
         ArithObligation::U32OffsetNoOverflow {
             site_id, buf_id, ..
@@ -749,32 +778,6 @@ fn describe_obligation(
                 bname(*buf_id)
             ),
         ),
-        ArithObligation::GlobalBoxDisjoint {
-            site_id,
-            buf_id,
-            is_waw,
-            ..
-        } => (
-            Domain::Memory,
-            "GlobalBoxDisjoint",
-            origins.source_line(*site_id),
-            format!(
-                "concurrent N-D/TMA {} accesses on `{}` may overlap across threads/CTAs",
-                if *is_waw { "write-write" } else { "read-write" },
-                bname(*buf_id)
-            ),
-        ),
-        ArithObligation::GlobalBoxInBounds {
-            site_id, buf_id, ..
-        } => (
-            Domain::Memory,
-            "GlobalBoxInBounds",
-            origins.source_line(*site_id),
-            format!(
-                "N-D/TMA access on `{}` may access outside tensor bounds",
-                bname(*buf_id)
-            ),
-        ),
         ArithObligation::ClusterRankInBounds {
             site_id,
             cluster_ctas,
@@ -864,24 +867,13 @@ fn walk_stmts(
     for st in stmts {
         match st {
             CoreStmt::Inst { inst, .. } => match inst {
-                CoreInst::GlobalLoad { buf_id, .. }
-                | CoreInst::GlobalLoadNd { buf_id, .. }
-                | CoreInst::CpAsync { buf_id, .. } => {
+                CoreInst::GlobalLoad { buf_id, .. } | CoreInst::CpAsync { buf_id, .. } => {
                     read_bufs.insert(*buf_id);
                 }
-                CoreInst::GlobalStore { buf_id, .. } => {
-                    written_bufs.insert(*buf_id);
-                }
-                CoreInst::GlobalStoreNd {
-                    buf_id, nd_atomic, ..
-                } => {
-                    if nd_atomic.is_some() {
+                CoreInst::GlobalStore { buf_id, atomic, .. } => {
+                    if atomic.is_some() {
                         read_bufs.insert(*buf_id);
                     }
-                    written_bufs.insert(*buf_id);
-                }
-                CoreInst::GlobalAtomic { buf_id, .. } => {
-                    read_bufs.insert(*buf_id);
                     written_bufs.insert(*buf_id);
                 }
                 CoreInst::TmaLoad { span, .. } => {
@@ -908,5 +900,133 @@ fn walk_stmts(
                 walk_stmts(body, tmap_to_buf, read_bufs, written_bufs);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spec::{
+        BufferAccess, DimBound, LaunchBinding, NumericsMode, NumericsPolicy, OpSpec, ParamSpec,
+        PointwiseOp, SpecDType, TensorNode,
+    };
+
+    fn minimal_spec_and_launch() -> (OpSpec, LaunchBinding) {
+        let mut dims = BTreeMap::new();
+        dims.insert(
+            "N".to_string(),
+            DimBound {
+                min: Some(32),
+                max: Some(32),
+                eq: Some(32),
+                multiple_of: None,
+            },
+        );
+        let spec = OpSpec {
+            op_name: "copy_unit".to_string(),
+            dims,
+            params: vec![
+                ParamSpec::Buffer {
+                    name: "x".to_string(),
+                    dtype: SpecDType::F32,
+                    shape: vec!["N".to_string()],
+                    access: BufferAccess::In,
+                    null_slot_protected: false,
+                    elem_invariant: None,
+                    value_range: None,
+                    tolerance: None,
+                },
+                ParamSpec::Buffer {
+                    name: "y".to_string(),
+                    dtype: SpecDType::F32,
+                    shape: vec!["N".to_string()],
+                    access: BufferAccess::Out,
+                    null_slot_protected: false,
+                    elem_invariant: None,
+                    value_range: None,
+                    tolerance: None,
+                },
+            ],
+            math: vec![TensorNode::Pointwise {
+                out: "y".to_string(),
+                func: PointwiseOp::Neg,
+                inputs: vec!["x".to_string()],
+                const_f64: None,
+            }],
+            numerics: NumericsPolicy {
+                mode: NumericsMode::ExactBitwise,
+                min_acc_dtype: SpecDType::F32,
+                require_finite: true,
+                tolerance: None,
+            },
+        };
+        let launch = LaunchBinding {
+            entry: "k_copy".to_string(),
+            target_sm: "sm_120a".to_string(),
+            cuda_minor_version: 130,
+            block: [32, 1, 1],
+            grid: ["1".to_string(), "1".to_string(), "1".to_string()],
+            static_smem_bytes: 0,
+            dynamic_smem_bytes: 0,
+            max_smem_limit: 98304,
+            cluster_ctas: 1,
+            non_portable_cluster_optin: false,
+            pdl: false,
+            pdl_dependent: Vec::new(),
+            arg_map: Vec::new(),
+            tensor_maps: BTreeMap::new(),
+        };
+        (spec, launch)
+    }
+
+    #[test]
+    fn early_abort_fails_closed_when_required_domains_omit_failing_stage() {
+        let (spec, launch) = minimal_spec_and_launch();
+        assert!(spec.validate().is_ok(), "base spec must be valid");
+        let cfg = VerifyConfig {
+            solver_mode: SolverMode::Z3,
+            timeout_ms: 2000,
+            required_domains: BTreeSet::from([Domain::Memory]),
+        };
+
+        // 1. Invalid PTX (Contract failure) with `--require memory`: must FAIL with memory=Skipped.
+        let r_parse = verify_ptx("not valid ptx at all {{{", &spec, &launch, &cfg);
+        assert_eq!(r_parse.verdict, Verdict::Fail);
+        assert_eq!(r_parse.domain_status(Domain::Contract), DomainStatus::Fail);
+        assert_eq!(r_parse.domain_status(Domain::Memory), DomainStatus::Skipped);
+        assert_eq!(r_parse.failures[0].code, "PtxParseError");
+
+        // 2. Invalid OpSpec (Contract failure) with `--require memory`: must FAIL with memory=Skipped.
+        let mut bad_spec = spec.clone();
+        bad_spec.op_name.clear();
+        let r_spec = verify_ptx("", &bad_spec, &launch, &cfg);
+        assert_eq!(r_spec.verdict, Verdict::Fail);
+        assert_eq!(r_spec.domain_status(Domain::Contract), DomainStatus::Fail);
+        assert_eq!(r_spec.domain_status(Domain::Memory), DomainStatus::Skipped);
+        assert_eq!(r_spec.failures[0].code, "InvalidOpSpec");
+
+        // 3. Sync-failing VC generation (divergent bar.sync) with `--require memory`: must FAIL
+        //    with sync=Fail and memory=Skipped, never Pass.
+        let div_bar_ptx = "\
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry k_copy(.param .u64 x, .param .u64 y)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<2>;
+    mov.u32 %r0, %tid.x;
+    setp.lt.u32 %p0, %r0, 16;
+    @!%p0 bra L_END;
+    bar.sync 0;
+L_END:
+    ret;
+}
+";
+        let r_sync = verify_ptx(div_bar_ptx, &spec, &launch, &cfg);
+        assert_eq!(r_sync.verdict, Verdict::Fail);
+        assert_eq!(r_sync.domain_status(Domain::Sync), DomainStatus::Fail);
+        assert_eq!(r_sync.domain_status(Domain::Memory), DomainStatus::Skipped);
+        assert_eq!(r_sync.failures[0].code, "BarrierDivergence");
     }
 }

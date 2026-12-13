@@ -1,13 +1,18 @@
 //! Tag-free N-D symbolic tensor expression IR (`TensorExpr`), integer index algebra (`IdxExpr`),
 //! exact algebraic scalar constants (`ScalarConst`), and recorded store descriptors.
 
+use crate::hw_numerics::Dy;
 use crate::ptx::VarTable;
 use crate::ptx::sym::VarUniformity;
 use crate::spec::{BlockQuantFormat, SpecDType};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use verikernel_core::algebra::{
+    idx_expr_in_mod_range, simplify_idx_floor_div, simplify_idx_floor_mod,
+};
 use verikernel_core::ir::{CmpOp, LinearCmp, LinearExpr, LinearTerm, VarScope};
+use verikernel_core::linear::VarIntervalBound;
 
 /// Atomic integer index sub-expression appearing inside an affine [`IdxExpr`].
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -219,118 +224,142 @@ impl IdxExpr {
         cur
     }
 
-    /// Euclidean floor division `floor(self / divisor)` for `divisor > 0`, factoring out
-    /// exact multiples of `divisor` and collapsing nested divisions `floordiv(floordiv(x, d1), d2)`.
-    pub fn floor_div(&self, divisor: i64) -> Self {
+    /// Interns `self` into a verified [`LinearExpr`] together with its atom table and sound
+    /// static bounds (from `FloorMod` ranges and optional `VarTable` bounds).
+    fn to_core_idx(
+        &self,
+        vars: Option<&VarTable>,
+    ) -> (LinearExpr, Vec<IdxAtom>, Vec<VarIntervalBound>) {
+        let mut atoms = Vec::with_capacity(self.terms.len());
+        let mut terms = Vec::with_capacity(self.terms.len());
+        let mut bounds = Vec::new();
+        for (atom, &coeff) in &self.terms {
+            let Ok(var_id) = u32::try_from(atoms.len()) else {
+                break;
+            };
+            atoms.push(atom.clone());
+            terms.push(LinearTerm {
+                coeff,
+                var_id,
+                scope: VarScope::ThreadLocal,
+            });
+            let bound = match atom {
+                IdxAtom::FloorMod(_, m) if *m > 0 => Some((0, *m - 1)),
+                IdxAtom::Var(vid) => vars
+                    .and_then(|vt| vt.get(*vid))
+                    .and_then(|info| info.min_val.zip(info.max_val)),
+                IdxAtom::FloorDiv(inner, d) if *d > 0 => vars
+                    .and_then(|vt| inner.static_bounds(vt))
+                    .map(|(lo, hi)| (lo.div_euclid(*d), hi.div_euclid(*d))),
+                _ => None,
+            };
+            if let Some((lo, hi)) = bound
+                && lo <= hi
+            {
+                bounds.push(VarIntervalBound {
+                    var_id,
+                    scope: VarScope::ThreadLocal,
+                    lo,
+                    hi,
+                });
+            }
+        }
+        (
+            LinearExpr {
+                terms,
+                constant: self.constant,
+            },
+            atoms,
+            bounds,
+        )
+    }
+
+    fn from_core_idx(core: &LinearExpr, atoms: &[IdxAtom]) -> Self {
+        let mut terms = BTreeMap::new();
+        for t in &core.terms {
+            if t.coeff == 0 {
+                continue;
+            }
+            if let Some(atom) = atoms.get(t.var_id as usize) {
+                let entry = terms.entry(atom.clone()).or_insert(0i64);
+                *entry = entry.saturating_add(t.coeff);
+            }
+        }
+        terms.retain(|_, c| *c != 0);
+        Self {
+            terms,
+            constant: core.constant,
+        }
+    }
+
+    fn floor_div_core(&self, divisor: i64, vars: Option<&VarTable>) -> Self {
         if divisor <= 0 {
             return Self::atom(IdxAtom::FloorDiv(Box::new(self.clone()), divisor));
         }
         if divisor == 1 {
             return self.clone();
         }
-        if let Some(c) = self.as_const() {
-            return Self::constant(c.div_euclid(divisor));
-        }
-
-        // Pull out every term whose coefficient is divisible by `divisor`, plus `constant.div_euclid(divisor)`.
-        let mut q_terms = BTreeMap::new();
-        let mut rem_terms = BTreeMap::new();
-        for (atom, &coeff) in &self.terms {
-            let q = coeff.div_euclid(divisor);
-            let r = coeff.rem_euclid(divisor);
-            if q != 0 {
-                q_terms.insert(atom.clone(), q);
+        let (core, atoms, bounds) = self.to_core_idx(vars);
+        if let Some((q_core, r_core)) = simplify_idx_floor_div(&core, divisor, &bounds) {
+            let acc = Self::from_core_idx(&q_core, &atoms);
+            if idx_expr_in_mod_range(&r_core, divisor, &bounds) {
+                return acc;
             }
-            if r != 0 {
-                rem_terms.insert(atom.clone(), r);
+            let rem = Self::from_core_idx(&r_core, &atoms);
+            if rem.terms.is_empty() && rem.constant >= 0 && rem.constant < divisor {
+                return acc;
             }
+            // Collapse `floordiv(floordiv(x, d1), d2) -> floordiv(x, d1 * d2)` when `rem` is a bare `FloorDiv`.
+            if rem.constant == 0
+                && rem.terms.len() == 1
+                && let Some((IdxAtom::FloorDiv(inner, d1), 1)) = rem.terms.iter().next()
+                && *d1 > 0
+                && let Some(prod) = d1.checked_mul(divisor)
+            {
+                return acc.add(&inner.floor_div_core(prod, vars));
+            }
+            return acc.add(&Self::atom(IdxAtom::FloorDiv(Box::new(rem), divisor)));
         }
-        let q_const = self.constant.div_euclid(divisor);
-        let rem_const = self.constant.rem_euclid(divisor);
-        let mut acc = Self {
-            terms: q_terms,
-            constant: q_const,
-        };
-
-        if rem_terms.is_empty() {
-            // `0 <= rem_const < divisor`, so `floordiv(rem_const, divisor) == 0`.
-            return acc;
-        }
-
-        // Collapse `floordiv(floordiv(x, d1), d2) -> floordiv(x, d1 * d2)` when `rem` is a bare `FloorDiv`.
-        if rem_const == 0
-            && rem_terms.len() == 1
-            && let Some((IdxAtom::FloorDiv(inner, d1), 1)) = rem_terms.iter().next()
-            && *d1 > 0
-            && let Some(prod) = d1.checked_mul(divisor)
-        {
-            return acc.add(&inner.floor_div(prod));
-        }
-
-        // Simplify `floordiv(floormod(x, m), divisor)` if `m <= divisor`: always 0!
-        if rem_const == 0
-            && rem_terms.len() == 1
-            && let Some((IdxAtom::FloorMod(_, m), 1)) = rem_terms.iter().next()
-            && *m > 0
-            && *m <= divisor
-        {
-            return acc;
-        }
-
-        let rem = Self {
-            terms: rem_terms,
-            constant: rem_const,
-        };
-        acc = acc.add(&Self::atom(IdxAtom::FloorDiv(Box::new(rem), divisor)));
-        acc
+        Self::atom(IdxAtom::FloorDiv(Box::new(self.clone()), divisor))
     }
 
-    /// Euclidean remainder `self mod divisor` in `[0, divisor)` for `divisor > 0`, dropping
-    /// terms divisible by `divisor`.
-    pub fn floor_mod(&self, divisor: i64) -> Self {
+    fn floor_mod_core(&self, divisor: i64, vars: Option<&VarTable>) -> Self {
         if divisor <= 0 {
             return Self::atom(IdxAtom::FloorMod(Box::new(self.clone()), divisor));
         }
         if divisor == 1 {
             return Self::zero();
         }
-        if let Some(c) = self.as_const() {
-            return Self::constant(c.rem_euclid(divisor));
-        }
-
-        let mut rem_terms = BTreeMap::new();
-        for (atom, &coeff) in &self.terms {
-            let r = coeff.rem_euclid(divisor);
-            if r != 0 {
-                rem_terms.insert(atom.clone(), r);
+        let (core, atoms, bounds) = self.to_core_idx(vars);
+        if let Some((r_core, exact)) = simplify_idx_floor_mod(&core, divisor, &bounds) {
+            let rem = Self::from_core_idx(&r_core, &atoms);
+            if exact {
+                return rem;
             }
-        }
-        let rem_const = self.constant.rem_euclid(divisor);
-        if rem_terms.is_empty() {
-            return Self::constant(rem_const);
-        }
-
-        // Collapse `floormod(floormod(x, m), divisor)` when `m > 0`:
-        // - if `m <= divisor`, `0 <= x mod m < m <= divisor`, so result is `x mod m`;
-        // - if `m % divisor == 0`, `(x mod m) mod divisor == x mod divisor`.
-        if rem_const == 0
-            && rem_terms.len() == 1
-            && let Some((IdxAtom::FloorMod(inner, m), 1)) = rem_terms.iter().next()
-            && *m > 0
-        {
-            if *m <= divisor {
-                return Self::atom(IdxAtom::FloorMod(inner.clone(), *m));
+            // Collapse `floormod(floormod(x, m), divisor)` when `m > 0` and `m % divisor == 0`.
+            if rem.constant == 0
+                && rem.terms.len() == 1
+                && let Some((IdxAtom::FloorMod(inner, m), 1)) = rem.terms.iter().next()
+                && *m > 0
+                && *m % divisor == 0
+            {
+                return inner.floor_mod_core(divisor, vars);
             }
-            if *m % divisor == 0 {
-                return inner.floor_mod(divisor);
-            }
+            return Self::atom(IdxAtom::FloorMod(Box::new(rem), divisor));
         }
+        Self::atom(IdxAtom::FloorMod(Box::new(self.clone()), divisor))
+    }
 
-        let rem = Self {
-            terms: rem_terms,
-            constant: rem_const,
-        };
-        Self::atom(IdxAtom::FloorMod(Box::new(rem), divisor))
+    /// Euclidean floor division `floor(self / divisor)` for `divisor > 0`, delegating Euclidean
+    /// quotient/remainder splitting and range-collapse to the verified core simplifier.
+    pub fn floor_div(&self, divisor: i64) -> Self {
+        self.floor_div_core(divisor, None)
+    }
+
+    /// Euclidean remainder `self mod divisor` in `[0, divisor)` for `divisor > 0`, delegating
+    /// Euclidean modular reduction and range-collapse to the verified core simplifier.
+    pub fn floor_mod(&self, divisor: i64) -> Self {
+        self.floor_mod_core(divisor, None)
     }
 
     pub fn subst_bound(&self, bound_id: u32, repl: &IdxExpr) -> Self {
@@ -503,7 +532,7 @@ impl IdxExpr {
     /// Euclidean floor division using `VarTable` static bounds so any remainder expression bounded
     /// strictly inside `[0, divisor)` collapses directly to `0`.
     pub fn floor_div_with_vars(&self, divisor: i64, vars: &VarTable) -> Self {
-        let base = self.floor_div(divisor);
+        let base = self.floor_div_core(divisor, Some(vars));
         if divisor <= 1 {
             return base;
         }
@@ -528,7 +557,7 @@ impl IdxExpr {
     /// Euclidean remainder using `VarTable` static bounds so any remainder expression bounded
     /// inside a single `[k*d, (k+1)*d)` bucket collapses directly to `inner - k*d`.
     pub fn floor_mod_with_vars(&self, divisor: i64, vars: &VarTable) -> Self {
-        let base = self.floor_mod(divisor);
+        let base = self.floor_mod_core(divisor, Some(vars));
         if divisor <= 1 {
             return base;
         }
@@ -929,7 +958,7 @@ pub enum ExactAlg {
     Ln2,
 }
 
-fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+pub(super) fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         let t = a % b;
         a = b;
@@ -1063,23 +1092,9 @@ impl ScalarConst {
     /// (including `-0.0` vs `+0.0`) while decoding its exact dyadic rational value.
     pub fn from_f32(f: f32) -> Self {
         let bits = f.to_bits();
-        let sign = (bits >> 31) != 0;
-        let exp = ((bits >> 23) & 0xff) as i32;
-        let frac = bits & 0x7f_ffff;
-        let exact = if exp == 255 {
-            ExactAlg::Dyadic { num: 0, shift: 0 }
-        } else if exp == 0 {
-            if frac == 0 {
-                ExactAlg::Dyadic { num: 0, shift: 0 }
-            } else {
-                let sig = i128::from(frac);
-                let signed = if sign { -sig } else { sig };
-                ExactAlg::normalized_dyadic(signed, -149)
-            }
-        } else {
-            let sig = i128::from(frac | 0x80_0000);
-            let signed = if sign { -sig } else { sig };
-            ExactAlg::normalized_dyadic(signed, exp - 150)
+        let exact = match Dy::from_f32_bits(bits) {
+            Some(d) => ExactAlg::normalized_dyadic(d.m, d.e as i32),
+            None => ExactAlg::Dyadic { num: 0, shift: 0 },
         };
         Self {
             f32_bits: bits,
@@ -1090,24 +1105,9 @@ impl ScalarConst {
     /// Constructs a `ScalarConst` from an IEEE-754 `f64`, decoding its exact dyadic value.
     pub fn from_f64(f: f64) -> Self {
         let f32_bits = (f as f32).to_bits();
-        let bits = f.to_bits();
-        let sign = (bits >> 63) != 0;
-        let exp = ((bits >> 52) & 0x7ff) as i32;
-        let frac = bits & 0x000f_ffff_ffff_ffff;
-        let exact = if exp == 2047 {
-            ExactAlg::Dyadic { num: 0, shift: 0 }
-        } else if exp == 0 {
-            if frac == 0 {
-                ExactAlg::Dyadic { num: 0, shift: 0 }
-            } else {
-                let sig = i128::from(frac);
-                let signed = if sign { -sig } else { sig };
-                ExactAlg::normalized_dyadic(signed, -1074)
-            }
-        } else {
-            let sig = i128::from(frac | (1u64 << 52));
-            let signed = if sign { -sig } else { sig };
-            ExactAlg::normalized_dyadic(signed, exp - 1075)
+        let exact = match Dy::from_f64_bits(f.to_bits()) {
+            Some(d) => ExactAlg::normalized_dyadic(d.m, d.e as i32),
+            None => ExactAlg::Dyadic { num: 0, shift: 0 },
         };
         Self { f32_bits, exact }
     }

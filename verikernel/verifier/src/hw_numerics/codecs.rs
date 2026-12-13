@@ -412,6 +412,18 @@ pub fn ue4m3_to_f32(byte: u8) -> f32 {
     e4m3_to_f32(u)
 }
 
+/// Encodes a non-negative `f32` to unsigned `ue4m3` (RN, saturating to max finite `0x7e`, `0x7f` for NaN).
+#[must_use]
+pub fn f32_to_ue4m3_rn_sat(v: f32) -> u8 {
+    if v.is_nan() {
+        return 0x7f;
+    }
+    if v <= 0.0 {
+        return 0x00;
+    }
+    f32_to_e4m3_rn_satfinite(v) & 0x7f
+}
+
 /// Decodes an unsigned `ue8m0` scale byte (`MXFP8` `scale_vec::1X`) to `f32`.
 /// Crucially: `raw == 0` represents `2^-127` (`0x0040_0000` in IEEE-754 f32!), NOT `0.0`;
 /// `raw in 1..=254` represents `2^(raw - 127)`; `raw == 255` represents NaN.
@@ -644,6 +656,51 @@ pub fn bf16x2_fma(a: u32, b: u32, c: u32) -> u32 {
             .mul_add(bf16_to_f32((b >> 16) as u16), bf16_to_f32((c >> 16) as u16)),
     );
     u32::from(lo) | (u32::from(hi) << 16)
+}
+
+/// High-precision pure-std error function `erf(x)` accurate to `< 1e-15` across `(-inf, +inf)`.
+#[must_use]
+pub fn erf_f64(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    let sign = if x.is_sign_negative() { -1.0 } else { 1.0 };
+    let ax = x.abs();
+    if ax == 0.0 {
+        return x;
+    }
+    if ax >= 6.0 {
+        return sign;
+    }
+    if ax < 3.5 {
+        // Positive-term confluent hypergeometric expansion (zero subtractive cancellation):
+        // erf(ax) = (2 / sqrt(pi)) * exp(-ax^2) * sum_{n=0..} (2^n * ax^(2n+1)) / (2n+1)!!
+        let x2 = ax * ax;
+        let two_x2 = 2.0 * x2;
+        let mut term = ax;
+        let mut sum = ax;
+        let mut denom = 1.0;
+        for _ in 0..160 {
+            denom += 2.0;
+            term *= two_x2 / denom;
+            let next = sum + term;
+            if next == sum {
+                break;
+            }
+            sum = next;
+        }
+        sign * (std::f64::consts::FRAC_2_SQRT_PI * (-x2).exp() * sum).min(1.0)
+    } else {
+        // Laplace continued fraction for erfc(ax):
+        // erfc(ax) = (1 / sqrt(pi)) * exp(-ax^2) / (ax + (1/2)/(ax + (2/2)/(ax + ...)))
+        let mut cf = 0.0f64;
+        for n in (1..=48).rev() {
+            cf = (0.5 * (n as f64)) / (ax + cf);
+        }
+        let inv_sqrt_pi = 0.5 * std::f64::consts::FRAC_2_SQRT_PI;
+        let erfc = inv_sqrt_pi * (-(ax * ax)).exp() / (ax + cf);
+        sign * (1.0 - erfc)
+    }
 }
 
 #[cfg(test)]

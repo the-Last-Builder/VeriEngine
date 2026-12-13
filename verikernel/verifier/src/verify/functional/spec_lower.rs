@@ -228,7 +228,7 @@ impl<'a> SpecLowerCtx<'a> {
         let adapted: Vec<IdxExpr> = if let Some(inf) = self.shapes.get(out_name) {
             if dst_coords.len() == inf.dims.len() {
                 dst_coords.to_vec()
-            } else if inf.from_legacy_reduce_1d && inf.dims.len() == 1 && dst_coords.len() == 2 {
+            } else if inf.axis0_broadcast_1d && inf.dims.len() == 1 && dst_coords.len() == 2 {
                 vec![dst_coords[0].clone()]
             } else if port == Some(OutputPort::TensorScale)
                 && inf.dims.len() == dst_coords.len() + 1
@@ -547,7 +547,7 @@ impl<'a> SpecLowerCtx<'a> {
             .ok_or_else(|| format!("unknown input shape `{inp_name}`"))?;
         let out_rank = dst_coords.len();
         let in_rank = in_sh.dims.len();
-        if out_rank == 2 && in_rank == 1 && in_sh.from_legacy_reduce_1d {
+        if out_rank == 2 && in_rank == 1 && in_sh.axis0_broadcast_1d {
             let d0 = in_sh.dims[0].simplify(&self.spec.dims);
             return Ok(if d0 == ShapeDimExpr::Const(1) {
                 vec![IdxExpr::zero()]

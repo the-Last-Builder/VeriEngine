@@ -147,7 +147,7 @@ fn cli_verify_passes_flagship_fails_mutated_and_formats_invalid_require() {
     let bad_req_json: serde_json::Value =
         serde_json::from_slice(&bad_req.stdout).expect("valid JSON on invalid --require");
     assert_eq!(bad_req_json["verdict"], "FAIL");
-    assert_eq!(bad_req_json["failures"][0]["code"], "invalid_cli_arg");
+    assert_eq!(bad_req_json["failures"][0]["code"], "InvalidCliArg");
 
     // 4. Mutated buggy PTX -> FAIL (exit 1) in both text and JSON.
     let tmp = temp_dir("verify-fail");
@@ -443,7 +443,169 @@ fn cli_compile_emits_verified_cubin_splices_makos_and_stages_atomically() {
             serde_json::from_slice(&out_g3.stdout).expect("valid gate3 fail JSON");
         assert_eq!(g3_json["verdict"], "FAIL");
         assert!(g3_json["cubin"].is_null());
-        assert!(g3_json["compile_error"].is_string());
+        assert!(g3_json.get("compile_error").is_none());
+        let g3_failures = g3_json["failures"].as_array().expect("failures array");
+        assert!(
+            !g3_failures.is_empty(),
+            "FAIL compile JSON must always populate failures"
+        );
+        assert_eq!(g3_failures[0]["code"], "MakosAdapterError");
+        assert!(
+            !g3_failures[0]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty()
+        );
+
+        // 3c. Gate 3 failure in text mode emits uniform 6-field `failure · ... · witness=none · ... · 0ms`.
+        let out_g3_text = Command::new(cli_bin())
+            .args([
+                "compile",
+                "--ptx",
+                fdir.join("kernel.ptx").to_str().expect("utf8"),
+                "--spec",
+                fdir.join("spec.json").to_str().expect("utf8"),
+                "--launch",
+                fdir.join("launch.json").to_str().expect("utf8"),
+                "--out-cubin",
+                out_cubin.to_str().expect("utf8"),
+                "--out-candidate",
+                out_cand.to_str().expect("utf8"),
+                "--op",
+                "",
+            ])
+            .output()
+            .expect("run verikernel compile gate3 fail text");
+        assert_eq!(out_g3_text.status.code(), Some(1));
+        let g3_stdout = String::from_utf8_lossy(&out_g3_text.stdout);
+        let g3_fail_line = g3_stdout
+            .lines()
+            .find(|l| l.starts_with("failure · "))
+            .expect("expected failure fact line in Gate 3 text output");
+        assert!(
+            g3_fail_line.contains(
+                "failure · domain=contract · code=MakosAdapterError · line=0 · witness=none · message="
+            ) && g3_fail_line.ends_with(" · 0ms"),
+            "unexpected Gate 3 failure line:\n{g3_stdout}"
+        );
+        assert!(
+            g3_stdout
+                .lines()
+                .last()
+                .expect("verdict")
+                .starts_with("FAIL · ")
+        );
+
+        // 3d. Gate 2 failure (`PtxasCompileError`) in BOTH text mode and `--json` mode:
+        // placing `--out-cubin` beneath a regular file forces Gate 2 staging failure after Gate 1 PASS.
+        let file_blocker = tmp.join("not_a_dir");
+        fs::write(&file_blocker, b"blocker").expect("write blocker file");
+        let blocked_cubin = file_blocker.join("out.cubin");
+
+        let out_g2_text = Command::new(cli_bin())
+            .args([
+                "compile",
+                "--ptx",
+                fdir.join("kernel.ptx").to_str().expect("utf8"),
+                "--spec",
+                fdir.join("spec.json").to_str().expect("utf8"),
+                "--launch",
+                fdir.join("launch.json").to_str().expect("utf8"),
+                "--out-cubin",
+                blocked_cubin.to_str().expect("utf8"),
+            ])
+            .output()
+            .expect("run verikernel compile gate2 fail text");
+        assert_eq!(out_g2_text.status.code(), Some(1));
+        let g2_stdout = String::from_utf8_lossy(&out_g2_text.stdout);
+        let g2_fail_line = g2_stdout
+            .lines()
+            .find(|l| l.starts_with("failure · "))
+            .expect("expected failure fact line in Gate 2 text output");
+        assert!(
+            g2_fail_line.contains(
+                "failure · domain=contract · code=PtxasCompileError · line=0 · witness=none · message="
+            ) && g2_fail_line.ends_with(" · 0ms"),
+            "unexpected Gate 2 failure line:\n{g2_stdout}"
+        );
+
+        let out_g2_json = Command::new(cli_bin())
+            .args([
+                "compile",
+                "--ptx",
+                fdir.join("kernel.ptx").to_str().expect("utf8"),
+                "--spec",
+                fdir.join("spec.json").to_str().expect("utf8"),
+                "--launch",
+                fdir.join("launch.json").to_str().expect("utf8"),
+                "--out-cubin",
+                blocked_cubin.to_str().expect("utf8"),
+                "--json",
+            ])
+            .output()
+            .expect("run verikernel compile gate2 fail json");
+        assert_eq!(out_g2_json.status.code(), Some(1));
+        let g2_json: serde_json::Value =
+            serde_json::from_slice(&out_g2_json.stdout).expect("valid gate2 fail JSON");
+        assert_eq!(g2_json["verdict"], "FAIL");
+        assert!(g2_json["cubin"].is_null());
+        let g2_failures = g2_json["failures"].as_array().expect("failures array");
+        assert!(!g2_failures.is_empty());
+        assert_eq!(g2_failures[0]["code"], "PtxasCompileError");
+
+        // 3e. Gate 3 commit rollback: when `--out-candidate` is an existing directory so
+        //     `fs::rename(&tmp_cand, &final_cand)` fails after `fs::rename(&tmp_cubin, &out_cubin)`,
+        //     both pre-existing sentinel cubins and fresh absent cubins must be rolled back cleanly.
+        let cand_dir_blocker = tmp.join("cand_is_a_dir");
+        fs::create_dir_all(&cand_dir_blocker).expect("create candidate dir blocker");
+        let out_g3_rollback_sentinel = Command::new(cli_bin())
+            .args([
+                "compile",
+                "--ptx",
+                fdir.join("kernel.ptx").to_str().expect("utf8"),
+                "--spec",
+                fdir.join("spec.json").to_str().expect("utf8"),
+                "--launch",
+                fdir.join("launch.json").to_str().expect("utf8"),
+                "--out-cubin",
+                out_cubin.to_str().expect("utf8"),
+                "--out-candidate",
+                cand_dir_blocker.to_str().expect("utf8"),
+                "--op",
+                "proj_gemv",
+            ])
+            .output()
+            .expect("run verikernel compile gate3 rename rollback with sentinel");
+        assert_eq!(out_g3_rollback_sentinel.status.code(), Some(1));
+        assert_eq!(
+            fs::read(&out_cubin).expect("sentinel cubin restored after candidate rename failure"),
+            sentinel
+        );
+
+        let fresh_cubin = tmp.join("fresh_uncommitted.cubin");
+        let out_g3_rollback_fresh = Command::new(cli_bin())
+            .args([
+                "compile",
+                "--ptx",
+                fdir.join("kernel.ptx").to_str().expect("utf8"),
+                "--spec",
+                fdir.join("spec.json").to_str().expect("utf8"),
+                "--launch",
+                fdir.join("launch.json").to_str().expect("utf8"),
+                "--out-cubin",
+                fresh_cubin.to_str().expect("utf8"),
+                "--out-candidate",
+                cand_dir_blocker.to_str().expect("utf8"),
+                "--op",
+                "proj_gemv",
+            ])
+            .output()
+            .expect("run verikernel compile gate3 rename rollback on fresh cubin");
+        assert_eq!(out_g3_rollback_fresh.status.code(), Some(1));
+        assert!(
+            !fresh_cubin.exists(),
+            "fresh cubin must be removed on candidate commit failure"
+        );
     }
 
     let _ = fs::remove_dir_all(&tmp);
@@ -515,4 +677,98 @@ fn makos_adapter_follows_exact_ptx_abi_order_arg_map_zero_and_omitted_spec_param
     let base = base_gemv_graph("proj_gemv", DType::BF16, 32);
     let _ =
         apply_patch(&base, &cand.op, &cand.patch).expect("reordered OpCandidate splices cleanly");
+}
+
+#[test]
+fn cli_usage_errors_exit_fail_with_structured_protocol_and_help_exits_zero() {
+    // 1. Unknown CLI flag with `--json` MUST exit 1 (FAIL), NOT clap's 2 (INCONCLUSIVE),
+    //    and emit valid JSON with `verdict == "FAIL"` and `code == "InvalidCliArg"`.
+    let bad_flag_json = Command::new(cli_bin())
+        .args(["verify", "--nonexistent-flag", "--json"])
+        .output()
+        .expect("run verikernel verify --nonexistent-flag --json");
+    assert_eq!(
+        bad_flag_json.status.code(),
+        Some(1),
+        "bad CLI flag must exit 1 (FAIL), not 2 (INCONCLUSIVE); stdout={}",
+        String::from_utf8_lossy(&bad_flag_json.stdout)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&bad_flag_json.stdout)
+        .expect("bad CLI flag with --json must emit valid JSON");
+    assert_eq!(parsed["verdict"], "FAIL");
+    assert_eq!(parsed["command"], "verify");
+    assert_eq!(parsed["solver"], "none");
+    assert_eq!(parsed["failures"][0]["code"], "InvalidCliArg");
+
+    // 2. Bad CLI flag without `--json` MUST exit 1 and emit 6-field `failure · ... · witness=none · ...`.
+    let bad_flag_text = Command::new(cli_bin())
+        .args(["compile", "--bogus-flag"])
+        .output()
+        .expect("run verikernel compile --bogus-flag");
+    assert_eq!(bad_flag_text.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&bad_flag_text.stdout);
+    assert!(
+        stdout
+            .contains("failure · domain=contract · code=InvalidCliArg · line=0 · witness=none · "),
+        "expected structured 6-field failure line with witness=none:\n{stdout}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .last()
+            .expect("verdict line")
+            .starts_with("FAIL · "),
+        "expected final FAIL verdict line:\n{stdout}"
+    );
+
+    // 3. `--help` and `--version` exit 0 cleanly.
+    let help = Command::new(cli_bin())
+        .arg("--help")
+        .output()
+        .expect("run verikernel --help");
+    assert_eq!(help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("verikernel"));
+
+    let version = Command::new(cli_bin())
+        .arg("--version")
+        .output()
+        .expect("run verikernel --version");
+    assert_eq!(version.status.code(), Some(0));
+}
+
+#[test]
+fn cli_verify_require_subset_fails_closed_on_garbage_ptx() {
+    let fdir = flagship_dir("decode_gemv_bf16_pdl");
+    let tmp = temp_dir("require_subset_fail_closed");
+    let garbage_ptx = tmp.join("garbage.ptx");
+    fs::write(&garbage_ptx, "not valid ptx {{{ garbage").expect("write garbage ptx");
+
+    let out = Command::new(cli_bin())
+        .args([
+            "verify",
+            "--ptx",
+            garbage_ptx.to_str().expect("utf8"),
+            "--spec",
+            fdir.join("spec.json").to_str().expect("utf8"),
+            "--launch",
+            fdir.join("launch.json").to_str().expect("utf8"),
+            "--require",
+            "memory",
+            "--json",
+        ])
+        .output()
+        .expect("run verikernel verify --require memory on garbage ptx");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "garbage PTX with --require memory must exit 1 FAIL, stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON output");
+    assert_eq!(parsed["verdict"], "FAIL");
+    assert_eq!(parsed["domains"]["contract"], "fail");
+    assert_eq!(parsed["domains"]["memory"], "skipped");
+    assert!(!parsed["failures"].as_array().expect("failures").is_empty());
+
+    let _ = fs::remove_dir_all(&tmp);
 }
