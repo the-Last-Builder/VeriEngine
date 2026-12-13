@@ -6,14 +6,14 @@ default:
 
 # Verify every proof across all verified VeriCache crates (Z3 — fast daily check, zero rlimit).
 verify:
-    cargo verus verify --fwd-verus-args-to roots -p vericache-tokens -- -V spinoff-all
+    cargo verus verify --fwd-verus-args-to roots -p vericache-tokens -- -V spinoff-all --no-cheating
     cargo verus verify --fwd-verus-args-to roots -p vericache-kernel -- -V spinoff-all --no-cheating
     cargo verus verify --fwd-verus-args-to roots -p vericache-drivers -- -V spinoff-all
     cargo verus verify --fwd-verus-args-to roots -p vericache-drivers --features cuda,nvme,rdma -- -V spinoff-all
 
 # Verify every proof across all verified VeriCache crates using CVC5 (zero rlimit).
 verify-cvc5:
-    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p vericache-tokens -- -V cvc5 -V spinoff-all
+    cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p vericache-tokens -- -V cvc5 -V spinoff-all --no-cheating
     cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p vericache-kernel -- -V cvc5 -V spinoff-all --no-cheating
     cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p vericache-drivers -- -V cvc5 -V spinoff-all
     cargo verus verify --target-dir target/cvc5 --fwd-verus-args-to roots -p vericache-drivers --features cuda,nvme,rdma -- -V cvc5 -V spinoff-all

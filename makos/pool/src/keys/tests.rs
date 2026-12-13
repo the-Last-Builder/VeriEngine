@@ -190,20 +190,17 @@ fn probe_local_reports_dram_residency_without_data_movement() {
     let k0 = ns.derive_full_page_key(prefix_hash(&[1, 2, 3, 4]), 0);
     let k1 = ns.derive_full_page_key(prefix_hash(&[5, 6, 7, 8]), 1);
 
-    use vericache::{ArenaConfig, CacheConfig, DramTierConfig, HostBacking, HostPinning, SealMode};
+    use vericache::{ArenaConfig, CacheConfig, DramTierConfig, HostBacking, SealMode};
     let cfg = CacheConfig::multi_arena(
         0,
         vec![ArenaConfig {
             id: PAGED_ARENA,
-            name: "paged".to_owned(),
             block_size: frame_size,
             reserved_prefix_blocks: 0,
             gpu: None,
             dram: Some(DramTierConfig {
                 num_blocks: 8,
-                backing: HostBacking::Owned { alignment: 4096 },
-                pinning: HostPinning::None,
-                rdma_capable: false,
+                backing: HostBacking::Owned,
             }),
             nvme: None,
         }],

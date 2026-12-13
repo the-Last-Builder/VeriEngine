@@ -410,7 +410,7 @@ fn digest_to_object_key(bytes: [u8; 32]) -> ObjectKey {
 pub fn probe_local(cache: &VeriCache, arena: ArenaId, keys: &[ObjectKey]) -> Vec<Option<TierKind>> {
     let mut presence = Vec::with_capacity(keys.len());
     cache.locate_batch(arena, keys, &mut presence);
-    presence.into_iter().map(|p| p.hottest_local()).collect()
+    presence.into_iter().map(|p| p.hottest_live()).collect()
 }
 
 #[cfg(test)]

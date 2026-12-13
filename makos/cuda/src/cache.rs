@@ -16,8 +16,8 @@ use makos_pool::{
 };
 use vericache::{
     ArenaConfig, CacheConfig, DeviceAddr, DmaKeepAlive, DramTierConfig, ExternalDeviceSlab,
-    ExternalStream, GpuBacking, GpuDeviceConfig, GpuTierConfig, HostBacking, HostPinning,
-    NvmeBacking, NvmeHubConfig, NvmeTierConfig, PolicyConfig, RdmaHubConfig,
+    ExternalStream, GpuBacking, GpuDeviceConfig, GpuTierConfig, HostBacking, NvmeBacking,
+    NvmeTierConfig, PolicyConfig, RdmaHubConfig,
 };
 
 use crate::error::{CudaError, cache_error};
@@ -40,16 +40,8 @@ pub struct CacheSessionConfig {
     pub per_seq_nvme_frames: Option<u32>,
     /// Per-session `VeriCache` version quota carved from the process shard allocator.
     pub version_quota: u64,
-    /// Logical cluster node identifier (used when RDMA is enabled).
-    node_id: u64,
-    /// Optional IB/RoCE HCA name (e.g. `"mlx5_1"`) enabling cross-node RDMA P/D transfers.
-    rdma_device: Option<String>,
-    /// 1-based HCA port number (default `1`).
-    rdma_port: u8,
-    /// RoCE v2 GID index (default `3`).
-    rdma_gid_index: u32,
-    /// Whether GPU/DRAM slabs should be registered for RDMA when `rdma_device` is configured.
-    rdma_capable: bool,
+    /// Optional `(node_id, RdmaHubConfig)` enabling cross-node RDMA P/D transfers.
+    rdma: Option<(u64, RdmaHubConfig)>,
 }
 
 impl CacheSessionConfig {
@@ -67,11 +59,7 @@ impl CacheSessionConfig {
             nvme_frames: 0,
             per_seq_nvme_frames: None,
             version_quota: 1 << 24,
-            node_id: 0,
-            rdma_device: None,
-            rdma_port: 1,
-            rdma_gid_index: 3,
-            rdma_capable: false,
+            rdma: None,
         }
     }
 
@@ -108,11 +96,14 @@ impl CacheSessionConfig {
         port: u8,
         gid_index: u32,
     ) -> Self {
-        self.node_id = node_id;
-        self.rdma_device = device_name;
-        self.rdma_port = port;
-        self.rdma_gid_index = gid_index;
-        self.rdma_capable = true;
+        self.rdma = Some((
+            node_id,
+            RdmaHubConfig {
+                device_name,
+                port,
+                gid_index,
+            },
+        ));
         self
     }
 }
@@ -202,19 +193,15 @@ impl CacheSession {
             });
             arenas.push(ArenaConfig {
                 id: PAGED_ARENA,
-                name: "paged".to_owned(),
                 block_size: *frame_size,
                 reserved_prefix_blocks: 0,
                 gpu: Some(GpuTierConfig {
                     num_blocks: *total_pages,
                     backing: GpuBacking::External(slab),
-                    rdma_capable: cfg.rdma_capable,
                 }),
                 dram: Some(DramTierConfig {
                     num_blocks: dram_blocks,
-                    backing: HostBacking::Owned { alignment: 4096 },
-                    pinning: HostPinning::CudaRegister,
-                    rdma_capable: cfg.rdma_capable,
+                    backing: HostBacking::Owned,
                 }),
                 nvme,
             });
@@ -260,19 +247,15 @@ impl CacheSession {
             });
             arenas.push(ArenaConfig {
                 id: PER_SEQ_ARENA,
-                name: "per_seq".to_owned(),
                 block_size: *frame_size,
                 reserved_prefix_blocks: 1,
                 gpu: Some(GpuTierConfig {
                     num_blocks: *total_slots,
                     backing: GpuBacking::External(slab),
-                    rdma_capable: cfg.rdma_capable,
                 }),
                 dram: Some(DramTierConfig {
                     num_blocks: per_seq_dram_blocks,
-                    backing: HostBacking::Owned { alignment: 4096 },
-                    pinning: HostPinning::CudaRegister,
-                    rdma_capable: cfg.rdma_capable,
+                    backing: HostBacking::Owned,
                 }),
                 nvme,
             });
@@ -286,21 +269,22 @@ impl CacheSession {
             });
             arenas.push(ArenaConfig {
                 id: PAGED_ARENA,
-                name: "dram_only".to_owned(),
                 block_size: 4096,
                 reserved_prefix_blocks: 0,
                 gpu: None,
                 dram: Some(DramTierConfig {
                     num_blocks: dram_blocks,
-                    backing: HostBacking::Owned { alignment: 4096 },
-                    pinning: HostPinning::None,
-                    rdma_capable: cfg.rdma_capable,
+                    backing: HostBacking::Owned,
                 }),
                 nvme,
             });
         }
 
-        let mut cache_cfg = CacheConfig::multi_arena(cfg.node_id, arenas)
+        let (node_id, rdma_hub) = match cfg.rdma {
+            Some((id, hub)) => (id, Some(hub)),
+            None => (0, None),
+        };
+        let mut cache_cfg = CacheConfig::multi_arena(node_id, arenas)
             .with_version_quota(cfg.version_quota)
             .with_policy(PolicyConfig {
                 demote_gpu_to_dram: uses_gpu,
@@ -316,20 +300,10 @@ impl CacheSession {
                         "CUDA device ordinal must be non-negative",
                     )
                 })?;
-            cache_cfg = cache_cfg.with_gpu_device(GpuDeviceConfig {
-                device_id,
-                internal_event_ring: 64,
-            });
+            cache_cfg = cache_cfg.with_gpu_device(GpuDeviceConfig { device_id });
         }
-        if cfg.nvme_dir.is_some() {
-            cache_cfg = cache_cfg.with_nvme_hub(NvmeHubConfig { queue_depth: 64 });
-        }
-        if cfg.rdma_capable || cfg.rdma_device.is_some() {
-            cache_cfg = cache_cfg.with_rdma(RdmaHubConfig {
-                device_name: cfg.rdma_device,
-                port: cfg.rdma_port,
-                gid_index: cfg.rdma_gid_index,
-            });
+        if let Some(hub) = rdma_hub {
+            cache_cfg = cache_cfg.with_rdma(hub);
         }
 
         let mut cache = VeriCache::open(cache_cfg).map_err(cache_error)?;
@@ -387,7 +361,7 @@ impl CacheSession {
         self.cache.poll().map_err(cache_error)
     }
 
-    /// Attempts a single O(1) non-blocking `ensure_capacity` step for `(arena, tier, needed)`.
+    /// Attempts a single non-blocking `ensure_capacity` step for `(arena, tier, needed)`.
     pub fn try_ensure_capacity(
         &mut self,
         arena: ArenaId,

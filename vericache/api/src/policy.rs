@@ -1,6 +1,6 @@
 //! Deterministic Sans-IO 2-band LRU eviction, tenant quota enforcement, and cascading tier planner.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::config::{PolicyConfig, TenantQuota};
 use crate::types::{ArenaId, CacheError, ObjectKey, TenantId, TierKind};
@@ -173,15 +173,16 @@ impl PolicyState {
         }
     }
 
-    /// Selects up to `limit` victim `(TenantId, ObjectKey)` pairs in deterministic 2-band LRU order,
-    /// prioritizing tenants over `soft_limit` and respecting `min_guaranteed` floors unless
-    /// `tenant_filter` explicitly targets a single tenant.
+    /// Selects up to `limit` unpinned victim `(TenantId, ObjectKey)` pairs in deterministic 2-band
+    /// LRU order, skipping keys in `pinned`, prioritizing tenants over `soft_limit`, and respecting
+    /// `min_guaranteed` floors unless `tenant_filter` explicitly targets a single tenant.
     pub(crate) fn select_victims(
         &self,
         arena: ArenaId,
         tier: TierKind,
         tenant_filter: Option<TenantId>,
         tenant_usage: &BTreeMap<u32, u32>,
+        pinned: &BTreeSet<(u32, [u8; 32])>,
         limit: usize,
     ) -> Vec<(TenantId, ObjectKey)> {
         if limit == 0 {
@@ -193,7 +194,7 @@ impl PolicyState {
 
         let mut remaining_usage = tenant_usage.clone();
         let mut chosen: Vec<(TenantId, ObjectKey)> = Vec::new();
-        let mut chosen_set: BTreeMap<(u32, [u8; 32]), ()> = BTreeMap::new();
+        let mut chosen_set: BTreeSet<(u32, [u8; 32])> = BTreeSet::new();
 
         // Pass 1: evict from tenants exceeding `soft_limit` first.
         for (&(_, _, _, _, t_id, k_bytes), _) in self.order.range(start..=end) {
@@ -205,6 +206,9 @@ impl PolicyState {
             {
                 continue;
             }
+            if pinned.contains(&(t_id, k_bytes)) {
+                continue;
+            }
             let usage = remaining_usage.get(&t_id).copied().unwrap_or(0);
             let soft = self
                 .quotas
@@ -212,7 +216,7 @@ impl PolicyState {
                 .map_or(u32::MAX, |q| q.soft_limit);
             if usage > soft {
                 chosen.push((TenantId(t_id), ObjectKey(k_bytes)));
-                chosen_set.insert((t_id, k_bytes), ());
+                chosen_set.insert((t_id, k_bytes));
                 remaining_usage.insert(t_id, usage.saturating_sub(1));
             }
         }
@@ -227,7 +231,7 @@ impl PolicyState {
             {
                 continue;
             }
-            if chosen_set.contains_key(&(t_id, k_bytes)) {
+            if pinned.contains(&(t_id, k_bytes)) || chosen_set.contains(&(t_id, k_bytes)) {
                 continue;
             }
             let usage = remaining_usage.get(&t_id).copied().unwrap_or(0);
@@ -237,7 +241,7 @@ impl PolicyState {
                 .map_or(0, |q| q.min_guaranteed);
             if usage > floor {
                 chosen.push((TenantId(t_id), ObjectKey(k_bytes)));
-                chosen_set.insert((t_id, k_bytes), ());
+                chosen_set.insert((t_id, k_bytes));
                 remaining_usage.insert(t_id, usage.saturating_sub(1));
             }
         }
@@ -248,11 +252,14 @@ impl PolicyState {
                 if chosen.len() >= limit {
                     break;
                 }
-                if t_id != tf.0 || chosen_set.contains_key(&(t_id, k_bytes)) {
+                if t_id != tf.0
+                    || pinned.contains(&(t_id, k_bytes))
+                    || chosen_set.contains(&(t_id, k_bytes))
+                {
                     continue;
                 }
                 chosen.push((TenantId(t_id), ObjectKey(k_bytes)));
-                chosen_set.insert((t_id, k_bytes), ());
+                chosen_set.insert((t_id, k_bytes));
             }
         }
 

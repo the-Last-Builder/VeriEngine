@@ -76,7 +76,7 @@ pub mod pool {
     /// Gracefully shuts down a pure-CPU test `VeriCache`.
     pub fn close_cpu_test_cache(cache: VeriCache) -> Result<(), Diagnostic>;
 
-    /// Evicts and reclaims all unpinned resident blocks across the specified DRAM arenas.
+    /// Evicts and reclaims all unpinned resident blocks across the specified DRAM arenas in LRU order.
     pub fn evict_and_reclaim_cpu_dram(cache: &mut VeriCache, arenas: &[ArenaId]);
 
     /// Opens an in-memory pure-CPU `VeriCache` configured for `paged` and optional `per_seq`

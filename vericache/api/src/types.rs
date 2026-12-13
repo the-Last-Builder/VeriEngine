@@ -143,11 +143,6 @@ impl BlockPresence {
         }
     }
 
-    /// Alias for [`Self::hottest_live`], returning the hottest local tier holding a live replica.
-    pub const fn hottest_local(self) -> Option<TierKind> {
-        self.hottest_live()
-    }
-
     /// Returns the hottest local tier holding a `Published` replica.
     pub const fn hottest_published(self) -> Option<TierKind> {
         if self.has_published_on(TierKind::Gpu) {
@@ -217,17 +212,6 @@ pub enum FreeFence {
     OnStream(StreamId),
 }
 
-/// Readiness state of an asynchronous handle or block.
-#[derive(Clone, Debug)]
-pub enum Readiness {
-    /// Data is completely published and visible.
-    Ready,
-    /// GPU DMA/compute is in flight behind `EventFence`.
-    GpuInFlight(crate::EventFence),
-    /// Host-polled asynchronous I/O (`io_uring` or RDMA) is still in flight.
-    HostPolled,
-}
-
 /// Options governing single-hop or multi-hop tier transfers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TransferOpts {
@@ -267,20 +251,21 @@ impl TransferOpts {
     }
 }
 
-/// Outcome of freezing a [`crate::MutBlock`].
+/// Outcome of freezing a [`crate::MutBlock`] or copying a published block to another tier.
 #[derive(Clone, Debug)]
-pub struct FreezeOutcome {
+pub struct PublishOutcome {
     pub block: crate::BlockRef,
     pub deduplicated: bool,
     pub ready_fence: Option<crate::EventFence>,
 }
 
-/// Outcome of copying a published block to another tier.
-#[derive(Clone, Debug)]
-pub struct CopyOutcome {
-    pub block: crate::BlockRef,
-    pub deduplicated: bool,
-    pub ready_fence: Option<crate::EventFence>,
+/// Source tier or remote RDMA peer from which a [`crate::StageHandle`] satisfied its request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageOrigin {
+    /// Satisfied from a local storage tier (`Gpu`, `Dram`, or `Nvme`).
+    Local(TierKind),
+    /// Pulled from a remote peer over RDMA (direct GPUDirect RDMA or 2-hop via DRAM).
+    Remote(PeerId),
 }
 
 /// Status of an asynchronous multi-hop [`crate::StageHandle`].
@@ -288,10 +273,10 @@ pub struct CopyOutcome {
 pub enum StageStatus {
     /// One or more asynchronous hops remain in flight; call `poll()` and check again.
     Pending,
-    /// Staging completed; returns the pinned hot block and its origin tier.
+    /// Staging completed; returns the pinned hot block and its origin.
     Ready {
         block: crate::BlockRef,
-        origin_tier: TierKind,
+        origin: StageOrigin,
     },
     /// Staging failed cleanly with zero leaked frames.
     Failed(CacheError),

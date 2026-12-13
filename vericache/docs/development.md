@@ -1,57 +1,50 @@
 # Development & Hardware Testing Guide
 
-## 1. Container Toolchain (`/opt/vericache`)
+## 1. Container Toolchain
 
-VeriCache compiles erased Rust inside `localhost/makos-dev:13.0.2` (`image/Containerfile.dev`) and runs formal Verus verification, `verusfmt`, and `tree-sitter-verus` audits inside `localhost/makos-verify:13.0.2` (`image/Containerfile.verify`, built `FROM localhost/makos-dev:13.0.2`, pinned versions in `image/artifacts.env` and `vericache/verus.pin`):
+VeriCache compiles erased Rust inside `localhost/makos-dev:13.0.2` (`image/Containerfile.dev`) and runs formal Verus verification, `verusfmt`, and `tree-sitter-verus` audits inside `localhost/makos-verify:13.0.2` (`image/Containerfile.verify`, pinned versions in `image/artifacts.env`):
 
-- **Base**: `nvcr.io/nvidia/cuda:13.0.2-devel-ubuntu24.04` (CUDA toolkit, `ibverbs-providers`, `libibverbs-dev`)
-- **Rust / Verus**: Rust `1.99.1`, Verus `0.2026.11.02.8bf68ee` (source in `makos-dev`; prover binaries in `makos-verify`)
+- **Base**: `nvcr.io/nvidia/cuda:13.0.2-devel-ubuntu24.04` (CUDA toolkit, `ibverbs-providers`)
+- **Rust / Verus**: Rust `1.99.1`, Verus `0.2026.11.02.8bf68ee`
 - **SMT Solvers (`makos-verify`)**: Z3 `4.16.0` (`VERUS_Z3_PATH`), CVC5 `1.3.4` (`VERUS_CVC5_PATH`)
-- **Tooling**: `ast-grep` `0.51.3`, `just` `1.59.0` (`makos-dev`); `verusfmt` `v0.7.4` + `tree-sitter-verus` (`0c939ef2`) (`makos-verify`)
+- **Tooling**: `ast-grep` `0.51.3`, `just` `1.59.0` (`makos-dev`); `verusfmt` `v0.7.4` + `tree-sitter-verus` (`makos-verify`)
 
-Use `script/verify` (for formal proofs/audits) and `script/dev` (for erased builds/hardware tests) from the repository root:
+Use `script/verify` (formal proofs, audits, `verusfmt`) and `script/dev` (erased builds, CPU/GPU tests) from the repository root:
 
 ```bash
 ./script/verify exec <cmd...>  # Run Verus / audit / verusfmt inside makos-verify
 ./script/dev exec <cmd...>     # Run erased CPU build/test inside makos-dev
-./script/verify build          # Rebuild localhost/makos-verify:13.0.2 (after ./script/dev build)
 ```
-
-VS Code / Cursor DevContainer configuration is provided in the repository-root `.devcontainer/devcontainer.json` with `CARGO_NET_OFFLINE=true`, `rust-analyzer`, and `ast-grep-vscode`.
 
 ---
 
 ## 2. Common `just` Recipes
 
-VeriCache-focused `vericache/Justfile` (run via `just check vericache` or `./script/verify exec just --justfile vericache/Justfile <recipe>`):
+From the repository root, run `just check vericache` (fast Z3 gate) or `just check vericache-dual` (full `Z3 ∧ CVC5` gate). Inside `vericache/Justfile`:
 
 | Recipe | Purpose |
 |---|---|
-| `verify` | Verify all 3 crates under Z3 (`vericache-core` with `--no-cheating`) |
-| `verify-cvc5` | Verify all 3 crates under CVC5 in isolated `target/cvc5` (`--fwd-verus-args-to roots -- -V cvc5`, `--no-cheating` on `core`) |
+| `verify` | Verify `vericache-tokens` (`--no-cheating`), `vericache-kernel` (`--no-cheating`), and `vericache-drivers` (default & `cuda,nvme,rdma`) under Z3 (0 rlimit) |
+| `verify-cvc5` | Verify the same crates under CVC5 in `target/cvc5` (`--no-cheating` on `tokens` & `kernel`, 0 rlimit) |
 | `verify-dual` | Run both `verify` and `verify-cvc5` (`Z3 ∧ CVC5`) |
 | `audit-rules` | Run `ast-grep test` on all `rule-tests/*-test.yml` |
-| `audit` | Run `audit-rules`, `./scripts/audit-tcb.sh`, and per-crate `ast-grep` scans |
-| `fmt` / `fmt-check` | Format or check all Rust/Verus sources and tests via `verusfmt` |
+| `audit` | Run `audit-rules`, `./scripts/audit-tcb.sh`, and per-crate `ast-grep` scans (including `api/src`) |
+| `fmt` / `fmt-check` | Format or check Verus sources (`tokens/src`, `kernel/src`, `drivers/src`) via `verusfmt` |
 | `check` | Fast daily gate: `verify audit fmt-check` |
 | `check-dual` | Release gate: `verify-dual audit fmt-check` |
-| `cargo-check` | Run erased compilation (`cargo check --workspace --tests`) |
+| `cargo-check` | Run erased compilation across `vericache-{tokens,kernel,drivers}` and `vericache` |
 
-Per-crate checks can also be invoked inside each crate directory (e.g., `just --justfile core/Justfile audit`).
+Never run workspace-wide `cargo fmt` on Verus crates (`vericache-{tokens,kernel,drivers}`); always format Verus files with `verusfmt` and format `vericache` (`vericache/api`) with `cargo fmt -p vericache`.
 
 ---
 
 ## 3. Real-Hardware E2E Tests (GPU + ConnectX-7 RDMA + NVMe)
 
-`script/dev hw <gpu0,gpu1> <uverbs_dev> <rdma_dev> <cmd...>` mounts the selected NVIDIA GPUs, `/dev/infiniband/<uverbs_dev>`, `/dev/infiniband/rdma_cm`, sets `--ulimit memlock=-1`, and exports:
-
-- `VERICACHE_REQUIRE_HW=1` — **forbids silent test skips** if hardware init fails.
-- `VERICACHE_RDMA_DEVICE=<rdma_dev>` and `VERICACHE_RDMA_GID_INDEX` (default `3`, override via environment variable to match your RoCEv2 IPv4 GID index from `show_gids`).
-
-Before running hardware tests, inspect GPU/NIC PCIe affinity with `nvidia-smi topo -m` and `ibv_devinfo` / `ibdev2netdev`, and select a PIX-paired GPU pair + InfiniBand HCA on the same PCIe switch (for example, GPUs `0,1` with `uverbs0` / `mlx5_0`):
+`script/dev hw <gpu0,gpu1> <uverbs_dev_list> <rdma_dev> <cmd...>` mounts the selected NVIDIA GPUs and `/dev/infiniband/<uverbs_dev>`, sets `--ulimit memlock=-1`, and exports `VERICACHE_REQUIRE_HW=1`:
 
 ```bash
-./script/dev hw <gpu0,gpu1> <uverbs_dev> <rdma_dev> cargo test --workspace --offline
-# Example:
-VERICACHE_RDMA_GID_INDEX=3 ./script/dev hw 0,1 uverbs0 mlx5_0 cargo test --workspace --offline
+# Example on dual-HCA 8xH20 host (always acquire/release GPUs via `scheduler` CLI):
+./script/dev hw "0,2" "uverbs1,uverbs2" "mlx5_1" \
+  env VERI_HCA_A=mlx5_1 VERI_HCA_B=mlx5_2 \
+  cargo test -p vericache --features cuda,nvme,rdma --test hw_multitier_rdma -- --ignored --nocapture --test-threads=1
 ```

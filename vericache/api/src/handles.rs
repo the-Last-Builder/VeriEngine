@@ -396,26 +396,6 @@ impl MutBlock {
     pub(crate) fn drop_stream(&self) -> Option<StreamId> {
         self.drop_stream
     }
-
-    pub(crate) fn empty_consumed(
-        arena: ArenaId,
-        tier: TierKind,
-        slot_id: SlotId,
-        slot_index: u32,
-        tenant: TenantId,
-        drop_inbox: Arc<DropInbox>,
-    ) -> Self {
-        Self {
-            ticket: None,
-            arena,
-            tier,
-            slot_id,
-            slot_index,
-            tenant,
-            drop_stream: None,
-            drop_inbox,
-        }
-    }
 }
 
 /// Opaque handle to an in-flight asynchronous multi-hop staging operation in `StageDag`.

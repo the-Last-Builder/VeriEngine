@@ -18,10 +18,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use vericache::{
     ArenaConfig, ArenaId, BlockRef, BlockState, CacheConfig, DramTierConfig, EvictMode, GpuBacking,
-    GpuDeviceConfig, GpuTierConfig, HostBacking, HostPinning, NvmeBacking, NvmeHubConfig,
-    NvmeTierConfig, ObjectKey, PeerEndpoint, PeerId, PolicyConfig, RdmaHubConfig, RoSlabBacking,
-    RoSlabConfig, SealMode, StageStatus, SubRange, TcpChannel, TenantId, TierKind, TransferOpts,
-    VeriCache,
+    GpuDeviceConfig, GpuTierConfig, HostBacking, NvmeBacking, NvmeTierConfig, ObjectKey,
+    PeerEndpoint, PeerId, PolicyConfig, RdmaHubConfig, RoSlabBacking, RoSlabConfig, SealMode,
+    StageOrigin, StageStatus, SubRange, TcpChannel, TenantId, TierKind, TransferOpts, VeriCache,
 };
 
 const ARENA: ArenaId = ArenaId(0);
@@ -134,19 +133,15 @@ fn hw_four_tier_gpu_dram_nvme_and_ro_slab() {
         10,
         vec![ArenaConfig {
             id: ARENA,
-            name: "paged".to_owned(),
             block_size: FRAME_BYTES,
             reserved_prefix_blocks: 0,
             gpu: Some(GpuTierConfig {
                 num_blocks: 4,
                 backing: GpuBacking::Owned,
-                rdma_capable: false,
             }),
             dram: Some(DramTierConfig {
                 num_blocks: 1,
-                backing: HostBacking::Owned { alignment: 4096 },
-                pinning: HostPinning::CudaRegister,
-                rdma_capable: false,
+                backing: HostBacking::Owned,
             }),
             nvme: Some(NvmeTierConfig {
                 num_blocks: 4,
@@ -154,11 +149,7 @@ fn hw_four_tier_gpu_dram_nvme_and_ro_slab() {
             }),
         }],
     )
-    .with_gpu_device(GpuDeviceConfig {
-        device_id: 0,
-        internal_event_ring: 64,
-    })
-    .with_nvme_hub(NvmeHubConfig { queue_depth: 32 })
+    .with_gpu_device(GpuDeviceConfig { device_id: 0 })
     .with_policy(PolicyConfig {
         demote_gpu_to_dram: true,
         demote_dram_to_nvme: true,
@@ -244,8 +235,8 @@ fn hw_four_tier_gpu_dram_nvme_and_ro_slab() {
                 );
                 std::thread::sleep(Duration::from_micros(200));
             }
-            StageStatus::Ready { block, origin_tier } => {
-                assert_eq!(origin_tier, TierKind::Nvme);
+            StageStatus::Ready { block, origin } => {
+                assert_eq!(origin, StageOrigin::Local(TierKind::Nvme));
                 break block;
             }
             StageStatus::Failed(err) => panic!("2-hop StageDag failed: {err:?}"),
@@ -375,23 +366,19 @@ fn hw_four_tier_gpu_dram_nvme_and_ro_slab() {
         11,
         vec![ArenaConfig {
             id: ARENA,
-            name: "batch_nvme".to_owned(),
             block_size: FRAME_BYTES,
             reserved_prefix_blocks: 0,
             gpu: None,
             dram: Some(DramTierConfig {
                 num_blocks: 4,
-                backing: HostBacking::Owned { alignment: 4096 },
-                pinning: HostPinning::None,
-                rdma_capable: false,
+                backing: HostBacking::Owned,
             }),
             nvme: Some(NvmeTierConfig {
                 num_blocks: 4,
                 backing: NvmeBacking::TempDir(batch_dir.clone()),
             }),
         }],
-    )
-    .with_nvme_hub(NvmeHubConfig { queue_depth: 32 });
+    );
     let mut batch_cache = VeriCache::open(batch_cfg).expect("open batch NVMe VeriCache");
     let batch_keys: Vec<ObjectKey> = (3001..3005u64).map(make_key).collect();
     let batch_payloads: Vec<Vec<u8>> = (0..4u64)
@@ -502,27 +489,20 @@ fn hw_dual_hca_mlx5_roce_v2_type2b_mw_grant_pull_and_revoke() {
             node_id,
             vec![ArenaConfig {
                 id: ARENA,
-                name: "paged".to_owned(),
                 block_size: FRAME_BYTES,
                 reserved_prefix_blocks: 0,
                 gpu: Some(GpuTierConfig {
                     num_blocks: 4,
                     backing: GpuBacking::Owned,
-                    rdma_capable: true,
                 }),
                 dram: Some(DramTierConfig {
                     num_blocks: 4,
-                    backing: HostBacking::Owned { alignment: 4096 },
-                    pinning: HostPinning::CudaRegister,
-                    rdma_capable: true,
+                    backing: HostBacking::Owned,
                 }),
                 nvme: None,
             }],
         )
-        .with_gpu_device(GpuDeviceConfig {
-            device_id: gpu_dev,
-            internal_event_ring: 64,
-        })
+        .with_gpu_device(GpuDeviceConfig { device_id: gpu_dev })
         .with_rdma(RdmaHubConfig {
             device_name: Some(hca.to_owned()),
             port: 1,

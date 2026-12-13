@@ -798,6 +798,81 @@ impl DriverGate {
         self.register_ro_slab_internal(num_rows, row_bytes, TierKind::Nvme, 2, None, Some(file))
     }
 
+    /// Allocate and register an immutable owned host DRAM `ReadOnlySlab` initialized from `bytes`.
+    pub fn register_ro_slab_host_bytes(
+        &mut self,
+        num_rows: u64,
+        row_bytes: u64,
+        bytes: &[u8],
+    ) -> (r: Result<SlabId, DriverError>)
+        requires
+            old(self).well_formed(),
+        ensures
+            final(self).well_formed(),
+            final(self).pin_shares_monotone(old(self)),
+    {
+        let total = match num_rows.checked_mul(row_bytes) {
+            Some(t) if t > 0 => t,
+            _ => return Err(DriverError::InvalidArgument),
+        };
+        if (bytes.len() as u64) != total {
+            return Err(DriverError::InvalidArgument);
+        }
+        let slab = match HostSlab::alloc(bytes.len()) {
+            Ok(s) => s,
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = slab.write_slice(0, bytes) {
+            return Err(e);
+        }
+        self.register_ro_slab_host(num_rows, row_bytes, slab)
+    }
+
+    /// Adopt and register an externally owned host DRAM `ReadOnlySlab`.
+    pub fn register_ro_slab_host_external(
+        &mut self,
+        num_rows: u64,
+        row_bytes: u64,
+        ext: ExternalHostSlab,
+    ) -> (r: Result<SlabId, DriverError>)
+        requires
+            old(self).well_formed(),
+        ensures
+            final(self).well_formed(),
+            final(self).pin_shares_monotone(old(self)),
+    {
+        let slab = HostSlab::from_external(ext);
+        self.register_ro_slab_host(num_rows, row_bytes, slab)
+    }
+
+    /// Open a persistent `O_DIRECT` file and register it as an immutable NVMe `ReadOnlySlab`.
+    pub fn register_ro_slab_nvme_path(
+        &mut self,
+        num_rows: u64,
+        row_bytes: u64,
+        path: &str,
+        base_offset: u64,
+    ) -> (r: Result<SlabId, DriverError>)
+        requires
+            old(self).well_formed(),
+        ensures
+            final(self).well_formed(),
+            final(self).pin_shares_monotone(old(self)),
+    {
+        let total = match num_rows.checked_mul(row_bytes) {
+            Some(t) if t > 0 => t,
+            _ => return Err(DriverError::InvalidArgument),
+        };
+        if row_bytes % 4096 != 0 {
+            return Err(DriverError::InvalidArgument);
+        }
+        let file = match open_path_direct(path, base_offset, total, true, false) {
+            Ok(f) => f,
+            Err(e) => return Err(e),
+        };
+        self.register_ro_slab_nvme(num_rows, row_bytes, file)
+    }
+
     /// Initialize RDMA device (`PD`, `CQ`, Type-2B MW support check) and register existing slabs.
     pub fn init_rdma_device(&mut self, device_name: Option<&str>, port: u8, gid_index: u32) -> (r:
         Result<QpEndpointFrame, DriverError>)

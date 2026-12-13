@@ -30,8 +30,7 @@ pub mod pool {
     use makos_step::Diagnostic;
     use std::num::NonZeroUsize;
     use vericache::{
-        ArenaConfig, CacheConfig, DramTierConfig, EvictMode, ExternalStream, HostBacking,
-        HostPinning, StreamId, VeriCache,
+        ArenaConfig, CacheConfig, DramTierConfig, ExternalStream, HostBacking, StreamId, VeriCache,
     };
 
     #[doc(inline)]
@@ -52,30 +51,24 @@ pub mod pool {
     ) -> Result<VeriCache, Diagnostic> {
         let mut arenas = vec![ArenaConfig {
             id: PAGED_ARENA,
-            name: "paged".to_owned(),
             block_size: paged_frame_bytes,
             reserved_prefix_blocks: 0,
             gpu: None,
             dram: Some(DramTierConfig {
                 num_blocks: paged_blocks,
-                backing: HostBacking::Owned { alignment: 4096 },
-                pinning: HostPinning::None,
-                rdma_capable: false,
+                backing: HostBacking::Owned,
             }),
             nvme: None,
         }];
         if let Some((slot_frame_bytes, slot_blocks)) = per_seq {
             arenas.push(ArenaConfig {
                 id: PER_SEQ_ARENA,
-                name: "per_seq".to_owned(),
                 block_size: slot_frame_bytes,
                 reserved_prefix_blocks: 1,
                 gpu: None,
                 dram: Some(DramTierConfig {
                     num_blocks: slot_blocks,
-                    backing: HostBacking::Owned { alignment: 4096 },
-                    pinning: HostPinning::None,
-                    rdma_capable: false,
+                    backing: HostBacking::Owned,
                 }),
                 nvme: None,
             });
@@ -116,21 +109,16 @@ pub mod pool {
             })
     }
 
-    /// Evicts and reclaims all unpinned resident blocks across the specified DRAM arenas.
+    /// Evicts and reclaims all unpinned resident blocks across the specified DRAM arenas in LRU order.
     pub fn evict_and_reclaim_cpu_dram(cache: &mut VeriCache, arenas: &[ArenaId]) {
         for &arena in arenas {
-            let mut entries = Vec::new();
-            cache.snapshot_resident(arena, TierKind::Dram, &mut entries);
-            for entry in entries {
-                let _ = cache.evict(arena, entry.key, TierKind::Dram, EvictMode::IfUnpinned);
-            }
-            let _ = cache.reclaim(arena, TierKind::Dram, 64);
+            let _ = makos_pool::sim_cache::evict_cold_cpu_dram(cache, arena, usize::MAX);
         }
     }
 
     /// Gracefully shuts down a pure-CPU test `VeriCache`.
     pub fn close_cpu_test_cache(cache: VeriCache) -> Result<(), Diagnostic> {
-        cache.shutdown().map_err(|err| {
+        makos_pool::sim_cache::close_cpu_sim_cache(cache).map_err(|err| {
             Diagnostic::verify(
                 "vericache.shutdown",
                 "clean CPU test VeriCache shutdown",

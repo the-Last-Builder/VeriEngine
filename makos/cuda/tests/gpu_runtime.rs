@@ -20,8 +20,8 @@ use makos_cuda::{
     Engine, EngineConfig, RankAssignment, StatePoolCapacity, StateSpan,
 };
 use makos_pool::{
-    CopyPlan, KeyNamespace, ObjectKey, PAGED_ARENA, PolicyConfig, Pool, PoolConfig, PrefixHasher,
-    StateSpec, TenantId, TenantQuota, TierKind, layout_fingerprint,
+    CopyPlan, KeyNamespace, ObjectKey, PAGED_ARENA, Pool, PoolConfig, PrefixHasher, StateSpec,
+    TierKind, layout_fingerprint,
 };
 use makos_step::{
     Access, DType, DimExpr, ErrorCategory, KernelArg, ModuleKind, OpResource, PackField,
@@ -30,7 +30,7 @@ use makos_step::{
 use makos_weights::{
     SafetensorsDir, ShardAxis, WeightBind, WeightBindings, WeightShard, write_safetensors,
 };
-use vericache::{SealMode, TransferOpts};
+use vericache::{PolicyConfig, SealMode, TenantId, TenantQuota, TransferOpts};
 
 const TEST_KERNELS_CU: &str = r#"
 #include <stdint.h>

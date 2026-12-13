@@ -32,15 +32,15 @@ mod types;
 pub use cache::VeriCache;
 pub use config::{
     ArenaConfig, CacheConfig, DramTierConfig, GpuBacking, GpuDeviceConfig, GpuTierConfig,
-    HostBacking, HostPinning, NvmeBacking, NvmeHubConfig, NvmeTierConfig, PolicyConfig,
-    RdmaHubConfig, RoSlabBacking, RoSlabConfig, TenantQuota,
+    HostBacking, NvmeBacking, NvmeTierConfig, PolicyConfig, RdmaHubConfig, RoSlabBacking,
+    RoSlabConfig, TenantQuota,
 };
 pub use handles::{BlockRef, EventFence, MutBlock, PullHandle, StageHandle};
 pub use types::{
-    ArenaId, BlockPresence, BlockState, CacheError, CopyOutcome, EvictMode, FreeFence,
-    FreezeOutcome, ObjectKey, PeerEndpoint, PeerId, PollReport, Readiness, ResidentEntry, SealMode,
-    SlabId, StageStatus, StreamId, SubRange, SyncToken, TenantId, TierKind, TierMask, TierStats,
-    TransferOpts, VersionId,
+    ArenaId, BlockPresence, BlockState, CacheError, EvictMode, FreeFence, ObjectKey, PeerEndpoint,
+    PeerId, PollReport, PublishOutcome, ResidentEntry, SealMode, SlabId, StageOrigin, StageStatus,
+    StreamId, SubRange, SyncToken, TenantId, TierKind, TierMask, TierStats, TransferOpts,
+    VersionId,
 };
 pub use vericache_drivers::{
     DeviceAddr, DmaKeepAlive, ExternalDeviceSlab, ExternalHostSlab, ExternalStream, HostAddr,

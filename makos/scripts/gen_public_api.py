@@ -550,7 +550,7 @@ class CrateDoc:
 def collect_vericache_public_exports(
     vericache_doc: CrateDoc,
 ) -> tuple[dict[tuple[str, tuple[str, ...]], str], set[str]]:
-    """Collect every public item and re-export of `vericache` (excluding `internals`).
+    """Collect every public item and re-export of `vericache`.
 
     Returns `(key_to_public_name, public_short_names)` keyed by `(def_crate, def_path)`.
     """
@@ -567,8 +567,6 @@ def collect_vericache_public_exports(
                 continue
             inner = child["inner"]
             if "module" in inner:
-                if child.get("name") == "internals":
-                    continue
                 walk(child, False)
             elif "use" in inner:
                 use_info = inner["use"]

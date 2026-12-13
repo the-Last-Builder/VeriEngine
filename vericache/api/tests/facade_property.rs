@@ -6,8 +6,8 @@ use std::num::NonZeroUsize;
 
 use vericache::{
     ArenaConfig, ArenaId, BlockRef, BlockState, CacheConfig, CacheError, DramTierConfig, EvictMode,
-    ExternalStream, FreeFence, HostBacking, HostPinning, MutBlock, ObjectKey, PolicyConfig,
-    RoSlabBacking, RoSlabConfig, SealMode, StageStatus, TenantId, TenantQuota, TierKind,
+    ExternalStream, FreeFence, HostBacking, MutBlock, ObjectKey, PolicyConfig, RoSlabBacking,
+    RoSlabConfig, SealMode, StageOrigin, StageStatus, TenantId, TenantQuota, TierKind,
     TransferOpts, VeriCache,
 };
 
@@ -39,29 +39,23 @@ fn open_two_arena_cpu(paged_blocks: u32, per_seq_blocks: u32, block_size: usize)
         vec![
             ArenaConfig {
                 id: PAGED,
-                name: "paged".to_owned(),
                 block_size,
                 reserved_prefix_blocks: 0,
                 gpu: None,
                 dram: Some(DramTierConfig {
                     num_blocks: paged_blocks,
-                    backing: HostBacking::Owned { alignment: 4096 },
-                    pinning: HostPinning::None,
-                    rdma_capable: false,
+                    backing: HostBacking::Owned,
                 }),
                 nvme: None,
             },
             ArenaConfig {
                 id: PER_SEQ,
-                name: "per_seq".to_owned(),
                 block_size,
                 reserved_prefix_blocks: 1,
                 gpu: None,
                 dram: Some(DramTierConfig {
                     num_blocks: per_seq_blocks,
-                    backing: HostBacking::Owned { alignment: 4096 },
-                    pinning: HostPinning::None,
-                    rdma_capable: false,
+                    backing: HostBacking::Owned,
                 }),
                 nvme: None,
             },
@@ -351,8 +345,8 @@ fn read_only_slab_host_gather_and_mut_to_mut_scratch_copy() {
     drop(frozen.block);
     let sh = cache.stage_to_tier_async(PAGED, key, TierKind::Dram, &TransferOpts::new());
     match cache.poll_stage(sh) {
-        StageStatus::Ready { block, origin_tier } => {
-            assert_eq!(origin_tier, TierKind::Dram);
+        StageStatus::Ready { block, origin } => {
+            assert_eq!(origin, StageOrigin::Local(TierKind::Dram));
             let mut verify = vec![0u8; gathered.len()];
             cache.read_host(&block, 0, &mut verify).unwrap();
             assert_eq!(verify, gathered);
@@ -428,9 +422,10 @@ fn deterministic_1000_step_state_machine_property_suite() {
                                 held_pins.push((tenant.0, key_tag, out.block));
                             }
                         }
-                        Err((_, returned_mut)) => {
+                        Err((_, Some(returned_mut))) => {
                             let _ = cache.free_mut(returned_mut, FreeFence::Immediate);
                         }
+                        Err((_, None)) => {}
                     }
                 }
             }

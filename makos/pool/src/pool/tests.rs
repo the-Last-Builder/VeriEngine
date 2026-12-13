@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 
 use vericache::{
     ArenaConfig, ArenaId, BlockState, CacheConfig, DramTierConfig, EvictMode, ExternalStream,
-    HostBacking, HostPinning, RoSlabBacking, RoSlabConfig, TenantId, TierKind, VeriCache,
+    HostBacking, TenantId, TierKind, VeriCache,
 };
 
 use super::*;
@@ -32,15 +32,12 @@ fn open_cpu_cache(
     if total_pages > 0 {
         arenas.push(ArenaConfig {
             id: PAGED_ARENA,
-            name: "paged".to_owned(),
             block_size: paged_frame_size,
             reserved_prefix_blocks: 0,
             gpu: None,
             dram: Some(DramTierConfig {
                 num_blocks: total_pages,
-                backing: HostBacking::Owned { alignment: 4096 },
-                pinning: HostPinning::None,
-                rdma_capable: false,
+                backing: HostBacking::Owned,
             }),
             nvme: None,
         });
@@ -48,15 +45,12 @@ fn open_cpu_cache(
     if total_slots >= 2 {
         arenas.push(ArenaConfig {
             id: PER_SEQ_ARENA,
-            name: "per_seq".to_owned(),
             block_size: per_seq_frame_size.unwrap_or(4096),
             reserved_prefix_blocks: 1,
             gpu: None,
             dram: Some(DramTierConfig {
                 num_blocks: total_slots,
-                backing: HostBacking::Owned { alignment: 4096 },
-                pinning: HostPinning::None,
-                rdma_capable: false,
+                backing: HostBacking::Owned,
             }),
             nvme: None,
         });
@@ -65,22 +59,7 @@ fn open_cpu_cache(
 }
 
 fn evict_cold(cache: &mut VeriCache, arena: ArenaId, budget: usize) -> usize {
-    let mut entries = Vec::new();
-    cache.snapshot_resident(arena, TierKind::Dram, &mut entries);
-    let mut evicted = 0usize;
-    for entry in entries {
-        if evicted >= budget {
-            break;
-        }
-        if cache
-            .evict(arena, entry.key, TierKind::Dram, EvictMode::IfUnpinned)
-            .is_ok()
-        {
-            evicted += 1;
-        }
-    }
-    let _ = cache.reclaim(arena, TierKind::Dram, budget);
-    evicted
+    cache.evict_cold(arena, TierKind::Dram, budget)
 }
 
 #[test]
@@ -1059,7 +1038,7 @@ fn media_span_hashing_is_chunk_boundary_independent() {
 }
 
 #[test]
-fn unaligned_hybrid_cosnapshot_nonblocking_hydrate_multitenant_scratch_and_ro_slab() {
+fn unaligned_hybrid_cosnapshot_nonblocking_hydrate_and_lru_sim_eviction() {
     let specs = vec![
         StateSpec::Paged {
             name: "kv".to_owned(),
@@ -1073,18 +1052,15 @@ fn unaligned_hybrid_cosnapshot_nonblocking_hydrate_multitenant_scratch_and_ro_sl
     ];
     let paged_sz = recommended_frame_size(&specs).unwrap();
     let rec_sz = recommended_per_seq_frame_size(&specs).unwrap();
-    let ns = test_namespace(&specs, "hybrid-unaligned-next");
+    let ns = test_namespace(&specs, "hybrid-unaligned-cosnapshot");
     let mut cache = open_cpu_cache(paged_sz, 16, rec_sz, 6);
     let pool = Pool::new(PoolConfig::from_specs(&specs, 16, 6).unwrap(), ns).unwrap();
 
     // 1. Exact unaligned turn boundary (6 tokens = 1 full page + 2-token partial tail + PerSeq).
-    let t1 = TenantId(7);
-    let t2 = TenantId(9);
     let prompt: Vec<u32> = vec![10, 20, 30, 40, 50, 60];
     let (mut lease, _) = pool.lease(&mut cache, 8).unwrap();
     lease.advance_filled_tokens(&prompt).unwrap();
-    // Freeze under TenantId::DEFAULT and drop local handles completely.
-    let ckpt = retire_for_tenant(&pool, &mut cache, lease, 6, None).unwrap();
+    let ckpt = pool.retire(&mut cache, lease, 6, None).unwrap();
     assert_eq!(ckpt.token_len(), 6);
     drop(ckpt);
     let _ = pool.poll(&mut cache).unwrap();
@@ -1113,12 +1089,12 @@ fn unaligned_hybrid_cosnapshot_nonblocking_hydrate_multitenant_scratch_and_ro_sl
     assert!(hyd.copy_plan.slot_copy.is_some());
     assert_eq!(hyd.per_seq_hit_tier, Some(TierKind::Dram));
 
-    // Tenant t1 must NOT see TenantId::DEFAULT's entries (strict tenant isolation).
-    let hyd_t1 = hydrate_for_tenant(
+    // Another tenant must NOT see TenantId::DEFAULT's entries (strict tenant isolation).
+    let job_other = begin_hydrate(
         &pool,
         &mut cache,
         HydrateRequest {
-            tenant: t1,
+            tenant: TenantId(7),
             local_prefix: None,
             prompt_tokens: &prompt,
             max_hydrate_tokens: 6,
@@ -1127,58 +1103,63 @@ fn unaligned_hybrid_cosnapshot_nonblocking_hydrate_multitenant_scratch_and_ro_sl
         },
     )
     .unwrap();
-    assert_eq!(hyd_t1.hydrated_tokens, 0);
-    drop(hyd_t1);
-
-    // 2. Speculative sub-page rewind_unsealed + PerSeq ScratchSnapshot O(1) rollback.
-    let mut active = hyd.lease;
-    let orig_slot = active.slot_id().unwrap();
-    let snap = snapshot_per_seq_scratch(&pool, &mut cache, &active, None).unwrap();
-    let snap_slot = snap.slot_index();
-    assert_ne!(snap_slot, orig_slot);
-    active.advance_filled_tokens(&[70, 80]).unwrap();
-    assert_eq!(active.filled_len(), 8);
-
-    // Zero-copy sub-page rewind back to 6 (must reject rewinding past frozen_tokens=4).
-    assert!(matches!(
-        rewind_unsealed(&mut active, 3),
-        Err(PoolError::FrozenPosition {
-            pos: 3,
-            frozen_tokens: 4
-        })
-    ));
-    rewind_unsealed(&mut active, 6).unwrap();
-    assert_eq!(active.filled_len(), 6);
-
-    // Restore PerSeq scratch swaps in snap_slot in O(1) with zero catalog churn.
-    let _ = restore_per_seq_scratch(&pool, &mut cache, &mut active, snap, None).unwrap();
-    assert_eq!(active.slot_id(), Some(snap_slot));
-    assert_eq!(active.filled_len(), 6);
-
-    // Checkpoint under tenant t2 and confirm isolation.
-    let (ckpt_t2, _) = checkpoint_for_tenant(&pool, &mut cache, t2, &mut active, None).unwrap();
-    drop(ckpt_t2);
-    drop(active);
-
-    // 3. ReadOnlySlab host row gather helper.
-    let table: Vec<u8> = (0u32..(16 * 64))
-        .map(|i| u8::try_from(i & 0xFF).unwrap())
-        .collect();
-    let slab = cache
-        .register_ro_slab(RoSlabConfig {
-            num_rows: 16,
-            row_bytes: 64,
-            backing: RoSlabBacking::HostOwned(table.clone()),
-        })
-        .unwrap();
-    let gathered = gather_ro_slab_rows(&mut cache, slab, &[3, 15, 0], PAGED_ARENA).unwrap();
-    let mut out = vec![0u8; 3 * 64];
-    cache.read_mut_host(&gathered, 0, &mut out).unwrap();
-    assert_eq!(&out[0..64], &table[3 * 64..4 * 64]);
-    assert_eq!(&out[64..128], &table[15 * 64..16 * 64]);
-    assert_eq!(&out[128..192], &table[0..64]);
-    drop(gathered);
-
+    let hyd_other = match poll_hydrate(&pool, &mut cache, job_other).unwrap() {
+        HydrateStep::Ready(r) => r,
+        HydrateStep::Pending(_) => panic!("CPU DRAM stage must resolve immediately"),
+    };
+    assert_eq!(hyd_other.hydrated_tokens, 0);
+    drop(hyd_other);
+    drop(hyd);
     let _ = pool.poll(&mut cache).unwrap();
     cache.shutdown().unwrap();
+
+    // 2. Verify `evict_cold_cpu_dram` obeys deterministic 2-band LRU order (not slot-index order).
+    let paged_only = vec![StateSpec::Paged {
+        name: "kv".to_owned(),
+        bytes_per_token: 256,
+        tokens_per_page: 4,
+    }];
+    let mut sim_cache = crate::sim_cache::open_cpu_sim_cache(
+        &paged_only,
+        &crate::sim_cache::CpuSimCacheConfig::new(4, 0),
+    )
+    .unwrap();
+    let sim_ns = test_namespace(&paged_only, "sim-lru-order");
+    let k0 = sim_ns.derive_full_page_key(prefix_hash(&[1, 2, 3, 4]), 0);
+    let k1 = sim_ns.derive_full_page_key(prefix_hash(&[5, 6, 7, 8]), 0);
+    let m0 = sim_cache.alloc_mut(PAGED_ARENA, TierKind::Dram).unwrap();
+    let b0 = sim_cache
+        .freeze_sync(m0, k0, vericache::SealMode::InsertIfAbsent)
+        .unwrap()
+        .block;
+    let m1 = sim_cache.alloc_mut(PAGED_ARENA, TierKind::Dram).unwrap();
+    let b1 = sim_cache
+        .freeze_sync(m1, k1, vericache::SealMode::InsertIfAbsent)
+        .unwrap()
+        .block;
+    assert_eq!(b0.slot_index(), 0);
+    assert_eq!(b1.slot_index(), 1);
+    drop(b0);
+    drop(b1);
+    // Touch k0 (physical slot 0) so k1 (physical slot 1) becomes the LRU victim.
+    let touched = sim_cache.pin(PAGED_ARENA, k0, TierKind::Dram).unwrap();
+    assert!(touched.is_some());
+    drop(touched);
+    assert_eq!(
+        crate::sim_cache::evict_cold_cpu_dram(&mut sim_cache, PAGED_ARENA, 1),
+        1
+    );
+    assert!(
+        sim_cache
+            .locate(PAGED_ARENA, k0)
+            .has_published_on(TierKind::Dram),
+        "recently touched slot 0 must survive LRU eviction"
+    );
+    assert!(
+        !sim_cache
+            .locate(PAGED_ARENA, k1)
+            .has_published_on(TierKind::Dram),
+        "cold slot 1 must be evicted before recently touched slot 0"
+    );
+    crate::sim_cache::close_cpu_sim_cache(sim_cache).unwrap();
 }

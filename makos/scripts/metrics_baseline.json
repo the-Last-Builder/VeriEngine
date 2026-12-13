@@ -6,7 +6,7 @@
   "api_lines_sim": 346,
   "api_lines_testing_cpu": 1379,
   "api_lines_testing_gpu": 748,
-  "long_fns_over_200": 22,
+  "long_fns_over_200": 21,
   "max_fn_lines": 565,
   "non_cuda_int_as_casts": 231,
   "sdk_surface_units": 659,

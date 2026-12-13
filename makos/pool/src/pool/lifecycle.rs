@@ -2,14 +2,13 @@
 
 use std::collections::VecDeque;
 
-use vericache::{EventFence, FreeFence, MutBlock, StreamId, TenantId, VeriCache};
+use vericache::{FreeFence, MutBlock, StreamId, VeriCache};
 
 use crate::keys::PrefixHasher;
-use crate::spec::PER_SEQ_ARENA;
 
 use super::lease::{Checkpoint, Lease, PageNode};
-use super::types::{CopyPlan, PoolError, is_tier_full, map_cache_err};
-use super::{Pool, freeze_block, hot_tier};
+use super::types::{CopyPlan, PoolError, map_cache_err};
+use super::{Pool, freeze_block};
 
 impl Pool {
     /// Captures an immutable [`Checkpoint`] at `lease.filled_len()` while keeping `lease`
@@ -27,16 +26,6 @@ impl Pool {
         lease: &mut Lease,
         stream: Option<StreamId>,
     ) -> Result<(Checkpoint, CopyPlan), PoolError> {
-        self.checkpoint_for_tenant_impl(cache, TenantId::DEFAULT, lease, stream)
-    }
-
-    pub(super) fn checkpoint_for_tenant_impl(
-        &self,
-        cache: &mut VeriCache,
-        tenant: TenantId,
-        lease: &mut Lease,
-        stream: Option<StreamId>,
-    ) -> Result<(Checkpoint, CopyPlan), PoolError> {
         self.check_pool_id(lease.pool_id)?;
         let tpp = self.config.tokens_per_page() as usize;
         let (full_pages, rem) = if self.is_unpaged() {
@@ -51,9 +40,8 @@ impl Pool {
         let total_pages_needed = lease.page_table.len().saturating_add(needed_pages);
         let total_slots_needed = if need_slot_copy { 2 } else { 0 };
 
-        let (mut fresh_pages, fresh_slot) = self.reserve_atomic_for_tenant(
+        let (mut fresh_pages, fresh_slot) = self.reserve_atomic(
             cache,
-            tenant,
             total_pages_needed,
             needed_pages,
             total_slots_needed,
@@ -103,8 +91,12 @@ impl Pool {
             };
             let outcome = match freeze_block(cache, old_tail, partial_key, stream) {
                 Ok(out) => out,
-                Err((err, returned_tail)) => {
-                    lease.reserved.push_front(returned_tail);
+                Err((err, maybe_tail)) => {
+                    if let Some(returned_tail) = maybe_tail {
+                        lease.reserved.push_front(returned_tail);
+                    } else if full_pages < lease.page_table.len() {
+                        lease.page_table.remove(full_pages);
+                    }
                     let _ = cache.free_mut(replacement, FreeFence::Immediate);
                     if let Some(s) = fresh_slot {
                         let _ = cache.free_mut(s, FreeFence::Immediate);
@@ -147,8 +139,8 @@ impl Pool {
                         }
                         Some(outcome.block)
                     }
-                    Err((err, returned_old)) => {
-                        lease.slot = Some(returned_old);
+                    Err((err, maybe_old)) => {
+                        lease.slot = maybe_old;
                         let _ = cache.free_mut(new_slot, FreeFence::Immediate);
                         return Err(map_cache_err(err));
                     }
@@ -625,11 +617,14 @@ impl Pool {
                 };
                 let outcome = match freeze_block(cache, tail_page, key, stream) {
                     Ok(out) => out,
-                    Err((err, returned)) => {
-                        let _ = cache.free_mut(
-                            returned,
-                            effective_in_flight.map_or(FreeFence::Immediate, FreeFence::OnStream),
-                        );
+                    Err((err, maybe_returned)) => {
+                        if let Some(returned) = maybe_returned {
+                            let _ = cache.free_mut(
+                                returned,
+                                effective_in_flight
+                                    .map_or(FreeFence::Immediate, FreeFence::OnStream),
+                            );
+                        }
                         return Err(map_cache_err(err));
                     }
                 };
@@ -658,11 +653,13 @@ impl Pool {
                 .derive_per_seq_key(per_seq_digest, final_len as u64);
             match freeze_block(cache, old_slot, per_seq_key, effective_in_flight) {
                 Ok(outcome) => Some(outcome.block),
-                Err((err, returned)) => {
-                    let _ = cache.free_mut(
-                        returned,
-                        effective_in_flight.map_or(FreeFence::Immediate, FreeFence::OnStream),
-                    );
+                Err((err, maybe_returned)) => {
+                    if let Some(returned) = maybe_returned {
+                        let _ = cache.free_mut(
+                            returned,
+                            effective_in_flight.map_or(FreeFence::Immediate, FreeFence::OnStream),
+                        );
+                    }
                     return Err(map_cache_err(err));
                 }
             }
@@ -680,176 +677,4 @@ impl Pool {
             partial_tail_tokens,
         })
     }
-}
-
-/// Captures a tenant-scoped immutable [`Checkpoint`] at `lease.filled_len()`.
-pub fn checkpoint_for_tenant(
-    pool: &Pool,
-    cache: &mut VeriCache,
-    tenant: TenantId,
-    lease: &mut Lease,
-    stream: Option<StreamId>,
-) -> Result<(Checkpoint, CopyPlan), PoolError> {
-    pool.checkpoint_for_tenant_impl(cache, tenant, lease, stream)
-}
-
-/// Retires a completed [`Lease`] at `final_len` (preserving each mutable block's owning `TenantId`).
-pub fn retire_for_tenant(
-    pool: &Pool,
-    cache: &mut VeriCache,
-    lease: Lease,
-    final_len: usize,
-    stream: Option<StreamId>,
-) -> Result<Checkpoint, PoolError> {
-    pool.retire(cache, lease, final_len, stream)
-}
-
-/// Zero-copy O(1) speculative rewind of unsealed paged tokens back to `target_len`
-/// (`lease.frozen_tokens() <= target_len <= lease.filled_len()`).
-///
-/// Rejects truncating into already-frozen prefix pages or unpaged `PerSeq`-only leases
-/// (use [`snapshot_per_seq_scratch`] / [`restore_per_seq_scratch`] for recurrent scratch rollback).
-pub fn rewind_unsealed(lease: &mut Lease, target_len: usize) -> Result<(), PoolError> {
-    if lease.unpaged {
-        return Err(PoolError::PerSeqTruncationForbidden {
-            requested_len: target_len,
-            exact_len: lease.filled_len,
-        });
-    }
-    let frozen = lease.frozen_tokens();
-    if target_len < frozen {
-        return Err(PoolError::FrozenPosition {
-            pos: target_len,
-            frozen_tokens: frozen,
-        });
-    }
-    if target_len > lease.filled_len {
-        return Err(PoolError::InvalidLength {
-            detail: format!(
-                "rewind target_len ({target_len}) exceeds lease filled_len ({})",
-                lease.filled_len
-            ),
-        });
-    }
-    let keep_unsealed = target_len.saturating_sub(frozen);
-    lease.unsealed_tokens.truncate(keep_unsealed);
-    lease.filled_len = target_len;
-    Ok(())
-}
-
-/// Anonymous uncataloged `PerSeq` scratch snapshot for O(1) speculative MTP rollback with
-/// zero `VeriCache` catalog churn.
-#[must_use]
-#[derive(Debug)]
-pub struct ScratchSnapshot {
-    pool_id: u64,
-    saved_slot: MutBlock,
-    saved_filled_len: usize,
-    saved_hasher: PrefixHasher,
-    saved_unsealed_tokens: Vec<u32>,
-    copy_fence: Option<EventFence>,
-}
-
-impl ScratchSnapshot {
-    /// Logical token length captured by this scratch snapshot.
-    pub fn filled_len(&self) -> usize {
-        self.saved_filled_len
-    }
-
-    /// Physical `PER_SEQ_ARENA` slot ID holding the scratch backup.
-    pub fn slot_index(&self) -> u32 {
-        self.saved_slot.slot_index()
-    }
-
-    /// Optional completion fence guarding the async scratch backup copy.
-    pub fn copy_fence(&self) -> Option<EventFence> {
-        self.copy_fence.clone()
-    }
-}
-
-/// Allocates one anonymous `PER_SEQ_ARENA` scratch slot and copies `lease`'s active `PerSeq`
-/// state into it via `VeriCache::copy_mut_to_mut_async` (zero catalog insertion).
-pub fn snapshot_per_seq_scratch(
-    pool: &Pool,
-    cache: &mut VeriCache,
-    lease: &Lease,
-    stream: Option<StreamId>,
-) -> Result<ScratchSnapshot, PoolError> {
-    pool.check_pool_id(lease.pool_id)?;
-    let Some(ref active_slot) = lease.slot else {
-        return Err(PoolError::InvalidConfig {
-            detail: "cannot snapshot PerSeq scratch on a lease without a PerSeq slot".to_owned(),
-        });
-    };
-    let tier = hot_tier(cache, PER_SEQ_ARENA);
-    let mut backup = cache
-        .alloc_mut_for_tenant(active_slot.tenant(), PER_SEQ_ARENA, tier)
-        .map_err(|err| {
-            if is_tier_full(&err) {
-                pool.make_busy(cache, 0, 1)
-            } else {
-                map_cache_err(err)
-            }
-        })?;
-    let effective_stream = stream.or(lease.in_flight_stream);
-    backup.set_drop_fence(effective_stream);
-    let copy_fence = match cache.copy_mut_to_mut_async(active_slot, &backup, effective_stream) {
-        Ok(f) => f,
-        Err(err) => {
-            let _ = cache.free_mut(backup, FreeFence::Immediate);
-            return Err(map_cache_err(err));
-        }
-    };
-    Ok(ScratchSnapshot {
-        pool_id: pool.id(),
-        saved_slot: backup,
-        saved_filled_len: lease.filled_len,
-        saved_hasher: lease.sealed_hasher.clone(),
-        saved_unsealed_tokens: lease.unsealed_tokens.clone(),
-        copy_fence,
-    })
-}
-
-/// Restores `lease` to `snapshot` via O(1) `MutBlock` slot swap (zero D2D copy on rollback!),
-/// freeing the discarded speculative slot behind `in_flight` and rewinding unsealed paged tokens.
-pub fn restore_per_seq_scratch(
-    pool: &Pool,
-    cache: &mut VeriCache,
-    lease: &mut Lease,
-    snapshot: ScratchSnapshot,
-    in_flight: Option<StreamId>,
-) -> Result<Option<EventFence>, PoolError> {
-    pool.check_pool_id(lease.pool_id)?;
-    pool.check_pool_id(snapshot.pool_id)?;
-    let frozen = lease.frozen_tokens();
-    if !lease.unpaged && snapshot.saved_filled_len < frozen {
-        let _ = cache.free_mut(snapshot.saved_slot, FreeFence::Immediate);
-        return Err(PoolError::FrozenPosition {
-            pos: snapshot.saved_filled_len,
-            frozen_tokens: frozen,
-        });
-    }
-    let effective_stream = in_flight.or(lease.in_flight_stream);
-    let mut restored_slot = snapshot.saved_slot;
-    restored_slot.set_drop_fence(effective_stream);
-    if let Some(old_slot) = lease.slot.replace(restored_slot) {
-        let fence = effective_stream.map_or(FreeFence::Immediate, FreeFence::OnStream);
-        cache.free_mut(old_slot, fence).map_err(map_cache_err)?;
-    }
-    lease.filled_len = snapshot.saved_filled_len;
-    lease.sealed_hasher = snapshot.saved_hasher;
-    lease.unsealed_tokens = snapshot.saved_unsealed_tokens;
-    Ok(snapshot.copy_fence)
-}
-
-/// Discards an unneeded [`ScratchSnapshot`] (when all speculative tokens are accepted).
-pub fn discard_per_seq_scratch(
-    cache: &mut VeriCache,
-    snapshot: ScratchSnapshot,
-    in_flight: Option<StreamId>,
-) -> Result<(), PoolError> {
-    let fence = in_flight.map_or(FreeFence::Immediate, FreeFence::OnStream);
-    cache
-        .free_mut(snapshot.saved_slot, fence)
-        .map_err(map_cache_err)
 }

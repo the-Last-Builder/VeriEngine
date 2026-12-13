@@ -5,8 +5,7 @@
 //! alignment while honoring `clippy.toml` redlines against direct `VeriCache` calls.
 
 use vericache::{
-    ArenaConfig, ArenaId, CacheConfig, CacheError, DramTierConfig, EvictMode, HostBacking,
-    HostPinning, TierKind, VeriCache,
+    ArenaConfig, ArenaId, CacheConfig, CacheError, DramTierConfig, HostBacking, TierKind, VeriCache,
 };
 
 use crate::keys::{recommended_frame_size, recommended_per_seq_frame_size};
@@ -61,15 +60,12 @@ pub fn open_cpu_sim_cache(
         let frame_size = recommended_frame_size(specs)?;
         arenas.push(ArenaConfig {
             id: PAGED_ARENA,
-            name: "paged".to_owned(),
             block_size: frame_size,
             reserved_prefix_blocks: 0,
             gpu: None,
             dram: Some(DramTierConfig {
                 num_blocks: config.paged_blocks.max(1),
-                backing: HostBacking::Owned { alignment: 4096 },
-                pinning: HostPinning::None,
-                rdma_capable: false,
+                backing: HostBacking::Owned,
             }),
             nvme: None,
         });
@@ -81,15 +77,12 @@ pub fn open_cpu_sim_cache(
             })?;
         arenas.push(ArenaConfig {
             id: PER_SEQ_ARENA,
-            name: "per_seq".to_owned(),
             block_size: slot_size,
             reserved_prefix_blocks: 1,
             gpu: None,
             dram: Some(DramTierConfig {
                 num_blocks: config.per_seq_blocks.max(2),
-                backing: HostBacking::Owned { alignment: 4096 },
-                pinning: HostPinning::None,
-                rdma_capable: false,
+                backing: HostBacking::Owned,
             }),
             nvme: None,
         });
@@ -100,29 +93,11 @@ pub fn open_cpu_sim_cache(
     })
 }
 
-/// Evicts up to `max_evict` cold (unpinned) HostDram blocks in `arena` (oldest snapshot order)
-/// and immediately reclaims retired blocks, returning the number of evicted blocks.
+/// Evicts up to `max_evict` coldest unpinned HostDram blocks in `arena` using `VeriCache`'s
+/// deterministic 2-band LRU policy and immediately reclaims retired blocks, returning the number
+/// evicted.
 pub fn evict_cold_cpu_dram(cache: &mut VeriCache, arena: ArenaId, max_evict: usize) -> usize {
-    if max_evict == 0 {
-        let _ = cache.reclaim(arena, TierKind::Dram, 64);
-        return 0;
-    }
-    let mut entries = Vec::new();
-    cache.snapshot_resident(arena, TierKind::Dram, &mut entries);
-    let mut evicted = 0usize;
-    for entry in entries {
-        if evicted >= max_evict {
-            break;
-        }
-        if cache
-            .evict(arena, entry.key, TierKind::Dram, EvictMode::IfUnpinned)
-            .is_ok()
-        {
-            evicted += 1;
-        }
-    }
-    let _ = cache.reclaim(arena, TierKind::Dram, max_evict.max(64));
-    evicted
+    cache.evict_cold(arena, TierKind::Dram, max_evict)
 }
 
 /// Cleanly shuts down a pure-CPU simulation `VeriCache` instance.

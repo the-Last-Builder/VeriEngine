@@ -98,19 +98,41 @@ invalid:
         let _ = cache.pull_slice_from_peer_async(PeerId(1), grant, PAGED_ARENA, TierKind::Gpu, key, 0, TenantId::DEFAULT);
     }
   - |
+    fn bad_pin(cache: &mut VeriCache, key: ObjectKey) {
+        let _ = cache.pin(PAGED_ARENA, key, TierKind::Gpu);
+    }
+  - |
+    fn bad_connect_peer(cache: &mut VeriCache, ep: QpEndpointFrame) {
+        let _ = cache.connect_peer(PeerId(1), ep);
+    }
+  - |
+    fn bad_take_inbound(cache: &mut VeriCache) {
+        let _ = cache.take_inbound_grants();
+    }
+  - |
     fn bad_ufcs_evict(cache: &mut VeriCache, key: ObjectKey) {
         let _ = VeriCache::evict(cache, PAGED_ARENA, key, TierKind::Gpu, EvictMode::IfUnpinned);
     }
-  # Direct VeriCache construction & hardware hub / slab / quota configuration types
+  # Direct VeriCache construction & hardware hub / slab / quota / wire configuration types
   - |
     fn bad_construct_open(cfg: CacheConfig) {
         let _ = VeriCache::open(cfg);
     }
   - |
+    fn bad_ufcs_ensure_capacity(cache: &mut VeriCache) {
+        let _ = VeriCache::ensure_capacity(cache, PAGED_ARENA, TierKind::Gpu, 1);
+    }
+  - |
+    fn bad_ufcs_shutdown(cache: VeriCache) {
+        let _ = VeriCache::shutdown(cache);
+    }
+  - |
     use vericache::{CacheConfig, ArenaConfig, GpuTierConfig, ExternalDeviceSlab};
   - |
-    use vericache::{DramTierConfig, NvmeTierConfig, GpuDeviceConfig, NvmeHubConfig, RdmaHubConfig};
+    use vericache::{DramTierConfig, NvmeTierConfig, GpuDeviceConfig, RdmaHubConfig, PeerEndpoint};
   - |
-    use vericache::{ExternalHostSlab, GpuBacking, HostBacking, NvmeBacking, HostPinning};
+    use vericache::{ExternalHostSlab, ExternalStream, GpuBacking, HostBacking, NvmeBacking};
+  - |
+    use vericache::{CapWireFrame, GrantCapFrame, ReleaseCapFrame, RevokeFenceFrame, QpEndpointFrame, TcpChannel};
   - |
     use vericache::{PolicyConfig, TenantQuota, RoSlabConfig, RoSlabBacking, StageHandle, PullHandle};

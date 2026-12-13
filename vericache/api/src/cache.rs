@@ -4,10 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
-use vericache_drivers::sys::nvme_ffi::open_path_direct;
 use vericache_drivers::{
-    DriverError, DriverGate, ExternalStream, HostAddr, HostSlab, QpEndpointFrame, SlotStateView,
-    StreamId, TcpChannel,
+    DriverError, DriverGate, ExternalStream, HostAddr, QpEndpointFrame, SlotStateView, StreamId,
+    TcpChannel,
 };
 use vericache_kernel::rdma::wire_cap::{CapWireFrame, GrantCapFrame, RevokeFenceFrame};
 use vericache_kernel::slot::MutTicket;
@@ -28,9 +27,9 @@ use crate::handles::{
 use crate::policy::{KeyTuple, PolicyState, tier_code};
 use crate::staging::{StageDag, StagePhase, StageSpec};
 use crate::types::{
-    ArenaId, BlockPresence, BlockState, CacheError, CopyOutcome, EvictMode, FreeFence,
-    FreezeOutcome, PeerEndpoint, PeerId, PollReport, ResidentEntry, SealMode, StageStatus,
-    SyncToken, TierMask, TierStats, TransferOpts, map_driver_err,
+    ArenaId, BlockPresence, BlockState, CacheError, EvictMode, FreeFence, PeerEndpoint, PeerId,
+    PollReport, PublishOutcome, ResidentEntry, SealMode, StageOrigin, StageStatus, SyncToken,
+    TierMask, TierStats, TransferOpts, map_driver_err,
 };
 
 const VIRTUAL_STREAM_BASE: u32 = 0x8000_0000;
@@ -121,6 +120,7 @@ pub struct VeriCache {
     reserved_tickets: Vec<MutTicket>,
     gpu_device_id: Option<u32>,
     internal_stream: Option<StreamId>,
+    registered_streams: BTreeSet<StreamId>,
     stream_by_timeline: BTreeMap<u16, StreamId>,
     mut_access_stream: BTreeMap<u32, StreamId>,
     gpu_confirmed_seq: BTreeMap<u16, u64>,
@@ -254,7 +254,7 @@ impl VeriCache {
                     });
                 }
                 let (tid, first_slot) = match dram_cfg.backing {
-                    HostBacking::Owned { .. } => gate
+                    HostBacking::Owned => gate
                         .register_arena_host(kernel_arena, dram_cfg.num_blocks)
                         .map_err(|e| map_driver_err(e, "register_arena_host"))?,
                     HostBacking::External(ext) => gate
@@ -364,6 +364,7 @@ impl VeriCache {
             reserved_tickets,
             gpu_device_id,
             internal_stream,
+            registered_streams: BTreeSet::new(),
             stream_by_timeline: BTreeMap::new(),
             mut_access_stream: BTreeMap::new(),
             gpu_confirmed_seq: BTreeMap::new(),
@@ -401,6 +402,7 @@ impl VeriCache {
         self.in_flight_seals.clear();
         self.slot_to_in_flight.clear();
         self.pending_pulls.clear();
+        self.registered_streams.clear();
 
         let v_seals = std::mem::take(&mut self.virtual_seals);
         let v_quar = std::mem::take(&mut self.virtual_quarantine);
@@ -663,10 +665,6 @@ impl VeriCache {
         TierOccupancy { usages, pinned }
     }
 
-    fn collect_tenant_usages(&self, arena: ArenaId, tier: TierKind) -> BTreeMap<u32, u32> {
-        self.collect_tier_occupancy(arena, tier).usages
-    }
-
     // =========================================================================
     // Streams, Sync Watermarks, Fences & Read Protection
     // =========================================================================
@@ -678,6 +676,7 @@ impl VeriCache {
                 .gate_mut()?
                 .register_external_stream(dev_id, stream)
                 .map_err(|e| map_driver_err(e, "register_external_stream"))?;
+            self.registered_streams.insert(sid);
             Ok(sid)
         } else {
             let idx = self.virtual_streams.len();
@@ -1015,7 +1014,7 @@ impl VeriCache {
         block: MutBlock,
         key: ObjectKey,
         mode: SealMode,
-    ) -> Result<FreezeOutcome, (CacheError, MutBlock)> {
+    ) -> Result<PublishOutcome, (CacheError, Option<MutBlock>)> {
         self.freeze_inner(block, key, None, mode)
     }
 
@@ -1026,7 +1025,7 @@ impl VeriCache {
         key: ObjectKey,
         stream: StreamId,
         mode: SealMode,
-    ) -> Result<FreezeOutcome, (CacheError, MutBlock)> {
+    ) -> Result<PublishOutcome, (CacheError, Option<MutBlock>)> {
         self.freeze_inner(block, key, Some(stream), mode)
     }
 
@@ -1036,7 +1035,7 @@ impl VeriCache {
         key: ObjectKey,
         stream: Option<StreamId>,
         mode: SealMode,
-    ) -> Result<FreezeOutcome, (CacheError, MutBlock)> {
+    ) -> Result<PublishOutcome, (CacheError, Option<MutBlock>)> {
         self.drain_drop_inbox();
         let arena = block.arena();
         let tier = block.tier();
@@ -1045,7 +1044,7 @@ impl VeriCache {
 
         let (ka, tid) = match self.resolve_tier(arena, tier) {
             Ok(v) => v,
-            Err(e) => return Err((e, block)),
+            Err(e) => return Err((e, Some(block))),
         };
         let sk = ScopedKey::new(tenant, ka, key);
 
@@ -1059,7 +1058,7 @@ impl VeriCache {
                     let existing = BlockRef::from_inner(inner);
                     let fence = stream.map_or(FreeFence::Immediate, FreeFence::OnStream);
                     let _ = self.free_mut(block, fence);
-                    return Ok(FreezeOutcome {
+                    return Ok(PublishOutcome {
                         ready_fence: existing.ready_fence(),
                         block: existing,
                         deduplicated: true,
@@ -1070,7 +1069,7 @@ impl VeriCache {
                         CacheError::Busy {
                             detail: format!("key is currently sealing on arena {}", arena.0),
                         },
-                        block,
+                        Some(block),
                     ));
                 }
             }
@@ -1083,7 +1082,7 @@ impl VeriCache {
                     let existing = iseal.block.clone();
                     let fence = stream.map_or(FreeFence::Immediate, FreeFence::OnStream);
                     let _ = self.free_mut(block, fence);
-                    return Ok(FreezeOutcome {
+                    return Ok(PublishOutcome {
                         ready_fence: existing.ready_fence(),
                         block: existing,
                         deduplicated: true,
@@ -1094,7 +1093,7 @@ impl VeriCache {
                         CacheError::Busy {
                             detail: format!("key is currently sealing on arena {}", arena.0),
                         },
-                        block,
+                        Some(block),
                     ));
                 }
             }
@@ -1103,7 +1102,7 @@ impl VeriCache {
         // 2. Check existing Published replica in verified catalog.
         let existing_pin = match self.gate_mut() {
             Ok(g) => g.pin(sk, tid),
-            Err(e) => return Err((e, block)),
+            Err(e) => return Err((e, Some(block))),
         };
         match existing_pin {
             Ok(pin) => match mode {
@@ -1121,7 +1120,7 @@ impl VeriCache {
                     self.policy.on_touch(tenant, arena, tier, key);
                     let fence = stream.map_or(FreeFence::Immediate, FreeFence::OnStream);
                     let _ = self.free_mut(block, fence);
-                    return Ok(FreezeOutcome {
+                    return Ok(PublishOutcome {
                         block: existing,
                         deduplicated: true,
                         ready_fence: None,
@@ -1139,18 +1138,18 @@ impl VeriCache {
                                     CacheError::Pinned {
                                         detail: "cannot overwrite pinned block".to_owned(),
                                     },
-                                    block,
+                                    Some(block),
                                 ));
                             }
                             Err(e) => {
-                                return Err((map_driver_err(e, "overwrite evict"), block));
+                                return Err((map_driver_err(e, "overwrite evict"), Some(block)));
                             }
                         }
                     }
                 }
             },
             Err(DriverError::NotFound) => {}
-            Err(e) => return Err((map_driver_err(e, "freeze catalog probe"), block)),
+            Err(e) => return Err((map_driver_err(e, "freeze catalog probe"), Some(block))),
         }
 
         // 3. Handle pure-CPU virtual stream sealing (deferred until `poll()`).
@@ -1164,7 +1163,7 @@ impl VeriCache {
                         CacheError::InvalidArgument {
                             detail: format!("unknown virtual stream {}", vs.0),
                         },
-                        block,
+                        Some(block),
                     ));
                 }
             };
@@ -1173,7 +1172,7 @@ impl VeriCache {
                     CacheError::InvalidArgument {
                         detail: "MutBlock ticket already consumed".to_owned(),
                     },
-                    block,
+                    None,
                 ));
             }
             let slot_id = block.slot_id();
@@ -1183,14 +1182,7 @@ impl VeriCache {
                     CacheError::InvalidArgument {
                         detail: "MutBlock ticket already consumed".to_owned(),
                     },
-                    MutBlock::empty_consumed(
-                        arena,
-                        tier,
-                        slot_id,
-                        slot_index,
-                        tenant,
-                        Arc::clone(&self.drop_inbox),
-                    ),
+                    None,
                 ));
             };
             let seq = self.virtual_streams[idx].next_seq;
@@ -1221,7 +1213,7 @@ impl VeriCache {
                     cold_band: false,
                 },
             );
-            return Ok(FreezeOutcome {
+            return Ok(PublishOutcome {
                 block: bref,
                 deduplicated: false,
                 ready_fence: None,
@@ -1229,58 +1221,51 @@ impl VeriCache {
         }
 
         // 4. Verified `DriverGate::seal_mut` (synchronous or real CUDA stream).
+        if let Some(sid) = stream
+            && !self.registered_streams.contains(&sid)
+            && self.internal_stream != Some(sid)
+        {
+            return Err((
+                CacheError::InvalidArgument {
+                    detail: format!("unregistered stream {}", sid.0),
+                },
+                Some(block),
+            ));
+        }
         if block.ticket().is_none() {
             return Err((
                 CacheError::InvalidArgument {
                     detail: "MutBlock ticket already consumed".to_owned(),
                 },
-                block,
+                None,
             ));
         }
         let slot_id = block.slot_id();
-        let slot_index = block.slot_index();
         let Some(mut_ticket) = block.take_ticket() else {
             return Err((
                 CacheError::InvalidArgument {
                     detail: "MutBlock ticket already consumed".to_owned(),
                 },
-                MutBlock::empty_consumed(
-                    arena,
-                    tier,
-                    slot_id,
-                    slot_index,
-                    tenant,
-                    Arc::clone(&self.drop_inbox),
-                ),
+                None,
             ));
         };
         let (pin, fid_opt) = match self.gate_mut() {
             Ok(g) => match g.seal_mut(mut_ticket, sk, stream) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    return Err((
-                        map_driver_err(e, "seal_mut"),
-                        MutBlock::empty_consumed(
-                            arena,
-                            tier,
-                            slot_id,
-                            slot_index,
-                            tenant,
-                            Arc::clone(&self.drop_inbox),
-                        ),
-                    ));
+                    return Err((map_driver_err(e, "seal_mut"), None));
                 }
             },
             Err(e) => {
                 return Err((
                     e,
-                    MutBlock::new(
+                    Some(MutBlock::new(
                         mut_ticket,
                         arena,
                         tier,
                         tenant,
                         Arc::clone(&self.drop_inbox),
-                    ),
+                    )),
                 ));
             }
         };
@@ -1309,7 +1294,7 @@ impl VeriCache {
             );
             self.slot_to_in_flight.insert(slot_id.0, tuple);
         }
-        Ok(FreezeOutcome {
+        Ok(PublishOutcome {
             block: bref,
             deduplicated: false,
             ready_fence,
@@ -1448,7 +1433,7 @@ impl VeriCache {
         src_tier: TierKind,
         dst_tier: TierKind,
         opts: &TransferOpts,
-    ) -> Result<CopyOutcome, CacheError> {
+    ) -> Result<PublishOutcome, CacheError> {
         self.copy_to_tier_internal(
             TenantId::DEFAULT,
             arena,
@@ -1469,7 +1454,7 @@ impl VeriCache {
         src_tier: TierKind,
         dst_tier: TierKind,
         opts: &TransferOpts,
-    ) -> Result<CopyOutcome, CacheError> {
+    ) -> Result<PublishOutcome, CacheError> {
         self.copy_to_tier_internal(tenant, arena, key, src_tier, dst_tier, opts, false)
     }
 
@@ -1483,7 +1468,7 @@ impl VeriCache {
         dst_tier: TierKind,
         opts: &TransferOpts,
         cold_band: bool,
-    ) -> Result<CopyOutcome, CacheError> {
+    ) -> Result<PublishOutcome, CacheError> {
         self.drain_drop_inbox();
         let (ka, src_tid) = self.resolve_tier(arena, src_tier)?;
         let (_, dst_tid) = self.resolve_tier(arena, dst_tier)?;
@@ -1492,7 +1477,7 @@ impl VeriCache {
 
         // Deduplicate onto existing Published or Sealing replica on `dst_tier`.
         if let Some(existing) = self.pin_for_tenant(tenant, arena, key, dst_tier)? {
-            return Ok(CopyOutcome {
+            return Ok(PublishOutcome {
                 ready_fence: existing.ready_fence(),
                 block: existing,
                 deduplicated: true,
@@ -1593,7 +1578,7 @@ impl VeriCache {
             self.slot_to_in_flight.insert(dst_slot.0, dst_tuple);
         }
 
-        Ok(CopyOutcome {
+        Ok(PublishOutcome {
             block: bref,
             deduplicated: false,
             ready_fence,
@@ -1725,7 +1710,7 @@ impl VeriCache {
                 Ok(Some(block)) => {
                     return StagePhase::Ready {
                         block,
-                        origin_tier: spec.target_tier,
+                        origin: StageOrigin::Local(spec.target_tier),
                     };
                 }
                 Ok(None) => {}
@@ -1746,7 +1731,7 @@ impl VeriCache {
             ) {
                 Ok(out) => StagePhase::Ready {
                     block: out.block,
-                    origin_tier: TierKind::Dram,
+                    origin: StageOrigin::Local(TierKind::Dram),
                 },
                 Err(CacheError::TierFull { .. })
                     if self.can_wait_for_tier_capacity(spec.arena, TierKind::Gpu) =>
@@ -1780,16 +1765,21 @@ impl VeriCache {
                         if spec.target_tier == TierKind::Dram {
                             StagePhase::Ready {
                                 block: out.block,
-                                origin_tier: TierKind::Nvme,
+                                origin: StageOrigin::Local(TierKind::Nvme),
                             }
                         } else {
-                            self.launch_stage_hop2(spec, out.block, transient, TierKind::Nvme)
+                            self.launch_stage_hop2(
+                                spec,
+                                out.block,
+                                transient,
+                                StageOrigin::Local(TierKind::Nvme),
+                            )
                         }
                     } else {
                         StagePhase::Hop1InFlight {
-                            dram_block: out.block,
+                            hop1_block: out.block,
                             transient_dram: transient,
-                            origin_tier: TierKind::Nvme,
+                            origin: StageOrigin::Local(TierKind::Nvme),
                             pull_handle: None,
                         }
                     }
@@ -1818,9 +1808,9 @@ impl VeriCache {
                 ) {
                     Ok((ph, bref)) => {
                         return StagePhase::Hop1InFlight {
-                            dram_block: bref,
+                            hop1_block: bref,
                             transient_dram: false,
-                            origin_tier: TierKind::Gpu,
+                            origin: StageOrigin::Remote(peer),
                             pull_handle: Some(ph),
                         };
                     }
@@ -1854,9 +1844,9 @@ impl VeriCache {
                 spec.tenant,
             ) {
                 Ok((ph, bref)) => StagePhase::Hop1InFlight {
-                    dram_block: bref,
+                    hop1_block: bref,
                     transient_dram: spec.target_tier == TierKind::Gpu,
-                    origin_tier: TierKind::Dram,
+                    origin: StageOrigin::Remote(peer),
                     pull_handle: Some(ph),
                 },
                 Err(CacheError::TierFull { .. })
@@ -1876,9 +1866,9 @@ impl VeriCache {
     fn launch_stage_hop2(
         &mut self,
         spec: &StageSpec,
-        dram_block: BlockRef,
+        hop1_block: BlockRef,
         transient_dram: bool,
-        origin_tier: TierKind,
+        origin: StageOrigin,
     ) -> StagePhase {
         match self.copy_to_tier_internal(
             spec.tenant,
@@ -1890,7 +1880,7 @@ impl VeriCache {
             false,
         ) {
             Ok(gpu_out) => {
-                drop(dram_block);
+                drop(hop1_block);
                 if transient_dram {
                     self.drain_drop_inbox();
                     let _ = self.evict_for_tenant(
@@ -1903,20 +1893,20 @@ impl VeriCache {
                 }
                 StagePhase::Ready {
                     block: gpu_out.block,
-                    origin_tier,
+                    origin,
                 }
             }
             Err(CacheError::TierFull { .. })
                 if self.can_wait_for_tier_capacity(spec.arena, TierKind::Gpu) =>
             {
                 StagePhase::Hop1ReadyWaitingTarget {
-                    dram_block,
+                    hop1_block,
                     transient_dram,
-                    origin_tier,
+                    origin,
                 }
             }
             Err(err) => {
-                drop(dram_block);
+                drop(hop1_block);
                 if transient_dram {
                     self.drain_drop_inbox();
                     let _ = self.evict_for_tenant(
@@ -1948,9 +1938,9 @@ impl VeriCache {
                     p
                 }
                 StagePhase::Hop1InFlight {
-                    dram_block,
+                    hop1_block,
                     transient_dram,
-                    origin_tier,
+                    origin,
                     pull_handle,
                 } => {
                     if let Some(ph) = pull_handle {
@@ -1960,47 +1950,42 @@ impl VeriCache {
                                 if pulled.tier() == task.spec.target_tier {
                                     StagePhase::Ready {
                                         block: pulled,
-                                        origin_tier,
+                                        origin,
                                     }
                                 } else {
                                     self.launch_stage_hop2(
                                         &task.spec,
                                         pulled,
                                         transient_dram,
-                                        origin_tier,
+                                        origin,
                                     )
                                 }
                             }
                             Some(Err(err)) => {
                                 advanced += 1;
-                                drop(dram_block);
+                                drop(hop1_block);
                                 StagePhase::Failed(err)
                             }
                             None => StagePhase::Hop1InFlight {
-                                dram_block,
+                                hop1_block,
                                 transient_dram,
-                                origin_tier,
+                                origin,
                                 pull_handle: Some(ph),
                             },
                         }
-                    } else if dram_block.is_published() {
+                    } else if hop1_block.is_published() {
                         advanced += 1;
                         if task.spec.target_tier == TierKind::Dram {
                             StagePhase::Ready {
-                                block: dram_block,
-                                origin_tier,
+                                block: hop1_block,
+                                origin,
                             }
                         } else {
-                            self.launch_stage_hop2(
-                                &task.spec,
-                                dram_block,
-                                transient_dram,
-                                origin_tier,
-                            )
+                            self.launch_stage_hop2(&task.spec, hop1_block, transient_dram, origin)
                         }
-                    } else if StageDag::is_hop1_failed(&dram_block) {
+                    } else if StageDag::is_hop1_failed(&hop1_block) {
                         advanced += 1;
-                        drop(dram_block);
+                        drop(hop1_block);
                         StagePhase::Failed(CacheError::Driver {
                             detail: format!(
                                 "async Hop-1 staging failed for arena {}",
@@ -2009,20 +1994,19 @@ impl VeriCache {
                         })
                     } else {
                         StagePhase::Hop1InFlight {
-                            dram_block,
+                            hop1_block,
                             transient_dram,
-                            origin_tier,
+                            origin,
                             pull_handle: None,
                         }
                     }
                 }
                 StagePhase::Hop1ReadyWaitingTarget {
-                    dram_block,
+                    hop1_block,
                     transient_dram,
-                    origin_tier,
+                    origin,
                 } => {
-                    let p =
-                        self.launch_stage_hop2(&task.spec, dram_block, transient_dram, origin_tier);
+                    let p = self.launch_stage_hop2(&task.spec, hop1_block, transient_dram, origin);
                     if !matches!(p, StagePhase::Hop1ReadyWaitingTarget { .. }) {
                         advanced += 1;
                     }
@@ -2059,29 +2043,21 @@ impl VeriCache {
                         ),
                     });
                 }
-                let slab = HostSlab::alloc(bytes.len())
-                    .map_err(|e| map_driver_err(e, "HostSlab::alloc(ro_slab)"))?;
-                slab.write_slice(0, &bytes)
-                    .map_err(|e| map_driver_err(e, "HostSlab::write_slice(ro_slab)"))?;
                 self.gate_mut()?
-                    .register_ro_slab_host(cfg.num_rows, cfg.row_bytes, slab)
-                    .map_err(|e| map_driver_err(e, "register_ro_slab_host"))
+                    .register_ro_slab_host_bytes(cfg.num_rows, cfg.row_bytes, &bytes)
+                    .map_err(|e| map_driver_err(e, "register_ro_slab_host_bytes"))
             }
-            RoSlabBacking::HostExternal(ext) => {
-                let slab = HostSlab::from_external(ext);
-                self.gate_mut()?
-                    .register_ro_slab_host(cfg.num_rows, cfg.row_bytes, slab)
-                    .map_err(|e| map_driver_err(e, "register_ro_slab_host(external)"))
-            }
+            RoSlabBacking::HostExternal(ext) => self
+                .gate_mut()?
+                .register_ro_slab_host_external(cfg.num_rows, cfg.row_bytes, ext)
+                .map_err(|e| map_driver_err(e, "register_ro_slab_host_external")),
             RoSlabBacking::NvmePath { path, base_offset } => {
                 let path_str = path.to_str().ok_or_else(|| CacheError::InvalidArgument {
                     detail: "NVMe ReadOnlySlab path must be valid UTF-8".to_owned(),
                 })?;
-                let file = open_path_direct(path_str, base_offset, total, true, false)
-                    .map_err(|e| map_driver_err(e, "open_path_direct(ro_slab)"))?;
                 self.gate_mut()?
-                    .register_ro_slab_nvme(cfg.num_rows, cfg.row_bytes, file)
-                    .map_err(|e| map_driver_err(e, "register_ro_slab_nvme"))
+                    .register_ro_slab_nvme_path(cfg.num_rows, cfg.row_bytes, path_str, base_offset)
+                    .map_err(|e| map_driver_err(e, "register_ro_slab_nvme_path"))
             }
         }
     }
@@ -2411,6 +2387,7 @@ impl VeriCache {
             tier,
             None,
             &occ.usages,
+            &occ.pinned,
             deficit.saturating_mul(4).max(16),
         );
         let downstream = self.policy.downstream_tier(tier).filter(|&dt| {
@@ -2521,10 +2498,10 @@ impl VeriCache {
             return 0;
         }
         self.drain_drop_inbox();
-        let usages = self.collect_tenant_usages(arena, tier);
+        let occ = self.collect_tier_occupancy(arena, tier);
         let victims =
             self.policy
-                .select_victims(arena, tier, None, &usages, max_blocks.saturating_mul(2));
+                .select_victims(arena, tier, None, &occ.usages, &occ.pinned, max_blocks);
         let mut evicted = 0usize;
         for (v_tenant, v_key) in victims {
             if evicted >= max_blocks {
@@ -2554,13 +2531,14 @@ impl VeriCache {
             return 0;
         }
         self.drain_drop_inbox();
-        let usages = self.collect_tenant_usages(arena, tier);
+        let occ = self.collect_tier_occupancy(arena, tier);
         let victims = self.policy.select_victims(
             arena,
             tier,
             Some(tenant),
-            &usages,
-            max_blocks.saturating_mul(2),
+            &occ.usages,
+            &occ.pinned,
+            max_blocks,
         );
         let mut evicted = 0usize;
         for (v_tenant, v_key) in victims {

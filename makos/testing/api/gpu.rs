@@ -334,7 +334,7 @@ pub mod whitebox {
         pub fn cache_mut(&mut self) -> &mut VeriCache;
         /// Advances `VeriCache` hardware completions, cascading demotions, `StageDag`, and reclamation.
         pub fn poll(&mut self) -> Result<PollReport, CudaError>;
-        /// Attempts a single O(1) non-blocking `ensure_capacity` step for `(arena, tier, needed)`.
+        /// Attempts a single non-blocking `ensure_capacity` step for `(arena, tier, needed)`.
         pub fn try_ensure_capacity(&mut self, arena: ArenaId, tier: TierKind, needed: usize) -> Result<CapacityOutcome, CudaError>;
         /// Reclaims up to `max_blocks` retired (unlinked and unpinned) blocks on `(arena, tier)`.
         pub fn reclaim_retired_blocks(&mut self, arena: ArenaId, tier: TierKind, max_blocks: usize) -> Result<usize, CudaError>;

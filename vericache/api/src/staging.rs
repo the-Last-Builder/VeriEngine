@@ -6,7 +6,8 @@ use vericache_kernel::rdma::wire_cap::GrantCapFrame;
 
 use crate::handles::{BlockRef, PullHandle, StageHandle};
 use crate::types::{
-    ArenaId, BlockState, CacheError, ObjectKey, StageStatus, TenantId, TierKind, TransferOpts,
+    ArenaId, BlockState, CacheError, ObjectKey, StageOrigin, StageStatus, TenantId, TierKind,
+    TransferOpts,
 };
 
 #[derive(Clone, Debug)]
@@ -22,19 +23,19 @@ pub(crate) struct StageSpec {
 pub(crate) enum StagePhase {
     Queued,
     Hop1InFlight {
-        dram_block: BlockRef,
+        hop1_block: BlockRef,
         transient_dram: bool,
-        origin_tier: TierKind,
+        origin: StageOrigin,
         pull_handle: Option<PullHandle>,
     },
     Hop1ReadyWaitingTarget {
-        dram_block: BlockRef,
+        hop1_block: BlockRef,
         transient_dram: bool,
-        origin_tier: TierKind,
+        origin: StageOrigin,
     },
     Ready {
         block: BlockRef,
-        origin_tier: TierKind,
+        origin: StageOrigin,
     },
     Failed(CacheError),
 }
@@ -85,8 +86,8 @@ impl StageDag {
         );
         if is_terminal && let Some(task) = self.tasks.remove(&handle.0) {
             match task.phase {
-                StagePhase::Ready { block, origin_tier } => {
-                    return StageStatus::Ready { block, origin_tier };
+                StagePhase::Ready { block, origin } => {
+                    return StageStatus::Ready { block, origin };
                 }
                 StagePhase::Failed(err) => return StageStatus::Failed(err),
                 _ => {}
@@ -107,16 +108,16 @@ impl StageDag {
         let task = self.tasks.remove(&handle.0)?;
         match task.phase {
             StagePhase::Hop1InFlight {
-                dram_block,
+                hop1_block,
                 transient_dram,
                 ..
             }
             | StagePhase::Hop1ReadyWaitingTarget {
-                dram_block,
+                hop1_block,
                 transient_dram,
                 ..
             } => {
-                drop(dram_block);
+                drop(hop1_block);
                 if transient_dram {
                     Some((task.spec.tenant, task.spec.arena, task.spec.key))
                 } else {

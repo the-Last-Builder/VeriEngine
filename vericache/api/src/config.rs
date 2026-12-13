@@ -18,33 +18,20 @@ pub enum GpuBacking {
 pub struct GpuTierConfig {
     pub num_blocks: u32,
     pub backing: GpuBacking,
-    pub rdma_capable: bool,
 }
 
 /// Backing storage for a Host DRAM tier.
 pub enum HostBacking {
     /// Owned 4 KiB-aligned host slab.
-    Owned { alignment: usize },
+    Owned,
     /// Externally owned 4 KiB-aligned host slab.
     External(ExternalHostSlab),
-}
-
-/// Host DRAM pinning mode for CUDA transfers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum HostPinning {
-    /// Plain pageable host memory (pure-CPU simulation).
-    #[default]
-    None,
-    /// Register with CUDA for asynchronous DMA transfers when a GPU device is present.
-    CudaRegister,
 }
 
 /// Host DRAM tier configuration for one arena.
 pub struct DramTierConfig {
     pub num_blocks: u32,
     pub backing: HostBacking,
-    pub pinning: HostPinning,
-    pub rdma_capable: bool,
 }
 
 /// Backing storage for a local NVMe `O_DIRECT` tier.
@@ -71,7 +58,6 @@ pub struct NvmeTierConfig {
 /// Per-arena configuration spanning optional GPU, Host DRAM, and Local NVMe tiers.
 pub struct ArenaConfig {
     pub id: ArenaId,
-    pub name: String,
     pub block_size: usize,
     /// Number of leading physical frame indices permanently reserved (for example `1` for `NULL_SLOT_ID`).
     pub reserved_prefix_blocks: u32,
@@ -84,13 +70,6 @@ pub struct ArenaConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GpuDeviceConfig {
     pub device_id: u32,
-    pub internal_event_ring: u32,
-}
-
-/// Local NVMe `io_uring` queue configuration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NvmeHubConfig {
-    pub queue_depth: u32,
 }
 
 /// RDMA HCA configuration for cross-node P/D state delivery.
@@ -166,7 +145,6 @@ pub struct CacheConfig {
     pub version_quota: u64,
     pub arenas: Vec<ArenaConfig>,
     pub gpu_device: Option<GpuDeviceConfig>,
-    pub nvme_hub: Option<NvmeHubConfig>,
     pub rdma: Option<RdmaHubConfig>,
     pub policy: PolicyConfig,
 }
@@ -179,7 +157,6 @@ impl CacheConfig {
             version_quota: 1 << 24,
             arenas,
             gpu_device: None,
-            nvme_hub: None,
             rdma: None,
             policy: PolicyConfig::default(),
         }
@@ -192,11 +169,6 @@ impl CacheConfig {
 
     pub fn with_gpu_device(mut self, gpu_device: GpuDeviceConfig) -> Self {
         self.gpu_device = Some(gpu_device);
-        self
-    }
-
-    pub fn with_nvme_hub(mut self, nvme_hub: NvmeHubConfig) -> Self {
-        self.nvme_hub = Some(nvme_hub);
         self
     }
 

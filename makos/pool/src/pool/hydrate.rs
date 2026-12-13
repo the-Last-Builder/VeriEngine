@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use vericache::{
-    ArenaId, BlockRef, MutBlock, ObjectKey, StageHandle, StageStatus, StreamId, TenantId, TierKind,
-    TransferOpts, VeriCache,
+    ArenaId, BlockRef, MutBlock, ObjectKey, StageHandle, StageOrigin, StageStatus, StreamId,
+    TenantId, TierKind, TransferOpts, VeriCache,
 };
 
 use crate::keys::PrefixHasher;
@@ -20,21 +20,21 @@ use super::{Pool, hot_tier};
 
 const MAX_SYNC_HYDRATE_POLLS: usize = 200_000;
 
-/// Inputs specifying a tenant-scoped multi-tier prefix hydration request.
+/// Inputs specifying a multi-tier prefix hydration request.
 #[derive(Clone, Copy)]
-pub struct HydrateRequest<'a> {
+pub(crate) struct HydrateRequest<'a> {
     /// Tenant namespace isolating cached keys and capacity quotas.
-    pub tenant: TenantId,
+    pub(crate) tenant: TenantId,
     /// Optional local [`Checkpoint`] and exact prefix length to reuse zero-copy.
-    pub local_prefix: Option<(&'a Checkpoint, usize)>,
+    pub(crate) local_prefix: Option<(&'a Checkpoint, usize)>,
     /// Prompt token sequence whose prefix up to `max_hydrate_tokens` is probed.
-    pub prompt_tokens: &'a [u32],
+    pub(crate) prompt_tokens: &'a [u32],
     /// Maximum number of prefix tokens eligible for hydration.
-    pub max_hydrate_tokens: usize,
+    pub(crate) max_hydrate_tokens: usize,
     /// Total token capacity to reserve on the returned [`Lease`].
-    pub target_tokens: usize,
+    pub(crate) target_tokens: usize,
     /// Optional compute/transfer stream used to fence asynchronous promotions.
-    pub stream: Option<StreamId>,
+    pub(crate) stream: Option<StreamId>,
 }
 
 struct StagedPage {
@@ -68,7 +68,7 @@ struct PerSeqStagePlan {
 /// Uses `VeriCache::stage_to_tier_for_tenant_async` so 2-hop `Nvme -> Dram -> Gpu` and remote
 /// RDMA promotions advance incrementally inside scheduler ticks with zero spinning.
 #[must_use]
-pub struct HydrateJob {
+pub(crate) struct HydrateJob {
     pool_id: u64,
     tenant: TenantId,
     tokens_per_page: u32,
@@ -93,7 +93,7 @@ pub struct HydrateJob {
 
 /// Progress outcome of one non-blocking [`poll_hydrate`] call.
 #[must_use]
-pub enum HydrateStep {
+pub(crate) enum HydrateStep {
     /// One or more asynchronous `VeriCache` staging hops remain in flight; call `cache.poll()`
     /// and re-invoke `poll_hydrate` on a later tick.
     Pending(HydrateJob),
@@ -148,7 +148,11 @@ fn poll_special(
     };
     match cache.poll_stage(h) {
         StageStatus::Pending => Ok(false),
-        StageStatus::Ready { block, origin_tier } => {
+        StageStatus::Ready { block, origin } => {
+            let origin_tier = match origin {
+                StageOrigin::Local(t) => t,
+                StageOrigin::Remote(_) => block.tier(),
+            };
             st.handle = None;
             st.resolved = Some((block, origin_tier));
             Ok(true)
@@ -261,12 +265,12 @@ fn stage_full_pages(
     cache.locate_batch_for_tenant(req.tenant, PAGED_ARENA, &keys, &mut presences);
     let local_hit_count = presences
         .iter()
-        .take_while(|p| p.hottest_local().is_some())
+        .take_while(|p| p.hottest_live().is_some())
         .count();
 
     let mut order: Vec<usize> = (0..local_hit_count).collect();
     order.sort_by_key(|&idx| {
-        let rank: u8 = match presences[idx].hottest_local() {
+        let rank: u8 = match presences[idx].hottest_live() {
             Some(TierKind::Gpu) => 0,
             Some(TierKind::Dram) => 1,
             Some(TierKind::Nvme) => 2,
@@ -324,7 +328,7 @@ fn stage_per_seq_candidates(
                 .derive_per_seq_key(h.digest(), u64_from_usize(req.max_hydrate_tokens));
             if cache
                 .locate_for_tenant(req.tenant, PER_SEQ_ARENA, key)
-                .hottest_local()
+                .hottest_live()
                 .is_some()
             {
                 let handle = stage_key(cache, req.tenant, PER_SEQ_ARENA, key, req.stream);
@@ -364,11 +368,11 @@ fn stage_per_seq_candidates(
             .derive_per_seq_key(exact_digest, u64_from_usize(req.max_hydrate_tokens));
         let has_partial = cache
             .locate_for_tenant(req.tenant, PAGED_ARENA, partial_key)
-            .hottest_local()
+            .hottest_live()
             .is_some();
         let has_ps = cache
             .locate_for_tenant(req.tenant, PER_SEQ_ARENA, per_seq_key)
-            .hottest_local()
+            .hottest_live()
             .is_some();
         if has_partial && has_ps {
             let tail_h = stage_key(cache, req.tenant, PAGED_ARENA, partial_key, req.stream);
@@ -415,7 +419,7 @@ fn stage_per_seq_candidates(
             &mut per_seq_presences,
         );
         for idx in (0..projected_full_pages).rev() {
-            if per_seq_presences[idx].hottest_local().is_some() {
+            if per_seq_presences[idx].hottest_live().is_some() {
                 let handle = stage_key(
                     cache,
                     req.tenant,
@@ -441,7 +445,7 @@ fn stage_per_seq_candidates(
 /// Begins non-blocking multi-tier prefix hydration, launching `StageDag` handles for locally
 /// resident full pages, exact unaligned `(Paged partial tail + PerSeq)` turn boundaries, and
 /// aligned `PerSeq` checkpoints without spinning.
-pub fn begin_hydrate(
+pub(crate) fn begin_hydrate(
     pool: &Pool,
     cache: &mut VeriCache,
     req: HydrateRequest<'_>,
@@ -560,7 +564,11 @@ fn poll_in_flight_stages(
         };
         match cache.poll_stage(handle) {
             StageStatus::Pending => all_ready = false,
-            StageStatus::Ready { block, origin_tier } => {
+            StageStatus::Ready { block, origin } => {
+                let origin_tier = match origin {
+                    StageOrigin::Local(t) => t,
+                    StageOrigin::Remote(_) => block.tier(),
+                };
                 job.staged_pages[idx].handle = None;
                 job.staged_pages[idx].resolved = Some((block, origin_tier));
             }
@@ -796,7 +804,7 @@ fn finalize_hydrated_lease(
 
 /// Advances a [`HydrateJob`] by one non-blocking tick, returning [`HydrateStep::Pending`] if
 /// any asynchronous staging hop is still in flight or [`HydrateStep::Ready`] once complete.
-pub fn poll_hydrate(
+pub(crate) fn poll_hydrate(
     pool: &Pool,
     cache: &mut VeriCache,
     mut job: HydrateJob,
@@ -808,9 +816,9 @@ pub fn poll_hydrate(
     finalize_hydrated_lease(pool, cache, job).map(HydrateStep::Ready)
 }
 
-/// Tenant-scoped synchronous prefix hydration built over non-blocking [`begin_hydrate`] /
-/// [`poll_hydrate`] with zero spin loops.
-pub fn hydrate_for_tenant(
+/// Drives [`begin_hydrate`] / [`poll_hydrate`] to completion with a bounded `cache.poll()` loop
+/// for synchronous `Pool::hydrate_from_cache` callers.
+fn hydrate_sync_bounded(
     pool: &Pool,
     cache: &mut VeriCache,
     req: HydrateRequest<'_>,
@@ -843,7 +851,7 @@ impl Pool {
         target_tokens: usize,
         stream: Option<StreamId>,
     ) -> Result<HydrateResult, PoolError> {
-        hydrate_for_tenant(
+        hydrate_sync_bounded(
             self,
             cache,
             HydrateRequest {

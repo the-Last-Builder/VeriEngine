@@ -32,11 +32,8 @@ pub use keys::{
     prefix_hash, probe_local, recommended_frame_size, recommended_per_seq_frame_size,
 };
 pub use pool::{
-    Checkpoint, CopyPlan, Denied, HydrateJob, HydrateRequest, HydrateResult, HydrateStep, Lease,
-    NULL_SLOT_ID, PageNode, Pool, PoolConfig, PoolError, PoolStats, ScratchSnapshot, begin_hydrate,
-    checkpoint_for_tenant, discard_per_seq_scratch, gather_ro_slab_rows, hydrate_for_tenant,
-    poll_hydrate, restore_per_seq_scratch, retire_for_tenant, rewind_unsealed,
-    snapshot_per_seq_scratch,
+    Checkpoint, CopyPlan, Denied, HydrateResult, Lease, NULL_SLOT_ID, PageNode, Pool, PoolConfig,
+    PoolError, PoolStats,
 };
 pub use sim_cache::{
     CpuSimCacheConfig, close_cpu_sim_cache, evict_cold_cpu_dram, open_cpu_sim_cache,
@@ -46,9 +43,6 @@ pub use spec::{
     PerSeqFrameLayout, PerSeqPlaneLayout, StateShard, StateSpec,
 };
 pub use vericache::{
-    ArenaId, BlockPresence, BlockRef, BlockState, CacheError, EventFence, EvictMode, FreeFence,
-    GrantCapFrame, MutBlock, ObjectKey, PeerEndpoint, PeerId, PolicyConfig, PollReport, PullHandle,
-    Readiness, ResidentEntry, RevokeFenceFrame, RoSlabBacking, RoSlabConfig, SealMode, SlabId,
-    StageHandle, StageStatus, StreamId, SubRange, SyncToken, TcpChannel, TenantId, TenantQuota,
-    TierKind, TierMask, TierStats, TransferOpts, VeriCache, VersionId,
+    ArenaId, BlockRef, BlockState, CacheError, EventFence, ObjectKey, PollReport, StreamId,
+    SyncToken, TierKind, VeriCache,
 };

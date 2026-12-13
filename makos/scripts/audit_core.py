@@ -3,7 +3,7 @@
 
 Enforcement is partitioned across three orthogonal layers with zero duplicate checks:
   1. rustc + Cargo DAG (`audit_core.py`): crate allowlists/denylists, feature isolation
-     (`vericache/cuda`, `vericache/internals`, `fastrand/std`), build-time CUDA link bans,
+     (`vericache/cuda`, `fastrand/std`), build-time CUDA link bans,
      and active crate-root lint attributes (`#![forbid(unsafe_code)]`,
      `#![deny(clippy::disallowed_*)]`, `#![cfg_attr(not(test), deny(...))]`).
   2. clippy (`clippy.toml`, generated from this file and structurally parsed with `tomllib`):
@@ -51,12 +51,6 @@ VERICACHE_INTERNAL_CRATES = frozenset(
         "vericache-tokens",
         "vericache-kernel",
         "vericache-drivers",
-        "vericache-core",
-        "vericache-transfer",
-        "vericache-transfer-core",
-        "vericache-foundation",
-        "transfer",
-        "foundation",
         "io-uring",
         "io_uring",
     }
@@ -147,7 +141,6 @@ CLIPPY_VERICACHE_DIRECT_TYPES: tuple[ClippyRule, ...] = tuple(
         "vericache::DramTierConfig",
         "vericache::NvmeTierConfig",
         "vericache::GpuDeviceConfig",
-        "vericache::NvmeHubConfig",
         "vericache::RdmaHubConfig",
         "vericache::PolicyConfig",
         "vericache::TenantQuota",
@@ -157,10 +150,17 @@ CLIPPY_VERICACHE_DIRECT_TYPES: tuple[ClippyRule, ...] = tuple(
         "vericache::PullHandle",
         "vericache::ExternalDeviceSlab",
         "vericache::ExternalHostSlab",
+        "vericache::ExternalStream",
         "vericache::GpuBacking",
         "vericache::HostBacking",
         "vericache::NvmeBacking",
-        "vericache::HostPinning",
+        "vericache::PeerEndpoint",
+        "vericache::CapWireFrame",
+        "vericache::GrantCapFrame",
+        "vericache::ReleaseCapFrame",
+        "vericache::RevokeFenceFrame",
+        "vericache::QpEndpointFrame",
+        "vericache::TcpChannel",
     )
 )
 
@@ -173,6 +173,7 @@ CLIPPY_VERICACHE_DIRECT_METHODS: tuple[ClippyRule, ...] = (
     ClippyRule("vericache::VeriCache::evict_cold", _REASON_VERICACHE_OP),
     ClippyRule("vericache::VeriCache::evict_tenant", _REASON_VERICACHE_OP),
     ClippyRule("vericache::VeriCache::add_peer", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::connect_peer", _REASON_VERICACHE_OP),
     ClippyRule("vericache::VeriCache::register_stream", _REASON_VERICACHE_OP),
     ClippyRule("vericache::VeriCache::record_sync", _REASON_VERICACHE_OP),
     ClippyRule("vericache::VeriCache::record_fence", _REASON_VERICACHE_OP),
@@ -209,6 +210,10 @@ CLIPPY_VERICACHE_DIRECT_METHODS: tuple[ClippyRule, ...] = (
     ClippyRule("vericache::VeriCache::grant_remote_read", _REASON_VERICACHE_OP),
     ClippyRule("vericache::VeriCache::revoke_remote_grant", _REASON_VERICACHE_OP),
     ClippyRule("vericache::VeriCache::send_rdma_control", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::take_inbound_grants", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::take_inbound_revokes", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::take_completed_rdma_binds", _REASON_VERICACHE_OP),
+    ClippyRule("vericache::VeriCache::take_completed_rdma_revokes", _REASON_VERICACHE_OP),
     ClippyRule("vericache::VeriCache::pull_slice_from_peer_async", _REASON_VERICACHE_OP),
     ClippyRule("vericache::VeriCache::poll_pull", _REASON_VERICACHE_OP),
     ClippyRule("vericache::VeriCache::evict", _REASON_VERICACHE_OP),
@@ -297,8 +302,9 @@ CRATE_DENY_OR_FORBID_ATTR_RE = re.compile(r"(?m)^\s*#!\[(?:deny|forbid)\(([^)]+)
 CRATE_NOT_TEST_DENY_RE = re.compile(
     r"(?m)^\s*#!\[cfg_attr\(\s*not\(\s*test\s*\)\s*,\s*(?:deny|forbid)\(([^)]+)\)\s*,?\s*\)\]\s*$"
 )
-VERICACHE_CUDA_TREE_RE = re.compile(r"vericache(-core|-transfer)?\s+v[^[]+\[[^]]*\bcuda\b")
-VERICACHE_INTERNALS_TREE_RE = re.compile(r"vericache\s+v[^[]+\[[^]]*\binternals\b")
+VERICACHE_CUDA_TREE_RE = re.compile(
+    r"vericache(?:-(?:tokens|kernel|drivers))?\s+v[^[]+\[[^]]*\bcuda\b"
+)
 FASTRAND_UNSEEDED_TREE_RE = re.compile(r"fastrand\s+v[^[]+\[[^]]*\b(?:std|js)\b")
 
 
@@ -1007,7 +1013,6 @@ def is_core_dep(dep_name: str) -> bool:
         dep_name == "makos"
         or dep_name.startswith("makos-")
         or dep_name.startswith("vericache")
-        or dep_name in {"transfer", "foundation"}
     )
 
 
@@ -1352,10 +1357,6 @@ def audit_package(
                     f"{pkg_name} [{tier.name}]: `vericache` dependency must set `default-features = false`"
                 )
             dep_features = dep.get("features", [])
-            if "internals" in dep_features:
-                failures.append(
-                    f"{pkg_name} [{tier.name}]: must not enable `vericache/internals` feature"
-                )
             if "cuda" in dep_features and not tier.allow_vericache_cuda_feature:
                 failures.append(
                     f"{pkg_name} [{tier.name}]: must not enable `vericache/cuda` feature"
@@ -1375,10 +1376,6 @@ def audit_package(
     # 1b. Package `[features]` table must never forward forbidden dependency features.
     for feat_name, targets in pkg.get("features", {}).items():
         for target_feat in targets:
-            if target_feat in ("vericache/internals", "vericache?/internals"):
-                failures.append(
-                    f"{pkg_name} [{tier.name}]: feature `{feat_name}` must not forward `{target_feat}`"
-                )
             if not tier.allow_vericache_cuda_feature and target_feat in (
                 "vericache/cuda",
                 "vericache?/cuda",
@@ -1472,7 +1469,7 @@ def audit_package(
         if cur_pkg is not None:
             cname = cur_pkg["name"]
             # Include both workspace members and local path dependencies (source is None) so
-            # external model packages also audit path-linked makos-cuda and vericache-transfer.
+            # external model packages also audit path-linked makos-cuda and vericache-drivers.
             if nid in workspace_members or cur_pkg.get("source") is None:
                 local_closure_dirs.add(
                     (cname, pathlib.Path(cur_pkg["manifest_path"]).resolve().parent)
@@ -1499,8 +1496,8 @@ def audit_package(
                         "forbidden build-time CUDA `cargo:rustc-link-lib/arg` directive (runtime dlopen only)"
                     )
 
-    # 4. Single-package feature tree check (zero `vericache/internals` everywhere;
-    #    zero `vericache/cuda` and zero unseeded `fastrand/{std,js}` on pure-CPU tiers).
+    # 4. Single-package feature tree check (zero `vericache/cuda` and zero unseeded
+    #    `fastrand/{std,js}` on pure-CPU tiers).
     proc = subprocess.run(
         [
             "cargo",
@@ -1530,10 +1527,6 @@ def audit_package(
         for banned in sorted(tree_crates & tier.forbidden_transitive_deps):
             failures.append(
                 f"{pkg_name} [{tier.name}]: forbidden transitive dependency `{banned}`"
-            )
-        if VERICACHE_INTERNALS_TREE_RE.search(proc.stdout):
-            failures.append(
-                f"{pkg_name} [{tier.name}]: dependency tree resolves `vericache` with forbidden feature `internals`"
             )
         if tier.forbid_vericache_cuda_per_pkg and VERICACHE_CUDA_TREE_RE.search(proc.stdout):
             failures.append(
@@ -2070,12 +2063,75 @@ def run_sync_metrics(repo_root: pathlib.Path) -> int:
     return 0
 
 
+def audit_vericache_rule_parity(makos_root: pathlib.Path, failures: list[str]) -> None:
+    """Verify exact lockstep parity between `CLIPPY_VERICACHE_DIRECT_{TYPES,METHODS}` and
+    `makos/rules/no-direct-vericache-ops.yml` so ast-grep and clippy rules never drift."""
+    rule_path = makos_root / "rules" / "no-direct-vericache-ops.yml"
+    if not rule_path.is_file():
+        failures.append(f"{rule_path}: missing ast-grep rule for VeriCache parity check")
+        return
+
+    text = rule_path.read_text(encoding="utf-8")
+    regexes = re.findall(r"regex:\s*'([^']+)'", text)
+    if len(regexes) != 7:
+        failures.append(
+            f"{rule_path}: expected 7 regex clauses (3 method, 1 VeriCache UFCS, 3 type), found {len(regexes)}"
+        )
+        return
+
+    def parse_alt(pat: str, prefix: str, suffix: str) -> set[str] | None:
+        if not (pat.startswith(prefix) and pat.endswith(suffix)):
+            return None
+        inner = pat[len(prefix) : len(pat) - len(suffix)]
+        return set(inner.split("|")) if inner else set()
+
+    field_m0 = parse_alt(regexes[0], "^(", ")$")
+    field_m1 = parse_alt(regexes[1], "^(", ")$")
+    scoped_m = parse_alt(regexes[2], "^(", ")$")
+    ufcs_m = parse_alt(regexes[3], "(^|::)VeriCache::(", ")$")
+    use_t = parse_alt(regexes[4], r"\b(", r")\b")
+    type_t = parse_alt(regexes[5], "^(", ")$")
+    ident_t = parse_alt(regexes[6], "^(", ")$")
+
+    if None in (field_m0, field_m1, scoped_m, ufcs_m, use_t, type_t, ident_t):
+        failures.append(f"{rule_path}: unexpected regex structure in VeriCache parity check")
+        return
+
+    if not (field_m0 == field_m1 == scoped_m):
+        failures.append(f"{rule_path}: method regex clauses 1-3 diverged")
+    if not (use_t == type_t == ident_t):
+        failures.append(f"{rule_path}: type regex clauses 5-7 diverged")
+
+    clippy_methods = {
+        r.path.removeprefix("vericache::VeriCache::") for r in CLIPPY_VERICACHE_DIRECT_METHODS
+    }
+    yaml_methods = (field_m0 or set()) | (ufcs_m or set())
+    if yaml_methods != clippy_methods:
+        missing = sorted(clippy_methods - yaml_methods)
+        extra = sorted(yaml_methods - clippy_methods)
+        failures.append(
+            f"{rule_path}: direct method parity mismatch vs CLIPPY_VERICACHE_DIRECT_METHODS "
+            f"(missing={missing}, extra={extra})"
+        )
+
+    clippy_types = {r.path.removeprefix("vericache::") for r in CLIPPY_VERICACHE_DIRECT_TYPES}
+    yaml_types = type_t or set()
+    if yaml_types != clippy_types:
+        missing = sorted(clippy_types - yaml_types)
+        extra = sorted(yaml_types - clippy_types)
+        failures.append(
+            f"{rule_path}: direct type parity mismatch vs CLIPPY_VERICACHE_DIRECT_TYPES "
+            f"(missing={missing}, extra={extra})"
+        )
+
+
 def run_workspace_audit(repo_root: pathlib.Path) -> int:
     makos_root = (repo_root / "makos").resolve()
     root_manifest = (repo_root / "Cargo.toml").resolve()
     metadata = load_cargo_metadata(root_manifest)
 
     failures: list[str] = []
+    audit_vericache_rule_parity(makos_root, failures)
 
     # Verify root workspace declares `vericache` and `fastrand` with `default-features = false`.
     try:

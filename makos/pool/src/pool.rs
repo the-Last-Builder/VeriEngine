@@ -13,21 +13,16 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use vericache::{
-    ArenaId, CacheError, FreeFence, FreezeOutcome, MutBlock, ObjectKey, PollReport, SealMode,
-    SlabId, StreamId, TenantId, TierKind, VeriCache,
+    ArenaId, CacheError, FreeFence, MutBlock, ObjectKey, PollReport, PublishOutcome, SealMode,
+    StreamId, TenantId, TierKind, VeriCache,
 };
 
 use crate::keys::{KeyNamespace, PrefixHasher};
 use crate::spec::{PAGED_ARENA, PER_SEQ_ARENA};
 
-pub use hydrate::{
-    HydrateJob, HydrateRequest, HydrateStep, begin_hydrate, hydrate_for_tenant, poll_hydrate,
-};
+#[cfg(test)]
+pub(crate) use hydrate::{HydrateRequest, HydrateStep, begin_hydrate, poll_hydrate};
 pub use lease::{Checkpoint, Lease, PageNode};
-pub use lifecycle::{
-    ScratchSnapshot, checkpoint_for_tenant, discard_per_seq_scratch, restore_per_seq_scratch,
-    retire_for_tenant, rewind_unsealed, snapshot_per_seq_scratch,
-};
 pub use types::{CopyPlan, Denied, HydrateResult, NULL_SLOT_ID, PoolConfig, PoolError, PoolStats};
 
 use types::{is_tier_full, map_cache_err};
@@ -60,7 +55,7 @@ pub(super) fn freeze_block(
     block: MutBlock,
     key: ObjectKey,
     stream: Option<StreamId>,
-) -> Result<FreezeOutcome, (CacheError, MutBlock)> {
+) -> Result<PublishOutcome, (CacheError, Option<MutBlock>)> {
     match stream {
         Some(s) => cache.freeze_async(block, key, s, SealMode::InsertIfAbsent),
         None => cache.freeze_sync(block, key, SealMode::InsertIfAbsent),
@@ -667,9 +662,13 @@ impl Pool {
             };
             let outcome = match freeze_block(cache, reserved_page, key, stream) {
                 Ok(out) => out,
-                Err((err, returned_block)) => {
-                    // Restore `returned_block` at front so `page_table` stays consistent.
-                    lease.reserved.push_front(returned_block);
+                Err((err, maybe_block)) => {
+                    if let Some(returned_block) = maybe_block {
+                        // Restore `returned_block` at front so `page_table` stays consistent.
+                        lease.reserved.push_front(returned_block);
+                    } else if page_idx < lease.page_table.len() {
+                        lease.page_table.remove(page_idx);
+                    }
                     return Err(map_cache_err(err));
                 }
             };
@@ -686,39 +685,5 @@ impl Pool {
             sealed += 1;
         }
         Ok(sealed)
-    }
-}
-
-/// Gathers `row_ids` from a registered host-DRAM `ReadOnlySlab` into a freshly allocated
-/// writable Host DRAM [`MutBlock`] on `arena` (for embedding / cold-expert staging).
-pub fn gather_ro_slab_rows(
-    cache: &mut VeriCache,
-    slab: SlabId,
-    row_ids: &[u32],
-    arena: ArenaId,
-) -> Result<MutBlock, PoolError> {
-    let dst = cache
-        .alloc_mut(arena, TierKind::Dram)
-        .map_err(map_cache_err)?;
-    match cache.gather_ro_rows_to_host(slab, row_ids, &dst) {
-        Ok(None) => Ok(dst),
-        Ok(Some(gid)) => {
-            // Poll non-blocking until async NVMe gather completes or errors.
-            for _ in 0..100_000 {
-                let _ = cache.poll().map_err(map_cache_err)?;
-                if let Some(res) = cache.poll_ro_gather(gid) {
-                    res.map_err(map_cache_err)?;
-                    return Ok(dst);
-                }
-            }
-            let _ = cache.free_mut(dst, FreeFence::Immediate);
-            Err(PoolError::CacheBridge {
-                detail: format!("ReadOnlySlab async gather {gid} did not retire within poll bound"),
-            })
-        }
-        Err(err) => {
-            let _ = cache.free_mut(dst, FreeFence::Immediate);
-            Err(map_cache_err(err))
-        }
     }
 }
